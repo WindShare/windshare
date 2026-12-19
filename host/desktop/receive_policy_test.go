@@ -826,6 +826,14 @@ func TestDeduplicateInterceptsRetainedAttentionRunningAndDiscarding(t *testing.T
 	if resDiscarding.Error == nil {
 		t.Fatal("discarding dedup must reject while discard is in flight")
 	}
+	for op, reply := range map[receivecontract.OperationID]Message{
+		opCleanup: resCleanup, opRunning: resRunning, opDiscarding: resDiscarding,
+	} {
+		want := ReceiveBlocker{TransferID: retainedViewID(destRoot, op), ReceiveOperationID: encodeIdentity(op[:]), Revision: openSnap.Revision}
+		if reply.DownloadTransferID != "" || reply.ReceiveBlocker == nil || *reply.ReceiveBlocker != want {
+			t.Fatalf("rejection %s: accepted=%q blocker=%+v, want %+v", reply.ID, reply.DownloadTransferID, reply.ReceiveBlocker, want)
+		}
+	}
 	if got := len(app.snapshot().Receives); got != 3 {
 		t.Fatalf("deduplicated rejections must not add duplicate rows: got %d", got)
 	}

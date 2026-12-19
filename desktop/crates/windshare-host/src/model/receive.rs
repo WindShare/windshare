@@ -404,9 +404,12 @@ pub enum ReceiveCheckpointProgress {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveTransfer {
     pub operation_id: String,
-    /// Increments for each real launch on this row. Retained inventory has no local attempt.
+    /// Includes redownloads that never progress beyond checkpoint cleanup.
     #[serde(default)]
     pub attempt: u64,
+    /// Last attempt to enter engine admission, including fast terminal results.
+    #[serde(default)]
+    pub started_attempt: u64,
     #[serde(default)]
     pub receive_operation_id: String,
     #[serde(default)]
@@ -630,15 +633,6 @@ impl ReceiveTransfer {
             || self.is_fault_paused()
             || (matches!(self.state, ReceiveTransferState::Paused)
                 && !self.item_failures.is_empty())
-    }
-
-    /// True when a Transfers list row should display a live or paused progress bar.
-    /// Uncontinuable transfers (`ShareStopped`, `SourceChanged`) can never resume,
-    /// so they never present a frozen/paused bar.
-    pub const fn shows_row_progress_bar(&self) -> bool {
-        self.is_active()
-            || (matches!(self.state, ReceiveTransferState::Paused)
-                && !self.continuation.cannot_continue_on_link())
     }
 
     pub const fn has_details(&self) -> bool {

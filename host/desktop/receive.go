@@ -211,7 +211,7 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 		if request.RestartCheckpoint != "" {
 			return true, a.receiveDiscardCommandLocked(request)
 		}
-		return true, a.receiveResumeLocked(request)
+		return true, a.blockedReceiveLocked(request.OperationID, a.receiveResumeLocked(request))
 	case "receive_redownload", "receive_discard":
 		return true, a.receiveDiscardCommandLocked(request)
 	case "receive_dismiss":
@@ -317,6 +317,7 @@ func (a *Application) receiveDiscardCommandLocked(request Request) error {
 	default:
 		err = a.receiveDiscardLocked(request)
 	}
+	err = a.blockedReceiveLocked(request.OperationID, err)
 	a.discardReceipts.record(request.ID, discardReceipt{digest: digest, rejection: err})
 	return err
 }

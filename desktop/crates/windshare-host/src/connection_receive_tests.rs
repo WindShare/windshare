@@ -84,6 +84,73 @@ fn single_path_download(path: &str) -> ReceiveDownloadInput {
 }
 
 #[test]
+fn rejected_download_binds_the_blocker_without_claiming_a_launch_or_rebinding_on_replay() {
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+    seed_receive_session(
+        &controller,
+        &mut pending,
+        &serde_json::json!([{
+            "operation_id":"transfer", "name":"a.bin", "destination_root":"downloads",
+            "attempt":3, "started_attempt":2, "state":"preparing", "receive_operation_id":"checkpoint"
+        }]),
+    );
+    let before = controller.model();
+    let op = controller
+        .receive_download(single_path_download("a.bin"))
+        .unwrap();
+    pending.insert(
+        1,
+        Request {
+            id: "1".into(),
+            command: receiver.try_recv().unwrap(),
+        },
+    );
+    let rejection = serde_json::json!({
+        "version":1, "id":"1",
+        "error":{"code":"receive_requires_attention","message":"needs restart"},
+        "receive_blocker":{"transfer_id":"transfer","started_attempt":1,"revision":1,"receive_operation_id":"original"}
+    }).to_string();
+    for _ in 0..2 {
+        receive(&controller.shared, &mut pending, &rejection).unwrap();
+    }
+    let after = controller.model();
+    assert!(after.pending_receive_starts.is_empty());
+    let events = &after.action_events;
+    assert_eq!(events.since(&before.action_events).count(), 1);
+    assert_eq!(
+        events
+            .accepted_downloads_since(&before.action_events)
+            .count(),
+        0
+    );
+    let event = events.latest().unwrap();
+    assert!(
+        matches!(&event.action, crate::HostAction::Download { operation_id, .. } if *operation_id == op)
+    );
+    let rejected = event.result.as_ref().unwrap_err();
+    let blocker = rejected.blocker.as_ref().unwrap();
+    assert_eq!(blocker.transfer_id, "transfer");
+    assert_eq!(blocker.started_attempt, 1);
+    assert_eq!(blocker.receive_operation_id, "original");
+
+    drop(receiver);
+    assert!(!controller.receive_resume("transfer", None));
+    let local = controller.model();
+    let rejection = local
+        .action_events
+        .latest()
+        .unwrap()
+        .result
+        .as_ref()
+        .unwrap_err();
+    let blocker = rejection.blocker.as_ref().unwrap();
+    assert_eq!(blocker.started_attempt, 2);
+    assert_eq!(blocker.receive_operation_id, "checkpoint");
+    assert_eq!(blocker.revision, before.revision);
+}
+
+#[test]
 fn rejected_receive_commands_clear_launch_fences_without_snapshot_revision_advance() {
     let (controller, receiver) = test_controller();
     let mut pending = BTreeMap::new();
@@ -163,7 +230,7 @@ fn rejected_receive_commands_clear_launch_fences_without_snapshot_revision_advan
                 .result
                 .as_ref()
                 .err()
-                .map(|e| e.code.as_str()),
+                .map(|e| e.failure.code.as_str()),
             Some("receive_needs_new_link")
         );
     }
@@ -202,7 +269,7 @@ fn rejected_receive_commands_clear_launch_fences_without_snapshot_revision_advan
             .result
             .as_ref()
             .err()
-            .map(|e| e.code.as_str()),
+            .map(|e| e.failure.code.as_str()),
         Some("share_stopped")
     );
 

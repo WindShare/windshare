@@ -1,3 +1,6 @@
+mod recovery;
+
+use self::recovery::TransferRecovery;
 use super::{ErrorAlert, ShellFeedback};
 use crate::{localization::Language, model::Page};
 use std::cell::Cell;
@@ -14,6 +17,7 @@ mod tests;
 pub(super) struct HostFailure {
     id: usize,
     action: HostAction,
+    recovery: Option<TransferRecovery>,
     error: Box<Failure>,
     presented: Cell<bool>,
 }
@@ -56,6 +60,45 @@ impl HostFailure {
             Some(id) if Some(id) == session => CommandNotice::Download,
             Some(_) => CommandNotice::PreviousDownload,
         }
+    }
+
+    fn superseded_by(&self, action: &HostAction, next: Option<&TransferRecovery>) -> bool {
+        self.action.same_workflow(action)
+            && self
+                .recovery
+                .as_ref()
+                .is_none_or(|owner| next.is_some_and(|other| owner.same_problem(other)))
+    }
+
+    fn resolved_by_reply(&self, action: &HostAction) -> bool {
+        // An acknowledgement can join a running task, queue a restart after
+        // pause, or only begin cleanup. A bound failure needs snapshot evidence.
+        self.recovery.is_none() && resolves(action, &self.action, &self.error)
+    }
+
+    fn resolved_by_snapshot(&self, previous: &Model, current: &Model) -> bool {
+        if let Some(recovery) = &self.recovery {
+            return recovery.resolved(current);
+        }
+        let action = &self.action;
+        if let Some(id) = share_recovery(action) {
+            // Account authorization or an external configuration change can
+            // publish the share without repeating the rejected command.
+            return current
+                .operations
+                .iter()
+                .find(|op| op.id == id)
+                .is_some_and(|op| {
+                    op.is_ended()
+                        || op
+                            .share()
+                            .is_some_and(|share| matches!(share.state, ShareState::Sharing { .. }))
+                });
+        }
+        transfer_id(action).is_some_and(|id| {
+            !current.receives.iter().any(|tr| tr.operation_id == id)
+                && previous.receives.iter().any(|tr| tr.operation_id == id)
+        })
     }
 
     fn same_notice(&self, other: &Self) -> bool {
@@ -317,47 +360,33 @@ impl ShellFeedback {
         });
         self.observe_receive_session(current);
         self.apply_host_events(current.action_events.since(&previous.action_events));
-        self.retire_host_failures(|action, _| {
-            if let Some(id) = share_recovery(action) {
-                // Account authorization or an external configuration change can
-                // publish the share without repeating the rejected command.
-                return current
-                    .operations
-                    .iter()
-                    .find(|op| op.id == id)
-                    .is_some_and(|op| {
-                        op.is_ended()
-                            || op.share().is_some_and(|share| {
-                                matches!(share.state, ShareState::Sharing { .. })
-                            })
-                    });
-            }
-            transfer_id(action).is_some_and(|id| {
-                !current.receives.iter().any(|tr| tr.operation_id == id)
-                    && previous.receives.iter().any(|tr| tr.operation_id == id)
-            })
-        });
+        self.host_failures
+            .retain(|entry| !entry.resolved_by_snapshot(previous, current));
     }
 
     pub(super) fn apply_host_events<'a>(&mut self, events: impl Iterator<Item = &'a ActionEvent>) {
         for event in events {
             let action = &event.action;
-            let Err(error) = &event.result else {
+            let Err(rejection) = &event.result else {
                 if let HostAction::Download { session_id, .. } = action
                     && Some(session_id.as_str()) == self.receive_focus.session()
                 {
                     self.retire_presented_previous_downloads();
                 }
-                self.retire_host_failures(|old, failure| resolves(action, old, failure));
+                self.host_failures
+                    .retain(|entry| !entry.resolved_by_reply(action));
                 continue;
             };
             if browsing_session(action).is_some_and(|id| Some(id) != self.receive_focus.session()) {
                 continue;
             }
+            let error = &rejection.failure;
+            let recovery = TransferRecovery::for_rejection(action, rejection);
             if let Some(session_id) = invalid_selection_session(action, error) {
                 self.selection_edited(session_id);
             }
-            self.retire_host_failures(|old, _| action.same_workflow(old));
+            self.host_failures
+                .retain(|entry| !entry.superseded_by(action, recovery.as_ref()));
             let id = self.begin_alert();
             if self.host_failures.len() == ActionEvents::CAPACITY {
                 self.host_failures.remove(0);
@@ -365,6 +394,7 @@ impl ShellFeedback {
             self.host_failures.push(HostFailure {
                 id,
                 action: action.clone(),
+                recovery,
                 error: error.clone(),
                 presented: Cell::new(false),
             });

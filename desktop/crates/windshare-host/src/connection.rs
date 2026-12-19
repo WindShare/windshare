@@ -44,6 +44,7 @@ struct Envelope {
     id: String,
     snapshot: Option<Snapshot>,
     download_transfer_id: Option<String>,
+    receive_blocker: Option<crate::ReceiveBlocker>,
     conflict_page: Option<Vec<crate::ReceiveItemFailure>>,
     error: Option<crate::Failure>,
 }
@@ -302,7 +303,7 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
             draft.write().sender_trace_change = next;
         }
     } else if let Some(error) = message.error {
-        apply_command_error(draft, command, error);
+        apply_command_error(draft, command, error, message.receive_blocker);
     } else if let Some(Command::ReceiveOpen { pending_id, .. }) = &command {
         settle_receive_open_reply(draft, *pending_id);
     } else if let Some(Command::CancelSetup { setup_id }) = &command
@@ -403,6 +404,7 @@ fn apply_command_error(
     draft: &mut crate::ModelDraft<'_>,
     command: Option<Command>,
     error: crate::Failure,
+    blocker: Option<crate::ReceiveBlocker>,
 ) {
     let Some(command) = command else {
         // Replayed or unsolicited frames have no user action to attribute a new event to.
@@ -489,7 +491,10 @@ fn apply_command_error(
         }
         _ => {
             release_rejected_fences(draft, &command, &error);
-            draft.settle_feedback(command.feedback_route(), Err(Box::new(error)));
+            draft.settle_feedback(
+                command.feedback_route(),
+                Err(crate::ActionRejection::new(error, blocker)),
+            );
         }
     }
 }

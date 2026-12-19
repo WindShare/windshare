@@ -72,11 +72,57 @@ pub enum ActionAck {
     Download { transfer_id: String },
 }
 
+/// The matching row can outlive the browser that requested the download.
+/// Revision prevents an older inventory from certifying the row is gone.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct ReceiveBlocker {
+    #[serde(default)]
+    pub receive_operation_id: String,
+    pub transfer_id: String,
+    pub started_attempt: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ActionRejection {
+    pub failure: Box<Failure>,
+    pub blocker: Option<ReceiveBlocker>,
+}
+
+impl ActionRejection {
+    pub fn new(failure: Failure, blocker: Option<ReceiveBlocker>) -> Self {
+        Self {
+            failure: Box::new(failure),
+            blocker,
+        }
+    }
+}
+
+impl ReceiveBlocker {
+    // A queue refusal never reaches the host. Bind it before the observer
+    // can coalesce this event with a later, successful restart.
+    fn local(route: &FeedbackRoute, model: &crate::Model) -> Option<Self> {
+        let FeedbackRoute::Action(
+            HostAction::ResumeDownload(id) | HostAction::Redownload(id) | HostAction::Discard(id),
+        ) = route
+        else {
+            return None;
+        };
+        let row = model.receives.iter().find(|row| row.operation_id == *id)?;
+        Some(Self {
+            transfer_id: id.clone(),
+            receive_operation_id: row.receive_operation_id.clone(),
+            started_attempt: row.started_attempt,
+            revision: model.revision,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ActionEvent {
     pub sequence: u64,
     pub action: HostAction,
-    pub result: Result<ActionAck, Box<Failure>>,
+    pub result: Result<ActionAck, ActionRejection>,
 }
 
 /// Each observer reads from its own previous immutable snapshot. A coalesced
@@ -118,14 +164,23 @@ impl ActionEvents {
             })
     }
 
-    fn push(&mut self, action: HostAction, result: Result<ActionAck, Box<Failure>>) {
+    fn push(&mut self, action: HostAction, result: Result<ActionAck, ActionRejection>) {
         let sequence = self.sequence() + 1;
         let events = Arc::make_mut(&mut self.0);
         if events.len() == Self::CAPACITY {
             events.pop_front();
         }
         if let Err(error) = &result {
-            tracing::warn!(event = "desktop.command_rejected", sequence, ?action, code = %error.code);
+            let blocker = error.blocker.as_ref();
+            tracing::warn!(
+                event = "desktop.command_rejected",
+                sequence,
+                ?action,
+                code = %error.failure.code,
+                transfer_id = blocker.map(|b| b.transfer_id.as_str()),
+                started_attempt = blocker.map(|b| b.started_attempt),
+                revision = blocker.map(|b| b.revision),
+            );
         }
         events.push_back(Arc::new(ActionEvent {
             sequence,
@@ -226,7 +281,7 @@ impl ModelDraft<'_> {
     pub(crate) fn settle_feedback(
         &mut self,
         route: FeedbackRoute,
-        result: Result<ActionAck, Box<Failure>>,
+        result: Result<ActionAck, ActionRejection>,
     ) {
         match route {
             FeedbackRoute::Action(action) => {
@@ -239,7 +294,7 @@ impl ModelDraft<'_> {
                 model.action_events.push(action, result);
             }
             FeedbackRoute::Refresh(source) => {
-                let error = result.err();
+                let error = result.err().map(|rejection| rejection.failure);
                 if self.read().refresh_failures.get(&source) != error.as_deref() {
                     tracing::debug!(event = "desktop.refresh_status_changed", session_id = ?self.read().session_id,
                         ?source, code = ?error.as_ref().map(|failure| &failure.code));
@@ -260,10 +315,10 @@ impl Controller {
     ) -> Result<(), &'static str> {
         self.enqueue_or_reject(command, |command, error| {
             let reason = error.reason();
-            draft.settle_feedback(
-                command.feedback_route(),
-                Err(Box::new(error.into_failure())),
-            );
+            let route = command.feedback_route();
+            let blocker = ReceiveBlocker::local(&route, draft.read());
+            let rejection = ActionRejection::new(error.into_failure(), blocker);
+            draft.settle_feedback(route, Err(rejection));
             reason
         })
     }

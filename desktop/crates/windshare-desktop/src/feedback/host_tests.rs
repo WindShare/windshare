@@ -40,7 +40,10 @@ fn rejection(sequence: u64, action: HostAction, code: &str) -> ActionEvent {
     ActionEvent {
         sequence,
         action,
-        result: Err(Box::new(Failure::new(code, "rejected"))),
+        result: Err(windshare_host::ActionRejection::new(
+            Failure::new(code, "rejected"),
+            None,
+        )),
     }
 }
 

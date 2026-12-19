@@ -32,6 +32,7 @@ type receiveRestartRequest struct {
 type receiveTransferRecord struct {
 	id                  string
 	attempt             uint64
+	startedAttempt      uint64
 	hasRequestDigest    bool
 	requestDigest       downloadDigest
 	sessionID           string
@@ -439,6 +440,7 @@ func (a *Application) startReceiveEngineLocked(
 	req engine.ReceiveRequest,
 	candidateSession *receiveSessionRecord,
 ) {
+	tr.startedAttempt = tr.attempt
 	var attached *receiveSessionRecord
 	var sessionHandle receiveSessionHandle
 	// Only reuse an open session when its connectivity policy matches the transfer;

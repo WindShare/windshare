@@ -306,7 +306,7 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			})
 			return existing.id, nil
 		case existing.discarding():
-			return "", errors.New("receive transfer is busy")
+			return "", a.blockedReceiveLocked(existing.id, errors.New("receive transfer is busy"))
 		case existing.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(shareInstance):
 			return "", requestError{
 				code: "share_stopped",
@@ -322,7 +322,7 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				"reason": "needs_attention", "existing_operation_id": existing.id,
 				"requested_operation_id": requestOpID, "attention": existing.attention,
 			})
-			return "", receiveNeedsAttentionError()
+			return "", a.blockedReceiveLocked(existing.id, receiveNeedsAttentionError())
 		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.retention.HasRetainedOutput():
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
@@ -350,10 +350,10 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			})
 			return existing.id, nil
 		default:
-			return "", requestError{
+			return "", a.blockedReceiveLocked(existing.id, requestError{
 				code: "receive_requires_attention",
 				err:  errors.New("unfinished download requires redownload or discard before starting again"),
-			}
+			})
 		}
 	}
 	if a.isShareInstanceStoppedLocked(shareInstance) {
@@ -392,13 +392,13 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "retained_discarding", "existing_operation_id": ret.id, "requested_operation_id": requestOpID,
 			})
-			return "", errors.New("receive transfer is busy")
+			return "", a.blockedReceiveLocked(ret.id, errors.New("receive transfer is busy"))
 		}
 		if ret.running {
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "retained_running", "existing_operation_id": ret.id, "requested_operation_id": requestOpID,
 			})
-			return "", receiveAlreadyRunningError()
+			return "", a.blockedReceiveLocked(ret.id, receiveAlreadyRunningError())
 		}
 		switch ret.state {
 		case recovery.OperationIncomplete, recovery.OperationResumable:
@@ -418,7 +418,7 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 			"reason": "promoted_retained", "existing_operation_id": resumable.id, "requested_operation_id": requestOpID,
 		})
 		if err := a.promoteRetainedTransferLocked(resumable, connectivity, true, ""); err != nil {
-			return "", err
+			return "", a.blockedReceiveLocked(resumable.id, err)
 		}
 		return resumable.id, nil
 	}
@@ -427,7 +427,7 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 			"reason": "retained_needs_attention", "existing_operation_id": attention.id,
 			"requested_operation_id": requestOpID, "attention": string(attention.attention),
 		})
-		return "", receiveNeedsAttentionError()
+		return "", a.blockedReceiveLocked(attention.id, receiveNeedsAttentionError())
 	}
 	return "", nil
 }

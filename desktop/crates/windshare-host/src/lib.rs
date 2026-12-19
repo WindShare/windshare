@@ -12,7 +12,10 @@ pub use admission::{AdmissionError, RepeatError, SelectionError};
 mod config_failure;
 mod connection;
 mod feedback;
-pub use feedback::{ActionAck, ActionEvent, ActionEvents, HostAction, RefreshSource};
+pub use feedback::{
+    ActionAck, ActionEvent, ActionEvents, ActionRejection, HostAction, ReceiveBlocker,
+    RefreshSource,
+};
 mod model;
 mod preview;
 mod receive;

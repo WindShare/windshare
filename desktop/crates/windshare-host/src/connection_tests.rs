@@ -945,7 +945,7 @@ fn rejected_stop_and_cancel_clear_stop_fence_without_task_lookup() {
                 .result
                 .as_ref()
                 .err()
-                .map(|e| e.message.as_str()),
+                .map(|e| e.failure.message.as_str()),
             Some(message)
         );
     }

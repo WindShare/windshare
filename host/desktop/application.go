@@ -191,6 +191,31 @@ func (a *Application) executePreferences(request Request) Message {
 	return reply
 }
 
+// Recovery may be requested through a different command or browser session.
+// Capture the last *started* attempt here, before a discard receipt can be replayed.
+func (a *Application) blockedReceiveLocked(id string, err error) error {
+	if err == nil {
+		return nil
+	}
+	blocker := &ReceiveBlocker{TransferID: id, Revision: a.snapshotValue.Revision}
+	if tr := a.receives[id]; tr != nil {
+		blocker.StartedAttempt = tr.startedAttempt
+		if !tr.receiveOpID.IsZero() {
+			blocker.ReceiveOperationID = encodeIdentity(tr.receiveOpID[:])
+		}
+	} else if ret := a.retainedOps[id]; ret != nil {
+		blocker.ReceiveOperationID = encodeIdentity(ret.opID[:])
+	} else {
+		return err
+	}
+	rejection, ok := errors.AsType[requestError](err)
+	if !ok {
+		rejection = requestError{code: "request_rejected", err: err}
+	}
+	rejection.blocker = blocker
+	return rejection
+}
+
 func (a *Application) execute(request Request) Message {
 	if request.Command == "preferences" {
 		return a.executePreferences(request)
@@ -260,6 +285,7 @@ func (a *Application) execute(request Request) Message {
 	}
 	if err != nil {
 		if reqErr, ok := errors.AsType[requestError](err); ok {
+			reply.ReceiveBlocker = reqErr.blocker
 			f := failure(reqErr.code, reqErr.err)
 			if reqErr.engineCode != "" {
 				f.EngineCode = string(reqErr.engineCode)

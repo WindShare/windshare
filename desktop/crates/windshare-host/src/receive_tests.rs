@@ -47,6 +47,7 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
         destination_root: "/tmp".into(),
         destination_adjusted: false,
         attempt: 1,
+        started_attempt: 1,
         created_at_ms: 0,
         state: ReceiveTransferState::Paused,
         content_path: None,
@@ -445,13 +446,14 @@ fn oversized_receive_commands_fail_locally_with_semantic_failure_codes() {
     assert!(receiver.try_recv().is_err());
     let model = controller.model();
     assert!(model.pending_receive_starts.is_empty());
-    let error = model
+    let error = &model
         .action_events
         .latest()
         .unwrap()
         .result
         .as_ref()
-        .expect_err("oversized download error");
+        .expect_err("oversized download error")
+        .failure;
     assert_eq!(error.code, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE);
     assert!(error.message.contains("download"));
     assert!(!error.message.contains("share"));
