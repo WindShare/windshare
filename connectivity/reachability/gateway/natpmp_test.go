@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
@@ -19,7 +21,9 @@ func pmpResponse(body []byte) []byte {
 	response[1] = body[1] + 128
 	binary.BigEndian.PutUint32(response[4:8], 100)
 	copy(response[8:10], body[4:6])
-	binary.BigEndian.PutUint16(response[10:12], 55000)
+	if binary.BigEndian.Uint32(body[8:12]) != 0 {
+		binary.BigEndian.PutUint16(response[10:12], 55000)
+	}
 	copy(response[12:16], body[8:12])
 	return response
 }
@@ -49,8 +53,14 @@ func TestNATPMPActualPortAndProtocol(t *testing.T) {
 		if err = p.Delete(context.Background(), req, lease); err != nil {
 			t.Fatal(err)
 		}
-		if len(bodies) != 5 || binary.BigEndian.Uint32(bodies[4][8:12]) != 0 {
-			t.Fatal("delete")
+		if len(bodies) != 5 {
+			t.Fatalf("expected one deletion packet, got %d total packets", len(bodies))
+		}
+		del := bodies[4]
+		// RFC 6886 §3.4 reserves internal port zero for deleting all mappings.
+		if binary.BigEndian.Uint16(del[4:6]) != req.Endpoint.Local.Port() ||
+			binary.BigEndian.Uint16(del[6:8]) != 0 || binary.BigEndian.Uint32(del[8:12]) != 0 {
+			t.Fatalf("invalid NAT-PMP deletion: %x", del)
 		}
 	}
 }
@@ -111,5 +121,57 @@ func TestNATPMPErrors(t *testing.T) {
 	req.Scope.Remote = netip.MustParseAddrPort("1.1.1.1:4000")
 	if _, err := p.Create(context.Background(), req); !errors.Is(err, r.ErrUnavailable) {
 		t.Fatal("restriction")
+	}
+}
+
+func TestNATPMPProbeRetriedForRemainingDemand(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	gateway := &NATPMP{Egress: "7", Server: server.LocalAddr().(*net.UDPAddr).AddrPort()}
+	first := true
+	gateway.Exchange = func(ctx context.Context, local netip.Addr, server netip.AddrPort, body []byte) ([]byte, error) {
+		if first {
+			first = false
+			return DatagramExchange(ctx, local, server, body)
+		}
+		return pmpResponse(body), nil
+	}
+
+	now := time.Now()
+	authority := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{gateway}})
+	defer authority.Close(t.Context())
+	endpoint := request().Endpoint
+	endpoint.Local = netip.MustParseAddrPort("127.0.0.1:4000")
+	short := r.Demand{ID: "short", Content: true, Endpoint: endpoint, Until: now.Add(r.DefaultHeadStart + time.Second)}
+	long := short
+	long.ID, long.Until = "long", now.Add(time.Minute)
+	for _, demand := range []r.Demand{short, long} {
+		if err := authority.SetDemand(demand); err != nil {
+			t.Fatal(err)
+		}
+	}
+	authority.Reconcile(t.Context())
+	now = now.Add(r.DefaultHeadStart)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		authority.Reconcile(t.Context())
+	}()
+	// Receipt proves the first probe is in flight and the longer deadline
+	// belongs to it. A shorter owner still needs this same gateway.
+	if err := server.SetReadDeadline(time.Now().Add(r.DefaultOperationTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := server.ReadFromUDP(make([]byte, maxDatagram)); err != nil {
+		t.Fatal(err)
+	}
+	authority.Withdraw(long.ID)
+	<-done
+	authority.Reconcile(t.Context())
+	if len(authority.Facts()) != 1 {
+		t.Fatal("withdrawal abandoned the remaining owner's mapping")
 	}
 }
