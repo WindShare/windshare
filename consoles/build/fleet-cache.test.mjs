@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { cachedNode, committed, fleetObserved, fromFleet, nodeObserved, pageObserved, visibleFleet } from '../network/fleet/cache.ts'
+import {
+  cachedNode, committed, directoryHead, fleetObserved, fromFleet, nodeObserved, pageObserved, visibleFleet,
+} from '../network/fleet/cache.ts'
 
 const a = { spec: { node_key: 'A' }, state: 'canary', policy_version: 1, anonymous: true }
 const b = { ...a, spec: { node_key: 'B' } }
@@ -38,6 +40,27 @@ test('activation is visible before either refresh even when admission and policy
   assert.deepEqual(cachedNode(earlier, 'A').value, activated)
   assert.equal(earlier.invalidated, true)
   assert.equal(nodeObserved(cache, 'A', sample(2, null)), cache)
+})
+
+test('the shared KV status follows the signed head independently of list coverage and request order', () => {
+  const changed = committed(initial, receipt(2, activated))
+  assert.equal(directoryHead(changed).digest, second.digest)
+  assert.equal(directoryHead(changed).kv_delivery.state, 'pending')
+  assert.deepEqual(visibleFleet(changed).snapshot.directory, initial.list.directory)
+
+  const lagging = fleetObserved(changed, list(3))
+  assert.equal(directoryHead(lagging).digest, second.digest)
+  assert.equal(directoryHead(lagging).kv_delivery.state, 'pending')
+  assert.equal(cachedNode(lagging, 'B').value.directory.digest, first.digest)
+
+  const unavailable = { ...second, listed: true, kv_delivery: { state: 'unavailable' } }
+  const outage = nodeObserved(lagging, 'B', sample(4, { node: b, directory: unavailable }))
+  assert.equal(directoryHead(outage).kv_delivery.state, 'unavailable')
+  const recovered = nodeObserved(outage, 'A', sample(5, {
+    ...activated, directory: { ...activated.directory, kv_delivery: delivered },
+  }))
+  assert.deepEqual(directoryHead(recovered).kv_delivery, delivered)
+  assert.deepEqual(cachedNode(recovered, 'B').value.directory.kv_delivery, delivered)
 })
 
 test('a failed list read cannot undo a successful detail or delay a newer external disable', () => {
@@ -159,6 +182,7 @@ test('a delayed receipt cannot rewind delivery even with identical policy, membe
   const observed = nodeObserved(initial, 'A', sample(3, deliveredNode))
   const result = committed(observed, pending)
   assert.deepEqual(cachedNode(result, 'A').value, deliveredNode)
+  assert.deepEqual(directoryHead(result).kv_delivery, delivered)
   assert.equal(nodeObserved(result, 'A', sample(4, null)), result)
   const lateList = fleetObserved(result, list(4))
   assert.deepEqual(cachedNode(lateList, 'A').value, deliveredNode)
@@ -243,6 +267,7 @@ test('an enrollment survives a delayed list and stays available outside a refres
   const outside = fleetObserved(partial, advancedPage)
   assert.equal(outside.invalidated, false)
   assert.deepEqual(cachedNode(outside, 'C').value, added)
+  assert.equal(directoryHead(outside).digest, advancedPage.directory.digest)
   const next = { entries: [added.node], next_cursor: null }
   assert.equal(pageObserved(outside, page.order, next), outside)
   const complete = pageObserved(outside, advancedPage.order, next)

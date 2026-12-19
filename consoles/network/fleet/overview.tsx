@@ -3,10 +3,10 @@ import { Icon, type IconName } from '../../ui/Icon'
 import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import type { LoadInterval, FleetSnapshot } from '../model'
+import type { DirectoryRevision, LoadInterval, FleetSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric } from './metrics'
-import { PublicationAlerts, ServiceActivity } from './service'
+import { DirectoryBadge, DirectoryExpiry, ServiceActivity } from './service'
 
 const issueTones = {
   heartbeatOverdue: 'danger',
@@ -42,8 +42,8 @@ export function NodeFilters({ summary, selected, select }: {
   </div>
 }
 
-export function FleetOverview({ summary, snapshot }: {
-  summary: FleetSummary; snapshot: FleetSnapshot
+export function FleetOverview({ summary, snapshot, head }: {
+  summary: FleetSummary; snapshot: FleetSnapshot; head: DirectoryRevision
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
@@ -67,12 +67,12 @@ export function FleetOverview({ summary, snapshot }: {
         {complete ? t.enrolledCount : t.loadedNodes} {node_page.entries.length.toLocaleString(locale)}
         {' · '}{complete ? t.listedCount : t.loadedListed} {summary.listedCount.toLocaleString(locale)}
       </small> : <small>{t.registeredAccounts} {account_count.toLocaleString(locale)}</small>}
-      <Badge>{t.directoryVersion(directory.generation, directory.serial)}</Badge>
+      <DirectoryBadge head={head} />
       {!complete && <Badge tone="info">{t.loadedOnly}</Badge>}
       {reportingRelays < relays && <Badge>{t.relayCoverage(reportingRelays, relays)}</Badge>}
       {bandwidth && bandwidth.sampledRelays < reportingRelays && <Badge>{t.egressCoverage(bandwidth.sampledRelays, relays)}</Badge>}
       {versionCount > 1 && <Badge tone="info">{complete ? t.multipleVersions(versionCount) : t.multipleLoadedVersions(versionCount)}</Badge>}
-      <PublicationAlerts directory={directory} />
+      <DirectoryExpiry directory={directory} />
       {expiry.directory !== null && <Badge tone="warning">{t.directoryCertExpiry} · <DateStamp millis={expiry.directory * 1000} /></Badge>}
       {expiry.ticket !== null && <Badge tone="warning">{t.ticketCertExpiry} · <DateStamp millis={expiry.ticket * 1000} /></Badge>}
     </div>
@@ -83,7 +83,7 @@ export function FleetOverview({ summary, snapshot }: {
           <dd>{metric.value}</dd>
         </div>)}
       </dl>}
-      <ServiceActivity activity={activity} directory={directory} />
+      <ServiceActivity activity={activity} directory={directory} head={head} />
     </div>
   </>
 }

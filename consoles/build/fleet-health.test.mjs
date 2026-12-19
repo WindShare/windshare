@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { nodeHealth, summarizeNodes } from '../network/fleet/health.ts'
+import { nodeHealth, policyConfirmed, reportedPolicyVersion, summarizeNodes } from '../network/fleet/health.ts'
 
 function node({ key = 'relay', state = 'active', roles = ['relay'], stale = false, anonymous = true, load = {}, build, bps, refusals = 0, capacity = 200 } = {}) {
   return {
@@ -32,6 +32,19 @@ test('only fresh relays contribute load, including draining and dual-role nodes'
   assert.equal(summary.reportingRelays, 2)
   assert.deepEqual(summary.load, { sessions: 4, residentShares: 8 })
   assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 1, recentRefusals: 0, connectionPressure: 0, policySyncPending: 0 })
+})
+
+test('disabling a node needs an applied policy report for confirmation without keeping it in health counts', () => {
+  const disabled = node({ state: 'disabled', load: { applied_policy_version: 2 } })
+  assert.equal(reportedPolicyVersion(disabled), 2)
+  assert.equal(policyConfirmed(disabled), false)
+  assert.deepEqual(nodeHealth(disabled).issues, [])
+  assert.equal(policyConfirmed(node({ state: 'disabled' })), true)
+  for (const load of [null, { applied_policy_version: 0 }]) {
+    const unconfirmed = node({ state: 'disabled', load })
+    assert.equal(reportedPolicyVersion(unconfirmed), null)
+    assert.equal(policyConfirmed(unconfirmed), false)
+  }
 })
 
 test('unknown relay load is distinct from a reported zero', () => {

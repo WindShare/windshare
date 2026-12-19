@@ -73,6 +73,16 @@ function compareDirectory(a: DirectoryRevision, b: DirectoryRevision) {
   return a.generation - b.generation || a.serial - b.serial
 }
 
+// A node can prove a newer signed head before the next list supplies its
+// membership and expiry. Only the KV reading for that same digest applies.
+export function directoryHead(cache: FleetCache): DirectoryRevision {
+  let head: DirectoryRevision = cache.list.directory
+  for (const { value } of cache.changes.values()) {
+    if (value && compareDirectory(value.directory, head) > 0) head = value.directory
+  }
+  return withDelivery(cache, head)
+}
+
 function compareNode(a: NodeDetails, b: NodeDetails) {
   return a.policy_version - b.policy_version
     || (a.report?.reported_at ?? 0) - (b.report?.reported_at ?? 0)

@@ -1,11 +1,13 @@
 import { useState, type ReactNode } from 'react'
-import { nodeHealth, servesRelay, summarizeNodes, type FleetSummary, type NodeIssue } from './fleet/health'
+import {
+  nodeHealth, policyConfirmed, reportedPolicyVersion, servesRelay, summarizeNodes, type FleetSummary, type NodeIssue,
+} from './fleet/health'
 import { FleetOverview, NodeFilters, NodeIssues } from './fleet/overview'
-import { visibleFleet } from './fleet/cache'
+import { directoryHead, visibleFleet } from './fleet/cache'
 import type { Fleet } from './fleet/use-fleet'
 import type { NodeView } from './fleet/use-node'
 import { FleetControls } from './fleet/operations'
-import { DeliveryStatus } from './fleet/service'
+import { DirectoryBadge } from './fleet/service'
 import { MissingMetric, NodeEgress } from './fleet/metrics'
 import { useAction } from '../ui/activity'
 import { message } from '../ui/locale'
@@ -14,7 +16,10 @@ import { sharedCopy } from '../ui/locales'
 import { networkCopy } from './locales'
 import { BackLink, Badge, Bytes, DateStamp, EmptyState, Notice, ReadError } from '../ui/layout'
 import { Icon } from '../ui/Icon'
-import type { DirectoryRevision, LoadReport, NodeBuild, NodeSnapshot, NodeSpec, NodeState, PoolLoad, PolicyChange, PublicConnectionLoad, RelayNode } from './model'
+import type {
+  DirectoryRevision, LoadReport, NodeBuild, NodeDetails, NodeSnapshot, NodeSpec, NodeState,
+  PoolLoad, PolicyChange, PublicConnectionLoad,
+} from './model'
 
 type BadgeTone = 'neutral' | 'good' | 'warning' | 'info'
 
@@ -76,18 +81,18 @@ function NodeVersionDetail({ build }: { build: NodeBuild | undefined }) {
   </span>
 }
 
-function relayPolicyStatus(node: RelayNode, t: typeof networkCopy.en): { tone: BadgeTone; label: string } {
-  if (servesRelay(node)) {
-    return {
-      tone: node.admission === 'accepting' ? 'good' : 'warning',
-      label: t.admissions[node.admission],
-    }
+function relayPolicyStatus(node: NodeDetails, t: typeof networkCopy.en): { tone: BadgeTone; label: string } {
+  if (node.state === 'disabled') {
+    return { tone: 'neutral', label: policyConfirmed(node) ? t.admissions.disabled : t.disableUnconfirmed }
   }
-  if (node.state === 'disabled') return { tone: 'warning', label: t.admissions.disabled }
-  return { tone: 'neutral', label: t.stunOnly }
+  if (!servesRelay(node)) return { tone: 'neutral', label: t.stunOnly }
+  return {
+    tone: node.admission === 'accepting' ? 'good' : 'warning',
+    label: t.admissions[node.admission],
+  }
 }
 
-function RelayPolicyCell({ node }: { node: RelayNode }) {
+function RelayPolicyCell({ node }: { node: NodeDetails }) {
   const t = useCopy(networkCopy)
   const status = relayPolicyStatus(node, t)
   const access = node.anonymous ? t.anonymousAllowed : t.accountRequired
@@ -97,9 +102,8 @@ function RelayPolicyCell({ node }: { node: RelayNode }) {
 
 function DirectoryStatus({ directory, listed, state }: { directory: DirectoryRevision; listed: boolean; state: NodeState }) {
   const t = useCopy(networkCopy)
-  const version = listed ? t.directoryVersion(directory.generation, directory.serial) : t.notListed
-  return <><Badge tone={STATE_TONES[state]}>{t.states[state]}</Badge>
-    <small>{version}</small></>
+  return <><Badge tone={listed ? STATE_TONES[state] : 'neutral'}>{listed ? t.states[state] : t.notListed}</Badge>
+    <small>{t.directoryVersion(directory.generation, directory.serial)}</small></>
 }
 
 function Latest({ report, issues, children }: { report: LoadReport | null; issues: NodeIssue[]; children?: ReactNode }) {
@@ -140,7 +144,8 @@ export function Nodes({ fleet, detail }: { fleet: Fleet; detail?: NodeView }) {
   const shared = useCopy(sharedCopy)
   // Keep the operator's filter when stepping into a node and back.
   const [selected, select] = useState<NodeIssue | null>(null)
-  if (detail) return <SelectedNode key={detail.id} {...detail} />
+  const head = directoryHead(fleet.cache)
+  if (detail) return <SelectedNode key={detail.id} head={head} {...detail} />
   const { cache, loadMore, loading, error, pagingError } = fleet
   const { snapshot, listed, directoryFor } = visibleFleet(cache)
   const { entries: nodes, next_cursor: cursor } = snapshot.node_page
@@ -155,7 +160,7 @@ export function Nodes({ fleet, detail }: { fleet: Fleet; detail?: NodeView }) {
     </div>
     {nodes.length > 0 && enroll}</div>
     {error && <Notice feedback={{ kind: 'warning', message: message(networkCopy, 'snapshotStale') }} />}
-    <FleetOverview summary={summary} snapshot={snapshot} />
+    <FleetOverview summary={summary} snapshot={snapshot} head={head} />
     {nodes.length === 0 ? <div className="panel"><EmptyState icon="network" title={t.noNodes}>
       <p>{t.registerHint}</p>{enroll}</EmptyState></div>
       : <><div>
@@ -169,7 +174,7 @@ export function Nodes({ fleet, detail }: { fleet: Fleet; detail?: NodeView }) {
   </div>
 }
 
-function SelectedNode({ node, directory, error, refresh, refreshing, ...actions }: NodeView) {
+function SelectedNode({ node, directory, error, refresh, refreshing, ...actions }: NodeView & { head: DirectoryRevision }) {
   const t = useCopy(networkCopy)
   if (node && directory) return <NodeDetail node={node} directory={directory} {...actions} stale={!!error} />
   return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink><h1>{t.nodeDetails}</h1>
@@ -191,10 +196,14 @@ function NodeSpecFacts({ spec }: { spec: NodeSpec }) {
   </>
 }
 
-type NodeDetailProps = NodeSnapshot & Pick<NodeView, 'api' | 'policySaved' | 'managed'> & { stale: boolean }
+type NodeDetailProps = NodeSnapshot & Pick<NodeView, 'api' | 'policySaved' | 'managed'> & {
+  head: DirectoryRevision
+  stale: boolean
+}
 
-function NodeDetail({ node, directory, api, policySaved, managed, stale }: NodeDetailProps) {
+function NodeDetail({ node, directory, head, api, policySaved, managed, stale }: NodeDetailProps) {
   const { report, spec } = node
+  const applied = reportedPolicyVersion(node)
   const t = useCopy(networkCopy)
   const action = useAction()
   const id = spec.node_key
@@ -208,15 +217,16 @@ function NodeDetail({ node, directory, api, policySaved, managed, stale }: NodeD
     })
   }
   return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink>
-    <h1>{spec.alias}</h1>
+    <div className="section-title">
+      <h1>{spec.alias}</h1>
+      {head.kv_delivery.state !== 'delivered' && <DirectoryBadge head={head} />}
+    </div>
     {stale && <Notice feedback={{ kind: 'warning', message: message(networkCopy, 'snapshotStale') }} />}
     <div className="node-detail-grid"><section className="panel padded"><h2>{t.nodeDetails}</h2>
       <dl className="facts"><NodeSpecFacts spec={spec} />
         <dt>{t.region}</dt><dd>{spec.region}</dd><dt>{t.zone}</dt><dd>{t.zones[spec.zone]}</dd><dt>{t.publicKey}</dt><dd><code>{id}</code></dd>
-        <dt>{t.directory}</dt><dd>
-          <DirectoryStatus directory={directory} listed={directory.listed} state={node.state} />
-          <DeliveryStatus delivery={directory.kv_delivery} />
-        </dd>
+        <dt>{t.directory}</dt><dd><DirectoryStatus directory={directory} listed={directory.listed} state={node.state} /></dd>
+        <dt>{t.appliedPolicy}</dt><dd>{applied === null ? t.policyUnconfirmed : `v${applied}`} / v{node.policy_version}</dd>
         <dt>{t.lastReport}</dt><dd><Latest report={report} issues={issues.filter(issue => issue !== 'recentRefusals')} /></dd>
         {hasRelay && <>
           <dt>{t.averageEgress}</dt><dd><NodeEgress egress={egress} /></dd>
@@ -226,7 +236,6 @@ function NodeDetail({ node, directory, api, policySaved, managed, stale }: NodeD
         </>}
         {report && <><dt>{t.runningVersion}</dt><dd><NodeVersionDetail build={report.build} /></dd>
           {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
-          <dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.policy_version}</dd>
           <dt>{t.residentShares}</dt><dd>{report.load.resident_shares}</dd>
           {hasRelay && report.load.connections && <>
             <ConnectionPool label={t.senderConnections} pool={report.load.connections.senders}

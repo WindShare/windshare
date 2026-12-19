@@ -1,5 +1,5 @@
 .editor { max-width: 44rem; }
-.view > .back-link + h1 { margin-top: .7rem; }
+.view > .back-link + :is(h1, .section-title) { margin-top: .7rem; }
 .workspace > .read-error { margin-bottom: 1.25rem; }
 /* Keep the confirmation in view without moving controls under the pointer. */
 .workspace > .notice.success {
