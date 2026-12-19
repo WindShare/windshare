@@ -148,9 +148,6 @@ func newReceiverExecution(attempt *ReceiverAttempt) *receiverExecution {
 		attachmentDone: make(chan struct{}),
 	}
 	execution.candidateWriter = candidatewriter.New(attempt.ctx, attempt.factory.maxCandidates, func(ctx context.Context, body []byte) (bool, error) {
-		if !canSendCandidate(attempt.peer) {
-			return false, nil
-		}
 		disposition, err := execution.operation.operation.SendCandidate(ctx, body)
 		return err == nil && disposition == protocolsession.OperationDeliver, err
 	})

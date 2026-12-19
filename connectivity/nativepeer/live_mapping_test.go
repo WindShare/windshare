@@ -2,6 +2,7 @@ package nativepeer
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,19 @@ func (g *staggeredGateway) Create(ctx context.Context, req reachability.Request)
 		}
 	}
 	return g.mappedGateway.Create(ctx, req)
+}
+
+type failingGateway struct{ calls atomic.Int32 }
+
+func (g *failingGateway) Create(context.Context, reachability.Request) (reachability.Lease, error) {
+	g.calls.Add(1)
+	return reachability.Lease{}, errors.New("port unreachable")
+}
+func (g *failingGateway) Renew(context.Context, reachability.Request, reachability.Lease) (reachability.Lease, error) {
+	return reachability.Lease{}, errors.New("port unreachable")
+}
+func (g *failingGateway) Delete(context.Context, reachability.Request, reachability.Lease) error {
+	return nil
 }
 
 func TestContentAfterBrowseTricklesBeforeSiblingLeaseCompletes(t *testing.T) {
@@ -62,8 +76,14 @@ func TestContentAfterBrowseTricklesBeforeSiblingLeaseCompletes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pc.Close()
-	mapped := make(chan pion.ICECandidate, 4)
+	primaryEnded := make(chan struct{})
 	pc.OnICECandidate(func(c *pion.ICECandidate) {
+		if c == nil {
+			close(primaryEnded)
+		}
+	})
+	mapped := make(chan pion.ICECandidate, 4)
+	pc.OnSupplementalCandidate(func(c *pion.ICECandidate) {
 		if c != nil && pc.IsMappedCandidate(c.ToJSON().Candidate) {
 			mapped <- *c
 		}
@@ -82,6 +102,11 @@ func TestContentAfterBrowseTricklesBeforeSiblingLeaseCompletes(t *testing.T) {
 	case <-gathered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("initial gathering timed out")
+	}
+	select {
+	case <-primaryEnded:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnICECandidate(nil) did not settle at gathering completion")
 	}
 	config := h.requests[0]
 	if len(config.CurrentMappings()) > 0 {
@@ -136,5 +161,47 @@ func TestContentAfterBrowseTricklesBeforeSiblingLeaseCompletes(t *testing.T) {
 	}
 	if len(config.CurrentMappings()) != 0 {
 		t.Fatal("closed attempt still authorizes mappings")
+	}
+}
+
+func TestMaintenanceAdvancesMultiGatewayFallbackWithoutTickerDelay(t *testing.T) {
+	h := newHarness(t)
+	defer h.native.Close(context.Background())
+	pcp, natpmp, upnp := &failingGateway{}, &failingGateway{}, &mappedGateway{}
+	var elapsed atomic.Int64
+	h.native.config.Now = func() time.Time { return h.now.Add(time.Duration(elapsed.Load())) }
+	h.native.config.Reachability = reachability.New(reachability.Config{
+		Now:      h.native.config.Now,
+		Gateways: []reachability.Gateway{pcp, natpmp, upnp},
+	})
+	h.native.config.Connect = pionpeer.NewPeerConnection
+	req := request(1)
+	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := h.native.NewPeerConnection(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	// Register demand resource in authority before starting maintenance.
+	h.native.Maintain(t.Context())
+	elapsed.Store(int64(reachability.DefaultHeadStart))
+	stopMaint := h.native.RetainMaintenance()
+	defer stopMaint()
+	start := time.Now()
+	h.native.wakeMaintenanceLocked()
+	select {
+	case change := <-changes:
+		if !change.MappingReady {
+			t.Fatalf("unexpected change: %+v", change)
+		}
+	case <-time.After(MaintenanceInterval / 2):
+		t.Fatalf("multi-gateway fallback waited for MaintenanceInterval (elapsed=%v pcp=%d natpmp=%d)",
+			time.Since(start), pcp.calls.Load(), natpmp.calls.Load())
+	}
+	if pcp.calls.Load() == 0 || natpmp.calls.Load() == 0 {
+		t.Fatalf("expected PCP and NAT-PMP fallback before UPnP: pcp=%d natpmp=%d", pcp.calls.Load(), natpmp.calls.Load())
 	}
 }

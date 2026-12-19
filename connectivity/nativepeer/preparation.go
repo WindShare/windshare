@@ -252,8 +252,10 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	}
 	config := pionpeer.AttemptConfig{ProtocolSessionID: p.key.session, PeerPathID: [16]byte(p.key.path), AttemptID: [16]byte(p.request.Binding.AttemptID),
 		NetworkGenerationID: path.generation, ICEProfileID: p.profile.ID(), ICE: iceConfiguration, SocketLease: path.lease, MappedEndpoints: n.mappedLocked(path)}
-	allocation := path.lease
-	config.CurrentMappings = func() []pionpeer.MappedEndpoint { return p.currentMappings(allocation) }
+	if n.config.Reachability != nil || n.automaticReachability {
+		allocation := path.lease
+		config.CurrentMappings = func() []pionpeer.MappedEndpoint { return p.currentMappings(allocation) }
+	}
 	// Release admission capacity synchronously inside Connection.Close so an
 	// immediate retry never observes stale concurrency/active-time accounting
 	// while a candidate observation or concurrent Close is still in flight.
@@ -289,11 +291,12 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	if connection == nil {
 		return nil, errors.New("native provider returned no connection")
 	}
-	if ctx.Err() != nil || p.ctx.Err() != nil {
+	n.mu.Lock()
+	if ctx.Err() != nil || p.ctx.Err() != nil || n.closed || n.paths[p.key] != p.path || p.path.retired {
+		n.mu.Unlock()
 		_ = connection.Close()
 		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
 	}
-	n.mu.Lock()
 	p.refreshMappings = connection.RefreshMappings
 	n.mu.Unlock()
 	return connection, nil

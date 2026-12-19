@@ -28,7 +28,7 @@ func (s *candidateSubscription) handle(event candidateEvent) {
 		s.endTrickle()
 		return
 	case mappingsChanged:
-		s.refreshMappings()
+		s.connection.refreshMappings()
 		return
 	case hostProbeCompleted:
 		s.pending--
@@ -37,7 +37,7 @@ func (s *candidateSubscription) handle(event candidateEvent) {
 		s.pionEnded = true
 		// Cover a gateway reply before callback installation or before its
 		// matching host arrived, without waiting on any outstanding STUN probe.
-		s.refreshMappings()
+		s.connection.refreshMappings()
 	}
 	if s.pionEnded && s.pending == 0 {
 		if !s.profileUncertain {
@@ -48,7 +48,7 @@ func (s *candidateSubscription) handle(event candidateEvent) {
 }
 
 func (s *candidateSubscription) emit(candidate *pion.ICECandidate) {
-	if s.observe(func() { s.connection.observeCandidate(candidate) }) && s.callback != nil && s.connection.CanTrickle() {
+	if s.observe(func() { s.connection.observeCandidate(candidate) }) && s.callback != nil {
 		s.callback(candidate)
 	}
 }
@@ -63,12 +63,8 @@ func (s *candidateSubscription) gather(candidate *pion.ICECandidate) {
 		return
 	}
 	local := netip.AddrPortFrom(ip.Unmap(), host.Port)
-	if s.connection.request.CurrentMappings != nil && s.callback != nil &&
-		(host.Protocol == pion.ICEProtocolUDP || (host.Protocol == pion.ICEProtocolTCP && host.TCPType == "passive")) {
-		if s.hosts == nil {
-			s.hosts = make(map[hostEndpoint]pion.ICECandidate)
-		}
-		s.hosts[hostEndpoint{local, host.Protocol.String()}] = host
+	if host.Protocol == pion.ICEProtocolUDP || (host.Protocol == pion.ICEProtocolTCP && host.TCPType == "passive") {
+		s.connection.recordSupplementalHost(hostEndpoint{local, host.Protocol.String()}, host)
 	}
 	if host.Protocol == pion.ICEProtocolUDP && s.connection.mux != nil {
 		s.startProbes(local, &host)
@@ -118,10 +114,11 @@ func (s *candidateSubscription) recordProbe(result *hostProbeResult) {
 }
 
 func (s *candidateSubscription) emitMapping(mapping MappedEndpoint, host *pion.ICECandidate) {
-	if !s.seen[mapping] {
-		if candidate, ok := synthesizeMappedCandidate(mapping, host.SDPMid, host.SDPMLineIndex); ok {
-			s.seen[mapping] = true
-			s.emit(candidate)
-		}
+	if s.seen[mapping] || !s.connection.claimInitialMapping(mapping) {
+		return
+	}
+	if candidate, ok := synthesizeMappedCandidate(mapping, host.SDPMid, host.SDPMLineIndex); ok {
+		s.seen[mapping] = true
+		s.emit(candidate)
 	}
 }

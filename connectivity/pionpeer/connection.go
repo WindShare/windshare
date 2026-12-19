@@ -30,13 +30,41 @@ type MappedEndpoint struct {
 	Protocol string
 }
 
+var (
+	errUnsupportedMappedProtocol = errors.New("unsupported mapped endpoint protocol")
+	errInvalidMappedTranslation  = errors.New("mapped endpoint does not belong to attempt socket")
+)
+
 func (m MappedEndpoint) validTranslation() bool {
-	return m.External.IsValid() && m.External.Port() != 0 && m.External != m.Local &&
+	return m.Local.IsValid() && m.Local.Port() != 0 &&
+		m.External.IsValid() && m.External.Port() != 0 && m.External != m.Local &&
 		m.External.Addr().Is4() == m.Local.Addr().Is4()
 }
 
+func normalizeMappedEndpoint(endpoint MappedEndpoint) (MappedEndpoint, error) {
+	protocol := endpoint.Protocol
+	if protocol == "" {
+		protocol = "udp"
+	}
+	if protocol != "udp" && protocol != "tcp" {
+		return MappedEndpoint{}, errUnsupportedMappedProtocol
+	}
+	if !endpoint.Local.IsValid() || !endpoint.External.IsValid() {
+		return MappedEndpoint{}, errInvalidMappedTranslation
+	}
+	normalized := MappedEndpoint{
+		Local:    netip.AddrPortFrom(endpoint.Local.Addr().Unmap(), endpoint.Local.Port()),
+		External: netip.AddrPortFrom(endpoint.External.Addr().Unmap(), endpoint.External.Port()),
+		Protocol: protocol,
+	}
+	if !normalized.validTranslation() {
+		return MappedEndpoint{}, errInvalidMappedTranslation
+	}
+	return normalized, nil
+}
+
 // AttemptConfig snapshots startup inputs. CurrentMappings is the only live
-// source of additional translations for those same sockets.
+// source of supplemental gateway translations for those same sockets.
 type AttemptConfig struct {
 	ProtocolSessionID   [16]byte
 	PeerPathID          [16]byte
@@ -46,8 +74,8 @@ type AttemptConfig struct {
 	ICE                 iceconfig.Connection
 	SocketLease         *socketauthority.Lease
 	MappedEndpoints     []MappedEndpoint
-	// CurrentMappings revalidates the attempt's lease after a gateway wake.
-	// A direct connection can gain content demand after speculative gathering.
+	// CurrentMappings revalidates the attempt's lease after a gateway wake so
+	// late UDP or passive TCP mappings can be delivered via OnSupplementalCandidate.
 	CurrentMappings func() []MappedEndpoint
 	Observe         func(Event)
 	// OnClosed runs once synchronously inside Close after physical teardown and
@@ -240,7 +268,7 @@ func (c *Connection) observe(milestone, state string) {
 func (c *Connection) OnICEConnectionStateChange(callback func(pion.ICEConnectionState)) {
 	c.PeerConnection.OnICEConnectionStateChange(func(state pion.ICEConnectionState) {
 		if state != pion.ICEConnectionStateNew && state != pion.ICEConnectionStateChecking {
-			c.stopTrickle()
+			c.stopSupplementalMappings("ice_" + state.String())
 		}
 		c.observe("ice", state.String())
 		if callback != nil {
@@ -261,7 +289,7 @@ func (c *Connection) Close() error {
 	c.closeOnce.Do(func() {
 		c.candidateMu.Lock()
 		c.closed = true
-		c.candidates.replace(nil)
+		c.candidates.close()
 		c.candidateMu.Unlock()
 		if c.beforeClose != nil {
 			c.beforeClose()
@@ -317,29 +345,21 @@ func (c *Connection) SelectedPair() (PairFacts, bool) {
 func mapAttemptEndpoints(requested []MappedEndpoint, endpoints, tcpEndpoints []netip.AddrPort) ([]MappedEndpoint, error) {
 	mapped := make([]MappedEndpoint, 0, len(requested))
 	for _, endpoint := range requested {
-		protocol := endpoint.Protocol
-		if protocol == "" {
-			protocol = "udp"
+		normalized, err := normalizeMappedEndpoint(endpoint)
+		if err != nil {
+			return nil, err
 		}
 		bases := endpoints
-		switch protocol {
-		case "tcp":
+		if normalized.Protocol == "tcp" {
 			if len(tcpEndpoints) == 0 {
 				continue
 			}
 			bases = tcpEndpoints
-		case "udp":
-		default:
-			return nil, errors.New("unsupported mapped endpoint protocol")
 		}
-		if !slices.Contains(bases, endpoint.Local) || !endpoint.validTranslation() {
-			return nil, errors.New("mapped endpoint does not belong to attempt socket")
+		if !slices.Contains(bases, normalized.Local) {
+			return nil, errInvalidMappedTranslation
 		}
-		mapped = append(mapped, MappedEndpoint{
-			Local:    netip.AddrPortFrom(endpoint.Local.Addr().Unmap(), endpoint.Local.Port()),
-			External: netip.AddrPortFrom(endpoint.External.Addr().Unmap(), endpoint.External.Port()),
-			Protocol: protocol,
-		})
+		mapped = append(mapped, normalized)
 	}
 	return mapped, nil
 }

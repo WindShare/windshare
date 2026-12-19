@@ -87,7 +87,7 @@ func (operation *blockedCandidateOperation) SendCandidate(ctx context.Context, b
 	}
 }
 
-func TestNominationDropsQueuedCandidatesBeforeChannelOpen(t *testing.T) {
+func TestSupplementalCandidatesDeliveredBeforeChannelOpenAndStoppedAfterOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var operation *blockedCandidateOperation
 		h := newReceiverHarness(t, func(_ *ReceiverFactoryConfig, signaling *receiverTestSignaling) {
@@ -101,20 +101,29 @@ func TestNominationDropsQueuedCandidatesBeforeChannelOpen(t *testing.T) {
 		})
 		defer h.attempt.Close()
 		h.answer(t)
-		candidate := pion.ICECandidate{Foundation: "1", Priority: 1, Address: "10.0.0.8", Port: 43000,
+		host := pion.ICECandidate{Foundation: "1", Priority: 1, Address: "10.0.0.8", Port: 43000,
 			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1}
-		h.peer.emitCandidate(&candidate)
+		h.peer.emitCandidate(&host)
 		receiveTest(t, operation.started)
-		candidate.Port++
-		h.peer.emitCandidate(&candidate)
-		synctest.Wait()
-		h.peer.nominated.Store(true)
+		// Emit a late gateway-mapped supplemental candidate while the initial host send is in flight.
+		mapped := pion.ICECandidate{Foundation: "2", Priority: 2, Address: "203.0.113.10", Port: 54321,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1,
+			RelatedAddress: "10.0.0.8", RelatedPort: 43000}
+		h.peer.emitSupplementalCandidate(&mapped, true)
 		close(operation.release)
 		synctest.Wait()
-		if got := operation.sendCalls.Load(); got != 1 {
-			t.Fatalf("candidate sent after nomination: %d calls", got)
+		if got := operation.sendCalls.Load(); got != 2 {
+			t.Fatalf("expected both host and supplemental mapped candidate to be sent before Open, got %d calls", got)
 		}
 		h.openAndAwaitLane(t)
+		// After DataChannel Open, local candidate emission is stopped cleanly.
+		afterOpen := mapped
+		afterOpen.Port++
+		h.peer.emitSupplementalCandidate(&afterOpen, true)
+		synctest.Wait()
+		if got := operation.sendCalls.Load(); got != 2 {
+			t.Fatalf("supplemental candidate sent after DataChannel Open: %d calls", got)
+		}
 		_ = h.admittedOwner.Close()
 	})
 }
@@ -237,6 +246,60 @@ func testSenderAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	if channel.State() != framechannel.Open {
 		t.Fatal("retiring blocked signaling closed the admitted channel")
 	}
+}
+
+func TestSenderSupplementalCandidatesDeliveredBeforeOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := newTestPeerConnection()
+		channel := newTestPeerChannel()
+		session := newTestPeerSession(141)
+		factory := mustTestFactory(t, Config{
+			PeerConnections: PeerConnectionFactoryFunc(func(pion.Configuration) (PeerConnection, error) {
+				return peer, nil
+			}),
+			DataChannels: DataChannelAdapterFunc(func(*pion.DataChannel) (PeerDataChannel, error) {
+				return channel, nil
+			}),
+		})
+		attempt := newPeerAttempt(peerAttemptConfig{
+			factory: factory, session: session, operation: testPeerOperation(testOperationID(142)),
+			offer:  v2signal.Offer{Binding: testBinding(143), SDP: "v=0\r\ns=receiver\r\n"},
+			onDone: func(*peerAttempt, error) {},
+		})
+		var work sync.WaitGroup
+		work.Add(1)
+		attempt.start(context.Background(), &work, turnsession.OfferGrant{})
+		t.Cleanup(func() {
+			attempt.stop(context.Canceled)
+			_ = channel.Close()
+			receiveTest(t, attempt.done)
+			work.Wait()
+			select {
+			case owner := <-session.ownedAdmissions:
+				_ = owner.Close()
+			default:
+			}
+		})
+		// Drain initial answer.
+		receiveTest(t, session.controls)
+		mapped := pion.ICECandidate{
+			Foundation: "2", Priority: 2, Address: "203.0.113.10", Port: 54321,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1,
+			RelatedAddress: "10.0.0.8", RelatedPort: 43000,
+		}
+		peer.emitSupplementalCandidate(&mapped, true)
+		control := receiveTest(t, session.controls)
+		if control.kind != protocolsession.MessagePeerCandidate {
+			t.Fatalf("expected MessagePeerCandidate, got %v", control.kind)
+		}
+		decoded, err := v2signal.DecodeCandidate(control.body)
+		if err != nil || decoded.Candidate != mapped.ToJSON().Candidate {
+			t.Fatalf("unexpected supplemental candidate body: %+v err=%v", decoded, err)
+		}
+		peer.emitDataChannel(&pion.DataChannel{})
+		receiveTest(t, session.admissions)
+		receiveTest(t, attempt.done)
+	})
 }
 
 type uncertainCandidateOperation struct {

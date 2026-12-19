@@ -3,6 +3,7 @@ package pionpeer
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,7 @@ func testLateMapping(t *testing.T, protocol string) {
 	lease := testLease(t, authority, 2, address)
 	var current atomic.Pointer[MappedEndpoint]
 	gathered := make(chan struct{})
+	closedWindow := make(chan struct{}, 1)
 	right, err := NewPeerConnection(pion.Configuration{}, AttemptConfig{
 		ProtocolSessionID: lease.SessionID(), NetworkGenerationID: 1, PeerPathID: lease.PathID(), SocketLease: lease,
 		allowLoopback: true,
@@ -36,8 +38,14 @@ func testLateMapping(t *testing.T, protocol string) {
 			return nil
 		},
 		Observe: func(e Event) {
-			if e.Milestone == GatheringComplete {
+			switch e.Milestone {
+			case GatheringComplete:
 				close(gathered)
+			case SupplementalMappingClosed:
+				select {
+				case closedWindow <- struct{}{}:
+				default:
+				}
 			}
 		},
 	})
@@ -49,14 +57,15 @@ func testLateMapping(t *testing.T, protocol string) {
 	right.OnDataChannel(func(channel *pion.DataChannel) {
 		channel.OnMessage(func(message pion.DataChannelMessage) { received <- string(message.Data) })
 	})
-	mapped := make(chan pion.ICECandidateInit, 2)
-	ended := make(chan struct{})
+	gatheringEnded := make(chan struct{})
 	right.OnICECandidate(func(c *pion.ICECandidate) {
 		if c == nil {
-			close(ended)
-			return
+			close(gatheringEnded)
 		}
-		if right.IsMappedCandidate(c.ToJSON().Candidate) {
+	})
+	mapped := make(chan pion.ICECandidateInit, 2)
+	right.OnSupplementalCandidate(func(c *pion.ICECandidate) {
+		if c != nil && right.IsMappedCandidate(c.ToJSON().Candidate) {
 			mapped <- c.ToJSON()
 		}
 	})
@@ -83,7 +92,10 @@ func testLateMapping(t *testing.T, protocol string) {
 	if err = right.SetLocalDescription(answer); err != nil {
 		t.Fatal(err)
 	}
+	// OnICECandidate(nil) must still settle at gathering completion rather than
+	// hanging on ICE nomination when CurrentMappings is configured.
 	await(t, gathered)
+	await(t, gatheringEnded)
 	answer = *right.LocalDescription()
 	if strings.Contains(answer.SDP, "a=end-of-candidates") {
 		t.Fatal("no-STUN answer closed a live mapping window")
@@ -97,14 +109,19 @@ func testLateMapping(t *testing.T, protocol string) {
 	mapping := lateForwarder(t, lease, protocol)
 	current.Store(&mapping)
 	right.RefreshMappings()
-	if err = left.AddICECandidate(await(t, mapped)); err != nil {
+	advertised := await(t, mapped)
+	if err = left.AddICECandidate(advertised); err != nil {
 		t.Fatal(err)
 	}
 	payloadHandshake{sender: left, channel: channel, opened: opened, received: received}.verify(t)
-	await(t, ended)
+	await(t, closedWindow)
 	pair, ok := left.SelectedPair()
-	if !ok || pair.Protocol != protocol || pair.RemotePort != mapping.External.Port() || right.CanTrickle() {
-		t.Fatalf("wrong selected pair or trickle still enabled: %+v", pair)
+	if !ok || pair.Protocol != protocol || pair.RemotePort != mapping.External.Port() {
+		t.Fatalf("wrong selected pair: %+v", pair)
+	}
+	// Supplemental mapping provenance must remain consistent after nomination.
+	if !right.IsMappedCandidate(advertised.Candidate) {
+		t.Fatal("supplemental mapping lost mapped provenance after nomination")
 	}
 }
 
@@ -130,28 +147,41 @@ func lateForwarder(t *testing.T, lease *socketauthority.Lease, protocol string) 
 	return MappedEndpoint{Local: local, External: fw.LocalAddr().(*net.UDPAddr).AddrPort(), Protocol: protocol}
 }
 
-func TestLiveMappingsFollowHostsAndCloseAtNomination(t *testing.T) {
+func TestSupplementalMappingsPreserveGatheringAndNormalize(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		peer := lifecyclePeer(t, nil)
 		udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: netip.MustParseAddrPort("203.0.113.1:4000"), Protocol: "udp"}
 		tcp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2001"), External: netip.MustParseAddrPort("203.0.113.1:5000"), Protocol: "tcp"}
-		mappings := []MappedEndpoint{udp}
+		// Exercise normalization parity: empty protocol defaults to "udp" and IPv4-in-IPv6 unmaps.
+		unnormalizedUDP := MappedEndpoint{
+			Local:    netip.MustParseAddrPort("[::ffff:192.0.2.2]:2000"),
+			External: netip.MustParseAddrPort("[::ffff:203.0.113.1]:4000"),
+		}
+		mappings := []MappedEndpoint{unnormalizedUDP}
 		peer.request.CurrentMappings = func() []MappedEndpoint { return mappings }
-		var gathered, ends, discovered int
+		var gathered, discovered, rejected, closedEvents, candidateObs int
 		peer.request.Observe = func(e Event) {
 			switch e.Milestone {
 			case GatheringComplete:
 				gathered++
 			case HostSTUNDiscovered:
 				discovered++
+			case SupplementalMappingRejected:
+				rejected++
+			case SupplementalMappingClosed:
+				closedEvents++
+			case "candidate":
+				candidateObs++
 			}
 		}
-		var advertised []*pion.ICECandidate
+		var primaryEnds int
 		peer.OnICECandidate(func(c *pion.ICECandidate) {
 			if c == nil {
-				ends++
-				return
+				primaryEnds++
 			}
+		})
+		var advertised []*pion.ICECandidate
+		peer.OnSupplementalCandidate(func(c *pion.ICECandidate) {
 			if peer.IsMappedCandidate(c.ToJSON().Candidate) {
 				advertised = append(advertised, c)
 			}
@@ -165,8 +195,8 @@ func TestLiveMappingsFollowHostsAndCloseAtNomination(t *testing.T) {
 		peer.candidates.receive(listener)
 		peer.candidates.receive(nil)
 		synctest.Wait()
-		if gathered != 1 || ends != 0 || len(advertised) != 1 || advertised[0].SDPMid != "data" || advertised[0].SDPMLineIndex != 2 {
-			t.Fatalf("early mapping lost, or gathering ended trickle: %+v", advertised)
+		if gathered != 1 || primaryEnds != 1 || len(advertised) != 1 || advertised[0].SDPMid != "data" || advertised[0].SDPMLineIndex != 2 {
+			t.Fatalf("gathering end or early supplemental mapping broken: gathered=%d primaryEnds=%d advertised=%+v", gathered, primaryEnds, advertised)
 		}
 		wrongBase, wrongProtocol, wrongFamily := udp, tcp, udp
 		wrongBase.Local = netip.MustParseAddrPort("192.0.2.9:2000")
@@ -176,15 +206,80 @@ func TestLiveMappingsFollowHostsAndCloseAtNomination(t *testing.T) {
 		peer.RefreshMappings()
 		peer.RefreshMappings()
 		synctest.Wait()
-		if len(advertised) != 2 || advertised[1].TCPType != "passive" || advertised[1].Port != tcp.External.Port() {
-			t.Fatalf("mapping duplicate or wrong socket: %+v", advertised)
+		if len(advertised) != 2 || advertised[1].TCPType != "passive" || advertised[1].Port != tcp.External.Port() || rejected != 3 {
+			t.Fatalf("mapping duplicate, wrong socket, or missing rejection observation: advertised=%+v rejected=%d", advertised, rejected)
 		}
-		peer.stopTrickle()
+		obsBeforeStop := candidateObs
+		peer.stopSupplementalMappings(supplementalStopReasonSelectedPair)
+		extra := MappedEndpoint{Local: udp.Local, External: netip.MustParseAddrPort("203.0.113.1:6000"), Protocol: "udp"}
+		mappings = []MappedEndpoint{extra}
 		peer.RefreshMappings()
 		synctest.Wait()
-		s := peer.candidates.current
-		if ends != 1 || gathered != 1 || discovered != 0 || len(advertised) != 2 || s.callback != nil || s.hosts != nil || s.seen != nil {
-			t.Fatalf("ends=%d gathered=%d discovered=%d candidates=%d", ends, gathered, discovered, len(advertised))
+		d := &peer.candidates
+		if closedEvents != 1 || gathered != 1 || discovered != 0 || len(advertised) != 2 || candidateObs != obsBeforeStop ||
+			d.supplementalCallback != nil || d.hosts != nil || d.supplementalSeen != nil {
+			t.Fatalf("post-stop state mismatch: closed=%d gathered=%d discovered=%d candidates=%d obs=%d/%d",
+				closedEvents, gathered, discovered, len(advertised), candidateObs, obsBeforeStop)
+		}
+		for _, cand := range advertised {
+			if !peer.IsMappedCandidate(cand.ToJSON().Candidate) {
+				t.Fatalf("IsMappedCandidate lost provenance after stop for %v", cand)
+			}
+		}
+	})
+}
+
+func TestSupplementalMappingsSurviveOnICECandidateReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := lifecyclePeer(t, nil)
+		udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: netip.MustParseAddrPort("203.0.113.1:4000"), Protocol: "udp"}
+		var mappings []MappedEndpoint
+		peer.request.CurrentMappings = func() []MappedEndpoint { return mappings }
+		var primaryEnds, replacedEnds int
+		peer.OnICECandidate(func(c *pion.ICECandidate) {
+			if c == nil {
+				primaryEnds++
+			}
+		})
+		var got []uint16
+		peer.OnSupplementalCandidate(func(c *pion.ICECandidate) { got = append(got, c.Port) })
+		peer.candidates.receive(lifecycleHost(2000))
+		synctest.Wait()
+		// Replacing OnICECandidate after a host was gathered must not discard captured hosts.
+		peer.OnICECandidate(func(c *pion.ICECandidate) {
+			if c == nil {
+				replacedEnds++
+			}
+		})
+		peer.candidates.receive(nil)
+		synctest.Wait()
+		if primaryEnds != 0 || replacedEnds != 1 {
+			t.Fatalf("OnICECandidate handoff broke gathering end: primary=%d replaced=%d", primaryEnds, replacedEnds)
+		}
+		mappings = []MappedEndpoint{udp}
+		peer.RefreshMappings()
+		synctest.Wait()
+		if !slices.Equal(got, []uint16{4000}) {
+			t.Fatalf("supplemental mapping lost after OnICECandidate replacement: %v", got)
+		}
+	})
+}
+
+func TestSupplementalCallbackInstalledAfterGatheringReceivesReadyMappings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := lifecyclePeer(t, nil)
+		udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: netip.MustParseAddrPort("203.0.113.1:4000"), Protocol: "udp"}
+		peer.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{udp} }
+		// Gather while OnICECandidate has nil callback (the constructor default).
+		peer.OnICECandidate(nil)
+		peer.candidates.receive(lifecycleHost(2000))
+		peer.candidates.receive(nil)
+		synctest.Wait()
+		var got []uint16
+		peer.OnSupplementalCandidate(func(c *pion.ICECandidate) { got = append(got, c.Port) })
+		synctest.Wait()
+		if !slices.Equal(got, []uint16{4000}) {
+			t.Fatalf("late OnSupplementalCandidate missed already-ready mapping: %v", got)
 		}
 	})
 }

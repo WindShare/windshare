@@ -487,7 +487,7 @@ func (attempt *ReceiverAttempt) registerCallbacks() {
 	sink := attempt.callbackSink
 	binding := attempt.binding
 	transport := attempt.channel
-	attempt.peer.OnICECandidate(func(candidate *pion.ICECandidate) {
+	handleCandidate := func(candidate *pion.ICECandidate) {
 		if !accept(candidate) {
 			return
 		}
@@ -500,7 +500,9 @@ func (attempt *ReceiverAttempt) registerCallbacks() {
 				UsernameFragment: value.UsernameFragment,
 			},
 		})
-	})
+	}
+	attempt.peer.OnICECandidate(handleCandidate)
+	observeSupplementalCandidates(attempt.peer, handleCandidate)
 	attempt.peer.OnConnectionStateChange(func(state pion.PeerConnectionState) {
 		if state == pion.PeerConnectionStateFailed {
 			transport.Fail(errPeerConnectionFailed)

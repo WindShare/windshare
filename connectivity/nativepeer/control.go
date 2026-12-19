@@ -44,16 +44,18 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 	path.remoteGeneration = control.NetworkGenerationID
 	switch control.Kind {
 	case protocolsession.PeerPathDemand:
+		now := n.config.Now()
+		wasActive := path.content && (!path.remoteDemand || (now.Before(path.remoteExpires) && now.Before(path.holdUntil)))
 		changed := path.content != (control.HoldFor > 0)
 		path.remoteDemand = true
-		path.remoteExpires = n.config.Now().Add(control.ValidFor)
+		path.remoteExpires = now.Add(control.ValidFor)
 		path.content = control.HoldFor > 0
-		path.holdUntil = n.config.Now().Add(control.HoldFor)
+		path.holdUntil = now.Add(control.HoldFor)
 		if changed {
 			n.observeLifecycleLocked(key, path, DemandChanged, 0)
 		}
 		n.refreshDemandLocked(key, path)
-		if changed && path.content && path.lease != nil {
+		if (changed || !wasActive) && path.content && path.lease != nil {
 			if !path.direct {
 				path.refreshMappingsLocked()
 			}
@@ -231,7 +233,12 @@ func (n *NativePeerConnectivity) runReachabilityReconciler(ctx context.Context, 
 			if ctx.Err() != nil {
 				return
 			}
-			n.reconcileReachability(ctx)
+			// Advance multi-gateway fallback (e.g. PCP -> NAT-PMP -> UPnP)
+			// through the maintenance loop without waiting an idle ticker
+			// interval between failed gateway probes.
+			if n.reconcileReachability(ctx) && ctx.Err() == nil {
+				n.wakeMaintenanceLocked()
+			}
 		}
 	}
 }

@@ -332,17 +332,18 @@ func (n *NativePeerConnectivity) refreshUnavailable() {
 	}
 }
 
-func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) {
+func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) bool {
 	n.mu.Lock()
 	authority := n.config.Reachability
 	n.mu.Unlock()
+	moreFallback := false
 	if authority != nil {
-		authority.ReconcileWithUpdates(ctx, n.mappingAvailable)
+		moreFallback = authority.Reconcile(ctx, n.mappingAvailable)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed {
-		return
+		return false
 	}
 	for key, path := range n.paths {
 		mapped := n.hasMappingLocked(path)
@@ -351,6 +352,7 @@ func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) {
 		}
 		path.mapped = mapped
 	}
+	return moreFallback
 }
 func notify(path *pathResources, change Change) {
 	select {

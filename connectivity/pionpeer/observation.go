@@ -9,9 +9,11 @@ import (
 )
 
 const (
-	HostSTUNDiscovered = "stun_host_port_discovered"
-	GatheringComplete  = "gathering_complete"
-	ProviderClosed     = "provider_closed"
+	HostSTUNDiscovered          = "stun_host_port_discovered"
+	GatheringComplete           = "gathering_complete"
+	ProviderClosed              = "provider_closed"
+	SupplementalMappingRejected = "supplemental_mapping_rejected"
+	SupplementalMappingClosed   = "supplemental_mapping_closed"
 )
 
 type CandidateFacts struct {
@@ -42,7 +44,7 @@ func (c *Connection) IsMappedCandidate(raw string) bool {
 	}
 	c.candidates.mu.Lock()
 	defer c.candidates.mu.Unlock()
-	return matchesMapping(candidate, addrPort, c.candidates.supplemental)
+	return matchesMapping(candidate, addrPort, c.candidates.admittedMappings)
 }
 
 func matchesMapping(candidate ice.Candidate, addrPort netip.AddrPort, mappings []MappedEndpoint) bool {
@@ -131,7 +133,7 @@ func synthesizeMappedCandidate(endpoint MappedEndpoint, sdpMid string, sdpMLineI
 
 func (c *Connection) observeSelectedPair(pair *pion.ICECandidatePair) {
 	if pair != nil {
-		c.stopTrickle()
+		c.stopSupplementalMappings(supplementalStopReasonSelectedPair)
 	}
 	if c.request.Observe == nil || pair == nil {
 		return

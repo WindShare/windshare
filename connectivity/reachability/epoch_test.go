@@ -29,15 +29,15 @@ func TestRestartInvalidatesOlderGatewayFacts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(10 * time.Second)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if len(a.Facts()) != 2 || g.renews != 2 {
 		t.Fatal("gateway restart did not reacquire all old resources")
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if g.renews != 2 {
 		t.Fatal("fresh epoch invalidated by sibling renewal")
 	}
@@ -56,16 +56,16 @@ func TestDiscoveryCompletingDuringProbeIsNotLost(t *testing.T) {
 	if err := a.SetDemand(testDemand(now)); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
 	done := make(chan struct{})
-	go func() { defer close(done); a.Reconcile(context.Background()) }()
+	go func() { defer close(done); a.Reconcile(context.Background(), nil) }()
 	<-started
 	a.RefreshUnavailable()
 	close(release)
 	<-done
 	g.create = nil
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if g.creates != 2 || len(a.Facts()) != 1 {
 		t.Fatal("inflight discovery wake lost")
 	}

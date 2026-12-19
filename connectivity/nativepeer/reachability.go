@@ -68,16 +68,20 @@ func (n *NativePeerConnectivity) mappedLocked(path *pathResources) []pionpeer.Ma
 	return mapped
 }
 
-// The path-level MappingReady edge is for retry scheduling. Each new lease
-// (e.g. TCP after UDP) can also improve an already running ICE checklist.
-func (n *NativePeerConnectivity) mappingAvailable(endpoint reachability.Endpoint) {
+// The path-level MappingReady edge is for retry scheduling. Each new external
+// mapping (e.g. TCP after UDP) can also supplement an already checking ICE
+// attempt.
+func (n *NativePeerConnectivity) mappingAvailable(fact reachability.Fact) {
+	if fact.Scope.Remote.IsValid() || fact.External == fact.Endpoint.Local {
+		return
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed || endpoint.Generation != n.generation {
+	if n.closed || fact.Endpoint.Generation != n.generation {
 		return
 	}
 	for _, path := range n.paths {
-		if path.retired || path.direct || !path.content || !slices.Contains(n.pathEndpointsLocked(path), endpoint) {
+		if path.retired || path.direct || !path.content || !slices.Contains(n.pathEndpointsLocked(path), fact.Endpoint) {
 			continue
 		}
 		path.refreshMappingsLocked()

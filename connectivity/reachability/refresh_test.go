@@ -19,21 +19,21 @@ func TestDiscoveryRefreshIsOnlyForUnavailableDemand(t *testing.T) {
 	if err := a.SetDemand(testDemand(now)); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(context.Background())
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
+	a.Reconcile(context.Background(), nil)
 	if g.creates != 1 {
 		t.Fatal("unbounded gateway retry")
 	}
 	available = true
 	a.RefreshUnavailable()
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if g.creates != 2 || len(a.Facts()) != 1 {
 		t.Fatal("catalog change did not retry unavailable resource")
 	}
 	a.RefreshUnavailable()
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if g.creates != 2 {
 		t.Fatal("catalog change replaced held lease")
 	}

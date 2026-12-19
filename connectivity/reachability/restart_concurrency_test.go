@@ -71,23 +71,23 @@ func TestRestartCannotBeOverwrittenByInflightOldEpoch(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			a.Reconcile(context.Background())
+			a.Reconcile(context.Background(), nil)
 			now = now.Add(DefaultHeadStart)
-			a.Reconcile(context.Background())
+			a.Reconcile(context.Background(), nil)
 			if mode == "creation" {
 				if err := a.SetDemand(second); err != nil {
 					t.Fatal(err)
 				}
-				a.Reconcile(context.Background())
+				a.Reconcile(context.Background(), nil)
 			}
 			now = now.Add(10 * time.Second)
 			maintenance = true
-			a.Reconcile(context.Background())
+			a.Reconcile(context.Background(), nil)
 			if facts := a.Facts(); len(facts) != 1 || facts[0].Endpoint != first.Endpoint {
 				t.Fatal("late pre-restart reply resurrected mapping", facts)
 			}
 			fresh = true
-			a.Reconcile(context.Background())
+			a.Reconcile(context.Background(), nil)
 			if len(a.Facts()) != 2 {
 				t.Fatal("superseded resource was not reacquired")
 			}

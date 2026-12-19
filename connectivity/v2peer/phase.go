@@ -730,10 +730,12 @@ func observePeerICE(peer any, lifecycle *peerPhaseLifecycle) {
 	}
 }
 
-// A candidate can wait behind relay traffic while ICE nominates a pair.
-func canSendCandidate(peer any) bool {
-	window, ok := peer.(interface{ CanTrickle() bool })
-	return !ok || window.CanTrickle()
+func observeSupplementalCandidates(peer any, callback func(*pion.ICECandidate)) {
+	if source, ok := peer.(interface {
+		OnSupplementalCandidate(func(*pion.ICECandidate))
+	}); ok {
+		source.OnSupplementalCandidate(callback)
+	}
 }
 
 func candidateAdmission(peer any, limit int) func(*pion.ICECandidate) bool {
