@@ -1,3 +1,4 @@
+import { invalidateWall } from '../public-wall'
 import type { DonationsEnv } from '../env'
 import {
   MAX_WEBHOOK_BODY_BYTES,
@@ -94,6 +95,7 @@ async function commitDonationToWall(
   nowSec: number,
 ): Promise<CommitDonationResult> {
   const result = await getDonationWallStub(env).commitDonation(input, nowSec)
+  invalidateWall(env)
   logCommitResult(result)
   return result
 }
@@ -105,6 +107,7 @@ export async function commitDonationsBatchToWall(
 ): Promise<CommitDonationResult[]> {
   if (inputs.length === 0) return []
   const results = await getDonationWallStub(env).commitDonationsBatch(inputs, nowSec)
+  invalidateWall(env)
   for (const result of results) {
     logCommitResult(result)
   }

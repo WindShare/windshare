@@ -1,8 +1,10 @@
 mod handlers;
+mod route;
 mod sessions;
 mod storage;
 mod store;
 mod termination;
+pub(super) use route::{Management, Route};
 mod turn;
 
 use super::io;
@@ -13,7 +15,7 @@ use windshare_relay_console::{
     MAX_BODY_BYTES, MAX_RECORDS,
     http::{
         ConsoleError, STATUS_METHOD_NOT_ALLOWED, STATUS_PAYLOAD_TOO_LARGE,
-        STATUS_SERVICE_UNAVAILABLE, check_mutation_headers, is_claimant_endpoint,
+        STATUS_SERVICE_UNAVAILABLE,
     },
     text_id,
 };
@@ -30,7 +32,6 @@ pub const NAMESPACE: &str = "ACCESS";
 pub const OBJECT_NAME: &str = "authority";
 pub const CREDENTIAL_HEADER: &str = "x-windshare-credential-digest";
 pub const CREDENTIAL_TAG: &str = "credential:";
-const CLEANUP_INTERVAL_MS: u64 = 60_000;
 const MINIMUM_ALARM_DELAY_MS: u64 = 1_000;
 const UNAVAILABLE_RETRY_MS: u64 = 5_000;
 const COOKIE_NAME: &str = "__Host-windshare_admin";
@@ -74,7 +75,7 @@ pub(super) fn reply(value: &Value, status: u16) -> Result<Response> {
     Ok(response)
 }
 
-fn reply_error(error: ConsoleError) -> Result<Response> {
+pub(super) fn reply_error(error: ConsoleError) -> Result<Response> {
     reply(&error.body(), error.status)
 }
 
@@ -95,14 +96,10 @@ impl AccessObject {
         Ok(self.env.var("CONSOLE_ORIGIN")?.to_string())
     }
 
-    async fn read_body(
-        &self,
-        req: &Request,
-        path: &str,
-    ) -> Result<std::result::Result<Value, ConsoleError>> {
+    async fn read_body(&self, req: &Request) -> Result<std::result::Result<Value, ConsoleError>> {
         match req.method() {
             Method::Get => Ok(Ok(json!({}))),
-            Method::Post => self.read_post_body(req, path).await,
+            Method::Post => self.read_post_body(req).await,
             _ => Ok(Err(ConsoleError::new(
                 STATUS_METHOD_NOT_ALLOWED,
                 "method_not_allowed",
@@ -113,32 +110,7 @@ impl AccessObject {
     async fn read_post_body(
         &self,
         req: &Request,
-        path: &str,
     ) -> Result<std::result::Result<Value, ConsoleError>> {
-        let expected_origin = self.console_origin()?;
-        let origin = req.headers().get("Origin")?;
-        let sec_fetch_site = req.headers().get("Sec-Fetch-Site")?;
-        let content_type = req.headers().get("Content-Type")?;
-        if let Err(error) = check_mutation_headers(
-            path,
-            &expected_origin,
-            origin.as_deref(),
-            sec_fetch_site.as_deref(),
-            content_type.as_deref(),
-        ) {
-            return Ok(Err(error));
-        }
-        if req
-            .headers()
-            .get("Content-Length")?
-            .and_then(|v| v.parse::<usize>().ok())
-            .is_some_and(|n| n > MAX_BODY_BYTES)
-        {
-            return Ok(Err(ConsoleError::new(
-                STATUS_PAYLOAD_TOO_LARGE,
-                "body_too_large",
-            )));
-        }
         let bytes = match req.inner().body() {
             None => Vec::new(),
             // Stream with a hard cap instead of req.bytes() so chunked or HTTP/2
@@ -189,27 +161,30 @@ impl AccessObject {
             let db = self.database()?;
             return Self::authorize(&db, &req.json().await?, io::now().0);
         }
-        if req.url()?.origin().ascii_serialization() != self.console_origin()? {
+        let console_origin = self.console_origin()?;
+        if req.url()?.origin().ascii_serialization() != console_origin {
             return reply_error(ConsoleError::forbidden("console_origin_required"));
         }
-        if !path.starts_with("/api/") {
+        let Some(route) = Route::parse(&req) else {
             return reply_error(ConsoleError::not_found());
+        };
+        if let Some(response) = route.reject(&req, &console_origin)? {
+            return Ok(response);
         }
-        let body = match self.read_body(&req, &path).await? {
+        let body = match self.read_body(&req).await? {
             Ok(body) => body,
             Err(error) => return reply_error(error),
         };
         let db = self.database()?;
         let now = io::now().0;
-        db.cleanup(now)?;
-        let response = match (req.method(), path.as_str()) {
-            (Method::Post, "/api/login") => self.login(&db, &req, &body, now),
-            (Method::Post, p) if is_claimant_endpoint(p) => self.claimant(&db, &req, p, &body, now),
-            _ => {
+        let response = match route {
+            Route::Login => self.login(&db, &req, &body, now),
+            Route::Claim(action) => self.claimant(&db, &req, action, &body, now),
+            Route::Manage(action) => {
                 if !self.authenticated(&db, &req, now)? {
                     return reply_error(ConsoleError::unauthorized("login_required"));
                 }
-                self.manage(&db, &req, &body, now)
+                self.manage(action, &db, &req, &body, now)
             }
         }?;
         if response.status_code() != 200 && response.status_code() != 201 {
@@ -223,17 +198,18 @@ impl AccessObject {
                 }),
             );
         }
-        self.schedule(&db).await?;
+        if req.method() == Method::Post {
+            self.schedule(&db).await?;
+        }
         Ok(response)
     }
 
     async fn schedule(&self, db: &Database) -> Result<()> {
         let now = io::now().0;
-        let cleanup = now.saturating_add(CLEANUP_INTERVAL_MS);
-        let deadline = db.next_termination()?.map_or(cleanup, |at| {
-            at.max(now.saturating_add(MINIMUM_ALARM_DELAY_MS))
-                .min(cleanup)
-        });
+        let Some(next) = db.next_maintenance()? else {
+            return Ok(());
+        };
+        let deadline = next.max(now.saturating_add(MINIMUM_ALARM_DELAY_MS));
         let existing = self.state.storage().get_alarm().await?;
         if existing.is_none_or(|at| at > i64::try_from(deadline).unwrap_or(i64::MAX)) {
             self.state
@@ -276,17 +252,24 @@ impl DurableObject for AccessObject {
         let db = self.database()?;
         db.cleanup(io::now().0)?;
         self.terminate_shares(&db).await?;
-        if db.next_termination()?.is_some() || db.pending_enrollments()? > 0 {
-            self.schedule(&db).await?;
-        }
+        self.schedule(&db).await?;
         reply(&json!({"ok": true}), 200)
     }
 }
 
 pub async fn fetch(env: &Env, req: Request) -> Result<Response> {
-    env.durable_object(NAMESPACE)?
+    let operation = match req.path().as_str() {
+        "/internal/authorize" => "authorize",
+        "/internal/authorize-turn" => "turn",
+        "/internal/retire" => "retire",
+        _ => "console",
+    };
+    let response = env
+        .durable_object(NAMESPACE)?
         .id_from_name(OBJECT_NAME)?
         .get_stub()?
         .fetch_with_request(req)
-        .await
+        .await?;
+    super::edge::sample(operation, response.status_code());
+    Ok(response)
 }

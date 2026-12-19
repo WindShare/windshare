@@ -86,10 +86,15 @@ impl Database {
         self.0.exec("CREATE TABLE IF NOT EXISTS termination_queue (credential TEXT NOT NULL, share TEXT NOT NULL, next_attempt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(credential,share)) STRICT", None)?;
         Ok(())
     }
+    // Physical cleanup may run late. Expiry must still apply before capacity checks
+    // and before reusing a claimant's request or installed receipt.
+    fn now() -> SqlStorageValue {
+        SqlStorageValue::Integer(i64::try_from(super::io::now().0).unwrap_or(i64::MAX))
+    }
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let rows = self.0.exec(
-            "SELECT value FROM access_entries WHERE key=?",
-            Some(vec![key.into()]),
+            "SELECT value FROM access_entries WHERE key=? AND (expires IS NULL OR expires>?)",
+            Some(vec![key.into(), Self::now()]),
         )?;
         match rows.raw().next().transpose()?.as_deref() {
             None => Ok(None),
@@ -117,8 +122,8 @@ impl Database {
     pub fn list<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>> {
         self.0
             .exec(
-                "SELECT value FROM access_entries WHERE key LIKE ? ORDER BY key LIMIT 1001",
-                Some(vec![format!("{prefix}%").into()]),
+                "SELECT value FROM access_entries WHERE key LIKE ? AND (expires IS NULL OR expires>?) ORDER BY key LIMIT 1001",
+                Some(vec![format!("{prefix}%").into(), Self::now()]),
             )?
             .raw()
             .map(|row| match row?.as_slice() {
@@ -156,18 +161,16 @@ impl Database {
         self.read_values(
             &format!(
                 "SELECT value FROM access_entries INDEXED BY {PENDING_ENROLLMENTS_INDEX}
-                WHERE {pending} ORDER BY key"
+                WHERE {pending} AND expires>? ORDER BY key"
             ),
-            vec![],
+            vec![Self::now()],
             "invalid enrollment row",
         )
     }
     pub fn pending_enrollments(&self) -> Result<usize> {
         let rows = self.0.exec(
-            &format!(
-                "SELECT count(*) FROM access_entries WHERE {ENROLLMENT_ROWS} AND expires IS NOT NULL"
-            ),
-            None,
+            &format!("SELECT count(*) FROM access_entries WHERE {ENROLLMENT_ROWS} AND expires>?"),
+            Some(vec![Self::now()]),
         )?;
         match rows.raw().next().transpose()?.as_deref() {
             Some([SqlStorageValue::Integer(count)]) => usize::try_from(*count).map_err(failure),
@@ -309,14 +312,18 @@ impl Database {
             })
             .collect()
     }
-    pub fn next_termination(&self) -> Result<Option<u64>> {
-        let rows = self
-            .0
-            .exec("SELECT MIN(next_attempt) FROM termination_queue", None)?;
+    pub fn next_maintenance(&self) -> Result<Option<u64>> {
+        let rows = self.0.exec(
+            "SELECT MIN(deadline) FROM (
+                SELECT MIN(next_attempt) AS deadline FROM termination_queue
+                UNION ALL SELECT MIN(expires) FROM access_entries WHERE expires IS NOT NULL
+            )",
+            None,
+        )?;
         match rows.raw().next().transpose()?.as_deref() {
             Some([SqlStorageValue::Null]) | None => Ok(None),
             Some([SqlStorageValue::Integer(at)]) => u64::try_from(*at).map(Some).map_err(failure),
-            _ => Err(failure("invalid termination deadline")),
+            _ => Err(failure("invalid maintenance deadline")),
         }
     }
     pub fn attempting(&self, credential: &str, share: &str, now: u64) -> Result<()> {

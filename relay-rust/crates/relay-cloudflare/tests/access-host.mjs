@@ -41,6 +41,10 @@ export class AccessObject extends DurableObject {
   }
   async fetch(request) {
     const path = new URL(request.url).pathname;
+    if (path === '/__test/expired') {
+      return Response.json(this.ctx.storage.sql.exec(
+        'SELECT count(*) AS count FROM access_entries WHERE expires <= ?', Date.now()).one());
+    }
     if (path === '/__test/changes') {
       return Response.json({ ...this.ctx.storage.sql.exec('SELECT total_changes() AS changes').one(), alarm:await this.ctx.storage.getAlarm() });
     }
@@ -77,8 +81,8 @@ export class AccessObject extends DurableObject {
     if (path === '/__test/access-entries' && request.method === 'POST') {
       const entries = await request.json();
       this.ctx.storage.transactionSync(() => {
-        for (const { key, value } of entries) {
-          this.ctx.storage.sql.exec('INSERT INTO access_entries (key,value) VALUES (?,?)', key, JSON.stringify(value));
+        for (const { key, value, expires = null } of entries) {
+          this.ctx.storage.sql.exec('INSERT INTO access_entries (key,value,expires) VALUES (?,?,?)', key, JSON.stringify(value), expires);
         }
       });
       return new Response('ok');

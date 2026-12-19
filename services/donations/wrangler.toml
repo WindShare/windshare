@@ -45,3 +45,9 @@ enabled = true
 # - NOWPAYMENTS_API_KEY
 # - NOWPAYMENTS_IPN_SECRET
 # - DONATE_ADMIN_PASSWORD (high-entropy secret, >= 24 chars; e.g. `openssl rand -base64 32`)
+
+# Independent per-source buckets for login, admin requests and forced wall refreshes.
+[[ratelimits]]
+name = "DONATION_BURSTS"
+namespace_id = "735103"
+simple = { limit = 60, period = 10 }

@@ -5,6 +5,8 @@
 mod community;
 mod device_login;
 mod edge;
+mod endpoint;
+use endpoint::Endpoint;
 mod fetch;
 mod fleet;
 mod mail;
@@ -146,6 +148,9 @@ impl DurableObject for NetworkAuthority {
         }
     }
     async fn fetch(&self, mut request: Request) -> Result<Response> {
+        let Some(endpoint) = Endpoint::parse(&request) else {
+            return Response::error("not found", 404);
+        };
         let bytes = if request.method() == Method::Get {
             Vec::new()
         } else if let Some(bytes) = read_body(&mut request).await? {
@@ -153,22 +158,23 @@ impl DurableObject for NetworkAuthority {
         } else {
             return Response::error("request too large", 413);
         };
-        if let Some(route) = fleet::Route::parse(&request.path()) {
-            return self.fleet(route, &request, &bytes).await;
-        }
-        match request.path().as_str() {
-            "/v1/accounts/email" => return self.email(&request, &bytes, None).await,
-            "/v1/accounts/profile/email" => {
+        match endpoint {
+            Endpoint::Fleet(route) => return self.fleet(route, &request, &bytes).await,
+            Endpoint::Mail => return self.email(&request, &bytes, None).await,
+            Endpoint::ProfileMail => {
                 let bearer = routes::bearer(&request)?;
                 return self.email(&request, &bytes, Some(bearer)).await;
             }
-            _ => {}
+            Endpoint::Discovery(_) | Endpoint::Community => {
+                return Response::error("not found", 404);
+            }
+            Endpoint::Admin(_) | Endpoint::Api(_) => {}
         }
-        let context = routes::Context::new(&request, &self.env)?;
+        let context = routes::Context::new(&request, &self.env, endpoint)?;
         let email_delivery_configured = mail::Webhook::configured(&self.env).is_some();
         match self.transact(
             email_delivery_configured,
-            move |authority, _| match routes::dispatch(authority, context, &bytes) {
+            move |authority, _| match routes::dispatch(endpoint, authority, context, &bytes) {
                 Ok(response) => Ok(response),
                 Err(error) => {
                     if let Some(fault) = error.downcast_ref::<Fault>() {

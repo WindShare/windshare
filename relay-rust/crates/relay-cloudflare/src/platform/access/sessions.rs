@@ -191,7 +191,7 @@ impl AccessObject {
     }
 }
 
-fn cookie(req: &Request) -> Result<Option<String>> {
+pub(super) fn cookie(req: &Request) -> Result<Option<String>> {
     Ok(req
         .headers()
         .get("Cookie")?

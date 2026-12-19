@@ -22,3 +22,9 @@ crons = ["0 * * * *"]
 enabled = true
 
 # The deploy helper writes the API custom domain, trust certificate and allowed origins.
+
+# Keep node sync and backlog replay independent of interactive account traffic.
+[[ratelimits]]
+name = "AUTHORITY_BURSTS"
+namespace_id = "735102"
+simple = { limit = 240, period = 10 }

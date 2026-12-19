@@ -1,4 +1,9 @@
-use super::{AccessObject, Database, reply, reply_error, store::CloudflareAccessStore, trace};
+use super::{
+    AccessObject, Database, reply, reply_error,
+    route::{Claim, Management},
+    store::CloudflareAccessStore,
+    trace,
+};
 use serde_json::{Value, json};
 use windshare_relay_access::{Digest, Refusal};
 use windshare_relay_console::{
@@ -7,7 +12,7 @@ use windshare_relay_console::{
     http::{ConsoleError, required_id, required_str},
     text_id,
 };
-use worker::{Method, Request, Response, Result};
+use worker::{Request, Response, Result};
 
 fn finish<T>(
     result: std::result::Result<T, AccessError<worker::Error>>,
@@ -25,15 +30,15 @@ impl AccessObject {
         &self,
         db: &Database,
         req: &Request,
-        path: &str,
+        route: Claim,
         body: &Value,
         now: u64,
     ) -> Result<Response> {
         let raw_ip = req.headers().get("CF-Connecting-IP")?;
         let source_scope = self.source_bucket_scope(db, "enroll", raw_ip.as_deref(), now)?;
         let mut store = CloudflareAccessStore::new(db, Some(source_scope));
-        match path {
-            "/api/enrollments" => finish(access::enroll(&mut store, body, now), |outcome| {
+        match route {
+            Claim::Enroll => finish(access::enroll(&mut store, body, now), |outcome| {
                 if outcome.created {
                     trace(
                         "enrollment_requested",
@@ -48,34 +53,30 @@ impl AccessObject {
                     200,
                 )
             }),
-            "/api/enrollments/claim" => {
-                finish(access::claim(&mut store, body, now), |mut outcome| {
-                    outcome.body["role"] = "owner".into();
+            Claim::Poll => finish(access::claim(&mut store, body, now), |mut outcome| {
+                outcome.body["role"] = "owner".into();
+                trace(
+                    "enrollment_claimed",
+                    &json!({
+                        "enrollment_id": text_id(&outcome.enrollment_id),
+                        "credential_id": text_id(&outcome.credential_id),
+                    }),
+                );
+                reply(&outcome.body, 200)
+            }),
+            Claim::Install => finish(access::installed(&mut store, body, now), |outcome| {
+                if outcome.newly_installed {
                     trace(
-                        "enrollment_claimed",
+                        "enrollment_installed",
                         &json!({
                             "enrollment_id": text_id(&outcome.enrollment_id),
                             "credential_id": text_id(&outcome.credential_id),
                         }),
                     );
-                    reply(&outcome.body, 200)
-                })
-            }
-            "/api/enrollments/installed" => {
-                finish(access::installed(&mut store, body, now), |outcome| {
-                    if outcome.newly_installed {
-                        trace(
-                            "enrollment_installed",
-                            &json!({
-                                "enrollment_id": text_id(&outcome.enrollment_id),
-                                "credential_id": text_id(&outcome.credential_id),
-                            }),
-                        );
-                    }
-                    reply(&json!({"ok": true}), 200)
-                })
-            }
-            "/api/enrollments/cancel" => finish(access::cancel(&mut store, body, now), |outcome| {
+                }
+                reply(&json!({"ok": true}), 200)
+            }),
+            Claim::Cancel => finish(access::cancel(&mut store, body, now), |outcome| {
                 if outcome.found {
                     trace(
                         "enrollment_cancelled",
@@ -84,30 +85,26 @@ impl AccessObject {
                 }
                 reply(&json!({"ok": true}), 200)
             }),
-            _ => reply_error(ConsoleError::not_found()),
         }
     }
 
     pub(super) fn manage(
         &self,
+        route: Management,
         db: &Database,
         req: &Request,
         body: &Value,
         now: u64,
     ) -> Result<Response> {
         let mut store = CloudflareAccessStore::new(db, None);
-        match (req.method(), req.path().as_str()) {
-            (Method::Get, "/api/session") => reply(&json!({"authenticated": true}), 200),
-            (Method::Get, "/api/turn/status") | (Method::Post, "/api/turn/toggle") => {
-                Self::turn_setting(db, &req.method(), body)
-            }
-            (Method::Post, "/api/logout") => Self::logout(db, req),
-            (Method::Get, "/api/credentials") => {
-                finish(access::list_active_credentials(&store), |value| {
-                    reply(&value, 200)
-                })
-            }
-            (Method::Get, "/api/credentials/revoked") => {
+        match route {
+            Management::Session => reply(&json!({"authenticated": true}), 200),
+            Management::Turn => Self::turn_setting(db, &req.method(), body),
+            Management::Logout => Self::logout(db, req),
+            Management::Credentials => finish(access::list_active_credentials(&store), |value| {
+                reply(&value, 200)
+            }),
+            Management::History => {
                 let cursor = req
                     .url()?
                     .query_pairs()
@@ -123,7 +120,7 @@ impl AccessObject {
                     },
                 )
             }
-            (Method::Post, "/api/credentials") => {
+            Management::Create => {
                 let relay = self.env.var("RELAY_URL")?.to_string();
                 finish(
                     access::create_service_key(&mut store, body, &relay, now),
@@ -139,7 +136,7 @@ impl AccessObject {
                     },
                 )
             }
-            (Method::Post, "/api/credentials/revoke") => finish(
+            Management::Revoke => finish(
                 access::revoke_credential(&mut store, body, now),
                 |revoked| {
                     let credential_id = text_id(&revoked.credential.id);
@@ -160,24 +157,19 @@ impl AccessObject {
                     )
                 },
             ),
-            (Method::Get, "/api/enrollments") => {
-                finish(access::list_pending_enrollments(&store), |value| {
-                    reply(&value, 200)
-                })
-            }
-            (Method::Post, "/api/enrollments/approve") => {
-                finish(access::approve(&mut store, body, now), |outcome| {
-                    trace(
-                        "enrollment_approved",
-                        &json!({
-                            "enrollment_id": text_id(&outcome.enrollment_id),
-                            "principal_id": text_id(&CloudflareAccessStore::owner_principal(db)?),
-                        }),
-                    );
-                    reply(&json!({"ok": true}), 200)
-                })
-            }
-            _ => reply_error(ConsoleError::not_found()),
+            Management::Enrollments => finish(access::list_pending_enrollments(&store), |value| {
+                reply(&value, 200)
+            }),
+            Management::Approve => finish(access::approve(&mut store, body, now), |outcome| {
+                trace(
+                    "enrollment_approved",
+                    &json!({
+                        "enrollment_id": text_id(&outcome.enrollment_id),
+                        "principal_id": text_id(&CloudflareAccessStore::owner_principal(db)?),
+                    }),
+                );
+                reply(&json!({"ok": true}), 200)
+            }),
         }
     }
 

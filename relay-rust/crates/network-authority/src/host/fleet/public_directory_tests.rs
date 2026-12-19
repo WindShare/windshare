@@ -414,3 +414,36 @@ fn equivocating_kv_copy_warns_once_and_recovers_on_newer_revision() {
             .is_some_and(|message| message.contains("directory equivocation"))
     );
 }
+
+#[test]
+fn reuse_is_bounded_by_read_time_and_signed_validity_and_excludes_fallback() {
+    let fixture = Fixture::new();
+    let mut cache = DirectoryCache::new();
+    let observed = 1_000;
+    cache
+        .select(
+            &fixture.release,
+            Some(fixture.bundled_body.clone()),
+            observed,
+        )
+        .unwrap();
+    assert_eq!(cache.recent(observed + 1).unwrap().1, 1);
+    assert!(cache.recent(observed - 1).is_none());
+    assert!(cache.recent(observed + 3).is_none());
+    cache.select(&fixture.release, None, observed).unwrap();
+    assert!(cache.recent(observed).is_none());
+    cache
+        .select(&fixture.release, Some("invalid".into()), observed)
+        .unwrap();
+    assert!(cache.recent(observed).is_none());
+    let end = 17 * 86_400;
+    cache
+        .select(
+            &fixture.release,
+            Some(fixture.bundled_body.clone()),
+            end - 1,
+        )
+        .unwrap();
+    assert!(cache.recent(end - 1).is_some());
+    assert!(cache.recent(end).is_none());
+}

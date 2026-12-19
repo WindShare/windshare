@@ -1,13 +1,17 @@
 import type { DonationsEnv } from '../env'
 import {
+  ADMIN_COOKIE_NAME,
   MAX_ADMIN_BODY_BYTES,
   adminJsonResponse,
   hasMediaType,
   isSameOriginRequest,
+  parseCookie,
   parseJsonObject,
   readBoundedText,
 } from '../http'
-import { constantTimeEqual } from '../verify'
+
+// Both session and anti-CSRF tokens encode 32 random bytes without padding.
+const TOKEN = /^[A-Za-z0-9_-]{43}$/
 
 export function verifyAdminOriginGuard(
   request: Request,
@@ -20,18 +24,19 @@ export function verifyAdminOriginGuard(
   return null
 }
 
-export function verifyAdminMutationGuards(
+export function adminCredentials(
   request: Request,
   env: DonationsEnv,
-  expectedCsrf: string,
-): Response | null {
+): { token: string; csrf: string | null } | Response {
+  const token = parseCookie(request.headers.get('Cookie'), ADMIN_COOKIE_NAME)
+  if (token === null || !TOKEN.test(token)) return adminJsonResponse({ error: 'unauthorized' }, 401)
+  if (request.method === 'GET') return { token, csrf: null }
+
   const originError = verifyAdminOriginGuard(request, new URL(request.url).origin, env)
   if (originError !== null) return originError
-  const csrfHeader = request.headers.get('X-CSRF-Token')
-  if (csrfHeader === null || !constantTimeEqual(csrfHeader, expectedCsrf)) {
-    return adminJsonResponse({ error: 'invalid_csrf_token' }, 403)
-  }
-  return null
+  const csrf = request.headers.get('X-CSRF-Token')
+  if (csrf === null || !TOKEN.test(csrf)) return adminJsonResponse({ error: 'invalid_csrf_token' }, 403)
+  return { token, csrf }
 }
 
 export async function readAdminJsonBody(

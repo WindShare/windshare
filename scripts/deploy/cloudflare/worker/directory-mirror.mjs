@@ -2,6 +2,8 @@ import { compare, directoryRevision, exceedsWireLimit } from './directory-revisi
 
 const mirrors = new WeakMap();
 const EDGE_TTL = 60;
+const REUSE_MS = 3_000;
+const SAMPLE_RATE = 0.01;
 const DIRECTORY_KEY = 'windshare-network';
 const PUBLIC = { 'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
 
@@ -53,20 +55,16 @@ async function readKv(env) {
   }
 }
 
-async function kvCopy(state, raw) {
-  if (typeof raw !== 'string' || !raw) {
-    state.kv = null;
-    return null;
-  }
+async function evaluateKv(previous, raw) {
+  if (typeof raw !== 'string' || !raw) return null;
   // KV can keep returning the same revision for its entire edge TTL.
-  if (state.kv?.raw === raw) return state.kv.copy;
+  if (previous?.raw === raw) return previous;
   // Never retain oversized KV blobs in the isolate-scoped cache.
   if (exceedsWireLimit(raw)) {
-    if (state.kv?.oversized !== raw.length) {
+    if (previous?.oversized !== raw.length) {
       console.warn('directory_kv_rejected', { reason: 'wire_limit', length: raw.length });
-      state.kv = { oversized: raw.length };
     }
-    return null;
+    return { oversized: raw.length };
   }
   let copy = null;
   try {
@@ -74,8 +72,7 @@ async function kvCopy(state, raw) {
   } catch (error) {
     console.warn('directory_kv_rejected', { reason: 'invalid_revision', error: String(error) });
   }
-  state.kv = { raw, copy };
-  return copy;
+  return { raw, copy };
 }
 
 async function bundled(env, request, state) {
@@ -106,14 +103,28 @@ export async function serveDirectory(request, env) {
     state = { bundle: undefined, kv: null };
     mirrors.set(env, state);
   }
+  const started = Date.now();
+  const previous = state.kv;
+  const readAt = previous?.readAt;
+  const hit = readAt != null && started >= readAt && started - readAt < REUSE_MS
+    && usable(previous.copy.revision, started);
+  if (Math.random() < SAMPLE_RATE) {
+    console.info('directory_read', { source: hit ? 'isolate' : env.DIRECTORY ? 'kv' : 'asset', sampleRate: SAMPLE_RATE });
+  }
   const [raw, bundle] = await Promise.all([
-    readKv(env),
+    hit ? null : readKv(env),
     bundledRevision(env, request, state).catch(() => null),
   ]);
-  const remote = await kvCopy(state, raw);
+  const evaluated = hit ? previous : await evaluateKv(previous, raw);
+  const remote = evaluated?.copy;
   const now = Date.now();
   const floor = bundle && bundle.start <= now ? bundle : null;
   const useRemote = Boolean(remote && usable(remote.revision, now) && atLeast(remote.revision, floor));
+  // Recheck the floor and signed validity on hits. Publish the body and read
+  // time together so a late response cannot replace a concurrent refresh.
+  if (!hit && state.kv === previous) {
+    state.kv = evaluated && { ...evaluated, readAt: useRemote ? started : null };
+  }
   const useBundle = !useRemote && usable(bundle, now);
   const revision = useRemote ? remote.revision : useBundle ? bundle : null;
   if (!revision) return unavailable();
@@ -126,6 +137,7 @@ export async function serveDirectory(request, env) {
       body = copy.body;
     }
   }
-  const ttl = Math.min(EDGE_TTL, Math.floor((revision.until - now) / 1000));
+  const age = hit && useRemote ? Math.floor((now - readAt) / 1000) : 0;
+  const ttl = Math.max(0, Math.min(EDGE_TTL - age, Math.floor((revision.until - now) / 1000)));
   return new Response(body, { headers: { ...PUBLIC, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=' + ttl } });
 }

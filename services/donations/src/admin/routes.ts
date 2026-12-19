@@ -4,7 +4,6 @@ import {
   ADMIN_COOKIE_NAME,
   adminJsonResponse,
   getDonationWallStub,
-  parseCookie,
 } from '../http'
 import {
   logAdminAfdianSynced,
@@ -53,13 +52,14 @@ import {
   type RuntimeDeps,
 } from '../webhooks/handlers'
 import { requestSource } from '../source'
+import { invalidateWall } from '../public-wall'
+import { BURST_SECONDS, sampleEdge, withinBurst } from '../edge-admission'
 import { handleSuperShareAdmin } from '../supershare/admin-routes'
-import { readAdminJsonBody, verifyAdminMutationGuards, verifyAdminOriginGuard } from './guards'
+import { resolveAdminRoute, type Mutation } from './route'
+import { readAdminJsonBody, adminCredentials, verifyAdminOriginGuard } from './guards'
 import { IDEMPOTENCY_KEY_HEADER } from '../idempotency'
 import { handleCreateManualDonation } from './manual'
 
-const VISIBILITY_PATH_PREFIX = '/v1/admin/donations/'
-const VISIBILITY_PATH_SUFFIX = '/visibility'
 const AFDIAN_PAID_STATUS = 2
 const AFDIAN_SYNC_PER_PAGE = 50
 // Cap per-sync direct sponsor lookups so 1 query-order + 1 sponsor page + direct lookups
@@ -119,17 +119,31 @@ function deriveAdminSessionHash(adminPassword: string, token: string): string {
   return hmacSha256Hex(adminPassword, `${ADMIN_SESSION_HASH_DOMAIN}${token}`)
 }
 
+function throttled(): Response {
+  return adminJsonResponse({ error: 'rate_limited' }, 429, { 'Retry-After': String(BURST_SECONDS) })
+}
+
 async function authenticateAdmin(
   request: Request,
   env: DonationsEnv,
   adminPassword: string,
   nowSec: number,
-): Promise<AuthenticatedSession | null> {
-  const token = parseCookie(request.headers.get('Cookie'), ADMIN_COOKIE_NAME)
-  if (token === null) return null
-  const sessionHash = deriveAdminSessionHash(adminPassword, token)
+): Promise<AuthenticatedSession | Response> {
+  const credentials = adminCredentials(request, env)
+  if (credentials instanceof Response) {
+    sampleEdge('admin', 'invalid_headers')
+    return credentials
+  }
+  const source = requestSource(request, env.TRUSTED_PROXY_IPS)
+  if (!source.ok) return adminJsonResponse({ error: source.error }, source.status)
+  if (!await withinBurst(env, source.key, 'admin')) return throttled()
+  const sessionHash = deriveAdminSessionHash(adminPassword, credentials.token)
+  sampleEdge('admin', 'verify_session')
   const session = await getDonationWallStub(env).verifyAdminSession(sessionHash, nowSec)
-  if (session === null) return null
+  if (session === null) return adminJsonResponse({ error: 'unauthorized' }, 401)
+  if (credentials.csrf !== null && !constantTimeEqual(credentials.csrf, session.csrfToken)) {
+    return adminJsonResponse({ error: 'invalid_csrf_token' }, 403)
+  }
   return { sessionHash, csrfToken: session.csrfToken, expiresAt: session.expiresAt }
 }
 
@@ -148,8 +162,6 @@ async function handleAdminLogin(
 
   const password = typeof parsedBody.data.password === 'string' ? parsedBody.data.password : ''
   const nowSec = deps.nowSec()
-  const stub = getDonationWallStub(env)
-
   const source = requestSource(request, env.TRUSTED_PROXY_IPS)
   if (!source.ok) {
     logRequestSourceRejected({
@@ -159,6 +171,8 @@ async function handleAdminLogin(
     })
     return adminJsonResponse({ error: source.error }, source.status)
   }
+  if (!await withinBurst(env, source.key, 'login')) return throttled()
+  const stub = getDonationWallStub(env)
   const limit = await stub.consumeAdminLoginRateLimit(source.key, nowSec)
   if (!limit.allowed) {
     logAdminLogin({ ok: false, reason: 'rate_limited' })
@@ -489,6 +503,7 @@ async function handleVisibilityMutation(
     return adminJsonResponse({ error: result.code }, result.code === 'not_found' ? 404 : 409)
   }
 
+  invalidateWall(env)
   logDonationModerated({
     donationId: result.record.id,
     action: command.action,
@@ -496,25 +511,6 @@ async function handleVisibilityMutation(
     toVisibility: result.toVisibility.kind,
   })
   return adminJsonResponse({ record: result.record, counts: result.counts }, 200)
-}
-
-function extractVisibilityDonationId(pathname: string): { readonly matched: false } | { readonly matched: true; readonly donationId: string | null } {
-  if (!pathname.startsWith(VISIBILITY_PATH_PREFIX) || !pathname.endsWith(VISIBILITY_PATH_SUFFIX)) {
-    return { matched: false }
-  }
-  const rawId = pathname.slice(
-    VISIBILITY_PATH_PREFIX.length,
-    pathname.length - VISIBILITY_PATH_SUFFIX.length,
-  )
-  if (rawId.length === 0 || rawId.includes('/')) {
-    return { matched: true, donationId: null }
-  }
-  try {
-    const decoded = decodeURIComponent(rawId)
-    return { matched: true, donationId: decoded.length > 0 ? decoded : null }
-  } catch {
-    return { matched: true, donationId: null }
-  }
 }
 
 async function handleAdminConfigPatch(request: Request, env: DonationsEnv): Promise<Response> {
@@ -544,52 +540,23 @@ async function handleManualDonationPost(
   )
 }
 
-async function handleVisibilityPostRoute(
-  request: Request,
-  env: DonationsEnv,
-  pathname: string,
-  deps: RuntimeDeps,
-): Promise<Response | null> {
-  const visibilityMatch = extractVisibilityDonationId(pathname)
-  if (!visibilityMatch.matched) return null
-  if (visibilityMatch.donationId === null) {
-    return adminJsonResponse({ error: 'invalid_donation_id' }, 400)
-  }
-  return handleVisibilityMutation(request, env, visibilityMatch.donationId, deps)
-}
-
 async function handleAuthenticatedAdminMutation(
   request: Request,
   env: DonationsEnv,
-  url: URL,
+  action: Mutation,
   session: AuthenticatedSession,
   deps: RuntimeDeps,
-): Promise<Response | null> {
-  const guardError = verifyAdminMutationGuards(request, env, session.csrfToken)
-  if (guardError !== null) return guardError
-
-  const { method } = request
-  const { pathname } = url
-
-  if (method === 'PATCH' && pathname === '/v1/admin/donations/config') {
-    return handleAdminConfigPatch(request, env)
+): Promise<Response> {
+  switch (action.kind) {
+    case 'settings': return handleAdminConfigPatch(request, env)
+    case 'logout':
+      await getDonationWallStub(env).revokeAdminSession(session.sessionHash)
+      return adminJsonResponse({ ok: true }, 200, { 'Set-Cookie': buildSessionCookie('', 0) })
+    case 'manual': return handleManualDonationPost(request, env, deps)
+    case 'sync': return handleSyncAfdian(env, deps)
+    case 'visibility':
+      return handleVisibilityMutation(request, env, action.donationId, deps)
   }
-  if (method !== 'POST') {
-    return null
-  }
-  if (pathname === '/v1/admin/logout') {
-    await getDonationWallStub(env).revokeAdminSession(session.sessionHash)
-    return adminJsonResponse({ ok: true }, 200, {
-      'Set-Cookie': buildSessionCookie('', 0),
-    })
-  }
-  if (pathname === '/v1/admin/donations') {
-    return handleManualDonationPost(request, env, deps)
-  }
-  if (pathname === '/v1/admin/donations/sync-afdian') {
-    return handleSyncAfdian(env, deps)
-  }
-  return handleVisibilityPostRoute(request, env, pathname, deps)
 }
 
 async function handleAdminDonationsList(
@@ -632,22 +599,22 @@ async function dispatchAdminApi(
   }
   const adminPassword = resolvedSecret.password
 
-  const { method } = request
-  const { pathname } = url
-
-  if (method === 'POST' && pathname === '/v1/admin/login') {
+  const route = resolveAdminRoute(request.method, url.pathname)
+  if (route === null) {
+    sampleEdge('admin', 'unknown_route')
+    return adminJsonResponse({ error: 'not_found' }, 404)
+  }
+  if (route.kind === 'login') {
     return handleAdminLogin(request, env, url, adminPassword, deps)
   }
 
   const nowSec = deps.nowSec()
   const session = await authenticateAdmin(request, env, adminPassword, nowSec)
-  if (session === null) {
-    return adminJsonResponse({ error: 'unauthorized' }, 401)
-  }
+  if (session instanceof Response) return session
 
-  if (pathname.startsWith('/v1/admin/supershare/')) return handleSuperShareAdmin(request, env, url, session.csrfToken, deps.nowSec)
+  if (route.kind === 'supershare') return handleSuperShareAdmin(route.action, request, env, deps.nowSec)
 
-  if (method === 'GET' && pathname === '/v1/admin/session') {
+  if (route.kind === 'session') {
     const config = await getDonationWallStub(env).getAdminConfig()
     return adminJsonResponse({
       authenticated: true,
@@ -658,14 +625,11 @@ async function dispatchAdminApi(
     })
   }
 
-  if (method === 'GET' && pathname === '/v1/admin/donations') {
+  if (route.kind === 'donations') {
     return handleAdminDonationsList(env, url.searchParams)
   }
 
-  const mutationResponse = await handleAuthenticatedAdminMutation(request, env, url, session, deps)
-  if (mutationResponse !== null) return mutationResponse
-
-  return adminJsonResponse({ error: 'not_found' }, 404)
+  return handleAuthenticatedAdminMutation(request, env, route.action, session, deps)
 }
 
 export async function handleAdminApi(

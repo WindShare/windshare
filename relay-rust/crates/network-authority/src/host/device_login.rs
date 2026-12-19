@@ -23,13 +23,13 @@ struct Request {
 
 pub(super) fn handle(
     authority: &mut Authority<Database, WorkerEnvironment>,
-    path: &str,
+    preview: bool,
     source: &str,
     cookie: &str,
     bytes: &[u8],
 ) -> Result<Response> {
     let body: Request = serde_json::from_slice(bytes).map_err(|_| Fault::Invalid)?;
-    if path == "/v1/device/preview" {
+    if preview {
         ensure!(
             body.login.is_none() && body.username.is_none(),
             Fault::Invalid

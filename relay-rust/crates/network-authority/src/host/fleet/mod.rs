@@ -17,7 +17,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-pub(super) use edge::{handle_edge, handles_edge};
+pub(super) use edge::handle_edge;
 pub(super) use public_directory::serve as public_directory;
 use reconcile::{DirectoryMirror, ReconcileMode, ReconcileOutcome};
 use route::PostCommitReconcile;
@@ -127,7 +127,7 @@ impl NetworkAuthority {
         if req.method() != Method::Post {
             return Response::error("not found", 404);
         }
-        let ctx = Context::new(req, &self.env)?;
+        let ctx = Context::new(req, &self.env, super::Endpoint::Fleet(route))?;
         let bytes = bytes.to_vec();
         // A rejected fleet command rolls back the whole transaction, including
         // bootstrap and projection writes. Network reads and KV writes run outside it.

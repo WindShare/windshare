@@ -1,4 +1,4 @@
-import { readAdminJsonBody, verifyAdminMutationGuards } from '../admin/guards'
+import { readAdminJsonBody } from '../admin/guards'
 import type { DonationsEnv } from '../env'
 import { adminJsonResponse, getSuperShareCodesStub } from '../http'
 import { parseOptionalBoundedText } from '../sanitize'
@@ -15,6 +15,21 @@ const ROOT = '/v1/admin/supershare'
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const MAX_EXPIRY = Date.UTC(9999, 11, 31, 23, 59, 59) / 1000
 const CODE_LIST = /^\/v1\/admin\/supershare\/batches\/([^/]+)\/codes$/
+
+type ListRoute =
+  | { readonly kind: 'batches' }
+  | { readonly kind: 'codes'; readonly batchId: string }
+
+export type SuperShareRoute = ListRoute | { readonly kind: 'create' | 'revoke' }
+
+export function superShareRoute(method: string, path: string): SuperShareRoute | null {
+  if (method === 'POST' && path === ROOT + '/codes') return { kind: 'create' }
+  if (method === 'POST' && path === ROOT + '/revoke') return { kind: 'revoke' }
+  if (method !== 'GET') return null
+  if (path === ROOT + '/batches') return { kind: 'batches' }
+  const id = CODE_LIST.exec(path)?.[1]
+  return id && UUID.test(id) ? { kind: 'codes', batchId: id } : null
+}
 
 function bounded(value: unknown, max: number): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max
@@ -55,44 +70,38 @@ function codeCursor(raw: string): number | null {
   return Number.isSafeInteger(seq) ? seq : null
 }
 
-async function list(env: DonationsEnv, url: URL): Promise<Response> {
+async function list(env: DonationsEnv, url: URL, route: ListRoute): Promise<Response> {
   const after = url.searchParams.get('after')
   const stub = getSuperShareCodesStub(env)
-  if (url.pathname === ROOT + '/batches') {
+  if (route.kind === 'batches') {
     const cursor = after === null ? null : batchCursor(after)
     if (after !== null && cursor === null) return adminJsonResponse({ error: 'invalid_cursor' }, 400)
     return adminJsonResponse(await stub.listCodeBatches(cursor))
   }
-  const id = CODE_LIST.exec(url.pathname)?.[1]
-  if (!id || !UUID.test(id)) return adminJsonResponse({ error: 'not_found' }, 404)
   const cursor = after === null ? null : codeCursor(after)
   if (after !== null && cursor === null) return adminJsonResponse({ error: 'invalid_cursor' }, 400)
-  const result = await stub.listBatchCodes(id, cursor)
+  const result = await stub.listBatchCodes(route.batchId, cursor)
   return result ? adminJsonResponse(result) : adminJsonResponse({ error: 'not_found' }, 404)
 }
 
 export async function handleSuperShareAdmin(
+  route: SuperShareRoute,
   request: Request,
   env: DonationsEnv,
-  url: URL,
-  csrf: string,
   nowSec: () => number,
 ): Promise<Response> {
-  if (request.method === 'GET') return list(env, url)
-  if (request.method !== 'POST') return adminJsonResponse({ error: 'not_found' }, 404)
-  const denied = verifyAdminMutationGuards(request, env, csrf)
-  if (denied) return denied
+  if (route.kind === 'batches' || route.kind === 'codes') return list(env, new URL(request.url), route)
   const body = await readAdminJsonBody(request)
   if (!body.ok) return body.response
   const stub = getSuperShareCodesStub(env)
-  if (url.pathname === ROOT + '/codes') {
+  if (route.kind === 'create') {
     const now = nowSec()
     const input = batchInput(body.data, now)
     return input
       ? adminJsonResponse(await stub.createCodes(input, now), 201)
       : adminJsonResponse({ error: 'invalid_batch' }, 400)
   }
-  if (url.pathname === ROOT + '/revoke') {
+  if (route.kind === 'revoke') {
     const selected = target(body.data)
     if (!selected) return adminJsonResponse({ error: 'invalid_target' }, 400)
     // Keep duplicate revocations idempotent (200) so retries and stale tabs converge cleanly.

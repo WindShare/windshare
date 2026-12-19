@@ -35,12 +35,12 @@ pub(super) async fn issue(env: &Env, req: &Request) -> Result<Response> {
     let Ok(secret) = env.secret("TURN_KEY") else {
         return refused("turn_unavailable", 404);
     };
-    let Some(header) = req.headers().get("Authorization")? else {
+    let Some(bearer) = super::edge::bearer(req)? else {
         return refused("access_denied", 403);
     };
-    let Some(bearer) = header.strip_prefix("Bearer ").filter(|v| !v.is_empty()) else {
-        return refused("access_denied", 403);
-    };
+    if let Some(response) = super::edge::throttled(env, req, "turn").await? {
+        return Ok(response);
+    }
     let digest = windshare_relay_console::text_id(&Digest::of(bearer.as_bytes()).0);
     let check = Request::new_with_init(
         "https://access/internal/authorize-turn",

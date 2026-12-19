@@ -3,6 +3,7 @@ use crate::fleet::{
     descriptor::{self, MAX_DESCRIPTOR},
     topology::{Role, Spec, public_origin},
 };
+use crate::host::endpoint::Discovery;
 use crate::{
     DiscoveryFailure, Fault, Zone,
     host::{
@@ -13,7 +14,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use worker::{Env, Method, Request, Response, Result};
+use worker::{Env, Request, Response, Result};
 
 const HTTP_OK: u16 = 200;
 
@@ -31,13 +32,6 @@ impl DiscoveryRejection {
     }
 }
 
-pub(in crate::host) fn handles_edge(req: &Request) -> bool {
-    req.method() == Method::Post
-        && matches!(
-            req.path().as_str(),
-            "/v1/admin/nodes/discover" | "/v1/admin/nodes"
-        )
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Discover {
@@ -56,27 +50,32 @@ struct Enroll {
     capacity_mbps: u32,
 }
 
-pub(in crate::host) async fn handle_edge(mut req: Request, env: &Env) -> Result<Response> {
+pub(in crate::host) async fn handle_edge(
+    action: Discovery,
+    mut req: Request,
+    env: &Env,
+) -> Result<Response> {
     let cookie = req.headers().get("Cookie")?;
     let csrf = req.headers().get("X-CSRF-Token")?;
     let auth = (cookie.as_deref(), csrf.as_deref());
+    let Some(bytes) = read_body(&mut req).await? else {
+        return Response::error("request too large", 413);
+    };
     let verified = internal(env, Route::Prepare.path(), auth, &json!({})).await?;
     if verified.status_code() != HTTP_OK {
         return Ok(verified);
     }
-    let Some(bytes) = read_body(&mut req).await? else {
-        return Response::error("request too large", 413);
-    };
-    handle_discover_or_enroll(&req, &bytes, env, auth).await
+    handle_discover_or_enroll(action, &req, &bytes, env, auth).await
 }
 
 async fn handle_discover_or_enroll(
+    action: Discovery,
     req: &Request,
     bytes: &[u8],
     env: &Env,
     auth: (Option<&str>, Option<&str>),
 ) -> Result<Response> {
-    let (address, command) = if req.path().ends_with("/discover") {
+    let (address, command) = if action == Discovery::Preview {
         let Ok(input) = serde_json::from_slice::<Discover>(bytes) else {
             return invalid();
         };

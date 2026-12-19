@@ -89,7 +89,7 @@ function directoryRelease(nodes) {
 export async function fixture(
   t,
   extra = {},
-  { activeNode = false, outbound = null, testControl = false, manualAlarm = false } = {},
+  { activeNode = false, outbound = null, testControl = false, manualAlarm = false, burst = 240 } = {},
 ) {
   const keys = await mkdtemp(join(tmpdir(), 'windshare-password-edge-test-'));
   t.after(() => rm(keys, { recursive: true, force: true }));
@@ -115,6 +115,7 @@ export async function fixture(
     export class AuthorityFixture {
       constructor(state, env) {
         this.state = state;
+        this.forwarded = 0;
         this.kvFailCount = 0;
         this.alarmSetFailCount = 0;
         this.alarmDeleteFailCount = 0;
@@ -326,6 +327,8 @@ export async function fixture(
             ddlInTransaction: this.ddlInTransaction,
           });
         }
+        if (path === '/__test/forwarded') return Response.json(this.forwarded);
+        this.forwarded++;
         return this.authority.fetch(request);
       }
       alarm(...args) {
@@ -356,6 +359,7 @@ export async function fixture(
         if (url.href !== base + '/.well-known/windshare') throw Error('Unexpected outbound request ' + url.href);
         return Response.json(signedDescriptor(host, nodeKey, node, authority));
       },
+      ratelimits: { AUTHORITY_BURSTS: { namespace_id: '735102', simple: { limit: burst, period: 10 } } },
       kvNamespaces: ['DIRECTORY'],
       bindings: {
         API_ORIGIN: 'https://localhost',

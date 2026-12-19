@@ -42,3 +42,9 @@ enabled = true
 enabled = true
 invocation_logs = true
 persist = true
+
+# Separate per-source buckets for enrollment, login, management, registration and TURN.
+[[ratelimits]]
+name = "RELAY_BURSTS"
+namespace_id = "735101"
+simple = { limit = 120, period = 10 }

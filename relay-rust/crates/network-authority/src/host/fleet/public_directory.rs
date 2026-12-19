@@ -17,6 +17,8 @@ use {
 const METHODS: &str = "GET, HEAD, OPTIONS";
 #[cfg(target_arch = "wasm32")]
 const CACHE_SECONDS: u32 = 60;
+// Keep retries for newly published node aliases responsive even on a hot isolate.
+const REUSE_SECONDS: i64 = 3;
 const CLOCK_SKEW: Duration = Duration::minutes(5);
 const GRACE_PERIOD: Duration = Duration::days(7);
 
@@ -101,6 +103,7 @@ impl EvaluatedKv {
 pub struct DirectoryCache {
     latest: Option<Rc<VerifiedDirectory>>,
     last_kv: Option<EvaluatedKv>,
+    read_at: Option<i64>,
 }
 
 impl DirectoryCache {
@@ -108,6 +111,7 @@ impl DirectoryCache {
         Self {
             latest: None,
             last_kv: None,
+            read_at: None,
         }
     }
 
@@ -117,7 +121,20 @@ impl DirectoryCache {
         body: Option<String>,
         now: i64,
     ) -> Result<Option<Rc<VerifiedDirectory>>> {
-        self.select_with(release, body, now, &mut VerifiedMetadata::verify)
+        self.read_at = None;
+        let found = body.is_some();
+        let selected = self.select_with(release, body, now, &mut VerifiedMetadata::verify)?;
+        // An unpromoted candidate, missing key or outage must not delay a repair.
+        if found && selected.is_some() && self.last_kv.is_none() {
+            self.read_at = Some(now);
+        }
+        Ok(selected)
+    }
+
+    pub fn recent(&self, now: i64) -> Option<(Rc<VerifiedDirectory>, i64)> {
+        let age = now.checked_sub(self.read_at?)?;
+        let copy = self.latest.as_ref()?;
+        ((0..REUSE_SECONDS).contains(&age) && copy.usable(now)).then(|| (Rc::clone(copy), age))
     }
 
     pub fn select_with(
@@ -213,20 +230,25 @@ thread_local! {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn select(env: &Env, body: Option<String>, now: i64) -> Result<Option<Rc<VerifiedDirectory>>> {
-    let release = bundled_release(env)?;
-    CACHE.with_borrow_mut(|cache| cache.select(release, body, now))
+fn now_seconds() -> worker::Result<i64> {
+    i64::try_from(worker::Date::now().as_millis() / 1000).map_err(super::failure)
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn response(method: Method, env: &Env) -> worker::Result<Response> {
-    if method == Method::Options {
-        return Ok(Response::empty()?.with_status(204));
+async fn directory(env: &Env) -> worker::Result<Option<(Rc<VerifiedDirectory>, i64)>> {
+    let now = now_seconds()?;
+    let recent = CACHE.with_borrow(|cache| cache.recent(now));
+    let sample_rate = crate::host::edge::EDGE_SAMPLE_RATE;
+    if js_sys::Math::random() < sample_rate {
+        tracing::info!(
+            event = "directory_read",
+            source = if recent.is_some() { "isolate" } else { "kv" },
+            sample_rate
+        );
     }
-    if !matches!(method, Method::Get | Method::Head) {
-        return Ok(Response::empty()?.with_status(405));
+    if recent.is_some() {
+        return Ok(recent);
     }
-    let now = i64::try_from(worker::Date::now().as_millis() / 1000).map_err(super::failure)?;
     let lookup = async {
         env.kv("DIRECTORY")?
             .get(KV_KEY)
@@ -240,11 +262,25 @@ async fn response(method: Method, env: &Env) -> worker::Result<Response> {
         tracing::warn!(event = "directory_kv_read_failed", %error);
         None
     });
-    let selected = select(env, body, now).unwrap_or_else(|error| {
-        tracing::error!(event = "directory_bundled_invalid", %error);
-        None
-    });
-    let Some(copy) = selected else {
+    let now = now_seconds()?;
+    let selected = bundled_release(env)
+        .and_then(|release| CACHE.with_borrow_mut(|cache| cache.select(release, body, now)))
+        .unwrap_or_else(|error| {
+            tracing::error!(event = "directory_bundled_invalid", %error);
+            None
+        });
+    Ok(selected.map(|copy| (copy, 0)))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn response(method: Method, env: &Env) -> worker::Result<Response> {
+    if method == Method::Options {
+        return Ok(Response::empty()?.with_status(204));
+    }
+    if !matches!(method, Method::Get | Method::Head) {
+        return Ok(Response::empty()?.with_status(405));
+    }
+    let Some((copy, age)) = directory(env).await? else {
         let mut response = Response::empty()?.with_status(503);
         response.headers_mut().set("Retry-After", "30")?;
         return Ok(response);
@@ -257,7 +293,10 @@ async fn response(method: Method, env: &Env) -> worker::Result<Response> {
     response
         .headers_mut()
         .set("Content-Type", "application/json")?;
-    let ttl = copy.until.saturating_sub(now).min(i64::from(CACHE_SECONDS));
+    let ttl = copy
+        .until
+        .saturating_sub(now_seconds()?)
+        .clamp(0, i64::from(CACHE_SECONDS) - age);
     response
         .headers_mut()
         .set("Cache-Control", &format!("public, max-age={ttl}"))?;
