@@ -1,6 +1,15 @@
 use super::{ReceiveTransfer, ReceiveTransferState};
 
 impl ReceiveTransfer {
+    /// True when a Transfers list row should display a live or paused progress bar.
+    /// Uncontinuable transfers (`ShareStopped`, `SourceChanged`) can never resume,
+    /// so they never present a frozen/paused bar.
+    pub const fn shows_row_progress_bar(&self) -> bool {
+        self.is_active()
+            || (matches!(self.state, ReceiveTransferState::Paused)
+                && !self.continuation.cannot_continue_on_link())
+    }
+
     pub const fn display_bytes(&self) -> u64 {
         self.completed_bytes
             .saturating_add(self.pending_resume_bytes)

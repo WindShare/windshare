@@ -2,7 +2,7 @@ use super::{
     SetupPage,
     dialog_host::{
         DialogFeedback, OtherRunningSetup, ShareDisplay, operation_display,
-        other_running_for_model, setup_shows_progress,
+        other_running_for_model, revocation_pending_for, setup_shows_progress,
     },
 };
 use crate::{
@@ -168,10 +168,34 @@ impl SetupDialog {
         }
     }
 
-    pub(super) fn command_error<'a>(&'a self, cx: &'a App) -> Option<&'a windshare_host::Failure> {
-        match &self.source {
-            SetupSource::Native { host, .. } => host.read(cx).model().command_error.as_ref(),
-            SetupSource::Preview { .. } => None,
+    pub(crate) fn visible_failure<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<&'a windshare_host::Failure> {
+        let setup = self.setup(cx);
+        if !self.form_visible(cx) || (setup.unfinished() && !setup.busy()) {
+            return None;
+        }
+        match &self.feedback {
+            Some(DialogFeedback::Failure(error)) => Some(error.as_ref()),
+            Some(DialogFeedback::Notice(_)) => None,
+            Some(DialogFeedback::RevocationPending { setup_id })
+                if revocation_pending_for(setup, setup_id) =>
+            {
+                None
+            }
+            Some(DialogFeedback::RevocationPending { .. }) | None => {
+                // Loading the saved relays is a dependency of the form, unlike other
+                // refreshes that can happen while the dialog is open.
+                match &self.source {
+                    SetupSource::Native { host, .. } => host
+                        .read(cx)
+                        .model()
+                        .refresh_failures
+                        .get(&windshare_host::RefreshSource::Preferences),
+                    SetupSource::Preview { .. } => None,
+                }
+            }
         }
     }
 

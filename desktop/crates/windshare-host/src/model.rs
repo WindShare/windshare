@@ -40,6 +40,7 @@ pub struct Snapshot {
     pub receive_session: Option<ReceiveSession>,
     #[serde(default)]
     pub receives: Vec<ReceiveTransfer>,
+    pub retained_scan_error: Option<Failure>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -203,7 +204,8 @@ pub struct Model {
     /// Locally accepted receive launches (download, resume, or redownload)
     /// queued for the host and awaiting their reply.
     pub pending_receive_starts: HashMap<u64, PendingReceiveStart>,
-    pub command_error: Option<Failure>,
+    pub action_events: crate::ActionEvents,
+    pub refresh_failures: crate::RefreshFailures,
     pub account_request: crate::AccountRequest,
     pub supershare_request: crate::SuperShareRequest,
     pub setup_request: crate::SetupRequest,
@@ -227,7 +229,8 @@ impl Default for Model {
             operations: Vec::new(),
             stopping_operations: HashSet::new(),
             pending_receive_starts: HashMap::new(),
-            command_error: None,
+            action_events: crate::ActionEvents::default(),
+            refresh_failures: crate::RefreshFailures::default(),
             account_request: crate::AccountRequest::Idle,
             supershare_request: crate::SuperShareRequest::default(),
             setup_request: crate::SetupRequest::Idle,
@@ -537,6 +540,10 @@ impl Model {
         self.sender_trace = snapshot.sender_trace;
         self.receive_session = snapshot.receive_session;
         self.receives = snapshot.receives;
+        self.refresh_failures.update(
+            crate::RefreshSource::RetainedScan,
+            snapshot.retained_scan_error,
+        );
         self.supershare_request
             .reconcile(snapshot.supershare_redemption);
         self.reconcile_account_request();

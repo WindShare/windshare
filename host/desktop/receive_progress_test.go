@@ -322,9 +322,9 @@ func TestPausedReceiveAdoptsExternalDeliveryOnRefresh(t *testing.T) {
 			if v := projectReceiveView(tr); v.State != tc.want || v.Attention != receiveAttentionCleanupPending || !v.CanDiscard {
 				t.Fatalf("cleanup change lost or invalidated delivery: %+v", v)
 			}
-			handled, err := app.deduplicateReceiveDownloadLocked("new", tr.sessionID, nil, share, tr.capability, tr.connectivity, root, rules)
-			if handled || err != nil {
-				t.Fatalf("delivered selection still reserved: handled=%t, err=%v", handled, err)
+			ownerID, err := app.deduplicateReceiveDownloadLocked("new", tr.sessionID, nil, share, tr.capability, tr.connectivity, root, rules)
+			if ownerID != "" || err != nil {
+				t.Fatalf("delivered selection still reserved: ownerID=%q, err=%v", ownerID, err)
 			}
 		})
 	}

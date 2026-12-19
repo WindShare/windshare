@@ -1,6 +1,7 @@
 use super::{
     preview_controller::{ActiveReceivePreview, PreviewContent},
     preview_model::file_preview_capability,
+    selection::BuiltSelection,
     state::{PendingResumeTarget, file_icon_for_name},
     transfer_dock::{matching_resumable_transfers, separate_resume},
 };
@@ -16,9 +17,8 @@ use crate::{
 use gpui::{Div, FocusHandle, prelude::*, px};
 use std::{fmt::Write as _, time::Instant};
 use windshare_host::{
-    Model, ReceiveEntry, ReceivePreviewMode, ReceiveRecoveryIntent, ReceiveSelection,
-    ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
-    ReceiveTransferState,
+    Model, ReceiveEntry, ReceivePreviewMode, ReceiveRecoveryIntent, ReceiveSession,
+    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
 };
 use windshare_ui::{
     Button, ButtonStyle, FONT, Icon, Theme, Tone, column, icon, row, tabular_figures,
@@ -417,9 +417,12 @@ impl Desktop {
                             .on_press(cx.listener(move |this, (), window, cx| {
                                 this.start_native_receive_download(
                                     session_id.clone(),
-                                    ReceiveSelection::Paths(vec![canonical.clone()]),
-                                    Some(display_name.clone()),
-                                    Some(ReceiveTransferKind::File),
+                                    BuiltSelection::entry(
+                                        canonical.clone(),
+                                        display_name.clone(),
+                                        ReceiveTransferKind::File,
+                                    ),
+                                    windshare_host::DownloadOrigin::Direct,
                                     true,
                                     window,
                                     cx,

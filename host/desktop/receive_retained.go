@@ -82,6 +82,7 @@ func (a *Application) updateDiscoveryRootLocked(input *ReceiveInput) error {
 	if !sameDestinationRoot(clean, a.discoveryRoot) {
 		a.discoveryRoot = clean
 		a.pendingRetainedStops = nil
+		a.retainedScanError = nil
 		a.deps.log("host.receive_discovery_root_changed", map[string]any{
 			"scan_seq":       a.retainedScanSeq + 1,
 			"retained_count": len(a.retainedOps),
@@ -218,18 +219,28 @@ func (a *Application) scanRetainedDirectoryLocked(root string) {
 		if !selected && (err != nil || !slices.ContainsFunc(targets, a.currentRecoveryTargetLocked)) {
 			return
 		}
+		// Scheduling a retry says nothing about the availability of this directory.
+		// Keep the last inventory on transient failures until a current scan settles.
 		if err == nil {
+			if selected {
+				a.retainedScanError = nil
+			}
 			a.applyRetainedScanLocked(root, selected, targets, snap)
 		} else {
 			a.invalidateEmptyCheckpointsLocked(root, nil)
 			// An unavailable volume says nothing about its checkpoints.
-			if !isMissingRetainedRootError(err) {
+			if isMissingRetainedRootError(err) {
+				a.retainedScanError = nil
+			} else {
 				f := engineFailure("retained_scan_failed", err)
 				a.deps.log("host.receive_retained_scan_failed", map[string]any{
+					"session_id":        a.sessionID,
 					"scan_seq":          seq,
 					"error_code":        f.Code,
 					"engine_error_code": f.EngineCode,
 				})
+				// A recurring page notice should not expose local filesystem paths.
+				a.retainedScanError = &Failure{Code: f.Code, EngineCode: f.EngineCode, Message: "Could not check for unfinished downloads."}
 			}
 		}
 		if selected {

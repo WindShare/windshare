@@ -53,6 +53,8 @@ fn transfer(
         destination: String::new(),
         destination_root: "/tmp".into(),
         destination_adjusted: false,
+        attempt: 1,
+        started_attempt: 1,
         created_at_ms: 0,
         state,
         content_path: None,

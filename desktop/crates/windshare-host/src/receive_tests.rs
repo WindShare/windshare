@@ -46,6 +46,8 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
         destination: "/tmp/file.bin".into(),
         destination_root: "/tmp".into(),
         destination_adjusted: false,
+        attempt: 1,
+        started_attempt: 1,
         created_at_ms: 0,
         state: ReceiveTransferState::Paused,
         content_path: None,
@@ -81,6 +83,7 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
 
 fn download_input(session_id: &str, selection: ReceiveSelection) -> ReceiveDownloadInput {
     ReceiveDownloadInput {
+        origin: crate::DownloadOrigin::Direct,
         session_id: session_id.into(),
         destination: "/tmp/downloads".into(),
         selection,
@@ -177,7 +180,7 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
     });
     assert!(!controller.model().has_active_receives());
 
-    assert!(controller.receive_resume("op-whole", None));
+    assert!(controller.receive_resume(crate::TransferLaunch::from_transfers("op-whole"), None));
     let whole_resume_id = receiver
         .try_recv()
         .unwrap()
@@ -198,7 +201,7 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
     );
 
     assert!(controller.receive_redownload(
-        "op-whole",
+        crate::TransferLaunch::from_transfers("op-whole"),
         crate::DiscardIntent::if_no_progress(String::new()),
         None
     ));
@@ -216,7 +219,10 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
         Some(&PendingReceiveStart::Unscoped)
     );
 
-    assert!(controller.receive_resume("op-file", Some(ReceiveConnectivity::RelayOnly)));
+    assert!(controller.receive_resume(
+        crate::TransferLaunch::from_transfers("op-file"),
+        Some(ReceiveConnectivity::RelayOnly)
+    ));
     let resume_id = receiver
         .try_recv()
         .unwrap()
@@ -237,7 +243,7 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
     );
 
     assert!(controller.receive_redownload(
-        "op-file",
+        crate::TransferLaunch::from_transfers("op-file"),
         crate::DiscardIntent::if_no_progress(String::new()),
         None
     ));
@@ -271,15 +277,23 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
             ))
             .is_none()
     );
-    assert!(!controller.receive_resume("op-file", None));
+    assert!(!controller.receive_resume(crate::TransferLaunch::from_transfers("op-file"), None));
     assert!(!controller.receive_redownload(
-        "op-file",
+        crate::TransferLaunch::from_transfers("op-file"),
         crate::DiscardIntent::if_no_progress(String::new()),
         None
     ));
     assert!(controller.model().pending_receive_starts.is_empty());
     assert!(!controller.model().has_unfinished_work());
-    assert!(controller.model().command_error.is_some());
+    assert!(
+        controller
+            .model()
+            .action_events
+            .latest()
+            .unwrap()
+            .result
+            .is_err()
+    );
 
     // Drain queue, install a fence, and verify Closing / Closed clears it cleanly.
     while receiver.try_recv().is_ok() {}
@@ -306,7 +320,7 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
 
     // Shutdown / disconnected commands never install fences either.
     controller.begin_shutdown();
-    assert!(!controller.receive_resume("op-file", None));
+    assert!(!controller.receive_resume(crate::TransferLaunch::from_transfers("op-file"), None));
     assert!(controller.model().pending_receive_starts.is_empty());
     assert!(!controller.model().has_unfinished_work());
 }
@@ -425,21 +439,24 @@ fn oversized_receive_commands_fail_locally_with_semantic_failure_codes() {
     let oversized_paths: Vec<String> = (0..1024)
         .map(|index| format!("{index}/{}file.bin", "deep/".repeat(60)))
         .collect();
-    assert!(
-        controller
-            .receive_download(download_input(
-                "rs:1",
-                ReceiveSelection::Paths(oversized_paths),
-            ))
-            .is_none()
-    );
+    let origin = crate::DownloadOrigin::Checked { revision: 8 };
+    let input = ReceiveDownloadInput {
+        origin,
+        ..download_input("rs:1", ReceiveSelection::Paths(oversized_paths))
+    };
+    assert!(controller.receive_download(input).is_none());
     assert!(receiver.try_recv().is_err());
     let model = controller.model();
     assert!(model.pending_receive_starts.is_empty());
-    let error = model
-        .command_error
+    let event = model.action_events.latest().unwrap();
+    assert!(
+        matches!(event.action, crate::HostAction::Download { origin: captured, .. } if captured == origin)
+    );
+    let error = &event
+        .result
         .as_ref()
-        .expect("oversized download error");
+        .expect_err("oversized download error")
+        .failure;
     assert_eq!(error.code, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE);
     assert!(error.message.contains("download"));
     assert!(!error.message.contains("share"));

@@ -14,7 +14,8 @@ use crate::localization::{Language, Text};
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Task, Window};
 use std::{collections::HashSet, path::Path, time::Duration};
 use windshare_host::{
-    Model, ReceiveContentPath, ReceiveEntry, ReceiveSession, ReceiveTransfer, ReceiveTransferState,
+    DownloadOrigin, Model, ReceiveContentPath, ReceiveEntry, ReceiveSession, ReceiveTransfer,
+    ReceiveTransferState,
 };
 use windshare_ui::{Icon, Input, Tone};
 
@@ -245,9 +246,42 @@ impl ReceiveUiState {
         });
     }
 
-    pub fn reconcile_inline_transfer_op(&mut self, previous: &Model, current: &Model) {
+    pub fn reconcile_transfer_bindings(&mut self, previous: &Model, current: &Model) {
+        self.undismiss_active_dock_transfers(current);
+        // A reused task may finish before we see even one active snapshot. Prefer the
+        // receipt over matching by share when several destinations have the same file.
+        for (session_id, transfer_id) in current
+            .action_events
+            .accepted_downloads_since(&previous.action_events)
+        {
+            if let Some(session) = &current.receive_session
+                && session.session_id == session_id
+            {
+                self.undismiss_dock_transfer(transfer_id);
+                if session.single_file.is_some()
+                    && current
+                        .receives
+                        .iter()
+                        .any(|task| task.operation_id == transfer_id)
+                {
+                    self.inline_transfer_op = Some(transfer_id.to_owned());
+                }
+            }
+        }
         self.inline_transfer_op =
             reconcile_inline_single_file_op(self.inline_transfer_op.as_deref(), previous, current);
+    }
+
+    pub(super) fn transfer_launch(&self, transfer_id: &str) -> windshare_host::TransferLaunch {
+        windshare_host::TransferLaunch::from_receive(transfer_id, &self.session_id)
+    }
+
+    pub(super) fn owns_launch(&self, launch: &windshare_host::TransferLaunch) -> bool {
+        matches!(&launch.context, windshare_host::LaunchContext::Receive { session_id } if *session_id == self.session_id)
+    }
+
+    pub(crate) fn selection_identity(&self) -> (&str, u64) {
+        (&self.session_id, self.selection.revision())
     }
 
     pub fn sync_session(&mut self, session_id: Option<&str>) -> bool {
@@ -274,7 +308,7 @@ impl ReceiveUiState {
         self.dismissed_dock_ops.remove(operation_id);
     }
 
-    pub fn undismiss_active_dock_transfers(&mut self, model: &Model) {
+    fn undismiss_active_dock_transfers(&mut self, model: &Model) {
         if self.dismissed_dock_ops.is_empty() {
             return;
         }
@@ -319,8 +353,12 @@ impl ReceiveUiState {
         self.selection.summary()
     }
 
-    pub fn build_selection(&self) -> Option<BuiltSelection> {
-        self.selection.build_selection()
+    pub(super) fn checked_download(&self) -> Option<(BuiltSelection, DownloadOrigin)> {
+        let selection = self.selection.build_selection()?;
+        let origin = DownloadOrigin::Checked {
+            revision: self.selection.revision(),
+        };
+        Some((selection, origin))
     }
 }
 

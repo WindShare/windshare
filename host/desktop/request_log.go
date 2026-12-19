@@ -121,6 +121,8 @@ func (a *Application) logReceiveSessionState(view *ReceiveSessionView) {
 func (a *Application) logReceiveState(view ReceiveView) {
 	fields := map[string]any{
 		"operation_id":         view.OperationID,
+		"attempt":              view.Attempt,
+		"started_attempt":      view.StartedAttempt,
 		"receive_operation_id": view.ReceiveOperationID,
 		"session_id":           view.SessionID,
 		"state":                view.State,
