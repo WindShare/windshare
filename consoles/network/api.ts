@@ -3,7 +3,7 @@ import { networkCopy } from './locales'
 import { request, RequestError, type FaultMessage } from '../ui/request'
 import { decode, encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
-import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, NodeSnapshot, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
+import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, NodeCommit, NodeSnapshot, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
 
 function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
   const status = typeof fault.status === 'number' && Number.isInteger(fault.status) ? fault.status : null
@@ -43,14 +43,19 @@ export class AuthorityClient {
   private username: string | null = null
   constructor(private readonly expired: () => void) {}
 
+  // Order reads at dispatch and commits at acknowledgement, independently of wall-clock precision.
+  private order = 0
+  nextOrder = () => ++this.order
+
   snapshot = async (signal: AbortSignal) => {
+    const order = this.nextOrder()
     try {
       const snapshot = await request<Snapshot>('/v1/admin/console', { signal, messages })
       if (!signal.aborted) {
         this.csrf = snapshot.csrf
         this.username = snapshot.username
       }
-      return { ...snapshot, receivedAt: Date.now(), nodePages: 1, fleetInvalidated: false }
+      return { ...snapshot, receivedAt: Date.now(), nodePages: 1, order }
     } catch (error) {
       if (error instanceof RequestError && error.code === 'administrator_session') return null
       throw error
@@ -143,11 +148,11 @@ export class AuthorityClient {
     this.csrf = result.csrf
   }
   discover = (url: string) => this.write<Discovery>('nodes/discover', { url })
-  manage = (node: NodeDetails, action: FleetAction) => this.write('nodes/manage', {
+  manage = (node: NodeDetails, action: FleetAction) => this.write<NodeCommit>('nodes/manage', {
     node_key: node.spec.node_key, expected_state: node.state, expected_policy_version: node.version, action,
   })
-  enroll = (node: Enrollment) => this.write<NodeDetails>('nodes', node)
-  policy = (key: number[], change: PolicyChange) => this.write<NodeDetails>('nodes/policy', { key, change }, 'PUT')
+  enroll = (node: Enrollment) => this.write<NodeSnapshot>('nodes', node)
+  policy = (key: number[], change: PolicyChange) => this.write<NodeSnapshot>('nodes/policy', { key, change }, 'PUT')
   updateSettings = (changes: SettingsChanges) => this.write<PolicySnapshot>('settings', changes, 'PATCH')
   dismissReview = (count: number) => this.write<MilestoneReview[]>('reviews/dismiss', { count })
   setBlock = (target: Target, blocked: boolean) => this.write<Blocks>('blocks', { ...target, blocked })

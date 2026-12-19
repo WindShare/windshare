@@ -148,6 +148,11 @@ export interface NodeSnapshot {
   node: NodeDetails
   directory: DirectoryRevision & { listed: boolean }
 }
+export interface NodeRemoval {
+  removed: string
+  directory: DirectoryRevision & { listed: false }
+}
+export type NodeCommit = NodeSnapshot | NodeRemoval
 export interface Publication extends DirectoryRevision {
   expires: number
   validity: 'current' | 'expiring' | 'expired'
@@ -205,9 +210,11 @@ export interface Snapshot extends PolicySnapshot, Overview {
   email_configured: boolean
   reviews: MilestoneReview[]
 }
-export interface ReceivedSnapshot extends Snapshot {
-  receivedAt: number
+export interface FleetSnapshot extends Overview {
+  node_page: NodePage
   nodePages: number
-  fleetInvalidated: boolean
+  receivedAt: number
+  order: number
 }
+export type ReceivedSnapshot = Snapshot & FleetSnapshot
 export const GIB = 1024 ** 3

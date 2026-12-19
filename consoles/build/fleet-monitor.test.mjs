@@ -5,19 +5,21 @@ import { readFleet } from '../network/fleet/read.ts'
 
 const minute = 60_000
 
-function observe(t, read, age = 0) {
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: minute })
+test.beforeEach(t => t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: minute }))
+
+function observe(t, read, age = 0, watching = true) {
   const visibility = new EventTarget()
   const values = []
   const errors = []
-  const { stop, refresh, refreshAfterWrite } = monitor({
+  const { stop, refresh, refreshAfterWrite, watch } = monitor({
+    watching,
     receivedAt: age === null ? null : Date.now() - age, read,
     accept: value => values.push(value),
     failed: reason => errors.push(reason),
   }, visibility)
   t.after(stop)
   return {
-    values, errors, stop, refresh, refreshAfterWrite,
+    values, errors, stop, refresh, refreshAfterWrite, watch,
     async tick(ms) {
       t.mock.timers.tick(ms)
       // Settle both the read and its scheduling callback before moving the clock.
@@ -113,6 +115,7 @@ test('an invalidated sample refreshes immediately and a committed write supersed
 test('refresh follows new page boundaries only as far as the operator loaded', async () => {
   const cursors = []
   const api = {
+    nextOrder: () => 1,
     fleet: async () => ({ directory: {}, activity: { accounts_created: 2 }, account_count: 21, entries: ['A'], next_cursor: 'A' }),
     nodes: async after => {
       cursors.push(after)
@@ -132,4 +135,39 @@ test('refresh follows new page boundaries only as far as the operator loaded', a
   api.fleet = async () => ({ entries: ['A'], next_cursor: null })
   const shrunk = await readFleet(api, 2, signal)
   assert.equal(shrunk.nodePages, 1)
+})
+
+test('post-write list refresh survives navigation and joins a manual refresh without starting hidden polling', async t => {
+  const pending = Promise.withResolvers()
+  let reads = 0
+  const list = observe(t, () => {
+    reads++
+    return pending.promise
+  }, null, false)
+  await list.tick(2 * minute)
+  assert.equal(reads, 0)
+  const after = list.refreshAfterWrite()
+  list.watch(true, null)
+  await list.tick(0)
+  assert.equal(list.refresh(), after)
+  list.watch(false, null)
+  pending.resolve('committed')
+  await after
+  await list.tick(3 * minute)
+  assert.equal(reads, 1)
+  assert.deepEqual(list.values, ['committed'])
+})
+
+test('hidden tabs defer a committed change until visible, then list and detail settle independently', async t => {
+  const list = observe(t, async () => { throw new Error('offline') }, 0, false)
+  const detail = observe(t, async () => 'current')
+  list.hide(true)
+  await list.refreshAfterWrite()
+  await list.tick(minute)
+  assert.equal(list.errors.length, 0)
+  list.hide(false)
+  await detail.refreshAfterWrite()
+  await list.tick(0)
+  assert.equal(list.errors.length, 1)
+  assert.equal(detail.values.at(-1), 'current')
 })

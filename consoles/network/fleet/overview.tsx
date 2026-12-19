@@ -3,7 +3,7 @@ import { Icon, type IconName } from '../../ui/Icon'
 import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import type { LoadInterval, ReceivedSnapshot } from '../model'
+import type { LoadInterval, FleetSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric } from './metrics'
 import { PublicationAlerts, ServiceActivity } from './service'
@@ -43,7 +43,7 @@ export function NodeFilters({ summary, selected, select }: {
 }
 
 export function FleetOverview({ summary, snapshot }: {
-  summary: FleetSummary; snapshot: ReceivedSnapshot
+  summary: FleetSummary; snapshot: FleetSnapshot
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]

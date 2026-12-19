@@ -332,14 +332,13 @@ fn admin_routes(
         (Method::Get, path) if path.starts_with("/v1/admin/nodes/") => {
             let key = node_key(&path["/v1/admin/nodes/".len()..])?;
             let details = authority.node_by_key(&session, &key)?;
-            let directory =
-                super::fleet::node_directory(authority, &env, &details.node.spec.node_key)?;
-            serde_json::json!({ "node": details, "directory": directory })
+            super::fleet::node_snapshot(authority, &env, &details)?
         }
         (Method::Put, "/v1/admin/nodes/policy") => {
             let update = parse::<NodePolicyRequest>(bytes)?;
             let node = authority.set_node_policy(&session, &update.key, update.change)?;
-            serde_json::to_value(authority.node_details(node)?)?
+            let details = authority.node_details(node)?;
+            super::fleet::node_snapshot(authority, &env, &details)?
         }
         (Method::Get, "/v1/admin/blocks") => {
             authority.require_admin(&session)?;

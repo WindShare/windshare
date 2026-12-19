@@ -7,7 +7,7 @@ import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { AuthorityClient } from '../api'
 import { servesRelay } from './health'
-import type { FleetAction, NodeDetails } from '../model'
+import type { FleetAction, NodeCommit, NodeDetails } from '../model'
 
 type PendingAction = { kind: 'disable' | 'remove'; earlyCutoff: boolean; node: NodeDetails }
 
@@ -37,7 +37,7 @@ function listingToken(node: Pick<NodeDetails, 'state' | 'version'>): string {
 }
 
 export function FleetControls({ node, api, managed }: {
-  node: NodeDetails; api: AuthorityClient; managed: (command: FleetAction) => Promise<void>
+  node: NodeDetails; api: AuthorityClient; managed: (receipt: NodeCommit, command: FleetAction, alias: string) => void
 }) {
   const t = useCopy(networkCopy)
   const action = useAction()
@@ -51,7 +51,9 @@ export function FleetControls({ node, api, managed }: {
     void action.run(async () => {
       setFeedbackListing(listingToken(observed))
       try {
-        await api.manage(observed, command)
+        const receipt = await api.manage(observed, command)
+        managed(receipt, command, observed.spec.alias)
+        if ('removed' in receipt && location.hash === '#node/' + receipt.removed) location.hash = 'nodes'
       } catch (error) {
         if (canEscalateDrainPending(error, command)) {
           // Escalate a stale-snapshot drain conflict straight into the early-cutoff confirmation
@@ -61,8 +63,6 @@ export function FleetControls({ node, api, managed }: {
         }
         throw error
       }
-      if (command.kind === 'remove') location.hash = 'nodes'
-      await managed(command)
     })
   }
   const next = disabled ? 'remove' : 'disable'

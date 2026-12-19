@@ -87,8 +87,7 @@ pub struct NetworkAuthority {
     peppers: OnceCell<PepperRing>,
     instance: Rc<Instance>,
     schema_ready: Cell<bool>,
-    publishing: futures_util::lock::Mutex<()>,
-    kv_alarm_deadline: Cell<Option<u64>>,
+    delivery: Rc<fleet::DeliveryQueue>,
 }
 impl NetworkAuthority {
     pub(super) fn database(&self) -> anyhow::Result<Database> {
@@ -229,8 +228,7 @@ impl DurableObject for NetworkAuthority {
                 activity: RefCell::new(Activity::new(now_seconds())),
             }),
             schema_ready: Cell::new(false),
-            publishing: futures_util::lock::Mutex::new(()),
-            kv_alarm_deadline: Cell::new(None),
+            delivery: Rc::default(),
         }
     }
     async fn fetch(&self, request: Request) -> Result<Response> {
@@ -255,9 +253,6 @@ impl DurableObject for NetworkAuthority {
     }
 
     async fn alarm(&self) -> Result<Response> {
-        // Clear the cached deadline before awaiting the publishing lock so any
-        // concurrent request re-arms from authoritative alarm storage.
-        self.kv_alarm_deadline.set(None);
         self.reconcile_alarm().await.map_err(failure)?;
         // Return Ok once reconciliation and any required re-arm succeed so the
         // Workers runtime does not layer its own retries on top of RETRY_BACKOFF_MS;

@@ -109,12 +109,14 @@ test('the local Worker preserves account and node policy across signed reports a
   const second = (await call('/v1/accounts/login', { username, password_verifier: accountVerifier })).value;
   assert.deepEqual(second.account, first.account);
   assert.notDeepEqual(second.credential, first.credential);
-  const enrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
+  const enrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value.node;
   assert(enrolled.admission === 'accepting' && !enrolled.anonymous && enrolled.version === 1);
   const update = (field, value) => call('/v1/admin/nodes/policy', { key: node, change: { field, value } }, { admin: true, method: 'PUT' });
-  await update('anonymous_sharing', true);
+  const policy = (await update('anonymous_sharing', true)).value;
+  assert.equal(policy.node.anonymous, true);
+  assert.equal(policy.directory.listed, true);
   await call('/v1/admin/nodes/policy', { key: node, change: { field: 'admission', value: 'accepting' } }, { admin: true, method: 'PUT', status: 400 });
-  const existing = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
+  const existing = (await call('/v1/admin/nodes', enrollment, { admin: true })).value.node;
   assert.equal(existing.spec.zone, 'cn');
   assert(existing.admission === 'accepting' && existing.anonymous && existing.version === 2);
   const build = { release: 'v0.1.7', commit: '0123456789abcdef0123456789abcdef01234567' };
@@ -178,6 +180,7 @@ test('the local Worker preserves account and node policy across signed reports a
   await call(nodeDetail, undefined, { method: 'GET', status: 403 });
   const { value: { node: inspected, directory } } = await call(nodeDetail, undefined, adminGet);
   assert.equal(directory.digest, fleet.directory.digest);
+  assert.equal(policy.directory.digest, directory.digest);
   assert.equal(directory.listed, true);
   assert.deepEqual(directory.kv_delivery, fleet.directory.kv_delivery);
   assert.deepEqual(inspected.key, node);
@@ -191,7 +194,7 @@ test('the local Worker preserves account and node policy across signed reports a
     created_at: batch.created_at + 1,
     body: { kind: 'status', resident_accounts: [first.account], build, load: liveLoad },
   });
-  const reenrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
+  const reenrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value.node;
   assert.deepEqual(reenrolled.report.load, liveLoad);
   const { value: nextNodes } = await call(nodesEndpoint + '?after=' + encodedNodeKey, undefined, adminGet);
   assert(!nextNodes.entries.some(item => Buffer.from(item.key).equals(Buffer.from(node))));

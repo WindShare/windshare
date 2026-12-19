@@ -1,67 +1,34 @@
-import { useState } from 'react'
 import type { AuthorityClient } from '../api'
-import type { FleetAction, NodeDetails, NodeSnapshot, ReceivedSnapshot } from '../model'
-import { applyPolicy, cachedNode, nodeObserved, policySaved } from './cache'
-import type { ConsoleResource } from './use-fleet'
+import type { FleetAction, NodeCommit } from '../model'
+import { cachedNode } from './cache'
+import type { Fleet } from './use-fleet'
 import { useMonitor } from './use-monitor'
 
-interface Selection {
-  id: string | undefined
-  snapshot: NodeSnapshot | null | undefined
-  receivedAt: number | null
-  receipt?: NodeDetails
-}
-
-function selectNode(fleet: ReceivedSnapshot, id: string | undefined): Selection {
-  const snapshot = id === undefined ? undefined : cachedNode(fleet, id)
-  return { id, snapshot, receivedAt: snapshot ? fleet.receivedAt : null }
-}
-
-export function useNode(api: AuthorityClient, fleet: ReceivedSnapshot, resource: ConsoleResource, id?: string) {
-  const [selection, select] = useState(() => selectNode(fleet, id))
-  if (selection.id !== id) select(selectNode(fleet, id))
-
-  // Keep a policy receipt separate so an in-flight read can still deliver
-  // newer directory information even if it predates the policy change.
+export function useNode(api: AuthorityClient, fleet: Fleet, id?: string) {
+  const sample = id === undefined ? undefined : cachedNode(fleet.cache, id)
   const observation = useMonitor({
-    source: selection.snapshot ?? selection,
-    enabled: id !== undefined && !resource.busy,
-    receivedAt: selection.receivedAt,
-    read: signal => api.node(id ?? '', signal),
-    accept: snapshot => {
-      if (id === undefined) return
-      const receivedAt = Date.now()
-      select(current => {
-        const receipt = current.receipt
-        return snapshot && receipt && receipt.version > snapshot.node.version
-          ? { id, snapshot, receivedAt, receipt }
-          : { id, snapshot, receivedAt }
-      })
-      resource.update(current => current && nodeObserved(current, id, snapshot))
+    scope: id, watching: id !== undefined,
+    receivedAt: fleet.cache.invalidated ? null : sample?.receivedAt ?? null,
+    read: async signal => {
+      const order = api.nextOrder()
+      const value = await api.node(id ?? '', signal)
+      return { order, value, receivedAt: Date.now() }
+    },
+    accept: result => {
+      if (id !== undefined) fleet.observed(id, result)
     },
   })
 
-  function saved(receipt: NodeDetails) {
-    select(current => {
-      if (current.id !== receipt.spec.node_key || !current.snapshot) return current
-      if (current.receipt && current.receipt.version >= receipt.version) return current
-      return { ...current, receipt }
-    })
-    resource.update(current => current && policySaved(current, receipt))
-  }
-
-  async function managed(command: FleetAction) {
-    resource.update(current => current && { ...current, fleetInvalidated: true })
-    if (command.kind !== 'remove') await observation.refreshAfterWrite()
+  function managed(receipt: NodeCommit, command: FleetAction, alias: string) {
+    fleet.managed(receipt, command.kind, alias)
+    if ('node' in receipt) observation.refreshAfterWrite(receipt.node.spec.node_key)
   }
 
   if (id === undefined) return
-  const { snapshot, receipt } = selection
   return {
-    id, api, directory: snapshot?.directory,
-    node: snapshot && applyPolicy(snapshot.node, receipt),
+    id, api, directory: sample?.value?.directory, node: sample?.value && sample.value.node,
     error: observation.error, refresh: observation.refresh, refreshing: observation.refreshing,
-    policySaved: saved, managed,
+    policySaved: fleet.policySaved, managed,
   }
 }
 

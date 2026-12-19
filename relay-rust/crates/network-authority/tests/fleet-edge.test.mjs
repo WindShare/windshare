@@ -329,18 +329,34 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true })
   ).value;
 
+  // Interactive receipts no longer wait for the asynchronous mirror.
+  async function awaitDelivery(state) {
+    const deadline = Date.now() + 5_000;
+    let head;
+    do {
+      head = await directory();
+      if (head.kv_delivery.state === state) return head;
+    } while (Date.now() < deadline);
+    assert.fail(`Expected ${state}, got ${JSON.stringify(head.kv_delivery)}`);
+  }
+
   // Keep enroll -> manage adjacent so the second mutation lands inside the 2 s KV write cooldown.
-  const enrolled = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value;
+  const { node: enrolled, directory: committed } = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value;
+  assert.equal(committed.listed, true);
+  assert.equal(committed.kv_delivery.state, 'pending');
   assert.equal(enrolled.state, 'canary');
   assert.equal(enrolled.report_stale, false);
-  const head = await directory();
-  assert.equal(head.kv_delivery.state, 'delivered');
+  const head = await awaitDelivery('delivered');
+  assert.equal(head.digest, committed.digest);
   assert.ok(head.kv_delivery.delivered_at_ms > 0);
   assert.equal(head.validity, 'current');
   const command = { node_key: enrollment.node_key, expected_state: enrolled.state,
     expected_policy_version: enrolled.version, action: { kind: 'activate' } };
-  await call('/v1/admin/nodes/manage', command, { adminAuth: true });
+  const activation = (await call('/v1/admin/nodes/manage', command, { adminAuth: true })).value;
+  assert.equal(activation.node.version, enrolled.version);
+  assert.equal(activation.node.state, 'active');
   const updated = await directory();
+  assert.equal(activation.directory.digest, updated.digest);
   assert.equal(updated.serial, head.serial + 1);
   assert.deepEqual(updated.kv_delivery, { state: 'pending' });
   assert.equal(directoryDigest(JSON.parse(await kv.get(KV_DIRECTORY_KEY))), head.digest);
@@ -375,7 +391,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     status: 403,
   });
   assert.equal(badManageCsrf.value.reason, 'csrf');
-  const current = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value;
+  const current = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value.node;
   assert.equal(current.state, 'active');
   const stale = await call('/v1/admin/nodes/manage', command, { adminAuth: true, status: 409 });
   assert.equal(stale.value.reason, 'listing_changed');
@@ -396,7 +412,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     expected_policy_version: current.version,
     action: { kind: 'drain' },
   }, { adminAuth: true });
-  const drained = await directory();
+  const drained = await awaitDelivery('retry_available');
   assert.equal(drained.serial, updated.serial + 1);
   assert.deepEqual(drained.kv_delivery, { state: 'retry_available', failed_attempts: 1 });
   assert.equal(await getAlarm(), null);
@@ -486,13 +502,16 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal(await getAlarm(), null);
 
   // Removal from the signed head is visible even when both reconciliation and the next read fail.
-  await authority.fetch('https://authority/__test/alarm-faults', { method: 'POST', body: JSON.stringify({ deliverySql: 2 }) });
-  await call('/v1/admin/nodes/manage', {
+  await authority.fetch('https://authority/__test/alarm-faults', { method: 'POST', body: JSON.stringify({ deliverySql: 3 }) });
+  const { value: withdrawal } = await call('/v1/admin/nodes/manage', {
     node_key: enrollment.node_key,
     expected_state: drainedSnapshot.node.state,
     expected_policy_version: drainedSnapshot.node.version,
     action: { kind: 'disable', early_cutoff: true },
   }, { adminAuth: true });
+  assert.equal(withdrawal.node.state, 'disabled');
+  assert.equal(withdrawal.directory.listed, false);
+  assert.equal(withdrawal.directory.kv_delivery.state, 'unavailable');
   const disabled = await detail();
   assert.equal(disabled.node.state, 'disabled');
   assert.equal(disabled.directory.listed, false);
@@ -515,6 +534,15 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   // A retry after rollback can recover its offer even at the issuance limit.
   const stillPow = (await call('/v1/accounts', attempt, { status: 428 })).value;
   assert.deepEqual(stillPow, powChallenge);
+
+  const { value: removal } = await call('/v1/admin/nodes/manage', {
+    node_key: enrollment.node_key, expected_state: 'disabled',
+    expected_policy_version: disabled.node.version, action: { kind: 'remove', early_cutoff: true },
+  }, { adminAuth: true });
+  assert.equal(removal.removed, enrollment.node_key);
+  assert.equal(removal.directory.digest, disabled.directory.digest);
+  assert.equal(removal.directory.listed, false);
+  await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true, status: 404 });
 });
 
 test('directory KV publish failures retry via bounded Durable Object alarms and recover cleanly', async t => {

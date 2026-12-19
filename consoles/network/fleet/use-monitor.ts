@@ -4,49 +4,56 @@ import { messageOf } from '../../ui/request'
 import { monitor } from './monitor'
 
 interface MonitorOptions<T> {
-  source: object
-  enabled: boolean
+  scope: string | undefined
+  watching: boolean
   receivedAt: number | null
   read: (signal: AbortSignal) => Promise<T>
   accept: (result: T) => void
 }
 
-// Cancel on the commit that changes the selection or page so a late
-// response cannot land in the next view.
-export function useMonitor<T>({ source, enabled, receivedAt, read, accept }: MonitorOptions<T>) {
-  const current = useRef<ReturnType<typeof monitor> | null>(null)
-  const [failure, setFailure] = useState<{ source: object; error: Message } | null>(null)
+export function useMonitor<T>({ scope, watching, receivedAt, read, accept }: MonitorOptions<T>) {
+  const current = useRef<{ scope: string; observer: ReturnType<typeof monitor> } | null>(null)
+  const [failure, setFailure] = useState<{ scope: string; error: Message } | null>(null)
   const [refreshing, setRefreshing] = useState(false)
+  const initial = useEffectEvent(() => ({ receivedAt, watching }))
   const fetchLatest = useEffectEvent(read)
   const apply = useEffectEvent(accept)
+
+  // A resource lives for a route identity, independently of renders and unrelated reads.
   useLayoutEffect(() => {
-    if (!enabled) return
+    if (scope === undefined) return
     const observer = monitor({
-      receivedAt,
+      ...initial(),
       read: signal => fetchLatest(signal),
       accept: result => {
         setFailure(null)
         apply(result)
       },
-      failed: reason => setFailure({ source, error: messageOf(reason) }),
+      failed: reason => setFailure({ scope, error: messageOf(reason) }),
     })
-    current.current = observer
+    current.current = { scope, observer }
     return () => {
       current.current = null
       observer.stop()
     }
-  }, [source, enabled, receivedAt])
+  }, [scope])
+  useLayoutEffect(() => {
+    current.current?.observer.watch(watching, receivedAt)
+  }, [watching, receivedAt])
 
-  // Only explicit refreshes should show progress or disable the button.
   async function refresh() {
     setRefreshing(true)
     try {
-      await current.current?.refresh()
+      await current.current?.observer.refresh()
     } finally {
       setRefreshing(false)
     }
   }
-  const error = failure?.source === source ? failure.error : null
-  const refreshAfterWrite = () => current.current?.refreshAfterWrite() ?? Promise.resolve()
+  function refreshAfterWrite(target: string) {
+    if (current.current?.scope !== target) return
+    setFailure(null)
+    void current.current.observer.refreshAfterWrite()
+  }
+  const error = failure && failure.scope === scope ? failure.error : null
   return { error, refreshing, refresh, refreshAfterWrite }
 }

@@ -86,9 +86,16 @@ impl Publication {
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
+    /// Returns the committed node, or `None` after removal.
+    ///
     /// # Errors
     /// Rejects stale views and destructive changes without fresh drain evidence or an explicit cutoff.
-    pub fn manage(&mut self, session: &str, cmd: &Manage, signer: &Publisher) -> Result<()> {
+    pub fn manage(
+        &mut self,
+        session: &str,
+        cmd: &Manage,
+        signer: &Publisher,
+    ) -> Result<Option<Node>> {
         self.require_admin(session)?;
         let record = key("node", &public_key(&cmd.node_key)?);
         let stale = || Fault::Conflict {
@@ -114,7 +121,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 if removing {
                     ensure!(node.state() == NodeState::Disabled, Fault::Invalid);
                 } else if node.state() == NodeState::Disabled {
-                    return Ok(());
+                    return Ok(Some(node));
                 }
                 ensure!(
                     early_cutoff || self.node_details(node.clone())?.cutoff_ready,
@@ -133,7 +140,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     self.store.delete(&record)?;
                     self.store.delete(&key("node-load", &node.key))?;
                     tracing::info!(event="node_removed", %operation_id, node_id=%cmd.node_key, early_cutoff);
-                    return Ok(());
+                    return Ok(None);
                 }
                 NodeState::Disabled
             }
@@ -149,6 +156,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
             )?;
             tracing::info!(event="node_intent_changed", %operation_id, node_id=%cmd.node_key, action=?cmd.action, admission=?node.admission(), version=node.version);
         }
-        Ok(())
+        Ok(Some(node))
     }
 }

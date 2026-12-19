@@ -3,17 +3,19 @@ const MAX_RETRY_MS = 5 * REFRESH_MS
 
 interface Observation<T> {
   receivedAt: number | null
+  watching?: boolean
   read: (signal: AbortSignal) => Promise<T>
   accept: (result: T) => void
   failed: (reason: unknown) => void
 }
 
-export function monitor<T>({ receivedAt, read, accept, failed }: Observation<T>,
+export function monitor<T>({ receivedAt, watching = true, read, accept, failed }: Observation<T>,
   visibility: Pick<Document, 'hidden' | 'addEventListener' | 'removeEventListener'> = document) {
   let timer: ReturnType<typeof setTimeout> | undefined
   let active: { controller: AbortController; done: Promise<void> } | undefined
   let retryMs = REFRESH_MS
   let stopped = false
+  let needsPostWriteRead = false
 
   function pause() {
     clearTimeout(timer)
@@ -44,7 +46,8 @@ export function monitor<T>({ receivedAt, read, accept, failed }: Observation<T>,
     const done = sample(controller.signal).finally(() => {
       if (controller.signal.aborted) return
       active = undefined
-      timer = setTimeout(refresh, retryMs)
+      needsPostWriteRead = false
+      if (watching) timer = setTimeout(refresh, retryMs)
     })
     active = { controller, done }
     return done
@@ -52,19 +55,30 @@ export function monitor<T>({ receivedAt, read, accept, failed }: Observation<T>,
 
   function visibilityChanged() {
     if (visibility.hidden) pause()
-    else void refresh()
+    else if (watching || needsPostWriteRead) void refresh()
   }
 
-  if (!visibility.hidden) {
-    const age = receivedAt === null ? REFRESH_MS : Math.max(0, Date.now() - receivedAt)
+  function schedule(lastSample: number | null) {
+    if (!watching || visibility.hidden || active) return
+    const age = lastSample === null ? REFRESH_MS : Math.max(0, Date.now() - lastSample)
     timer = setTimeout(refresh, Math.max(0, REFRESH_MS - age))
   }
+
+  schedule(receivedAt)
   visibility.addEventListener('visibilitychange', visibilityChanged)
   return {
     refresh,
+    // Changing views must not cancel or duplicate a post-commit list read.
+    watch(enabled: boolean, lastSample: number | null) {
+      if (enabled === watching || stopped) return
+      watching = enabled
+      if (watching) schedule(lastSample)
+      else if (!needsPostWriteRead) pause()
+    },
     // A read started before a committed mutation cannot confirm its effect.
     refreshAfterWrite() {
       pause()
+      needsPostWriteRead = true
       return refresh()
     },
     stop() {
