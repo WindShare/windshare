@@ -61,6 +61,7 @@ impl ProofKind {
 pub enum EmailOwner {
     Registration(RegistrationAttempt),
     Account(AccountId),
+    PublicTest([u8; 32]),
 }
 
 impl EmailOwner {
@@ -68,6 +69,7 @@ impl EmailOwner {
         match self {
             Self::Registration(attempt) => ProofKind::Email.registration_key(*attempt),
             Self::Account(id) => account_email_key(id),
+            Self::PublicTest(sender) => key("public-mail-test", sender),
         }
     }
 
@@ -75,6 +77,7 @@ impl EmailOwner {
         match self {
             Self::Registration(_) => "registration",
             Self::Account(_) => "account",
+            Self::PublicTest(_) => "public_mail_test",
         }
     }
 }
@@ -301,7 +304,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         );
         let global_limit = ("email-global", ThrottleTarget::Global, EMAIL_GLOBAL_RATE);
         match &owner {
-            EmailOwner::Registration(_) => {
+            EmailOwner::Registration(_) | EmailOwner::PublicTest(_) => {
                 self.throttle_all([source_limit, recipient_limit, global_limit])?;
             }
             EmailOwner::Account(id) => {
@@ -355,12 +358,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
 
     pub(crate) fn verify_mailbox(
         &mut self,
-        account: AccountId,
+        owner: &EmailOwner,
         address: &str,
         id: &str,
         code: &str,
     ) -> Result<()> {
-        let checked = self.check_proof(account_email_key(&account), code, |proof| {
+        let checked = self.check_proof(owner.key(), code, |proof| {
             proof.id == id && matches!(&proof.method, ProofMethod::Email { address: target, .. } if target == address)
         })?;
         let proof = match checked {

@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { useAction } from '../ui/activity'
 import type { NumberField, usePolicyEditor } from './policy-editor'
 import { ValidatedForm } from '../ui/ValidatedForm'
@@ -28,7 +29,58 @@ function MilestoneReviews({ reviews, api, saved }: {
   </div>
 }
 
-export function PolicySettings({ snapshot, api, saved, reviewsSaved, editor }: {
+function PublicMailCheck({ api, refresh, byCount }: {
+  api: AuthorityClient
+  refresh: () => Promise<void>
+  byCount: boolean
+}) {
+  const t = useCopy(networkCopy)
+  const action = useAction()
+  const [email, setEmail] = useState('')
+  const [delivery, setDelivery] = useState<Awaited<ReturnType<AuthorityClient['testPublicMail']>>>()
+  const [code, setCode] = useState('')
+
+  return <details className="panel padded mail-test">
+    <summary>{t.testMail}</summary>
+    <ValidatedForm className="stack" onSubmit={event => {
+      event.preventDefault()
+      void action.run(async () => {
+        if (!delivery) {
+          setDelivery(await api.testPublicMail(email.trim()))
+          return
+        }
+        await api.confirmPublicMail(delivery.address, delivery.challenge.id, code.trim())
+        await refresh()
+      })
+    }}>
+      <fieldset className="stack" disabled={action.busy}>
+        {delivery ? <div className="field">
+          <label htmlFor="test-code">{t.testMailCode(delivery.address)}</label>
+          <input id="test-code" required autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}"
+            title={t.wrongMailCode} value={code} onChange={event => setCode(event.target.value)} />
+        </div> : <div className="field">
+          <label htmlFor="test-inbox">{t.testMailbox}</label>
+          <input id="test-inbox" type="email" required value={email} onChange={event => setEmail(event.target.value)} />
+          <p className="muted">{t.testMailHint}</p>
+        </div>}
+        {byCount && <p className="muted">{t.testMailPolicy}</p>}
+        <div className="actions">
+          {delivery ? <button>{action.busy ? t.verifyingTest : t.confirmTest}</button>
+            : <button>{action.busy ? t.sendingTest : t.sendTest}</button>}
+          {delivery && <button type="button" className="quiet" onClick={() => {
+            setDelivery(undefined)
+            setCode('')
+            action.clearFeedback()
+          }}>{t.changeTestInbox}</button>}
+        </div>
+      </fieldset>
+      <Notice feedback={action.feedback} />
+    </ValidatedForm>
+  </details>
+}
+
+export function PolicySettings({ snapshot, api, saved, reviewsSaved, editor, refresh }: {
+  refresh: () => Promise<void>
   editor: ReturnType<typeof usePolicyEditor>
   snapshot: Snapshot
   api: AuthorityClient
@@ -39,6 +91,8 @@ export function PolicySettings({ snapshot, api, saved, reviewsSaved, editor }: {
   const t = networkCopy[locale]
   const { value, changes, showDifficulty, edit, discard, action } = editor
   const hasEdits = Object.keys(changes).length > 0
+  const publicMail = snapshot.mail_capability === 'public'
+  const mailLabels = { public: t.verifyEmail, profile_only: t.mailCheckRequired, disabled: t.mailRequired }
   const modes = { automatic: t.automatic, proof_of_work: t.proofOfWork, email: t.verifyEmail }
   function field(key: NumberField, label: string, min: number, max?: number) {
     return <div className="field"><label htmlFor={key}>{label}</label><input id={key} type="number" required min={min}
@@ -49,6 +103,10 @@ export function PolicySettings({ snapshot, api, saved, reviewsSaved, editor }: {
     <dl className="account-count"><dt><Icon name="user" size={17} />{t.registeredAccounts}</dt>
       <dd>{snapshot.account_count.toLocaleString(locale)}</dd></dl></div>
     <MilestoneReviews reviews={snapshot.reviews} api={api} saved={reviewsSaved} />
+    {!publicMail && snapshot.settings.registration === 'email' &&
+      <Notice feedback={{ kind: 'error', message: message(networkCopy, 'mailBlocked') }} />}
+    {snapshot.mail_capability === 'profile_only' &&
+      <PublicMailCheck api={api} refresh={refresh} byCount={snapshot.settings.registration === 'by_account_count'} />}
     <ValidatedForm className="panel padded" onSubmit={event => {
       event.preventDefault()
       void action.run(async () => {
@@ -67,10 +125,10 @@ export function PolicySettings({ snapshot, api, saved, reviewsSaved, editor }: {
               onChange={event => edit('mode', event.target.value as Settings['registration'])}>
               <option value="by_account_count">{t.byAccountCount}</option>
               <option value="automatic">{t.automatic}</option><option value="proof_of_work">{t.proofOfWork}</option>
-              <option value="email" disabled={!snapshot.email_configured}>
-                {snapshot.email_configured ? t.verifyEmail : t.mailRequired}</option>
+              <option value="email" disabled={!publicMail}>{mailLabels[snapshot.mail_capability]}</option>
             </select></div>
           <p className="muted">{t.defaultRegistrationMode(modes[snapshot.registration_mode])}</p>
+          {publicMail && <div className="actions"><span className="badge good">{t.mailVerified}</span></div>}
           {showDifficulty && field('bits', t.difficulty, 16, 30)}
           {field('gib', t.allowance, 1 / GIB)}
           {field('priorityMinutes', t.priorityMinutes, 1, 1440)}
@@ -79,7 +137,7 @@ export function PolicySettings({ snapshot, api, saved, reviewsSaved, editor }: {
           {field('sourceBurst', t.sourceBurst, 1)}{field('sourceRefill', t.sourceRefill, 1)}
           {field('globalBurst', t.networkBurst, 1)}{field('globalRefill', t.networkRefill, 1)}
         </fieldset>
-        <div className="actions"><button disabled={!hasEdits || (value.mode === 'email' && !snapshot.email_configured)}>
+        <div className="actions"><button disabled={!hasEdits || (changes.registration === 'email' && !publicMail)}>
           {action.busy ? t.saving : t.savePolicy}</button>
           {hasEdits && <button className="quiet" type="button" onClick={discard}>{t.discard}</button>}</div>
       </fieldset><Notice feedback={action.feedback} />

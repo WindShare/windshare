@@ -2,6 +2,65 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn public_mail_requires_an_inbox_check_for_the_bound_sender() {
+    let mut authority = fixture();
+    let admin = authority
+        .initialize("once", "once", "admin", "correct horse battery")
+        .unwrap();
+    let sender = "changed@windshare.test";
+    authority.environment.mail_sender = Some(sender);
+    let email = SettingsChanges {
+        registration: Some(RegistrationPolicy::Email),
+        ..SettingsChanges::default()
+    };
+    let verify = EmailVerification::PublicTest {
+        session: admin.clone(),
+    };
+    let (address, delivery) = authority
+        .prepare_email("operator", verify, "tester@gmail.com", &[])
+        .unwrap();
+    assert_ne!(address, "tester@gmail.com");
+    assert_eq!(
+        Mailbox::parse(&address).unwrap().canonical(),
+        "tester@gmail.com"
+    );
+    let code = delivery.code().to_owned();
+    let challenge = delivery
+        .accepted(&mut authority.store, authority.environment.now())
+        .unwrap();
+    assert_eq!(
+        authority.mail_capability().unwrap(),
+        MailCapability::ProfileOnly
+    );
+    assert!(authority.update_settings(&admin, &email).is_err());
+    let confirm = |a: &mut Authority<Memory, Clock>, session: &str, answer: &str| {
+        a.confirm_public_mail(session, &address, &challenge.id, answer)
+    };
+    assert!(confirm(&mut authority, "invalid", &code).is_err());
+    assert!(confirm(&mut authority, &admin, "wrong").is_err());
+    authority.environment.mail_sender = Some("other@windshare.test");
+    assert!(confirm(&mut authority, &admin, &code).is_err());
+    authority.environment.mail_sender = Some(sender);
+    confirm(&mut authority, &admin, &code).unwrap();
+    assert_eq!(authority.mail_capability().unwrap(), MailCapability::Public);
+    assert!(confirm(&mut authority, &admin, &code).is_err());
+    authority.update_settings(&admin, &email).unwrap();
+
+    authority.environment.mail_sender = None;
+    let quota = SettingsChanges {
+        daily_bytes: Some(1234),
+        ..SettingsChanges::default()
+    };
+    let (settings, mode) = authority.update_settings(&admin, &quota).unwrap();
+    assert_eq!(settings.daily_bytes, 1234);
+    assert_eq!(mode, RegistrationMode::Email);
+    assert_eq!(
+        authority.mail_capability().unwrap(),
+        MailCapability::Disabled
+    );
+}
+
+#[test]
 fn policy_updates_merge_only_specified_fields() {
     let mut authority = fixture();
     let admin = authority

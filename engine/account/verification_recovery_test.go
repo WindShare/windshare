@@ -10,47 +10,70 @@ import (
 )
 
 func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
-	for _, mode := range []string{"registration", "profile"} {
-		t.Run(mode, func(t *testing.T) {
-			config, issued := accountFixture(t)
-			challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
-			const address = "target@example.test"
-			initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
-			if mode == "profile" {
-				initial = cachedRecord(issued)
-				initial.PendingEmail = PendingEmail{Address: address, Challenge: challenge}
-			}
-			config.Store = &MemoryStore{record: initial}
-			calls := 0
-			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
-				calls++
-				switch request.URL.Path {
-				case "/v1/accounts/email", "/v1/accounts/profile/email":
-					return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "email_delivery_unavailable"}), nil
-				}
-				var input struct{ Challenge string }
-				if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.Challenge != challenge.ID {
-					t.Fatal("failed resend lost the delivered code")
-				}
+	for _, failure := range []struct {
+		kind   string
+		status int
+		code   FailureCode
+	}{
+		{"email_delivery_unavailable", http.StatusServiceUnavailable, FailureEmailDeliveryUnavailable},
+		{"email_delivery_timeout", http.StatusGatewayTimeout, FailureEmailDeliveryTimeout},
+	} {
+		for _, mode := range []string{"registration", "profile"} {
+			t.Run(failure.kind+"/"+mode, func(t *testing.T) {
+				config, issued := accountFixture(t)
+				challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
+				const address = "target@example.test"
+				initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
 				if mode == "profile" {
-					return accountReply(t, http.StatusOK, Profile{Revision: 2, Email: address}), nil
+					initial = cachedRecord(issued)
+					initial.PendingEmail = PendingEmail{Address: address, Challenge: challenge}
 				}
-				return accountReply(t, http.StatusOK, issued), nil
+				config.Store = &MemoryStore{record: initial}
+				calls := 0
+				config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+					calls++
+					switch request.URL.Path {
+					case "/v1/accounts/email", "/v1/accounts/profile/email":
+						return accountReply(t, failure.status, fault{Kind: failure.kind}), nil
+					}
+					var input struct{ Challenge string }
+					if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.Challenge != challenge.ID {
+						t.Fatal("failed resend lost the delivered code")
+					}
+					if mode == "profile" {
+						return accountReply(t, http.StatusOK, Profile{Revision: 2, Email: address}), nil
+					}
+					return accountReply(t, http.StatusOK, issued), nil
+				})
+				service := testService(t, config)
+				start, _ := service.Snapshot()
+				var sendErr, verifyErr error
+				if mode == "profile" {
+					sendErr = service.RequestProfileEmail(t.Context(), start.Account, address)
+					checkTimeoutAdvice(t, service, sendErr)
+					verifyErr = service.ConfirmProfileEmail(t.Context(), start.Account, challenge.ID, "code")
+				} else {
+					_, sendErr = service.RequestEmail(t.Context(), address)
+					checkTimeoutAdvice(t, service, sendErr)
+					verifyErr = service.VerifyEmailCodeForDelivery(t.Context(), start.RegistrationCodeRevision, "code")
+				}
+				if DescribeFailure(sendErr).Code != failure.code || verifyErr != nil || calls != 2 {
+					t.Fatalf("resend=%v verify=%v requests=%d", sendErr, verifyErr, calls)
+				}
 			})
-			service := testService(t, config)
-			start, _ := service.Snapshot()
-			var sendErr, verifyErr error
-			if mode == "profile" {
-				sendErr = service.RequestProfileEmail(t.Context(), start.Account, address)
-				verifyErr = service.ConfirmProfileEmail(t.Context(), start.Account, challenge.ID, "code")
-			} else {
-				_, sendErr = service.RequestEmail(t.Context(), address)
-				verifyErr = service.VerifyEmailCodeForDelivery(t.Context(), start.RegistrationCodeRevision, "code")
-			}
-			if DescribeFailure(sendErr).Code != FailureEmailDeliveryUnavailable || verifyErr != nil || calls != 2 {
-				t.Fatalf("resend=%v verify=%v requests=%d", sendErr, verifyErr, calls)
-			}
-		})
+		}
+	}
+}
+
+func checkTimeoutAdvice(t *testing.T, service *Service, err error) {
+	t.Helper()
+	if DescribeFailure(err).Code != FailureEmailDeliveryTimeout {
+		return
+	}
+	current, _ := service.Snapshot()
+	receipt := ResolveCommandFailure(err, current)
+	if receipt.Attempt.Outcome != Rejected || receipt.Recovery != EnterEmailCode {
+		t.Fatalf("authority timeout lost previous delivery: %+v", receipt)
 	}
 }
 

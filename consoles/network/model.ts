@@ -161,7 +161,7 @@ export interface Snapshot extends PolicySnapshot {
   node_page: NodePage
   directory: Publication
   blocks: Blocks
-  email_configured: boolean
+  mail_capability: 'disabled' | 'profile_only' | 'public'
   account_count: number
   reviews: MilestoneReview[]
 }

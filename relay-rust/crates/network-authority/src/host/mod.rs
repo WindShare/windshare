@@ -14,7 +14,10 @@ mod storage;
 mod telemetry;
 use crate::{Authority, Environment, Fault, PepperRing, Signing};
 use futures_util::StreamExt;
-use std::cell::{Cell, OnceCell};
+use std::{
+    cell::{Cell, OnceCell},
+    rc::Rc,
+};
 use storage::Database;
 use worker::{DurableObject, Env, Method, Request, Response, Result, State, durable_object};
 
@@ -42,7 +45,7 @@ fn now_seconds() -> u64 {
 }
 
 struct WorkerEnvironment {
-    email_delivery_configured: bool,
+    mail_sender: Option<Rc<str>>,
     peppers: PepperRing,
 }
 
@@ -50,8 +53,8 @@ impl Environment for WorkerEnvironment {
     fn now(&self) -> u64 {
         now_seconds()
     }
-    fn email_delivery_configured(&self) -> bool {
-        self.email_delivery_configured
+    fn mail_sender(&self) -> Option<&str> {
+        self.mail_sender.as_deref()
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -127,7 +130,7 @@ impl NetworkAuthority {
         let database = self.database()?;
         let env = self.env.clone();
         let environment = WorkerEnvironment {
-            email_delivery_configured: self.mailer.is_some(),
+            mail_sender: self.mailer.as_ref().map(mail::VerificationMailer::sender),
             peppers,
         };
         storage::transaction(&self.state, move || {
@@ -161,15 +164,10 @@ impl DurableObject for NetworkAuthority {
         if let Some(route) = fleet::Route::parse(&request.path()) {
             return self.fleet(route, &request, &bytes).await;
         }
-        match request.path().as_str() {
-            "/v1/accounts/email" => return self.email(&request, &bytes, None).await,
-            "/v1/accounts/profile/email" => {
-                let bearer = routes::bearer(&request)?;
-                return self.email(&request, &bytes, Some(bearer)).await;
-            }
-            _ => {}
-        }
         let context = routes::Context::new(&request, &self.env)?;
+        if let Some(route) = mail::Route::parse(&context.path) {
+            return self.email(route, context, &bytes).await;
+        }
         match self.transact(move |authority, _| {
             match routes::dispatch(authority, context, &bytes) {
                 Ok(response) => Ok(response),

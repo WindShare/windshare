@@ -20,6 +20,7 @@ func TestVerificationFeedbackOrder(t *testing.T) {
 		{"unconfirmed", CommandVerify, FailureUnreachable, CheckRegistration},
 		{"lookup", CommandResume, FailureUnreachable, CheckRegistration},
 		{"resend", CommandEmail, FailureUnreachable, CheckDelivery},
+		{"resend timed out at authority", CommandEmail, FailureEmailDeliveryTimeout, EnterEmailCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config, issued := accountFixture(t)
@@ -36,6 +37,9 @@ func TestVerificationFeedbackOrder(t *testing.T) {
 				calls++
 				if tc.code == FailureUnreachable {
 					return nil, context.DeadlineExceeded
+				}
+				if tc.code == FailureEmailDeliveryTimeout {
+					return accountReply(t, http.StatusGatewayTimeout, fault{Kind: "email_delivery_timeout"}), nil
 				}
 				prompt := first
 				if tc.code == FailureEmailCodeRejected {
@@ -144,6 +148,35 @@ func TestPendingIssuanceSurvivesDeliveryExpiry(t *testing.T) {
 	expired, _ := s.Snapshot()
 	if expired.EmailCodePending || expired.Recovery != CheckRegistration || pending.FollowUp(expired) != pending || ResolveCommandFailure(err, expired) != pending {
 		t.Fatal("expiration alone cannot resolve an unknown issuance")
+	}
+}
+
+func TestDeliveryTimeoutRequiresLiveCode(t *testing.T) {
+	for _, resend := range []bool{false, true} {
+		cfg, issued := accountFixture(t)
+		now := cfg.Now()
+		cfg.Now = func() time.Time { return now }
+		initial := Record{SetupSecret: issued.Secret}
+		if resend {
+			initial = registrationWithCode(cfg, issued)
+		}
+		cfg.Store = &MemoryStore{record: initial}
+		cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+			return accountReply(t, http.StatusGatewayTimeout, fault{Kind: "email_delivery_timeout"}), nil
+		})
+		s := testService(t, cfg)
+		_, err := s.RequestEmail(t.Context(), "target@example.test")
+		start, _ := s.Snapshot()
+		receipt := ResolveCommandFailure(err, start)
+		if resend && receipt.Recovery != EnterEmailCode {
+			t.Fatal("resend timeout hid the previous code")
+		}
+		now = now.Add(authorityChallengeLifetime)
+		expired, _ := s.Snapshot()
+		followup := receipt.FollowUp(expired)
+		if followup.Recovery != RequestEmailCode || followup != ResolveCommandFailure(err, expired) {
+			t.Fatalf("timeout without a live code (resend=%t): %+v", resend, followup)
+		}
 	}
 }
 

@@ -36,6 +36,7 @@ var failureMessages = map[account.FailureCode]string{
 	account.FailureInvalidEmail:              "Enter a valid email address.",
 	account.FailureUnsupportedEmail:          "This email domain is unsupported. Try another provider.",
 	account.FailureEmailDeliveryUnavailable:  "The verification email could not be sent. Try again later.",
+	account.FailureEmailDeliveryTimeout:      "Sending timed out. Ignore any code from this request.",
 	account.FailureEmailCodeIncorrect:        "The code is incorrect.",
 	account.FailureEmailCodeRejected:         "The code is invalid or has expired.",
 	account.FailureEmailRequired:             "Email verification required.",
@@ -90,6 +91,9 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 		return withRecovery("Use the latest verification email.", snapshot.Recovery, snapshot.RetryAt)
 	}
 	message := describeFailure(receipt.Failure)
+	if receipt.Code == account.FailureEmailDeliveryTimeout && receipt.Recovery == account.EnterEmailCode {
+		message = "The resend timed out. Use the previous code, even if another email arrives."
+	}
 	if receipt.Effect == account.LoginNotSaved && !receipt.SelectionChanged {
 		message += " " + unsavedLoginMessage(snapshot)
 	}

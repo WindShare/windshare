@@ -28,7 +28,7 @@ test('the Worker isolates registration email challenges while tracking retries',
   cookie = initialized.response.headers.get('set-cookie').split(';')[0];
   const console = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
   csrf = console.csrf;
-  assert.equal(console.email_configured, true);
+  assert.equal(console.mail_capability, 'profile_only');
   assert.equal(console.settings.registration, 'by_account_count');
   assert.equal(console.registration_mode, 'automatic');
   const secret = randomBytes(32).toString('base64url');
@@ -42,13 +42,36 @@ test('the Worker isolates registration email challenges while tracking retries',
     return { challenge, code: await mail.takeCode(`${local}@${domain.toLowerCase()}`) };
   };
 
+  const patchSettings = body => call('/v1/admin/settings', body, { method: 'PATCH', admin: true });
+  const mailStatus = async () => (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value.mail_capability;
+  const testAddress = { email: 'operator@gmail.com' };
+  const probe = '/v1/admin/public-mail';
+  await call(probe, testAddress, { status: 403 });
+  await call('/v1/admin/settings', { registration: 'email' }, { method: 'PATCH', admin: true, status: 400 });
+
+  // A verified destination can receive even when the account cannot send to anyone else.
+  worker = await mail.reconfigure(config => {
+    config.email.send_email[0].allowed_destination_addresses = [testAddress.email];
+  });
+  const testOptions = { admin: true, source: '198.51.100.80' };
+  await call(probe, testAddress, { ...testOptions, status: 503 });
+  assert.equal(await mailStatus(), 'profile_only');
+  assert.deepEqual(await mail.unread(), []);
+  worker = await mail.reconfigure(() => {});
+  const { address, challenge } = (await call(probe, testAddress, testOptions)).value;
+  assert.match(address, /^operator\+ws[0-9a-f]+@gmail\.com$/);
+  const proof = { email: address, challenge: challenge.id, code: await mail.takeCode(address) };
+  await call(probe + '/verify', { ...proof, code: 'wrong' }, { admin: true, status: 400 });
+  assert.equal(await mailStatus(), 'profile_only');
+  await call(probe + '/verify', proof, { admin: true });
+  assert.equal(await mailStatus(), 'public');
+
   // Unauthenticated registration mail stays disabled while registration mode is not email.
   const disabled = await call('/v1/accounts/email', { email: 'alice@qq.com', client_secret: secret }, { status: 403 });
   assert.equal(disabled.value.kind, 'denied');
   assert.equal(disabled.value.reason, 'email_registration_disabled');
   assert.deepEqual(await mail.unread(), []);
 
-  const patchSettings = body => call('/v1/admin/settings', body, { method: 'PATCH', admin: true });
   const override = await patchSettings({ registration: 'email' });
   assert.equal(override.value.registration_mode, 'email');
   const daily_bytes = console.settings.daily_bytes + 1;
@@ -131,11 +154,13 @@ test('the Worker isolates registration email challenges while tracking retries',
     config => { delete config.email; },
   ]) {
     worker = await mail.reconfigure(change);
-    const snapshot = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
-    assert.equal(snapshot.email_configured, false);
+    assert.equal(await mailStatus(), 'disabled');
     await call('/v1/admin/settings', { registration: 'email' }, { method: 'PATCH', admin: true, status: 400 });
   }
 
+  const updated = await patchSettings({ daily_bytes: daily_bytes + 1 });
+  assert.equal(updated.value.registration_mode, 'email');
+  assert.equal(updated.value.settings.daily_bytes, daily_bytes + 1);
   const pending = { ...alice, client_secret: randomBytes(32).toString('base64url') };
   const unavailable = await call('/v1/accounts/email', pending, { status: 503 });
   assert.equal(unavailable.value.kind, 'email_delivery_unavailable');

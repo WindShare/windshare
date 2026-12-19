@@ -117,6 +117,18 @@ def prepare_token(path, host):
     print(f"https://{host}/console#initialize={token}")
 
 
+def report_mail_configuration(configured):
+    summary = (
+        "Verification email is configured. Check public delivery under **Policy** before requiring email registration."
+        if configured else
+        "Verification email is disabled. A fixed email policy will block new registrations."
+    )
+    print(summary)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(path).open("a", encoding="utf-8") as output:
+            print(summary, file=output)
+
+
 def directory_seed(value):
     value = value.strip()
     if value.startswith("-----BEGIN PRIVATE KEY-----"):
@@ -220,6 +232,7 @@ def deploy(args):
         finally:
             Path(generated.name).unlink(missing_ok=True)
     print(f"Network authority deployed at {api}/console")
+    report_mail_configuration("EMAIL_FROM" in values)
 
 
 def main():

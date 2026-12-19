@@ -143,7 +143,7 @@ struct Clock {
     now: u64,
     now_count: Cell<usize>,
     next: u64,
-    email_delivery_configured: bool,
+    mail_sender: Option<&'static str>,
     peppers: PepperRing,
 }
 impl Clock {
@@ -160,8 +160,8 @@ impl Environment for Clock {
         self.now_count.set(self.now_count.get() + 1);
         self.now
     }
-    fn email_delivery_configured(&self) -> bool {
-        self.email_delivery_configured
+    fn mail_sender(&self) -> Option<&str> {
+        self.mail_sender
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -232,14 +232,21 @@ fn test_verifier(label: &str) -> PasswordVerifier {
     PasswordVerifier::from_bytes(crate::registration::digest(label))
 }
 
+const TEST_SENDER: &str = "noreply@windshare.test";
+
 fn fixture() -> Authority<Memory, Clock> {
+    let mut store = Memory::default();
+    store.records.insert(
+        "public-mail-sender".into(),
+        serde_json::to_string(TEST_SENDER).unwrap(),
+    );
     Authority::new(
-        Memory::default(),
+        store,
         Clock {
             now: DAY_SECONDS * 2,
             now_count: Cell::new(0),
             next: 10,
-            email_delivery_configured: true,
+            mail_sender: Some(TEST_SENDER),
             peppers: test_peppers(),
         },
         signing_fixture(1),
@@ -688,9 +695,11 @@ fn new_account_requirements_follow_milestones_and_available_email_delivery() {
     assert_eq!(authority.account_count().unwrap(), 1_000);
 
     save(&mut authority.store, "account-count", &4_000u64).unwrap();
-    authority.environment.email_delivery_configured = false;
+    authority.environment.mail_sender = None;
     attempt(RegistrationMode::ProofOfWork, &mut authority);
-    authority.environment.email_delivery_configured = true;
+    authority.environment.mail_sender = Some("new@windshare.test");
+    attempt(RegistrationMode::ProofOfWork, &mut authority);
+    authority.environment.mail_sender = Some(TEST_SENDER);
     attempt(RegistrationMode::Email, &mut authority);
     assert_eq!(authority.account_count().unwrap(), 4_000);
 

@@ -34,6 +34,9 @@ td > div { min-width: 0; overflow-wrap: anywhere; }
 .milestone { display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; background: var(--sand); color: var(--sand-ink); padding: .7rem 1rem; border-radius: .65rem; font-size: .9rem; }
 .milestone-body { display: flex; align-items: center; gap: .6rem; min-width: 0; flex: 1; }
 .milestone button.quiet { color: inherit; min-height: 2.2rem; padding: .3rem .65rem; }
+.mail-test summary { cursor: pointer; font-weight: 600; }
+.mail-test summary:hover { color: var(--muted); }
+.mail-test form { margin-top: 1rem; max-width: 34rem; overflow-wrap: anywhere; }
 .policy-fields { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 1.6rem 2.5rem; align-items: start; }
 fieldset legend { font-size: 1.15rem; font-weight: 610; margin-bottom: 1rem; padding: 0; }
 .rate-grid, .setup-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 1rem; }

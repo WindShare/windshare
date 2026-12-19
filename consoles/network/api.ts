@@ -33,6 +33,12 @@ const messages: Readonly<Record<string, FaultMessage>> = {
   credentials: message(networkCopy, 'invalidCredentials'),
   initialization_consumed: message(networkCopy, 'setupLinkUsed'),
   rate_limited: message(networkCopy, 'rateLimited'),
+  invalid_email: message(networkCopy, 'invalidTestMailbox'),
+  unsupported_email: message(networkCopy, 'invalidTestMailbox'),
+  email_delivery_unavailable: message(networkCopy, 'mailUnavailable'),
+  email_delivery_timeout: message(networkCopy, 'mailTimedOut'),
+  email_code_incorrect: message(networkCopy, 'wrongMailCode'),
+  email_code_rejected: message(networkCopy, 'expiredMailCode'),
   account_not_found: message(networkCopy, 'accountNotFound'),
   invalid: message(networkCopy, 'invalidValues'),
   csrf: message(networkCopy, 'sessionChanged'),
@@ -146,6 +152,19 @@ export class AuthorityClient {
   })
   enroll = (node: Enrollment) => this.write<NodeDetails>('nodes', node)
   policy = (key: number[], change: PolicyChange) => this.write<NodeDetails>('nodes/policy', { key, change }, 'PUT')
+  async testPublicMail(email: string) {
+    try {
+      return await this.write<{ address: string; challenge: { id: string } }>('public-mail', { email })
+    } catch (error) {
+      // Without the returned challenge the console cannot verify a late test email.
+      if (error instanceof DOMException && error.name === 'TimeoutError') {
+        throw new MessageError(message(networkCopy, 'mailTimedOut'))
+      }
+      throw error
+    }
+  }
+  confirmPublicMail = (email: string, challenge: string, code: string) =>
+    this.write('public-mail/verify', { email, challenge, code })
   updateSettings = (changes: SettingsChanges) => this.write<PolicySnapshot>('settings', changes, 'PATCH')
   dismissReview = (count: number) => this.write<MilestoneReview[]>('reviews/dismiss', { count })
   setBlock = (target: Target, blocked: boolean) => this.write<Blocks>('blocks', { ...target, blocked })

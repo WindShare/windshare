@@ -508,6 +508,7 @@ pub enum AccountFailureCode {
     InvalidEmail,
     UnsupportedEmail,
     EmailDeliveryUnavailable,
+    EmailDeliveryTimeout,
     AccountTimeout,
     #[serde(other)]
     Other,

@@ -186,7 +186,7 @@ fn unavailable_delivery_preserves_the_last_code_and_spends_no_email_credit() {
         .deliver_email("source", registration_email(&request), &address)
         .unwrap();
 
-    authority.environment.email_delivery_configured = false;
+    authority.environment.mail_sender = None;
     let writes = authority.store.put_count;
     let error = authority
         .deliver_email("source", registration_email(&request), &address)

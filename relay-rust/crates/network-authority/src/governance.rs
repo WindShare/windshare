@@ -1,10 +1,12 @@
 use crate::{
-    Authority, Environment, Fault, RegistrationMode, RegistrationPolicy, Settings, SettingsChanges,
-    Store, accounts::ALLOWANCE_POLICY_VERSION_KEY, store::save,
+    Authority, Environment, Fault, MailCapability, RegistrationMode, RegistrationPolicy, Settings,
+    SettingsChanges, Store, accounts::ALLOWANCE_POLICY_VERSION_KEY, store::save,
 };
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use windshare_relay_access::blocks::BlockEntry;
+
+mod public_mail;
 
 const MAX_CONSOLE_REVIEWS: usize = 1000;
 const MIN_DAILY_PRIORITY_SECONDS: u64 = 60;
@@ -32,7 +34,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
         self.require_admin(session)?;
         let current = self.settings()?;
         let settings = changes.apply_to(&current);
-        let email_configured = self.environment.email_delivery_configured();
+        let mail = self.mail_capability()?;
+        // A lost binding must not prevent unrelated quota or rate changes.
+        ensure!(
+            changes.registration != Some(RegistrationPolicy::Email)
+                || mail == MailCapability::Public,
+            Fault::Invalid
+        );
         ensure!(
             (16..=30).contains(&settings.pow_bits)
                 && settings.daily_bytes > 0
@@ -41,12 +49,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 && settings.source_rate.burst > 0
                 && settings.source_rate.refill_seconds > 0
                 && settings.global_rate.burst > 0
-                && settings.global_rate.refill_seconds > 0
-                && (settings.registration != RegistrationPolicy::Email || email_configured),
+                && settings.global_rate.refill_seconds > 0,
             Fault::Invalid
         );
         let account_count = self.account_count()?;
-        let mode = settings.registration.mode(account_count, email_configured);
+        let mode = settings.registration.mode(account_count, mail);
         if settings != current {
             save(&mut self.store, "settings", &settings)?;
             if settings.daily_bytes != current.daily_bytes
@@ -142,12 +149,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let reviews = self.reviews()?;
         let settings = self.settings()?;
         let account_count = self.account_count()?;
-        let email_configured = self.environment.email_delivery_configured();
-        let registration_mode = settings.registration.mode(account_count, email_configured);
+        let mail = self.mail_capability()?;
+        let registration_mode = settings.registration.mode(account_count, mail);
         let username = self.administrator_username()?;
         Ok(
             serde_json::json!({"username":username,"settings":settings,"account_count":account_count,
-            "registration_mode":registration_mode,"email_configured":email_configured,
+            "registration_mode":registration_mode,"mail_capability":mail,
             "reviews":reviews,"node_page":self.node_page(None)?,
             "blocks":self.blocks()?}),
         )

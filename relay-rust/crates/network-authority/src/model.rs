@@ -18,6 +18,14 @@ pub enum RegistrationMode {
     Email,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MailCapability {
+    Disabled,
+    ProfileOnly,
+    Public,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RegistrationPolicy {
@@ -32,17 +40,21 @@ impl RegistrationPolicy {
         matches!(count, AUTOMATIC_ACCOUNT_LIMIT | WORK_ACCOUNT_LIMIT)
     }
 
-    pub(crate) const fn mode(self, account_count: u64, email_configured: bool) -> RegistrationMode {
+    pub(crate) const fn mode(self, account_count: u64, mail: MailCapability) -> RegistrationMode {
         match self {
             Self::ByAccountCount if account_count < AUTOMATIC_ACCOUNT_LIMIT => {
                 RegistrationMode::Automatic
             }
-            Self::ByAccountCount if account_count >= WORK_ACCOUNT_LIMIT && email_configured => {
+            Self::ByAccountCount
+                if account_count >= WORK_ACCOUNT_LIMIT
+                    && matches!(mail, MailCapability::Public) =>
+            {
                 RegistrationMode::Email
             }
-            // A deployment without email can still accept new accounts at the final milestone.
+            // Only a verified public sender can replace work at the final milestone.
             Self::ByAccountCount | Self::ProofOfWork => RegistrationMode::ProofOfWork,
             Self::Automatic => RegistrationMode::Automatic,
+            // A missing sender must never relax an explicit admission policy.
             Self::Email => RegistrationMode::Email,
         }
     }
@@ -269,6 +281,7 @@ pub enum Fault {
     EmailCodeIncorrect,
     EmailCodeRejected,
     EmailDeliveryUnavailable,
+    EmailDeliveryTimeout,
     RegistrationIssued,
     NicknameCooldown {
         profile: Profile,

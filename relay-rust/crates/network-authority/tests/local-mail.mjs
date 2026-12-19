@@ -70,5 +70,37 @@ export async function startMailWorker(t, allowedRecipients) {
     await mf.setOptions(convertV4MiniflareOptions({ ...options, workers: [config] }));
     return mf.getWorker('authority');
   }
-  return { worker: await mf.getWorker('authority'), unread, takeCode, reconfigure };
+  // Advance the deadline only after the emulator has accepted the message.
+  // Hold the provider result until the Worker has returned its timeout response.
+  async function timeoutNextSend() {
+    return reconfigure(config => {
+      config.modules.unshift({ type: 'ESModule', path: join(build, 'mail-deadline.mjs'), contents: `
+        import { NetworkAuthority as Authority } from './index.js';
+        export { default } from './index.js';
+        export class NetworkAuthority {
+          constructor(state, env) {
+            const wait = scheduler.wait.bind(scheduler);
+            const deadline = Promise.withResolvers();
+            const acknowledgment = Promise.withResolvers();
+            scheduler.wait = () => deadline.promise;
+            const binding = { send: async message => {
+              scheduler.wait = wait;
+              const result = await env.EMAIL.send(message);
+              deadline.resolve();
+              await acknowledgment.promise;
+              return result;
+            }};
+            this.release = acknowledgment.resolve;
+            this.authority = new Authority(state, { ...env, EMAIL: binding });
+          }
+          async fetch(request) {
+            const response = await this.authority.fetch(request);
+            this.release();
+            return response;
+          }
+        }
+      ` });
+    });
+  }
+  return { worker: await mf.getWorker('authority'), unread, takeCode, reconfigure, timeoutNextSend };
 }

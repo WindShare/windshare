@@ -214,6 +214,8 @@ messages! {
     SupportedEmailProviders => ("Use an address from a major provider such as Gmail, Outlook, iCloud, QQ or NetEase.", "支持 QQ、网易、Gmail、Outlook、iCloud 等常用邮箱。"),
     InvalidEmail => ("Enter a valid email address.", "请输入有效的邮箱地址。"),
     UnsupportedEmail => ("This email domain is unsupported. Try another provider.", "暂不支持这个邮箱域名，请更换邮箱服务商。"),
+    EmailDeliveryTimeout => ("Sending timed out. Ignore any code from this request.", "发送超时。如果收到本次验证码，请忽略。"),
+    EmailResendTimeout => ("The resend timed out. Use the previous code, even if another email arrives.", "重发超时。即使收到新邮件，也请使用上一次的验证码。"),
     EmailDeliveryUnavailable => ("The verification email could not be sent. Try again later.", "验证码邮件暂时无法发送，请稍后重试。"),
     ProfileEmailSaved => ("Email verified and saved", "邮箱已验证并保存"),
     AccountChanged => ("The active account changed. Check the current account before continuing.", "账号已切换，请确认当前账号后再继续。"),

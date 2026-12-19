@@ -5,9 +5,11 @@ import { startMailWorker } from './local-mail.mjs';
 
 test('the Worker changes email only after the provider accepts delivery and the account verifies its code', async t => {
   // The binding rejects the Gmail resend, leaving the earlier QQ code redeemable.
-  const { worker, takeCode, unread } = await startMailWorker(t, [
+  const mail = await startMailWorker(t, [
     'alice@qq.com', 'Alice+dup@qq.com', 'student@partner.edu',
   ]);
+  const { takeCode, unread } = mail;
+  let { worker } = mail;
   const secret = randomBytes(32).toString('base64url');
   const otherSecret = randomBytes(32).toString('base64url');
   async function call(route, body, status = 200, bearer = secret, source = undefined) {
@@ -30,6 +32,10 @@ test('the Worker changes email only after the provider accepts delivery and the 
   assert.equal((await call('/profile/email', { email: 'alice@gmail.com' }, 503)).kind, 'email_delivery_unavailable');
   assert.equal((await call('/ticket', {})).profile.email, null);
   assert.deepEqual(await unread(), []);
+  // The provider accepted a resend, but its acknowledgment arrived too late.
+  worker = await mail.timeoutNextSend();
+  assert.equal((await call('/profile/email', { email }, 504)).kind, 'email_delivery_timeout');
+  await takeCode(email);
   const verified = await call('/profile/email/verify', { email, challenge: challenge.id, code });
   assert.equal(verified.email, email);
 

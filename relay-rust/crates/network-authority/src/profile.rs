@@ -1,6 +1,6 @@
 use crate::{
-    Account, Authority, EmailDelivery, Environment, Fault, Nickname, Profile, RegistrationMode,
-    Store,
+    Account, Authority, EmailDelivery, Environment, Fault, MailCapability, Nickname, Profile,
+    RegistrationMode, Store,
     challenges::EmailOwner,
     registration::{RegistrationAttempt, digest},
     store::{key, load, save},
@@ -49,6 +49,7 @@ const PROVIDER_DOMAINS: &[&str] = &[
 pub enum EmailVerification {
     Registration { client_secret: String },
     Profile { bearer: String },
+    PublicTest { session: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,12 +241,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         address: &str,
         extra_domains: &[String],
     ) -> Result<(String, EmailDelivery)> {
-        let configured = self.environment.email_delivery_configured();
-        let recipient = || -> Result<Mailbox> {
-            let mailbox = Mailbox::parse_with_extra_domains(address, extra_domains)?;
-            ensure!(configured, Fault::EmailDeliveryUnavailable);
-            Ok(mailbox)
-        };
+        let recipient = || Mailbox::parse_with_extra_domains(address, extra_domains);
         let (owner, mailbox) = match verification {
             EmailVerification::Registration { client_secret } => {
                 let attempt = RegistrationAttempt::from_secret(&client_secret)?;
@@ -256,10 +252,15 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     return Err(Fault::RegistrationIssued.into());
                 }
                 let mailbox = recipient()?;
+                let mail = self.mail_capability()?;
+                ensure!(
+                    mail == MailCapability::Public,
+                    Fault::EmailDeliveryUnavailable
+                );
                 let mode = self
                     .settings()?
                     .registration
-                    .mode(self.account_count()?, configured);
+                    .mode(self.account_count()?, mail);
                 ensure!(
                     mode == RegistrationMode::Email,
                     Fault::Denied {
@@ -270,8 +271,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
             }
             EmailVerification::Profile { bearer } => {
                 let mailbox = recipient()?;
+                ensure!(
+                    self.environment.mail_sender().is_some(),
+                    Fault::EmailDeliveryUnavailable
+                );
                 let account = self.authenticate(&bearer)?.1.id;
                 (EmailOwner::Account(account), mailbox)
+            }
+            EmailVerification::PublicTest { session } => {
+                self.require_admin(&session)?;
+                self.public_mail_probe(address, extra_domains)?
             }
         };
         let delivery = self.issue_email_code(source, owner, &mailbox)?;
@@ -294,7 +303,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
         }
         // Verify ownership of the mailbox before checking uniqueness so unverified
         // callers cannot probe whether an address is bound to another account.
-        self.verify_mailbox(account.id, address.as_str(), challenge, code)?;
+        self.verify_mailbox(
+            &EmailOwner::Account(account.id),
+            address.as_str(),
+            challenge,
+            code,
+        )?;
         self.ensure_email_available(address.canonical(), Some(account.id))?;
         if let Some(previous) = account
             .profile

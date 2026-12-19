@@ -60,6 +60,7 @@ var authorityFaults = map[string]struct {
 	"rate_limited":               {http.StatusTooManyRequests, FailureRateLimited},
 	"nickname_cooldown":          {http.StatusTooManyRequests, FailureNicknameCooldown},
 	"email_delivery_unavailable": {http.StatusServiceUnavailable, FailureEmailDeliveryUnavailable},
+	"email_delivery_timeout":     {http.StatusGatewayTimeout, FailureEmailDeliveryTimeout},
 }
 
 // Keep the original cause available to errors.As, while snapshots and logs

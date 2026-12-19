@@ -231,6 +231,11 @@ func (current Snapshot) recoveryForFailure(receipt CommandFailure) RecoveryActio
 	if op == CommandResume && (receipt.Code == FailureUnreachable || receipt.Code == FailureTimeout) {
 		return CheckRegistration
 	}
+	// The authority declined to activate this code even if the provider
+	// delivers it late. A client-side timeout has no such guarantee.
+	if receipt.Code == FailureEmailDeliveryTimeout && (op == CommandEmail || op == CommandRequestProfileEmail) {
+		return current.deliveryAdvice(op)
+	}
 	if op == CommandRequestProfileEmail && receipt.Code == FailureSetupChanged {
 		return current.deliveryAdvice(op)
 	}

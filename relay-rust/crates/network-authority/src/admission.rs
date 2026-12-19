@@ -359,7 +359,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         }
         let policy_mode = settings
             .registration
-            .mode(account_count, self.environment.email_delivery_configured());
+            .mode(account_count, self.mail_capability()?);
         let escalated =
             policy_mode == RegistrationMode::Automatic && local.bursts >= SOURCE_BURSTS_FOR_WORK;
         let mode = if escalated {

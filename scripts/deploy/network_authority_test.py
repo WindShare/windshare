@@ -128,7 +128,7 @@ class DeployReleaseConsistencyTests(unittest.TestCase):
             patch.object(DEPLOY, "CRATE", crate),
             patch.dict(os.environ, {**DIRECTORY_ENV, **variables}, clear=True),
             patch.object(DEPLOY.subprocess, "run", side_effect=capture_config) as run,
-            patch("builtins.print"),
+            patch("sys.stdout"),
         ):
             DEPLOY.deploy(args)
         [config] = configs
@@ -198,6 +198,20 @@ class DeployReleaseConsistencyTests(unittest.TestCase):
                 {"name": "EMAIL", "allowed_sender_addresses": ["Codes@windshare.cc"]},
             ])
             self.assertEqual(config["vars"]["EXTRA_EMAIL_DOMAINS"], "partner.edu")
+
+    def test_summary_distinguishes_configured_and_disabled_mail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate, args = self._stage_deploy(root)
+            summary = root / "summary.md"
+            env = {"GITHUB_STEP_SUMMARY": str(summary)}
+            self._capture_deployment(crate, args, **env)
+            disabled = summary.read_text(encoding="utf-8")
+            self._capture_deployment(crate, args, EMAIL_FROM="code@windshare.cc", **env)
+            combined = summary.read_text(encoding="utf-8")
+            self.assertIn("disabled", disabled)
+            self.assertTrue(combined.startswith(disabled))
+            self.assertIn("configured", combined[len(disabled):])
 
     def test_malformed_sender_blocks_deployment(self):
         with tempfile.TemporaryDirectory() as tmp:

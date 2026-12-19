@@ -4,9 +4,9 @@ use crate::{
 };
 use futures_util::future::{Either, select};
 use serde::Deserialize;
-use std::pin::pin;
+use std::{pin::pin, rc::Rc};
 use wasm_bindgen::prelude::wasm_bindgen;
-use worker::{Env, Method, Request, Response, Result, SendEmail, SendEmailBuilder};
+use worker::{Env, Method, Response, Result, SendEmail, SendEmailBuilder};
 
 // worker::Delay assumes numeric timer handles, but this Workers runtime returns objects.
 // AbortController supplies the signal property required by scheduler.wait's options.
@@ -21,10 +21,19 @@ const VERIFICATION_SUBJECT: &str = "Your WindShare verification code";
 
 pub(super) struct VerificationMailer {
     binding: SendEmail,
-    from: String,
+    from: Rc<str>,
+}
+
+enum SendFailure {
+    Rejected(String),
+    Timeout,
 }
 
 impl VerificationMailer {
+    pub(super) fn sender(&self) -> Rc<str> {
+        Rc::clone(&self.from)
+    }
+
     pub(super) fn from_env(env: &Env) -> Option<Self> {
         let from = env.var("EMAIL_FROM").ok()?.to_string();
         // The sender belongs to our onboarded domain, outside the recipient allowlist.
@@ -35,7 +44,9 @@ impl VerificationMailer {
         // The SDK casts any defined value to SendEmail. A text variable with the
         // same name must not enable email registration in the console.
         let Some(binding) = env.send_email("EMAIL").ok().filter(|binding| {
-            js_sys::Reflect::get(binding, &"send".into()).is_ok_and(|send| send.is_function())
+            binding.is_object()
+                && js_sys::Reflect::get(binding, &"send".into())
+                    .is_ok_and(|send| send.is_function())
         }) else {
             tracing::warn!(
                 event = "email_delivery_disabled",
@@ -45,11 +56,15 @@ impl VerificationMailer {
         };
         Some(Self {
             binding,
-            from: format!("{local}@{domain}"),
+            from: format!("{local}@{domain}").into(),
         })
     }
 
-    async fn send(&self, to: &str, delivery: &EmailDelivery) -> std::result::Result<(), String> {
+    async fn send(
+        &self,
+        to: &str,
+        delivery: &EmailDelivery,
+    ) -> std::result::Result<(), SendFailure> {
         let message = SendEmailBuilder::builder(&self.from, to, VERIFICATION_SUBJECT)
             .text(&format!(
                 "Verification code: {}\nThis code expires in {} minutes.",
@@ -60,7 +75,8 @@ impl VerificationMailer {
         // The binding has no cancellation API. A late result must never replace the
         // previous proof after the client has already seen a delivery failure.
         let send = pin!(self.binding.send_with_builder(&message));
-        let timer = web_sys::AbortController::new().map_err(|_| "timer_unavailable")?;
+        let timer = web_sys::AbortController::new()
+            .map_err(|_| SendFailure::Rejected("timer_unavailable".into()))?;
         let deadline = js_sys::futures::JsFuture::from(wait_ms(DELIVERY_TIMEOUT_MS, &timer));
         let result = select(send, deadline).await;
         timer.abort();
@@ -72,9 +88,10 @@ impl VerificationMailer {
                     .ok()
                     .and_then(|value| value.as_string())
                     .unwrap_or_else(|| "binding_error".into());
-                Err(code)
+                Err(SendFailure::Rejected(code))
             }
-            Either::Right(_) => Err("timeout".into()),
+            Either::Right((Ok(_), _)) => Err(SendFailure::Timeout),
+            Either::Right((Err(_), _)) => Err(SendFailure::Rejected("timer_unavailable".into())),
         }
     }
 }
@@ -88,7 +105,7 @@ pub(super) fn extra_email_domains(env: &Env) -> Vec<String> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProfileEmail {
+struct EmailAddress {
     email: String,
 }
 
@@ -98,46 +115,71 @@ struct RegistrationEmail {
     email: String,
     client_secret: String,
 }
-fn parse_request(
-    bytes: &[u8],
-    bearer: Option<String>,
-) -> std::result::Result<(String, EmailVerification), Fault> {
-    if let Some(bearer) = bearer {
-        let input: ProfileEmail = serde_json::from_slice(bytes).map_err(|_| Fault::InvalidEmail)?;
-        Ok((input.email, EmailVerification::Profile { bearer }))
-    } else {
-        let input: RegistrationEmail = serde_json::from_slice(bytes).map_err(|_| Fault::Invalid)?;
-        Ok((
-            input.email,
-            EmailVerification::Registration {
-                client_secret: input.client_secret,
+
+pub(super) enum Route {
+    Registration,
+    Profile,
+    PublicTest,
+}
+
+impl Route {
+    pub(super) fn parse(path: &str) -> Option<Self> {
+        match path {
+            "/v1/accounts/email" => Some(Self::Registration),
+            "/v1/accounts/profile/email" => Some(Self::Profile),
+            "/v1/admin/public-mail" => Some(Self::PublicTest),
+            _ => None,
+        }
+    }
+
+    fn parse_request(
+        &self,
+        bytes: &[u8],
+        context: &super::routes::Context,
+    ) -> anyhow::Result<(String, EmailVerification)> {
+        let verification = match self {
+            Self::Registration => {
+                let input: RegistrationEmail = super::routes::parse(bytes)?;
+                return Ok((
+                    input.email,
+                    EmailVerification::Registration {
+                        client_secret: input.client_secret,
+                    },
+                ));
+            }
+            Self::PublicTest => {
+                super::routes::verify_admin_csrf(&context.session, &context.csrf)?;
+                EmailVerification::PublicTest {
+                    session: context.session.clone(),
+                }
+            }
+            Self::Profile => EmailVerification::Profile {
+                bearer: context.bearer.clone(),
             },
-        ))
+        };
+        let input: EmailAddress = serde_json::from_slice(bytes).map_err(|_| Fault::InvalidEmail)?;
+        Ok((input.email, verification))
     }
 }
 
-fn unavailable() -> Result<Response> {
-    super::routes::fault(&Fault::EmailDeliveryUnavailable).map_err(failure)
-}
 impl NetworkAuthority {
     pub(super) async fn email(
         &self,
-        request: &Request,
+        route: Route,
+        context: super::routes::Context,
         bytes: &[u8],
-        bearer: Option<String>,
     ) -> Result<Response> {
-        if request.method() != Method::Post {
+        if context.method != Method::Post {
             return Response::error("POST required", 405);
         }
-        let (email, verification) = match parse_request(bytes, bearer) {
+        let (email, verification) = match route.parse_request(bytes, &context) {
             Ok(input) => input,
-            Err(fault) => return super::routes::fault(&fault).map_err(failure),
+            Err(error) => {
+                return super::routes::fault(&error.downcast::<Fault>().map_err(failure)?)
+                    .map_err(failure);
+            }
         };
-        let profile_change = matches!(&verification, EmailVerification::Profile { .. });
-        let source = request
-            .headers()
-            .get("X-Authority-Source")?
-            .unwrap_or_default();
+        let source = context.source;
         let outcome = self
             .transact(move |authority, env| {
                 // Expected admission refusals commit their limiter state. An already
@@ -158,25 +200,29 @@ impl NetworkAuthority {
             Err(fault) => return super::routes::fault(&fault).map_err(failure),
         };
         let Some(mailer) = &self.mailer else {
-            return unavailable();
+            return super::routes::fault(&Fault::EmailDeliveryUnavailable).map_err(failure);
         };
-        if let Err(reason) = mailer.send(&recipient, &delivery).await {
+        if let Err(error) = mailer.send(&recipient, &delivery).await {
+            let (fault, reason) = match error {
+                SendFailure::Timeout => (Fault::EmailDeliveryTimeout, "timeout".to_owned()),
+                SendFailure::Rejected(reason) => (Fault::EmailDeliveryUnavailable, reason),
+            };
             tracing::warn!(
                 event = "email_delivery_failed",
                 challenge_fingerprint = %delivery.challenge_fingerprint(),
                 %reason,
             );
-            return unavailable();
+            return super::routes::fault(&fault).map_err(failure);
         }
         let mut database = self.database().map_err(failure)?;
         let challenge = storage::transaction(&self.state, move || {
             delivery.accepted(&mut database, now_seconds())
         })
         .map_err(failure)?;
-        if profile_change {
-            Response::from_json(&serde_json::json!({"address":recipient,"challenge":challenge}))
-        } else {
+        if matches!(route, Route::Registration) {
             Response::from_json(&challenge)
+        } else {
+            Response::from_json(&serde_json::json!({"address":recipient,"challenge":challenge}))
         }
     }
 }

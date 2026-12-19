@@ -44,7 +44,9 @@ can apply source limits to original clients.
 
 1. [Onboard a sending domain](https://developers.cloudflare.com/email-service/get-started/send-emails/) in Cloudflare Email Sending. Public registration requires Workers Paid. Free accounts can send only to verified destinations.
 2. Set the `network-authority` environment variable `EMAIL_FROM` (e.g. `noreply@windshare.cc`) and run **Deploy network authority**. This creates the native `EMAIL` binding restricted to that sender. Leave the variable unset to deploy without email.
-3. Test delivery by linking an email to an existing desktop account before selecting **Policy → Email verification**. Switch away from fixed email registration before removing the binding.
+3. Under **Policy → Test public delivery**, enter a supported inbox that accepts plus tags (e.g. Gmail). Confirm the code sent to a fresh alias. This verifies the current sender without changing an account.
+
+Until confirmed, a configured sender supports profile changes only. At 4,000 accounts the default policy keeps proof of work until public delivery is verified. A fixed **Email verification** policy stays in force if mail is removed. Switch policies before disabling mail or changing senders.
 
 Registration and profile changes share the [recipient domain allowlist](src/profile.rs) (extend via comma-separated `EXTRA_EMAIL_DOMAINS`) and delivery limits. Six-digit codes expire after 15 minutes. Verifying a known address at registration restores its account on the new device, preserving allowance and blocks.
 
