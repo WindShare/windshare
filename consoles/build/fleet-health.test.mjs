@@ -4,7 +4,7 @@ import { nodeHealth, summarizeNodes } from '../network/fleet/health.ts'
 
 function node({ key = 'relay', state = 'active', roles = ['relay'], stale = false, anonymous = true, load = {}, build, bps, refusals = 0, capacity = 200 } = {}) {
   return {
-    spec: { node_key: key, roles, capacity_mbps: capacity }, state, anonymous, version: 3, report_stale: stale,
+    spec: { node_key: key, roles, capacity_mbps: capacity }, state, anonymous, policy_version: 3, report_stale: stale,
     report: load === null ? null : {
       build, interval: bps === undefined ? undefined : { average_egress_bps: bps, seconds: 60, admission_refusals: refusals },
       load: { applied_policy_version: 3, active_sessions: 2, resident_shares: 4, ...load },

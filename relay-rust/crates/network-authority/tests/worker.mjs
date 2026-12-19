@@ -110,15 +110,16 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.deepEqual(second.account, first.account);
   assert.notDeepEqual(second.credential, first.credential);
   const enrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value.node;
-  assert(enrolled.admission === 'accepting' && !enrolled.anonymous && enrolled.version === 1);
+  assert(enrolled.admission === 'accepting' && !enrolled.anonymous && enrolled.policy_version === 1);
   const update = (field, value) => call('/v1/admin/nodes/policy', { key: node, change: { field, value } }, { admin: true, method: 'PUT' });
   const policy = (await update('anonymous_sharing', true)).value;
   assert.equal(policy.node.anonymous, true);
+  assert.equal(policy.node.policy_version, enrolled.policy_version + 1);
   assert.equal(policy.directory.listed, true);
   await call('/v1/admin/nodes/policy', { key: node, change: { field: 'admission', value: 'accepting' } }, { admin: true, method: 'PUT', status: 400 });
   const existing = (await call('/v1/admin/nodes', enrollment, { admin: true })).value.node;
   assert.equal(existing.spec.zone, 'cn');
-  assert(existing.admission === 'accepting' && existing.anonymous && existing.version === 2);
+  assert(existing.admission === 'accepting' && existing.anonymous && existing.policy_version === 2);
   const build = { release: 'v0.1.7', commit: '0123456789abcdef0123456789abcdef01234567' };
   const initialLoad = {
     applied_policy_version: 2, resident_shares: 0, active_sessions: 0,
@@ -184,7 +185,7 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(directory.listed, true);
   assert.deepEqual(directory.kv_delivery, fleet.directory.kv_delivery);
   assert.deepEqual(inspected.key, node);
-  assert.equal(inspected.version, existing.version);
+  assert.equal(inspected.policy_version, existing.policy_version);
   assert.deepEqual(inspected.report.build, build);
   assert.deepEqual(inspected.report.load, initialLoad);
   const liveLoad = { ...initialLoad, active_sessions: 3 };

@@ -92,7 +92,7 @@ function RelayPolicyCell({ node }: { node: RelayNode }) {
   const status = relayPolicyStatus(node, t)
   const access = node.anonymous ? t.anonymousAllowed : t.accountRequired
   return <><Badge tone={status.tone}>{status.label}</Badge>
-    <small>{servesRelay(node) ? `${access} · v${node.version}` : `v${node.version}`}</small></>
+    <small>{servesRelay(node) ? `${access} · v${node.policy_version}` : `v${node.policy_version}`}</small></>
 }
 
 function DirectoryStatus({ directory, listed, state }: { directory: DirectoryRevision; listed: boolean; state: NodeState }) {
@@ -226,7 +226,7 @@ function NodeDetail({ node, directory, api, policySaved, managed, stale }: NodeD
         </>}
         {report && <><dt>{t.runningVersion}</dt><dd><NodeVersionDetail build={report.build} /></dd>
           {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
-          <dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.version}</dd>
+          <dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.policy_version}</dd>
           <dt>{t.residentShares}</dt><dd>{report.load.resident_shares}</dd>
           {hasRelay && report.load.connections && <>
             <ConnectionPool label={t.senderConnections} pool={report.load.connections.senders}
@@ -245,7 +245,7 @@ function NodeDetail({ node, directory, api, policySaved, managed, stale }: NodeD
           <dt>{t.loadSnapshot} · <DateStamp millis={report.created_at * 1000} /></dt><dd>
           {t.sessions(report.load.active_sessions)} · {t.relayed} <Bytes value={report.load.forwarded_bytes} /> · {t.totalRefusals(report.load.admission_refusals)}</dd></>}
       </dl></section>
-    <section className="panel padded"><div className="section-title"><h2>{t.savedNodePolicy}</h2><Badge>v{node.version}</Badge></div>
+    <section className="panel padded"><div className="section-title"><h2>{t.savedNodePolicy}</h2><Badge>v{node.policy_version}</Badge></div>
       <div className="setting-row"><div><h3>{t.publicRelay}</h3><p>{relayPolicy.label}</p></div></div>
       {hasRelay && <div className="setting-row"><div><h3>{t.anonymousSharing}</h3><p>{node.anonymous ? t.allowed : t.accountRequired}</p></div>
         <button className="secondary" disabled={action.busy} onClick={() => change({ field: 'anonymous_sharing', value: !node.anonymous })}>

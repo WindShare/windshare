@@ -206,6 +206,10 @@ export async function fixture(
         const wrappedState = new Proxy(state, {
           get(target, prop) {
             if (prop === 'storage') return wrapStorage(target.storage);
+            if (prop === 'waitUntil') return promise => {
+              self.delivery = promise;
+              target.waitUntil(promise);
+            };
             const value = Reflect.get(target, prop, target);
             return typeof value === 'function' ? value.bind(target) : value;
           },
@@ -224,6 +228,7 @@ export async function fixture(
                         self.kvFailCount -= 1;
                         return Promise.reject(new Error('KV PUT failed: 429 Too Many Requests'));
                       }
+                      if (self.heldWrite) return self.heldWrite.then(() => kvTarget.put(...args));
                       return kvTarget.put(...args);
                     };
                   }
@@ -240,6 +245,16 @@ export async function fixture(
       }
       async fetch(request) {
         const path = new URL(request.url).pathname;
+        if (path === '/__test/hold-kv') {
+          this.heldWrite = new Promise(resolve => { this.releaseWrite = resolve; });
+          return new Response(null);
+        }
+        if (path === '/__test/finish-delivery') {
+          this.releaseWrite?.();
+          this.heldWrite = undefined;
+          await this.delivery;
+          return new Response(null);
+        }
         if (path === '/__test/age-delivery' && request.method === 'POST') {
           const { ms } = await request.json();
           const row = [...this.state.storage.sql.exec(

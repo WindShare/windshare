@@ -1,5 +1,5 @@
 import type { AuthorityClient } from '../api'
-import type { FleetAction, NodeCommit } from '../model'
+import type { FleetAction, NodeReceipt } from '../model'
 import { cachedNode } from './cache'
 import type { Fleet } from './use-fleet'
 import { useMonitor } from './use-monitor'
@@ -19,9 +19,9 @@ export function useNode(api: AuthorityClient, fleet: Fleet, id?: string) {
     },
   })
 
-  function managed(receipt: NodeCommit, command: FleetAction, alias: string) {
+  function managed(receipt: NodeReceipt, command: FleetAction, alias: string) {
     fleet.managed(receipt, command.kind, alias)
-    if ('node' in receipt) observation.refreshAfterWrite(receipt.node.spec.node_key)
+    if ('node' in receipt.value) observation.refreshAfterWrite(receipt.value.node.spec.node_key)
   }
 
   if (id === undefined) return

@@ -1,43 +1,57 @@
-import type { DirectoryRevision, FleetSnapshot, NodeCommit } from '../model'
+import type { Delivery, DirectoryRevision, FleetSnapshot, NodeSnapshot, NodeReceipt } from '../model'
 
 export interface Observation {
-  value: NodeCommit | null
+  value: NodeSnapshot | null
   receivedAt: number
   order: number
+}
+
+type Sample = Observation | NodeReceipt
+// A late acknowledgement can fence earlier reads without replacing the
+// fresher observation the operator is already looking at.
+type CachedSample = Sample & { through: number }
+
+interface DeliveryReading {
+  order: number
+  delivery: Delivery
 }
 
 export interface FleetCache {
   list: FleetSnapshot
   // A detail observation belongs to one node. It cannot certify the rest of the list.
-  changes: ReadonlyMap<string, Observation>
+  changes: ReadonlyMap<string, CachedSample>
+  delivery: ReadonlyMap<string, DeliveryReading>
   committedThrough: number
   invalidated: boolean
 }
 
 export function fromFleet(list: FleetSnapshot): FleetCache {
-  return { list, changes: new Map(), committedThrough: 0, invalidated: false }
+  const { digest, kv_delivery } = list.directory
+  const delivery = new Map([[digest, { order: list.order, delivery: kv_delivery }]])
+  return { list, delivery, changes: new Map(), committedThrough: 0, invalidated: false }
 }
 
-function fromList(list: FleetSnapshot, id: string): Observation | undefined {
+function fromList(list: FleetSnapshot, id: string): CachedSample | undefined {
   const node = list.node_page.entries.find(entry => entry.spec.node_key === id)
   if (!node) return
   const { generation, serial, digest, kv_delivery, keys } = list.directory
   const directory = { generation, serial, digest, kv_delivery, listed: keys.includes(id) }
-  return { value: { node, directory }, receivedAt: list.receivedAt, order: list.order }
+  return { value: { node, directory }, receivedAt: list.receivedAt, order: list.order, through: list.order }
 }
 
-// Delivery belongs to the signed revision, so a successful observation from
-// another node also clears a recovered mirror warning on this revision.
+// A node's policy and a directory's delivery can advance independently.
+// A receipt may confirm a newer policy but predate a different node's KV read.
+function observeDelivery(cache: FleetCache, revision: DirectoryRevision, order: number): FleetCache {
+  const { digest, kv_delivery } = revision
+  const prior = cache.delivery.get(digest)
+  if (prior && prior.order >= order) return cache
+  const delivery = new Map(cache.delivery).set(digest, { order, delivery: kv_delivery })
+  return { ...cache, delivery }
+}
+
 function withDelivery<T extends DirectoryRevision>(cache: FleetCache, directory: T): T {
-  let latest = cache.list.directory.digest === directory.digest ? cache.list.order : 0
-  let delivery = latest ? cache.list.directory.kv_delivery : directory.kv_delivery
-  for (const { value, order } of cache.changes.values()) {
-    if (order > latest && value?.directory.digest === directory.digest) {
-      latest = order
-      delivery = value.directory.kv_delivery
-    }
-  }
-  return { ...directory, kv_delivery: delivery }
+  const latest = cache.delivery.get(directory.digest)
+  return latest ? { ...directory, kv_delivery: latest.delivery } : directory
 }
 
 function observation(cache: FleetCache, id: string) {
@@ -58,7 +72,7 @@ function compareDirectory(a: DirectoryRevision, b: DirectoryRevision) {
 
 // Changing canary to active need not change admission. Conversely, a policy
 // change need not republish the directory. No one counter orders both.
-function compare(a: Observation, b: Observation) {
+function compare(a: Sample, b: Sample) {
   if (!a.value || !b.value) return a.order - b.order
   const revision = compareDirectory(a.value.directory, b.value.directory)
   if (revision) return revision
@@ -68,7 +82,7 @@ function compare(a: Observation, b: Observation) {
   if ('removed' in b.value) return -1
   const left = a.value.node
   const right = b.value.node
-  return left.version - right.version
+  return left.policy_version - right.policy_version
     || (left.report?.reported_at ?? 0) - (right.report?.reported_at ?? 0)
     || a.order - b.order
 }
@@ -81,10 +95,14 @@ export function fleetObserved(cache: FleetCache, list: FleetSnapshot): FleetCach
     const incoming = fromList(list, id)
     if (incoming ? compare(sample, incoming) > 0 : sample.order > list.order) next = retain(next, id, sample)
   }
-  return next
+  const delivery = new Map(next.delivery)
+  for (const [digest, reading] of cache.delivery) {
+    if (reading.order > list.order) delivery.set(digest, reading)
+  }
+  return { ...next, delivery }
 }
 
-function retain(cache: FleetCache, id: string, sample: Observation): FleetCache {
+function retain(cache: FleetCache, id: string, sample: CachedSample): FleetCache {
   const { list } = cache
   const { value } = sample
   const changed = value && 'node' in value
@@ -99,12 +117,14 @@ function retain(cache: FleetCache, id: string, sample: Observation): FleetCache 
 
 export function nodeObserved(cache: FleetCache, id: string, sample: Observation): FleetCache {
   const current = observation(cache, id)
-  if (sample.order <= (current?.order ?? cache.list.order)) return cache
+  if (sample.order <= (current?.through ?? cache.list.order)) return cache
   if (current && compare(sample, current) <= 0) return cache
-  return retain(cache, id, sample)
+  const next = sample.value ? observeDelivery(cache, sample.value.directory, sample.order) : cache
+  return retain(next, id, { ...sample, through: sample.order })
 }
 
-export function committed(cache: FleetCache, receipt: NodeCommit, order: number, receivedAt: number): FleetCache {
+export function committed(cache: FleetCache, command: NodeReceipt): FleetCache {
+  const { value: receipt, confirmedOrder } = command
   const id = 'removed' in receipt ? receipt.removed : receipt.node.spec.node_key
   const current = observation(cache, id)
   const revision = compareDirectory(receipt.directory, current?.value?.directory ?? cache.list.directory)
@@ -112,8 +132,11 @@ export function committed(cache: FleetCache, receipt: NodeCommit, order: number,
   // A complete list already proves absence at this revision, even after the
   // explicit removal receipt has been retired by a successful list refresh.
   if (!current && !cache.list.node_page.next_cursor && revision === 0 && 'node' in receipt) return cache
-  const next = nodeObserved(cache, id, { value: receipt, order, receivedAt })
-  return { ...next, committedThrough: order }
+  const acknowledged = { ...cache, committedThrough: Math.max(cache.committedThrough, confirmedOrder) }
+  const through = Math.max(current?.through ?? 0, confirmedOrder)
+  if (current && compare(command, current) <= 0) return retain(acknowledged, id, { ...current, through })
+  const next = observeDelivery(acknowledged, receipt.directory, command.order)
+  return retain(next, id, { ...command, through })
 }
 
 // Only rows backed by a newer observation change. Keep the overview's own
@@ -133,6 +156,6 @@ export function visibleFleet(cache: FleetCache) {
     snapshot: { ...list, directory: withDelivery(cache, list.directory),
       node_page: { ...list.node_page, entries: [...entries.values()] } },
     listed: [...listed],
-    directoryFor: (id: string) => changes.get(id)?.value?.directory ?? list.directory,
+    directoryFor: (id: string) => withDelivery(cache, changes.get(id)?.value?.directory ?? list.directory),
   }
 }

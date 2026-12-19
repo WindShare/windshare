@@ -291,7 +291,7 @@ test('discover_node enforces SSRF, DNS, redirect, size, and role/identity guards
   }
 });
 
-test('enrolling and managing a canary publishes signed revisions and coalesces KV updates', async t => {
+test('enrolling and managing a canary publishes signed revisions and coalesces KV updates', { timeout: 30_000 }, async t => {
   // Blank optional AUTHORITY_ORIGIN binding must be ignored rather than failing URL parsing with 500.
   const { worker, mf, enrollment } = await fixture(
     t,
@@ -329,32 +329,31 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true })
   ).value;
 
-  // Interactive receipts no longer wait for the asynchronous mirror.
-  async function awaitDelivery(state) {
-    const deadline = Date.now() + 5_000;
-    let head;
-    do {
-      head = await directory();
-      if (head.kv_delivery.state === state) return head;
-    } while (Date.now() < deadline);
-    assert.fail(`Expected ${state}, got ${JSON.stringify(head.kv_delivery)}`);
+  async function finishDelivery() {
+    const response = await authority.fetch('https://authority/__test/finish-delivery');
+    assert.equal(response.status, 200);
   }
 
-  // Keep enroll -> manage adjacent so the second mutation lands inside the 2 s KV write cooldown.
+  // Hold the mirror write until the transaction receipt has reached the operator.
+  await authority.fetch('https://authority/__test/hold-kv');
   const { node: enrolled, directory: committed } = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value;
   assert.equal(committed.listed, true);
   assert.equal(committed.kv_delivery.state, 'pending');
   assert.equal(enrolled.state, 'canary');
   assert.equal(enrolled.report_stale, false);
-  const head = await awaitDelivery('delivered');
+  assert.deepEqual(await detail(), { node: enrolled, directory: committed });
+  await finishDelivery();
+  const head = await directory();
+  assert.equal(head.kv_delivery.state, 'delivered');
   assert.equal(head.digest, committed.digest);
   assert.ok(head.kv_delivery.delivered_at_ms > 0);
   assert.equal(head.validity, 'current');
   const command = { node_key: enrollment.node_key, expected_state: enrolled.state,
-    expected_policy_version: enrolled.version, action: { kind: 'activate' } };
+    expected_policy_version: enrolled.policy_version, action: { kind: 'activate' } };
   const activation = (await call('/v1/admin/nodes/manage', command, { adminAuth: true })).value;
-  assert.equal(activation.node.version, enrolled.version);
+  assert.equal(activation.node.policy_version, enrolled.policy_version);
   assert.equal(activation.node.state, 'active');
+  await finishDelivery();
   const updated = await directory();
   assert.equal(activation.directory.digest, updated.digest);
   assert.equal(updated.serial, head.serial + 1);
@@ -392,6 +391,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   });
   assert.equal(badManageCsrf.value.reason, 'csrf');
   const current = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value.node;
+  await finishDelivery();
   assert.equal(current.state, 'active');
   const stale = await call('/v1/admin/nodes/manage', command, { adminAuth: true, status: 409 });
   assert.equal(stale.value.reason, 'listing_changed');
@@ -409,10 +409,11 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   await call('/v1/admin/nodes/manage', {
     node_key: enrollment.node_key,
     expected_state: current.state,
-    expected_policy_version: current.version,
+    expected_policy_version: current.policy_version,
     action: { kind: 'drain' },
   }, { adminAuth: true });
-  const drained = await awaitDelivery('retry_available');
+  await finishDelivery();
+  const drained = await directory();
   assert.equal(drained.serial, updated.serial + 1);
   assert.deepEqual(drained.kv_delivery, { state: 'retry_available', failed_attempts: 1 });
   assert.equal(await getAlarm(), null);
@@ -488,7 +489,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   await call('/v1/admin/nodes/manage', {
     node_key: enrollment.node_key,
     expected_state: drainedSnapshot.node.state,
-    expected_policy_version: drainedSnapshot.node.version,
+    expected_policy_version: drainedSnapshot.node.policy_version,
     action: { kind: 'activate' },
   }, { adminAuth: true, status: 503 });
   const fleetRollbackWrites = await sqlWrites();
@@ -506,12 +507,13 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   const { value: withdrawal } = await call('/v1/admin/nodes/manage', {
     node_key: enrollment.node_key,
     expected_state: drainedSnapshot.node.state,
-    expected_policy_version: drainedSnapshot.node.version,
+    expected_policy_version: drainedSnapshot.node.policy_version,
     action: { kind: 'disable', early_cutoff: true },
   }, { adminAuth: true });
   assert.equal(withdrawal.node.state, 'disabled');
   assert.equal(withdrawal.directory.listed, false);
   assert.equal(withdrawal.directory.kv_delivery.state, 'unavailable');
+  await finishDelivery();
   const disabled = await detail();
   assert.equal(disabled.node.state, 'disabled');
   assert.equal(disabled.directory.listed, false);
@@ -535,9 +537,20 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   const stillPow = (await call('/v1/accounts', attempt, { status: 428 })).value;
   assert.deepEqual(stillPow, powChallenge);
 
+  // A stale tab can still submit an anonymous policy after another admin
+  // withdrew the node. Its receipt must describe that same withdrawal.
+  await authority.fetch('https://authority/__test/alarm-faults', { method: 'POST', body: JSON.stringify({ deliverySql: 1 }) });
+  const { value: saved } = await call('/v1/admin/nodes/policy', {
+    key: enrolled.key, change: { field: 'anonymous_sharing', value: !enrolled.anonymous },
+  }, { adminAuth: true, method: 'PUT' });
+  assert.equal(saved.node.policy_version, disabled.node.policy_version + 1);
+  assert.equal(saved.node.state, 'disabled');
+  assert.deepEqual(saved.directory, disabled.directory);
+  assert.deepEqual((await detail()).node, saved.node);
+
   const { value: removal } = await call('/v1/admin/nodes/manage', {
     node_key: enrollment.node_key, expected_state: 'disabled',
-    expected_policy_version: disabled.node.version, action: { kind: 'remove', early_cutoff: true },
+    expected_policy_version: saved.node.policy_version, action: { kind: 'remove', early_cutoff: true },
   }, { adminAuth: true });
   assert.equal(removal.removed, enrollment.node_key);
   assert.equal(removal.directory.digest, disabled.directory.digest);

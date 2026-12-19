@@ -56,7 +56,7 @@ export function nodeHealth(node: NodeDetails): Health {
   const issues: NodeIssue[] = []
   if (limitedPools.length) issues.push('connectionPressure')
   if (interval && interval.admission_refusals > 0) issues.push('recentRefusals')
-  if (load.applied_policy_version < node.version) issues.push('policySyncPending')
+  if (load.applied_policy_version < node.policy_version) issues.push('policySyncPending')
   return { currentReport: node.report, interval, egress, issues, limitedPools }
 }
 

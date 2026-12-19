@@ -14,7 +14,7 @@ export interface RelayNode {
   state: NodeState
   admission: Admission
   anonymous: boolean
-  version: number
+  policy_version: number
 }
 export type PolicyChange = { field: 'anonymous_sharing'; value: boolean }
 
@@ -153,6 +153,12 @@ export interface NodeRemoval {
   directory: DirectoryRevision & { listed: false }
 }
 export type NodeCommit = NodeSnapshot | NodeRemoval
+export interface NodeReceipt<T extends NodeCommit = NodeCommit> {
+  value: T
+  order: number
+  confirmedOrder: number
+  receivedAt: number
+}
 export interface Publication extends DirectoryRevision {
   expires: number
   validity: 'current' | 'expiring' | 'expired'

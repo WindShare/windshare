@@ -3,7 +3,7 @@ import { networkCopy } from './locales'
 import { request, RequestError, type FaultMessage } from '../ui/request'
 import { decode, encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
-import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, NodeCommit, NodeSnapshot, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
+import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, NodeCommit, NodeReceipt, NodeSnapshot, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
 
 function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
   const status = typeof fault.status === 'number' && Number.isInteger(fault.status) ? fault.status : null
@@ -147,12 +147,19 @@ export class AuthorityClient {
     }, 'POST', { credentials: message(networkCopy, 'invalidCurrentPassword') })
     this.csrf = result.csrf
   }
+  // Request order breaks ties between observations. Confirmation only fences
+  // reads that may still reflect the world before this transaction.
+  private async nodeCommand<T extends NodeCommit>(route: string, data: unknown, method = 'POST'): Promise<NodeReceipt<T>> {
+    const order = this.nextOrder()
+    const value = await this.write<T>(route, data, method)
+    return { value, order, confirmedOrder: this.nextOrder(), receivedAt: Date.now() }
+  }
   discover = (url: string) => this.write<Discovery>('nodes/discover', { url })
-  manage = (node: NodeDetails, action: FleetAction) => this.write<NodeCommit>('nodes/manage', {
-    node_key: node.spec.node_key, expected_state: node.state, expected_policy_version: node.version, action,
+  manage = (node: NodeDetails, action: FleetAction) => this.nodeCommand<NodeCommit>('nodes/manage', {
+    node_key: node.spec.node_key, expected_state: node.state, expected_policy_version: node.policy_version, action,
   })
-  enroll = (node: Enrollment) => this.write<NodeSnapshot>('nodes', node)
-  policy = (key: number[], change: PolicyChange) => this.write<NodeSnapshot>('nodes/policy', { key, change }, 'PUT')
+  enroll = (node: Enrollment) => this.nodeCommand<NodeSnapshot>('nodes', node)
+  policy = (key: number[], change: PolicyChange) => this.nodeCommand<NodeSnapshot>('nodes/policy', { key, change }, 'PUT')
   updateSettings = (changes: SettingsChanges) => this.write<PolicySnapshot>('settings', changes, 'PATCH')
   dismissReview = (count: number) => this.write<MilestoneReview[]>('reviews/dismiss', { count })
   setBlock = (target: Target, blocked: boolean) => this.write<Blocks>('blocks', { ...target, blocked })

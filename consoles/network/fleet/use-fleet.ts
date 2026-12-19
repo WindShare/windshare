@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useAction, type Feedback } from '../../ui/activity'
 import type { AuthorityClient } from '../api'
 import { networkCopy } from '../locales'
-import type { FleetAction, FleetSnapshot, NodeCommit, NodeSnapshot } from '../model'
+import type { FleetAction, FleetSnapshot, NodeReceipt, NodeSnapshot } from '../model'
 import { committed, fleetObserved, fromFleet, nodeObserved, type Observation } from './cache'
 import { readFleet } from './read'
 import { useMonitor } from './use-monitor'
@@ -59,13 +59,11 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
     setCache(current => nodeObserved(current, id, sample))
   }
 
-  function save(receipt: NodeCommit) {
-    const order = api.nextOrder()
-    const receivedAt = Date.now()
-    setCache(current => committed(current, receipt, order, receivedAt))
+  function save(receipt: NodeReceipt) {
+    setCache(current => committed(current, receipt))
   }
 
-  function managed(receipt: NodeCommit, operation: Operation, alias: string) {
+  function managed(receipt: NodeReceipt, operation: Operation, alias: string) {
     save(receipt)
     setFeedback({ kind: 'success', message: {
       format: locale => networkCopy[locale].nodeCommitted[operation](alias),
@@ -73,8 +71,8 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
     observation.refreshAfterWrite(LIST)
   }
 
-  function enrolled(receipt: NodeSnapshot) {
-    managed(receipt, 'enroll', receipt.node.spec.alias)
+  function enrolled(receipt: NodeReceipt<NodeSnapshot>) {
+    managed(receipt, 'enroll', receipt.value.node.spec.alias)
   }
 
   return {
