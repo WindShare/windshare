@@ -262,6 +262,7 @@ export const en = {
   mailCheckRequired: 'Email verification · test required',
   mailBlocked: 'New registration codes are unavailable. Verify public delivery or change the registration policy. Existing codes still work.',
   testMail: 'Test public delivery',
+  retryMailAt: (time: string) => `Too many requests. Try sending again at ${time}.`,
   testMailbox: 'Test inbox',
   testMailHint: 'Use an inbox that accepts +tags, such as Gmail. We add a random tag to test delivery outside the verified list.',
   testMailPolicy: (threshold: string) => `Verify public delivery before reaching ${threshold} accounts or choose a different policy. New registrations will pause at that threshold without email.`,

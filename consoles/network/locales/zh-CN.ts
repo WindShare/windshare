@@ -263,6 +263,7 @@ export const zhCN = {
   mailCheckRequired: '邮箱验证（需测试公开发信）',
   mailBlocked: '暂时无法发送新的注册验证码，已有验证码仍可使用。请验证公开发信或更换注册策略。',
   testMail: '测试公开发信',
+  retryMailAt: (time: string) => `发送过于频繁，请于 ${time} 再试。`,
   testMailbox: '测试邮箱',
   testMailHint: '请使用支持 + 标签的邮箱（如 Gmail）。系统会自动添加随机标签，测试能否向已验证列表以外的地址发信。',
   testMailPolicy: (threshold: string) => `请在账号数达到 ${threshold} 前验证公开发信或更换策略，否则届时将暂停新用户注册。`,

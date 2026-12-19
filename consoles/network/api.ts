@@ -16,6 +16,16 @@ function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
     : { format: locale => networkCopy[locale].nodeHttpStatus(status) }
 }
 
+function publicMailRateLimit(fault: Readonly<Record<string, unknown>>): Message {
+  const seconds = fault.retry_after
+  if (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds <= 0) {
+    return message(networkCopy, 'rateLimited')
+  }
+  // The notice stays visible until the next action, so keep its deadline fixed across renders.
+  const retryAt = new Date(Date.now() + seconds * 1000)
+  return { format: locale => networkCopy[locale].retryMailAt(retryAt.toLocaleTimeString(locale)) }
+}
+
 const messages: Readonly<Record<string, FaultMessage>> = {
   relay_bound: message(networkCopy, 'relayBound'),
   stun_bound: message(networkCopy, 'stunBound'),
@@ -170,7 +180,10 @@ export class AuthorityClient {
   async testPublicMail(email: string) {
     try {
       const delivery = await this.write<{ address: string; challenge: { id: string } }>(
-        'public-mail', { email }, { timeoutMs: PUBLIC_MAIL_SEND_TIMEOUT_MS },
+        'public-mail', { email }, {
+          timeoutMs: PUBLIC_MAIL_SEND_TIMEOUT_MS,
+          messages: { rate_limited: publicMailRateLimit },
+        },
       )
       const id = delivery?.challenge?.id
       if (typeof delivery?.address === 'string' && delivery.address && typeof id === 'string' && id) return delivery

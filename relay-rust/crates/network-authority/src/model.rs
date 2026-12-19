@@ -1,4 +1,4 @@
-use crate::StoredPassword;
+use crate::{StoredPassword, profile::StoredProfile};
 use serde::{Deserialize, Deserializer, Serialize};
 use windshare_relay_access::{
     AccountId, CredentialId,
@@ -152,9 +152,9 @@ pub struct Account {
     pub created_at: u64,
     pub username: Option<String>,
     pub password: Option<StoredPassword>,
-    #[serde(default)]
-    pub profile: Profile,
+    pub(crate) profile: StoredProfile,
 }
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub revision: u64,

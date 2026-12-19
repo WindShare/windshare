@@ -44,11 +44,15 @@ can apply source limits to original clients.
 
 1. [Onboard a sending domain](https://developers.cloudflare.com/email-service/get-started/send-emails/) in Cloudflare Email Sending. Public registration requires Workers Paid. Free accounts can send only to verified destinations.
 2. Set the `network-authority` environment variable `EMAIL_FROM` (e.g. `noreply@windshare.cc`) and run **Deploy network authority**. This creates the native `EMAIL` binding restricted to that sender. Leave the variable unset to deploy without email.
-3. Under **Policy → Test public delivery**, enter a supported inbox that accepts plus tags (e.g. Gmail). Confirm the code sent to a fresh alias. This verifies the current sender without changing an account.
+3. Under **Policy → Test public delivery**, enter a supported inbox that accepts plus tags (e.g. Gmail). Confirm the code sent to a fresh alias. Each test counts against the original inbox’s verification email limit without changing an account.
 
 Profile codes only require a configured sender. Registration codes require a fresh inbox check after switching senders or a confirmed plan, domain, sender or account block. **Policy** shows the active block separately from the last check and send failure. Delivery policy refusals, address suppressions, timeouts and temporary limits allow a retry without revalidation. Existing user codes remain valid.
 
-Registration and profile changes share the [recipient domain allowlist](src/profile.rs) (extend via comma-separated `EXTRA_EMAIL_DOMAINS`) and delivery limits. Six-digit codes expire after 15 minutes. Verifying a known address at registration restores its account on the new device, preserving allowance and blocks.
+Registration and profile changes share the [recipient allowlist](src/profile/mailbox.rs) and delivery limits. Extend the list with comma-separated `EXTRA_EMAIL_DOMAINS`. Removing a domain blocks new codes and pending email changes to that domain. Existing registration codes and retries of completed changes still work.
+
+Six-digit codes expire after 15 minutes. Verifying a known mailbox at registration restores its account on the new device, preserving allowance and blocks.
+
+Delivery preserves the local part as entered. Recovery and recipient limits ignore ASCII case. Built-in domains and explicitly enabled `pm.me` and `protonmail.ch` ignore `+tags`. Gmail and Googlemail share one domain and ignore dots. Proton ignores `.`, `-` and `_` within each domain. On other added domains, tags and punctuation distinguish accounts and delivery limits.
 
 ## Enroll and publish
 
@@ -66,7 +70,7 @@ Expand **Nodes → Service API** for minute-by-minute trends and per-service tot
 
 Visible node views refresh every minute and flag heartbeats older than three minutes. **Active relays accepting shares** counts listed Active relays whose latest fresh heartbeat confirms the current admission policy. Zone totals include draining relays. Expand for Canaries and load. **Recent refusals** sums rejections between each relay’s last two valid heartbeats. **Pool pressure** indicates current occupancy at a limit. For binary updates, follow the [host upgrade procedure](../../../deploy/network/operations.md#official-node-upgrades).
 
-Signed status v4 requires matching authority and relay builds. Nodes pull versioned blocks and a 48-hour revocation log independently. After longer outages they check resident credentials against permanent revocations. Moving blocks from `restriction/*` to `block/*` drops prior blocks on an in-place Durable Object upgrade (recreate the DO or re-apply active blocks). Pre-v1.0 schema breaks in persisted credentials or node records require a fresh authority Durable Object and administrator initialization; bundled `deploy/network/release.json` and `history/` restore the signed directory and alias ledger, and any node with a higher cached `policy.version`, `block_version` or `revocation_seq` needs its local access cache cleared.
+Signed status v4 requires matching authority and relay builds. Nodes pull versioned blocks and a 48-hour revocation log independently. After longer outages they check resident credentials against permanent revocations. Moving blocks from `restriction/*` to `block/*` drops prior blocks on an in-place Durable Object upgrade (recreate the DO or re-apply active blocks). Pre-v1.0 schema changes to credentials, node records or email bindings require a fresh authority Durable Object and administrator initialization. This includes upgrades from profiles that stored only an email string. Bundled `deploy/network/release.json` and `history/` restore the signed directory and alias ledger. Clear the local access cache on nodes with a higher cached `policy.version`, `block_version` or `revocation_seq`.
 
 ## Operations
 

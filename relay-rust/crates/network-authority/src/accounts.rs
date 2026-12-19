@@ -145,7 +145,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             credential: credential.id,
             credential_secret: None,
             username: account.username,
-            profile: account.profile,
+            profile: account.profile.into(),
             ticket: URL_SAFE_NO_PAD.encode(signed),
             expires_at,
             entitlement,

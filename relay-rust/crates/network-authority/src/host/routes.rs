@@ -6,8 +6,8 @@ use super::{
     storage::Database,
 };
 use crate::{
-    Authority, Block, Fault, Mailbox, NodePolicyChange, PasswordVerifier, Registration,
-    RegistrationOutcome, SettingsChanges,
+    Authority, Block, Fault, NodePolicyChange, PasswordVerifier, Registration, RegistrationOutcome,
+    SettingsChanges,
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -229,12 +229,10 @@ pub fn dispatch(
             let input: ConfirmEmail = parse(bytes)?;
             serde_json::to_value(authority.confirm_email(
                 bearer,
-                Mailbox::parse_with_extra_domains(
-                    &input.email,
-                    &super::mail::extra_email_domains(env),
-                )?,
+                &input.email,
                 &input.challenge,
                 &input.code,
+                &super::mail::extra_email_domains(env),
             )?)?
         }
         Api::Revoke => {
