@@ -23,8 +23,9 @@ pub(super) struct HostFailure {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommandNotice {
+pub enum CommandNotice<'a> {
     Operation,
+    TransferDownload(&'a str),
     Download,
     CheckedDownload,
     PreviousDownload,
@@ -48,21 +49,24 @@ impl ReceiveFocus {
 }
 
 impl HostFailure {
-    fn notice_scope(&self) -> (Option<&str>, CommandNotice) {
-        let HostAction::Download {
-            session_id, origin, ..
-        } = &self.action
-        else {
-            return (None, CommandNotice::Operation);
-        };
-        let notice = match origin {
-            DownloadOrigin::Direct => CommandNotice::Download,
-            DownloadOrigin::Checked { .. } => CommandNotice::CheckedDownload,
-        };
-        (Some(session_id), notice)
+    fn notice_scope(&self) -> (Option<&str>, CommandNotice<'_>) {
+        if let Some(session) = self.action.download_session() {
+            let notice = if checked_selection(&self.action).is_some() {
+                CommandNotice::CheckedDownload
+            } else {
+                CommandNotice::Download
+            };
+            return (Some(session), notice);
+        }
+        match &self.action {
+            HostAction::ResumeDownload(launch) | HostAction::Redownload(launch) => {
+                (None, CommandNotice::TransferDownload(&launch.transfer_id))
+            }
+            _ => (None, CommandNotice::Operation),
+        }
     }
 
-    fn notice(&self, session: Option<&str>) -> CommandNotice {
+    fn notice(&self, session: Option<&str>) -> CommandNotice<'_> {
         let (owner, notice) = self.notice_scope();
         if owner.is_some() && owner != session {
             CommandNotice::PreviousDownload
@@ -123,7 +127,7 @@ impl HostFailure {
                             .is_some_and(|share| matches!(share.state, ShareState::Sharing { .. }))
                 });
         }
-        transfer_id(action).is_some_and(|id| {
+        action.transfer_id().is_some_and(|id| {
             !current.receives.iter().any(|tr| tr.operation_id == id)
                 && previous.receives.iter().any(|tr| tr.operation_id == id)
         })
@@ -137,7 +141,7 @@ impl HostFailure {
 #[derive(Clone, Copy)]
 pub(super) enum VisibleAlert<'a> {
     Local(&'a ErrorAlert),
-    Command(&'a HostFailure, CommandNotice, usize),
+    Command(&'a HostFailure, CommandNotice<'a>, usize),
 }
 
 impl VisibleAlert<'_> {
@@ -148,11 +152,18 @@ impl VisibleAlert<'_> {
         }
     }
 
-    pub(super) fn message(self, locale: Language) -> String {
+    pub(super) fn message(self, locale: Language, model: Option<&Model>) -> String {
         match self {
             Self::Local(alert) => locale.error_message(&alert.message),
             Self::Command(entry, notice, count) => {
-                locale.command_failure(notice, &entry.error, count)
+                let name = match notice {
+                    CommandNotice::TransferDownload(id) => model
+                        .and_then(|model| model.receives.iter().find(|row| row.operation_id == id))
+                        .map(|row| row.name.as_str())
+                        .filter(|name| !name.is_empty()),
+                    _ => None,
+                };
+                locale.command_failure(notice, &entry.error, count, name)
             }
         }
     }
@@ -185,21 +196,10 @@ fn share_recovery(action: &HostAction) -> Option<&str> {
     }
 }
 
-fn transfer_id(action: &HostAction) -> Option<&str> {
-    match action {
-        HostAction::Pause(id)
-        | HostAction::ResumeDownload(id)
-        | HostAction::Redownload(id)
-        | HostAction::Discard(id)
-        | HostAction::DismissTransfer(id) => Some(id),
-        _ => None,
-    }
-}
-
 fn retires_related_action(success: &HostAction, previous: &HostAction) -> bool {
     match success {
-        HostAction::Discard(id) | HostAction::DismissTransfer(id) | HostAction::Redownload(id) => {
-            transfer_id(previous) == Some(id)
+        HostAction::Discard(_) | HostAction::DismissTransfer(_) | HostAction::Redownload(_) => {
+            previous.transfer_id() == success.transfer_id()
         }
         HostAction::Stop(id) | HostAction::Cancel(id) => {
             share_recovery(previous) == Some(id)
@@ -283,7 +283,9 @@ impl ShellFeedback {
         self.host_failures
             .retain(|entry| match entry.notice(session) {
                 CommandNotice::Operation => false,
-                CommandNotice::PreviousDownload => !entry.presented.get(),
+                CommandNotice::PreviousDownload | CommandNotice::TransferDownload(_) => {
+                    !entry.presented.get()
+                }
                 CommandNotice::Download | CommandNotice::CheckedDownload => {
                     !entry.presented.get()
                         || matches!(to, Page::Receive | Page::Transfers)
@@ -350,13 +352,12 @@ impl ShellFeedback {
         self.refreshes.reset_retained();
         let session = self.receive_focus.session();
         self.host_failures.retain(|entry| {
-            entry.error.code != "invalid_destination"
-                || match entry.notice(session) {
-                    CommandNotice::Operation => true,
-                    CommandNotice::Download | CommandNotice::CheckedDownload => false,
-                    // Repairing the directory cannot restart an unreported, rejected request.
-                    CommandNotice::PreviousDownload => !entry.presented.get(),
-                }
+            // Restarts keep the existing task's destination, even when the
+            // default directory for newly created downloads changes.
+            !matches!(entry.action, HostAction::Download { .. })
+                || entry.error.code != "invalid_destination"
+                || (entry.notice(session) == CommandNotice::PreviousDownload
+                    && !entry.presented.get())
         });
     }
 
@@ -372,8 +373,8 @@ impl ShellFeedback {
         for event in events {
             let action = &event.action;
             let Err(rejection) = &event.result else {
-                if let HostAction::Download { session_id, .. } = action
-                    && Some(session_id.as_str()) == self.receive_focus.session()
+                if let Some(session_id) = action.download_session()
+                    && Some(session_id) == self.receive_focus.session()
                 {
                     self.retire_presented_previous_downloads();
                 }

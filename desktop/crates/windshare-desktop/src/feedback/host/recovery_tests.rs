@@ -72,7 +72,9 @@ fn redownload_retires_only_its_blocked_launch_even_if_preparation_was_skipped() 
         },
         ActionEvent {
             sequence: 4,
-            ..accepted(HostAction::Redownload("a".into()))
+            ..accepted(HostAction::Redownload(
+                windshare_host::TransferLaunch::from_transfers("a"),
+            ))
         },
     ];
     for boundary in 0..=events.len() {
@@ -122,7 +124,7 @@ fn two_sessions_can_be_blocked_by_one_checkpoint_before_either_rejection_is_seen
 fn retry_from_another_entry_point_needs_a_real_start_and_can_finish_immediately() {
     let events = [
         rejected(
-            HostAction::ResumeDownload("a".into()),
+            HostAction::ResumeDownload(windshare_host::TransferLaunch::from_transfers("a")),
             "a",
             "command_queue_full",
         ),
@@ -151,7 +153,9 @@ fn cleanup_acknowledgement_confirmation_and_failed_discard_are_not_resolution() 
     shell.apply_host_events(
         [
             rejected(download("blocked"), "a", "receive_requires_attention"),
-            accepted(HostAction::Redownload("a".into())),
+            accepted(HostAction::Redownload(
+                windshare_host::TransferLaunch::from_transfers("a"),
+            )),
         ]
         .iter(),
     );
@@ -204,7 +208,11 @@ fn restored_inventory_and_late_replies_use_the_row_that_was_blocking() {
     assert!(shell.is_empty());
 
     // A lost reply can arrive after both the new launch and its failure.
-    let old = rejected(HostAction::Redownload("a".into()), "a", "request_rejected");
+    let old = rejected(
+        HostAction::Redownload(windshare_host::TransferLaunch::from_transfers("a")),
+        "a",
+        "request_rejected",
+    );
     shell.apply_host_events(std::iter::once(&old));
     observe(&mut shell, vec![task("a", "failed", 2)]);
     assert!(shell.is_empty());

@@ -254,11 +254,11 @@ impl HostStore {
 
     pub fn receive_resume(
         &mut self,
-        operation_id: &str,
+        launch: windshare_host::TransferLaunch,
         connectivity: Option<windshare_host::ReceiveConnectivity>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let queued = self.controller.receive_resume(operation_id, connectivity);
+        let queued = self.controller.receive_resume(launch, connectivity);
         self.refresh(cx);
         queued
     }
@@ -271,7 +271,7 @@ impl HostStore {
         cx: &mut Context<Self>,
     ) -> bool {
         let queued = self.controller.resume_with_checkpoint(
-            operation_id,
+            windshare_host::TransferLaunch::from_transfers(operation_id),
             Some(checkpoint),
             Some(connectivity),
         );
@@ -281,14 +281,14 @@ impl HostStore {
 
     pub fn receive_redownload(
         &mut self,
-        operation_id: &str,
+        launch: windshare_host::TransferLaunch,
         discard: windshare_host::DiscardIntent,
         connectivity: Option<windshare_host::ReceiveConnectivity>,
         cx: &mut Context<Self>,
     ) -> bool {
         let queued = self
             .controller
-            .receive_redownload(operation_id, discard, connectivity);
+            .receive_redownload(launch, discard, connectivity);
         self.refresh(cx);
         queued
     }

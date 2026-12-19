@@ -180,7 +180,7 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
     });
     assert!(!controller.model().has_active_receives());
 
-    assert!(controller.receive_resume("op-whole", None));
+    assert!(controller.receive_resume(crate::TransferLaunch::from_transfers("op-whole"), None));
     let whole_resume_id = receiver
         .try_recv()
         .unwrap()
@@ -201,7 +201,7 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
     );
 
     assert!(controller.receive_redownload(
-        "op-whole",
+        crate::TransferLaunch::from_transfers("op-whole"),
         crate::DiscardIntent::if_no_progress(String::new()),
         None
     ));
@@ -219,7 +219,10 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
         Some(&PendingReceiveStart::Unscoped)
     );
 
-    assert!(controller.receive_resume("op-file", Some(ReceiveConnectivity::RelayOnly)));
+    assert!(controller.receive_resume(
+        crate::TransferLaunch::from_transfers("op-file"),
+        Some(ReceiveConnectivity::RelayOnly)
+    ));
     let resume_id = receiver
         .try_recv()
         .unwrap()
@@ -240,7 +243,7 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
     );
 
     assert!(controller.receive_redownload(
-        "op-file",
+        crate::TransferLaunch::from_transfers("op-file"),
         crate::DiscardIntent::if_no_progress(String::new()),
         None
     ));
@@ -274,9 +277,9 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
             ))
             .is_none()
     );
-    assert!(!controller.receive_resume("op-file", None));
+    assert!(!controller.receive_resume(crate::TransferLaunch::from_transfers("op-file"), None));
     assert!(!controller.receive_redownload(
-        "op-file",
+        crate::TransferLaunch::from_transfers("op-file"),
         crate::DiscardIntent::if_no_progress(String::new()),
         None
     ));
@@ -317,7 +320,7 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
 
     // Shutdown / disconnected commands never install fences either.
     controller.begin_shutdown();
-    assert!(!controller.receive_resume("op-file", None));
+    assert!(!controller.receive_resume(crate::TransferLaunch::from_transfers("op-file"), None));
     assert!(controller.model().pending_receive_starts.is_empty());
     assert!(!controller.model().has_unfinished_work());
 }

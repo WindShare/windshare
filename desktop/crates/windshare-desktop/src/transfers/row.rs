@@ -12,6 +12,7 @@ use gpui::{Div, div, prelude::*, px};
 use std::time::Instant;
 use windshare_host::{
     ReceiveRecoveryIntent, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    TransferLaunch,
 };
 use windshare_ui::{
     Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row, tabular_figures, text_tooltip,
@@ -308,7 +309,7 @@ impl Desktop {
                         .compact()
                         .tooltip(locale.text(Text::ResumeTransfer))
                         .on_press(cx.listener(move |this, (), _, cx| {
-                            this.resume_native_receive(&op_id, cx);
+                            this.resume_transfer(TransferLaunch::from_transfers(&op_id), cx);
                         })),
                 );
             }
@@ -319,7 +320,7 @@ impl Desktop {
                         .style(ButtonStyle::Secondary)
                         .compact()
                         .on_press(cx.listener(move |this, (), _, cx| {
-                            this.resume_native_receive(&op_id, cx);
+                            this.resume_transfer(TransferLaunch::from_transfers(&op_id), cx);
                         })),
                 );
             }
@@ -330,7 +331,11 @@ impl Desktop {
                         .style(ButtonStyle::Secondary)
                         .compact()
                         .on_press(cx.listener(move |this, (), window, cx| {
-                            this.confirm_redownload_native_receive(&op_id, window, cx);
+                            this.confirm_redownload(
+                                TransferLaunch::from_transfers(&op_id),
+                                window,
+                                cx,
+                            );
                         })),
                 );
             }
@@ -343,7 +348,7 @@ impl Desktop {
                             .style(ButtonStyle::Secondary)
                             .compact()
                             .on_press(cx.listener(move |this, (), _, cx| {
-                                this.resume_native_receive(&op_id, cx);
+                                this.resume_transfer(TransferLaunch::from_transfers(&op_id), cx);
                             })),
                     )
                     .child(
@@ -352,7 +357,11 @@ impl Desktop {
                             .style(ButtonStyle::Ghost)
                             .compact()
                             .on_press(cx.listener(move |this, (), window, cx| {
-                                this.confirm_redownload_native_receive(&redl_id, window, cx);
+                                this.confirm_redownload(
+                                    TransferLaunch::from_transfers(&redl_id),
+                                    window,
+                                    cx,
+                                );
                             })),
                     );
             }

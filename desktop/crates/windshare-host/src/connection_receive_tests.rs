@@ -198,8 +198,20 @@ fn rejected_download_binds_the_blocker_without_claiming_a_launch_or_rebinding_on
     assert_eq!(blocker.receive_operation_id, "original");
 
     drop(receiver);
-    assert!(!controller.receive_resume("transfer", None));
+    assert!(!controller.receive_resume(
+        crate::TransferLaunch::from_receive("transfer", "rs:2"),
+        None
+    ));
     let local = controller.model();
+    assert_eq!(
+        local
+            .action_events
+            .latest()
+            .unwrap()
+            .action
+            .download_session(),
+        Some("rs:2")
+    );
     let rejection = local
         .action_events
         .latest()
@@ -299,7 +311,10 @@ fn rejected_receive_commands_clear_launch_fences_without_snapshot_revision_advan
     }
 
     // Rejected resume and redownload commands also clear their entry fences immediately.
-    assert!(controller.receive_resume("dl-paused", None));
+    assert!(controller.receive_resume(
+        crate::TransferLaunch::from_receive("dl-paused", "rs:2"),
+        None
+    ));
     pending.insert(
         3,
         Request {
@@ -336,8 +351,18 @@ fn rejected_receive_commands_clear_launch_fences_without_snapshot_revision_advan
         Some("share_stopped")
     );
 
+    let resumed = controller.model();
+    assert_eq!(
+        resumed
+            .action_events
+            .latest()
+            .unwrap()
+            .action
+            .download_session(),
+        Some("rs:2")
+    );
     assert!(controller.receive_redownload(
-        "dl-paused",
+        crate::TransferLaunch::from_transfers("dl-paused"),
         crate::DiscardIntent::if_no_progress(String::new()),
         None
     ));
@@ -364,7 +389,12 @@ fn rejected_receive_commands_clear_launch_fences_without_snapshot_revision_advan
             .model()
             .has_pending_receive_start("inst-a", "paused.bin")
     );
-    assert!(controller.model().pending_receive_starts.is_empty());
+    let rejected = controller.model();
+    assert!(rejected.pending_receive_starts.is_empty());
+    assert_eq!(
+        rejected.action_events.latest().unwrap().action,
+        crate::HostAction::Redownload(crate::TransferLaunch::from_transfers("dl-paused"))
+    );
 }
 
 #[test]

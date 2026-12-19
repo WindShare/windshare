@@ -111,9 +111,10 @@ impl Language {
 
     pub fn command_failure(
         self,
-        notice: CommandNotice,
+        notice: CommandNotice<'_>,
         failure: &windshare_host::Failure,
         count: usize,
+        transfer_name: Option<&str>,
     ) -> String {
         let detail = self.failure_message(failure);
         match (notice, self, count) {
@@ -152,6 +153,20 @@ impl Language {
             }
             (CommandNotice::Download, Self::SimplifiedChinese, _) => {
                 format!("{count} 项下载未启动。{detail}")
+            }
+            (CommandNotice::TransferDownload(_), _, _) => {
+                match (self, transfer_name.map(Self::safe_display_name)) {
+                    (Self::English, Some(name)) => {
+                        format!("Download of “{name}” didn’t start. {detail}")
+                    }
+                    (Self::SimplifiedChinese, Some(name)) => {
+                        format!("“{name}”的下载未启动。{detail}")
+                    }
+                    (Self::English, None) => {
+                        format!("A download in Transfers didn’t start. {detail}")
+                    }
+                    (Self::SimplifiedChinese, None) => format!("传输列表中的下载未启动。{detail}"),
+                }
             }
             (CommandNotice::Operation, _, 1) => detail,
             (CommandNotice::Operation, Self::English, _) => {

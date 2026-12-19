@@ -272,6 +272,14 @@ impl ReceiveUiState {
             reconcile_inline_single_file_op(self.inline_transfer_op.as_deref(), previous, current);
     }
 
+    pub(super) fn transfer_launch(&self, transfer_id: &str) -> windshare_host::TransferLaunch {
+        windshare_host::TransferLaunch::from_receive(transfer_id, &self.session_id)
+    }
+
+    pub(super) fn owns_launch(&self, launch: &windshare_host::TransferLaunch) -> bool {
+        matches!(&launch.context, windshare_host::LaunchContext::Receive { session_id } if *session_id == self.session_id)
+    }
+
     pub(crate) fn selection_identity(&self) -> (&str, u64) {
         (&self.session_id, self.selection.revision())
     }

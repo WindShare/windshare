@@ -18,6 +18,40 @@ pub enum DownloadOrigin {
     Checked { revision: u64 },
 }
 
+/// A task can be resumed while an unrelated share is open. Only the
+/// initiating view knows which receive session (if any) owns its feedback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchContext {
+    Receive { session_id: String },
+    Transfers,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct TransferLaunch {
+    #[serde(rename = "operation_id")]
+    pub transfer_id: String,
+    #[serde(skip)]
+    pub context: LaunchContext,
+}
+
+impl TransferLaunch {
+    pub fn from_transfers(transfer_id: &str) -> Self {
+        Self {
+            transfer_id: transfer_id.into(),
+            context: LaunchContext::Transfers,
+        }
+    }
+
+    pub fn from_receive(transfer_id: &str, session_id: &str) -> Self {
+        Self {
+            transfer_id: transfer_id.into(),
+            context: LaunchContext::Receive {
+                session_id: session_id.into(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
     RetryAccountSelection,
@@ -36,14 +70,33 @@ pub enum HostAction {
         origin: DownloadOrigin,
     },
     Pause(String),
-    ResumeDownload(String),
-    Redownload(String),
+    ResumeDownload(TransferLaunch),
+    Redownload(TransferLaunch),
     Discard(String),
     DismissTransfer(String),
     ClearCompleted,
 }
 
 impl HostAction {
+    pub fn download_session(&self) -> Option<&str> {
+        match self {
+            Self::Download { session_id, .. } => Some(session_id),
+            Self::ResumeDownload(launch) | Self::Redownload(launch) => match &launch.context {
+                LaunchContext::Receive { session_id } => Some(session_id),
+                LaunchContext::Transfers => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn transfer_id(&self) -> Option<&str> {
+        match self {
+            Self::Pause(id) | Self::Discard(id) | Self::DismissTransfer(id) => Some(id),
+            Self::ResumeDownload(launch) | Self::Redownload(launch) => Some(&launch.transfer_id),
+            _ => None,
+        }
+    }
+
     pub fn same_workflow(&self, other: &Self) -> bool {
         match (self, other) {
             // A new download gets a fresh operation ID even when retrying the same selection.
@@ -68,6 +121,10 @@ impl HostAction {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ActionAck {
     Accepted,
+    /// A conditional discard can prompt after its initial admission.
+    Redownload {
+        request_id: String,
+    },
     Download {
         /// Local launch awaiting this receipt, even if the host reused another row.
         pending_id: u64,
@@ -105,11 +162,12 @@ impl ReceiveBlocker {
     // A queue refusal never reaches the host. Bind it before the observer
     // can coalesce this event with a later, successful restart.
     fn local(route: &FeedbackRoute, model: &crate::Model) -> Option<Self> {
-        let FeedbackRoute::Action(
-            HostAction::ResumeDownload(id) | HostAction::Redownload(id) | HostAction::Discard(id),
-        ) = route
-        else {
-            return None;
+        let id = match route {
+            FeedbackRoute::Action(
+                HostAction::ResumeDownload(launch) | HostAction::Redownload(launch),
+            ) => &launch.transfer_id,
+            FeedbackRoute::Action(HostAction::Discard(id)) => id,
+            _ => return None,
         };
         let row = model.receives.iter().find(|row| row.operation_id == *id)?;
         Some(Self {
@@ -153,6 +211,23 @@ impl ActionEvents {
             self.0.partition_point(|event| event.sequence <= last)
         };
         self.0.iter().skip(start).map(AsRef::as_ref)
+    }
+
+    pub fn redownload_launch(&self, request_id: &str, transfer_id: &str) -> TransferLaunch {
+        // A replayed prompt may outlive its receipt. Fall back to the task
+        // instead of attributing it to whichever share happens to be open.
+        self.0
+            .iter()
+            .rev()
+            .find_map(|event| match (&event.action, &event.result) {
+                (HostAction::Redownload(launch), Ok(ActionAck::Redownload { request_id: id }))
+                    if id == request_id && launch.transfer_id == transfer_id =>
+                {
+                    Some(launch.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| TransferLaunch::from_transfers(transfer_id))
     }
 
     /// A transfer can have a different ID from the command when the host reuses an existing row.
@@ -263,11 +338,11 @@ impl Command {
                 })
             }
             Self::ReceivePause { operation_id } => Action(HostAction::Pause(operation_id.clone())),
-            Self::ReceiveResume { operation_id, .. } => {
-                Action(HostAction::ResumeDownload(operation_id.clone()))
+            Self::ReceiveResume { launch, .. } => {
+                Action(HostAction::ResumeDownload(launch.clone()))
             }
-            Self::ReceiveRedownload { operation_id, .. } => {
-                Action(HostAction::Redownload(operation_id.clone()))
+            Self::ReceiveRedownload { launch, .. } => {
+                Action(HostAction::Redownload(launch.clone()))
             }
             Self::ReceiveDiscard { operation_id, .. } => {
                 Action(HostAction::Discard(operation_id.clone()))

@@ -670,8 +670,12 @@ impl Desktop {
         } else {
             FEEDBACK_REVEAL_MS
         };
+        let model = match &self.runtime {
+            crate::live::Runtime::Native(session) => Some(session.model(cx).as_ref()),
+            crate::live::Runtime::Preview(_) => None,
+        };
         let message = theme
-            .label(alert.message(locale), 14.)
+            .label(alert.message(locale, model), 14.)
             .line_height(px(ERROR_ALERT_LINE_HEIGHT))
             .text_color(Tone::Rose.text(theme))
             .min_w_0()

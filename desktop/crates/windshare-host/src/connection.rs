@@ -292,6 +292,9 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
                     transfer_id,
                 }
             }
+            (Command::ReceiveRedownload { .. }, _) => crate::ActionAck::Redownload {
+                request_id: message.id,
+            },
             _ => crate::ActionAck::Accepted,
         };
         draft.settle_feedback(request.feedback_route(), Ok(ack));
@@ -527,20 +530,22 @@ fn release_rejected_fences(
             error,
         ),
         Command::ReceiveResume {
-            operation_id,
-            pending_id,
-            ..
+            launch, pending_id, ..
         } => {
-            clear_rejected_receive_fence(draft, "receive_resume", operation_id, *pending_id, error);
+            clear_rejected_receive_fence(
+                draft,
+                "receive_resume",
+                &launch.transfer_id,
+                *pending_id,
+                error,
+            );
         }
         Command::ReceiveRedownload {
-            operation_id,
-            pending_id,
-            ..
+            launch, pending_id, ..
         } => clear_rejected_receive_fence(
             draft,
             "receive_redownload",
-            operation_id,
+            &launch.transfer_id,
             *pending_id,
             error,
         ),

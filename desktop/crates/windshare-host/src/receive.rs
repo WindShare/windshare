@@ -1,6 +1,7 @@
 use crate::{
     Command, Controller, Failure, PendingReceiveStart, PendingReceiveTarget, ReceiveBrowseInput,
-    ReceiveDownloadInput, ReceiveOpenInput, ReceiveSelection, model::ReceiveWireInput,
+    ReceiveDownloadInput, ReceiveOpenInput, ReceiveSelection, TransferLaunch,
+    model::ReceiveWireInput,
 };
 
 #[cfg(test)]
@@ -283,22 +284,22 @@ impl Controller {
 
     pub fn receive_resume(
         &self,
-        operation_id: &str,
+        launch: TransferLaunch,
         connectivity: Option<crate::ReceiveConnectivity>,
     ) -> bool {
-        self.resume_with_checkpoint(operation_id, None, connectivity)
+        self.resume_with_checkpoint(launch, None, connectivity)
     }
 
     pub fn resume_with_checkpoint(
         &self,
-        operation_id: &str,
+        launch: TransferLaunch,
         restart_checkpoint: Option<String>,
         connectivity: Option<crate::ReceiveConnectivity>,
     ) -> bool {
-        self.enqueue_receive_restart(operation_id, connectivity, |op, receive, pending_id| {
+        self.enqueue_receive_restart(launch, connectivity, |launch, receive, pending_id| {
             Command::ReceiveResume {
                 restart_checkpoint,
-                operation_id: op,
+                launch,
                 receive,
                 pending_id,
             }
@@ -307,13 +308,13 @@ impl Controller {
 
     pub fn receive_redownload(
         &self,
-        operation_id: &str,
+        launch: TransferLaunch,
         discard: crate::DiscardIntent,
         connectivity: Option<crate::ReceiveConnectivity>,
     ) -> bool {
-        self.enqueue_receive_restart(operation_id, connectivity, |op, receive, pending_id| {
+        self.enqueue_receive_restart(launch, connectivity, |launch, receive, pending_id| {
             Command::ReceiveRedownload {
-                operation_id: op,
+                launch,
                 discard,
                 receive,
                 pending_id,
@@ -323,9 +324,9 @@ impl Controller {
 
     fn enqueue_receive_restart(
         &self,
-        operation_id: &str,
+        launch: TransferLaunch,
         connectivity: Option<crate::ReceiveConnectivity>,
-        make_command: impl FnOnce(String, Option<ReceiveWireInput>, u64) -> Command,
+        make_command: impl FnOnce(TransferLaunch, Option<ReceiveWireInput>, u64) -> Command,
     ) -> bool {
         let receive = connectivity.map(|choice| ReceiveWireInput {
             connectivity: Some(choice),
@@ -338,7 +339,7 @@ impl Controller {
                 .receives
                 .iter()
                 .find(|transfer| {
-                    transfer.operation_id == operation_id
+                    transfer.operation_id == launch.transfer_id
                         && !transfer.share_instance.is_empty()
                         && !transfer.target_path.is_empty()
                 })
@@ -349,10 +350,7 @@ impl Controller {
                 .map_or(PendingReceiveStart::Unscoped, PendingReceiveStart::Entry);
             let pending_id = self.next_sequence();
             if self
-                .enqueue_tracked(
-                    draft,
-                    make_command(operation_id.into(), receive, pending_id),
-                )
+                .enqueue_tracked(draft, make_command(launch, receive, pending_id))
                 .is_ok()
             {
                 queued = true;

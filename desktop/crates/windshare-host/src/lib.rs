@@ -14,8 +14,8 @@ mod connection;
 mod feedback;
 pub use feedback::{
     ActionAck, ActionEvent, ActionEvents, ActionRejection, DownloadNotice, DownloadOrigin,
-    HostAction, ReceiveBlocker, ReceiveChange, ReceiveTransitions, RefreshFailure,
-    RefreshFailureId, RefreshFailures, RefreshSource,
+    HostAction, LaunchContext, ReceiveBlocker, ReceiveChange, ReceiveTransitions, RefreshFailure,
+    RefreshFailureId, RefreshFailures, RefreshSource, TransferLaunch,
 };
 mod model;
 mod preview;

@@ -2,7 +2,7 @@ use super::{CommandNotice, ShellFeedback, VisibleAlert};
 use crate::{feedback::ErrorScope, model::Page};
 use windshare_host::{
     ActionAck, ActionEvent, DownloadOrigin, Failure, HostAction, Model, Operation, OperationState,
-    RefreshSource,
+    RefreshSource, TransferLaunch,
 };
 
 #[test]
@@ -344,6 +344,113 @@ fn dismissing_a_reason_keeps_other_reasons_and_local_errors() {
     )));
     shell.reconcile_host(&Model::default(), &Model::default());
     assert_eq!(shell.visible_error().unwrap().id(), local);
+}
+
+fn receive_launches(session: &str) -> [HostAction; 3] {
+    let launch = TransferLaunch::from_receive("task", session);
+    [
+        download(session, 1),
+        HostAction::ResumeDownload(launch.clone()),
+        HostAction::Redownload(launch),
+    ]
+}
+
+#[test]
+fn all_receive_launches_follow_the_initiating_session_when_the_task_survives_it() {
+    let first = browsing("rs:1", "a");
+    for next in [browsing("rs:2", "a"), browsing("rs:2", "b")] {
+        for action in receive_launches("rs:1") {
+            let event = rejection(1, action, "busy");
+            let mut shown = ShellFeedback::default();
+            shown.reconcile_host(&Model::default(), &first);
+            shown.apply_host_events(std::iter::once(&event));
+            assert!(matches!(
+                shown.present_error(),
+                Some(VisibleAlert::Command(_, CommandNotice::Download, 1))
+            ));
+            shown.reconcile_host(&first, &next);
+            assert!(shown.is_empty());
+
+            for late in [false, true] {
+                let mut shell = ShellFeedback::default();
+                shell.reconcile_host(&Model::default(), &first);
+                if !late {
+                    shell.apply_host_events(std::iter::once(&event));
+                    shell.clear_error_on_navigate(Page::Receive, Page::Transfers);
+                }
+                shell.reset_receive_session();
+                shell.reconcile_host(&first, &next);
+                if late {
+                    shell.apply_host_events(std::iter::once(&event));
+                }
+                assert!(matches!(
+                    shell.present_error(),
+                    Some(VisibleAlert::Command(_, CommandNotice::PreviousDownload, 1))
+                ));
+                shell.dismiss_active_error();
+                shell.reconcile_host(&next, &next);
+                assert!(shell.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_rejections_cannot_consume_other_sessions_or_transfer_rows() {
+    let first = browsing("rs:1", "a");
+    let second = browsing("rs:2", "a");
+    for restart in [HostAction::ResumeDownload, HostAction::Redownload] {
+        let mut shell = ShellFeedback::default();
+        shell.reconcile_host(&Model::default(), &first);
+        let old = restart(TransferLaunch::from_receive("task", "rs:1"));
+        shell.apply_host_events(std::iter::once(&rejection(1, old, "busy")));
+        shell.reconcile_host(&first, &second);
+        shell.apply_host_events(
+            [
+                rejection(
+                    2,
+                    restart(TransferLaunch::from_receive("task", "rs:2")),
+                    "busy",
+                ),
+                rejection(3, restart(TransferLaunch::from_transfers("task")), "busy"),
+                rejection(4, restart(TransferLaunch::from_transfers("other")), "busy"),
+            ]
+            .iter(),
+        );
+        for expected in [
+            CommandNotice::TransferDownload("other"),
+            CommandNotice::TransferDownload("task"),
+            CommandNotice::Download,
+            CommandNotice::PreviousDownload,
+        ] {
+            let Some(VisibleAlert::Command(_, notice, 1)) = shell.present_error() else {
+                panic!("missing or wrongly grouped {expected:?}");
+            };
+            assert_eq!(notice, expected);
+            shell.dismiss_active_error();
+        }
+        assert!(shell.is_empty());
+    }
+}
+
+#[test]
+fn changing_receive_sessions_and_the_default_directory_does_not_resolve_a_transfer() {
+    let first = browsing("rs:1", "a");
+    let next = browsing("rs:2", "b");
+    let mut shell = ShellFeedback::default();
+    shell.reconcile_host(&Model::default(), &first);
+    let action = HostAction::ResumeDownload(TransferLaunch::from_transfers("task"));
+    shell.apply_host_events(std::iter::once(&rejection(
+        1,
+        action,
+        "invalid_destination",
+    )));
+    shell.clear_error_on_navigate(Page::Transfers, Page::Receive);
+    let id = shell.present_error().unwrap().id();
+    shell.reset_receive_session();
+    shell.reconcile_host(&first, &next);
+    shell.download_directory_changed();
+    assert_eq!(shell.visible_error().unwrap().id(), id);
 }
 
 #[test]

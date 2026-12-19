@@ -3,6 +3,41 @@ use crate::{HostAction, RefreshSource, supershare::tests::test_controller};
 use serde_json::json;
 
 #[test]
+fn redownload_confirmation_follows_its_request_even_when_the_same_row_is_reused() {
+    let (controller, receiver) = test_controller();
+    let original = crate::TransferLaunch::from_receive("task", "rs:1");
+    let later = crate::TransferLaunch::from_receive("task", "rs:2");
+    for (id, launch) in [(1, original.clone()), (2, later.clone())] {
+        assert!(controller.receive_redownload(
+            launch,
+            crate::DiscardIntent::if_no_progress("checkpoint".into()),
+            None,
+        ));
+        let mut pending = BTreeMap::from([(
+            id,
+            Request {
+                id: id.to_string(),
+                command: receiver.try_recv().unwrap(),
+            },
+        )]);
+        let ack = json!({"version":1, "id":id.to_string()});
+        receive(&controller.shared, &mut pending, &ack.to_string()).unwrap();
+    }
+    let model = controller.model();
+    let events = &model.action_events;
+    assert_eq!(events.redownload_launch("1", "task"), original);
+    assert_eq!(events.redownload_launch("2", "task"), later);
+    assert_eq!(
+        events.redownload_launch("1", "other"),
+        crate::TransferLaunch::from_transfers("other")
+    );
+    assert_eq!(
+        events.redownload_launch("unknown", "task"),
+        crate::TransferLaunch::from_transfers("task")
+    );
+}
+
+#[test]
 fn only_the_matching_reply_clears_a_refresh_failure_even_without_a_new_revision() {
     let (controller, receiver) = test_controller();
     let mut pending = BTreeMap::new();

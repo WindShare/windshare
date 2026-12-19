@@ -109,7 +109,8 @@ pub enum Command {
         operation_id: String,
     },
     ReceiveResume {
-        operation_id: String,
+        #[serde(flatten)]
+        launch: crate::TransferLaunch,
         #[serde(skip_serializing_if = "Option::is_none")]
         restart_checkpoint: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -118,7 +119,8 @@ pub enum Command {
         pending_id: u64,
     },
     ReceiveRedownload {
-        operation_id: String,
+        #[serde(flatten)]
+        launch: crate::TransferLaunch,
         discard: crate::DiscardIntent,
         #[serde(skip_serializing_if = "Option::is_none")]
         receive: Option<crate::model::ReceiveWireInput>,
@@ -318,11 +320,9 @@ impl Command {
                 "receive_pause"
             }
             Self::ReceiveResume {
-                operation_id,
-                receive,
-                ..
+                launch, receive, ..
             } => {
-                fields.operation_id = Some(operation_id);
+                fields.operation_id = Some(&launch.transfer_id);
                 fields.action = receive
                     .as_ref()
                     .and_then(|input| input.connectivity)
@@ -330,11 +330,9 @@ impl Command {
                 "receive_resume"
             }
             Self::ReceiveRedownload {
-                operation_id,
-                receive,
-                ..
+                launch, receive, ..
             } => {
-                fields.operation_id = Some(operation_id);
+                fields.operation_id = Some(&launch.transfer_id);
                 fields.action = receive
                     .as_ref()
                     .and_then(|input| input.connectivity)
