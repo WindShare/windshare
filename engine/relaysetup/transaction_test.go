@@ -216,6 +216,7 @@ func TestSupersededInstallationRetainsRevocationReceipt(t *testing.T) {
 				if scenario.otherPairing {
 					other := expiredPending(now)
 					other.OperationID, other.RelayURL = "second", "https://other.example"
+					other.ApprovedConsoleOrigin = other.ConsoleURL
 					setExpiry(other, now.Add(time.Minute).UnixMilli())
 					store.saved.Pending = other
 				}

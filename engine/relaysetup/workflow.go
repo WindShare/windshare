@@ -16,15 +16,32 @@ type workflow struct {
 	dependencies Dependencies
 }
 
+func (run *workflow) logIsolated(issues []RecordIssue, operationID string) {
+	for _, issue := range issues {
+		run.dependencies.Log.Warn("relay_setup_record_isolated", "operation_id", operationID,
+			"record", issue.Path, "reason", issue.Reason)
+	}
+}
+
 func (run *workflow) emit(progress func(Progress), event Progress) {
+	var source ApprovalSource
+	var login LoginStatus
+	if event.Approval != nil {
+		source = event.Approval.Source
+		if event.Approval.ServiceLogin != nil {
+			login = event.Approval.ServiceLogin.Status
+		}
+	}
 	run.dependencies.Log.Info("relay_setup", "stage", event.Stage, "operation_id", event.OperationID,
-		"enrollment_id", event.EnrollmentID, "service_login", event.ServiceLogin != nil, "retry_after", event.RetryAfter)
+		"enrollment_id", event.EnrollmentID, "approval_source", source, "service_login", login, "retry_after", event.RetryAfter)
 	if progress != nil {
 		progress(event)
 	}
 }
 
 var (
+	errReplacingWithClaimedKey = errors.New("choose a different access key or finish pairing this device")
+	errMissingReplacementKey   = errors.New("replacing a relay pairing requires an access key")
 	errUnknownOperation        = errors.New("unknown relay setup operation")
 	errGuestRequiresKeylessAdd = errors.New("guest access requires adding a relay without a key")
 )
@@ -35,6 +52,9 @@ func IsUsageError(err error) bool {
 	return errors.Is(err, ErrInvalidDeviceName) ||
 		errors.Is(err, ErrDiscoveryQuery) ||
 		errors.Is(err, errUnknownOperation) ||
+		errors.Is(err, errMissingReplacementKey) ||
+		errors.Is(err, errReplacingWithClaimedKey) ||
+		errors.Is(err, errInvalidConsoleGrant) ||
 		errors.Is(err, errGuestRequiresKeylessAdd) ||
 		relayconfig.IsUsageError(err)
 }
@@ -48,6 +68,9 @@ func validateSetupRequest(request Request) error {
 	}
 	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
 		return errGuestRequiresKeylessAdd
+	}
+	if request.ReplaceOperationID != "" && request.AccessKey == "" {
+		return errMissingReplacementKey
 	}
 	if request.AccessKey != "" {
 		return relayconfig.ValidateRelayURL(request.URL)
@@ -64,9 +87,12 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	if err != nil {
 		return Result{}, err
 	}
+	if request.ReplaceOperationID != "" {
+		return run.replacePairing(ctx, saved, request)
+	}
 	if pending := saved.Pending; pending != nil {
 		if !request.Anonymous && pending.matches(request) {
-			return run.enroll(ctx, saved, progress)
+			return run.resumeEnrollment(ctx, saved, request, progress)
 		}
 		saved, err = run.releaseForReplacement(ctx, pending, request)
 		if err != nil {
@@ -74,9 +100,13 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 		}
 	}
 	if request.AccessKey != "" {
-		return run.installManualKey(ctx, saved, request)
+		profile := run.manualProfile(ctx, saved, request)
+		return run.install(ctx, saved.SettingsRevision(), profile, relayconfig.Config.ReplaceIdentity)
 	}
 	if work, ok := saved.revocationFor(request.URL); ok {
+		if err := request.checkSavedConsole(work.claimAuthority); err != nil {
+			return Result{}, err
+		}
 		if err := run.revoke(ctx, work); err != nil {
 			return Result{}, err
 		}
@@ -87,19 +117,31 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	if err != nil {
 		return Result{}, err
 	}
-	candidate := relayprofile.Candidate{PublicURL: discovery.RelayURL, Node: discovery.Node, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend}
-	guest := discovery.Access == "open"
-	if request.Anonymous && !guest {
+	if request.Anonymous && discovery.Access != "open" {
 		return Result{}, errors.New("relay does not permit guest access")
 	}
-	if guest && request.Operation == AddProfile && (request.Anonymous || discovery.Node.Platform != "native" || discovery.ConsoleURL == "") {
-		update := relayconfig.Config.RefreshMetadata
-		if request.Anonymous {
-			update = relayconfig.Config.ReplaceIdentity
-		}
-		return run.install(ctx, saved.SettingsRevision(), candidate, update)
+	if discovery.needsEnrollment(request) {
+		return run.startEnrollment(ctx, saved, request, discovery, progress)
 	}
-	return run.startEnrollment(ctx, saved, request, discovery, progress)
+	candidate := relayprofile.Candidate{PublicURL: discovery.RelayURL, Node: discovery.Node, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend}
+	update := relayconfig.Config.RefreshMetadata
+	if request.Anonymous {
+		update = relayconfig.Config.ReplaceIdentity
+	}
+	return run.install(ctx, saved.SettingsRevision(), candidate, update)
+}
+
+// A native owner's address-only setup must not silently become a guest
+// installation just because the advertised console was rejected.
+func (d discovery) needsEnrollment(request Request) bool {
+	switch {
+	case request.Anonymous:
+		return false
+	case request.Operation == AuthorizeDevice, request.TrustedConsoleOrigin != "", d.Access != "open":
+		return true
+	default:
+		return d.Node.Platform == "native" && (d.ConsoleURL != "" || d.consoleErr != nil)
+	}
 }
 
 func (run *workflow) releaseForReplacement(ctx context.Context, pending *PendingSetup, request Request) (Snapshot, error) {
@@ -121,7 +163,7 @@ func (run *workflow) releaseForReplacement(ctx context.Context, pending *Pending
 	return run.dependencies.Store.Load()
 }
 
-func (run *workflow) installManualKey(ctx context.Context, saved Snapshot, request Request) (Result, error) {
+func (run *workflow) manualProfile(ctx context.Context, saved Snapshot, request Request) relayprofile.Candidate {
 	profile := saved.CredentialProfile(request.URL, request.AccessKey)
 	// Manual credentials also work with offline relays. Discovery is public
 	// and bounded so an unavailable console cannot prevent installation.
@@ -135,10 +177,13 @@ func (run *workflow) installManualKey(ctx context.Context, saved Snapshot, reque
 		profile.ConsoleURL = capability.ConsoleURL
 		profile.OfferedFrontend = capability.OfferedFrontend
 	}
-	return run.install(ctx, saved.SettingsRevision(), profile, relayconfig.Config.ReplaceIdentity)
+	return profile
 }
 
 func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, request Request, discovery discovery, progress func(Progress)) (Result, error) {
+	if discovery.consoleErr != nil {
+		return Result{}, discovery.consoleErr
+	}
 	if discovery.ConsoleURL == "" {
 		if discovery.Access == nativeKeyAccess {
 			return Result{}, ErrLocalCredentialRequired
@@ -156,13 +201,21 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 	if _, err := io.ReadFull(run.dependencies.Random, operation); err != nil {
 		return Result{}, err
 	}
-	saved.Pending = &PendingSetup{
+	pending := &PendingSetup{
 		SettingsRevision: saved.SettingsRevision(), OperationID: encode(operation), Node: discovery.Node, GuestAvailable: discovery.Access == "open" && request.Operation == AddProfile, PublicRelay: discovery.PublicRelay,
-		RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
+		RelayConstraint: discovery.relayConstraint, RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
 		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName, ClaimSecret: encode(secret), Operation: request.Operation, phase: requesting{}}
 
-	// Persist the claimant before the first request; a lost response can recover by digest.
-	pending := saved.Pending
+	// Check capacity before asking the user to approve a new destination.
+	if _, err := saved.ReplaceIdentity(pending.profile("")); err != nil {
+		return Result{}, err
+	}
+	// Wait outside the store transaction. The revision check below fences a
+	// concurrent config edit while the user reviews the destination.
+	if err := run.authorizeConsole(ctx, saved, pending, request); err != nil {
+		return Result{}, err
+	}
+	// Persist the claimant before the first POST so a lost response can recover by digest.
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		if current.Pending != nil {
 			return ErrPendingSetup
@@ -176,15 +229,11 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 		if current.SettingsRevision() != pending.SettingsRevision {
 			return errSettingsChangedBeforePending
 		}
-		// Detect capacity and selection failures before asking anyone to approve.
-		if _, err := current.ReplaceIdentity(pending.profile("")); err != nil {
-			return err
-		}
 		current.Pending = pending
 		return nil
 	})
 	if err != nil {
 		return Result{}, err
 	}
-	return run.enroll(ctx, saved, progress)
+	return run.enroll(ctx, saved, ApprovalNew, progress)
 }

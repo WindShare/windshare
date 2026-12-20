@@ -265,9 +265,9 @@ func waitRelaysetEvent[T any](t *testing.T, ctx context.Context, events <-chan T
 }
 
 type relaysetClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	waited chan time.Duration
+	mu   sync.Mutex
+	now  time.Time
+	step chan chan struct{}
 }
 
 func (clock *relaysetClock) Now() time.Time {
@@ -276,17 +276,31 @@ func (clock *relaysetClock) Now() time.Time {
 	return clock.now
 }
 
+func (clock *relaysetClock) advance(delay time.Duration) {
+	clock.mu.Lock()
+	clock.now = clock.now.Add(delay)
+	clock.mu.Unlock()
+}
+
 func (clock *relaysetClock) Wait(ctx context.Context, delay time.Duration, _ <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	clock.mu.Lock()
-	clock.now = clock.now.Add(delay)
-	clock.mu.Unlock()
-	select {
-	case clock.waited <- delay:
-	default:
+	// A virtual clock must not run past an outage while real network I/O is pending.
+	if clock.step != nil {
+		resume := make(chan struct{})
+		select {
+		case clock.step <- resume:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	clock.advance(delay)
 	return nil
 }
 

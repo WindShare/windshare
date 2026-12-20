@@ -34,17 +34,22 @@ wind s <path...> [options]
 ### Sharing defaults
 
 ```text
-wind relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser]
-wind relay onboard <url> [--name <device>] [--no-browser]
+wind relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]
+wind relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]
 wind relay list | mode <automatic|selected> | enable <url> | disable <url> | remove <url>
 wind relay community <on|off> | frontend <url|default>
 wind relay cancel <url>
 wind config import <file|-> [--front-url <url>] [-v|--verbose]
 ```
 
+- Confirm a separate console before sending your device name. CLI and desktop remember the origin locally for each paired relay. Copying `config.json` alone does not transfer consent.
+- The relay and its same-origin console respect `HTTPS_PROXY` and `NO_PROXY`. A direct public connection must stay public through retries and cancellation.
+- A separate console requires direct public HTTPS. If your proxy prevents this, use an existing access key. Loopback addresses may use different ports with the same scheme.
+- For browser pairing without a terminal prompt, pass `--trust-console https://console.example.com`. The origin including port must match even on retries or after prior approval. `--no-browser` leaves the approval link for you to open.
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.
 - `relay cancel` abandons an unfinished pairing locally. If revoking a credential is still pending, retry `relay cancel <url>` when that relay is reachable. Other relays remain available.
+- Damaged pairing records stay in `config.json.state/setup/`. If setup skips a record, check your relay consoles and revoke unused device credentials. After review, move only the listed files to a private backup outside that directory. They may contain secrets.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`).
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
 

@@ -6,7 +6,7 @@ use crate::{
     model::{Overlay, Page, SettingsSection, ShareError, ShareSource, SharingSetupTarget},
 };
 use gpui::{App, Context, Window, prelude::*};
-use windshare_host::{AccountState, RelayOperation, SavedRelay, Setup, ShareAuthorization};
+use windshare_host::{AccountState, RelayOperation, SavedRelay, ShareAuthorization};
 
 impl Desktop {
     pub(crate) fn native_operation(&self, id: usize) -> Option<&str> {
@@ -407,17 +407,6 @@ impl Desktop {
         let host = session.host.clone();
         if host.update(cx, |host, cx| host.guest_setup(&setup_id, cx)) {
             self.network_ui.inline_request_id = Some(setup_id);
-        }
-    }
-
-    pub fn approve_relay(&self, cx: &Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime
-            && let Setup::Running {
-                verification_url, ..
-            } = &session.model(cx).setup
-            && !verification_url.is_empty()
-        {
-            cx.open_url(verification_url);
         }
     }
 

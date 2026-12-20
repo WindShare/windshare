@@ -24,7 +24,7 @@ mod preview;
 mod receive;
 pub use receive::ReceiveOpenRequest;
 mod request;
-pub use request::ConflictPageRequest;
+pub use request::{ConflictPageRequest, RelayAccess};
 mod setup;
 mod supershare;
 pub use config_failure::{
@@ -32,8 +32,9 @@ pub use config_failure::{
 };
 pub use model::ShareAuthorization;
 pub use setup::{
-    PreferenceEdit, RelayMode, RelayOperation, RelayPreferences, SavedRelay, Setup, SetupContext,
-    SetupRecovery, SetupRequest, SetupRequestKind, SetupSettlement,
+    ApprovalSource, DeviceApproval, PreferenceEdit, RelayMode, RelayOperation, RelayPreferences,
+    SavedRelay, ServiceLogin, Setup, SetupContext, SetupRecovery, SetupRequest, SetupRequestKind,
+    SetupSettlement, SetupStep,
 };
 pub use supershare::{RedemptionStatus, SuperSharePlan, SuperShareRedemption, SuperShareRequest};
 
@@ -536,14 +537,14 @@ impl Controller {
         operation_id: &str,
         relay_operation: RelayOperation,
         relay_url: String,
-        access_key: String,
+        access: RelayAccess,
     ) -> String {
         self.submit_setup(
             operation_id,
             request::SetupInput {
                 relay_url,
                 relay_operation: Some(relay_operation),
-                access_key,
+                access,
                 ..Default::default()
             },
         )
@@ -579,6 +580,12 @@ impl Controller {
             let _ = self.shared.wake.notify();
         }
         id
+    }
+
+    pub fn confirm_console(&self, setup_id: &str) -> bool {
+        self.command(Command::ConfirmConsole {
+            setup_id: setup_id.into(),
+        })
     }
 
     pub fn guest_setup(&self, setup_id: &str) -> bool {

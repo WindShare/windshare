@@ -345,7 +345,10 @@ func (lanes *runtimeLanes) runPump(ctx context.Context, lane *RuntimeLane, recei
 }
 
 func (lanes *runtimeLanes) acceptFrame(lane *RuntimeLane, frame framechannel.Frame) error {
-	opened, err := lane.opener.OpenMessage(frame)
+	// framechannel.Channel.Recv transfers sole ownership of each inbound frame
+	// buffer to the lane pump, so decrypting in place avoids a per-fragment
+	// plaintext allocation without aliasing transport storage.
+	opened, err := lane.opener.OpenMessageOwned(frame)
 	if err != nil {
 		return lanes.rejectInboundLocally(err)
 	}

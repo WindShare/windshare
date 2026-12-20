@@ -1,7 +1,6 @@
 package relaysetup
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -20,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -61,26 +61,70 @@ var ErrDiscoveryQuery = errors.New("relay discovery does not accept query parame
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
 type transportError struct {
+	method      string
 	cause       error
 	readingBody bool
 }
 
-func (failure *transportError) Error() string {
+// ConnectionProblem is shared by the CLI diagnostic and localized host errors.
+type ConnectionProblem string
+
+const (
+	problemTimeout     ConnectionProblem = "timeout"
+	problemCertificate ConnectionProblem = "certificate"
+	problemHandshake   ConnectionProblem = "handshake"
+	problemDNS         ConnectionProblem = "dns"
+	problemRefused     ConnectionProblem = "refused"
+	problemInterrupted ConnectionProblem = "interrupted"
+	problemUnreachable ConnectionProblem = "unreachable"
+)
+
+func ConnectionProblemOf(err error) ConnectionProblem {
+	if transport, ok := errors.AsType[*transportError](err); ok {
+		return transport.problem()
+	}
+	return ""
+}
+
+func (failure *transportError) problem() ConnectionProblem {
 	switch {
 	case isTimeoutError(failure.cause):
-		return "request to relay timed out"
+		return problemTimeout
 	case isTLSCertificateError(failure.cause):
-		return "relay TLS certificate could not be verified"
+		return problemCertificate
 	case isTLSHandshakeError(failure.cause):
-		return "TLS handshake with relay failed"
+		return problemHandshake
 	case isDNSLookupError(failure.cause):
-		return "could not resolve relay host"
+		return problemDNS
 	case isConnectionRefusedError(failure.cause):
-		return "relay refused the connection"
+		return problemRefused
 	case failure.readingBody:
-		return "connection to relay was interrupted"
+		return problemInterrupted
 	default:
-		return "could not reach relay"
+		return problemUnreachable
+	}
+}
+
+func (failure *transportError) Error() string {
+	service := "relay"
+	if failure.method == http.MethodPost {
+		service = "console"
+	}
+	switch failure.problem() {
+	case problemTimeout:
+		return "request to " + service + " timed out"
+	case problemCertificate:
+		return service + " TLS certificate could not be verified"
+	case problemHandshake:
+		return "TLS handshake with " + service + " failed"
+	case problemDNS:
+		return "could not resolve " + service + " host"
+	case problemRefused:
+		return service + " refused the connection"
+	case problemInterrupted:
+		return "connection to " + service + " was interrupted"
+	default:
+		return "could not reach " + service
 	}
 }
 
@@ -307,6 +351,8 @@ func sanitizeRemoteCode(raw string) string {
 }
 
 type discovery struct {
+	relayConstraint  addressConstraint
+	consoleErr       error
 	Platform         string                       `json:"platform"`
 	Node             relayprofile.NodeIdentity    `json:"-"`
 	PublicRelay      serviceauthority.PublicRelay `json:"-"`
@@ -319,28 +365,17 @@ type discovery struct {
 	AccountLoginPage string                       `json:"account_login_page"`
 }
 
-func (run *workflow) call(ctx context.Context, method, address string, body, out any) error {
-	var reader io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		reader = bytes.NewReader(encoded)
-	}
-	request, err := http.NewRequestWithContext(ctx, method, address, reader)
-	if err != nil {
-		return errors.New("invalid access endpoint")
-	}
-	if body != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
-	response, err := run.dependencies.HTTP.Do(request)
+func call(client HTTPClient, request *http.Request, out any) error {
+	ctx, method := request.Context(), request.Method
+	response, err := client.Do(request)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &transportError{cause: err}
+		if errors.Is(err, publicdial.ErrAddress) {
+			return ErrPublicAddress
+		}
+		return &transportError{method: method, cause: err}
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
@@ -348,7 +383,7 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &transportError{cause: err, readingBody: true}
+		return &transportError{method: method, cause: err, readingBody: true}
 	}
 	if len(data) > maximumResponseBytes {
 		return errors.New("access service response exceeds the size limit")
@@ -384,9 +419,10 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 		return result, err
 	}
 	// RFC 8615: WindShare discovery lives at origin root even for subpath mounts.
-	parsed.Path = "/.well-known/windshare"
+	parsed.Path, parsed.RawPath = "/.well-known/windshare", ""
 	var raw json.RawMessage
-	if err = run.call(ctx, http.MethodGet, parsed.String(), nil, &raw); err != nil {
+	constraint, err := run.dependencies.fetchDiscovery(ctx, parsed, &raw)
+	if err != nil {
 		return result, err
 	}
 	if err = json.Unmarshal(raw, &result); err != nil {
@@ -401,6 +437,7 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	} else if result.Version != 1 || (result.Access != "open" && result.Access != "restricted") {
 		return result, errors.New("relay discovery returned an unsupported version or access policy")
 	}
+	result.relayConstraint = constraint
 	if result.Version == 1 {
 		result.Node.Platform = result.Platform
 	}
@@ -409,14 +446,17 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 		websocketEndpoint := ok && sameRelay(hint.URL(), result.RelayURL)
 		return result, newRelayIdentityError(result.RelayURL, websocketEndpoint)
 	}
-	if (result.Access == "restricted" || result.ConsoleURL != "") && !secureEndpoint(result.ConsoleURL) {
-		return result, errors.New("restricted relay requires HTTPS access endpoints")
+	// Optional destinations must not veto an independently usable relay.
+	// Only a pairing request needs the console rejection reason.
+	if result.ConsoleURL != "" {
+		if _, err := resolveDestination(address, result.ConsoleURL); err != nil {
+			run.dependencies.Log.Warn("relay_console_unavailable", "relay_origin", parsed.Scheme+"://"+parsed.Host, "reason", err)
+			result.consoleErr, result.ConsoleURL = err, ""
+		}
 	}
-	if result.ConsoleURL != "" && !secureEndpoint(parsed.Scheme+"://"+parsed.Host) {
-		return result, errors.New("restricted relay discovery requires HTTPS")
-	}
-	if result.AccountLoginPage != "" && (result.ConsoleURL == "" || !secureEndpoint(result.AccountLoginPage)) {
-		return result, errors.New("invalid service account login page")
+	if result.AccountLoginPage != "" && (result.ConsoleURL == "" || !validLoginPage(address, result.AccountLoginPage)) {
+		run.dependencies.Log.Warn("relay_account_login_ignored", "relay_origin", parsed.Scheme+"://"+parsed.Host, "reason", "unsupported_origin")
+		result.AccountLoginPage = ""
 	}
 	if result.OfferedFrontend != "" && !secureEndpoint(result.OfferedFrontend) {
 		result.OfferedFrontend = ""
@@ -424,9 +464,8 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	return result, nil
 }
 
-// discoveryBaseURL validates address as a relay discovery base URL and returns
-// its canonical HTTP(S) origin ("http(s)://<host[:port]>") for
-// /.well-known/windshare requests.
+// Discovery is rooted at the origin, but consent identifies the full mount.
+// Keep the escaped path until the discovery request is built.
 // Base-URL validation runs before checking "?" so broken bases (such as empty
 // or out-of-range ports or numeric hosts) keep their base diagnostic, while a
 // valid base with any query suffix reports ErrDiscoveryQuery directly.
@@ -439,17 +478,7 @@ func discoveryBaseURL(address string) (*url.URL, error) {
 	if hasQuery {
 		return nil, ErrDiscoveryQuery
 	}
-	parsed, err := url.Parse(endpoint.IdentityURL)
-	if err != nil {
-		return nil, err
-	}
-	if parsed.Scheme == "wss" {
-		parsed.Scheme = "https"
-	} else {
-		parsed.Scheme = "http"
-	}
-	parsed.Path, parsed.RawPath = "", ""
-	return parsed, nil
+	return networkendpoint.RelayHTTPBase(endpoint.IdentityURL)
 }
 
 // validAdvertisedRelayURL enforces the same base-URL contract as discover() in
@@ -492,6 +521,5 @@ func secureEndpoint(address string) bool {
 	if err != nil {
 		return false
 	}
-	return parsed.Scheme == "https" || (parsed.Scheme == "http" && (parsed.Hostname() == "localhost" || net.ParseIP(parsed.Hostname()).IsLoopback()))
+	return parsed.Scheme == "https" || (parsed.Scheme == "http" && loopbackHost(parsed.Hostname()))
 }
-func endpoint(base, path string) string { return strings.TrimRight(base, "/") + "/api/" + path }

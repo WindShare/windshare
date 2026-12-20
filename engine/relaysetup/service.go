@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"sync"
 	"time"
 )
@@ -26,6 +28,7 @@ var (
 	ErrRevocationPending = errors.New("setup cancelled locally, credential revocation still pending")
 	ErrPendingSetup      = errors.New("another relay setup is pending; finish or cancel it first")
 	ErrNoPendingSetup    = errors.New("no relay setup is pending; nothing was cancelled")
+	ErrDamagedSetup      = errors.New("cannot verify a damaged pairing record. Check the relay console and revoke any unused device credentials")
 	ErrSetupRunning      = errors.New("relay setup is already running; finish or cancel it first")
 	ErrSettingsChanged   = errors.New("sharing settings changed during relay setup")
 	ErrSetupSuperseded   = errors.New("relay setup was completed, cancelled or replaced")
@@ -49,30 +52,59 @@ type HTTPClient interface {
 	Do(*http.Request) (*http.Response, error)
 }
 type Dependencies struct {
-	Store  Store
-	HTTP   HTTPClient
-	Now    func() time.Time
-	Random io.Reader
-	Wait   func(context.Context, time.Duration) error
-	Log    *slog.Logger
+	Store      Store
+	HTTP       HTTPClient
+	PublicHTTP HTTPClient
+	// Proxy selects the route for a URL without dialing. An injected HTTP
+	// client that uses a proxy must supply its matching selector.
+	Proxy    func(*http.Request) (*url.URL, error)
+	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
+	Now      func() time.Time
+	Random   io.Reader
+	Wait     func(context.Context, time.Duration) error
+	Log      *slog.Logger
 }
 type Request struct {
-	Anonymous       bool
-	URL, DeviceName string
-	AccessKey       string
-	Operation       Operation
+	TrustedConsoleOrigin string
+	ConfirmConsole       ConfirmConsole
+	Anonymous            bool
+	URL, DeviceName      string
+	AccessKey            string
+	Operation            Operation
+	// A key import may replace only the exact pairing the caller chose to abandon.
+	ReplaceOperationID string
 }
 type Result struct {
+	// Report skipped files separately from the requested relay's outcome.
+	IsolatedRecords                  []RecordIssue
+	RevocationPending                bool
 	RelayURL, CredentialID, FrontURL string
 	ActiveRelays                     []string
 	Enabled, ConfiguredOnly          bool
 	ConsoleURL, OfferedFrontend      string
 }
 type Progress struct {
-	GuestAvailable                                              bool
-	Stage, OperationID, EnrollmentID, VerificationURL, UserCode string
-	ServiceLogin                                                *ServiceLogin
-	RetryAfter                                                  time.Duration
+	Stage, OperationID, EnrollmentID string
+	Approval                         *DeviceApproval
+	RetryAfter                       time.Duration
+}
+
+type ApprovalSource string
+
+const (
+	ApprovalNew     ApprovalSource = "new"
+	ApprovalResumed ApprovalSource = "resumed"
+	StageInstalling                = "installing"
+)
+
+// DeviceApproval is a user decision, independent of polling and transport
+// progress. Each client owns the gesture that may launch a browser.
+type DeviceApproval struct {
+	Source          ApprovalSource `json:"source"`
+	VerificationURL string         `json:"verification_url"`
+	UserCode        string         `json:"user_code"`
+	GuestAvailable  bool           `json:"guest_available"`
+	ServiceLogin    *ServiceLogin  `json:"service_login,omitempty"`
 }
 
 func (Progress) EngineEvent() {}
@@ -84,10 +116,10 @@ type Service struct {
 	cancelling bool
 }
 
+const requestTimeout = 20 * time.Second
+
 func New(dependencies Dependencies) *Service {
-	if dependencies.HTTP == nil {
-		dependencies.HTTP = &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	}
+	dependencies.initNetwork()
 	if dependencies.Now == nil {
 		dependencies.Now = time.Now
 	}
@@ -113,6 +145,13 @@ func wait(ctx context.Context, duration time.Duration) error {
 	}
 }
 func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (result Result, resultErr error) {
+	if request.TrustedConsoleOrigin != "" {
+		origin, err := ParseConsoleOrigin(request.TrustedConsoleOrigin)
+		if err != nil || request.Anonymous || request.AccessKey != "" {
+			return Result{}, errInvalidConsoleGrant
+		}
+		request.TrustedConsoleOrigin = origin
+	}
 	if err := validateSetupRequest(request); err != nil {
 		return Result{}, err
 	}
@@ -130,6 +169,8 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 	dependencies.Store = store
 	run := workflow{dependencies: dependencies}
 	result, resultErr = run.execute(ctx, request, progress)
+	result.IsolatedRecords = store.isolated
+	service.logIsolated(store.isolated, store.ownedID)
 	if resultErr != nil {
 		failure, ok := errors.AsType[*SetupError](resultErr)
 		if !ok {

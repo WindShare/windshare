@@ -1,12 +1,12 @@
-export const IMAGE_HEADER_BYTES = 64 * 1024
-export const IMAGE_FILE_BYTES = 64 * 1024 * 1024
-export const IMAGE_MAXIMUM_DIMENSION = 16_384
-export const IMAGE_DECODED_BYTES = 128 * 1024 * 1024
-// Bounds the serial JPEG segment or PNG chunk header reads (at most 4 MiB)
-// that a file of many tiny segments could force. Real metadata needs far
-// fewer: a Google Cardboard photo carrying its right-eye image and audio in
-// XMP puts the JPEG frame header 2.8 MiB in, 24 windows deep.
-export const IMAGE_HEADER_WINDOWS = 64
+import {
+  IMAGE_HEADER_WINDOWS,
+  ImagePreviewError,
+  requirePreviewFileSize,
+  validateDimensions,
+  type HeaderWindow,
+  type ImageHeader,
+} from './image-policy'
+import { hasWebpSignature, walkWebp, type WebpContinuation } from './webp-header'
 
 const PNG_SIGNATURE = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)
 const JPEG_START = Uint8Array.of(0xff, 0xd8)
@@ -22,38 +22,19 @@ const PNG_IHDR_END = 33
 const PNG_CHUNK_HEADER_BYTES = 8
 // Length, type and CRC frame every PNG chunk payload.
 const PNG_CHUNK_FRAMING_BYTES = 12
-const RIFF = 'RIFF'
-const WEBP = 'WEBP'
-
-export interface ImageHeader {
-  readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
-  readonly width: number
-  readonly height: number
-}
 
 type PngImageHeader = ImageHeader & { readonly mimeType: 'image/png' }
-
-export class ImagePreviewError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options)
-    this.name = 'ImagePreviewError'
-  }
-}
 
 // Camera JPEGs routinely place more than one sniff window of metadata (EXIF
 // previews, MPF, ICC, XMP) before the frame header, and PNG encoders do the
 // same with iCCP, XMP and C2PA chunks before IDAT. Segments and chunks are
 // length-prefixed, so the caller resumes the walk at `offset` with another
 // bounded window instead of reading the skipped payloads.
-export type ImageHeaderContinuation = {
-  readonly offset: number
-  /** Sniff windows already walked, including the initial header window. */
-  readonly windows: number
-} & (
-  | { readonly format: 'jpeg' }
+export type ImageHeaderContinuation =
+  | (HeaderWindow & { readonly format: 'jpeg' })
   // PNG dimensions are known before the walk proves that no acTL precedes IDAT.
-  | { readonly format: 'png'; readonly header: PngImageHeader }
-)
+  | (HeaderWindow & { readonly format: 'png'; readonly header: PngImageHeader })
+  | WebpContinuation
 
 export function isImageHeaderContinuation(
   header: ImageHeader | ImageHeaderContinuation | undefined,
@@ -67,9 +48,7 @@ export function sniffImageHeader(
 ): ImageHeader | ImageHeaderContinuation | undefined {
   if (startsWith(bytes, PNG_SIGNATURE)) return walkPng(bytes, undefined, parsePngHeader(bytes, exactSize), exactSize)
   if (startsWith(bytes, JPEG_START)) return walkJpeg(bytes, undefined, JPEG_START.byteLength, exactSize)
-  if (ascii(bytes, 0, 4) === RIFF && ascii(bytes, 8, 12) === WEBP) {
-    return validateDimensions(parseWebp(bytes, exactSize), exactSize)
-  }
+  if (hasWebpSignature(bytes)) return walkWebp(bytes, undefined, exactSize)
   return undefined
 }
 
@@ -119,6 +98,7 @@ export function continueImageHeader(
   exactSize: bigint,
 ): ImageHeader | ImageHeaderContinuation {
   if (continuation.format === 'png') return walkPng(window, continuation, continuation.header, exactSize)
+  if (continuation.format === 'webp') return walkWebp(window, continuation, exactSize)
   return walkJpeg(window, continuation, 0, exactSize)
 }
 
@@ -223,104 +203,6 @@ function nextJpegSegment(
   return { marker, header: offset, length, next: offset + length }
 }
 
-function parseWebp(bytes: Uint8Array, exactSize: bigint): ImageHeader {
-  if (bytes.byteLength < 30) throw new ImagePreviewError('WebP header is truncated')
-  const declared = BigInt(uint32LittleEndian(bytes, 4)) + 8n
-  if (declared !== exactSize) throw new ImagePreviewError('WebP RIFF length does not match the file')
-  let offset = 12
-  while (offset < bytes.byteLength) {
-    const chunk = nextWebpChunk(bytes, offset, exactSize)
-    if (chunk === undefined) break
-    if (chunk.type === 'ANIM' || chunk.type === 'ANMF') {
-      throw new ImagePreviewError('Animated WebP preview is not supported')
-    }
-    const header = decodeWebpImageChunk(bytes, chunk)
-    if (header !== undefined) return header
-    offset = chunk.next
-  }
-  throw new ImagePreviewError('WebP dimensions exceed the bounded header sniff')
-}
-
-interface WebpChunk {
-  readonly type: string
-  readonly length: number
-  readonly data: number
-  readonly next: number
-}
-
-// Image chunk payloads are intentionally outside the sniff budget, like PNG
-// IDAT: a simple-format VP8/VP8L chunk spans the whole bitstream, but its
-// dimensions sit in the first payload bytes. Bound chunks by the file instead.
-function nextWebpChunk(bytes: Uint8Array, offset: number, exactSize: bigint): WebpChunk | undefined {
-  if (offset + 8 > bytes.byteLength) return undefined
-  const length = uint32LittleEndian(bytes, offset + 4)
-  const data = offset + 8
-  const next = data + length + (length & 1)
-  if (!Number.isSafeInteger(next) || BigInt(next) > exactSize) return undefined
-  return { type: ascii(bytes, offset, offset + 4), length, data, next }
-}
-
-function decodeWebpImageChunk(bytes: Uint8Array, chunk: WebpChunk): ImageHeader | undefined {
-  if (chunk.type === 'VP8X') return decodeWebpExtended(bytes, chunk)
-  if (chunk.type === 'VP8 ') return decodeWebpLossy(bytes, chunk)
-  if (chunk.type === 'VP8L') return decodeWebpLossless(bytes, chunk)
-  return undefined
-}
-
-function decodeWebpExtended(bytes: Uint8Array, chunk: WebpChunk): ImageHeader | undefined {
-  if (chunk.length < 10 || chunk.data + 10 > bytes.byteLength) return undefined
-  if (((bytes[chunk.data] ?? 0) & 0x02) !== 0) {
-    throw new ImagePreviewError('Animated WebP preview is not supported')
-  }
-  return {
-    mimeType: 'image/webp',
-    width: uint24LittleEndian(bytes, chunk.data + 4) + 1,
-    height: uint24LittleEndian(bytes, chunk.data + 7) + 1,
-  }
-}
-
-function decodeWebpLossy(bytes: Uint8Array, chunk: WebpChunk): ImageHeader | undefined {
-  if (chunk.length < 10 || chunk.data + 10 > bytes.byteLength ||
-      bytes[chunk.data + 3] !== 0x9d || bytes[chunk.data + 4] !== 0x01 ||
-      bytes[chunk.data + 5] !== 0x2a) return undefined
-  return {
-    mimeType: 'image/webp',
-    width: uint16LittleEndian(bytes, chunk.data + 6) & 0x3fff,
-    height: uint16LittleEndian(bytes, chunk.data + 8) & 0x3fff,
-  }
-}
-
-function decodeWebpLossless(bytes: Uint8Array, chunk: WebpChunk): ImageHeader | undefined {
-  if (chunk.length < 5 || chunk.data + 5 > bytes.byteLength || bytes[chunk.data] !== 0x2f) {
-    return undefined
-  }
-  const bits = uint32LittleEndian(bytes, chunk.data + 1)
-  return {
-    mimeType: 'image/webp',
-    width: (bits & 0x3fff) + 1,
-    height: ((bits >>> 14) & 0x3fff) + 1,
-  }
-}
-
-function requirePreviewFileSize(exactSize: bigint): void {
-  if (exactSize <= 0n || exactSize > BigInt(IMAGE_FILE_BYTES)) {
-    throw new ImagePreviewError('Image encoded size exceeds the preview limit')
-  }
-}
-
-function validateDimensions<Header extends ImageHeader>(header: Header, exactSize: bigint): Header {
-  requirePreviewFileSize(exactSize)
-  if (
-    !Number.isSafeInteger(header.width) || !Number.isSafeInteger(header.height) ||
-    header.width <= 0 || header.height <= 0 ||
-    header.width > IMAGE_MAXIMUM_DIMENSION || header.height > IMAGE_MAXIMUM_DIMENSION ||
-    BigInt(header.width) * BigInt(header.height) * 4n > BigInt(IMAGE_DECODED_BYTES)
-  ) {
-    throw new ImagePreviewError('Image dimensions exceed the decoded-memory limit')
-  }
-  return Object.freeze(header)
-}
-
 function isJpegFrameMarker(marker: number): boolean {
   return (marker >= 0xc0 && marker <= 0xc3) ||
     (marker >= 0xc5 && marker <= 0xc7) ||
@@ -340,20 +222,6 @@ function uint16(bytes: Uint8Array, offset: number): number {
   return ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0)
 }
 
-function uint16LittleEndian(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8)
-}
-
-function uint24LittleEndian(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) |
-    ((bytes[offset + 1] ?? 0) << 8) |
-    ((bytes[offset + 2] ?? 0) << 16)
-}
-
 function uint32(bytes: Uint8Array, offset: number): number {
   return new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0, false)
-}
-
-function uint32LittleEndian(bytes: Uint8Array, offset: number): number {
-  return new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0, true)
 }

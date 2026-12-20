@@ -417,8 +417,14 @@ func TestSealMessageAndOpenMessageParityAndErrorWrapping(t *testing.T) {
 	header[1] = byte(MessageBlockFragment)
 	header[2] = 1
 	OperationID(42).PutBigEndian(header[4:12])
-	source := BorrowFragmentSource(bytes.Repeat([]byte{0x5a}, 1024))
+	// Fill the entire frame so the borrowed payload and the tag share exactly
+	// the available space, even when switching layouts on the same lane.
+	source := BorrowFragmentSource(bytes.Repeat([]byte{0x5a}, MaxEnvelopePlaintextBytes-len(header)))
 	fragMsg, err := source.Message(header, 0, source.Len())
+	if err != nil {
+		t.Fatal(err)
+	}
+	borrowed, err := source.BorrowedMessage(header, 0, source.Len())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +438,7 @@ func TestSealMessageAndOpenMessageParityAndErrorWrapping(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, msg := range []Message{fragMsg, ctrlMsg} {
+	for _, msg := range []Message{fragMsg, ctrlMsg, borrowed} {
 		sealedDirect, err := sealerDirect.SealMessage(msg)
 		if err != nil {
 			t.Fatalf("SealMessage kind=%d: %v", msg.Kind(), err)
@@ -457,6 +463,10 @@ func TestSealMessageAndOpenMessageParityAndErrorWrapping(t *testing.T) {
 		}
 	}
 
+	if !borrowed.BodyEqualAt(0, fragMsg.Body()) {
+		t.Fatal("sealing changed the shared fragment source")
+	}
+
 	// Corrupted ciphertext wraps ErrEnvelopeRejected.
 	badFrame := make([]byte, EnvelopeOverheadBytes+16)
 	if _, err := opener.OpenMessage(badFrame); !errors.Is(err, ErrEnvelopeRejected) {
@@ -470,6 +480,246 @@ func TestSealMessageAndOpenMessageParityAndErrorWrapping(t *testing.T) {
 	}
 	if _, err := opener.OpenMessage(malformedSealed.Frame); !errors.Is(err, ErrInboundRejected) {
 		t.Fatalf("malformed plaintext err=%v want ErrInboundRejected", err)
+	}
+}
+
+func TestFragmentSourceBorrowedMessageAndSealParity(t *testing.T) {
+	header := make([]byte, 44)
+	header[0] = 1
+	header[1] = byte(MessageBlockFragment)
+	header[2] = 1
+	OperationID(77).PutBigEndian(header[4:12])
+	for i := 12; i < len(header); i++ {
+		header[i] = byte(i)
+	}
+	payload := []byte("fragment-payload-bytes-spanning-boundary")
+	combined := append(append([]byte(nil), header...), payload...)
+
+	source := BorrowFragmentSource(payload)
+	copied, err := source.Message(header, 0, source.Len())
+	if err != nil {
+		t.Fatal(err)
+	}
+	borrowed, err := source.BorrowedMessage(header, 0, source.Len())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mutating the caller's header buffer must not affect the borrowed message.
+	header[0] ^= 0xff
+
+	if !borrowed.CanSeal() || borrowed.Kind() != copied.Kind() ||
+		borrowed.PlaintextLen() != len(combined) || borrowed.BodyLen() != len(combined) {
+		t.Fatalf("metadata mismatch: canSeal=%t kind=%d len=%d/%d",
+			borrowed.CanSeal(), borrowed.Kind(), borrowed.PlaintextLen(), borrowed.BodyLen())
+	}
+	gotOp, ok := borrowed.OperationID()
+	wantOp, _ := copied.OperationID()
+	if !ok || gotOp != wantOp {
+		t.Fatalf("operationID=%v ok=%t want=%v", gotOp, ok, wantOp)
+	}
+	body := borrowed.Body()
+	if !bytes.Equal(body, combined) {
+		t.Fatal("Body mismatch")
+	}
+	enc, err := EncodeMessage(borrowed)
+	if err != nil || !bytes.Equal(enc, combined) {
+		t.Fatalf("EncodeMessage err=%v match=%t", err, bytes.Equal(enc, combined))
+	}
+	clear(body)
+	clear(enc)
+	if !borrowed.BodyEqualAt(0, combined) {
+		t.Fatal("caller-owned copies alias the borrowed fragment")
+	}
+	for _, dir := range []Direction{DirectionSenderToReceiver, DirectionReceiverToSender} {
+		if borrowed.OperationFingerprint(dir) != copied.OperationFingerprint(dir) {
+			t.Fatalf("OperationFingerprint(%d) mismatch between borrowed and copied messages", dir)
+		}
+	}
+
+	// CopyBodyAt across header-only, payload-only, boundary-spanning, and OOB.
+	for _, tc := range []struct {
+		offset int
+		size   int
+		wantN  int
+	}{
+		{0, 12, 12},
+		{20, 40, 40},
+		{44, len(payload), len(payload)},
+		{len(combined) - 5, 16, 5},
+		{-1, 8, 0},
+		{len(combined), 8, 0},
+		{0, 0, 0},
+	} {
+		dst := make([]byte, tc.size)
+		n := borrowed.CopyBodyAt(dst, tc.offset)
+		if n != tc.wantN {
+			t.Fatalf("CopyBodyAt(offset=%d, size=%d) = %d, want %d", tc.offset, tc.size, n, tc.wantN)
+		}
+		if n > 0 && !bytes.Equal(dst[:n], combined[tc.offset:tc.offset+n]) {
+			t.Fatalf("CopyBodyAt(offset=%d, size=%d) bytes mismatch", tc.offset, tc.size)
+		}
+	}
+
+	// BodyEqualAt across header, boundary, payload, mismatches, and OOB.
+	if !borrowed.BodyEqualAt(0, combined[:12]) ||
+		!borrowed.BodyEqualAt(20, combined[20:60]) ||
+		!borrowed.BodyEqualAt(44, payload) ||
+		!borrowed.BodyEqualAt(len(combined), nil) {
+		t.Fatal("BodyEqualAt expected true for valid slices")
+	}
+	badSpan := bytes.Clone(combined[20:60])
+	badSpan[0] ^= 0xff
+	if borrowed.BodyEqualAt(20, badSpan) {
+		t.Fatal("BodyEqualAt accepted header mismatch")
+	}
+	badSpan = bytes.Clone(combined[20:60])
+	badSpan[len(badSpan)-1] ^= 0xff
+	if borrowed.BodyEqualAt(20, badSpan) {
+		t.Fatal("BodyEqualAt accepted payload mismatch")
+	}
+	if borrowed.BodyEqualAt(-1, []byte{1}) || borrowed.BodyEqualAt(len(combined), []byte{1}) {
+		t.Fatal("BodyEqualAt accepted out-of-bounds range")
+	}
+
+	// SealMessage parity: borrowed and copied produce identical ciphertext frames.
+	keyBytes := bytes.Repeat([]byte{0x33}, 32)
+	key, err := TrafficKeyFromBytes(keyBytes, DirectionSenderToReceiver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var share, sess [16]byte
+	share[0], sess[0] = 3, 4
+	binding := EnvelopeBinding{
+		ShareInstance: share, ProtocolSessionID: sess, LaneID: 2, LaneEpoch: 1, Direction: DirectionSenderToReceiver,
+	}
+	sealerA, err := NewEnvelopeSealer(key, binding, repeatingNonceReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealerB, err := NewEnvelopeSealer(key, binding, repeatingNonceReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedCopied, err := sealerA.SealMessage(copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedBorrowed, err := sealerB.SealMessage(borrowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sealedCopied.Sequence != sealedBorrowed.Sequence || !bytes.Equal(sealedCopied.Frame, sealedBorrowed.Frame) {
+		t.Fatal("SealMessage output differs between copied and borrowed fragment messages")
+	}
+
+	// Invalid bounds match Message validation errors.
+	for _, bounds := range [][2]int{{-1, 0}, {1, 0}, {0, 0}, {0, source.Len() + 1}} {
+		if _, err := source.BorrowedMessage(combined[:44], bounds[0], bounds[1]); !errors.Is(err, ErrInvalidMessage) {
+			t.Fatalf("invalid bounds %v: %v", bounds, err)
+		}
+	}
+}
+
+func TestOpenOwnedAndOpenMessageOwnedParityAndFailure(t *testing.T) {
+	keyBytes := bytes.Repeat([]byte{0x55}, 32)
+	key, err := TrafficKeyFromBytes(keyBytes, DirectionSenderToReceiver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var share, sess [16]byte
+	share[0], sess[0] = 5, 6
+	binding := EnvelopeBinding{
+		ShareInstance: share, ProtocolSessionID: sess, LaneID: 1, LaneEpoch: 1, Direction: DirectionSenderToReceiver,
+	}
+	sealer, err := NewEnvelopeSealer(key, binding, repeatingNonceReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openerRef, err := NewEnvelopeOpener(key, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openerOwned, err := NewEnvelopeOpener(key, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty plaintext round-trip with OpenOwned.
+	emptySealed, err := sealer.Seal(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyRef, err := openerRef.Open(emptySealed.Frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyOwned, err := openerOwned.OpenOwned(bytes.Clone(emptySealed.Frame))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyOwned.Sequence != emptyRef.Sequence || len(emptyOwned.Plaintext) != 0 || cap(emptyOwned.Plaintext) != 0 {
+		t.Fatalf("empty OpenOwned: seq=%d len=%d cap=%d", emptyOwned.Sequence, len(emptyOwned.Plaintext), cap(emptyOwned.Plaintext))
+	}
+
+	// Control message + block fragment parity and capacity clipping.
+	opID := OperationID(42)
+	ctrlBody, err := EncodeBody(map[uint64]any{0: uint64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlMsg, err := NewMessage(MessageCancel, &opID, ctrlBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragHeader := make([]byte, 44)
+	fragHeader[0] = 1
+	fragHeader[1] = byte(MessageBlockFragment)
+	opID.PutBigEndian(fragHeader[4:12])
+	fragMsg, err := BorrowFragmentSource([]byte("owned-open-fragment-payload")).BorrowedMessage(fragHeader, 0, 27)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, msg := range []Message{ctrlMsg, fragMsg} {
+		sealed, err := sealer.SealMessage(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Tampered frame must fail authentication without advancing sequence.
+		badFrame := bytes.Clone(sealed.Frame)
+		badFrame[len(badFrame)-1] ^= 0x01
+		if _, err := openerOwned.OpenMessageOwned(badFrame); !errors.Is(err, ErrEnvelopeRejected) || !errors.Is(err, ErrEnvelopeAuthentication) {
+			t.Fatalf("tampered OpenMessageOwned err=%v", err)
+		}
+
+		refOpened, err := openerRef.OpenMessage(sealed.Frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownedOpened, err := openerOwned.OpenMessageOwned(bytes.Clone(sealed.Frame))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ownedOpened.Sequence != refOpened.Sequence ||
+			ownedOpened.Message.Kind() != refOpened.Message.Kind() ||
+			!bytes.Equal(ownedOpened.Message.Body(), refOpened.Message.Body()) {
+			t.Fatalf("OpenMessageOwned mismatch for kind=%d", msg.Kind())
+		}
+		if msg.Kind() == MessageBlockFragment {
+			plaintext := ownedOpened.Message.plaintext.contiguous(nil)
+			if cap(plaintext) != len(plaintext) {
+				t.Fatalf("fragment plaintext cap=%d != len=%d", cap(plaintext), len(plaintext))
+			}
+		}
+	}
+
+	// Malformed plaintext wraps ErrInboundRejected.
+	malformed, err := sealer.Seal([]byte{0xff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openerOwned.OpenMessageOwned(bytes.Clone(malformed.Frame)); !errors.Is(err, ErrInboundRejected) {
+		t.Fatalf("malformed OpenMessageOwned err=%v want ErrInboundRejected", err)
 	}
 }
 
@@ -490,6 +740,34 @@ func BenchmarkFragmentSealOpen(b *testing.B) {
 	header[1] = byte(MessageBlockFragment)
 	OperationID(9).PutBigEndian(header[4:12])
 	payload := bytes.Repeat([]byte{0xab}, MaxEnvelopePlaintextBytes-len(header))
+
+	b.Run("BorrowedSealOpenOwned", func(b *testing.B) {
+		sealer, err := NewEnvelopeSealer(key, binding, repeatingNonceReader{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		opener, err := NewEnvelopeOpener(key, binding)
+		if err != nil {
+			b.Fatal(err)
+		}
+		source := BorrowFragmentSource(payload)
+		b.ReportAllocs()
+		b.SetBytes(int64(len(payload)))
+		b.ResetTimer()
+		for range b.N {
+			msg, err := source.BorrowedMessage(header, 0, len(payload))
+			if err != nil {
+				b.Fatal(err)
+			}
+			sealed, err := sealer.SealMessage(msg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := opener.OpenMessageOwned(sealed.Frame); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 
 	b.Run("DirectSealOpenMessage", func(b *testing.B) {
 		sealer, err := NewEnvelopeSealer(key, binding, repeatingNonceReader{})

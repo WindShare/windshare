@@ -79,10 +79,7 @@ func (store FileStore) Update(ctx context.Context, change func(*Config) error) (
 		if err != nil {
 			return err
 		}
-		if err := tx.Put(statefile.Settings, data); err != nil {
-			return err
-		}
-		if _, err := ReconcileEligibility(tx, current, nil); err != nil {
+		if err := stageConfiguration(tx, current, data); err != nil {
 			return err
 		}
 		committed = current
@@ -97,13 +94,20 @@ func (store FileStore) saveEncoded(config Config, data []byte) error {
 		return err
 	}
 	err = statefile.Transact(context.Background(), path, func(tx *statefile.Transaction) error {
-		if err := tx.Put(statefile.Settings, data); err != nil {
-			return err
-		}
-		_, err := ReconcileEligibility(tx, config, nil)
-		return err
+		return stageConfiguration(tx, config, data)
 	})
 	return wrapTransactionError(path, origin, OpSave, err, false)
+}
+
+func stageConfiguration(tx *statefile.Transaction, config Config, data []byte) error {
+	if err := pruneConsoleApprovals(tx, config); err != nil {
+		return err
+	}
+	if err := tx.Put(statefile.Settings, data); err != nil {
+		return err
+	}
+	_, err := ReconcileEligibility(tx, config, nil)
+	return err
 }
 
 // ReadSettings lets external transaction owners observe settings under the
