@@ -7,13 +7,16 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/pionpeer"
-
 	"github.com/windshare/windshare/connectivity/reachability"
-	"github.com/windshare/windshare/connectivity/reachability/gateway"
 	diag "github.com/windshare/windshare/core/diagnostics"
 )
 
 const connectivityEventName = "native_connectivity"
+
+type soapDiagnostic interface {
+	error
+	SOAPDetails() (action string, code uint16, status int)
+}
 
 func (value Observation) DiagnosticRecord() diag.Record {
 	subject := value.Subject
@@ -46,10 +49,11 @@ func (value Observation) DiagnosticRecord() diag.Record {
 		}
 		detail := diag.Fields{"local_endpoint": diagnosticEndpoint(r.Endpoint.Local), "remote_scope": diagnosticEndpoint(r.Scope.Remote),
 			"protocol": diag.Text(diagnosticProtocol(r.Endpoint.Protocol)), "reason": diag.Text(reason), "server_epoch": diag.Number(float64(r.ServerEpoch)), "server_restarted": diag.Bool(r.ServerRestarted)}
-		if fault, ok := errors.AsType[*gateway.SOAPFault](r.Error); ok {
-			detail["soap_action"] = diag.Text(fault.Action)
-			detail["soap_code"] = diag.Uint(uint64(fault.Code))
-			detail["http_status"] = diag.Int(int64(fault.StatusCode))
+		if fault, ok := errors.AsType[soapDiagnostic](r.Error); ok {
+			action, code, status := fault.SOAPDetails()
+			detail["soap_action"] = diag.Text(action)
+			detail["soap_code"] = diag.Uint(uint64(code))
+			detail["http_status"] = diag.Int(int64(status))
 		}
 		fields["reachability"] = diag.Object(detail)
 	}

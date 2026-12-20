@@ -60,7 +60,7 @@ func (d *Discovery) Close() {
 	}
 	clear(d.entries)
 }
-func (d *Discovery) Gateways(snapshot networkstate.Snapshot) []r.Gateway {
+func (d *Discovery) Gateways(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway {
 	d.mu.Lock()
 	if snapshot.GenerationID() > d.generation {
 		d.generation = snapshot.GenerationID()
@@ -72,7 +72,7 @@ func (d *Discovery) Gateways(snapshot networkstate.Snapshot) []r.Gateway {
 		}
 	}
 	d.mu.Unlock()
-	gateways := Defaults(snapshot)
+	gateways := Defaults(snapshot, observe)
 	for i, client := range gateways {
 		pcp, ok := client.(*PCP)
 		if !ok {

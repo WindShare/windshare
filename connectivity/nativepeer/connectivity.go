@@ -261,7 +261,8 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	n.snapshotState = snapshot
 	if n.automaticReachability {
 		previousAuthority := n.config.Reachability
-		n.config.Reachability = reachability.New(reachability.Config{Now: n.config.Now, Gateways: n.config.Discovery.Gateways(snapshot), Observe: n.observeReachability})
+		gateways := n.config.Discovery.Gateways(snapshot, n.observeReachability)
+		n.config.Reachability = reachability.New(reachability.Config{Now: n.config.Now, Gateways: gateways, Observe: n.observeReachability})
 		if previousAuthority != nil {
 			previousAuthority.Retire(previous)
 			n.scheduleCleanupLocked(previousAuthority, true)

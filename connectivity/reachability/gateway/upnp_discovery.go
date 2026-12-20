@@ -4,16 +4,14 @@ import (
 	"cmp"
 	"context"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
-const (
-	upnpServiceTTL = time.Minute
-	upnpRetryDelay = 3 * time.Second
-)
+const upnpServiceTTL = time.Minute
 
 type upnpRoute struct {
 	generation     uint64
@@ -23,80 +21,103 @@ type upnpRoute struct {
 
 type upnpDiscover func(context.Context, upnpRoute, func([]Service) bool) error
 
-// Only descriptions are shared. Each endpoint still owns its own SOAP writes,
-// renewal token, cancellation and lease lifetime.
+// A description is only a candidate. Sharing an unverified service or a failed
+// search would spend a later endpoint's only opportunity to try this gateway.
 type upnpCache struct {
 	mu      sync.Mutex
 	entries map[upnpRoute]*upnpEntry
 }
 
 type upnpEntry struct {
-	mapping, firewall serviceResult
+	mapping, firewall confirmedService
 	active            *upnpSearch
+	users             int
 }
 
-type serviceResult struct {
+type confirmedService struct {
+	service Service
+	until   time.Time
+}
+
+func (s *confirmedService) valid(now time.Time) bool {
+	return now.Before(s.until)
+}
+
+// The scan is shared, but each endpoint can consume the stream at its own pace
+// while trying SOAP operations without holding the cache lock.
+type upnpSearch struct {
+	cancel   context.CancelFunc
+	changed  chan struct{}
 	services []Service
 	err      error
-	until    time.Time
+	waiters  int
 }
 
-type upnpSearch struct {
-	waiters int
-	cancel  context.CancelFunc
-	changed chan struct{}
+type upnpCandidates struct {
+	cache     *upnpCache
+	route     upnpRoute
+	entry     *upnpEntry
+	local     netip.Addr
+	preferred *confirmedService
+	cached    confirmedService
+	search    *upnpSearch
+	index     int
 }
 
-func (c *upnpCache) entry(route upnpRoute, now time.Time) *upnpEntry {
-	if entry := c.entries[route]; entry != nil {
-		return entry
-	}
-	if c.entries == nil {
-		c.entries = make(map[upnpRoute]*upnpEntry)
-	}
-	for key, entry := range c.entries {
-		if entry.active == nil && !now.Before(entry.mapping.until) && !now.Before(entry.firewall.until) {
-			delete(c.entries, key)
+func (c *upnpCache) open(route upnpRoute, local netip.Addr) (*upnpCandidates, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.entries[route]
+	if entry == nil {
+		now := time.Now()
+		for key, stale := range c.entries {
+			if stale.users == 0 && !stale.mapping.valid(now) && !stale.firewall.valid(now) {
+				delete(c.entries, key)
+			}
 		}
+		if len(c.entries) >= MaxDiscoveryEntries {
+			return nil, r.ErrCapacity
+		}
+		if c.entries == nil {
+			c.entries = make(map[upnpRoute]*upnpEntry)
+		}
+		entry = &upnpEntry{}
+		c.entries[route] = entry
 	}
-	if len(c.entries) >= MaxDiscoveryEntries {
-		return nil
+	entry.users++
+	preferred := &entry.mapping
+	if local.Is6() {
+		preferred = &entry.firewall
 	}
-	entry := &upnpEntry{}
-	c.entries[route] = entry
-	return entry
+	return &upnpCandidates{cache: c, route: route, entry: entry, local: local, preferred: preferred}, nil
 }
 
-func (c *upnpCache) lookup(ctx context.Context, route upnpRoute, local netip.Addr, discover upnpDiscover) ([]Service, error) {
+func (it *upnpCandidates) next(ctx context.Context, discover upnpDiscover) (Service, error) {
+	c := it.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return Service{}, err
 	}
-	now := time.Now()
-	entry := c.entry(route, now)
-	if entry == nil {
-		return nil, r.ErrCapacity
-	}
-	result := &entry.mapping
-	if local.Is6() {
-		result = &entry.firewall
-	}
-	if now.Before(result.until) {
-		return result.services, result.err
-	}
-	if entry.active == nil {
-		if discover == nil {
-			discover = discoverUPnP
+	if it.search == nil {
+		if it.cached.until.IsZero() && it.preferred.valid(time.Now()) {
+			it.cached = *it.preferred
+			return it.cached.service, nil
 		}
-		// The first waiter's deadline must not shorten another endpoint's probe.
-		work, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.DefaultOperationTimeout)
-		entry.active = &upnpSearch{cancel: cancel, changed: make(chan struct{})}
-		go c.run(work, route, entry, entry.active, discover)
+		it.search = it.join(ctx, discover)
 	}
-	search := entry.active
-	search.waiters++
-	for ctx.Err() == nil && search == entry.active && !now.Before(result.until) {
+	search := it.search
+	for ctx.Err() == nil {
+		for it.index < len(search.services) {
+			svc := search.services[it.index]
+			it.index++
+			if svc.supports(it.local) && svc != it.cached.service {
+				return svc, nil
+			}
+		}
+		if search.err != nil {
+			return Service{}, search.err
+		}
 		changed := search.changed
 		c.mu.Unlock()
 		select {
@@ -105,15 +126,57 @@ func (c *upnpCache) lookup(ctx context.Context, route upnpRoute, local netip.Add
 		}
 		c.mu.Lock()
 	}
-	search.waiters--
-	if search.waiters == 0 && entry.active == search {
-		entry.active = nil
-		search.cancel()
+	return Service{}, ctx.Err()
+}
+
+// Caller holds the cache lock. A short-lived first caller must not constrain
+// the discovery budget of a sibling that still needs more candidates.
+func (it *upnpCandidates) join(ctx context.Context, discover upnpDiscover) *upnpSearch {
+	entry := it.entry
+	if entry.active == nil {
+		if discover == nil {
+			discover = discoverUPnP
+		}
+		work, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.DefaultOperationTimeout)
+		entry.active = &upnpSearch{cancel: cancel, changed: make(chan struct{})}
+		go it.cache.run(work, it.route, entry, entry.active, discover)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	entry.active.waiters++
+	return entry.active
+}
+
+// Do not invalidate a newer service selected by a concurrent endpoint.
+func (it *upnpCandidates) invalidateCached() {
+	if it.search != nil {
+		return
 	}
-	return result.services, result.err
+	it.cache.mu.Lock()
+	defer it.cache.mu.Unlock()
+	if *it.preferred == it.cached {
+		*it.preferred = confirmedService{}
+	}
+}
+
+func (it *upnpCandidates) confirm(service Service) {
+	if it.search == nil {
+		return
+	}
+	it.cache.mu.Lock()
+	defer it.cache.mu.Unlock()
+	*it.preferred = confirmedService{service: service, until: time.Now().Add(upnpServiceTTL)}
+}
+
+func (it *upnpCandidates) close() {
+	it.cache.mu.Lock()
+	defer it.cache.mu.Unlock()
+	it.entry.users--
+	if s := it.search; s != nil {
+		s.waiters--
+		if s.waiters == 0 && it.entry.active == s {
+			it.entry.active = nil
+			s.cancel()
+		}
+	}
 }
 
 func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, search *upnpSearch, discover upnpDiscover) {
@@ -124,46 +187,24 @@ func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, 
 		if entry.active != search || ctx.Err() != nil {
 			return true
 		}
-		done := entry.publish(services)
-		close(search.changed)
-		search.changed = make(chan struct{})
-		return done
+		before := len(search.services)
+		for _, svc := range services {
+			if !slices.Contains(search.services, svc) {
+				search.services = append(search.services, svc)
+			}
+		}
+		if len(search.services) > before {
+			close(search.changed)
+			search.changed = make(chan struct{})
+		}
+		return false
 	})
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if entry.active != search {
-		// All waiters left. A new search may already own this entry.
 		return
 	}
-	now := time.Now()
-	for _, result := range []*serviceResult{&entry.mapping, &entry.firewall} {
-		if !now.Before(result.until) {
-			*result = serviceResult{err: cmp.Or(ctx.Err(), err, r.ErrUnavailable), until: now.Add(upnpRetryDelay)}
-		}
-	}
-	close(search.changed)
 	entry.active = nil
-}
-
-// A v1 description may arrive before the v2 firewall service. Let mappings
-// start immediately while pinhole callers keep listening.
-func (e *upnpEntry) publish(services []Service) bool {
-	var mapping, firewall []Service
-	for _, service := range services {
-		switch service.Type {
-		case WANIPv1, WANIPv2, WANPPP:
-			mapping = append(mapping, service)
-		case WANIPv6Firewall:
-			firewall = append(firewall, service)
-		}
-	}
-	now := time.Now()
-	until := now.Add(upnpServiceTTL)
-	if len(mapping) > 0 {
-		e.mapping = serviceResult{services: mapping, until: until}
-	}
-	if len(firewall) > 0 {
-		e.firewall = serviceResult{services: firewall, until: until}
-	}
-	return now.Before(e.mapping.until) && now.Before(e.firewall.until) && e.mapping.err == nil && e.firewall.err == nil
+	search.err = cmp.Or(ctx.Err(), err, r.ErrUnavailable)
+	close(search.changed)
 }

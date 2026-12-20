@@ -83,7 +83,7 @@ func TestGatewayDefaultsAndAutomaticUPnP(t *testing.T) {
 		Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.168.1.2"), InterfaceIndex: 7}},
 		Routes:    []networkstate.Route{{InterfaceIndex: 7, Family: 4, Gateway: netip.MustParseAddr("192.168.1.1")}, {InterfaceIndex: 7, Family: 6, Gateway: netip.MustParseAddr("fe80::1%7")}, {InterfaceIndex: 8, Family: 4}},
 	}, time.Now())
-	defaults := Defaults(snapshot)
+	defaults := Defaults(snapshot, nil)
 	if len(defaults) != 4 || EgressID(7) != "7" {
 		t.Fatal(defaults)
 	}
@@ -98,12 +98,12 @@ func TestGatewayDefaultsAndAutomaticUPnP(t *testing.T) {
 		HTTP: func(req *http.Request) (*http.Response, error) {
 			action := req.Header.Get("SOAPAction")
 			if strings.Contains(action, "GetFirewallStatus") {
-				return soapResponse("<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>1</InboundPinholeAllowed>"), nil
+				return soapReply(req, "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>1</InboundPinholeAllowed>"), nil
 			}
 			if strings.Contains(action, "AddPinhole") {
-				return soapResponse("<UniqueID>1</UniqueID>"), nil
+				return soapReply(req, "<UniqueID>1</UniqueID>"), nil
 			}
-			return soapResponse(""), nil
+			return soapReply(req, ""), nil
 		},
 	}
 	req := request()

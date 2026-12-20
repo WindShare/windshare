@@ -48,7 +48,7 @@ func TestSOAPHTTPDoesNotFollowRedirectOrUseProxy(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/xml")
-		_, _ = w.Write([]byte("<Envelope><NewExternalIPAddress>8.8.8.8</NewExternalIPAddress></Envelope>"))
+		_, _ = w.Write([]byte("<Envelope><Body><GetExternalIPAddressResponse><NewExternalIPAddress>8.8.8.8</NewExternalIPAddress></GetExternalIPAddressResponse></Body></Envelope>"))
 	}))
 	defer server.Close()
 	req := request()

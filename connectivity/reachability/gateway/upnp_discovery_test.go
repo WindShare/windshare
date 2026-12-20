@@ -36,7 +36,7 @@ func TestAutoUPnPConcurrentEndpointsShareOnlyDiscovery(t *testing.T) {
 			HTTP: func(req *http.Request) (*http.Response, error) {
 				switch action := req.Header.Get("SOAPAction"); {
 				case strings.Contains(action, "GetExternalIPAddress"):
-					return soapResponse("<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
+					return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
 				case strings.Contains(action, "AddPortMapping"):
 					writes.Add(1)
 				case strings.Contains(action, "GetSpecificPortMappingEntry"):
@@ -44,7 +44,7 @@ func TestAutoUPnPConcurrentEndpointsShareOnlyDiscovery(t *testing.T) {
 				case strings.Contains(action, "DeletePortMapping"):
 					deletes.Add(1)
 				}
-				return soapResponse(""), nil
+				return soapReply(req, ""), nil
 			},
 		}
 		leader, cancel := context.WithCancel(t.Context())
@@ -80,6 +80,19 @@ func TestAutoUPnPConcurrentEndpointsShareOnlyDiscovery(t *testing.T) {
 	})
 }
 
+func confirmFirstService(ctx context.Context, cache *upnpCache, route upnpRoute, local netip.Addr, discover upnpDiscover) (Service, error) {
+	candidates, err := cache.open(route, local)
+	if err != nil {
+		return Service{}, err
+	}
+	defer candidates.close()
+	first, err := candidates.next(ctx, discover)
+	if err == nil {
+		candidates.confirm(first)
+	}
+	return first, err
+}
+
 func TestUPnPCachePartialDescriptions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		route := testUPnPRoute()
@@ -104,12 +117,12 @@ func TestUPnPCachePartialDescriptions(t *testing.T) {
 		done := make(chan string, 2)
 		for _, addr := range []netip.Addr{route.local, v6} {
 			go func() {
-				services, err := cache.lookup(t.Context(), route, addr, discover)
-				if err != nil || len(services) != 1 {
+				firstService, err := confirmFirstService(t.Context(), &cache, route, addr, discover)
+				if err != nil || firstService.Type == "" {
 					done <- "missing"
 					return
 				}
-				done <- services[0].Type
+				done <- firstService.Type
 			}()
 		}
 		synctest.Wait()
@@ -142,14 +155,12 @@ func TestUPnPCacheExpiryAndIsolation(t *testing.T) {
 		}
 		check := func(key upnpRoute, want int32, wantErr error) {
 			t.Helper()
-			services, err := cache.lookup(t.Context(), key, key.local, discover)
-			if !errors.Is(err, wantErr) || err == nil && len(services) != 1 || calls.Load() != want {
-				t.Fatal(key, services, err, calls.Load(), want)
+			firstService, err := confirmFirstService(t.Context(), &cache, key, key.local, discover)
+			if !errors.Is(err, wantErr) || err == nil && firstService.Type == "" || calls.Load() != want {
+				t.Fatal(key, firstService, err, calls.Load(), want)
 			}
 		}
 		check(route, 1, missing)
-		check(route, 1, missing)
-		time.Sleep(upnpRetryDelay)
 		check(route, 2, nil)
 		check(route, 2, nil)
 		time.Sleep(upnpServiceTTL)
@@ -174,7 +185,7 @@ func TestUPnPCacheRetiresLastWaiterAndRejectsLateReply(t *testing.T) {
 		old := make(chan error, 1)
 		retired, release := make(chan struct{}), make(chan struct{})
 		go func() {
-			_, err := cache.lookup(ctx, route, route.local, func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+			_, err := confirmFirstService(ctx, &cache, route, route.local, func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
 				<-ctx.Done()
 				close(retired)
 				<-release
@@ -194,8 +205,8 @@ func TestUPnPCacheRetiresLastWaiterAndRejectsLateReply(t *testing.T) {
 			return nil
 		}
 		for i := range 2 {
-			s, err := cache.lookup(t.Context(), route, route.local, discover)
-			if err != nil || len(s) != 1 || s[0].Type != WANIPv2 {
+			s, err := confirmFirstService(t.Context(), &cache, route, route.local, discover)
+			if err != nil || s.Type != WANIPv2 {
 				t.Fatal(s, err)
 			}
 			if i == 0 {

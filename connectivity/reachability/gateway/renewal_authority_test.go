@@ -14,7 +14,7 @@ import (
 )
 
 func installedMapping(seconds string) *http.Response {
-	return soapResponse("<NewLeaseDuration>" + seconds + "</NewLeaseDuration><NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled>")
+	return soapSuccess("GetSpecificPortMappingEntry", "<NewLeaseDuration>"+seconds+"</NewLeaseDuration><NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled>")
 }
 
 func TestUPnPRenewalPublicationAuthority(t *testing.T) {
@@ -26,7 +26,7 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 				action := req.Header.Get("SOAPAction")
 				switch {
 				case strings.Contains(action, "GetExternalIPAddress"):
-					return soapResponse("<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
+					return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
 				case strings.Contains(action, "AddPortMapping"):
 					if renewing && mode == "renewal-timeout" {
 						return nil, context.DeadlineExceeded
@@ -37,7 +37,7 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 						case "permanent":
 							return installedMapping("0"), nil
 						case "missing":
-							return soapResponse("<errorCode>714</errorCode>"), nil
+							return soapFailure("714"), nil
 						case "verification-timeout":
 							return nil, context.DeadlineExceeded
 						}
@@ -46,7 +46,7 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 				case strings.Contains(action, "DeletePortMapping"):
 					deleted++
 				}
-				return soapResponse(""), nil
+				return soapReply(req, ""), nil
 			}}
 			a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}})
 			defer a.Close(context.Background())
@@ -174,7 +174,7 @@ func TestInvalidUPnPCreateCleansUpAfterCancellation(t *testing.T) {
 	client := &UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 		switch action := req.Header.Get("SOAPAction"); {
 		case strings.Contains(action, "GetExternalIPAddress"):
-			return soapResponse("<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
+			return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
 		case strings.Contains(action, "GetSpecificPortMappingEntry"):
 			cancel()
 			return nil, ctx.Err()
@@ -185,7 +185,7 @@ func TestInvalidUPnPCreateCleansUpAfterCancellation(t *testing.T) {
 				t.Error("cleanup not independently bounded")
 			}
 		}
-		return soapResponse(""), nil
+		return soapReply(req, ""), nil
 	}}
 	_, err := client.Create(ctx, request())
 	if !errors.Is(err, r.ErrLeaseLost) || !deleted {

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -21,7 +22,7 @@ func EgressID(index int) string { return strconv.Itoa(index) }
 
 // Defaults uses only OS-reported default routers. DHCP/configured PCP groups
 // can replace this fallback using DiscoverPCP; nothing scans guessed subnets.
-func Defaults(snapshot networkstate.Snapshot) []r.Gateway {
+func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway {
 	var gateways []r.Gateway
 	for _, route := range snapshot.Routes() {
 		if !route.Gateway.IsValid() || route.Gateway.IsUnspecified() {
@@ -38,7 +39,7 @@ func Defaults(snapshot networkstate.Snapshot) []r.Gateway {
 					break
 				}
 			}
-			gateways = append(gateways, &NATPMP{Server: server, Egress: egress}, &AutoUPnP{Gateway: route.Gateway, Egress: egress, ControlLocal: controlLocal})
+			gateways = append(gateways, &NATPMP{Server: server, Egress: egress}, &AutoUPnP{Gateway: route.Gateway, Egress: egress, ControlLocal: controlLocal, Observe: observe})
 		}
 	}
 	return gateways
@@ -49,6 +50,7 @@ type AutoUPnP struct {
 	Egress       string
 	ControlLocal netip.Addr
 	HTTP         HTTPDo
+	Observe      func(r.Event)
 	discover     upnpDiscover
 	cache        upnpCache
 }
@@ -73,36 +75,46 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 		control = local
 	}
 	route := upnpRoute{generation: request.Endpoint.Generation, local: control, gateway: a.Gateway, egress: a.Egress}
-	services, err := a.cache.lookup(ctx, route, local, a.discover)
+	candidates, err := a.cache.open(route, local)
 	if err != nil {
 		return r.Lease{}, err
 	}
-	last := r.ErrUnavailable
-	for _, service := range services {
-		service.ControlLocal = control
-		client := &UPnP{Service: service, HTTP: a.HTTP}
+	defer candidates.close()
+	var last error
+	for {
+		service, err := candidates.next(ctx, a.discover)
+		if err != nil {
+			return r.Lease{}, cmp.Or(ctx.Err(), last, err)
+		}
+		client := &UPnP{Service: service, HTTP: a.HTTP, Observe: a.Observe}
+		client.Service.ControlLocal = control
 		external, err := client.probe(ctx, request)
 		if err != nil {
-			if isSOAPFault(err, soapNotAuthorized) || ctx.Err() != nil {
+			if errors.Is(err, errUnauthorized) || ctx.Err() != nil {
 				return r.Lease{}, err
 			}
+			candidates.invalidateCached()
+			client.trace(request, "upnp-probe-rejected", err)
 			last = err
 			continue
 		}
 		lease, err := client.install(ctx, request, external)
 		if err != nil {
-			// A missing action is local to this service. After an ambiguous
-			// write, another WAN connection could create a duplicate rule.
-			if isSOAPFault(err, soapInvalidAction) && !errors.Is(err, r.ErrLeaseLost) {
-				last = err
-				continue
+			if !rejectedInstallation(err) {
+				return r.Lease{}, err
 			}
-			return r.Lease{}, err
+			// A busy external port says nothing about another endpoint's service.
+			if !isSOAPFault(err, soapConflict) {
+				candidates.invalidateCached()
+			}
+			client.trace(request, "upnp-service-rejected", err)
+			last = err
+			continue
 		}
-		lease.Token = autoToken{service: service, token: lease.Token}
+		candidates.confirm(service)
+		lease.Token = autoToken{service: client.Service, token: lease.Token}
 		return lease, nil
 	}
-	return r.Lease{}, last
 }
 
 func (a *AutoUPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {

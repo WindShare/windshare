@@ -13,8 +13,15 @@ import (
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
-func soapResponse(body string) *http.Response {
+func soapEnvelope(body string) *http.Response {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("<Envelope><Body>" + body + "</Body></Envelope>"))}
+}
+func soapSuccess(action, body string) *http.Response {
+	return soapEnvelope("<" + action + "Response>" + body + "</" + action + "Response>")
+}
+func soapReply(req *http.Request, body string) *http.Response {
+	_, action, _ := strings.Cut(req.Header.Get("SOAPAction"), "#")
+	return soapSuccess(strings.TrimSuffix(action, "\""), body)
 }
 func service(kind string) Service {
 	return Service{URL: "http://192.168.1.1/control", Type: kind, Gateway: netip.MustParseAddr("192.168.1.1"), Egress: "7"}
@@ -35,13 +42,13 @@ func TestUPnPMappingLifecycle(t *testing.T) {
 			}
 			switch {
 			case strings.Contains(action, "GetExternalIPAddress"):
-				return soapResponse("<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
+				return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
 			case strings.Contains(action, "AddAnyPortMapping"):
-				return soapResponse("<NewReservedPort>55000</NewReservedPort>"), nil
+				return soapReply(req, "<NewReservedPort>55000</NewReservedPort>"), nil
 			case strings.Contains(action, "GetSpecificPortMappingEntry"):
-				return soapResponse("<NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled><NewLeaseDuration>60</NewLeaseDuration>"), nil
+				return soapReply(req, "<NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled><NewLeaseDuration>60</NewLeaseDuration>"), nil
 			default:
-				return soapResponse(""), nil
+				return soapReply(req, ""), nil
 			}
 		}}
 		lease, err := client.Create(context.Background(), req)
@@ -79,16 +86,16 @@ func TestUPnPPinholeWildcardRestrictedLifecycle(t *testing.T) {
 			action := httpReq.Header.Get("SOAPAction")
 			actions = append(actions, action)
 			if strings.Contains(action, "GetFirewallStatus") {
-				return soapResponse("<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>1</InboundPinholeAllowed>"), nil
+				return soapReply(httpReq, "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>1</InboundPinholeAllowed>"), nil
 			}
 			if strings.Contains(action, "AddPinhole") {
 				body, _ := io.ReadAll(httpReq.Body)
 				if remote != "" && !strings.Contains(string(body), "<RemotePort>5000</RemotePort>") {
 					t.Fatal("scope lost")
 				}
-				return soapResponse("<UniqueID>77</UniqueID>"), nil
+				return soapReply(httpReq, "<UniqueID>77</UniqueID>"), nil
 			}
-			return soapResponse(""), nil
+			return soapReply(httpReq, ""), nil
 		}}
 		lease, err := client.Create(context.Background(), req)
 		if err != nil {
@@ -116,21 +123,21 @@ func TestUPnPPermanentAndMalformedRejected(t *testing.T) {
 		action := req.Header.Get("SOAPAction")
 		switch {
 		case strings.Contains(action, "GetExternalIPAddress"):
-			return soapResponse("<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
+			return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
 		case strings.Contains(action, "AddAnyPortMapping"):
-			return soapResponse("<NewReservedPort>55000</NewReservedPort>"), nil
+			return soapReply(req, "<NewReservedPort>55000</NewReservedPort>"), nil
 		case strings.Contains(action, "DeletePortMapping"):
 			deleted = true
-			return soapResponse(""), nil
+			return soapReply(req, ""), nil
 		default:
-			return soapResponse("<NewLeaseDuration>0</NewLeaseDuration>"), nil
+			return soapReply(req, "<NewLeaseDuration>0</NewLeaseDuration>"), nil
 		}
 	}}
 	if _, err := client.Create(context.Background(), req); err == nil || !deleted {
 		t.Fatal("permanent mapping accepted/leaked")
 	}
 	for _, response := range []string{"<NewExternalIPAddress>10.0.0.1</NewExternalIPAddress>", "<errorCode>606</errorCode>", "<bad>"} {
-		client.HTTP = func(*http.Request) (*http.Response, error) { return soapResponse(response), nil }
+		client.HTTP = func(req *http.Request) (*http.Response, error) { return soapReply(req, response), nil }
 		if _, err := client.Create(context.Background(), req); err == nil {
 			t.Fatal(response)
 		}
@@ -144,8 +151,8 @@ func TestUPnPPermanentAndMalformedRejected(t *testing.T) {
 		t.Fatal("IPv4 pinhole")
 	}
 	req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
-	client.HTTP = func(*http.Request) (*http.Response, error) {
-		return soapResponse("<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>"), nil
+	client.HTTP = func(req *http.Request) (*http.Response, error) {
+		return soapReply(req, "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>"), nil
 	}
 	if _, err := client.Create(context.Background(), req); err == nil {
 		t.Fatal("pinhole disallowed")
@@ -156,8 +163,10 @@ func TestUPnPPermanentAndMalformedRejected(t *testing.T) {
 	}
 }
 func TestXMLBoundsAndControlURLs(t *testing.T) {
-	for _, body := range []string{strings.Repeat("x", maxXMLBytes+1), strings.Repeat("<a>", maxXMLDepth+1), "<a>", "<!DOCTYPE foo><a/>"} {
-		if _, err := xmlLeaves(strings.NewReader(body)); err == nil {
+	envelope := "<Envelope><Body><ActionResponse/></Body></Envelope>"
+	deep := "<Envelope><Header>" + strings.Repeat("<a>", maxXMLDepth) + strings.Repeat("</a>", maxXMLDepth) + "</Header><Body><ActionResponse/></Body></Envelope>"
+	for _, body := range []string{strings.Repeat(" ", maxXMLBytes+1) + envelope, deep, "<Envelope>", "<!DOCTYPE foo>" + envelope} {
+		if _, err := readSOAP(strings.NewReader(body)); err == nil {
 			t.Fatal("accepted malformed/oversized XML")
 		}
 	}

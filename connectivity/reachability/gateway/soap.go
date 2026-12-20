@@ -6,13 +6,10 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"strconv"
-	"strings"
 	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
@@ -26,7 +23,10 @@ const (
 	soapNoPinhole     = 704
 	soapNoMapping     = 714
 	soapConflict      = 718
+	soapPermanentOnly = 725
 )
+
+var errUnauthorized = fmt.Errorf("%w: gateway authorization denied", r.ErrUnavailable)
 
 // SOAP codes belong to the action. HTTP status alone cannot tell us whether
 // a write was rejected or its reply was lost.
@@ -45,7 +45,30 @@ func isSOAPFault(err error, code uint16) bool {
 	return ok && fault.Code == code
 }
 
+func (f *SOAPFault) SOAPDetails() (action string, code uint16, status int) {
+	return f.Action, f.Code, f.StatusCode
+}
+
+// Once a write succeeds, even an identical fault from verification or
+// cleanup cannot authorize a second rule on another WAN connection.
+func rejectedInstallation(err error) bool {
+	f, ok := errors.AsType[*SOAPFault](err)
+	if !ok || errors.Is(err, r.ErrLeaseLost) {
+		return false
+	}
+	switch f.Action {
+	case "AddPortMapping":
+		return f.Code == soapInvalidAction || f.Code == soapConflict || f.Code == soapPermanentOnly
+	case "AddAnyPortMapping", "AddPinhole":
+		return f.Code == soapInvalidAction
+	}
+	return false
+}
+
 func (f *SOAPFault) Unwrap() error {
+	if f.Code == soapNotAuthorized {
+		return errUnauthorized
+	}
 	if (f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping) ||
 		(f.Action == "UpdatePinhole" && f.Code == soapNoPinhole) {
 		return r.ErrLeaseLost
@@ -76,7 +99,7 @@ func (u *UPnP) call(ctx context.Context, request r.Request, action string, args 
 		return nil, r.ErrUnavailable
 	}
 	var body bytes.Buffer
-	body.WriteString("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:")
+	body.WriteString("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"" + soapNamespace + "\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:")
 	body.WriteString(action)
 	body.WriteString(" xmlns:u=\"")
 	body.WriteString(u.Service.Type)
@@ -115,65 +138,5 @@ func (u *UPnP) call(ctx context.Context, request r.Request, action string, args 
 		return nil, err
 	}
 	defer response.Body.Close()
-	result, err := xmlLeaves(response.Body)
-	if err != nil {
-		return nil, err
-	}
-	if raw := result["errorCode"]; raw != "" {
-		code, err := strconv.ParseUint(raw, 10, 16)
-		if err != nil || len(raw) != 3 {
-			return nil, r.ErrInvalidResponse
-		}
-		return nil, &SOAPFault{Action: action, StatusCode: response.StatusCode, Code: uint16(code)}
-	}
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: UPnP %s HTTP %d", r.ErrUnavailable, action, response.StatusCode)
-	}
-	return result, nil
-}
-func xmlLeaves(reader io.Reader) (map[string]string, error) {
-	body, err := io.ReadAll(io.LimitReader(reader, maxXMLBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > maxXMLBytes {
-		return nil, r.ErrInvalidResponse
-	}
-	decoder := xml.NewDecoder(bytes.NewReader(body))
-	result := make(map[string]string)
-	var stack []string
-	for {
-		token, err := decoder.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, r.ErrInvalidResponse
-		}
-		switch value := token.(type) {
-		case xml.StartElement:
-			stack = append(stack, value.Name.Local)
-			if len(stack) > maxXMLDepth {
-				return nil, r.ErrInvalidResponse
-			}
-		case xml.EndElement:
-			if len(stack) == 0 {
-				return nil, r.ErrInvalidResponse
-			}
-			stack = stack[:len(stack)-1]
-		case xml.CharData:
-			if len(stack) > 0 {
-				text := strings.TrimSpace(string(value))
-				if text != "" {
-					result[stack[len(stack)-1]] += text
-				}
-			}
-		case xml.Directive:
-			return nil, r.ErrInvalidResponse
-		}
-	}
-	if len(stack) != 0 {
-		return nil, r.ErrInvalidResponse
-	}
-	return result, nil
+	return decodeSOAPResponse(response, action, u.Service.Type)
 }

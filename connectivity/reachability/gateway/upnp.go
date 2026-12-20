@@ -29,8 +29,15 @@ type Service struct {
 type UPnP struct {
 	Service Service
 	HTTP    HTTPDo
+	Observe func(r.Event)
 }
 type upnpToken struct{ PinholeID string }
+
+func (u *UPnP) trace(req r.Request, kind string, cause error) {
+	if u.Observe != nil {
+		u.Observe(r.Event{Kind: kind, Endpoint: req.Endpoint, Scope: req.Scope, GatewayID: u.Service.Gateway.String(), Error: cause})
+	}
+}
 
 func (u *UPnP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	external, err := u.probe(ctx, request)
@@ -96,12 +103,12 @@ func (u *UPnP) reservePort(ctx context.Context, request r.Request) (uint16, erro
 		if !isSOAPFault(err, soapInvalidAction) {
 			return 0, err
 		}
-		request.Trace("upnp-add-port-fallback", u.Service.Gateway.String(), err)
+		u.trace(request, "upnp-add-port-fallback", err)
 	}
 	_, err := u.call(ctx, request, "AddPortMapping", args)
 	if isSOAPFault(err, soapConflict) {
 		// Only a new mapping can move. Renewal must preserve the ICE candidate.
-		request.Trace("upnp-port-conflict-retry", u.Service.Gateway.String(), err)
+		u.trace(request, "upnp-port-conflict-retry", err)
 		port = alternatePort(port)
 		_, err = u.call(ctx, request, "AddPortMapping", mappingArgs(request, port))
 	}
