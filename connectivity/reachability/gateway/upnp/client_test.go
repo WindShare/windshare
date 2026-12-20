@@ -170,8 +170,13 @@ func TestUPnPPermanentAndMalformedRejected(t *testing.T) {
 func TestXMLBoundsAndControlURLs(t *testing.T) {
 	envelope := "<Envelope><Body><ActionResponse/></Body></Envelope>"
 	deep := "<Envelope><Header>" + strings.Repeat("<a>", maxXMLDepth) + strings.Repeat("</a>", maxXMLDepth) + "</Header><Body><ActionResponse/></Body></Envelope>"
+	validResp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(envelope))}
+	if _, err := decodeSOAPResponse(validResp, "Action", WANIPv1); err != nil {
+		t.Fatalf("rejected valid SOAP envelope: %v", err)
+	}
 	for _, body := range []string{strings.Repeat(" ", maxXMLBytes+1) + envelope, deep, "<Envelope>", "<!DOCTYPE foo>" + envelope} {
-		if _, err := readSOAP(strings.NewReader(body)); err == nil {
+		resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
+		if _, err := decodeSOAPResponse(resp, "Action", WANIPv1); err == nil {
 			t.Fatal("accepted malformed/oversized XML")
 		}
 	}

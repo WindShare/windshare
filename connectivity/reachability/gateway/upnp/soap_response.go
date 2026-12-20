@@ -119,7 +119,6 @@ type soapMessage struct {
 	payload        xml.Name
 	fields         map[string]string
 	action         string
-	filterFields   bool
 }
 
 func readSOAPBody(reader io.Reader) ([]byte, error) {
@@ -133,28 +132,9 @@ func readSOAPBody(reader io.Reader) ([]byte, error) {
 	return data, nil
 }
 
-func readSOAP(reader io.Reader) (soapMessage, error) {
-	data, err := readSOAPBody(reader)
-	if err != nil {
-		return soapMessage{}, err
-	}
-	return parseSOAP(data)
-}
-
-func parseSOAP(data []byte) (soapMessage, error) {
-	return parseSOAPMessage(data, soapMessage{fields: make(map[string]string)})
-}
-
 func parseSOAPResponse(data []byte, action string) (soapMessage, error) {
-	return parseSOAPMessage(data, soapMessage{
-		fields:       make(map[string]string),
-		action:       action,
-		filterFields: true,
-	})
-}
-
-func parseSOAPMessage(data []byte, m soapMessage) (soapMessage, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(data))
+	m := soapMessage{fields: make(map[string]string), action: action}
 	var path []xml.Name
 	for {
 		token, err := decoder.Token()
@@ -216,9 +196,6 @@ func (m *soapMessage) accept(path []xml.Name) bool {
 	if m.payload.Local == "Fault" {
 		return path[len(path)-2].Local != "errorCode"
 	}
-	if !m.filterFields {
-		return len(path) == 4 && m.addField(name.Local)
-	}
 	if len(path) == 4 {
 		if !isKnownResponseField(m.action, name.Local) {
 			return true
@@ -251,7 +228,7 @@ func (m *soapMessage) text(path []xml.Name, value string) {
 		}
 		return
 	}
-	if len(path) != 4 || (m.filterFields && !isKnownResponseField(m.action, name)) {
+	if len(path) != 4 || !isKnownResponseField(m.action, name) {
 		return
 	}
 	m.fields[name] += strings.TrimSpace(value)

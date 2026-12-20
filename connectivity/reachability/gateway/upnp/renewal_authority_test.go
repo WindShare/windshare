@@ -39,11 +39,11 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 					return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
 				case strings.Contains(action, "AddPortMapping"):
 					if !renewing {
-						message, err := readSOAP(req.Body)
+						_, fields, err := readSOAPRequestBody(req.Body)
 						if err != nil {
 							return nil, err
 						}
-						originalDescription = message.fields["NewPortMappingDescription"]
+						originalDescription = fields["NewPortMappingDescription"]
 					}
 					if renewing && (mode == "foreign-rule" || mode == "old-reply") {
 						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
@@ -138,18 +138,18 @@ func TestUPnPPinholeRenewalLoss(t *testing.T) {
 			var created int
 			var renewed, deleted []string
 			client := &Client{Service: service(WANIPv6Firewall), HTTP: func(req *http.Request) (*http.Response, error) {
-				message, err := readSOAP(req.Body)
+				action, fields, err := readSOAPRequestBody(req.Body)
 				if err != nil {
 					return nil, err
 				}
-				switch message.payload.Local {
+				switch action {
 				case "GetFirewallStatus":
 					return soapReply(req, "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>1</InboundPinholeAllowed>"), nil
 				case "AddPinhole":
 					created++
 					return soapReply(req, "<UniqueID>"+strconv.Itoa(created)+"</UniqueID>"), nil
 				case "UpdatePinhole":
-					renewed = append(renewed, message.fields["UniqueID"])
+					renewed = append(renewed, fields["UniqueID"])
 					if len(renewed) == 1 {
 						return nil, context.DeadlineExceeded
 					}
@@ -157,9 +157,9 @@ func TestUPnPPinholeRenewalLoss(t *testing.T) {
 					response.StatusCode = tc.status
 					return response, nil
 				case "DeletePinhole":
-					deleted = append(deleted, message.fields["UniqueID"])
+					deleted = append(deleted, fields["UniqueID"])
 				default:
-					t.Errorf("unexpected action %s", message.payload.Local)
+					t.Errorf("unexpected action %s", action)
 				}
 				return soapReply(req, ""), nil
 			}}

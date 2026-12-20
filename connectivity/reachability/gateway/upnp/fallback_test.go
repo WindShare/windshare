@@ -1,7 +1,9 @@
 package upnp
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
@@ -26,14 +28,78 @@ func soapFailure(code string) *http.Response {
 	return response
 }
 
+// readSOAPRequestBody parses outgoing SOAP action requests emitted by
+// Client.call for test assertions, keeping request decoding out of production
+// SOAP response parsing.
+func readSOAPRequestBody(reader io.Reader) (string, map[string]string, error) {
+	data, err := readSOAPBody(reader)
+	if err != nil {
+		return "", nil, err
+	}
+	decoder := xml.NewDecoder(bytes.NewReader(data))
+	var path []xml.Name
+	var envelope, body bool
+	var action string
+	fields := make(map[string]string)
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) && len(path) == 0 && action != "" {
+			return action, fields, nil
+		}
+		if err != nil {
+			return "", nil, r.ErrInvalidResponse
+		}
+		switch v := token.(type) {
+		case xml.StartElement:
+			path = append(path, v.Name)
+			switch len(path) {
+			case 1:
+				if envelope || v.Name.Local != "Envelope" || !matchesSOAPNamespace(v.Name) {
+					return "", nil, r.ErrInvalidResponse
+				}
+				envelope = true
+			case 2:
+				if body || v.Name.Local != "Body" || !matchesSOAPNamespace(v.Name) {
+					return "", nil, r.ErrInvalidResponse
+				}
+				body = true
+			case 3:
+				if action != "" {
+					return "", nil, r.ErrInvalidResponse
+				}
+				action = v.Name.Local
+			case 4:
+				if _, exists := fields[v.Name.Local]; exists {
+					return "", nil, r.ErrInvalidResponse
+				}
+				fields[v.Name.Local] = ""
+			default:
+				return "", nil, r.ErrInvalidResponse
+			}
+		case xml.EndElement:
+			path = path[:len(path)-1]
+		case xml.CharData:
+			if len(path) == 4 {
+				fields[path[3].Local] += strings.TrimSpace(string(v))
+			}
+		case xml.Directive:
+			return "", nil, r.ErrInvalidResponse
+		}
+	}
+}
+
 func readSOAPRequest(t *testing.T, req *http.Request) (string, map[string]string) {
 	t.Helper()
 	_, action, _ := strings.Cut(req.Header.Get("SOAPAction"), "#")
-	message, err := readSOAP(req.Body)
+	action = strings.TrimSuffix(action, "\"")
+	bodyAction, fields, err := readSOAPRequestBody(req.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return strings.TrimSuffix(action, "\""), message.fields
+	if bodyAction != action {
+		t.Fatalf("SOAPAction %q does not match request body action %q", action, bodyAction)
+	}
+	return action, fields
 }
 
 func TestUPnPAlternatePortLifecycle(t *testing.T) {
