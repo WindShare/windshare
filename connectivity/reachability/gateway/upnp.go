@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"errors"
 	"net/netip"
 	"strconv"
 	"time"
@@ -29,7 +28,7 @@ type UPnP struct {
 	HTTP    HTTPDo
 	Observe func(r.Event)
 }
-type upnpToken struct{ PinholeID string }
+type pinholeToken struct{ PinholeID string }
 
 func (u *UPnP) trace(req r.Request, kind string, cause error) {
 	if u.Observe != nil {
@@ -88,7 +87,7 @@ func (s Service) supports(local netip.Addr) bool {
 }
 
 func (u *UPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
-	if token, ok := lease.Token.(upnpToken); ok && token.PinholeID != "" {
+	if token, ok := lease.Token.(pinholeToken); ok && token.PinholeID != "" {
 		_, err := u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
 		if err != nil {
 			return r.Lease{}, err
@@ -96,28 +95,19 @@ func (u *UPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.L
 		lease.Lifetime = request.Lifetime
 		return lease, nil
 	}
-	_, writeErr := u.call(ctx, request, "AddPortMapping", mappingArgs(request, lease.External.Port()))
-	if writeErr != nil {
-		// A lost request may leave the old rule untouched. Preserve its
-		// original expiry on transport failure. For a malformed reply (e.g.
-		// empty ACK), require the same read-back as initial installation.
-		if !errors.Is(writeErr, r.ErrInvalidResponse) {
-			return r.Lease{}, writeErr
-		}
-		u.trace(request, "upnp-renewal-unconfirmed", writeErr)
+	if !ownsMapping(request, lease) {
+		return r.Lease{}, r.ErrInvalid
 	}
-	result, err := u.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, lease.External.Port()))
-	if err != nil {
-		// An unavailable verification does not revoke a known unexpired lease.
-		return r.Lease{}, errors.Join(writeErr, err)
-	}
-	return u.verifyMapping(ctx, request, lease, result)
+	return u.renewMapping(ctx, request, lease)
 }
 
 func (u *UPnP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
-	if token, ok := lease.Token.(upnpToken); ok && token.PinholeID != "" {
+	if token, ok := lease.Token.(pinholeToken); ok && token.PinholeID != "" {
 		_, err := u.call(ctx, request, "DeletePinhole", map[string]string{"UniqueID": token.PinholeID})
 		return err
+	}
+	if !ownsMapping(request, lease) {
+		return r.ErrInvalid
 	}
 	_, err := u.call(ctx, request, "DeletePortMapping", portArgs(request, lease.External.Port()))
 	return err
@@ -137,7 +127,7 @@ func (u *UPnP) createPinhole(ctx context.Context, request r.Request) (r.Lease, e
 	if _, err = strconv.ParseUint(id, 10, 16); err != nil {
 		return r.Lease{}, r.ErrInvalidResponse
 	}
-	return r.Lease{External: request.Endpoint.Local, Lifetime: request.Lifetime, GatewayID: u.Service.Gateway.String(), ResourceID: "pinhole:" + id, Kind: "ipv6-pinhole", Token: upnpToken{PinholeID: id}}, nil
+	return r.Lease{External: request.Endpoint.Local, Lifetime: request.Lifetime, GatewayID: u.Service.Gateway.String(), ResourceID: "pinhole:" + id, Kind: "ipv6-pinhole", Token: pinholeToken{PinholeID: id}}, nil
 }
 func seconds(lifetime time.Duration) string {
 	return strconv.FormatInt(int64(lifetime/time.Second), 10)

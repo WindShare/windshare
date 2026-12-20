@@ -14,26 +14,49 @@ import (
 )
 
 func installedMapping(seconds string) *http.Response {
-	return soapSuccess("GetSpecificPortMappingEntry", "<NewLeaseDuration>"+seconds+"</NewLeaseDuration><NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled>")
+	return describedMapping(seconds, "")
+}
+
+func describedMapping(seconds, description string) *http.Response {
+	body := "<NewLeaseDuration>" + seconds + "</NewLeaseDuration><NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled>"
+	if description != "" {
+		body += "<NewPortMappingDescription>" + description + "</NewPortMappingDescription>"
+	}
+	return soapSuccess("GetSpecificPortMappingEntry", body)
 }
 
 func TestUPnPRenewalPublicationAuthority(t *testing.T) {
-	for _, mode := range []string{"permanent", "missing", "missing-http-ok", "verification-timeout", "renewal-timeout"} {
+	for _, mode := range []string{"permanent", "missing", "missing-http-ok", "verification-timeout", "renewal-timeout", "foreign-rule", "old-reply"} {
 		t.Run(mode, func(t *testing.T) {
 			now := time.Unix(100, 0)
 			renewing, deleted := false, 0
+			var originalDescription string
 			client := &UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 				action := req.Header.Get("SOAPAction")
 				switch {
 				case strings.Contains(action, "GetExternalIPAddress"):
 					return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
 				case strings.Contains(action, "AddPortMapping"):
+					if !renewing {
+						message, err := readSOAP(req.Body)
+						if err != nil {
+							return nil, err
+						}
+						originalDescription = message.fields["NewPortMappingDescription"]
+					}
+					if renewing && (mode == "foreign-rule" || mode == "old-reply") {
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					}
 					if renewing && mode == "renewal-timeout" {
 						return nil, context.DeadlineExceeded
 					}
 				case strings.Contains(action, "GetSpecificPortMappingEntry"):
 					if renewing {
 						switch mode {
+						case "foreign-rule":
+							return describedMapping("120", "another-program"), nil
+						case "old-reply":
+							return describedMapping("120", originalDescription), nil
 						case "permanent":
 							return installedMapping("0"), nil
 						case "missing":
@@ -53,7 +76,6 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 				return soapReply(req, ""), nil
 			}}
 			a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}})
-			defer a.Close(context.Background())
 			d := r.Demand{ID: "path", Endpoint: request().Endpoint, Until: now.Add(time.Minute), Content: true}
 			if err := a.SetDemand(d); err != nil {
 				t.Fatal(err)
@@ -73,7 +95,7 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 			<-a.Changes()
 			renewing = true
 			a.Reconcile(context.Background(), nil)
-			lost := mode == "permanent" || mode == "missing" || mode == "missing-http-ok"
+			lost := mode == "permanent" || mode == "missing" || mode == "missing-http-ok" || mode == "foreign-rule"
 			if lost {
 				if len(a.Facts()) != 0 {
 					t.Fatal("revoked/missing mapping remains published")
@@ -92,6 +114,10 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 			}
 			if deleted != wantDeletes {
 				t.Fatalf("deletions %d, want %d", deleted, wantDeletes)
+			}
+			a.Close(t.Context())
+			if lost && deleted != wantDeletes {
+				t.Fatal("close must not delete a lost mapping")
 			}
 		})
 	}

@@ -28,6 +28,7 @@ const (
 	soapNoPorts       = 728
 )
 
+var errRequestNotSent = errors.New("UPnP request not sent")
 var errUnauthorized = fmt.Errorf("%w: gateway authorization denied", r.ErrUnavailable)
 
 // SOAP codes belong to the action. HTTP status alone cannot tell us whether
@@ -49,50 +50,25 @@ func (f *SOAPFault) SOAPDetails() (action string, code uint16, status int) {
 type writeOutcome uint8
 
 const (
-	// Unknown results never permit a second write. A fixed port still lets
-	// us verify what happened with a read-only request.
 	writeUncertain writeOutcome = iota
+	writeNotSent
+	writeRejected
 	writeAccepted
-	writeStopped
-	writeUseFixedPort
-	writePortConflict
-	writeServiceRejected
 )
 
-// Classify only the original write. A verification or cleanup fault cannot
-// authorize another installation, even when it has the same SOAP code.
+// Only a failure before transmission rules out side effects. A timeout or
+// broken connection alone cannot tell us whether the IGD applied the write.
 func classifyWrite(err error) writeOutcome {
 	if err == nil {
 		return writeAccepted
 	}
-	if errors.Is(err, errUnauthorized) {
-		return writeStopped
+	if errors.Is(err, errRequestNotSent) {
+		return writeNotSent
 	}
-	f, ok := errors.AsType[*SOAPFault](err)
-	if !ok {
-		return writeUncertain
+	if _, fault := errors.AsType[*SOAPFault](err); fault || errors.Is(err, errUnauthorized) {
+		return writeRejected
 	}
-	switch f.Action {
-	case "AddPortMapping":
-		switch f.Code {
-		case soapConflict:
-			return writePortConflict
-		case soapInvalidAction, soapSamePortOnly, soapPermanentOnly, soapNoPorts:
-			return writeServiceRejected
-		}
-	case "AddAnyPortMapping":
-		switch f.Code {
-		case soapInvalidAction:
-			return writeUseFixedPort
-		case soapNoPorts:
-			return writeServiceRejected
-		}
-	case "AddPinhole":
-		if f.Code == soapInvalidAction {
-			return writeServiceRejected
-		}
-	}
-	return writeStopped
+	return writeUncertain
 }
 
 func (f *SOAPFault) Unwrap() error {
@@ -123,10 +99,10 @@ func gatewayHTTP(local netip.Addr) (*http.Client, *http.Transport) {
 }
 func (u *UPnP) call(ctx context.Context, request r.Request, action string, args map[string]string) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
 	}
 	if !validControlURL(u.Service.URL, u.Service.Gateway) || request.Endpoint.Egress != u.Service.Egress {
-		return nil, r.ErrUnavailable
+		return nil, fmt.Errorf("%w: %w", errRequestNotSent, r.ErrUnavailable)
 	}
 	var body bytes.Buffer
 	body.WriteString("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"" + soapNamespace + "\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:")
@@ -149,7 +125,7 @@ func (u *UPnP) call(ctx context.Context, request r.Request, action string, args 
 	body.WriteString("></s:Body></s:Envelope>")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.Service.URL, &body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
 	}
 	req.Header.Set("Content-Type", "text/xml; charset=utf-8")
 	req.Header.Set("SOAPAction", "\""+u.Service.Type+"#"+action+"\"")
@@ -165,6 +141,9 @@ func (u *UPnP) call(ctx context.Context, request r.Request, action string, args 
 	}
 	response, err := do(req)
 	if err != nil {
+		if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "dial" {
+			return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
+		}
 		return nil, err
 	}
 	defer response.Body.Close()

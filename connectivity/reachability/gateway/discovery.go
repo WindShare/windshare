@@ -98,12 +98,12 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 			last = err
 			continue
 		}
-		lease, outcome, err := client.install(ctx, request, external)
+		lease, fallback, err := client.install(ctx, request, external)
 		if err != nil {
-			switch outcome {
-			case writeServiceRejected:
+			switch fallback {
+			case tryNextService:
 				candidates.invalidateCached()
-			case writePortConflict:
+			case retryPortConflict:
 				// A busy port says nothing about another endpoint's service.
 			default:
 				return r.Lease{}, err

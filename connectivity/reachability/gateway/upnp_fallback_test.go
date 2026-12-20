@@ -221,7 +221,10 @@ func TestUPnPRenewalConflictNeverMovesPort(t *testing.T) {
 		}
 		return soapFailure("718"), nil
 	}}
-	_, err := client.Renew(t.Context(), request(), r.Lease{External: netip.MustParseAddrPort("8.8.8.8:53535")})
+	_, err := client.Renew(t.Context(), request(), r.Lease{
+		External: netip.MustParseAddrPort("8.8.8.8:53535"),
+		Token:    mappingToken{endpoint: request().Endpoint, port: 53535, description: "previous-write"},
+	})
 	if count != 1 || !errors.Is(err, r.ErrUnavailable) || errors.Is(err, r.ErrLeaseLost) {
 		t.Fatal(count, err)
 	}

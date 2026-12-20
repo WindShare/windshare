@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"testing"
 	"time"
@@ -60,21 +62,32 @@ func TestUPnPAlternateRequiresConfirmedVacancy(t *testing.T) {
 }
 
 func TestAutoUPnPReconcilesUncertainFixedPort(t *testing.T) {
+	dialFailure := &url.Error{Op: "Post", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
 	for _, tc := range []struct {
 		name                  string
-		reply                 func() (*http.Response, error)
+		writeErr              error
+		reply                 func(string) (*http.Response, error)
 		wantLease, wantDelete bool
 	}{
-		{"matching finite rule", func() (*http.Response, error) { return installedMapping("120"), nil }, true, false},
-		{"matching permanent rule", func() (*http.Response, error) { return installedMapping("0"), nil }, false, true},
-		{"different listener", func() (*http.Response, error) { return foreignMapping(), nil }, false, false},
-		{"missing", func() (*http.Response, error) { return soapFailure("714"), nil }, false, false},
-		{"unreadable", func() (*http.Response, error) { return nil, io.ErrUnexpectedEOF }, false, false},
-		{"read action rejected", func() (*http.Response, error) { return soapFailure("401"), nil }, false, false},
+		{"dial failed before permanent rule", dialFailure, func(string) (*http.Response, error) { return installedMapping("0"), nil }, false, false},
+		{"dial failed before finite rule", dialFailure, func(string) (*http.Response, error) { return installedMapping("120"), nil }, false, false},
+		{"matching finite rule", nil, func(id string) (*http.Response, error) { return describedMapping("120", id), nil }, true, false},
+		{"lost response", io.ErrUnexpectedEOF, func(id string) (*http.Response, error) { return describedMapping("120", id), nil }, true, false},
+		{"matching permanent rule", nil, func(id string) (*http.Response, error) { return describedMapping("0", id), nil }, false, true},
+		{"anonymous finite rule", nil, func(string) (*http.Response, error) { return installedMapping("120"), nil }, false, false},
+		{"anonymous permanent rule", nil, func(string) (*http.Response, error) { return installedMapping("0"), nil }, false, false},
+		{"existing permanent rule", io.ErrUnexpectedEOF, func(string) (*http.Response, error) { return describedMapping("0", "user-rule"), nil }, false, false},
+		{"another operation", nil, func(string) (*http.Response, error) { return describedMapping("120", "WindShare"), nil }, false, false},
+		{"truncated description", nil, func(id string) (*http.Response, error) { return describedMapping("0", id[:len(id)-1]), nil }, false, false},
+		{"different listener", nil, func(string) (*http.Response, error) { return foreignMapping(), nil }, false, false},
+		{"missing", nil, func(string) (*http.Response, error) { return soapFailure("714"), nil }, false, false},
+		{"unreadable", nil, func(string) (*http.Response, error) { return nil, io.ErrUnexpectedEOF }, false, false},
+		{"read action rejected", nil, func(string) (*http.Response, error) { return soapFailure("401"), nil }, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testUPnPRoute()
 			var actions []string
+			var description string
 			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(WANIPv1), service(WANPPP)})
@@ -88,16 +101,26 @@ func TestAutoUPnPReconcilesUncertainFixedPort(t *testing.T) {
 					}
 					switch action {
 					case "AddPortMapping":
+						description = args["NewPortMappingDescription"]
+						if description == "" {
+							t.Fatal("missing write identifier")
+						}
+						if tc.writeErr != nil {
+							return nil, tc.writeErr
+						}
 						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 					case "GetSpecificPortMappingEntry":
-						return tc.reply()
+						return tc.reply(description)
 					default:
 						return successfulMapping(req), nil
 					}
 				},
 			}
 			lease, err := auto.Create(t.Context(), request())
-			want := []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}
+			want := []string{"GetExternalIPAddress", "AddPortMapping"}
+			if tc.writeErr != dialFailure {
+				want = append(want, "GetSpecificPortMappingEntry")
+			}
 			if tc.wantDelete {
 				want = append(want, "DeletePortMapping")
 			}
@@ -111,22 +134,118 @@ func TestAutoUPnPReconcilesUncertainFixedPort(t *testing.T) {
 	}
 }
 
-func TestUnconfirmedRenewalRequiresVerifiedLease(t *testing.T) {
-	lease := r.Lease{External: netip.MustParseAddrPort("8.8.8.8:55001"), Lifetime: time.Minute}
-	var actions []string
+func TestUPnPUnconfirmedRenewalRequiresFreshEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		description                     func(previous, current string) string
+		seconds                         string
+		wantRenew, wantLost, wantDelete bool
+	}{
+		{"renewed", func(_, current string) string { return current }, "90", true, false, false},
+		{"old lease", func(previous, _ string) string { return previous }, "120", false, false, false},
+		{"foreign permanent", func(_, _ string) string { return "user-rule" }, "0", false, true, false},
+		{"anonymous permanent", func(_, _ string) string { return "" }, "0", false, true, false},
+		{"own permanent", func(_, current string) string { return current }, "0", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var previous, current string
+			var actions []string
+			client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+				action, args := readSOAPRequest(t, req)
+				actions = append(actions, action)
+				switch action {
+				case "AddPortMapping":
+					if previous == "" {
+						previous = args["NewPortMappingDescription"]
+						return soapReply(req, ""), nil
+					}
+					current = args["NewPortMappingDescription"]
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+				case "GetSpecificPortMappingEntry":
+					if current == "" {
+						return describedMapping("120", previous), nil
+					}
+					return describedMapping(tc.seconds, tc.description(previous, current)), nil
+				}
+				return successfulMapping(req), nil
+			}}
+			lease, err := client.Create(t.Context(), request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			actions = nil
+			renewed, err := client.Renew(t.Context(), request(), lease)
+			want := []string{"AddPortMapping", "GetSpecificPortMappingEntry"}
+			if tc.wantDelete {
+				want = append(want, "DeletePortMapping")
+			}
+			if current == "" || current == previous || !slices.Equal(actions, want) || (err == nil) != tc.wantRenew || errors.Is(err, r.ErrLeaseLost) != tc.wantLost {
+				t.Fatal(actions, renewed, err)
+			}
+			if tc.wantRenew && (renewed.External != lease.External || renewed.Lifetime != 90*time.Second) {
+				t.Fatal(renewed)
+			}
+		})
+	}
+}
+
+func TestUPnPRejectsUnownedLeaseOperations(t *testing.T) {
 	client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
-		action, args := readSOAPRequest(t, req)
-		actions = append(actions, action)
-		if args["NewExternalPort"] != "55001" {
-			t.Fatal(args)
-		}
-		if action == "AddPortMapping" {
-			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
-		}
-		return installedMapping("90"), nil
+		t.Fatal("unowned mapping reached the gateway", req.Header.Get("SOAPAction"))
+		return nil, nil
 	}}
-	renewed, err := client.Renew(t.Context(), request(), lease)
-	if err != nil || renewed.External != lease.External || renewed.Lifetime != 90*time.Second || !slices.Equal(actions, []string{"AddPortMapping", "GetSpecificPortMappingEntry"}) {
-		t.Fatal(renewed, err, actions)
+	udp := request().Endpoint
+	tcp := udp
+	tcp.Protocol = r.TCP
+	for _, token := range []any{
+		nil,
+		mappingToken{endpoint: udp, port: 45000, description: "different-port"},
+		mappingToken{endpoint: tcp, port: 4000, description: "different-protocol"},
+	} {
+		lease := r.Lease{External: netip.MustParseAddrPort("8.8.8.8:4000"), Token: token}
+		if _, err := client.Renew(t.Context(), request(), lease); !errors.Is(err, r.ErrInvalid) {
+			t.Fatal(err)
+		}
+		if err := client.Delete(t.Context(), request(), lease); !errors.Is(err, r.ErrInvalid) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestUPnPAlternatePortRequiresItsOwnWrite(t *testing.T) {
+	for _, echoCurrent := range []bool{false, true} {
+		var original, alternate, port string
+		client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+			action, args := readSOAPRequest(t, req)
+			switch action {
+			case "AddPortMapping":
+				if original == "" {
+					original = args["NewPortMappingDescription"]
+					return soapFailure("718"), nil
+				}
+				port, alternate = args["NewExternalPort"], args["NewPortMappingDescription"]
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			case "GetSpecificPortMappingEntry":
+				if alternate == "" {
+					return soapFailure("714"), nil
+				}
+				if args["NewExternalPort"] != port {
+					t.Fatal(args, port)
+				}
+				if echoCurrent {
+					return describedMapping("120", alternate), nil
+				}
+				return describedMapping("120", original), nil
+			case "GetExternalIPAddress":
+				return successfulMapping(req), nil
+			default:
+				t.Fatal(action)
+				return nil, nil
+			}
+		}}
+		lease, err := client.Create(t.Context(), request())
+		if alternate == "" || original == alternate || (err == nil) != echoCurrent || lease.External.IsValid() != echoCurrent {
+			t.Fatal(echoCurrent, lease, err)
+		}
 	}
 }
