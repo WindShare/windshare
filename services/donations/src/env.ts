@@ -60,6 +60,7 @@ export interface RuntimeDeps {
 
 export interface DonationsEnv {
   readonly DONATION_BURSTS?: RateLimit
+  readonly CHECKOUT_BURSTS?: RateLimit
   readonly DONATION_WALL: DurableObjectNamespace<DonationWallRpc>
   readonly SUPERSHARE_CODES: DurableObjectNamespace<SuperShareCodesRpc>
   readonly AFDIAN_USER_ID: string
@@ -72,8 +73,6 @@ export interface DonationsEnv {
   readonly KOFI_VERIFICATION_TOKEN?: string
   readonly NOWPAYMENTS_API_KEY?: string
   readonly NOWPAYMENTS_IPN_SECRET?: string
-  readonly DONATE_TURNSTILE_SITE_KEY?: string
-  readonly DONATE_TURNSTILE_SECRET?: string
   readonly DONATE_ADMIN_PASSWORD?: string
 }
 

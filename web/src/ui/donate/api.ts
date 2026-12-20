@@ -10,9 +10,6 @@ import type {
 
 const WALL_TIMEOUT_MS = 6_000
 const INTENT_TIMEOUT_MS = 10_000
-// Siteverify runs before invoice creation. Its deadline is independent of human interaction.
-const VERIFIED_INTENT_TIMEOUT_MS = 16_000
-const CHECKOUT_CONFIG_TIMEOUT_MS = 5_000
 const MAX_RETRY_AFTER_SECONDS = 60
 const INVALID_RESPONSE_ERROR_CODE = 'invalid_response'
 const RATE_LIMITED_STATUS = 429
@@ -158,7 +155,6 @@ export class DonateApiError extends Error {
 export type CryptoIntentErrorKind =
   | 'unavailable'
   | 'rate_limited'
-  | 'verification_failed'
   | 'invalid_amount'
   | 'failed'
 
@@ -172,7 +168,6 @@ export function classifyCryptoIntentError(error: unknown): CryptoIntentErrorKind
     if (error.status === RATE_LIMITED_STATUS || error.code === RATE_LIMITED_ERROR_CODE) {
       return 'rate_limited'
     }
-    if (error.code === 'verification_failed') return 'verification_failed'
     if (error.code === INVALID_AMOUNT_ERROR_CODE) {
       return 'invalid_amount'
     }
@@ -234,23 +229,6 @@ export function fetchDonationWall(
   }, WALL_TIMEOUT_MS, options.signal, parsePublicWallResponse)
 }
 
-export interface CheckoutChallenge {
-  readonly siteKey: string
-  readonly action: string
-}
-
-export function fetchCheckoutConfig(signal: AbortSignal) {
-  return requestPayload('/v1/donations/crypto-checkout', {
-    method: 'GET', cache: 'no-store',
-  }, CHECKOUT_CONFIG_TIMEOUT_MS, signal, (raw): { turnstile: CheckoutChallenge | null } | null => {
-    if (!isRecord(raw)) return null
-    const widget = raw.turnstile
-    if (widget === null) return { turnstile: null }
-    if (!isRecord(widget) || !isNonEmptyString(widget.siteKey) || !isNonEmptyString(widget.action)) return null
-    return { turnstile: { siteKey: widget.siteKey, action: widget.action } }
-  })
-}
-
 export async function createCryptoIntent(
   payload: CryptoIntentRequest,
   signal?: AbortSignal,
@@ -259,5 +237,5 @@ export async function createCryptoIntent(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
-  }, payload.turnstileToken ? VERIFIED_INTENT_TIMEOUT_MS : INTENT_TIMEOUT_MS, signal, parseCryptoIntentResponse)
+  }, INTENT_TIMEOUT_MS, signal, parseCryptoIntentResponse)
 }

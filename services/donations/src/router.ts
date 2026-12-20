@@ -1,6 +1,6 @@
 import { ADMIN_APP_CSS, ADMIN_APP_JS, ADMIN_FAVICON_SVG, ADMIN_HTML } from './admin/assets'
 import { handleAdminApi } from './admin/routes'
-import { handleCryptoCheckout } from './checkout/route'
+import { handleCreateCryptoIntent, handleCryptoIntentPreflight } from './checkout/route'
 import type { DonationsEnv, RuntimeDeps } from './env'
 import { adminSecurityHeaders, getDonationWallStub, jsonResponse } from './http'
 import { handleRedeem } from './supershare/redeem'
@@ -107,11 +107,11 @@ export async function handleWorkerFetch(
   if (method === 'GET' && pathname === '/v1/donations/wall') {
     return handlePublicWall(request, env)
   }
-  if (method === 'GET' && pathname === '/v1/donations/crypto-checkout') {
-    return handleCryptoCheckout(request, env, runtime)
+  if (method === 'OPTIONS' && pathname === '/v1/donations/crypto-intents') {
+    return handleCryptoIntentPreflight(request, env)
   }
-  if ((method === 'OPTIONS' || method === 'POST') && pathname === '/v1/donations/crypto-intents') {
-    return handleCryptoCheckout(request, env, runtime)
+  if (method === 'POST' && pathname === '/v1/donations/crypto-intents') {
+    return handleCreateCryptoIntent(request, env, runtime)
   }
 
   if (method === 'POST' && pathname === '/v1/supershare/redeem') return handleRedeem(request, env, runtime.nowSec)

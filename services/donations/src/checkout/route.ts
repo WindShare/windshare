@@ -1,4 +1,4 @@
-import { BURST_SECONDS, CHECKOUT_BURST, logCheckoutRejected, withinBurst } from '../edge-admission'
+import { BURST_SECONDS, CHECKOUT_BURST, withinBurst } from '../edge-admission'
 import { parseAllowedOrigins, resolveCryptoCheckoutApiKey, type DonationsEnv, type RuntimeDeps } from '../env'
 import {
   MAX_CRYPTO_INTENT_BODY_BYTES,
@@ -8,12 +8,19 @@ import {
   parseJsonObject,
   readBoundedText,
 } from '../http'
-import { emit, logCryptoIntentCreated, logCryptoInvoiceFailed, logRequestSourceRejected } from '../log'
+import {
+  logCryptoCheckoutRejected,
+  logCryptoIntentCreated,
+  logCryptoInvoiceCreated,
+  logCryptoInvoiceFailed,
+  logRequestSourceRejected,
+} from '../log'
 import { MAX_DISPLAY_NAME_CODEPOINTS, MAX_MESSAGE_CODEPOINTS, type CryptoCheckoutIntent } from '../model'
 import { createNowPaymentsInvoice, type FetchLike } from '../providers'
 import { formatUsdMinorForInvoice, parseCryptoUsdAmount, parseOptionalBoundedText } from '../sanitize'
 import { requestSource } from '../source'
-import { CHECKOUT_ACTION, checkoutVerification, verifyCheckout, type CheckoutVerification } from './turnstile'
+
+const PREFLIGHT_MAX_AGE_SECONDS = '600'
 
 function cryptoCorsHeaders(origin: string): Record<string, string> {
   return {
@@ -23,10 +30,19 @@ function cryptoCorsHeaders(origin: string): Record<string, string> {
   }
 }
 
+function resolveAllowedOrigin(request: Request, env: DonationsEnv): string | null {
+  const origin = request.headers.get('Origin')
+  if (origin === null || !parseAllowedOrigins(env.ALLOWED_ORIGINS).has(origin)) {
+    return null
+  }
+  return origin
+}
+
 function rateLimited(cors: Record<string, string>, seconds: number): Response {
   return jsonResponse({ error: 'rate_limited' }, 429, {
     ...cors,
     'Retry-After': String(seconds),
+    // Retry-After is not CORS-safelisted; expose it explicitly so cross-origin clients can honor it.
     'Access-Control-Expose-Headers': 'Retry-After',
   })
 }
@@ -62,61 +78,44 @@ async function readCheckout(request: Request, cors: Record<string, string>) {
     return jsonResponse({ error: 'invalid_wall_text' }, 400, cors)
   }
 
-  return { requestedUsdMinor, displayName: displayName.value, message: message.value, token: parsed.turnstileToken }
+  return { requestedUsdMinor, displayName: displayName.value, message: message.value }
 }
 
-export async function handleCryptoCheckout(
+export function handleCryptoIntentPreflight(request: Request, env: DonationsEnv): Response {
+  const origin = resolveAllowedOrigin(request, env)
+  if (origin === null) {
+    return jsonResponse({ error: 'forbidden_origin' }, 403, { 'Cache-Control': 'no-store' })
+  }
+  return new Response(null, {
+    status: 204,
+    headers: {
+      ...cryptoCorsHeaders(origin),
+      'Access-Control-Allow-Methods': 'POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Max-Age': PREFLIGHT_MAX_AGE_SECONDS,
+    },
+  })
+}
+
+export async function handleCreateCryptoIntent(
   request: Request,
   env: DonationsEnv,
   deps: RuntimeDeps,
 ): Promise<Response> {
-  const origin = request.headers.get('Origin')
-  if (origin === null || !parseAllowedOrigins(env.ALLOWED_ORIGINS).has(origin)) {
+  const origin = resolveAllowedOrigin(request, env)
+  if (origin === null) {
     return jsonResponse({ error: 'forbidden_origin' }, 403, { 'Cache-Control': 'no-store' })
   }
   const cors = cryptoCorsHeaders(origin)
-  if (request.method === 'OPTIONS') {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        ...cors,
-        'Access-Control-Allow-Methods': 'POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
-        'Access-Control-Max-Age': '600',
-      },
-    })
-  }
 
   const apiKey = resolveCryptoCheckoutApiKey(env)
-  const verification = checkoutVerification(env)
-  if (apiKey === null || verification.kind === 'misconfigured') {
-    logCheckoutRejected('misconfigured', deps.nowSec())
+  if (apiKey === null) {
     return jsonResponse({ error: 'crypto_not_configured' }, 503, cors)
   }
-  if (request.method === 'GET') {
-    const turnstile = verification.kind === 'turnstile'
-      ? { siteKey: verification.siteKey, action: CHECKOUT_ACTION }
-      : null
-    return jsonResponse({ turnstile }, 200, cors)
-  }
 
-  return createCheckout(request, env, deps, { origin, apiKey, verification })
-}
-
-async function createCheckout(
-  request: Request,
-  env: DonationsEnv,
-  deps: RuntimeDeps,
-  checkout: {
-    origin: string
-    apiKey: string
-    verification: Exclude<CheckoutVerification, { kind: 'misconfigured' }>
-  },
-): Promise<Response> {
-  const { origin, apiKey, verification } = checkout
-  const cors = cryptoCorsHeaders(origin)
   const form = await readCheckout(request, cors)
   if (form instanceof Response) return form
+
   const source = requestSource(request, env.TRUSTED_PROXY_IPS)
   if (!source.ok) {
     logRequestSourceRejected({
@@ -126,30 +125,31 @@ async function createCheckout(
     })
     return jsonResponse({ error: source.error }, source.status, cors)
   }
-  if (!await withinBurst(env, source.key, CHECKOUT_BURST, deps.nowSec())) return rateLimited(cors, BURST_SECONDS)
-  if (verification.kind === 'turnstile') {
-    const failure = await verifyCheckout(verification.secret, form.token, origin, deps.fetchFn)
-    if (failure !== null) {
-      logCheckoutRejected(failure, deps.nowSec())
-      return jsonResponse({ error: 'verification_failed' }, failure === 'verification_unavailable' ? 503 : 403, cors)
-    }
+
+  const nowSec = deps.nowSec()
+  if (!await withinBurst(env.CHECKOUT_BURSTS, source.key, CHECKOUT_BURST, nowSec)) {
+    return rateLimited(cors, BURST_SECONDS)
   }
 
-  // No client token or provider response crosses the Durable Object boundary.
   const created = await getDonationWallStub(env).createCryptoIntent({
     source: source.key,
     displayName: form.displayName,
     message: form.message,
     requestedUsdMinor: form.requestedUsdMinor,
     returnOrigin: origin,
-    nowSec: deps.nowSec(),
+    nowSec,
   })
   if (created.ok) return issueInvoice(created.intent, apiKey, env, deps.fetchFn)
+
   if (created.code === 'crypto_checkout_paused') {
-    logCheckoutRejected('paused', deps.nowSec())
+    logCryptoCheckoutRejected({ reason: 'crypto_checkout_paused' })
     return jsonResponse({ error: created.code }, 503, cors)
   }
-  logCheckoutRejected(created, deps.nowSec())
+  logCryptoCheckoutRejected({
+    reason: 'rate_limited',
+    limitedBy: created.limitedBy,
+    retryAfterSeconds: created.retryAfterSeconds,
+  })
   return rateLimited(cors, created.retryAfterSeconds)
 }
 
@@ -185,6 +185,6 @@ async function issueInvoice(
     return jsonResponse({ error: 'upstream_checkout_failed' }, 502, cors)
   }
 
-  emit('info', 'donation.crypto_invoice_created', { intent_id: intent.intentId })
+  logCryptoInvoiceCreated({ intentId: intent.intentId })
   return jsonResponse({ intentId: intent.intentId, invoiceUrl: invoice.invoiceUrl }, 201, cors)
 }

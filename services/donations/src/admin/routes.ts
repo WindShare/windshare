@@ -138,7 +138,7 @@ async function authenticateAdmin(
     logRequestSourceRejected({ route: '/v1/admin/', reason: source.reason, status: source.status })
     return adminJsonResponse({ error: source.error }, source.status)
   }
-  if (!await withinBurst(env, source.key, burst, nowSec)) return throttled()
+  if (!await withinBurst(env.DONATION_BURSTS, source.key, burst, nowSec)) return throttled()
   const sessionHash = deriveAdminSessionHash(adminPassword, credentials.token)
   sampleEdge(burst, 'verify_session')
   const session = await getDonationWallStub(env).verifyAdminSession(sessionHash, nowSec)
@@ -173,7 +173,7 @@ async function handleAdminLogin(
     })
     return adminJsonResponse({ error: source.error }, source.status)
   }
-  if (!await withinBurst(env, source.key, LOGIN_BURST, nowSec)) return throttled()
+  if (!await withinBurst(env.DONATION_BURSTS, source.key, LOGIN_BURST, nowSec)) return throttled()
   const stub = getDonationWallStub(env)
   const limit = await stub.consumeAdminLoginRateLimit(source.key, nowSec)
   if (!limit.allowed) {

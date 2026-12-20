@@ -4,7 +4,6 @@ import {
   classifyCryptoIntentError,
   createCryptoIntent,
   DonateApiError,
-  fetchCheckoutConfig,
   type CryptoIntentErrorKind,
 } from './api'
 import {
@@ -16,11 +15,10 @@ import {
   type CryptoCheckoutValidationReason,
 } from './format'
 import { useDonateCopy } from './locales/use-donate-copy'
-import { checkoutProof } from './turnstile'
 import type { useCheckoutDraft } from './use-checkout-draft'
 
 type Submission =
-  | { kind: 'ready' | 'preparing' | 'verifying' | 'submitting' }
+  | { kind: 'ready' | 'submitting' }
   | { kind: 'invalid'; reason: CryptoCheckoutValidationReason }
   | { kind: 'failed'; reason: CryptoIntentErrorKind }
 
@@ -53,7 +51,6 @@ function checkoutError(state: Submission, t: ReturnType<typeof useDonateCopy>): 
   switch (state.reason) {
     case 'unavailable': return t.cryptoErrUnavailable
     case 'rate_limited': return t.cryptoErrRateLimited
-    case 'verification_failed': return t.cryptoErrVerification
     case 'invalid_amount': return t.cryptoErrInvalid
     case 'failed': return t.cryptoErrFailed
   }
@@ -62,8 +59,6 @@ function checkoutError(state: Submission, t: ReturnType<typeof useDonateCopy>): 
 function buttonLabel(state: Submission, seconds: number, t: ReturnType<typeof useDonateCopy>) {
   if (seconds > 0) return t.cryptoRetryAfter(seconds)
   switch (state.kind) {
-    case 'preparing': return t.cryptoPreparing
-    case 'verifying': return t.cryptoVerifying
     case 'submitting': return t.cryptoSubmitting
     case 'failed': return t.cryptoRetry
     default: return t.cryptoCta
@@ -73,10 +68,13 @@ function buttonLabel(state: Submission, seconds: number, t: ReturnType<typeof us
 export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
   const t = useDonateCopy()
   const { preset, customAmount, displayName, message } = draft.fields
-  const [state, setState] = useState<Submission>({ kind: 'ready' })
+  // Preserve rate-limit context when remounting during an active Retry-After cooldown so
+  // donors never face a disabled countdown without explanation or the direct-transfer fallback.
+  const [state, setState] = useState<Submission>(() => (
+    draft.retrySeconds > 0 ? { kind: 'failed', reason: 'rate_limited' } : { kind: 'ready' }
+  ))
   const active = useRef<AbortController | null>(null)
-  const container = useRef<HTMLDivElement>(null)
-  const busy = state.kind === 'preparing' || state.kind === 'verifying' || state.kind === 'submitting'
+  const submitting = state.kind === 'submitting'
   const error = checkoutError(state, t)
   const offerDirect = state.kind === 'failed' && state.reason !== 'invalid_amount'
 
@@ -111,7 +109,7 @@ export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (active.current || draft.retrySeconds > 0 || !container.current) return
+    if (active.current || draft.retrySeconds > 0) return
     const validated = validateCryptoCheckoutInput({ rawAmount: preset ?? customAmount, displayName, message })
     if (!validated.ok) {
       setState({ kind: 'invalid', reason: validated.reason })
@@ -121,27 +119,12 @@ export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
     const controller = new AbortController()
     active.current = controller
     const { signal } = controller
-    setState({ kind: 'preparing' })
+    setState({ kind: 'submitting' })
     try {
-      const { turnstile } = await fetchCheckoutConfig(signal)
-      signal.throwIfAborted()
-      let token: string | undefined
-      if (turnstile) {
-        setState({ kind: 'verifying' })
-        token = await checkoutProof(container.current, turnstile, signal).catch(() => undefined)
-        if (signal.aborted) return
-        if (!token) {
-          active.current = null
-          setState({ kind: 'failed', reason: 'verification_failed' })
-          return
-        }
-      }
-      setState({ kind: 'submitting' })
       const response = await createCryptoIntent({
         displayName: validated.displayName,
         message: validated.message,
         amountUsd: validated.amountUsd,
-        ...(token ? { turnstileToken: token } : {}),
       }, signal)
       if (!signal.aborted) window.location.assign(response.invoiceUrl)
     } catch (cause) {
@@ -154,7 +137,7 @@ export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
 
   return (
     <form className="donate-crypto-form" onSubmit={event => void handleSubmit(event)} noValidate>
-      <fieldset className="donate-crypto-fields" disabled={busy}>
+      <fieldset className="donate-crypto-fields" disabled={submitting}>
         <div className="donate-field">
           <span className="donate-field-label">{t.cryptoAmountLabel}</span>
           <div className="donate-amount-grid" role="group" aria-label={t.cryptoAmountLabel}>
@@ -243,13 +226,10 @@ export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
         </div>
       )}
 
-      <div>
-        <div ref={container} className="donate-checkout-verification" />
-        <button type="submit" className="portal-btn-primary" disabled={busy || draft.retrySeconds > 0}>
-          <span>{buttonLabel(state, draft.retrySeconds, t)}</span>
-          {!busy && draft.retrySeconds === 0 && <PortalIcon name="arrow" size={18} />}
-        </button>
-      </div>
+      <button type="submit" className="portal-btn-primary" disabled={submitting || draft.retrySeconds > 0}>
+        <span>{buttonLabel(state, draft.retrySeconds, t)}</span>
+        {!submitting && draft.retrySeconds === 0 && <PortalIcon name="arrow" size={18} />}
+      </button>
       <p className="donate-note">{t.cryptoNotice}</p>
     </form>
   )

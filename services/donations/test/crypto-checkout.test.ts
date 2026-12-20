@@ -1,18 +1,19 @@
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { unstable_readConfig } from 'wrangler'
+import { BURST_SECONDS } from '../src/edge-admission'
 import type { DonationsEnv } from '../src/env'
 import type { FetchLike } from '../src/providers'
 import { handleWorkerFetch } from '../src/router'
 import {
-  createInMemoryWallStoreWithDb, createUnreachableSuperShareNamespace, createWallNamespaceFromStore,
+  createInMemoryWallStoreWithDb,
+  createUnreachableSuperShareNamespace,
+  createWallNamespaceFromStore,
 } from './wall-harness'
 
 const ORIGIN = 'https://windshare.cc'
 const API = 'https://donate.windshare.cc'
-const VERIFY = 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
 const INVOICE = 'https://api.nowpayments.io/v1/invoice'
-const ACTION = 'donation_crypto_checkout'
-const PROOF = { success: true, hostname: 'windshare.cc', action: ACTION }
-const TOKEN = 'test-proof'
 const NOW = 1_700_000_000
 
 function setup(overrides?: Partial<DonationsEnv>) {
@@ -24,129 +25,168 @@ function setup(overrides?: Partial<DonationsEnv>) {
     AFDIAN_USER_ID: 'test',
     ALLOWED_ORIGINS: ORIGIN + ',https://ws.ourworld.top',
     DONATE_API_ORIGIN: API,
-    NOWPAYMENTS_API_KEY: 'mock-api',
-    NOWPAYMENTS_IPN_SECRET: 'mock-ipn',
-    DONATE_TURNSTILE_SITE_KEY: 'test-widget',
-    DONATE_TURNSTILE_SECRET: 'test-siteverify-secret',
+    NOWPAYMENTS_API_KEY: 'mock-api-secret',
+    NOWPAYMENTS_IPN_SECRET: 'mock-ipn-secret',
     ...overrides,
   }
   const fetchFn = vi.fn<FetchLike>()
   const deps = { fetchFn, nowSec: () => NOW }
-  const config = () => handleWorkerFetch(new Request(API + '/v1/donations/crypto-checkout', {
-    headers: { Origin: ORIGIN },
-  }), env, deps)
-  const submit = (turnstileToken?: unknown) => handleWorkerFetch(new Request(API + '/v1/donations/crypto-intents', {
-    method: 'POST',
-    headers: { Origin: ORIGIN, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ amountUsd: '25', message: 'A note', turnstileToken }),
-  }), env, deps)
-  return { fetchFn, config, submit, db, store, onCall }
+  const submit = (sourceIp = '203.0.113.10') => handleWorkerFetch(
+    new Request(API + '/v1/donations/crypto-intents', {
+      method: 'POST',
+      headers: {
+        Origin: ORIGIN,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': sourceIp,
+      },
+      body: JSON.stringify({ amountUsd: '25', displayName: 'Donor Name', message: 'A private note' }),
+    }),
+    env,
+    deps,
+  )
+  return { fetchFn, submit, db, store, onCall, env, deps }
 }
 
 afterEach(() => vi.restoreAllMocks())
 
-describe('hosted crypto checkout admission', () => {
-  it('publishes only the widget parameters and verifies before admission and invoicing', async () => {
-    const { fetchFn, config, submit, db, store, onCall } = setup()
-    const policy = await config()
-    expect(policy.headers.get('access-control-allow-origin')).toBe(ORIGIN)
-    expect(policy.headers.get('cache-control')).toBe('no-store')
-    expect(await policy.json()).toEqual({ turnstile: { siteKey: 'test-widget', action: ACTION } })
-    expect(onCall).not.toHaveBeenCalled()
-
+describe('hosted crypto checkout admission and observability', () => {
+  it('creates an intent and invoice in a single POST without logging donor text or secrets', async () => {
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const { fetchFn, submit, db, store, onCall, env, deps } = setup()
     const invoiceUrl = 'https://nowpayments.io/payment/?iid=test'
-    fetchFn.mockResolvedValueOnce(Response.json(PROOF))
-      .mockResolvedValueOnce(Response.json({ invoice_url: invoiceUrl }))
-    const result = await submit(TOKEN)
-    expect(result.status).toBe(201)
-    const body = await result.json() as { intentId: string; invoiceUrl: string }
+    fetchFn.mockResolvedValueOnce(Response.json({ invoice_url: invoiceUrl }))
+
+    const response = await submit()
+    expect(response.status).toBe(201)
+    const body = await response.json() as { intentId: string; invoiceUrl: string }
     expect(body.invoiceUrl).toBe(invoiceUrl)
-    expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([VERIFY, INVOICE])
-    expect(fetchFn.mock.invocationCallOrder[0]).toBeLessThan(onCall.mock.invocationCallOrder[0]!)
-    expect(onCall.mock.invocationCallOrder[0]).toBeLessThan(fetchFn.mock.invocationCallOrder[1]!)
-    const verification = fetchFn.mock.calls[0]?.[1]
-    expect(verification?.redirect).toBe('manual')
-    expect(JSON.parse(String(verification?.body))).toEqual({ secret: 'test-siteverify-secret', response: TOKEN })
-    expect(String(fetchFn.mock.calls[1]?.[1]?.body)).not.toContain(TOKEN)
-    expect(store.getCryptoIntent(body.intentId, NOW)?.message).toBe('A note')
+    expect(onCall).toHaveBeenCalledTimes(1)
+    expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([INVOICE])
+    expect(store.getCryptoIntent(body.intentId, NOW)?.message).toBe('A private note')
+
+    const events = info.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+    expect(events).toEqual([
+      { event: 'donation.crypto_intent_created', intent_id: body.intentId, requested_usd_minor: 2500, has_message: true },
+      { event: 'donation.crypto_invoice_created', intent_id: body.intentId },
+    ])
+    expect(JSON.stringify(events)).not.toMatch(/Donor Name|A private note|mock-api-secret|mock-ipn-secret/)
+
+    const removedConfigRoute = await handleWorkerFetch(
+      new Request(API + '/v1/donations/crypto-checkout', { headers: { Origin: ORIGIN } }),
+      env,
+      deps,
+    )
+    expect(removedConfigRoute.status).toBe(404)
     db.close()
   })
 
-  it('rejects missing or oversized proofs locally, including when no policy was fetched', async () => {
-    const { fetchFn, onCall, submit, db } = setup()
-    for (const token of [undefined, null, 42, '  ', 'x'.repeat(2049)]) {
-      expect((await submit(token)).status).toBe(403)
-    }
-    expect(fetchFn).not.toHaveBeenCalled()
-    expect(onCall).not.toHaveBeenCalled()
-    db.close()
-  })
+  it('uses a dedicated tighter CHECKOUT_BURSTS binding and sheds bursts before DO admission', async () => {
+    const config = join(import.meta.dirname, '..', 'wrangler.toml')
+    const limits: { name: string; simple: { limit: number; period: number } }[] = unstable_readConfig({ config }).ratelimits
+    const adminBursts = limits.find(binding => binding.name === 'DONATION_BURSTS')
+    const checkoutBursts = limits.find(binding => binding.name === 'CHECKOUT_BURSTS')
+    expect(checkoutBursts).toBeDefined()
+    expect(adminBursts).toBeDefined()
+    expect(checkoutBursts!.simple.period).toBe(BURST_SECONDS)
+    expect(checkoutBursts!.simple.limit).toBeLessThan(adminBursts!.simple.limit)
 
-  it('keeps partial configuration closed for both configuration and checkout', async () => {
-    for (const overrides of [{ DONATE_TURNSTILE_SECRET: '' }, { DONATE_TURNSTILE_SITE_KEY: ' ' }]) {
-      const { config, submit, fetchFn, db, onCall } = setup(overrides)
-      expect((await config()).status).toBe(503)
-      expect((await submit(TOKEN)).status).toBe(503)
-      expect(fetchFn).not.toHaveBeenCalled()
-      expect(onCall).not.toHaveBeenCalled()
-      db.close()
-    }
-  })
+    const adminLimit = vi.fn().mockResolvedValue({ success: true })
+    const checkoutLimit = vi.fn().mockResolvedValue({ success: false })
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+    const { fetchFn, onCall, submit, db } = setup({
+      DONATION_BURSTS: { limit: adminLimit },
+      CHECKOUT_BURSTS: { limit: checkoutLimit },
+    })
 
-  it('keeps verification failure paths away from storage and the payment provider', async () => {
-    const { fetchFn, onCall, submit, db } = setup()
-    const cases = [
-      [Response.json({ ...PROOF, action: 'other' }), 403],
-      [Response.json({ ...PROOF, hostname: 'ws.ourworld.top' }), 403],
-      [Response.json({ success: false, 'error-codes': ['timeout-or-duplicate'] }), 403],
-      [Response.json({ success: false, 'error-codes': ['invalid-input-secret'] }), 503],
-      [Response.json({}), 503],
-      [new Response('not json'), 503],
-      [new Response(null, { status: 302 }), 503],
-    ] as const
-    for (const [response, status] of cases) {
-      fetchFn.mockResolvedValueOnce(response)
-      expect((await submit(TOKEN)).status).toBe(status)
-    }
-    fetchFn.mockRejectedValueOnce(new Error('timeout'))
-    expect((await submit(TOKEN)).status).toBe(503)
-    expect(fetchFn.mock.calls.every(([url]) => url === VERIFY)).toBe(true)
-    expect(onCall).not.toHaveBeenCalled()
-    db.close()
-  })
-
-  it('reports shared quota pressure without writing an intent or exposing the bucket to the donor', async () => {
-    const { db, submit, fetchFn } = setup()
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    db.prepare('INSERT INTO rate_limits (bucket_key, tokens, updated_at) VALUES (?, 0, ?)').run('crypto:global', NOW)
-    fetchFn.mockResolvedValueOnce(Response.json(PROOF))
-
-    const response = await submit(TOKEN)
+    const response = await submit()
     expect(response.status).toBe(429)
     expect(await response.json()).toEqual({ error: 'rate_limited' })
-    expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([VERIFY])
-    expect(db.prepare('SELECT COUNT(*) AS n FROM crypto_intents').get()?.n).toBe(0)
-    const warning = JSON.parse(String(warn.mock.calls[0]?.[0]))
-    expect(warning).toMatchObject({
-      event: 'donation.crypto_checkout_rejected',
-      reason: 'rate_limited', limited_by: 'global', rejected: 1,
-      retry_after_seconds: Number(response.headers.get('retry-after')),
-    })
-    expect(JSON.stringify(warning)).not.toMatch(/test-proof|A note|test-siteverify-secret/)
+    expect(response.headers.get('retry-after')).toBe(String(BURST_SECONDS))
+    expect(response.headers.get('access-control-expose-headers')).toBe('Retry-After')
+    expect(checkoutLimit).toHaveBeenCalledWith({ key: 'crypto_checkout/203.0.113.10' })
+    expect(adminLimit).not.toHaveBeenCalled()
+    expect(fetchFn).not.toHaveBeenCalled()
+    expect(onCall).not.toHaveBeenCalled()
+    expect(JSON.stringify(info.mock.calls)).not.toMatch(/Donor Name|A private note|mock-api-secret/)
     db.close()
   })
 
-  it('shares the retry contract with edge shedding and keeps token and donor data out of logs', async () => {
-    const limit = vi.fn().mockResolvedValue({ success: false })
-    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
-    const { fetchFn, onCall, submit, db } = setup({ DONATION_BURSTS: { limit } })
-    const response = await submit(TOKEN)
-    expect(response.status).toBe(429)
-    expect(response.headers.get('retry-after')).toBe('10')
-    expect(response.headers.get('access-control-expose-headers')).toBe('Retry-After')
+  it('distinguishes global, source, and combined quota pressure without leaking bucket state to the donor', async () => {
+    const { db, submit, fetchFn } = setup()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    // Global bucket exhausted while source bucket still has tokens -> warn with limited_by: 'global'.
+    db.prepare('INSERT INTO rate_limits (bucket_key, tokens, updated_at) VALUES (?, 0, ?)').run('crypto:global', NOW)
+    const globalRes = await submit('203.0.113.20')
+    expect(globalRes.status).toBe(429)
+    expect(await globalRes.json()).toEqual({ error: 'rate_limited' })
+    expect(globalRes.headers.get('access-control-expose-headers')).toBe('Retry-After')
     expect(fetchFn).not.toHaveBeenCalled()
-    expect(onCall).not.toHaveBeenCalled()
-    expect(JSON.stringify(log.mock.calls)).not.toMatch(/test-proof|A note|test-siteverify-secret/)
+    expect(db.prepare('SELECT COUNT(*) AS n FROM crypto_intents').get()?.n).toBe(0)
+    expect(JSON.parse(String(warn.mock.calls[0]?.[0]))).toEqual({
+      event: 'donation.crypto_checkout_rejected',
+      reason: 'rate_limited',
+      limited_by: 'global',
+      retry_after_seconds: Number(globalRes.headers.get('retry-after')),
+    })
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/Donor Name|A private note|mock-api-secret/)
+
+    // Refill global bucket, exhaust one source bucket (5/min) -> info with limited_by: 'source'.
+    db.prepare('DELETE FROM rate_limits WHERE bucket_key = ?').run('crypto:global')
+    fetchFn.mockImplementation(async () => Response.json({ invoice_url: 'https://nowpayments.io/payment/?iid=ok' }))
+    for (let i = 0; i < 5; i += 1) {
+      expect((await submit('203.0.113.21')).status).toBe(201)
+    }
+    warn.mockClear()
+    info.mockClear()
+    const sourceRes = await submit('203.0.113.21')
+    expect(sourceRes.status).toBe(429)
+    expect(warn).not.toHaveBeenCalled()
+    expect(JSON.parse(String(info.mock.calls[0]?.[0]))).toEqual({
+      event: 'donation.crypto_checkout_rejected',
+      reason: 'rate_limited',
+      limited_by: 'source',
+      retry_after_seconds: Number(sourceRes.headers.get('retry-after')),
+    })
+
+    // Exhaust global bucket again for the already-exhausted source -> warn with limited_by: 'both'.
+    db.prepare('UPDATE rate_limits SET tokens = 0, updated_at = ? WHERE bucket_key = ?').run(NOW, 'crypto:global')
+    const bothRes = await submit('203.0.113.21')
+    expect(bothRes.status).toBe(429)
+    expect(JSON.parse(String(warn.mock.calls[0]?.[0]))).toEqual({
+      event: 'donation.crypto_checkout_rejected',
+      reason: 'rate_limited',
+      limited_by: 'both',
+      retry_after_seconds: Number(bothRes.headers.get('retry-after')),
+    })
     db.close()
+  })
+
+  it('logs paused checkout at info level and avoids false warnings when checkout is intentionally unconfigured', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    const paused = setup()
+    paused.store.patchConfig({ cryptoCheckoutPaused: true })
+    const pausedRes = await paused.submit()
+    expect(pausedRes.status).toBe(503)
+    expect(await pausedRes.json()).toEqual({ error: 'crypto_checkout_paused' })
+    expect(paused.fetchFn).not.toHaveBeenCalled()
+    expect(warn).not.toHaveBeenCalled()
+    expect(JSON.parse(String(info.mock.calls[0]?.[0]))).toEqual({
+      event: 'donation.crypto_checkout_rejected',
+      reason: 'crypto_checkout_paused',
+    })
+    paused.db.close()
+
+    info.mockClear()
+    const unconfigured = setup({ NOWPAYMENTS_API_KEY: '' })
+    const unconfiguredRes = await unconfigured.submit()
+    expect(unconfiguredRes.status).toBe(503)
+    expect(await unconfiguredRes.json()).toEqual({ error: 'crypto_not_configured' })
+    expect(unconfigured.onCall).not.toHaveBeenCalled()
+    expect(warn).not.toHaveBeenCalled()
+    unconfigured.db.close()
   })
 })

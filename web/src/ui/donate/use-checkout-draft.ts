@@ -10,8 +10,8 @@ interface Draft {
   message: string
 }
 
-// Keep the draft and retry deadline above the channel switcher. A verification
-// token and any pending redirect belong only to the mounted form.
+// Keep the draft and rate-limit cooldown above the channel switcher. Any pending
+// request and navigation belong only to the mounted form.
 export function useCheckoutDraft() {
   const [fields, setFields] = useState<Draft>({
     preset: DEFAULT_CRYPTO_AMOUNT, customAmount: '', displayName: '', message: '',
@@ -20,17 +20,22 @@ export function useCheckoutDraft() {
 
   useEffect(() => {
     if (retry === null) return
+    // Align each tick to the next second boundary so early timers do not stall on a repeated count.
+    const delayMs = Math.max(1, retry.deadline - Date.now() - (retry.seconds - 1) * SECOND_MS)
     const timer = window.setTimeout(() => {
       const seconds = Math.ceil((retry.deadline - Date.now()) / SECOND_MS)
       setRetry(seconds > 0 ? { deadline: retry.deadline, seconds } : null)
-    }, SECOND_MS)
+    }, delayMs)
     return () => window.clearTimeout(timer)
   }, [retry])
 
   return {
     fields,
     update: (patch: Partial<Draft>) => setFields(previous => ({ ...previous, ...patch })),
-    wait: (seconds: number) => setRetry({ deadline: Date.now() + seconds * SECOND_MS, seconds }),
+    wait: (seconds: number) => {
+      if (seconds <= 0) return
+      setRetry({ deadline: Date.now() + seconds * SECOND_MS, seconds })
+    },
     retrySeconds: retry?.seconds ?? 0,
   }
 }

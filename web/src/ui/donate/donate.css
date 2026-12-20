@@ -310,12 +310,6 @@
   border: 0;
 }
 
-.donate-checkout-verification:not(:empty) {
-  display: flex;
-  justify-content: center;
-  margin-block-end: 16px;
-}
-
 .donate-crypto-form,
 .donate-crypto-fields {
   display: flex;
@@ -374,9 +368,14 @@
   transition: background-color 160ms, border-color 160ms, color 160ms;
 }
 
-.donate-amount-chip:hover {
+.donate-amount-chip:hover:not(:disabled) {
   background: var(--portal-hover);
   border-color: var(--portal-border-strong);
+}
+
+.donate-amount-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .donate-amount-chip[aria-pressed="true"] {
@@ -408,6 +407,12 @@
 .donate-input::placeholder,
 .donate-textarea::placeholder {
   color: var(--portal-dim);
+}
+
+.donate-input:disabled,
+.donate-textarea:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .donate-input:focus,
