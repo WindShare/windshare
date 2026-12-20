@@ -1,4 +1,4 @@
-use super::{Console, Reply};
+use super::{Client, Console, Reply};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -8,7 +8,7 @@ use hyper::{
 use serde_json::{Value, json};
 use windshare_relay_console::{
     MAX_BODY_BYTES, NO_STORE_CACHE_CONTROL, POLICY, asset, asset_cache_control,
-    http::{check_mutation_headers, extract_cookie, format_session_cookie},
+    http::{ConsoleError, check_mutation_headers, extract_cookie, format_session_cookie},
 };
 
 const COOKIE: &str = "windshare_node_admin";
@@ -55,6 +55,7 @@ impl Console {
     pub(crate) async fn handle(
         &self,
         request: Request<Incoming>,
+        source: anyhow::Result<std::net::IpAddr>,
         node: &crate::node::Runtime,
     ) -> HttpResponse {
         let (parts, body) = request.into_parts();
@@ -115,7 +116,10 @@ impl Console {
                 &parts.method,
                 &path_and_query,
                 &value,
-                &session,
+                Client {
+                    session: &session,
+                    source: source.map_err(|_| ConsoleError::bad_request("invalid_request")),
+                },
                 u64::try_from(
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)?

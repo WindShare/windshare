@@ -1,4 +1,4 @@
-use super::{Console, Reply, Result, database};
+use super::{Console, Reply, Result, database, limits::Operation};
 use crate::node::access::Service;
 use anyhow::anyhow;
 use hyper::{Method, StatusCode};
@@ -13,8 +13,6 @@ use windshare_relay_console::{
     http::ConsoleError,
     text_id,
 };
-
-const ENROLL_LIMIT_PER_MINUTE: u32 = 60;
 
 pub(super) fn require_credential_capacity(db: &Connection) -> Result<()> {
     if database::active_credentials(db)? >= MAX_ACTIVE_CREDENTIALS {
@@ -48,11 +46,13 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         &mut self,
         now: u64,
     ) -> std::result::Result<(), AccessError<anyhow::Error>> {
-        database::throttle(&self.tx.db, "enroll", ENROLL_LIMIT_PER_MINUTE, now).map_err(|error| {
-            error
-                .downcast::<ConsoleError>()
-                .map_or_else(AccessError::Store, AccessError::Rejected)
-        })
+        self.tx
+            .throttle(Operation::Enrollment, now)
+            .map_err(|error| {
+                error
+                    .downcast::<ConsoleError>()
+                    .map_or_else(AccessError::Store, AccessError::Rejected)
+            })
     }
 
     fn pending_enrollment_count(&self) -> Result<usize> {

@@ -1,22 +1,25 @@
-use super::Result;
+use super::{Result, limits::Source};
 use crate::node::access::{BoundAccount, DeviceCredential, DeviceKeys};
 use anyhow::ensure;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use windshare_relay_access::{Credential, Enrollment, EnrollmentState};
-use windshare_relay_console::http::ConsoleError;
 
 const ACTIVE_CREDENTIALS: &str = "json_extract(body, '$.state') = 'Active'";
 const PENDING_ENROLLMENTS: &str = "json_extract(body, '$.state') = 'Pending'";
 
 pub(super) struct Management<'db> {
     pub db: Transaction<'db>,
+    pub(super) source: Source<'db>,
     credential: Option<DeviceCredential>,
 }
 
 impl<'db> Management<'db> {
-    pub(super) fn begin(db: &'db mut Connection) -> Result<Self> {
+    pub(super) fn begin(db: &'db mut Connection, source: Source<'db>, now: u64) -> Result<Self> {
+        let db = db.transaction()?;
+        cleanup(&db, now)?;
         Ok(Self {
-            db: db.transaction()?,
+            db,
+            source,
             credential: None,
         })
     }
@@ -65,22 +68,12 @@ pub(super) fn active_credentials(db: &Connection) -> Result<usize> {
     Ok(usize::try_from(count)?)
 }
 
-pub(super) fn cleanup(db: &Connection, now: u64) -> Result<()> {
+fn cleanup(db: &Connection, now: u64) -> Result<()> {
     let now = i64::try_from(now)?;
     db.execute("DELETE FROM console_account_bindings WHERE credential IN (SELECT id FROM console_enrollments WHERE expires<=?1) AND credential NOT IN (SELECT id FROM console_credentials)", [now])?;
     db.execute("DELETE FROM console_enrollments WHERE expires <= ?1", [now])?;
     db.execute("DELETE FROM console_sessions WHERE expires <= ?1", [now])?;
     db.execute("DELETE FROM console_attempts WHERE expires <= ?1", [now])?;
-    Ok(())
-}
-
-pub(super) fn throttle(db: &Connection, scope: &str, limit: u32, now: u64) -> Result<()> {
-    const WINDOW_MS: u64 = 60_000;
-    let changed=db.execute("INSERT INTO console_attempts VALUES(?1,?2,1) ON CONFLICT(scope) DO UPDATE SET attempts=attempts+1 WHERE attempts<?3",
-        params![scope,i64::try_from(now+WINDOW_MS)?,limit])?;
-    if changed == 0 {
-        return Err(ConsoleError::too_many_requests("slow_down", WINDOW_MS).into());
-    }
     Ok(())
 }
 

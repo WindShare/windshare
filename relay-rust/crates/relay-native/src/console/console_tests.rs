@@ -8,6 +8,13 @@ use windshare_relay_console::{
 };
 use windshare_relay_core::identifiers::ShareId;
 
+pub(super) fn client(session: &str) -> Client<'_> {
+    Client {
+        session,
+        source: Ok(std::net::Ipv4Addr::LOCALHOST.into()),
+    }
+}
+
 fn open(path: &Path, identity: &Identity, policy: &Policy) -> Console {
     let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();
     let db = Database::open(path, endpoint.identity).unwrap();
@@ -18,9 +25,15 @@ fn open(path: &Path, identity: &Identity, policy: &Policy) -> Console {
         .unwrap()
 }
 
+fn get(console: &Console, path: &str, session: &str) -> Reply {
+    console
+        .dispatch(&Method::GET, path, &json!({}), client(session), 100, None)
+        .unwrap()
+}
+
 fn post(console: &Console, path: &str, body: &Value, session: &str) -> Reply {
     console
-        .dispatch(&Method::POST, path, body, session, 100, None)
+        .dispatch(&Method::POST, path, body, client(session), 100, None)
         .unwrap()
 }
 
@@ -108,28 +121,24 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
         drop(db);
         console.0.access.restore_devices(keys);
     }
-    let get = |path: &str| {
-        console
-            .dispatch(&Method::GET, path, &json!({}), &session, 100, None)
-            .unwrap()
-    };
-    let active = get("/api/credentials");
+    let read = |path: &str| get(&console, path, &session);
+    let active = read("/api/credentials");
     let active = active.body["credentials"].as_array().unwrap();
     assert_eq!(active.len(), MAX_ACTIVE_CREDENTIALS);
     assert!(active.iter().all(|entry| entry["revoked_at"].is_null()));
-    let page = get("/api/credentials/revoked");
+    let page = read("/api/credentials/revoked");
     assert_eq!(page.status, StatusCode::OK);
     let history = page.body["credentials"].as_array().unwrap();
     assert_eq!(history.len(), CREDENTIAL_HISTORY_PAGE_SIZE);
     assert!(history.iter().all(|entry| entry["revoked_at"] == 2));
     let cursor = page.body["next_cursor"].as_str().unwrap();
-    let next = get(&format!("/api/credentials/revoked?after={cursor}"));
+    let next = read(&format!("/api/credentials/revoked?after={cursor}"));
     let older = next.body["credentials"].as_array().unwrap();
     assert_eq!(older.len(), 1);
     assert_eq!(older[0]["revoked_at"], 1);
     assert!(next.body["next_cursor"].is_null());
     assert_eq!(
-        get("/api/credentials/revoked?after=invalid").status,
+        read("/api/credentials/revoked?after=invalid").status,
         StatusCode::BAD_REQUEST
     );
 
@@ -258,9 +267,7 @@ fn password_change_rotates_sessions_and_advertises_capability() {
     )
     .cookie
     .unwrap();
-    let session_info = console
-        .dispatch(&Method::GET, "/api/session", &json!({}), &first, 100, None)
-        .unwrap();
+    let session_info = get(&console, "/api/session", &first);
     assert_eq!(session_info.body["capabilities"]["password_change"], true);
     assert_eq!(
         post(
@@ -292,25 +299,12 @@ fn password_change_rotates_sessions_and_advertises_capability() {
     let replacement = changed.cookie.unwrap();
     for stale in [&first, &second] {
         assert_eq!(
-            console
-                .dispatch(&Method::GET, "/api/session", &json!({}), stale, 100, None)
-                .unwrap()
-                .status,
+            get(&console, "/api/session", stale).status,
             StatusCode::UNAUTHORIZED
         );
     }
     assert_eq!(
-        console
-            .dispatch(
-                &Method::GET,
-                "/api/session",
-                &json!({}),
-                &replacement,
-                100,
-                None,
-            )
-            .unwrap()
-            .status,
+        get(&console, "/api/session", &replacement).status,
         StatusCode::OK
     );
     assert_eq!(
@@ -365,7 +359,7 @@ fn admin_session_cookie_and_lifetime_match_shared_console_policy() {
                 &Method::GET,
                 "/api/session",
                 &json!({}),
-                &session,
+                client(&session),
                 100 + ADMIN_SESSION_LIFETIME_MS - 1,
                 None,
             )
@@ -378,7 +372,7 @@ fn admin_session_cookie_and_lifetime_match_shared_console_policy() {
             &Method::POST,
             "/api/logout",
             &json!({}),
-            &session,
+            client(&session),
             100 + ADMIN_SESSION_LIFETIME_MS - 1,
             None,
         )
@@ -406,7 +400,7 @@ fn admin_session_cookie_and_lifetime_match_shared_console_policy() {
                 &Method::GET,
                 "/api/session",
                 &json!({}),
-                &next_session,
+                client(&next_session),
                 100 + ADMIN_SESSION_LIFETIME_MS,
                 None,
             )
@@ -447,16 +441,7 @@ fn native_console_aligns_error_codes_and_enrollment_payload_contract() {
         "",
     );
     assert_eq!(enrolled.status, StatusCode::OK);
-    let pending = console
-        .dispatch(
-            &Method::GET,
-            "/api/enrollments",
-            &json!({}),
-            &session,
-            100,
-            None,
-        )
-        .unwrap();
+    let pending = get(&console, "/api/enrollments", &session);
     assert_eq!(pending.body["enrollments"][0]["created_at"], 100);
 
     assert_eq!(
@@ -469,16 +454,7 @@ fn native_console_aligns_error_codes_and_enrollment_payload_contract() {
         .status,
         StatusCode::OK
     );
-    let after_approve = console
-        .dispatch(
-            &Method::GET,
-            "/api/enrollments",
-            &json!({}),
-            &session,
-            100,
-            None,
-        )
-        .unwrap();
+    let after_approve = get(&console, "/api/enrollments", &session);
     assert_eq!(after_approve.body, json!({"enrollments": []}));
     let claim_body = json!({
         "enrollment_id": enrolled.body["enrollment_id"],
@@ -506,16 +482,7 @@ fn native_console_aligns_error_codes_and_enrollment_payload_contract() {
         "",
     );
     assert_eq!(next_enrolled.status, StatusCode::OK);
-    let visible = console
-        .dispatch(
-            &Method::GET,
-            "/api/enrollments",
-            &json!({}),
-            &session,
-            100,
-            None,
-        )
-        .unwrap();
+    let visible = get(&console, "/api/enrollments", &session);
     assert_eq!(visible.body["enrollments"].as_array().unwrap().len(), 1);
     assert_eq!(
         visible.body["enrollments"][0]["enrollment_id"],
@@ -536,9 +503,7 @@ fn uninitialized_console_reports_uninitialized_on_session_and_login_only() {
     let identity = Identity::generate().unwrap();
     let console = open(&db, &identity, &Policy::default());
 
-    let session = console
-        .dispatch(&Method::GET, "/api/session", &json!({}), "", 100, None)
-        .unwrap();
+    let session = get(&console, "/api/session", "");
     assert_eq!(session.status, StatusCode::UNAUTHORIZED);
     assert_eq!(session.body, json!({"error": "uninitialized"}));
 
@@ -551,9 +516,7 @@ fn uninitialized_console_reports_uninitialized_on_session_and_login_only() {
     assert_eq!(login.status, StatusCode::UNAUTHORIZED);
     assert_eq!(login.body, json!({"error": "uninitialized"}));
 
-    let creds = console
-        .dispatch(&Method::GET, "/api/credentials", &json!({}), "", 100, None)
-        .unwrap();
+    let creds = get(&console, "/api/credentials", "");
     assert_eq!(creds.status, StatusCode::UNAUTHORIZED);
     assert_eq!(creds.body, json!({"error": "login_required"}));
 
@@ -565,9 +528,7 @@ fn uninitialized_console_reports_uninitialized_on_session_and_login_only() {
     );
 
     // Once initialized, unauthenticated session requests require login rather than initialization.
-    let unauthed = console
-        .dispatch(&Method::GET, "/api/session", &json!({}), "", 100, None)
-        .unwrap();
+    let unauthed = get(&console, "/api/session", "");
     assert_eq!(unauthed.status, StatusCode::UNAUTHORIZED);
     assert_eq!(unauthed.body, json!({"error": "login_required"}));
 
@@ -579,6 +540,47 @@ fn uninitialized_console_reports_uninitialized_on_session_and_login_only() {
     );
     assert_eq!(signed_in.status, StatusCode::OK);
     assert!(signed_in.cookie.is_some());
+}
+
+#[test]
+fn login_source_limits_survive_restart_without_blocking_another_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.sqlite");
+    let identity = Identity::generate().unwrap();
+    let console = open(&path, &identity, &Policy::default());
+    let password = "development-password";
+    let setup = json!({"token": identity.initialization_token(), "password": password});
+    assert_eq!(
+        post(&console, "/api/initialize", &setup, "").status,
+        StatusCode::OK
+    );
+    let login = json!({"password": password});
+    assert_eq!(
+        post(&console, "/api/login", &login, "").status,
+        StatusCode::OK
+    );
+    // Exercise committed failures without running a password hash for each attempt.
+    let rejected = json!({"password": "x".repeat(512)});
+    for _ in 1..8 {
+        assert_eq!(
+            post(&console, "/api/login", &rejected, "").status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    drop(console);
+    let console = open(&path, &identity, &Policy::default());
+    let limited = post(&console, "/api/login", &login, "");
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.body["error"], "slow_down");
+    let remote = Client {
+        session: "",
+        source: Ok("192.0.2.1".parse().unwrap()),
+    };
+    let reply = console
+        .dispatch(&Method::POST, "/api/login", &login, remote, 200, None)
+        .unwrap();
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.cookie.is_some());
 }
 
 fn open_contribution_fixture() -> (tempfile::TempDir, Console, crate::node::Runtime, String) {
@@ -625,7 +627,14 @@ fn contribution_endpoints_enforce_auth_and_capability_availability() {
     // Unauthenticated contribution reads and writes fail closed before touching runtime policy.
     for (method, body) in [(Method::GET, json!({})), (Method::POST, sample_policy)] {
         let reply = console
-            .dispatch(&method, "/api/contribution", &body, "", 10_000, Some(&node))
+            .dispatch(
+                &method,
+                "/api/contribution",
+                &body,
+                client(""),
+                10_000,
+                Some(&node),
+            )
             .unwrap();
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
         assert_eq!(reply.body, json!({"error": "login_required"}));
@@ -643,7 +652,7 @@ fn contribution_endpoints_enforce_auth_and_capability_availability() {
             &Method::GET,
             "/api/session",
             &json!({}),
-            &session,
+            client(&session),
             10_000,
             Some(&no_local_node),
         )
@@ -656,7 +665,7 @@ fn contribution_endpoints_enforce_auth_and_capability_availability() {
                 &method,
                 "/api/contribution",
                 &json!({}),
-                &session,
+                client(&session),
                 10_000,
                 Some(&no_local_node),
             )
@@ -679,7 +688,7 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
                 &method,
                 "/api/contribution",
                 body,
-                &session,
+                client(&session),
                 now,
                 Some(&node),
             )

@@ -196,6 +196,62 @@ async fn configured_relay_endpoint_takes_precedence_over_console_api_prefix() {
 }
 
 #[tokio::test]
+async fn console_enrollment_isolates_proxy_sources_and_recovers_without_spending() {
+    let directory = tempfile::tempdir().unwrap();
+    let ingress = Ingress {
+        endpoint: Endpoint::parse("wss://relay.test/v2/ws").unwrap(),
+        sources: SourcePolicy::trusted_proxy([peer().ip()], "x-windshare-source-ip").unwrap(),
+        ..ingress(32)
+    };
+    let store = crate::Database::open(
+        &directory.path().join("node.sqlite"),
+        ingress.endpoint.identity,
+    )
+    .unwrap();
+    ingress
+        .node
+        .identify(crate::node::Identity::generate().unwrap())
+        .unwrap();
+    ingress
+        .node
+        .open_console(&ingress.endpoint, &store)
+        .unwrap();
+
+    let enroll = async |socket, address: &str, id: u8, status| {
+        let body = serde_json::json!({
+            "device_name": "Laptop",
+            "claim_digest": windshare_relay_console::text_id(&[id; 32]),
+        })
+        .to_string();
+        let request = format!(
+            "POST /api/enrollments HTTP/1.1\r\nHost: relay.test\r\nContent-Type: application/json\r\nX-Windshare-Source-Ip: {address}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (response, _) = exchange_from(&ingress, socket, &request).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap()
+    };
+    let office = "192.0.2.10";
+    let other = "192.0.2.11";
+    enroll(peer(), "malformed", 1, 400).await;
+    let first = enroll(peer(), office, 1, 200).await;
+    for id in 2..=48 {
+        enroll(peer(), office, id, 200).await;
+    }
+    let limited = enroll(peer(), office, 49, 429).await;
+    assert_eq!(limited["error"], "slow_down");
+    assert!(limited["retry_after_ms"].as_u64().unwrap() > 0);
+    assert_eq!(enroll(peer(), office, 1, 200).await, first);
+    // A direct connection from the same office cannot substitute a forwarded address.
+    enroll("192.0.2.10:4321".parse().unwrap(), other, 49, 429).await;
+    enroll(peer(), other, 49, 200).await;
+}
+
+#[tokio::test]
 async fn console_static_assets_cache_only_hashed_bundles() {
     let directory = tempfile::tempdir().unwrap();
     let ingress = Ingress {

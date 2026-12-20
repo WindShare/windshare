@@ -1,4 +1,4 @@
-use super::{Console, Digest, Reply, Result, database, random};
+use super::{Console, Digest, Reply, Result, database::Management, limits::Operation, random};
 use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
@@ -13,7 +13,6 @@ use windshare_relay_console::{
 
 const MIN_PASSWORD: usize = 12;
 const MAX_PASSWORD: usize = 256;
-const MAX_LOGIN_ATTEMPTS: u32 = 12;
 
 const fn invalid() -> ConsoleError {
     ConsoleError::bad_request("invalid_request")
@@ -96,16 +95,18 @@ impl Console {
         sign_in(db, now)
     }
 
-    pub(super) fn login(db: &Connection, body: &Value, now: u64) -> Result<Reply> {
-        database::throttle(db, "login", MAX_LOGIN_ATTEMPTS, now)?;
+    pub(super) fn login(tx: &Management<'_>, body: &Value, now: u64) -> Result<Reply> {
+        tx.throttle(Operation::Login, now)?;
+        let db = &tx.db;
         if !verify_stored_password(db, required_str(body, "password")?)? {
             return Err(ConsoleError::unauthorized("invalid_password").into());
         }
         sign_in(db, now)
     }
 
-    pub(super) fn change_password(db: &Connection, body: &Value, now: u64) -> Result<Reply> {
-        database::throttle(db, "password_change", MAX_LOGIN_ATTEMPTS, now)?;
+    pub(super) fn change_password(tx: &Management<'_>, body: &Value, now: u64) -> Result<Reply> {
+        tx.throttle(Operation::PasswordChange, now)?;
+        let db = &tx.db;
         let current = required_str(body, "current_password")?;
         let next = required_str(body, "new_password")?;
         if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&next.len()) {

@@ -108,6 +108,14 @@ impl Identity {
         SigningKey::from_bytes(&self.seed)
     }
 
+    pub(crate) fn console_source_key(&self) -> [u8; 32] {
+        // Keep short-lived counters valid across restarts without another operator secret.
+        windshare_relay_access::source::hmac_sha256(
+            &self.seed,
+            &[b"windshare/node-console/source-key/v1"],
+        )
+    }
+
     pub(crate) fn initialization_token(&self) -> String {
         use ed25519_dalek::Signer;
         // A restart can reprint the pending link without storing another plaintext secret.

@@ -6,6 +6,7 @@ mod device_login;
 mod device_login_tests;
 mod devices;
 mod http;
+mod limits;
 mod sessions;
 #[cfg(test)]
 #[path = "console_tests.rs"]
@@ -34,6 +35,13 @@ struct Inner {
     node_key: ed25519_dalek::SigningKey,
     account_service: Option<crate::node::usage::Authority>,
     bootstrap: Digest,
+    source_key: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+struct Client<'a> {
+    session: &'a str,
+    source: Result<std::net::IpAddr, ConsoleError>,
 }
 
 enum Outcome<'a> {
@@ -119,6 +127,7 @@ impl Console {
             node_key: identity.key(),
             account_service: authority,
             bootstrap: Digest::of(token.as_bytes()),
+            source_key: identity.console_source_key(),
         }))))
     }
 
@@ -131,7 +140,7 @@ impl Console {
         method: &Method,
         path_and_query: &str,
         body: &Value,
-        session: &str,
+        client: Client<'_>,
         now: u64,
         node: Option<&crate::node::Runtime>,
     ) -> Result<Reply> {
@@ -143,8 +152,12 @@ impl Console {
             .db
             .lock()
             .map_err(|_| anyhow!("console store poisoned"))?;
-        let mut tx = database::Management::begin(&mut db)?;
-        database::cleanup(&tx.db, now)?;
+        let session = client.session;
+        let source = limits::Source {
+            address: client.source,
+            key: &self.0.source_key,
+        };
+        let mut tx = database::Management::begin(&mut db, source, now)?;
         let contribution = node.filter(|runtime| runtime.has_local_contribution());
         let result = match (method, path) {
             (&Method::POST, "/api/initialize") => {
@@ -158,7 +171,7 @@ impl Console {
                     "uninitialized",
                 )))
             }
-            (&Method::POST, "/api/login") => Self::login(&tx.db, body, now).map(Outcome::Reply),
+            (&Method::POST, "/api/login") => Self::login(&tx, body, now).map(Outcome::Reply),
             (&Method::POST, "/api/enrollments/account") => {
                 self.approve_account(&tx.db, body, now).map(Outcome::Reply)
             }
@@ -170,7 +183,7 @@ impl Console {
             }
             (&Method::POST, "/api/logout") => Self::logout(&tx.db, session).map(Outcome::Reply),
             (&Method::POST, "/api/password") => {
-                Self::change_password(&tx.db, body, now).map(Outcome::Reply)
+                Self::change_password(&tx, body, now).map(Outcome::Reply)
             }
             (&Method::GET, "/api/session") => Ok(Outcome::Reply(Reply::ok(json!({
                 "authenticated": true,
