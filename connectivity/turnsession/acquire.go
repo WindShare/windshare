@@ -52,7 +52,7 @@ func (b issueBatch) Acquire(ctx context.Context, service string, fetch turngrant
 		state.pending = nil
 		// A timeout may already have cost one upstream attempt. Fall back to
 		// rebinding until normal renewal instead of forcing another issuance.
-		if _, denied := errors.AsType[turngrant.QuotaDenied](call.err); !denied {
+		if _, denied := errors.AsType[*turngrant.QuotaDenied](call.err); !denied {
 			state.negotiation.clearSuspicion()
 		}
 	}

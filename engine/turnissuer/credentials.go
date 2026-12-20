@@ -84,7 +84,7 @@ func (r *Resolver) request(ctx context.Context, method, address, token string, b
 		return errUnavailable
 	}
 	if resp.StatusCode == http.StatusTooManyRequests && method == http.MethodPost {
-		return turngrant.QuotaDenied{Until: retryDeadline(r.options.Now(), resp.Header.Get("Retry-After"), data)}
+		return &turngrant.QuotaDenied{Until: retryDeadline(r.options.Now(), resp.Header.Get("Retry-After"), data)}
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		var e struct{ Error string }

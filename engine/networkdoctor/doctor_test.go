@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -85,10 +87,23 @@ func TestSelectedRelayUpgradeDoesNotRegisterOrLeakQuery(t *testing.T) {
 			return
 		}
 		defer conn.CloseNow()
-		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		// Derive the timeout from t.Context() instead of r.Context().
+		// After HTTP 101 is flushed, ProbeWebSocket immediately closes the socket;
+		// if net/http's background reader sees that EOF before Hijack aborts it,
+		// r.Context() is already canceled even though no data was sent.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		if _, _, err := conn.Read(ctx); err == nil || ctx.Err() != nil {
-			closed <- errors.New("client sent application data or left socket open")
+		_, _, err = conn.Read(ctx)
+		if err == nil {
+			closed <- errors.New("client sent application data")
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			closed <- errors.New("client left socket open")
+			return
+		}
+		if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) && websocket.CloseStatus(err) == -1 {
+			closed <- err
 			return
 		}
 		closed <- nil

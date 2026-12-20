@@ -9,7 +9,7 @@
 | `v2signal/` | Canonical E2E WebRTC signaling schema, codec, and validation |
 | `v2peer/`, `v2peer/peerset/` | Peer negotiation/admission and demand-driven `PeerSet` orchestration |
 | `throughput/` | Deterministic path growth and retirement decisions from aggregate progress |
-| `nativepeer/`, `pionpeer/` | Native resource ownership and immutable Pion `PeerConnection` adaptation |
+| `nativepeer/`, `pionpeer/` | Native resource ownership and fixed-socket Pion `PeerConnection` adaptation |
 | `networkstate/` | Address and egress route snapshots with generation tracking |
 | `socketauthority/` | Bounded, independent per-path UDP/TCP socket ownership and leases |
 | `reachability/`, `reachability/gateway/` | Gateway port-mapping leases and reachability refresh |

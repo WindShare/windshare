@@ -87,6 +87,47 @@ func (operation *blockedCandidateOperation) SendCandidate(ctx context.Context, b
 	}
 }
 
+func TestSupplementalCandidatesDeliveredBeforeChannelOpenAndStoppedAfterOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var operation *blockedCandidateOperation
+		h := newReceiverHarness(t, func(_ *ReceiverFactoryConfig, signaling *receiverTestSignaling) {
+			operation = &blockedCandidateOperation{
+				receiverTestOperation: signaling.operation.(*receiverTestOperation),
+				started:               make(chan struct{}), release: make(chan struct{}),
+			}
+			signaling.open = func(context.Context, ReceiverSignalingOperationBinding, []byte) (ReceiverSignalingOperation, error) {
+				return operation, nil
+			}
+		})
+		defer h.attempt.Close()
+		h.answer(t)
+		host := pion.ICECandidate{Foundation: "1", Priority: 1, Address: "10.0.0.8", Port: 43000,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1}
+		h.peer.emitCandidate(&host)
+		receiveTest(t, operation.started)
+		// Emit a late gateway-mapped supplemental candidate while the initial host send is in flight.
+		mapped := pion.ICECandidate{Foundation: "2", Priority: 2, Address: "203.0.113.10", Port: 54321,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1,
+			RelatedAddress: "10.0.0.8", RelatedPort: 43000}
+		h.peer.emitSupplementalCandidate(&mapped, true)
+		close(operation.release)
+		synctest.Wait()
+		if got := operation.sendCalls.Load(); got != 2 {
+			t.Fatalf("expected both host and supplemental mapped candidate to be sent before Open, got %d calls", got)
+		}
+		h.openAndAwaitLane(t)
+		// After DataChannel Open, local candidate emission is stopped cleanly.
+		afterOpen := mapped
+		afterOpen.Port++
+		h.peer.emitSupplementalCandidate(&afterOpen, true)
+		synctest.Wait()
+		if got := operation.sendCalls.Load(); got != 2 {
+			t.Fatalf("supplemental candidate sent after DataChannel Open: %d calls", got)
+		}
+		_ = h.admittedOwner.Close()
+	})
+}
+
 func TestReceiverAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	synctest.Test(t, testReceiverAdmissionProgressesWhileCandidateSendIsBlocked)
 }
@@ -205,6 +246,60 @@ func testSenderAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	if channel.State() != framechannel.Open {
 		t.Fatal("retiring blocked signaling closed the admitted channel")
 	}
+}
+
+func TestSenderSupplementalCandidatesDeliveredBeforeOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := newTestPeerConnection()
+		channel := newTestPeerChannel()
+		session := newTestPeerSession(141)
+		factory := mustTestFactory(t, Config{
+			PeerConnections: PeerConnectionFactoryFunc(func(pion.Configuration) (PeerConnection, error) {
+				return peer, nil
+			}),
+			DataChannels: DataChannelAdapterFunc(func(*pion.DataChannel) (PeerDataChannel, error) {
+				return channel, nil
+			}),
+		})
+		attempt := newPeerAttempt(peerAttemptConfig{
+			factory: factory, session: session, operation: testPeerOperation(testOperationID(142)),
+			offer:  v2signal.Offer{Binding: testBinding(143), SDP: "v=0\r\ns=receiver\r\n"},
+			onDone: func(*peerAttempt, error) {},
+		})
+		var work sync.WaitGroup
+		work.Add(1)
+		attempt.start(context.Background(), &work, turnsession.OfferGrant{})
+		t.Cleanup(func() {
+			attempt.stop(context.Canceled)
+			_ = channel.Close()
+			receiveTest(t, attempt.done)
+			work.Wait()
+			select {
+			case owner := <-session.ownedAdmissions:
+				_ = owner.Close()
+			default:
+			}
+		})
+		// Drain initial answer.
+		receiveTest(t, session.controls)
+		mapped := pion.ICECandidate{
+			Foundation: "2", Priority: 2, Address: "203.0.113.10", Port: 54321,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1,
+			RelatedAddress: "10.0.0.8", RelatedPort: 43000,
+		}
+		peer.emitSupplementalCandidate(&mapped, true)
+		control := receiveTest(t, session.controls)
+		if control.kind != protocolsession.MessagePeerCandidate {
+			t.Fatalf("expected MessagePeerCandidate, got %v", control.kind)
+		}
+		decoded, err := v2signal.DecodeCandidate(control.body)
+		if err != nil || decoded.Candidate != mapped.ToJSON().Candidate {
+			t.Fatalf("unexpected supplemental candidate body: %+v err=%v", decoded, err)
+		}
+		peer.emitDataChannel(&pion.DataChannel{})
+		receiveTest(t, session.admissions)
+		receiveTest(t, attempt.done)
+	})
 }
 
 type uncertainCandidateOperation struct {
@@ -381,6 +476,66 @@ func TestSenderUncertainCandidateCancelAfterOpenDoesNotCountAsEmitted(t *testing
 		last := observations[len(observations)-1]
 		if last.CandidateCounts == nil || last.CandidateCounts.LocalEmitted != 0 {
 			t.Fatalf("canceled uncertain candidate counted as LocalEmitted: %+v", last.CandidateCounts)
+		}
+	})
+}
+
+func TestCandidateAdmissionUpgradesReservedSTUNSlotWhenLateMappingArrives(t *testing.T) {
+	t.Run("reserved_slot_claimed_after_provenance_upgrade", func(t *testing.T) {
+		peer := newTestPeerConnection()
+		accept := candidateAdmission(peer, 12)
+		fillers := []pion.ICECandidate{
+			{Foundation: "1", Priority: 100, Address: "192.168.1.2", Port: 5000, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "1", Priority: 100, Address: "192.168.1.2", Port: 5001, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "2", Priority: 100, Address: "2001:db8::1", Port: 5000, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "2", Priority: 100, Address: "2001:db8::1", Port: 5001, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "3", Priority: 100, Address: "198.51.100.1", Port: 5000, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1},
+			{Foundation: "3", Priority: 100, Address: "198.51.100.1", Port: 5001, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1},
+			{Foundation: "4", Priority: 100, Address: "192.168.1.2", Port: 5000, Protocol: pion.ICEProtocolTCP, Typ: pion.ICECandidateTypeHost, Component: 1, TCPType: "passive"},
+			{Foundation: "4", Priority: 100, Address: "192.168.1.2", Port: 5001, Protocol: pion.ICEProtocolTCP, Typ: pion.ICECandidateTypeHost, Component: 1, TCPType: "passive"},
+			{Foundation: "5", Priority: 100, Address: "192.168.1.2", Port: 5002, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "5", Priority: 100, Address: "192.168.1.2", Port: 5003, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+		}
+		for i := range fillers {
+			if !accept(&fillers[i]) {
+				t.Fatalf("filler %d unexpectedly rejected", i)
+			}
+		}
+
+		sameTuple := pion.ICECandidate{
+			Foundation: "6", Priority: 100, Address: "203.0.113.1", Port: 6000,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1,
+			RelatedAddress: "192.168.1.2", RelatedPort: 6000,
+		}
+		// Ordinary STUN lacks mapped provenance and is rejected by the mapped reserve.
+		if accept(&sameTuple) {
+			t.Fatal("ordinary STUN candidate consumed reserved mapped slot")
+		}
+		// Once the late gateway lease grants mapped provenance, the same tuple is admitted.
+		peer.mu.Lock()
+		peer.mapped = map[string]bool{sameTuple.ToJSON().Candidate: true}
+		peer.mu.Unlock()
+		if !accept(&sameTuple) {
+			t.Fatal("late trusted mapped candidate failed to claim reserved slot")
+		}
+	})
+
+	t.Run("already_accepted_stun_deduplicates_without_extra_signal", func(t *testing.T) {
+		peer := newTestPeerConnection()
+		accept := candidateAdmission(peer, 12)
+		sameTuple := pion.ICECandidate{
+			Foundation: "6", Priority: 100, Address: "203.0.113.1", Port: 6000,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1,
+			RelatedAddress: "192.168.1.2", RelatedPort: 6000,
+		}
+		if !accept(&sameTuple) {
+			t.Fatal("ordinary STUN candidate should be admitted when budget is open")
+		}
+		peer.mu.Lock()
+		peer.mapped = map[string]bool{sameTuple.ToJSON().Candidate: true}
+		peer.mu.Unlock()
+		if accept(&sameTuple) {
+			t.Fatal("upgraded mapped candidate duplicated an already-admitted STUN path")
 		}
 	})
 }

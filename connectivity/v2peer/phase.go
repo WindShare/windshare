@@ -729,6 +729,15 @@ func observePeerICE(peer any, lifecycle *peerPhaseLifecycle) {
 		observer.OnICEConnectionStateChange(lifecycle.observeICE)
 	}
 }
+
+func observeSupplementalCandidates(peer any, callback func(*pion.ICECandidate)) {
+	if source, ok := peer.(interface {
+		OnSupplementalCandidate(func(*pion.ICECandidate))
+	}); ok {
+		source.OnSupplementalCandidate(callback)
+	}
+}
+
 func candidateAdmission(peer any, limit int) func(*pion.ICECandidate) bool {
 	budget := icepolicy.NewCandidateBudget(limit)
 	var mu sync.Mutex

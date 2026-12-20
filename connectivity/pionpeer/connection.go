@@ -1,5 +1,5 @@
-// Package pionpeer adapts one Pion PeerConnection to an immutable connectivity
-// resource snapshot. Retry, mapping and network-generation ownership stay above it.
+// Package pionpeer binds one Pion PeerConnection to a fixed socket allocation.
+// The path owner manages gateway leases, network generations and retries.
 package pionpeer
 
 import (
@@ -30,7 +30,41 @@ type MappedEndpoint struct {
 	Protocol string
 }
 
-// AttemptConfig is a value snapshot; referenced lists are copied before creation.
+var (
+	errUnsupportedMappedProtocol = errors.New("unsupported mapped endpoint protocol")
+	errInvalidMappedTranslation  = errors.New("mapped endpoint does not belong to attempt socket")
+)
+
+func (m MappedEndpoint) validTranslation() bool {
+	return m.Local.IsValid() && m.Local.Port() != 0 &&
+		m.External.IsValid() && m.External.Port() != 0 && m.External != m.Local &&
+		m.External.Addr().Is4() == m.Local.Addr().Is4()
+}
+
+func normalizeMappedEndpoint(endpoint MappedEndpoint) (MappedEndpoint, error) {
+	protocol := endpoint.Protocol
+	if protocol == "" {
+		protocol = "udp"
+	}
+	if protocol != "udp" && protocol != "tcp" {
+		return MappedEndpoint{}, errUnsupportedMappedProtocol
+	}
+	if !endpoint.Local.IsValid() || !endpoint.External.IsValid() {
+		return MappedEndpoint{}, errInvalidMappedTranslation
+	}
+	normalized := MappedEndpoint{
+		Local:    netip.AddrPortFrom(endpoint.Local.Addr().Unmap(), endpoint.Local.Port()),
+		External: netip.AddrPortFrom(endpoint.External.Addr().Unmap(), endpoint.External.Port()),
+		Protocol: protocol,
+	}
+	if !normalized.validTranslation() {
+		return MappedEndpoint{}, errInvalidMappedTranslation
+	}
+	return normalized, nil
+}
+
+// AttemptConfig snapshots startup inputs. CurrentMappings is the only live
+// source of supplemental gateway translations for those same sockets.
 type AttemptConfig struct {
 	ProtocolSessionID   [16]byte
 	PeerPathID          [16]byte
@@ -40,7 +74,10 @@ type AttemptConfig struct {
 	ICE                 iceconfig.Connection
 	SocketLease         *socketauthority.Lease
 	MappedEndpoints     []MappedEndpoint
-	Observe             func(Event)
+	// CurrentMappings revalidates the attempt's lease after a gateway wake so
+	// late UDP or passive TCP mappings can be delivered via OnSupplementalCandidate.
+	CurrentMappings func() []MappedEndpoint
+	Observe         func(Event)
 	// OnClosed runs once synchronously inside Close after physical teardown and
 	// socket lease release, before Close returns to any concurrent caller. It
 	// must be lightweight, non-blocking, and must not reenter Connection.Close.
@@ -80,6 +117,7 @@ type Connection struct {
 	mux         hoststun.Binding
 	candidateMu sync.Mutex
 	candidates  candidateDispatch
+	tcpDisabled bool
 	closed      bool
 	closeOnce   sync.Once
 	closeErr    error
@@ -134,17 +172,17 @@ func NewPeerConnection(configuration pion.Configuration, request AttemptConfig) 
 	// Pion opens separate ephemeral sockets for discovery URLs. The leased mux owns STUN.
 	configuration.ICEServers = nil
 	configuration.ICETransportPolicy = pion.ICETransportPolicyAll
-	connection := &Connection{lease: lease, release: release, request: request, mapped: mapped, mux: mux}
+	connection := &Connection{lease: lease, release: release, request: request, mapped: mapped, mux: mux, tcpDisabled: len(tcpEndpoints) == 0}
 	settings.LoggerFactory = providerLoggerFactory{LoggerFactory: logging.NewDefaultLoggerFactory(), observe: connection.observeDiagnostic}
 	pc, err := pion.NewAPI(pion.WithSettingEngine(settings)).NewPeerConnection(configuration)
 	if err != nil {
 		return fail(err)
 	}
 	connection.PeerConnection = pc
-	pc.OnICEConnectionStateChange(func(state pion.ICEConnectionState) { connection.observe("ice", state.String()) })
+	connection.OnICEConnectionStateChange(nil)
 	pc.OnConnectionStateChange(func(state pion.PeerConnectionState) { connection.observe("peerconnection", state.String()) })
 	connection.OnICECandidate(nil)
-	pc.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(func(pair *pion.ICECandidatePair) { connection.observeSelectedPair(pair) })
+	pc.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(connection.observeSelectedPair)
 	if tcpFailure != nil {
 		connection.observe("tcp_unavailable", tcpFailure.Error())
 	}
@@ -204,7 +242,7 @@ func localEndpointFilter(endpoints []netip.AddrPort) func(net.IP) bool {
 func (c *Connection) LocalDescription() *pion.SessionDescription {
 	description := c.PeerConnection.LocalDescription()
 	hasSTUN := c.mux != nil && len(c.request.ICE.DiscoveryServers()) != 0
-	if description == nil || (len(c.mapped) == 0 && !hasSTUN) {
+	if description == nil || (len(c.mapped) == 0 && !hasSTUN && !c.hasSupplementalConsumer()) {
 		return description
 	}
 	return &pion.SessionDescription{
@@ -230,6 +268,9 @@ func (c *Connection) observe(milestone, state string) {
 // own callbacks. A PC state is recorded as itself, never as an invented DTLS fact.
 func (c *Connection) OnICEConnectionStateChange(callback func(pion.ICEConnectionState)) {
 	c.PeerConnection.OnICEConnectionStateChange(func(state pion.ICEConnectionState) {
+		if state != pion.ICEConnectionStateNew && state != pion.ICEConnectionStateChecking {
+			c.stopSupplementalMappings("ice_" + state.String())
+		}
 		c.observe("ice", state.String())
 		if callback != nil {
 			callback(state)
@@ -249,7 +290,7 @@ func (c *Connection) Close() error {
 	c.closeOnce.Do(func() {
 		c.candidateMu.Lock()
 		c.closed = true
-		c.candidates.replace(nil)
+		c.candidates.close()
 		c.candidateMu.Unlock()
 		if c.beforeClose != nil {
 			c.beforeClose()
@@ -305,30 +346,21 @@ func (c *Connection) SelectedPair() (PairFacts, bool) {
 func mapAttemptEndpoints(requested []MappedEndpoint, endpoints, tcpEndpoints []netip.AddrPort) ([]MappedEndpoint, error) {
 	mapped := make([]MappedEndpoint, 0, len(requested))
 	for _, endpoint := range requested {
-		protocol := endpoint.Protocol
-		if protocol == "" {
-			protocol = "udp"
+		normalized, err := normalizeMappedEndpoint(endpoint)
+		if err != nil {
+			return nil, err
 		}
 		bases := endpoints
-		switch protocol {
-		case "tcp":
+		if normalized.Protocol == "tcp" {
 			if len(tcpEndpoints) == 0 {
 				continue
 			}
 			bases = tcpEndpoints
-		case "udp":
-		default:
-			return nil, errors.New("unsupported mapped endpoint protocol")
 		}
-		if !slices.Contains(bases, endpoint.Local) || !endpoint.External.IsValid() || endpoint.External.Port() == 0 ||
-			endpoint.External.Addr().Is4() != endpoint.Local.Addr().Is4() || endpoint.External == endpoint.Local {
-			return nil, errors.New("mapped endpoint does not belong to attempt socket")
+		if !slices.Contains(bases, normalized.Local) {
+			return nil, errInvalidMappedTranslation
 		}
-		mapped = append(mapped, MappedEndpoint{
-			Local:    netip.AddrPortFrom(endpoint.Local.Addr().Unmap(), endpoint.Local.Port()),
-			External: netip.AddrPortFrom(endpoint.External.Addr().Unmap(), endpoint.External.Port()),
-			Protocol: protocol,
-		})
+		mapped = append(mapped, normalized)
 	}
 	return mapped, nil
 }

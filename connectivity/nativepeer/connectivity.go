@@ -191,7 +191,10 @@ func (n *NativePeerConnectivity) SetDemand(session [16]byte, path v2signal.PeerP
 	}
 	n.refreshDemandLocked(pathKey{session, path}, resources)
 	if changed && resources.content && resources.lease != nil {
-		n.wakeMaintenanceLocked()
+		if !resources.direct {
+			resources.refreshMappingsLocked()
+		}
+		n.wakeMaintenance()
 	}
 	return resources.changes, nil
 }
@@ -329,17 +332,18 @@ func (n *NativePeerConnectivity) refreshUnavailable() {
 	}
 }
 
-func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) {
+func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) reachability.ReconcileResult {
 	n.mu.Lock()
 	authority := n.config.Reachability
 	n.mu.Unlock()
+	var result reachability.ReconcileResult
 	if authority != nil {
-		authority.Reconcile(ctx)
+		result = authority.Reconcile(ctx, n.mappingAvailable)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed {
-		return
+		return reachability.ReconcileResult{}
 	}
 	for key, path := range n.paths {
 		mapped := n.hasMappingLocked(path)
@@ -348,6 +352,7 @@ func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) {
 		}
 		path.mapped = mapped
 	}
+	return result
 }
 func notify(path *pathResources, change Change) {
 	select {
@@ -430,7 +435,8 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *p
 }
 
 func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) {
-	if path.mapped && !n.closed {
+	// A lease can be advertised before the whole gateway pass settles.
+	if !n.closed && (path.mapped || n.hasMappingLocked(path)) {
 		n.scheduleCleanupLocked(n.config.Reachability, false)
 	}
 	if path.lease != nil {

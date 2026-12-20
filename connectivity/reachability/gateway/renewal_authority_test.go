@@ -54,9 +54,9 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 			if err := a.SetDemand(d); err != nil {
 				t.Fatal(err)
 			}
-			a.Reconcile(context.Background())
+			a.Reconcile(context.Background(), nil)
 			now = now.Add(r.DefaultHeadStart)
-			a.Reconcile(context.Background())
+			a.Reconcile(context.Background(), nil)
 			if len(a.Facts()) != 1 {
 				t.Fatal("initial mapping not published")
 			}
@@ -68,7 +68,7 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 			}
 			<-a.Changes()
 			renewing = true
-			a.Reconcile(context.Background())
+			a.Reconcile(context.Background(), nil)
 			lost := mode == "permanent" || mode == "missing"
 			if lost {
 				if len(a.Facts()) != 0 {
@@ -139,9 +139,9 @@ func TestDatagramRenewalExplicitLossAndTransientRetention(t *testing.T) {
 				if err := a.SetDemand(d); err != nil {
 					t.Fatal(err)
 				}
-				a.Reconcile(context.Background())
+				a.Reconcile(context.Background(), nil)
 				now = now.Add(r.DefaultHeadStart)
-				a.Reconcile(context.Background())
+				a.Reconcile(context.Background(), nil)
 				if len(a.Facts()) != 1 {
 					t.Fatal("initial mapping not published")
 				}
@@ -151,7 +151,7 @@ func TestDatagramRenewalExplicitLossAndTransientRetention(t *testing.T) {
 					t.Fatal(err)
 				}
 				renewing = true
-				a.Reconcile(context.Background())
+				a.Reconcile(context.Background(), nil)
 				wantFacts, wantDeletes := 0, 0
 				if mode == "timeout" {
 					wantFacts = 1

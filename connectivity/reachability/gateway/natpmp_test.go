@@ -153,12 +153,12 @@ func TestNATPMPProbeRetriedForRemainingDemand(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	authority.Reconcile(t.Context())
+	authority.Reconcile(t.Context(), nil)
 	now = now.Add(r.DefaultHeadStart)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		authority.Reconcile(t.Context())
+		authority.Reconcile(t.Context(), nil)
 	}()
 	// Receipt proves the first probe is in flight and the longer deadline
 	// belongs to it. A shorter owner still needs this same gateway.
@@ -170,7 +170,7 @@ func TestNATPMPProbeRetriedForRemainingDemand(t *testing.T) {
 	}
 	authority.Withdraw(long.ID)
 	<-done
-	authority.Reconcile(t.Context())
+	authority.Reconcile(t.Context(), nil)
 	if len(authority.Facts()) != 1 {
 		t.Fatal("withdrawal abandoned the remaining owner's mapping")
 	}
