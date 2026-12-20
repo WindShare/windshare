@@ -10,10 +10,13 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/publicdial"
+	"github.com/windshare/windshare/core/diagnostics"
 )
 
 // Only a constraint on future connections belongs in a checkpoint. The
@@ -21,47 +24,112 @@ import (
 type addressConstraint string
 
 const (
-	userNetwork addressConstraint = ""
-	publicOnly  addressConstraint = "public"
+	userNetwork        addressConstraint = ""
+	publicOnDirectDial addressConstraint = "public"
 )
 
-func (deps *Dependencies) initNetwork() {
-	if deps.HTTP == nil {
-		client := &http.Client{Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		if deps.Proxy == nil {
-			deps.Proxy = http.ProxyFromEnvironment
-		} else {
-			transport := http.DefaultTransport.(*http.Transport).Clone()
-			transport.Proxy = deps.Proxy
-			client.Transport = transport
+type requestRoute string
+
+const (
+	routeUserNetwork requestRoute = "user_network"
+	routeProxy       requestRoute = "proxy"
+	routePublicDial  requestRoute = "public_dial"
+)
+
+type httpClient interface {
+	Do(*http.Request) (*http.Response, error)
+}
+
+// Network owns both the route decision and the transport that executes it.
+// Its zero value uses the process proxy configuration.
+type Network struct {
+	proxy  func(*http.Request) (*url.URL, error)
+	client httpClient
+	public httpClient
+}
+
+type routedRequest struct {
+	req    *http.Request
+	client httpClient
+	route  requestRoute
+}
+
+// NewNetwork uses the process proxy configuration for a nil base. An injected
+// transport supplies its own selector and connection settings. Pairing owns
+// the pool, redirect policy, timeout and CONNECT status handling in both cases.
+func NewNetwork(base *http.Transport) Network {
+	var transport *http.Transport
+	if base == nil {
+		// The process-wide RoundTripper may be wrapped by the host.
+		const (
+			idleTimeout      = 90 * time.Second
+			handshakeTimeout = 10 * time.Second
+		)
+		dialer := &net.Dialer{Timeout: requestTimeout}
+		transport = &http.Transport{
+			Proxy: environmentProxy(os.Getenv), DialContext: dialer.DialContext,
+			ForceAttemptHTTP2: true, IdleConnTimeout: idleTimeout, TLSHandshakeTimeout: handshakeTimeout,
 		}
-		deps.HTTP = client
+	} else {
+		transport = base.Clone()
 	}
+	network := Network{proxy: transport.Proxy}
+	transport.Proxy = selectedProxy
+	observeProxyConnect(transport)
+	network.client = &http.Client{
+		Timeout: requestTimeout, Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return network
+}
+
+func (deps *Dependencies) initNetwork() {
 	if deps.LookupIP == nil {
 		deps.LookupIP = net.DefaultResolver.LookupNetIP
 	}
-	if deps.PublicHTTP == nil {
+	if deps.Network.client == nil {
+		deps.Network = NewNetwork(nil)
+	}
+	if deps.Network.public == nil {
 		client := (publicdial.Policy{Lookup: deps.LookupIP}).Client()
 		client.Timeout = requestTimeout
-		deps.PublicHTTP = client
+		deps.Network.public = client
 	}
+}
+
+func (network Network) routeRequest(req *http.Request, direct addressConstraint) (routedRequest, error) {
+	proxy, err := network.proxyFor(req)
+	if err != nil {
+		return routedRequest{route: routeProxy}, err
+	}
+	if proxy != nil {
+		ctx := context.WithValue(req.Context(), proxyKey{}, &proxyAttempt{address: proxy})
+		return routedRequest{req: req.WithContext(ctx), client: network.client, route: routeProxy}, nil
+	}
+	if direct == publicOnDirectDial {
+		return routedRequest{req: req, client: network.public, route: routePublicDial}, nil
+	}
+	return routedRequest{req: req, client: network.client, route: routeUserNetwork}, nil
+}
+
+func (r routedRequest) withTrace(trace *httptrace.ClientTrace) routedRequest {
+	r.req = r.req.WithContext(httptrace.WithClientTrace(r.req.Context(), trace))
+	return r
 }
 
 // A proxy's socket describes the proxy, never the relay. Only positive
 // evidence of a direct public peer tightens later same-origin requests.
-func (deps Dependencies) fetchDiscovery(ctx context.Context, endpoint *url.URL, raw *json.RawMessage) (addressConstraint, error) {
+func (network Network) fetchDiscovery(ctx context.Context, endpoint *url.URL, raw *json.RawMessage) (addressConstraint, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return userNetwork, ErrInvalidDestination
 	}
-	if deps.Proxy != nil {
-		proxy, err := deps.Proxy(req)
-		if err != nil {
-			return userNetwork, &transportError{method: req.Method, cause: err}
-		}
-		if proxy != nil {
-			return userNetwork, call(deps.HTTP, req, raw)
-		}
+	request, err := network.routeRequest(req, userNetwork)
+	if err != nil {
+		return userNetwork, err
+	}
+	if request.route == routeProxy {
+		return userNetwork, request.traceConnection(raw)
 	}
 	var public atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
@@ -72,31 +140,23 @@ func (deps Dependencies) fetchDiscovery(ctx context.Context, endpoint *url.URL, 
 			public.Store(true)
 		}
 	}}
-	err = call(deps.HTTP, req.WithContext(httptrace.WithClientTrace(ctx, trace)), raw)
+	err = request.withTrace(trace).exchange(raw)
 	if public.Load() {
-		return publicOnly, err
+		return publicOnDirectDial, err
 	}
 	return userNetwork, err
 }
 
-// Use the same endpoint for preflight and delivery. Proxy exclusions are
-// specific to the console, even when discovery used a different route.
-func (deps Dependencies) consoleRequest(ctx context.Context, authority claimAuthority, d destination, action string, body io.Reader) (*http.Request, HTTPClient, error) {
-	address := strings.TrimRight(authority.ConsoleURL, "/") + "/api/enrollments" + action
+const enrollmentEndpoint = "/api/enrollments"
+
+func (authority claimAuthority) consoleRequest(ctx context.Context, action string, body io.Reader) (*http.Request, error) {
+	address := strings.TrimRight(authority.ConsoleURL, "/") + enrollmentEndpoint + action
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, body)
 	if err != nil {
-		return nil, nil, ErrInvalidDestination
+		return nil, ErrInvalidDestination
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if !d.requiresPublicDial(authority.RelayConstraint) {
-		return req, deps.HTTP, nil
-	}
-	if deps.Proxy != nil {
-		if proxy, err := deps.Proxy(req); err != nil || proxy != nil {
-			return nil, nil, ErrConsoleProxy
-		}
-	}
-	return req, deps.PublicHTTP, nil
+	return req, nil
 }
 
 // Cancellation and recovery must enforce the same constraints as installation.
@@ -109,30 +169,77 @@ func (run *workflow) post(ctx context.Context, authority claimAuthority, action 
 	if err != nil {
 		return err
 	}
-	req, client, err := run.dependencies.consoleRequest(ctx, authority, d, action, bytes.NewReader(encoded))
+	req, err := authority.consoleRequest(ctx, action, bytes.NewReader(encoded))
 	if err != nil {
 		return &unsentError{err}
 	}
-	if action != "" {
-		return call(client, req, out)
+	request, err := run.dependencies.Network.routeRequest(req, d.directConstraint(authority.RelayConstraint))
+	switch {
+	case err != nil:
+		err = &unsentError{err}
+	case action == "" || request.route == routeProxy:
+		err = request.traceConnection(out)
+	default:
+		err = request.exchange(out)
 	}
+	run.dependencies.recordConsoleRoute(authority.OperationID, enrollmentEndpoint+action, d.delegated(), request.route, err)
+	return err
+}
 
-	// Only the initial POST can release a fresh checkpoint. Missing trace
-	// hooks or a lost response are never evidence of non-delivery.
+func (deps Dependencies) recordConsoleRoute(operationID, endpoint string, delegated bool, route requestRoute, err error) {
+	deps.Log.Info("relay_console_route", "operation_id", operationID, "delegated", delegated, "endpoint", endpoint, "route", route)
+	if !deps.Diagnostics.Enabled() {
+		return
+	}
+	// The endpoint is a fixed API path. User-configured URLs and error text
+	// can contain credentials and must never enter the desktop trace.
+	fields := diagnostics.Fields{
+		"operation_id": diagnostics.Text(operationID),
+		"endpoint":     diagnostics.Text(endpoint),
+		"delegated":    diagnostics.Bool(delegated),
+		"route":        diagnostics.Text(string(route)),
+		"success":      diagnostics.Bool(err == nil),
+	}
+	if problem := ConnectionProblemOf(err); problem != "" {
+		fields["connection_problem"] = diagnostics.Text(string(problem))
+	}
+	if proxy, ok := errors.AsType[*proxyFailure](err); ok && proxy.status != 0 {
+		fields["proxy_status"] = diagnostics.Int(int64(proxy.status))
+	}
+	deps.Diagnostics.Emit(diagnostics.New("relay_console_route", fields))
+}
+
+func (request routedRequest) traceConnection(out any) error {
+	// Only the initial POST consumes unsentError. A missing trace or a lost
+	// response must never release its checkpoint.
 	var started, connected atomic.Bool
 	trace := &httptrace.ClientTrace{
 		GetConn: func(string) { started.Store(true) },
 		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
 	}
-	err = call(client, req.WithContext(httptrace.WithClientTrace(ctx, trace)), out)
-	if connected.Load() {
+	err := request.withTrace(trace).exchange(out)
+	if err == nil || connected.Load() {
 		return err
 	}
-	failure, failed := errors.AsType[*transportError](err)
-	if errors.Is(err, ErrPublicAddress) || (started.Load() && failed && !failure.readingBody) {
+	if errors.Is(err, ErrPublicAddress) {
 		return &unsentError{err}
 	}
-	return err
+	if !started.Load() {
+		return err
+	}
+	if _, ok := errors.AsType[*proxyFailure](err); ok {
+		return &unsentError{err}
+	}
+	failure, ok := errors.AsType[*transportError](err)
+	if !ok || failure.readingBody {
+		return err
+	}
+	// A pooled connection can win a race with an outstanding CONNECT.
+	// Only attribute its failure before a connection has been acquired.
+	if proxy := requestProxy(request.req.Context()); proxy != nil && proxy.awaitingConnect.Load() {
+		err = &proxyFailure{problem: problemProxy, cause: failure.cause}
+	}
+	return &unsentError{err}
 }
 
 type unsentError struct{ error }

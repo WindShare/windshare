@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/netip"
-	"net/url"
 	"sync"
 	"time"
+
+	"github.com/windshare/windshare/core/diagnostics"
 )
 
 type Operation string
@@ -23,10 +23,10 @@ const (
 )
 
 var (
-	ErrDenied            = errors.New("relay access was refused; approve this device or install a new access key")
+	ErrDenied            = errors.New("relay access was refused. Check device approval in the relay console")
 	ErrExpired           = errors.New("relay enrollment expired; start setup again")
 	ErrRevocationPending = errors.New("setup cancelled locally, credential revocation still pending")
-	ErrPendingSetup      = errors.New("another relay setup is pending; finish or cancel it first")
+	ErrPendingSetup      = errors.New("a pairing for this relay is pending; finish or cancel it first")
 	ErrNoPendingSetup    = errors.New("no relay setup is pending; nothing was cancelled")
 	ErrDamagedSetup      = errors.New("cannot verify a damaged pairing record. Check the relay console and revoke any unused device credentials")
 	ErrSetupRunning      = errors.New("relay setup is already running; finish or cancel it first")
@@ -36,7 +36,7 @@ var (
 
 // The recovery for ErrSettingsChanged depends on whether a pending record
 // exists: before one is saved there is nothing to cancel, and once one is saved
-// it blocks every new setup until it is cancelled.
+// it must be retired before replacing that same relay identity.
 var (
 	errSettingsChangedBeforePending = fmt.Errorf("%w; start again", ErrSettingsChanged)
 	errSettingsChangedWhilePending  = fmt.Errorf("%w; cancel this setup and start again", ErrSettingsChanged)
@@ -48,21 +48,15 @@ type Store interface {
 	Update(context.Context, func(*Snapshot) error) (Snapshot, error)
 }
 
-type HTTPClient interface {
-	Do(*http.Request) (*http.Response, error)
-}
 type Dependencies struct {
-	Store      Store
-	HTTP       HTTPClient
-	PublicHTTP HTTPClient
-	// Proxy selects the route for a URL without dialing. An injected HTTP
-	// client that uses a proxy must supply its matching selector.
-	Proxy    func(*http.Request) (*url.URL, error)
-	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
-	Now      func() time.Time
-	Random   io.Reader
-	Wait     func(context.Context, time.Duration) error
-	Log      *slog.Logger
+	Store       Store
+	Network     Network
+	LookupIP    func(context.Context, string, string) ([]netip.Addr, error)
+	Now         func() time.Time
+	Random      io.Reader
+	Wait        func(context.Context, time.Duration) error
+	Log         *slog.Logger
+	Diagnostics diagnostics.Sink
 }
 type Request struct {
 	TrustedConsoleOrigin string
@@ -72,9 +66,12 @@ type Request struct {
 	AccessKey            string
 	Operation            Operation
 	// A key import may replace only the exact pairing the caller chose to abandon.
-	ReplaceOperationID string
+	Replacement KeyReplacement
 }
 type Result struct {
+	// Pairing identifies the acquisition held by this run, including a
+	// previous acquisition retained across a rejected key replacement.
+	Pairing PairingReceipt
 	// Report skipped files separately from the requested relay's outcome.
 	IsolatedRecords                  []RecordIssue
 	RevocationPending                bool
@@ -83,7 +80,18 @@ type Result struct {
 	Enabled, ConfiguredOnly          bool
 	ConsoleURL, OfferedFrontend      string
 }
+
+// PollingChange is independent of approval and service login updates. Only
+// transitions need to reach the user, even during a long outage.
+type PollingChange string
+
+const (
+	PollRetrying  PollingChange = "retrying"
+	PollRecovered PollingChange = "recovered"
+)
+
 type Progress struct {
+	PollingChange                    PollingChange
 	Stage, OperationID, EnrollmentID string
 	Approval                         *DeviceApproval
 	RetryAfter                       time.Duration
@@ -130,7 +138,7 @@ func New(dependencies Dependencies) *Service {
 		dependencies.Wait = wait
 	}
 	if dependencies.Log == nil {
-		dependencies.Log = slog.New(slog.NewJSONHandler(io.Discard, nil))
+		dependencies.Log = slog.New(slog.DiscardHandler)
 	}
 	return &Service{dependencies: dependencies}
 }
@@ -163,23 +171,28 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 	if service.dependencies.Store == nil {
 		return Result{}, errors.New("relay configuration storage is unavailable")
 	}
-	store := &recoveryStore{Store: service.dependencies.Store, request: request,
+	store := &recoveryStore{Store: service.dependencies.Store, url: request.URL,
 		recovery: Recovery{Action: RecoveryUnknown, RelayURL: request.URL}}
 	dependencies := service.dependencies
 	dependencies.Store = store
 	run := workflow{dependencies: dependencies}
 	result, resultErr = run.execute(ctx, request, progress)
 	result.IsolatedRecords = store.isolated
-	service.logIsolated(store.isolated, store.ownedID)
+	if resultErr != nil && request.Replacement.target.OperationID != "" {
+		result.Pairing = request.Replacement.OwnedReceipt()
+	}
+	service.logIsolated(store.isolated, result.Pairing.OperationID)
 	if resultErr != nil {
 		failure, ok := errors.AsType[*SetupError](resultErr)
 		if !ok {
-			failure = &SetupError{Recovery: store.recovery, cause: resultErr}
+			failure = &SetupError{Recovery: store.outcome(result.Pairing, request.Replacement), cause: resultErr}
 		}
 		recovery := failure.Recovery
 		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
-			"operation", request.Operation, "operation_id", recovery.OperationID,
-			"relay_url", recovery.RelayURL, "recovery", recovery.Action, "reason", resultErr)
+			"operation", request.Operation, "operation_id", recovery.OperationID, "resume_count", recovery.ResumeCount,
+			"relay_url", recovery.RelayURL, "recovery", recovery.Action,
+			"settings_changed", recovery.SettingsChanged,
+			"suggest_access_key", failure.SuggestAccessKey(), "reason", resultErr)
 		resultErr = failure
 	}
 	return result, resultErr

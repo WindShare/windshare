@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/internal/testprocess"
 	"github.com/windshare/windshare/internal/testrun"
@@ -20,7 +21,7 @@ const transactionProbePath = "WINDSHARE_CONFIG_TRANSACTION_PROBE"
 
 func TestTransactionsReadLatestSettingsAcrossIndependentStores(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	if err := (FileStore{Path: path}).Save(Config{Profiles: []relayprofile.Candidate{}}); err != nil {
+	if err := (FileStore{Path: path}).Replace(Config{Profiles: []relayprofile.Candidate{}}); err != nil {
 		t.Fatal(err)
 	}
 	const writers = 12
@@ -103,7 +104,7 @@ func TestTransactionExcludesASeparateProcess(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "config.json")
 	store := FileStore{Path: path}
-	if err := store.Save(Config{Profiles: []relayprofile.Candidate{}}); err != nil {
+	if err := store.Replace(Config{Profiles: []relayprofile.Candidate{}}); err != nil {
 		t.Fatal(err)
 	}
 	environment, err := testprocess.InheritEnvironment(map[string]string{transactionProbePath: path})
@@ -148,5 +149,76 @@ func TestTransactionChild(t *testing.T) {
 	})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("lock did not support bounded waiting:", err)
+	}
+}
+
+func TestReplaceAdvancesSettingsImportOnlyWithPendingOperationsWhileUpdatePreservesIt(t *testing.T) {
+	store := FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+	readImportID := func() (string, bool) {
+		t.Helper()
+		var id string
+		var exists bool
+		err := store.Read(t.Context(), func(tx *statefile.Transaction, _ Config) error {
+			data, err := tx.Read(statefile.SettingsImport)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			id, exists = string(data), true
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, exists
+	}
+
+	if err := store.Replace(emptyConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := readImportID(); exists {
+		t.Fatal("Replace wrote SettingsImport without any pending setup operation")
+	}
+
+	if err := store.Transact(t.Context(), func(tx *statefile.Transaction, _ Config) error {
+		return tx.Put("setup/pending.json", []byte("{}"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(t.Context(), func(c *Config) error {
+		c.FrontURL = "https://front-a.example"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := readImportID(); exists {
+		t.Fatal("Update unexpectedly created SettingsImport")
+	}
+
+	if err := store.Replace(emptyConfig()); err != nil {
+		t.Fatal(err)
+	}
+	first, exists := readImportID()
+	if !exists || first == "" {
+		t.Fatalf("Replace did not record SettingsImport with pending operation: (%q, %v)", first, exists)
+	}
+
+	if _, err := store.Update(t.Context(), func(c *Config) error {
+		c.FrontURL = "https://front-b.example"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if afterUpdate, exists := readImportID(); !exists || afterUpdate != first {
+		t.Fatalf("Update altered SettingsImport: got (%q, %v), want (%q, true)", afterUpdate, exists, first)
+	}
+
+	if err := store.Replace(emptyConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if second, exists := readImportID(); !exists || second == "" || second == first {
+		t.Fatalf("second Replace did not advance SettingsImport: first=%q second=%q exists=%v", first, second, exists)
 	}
 }

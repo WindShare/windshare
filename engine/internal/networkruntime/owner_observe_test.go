@@ -108,7 +108,7 @@ func TestOwnedRelayObservationRunsConcurrentlyWithoutBlockingCommunityRefresh(t 
 
 	settingsPath := filepath.Join(t.TempDir(), "config.json")
 	store := relayconfig.FileStore{Path: settingsPath}
-	if err := store.Save(relayconfig.Config{
+	if err := store.Replace(relayconfig.Config{
 		Profiles: []relayprofile.Candidate{
 			{PublicURL: ownerA.URL, Role: relayprofile.Owner, AccessKey: "k1", Node: relayprofile.NodeIdentity{Platform: "native", NodeKey: ownerPublicKey(1)}},
 			{PublicURL: ownerB.URL, Role: relayprofile.Owner, AccessKey: "k2", Node: relayprofile.NodeIdentity{Platform: "native", NodeKey: ownerPublicKey(2)}},

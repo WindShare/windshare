@@ -20,7 +20,7 @@ func TestSaveReplacesEntireSelectionAndRetainsAddressBoundCredentials(t *testing
 		{PublicURL: "https://public.example"},
 		{PublicURL: "https://old-private.example", AccessKey: "old-token"},
 	}
-	if err := Save(Config{FrontURL: "https://old-front.example", Profiles: initial}); err != nil {
+	if err := Replace(Config{FrontURL: "https://old-front.example", Profiles: initial}); err != nil {
 		t.Fatal(err)
 	}
 	private := []relayprofile.Candidate{{
@@ -28,7 +28,7 @@ func TestSaveReplacesEntireSelectionAndRetainsAddressBoundCredentials(t *testing
 		AccessKey: strings.Repeat("<>&", relayprofile.MaxAccessKeyBytes/3),
 	}}
 	for range 2 {
-		if err := Save(Config{FrontURL: "https://front.example/app", Profiles: private, ActiveRelays: []string{private[0].PublicURL}}); err != nil {
+		if err := Replace(Config{FrontURL: "https://front.example/app", Profiles: private, ActiveRelays: []string{private[0].PublicURL}}); err != nil {
 			t.Fatal(err)
 		}
 		loaded, err := Load()
@@ -40,7 +40,7 @@ func TestSaveReplacesEntireSelectionAndRetainsAddressBoundCredentials(t *testing
 			t.Fatal("import retained or added an unselected provider:", err)
 		}
 	}
-	if err := Save(Config{Profiles: private}); err != nil {
+	if err := Replace(Config{Profiles: private}); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := Load()
@@ -75,7 +75,7 @@ func TestSaveRejectsInvalidSelectionBeforeTouchingDisk(t *testing.T) {
 		{{PublicURL: "https://relay.example", AccessKey: "invalid\nheader"}},
 		{{PublicURL: "https://relay.example/" + strings.Repeat("a", maxConfigBytes)}},
 	} {
-		if err := Save(Config{Profiles: candidates}); !errors.Is(err, ErrConfig) {
+		if err := Replace(Config{Profiles: candidates}); !errors.Is(err, ErrConfig) {
 			t.Fatal("invalid selection was not rejected:", err)
 		}
 		after, err := os.ReadFile(path)
@@ -93,7 +93,7 @@ func TestImportAtByteLimitCanBeSavedAndLoaded(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv(ConfigFileEnvironment, filepath.Join(t.TempDir(), "config.json"))
-	if err := Save(candidates); err != nil {
+	if err := Replace(candidates); err != nil {
 		t.Fatal("accepted configuration could not be saved:", err)
 	}
 	loaded, err := Load()
@@ -110,7 +110,7 @@ func TestSaveDestinationFailuresDoNotCreateStagedCredentials(t *testing.T) {
 	}
 	for _, path := range []string{"", root, filepath.Join(parentFile, "config.json")} {
 		t.Setenv(ConfigFileEnvironment, path)
-		if err := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err == nil {
+		if err := Replace(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err == nil {
 			t.Fatal("invalid destination was accepted")
 		}
 	}
@@ -137,7 +137,7 @@ func TestSaveRefusesSymlinkDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv(ConfigFileEnvironment, link)
-	if err := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err == nil {
+	if err := Replace(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err == nil {
 		t.Fatal("import replaced a symbolic destination")
 	}
 	if after, err := os.ReadFile(target); err != nil || string(after) != "keep" {

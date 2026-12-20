@@ -81,7 +81,7 @@ func TestEquivalentFrontendSpellingsShareScopeAndDeduplication(t *testing.T) {
 	r.communityKick = make(chan struct{}, 1)
 
 	store := relayconfig.FileStore{Path: settingsPath}
-	if err := store.Save(relayconfig.Config{
+	if err := store.Replace(relayconfig.Config{
 		Profiles: []relayprofile.Candidate{},
 		FrontURL: "https://文件.example/share/",
 	}); err != nil {

@@ -269,7 +269,10 @@ func (store FileStore) Load() (Config, error) {
 	return loadPath(path, origin, true)
 }
 
-func (store FileStore) Save(config Config) error {
+// Replace atomically replaces the entire configuration document and invalidates
+// any in-flight relay pairings so a prior setup cannot introduce relays outside
+// the newly imported policy. Use Update for incremental edits.
+func (store FileStore) Replace(config Config) error {
 	data, err := encode(config)
 	if err != nil {
 		if isOversizedError(err) {
@@ -279,7 +282,7 @@ func (store FileStore) Save(config Config) error {
 		}
 		return err
 	}
-	return store.saveEncoded(config, data)
+	return store.replaceEncoded(config, data)
 }
 
 func (store FileStore) locationWithOrigin() (path string, origin PathOrigin, err error) {

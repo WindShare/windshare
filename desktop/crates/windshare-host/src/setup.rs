@@ -1,5 +1,9 @@
 use serde::Deserialize;
 
+#[cfg(test)]
+#[path = "setup_tests.rs"]
+mod tests;
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Setup {
@@ -21,6 +25,8 @@ pub enum Setup {
         #[serde(flatten)]
         context: SetupContext,
         recovery: Option<SetupRecovery>,
+        #[serde(default)]
+        suggest_access_key: bool,
         error: crate::Failure,
     },
     Cancelling {
@@ -49,8 +55,13 @@ pub enum SetupStep {
     Requesting,
     AwaitingApproval {
         approval: Box<DeviceApproval>,
+        #[serde(default)]
+        retrying: bool,
     },
-    Installing,
+    Installing {
+        #[serde(default)]
+        retrying: bool,
+    },
     Guest,
 }
 
@@ -121,12 +132,13 @@ pub enum SetupRecovery {
     RetryCancel,
     Revoke,
     Blocked,
+    Replace,
 }
 
 impl Setup {
     pub(crate) fn offers_guest(&self) -> bool {
         matches!(self, Self::Running {
-            step: SetupStep::AwaitingApproval { approval }, ..
+            step: SetupStep::AwaitingApproval { approval, .. }, ..
         } if approval.guest_available && !approval.verification_url.is_empty())
     }
 
@@ -158,14 +170,42 @@ impl Setup {
         matches!(self, Self::Running { .. } | Self::Cancelling { .. })
     }
 
-    pub const fn unfinished(&self) -> bool {
+    /// True while a setup or cancellation is running or failed to cancel and
+    /// therefore still locks configuration and blocks quiet shutdown.
+    pub const fn has_active_work(&self) -> bool {
+        self.busy()
+            || matches!(
+                self,
+                Self::CancelFailed { .. }
+                    | Self::Failed {
+                        recovery: Some(SetupRecovery::RetryCancel),
+                        ..
+                    }
+            )
+    }
+
+    /// True when a pairing is paused on disk without locking other relays or
+    /// requiring quit confirmation.
+    pub const fn is_paused_pairing(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed {
+                recovery: Some(SetupRecovery::Continue | SetupRecovery::Cancel),
+                ..
+            }
+        )
+    }
+
+    /// True once the setup has reached a terminal outcome that neither locks
+    /// configuration nor remains paused as an active pairing.
+    pub const fn is_settled(&self) -> bool {
         match self {
-            Self::Running { .. } | Self::Cancelling { .. } | Self::CancelFailed { .. } => true,
-            Self::Failed { recovery, .. } => !matches!(
-                recovery,
-                Some(SetupRecovery::Restart | SetupRecovery::Blocked | SetupRecovery::Revoke)
-            ),
-            _ => false,
+            Self::Finished { .. } | Self::Cancelled { .. } => true,
+            Self::Failed { .. } => !self.has_active_work() && !self.is_paused_pairing(),
+            Self::Idle
+            | Self::Running { .. }
+            | Self::Cancelling { .. }
+            | Self::CancelFailed { .. } => false,
         }
     }
 
@@ -192,13 +232,35 @@ impl Setup {
         }
     }
 
-    pub fn can_configure(&self, operation: &str) -> bool {
-        !self.busy()
-            && !self.requires_cancellation()
-            && (!self.unfinished()
-                || self
-                    .context()
-                    .is_some_and(|context| context.operation_id == operation))
+    /// True when a failed setup can be superseded in place by submitting an
+    /// access key against the shown pairing receipt.
+    pub const fn replaceable_pairing(&self) -> Option<&SetupContext> {
+        if let Self::Failed {
+            context,
+            recovery: Some(SetupRecovery::Continue | SetupRecovery::Replace),
+            ..
+        } = self
+        {
+            Some(context)
+        } else {
+            None
+        }
+    }
+
+    // A paused pairing can still be retried or cancelled without reserving
+    // the session for its original share or preventing edits to other relays.
+    pub const fn can_configure(&self) -> bool {
+        !self.has_active_work()
+    }
+
+    /// The owning share and the global settings dialog can handle the setup
+    /// inline. Other shares only need to return to it while configuration is locked.
+    pub fn configuration_blocker_for(&self, operation_id: &str) -> Option<&SetupContext> {
+        self.context().filter(|context| {
+            !self.can_configure()
+                && !operation_id.is_empty()
+                && context.operation_id != operation_id
+        })
     }
 
     pub const fn requires_cancellation(&self) -> bool {

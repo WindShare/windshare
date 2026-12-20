@@ -2,14 +2,88 @@ use super::{Language, formatting::sanitize_display_text};
 use std::fmt::Write as _;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure,
+    Failure, Setup, SetupConnectionProblem, SetupRecovery,
 };
+
+#[cfg(test)]
+#[path = "config_failure_tests.rs"]
+mod tests;
 
 const CONFIG_FILE_ENV: &str = "WINDSHARE_CONFIG_FILE";
 const DEFAULT_MAX_CONFIG_KIB: &str = "64";
 const MAX_PORT: u16 = 65535;
 
 impl Language {
+    fn proxy_guidance(self, failure: &Failure) -> Option<&'static str> {
+        let problem = failure.connection_problem.or(match failure.code.as_str() {
+            "setup_proxy_auth" => Some(SetupConnectionProblem::ProxyAuth),
+            "setup_proxy_config" => Some(SetupConnectionProblem::ProxyConfig),
+            "setup_proxy" => Some(SetupConnectionProblem::Proxy),
+            _ => None,
+        })?;
+        let guidance = match (self, problem) {
+            (Self::English, SetupConnectionProblem::ProxyAuth) => "Check your proxy credentials.",
+            (Self::English, SetupConnectionProblem::ProxyConfig) => {
+                "Check the proxy protocol, address and port."
+            }
+            (Self::English, SetupConnectionProblem::Proxy) => {
+                "Check your network and proxy settings."
+            }
+            (Self::SimplifiedChinese, SetupConnectionProblem::ProxyAuth) => {
+                "请检查代理认证方式和账号密码。"
+            }
+            (Self::SimplifiedChinese, SetupConnectionProblem::ProxyConfig) => {
+                "请检查代理协议、地址和端口。"
+            }
+            (Self::SimplifiedChinese, SetupConnectionProblem::Proxy) => "请检查网络和代理设置。",
+            _ => return None,
+        };
+        Some(guidance)
+    }
+
+    fn revocation_pending_message(self, failure: &Failure) -> String {
+        let pending = self.text(super::Text::RevocationPending);
+        let Some(guidance) = self.proxy_guidance(failure) else {
+            return pending.to_owned();
+        };
+        match self {
+            Self::English => format!("{pending} {guidance}"),
+            Self::SimplifiedChinese => format!("{pending}{guidance}"),
+        }
+    }
+
+    pub fn setup_failure_message(self, setup: &Setup, failure: &Failure) -> String {
+        // A rejected command can leave the previous setup in the host snapshot.
+        if let Setup::Failed {
+            recovery: Some(SetupRecovery::Revoke),
+            error,
+            ..
+        } = setup
+            && error == failure
+        {
+            return self.revocation_pending_message(failure);
+        }
+        let mut message = self.failure_message(failure);
+        if let Setup::Failed {
+            suggest_access_key: true,
+            error,
+            ..
+        } = setup
+            && error == failure
+        {
+            match self {
+                Self::English => {
+                    if !message.ends_with('.') {
+                        message.push('.');
+                    }
+                    message.push_str(" You can also add the relay with an existing access key.");
+                }
+                Self::SimplifiedChinese => message.push_str("也可使用已有访问密钥添加中转。"),
+            }
+        }
+        message
+    }
+
     pub fn failure_message(self, failure: &Failure) -> String {
         if let Some(config) = failure.config_failure.as_deref() {
             return self.config_failure_error(config);
@@ -17,13 +91,26 @@ impl Language {
         if failure.code == "setup_damaged_record" {
             return self.text(super::Text::DamagedPairingRecord).into();
         }
+        if failure.code == Failure::CODE_SETUP_REVOCATION_PENDING {
+            return self.revocation_pending_message(failure);
+        }
+        if let Some(guidance) = self.proxy_guidance(failure) {
+            return match self {
+                Self::English => format!("Proxy connection failed. {guidance}"),
+                Self::SimplifiedChinese => format!("代理连接失败。{guidance}"),
+            };
+        }
         if self == Self::SimplifiedChinese {
             match failure.code.as_str() {
                 "setup_console_origin" => return "请使用公网 HTTPS 控制台，或与中转同源的局域网控制台。本机回环地址可以使用不同端口，但协议须一致。".into(),
-                "setup_console_address" => return "此控制台需要公网 HTTPS 地址。请检查网络，或使用已有访问密钥添加中转。".into(),
-                "setup_console_proxy" => return "通过当前代理无法确认控制台是否使用公网地址。请直连控制台，或使用已有访问密钥添加中转。".into(),
+                "setup_console_address" => return "此控制台需要公网 HTTPS 地址。请检查网络。".into(),
+                "setup_access_denied" => return "中转拒绝了访问。请在控制台确认此设备是否已获授权。".into(),
+                "setup_replace" => return "此中转有未完成的配对。清空密钥可继续配对，也可以改用此密钥。".into(),
+                "setup_replace_conflict" => return "中转配置已变更，旧配对无法继续。可直接改用此密钥，或清空密钥后再次提交以取消旧配对。".into(),
                 "setup_proxy_source" => return "此节点无法识别客户端来源地址，请检查反向代理的来源 IP 请求头配置。".into(),
-                "setup_pending" => return "请先完成或取消已有配对。仅填写以下地址可继续配对。".into(),
+                "setup_pending" => return "此中转有未完成的配对，请先完成或取消。".into(),
+                "setup_settings_changed_pending" => return "分享设置已变更，请先取消此设置后重试。".into(),
+                "setup_settings_changed" => return "分享设置已变更，请重试。".into(),
                 "setup_superseded" => return "原配对已完成、取消或被替换，请核对当前中转设置。".into(),
                 "setup_timeout" => return "连接超时，请稍后重试。".into(),
                 "setup_dns" => return "无法解析服务地址，请检查地址和 DNS 设置。".into(),

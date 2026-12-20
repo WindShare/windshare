@@ -59,13 +59,20 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 	app.deps.setup = func(_ context.Context, input SetupInput, report func(relaysetup.Progress)) (SetupResult, error) {
 		approval := &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew, UserCode: "PAIR", VerificationURL: "https://console.example/approve", GuestAvailable: true}
 		report(relaysetup.Progress{Approval: approval})
-		report(relaysetup.Progress{Stage: "authorization_pending"})
-		if step := app.snapshot().Setup.Step; step.Kind() != "awaiting_approval" || step.Approval() == nil || *step.Approval() != *approval {
+		report(relaysetup.Progress{Stage: "temporarily_unavailable", PollingChange: relaysetup.PollRetrying})
+		updated := *approval
+		updated.ServiceLogin = &relaysetup.ServiceLogin{Status: relaysetup.LoginUnavailable}
+		report(relaysetup.Progress{Approval: &updated})
+		if step := app.snapshot().Setup.Step; !step.retrying || step.Approval() == nil || *step.Approval() != updated {
+			t.Error("account lookup lost retry state or approval", step)
+		}
+		report(relaysetup.Progress{Stage: "authorization_pending", PollingChange: relaysetup.PollRecovered})
+		if step := app.snapshot().Setup.Step; step.retrying || step.Kind() != "awaiting_approval" || step.Approval() == nil || *step.Approval() != updated {
 			t.Error("polling replaced a pending user decision", step)
 		}
 		report(relaysetup.Progress{Stage: relaysetup.StageInstalling})
-		report(relaysetup.Progress{Stage: "temporarily_unavailable"})
-		if step := app.snapshot().Setup.Step; step.Kind() != relaysetup.StageInstalling || step.Approval() != nil || step.Prompt() != nil {
+		report(relaysetup.Progress{Stage: "temporarily_unavailable", PollingChange: relaysetup.PollRetrying})
+		if step := app.snapshot().Setup.Step; !step.retrying || step.Kind() != relaysetup.StageInstalling || step.Approval() != nil || step.Prompt() != nil {
 			t.Error("stale decision remained during installation", step)
 		}
 		return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
@@ -90,14 +97,15 @@ func TestSetupStepWireProjection(t *testing.T) {
 		Kind     string
 		Prompt   *relaysetup.ConsoleConfirmation
 		Approval *relaysetup.DeviceApproval
+		Retrying bool
 	}
 	for _, tc := range []struct {
 		step SetupStep
 		want *wireStep
 	}{
-		{SetupStep{confirmConsoleStep(prompt)}, &wireStep{Kind: "confirm_console", Prompt: &prompt}},
-		{SetupStep{deviceApprovalStep(approval)}, &wireStep{Kind: "awaiting_approval", Approval: &approval}},
-		{SetupStep{stepInstalling}, &wireStep{Kind: "installing"}},
+		{SetupStep{state: confirmConsoleStep(prompt)}, &wireStep{Kind: "confirm_console", Prompt: &prompt}},
+		{SetupStep{state: deviceApprovalStep(approval)}, &wireStep{Kind: "awaiting_approval", Approval: &approval}},
+		{SetupStep{state: stepInstalling, retrying: true}, &wireStep{Kind: "installing", Retrying: true}},
 		{SetupStep{}, nil},
 	} {
 		data, err := json.Marshal(SetupView{Step: tc.step})

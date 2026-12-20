@@ -11,7 +11,8 @@ pub use settings::setting_row;
 
 use crate::localization::Text;
 use windshare_host::{
-    Model, RelayOperation, RelayPreferences, Setup, SetupContext, SetupRequest, SetupSettlement,
+    Model, RelayOperation, RelayPreferences, Setup, SetupContext, SetupRequest, SetupRequestKind,
+    SetupSettlement,
 };
 
 #[cfg(test)]
@@ -70,30 +71,56 @@ fn setup_finished_feedback(model: &Model) -> Option<Text> {
     }
 }
 
-fn settings_visible_setup(setup: &Setup) -> Option<&SetupContext> {
-    setup.context().filter(|ctx| {
-        setup.unfinished() && (ctx.operation_id.is_empty() || setup.requires_cancellation())
-    })
+fn settings_visible_setup(model: &Model) -> Option<&SetupContext> {
+    let ctx = model.live_setup()?;
+    (ctx.operation_id.is_empty()
+        || model.setup.requires_cancellation()
+        || model.is_operation_ended(&ctx.operation_id))
+    .then_some(ctx)
 }
 
-/// Banner presentation for `Settings -> Relays & network` while the host's
-/// single global setup workflow is unfinished. Share-scoped setups that do not
-/// require cancellation still lock all network controls, so settings surfaces a
-/// return path instead of adopting their completion/error ownership.
+/// Live share-scoped setups keep their return path while the share still awaits
+/// a live link, whereas active cancellation/cleanup on an ended share stays inline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsSetupBanner<'a> {
     InlineProgress,
     ReturnToShare(&'a SetupContext),
 }
 
-fn settings_setup_banner(setup: &Setup) -> Option<SettingsSetupBanner<'_>> {
-    if !setup.unfinished() {
-        return None;
-    }
-    if settings_visible_setup(setup).is_some() {
+fn settings_setup_banner(model: &Model) -> Option<SettingsSetupBanner<'_>> {
+    let ctx = model.live_setup()?;
+    if settings_visible_setup(model).is_some() {
         return Some(SettingsSetupBanner::InlineProgress);
     }
-    setup.context().map(SettingsSetupBanner::ReturnToShare)
+    Some(SettingsSetupBanner::ReturnToShare(ctx))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PausedInlineSetup<'a> {
+    relay_url: &'a str,
+    resumable_operation: Option<RelayOperation>,
+}
+
+/// Projects relay identity and resume eligibility for paused pairings rendered
+/// inline on Network Settings. `Cancel` pairings still show which relay needs
+/// cleanup while withholding the resume entry until cancelled.
+fn settings_paused_pairing(model: &Model) -> Option<PausedInlineSetup<'_>> {
+    if !model.setup.is_paused_pairing() {
+        return None;
+    }
+    let ctx = settings_visible_setup(model)?;
+    if ctx.relay_url.is_empty() {
+        return None;
+    }
+    let resumable_operation = model
+        .setup
+        .resumable_pairing()
+        .filter(|pairing| pairing.operation_id.is_empty())
+        .and_then(|pairing| pairing.relay_operation);
+    Some(PausedInlineSetup {
+        relay_url: &ctx.relay_url,
+        resumable_operation,
+    })
 }
 
 pub fn relay_removed_toast(previous: &Model, current: &Model) -> Option<Text> {
@@ -139,6 +166,12 @@ impl CommunityNoticeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InlineSetupBanner<'a> {
+    relay_url: Option<&'a str>,
+    can_resume: bool,
+}
+
 #[derive(Default)]
 pub struct NetworkSettingsState {
     pub expanded_relay: Option<String>,
@@ -156,7 +189,7 @@ impl NetworkSettingsState {
             SetupRequest::Pending {
                 id, operation_id, ..
             } if operation_id.is_empty() => Some(id.as_str()),
-            _ => settings_visible_setup(&model.setup).map(|context| context.id.as_str()),
+            _ => settings_visible_setup(model).map(|context| context.id.as_str()),
         }?;
         if self.inline_request_id.as_deref() == Some(active_id) {
             return None;
@@ -173,6 +206,49 @@ impl NetworkSettingsState {
         }
     }
 
+    /// Keeps the transient revocation retry entry mounted while Settings owns
+    /// the settled `Revoke` setup, including its own in-flight `Cancel` retry
+    /// request before `Setup::Cancelling` arrives so clicking retry never
+    /// flickers the banner away and back.
+    pub fn revocation_retry_visible(&self, model: &Model) -> bool {
+        let Some(tracked) = self.inline_request_id.as_deref() else {
+            return false;
+        };
+        if !dialog_host::revocation_pending_for(&model.setup, tracked) {
+            return false;
+        }
+        !matches!(
+            &model.setup_request,
+            SetupRequest::Pending { id, kind, .. }
+                if id != tracked || !matches!(kind, SetupRequestKind::Cancel { .. })
+        )
+    }
+
+    fn inline_setup_banner<'a>(&self, model: &'a Model) -> Option<InlineSetupBanner<'a>> {
+        if matches!(
+            settings_setup_banner(model),
+            Some(SettingsSetupBanner::InlineProgress)
+        ) {
+            let paused = settings_paused_pairing(model);
+            return Some(InlineSetupBanner {
+                relay_url: paused.map(|paused| paused.relay_url),
+                can_resume: paused.is_some_and(|paused| paused.resumable_operation.is_some()),
+            });
+        }
+        if self.revocation_retry_visible(model) {
+            let relay_url = model
+                .setup
+                .context()
+                .map(|ctx| ctx.relay_url.as_str())
+                .filter(|url| !url.is_empty());
+            return Some(InlineSetupBanner {
+                relay_url,
+                can_resume: false,
+            });
+        }
+        None
+    }
+
     pub fn inline_feedback(
         &self,
         model: &Model,
@@ -181,9 +257,7 @@ impl NetworkSettingsState {
         match model.setup_settlement(tracked)? {
             SetupSettlement::Finished => setup_finished_feedback(model).map(Ok),
             SetupSettlement::Cancelled => Some(Ok(Text::SetupCancelled)),
-            SetupSettlement::Failed(error) => {
-                (!model.setup.unfinished()).then(|| Err(Box::new(error.clone())))
-            }
+            SetupSettlement::Failed(error) => Some(Err(Box::new(error.clone()))),
         }
     }
 }

@@ -11,9 +11,10 @@ pub use receive::{
 };
 pub use share::{
     BlockingReason, CollisionMembers, Completion, CreationBlock, Failure, Outcome, RecoveryAction,
-    RelayAvailability, RelayStatus, SelectedRoot, Selection, SelectionCollision, Share,
-    ShareAuthorization, ShareState, SiblingConflictKind, SourceInvalidName, SourceOmission,
-    SourceOmissionCause, SourceOmissionReason, SourceOmissions, StopReason,
+    RelayAvailability, RelayStatus, SelectedRoot, Selection, SelectionCollision,
+    SetupConnectionProblem, Share, ShareAuthorization, ShareState, SiblingConflictKind,
+    SourceInvalidName, SourceOmission, SourceOmissionCause, SourceOmissionReason, SourceOmissions,
+    StopReason,
 };
 
 use crate::Setup;
@@ -113,6 +114,16 @@ impl Operation {
         match &self.state {
             OperationState::Submitting => false,
             OperationState::Accepted(share) => share.is_ended(),
+            OperationState::Rejected(_) => true,
+        }
+    }
+
+    /// True once the operation has either published a live share link or ended,
+    /// after which it can never return to pre-link setup or recovery.
+    pub const fn left_setup_stage(&self) -> bool {
+        match &self.state {
+            OperationState::Submitting => false,
+            OperationState::Accepted(share) => share.left_setup_stage(),
             OperationState::Rejected(_) => true,
         }
     }
@@ -340,9 +351,7 @@ impl Model {
             return match &self.setup {
                 Setup::Finished { .. } => Some(crate::SetupSettlement::Finished),
                 Setup::Cancelled { .. } => Some(crate::SetupSettlement::Cancelled),
-                Setup::Failed { error, .. } | Setup::CancelFailed { error, .. }
-                    if !self.setup.unfinished() =>
-                {
+                Setup::Failed { error, .. } if self.setup.is_settled() => {
                     Some(crate::SetupSettlement::Failed(error))
                 }
                 _ => None,
@@ -435,6 +444,29 @@ impl Model {
             || self.receives.iter().any(ReceiveTransfer::is_active)
     }
 
+    fn operation_left_setup_stage(&self, operation_id: &str) -> bool {
+        !operation_id.is_empty()
+            && self
+                .operations
+                .iter()
+                .find(|operation| operation.id == operation_id)
+                .is_some_and(|operation| {
+                    operation.left_setup_stage() || self.stopping_operations.contains(&operation.id)
+                })
+    }
+
+    /// Returns the setup context while it still warrants UI attention: active
+    /// setup/cancellation work (even after its share ends), or a paused pairing
+    /// whose owning share still awaits a live link (including global Settings setups).
+    pub fn live_setup(&self) -> Option<&crate::SetupContext> {
+        let context = self.setup.context()?;
+        if self.setup.has_active_work() {
+            return Some(context);
+        }
+        (self.setup.is_paused_pairing() && !self.operation_left_setup_stage(&context.operation_id))
+            .then_some(context)
+    }
+
     pub fn unfinished_work(&self) -> UnfinishedWork {
         let mut bits = 0;
         if self.has_active_shares() {
@@ -443,7 +475,7 @@ impl Model {
         if self.has_active_receives() {
             bits |= UnfinishedWork::RECEIVES;
         }
-        if self.setup_pending() || self.setup.unfinished() {
+        if self.setup_pending() || self.setup.has_active_work() {
             bits |= UnfinishedWork::SETUP;
         }
         if self.account_busy() {
@@ -487,7 +519,9 @@ impl Model {
                 crate::SetupRequestKind::Configure | crate::SetupRequestKind::Guest
             );
         }
-        (self.setup.unfinished() || self.setup.can_retry_revocation())
+        (self.setup.has_active_work()
+            || self.setup.is_paused_pairing()
+            || self.setup.can_retry_revocation())
             && !matches!(self.setup, Setup::Cancelling { .. })
             && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }
@@ -628,7 +662,7 @@ impl Model {
                 // Once the host reaches a terminal state for the same setup, an
                 // earlier command rejection (such as a failed CancelSetup) is
                 // superseded by the authoritative host state.
-                if self.setup.context().is_some_and(|ctx| ctx.id == *id) && !self.setup.unfinished()
+                if self.setup.context().is_some_and(|ctx| ctx.id == *id) && self.setup.is_settled()
                 {
                     self.setup_request = crate::SetupRequest::Idle;
                 }
@@ -660,8 +694,15 @@ impl Model {
                         crate::SetupRequestKind::Configure,
                     ) => true,
                     (setup, crate::SetupRequestKind::Cancel { acknowledged: true }) => {
-                        // CancelFailed must release the request so the user can retry cleanup.
-                        matches!(setup, Setup::CancelFailed { .. }) || !setup.unfinished()
+                        // CancelFailed / RetryCancel must release the request so the user can retry cleanup.
+                        matches!(
+                            setup,
+                            Setup::CancelFailed { .. }
+                                | Setup::Failed {
+                                    recovery: Some(crate::SetupRecovery::RetryCancel),
+                                    ..
+                                }
+                        ) || setup.is_settled()
                     }
                     (setup, crate::SetupRequestKind::Guest) => !setup.offers_guest(),
                     _ => false,

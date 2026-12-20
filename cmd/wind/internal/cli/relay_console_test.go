@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,26 +13,26 @@ import (
 )
 
 func TestHeadlessConsoleApprovalRequiresExactOrigin(t *testing.T) {
-	const relay = "https://relay.example"
-	const console = "https://console.example"
+	// The httptest TLS certificate covers both the loopback relay and example.com.
+	const console = "https://example.com"
 	for _, tc := range []struct {
 		name, trusted       string
 		wantExit, wantPosts int
 	}{
 		{"absent", "", ExitFailure, 0},
 		{"changed port", console + ":8443", ExitFailure, 0},
-		{"approved", "https://CONSOLE.example:443/", ExitOK, 3},
+		{"approved", "https://EXAMPLE.com:443/", ExitOK, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					posts.Add(1)
 				}
 				var response any
 				switch r.URL.Path {
 				case "/.well-known/windshare":
-					response = map[string]any{"version": 1, "access": "restricted", "relay_url": relay, "console_url": console}
+					response = map[string]any{"version": 1, "access": "restricted", "relay_url": "https://" + r.Host, "console_url": console}
 				case "/api/enrollments":
 					response = map[string]any{"enrollment_id": "id", "user_code": "PAIR", "verification_uri_complete": console + "/?code=PAIR", "interval_ms": 1000, "expires_at": time.Now().Add(time.Minute).UnixMilli()}
 				case "/api/enrollments/claim":
@@ -45,16 +46,27 @@ func TestHeadlessConsoleApprovalRequiresExactOrigin(t *testing.T) {
 					t.Error(err)
 				}
 			}))
+			defer server.Close()
+			proxy, connects := consoleTestProxy(t, server.Listener.Addr().String())
 			client := server.Client()
+			client.Transport.(*http.Transport).Proxy = func(req *http.Request) (*url.URL, error) {
+				if req.URL.Hostname() == "example.com" {
+					return proxy, nil
+				}
+				return nil, nil
+			}
 			app, _, stderr := newRelayTestApp(t, client)
 			app.Stdin = strings.NewReader("yes\n")
 			app.openBrowser = func(context.Context, string) error { t.Error("unexpected browser"); return nil }
-			args := []string{"relay", "onboard", relay, "--no-browser", "--name", "cli-device"}
+			args := []string{"relay", "onboard", server.URL, "--no-browser", "--name", "cli-device"}
 			if tc.trusted != "" {
 				args = append(args, "--trust-console", tc.trusted)
 			}
 			if exit := app.Run(t.Context(), args); exit != tc.wantExit || int(posts.Load()) != tc.wantPosts {
 				t.Fatalf("exit=%d posts=%d stderr=%q", exit, posts.Load(), stderr.String())
+			}
+			if (connects.Load() != 0) != (tc.wantExit == ExitOK) {
+				t.Fatal("unexpected tunnel count", connects.Load())
 			}
 			if tc.wantExit == ExitOK {
 				args[len(args)-1] = console + ":8443"

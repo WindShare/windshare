@@ -184,7 +184,7 @@ func TestDisableCommunityDisablesSubsystemWhilePreservingConfigAndDirectorySTUN(
 	ownerKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{25}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
 	ownerKeyEncoded := base64.RawURLEncoding.EncodeToString(ownerKey)
 	settingsPath := filepath.Join(t.TempDir(), "config.json")
-	if err := (relayconfig.FileStore{Path: settingsPath}).Save(relayconfig.Config{
+	if err := (relayconfig.FileStore{Path: settingsPath}).Replace(relayconfig.Config{
 		Profiles: []relayprofile.Candidate{{
 			PublicURL: ownerRelay.URL,
 			Role:      relayprofile.Owner,

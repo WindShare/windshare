@@ -42,7 +42,7 @@ func TestOverlappingEnrollmentRequests(t *testing.T) {
 			}
 			requests, claims, confirmations := 0, 0, 0
 			deps := Dependencies{Store: store, Now: func() time.Time { return now }}
-			deps.HTTP = fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			deps.Network.client = fakeHTTP(func(r *http.Request) (*http.Response, error) {
 				switch r.URL.Path {
 				case "/.well-known/windshare":
 					return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: relay})
@@ -76,7 +76,7 @@ func TestOverlappingEnrollmentRequests(t *testing.T) {
 			if requests != 2 || claims != 1 || confirmations != 1 || !slices.Equal(sources, []ApprovalSource{tc.winner}) {
 				t.Fatalf("requests=%d claims=%d confirmations=%d approvals=%v", requests, claims, confirmations, sources)
 			}
-			if store.saved.Pending != nil || len(store.saved.Profiles) != 1 || store.saved.Profiles[0].AccessKey != "key" {
+			if store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 1 || store.saved.Profiles[0].AccessKey != "key" {
 				t.Fatal("pairing did not commit the issued credential")
 			}
 		})
@@ -86,7 +86,7 @@ func TestOverlappingEnrollmentRequests(t *testing.T) {
 func TestConcurrentInstallationAcknowledgementsCommitOnce(t *testing.T) {
 	now := time.Unix(100, 0)
 	store := &memoryStore{saved: pendingCredential(now)}
-	request := Request{URL: store.saved.Pending.RelayURL, Operation: AddProfile}
+	request := Request{URL: store.saved.onlyPairing().RelayURL, Operation: AddProfile}
 	deps := Dependencies{Store: store, Now: func() time.Time { return now }}
 	confirmations, installs := 0, 0
 	progress := func(p Progress) {
@@ -94,7 +94,7 @@ func TestConcurrentInstallationAcknowledgementsCommitOnce(t *testing.T) {
 			installs++
 		}
 	}
-	deps.HTTP = fakeHTTP(func(r *http.Request) (*http.Response, error) {
+	deps.Network.client = fakeHTTP(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/api/enrollments/installed" {
 			t.Fatal(r.URL)
 		}
@@ -108,7 +108,7 @@ func TestConcurrentInstallationAcknowledgementsCommitOnce(t *testing.T) {
 		return response(http.StatusOK, struct{}{})
 	})
 	_, err := New(deps).Run(t.Context(), request, progress)
-	if !errors.Is(err, ErrSetupSuperseded) || installs != 1 || store.saved.Pending != nil || len(store.saved.Profiles) != len(prior().Profiles)+1 {
+	if !errors.Is(err, ErrSetupSuperseded) || installs != 1 || store.saved.onlyPairing() != nil || len(store.saved.Profiles) != len(prior().Profiles)+1 {
 		t.Fatalf("confirmations=%d installs=%d err=%v", confirmations, installs, err)
 	}
 }
@@ -118,10 +118,10 @@ func TestLateEnrollmentCannotReviveCancelledRequest(t *testing.T) {
 	for _, replace := range []bool{false, true} {
 		saved := prior()
 		pending := expiredPending(now).withPhase(requesting{})
-		saved.Pending = pending
+		saved.seedPairing(pending)
 		store := &memoryStore{saved: saved}
 		deps := Dependencies{Store: store, Now: func() time.Time { return now }}
-		deps.HTTP = fakeHTTP(func(r *http.Request) (*http.Response, error) {
+		deps.Network.client = fakeHTTP(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path != "/api/enrollments" {
 				t.Fatal(r.URL)
 			}
@@ -131,7 +131,7 @@ func TestLateEnrollmentCannotReviveCancelledRequest(t *testing.T) {
 			if replace {
 				replacement := *pending
 				replacement.OperationID = "replacement"
-				store.saved.Pending = &replacement
+				store.saved.seedPairing(&replacement)
 			}
 			return enrollmentReply(pending.RelayURL, now)
 		})
@@ -139,7 +139,7 @@ func TestLateEnrollmentCannotReviveCancelledRequest(t *testing.T) {
 		if !errors.Is(err, ErrSetupSuperseded) {
 			t.Fatal("late response accepted", err)
 		}
-		current := store.saved.Pending
+		current := store.saved.onlyPairing()
 		if replace {
 			if current == nil || current.OperationID != "replacement" || current.enrollment().ID != "" {
 				t.Fatal("late response advanced a new pairing at the same address")
@@ -184,12 +184,13 @@ func TestInitialEnrollmentPreCreationRefusalReleasesPendingSetup(t *testing.T) {
 			for _, followUp := range []string{"other relay", "same relay access key"} {
 				t.Run(followUp, func(t *testing.T) {
 					var logs bytes.Buffer
-					store := &memoryStore{saved: prior()}
+					store := &memoryStore{saved: pendingCredential(now)}
+					sibling := store.saved.onlyPairing()
 					service := New(Dependencies{
 						Store: store,
 						Now:   func() time.Time { return now },
 						Log:   slog.New(slog.NewJSONHandler(&logs, nil)),
-						HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+						Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 							switch {
 							case r.URL.Path == "/.well-known/windshare" && r.URL.Host == "relay.example":
 								return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: relay})
@@ -217,8 +218,11 @@ func TestInitialEnrollmentPreCreationRefusalReleasesPendingSetup(t *testing.T) {
 					if recovery := setupRecovery(t, err); recovery.Action != RecoveryRestart {
 						t.Fatalf("recovery = %+v, want %s", recovery, RecoveryRestart)
 					}
-					if store.saved.Pending != nil {
-						t.Fatalf("pending setup remained after %s: %+v", tc.code, store.saved.Pending)
+					if store.saved.PendingFor(relay) != nil {
+						t.Fatalf("pending setup remained after %s", tc.code)
+					}
+					if other := store.saved.PendingFor(sibling.RelayURL); other == nil || other.receipt() != sibling.receipt() || other.credential() != sibling.credential() {
+						t.Fatal("refusal changed an unrelated relay installation")
 					}
 					record := findLogRecord(t, logs.Bytes(), "relay_enrollment_released")
 					if record["disposition"] != releaseDispositionRejectedBeforeCreation ||
@@ -247,7 +251,7 @@ func TestInitialEnrollmentInvalidNameAllowsRetryWithUpdatedDeviceName(t *testing
 	service := New(Dependencies{
 		Store: store,
 		Now:   func() time.Time { return now },
-		HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.Path {
 			case "/.well-known/windshare":
 				return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: relay})
@@ -274,8 +278,8 @@ func TestInitialEnrollmentInvalidNameAllowsRetryWithUpdatedDeviceName(t *testing
 		}),
 	})
 	_, err := service.Run(t.Context(), Request{URL: relay, Operation: AddProfile, DeviceName: "RejectedByPolicy"}, nil)
-	if err == nil || setupRecovery(t, err).Action != RecoveryRestart || store.saved.Pending != nil {
-		t.Fatalf("initial invalid_name = %v, pending = %+v", err, store.saved.Pending)
+	if err == nil || setupRecovery(t, err).Action != RecoveryRestart || store.saved.PendingFor(relay) != nil {
+		t.Fatalf("initial invalid_name = %v, pending = %+v", err, store.saved.PendingFor(relay))
 	}
 	result, err := service.Run(t.Context(), Request{URL: relay, Operation: AddProfile, DeviceName: "AcceptedName"}, nil)
 	if err != nil || result.CredentialID != "credential" {
@@ -297,13 +301,17 @@ func TestInitialEnrollmentUncertainFailurePreservesPendingSetup(t *testing.T) {
 		{"503 temporarily unavailable", http.StatusServiceUnavailable, map[string]any{"error": codeTemporarilyUnavailable, "retry_after_ms": 5000}},
 		{"503 carrying slow_down code", http.StatusServiceUnavailable, map[string]any{"error": codeSlowDown, "retry_after_ms": 5000}},
 		{"400 uncontracted refusal", http.StatusBadRequest, map[string]any{"error": "invalid_request"}},
+		{"302 carrying slow_down", http.StatusFound, map[string]any{"error": codeSlowDown}},
+		{"400 carrying slow_down", http.StatusBadRequest, map[string]any{"error": codeSlowDown}},
+		{"429 carrying invalid_name", http.StatusTooManyRequests, map[string]any{"error": codeInvalidName}},
+		{"403 carrying invalid_proxy_source", http.StatusForbidden, map[string]any{"error": codeInvalidProxySource}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &memoryStore{saved: prior()}
 			service := New(Dependencies{
 				Store: store,
 				Now:   func() time.Time { return now },
-				HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 					switch r.URL.Path {
 					case "/.well-known/windshare":
 						return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: relay})
@@ -322,7 +330,7 @@ func TestInitialEnrollmentUncertainFailurePreservesPendingSetup(t *testing.T) {
 			if recovery := setupRecovery(t, err); recovery.Action != RecoveryContinue {
 				t.Fatalf("recovery = %+v, want %s", recovery, RecoveryContinue)
 			}
-			if store.saved.Pending == nil {
+			if store.saved.PendingFor(relay) == nil {
 				t.Fatal("pending setup was discarded on uncertain failure")
 			}
 		})
@@ -346,12 +354,12 @@ func TestResumedAndConcurrentEnrollmentRefusalsPreservePendingSetup(t *testing.T
 				saved := prior()
 				pending := expiredPending(now).withPhase(requesting{})
 				pending.RelayURL, pending.ConsoleURL = relay, relay
-				saved.Pending = pending
+				saved.seedPairing(pending)
 				store := &memoryStore{saved: saved}
 				service := New(Dependencies{
 					Store: store,
 					Now:   func() time.Time { return now },
-					HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+					Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 						if r.URL.Path != "/api/enrollments" {
 							t.Fatalf("unexpected request %s %s", r.Method, r.URL)
 						}
@@ -362,12 +370,12 @@ func TestResumedAndConcurrentEnrollmentRefusalsPreservePendingSetup(t *testing.T
 				if err == nil || setupRecovery(t, err).Action != RecoveryContinue {
 					t.Fatalf("resumed failure = %v, want %s", err, RecoveryContinue)
 				}
-				if store.saved.Pending == nil {
-					t.Fatal("resumed attempt discarded pending setup")
+				active := store.saved.PendingFor(relay)
+				if active == nil || active.OperationID != pending.OperationID || active.ResumeCount != 1 {
+					t.Fatal("resumed attempt lost the acquired pairing")
 				}
-				phase, ok := store.saved.Pending.phase.(requesting)
-				if !ok || !phase.RetryStarted {
-					t.Fatalf("pending phase = %#v, want RetryStarted=true", store.saved.Pending.phase)
+				if _, ok := active.phase.(requesting); !ok {
+					t.Fatalf("refused retry advanced to %T", active.phase)
 				}
 			})
 		}
@@ -383,19 +391,19 @@ func TestResumedAndConcurrentEnrollmentRefusalsPreservePendingSetup(t *testing.T
 			Store: store,
 			Now:   func() time.Time { return now },
 			Log:   slog.New(slog.NewJSONHandler(&logs, nil)),
-			HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Path == "/.well-known/windshare" {
 					return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: relay})
 				}
 				if r.URL.Path != "/api/enrollments" {
 					t.Fatalf("unexpected request %s %s", r.Method, r.URL)
 				}
-				operationID = store.saved.Pending.OperationID
+				operationID = store.saved.PendingFor(relay).OperationID
 				// A second process adopts and retries while the first POST is still in flight.
 				second := New(Dependencies{
 					Store: store,
 					Now:   func() time.Time { return now },
-					HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+					Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 						if req.URL.Path != "/api/enrollments" {
 							t.Fatalf("unexpected retry request %s", req.URL)
 						}
@@ -412,8 +420,8 @@ func TestResumedAndConcurrentEnrollmentRefusalsPreservePendingSetup(t *testing.T
 		if !errors.Is(err, ErrInvalidProxySource) || setupRecovery(t, err).Action != RecoveryContinue {
 			t.Fatalf("initial failure = %v, want ErrInvalidProxySource with %s", err, RecoveryContinue)
 		}
-		if store.saved.Pending == nil || store.saved.Pending.OperationID != operationID {
-			t.Fatalf("adopted pending setup lost: %+v", store.saved.Pending)
+		if active := store.saved.PendingFor(relay); active == nil || active.OperationID != operationID || active.ResumeCount != 1 {
+			t.Fatal("initial refusal discarded the concurrent acquisition")
 		}
 		record := findLogRecord(t, logs.Bytes(), "relay_enrollment_released")
 		if record["disposition"] != releaseDispositionRejectedBeforeCreation || record["released"] != false {

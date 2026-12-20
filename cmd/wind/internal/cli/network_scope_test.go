@@ -687,10 +687,9 @@ func TestManagementCommandsBypassEngineAndUnsolicitedNetworkProbes(t *testing.T)
 				// Invalid CleanupTimeout guarantees any accidental engine.New fails visibly.
 				CleanupTimeout: -1,
 				RelaySetup: relaysetup.Dependencies{
-					Store:      relaysetup.FileStore{Settings: settingsStore},
-					HTTP:       relayServer.Client(),
-					PublicHTTP: relayServer.Client(),
-					Now:        func() time.Time { return now },
+					Store:   relaysetup.FileStore{Settings: settingsStore},
+					Network: relayTestNetwork(relayServer.Client()),
+					Now:     func() time.Time { return now },
 				},
 			},
 		}

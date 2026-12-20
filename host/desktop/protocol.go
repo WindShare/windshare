@@ -269,6 +269,7 @@ type Failure struct {
 	Code               string                     `json:"code"`
 	Message            string                     `json:"message"`
 	EngineCode         string                     `json:"engine_code,omitempty"`
+	ConnectionProblem  string                     `json:"connection_problem,omitempty"`
 	DestinationBinding string                     `json:"destination_binding,omitempty"`
 	RetryAfterMs       int64                      `json:"retry_after_ms,omitempty"`
 	SourcePath         string                     `json:"source_path,omitempty"`
@@ -297,6 +298,12 @@ const (
 // tearing down remote relays in the background or fully settled).
 func (s ShareState) ended() bool {
 	return s == Stopping || s == Finished
+}
+
+// leftSetupStage reports whether the share has published a live link or ended,
+// after which it can never return to pre-link setup or recovery.
+func (s ShareState) leftSetupStage() bool {
+	return s == Sharing || s.ended()
 }
 
 type Share struct {

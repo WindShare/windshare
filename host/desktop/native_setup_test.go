@@ -25,7 +25,7 @@ func TestNativeSetupEnablesNewRelaysWhilePreservingSavedChoices(t *testing.T) {
 			if enabled {
 				initial.ActiveRelays = []string{"https://saved.example"}
 			}
-			if err := store.Save(initial); err != nil {
+			if err := store.Replace(initial); err != nil {
 				t.Fatal(err)
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -58,7 +58,7 @@ func TestNativeSetupEnablesNewRelaysWhilePreservingSavedChoices(t *testing.T) {
 			if err := saved.SetEnabled(server.URL, false); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.Save(saved); err != nil {
+			if err := store.Replace(saved); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := setup.run(t.Context(), SetupInput{RelayURL: server.URL, RelayOperation: relaysetup.AddProfile}, nil); err != nil {

@@ -7,7 +7,7 @@ use super::{
 use crate::{
     desktop::Desktop,
     live::Runtime,
-    localization::{Text, language},
+    localization::{Language, Text, language},
     model::{Action, Overlay},
     preferences::{Persistence, ReceiveConnectivityPreference, ReceiveConnectivitySettings},
 };
@@ -15,6 +15,10 @@ use gpui::{Context, Div, ElementId, FontWeight, prelude::*, px};
 use std::collections::BTreeSet;
 use windshare_host::{PreferenceEdit, RelayMode, RelayOperation, RelayPreferences, SavedRelay};
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod tests;
 
 const CARD_PADDING_X: f32 = 24.;
 const CARD_PADDING_Y: f32 = 20.;
@@ -49,7 +53,7 @@ impl Desktop {
 
     pub(crate) fn network_attention_tone(&self, cx: &gpui::App) -> Option<Tone> {
         if let Runtime::Native(session) = &self.runtime
-            && session.model(cx).setup.unfinished()
+            && session.model(cx).live_setup().is_some()
         {
             return Some(Tone::Peach);
         }
@@ -59,14 +63,14 @@ impl Desktop {
     }
 
     pub(super) fn network_settings_busy(&self, cx: &gpui::App) -> bool {
-        let (pending, setup_unfinished) = match &self.runtime {
+        let (pending, blocked) = match &self.runtime {
             Runtime::Native(session) => {
                 let model = session.model(cx);
-                (model.setup_pending(), model.setup.unfinished())
+                (model.setup_pending(), !model.setup.can_configure())
             }
             Runtime::Preview(_) => (false, false),
         };
-        pending || setup_unfinished || self.runtime.selection_disabled(cx)
+        pending || blocked || self.runtime.selection_disabled(cx)
     }
 
     pub fn network_settings_page(&self, theme: Theme, compact: bool, cx: &Context<Self>) -> Div {
@@ -361,21 +365,20 @@ impl Desktop {
         if self.setup_modal_open() {
             return None;
         }
-        let setup = &session.model(cx).setup;
+        let model = session.model(cx);
         let super::SettingsSetupBanner::ReturnToShare(context) =
-            super::settings_setup_banner(setup)?
+            super::settings_setup_banner(model)?
         else {
             return None;
         };
-        // A share-scoped setup locks all three cards on this page; anchor the
-        // return path at the top so the disabled controls are explained upfront.
+        // Keep paused pairings reachable while their owning share still awaits a live link.
         Some(
             theme
                 .card()
                 .px(px(CARD_PADDING_X))
                 .py(px(CARD_PADDING_Y))
                 .border_color(Tone::Peach.accent(theme))
-                .child(self.setup_return_for_context(theme, setup, context, cx)),
+                .child(self.setup_return_for_context(theme, &model.setup, context, cx)),
         )
     }
 
@@ -386,20 +389,26 @@ impl Desktop {
         if self.setup_modal_open() {
             return None;
         }
-        let setup = &session.model(cx).setup;
-        if !matches!(
-            super::settings_setup_banner(setup),
-            Some(super::SettingsSetupBanner::InlineProgress)
-        ) {
-            return None;
-        }
+        let model = session.model(cx);
+        let banner = self.network_ui.inline_setup_banner(model)?;
         Some(
             column()
+                .min_w_0()
                 .p(px(14.))
                 .rounded(px(12.))
                 .bg(theme.inset())
                 .gap(px(10.))
-                .child(self.setup_progress(theme, setup, cx)),
+                .when_some(banner.relay_url, |col, relay_url| {
+                    col.child(
+                        theme
+                            .label(Language::safe_display_name(relay_url), 14.)
+                            .font_family(FONT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .min_w_0()
+                            .line_clamp(2),
+                    )
+                })
+                .child(self.setup_progress(theme, &model.setup, banner.can_resume, cx)),
         )
     }
 
@@ -410,11 +419,21 @@ impl Desktop {
         let Runtime::Native(session) = &self.runtime else {
             return None;
         };
+        let model = session.model(cx);
+        // Keep `inline_feedback` reporting the error for `command_feedback`
+        // refresh-notice deduplication while suppressing the duplicate bottom
+        // caption when the revocation retry banner already renders it above.
+        if self.network_ui.revocation_retry_visible(model) {
+            return None;
+        }
         let locale = language(cx);
-        let feedback = self.network_ui.inline_feedback(session.model(cx))?;
+        let feedback = self.network_ui.inline_feedback(model)?;
         let (message, tone) = match feedback {
             Ok(label) => (locale.text(label).to_owned(), Tone::Mint),
-            Err(error) => (locale.failure_message(&error), Tone::Rose),
+            Err(error) => (
+                locale.setup_failure_message(&model.setup, &error),
+                Tone::Rose,
+            ),
         };
         Some(theme.caption(message).text_color(tone.text(theme)))
     }

@@ -68,7 +68,7 @@ func TestRelayCommandsInstallThroughEngineWithoutAdministratorAuthority(t *testi
 			initial := relayconfig.Config{FrontURL: "https://chosen.example",
 				Profiles:     []relayprofile.Candidate{{PublicURL: "https://public.example"}},
 				ActiveRelays: []string{"https://public.example"}}
-			if err := store.Save(initial); err != nil {
+			if err := store.Replace(initial); err != nil {
 				t.Fatal(err)
 			}
 			var stdout, stderr bytes.Buffer
@@ -79,7 +79,7 @@ func TestRelayCommandsInstallThroughEngineWithoutAdministratorAuthority(t *testi
 					return nil
 				},
 				engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-					Store: relaysetup.FileStore{Settings: store}, HTTP: server.Client(), PublicHTTP: server.Client(),
+					Store: relaysetup.FileStore{Settings: store}, Network: relayTestNetwork(server.Client()),
 				}},
 			}
 			t.Cleanup(app.closeTerminalOutput)
@@ -187,19 +187,6 @@ func TestRelayArgumentErrorsCompleteBeforeOperation(t *testing.T) {
 	}
 }
 
-func newRelayTestApp(t *testing.T, client *http.Client) (*App, *bytes.Buffer, *bytes.Buffer) {
-	t.Helper()
-	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
-	var stdout, stderr bytes.Buffer
-	setup := relaysetup.Dependencies{Store: relaysetup.FileStore{Settings: store}}
-	if client != nil {
-		setup.HTTP, setup.PublicHTTP = client, client
-	}
-	app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: setup}}
-	t.Cleanup(app.closeTerminalOutput)
-	return app, &stdout, &stderr
-}
-
 func TestRelayCancelWithNothingPendingIsAUsageError(t *testing.T) {
 	for _, address := range []string{"https://relay.example", "not a relay"} {
 		t.Run(address, func(t *testing.T) {
@@ -297,7 +284,7 @@ func TestRelayPreferenceEditsRejectNonURLAddressesAsInvalidRelayURL(t *testing.T
 					Profiles:     []relayprofile.Candidate{{PublicURL: saved}},
 					ActiveRelays: []string{saved},
 				}
-				if err := store.Save(initial); err != nil {
+				if err := store.Replace(initial); err != nil {
 					t.Fatal(err)
 				}
 				var stdout, stderr bytes.Buffer
@@ -328,7 +315,7 @@ func TestRelayRemoveDeletesSavedProfileAndRejectsUnknownRelay(t *testing.T) {
 		},
 		ActiveRelays: []string{"https://one.example", "https://two.example"},
 	}
-	if err := store.Save(initial); err != nil {
+	if err := store.Replace(initial); err != nil {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
@@ -526,9 +513,9 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 	app := &App{
 		Stdout: &stdout, Stderr: &stderr,
 		engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-			Store: relaysetup.FileStore{Settings: store},
-			HTTP:  server.Client(), PublicHTTP: server.Client(),
-			Now: func() time.Time { return now },
+			Store:   relaysetup.FileStore{Settings: store},
+			Network: relayTestNetwork(server.Client()),
+			Now:     func() time.Time { return now },
 		}},
 	}
 	t.Cleanup(app.closeTerminalOutput)
@@ -550,9 +537,9 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 	pendingApp := &App{
 		Stdout: &pStdout, Stderr: &pStderr,
 		engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-			Store: relaysetup.FileStore{Settings: pendingStore},
-			HTTP:  server.Client(), PublicHTTP: server.Client(),
-			Now: func() time.Time { return now },
+			Store:   relaysetup.FileStore{Settings: pendingStore},
+			Network: relayTestNetwork(server.Client()),
+			Now:     func() time.Time { return now },
 		}},
 	}
 	t.Cleanup(pendingApp.closeTerminalOutput)
@@ -570,7 +557,7 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 		t.Fatalf("guest switch cancellations=%d stdout=%q", cancellations.Load(), pStdout.String())
 	}
 	afterSwitch, err := (relaysetup.FileStore{Settings: pendingStore}).Load()
-	if err != nil || afterSwitch.Pending != nil || len(afterSwitch.Profiles) != 1 || afterSwitch.Profiles[0].AccessKey != "" || afterSwitch.Profiles[0].Role != "" {
+	if err != nil || afterSwitch.PendingFor(relayURL) != nil || len(afterSwitch.Profiles) != 1 || afterSwitch.Profiles[0].AccessKey != "" || afterSwitch.Profiles[0].Role != "" {
 		t.Fatalf("state after guest switch = (%+v, %v)", afterSwitch, err)
 	}
 
@@ -780,7 +767,7 @@ func TestRelaySetupFailureNamesTheOperationOnce(t *testing.T) {
 			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 			var stdout, stderr bytes.Buffer
 			app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-				Store: relaysetup.FileStore{Settings: store}, HTTP: server.Client(), PublicHTTP: server.Client(),
+				Store: relaysetup.FileStore{Settings: store}, Network: relayTestNetwork(server.Client()),
 			}}}
 			t.Cleanup(app.closeTerminalOutput)
 			if code := app.Run(t.Context(), []string{"relay", "add", relayURL, "--no-browser"}); code != ExitFailure {
@@ -791,12 +778,6 @@ func TestRelaySetupFailureNamesTheOperationOnce(t *testing.T) {
 			}
 		})
 	}
-}
-
-type failingHTTPClient struct{ err error }
-
-func (client failingHTTPClient) Do(*http.Request) (*http.Response, error) {
-	return nil, client.err
 }
 
 func TestRelaySetupTransportFailuresDescribeTheCauseOnce(t *testing.T) {
@@ -817,7 +798,7 @@ func TestRelaySetupTransportFailuresDescribeTheCauseOnce(t *testing.T) {
 			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 			var stdout, stderr bytes.Buffer
 			app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-				Store: relaysetup.FileStore{Settings: store}, HTTP: failingHTTPClient{err: test.err},
+				Store: relaysetup.FileStore{Settings: store}, Network: failingRelayNetwork(test.err),
 			}}}
 			t.Cleanup(app.closeTerminalOutput)
 			if code := app.Run(t.Context(), []string{"relay", "add", test.url, "--no-browser"}); code != ExitFailure {
@@ -833,40 +814,40 @@ func TestRelaySetupTransportFailuresDescribeTheCauseOnce(t *testing.T) {
 func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 	const relayURL = "https://relay.example"
 	for _, test := range []struct {
-		name       string
-		cancelHTTP func() relaysetup.HTTPClient
-		wantErr    string
+		name          string
+		cancelNetwork func() relaysetup.Network
+		wantErr       string
 	}{
 		{
 			name: "connection refused",
-			cancelHTTP: func() relaysetup.HTTPClient {
-				return failingHTTPClient{err: &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}}
+			cancelNetwork: func() relaysetup.Network {
+				return failingRelayNetwork(&net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}})
 			},
 			wantErr: "console refused the connection",
 		},
 		{
 			name: "unreachable relay",
-			cancelHTTP: func() relaysetup.HTTPClient {
-				return failingHTTPClient{err: errors.New("dial tcp 192.0.2.1:443: connect: network is unreachable")}
+			cancelNetwork: func() relaysetup.Network {
+				return failingRelayNetwork(errors.New("dial tcp 192.0.2.1:443: connect: network is unreachable"))
 			},
 			wantErr: "could not reach console",
 		},
 		{
 			name: "server 503",
-			cancelHTTP: func() relaysetup.HTTPClient {
-				return httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+			cancelNetwork: func() relaysetup.Network {
+				return relayTestNetwork(httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 					writer.WriteHeader(http.StatusServiceUnavailable)
-				})).Client()
+				})).Client())
 			},
 			wantErr: "relay is temporarily unavailable (HTTP 503)",
 		},
 		{
 			name: "coded refusal",
-			cancelHTTP: func() relaysetup.HTTPClient {
-				return httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+			cancelNetwork: func() relaysetup.Network {
+				return relayTestNetwork(httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 					writer.WriteHeader(http.StatusBadRequest)
 					_, _ = writer.Write([]byte(`{"error":"invalid_request"}`))
-				})).Client()
+				})).Client())
 			},
 			wantErr: "relay reported invalid_request",
 		},
@@ -906,7 +887,7 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 			var setupOut, setupErr bytes.Buffer
 			setupApp := &App{Stdout: &setupOut, Stderr: &setupErr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-				Store: relaysetup.FileStore{Settings: store}, HTTP: setupServer.Client(), Now: func() time.Time { return now },
+				Store: relaysetup.FileStore{Settings: store}, Network: relayTestNetwork(setupServer.Client()), Now: func() time.Time { return now },
 			}}}
 			t.Cleanup(setupApp.closeTerminalOutput)
 			if code := setupApp.Run(ctx, []string{"relay", "add", relayURL, "--no-browser"}); code != ExitFailure {
@@ -915,7 +896,7 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 			cancelApp := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-				Store: relaysetup.FileStore{Settings: store}, HTTP: test.cancelHTTP(), Now: func() time.Time { return now },
+				Store: relaysetup.FileStore{Settings: store}, Network: test.cancelNetwork(), Now: func() time.Time { return now },
 			}}}
 			t.Cleanup(cancelApp.closeTerminalOutput)
 			if code := cancelApp.Run(t.Context(), []string{"relay", "cancel", relayURL}); code != ExitFailure {

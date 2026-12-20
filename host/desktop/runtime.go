@@ -151,7 +151,7 @@ func Start(network *networkconfig.Config, redemption RedemptionService) (*Host, 
 		},
 		close: application.Close, load: relayconfig.Load, log: log.Record, addDropped: log.AddDropped,
 		setup:       setup.run,
-		cancelSetup: setup.cancel,
+		stopSetup:   setup.stop,
 		senderTrace: trace,
 	}
 	if accounts := application.Accounts(); accounts != nil {

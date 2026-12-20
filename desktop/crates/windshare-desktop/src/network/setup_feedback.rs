@@ -17,11 +17,17 @@ pub(super) fn setup_return_panel(
     let locale = language(cx);
     let progress = match setup {
         Setup::Running {
+            step:
+                SetupStep::AwaitingApproval { retrying: true, .. }
+                | SetupStep::Installing { retrying: true },
+            ..
+        } => Text::RetryingRelayConsole,
+        Setup::Running {
             step: SetupStep::ConfirmConsole { .. } | SetupStep::AwaitingApproval { .. },
             ..
         } => Text::AuthorizationRequired,
         Setup::Running {
-            step: SetupStep::Installing,
+            step: SetupStep::Installing { .. },
             ..
         } => Text::InstallingRelay,
         Setup::Cancelling { .. } => Text::CancellingSetup,
@@ -41,6 +47,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
     theme: Theme,
     setup: &Setup,
     host: Option<&Entity<HostStore>>,
+    primary_action: Option<Button>,
     guest: impl FnOnce(&Context<V>) -> Button,
     cancel_button: impl FnOnce(Text, &Context<V>) -> Button,
     cx: &Context<V>,
@@ -51,14 +58,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
         Setup::Failed { error, .. } | Setup::CancelFailed { error, .. } => {
             panel = panel.child(
                 theme
-                    .label(
-                        if setup.can_retry_revocation() {
-                            locale.text(Text::RevocationPending).to_owned()
-                        } else {
-                            locale.failure_message(error)
-                        },
-                        15.,
-                    )
+                    .label(locale.setup_failure_message(setup, error), 15.)
                     .text_color(Tone::Rose.text(theme)),
             );
         }
@@ -103,7 +103,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
                 );
         }
         Setup::Running {
-            step: SetupStep::AwaitingApproval { approval },
+            step: SetupStep::AwaitingApproval { approval, retrying },
             ..
         } => {
             let url = approval.verification_url.clone();
@@ -149,15 +149,23 @@ pub(super) fn setup_progress_panel<V: 'static>(
                 );
             }
 
+            if *retrying {
+                panel = panel.child(theme.caption(locale.text(Text::RetryingRelayConsole)));
+            }
             if approval.guest_available {
                 panel = panel.child(guest(cx));
             }
         }
         Setup::Running {
-            step: SetupStep::Installing,
+            step: SetupStep::Installing { retrying },
             ..
         } => {
-            panel = panel.child(theme.caption(locale.text(Text::InstallingRelay)));
+            let status = if *retrying {
+                Text::RetryingRelayConsole
+            } else {
+                Text::InstallingRelay
+            };
+            panel = panel.child(theme.caption(locale.text(status)));
         }
         Setup::Running { .. } => {
             panel = panel.child(theme.caption(locale.text(Text::ConnectingRelay)));
@@ -171,7 +179,12 @@ pub(super) fn setup_progress_panel<V: 'static>(
     } else {
         Text::CancelSetup
     };
-    panel.child(cancel_button(cancel_label, cx))
+    let cancel = cancel_button(cancel_label, cx);
+    if let Some(primary) = primary_action {
+        panel.child(row().gap(px(8.)).flex_wrap().child(primary).child(cancel))
+    } else {
+        panel.child(cancel)
+    }
 }
 
 impl Desktop {
@@ -269,36 +282,7 @@ impl Desktop {
             )
     }
 
-    pub(crate) fn has_setup_return(&self, operation: &str, cx: &App) -> bool {
-        let Runtime::Native(session) = &self.runtime else {
-            return false;
-        };
-        let setup = &session.model(cx).setup;
-        setup.unfinished()
-            && !operation.is_empty()
-            && setup
-                .context()
-                .is_some_and(|context| context.operation_id != operation)
-    }
-
-    pub(crate) fn setup_return(
-        &self,
-        theme: Theme,
-        operation: &str,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
-        if !self.has_setup_return(operation, cx) {
-            return None;
-        }
-        let Runtime::Native(session) = &self.runtime else {
-            return None;
-        };
-        let setup = &session.model(cx).setup;
-        let context = setup.context()?;
-        Some(self.setup_return_for_context(theme, setup, context, cx))
-    }
-
-    pub(super) fn setup_return_for_context(
+    pub(crate) fn setup_return_for_context(
         &self,
         theme: Theme,
         setup: &Setup,
@@ -327,9 +311,28 @@ impl Desktop {
         )
     }
 
-    pub(super) fn setup_progress(&self, theme: Theme, setup: &Setup, cx: &Context<Self>) -> Div {
+    pub(super) fn setup_progress(
+        &self,
+        theme: Theme,
+        setup: &Setup,
+        can_resume: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let guest_disabled = self.setup_guest_disabled(cx);
         let cancel_disabled = self.setup_cancel_disabled(cx);
+        let primary_action = can_resume.then(|| {
+            Button::new(
+                "resume-paused-setup",
+                language(cx).text(Text::ResumePairing),
+            )
+            .icon(Icon::Arrow)
+            .style(ButtonStyle::Primary)
+            .disabled(self.network_settings_busy(cx))
+            .on_press(cx.listener(|this, (), window, cx| {
+                this.resume_paused_relay_setup(window, cx);
+                cx.notify();
+            }))
+        });
         setup_progress_panel(
             theme,
             setup,
@@ -337,6 +340,7 @@ impl Desktop {
                 Runtime::Native(session) => Some(&session.host),
                 Runtime::Preview(_) => None,
             },
+            primary_action,
             |cx| {
                 Button::new("connect-as-guest", language(cx).text(Text::ConnectAsGuest))
                     .style(ButtonStyle::Quiet)

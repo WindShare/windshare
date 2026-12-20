@@ -67,7 +67,7 @@ func TestRepeatedSavedMembersIdentifyTheRepairFile(t *testing.T) {
 		}
 	}
 	// Complete replacement remains available without interpreting the damaged file.
-	if err := store.Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err != nil {
+	if err := store.Replace(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Load(); err != nil {

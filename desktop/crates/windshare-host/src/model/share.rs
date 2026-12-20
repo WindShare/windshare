@@ -23,6 +23,10 @@ impl Share {
         matches!(self.state, ShareState::Stopping { .. })
     }
 
+    pub const fn is_sharing(&self) -> bool {
+        matches!(self.state, ShareState::Sharing { .. })
+    }
+
     /// True once the user's stop or cancel has taken effect (either tearing down
     /// remote relays in the background or fully settled).
     pub const fn is_ended(&self) -> bool {
@@ -30,6 +34,12 @@ impl Share {
             self.state,
             ShareState::Stopping { .. } | ShareState::Finished { .. }
         )
+    }
+
+    /// True once the share has published a live link or ended, after which it
+    /// can never return to pre-link setup or recovery.
+    pub const fn left_setup_stage(&self) -> bool {
+        self.is_sharing() || self.is_ended()
     }
 
     pub const fn failure(&self) -> Option<&Failure> {
@@ -405,12 +415,31 @@ fn deserialize_reason_counts<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(Counts)
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupConnectionProblem {
+    Timeout,
+    Certificate,
+    Handshake,
+    Dns,
+    Refused,
+    Interrupted,
+    Unreachable,
+    Proxy,
+    ProxyAuth,
+    ProxyConfig,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Failure {
     pub code: String,
     pub message: String,
     #[serde(default)]
     pub engine_code: Option<String>,
+    #[serde(default)]
+    pub connection_problem: Option<SetupConnectionProblem>,
     #[serde(default)]
     pub destination_binding: Option<String>,
     #[serde(default)]
@@ -420,7 +449,7 @@ pub struct Failure {
     #[serde(default)]
     pub source_invalid_name: Option<Box<SourceInvalidName>>,
     #[serde(default)]
-    pub selection_collision: Option<SelectionCollision>,
+    pub selection_collision: Option<Box<SelectionCollision>>,
     #[serde(default)]
     pub config_failure: Option<Box<ConfigFailure>>,
 }
@@ -432,6 +461,7 @@ impl Failure {
     pub const CODE_QUEUE_FULL: &'static str = "command_queue_full";
     pub const CODE_HOST_UNAVAILABLE: &'static str = "host_unavailable";
     pub const CODE_REQUEST_TOO_LARGE: &'static str = "request_too_large";
+    pub const CODE_SETUP_REVOCATION_PENDING: &'static str = "setup_revocation_pending";
 
     #[must_use]
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
@@ -439,6 +469,7 @@ impl Failure {
             code: code.into(),
             message: message.into(),
             engine_code: None,
+            connection_problem: None,
             destination_binding: None,
             retry_after_ms: None,
             source_path: None,

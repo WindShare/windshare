@@ -14,6 +14,7 @@ import (
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
+	"github.com/windshare/windshare/engine/relaysetup"
 )
 
 type fakeShare struct {
@@ -109,7 +110,7 @@ func fixture(t *testing.T) (*Application, *fakeShare, *atomic.Int32) {
 		close:           func(context.Context) error { task.finish(); return nil },
 		load:            func() (relayconfig.Config, error) { return configured(), nil },
 		log:             func(string, any) {},
-		cancelSetup:     func(context.Context, string) error { return nil },
+		stopSetup:       func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error { return nil },
 	})
 	t.Cleanup(func() {
 		if err := a.close().Err; err != nil {

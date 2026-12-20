@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
@@ -30,7 +31,7 @@ func TestNativeDiscoveryVerifiesEndpointAndUsesLocalKeyAdmission(t *testing.T) {
 			envelope := signNativeFixture(t, descriptor)
 			store := &memoryStore{saved: prior()}
 			service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-				HTTP: fakeHTTP(func(request *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(request *http.Request) (*http.Response, error) {
 					if request.URL.Path != "/.well-known/windshare" {
 						t.Fatalf("native setup attempted enrollment: %s", request.URL)
 					}
@@ -41,7 +42,7 @@ func TestNativeDiscoveryVerifiesEndpointAndUsesLocalKeyAdmission(t *testing.T) {
 				if err != nil || result.RelayURL != base {
 					t.Fatal(result, err)
 				}
-			} else if !errors.Is(err, ErrLocalCredentialRequired) || store.saved.Pending != nil {
+			} else if !errors.Is(err, ErrLocalCredentialRequired) || store.saved.onlyPairing() != nil {
 				t.Fatal("native owner credential entered browser enrollment", err)
 			}
 			if _, err := service.Run(t.Context(), Request{URL: endpoint, Operation: AddProfile}, nil); err == nil || !strings.Contains(err.Error(), base) {
@@ -110,7 +111,7 @@ func TestNativeOwnerEnrollmentAndGuestCancellation(t *testing.T) {
 	claims := 0
 	role := relayprofile.Owner
 	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-		HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.Path {
 			case "/.well-known/windshare":
 				return response(200, envelope)
@@ -157,7 +158,7 @@ func TestNativeOwnerEnrollmentAndGuestCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := store.Load()
-	if err != nil || !cancelled || saved.Pending != nil || len(saved.OwnedNative()) != 0 || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "" || saved.Profiles[0].Role != "" {
+	if err != nil || !cancelled || saved.onlyPairing() != nil || len(saved.OwnedNative()) != 0 || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "" || saved.Profiles[0].Role != "" {
 		t.Fatal("guest switch retained the pending enrollment or owner credentials", err)
 	}
 	role = ""
@@ -193,7 +194,7 @@ func TestNativeAlreadyDisabledOwnerEnrollmentPausesEligibilityAndManualKeyUsesSe
 	// Enrolling an owner device on an already-disabled native relay must immediately
 	// pause community eligibility and stage the one-time community pause notice.
 	ownerSettings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
-	ownerService := New(Dependencies{Store: FileStore{Settings: ownerSettings}, Now: func() time.Time { return now }, HTTP: httpStub})
+	ownerService := New(Dependencies{Store: FileStore{Settings: ownerSettings}, Now: func() time.Time { return now }, Network: Network{client: httpStub}})
 	if _, err := ownerService.Run(t.Context(), Request{URL: address, Operation: AddProfile, DeviceName: "laptop"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +212,7 @@ func TestNativeAlreadyDisabledOwnerEnrollmentPausesEligibilityAndManualKeyUsesSe
 	// Installing a manual access key on the same disabled native relay must store
 	// Role=Service, exclude it from OwnedNative(), and never pause community access.
 	manualSettings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
-	manualService := New(Dependencies{Store: FileStore{Settings: manualSettings}, Now: func() time.Time { return now }, HTTP: httpStub})
+	manualService := New(Dependencies{Store: FileStore{Settings: manualSettings}, Now: func() time.Time { return now }, Network: Network{client: httpStub}})
 	if _, err := manualService.Run(t.Context(), Request{URL: address, AccessKey: "manual-service-key", Operation: AddProfile}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -225,5 +226,113 @@ func TestNativeAlreadyDisabledOwnerEnrollmentPausesEligibilityAndManualKeyUsesSe
 	}
 	if len(manualCfg.OwnedNative()) != 0 || manualElig.Paused {
 		t.Fatalf("manual service key paused community eligibility: owned=%d paused=%v", len(manualCfg.OwnedNative()), manualElig.Paused)
+	}
+}
+
+func TestOnlyInstallationCommitAppliesObservedPublicRelayToEligibility(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	const (
+		existingURL = "https://node-a.example"
+		pendingURL  = "https://node-b.example"
+		nodeKey     = "shared-native-node-key"
+	)
+	existingOwner := relayprofile.Candidate{
+		PublicURL: existingURL,
+		AccessKey: "existing-owner-key",
+		Role:      relayprofile.Owner,
+		Node:      relayprofile.NodeIdentity{Platform: "native", NodeKey: nodeKey},
+	}
+	baseCfg := relayconfig.Config{Profiles: []relayprofile.Candidate{existingOwner}}
+
+	newPendingOwner := func(t *testing.T, store FileStore) *PendingSetup {
+		t.Helper()
+		p := pendingCredential(now).onlyPairing()
+		p.RelayURL = pendingURL
+		p.ConsoleURL = pendingURL
+		p.Node = existingOwner.Node
+		p.PublicRelay = serviceauthority.RelayAnonymous
+		enrollment := p.enrollment()
+		enrollment.VerificationURL = pendingURL + "/approve"
+		p.phase = installing{
+			Enrollment: enrollment,
+			Credential: credential{ID: "cred-b", AccessKey: "claimed-owner-key", Role: relayprofile.Owner},
+		}
+		if _, err := store.Update(t.Context(), func(s *Snapshot) error {
+			s.seedPairing(p)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	pauseExistingOwner := func(t *testing.T, settings relayconfig.FileStore) {
+		t.Helper()
+		if err := settings.Transact(t.Context(), func(tx *statefile.Transaction, c relayconfig.Config) error {
+			e, err := relayconfig.ReconcileEligibility(tx, c, map[string]serviceauthority.PublicRelay{
+				nodeKey: serviceauthority.RelayDisabled,
+			})
+			if err != nil || !e.Paused || !e.Disabled[nodeKey] {
+				t.Fatalf("pause reconcile = (%+v, %v)", e, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, scenario := range []string{"replace-pairing", "retire-invalidated", "install-commit"} {
+		t.Run(scenario, func(t *testing.T) {
+			settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+			if err := settings.Replace(baseCfg); err != nil {
+				t.Fatal(err)
+			}
+			store := FileStore{Settings: settings}
+			pending := newPendingOwner(t, store)
+			if scenario == "retire-invalidated" {
+				if err := settings.Replace(baseCfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pauseExistingOwner(t, settings)
+
+			service := New(Dependencies{
+				Store: store,
+				Now:   func() time.Time { return now },
+				Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/.well-known/windshare":
+						return nil, errors.New("offline")
+					case "/api/enrollments/installed", "/api/enrollments/cancel":
+						return response(http.StatusOK, struct{}{})
+					default:
+						t.Fatalf("unexpected request %s", r.URL)
+						return nil, nil
+					}
+				}),
+			})
+
+			var req Request
+			switch scenario {
+			case "replace-pairing":
+				req = Request{URL: pendingURL, Operation: AddProfile, AccessKey: "manual-key", Replacement: ownedSwitch(pending.receipt())}
+			case "retire-invalidated":
+				req = Request{URL: pendingURL, Operation: AddProfile, AccessKey: "manual-key"}
+			case "install-commit":
+				req = Request{URL: pendingURL, Operation: AddProfile}
+			}
+			if _, err := service.Run(t.Context(), req, nil); err != nil {
+				t.Fatalf("%s failed: %v", scenario, err)
+			}
+
+			_, elig, err := settings.ReadCommunityState(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPaused := scenario != "install-commit"
+			if elig.Paused != wantPaused || elig.Disabled[nodeKey] != wantPaused {
+				t.Fatalf("%s eligibility = (paused=%v, disabled=%v), want %v", scenario, elig.Paused, elig.Disabled[nodeKey], wantPaused)
+			}
+		})
 	}
 }
