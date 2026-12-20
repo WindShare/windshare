@@ -2,12 +2,7 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use windshare_relay_access::usage::{DayIntervalMs, MILLIS_PER_SECOND, canonicalize, union};
 
-#[path = "recent.rs"]
-mod recent;
-use recent::Recent;
-
-// Sparse days keep their original representation. Dense days use at most
-// this many historical ranges plus two reporting cycles of exact coverage.
+// Keeps a worst-case day comfortably within one Durable Object value.
 const STORED_INTERVAL_LIMIT: usize = 4096;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,8 +18,6 @@ pub struct DailyUsageRecord {
     pub priority_intervals: Vec<DayIntervalMs>,
     #[serde(default)]
     pub priority_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) recent: Option<Recent>,
 }
 
 #[derive(Default)]
@@ -49,9 +42,6 @@ impl DailyUsageRecord {
         let previous = self.priority_ms;
         if !intervals.is_empty() {
             canonicalize(&mut intervals);
-            if let Some(recent) = self.recent.take() {
-                recent.restore(&mut self.priority_intervals)?;
-            }
             // Compaction fills gaps only in the deduplication index. Never debit that
             // idle time, even on the next report. Late arrivals in a filled gap are free.
             let covered = coverage_ms(&self.priority_intervals);
@@ -59,7 +49,6 @@ impl DailyUsageRecord {
             let added = coverage_ms(&self.priority_intervals) - covered;
             self.priority_ms = previous.min(covered) + added;
             if self.priority_intervals.len() > STORED_INTERVAL_LIMIT {
-                self.recent = Recent::split(&mut self.priority_intervals);
                 charge.closed_gaps = self
                     .priority_intervals
                     .len()

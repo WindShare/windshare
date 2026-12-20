@@ -89,8 +89,8 @@ Use **Accounts** to find an account by ID or username and inspect its daily usag
 Tickets last 12 hours. Entitlements last five minutes and apply to one UTC day.
 Accounts receive 10 minutes of priority time by default. Overlapping service counts
 once per UTC day. Only the daily total is rounded down to whole seconds. Dense
-days keep the latest two report cycles exact. Older gaps may be compacted, so
-late service in those gaps is free. Compaction never charges idle time.
+days compact the smallest gaps once the per-day interval cap is reached, so late
+service in compacted gaps is free. Compaction never charges idle time.
 
 Nodes move to Standard on local exhaustion. Priority receipts return current-day
 balances in account order, including on retries. Exhausted data or stale entitlements

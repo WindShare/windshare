@@ -142,35 +142,11 @@ fn exhaustion_is_observed_once_per_limit_even_on_retry() {
 }
 
 #[test]
-fn recent_fragments_preserve_the_same_balance_in_both_report_orders() {
-    let pulses: Vec<_> = (0..6_000)
-        .map(|n| DayIntervalMs(600_000 + n * 10, 600_005 + n * 10))
-        .collect();
-    let continuous = vec![DayIntervalMs(600_000, 618_000)];
-    for reports in [[&pulses, &continuous], [&continuous, &pulses]] {
-        let mut usage = DailyUsageRecord::default();
-        usage.charge(0, vec![DayIntervalMs(0, 565_000)]).unwrap();
-        for intervals in reports {
-            usage.charge(0, intervals.clone()).unwrap();
-            usage = serde_json::from_slice(&serde_json::to_vec(&usage).unwrap()).unwrap();
-        }
-        assert_eq!(usage.priority_ms, 604_000);
-        assert!(!usage.charge(0, pulses.clone()).unwrap().changed);
-        assert!(!usage.charge(0, continuous.clone()).unwrap().changed);
-    }
-}
-
-#[test]
 fn fragmented_day_coalesces_the_smallest_gap_and_keeps_accepting_reports() {
     let mut usage = DailyUsageRecord::default();
     let mut intervals: Vec<_> = (0..4096).map(|n| DayIntervalMs(n * 4, n * 4 + 1)).collect();
     intervals.push(DayIntervalMs(2, 3));
-    assert!(usage.charge(0, intervals).unwrap().changed);
-    assert_eq!(usage.priority_ms, 4097);
-    // Advance the service watermark beyond two complete report cycles.
-    let charge = usage
-        .charge(0, vec![DayIntervalMs(200_000, 200_001)])
-        .unwrap();
+    let charge = usage.charge(0, intervals).unwrap();
     assert!(charge.changed);
     assert_eq!((charge.closed_gaps, charge.closed_gap_ms), (1, 1));
     assert_eq!(usage.priority_intervals.len(), 4096);
@@ -178,44 +154,16 @@ fn fragmented_day_coalesces_the_smallest_gap_and_keeps_accepting_reports() {
         usage.priority_intervals[..2],
         [DayIntervalMs(0, 3), DayIntervalMs(4, 5)]
     );
-    assert_eq!(usage.priority_ms, 4098);
+    assert_eq!(usage.priority_ms, 4097);
+    // Late service inside a compacted gap stays free and never charges the closed idle gap.
     assert!(!usage.charge(0, vec![DayIntervalMs(1, 2)]).unwrap().changed);
+    assert_eq!(usage.priority_ms, 4097);
     assert!(usage.charge(0, vec![DayIntervalMs(5, 6)]).unwrap().changed);
-    assert_eq!(usage.priority_ms, 4099);
+    assert_eq!(usage.priority_ms, 4098);
     assert!(usage.charge(10, Vec::new()).unwrap().changed);
-}
-
-#[test]
-fn dense_day_rollover_keeps_crossing_ranges_and_late_overlap_lossless() {
-    let mut usage = DailyUsageRecord::default();
-    let dense = (0..60_000)
-        .map(|n| DayIntervalMs(2 * n, 2 * n + 1))
-        .collect();
-    let charge = usage.charge(0, dense).unwrap();
-    assert_eq!(charge.closed_gaps, 0);
-    let encoded = serde_json::to_vec(&usage).unwrap();
-    assert!(encoded.len() < 21_000);
-    let mut usage: DailyUsageRecord = serde_json::from_slice(&encoded).unwrap();
-    assert!(
-        usage
-            .charge(0, vec![DayIntervalMs(119_999, 360_000)])
-            .unwrap()
-            .changed
-    );
-    assert_eq!(usage.priority_ms, 300_001);
-    assert!(
-        !usage
-            .charge(0, vec![DayIntervalMs(120_000, 350_000)])
-            .unwrap()
-            .changed
-    );
-    assert!(
-        usage
-            .charge(0, vec![DayIntervalMs(355_000, 360_010)])
-            .unwrap()
-            .changed
-    );
-    assert_eq!(usage.priority_ms, 300_011);
+    let decoded: DailyUsageRecord =
+        serde_json::from_slice(&serde_json::to_vec(&usage).unwrap()).unwrap();
+    assert_eq!(decoded, usage);
 }
 
 #[test]
@@ -317,7 +265,6 @@ fn corrupted_priority_ms_recomputes_without_underflowing_trace_delta() {
             version: 1,
             priority_intervals: Vec::new(),
             priority_ms: 500,
-            ..Default::default()
         },
     )
     .unwrap();
