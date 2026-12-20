@@ -12,6 +12,7 @@ import {
   IMAGE_HEADER_WINDOWS,
   ImagePreviewError,
 } from '../../src/preview/image-policy'
+import { WEBP_MAX_CHUNKS_PER_SCAN, verifyWebpPayload } from '../../src/preview/webp-header'
 import { buildWebp, vp8Header, vp8lHeader, vp8xBody } from './webp-fixtures'
 
 function writeUint32(bytes: Uint8Array, offset: number, value: number): void {
@@ -393,7 +394,7 @@ describe('WebP VP8X and bitstream validation', () => {
     }
   })
 
-  it('caps the windows a WebP chunk walk may read and rejects oversized VP8X before continuing', () => {
+  it('rejects oversized VP8X before continuing', () => {
     const side = Math.floor(Math.sqrt(IMAGE_DECODED_BYTES / 4)) + 1
     const oversizedCanvas = buildWebp([
       { fourCC: 'VP8X', body: vp8xBody(side, side, 0x10) },
@@ -402,18 +403,32 @@ describe('WebP VP8X and bitstream validation', () => {
     ])
     expect(() => sniffImageHeader(oversizedCanvas.subarray(0, IMAGE_HEADER_BYTES), BigInt(oversizedCanvas.byteLength)))
       .toThrow('decoded-memory limit')
+  })
 
+  it('limits serial WebP probes without rejecting the same metadata already in memory', () => {
+    const expected = { mimeType: 'image/webp', width: 64, height: 64 }
+    const metadata = { fourCC: 'JUNK', body: new Uint8Array(IMAGE_HEADER_BYTES) }
     const makeManyChunks = (count: number) => buildWebp([
-      { fourCC: 'VP8X', body: vp8xBody(64, 64, 0) },
-      ...Array.from({ length: count }, () => ({ fourCC: 'JUNK', body: new Uint8Array(IMAGE_HEADER_BYTES) })),
-      { fourCC: 'VP8 ', body: vp8Header(64, 64, true) },
+      { fourCC: 'VP8X', body: vp8xBody(expected.width, expected.height) },
+      ...Array.from({ length: count }, () => metadata),
+      { fourCC: 'VP8 ', body: vp8Header(expected.width, expected.height) },
     ])
     const atLimit = makeManyChunks(IMAGE_HEADER_WINDOWS - 1)
     const { header, windows } = sniffWindows(atLimit)
-    expect(header).toEqual({ mimeType: 'image/webp', width: 64, height: 64 })
+    expect(header).toEqual(expected)
     expect(windows).toHaveLength(IMAGE_HEADER_WINDOWS)
 
     const overLimit = makeManyChunks(IMAGE_HEADER_WINDOWS)
     expect(() => sniffWindows(overLimit)).toThrow('WebP metadata exceeds the preview limit')
+    expect(() => verifyWebpPayload(overLimit, expected)).not.toThrow()
+  })
+
+  it.each(['before', 'after'])('bounds the number of empty chunks %s the buffered frame', (position) => {
+    const canvas = { fourCC: 'VP8X', body: vp8xBody(64, 64) }
+    const frame = { fourCC: 'VP8 ', body: vp8Header(64, 64) }
+    const empty = { fourCC: 'JUNK', body: new Uint8Array(0) }
+    const chunks = new Array<typeof empty>(WEBP_MAX_CHUNKS_PER_SCAN + 1).fill(empty)
+    const bytes = buildWebp(position === 'before' ? [canvas, ...chunks, frame] : [canvas, frame, ...chunks])
+    expect(() => verifyWebpPayload(bytes, { width: 64, height: 64 })).toThrow('WebP chunk count')
   })
 })

@@ -1,5 +1,4 @@
 import {
-  IMAGE_HEADER_BYTES,
   IMAGE_HEADER_WINDOWS,
   ImagePreviewError,
   requirePreviewFileSize,
@@ -10,8 +9,9 @@ import {
 
 const WEBP_RIFF_HEADER_BYTES = 12
 const WEBP_CHUNK_HEADER_BYTES = 8
-// Bound CPU work on tiny chunks without charging the skipped EXIF/XMP bytes.
-const WEBP_MAX_TRAILING_CHUNKS = IMAGE_HEADER_WINDOWS * IMAGE_HEADER_BYTES / WEBP_CHUNK_HEADER_BYTES
+// Allow 4 MiB of RIFF headers on each side of the frame. Skipping a large
+// payload by length costs the same as skipping an empty chunk.
+export const WEBP_MAX_CHUNKS_PER_SCAN = (4 * 1024 * 1024) / WEBP_CHUNK_HEADER_BYTES
 const WEBP_VP8X_MIN_PAYLOAD = 10
 const WEBP_VP8_MIN_PAYLOAD = 10
 const WEBP_VP8L_MIN_PAYLOAD = 5
@@ -34,6 +34,8 @@ export interface WebpContinuation extends HeaderWindow {
   readonly canvas: WebpImageHeader
 }
 
+type WebpCursor = Pick<WebpContinuation, 'offset' | 'canvas'>
+
 interface WebpFrame {
   readonly header: WebpImageHeader
   readonly trailingOffset: number
@@ -55,55 +57,57 @@ export function walkWebp(
   from: WebpContinuation | undefined,
   exactSize: bigint,
 ): WebpImageHeader | WebpContinuation {
-  const result = scanToFrame(window, from, exactSize)
-  return 'format' in result ? result : result.header
+  const view = new DataView(window.buffer, window.byteOffset, window.byteLength)
+  const result = scanToFrame(view, exactSize, from)
+  if ('header' in result) return result.header
+
+  const windows = (from?.windows ?? 0) + 1
+  if (windows >= IMAGE_HEADER_WINDOWS) throw new ImagePreviewError('WebP metadata exceeds the preview limit')
+  return Object.freeze({ format: 'webp', windows, ...result })
 }
 
 // Recheck the actual decoder input because earlier ranges may have come from
 // different cache entries. Only the buffered file needs a scan past the frame.
 export function verifyWebpPayload(bytes: Uint8Array, expected: Pick<ImageHeader, 'width' | 'height'>): void {
   if (!hasWebpSignature(bytes)) throw new ImagePreviewError('Expected a WebP payload')
-  const size = BigInt(bytes.byteLength)
-  let result = scanToFrame(bytes.subarray(0, IMAGE_HEADER_BYTES), undefined, size)
-  while ('format' in result) {
-    const window = bytes.subarray(result.offset, result.offset + IMAGE_HEADER_BYTES)
-    result = scanToFrame(window, result, size)
-  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const result = scanToFrame(view, BigInt(view.byteLength))
+  if (!('header' in result)) throw new ImagePreviewError(WEBP_ENDED)
   if (result.header.width !== expected.width || result.header.height !== expected.height) {
     throw new ImagePreviewError('WebP payload disagrees with its preview header')
   }
-  verifyTrailingChunks(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), result.trailingOffset)
+  verifyTrailingChunks(view, result.trailingOffset)
+}
+
+function requireChunkBudget(count: number): void {
+  if (count > WEBP_MAX_CHUNKS_PER_SCAN) throw new ImagePreviewError('WebP chunk count exceeds the preview limit')
 }
 
 function verifyTrailingChunks(view: DataView, offset: number): void {
   let count = 0
   while (offset < view.byteLength) {
     count++
-    if (count > WEBP_MAX_TRAILING_CHUNKS) throw new ImagePreviewError('WebP metadata exceeds the preview limit')
+    requireChunkBudget(count)
     const chunk = readChunk(view, offset, view.byteLength)
     if (chunk.kind !== 'skip') throw new ImagePreviewError('Unexpected WebP image chunk after bitstream')
     offset = chunk.next
   }
 }
 
-function scanToFrame(
-  window: Uint8Array,
-  from: WebpContinuation | undefined,
-  exactSize: bigint,
-): WebpFrame | WebpContinuation {
+function scanToFrame(view: DataView, exactSize: bigint, from?: WebpCursor): WebpFrame | WebpCursor {
   requirePreviewFileSize(exactSize)
-  const view = new DataView(window.buffer, window.byteOffset, window.byteLength)
   if (from === undefined) requireRiffSize(view, exactSize)
 
   const start = from?.offset ?? 0
   const remainingFileBytes = Number(exactSize) - start
   let offset = from === undefined ? WEBP_RIFF_HEADER_BYTES : 0
   let canvas = from?.canvas
+  let count = 0
   for (;;) {
+    count++
+    requireChunkBudget(count)
     const chunk = readChunk(view, offset, remainingFileBytes)
-    if (chunk.kind === 'read-window') {
-      return resumeWebp(from, offset, canvas)
-    }
+    if (chunk.kind === 'read-window') return nextWebpCursor(start, offset, canvas)
     if (chunk.kind === 'bitstream') {
       return { header: verifyBitstream(canvas, chunk.header, exactSize), trailingOffset: start + chunk.next }
     }
@@ -117,6 +121,12 @@ function scanToFrame(
   }
 }
 
+function nextWebpCursor(start: number, offset: number, canvas: WebpImageHeader | undefined): WebpCursor {
+  if (canvas === undefined) throw new ImagePreviewError('WebP header is truncated')
+  if (offset <= 0) throw new ImagePreviewError('WebP header walk did not advance')
+  return { offset: start + offset, canvas }
+}
+
 function requireRiffSize(view: DataView, exactSize: bigint): void {
   if (view.byteLength < WEBP_RIFF_HEADER_BYTES + WEBP_CHUNK_HEADER_BYTES) {
     throw new ImagePreviewError('WebP header is truncated')
@@ -124,18 +134,6 @@ function requireRiffSize(view: DataView, exactSize: bigint): void {
   if (view.getUint32(4, true) + 8 !== Number(exactSize)) {
     throw new ImagePreviewError('WebP RIFF length does not match the file')
   }
-}
-
-function resumeWebp(
-  from: WebpContinuation | undefined,
-  offset: number,
-  canvas: WebpImageHeader | undefined,
-): WebpContinuation {
-  if (canvas === undefined) throw new ImagePreviewError('WebP header is truncated')
-  const windows = (from?.windows ?? 0) + 1
-  if (windows >= IMAGE_HEADER_WINDOWS) throw new ImagePreviewError('WebP metadata exceeds the preview limit')
-  if (offset <= 0) throw new ImagePreviewError('WebP header walk did not advance')
-  return Object.freeze({ format: 'webp', offset: (from?.offset ?? 0) + offset, windows, canvas })
 }
 
 // Keep offsets relative to the current window. A chunk may span the rest of the
