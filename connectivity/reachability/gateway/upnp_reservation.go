@@ -17,14 +17,15 @@ const (
 	noInstallFallback installFallback = iota
 	tryFixedPort
 	retryPortConflict
-	tryNextService
+	skipServiceForMapping
+	discardService
 )
 
-// Interpret only the original installation fault. A read-back or cleanup
-// failure with the same SOAP code cannot authorize another write.
-func fallbackForWrite(err error) installFallback {
+// Only a rejected creation can authorize another write. Renewals also use
+// AddPortMapping, but must keep the existing service and external port.
+func fallbackForCreation(err error) installFallback {
 	f, ok := errors.AsType[*SOAPFault](err)
-	if !ok {
+	if !ok || f.StatusCode != http.StatusInternalServerError || errors.Is(err, errUnauthorized) {
 		return noInstallFallback
 	}
 	switch f.Action {
@@ -32,19 +33,23 @@ func fallbackForWrite(err error) installFallback {
 		switch f.Code {
 		case soapConflict:
 			return retryPortConflict
-		case soapInvalidAction, soapSamePortOnly, soapPermanentOnly, soapNoPorts:
-			return tryNextService
+		case soapOtherMechanismConflict:
+			return skipServiceForMapping
+		case soapInvalidAction, soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly, soapNoPorts:
+			return discardService
 		}
 	case "AddAnyPortMapping":
 		switch f.Code {
 		case soapInvalidAction:
 			return tryFixedPort
+		case soapOtherMechanismConflict:
+			return skipServiceForMapping
 		case soapNoPorts:
-			return tryNextService
+			return discardService
 		}
 	case "AddPinhole":
 		if f.Code == soapInvalidAction {
-			return tryNextService
+			return discardService
 		}
 	}
 	return noInstallFallback
@@ -80,13 +85,13 @@ func (u *UPnP) reservePort(ctx context.Context, request r.Request) mappingWrite 
 	port := request.Endpoint.Local.Port()
 	if u.Service.Type == WANIPv2 {
 		write := u.addMapping(ctx, request, "AddAnyPortMapping", port)
-		if fallbackForWrite(write.err) != tryFixedPort {
+		if fallbackForCreation(write.err) != tryFixedPort {
 			return write
 		}
 		u.trace(request, "upnp-add-port-fallback", write.err)
 	}
 	write := u.addMapping(ctx, request, "AddPortMapping", port)
-	if fallbackForWrite(write.err) != retryPortConflict {
+	if fallbackForCreation(write.err) != retryPortConflict {
 		return write
 	}
 

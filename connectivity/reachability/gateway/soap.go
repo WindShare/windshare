@@ -18,14 +18,16 @@ import (
 const maxXMLBytes = 64 * 1024
 const maxXMLDepth = 16
 const (
-	soapInvalidAction = 401
-	soapNotAuthorized = 606
-	soapNoPinhole     = 704
-	soapNoMapping     = 714
-	soapConflict      = 718
-	soapSamePortOnly  = 724
-	soapPermanentOnly = 725
-	soapNoPorts       = 728
+	soapInvalidAction          = 401
+	soapNotAuthorized          = 606
+	soapNoPinhole              = 704
+	soapNoMapping              = 714
+	soapConflict               = 718
+	soapSamePortOnly           = 724
+	soapPermanentOnly          = 725
+	soapExternalWildcardOnly   = 727
+	soapNoPorts                = 728
+	soapOtherMechanismConflict = 729
 )
 
 var errRequestNotSent = errors.New("UPnP request not sent")

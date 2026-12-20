@@ -101,14 +101,16 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 		lease, fallback, err := client.install(ctx, request, external)
 		if err != nil {
 			switch fallback {
-			case tryNextService:
+			case discardService:
 				candidates.invalidateCached()
-			case retryPortConflict:
-				// A busy port says nothing about another endpoint's service.
+				client.trace(request, "upnp-service-rejected", err)
+			case retryPortConflict, skipServiceForMapping:
+				// The reservation step has exhausted any safe port retry.
+				// A conflict leaves the service usable by other endpoints.
+				client.trace(request, "upnp-mapping-conflict", err)
 			default:
 				return r.Lease{}, err
 			}
-			client.trace(request, "upnp-service-rejected", err)
 			last = err
 			continue
 		}

@@ -14,14 +14,14 @@ import (
 func (u *UPnP) install(ctx context.Context, request r.Request, external netip.Addr) (r.Lease, installFallback, error) {
 	if external.Is6() {
 		lease, err := u.createPinhole(ctx, request)
-		return lease, fallbackForWrite(err), err
+		return lease, fallbackForCreation(err), err
 	}
 	write := u.reservePort(ctx, request)
 	switch classifyWrite(write.err) {
 	case writeNotSent:
 		return r.Lease{}, noInstallFallback, write.err
 	case writeRejected:
-		return r.Lease{}, fallbackForWrite(write.err), write.err
+		return r.Lease{}, fallbackForCreation(write.err), write.err
 	case writeUncertain:
 		u.trace(request, "upnp-write-unconfirmed", write.err)
 		if write.port == 0 {

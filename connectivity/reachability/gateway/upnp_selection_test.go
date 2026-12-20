@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -173,38 +174,56 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 }
 
 func TestAutoUPnPExhaustedCachedConflictIsNotReplayed(t *testing.T) {
-	route := testUPnPRoute()
-	var scans atomic.Int32
-	var ports []string
-	auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
-		discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-			scans.Add(1)
-			publish([]Service{service(WANIPv1), service(WANIPv1)})
-			return nil
-		},
-		HTTP: func(req *http.Request) (*http.Response, error) {
-			action, args := readSOAPRequest(t, req)
-			if action == "GetSpecificPortMappingEntry" && args["NewProtocol"] == "TCP" {
-				return soapFailure("714"), nil
+	for _, tc := range []struct {
+		serviceType string
+		code        uint16
+		wantWrites  int
+	}{
+		{WANIPv1, 718, 2},
+		{WANIPv1, 729, 1},
+		{WANIPv2, 729, 1},
+	} {
+		code := strconv.Itoa(int(tc.code))
+		t.Run(tc.serviceType+"/"+code, func(t *testing.T) {
+			route := testUPnPRoute()
+			var scans atomic.Int32
+			var ports []string
+			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					scans.Add(1)
+					publish([]Service{service(tc.serviceType), service(tc.serviceType)})
+					return nil
+				},
+				HTTP: func(req *http.Request) (*http.Response, error) {
+					action, args := readSOAPRequest(t, req)
+					if args["NewProtocol"] == "TCP" {
+						switch action {
+						case "GetSpecificPortMappingEntry":
+							return soapFailure("714"), nil
+						case "AddPortMapping", "AddAnyPortMapping":
+							ports = append(ports, args["NewExternalPort"])
+							return soapFailure(code), nil
+						}
+					}
+					if action == "AddAnyPortMapping" {
+						return soapReply(req, "<NewReservedPort>4000</NewReservedPort>"), nil
+					}
+					return successfulMapping(req), nil
+				},
 			}
-			if action == "AddPortMapping" && args["NewProtocol"] == "TCP" {
-				ports = append(ports, args["NewExternalPort"])
-				return soapFailure("718"), nil
+			req := request()
+			if _, err := auto.Create(t.Context(), req); err != nil {
+				t.Fatal(err)
 			}
-			return successfulMapping(req), nil
-		},
-	}
-	req := request()
-	if _, err := auto.Create(t.Context(), req); err != nil {
-		t.Fatal(err)
-	}
-	req.Endpoint.Protocol = r.TCP
-	_, err := auto.Create(t.Context(), req)
-	if !errors.Is(err, r.ErrUnavailable) || !isSOAPFault(err, soapConflict) || scans.Load() != 2 ||
-		len(ports) != 2 || ports[0] == ports[1] {
-		t.Fatal(err, scans.Load(), ports)
-	}
-	if _, err := auto.Create(t.Context(), request()); err != nil || scans.Load() != 2 {
-		t.Fatal("TCP conflict discarded a usable UDP service", err, scans.Load())
+			req.Endpoint.Protocol = r.TCP
+			_, err := auto.Create(t.Context(), req)
+			if !errors.Is(err, r.ErrUnavailable) || !isSOAPFault(err, tc.code) || scans.Load() != 2 ||
+				len(ports) != tc.wantWrites || (len(ports) == 2 && ports[0] == ports[1]) {
+				t.Fatal(err, scans.Load(), ports)
+			}
+			if _, err := auto.Create(t.Context(), request()); err != nil || scans.Load() != 2 {
+				t.Fatal("TCP conflict discarded a usable UDP service", err, scans.Load())
+			}
+		})
 	}
 }
