@@ -25,7 +25,6 @@ var (
 	ErrConsoleConfirmation = errors.New("confirm the relay's separate console before pairing")
 	ErrInvalidDestination  = errors.New("use a public HTTPS console, a same-origin console, or matching schemes on loopback")
 	ErrPublicAddress       = errors.New("the console requires a public HTTPS address. Check your network or use an existing access key")
-	ErrConsoleProxy        = errors.New("the configured proxy prevents verifying the console's public address. Use a direct connection or add the relay with an existing access key")
 	errInvalidConsoleGrant = errors.New("an explicit console requires browser pairing and a public HTTPS or loopback origin")
 	ErrConsoleMismatch     = errors.New("relay console differs from the explicitly approved origin")
 )
@@ -132,15 +131,12 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 	if err := request.checkConsole(d); err != nil {
 		return err
 	}
-	public := d.requiresPublicDial(pending.RelayConstraint)
-	run.dependencies.Log.Info("relay_console_route", "operation_id", pending.OperationID,
-		"delegated", d.delegated(), "public_dial", public)
-	// Do not ask for consent or reserve a pairing slot for a blocked route.
-	if public {
-		if _, _, err := run.dependencies.consoleRequest(ctx, pending.claimAuthority, d, "", nil); err != nil {
-			return err
-		}
+	_, _, route, err := run.dependencies.consoleRequest(ctx, pending.claimAuthority, d, "", nil)
+	if err != nil {
+		return err
 	}
+	run.dependencies.Log.Info("relay_console_route", "operation_id", pending.OperationID,
+		"delegated", d.delegated(), "route", route)
 	if !d.delegated() {
 		return nil
 	}
@@ -184,7 +180,8 @@ func (authority claimAuthority) consoleDestination() (destination, error) {
 	return d, nil
 }
 
-// Only a same-origin request inherits the relay's discovery route.
+// Direct connections to a separate public console or a relay discovered on a
+// public address pin DNS to public IPs; proxied connections follow user config.
 func (d destination) requiresPublicDial(relay addressConstraint) bool {
 	return d.publicDelegation() || (!d.delegated() && relay == publicOnly)
 }

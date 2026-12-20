@@ -387,7 +387,7 @@ func (app *App) writeRelaySetupHint(err error) {
 		case errors.Is(err, relaysetup.ErrConsoleMismatch):
 			app.writeCompleteLine("Setup is still saved. To abandon it, run %s", cancel)
 			return
-		case errors.Is(err, relaysetup.ErrConsoleProxy), errors.Is(err, relaysetup.ErrPublicAddress), errors.Is(err, relaysetup.ErrDenied):
+		case errors.Is(err, relaysetup.ErrPublicAddress), errors.Is(err, relaysetup.ErrDenied):
 			app.writeCompleteLine("Repeat the command to continue pairing. Before using relay add --access-key, cancel the saved pairing with: %s", cancel)
 			return
 		}

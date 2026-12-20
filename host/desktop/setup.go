@@ -369,8 +369,6 @@ func setupFailure(err error) *Failure {
 		return failure("setup_console_origin", err)
 	case errors.Is(err, relaysetup.ErrPublicAddress):
 		return failure("setup_console_address", err)
-	case errors.Is(err, relaysetup.ErrConsoleProxy):
-		return failure("setup_console_proxy", err)
 	}
 	if problem := relaysetup.ConnectionProblemOf(err); problem != "" {
 		return failure("setup_"+string(problem), err)

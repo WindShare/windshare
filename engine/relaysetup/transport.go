@@ -25,6 +25,14 @@ const (
 	publicOnly  addressConstraint = "public"
 )
 
+type consoleRoute string
+
+const (
+	routeUserNetwork consoleRoute = "user_network"
+	routeProxy       consoleRoute = "proxy"
+	routePublicDial  consoleRoute = "public_dial"
+)
+
 func (deps *Dependencies) initNetwork() {
 	if deps.HTTP == nil {
 		client := &http.Client{Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -79,24 +87,39 @@ func (deps Dependencies) fetchDiscovery(ctx context.Context, endpoint *url.URL, 
 	return userNetwork, err
 }
 
-// Use the same endpoint for preflight and delivery. Proxy exclusions are
-// specific to the console, even when discovery used a different route.
-func (deps Dependencies) consoleRequest(ctx context.Context, authority claimAuthority, d destination, action string, body io.Reader) (*http.Request, HTTPClient, error) {
+// Honor a configured proxy for both same-origin and user-confirmed separate
+// consoles. Direct dials still enforce public-address pinning when required so
+// DNS cannot rebind onto local or private networks.
+func (deps Dependencies) selectConsoleClient(req *http.Request, d destination, constraint addressConstraint) (HTTPClient, consoleRoute, error) {
+	if deps.Proxy != nil {
+		proxy, err := deps.Proxy(req)
+		if err != nil {
+			return nil, "", &transportError{method: req.Method, cause: err}
+		}
+		if proxy != nil {
+			return deps.HTTP, routeProxy, nil
+		}
+	}
+	if d.requiresPublicDial(constraint) {
+		return deps.PublicHTTP, routePublicDial, nil
+	}
+	return deps.HTTP, routeUserNetwork, nil
+}
+
+// Use the same endpoint for preflight and delivery. Proxy rules apply to the
+// console URL itself, independent of the route used during relay discovery.
+func (deps Dependencies) consoleRequest(ctx context.Context, authority claimAuthority, d destination, action string, body io.Reader) (*http.Request, HTTPClient, consoleRoute, error) {
 	address := strings.TrimRight(authority.ConsoleURL, "/") + "/api/enrollments" + action
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, body)
 	if err != nil {
-		return nil, nil, ErrInvalidDestination
+		return nil, nil, "", ErrInvalidDestination
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if !d.requiresPublicDial(authority.RelayConstraint) {
-		return req, deps.HTTP, nil
+	client, route, err := deps.selectConsoleClient(req, d, authority.RelayConstraint)
+	if err != nil {
+		return nil, nil, "", err
 	}
-	if deps.Proxy != nil {
-		if proxy, err := deps.Proxy(req); err != nil || proxy != nil {
-			return nil, nil, ErrConsoleProxy
-		}
-	}
-	return req, deps.PublicHTTP, nil
+	return req, client, route, nil
 }
 
 // Cancellation and recovery must enforce the same constraints as installation.
@@ -109,7 +132,7 @@ func (run *workflow) post(ctx context.Context, authority claimAuthority, action 
 	if err != nil {
 		return err
 	}
-	req, client, err := run.dependencies.consoleRequest(ctx, authority, d, action, bytes.NewReader(encoded))
+	req, client, _, err := run.dependencies.consoleRequest(ctx, authority, d, action, bytes.NewReader(encoded))
 	if err != nil {
 		return &unsentError{err}
 	}
