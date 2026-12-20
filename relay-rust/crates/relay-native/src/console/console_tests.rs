@@ -8,7 +8,22 @@ use windshare_relay_console::{
 };
 use windshare_relay_core::identifiers::ShareId;
 
-fn open(path: &Path, identity: &Identity, policy: &Policy) -> Console {
+impl Console {
+    pub(super) fn dispatch(
+        &self,
+        method: &Method,
+        path: &str,
+        body: &Value,
+        session: &str,
+        now: u64,
+        node: Option<&crate::node::Runtime>,
+    ) -> Result<Reply> {
+        let route = Route::new(method.clone(), path.parse()?);
+        self.execute(route, body, session, || Ok(now), node)
+    }
+}
+
+pub(super) fn open(path: &Path, identity: &Identity, policy: &Policy) -> Console {
     let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();
     let db = Database::open(path, endpoint.identity).unwrap();
     let access = Service::default();
