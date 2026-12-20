@@ -417,6 +417,21 @@ func TestNewWithoutMirrorsDoesNotPollOrPoisonAvailability(t *testing.T) {
 		}
 	})
 
+	t.Run("roots without mirrors and expired snapshot reports Unprovisioned", func(t *testing.T) {
+		f := signing()
+		config := f.config()
+		config.Embedded = f.envelope(t, 1, 1, 10*24*time.Hour)
+		directory, err := New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directory.Close()
+		failure := directory.Unavailability()
+		if failure == nil || failure.Reason != Unprovisioned || !failure.RetryAt.IsZero() {
+			t.Fatalf("Unavailability() = %+v, want Unprovisioned with zero RetryAt", failure)
+		}
+	})
+
 	t.Run("unprovisioned roots with mirrors does not spin", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var calls atomic.Int32
@@ -437,6 +452,187 @@ func TestNewWithoutMirrorsDoesNotPollOrPoisonAvailability(t *testing.T) {
 				t.Fatalf("unprovisioned directory polled: calls=%d", calls.Load())
 			}
 		})
+	})
+}
+
+func TestRefreshModeNarrowAndValidation(t *testing.T) {
+	modes := []RefreshMode{RefreshPeriodic, RefreshWhenExpired, RefreshManual}
+	for i, base := range modes {
+		for j, overlay := range modes {
+			want := modes[max(i, j)]
+			if got := base.Narrow(overlay); got != want {
+				t.Fatalf("(%v).Narrow(%v) = %v, want %v", base, overlay, got, want)
+			}
+		}
+	}
+	config := signing().config()
+	config.RefreshMode = RefreshManual + 1
+	var unavailable *UnavailableError
+	if _, err := New(config); !errors.As(err, &unavailable) || unavailable.Reason != InvalidConfiguration {
+		t.Fatalf("invalid RefreshMode err = %v, want InvalidConfiguration", err)
+	}
+}
+
+func TestRefreshWhenExpiredSchedulesAtPreGraceExpiryAndBacksOffDuringGrace(t *testing.T) {
+	t.Run("fresh snapshot stays silent until pre-grace expiry and avoids tight loop during grace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := signing()
+			initial := f.envelope(t, 1, 1, 0)
+			start := time.Now()
+			nowFn := func() time.Time { return f.now.Add(time.Since(start)) }
+			var calls atomic.Int32
+			var serveFresh atomic.Bool
+			config := f.config()
+			config.Embedded = initial
+			config.Mirrors = []string{"https://mirror.example/directory"}
+			config.RefreshMode = RefreshWhenExpired
+			config.Now = nowFn
+			config.Fetch = func(*http.Request) ([]byte, error) {
+				calls.Add(1)
+				if !serveFresh.Load() {
+					return initial, nil
+				}
+				return f.envelope(t, 1, 2, -time.Since(start)), nil
+			}
+			directory, err := New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer directory.Close()
+			synctest.Wait()
+			if calls.Load() != 0 {
+				t.Fatalf("RefreshWhenExpired fetched while fresh: calls=%d", calls.Load())
+			}
+			snapshot, usable := directory.Snapshot()
+			if !usable {
+				t.Fatal("embedded snapshot should be usable initially")
+			}
+
+			// Stay silent until pre-grace expiry (TrustedUntil(0) = ExpiresAt).
+			untilExpiry := snapshot.TrustedUntil(0).Sub(nowFn())
+			time.Sleep(untilExpiry - time.Second)
+			synctest.Wait()
+			if calls.Load() != 0 {
+				t.Fatalf("RefreshWhenExpired fetched before ExpiresAt: calls=%d", calls.Load())
+			}
+
+			// Entering grace triggers a background refresh while the local snapshot remains usable.
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if calls.Load() != 1 {
+				t.Fatalf("RefreshWhenExpired did not refresh at ExpiresAt: calls=%d", calls.Load())
+			}
+			if _, stillUsable := directory.Snapshot(); !stillUsable {
+				t.Fatal("local snapshot should remain usable during DefaultGrace window")
+			}
+
+			// When mirrors still serve the unrotated grace snapshot, retry at RefreshInterval instead of hot-looping.
+			time.Sleep(RefreshInterval - time.Second)
+			synctest.Wait()
+			if calls.Load() != 1 {
+				t.Fatalf("unrotated grace snapshot spun before RefreshInterval: calls=%d", calls.Load())
+			}
+
+			// Once mirrors serve a rotated snapshot, nextRefresh jumps to the new TrustedUntil(0).
+			serveFresh.Store(true)
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if calls.Load() != 2 {
+				t.Fatalf("grace retry did not fire at RefreshInterval: calls=%d", calls.Load())
+			}
+			updated, usable := directory.Snapshot()
+			if !usable || updated.Cursor().Serial != 2 {
+				t.Fatalf("post-rotation snapshot = (usable=%t serial=%d), want (true, 2)", usable, updated.Cursor().Serial)
+			}
+			untilNextExpiry := updated.TrustedUntil(0).Sub(nowFn())
+			if untilNextExpiry <= RefreshInterval {
+				t.Fatalf("rotated snapshot validity %v did not exceed RefreshInterval %v", untilNextExpiry, RefreshInterval)
+			}
+			time.Sleep(untilNextExpiry - time.Second)
+			synctest.Wait()
+			if calls.Load() != 2 {
+				t.Fatalf("RefreshWhenExpired fetched before rotated ExpiresAt: calls=%d", calls.Load())
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if calls.Load() != 3 {
+				t.Fatalf("RefreshWhenExpired did not refresh at rotated ExpiresAt: calls=%d", calls.Load())
+			}
+		})
+	})
+
+	t.Run("startup inside grace window keeps snapshot usable and refreshes immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := signing()
+			inGrace := f.envelope(t, 1, 1, 48*time.Hour)
+			fresh := f.envelope(t, 1, 2, 0)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			config := f.config()
+			config.Embedded = inGrace
+			config.Mirrors = []string{"https://mirror.example/directory"}
+			config.RefreshMode = RefreshWhenExpired
+			config.Fetch = func(*http.Request) ([]byte, error) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+				return fresh, nil
+			}
+			directory, err := New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer directory.Close()
+			<-entered
+			// While background refresh is in flight, the grace snapshot is immediately usable.
+			snapshot, usable := directory.Snapshot()
+			if !usable || snapshot.Cursor().Serial != 1 {
+				t.Fatalf("in-grace startup snapshot = (usable=%t serial=%d), want (true, 1)", usable, snapshot.Cursor().Serial)
+			}
+			close(release)
+			synctest.Wait()
+			updated, usable := directory.Snapshot()
+			if calls.Load() != 1 || !usable || updated.Cursor().Serial != 2 {
+				t.Fatalf("post-grace startup refresh = (calls=%d usable=%t serial=%d), want (1, true, 2)", calls.Load(), usable, updated.Cursor().Serial)
+			}
+		})
+	})
+
+	t.Run("startup with expired or missing snapshot refreshes immediately", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			embedded func(f signingFixture) []byte
+		}{
+			{name: "expired", embedded: func(f signingFixture) []byte { return f.envelope(t, 1, 1, 10*24*time.Hour) }},
+			{name: "missing", embedded: func(signingFixture) []byte { return nil }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := signing()
+					fresh := f.envelope(t, 1, 2, 0)
+					var calls atomic.Int32
+					config := f.config()
+					config.Embedded = tc.embedded(f)
+					config.Mirrors = []string{"https://mirror.example/directory"}
+					config.RefreshMode = RefreshWhenExpired
+					config.Fetch = func(*http.Request) ([]byte, error) {
+						calls.Add(1)
+						return fresh, nil
+					}
+					directory, err := New(config)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer directory.Close()
+					synctest.Wait()
+					snapshot, usable := directory.Snapshot()
+					if calls.Load() != 1 || !usable || snapshot.Cursor().Serial != 2 {
+						t.Fatalf("%s RefreshWhenExpired = (calls=%d usable=%t serial=%d), want (1, true, 2)", tc.name, calls.Load(), usable, snapshot.Cursor().Serial)
+					}
+				})
+			})
+		}
 	})
 }
 

@@ -40,15 +40,29 @@ const (
 // RefreshMode controls background mirror polling for a Directory.
 // Explicit Refresh and LookupAliases calls always use configured mirrors
 // regardless of RefreshMode.
+// Values are ordered from least to most restrictive; callers should use Narrow
+// rather than relying on numeric ordering directly.
 type RefreshMode uint8
 
 const (
 	// RefreshPeriodic polls configured mirrors on startup and then every RefreshInterval.
 	RefreshPeriodic RefreshMode = iota
+	// RefreshWhenExpired keeps a fresh embedded or cached snapshot without startup
+	// network traffic, polling mirrors once its pre-grace validity expires (entering
+	// the DefaultGrace window while local trust remains usable) or local trust is missing.
+	RefreshWhenExpired
 	// RefreshManual disables background polling while keeping configured mirrors
 	// available for explicit Refresh and LookupAliases calls.
 	RefreshManual
 )
+
+// Narrow returns the more restrictive background refresh mode between mode and other.
+func (mode RefreshMode) Narrow(other RefreshMode) RefreshMode {
+	if other > mode {
+		return other
+	}
+	return mode
+}
 
 type Config struct {
 	Network         string
@@ -107,8 +121,35 @@ func New(config Config) (*Directory, error) {
 		close(directory.done)
 		return directory, nil
 	}
+	directory.initSchedule()
 	go directory.run()
 	return directory, nil
+}
+
+func (directory *Directory) initSchedule() {
+	if directory.config.RefreshMode != RefreshWhenExpired {
+		return
+	}
+	// Schedule at pre-grace expiry (TrustedUntil(0)) so background refresh runs
+	// during the DefaultGrace buffer while local trust is still usable for ICE.
+	now := directory.config.Now()
+	if directory.current.Usable(now, 0) {
+		directory.nextRefresh = directory.current.TrustedUntil(0)
+	}
+}
+
+func (directory *Directory) nextPeriodicRefreshLocked(now time.Time) time.Time {
+	if directory.config.RefreshMode == RefreshWhenExpired && directory.current.Usable(now, 0) {
+		return directory.current.TrustedUntil(0)
+	}
+	return now.Add(RefreshInterval)
+}
+
+func (directory *Directory) nextRefreshDelayLocked() time.Duration {
+	if directory.nextRefresh.IsZero() {
+		return 0
+	}
+	return max(0, directory.nextRefresh.Sub(directory.config.Now()))
 }
 
 type ProbePolicy uint8
@@ -169,7 +210,7 @@ func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (node
 }
 
 func openDirectory(parent context.Context, config Config) (*Directory, error) {
-	if config.Network == "" || len(config.Mirrors)+len(config.FallbackMirrors) > MaximumMirrors {
+	if config.Network == "" || len(config.Mirrors)+len(config.FallbackMirrors) > MaximumMirrors || config.RefreshMode > RefreshManual {
 		return nil, blocked(InvalidConfiguration, nodedirectory.ErrFormat)
 	}
 	for _, mirror := range config.Mirrors {
@@ -443,7 +484,10 @@ func (directory *Directory) emitMirrorAttempt(now time.Time, read mirrorRead, st
 
 func (directory *Directory) run() {
 	defer close(directory.done)
-	timer := time.NewTimer(0)
+	directory.mu.Lock()
+	delay := directory.nextRefreshDelayLocked()
+	directory.mu.Unlock()
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	for {
 		select {
@@ -459,7 +503,7 @@ func (directory *Directory) run() {
 		case <-directory.scheduleChanged:
 		default:
 		}
-		delay := max(0, directory.nextRefresh.Sub(directory.config.Now()))
+		delay := directory.nextRefreshDelayLocked()
 		directory.mu.Unlock()
 		timer.Reset(delay)
 	}

@@ -55,7 +55,7 @@ func (directory *Directory) Unavailability() *UnavailableError {
 	if directory.current.Usable(now, nodedirectory.DefaultGrace) {
 		return nil
 	}
-	if len(directory.config.Roots) == 0 {
+	if !directory.hasRefreshSource() {
 		return blocked(Unprovisioned, nil)
 	}
 	return directory.unavailableLocked(now)
