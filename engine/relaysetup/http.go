@@ -198,8 +198,9 @@ func (failure *apiFailure) Is(target error) bool {
 }
 
 func boundedRetryDelay(retryMS int64) time.Duration {
-	// Saturate before converting untrusted milliseconds. A phase deadline may
-	// end the wait, but shortening a server hint would permit an early request.
+	// Saturate untrusted milliseconds before converting to time.Duration so
+	// callers receive an overflow-safe hint while each polling phase enforces
+	// its own wait bound and retains the raw server hint for diagnostics.
 	const maxMilliseconds = math.MaxInt64 / int64(time.Millisecond)
 	milliseconds := min(max(retryMS, time.Second.Milliseconds()), maxMilliseconds)
 	return time.Duration(milliseconds) * time.Millisecond

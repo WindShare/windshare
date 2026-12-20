@@ -1,14 +1,17 @@
 package relaysetup
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,6 +134,107 @@ func TestApprovalRespectsLongServerBackoff(t *testing.T) {
 			t.Fatal(err, claims)
 		}
 	})
+}
+
+func TestApprovalCapsOversizedServerBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		firstStatus     int
+		firstResponse   apiFailure
+		pendingBefore   bool
+		wantClaims      []time.Duration
+		wantRetryAfters []time.Duration
+		wantChanges     []PollingChange
+		wantClampedLog  bool
+	}{
+		{
+			name:            "503 oversized hint retries at cap and recovers",
+			firstStatus:     http.StatusServiceUnavailable,
+			firstResponse:   apiFailure{RetryMS: 600_000},
+			pendingBefore:   true,
+			wantClaims:      []time.Duration{0, maximumApprovalRetryDelay, maximumApprovalRetryDelay + 5*time.Second},
+			wantRetryAfters: []time.Duration{maximumApprovalRetryDelay, 5 * time.Second},
+			wantChanges:     []PollingChange{PollRetrying, PollRecovered},
+			wantClampedLog:  true,
+		},
+		{
+			name:            "slow_down MaxInt64 retries at cap without outage notice",
+			firstStatus:     http.StatusTooManyRequests,
+			firstResponse:   apiFailure{ErrorCode: codeSlowDown, RetryMS: math.MaxInt64},
+			wantClaims:      []time.Duration{0, maximumApprovalRetryDelay},
+			wantRetryAfters: []time.Duration{maximumApprovalRetryDelay},
+			wantClampedLog:  true,
+		},
+		{
+			name:            "exact 1m slow_down is honored without clamping",
+			firstStatus:     http.StatusTooManyRequests,
+			firstResponse:   apiFailure{ErrorCode: codeSlowDown, RetryMS: maximumApprovalRetryDelay.Milliseconds()},
+			wantClaims:      []time.Duration{0, maximumApprovalRetryDelay},
+			wantRetryAfters: []time.Duration{maximumApprovalRetryDelay},
+			wantClampedLog:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				store := &memoryStore{saved: pendingCredential(start)}
+				pending := store.saved.onlyPairing()
+				pending.phase = awaiting{Enrollment: pending.enrollment()}
+				setExpiry(pending, start.Add(15*time.Minute).UnixMilli())
+
+				var (
+					logs        bytes.Buffer
+					claims      []time.Duration
+					retryAfters []time.Duration
+					changes     []PollingChange
+				)
+				network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == "/api/enrollments/installed" {
+						return response(http.StatusOK, struct{}{})
+					}
+					claims = append(claims, time.Since(start))
+					switch len(claims) {
+					case 1:
+						return response(tc.firstStatus, tc.firstResponse)
+					case 2:
+						if tc.pendingBefore {
+							return response(http.StatusAccepted, apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 5_000})
+						}
+					}
+					return response(http.StatusOK, credentialResponse{ID: "credential", AccessKey: "paired"})
+				})
+				service := New(Dependencies{
+					Store:   store,
+					Network: network,
+					Log:     slog.New(slog.NewJSONHandler(&logs, nil)),
+				})
+				result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+					if p.RetryAfter > 0 {
+						retryAfters = append(retryAfters, p.RetryAfter)
+					}
+					if p.PollingChange != "" {
+						changes = append(changes, p.PollingChange)
+					}
+				})
+				if err != nil || result.CredentialID != "credential" {
+					t.Fatalf("result=%+v err=%v", result, err)
+				}
+				if !slices.Equal(claims, tc.wantClaims) {
+					t.Fatalf("claims=%v, want %v", claims, tc.wantClaims)
+				}
+				if !slices.Equal(retryAfters, tc.wantRetryAfters) {
+					t.Fatalf("retryAfters=%v, want %v", retryAfters, tc.wantRetryAfters)
+				}
+				if !slices.Equal(changes, tc.wantChanges) {
+					t.Fatalf("changes=%v, want %v", changes, tc.wantChanges)
+				}
+				hasClampedLog := strings.Contains(logs.String(), `"relay_approval_retry_clamped"`)
+				if hasClampedLog != tc.wantClampedLog {
+					t.Fatalf("clamped log present=%t, want %t; logs=%s", hasClampedLog, tc.wantClampedLog, logs.String())
+				}
+			})
+		})
+	}
 }
 
 func TestInstallationProtocolResponseClearsOutageWithinWindow(t *testing.T) {

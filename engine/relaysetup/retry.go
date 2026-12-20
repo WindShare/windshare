@@ -7,7 +7,13 @@ import (
 	"time"
 )
 
-const installationRecoveryWindow = 30 * time.Second
+const (
+	installationRecoveryWindow = 30 * time.Second
+	// maximumApprovalRetryDelay caps one approval-polling sleep so a malformed or
+	// excessive remote retry_after_ms cannot stall polling until ExpiresAt, while
+	// still honoring standard 1-minute server rate-limit windows.
+	maximumApprovalRetryDelay = time.Minute
+)
 
 // A new polling phase or manual resume starts with a clean outage indicator.
 // pollOutage tracks continuous availability outages for UI feedback and for
@@ -99,6 +105,16 @@ func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress f
 		if waiting {
 			if remaining <= 0 {
 				return run.endPolling(pending, outage.failure)
+			}
+			if delay > maximumApprovalRetryDelay && remaining > maximumApprovalRetryDelay {
+				run.dependencies.Log.Info("relay_approval_retry_clamped",
+					"operation_id", pending.OperationID,
+					"enrollment_id", pending.enrollment().ID,
+					"stage", stage,
+					"requested_retry_after", delay,
+					"clamped_retry_after", maximumApprovalRetryDelay,
+					"remaining", remaining)
+				delay = maximumApprovalRetryDelay
 			}
 			delay = min(delay, remaining)
 		} else if delay >= remaining {
