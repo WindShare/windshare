@@ -34,6 +34,9 @@ var (
 	// ErrLeaseLost means a renewal no longer authorizes the previous endpoint.
 	// Other errors retain the previous lease only until its original expiry.
 	ErrLeaseLost = errors.New("gateway lease lost")
+	// ErrRenewalUnconfirmed marks an unusable renewal reply after any
+	// protocol-specific verification. A transport timeout alone is transient.
+	ErrRenewalUnconfirmed = errors.New("gateway renewal unconfirmed")
 )
 
 type Endpoint struct {
@@ -63,8 +66,8 @@ type Lease struct {
 }
 
 // Gateway implementations must respect context cancellation and support calls
-// for independent resources concurrently. Renewal errors wrap ErrLeaseLost only
-// when the previous mapping has been revoked or is known to be absent.
+// for independent resources concurrently. ErrLeaseLost withdraws authority
+// immediately. ErrRenewalUnconfirmed permits bounded retries until expiry.
 type Gateway interface {
 	Create(context.Context, Request) (Lease, error)
 	Renew(context.Context, Request, Lease) (Lease, error)
@@ -92,6 +95,7 @@ type Event struct {
 	Endpoint        Endpoint
 	Scope           Scope
 	GatewayID       string
+	RetryAfter      time.Duration
 	Error           error
 	ServerEpoch     uint32
 	ServerRestarted bool

@@ -275,6 +275,19 @@ func TestDatagramRenewalExplicitLossAndTransientRetention(t *testing.T) {
 				if len(a.Facts()) != wantFacts || deletes != wantDeletes {
 					t.Fatalf("facts=%d deletes=%d", len(a.Facts()), deletes)
 				}
+				if mode == "timeout" {
+					// A later MAP can recover even after the original term lapses.
+					now = now.Add(r.DefaultLeaseTTL / 2)
+					d.Until = now.Add(r.DefaultDemandTTL)
+					if err := a.SetDemand(d); err != nil {
+						t.Fatal(err)
+					}
+					renewing = false
+					a.Reconcile(t.Context(), nil)
+					if facts := a.Facts(); len(facts) != 1 || facts[0].ExpiresAt != now.Add(r.DefaultLeaseTTL) {
+						t.Fatal("transient failure blocked datagram recovery", facts)
+					}
+				}
 			})
 		}
 	}

@@ -251,6 +251,9 @@ func TestUPnPUnconfirmedRenewalRequiresFreshEvidence(t *testing.T) {
 			if current == "" || current == previous || !slices.Equal(actions, want) || (err == nil) != tc.wantRenew || errors.Is(err, r.ErrLeaseLost) != tc.wantLost {
 				t.Fatal(actions, renewed, err)
 			}
+			if errors.Is(err, r.ErrRenewalUnconfirmed) != (!tc.wantRenew && !tc.wantLost) {
+				t.Fatal("renewal classification ignored the readback", err)
+			}
 			if tc.wantRenew && (renewed.External != lease.External || renewed.Lifetime != 90*time.Second) {
 				t.Fatal(renewed)
 			}

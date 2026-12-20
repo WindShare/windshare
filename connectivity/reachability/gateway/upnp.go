@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"time"
@@ -87,18 +89,24 @@ func (s Service) supports(local netip.Addr) bool {
 }
 
 func (u *UPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+	var err error
 	if token, ok := lease.Token.(pinholeToken); ok && token.PinholeID != "" {
-		_, err := u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
-		if err != nil {
-			return r.Lease{}, err
-		}
+		_, err = u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
 		lease.Lifetime = request.Lifetime
-		return lease, nil
-	}
-	if !ownsMapping(request, lease) {
+	} else if ownsMapping(request, lease) {
+		lease, err = u.renewMapping(ctx, request, lease)
+	} else {
 		return r.Lease{}, r.ErrInvalid
 	}
-	return u.renewMapping(ctx, request, lease)
+	if err == nil {
+		return lease, nil
+	}
+	// IPv4 readback can resolve an empty acknowledgement or prove loss
+	// of ownership. Only a reply still ambiguous after that check needs backoff.
+	if errors.Is(err, r.ErrInvalidResponse) && !errors.Is(err, r.ErrLeaseLost) {
+		err = fmt.Errorf("%w: %w", r.ErrRenewalUnconfirmed, err)
+	}
+	return r.Lease{}, err
 }
 
 func (u *UPnP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
