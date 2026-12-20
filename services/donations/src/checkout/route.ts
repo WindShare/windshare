@@ -1,5 +1,11 @@
 import { BURST_SECONDS, CHECKOUT_BURST, withinBurst } from '../edge-admission'
-import { parseAllowedOrigins, resolveCryptoCheckoutApiKey, type DonationsEnv, type RuntimeDeps } from '../env'
+import {
+  parseAllowedOrigins,
+  resolveCryptoCheckoutApiKey,
+  type DonationsEnv,
+  type FetchLike,
+  type RuntimeDeps,
+} from '../env'
 import {
   MAX_CRYPTO_INTENT_BODY_BYTES,
   getDonationWallStub,
@@ -13,12 +19,15 @@ import {
   logCryptoIntentCreated,
   logCryptoInvoiceCreated,
   logCryptoInvoiceFailed,
+  logCryptoStorageError,
   logRequestSourceRejected,
+  summarizeStorageError,
 } from '../log'
 import { MAX_DISPLAY_NAME_CODEPOINTS, MAX_MESSAGE_CODEPOINTS, type CryptoCheckoutIntent } from '../model'
-import { createNowPaymentsInvoice, type FetchLike } from '../providers'
+import { createNowPaymentsInvoice } from '../providers'
 import { formatUsdMinorForInvoice, parseCryptoUsdAmount, parseOptionalBoundedText } from '../sanitize'
 import { requestSource } from '../source'
+import type { CreateIntentResult } from '../wall-store'
 
 const PREFLIGHT_MAX_AGE_SECONDS = '600'
 
@@ -131,14 +140,22 @@ export async function handleCreateCryptoIntent(
     return rateLimited(cors, BURST_SECONDS)
   }
 
-  const created = await getDonationWallStub(env).createCryptoIntent({
-    source: source.key,
-    displayName: form.displayName,
-    message: form.message,
-    requestedUsdMinor: form.requestedUsdMinor,
-    returnOrigin: origin,
-    nowSec,
-  })
+  let created: CreateIntentResult
+  try {
+    created = await getDonationWallStub(env).createCryptoIntent({
+      source: source.key,
+      displayName: form.displayName,
+      message: form.message,
+      requestedUsdMinor: form.requestedUsdMinor,
+      returnOrigin: origin,
+      nowSec,
+    })
+  } catch (error) {
+    // Fail closed with CORS headers so cross-origin donors receive a retryable 503
+    // instead of an opaque CORS-less 500 when the DonationWall DO rejects RPC.
+    logCryptoStorageError(summarizeStorageError(error))
+    return jsonResponse({ error: 'service_unavailable' }, 503, cors)
+  }
   if (created.ok) return issueInvoice(created.intent, apiKey, env, deps.fetchFn)
 
   if (created.code === 'crypto_checkout_paused') {

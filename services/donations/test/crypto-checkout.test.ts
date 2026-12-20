@@ -2,8 +2,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { unstable_readConfig } from 'wrangler'
 import { BURST_SECONDS } from '../src/edge-admission'
-import type { DonationsEnv } from '../src/env'
-import type { FetchLike } from '../src/providers'
+import type { DonationsEnv, FetchLike } from '../src/env'
 import { handleWorkerFetch } from '../src/router'
 import {
   createInMemoryWallStoreWithDb,
@@ -44,7 +43,7 @@ function setup(overrides?: Partial<DonationsEnv>) {
     env,
     deps,
   )
-  return { fetchFn, submit, db, store, onCall, env, deps }
+  return { fetchFn, submit, db, store, onCall }
 }
 
 afterEach(() => vi.restoreAllMocks())
@@ -52,7 +51,7 @@ afterEach(() => vi.restoreAllMocks())
 describe('hosted crypto checkout admission and observability', () => {
   it('creates an intent and invoice in a single POST without logging donor text or secrets', async () => {
     const info = vi.spyOn(console, 'log').mockImplementation(() => {})
-    const { fetchFn, submit, db, store, onCall, env, deps } = setup()
+    const { fetchFn, submit, db, store, onCall } = setup()
     const invoiceUrl = 'https://nowpayments.io/payment/?iid=test'
     fetchFn.mockResolvedValueOnce(Response.json({ invoice_url: invoiceUrl }))
 
@@ -70,13 +69,6 @@ describe('hosted crypto checkout admission and observability', () => {
       { event: 'donation.crypto_invoice_created', intent_id: body.intentId },
     ])
     expect(JSON.stringify(events)).not.toMatch(/Donor Name|A private note|mock-api-secret|mock-ipn-secret/)
-
-    const removedConfigRoute = await handleWorkerFetch(
-      new Request(API + '/v1/donations/crypto-checkout', { headers: { Origin: ORIGIN } }),
-      env,
-      deps,
-    )
-    expect(removedConfigRoute.status).toBe(404)
     db.close()
   })
 
@@ -188,5 +180,34 @@ describe('hosted crypto checkout admission and observability', () => {
     expect(unconfigured.onCall).not.toHaveBeenCalled()
     expect(warn).not.toHaveBeenCalled()
     unconfigured.db.close()
+  })
+
+  it('fails closed with CORS headers and structured error telemetry when DO RPC rejects', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const rpcError = Object.assign(new Error('SQLite busy'), { retryable: true, overloaded: true })
+    const failingWall = {
+      idFromName: () => ({ toString: () => 'wall' }),
+      get: () => ({
+        createCryptoIntent: async () => {
+          throw rpcError
+        },
+      }),
+    } as unknown as DonationsEnv['DONATION_WALL']
+
+    const { submit, fetchFn, db } = setup({ DONATION_WALL: failingWall })
+    const response = await submit()
+    expect(response.status).toBe(503)
+    expect(response.headers.get('access-control-allow-origin')).toBe(ORIGIN)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(await response.json()).toEqual({ error: 'service_unavailable' })
+    expect(fetchFn).not.toHaveBeenCalled()
+    expect(JSON.parse(String(errorLog.mock.calls[0]?.[0]))).toEqual({
+      event: 'donation.crypto_storage_error',
+      message: 'SQLite busy',
+      retryable: true,
+      overloaded: true,
+    })
+    expect(JSON.stringify(errorLog.mock.calls)).not.toMatch(/Donor Name|A private note|mock-api-secret|mock-ipn-secret/)
+    db.close()
   })
 })

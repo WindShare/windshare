@@ -1,5 +1,4 @@
 import type { SuperShareRpc } from './supershare/model'
-import type { FetchLike } from './providers'
 import type { RateLimitDecision } from './rate-limit'
 import type {
   AdminConfigPatch,
@@ -52,6 +51,8 @@ export interface DonationWallRpc extends Rpc.DurableObjectBranded {
 }
 
 export interface SuperShareCodesRpc extends Rpc.DurableObjectBranded, SuperShareRpc {}
+
+export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
 export interface RuntimeDeps {
   readonly fetchFn: FetchLike

@@ -93,6 +93,14 @@ export function logCryptoInvoiceFailed(fields: {
   })
 }
 
+export function logCryptoStorageError(fields: StorageErrorSummary): void {
+  emit('error', 'donation.crypto_storage_error', {
+    message: fields.message,
+    retryable: fields.retryable,
+    overloaded: fields.overloaded,
+  })
+}
+
 export function logWebhookReceived(fields: {
   readonly provider: DonationProvider
   readonly externalId: string

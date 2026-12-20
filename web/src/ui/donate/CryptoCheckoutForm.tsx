@@ -15,7 +15,11 @@ import {
   type CryptoCheckoutValidationReason,
 } from './format'
 import { useDonateCopy } from './locales/use-donate-copy'
-import type { useCheckoutDraft } from './use-checkout-draft'
+import {
+  remainingRetrySeconds,
+  useRetryCountdown,
+  type useCheckoutDraft,
+} from './use-checkout-draft'
 
 type Submission =
   | { kind: 'ready' | 'submitting' }
@@ -68,10 +72,11 @@ function buttonLabel(state: Submission, seconds: number, t: ReturnType<typeof us
 export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
   const t = useDonateCopy()
   const { preset, customAmount, displayName, message } = draft.fields
+  const retrySeconds = useRetryCountdown(draft.retry, draft.clearRetry)
   // Preserve rate-limit context when remounting during an active Retry-After cooldown so
   // donors never face a disabled countdown without explanation or the direct-transfer fallback.
   const [state, setState] = useState<Submission>(() => (
-    draft.retrySeconds > 0 ? { kind: 'failed', reason: 'rate_limited' } : { kind: 'ready' }
+    remainingRetrySeconds(draft.retry) > 0 ? { kind: 'failed', reason: 'rate_limited' } : { kind: 'ready' }
   ))
   const active = useRef<AbortController | null>(null)
   const submitting = state.kind === 'submitting'
@@ -86,7 +91,7 @@ export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
 
   function change(patch: Partial<typeof draft.fields>) {
     draft.update(patch)
-    if (draft.retrySeconds === 0) setState({ kind: 'ready' })
+    if (retrySeconds === 0) setState({ kind: 'ready' })
   }
 
   // Cancel before a newly selected channel can race a late checkout redirect.
@@ -98,7 +103,9 @@ export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
     function restore(event: PageTransitionEvent) {
       if (!event.persisted) return
       cancel()
-      setState({ kind: 'ready' })
+      // Only unlock a stuck submitting state on bfcache restore so an active 429 cooldown
+      // keeps its rate-limit explanation and direct-transfer fallback intact.
+      setState(previous => (previous.kind === 'submitting' ? { kind: 'ready' } : previous))
     }
     window.addEventListener('pageshow', restore)
     return () => {
@@ -109,7 +116,7 @@ export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (active.current || draft.retrySeconds > 0) return
+    if (active.current || retrySeconds > 0) return
     const validated = validateCryptoCheckoutInput({ rawAmount: preset ?? customAmount, displayName, message })
     if (!validated.ok) {
       setState({ kind: 'invalid', reason: validated.reason })
@@ -226,9 +233,9 @@ export function CryptoCheckoutForm({ draft, onSwitchToDirect }: Props) {
         </div>
       )}
 
-      <button type="submit" className="portal-btn-primary" disabled={submitting || draft.retrySeconds > 0}>
-        <span>{buttonLabel(state, draft.retrySeconds, t)}</span>
-        {!submitting && draft.retrySeconds === 0 && <PortalIcon name="arrow" size={18} />}
+      <button type="submit" className="portal-btn-primary" disabled={submitting || retrySeconds > 0}>
+        <span>{buttonLabel(state, retrySeconds, t)}</span>
+        {!submitting && retrySeconds === 0 && <PortalIcon name="arrow" size={18} />}
       </button>
       <p className="donate-note">{t.cryptoNotice}</p>
     </form>
