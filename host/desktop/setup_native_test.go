@@ -150,7 +150,7 @@ func TestNativeCancellationRevokesPendingApprovalAndPreservesFrontend(t *testing
 	if !errors.Is(err, context.Canceled) || !result.FrontendSaved || result.RelaySaved {
 		t.Fatal("approval was not interrupted", result, err)
 	}
-	if err := setup.stop(t.Context(), result.receiptID, relaysetup.AbandonPairing); err != nil {
+	if err := setup.stop(t.Context(), result.receipt, relaysetup.AbandonPairing); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := (relaysetup.FileStore{Settings: store}).Load()
@@ -202,7 +202,7 @@ func TestNativeKeySwitchBindsTheDisplayedPairing(t *testing.T) {
 	}
 	app.work.Wait()
 	failed := app.snapshot().Setup
-	if failed.Recovery != relaysetup.RecoveryContinue || failed.receiptID == "" || failed.RelayURL != original.RelayURL {
+	if failed.Recovery != relaysetup.RecoveryContinue || failed.receipt.OperationID == "" || failed.RelayURL != original.RelayURL {
 		t.Fatal("not resumable", failed)
 	}
 	switchKey := SetupInput{ID: "switch", RelayURL: original.RelayURL, RelayOperation: original.RelayOperation,
@@ -219,7 +219,7 @@ func TestNativeKeySwitchBindsTheDisplayedPairing(t *testing.T) {
 		if reply := app.execute(Request{Command: "configure", Setup: &invalid}); reply.Error == nil {
 			t.Fatal("conflicting request displaced the pairing")
 		}
-		if current := app.snapshot().Setup; current.ID != failed.ID || current.receiptID != failed.receiptID || cancellations.Load() != 0 {
+		if current := app.snapshot().Setup; current.ID != failed.ID || current.receipt != failed.receipt || cancellations.Load() != 0 {
 			t.Fatal("lost cancellation authority after a rejected switch")
 		}
 	}
@@ -284,7 +284,7 @@ func TestProxyFailureDuringCancellationRetainsRevocationAndReason(t *testing.T) 
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 	setup := newTestNativeSetup(t, store)
 	result, err := setup.run(t.Context(), SetupInput{RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}, nil)
-	if err == nil || result.receiptID == "" {
+	if err == nil || result.receipt.OperationID == "" {
 		t.Fatal("expected an unconfirmed installation")
 	}
 
@@ -303,12 +303,12 @@ func TestProxyFailureDuringCancellationRetainsRevocationAndReason(t *testing.T) 
 	})
 	app, _, _ := fixture(t)
 	app.deps.stopSetup = cancel.StopOperation
-	app.finishSetupStop(result.receiptID, relaysetup.AbandonPairing)
+	app.finishSetupStop(result.receipt, relaysetup.AbandonPairing)
 	view := app.snapshot().Setup
 	if view.Recovery != relaysetup.RecoveryRevoke || view.Error == nil || view.Error.Code != "setup_proxy_auth" {
 		t.Fatal("lost proxy diagnosis during revocation", view)
 	}
-	if err := setup.stop(t.Context(), result.receiptID, relaysetup.AbandonPairing); !errors.Is(err, relaysetup.ErrRevocationPending) || cancellations.Load() != 1 {
+	if err := setup.stop(t.Context(), result.receipt, relaysetup.AbandonPairing); !errors.Is(err, relaysetup.ErrRevocationPending) || cancellations.Load() != 1 {
 		t.Fatal("original revocation was not available for retry", err)
 	}
 }
@@ -366,7 +366,7 @@ func (e *recordingSetupEngine) StartRelaySetup(context.Context, engine.RelaySetu
 	return nil, e.startErr
 }
 
-func (e *recordingSetupEngine) StopRelaySetupOperation(context.Context, string, relaysetup.StopReason) error {
+func (e *recordingSetupEngine) StopRelaySetupOperation(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
 	return nil
 }
 

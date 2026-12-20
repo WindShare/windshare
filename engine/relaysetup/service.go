@@ -69,6 +69,9 @@ type Request struct {
 	ReplaceOperationID string
 }
 type Result struct {
+	// Pairing identifies the enrollment actually acquired by this run, including
+	// on interruption. An observed replacement offer carries no cleanup authority.
+	Pairing PairingReceipt
 	// Report skipped files separately from the requested relay's outcome.
 	IsolatedRecords                  []RecordIssue
 	RevocationPending                bool

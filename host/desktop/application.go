@@ -64,7 +64,7 @@ type dependencies struct {
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
-	stopSetup             func(context.Context, string, relaysetup.StopReason) error
+	stopSetup             func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error
 	log                   func(string, any)
 	addDropped            func(uint64)
 	senderTrace           *senderTrace
@@ -132,9 +132,9 @@ type Application struct {
 	setup                    SetupView
 	setupDiagnostics         setupDiagnostics
 	setupRequests            map[string]setupCommand
-	parkedSetups             map[string]struct{}
+	pairings                 map[string]sessionPairing
 	interruptSetup           context.CancelFunc
-	setupStopReason          relaysetup.StopReason
+	setupStopSource          setupStopSource
 	consoleApproval          chan struct{}
 	lifetime                 context.Context
 	cancelLifetime           context.CancelFunc
@@ -167,6 +167,7 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		subscribers:              make(map[*subscription]struct{}),
 		setup:                    SetupView{State: "idle"},
 		setupRequests:            make(map[string]setupCommand),
+		pairings:                 make(map[string]sessionPairing),
 		receiveSessions:          make(map[string]*receiveSessionRecord),
 		receives:                 make(map[string]*receiveTransferRecord),
 		receiveDownloadReceipts:  newReceiveReceipts[receiveDownloadReceipt](maximumOperations),
@@ -356,9 +357,7 @@ func (a *Application) cancel(id string) error {
 		op = &operation{id: id, createdAt: time.Now()}
 		a.operations[id] = op
 	}
-	if a.setup.OperationID == id {
-		a.stopSetupLocked(relaysetup.AbandonPairing)
-	}
+	a.cancelShareSetupsLocked(id)
 	if op.cancel != nil {
 		op.cancel(nil)
 	}
@@ -397,7 +396,7 @@ func (a *Application) beginShutdown() {
 		}
 	}
 	a.cancelLifetime()
-	a.stopSetupLocked(relaysetup.ApplicationShutdown)
+	a.stopSetupLocked(stopOnExit)
 	a.deps.log("host.shutdown_started", map[string]any{
 		"session_id": a.sessionID, "share_tasks": runningShares, "pending_admissions": admissions,
 	})

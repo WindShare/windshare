@@ -135,7 +135,7 @@ func TestOfflineKeyReplacementUsesLockedPhaseAndRetainsRevocation(t *testing.T) 
 	if err != nil || !result.RevocationPending || cancels != 1 {
 		t.Fatal("offline key was not installed", err, cancels)
 	}
-	if err := service.StopOperation(t.Context(), waiting.OperationID, AbandonPairing); err != nil {
+	if err := service.StopOperation(t.Context(), waiting.receipt(), AbandonPairing); err != nil {
 		t.Fatal(err)
 	}
 	snap, err := store.Load()

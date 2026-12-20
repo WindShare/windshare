@@ -163,7 +163,7 @@ func TestDesktopPausedPairingAllowsAnotherRelayAndExplicitKeySwitchAfterRestart(
 	a := SetupInput{ID: "first", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
 	submitPairing(t, app, a)
 	app.work.Wait()
-	receipt := app.snapshot().Setup.receiptID
+	receipt := app.snapshot().Setup.receipt.OperationID
 	b := SetupInput{ID: "second", RelayURL: other.URL, RelayOperation: relaysetup.AddProfile, AccessKey: "second-key"}
 	submitPairing(t, app, b)
 	app.work.Wait()
@@ -179,7 +179,7 @@ func TestDesktopPausedPairingAllowsAnotherRelayAndExplicitKeySwitchAfterRestart(
 	submitPairing(t, restarted, a)
 	restarted.work.Wait()
 	offer := restarted.snapshot().Setup
-	if offer.Recovery != relaysetup.RecoveryReplace || offer.receiptID != receipt || cancellations.Load() != 0 {
+	if offer.Recovery != relaysetup.RecoveryReplace || offer.replaceID != receipt || cancellations.Load() != 0 {
 		t.Fatal("ordinary key submission should expose only an explicit replacement", offer)
 	}
 	a.ID, a.ReplaceSetupID = "switch", offer.ID

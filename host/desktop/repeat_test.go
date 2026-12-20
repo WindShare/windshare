@@ -248,7 +248,7 @@ func officialAccountFixture(t *testing.T, accounts *stubOfficialAccount) (*Appli
 		},
 		load:      func() (relayconfig.Config, error) { return configured(), nil },
 		log:       func(string, any) {},
-		stopSetup: func(context.Context, string, relaysetup.StopReason) error { return nil },
+		stopSetup: func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error { return nil },
 	})
 	t.Cleanup(func() {
 		if err := a.close().Err; err != nil {

@@ -70,7 +70,7 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 					}
 					return
 				}
-				if store.saved.onlyPairing() != pending || setupRecovery(t, err).Action != RecoveryContinue {
+				if !unchangedAfterResume(pending, store.saved.onlyPairing()) || setupRecovery(t, err).Action != RecoveryContinue {
 					t.Fatal("interrupting polling discarded the checkpoint")
 				}
 				if !tc.awaitApproval && tc.stalled {

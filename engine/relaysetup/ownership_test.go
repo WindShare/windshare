@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -13,6 +14,47 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
+
+func unchangedAfterResume(before, after *PendingSetup) bool {
+	want := *before
+	want.ResumeCount++
+	return reflect.DeepEqual(&want, after)
+}
+
+func TestResumeFencesEarlierCleanupBeforeFirstRequest(t *testing.T) {
+	for _, phase := range []string{"approval", "installing"} {
+		t.Run(phase, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			store := &memoryStore{saved: pendingCredential(now)}
+			if phase == "approval" {
+				pending := store.saved.onlyPairing()
+				store.saved.seedPairing(pending.withPhase(awaiting{Enrollment: pending.enrollment()}))
+			}
+			before := store.saved.onlyPairing()
+			old := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
+				t.Fatal("previous client attempted remote cancellation")
+				return nil, nil
+			})})
+			calls := 0
+			next := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
+				calls++
+				// The new client has not made any progress or returned its result yet.
+				for _, reason := range []StopReason{AbandonPairing, ApplicationShutdown} {
+					if err := old.StopOperation(t.Context(), before.receipt(), reason); !errors.Is(err, ErrNoPendingSetup) {
+						t.Fatalf("stale %s reclaimed the pairing: %v", reason, err)
+					}
+				}
+				return nil, proxyRejection(http.StatusProxyAuthRequired)
+			})})
+			result, err := next.Run(t.Context(), Request{URL: before.RelayURL, Operation: AddProfile}, nil)
+			after := store.saved.onlyPairing()
+			if calls != 1 || setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(before, after) ||
+				result.Pairing != after.receipt() || len(store.saved.revocations) != 0 {
+				t.Fatal("handoff lost the enrollment or the new client's receipt", err)
+			}
+		})
+	}
+}
 
 func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 	const relay = "https://relay.example"
@@ -54,7 +96,7 @@ func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 	if err != nil || attempts != 2 || saved.onlyPairing() == nil || saved.onlyPairing().OperationID != operation {
 		t.Fatal("lost shared receipt", err)
 	}
-	if phase, ok := saved.onlyPairing().phase.(requesting); !ok || !phase.RetryStarted {
+	if _, ok := saved.onlyPairing().phase.(requesting); !ok || saved.onlyPairing().ResumeCount != 1 {
 		t.Fatal("retry was not recorded on the pending request")
 	}
 }

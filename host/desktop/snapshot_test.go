@@ -331,9 +331,9 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 		log:   func(string, any) {},
 		close: func(context.Context) error { return nil },
 		setup: func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error) {
-			return SetupResult{RelayURL: "https://relay.example", receiptID: "enrollment-1"}, netErr
+			return SetupResult{RelayURL: "https://relay.example", receipt: relaysetup.PairingReceipt{OperationID: "enrollment-1"}}, netErr
 		},
-		stopSetup: func(context.Context, string, relaysetup.StopReason) error { return netErr },
+		stopSetup: func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error { return netErr },
 	})
 	t.Cleanup(func() { _ = setupApp.close() })
 	setupReq := setupRequest()

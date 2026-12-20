@@ -80,7 +80,7 @@ func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
 			if got := ConnectionProblemOf(err); got != tc.problem || now.Sub(start) != tc.recovery || dials.Load() == 0 {
 				t.Fatalf("problem=%q attempts=%d waits=%d err=%v", got, dials.Load(), waits, err)
 			}
-			if setupRecovery(t, err).Action != RecoveryContinue || store.saved.onlyPairing() != initial {
+			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(initial, store.saved.onlyPairing()) {
 				t.Fatal("stopping automatic retries displaced the existing installation")
 			}
 		})
@@ -178,7 +178,7 @@ func TestInstallationOutageResumesOnExplicitRetry(t *testing.T) {
 		service := New(Dependencies{Store: store, Network: network})
 		request := Request{URL: pending.RelayURL, Operation: AddProfile}
 		_, err := service.Run(t.Context(), request, nil)
-		if time.Since(start) != 30*time.Second || setupRecovery(t, err).Action != RecoveryContinue || store.saved.onlyPairing() != pending {
+		if time.Since(start) != 30*time.Second || setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
 			t.Fatal(err, time.Since(start))
 		}
 		offline = false

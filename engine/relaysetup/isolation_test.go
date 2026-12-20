@@ -141,13 +141,13 @@ func TestBadRecordsDoNotDisplaceValidPairingOrRevocation(t *testing.T) {
 	if _, err := service.Run(t.Context(), Request{URL: "https://other.example", Operation: AddProfile, AccessKey: "manual"}, nil); err != nil {
 		t.Fatal("unrelated manual installation blocked", err)
 	}
-	if err := service.StopOperation(t.Context(), "zzz", AbandonPairing); !errors.Is(err, ErrDamagedSetup) || calls != 0 {
+	if err := service.StopOperation(t.Context(), PairingReceipt{OperationID: "zzz"}, AbandonPairing); !errors.Is(err, ErrDamagedSetup) || calls != 0 {
 		t.Fatal("mismatched record was used to cancel", err)
 	}
 	if err := service.Cancel(t.Context(), pending.RelayURL); !errors.Is(err, ErrRevocationPending) {
 		t.Fatal("revocation was not retained", err)
 	}
-	if err := New(deps).StopOperation(t.Context(), pending.OperationID, AbandonPairing); err != nil || calls != 2 {
+	if err := New(deps).StopOperation(t.Context(), pending.receipt(), AbandonPairing); err != nil || calls != 2 {
 		t.Fatal("revocation could not be retried after restart", err)
 	}
 	saved, err = store.Load()
@@ -202,7 +202,7 @@ func TestIsolatedRecordCannotBeCancelledOrOverwritten(t *testing.T) {
 	if err := service.Cancel(t.Context(), pending.RelayURL); !errors.Is(err, ErrDamagedSetup) {
 		t.Fatal("URL cancellation concealed missing authority", err)
 	}
-	if err := service.StopOperation(t.Context(), pending.OperationID, AbandonPairing); !errors.Is(err, ErrDamagedSetup) {
+	if err := service.StopOperation(t.Context(), pending.receipt(), AbandonPairing); !errors.Is(err, ErrDamagedSetup) {
 		t.Fatal("operation cancellation concealed missing authority", err)
 	}
 	if _, err := store.Update(t.Context(), func(s *Snapshot) error { s.seedPairing(pending); return nil }); !errors.Is(err, ErrDamagedSetup) {

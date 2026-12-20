@@ -27,9 +27,9 @@ func (engine *Engine) CancelRelaySetup(ctx context.Context, address string) erro
 }
 
 // StopRelaySetupOperation targets only the receipt returned by a joined setup.
-func (engine *Engine) StopRelaySetupOperation(ctx context.Context, operationID string, reason relaysetup.StopReason) error {
+func (engine *Engine) StopRelaySetupOperation(ctx context.Context, receipt relaysetup.PairingReceipt, reason relaysetup.StopReason) error {
 	return engine.stopRelaySetup(ctx, func(ctx context.Context) error {
-		return engine.relaySetup.StopOperation(ctx, operationID, reason)
+		return engine.relaySetup.StopOperation(ctx, receipt, reason)
 	})
 }
 

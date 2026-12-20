@@ -34,21 +34,38 @@ func (run *workflow) resumeEnrollment(ctx context.Context, pending *PendingSetup
 	if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
 		return Result{}, err
 	}
-	// Persist the retry before sending so an unsent first attempt cannot discard it.
-	if pending.isInitialRequest() {
-		retry, err := run.checkpoint(ctx, pending, func(*PendingSetup) setupPhase {
-			return requesting{RetryStarted: true}
-		})
-		if err != nil {
-			return Result{}, err
+	// Transfer cleanup authority before sending. Even a retry of an unclaimed
+	// request could reach the console while the original dial is failing.
+	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+		if err := ownsPhase(*current, pending); err != nil {
+			return err
 		}
-		pending = retry
-		run.dependencies.Log.Info("relay_enrollment_retry_started", "operation_id", pending.OperationID)
+		next := *current.pairings[pending.OperationID]
+		next.ResumeCount++
+		if next.ResumeCount == 0 {
+			return ErrDamagedSetup
+		}
+		current.trackPairing(&next)
+		return nil
+	})
+	if err != nil {
+		return Result{}, err
 	}
+	pending = saved.pairings[pending.OperationID]
+	run.dependencies.Log.Info("relay_enrollment_resumed", "operation_id", pending.OperationID,
+		"resume_count", pending.ResumeCount, "phase", pending.phase.stage())
 	return run.enroll(ctx, pending, ApprovalResumed, progress)
 }
 
-func (run *workflow) enroll(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (result Result, resultErr error) {
+func (run *workflow) enroll(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (Result, error) {
+	// Only a committed creation or resume reaches this point. Later checkpoints
+	// may already reflect another client's acquisition of the same enrollment.
+	result, err := run.advanceEnrollment(ctx, pending, source, progress)
+	result.Pairing = pending.receipt()
+	return result, err
+}
+
+func (run *workflow) advanceEnrollment(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (result Result, resultErr error) {
 	if _, ok := pending.phase.(requesting); ok {
 		var err error
 		pending, err = run.requestEnrollment(ctx, pending)

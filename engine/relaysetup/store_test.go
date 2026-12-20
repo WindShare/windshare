@@ -63,7 +63,7 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 func TestCheckpointDecoderRejectsIllegalStagePayloads(t *testing.T) {
 	pending := expiredPending(time.Now())
 	for _, stage := range []setupPhase{
-		requesting{}, requesting{RetryStarted: true}, pending.phase,
+		requesting{}, pending.phase,
 		installing{Enrollment: pending.enrollment(), Credential: credential{ID: "credential", AccessKey: "key"}},
 	} {
 		value := pending.withPhase(stage)

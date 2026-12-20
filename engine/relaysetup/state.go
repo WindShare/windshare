@@ -36,6 +36,7 @@ type claimAuthority struct {
 
 type setupIntent struct {
 	claimAuthority
+	ResumeCount      uint64                       `json:"resume_count,omitempty"`
 	Node             relayprofile.NodeIdentity    `json:"node,omitzero"`
 	GuestAvailable   bool                         `json:"guest_available,omitempty"`
 	PublicRelay      serviceauthority.PublicRelay `json:"public_relay,omitempty"`
@@ -63,11 +64,7 @@ type credential struct {
 
 // Only an installation checkpoint can publish a credential.
 type setupPhase interface{ stage() string }
-type requesting struct {
-	// A retry may reach the console even if the original dial fails. Both
-	// responses can still advance this request until one is committed.
-	RetryStarted bool `json:"retry_started,omitempty"`
-}
+type requesting struct{}
 type awaiting struct {
 	Enrollment enrollment `json:"enrollment"`
 }
@@ -80,14 +77,25 @@ func (requesting) stage() string { return "requesting" }
 func (awaiting) stage() string   { return "awaiting" }
 func (installing) stage() string { return "installing" }
 
+// PairingReceipt limits cleanup to one acquisition of a durable enrollment.
+// Another client can resume the same operation without changing its phase.
+type PairingReceipt struct {
+	OperationID string
+	ResumeCount uint64
+}
+
+func (pending *PendingSetup) receipt() PairingReceipt {
+	return PairingReceipt{OperationID: pending.OperationID, ResumeCount: pending.ResumeCount}
+}
+
 type PendingSetup struct {
 	setupIntent
 	phase setupPhase
 }
 
 func (pending *PendingSetup) isInitialRequest() bool {
-	request, ok := pending.phase.(requesting)
-	return ok && !request.RetryStarted
+	_, ok := pending.phase.(requesting)
+	return ok && pending.ResumeCount == 0
 }
 
 func (pending *PendingSetup) matches(request Request) bool {

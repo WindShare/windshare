@@ -59,7 +59,8 @@ const (
 
 // StopOperation runs after the owner joins Run. Only the phase read under
 // the write lock can tell whether another process has since acquired a key.
-func (service *Service) StopOperation(ctx context.Context, operationID string, reason StopReason) error {
+func (service *Service) StopOperation(ctx context.Context, receipt PairingReceipt, reason StopReason) error {
+	operationID := receipt.OperationID
 	if service.dependencies.Store == nil {
 		return errors.New("relay configuration storage is unavailable")
 	}
@@ -76,6 +77,11 @@ func (service *Service) StopOperation(ctx context.Context, operationID string, r
 			if current.isolatedOperation(operationID) {
 				return ErrDamagedSetup
 			}
+			return ErrNoPendingSetup
+		}
+		if pending.receipt() != receipt {
+			service.dependencies.Log.Info("relay_setup_cleanup_superseded", "operation_id", operationID,
+				"expected_resume_count", receipt.ResumeCount, "current_resume_count", pending.ResumeCount)
 			return ErrNoPendingSetup
 		}
 		if _, installingKey := pending.phase.(installing); reason == ApplicationShutdown && installingKey {

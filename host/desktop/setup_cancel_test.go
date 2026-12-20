@@ -26,16 +26,16 @@ func TestShareCancellationJoinsSetupAndRetainsRetryableCleanup(t *testing.T) {
 		close(entered)
 		<-ctx.Done()
 		close(joined)
-		return SetupResult{FrontendSaved: true, RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
+		return SetupResult{FrontendSaved: true, RelayURL: input.RelayURL, receipt: relaysetup.PairingReceipt{OperationID: "enrollment-1"}}, ctx.Err()
 	}
 	var cancellations atomic.Int32
-	a.deps.stopSetup = func(_ context.Context, operationID string, _ relaysetup.StopReason) error {
+	a.deps.stopSetup = func(_ context.Context, receipt relaysetup.PairingReceipt, _ relaysetup.StopReason) error {
 		select {
 		case <-joined:
 		default:
 			t.Error("enrollment cleanup raced the running setup")
 		}
-		if operationID != "enrollment-1" {
+		if receipt.OperationID != "enrollment-1" {
 			t.Error("cancellation targeted another relay")
 		}
 		if cancellations.Add(1) == 1 {
@@ -88,9 +88,9 @@ func TestShutdownWaitsForEnrollmentCancellation(t *testing.T) {
 	a.deps.setup = func(ctx context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
 		close(entered)
 		<-ctx.Done()
-		return SetupResult{RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
+		return SetupResult{RelayURL: input.RelayURL, receipt: relaysetup.PairingReceipt{OperationID: "enrollment-1"}}, ctx.Err()
 	}
-	a.deps.stopSetup = func(context.Context, string, relaysetup.StopReason) error {
+	a.deps.stopSetup = func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
 		close(cleanup)
 		<-release
 		return nil
@@ -118,9 +118,9 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 		name    string
 		receipt SetupView
 	}{
-		{name: "restart", receipt: SetupView{State: "failed", RelayURL: "https://relay.example", receiptID: "other", Recovery: relaysetup.RecoveryRestart}},
-		{name: "blocked", receipt: SetupView{State: "failed", RelayURL: "https://relay.example", receiptID: "other", Recovery: relaysetup.RecoveryBlocked}},
-		{name: "relay_saved", receipt: SetupView{State: "cancelling", RelayURL: "https://relay.example", receiptID: "settled", RelaySaved: true}},
+		{name: "restart", receipt: SetupView{State: "failed", RelayURL: "https://relay.example", receipt: relaysetup.PairingReceipt{OperationID: "other"}, Recovery: relaysetup.RecoveryRestart}},
+		{name: "blocked", receipt: SetupView{State: "failed", RelayURL: "https://relay.example", receipt: relaysetup.PairingReceipt{OperationID: "other"}, Recovery: relaysetup.RecoveryBlocked}},
+		{name: "relay_saved", receipt: SetupView{State: "cancelling", RelayURL: "https://relay.example", receipt: relaysetup.PairingReceipt{OperationID: "settled"}, RelaySaved: true}},
 		{name: "empty_relay", receipt: SetupView{State: "cancelling"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,11 +131,11 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 				ServiceLogin: &relaysetup.ServiceLogin{Status: relaysetup.LoginAvailable, URL: "https://account.example/device#invite=token", Host: "account.example"},
 			}}
 			a.setup = receipt
-			a.deps.stopSetup = func(context.Context, string, relaysetup.StopReason) error {
+			a.deps.stopSetup = func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
 				t.Error("cleanup attempted to revoke another workflow's approval")
 				return nil
 			}
-			a.finishSetupStop(receipt.cleanupID(receipt.Recovery), relaysetup.AbandonPairing)
+			a.finishSetupStop(receipt.cleanupReceipt(receipt.Recovery), relaysetup.AbandonPairing)
 			settled := a.snapshot().Setup
 			if settled.State != "cancelled" || settled.Recovery != "" || settled.Step.Approval() != nil {
 				t.Fatalf("finished setup did not settle cleanly: %+v", settled)
@@ -146,12 +146,14 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 
 func TestDamagedPairingDoesNotTrapDesktopInCancellation(t *testing.T) {
 	a, _, _ := fixture(t)
-	a.setup = SetupView{ID: "damaged", State: "cancelling", receiptID: "operation"}
-	a.deps.stopSetup = func(context.Context, string, relaysetup.StopReason) error { return relaysetup.ErrDamagedSetup }
-	a.finishSetupStop(a.setup.receiptID, relaysetup.AbandonPairing)
+	a.setup = SetupView{ID: "damaged", State: "cancelling", receipt: relaysetup.PairingReceipt{OperationID: "operation"}}
+	a.deps.stopSetup = func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
+		return relaysetup.ErrDamagedSetup
+	}
+	a.finishSetupStop(a.setup.receipt, relaysetup.AbandonPairing)
 	settled := a.snapshot().Setup
 	if settled.State != "failed" || settled.Recovery != relaysetup.RecoveryRestart ||
-		settled.Error == nil || settled.cleanupID(settled.Recovery) != "" {
+		settled.Error == nil || settled.cleanupReceipt(settled.Recovery).OperationID != "" {
 		t.Fatalf("damaged receipt still requires cleanup or appeared cancelled: %+v", settled)
 	}
 }
@@ -231,14 +233,14 @@ func TestShareScopedSetupCancellationPreservesBlockedShareForRetry(t *testing.T)
 		if input.ID == "setup:1" {
 			close(entered)
 			<-ctx.Done()
-			return SetupResult{RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
+			return SetupResult{RelayURL: input.RelayURL, receipt: relaysetup.PairingReceipt{OperationID: "enrollment-1"}}, ctx.Err()
 		}
 		saved.Store(true)
 		return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
 	}
-	a.deps.stopSetup = func(_ context.Context, operationID string, _ relaysetup.StopReason) error {
-		if operationID != "enrollment-1" {
-			t.Errorf("unexpected cleanup operation: %q", operationID)
+	a.deps.stopSetup = func(_ context.Context, receipt relaysetup.PairingReceipt, _ relaysetup.StopReason) error {
+		if receipt.OperationID != "enrollment-1" {
+			t.Errorf("unexpected cleanup operation: %q", receipt.OperationID)
 		}
 		cleanedUp.Add(1)
 		return nil
@@ -306,7 +308,7 @@ func TestCancelledSetupWithoutRelayReceiptSkipsCleanupAndOmitsRecovery(t *testin
 		<-ctx.Done()
 		return SetupResult{}, ctx.Err()
 	}
-	a.deps.stopSetup = func(context.Context, string, relaysetup.StopReason) error {
+	a.deps.stopSetup = func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
 		t.Error("cleanup attempted to cancel without a relay receipt")
 		return nil
 	}
@@ -365,7 +367,7 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 			racePending.Store(true)
 			return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
 		}
-		a.deps.stopSetup = func(context.Context, string, relaysetup.StopReason) error {
+		a.deps.stopSetup = func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
 			t.Error("cleanup should not run when owner approval already committed")
 			return nil
 		}
@@ -415,7 +417,7 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 				}})
 				close(approvalReady)
 				<-ctx.Done()
-				return SetupResult{RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
+				return SetupResult{RelayURL: input.RelayURL, receipt: relaysetup.PairingReceipt{OperationID: "enrollment-1"}}, ctx.Err()
 			}
 			if input.FrontURL != "" {
 				t.Errorf("guest retry re-sent front_url: %q", input.FrontURL)
@@ -458,7 +460,7 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 			racePending.Store(true)
 			return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
 		}
-		a.deps.stopSetup = func(context.Context, string, relaysetup.StopReason) error {
+		a.deps.stopSetup = func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
 			t.Error("cleanup should not revoke a committed relay")
 			return nil
 		}
@@ -506,7 +508,7 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 				close(approvalReady)
 				<-ctx.Done()
 				<-releaseOwner
-				return SetupResult{RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
+				return SetupResult{RelayURL: input.RelayURL, receipt: relaysetup.PairingReceipt{OperationID: "enrollment-1"}}, ctx.Err()
 			}
 			anonymousCalls.Add(1)
 			close(guestStarted)

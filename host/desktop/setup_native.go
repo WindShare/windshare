@@ -12,7 +12,7 @@ import (
 
 type relaySetupEngine interface {
 	StartRelaySetup(context.Context, engine.RelaySetupRequest) (*engine.Task[engine.RelaySetupResult], error)
-	StopRelaySetupOperation(context.Context, string, relaysetup.StopReason) error
+	StopRelaySetupOperation(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error
 	NotifyRelaySettingsChanged(context.Context)
 }
 
@@ -77,6 +77,7 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 	}
 	settled, err := current.Wait(context.Background())
 	result.IsolatedRecords = len(settled.Value.IsolatedRecords)
+	result.receipt = settled.Value.Pairing
 	if err == nil {
 		err = settled.Err
 	}
@@ -93,18 +94,21 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 			// the user submitted so clients need no URL normalization of their own.
 			result.RelayURL = input.RelayURL
 		}
-		if failure.Recovery.Action != relaysetup.RecoveryBlocked {
-			result.receiptID = failure.Recovery.OperationID
+		switch failure.Recovery.Action {
+		case relaysetup.RecoveryContinue, relaysetup.RecoveryReplace:
+			result.replaceID = failure.Recovery.OperationID
+		case relaysetup.RecoveryRevoke:
+			result.receipt = relaysetup.PairingReceipt{OperationID: failure.Recovery.OperationID}
 		}
 	}
 	return result, err
 }
 
-func (setup nativeSetup) stop(ctx context.Context, operationID string, reason relaysetup.StopReason) error {
-	if operationID == "" {
+func (setup nativeSetup) stop(ctx context.Context, receipt relaysetup.PairingReceipt, reason relaysetup.StopReason) error {
+	if receipt.OperationID == "" {
 		return nil
 	}
-	err := setup.engine.StopRelaySetupOperation(ctx, operationID, reason)
+	err := setup.engine.StopRelaySetupOperation(ctx, receipt, reason)
 	// Run has joined before this call. An installation that won the race stays
 	// committed; only an unfinished enrollment belongs to this cleanup.
 	if errors.Is(err, relaysetup.ErrNoPendingSetup) {

@@ -148,13 +148,13 @@ func TestCancellationUsesLockedPhaseAndExactReceipt(t *testing.T) {
 	service.dependencies.Network.client = fakeHTTP(func(*http.Request) (*http.Response, error) {
 		return response(http.StatusOK, struct{}{})
 	})
-	if err := service.StopOperation(t.Context(), stale.OperationID, AbandonPairing); err != nil {
+	if err := service.StopOperation(t.Context(), stale.receipt(), AbandonPairing); err != nil {
 		t.Fatal(err)
 	}
 	replacement := expiredPending(now)
 	replacement.OperationID = "replacement"
 	store.saved.seedPairing(replacement)
-	if err := service.StopOperation(t.Context(), stale.OperationID, AbandonPairing); !errors.Is(err, ErrNoPendingSetup) || store.saved.onlyPairing() == nil {
+	if err := service.StopOperation(t.Context(), stale.receipt(), AbandonPairing); !errors.Is(err, ErrNoPendingSetup) || store.saved.onlyPairing() == nil {
 		t.Fatalf("stale cancellation touched a new setup at the same URL: %v", err)
 	}
 }
