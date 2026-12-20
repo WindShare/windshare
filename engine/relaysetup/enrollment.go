@@ -41,6 +41,9 @@ func (run *workflow) resumeEnrollment(ctx context.Context, pending *PendingSetup
 			return err
 		}
 		next := *current.pairings[pending.OperationID]
+		if next.validity(*current) == invalidatedByImport {
+			return errSettingsChangedWhilePending
+		}
 		next.ResumeCount++
 		if next.ResumeCount == 0 {
 			return ErrDamagedSetup

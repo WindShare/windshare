@@ -41,6 +41,7 @@ func (run *workflow) emit(progress func(Progress), event Progress) {
 }
 
 var (
+	errKeyAwaitingRevocation   = errors.New("this access key is pending revocation, choose a different key")
 	errReplacingWithClaimedKey = errors.New("choose a different access key or finish pairing this device")
 	errMissingReplacementKey   = errors.New("replacing a relay pairing requires an access key")
 	errUnknownOperation        = errors.New("unknown relay setup operation")
@@ -55,6 +56,7 @@ func IsUsageError(err error) bool {
 		errors.Is(err, errUnknownOperation) ||
 		errors.Is(err, errMissingReplacementKey) ||
 		errors.Is(err, errReplacingWithClaimedKey) ||
+		errors.Is(err, errKeyAwaitingRevocation) ||
 		errors.Is(err, errInvalidConsoleGrant) ||
 		errors.Is(err, errGuestRequiresKeylessAdd) ||
 		relayconfig.IsUsageError(err)
@@ -92,23 +94,31 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 		return run.replacePairing(ctx, saved, request)
 	}
 	if pending := saved.PendingFor(request.URL); pending != nil {
-		if !request.Anonymous && pending.matches(request) {
+		switch {
+		case pending.validity(saved) == invalidatedByImport:
+			// Only a new key can replace a retired pairing in the same commit.
+			// Replaying a browser request must not silently start a new approval.
+			if request.AccessKey == "" {
+				return Result{}, run.retireInvalidated(ctx, pending, request)
+			}
+		case !request.Anonymous && pending.matches(request):
 			return run.resumeEnrollment(ctx, pending, request, progress)
-		}
-		saved, err = run.releaseForReplacement(ctx, saved, pending, request)
-		if err != nil {
-			return Result{}, err
+		default:
+			saved, err = run.releaseForReplacement(ctx, saved, pending, request)
+			if err != nil {
+				return Result{}, err
+			}
 		}
 	}
 	if request.AccessKey != "" {
 		profile := run.manualProfile(ctx, saved, request)
-		return run.install(ctx, saved.SettingsRevision(), profile, relayconfig.Config.ReplaceIdentity)
+		return run.install(ctx, saved, profile, relayconfig.Config.ReplaceIdentity)
 	}
 	if work, ok := saved.revocationFor(request.URL); ok {
 		if err := request.checkSavedConsole(work.claimAuthority); err != nil {
 			return Result{}, err
 		}
-		if err := run.revoke(ctx, work); err != nil {
+		if err := run.revoke(ctx, saved, work); err != nil {
 			return Result{}, err
 		}
 		// A replay after cancellation must never launch a replacement approval.
@@ -129,7 +139,7 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	if request.Anonymous {
 		update = relayconfig.Config.ReplaceIdentity
 	}
-	return run.install(ctx, saved.SettingsRevision(), candidate, update)
+	return run.install(ctx, saved, candidate, update)
 }
 
 // A native owner's address-only setup must not silently become a guest
@@ -165,7 +175,7 @@ func (run *workflow) releaseForReplacement(ctx context.Context, saved Snapshot, 
 		}
 		return saved, err
 	}
-	if request.AccessKey != "" && pending.RelayRevision == saved.relayRevision(pending.RelayURL) {
+	if request.AccessKey != "" && pending.validity(saved) == pairingCurrent {
 		return Snapshot{}, &SetupError{Recovery: Recovery{Action: RecoveryReplace, RelayURL: request.URL, OperationID: pending.OperationID}, cause: ErrPendingSetup}
 	}
 	if !request.Anonymous || !pending.matches(request) || !pending.GuestAvailable {

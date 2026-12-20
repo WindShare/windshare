@@ -1,6 +1,48 @@
 package relaysetup
 
-import "context"
+import (
+	"context"
+	"errors"
+	"strings"
+)
+
+// Imports replace the allowed set even when the target profile is identical.
+// A profile edit alone can be reversed without invalidating the grant.
+type pairingRevision struct {
+	importID string
+	profile  string
+}
+
+func (revision pairingRevision) MarshalText() ([]byte, error) {
+	return []byte(revision.importID + "." + revision.profile), nil
+}
+
+func (revision *pairingRevision) UnmarshalText(data []byte) error {
+	id, profile, ok := strings.Cut(string(data), ".")
+	if !ok || profile == "" || strings.Contains(profile, ".") {
+		return errors.New("invalid relay pairing revision")
+	}
+	*revision = pairingRevision{importID: id, profile: profile}
+	return nil
+}
+
+type pairingValidity uint8
+
+const (
+	pairingCurrent pairingValidity = iota
+	profileConflict
+	invalidatedByImport
+)
+
+func (pending *PendingSetup) validity(saved Snapshot) pairingValidity {
+	if pending.RelayRevision.importID != saved.importID {
+		return invalidatedByImport
+	}
+	if pending.RelayRevision.profile != saved.RelayRevision(pending.RelayURL) {
+		return profileConflict
+	}
+	return pairingCurrent
+}
 
 func ownsPending(current Snapshot, pending *PendingSetup) error {
 	if active := current.pairings[pending.OperationID]; active != nil && sameRelay(active.RelayURL, pending.RelayURL) {

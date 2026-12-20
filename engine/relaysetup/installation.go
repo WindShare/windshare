@@ -18,13 +18,21 @@ func installationResult(saved relayconfig.Config, address, credentialID string) 
 	return result
 }
 
-func (run *workflow) install(ctx context.Context, revision string, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
+func (run *workflow) install(ctx context.Context, observed Snapshot, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
+	pending := observed.PendingFor(candidate.PublicURL)
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if current.PendingFor(candidate.PublicURL) != nil {
+		if current.SettingsRevision() != observed.SettingsRevision() || current.importID != observed.importID {
+			return errSettingsChangedBeforePending
+		}
+		if pending != nil {
+			if err := current.retireInvalidated(pending); err != nil {
+				return err
+			}
+		} else if current.PendingFor(candidate.PublicURL) != nil {
 			return ErrPendingSetup
 		}
-		if current.SettingsRevision() != revision {
-			return errSettingsChangedBeforePending
+		if work, ok := current.revocationFor(candidate.PublicURL); ok && work.matchesKey(candidate.AccessKey) {
+			return errKeyAwaitingRevocation
 		}
 		next, err := apply(current.Config, candidate)
 		if err == nil {
@@ -36,7 +44,12 @@ func (run *workflow) install(ctx context.Context, revision string, candidate rel
 	if err != nil {
 		return Result{}, err
 	}
-	return installationResult(saved.Config, candidate.PublicURL, ""), nil
+	if pending != nil {
+		run.logInvalidation(saved, pending)
+	}
+	result := installationResult(saved.Config, candidate.PublicURL, "")
+	_, result.RevocationPending = saved.revocationFor(candidate.PublicURL)
+	return result, nil
 }
 
 // Discovery can run concurrently with a second client finishing the pairing.
@@ -46,7 +59,10 @@ func (run *workflow) replacePairing(ctx context.Context, saved Snapshot, request
 	if !pending.matches(request) {
 		return Result{}, ErrSetupSuperseded
 	}
-	if pending.RelayRevision != saved.relayRevision(pending.RelayURL) {
+	switch pending.validity(saved) {
+	case invalidatedByImport:
+		return Result{}, run.retireInvalidated(ctx, pending, request)
+	case profileConflict:
 		return Result{}, errSettingsChangedWhilePending
 	}
 	profile := run.manualProfile(ctx, saved, request)
@@ -56,7 +72,7 @@ func (run *workflow) replacePairing(ctx context.Context, saved Snapshot, request
 		if !active.matches(request) {
 			return ErrSetupSuperseded
 		}
-		if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
+		if active.RelayRevision != pending.RelayRevision || pending.validity(*current) != pairingCurrent {
 			return errSettingsChangedWhilePending
 		}
 		if active.credential().AccessKey == request.AccessKey {
@@ -81,7 +97,7 @@ func (run *workflow) replacePairing(ctx context.Context, saved Snapshot, request
 	result := installationResult(committed.Config, profile.PublicURL, "")
 	cleanup, cancel := context.WithTimeout(ctx, approvalDismissalTimeout)
 	defer cancel()
-	result.RevocationPending = run.finishCancellation(cleanup, abandoned) != nil
+	result.RevocationPending = run.finishCancellation(cleanup, committed, abandoned) != nil
 	run.dependencies.Log.Info("relay_pairing_replaced", "operation_id", abandoned.OperationID,
 		"phase", abandoned.phase.stage(), "revocation_pending", result.RevocationPending)
 	return result, nil
@@ -94,7 +110,7 @@ func pendingInstallation(current Snapshot, pending *PendingSetup) (relayconfig.C
 	if current.pairings[pending.OperationID].phase.stage() != (installing{}).stage() {
 		return relayconfig.Config{}, ErrSetupSuperseded
 	}
-	if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
+	if pending.validity(current) != pairingCurrent {
 		return relayconfig.Config{}, errSettingsChangedWhilePending
 	}
 	return current.ReplaceIdentity(pending.profile(pending.credential().AccessKey))

@@ -37,8 +37,8 @@ func (snapshot Snapshot) PendingFor(address string) *PendingSetup {
 	return nil
 }
 
-func (snapshot Snapshot) relayRevision(address string) string {
-	return snapshot.importID + "." + snapshot.RelayRevision(address)
+func (snapshot Snapshot) relayRevision(address string) pairingRevision {
+	return pairingRevision{importID: snapshot.importID, profile: snapshot.RelayRevision(address)}
 }
 
 func (snapshot *Snapshot) trackPairing(pending *PendingSetup) {

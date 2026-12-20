@@ -260,6 +260,10 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		mode = relayconfig.Selected
 	}
 	app.writeCompleteLine("Relay saved: %s (%s)", receipt.RelayURL, relayEnabledLabel(receipt.Enabled))
+	if receipt.RevocationPending {
+		app.writeCompleteLine("Retry revoking the previous device credential with %s",
+			relayActionCommand("cancel", relayURLCommandArg(receipt.RelayURL, hostShellIsWindows())))
+	}
 	front := receipt.FrontURL
 	if front == "" {
 		var err error

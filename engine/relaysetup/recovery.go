@@ -124,7 +124,7 @@ func (store *recoveryStore) observe(saved Snapshot) {
 	switch {
 	case pending.OperationID != store.ownedID:
 		store.recovery.Action = RecoveryBlocked
-	case pending.RelayRevision != saved.relayRevision(pending.RelayURL):
+	case pending.validity(saved) != pairingCurrent:
 		store.recovery.Action = RecoveryCancel
 	default:
 		store.recovery.Action = RecoveryContinue

@@ -2,6 +2,7 @@ package relaysetup
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,30 @@ const revocationStage = "revoking"
 type revocation struct {
 	claimAuthority
 	EnrollmentID string `json:"enrollment_id"`
+	KeyDigest    string `json:"key_digest,omitempty"`
+}
+
+// The claimant can outlive the configuration that retired it. A later import
+// may adopt the same key, but a receipt must never contain an installable key.
+func credentialDigest(key string) string {
+	if key == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(key))
+	return encode(digest[:])
+}
+
+func (work revocation) matchesKey(key string) bool {
+	return key != "" && work.KeyDigest == credentialDigest(key)
+}
+
+func (work revocation) inUse(saved Snapshot) bool {
+	for _, profile := range saved.Profiles {
+		if sameRelay(profile.PublicURL, work.RelayURL) && work.matchesKey(profile.AccessKey) {
+			return true
+		}
+	}
+	return false
 }
 
 func (work revocation) valid() bool {
@@ -101,8 +126,10 @@ func (work revocation) failure(err error) *SetupError {
 	}
 }
 
-func (run *workflow) revoke(ctx context.Context, work revocation) error {
-	if err := run.notifyCancellation(ctx, work); err != nil {
+func (run *workflow) revoke(ctx context.Context, saved Snapshot, work revocation) error {
+	if work.inUse(saved) {
+		run.dependencies.Log.Info("relay_revocation_skipped", "operation_id", work.OperationID, "reason", "credential_in_use")
+	} else if err := run.notifyCancellation(ctx, work); err != nil {
 		return work.failure(err)
 	}
 	_, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {

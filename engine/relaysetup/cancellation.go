@@ -27,7 +27,7 @@ func (service *Service) Cancel(ctx context.Context, address string) error {
 	}
 	service.logIsolated(saved.isolated, "")
 	if work, ok := saved.revocationFor(address); ok {
-		return service.revoke(ctx, work)
+		return service.revoke(ctx, saved, work)
 	}
 	if pending := saved.PendingFor(address); pending != nil {
 		return service.cancelPending(ctx, pending)
@@ -84,9 +84,9 @@ func (service *Service) StopOperation(ctx context.Context, receipt PairingReceip
 				"expected_resume_count", receipt.ResumeCount, "current_resume_count", pending.ResumeCount)
 			return ErrNoPendingSetup
 		}
-		if _, installingKey := pending.phase.(installing); reason == ApplicationShutdown && installingKey {
-			// The server may already have activated the key, even after the
-			// browser deadline. Only an explicit abandonment may revoke it.
+		// A temporary profile conflict or expired browser code doesn't
+		// tell us whether the server already activated the claimed key.
+		if _, claimed := pending.phase.(installing); claimed && reason == ApplicationShutdown && pending.validity(*current) != invalidatedByImport {
 			return nil
 		}
 		var err error
@@ -98,13 +98,18 @@ func (service *Service) StopOperation(ctx context.Context, receipt PairingReceip
 	}
 	service.logIsolated(saved.isolated, operationID)
 	if abandoned != nil {
-		return service.finishCancellation(ctx, abandoned)
+		if reason == ApplicationShutdown && abandoned.validity(saved) == invalidatedByImport {
+			// Leave the receipt for an explicit retry. Shutdown must not wait for the console.
+			service.logInvalidation(saved, abandoned)
+			return nil
+		}
+		return service.finishCancellation(ctx, saved, abandoned)
 	}
 	if work, ok := saved.revocations[operationID]; ok {
 		if reason == ApplicationShutdown {
 			return nil
 		}
-		return service.revoke(ctx, work)
+		return service.revoke(ctx, saved, work)
 	}
 	service.dependencies.Log.Info("relay_installation_paused", "operation_id", operationID, "reason", reason)
 	return nil
@@ -115,7 +120,8 @@ func (service *Service) StopOperation(ctx context.Context, receipt PairingReceip
 const approvalDismissalTimeout = 3 * time.Second
 
 func (pending *PendingSetup) revocation() revocation {
-	return revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.enrollment().ID}
+	return revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.enrollment().ID,
+		KeyDigest: credentialDigest(pending.credential().AccessKey)}
 }
 
 // A claim can complete in another process after Load. Only the locked phase
@@ -126,15 +132,52 @@ func (current *Snapshot) abandonPairing(pending *PendingSetup) (*PendingSetup, e
 	}
 	active := current.pairings[pending.OperationID]
 	if _, ok := active.phase.(installing); ok {
-		current.trackRevocation(active.revocation())
+		if work := active.revocation(); !work.inUse(*current) {
+			current.trackRevocation(work)
+		}
 	}
 	delete(current.pairings, pending.OperationID)
 	return active, nil
 }
 
+func (current *Snapshot) retireInvalidated(pending *PendingSetup) error {
+	if err := ownsPending(*current, pending); err != nil {
+		return err
+	}
+	active := current.pairings[pending.OperationID]
+	if active.receipt() != pending.receipt() || active.RelayRevision != pending.RelayRevision || active.validity(*current) != invalidatedByImport {
+		return ErrSetupSuperseded
+	}
+	_, err := current.abandonPairing(active)
+	return err
+}
+
+func (run *workflow) retireInvalidated(ctx context.Context, pending *PendingSetup, request Request) error {
+	if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
+		return err
+	}
+	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+		return current.retireInvalidated(pending)
+	})
+	if err != nil {
+		return err
+	}
+	run.logInvalidation(saved, pending)
+	if request.ReplaceOperationID != "" {
+		// An old switch confirmation cannot authorize writing into a new import.
+		return errSettingsChangedBeforePending
+	}
+	if work, ok := saved.revocations[pending.OperationID]; ok {
+		if err := run.revoke(ctx, saved, work); err != nil {
+			return err
+		}
+	}
+	return ErrSetupSuperseded
+}
+
 func (run *workflow) cancelPending(ctx context.Context, pending *PendingSetup) error {
 	var abandoned *PendingSetup
-	_, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		var err error
 		abandoned, err = current.abandonPairing(pending)
 		return err
@@ -142,23 +185,31 @@ func (run *workflow) cancelPending(ctx context.Context, pending *PendingSetup) e
 	if err != nil {
 		return err
 	}
-	return run.finishCancellation(ctx, abandoned)
+	return run.finishCancellation(ctx, saved, abandoned)
 }
 
-func (run *workflow) finishCancellation(ctx context.Context, abandoned *PendingSetup) error {
-	work, phase := abandoned.revocation(), abandoned.phase
-	run.dependencies.Log.Info("relay_setup_abandoned", "operation_id", work.OperationID,
-		"enrollment_id", work.EnrollmentID, "phase", phase.stage(), "relay_url", work.RelayURL)
+func (run *workflow) logInvalidation(saved Snapshot, pending *PendingSetup) {
+	_, queued := saved.revocations[pending.OperationID]
+	run.dependencies.Log.Info("relay_pairing_invalidated", "operation_id", pending.OperationID,
+		"phase", pending.phase.stage(), "reason", "settings_import", "revocation_pending", queued)
+}
+
+func (run *workflow) finishCancellation(ctx context.Context, saved Snapshot, abandoned *PendingSetup) error {
+	phase := abandoned.phase
+	run.dependencies.Log.Info("relay_setup_abandoned", "operation_id", abandoned.OperationID,
+		"enrollment_id", abandoned.enrollment().ID, "phase", phase.stage(), "relay_url", abandoned.RelayURL)
 	switch value := phase.(type) {
 	case installing:
-		return run.revoke(ctx, work)
+		if receipt, ok := saved.revocations[abandoned.OperationID]; ok {
+			return run.revoke(ctx, saved, receipt)
+		}
 	case awaiting:
 		if run.dependencies.Now().UnixMilli() < value.Enrollment.ExpiresAt {
 			notify, cancel := context.WithTimeout(ctx, approvalDismissalTimeout)
 			defer cancel()
-			_ = run.notifyCancellation(notify, work)
+			_ = run.notifyCancellation(notify, abandoned.revocation())
 		}
 	}
-	run.emit(nil, Progress{Stage: "cancelled", OperationID: work.OperationID, EnrollmentID: work.EnrollmentID})
+	run.emit(nil, Progress{Stage: "cancelled", OperationID: abandoned.OperationID, EnrollmentID: abandoned.enrollment().ID})
 	return nil
 }

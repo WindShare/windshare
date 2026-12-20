@@ -13,6 +13,7 @@ import (
 
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
 
@@ -150,6 +151,38 @@ func TestDesktopShutdownSettlesOnlyUnclaimedApprovals(t *testing.T) {
 				t.Fatal("restart failed to finish the original installation exactly once", err)
 			}
 		})
+	}
+}
+
+func TestDesktopFullImportAllowsExistingKeyAfterShutdown(t *testing.T) {
+	var cancellations atomic.Int32
+	relay := relayWithUnconfirmedInstallation(t, &cancellations)
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	app := pairingApp(t, store, relaysetup.Dependencies{})
+	input := SetupInput{ID: "first", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
+	submitPairing(t, app, input)
+	app.work.Wait()
+	if app.snapshot().Setup.Recovery != relaysetup.RecoveryContinue {
+		t.Fatal("expected a paused installation")
+	}
+	imported := relayconfig.Config{FrontURL: "https://new.example", Profiles: []relayprofile.Candidate{{PublicURL: "https://other.example"}}}
+	if err := store.Save(imported); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.close().Err; err != nil {
+		t.Fatal(err)
+	}
+	restarted := pairingApp(t, store, relaysetup.Dependencies{})
+	input.ID, input.AccessKey = "manual", "manual-key"
+	submitPairing(t, restarted, input)
+	restarted.work.Wait()
+	view := restarted.snapshot().Setup
+	if !view.RelaySaved || !view.RevocationPending || view.Recovery != "" || cancellations.Load() != 0 {
+		t.Fatal("obsolete pairing blocked manual setup or waited for the console", view)
+	}
+	saved, err := store.Load()
+	if err != nil || saved.FrontURL != imported.FrontURL || len(saved.Profiles) != 2 || saved.Profiles[1].AccessKey != input.AccessKey {
+		t.Fatal("manual setup displaced the import", err)
 	}
 }
 

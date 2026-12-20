@@ -14,7 +14,7 @@ func (run *workflow) awaitCredential(ctx context.Context, pending *PendingSetup,
 		if err != nil {
 			return err
 		}
-		if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
+		if pending.validity(current) != pairingCurrent {
 			run.dependencies.Log.Info("relay_setup_settings_changed", "operation_id", pending.OperationID,
 				"enrollment_id", pending.enrollment().ID)
 			return errSettingsChangedWhilePending
