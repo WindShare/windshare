@@ -202,14 +202,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
             burst: 60,
             refill_seconds: 1,
         };
-        let source_limit = (SOURCE, ThrottleTarget::Source(source), DEVICE_CLEANUP);
-        self.check_throttle(SOURCE, source_limit.1, &DEVICE_CLEANUP)?;
+        let now = self.environment.now();
+        let caller = self.checked_source(SOURCE, source, DEVICE_CLEANUP, now)?;
         let mut credential = match self.revocation_target(secret, id) {
             Ok(target) => target,
             Err(error) => {
                 // Failed ownership proofs must never spend another account's budget.
                 if error.is::<Fault>() {
-                    self.throttle_all([source_limit])?;
+                    self.spend_budgets(now, [caller])?;
                 }
                 return Err(error);
             }
@@ -217,15 +217,18 @@ impl<R: Store, E: Environment> Authority<R, E> {
         if credential.revoked {
             return Ok(());
         }
-        self.throttle_all([
-            source_limit,
-            (
-                "revoke-account",
-                ThrottleTarget::Account(&credential.account),
-                DEVICE_CLEANUP,
-            ),
-            ("revoke-global", ThrottleTarget::Global, GLOBAL),
-        ])?;
+        let budgets = self.checked_budgets(
+            now,
+            [
+                (
+                    "revoke-account",
+                    ThrottleTarget::Account(&credential.account),
+                    DEVICE_CLEANUP,
+                ),
+                ("revoke-global", ThrottleTarget::Global, GLOBAL),
+            ],
+        )?;
+        self.spend_budgets(now, budgets.into_iter().chain([caller]))?;
         credential.revoked = true;
         save(
             &mut self.store,

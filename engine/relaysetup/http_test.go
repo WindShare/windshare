@@ -56,6 +56,7 @@ func TestAPIFailureErrorIsPrefixFreeAndSanitized(t *testing.T) {
 		{"credential capacity", codeCredentialCapacity, "relay has reached its device credential limit"},
 		{"already completed", codeAlreadyCompleted, "relay enrollment was already completed"},
 		{"invalid name", codeInvalidName, "relay rejected the device name"},
+		{"invalid proxy source", codeInvalidProxySource, "relay could not verify client address; check its proxy source-IP header configuration"},
 		{"unknown code", "invalid_request", "relay reported invalid_request"},
 		{"empty code", "", "relay rejected the request"},
 		{"control only", "\x1b\n\r\t  ", "relay rejected the request"},
@@ -64,8 +65,12 @@ func TestAPIFailureErrorIsPrefixFreeAndSanitized(t *testing.T) {
 		{"truncates utf8 safely", longUTF8, "relay reported " + strings.Repeat("界", maximumReportedCodeBytes/3) + "..."},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := (&apiFailure{ErrorCode: test.code}).Error(); got != test.expected {
+			failure := &apiFailure{ErrorCode: test.code}
+			if got := failure.Error(); got != test.expected {
 				t.Fatalf("Error() for %q = %q; expected %q", test.code, got, test.expected)
+			}
+			if got := errors.Is(failure, ErrInvalidProxySource); got != (test.code == codeInvalidProxySource) {
+				t.Fatalf("errors.Is(%q, ErrInvalidProxySource) = %v", test.code, got)
 			}
 		})
 	}
@@ -145,6 +150,7 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 		{"api pending", &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, true, codeAuthorizationPending, 3 * time.Second},
 		{"api unavailable", &apiFailure{ErrorCode: codeTemporarilyUnavailable, RetryMS: 2_000}, true, codeTemporarilyUnavailable, 2 * time.Second},
 		{"api terminal refusal", &apiFailure{ErrorCode: "invalid_request"}, false, "", 0},
+		{"api invalid proxy source", &apiFailure{ErrorCode: codeInvalidProxySource}, false, "", 0},
 		{"api credential capacity", &apiFailure{ErrorCode: codeCredentialCapacity}, false, "", 0},
 		{"plain error", errors.New("boom"), false, "", 0},
 	} {
@@ -153,6 +159,31 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 			if ok != test.wantOK || stage != test.wantStage || delay != test.wantDelay {
 				t.Fatalf("transientFailure() = (%q, %s, %t), want (%q, %s, %t)",
 					stage, delay, ok, test.wantStage, test.wantDelay, test.wantOK)
+			}
+		})
+	}
+}
+
+func TestEnrollmentRejectedBeforeCreationClassification(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"invalid_proxy_source", &apiFailure{ErrorCode: codeInvalidProxySource}, true},
+		{"slow_down", &apiFailure{ErrorCode: codeSlowDown, RetryMS: 5_000}, true},
+		{"invalid_name", &apiFailure{ErrorCode: codeInvalidName}, true},
+		{"temporarily_unavailable", &apiFailure{ErrorCode: codeTemporarilyUnavailable}, false},
+		{"uncontracted 4xx code", &apiFailure{ErrorCode: "invalid_request"}, false},
+		{"credential_capacity", &apiFailure{ErrorCode: codeCredentialCapacity}, false},
+		{"already_completed", &apiFailure{ErrorCode: codeAlreadyCompleted}, false},
+		{"server 5xx", &serverStatusError{status: http.StatusServiceUnavailable}, false},
+		{"transport error", &transportError{cause: errors.New("eof"), readingBody: true}, false},
+		{"plain error", errors.New("boom"), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := enrollmentRejectedBeforeCreation(test.err); got != test.want {
+				t.Fatalf("enrollmentRejectedBeforeCreation(%v) = %t, want %t", test.err, got, test.want)
 			}
 		})
 	}

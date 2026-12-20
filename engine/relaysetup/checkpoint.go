@@ -95,13 +95,13 @@ func (run *workflow) checkpoint(ctx context.Context, pending *PendingSetup, chan
 	return saved.pairings[pending.OperationID], nil
 }
 
-func (run *workflow) releaseUnsent(ctx context.Context, pending *PendingSetup) (bool, error) {
+func (run *workflow) releaseUncreated(ctx context.Context, pending *PendingSetup) (bool, error) {
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		if err := ownsPending(*current, pending); err != nil {
 			return err
 		}
-		// The dial only rules out delivery of this attempt. A retry may have
-		// started or even advanced the same operation while it was connecting.
+		// Delivery failure or a pre-creation refusal only rules out this attempt.
+		// A concurrent retry may have started or advanced the same operation.
 		if current.pairings[pending.OperationID].isInitialRequest() {
 			delete(current.pairings, pending.OperationID)
 		}

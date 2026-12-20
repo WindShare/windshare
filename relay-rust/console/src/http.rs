@@ -60,6 +60,10 @@ impl ConsoleError {
         Self::with_retry(STATUS_TOO_MANY_REQUESTS, code, retry_after_ms)
     }
 
+    pub const fn service_unavailable(code: &'static str, retry_after_ms: u64) -> Self {
+        Self::with_retry(STATUS_SERVICE_UNAVAILABLE, code, retry_after_ms)
+    }
+
     pub const fn from_refusal(error: Refusal) -> Self {
         match error {
             Refusal::AccessDenied | Refusal::Cancelled => Self::forbidden("access_denied"),

@@ -1,5 +1,8 @@
 mod issuance;
+mod login;
+mod password_change;
 pub use issuance::WorkIssuance;
+pub use login::LoginTarget;
 
 use crate::{
     Authority, Challenge, Environment, Fault, Mailbox, Rate, Registration, RegistrationMode,
@@ -88,7 +91,11 @@ impl TokenBucket {
     }
 
     const fn spend(&mut self, rate: &Rate) {
-        self.credit -= 1;
+        debug_assert!(
+            self.credit > 0,
+            "CheckedBudget must guarantee available credit"
+        );
+        self.credit = self.credit.saturating_sub(1);
         self.mark_expiry(rate);
     }
 
@@ -107,6 +114,24 @@ impl TokenBucket {
             0
         }
     }
+}
+
+/// Verified rate-limit reservation ready to spend inside the same synchronous transaction.
+/// Private fields guarantee construction only after admission succeeds so empty buckets
+/// cannot be spent.
+#[must_use = "spend the reserved budget via spend_budgets on a charging outcome"]
+pub struct CheckedBudget {
+    key: String,
+    bucket: TokenBucket,
+    rate: Rate,
+}
+
+fn admit(scope: &str, retry_after: u64) -> Result<()> {
+    if retry_after > 0 {
+        tracing::debug!(event = "authority_throttled", scope, retry_after);
+        return Err(Fault::RateLimited { retry_after }.into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -221,75 +246,87 @@ impl<R: Store, E: Environment> Authority<R, E> {
         URL_SAFE_NO_PAD.encode(&digest[..SOURCE_LOG_DIGEST_BYTES])
     }
 
-    pub(crate) fn check_throttle(
+    fn load_bucket(
         &self,
         scope: &str,
         target: ThrottleTarget<'_>,
         rate: &Rate,
+        now: u64,
+    ) -> Result<(String, TokenBucket)> {
+        let key = self.throttle_key(scope, target, now);
+        let bucket = TokenBucket::load(&self.store, &key, rate, now)?;
+        Ok((key, bucket))
+    }
+
+    pub(crate) fn spend_budgets(
+        &mut self,
+        now: u64,
+        budgets: impl IntoIterator<Item = CheckedBudget>,
     ) -> Result<()> {
-        let now = self.environment.now();
-        let bucket_key = self.throttle_key(scope, target, now);
-        let bucket = TokenBucket::load(&self.store, &bucket_key, rate, now)?;
-        let retry_after = bucket.retry_after(rate, now);
-        if retry_after > 0 {
-            tracing::debug!(event = "authority_throttled", scope, retry_after);
-            return Err(Fault::RateLimited { retry_after }.into());
+        self.store.prune_rate_limits(now)?;
+        for mut budget in budgets {
+            budget.bucket.spend(&budget.rate);
+            save(&mut self.store, &budget.key, &budget.bucket)?;
         }
         Ok(())
     }
 
-    pub(crate) fn throttle(
-        &mut self,
-        source: &str,
+    pub(crate) fn checked_source(
+        &self,
         scope: &str,
-        burst: u64,
-        refill_seconds: u64,
-    ) -> Result<()> {
-        self.throttle_all([(
+        source: &str,
+        rate: Rate,
+        now: u64,
+    ) -> Result<CheckedBudget> {
+        let (key, bucket) = self.load_bucket(scope, ThrottleTarget::Source(source), &rate, now)?;
+        let retry_after = bucket.retry_after(&rate, now);
+        tracing::trace!(
+            event = "authority_source_admission",
             scope,
-            ThrottleTarget::Source(source),
-            Rate {
-                burst,
-                refill_seconds,
-            },
-        )])
+            source_bucket = %self.source_log_tag(source, now),
+            retry_after,
+        );
+        admit(scope, retry_after)?;
+        Ok(CheckedBudget { key, bucket, rate })
+    }
+
+    pub(crate) fn checked_budgets<const N: usize>(
+        &self,
+        now: u64,
+        limits: [(&str, ThrottleTarget<'_>, Rate); N],
+    ) -> Result<Vec<CheckedBudget>> {
+        let mut loaded = Vec::with_capacity(N);
+        let mut blocker = ("", 0);
+        for (scope, target, rate) in limits {
+            let (key, bucket) = self.load_bucket(scope, target, &rate, now)?;
+            let retry_after = bucket.retry_after(&rate, now);
+            if retry_after > blocker.1 {
+                blocker = (scope, retry_after);
+            }
+            loaded.push((key, bucket, rate));
+        }
+        admit(blocker.0, blocker.1)?;
+        Ok(loaded
+            .into_iter()
+            .map(|(key, bucket, rate)| CheckedBudget { key, bucket, rate })
+            .collect())
+    }
+
+    fn throttle_all_at<const N: usize>(
+        &mut self,
+        now: u64,
+        limits: [(&str, ThrottleTarget<'_>, Rate); N],
+    ) -> Result<()> {
+        // Global backpressure must leave an innocent caller's local budget intact.
+        let budgets = self.checked_budgets(now, limits)?;
+        self.spend_budgets(now, budgets)
     }
 
     pub(crate) fn throttle_all<const N: usize>(
         &mut self,
         limits: [(&str, ThrottleTarget<'_>, Rate); N],
     ) -> Result<()> {
-        let now = self.environment.now();
-        let mut buckets = Vec::with_capacity(N);
-        let mut retry_after = 0;
-        let mut blocking_scope = "";
-        for (scope, target, rate) in limits {
-            let bucket_key = self.throttle_key(scope, target, now);
-            let bucket = TokenBucket::load(&self.store, &bucket_key, &rate, now)?;
-            let wait = bucket.retry_after(&rate, now);
-            if wait > retry_after {
-                retry_after = wait;
-                blocking_scope = scope;
-            }
-            buckets.push((bucket_key, bucket, rate));
-        }
-        if retry_after > 0 {
-            tracing::debug!(
-                event = "authority_throttled",
-                scope = blocking_scope,
-                retry_after
-            );
-            return Err(Fault::RateLimited { retry_after }.into());
-        }
-        // Source, account and global limits are independent; spend from all only
-        // when every bucket admits the operation so global backpressure never
-        // drains an innocent caller's local budget.
-        self.store.prune_rate_limits(now)?;
-        for (bucket_key, mut bucket, rate) in buckets {
-            bucket.spend(&rate);
-            save(&mut self.store, &bucket_key, &bucket)?;
-        }
-        Ok(())
+        self.throttle_all_at(self.environment.now(), limits)
     }
 
     // A request started before delivery cannot know its revision. Resolve that

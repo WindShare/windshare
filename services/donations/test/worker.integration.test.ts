@@ -659,6 +659,7 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
       body: JSON.stringify({ amountUsd: '10' }),
     })
     expect(pausedIntent.status).toBe(503)
+    expect(await pausedIntent.json()).toEqual({ error: 'crypto_checkout_paused' })
 
     // Logout immediately revokes session in SQLite.
     const logoutRes = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/admin/logout`, {

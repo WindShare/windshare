@@ -389,3 +389,10 @@ func TestSetupInputValidateAnonymousCombinations(t *testing.T) {
 		})
 	}
 }
+
+func TestSetupFailureMapsInvalidProxySource(t *testing.T) {
+	got := setupFailure(relaysetup.ErrInvalidProxySource)
+	if got == nil || got.Code != "setup_proxy_source" {
+		t.Fatalf("setupFailure(ErrInvalidProxySource) = %+v, want setup_proxy_source", got)
+	}
+}

@@ -303,7 +303,15 @@
   line-height: 1.65;
 }
 
-.donate-crypto-form {
+.donate-crypto-fields {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.donate-crypto-form,
+.donate-crypto-fields {
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -360,9 +368,14 @@
   transition: background-color 160ms, border-color 160ms, color 160ms;
 }
 
-.donate-amount-chip:hover {
+.donate-amount-chip:hover:not(:disabled) {
   background: var(--portal-hover);
   border-color: var(--portal-border-strong);
+}
+
+.donate-amount-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .donate-amount-chip[aria-pressed="true"] {
@@ -394,6 +407,12 @@
 .donate-input::placeholder,
 .donate-textarea::placeholder {
   color: var(--portal-dim);
+}
+
+.donate-input:disabled,
+.donate-textarea:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .donate-input:focus,
@@ -443,6 +462,11 @@
   font-weight: 550;
   cursor: pointer;
   transition: color 160ms;
+}
+
+.donate-inline-action:focus-visible {
+  outline: 2px solid var(--portal-accent);
+  outline-offset: 3px;
 }
 
 .donate-inline-action:hover {

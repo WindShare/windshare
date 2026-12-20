@@ -51,3 +51,10 @@ enabled = true
 name = "DONATION_BURSTS"
 namespace_id = "735103"
 simple = { limit = 60, period = 10 }
+
+# Tighter per-source burst guard for unauthenticated hosted crypto checkout before DO admission.
+# Authoritative per-IP (5/min) and shared global (30/min) quotas remain in DonationWall SQLite.
+[[ratelimits]]
+name = "CHECKOUT_BURSTS"
+namespace_id = "735104"
+simple = { limit = 10, period = 10 }

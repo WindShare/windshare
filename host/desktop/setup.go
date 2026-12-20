@@ -392,6 +392,8 @@ func setupFailure(err error) *Failure {
 		return failure("setup_console_address", err)
 	case errors.Is(err, relaysetup.ErrDenied):
 		return failure("setup_access_denied", err)
+	case errors.Is(err, relaysetup.ErrInvalidProxySource):
+		return failure("setup_proxy_source", err)
 	}
 	if problem := relaysetup.ConnectionProblemOf(err); problem != "" {
 		return failure("setup_"+string(problem), err)

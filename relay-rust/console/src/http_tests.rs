@@ -41,6 +41,12 @@ fn refusal_mapping_matches_console_wire_contract() {
         ConsoleError::from_refusal(Refusal::Pending).body(),
         json!({"error": "authorization_pending", "retry_after_ms": POLL_INTERVAL_MS})
     );
+    let busy = ConsoleError::service_unavailable("server_busy", 1_000);
+    assert_eq!(busy, ConsoleError::with_retry(503, "server_busy", 1_000));
+    assert_eq!(
+        busy.body(),
+        json!({"error": "server_busy", "retry_after_ms": 1_000})
+    );
 }
 
 #[test]

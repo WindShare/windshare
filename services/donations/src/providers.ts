@@ -1,3 +1,4 @@
+import type { FetchLike } from './env'
 import {
   buildAfdianSignedBody,
   parseAfdianOrderQueryResponse,
@@ -13,7 +14,7 @@ const NOWPAYMENTS_HOST = 'nowpayments.io'
 // Afdian query-sponsor supports up to 100 entries per page, maximizing single-request cache hits for recent orders.
 const AFDIAN_SPONSOR_PAGE_SIZE = 100
 
-export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+export type { FetchLike }
 
 export type AfdianOrderQueryResult =
   | { readonly ok: true; readonly orders: readonly AfdianOrderRecord[] }

@@ -1,7 +1,7 @@
 use crate::{
     Account, Authority, Environment, Fault, Store,
     accounts::DailyUsageRecord,
-    registration::username,
+    registration::{username, username_key},
     store::{key, load},
 };
 use anyhow::{Context, Result, ensure};
@@ -133,7 +133,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         {
             ("id", Some(account))
         } else if let Ok(name) = username(query)
-            && let Some(id) = load::<AccountId>(&self.store, &format!("username/{name}"))?
+            && let Some(id) = load::<AccountId>(&self.store, &username_key(&name))?
         {
             // A username can encode a different, unused account ID.
             ("username", load(&self.store, &key("account", &id))?)

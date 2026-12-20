@@ -1,16 +1,18 @@
 import { randomInt } from 'node:crypto'
-import type { DonationsEnv } from './env'
 import type { BurstRoute } from './admin/route'
 
 export const BURST_SECONDS = 10
 const SAMPLE_EVERY = 100
 const REJECTION_BATCH = 100
 
+export const CHECKOUT_BURST = { operation: 'create_crypto_intent', bucket: 'crypto_checkout' } as const
+type EdgeRoute = BurstRoute | typeof CHECKOUT_BURST
+
 // Only fixed operation names live in the isolate. Report sparse rejections
 // immediately and carry partial batches to the next window without a timer.
-const rejections = new Map<BurstRoute['operation'], { window: number; pending: number }>()
+const rejections = new Map<EdgeRoute['operation'], { window: number; pending: number }>()
 
-function recordRejection({ operation, bucket }: BurstRoute, nowSec: number): void {
+function recordRejection({ operation, bucket }: EdgeRoute, nowSec: number): void {
   const window = Math.floor(nowSec / BURST_SECONDS)
   const previous = rejections.get(operation)
   const rejected = (previous?.pending ?? 0) + 1
@@ -37,19 +39,17 @@ export function sampleEdge(
 }
 
 export async function withinBurst(
-  env: DonationsEnv,
+  limiter: RateLimit | undefined,
   source: string,
-  route: BurstRoute,
+  route: EdgeRoute,
   nowSec: number,
 ): Promise<boolean> {
-  const limiter = env.DONATION_BURSTS
   if (!limiter) return true
   const { operation, bucket } = route
   try {
     if ((await limiter.limit({ key: bucket + '/' + source })).success) return true
   } catch {
-    // A local shedding failure must not disable sign-in. The authoritative
-    // session checks and durable login attempt limits still run downstream.
+    // This local guard only sheds bursts. Authoritative checks still run downstream.
     console.warn(JSON.stringify({ event: 'donation_limit_unavailable', operation, bucket }))
     return true
   }

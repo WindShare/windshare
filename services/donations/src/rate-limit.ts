@@ -63,8 +63,15 @@ export interface RateLimitDecision {
   readonly retryAfterSeconds: number
 }
 
-export interface ConsumedRateLimit extends RateLimitDecision {
-  readonly sourceBucket: string | null
+export type LimitedBy = 'source' | 'global' | 'both'
+
+export type ConsumedRateLimit =
+  | { allowed: true; retryAfterSeconds: 0; sourceBucket: string }
+  | { allowed: false; retryAfterSeconds: number; sourceBucket: string | null; limitedBy: LimitedBy }
+
+function limitedBy(sourceWait: number, globalWait: number): LimitedBy {
+  if (sourceWait === 0) return 'global'
+  return globalWait === 0 ? 'source' : 'both'
 }
 
 function hmacSource(secretHex: string, domain: string, source: string): string {
@@ -153,13 +160,12 @@ export function consumeRateLimitInTx(
     )
     : null
 
-  const retryAfterSeconds = Math.max(
-    ipEval.retryAfterSeconds,
-    globalEval?.retryAfterSeconds ?? 0,
-  )
+  const globalWait = globalEval?.retryAfterSeconds ?? 0
+  const retryAfterSeconds = Math.max(ipEval.retryAfterSeconds, globalWait)
   if (retryAfterSeconds > 0) {
     return {
       allowed: false,
+      limitedBy: limitedBy(ipEval.retryAfterSeconds, globalWait),
       retryAfterSeconds,
       sourceBucket: existingKey === null ? null : sourceLogTag(existingKey, source),
     }

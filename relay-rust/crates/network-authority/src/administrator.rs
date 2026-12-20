@@ -1,7 +1,7 @@
 use crate::{
     Authority, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier, Rate, Store,
     StoredPassword,
-    admission::ThrottleTarget,
+    admission::{LoginTarget, ThrottleTarget},
     password::invalid_credentials,
     registration::{digest, username},
     store::{key, load, save},
@@ -12,14 +12,6 @@ use serde::{Deserialize, Serialize};
 
 const ADMINISTRATOR_KEY: &str = "administrator";
 const ADMIN_SESSION_SECONDS: u64 = 12 * 60 * 60;
-const ADMIN_LOGIN_SOURCE_RATE: Rate = Rate {
-    burst: 10,
-    refill_seconds: 60,
-};
-const ADMIN_LOGIN_GLOBAL_RATE: Rate = Rate {
-    burst: 30,
-    refill_seconds: 2,
-};
 const ADMIN_PASSWORD_CHANGE_SOURCE_RATE: Rate = Rate {
     burst: 5,
     refill_seconds: 60,
@@ -90,43 +82,19 @@ impl<R: Store, E: Environment> Authority<R, E> {
         name: &str,
         verifier: &PasswordVerifier,
     ) -> Result<String> {
-        self.check_throttle(
-            "admin-login",
-            ThrottleTarget::Source(source),
-            &ADMIN_LOGIN_SOURCE_RATE,
+        let name = username(name)?;
+        self.admit_admin_login(
+            source,
+            |authority| {
+                let administrator = load::<Administrator>(&authority.store, ADMINISTRATOR_KEY)?
+                    .ok_or(Fault::Invalid)?;
+                if name != administrator.username {
+                    return Ok(LoginTarget::Unknown);
+                }
+                Ok(LoginTarget::Found(administrator.password))
+            },
+            verifier,
         )?;
-        let administrator =
-            load::<Administrator>(&self.store, ADMINISTRATOR_KEY)?.ok_or(Fault::Invalid)?;
-        if username(name)? != administrator.username {
-            // Wrong admin usernames spend only the caller's source bucket so
-            // blind probing cannot drain the global admin login budget.
-            self.throttle(
-                source,
-                "admin-login",
-                ADMIN_LOGIN_SOURCE_RATE.burst,
-                ADMIN_LOGIN_SOURCE_RATE.refill_seconds,
-            )?;
-            return Err(invalid_credentials().into());
-        }
-        self.throttle_all([
-            (
-                "admin-login",
-                ThrottleTarget::Source(source),
-                ADMIN_LOGIN_SOURCE_RATE,
-            ),
-            (
-                "admin-login-global",
-                ThrottleTarget::Global,
-                ADMIN_LOGIN_GLOBAL_RATE,
-            ),
-        ])?;
-        if !administrator
-            .password
-            .verify(verifier, self.environment.password_peppers())
-        {
-            tracing::debug!(event = "admin_login_denied");
-            return Err(invalid_credentials().into());
-        }
         self.admin_session()
     }
 

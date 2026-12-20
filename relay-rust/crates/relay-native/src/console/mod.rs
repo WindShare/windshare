@@ -6,6 +6,8 @@ mod device_login;
 mod device_login_tests;
 mod devices;
 mod http;
+mod limits;
+mod passwords;
 mod sessions;
 #[cfg(test)]
 #[path = "console_tests.rs"]
@@ -16,10 +18,12 @@ use crate::{
     node::{Identity, access::Service},
 };
 use anyhow::{Result, anyhow};
-use hyper::{Method, StatusCode};
+use hyper::{Method, StatusCode, Uri};
+pub use limits::ClientSource;
+use passwords::PasswordAction;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use windshare_relay_access::Digest;
 use windshare_relay_console::http::{ConsoleError, is_claimant_endpoint};
 
@@ -34,6 +38,32 @@ struct Inner {
     node_key: ed25519_dalek::SigningKey,
     account_service: Option<crate::node::usage::Authority>,
     bootstrap: Digest,
+    source_key: [u8; 32],
+    password_budget: limits::PasswordBudget,
+}
+
+#[derive(Clone, Copy)]
+struct Client<'a> {
+    session: &'a str,
+    source: &'a ClientSource,
+}
+
+enum Route {
+    /// Two-phase password endpoints that compute Argon2 asynchronously outside SQLite.
+    Password(PasswordAction),
+    /// Single-transaction console endpoints that do not touch Argon2.
+    Direct(Method, Uri),
+}
+
+impl Route {
+    fn new(method: Method, uri: Uri) -> Self {
+        match (&method, uri.path()) {
+            (&Method::POST, "/api/initialize") => Self::Password(PasswordAction::Initialize),
+            (&Method::POST, "/api/login") => Self::Password(PasswordAction::Login),
+            (&Method::POST, "/api/password") => Self::Password(PasswordAction::Change),
+            _ => Self::Direct(method, uri),
+        }
+    }
 }
 
 enum Outcome<'a> {
@@ -81,6 +111,14 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
+fn now_ms() -> Result<u64> {
+    Ok(u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?)
+}
+
 impl Console {
     pub(crate) fn open(
         endpoint: &Endpoint,
@@ -119,6 +157,8 @@ impl Console {
             node_key: identity.key(),
             account_service: authority,
             bootstrap: Digest::of(token.as_bytes()),
+            source_key: identity.console_source_key(),
+            password_budget: limits::PasswordBudget::new(),
         }))))
     }
 
@@ -126,51 +166,46 @@ impl Console {
         &self.0.origin
     }
 
-    fn dispatch(
+    fn lock_db(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.0
+            .db
+            .lock()
+            .map_err(|_| anyhow!("console store poisoned"))
+    }
+
+    fn direct(
         &self,
         method: &Method,
-        path_and_query: &str,
+        uri: &Uri,
         body: &Value,
-        session: &str,
+        client: Client<'_>,
         now: u64,
         node: Option<&crate::node::Runtime>,
     ) -> Result<Reply> {
-        let (path, query) = path_and_query
-            .split_once('?')
-            .unwrap_or((path_and_query, ""));
-        let mut db = self
-            .0
-            .db
-            .lock()
-            .map_err(|_| anyhow!("console store poisoned"))?;
-        let mut tx = database::Management::begin(&mut db)?;
-        database::cleanup(&tx.db, now)?;
+        let path = uri.path();
+        let query = uri.query().unwrap_or_default();
+        let mut db = self.lock_db()?;
+        let limiter = limits::Limiter {
+            source: client.source,
+            key: &self.0.source_key,
+        };
+        let mut tx = database::Management::begin(&mut db, now)?;
         let contribution = node.filter(|runtime| runtime.has_local_contribution());
         let result = match (method, path) {
-            (&Method::POST, "/api/initialize") => {
-                self.initialize(&tx.db, body, now).map(Outcome::Reply)
-            }
-            (&Method::GET, "/api/session") | (&Method::POST, "/api/login")
-                if !sessions::initialized(&tx.db)? =>
-            {
-                Ok(Outcome::Reply(Reply::error(
-                    StatusCode::UNAUTHORIZED,
-                    "uninitialized",
-                )))
-            }
-            (&Method::POST, "/api/login") => Self::login(&tx.db, body, now).map(Outcome::Reply),
+            (&Method::GET, "/api/session") if !sessions::initialized(&tx.db)? => Ok(
+                Outcome::Reply(Reply::error(StatusCode::UNAUTHORIZED, "uninitialized")),
+            ),
             (&Method::POST, "/api/enrollments/account") => {
-                self.approve_account(&tx.db, body, now).map(Outcome::Reply)
+                self.approve_account(&tx, body).map(Outcome::Reply)
             }
-            (&Method::POST, path) if is_claimant_endpoint(path) => {
-                self.device(&mut tx, path, body, now).map(Outcome::Reply)
-            }
-            _ if !sessions::authenticated(&tx.db, session, now)? => {
+            (&Method::POST, path) if is_claimant_endpoint(path) => self
+                .device(&mut tx, limiter, path, body)
+                .map(Outcome::Reply),
+            _ if !sessions::authenticated(&tx.db, client.session, tx.now())? => {
                 Err(ConsoleError::unauthorized("login_required").into())
             }
-            (&Method::POST, "/api/logout") => Self::logout(&tx.db, session).map(Outcome::Reply),
-            (&Method::POST, "/api/password") => {
-                Self::change_password(&tx.db, body, now).map(Outcome::Reply)
+            (&Method::POST, "/api/logout") => {
+                Self::logout(&tx.db, client.session).map(Outcome::Reply)
             }
             (&Method::GET, "/api/session") => Ok(Outcome::Reply(Reply::ok(json!({
                 "authenticated": true,
@@ -197,7 +232,7 @@ impl Console {
                 }
             }
             _ => self
-                .manage(&mut tx, method, path, query, body, now)
+                .manage(&mut tx, method, path, query, body)
                 .map(Outcome::Reply),
         };
         let outcome = match result {

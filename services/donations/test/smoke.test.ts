@@ -356,6 +356,7 @@ describe('donations worker scaffold', () => {
         createCryptoIntent: async () => ({
           ok: false as const,
           code: 'rate_limited' as const,
+          limitedBy: 'global',
           retryAfterSeconds: 42,
         }),
         consumeAdminLoginRateLimit: async () => ({

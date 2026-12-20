@@ -111,9 +111,13 @@ export const en = {
   invalidPassword: 'The password was not accepted.',
   setupLinkUsed: 'This setup link is no longer available. Sign in with the owner password.',
   slowDown: 'Please wait before trying again.',
+  slowDownSeconds: (seconds: number) => `Too many attempts. Try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`,
+  slowDownMinutes: (minutes: number) => `Too many attempts. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`,
+  serverBusy: 'This node is busy. Please try again in a moment.',
   accessDenied: 'This request is no longer available. Check progress on the device.',
   alreadyCompleted: 'This request has already been completed. Check progress on the device.',
   credentialLimit: 'This node has reached its credential limit.',
   invalidName: 'Enter a short, descriptive name.',
   invalidValues: 'This node could not accept these values. Check the form and try again.',
+  invalidProxySource: 'This node could not identify your network address. Check its proxy source-IP header configuration.',
 }

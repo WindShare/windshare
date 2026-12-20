@@ -1,4 +1,4 @@
-use super::*;
+use super::{tests::client, *};
 use crate::node::access::{
     AuthorityState, Authorization, Bearer, Policy, Refusal, RefusalReason, TrustedIssuer,
 };
@@ -83,7 +83,7 @@ fn service_approval_installs_an_account_key_and_node_revocation_survives_restart
     let console = setup();
     let post = |path, body: &Value| {
         console
-            .dispatch(&Method::POST, path, body, "", 10000, None)
+            .dispatch(&Method::POST, path, body, client(""), 10000, None)
             .unwrap()
     };
     let secret = [9; 32];
@@ -142,7 +142,7 @@ fn service_approval_installs_an_account_key_and_node_revocation_survives_restart
             &Method::POST,
             "/api/initialize",
             &json!({"token":identity.initialization_token(),"password":"owner-only-password"}),
-            "",
+            client(""),
             11000,
             None,
         )
@@ -154,7 +154,7 @@ fn service_approval_installs_an_account_key_and_node_revocation_survives_restart
             &Method::POST,
             "/api/credentials/revoke",
             &json!({"credential_id":text_id(&invite.enrollment)}),
-            &admin,
+            client(&admin),
             11000,
             None,
         )

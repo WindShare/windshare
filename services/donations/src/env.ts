@@ -52,8 +52,16 @@ export interface DonationWallRpc extends Rpc.DurableObjectBranded {
 
 export interface SuperShareCodesRpc extends Rpc.DurableObjectBranded, SuperShareRpc {}
 
+export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+
+export interface RuntimeDeps {
+  readonly fetchFn: FetchLike
+  readonly nowSec: () => number
+}
+
 export interface DonationsEnv {
   readonly DONATION_BURSTS?: RateLimit
+  readonly CHECKOUT_BURSTS?: RateLimit
   readonly DONATION_WALL: DurableObjectNamespace<DonationWallRpc>
   readonly SUPERSHARE_CODES: DurableObjectNamespace<SuperShareCodesRpc>
   readonly AFDIAN_USER_ID: string

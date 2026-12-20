@@ -27,8 +27,11 @@ describe('ESLint wall policy import boundary', () => {
   it('keeps both root and nested domain modules independent of the worker runtime', async () => {
     const eslint = new ESLint({ cwd: SERVICE_ROOT })
     for (const [file, prefix] of [['src/sanitize.ts', './'], ['src/wall/visibility.ts', '../']] as const) {
-      const blocked = ['cloudflare:workers', ...['worker', 'router', 'wall-do', 'admin/routes', 'supershare/codes-do']
-        .map(name => prefix + name)]
+      const blocked = [
+        'cloudflare:workers',
+        ...['worker', 'router', 'wall-do', 'admin/routes', 'checkout/route', 'webhooks/handlers', 'providers', 'supershare/codes-do']
+          .map(name => prefix + name),
+      ]
       expect(await blockedSpecifiers(eslint, file, [...blocked, prefix + 'model'])).toEqual(blocked)
     }
   })

@@ -1,6 +1,6 @@
-import { message } from '../ui/locale'
+import { message, type Message } from '../ui/locale'
 import { relayCopy } from './locales'
-import { request, RequestError } from '../ui/request'
+import { request, RequestError, type FaultMessage } from '../ui/request'
 
 export interface Capabilities {
   contribution?: boolean
@@ -46,15 +46,33 @@ export interface Credential {
 export interface CredentialPage { credentials: Credential[]; next_cursor: string | null }
 export interface ServiceCredential { url: string; access_key: string }
 
-const messages = {
+const MS_PER_SECOND = 1_000
+const SECONDS_PER_MINUTE = 60
+
+function slowDownMessage(fault: Readonly<Record<string, unknown>>): Message {
+  const retryMs = fault.retry_after_ms
+  if (typeof retryMs !== 'number' || !Number.isFinite(retryMs) || retryMs <= 0) {
+    return message(relayCopy, 'slowDown')
+  }
+  const seconds = Math.ceil(retryMs / MS_PER_SECOND)
+  if (seconds < SECONDS_PER_MINUTE) {
+    return { format: locale => relayCopy[locale].slowDownSeconds(seconds) }
+  }
+  const minutes = Math.ceil(seconds / SECONDS_PER_MINUTE)
+  return { format: locale => relayCopy[locale].slowDownMinutes(minutes) }
+}
+
+const messages: Readonly<Record<string, FaultMessage>> = {
   invalid_password: message(relayCopy, 'invalidPassword'),
   initialization_consumed: message(relayCopy, 'setupLinkUsed'),
-  slow_down: message(relayCopy, 'slowDown'),
+  slow_down: slowDownMessage,
+  server_busy: message(relayCopy, 'serverBusy'),
   access_denied: message(relayCopy, 'accessDenied'),
   already_completed: message(relayCopy, 'alreadyCompleted'),
   credential_capacity: message(relayCopy, 'credentialLimit'),
   invalid_name: message(relayCopy, 'invalidName'),
   invalid_request: message(relayCopy, 'invalidValues'),
+  invalid_proxy_source: message(relayCopy, 'invalidProxySource'),
 }
 
 export class RelayClient {

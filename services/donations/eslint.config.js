@@ -72,7 +72,17 @@ export default defineConfig([
     rules: {
       'no-restricted-imports': ['error', {
         patterns: [{
-          group: ['cloudflare:*', '**/wall-do*', '**/supershare/codes-do*', '**/worker*', '**/router*', '**/admin/**'],
+          group: [
+            'cloudflare:*',
+            '**/wall-do*',
+            '**/supershare/codes-do*',
+            '**/worker*',
+            '**/router*',
+            '**/admin/**',
+            '**/checkout/**',
+            '**/webhooks/**',
+            '**/providers*',
+          ],
           message: 'Pure domain modules must not depend on Cloudflare Workers runtime, Durable Objects, or HTTP routes.',
         }],
       }],
@@ -85,7 +95,7 @@ export default defineConfig([
     rules: {
       'no-restricted-imports': ['error', {
         patterns: [{
-          group: ['./worker*', './router*', './admin/**', './supershare/**'],
+          group: ['./worker*', './router*', './admin/**', './checkout/**', './webhooks/**', './supershare/**'],
           message: 'DonationWall Durable Object must stay decoupled from HTTP routing, admin asset serving, and SuperShare storage.',
         }],
       }],
@@ -96,7 +106,7 @@ export default defineConfig([
     rules: {
       'no-restricted-imports': ['error', {
         patterns: [{
-          group: ['../worker*', '../router*', '../admin/**', '../wall-*', '../wall/**', './redeem*', './admin-routes*'],
+          group: ['../worker*', '../router*', '../admin/**', '../checkout/**', '../webhooks/**', '../wall-*', '../wall/**', './redeem*', './admin-routes*'],
           message: 'SuperShareCodes Durable Object must stay decoupled from HTTP routing and DonationWall storage.',
         }],
       }],

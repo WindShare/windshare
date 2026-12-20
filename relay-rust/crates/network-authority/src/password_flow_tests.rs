@@ -1,4 +1,6 @@
 use super::*;
+#[path = "admission/login_tests.rs"]
+mod login;
 use sha2::{Digest, Sha256};
 use windshare_relay_access::{AccountId, device_login::Invitation};
 
@@ -214,18 +216,20 @@ fn password_change_limits_atomically_without_burning_global_on_invalid_input() {
     authority.environment.now += 60;
     let writes_before_invalid = authority.store.put_count;
 
-    // Invalid usernames and taken usernames do not spend account or global quotas.
+    assert!(matches!(
+        fault_of(authority.set_password("typo-ip", &secret_a, "bad user", &verifier)),
+        Fault::Invalid
+    ));
+    assert_eq!(authority.store.put_count, writes_before_invalid);
+
+    // Name conflicts may write their own state but must leave all five
+    // password changes available, even from the same source.
     for _ in 0..10 {
-        assert!(matches!(
-            fault_of(authority.set_password("typo-ip", &secret_a, "bad user", &verifier)),
-            Fault::Invalid
-        ));
         assert!(matches!(
             fault_of(authority.set_password("typo-ip", &secret_a, "bob", &verifier)),
             Fault::Denied { reason } if reason == "username_taken"
         ));
     }
-    assert_eq!(authority.store.put_count, writes_before_invalid);
 
     // Invalid credentials count against only the caller's source bucket.
     for _ in 0..5 {
@@ -239,10 +243,11 @@ fn password_change_limits_atomically_without_burning_global_on_invalid_input() {
         Fault::RateLimited { retry_after: 60 }
     ));
 
-    // Rotating source IPs hits the per-account bucket after 5 attempts.
-    for i in 0..5 {
+    // All 5 password changes remain available from the same source after conflicts,
+    // and switching networks afterwards cannot reset the account's change budget.
+    for _ in 0..5 {
         authority
-            .set_password(&format!("ip-a-{i}"), &secret_a, "alice", &verifier)
+            .set_password("typo-ip", &secret_a, "alice", &verifier)
             .unwrap();
     }
     assert!(matches!(
@@ -310,7 +315,7 @@ fn account_login_isolates_unknown_usernames_and_hides_block_status_until_verifie
     assert_eq!(
         authority
             .store
-            .scan("throttle/account-login-account/", None)
+            .scan("throttle/account-failure-account/", None)
             .unwrap()
             .len(),
         0
@@ -318,7 +323,7 @@ fn account_login_isolates_unknown_usernames_and_hides_block_status_until_verifie
     assert_eq!(
         authority
             .store
-            .scan("throttle/account-login-global/", None)
+            .scan("throttle/account-failure-global/", None)
             .unwrap()
             .len(),
         0
@@ -342,20 +347,22 @@ fn account_login_isolates_unknown_usernames_and_hides_block_status_until_verifie
         fault_of(authority.login("blocked-probe-1", "alice", &wrong)),
         Fault::Denied { reason } if reason == "credentials"
     ));
+    let before_blocked = authority.store.put_count;
     assert!(matches!(
         fault_of(authority.login("blocked-probe-2", "alice", &verifier)),
         Fault::Denied { reason } if reason == "account_blocked"
     ));
+    assert_eq!(authority.store.put_count, before_blocked);
 }
 
 #[test]
-fn account_login_enforces_account_and_global_buckets_atomically() {
+fn account_session_issuance_enforces_account_and_global_buckets_atomically() {
     let mut authority = fixture();
     let verifier = test_verifier("correct horse battery");
     seed_password_account(&mut authority, 1, "alice", &verifier);
     seed_password_account(&mut authority, 2, "bob", &verifier);
 
-    // Distributed IPs targeting alice hit the per-account limit after 10 attempts.
+    // Bound device credential creation even when the password is always correct.
     for i in 0..10 {
         authority
             .login(&format!("dist-a-{i}"), "alice", &verifier)
@@ -399,7 +406,7 @@ fn account_login_enforces_account_and_global_buckets_atomically() {
 }
 
 #[test]
-fn admin_login_isolates_unknown_usernames_and_enforces_limits() {
+fn admin_session_issuance_is_independent_of_failed_logins() {
     let mut authority = fixture();
     let verifier = test_verifier("correct horse battery");
     let wrong = test_verifier("wrong admin password");
@@ -408,7 +415,7 @@ fn admin_login_isolates_unknown_usernames_and_enforces_limits() {
         .unwrap();
     authority.require_admin(&admin_session).unwrap();
 
-    // Wrong admin username spends only source budget, never the global admin bucket.
+    // Wrong admin usernames spend only source capacity, never global failure or session budgets.
     for _ in 0..10 {
         assert!(matches!(
             fault_of(authority.admin_login("wrong-user-ip", "not-admin", &verifier)),
@@ -418,7 +425,15 @@ fn admin_login_isolates_unknown_usernames_and_enforces_limits() {
     assert_eq!(
         authority
             .store
-            .scan("throttle/admin-login-global/", None)
+            .scan("throttle/admin-failure-global/", None)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        authority
+            .store
+            .scan("throttle/admin-session-global/", None)
             .unwrap()
             .len(),
         0
@@ -440,8 +455,8 @@ fn admin_login_isolates_unknown_usernames_and_enforces_limits() {
         .unwrap();
     authority.require_admin(&logged_in).unwrap();
 
-    // Exhaust source bucket (8 remaining after the 2 attempts above).
-    for _ in 0..8 {
+    // Only one session has been issued to this source.
+    for _ in 0..9 {
         authority
             .admin_login("operator-ip", "admin", &verifier)
             .unwrap();
@@ -595,7 +610,7 @@ fn account_and_global_throttle_buckets_survive_day_rollover_and_pepper_rotation(
     assert_eq!(
         authority
             .store
-            .scan("throttle/account-login-account/", None)
+            .scan("throttle/account-session-account/", None)
             .unwrap()
             .len(),
         0
@@ -603,7 +618,7 @@ fn account_and_global_throttle_buckets_survive_day_rollover_and_pepper_rotation(
     assert_eq!(
         authority
             .store
-            .scan("throttle/admin-login-global/", None)
+            .scan("throttle/admin-session-global/", None)
             .unwrap()
             .len(),
         0

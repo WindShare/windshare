@@ -236,6 +236,23 @@ test('the Worker verifies client-derived password verifiers atomically inside th
     secret, source: '198.51.100.40', status: 429,
   });
   assert.equal(limited.value.kind, 'rate_limited');
+
+  // A denied response must still commit the conflict budget in the DO.
+  const setup = randomBytes(32).toString('base64url');
+  const source = '198.51.100.50';
+  await call('/v1/accounts', { intent: 'apply', client_secret: setup }, { source });
+  const chooseName = (username, status) => call('/v1/accounts/password', {
+    username, password_verifier: secondVerifier,
+  }, { source, secret: setup, status });
+  for (let i = 0; i < 10; i++) {
+    const conflict = await chooseName('alice', 403);
+    assert.equal(conflict.value.reason, 'username_taken');
+  }
+  for (const name of ['alice', 'available']) {
+    const refusal = await chooseName(name, 429);
+    assert.equal(refusal.value.kind, 'rate_limited');
+    assert.equal(refusal.response.headers.get('Retry-After'), String(refusal.value.retry_after));
+  }
 });
 
 test('the Worker fails closed when PASSWORD_PEPPER is missing or malformed', async t => {

@@ -912,3 +912,59 @@ test('AccessObject bounds streamed POST bodies without Content-Length and preser
   const enrollment = await ok.json();
   assert.ok(enrollment.enrollment_id);
 });
+
+test('AccessObject login and enrollment rate limits return remaining window time', { timeout: 30_000 }, async t => {
+  const mf = new Miniflare(options(password, origin, 'https://127.0.0.1', true));
+  t.after(() => mf.dispose());
+  const consoleWorker = await mf.getWorker('console');
+  const authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
+  const setNow = async now => {
+    const res = await authority.fetch('https://internal/__test/now', {
+      method: 'POST', body: JSON.stringify({ now }),
+    });
+    assert.equal(res.status, 200);
+  };
+  const windowMs = 15 * 60 * 1_000;
+  const t0 = Date.UTC(2035, 0, 1, 12, 0);
+  await setNow(t0);
+
+  const login = (ip, supplied) => consoleWorker.fetch(origin + '/api/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin, 'CF-Connecting-IP': ip },
+    body: JSON.stringify({ password: supplied }),
+  });
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await login('192.0.2.41', 'wrong')).status, 401);
+  }
+  await setNow(t0 + 60_000);
+  const loginFirst = await login('192.0.2.41', 'wrong');
+  assert.equal(loginFirst.status, 429);
+  assert.deepEqual(await loginFirst.json(), { error: 'slow_down', retry_after_ms: windowMs - 60_000 });
+
+  await setNow(t0 + windowMs - 20_000);
+  const loginSecond = await login('192.0.2.41', 'wrong');
+  assert.equal(loginSecond.status, 429);
+  assert.deepEqual(await loginSecond.json(), { error: 'slow_down', retry_after_ms: 20_000 });
+
+  // Another source remains unaffected while the first source is throttled.
+  assert.equal((await login('192.0.2.42', password)).status, 200);
+  await setNow(t0 + windowMs);
+  assert.equal((await login('192.0.2.41', password)).status, 200);
+
+  const enrollStart = t0 + windowMs;
+  const enroll = ip => consoleWorker.fetch(origin + '/api/enrollments', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+    body: JSON.stringify({ device_name: 'Device', claim_digest: claimant().claim_digest }),
+  });
+  for (let i = 0; i < 30; i++) {
+    assert.equal((await enroll('192.0.2.43')).status, 200);
+  }
+  await setNow(enrollStart + 5 * 60_000);
+  const enrollLimited = await enroll('192.0.2.43');
+  assert.equal(enrollLimited.status, 429);
+  assert.deepEqual(await enrollLimited.json(), { error: 'slow_down', retry_after_ms: windowMs - 5 * 60_000 });
+
+  await setNow(enrollStart + windowMs);
+  assert.equal((await enroll('192.0.2.43')).status, 200);
+});
