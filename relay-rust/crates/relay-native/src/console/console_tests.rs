@@ -8,7 +8,7 @@ use windshare_relay_console::{
 };
 use windshare_relay_core::identifiers::ShareId;
 
-const LOCAL_SOURCE: ClientSource =
+pub(super) const LOCAL_SOURCE: ClientSource =
     ClientSource::Resolved(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
 
 pub(super) fn client(session: &str) -> Client<'_> {
@@ -18,7 +18,34 @@ pub(super) fn client(session: &str) -> Client<'_> {
     }
 }
 
-fn open(path: &Path, identity: &Identity, policy: &Policy) -> Console {
+impl Console {
+    pub(super) fn dispatch(
+        &self,
+        method: &Method,
+        path: &str,
+        body: &Value,
+        client: Client<'_>,
+        now: u64,
+        node: Option<&crate::node::Runtime>,
+    ) -> Result<Reply> {
+        match Route::new(method.clone(), path.parse()?) {
+            Route::Password(action) => {
+                let caller = tokio_util::sync::CancellationToken::new();
+                let request = passwords::PasswordRequest {
+                    action,
+                    body,
+                    session: client.session,
+                    source: client.source,
+                    caller: &caller,
+                };
+                self.password_request(&request, || Ok(now))
+            }
+            Route::Direct(method, uri) => self.direct(&method, &uri, body, client, now, node),
+        }
+    }
+}
+
+pub(super) fn open(path: &Path, identity: &Identity, policy: &Policy) -> Console {
     let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();
     let db = Database::open(path, endpoint.identity).unwrap();
     let access = Service::default();
@@ -681,15 +708,17 @@ fn concurrent_password_rotation_rejects_stale_unlocked_login() {
     let session = post(&console, "/api/initialize", &setup, "")
         .cookie
         .unwrap();
-    let stale_work = console
-        .with_tx(100, |tx| {
-            let limiter = limits::Limiter {
-                source: &LOCAL_SOURCE,
-                key: &console.0.source_key,
-            };
-            Console::prepare_login(tx, limiter, &json!({"password": "initial-owner-password"}))
-        })
-        .unwrap();
+    let login_body = json!({"password": "initial-owner-password"});
+    let caller = tokio_util::sync::CancellationToken::new();
+    let stale_request = passwords::PasswordRequest {
+        action: passwords::PasswordAction::Login,
+        body: &login_body,
+        session: "",
+        source: &LOCAL_SOURCE,
+        caller: &caller,
+    };
+    let passwords::AdmittedPassword { admitted, prepared } =
+        console.begin_password(&stale_request, || Ok(100)).unwrap();
     assert_eq!(
         post(
             &console,
@@ -700,18 +729,14 @@ fn concurrent_password_rotation_rejects_stale_unlocked_login() {
         .status,
         StatusCode::OK
     );
-    let operation = stale_work.operation();
     let stale = console
-        .finish_password_work(
-            stale_work,
-            console
-                .0
-                .password_budget
-                .try_admit(operation)
-                .unwrap()
-                .try_acquire_sync(operation)
-                .unwrap(),
-            200,
+        .complete_password_for_test(
+            passwords::PasswordAction::Login,
+            prepared,
+            admitted.try_acquire_sync("login").unwrap(),
+            "",
+            || Ok(200),
+            &caller,
         )
         .unwrap();
     assert_eq!(stale.status, StatusCode::UNAUTHORIZED);

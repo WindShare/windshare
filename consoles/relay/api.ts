@@ -66,6 +66,7 @@ const messages: Readonly<Record<string, FaultMessage>> = {
   invalid_password: message(relayCopy, 'invalidPassword'),
   initialization_consumed: message(relayCopy, 'setupLinkUsed'),
   slow_down: slowDownMessage,
+  server_busy: message(relayCopy, 'serverBusy'),
   access_denied: message(relayCopy, 'accessDenied'),
   already_completed: message(relayCopy, 'alreadyCompleted'),
   credential_capacity: message(relayCopy, 'credentialLimit'),

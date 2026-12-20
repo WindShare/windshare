@@ -1,4 +1,4 @@
-use super::{ClientSource, Console, Reply};
+use super::{Client, ClientSource, Console, Reply, Result, Route, now_ms};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -10,6 +10,10 @@ use windshare_relay_console::{
     MAX_BODY_BYTES, NO_STORE_CACHE_CONTROL, POLICY, asset, asset_cache_control,
     http::{check_mutation_headers, extract_cookie, format_session_cookie},
 };
+
+#[cfg(test)]
+#[path = "http_tests.rs"]
+mod tests;
 
 const COOKIE: &str = "windshare_node_admin";
 type HttpResponse = Response<Full<Bytes>>;
@@ -28,6 +32,37 @@ fn response(status: StatusCode, kind: &str, cache_control: &str, body: Bytes) ->
 }
 
 impl Console {
+    async fn run(
+        &self,
+        route: Route,
+        body: Value,
+        session: String,
+        source: ClientSource,
+        node: &crate::node::Runtime,
+    ) -> Result<Reply> {
+        match route {
+            Route::Password(action) => self.run_password(action, body, session, source).await,
+            Route::Direct(method, uri) => {
+                let console = self.clone();
+                let node = node.clone();
+                tokio::task::spawn_blocking(move || {
+                    console.direct(
+                        &method,
+                        &uri,
+                        &body,
+                        Client {
+                            session: &session,
+                            source: &source,
+                        },
+                        now_ms()?,
+                        Some(&node),
+                    )
+                })
+                .await?
+            }
+        }
+    }
+
     pub(crate) fn handles(path: &str) -> bool {
         asset(path).is_some() || path.starts_with("/api/")
     }
@@ -104,31 +139,8 @@ impl Console {
             .and_then(|v| extract_cookie(v, COOKIE))
             .unwrap_or("")
             .to_owned();
-        let path_and_query = parts
-            .uri
-            .path_and_query()
-            .map_or(path, |value| value.as_str())
-            .to_owned();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(anyhow::Error::from)
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).map_err(anyhow::Error::from));
-        let result = match now {
-            Ok(now) => {
-                self.execute(
-                    parts.method,
-                    path_and_query,
-                    value,
-                    session,
-                    source,
-                    now,
-                    Some(node.clone()),
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-        match result {
+        let route = Route::new(parts.method, parts.uri);
+        match self.run(route, value, session, source, node).await {
             Ok(reply) => self.render(reply),
             Err(reason) => {
                 tracing::warn!(event = "node_console_failure", %reason);

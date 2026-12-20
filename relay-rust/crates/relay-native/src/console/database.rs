@@ -72,7 +72,7 @@ pub(super) fn active_credentials(db: &Connection) -> Result<usize> {
     Ok(usize::try_from(count)?)
 }
 
-fn cleanup(db: &Connection, now: u64) -> Result<()> {
+pub(super) fn cleanup(db: &Connection, now: u64) -> Result<()> {
     let now = i64::try_from(now)?;
     db.execute("DELETE FROM console_account_bindings WHERE credential IN (SELECT id FROM console_enrollments WHERE expires<=?1) AND credential NOT IN (SELECT id FROM console_credentials)", [now])?;
     db.execute("DELETE FROM console_enrollments WHERE expires <= ?1", [now])?;

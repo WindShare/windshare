@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Database, Endpoint,
-    console::{Console, database},
+    console::{Client, Console, database, passwords::PasswordAction},
     node::{Identity, access::Service},
 };
 use hyper::{Method, StatusCode};
@@ -31,6 +31,39 @@ fn spend_source(
 
 fn spend(db: &mut Connection, ip: IpAddr, operation: Operation, now: u64) -> Option<ConsoleError> {
     spend_source(db, &ClientSource::Resolved(ip), operation, now)
+}
+
+fn open_console() -> (tempfile::TempDir, Identity, Console) {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();
+    let store = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
+    let identity = Identity::generate().unwrap();
+    let console = Console::open(&endpoint, &store, Service::default(), &identity, None)
+        .unwrap()
+        .unwrap();
+    (dir, identity, console)
+}
+
+fn attempt_rows(console: &Console) -> u32 {
+    console
+        .lock_db()
+        .unwrap()
+        .query_row("SELECT count(*) FROM console_attempts", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn attempts_for_scope(console: &Console, scope: &str) -> u32 {
+    console
+        .lock_db()
+        .unwrap()
+        .query_row(
+            "SELECT attempts FROM console_attempts WHERE scope=?1",
+            [scope],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+        .unwrap_or(0)
 }
 
 #[test]
@@ -93,6 +126,25 @@ fn node_and_source_share_a_window_and_only_admitted_requests_consume_both() {
         )
         .unwrap();
     assert_eq!(stale, 0);
+}
+
+#[test]
+fn prepare_without_commit_leaves_attempt_counters_untouched() {
+    let mut db = Connection::open_in_memory().unwrap();
+    database::initialize(&db).unwrap();
+    let source = ClientSource::Resolved(Ipv4Addr::new(192, 0, 2, 42).into());
+    let limiter = Limiter {
+        source: &source,
+        key: &[7; 32],
+    };
+    let tx = database::Management::begin(&mut db, 1_000).unwrap();
+    let charge = limiter.prepare(&tx.db, Operation::Login, tx.now()).unwrap();
+    drop(charge);
+    tx.commit().unwrap();
+    let rows: u32 = db
+        .query_row("SELECT count(*) FROM console_attempts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
 }
 
 #[test]
@@ -186,23 +238,43 @@ fn counter_ignores_expired_rows_and_resets_without_prior_cleanup() {
     clippy::significant_drop_tightening,
     reason = "test deliberately holds permits across assertions to verify saturation and handoff"
 )]
-async fn password_budget_caps_active_and_queued_work_and_releases_on_cancel() {
-    let budget = PasswordBudget::with_limits(2, 4);
-    let a1 = budget.try_admit("login").unwrap();
-    let a2 = budget.try_admit("login").unwrap();
-    let a3 = budget.try_admit("login").unwrap();
-    let a4 = budget.try_admit("login").unwrap();
+async fn password_budget_caps_active_and_queued_work_and_isolates_lanes() {
+    let budget = PasswordBudget::with_lane_limits(2, 4, 1, 2);
+    let a1 = budget.try_admit(PasswordLane::Public, "login").unwrap();
+    let a2 = budget.try_admit(PasswordLane::Public, "login").unwrap();
+    let a3 = budget.try_admit(PasswordLane::Public, "login").unwrap();
+    let a4 = budget.try_admit(PasswordLane::Public, "login").unwrap();
     assert_eq!(
-        budget.try_admit("login").err(),
-        Some(ConsoleError::too_many_requests(
-            "slow_down",
+        budget.try_admit(PasswordLane::Public, "login").err(),
+        Some(ConsoleError::service_unavailable(
+            "server_busy",
             PASSWORD_BUSY_RETRY_MS
         ))
     );
+    // Saturating the public lane must leave the privileged lane completely untouched.
+    assert_eq!(budget.available_permits(PasswordLane::Privileged), (1, 2));
+    let p1 = budget
+        .try_admit(PasswordLane::Privileged, "password_change")
+        .unwrap();
+    let p2 = budget
+        .try_admit(PasswordLane::Privileged, "initialize")
+        .unwrap();
+    assert_eq!(
+        budget
+            .try_admit(PasswordLane::Privileged, "password_change")
+            .err(),
+        Some(ConsoleError::service_unavailable(
+            "server_busy",
+            PASSWORD_BUSY_RETRY_MS
+        ))
+    );
+    drop(p1);
+    drop(p2);
+    assert_eq!(budget.available_permits(PasswordLane::Privileged), (1, 2));
 
     let slot1 = a1.acquire().await;
     let slot2 = a2.acquire().await;
-    assert_eq!(budget.available_permits(), (0, 0));
+    assert_eq!(budget.available_permits(PasswordLane::Public), (0, 0));
 
     let mut waiting3 = Box::pin(a3.acquire());
     let mut waiting4 = Box::pin(a4.acquire());
@@ -214,9 +286,9 @@ async fn password_budget_caps_active_and_queued_work_and_releases_on_cancel() {
 
     // Dropping a cancelled waiter frees its in-flight admission slot immediately.
     drop(waiting4);
-    assert_eq!(budget.available_permits(), (0, 1));
-    let replacement = budget.try_admit("login").unwrap();
-    assert_eq!(budget.available_permits(), (0, 0));
+    assert_eq!(budget.available_permits(PasswordLane::Public), (0, 1));
+    let replacement = budget.try_admit(PasswordLane::Public, "login").unwrap();
+    assert_eq!(budget.available_permits(PasswordLane::Public), (0, 0));
 
     // Finishing Argon2 releases the compute permit while the DB commit still holds in_flight,
     // immediately handing the compute slot to the waiting third request.
@@ -228,125 +300,206 @@ async fn password_budget_caps_active_and_queued_work_and_releases_on_cancel() {
             panic!("releasing compute permit must wake waiting request immediately")
         }
     };
-    assert_eq!(budget.available_permits(), (0, 0));
+    assert_eq!(budget.available_permits(PasswordLane::Public), (0, 0));
 
     drop(in_flight1);
     drop(slot2);
     drop(slot3);
     drop(replacement);
-    assert_eq!(budget.available_permits(), (2, 4));
+    assert_eq!(budget.available_permits(PasswordLane::Public), (2, 4));
 }
 
 #[tokio::test]
-async fn saturated_password_budget_rejects_excess_logins_without_stalling_fast_routes() {
-    let dir = tempfile::tempdir().unwrap();
-    let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();
-    let store = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
-    let identity = Identity::generate().unwrap();
-    let console = Console::open(&endpoint, &store, Service::default(), &identity, None)
-        .unwrap()
-        .unwrap();
+async fn saturated_public_lane_returns_server_busy_without_spending_login_quota() {
+    let (_dir, identity, console) = open_console();
     let source = ClientSource::Resolved(Ipv4Addr::LOCALHOST.into());
     let init = console
-        .execute(
-            Method::POST,
-            "/api/initialize".into(),
+        .run_password_with_clock(
+            PasswordAction::Initialize,
             json!({"token": identity.initialization_token(), "password": "owner-password-123"}),
             String::new(),
             source.clone(),
-            100,
-            None,
+            || Ok(100),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.status, StatusCode::OK);
+
+    // Hold all 6 public in-flight slots.
+    let mut full_load = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES {
+        full_load.push(
+            console
+                .0
+                .password_budget
+                .try_admit(PasswordLane::Public, "login")
+                .unwrap(),
+        );
+    }
+
+    // Repeated load-shed logins return 503 server_busy and never burn source or node quota.
+    for _ in 0..15 {
+        let busy = console
+            .run_password_with_clock(
+                PasswordAction::Login,
+                json!({"password": "owner-password-123"}),
+                String::new(),
+                source.clone(),
+                || Ok(200),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.body,
+            json!({"error": "server_busy", "retry_after_ms": PASSWORD_BUSY_RETRY_MS})
+        );
+    }
+    assert_eq!(attempt_rows(&console), 0);
+    drop(full_load);
+
+    // After load clears, the caller still owns the full 12/min login allowance.
+    let signed_in = console
+        .run_password_with_clock(
+            PasswordAction::Login,
+            json!({"password": "owner-password-123"}),
+            String::new(),
+            source.clone(),
+            || Ok(300),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_in.status, StatusCode::OK);
+    assert!(signed_in.cookie.is_some());
+
+    // Use oversized passwords to verify the exact remaining 11 attempts without running 11 Argon2 hashes.
+    for _ in 1..12 {
+        let rejected = console
+            .run_password_with_clock(
+                PasswordAction::Login,
+                json!({"password": "x".repeat(512)}),
+                String::new(),
+                source.clone(),
+                || Ok(400),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(rejected.body, json!({"error": "invalid_password"}));
+    }
+    assert_eq!(attempts_for_scope(&console, "login"), 12);
+
+    // Even when the public lane is saturated again, a caller already over 12/min gets 429 slow_down, not 503.
+    let mut full_again = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES {
+        full_again.push(
+            console
+                .0
+                .password_budget
+                .try_admit(PasswordLane::Public, "login")
+                .unwrap(),
+        );
+    }
+    let limited = console
+        .run_password_with_clock(
+            PasswordAction::Login,
+            json!({"password": "owner-password-123"}),
+            String::new(),
+            source,
+            || Ok(500),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.body["error"], "slow_down");
+    assert_eq!(limited.body["retry_after_ms"], 300 + WINDOW_MS - 500);
+    drop(full_again);
+}
+
+#[tokio::test]
+async fn queued_public_login_waits_asynchronously_without_stalling_fast_routes() {
+    let (_dir, identity, console) = open_console();
+    let source = ClientSource::Resolved(Ipv4Addr::LOCALHOST.into());
+    let init = console
+        .run_password_with_clock(
+            PasswordAction::Initialize,
+            json!({"token": identity.initialization_token(), "password": "owner-password-123"}),
+            String::new(),
+            source.clone(),
+            || Ok(100),
         )
         .await
         .unwrap();
     assert_eq!(init.status, StatusCode::OK);
     let session = init.cookie.unwrap();
 
-    // Hold both Argon2 compute permits to simulate saturated password verification.
+    // Hold both public compute slots and leave one queue slot open.
     let slot1 = console
         .0
         .password_budget
-        .try_admit("login")
+        .try_admit(PasswordLane::Public, "login")
         .unwrap()
         .acquire()
         .await;
     let slot2 = console
         .0
         .password_budget
-        .try_admit("login")
+        .try_admit(PasswordLane::Public, "login")
         .unwrap()
         .acquire()
         .await;
+    let mut queued = Vec::new();
+    for _ in 3..MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES {
+        queued.push(
+            console
+                .0
+                .password_budget
+                .try_admit(PasswordLane::Public, "login")
+                .unwrap(),
+        );
+    }
 
-    // Fast DB-only routes and oversized passwords bypass the Argon2 compute slots.
+    // Fast DB-only routes remain unaffected while Argon2 compute slots are busy.
     let session_reply = console
-        .execute(
-            Method::GET,
-            "/api/session".into(),
-            json!({}),
-            session.clone(),
-            source.clone(),
+        .dispatch(
+            &Method::GET,
+            "/api/session",
+            &json!({}),
+            Client {
+                session: &session,
+                source: &source,
+            },
             200,
             None,
         )
-        .await
         .unwrap();
     assert_eq!(session_reply.status, StatusCode::OK);
-    let oversized = console
-        .execute(
-            Method::POST,
-            "/api/login".into(),
-            json!({"password": "x".repeat(512)}),
-            String::new(),
-            source.clone(),
-            200,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(oversized.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(oversized.body, json!({"error": "invalid_password"}));
 
-    // Fill the remaining in-flight queue slots; the next login fails fast with slow_down.
-    let mut queued = Vec::new();
-    for _ in 2..MAX_IN_FLIGHT_PASSWORD_HASHES {
-        queued.push(console.0.password_budget.try_admit("login").unwrap());
-    }
-    let busy = console
-        .execute(
-            Method::POST,
-            "/api/login".into(),
-            json!({"password": "owner-password-123"}),
-            String::new(),
-            source.clone(),
-            200,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(busy.status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        busy.body,
-        json!({"error": "slow_down", "retry_after_ms": PASSWORD_BUSY_RETRY_MS})
-    );
-
-    // Free one queue slot and confirm a queued login waits asynchronously until a compute slot opens.
-    queued.pop();
+    // An admitted login waits asynchronously until one compute permit opens.
     let login_console = console.clone();
-    let mut pending_login = Box::pin(login_console.execute(
-        Method::POST,
-        "/api/login".into(),
+    let mut pending_login = Box::pin(login_console.run_password_with_clock(
+        PasswordAction::Login,
         json!({"password": "owner-password-123"}),
         String::new(),
-        source.clone(),
-        300,
-        None,
+        source,
+        || Ok(300),
     ));
-    while console.0.password_budget.available_permits().1 > 0 {
+    while console
+        .0
+        .password_budget
+        .available_permits(PasswordLane::Public)
+        .1
+        > 0
+        || attempts_for_scope(&console, "login") == 0
+    {
         tokio::select! {
             _ = &mut pending_login => panic!("login must wait while both Argon2 slots are busy"),
-            () = tokio::task::yield_now() => {}
+            () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
         }
+    }
+    tokio::select! {
+        _ = &mut pending_login => panic!("admitted login must stay parked until a compute slot frees"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
     }
     assert!(
         futures_util::poll!(&mut pending_login).is_pending(),
@@ -360,10 +513,105 @@ async fn saturated_password_budget_rejects_excess_logins_without_stalling_fast_r
     drop(queued);
     drop(slot2);
     assert_eq!(
-        console.0.password_budget.available_permits(),
+        console
+            .0
+            .password_budget
+            .available_permits(PasswordLane::Public),
         (
-            MAX_CONCURRENT_PASSWORD_HASHES,
-            MAX_IN_FLIGHT_PASSWORD_HASHES
+            MAX_CONCURRENT_PUBLIC_PASSWORD_HASHES,
+            MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES
         )
     );
+}
+
+#[tokio::test]
+async fn saturated_public_lane_never_blocks_privileged_initialize_or_password_change() {
+    let (_dir, identity, console) = open_console();
+    let source = ClientSource::Resolved(Ipv4Addr::LOCALHOST.into());
+
+    // Completely saturate the public login lane before initialization.
+    let mut public_load = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES {
+        public_load.push(
+            console
+                .0
+                .password_budget
+                .try_admit(PasswordLane::Public, "login")
+                .unwrap(),
+        );
+    }
+
+    // Bootstrap initialization succeeds immediately on the privileged lane.
+    let init = console
+        .run_password_with_clock(
+            PasswordAction::Initialize,
+            json!({"token": identity.initialization_token(), "password": "owner-password-123"}),
+            String::new(),
+            source.clone(),
+            || Ok(100),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.status, StatusCode::OK);
+    let session = init.cookie.unwrap();
+
+    // Unauthenticated login is still shed with 503 server_busy while public lane is full.
+    let busy_login = console
+        .run_password_with_clock(
+            PasswordAction::Login,
+            json!({"password": "owner-password-123"}),
+            String::new(),
+            source.clone(),
+            || Ok(150),
+        )
+        .await
+        .unwrap();
+    assert_eq!(busy_login.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy_login.body["error"], "server_busy");
+
+    // Authenticated admin password change still succeeds immediately on the privileged lane.
+    let rotated = console
+        .run_password_with_clock(
+            PasswordAction::Change,
+            json!({"current_password": "owner-password-123", "new_password": "rotated-password-456"}),
+            session,
+            source.clone(),
+            || Ok(200),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated.status, StatusCode::OK);
+    let new_session = rotated.cookie.unwrap();
+    assert_eq!(attempts_for_scope(&console, "password_change"), 1);
+
+    // Saturating the privileged lane returns 503 server_busy without burning password_change quota.
+    let mut privileged_load = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT_PRIVILEGED_PASSWORD_HASHES {
+        privileged_load.push(
+            console
+                .0
+                .password_budget
+                .try_admit(PasswordLane::Privileged, "password_change")
+                .unwrap(),
+        );
+    }
+    let busy_change = console
+        .run_password_with_clock(
+            PasswordAction::Change,
+            json!({"current_password": "rotated-password-456", "new_password": "another-password-789"}),
+            new_session,
+            source,
+            || Ok(250),
+        )
+        .await
+        .unwrap();
+    assert_eq!(busy_change.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        busy_change.body,
+        json!({"error": "server_busy", "retry_after_ms": PASSWORD_BUSY_RETRY_MS})
+    );
+    assert_eq!(attempts_for_scope(&console, "password_change"), 1);
+
+    drop(privileged_load);
+    drop(public_load);
 }

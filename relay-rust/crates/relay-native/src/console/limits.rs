@@ -6,19 +6,77 @@ use windshare_relay_access::source::{bucket_ip, hmac_sha256};
 use windshare_relay_console::{http::ConsoleError, text_id};
 
 const WINDOW_MS: u64 = 60_000;
-// Argon2id defaults to 19 MiB per hash/verify. Bounding active and queued
-// password operations keeps peak memory (~38 MiB) and HTTP wait slots small
-// on constrained VPS nodes while leaving fast SQLite console routes unlocked.
-const MAX_CONCURRENT_PASSWORD_HASHES: usize = 2;
-const MAX_IN_FLIGHT_PASSWORD_HASHES: usize = 6;
+// Argon2id defaults to 19 MiB per hash/verify. Separate public and privileged
+// lanes keep unauthenticated login bursts bounded (~38 MiB peak) without
+// starving authenticated password changes or bootstrap initialization.
+const MAX_CONCURRENT_PUBLIC_PASSWORD_HASHES: usize = 2;
+const MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES: usize = 6;
+const MAX_CONCURRENT_PRIVILEGED_PASSWORD_HASHES: usize = 1;
+const MAX_IN_FLIGHT_PRIVILEGED_PASSWORD_HASHES: usize = 2;
 pub(super) const PASSWORD_BUSY_RETRY_MS: u64 = 1_000;
 
-pub(super) struct PasswordBudget {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PasswordLane {
+    Public,
+    Privileged,
+}
+
+impl PasswordLane {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Privileged => "privileged",
+        }
+    }
+}
+
+struct LaneBudget {
     in_flight: Arc<Semaphore>,
     running: Arc<Semaphore>,
 }
 
+impl LaneBudget {
+    fn new(running: usize, in_flight: usize) -> Self {
+        debug_assert!(running > 0 && running <= in_flight);
+        Self {
+            in_flight: Arc::new(Semaphore::new(in_flight)),
+            running: Arc::new(Semaphore::new(running)),
+        }
+    }
+
+    #[cfg(test)]
+    fn available_permits(&self) -> (usize, usize) {
+        (
+            self.running.available_permits(),
+            self.in_flight.available_permits(),
+        )
+    }
+
+    fn try_admit(
+        &self,
+        lane: PasswordLane,
+        operation: &'static str,
+    ) -> std::result::Result<AdmittedPasswordWork, ConsoleError> {
+        let Ok(in_flight) = Arc::clone(&self.in_flight).try_acquire_owned() else {
+            return Err(password_busy(lane, operation));
+        };
+        Ok(AdmittedPasswordWork {
+            #[cfg(test)]
+            lane,
+            in_flight,
+            running: Arc::clone(&self.running),
+        })
+    }
+}
+
+pub(super) struct PasswordBudget {
+    public: LaneBudget,
+    privileged: LaneBudget,
+}
+
 pub(super) struct AdmittedPasswordWork {
+    #[cfg(test)]
+    lane: PasswordLane,
     in_flight: OwnedSemaphorePermit,
     running: Arc<Semaphore>,
 }
@@ -30,47 +88,44 @@ pub(super) struct PasswordHashSlot {
 
 impl PasswordBudget {
     pub(super) fn new() -> Self {
-        Self::with_limits(
-            MAX_CONCURRENT_PASSWORD_HASHES,
-            MAX_IN_FLIGHT_PASSWORD_HASHES,
+        Self::with_lane_limits(
+            MAX_CONCURRENT_PUBLIC_PASSWORD_HASHES,
+            MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES,
+            MAX_CONCURRENT_PRIVILEGED_PASSWORD_HASHES,
+            MAX_IN_FLIGHT_PRIVILEGED_PASSWORD_HASHES,
         )
     }
 
-    pub(super) fn with_limits(running: usize, in_flight: usize) -> Self {
-        debug_assert!(running > 0 && running <= in_flight);
+    pub(super) fn with_lane_limits(
+        public_running: usize,
+        public_in_flight: usize,
+        privileged_running: usize,
+        privileged_in_flight: usize,
+    ) -> Self {
         Self {
-            in_flight: Arc::new(Semaphore::new(in_flight)),
-            running: Arc::new(Semaphore::new(running)),
+            public: LaneBudget::new(public_running, public_in_flight),
+            privileged: LaneBudget::new(privileged_running, privileged_in_flight),
+        }
+    }
+
+    const fn lane(&self, lane: PasswordLane) -> &LaneBudget {
+        match lane {
+            PasswordLane::Public => &self.public,
+            PasswordLane::Privileged => &self.privileged,
         }
     }
 
     #[cfg(test)]
-    pub(super) fn available_permits(&self) -> (usize, usize) {
-        (
-            self.running.available_permits(),
-            self.in_flight.available_permits(),
-        )
+    pub(super) fn available_permits(&self, lane: PasswordLane) -> (usize, usize) {
+        self.lane(lane).available_permits()
     }
 
     pub(super) fn try_admit(
         &self,
+        lane: PasswordLane,
         operation: &'static str,
     ) -> std::result::Result<AdmittedPasswordWork, ConsoleError> {
-        let Ok(in_flight) = Arc::clone(&self.in_flight).try_acquire_owned() else {
-            tracing::warn!(
-                event = "node_console_password_busy",
-                operation,
-                retry_after_ms = PASSWORD_BUSY_RETRY_MS
-            );
-            return Err(ConsoleError::too_many_requests(
-                "slow_down",
-                PASSWORD_BUSY_RETRY_MS,
-            ));
-        };
-        Ok(AdmittedPasswordWork {
-            in_flight,
-            running: Arc::clone(&self.running),
-        })
+        self.lane(lane).try_admit(lane, operation)
     }
 }
 
@@ -93,15 +148,7 @@ impl AdmittedPasswordWork {
         operation: &'static str,
     ) -> std::result::Result<PasswordHashSlot, ConsoleError> {
         let Ok(running) = self.running.try_acquire_owned() else {
-            tracing::warn!(
-                event = "node_console_password_busy",
-                operation,
-                retry_after_ms = PASSWORD_BUSY_RETRY_MS
-            );
-            return Err(ConsoleError::too_many_requests(
-                "slow_down",
-                PASSWORD_BUSY_RETRY_MS,
-            ));
+            return Err(password_busy(self.lane, operation));
         };
         Ok(PasswordHashSlot {
             in_flight: self.in_flight,
@@ -119,6 +166,16 @@ impl PasswordHashSlot {
         drop(running);
         (result, in_flight)
     }
+}
+
+fn password_busy(lane: PasswordLane, operation: &'static str) -> ConsoleError {
+    tracing::warn!(
+        event = "node_console_password_busy",
+        lane = lane.label(),
+        operation,
+        retry_after_ms = PASSWORD_BUSY_RETRY_MS
+    );
+    ConsoleError::service_unavailable("server_busy", PASSWORD_BUSY_RETRY_MS)
 }
 
 /// Client address resolved by HTTP ingress for source-isolated console limits.
@@ -175,13 +232,32 @@ impl Operation {
     }
 }
 
+/// Verified rate-limit reservation ready to persist once admission succeeds.
+/// Separating check from commit ensures load-shed requests (`503 server_busy`)
+/// never burn a caller's or node's attempt budget.
+#[must_use = "commit the throttle charge once the request is admitted or charged"]
+pub(super) struct ThrottleCharge {
+    node_scope: &'static str,
+    source_scope: Option<String>,
+    expires: u64,
+}
+
+impl ThrottleCharge {
+    pub(super) fn commit(self, db: &Transaction<'_>) -> Result<()> {
+        if let Some(scope) = self.source_scope {
+            increment(db, &scope, self.expires)?;
+        }
+        increment(db, self.node_scope, self.expires)
+    }
+}
+
 impl Limiter<'_> {
-    pub(super) fn throttle(
+    pub(super) fn prepare(
         &self,
         db: &Transaction<'_>,
         operation: Operation,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<ThrottleCharge> {
         let policy = operation.policy();
         let source = match policy.per_source {
             Some(limit) => Some((resolve_source(self.source, policy.scope)?, limit)),
@@ -194,7 +270,7 @@ impl Limiter<'_> {
         }
         // Both counters expire together. An independently rolling source window
         // could otherwise consume two bursts in the same node window.
-        if let Some((ip, limit)) = source {
+        let source_scope = if let Some((ip, limit)) = source {
             let digest = hmac_sha256(
                 self.key,
                 &[
@@ -209,10 +285,24 @@ impl Limiter<'_> {
             if counter(db, &scope, now)?.is_some_and(|(used, _)| used >= limit) {
                 return Err(refused(policy.scope, "source", limit, expires, now));
             }
-            // Console rejections commit, so every limit must pass before either write.
-            increment(db, &scope, expires)?;
-        }
-        increment(db, policy.scope, expires)
+            Some(scope)
+        } else {
+            None
+        };
+        Ok(ThrottleCharge {
+            node_scope: policy.scope,
+            source_scope,
+            expires,
+        })
+    }
+
+    pub(super) fn throttle(
+        &self,
+        db: &Transaction<'_>,
+        operation: Operation,
+        now: u64,
+    ) -> Result<()> {
+        self.prepare(db, operation, now)?.commit(db)
     }
 }
 
