@@ -160,15 +160,14 @@ func (run *workflow) requestEnrollment(ctx context.Context, pending *PendingSetu
 	var response enrollmentResponse
 	if err := run.post(ctx, pending.claimAuthority, "",
 		map[string]string{"device_name": pending.DeviceName, "claim_digest": encode(digest[:])}, &response); err != nil {
-		if pending.isInitialRequest() {
-			if disposition, ok := uncreatedEnrollmentDisposition(err); ok {
-				released, clearErr := run.releaseUncreated(ctx, pending)
-				logFailure(run.dependencies.Log, "relay_enrollment_released", err,
-					"operation_id", pending.OperationID, "disposition", disposition, "reason", err, "released", released)
-				return nil, errors.Join(err, clearErr)
-			}
+		disposition, uncreated := uncreatedEnrollmentDisposition(err)
+		if !uncreated || !pending.isInitialRequest() {
+			return nil, err
 		}
-		return nil, err
+		released, clearErr := run.releaseUncreated(ctx, pending)
+		logFailure(run.dependencies.Log, "relay_enrollment_released", err,
+			"operation_id", pending.OperationID, "disposition", disposition, "reason", err, "released", released)
+		return nil, errors.Join(err, clearErr)
 	}
 	approval := enrollment{
 		ID: response.ID, UserCode: response.UserCode, VerificationURL: response.VerificationURL,

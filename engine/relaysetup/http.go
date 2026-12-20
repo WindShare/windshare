@@ -159,6 +159,7 @@ func (failure *serverStatusError) delay() time.Duration {
 }
 
 type apiFailure struct {
+	status    int
 	ErrorCode string `json:"error"`
 	RetryMS   int64  `json:"retry_after_ms"`
 }
@@ -216,22 +217,21 @@ func (failure *apiFailure) temporary() bool {
 	return false
 }
 
-// rejectedBeforeCreation reports coded 4xx refusals that the relay access
-// contract guarantees happen before persisting a new enrollment record
-// (duplicate-claimant lookup runs first, then source/rate/capacity/name
-// checks, and only then persistence). 5xx responses are modeled as
-// serverStatusError and never reach apiFailure.
-func (failure *apiFailure) rejectedBeforeCreation() bool {
-	switch failure.ErrorCode {
-	case codeInvalidProxySource, codeSlowDown, codeInvalidName:
-		return true
-	}
-	return false
-}
-
+// Only these status/code pairs on the creation endpoint precede persistence.
+// A code alone may also appear on an unexpected response or during polling.
 func enrollmentRejectedBeforeCreation(err error) bool {
 	failure, ok := errors.AsType[*apiFailure](err)
-	return ok && failure.rejectedBeforeCreation()
+	if !ok {
+		return false
+	}
+	switch failure.status {
+	case http.StatusBadRequest:
+		return failure.ErrorCode == codeInvalidName || failure.ErrorCode == codeInvalidProxySource
+	case http.StatusTooManyRequests:
+		return failure.ErrorCode == codeSlowDown
+	default:
+		return false
+	}
 }
 
 // relayIdentityError records a discovery relay_url that does not match the
@@ -290,7 +290,7 @@ func failureDiagnosticAttr(err error) (slog.Attr, bool) {
 	}
 	if apiErr, ok := errors.AsType[*apiFailure](err); ok {
 		if code := sanitizeRemoteCode(apiErr.ErrorCode); code != "" {
-			return slog.String("error_code", code), true
+			return slog.Group("", slog.Int("http_status", apiErr.status), slog.String("error_code", code)), true
 		}
 	}
 	if mismatch, ok := errors.AsType[*relayIdentityError](err); ok && mismatch.advertised != "" {
@@ -434,7 +434,7 @@ func (r routedRequest) exchange(out any) error {
 			retryMS: parseRetryAfterMS(data),
 		}
 	}
-	failure := &apiFailure{}
+	failure := &apiFailure{status: response.StatusCode}
 	if json.Unmarshal(data, failure) != nil || failure.ErrorCode == "" {
 		return errors.New("unsupported relay access endpoint")
 	}

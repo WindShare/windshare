@@ -170,13 +170,13 @@ func TestEnrollmentRejectedBeforeCreationClassification(t *testing.T) {
 		err  error
 		want bool
 	}{
-		{"invalid_proxy_source", &apiFailure{ErrorCode: codeInvalidProxySource}, true},
-		{"slow_down", &apiFailure{ErrorCode: codeSlowDown, RetryMS: 5_000}, true},
-		{"invalid_name", &apiFailure{ErrorCode: codeInvalidName}, true},
-		{"temporarily_unavailable", &apiFailure{ErrorCode: codeTemporarilyUnavailable}, false},
-		{"uncontracted 4xx code", &apiFailure{ErrorCode: "invalid_request"}, false},
-		{"credential_capacity", &apiFailure{ErrorCode: codeCredentialCapacity}, false},
-		{"already_completed", &apiFailure{ErrorCode: codeAlreadyCompleted}, false},
+		{"invalid_proxy_source", &apiFailure{status: http.StatusBadRequest, ErrorCode: codeInvalidProxySource}, true},
+		{"slow_down", &apiFailure{status: http.StatusTooManyRequests, ErrorCode: codeSlowDown, RetryMS: 5_000}, true},
+		{"invalid_name", &apiFailure{status: http.StatusBadRequest, ErrorCode: codeInvalidName}, true},
+		{"temporarily_unavailable", &apiFailure{status: http.StatusBadRequest, ErrorCode: codeTemporarilyUnavailable}, false},
+		{"uncontracted 4xx code", &apiFailure{status: http.StatusBadRequest, ErrorCode: "invalid_request"}, false},
+		{"credential_capacity", &apiFailure{status: http.StatusTooManyRequests, ErrorCode: codeCredentialCapacity}, false},
+		{"already_completed", &apiFailure{status: http.StatusConflict, ErrorCode: codeAlreadyCompleted}, false},
 		{"server 5xx", &serverStatusError{status: http.StatusServiceUnavailable}, false},
 		{"transport error", &transportError{cause: errors.New("eof"), readingBody: true}, false},
 		{"plain error", errors.New("boom"), false},
@@ -319,7 +319,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
 			t.Fatalf("log json: %v (%q)", err, logs.String())
 		}
-		if record["msg"] != "relay_setup_failed" || record["error_code"] != codeSlowDown {
+		if record["msg"] != "relay_setup_failed" || record["error_code"] != codeSlowDown || record["http_status"] != float64(http.StatusTooManyRequests) {
 			t.Fatalf("unexpected refusal log record: %v", record)
 		}
 	})

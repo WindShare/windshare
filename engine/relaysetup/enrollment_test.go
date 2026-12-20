@@ -301,6 +301,10 @@ func TestInitialEnrollmentUncertainFailurePreservesPendingSetup(t *testing.T) {
 		{"503 temporarily unavailable", http.StatusServiceUnavailable, map[string]any{"error": codeTemporarilyUnavailable, "retry_after_ms": 5000}},
 		{"503 carrying slow_down code", http.StatusServiceUnavailable, map[string]any{"error": codeSlowDown, "retry_after_ms": 5000}},
 		{"400 uncontracted refusal", http.StatusBadRequest, map[string]any{"error": "invalid_request"}},
+		{"302 carrying slow_down", http.StatusFound, map[string]any{"error": codeSlowDown}},
+		{"400 carrying slow_down", http.StatusBadRequest, map[string]any{"error": codeSlowDown}},
+		{"429 carrying invalid_name", http.StatusTooManyRequests, map[string]any{"error": codeInvalidName}},
+		{"403 carrying invalid_proxy_source", http.StatusForbidden, map[string]any{"error": codeInvalidProxySource}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &memoryStore{saved: prior()}
