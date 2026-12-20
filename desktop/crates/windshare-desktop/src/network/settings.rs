@@ -371,7 +371,7 @@ impl Desktop {
         else {
             return None;
         };
-        // Keep paused pairings reachable while their owning share is still active.
+        // Keep paused pairings reachable while their owning share still awaits a live link.
         Some(
             theme
                 .card()

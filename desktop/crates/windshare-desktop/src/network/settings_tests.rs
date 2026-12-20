@@ -1,8 +1,12 @@
-use super::super::{InlineSetupBanner, NetworkSettingsState, settings_setup_banner};
+use super::super::{
+    InlineSetupBanner, NetworkSettingsState, SettingsSetupBanner, settings_paused_pairing,
+    settings_setup_banner,
+};
 use crate::localization::Text;
 use windshare_host::{
-    Failure, Model, RelayOperation, Setup, SetupContext, SetupRecovery, SetupRequest,
-    SetupRequestKind,
+    BlockingReason, CreationBlock, Failure, Model, Operation, OperationState, RecoveryAction,
+    RelayOperation, Setup, SetupContext, SetupRecovery, SetupRequest, SetupRequestKind, Share,
+    ShareState,
 };
 
 fn relay_context(id: &str, relay_url: &str) -> SetupContext {
@@ -191,4 +195,128 @@ fn revocation_retry_banner_respects_empty_url_preemption_and_transient_clearing(
     state.inline_request_id = Some("setup:2".into());
     assert!(!state.revocation_retry_visible(&revoke));
     assert_eq!(state.inline_setup_banner(&revoke), None);
+}
+
+#[test]
+fn settings_setup_banner_clears_paused_pairing_when_share_enters_sharing() {
+    let share_operation = |id: &str, state| Operation {
+        id: id.into(),
+        paths: Vec::new(),
+        state: OperationState::Accepted(Box::new(Share {
+            operation_id: id.into(),
+            created_at_ms: 0,
+            selection: None,
+            omissions: None,
+            state,
+        })),
+    };
+    let mut share_ctx = relay_context("setup:50", "https://relay-a.example");
+    share_ctx.operation_id = "share:1".into();
+    let preparing_share = share_operation(
+        "share:1",
+        ShareState::Preparing {
+            task_id: "task:1".into(),
+            error: None,
+        },
+    );
+    let sharing_share = share_operation(
+        "share:1",
+        ShareState::Sharing {
+            task_id: "task:1".into(),
+            url: "https://front.example/s/1#key".into(),
+            backup_url: None,
+            relay: None,
+        },
+    );
+
+    // While the switched share is still Preparing, paused pairings keep their
+    // Settings banner (ReturnToShare for Continue, InlineProgress for Cancel).
+    let paused_continue = Setup::Failed {
+        context: share_ctx.clone(),
+        recovery: Some(SetupRecovery::Continue),
+        suggest_access_key: false,
+        error: Failure::new("setup_failed", "interrupted"),
+    };
+    let paused_cancel = Setup::Failed {
+        context: share_ctx.clone(),
+        recovery: Some(SetupRecovery::Cancel),
+        suggest_access_key: false,
+        error: Failure::new("setup_failed", "settings changed"),
+    };
+    assert_eq!(
+        settings_setup_banner(&Model {
+            operations: vec![preparing_share.clone()],
+            setup: paused_continue.clone(),
+            ..Model::default()
+        }),
+        Some(SettingsSetupBanner::ReturnToShare(&share_ctx))
+    );
+    assert_eq!(
+        settings_setup_banner(&Model {
+            operations: vec![preparing_share],
+            setup: paused_cancel.clone(),
+            ..Model::default()
+        }),
+        Some(SettingsSetupBanner::InlineProgress)
+    );
+
+    // Once the share reaches Sharing, both Continue and Cancel paused pairings
+    // clear out of Settings (no return card, no inline banner, no attention dot).
+    for paused in [paused_continue, paused_cancel] {
+        let model = Model {
+            operations: vec![sharing_share.clone()],
+            setup: paused,
+            ..Model::default()
+        };
+        assert_eq!(model.live_setup(), None);
+        assert_eq!(settings_setup_banner(&model), None);
+        assert_eq!(settings_paused_pairing(&model), None);
+    }
+
+    // Unrelated global and other-share paused pairings remain visible.
+    let global_ctx = relay_context("setup:51", "https://relay-a.example");
+    let global_model = Model {
+        operations: vec![sharing_share.clone()],
+        setup: Setup::Failed {
+            context: global_ctx,
+            recovery: Some(SetupRecovery::Continue),
+            suggest_access_key: false,
+            error: Failure::new("setup_failed", "interrupted"),
+        },
+        ..Model::default()
+    };
+    assert_eq!(
+        settings_setup_banner(&global_model),
+        Some(SettingsSetupBanner::InlineProgress)
+    );
+
+    let mut other_ctx = relay_context("setup:52", "https://relay-a.example");
+    other_ctx.operation_id = "share:2".into();
+    let other_model = Model {
+        operations: vec![
+            sharing_share,
+            share_operation(
+                "share:2",
+                ShareState::AwaitingNetwork {
+                    blocking: CreationBlock {
+                        reason: BlockingReason::NoRelayCandidates,
+                        recovery: RecoveryAction::Retry,
+                        retry_at_ms: None,
+                    },
+                    error: None,
+                },
+            ),
+        ],
+        setup: Setup::Failed {
+            context: other_ctx.clone(),
+            recovery: Some(SetupRecovery::Continue),
+            suggest_access_key: false,
+            error: Failure::new("setup_failed", "interrupted"),
+        },
+        ..Model::default()
+    };
+    assert_eq!(
+        settings_setup_banner(&other_model),
+        Some(SettingsSetupBanner::ReturnToShare(&other_ctx))
+    );
 }

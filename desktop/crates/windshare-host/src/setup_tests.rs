@@ -233,3 +233,116 @@ fn live_setup_drops_ended_share_paused_pairings_but_keeps_active_cleanup() {
     };
     assert_eq!(global_paused.live_setup(), Some(&global_ctx));
 }
+
+#[test]
+fn live_setup_drops_sharing_share_paused_pairings_but_keeps_preparing_active_and_other_scopes() {
+    let share_with_state = |id: &str, state| Operation {
+        id: id.into(),
+        paths: Vec::new(),
+        state: OperationState::Accepted(Box::new(Share {
+            operation_id: id.into(),
+            created_at_ms: 0,
+            selection: None,
+            omissions: None,
+            state,
+        })),
+    };
+    let sharing_share = share_with_state(
+        "share:a",
+        ShareState::Sharing {
+            task_id: "task:1".into(),
+            url: "https://front.example/s/1#key".into(),
+            backup_url: None,
+            relay: None,
+        },
+    );
+    let preparing_share = share_with_state(
+        "share:a",
+        ShareState::Preparing {
+            task_id: "task:1".into(),
+            error: None,
+        },
+    );
+    let share_ctx = pairing("share:a");
+
+    for recovery in [Some(SetupRecovery::Continue), Some(SetupRecovery::Cancel)] {
+        let paused = Setup::Failed {
+            context: share_ctx.clone(),
+            recovery,
+            suggest_access_key: false,
+            error: Failure::new("setup_failed", "offline"),
+        };
+        // Preparing can still fall back to pre-link recovery, so keep it live.
+        let preparing_model = Model {
+            operations: vec![preparing_share.clone()],
+            setup: paused.clone(),
+            ..Model::default()
+        };
+        assert_eq!(
+            preparing_model.live_setup(),
+            Some(&share_ctx),
+            "{recovery:?}"
+        );
+
+        // Once the share reaches Sharing, drop its paused setup projection.
+        let sharing_model = Model {
+            operations: vec![sharing_share.clone()],
+            setup: paused,
+            ..Model::default()
+        };
+        assert_eq!(sharing_model.live_setup(), None, "{recovery:?}");
+    }
+
+    // Active work remains visible even if the share has reached Sharing.
+    for active in [
+        Setup::Running {
+            context: share_ctx.clone(),
+            step: SetupStep::Discovering,
+        },
+        Setup::Cancelling {
+            context: share_ctx.clone(),
+        },
+        Setup::CancelFailed {
+            context: share_ctx.clone(),
+            error: Failure::new("setup_cancel_failed", "offline"),
+        },
+        Setup::Failed {
+            context: share_ctx.clone(),
+            recovery: Some(SetupRecovery::RetryCancel),
+            suggest_access_key: false,
+            error: Failure::new("setup_cancel_failed", "offline"),
+        },
+    ] {
+        let model = Model {
+            operations: vec![sharing_share.clone()],
+            setup: active,
+            ..Model::default()
+        };
+        assert_eq!(model.live_setup(), Some(&share_ctx));
+    }
+
+    // Global setups and other shares' paused pairings remain live when share:a is Sharing.
+    for owner in ["", "share:b"] {
+        let ctx = pairing(owner);
+        let model = Model {
+            operations: vec![
+                sharing_share.clone(),
+                share_with_state(
+                    "share:b",
+                    ShareState::Preparing {
+                        task_id: "task:2".into(),
+                        error: None,
+                    },
+                ),
+            ],
+            setup: Setup::Failed {
+                context: ctx.clone(),
+                recovery: Some(SetupRecovery::Continue),
+                suggest_access_key: false,
+                error: Failure::new("setup_failed", "offline"),
+            },
+            ..Model::default()
+        };
+        assert_eq!(model.live_setup(), Some(&ctx), "owner={owner}");
+    }
+}

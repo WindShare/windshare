@@ -79,8 +79,8 @@ fn settings_visible_setup(model: &Model) -> Option<&SetupContext> {
     .then_some(ctx)
 }
 
-/// Live share-scoped setups keep their return path while the share is still
-/// active, whereas active cancellation/cleanup on an ended share stays inline.
+/// Live share-scoped setups keep their return path while the share still awaits
+/// a live link, whereas active cancellation/cleanup on an ended share stays inline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsSetupBanner<'a> {
     InlineProgress,

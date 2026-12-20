@@ -30,8 +30,8 @@ func (a *Application) snapshotLocked() Snapshot {
 	for _, op := range a.operations {
 		view := a.reconcileAndProjectLocked(op)
 		a.recordOfficialAuthorizationFailureLocked(op, view)
-		if view.State.ended() {
-			a.clearEndedShareSetupLocked(op.id, view.State)
+		if view.State.leftSetupStage() {
+			a.clearShareSetupProjectionLocked(op.id, view.State)
 		}
 		next.Shares = append(next.Shares, view)
 	}
@@ -88,10 +88,11 @@ func (a *Application) snapshot() Snapshot {
 	return a.snapshotLocked()
 }
 
-// Once a share ends, drop any paused setup projection tied to it so Settings
-// does not keep a dead return card, while preserving a.pairings and on-disk
-// checkpoints for resuming by address or cleaning up on shutdown.
-func (a *Application) clearEndedShareSetupLocked(operationID string, shareState ShareState) {
+// Once a share publishes a live link or ends, it can never return to pre-link
+// setup. Drop any paused setup projection tied to it so Settings does not keep
+// a misleading return card or attention dot, while preserving a.pairings and
+// on-disk checkpoints for resuming by address or cleaning up on shutdown.
+func (a *Application) clearShareSetupProjectionLocked(operationID string, shareState ShareState) {
 	if a.setup.OperationID != operationID || !a.setup.pausedPairing() {
 		return
 	}

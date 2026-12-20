@@ -117,6 +117,16 @@ impl Operation {
             OperationState::Rejected(_) => true,
         }
     }
+
+    /// True once the operation has either published a live share link or ended,
+    /// after which it can never return to pre-link setup or recovery.
+    pub const fn left_setup_stage(&self) -> bool {
+        match &self.state {
+            OperationState::Submitting => false,
+            OperationState::Accepted(share) => share.left_setup_stage(),
+            OperationState::Rejected(_) => true,
+        }
+    }
 }
 
 /// Logical entry target for an in-flight single-entry receive launch
@@ -434,15 +444,26 @@ impl Model {
             || self.receives.iter().any(ReceiveTransfer::is_active)
     }
 
+    fn operation_left_setup_stage(&self, operation_id: &str) -> bool {
+        !operation_id.is_empty()
+            && self
+                .operations
+                .iter()
+                .find(|operation| operation.id == operation_id)
+                .is_some_and(|operation| {
+                    operation.left_setup_stage() || self.stopping_operations.contains(&operation.id)
+                })
+    }
+
     /// Returns the setup context while it still warrants UI attention: active
     /// setup/cancellation work (even after its share ends), or a paused pairing
-    /// whose owning share is still active (including global Settings setups).
+    /// whose owning share still awaits a live link (including global Settings setups).
     pub fn live_setup(&self) -> Option<&crate::SetupContext> {
         let context = self.setup.context()?;
         if self.setup.has_active_work() {
             return Some(context);
         }
-        (self.setup.is_paused_pairing() && !self.is_operation_ended(&context.operation_id))
+        (self.setup.is_paused_pairing() && !self.operation_left_setup_stage(&context.operation_id))
             .then_some(context)
     }
 

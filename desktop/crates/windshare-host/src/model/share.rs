@@ -23,6 +23,10 @@ impl Share {
         matches!(self.state, ShareState::Stopping { .. })
     }
 
+    pub const fn is_sharing(&self) -> bool {
+        matches!(self.state, ShareState::Sharing { .. })
+    }
+
     /// True once the user's stop or cancel has taken effect (either tearing down
     /// remote relays in the background or fully settled).
     pub const fn is_ended(&self) -> bool {
@@ -30,6 +34,12 @@ impl Share {
             self.state,
             ShareState::Stopping { .. } | ShareState::Finished { .. }
         )
+    }
+
+    /// True once the share has published a live link or ended, after which it
+    /// can never return to pre-link setup or recovery.
+    pub const fn left_setup_stage(&self) -> bool {
+        self.is_sharing() || self.is_ended()
     }
 
     pub const fn failure(&self) -> Option<&Failure> {
