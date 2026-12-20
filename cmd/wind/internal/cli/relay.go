@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 
 	"golang.org/x/term"
 
@@ -193,6 +194,12 @@ func (app *App) parseRelayURL(flags *command.FlagSet, synopsis string, args []st
 
 func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int {
 	setup.request.ConfirmConsole = app.confirmRelayConsole
+	browserCtx, cancelBrowser := context.WithCancel(ctx)
+	var browserWG sync.WaitGroup
+	defer func() {
+		cancelBrowser()
+		browserWG.Wait()
+	}()
 	var shownEnrollment string
 	handleProgress := func(event engine.RelaySetupProgress) {
 		if event.Approval == nil {
@@ -203,12 +210,27 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 			app.presentServiceLogin(event.Approval.ServiceLogin)
 			return
 		}
-		app.presentRelayApproval(ctx, *event.Approval, setup.noBrowser)
+		app.presentRelayApproval(*event.Approval)
 		shownEnrollment = event.EnrollmentID
+		if !setup.noBrowser && event.Approval.Source == relaysetup.ApprovalNew && event.Approval.ServiceLogin == nil && app.openBrowser != nil {
+			target := event.Approval.VerificationURL
+			// Launch the OS browser asynchronously so a blocking launcher (such as
+			// xdg-open waiting on a newly spawned browser or a hung D-Bus call)
+			// never delays /api/enrollments/claim polling.
+			browserWG.Go(func() {
+				if err := app.openBrowser(browserCtx, target); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+					app.writeCompleteLine("Open the approval URL on another device and confirm the code.")
+				}
+			})
+		}
 	}
 	// Standalone relay add/onboard runs relaysetup directly without starting a
 	// transfer Engine or unsolicited built-in directory/community/frontend loops.
 	receipt, setupErr := relaysetup.New(app.engineConfig.RelaySetup).Run(ctx, setup.request, handleProgress)
+	// Stop any still-blocked browser launcher and join its goroutine before
+	// emitting community notices or final results so stderr writes stay ordered.
+	cancelBrowser()
+	browserWG.Wait()
 	if setupErr == nil {
 		app.deliverRelaySetupCommunityNotice(ctx)
 	}
@@ -306,7 +328,7 @@ func (app *App) presentServiceLogin(login *relaysetup.ServiceLogin) {
 	}
 }
 
-func (app *App) presentRelayApproval(ctx context.Context, event relaysetup.DeviceApproval, noBrowser bool) {
+func (app *App) presentRelayApproval(event relaysetup.DeviceApproval) {
 	if event.GuestAvailable {
 		app.writeCompleteLine("For guest access, interrupt this command and run %s relay add --anonymous with the same relay address.", command.Name)
 	}
@@ -317,11 +339,6 @@ func (app *App) presentRelayApproval(ctx context.Context, event relaysetup.Devic
 		app.writeCompleteLine("Approve this device: %s", event.VerificationURL)
 	}
 	app.writeCompleteLine("Device code: %s", event.UserCode)
-	if !noBrowser && event.Source == relaysetup.ApprovalNew && event.ServiceLogin == nil && app.openBrowser != nil {
-		if err := app.openBrowser(ctx, event.VerificationURL); err != nil && ctx.Err() == nil {
-			app.writeCompleteLine("Open the approval URL on another device and confirm the code.")
-		}
-	}
 }
 
 func (app *App) writeRelaySetupFailure(err error) int {
@@ -427,6 +444,11 @@ func openRelayBrowser(ctx context.Context, address string) error {
 		command = exec.CommandContext(ctx, "xdg-open", address)
 	}
 	if err := command.Run(); err != nil {
+		// CommandContext kills a running launcher with an exit/signal error rather
+		// than ctx.Err(); surface cancellation so callers suppress fallback hints.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("open approval browser: %w", err)
 	}
 	return nil

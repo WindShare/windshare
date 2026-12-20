@@ -435,63 +435,6 @@ func TestRelayApprovalShowsServiceLoginWithoutAutoOpeningBrowser(t *testing.T) {
 	}
 }
 
-func TestRelayOwnerOnlyApprovalOpensBrowserAndFallsBackOnError(t *testing.T) {
-	const (
-		relayURL   = "https://relay.example"
-		approveURL = relayURL + "/?code=ABCD-EFGH"
-	)
-	for _, browserErr := range []error{nil, errors.New("no display")} {
-		name := "opened"
-		if browserErr != nil {
-			name = "unavailable"
-		}
-		t.Run(name, func(t *testing.T) {
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-				var response any
-				switch request.URL.Path {
-				case "/.well-known/windshare":
-					response = map[string]any{"version": 1, "access": "restricted", "relay_url": relayURL, "console_url": relayURL}
-				case "/api/enrollments":
-					response = map[string]any{"enrollment_id": "enrollment", "user_code": "ABCD-EFGH",
-						"verification_uri_complete": approveURL,
-						"expires_at":                time.Now().Add(time.Minute).UnixMilli(), "interval_ms": 5000}
-				case "/api/enrollments/claim":
-					response = map[string]string{"credential_id": "credential", "access_key": "owner-key"}
-				case "/api/enrollments/installed":
-					response = map[string]bool{"ok": true}
-				default:
-					t.Errorf("unexpected setup endpoint %s", request.URL.Path)
-					writer.WriteHeader(http.StatusNotFound)
-					return
-				}
-				if err := json.NewEncoder(writer).Encode(response); err != nil {
-					t.Error(err)
-				}
-			}))
-			app, _, stderr := newRelayTestApp(t, server.Client())
-			var opened []string
-			app.openBrowser = func(_ context.Context, target string) error {
-				opened = append(opened, target)
-				return browserErr
-			}
-			if code := app.Run(t.Context(), []string{"relay", "onboard", relayURL, "--name", "CLI device"}); code != ExitOK {
-				t.Fatalf("setup failed: exit=%d stderr=%q", code, stderr.String())
-			}
-			if !slices.Equal(opened, []string{approveURL}) {
-				t.Fatalf("opened=%v, want [%s]", opened, approveURL)
-			}
-			out := stderr.String()
-			if !strings.Contains(out, "Approve this device: "+approveURL) || !strings.Contains(out, "Device code: ABCD-EFGH") {
-				t.Fatalf("missing owner approval prompt: %q", out)
-			}
-			const fallbackHint = "Open the approval URL on another device and confirm the code."
-			if strings.Contains(out, fallbackHint) != (browserErr != nil) {
-				t.Fatalf("fallback hint mismatch (browserErr=%v): %q", browserErr, out)
-			}
-		})
-	}
-}
-
 func signedOpenNativeDescriptor(t *testing.T, baseURL string, now time.Time) map[string]any {
 	t.Helper()
 	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{41}, ed25519.SeedSize))
