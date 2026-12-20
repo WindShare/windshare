@@ -55,11 +55,12 @@ func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 	setExpiry(pending, now.Add(time.Minute).UnixMilli())
 	request := Request{URL: pending.RelayURL, Operation: AddProfile}
 	for _, scenario := range []struct {
-		name    string
-		phase   setupPhase
-		change  func(*Snapshot, *Request)
-		action  RecoveryAction
-		wantErr error
+		name            string
+		phase           setupPhase
+		change          func(*Snapshot, *Request)
+		action          RecoveryAction
+		wantErr         error
+		settingsChanged bool
 	}{
 		{name: "discovery", action: RecoveryRestart, wantErr: context.Canceled},
 		{name: "requesting", phase: requesting{}, action: RecoveryContinue, wantErr: context.Canceled},
@@ -70,12 +71,17 @@ func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 			change: func(saved *Snapshot, _ *Request) {
 				saved.trackRevocation(revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.enrollment().ID})
 			}},
-		{name: "changed settings", phase: pending.phase, action: RecoveryCancel, wantErr: ErrSettingsChanged,
+		{name: "changed settings", phase: pending.phase, action: RecoveryCancel, wantErr: ErrSettingsChanged, settingsChanged: true,
 			change: func(saved *Snapshot, _ *Request) { saved.Profiles = append(saved.Profiles, pending.profile("new-key")) }},
 		{name: "other entry point", phase: pending.phase, action: RecoveryContinue, wantErr: context.Canceled,
 			change: func(_ *Snapshot, request *Request) { request.Operation = AuthorizeDevice }},
 		{name: "key import", phase: pending.phase, action: RecoveryReplace, wantErr: ErrPendingSetup,
 			change: func(_ *Snapshot, request *Request) { request.AccessKey = "replacement-key" }},
+		{name: "key import conflict", phase: pending.phase, action: RecoveryReplace, wantErr: ErrPendingSetup, settingsChanged: true,
+			change: func(saved *Snapshot, request *Request) {
+				saved.Profiles = append(saved.Profiles, pending.profile("new-key"))
+				request.AccessKey = "replacement-key"
+			}},
 		{name: "other relay", phase: pending.phase, action: RecoveryRestart, wantErr: context.Canceled,
 			change: func(_ *Snapshot, request *Request) { request.URL = "https://other.example" }},
 		{name: "expired", phase: expiredPending(now).phase, action: RecoveryRestart, wantErr: ErrExpired},
@@ -101,8 +107,8 @@ func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 				t.Fatalf("Run = %v, want %v", err, scenario.wantErr)
 			}
 			recovery := setupRecovery(t, err)
-			if recovery.Action != scenario.action || recovery.RelayURL != request.URL {
-				t.Fatalf("recovery = %+v, want %s for %s", recovery, scenario.action, request.URL)
+			if recovery.Action != scenario.action || recovery.RelayURL != request.URL || recovery.SettingsChanged != scenario.settingsChanged {
+				t.Fatalf("recovery = %+v, want %s (settingsChanged=%t) for %s", recovery, scenario.action, scenario.settingsChanged, request.URL)
 			}
 			if scenario.action == RecoveryRestart && store.saved.PendingFor(request.URL) != nil {
 				t.Fatal("restart would leave a blocking pending record")

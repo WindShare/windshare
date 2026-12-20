@@ -155,3 +155,183 @@ func TestOfflineKeyReplacementUsesLockedPhaseAndRetainsRevocation(t *testing.T) 
 		t.Fatal("revocation retry affected the new key", err, cancels)
 	}
 }
+
+func TestProfileConflictKeyReplacementFlow(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	base := pendingCredential(now)
+	p := base.onlyPairing()
+	// Simulate removing or modifying the relay profile after pairing started.
+	base.Profiles = append(base.Profiles, p.profile("edited-key"))
+	store := &memoryStore{saved: base}
+	cancels := 0
+	service := New(Dependencies{
+		Store: store,
+		Now:   func() time.Time { return now },
+		Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/.well-known/windshare":
+				return nil, errors.New("offline")
+			case "/api/enrollments/cancel":
+				cancels++
+				return response(http.StatusOK, struct{}{})
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL)
+				return nil, nil
+			}
+		}),
+	})
+
+	_, err := service.Run(t.Context(), Request{URL: p.RelayURL, Operation: AddProfile, AccessKey: "manual-key"}, nil)
+	if !errors.Is(err, ErrPendingSetup) {
+		t.Fatalf("conflict key submit = %v, want ErrPendingSetup", err)
+	}
+	offer := setupRecovery(t, err)
+	if offer.Action != RecoveryReplace || !offer.SettingsChanged || offer.PairingReceipt != p.receipt() || cancels != 0 {
+		t.Fatalf("unexpected conflict offer: %+v cancels=%d", offer, cancels)
+	}
+
+	// Invalid or already-claimed replacement keys keep the same RecoveryReplace
+	// offer instead of degrading into RecoveryBlocked.
+	for _, bad := range []struct {
+		name    string
+		key     string
+		wantErr error
+	}{
+		{"invalid key", "not a valid key", nil},
+		{"claimed key", p.credential().AccessKey, errReplacingWithClaimedKey},
+	} {
+		_, err = service.Run(t.Context(), Request{
+			URL: p.RelayURL, Operation: AddProfile, AccessKey: bad.key, Replacement: offer.Replacement(),
+		}, nil)
+		if err == nil || (bad.wantErr != nil && !errors.Is(err, bad.wantErr)) {
+			t.Fatalf("%s rejection = %v", bad.name, err)
+		}
+		rejected := setupRecovery(t, err)
+		if rejected.Action != RecoveryReplace || !rejected.SettingsChanged || rejected.Replacement() != offer.Replacement() ||
+			store.saved.onlyPairing() == nil || cancels != 0 {
+			t.Fatalf("%s lost conflict replacement offer: %+v cancels=%d", bad.name, rejected, cancels)
+		}
+	}
+
+	result, err := service.Run(t.Context(), Request{
+		URL: p.RelayURL, Operation: AddProfile, AccessKey: "manual-key", Replacement: offer.Replacement(),
+	}, nil)
+	if err != nil || result.RevocationPending || cancels != 1 || store.saved.onlyPairing() != nil {
+		t.Fatalf("conflict replacement commit failed: result=%+v err=%v cancels=%d pending=%v",
+			result, err, cancels, store.saved.onlyPairing())
+	}
+	if got := store.saved.Profiles[len(store.saved.Profiles)-1].AccessKey; got != "manual-key" {
+		t.Fatalf("installed key = %q, want manual-key", got)
+	}
+}
+
+func TestObservedKeyReplacementFencesChangesAfterOfferAndDuringDiscovery(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	editRelay := func(t *testing.T, s *Snapshot, key string) {
+		t.Helper()
+		next, err := s.ReplaceIdentity(s.onlyPairing().profile(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Config = next
+	}
+	for _, initialConflict := range []bool{false, true} {
+		prefix := "current"
+		if initialConflict {
+			prefix = "conflict"
+		}
+		for _, tc := range []struct {
+			name            string
+			beforeConfirm   func(*testing.T, *Snapshot)
+			duringDiscovery func(*testing.T, *Snapshot)
+			wantRecovery    RecoveryAction
+			wantPending     bool
+		}{
+			{
+				name: "profile edited before confirm",
+				beforeConfirm: func(t *testing.T, s *Snapshot) {
+					editRelay(t, s, "concurrent-key")
+				},
+				wantRecovery: RecoveryBlocked,
+				wantPending:  true,
+			},
+			{
+				name: "profile edited during discovery",
+				duringDiscovery: func(t *testing.T, s *Snapshot) {
+					editRelay(t, s, "concurrent-key")
+				},
+				wantRecovery: RecoveryBlocked,
+				wantPending:  true,
+			},
+			{
+				name: "full import during discovery",
+				duringDiscovery: func(_ *testing.T, s *Snapshot) {
+					s.importID = "imported-during-probe"
+				},
+				wantRecovery: RecoveryBlocked,
+				wantPending:  true,
+			},
+			{
+				name: "full import before confirm",
+				beforeConfirm: func(_ *testing.T, s *Snapshot) {
+					s.importID = "imported-before-confirm"
+				},
+				wantRecovery: RecoveryRestart,
+				wantPending:  false,
+			},
+		} {
+			t.Run(prefix+"/"+tc.name, func(t *testing.T) {
+				saved := pendingCredential(now)
+				p := saved.onlyPairing()
+				if initialConflict {
+					editRelay(t, &saved, "initial-edit")
+				}
+				store := &memoryStore{saved: saved}
+				discoveryCalls := 0
+				var expectedRevision string
+				service := New(Dependencies{
+					Store: store,
+					Now:   func() time.Time { return now },
+					Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+						if r.Method != http.MethodGet {
+							t.Fatalf("unexpected remote mutation %s %s", r.Method, r.URL)
+						}
+						discoveryCalls++
+						if tc.duringDiscovery != nil {
+							tc.duringDiscovery(t, &store.saved)
+							expectedRevision = store.saved.SettingsRevision()
+						}
+						return nil, errors.New("offline")
+					}),
+				})
+
+				_, err := service.Run(t.Context(), Request{URL: p.RelayURL, Operation: AddProfile, AccessKey: "manual"}, nil)
+				offer := setupRecovery(t, err)
+				if offer.Action != RecoveryReplace || offer.SettingsChanged != initialConflict {
+					t.Fatalf("unexpected offer: %+v", offer)
+				}
+
+				if tc.beforeConfirm != nil {
+					tc.beforeConfirm(t, &store.saved)
+				}
+				expectedRevision = store.saved.SettingsRevision()
+				_, err = service.Run(t.Context(), Request{
+					URL: p.RelayURL, Operation: AddProfile, AccessKey: "manual", Replacement: offer.Replacement(),
+				}, nil)
+				if !errors.Is(err, ErrSettingsChanged) {
+					t.Fatalf("confirm error = %v, want ErrSettingsChanged", err)
+				}
+				got := setupRecovery(t, err)
+				if got.Action != tc.wantRecovery || got.Replacement() != (KeyReplacement{}) {
+					t.Fatalf("recovery = %+v, want %s without reusable replacement", got, tc.wantRecovery)
+				}
+				if tc.beforeConfirm != nil && discoveryCalls != 0 {
+					t.Fatalf("preflight fence allowed %d discovery calls", discoveryCalls)
+				}
+				if store.saved.SettingsRevision() != expectedRevision || (store.saved.onlyPairing() != nil) != tc.wantPending {
+					t.Fatalf("stale replacement mutated settings or pairing state")
+				}
+			})
+		}
+	}
+}

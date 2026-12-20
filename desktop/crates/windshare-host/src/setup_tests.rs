@@ -68,8 +68,20 @@ fn paused_pairing_remains_recoverable_without_blocking_quit_or_other_shares() {
             assert_eq!(model.setup_settlement(&context.id), None, "{recovery:?}");
             if recovery == Some(SetupRecovery::Continue) {
                 assert_eq!(model.setup.resumable_pairing(), Some(&context));
+                assert_eq!(model.setup.replaceable_pairing(), Some(&context));
+            } else {
+                assert_eq!(model.setup.resumable_pairing(), None);
+                assert_eq!(model.setup.replaceable_pairing(), None);
             }
         }
+        let replace = Setup::Failed {
+            context: context.clone(),
+            recovery: Some(SetupRecovery::Replace),
+            suggest_access_key: false,
+            error: Failure::new("setup_replace", "unfinished pairing"),
+        };
+        assert_eq!(replace.resumable_pairing(), None);
+        assert_eq!(replace.replaceable_pairing(), Some(&context));
     }
 }
 

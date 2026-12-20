@@ -175,8 +175,16 @@ func (run *workflow) releaseForReplacement(ctx context.Context, saved Snapshot, 
 		}
 		return saved, err
 	}
-	if request.AccessKey != "" && pending.validity(saved) == pairingCurrent {
-		return Snapshot{}, &SetupError{Recovery: Recovery{Action: RecoveryReplace, RelayURL: request.URL, PairingReceipt: pending.receipt()}, cause: ErrPendingSetup}
+	if request.AccessKey != "" {
+		if validity := pending.validity(saved); validity != invalidatedByImport {
+			return Snapshot{}, &SetupError{Recovery: Recovery{
+				Action:          RecoveryReplace,
+				RelayURL:        request.URL,
+				SettingsChanged: validity == profileConflict,
+				PairingReceipt:  pending.receipt(),
+				revision:        saved.relayRevision(pending.RelayURL),
+			}, cause: ErrPendingSetup}
+		}
 	}
 	if !request.Anonymous || !pending.matches(request) || !pending.GuestAvailable {
 		return Snapshot{}, ErrPendingSetup

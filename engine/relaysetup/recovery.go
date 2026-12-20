@@ -36,16 +36,20 @@ func (action RecoveryAction) AllowsCleanup() bool {
 }
 
 type Recovery struct {
-	Action   RecoveryAction
-	RelayURL string
+	Action          RecoveryAction
+	RelayURL        string
+	SettingsChanged bool
 	PairingReceipt
+	revision pairingRevision
 }
 
-// KeyReplacement binds a choice to the exact acquisition shown to the user.
-// A failed switch can retain existing cleanup rights, but cannot create them.
+// KeyReplacement binds a choice to the exact acquisition and relay revision
+// shown to the user. A failed switch can retain existing cleanup rights, but
+// cannot create them.
 type KeyReplacement struct {
-	target PairingReceipt
-	source RecoveryAction
+	target   PairingReceipt
+	source   RecoveryAction
+	revision pairingRevision
 }
 
 func (r Recovery) Replacement() KeyReplacement {
@@ -54,7 +58,7 @@ func (r Recovery) Replacement() KeyReplacement {
 	}
 	switch r.Action {
 	case RecoveryContinue, RecoveryReplace:
-		return KeyReplacement{target: r.PairingReceipt, source: r.Action}
+		return KeyReplacement{target: r.PairingReceipt, source: r.Action, revision: r.revision}
 	default:
 		return KeyReplacement{}
 	}
@@ -67,6 +71,16 @@ func (k KeyReplacement) OwnedReceipt() PairingReceipt {
 		return k.target
 	}
 	return PairingReceipt{}
+}
+
+// expectedRevision returns the relay revision the caller confirmed against.
+// A zero revision falls back to the pairing's baseline so callers that only
+// hold an acquisition receipt still require an unchanged profile.
+func (k KeyReplacement) expectedRevision(pending *PendingSetup) pairingRevision {
+	if k.revision.profile != "" {
+		return k.revision
+	}
+	return pending.RelayRevision
 }
 
 // SetupError carries the workflow's last transaction outcome to its caller.
@@ -115,6 +129,7 @@ type recoveryStore struct {
 	Store
 	url      string
 	recovery Recovery
+	validity pairingValidity
 	isolated []RecordIssue
 }
 
@@ -151,11 +166,19 @@ func (store *recoveryStore) observe(saved Snapshot) {
 	store.isolated = saved.isolated
 	pending := saved.PendingFor(store.url)
 	if pending == nil {
+		store.validity = pairingCurrent
 		store.recovery = Recovery{Action: RecoveryRestart, RelayURL: store.url}
 		return
 	}
-	store.recovery = Recovery{RelayURL: pending.RelayURL, PairingReceipt: pending.receipt(), Action: RecoveryContinue}
-	if pending.validity(saved) != pairingCurrent {
+	store.validity = pending.validity(saved)
+	store.recovery = Recovery{
+		RelayURL:        pending.RelayURL,
+		SettingsChanged: store.validity == profileConflict,
+		PairingReceipt:  pending.receipt(),
+		Action:          RecoveryContinue,
+		revision:        saved.relayRevision(pending.RelayURL),
+	}
+	if store.validity != pairingCurrent {
 		store.recovery.Action = RecoveryCancel
 	}
 }
@@ -170,7 +193,8 @@ func (store *recoveryStore) outcome(acquired PairingReceipt, replacement KeyRepl
 	switch {
 	case replacement.target.OperationID != "" && r.PairingReceipt != replacement.target:
 		r.Action = RecoveryBlocked
-	case replacement.source == RecoveryReplace && r.Action == RecoveryContinue:
+	case replacement.source == RecoveryReplace && store.validity != invalidatedByImport &&
+		replacement.revision.profile != "" && r.revision == replacement.revision:
 		r.Action = RecoveryReplace
 	case r.OperationID != acquired.OperationID:
 		r.Action = RecoveryBlocked

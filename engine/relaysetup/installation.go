@@ -2,6 +2,7 @@ package relaysetup
 
 import (
 	"context"
+	"errors"
 
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -52,6 +53,13 @@ func (run *workflow) install(ctx context.Context, observed Snapshot, candidate r
 	return result, nil
 }
 
+func replacementSettingsChangedErr(replacement KeyReplacement) error {
+	if replacement.source == RecoveryContinue {
+		return errSettingsChangedWhilePending
+	}
+	return errSettingsChangedBeforePending
+}
+
 // Discovery can run concurrently with a second client finishing the pairing.
 // Commit the key and retire the exact checkpoint in the same local transaction.
 func (run *workflow) replacePairing(ctx context.Context, saved Snapshot, request Request) (Result, error) {
@@ -59,11 +67,14 @@ func (run *workflow) replacePairing(ctx context.Context, saved Snapshot, request
 	if !pending.matches(request) {
 		return Result{}, ErrSetupSuperseded
 	}
-	switch pending.validity(saved) {
-	case invalidatedByImport:
+	if pending.validity(saved) == invalidatedByImport {
 		return Result{}, run.retireInvalidated(ctx, pending, request)
-	case profileConflict:
-		return Result{}, errSettingsChangedWhilePending
+	}
+	expected := request.Replacement.expectedRevision(pending)
+	if saved.relayRevision(pending.RelayURL) != expected {
+		run.dependencies.Log.Info("relay_pairing_replacement_stale", "operation_id", pending.OperationID,
+			"phase", pending.phase.stage(), "source", request.Replacement.source, "stage", "preflight")
+		return Result{}, replacementSettingsChangedErr(request.Replacement)
 	}
 	profile := run.manualProfile(ctx, saved, request)
 	var abandoned *PendingSetup
@@ -72,8 +83,10 @@ func (run *workflow) replacePairing(ctx context.Context, saved Snapshot, request
 		if !active.matches(request) {
 			return ErrSetupSuperseded
 		}
-		if active.RelayRevision != pending.RelayRevision || pending.validity(*current) != pairingCurrent {
-			return errSettingsChangedWhilePending
+		if active.RelayRevision != pending.RelayRevision ||
+			active.validity(*current) == invalidatedByImport ||
+			current.relayRevision(active.RelayURL) != expected {
+			return replacementSettingsChangedErr(request.Replacement)
 		}
 		if active.credential().AccessKey == request.AccessKey {
 			return errReplacingWithClaimedKey
@@ -89,6 +102,10 @@ func (run *workflow) replacePairing(ctx context.Context, saved Snapshot, request
 		return err
 	})
 	if err != nil {
+		if errors.Is(err, ErrSettingsChanged) {
+			run.dependencies.Log.Info("relay_pairing_replacement_stale", "operation_id", pending.OperationID,
+				"phase", pending.phase.stage(), "source", request.Replacement.source, "stage", "commit")
+		}
 		return Result{}, err
 	}
 

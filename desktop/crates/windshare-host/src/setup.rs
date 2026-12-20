@@ -222,6 +222,21 @@ impl Setup {
     pub const fn resumable_pairing(&self) -> Option<&SetupContext> {
         if let Self::Failed {
             context,
+            recovery: Some(SetupRecovery::Continue),
+            ..
+        } = self
+        {
+            Some(context)
+        } else {
+            None
+        }
+    }
+
+    /// True when a failed setup can be superseded in place by submitting an
+    /// access key against the shown pairing receipt.
+    pub const fn replaceable_pairing(&self) -> Option<&SetupContext> {
+        if let Self::Failed {
+            context,
             recovery: Some(SetupRecovery::Continue | SetupRecovery::Replace),
             ..
         } = self

@@ -212,7 +212,8 @@ func TestDesktopPausedPairingAllowsAnotherRelayAndExplicitKeySwitchAfterRestart(
 	submitPairing(t, restarted, a)
 	restarted.work.Wait()
 	offer := restarted.snapshot().Setup
-	if offer.Recovery != relaysetup.RecoveryReplace || offer.replacement.Target() != receipt || cancellations.Load() != 0 {
+	if offer.Recovery != relaysetup.RecoveryReplace || offer.Error == nil || offer.Error.Code != "setup_replace" ||
+		offer.replacement.Target() != receipt || cancellations.Load() != 0 {
 		t.Fatal("ordinary key submission should expose only an explicit replacement", offer)
 	}
 	a.ID, a.ReplaceSetupID, a.AccessKey = "invalid", offer.ID, "invalid key"
@@ -296,5 +297,82 @@ func TestDesktopProfileConflictKeepsCancelRecoveryAfterRelayRemoval(t *testing.T
 	if err != nil || app.snapshot().Setup.State != "cancelled" || cancels.Load() != 1 || saved.PendingFor(relay.URL) != nil {
 		t.Fatalf("cancel_setup did not retire conflicting pairing: state=%+v cancels=%d pending=%+v err=%v",
 			app.snapshot().Setup, cancels.Load(), saved.PendingFor(relay.URL), err)
+	}
+}
+
+func TestDesktopProfileConflictAllowsExplicitKeyReplacementAfterRelayRemoval(t *testing.T) {
+	var installs, cancels atomic.Int32
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := "http://" + r.Host
+		var reply any
+		switch r.URL.Path {
+		case "/.well-known/windshare":
+			reply = map[string]any{"version": 1, "access": "restricted", "relay_url": origin, "console_url": origin}
+		case "/api/enrollments":
+			reply = map[string]any{"enrollment_id": "reauth", "user_code": "CODE", "verification_uri_complete": origin + "/approve", "expires_at": time.Now().Add(time.Minute).UnixMilli(), "interval_ms": 1000}
+		case "/api/enrollments/claim":
+			reply = map[string]string{"credential_id": "new-device", "access_key": "claimed-key"}
+		case "/api/enrollments/installed":
+			installs.Add(1)
+			reply = "unexpected response"
+		case "/api/enrollments/cancel":
+			cancels.Add(1)
+			reply = struct{}{}
+		default:
+			t.Errorf("unexpected setup endpoint %s", r.URL.Path)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(reply)
+	}))
+	defer relay.Close()
+
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	if err := store.Replace(relayconfig.Config{
+		Profiles: []relayprofile.Candidate{{PublicURL: relay.URL, AccessKey: "old-key"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app := pairingApp(t, store, relaysetup.Dependencies{})
+	submitPairing(t, app, SetupInput{ID: "reauth", RelayURL: relay.URL, RelayOperation: relaysetup.AuthorizeDevice})
+	app.work.Wait()
+	paused := app.snapshot().Setup
+	if paused.Recovery != relaysetup.RecoveryContinue || installs.Load() != 1 {
+		t.Fatalf("reauthorization did not pause during installation: %+v installs=%d", paused, installs.Load())
+	}
+
+	submitPairing(t, app, SetupInput{ID: "remove", Preference: &relayconfig.PreferenceEdit{Action: "remove", Value: relay.URL}})
+	app.work.Wait()
+	if view := app.snapshot().Setup; !view.RelayRemoved {
+		t.Fatalf("relay removal did not commit: %+v", view)
+	}
+
+	// Submitting an access key after removing the relay must offer an explicit
+	// conflict replacement instead of trapping desktop in RecoveryBlocked.
+	submitPairing(t, app, SetupInput{ID: "add-key", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile, AccessKey: "manual-key"})
+	app.work.Wait()
+	offer := app.snapshot().Setup
+	if offer.Recovery != relaysetup.RecoveryReplace || offer.Error == nil || offer.Error.Code != "setup_replace_conflict" ||
+		offer.replacement.Target() != paused.receipt || cancels.Load() != 0 {
+		t.Fatalf("profile conflict key submit did not offer conflict replacement: %+v cancels=%d", offer, cancels.Load())
+	}
+
+	// A rejected replacement key keeps the conflict replacement offer intact.
+	submitPairing(t, app, SetupInput{ID: "bad-key", ReplaceSetupID: offer.ID, RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile, AccessKey: "invalid key"})
+	app.work.Wait()
+	rejected := app.snapshot().Setup
+	if rejected.Recovery != relaysetup.RecoveryReplace || rejected.replacement != offer.replacement ||
+		rejected.Error == nil || rejected.Error.Code == "setup_replace_conflict" || cancels.Load() != 0 {
+		t.Fatalf("rejected conflict replacement lost offer: %+v cancels=%d", rejected, cancels.Load())
+	}
+
+	// Confirming with a valid key commits the profile and retires the old pairing.
+	submitPairing(t, app, SetupInput{ID: "confirm-key", ReplaceSetupID: rejected.ID, RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile, AccessKey: "manual-key"})
+	app.work.Wait()
+	done := app.snapshot().Setup
+	saved, err := (relaysetup.FileStore{Settings: store}).Load()
+	if err != nil || !done.RelaySaved || done.RevocationPending || cancels.Load() != 1 ||
+		saved.PendingFor(relay.URL) != nil || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "manual-key" {
+		t.Fatalf("conflict replacement failed: view=%+v cancels=%d profiles=%+v pending=%v err=%v",
+			done, cancels.Load(), saved.Profiles, saved.PendingFor(relay.URL), err)
 	}
 }

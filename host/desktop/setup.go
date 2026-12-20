@@ -399,6 +399,12 @@ func setupFailure(err error) *Failure {
 		return result
 	}
 	if setupErr, ok := errors.AsType[*relaysetup.SetupError](err); ok && setupErr.Recovery.Action == relaysetup.RecoveryReplace && errors.Is(err, relaysetup.ErrPendingSetup) {
+		if setupErr.Recovery.SettingsChanged {
+			return &Failure{
+				Code:    "setup_replace_conflict",
+				Message: "This relay has an outdated pairing after settings changed. Switch to this key, or clear the key to cancel the old pairing.",
+			}
+		}
 		return &Failure{Code: "setup_replace", Message: "This relay has an unfinished pairing. Clear the key to resume it, or switch to this key."}
 	}
 	switch {

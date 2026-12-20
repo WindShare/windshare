@@ -191,6 +191,7 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
 			"operation", request.Operation, "operation_id", recovery.OperationID, "resume_count", recovery.ResumeCount,
 			"relay_url", recovery.RelayURL, "recovery", recovery.Action,
+			"settings_changed", recovery.SettingsChanged,
 			"suggest_access_key", failure.SuggestAccessKey(), "reason", resultErr)
 		resultErr = failure
 	}

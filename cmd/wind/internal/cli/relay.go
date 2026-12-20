@@ -426,6 +426,9 @@ func interruptedRelaySetupHint(recovery relaysetup.Recovery, windows bool) strin
 	case relaysetup.RecoveryRetryCancel:
 		return "Cancellation is unfinished; run " + cancelCmd + " to finish it."
 	case relaysetup.RecoveryBlocked, relaysetup.RecoveryReplace:
+		if recovery.SettingsChanged {
+			return "Run " + cancelCmd + " to cancel the saved setup, then run the same command again."
+		}
 		return "Finish the pending setup for " + recovery.RelayURL + ", or cancel it with: " + cancelCmd
 	default:
 		return "Setup state could not be confirmed."

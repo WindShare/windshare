@@ -126,7 +126,7 @@ fn relay_action_for(
     if setup.requires_cancellation() && setup.context().is_some_and(matches) {
         return RelayAction::CancelFirst;
     }
-    let Some(pairing) = setup.resumable_pairing() else {
+    let Some(pairing) = setup.replaceable_pairing() else {
         return RelayAction::Connect;
     };
     if !matches(pairing) || access_key.is_empty() {
