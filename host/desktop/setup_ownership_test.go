@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -359,6 +360,121 @@ func TestEndedSharePreservesNonPausedSetupStatesAndOtherScopes(t *testing.T) {
 			if got := app.snapshot().Setup; got.State != "failed" || got.OperationID != owner {
 				t.Fatalf("stopping unrelated share cleared owner=%q setup: %+v", owner, got)
 			}
+		}
+	})
+}
+
+func TestGuestSetupSessionPairingLifecycle(t *testing.T) {
+	t.Run("clears_superseded_pairing_after_guest_save", func(t *testing.T) {
+		app, _, _ := fixture(t)
+		blockedPairingShare(t, app, "share:1")
+		approvalReady := make(chan struct{})
+		app.deps.setup = func(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
+			switch {
+			case input.ID == "park-other":
+				return SetupResult{receipt: relaysetup.PairingReceipt{OperationID: "other-enrollment"}, RelayURL: input.RelayURL}, errors.New("offline")
+			case !input.Anonymous:
+				progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
+					Source: relaysetup.ApprovalNew, GuestAvailable: true,
+					VerificationURL: "https://console.example/approve", UserCode: "ABCD-EFGH",
+				}})
+				close(approvalReady)
+				<-ctx.Done()
+				return SetupResult{RelayURL: input.RelayURL, receipt: relaysetup.PairingReceipt{OperationID: "guest-replaced"}}, ctx.Err()
+			default:
+				if input.replacement != (relaysetup.KeyReplacement{}) {
+					t.Errorf("guest retry populated KeyReplacement: %+v", input.replacement)
+				}
+				return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
+			}
+		}
+		var stoppedMu sync.Mutex
+		var stopped []string
+		app.deps.stopSetup = func(_ context.Context, receipt relaysetup.PairingReceipt, _ relaysetup.StopReason) error {
+			stoppedMu.Lock()
+			stopped = append(stopped, receipt.OperationID)
+			stoppedMu.Unlock()
+			return nil
+		}
+
+		if r := app.execute(pairingRequest("park-other", "share:1", "https://other.example", "")); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+
+		if r := app.execute(pairingRequest("guest-flow", "share:1", "https://open.example", "")); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		<-approvalReady
+		if r := app.execute(Request{Command: "guest_setup", SetupID: "guest-flow"}); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+
+		if view := app.snapshot().Setup; view.State != "finished" || !view.RelaySaved {
+			t.Fatalf("guest setup did not finish cleanly: %+v", view)
+		}
+		app.mu.Lock()
+		_, guestResidual := app.pairings["guest-replaced"]
+		_, otherKept := app.pairings["other-enrollment"]
+		app.mu.Unlock()
+		if guestResidual || !otherKept {
+			t.Fatalf("unexpected session pairings after guest save: guestResidual=%v otherKept=%v", guestResidual, otherKept)
+		}
+
+		if r := app.execute(Request{Command: "cancel", OperationID: "share:1"}); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		if err := app.close().Err; err != nil {
+			t.Fatal(err)
+		}
+		if len(stopped) != 1 || stopped[0] != "other-enrollment" {
+			t.Fatalf("expected cleanup only for unrelated pairing, got %v", stopped)
+		}
+	})
+
+	t.Run("retains_pairing_when_guest_save_fails", func(t *testing.T) {
+		app, _, _ := fixture(t)
+		blockedPairingShare(t, app, "share:1")
+		approvalReady := make(chan struct{})
+		app.deps.setup = func(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
+			if !input.Anonymous {
+				progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
+					Source: relaysetup.ApprovalNew, GuestAvailable: true,
+					VerificationURL: "https://console.example/approve", UserCode: "ABCD-EFGH",
+				}})
+				close(approvalReady)
+				<-ctx.Done()
+				return SetupResult{RelayURL: input.RelayURL, receipt: relaysetup.PairingReceipt{OperationID: "guest-unsettled"}}, ctx.Err()
+			}
+			return SetupResult{}, errors.New("store unavailable")
+		}
+		var stopped []relaysetup.PairingReceipt
+		var reasons []relaysetup.StopReason
+		app.deps.stopSetup = func(_ context.Context, receipt relaysetup.PairingReceipt, reason relaysetup.StopReason) error {
+			stopped = append(stopped, receipt)
+			reasons = append(reasons, reason)
+			return nil
+		}
+
+		if r := app.execute(pairingRequest("guest-fail", "share:1", "https://open.example", "")); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		<-approvalReady
+		if r := app.execute(Request{Command: "guest_setup", SetupID: "guest-fail"}); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+
+		if view := app.snapshot().Setup; view.State != "failed" {
+			t.Fatalf("expected failed guest setup, got %+v", view)
+		}
+		if err := app.close().Err; err != nil {
+			t.Fatal(err)
+		}
+		if len(stopped) != 1 || stopped[0].OperationID != "guest-unsettled" || reasons[0] != relaysetup.ApplicationShutdown {
+			t.Fatalf("shutdown lost cleanup for unsettled guest pairing: stopped=%+v reasons=%v", stopped, reasons)
 		}
 	})
 }

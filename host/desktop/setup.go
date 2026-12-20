@@ -17,14 +17,24 @@ import (
 type SetupInput struct {
 	confirmConsole relaysetup.ConfirmConsole
 	replacement    relaysetup.KeyReplacement
-	ReplaceSetupID string                      `json:"replace_setup_id,omitempty"`
-	Anonymous      bool                        `json:"anonymous,omitempty"`
-	ID             string                      `json:"id"`
-	RelayURL       string                      `json:"relay_url"`
-	FrontURL       string                      `json:"front_url"`
-	AccessKey      string                      `json:"access_key,omitempty"`
-	RelayOperation relaysetup.Operation        `json:"relay_operation,omitempty"`
-	Preference     *relayconfig.PreferenceEdit `json:"preference,omitempty"`
+	// Guest retry retires the interrupted pairing via anonymous setup rather
+	// than KeyReplacement; keep its ID until the anonymous save commits.
+	guestReplacedID string
+	ReplaceSetupID  string                      `json:"replace_setup_id,omitempty"`
+	Anonymous       bool                        `json:"anonymous,omitempty"`
+	ID              string                      `json:"id"`
+	RelayURL        string                      `json:"relay_url"`
+	FrontURL        string                      `json:"front_url"`
+	AccessKey       string                      `json:"access_key,omitempty"`
+	RelayOperation  relaysetup.Operation        `json:"relay_operation,omitempty"`
+	Preference      *relayconfig.PreferenceEdit `json:"preference,omitempty"`
+}
+
+func (input SetupInput) replacedPairingID() string {
+	if id := input.replacement.Target().OperationID; id != "" {
+		return id
+	}
+	return input.guestReplacedID
 }
 
 type SetupResult struct {
@@ -322,10 +332,11 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.setup.guestRequested = false
 	ownerCommitted := err == nil && result.RelaySaved
 	recovery, suggestAccessKey := setupRecovery(result, err)
-	a.recordPairingLocked(result, recovery, input.replacement.Target())
+	a.recordPairingLocked(result, recovery, input.replacedPairingID())
 	if guestRequested && !ownerCommitted && !a.closing {
 		input.Anonymous = true
 		input.FrontURL = ""
+		input.guestReplacedID = result.receipt.OperationID
 		a.startSetupAttemptLocked(input, stepGuest)
 		a.mu.Unlock()
 		return
@@ -578,9 +589,9 @@ type sessionPairing struct {
 	onExit  relaysetup.StopReason
 }
 
-func (a *Application) recordPairingLocked(result SetupResult, recovery relaysetup.RecoveryAction, replacement relaysetup.PairingReceipt) {
+func (a *Application) recordPairingLocked(result SetupResult, recovery relaysetup.RecoveryAction, replacedPairingID string) {
 	if result.RelaySaved {
-		delete(a.pairings, replacement.OperationID)
+		delete(a.pairings, replacedPairingID)
 	}
 	receipt := result.receipt
 	id := receipt.OperationID
