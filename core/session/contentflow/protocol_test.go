@@ -2,6 +2,7 @@ package contentflow
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -559,13 +560,17 @@ func TestBorrowedFragmentsMatchCopyFragments(t *testing.T) {
 	block := bindEncodedBlock(object)
 	op := protocolsession.OperationID(17)
 
-	copied, err := block.fragments(op)
+	copied, err := FragmentRecord(op, object)
 	if err != nil {
-		t.Fatalf("fragments: %v", err)
+		t.Fatal(err)
 	}
-	borrowed, err := block.borrowedFragments(op)
+	var borrowed []protocolsession.Message
+	err = emitBlockPayload(t.Context(), op, block, func(_ context.Context, message protocolsession.Message) error {
+		borrowed = append(borrowed, message)
+		return nil
+	})
 	if err != nil {
-		t.Fatalf("borrowedFragments: %v", err)
+		t.Fatal(err)
 	}
 	if len(borrowed) != len(copied) {
 		t.Fatalf("fragment count = %d, want %d", len(borrowed), len(copied))

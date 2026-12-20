@@ -1,6 +1,7 @@
 package contentflow
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/content/records"
+	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
 func TestSharedBlockCacheCloseCancelsAndJoinsLoader(t *testing.T) {
@@ -323,5 +325,67 @@ func TestSharedBlockCacheExportedGetIsolatesCommittedSource(t *testing.T) {
 	exported[0] ^= 0xff
 	if string(block.source.Clone()) != "owned-block-bytes" {
 		t.Fatal("mutating exported Get result mutated cached payload")
+	}
+}
+
+func TestBorrowedDeliverySurvivesEvictionAndPeerCancellation(t *testing.T) {
+	const size = MaxFragmentPayloadBytes + 1
+	descriptor := flowDescriptor(t, 2*catalog.MinChunkSize)
+	budget, err := NewProcessCacheBudget(size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := NewSharedBlockCache(descriptor.ShareInstance(), size, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	load := func(index uint64, value byte) encodedBlock {
+		t.Helper()
+		key, err := NewBlockCacheKey(descriptor, index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, err := cache.loadBlock(t.Context(), key, func(context.Context) ([]byte, error) {
+			return bytes.Repeat([]byte{value}, size), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return block
+	}
+	const original = 0x37
+	first := load(0, original)
+	second := load(0, 0)
+	if second.recordID != first.recordID {
+		t.Fatal("second recipient missed the shared block")
+	}
+	// Interleave the two sends at a fragment boundary, while the first
+	// recipient still holds a message backed by the evicted block.
+	peer, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	emitted := 0
+	cancelPeer := func(_ context.Context, msg protocolsession.Message) error {
+		emitted++
+		load(1, 0xab)
+		cancel()
+		if !msg.BodyEqualAt(FragmentHeaderBytes, bytes.Repeat([]byte{original}, MaxFragmentPayloadBytes)) {
+			t.Fatal("eviction changed the queued fragment")
+		}
+		return nil
+	}
+	var received []byte
+	err = emitBlockPayload(t.Context(), 1, first, func(_ context.Context, msg protocolsession.Message) error {
+		if len(received) == 0 {
+			err := emitBlockPayload(peer, 2, second, cancelPeer)
+			if !errors.Is(err, context.Canceled) || emitted != 1 {
+				t.Fatalf("peer canceled after %d fragments: %v", emitted, err)
+			}
+		}
+		received = append(received, msg.Body()[FragmentHeaderBytes:]...)
+		return nil
+	})
+	if err != nil || !bytes.Equal(received, bytes.Repeat([]byte{original}, size)) {
+		t.Fatalf("suspended recipient lost its payload: %v", err)
 	}
 }
