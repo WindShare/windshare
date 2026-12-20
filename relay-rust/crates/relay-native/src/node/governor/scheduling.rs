@@ -1,5 +1,6 @@
 use super::contention::{Candidates, Episodes, Pressure, Sample};
-use super::handoff::{Destination, Eligibility, WriterId};
+use super::handoff::{Allocation, Destination, Turn, WriterId};
+use super::pacing::CATCH_UP_WINDOW;
 use super::priority_ledger::PriorityLedger;
 use super::{
     Bandwidth, ClassChanges, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service,
@@ -31,8 +32,25 @@ struct Lane {
     writer: WriterId,
     heads: VecDeque<u64>,
     unclaimed: usize,
-    last_reservation: Option<Instant>,
+    participation: Option<Participation>,
     queued: bool,
+}
+
+/// A reserved slot can span several refills before its actor gets CPU time.
+/// Cap that evidence at the same backlog the pacer can catch up. Once the
+/// actor takes the last grant only its short socket handoff remains.
+struct Participation {
+    issued: Instant,
+    until: Instant,
+}
+
+impl Participation {
+    fn reserved(issued: Instant) -> Self {
+        Self {
+            issued,
+            until: issued + CATCH_UP_WINDOW,
+        }
+    }
 }
 
 impl Lane {
@@ -60,7 +78,7 @@ pub(super) struct State {
     classified: u64,
     class_revision: u64,
     candidates: Candidates,
-    turn: PublicTurn,
+    turns: PublicTurns,
     episodes: Episodes,
     pub(super) ledger: PriorityLedger,
     // Grants and closing tails share one buffer until the reporter takes ownership.
@@ -71,25 +89,50 @@ pub(super) struct State {
 /// has missed a turn. The next allocation can. Keep those writers out of the
 /// scheduler's demand queue and retire their votes together on that boundary.
 #[derive(Default)]
-struct PublicTurn {
-    issued: Option<Instant>,
+struct PublicTurns {
+    current: Option<Turn>,
     drained: BTreeSet<u64>,
 }
 
-impl PublicTurn {
-    fn reserve(&mut self, now: Instant) {
-        if self.issued != Some(now) {
-            self.issued = Some(now);
+impl PublicTurns {
+    fn allocate(&mut self, lane: &mut Lane, reporting: Option<Issuer>, now: Instant) -> Allocation {
+        let Some(issuer) = reporting else {
+            return Allocation::Unmetered(now);
+        };
+        let priority_account = match (lane.class, lane.attribution) {
+            (Class::Owner, _) => return Allocation::Unmetered(now),
+            (
+                Class::Priority,
+                Attribution::Account {
+                    issuer: actual,
+                    account,
+                    ..
+                },
+            ) if issuer == actual => Some(account),
+            _ => None,
+        };
+        let turn = self
+            .current
+            .map_or_else(|| Turn::first(now), |last| last.following(now));
+        if !self.is_current(now) {
             self.drained.clear();
+            self.current = Some(turn);
+        }
+        lane.participation = Some(Participation::reserved(now));
+        Allocation::Public {
+            turn,
+            priority_account,
         }
     }
 
-    fn includes(&self, lane: &Lane, cutoff: Option<Instant>) -> bool {
-        // In a burst a full socket may span several allocations before the
-        // actor gets to run. Only new reservations renew that socket grace.
-        lane.last_reservation.is_some_and(|issued| {
-            Some(issued) == self.issued || cutoff.is_none_or(|at| issued > at)
-        })
+    fn is_current(&self, issued: Instant) -> bool {
+        self.current.is_some_and(|turn| turn.issued == issued)
+    }
+
+    fn includes(&self, lane: &Lane, now: Instant) -> bool {
+        lane.participation
+            .as_ref()
+            .is_some_and(|vote| self.is_current(vote.issued) || now < vote.until)
     }
 }
 
@@ -106,7 +149,7 @@ impl State {
             classified: 0,
             class_revision: 0,
             candidates: Candidates::default(),
-            turn: PublicTurn::default(),
+            turns: PublicTurns::default(),
             episodes: Episodes::new(TICK),
             ledger: PriorityLedger::default(),
             pending_priority: Vec::new(),
@@ -143,7 +186,7 @@ impl State {
                 writer,
                 heads: VecDeque::new(),
                 unclaimed: 0,
-                last_reservation: None,
+                participation: None,
                 queued: false,
             },
         );
@@ -204,7 +247,7 @@ impl State {
             return;
         }
         if !was_active {
-            self.turn.drained.remove(&id);
+            self.turns.drained.remove(&id);
             self.active_lanes.insert(id);
         }
         self.writers[&lane.writer]
@@ -292,7 +335,7 @@ impl State {
                 }
                 // Full write windows can temporarily withdraw every head. They
                 // may bridge a contest but cannot establish new saturation.
-                Ok(None) if self.active_lanes.len() + self.turn.drained.len() <= 1 => {
+                Ok(None) if self.active_lanes.len() + self.turns.drained.len() <= 1 => {
                     break Pressure::Idle;
                 }
                 Err(Unavailable::Bandwidth(bytes)) => {
@@ -327,13 +370,9 @@ impl State {
                     .writers
                     .get_mut(&lane.writer)
                     .expect("live destination");
-                let eligibility = Eligibility::classify(lane.class, lane.attribution, reporting);
-                writer.grant(id, eligibility, bytes, now);
-                if !matches!(eligibility, Eligibility::Unmetered) {
-                    self.turn.reserve(now);
-                    lane.last_reservation = Some(now);
-                    public_reserved = true;
-                }
+                let allocation = self.turns.allocate(lane, reporting, now);
+                public_reserved |= matches!(allocation, Allocation::Public { .. });
+                writer.grant(id, bytes, allocation);
                 if caller != Some(lane.writer) {
                     writer.wake.notify_one();
                 }
@@ -348,7 +387,7 @@ impl State {
         };
         // A single live lane cannot start a contest. A previous rotation or
         // an outstanding handoff still needs its closing observation.
-        if self.active_lanes.len() + self.turn.drained.len() <= 1 && self.episodes.is_empty() {
+        if self.active_lanes.len() + self.turns.drained.len() <= 1 && self.episodes.is_empty() {
             return;
         }
         let accounts = if self.episodes.needs_candidates(pressure, at.monotonic) {
@@ -374,12 +413,8 @@ impl State {
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
         self.candidates.clear();
-        let handoff_cutoff = now.checked_sub(TICK);
         let mut consider = |lane: &Lane| {
-            // Taking a grant transfers its capacity reservation into WritePermit.
-            // Neither a full socket window nor the claim itself breaks service.
-            // Only another grant can renew the grace period for a blocked lane.
-            if self.turn.includes(lane, handoff_cutoff)
+            if self.turns.includes(lane, now)
                 || lane
                     .heads
                     .front()
@@ -401,7 +436,7 @@ impl State {
                 consider(&self.lanes[id]);
             }
             if self.episodes.competing() {
-                for id in &self.turn.drained {
+                for id in &self.turns.drained {
                     consider(&self.lanes[id]);
                 }
             }
@@ -434,26 +469,38 @@ impl State {
         debug_assert!(self.active_lanes.contains(&id));
         lane.unclaimed -= 1;
         let backlogged = lane.is_active();
-        let contested = !matches!(grant.eligibility, Eligibility::Unmetered) && {
-            let account = match grant.eligibility {
-                Eligibility::Priority(account) => Some(account),
-                _ => None,
-            };
-            self.episodes.claim(
-                grant.issued,
-                account,
-                backlogged,
-                &mut self.pending_priority,
-                |span, output| {
-                    self.ledger.debit(span, output);
-                },
-            )
+        let handoff = match grant.allocation {
+            Allocation::Unmetered(_) => None,
+            Allocation::Public {
+                turn,
+                priority_account,
+            } => self
+                .episodes
+                .claim(
+                    turn,
+                    priority_account,
+                    backlogged,
+                    &mut self.pending_priority,
+                    |span, output| self.ledger.debit(span, output),
+                )
+                .map(|until| Participation {
+                    issued: turn.issued,
+                    until,
+                }),
         };
+        // A FIFO claim cannot retire a later reservation still with the actor.
+        if lane.unclaimed == 0 {
+            lane.participation = handoff;
+        }
         if !backlogged {
-            if contested && self.turn.issued == Some(grant.issued) {
-                self.turn.drained.insert(id);
+            if lane
+                .participation
+                .as_ref()
+                .is_some_and(|vote| self.turns.is_current(vote.issued))
+            {
+                self.turns.drained.insert(id);
             } else {
-                lane.last_reservation = None;
+                lane.participation = None;
             }
             self.active_lanes.remove(&id);
             if destination.residents == 1 {
@@ -470,14 +517,14 @@ impl State {
     pub(super) fn reset(&mut self) {
         self.scheduler = Scheduler::new(MAX_SESSIONS, MAX_FRAME);
         self.active_lanes.clear();
-        self.turn = PublicTurn::default();
+        self.turns = PublicTurns::default();
         for session in self.sessions.values_mut() {
             session.directions.clear();
         }
         for lane in self.lanes.values_mut() {
             lane.heads.clear();
             lane.unclaimed = 0;
-            lane.last_reservation = None;
+            lane.participation = None;
             lane.queued = false;
         }
         for destination in self.writers.values_mut() {
@@ -489,7 +536,7 @@ impl State {
     pub(super) fn remove(&mut self, id: u64) -> bool {
         let lane = self.lanes.remove(&id).expect("live lane");
         let was_active = lane.is_active();
-        let bridging = !was_active && self.turn.drained.remove(&id);
+        let bridging = !was_active && self.turns.drained.remove(&id);
         if was_active {
             debug_assert!(self.active_lanes.contains(&id));
             self.active_lanes.remove(&id);

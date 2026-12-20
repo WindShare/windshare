@@ -49,6 +49,7 @@ const fn is_paced(paced_public: bool, class: Class) -> bool {
 pub(super) struct CreditWait {
     missing: u128,
     rate: u64,
+    frame_bytes: u64,
 }
 
 impl CreditWait {
@@ -56,10 +57,26 @@ impl CreditWait {
         self.rate != 0 && elapsed.as_nanos().saturating_mul(u128::from(self.rate)) <= self.missing
     }
 
-    fn for_bucket(pacing: &Pacing, cost: u128) -> Option<Self> {
+    pub(super) fn covers_pump(self, elapsed: Duration, pump: Duration) -> bool {
+        // Slow frames can take many pumps to earn. Allow the bucket's
+        // ordinary catch-up credit, but never an extra frame's worth of
+        // lateness on a fast link. Use the full frame cost so a poll just
+        // before it becomes affordable cannot shrink the allowance.
+        let frame = u128::from(self.frame_bytes) * CREDIT_PER_BYTE;
+        let slack = if frame > u128::from(self.rate) * CATCH_UP_WINDOW.as_nanos() {
+            CATCH_UP_WINDOW.max(pump)
+        } else {
+            pump
+        };
+        self.covers(elapsed.saturating_sub(slack))
+    }
+
+    fn for_bucket(pacing: &Pacing, bytes: u64) -> Option<Self> {
+        let cost = u128::from(bytes) * CREDIT_PER_BYTE;
         let bucket = pacing.bucket.as_ref()?;
         (bucket.credit < cost).then(|| Self {
             missing: cost - bucket.credit,
+            frame_bytes: bytes,
             rate: bucket.bytes_per_second,
         })
     }
@@ -67,9 +84,8 @@ impl CreditWait {
 
 impl Bandwidth {
     pub(super) fn credit_wait(&self, bytes: u64) -> CreditWait {
-        let cost = u128::from(bytes) * CREDIT_PER_BYTE;
-        let public = CreditWait::for_bucket(&self.public, cost);
-        let node = CreditWait::for_bucket(&self.node, cost);
+        let public = CreditWait::for_bucket(&self.public, bytes);
+        let node = CreditWait::for_bucket(&self.node, bytes);
         match (node, public) {
             // Both budgets must be ready. Frame-sized deficits fit in a
             // u64 even in byte-nanoseconds, so the cross products fit u128.

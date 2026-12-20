@@ -300,3 +300,156 @@ fn repeated_overdue_refills_cannot_establish_a_slow_rotation() {
         }
     }
 }
+
+#[test]
+fn delayed_claims_on_a_full_writer_preserve_both_accounts_service() {
+    const RATE: u64 = 1_000_000;
+    const FRAME_BYTES: u64 = 5_000;
+    const RUN_MS: u64 = 6_000;
+    let tick = u64::try_from(TICK.as_millis()).unwrap();
+    let run = |delay, socket| {
+        let start = Instant::now();
+        let mut state = paced(start, RATE);
+        let mut writers = [1, 2].map(|id| writer(&mut state, id));
+        for w in &writers {
+            state.offer(w.lane, std::iter::repeat(FRAME_BYTES), start);
+        }
+        let mut due = [None; 2];
+        for ms in 0..=RUN_MS {
+            let at = sample(start, ms);
+            if ms % tick == 0 {
+                state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            }
+            for (i, w) in writers.iter_mut().enumerate() {
+                if w.wake.notified().now_or_never().is_some() {
+                    due[i].get_or_insert(ms + [delay, 0][i]);
+                }
+                if due[i] == Some(ms) {
+                    due[i] = None;
+                    if socket {
+                        w.wake.notify_one();
+                    } else {
+                        claim_backlogged(w, &mut state, at, FRAME_BYTES);
+                    }
+                }
+                if socket {
+                    // A writer can claim both slots before either send completes.
+                    w.poll(&mut state, at, ms * 1_000, FRAME_BYTES, 1_000);
+                }
+            }
+        }
+        state.close_contention(sample(start, RUN_MS));
+        let submitted = writers.map(|w| w.completed + w.in_flight.len() as u64 * FRAME_BYTES);
+        assert_eq!(submitted, [RUN_MS * RATE / 2_000; 2]);
+        [1, 2].map(|id| charge_ms(&state.pending_priority, id))
+    };
+    // The second reservation fills the window. The next public turn may
+    // happen just before or just after the actor gets to run.
+    for delay in [0, 3 * tick - 1, 3 * tick] {
+        for socket in [false, true] {
+            let billed = run(delay, socket);
+            assert!(
+                billed
+                    .iter()
+                    .all(|&ms| (RUN_MS - 4 * tick..=RUN_MS).contains(&ms)),
+                "delay={delay} socket={socket} billed={billed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn later_allocation_cannot_claim_the_opening_wait_by_waking_first() {
+    const RATE: u64 = 100_000;
+    const FRAMES: [u64; 2] = [60_000, 500];
+    let first = FRAMES[0] * 1_000 / RATE;
+    let last = first + FRAMES[1] * 1_000 / RATE;
+    for order in [[0, 1], [1, 0]] {
+        let start = Instant::now();
+        let mut state = paced(start, RATE);
+        let mut writers = [1, 2].map(|id| writer(&mut state, id));
+        for (w, bytes) in writers.iter().zip(FRAMES) {
+            state.offer(w.lane, std::iter::repeat(bytes), start);
+        }
+        let mut notifications = Vec::new();
+        for ms in (0..=last).step_by(5) {
+            let at = sample(start, ms);
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            for w in &writers {
+                if w.wake.notified().now_or_never().is_some() {
+                    notifications.push((ms, w.lane));
+                }
+            }
+        }
+        assert_eq!(
+            notifications,
+            [(first, writers[0].lane), (last, writers[1].lane)]
+        );
+        for i in order {
+            claim_backlogged(&mut writers[i], &mut state, sample(start, last), FRAMES[i]);
+        }
+        state.close_contention(sample(start, last));
+        assert_eq!(writers.map(|w| w.completed), FRAMES);
+        let billed = [1, 2].map(|id| charge_ms(&state.pending_priority, id));
+        assert_eq!(billed, [first, 0], "order={order:?}");
+    }
+}
+
+#[test]
+fn an_empty_poll_cannot_make_repeated_overdue_credit_count_as_service() {
+    const RATE: u64 = 100_000;
+    const FRAME_BYTES: u64 = 40_500;
+    const FRAME_MS: u64 = FRAME_BYTES * 1_000 / RATE;
+    const PERIOD: u64 = 5 * FRAME_MS;
+    const CYCLES: u64 = 6;
+    const RESUME: u64 = 600;
+    let run = |extra_polls| {
+        let start = Instant::now();
+        let mut state = paced(start, RATE);
+        let mut writers = [1, 2].map(|id| writer(&mut state, id));
+        for w in &writers {
+            state.offer(w.lane, std::iter::repeat(FRAME_BYTES), start);
+        }
+        let mut turns = Vec::new();
+        for ms in (0..=CYCLES * PERIOD).step_by(5) {
+            // Credit becomes sufficient at 405 ms. An extra poll at 395 ms
+            // cannot change a grant or legitimize the stall until 600 ms.
+            let phase = ms % PERIOD;
+            let extra = ms / PERIOD < extra_polls && phase == 395;
+            if phase < RESUME && !matches!(phase, 0 | 200 | 400) && !extra {
+                continue;
+            }
+            let at = sample(start, ms);
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            for w in &mut writers {
+                if w.wake.notified().now_or_never().is_some() {
+                    claim_backlogged(w, &mut state, at, FRAME_BYTES);
+                    turns.push((ms, w.lane, w.completed));
+                }
+            }
+        }
+        state.close_contention(sample(start, CYCLES * PERIOD));
+        assert_eq!(turns.len(), 30);
+        assert_eq!(writers.map(|w| w.completed), [15 * FRAME_BYTES; 2]);
+        for i in 0..CYCLES {
+            let base = START_MS + i * PERIOD;
+            assert!(
+                state
+                    .pending_priority
+                    .iter()
+                    .all(|span| span.end_ms <= base + FRAME_MS || span.start_ms >= base + RESUME),
+                "charged a stall in cycle {i}, extra polls={extra_polls}"
+            );
+        }
+        let billed = [1, 2].map(|id| charge_ms(&state.pending_priority, id));
+        assert!(
+            billed
+                .iter()
+                .all(|&ms| ms >= CYCLES * (PERIOD - RESUME - FRAME_MS))
+        );
+        (turns, billed)
+    };
+    let reference = run(0);
+    assert_eq!(run(1), reference);
+    assert_eq!(run(CYCLES), reference);
+}

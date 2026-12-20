@@ -1,5 +1,6 @@
 use super::{
     PrioritySpan, TICK,
+    handoff::Turn,
     pacing::{CATCH_UP_WINDOW, CreditWait},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -137,74 +138,19 @@ impl ContentionWindow {
     }
 }
 
-/// Only independent observations can establish a slow rhythm. In particular,
-/// a wake that found overdue credit cannot authorize the next late wake.
-#[derive(Default)]
-enum Cadence {
-    #[default]
-    Unknown,
-    Sample(Duration),
-    Regular(Duration),
-}
-
-impl Cadence {
-    fn covers(&self, elapsed: Duration) -> bool {
-        matches!(self, Self::Regular(period) if elapsed.abs_diff(*period) <= TICK)
-    }
-
-    fn observe(&mut self, previous: &Rotation, elapsed: Duration, budget: Duration) {
-        if elapsed.is_zero() {
-            return;
-        }
-        if elapsed <= budget || elapsed >= episode::QUIET_PERIOD {
-            *self = Self::Unknown;
-            return;
-        }
-        let supported = match previous.window {
-            // A writable frame still waiting for credit could not have been
-            // sent earlier. During a socket handoff only real claims count.
-            ContentionWindow::Saturated {
-                wait: Some(wait), ..
-            } => wait.covers(elapsed),
-            ContentionWindow::Saturated { wait: None, at } => previous.latest == Some(at),
-            ContentionWindow::Handoff { .. } => false,
-        };
-        *self = match self {
-            _ if !supported => Self::Unknown,
-            Self::Sample(period) | Self::Regular(period) if elapsed.abs_diff(*period) <= TICK => {
-                Self::Regular(*period)
-            }
-            _ => Self::Sample(elapsed),
-        };
-    }
-}
-
-/// Reservations only become public turns when claimed. A delayed actor can
-/// confirm its own contest, never one that began after its reservation.
-struct Rotation {
+/// The lifetime of the current contest is independent of the order in
+/// which its public turns are claimed.
+struct Contest {
     since: Instant,
     at: Sample,
     window: ContentionWindow,
-    latest: Option<Instant>,
-    previous: Option<Instant>,
-}
-
-impl Rotation {
-    fn record(&mut self, issued: Instant) -> Option<Instant> {
-        // Claims for the same refill share a predecessor regardless of wake order.
-        if self.latest.is_none_or(|last| issued > last) {
-            self.previous = self.latest.replace(issued);
-        }
-        self.previous.filter(|last| *last < issued)
-    }
 }
 
 #[derive(Default)]
 pub(super) struct Episodes {
     pump_interval: Duration,
-    cadence: Cadence,
     anchor: Option<Sample>,
-    rotation: Option<Rotation>,
+    contest: Option<Contest>,
     accounts: Vec<(AccountId, Episode)>,
 }
 
@@ -232,7 +178,7 @@ impl Episodes {
                 wait: Some(wait),
             }),
             Pressure::Refill { .. } | Pressure::Handoff => {
-                let window = self.rotation.as_ref()?.window;
+                let window = self.contest.as_ref()?.window;
                 if self.confirmed_until(now) < now {
                     return None;
                 }
@@ -247,16 +193,13 @@ impl Episodes {
     }
 
     fn confirmed_until(&self, now: Instant) -> Instant {
-        match self.rotation.as_ref().map(|r| r.window) {
+        match self.contest.as_ref().map(|r| r.window) {
             Some(ContentionWindow::Saturated { at, wait }) => {
                 let elapsed = now.duration_since(at);
-                // A frame that became affordable during the last pump interval
-                // can first be served on this wake. Only the exact credit wait
-                // may establish a slower cadence for subsequent turns.
+                // A missed wake can be harmless while a frame is earning
+                // credit. Once overdue, no past sequence of polls can justify it.
                 if elapsed <= self.observation_budget()
-                    || wait
-                        .is_some_and(|debt| debt.covers(elapsed.saturating_sub(self.pump_interval)))
-                    || self.cadence.covers(elapsed)
+                    || wait.is_some_and(|debt| debt.covers_pump(elapsed, self.pump_interval))
                 {
                     now
                 } else {
@@ -282,80 +225,55 @@ impl Episodes {
     }
 
     pub(super) const fn is_empty(&self) -> bool {
-        self.accounts.is_empty() && self.rotation.is_none()
+        self.accounts.is_empty() && self.contest.is_none()
     }
 
     pub(super) const fn competing(&self) -> bool {
-        self.rotation.is_some()
+        self.contest.is_some()
     }
 
     pub(super) fn claim(
         &mut self,
-        issued: Instant,
+        turn: Turn,
         account: Option<AccountId>,
         backlogged: bool,
         emitted: &mut Vec<PrioritySpan>,
         debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
-    ) -> bool {
-        let Some(rotation) = &mut self.rotation else {
-            return false;
-        };
-        if issued < rotation.since {
-            return false;
+    ) -> Option<Instant> {
+        let contest = self.contest.as_ref()?;
+        if turn.issued < contest.since {
+            return None;
         }
-        let previous = rotation.record(issued);
-        let Some(id) = account else { return true };
-        let Ok(index) = self.accounts.binary_search_by_key(&id, |entry| entry.0) else {
-            return true;
-        };
-        let at = rotation.at;
+        let at = contest.at;
         // A drained lane can bridge to its next claim, but cannot spend
         // the gap merely because another writer woke the scheduler.
-        let claim = Claim {
-            issued,
-            previous,
-            handoff_end: if backlogged {
-                at.monotonic + TICK
-            } else {
-                at.monotonic
-            },
+        let handoff_end = if backlogged {
+            at.monotonic + TICK
+        } else {
+            at.monotonic
         };
-        self.accounts[index].1.confirm(
-            id,
-            at,
-            at.monotonic,
-            Some(claim),
-            &mut Output { emitted, debit },
-        );
-        true
+        if let Some(id) = account
+            && let Ok(index) = self.accounts.binary_search_by_key(&id, |entry| entry.0)
+        {
+            self.accounts[index].1.claim(
+                id,
+                at,
+                Claim { turn, handoff_end },
+                &mut Output { emitted, debit },
+            );
+        }
+        Some(handoff_end)
     }
 
     fn advance(&mut self, at: Sample, window: Option<ContentionWindow>) -> Instant {
         let end = self.confirmed_until(at.monotonic);
-        if let (Some(previous), Some(ContentionWindow::Saturated { .. })) = (&self.rotation, window)
-        {
-            let elapsed = at.monotonic.duration_since(previous.at.monotonic);
-            self.cadence
-                .observe(previous, elapsed, self.observation_budget());
-        } else {
-            self.cadence = Cadence::Unknown;
-        }
-        match (&mut self.rotation, window) {
-            (_, None) => self.rotation = None,
-            (Some(rotation), Some(next)) if end == at.monotonic => {
-                rotation.at = at;
-                rotation.window = next;
-            }
-            (_, Some(window)) => {
-                self.rotation = Some(Rotation {
-                    since: at.monotonic,
-                    at,
-                    window,
-                    latest: None,
-                    previous: None,
-                });
-            }
-        }
+        self.contest = window.map(|window| {
+            let since = match &self.contest {
+                Some(active) if end == at.monotonic => active.since,
+                _ => at.monotonic,
+            };
+            Contest { since, at, window }
+        });
         end
     }
 
@@ -413,7 +331,7 @@ impl Episodes {
         let end = self.confirmed_until(at.monotonic);
         let mut output = Output { emitted, debit };
         for (account, episode) in &mut self.accounts {
-            episode.confirm(*account, at, end, None, &mut output);
+            episode.finish_handoff(*account, at, end, &mut output);
             episode.publish(output.emitted);
         }
     }
@@ -429,7 +347,7 @@ impl Episodes {
         self.schedule(at, pressure, served, &mut spans, PrioritySpan::append);
         for id in served {
             self.claim(
-                at.monotonic,
+                Turn::first(at.monotonic),
                 Some(*id),
                 true,
                 &mut spans,

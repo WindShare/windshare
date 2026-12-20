@@ -26,7 +26,7 @@ impl Episodes {
         }
         for id in grants {
             self.claim(
-                at.monotonic,
+                Turn::first(at.monotonic),
                 Some(*id),
                 true,
                 &mut spans,
@@ -44,6 +44,15 @@ impl Episodes {
         self.checkpoint(at, &mut spans, PrioritySpan::append);
         spans
     }
+}
+
+// A public allocation every 100 ms is a slow rotation only if the next
+// writable head needs that much credit. Bare saturation could be a stall.
+pub(super) fn slow_turn(start: Instant) -> Pressure {
+    let mut pacing = super::super::Bandwidth::default();
+    pacing.configure(Some(100_000), None, None, false, start);
+    pacing.node.charge(super::super::MAX_FRAME);
+    Pressure::Waiting(pacing.credit_wait(10_000))
 }
 
 fn measure(origin_ms: u64, ranges: &[(u64, u64)]) -> Vec<PrioritySpan> {
@@ -273,7 +282,7 @@ fn a_stalled_scheduler_cannot_bridge_to_a_later_rotation() {
         PrioritySpan::append,
     );
     tracker.claim(
-        sample(30_000).monotonic,
+        Turn::first(sample(30_000).monotonic),
         None,
         true,
         &mut spans,
@@ -301,7 +310,10 @@ fn first_grant_after_others_turns_cannot_retroactively_charge_the_queue() {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(ms),
     };
+    let mut turn = Turn::first(start);
+    let pressure = slow_turn(start);
     for ms in (0..=3_500).step_by(100) {
+        turn = turn.following(at(ms).monotonic);
         let served: &[AccountId] = if ms == 2_000 || ms == 3_500 {
             &[ACCOUNT]
         } else {
@@ -311,20 +323,8 @@ fn first_grant_after_others_turns_cannot_retroactively_charge_the_queue() {
             debit_ms += span.end_ms - span.start_ms;
             span.append(output);
         };
-        tracker.schedule(
-            at(ms),
-            Pressure::Saturated,
-            &[ACCOUNT],
-            &mut spans,
-            &mut debit,
-        );
-        tracker.claim(
-            at(ms).monotonic,
-            served.first().copied(),
-            true,
-            &mut spans,
-            &mut debit,
-        );
+        tracker.schedule(at(ms), pressure, &[ACCOUNT], &mut spans, &mut debit);
+        tracker.claim(turn, served.first().copied(), true, &mut spans, &mut debit);
         if ms == 3_200 {
             tracker.checkpoint(at(ms), &mut spans, debit);
             assert_eq!(debit_ms, 0);
@@ -347,9 +347,20 @@ fn consecutive_slow_grants_need_evidence_of_sustained_service() {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(ms),
     };
+    let mut turn = Turn::first(start);
     for ms in (0..=4_000).step_by(PUMP_MS) {
-        let grants: &[AccountId] = if ms % 2_000 == 0 { &[ACCOUNT] } else { &[] };
-        spans.extend(tracker.sample_grants(at(ms), Pressure::Saturated, &[ACCOUNT], grants));
+        let sample = at(ms);
+        tracker.schedule(
+            sample,
+            Pressure::Saturated,
+            &[ACCOUNT],
+            &mut spans,
+            PrioritySpan::append,
+        );
+        if ms % 2_000 == 0 {
+            turn = turn.following(sample.monotonic);
+            tracker.claim(turn, Some(ACCOUNT), true, &mut spans, PrioritySpan::append);
+        }
         if ms == 2_500 {
             spans.extend(tracker.report(at(ms)));
             assert_eq!(spans, []);

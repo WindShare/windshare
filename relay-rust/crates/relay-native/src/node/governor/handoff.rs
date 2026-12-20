@@ -1,7 +1,7 @@
 use super::{TICK, WritePermit, WriteWindow};
 use std::{collections::VecDeque, sync::Arc};
 use tokio::{sync::Notify, time::Instant};
-use windshare_relay_access::{AccountId, Attribution, Issuer, entitlement::Class};
+use windshare_relay_access::AccountId;
 
 /// The Arc stays alive while any lane can refer to this destination.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
@@ -13,42 +13,61 @@ impl From<&WriteWindow> for WriterId {
     }
 }
 
-/// Capture eligibility when bandwidth is reserved. A quota refresh before
-/// the actor runs cannot promote an old standard turn to priority service.
-#[derive(Clone, Copy)]
-pub(super) enum Eligibility {
-    Unmetered,
-    Public,
-    Priority(AccountId),
+/// A quota refresh while a grant is queued must not change which turn
+/// it belongs to or promote a standard allocation to priority service.
+pub(super) enum Allocation {
+    Unmetered(Instant),
+    Public {
+        turn: Turn,
+        priority_account: Option<AccountId>,
+    },
 }
 
-impl Eligibility {
-    pub(super) fn classify(
-        class: Class,
-        attribution: Attribution,
-        reporting: Option<Issuer>,
-    ) -> Self {
-        let Some(reporting) = reporting else {
-            return Self::Unmetered;
-        };
-        match (class, attribution) {
-            (Class::Owner, _) => Self::Unmetered,
-            (
-                Class::Priority,
-                Attribution::Account {
-                    issuer, account, ..
-                },
-            ) if issuer == reporting => Self::Priority(account),
-            _ => Self::Public,
+impl Allocation {
+    const fn issued(&self) -> Instant {
+        match self {
+            Self::Unmetered(issued) => *issued,
+            Self::Public { turn, .. } => turn.issued,
+        }
+    }
+}
+
+/// A refill is one public turn, even when several destinations share it.
+/// The predecessor is immutable while the grant waits in a writer's FIFO.
+#[derive(Clone, Copy)]
+pub(super) struct Turn {
+    pub(super) issued: Instant,
+    previous: Option<Instant>,
+}
+
+impl Turn {
+    pub(super) fn has_predecessor_after(self, boundary: Instant) -> bool {
+        self.previous.is_some_and(|previous| previous > boundary)
+    }
+
+    pub(super) const fn first(issued: Instant) -> Self {
+        Self {
+            issued,
+            previous: None,
+        }
+    }
+
+    pub(super) fn following(self, issued: Instant) -> Self {
+        if self.issued == issued {
+            self
+        } else {
+            Self {
+                issued,
+                previous: Some(self.issued),
+            }
         }
     }
 }
 
 pub(super) struct Grant {
     pub(super) lane: u64,
-    pub(super) eligibility: Eligibility,
     bytes: u64,
-    pub(super) issued: Instant,
+    pub(super) allocation: Allocation,
 }
 
 pub(super) struct Destination {
@@ -73,7 +92,7 @@ impl Destination {
     pub(super) fn awaiting_actor(&self, now: Instant) -> bool {
         self.grants
             .front()
-            .is_some_and(|g| now.duration_since(g.issued) < TICK)
+            .is_some_and(|g| now.duration_since(g.allocation.issued()) < TICK)
     }
 
     pub(super) fn fits(&self, bytes: u64) -> bool {
@@ -84,18 +103,11 @@ impl Destination {
             .fits(self.grants.len() + 1, promised_bytes + bytes)
     }
 
-    pub(super) fn grant(
-        &mut self,
-        lane: u64,
-        eligibility: Eligibility,
-        bytes: u64,
-        issued: Instant,
-    ) {
+    pub(super) fn grant(&mut self, lane: u64, bytes: u64, allocation: Allocation) {
         self.grants.push_back(Grant {
             lane,
-            eligibility,
             bytes,
-            issued,
+            allocation,
         });
     }
 
