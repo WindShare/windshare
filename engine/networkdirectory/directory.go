@@ -27,6 +27,7 @@ const (
 	MaximumMirrors        = 8
 	MirrorsPerRefresh     = 3
 	maxBackoffShift       = 10
+	maxScheduleSleep      = RefreshInterval
 
 	refreshStageFetch    = "fetch"
 	refreshStageVerify   = "verify"
@@ -145,11 +146,15 @@ func (directory *Directory) nextPeriodicRefreshLocked(now time.Time) time.Time {
 	return now.Add(RefreshInterval)
 }
 
-func (directory *Directory) nextRefreshDelayLocked() time.Duration {
+// scheduleWaitLocked bounds each monotonic timer sleep to maxScheduleSleep.
+// Go timers pause during OS sleep on Linux/macOS while snapshot expiry tracks
+// wall time, so multi-week RefreshWhenExpired waits would otherwise drift past
+// DefaultGrace; early wakes hit now.Before(nextRefresh) without network I/O.
+func (directory *Directory) scheduleWaitLocked() time.Duration {
 	if directory.nextRefresh.IsZero() {
 		return 0
 	}
-	return max(0, directory.nextRefresh.Sub(directory.config.Now()))
+	return min(max(0, directory.nextRefresh.Sub(directory.config.Now())), maxScheduleSleep)
 }
 
 type ProbePolicy uint8
@@ -485,7 +490,7 @@ func (directory *Directory) emitMirrorAttempt(now time.Time, read mirrorRead, st
 func (directory *Directory) run() {
 	defer close(directory.done)
 	directory.mu.Lock()
-	delay := directory.nextRefreshDelayLocked()
+	delay := directory.scheduleWaitLocked()
 	directory.mu.Unlock()
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -503,7 +508,7 @@ func (directory *Directory) run() {
 		case <-directory.scheduleChanged:
 		default:
 		}
-		delay := directory.nextRefreshDelayLocked()
+		delay := directory.scheduleWaitLocked()
 		directory.mu.Unlock()
 		timer.Reset(delay)
 	}

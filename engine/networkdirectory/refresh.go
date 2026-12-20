@@ -92,13 +92,16 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 		directory.mu.Unlock()
 		return nil
 	}
+	scheduled := origin == periodicRefresh
+	// Return before inspecting an in-flight pass so bounded early wakes before
+	// nextRefresh neither start network I/O nor promote an abandonable
+	// alias-only pass to maintenance.
+	if scheduled && now.Before(directory.nextRefresh) {
+		directory.mu.Unlock()
+		return nil
+	}
 	cycle := directory.refreshing
 	if cycle == nil {
-		scheduled := origin == periodicRefresh
-		if scheduled && now.Before(directory.nextRefresh) {
-			directory.mu.Unlock()
-			return nil
-		}
 		if !scheduled && !directory.retryAtLocked(now).IsZero() {
 			err := directory.unavailableLocked(now)
 			directory.mu.Unlock()

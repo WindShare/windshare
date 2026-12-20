@@ -722,3 +722,153 @@ func TestRefreshPeriodicPollsOnEveryRestart(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshWhenExpiredBoundsSleepDriftWithoutNetworkTraffic(t *testing.T) {
+	longLivedEnvelope := func(t *testing.T, f signingFixture, serial uint64, issuedAt, expiresAt time.Time) []byte {
+		t.Helper()
+		certificate, err := nodedirectory.Certify(nodedirectory.Certificate{
+			Format:     1,
+			Network:    "fixture",
+			Generation: 1,
+			Key:        base64.RawURLEncoding.EncodeToString(f.online.Public().(ed25519.PublicKey)),
+			NotBefore:  issuedAt.Add(-time.Hour),
+			ExpiresAt:  expiresAt.Add(30 * 24 * time.Hour),
+		}, "root", f.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := nodedirectory.Payload{
+			Format:     1,
+			Network:    "fixture",
+			Generation: 1,
+			Serial:     serial,
+			IssuedAt:   issuedAt,
+			ExpiresAt:  expiresAt,
+			Nodes: []nodedirectory.Node{{
+				Alias:        "jp1",
+				NodeKey:      base64.RawURLEncoding.EncodeToString(f.online.Public().(ed25519.PublicKey)),
+				Relay:        "https://jp1.example",
+				Roles:        []string{"relay"},
+				Zone:         "global",
+				Region:       "jp",
+				Provider:     "provider",
+				Operator:     "operator",
+				CapacityMbps: 50,
+				Status:       nodedirectory.Active,
+			}},
+		}
+		data, err := nodedirectory.Sign(payload, certificate, f.online, f.roots)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	t.Run("recovers within maxScheduleSleep after wall clock jumps past expiry across OS sleep", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := signing()
+			const lifetime = 30 * 24 * time.Hour
+			initial := longLivedEnvelope(t, f, 1, f.now, f.now.Add(lifetime))
+			rotated := longLivedEnvelope(t, f, 2, f.now.Add(lifetime), f.now.Add(2*lifetime))
+			start := time.Now()
+			var slept atomic.Int64
+			nowFn := func() time.Time {
+				return f.now.Add(time.Since(start) + time.Duration(slept.Load()))
+			}
+			var calls atomic.Int32
+			config := f.config()
+			config.Embedded = initial
+			config.Mirrors = []string{"https://mirror.example/directory"}
+			config.RefreshMode = RefreshWhenExpired
+			config.Now = nowFn
+			config.Fetch = func(*http.Request) ([]byte, error) {
+				calls.Add(1)
+				return rotated, nil
+			}
+			directory, err := New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer directory.Close()
+			synctest.Wait()
+			if calls.Load() != 0 {
+				t.Fatalf("startup fetched fresh snapshot: calls=%d", calls.Load())
+			}
+
+			// Simulate 10 days of OS sleep (exceeding DefaultGrace) while the snapshot is
+			// still fresh; the bounded wake must re-sync without issuing mirror traffic.
+			slept.Add(int64(10 * 24 * time.Hour))
+			time.Sleep(maxScheduleSleep)
+			synctest.Wait()
+			if calls.Load() != 0 {
+				t.Fatalf("bounded early wake before ExpiresAt fetched mirrors: calls=%d", calls.Load())
+			}
+
+			// Simulate additional sleep crossing ExpiresAt while monotonic uptime remains
+			// far below the 30-day lifetime; refresh must run within maxScheduleSleep
+			// while local trust is still inside DefaultGrace.
+			slept.Add(int64(20 * 24 * time.Hour))
+			time.Sleep(maxScheduleSleep)
+			synctest.Wait()
+			snapshot, usable := directory.Snapshot()
+			if calls.Load() != 1 || !usable || snapshot.Cursor().Serial != 2 {
+				t.Fatalf("post-sleep refresh = (calls=%d usable=%t serial=%d), want (1, true, 2)", calls.Load(), usable, snapshot.Cursor().Serial)
+			}
+		})
+	})
+
+	t.Run("bounded early wake does not promote an in-flight alias pass to maintenance", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := signing()
+			initial := f.envelope(t, 1, 1, 0)
+			start := time.Now()
+			nowFn := func() time.Time { return f.now.Add(time.Since(start)) }
+			entered, release := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			config := f.config()
+			config.Embedded = initial
+			config.Mirrors = []string{"https://mirror-1.example/directory", "https://mirror-2.example/directory"}
+			config.RefreshMode = RefreshWhenExpired
+			config.Now = nowFn
+			config.Fetch = func(*http.Request) ([]byte, error) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-release
+					return nil, errors.New("mirror-1 unavailable")
+				}
+				return initial, nil
+			}
+			directory, err := New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer directory.Close()
+			synctest.Wait()
+
+			// Start an alias-only pass just before the first bounded early wake.
+			time.Sleep(maxScheduleSleep - time.Second)
+			synctest.Wait()
+			aliasCtx, cancelAlias := context.WithCancel(context.Background())
+			aliasDone := make(chan error, 1)
+			go func() {
+				aliasDone <- directory.RefreshAliases(aliasCtx, []string{"unknown"}, nil)
+			}()
+			<-entered
+
+			// Let the bounded early wake fire while the alias pass is blocked on mirror-1.
+			time.Sleep(time.Second)
+			synctest.Wait()
+			cancelAlias()
+			if err := <-aliasDone; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled alias lookup err = %v, want context.Canceled", err)
+			}
+
+			// Releasing mirror-1 must abandon the pass instead of probing mirror-2.
+			close(release)
+			synctest.Wait()
+			if calls.Load() != 1 {
+				t.Fatalf("abandoned alias pass probed extra mirrors after early wake: calls=%d, want 1", calls.Load())
+			}
+		})
+	})
+}
