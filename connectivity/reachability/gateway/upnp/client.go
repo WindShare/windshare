@@ -80,14 +80,24 @@ func (u *Client) probe(ctx context.Context, request r.Request) (netip.Addr, erro
 	return external, nil
 }
 
-func (s Service) supports(local netip.Addr) bool {
-	switch s.Type {
+func isIPv4MappingService(service string) bool {
+	switch service {
 	case WANIPv1, WANIPv2, WANPPP:
-		return local.Is4()
-	case WANIPv6Firewall:
-		return local.Is6() && r.PublicAddress(local)
+		return true
+	default:
+		return false
 	}
-	return false
+}
+
+func (s Service) supports(local netip.Addr) bool {
+	switch {
+	case isIPv4MappingService(s.Type):
+		return local.Is4()
+	case s.Type == WANIPv6Firewall:
+		return local.Is6() && r.PublicAddress(local)
+	default:
+		return false
+	}
 }
 
 func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {

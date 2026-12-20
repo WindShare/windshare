@@ -80,14 +80,15 @@ func matchesSOAPNamespace(name xml.Name) bool {
 	return name.Space == "" || name.Space == soapNamespace || name.Space == soapNamespaceNoSlash
 }
 
-// Dual-version IGDs often reuse WANIPConnection:1 response templates when
-// serving WANIPConnection:2 actions (and vice versa). Keep non-sibling service
-// namespaces rejected so unrelated XML cannot be mistaken for an action reply.
+// IGDs often reuse one IPv4 port-mapping response template across sibling WAN
+// connection services (WANIPConnection:1/:2 and WANPPPConnection:1). Keep
+// cross-family (e.g. IPv6 firewall) and unrelated namespaces rejected so
+// unrelated XML cannot be mistaken for an action reply.
 func matchesServiceNamespace(name xml.Name, want string) bool {
 	if matchesNamespace(name, want) {
 		return true
 	}
-	return (want == WANIPv2 && name.Space == WANIPv1) || (want == WANIPv1 && name.Space == WANIPv2)
+	return isIPv4MappingService(want) && isIPv4MappingService(name.Space)
 }
 
 type soapMessage struct {

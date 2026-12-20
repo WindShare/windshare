@@ -148,7 +148,7 @@ func TestSOAPResponseAcceptsHarmlessGatewayQuirks(t *testing.T) {
 		}
 	})
 
-	t.Run("WANIPConnection v1 and v2 namespace compatibility", func(t *testing.T) {
+	t.Run("IPv4 WAN mapping service namespace compatibility", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
 			service string
@@ -157,9 +157,15 @@ func TestSOAPResponseAcceptsHarmlessGatewayQuirks(t *testing.T) {
 		}{
 			{"v2 service replies v1 namespace", WANIPv2, WANIPv1, true},
 			{"v1 service replies v2 namespace", WANIPv1, WANIPv2, true},
-			{"v2 service replies WANPPP namespace", WANIPv2, WANPPP, false},
+			{"WANPPP service replies v1 namespace", WANPPP, WANIPv1, true},
+			{"WANPPP service replies v2 namespace", WANPPP, WANIPv2, true},
+			{"v1 service replies WANPPP namespace", WANIPv1, WANPPP, true},
+			{"v2 service replies WANPPP namespace", WANIPv2, WANPPP, true},
 			{"v2 service replies unrelated namespace", WANIPv2, "urn:other", false},
+			{"WANPPP service replies unrelated namespace", WANPPP, "urn:other", false},
+			{"WANPPP service replies IPv6 firewall namespace", WANPPP, WANIPv6Firewall, false},
 			{"IPv6 firewall replies WANIPv1 namespace", WANIPv6Firewall, WANIPv1, false},
+			{"IPv6 firewall replies WANPPP namespace", WANIPv6Firewall, WANPPP, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				body := "<s:Envelope xmlns:s=\"" + soapNamespace + "\"><s:Body><u:GetExternalIPAddressResponse xmlns:u=\"" + tc.replyNS + "\"><NewExternalIPAddress>8.8.8.8</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"
@@ -252,6 +258,37 @@ func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
 		}}
 		lease, err := client.Create(t.Context(), request())
 		if err != nil || lease.External.String() != "8.8.8.8:54321" {
+			t.Fatalf("lease=%v err=%v", lease, err)
+		}
+		if _, err := client.Renew(t.Context(), request(), lease); err != nil {
+			t.Fatalf("renew err=%v", err)
+		}
+		if err := client.Delete(t.Context(), request(), lease); err != nil || deletes != 1 {
+			t.Fatalf("delete err=%v deletes=%d", err, deletes)
+		}
+	})
+
+	t.Run("WANPPP create renew delete with WANIPv1 response namespace", func(t *testing.T) {
+		var deletes int
+		client := &Client{Service: service(WANPPP), HTTP: func(req *http.Request) (*http.Response, error) {
+			action, _ := readSOAPRequest(t, req)
+			switch action {
+			case "GetExternalIPAddress":
+				return quirkyReply(action, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
+			case "AddPortMapping":
+				return quirkyReply(action, ""), nil
+			case "GetSpecificPortMappingEntry":
+				return quirkyReply(action, "<NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled><NewLeaseDuration>120</NewLeaseDuration>"), nil
+			case "DeletePortMapping":
+				deletes++
+				return quirkyReply(action, ""), nil
+			default:
+				t.Fatalf("unexpected action %s", action)
+				return nil, nil
+			}
+		}}
+		lease, err := client.Create(t.Context(), request())
+		if err != nil || lease.External.String() != "8.8.8.8:4000" {
 			t.Fatalf("lease=%v err=%v", lease, err)
 		}
 		if _, err := client.Renew(t.Context(), request(), lease); err != nil {
