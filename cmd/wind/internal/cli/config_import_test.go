@@ -22,7 +22,7 @@ func TestConfigImportFeedsOrdinaryShareWithoutStartingAnEngine(t *testing.T) {
 	app := &App{
 		Stdin:  strings.NewReader(`{"active_relays":["https://private.example"],"profiles":[{"url":"https://private.example","access_key":"private-import-canary"}]}`),
 		Stdout: &stdout, Stderr: &stderr,
-		saveShareConfig: relayconfig.Save, loadShareConfig: relayconfig.Load,
+		saveShareConfig: relayconfig.Replace, loadShareConfig: relayconfig.Load,
 	}
 	t.Cleanup(app.closeTerminalOutput)
 	if code := app.Run(context.Background(), []string{"config", "import", "-", "--front-url", "https://private.example"}); code != ExitOK {

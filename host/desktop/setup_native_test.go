@@ -405,7 +405,7 @@ func TestNativeRemoveRelayPreferencePersistsCleanConfig(t *testing.T) {
 		},
 		ActiveRelays: []string{"https://one.example", "https://two.example"},
 	}
-	if err := store.Save(initial); err != nil {
+	if err := store.Replace(initial); err != nil {
 		t.Fatal(err)
 	}
 	result, err := newTestNativeSetup(t, store).run(t.Context(), SetupInput{
@@ -448,7 +448,7 @@ func TestNativeSetupNotifiesEngineAfterSettingsUpdates(t *testing.T) {
 		Profiles:     []relayprofile.Candidate{{PublicURL: "https://one.example", AccessKey: "k"}},
 		ActiveRelays: []string{"https://one.example"},
 	}
-	if err := store.Save(initial); err != nil {
+	if err := store.Replace(initial); err != nil {
 		t.Fatal(err)
 	}
 	mock := &recordingSetupEngine{startErr: errors.New("relay start failed")}

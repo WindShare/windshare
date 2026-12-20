@@ -27,7 +27,7 @@ func TestImportDuringApprovalCannotBeOverwrittenByCheckpointsOrInstallation(t *t
 		t.Run(string(operation), func(t *testing.T) {
 			settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 			store := FileStore{Settings: settings}
-			if err := settings.Save(prior().Config); err != nil {
+			if err := settings.Replace(prior().Config); err != nil {
 				t.Fatal(err)
 			}
 			now := time.Unix(100, 0)
@@ -51,7 +51,7 @@ func TestImportDuringApprovalCannotBeOverwrittenByCheckpointsOrInstallation(t *t
 					case "/api/enrollments/claim":
 						// A distinct store models a separate CLI importer. The OS lock
 						// must be released throughout approval and HTTP calls.
-						if err := (relayconfig.FileStore{Path: settings.Path}).Save(imported); err != nil {
+						if err := (relayconfig.FileStore{Path: settings.Path}).Replace(imported); err != nil {
 							t.Fatal(err)
 						}
 						return response(200, map[string]string{"credential_id": "credential", "access_key": "key"})

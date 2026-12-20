@@ -28,7 +28,7 @@ func TestRestrictedSetupRejectsInvalidDeviceNameBeforeEnrollment(t *testing.T) {
 			t.Run(string(operation)+"/"+test.name, func(t *testing.T) {
 				settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 				initial := prior()
-				if err := settings.Save(initial.Config); err != nil {
+				if err := settings.Replace(initial.Config); err != nil {
 					t.Fatal(err)
 				}
 				store := FileStore{Settings: settings}

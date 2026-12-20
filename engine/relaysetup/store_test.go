@@ -18,7 +18,7 @@ import (
 func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 	settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 	initial := prior()
-	if err := settings.Save(initial.Config); err != nil {
+	if err := settings.Replace(initial.Config); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(settings.Path)
@@ -37,7 +37,7 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 	}
 	imported := initial.Config
 	imported.FrontURL = "https://updated.example"
-	if err := settings.Save(imported); err != nil {
+	if err := settings.Replace(imported); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := store.Load()

@@ -99,7 +99,7 @@ func (store FileStore) Update(ctx context.Context, change func(*Config) error) (
 	return committed, err
 }
 
-func (store FileStore) saveEncoded(config Config, data []byte) error {
+func (store FileStore) replaceEncoded(config Config, data []byte) error {
 	path, origin, err := store.locationWithOrigin()
 	if err != nil {
 		return err

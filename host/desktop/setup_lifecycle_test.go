@@ -166,7 +166,7 @@ func TestDesktopFullImportAllowsExistingKeyAfterShutdown(t *testing.T) {
 		t.Fatal("expected a paused installation")
 	}
 	imported := relayconfig.Config{FrontURL: "https://new.example", Profiles: []relayprofile.Candidate{{PublicURL: "https://other.example"}}}
-	if err := store.Save(imported); err != nil {
+	if err := store.Replace(imported); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.close().Err; err != nil {
@@ -260,7 +260,7 @@ func TestDesktopProfileConflictKeepsCancelRecoveryAfterRelayRemoval(t *testing.T
 	defer relay.Close()
 
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
-	if err := store.Save(relayconfig.Config{
+	if err := store.Replace(relayconfig.Config{
 		Profiles: []relayprofile.Candidate{{PublicURL: relay.URL, AccessKey: "old-key"}},
 	}); err != nil {
 		t.Fatal(err)

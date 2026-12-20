@@ -16,7 +16,7 @@ import (
 func setupFile(t *testing.T, pending *PendingSetup) FileStore {
 	t.Helper()
 	store := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}}
-	if err := store.Settings.Save(prior().Config); err != nil {
+	if err := store.Settings.Replace(prior().Config); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Update(t.Context(), func(s *Snapshot) error { s.seedPairing(pending); return nil }); err != nil {

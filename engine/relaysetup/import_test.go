@@ -19,7 +19,7 @@ func TestImportRetiresOnlySupersededInstallations(t *testing.T) {
 			p := pendingCredential(time.Now()).onlyPairing()
 			store := setupFile(t, p)
 			// Even an identical full import replaces the allowed set.
-			if err := store.Settings.Save(prior().Config); err != nil {
+			if err := store.Settings.Replace(prior().Config); err != nil {
 				t.Fatal(err)
 			}
 			deps := Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
@@ -78,14 +78,14 @@ func TestImportAdoptsClaimedKeyWithoutRevokingIt(t *testing.T) {
 			imported := prior().Config
 			imported.Profiles = append(imported.Profiles, p.profile(p.credential().AccessKey))
 			if stage == "after shutdown" {
-				if err := store.Settings.Save(prior().Config); err != nil {
+				if err := store.Settings.Replace(prior().Config); err != nil {
 					t.Fatal(err)
 				}
 				if err := service.StopOperation(t.Context(), p.receipt(), ApplicationShutdown); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := store.Settings.Save(imported); err != nil {
+			if err := store.Settings.Replace(imported); err != nil {
 				t.Fatal(err)
 			}
 			if stage == "before shutdown" {

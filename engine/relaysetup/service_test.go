@@ -45,6 +45,7 @@ func clone(config Snapshot) Snapshot {
 	config.Profiles = slices.Clone(config.Profiles)
 	config.ActiveRelays = slices.Clone(config.ActiveRelays)
 	config.pairings = maps.Clone(config.pairings)
+	config.observedPublicRelays = nil
 	for id, entry := range config.pairings {
 		pending := *entry
 		config.pairings[id] = &pending

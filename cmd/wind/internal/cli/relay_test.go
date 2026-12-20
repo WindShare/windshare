@@ -68,7 +68,7 @@ func TestRelayCommandsInstallThroughEngineWithoutAdministratorAuthority(t *testi
 			initial := relayconfig.Config{FrontURL: "https://chosen.example",
 				Profiles:     []relayprofile.Candidate{{PublicURL: "https://public.example"}},
 				ActiveRelays: []string{"https://public.example"}}
-			if err := store.Save(initial); err != nil {
+			if err := store.Replace(initial); err != nil {
 				t.Fatal(err)
 			}
 			var stdout, stderr bytes.Buffer
@@ -284,7 +284,7 @@ func TestRelayPreferenceEditsRejectNonURLAddressesAsInvalidRelayURL(t *testing.T
 					Profiles:     []relayprofile.Candidate{{PublicURL: saved}},
 					ActiveRelays: []string{saved},
 				}
-				if err := store.Save(initial); err != nil {
+				if err := store.Replace(initial); err != nil {
 					t.Fatal(err)
 				}
 				var stdout, stderr bytes.Buffer
@@ -315,7 +315,7 @@ func TestRelayRemoveDeletesSavedProfileAndRejectsUnknownRelay(t *testing.T) {
 		},
 		ActiveRelays: []string{"https://one.example", "https://two.example"},
 	}
-	if err := store.Save(initial); err != nil {
+	if err := store.Replace(initial); err != nil {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer

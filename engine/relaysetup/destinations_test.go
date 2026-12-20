@@ -114,7 +114,7 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	}
 	request.Operation = AuthorizeDevice
 	other := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}}
-	if err := other.Settings.Save(imported); err != nil {
+	if err := other.Settings.Replace(imported); err != nil {
 		t.Fatal(err)
 	}
 	otherDeps := deps

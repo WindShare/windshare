@@ -143,7 +143,7 @@ func Main() int {
 		networkSetup:       platformsetup.New(),
 		loadShareConfig:    relayconfig.Load,
 		inspectShareConfig: relayconfig.Inspect,
-		saveShareConfig:    relayconfig.Save,
+		saveShareConfig:    relayconfig.Replace,
 		openBrowser:        openRelayBrowser,
 		loadNetwork:        loadBuiltinNetwork,
 	}

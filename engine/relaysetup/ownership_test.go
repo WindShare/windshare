@@ -160,7 +160,7 @@ func TestRestoringProfileAfterExternalRemovalDoesNotReviveConsent(t *testing.T) 
 			}
 			var err error
 			if restore == "import" {
-				err = store.Settings.Save(config)
+				err = store.Settings.Replace(config)
 			} else {
 				_, err = store.Update(t.Context(), func(s *Snapshot) error {
 					s.Config = config

@@ -26,7 +26,7 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 					Profiles:     []relayprofile.Candidate{{PublicURL: address, AccessKey: priorKey}},
 					ActiveRelays: []string{address},
 				}
-				if err := settings.Save(config); err != nil {
+				if err := settings.Replace(config); err != nil {
 					t.Fatal(err)
 				}
 				store := FileStore{Settings: settings}
@@ -51,7 +51,7 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 							imported := config
 							imported.Profiles = slices.Clone(config.Profiles)
 							imported.Profiles[0].AccessKey = importedKey
-							if err := (relayconfig.FileStore{Path: settings.Path}).Save(imported); err != nil {
+							if err := (relayconfig.FileStore{Path: settings.Path}).Replace(imported); err != nil {
 								t.Fatal(err)
 							}
 						}

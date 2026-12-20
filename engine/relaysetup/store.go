@@ -13,7 +13,6 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
-	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 // Snapshot is a setup transaction's view, never a configuration document.
@@ -24,6 +23,19 @@ type Snapshot struct {
 	pairings         map[string]*PendingSetup
 	revocations      map[string]revocation
 	isolated         []RecordIssue
+	// observedPublicRelays carries transaction-scoped observations from an
+	// installation commit to eligibility reconciliation and is never persisted.
+	observedPublicRelays map[string]serviceauthority.PublicRelay
+}
+
+func (snapshot *Snapshot) observePublicRelay(nodeKey string, state serviceauthority.PublicRelay) {
+	if nodeKey == "" || state == serviceauthority.RelayUnknown {
+		return
+	}
+	if snapshot.observedPublicRelays == nil {
+		snapshot.observedPublicRelays = make(map[string]serviceauthority.PublicRelay, 1)
+	}
+	snapshot.observedPublicRelays[nodeKey] = state
 }
 
 // PendingFor matches the relay mount, including equivalent HTTPS and WSS
@@ -195,17 +207,14 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 		if err := change(&current); err != nil {
 			return err
 		}
+		// Consume transaction-scoped observations so the returned Snapshot
+		// remains a pure view of persisted state.
+		observed := current.observedPublicRelays
+		current.observedPublicRelays = nil
 		if err := stageSettings(tx, revision, current.Config); err != nil {
 			return err
 		}
-		if revision != current.SettingsRevision() {
-			var observed map[string]serviceauthority.PublicRelay
-			for id, before := range original.pairings {
-				if current.pairings[id] == nil && before.credential().Role == relayprofile.Owner {
-					observed = map[string]serviceauthority.PublicRelay{before.Node.NodeKey: before.PublicRelay}
-					break
-				}
-			}
+		if revision != current.SettingsRevision() || len(observed) != 0 {
 			if _, err := relayconfig.ReconcileEligibility(tx, current.Config, observed); err != nil {
 				return err
 			}

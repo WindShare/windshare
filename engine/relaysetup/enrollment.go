@@ -130,12 +130,16 @@ func (run *workflow) confirm(ctx context.Context, pending *PendingSetup, progres
 	}
 	committed, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		next, err := pendingInstallation(*current, pending)
-		if err == nil {
-			current.Config = next
-			delete(current.pairings, pending.OperationID)
-			current.ConsoleApprovals = current.ConsoleApprovals.With(pending.RelayURL, pending.ApprovedConsoleOrigin)
+		if err != nil {
+			return err
 		}
-		return err
+		current.Config = next
+		delete(current.pairings, pending.OperationID)
+		current.ConsoleApprovals = current.ConsoleApprovals.With(pending.RelayURL, pending.ApprovedConsoleOrigin)
+		if pending.credential().Role == relayprofile.Owner {
+			current.observePublicRelay(pending.Node.NodeKey, pending.PublicRelay)
+		}
+		return nil
 	})
 	if err != nil {
 		run.dependencies.Log.Info("relay_installation_commit_failed", "operation_id", pending.OperationID,
