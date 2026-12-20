@@ -10,6 +10,8 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/networkcommand"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
+	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
@@ -26,7 +28,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 		return ExitFailure
 	}
 	defer runtime.Close()
-	closeApp, err := a.ensureApplicationWithScope(runtime.diagnosticSink(), shareNetworkScope(request))
+	closeApp, err := a.ensureApplication(runtime.diagnosticSink(), shareNetworkPolicy(request))
 	if err != nil {
 		runtime.StageCommandFailure(ExitFailure, classifyFailure(err))
 		return ExitFailure
@@ -283,19 +285,26 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	return code
 }
 
-// shareNetworkScope returns the background network scope for wind share.
-// Planned mode keeps the full config—including LinkHost and BackupEntry, which
-// networkruntime.Plan compares against the selected frontend to set useAliases.
-func shareNetworkScope(request shareRequest) applicationNetworkScope {
+// shareNetworkPolicy declares background network behavior for wind share.
+// Explicit frontends skip built-in HEAD probes while keeping LinkHost and
+// BackupEntry intact for alias eligibility. Configured-only and explicit
+// --relay shares skip community discovery and account initialization, while
+// still refreshing the signed directory if local trust expires so STUN remains
+// usable.
+func shareNetworkPolicy(request shareRequest) networkPolicy {
+	policy := networkPolicy{
+		background: networkconfig.BackgroundPolicy{
+			SkipFrontendProbes: request.link.frontURL != "",
+		},
+	}
 	if request.relayIntent.Mode() == relayprofile.Planned {
-		return applicationNetworkScope{}
+		if !request.relayIntent.CommunityAllowed() {
+			policy.background.CommunityDiscovery = networkconfig.CommunityDiscoveryDisabled
+		}
+		return policy
 	}
-	// Configured-only and explicit --relay shares never use official directory
-	// relays or community relays; skip those background probes, and skip
-	// built-in frontend HEAD probes when an explicit front URL is set.
-	return applicationNetworkScope{
-		disableDirectory: true,
-		disableCommunity: true,
-		disableFrontends: request.link.frontURL != "",
-	}
+	policy.directoryRefresh = networkdirectory.RefreshWhenExpired
+	policy.background.SkipAccountService = true
+	policy.background.CommunityDiscovery = networkconfig.CommunityDiscoveryDisabled
+	return policy
 }

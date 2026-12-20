@@ -77,6 +77,10 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 		directory.mu.Unlock()
 		return err
 	}
+	if !directory.hasRefreshSource() {
+		directory.mu.Unlock()
+		return blocked(Unprovisioned, nil)
+	}
 	if !demand.active() {
 		directory.mu.Unlock()
 		return ctx.Err()
@@ -160,7 +164,7 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 			directory.unchangedTriggers = 0
 		}
 		triggerCooldown := min(MinimumBackoff<<directory.unchangedTriggers, MaximumTriggerBackoff)
-		directory.nextRefresh = now.Add(RefreshInterval)
+		directory.nextRefresh = directory.nextPeriodicRefreshLocked(now)
 		directory.earliestTrigger = now.Add(triggerCooldown)
 		directory.explicitRetryAt = time.Time{}
 	case cycle.networkGeneration != directory.networkGeneration:

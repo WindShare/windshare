@@ -15,7 +15,6 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
-	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
@@ -98,18 +97,21 @@ func (app *App) writeRelayCancelHelp() {
 	command.WriteFlagHelp(app.stderrLines(), command.NewFlagSet("relay cancel"), relayCancelHelpSynopsis)
 }
 
-func (app *App) runRelayCancel(ctx context.Context, args []string) (code int) {
+func (app *App) runRelayCancel(ctx context.Context, args []string) int {
 	flags := command.NewFlagSet("relay cancel")
 	address, outcome := app.parseRelayURL(flags, relayCancelHelpSynopsis, args)
 	if outcome != requestParseReady {
 		return outcome.exitCode()
 	}
-	closeApp, err := app.ensureApplicationWithScope(diagnostics.Sink{}, applicationNetworkScope{skipNetwork: true})
-	if err != nil {
-		return ExitFailure
+	var err error
+	if app.application != nil {
+		err = app.application.CancelRelaySetup(ctx, address)
+	} else {
+		// Standalone relay cancel operates directly on relaysetup without
+		// starting a transfer Engine or built-in network probes.
+		err = relaysetup.New(app.engineConfig.RelaySetup).Cancel(ctx, address)
 	}
-	defer app.closeCommandApplication(closeApp, &code)
-	if err := app.application.CancelRelaySetup(ctx, address); err != nil {
+	if err != nil {
 		app.writeCompleteLine("relay cancel: %v", err)
 		if errors.Is(err, relaysetup.ErrRevocationPending) {
 			app.writeRelaySetupHint(err)
@@ -195,51 +197,37 @@ func (app *App) parseRelayURL(flags *command.FlagSet, synopsis string, args []st
 	return positionals[0], requestParseReady
 }
 
-func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (code int) {
-	closeApp, err := app.ensureApplication(diagnostics.Sink{})
-	if err != nil {
-		return ExitFailure
-	}
-	defer app.closeCommandApplication(closeApp, &code)
+func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int {
 	setup.request.ConfirmConsole = app.confirmRelayConsole
-	current, err := app.application.StartRelaySetup(ctx, setup.request)
-	if err != nil {
-		return app.writeRelaySetupFailure(err)
-	}
 	var shownEnrollment string
-	for observation := range current.Observations() {
-		event, ok := observation.Event.(engine.RelaySetupProgress)
-		if !ok || event.Approval == nil {
-			continue
+	handleProgress := func(event engine.RelaySetupProgress) {
+		if event.Approval == nil {
+			return
 		}
 		// The account lookup can finish after the owner code was printed.
 		if shownEnrollment == event.EnrollmentID {
 			app.presentServiceLogin(event.Approval.ServiceLogin)
-			continue
+			return
 		}
 		app.presentRelayApproval(ctx, *event.Approval, setup.noBrowser)
 		shownEnrollment = event.EnrollmentID
 	}
-	result, err := current.Wait(context.Background())
-	if err != nil {
-		return app.writeRelaySetupFailure(err)
-	}
-	if issues := result.Value.IsolatedRecords; len(issues) != 0 {
+	receipt, setupErr := app.executeRelaySetup(ctx, setup.request, handleProgress)
+	if issues := receipt.IsolatedRecords; len(issues) != 0 {
 		for _, issue := range issues {
 			app.writeCompleteLine("Skipped pairing record %s (%s).", issue.Path, issue.Reason)
 		}
 		app.writeCompleteLine("Check your relay consoles and revoke unused device credentials. After review, move the listed files to a private backup outside the setup directory.")
 	}
-	if result.Err != nil {
-		code := app.writeRelaySetupFailure(result.Err)
+	if setupErr != nil {
+		code := app.writeRelaySetupFailure(setupErr)
 		// A concrete input error takes precedence over cancellation: retrying
 		// the unchanged command would fail again.
-		if code != ExitUsage && setupNeedsHint(ctx, result.Err) {
-			app.writeRelaySetupHint(result.Err)
+		if code != ExitUsage && setupNeedsHint(ctx, setupErr) {
+			app.writeRelaySetupHint(setupErr)
 		}
 		return code
 	}
-	receipt := result.Value
 	mode := relayconfig.Automatic
 	if receipt.ConfiguredOnly {
 		mode = relayconfig.Selected
@@ -264,6 +252,54 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		}
 	}
 	return ExitOK
+}
+
+func (app *App) executeRelaySetup(
+	ctx context.Context,
+	request engine.RelaySetupRequest,
+	onProgress func(engine.RelaySetupProgress),
+) (engine.RelaySetupResult, error) {
+	if app.application != nil {
+		current, err := app.application.StartRelaySetup(ctx, request)
+		if err != nil {
+			return engine.RelaySetupResult{}, err
+		}
+		for observation := range current.Observations() {
+			if event, ok := observation.Event.(engine.RelaySetupProgress); ok {
+				onProgress(event)
+			}
+		}
+		result, err := current.Wait(context.Background())
+		if err != nil {
+			return result.Value, err
+		}
+		return result.Value, result.Err
+	}
+	// Standalone relay add/onboard runs relaysetup directly without starting a
+	// transfer Engine or unsolicited built-in directory/community/frontend loops.
+	result, err := relaysetup.New(app.engineConfig.RelaySetup).Run(ctx, request, onProgress)
+	if err == nil {
+		app.deliverRelaySetupCommunityNotice(ctx)
+	}
+	return result, err
+}
+
+func (app *App) deliverRelaySetupCommunityNotice(ctx context.Context) {
+	var settings relayconfig.FileStore
+	switch store := app.engineConfig.RelaySetup.Store.(type) {
+	case relaysetup.FileStore:
+		settings = store.Settings
+	case *relaysetup.FileStore:
+		if store == nil {
+			return
+		}
+		settings = store.Settings
+	default:
+		return
+	}
+	if show, err := settings.TakeCommunityNotice(ctx); err == nil && show {
+		app.writeCompleteLine(communityPausedMessage)
+	}
 }
 
 func (app *App) confirmRelayConsole(ctx context.Context, prompt relaysetup.ConsoleConfirmation) error {

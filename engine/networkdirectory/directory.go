@@ -37,12 +37,31 @@ const (
 	mirrorTierFallback = "fallback"
 )
 
+// RefreshMode controls background mirror polling for a Directory.
+// Explicit Refresh and LookupAliases calls always use configured mirrors
+// regardless of RefreshMode.
+type RefreshMode uint8
+
+const (
+	// RefreshPeriodic polls configured mirrors on startup when no recent cached
+	// refresh exists and then every RefreshInterval.
+	RefreshPeriodic RefreshMode = iota
+	// RefreshWhenExpired keeps a currently usable embedded or cached snapshot
+	// without background network traffic, polling mirrors only once local trust
+	// expires or is missing.
+	RefreshWhenExpired
+	// RefreshManual disables background polling while keeping configured mirrors
+	// available for explicit Refresh and LookupAliases calls.
+	RefreshManual
+)
+
 type Config struct {
 	Network         string
 	Roots           []nodedirectory.Root
 	Embedded        []byte
 	Mirrors         []string
 	FallbackMirrors []string
+	RefreshMode     RefreshMode
 	Cache           Cache
 	Fetch           func(*http.Request) ([]byte, error)
 	Now             func() time.Time
@@ -78,19 +97,29 @@ func validMirrorURL(raw string) bool {
 	return err == nil && address.Scheme == "https" && address.Host != "" && address.User == nil && address.Fragment == ""
 }
 
+func (directory *Directory) hasRefreshSource() bool {
+	return len(directory.config.Roots) > 0 && len(directory.config.Mirrors)+len(directory.config.FallbackMirrors) > 0
+}
+
 func New(config Config) (*Directory, error) {
 	directory, err := openDirectory(context.Background(), config)
 	if err != nil {
 		return nil, err
 	}
-	if len(directory.config.Mirrors)+len(directory.config.FallbackMirrors) == 0 {
-		// Without configured mirrors there is no remote source to poll; keep the
-		// verified embedded/cached snapshot usable without spinning a failing loop.
+	if directory.config.RefreshMode == RefreshManual || !directory.hasRefreshSource() {
+		// Keep verified local trust usable and mirrors available for explicit
+		// calls without starting a background polling loop.
 		close(directory.done)
 		return directory, nil
 	}
 	go directory.run()
 	return directory, nil
+}
+
+// BackgroundRefreshEnabled reports whether this Directory is provisioned with
+// mirrors and permitted to refresh automatically without an explicit trigger.
+func (directory *Directory) BackgroundRefreshEnabled() bool {
+	return directory != nil && directory.config.RefreshMode != RefreshManual && directory.hasRefreshSource()
 }
 
 type ProbePolicy uint8
@@ -205,6 +234,7 @@ func openDirectory(parent context.Context, config Config) (*Directory, error) {
 		cancel()
 		return nil, blocked(TrustStateInvalid, nodedirectory.ErrRollback)
 	}
+	refreshedAt := record.RefreshedAt
 	if len(config.Embedded) > 0 {
 		// An expired embedded export is still verifiable history. It cannot
 		// displace a newer cached generation, even after that cache expires.
@@ -213,12 +243,43 @@ func openDirectory(parent context.Context, config Config) (*Directory, error) {
 			cancel()
 			return nil, blocked(InvalidConfiguration, err)
 		}
-		if err := directory.commit(ctx, snapshot); err != nil && !errors.Is(err, nodedirectory.ErrRollback) {
+		committed, err := directory.commit(ctx, snapshot, time.Time{})
+		if err != nil && !errors.Is(err, nodedirectory.ErrRollback) {
 			cancel()
 			return nil, err
 		}
+		if err == nil {
+			refreshedAt = committed.RefreshedAt
+		}
 	}
+	directory.initSchedule(refreshedAt)
 	return directory, nil
+}
+
+func (directory *Directory) initSchedule(refreshedAt time.Time) {
+	now := directory.config.Now()
+	if !directory.current.Usable(now, nodedirectory.DefaultGrace) {
+		return
+	}
+	switch directory.config.RefreshMode {
+	case RefreshWhenExpired:
+		directory.nextRefresh = directory.current.TrustedUntil(nodedirectory.DefaultGrace)
+	case RefreshPeriodic:
+		// Reuse a recent live mirror check across short-lived processes without
+		// letting a clock jump into the future suppress refreshes indefinitely.
+		if !refreshedAt.IsZero() && !refreshedAt.After(now) {
+			if until := refreshedAt.Add(RefreshInterval); until.After(now) {
+				directory.nextRefresh = until
+			}
+		}
+	}
+}
+
+func (directory *Directory) nextPeriodicRefreshLocked(now time.Time) time.Time {
+	if directory.config.RefreshMode == RefreshWhenExpired && directory.current.Usable(now, nodedirectory.DefaultGrace) {
+		return directory.current.TrustedUntil(nodedirectory.DefaultGrace)
+	}
+	return now.Add(RefreshInterval)
 }
 
 // Changed closes on a new snapshot, a network change or shutdown. Subscribe
@@ -244,13 +305,15 @@ func (directory *Directory) Snapshot() (nodedirectory.Snapshot, bool) {
 }
 
 func (directory *Directory) install(ctx context.Context, next nodedirectory.Snapshot) error {
-	if !next.Usable(directory.config.Now(), nodedirectory.DefaultGrace) {
+	now := directory.config.Now()
+	if !next.Usable(now, nodedirectory.DefaultGrace) {
 		return nodedirectory.ErrExpired
 	}
-	return directory.commit(ctx, next)
+	_, err := directory.commit(ctx, next, now.UTC())
+	return err
 }
 
-func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snapshot) error {
+func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snapshot, refreshedAt time.Time) (Record, error) {
 	var rejected error
 	record, err := directory.config.Cache.Update(ctx, func(previous Record) (Record, error) {
 		if err := nodedirectory.Compare(previous.Cursor, next.Cursor()); err != nil {
@@ -262,24 +325,32 @@ func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snaps
 			rejected = err
 			return Record{}, err
 		}
-		return Record{Cursor: next.Cursor(), Envelope: next.Envelope(), Aliases: aliases}, nil
+		recordedRefresh := previous.RefreshedAt
+		if previous.Cursor != next.Cursor() {
+			recordedRefresh = refreshedAt
+		} else if !refreshedAt.IsZero() && (recordedRefresh.IsZero() || refreshedAt.Before(recordedRefresh) || refreshedAt.Sub(recordedRefresh) >= RefreshInterval) {
+			// Advance the persisted refresh marker only once per RefreshInterval on
+			// unchanged cursors so repeated alias lookups do not churn the cache file.
+			recordedRefresh = refreshedAt
+		}
+		return Record{Cursor: next.Cursor(), Envelope: next.Envelope(), Aliases: aliases, RefreshedAt: recordedRefresh}, nil
 	})
 	if err != nil {
 		if rejected != nil {
-			return rejected
+			return Record{}, rejected
 		}
-		return blocked(TrustStateUnwritable, err)
+		return Record{}, blocked(TrustStateUnwritable, err)
 	}
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
 	if err := nodedirectory.Compare(directory.highest, next.Cursor()); err != nil {
-		return err
+		return Record{}, err
 	}
 	if directory.highest != record.Cursor {
 		directory.notifyChangeLocked()
 	}
 	directory.current, directory.highest = next, record.Cursor
-	return nil
+	return record, nil
 }
 
 // Refresh starts an active read or joins the pass already in flight.
@@ -307,7 +378,7 @@ func (directory *Directory) TriggerRefresh() {
 // on a previous network generation so recovery does not wait behind stale outages.
 func (directory *Directory) NetworkChanged() {
 	directory.mu.Lock()
-	if directory.ctx.Err() != nil || len(directory.config.Roots) == 0 || len(directory.config.Mirrors)+len(directory.config.FallbackMirrors) == 0 {
+	if directory.ctx.Err() != nil || !directory.hasRefreshSource() {
 		directory.mu.Unlock()
 		return
 	}
@@ -422,7 +493,13 @@ func (directory *Directory) emitMirrorAttempt(now time.Time, read mirrorRead, st
 
 func (directory *Directory) run() {
 	defer close(directory.done)
-	timer := time.NewTimer(0)
+	directory.mu.Lock()
+	delay := time.Duration(0)
+	if !directory.nextRefresh.IsZero() {
+		delay = max(0, directory.nextRefresh.Sub(directory.config.Now()))
+	}
+	directory.mu.Unlock()
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	for {
 		select {

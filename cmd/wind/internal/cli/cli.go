@@ -23,6 +23,7 @@ import (
 	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/builtinnetwork"
 	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/networkdoctor"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
@@ -43,8 +44,9 @@ const (
 )
 
 const (
-	versionSynopsis = command.Name + " version | --version | -V"
-	helpSynopsis    = command.Name + " help [command [subcommand]]"
+	versionSynopsis        = command.Name + " version | --version | -V"
+	helpSynopsis           = command.Name + " help [command [subcommand]]"
+	communityPausedMessage = "Community nodes are paused because contribution is disabled on all your native relays."
 )
 
 func usageText() string {
@@ -365,55 +367,32 @@ func accountEmptyConfigEnvError(service *account.Service) error {
 	return nil
 }
 
+// networkPolicy declares command-scoped network background behavior without
+// mutating trust or identity fields on the cached base network config.
+type networkPolicy struct {
+	directoryRefresh networkdirectory.RefreshMode
+	background       networkconfig.BackgroundPolicy
+}
+
+func applyNetworkPolicy(base *networkconfig.Config, policy networkPolicy) *networkconfig.Config {
+	if base == nil || policy == (networkPolicy{}) {
+		return base
+	}
+	scoped := *base
+	scoped.Directory.RefreshMode = policy.directoryRefresh
+	scoped.Background = policy.background
+	return &scoped
+}
+
 // ensureApplication constructs a command-scoped engine after flags and trace
 // streams are parsed so startup directory and frontend checks enter the trace.
 // The returned closer is idempotent and must run before commandRuntime.Close
 // seals the diagnostic stream.
-type applicationNetworkScope struct {
-	skipNetwork      bool
-	disableDirectory bool
-	disableCommunity bool
-	disableFrontends bool
-}
-
-// scopeNetworkConfig returns a shallow clone of base with unused background
-// network inputs cleared, relying on the early-exit invariants in
-// networkdirectory.New (empty Mirrors/FallbackMirrors skips polling),
-// networkruntime.startCommunity (empty CommunitySettingsPath and BootstrapNodes
-// disables community discovery), and networkruntime.checkFrontends (empty
-// LinkHost and BackupEntry skips frontend HEAD probes).
-func scopeNetworkConfig(base *networkconfig.Config, scope applicationNetworkScope) *networkconfig.Config {
-	if base == nil || scope.skipNetwork {
-		return nil
-	}
-	if !scope.disableDirectory && !scope.disableCommunity && !scope.disableFrontends {
-		return base
-	}
-	scoped := *base
-	if scope.disableDirectory {
-		scoped.Directory.Mirrors = nil
-		scoped.Directory.FallbackMirrors = nil
-	}
-	if scope.disableCommunity {
-		scoped.CommunitySettingsPath = ""
-		scoped.BootstrapNodes = nil
-	}
-	if scope.disableFrontends {
-		scoped.LinkHost = ""
-		scoped.BackupEntry = ""
-	}
-	return &scoped
-}
-
-func (a *App) ensureApplication(diagnosticSink diagnostics.Sink) (func() error, error) {
-	return a.ensureApplicationWithScope(diagnosticSink, applicationNetworkScope{})
-}
-
-func (a *App) ensureApplicationWithScope(diagnosticSink diagnostics.Sink, scope applicationNetworkScope) (func() error, error) {
+func (a *App) ensureApplication(diagnosticSink diagnostics.Sink, policy networkPolicy) (func() error, error) {
 	if a.application != nil {
 		return func() error { return nil }, nil
 	}
-	application, err := a.newApplicationWithScope(diagnosticSink, scope)
+	application, err := a.newApplication(diagnosticSink, policy)
 	if err != nil {
 		a.writeCompleteLine("%s: initialize application: %v", command.Name, err)
 		return nil, err
@@ -430,17 +409,6 @@ func (a *App) ensureApplicationWithScope(diagnosticSink diagnostics.Sink, scope 
 		})
 		return closeErr
 	}, nil
-}
-
-// closeCommandApplication settles a command-scoped engine for subcommands
-// without a commandRuntime (relay, resume list/discard).
-func (a *App) closeCommandApplication(closeApp func() error, code *int) {
-	if err := closeApp(); err != nil {
-		a.writeCompleteLine("%s: close application: %v", command.Name, err)
-		if code != nil && *code == ExitOK {
-			*code = ExitFailure
-		}
-	}
 }
 
 // observedApplicationClose wraps an engine closer for share/get so shutdown
@@ -512,29 +480,20 @@ func (a *App) ensureNetwork() (*networkconfig.Config, error) {
 	}
 	if network != nil {
 		network.CommunityPaused = func() {
-			a.writeCompleteLine("Community nodes are paused because contribution is disabled on all your native relays.")
+			a.writeCompleteLine(communityPausedMessage)
 		}
 		a.engineConfig.Network = network
 	}
 	return network, nil
 }
 
-func (a *App) newApplication(diagnosticSink diagnostics.Sink) (*engine.Engine, error) {
-	return a.newApplicationWithScope(diagnosticSink, applicationNetworkScope{})
-}
-
-func (a *App) newApplicationWithScope(diagnosticSink diagnostics.Sink, scope applicationNetworkScope) (*engine.Engine, error) {
-	var network *networkconfig.Config
-	if !scope.skipNetwork {
-		var err error
-		network, err = a.ensureNetwork()
-		if err != nil {
-			return nil, err
-		}
-		network = scopeNetworkConfig(network, scope)
+func (a *App) newApplication(diagnosticSink diagnostics.Sink, policy networkPolicy) (*engine.Engine, error) {
+	network, err := a.ensureNetwork()
+	if err != nil {
+		return nil, err
 	}
 	config := a.engineConfig
-	config.Network = network
+	config.Network = applyNetworkPolicy(network, policy)
 	if diagnosticSink.Enabled() {
 		config.Diagnostics = diagnosticSink
 	}

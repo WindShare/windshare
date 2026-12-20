@@ -918,3 +918,88 @@ func TestStaleCacheRecoveryWarmsNewlyDiscoveredPeersWithoutReprobingDeadOnes(t *
 		t.Fatalf("offline stale cache amplified warm probes: got %d, want %d", totalProbes, fanout)
 	}
 }
+
+func TestHostOnlyScopeWarmsSTUNWithoutRelayOriginDial(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	var stunGossip, stunLive, relayOnlyGossip json.RawMessage
+	var stunDescriptorHits, wsHits atomic.Int32
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/discovery/v1/peers":
+			_ = json.NewEncoder(w).Encode([]json.RawMessage{stunGossip, relayOnlyGossip})
+		case "/.well-known/windshare":
+			stunDescriptorHits.Add(1)
+			_, _ = w.Write(stunLive)
+		case "/v2/ws":
+			wsHits.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(server.URL, "https://"))
+	stunIdentity := "wss://stun-peer.example:" + port + "/v2/ws"
+	relayOnlyIdentity := "wss://relay-only.example:" + port + "/v2/ws"
+	makeEnv := func(seed byte, identity, host, domain string, lifetime time.Duration, withSTUN bool) json.RawMessage {
+		key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize))
+		pub := key.Public().(ed25519.PublicKey)
+		digest := sha256.Sum256(append([]byte("windshare/node-identity/v1\x00"), pub...))
+		enc := base64.RawURLEncoding.EncodeToString
+		doc := map[string]any{
+			"version": 2, "platform": "native", "node_id": enc(digest[:]), "node_key": enc(pub),
+			"relay_endpoint": identity, "services": map[string]bool{"relay": true, "stun": withSTUN},
+			"public_relay": serviceauthority.RelayAnonymous,
+			"issued_at":    now.Unix(), "expires_at": now.Add(lifetime).Unix(),
+		}
+		if withSTUN {
+			doc["stun"] = []string{"stun:" + host + ":3478"}
+		}
+		payload, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := ed25519.Sign(key, append([]byte(domain), payload...))
+		raw, err := json.Marshal(map[string]any{"version": 2, "descriptor": enc(payload), "signature": enc(sig)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	stunGossip = makeEnv(81, stunIdentity, "stun-peer.example", serviceauthority.GossipDomain, 24*time.Hour, true)
+	stunLive = makeEnv(81, stunIdentity, "stun-peer.example", serviceauthority.DescriptorDomain, 5*time.Minute, true)
+	relayOnlyGossip = makeEnv(82, relayOnlyIdentity, "relay-only.example", serviceauthority.GossipDomain, 24*time.Hour, false)
+
+	pool := New("", insecureLocalPolicy(server), func() time.Time { return now }, diagnostics.Sink{})
+	defer pool.Close()
+
+	hostScope := Scope{Generation: 1}
+	pool.Refresh(t.Context(), hostScope, Seeds{Active: []string{"https://stun-peer.example:" + port}})
+	if wsHits.Load() != 0 {
+		t.Fatalf("host-only STUN refresh dialed /v2/ws %d times, want 0", wsHits.Load())
+	}
+	if stunDescriptorHits.Load() != 1 {
+		t.Fatalf("host-only STUN descriptor probes = %d, want 1 (relay-only peer skipped)", stunDescriptorHits.Load())
+	}
+	stun := pool.STUN(1)
+	if len(stun) != 1 || stun[0].URL != "stun:127.0.0.1:3478" {
+		t.Fatalf("host-only STUN = %+v, want [stun:127.0.0.1:3478]", stun)
+	}
+	if err := pool.Verify(t.Context(), hostScope, stunIdentity); err == nil {
+		t.Fatal("Verify unexpectedly accepted host-only scope without Origin")
+	}
+
+	// Verify scope advancement upgrades host-only to relay scope without allowing downgrade.
+	cycle := &refreshCycle{scope: hostScope}
+	relayScope := Scope{Origin: "https://front.example", Generation: 1}
+	cycle.advanceScope(relayScope)
+	if cycle.scope != relayScope {
+		t.Fatalf("advanceScope did not upgrade host-only to relay scope: %+v", cycle.scope)
+	}
+	cycle.advanceScope(hostScope)
+	if cycle.scope != relayScope {
+		t.Fatalf("advanceScope downgraded relay scope to host-only: %+v", cycle.scope)
+	}
+}

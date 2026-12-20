@@ -59,7 +59,7 @@ func TestWindowsCLIResumeDiscardRetriesAfterPartHandleReleased(t *testing.T) {
 		stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 		logger := logFunc(func(format string, values ...any) { _, _ = fmt.Fprintf(stderr, format+"\n", values...) })
 		runner := newRunner(resumeDependencies{
-			inventories:  filesystemResumeStateInventoryOpener{recovery: application},
+			inventories:  filesystemResumeStateInventoryOpener{recovery: EngineRecovery(application)},
 			confirmation: &fakeResumeConfirmationTerminal{interactive: true, line: confirmLine},
 			parser:       flagRequestParser{},
 			renderer:     textRenderer{},
@@ -153,7 +153,7 @@ func TestWindowsCLIResumeDiscardRetriesAfterOpDirHandleReleased(t *testing.T) {
 		stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 		logger := logFunc(func(format string, values ...any) { _, _ = fmt.Fprintf(stderr, format+"\n", values...) })
 		runner := newRunner(resumeDependencies{
-			inventories:  filesystemResumeStateInventoryOpener{recovery: application},
+			inventories:  filesystemResumeStateInventoryOpener{recovery: EngineRecovery(application)},
 			confirmation: &fakeResumeConfirmationTerminal{interactive: true, line: confirmLine},
 			parser:       flagRequestParser{},
 			renderer:     textRenderer{},

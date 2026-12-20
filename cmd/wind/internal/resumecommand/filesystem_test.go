@@ -49,7 +49,7 @@ func TestFilesystemRunnerUsesEngineRecoveryWithoutCreatingMissingRoot(t *testing
 	missing := filepath.Join(t.TempDir(), "missing")
 	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 	runner := NewFilesystemRunner(FilesystemConfig{
-		Recovery: application, Input: strings.NewReader(""), Output: stdout,
+		Recovery: EngineRecovery(application), Input: strings.NewReader(""), Output: stdout,
 		RawTerminalOutput: stderr, DiagnosticOutput: testDiagnosticOutput{writer: stderr},
 		Logf: func(format string, args ...any) { _, _ = fmt.Fprintf(stderr, format, args...) },
 	})
@@ -72,7 +72,7 @@ func TestFilesystemRunnerUsesEngineRecoveryWithoutCreatingMissingRoot(t *testing
 	for _, target := range []string{regularFile, filepath.Join(regularFile, "sub")} {
 		fileOut, fileErr := &bytes.Buffer{}, &bytes.Buffer{}
 		fileRunner := NewFilesystemRunner(FilesystemConfig{
-			Recovery: application, Input: strings.NewReader(""), Output: fileOut,
+			Recovery: EngineRecovery(application), Input: strings.NewReader(""), Output: fileOut,
 			RawTerminalOutput: fileErr, DiagnosticOutput: testDiagnosticOutput{writer: fileErr},
 			Logf: func(format string, args ...any) { _, _ = fmt.Fprintf(fileErr, format, args...) },
 		})
@@ -152,7 +152,7 @@ func TestFilesystemResumeDiscardRaceOmitsMalformedStageAndNativeClass(t *testing
 				_, _ = fmt.Fprintf(stderr, format+"\n", values...)
 			})
 			runner := newRunner(resumeDependencies{
-				inventories: filesystemResumeStateInventoryOpener{recovery: application},
+				inventories: filesystemResumeStateInventoryOpener{recovery: EngineRecovery(application)},
 				confirmation: callbackConfirmationTerminal{
 					onReadLine: func() (string, error) {
 						if err := os.RemoveAll(tc.removeDir(root, opDir)); err != nil {

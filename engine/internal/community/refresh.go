@@ -38,13 +38,14 @@ type refreshCycle struct {
 	scope Scope
 }
 
-// advanceScope records a newer non-empty scope without letting a delayed
-// caller roll the network generation backwards.
+// advanceScope records a newer active scope without letting a delayed caller
+// roll the network generation backwards or downgrade a relay scope to host-only.
 func (c *refreshCycle) advanceScope(next Scope) {
-	if next.Origin == "" {
+	if !next.warmsHost() {
 		return
 	}
-	if c.scope.Origin == "" || next.Generation > c.scope.Generation || (next.Generation == c.scope.Generation && next.Origin != c.scope.Origin) {
+	if !c.scope.warmsHost() || next.Generation > c.scope.Generation ||
+		(next.Generation == c.scope.Generation && next.Origin != "" && next.Origin != c.scope.Origin) {
 		c.scope = next
 	}
 }
@@ -110,12 +111,16 @@ func (p *Pool) runRefresh(cycle *refreshCycle, cursor int, seeds Seeds) {
 	}
 	var initial sync.WaitGroup
 	var initialAttempted []string
+	var initialWarmed bool
 	var warmedScope Scope
 	if len(records) > 0 {
 		p.mu.Lock()
 		warmedScope = cycle.scope
 		p.mu.Unlock()
-		initial.Go(func() { initialAttempted = p.warm(p.ctx, warmedScope, cursor, fanout, nil) })
+		if warmedScope.warmsHost() {
+			initialWarmed = true
+			initial.Go(func() { initialAttempted = p.warm(p.ctx, warmedScope, cursor, fanout, nil) })
+		}
 	}
 	pulled := p.pull(cursor, cached, seeds)
 	records = p.records()
@@ -136,9 +141,9 @@ func (p *Pool) runRefresh(cycle *refreshCycle, cursor int, seeds Seeds) {
 	p.mu.Lock()
 	currentScope := cycle.scope
 	p.mu.Unlock()
-	if warmedScope.Origin == "" {
+	if !initialWarmed {
 		warmedScope = currentScope
-		if warmedScope.Origin != "" {
+		if warmedScope.warmsHost() {
 			p.warm(p.ctx, warmedScope, cursor, fanout, nil)
 		}
 	} else if warmedScope == currentScope {
@@ -160,7 +165,7 @@ func (p *Pool) runRefresh(cycle *refreshCycle, cursor int, seeds Seeds) {
 	p.mu.Lock()
 	latestScope := cycle.scope
 	p.mu.Unlock()
-	if latestScope.Origin != "" && latestScope != warmedScope && p.ctx.Err() == nil {
+	if latestScope.warmsHost() && latestScope != warmedScope && p.ctx.Err() == nil {
 		p.warm(p.ctx, latestScope, cursor, fanout, nil)
 	}
 }
@@ -264,22 +269,25 @@ func (p *Pool) pullBatch(ctx context.Context, targets []string) bool {
 	return ready.Load()
 }
 
-func warmEligible(entry peer) bool {
+func warmEligible(entry peer, scope Scope) bool {
+	if !scope.warmsRelay() {
+		return entry.d.OffersCommunityService() && entry.d.Services.STUN
+	}
 	return entry.d.OffersCommunityService()
 }
 
 func warmVerified(entry peer, scope Scope, now time.Time) bool {
-	if !warmEligible(entry) {
+	if !warmEligible(entry, scope) {
 		return false
 	}
-	if entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay {
+	if scope.warmsRelay() && entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay {
 		return entry.relay.scope == scope && entry.relay.until.After(now)
 	}
 	return entry.host.generation == scope.Generation && entry.host.until.After(now)
 }
 
 func (p *Pool) verifiedCount(scope Scope) int {
-	if scope.Origin == "" {
+	if !scope.warmsHost() {
 		return 0
 	}
 	now := p.now()
@@ -293,7 +301,7 @@ func (p *Pool) verifiedCount(scope Scope) int {
 }
 
 func (p *Pool) warm(ctx context.Context, scope Scope, cursor, limit int, exclude map[string]struct{}) []string {
-	if scope.Origin == "" || limit <= 0 {
+	if !scope.warmsHost() || limit <= 0 {
 		return nil
 	}
 	records := p.records()
@@ -303,7 +311,7 @@ func (p *Pool) warm(ctx context.Context, scope Scope, cursor, limit int, exclude
 	var candidates []peer
 	for i := range records {
 		entry := records[(cursor+i)%len(records)]
-		if !warmEligible(entry) || entry.warmBlocked(scope, now) {
+		if !warmEligible(entry, scope) || entry.warmBlocked(scope, now) {
 			continue
 		}
 		if exclude != nil {
@@ -370,6 +378,9 @@ func (p *Pool) Verify(ctx context.Context, scope Scope, identity string) error {
 	if p == nil {
 		return serviceauthority.ErrExpired
 	}
+	if !scope.warmsRelay() {
+		return errors.New("anonymous relay unavailable")
+	}
 	if err := p.check(ctx, scope, identity, 0, probeLaneForeground); err != nil {
 		return err
 	}
@@ -383,7 +394,7 @@ func (p *Pool) Verify(ctx context.Context, scope Scope, identity string) error {
 }
 
 func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValidity time.Duration, lane probeLane) error {
-	if p == nil {
+	if p == nil || !scope.warmsHost() {
 		return serviceauthority.ErrExpired
 	}
 	if ctx == nil {
@@ -404,7 +415,7 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 		p.mu.Unlock()
 		return serviceauthority.ErrExpired
 	}
-	relayTarget := entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay
+	relayTarget := scope.warmsRelay() && entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay
 	fresh := entry.host.generation == scope.Generation && entry.host.until.After(now.Add(minValidity))
 	if relayTarget {
 		fresh = entry.relay.scope == scope && entry.relay.until.After(now.Add(minValidity))
@@ -417,7 +428,7 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 	// plans do not re-dial a node that already refused this scope. Transient
 	// errors still allow an explicit Verify when relayplan falls back to the sole
 	// remaining candidate.
-	if entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.relaySuppressed(now) {
+	if relayTarget && entry.relaySuppressed(now) {
 		p.mu.Unlock()
 		return errors.New("anonymous relay unavailable")
 	}

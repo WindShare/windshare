@@ -19,6 +19,7 @@ import (
 	"github.com/windshare/windshare/core/urlhost"
 	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/internal/statefile"
+	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -30,6 +31,9 @@ const (
 )
 
 func (r *Runtime) startCommunity() {
+	if r.config.Background.CommunityDiscovery == networkconfig.CommunityDiscoveryDisabled {
+		return
+	}
 	if r.config.CommunitySettingsPath == "" && len(r.config.BootstrapNodes) == 0 {
 		return
 	}
@@ -56,7 +60,7 @@ func (r *Runtime) startCommunity() {
 			}
 		}
 	})
-	if r.config.CommunitySettingsPath == "" {
+	if r.config.CommunitySettingsPath == "" || r.config.Background.CommunityDiscovery == networkconfig.CommunityDiscoverySTUNFallback {
 		return
 	}
 	// Run owned-relay eligibility observation on an independent loop so offline
@@ -80,6 +84,10 @@ func (r *Runtime) startCommunity() {
 }
 
 func (r *Runtime) refreshCommunity() {
+	if r.config.Background.CommunityDiscovery == networkconfig.CommunityDiscoverySTUNFallback {
+		r.refreshCommunitySTUNFallback()
+		return
+	}
 	settings, allowed := r.communitySettings(r.ctx)
 	r.deliverCommunityNotice(r.ctx)
 	if !allowed {
@@ -92,6 +100,49 @@ func (r *Runtime) refreshCommunity() {
 		origin = r.frontend(settings.FrontURL).primary
 	}
 	r.community.Refresh(r.ctx, r.scope(origin), r.seeds(settings))
+}
+
+// refreshCommunitySTUNFallback avoids speculative community pulls while a
+// signed directory already supplies reviewed STUN, falling back to host-only
+// community STUN warming when the directory is unprovisioned, unreachable, or
+// carries no STUN endpoints.
+func (r *Runtime) refreshCommunitySTUNFallback() {
+	settings, allowed := r.communitySettings(r.ctx)
+	if !allowed {
+		return
+	}
+	if r.directoryHasSTUN() {
+		return
+	}
+	if r.directory != nil {
+		if _, usable := r.directory.Snapshot(); !usable && r.directory.BackgroundRefreshEnabled() {
+			_ = r.directory.Refresh(r.ctx)
+			if r.ctx.Err() != nil || r.directoryHasSTUN() {
+				return
+			}
+		}
+	}
+	r.community.Refresh(r.ctx, community.Scope{Generation: r.generation()}, r.seeds(settings))
+}
+
+func (r *Runtime) directoryHasSTUN() bool {
+	if r.directory == nil {
+		return false
+	}
+	snapshot, usable := r.directory.Snapshot()
+	if !usable {
+		return false
+	}
+	payload := snapshot.Payload()
+	if len(payload.PublicSTUN) > 0 {
+		return true
+	}
+	for _, node := range payload.Nodes {
+		if node.HasRole("stun") && len(node.STUN) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runtime) observeOwnedRelays(cursor *int) {

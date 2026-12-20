@@ -87,16 +87,16 @@ func (r *Runtime) run(changes <-chan networkstate.Snapshot, unsubscribe func()) 
 }
 
 func (r *Runtime) handleNetworkChange() {
-	r.kickCommunity()
-	r.kickOwnerObserve()
 	if r.directory != nil {
 		r.directory.NetworkChanged()
 	}
+	r.kickCommunity()
+	r.kickOwnerObserve()
 	r.checkFrontends()
 }
 
 func (r *Runtime) checkFrontends() {
-	if r.config.LinkHost == "" {
+	if r.config.Background.SkipFrontendProbes || r.config.LinkHost == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, frontendTimeout)

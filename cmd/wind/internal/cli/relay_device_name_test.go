@@ -65,7 +65,7 @@ func TestRelaySetupDeviceNameFailureTakesPrecedenceOverCancellation(t *testing.T
 			cancel: cancel,
 		}}, nil
 	})
-	application, err := app.newApplication(diagnostics.Sink{})
+	application, err := app.newApplication(diagnostics.Sink{}, networkPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}

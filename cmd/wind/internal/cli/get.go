@@ -22,6 +22,8 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/networkdirectory"
 )
 
 type receiveCommand string
@@ -65,7 +67,7 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 		return ExitFailure
 	}
 	defer runtime.Close()
-	closeApp, err := a.ensureApplicationWithScope(runtime.diagnosticSink(), receiveNetworkScope(request))
+	closeApp, err := a.ensureApplication(runtime.diagnosticSink(), receiveNetworkPolicy(request))
 	if err != nil {
 		runtime.StageCommandFailure(ExitFailure, classifyFailure(err))
 		return ExitFailure
@@ -514,19 +516,29 @@ func parseBareTimeoutSeconds(value string) (time.Duration, error) {
 	return time.Duration(seconds) * time.Second, nil
 }
 
-func receiveNetworkScope(request receiveRequest) applicationNetworkScope {
-	scope := applicationNetworkScope{
-		// Receive commands never format share links or use community nodes as
-		// relays; official directory snapshots already supply STUN, and
-		// disabling frontends clears LinkHost/BackupEntry which
-		// community.(*Pool).warm requires for its Origin.
-		disableFrontends: true,
-		disableCommunity: true,
+// receiveNetworkPolicy declares background network behavior for wind get and
+// wind resume retry. Receive commands never format share links or authenticate
+// official accounts. Direct relay links refresh the signed directory only once
+// local trust expires (or never in relay-only mode, which creates no ICE), and
+// auto/p2p-only downloads retain host-only community STUN as a fallback when
+// official directory STUN is unavailable.
+func receiveNetworkPolicy(request receiveRequest) networkPolicy {
+	policy := networkPolicy{
+		background: networkconfig.BackgroundPolicy{
+			SkipFrontendProbes: true,
+			SkipAccountService: true,
+			CommunityDiscovery: networkconfig.CommunityDiscoverySTUNFallback,
+		},
+	}
+	if request.connectivity == engine.ConnectivityRelayOnly {
+		policy.background.CommunityDiscovery = networkconfig.CommunityDiscoveryDisabled
 	}
 	if len(request.link.NodeAliases) == 0 {
-		// Direct relay URLs need no directory mirror refresh; local verified
-		// trust still serves ICE and alias retirement.
-		scope.disableDirectory = true
+		if request.connectivity == engine.ConnectivityRelayOnly {
+			policy.directoryRefresh = networkdirectory.RefreshManual
+		} else {
+			policy.directoryRefresh = networkdirectory.RefreshWhenExpired
+		}
 	}
-	return scope
+	return policy
 }
