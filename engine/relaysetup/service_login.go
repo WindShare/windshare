@@ -134,7 +134,7 @@ func (pending *PendingSetup) serviceLogin(invitation string) (*ServiceLogin, err
 
 // Only public delegations need DNS screening. The owner can approve the
 // device immediately, even while that check is pending.
-func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (Snapshot, error) {
+func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (*PendingSetup, error) {
 	enrolled := pending.enrollment()
 	approval := func(login *ServiceLogin) Progress {
 		return Progress{
@@ -147,7 +147,7 @@ func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, s
 	}
 	login, err := pending.offeredLogin(enrolled.Account)
 	if err != nil {
-		return Snapshot{}, err
+		return nil, err
 	}
 	if login == nil || login.Status != LoginAvailable {
 		run.emit(progress, approval(login))
@@ -155,7 +155,7 @@ func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, s
 	}
 	d, err := resolveDestination(pending.RelayURL, pending.AccountLoginPage)
 	if err != nil {
-		return Snapshot{}, err
+		return nil, err
 	}
 	if !d.publicDelegation() {
 		run.emit(progress, approval(login))
@@ -181,7 +181,7 @@ func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, s
 	}()
 	run.emit(report, approval(&ServiceLogin{Status: LoginChecking}))
 	if err := ctx.Err(); err != nil {
-		return Snapshot{}, err
+		return nil, err
 	}
 	checks.Go(func() {
 		page, _ := url.Parse(d.origin)

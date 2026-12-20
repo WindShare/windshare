@@ -20,7 +20,7 @@ func installationResult(saved relayconfig.Config, address, credentialID string) 
 
 func (run *workflow) install(ctx context.Context, revision string, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if current.Pending != nil {
+		if current.PendingFor(candidate.PublicURL) != nil {
 			return ErrPendingSetup
 		}
 		if current.SettingsRevision() != revision {
@@ -28,6 +28,7 @@ func (run *workflow) install(ctx context.Context, revision string, candidate rel
 		}
 		next, err := apply(current.Config, candidate)
 		if err == nil {
+			current.expireApprovals(run.dependencies.Now())
 			current.Config = next
 		}
 		return err
@@ -41,23 +42,24 @@ func (run *workflow) install(ctx context.Context, revision string, candidate rel
 // Discovery can run concurrently with a second client finishing the pairing.
 // Commit the key and retire the exact checkpoint in the same local transaction.
 func (run *workflow) replacePairing(ctx context.Context, saved Snapshot, request Request) (Result, error) {
-	pending := saved.Pending
+	pending := saved.PendingFor(request.URL)
 	if !pending.matches(request) {
 		return Result{}, ErrSetupSuperseded
 	}
-	if pending.SettingsRevision != saved.SettingsRevision() {
+	if pending.RelayRevision != saved.relayRevision(pending.RelayURL) {
 		return Result{}, errSettingsChangedWhilePending
 	}
 	profile := run.manualProfile(ctx, saved, request)
 	var abandoned *PendingSetup
 	committed, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if !current.Pending.matches(request) {
+		active := current.pairings[pending.OperationID]
+		if !active.matches(request) {
 			return ErrSetupSuperseded
 		}
-		if current.SettingsRevision() != pending.SettingsRevision {
+		if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
 			return errSettingsChangedWhilePending
 		}
-		if current.Pending.credential().AccessKey == request.AccessKey {
+		if active.credential().AccessKey == request.AccessKey {
 			return errReplacingWithClaimedKey
 		}
 		next, err := current.ReplaceIdentity(profile)
@@ -89,10 +91,10 @@ func pendingInstallation(current Snapshot, pending *PendingSetup) (relayconfig.C
 	if err := ownsPending(current, pending); err != nil {
 		return relayconfig.Config{}, err
 	}
-	if current.Pending.phase.stage() != (installing{}).stage() {
+	if current.pairings[pending.OperationID].phase.stage() != (installing{}).stage() {
 		return relayconfig.Config{}, ErrSetupSuperseded
 	}
-	if current.SettingsRevision() != pending.SettingsRevision {
+	if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
 		return relayconfig.Config{}, errSettingsChangedWhilePending
 	}
 	return current.ReplaceIdentity(pending.profile(pending.credential().AccessKey))

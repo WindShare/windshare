@@ -136,7 +136,7 @@ func observeLoginDNS(t *testing.T, answers []loginDNSAnswer) ServiceLogin {
 	t.Helper()
 	saved := prior()
 	pending := expiredPending(time.Now())
-	saved.Pending = pending
+	saved.seedPairing(pending)
 	setExpiry(pending, time.Now().Add(time.Minute).UnixMilli())
 	pending.AccountLoginPage = "https://accounts.example/device"
 	enrolled := pending.enrollment()

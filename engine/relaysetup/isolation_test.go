@@ -31,7 +31,7 @@ func writeSetupRecord(t *testing.T, store FileStore, id string, data []byte) str
 
 func TestIsolatedRecordsDoNotBlockAnotherRelay(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	pending := pendingCredential(now).Pending
+	pending := pendingCredential(now).onlyPairing()
 	for _, scenario := range []struct {
 		name  string
 		guest bool
@@ -95,7 +95,7 @@ func TestIsolatedRecordsDoNotBlockAnotherRelay(t *testing.T) {
 			if scenario.pair {
 				key = "paired-key"
 			}
-			if err != nil || saved.Pending != nil || len(saved.Profiles) != 2 ||
+			if err != nil || saved.onlyPairing() != nil || len(saved.Profiles) != 2 ||
 				saved.Profiles[1].PublicURL != relay || saved.Profiles[1].AccessKey != key {
 				t.Fatal("unexpected installed profiles", err)
 			}
@@ -105,7 +105,7 @@ func TestIsolatedRecordsDoNotBlockAnotherRelay(t *testing.T) {
 
 func TestBadRecordsDoNotDisplaceValidPairingOrRevocation(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	pending := pendingCredential(now).Pending
+	pending := pendingCredential(now).onlyPairing()
 	store := setupFile(t, pending)
 	raw, err := json.Marshal(pending)
 	if err != nil {
@@ -119,12 +119,15 @@ func TestBadRecordsDoNotDisplaceValidPairingOrRevocation(t *testing.T) {
 	writeSetupRecord(t, store, "truncated", []byte("{"))
 	saved, err := store.Load()
 	if err != nil || len(saved.isolated) != 5 || len(saved.revocations) != 0 ||
-		saved.Pending == nil || saved.Pending.OperationID != pending.OperationID {
+		saved.onlyPairing() == nil || saved.onlyPairing().OperationID != pending.OperationID {
 		t.Fatal("valid installation lost", err)
 	}
 	calls := 0
 	offline := errors.New("offline")
 	deps := Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "other.example" && r.Method == http.MethodGet {
+			return nil, offline
+		}
 		calls++
 		if r.URL.Host != "private.example" || r.URL.Path != "/api/enrollments/cancel" {
 			t.Fatal("unexpected request", r.URL)
@@ -135,20 +138,20 @@ func TestBadRecordsDoNotDisplaceValidPairingOrRevocation(t *testing.T) {
 		return response(200, struct{}{})
 	})}
 	service := New(deps)
-	if _, err := service.Run(t.Context(), Request{URL: "https://other.example", Operation: AddProfile, AccessKey: "manual"}, nil); !errors.Is(err, ErrPendingSetup) {
-		t.Fatal("healthy pairing lost its reservation", err)
+	if _, err := service.Run(t.Context(), Request{URL: "https://other.example", Operation: AddProfile, AccessKey: "manual"}, nil); err != nil {
+		t.Fatal("unrelated manual installation blocked", err)
 	}
-	if err := service.CancelOperation(t.Context(), "zzz"); !errors.Is(err, ErrDamagedSetup) || calls != 0 {
+	if err := service.StopOperation(t.Context(), "zzz", AbandonPairing); !errors.Is(err, ErrDamagedSetup) || calls != 0 {
 		t.Fatal("mismatched record was used to cancel", err)
 	}
 	if err := service.Cancel(t.Context(), pending.RelayURL); !errors.Is(err, ErrRevocationPending) {
 		t.Fatal("revocation was not retained", err)
 	}
-	if err := New(deps).CancelOperation(t.Context(), pending.OperationID); err != nil || calls != 2 {
+	if err := New(deps).StopOperation(t.Context(), pending.OperationID, AbandonPairing); err != nil || calls != 2 {
 		t.Fatal("revocation could not be retried after restart", err)
 	}
 	saved, err = store.Load()
-	if err != nil || saved.Pending != nil || len(saved.revocations) != 0 || len(saved.isolated) != 5 {
+	if err != nil || saved.onlyPairing() != nil || len(saved.revocations) != 0 || len(saved.isolated) != 5 {
 		t.Fatal("unexpected state after cancellation", err)
 	}
 }
@@ -189,7 +192,7 @@ func TestValidPairingResumesWithDamagedSibling(t *testing.T) {
 }
 
 func TestIsolatedRecordCannotBeCancelledOrOverwritten(t *testing.T) {
-	pending := pendingCredential(time.Now()).Pending
+	pending := pendingCredential(time.Now()).onlyPairing()
 	store := setupFile(t, pending)
 	writeSetupRecord(t, store, pending.OperationID, []byte(`{"stage":"installing","data":{}}`))
 	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
@@ -199,19 +202,20 @@ func TestIsolatedRecordCannotBeCancelledOrOverwritten(t *testing.T) {
 	if err := service.Cancel(t.Context(), pending.RelayURL); !errors.Is(err, ErrDamagedSetup) {
 		t.Fatal("URL cancellation concealed missing authority", err)
 	}
-	if err := service.CancelOperation(t.Context(), pending.OperationID); !errors.Is(err, ErrDamagedSetup) {
+	if err := service.StopOperation(t.Context(), pending.OperationID, AbandonPairing); !errors.Is(err, ErrDamagedSetup) {
 		t.Fatal("operation cancellation concealed missing authority", err)
 	}
-	if _, err := store.Update(t.Context(), func(s *Snapshot) error { s.Pending = pending; return nil }); !errors.Is(err, ErrDamagedSetup) {
+	if _, err := store.Update(t.Context(), func(s *Snapshot) error { s.seedPairing(pending); return nil }); !errors.Is(err, ErrDamagedSetup) {
 		t.Fatal("an isolated filename was available for reuse", err)
 	}
 }
 
-func TestMultipleValidPairingsRemainAConflict(t *testing.T) {
-	pending := pendingCredential(time.Now()).Pending
+func TestMultipleValidPairingsForSameRelayRemainAConflict(t *testing.T) {
+	pending := pendingCredential(time.Now()).onlyPairing()
 	store := setupFile(t, pending)
 	other := *pending
 	other.OperationID = "second"
+	other.RelayURL = "wss://PRIVATE.example:443/"
 	data, err := json.Marshal(&other)
 	if err != nil {
 		t.Fatal(err)

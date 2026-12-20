@@ -91,11 +91,11 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	if request.ReplaceOperationID != "" {
 		return run.replacePairing(ctx, saved, request)
 	}
-	if pending := saved.Pending; pending != nil {
+	if pending := saved.PendingFor(request.URL); pending != nil {
 		if !request.Anonymous && pending.matches(request) {
-			return run.resumeEnrollment(ctx, saved, request, progress)
+			return run.resumeEnrollment(ctx, pending, request, progress)
 		}
-		saved, err = run.releaseForReplacement(ctx, pending, request)
+		saved, err = run.releaseForReplacement(ctx, saved, pending, request)
 		if err != nil {
 			return Result{}, err
 		}
@@ -145,15 +145,28 @@ func (d discovery) needsEnrollment(request Request) bool {
 	}
 }
 
-func (run *workflow) releaseForReplacement(ctx context.Context, pending *PendingSetup, request Request) (Snapshot, error) {
+// Reap interrupted approvals when adding a relay. An installation may
+// already be active remotely, even after the original browser deadline.
+func (s *Snapshot) expireApprovals(now time.Time) {
+	for id, pending := range s.pairings {
+		if phase, ok := pending.phase.(awaiting); ok && now.UnixMilli() >= phase.Enrollment.ExpiresAt {
+			delete(s.pairings, id)
+		}
+	}
+}
+
+func (run *workflow) releaseForReplacement(ctx context.Context, saved Snapshot, pending *PendingSetup, request Request) (Snapshot, error) {
 	// Interrupted approvals can expire with no client running. Reap them
-	// before rejecting an unrelated setup, including an offline key import.
+	// before deciding whether an offline key import needs an explicit switch.
 	if approval, ok := pending.phase.(awaiting); ok && run.dependencies.Now().UnixMilli() >= approval.Enrollment.ExpiresAt {
 		saved, err := run.clearPending(ctx, pending)
 		if err == nil {
 			run.emit(nil, Progress{Stage: "expired", OperationID: pending.OperationID, EnrollmentID: approval.Enrollment.ID})
 		}
 		return saved, err
+	}
+	if request.AccessKey != "" && pending.RelayRevision == saved.relayRevision(pending.RelayURL) {
+		return Snapshot{}, &SetupError{Recovery: Recovery{Action: RecoveryReplace, RelayURL: request.URL, OperationID: pending.OperationID}, cause: ErrPendingSetup}
 	}
 	if !request.Anonymous || !pending.matches(request) || !pending.GuestAvailable {
 		return Snapshot{}, ErrPendingSetup
@@ -203,7 +216,7 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 		return Result{}, err
 	}
 	pending := &PendingSetup{
-		SettingsRevision: saved.SettingsRevision(), OperationID: encode(operation), Node: discovery.Node, GuestAvailable: discovery.Access == "open" && request.Operation == AddProfile, PublicRelay: discovery.PublicRelay,
+		RelayRevision: saved.relayRevision(discovery.RelayURL), OperationID: encode(operation), Node: discovery.Node, GuestAvailable: discovery.Access == "open" && request.Operation == AddProfile, PublicRelay: discovery.PublicRelay,
 		RelayConstraint: discovery.relayConstraint, RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
 		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName, ClaimSecret: encode(secret), Operation: request.Operation, phase: requesting{}}
 
@@ -217,24 +230,25 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 		return Result{}, err
 	}
 	// Persist the claimant before the first POST so a lost response can recover by digest.
-	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if current.Pending != nil {
+	_, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+		if current.PendingFor(pending.RelayURL) != nil {
 			return ErrPendingSetup
 		}
 		if work, exists := current.revocationFor(pending.RelayURL); exists {
 			return work.failure(ErrSetupSuperseded)
 		}
-		if _, exists := current.revocations[pending.OperationID]; exists {
+		if _, exists := current.revocations[pending.OperationID]; exists || current.pairings[pending.OperationID] != nil {
 			return ErrSetupSuperseded
 		}
-		if current.SettingsRevision() != pending.SettingsRevision {
+		if current.SettingsRevision() != saved.SettingsRevision() || current.importID != saved.importID {
 			return errSettingsChangedBeforePending
 		}
-		current.Pending = pending
+		current.expireApprovals(run.dependencies.Now())
+		current.trackPairing(pending)
 		return nil
 	})
 	if err != nil {
 		return Result{}, err
 	}
-	return run.enroll(ctx, saved, ApprovalNew, progress)
+	return run.enroll(ctx, pending, ApprovalNew, progress)
 }

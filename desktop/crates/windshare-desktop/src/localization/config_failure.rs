@@ -52,6 +52,7 @@ impl Language {
             match failure.code.as_str() {
                 "setup_console_origin" => return "请使用公网 HTTPS 控制台，或与中转同源的局域网控制台。本机回环地址可以使用不同端口，但协议须一致。".into(),
                 "setup_console_address" => return "此控制台需要公网 HTTPS 地址。请检查网络，或使用已有访问密钥添加中转。".into(),
+                "setup_replace" => return "此中转有未完成的配对。清空密钥可继续配对，也可以改用此密钥。".into(),
                 "setup_pending" => return "请先完成或取消已有配对。仅填写以下地址可继续配对。".into(),
                 "setup_superseded" => return "原配对已完成、取消或被替换，请核对当前中转设置。".into(),
                 "setup_timeout" => return "连接超时，请稍后重试。".into(),

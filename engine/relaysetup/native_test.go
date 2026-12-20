@@ -41,7 +41,7 @@ func TestNativeDiscoveryVerifiesEndpointAndUsesLocalKeyAdmission(t *testing.T) {
 				if err != nil || result.RelayURL != base {
 					t.Fatal(result, err)
 				}
-			} else if !errors.Is(err, ErrLocalCredentialRequired) || store.saved.Pending != nil {
+			} else if !errors.Is(err, ErrLocalCredentialRequired) || store.saved.onlyPairing() != nil {
 				t.Fatal("native owner credential entered browser enrollment", err)
 			}
 			if _, err := service.Run(t.Context(), Request{URL: endpoint, Operation: AddProfile}, nil); err == nil || !strings.Contains(err.Error(), base) {
@@ -157,7 +157,7 @@ func TestNativeOwnerEnrollmentAndGuestCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := store.Load()
-	if err != nil || !cancelled || saved.Pending != nil || len(saved.OwnedNative()) != 0 || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "" || saved.Profiles[0].Role != "" {
+	if err != nil || !cancelled || saved.onlyPairing() != nil || len(saved.OwnedNative()) != 0 || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "" || saved.Profiles[0].Role != "" {
 		t.Fatal("guest switch retained the pending enrollment or owner credentials", err)
 	}
 	role = ""

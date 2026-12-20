@@ -23,19 +23,21 @@ func (engine *Engine) StartRelaySetup(ctx context.Context, request RelaySetupReq
 }
 
 func (engine *Engine) CancelRelaySetup(ctx context.Context, address string) error {
-	return engine.cancelRelaySetup(ctx, engine.relaySetup.Cancel, address)
+	return engine.stopRelaySetup(ctx, func(ctx context.Context) error { return engine.relaySetup.Cancel(ctx, address) })
 }
 
-// CancelRelaySetupOperation targets only the receipt returned by a joined setup.
-func (engine *Engine) CancelRelaySetupOperation(ctx context.Context, operationID string) error {
-	return engine.cancelRelaySetup(ctx, engine.relaySetup.CancelOperation, operationID)
+// StopRelaySetupOperation targets only the receipt returned by a joined setup.
+func (engine *Engine) StopRelaySetupOperation(ctx context.Context, operationID string, reason relaysetup.StopReason) error {
+	return engine.stopRelaySetup(ctx, func(ctx context.Context) error {
+		return engine.relaySetup.StopOperation(ctx, operationID, reason)
+	})
 }
 
-func (engine *Engine) cancelRelaySetup(ctx context.Context, cancel func(context.Context, string) error, target string) error {
+func (engine *Engine) stopRelaySetup(ctx context.Context, stop func(context.Context) error) error {
 	// Cancellation changes durable local and remote state, so shutdown must join
 	// it just as it joins enrollment instead of admitting work after Close.
 	current, err := start(engine, ctx, func(ctx context.Context, _ task.Control) task.Completion[struct{}] {
-		return task.Completion[struct{}]{Settlement: relaySetupSettlement(ctx, cancel(ctx, target))}
+		return task.Completion[struct{}]{Settlement: relaySetupSettlement(ctx, stop(ctx))}
 	})
 	if err != nil {
 		return err

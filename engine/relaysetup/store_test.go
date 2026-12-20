@@ -24,7 +24,7 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 	before, _ := os.ReadFile(settings.Path)
 	store := FileStore{Settings: settings}
 	pending := expiredPending(time.Now())
-	if _, err := store.Update(t.Context(), func(snapshot *Snapshot) error { snapshot.Pending = pending; return nil }); err != nil {
+	if _, err := store.Update(t.Context(), func(snapshot *Snapshot) error { snapshot.seedPairing(pending); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(settings.Path)
@@ -41,18 +41,18 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot, err := store.Load()
-	if err != nil || snapshot.Pending == nil || snapshot.Pending.OperationID != pending.OperationID ||
+	if err != nil || snapshot.onlyPairing() == nil || snapshot.onlyPairing().OperationID != pending.OperationID ||
 		snapshot.SettingsRevision() != imported.SettingsRevision() {
 		t.Fatal("import lost operation or settings", snapshot, err)
 	}
-	if snapshot.Pending.SettingsRevision == snapshot.SettingsRevision() {
+	if snapshot.onlyPairing().RelayRevision == snapshot.relayRevision(pending.RelayURL) {
 		t.Fatal("settings edits were excluded from revision")
 	}
 	if err := os.WriteFile(journal, []byte("broken checkpoint"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err = store.Load()
-	if err != nil || snapshot.Pending != nil || len(snapshot.isolated) != 1 || snapshot.isolated[0].Path != journal {
+	if err != nil || snapshot.onlyPairing() != nil || len(snapshot.isolated) != 1 || snapshot.isolated[0].Path != journal {
 		t.Fatal("corrupt checkpoint was not isolated", err, snapshot.isolated)
 	}
 	if config, err := settings.Load(); err != nil || config.SettingsRevision() != imported.SettingsRevision() {

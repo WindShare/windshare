@@ -26,7 +26,7 @@ var (
 	ErrDenied            = errors.New("relay access was refused; approve this device or install a new access key")
 	ErrExpired           = errors.New("relay enrollment expired; start setup again")
 	ErrRevocationPending = errors.New("setup cancelled locally, credential revocation still pending")
-	ErrPendingSetup      = errors.New("another relay setup is pending; finish or cancel it first")
+	ErrPendingSetup      = errors.New("a pairing for this relay is pending; finish or cancel it first")
 	ErrNoPendingSetup    = errors.New("no relay setup is pending; nothing was cancelled")
 	ErrDamagedSetup      = errors.New("cannot verify a damaged pairing record. Check the relay console and revoke any unused device credentials")
 	ErrSetupRunning      = errors.New("relay setup is already running; finish or cancel it first")
@@ -36,7 +36,7 @@ var (
 
 // The recovery for ErrSettingsChanged depends on whether a pending record
 // exists: before one is saved there is nothing to cancel, and once one is saved
-// it blocks every new setup until it is cancelled.
+// it must be retired before replacing that same relay identity.
 var (
 	errSettingsChangedBeforePending = fmt.Errorf("%w; start again", ErrSettingsChanged)
 	errSettingsChangedWhilePending  = fmt.Errorf("%w; cancel this setup and start again", ErrSettingsChanged)

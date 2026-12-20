@@ -2,6 +2,7 @@ package relayconfig
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,16 @@ func (config Config) SettingsRevision() string {
 	data, _ := json.Marshal(config.document())
 	digest := sha256.Sum256(data)
 	return base64.RawURLEncoding.EncodeToString(digest[:])
+}
+
+// RelayRevision fences the profile being changed, including its key. Selection,
+// capacity and all other profiles are read afresh in the committing transaction.
+func (config Config) RelayRevision(address string) string {
+	var target Config
+	if index := config.profileIndex(address); index >= 0 {
+		target.Profiles = config.Profiles[index : index+1]
+	}
+	return target.SettingsRevision()
 }
 
 // Read observes settings and sidecar state without acquiring a write lock or
@@ -94,6 +105,17 @@ func (store FileStore) saveEncoded(config Config, data []byte) error {
 		return err
 	}
 	err = statefile.Transact(context.Background(), path, func(tx *statefile.Transaction) error {
+		// A full import replaces the allowed set, even when the pending
+		// relay is absent from both documents. Incremental edits keep this ID.
+		operations, err := tx.Operations()
+		if err != nil {
+			return err
+		}
+		if len(operations) != 0 {
+			if err := tx.Put(statefile.SettingsImport, []byte(rand.Text())); err != nil {
+				return err
+			}
+		}
 		return stageConfiguration(tx, config, data)
 	})
 	return wrapTransactionError(path, origin, OpSave, err, false)

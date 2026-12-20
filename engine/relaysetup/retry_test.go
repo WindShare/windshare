@@ -30,7 +30,7 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
 				store := &memoryStore{saved: pendingCredential(start)}
-				pending := store.saved.Pending
+				pending := store.saved.onlyPairing()
 				if tc.awaitApproval {
 					pending.phase = awaiting{Enrollment: pending.enrollment()}
 					setExpiry(pending, start.Add(13*time.Second).UnixMilli())
@@ -65,12 +65,12 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 					t.Fatal(err)
 				}
 				if tc.wantErr == ErrExpired {
-					if store.saved.Pending != nil || setupRecovery(t, err).Action != RecoveryRestart {
+					if store.saved.onlyPairing() != nil || setupRecovery(t, err).Action != RecoveryRestart {
 						t.Fatal("expired approval still blocks new pairings")
 					}
 					return
 				}
-				if store.saved.Pending != pending || setupRecovery(t, err).Action != RecoveryContinue {
+				if store.saved.onlyPairing() != pending || setupRecovery(t, err).Action != RecoveryContinue {
 					t.Fatal("interrupting polling discarded the checkpoint")
 				}
 				if !tc.awaitApproval && tc.stalled {
@@ -87,7 +87,7 @@ func TestApprovalRespectsLongServerBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		store := &memoryStore{saved: pendingCredential(start)}
-		pending := store.saved.Pending
+		pending := store.saved.onlyPairing()
 		pending.phase = awaiting{Enrollment: pending.enrollment()}
 		var claims []time.Duration
 		network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
@@ -119,7 +119,7 @@ func TestSuccessfulProtocolResponseResetsInstallationOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		store := &memoryStore{saved: pendingCredential(start)}
-		pending := store.saved.Pending
+		pending := store.saved.onlyPairing()
 		var changes []PollingChange
 		network := fakeNetwork(func(*http.Request) (*http.Response, error) {
 			switch time.Since(start) {

@@ -43,7 +43,7 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 			proxy, attempts := rejectingProxy(t, http.StatusProxyAuthRequired)
 			now := time.Unix(100, 0)
 			saved := pendingCredential(now)
-			pending := saved.Pending
+			pending := saved.onlyPairing()
 			relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
 					t.Errorf("unexpected relay request %s", r.Method)
@@ -55,7 +55,7 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 			pending.RelayURL, pending.ApprovedConsoleOrigin = relay.URL, pending.ConsoleURL
 			switch stage {
 			case "fresh":
-				saved.Pending = nil
+				saved.pairings = nil
 			case "awaiting":
 				pending.phase = awaiting{Enrollment: pending.enrollment()}
 			}
@@ -89,12 +89,12 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 			recovery := setupRecovery(t, err)
 			key := Request{URL: relay.URL, Operation: AddProfile, AccessKey: "replacement"}
 			if stage == "fresh" {
-				if recovery.Action != RecoveryRestart || store.saved.Pending != nil {
+				if recovery.Action != RecoveryRestart || store.saved.onlyPairing() != nil {
 					t.Fatal("unsent enrollment blocked key import", recovery)
 				}
 			} else {
 				if recovery.Action != RecoveryContinue || recovery.OperationID != pending.OperationID ||
-					store.saved.Pending == nil || store.saved.Pending.phase.stage() != stage {
+					store.saved.onlyPairing() == nil || store.saved.onlyPairing().phase.stage() != stage {
 					t.Fatal("lost the pairing receipt", recovery)
 				}
 				if _, err := service.Run(t.Context(), key, nil); !errors.Is(err, ErrPendingSetup) {
@@ -103,7 +103,7 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 				key.ReplaceOperationID = recovery.OperationID
 			}
 			result, err := service.Run(t.Context(), key, nil)
-			if err != nil || store.saved.Pending != nil || len(store.saved.Profiles) != 2 || store.saved.Profiles[1].AccessKey != key.AccessKey {
+			if err != nil || store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 2 || store.saved.Profiles[1].AccessKey != key.AccessKey {
 				t.Fatal("manual installation failed", err)
 			}
 			work, tracked := store.saved.revocationFor(relay.URL)
@@ -117,7 +117,7 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 func TestTemporaryProxyFailureReevaluatesRouteOnRetry(t *testing.T) {
 	proxy, attempts := rejectingProxy(t, http.StatusServiceUnavailable)
 	saved := pendingCredential(time.Now())
-	saved.Pending.RelayConstraint = publicOnDirectDial
+	saved.onlyPairing().RelayConstraint = publicOnDirectDial
 	store := &memoryStore{saved: saved}
 	stream, err := diagnostics.NewStream(4, nil)
 	if err != nil {
@@ -148,13 +148,13 @@ func TestTemporaryProxyFailureReevaluatesRouteOnRetry(t *testing.T) {
 			return nil
 		},
 	})
-	result, err := service.Run(t.Context(), Request{URL: saved.Pending.RelayURL, Operation: AddProfile}, nil)
-	if err != nil || result.CredentialID != "credential" || attempts.Load() != 1 || selections != 2 || store.saved.Pending != nil {
+	result, err := service.Run(t.Context(), Request{URL: saved.onlyPairing().RelayURL, Operation: AddProfile}, nil)
+	if err != nil || result.CredentialID != "credential" || attempts.Load() != 1 || selections != 2 || store.saved.onlyPairing() != nil {
 		t.Fatal(err, result.CredentialID, attempts.Load(), selections)
 	}
 	stream.Close()
 	first, second := (<-stream.Records()).Payload(), (<-stream.Records()).Payload()
-	if first.Get("operation_id").Text() != saved.Pending.OperationID || second.Get("operation_id").Text() != saved.Pending.OperationID ||
+	if first.Get("operation_id").Text() != saved.onlyPairing().OperationID || second.Get("operation_id").Text() != saved.onlyPairing().OperationID ||
 		first.Get("route").Text() != string(routeProxy) || first.Get("proxy_status").Uint() != http.StatusServiceUnavailable ||
 		second.Get("route").Text() != string(routePublicDial) || !second.Get("success").Bool() {
 		t.Fatal("diagnostics lost the route change", first, second)
@@ -174,7 +174,7 @@ func TestProxySelectionFailureDuringInstallation(t *testing.T) {
 			return nil
 		},
 	})
-	_, err := service.Run(t.Context(), Request{URL: store.saved.Pending.RelayURL, Operation: AddProfile}, nil)
+	_, err := service.Run(t.Context(), Request{URL: store.saved.onlyPairing().RelayURL, Operation: AddProfile}, nil)
 	if !errors.Is(err, invalid) || ConnectionProblemOf(err) != problemProxyConfig || setupRecovery(t, err).Action != RecoveryContinue {
 		t.Fatal(err)
 	}

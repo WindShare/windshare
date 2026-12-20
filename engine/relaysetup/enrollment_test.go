@@ -73,7 +73,7 @@ func TestOverlappingEnrollmentRequests(t *testing.T) {
 			if requests != 2 || claims != 1 || confirmations != 1 || !slices.Equal(sources, []ApprovalSource{tc.winner}) {
 				t.Fatalf("requests=%d claims=%d confirmations=%d approvals=%v", requests, claims, confirmations, sources)
 			}
-			if store.saved.Pending != nil || len(store.saved.Profiles) != 1 || store.saved.Profiles[0].AccessKey != "key" {
+			if store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 1 || store.saved.Profiles[0].AccessKey != "key" {
 				t.Fatal("pairing did not commit the issued credential")
 			}
 		})
@@ -83,7 +83,7 @@ func TestOverlappingEnrollmentRequests(t *testing.T) {
 func TestConcurrentInstallationAcknowledgementsCommitOnce(t *testing.T) {
 	now := time.Unix(100, 0)
 	store := &memoryStore{saved: pendingCredential(now)}
-	request := Request{URL: store.saved.Pending.RelayURL, Operation: AddProfile}
+	request := Request{URL: store.saved.onlyPairing().RelayURL, Operation: AddProfile}
 	deps := Dependencies{Store: store, Now: func() time.Time { return now }}
 	confirmations, installs := 0, 0
 	progress := func(p Progress) {
@@ -105,7 +105,7 @@ func TestConcurrentInstallationAcknowledgementsCommitOnce(t *testing.T) {
 		return response(http.StatusOK, struct{}{})
 	})
 	_, err := New(deps).Run(t.Context(), request, progress)
-	if !errors.Is(err, ErrSetupSuperseded) || installs != 1 || store.saved.Pending != nil || len(store.saved.Profiles) != len(prior().Profiles)+1 {
+	if !errors.Is(err, ErrSetupSuperseded) || installs != 1 || store.saved.onlyPairing() != nil || len(store.saved.Profiles) != len(prior().Profiles)+1 {
 		t.Fatalf("confirmations=%d installs=%d err=%v", confirmations, installs, err)
 	}
 }
@@ -115,7 +115,7 @@ func TestLateEnrollmentCannotReviveCancelledRequest(t *testing.T) {
 	for _, replace := range []bool{false, true} {
 		saved := prior()
 		pending := expiredPending(now).withPhase(requesting{})
-		saved.Pending = pending
+		saved.seedPairing(pending)
 		store := &memoryStore{saved: saved}
 		deps := Dependencies{Store: store, Now: func() time.Time { return now }}
 		deps.Network.client = fakeHTTP(func(r *http.Request) (*http.Response, error) {
@@ -128,7 +128,7 @@ func TestLateEnrollmentCannotReviveCancelledRequest(t *testing.T) {
 			if replace {
 				replacement := *pending
 				replacement.OperationID = "replacement"
-				store.saved.Pending = &replacement
+				store.saved.seedPairing(&replacement)
 			}
 			return enrollmentReply(pending.RelayURL, now)
 		})
@@ -136,7 +136,7 @@ func TestLateEnrollmentCannotReviveCancelledRequest(t *testing.T) {
 		if !errors.Is(err, ErrSetupSuperseded) {
 			t.Fatal("late response accepted", err)
 		}
-		current := store.saved.Pending
+		current := store.saved.onlyPairing()
 		if replace {
 			if current == nil || current.OperationID != "replacement" || current.enrollment().ID != "" {
 				t.Fatal("late response advanced a new pairing at the same address")

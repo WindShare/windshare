@@ -156,7 +156,7 @@ func TestShutdownWithdrawsLiveSharesBeforeRevokingEnrollment(t *testing.T) {
 		return SetupResult{RelayURL: input.RelayURL, receiptID: "pending"}, ctx.Err()
 	}
 	var revoked bool
-	a.deps.cancelSetup = func(context.Context, string) error {
+	a.deps.stopSetup = func(context.Context, string, relaysetup.StopReason) error {
 		revoked = true
 		// An unreachable relay can consume the whole cleanup budget here.
 		if task.Snapshot().State != engine.TaskStopping {

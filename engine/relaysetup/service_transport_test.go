@@ -57,7 +57,7 @@ func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
 				if requests != 1 || !canceled {
 					t.Fatalf("discovery requests=%d canceled=%t", requests, canceled)
 				}
-				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.Pending != nil {
+				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.onlyPairing() != nil {
 					t.Fatal("failed discovery changed saved configuration")
 				}
 			})
@@ -136,10 +136,10 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 					t.Fatalf("setup completed before cancellation: %v", runErr)
 				default:
 				}
-				if len(claims) != 1 || store.saved.Pending == nil || store.saved.Pending.enrollment().ID != "enrollment" {
-					t.Fatalf("setup did not reach the pending claim: claims=%v pending=%+v", claims, store.saved.Pending)
+				if len(claims) != 1 || store.saved.onlyPairing() == nil || store.saved.onlyPairing().enrollment().ID != "enrollment" {
+					t.Fatalf("setup did not reach the pending claim: claims=%v pending=%+v", claims, store.saved.onlyPairing())
 				}
-				operationID := store.saved.Pending.OperationID
+				operationID := store.saved.onlyPairing().OperationID
 				canceledAt := time.Now()
 				cancel()
 				synctest.Wait()
@@ -151,8 +151,8 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 				if !errors.Is(runErr, context.Canceled) || time.Since(canceledAt) != 0 {
 					t.Fatalf("setup cancellation error=%v elapsed=%s", runErr, time.Since(canceledAt))
 				}
-				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.Pending == nil ||
-					store.saved.Pending.OperationID != operationID || store.saved.Pending.credential().AccessKey != "" {
+				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.onlyPairing() == nil ||
+					store.saved.onlyPairing().OperationID != operationID || store.saved.onlyPairing().credential().AccessKey != "" {
 					t.Fatal("cancellation changed configuration or lost the resumable transaction")
 				}
 				synctest.Sleep(pollInterval)
@@ -167,7 +167,7 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 				if enrollments != 1 || len(claims) != 2 || !maps.Equal(claims[0], claims[1]) || confirmations != 1 {
 					t.Fatalf("resume changed enrollment identity: enrollments=%d claims=%v confirmations=%d", enrollments, claims, confirmations)
 				}
-				if store.saved.Pending != nil || len(store.saved.Profiles) != len(initial.Profiles)+1 ||
+				if store.saved.onlyPairing() != nil || len(store.saved.Profiles) != len(initial.Profiles)+1 ||
 					store.saved.FrontURL != initial.FrontURL || !slices.Equal(store.saved.ActiveRelays, append(slices.Clone(initial.ActiveRelays), relayURL)) {
 					t.Fatal("resumed installation did not commit the private relay selection")
 				}

@@ -59,14 +59,14 @@ impl Desktop {
     }
 
     pub(super) fn network_settings_busy(&self, cx: &gpui::App) -> bool {
-        let (pending, setup_unfinished) = match &self.runtime {
+        let (pending, blocked) = match &self.runtime {
             Runtime::Native(session) => {
                 let model = session.model(cx);
-                (model.setup_pending(), model.setup.unfinished())
+                (model.setup_pending(), !model.setup.can_configure())
             }
             Runtime::Preview(_) => (false, false),
         };
-        pending || setup_unfinished || self.runtime.selection_disabled(cx)
+        pending || blocked || self.runtime.selection_disabled(cx)
     }
 
     pub fn network_settings_page(&self, theme: Theme, compact: bool, cx: &Context<Self>) -> Div {

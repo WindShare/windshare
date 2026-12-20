@@ -180,7 +180,7 @@ impl Desktop {
             return;
         };
         let model = session.model(cx);
-        if model.setup_pending() || model.setup.unfinished() {
+        if model.setup_pending() || !model.setup.can_configure() {
             return;
         }
         if let Some(Overlay::SharingSetup(_, dialog)) =

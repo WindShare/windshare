@@ -59,7 +59,7 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 			}),
 			public: fakeHTTP(func(r *http.Request) (*http.Response, error) {
 				posted++
-				if store.saved.Pending == nil || r.Method != http.MethodPost || r.URL.Host != "console.example" {
+				if store.saved.onlyPairing() == nil || r.Method != http.MethodPost || r.URL.Host != "console.example" {
 					t.Fatal("request without a committed destination")
 				}
 				switch r.URL.Path {
@@ -85,7 +85,7 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	checkBlocked := func() {
 		t.Helper()
 		before := posted
-		if _, err := New(deps).Run(t.Context(), request, nil); !errors.Is(err, ErrConsoleConfirmation) || posted != before || store.saved.Pending != nil {
+		if _, err := New(deps).Run(t.Context(), request, nil); !errors.Is(err, ErrConsoleConfirmation) || posted != before || store.saved.onlyPairing() != nil {
 			t.Fatalf("unconfirmed console: %v, posts %d -> %d", err, before, posted)
 		}
 	}
@@ -93,7 +93,7 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	confirmed := request
 	confirmed.ConfirmConsole = func(ctx context.Context, prompt ConsoleConfirmation) error {
 		want := ConsoleConfirmation{RelayBaseURL: relay, ConsoleOrigin: console, DeviceName: request.DeviceName}
-		if store.saved.Pending != nil || posted != 0 || prompt != want {
+		if store.saved.onlyPairing() != nil || posted != 0 || prompt != want {
 			t.Fatalf("incorrect or late prompt: got %+v, want %+v", prompt, want)
 		}
 		return nil
@@ -149,7 +149,7 @@ func TestResumedApprovalNeverRequestsBrowserLaunch(t *testing.T) {
 				approval.Account = &accountOffer{Invitation: "aW52aXRl"}
 				pending.phase = awaiting{Enrollment: approval}
 			}
-			saved.Pending = pending
+			saved.seedPairing(pending)
 			service := New(Dependencies{
 				Store: &memoryStore{saved: saved}, Now: func() time.Time { return now },
 				LookupIP: func(context.Context, string, string) ([]netip.Addr, error) { return tc.addresses, nil },
@@ -187,7 +187,7 @@ func TestResumedApprovalNeverRequestsBrowserLaunch(t *testing.T) {
 func TestApprovedConsoleBoundToRecoveryAndCancellation(t *testing.T) {
 	now := time.Unix(100, 0)
 	saved := pendingCredential(now)
-	pending := saved.Pending
+	pending := saved.onlyPairing()
 	pending.RelayURL = "https://relay.example"
 	if pending.validate() == nil {
 		t.Fatal("missing consent in checkpoint")

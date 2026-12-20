@@ -56,7 +56,6 @@ pub struct OtherRunningSetup {
 pub(super) enum RelayAction {
     Connect,
     ReplacePairing(String),
-    Conflict,
 }
 
 impl SetupDialog {
@@ -68,7 +67,7 @@ impl SetupDialog {
             || self.relay.read(cx).value().trim() != pairing.relay_url
             || !matches!(self.page, SetupPage::Relay(op) if Some(op) == pairing.relay_operation)
         {
-            return RelayAction::Conflict;
+            return RelayAction::Connect;
         }
         if self.access_key.read(cx).value().trim().is_empty() {
             return RelayAction::Connect;
@@ -81,7 +80,7 @@ impl SetupDialog {
             && (self.selection_disabled(cx)
                 || self.pending(cx)
                 || self.share_ended(cx)
-                || !self.setup(cx).can_configure(self.operation_id()))
+                || !self.setup(cx).can_configure())
         {
             return;
         }
@@ -98,7 +97,6 @@ impl SetupDialog {
                 }
                 let access_key = self.access_key.read(cx).value().trim().to_owned();
                 let access = match self.relay_action(cx) {
-                    RelayAction::Conflict => return,
                     RelayAction::ReplacePairing(replace_setup_id) => RelayAccess::ReplacePairing {
                         replace_setup_id,
                         access_key,
@@ -142,7 +140,7 @@ impl SetupDialog {
             return;
         }
         if self.pending(cx)
-            || self.setup(cx).unfinished()
+            || !self.setup(cx).can_configure()
             || self.selection_disabled(cx)
             || self.share_ended(cx)
         {
@@ -427,7 +425,7 @@ pub(super) fn dialog_close_action(
 
 pub(super) fn setup_shows_progress(setup: &Setup) -> bool {
     let connecting = setup.context().is_some_and(|ctx| !ctx.relay_url.is_empty());
-    setup.busy() && connecting || setup.requires_cancellation()
+    setup.busy() && connecting || (!setup.can_configure() && setup.requires_cancellation())
 }
 
 pub(super) fn other_running_for_model(
@@ -438,7 +436,7 @@ pub(super) fn other_running_for_model(
     setup
         .context()
         .filter(|ctx| {
-            setup.unfinished() && !operation_id.is_empty() && ctx.operation_id != operation_id
+            !setup.can_configure() && !operation_id.is_empty() && ctx.operation_id != operation_id
         })
         .map(|ctx| OtherRunningSetup {
             share_name: model

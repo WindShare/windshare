@@ -1,0 +1,193 @@
+package desktop
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relaysetup"
+)
+
+func pairingApp(t *testing.T, store relayconfig.FileStore, deps relaysetup.Dependencies) *Application {
+	t.Helper()
+	deps.Store = relaysetup.FileStore{Settings: store}
+	e, err := engine.New(engine.Config{RelaySetup: deps})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := e.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	setup := newNativeSetup(store, e)
+	a, _, _ := fixture(t)
+	a.deps.setup, a.deps.stopSetup, a.deps.load = setup.run, setup.stop, store.Load
+	return a
+}
+
+func submitPairing(t *testing.T, a *Application, input SetupInput) {
+	t.Helper()
+	if reply := a.execute(Request{Command: "configure", Setup: &input}); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+}
+
+func TestDesktopShutdownSettlesOnlyUnclaimedApprovals(t *testing.T) {
+	for _, scenario := range []string{"approval", "installing", "proxy-auth", "explicit-cancel", "switched-during-approval"} {
+		t.Run(scenario, func(t *testing.T) {
+			var starts, claims, cancels, installs atomic.Int32
+			relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				origin := "http://" + r.Host
+				var reply any
+				switch r.URL.Path {
+				case "/.well-known/windshare":
+					reply = map[string]any{"version": 1, "access": "restricted", "relay_url": origin, "console_url": origin}
+				case "/api/enrollments":
+					starts.Add(1)
+					reply = map[string]any{"enrollment_id": "original", "user_code": "CODE", "verification_uri_complete": origin + "/approve", "expires_at": time.Now().Add(time.Minute).UnixMilli(), "interval_ms": 1000}
+				case "/api/enrollments/claim":
+					claims.Add(1)
+					if scenario == "approval" {
+						w.WriteHeader(http.StatusAccepted)
+						reply = map[string]any{"error": "authorization_pending", "retry_after_ms": 1000}
+					} else {
+						reply = map[string]string{"credential_id": "device", "access_key": "claimed-key"}
+					}
+				case "/api/enrollments/cancel":
+					cancels.Add(1)
+					reply = struct{}{}
+				case "/api/enrollments/installed":
+					installs.Add(1)
+					reply = struct{}{}
+				default:
+					t.Errorf("unexpected endpoint %s", r.URL.Path)
+				}
+				_ = json.NewEncoder(w).Encode(reply)
+			}))
+			defer relay.Close()
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if scenario == "proxy-auth" || scenario == "switched-during-approval" {
+					w.WriteHeader(http.StatusProxyAuthRequired)
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer proxy.Close()
+			proxyURL, err := url.Parse(proxy.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			network := relaysetup.NewNetwork(&http.Transport{Proxy: func(r *http.Request) (*url.URL, error) {
+				if r.URL.Path == "/api/enrollments/installed" || (scenario == "switched-during-approval" && r.URL.Path == "/api/enrollments/claim") {
+					return proxyURL, nil
+				}
+				return nil, nil
+			}})
+			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+			waiting := make(chan struct{})
+			a := pairingApp(t, store, relaysetup.Dependencies{Network: network, Wait: func(ctx context.Context, _ time.Duration) error {
+				close(waiting)
+				<-ctx.Done()
+				return ctx.Err()
+			}})
+			input := SetupInput{ID: "pair", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
+			submitPairing(t, a, input)
+			if scenario == "proxy-auth" || scenario == "switched-during-approval" {
+				a.work.Wait()
+				if view := a.snapshot().Setup; view.Recovery != relaysetup.RecoveryContinue || view.Error == nil || view.Error.Code != "setup_proxy_auth" {
+					t.Fatal("missing installation recovery", view)
+				}
+			} else {
+				select {
+				case <-waiting:
+				case <-time.After(3 * time.Second):
+					t.Fatal("did not enter backoff")
+				}
+			}
+			if scenario == "switched-during-approval" {
+				submitPairing(t, a, SetupInput{ID: "frontend", FrontURL: "https://new-front.example"})
+				a.work.Wait()
+				if !a.snapshot().Setup.FrontendSaved {
+					t.Fatal("independent frontend edit was blocked")
+				}
+			}
+			if scenario == "explicit-cancel" {
+				if reply := a.execute(Request{Command: "cancel_setup", SetupID: input.ID}); reply.Error != nil {
+					t.Fatal(reply.Error)
+				}
+			}
+			if err := a.close().Err; err != nil {
+				t.Fatal(err)
+			}
+			saved, err := (relaysetup.FileStore{Settings: store}).Load()
+			if err != nil || len(saved.Profiles) != 0 {
+				t.Fatal("unexpected shutdown commit", err)
+			}
+			if scenario == "approval" || scenario == "switched-during-approval" || scenario == "explicit-cancel" {
+				if cancels.Load() != 1 || saved.PendingFor(relay.URL) != nil {
+					t.Fatal("abandoned setup survived shutdown")
+				}
+				return
+			}
+			if cancels.Load() != 0 || saved.PendingFor(relay.URL) == nil {
+				t.Fatal("shutdown abandoned a claimed key")
+			}
+			restarted := pairingApp(t, store, relaysetup.Dependencies{})
+			input.RelayURL += "/"
+			submitPairing(t, restarted, input)
+			restarted.work.Wait()
+			current, err := store.Load()
+			if err != nil || len(current.Profiles) != 1 || current.Profiles[0].AccessKey != "claimed-key" || starts.Load() != 1 || claims.Load() != 1 || installs.Load() != 1 {
+				t.Fatal("restart failed to finish the original installation exactly once", err)
+			}
+		})
+	}
+}
+
+func TestDesktopPausedPairingAllowsAnotherRelayAndExplicitKeySwitchAfterRestart(t *testing.T) {
+	var cancellations atomic.Int32
+	relay := relayWithUnconfirmedInstallation(t, &cancellations)
+	other := httptest.NewServer(http.NotFoundHandler())
+	defer other.Close()
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	app := pairingApp(t, store, relaysetup.Dependencies{})
+	a := SetupInput{ID: "first", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
+	submitPairing(t, app, a)
+	app.work.Wait()
+	receipt := app.snapshot().Setup.receiptID
+	b := SetupInput{ID: "second", RelayURL: other.URL, RelayOperation: relaysetup.AddProfile, AccessKey: "second-key"}
+	submitPairing(t, app, b)
+	app.work.Wait()
+	if !app.snapshot().Setup.RelaySaved || receipt == "" {
+		t.Fatal("unrelated key was blocked")
+	}
+	if err := app.close().Err; err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := pairingApp(t, store, relaysetup.Dependencies{})
+	a.ID, a.AccessKey = "import", "manual-key"
+	submitPairing(t, restarted, a)
+	restarted.work.Wait()
+	offer := restarted.snapshot().Setup
+	if offer.Recovery != relaysetup.RecoveryReplace || offer.receiptID != receipt || cancellations.Load() != 0 {
+		t.Fatal("ordinary key submission should expose only an explicit replacement", offer)
+	}
+	a.ID, a.ReplaceSetupID = "switch", offer.ID
+	submitPairing(t, restarted, a)
+	restarted.work.Wait()
+	saved, err := (relaysetup.FileStore{Settings: store}).Load()
+	if err != nil || saved.PendingFor(relay.URL) != nil || len(saved.Profiles) != 2 || saved.Profiles[0].AccessKey != b.AccessKey ||
+		saved.Profiles[1].AccessKey != a.AccessKey || cancellations.Load() != 1 || !restarted.snapshot().Setup.RevocationPending {
+		t.Fatal("switch lost another relay or failed to retire the original pairing", err)
+	}
+}

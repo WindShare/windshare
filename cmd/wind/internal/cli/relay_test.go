@@ -614,7 +614,7 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 		t.Fatalf("guest switch cancellations=%d stdout=%q", cancellations.Load(), pStdout.String())
 	}
 	afterSwitch, err := (relaysetup.FileStore{Settings: pendingStore}).Load()
-	if err != nil || afterSwitch.Pending != nil || len(afterSwitch.Profiles) != 1 || afterSwitch.Profiles[0].AccessKey != "" || afterSwitch.Profiles[0].Role != "" {
+	if err != nil || afterSwitch.PendingFor(relayURL) != nil || len(afterSwitch.Profiles) != 1 || afterSwitch.Profiles[0].AccessKey != "" || afterSwitch.Profiles[0].Role != "" {
 		t.Fatalf("state after guest switch = (%+v, %v)", afterSwitch, err)
 	}
 

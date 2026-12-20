@@ -16,9 +16,9 @@ import (
 
 func pendingCredential(now time.Time) Snapshot {
 	saved := prior()
-	saved.Pending = expiredPending(now)
-	saved.Pending = saved.Pending.withPhase(installing{Enrollment: saved.Pending.enrollment(), Credential: credential{ID: "credential", AccessKey: "claimed-key"}})
-	setExpiry(saved.Pending, now.Add(time.Minute).UnixMilli())
+	saved.seedPairing(expiredPending(now))
+	saved.seedPairing(saved.onlyPairing().withPhase(installing{Enrollment: saved.onlyPairing().enrollment(), Credential: credential{ID: "credential", AccessKey: "claimed-key"}}))
+	setExpiry(saved.onlyPairing(), now.Add(time.Minute).UnixMilli())
 	return saved
 }
 
@@ -32,11 +32,11 @@ func TestImportDuringApprovalCannotBeOverwrittenByCheckpointsOrInstallation(t *t
 			}
 			now := time.Unix(100, 0)
 			saved := prior()
-			saved.Pending = expiredPending(now)
-			setExpiry(saved.Pending, now.Add(time.Minute).UnixMilli())
-			saved.Pending.Operation = operation
+			saved.seedPairing(expiredPending(now))
+			setExpiry(saved.onlyPairing(), now.Add(time.Minute).UnixMilli())
+			saved.onlyPairing().Operation = operation
 			if _, err := store.Update(t.Context(), func(current *Snapshot) error {
-				current.Pending = saved.Pending
+				current.seedPairing(saved.onlyPairing())
 				return nil
 			}); err != nil {
 				t.Fatal(err)
@@ -65,20 +65,20 @@ func TestImportDuringApprovalCannotBeOverwrittenByCheckpointsOrInstallation(t *t
 						return nil, nil
 					}
 				})})
-			_, err := service.Run(t.Context(), Request{URL: saved.Pending.RelayURL, Operation: operation}, nil)
+			_, err := service.Run(t.Context(), Request{URL: saved.onlyPairing().RelayURL, Operation: operation}, nil)
 			if !errors.Is(err, ErrSettingsChanged) || confirmations != 0 {
 				t.Fatalf("stale installation was acknowledged: %v, confirmations=%d", err, confirmations)
 			}
 			current, err := store.Load()
 			if err != nil || current.SettingsRevision() != imported.SettingsRevision() ||
-				current.Pending == nil || current.Pending.credential().AccessKey != "key" {
+				current.onlyPairing() == nil || current.onlyPairing().credential().AccessKey != "key" {
 				t.Fatalf("import or cancellation authority was lost: %+v, %v", current, err)
 			}
-			if err := service.Cancel(t.Context(), saved.Pending.RelayURL); err != nil {
+			if err := service.Cancel(t.Context(), saved.onlyPairing().RelayURL); err != nil {
 				t.Fatal(err)
 			}
 			current, err = store.Load()
-			if err != nil || current.Pending != nil || current.SettingsRevision() != imported.SettingsRevision() {
+			if err != nil || current.onlyPairing() != nil || current.SettingsRevision() != imported.SettingsRevision() {
 				t.Fatalf("cancellation reverted imported settings: %+v, %v", current, err)
 			}
 		})
@@ -95,8 +95,7 @@ func TestProfileCapacityIsCheckedBeforeEnrollmentAndAcknowledgement(t *testing.T
 		t.Run(fmt.Sprint(claimed), func(t *testing.T) {
 			saved := clone(full)
 			if claimed {
-				saved.Pending = pendingCredential(now).Pending
-				saved.Pending.SettingsRevision = saved.SettingsRevision()
+				saved.seedPairing(pendingCredential(now).onlyPairing())
 			}
 			store := &memoryStore{saved: saved}
 			service := New(Dependencies{Store: store, Now: func() time.Time { return now },
@@ -123,7 +122,7 @@ func TestProfileCapacityIsCheckedBeforeEnrollmentAndAcknowledgement(t *testing.T
 			if err := service.Cancel(t.Context(), "https://private.example"); !errors.Is(err, wantCancel) {
 				t.Fatal(err)
 			}
-			if store.saved.Pending != nil || len(store.saved.Profiles) != relayconfig.MaximumProfiles {
+			if store.saved.onlyPairing() != nil || len(store.saved.Profiles) != relayconfig.MaximumProfiles {
 				t.Fatal("capacity failure could not be abandoned without changing settings")
 			}
 		})
@@ -141,7 +140,7 @@ func TestAcknowledgedDiskFailureCanBeCancelledAndCancellationCanResume(t *testin
 			return response(200, map[string]bool{"ok": true})
 		case "/api/enrollments/cancel":
 			cancellationRequests++
-			if !confirmed || store.saved.Pending != nil || len(store.saved.revocations) != 1 {
+			if !confirmed || store.saved.onlyPairing() != nil || len(store.saved.revocations) != 1 {
 				t.Fatal("cancellation lost acknowledgement or durable cancellation fence")
 			}
 			return response(200, map[string]bool{"ok": true})
@@ -162,7 +161,7 @@ func TestAcknowledgedDiskFailureCanBeCancelledAndCancellationCanResume(t *testin
 	if _, err := New(dependencies).Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile}, nil); !errors.Is(err, ErrSetupSuperseded) {
 		t.Fatal(err)
 	}
-	if cancellationRequests != 2 || store.saved.Pending != nil || len(store.saved.revocations) != 0 || !slices.Equal(store.saved.Profiles, prior().Profiles) {
+	if cancellationRequests != 2 || store.saved.onlyPairing() != nil || len(store.saved.revocations) != 0 || !slices.Equal(store.saved.Profiles, prior().Profiles) {
 		t.Fatal("abandoned installation changed settings or remained blocking")
 	}
 }
@@ -180,7 +179,7 @@ func TestAnotherServiceCancelsWhileAcknowledgementIsInFlight(t *testing.T) {
 		return response(200, map[string]bool{"ok": true})
 	})
 	_, err := New(dependencies).Run(context.Background(), Request{URL: "https://private.example", Operation: AddProfile}, nil)
-	if !errors.Is(err, ErrSetupSuperseded) || store.saved.Pending != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
+	if !errors.Is(err, ErrSetupSuperseded) || store.saved.onlyPairing() != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
 		t.Fatalf("late acknowledgement resurrected cancelled installation: %v", err)
 	}
 	if errors.Is(err, ErrRevocationPending) || setupRecovery(t, err).Action != RecoveryRestart {
@@ -201,7 +200,7 @@ func TestSupersededInstallationRetainsRevocationReceipt(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			now := time.Unix(100, 0)
 			store := &memoryStore{saved: pendingCredential(now)}
-			original := store.saved.Pending
+			original := store.saved.onlyPairing()
 			offline := errors.New("offline")
 			canceller := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return nil, offline
@@ -218,7 +217,7 @@ func TestSupersededInstallationRetainsRevocationReceipt(t *testing.T) {
 					other.OperationID, other.RelayURL = "second", "https://other.example"
 					other.ApprovedConsoleOrigin = other.ConsoleURL
 					setExpiry(other, now.Add(time.Minute).UnixMilli())
-					store.saved.Pending = other
+					store.saved.seedPairing(other)
 				}
 				if scenario.offline {
 					return nil, offline
@@ -248,10 +247,10 @@ func TestSupersededInstallationRetainsRevocationReceipt(t *testing.T) {
 func TestSettingsChangedDuringAcknowledgementCannotPublishOldIntent(t *testing.T) {
 	store := &memoryStore{saved: pendingCredential(time.Unix(100, 0))}
 	imported := prior()
-	imported.FrontURL = "https://later-choice.example"
+	imported.Profiles = append(imported.Profiles, store.saved.onlyPairing().profile("new-key"))
 	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path == "/api/enrollments/installed" {
-			store.saved.FrontURL = imported.FrontURL
+			store.saved.Profiles = imported.Profiles
 		}
 		return response(200, map[string]bool{"ok": true})
 	})})
@@ -262,7 +261,7 @@ func TestSettingsChangedDuringAcknowledgementCannotPublishOldIntent(t *testing.T
 	if recovery := setupRecovery(t, err); recovery.Action != RecoveryCancel {
 		t.Fatalf("a conflicting pending setup needs cancellation: %+v", recovery)
 	}
-	if err := service.Cancel(t.Context(), "https://private.example"); err != nil || store.saved.Pending != nil {
+	if err := service.Cancel(t.Context(), "https://private.example"); err != nil || store.saved.onlyPairing() != nil {
 		t.Fatalf("acknowledged conflict could not be abandoned: %v", err)
 	}
 }
@@ -270,8 +269,8 @@ func TestSettingsChangedDuringAcknowledgementCannotPublishOldIntent(t *testing.T
 func TestExpiryAfterClaimClearsTheCurrentCheckpoint(t *testing.T) {
 	now := time.Unix(100, 0)
 	saved := prior()
-	saved.Pending = expiredPending(now)
-	setExpiry(saved.Pending, now.Add(time.Minute).UnixMilli())
+	saved.seedPairing(expiredPending(now))
+	setExpiry(saved.onlyPairing(), now.Add(time.Minute).UnixMilli())
 	store := &memoryStore{saved: saved}
 	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
 		Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
@@ -281,7 +280,7 @@ func TestExpiryAfterClaimClearsTheCurrentCheckpoint(t *testing.T) {
 			return response(410, map[string]string{"error": "expired_token"})
 		})})
 	_, err := service.Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile}, nil)
-	if !errors.Is(err, ErrExpired) || errors.Is(err, ErrSetupSuperseded) || store.saved.Pending != nil {
+	if !errors.Is(err, ErrExpired) || errors.Is(err, ErrSetupSuperseded) || store.saved.onlyPairing() != nil {
 		t.Fatalf("expiry tried to clear a stale approval checkpoint: %v", err)
 	}
 }

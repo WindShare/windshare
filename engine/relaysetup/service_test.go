@@ -22,19 +22,38 @@ type memoryStore struct {
 	failInstall bool
 }
 
+func (s Snapshot) onlyPairing() *PendingSetup {
+	if len(s.pairings) > 1 {
+		panic("ambiguous single-relay fixture")
+	}
+	for _, pending := range s.pairings {
+		return pending
+	}
+	return nil
+}
+
+func (s *Snapshot) seedPairing(pending *PendingSetup) {
+	s.pairings = nil
+	if pending != nil {
+		pending.RelayRevision = s.relayRevision(pending.RelayURL)
+		s.trackPairing(pending)
+	}
+}
+
 func clone(config Snapshot) Snapshot {
 	config.revocations = maps.Clone(config.revocations)
 	config.Profiles = slices.Clone(config.Profiles)
 	config.ActiveRelays = slices.Clone(config.ActiveRelays)
-	if config.Pending != nil {
-		pending := *config.Pending
-		config.Pending = &pending
+	config.pairings = maps.Clone(config.pairings)
+	for id, entry := range config.pairings {
+		pending := *entry
+		config.pairings[id] = &pending
 	}
 	return config
 }
 func (store *memoryStore) Load() (Snapshot, error) { return clone(store.saved), nil }
 func (store *memoryStore) Save(config Snapshot) error {
-	if store.failInstall && config.Pending == nil && len(config.revocations) == 0 {
+	if store.failInstall && len(config.pairings) == 0 && len(config.revocations) == 0 {
 		return errors.New("disk unavailable")
 	}
 	if config.SettingsRevision() != store.saved.SettingsRevision() {
@@ -42,8 +61,8 @@ func (store *memoryStore) Save(config Snapshot) error {
 			return err
 		}
 	}
-	if config.Pending != nil {
-		if err := config.Pending.validate(); err != nil {
+	for _, pending := range config.pairings {
+		if err := pending.validate(); err != nil {
 			return err
 		}
 	}
@@ -165,7 +184,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 		case "/api/enrollments":
 			requests++
 			claimDigest = body["claim_digest"]
-			if store.saved.Pending == nil || claimDigest == "" {
+			if store.saved.onlyPairing() == nil || claimDigest == "" {
 				t.Fatal("request not durably bound to client")
 			}
 			return response(200, map[string]any{"enrollment_id": "enrollment", "user_code": "ABCD-EFGH", "account_invitation": "aW52aXRl", "verification_uri_complete": "https://console.example/?code=ABCD-EFGH", "expires_at": now.Add(time.Minute).UnixMilli(), "interval_ms": 5000})
@@ -177,13 +196,13 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 			if claims == 2 {
 				return response(503, map[string]any{"error": "temporarily_unavailable", "retry_after_ms": 1000})
 			}
-			if body["claim_secret"] == "" || store.saved.Pending.enrollment().ID != "enrollment" {
+			if body["claim_secret"] == "" || store.saved.onlyPairing().enrollment().ID != "enrollment" {
 				t.Fatal("claim preceded durable enrollment")
 			}
 			return response(200, map[string]string{"access_key": "client-only-key", "credential_id": "credential"})
 		case "/api/enrollments/installed":
 			confirmations++
-			if store.saved.Pending.credential().AccessKey != "client-only-key" || len(store.saved.Profiles) != 1 ||
+			if store.saved.onlyPairing().credential().AccessKey != "client-only-key" || len(store.saved.Profiles) != 1 ||
 				!slices.Equal(store.saved.ActiveRelays, []string{"https://public.example"}) {
 				t.Fatal("incomplete setup changed the active selection")
 			}
@@ -225,7 +244,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 	if login == nil || login.URL != "https://accounts.example/device#invite=aW52aXRl" {
 		t.Fatalf("lost the account login destination during enrollment: %v", login)
 	}
-	if store.saved.Pending == nil || !store.saved.Pending.ManagedTurn || store.saved.Pending.credential().AccessKey != "client-only-key" || len(store.saved.Profiles) != 1 {
+	if store.saved.onlyPairing() == nil || !store.saved.onlyPairing().ManagedTurn || store.saved.onlyPairing().credential().AccessKey != "client-only-key" || len(store.saved.Profiles) != 1 {
 		t.Fatal("lost pending installation")
 	}
 	store.failInstall = false
@@ -233,7 +252,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 	if err != nil || result.CredentialID != "credential" || requests != 1 || claims != 3 || confirmations != 2 || waits != 2 {
 		t.Fatalf("recovery repeated enrollment: %+v %v", result, err)
 	}
-	if len(store.saved.Profiles) != 2 || !store.saved.Profiles[1].ManagedTurn || store.saved.Pending != nil || store.saved.FrontURL != "https://chosen.example" ||
+	if len(store.saved.Profiles) != 2 || !store.saved.Profiles[1].ManagedTurn || store.saved.onlyPairing() != nil || store.saved.FrontURL != "https://chosen.example" ||
 		!slices.Equal(store.saved.ActiveRelays, []string{"https://public.example", "https://private.example"}) {
 		t.Fatal("private selection did not commit atomically")
 	}
@@ -260,13 +279,13 @@ func TestCancelledRequestKeepsPriorConfigurationAndCanBeExplicitlyAbandoned(t *t
 	if _, err := service.Run(t.Context(), Request{URL: "https://private.example", DeviceName: "Laptop", ConfirmConsole: acceptConsole, Operation: AddProfile}, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if store.saved.Pending == nil || len(store.saved.Profiles) != 1 {
+	if store.saved.onlyPairing() == nil || len(store.saved.Profiles) != 1 {
 		t.Fatal("interruption lost transaction or changed configuration")
 	}
-	if err := service.Cancel(t.Context(), "https://other.example"); !errors.Is(err, ErrPendingSetup) {
+	if err := service.Cancel(t.Context(), "https://other.example"); !errors.Is(err, ErrNoPendingSetup) {
 		t.Fatalf("cancel a different relay: %v", err)
 	}
-	if err := service.Cancel(t.Context(), "wss://PRIVATE.example:443/"); err != nil || store.saved.Pending != nil || len(store.saved.Profiles) != 1 {
+	if err := service.Cancel(t.Context(), "wss://PRIVATE.example:443/"); err != nil || store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 1 {
 		t.Fatalf("cancel an equivalent relay URL: %v", err)
 	}
 }
@@ -286,7 +305,7 @@ func TestCancelDistinguishesInvalidURLFromMissingSetup(t *testing.T) {
 			t.Fatalf("Cancel(%q) = %v, want invalid relay URL", address, err)
 		}
 	}
-	if store.saved.Pending != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
+	if store.saved.onlyPairing() != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
 		t.Fatal("cancellation without pending setup changed settings")
 	}
 }
@@ -311,7 +330,7 @@ func TestCancelInterruptingDiscoveryBeforePendingIsSaved(t *testing.T) {
 	if err := service.Cancel(t.Context(), "https://private.example"); err != nil {
 		t.Fatalf("cancelling an unsaved running setup: %v", err)
 	}
-	if err := <-result; !errors.Is(err, context.Canceled) || store.saved.Pending != nil {
+	if err := <-result; !errors.Is(err, context.Canceled) || store.saved.onlyPairing() != nil {
 		t.Fatalf("running setup was not cancelled: %v", err)
 	}
 }
@@ -368,8 +387,8 @@ func TestSettingsChangedBeforePendingIsSavedOnlyAsksToStartAgain(t *testing.T) {
 					"console_url": "https://private.example"})
 			})})
 			_, err := service.Run(t.Context(), Request{URL: "https://private.example", DeviceName: "Laptop", Operation: AddProfile}, nil)
-			if !errors.Is(err, ErrSettingsChanged) || store.saved.Pending != nil {
-				t.Fatalf("Run = %v, pending=%v", err, store.saved.Pending)
+			if !errors.Is(err, ErrSettingsChanged) || store.saved.onlyPairing() != nil {
+				t.Fatalf("Run = %v, pending=%v", err, store.saved.onlyPairing())
 			}
 			if recovery := setupRecovery(t, err); recovery.Action != RecoveryRestart {
 				t.Fatalf("recovery requires a setup that was never saved: %+v", recovery)

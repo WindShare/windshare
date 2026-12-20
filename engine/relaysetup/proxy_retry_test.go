@@ -62,7 +62,7 @@ func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
 			start := time.Now()
 			now := start
 			store := &memoryStore{saved: pendingCredential(now)}
-			initial := store.saved.Pending
+			initial := store.saved.onlyPairing()
 			waits := 0
 			service := New(Dependencies{Store: store, Network: NewNetwork(transport),
 				Now: func() time.Time { return now },
@@ -79,7 +79,7 @@ func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
 			if got := ConnectionProblemOf(err); got != tc.problem || now.Sub(start) != tc.recovery || dials.Load() == 0 {
 				t.Fatalf("problem=%q attempts=%d waits=%d err=%v", got, dials.Load(), waits, err)
 			}
-			if setupRecovery(t, err).Action != RecoveryContinue || store.saved.Pending != initial {
+			if setupRecovery(t, err).Action != RecoveryContinue || store.saved.onlyPairing() != initial {
 				t.Fatal("stopping automatic retries displaced the existing installation")
 			}
 		})
@@ -92,7 +92,7 @@ func TestProxyOutageRecoversWithinEachPhase(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
 				store := &memoryStore{saved: pendingCredential(start)}
-				pending := store.saved.Pending
+				pending := store.saved.onlyPairing()
 				pending.phase = awaiting{Enrollment: pending.enrollment()}
 				var installingAt time.Time
 				var changes []PollingChange
@@ -127,7 +127,7 @@ func TestProxyOutageRecoversWithinEachPhase(t *testing.T) {
 						changes = append(changes, p.PollingChange)
 					}
 				})
-				if err != nil || result.CredentialID != "credential" || store.saved.Pending != nil || time.Since(installingAt) != 15*time.Second {
+				if err != nil || result.CredentialID != "credential" || store.saved.onlyPairing() != nil || time.Since(installingAt) != 15*time.Second {
 					t.Fatal("did not recover automatically", err, time.Since(start))
 				}
 				if !slices.Equal(changes, []PollingChange{PollRetrying, PollRecovered, PollRetrying}) {
@@ -142,7 +142,7 @@ func TestInstallationOutageResumesOnExplicitRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		store := &memoryStore{saved: pendingCredential(start)}
-		pending := store.saved.Pending
+		pending := store.saved.onlyPairing()
 		// The original approval may expire after the server accepted the
 		// installation but before the acknowledgment reached this device.
 		setExpiry(pending, start.Add(10*time.Second).UnixMilli())
@@ -177,11 +177,11 @@ func TestInstallationOutageResumesOnExplicitRetry(t *testing.T) {
 		service := New(Dependencies{Store: store, Network: network})
 		request := Request{URL: pending.RelayURL, Operation: AddProfile}
 		_, err := service.Run(t.Context(), request, nil)
-		if time.Since(start) != 30*time.Second || setupRecovery(t, err).Action != RecoveryContinue || store.saved.Pending != pending {
+		if time.Since(start) != 30*time.Second || setupRecovery(t, err).Action != RecoveryContinue || store.saved.onlyPairing() != pending {
 			t.Fatal(err, time.Since(start))
 		}
 		offline = false
-		if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.Pending != nil {
+		if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.onlyPairing() != nil {
 			t.Fatal("retry did not finish", err)
 		}
 	})

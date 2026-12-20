@@ -12,7 +12,7 @@ import (
 
 type relaySetupEngine interface {
 	StartRelaySetup(context.Context, engine.RelaySetupRequest) (*engine.Task[engine.RelaySetupResult], error)
-	CancelRelaySetupOperation(context.Context, string) error
+	StopRelaySetupOperation(context.Context, string, relaysetup.StopReason) error
 	NotifyRelaySettingsChanged(context.Context)
 }
 
@@ -87,7 +87,8 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 	}
 	if failure, ok := errors.AsType[*relaysetup.SetupError](err); ok {
 		result.RelayURL = failure.Recovery.RelayURL
-		if failure.Recovery.Action == relaysetup.RecoveryContinue {
+		switch failure.Recovery.Action {
+		case relaysetup.RecoveryContinue, relaysetup.RecoveryReplace, relaysetup.RecoveryCancel:
 			// Discovery may advertise an equivalent spelling. Keep the address
 			// the user submitted so clients need no URL normalization of their own.
 			result.RelayURL = input.RelayURL
@@ -99,11 +100,11 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 	return result, err
 }
 
-func (setup nativeSetup) cancel(ctx context.Context, operationID string) error {
+func (setup nativeSetup) stop(ctx context.Context, operationID string, reason relaysetup.StopReason) error {
 	if operationID == "" {
 		return nil
 	}
-	err := setup.engine.CancelRelaySetupOperation(ctx, operationID)
+	err := setup.engine.StopRelaySetupOperation(ctx, operationID, reason)
 	// Run has joined before this call. An installation that won the race stays
 	// committed; only an unfinished enrollment belongs to this cleanup.
 	if errors.Is(err, relaysetup.ErrNoPendingSetup) {

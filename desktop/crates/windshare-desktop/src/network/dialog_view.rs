@@ -66,7 +66,7 @@ impl Render for SetupDialog {
             }
             SetupPage::Relay(_) => panel.child(self.connect_relay_fields(
                 theme,
-                locked || !self.setup(cx).can_configure(self.operation_id()),
+                locked || !self.setup(cx).can_configure(),
                 busy,
                 close_on_back,
                 cx,
@@ -397,7 +397,7 @@ impl SetupDialog {
     fn feedback_view(&self, theme: Theme, cx: &Context<Self>) -> Option<Div> {
         let locale = language(cx);
         let setup = self.setup(cx);
-        if setup.unfinished() && !setup.busy() {
+        if self.shows_setup_failure(cx) {
             return Some(self.progress_view(theme, cx));
         }
         match &self.feedback {
@@ -435,11 +435,10 @@ impl SetupDialog {
     ) -> Div {
         let locale = language(cx);
         let action = self.relay_action(cx);
-        let input_ready = self.input_submittable(cx) && action != RelayAction::Conflict;
+        let input_ready = self.input_submittable(cx);
         let label = match action {
             RelayAction::Connect => self.page.title(),
             RelayAction::ReplacePairing(_) => Text::ReplacePairingWithKey,
-            RelayAction::Conflict => Text::CancelPairingFirst,
         };
         column()
             .gap(px(16.))

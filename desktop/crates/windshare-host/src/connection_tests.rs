@@ -284,7 +284,7 @@ fn terminal_failures_settle_acknowledged_cancel_without_reserving_setup() {
         let model = Arc::clone(&shared.model.lock().unwrap());
         assert!(!model.setup_pending(), "{recovery}");
         assert!(!model.unfinished_work().has_setup(), "{recovery}");
-        assert!(model.setup.can_configure("share:b"), "{recovery}");
+        assert!(model.setup.can_configure(), "{recovery}");
         assert_eq!(
             model.can_cancel_setup("setup:1"),
             can_retry_cancel,

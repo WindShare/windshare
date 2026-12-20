@@ -132,7 +132,7 @@ func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			saved := prior()
-			saved.Pending = test.pending
+			saved.seedPairing(test.pending)
 			store := &memoryStore{saved: saved}
 			service := New(Dependencies{
 				Store: store,
@@ -158,8 +158,8 @@ func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *test
 				if !errors.Is(err, tc.want) || errors.Is(err, ErrPendingSetup) {
 					t.Fatalf("Run(%+v) = %v, want %v without ErrPendingSetup", tc.req, err, tc.want)
 				}
-				if store.saved.Pending == nil || store.saved.Pending.OperationID != test.pending.OperationID {
-					t.Fatalf("invalid request %+v mutated pending setup: %+v", tc.req, store.saved.Pending)
+				if store.saved.onlyPairing() == nil || store.saved.onlyPairing().OperationID != test.pending.OperationID {
+					t.Fatalf("invalid request %+v mutated pending setup: %+v", tc.req, store.saved.onlyPairing())
 				}
 			}
 		})

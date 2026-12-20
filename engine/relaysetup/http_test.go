@@ -243,7 +243,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 	t.Run("cancel 5xx failure logs http_status", func(t *testing.T) {
 		var logs bytes.Buffer
 		store := &memoryStore{saved: pendingCredential(time.Now())}
-		pending := store.saved.Pending
+		pending := store.saved.onlyPairing()
 		service := New(Dependencies{
 			Store: store,
 			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {

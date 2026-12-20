@@ -1,10 +1,12 @@
 package relaysetup
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -26,10 +28,10 @@ func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 		}
 		attempts++
 		before, err := store.Load()
-		if err != nil || before.Pending == nil {
+		if err != nil || before.onlyPairing() == nil {
 			t.Fatal("missing initial checkpoint", err)
 		}
-		operation = before.Pending.OperationID
+		operation = before.onlyPairing().OperationID
 
 		// A second process gets the same operation while the first is connecting.
 		second := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
@@ -49,10 +51,10 @@ func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 		t.Fatal("shared request should remain resumable", err)
 	}
 	saved, err := store.Load()
-	if err != nil || attempts != 2 || saved.Pending == nil || saved.Pending.OperationID != operation {
+	if err != nil || attempts != 2 || saved.onlyPairing() == nil || saved.onlyPairing().OperationID != operation {
 		t.Fatal("lost shared receipt", err)
 	}
-	if phase, ok := saved.Pending.phase.(requesting); !ok || !phase.RetryStarted {
+	if phase, ok := saved.onlyPairing().phase.(requesting); !ok || !phase.RetryStarted {
 		t.Fatal("retry was not recorded on the pending request")
 	}
 }
@@ -60,7 +62,7 @@ func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 func TestLocalConsoleConsentFollowsInstalledMount(t *testing.T) {
 	now := time.Unix(100, 0)
 	saved := pendingCredential(now)
-	pending := saved.Pending
+	pending := saved.onlyPairing()
 	pending.RelayURL = "https://relay.example/a"
 	pending.ApprovedConsoleOrigin = pending.ConsoleURL
 	store := setupFile(t, pending)
@@ -130,5 +132,66 @@ func TestRestoringProfileAfterExternalRemovalDoesNotReviveConsent(t *testing.T) 
 				t.Fatal("restored profile inherited stale consent", err)
 			}
 		})
+	}
+}
+
+func TestIndependentInstallationsResumeAgainstLatestSettings(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	first := pendingCredential(now).onlyPairing()
+	store := setupFile(t, first)
+	const second = "https://second.example"
+	const frontend = "https://new-front.example"
+	paused := errors.New("pause")
+	var installs []string
+	deps := Dependencies{Store: store, Now: func() time.Time { return now }, Wait: func(context.Context, time.Duration) error { return paused },
+		Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/.well-known/windshare":
+				if r.URL.Host != "second.example" {
+					t.Fatal("restarted discovery", r.URL)
+				}
+				return response(200, discovery{Version: 1, RelayURL: second, ConsoleURL: second, Access: "restricted"})
+			case "/api/enrollments":
+				return response(200, enrollmentResponse{ID: "b", UserCode: "ABCD", VerificationURL: second + "/approve", ExpiresAt: now.Add(time.Minute).UnixMilli(), IntervalMS: 1000})
+			case "/api/enrollments/claim":
+				return response(200, credentialResponse{ID: "b", AccessKey: "key-b"})
+			case "/api/enrollments/installed":
+				installs = append(installs, r.URL.Host)
+				if len(installs) == 1 {
+					return response(503, struct{}{})
+				}
+				return response(200, struct{}{})
+			default:
+				t.Fatal("unrelated cleanup", r.URL)
+				return nil, nil
+			}
+		})}
+	b := Request{URL: second, Operation: AddProfile, DeviceName: "Laptop"}
+	if _, err := New(deps).Run(t.Context(), b, nil); !errors.Is(err, paused) || setupRecovery(t, err).Action != RecoveryContinue {
+		t.Fatal("second installation did not pause independently", err)
+	}
+	saved, err := store.Load()
+	if err != nil || len(saved.pairings) != 2 || saved.PendingFor(second) == nil || saved.PendingFor(first.RelayURL) == nil {
+		t.Fatal("lost a pairing", err)
+	}
+	if _, err := New(deps).Run(t.Context(), b, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Settings.Update(t.Context(), func(settings *relayconfig.Config) error {
+		settings.FrontURL = frontend
+		return settings.SetEnabled(second, false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// An installed server-side receipt can outlive the browser deadline.
+	now = now.Add(time.Hour)
+	result, err := New(deps).Run(t.Context(), Request{URL: "wss://PRIVATE.example:443/", Operation: AuthorizeDevice}, nil)
+	if err != nil || result.CredentialID != first.credential().ID || !slices.Equal(installs, []string{"second.example", "second.example", "private.example"}) {
+		t.Fatal("original installation did not resume", installs, err)
+	}
+	final, err := store.Load()
+	if err != nil || len(final.pairings) != 0 || len(final.Profiles) != 3 || final.Profiles[1].AccessKey != "key-b" || final.Profiles[2].AccessKey != first.credential().AccessKey ||
+		final.FrontURL != frontend || slices.Contains(final.ActiveRelays, second) {
+		t.Fatal("resume displaced another configuration change", err)
 	}
 }

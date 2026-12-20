@@ -40,7 +40,7 @@ type setupIntent struct {
 	GuestAvailable   bool                         `json:"guest_available,omitempty"`
 	PublicRelay      serviceauthority.PublicRelay `json:"public_relay,omitempty"`
 	ManagedTurn      bool                         `json:"managed_turn,omitempty"`
-	SettingsRevision string                       `json:"settings_revision"`
+	RelayRevision    string                       `json:"relay_revision"`
 	OfferedFrontend  string                       `json:"offered_frontend,omitempty"`
 	AccountLoginPage string                       `json:"account_login_page,omitempty"`
 	DeviceName       string                       `json:"device_name"`
@@ -133,7 +133,7 @@ func (authority claimAuthority) validAuthority() bool {
 
 func (pending *PendingSetup) validate() error {
 	invalid := errors.New("invalid relay setup checkpoint")
-	if !pending.validAuthority() || pending.SettingsRevision == "" ||
+	if !pending.validAuthority() || pending.RelayRevision == "" ||
 		(pending.Operation != AddProfile && pending.Operation != AuthorizeDevice) ||
 		ValidateDeviceName(pending.DeviceName) != nil ||
 		!validLoginPage(pending.RelayURL, pending.AccountLoginPage) {

@@ -39,19 +39,19 @@ func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 				saved.trackRevocation(revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.enrollment().ID})
 			}},
 		{name: "changed settings", phase: pending.phase, action: RecoveryCancel, wantErr: ErrSettingsChanged,
-			change: func(saved *Snapshot, _ *Request) { saved.FrontURL = "https://changed.example" }},
+			change: func(saved *Snapshot, _ *Request) { saved.Profiles = append(saved.Profiles, pending.profile("new-key")) }},
 		{name: "other entry point", phase: pending.phase, action: RecoveryContinue, wantErr: context.Canceled,
 			change: func(_ *Snapshot, request *Request) { request.Operation = AuthorizeDevice }},
-		{name: "key import", phase: pending.phase, action: RecoveryBlocked, wantErr: ErrPendingSetup,
+		{name: "key import", phase: pending.phase, action: RecoveryReplace, wantErr: ErrPendingSetup,
 			change: func(_ *Snapshot, request *Request) { request.AccessKey = "replacement-key" }},
-		{name: "other relay", phase: pending.phase, action: RecoveryBlocked, wantErr: ErrPendingSetup,
+		{name: "other relay", phase: pending.phase, action: RecoveryRestart, wantErr: context.Canceled,
 			change: func(_ *Snapshot, request *Request) { request.URL = "https://other.example" }},
 		{name: "expired", phase: expiredPending(now).phase, action: RecoveryRestart, wantErr: ErrExpired},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			saved, request := prior(), request
 			if scenario.phase != nil {
-				saved.Pending = pending.withPhase(scenario.phase)
+				saved.seedPairing(pending.withPhase(scenario.phase))
 			}
 			if scenario.change != nil {
 				scenario.change(&saved, &request)
@@ -69,10 +69,10 @@ func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 				t.Fatalf("Run = %v, want %v", err, scenario.wantErr)
 			}
 			recovery := setupRecovery(t, err)
-			if recovery.Action != scenario.action || recovery.RelayURL != pending.RelayURL {
-				t.Fatalf("recovery = %+v, want %s for %s", recovery, scenario.action, pending.RelayURL)
+			if recovery.Action != scenario.action || recovery.RelayURL != request.URL {
+				t.Fatalf("recovery = %+v, want %s for %s", recovery, scenario.action, request.URL)
 			}
-			if scenario.action == RecoveryRestart && store.saved.Pending != nil {
+			if scenario.action == RecoveryRestart && store.saved.PendingFor(request.URL) != nil {
 				t.Fatal("restart would leave a blocking pending record")
 			}
 		})
@@ -82,19 +82,19 @@ func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 func TestRecoveryCannotAdoptReplacementWhileClaimIsInFlight(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	saved := prior()
-	saved.Pending = expiredPending(now)
-	setExpiry(saved.Pending, now.Add(time.Minute).UnixMilli())
+	saved.seedPairing(expiredPending(now))
+	setExpiry(saved.onlyPairing(), now.Add(time.Minute).UnixMilli())
 	store := &memoryStore{saved: saved}
 	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != "/api/enrollments/claim" {
 			t.Fatal(req.URL)
 		}
-		replacement := *store.saved.Pending
+		replacement := *store.saved.onlyPairing()
 		replacement.OperationID = "replacement"
-		store.saved.Pending = &replacement
+		store.saved.seedPairing(&replacement)
 		return response(http.StatusOK, credentialResponse{ID: "old", AccessKey: "old-key"})
 	})})
-	_, err := service.Run(t.Context(), Request{URL: saved.Pending.RelayURL, Operation: AddProfile}, nil)
+	_, err := service.Run(t.Context(), Request{URL: saved.onlyPairing().RelayURL, Operation: AddProfile}, nil)
 	if !errors.Is(err, ErrSetupSuperseded) || setupRecovery(t, err).Action != RecoveryBlocked {
 		t.Fatalf("late claim acquired cancellation authority over a replacement: %v", err)
 	}

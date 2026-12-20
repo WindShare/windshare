@@ -126,6 +126,7 @@ pub enum SetupRecovery {
     RetryCancel,
     Revoke,
     Blocked,
+    Replace,
 }
 
 impl Setup {
@@ -168,7 +169,12 @@ impl Setup {
             Self::Running { .. } | Self::Cancelling { .. } | Self::CancelFailed { .. } => true,
             Self::Failed { recovery, .. } => !matches!(
                 recovery,
-                Some(SetupRecovery::Restart | SetupRecovery::Blocked | SetupRecovery::Revoke)
+                Some(
+                    SetupRecovery::Restart
+                        | SetupRecovery::Blocked
+                        | SetupRecovery::Replace
+                        | SetupRecovery::Revoke
+                )
             ),
             _ => false,
         }
@@ -187,7 +193,7 @@ impl Setup {
     pub const fn resumable_pairing(&self) -> Option<&SetupContext> {
         if let Self::Failed {
             context,
-            recovery: Some(SetupRecovery::Continue),
+            recovery: Some(SetupRecovery::Continue | SetupRecovery::Replace),
             ..
         } = self
         {
@@ -197,13 +203,18 @@ impl Setup {
         }
     }
 
-    pub fn can_configure(&self, operation: &str) -> bool {
+    // A saved pairing can still be retried or cancelled without reserving
+    // the session for its original share or preventing edits to other relays.
+    pub const fn can_configure(&self) -> bool {
         !self.busy()
-            && !self.requires_cancellation()
-            && (!self.unfinished()
-                || self
-                    .context()
-                    .is_some_and(|context| context.operation_id == operation))
+            && !matches!(
+                self,
+                Self::CancelFailed { .. }
+                    | Self::Failed {
+                        recovery: Some(SetupRecovery::RetryCancel),
+                        ..
+                    }
+            )
     }
 
     pub const fn requires_cancellation(&self) -> bool {

@@ -150,11 +150,11 @@ func TestNativeCancellationRevokesPendingApprovalAndPreservesFrontend(t *testing
 	if !errors.Is(err, context.Canceled) || !result.FrontendSaved || result.RelaySaved {
 		t.Fatal("approval was not interrupted", result, err)
 	}
-	if err := setup.cancel(t.Context(), result.receiptID); err != nil {
+	if err := setup.stop(t.Context(), result.receiptID, relaysetup.AbandonPairing); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := (relaysetup.FileStore{Settings: store}).Load()
-	if err != nil || saved.Pending != nil || saved.FrontURL != "https://chosen.example" || len(saved.Profiles) != 0 || cancellations.Load() != 1 {
+	if err != nil || saved.PendingFor(server.URL) != nil || saved.FrontURL != "https://chosen.example" || len(saved.Profiles) != 0 || cancellations.Load() != 1 {
 		t.Fatal("cancellation lost settings or retained approval", saved, err, cancellations.Load())
 	}
 }
@@ -194,7 +194,7 @@ func TestNativeKeySwitchBindsTheDisplayedPairing(t *testing.T) {
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
 	setup := newTestNativeSetup(t, store)
 	app, _, _ := fixture(t)
-	app.deps.setup, app.deps.cancelSetup, app.deps.load = setup.run, setup.cancel, store.Load
+	app.deps.setup, app.deps.stopSetup, app.deps.load = setup.run, setup.stop, store.Load
 	// The discovery response uses the equivalent spelling without a trailing slash.
 	original := SetupInput{ID: "pair", RelayURL: relay.URL + "/", RelayOperation: relaysetup.AddProfile}
 	if reply := app.execute(Request{Command: "configure", Setup: &original}); reply.Error != nil {
@@ -233,7 +233,7 @@ func TestNativeKeySwitchBindsTheDisplayedPairing(t *testing.T) {
 		t.Fatal("pending cleanup hid the saved key", view)
 	}
 	saved, err := (relaysetup.FileStore{Settings: store}).Load()
-	if err != nil || cancellations.Load() != 1 || saved.Pending != nil || len(saved.Profiles) != 1 ||
+	if err != nil || cancellations.Load() != 1 || saved.PendingFor(relay.URL) != nil || len(saved.Profiles) != 1 ||
 		saved.Profiles[0].AccessKey != switchKey.AccessKey || saved.Profiles[0].Role != relayprofile.Service {
 		t.Fatal("manual key was not saved exactly once", err, cancellations.Load())
 	}
@@ -251,7 +251,7 @@ func TestNativeRevocationFailureAllowsAnotherRelay(t *testing.T) {
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 	setup := newTestNativeSetup(t, store)
 	app, _, _ := fixture(t)
-	app.deps.setup, app.deps.cancelSetup, app.deps.load = setup.run, setup.cancel, store.Load
+	app.deps.setup, app.deps.stopSetup, app.deps.load = setup.run, setup.stop, store.Load
 	configure := func(id, url, key string) {
 		t.Helper()
 		request := Request{Command: "configure", Setup: &SetupInput{ID: id, RelayURL: url, AccessKey: key, RelayOperation: relaysetup.AddProfile}}
@@ -302,13 +302,13 @@ func TestProxyFailureDuringCancellationRetainsRevocationAndReason(t *testing.T) 
 		Network: relaysetup.NewNetwork(&http.Transport{Proxy: http.ProxyURL(address)}),
 	})
 	app, _, _ := fixture(t)
-	app.deps.cancelSetup = cancel.CancelOperation
-	app.finishSetupCancellation(result.receiptID)
+	app.deps.stopSetup = cancel.StopOperation
+	app.finishSetupStop(result.receiptID, relaysetup.AbandonPairing)
 	view := app.snapshot().Setup
 	if view.Recovery != relaysetup.RecoveryRevoke || view.Error == nil || view.Error.Code != "setup_proxy_auth" {
 		t.Fatal("lost proxy diagnosis during revocation", view)
 	}
-	if err := setup.cancel(t.Context(), result.receiptID); !errors.Is(err, relaysetup.ErrRevocationPending) || cancellations.Load() != 1 {
+	if err := setup.stop(t.Context(), result.receiptID, relaysetup.AbandonPairing); !errors.Is(err, relaysetup.ErrRevocationPending) || cancellations.Load() != 1 {
 		t.Fatal("original revocation was not available for retry", err)
 	}
 }
@@ -366,7 +366,9 @@ func (e *recordingSetupEngine) StartRelaySetup(context.Context, engine.RelaySetu
 	return nil, e.startErr
 }
 
-func (e *recordingSetupEngine) CancelRelaySetupOperation(context.Context, string) error { return nil }
+func (e *recordingSetupEngine) StopRelaySetupOperation(context.Context, string, relaysetup.StopReason) error {
+	return nil
+}
 
 func (e *recordingSetupEngine) NotifyRelaySettingsChanged(context.Context) { e.notified.Add(1) }
 

@@ -53,10 +53,10 @@ func TestRestrictedSetupRejectsInvalidDeviceNameBeforeEnrollment(t *testing.T) {
 					t.Fatalf("error = %v, want ErrInvalidDeviceName", err)
 				}
 				saved, err := store.Load()
-				if err != nil || enrollments != 0 || saved.Pending != nil ||
+				if err != nil || enrollments != 0 || saved.onlyPairing() != nil ||
 					saved.SettingsRevision() != initial.SettingsRevision() {
 					t.Fatalf("rejected input changed setup: requests=%d pending=%v load=%v",
-						enrollments, saved.Pending != nil, err)
+						enrollments, saved.onlyPairing() != nil, err)
 				}
 				if err := service.Cancel(t.Context(), "https://private.example"); !errors.Is(err, ErrNoPendingSetup) {
 					t.Fatalf("rejected input blocked cancellation: %v", err)

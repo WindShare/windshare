@@ -76,10 +76,7 @@ fn settings_visible_setup(setup: &Setup) -> Option<&SetupContext> {
     })
 }
 
-/// Banner presentation for `Settings -> Relays & network` while the host's
-/// single global setup workflow is unfinished. Share-scoped setups that do not
-/// require cancellation still lock all network controls, so settings surfaces a
-/// return path instead of adopting their completion/error ownership.
+/// Share-scoped failures keep their return path after the form becomes editable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsSetupBanner<'a> {
     InlineProgress,

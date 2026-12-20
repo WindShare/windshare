@@ -1,7 +1,6 @@
 package relaysetup
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -20,9 +20,32 @@ import (
 type Snapshot struct {
 	relayconfig.Config
 	ConsoleApprovals relayconfig.ConsoleApprovals
-	Pending          *PendingSetup
+	importID         string
+	pairings         map[string]*PendingSetup
 	revocations      map[string]revocation
 	isolated         []RecordIssue
+}
+
+// PendingFor matches the relay mount, including equivalent HTTPS and WSS
+// spellings. Only its operation ID may mutate or retire the returned pairing.
+func (snapshot Snapshot) PendingFor(address string) *PendingSetup {
+	for _, pending := range snapshot.pairings {
+		if sameRelay(pending.RelayURL, address) {
+			return pending
+		}
+	}
+	return nil
+}
+
+func (snapshot Snapshot) relayRevision(address string) string {
+	return snapshot.importID + "." + snapshot.Config.RelayRevision(address)
+}
+
+func (snapshot *Snapshot) trackPairing(pending *PendingSetup) {
+	if snapshot.pairings == nil {
+		snapshot.pairings = make(map[string]*PendingSetup)
+	}
+	snapshot.pairings[pending.OperationID] = pending
 }
 
 type FileStore struct{ Settings relayconfig.FileStore }
@@ -50,10 +73,29 @@ func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snaps
 	if err != nil {
 		return Snapshot{}, err
 	}
-	snapshot := Snapshot{Config: settings, ConsoleApprovals: approvals}
+	importID, err := tx.Read(statefile.SettingsImport)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Snapshot{}, err
+	}
+	snapshot := Snapshot{Config: settings, ConsoleApprovals: approvals, importID: string(importID)}
 	for _, name := range names {
 		if err := snapshot.loadRecord(tx, name); err != nil {
 			return Snapshot{}, err
+		}
+	}
+	// Index validated mounts once, rather than repeatedly normalizing every
+	// pair of addresses on each installation poll.
+	if len(snapshot.pairings) > 1 {
+		mounts := make(map[string]struct{}, len(snapshot.pairings))
+		for _, pending := range snapshot.pairings {
+			endpoint, err := networkendpoint.NormalizeRelay(pending.RelayURL)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			if _, exists := mounts[endpoint.DialURL]; exists {
+				return Snapshot{}, errConflictingSetups
+			}
+			mounts[endpoint.DialURL] = struct{}{}
 		}
 	}
 	return snapshot, nil
@@ -68,7 +110,7 @@ type RecordIssue struct {
 	Reason string
 }
 
-var errConflictingSetups = errors.New("multiple valid relay pairings found in the setup directory. Back up the records and review the devices in their relay consoles before keeping one pairing")
+var errConflictingSetups = errors.New("multiple pairings for the same relay. Back up the records and review the devices in that relay console before keeping one pairing")
 
 func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) error {
 	// Keep the original bytes in place. A damaged installation or cancellation
@@ -110,11 +152,8 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 			isolate("invalid pairing")
 		case name != recordName(pending.OperationID):
 			isolate("pairing identity mismatch")
-		case snapshot.Pending != nil:
-			// Only fully validated records compete for the single pairing slot.
-			return errConflictingSetups
 		default:
-			snapshot.Pending = &pending
+			snapshot.trackPairing(&pending)
 		}
 	}
 	return nil
@@ -123,7 +162,7 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 func (snapshot Snapshot) isolatedOperation(id string) bool {
 	// A validated exact match owns its original file even if a broken copy
 	// with different casing coexists on a case-sensitive filesystem.
-	if len(snapshot.isolated) == 0 || (snapshot.Pending != nil && snapshot.Pending.OperationID == id) {
+	if len(snapshot.isolated) == 0 || snapshot.pairings[id] != nil {
 		return false
 	}
 	if _, ok := snapshot.revocations[id]; ok {
@@ -146,28 +185,26 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 			return err
 		}
 		current := original
-		revision, before := original.SettingsRevision(), original.Pending
+		revision := original.SettingsRevision()
 		// Compare against the original file even when an external config edit
 		// has already invalidated a grant. Re-adding the mount must not revive it.
 		current.ConsoleApprovals = original.ConsoleApprovals.Retain(settings)
 		current.revocations = maps.Clone(original.revocations)
-		if before != nil {
-			copy := *before
-			current.Pending = &copy
-		}
+		// Pairings are immutable. A phase transition replaces just its entry.
+		current.pairings = maps.Clone(original.pairings)
 		if err := change(&current); err != nil {
 			return err
-		}
-		if current.Pending != nil && original.isolatedOperation(current.Pending.OperationID) {
-			return ErrDamagedSetup
 		}
 		if err := stageSettings(tx, revision, current.Config); err != nil {
 			return err
 		}
 		if revision != current.SettingsRevision() {
 			var observed map[string]serviceauthority.PublicRelay
-			if before != nil && current.Pending == nil && before.credential().Role == relayprofile.Owner {
-				observed = map[string]serviceauthority.PublicRelay{before.Node.NodeKey: before.PublicRelay}
+			for id, before := range original.pairings {
+				if current.pairings[id] == nil && before.credential().Role == relayprofile.Owner {
+					observed = map[string]serviceauthority.PublicRelay{before.Node.NodeKey: before.PublicRelay}
+					break
+				}
 			}
 			if _, err := relayconfig.ReconcileEligibility(tx, current.Config, observed); err != nil {
 				return err
@@ -177,7 +214,7 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 		if err := current.ConsoleApprovals.Stage(tx, original.ConsoleApprovals); err != nil {
 			return err
 		}
-		if err := stageCheckpoint(tx, before, current.Pending); err != nil {
+		if err := stagePairings(tx, original, current); err != nil {
 			return err
 		}
 		if err := stageRevocations(tx, original, current.revocations); err != nil {
@@ -200,28 +237,31 @@ func stageSettings(tx *statefile.Transaction, revision string, next relayconfig.
 	return tx.Put(statefile.Settings, data)
 }
 
-func stageCheckpoint(tx *statefile.Transaction, before, next *PendingSetup) error {
-	if next == nil {
-		if before == nil {
-			return nil
+func stagePairings(tx *statefile.Transaction, original, current Snapshot) error {
+	for id := range original.pairings {
+		if current.pairings[id] == nil {
+			if err := tx.Delete(recordName(id)); err != nil {
+				return err
+			}
 		}
-		return tx.Delete(recordName(before.OperationID))
 	}
-	data, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	previous, err := json.Marshal(before)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(data, previous) {
-		if err := tx.Put(recordName(next.OperationID), data); err != nil {
+	for id, pending := range current.pairings {
+		if original.pairings[id] == pending {
+			continue
+		}
+		if original.isolatedOperation(id) {
+			return ErrDamagedSetup
+		}
+		if _, revoking := current.revocations[id]; revoking || id != pending.OperationID {
+			return ErrSetupSuperseded
+		}
+		data, err := json.Marshal(pending)
+		if err != nil {
 			return err
 		}
-	}
-	if before != nil && next.OperationID != before.OperationID {
-		return tx.Delete(recordName(before.OperationID))
+		if err := tx.Put(recordName(id), data); err != nil {
+			return err
+		}
 	}
 	return nil
 }

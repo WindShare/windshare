@@ -30,8 +30,7 @@ func claimant(pending *PendingSetup) map[string]string {
 	return map[string]string{"enrollment_id": pending.enrollment().ID, "claim_secret": pending.ClaimSecret}
 }
 
-func (run *workflow) resumeEnrollment(ctx context.Context, saved Snapshot, request Request, progress func(Progress)) (Result, error) {
-	pending := saved.Pending
+func (run *workflow) resumeEnrollment(ctx context.Context, pending *PendingSetup, request Request, progress func(Progress)) (Result, error) {
 	if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
 		return Result{}, err
 	}
@@ -43,21 +42,19 @@ func (run *workflow) resumeEnrollment(ctx context.Context, saved Snapshot, reque
 		if err != nil {
 			return Result{}, err
 		}
-		saved = retry
+		pending = retry
 		run.dependencies.Log.Info("relay_enrollment_retry_started", "operation_id", pending.OperationID)
 	}
-	return run.enroll(ctx, saved, ApprovalResumed, progress)
+	return run.enroll(ctx, pending, ApprovalResumed, progress)
 }
 
-func (run *workflow) enroll(ctx context.Context, saved Snapshot, source ApprovalSource, progress func(Progress)) (result Result, resultErr error) {
-	pending := saved.Pending
+func (run *workflow) enroll(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (result Result, resultErr error) {
 	if _, ok := pending.phase.(requesting); ok {
 		var err error
-		saved, err = run.requestEnrollment(ctx, saved)
+		pending, err = run.requestEnrollment(ctx, pending)
 		if err != nil {
 			return Result{}, err
 		}
-		pending = saved.Pending
 	}
 	// Until an enrollment ID is recorded, another request can still supply a valid response.
 	defer func() {
@@ -68,7 +65,7 @@ func (run *workflow) enroll(ctx context.Context, saved Snapshot, source Approval
 		}
 	}()
 	if pending.phase.stage() == (installing{}).stage() {
-		return run.confirm(ctx, saved, progress)
+		return run.confirm(ctx, pending, progress)
 	}
 	if run.dependencies.Now().UnixMilli() >= pending.enrollment().ExpiresAt {
 		return Result{}, ErrExpired
@@ -77,11 +74,10 @@ func (run *workflow) enroll(ctx context.Context, saved Snapshot, source Approval
 	if err != nil {
 		return Result{}, err
 	}
-	pending = claimed.Pending
+	pending = claimed
 	return run.confirm(ctx, claimed, progress)
 }
-func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(Progress)) (Result, error) {
-	pending := saved.Pending
+func (run *workflow) confirm(ctx context.Context, pending *PendingSetup, progress func(Progress)) (Result, error) {
 	run.emit(progress, Progress{Stage: StageInstalling, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID})
 	var response struct{}
 	err := run.poll(ctx, pending, progress, func(attempt context.Context) error {
@@ -102,7 +98,8 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 	committed, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		next, err := pendingInstallation(*current, pending)
 		if err == nil {
-			current.Config, current.Pending = next, nil
+			current.Config = next
+			delete(current.pairings, pending.OperationID)
 			current.ConsoleApprovals = current.ConsoleApprovals.With(pending.RelayURL, pending.ApprovedConsoleOrigin)
 		}
 		return err
@@ -118,11 +115,10 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 	return installationResult(committed.Config, pending.RelayURL, pending.credential().ID), nil
 }
 
-func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Snapshot, error) {
-	pending := saved.Pending
+func (run *workflow) requestEnrollment(ctx context.Context, pending *PendingSetup) (*PendingSetup, error) {
 	secret, err := base64.RawURLEncoding.DecodeString(pending.ClaimSecret)
 	if err != nil || len(secret) != claimSecretBytes {
-		return Snapshot{}, relayconfig.ErrConfig
+		return nil, relayconfig.ErrConfig
 	}
 	digest := sha256.Sum256(secret)
 	var response enrollmentResponse
@@ -131,9 +127,9 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 		if pending.isInitialRequest() && definitelyUnsent(err) {
 			released, clearErr := run.releaseUnsent(ctx, pending)
 			run.dependencies.Log.Info("relay_enrollment_unsent", "operation_id", pending.OperationID, "reason", err, "released", released)
-			return Snapshot{}, errors.Join(err, clearErr)
+			return nil, errors.Join(err, clearErr)
 		}
-		return Snapshot{}, err
+		return nil, err
 	}
 	approval := enrollment{
 		ID: response.ID, UserCode: response.UserCode, VerificationURL: response.VerificationURL,
@@ -149,7 +145,7 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 	}
 	console, _ := url.Parse(pending.ConsoleURL)
 	if !validEnrollment(approval, console) || approval.ExpiresAt <= run.dependencies.Now().UnixMilli() {
-		return Snapshot{}, errors.New("invalid enrollment response")
+		return nil, errors.New("invalid enrollment response")
 	}
 	return run.checkpoint(ctx, pending, func(*PendingSetup) setupPhase {
 		return awaiting{Enrollment: approval}

@@ -64,7 +64,7 @@ type dependencies struct {
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
-	cancelSetup           func(context.Context, string) error
+	stopSetup             func(context.Context, string, relaysetup.StopReason) error
 	log                   func(string, any)
 	addDropped            func(uint64)
 	senderTrace           *senderTrace
@@ -132,7 +132,9 @@ type Application struct {
 	setup                    SetupView
 	setupDiagnostics         setupDiagnostics
 	setupRequests            map[string]setupCommand
+	parkedSetups             map[string]struct{}
 	interruptSetup           context.CancelFunc
+	setupStopReason          relaysetup.StopReason
 	consoleApproval          chan struct{}
 	lifetime                 context.Context
 	cancelLifetime           context.CancelFunc
@@ -355,7 +357,7 @@ func (a *Application) cancel(id string) error {
 		a.operations[id] = op
 	}
 	if a.setup.OperationID == id {
-		a.cancelSetupLocked()
+		a.stopSetupLocked(relaysetup.AbandonPairing)
 	}
 	if op.cancel != nil {
 		op.cancel(nil)
@@ -395,7 +397,7 @@ func (a *Application) beginShutdown() {
 		}
 	}
 	a.cancelLifetime()
-	a.cancelSetupLocked()
+	a.stopSetupLocked(relaysetup.ApplicationShutdown)
 	a.deps.log("host.shutdown_started", map[string]any{
 		"session_id": a.sessionID, "share_tasks": runningShares, "pending_admissions": admissions,
 	})
@@ -409,6 +411,7 @@ func (a *Application) close() CloseResult {
 	// Admission may be returning an engine handle. Join it before closing the
 	// engine so no late worker can escape the application's ownership barrier.
 	a.work.Wait()
+	a.releaseParkedSetups()
 	engineErr := a.deps.close(context.Background())
 	result := CloseResult{Released: engineErr == nil, Err: engineErr}
 	a.mu.Lock()

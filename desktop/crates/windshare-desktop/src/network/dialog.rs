@@ -168,19 +168,29 @@ impl SetupDialog {
         }
     }
 
+    pub(super) fn shows_setup_failure(&self, cx: &App) -> bool {
+        let setup = self.setup(cx);
+        setup.unfinished()
+            && !setup.busy()
+            && setup.context().is_some_and(|ctx| {
+                ctx.operation_id == self.operation_id()
+                    && matches!(self.page, SetupPage::Relay(_))
+                    && ctx.relay_url == self.relay.read(cx).value().trim()
+            })
+    }
+
     pub(crate) fn visible_failure<'a>(
         &'a self,
         cx: &'a App,
     ) -> Option<&'a windshare_host::Failure> {
-        let setup = self.setup(cx);
-        if !self.form_visible(cx) || (setup.unfinished() && !setup.busy()) {
+        if !self.form_visible(cx) || self.shows_setup_failure(cx) {
             return None;
         }
         match &self.feedback {
             Some(DialogFeedback::Failure(error)) => Some(error.as_ref()),
             Some(DialogFeedback::Notice(_)) => None,
             Some(DialogFeedback::RevocationPending { setup_id })
-                if revocation_pending_for(setup, setup_id) =>
+                if revocation_pending_for(self.setup(cx), setup_id) =>
             {
                 None
             }
@@ -225,7 +235,7 @@ impl SetupDialog {
     pub(super) fn busy(&self, cx: &App) -> bool {
         self.pending(cx)
             || self.selection_disabled(cx)
-            || self.setup(cx).unfinished()
+            || !self.setup(cx).can_configure()
             || self.share_ended(cx)
     }
 
@@ -308,14 +318,14 @@ impl SetupDialog {
     }
 
     pub(super) fn set_page(&mut self, page: SetupPage, cx: &mut Context<Self>) {
-        if self.pending(cx) || self.setup(cx).unfinished() {
+        if self.pending(cx) || !self.setup(cx).can_configure() {
             return;
         }
         self.switch_page(page, None, cx);
     }
 
     pub fn prepare_relay_authorization(&mut self, relay_url: String, cx: &mut Context<Self>) {
-        if self.pending(cx) || self.setup(cx).unfinished() {
+        if self.pending(cx) || !self.setup(cx).can_configure() {
             return;
         }
         self.switch_page(

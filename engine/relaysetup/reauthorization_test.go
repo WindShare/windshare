@@ -30,12 +30,12 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 					t.Fatal(err)
 				}
 				store := FileStore{Settings: settings}
-				pending := pendingCredential(now).Pending
+				pending := pendingCredential(now).onlyPairing()
 				pending.ManagedTurn = true
 				pending.Operation = operation
-				pending.SettingsRevision = config.SettingsRevision()
+
 				if _, err := store.Update(t.Context(), func(current *Snapshot) error {
-					current.Pending = pending
+					current.seedPairing(pending)
 					return nil
 				}); err != nil {
 					t.Fatal(err)
@@ -68,12 +68,12 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 				}
 				if scenario == "concurrent-credential-import" {
 					if !errors.Is(runErr, ErrSettingsChanged) || current.Profiles[0].AccessKey != importedKey ||
-						current.Pending == nil || !current.Pending.ManagedTurn || current.Pending.credential().AccessKey != pending.credential().AccessKey {
+						current.onlyPairing() == nil || !current.onlyPairing().ManagedTurn || current.onlyPairing().credential().AccessKey != pending.credential().AccessKey {
 						t.Fatalf("concurrent credential import lost its authority or cancellation checkpoint: %v", runErr)
 					}
 					return
 				}
-				if runErr != nil || result.CredentialID != pending.credential().ID || current.Pending != nil ||
+				if runErr != nil || result.CredentialID != pending.credential().ID || current.onlyPairing() != nil ||
 					!current.Profiles[0].ManagedTurn || current.Profiles[0].AccessKey != pending.credential().AccessKey {
 					t.Fatalf("successful reauthorization did not persist the approved credential: %v", runErr)
 				}

@@ -384,7 +384,7 @@ func setupNeedsHint(ctx context.Context, err error) bool {
 		return false
 	}
 	switch failure.Recovery.Action {
-	case relaysetup.RecoveryContinue, relaysetup.RecoveryBlocked, relaysetup.RecoveryCancel, relaysetup.RecoveryRevoke:
+	case relaysetup.RecoveryContinue, relaysetup.RecoveryBlocked, relaysetup.RecoveryReplace, relaysetup.RecoveryCancel, relaysetup.RecoveryRevoke:
 		return true
 	case relaysetup.RecoveryRestart:
 		return ctx.Err() != nil || relaysetup.ConnectionProblemOf(err).IsProxy()
@@ -430,7 +430,7 @@ func interruptedRelaySetupHint(recovery relaysetup.Recovery, windows bool) strin
 		return "Other relays are available. Retry revocation with " + cancelCmd
 	case relaysetup.RecoveryRetryCancel:
 		return "Cancellation is unfinished; run " + cancelCmd + " to finish it."
-	case relaysetup.RecoveryBlocked:
+	case relaysetup.RecoveryBlocked, relaysetup.RecoveryReplace:
 		return "Finish the pending setup for " + recovery.RelayURL + ", or cancel it with: " + cancelCmd
 	default:
 		return "Setup state could not be confirmed."

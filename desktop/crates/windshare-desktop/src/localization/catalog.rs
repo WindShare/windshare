@@ -56,7 +56,6 @@ messages! {
     AddRelay => ("Add relay", "添加中转"),
     ConnectRelay => ("Connect relay", "连接中转"),
     ReplacePairingWithKey => ("Cancel pairing and use key", "取消配对并使用密钥"),
-    CancelPairingFirst => ("Cancel current pairing first", "请先取消当前配对"),
     NoCustomRelays => ("No custom relays added", "尚未添加自定义中转"),
     EnableRelay => ("Turn on", "启用"),
     DisableRelay => ("Turn off", "停用"),

@@ -69,7 +69,7 @@ func (service *Service) beginCancellation(ctx context.Context, address string) (
 	current := service.active
 	if current != nil && !sameRelay(current.address, address) {
 		service.mu.Unlock()
-		return nil, nothingRunning, ErrPendingSetup
+		return nil, nothingRunning, ErrSetupRunning
 	}
 	service.cancelling = true
 	if current != nil {

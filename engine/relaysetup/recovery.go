@@ -17,6 +17,8 @@ const (
 	RecoveryRetryCancel RecoveryAction = "retry_cancel"
 	RecoveryRevoke      RecoveryAction = "revoke"
 	RecoveryBlocked     RecoveryAction = "blocked"
+	// A key submission may offer a switch without acquiring cancellation authority.
+	RecoveryReplace RecoveryAction = "replace"
 )
 
 type Recovery struct {
@@ -61,8 +63,8 @@ func (store *recoveryStore) Load() (Snapshot, error) {
 	} else {
 		// Only the initial load may adopt an existing enrollment. A later
 		// read can observe a new operation at exactly the same relay address.
-		if store.recovery.Action == RecoveryUnknown && saved.Pending.matches(store.request) {
-			store.ownedID = saved.Pending.OperationID
+		if pending := saved.PendingFor(store.request.URL); store.recovery.Action == RecoveryUnknown && pending.matches(store.request) {
+			store.ownedID = pending.OperationID
 		}
 		store.observe(saved)
 	}
@@ -73,10 +75,10 @@ func (store *recoveryStore) Update(ctx context.Context, change func(*Snapshot) e
 	rejected := false
 	saved, err := store.Store.Update(ctx, func(current *Snapshot) error {
 		store.observe(*current)
-		creating := current.Pending == nil
+		creating := current.PendingFor(store.request.URL) == nil
 		err := change(current)
-		if err == nil && creating && current.Pending != nil {
-			store.ownedID = current.Pending.OperationID
+		if pending := current.PendingFor(store.request.URL); err == nil && creating && pending != nil {
+			store.ownedID = pending.OperationID
 			store.recovery.OperationID = store.ownedID
 		}
 		rejected = err != nil
@@ -95,7 +97,7 @@ func (store *recoveryStore) Update(ctx context.Context, change func(*Snapshot) e
 
 func (store *recoveryStore) observe(saved Snapshot) {
 	store.isolated = saved.isolated
-	pending := saved.Pending
+	pending := saved.PendingFor(store.request.URL)
 	if pending == nil {
 		store.recovery = Recovery{Action: RecoveryRestart, RelayURL: store.request.URL}
 		return
@@ -104,7 +106,7 @@ func (store *recoveryStore) observe(saved Snapshot) {
 	switch {
 	case pending.OperationID != store.ownedID:
 		store.recovery.Action = RecoveryBlocked
-	case pending.SettingsRevision != saved.SettingsRevision():
+	case pending.RelayRevision != saved.relayRevision(pending.RelayURL):
 		store.recovery.Action = RecoveryCancel
 	default:
 		store.recovery.Action = RecoveryContinue
