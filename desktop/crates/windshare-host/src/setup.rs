@@ -1,5 +1,9 @@
 use serde::Deserialize;
 
+#[cfg(test)]
+#[path = "setup_tests.rs"]
+mod tests;
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Setup {
@@ -215,6 +219,16 @@ impl Setup {
                         ..
                     }
             )
+    }
+
+    /// The owning share and the global settings dialog can handle the setup
+    /// inline. Other shares only need to return to it while configuration is locked.
+    pub fn configuration_blocker_for(&self, operation_id: &str) -> Option<&SetupContext> {
+        self.context().filter(|context| {
+            !self.can_configure()
+                && !operation_id.is_empty()
+                && context.operation_id != operation_id
+        })
     }
 
     pub const fn requires_cancellation(&self) -> bool {

@@ -178,9 +178,7 @@ impl NetworkSettingsState {
         match model.setup_settlement(tracked)? {
             SetupSettlement::Finished => setup_finished_feedback(model).map(Ok),
             SetupSettlement::Cancelled => Some(Ok(Text::SetupCancelled)),
-            SetupSettlement::Failed(error) => {
-                (!model.setup.unfinished()).then(|| Err(Box::new(error.clone())))
-            }
+            SetupSettlement::Failed(error) => Some(Err(Box::new(error.clone()))),
         }
     }
 }

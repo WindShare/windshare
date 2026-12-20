@@ -300,9 +300,9 @@ fn rejected_setup_keeps_its_failure_while_an_earlier_revocation_is_pending() {
 
     assert!(matches!(
         feedback("setup:2"),
-        Some(DialogFeedback::Failure(error)) if *error == rejected
+        DialogFeedback::Failure(error) if *error == rejected
     ));
-    let Some(DialogFeedback::RevocationPending { setup_id }) = feedback("setup:1") else {
+    let DialogFeedback::RevocationPending { setup_id } = feedback("setup:1") else {
         panic!("the original setup must still offer revocation");
     };
     assert!(revocation_pending_for(&model.setup, &setup_id));
@@ -313,6 +313,40 @@ fn rejected_setup_keeps_its_failure_while_an_earlier_revocation_is_pending() {
         },
         &setup_id
     ));
+}
+
+#[test]
+fn paused_pairing_does_not_hide_another_setup_rejection() {
+    let mut context = global_context("setup:1");
+    context.operation_id = "share:a".into();
+    let rejected = failure("request rejected");
+    let model = Model {
+        setup: Setup::Failed {
+            context,
+            recovery: Some(SetupRecovery::Continue),
+            error: failure("offline"),
+        },
+        setup_request: SetupRequest::Rejected {
+            id: "setup:2".into(),
+            error: rejected.clone(),
+        },
+        ..Model::default()
+    };
+
+    assert!(other_running_for_model(&model, "share:b").is_none());
+    assert!(model.setup_settlement("setup:1").is_none());
+    let Some(SetupSettlement::Failed(error)) = model.setup_settlement("setup:2") else {
+        panic!("expected the new request's rejection");
+    };
+    assert!(matches!(
+        DialogFeedback::from_failure(&model.setup, "setup:2", error),
+        DialogFeedback::Failure(error) if *error == rejected
+    ));
+    let settings = NetworkSettingsState {
+        inline_request_id: Some("setup:2".into()),
+        ..NetworkSettingsState::default()
+    };
+    assert!(matches!(settings.inline_feedback(&model), Some(Err(error)) if *error == rejected));
 }
 
 #[test]

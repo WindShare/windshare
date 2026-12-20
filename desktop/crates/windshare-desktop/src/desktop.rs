@@ -564,9 +564,7 @@ impl Desktop {
             return None;
         };
         let share = self.shares.iter().find(|share| share.id == run.share_id)?;
-        if let crate::model::ShareSource::Native { operation_id } = &share.source
-            && self.has_setup_return(operation_id, cx)
-        {
+        if self.share_setup_blocker(share, cx).is_some() {
             return None;
         }
         match &share.state {

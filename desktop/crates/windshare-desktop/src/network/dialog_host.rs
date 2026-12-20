@@ -22,18 +22,16 @@ pub(super) enum DialogFeedback {
 }
 
 impl DialogFeedback {
-    pub(super) fn from_failure(setup: &Setup, setup_id: &str, error: &Failure) -> Option<Self> {
-        if setup.unfinished() {
-            return None;
-        }
-        // A rejected command leaves the host's previous setup intact. Only its
-        // own settlement can offer a retry for that credential.
+    pub(super) fn from_failure(setup: &Setup, setup_id: &str, error: &Failure) -> Self {
+        // A rejected command leaves the previous setup intact. Its recovery
+        // actions apply only to the request that owns that setup.
         if revocation_pending_for(setup, setup_id) {
-            return Some(Self::RevocationPending {
+            Self::RevocationPending {
                 setup_id: setup_id.to_owned(),
-            });
+            }
+        } else {
+            Self::Failure(Box::new(error.clone()))
         }
-        Some(Self::Failure(Box::new(error.clone())))
     }
 }
 
@@ -355,7 +353,7 @@ impl SetupDialog {
                 false
             }
             Some(SetupSettlement::Failed(error)) => {
-                self.feedback = DialogFeedback::from_failure(&model.setup, tracked, error);
+                self.feedback = Some(DialogFeedback::from_failure(&model.setup, tracked, error));
                 tracing::debug!(
                     event = "desktop.setup_dialog_failed",
                     session_id = ?model.session_id,
@@ -432,12 +430,9 @@ pub(super) fn other_running_for_model(
     model: &Model,
     operation_id: &str,
 ) -> Option<OtherRunningSetup> {
-    let setup = &model.setup;
-    setup
-        .context()
-        .filter(|ctx| {
-            !setup.can_configure() && !operation_id.is_empty() && ctx.operation_id != operation_id
-        })
+    model
+        .setup
+        .configuration_blocker_for(operation_id)
         .map(|ctx| OtherRunningSetup {
             share_name: model
                 .operations

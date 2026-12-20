@@ -283,36 +283,7 @@ impl Desktop {
             )
     }
 
-    pub(crate) fn has_setup_return(&self, operation: &str, cx: &App) -> bool {
-        let Runtime::Native(session) = &self.runtime else {
-            return false;
-        };
-        let setup = &session.model(cx).setup;
-        setup.unfinished()
-            && !operation.is_empty()
-            && setup
-                .context()
-                .is_some_and(|context| context.operation_id != operation)
-    }
-
-    pub(crate) fn setup_return(
-        &self,
-        theme: Theme,
-        operation: &str,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
-        if !self.has_setup_return(operation, cx) {
-            return None;
-        }
-        let Runtime::Native(session) = &self.runtime else {
-            return None;
-        };
-        let setup = &session.model(cx).setup;
-        let context = setup.context()?;
-        Some(self.setup_return_for_context(theme, setup, context, cx))
-    }
-
-    pub(super) fn setup_return_for_context(
+    pub(crate) fn setup_return_for_context(
         &self,
         theme: Theme,
         setup: &Setup,

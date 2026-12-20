@@ -367,8 +367,7 @@ impl Desktop {
         else {
             return None;
         };
-        // A share-scoped setup locks all three cards on this page; anchor the
-        // return path at the top so the disabled controls are explained upfront.
+        // Keep paused pairings reachable even after the settings become editable.
         Some(
             theme
                 .card()
