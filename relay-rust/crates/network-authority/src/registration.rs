@@ -1,8 +1,7 @@
 use crate::{
     Account, Authority, Credential, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier,
-    Rate, Registration, RegistrationOutcome, RegistrationPolicy, Session, Store, StoredPassword,
-    admission::{ThrottleTarget, WorkIssuance},
-    password::invalid_credentials,
+    Registration, RegistrationOutcome, RegistrationPolicy, Session, Store, StoredPassword,
+    admission::WorkIssuance,
     profile::{StoredProfile, email_owner_key},
     store::{key, load, save},
 };
@@ -14,32 +13,6 @@ use windshare_relay_access::AccountId;
 const MAX_USERNAME: usize = 64;
 const CLIENT_SECRET_BYTES: usize = 32;
 const ACCOUNT_COUNT_KEY: &str = "account-count";
-
-const ACCOUNT_LOGIN_SOURCE_RATE: Rate = Rate {
-    burst: 10,
-    refill_seconds: 60,
-};
-const ACCOUNT_LOGIN_ACCOUNT_RATE: Rate = Rate {
-    burst: 10,
-    refill_seconds: 60,
-};
-const ACCOUNT_LOGIN_GLOBAL_RATE: Rate = Rate {
-    burst: 120,
-    refill_seconds: 1,
-};
-
-const PASSWORD_CHANGE_SOURCE_RATE: Rate = Rate {
-    burst: 5,
-    refill_seconds: 60,
-};
-const PASSWORD_CHANGE_ACCOUNT_RATE: Rate = Rate {
-    burst: 5,
-    refill_seconds: 60,
-};
-const PASSWORD_CHANGE_GLOBAL_RATE: Rate = Rate {
-    burst: 60,
-    refill_seconds: 1,
-};
 
 pub mod delivery;
 
@@ -98,17 +71,6 @@ pub fn username(name: &str) -> Result<String> {
 impl<R: Store, E: Environment> Authority<R, E> {
     pub(crate) fn account_count(&self) -> Result<u64> {
         Ok(load(&self.store, ACCOUNT_COUNT_KEY)?.unwrap_or(0))
-    }
-
-    fn ensure_username_available(&self, name: &str, account: AccountId) -> Result<()> {
-        let owner = load::<AccountId>(&self.store, &format!("username/{name}"))?;
-        ensure!(
-            owner.is_none_or(|id| id == account),
-            Fault::Denied {
-                reason: "username_taken".into()
-            }
-        );
-        Ok(())
     }
 
     /// # Errors
@@ -208,67 +170,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
             .map(RegistrationOutcome::Created)
     }
 
-    /// Enforces login rate limits, verifies the client-derived password verifier,
-    /// and checks account blocks only after the verifier matches.
-    pub(crate) fn verify_account_login(
-        &mut self,
-        source: &str,
-        name: &str,
-        verifier: &PasswordVerifier,
-    ) -> Result<Account> {
-        self.check_throttle(
-            "account-login",
-            ThrottleTarget::Source(source),
-            &ACCOUNT_LOGIN_SOURCE_RATE,
-        )?;
-        let name = username(name)?;
-        let Some(id) = load::<AccountId>(&self.store, &format!("username/{name}"))? else {
-            // Unknown usernames spend only the source bucket so probing cannot create
-            // unbounded per-account throttle rows or drain global login capacity.
-            self.throttle(
-                source,
-                "account-login",
-                ACCOUNT_LOGIN_SOURCE_RATE.burst,
-                ACCOUNT_LOGIN_SOURCE_RATE.refill_seconds,
-            )?;
-            return Err(invalid_credentials().into());
-        };
-        let account = load::<Account>(&self.store, &key("account", &id))?.ok_or(Fault::Invalid)?;
-        let Some(password) = account.password.as_ref() else {
-            self.throttle(
-                source,
-                "account-login",
-                ACCOUNT_LOGIN_SOURCE_RATE.burst,
-                ACCOUNT_LOGIN_SOURCE_RATE.refill_seconds,
-            )?;
-            return Err(invalid_credentials().into());
-        };
-        self.throttle_all([
-            (
-                "account-login",
-                ThrottleTarget::Source(source),
-                ACCOUNT_LOGIN_SOURCE_RATE,
-            ),
-            (
-                "account-login-account",
-                ThrottleTarget::Account(&id),
-                ACCOUNT_LOGIN_ACCOUNT_RATE,
-            ),
-            (
-                "account-login-global",
-                ThrottleTarget::Global,
-                ACCOUNT_LOGIN_GLOBAL_RATE,
-            ),
-        ])?;
-        if !password.verify(verifier, self.environment.password_peppers()) {
-            tracing::debug!(event = "account_login_denied", account = ?id);
-            return Err(invalid_credentials().into());
-        }
-        // Check account block only after password verification so
-        // unauthenticated callers cannot probe which usernames are blocked.
-        self.ensure_account(id)
-    }
-
     /// Authenticates an account password verifier and mints a fresh device credential.
     ///
     /// # Errors
@@ -295,52 +196,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
         name: &str,
         verifier: &PasswordVerifier,
     ) -> Result<Session> {
-        self.check_throttle(
-            "account-password-source",
-            ThrottleTarget::Source(source),
-            &PASSWORD_CHANGE_SOURCE_RATE,
-        )?;
         let name = username(name)?;
-        let (credential, mut account) = match self.authenticate(secret) {
-            Ok(authenticated) => authenticated,
-            Err(error) => {
-                // Failed credentials spend only the caller's source bucket without
-                // touching account or global password-change capacity.
-                self.throttle(
-                    source,
-                    "account-password-source",
-                    PASSWORD_CHANGE_SOURCE_RATE.burst,
-                    PASSWORD_CHANGE_SOURCE_RATE.refill_seconds,
-                )?;
-                return Err(error);
-            }
-        };
-        self.ensure_username_available(&name, account.id)?;
-        self.throttle_all([
-            (
-                "account-password-source",
-                ThrottleTarget::Source(source),
-                PASSWORD_CHANGE_SOURCE_RATE,
-            ),
-            (
-                "account-password-account",
-                ThrottleTarget::Account(&account.id),
-                PASSWORD_CHANGE_ACCOUNT_RATE,
-            ),
-            (
-                "account-password-global",
-                ThrottleTarget::Global,
-                PASSWORD_CHANGE_GLOBAL_RATE,
-            ),
-        ])?;
+        let (credential, mut account) = self.admit_password_change(source, secret, &name)?;
         let salt = self.environment.random::<PASSWORD_SALT_BYTES>()?;
         let sealed = StoredPassword::seal(verifier, salt, self.environment.password_peppers());
-        if let Some(previous) = &account.username
-            && previous != &name
-        {
-            self.store.delete(&format!("username/{previous}"))?;
+        if account.username.as_deref() != Some(name.as_str()) {
+            if let Some(previous) = &account.username {
+                self.store.delete(&format!("username/{previous}"))?;
+            }
+            save(&mut self.store, &format!("username/{name}"), &account.id)?;
         }
-        save(&mut self.store, &format!("username/{name}"), &account.id)?;
         let pepper_id = sealed.pepper_id().to_owned();
         account.username = Some(name);
         account.password = Some(sealed);
