@@ -357,7 +357,10 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 func setupFailure(err error) *Failure {
 	switch {
 	case errors.Is(err, relaysetup.ErrPendingSetup):
-		return failure("setup_pending", errors.New("Finish or cancel the pending pairing first. To resume it, enter only this relay address."))
+		return &Failure{
+			Code:    "setup_pending",
+			Message: "Finish or cancel the pending pairing first. To resume it, enter only this relay address.",
+		}
 	case errors.Is(err, relaysetup.ErrSetupSuperseded):
 		return failure("setup_superseded", err)
 	case errors.Is(err, relaysetup.ErrDamagedSetup):
