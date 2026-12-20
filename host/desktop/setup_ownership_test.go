@@ -2,7 +2,10 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -685,8 +688,11 @@ func TestShutdownReleasesParkedSetupsConcurrentlyWithIndependentTimeouts(t *test
 		}
 	}
 	app.deps.stopSetup = func(ctx context.Context, receipt relaysetup.PairingReceipt, reason relaysetup.StopReason) error {
-		if _, ok := ctx.Deadline(); !ok {
+		deadline, ok := ctx.Deadline()
+		if !ok {
 			t.Errorf("missing shutdown cleanup deadline for %s", receipt.OperationID)
+		} else if remaining := time.Until(deadline); remaining > shutdownReleaseTimeout+time.Second {
+			t.Errorf("shutdown cleanup deadline for %s exceeded short budget: %v", receipt.OperationID, remaining)
 		}
 		mu.Lock()
 		contexts[receipt.OperationID] = ctx
@@ -728,4 +734,200 @@ func TestShutdownReleasesParkedSetupsConcurrentlyWithIndependentTimeouts(t *test
 	if releaseFailed.Load() != 1 || app.pairings != nil {
 		t.Fatalf("unexpected failure log count=%d or residual pairings=%+v", releaseFailed.Load(), app.pairings)
 	}
+}
+
+func TestParkedRevocationDoesNotBlockShutdown(t *testing.T) {
+	t.Run("aborts_blocked_remote_cancel_and_keeps_revocation_receipt", func(t *testing.T) {
+		var blockCancel atomic.Bool
+		blockCancel.Store(true)
+		var cancelEntered sync.Once
+		entered := make(chan struct{})
+		testDone := make(chan struct{})
+		var completedCancels atomic.Int32
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := "http://" + r.Host
+			var reply any
+			switch r.URL.Path {
+			case "/.well-known/windshare":
+				reply = map[string]any{"version": 1, "access": "restricted", "relay_url": origin, "console_url": origin}
+			case "/api/enrollments":
+				reply = map[string]any{"enrollment_id": "original", "user_code": "CODE", "verification_uri_complete": origin + "/approve", "expires_at": time.Now().Add(time.Minute).UnixMilli(), "interval_ms": 1000}
+			case "/api/enrollments/claim":
+				reply = map[string]string{"credential_id": "first", "access_key": "first-key"}
+			case "/api/enrollments/installed":
+				reply = "unexpected response"
+			case "/api/enrollments/cancel":
+				if blockCancel.Load() {
+					cancelEntered.Do(func() { close(entered) })
+					select {
+					case <-r.Context().Done():
+					case <-testDone:
+					}
+					return
+				}
+				completedCancels.Add(1)
+				reply = struct{}{}
+			default:
+				t.Errorf("unexpected setup endpoint %s", r.URL.Path)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(reply)
+		}))
+		defer relay.Close()
+		defer close(testDone)
+
+		store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+		app := pairingApp(t, store, relaysetup.Dependencies{})
+		blockedPairingShare(t, app, "share")
+
+		if r := app.execute(pairingRequest("pause", "share", relay.URL, "")); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		paused := app.snapshot().Setup
+		if paused.Recovery != relaysetup.RecoveryContinue || paused.receipt.OperationID == "" {
+			t.Fatalf("expected paused installing pairing, got %+v", paused)
+		}
+
+		// Displace the visible setup so the share-owned pairing is parked.
+		submitPairing(t, app, SetupInput{ID: "frontend", FrontURL: "https://front.example"})
+		app.work.Wait()
+
+		if r := app.execute(Request{Command: "cancel", OperationID: "share"}); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("parked revocation did not reach remote /cancel")
+		}
+
+		closed := make(chan CloseResult, 1)
+		go func() { closed <- app.close() }()
+		select {
+		case result := <-closed:
+			if result.Err != nil {
+				t.Fatalf("unexpected close error: %v", result.Err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("app.close() blocked on unreachable parked revocation")
+		}
+
+		// Local pairing is gone while the durable revocation receipt remains retryable.
+		setupStore := relaysetup.FileStore{Settings: store}
+		saved, err := setupStore.Load()
+		if err != nil || saved.PendingFor(relay.URL) != nil {
+			t.Fatalf("expected on-disk pairing removed, pending=%+v err=%v", saved.PendingFor(relay.URL), err)
+		}
+		blockCancel.Store(false)
+		restarted := relaysetup.New(relaysetup.Dependencies{Store: setupStore})
+		if err := restarted.Cancel(t.Context(), relay.URL); err != nil || completedCancels.Load() != 1 {
+			t.Fatalf("preserved revocation receipt did not settle on retry: err=%v cancels=%d", err, completedCancels.Load())
+		}
+	})
+
+	t.Run("defers_to_release_when_shutdown_already_underway", func(t *testing.T) {
+		app, _, _ := fixture(t)
+		blockedPairingShare(t, app, "share")
+		app.mu.Lock()
+		app.pairings["parked-1"] = sessionPairing{
+			receipt: relaysetup.PairingReceipt{OperationID: "parked-1"},
+			shareID: "share",
+			onExit:  relaysetup.ApplicationShutdown,
+		}
+		app.mu.Unlock()
+
+		entered, release := make(chan struct{}), make(chan struct{})
+		app.deps.setup = func(ctx context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
+			close(entered)
+			<-release
+			return SetupResult{RelayURL: input.RelayURL}, ctx.Err()
+		}
+		var parkedLogs atomic.Int32
+		app.deps.log = func(event string, _ any) {
+			if event == "host.parked_pairing_cleanup" {
+				parkedLogs.Add(1)
+			}
+		}
+		var mu sync.Mutex
+		var stopped []relaysetup.StopReason
+		app.deps.stopSetup = func(ctx context.Context, receipt relaysetup.PairingReceipt, reason relaysetup.StopReason) error {
+			if receipt.OperationID != "parked-1" {
+				t.Errorf("unexpected receipt %+v", receipt)
+				return nil
+			}
+			if ctx.Err() != nil {
+				t.Errorf("shutdown release received canceled context: %v", ctx.Err())
+			}
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > shutdownReleaseTimeout+time.Second {
+				t.Errorf("shutdown release missing short deadline: ok=%v", ok)
+			}
+			mu.Lock()
+			stopped = append(stopped, reason)
+			mu.Unlock()
+			return nil
+		}
+
+		if r := app.execute(pairingRequest("active", "share", "https://other.example", "")); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		<-entered
+		if r := app.execute(Request{Command: "cancel", OperationID: "share"}); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.beginShutdown()
+		close(release)
+		if err := app.close().Err; err != nil {
+			t.Fatalf("unexpected close error: %v", err)
+		}
+		if len(stopped) != 1 || stopped[0] != relaysetup.AbandonPairing || parkedLogs.Load() != 0 {
+			t.Fatalf("unexpected deferred parked release: stopped=%v parkedLogs=%d", stopped, parkedLogs.Load())
+		}
+	})
+
+	t.Run("requeues_for_shutdown_release_if_canceled_before_local_commit", func(t *testing.T) {
+		app, _, _ := fixture(t)
+		blockedPairingShare(t, app, "share")
+		app.mu.Lock()
+		app.pairings["parked-race"] = sessionPairing{
+			receipt: relaysetup.PairingReceipt{OperationID: "parked-race"},
+			shareID: "share",
+			onExit:  relaysetup.ApplicationShutdown,
+		}
+		app.mu.Unlock()
+
+		entered := make(chan struct{})
+		var calls atomic.Int32
+		var fallbackReason relaysetup.StopReason
+		app.deps.stopSetup = func(ctx context.Context, receipt relaysetup.PairingReceipt, reason relaysetup.StopReason) error {
+			if receipt.OperationID != "parked-race" {
+				t.Errorf("unexpected receipt %+v", receipt)
+				return nil
+			}
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			if ctx.Err() != nil {
+				t.Errorf("fallback release received canceled context: %v", ctx.Err())
+			}
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > shutdownReleaseTimeout+time.Second {
+				t.Errorf("fallback release missing short deadline: ok=%v", ok)
+			}
+			fallbackReason = reason
+			return nil
+		}
+
+		if r := app.execute(Request{Command: "cancel", OperationID: "share"}); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		<-entered
+		if err := app.close().Err; err != nil {
+			t.Fatalf("unexpected close error: %v", err)
+		}
+		if calls.Load() != 2 || fallbackReason != relaysetup.AbandonPairing {
+			t.Fatalf("pre-commit cancellation did not fall back to shutdown release: calls=%d reason=%q", calls.Load(), fallbackReason)
+		}
+	})
 }

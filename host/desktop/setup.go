@@ -441,7 +441,12 @@ func setupFailure(err error) *Failure {
 	return failure("setup_failed", err)
 }
 
-const setupCancellationTimeout = 20 * time.Second
+const (
+	setupCancellationTimeout = 20 * time.Second
+	// Keep shutdown fallback bounded like relaysetup's approval dismissal so an
+	// unreachable console cannot stall application exit for the full cancel budget.
+	shutdownReleaseTimeout = 3 * time.Second
+)
 
 func (a *Application) guestSetup(id string) error {
 	if id == "" {
@@ -658,11 +663,20 @@ func (a *Application) abandonParkedLocked(shareID, activeID string) {
 		if id == activeID || pairing.shareID != shareID {
 			continue
 		}
+		if a.closing {
+			// Shutdown is already underway; defer to releaseParkedSetups with a
+			// fresh short context instead of spawning a worker on a canceled lifetime.
+			pairing.onExit = relaysetup.AbandonPairing
+			a.pairings[id] = pairing
+			continue
+		}
 		delete(a.pairings, id)
 		// An unreachable console must not consume another pairing's chance to
-		// settle locally. These workers never publish into the active form.
+		// settle locally. Bind to lifetime so shutdown aborts remote revocation
+		// once the local receipt is durable, falling back to releaseParkedSetups
+		// if cancellation beats the local transaction.
 		a.work.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), setupCancellationTimeout)
+			ctx, cancel := context.WithTimeout(a.lifetime, setupCancellationTimeout)
 			defer cancel()
 			err := a.deps.stopSetup(ctx, pairing.receipt, relaysetup.AbandonPairing)
 			a.deps.log("host.parked_pairing_cleanup", map[string]any{
@@ -688,12 +702,12 @@ func (a *Application) releaseParkedSetups() {
 	if len(a.pairings) == 0 {
 		return
 	}
-	// Run each parked pairing with its own timeout so an unreachable console
-	// cannot starve another pairing's local shutdown cleanup.
+	// Run each parked pairing with its own short timeout so an unreachable
+	// console cannot starve sibling local cleanup or stall application exit.
 	var wg sync.WaitGroup
 	for id, pairing := range a.pairings {
 		wg.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), setupCancellationTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), shutdownReleaseTimeout)
 			defer cancel()
 			if err := a.deps.stopSetup(ctx, pairing.receipt, pairing.onExit); err != nil {
 				a.deps.log("host.setup_release_failed", map[string]any{
