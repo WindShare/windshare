@@ -73,12 +73,14 @@ through normal rotation and brief writer handoffs. Queueing and unclaimed
 reservations are free. Blocking or a stalled scheduler breaks continuity.
 After 150 ms of service the entire burst counts. A quiet second separates bursts.
 
-The ledger reserves local service until a receipt or covering status settles its
-batch. A balance drop can also reflect overlapping service on another node, even
-before dispatch. It reduces the current reservation without settling the batch.
-Local or confirmed priority exhaustion gives Standard. Exhausted data or a stale
-allowance gives Lowest. Registration logs show `policy_class`. Governor logs
-show `effective_class`, `authority_allowance` and `reason`.
+The governor tracks a lightweight per-account estimate of unreflected local
+priority spend alongside the latest authority balance. Authority balance drops
+offset local spend first (so concurrent transfers across multiple relays do not
+double-count), and any residual in-flight estimate self-heals once the outbox
+drains and a fresh authority snapshot is applied. Local or confirmed priority
+exhaustion gives Standard. Exhausted data or a stale allowance gives Lowest.
+Registration logs show `policy_class`. Governor logs show `effective_class`,
+`authority_allowance` and `reason`.
 Completed socket writes count toward daily data. Blocks and revocations
 govern access.
 

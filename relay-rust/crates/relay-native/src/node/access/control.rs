@@ -54,43 +54,6 @@ pub struct AccessUpdate {
     pub quota_day_floor: u64,
 }
 
-#[must_use = "log the applied change after releasing the scheduler lock"]
-pub struct AppliedAccess {
-    authority_changed: bool,
-    issuer: Issuer,
-    generation: u64,
-    advanced: Vec<(AccountKey, Quota)>,
-}
-
-impl AppliedAccess {
-    pub(crate) fn log(self) {
-        if !self.authority_changed && self.advanced.is_empty() {
-            return;
-        }
-        tracing::debug!(
-            event = "node_access_updated",
-            issuer = ?self.issuer,
-            generation = self.generation,
-            advanced = self.advanced.len(),
-        );
-        if tracing::enabled!(tracing::Level::TRACE) {
-            for ((issuer, account), quota) in self.advanced {
-                tracing::trace!(
-                    event = "entitlement_synced",
-                    ?issuer,
-                    ?account,
-                    version = quota.version,
-                    day = quota.day,
-                    valid_until = quota.valid_until,
-                    remaining_bytes = quota.balance.map(|b| b.remaining_bytes),
-                    remaining_priority_seconds =
-                        quota.balance.map(|b| b.remaining_priority_seconds),
-                );
-            }
-        }
-    }
-}
-
 pub struct AccessSnapshot {
     pub authorities: Vec<AuthorityState>,
     pub blocks: Vec<(Issuer, Blocks)>,
@@ -164,16 +127,10 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) fn apply_access_update(
-        &self,
-        mut update: AccessUpdate,
-        now: u64,
-    ) -> Result<AppliedAccess> {
+    pub(crate) fn apply_access_update(&self, mut update: AccessUpdate, now: u64) -> Result<()> {
         let mut state = self.write();
         let changed = state.authorities.apply(update.authority)?;
         let retired = state.quotas.retire_before(update.quota_day_floor, now);
-        // Reuse the received batch so detailed diagnostics need neither a second
-        // allocation nor a fresh read of potentially newer balances after unlock.
         update
             .quotas
             .retain(|&(key, quota)| state.quotas.advance(key, quota, now));
@@ -183,13 +140,29 @@ impl Service {
         drop(state);
         if changed || !update.quotas.is_empty() {
             self.changes.send_modify(|version| *version += 1);
+            tracing::debug!(
+                event = "node_access_updated",
+                issuer = ?update.authority.generation.issuer,
+                generation = update.authority.generation.number,
+                advanced = update.quotas.len(),
+            );
+            if tracing::enabled!(tracing::Level::TRACE) {
+                for ((issuer, account), quota) in update.quotas {
+                    tracing::trace!(
+                        event = "entitlement_synced",
+                        ?issuer,
+                        ?account,
+                        version = quota.version,
+                        day = quota.day,
+                        valid_until = quota.valid_until,
+                        remaining_bytes = quota.balance.map(|b| b.remaining_bytes),
+                        remaining_priority_seconds =
+                            quota.balance.map(|b| b.remaining_priority_seconds),
+                    );
+                }
+            }
         }
-        Ok(AppliedAccess {
-            authority_changed: changed,
-            issuer: update.authority.generation.issuer,
-            generation: update.authority.generation.number,
-            advanced: update.quotas,
-        })
+        Ok(())
     }
 
     pub(crate) fn generation_installed(&self, generation: Generation) -> bool {

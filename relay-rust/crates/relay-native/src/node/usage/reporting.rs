@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{sync::atomic::AtomicU64, time::Duration};
 use tokio::time::Instant;
 use windshare_relay_access::{
     Issuer,
@@ -267,8 +267,9 @@ pub struct Reporter {
     pub(super) signing_key: SigningKey,
     pub(super) authority: Authority,
     pub(super) build: Option<NodeBuild>,
-    // Restored outbox rows predate this governor's in-memory debits.
-    pub(super) first_local_slot: std::sync::OnceLock<i64>,
+    // Checkpoint epochs durably persisted to the outbox and drained to the authority.
+    pub(super) flushed_epoch: AtomicU64,
+    pub(super) acked_epoch: AtomicU64,
     client: reqwest::Client,
 }
 impl Reporter {
@@ -291,7 +292,8 @@ impl Reporter {
             signing_key,
             authority,
             build,
-            first_local_slot: std::sync::OnceLock::new(),
+            flushed_epoch: AtomicU64::new(0),
+            acked_epoch: AtomicU64::new(0),
             client,
         })
     }
@@ -701,28 +703,9 @@ impl Reporter {
         tokio::task::spawn_blocking(move || {
             let _writer = node.lock_control()?;
             let now = super::super::now().unsigned_abs();
-            // A refresh can repeat a snapshot that's already cached from a ticket.
-            // The signed cursor covers every returned balance, including unchanged rows.
-            let status = match report {
-                AccessReport::Status {
-                    acknowledged_seq, ..
-                } => Some((
-                    acknowledged_seq,
-                    entitlements
-                        .iter()
-                        .map(|entry| (entry.account, entry.entitlement.day))
-                        .collect::<Vec<_>>(),
-                )),
-                AccessReport::Entitlements => None,
-            };
             let saved = store.save_access_report(generation, report, entitlements, now)?;
             let refreshed_quotas = saved.update.quotas.len();
-            if let Some((seq, balances)) = status {
-                node.governor
-                    .apply_status(saved.update, now, seq, balances)?;
-            } else {
-                node.access.apply_access_update(saved.update, now)?.log();
-            }
+            node.access.apply_access_update(saved.update, now)?;
             Ok(PersistedAccess {
                 refreshed_quotas,
                 cursor_advanced: saved.usage_cursor == Some(UsageCursorUpdate::Advanced),

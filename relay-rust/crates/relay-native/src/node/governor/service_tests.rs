@@ -14,6 +14,7 @@ impl Governor {
             .ledger
             .classify_at(
                 self.access.classifier()(attribution),
+                self.usage.settled_epoch(),
                 Duration::from_secs(now),
             )
             .class()
@@ -21,12 +22,10 @@ impl Governor {
 
     pub(in crate::node) fn test_record_service(&self, span: PrioritySpan) {
         let mut state = self.state.lock().unwrap();
-        let State {
-            ledger,
-            pending_priority,
-            ..
-        } = &mut *state;
-        ledger.debit(span, pending_priority);
+        if let Some(issuer) = self.usage.reporting_issuer() {
+            state.ledger.bind(issuer);
+        }
+        state.debit_span(span);
         drop(state);
     }
 }
@@ -49,15 +48,14 @@ fn sample(start: Instant, ms: u64) -> Sample {
 #[test]
 fn usage_diagnostics_release_the_scheduler_before_writing() {
     use crate::node::access::{AccessUpdate, Quota};
-    use windshare_relay_access::{
-        entitlement::Entitlement, trust::Generation, usage::DayIntervalMs,
-    };
+    use windshare_relay_access::{entitlement::Entitlement, trust::Generation};
 
+    let access = Service::default();
     let usage = Collector::default();
     usage.configure(ISSUER);
-    let governor = Governor::new(Service::default(), usage);
+    let governor = Governor::new(access.clone(), usage);
     let id = [1; 16];
-    let update = || AccessUpdate {
+    let update = AccessUpdate {
         authority: Generation {
             issuer: ISSUER,
             key: [2; 32],
@@ -74,25 +72,13 @@ fn usage_diagnostics_release_the_scheduler_before_writing() {
                     version: 1,
                     valid_until: 200,
                     remaining_bytes: 1024,
-                    remaining_priority_seconds: 60,
+                    remaining_priority_seconds: 2,
                 },
                 100,
             ),
         )],
         quota_day_floor: 0,
     };
-    let record = |start, end| UsageRecord {
-        account: id,
-        day: 0,
-        bytes: 0,
-        priority_intervals: vec![DayIntervalMs(start, end)],
-    };
-    governor.test_class(account(1), 100);
-    governor.test_record_service(PrioritySpan {
-        account: id,
-        start_ms: 0,
-        end_ms: 2_000,
-    });
     let wrote = Arc::new(AtomicBool::new(false));
     let state = Arc::clone(&governor.state);
     let observed = Arc::clone(&wrote);
@@ -109,15 +95,14 @@ fn usage_diagnostics_release_the_scheduler_before_writing() {
     // register a callsite against an absent subscriber.
     crate::test_support::capture_events(|| {
         tracing::subscriber::with_default(subscriber, || {
-            governor.dispatch_usage(ISSUER, 1, 1, &[record(0, 3_000)]);
+            access.apply_access_update(update, 100).unwrap();
             assert!(wrote.swap(false, Ordering::Relaxed));
-            governor.dispatch_usage(ISSUER, 2, 2, &[record(0, 1_000)]);
-            governor
-                .apply_status(update(), 100, 2, vec![(id, 0)])
-                .unwrap();
-            assert!(wrote.swap(false, Ordering::Relaxed));
-            governor.dispatch_usage(ISSUER, 3, 3, &[record(1_000, 2_000)]);
-            governor.apply_settlement(update(), 100, 3).unwrap();
+            governor.test_record_service(PrioritySpan {
+                account: id,
+                start_ms: 0,
+                end_ms: 2_000,
+            });
+            governor.checkpoint_priority();
             assert!(wrote.swap(false, Ordering::Relaxed));
             // The scheduler prunes the synthetic day-zero snapshot on its first tick.
             governor.pump();

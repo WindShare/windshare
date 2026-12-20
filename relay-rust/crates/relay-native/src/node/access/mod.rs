@@ -267,6 +267,20 @@ impl Service {
         self.read().quotas.allowance((issuer, account), now)
     }
 
+    pub(super) fn priority_baseline(
+        &self,
+        issuer: Issuer,
+        account: AccountId,
+        day: u64,
+        now: u64,
+    ) -> Option<(u64, u64)> {
+        let snapshot = self.read().quotas.snapshot((issuer, account))?;
+        (snapshot.day == day && snapshot.allowance(now) != Allowance::Stale)
+            .then_some(snapshot.balance)
+            .flatten()
+            .map(|balance| (snapshot.version, balance.remaining_priority_seconds))
+    }
+
     pub fn refresh(&self, issuer: Issuer, account: AccountId, next: Entitlement, now: u64) -> bool {
         let mut state = self.write();
         let changed = state

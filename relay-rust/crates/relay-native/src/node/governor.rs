@@ -28,7 +28,7 @@ use std::{
 use tokio::{sync::Notify, time::Instant};
 #[cfg(test)]
 use windshare_relay_access::entitlement::Class;
-use windshare_relay_access::{AccountId, Attribution, Issuer, Principal, usage::UsageRecord};
+use windshare_relay_access::{Attribution, Principal};
 use windshare_relay_core::{flow::FlowKey, sessions::SessionKey};
 
 const TICK: Duration = Duration::from_millis(5);
@@ -71,7 +71,7 @@ pub struct LaneLease {
 impl Governor {
     pub fn new(access: Service, usage: Collector) -> Self {
         Self {
-            state: Arc::new(Mutex::new(State::new())),
+            state: Arc::new(Mutex::new(State::with_access(access.clone()))),
             access,
             usage,
             wake: Arc::default(),
@@ -169,7 +169,9 @@ impl Governor {
         let mut state = self.state.lock().expect("governor");
         let policy = self.access.classifier()(attribution);
         let utc = Sample::now(Instant::now()).utc;
-        let decision = state.ledger.classify_at(policy, utc);
+        let decision = state
+            .ledger
+            .classify_at(policy, self.usage.settled_epoch(), utc);
         let key = Key::from(flow.session());
         let id = state.register(key, attribution, decision.class(), wake, window)?;
         drop(state);
@@ -250,90 +252,29 @@ impl Governor {
             state.ledger.bind(issuer);
             (issuer, sample)
         });
-        let changes = state.refresh_classes_at(&self.access, sample.utc);
+        let changes =
+            state.refresh_classes_at(&self.access, self.usage.settled_epoch(), sample.utc);
         before_grant(state);
         state.grant_pending(caller, sample.monotonic, meter);
         changes
     }
 
-    pub(super) fn checkpoint_priority(&self) {
+    pub(super) fn checkpoint_priority(&self) -> u64 {
         // Transfer ownership at the same lock boundary as each scheduling decision.
         // Publishing after unlocking on every grant lets a report overtake its tail.
-        let spans = {
+        let (spans, epoch) = {
             let mut state = self.state.lock().expect("governor");
             let spans = state.checkpoint_priority(Sample::now(Instant::now()));
+            let epoch = state.ledger.advance_epoch();
             let exhausted = state.ledger.take_exhaustions();
             drop(state);
             log_effects(ClassChanges::default(), exhausted);
-            spans
+            (spans, epoch)
         };
         if !spans.is_empty() {
             self.usage.record_priority(&spans);
         }
-    }
-
-    pub(super) fn dispatch_usage(
-        &self,
-        issuer: Issuer,
-        slot: i64,
-        seq: u64,
-        records: &[UsageRecord],
-    ) {
-        let batch = priority_ledger::Dispatch::from_records(slot, seq, records);
-        let effect = self
-            .state
-            .lock()
-            .expect("governor")
-            .ledger
-            .dispatch(issuer, batch);
-        effect.log(issuer);
-    }
-
-    pub(super) fn finish_usage(&self, issuer: Issuer, slot: i64) {
-        let effect = self
-            .state
-            .lock()
-            .expect("governor")
-            .ledger
-            .finish(issuer, slot);
-        effect.log(issuer);
-    }
-
-    pub(super) fn apply_settlement(
-        &self,
-        update: super::access::AccessUpdate,
-        now: u64,
-        slot: i64,
-    ) -> anyhow::Result<()> {
-        let issuer = update.authority.generation.issuer;
-        let mut state = self.state.lock().expect("governor");
-        let applied = self.access.apply_access_update(update, now)?;
-        let effect = state.ledger.finish(issuer, slot);
-        drop(state);
-        applied.log();
-        effect.log(issuer);
-        Ok(())
-    }
-
-    pub(super) fn apply_status(
-        &self,
-        update: super::access::AccessUpdate,
-        now: u64,
-        acknowledged_seq: u64,
-        balances: Vec<(AccountId, u64)>,
-    ) -> anyhow::Result<()> {
-        // The scheduler must never see a newly reduced balance with the same
-        // service still subtracted locally. Persistence already completed.
-        let issuer = update.authority.generation.issuer;
-        let mut state = self.state.lock().expect("governor");
-        let applied = self.access.apply_access_update(update, now)?;
-        let effect = state
-            .ledger
-            .observe_status(issuer, acknowledged_seq, balances);
-        drop(state);
-        applied.log();
-        effect.log(issuer);
-        Ok(())
+        epoch
     }
 
     pub async fn run(&self) {

@@ -1,7 +1,7 @@
 use super::contention::{Candidates, Episodes, Pressure, Sample};
 use super::handoff::{Allocation, Destination, Turn, WriterId};
 use super::pacing::CATCH_UP_WINDOW;
-use super::priority_ledger::PriorityLedger;
+use super::priority_ledger::{AuthorityBaseline, PriorityLedger};
 use super::{
     Bandwidth, ClassChanges, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service,
     TICK, WritePermit, WriteWindow,
@@ -75,8 +75,10 @@ pub(super) struct State {
     next_lane: u64,
     writers: BTreeMap<WriterId, Destination>,
     pub(super) pacing: Bandwidth,
+    access: Option<Service>,
     classified: u64,
     class_revision: u64,
+    settled_epoch: u64,
     candidates: Candidates,
     turns: PublicTurns,
     episodes: Episodes,
@@ -137,7 +139,16 @@ impl PublicTurns {
 }
 
 impl State {
+    pub(super) fn with_access(access: Service) -> Self {
+        Self::build(Some(access))
+    }
+
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::build(None)
+    }
+
+    fn build(access: Option<Service>) -> Self {
         Self {
             scheduler: Scheduler::new(MAX_SESSIONS, MAX_FRAME),
             sessions: BTreeMap::new(),
@@ -146,8 +157,10 @@ impl State {
             next_lane: 0,
             writers: BTreeMap::new(),
             pacing: Bandwidth::default(),
+            access,
             classified: 0,
             class_revision: 0,
+            settled_epoch: 0,
             candidates: Candidates::default(),
             turns: PublicTurns::default(),
             episodes: Episodes::new(TICK),
@@ -195,12 +208,13 @@ impl State {
 
     #[cfg(test)]
     pub(super) fn refresh_classes(&mut self, access: &Service, second: u64) -> ClassChanges {
-        self.refresh_classes_at(access, std::time::Duration::from_secs(second))
+        self.refresh_classes_at(access, 0, std::time::Duration::from_secs(second))
     }
 
     pub(super) fn refresh_classes_at(
         &mut self,
         access: &Service,
+        settled_epoch: u64,
         utc: std::time::Duration,
     ) -> ClassChanges {
         let second = utc.as_secs();
@@ -208,6 +222,7 @@ impl State {
         if !self.ledger.take_change()
             && self.classified == second
             && self.class_revision == revision
+            && self.settled_epoch == settled_epoch
         {
             return ClassChanges::default();
         }
@@ -219,7 +234,9 @@ impl State {
         let classify = access.classifier();
         for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
-            let decision = self.ledger.classify_at(classify(lane.attribution), utc);
+            let decision = self
+                .ledger
+                .classify_at(classify(lane.attribution), settled_epoch, utc);
             lane.class = decision.class();
             if let Some(from) = self.scheduler.reclassify(principal, lane.class) {
                 changes.reclassified.push(Reclassification {
@@ -231,6 +248,7 @@ impl State {
             }
         }
         self.class_revision = revision;
+        self.settled_epoch = settled_epoch;
         self.classified = second;
         changes
     }
@@ -407,7 +425,7 @@ impl State {
             pressure,
             accounts,
             &mut self.pending_priority,
-            |span, output| self.ledger.debit(span, output),
+            |span, output| debit_with_access(&mut self.ledger, self.access.as_ref(), span, output),
         );
     }
 
@@ -449,16 +467,26 @@ impl State {
             Pressure::Idle,
             &[],
             &mut self.pending_priority,
-            |span, output| self.ledger.debit(span, output),
+            |span, output| debit_with_access(&mut self.ledger, self.access.as_ref(), span, output),
         );
     }
 
     pub(super) fn checkpoint_priority(&mut self, at: Sample) -> Vec<PrioritySpan> {
         self.episodes
             .checkpoint(at, &mut self.pending_priority, |span, output| {
-                self.ledger.debit(span, output);
+                debit_with_access(&mut self.ledger, self.access.as_ref(), span, output);
             });
         std::mem::take(&mut self.pending_priority)
+    }
+
+    #[cfg(test)]
+    pub(super) fn debit_span(&mut self, span: PrioritySpan) {
+        debit_with_access(
+            &mut self.ledger,
+            self.access.as_ref(),
+            span,
+            &mut self.pending_priority,
+        );
     }
 
     pub(super) fn take(&mut self, writer: WriterId) -> Option<(u64, WritePermit)> {
@@ -481,7 +509,9 @@ impl State {
                     priority_account,
                     backlogged,
                     &mut self.pending_priority,
-                    |span, output| self.ledger.debit(span, output),
+                    |span, output| {
+                        debit_with_access(&mut self.ledger, self.access.as_ref(), span, output);
+                    },
                 )
                 .map(|until| Participation {
                     issued: turn.issued,
@@ -598,4 +628,16 @@ impl State {
             .collect();
         assert_eq!(self.active_lanes, expected);
     }
+}
+
+fn debit_with_access(
+    ledger: &mut PriorityLedger,
+    access: Option<&Service>,
+    span: PrioritySpan,
+    output: &mut Vec<PrioritySpan>,
+) {
+    ledger.debit(span, output, |issuer, account, day, now| {
+        let (version, remaining_seconds) = access?.priority_baseline(issuer, account, day, now)?;
+        Some(AuthorityBaseline::from_seconds(version, remaining_seconds))
+    });
 }

@@ -749,8 +749,7 @@ fn class_revision_tracks_quota_and_owner_policy_mutations() {
             },
             NOW,
         )
-        .unwrap()
-        .log();
+        .unwrap();
     assert!(service.class_revision() > rev);
     assert_eq!(
         service.class(ticket.attribution(), NOW),

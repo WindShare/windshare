@@ -1,255 +1,110 @@
-//! One local debit per account and UTC day. Dispatch identifies which debits
-//! a receipt can settle, without changing the scheduling estimate.
+//! Lightweight per-account local priority balance estimate. Tracks only the
+//! latest authority balance and unreflected local spend, self-healing when the
+//! outbox drains and a fresh authority snapshot arrives.
 use super::{PrioritySpan, SchedulingDecision};
 use crate::node::access::SchedulingPolicy;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 use windshare_relay_access::{
     AccountId, Issuer,
     entitlement::{Allowance, DAY_SECONDS},
-    usage::{DAY_MILLIS, DayIntervalMs, MAX_RECORD_INTERVALS, MILLIS_PER_SECOND, UsageRecord},
+    usage::{DAY_MILLIS, DayIntervalMs, MILLIS_PER_SECOND},
 };
-
-#[path = "service_coverage.rs"]
-mod service_coverage;
-use service_coverage::Coverage;
 
 type AccountDay = (AccountId, u64);
 
-// Entitlements report a balance, not the peer's intervals. Treat a decrease
-// as possible overlap only for service already elapsed when we observed it.
-// Separate cutoffs prevent a later refresh from extending an older decrease.
-struct BalanceDrop {
-    before_ms: u32,
-    unmatched_ms: u64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AuthorityBaseline {
+    pub version: u64,
+    pub remaining_ms: u64,
 }
 
-#[derive(Default)]
-struct PendingOverlap(VecDeque<BalanceDrop>);
-
-impl PendingOverlap {
-    fn observe(&mut self, utc: Duration, unmatched_ms: u64) {
-        if unmatched_ms == 0 && self.0.is_empty() {
-            return;
+impl AuthorityBaseline {
+    pub(super) const fn from_seconds(version: u64, remaining_seconds: u64) -> Self {
+        Self {
+            version,
+            remaining_ms: remaining_seconds.saturating_mul(MILLIS_PER_SECOND),
         }
-        let before_ms = u32::try_from(utc.as_millis() % u128::from(DAY_MILLIS))
-            .expect("UTC millisecond within day");
-        // A clock rollback cannot carry an old cutoff into new service.
-        while self.0.back().is_some_and(|drop| drop.before_ms > before_ms) {
-            self.0.pop_back();
-        }
-        if unmatched_ms == 0 || before_ms == 0 {
-            return;
-        }
-        if let Some(last) = self.0.back_mut()
-            && last.before_ms == before_ms
-        {
-            last.unmatched_ms += unmatched_ms;
-            return;
-        }
-        // Bound speculative history like the local coverage index. Losing an
-        // old estimate cannot discard usage or extend a discount into the future.
-        if self.0.len() == MAX_RECORD_INTERVALS {
-            self.0.pop_front();
-        }
-        self.0.push_back(BalanceDrop {
-            before_ms,
-            unmatched_ms,
-        });
-    }
-
-    fn consume(&mut self, DayIntervalMs(start, end): DayIntervalMs) -> u64 {
-        let mut cursor = start;
-        while let Some(drop) = self.0.front_mut() {
-            let eligible = end.min(drop.before_ms).saturating_sub(cursor);
-            let matched = u64::from(eligible).min(drop.unmatched_ms);
-            cursor += u32::try_from(matched).expect("bounded by service interval");
-            drop.unmatched_ms -= matched;
-            if drop.unmatched_ms == 0 || end >= drop.before_ms {
-                self.0.pop_front();
-            }
-            if cursor == end {
-                break;
-            }
-        }
-        u64::from(cursor - start)
     }
 }
 
 #[derive(Default)]
 struct Estimate {
-    version: u64,
-    authority_ms: u64,
-    unsettled_ms: u64,
-    reserved_ms: u64,
-    coverage: Coverage,
-    pending_overlap: PendingOverlap,
+    baseline: Option<AuthorityBaseline>,
+    // Highest UTC millisecond debited today; clips backward wall-clock overlap
+    // without maintaining a full local interval index.
+    last_end_ms: u32,
+    // Already-checkpointed spend waiting for authority delivery and refresh.
+    in_flight_epoch: u64,
+    in_flight_ms: u64,
+    // Spend accrued in the active checkpoint epoch (not yet flushed).
+    current_epoch: u64,
+    current_ms: u64,
 }
 
 impl Estimate {
-    fn refresh(&mut self, version: u64, remaining_seconds: u64, utc: Duration) {
-        let remaining_ms = remaining_seconds.saturating_mul(MILLIS_PER_SECOND);
-        let decrease_ms = self.authority_ms.saturating_sub(remaining_ms);
-        // The existing reservation has first claim, including a batch whose
-        // receipt arrived with this balance. Only the excess can cover late turns.
-        let matched_ms = decrease_ms.min(self.reserved_ms);
-        self.pending_overlap.observe(utc, decrease_ms - matched_ms);
-        self.reserved_ms = (self.reserved_ms - matched_ms).min(self.unsettled_ms);
-        self.authority_ms = remaining_ms;
-        self.version = version;
+    const fn roll_current(&mut self, ledger_epoch: u64) {
+        if self.current_ms != 0 && self.current_epoch < ledger_epoch {
+            self.in_flight_ms = self.in_flight_ms.saturating_add(self.current_ms);
+            self.in_flight_epoch = self.current_epoch;
+            self.current_ms = 0;
+        }
+    }
+
+    const fn unreflected_ms(&self) -> u64 {
+        self.in_flight_ms.saturating_add(self.current_ms)
     }
 
     const fn exhausted(&self) -> bool {
-        self.reserved_ms >= self.authority_ms
-    }
-
-    fn debit(&mut self, interval: DayIntervalMs, mut publish: impl FnMut(DayIntervalMs)) {
-        // Only newly published gaps can consume overlap. The authority still
-        // needs their full duration for interval union and receipt matching.
-        let mut matched_ms = 0;
-        let duration_ms = self.coverage.record(interval, |gap| {
-            matched_ms += self.pending_overlap.consume(gap);
-            publish(gap);
-        });
-        self.unsettled_ms += duration_ms;
-        self.reserved_ms += duration_ms - matched_ms;
-    }
-
-    const fn settle(&mut self, duration_ms: u64) {
-        // Retire the exact batch now, but clamp the reservation only alongside
-        // the next balance. Subtracting both a receipt and its balance drop
-        // would spend the same credit twice and forgive service earned in flight.
-        self.unsettled_ms -= duration_ms;
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Dispatch {
-    slot: i64,
-    seq: u64,
-    durations_ms: BTreeMap<AccountDay, u64>,
-}
-
-impl Dispatch {
-    pub(super) fn from_records(slot: i64, seq: u64, records: &[UsageRecord]) -> Self {
-        let mut batch = Self {
-            slot,
-            seq,
-            ..Self::default()
-        };
-        // Split records belong to the same durable slot. Sum their canonical
-        // spans before taking the lock shared with frame scheduling.
-        for record in records.iter().filter(|r| !r.priority_intervals.is_empty()) {
-            *batch
-                .durations_ms
-                .entry((record.account, record.day))
-                .or_default() += record
-                .priority_intervals
-                .iter()
-                .map(|interval| interval.duration_ms())
-                .sum::<u64>();
-        }
-        batch
-    }
-}
-
-pub(super) struct Mismatch {
-    key: AccountDay,
-    unsettled_ms: u64,
-    submitted_ms: u64,
-}
-
-// These snapshots outlive the scheduling lock. The next report may already
-// own a different dispatch by the time a subscriber formats the event.
-pub(super) enum ReportEffect {
-    Unchanged,
-    Dispatched {
-        slot: i64,
-        seq: u64,
-        mismatches: Vec<Mismatch>,
-    },
-    Covered {
-        slot: i64,
-        seq: u64,
-        accounts: Vec<AccountDay>,
-    },
-    Reconciled {
-        slot: i64,
-        seq: u64,
-        accounts: usize,
-    },
-}
-
-impl ReportEffect {
-    pub(super) fn log(self, issuer: Issuer) {
-        match self {
-            Self::Unchanged => {}
-            Self::Dispatched {
-                slot,
-                seq,
-                mismatches,
-            } => {
-                for Mismatch {
-                    key: (account, day),
-                    unsettled_ms,
-                    submitted_ms,
-                } in mismatches
-                {
-                    tracing::warn!(
-                        event = "priority_reservation_mismatch",
-                        ?issuer,
-                        ?account,
-                        day,
-                        slot,
-                        seq,
-                        unsettled_ms,
-                        submitted_ms,
-                    );
-                }
-            }
-            Self::Covered {
-                slot,
-                seq,
-                accounts,
-            } => {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    for (account, day) in accounts {
-                        tracing::debug!(
-                            event = "priority_reservation_covered",
-                            ?issuer,
-                            ?account,
-                            day,
-                            seq,
-                            slot,
-                        );
-                    }
-                }
-            }
-            Self::Reconciled {
-                slot,
-                seq,
-                accounts,
-            } => tracing::debug!(
-                event = "governor_priority_reconciled",
-                ?issuer,
-                slot,
-                seq,
-                accounts,
-            ),
+        match self.baseline {
+            Some(baseline) => self.unreflected_ms() >= baseline.remaining_ms,
+            None => false,
         }
     }
-}
 
-#[derive(Default)]
-pub(super) struct PriorityLedger {
-    issuer: Option<Issuer>,
-    accounts: BTreeMap<AccountDay, Estimate>,
-    changed: bool,
-    day_floor: u64,
-    dispatch: Dispatch,
-    exhausted: Vec<Exhaustion>,
+    fn debit(&mut self, interval: DayIntervalMs, ledger_epoch: u64) {
+        self.roll_current(ledger_epoch);
+        let start = interval.0.max(self.last_end_ms);
+        if interval.1 <= start {
+            return;
+        }
+        self.last_end_ms = interval.1;
+        self.current_epoch = ledger_epoch;
+        self.current_ms = self
+            .current_ms
+            .saturating_add(u64::from(interval.1 - start));
+    }
+
+    fn refresh(
+        &mut self,
+        version: u64,
+        remaining_seconds: u64,
+        ledger_epoch: u64,
+        settled_epoch: u64,
+    ) {
+        self.roll_current(ledger_epoch);
+        let next = AuthorityBaseline::from_seconds(version, remaining_seconds);
+        match self.baseline {
+            None => {
+                self.baseline = Some(next);
+            }
+            Some(previous) if next.version > previous.version => {
+                let decrease_ms = previous.remaining_ms.saturating_sub(next.remaining_ms);
+                // Offset already-checkpointed spend before current-epoch spend so
+                // a settled report cannot forgive service earned after flush.
+                let from_in_flight = decrease_ms.min(self.in_flight_ms);
+                self.in_flight_ms -= from_in_flight;
+                self.current_ms = self.current_ms.saturating_sub(decrease_ms - from_in_flight);
+                self.baseline = Some(next);
+            }
+            Some(_) => {}
+        }
+        // Once all checkpointed batches through `in_flight_epoch` are delivered
+        // (or quarantined) and followed by a fresh authority balance, retire any
+        // residual in-flight drift (limit increases, conflicts, late peer overlaps).
+        if self.in_flight_ms != 0 && self.in_flight_epoch <= settled_epoch {
+            self.in_flight_ms = 0;
+        }
+    }
 }
 
 pub(super) struct Exhaustion {
@@ -259,20 +114,46 @@ pub(super) struct Exhaustion {
     version: u64,
     estimated_at_ms: u64,
     authority_ms: u64,
-    reserved_ms: u64,
-    unsettled_ms: u64,
+    unreflected_ms: u64,
+    in_flight_ms: u64,
 }
 
 impl Exhaustion {
     pub(super) fn log(self) {
         tracing::info!(
             event = "governor_priority_estimate_exhausted",
-            issuer = ?self.issuer, account = ?self.account,
-            day = self.day, version = self.version,
+            issuer = ?self.issuer,
+            account = ?self.account,
+            day = self.day,
+            version = self.version,
             estimated_at_ms = self.estimated_at_ms,
-            authority_ms = self.authority_ms, reserved_ms = self.reserved_ms,
-            unsettled_ms = self.unsettled_ms,
+            authority_ms = self.authority_ms,
+            unreflected_ms = self.unreflected_ms,
+            in_flight_ms = self.in_flight_ms,
         );
+    }
+}
+
+pub(super) struct PriorityLedger {
+    issuer: Option<Issuer>,
+    accounts: BTreeMap<AccountDay, Estimate>,
+    changed: bool,
+    day_floor: u64,
+    // Starts at 1 so `in_flight_epoch <= 0` is never true before any settlement.
+    epoch: u64,
+    exhausted: Vec<Exhaustion>,
+}
+
+impl Default for PriorityLedger {
+    fn default() -> Self {
+        Self {
+            issuer: None,
+            accounts: BTreeMap::new(),
+            changed: false,
+            day_floor: 0,
+            epoch: 1,
+            exhausted: Vec::new(),
+        }
     }
 }
 
@@ -292,6 +173,14 @@ impl PriorityLedger {
         std::mem::take(&mut self.changed)
     }
 
+    /// Marks the boundary between debits already drained to `Collector` and
+    /// debits earned after this checkpoint.
+    pub(super) const fn advance_epoch(&mut self) -> u64 {
+        let checkpointed = self.epoch;
+        self.epoch = self.epoch.saturating_add(1);
+        checkpointed
+    }
+
     pub(super) fn expire(&mut self, now: u64) {
         let day = now / DAY_SECONDS;
         if day > self.day_floor {
@@ -303,6 +192,7 @@ impl PriorityLedger {
     pub(super) fn classify_at(
         &mut self,
         policy: SchedulingPolicy,
+        settled_epoch: u64,
         utc: Duration,
     ) -> SchedulingDecision {
         let (class, allowance) = policy.class(utc.as_secs());
@@ -317,9 +207,14 @@ impl PriorityLedger {
             && self.issuer == Some(issuer)
             && allowance != Allowance::Stale
             && let Some(balance) = snapshot.balance
+            && let Some(estimate) = self.accounts.get_mut(&(account, snapshot.day))
         {
-            let estimate = self.accounts.entry((account, snapshot.day)).or_default();
-            estimate.refresh(snapshot.version, balance.remaining_priority_seconds, utc);
+            estimate.refresh(
+                snapshot.version,
+                balance.remaining_priority_seconds,
+                self.epoch,
+                settled_epoch,
+            );
             if allowance == Allowance::Available && estimate.exhausted() {
                 return SchedulingDecision::LocalPriorityExhausted;
             }
@@ -327,116 +222,65 @@ impl PriorityLedger {
         SchedulingDecision::Authority(allowance)
     }
 
-    pub(super) fn debit(&mut self, span: PrioritySpan, output: &mut Vec<PrioritySpan>) {
+    pub(super) fn debit(
+        &mut self,
+        span: PrioritySpan,
+        output: &mut Vec<PrioritySpan>,
+        mut seed: impl FnMut(Issuer, AccountId, u64, u64) -> Option<AuthorityBaseline>,
+    ) {
         let account = span.account;
         for (day, interval) in span.intervals() {
             let offset = day * DAY_MILLIS;
-            let mut publish = |range: DayIntervalMs| {
-                PrioritySpan {
-                    account,
-                    start_ms: offset + u64::from(range.0),
-                    end_ms: offset + u64::from(range.1),
-                }
-                .append(output);
-            };
+            PrioritySpan {
+                account,
+                start_ms: offset + u64::from(interval.0),
+                end_ms: offset + u64::from(interval.1),
+            }
+            .append(output);
             if day < self.day_floor {
-                publish(interval);
                 continue;
             }
+            let Some(issuer) = self.issuer else {
+                continue;
+            };
             let key = (account, day);
-            let estimate = self.accounts.entry(key).or_default();
+            let mut needs_seed_refresh = false;
+            let estimate = self.accounts.entry(key).or_insert_with(|| {
+                let at_sec = day
+                    .saturating_mul(DAY_SECONDS)
+                    .saturating_add(u64::from(interval.1) / MILLIS_PER_SECOND);
+                let baseline = seed(issuer, account, day, at_sec);
+                needs_seed_refresh = baseline.is_none();
+                Estimate {
+                    baseline,
+                    ..Estimate::default()
+                }
+            });
+            if needs_seed_refresh {
+                self.changed = true;
+            }
             let was_exhausted = estimate.exhausted();
-            estimate.debit(interval, publish);
+            estimate.debit(interval, self.epoch);
             if !was_exhausted && estimate.exhausted() {
                 self.changed = true;
+                let baseline = estimate.baseline.expect("exhausted requires baseline");
                 self.exhausted.push(Exhaustion {
-                    issuer: self.issuer.expect("bound issuer"),
+                    issuer,
                     account,
                     day,
-                    version: estimate.version,
+                    version: baseline.version,
                     estimated_at_ms: offset + u64::from(interval.1),
-                    authority_ms: estimate.authority_ms,
-                    reserved_ms: estimate.reserved_ms,
-                    unsettled_ms: estimate.unsettled_ms,
+                    authority_ms: baseline.remaining_ms,
+                    unreflected_ms: estimate.unreflected_ms(),
+                    in_flight_ms: estimate.in_flight_ms,
                 });
             }
         }
     }
 
-    pub(super) fn dispatch(&mut self, issuer: Issuer, mut batch: Dispatch) -> ReportEffect {
-        if self.issuer != Some(issuer) || batch.slot <= self.dispatch.slot {
-            return ReportEffect::Unchanged;
-        }
-        let mut mismatches = Vec::new();
-        batch.durations_ms.retain(|key, submitted_ms| {
-            let Some(estimate) = self.accounts.get(key) else {
-                return false;
-            };
-            if *submitted_ms > estimate.unsettled_ms {
-                mismatches.push(Mismatch {
-                    key: *key,
-                    unsettled_ms: estimate.unsettled_ms,
-                    submitted_ms: *submitted_ms,
-                });
-                return false;
-            }
-            true
-        });
-        self.dispatch = batch;
-        ReportEffect::Dispatched {
-            slot: self.dispatch.slot,
-            seq: self.dispatch.seq,
-            mismatches,
-        }
-    }
-
-    pub(super) fn observe_status(
-        &mut self,
-        issuer: Issuer,
-        seq: u64,
-        mut balances: Vec<AccountDay>,
-    ) -> ReportEffect {
-        if self.issuer != Some(issuer) || seq < self.dispatch.seq {
-            return ReportEffect::Unchanged;
-        }
-        // A covering cursor retires the reservation, but the durable row
-        // still retries for its receipt. Reuse the input for the covered keys.
-        balances.retain(|key| {
-            if let Some(duration_ms) = self.dispatch.durations_ms.remove(key)
-                && let Some(estimate) = self.accounts.get_mut(key)
-            {
-                estimate.settle(duration_ms);
-                self.changed = true;
-                return true;
-            }
-            false
-        });
-        ReportEffect::Covered {
-            slot: self.dispatch.slot,
-            seq,
-            accounts: balances,
-        }
-    }
-
-    pub(super) fn finish(&mut self, issuer: Issuer, slot: i64) -> ReportEffect {
-        if self.issuer != Some(issuer)
-            || slot != self.dispatch.slot
-            || self.dispatch.durations_ms.is_empty()
-        {
-            return ReportEffect::Unchanged;
-        }
-        self.changed = true;
-        let accounts = self.dispatch.durations_ms.len();
-        for (key, duration_ms) in std::mem::take(&mut self.dispatch.durations_ms) {
-            if let Some(estimate) = self.accounts.get_mut(&key) {
-                estimate.settle(duration_ms);
-            }
-        }
-        ReportEffect::Reconciled {
-            slot,
-            seq: self.dispatch.seq,
-            accounts,
-        }
+    #[cfg(test)]
+    pub(super) fn tracked_accounts(&self) -> usize {
+        self.accounts.len()
     }
 }
 

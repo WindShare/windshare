@@ -97,6 +97,52 @@ async fn a_peer_balance_before_dispatch_preserves_later_debits() {
     fixture.assert_last_millisecond();
 }
 
+#[tokio::test]
+async fn conflict_quarantine_and_limit_increase_self_heal_local_estimate() {
+    let (fixture, _share) = Settlement::with_share().await;
+    // Spend the full 90s locally so the account drops to Standard.
+    fixture.spend_ms(0..LIMIT_MS);
+    assert_eq!(fixture.class(), Class::Standard);
+    fixture
+        .reporter
+        .flush(FlushMode::Due, fixture.now, crate::node::now)
+        .await
+        .unwrap();
+
+    // Simulate a sequence conflict that quarantines the batch (authority never charges it).
+    fixture.authority.lock().unwrap().acknowledged_seq = 1;
+    fixture.authority.lock().unwrap().last_digest = Some([99; 32]);
+    assert!(matches!(
+        fixture.reporter.retry().await.unwrap(),
+        outbox::BatchDelivery::QuarantinedConflict { has_more: false }
+    ));
+    // Once Status confirms the fresh authority balance after the outbox drains,
+    // the quarantined in-flight estimate self-heals instead of trapping the account.
+    fixture.reporter.refresh().await.unwrap();
+    assert_eq!(fixture.class(), Class::Priority);
+
+    // Spend 50s again, flush, and simulate an admin limit boost keeping remaining == 90s.
+    fixture.spend_ms(LIMIT_MS..LIMIT_MS + FIRST_MS);
+    fixture
+        .reporter
+        .flush(FlushMode::Due, fixture.now, crate::node::now)
+        .await
+        .unwrap();
+    // Earn 10s after flush; settling epoch2 must clear the 50s in-flight drift
+    // while keeping the newly earned 10s reserved.
+    fixture.spend_ms(LIMIT_MS + FIRST_MS..LIMIT_MS + FIRST_MS + 10_000);
+    assert!(matches!(
+        fixture.reporter.retry().await.unwrap(),
+        outbox::BatchDelivery::Acknowledged { has_more: false }
+    ));
+    fixture.reporter.refresh().await.unwrap();
+    assert_eq!(fixture.class(), Class::Priority);
+    fixture.spend_ms(LIMIT_MS + FIRST_MS + 10_000..LIMIT_MS + FIRST_MS + LIMIT_MS - 1);
+    assert_eq!(fixture.class(), Class::Priority);
+    fixture.spend_ms(LIMIT_MS + FIRST_MS + LIMIT_MS - 1..LIMIT_MS + FIRST_MS + LIMIT_MS);
+    assert_eq!(fixture.class(), Class::Standard);
+}
+
 struct Settlement {
     reporter: Reporter,
     authority: Arc<Mutex<FakeAuthority>>,
