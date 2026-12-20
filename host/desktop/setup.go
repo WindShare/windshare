@@ -389,6 +389,15 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 }
 
 func setupFailure(err error) *Failure {
+	if errors.Is(err, relaysetup.ErrRevocationPending) {
+		// Keep pending revocation as the primary error code so every consumer sees
+		// that local pairing is gone while preserving any network/proxy cause separately.
+		result := failure("setup_revocation_pending", err)
+		if problem := relaysetup.ConnectionProblemOf(err); problem != "" {
+			result.ConnectionProblem = string(problem)
+		}
+		return result
+	}
 	if setupErr, ok := errors.AsType[*relaysetup.SetupError](err); ok && setupErr.Recovery.Action == relaysetup.RecoveryReplace && errors.Is(err, relaysetup.ErrPendingSetup) {
 		return &Failure{Code: "setup_replace", Message: "This relay has an unfinished pairing. Clear the key to resume it, or switch to this key."}
 	}
@@ -412,10 +421,9 @@ func setupFailure(err error) *Failure {
 		return failure("setup_proxy_source", err)
 	}
 	if problem := relaysetup.ConnectionProblemOf(err); problem != "" {
-		return failure("setup_"+string(problem), err)
-	}
-	if errors.Is(err, relaysetup.ErrRevocationPending) {
-		return failure("setup_revocation_pending", err)
+		result := failure("setup_"+string(problem), err)
+		result.ConnectionProblem = string(problem)
+		return result
 	}
 	return failure("setup_failed", err)
 }
@@ -532,6 +540,10 @@ func (a *Application) finishSetupStop(receipt relaysetup.PairingReceipt, reason 
 		return
 	case err == nil:
 		a.setup.State = "cancelled"
+	case errors.Is(err, relaysetup.ErrRevocationPending):
+		a.setup.State = "failed"
+		a.setup.Recovery = relaysetup.RecoveryRevoke
+		a.setup.Error = setupFailure(err)
 	case errors.Is(err, relaysetup.ErrSetupSuperseded):
 		a.setup.State = "failed"
 		a.setup.Recovery = relaysetup.RecoveryBlocked
@@ -540,10 +552,6 @@ func (a *Application) finishSetupStop(receipt relaysetup.PairingReceipt, reason 
 		// Retrying cleanup cannot restore missing authority. Keep other relays usable.
 		a.setup.State = "failed"
 		a.setup.Recovery = relaysetup.RecoveryRestart
-		a.setup.Error = setupFailure(err)
-	case errors.Is(err, relaysetup.ErrRevocationPending):
-		a.setup.State = "failed"
-		a.setup.Recovery = relaysetup.RecoveryRevoke
 		a.setup.Error = setupFailure(err)
 	default:
 		a.setup.State = "cancel_failed"

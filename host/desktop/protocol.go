@@ -269,6 +269,7 @@ type Failure struct {
 	Code               string                     `json:"code"`
 	Message            string                     `json:"message"`
 	EngineCode         string                     `json:"engine_code,omitempty"`
+	ConnectionProblem  string                     `json:"connection_problem,omitempty"`
 	DestinationBinding string                     `json:"destination_binding,omitempty"`
 	RetryAfterMs       int64                      `json:"retry_after_ms,omitempty"`
 	SourcePath         string                     `json:"source_path,omitempty"`

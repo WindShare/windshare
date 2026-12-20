@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -394,5 +395,32 @@ func TestSetupFailureMapsInvalidProxySource(t *testing.T) {
 	got := setupFailure(relaysetup.ErrInvalidProxySource)
 	if got == nil || got.Code != "setup_proxy_source" {
 		t.Fatalf("setupFailure(ErrInvalidProxySource) = %+v, want setup_proxy_source", got)
+	}
+}
+
+func TestSetupFailurePreservesRevocationPendingOverSuperseded(t *testing.T) {
+	wrapped := fmt.Errorf("%w: %w", relaysetup.ErrRevocationPending, relaysetup.ErrSetupSuperseded)
+	got := setupFailure(wrapped)
+	if got == nil || got.Code != "setup_revocation_pending" || got.ConnectionProblem != "" {
+		t.Fatalf("setupFailure(revocation+superseded) = %+v, want setup_revocation_pending without connection problem", got)
+	}
+	if superseded := setupFailure(relaysetup.ErrSetupSuperseded); superseded == nil || superseded.Code != "setup_superseded" {
+		t.Fatalf("setupFailure(superseded) = %+v, want setup_superseded", superseded)
+	}
+}
+
+func TestFinishSetupStopPrioritizesRevocationPendingOverSuperseded(t *testing.T) {
+	a, _, _ := fixture(t)
+	a.deps.stopSetup = func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
+		return fmt.Errorf("%w: %w", relaysetup.ErrRevocationPending, relaysetup.ErrSetupSuperseded)
+	}
+	a.mu.Lock()
+	a.setup = SetupView{ID: "setup:1", State: "cancelling", RelayURL: "https://relay.example"}
+	a.mu.Unlock()
+	a.finishSetupStop(relaysetup.PairingReceipt{OperationID: "op-1"}, relaysetup.AbandonPairing)
+	view := a.snapshot().Setup
+	if view.State != "failed" || view.Recovery != relaysetup.RecoveryRevoke ||
+		view.Error == nil || view.Error.Code != "setup_revocation_pending" {
+		t.Fatalf("unexpected setup view after wrapped revocation failure: %+v", view)
 	}
 }

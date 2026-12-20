@@ -94,6 +94,7 @@ fn fault_paused_transfer_needs_attention_while_user_pause_does_not() {
             code: "receive_failed".into(),
             message: "receive fault: output/output-pause/no-space".into(),
             engine_code: Some("output_no_space".into()),
+            connection_problem: None,
             destination_binding: None,
             retry_after_ms: None,
             source_path: None,

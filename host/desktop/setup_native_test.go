@@ -373,8 +373,9 @@ func TestProxyFailureDuringCancellationRetainsRevocationAndReason(t *testing.T) 
 	}
 	app.work.Wait()
 	view := app.snapshot().Setup
-	if view.Recovery != relaysetup.RecoveryRevoke || view.SuggestAccessKey || view.Error == nil || view.Error.Code != "setup_proxy_auth" {
-		t.Fatal("expected proxy diagnosis without a key alternative during revocation", view)
+	if view.Recovery != relaysetup.RecoveryRevoke || view.SuggestAccessKey || view.Error == nil ||
+		view.Error.Code != "setup_revocation_pending" || view.Error.ConnectionProblem != "proxy_auth" {
+		t.Fatal("expected pending revocation with proxy diagnosis and no key alternative", view)
 	}
 	setup := newTestNativeSetup(t, store)
 	if err := setup.stop(t.Context(), paused.receipt, relaysetup.AbandonPairing); !errors.Is(err, relaysetup.ErrRevocationPending) || cancellations.Load() != 1 {

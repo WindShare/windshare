@@ -861,3 +861,42 @@ fn community_notice_state_surfaces_initial_latch_and_tracks_dismissal() {
     assert!(state.observe(2));
     assert!(state.visible());
 }
+
+#[test]
+fn settings_inline_feedback_preserves_revocation_pending_over_connection_problem() {
+    for (problem, expected_zh) in [
+        (
+            windshare_host::SetupConnectionProblem::Timeout,
+            "已在本机取消配对，远端凭据仍待撤销。",
+        ),
+        (
+            windshare_host::SetupConnectionProblem::ProxyAuth,
+            "已在本机取消配对，远端凭据仍待撤销。请检查代理认证方式和账号密码。",
+        ),
+    ] {
+        let mut error = Failure::new(
+            Failure::CODE_SETUP_REVOCATION_PENDING,
+            "setup cancelled locally, credential revocation still pending: dial failed",
+        );
+        error.connection_problem = Some(problem);
+        let model = Model {
+            setup: Setup::Failed {
+                context: global_context("setup:1"),
+                recovery: Some(SetupRecovery::Revoke),
+                suggest_access_key: false,
+                error,
+            },
+            ..Model::default()
+        };
+        let settings = NetworkSettingsState {
+            inline_request_id: Some("setup:1".into()),
+            ..NetworkSettingsState::default()
+        };
+        let Some(Err(feedback_error)) = settings.inline_feedback(&model) else {
+            panic!("expected inline failure feedback for {problem:?}");
+        };
+        let message = crate::localization::Language::SimplifiedChinese
+            .setup_failure_message(&model.setup, &feedback_error);
+        assert_eq!(message, expected_zh, "problem={problem:?}");
+    }
+}

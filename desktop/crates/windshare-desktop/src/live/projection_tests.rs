@@ -26,6 +26,7 @@ fn failed_anonymous_operation() -> Operation {
                     code: "startup_failed".into(),
                     message: "anonymous disallowed".into(),
                     engine_code: Some("relay_anonymous_disallowed".into()),
+                    connection_problem: None,
                     destination_binding: None,
                     retry_after_ms: None,
                     source_path: None,

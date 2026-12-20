@@ -57,14 +57,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
         Setup::Failed { error, .. } | Setup::CancelFailed { error, .. } => {
             panel = panel.child(
                 theme
-                    .label(
-                        if setup.can_retry_revocation() {
-                            locale.revocation_pending_message(error)
-                        } else {
-                            locale.setup_failure_message(setup, error)
-                        },
-                        15.,
-                    )
+                    .label(locale.setup_failure_message(setup, error), 15.)
                     .text_color(Tone::Rose.text(theme)),
             );
         }

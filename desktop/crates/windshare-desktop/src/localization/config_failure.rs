@@ -2,8 +2,12 @@ use super::{Language, formatting::sanitize_display_text};
 use std::fmt::Write as _;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure, Setup,
+    Failure, Setup, SetupConnectionProblem, SetupRecovery,
 };
+
+#[cfg(test)]
+#[path = "config_failure_tests.rs"]
+mod tests;
 
 const CONFIG_FILE_ENV: &str = "WINDSHARE_CONFIG_FILE";
 const DEFAULT_MAX_CONFIG_KIB: &str = "64";
@@ -11,29 +15,55 @@ const MAX_PORT: u16 = 65535;
 
 impl Language {
     fn proxy_guidance(self, failure: &Failure) -> Option<&'static str> {
-        let guidance = match (self, failure.code.as_str()) {
-            (Self::English, "setup_proxy_auth") => "Check your proxy credentials.",
-            (Self::English, "setup_proxy_config") => "Check the proxy protocol, address and port.",
-            (Self::English, "setup_proxy") => "Check your network and proxy settings.",
-            (Self::SimplifiedChinese, "setup_proxy_auth") => "请检查代理认证方式和账号密码。",
-            (Self::SimplifiedChinese, "setup_proxy_config") => "请检查代理协议、地址和端口。",
-            (Self::SimplifiedChinese, "setup_proxy") => "请检查网络和代理设置。",
+        let problem = failure.connection_problem.or(match failure.code.as_str() {
+            "setup_proxy_auth" => Some(SetupConnectionProblem::ProxyAuth),
+            "setup_proxy_config" => Some(SetupConnectionProblem::ProxyConfig),
+            "setup_proxy" => Some(SetupConnectionProblem::Proxy),
+            _ => None,
+        })?;
+        let guidance = match (self, problem) {
+            (Self::English, SetupConnectionProblem::ProxyAuth) => "Check your proxy credentials.",
+            (Self::English, SetupConnectionProblem::ProxyConfig) => {
+                "Check the proxy protocol, address and port."
+            }
+            (Self::English, SetupConnectionProblem::Proxy) => {
+                "Check your network and proxy settings."
+            }
+            (Self::SimplifiedChinese, SetupConnectionProblem::ProxyAuth) => {
+                "请检查代理认证方式和账号密码。"
+            }
+            (Self::SimplifiedChinese, SetupConnectionProblem::ProxyConfig) => {
+                "请检查代理协议、地址和端口。"
+            }
+            (Self::SimplifiedChinese, SetupConnectionProblem::Proxy) => "请检查网络和代理设置。",
             _ => return None,
         };
         Some(guidance)
     }
 
-    pub fn revocation_pending_message(self, failure: &Failure) -> String {
+    fn revocation_pending_message(self, failure: &Failure) -> String {
         let pending = self.text(super::Text::RevocationPending);
-        self.proxy_guidance(failure).map_or_else(
-            || pending.to_owned(),
-            |guidance| format!("{pending} {guidance}"),
-        )
+        let Some(guidance) = self.proxy_guidance(failure) else {
+            return pending.to_owned();
+        };
+        match self {
+            Self::English => format!("{pending} {guidance}"),
+            Self::SimplifiedChinese => format!("{pending}{guidance}"),
+        }
     }
 
     pub fn setup_failure_message(self, setup: &Setup, failure: &Failure) -> String {
-        let mut message = self.failure_message(failure);
         // A rejected command can leave the previous setup in the host snapshot.
+        if let Setup::Failed {
+            recovery: Some(SetupRecovery::Revoke),
+            error,
+            ..
+        } = setup
+            && error == failure
+        {
+            return self.revocation_pending_message(failure);
+        }
+        let mut message = self.failure_message(failure);
         if let Setup::Failed {
             suggest_access_key: true,
             error,
@@ -60,6 +90,9 @@ impl Language {
         }
         if failure.code == "setup_damaged_record" {
             return self.text(super::Text::DamagedPairingRecord).into();
+        }
+        if failure.code == Failure::CODE_SETUP_REVOCATION_PENDING {
+            return self.revocation_pending_message(failure);
         }
         if let Some(guidance) = self.proxy_guidance(failure) {
             return match self {
