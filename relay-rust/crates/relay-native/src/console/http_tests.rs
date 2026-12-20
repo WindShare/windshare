@@ -1,13 +1,16 @@
 use super::*;
 use crate::{
     config::HTTP_REQUEST_TIMEOUT,
-    console::tests::open,
+    console::{
+        limits::PasswordLane,
+        tests::{LOCAL_SOURCE, open},
+    },
     node::{Identity, Runtime, access::Policy},
 };
 use futures_util::FutureExt;
 
 #[tokio::test]
-async fn dropped_request_leaves_only_password_operations_serialized_until_worker_exits() {
+async fn dropped_request_leaves_non_password_routes_unblocked_and_releases_permits() {
     let dir = tempfile::tempdir().unwrap();
     let identity = Identity::generate().unwrap();
     let console = open(
@@ -21,27 +24,22 @@ async fn dropped_request_leaves_only_password_operations_serialized_until_worker
             Route::new(Method::POST, path.parse().unwrap()),
             json!({}),
             String::new(),
+            LOCAL_SOURCE.clone(),
             &node,
         )
     };
 
-    // Hold the first database access so the blocking worker cannot finish
+    // Hold the database lock so the blocking prepare worker cannot finish
     // before we drop its HTTP future, regardless of thread scheduling.
     {
         let _db = console.lock_db().unwrap();
         assert!(post("/api/login?from=test").now_or_never().is_none());
-        assert!(console.0.password_gate.try_acquire().is_none());
     }
-    let _permit = tokio::time::timeout(
-        HTTP_REQUEST_TIMEOUT,
-        console.0.password_gate.acquire_for_test(),
-    )
-    .await
-    .unwrap();
     let session = console.run(
         Route::new(Method::GET, "/api/session".parse().unwrap()),
         json!({}),
         String::new(),
+        LOCAL_SOURCE.clone(),
         &node,
     );
     let reply = tokio::time::timeout(HTTP_REQUEST_TIMEOUT, session)
@@ -49,10 +47,25 @@ async fn dropped_request_leaves_only_password_operations_serialized_until_worker
         .unwrap()
         .unwrap();
     assert_eq!(reply.body["error"], "uninitialized");
+    // The dropped login worker holds its pre-admitted public permit until it wakes
+    // from `lock_db()` and observes cancellation; wait briefly for that release.
+    let deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
+    while console
+        .0
+        .password_budget
+        .available_permits(PasswordLane::Public)
+        != (2, 6)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for dropped login worker to release public permit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
-async fn queued_password_request_cancels_without_spawning_worker_when_dropped() {
+async fn queued_password_request_cancels_without_spawning_compute_worker_when_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let identity = Identity::generate().unwrap();
     let console = open(
@@ -67,31 +80,83 @@ async fn queued_password_request_cancels_without_spawning_worker_when_dropped() 
         .unwrap();
     let node = Runtime::default();
 
-    let permit = console.0.password_gate.acquire_for_test().await;
-    let queued = console.run(
+    // Hold both public compute permits so the next admitted login queues asynchronously.
+    let slot1 = console
+        .0
+        .password_budget
+        .try_admit(PasswordLane::Public, "login")
+        .unwrap()
+        .acquire()
+        .await;
+    let slot2 = console
+        .0
+        .password_budget
+        .try_admit(PasswordLane::Public, "login")
+        .unwrap()
+        .acquire()
+        .await;
+
+    let mut queued = Box::pin(console.run(
         Route::new(Method::POST, "/api/login".parse().unwrap()),
         json!({"password": "wrong"}),
         String::new(),
+        LOCAL_SOURCE.clone(),
         &node,
+    ));
+    // Wait until begin_password commits its admission and parks on the compute semaphore.
+    let deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
+    loop {
+        let admitted = console
+            .0
+            .password_budget
+            .available_permits(PasswordLane::Public)
+            .1
+            == 3
+            && console
+                .lock_db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM console_attempts", [], |row| {
+                    row.get::<_, u32>(0)
+                })
+                .unwrap()
+                == 2;
+        if admitted {
+            // Advance queued past spawn_blocking completion into `admitted.acquire().await`.
+            tokio::select! {
+                _ = &mut queued => panic!("queued login must wait while both public compute slots are busy"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for login admission"
+        );
+        tokio::select! {
+            _ = &mut queued => panic!("queued login must wait while both public compute slots are busy"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+        }
+    }
+    assert!(queued.as_mut().now_or_never().is_none());
+    drop(queued);
+    // Dropping the parked future releases its in-flight permit immediately without spawning Argon2.
+    assert_eq!(
+        console
+            .0
+            .password_budget
+            .available_permits(PasswordLane::Public),
+        (0, 4)
     );
-    assert!(queued.now_or_never().is_none());
-    drop(permit);
 
-    // If a worker had been spawned, it would have recorded a login attempt.
-    let _settled = tokio::time::timeout(
-        HTTP_REQUEST_TIMEOUT,
-        console.0.password_gate.acquire_for_test(),
-    )
-    .await
-    .unwrap();
-    let attempts: u32 = console
-        .lock_db()
-        .unwrap()
-        .query_row("SELECT count(*) FROM console_attempts", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(attempts, 0);
+    drop(slot1);
+    drop(slot2);
+    assert_eq!(
+        console
+            .0
+            .password_budget
+            .available_permits(PasswordLane::Public),
+        (2, 6)
+    );
 }
 
 #[tokio::test]
@@ -115,27 +180,29 @@ async fn abandoned_initialize_request_skips_commit_after_drop() {
             Route::new(Method::POST, "/api/initialize".parse().unwrap()),
             setup,
             String::new(),
+            LOCAL_SOURCE.clone(),
             &node,
         );
         assert!(init.now_or_never().is_none());
-        assert!(console.0.password_gate.try_acquire().is_none());
     }
-    let _settled = tokio::time::timeout(
-        HTTP_REQUEST_TIMEOUT,
-        console.0.password_gate.acquire_for_test(),
-    )
-    .await
-    .unwrap();
     let session = console
         .run(
             Route::new(Method::GET, "/api/session".parse().unwrap()),
             json!({}),
             String::new(),
+            LOCAL_SOURCE.clone(),
             &node,
         )
         .await
         .unwrap();
     assert_eq!(session.body["error"], "uninitialized");
+    assert_eq!(
+        console
+            .0
+            .password_budget
+            .available_permits(PasswordLane::Privileged),
+        (1, 2)
+    );
 }
 
 #[tokio::test]
@@ -160,17 +227,22 @@ async fn abandoned_login_waiting_for_database_does_not_consume_attempt() {
             Route::new(Method::POST, "/api/login".parse().unwrap()),
             json!({"password": "wrong"}),
             String::new(),
+            LOCAL_SOURCE.clone(),
             &node,
         );
         assert!(login.now_or_never().is_none());
-        assert!(console.0.password_gate.try_acquire().is_none());
     }
-    let _settled = tokio::time::timeout(
-        HTTP_REQUEST_TIMEOUT,
-        console.0.password_gate.acquire_for_test(),
-    )
-    .await
-    .unwrap();
+    let session = console
+        .run(
+            Route::new(Method::GET, "/api/session".parse().unwrap()),
+            json!({}),
+            String::new(),
+            LOCAL_SOURCE.clone(),
+            &node,
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.body["error"], "login_required");
     let attempts: u32 = console
         .lock_db()
         .unwrap()

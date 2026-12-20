@@ -2,6 +2,7 @@ use super::{
     AccessObject, COOKIE_NAME, Database, MAX_RECORDS, failure, key, random, reply, reply_error,
     store::CloudflareAccessStore, trace,
 };
+use crate::attempt_limit::{AttemptStore, AttemptWindow, RateLimitOutcome, consume_attempt_limits};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use windshare_relay_access::{
@@ -16,7 +17,6 @@ use windshare_relay_console::{
 };
 use worker::{Request, Response, Result};
 
-const ATTEMPT_WINDOW_MS: u64 = 15 * 60 * 1_000;
 const LOGIN_ATTEMPTS: u32 = 8;
 const GLOBAL_LOGIN_ATTEMPTS: u32 = 100;
 const SOURCE_BUCKET_DOMAIN: &[u8] = b"windshare/relay-cloudflare-source/v1";
@@ -27,10 +27,16 @@ struct Session {
     expires_at: u64,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Attempts {
-    count: u32,
-    expires_at: u64,
+impl AttemptStore for Database {
+    type Error = worker::Error;
+
+    fn get_attempts(&self, key: &str) -> Result<Option<AttemptWindow>> {
+        self.get(key)
+    }
+
+    fn put_attempts(&self, key: &str, window: &AttemptWindow) -> Result<()> {
+        self.put(key, window, Some(window.expires_at))
+    }
 }
 
 impl AccessObject {
@@ -82,29 +88,8 @@ impl AccessObject {
         db: &Database,
         limits: &[(&str, u32)],
         now: u64,
-    ) -> Result<bool> {
-        let mut pending = Vec::with_capacity(limits.len());
-        for &(scope, limit) in limits {
-            let name = format!("attempt:{scope}");
-            let attempts = db
-                .get::<Attempts>(&name)?
-                .filter(|a| a.expires_at > now)
-                .unwrap_or_else(|| Attempts {
-                    count: 0,
-                    expires_at: now.saturating_add(ATTEMPT_WINDOW_MS),
-                });
-            if attempts.count >= limit {
-                return Ok(false);
-            }
-            pending.push((name, attempts));
-        }
-        // Charge every bucket only after all checks pass so a single rate-limited source
-        // cannot drain global capacity and lock out the owner.
-        for (name, mut attempts) in pending {
-            attempts.count += 1;
-            db.put(&name, &attempts, Some(attempts.expires_at))?;
-        }
-        Ok(true)
+    ) -> Result<RateLimitOutcome> {
+        consume_attempt_limits(db, limits, now)
     }
 
     pub(super) fn login(
@@ -119,7 +104,7 @@ impl AccessObject {
         };
         let raw_ip = req.headers().get("CF-Connecting-IP")?;
         let source_scope = self.source_bucket_scope(db, "login", raw_ip.as_deref(), now)?;
-        if !Self::consume_rate_limits(
+        if let RateLimitOutcome::Limited { retry_after_ms } = Self::consume_rate_limits(
             db,
             &[
                 ("login:global", GLOBAL_LOGIN_ATTEMPTS),
@@ -127,10 +112,11 @@ impl AccessObject {
             ],
             now,
         )? {
-            return reply_error(ConsoleError::too_many_requests(
-                "slow_down",
-                ATTEMPT_WINDOW_MS,
-            ));
+            trace(
+                "access_rate_limited",
+                &json!({"operation": "login", "retry_after_ms": retry_after_ms}),
+            );
+            return reply_error(ConsoleError::too_many_requests("slow_down", retry_after_ms));
         }
         let revision = self.password_revision()?;
         let supplied = Digest::of(password.as_bytes());

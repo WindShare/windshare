@@ -1,5 +1,5 @@
 use super::{Console, Reply, Result, database};
-use rusqlite::{Connection, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 use windshare_relay_access::{
     Enrollment, EnrollmentState, Refusal,
@@ -42,7 +42,13 @@ impl Console {
             anyhow::anyhow!("device invitation: {e:?}")
         })?))
     }
-    pub(super) fn approve_account(&self, db: &Connection, body: &Value, now: u64) -> Result<Reply> {
+    pub(super) fn approve_account(
+        &self,
+        tx: &database::Management<'_>,
+        body: &Value,
+    ) -> Result<Reply> {
+        let db = &tx.db;
+        let now = tx.now();
         let denied = || ConsoleError::from_refusal(Refusal::AccessDenied);
         let (_, generation) = self.login_authority(now / 1000).ok_or_else(denied)?;
         let grant = Approval::verify(

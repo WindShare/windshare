@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    console::tests::open,
+    console::tests::{LOCAL_SOURCE, client, open},
     node::{Identity, access::Policy},
 };
 use hyper::{Method, StatusCode};
@@ -9,6 +9,7 @@ use windshare_relay_console::ADMIN_SESSION_LIFETIME_MS;
 
 const START: u64 = 100;
 const INITIAL: &str = "initial-record";
+const MAX_LOGIN_ATTEMPTS: u32 = 12;
 
 fn initialized_console() -> (tempfile::TempDir, Console, String) {
     let dir = tempfile::tempdir().unwrap();
@@ -36,13 +37,16 @@ fn initialized_console() -> (tempfile::TempDir, Console, String) {
 fn pending_change(console: &Console, owner: &str) -> ComputedPassword {
     let body = json!({"current_password": "ignored", "new_password": "replacement-password"});
     let caller = CancellationToken::new();
-    let request = PasswordRequest {
-        action: PasswordAction::Change,
+    let input = PasswordInput {
         body: &body,
         session: owner,
+        source: &LOCAL_SOURCE,
         caller: &caller,
     };
-    let prepared = console.begin_password(&request, || Ok(START)).unwrap();
+    let entry = console.admit_password(PasswordAction::Change).unwrap();
+    let AdmittedPassword { admitted, prepared } =
+        console.begin_password(entry, &input, || Ok(START)).unwrap();
+    drop(admitted);
     let PreparedPassword::Change { stored_hash, .. } = prepared else {
         panic!("missing password snapshot")
     };
@@ -80,7 +84,7 @@ fn management_continues_and_logout_supersedes_a_pending_password_change() {
             &Method::GET,
             "/api/credentials",
             &json!({}),
-            &owner,
+            client(&owner),
             START,
             None,
         )
@@ -91,7 +95,7 @@ fn management_continues_and_logout_supersedes_a_pending_password_change() {
             &Method::POST,
             "/api/logout",
             &json!({}),
-            &owner,
+            client(&owner),
             START,
             None,
         )
@@ -127,16 +131,18 @@ fn stale_password_results_cannot_create_sessions_or_replace_a_newer_record() {
     let change = pending_change(&console, &owner);
     let login_body = json!({"password": "ignored"});
     let caller = CancellationToken::new();
-    let login_request = PasswordRequest {
-        action: PasswordAction::Login,
+    let login_input = PasswordInput {
         body: &login_body,
         session: "",
+        source: &LOCAL_SOURCE,
         caller: &caller,
     };
-    let login = console
-        .begin_password(&login_request, || Ok(START))
+    let entry = console.admit_password(PasswordAction::Login).unwrap();
+    let AdmittedPassword { admitted, prepared } = console
+        .begin_password(entry, &login_input, || Ok(START))
         .unwrap();
-    let PreparedPassword::Login { stored_hash, .. } = login else {
+    drop(admitted);
+    let PreparedPassword::Login { stored_hash, .. } = prepared else {
         panic!("missing password snapshot")
     };
     console
@@ -189,7 +195,7 @@ fn failed_password_checks_consume_independent_attempt_budgets() {
     for path in ["/api/login", "/api/password"] {
         let attempt = || {
             console
-                .dispatch(&Method::POST, path, &body, &owner, START, None)
+                .dispatch(&Method::POST, path, &body, client(&owner), START, None)
                 .unwrap()
         };
         for _ in 0..MAX_LOGIN_ATTEMPTS {
@@ -210,13 +216,17 @@ fn initialize_rejects_invalid_password_before_starting_hashing() {
     );
     let body = json!({"token": identity.initialization_token(), "password": "short"});
     let caller = CancellationToken::new();
-    let request = PasswordRequest {
-        action: PasswordAction::Initialize,
+    let input = PasswordInput {
         body: &body,
         session: "",
+        source: &LOCAL_SOURCE,
         caller: &caller,
     };
-    let result = console.begin_password(&request, || Ok(START));
+    let result = console.begin_password(
+        console.admit_password(PasswordAction::Initialize).unwrap(),
+        &input,
+        || Ok(START),
+    );
     assert_eq!(
         result.err().unwrap().downcast::<ConsoleError>().unwrap(),
         ConsoleError::bad_request("invalid_request")
@@ -231,18 +241,14 @@ fn abandoned_caller_aborts_password_request_without_mutating_state() {
     let caller = CancellationToken::new();
     caller.cancel();
     let body = json!({"current_password": "ignored", "new_password": "replacement-password"});
-    let request = PasswordRequest {
-        action: PasswordAction::Change,
+    let input = PasswordInput {
         body: &body,
         session: &owner,
+        source: &LOCAL_SOURCE,
         caller: &caller,
     };
     let error = console
-        .password_request(
-            &console.0.password_gate.try_acquire().unwrap(),
-            &request,
-            || Ok(START),
-        )
+        .password_request(PasswordAction::Change, &input, || Ok(START))
         .err()
         .expect("abandoned request must fail");
     assert!(
@@ -260,16 +266,16 @@ fn abandoned_caller_during_compute_skips_commit_and_reports_compute_phase() {
     let (_dir, console, owner) = initialized_console();
     let caller = CancellationToken::new();
     let body = json!({"current_password": "ignored", "new_password": "replacement-password"});
-    let request = PasswordRequest {
-        action: PasswordAction::Change,
+    let input = PasswordInput {
         body: &body,
         session: &owner,
+        source: &LOCAL_SOURCE,
         caller: &caller,
     };
     let error = console
         .password_request_with(
-            &console.0.password_gate.try_acquire().unwrap(),
-            &request,
+            PasswordAction::Change,
+            &input,
             || Ok(START),
             |prepared| {
                 let PreparedPassword::Change { stored_hash, .. } = prepared else {

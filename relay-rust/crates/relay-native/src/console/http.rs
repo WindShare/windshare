@@ -1,4 +1,4 @@
-use super::{Console, Reply, Result, Route, now_ms};
+use super::{Client, ClientSource, Console, Reply, Result, Route, now_ms};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -37,15 +37,26 @@ impl Console {
         route: Route,
         body: Value,
         session: String,
+        source: ClientSource,
         node: &crate::node::Runtime,
     ) -> Result<Reply> {
         match route {
-            Route::Password(action) => self.run_password(action, body, session).await,
+            Route::Password(action) => self.run_password(action, body, session, source).await,
             Route::Direct(method, uri) => {
                 let console = self.clone();
                 let node = node.clone();
                 tokio::task::spawn_blocking(move || {
-                    console.direct(&method, &uri, &body, &session, now_ms()?, Some(&node))
+                    console.direct(
+                        &method,
+                        &uri,
+                        &body,
+                        Client {
+                            session: &session,
+                            source: &source,
+                        },
+                        now_ms()?,
+                        Some(&node),
+                    )
                 })
                 .await?
             }
@@ -79,6 +90,7 @@ impl Console {
     pub(crate) async fn handle(
         &self,
         request: Request<Incoming>,
+        source: ClientSource,
         node: &crate::node::Runtime,
     ) -> HttpResponse {
         let (parts, body) = request.into_parts();
@@ -128,7 +140,7 @@ impl Console {
             .unwrap_or("")
             .to_owned();
         let route = Route::new(parts.method, parts.uri);
-        match self.run(route, value, session, node).await {
+        match self.run(route, value, session, source, node).await {
             Ok(reply) => self.render(reply),
             Err(reason) => {
                 tracing::warn!(event = "node_console_failure", %reason);
