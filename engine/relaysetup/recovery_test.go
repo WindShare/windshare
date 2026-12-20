@@ -2,10 +2,16 @@ package relaysetup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/windshare/windshare/engine/relayconfig"
 )
 
 func expiredPending(now time.Time) *PendingSetup {
@@ -90,5 +96,77 @@ func TestCancellationInterruptsAnActiveApprovalAndSerializesStorage(t *testing.T
 	}
 	if !errors.Is(<-result, context.Canceled) || store.saved.onlyPairing() != nil {
 		t.Fatal("approval was not cancelled")
+	}
+}
+
+func TestClaimedInstallationResumesAfterProcessExit(t *testing.T) {
+	const (
+		childConfig       = "WINDSHARE_TEST_INSTALLATION_EXIT_CONFIG"
+		exitDuringInstall = 37
+		childTimeout      = 15 * time.Second
+	)
+	request := Request{URL: "https://relay.example", DeviceName: "Laptop", Operation: AddProfile}
+	issued := credentialResponse{ID: "device", AccessKey: "claimed-key"}
+	if path := os.Getenv(childConfig); path != "" {
+		store := FileStore{Settings: relayconfig.FileStore{Path: path}}
+		network := fakeNetwork(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/.well-known/windshare":
+				return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: request.URL, ConsoleURL: request.URL})
+			case "/api/enrollments":
+				return enrollmentReply(request.URL, time.Now())
+			case "/api/enrollments/claim":
+				return response(http.StatusOK, issued)
+			case "/api/enrollments/installed":
+				// Returning an error would let deferred cleanup change the state a restart sees.
+				os.Exit(exitDuringInstall)
+			}
+			t.Fatal("unexpected request during pairing", r.URL)
+			return nil, nil
+		})
+		_, err := New(Dependencies{Store: store, Network: network}).Run(t.Context(), request, nil)
+		t.Fatal("pairing returned before the simulated crash", err)
+	}
+
+	store := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}}
+	ctx, cancel := context.WithTimeout(t.Context(), childTimeout)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
+	child.Env = append(os.Environ(), childConfig+"="+store.Settings.Path)
+	output, err := child.CombinedOutput()
+	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != exitDuringInstall {
+		t.Fatalf("expected exit during installation, got %v\n%s", err, output)
+	}
+
+	before, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := before.PendingFor(request.URL)
+	if len(before.Profiles) != 0 || pending == nil || pending.credential().ID != issued.ID {
+		t.Fatal("interrupted installation must retain the claimed credential without publishing it")
+	}
+	confirmations := 0
+	network := fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || r.URL.String() != request.URL+"/api/enrollments/installed" {
+			t.Fatal("resume repeated an earlier pairing step", r.Method, r.URL)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body["enrollment_id"] != pending.enrollment().ID || body["claim_secret"] != pending.ClaimSecret {
+			t.Fatal("confirmation did not use the saved enrollment")
+		}
+		confirmations++
+		return response(http.StatusOK, struct{}{})
+	})
+	result, err := New(Dependencies{Store: store, Network: network}).Run(t.Context(), request, nil)
+	if err != nil || confirmations != 1 || result.CredentialID != issued.ID {
+		t.Fatalf("resume: confirmations=%d credential=%q err=%v", confirmations, result.CredentialID, err)
+	}
+	after, err := store.Load()
+	if err != nil || after.PendingFor(request.URL) != nil || len(after.Profiles) != 1 || after.Profiles[0].AccessKey != issued.AccessKey {
+		t.Fatal("resume did not commit the claimed key and retire the pending installation", err)
 	}
 }
