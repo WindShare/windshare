@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -25,9 +27,20 @@ type ssdpReply struct {
 }
 
 type ssdpFixture struct {
+	init     sync.Once
+	closed   chan struct{}
 	deadline time.Time
 	searches []string
 	replies  []ssdpReply
+}
+
+func (s *ssdpFixture) done() chan struct{} {
+	s.init.Do(func() { s.closed = make(chan struct{}) })
+	return s.closed
+}
+func (s *ssdpFixture) Close() error {
+	close(s.done())
+	return nil
 }
 
 func (s *ssdpFixture) SetDeadline(end time.Time) error {
@@ -50,8 +63,12 @@ func (s *ssdpFixture) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
 		reply, s.replies = s.replies[0], s.replies[1:]
 	}
 	if reply.source == "" {
-		time.Sleep(time.Until(s.deadline))
-		return 0, netip.AddrPort{}, context.DeadlineExceeded
+		select {
+		case <-time.After(time.Until(s.deadline)):
+			return 0, netip.AddrPort{}, context.DeadlineExceeded
+		case <-s.done():
+			return 0, netip.AddrPort{}, context.Canceled
+		}
 	}
 	body := "HTTP/1.1 200 OK\r\nLocation: " + reply.location + "\r\n\r\n"
 	return copy(b, body), netip.MustParseAddrPort(reply.source), nil
@@ -80,10 +97,13 @@ func TestSSDPRetransmissionAndLocationTrust(t *testing.T) {
 			{gateway, base + "v1"},
 			{gateway, base + "v2"},
 		}}
+		var mu sync.Mutex
 		var gets, published []string
 		start := time.Now()
 		err := searchSSDP(t.Context(), socket, testUPnPRoute(), func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
 			gets = append(gets, req.URL.Path)
+			mu.Unlock()
 			switch req.URL.Path {
 			case "/broken":
 				return nil, errors.New("missing description")
@@ -96,11 +116,13 @@ func TestSSDPRetransmissionAndLocationTrust(t *testing.T) {
 			for _, service := range services {
 				published = append(published, service.Type)
 			}
-			return slices.Contains(published, WANIPv6Firewall)
+			return len(published) == 3
 		})
 		if err != nil || !slices.Equal(socket.searches, []string{"1", "2", "1", "2"}) || time.Since(start) != ssdpRetryDelay {
 			t.Fatal(err, socket.searches, time.Since(start))
 		}
+		slices.Sort(gets)
+		slices.Sort(published)
 		if !slices.Equal(gets, []string{"/broken", "/v1", "/v2"}) || !slices.Equal(published, []string{WANIPv1, WANIPv2, WANIPv6Firewall}) {
 			t.Fatal(gets, published)
 		}
@@ -147,17 +169,48 @@ func TestSSDPEarlySuccessAndBoundedReplies(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			socket := &ssdpFixture{replies: tc.replies}
-			gets := 0
+			var gets atomic.Int32
 			err := searchSSDP(t.Context(), socket, testUPnPRoute(), func(req *http.Request) (*http.Response, error) {
-				gets++
+				gets.Add(1)
 				if req.URL.Path == "/good" {
 					return ssdpDescription(WANIPv2, WANIPv6Firewall), nil
 				}
 				return ssdpDescription("unsupported"), nil
 			}, func([]Service) bool { return true })
-			if (err == nil) != tc.success || gets != tc.wantGets || !slices.Equal(socket.searches, []string{"1", "2"}) {
-				t.Fatal(err, gets, socket.searches)
+			if (err == nil) != tc.success || int(gets.Load()) != tc.wantGets || !slices.Equal(socket.searches, []string{"1", "2"}) {
+				t.Fatal(err, gets.Load(), socket.searches)
 			}
 		})
 	}
+}
+
+func TestSSDPFastDescriptionCancelsSlowSibling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const source = "192.168.1.1:1900"
+		const base = "http://192.168.1.1/"
+		socket := &ssdpFixture{replies: []ssdpReply{{source, base + "slow-v2"}, {source, base + "v1"}}}
+		slow := make(chan struct{})
+		stopped := make(chan struct{})
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), r.DefaultOperationTimeout)
+		defer cancel()
+		err := searchSSDP(ctx, socket, testUPnPRoute(), func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/slow-v2" {
+				close(slow)
+				<-req.Context().Done()
+				close(stopped)
+				return nil, req.Context().Err()
+			}
+			<-slow
+			return ssdpDescription(WANIPv1), nil
+		}, func(services []Service) bool { return services[0].Type == WANIPv1 })
+		if err != nil || time.Since(start) != 0 {
+			t.Fatal(err, time.Since(start))
+		}
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("description request survived search")
+		}
+	})
 }

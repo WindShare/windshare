@@ -14,6 +14,11 @@ import (
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
+func isSOAPFault(err error, code uint16) bool {
+	fault, ok := errors.AsType[*SOAPFault](err)
+	return ok && fault.Code == code
+}
+
 func soapFailure(code string) *http.Response {
 	response := soapEnvelope("<Fault><detail><UPnPError><errorCode>" + code + "</errorCode></UPnPError></detail></Fault>")
 	response.StatusCode = http.StatusInternalServerError
@@ -37,7 +42,7 @@ func TestUPnPAlternatePortLifecycle(t *testing.T) {
 			req.Endpoint.Local = netip.MustParseAddrPort("192.168.1.2:65535")
 			req.Endpoint.Protocol = r.TCP
 			var adds, verifications, deletes, anys int
-			var assigned string
+			var checked, assigned string
 			client := UPnP{Service: service(kind), HTTP: func(httpReq *http.Request) (*http.Response, error) {
 				action, args := readSOAPRequest(t, httpReq)
 				port := args["NewExternalPort"]
@@ -63,12 +68,16 @@ func TestUPnPAlternatePortLifecycle(t *testing.T) {
 					}
 					if adds == 2 {
 						alt, err := strconv.ParseUint(port, 10, 16)
-						if err != nil || alt < 49152 || alt == 65535 {
+						if err != nil || alt < 49152 || alt == 65535 || port != checked {
 							t.Fatal(port, err)
 						}
 						assigned = port
 					}
 				case "GetSpecificPortMappingEntry":
+					if adds == 1 {
+						checked = port
+						return soapFailure("714"), nil
+					}
 					verifications++
 					if port != assigned {
 						t.Fatal(port, assigned)
@@ -162,6 +171,7 @@ func TestAutoUPnPContinuesOnlyAfterKnownServiceRejection(t *testing.T) {
 		{"GetExternalIPAddress", "606", false},
 		{"AddPortMapping", "401", true},
 		{"AddPortMapping", "725", true},
+		{"AddPortMapping", "728", true},
 		{"AddPortMapping", "718", true},
 		{"AddPortMapping", "606", false},
 		{"AddPortMapping", "501", false},
@@ -232,6 +242,9 @@ func TestUPnPAlternatePortInvalidLeaseCleanup(t *testing.T) {
 			}
 			installed = args["NewExternalPort"]
 		case "GetSpecificPortMappingEntry":
+			if installed == "" {
+				return soapFailure("714"), nil
+			}
 			cancel()
 			return installedMapping("300"), nil
 		case "DeletePortMapping":
@@ -247,5 +260,46 @@ func TestUPnPAlternatePortInvalidLeaseCleanup(t *testing.T) {
 	_, err := client.Create(ctx, request())
 	if !errors.Is(err, r.ErrLeaseLost) || installed == "" || deleted != installed {
 		t.Fatal(err, installed, deleted)
+	}
+}
+
+func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name, serviceType, code string
+		actions                 []string
+	}{
+		{"same port required after conflict", WANIPv1, "724", []string{"AddPortMapping", "GetSpecificPortMappingEntry", "AddPortMapping"}},
+		{"no ports available", WANIPv2, "728", []string{"AddAnyPortMapping"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := testUPnPRoute()
+			other := service(WANPPP)
+			other.URL = "http://192.168.1.1/ppp"
+			var actions []string
+			client := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					publish([]Service{service(tc.serviceType), other})
+					return nil
+				},
+				HTTP: func(req *http.Request) (*http.Response, error) {
+					action, args := readSOAPRequest(t, req)
+					if req.URL.String() == other.URL || action == "GetExternalIPAddress" {
+						return successfulMapping(req), nil
+					}
+					actions = append(actions, action)
+					if action == "GetSpecificPortMappingEntry" {
+						return soapFailure("714"), nil
+					}
+					if action == "AddPortMapping" && args["NewExternalPort"] == args["NewInternalPort"] {
+						return soapFailure("718"), nil
+					}
+					return soapFailure(tc.code), nil
+				},
+			}
+			lease, err := client.Create(t.Context(), request())
+			if err != nil || lease.Token.(autoToken).service.URL != other.URL || !slices.Equal(actions, tc.actions) {
+				t.Fatal(lease, err, actions)
+			}
+		})
 	}
 }

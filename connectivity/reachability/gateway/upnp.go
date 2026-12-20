@@ -3,8 +3,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"fmt"
-	"math/rand/v2"
 	"net/netip"
 	"strconv"
 	"time"
@@ -44,7 +42,8 @@ func (u *UPnP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if err != nil {
 		return r.Lease{}, err
 	}
-	return u.install(ctx, request, external)
+	lease, _, err := u.install(ctx, request, external)
+	return lease, err
 }
 
 // Probe each WAN connection before choosing where to install the rule.
@@ -88,64 +87,6 @@ func (s Service) supports(local netip.Addr) bool {
 	return false
 }
 
-func (u *UPnP) reservePort(ctx context.Context, request r.Request) (uint16, error) {
-	port := request.Endpoint.Local.Port()
-	args := mappingArgs(request, port)
-	if u.Service.Type == WANIPv2 {
-		result, err := u.call(ctx, request, "AddAnyPortMapping", args)
-		if err == nil {
-			reserved, parseErr := strconv.ParseUint(result["NewReservedPort"], 10, 16)
-			if parseErr != nil || reserved == 0 {
-				return 0, r.ErrInvalidResponse
-			}
-			return uint16(reserved), nil
-		}
-		if !isSOAPFault(err, soapInvalidAction) {
-			return 0, err
-		}
-		u.trace(request, "upnp-add-port-fallback", err)
-	}
-	_, err := u.call(ctx, request, "AddPortMapping", args)
-	if isSOAPFault(err, soapConflict) {
-		// Only a new mapping can move. Renewal must preserve the ICE candidate.
-		u.trace(request, "upnp-port-conflict-retry", err)
-		port = alternatePort(port)
-		_, err = u.call(ctx, request, "AddPortMapping", mappingArgs(request, port))
-	}
-	return port, err
-}
-
-func alternatePort(preferred uint16) uint16 {
-	const firstDynamicPort = 49152
-	const lastDynamicPort = 65535
-	// Sample uniformly from the dynamic range with the occupied port removed.
-	if preferred < firstDynamicPort {
-		return uint16(firstDynamicPort + rand.IntN(lastDynamicPort-firstDynamicPort+1))
-	}
-	port := uint16(firstDynamicPort + rand.IntN(lastDynamicPort-firstDynamicPort))
-	if port >= preferred {
-		port++
-	}
-	return port
-}
-
-func (u *UPnP) install(ctx context.Context, request r.Request, external netip.Addr) (r.Lease, error) {
-	if external.Is6() {
-		return u.createPinhole(ctx, request)
-	}
-	port, err := u.reservePort(ctx, request)
-	if err != nil {
-		return r.Lease{}, err
-	}
-	lease := r.Lease{External: netip.AddrPortFrom(external, port), Lifetime: request.Lifetime, GatewayID: u.Service.Gateway.String(), ResourceID: fmt.Sprintf("upnp:%d:%d", request.Endpoint.Protocol, port), Kind: "ipv4-mapping", Token: upnpToken{}}
-	// Devices that silently install permanent mappings violate crash TTL ownership.
-	// Verify the installed tuple/lifetime before publishing, and revoke on mismatch.
-	result, err := u.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, port))
-	if err != nil {
-		return r.Lease{}, errors.Join(err, revokeInvalid(ctx, u, request, lease))
-	}
-	return u.verifyMapping(ctx, request, lease, result)
-}
 func (u *UPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
 	if token, ok := lease.Token.(upnpToken); ok && token.PinholeID != "" {
 		_, err := u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
@@ -155,28 +96,24 @@ func (u *UPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.L
 		lease.Lifetime = request.Lifetime
 		return lease, nil
 	}
-	_, err := u.call(ctx, request, "AddPortMapping", mappingArgs(request, lease.External.Port()))
-	if err != nil {
-		return r.Lease{}, err
+	_, writeErr := u.call(ctx, request, "AddPortMapping", mappingArgs(request, lease.External.Port()))
+	if writeErr != nil {
+		// A lost request may leave the old rule untouched. Preserve its
+		// original expiry on transport failure. For a malformed reply (e.g.
+		// empty ACK), require the same read-back as initial installation.
+		if !errors.Is(writeErr, r.ErrInvalidResponse) {
+			return r.Lease{}, writeErr
+		}
+		u.trace(request, "upnp-renewal-unconfirmed", writeErr)
 	}
 	result, err := u.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, lease.External.Port()))
 	if err != nil {
 		// An unavailable verification does not revoke a known unexpired lease.
-		return r.Lease{}, err
+		return r.Lease{}, errors.Join(writeErr, err)
 	}
 	return u.verifyMapping(ctx, request, lease, result)
 }
 
-func (u *UPnP) verifyMapping(ctx context.Context, request r.Request, lease r.Lease, result map[string]string) (r.Lease, error) {
-	lifetime, err := strconv.ParseUint(result["NewLeaseDuration"], 10, 32)
-	if err != nil || lifetime == 0 || time.Duration(lifetime)*time.Second > request.Lifetime ||
-		result["NewInternalClient"] != request.Endpoint.Local.Addr().String() ||
-		result["NewInternalPort"] != strconv.Itoa(int(request.Endpoint.Local.Port())) || result["NewEnabled"] != "1" {
-		return r.Lease{}, revokeInvalid(ctx, u, request, lease)
-	}
-	lease.Lifetime = time.Duration(lifetime) * time.Second
-	return lease, nil
-}
 func (u *UPnP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
 	if token, ok := lease.Token.(upnpToken); ok && token.PinholeID != "" {
 		_, err := u.call(ctx, request, "DeletePinhole", map[string]string{"UniqueID": token.PinholeID})
@@ -204,20 +141,4 @@ func (u *UPnP) createPinhole(ctx context.Context, request r.Request) (r.Lease, e
 }
 func seconds(lifetime time.Duration) string {
 	return strconv.FormatInt(int64(lifetime/time.Second), 10)
-}
-func portArgs(request r.Request, port uint16) map[string]string {
-	protocol := "UDP"
-	if request.Endpoint.Protocol == r.TCP {
-		protocol = "TCP"
-	}
-	return map[string]string{"NewRemoteHost": "", "NewExternalPort": strconv.Itoa(int(port)), "NewProtocol": protocol}
-}
-func mappingArgs(request r.Request, port uint16) map[string]string {
-	args := portArgs(request, port)
-	args["NewInternalPort"] = strconv.Itoa(int(request.Endpoint.Local.Port()))
-	args["NewInternalClient"] = request.Endpoint.Local.Addr().String()
-	args["NewEnabled"] = "1"
-	args["NewPortMappingDescription"] = "WindShare"
-	args["NewLeaseDuration"] = seconds(request.Lifetime)
-	return args
 }

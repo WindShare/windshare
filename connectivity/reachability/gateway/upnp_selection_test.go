@@ -103,13 +103,15 @@ func TestAutoUPnPFastSuccessStopsSearch(t *testing.T) {
 
 func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		missed, changed bool
-		wantScans       int32
-		wantProbes      []string
+		name                           string
+		missed, changed, timeout, slow bool
+		wantScans                      int32
+		wantProbes                     []string
 	}{
 		{name: "missed discovery", missed: true, wantScans: 2, wantProbes: []string{"/restarted"}},
 		{name: "changed control URL", changed: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/restarted"}},
+		{name: "unresponsive control URL", timeout: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/restarted"}},
+		{name: "slow unchanged URL", slow: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/control"}},
 		{name: "same control URL", wantScans: 1, wantProbes: []string{"/control", "/control"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -123,7 +125,7 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 							return r.ErrUnavailable
 						}
 						candidate := service(WANIPv1)
-						if scans.Load() > 1 {
+						if scans.Load() > 1 && !tc.slow {
 							candidate.URL = "http://192.168.1.1/restarted"
 						}
 						publish([]Service{candidate})
@@ -132,6 +134,10 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 					HTTP: func(req *http.Request) (*http.Response, error) {
 						if strings.Contains(req.Header.Get("SOAPAction"), "GetExternalIPAddress") {
 							probes = append(probes, req.URL.Path)
+							if (tc.timeout || tc.slow) && len(probes) == 2 {
+								<-req.Context().Done()
+								return nil, req.Context().Err()
+							}
 							if tc.changed && len(probes) > 1 && req.URL.Path == "/control" {
 								return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
 							}
@@ -178,6 +184,9 @@ func TestAutoUPnPExhaustedCachedConflictIsNotReplayed(t *testing.T) {
 		},
 		HTTP: func(req *http.Request) (*http.Response, error) {
 			action, args := readSOAPRequest(t, req)
+			if action == "GetSpecificPortMappingEntry" && args["NewProtocol"] == "TCP" {
+				return soapFailure("714"), nil
+			}
 			if action == "AddPortMapping" && args["NewProtocol"] == "TCP" {
 				ports = append(ports, args["NewExternalPort"])
 				return soapFailure("718"), nil

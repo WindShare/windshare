@@ -34,12 +34,17 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	if status == http.StatusOK && message.payload.Local == action+"Response" && matchesNamespace(message.payload, service) {
 		return message.fields, nil
 	}
-	if status != http.StatusInternalServerError || message.payload.Local != "Fault" {
+	if message.payload.Local != "Fault" {
 		return nil, r.ErrInvalidResponse
 	}
 	raw := strings.TrimSpace(message.fields["errorCode"])
 	code, err := strconv.ParseUint(raw, 10, 16)
 	if err != nil || len(raw) != 3 || code < 400 {
+		return nil, r.ErrInvalidResponse
+	}
+	// Some IGDs return HTTP 200 for a missing entry. This is evidence of
+	// absence on a read, never permission to repeat an ambiguous write.
+	if status == http.StatusOK && (action != "GetSpecificPortMappingEntry" || code != soapNoMapping) {
 		return nil, r.ErrInvalidResponse
 	}
 	return nil, &SOAPFault{Action: action, StatusCode: status, Code: uint16(code)}

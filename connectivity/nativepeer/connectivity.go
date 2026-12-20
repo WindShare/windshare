@@ -347,11 +347,7 @@ func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) reac
 		return reachability.ReconcileResult{}
 	}
 	for key, path := range n.paths {
-		mapped := n.hasMappingLocked(path)
-		if mapped && !path.mapped {
-			n.notifyLocked(key.session, path, Change{NetworkGenerationID: path.generation, MappingReady: true})
-		}
-		path.mapped = mapped
+		n.syncMappingReadyLocked(key, path)
 	}
 	return result
 }

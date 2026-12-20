@@ -23,7 +23,9 @@ const (
 	soapNoPinhole     = 704
 	soapNoMapping     = 714
 	soapConflict      = 718
+	soapSamePortOnly  = 724
 	soapPermanentOnly = 725
+	soapNoPorts       = 728
 )
 
 var errUnauthorized = fmt.Errorf("%w: gateway authorization denied", r.ErrUnavailable)
@@ -40,29 +42,57 @@ func (f *SOAPFault) Error() string {
 	return fmt.Sprintf("UPnP %s: HTTP %d SOAP %d", f.Action, f.StatusCode, f.Code)
 }
 
-func isSOAPFault(err error, code uint16) bool {
-	fault, ok := errors.AsType[*SOAPFault](err)
-	return ok && fault.Code == code
-}
-
 func (f *SOAPFault) SOAPDetails() (action string, code uint16, status int) {
 	return f.Action, f.Code, f.StatusCode
 }
 
-// Once a write succeeds, even an identical fault from verification or
-// cleanup cannot authorize a second rule on another WAN connection.
-func rejectedInstallation(err error) bool {
+type writeOutcome uint8
+
+const (
+	// Unknown results never permit a second write. A fixed port still lets
+	// us verify what happened with a read-only request.
+	writeUncertain writeOutcome = iota
+	writeAccepted
+	writeStopped
+	writeUseFixedPort
+	writePortConflict
+	writeServiceRejected
+)
+
+// Classify only the original write. A verification or cleanup fault cannot
+// authorize another installation, even when it has the same SOAP code.
+func classifyWrite(err error) writeOutcome {
+	if err == nil {
+		return writeAccepted
+	}
+	if errors.Is(err, errUnauthorized) {
+		return writeStopped
+	}
 	f, ok := errors.AsType[*SOAPFault](err)
-	if !ok || errors.Is(err, r.ErrLeaseLost) {
-		return false
+	if !ok {
+		return writeUncertain
 	}
 	switch f.Action {
 	case "AddPortMapping":
-		return f.Code == soapInvalidAction || f.Code == soapConflict || f.Code == soapPermanentOnly
-	case "AddAnyPortMapping", "AddPinhole":
-		return f.Code == soapInvalidAction
+		switch f.Code {
+		case soapConflict:
+			return writePortConflict
+		case soapInvalidAction, soapSamePortOnly, soapPermanentOnly, soapNoPorts:
+			return writeServiceRejected
+		}
+	case "AddAnyPortMapping":
+		switch f.Code {
+		case soapInvalidAction:
+			return writeUseFixedPort
+		case soapNoPorts:
+			return writeServiceRejected
+		}
+	case "AddPinhole":
+		if f.Code == soapInvalidAction {
+			return writeServiceRejected
+		}
 	}
-	return false
+	return writeStopped
 }
 
 func (f *SOAPFault) Unwrap() error {

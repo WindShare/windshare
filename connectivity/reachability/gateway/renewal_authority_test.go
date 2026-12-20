@@ -18,7 +18,7 @@ func installedMapping(seconds string) *http.Response {
 }
 
 func TestUPnPRenewalPublicationAuthority(t *testing.T) {
-	for _, mode := range []string{"permanent", "missing", "verification-timeout", "renewal-timeout"} {
+	for _, mode := range []string{"permanent", "missing", "missing-http-ok", "verification-timeout", "renewal-timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			now := time.Unix(100, 0)
 			renewing, deleted := false, 0
@@ -38,6 +38,10 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 							return installedMapping("0"), nil
 						case "missing":
 							return soapFailure("714"), nil
+						case "missing-http-ok":
+							response := soapFailure("714")
+							response.StatusCode = http.StatusOK
+							return response, nil
 						case "verification-timeout":
 							return nil, context.DeadlineExceeded
 						}
@@ -69,7 +73,7 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 			<-a.Changes()
 			renewing = true
 			a.Reconcile(context.Background(), nil)
-			lost := mode == "permanent" || mode == "missing"
+			lost := mode == "permanent" || mode == "missing" || mode == "missing-http-ok"
 			if lost {
 				if len(a.Facts()) != 0 {
 					t.Fatal("revoked/missing mapping remains published")

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
@@ -25,6 +26,7 @@ const (
 )
 
 type ssdpSocket interface {
+	Close() error
 	SetDeadline(time.Time) error
 	WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
 	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
@@ -41,30 +43,82 @@ func discoverUPnP(ctx context.Context, route upnpRoute, publish func([]Service) 
 	if err != nil {
 		return err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer func() {
-		if stop() {
-			_ = conn.Close()
-		}
-	}()
 	client, transport := gatewayHTTP(route.local)
 	defer transport.CloseIdleConnections()
 	return searchSSDP(ctx, conn, route, client.Do, publish)
 }
 
+type descriptionResult struct {
+	services []Service
+	err      error
+}
+
+// A slow description must not block receiving another IGD's reply or
+// retransmitting within MX. Each distinct location starts at most one GET.
+// Only this goroutine publishes, so consumers observe whole descriptions.
+func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo, publish func([]Service) bool) error {
+	work, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	stop := context.AfterFunc(work, func() { _ = conn.Close() })
+	defer func() {
+		if stop() {
+			_ = conn.Close()
+		}
+		cancel()
+		workers.Wait()
+	}()
+
+	// Each channel fits the entire scan, including late completions after
+	// the consumer has selected a service and stopped reading.
+	locations := make(chan string, maxDescriptionURLs)
+	results := make(chan descriptionResult, maxDescriptionURLs)
+	var scanErr, last error
+	workers.Go(func() {
+		scanErr = scanLocations(work, conn, route.gateway, locations)
+		close(locations)
+	})
+	pending := 0
+	for locations != nil || pending > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case location, ok := <-locations:
+			if !ok {
+				locations = nil
+				continue
+			}
+			pending++
+			workers.Go(func() {
+				services, err := route.description(work, location, do)
+				results <- descriptionResult{services, err}
+			})
+		case result := <-results:
+			pending--
+			if result.err != nil {
+				last = result.err
+			} else if len(result.services) != 0 && ctx.Err() == nil && publish(result.services) {
+				return nil
+			}
+		}
+	}
+	return cmp.Or(ctx.Err(), last, scanErr, r.ErrUnavailable)
+}
+
 // Both targets and the one retransmission share the same MX window, reply
 // budget and set of descriptions already fetched.
-func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo, publish func([]Service) bool) error {
+func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, locations chan<- string) error {
 	now := time.Now()
 	end := now.Add(ssdpWindow)
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
 		end = deadline
 	}
-	scan := ssdpScan{route: route, do: do, publish: publish, seen: make(map[string]bool), last: r.ErrUnavailable}
 	deadlines := []time.Time{end}
 	if retry := now.Add(ssdpRetryDelay); retry.Before(end) {
 		deadlines = []time.Time{retry, end}
 	}
+	var buffer [maxSSDPPacket]byte
+	seen := make(map[string]bool)
+	replies := 0
 	for _, deadline := range deadlines {
 		if !time.Now().Before(end) {
 			break
@@ -75,47 +129,25 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 		if err := sendSSDPSearch(ctx, conn); err != nil {
 			return err
 		}
-		if done, err := scan.receive(ctx, conn, deadline); done {
-			return err
-		}
-	}
-	return cmp.Or(ctx.Err(), scan.last)
-}
-
-type ssdpScan struct {
-	route   upnpRoute
-	do      HTTPDo
-	publish func([]Service) bool
-	buffer  [maxSSDPPacket]byte
-	seen    map[string]bool
-	replies int
-	last    error
-}
-
-func (s *ssdpScan) receive(ctx context.Context, conn ssdpSocket, deadline time.Time) (bool, error) {
-	for time.Now().Before(deadline) && ctx.Err() == nil {
-		location, err := readLocation(conn, s.buffer[:], s.route.gateway)
-		if err != nil {
-			if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
-				break
-			}
-			return true, cmp.Or(ctx.Err(), err)
-		}
-		s.replies++
-		if location != "" && !s.seen[location] {
-			s.seen[location] = true
-			services, err := s.route.description(ctx, location, s.do)
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			location, err := readLocation(conn, buffer[:], gateway)
 			if err != nil {
-				s.last = err
-			} else if len(services) > 0 && s.publish(services) {
-				return true, nil
+				if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
+					break
+				}
+				return err
+			}
+			replies++
+			if location != "" && !seen[location] {
+				seen[location] = true
+				locations <- location
+			}
+			if replies == maxDiscoveryReplies || len(seen) == maxDescriptionURLs {
+				return nil
 			}
 		}
-		if s.replies == maxDiscoveryReplies || len(s.seen) == maxDescriptionURLs {
-			return true, cmp.Or(ctx.Err(), s.last)
-		}
 	}
-	return false, nil
+	return ctx.Err()
 }
 
 func sendSSDPSearch(ctx context.Context, conn ssdpSocket) error {

@@ -88,7 +88,7 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 		}
 		client := &UPnP{Service: service, HTTP: a.HTTP, Observe: a.Observe}
 		client.Service.ControlLocal = control
-		external, err := client.probe(ctx, request)
+		external, err := candidates.probe(ctx, client, request)
 		if err != nil {
 			if errors.Is(err, errUnauthorized) || ctx.Err() != nil {
 				return r.Lease{}, err
@@ -98,14 +98,15 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 			last = err
 			continue
 		}
-		lease, err := client.install(ctx, request, external)
+		lease, outcome, err := client.install(ctx, request, external)
 		if err != nil {
-			if !rejectedInstallation(err) {
-				return r.Lease{}, err
-			}
-			// A busy external port says nothing about another endpoint's service.
-			if !isSOAPFault(err, soapConflict) {
+			switch outcome {
+			case writeServiceRejected:
 				candidates.invalidateCached()
+			case writePortConflict:
+				// A busy port says nothing about another endpoint's service.
+			default:
+				return r.Lease{}, err
 			}
 			client.trace(request, "upnp-service-rejected", err)
 			last = err
@@ -123,7 +124,7 @@ func (a *AutoUPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) 
 		return r.Lease{}, r.ErrInvalid
 	}
 	lease.Token = token.token
-	renewed, err := (&UPnP{Service: token.service, HTTP: a.HTTP}).Renew(ctx, request, lease)
+	renewed, err := (&UPnP{Service: token.service, HTTP: a.HTTP, Observe: a.Observe}).Renew(ctx, request, lease)
 	if err == nil {
 		renewed.Token = autoToken{service: token.service, token: renewed.Token}
 	}

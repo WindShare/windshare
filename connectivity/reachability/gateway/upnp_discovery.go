@@ -60,6 +60,7 @@ type upnpCandidates struct {
 	local     netip.Addr
 	preferred *confirmedService
 	cached    confirmedService
+	exclude   Service
 	search    *upnpSearch
 	index     int
 }
@@ -111,7 +112,7 @@ func (it *upnpCandidates) next(ctx context.Context, discover upnpDiscover) (Serv
 		for it.index < len(search.services) {
 			svc := search.services[it.index]
 			it.index++
-			if svc.supports(it.local) && svc != it.cached.service {
+			if svc.supports(it.local) && svc != it.exclude {
 				return svc, nil
 			}
 		}
@@ -143,6 +144,28 @@ func (it *upnpCandidates) join(ctx context.Context, discover upnpDiscover) *upnp
 	}
 	entry.active.waiters++
 	return entry.active
+}
+
+// A stale control URL can silently drop requests. Reserve most of the
+// endpoint's budget for rediscovery and installation on a fresh service.
+func (it *upnpCandidates) probe(ctx context.Context, client *UPnP, request r.Request) (netip.Addr, error) {
+	if it.search != nil {
+		return client.probe(ctx, request)
+	}
+	const probeShare = 4
+	budget := r.DefaultOperationTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline))
+	}
+	probe, cancel := context.WithTimeout(ctx, budget/probeShare)
+	defer cancel()
+	address, err := client.probe(probe, request)
+	// If SSDP confirms the same slow URL, a shortened read-only probe
+	// may be retried with the remaining budget. Never replay a write.
+	if probe.Err() == nil || err == nil {
+		it.exclude = it.cached.service
+	}
+	return address, err
 }
 
 // Do not invalidate a newer service selected by a concurrent endpoint.

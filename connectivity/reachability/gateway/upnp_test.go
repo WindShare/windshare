@@ -130,7 +130,7 @@ func TestUPnPPermanentAndMalformedRejected(t *testing.T) {
 			deleted = true
 			return soapReply(req, ""), nil
 		default:
-			return soapReply(req, "<NewLeaseDuration>0</NewLeaseDuration>"), nil
+			return installedMapping("0"), nil
 		}
 	}}
 	if _, err := client.Create(context.Background(), req); err == nil || !deleted {
