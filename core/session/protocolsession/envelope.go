@@ -143,12 +143,44 @@ func (s *EnvelopeSealer) NextSequence() (uint64, error) {
 }
 
 // SealMessage seals a validated Message directly from its immutable plaintext
-// buffer without an intermediate EncodeMessage clone.
+// buffer(s) without an intermediate EncodeMessage clone.
 func (s *EnvelopeSealer) SealMessage(message Message) (SealedEnvelope, error) {
 	if !message.CanSeal() {
 		return SealedEnvelope{}, ErrInvalidMessage
 	}
+	if len(message.fragmentPayload) > 0 {
+		return s.sealParts(message.plaintext, message.fragmentPayload)
+	}
 	return s.Seal(message.plaintext)
+}
+
+func (s *EnvelopeSealer) sealParts(header, payload []byte) (SealedEnvelope, error) {
+	if len(header) > MaxEnvelopePlaintextBytes || len(payload) > MaxEnvelopePlaintextBytes-len(header) {
+		return SealedEnvelope{}, ErrEnvelopeTooLarge
+	}
+	plainLen := len(header) + len(payload)
+	frameSize, err := EnvelopeFrameSize(plainLen)
+	if err != nil {
+		return SealedEnvelope{}, err
+	}
+	sequence, err := s.NextSequence()
+	if err != nil {
+		return SealedEnvelope{}, err
+	}
+	ciphertextLength := uint32(plainLen + s.aead.Overhead())
+	frame := make([]byte, frameSize)
+	frame[0] = WireVersion
+	frame[1] = byte(s.binding.Direction)
+	binary.BigEndian.PutUint64(frame[4:12], sequence)
+	binary.BigEndian.PutUint32(frame[12:16], ciphertextLength)
+	copy(frame[16:EnvelopeHeaderBytes], s.nonce[:])
+	plaintext := frame[EnvelopeHeaderBytes : EnvelopeHeaderBytes+plainLen]
+	copy(plaintext, header)
+	copy(plaintext[len(header):], payload)
+	aad := envelopeAAD(s.binding, sequence, ciphertextLength)
+	s.aead.Seal(plaintext[:0], s.nonce[:], plaintext, aad)
+	s.advance(sequence)
+	return SealedEnvelope{Sequence: sequence, Frame: frame}, nil
 }
 
 func (s *EnvelopeSealer) Seal(plaintext []byte) (SealedEnvelope, error) {
@@ -253,6 +285,18 @@ func (o *EnvelopeOpener) NextSequence() (uint64, error) {
 }
 
 func (o *EnvelopeOpener) Open(frame []byte) (OpenedEnvelope, error) {
+	return o.open(frame, false)
+}
+
+// OpenOwned authenticates and decrypts frame in place, reusing frame's backing
+// array for the returned plaintext. Callers must transfer sole ownership of
+// frame and must not read or reuse frame after calling OpenOwned, whether it
+// succeeds or fails.
+func (o *EnvelopeOpener) OpenOwned(frame []byte) (OpenedEnvelope, error) {
+	return o.open(frame, true)
+}
+
+func (o *EnvelopeOpener) open(frame []byte, inPlace bool) (OpenedEnvelope, error) {
 	expected, err := o.NextSequence()
 	if err != nil {
 		return OpenedEnvelope{}, err
@@ -265,9 +309,20 @@ func (o *EnvelopeOpener) Open(frame []byte) (OpenedEnvelope, error) {
 		return OpenedEnvelope{}, fmt.Errorf("%w: got %d, expected %d", ErrEnvelopeSequence, header.sequence, expected)
 	}
 	aad := envelopeAAD(o.binding, header.sequence, header.ciphertextLength)
-	plaintext, err := o.aead.Open(nil, header.nonce, frame[EnvelopeHeaderBytes:], aad)
+	ciphertext := frame[EnvelopeHeaderBytes:]
+	var dst []byte
+	if inPlace {
+		// header.nonce aliases frame[16:EnvelopeHeaderBytes], which is disjoint
+		// from ciphertext (frame[EnvelopeHeaderBytes:]), and cipher.AEAD.Open
+		// explicitly allows dst == ciphertext[:0] for in-place decryption.
+		dst = ciphertext[:0]
+	}
+	plaintext, err := o.aead.Open(dst, header.nonce, ciphertext, aad)
 	if err != nil {
 		return OpenedEnvelope{}, ErrEnvelopeAuthentication
+	}
+	if inPlace {
+		plaintext = plaintext[:len(plaintext):len(plaintext)]
 	}
 	o.advance(header.sequence)
 	return OpenedEnvelope{Sequence: header.sequence, Plaintext: plaintext}, nil
@@ -278,7 +333,19 @@ func (o *EnvelopeOpener) Open(frame []byte) (OpenedEnvelope, error) {
 // intermediate clone. Envelope failures wrap ErrEnvelopeRejected and decode
 // failures wrap ErrInboundRejected.
 func (o *EnvelopeOpener) OpenMessage(frame []byte) (OpenedMessage, error) {
-	opened, err := o.Open(frame)
+	return o.openMessage(frame, false)
+}
+
+// OpenMessageOwned authenticates and decodes one caller-owned inbound wire
+// frame in place without allocating a separate plaintext buffer. Callers must
+// transfer sole ownership of frame and must not read or reuse frame after
+// calling OpenMessageOwned, whether it succeeds or fails.
+func (o *EnvelopeOpener) OpenMessageOwned(frame []byte) (OpenedMessage, error) {
+	return o.openMessage(frame, true)
+}
+
+func (o *EnvelopeOpener) openMessage(frame []byte, inPlace bool) (OpenedMessage, error) {
+	opened, err := o.open(frame, inPlace)
 	if err != nil {
 		return OpenedMessage{}, fmt.Errorf("%w: %w", ErrEnvelopeRejected, err)
 	}

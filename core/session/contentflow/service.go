@@ -393,7 +393,10 @@ func emitBlockPayload(
 	block encodedBlock,
 	emit func(context.Context, protocolsession.Message) error,
 ) error {
-	fragments, err := block.fragments(operationID)
+	// block comes from SharedBlockCache.loadBlock, whose backing slice is
+	// exclusively owned and immutable for its lifetime, so fragments can borrow
+	// payload slices directly until EnvelopeSealer seals each frame.
+	fragments, err := block.borrowedFragments(operationID)
 	if err != nil {
 		return err
 	}

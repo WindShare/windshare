@@ -551,6 +551,54 @@ func TestReservedAssemblyRejectsInvalidMessagesAndCountsUniqueBytes(t *testing.T
 	}
 }
 
+func TestBorrowedFragmentsMatchCopyFragments(t *testing.T) {
+	object := make([]byte, 1<<20)
+	for i := range object {
+		object[i] = byte(i*31 + 7)
+	}
+	block := bindEncodedBlock(object)
+	op := protocolsession.OperationID(17)
+
+	copied, err := block.fragments(op)
+	if err != nil {
+		t.Fatalf("fragments: %v", err)
+	}
+	borrowed, err := block.borrowedFragments(op)
+	if err != nil {
+		t.Fatalf("borrowedFragments: %v", err)
+	}
+	if len(borrowed) != len(copied) {
+		t.Fatalf("fragment count = %d, want %d", len(borrowed), len(copied))
+	}
+	for i := range copied {
+		if !bytes.Equal(borrowed[i].Body(), copied[i].Body()) {
+			t.Fatalf("fragment %d body mismatch", i)
+		}
+	}
+
+	hierarchy, _ := reassemblyHierarchy(t, ReassemblyLimits{Bytes: uint64(len(object)), Records: 1})
+	assembler, err := NewAssembler(flowID[protocolsession.ProtocolSessionID](13), hierarchy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(assembler.Close)
+	capacity, _, err := assembler.TryReserve(uint64(len(object)))
+	if err != nil || capacity == nil {
+		t.Fatalf("reserve assembly: %v", err)
+	}
+	defer capacity.Release()
+	var result AssemblyResult
+	for _, msg := range borrowed {
+		result, err = capacity.AcceptAuthenticated(msg)
+		if err != nil {
+			t.Fatalf("AcceptAuthenticated: %v", err)
+		}
+	}
+	if result.Status != RecordComplete || !bytes.Equal(result.Object, object) {
+		t.Fatalf("reassembled object mismatch: status=%v len=%d", result.Status, len(result.Object))
+	}
+}
+
 func BenchmarkFragmentAndReassemble1MiB(b *testing.B) {
 	object := make([]byte, 1<<20)
 	for i := range object {

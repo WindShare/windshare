@@ -58,6 +58,17 @@ func FragmentRecord(operationID protocolsession.OperationID, object []byte) ([]p
 }
 
 func (block encodedBlock) fragments(operationID protocolsession.OperationID) ([]protocolsession.Message, error) {
+	return block.buildFragments(operationID, false)
+}
+
+// borrowedFragments emits split-buffer fragment messages backed directly by
+// block.source. Only callers holding an immutable cache-owned encodedBlock may
+// use this path.
+func (block encodedBlock) borrowedFragments(operationID protocolsession.OperationID) ([]protocolsession.Message, error) {
+	return block.buildFragments(operationID, true)
+}
+
+func (block encodedBlock) buildFragments(operationID protocolsession.OperationID, borrow bool) ([]protocolsession.Message, error) {
 	length := block.source.Len()
 	if operationID.IsZero() || block.recordID.IsZero() || length == 0 || length > records.MaxBlockRecordObjectBytes {
 		return nil, ErrFragmentMalformed
@@ -82,7 +93,15 @@ func (block encodedBlock) fragments(operationID protocolsession.OperationID) ([]
 		binary.BigEndian.PutUint32(header[32:36], uint32(count))
 		binary.BigEndian.PutUint32(header[36:40], uint32(length))
 		binary.BigEndian.PutUint32(header[40:44], uint32(end-start))
-		message, err := block.source.Message(header[:], start, end)
+		var (
+			message protocolsession.Message
+			err     error
+		)
+		if borrow {
+			message, err = block.source.BorrowedMessage(header[:], start, end)
+		} else {
+			message, err = block.source.Message(header[:], start, end)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("build block fragment %d: %w", index, err)
 		}
