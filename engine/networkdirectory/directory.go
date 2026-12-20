@@ -206,6 +206,12 @@ func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (node
 	// the caller cancels while a mirror request is in flight.
 	close(directory.done)
 	defer directory.Close()
+	if len(directory.config.Roots) == 0 {
+		// Without trust roots no local or remote snapshot can be verified;
+		// keep root-only offline configs below so they still distinguish
+		// local expiry from missing or future-dated snapshots.
+		return nodedirectory.Snapshot{}, blocked(Unprovisioned, nil)
+	}
 	snapshot, usable := directory.Snapshot()
 	if usable {
 		return snapshot, nil
