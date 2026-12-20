@@ -425,8 +425,15 @@ impl Desktop {
         let Some(setup_id) = store.model().setup.context().map(|ctx| ctx.id.clone()) else {
             return;
         };
+        let retry_revocation = store.model().setup.can_retry_revocation();
         let host = session.host.clone();
         if host.update(cx, |host, cx| host.cancel_setup(&setup_id, cx)) {
+            tracing::info!(
+                event = "desktop.network_setup_cancel_requested",
+                session = std::process::id(),
+                setup_id = %setup_id,
+                retry_revocation,
+            );
             self.network_ui.inline_request_id = Some(setup_id);
         }
     }

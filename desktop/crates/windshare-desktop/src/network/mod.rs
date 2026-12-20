@@ -11,7 +11,8 @@ pub use settings::setting_row;
 
 use crate::localization::Text;
 use windshare_host::{
-    Model, RelayOperation, RelayPreferences, Setup, SetupContext, SetupRequest, SetupSettlement,
+    Model, RelayOperation, RelayPreferences, Setup, SetupContext, SetupRequest, SetupRequestKind,
+    SetupSettlement,
 };
 
 #[cfg(test)]
@@ -165,6 +166,12 @@ impl CommunityNoticeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InlineSetupBanner<'a> {
+    relay_url: Option<&'a str>,
+    can_resume: bool,
+}
+
 #[derive(Default)]
 pub struct NetworkSettingsState {
     pub expanded_relay: Option<String>,
@@ -197,6 +204,49 @@ impl NetworkSettingsState {
         {
             self.expanded_relay = None;
         }
+    }
+
+    /// Keeps the transient revocation retry entry mounted while Settings owns
+    /// the settled `Revoke` setup, including its own in-flight `Cancel` retry
+    /// request before `Setup::Cancelling` arrives so clicking retry never
+    /// flickers the banner away and back.
+    pub fn revocation_retry_visible(&self, model: &Model) -> bool {
+        let Some(tracked) = self.inline_request_id.as_deref() else {
+            return false;
+        };
+        if !dialog_host::revocation_pending_for(&model.setup, tracked) {
+            return false;
+        }
+        !matches!(
+            &model.setup_request,
+            SetupRequest::Pending { id, kind, .. }
+                if id != tracked || !matches!(kind, SetupRequestKind::Cancel { .. })
+        )
+    }
+
+    fn inline_setup_banner<'a>(&self, model: &'a Model) -> Option<InlineSetupBanner<'a>> {
+        if matches!(
+            settings_setup_banner(model),
+            Some(SettingsSetupBanner::InlineProgress)
+        ) {
+            let paused = settings_paused_pairing(model);
+            return Some(InlineSetupBanner {
+                relay_url: paused.map(|paused| paused.relay_url),
+                can_resume: paused.is_some_and(|paused| paused.resumable_operation.is_some()),
+            });
+        }
+        if self.revocation_retry_visible(model) {
+            let relay_url = model
+                .setup
+                .context()
+                .map(|ctx| ctx.relay_url.as_str())
+                .filter(|url| !url.is_empty());
+            return Some(InlineSetupBanner {
+                relay_url,
+                can_resume: false,
+            });
+        }
+        None
     }
 
     pub fn inline_feedback(

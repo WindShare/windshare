@@ -16,6 +16,10 @@ use std::collections::BTreeSet;
 use windshare_host::{PreferenceEdit, RelayMode, RelayOperation, RelayPreferences, SavedRelay};
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
 
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod tests;
+
 const CARD_PADDING_X: f32 = 24.;
 const CARD_PADDING_Y: f32 = 20.;
 const CARD_ICON_SIZE: f32 = 36.;
@@ -386,14 +390,7 @@ impl Desktop {
             return None;
         }
         let model = session.model(cx);
-        if !matches!(
-            super::settings_setup_banner(model),
-            Some(super::SettingsSetupBanner::InlineProgress)
-        ) {
-            return None;
-        }
-        let paused = super::settings_paused_pairing(model);
-        let can_resume = paused.is_some_and(|paused| paused.resumable_operation.is_some());
+        let banner = self.network_ui.inline_setup_banner(model)?;
         Some(
             column()
                 .min_w_0()
@@ -401,17 +398,17 @@ impl Desktop {
                 .rounded(px(12.))
                 .bg(theme.inset())
                 .gap(px(10.))
-                .when_some(paused, |col, paused| {
+                .when_some(banner.relay_url, |col, relay_url| {
                     col.child(
                         theme
-                            .label(Language::safe_display_name(paused.relay_url), 14.)
+                            .label(Language::safe_display_name(relay_url), 14.)
                             .font_family(FONT)
                             .font_weight(FontWeight::MEDIUM)
                             .min_w_0()
                             .line_clamp(2),
                     )
                 })
-                .child(self.setup_progress(theme, &model.setup, can_resume, cx)),
+                .child(self.setup_progress(theme, &model.setup, banner.can_resume, cx)),
         )
     }
 
@@ -422,12 +419,19 @@ impl Desktop {
         let Runtime::Native(session) = &self.runtime else {
             return None;
         };
+        let model = session.model(cx);
+        // Keep `inline_feedback` reporting the error for `command_feedback`
+        // refresh-notice deduplication while suppressing the duplicate bottom
+        // caption when the revocation retry banner already renders it above.
+        if self.network_ui.revocation_retry_visible(model) {
+            return None;
+        }
         let locale = language(cx);
-        let feedback = self.network_ui.inline_feedback(session.model(cx))?;
+        let feedback = self.network_ui.inline_feedback(model)?;
         let (message, tone) = match feedback {
             Ok(label) => (locale.text(label).to_owned(), Tone::Mint),
             Err(error) => (
-                locale.setup_failure_message(&session.model(cx).setup, &error),
+                locale.setup_failure_message(&model.setup, &error),
                 Tone::Rose,
             ),
         };
