@@ -658,15 +658,11 @@ impl Model {
                     | (
                         Setup::Running { .. } | Setup::Failed { .. } | Setup::CancelFailed { .. },
                         crate::SetupRequestKind::Configure,
-                    )
-                    | (
-                        Setup::CancelFailed { .. }
-                        | Setup::Failed {
-                            recovery: Some(crate::SetupRecovery::Revoke),
-                            ..
-                        },
-                        crate::SetupRequestKind::Cancel { acknowledged: true },
                     ) => true,
+                    (setup, crate::SetupRequestKind::Cancel { acknowledged: true }) => {
+                        // CancelFailed must release the request so the user can retry cleanup.
+                        matches!(setup, Setup::CancelFailed { .. }) || !setup.unfinished()
+                    }
                     (setup, crate::SetupRequestKind::Guest) => !setup.offers_guest(),
                     _ => false,
                 };
