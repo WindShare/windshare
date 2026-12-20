@@ -83,8 +83,10 @@ func (u *UPnP) addMapping(ctx context.Context, request r.Request, action string,
 		port = uint16(reserved)
 	}
 	return mappingWrite{
-		mappingToken: mappingToken{endpoint: request.Endpoint, port: port, description: args["NewPortMappingDescription"]},
-		err:          err,
+		endpoint:    request.Endpoint,
+		port:        port,
+		description: args["NewPortMappingDescription"],
+		err:         err,
 	}
 }
 

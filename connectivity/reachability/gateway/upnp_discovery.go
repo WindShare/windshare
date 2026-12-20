@@ -54,14 +54,15 @@ type upnpSearch struct {
 }
 
 type upnpCandidates struct {
-	cache     *upnpCache
-	route     upnpRoute
-	entry     *upnpEntry
-	local     netip.Addr
-	preferred *confirmedService
-	cached    confirmedService
-	search    *upnpSearch
-	index     int
+	cache      *upnpCache
+	route      upnpRoute
+	entry      *upnpEntry
+	local      netip.Addr
+	preferred  *confirmedService
+	cached     confirmedService
+	search     *upnpSearch
+	index      int
+	seenCached bool
 }
 
 func (c *upnpCache) open(route upnpRoute, local netip.Addr) (*upnpCandidates, error) {
@@ -111,7 +112,11 @@ func (it *upnpCandidates) poll(ctx context.Context, discover upnpDiscover) (Serv
 	for it.index < len(search.services) {
 		svc := search.services[it.index]
 		it.index++
-		if svc.supports(it.local) && svc != it.cached.service {
+		// A repeated description confirms identity. Only the selector knows
+		// whether the original read failed before an installation was tried.
+		if svc == it.cached.service {
+			it.seenCached = true
+		} else if svc.supports(it.local) {
 			return svc, nil, nil
 		}
 	}
@@ -119,14 +124,6 @@ func (it *upnpCandidates) poll(ctx context.Context, discover upnpDiscover) (Serv
 		return Service{}, nil, search.err
 	}
 	return Service{}, search.changed, nil
-}
-
-// Whether the cache was reconfirmed cannot depend on which WAN read is
-// currently in progress or where the service appeared in a description.
-func (it *upnpCandidates) rediscoveredCached() bool {
-	it.cache.mu.Lock()
-	defer it.cache.mu.Unlock()
-	return it.search != nil && slices.Contains(it.search.services, it.cached.service)
 }
 
 // Caller holds the cache lock. A short-lived first caller must not constrain
@@ -159,12 +156,15 @@ func (it *upnpCandidates) invalidateCached(service Service) {
 }
 
 func (it *upnpCandidates) confirm(service Service) {
-	if service == it.cached.service {
-		return
-	}
 	it.cache.mu.Lock()
 	defer it.cache.mu.Unlock()
-	*it.preferred = confirmedService{service: service, until: time.Now().Add(upnpServiceTTL)}
+	now := time.Now()
+	// A successful retry can refill an evicted entry. Preserve a sibling's
+	// newer choice and keep ordinary hits from extending the cache forever.
+	if it.preferred.valid(now) && (*it.preferred != it.cached || service == it.cached.service) {
+		return
+	}
+	*it.preferred = confirmedService{service: service, until: now.Add(upnpServiceTTL)}
 }
 
 func (it *upnpCandidates) close() {

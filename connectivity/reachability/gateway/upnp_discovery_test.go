@@ -190,6 +190,29 @@ func TestUPnPCacheExpiryAndIsolation(t *testing.T) {
 	})
 }
 
+func TestUPnPCacheRecoveryPreservesNewerService(t *testing.T) {
+	var cache upnpCache
+	route := testUPnPRoute()
+	open := func() *upnpCandidates {
+		t.Helper()
+		candidates, err := cache.open(route, route.local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(candidates.close)
+		return candidates
+	}
+	original, replacement := service(WANIPv1), service(WANIPv2)
+	open().confirm(original)
+	retrying, sibling := open(), open()
+	retrying.invalidateCached(original)
+	sibling.confirm(replacement)
+	retrying.confirm(original)
+	if got := open().cached.service; got != replacement {
+		t.Fatal("late retry replaced the newer service", got)
+	}
+}
+
 func TestUPnPCacheRetiresLastWaiterAndRejectsLateReply(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var cache upnpCache

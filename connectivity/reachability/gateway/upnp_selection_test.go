@@ -117,7 +117,7 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 		{name: "missed discovery", missed: true, wantScans: 2, wantProbes: []string{"/restarted"}},
 		{name: "changed control URL", changed: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/restarted"}},
 		{name: "unresponsive control URL", timeout: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/restarted"}},
-		{name: "stalled read on unchanged URL", slow: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/control"}},
+		{name: "stalled read on unchanged URL", slow: true, wantScans: 2, wantProbes: []string{"/control", "/control"}},
 		{name: "same control URL", wantScans: 1, wantProbes: []string{"/control", "/control"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -172,7 +172,9 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 					authority.Reconcile(t.Context(), nil)
 				}
 				synctest.Wait()
-				if !slices.ContainsFunc(authority.Facts(), func(f r.Fact) bool { return f.Endpoint.Protocol == r.TCP }) {
+				gotTCP := slices.ContainsFunc(authority.Facts(), func(f r.Fact) bool { return f.Endpoint.Protocol == r.TCP })
+				wantTCP := !tc.slow
+				if gotTCP != wantTCP {
 					t.Fatal(authority.Facts(), probes)
 				}
 				if scans.Load() != tc.wantScans || !slices.Equal(probes, tc.wantProbes) {
