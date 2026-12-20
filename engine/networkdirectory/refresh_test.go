@@ -598,3 +598,176 @@ func TestTriggeredRefreshBacksOffWhenCursorIsUnchangedAndResetsOnAdvance(t *test
 		}
 	})
 }
+
+func TestRefreshWhenExpiredExplicitFailureDoesNotStartBackgroundPolling(t *testing.T) {
+	t.Run("explicit failure throttles callers without polling and preserves trigger and expiry backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := signing()
+			initial := f.envelope(t, 1, 1, 0)
+			start := time.Now()
+			nowFn := func() time.Time { return f.now.Add(time.Since(start)) }
+			var calls atomic.Int32
+			var online atomic.Bool
+			config := f.config()
+			config.Embedded = initial
+			config.Mirrors = []string{"https://mirror.example/directory"}
+			config.RefreshMode = RefreshWhenExpired
+			config.Now = nowFn
+			config.Fetch = func(*http.Request) ([]byte, error) {
+				calls.Add(1)
+				if !online.Load() {
+					return nil, errors.New("offline")
+				}
+				return f.envelope(t, 1, 2, -time.Since(start)), nil
+			}
+			directory, err := New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer directory.Close()
+			synctest.Wait()
+
+			// An offline explicit Refresh throttles explicit repeats without waking background polling.
+			var failure *UnavailableError
+			if err := directory.Refresh(t.Context()); !errors.As(err, &failure) || !failure.RetryAt.Equal(nowFn().Add(ExplicitRetryCooldown)) {
+				t.Fatalf("explicit Refresh err = %v, want UnavailableError with %v cooldown", err, ExplicitRetryCooldown)
+			}
+			if calls.Load() != 1 || directory.Unavailability() != nil {
+				t.Fatalf("after explicit failure: calls=%d unavailability=%v", calls.Load(), directory.Unavailability())
+			}
+			if err := directory.Refresh(t.Context()); !errors.As(err, &failure) || calls.Load() != 1 {
+				t.Fatalf("repeat explicit Refresh bypassed cooldown: err=%v calls=%d", err, calls.Load())
+			}
+			time.Sleep(time.Hour)
+			synctest.Wait()
+			if calls.Load() != 1 || !directory.RetryAt().IsZero() {
+				t.Fatalf("fresh explicit failure triggered background polling or retained cooldown: calls=%d retry=%v", calls.Load(), directory.RetryAt())
+			}
+
+			// NetworkChanged clears stale explicit cooldown without launching an unsolicited background fetch.
+			if err := directory.Refresh(t.Context()); !errors.As(err, &failure) || calls.Load() != 2 {
+				t.Fatalf("second explicit Refresh = (err=%v calls=%d), want failure and 2 calls", err, calls.Load())
+			}
+			directory.NetworkChanged()
+			synctest.Wait()
+			if calls.Load() != 2 || !directory.RetryAt().IsZero() {
+				t.Fatalf("NetworkChanged while fresh polled or retained cooldown: calls=%d retry=%v", calls.Load(), directory.RetryAt())
+			}
+
+			// TriggerRefresh stays usable after fresh explicit failures, respects cooldown,
+			// and does not enter background polling when the triggered attempt fails.
+			if err := directory.Refresh(t.Context()); !errors.As(err, &failure) || calls.Load() != 3 {
+				t.Fatalf("third explicit Refresh = (err=%v calls=%d), want failure and 3 calls", err, calls.Load())
+			}
+			directory.TriggerRefresh()
+			synctest.Wait()
+			time.Sleep(ExplicitRetryCooldown - time.Nanosecond)
+			synctest.Wait()
+			if calls.Load() != 3 {
+				t.Fatalf("TriggerRefresh bypassed explicit failure cooldown: calls=%d", calls.Load())
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if calls.Load() != 4 {
+				t.Fatalf("TriggerRefresh did not fire after explicit cooldown: calls=%d", calls.Load())
+			}
+			time.Sleep(2 * MaximumBackoff)
+			synctest.Wait()
+			if calls.Load() != 4 {
+				t.Fatalf("failed TriggerRefresh while fresh started background polling: calls=%d", calls.Load())
+			}
+
+			// A TriggerRefresh queued behind explicit cooldown unblocks immediately on NetworkChanged.
+			if err := directory.Refresh(t.Context()); !errors.As(err, &failure) || calls.Load() != 5 {
+				t.Fatalf("fourth explicit Refresh = (err=%v calls=%d), want failure and 5 calls", err, calls.Load())
+			}
+			directory.TriggerRefresh()
+			synctest.Wait()
+			if calls.Load() != 5 {
+				t.Fatalf("queued TriggerRefresh fired before cooldown: calls=%d", calls.Load())
+			}
+			directory.NetworkChanged()
+			synctest.Wait()
+			if calls.Load() != 6 {
+				t.Fatalf("NetworkChanged did not unblock queued TriggerRefresh: calls=%d", calls.Load())
+			}
+
+			// Once pre-grace expiry arrives, background polling starts cleanly at MinimumBackoff
+			// without inheriting prior fresh explicit failures, and recovers immediately on NetworkChanged.
+			snapshot, usable := directory.Snapshot()
+			if !usable {
+				t.Fatal("fresh snapshot unexpectedly became unusable")
+			}
+			untilExpiry := snapshot.TrustedUntil(0).Sub(nowFn())
+			time.Sleep(untilExpiry - time.Second)
+			synctest.Wait()
+			if calls.Load() != 6 {
+				t.Fatalf("background fetched before TrustedUntil(0): calls=%d", calls.Load())
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if calls.Load() != 7 {
+				t.Fatalf("background did not fire at TrustedUntil(0): calls=%d", calls.Load())
+			}
+			time.Sleep(MinimumBackoff - time.Nanosecond)
+			synctest.Wait()
+			if calls.Load() != 7 {
+				t.Fatalf("expiry retry fired before MinimumBackoff: calls=%d", calls.Load())
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if calls.Load() != 8 {
+				t.Fatalf("expiry failure backoff was polluted by earlier fresh failures: calls=%d", calls.Load())
+			}
+			online.Store(true)
+			directory.NetworkChanged()
+			synctest.Wait()
+			updated, usable := directory.Snapshot()
+			if calls.Load() != 9 || !usable || updated.Cursor().Serial != 2 {
+				t.Fatalf("expiry recovery on NetworkChanged = (calls=%d usable=%t serial=%d), want (9, true, 2)", calls.Load(), usable, updated.Cursor().Serial)
+			}
+		})
+	})
+
+	t.Run("in-flight explicit failure across NetworkChanged stays quiet while fresh", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := signing()
+			initial := f.envelope(t, 1, 1, 0)
+			start := time.Now()
+			config := f.config()
+			config.Embedded = initial
+			config.Mirrors = []string{"https://mirror.example/directory"}
+			config.RefreshMode = RefreshWhenExpired
+			config.Now = func() time.Time { return f.now.Add(time.Since(start)) }
+			entered, release := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			config.Fetch = func(*http.Request) ([]byte, error) {
+				calls.Add(1)
+				close(entered)
+				<-release
+				return nil, errors.New("stale network failure")
+			}
+			directory, err := New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer directory.Close()
+			synctest.Wait()
+
+			done := make(chan error, 1)
+			go func() { done <- directory.Refresh(t.Context()) }()
+			<-entered
+			directory.NetworkChanged()
+			close(release)
+			var failure *UnavailableError
+			if err := <-done; !errors.As(err, &failure) || !failure.RetryAt.IsZero() {
+				t.Fatalf("superseded in-flight failure = %v, want UnavailableError without RetryAt", err)
+			}
+			time.Sleep(MaximumBackoff)
+			synctest.Wait()
+			if calls.Load() != 1 {
+				t.Fatalf("superseded in-flight failure triggered background refresh while fresh: calls=%d", calls.Load())
+			}
+		})
+	})
+}

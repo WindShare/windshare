@@ -176,14 +176,24 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 		directory.failures = 0
 		directory.unchangedTriggers = 0
 		directory.triggerPending = false
-		directory.nextRefresh = now
 		directory.explicitRetryAt = time.Time{}
+		if directory.backgroundMaintenanceActiveLocked(now) {
+			directory.nextRefresh = now
+		} else {
+			directory.nextRefresh = directory.nextPeriodicRefreshLocked(now)
+		}
 	default:
-		directory.failures = min(directory.failures+1, maxBackoffShift)
 		directory.triggerPending = false
-		backoff := min(MinimumBackoff*time.Duration(1<<(directory.failures-1)), MaximumBackoff)
-		directory.nextRefresh = now.Add(backoff)
-		directory.explicitRetryAt = now.Add(min(backoff, ExplicitRetryCooldown))
+		if directory.backgroundMaintenanceActiveLocked(now) {
+			directory.failures = min(directory.failures+1, maxBackoffShift)
+			backoff := min(MinimumBackoff*time.Duration(1<<(directory.failures-1)), MaximumBackoff)
+			directory.nextRefresh = now.Add(backoff)
+			directory.explicitRetryAt = now.Add(min(backoff, ExplicitRetryCooldown))
+		} else {
+			directory.failures = 0
+			directory.nextRefresh = directory.nextPeriodicRefreshLocked(now)
+			directory.explicitRetryAt = now.Add(ExplicitRetryCooldown)
+		}
 	}
 	// Sink.Emit is strictly nonblocking; emitting before clearing refreshing and
 	// closing done keeps both Refresh callers and Close ordered after publication.

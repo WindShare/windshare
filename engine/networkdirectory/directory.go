@@ -139,9 +139,30 @@ func (directory *Directory) initSchedule() {
 	}
 }
 
+// backgroundMaintenanceActiveLocked reports whether background polling owns
+// failure backoff and network-change recovery at now. RefreshManual has no
+// background loop, and RefreshWhenExpired stays silent while local trust is
+// fresh (pre-grace), so failures in those states throttle explicit callers
+// without starting background polling.
+func (directory *Directory) backgroundMaintenanceActiveLocked(now time.Time) bool {
+	switch directory.config.RefreshMode {
+	case RefreshPeriodic:
+		return true
+	case RefreshWhenExpired:
+		return !directory.current.Usable(now, 0)
+	default:
+		return false
+	}
+}
+
 func (directory *Directory) nextPeriodicRefreshLocked(now time.Time) time.Time {
-	if directory.config.RefreshMode == RefreshWhenExpired && directory.current.Usable(now, 0) {
-		return directory.current.TrustedUntil(0)
+	switch directory.config.RefreshMode {
+	case RefreshManual:
+		return time.Time{}
+	case RefreshWhenExpired:
+		if directory.current.Usable(now, 0) {
+			return directory.current.TrustedUntil(0)
+		}
 	}
 	return now.Add(RefreshInterval)
 }
@@ -362,10 +383,17 @@ func (directory *Directory) TriggerRefresh() {
 	if directory.config.RefreshMode == RefreshManual || !directory.hasRefreshSource() {
 		return
 	}
-	if directory.refreshing != nil || directory.failures != 0 || !directory.earliestTrigger.Before(directory.nextRefresh) {
+	if directory.refreshing != nil || directory.failures != 0 {
 		return
 	}
-	directory.nextRefresh = directory.earliestTrigger
+	target := directory.earliestTrigger
+	if directory.explicitRetryAt.After(target) {
+		target = directory.explicitRetryAt
+	}
+	if !target.Before(directory.nextRefresh) {
+		return
+	}
+	directory.nextRefresh = target
 	directory.triggerPending = true
 	directory.notifySchedule()
 }
@@ -378,9 +406,11 @@ func (directory *Directory) NetworkChanged() {
 		directory.mu.Unlock()
 		return
 	}
+	now := directory.config.Now()
+	hadExplicitCooldown := now.Before(directory.explicitRetryAt)
+	directory.explicitRetryAt = time.Time{}
 	directory.networkGeneration++
 	directory.notifyChangeLocked()
-	now := directory.config.Now()
 	directory.unchangedTriggers = 0
 	if earliest := now.Add(MinimumBackoff); directory.earliestTrigger.After(earliest) {
 		directory.earliestTrigger = earliest
@@ -389,6 +419,12 @@ func (directory *Directory) NetworkChanged() {
 			directory.notifySchedule()
 		}
 	}
+	// A TriggerRefresh queued behind a prior explicit failure cooldown must not
+	// remain delayed by an outage from the previous network generation.
+	if hadExplicitCooldown && directory.triggerPending && directory.nextRefresh.After(directory.earliestTrigger) {
+		directory.nextRefresh = directory.earliestTrigger
+		directory.notifySchedule()
+	}
 	previousFailures := directory.failures
 	if previousFailures == 0 {
 		directory.mu.Unlock()
@@ -396,8 +432,11 @@ func (directory *Directory) NetworkChanged() {
 	}
 	directory.failures = 0
 	directory.triggerPending = false
-	directory.explicitRetryAt = time.Time{}
-	directory.nextRefresh = now
+	if directory.backgroundMaintenanceActiveLocked(now) {
+		directory.nextRefresh = now
+	} else {
+		directory.nextRefresh = directory.nextPeriodicRefreshLocked(now)
+	}
 	// Sink.Emit is strictly nonblocking; emit under mu so Close stays ordered after publication.
 	directory.emitBackoffReset(now, previousFailures)
 	directory.notifySchedule()
@@ -441,13 +480,15 @@ func (directory *Directory) emitRefreshCompleted(now time.Time, cursor nodedirec
 		return
 	}
 	fields := diagnostics.Fields{
-		"network":      diagnostics.Text(directory.config.Network),
-		"generation":   diagnostics.Uint(cursor.Generation),
-		"serial":       diagnostics.Uint(cursor.Serial),
-		"failures":     diagnostics.Uint(uint64(failures)),
-		"next_refresh": diagnostics.Text(nextRefresh.UTC().Format(time.RFC3339Nano)),
-		"refresh_id":   diagnostics.Uint(directory.refreshID),
-		"origin":       diagnostics.Text(string(directory.refreshing.origin)),
+		"network":    diagnostics.Text(directory.config.Network),
+		"generation": diagnostics.Uint(cursor.Generation),
+		"serial":     diagnostics.Uint(cursor.Serial),
+		"failures":   diagnostics.Uint(uint64(failures)),
+		"refresh_id": diagnostics.Uint(directory.refreshID),
+		"origin":     diagnostics.Text(string(directory.refreshing.origin)),
+	}
+	if !nextRefresh.IsZero() {
+		fields["next_refresh"] = diagnostics.Text(nextRefresh.UTC().Format(time.RFC3339Nano))
 	}
 	if err == nil && unchangedTriggers > 0 {
 		fields["unchanged_triggers"] = diagnostics.Uint(uint64(unchangedTriggers))

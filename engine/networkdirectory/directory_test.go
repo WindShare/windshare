@@ -638,23 +638,33 @@ func TestRefreshWhenExpiredSchedulesAtPreGraceExpiryAndBacksOffDuringGrace(t *te
 
 func TestRefreshManualSkipsBackgroundPollingWhileKeepingExplicitCallsUsable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		stream, err := diagnostics.NewStream(16, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		f := signing()
 		stale := f.envelope(t, 1, 1, 0)
 		fresh := f.envelope(t, 1, 2, 0)
+		start := time.Now()
 		config := f.config()
 		config.Embedded = stale
 		config.Mirrors = []string{"https://mirror.example/directory"}
 		config.RefreshMode = RefreshManual
+		config.Now = func() time.Time { return f.now.Add(time.Since(start)) }
+		config.Diagnostics = stream.Sink()
 		var calls atomic.Int32
+		var offline atomic.Bool
 		config.Fetch = func(*http.Request) ([]byte, error) {
 			calls.Add(1)
+			if offline.Load() {
+				return nil, errors.New("offline")
+			}
 			return fresh, nil
 		}
 		directory, err := New(config)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer directory.Close()
 		synctest.Wait()
 		if calls.Load() != 0 {
 			t.Fatalf("RefreshManual background fetches = %d, want 0", calls.Load())
@@ -669,12 +679,40 @@ func TestRefreshManualSkipsBackgroundPollingWhileKeepingExplicitCallsUsable(t *t
 		if lookup.Failure != nil || lookup.Refresh == nil {
 			t.Fatalf("RefreshManual poisoned LookupAliases: %+v", lookup)
 		}
+		// Explicit failures still throttle immediate repeats and clear on NetworkChanged.
+		offline.Store(true)
+		var failure *UnavailableError
+		if err := directory.Refresh(context.Background()); !errors.As(err, &failure) || failure.RetryAt.IsZero() {
+			t.Fatalf("offline explicit Refresh in RefreshManual = %v, want cooldown", err)
+		}
+		if err := directory.Refresh(context.Background()); !errors.As(err, &failure) || calls.Load() != 1 {
+			t.Fatalf("repeat explicit Refresh in RefreshManual bypassed cooldown: err=%v calls=%d", err, calls.Load())
+		}
+		offline.Store(false)
+		directory.NetworkChanged()
+		if !directory.RetryAt().IsZero() {
+			t.Fatalf("NetworkChanged did not clear RefreshManual cooldown: %v", directory.RetryAt())
+		}
 		if err := directory.Refresh(context.Background()); err != nil {
 			t.Fatalf("explicit Refresh in RefreshManual failed: %v", err)
 		}
 		snapshot, usable := directory.Snapshot()
-		if !usable || snapshot.Cursor().Serial != 2 || calls.Load() != 1 {
+		if !usable || snapshot.Cursor().Serial != 2 || calls.Load() != 2 {
 			t.Fatalf("after explicit Refresh: usable=%t serial=%d calls=%d", usable, snapshot.Cursor().Serial, calls.Load())
+		}
+		directory.Close()
+		stream.Close()
+		var sawCompleted int
+		for record := range stream.Records() {
+			if record.Name() == "network_directory_refresh_completed" {
+				sawCompleted++
+				if record.Payload().Get("next_refresh").Present() {
+					t.Fatalf("RefreshManual emitted next_refresh: %v", record.Payload())
+				}
+			}
+		}
+		if sawCompleted != 2 {
+			t.Fatalf("RefreshManual completed diagnostics = %d, want 2", sawCompleted)
 		}
 	})
 }
