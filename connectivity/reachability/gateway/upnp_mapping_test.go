@@ -280,9 +280,11 @@ func TestUPnPRetainedMappingCleanup(t *testing.T) {
 				actions = append(actions, action)
 				switch action {
 				case "AddPortMapping":
-					if originalMarker == "" {
-						originalMarker = args["NewPortMappingDescription"]
-					} else if originalMarker == args["NewPortMappingDescription"] {
+					marker := args["NewPortMappingDescription"]
+					switch originalMarker {
+					case "":
+						originalMarker = marker
+					case marker:
 						t.Error("renewal reused the initial marker")
 					}
 				case "GetSpecificPortMappingEntry":
