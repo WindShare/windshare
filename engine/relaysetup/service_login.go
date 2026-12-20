@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -13,22 +14,68 @@ import (
 	"github.com/windshare/windshare/core/urlhost"
 )
 
-const maximumInvitationBytes = 4096
-const loginLookupTimeout = 4 * time.Second
+const (
+	maximumInvitationBytes = 4096
+	loginLookupTimeout     = 4 * time.Second
+	loginLookupRetryDelay  = time.Second
+)
+
+type loginLookupResult string
+
+const (
+	loginHostAllowed    loginLookupResult = "allowed"
+	loginHostBlocked    loginLookupResult = "blocked_address"
+	loginDNSTemporary   loginLookupResult = "temporary_dns_failure"
+	loginDNSUnavailable loginLookupResult = "dns_unavailable"
+	loginLookupExpired  loginLookupResult = "lookup_deadline"
+)
 
 // The browser controls its own DNS and redirects. Screen every locally
 // returned address before offering an independent sign-in site.
-func (run *workflow) loginAvailable(ctx context.Context, hostname string) bool {
-	lookup, cancel := context.WithTimeout(ctx, loginLookupTimeout)
-	defer cancel()
-	addresses, err := run.dependencies.LookupIP(lookup, "ip", hostname)
-	if err != nil || len(addresses) == 0 {
-		return false
-	}
+func (run *workflow) lookupLoginHost(ctx context.Context, hostname string) loginLookupResult {
+	addresses, err := run.dependencies.LookupIP(ctx, "ip", hostname)
 	for _, ip := range addresses {
 		if !(publicdial.Policy{}).Permits(ip) {
-			return false
+			return loginHostBlocked
 		}
+	}
+	if dns, ok := errors.AsType[*net.DNSError](err); ok && !dns.IsNotFound && dns.Temporary() {
+		return loginDNSTemporary
+	}
+	if err != nil || len(addresses) == 0 {
+		return loginDNSUnavailable
+	}
+	return loginHostAllowed
+}
+
+func (run *workflow) loginAvailable(ctx context.Context, operationID string, page *url.URL) bool {
+	// An optional sign-in link gets one time budget, including the retry delay.
+	lookup, cancel := context.WithTimeout(ctx, loginLookupTimeout)
+	defer cancel()
+	if lookup.Err() != nil {
+		return false
+	}
+
+	attempts := 1
+	result := run.lookupLoginHost(lookup, page.Hostname())
+	if result == loginDNSTemporary && lookup.Err() == nil {
+		run.dependencies.Log.Info("relay_account_login_retry", "operation_id", operationID,
+			"login_host", page.Host, "attempt", attempts, "reason", result, "retry_after", loginLookupRetryDelay)
+		if err := run.dependencies.Wait(lookup, loginLookupRetryDelay); err == nil && lookup.Err() == nil {
+			attempts++
+			result = run.lookupLoginHost(lookup, page.Hostname())
+		}
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if lookup.Err() != nil {
+		result = loginLookupExpired
+	}
+	if result != loginHostAllowed {
+		run.dependencies.Log.Warn("relay_account_login_unavailable", "operation_id", operationID,
+			"login_host", page.Host, "attempts", attempts, "reason", result)
+		return false
 	}
 	return true
 }
@@ -117,7 +164,8 @@ func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, s
 
 	// Serialize callbacks even while polling and DNS are in flight together.
 	// Join the lookup before installing so it cannot resurrect an old approval.
-	lookup, cancel := context.WithCancel(ctx)
+	remaining := time.UnixMilli(enrolled.ExpiresAt).Sub(run.dependencies.Now())
+	lookup, cancel := context.WithTimeout(ctx, remaining)
 	var mu sync.Mutex
 	report := func(event Progress) {
 		mu.Lock()
@@ -137,12 +185,11 @@ func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, s
 	}
 	checks.Go(func() {
 		page, _ := url.Parse(d.origin)
-		available := run.loginAvailable(lookup, page.Hostname())
+		available := run.loginAvailable(lookup, pending.OperationID, page)
 		if lookup.Err() != nil {
 			return
 		}
 		if !available {
-			run.dependencies.Log.Warn("relay_account_login_unavailable", "operation_id", pending.OperationID, "login_host", login.Host)
 			run.emit(report, approval(&ServiceLogin{Status: LoginUnavailable}))
 			return
 		}

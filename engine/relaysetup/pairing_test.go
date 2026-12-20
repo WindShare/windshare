@@ -168,7 +168,7 @@ func TestInvalidConsoleOnlyBlocksPairing(t *testing.T) {
 }
 
 func TestOwnerClaimAndLoginLookupAreIndependent(t *testing.T) {
-	for _, winner := range []string{"owner", "login"} {
+	for _, winner := range []string{"owner", "owner during retry delay", "login"} {
 		t.Run(winner, func(t *testing.T) {
 			now := time.Unix(100, 0)
 			saved := prior()
@@ -187,16 +187,25 @@ func TestOwnerClaimAndLoginLookupAreIndependent(t *testing.T) {
 			defer cancel()
 			service := New(Dependencies{Store: &memoryStore{saved: saved}, Now: func() time.Time { return now },
 				LookupIP: func(ctx context.Context, _, host string) ([]netip.Addr, error) {
-					defer close(stopped)
 					if host != "accounts.example" || len(updates) != 1 || updates[0].UserCode != enrolled.UserCode || updates[0].ServiceLogin.Status != LoginChecking || updates[0].ServiceLogin.URL != "" {
 						t.Error("owner code must precede DNS")
 					}
+					if winner == "owner during retry delay" {
+						return nil, &net.DNSError{IsTemporary: true}
+					}
+					defer close(stopped)
 					close(checking)
 					if winner == "owner" {
 						<-ctx.Done()
 						return nil, ctx.Err()
 					}
 					return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+				},
+				Wait: func(ctx context.Context, _ time.Duration) error {
+					defer close(stopped)
+					close(checking)
+					<-ctx.Done()
+					return ctx.Err()
 				},
 				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
 					if req.URL.Path == "/api/enrollments/installed" {
@@ -233,7 +242,7 @@ func TestOwnerClaimAndLoginLookupAreIndependent(t *testing.T) {
 			if err != nil || result.CredentialID != "id" {
 				t.Fatal("owner claim blocked by lookup", err)
 			}
-			if winner == "owner" {
+			if winner != "login" {
 				if len(updates) != 1 {
 					t.Fatal("stale login appeared after claim")
 				}
