@@ -204,6 +204,23 @@ fn listed_node(key: [u8; 32], zone: Zone, region: &str) -> Node {
 }
 
 impl Authority<Memory, Clock> {
+    fn throttle(
+        &mut self,
+        source: &str,
+        scope: &str,
+        burst: u64,
+        refill_seconds: u64,
+    ) -> Result<()> {
+        self.throttle_all([(
+            scope,
+            admission::ThrottleTarget::Source(source),
+            Rate {
+                burst,
+                refill_seconds,
+            },
+        )])
+    }
+
     fn register(&mut self, source: &str, request: Registration) -> Result<Session> {
         let mut issuance = std::mem::take(&mut self.environment.work_issuance);
         let outcome = self.register_account(source, request, &mut issuance);
