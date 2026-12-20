@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -475,6 +476,85 @@ func TestGuestSetupSessionPairingLifecycle(t *testing.T) {
 		}
 		if len(stopped) != 1 || stopped[0].OperationID != "guest-unsettled" || reasons[0] != relaysetup.ApplicationShutdown {
 			t.Fatalf("shutdown lost cleanup for unsettled guest pairing: stopped=%+v reasons=%v", stopped, reasons)
+		}
+	})
+}
+
+func TestUnknownRecoveryIsNotPausedAndRetainsAcquiredPairing(t *testing.T) {
+	t.Run("corrupt_config_failure_is_not_paused_pairing", func(t *testing.T) {
+		store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+		if err := os.WriteFile(store.Path, []byte("{invalid"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		app := pairingApp(t, store, relaysetup.Dependencies{})
+		request := createRequest()
+		request.OperationID = "share:1"
+		if r := app.execute(request); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		awaitShare(t, app, "share:1", func(s Share) bool { return s.State == AwaitingConfiguration })
+		if r := app.execute(pairingRequest("broken-load", "share:1", "https://relay.example", "")); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		view := app.snapshot().Setup
+		if view.State != "failed" || view.Recovery != relaysetup.RecoveryUnknown || view.pausedPairing() ||
+			view.receipt.OperationID != "" || view.Error == nil || view.Error.ConfigFailure == nil {
+			t.Fatalf("unexpected setup view for corrupt config: %+v", view)
+		}
+		// Ending the owning share must not treat RecoveryUnknown as a paused pairing to wipe to idle.
+		app.mu.Lock()
+		app.clearEndedShareSetupLocked("share:1", Finished)
+		app.mu.Unlock()
+		if after := app.snapshot().Setup; after.State != "failed" || after.Recovery != relaysetup.RecoveryUnknown {
+			t.Fatalf("clearEndedShareSetupLocked cleared RecoveryUnknown as a paused pairing: %+v", after)
+		}
+	})
+
+	t.Run("storage_failure_during_key_switch_keeps_acquired_pairing_for_share_cancel", func(t *testing.T) {
+		store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+		var cancels atomic.Int32
+		relay := relayWithUnconfirmedInstallation(t, &cancels)
+		app := pairingApp(t, store, relaysetup.Dependencies{})
+		blockedPairingShare(t, app, "share:1")
+
+		if r := app.execute(pairingRequest("pause", "share:1", relay.URL, "")); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		paused := app.snapshot().Setup
+		if paused.Recovery != relaysetup.RecoveryContinue || paused.receipt.OperationID == "" {
+			t.Fatalf("expected paused pairing, got %+v", paused)
+		}
+
+		// Simulate a transient storage failure during explicit key replacement.
+		if err := os.WriteFile(store.Path, []byte("{invalid"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		req := pairingRequest("switch", "share:1", paused.RelayURL, "manual-key")
+		req.Setup.ReplaceSetupID = paused.ID
+		if r := app.execute(req); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		failed := app.snapshot().Setup
+		if failed.State != "failed" || failed.Recovery != relaysetup.RecoveryUnknown ||
+			failed.pausedPairing() || failed.receipt != paused.receipt {
+			t.Fatalf("unexpected failed switch view: %+v", failed)
+		}
+
+		// Once storage recovers, cancelling the owning share must still clean up the retained pairing.
+		if err := os.Remove(store.Path); err != nil {
+			t.Fatal(err)
+		}
+		if r := app.execute(Request{Command: "cancel", OperationID: "share:1"}); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		saved, err := (relaysetup.FileStore{Settings: store}).Load()
+		if err != nil || saved.PendingFor(relay.URL) != nil || cancels.Load() != 1 {
+			t.Fatalf("share cancellation lost acquired pairing after RecoveryUnknown: pending=%+v cancels=%d err=%v",
+				saved.PendingFor(relay.URL), cancels.Load(), err)
 		}
 	})
 }

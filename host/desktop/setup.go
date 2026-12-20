@@ -143,19 +143,8 @@ type SetupView struct {
 func (view SetupView) busy() bool { return view.State == "running" || view.State == "cancelling" }
 
 func (view SetupView) pausedPairing() bool {
-	if view.State != "failed" {
-		return false
-	}
-	switch view.Recovery {
-	case relaysetup.RecoveryRestart,
-		relaysetup.RecoveryBlocked,
-		relaysetup.RecoveryReplace,
-		relaysetup.RecoveryRevoke,
-		relaysetup.RecoveryRetryCancel:
-		return false
-	default:
-		return true
-	}
+	return view.State == "failed" &&
+		(view.Recovery == relaysetup.RecoveryContinue || view.Recovery == relaysetup.RecoveryCancel)
 }
 
 // Snapshot equality includes private fields. Keep per-attempt diagnostics

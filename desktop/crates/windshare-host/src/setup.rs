@@ -189,17 +189,10 @@ impl Setup {
     pub const fn is_paused_pairing(&self) -> bool {
         matches!(
             self,
-            Self::Failed { recovery, .. }
-                if !matches!(
-                    recovery,
-                    Some(
-                        SetupRecovery::Restart
-                            | SetupRecovery::Blocked
-                            | SetupRecovery::Replace
-                            | SetupRecovery::Revoke
-                            | SetupRecovery::RetryCancel
-                    )
-                )
+            Self::Failed {
+                recovery: Some(SetupRecovery::Continue | SetupRecovery::Cancel),
+                ..
+            }
         )
     }
 

@@ -46,12 +46,7 @@ fn key_advice_is_independent_of_the_recovery_action_and_error_code() {
 fn paused_pairing_remains_recoverable_without_blocking_quit_or_other_shares() {
     for owner in ["share:a", ""] {
         let context = pairing(owner);
-        for recovery in [
-            Some(SetupRecovery::Continue),
-            Some(SetupRecovery::Cancel),
-            Some(SetupRecovery::Unknown),
-            None,
-        ] {
+        for recovery in [Some(SetupRecovery::Continue), Some(SetupRecovery::Cancel)] {
             let model = Model {
                 setup: Setup::Failed {
                     context: context.clone(),
@@ -68,11 +63,46 @@ fn paused_pairing_remains_recoverable_without_blocking_quit_or_other_shares() {
             assert!(model.setup.can_configure(), "{recovery:?}");
             assert!(model.setup.configuration_blocker_for("share:b").is_none());
             assert!(model.can_cancel_current_setup(), "{recovery:?}");
+            assert_eq!(model.live_setup(), Some(&context), "{recovery:?}");
             assert!(!model.unfinished_work().has_setup(), "{recovery:?}");
             assert_eq!(model.setup_settlement(&context.id), None, "{recovery:?}");
             if recovery == Some(SetupRecovery::Continue) {
                 assert_eq!(model.setup.resumable_pairing(), Some(&context));
             }
+        }
+    }
+}
+
+#[test]
+fn unknown_and_missing_recovery_settle_without_offering_cancellation() {
+    for owner in ["share:a", ""] {
+        let context = pairing(owner);
+        let error = Failure::new("setup_failed", "storage unavailable");
+        for recovery in [Some(SetupRecovery::Unknown), None] {
+            let model = Model {
+                setup: Setup::Failed {
+                    context: context.clone(),
+                    recovery,
+                    suggest_access_key: false,
+                    error: error.clone(),
+                },
+                ..Model::default()
+            };
+
+            assert!(!model.setup.is_paused_pairing(), "{recovery:?}");
+            assert!(!model.setup.has_active_work(), "{recovery:?}");
+            assert!(model.setup.is_settled(), "{recovery:?}");
+            assert!(model.setup.can_configure(), "{recovery:?}");
+            assert!(model.setup.configuration_blocker_for("share:b").is_none());
+            assert!(!model.can_cancel_current_setup(), "{recovery:?}");
+            assert_eq!(model.live_setup(), None, "{recovery:?}");
+            assert!(!model.unfinished_work().has_setup(), "{recovery:?}");
+            assert_eq!(
+                model.setup_settlement(&context.id),
+                Some(crate::SetupSettlement::Failed(&error)),
+                "{recovery:?}"
+            );
+            assert!(model.setup.resumable_pairing().is_none(), "{recovery:?}");
         }
     }
 }

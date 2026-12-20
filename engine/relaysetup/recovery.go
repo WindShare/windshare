@@ -23,7 +23,9 @@ const (
 )
 
 // AllowsCleanup applies only to a receipt acquired by the caller. A revocation
-// retry still needs its receipt after the local pairing has been retired.
+// retry still needs its receipt after the local pairing has been retired, and
+// uncertain storage or admission failures preserve cleanup eligibility for any
+// non-empty receipt already acquired while remaining a no-op without a receipt.
 func (action RecoveryAction) AllowsCleanup() bool {
 	switch action {
 	case RecoveryRestart, RecoveryBlocked, RecoveryReplace:

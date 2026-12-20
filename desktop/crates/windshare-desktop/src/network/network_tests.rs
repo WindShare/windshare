@@ -697,18 +697,20 @@ fn settings_setup_banner_routes_share_scoped_live_setups_and_ignores_ended_pause
         None
     );
     for settled in [
-        SetupRecovery::Restart,
-        SetupRecovery::Blocked,
-        SetupRecovery::Replace,
-        SetupRecovery::Revoke,
+        Some(SetupRecovery::Restart),
+        Some(SetupRecovery::Blocked),
+        Some(SetupRecovery::Replace),
+        Some(SetupRecovery::Revoke),
+        Some(SetupRecovery::Unknown),
+        None,
     ] {
         let model = live_model(Setup::Failed {
             context: share_ctx.clone(),
-            recovery: Some(settled),
+            recovery: settled,
             suggest_access_key: false,
             error: failure("settled"),
         });
-        assert_eq!(settings_setup_banner(&model), None);
+        assert_eq!(settings_setup_banner(&model), None, "{settled:?}");
     }
 
     // Global setups and cancellation-blocking live share setups stay inline.
@@ -769,32 +771,21 @@ fn settings_setup_banner_routes_share_scoped_live_setups_and_ignores_ended_pause
         Some(SettingsSetupBanner::ReturnToShare(&share_ctx))
     );
 
-    for recovery in [
-        Some(SetupRecovery::Continue),
-        Some(SetupRecovery::Unknown),
-        None,
-    ] {
-        let model = live_model(Setup::Failed {
-            context: share_ctx.clone(),
-            recovery,
-            suggest_access_key: false,
-            error: failure("interrupted"),
-        });
-        assert!(settings_visible_setup(&model).is_none());
-        assert_eq!(
-            settings_setup_banner(&model),
-            Some(SettingsSetupBanner::ReturnToShare(&share_ctx))
-        );
-    }
+    let paused_share = live_model(Setup::Failed {
+        context: share_ctx.clone(),
+        recovery: Some(SetupRecovery::Continue),
+        suggest_access_key: false,
+        error: failure("interrupted"),
+    });
+    assert!(settings_visible_setup(&paused_share).is_none());
+    assert_eq!(
+        settings_setup_banner(&paused_share),
+        Some(SettingsSetupBanner::ReturnToShare(&share_ctx))
+    );
 
     // Once the owning share has ended (stopped, finished, or locally fenced),
     // paused pairings clear out of Settings while active cleanup remains inline.
-    for recovery in [
-        Some(SetupRecovery::Continue),
-        Some(SetupRecovery::Cancel),
-        Some(SetupRecovery::Unknown),
-        None,
-    ] {
+    for recovery in [Some(SetupRecovery::Continue), Some(SetupRecovery::Cancel)] {
         let paused = Setup::Failed {
             context: share_ctx.clone(),
             recovery,
@@ -899,4 +890,79 @@ fn settings_inline_feedback_preserves_revocation_pending_over_connection_problem
             .setup_failure_message(&model.setup, &feedback_error);
         assert_eq!(message, expected_zh, "problem={problem:?}");
     }
+}
+
+#[test]
+fn unknown_recovery_config_failure_settles_without_relay_scope_or_cancel_action() {
+    let mut config_error = failure("invalid config");
+    config_error.config_failure = Some(Box::new(windshare_host::ConfigFailure {
+        operation: windshare_host::ConfigAccessOp::Load,
+        kind: windshare_host::ConfigFailureKind::InvalidContent,
+        origin: windshare_host::ConfigPathOrigin::Default,
+        path: None,
+        field: None,
+        member: None,
+        reason: None,
+        reason_arg: None,
+    }));
+    let relay_url = "https://relay.example";
+    let mut context = global_context("setup:unknown-config");
+    context.relay_url = relay_url.into();
+    let model = Model {
+        setup: Setup::Failed {
+            context,
+            recovery: Some(SetupRecovery::Unknown),
+            suggest_access_key: false,
+            error: config_error.clone(),
+        },
+        ..Model::default()
+    };
+
+    assert!(!model.can_cancel_current_setup());
+    assert_eq!(model.live_setup(), None);
+    assert_eq!(settings_setup_banner(&model), None);
+    let Some(SetupSettlement::Failed(settled)) = model.setup_settlement("setup:unknown-config")
+    else {
+        panic!("expected RecoveryUnknown config failure to settle");
+    };
+    let tracked = TrackedSetup::relay(
+        "setup:unknown-config".into(),
+        RelayOperation::AddProfile,
+        relay_url.into(),
+    );
+    assert!(matches!(
+        DialogFeedback::from_failure(&model.setup, tracked, settled),
+        DialogFeedback::Failure { error, relay: None } if *error == config_error
+    ));
+
+    // Non-config RecoveryUnknown errors still settle scoped to the submitted relay.
+    let generic_error = failure("disk temporarily busy");
+    let mut generic_ctx = global_context("setup:unknown-generic");
+    generic_ctx.relay_url = relay_url.into();
+    let generic_model = Model {
+        setup: Setup::Failed {
+            context: generic_ctx,
+            recovery: Some(SetupRecovery::Unknown),
+            suggest_access_key: false,
+            error: generic_error.clone(),
+        },
+        ..Model::default()
+    };
+    let Some(SetupSettlement::Failed(settled)) =
+        generic_model.setup_settlement("setup:unknown-generic")
+    else {
+        panic!("expected RecoveryUnknown storage error to settle");
+    };
+    let tracked = TrackedSetup::relay(
+        "setup:unknown-generic".into(),
+        RelayOperation::AddProfile,
+        relay_url.into(),
+    );
+    assert!(matches!(
+        DialogFeedback::from_failure(&generic_model.setup, tracked, settled),
+        DialogFeedback::Failure { error, relay: Some(target) }
+            if *error == generic_error
+                && target.operation == RelayOperation::AddProfile
+                && target.url == relay_url
+    ));
 }
