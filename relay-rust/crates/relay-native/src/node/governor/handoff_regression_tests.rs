@@ -362,9 +362,11 @@ fn delayed_claims_on_a_full_writer_preserve_both_accounts_service() {
 fn later_allocation_cannot_claim_the_opening_wait_by_waking_first() {
     const RATE: u64 = 100_000;
     const FRAMES: [u64; 2] = [60_000, 500];
-    let first = FRAMES[0] * 1_000 / RATE;
-    let last = first + FRAMES[1] * 1_000 / RATE;
-    for order in [[0, 1], [1, 0]] {
+    const WINNER: usize = 0;
+    const WAITER: usize = 1;
+    let first = FRAMES[WINNER] * 1_000 / RATE;
+    let last = first + FRAMES[WAITER] * 1_000 / RATE;
+    let run = |order: [usize; 2], checkpoint: bool| {
         let start = Instant::now();
         let mut state = paced(start, RATE);
         let mut writers = [1, 2].map(|id| writer(&mut state, id));
@@ -383,15 +385,40 @@ fn later_allocation_cannot_claim_the_opening_wait_by_waking_first() {
         }
         assert_eq!(
             notifications,
-            [(first, writers[0].lane), (last, writers[1].lane)]
+            [(first, writers[WINNER].lane), (last, writers[WAITER].lane)]
         );
-        for i in order {
-            claim_backlogged(&mut writers[i], &mut state, sample(start, last), FRAMES[i]);
+        let at = sample(start, last);
+        let [early, late] = order;
+        claim_backlogged(&mut writers[early], &mut state, at, FRAMES[early]);
+        // A report can drain the winner's opening while the other task is
+        // still asleep. It must never confirm an unclaimed reservation.
+        let mut published = Vec::new();
+        if checkpoint {
+            published = state.checkpoint_priority(at);
+            if early == WAITER {
+                assert!(
+                    published.is_empty(),
+                    "billed the queue before the winner claimed"
+                );
+            }
         }
-        state.close_contention(sample(start, last));
+        claim_backlogged(&mut writers[late], &mut state, at, FRAMES[late]);
+        state.close_contention(at);
+        published.extend(state.pending_priority);
         assert_eq!(writers.map(|w| w.completed), FRAMES);
-        let billed = [1, 2].map(|id| charge_ms(&state.pending_priority, id));
-        assert_eq!(billed, [first, 0], "order={order:?}");
+        assert_eq!(
+            service_intervals(published),
+            [PrioritySpan {
+                account: [1; 16],
+                start_ms: START_MS,
+                end_ms: START_MS + first,
+            }],
+            "order={order:?} checkpoint={checkpoint}"
+        );
+    };
+    for order in [[WINNER, WAITER], [WAITER, WINNER]] {
+        run(order, false);
+        run(order, true);
     }
 }
 
@@ -447,7 +474,7 @@ fn an_empty_poll_cannot_make_repeated_overdue_credit_count_as_service() {
                 .iter()
                 .all(|&ms| ms >= CYCLES * (PERIOD - RESUME - FRAME_MS))
         );
-        (turns, billed)
+        (turns, service_intervals(state.pending_priority))
     };
     let reference = run(0);
     assert_eq!(run(1), reference);

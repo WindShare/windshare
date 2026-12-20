@@ -320,6 +320,18 @@ fn resume_after_half_second_outage_does_not_qualify_a_short_transfer() {
     assert_eq!(state.pending_priority, []);
 }
 
+fn service_intervals(mut spans: Vec<PrioritySpan>) -> Vec<PrioritySpan> {
+    // Batch boundaries are incidental. Joining only adjacent spans keeps
+    // duplicate charges visible even when a gap offsets them in the total.
+    spans.sort_unstable();
+    let mut coverage = Vec::new();
+    for span in spans {
+        assert!(span.start_ms < span.end_ms, "{span:?}");
+        span.append(&mut coverage);
+    }
+    coverage
+}
+
 fn charge_ms(spans: &[PrioritySpan], account: u8) -> u64 {
     spans
         .iter()
@@ -461,6 +473,9 @@ fn an_outage_before_the_first_turn_cannot_qualify_the_opening_wait() {
     state.close_contention(sample(start, 200));
     assert_eq!(state.pending_priority, []);
 }
+
+#[path = "equivalence_tests.rs"]
+mod equivalence_tests;
 
 #[path = "handoff_regression_tests.rs"]
 mod handoff_regression_tests;
