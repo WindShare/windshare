@@ -11,8 +11,9 @@ const LOGIN_FAILURE_SOURCE_RATE: Rate = Rate {
     refill_seconds: 60,
 };
 // Twice the single-source burst at the same refill rate so one attacking IP
-// can never drain an account below a full 10-attempt burst for another source,
-// while single-IP probing hits the source limit first for every username.
+// cannot drain an account below a full 10-attempt burst for another source
+// within a source-bucket rotation window, while single-IP probing hits the
+// source limit first for every username.
 const ACCOUNT_FAILURE_RATE: Rate = Rate {
     burst: 20,
     refill_seconds: 60,

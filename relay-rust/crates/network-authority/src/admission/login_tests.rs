@@ -212,3 +212,37 @@ fn username_conflict_source_limit_spans_callers_without_charging_the_owner() {
         .set_password("other", &owner, "available", &verifier)
         .unwrap();
 }
+
+#[test]
+fn exhausted_password_change_budget_hides_username_ownership_without_spending_conflicts() {
+    let mut authority = fixture();
+    let initial = test_verifier("initial");
+    let next = test_verifier("next");
+    let (_, secret) = seed_password_account(&mut authority, 1, "alice", &initial);
+    seed_password_account(&mut authority, 2, "bob", &initial);
+    // Start from full password-change and conflict budgets.
+    authority.environment.now += 60;
+
+    for i in 0..5 {
+        authority
+            .set_password(&format!("rot-{i}"), &secret, "alice", &next)
+            .unwrap();
+    }
+
+    authority.store.reset_reads();
+    let writes_before = authority.store.put_count;
+    for name in ["bob", "free"] {
+        assert_wait(authority.set_password("probe", &secret, name, &next), 60);
+        assert_eq!(authority.store.key_reads(&format!("username/{name}")), 0);
+    }
+    assert_eq!(authority.store.put_count, writes_before);
+
+    // Refilling one change slot leaves the full 10-conflict burst intact.
+    authority.environment.now += 60;
+    for _ in 0..10 {
+        assert!(matches!(
+            fault_of(authority.set_password("probe", &secret, "bob", &next)),
+            Fault::Denied { reason } if reason == "username_taken"
+        ));
+    }
+}

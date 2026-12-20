@@ -9,7 +9,6 @@ use crate::{
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 
 const ADMINISTRATOR_KEY: &str = "administrator";
 const ADMIN_SESSION_SECONDS: u64 = 12 * 60 * 60;
@@ -89,7 +88,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             |authority| {
                 let administrator = load::<Administrator>(&authority.store, ADMINISTRATOR_KEY)?
                     .ok_or(Fault::Invalid)?;
-                if !bool::from(digest(&name).ct_eq(&digest(&administrator.username))) {
+                if name != administrator.username {
                     return Ok(LoginTarget::Unknown);
                 }
                 Ok(LoginTarget::Found(administrator.password))

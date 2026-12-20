@@ -117,9 +117,10 @@ impl TokenBucket {
 }
 
 /// Verified rate-limit reservation ready to spend inside the same synchronous transaction.
-/// Can only be constructed after admission succeeds so empty buckets cannot be spent.
-#[must_use = "spend the reserved budget or drop it explicitly on a non-charging outcome"]
-struct CheckedBudget {
+/// Private fields guarantee construction only after admission succeeds so empty buckets
+/// cannot be spent.
+#[must_use = "spend the reserved budget via spend_budgets on a charging outcome"]
+pub struct CheckedBudget {
     key: String,
     bucket: TokenBucket,
     rate: Rate,
@@ -257,7 +258,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok((key, bucket))
     }
 
-    fn spend_budgets(
+    pub(crate) fn spend_budgets(
         &mut self,
         now: u64,
         budgets: impl IntoIterator<Item = CheckedBudget>,
@@ -270,7 +271,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(())
     }
 
-    fn checked_source(
+    pub(crate) fn checked_source(
         &self,
         scope: &str,
         source: &str,
@@ -289,18 +290,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(CheckedBudget { key, bucket, rate })
     }
 
-    pub(crate) fn check_throttle(
-        &self,
-        scope: &str,
-        target: ThrottleTarget<'_>,
-        rate: &Rate,
-    ) -> Result<()> {
-        let now = self.environment.now();
-        let (_, bucket) = self.load_bucket(scope, target, rate, now)?;
-        admit(scope, bucket.retry_after(rate, now))
-    }
-
-    fn checked_budgets<const N: usize>(
+    pub(crate) fn checked_budgets<const N: usize>(
         &self,
         now: u64,
         limits: [(&str, ThrottleTarget<'_>, Rate); N],
