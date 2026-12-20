@@ -20,6 +20,7 @@ func newSetupTransportService(t *testing.T, store Store, handler http.HandlerFun
 	service := New(Dependencies{Store: store})
 	// Preserve the default HTTP policy and exercise the production clock and retry wait.
 	service.dependencies.HTTP.(*http.Client).Transport = server.Client().Transport
+	service.dependencies.PublicHTTP.(*http.Client).Transport = server.Client().Transport
 	return service
 }
 

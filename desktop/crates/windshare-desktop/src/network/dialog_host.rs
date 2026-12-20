@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui::{App, Context, Window};
 use windshare_host::{
-    Failure, Model, Operation, PreferenceEdit, RelayOperation, SelectedRoot, Setup,
+    Failure, Model, Operation, PreferenceEdit, RelayAccess, RelayOperation, SelectedRoot, Setup,
     SetupSettlement, ShareState as HostShareState,
 };
 use windshare_ui::Icon;
@@ -38,7 +38,7 @@ impl DialogFeedback {
 }
 
 pub(super) fn revocation_pending_for(setup: &Setup, setup_id: &str) -> bool {
-    setup.revocation_pending() && setup.context().is_some_and(|ctx| ctx.id == setup_id)
+    setup.can_retry_revocation() && setup.context().is_some_and(|ctx| ctx.id == setup_id)
 }
 
 pub struct ShareDisplay {
@@ -52,7 +52,30 @@ pub struct OtherRunningSetup {
     pub share_name: Option<String>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum RelayAction {
+    Connect,
+    ReplacePairing(String),
+    Conflict,
+}
+
 impl SetupDialog {
+    pub(super) fn relay_action(&self, cx: &App) -> RelayAction {
+        let Some(pairing) = self.setup(cx).resumable_pairing() else {
+            return RelayAction::Connect;
+        };
+        if self.operation_id() != pairing.operation_id
+            || self.relay.read(cx).value().trim() != pairing.relay_url
+            || !matches!(self.page, SetupPage::Relay(op) if Some(op) == pairing.relay_operation)
+        {
+            return RelayAction::Conflict;
+        }
+        if self.access_key.read(cx).value().trim().is_empty() {
+            return RelayAction::Connect;
+        }
+        RelayAction::ReplacePairing(pairing.id.clone())
+    }
+
     pub fn submit(&mut self, cx: &mut Context<Self>) {
         if !self.is_preview()
             && (self.selection_disabled(cx)
@@ -74,6 +97,15 @@ impl SetupDialog {
                     return;
                 }
                 let access_key = self.access_key.read(cx).value().trim().to_owned();
+                let access = match self.relay_action(cx) {
+                    RelayAction::Conflict => return,
+                    RelayAction::ReplacePairing(replace_setup_id) => RelayAccess::ReplacePairing {
+                        replace_setup_id,
+                        access_key,
+                    },
+                    RelayAction::Connect if access_key.is_empty() => RelayAccess::Pair,
+                    RelayAction::Connect => RelayAccess::Key { access_key },
+                };
                 if let SetupSource::Native { host, operation_id } = &self.source {
                     let host = host.clone();
                     let operation_id = operation_id.clone();
@@ -83,7 +115,7 @@ impl SetupDialog {
                             &operation_id,
                             relay_operation,
                             relay_url,
-                            access_key,
+                            access,
                             cx,
                         )
                     }));
@@ -183,16 +215,6 @@ impl SetupDialog {
             self.in_flight_id = Some(setup_id);
         }
         cx.notify();
-    }
-
-    pub(super) fn approve_relay(&self, cx: &App) {
-        if let Setup::Running {
-            verification_url, ..
-        } = self.setup(cx)
-            && !verification_url.is_empty()
-        {
-            cx.open_url(verification_url);
-        }
     }
 
     pub(super) fn confirm_reauthorize_relay(
@@ -387,7 +409,7 @@ pub(super) fn dialog_close_action(
                 && setup_finished
                 && matches!(
                     &current.setup,
-                    Setup::Finished { context }
+                    Setup::Finished { context, .. }
                         if context.operation_id == operation_id
                             && context.relay_operation == Some(RelayOperation::AuthorizeDevice)
                             && context.relay_saved

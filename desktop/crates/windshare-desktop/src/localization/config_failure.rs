@@ -14,6 +14,26 @@ impl Language {
         if let Some(config) = failure.config_failure.as_deref() {
             return self.config_failure_error(config);
         }
+        if failure.code == "setup_damaged_record" {
+            return self.text(super::Text::DamagedPairingRecord).into();
+        }
+        if self == Self::SimplifiedChinese {
+            match failure.code.as_str() {
+                "setup_console_origin" => return "请使用公网 HTTPS 控制台，或与中转同源的局域网控制台。本机回环地址可以使用不同端口，但协议须一致。".into(),
+                "setup_console_address" => return "此控制台需要公网 HTTPS 地址。请检查网络，或使用已有访问密钥添加中转。".into(),
+                "setup_console_proxy" => return "通过当前代理无法确认控制台是否使用公网地址。请直连控制台，或使用已有访问密钥添加中转。".into(),
+                "setup_pending" => return "请先完成或取消已有配对。仅填写以下地址可继续配对。".into(),
+                "setup_superseded" => return "原配对已完成、取消或被替换，请核对当前中转设置。".into(),
+                "setup_timeout" => return "连接超时，请稍后重试。".into(),
+                "setup_dns" => return "无法解析服务地址，请检查地址和 DNS 设置。".into(),
+                "setup_refused" => return "服务拒绝连接，请检查服务是否已启动以及端口是否正确。".into(),
+                "setup_certificate" => return "无法验证服务的 TLS 证书。".into(),
+                "setup_handshake" => return "与服务建立 TLS 连接失败。".into(),
+                "setup_interrupted" => return "接收响应时连接中断，请重试。".into(),
+                "setup_unreachable" => return "无法连接服务，请检查地址和网络连接。".into(),
+                _ => {}
+            }
+        }
         self.engine_failure_message(failure)
             .unwrap_or_else(|| failure.message.clone())
     }

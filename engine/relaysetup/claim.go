@@ -3,7 +3,6 @@ package relaysetup
 import (
 	"context"
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -27,7 +26,7 @@ func (run *workflow) awaitCredential(ctx context.Context, pending *PendingSetup,
 			return Snapshot{}, errSettingsChangedWhilePending
 		}
 		var credential credentialResponse
-		err = run.call(ctx, http.MethodPost, endpoint(pending.ConsoleURL, "enrollments/claim"), claimant(pending), &credential)
+		err = run.post(ctx, pending.claimAuthority, "/claim", claimant(pending), &credential)
 		if err == nil {
 			if credential.ID == "" || credential.AccessKey == "" {
 				return Snapshot{}, errors.New("empty enrollment credential")

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,34 +64,36 @@ func (admin *accessAdmin) revoke(id string, terminate bool) {
 }
 
 func accessScenario(endpoint, console string) {
+	listener, err := url.Parse(endpoint)
+	check(err)
+	require(listener.Scheme == "http" && listener.Hostname() == "127.0.0.1", "Miniflare requires a loopback listener")
+	site, err := url.Parse(console)
+	check(err)
+	require(site.Scheme == "http" && site.Hostname() == "localhost" && site.Port() == listener.Port(), "expected Miniflare console listener")
 	admin := accessAdmin{origin: console}
 	admin.call("login", map[string]string{"password": os.Getenv("WINDSHARE_OWNER_PASSWORD")}, nil)
 	directory, err := os.MkdirTemp("", "windshare-access-client-")
 	check(err)
 	path := filepath.Join(directory, "configuration.json")
-	defer func() {
-		_ = os.Remove(path)
-		_ = os.Remove(path + ".lock")
-		_ = os.Remove(filepath.Join(path+".state", "setup"))
-		_ = os.Remove(path + ".state")
-		_ = os.Remove(directory)
-	}()
+	defer os.RemoveAll(directory)
 	baseURL := strings.TrimSuffix(endpoint, v2.WebSocketPath)
 	store := relaysetup.FileStore{Settings: relayconfig.FileStore{Path: path}}
 	service := relaysetup.New(relaysetup.Dependencies{Store: store})
 	installed, err := service.Run(context.Background(), relaysetup.Request{
-		URL:        baseURL,
-		DeviceName: "Enrolled device",
-		Operation:  relaysetup.AuthorizeDevice,
+		URL:                  baseURL,
+		DeviceName:           "Enrolled device",
+		TrustedConsoleOrigin: console,
+		Operation:            relaysetup.AuthorizeDevice,
 	}, func(progress relaysetup.Progress) {
-		if progress.Stage == "approval_required" {
-			admin.call("enrollments/approve", map[string]string{"enrollment_id": progress.EnrollmentID, "user_code": progress.UserCode}, nil)
+		if progress.Approval != nil {
+			admin.call("enrollments/approve", map[string]string{"enrollment_id": progress.EnrollmentID, "user_code": progress.Approval.UserCode}, nil)
 		}
 	})
 	check(err)
 	saved, err := store.Load()
 	check(err)
 	require(saved.Pending == nil && len(saved.Profiles) == 1 && len(saved.ActiveRelays) == 1, "automatic setup did not commit private selection")
+	require(saved.ConsoleApprovals.Allows(baseURL, console), "separate console was not remembered")
 	require(saved.Profiles[0].ManagedTurn, "automatic setup did not record advertised managed TURN capability")
 	first := managedCredential{AccessKey: saved.Profiles[0].AccessKey}
 	first.Credential.ID = installed.CredentialID

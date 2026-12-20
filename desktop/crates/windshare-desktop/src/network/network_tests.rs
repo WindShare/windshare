@@ -22,6 +22,7 @@ fn global_context(id: &str) -> SetupContext {
         relay_operation: Some(RelayOperation::AddProfile),
         relay_saved: false,
         relay_removed: false,
+        isolated_records: 0,
     }
 }
 
@@ -71,7 +72,10 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
     let mut context = global_context("setup:2");
     context.relay_saved = true;
     let mut finished = Model {
-        setup: Setup::Finished { context },
+        setup: Setup::Finished {
+            context,
+            revocation_pending: false,
+        },
         ..Model::default()
     };
     finished.preferences.relays.push(SavedRelay {
@@ -91,11 +95,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     let running_global = Model {
         setup: Setup::Running {
             context: global_context("setup:4"),
-            stage: "discover".into(),
-            verification_url: String::new(),
-            user_code: String::new(),
-            guest_available: false,
-            service_login: None,
+            step: windshare_host::SetupStep::Discovering,
         },
         ..Model::default()
     };
@@ -109,6 +109,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     let mut finished_global = Model {
         setup: Setup::Finished {
             context: finished_ctx,
+            revocation_pending: false,
         },
         ..Model::default()
     };
@@ -141,11 +142,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     let running_share = Model {
         setup: Setup::Running {
             context: share_context.clone(),
-            stage: "discover".into(),
-            verification_url: String::new(),
-            user_code: String::new(),
-            guest_available: false,
-            service_login: None,
+            step: windshare_host::SetupStep::Discovering,
         },
         ..Model::default()
     };
@@ -222,6 +219,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     let global_removed = Model {
         setup: Setup::Finished {
             context: global_removed_ctx,
+            revocation_pending: false,
         },
         ..Model::default()
     };
@@ -242,6 +240,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     let share_removed = Model {
         setup: Setup::Finished {
             context: share_removed_ctx,
+            revocation_pending: false,
         },
         ..Model::default()
     };
@@ -255,7 +254,10 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     let mut saved_ctx = global_context("setup:12");
     saved_ctx.relay_saved = true;
     let saved = Model {
-        setup: Setup::Finished { context: saved_ctx },
+        setup: Setup::Finished {
+            context: saved_ctx,
+            revocation_pending: false,
+        },
         ..Model::default()
     };
     assert!(relay_removed_toast(&share_removed, &saved).is_none());
@@ -320,11 +322,7 @@ fn blocked_share_dialog_does_not_adopt_another_shares_running_setup() {
     let model = Model {
         setup: Setup::Running {
             context,
-            stage: "discover".into(),
-            verification_url: String::new(),
-            user_code: String::new(),
-            guest_available: false,
-            service_login: None,
+            step: windshare_host::SetupStep::Discovering,
         },
         setup_request: SetupRequest::Pending {
             id: "setup:7".into(),
@@ -582,6 +580,7 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
             operations: vec![operation_with_state("op:1", ended_state)],
             setup: Setup::Finished {
                 context: auth_ctx.clone(),
+                revocation_pending: false,
             },
             ..Model::default()
         };
@@ -630,6 +629,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
     assert_eq!(
         settings_setup_banner(&Setup::Finished {
             context: share_ctx.clone(),
+            revocation_pending: false,
         }),
         None
     );
@@ -651,11 +651,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
     // Global setups and cancellation-blocking share setups stay inline.
     let global_running = Setup::Running {
         context: global_context("setup:21"),
-        stage: "discover".into(),
-        verification_url: String::new(),
-        user_code: String::new(),
-        guest_available: false,
-        service_login: None,
+        step: windshare_host::SetupStep::Discovering,
     };
     assert_eq!(
         settings_setup_banner(&global_running),
@@ -690,11 +686,15 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
     // return card without adopting the setup into Settings' inline feedback.
     let share_running = Setup::Running {
         context: share_ctx.clone(),
-        stage: "approval".into(),
-        verification_url: "https://relay.example/approve".into(),
-        user_code: "ABCD-1234".into(),
-        guest_available: false,
-        service_login: None,
+        step: windshare_host::SetupStep::AwaitingApproval {
+            approval: Box::new(windshare_host::DeviceApproval {
+                source: windshare_host::ApprovalSource::New,
+                verification_url: "https://relay.example/approve".into(),
+                user_code: "ABCD-1234".into(),
+                guest_available: false,
+                service_login: None,
+            }),
+        },
     };
     assert!(settings_visible_setup(&share_running).is_none());
     assert_eq!(

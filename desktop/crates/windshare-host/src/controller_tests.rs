@@ -443,7 +443,7 @@ fn cancel_setup_rejects_superseded_failed_setup_while_retry_is_pending() {
         "share:1",
         RelayOperation::AddProfile,
         "https://relay.example".into(),
-        String::new(),
+        RelayAccess::Pair,
     );
     let _ = receiver.try_recv().unwrap();
 
@@ -476,7 +476,7 @@ fn cancel_setup_rejects_superseded_failed_setup_while_retry_is_pending() {
         "share:1",
         RelayOperation::AddProfile,
         "https://relay.example".into(),
-        String::new(),
+        RelayAccess::Pair,
     );
     assert!(matches!(
         receiver.try_recv().unwrap(),
@@ -504,7 +504,7 @@ fn running_setup_clears_pending_configure_and_remains_cancellable() {
         "share:1",
         RelayOperation::AddProfile,
         "https://relay.example".into(),
-        String::new(),
+        RelayAccess::Pair,
     );
     let _ = receiver.try_recv().unwrap();
 
@@ -563,8 +563,14 @@ fn guest_setup_marks_pending_blocks_duplicates_and_keeps_cancel_available() {
             "id": "setup:1",
             "operation_id": "share:1",
             "relay_url": "https://relay.example",
-            "verification_url": "https://console.example/approve",
-            "guest_available": false
+            "step": {
+                "kind": "awaiting_approval",
+                "approval": {
+                    "source": "new", "user_code": "PAIR",
+                    "verification_url": "https://console.example/approve",
+                    "guest_available": false
+                }
+            }
         }
     }))
     .unwrap();
@@ -583,8 +589,14 @@ fn guest_setup_marks_pending_blocks_duplicates_and_keeps_cancel_available() {
             "id": "setup:1",
             "operation_id": "share:1",
             "relay_url": "https://relay.example",
-            "verification_url": "https://console.example/approve",
-            "guest_available": true
+            "step": {
+                "kind": "awaiting_approval",
+                "approval": {
+                    "source": "new", "user_code": "PAIR",
+                    "verification_url": "https://console.example/approve",
+                    "guest_available": true
+                }
+            }
         }
     }))
     .unwrap();
@@ -633,8 +645,14 @@ fn guest_setup_local_rejection_routes_to_setup_request_without_global_feedback()
             "state": "running",
             "id": "setup:1",
             "relay_url": "https://relay.example",
-            "verification_url": "https://console.example/approve",
-            "guest_available": true
+            "step": {
+                "kind": "awaiting_approval",
+                "approval": {
+                    "source": "new", "user_code": "PAIR",
+                    "verification_url": "https://console.example/approve",
+                    "guest_available": true
+                }
+            }
         }
     }))
     .unwrap();

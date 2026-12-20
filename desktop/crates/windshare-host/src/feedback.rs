@@ -60,6 +60,7 @@ pub enum HostAction {
     ResumeShare(String),
     UseSavedSettings(String),
     SwitchRelay(String),
+    ConfirmConsole(String),
     Browse(String),
     DismissPageError(String),
     CloseSession,
@@ -300,6 +301,9 @@ impl Command {
             Self::Stop { operation_id, .. } => Action(HostAction::Stop(operation_id.clone())),
             Self::Cancel { operation_id } => Action(HostAction::Cancel(operation_id.clone())),
             Self::Resume { operation_id } => Action(HostAction::ResumeShare(operation_id.clone())),
+            Self::ConfirmConsole { setup_id } => {
+                Action(HostAction::ConfirmConsole(setup_id.clone()))
+            }
             Self::UseSavedSettings { operation_id } => {
                 Action(HostAction::UseSavedSettings(operation_id.clone()))
             }

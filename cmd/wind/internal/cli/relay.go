@@ -1,14 +1,20 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
+
+	"golang.org/x/term"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -18,8 +24,8 @@ import (
 // Relay synopses are the single source of truth shared between `wind relay`
 // help and top-level `wind` usage so subcommands cannot drift out of sync.
 const (
-	relayAddSynopsis        = command.Name + " relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser]"
-	relayOnboardSynopsis    = command.Name + " relay onboard <url> [--name <device>] [--no-browser]"
+	relayAddSynopsis        = command.Name + " relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]"
+	relayOnboardSynopsis    = command.Name + " relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]"
 	relayPreferenceSynopsis = command.Name + " relay list | mode <automatic|selected> | enable|disable|remove <url> | community <on|off> | frontend <url|default>"
 	relayCancelSynopsis     = command.Name + " relay cancel <url>"
 )
@@ -131,6 +137,9 @@ func newRelaySetupFlagSet(operation string) (*command.FlagSet, *relaySetupComman
 			Name: "access-key", Placeholder: "key", Usage: "save this relay access key",
 		})
 	}
+	flags.StringVar(&cmd.request.TrustedConsoleOrigin, "", command.Option{
+		Name: "trust-console", Placeholder: "origin", Usage: "require this exact console origin for pairing, including retries",
+	})
 	hostname, _ := os.Hostname()
 	flags.BoolVar(&cmd.noBrowser, false, command.Option{Name: "no-browser", Usage: "display the approval URL without opening a browser"})
 	flags.StringVar(&cmd.request.DeviceName, relaysetup.DefaultDeviceName(hostname), command.Option{
@@ -158,6 +167,18 @@ func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySe
 		app.writeCompleteLine("Choose one of --access-key and --anonymous.")
 		return relaySetupCommand{}, requestParseUsageFailure
 	}
+	if flags.WasSet("trust-console") {
+		if cmd.request.Anonymous || cmd.request.AccessKey != "" {
+			app.writeCompleteLine("--trust-console is only available for browser pairing.")
+			return relaySetupCommand{}, requestParseUsageFailure
+		}
+		origin, err := relaysetup.ParseConsoleOrigin(cmd.request.TrustedConsoleOrigin)
+		if err != nil {
+			app.writeCompleteLine("--trust-console requires a public HTTPS or loopback origin.")
+			return relaySetupCommand{}, requestParseUsageFailure
+		}
+		cmd.request.TrustedConsoleOrigin = origin
+	}
 	cmd.request.URL = address
 	return *cmd, requestParseReady
 }
@@ -180,24 +201,40 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		return ExitFailure
 	}
 	defer app.closeCommandApplication(closeApp, &code)
+	setup.request.ConfirmConsole = app.confirmRelayConsole
 	current, err := app.application.StartRelaySetup(ctx, setup.request)
 	if err != nil {
 		return app.writeRelaySetupFailure(err)
 	}
+	var shownEnrollment string
 	for observation := range current.Observations() {
-		if event, ok := observation.Event.(engine.RelaySetupProgress); ok && event.Stage == "approval_required" {
-			app.presentRelayApproval(ctx, event, setup.noBrowser)
+		event, ok := observation.Event.(engine.RelaySetupProgress)
+		if !ok || event.Approval == nil {
+			continue
 		}
+		// The account lookup can finish after the owner code was printed.
+		if shownEnrollment == event.EnrollmentID {
+			app.presentServiceLogin(event.Approval.ServiceLogin)
+			continue
+		}
+		app.presentRelayApproval(ctx, *event.Approval, setup.noBrowser)
+		shownEnrollment = event.EnrollmentID
 	}
 	result, err := current.Wait(context.Background())
 	if err != nil {
 		return app.writeRelaySetupFailure(err)
 	}
+	if issues := result.Value.IsolatedRecords; len(issues) != 0 {
+		for _, issue := range issues {
+			app.writeCompleteLine("Skipped pairing record %s (%s).", issue.Path, issue.Reason)
+		}
+		app.writeCompleteLine("Check your relay consoles and revoke unused device credentials. After review, move the listed files to a private backup outside the setup directory.")
+	}
 	if result.Err != nil {
 		code := app.writeRelaySetupFailure(result.Err)
 		// A concrete input error takes precedence over cancellation: retrying
 		// the unchanged command would fail again.
-		if code != ExitUsage && (ctx.Err() != nil || errors.Is(result.Err, relaysetup.ErrRevocationPending)) {
+		if code != ExitUsage && setupNeedsHint(ctx, result.Err) {
 			app.writeRelaySetupHint(result.Err)
 		}
 		return code
@@ -229,22 +266,57 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 	return ExitOK
 }
 
-func (app *App) presentRelayApproval(ctx context.Context, event engine.RelaySetupProgress, noBrowser bool) {
+func (app *App) confirmRelayConsole(ctx context.Context, prompt relaysetup.ConsoleConfirmation) error {
+	app.writeCompleteLine("Relay: %s", prompt.RelayBaseURL)
+	app.writeCompleteLine("Authorization website: %s", prompt.ConsoleOrigin)
+	app.writeCompleteLine("Device name: %q", prompt.DeviceName)
+	input, inOK := app.Stdin.(*os.File)
+	output, outOK := app.Stderr.(*os.File)
+	if !inOK || !outOK || !term.IsTerminal(int(input.Fd())) || !term.IsTerminal(int(output.Fd())) {
+		return fmt.Errorf("%w; verify the website, then retry with --trust-console %s", relaysetup.ErrConsoleConfirmation, prompt.ConsoleOrigin)
+	}
+	if err := app.stderrLines().WritePrompt(ctx, "Send this device name and remember the website after pairing? [y/N] "); err != nil {
+		return err
+	}
+	const answerLimit = 32
+	answer, err := commandinput.ReadLine(ctx, bufio.NewReader(io.LimitReader(input, answerLimit)))
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "y", "yes":
+		return ctx.Err()
+	default:
+		return errors.New("console authorization cancelled")
+	}
+}
+
+func (app *App) presentServiceLogin(login *relaysetup.ServiceLogin) {
+	if login == nil {
+		return
+	}
+	switch login.Status {
+	case relaysetup.LoginChecking:
+		app.writeCompleteLine("Checking account sign-in. The node owner can already approve this code.")
+	case relaysetup.LoginUnavailable:
+		app.writeCompleteLine("Account sign-in is unavailable. You can still approve as the node owner.")
+	case relaysetup.LoginAvailable:
+		app.writeCompleteLine("Sign in with %s: %s", login.Host, login.URL)
+	}
+}
+
+func (app *App) presentRelayApproval(ctx context.Context, event relaysetup.DeviceApproval, noBrowser bool) {
 	if event.GuestAvailable {
 		app.writeCompleteLine("For guest access, interrupt this command and run %s relay add --anonymous with the same relay address.", command.Name)
 	}
+	app.presentServiceLogin(event.ServiceLogin)
 	if event.ServiceLogin != nil {
-		// Match Desktop: when both service-account sign-in and owner approval
-		// are available, display the discovered login host and let the user
-		// choose instead of auto-opening one destination.
-		app.writeCompleteLine("Sign in with %s: %s", event.ServiceLogin.Host, event.ServiceLogin.URL)
-		app.writeCompleteLine("Or pair as node owner: %s", event.VerificationURL)
-		app.writeCompleteLine("Device code: %s", event.UserCode)
-		return
+		app.writeCompleteLine("Pair as node owner: %s", event.VerificationURL)
+	} else {
+		app.writeCompleteLine("Approve this device: %s", event.VerificationURL)
 	}
-	app.writeCompleteLine("Approve this device: %s", event.VerificationURL)
 	app.writeCompleteLine("Device code: %s", event.UserCode)
-	if !noBrowser && app.openBrowser != nil {
+	if !noBrowser && event.Source == relaysetup.ApprovalNew && event.ServiceLogin == nil && app.openBrowser != nil {
 		if err := app.openBrowser(ctx, event.VerificationURL); err != nil && ctx.Err() == nil {
 			app.writeCompleteLine("Open the approval URL on another device and confirm the code.")
 		}
@@ -253,6 +325,9 @@ func (app *App) presentRelayApproval(ctx context.Context, event engine.RelaySetu
 
 func (app *App) writeRelaySetupFailure(err error) int {
 	app.writeCompleteLine("relay setup: %v", err)
+	if errors.Is(err, relaysetup.ErrConsoleMismatch) {
+		app.writeCompleteLine("Verify the console address with the relay owner before changing --trust-console.")
+	}
 	if errors.Is(err, relaysetup.ErrInvalidDeviceName) {
 		app.writeCompleteLine("Choose another device name with --name.")
 		return ExitUsage
@@ -288,10 +363,34 @@ func offeredFrontendHint(offered string, windows bool) (string, bool) {
 	return "Use your receiver website: " + relayActionCommand("frontend", target), true
 }
 
+func setupNeedsHint(ctx context.Context, err error) bool {
+	failure, ok := errors.AsType[*relaysetup.SetupError](err)
+	if !ok {
+		return false
+	}
+	switch failure.Recovery.Action {
+	case relaysetup.RecoveryContinue, relaysetup.RecoveryBlocked, relaysetup.RecoveryCancel, relaysetup.RecoveryRevoke:
+		return true
+	default:
+		return ctx.Err() != nil
+	}
+}
+
 func (app *App) writeRelaySetupHint(err error) {
 	var failure *relaysetup.SetupError
 	if !errors.As(err, &failure) {
 		return
+	}
+	if failure.Recovery.Action == relaysetup.RecoveryContinue {
+		cancel := relayActionCommand("cancel", relayURLCommandArg(failure.Recovery.RelayURL, hostShellIsWindows()))
+		switch {
+		case errors.Is(err, relaysetup.ErrConsoleMismatch):
+			app.writeCompleteLine("Setup is still saved. To abandon it, run %s", cancel)
+			return
+		case errors.Is(err, relaysetup.ErrConsoleProxy), errors.Is(err, relaysetup.ErrPublicAddress), errors.Is(err, relaysetup.ErrDenied):
+			app.writeCompleteLine("Repeat the command to continue pairing. Before using relay add --access-key, cancel the saved pairing with: %s", cancel)
+			return
+		}
 	}
 	app.writeCompleteLine("%s", interruptedRelaySetupHint(failure.Recovery, hostShellIsWindows()))
 }

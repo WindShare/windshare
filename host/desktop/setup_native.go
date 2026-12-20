@@ -65,7 +65,7 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 	}
 	current, err := setup.engine.StartRelaySetup(ctx, engine.RelaySetupRequest{
 		URL: input.RelayURL, Anonymous: input.Anonymous, Operation: input.RelayOperation, AccessKey: input.AccessKey,
-		DeviceName: setup.defaultDeviceName(),
+		DeviceName: setup.defaultDeviceName(), ConfirmConsole: input.confirmConsole, ReplaceOperationID: input.replaceOperationID,
 	})
 	if err != nil {
 		return result, err
@@ -76,15 +76,23 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 		}
 	}
 	settled, err := current.Wait(context.Background())
+	result.IsolatedRecords = len(settled.Value.IsolatedRecords)
 	if err == nil {
 		err = settled.Err
 	}
 	if err == nil {
 		result.RelayURL, result.RelaySaved = settled.Value.RelayURL, true
-	} else {
-		var failure *relaysetup.SetupError
-		if errors.As(err, &failure) && failure.Recovery.Action != relaysetup.RecoveryBlocked {
-			result.RelayURL = failure.Recovery.RelayURL
+		result.RevocationPending = settled.Value.RevocationPending
+		return result, nil
+	}
+	if failure, ok := errors.AsType[*relaysetup.SetupError](err); ok {
+		result.RelayURL = failure.Recovery.RelayURL
+		if failure.Recovery.Action == relaysetup.RecoveryContinue {
+			// Discovery may advertise an equivalent spelling. Keep the address
+			// the user submitted so clients need no URL normalization of their own.
+			result.RelayURL = input.RelayURL
+		}
+		if failure.Recovery.Action != relaysetup.RecoveryBlocked {
 			result.receiptID = failure.Recovery.OperationID
 		}
 	}

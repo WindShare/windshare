@@ -51,6 +51,7 @@ type recoveryStore struct {
 	request  Request
 	recovery Recovery
 	ownedID  string
+	isolated []RecordIssue
 }
 
 func (store *recoveryStore) Load() (Snapshot, error) {
@@ -60,7 +61,7 @@ func (store *recoveryStore) Load() (Snapshot, error) {
 	} else {
 		// Only the initial load may adopt an existing enrollment. A later
 		// read can observe a new operation at exactly the same relay address.
-		if store.recovery.Action == RecoveryUnknown && saved.Pending != nil && saved.Pending.matches(store.request) {
+		if store.recovery.Action == RecoveryUnknown && saved.Pending.matches(store.request) {
 			store.ownedID = saved.Pending.OperationID
 		}
 		store.observe(saved)
@@ -93,6 +94,7 @@ func (store *recoveryStore) Update(ctx context.Context, change func(*Snapshot) e
 }
 
 func (store *recoveryStore) observe(saved Snapshot) {
+	store.isolated = saved.isolated
 	pending := saved.Pending
 	if pending == nil {
 		store.recovery = Recovery{Action: RecoveryRestart, RelayURL: store.request.URL}

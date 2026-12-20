@@ -252,39 +252,49 @@ fn cancel_setup_ignores_stale_failure_until_acknowledged() {
 }
 
 #[test]
-fn deferred_revocation_settles_cancel_without_reserving_setup() {
-    let (shared, mut pending) = pending_create();
-    shared.update(|draft| {
-        draft.write().setup_request = crate::SetupRequest::Pending {
-            id: "setup:1".into(),
-            operation_id: "share:a".into(),
-            kind: crate::SetupRequestKind::Cancel { acknowledged: true },
-        };
-    });
-    let deferred = serde_json::json!({
-        "version": 1,
-        "snapshot": {
-            "session_id": "session",
-            "revision": 1,
-            "shares": [],
-            "setup": {
-                "state": "failed",
-                "id": "setup:1",
-                "operation_id": "share:a",
-                "recovery": "revoke",
-                "error": { "code": "setup_revocation_pending", "message": "offline" }
+fn terminal_failures_settle_acknowledged_cancel_without_reserving_setup() {
+    for (recovery, code, can_retry_cancel) in [
+        ("restart", "setup_damaged_record", false),
+        ("revoke", "setup_revocation_pending", true),
+    ] {
+        let (shared, mut pending) = pending_create();
+        shared.update(|draft| {
+            draft.write().setup_request = crate::SetupRequest::Pending {
+                id: "setup:1".into(),
+                operation_id: "share:a".into(),
+                kind: crate::SetupRequestKind::Cancel { acknowledged: true },
+            };
+        });
+        let settled = serde_json::json!({
+            "version": 1,
+            "snapshot": {
+                "session_id": "session",
+                "revision": 1,
+                "shares": [],
+                "setup": {
+                    "state": "failed",
+                    "id": "setup:1",
+                    "operation_id": "share:a",
+                    "recovery": recovery,
+                    "error": { "code": code, "message": "cleanup failed" }
+                }
             }
-        }
-    });
-    receive(&shared, &mut pending, &deferred.to_string()).unwrap();
-    let model = Arc::clone(&shared.model.lock().unwrap());
-    assert!(!model.setup_pending());
-    assert!(model.setup.can_configure("share:b"));
-    assert!(model.can_cancel_setup("setup:1"));
-    assert!(matches!(
-        model.setup_settlement("setup:1"),
-        Some(crate::SetupSettlement::Failed(_))
-    ));
+        });
+        receive(&shared, &mut pending, &settled.to_string()).unwrap();
+        let model = Arc::clone(&shared.model.lock().unwrap());
+        assert!(!model.setup_pending(), "{recovery}");
+        assert!(!model.unfinished_work().has_setup(), "{recovery}");
+        assert!(model.setup.can_configure("share:b"), "{recovery}");
+        assert_eq!(
+            model.can_cancel_setup("setup:1"),
+            can_retry_cancel,
+            "{recovery}"
+        );
+        assert!(matches!(
+            model.setup_settlement("setup:1"),
+            Some(crate::SetupSettlement::Failed(error)) if error.code == code
+        ));
+    }
 }
 
 #[test]
@@ -377,8 +387,14 @@ fn guest_setup_errors_route_through_setup_request_without_global_feedback() {
                 "state": "running",
                 "id": "setup:1",
                 "relay_url": "https://relay.example",
-                "verification_url": "https://console.example/approve",
-                "guest_available": true
+                "step": {
+                    "kind": "awaiting_approval",
+                    "approval": {
+                        "source": "new", "user_code": "PAIR",
+                        "verification_url": "https://console.example/approve",
+                        "guest_available": true
+                    }
+                }
             }
         }
     });
@@ -470,8 +486,14 @@ fn guest_setup_pending_clears_when_approval_clears_or_setup_is_superseded() {
                 "state": "running",
                 "id": "setup:1",
                 "relay_url": "https://relay.example",
-                "verification_url": "https://console.example/approve",
-                "guest_available": true
+                "step": {
+                    "kind": "awaiting_approval",
+                    "approval": {
+                        "source": "new", "user_code": "PAIR",
+                        "verification_url": "https://console.example/approve",
+                        "guest_available": true
+                    }
+                }
             }
         }
     });
@@ -494,10 +516,15 @@ fn guest_setup_pending_clears_when_approval_clears_or_setup_is_superseded() {
             "setup": {
                 "state": "running",
                 "id": "setup:1",
-                "stage": "slow_down",
                 "relay_url": "https://relay.example",
-                "verification_url": "https://console.example/approve",
-                "guest_available": true
+                "step": {
+                    "kind": "awaiting_approval",
+                    "approval": {
+                        "source": "new", "user_code": "PAIR",
+                        "verification_url": "https://console.example/approve",
+                        "guest_available": true
+                    }
+                }
             }
         }
     });
@@ -514,9 +541,8 @@ fn guest_setup_pending_clears_when_approval_clears_or_setup_is_superseded() {
             "setup": {
                 "state": "running",
                 "id": "setup:1",
-                "stage": "guest",
-                "relay_url": "https://relay.example",
-                "guest_available": false
+                "step": {"kind": "guest"},
+                "relay_url": "https://relay.example"
             }
         }
     });

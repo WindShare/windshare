@@ -472,7 +472,7 @@ impl Model {
         }
         if matches!(
             &self.setup,
-            Setup::Finished { context } | Setup::Cancelled { context } if context.id == setup_id
+            Setup::Finished { context, .. } | Setup::Cancelled { context } if context.id == setup_id
         ) {
             return false;
         }
@@ -487,7 +487,7 @@ impl Model {
                 crate::SetupRequestKind::Configure | crate::SetupRequestKind::Guest
             );
         }
-        (self.setup.unfinished() || self.setup.revocation_pending())
+        (self.setup.unfinished() || self.setup.can_retry_revocation())
             && !matches!(self.setup, Setup::Cancelling { .. })
             && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }
@@ -502,15 +502,7 @@ impl Model {
         if setup_id.is_empty() || self.setup_pending() {
             return false;
         }
-        matches!(
-            &self.setup,
-            Setup::Running {
-                context,
-                verification_url,
-                guest_available: true,
-                ..
-            } if context.id == setup_id && !verification_url.is_empty()
-        )
+        self.setup.offers_guest() && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }
 
     pub fn can_guest_current_setup(&self) -> bool {
@@ -666,25 +658,12 @@ impl Model {
                     | (
                         Setup::Running { .. } | Setup::Failed { .. } | Setup::CancelFailed { .. },
                         crate::SetupRequestKind::Configure,
-                    )
-                    | (
-                        Setup::Running {
-                            guest_available: false,
-                            ..
-                        }
-                        | Setup::Cancelling { .. }
-                        | Setup::Failed { .. }
-                        | Setup::CancelFailed { .. },
-                        crate::SetupRequestKind::Guest,
-                    )
-                    | (
-                        Setup::CancelFailed { .. }
-                        | Setup::Failed {
-                            recovery: Some(crate::SetupRecovery::Revoke),
-                            ..
-                        },
-                        crate::SetupRequestKind::Cancel { acknowledged: true },
                     ) => true,
+                    (setup, crate::SetupRequestKind::Cancel { acknowledged: true }) => {
+                        // CancelFailed must release the request so the user can retry cleanup.
+                        matches!(setup, Setup::CancelFailed { .. }) || !setup.unfinished()
+                    }
+                    (setup, crate::SetupRequestKind::Guest) => !setup.offers_guest(),
                     _ => false,
                 };
                 if clear {
