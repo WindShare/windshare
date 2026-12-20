@@ -102,6 +102,13 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 		lease, fallback, err := client.install(operation, request, result.external)
 		if err != nil {
 			switch fallback {
+			case skipUnreachableService:
+				if operation.Err() != nil {
+					return r.Lease{}, operation.Err()
+				}
+				// A failed dial after a successful probe does not invalidate
+				// the confirmed service for other endpoints.
+				client.trace(request, "upnp-write-not-sent", err)
 			case discardService:
 				candidates.invalidateCached(client.Service)
 				client.trace(request, "upnp-service-rejected", err)

@@ -18,9 +18,7 @@ func (u *UPnP) install(ctx context.Context, request r.Request, external netip.Ad
 	}
 	write := u.reservePort(ctx, request)
 	switch classifyWrite(write.err) {
-	case writeNotSent:
-		return r.Lease{}, noInstallFallback, write.err
-	case writeRejected:
+	case writeNotSent, writeRejected:
 		return r.Lease{}, fallbackForCreation(write.err), write.err
 	case writeUncertain:
 		u.trace(request, "upnp-write-unconfirmed", write.err)

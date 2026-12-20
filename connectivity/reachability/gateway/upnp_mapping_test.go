@@ -61,16 +61,82 @@ func TestUPnPAlternateRequiresConfirmedVacancy(t *testing.T) {
 	}
 }
 
-func TestAutoUPnPReconcilesUncertainFixedPort(t *testing.T) {
+func TestAutoUPnPUnsentCreation(t *testing.T) {
 	dialFailure := &url.Error{Op: "Post", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}
+	for _, tc := range []struct {
+		name, serviceType, action string
+		cancel                    bool
+	}{
+		{"fixed port", WANIPv1, "AddPortMapping", false},
+		{"automatic port", WANIPv2, "AddAnyPortMapping", false},
+		{"IPv6 pinhole", WANIPv6Firewall, "AddPinhole", false},
+		{"caller canceled", WANIPv1, "AddPortMapping", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			route := testUPnPRoute()
+			req := request()
+			backup := service(WANPPP)
+			if tc.serviceType == WANIPv6Firewall {
+				req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
+				backup = service(WANIPv6Firewall)
+			}
+			backup.URL = "http://192.168.1.1:8081/backup"
+			var attempts int
+			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					publish([]Service{service(tc.serviceType), backup})
+					return nil
+				},
+				HTTP: func(httpReq *http.Request) (*http.Response, error) {
+					if httpReq.URL.String() == backup.URL {
+						if tc.cancel {
+							t.Error("used backup after cancellation")
+						}
+						return successfulMapping(httpReq), nil
+					}
+					action, _ := readSOAPRequest(t, httpReq)
+					switch action {
+					case "GetExternalIPAddress", "GetFirewallStatus":
+						return successfulMapping(httpReq), nil
+					case tc.action:
+						attempts++
+						if tc.cancel {
+							cancel()
+						}
+						return nil, dialFailure
+					case "GetSpecificPortMappingEntry":
+						t.Error("queried an existing rule after an unsent write")
+						return installedMapping("0"), nil
+					default:
+						t.Errorf("unexpected primary action %s", action)
+						return nil, r.ErrInvalid
+					}
+				},
+			}
+			lease, err := auto.Create(ctx, req)
+			if attempts != 1 {
+				t.Fatal("primary creation attempts", attempts)
+			}
+			if tc.cancel {
+				if !errors.Is(err, context.Canceled) || lease.External.IsValid() {
+					t.Fatal(lease, err)
+				}
+			} else if err != nil || !lease.External.IsValid() || lease.Token.(autoToken).service.URL != backup.URL {
+				t.Fatal(lease, err)
+			}
+		})
+	}
+}
+
+func TestAutoUPnPReconcilesUncertainFixedPort(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
 		writeErr              error
 		reply                 func(string) (*http.Response, error)
 		wantLease, wantDelete bool
 	}{
-		{"dial failed before permanent rule", dialFailure, func(string) (*http.Response, error) { return installedMapping("0"), nil }, false, false},
-		{"dial failed before finite rule", dialFailure, func(string) (*http.Response, error) { return installedMapping("120"), nil }, false, false},
 		{"matching finite rule", nil, func(id string) (*http.Response, error) { return describedMapping("120", id), nil }, true, false},
 		{"lost response", io.ErrUnexpectedEOF, func(id string) (*http.Response, error) { return describedMapping("120", id), nil }, true, false},
 		{"matching permanent rule", nil, func(id string) (*http.Response, error) { return describedMapping("0", id), nil }, false, true},
@@ -117,10 +183,7 @@ func TestAutoUPnPReconcilesUncertainFixedPort(t *testing.T) {
 				},
 			}
 			lease, err := auto.Create(t.Context(), request())
-			want := []string{"GetExternalIPAddress", "AddPortMapping"}
-			if tc.writeErr != dialFailure {
-				want = append(want, "GetSpecificPortMappingEntry")
-			}
+			want := []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}
 			if tc.wantDelete {
 				want = append(want, "DeletePortMapping")
 			}

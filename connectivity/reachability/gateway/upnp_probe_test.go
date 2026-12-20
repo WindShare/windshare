@@ -40,7 +40,7 @@ func TestAutoUPnPCachedProbeBudget(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				route := testUPnPRoute()
-				var scans, probes, writes atomic.Int32
+				var scans, probes, writes, verifications atomic.Int32
 				auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
 					discover: func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						delay := tc.rediscovery
@@ -66,6 +66,10 @@ func TestAutoUPnPCachedProbeBudget(t *testing.T) {
 							}
 						case strings.Contains(action, "AddPortMapping"):
 							writes.Add(1)
+						case strings.Contains(action, "GetSpecificPortMappingEntry"):
+							verifications.Add(1)
+						default:
+							t.Errorf("unexpected SOAP request %s", action)
 						}
 						if err := waitForGateway(req.Context(), delay); err != nil {
 							return nil, err
@@ -73,7 +77,7 @@ func TestAutoUPnPCachedProbeBudget(t *testing.T) {
 						return successfulMapping(req), nil
 					},
 				}
-				for _, protocol := range []r.Protocol{r.UDP, r.TCP} {
+				for i, protocol := range []r.Protocol{r.UDP, r.TCP} {
 					req := request()
 					req.Endpoint.Protocol = protocol
 					start := time.Now()
@@ -87,9 +91,13 @@ func TestAutoUPnPCachedProbeBudget(t *testing.T) {
 					if elapsed := time.Since(start); err != nil || elapsed != want {
 						t.Fatalf("protocol=%v after %v (want %v): %v", protocol, elapsed, want, err)
 					}
+					completed := int32(i + 1)
+					if probes.Load() != completed || writes.Load() != completed || verifications.Load() != completed {
+						t.Fatalf("after %d mappings: probes=%d writes=%d verifications=%d", completed, probes.Load(), writes.Load(), verifications.Load())
+					}
 				}
-				if scans.Load() != tc.wantScans || probes.Load() != 2 || writes.Load() != 2 {
-					t.Fatalf("scans=%d probes=%d writes=%d", scans.Load(), probes.Load(), writes.Load())
+				if scans.Load() != tc.wantScans {
+					t.Fatalf("scans=%d want %d", scans.Load(), tc.wantScans)
 				}
 			})
 		})

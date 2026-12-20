@@ -22,6 +22,10 @@ func successfulMapping(req *http.Request) *http.Response {
 		return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>")
 	case strings.Contains(action, "GetSpecificPortMappingEntry"):
 		return installedMapping("120")
+	case strings.Contains(action, "GetFirewallStatus"):
+		return soapReply(req, "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>1</InboundPinholeAllowed>")
+	case strings.Contains(action, "AddPinhole"):
+		return soapReply(req, "<UniqueID>77</UniqueID>")
 	default:
 		return soapReply(req, "")
 	}

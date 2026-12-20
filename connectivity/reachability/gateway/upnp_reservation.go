@@ -18,14 +18,21 @@ const (
 	tryFixedPort
 	retryPortConflict
 	skipServiceForMapping
+	skipUnreachableService
 	discardService
 )
 
-// Only a rejected creation can authorize another write. Renewals also use
-// AddPortMapping, but must keep the existing service and external port.
+// Only an unsent or explicitly rejected creation can authorize another write.
+// Renewals must stay on their original service and external port.
 func fallbackForCreation(err error) installFallback {
+	if err == nil || errors.Is(err, errUnauthorized) || errors.Is(err, context.Canceled) {
+		return noInstallFallback
+	}
+	if errors.Is(err, errRequestNotSent) {
+		return skipUnreachableService
+	}
 	f, ok := errors.AsType[*SOAPFault](err)
-	if !ok || f.StatusCode != http.StatusInternalServerError || errors.Is(err, errUnauthorized) {
+	if !ok || f.StatusCode != http.StatusInternalServerError {
 		return noInstallFallback
 	}
 	switch f.Action {
