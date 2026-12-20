@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -274,6 +275,41 @@ func TestNativeRevocationFailureAllowsAnotherRelay(t *testing.T) {
 	saved, err := store.Load()
 	if err != nil || cancellations.Load() != 1 || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "other-key" {
 		t.Fatalf("replacement did not commit independently: %v", err)
+	}
+}
+
+func TestProxyFailureDuringCancellationRetainsRevocationAndReason(t *testing.T) {
+	var cancellations atomic.Int32
+	relay := relayWithUnconfirmedInstallation(t, &cancellations)
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+	setup := newTestNativeSetup(t, store)
+	result, err := setup.run(t.Context(), SetupInput{RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}, nil)
+	if err == nil || result.receiptID == "" {
+		t.Fatal("expected an unconfirmed installation")
+	}
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer proxy.Close()
+	address, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := relaysetup.FileStore{Settings: store}
+	cancel := relaysetup.New(relaysetup.Dependencies{
+		Store:   files,
+		Network: relaysetup.NewNetwork(&http.Transport{Proxy: http.ProxyURL(address)}),
+	})
+	app, _, _ := fixture(t)
+	app.deps.cancelSetup = cancel.CancelOperation
+	app.finishSetupCancellation(result.receiptID)
+	view := app.snapshot().Setup
+	if view.Recovery != relaysetup.RecoveryRevoke || view.Error == nil || view.Error.Code != "setup_proxy_auth" {
+		t.Fatal("lost proxy diagnosis during revocation", view)
+	}
+	if err := setup.cancel(t.Context(), result.receiptID); !errors.Is(err, relaysetup.ErrRevocationPending) || cancellations.Load() != 1 {
+		t.Fatal("original revocation was not available for retry", err)
 	}
 }
 

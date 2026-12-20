@@ -30,7 +30,7 @@ func TestNativeDiscoveryVerifiesEndpointAndUsesLocalKeyAdmission(t *testing.T) {
 			envelope := signNativeFixture(t, descriptor)
 			store := &memoryStore{saved: prior()}
 			service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-				HTTP: fakeHTTP(func(request *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(request *http.Request) (*http.Response, error) {
 					if request.URL.Path != "/.well-known/windshare" {
 						t.Fatalf("native setup attempted enrollment: %s", request.URL)
 					}
@@ -110,7 +110,7 @@ func TestNativeOwnerEnrollmentAndGuestCancellation(t *testing.T) {
 	claims := 0
 	role := relayprofile.Owner
 	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-		HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.Path {
 			case "/.well-known/windshare":
 				return response(200, envelope)
@@ -193,7 +193,7 @@ func TestNativeAlreadyDisabledOwnerEnrollmentPausesEligibilityAndManualKeyUsesSe
 	// Enrolling an owner device on an already-disabled native relay must immediately
 	// pause community eligibility and stage the one-time community pause notice.
 	ownerSettings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
-	ownerService := New(Dependencies{Store: FileStore{Settings: ownerSettings}, Now: func() time.Time { return now }, HTTP: httpStub})
+	ownerService := New(Dependencies{Store: FileStore{Settings: ownerSettings}, Now: func() time.Time { return now }, Network: Network{client: httpStub}})
 	if _, err := ownerService.Run(t.Context(), Request{URL: address, Operation: AddProfile, DeviceName: "laptop"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestNativeAlreadyDisabledOwnerEnrollmentPausesEligibilityAndManualKeyUsesSe
 	// Installing a manual access key on the same disabled native relay must store
 	// Role=Service, exclude it from OwnedNative(), and never pause community access.
 	manualSettings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
-	manualService := New(Dependencies{Store: FileStore{Settings: manualSettings}, Now: func() time.Time { return now }, HTTP: httpStub})
+	manualService := New(Dependencies{Store: FileStore{Settings: manualSettings}, Now: func() time.Time { return now }, Network: Network{client: httpStub}})
 	if _, err := manualService.Run(t.Context(), Request{URL: address, AccessKey: "manual-service-key", Operation: AddProfile}, nil); err != nil {
 		t.Fatal(err)
 	}

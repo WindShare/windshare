@@ -78,7 +78,7 @@ func TestIsolatedRecordsDoNotBlockAnotherRelay(t *testing.T) {
 					return nil, nil
 				}
 			})
-			service := New(Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: client,
+			service := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: Network{client: client},
 				Log: slog.New(slog.NewJSONHandler(&logs, nil))})
 			result, err := service.Run(t.Context(), Request{URL: relay, Operation: AddProfile,
 				DeviceName: "Desktop", Anonymous: scenario.guest, AccessKey: scenario.key}, nil)
@@ -124,7 +124,7 @@ func TestBadRecordsDoNotDisplaceValidPairingOrRevocation(t *testing.T) {
 	}
 	calls := 0
 	offline := errors.New("offline")
-	deps := Dependencies{Store: store, HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+	deps := Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 		calls++
 		if r.URL.Host != "private.example" || r.URL.Path != "/api/enrollments/cancel" {
 			t.Fatal("unexpected request", r.URL)
@@ -167,7 +167,7 @@ func TestValidPairingResumesWithDamagedSibling(t *testing.T) {
 	writeSetupRecord(t, store, other, []byte("{"))
 	var confirmed int
 	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-		HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host != "private.example" {
 				t.Fatal("unexpected relay", r.URL)
 			}
@@ -192,7 +192,7 @@ func TestIsolatedRecordCannotBeCancelledOrOverwritten(t *testing.T) {
 	pending := pendingCredential(time.Now()).Pending
 	store := setupFile(t, pending)
 	writeSetupRecord(t, store, pending.OperationID, []byte(`{"stage":"installing","data":{}}`))
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 		t.Fatal("contacted an unverified destination")
 		return nil, nil
 	})})

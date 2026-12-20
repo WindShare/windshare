@@ -50,7 +50,7 @@ func TestSetupReportsMalformedDiscoveryAddressDetail(t *testing.T) {
 				t.Parallel()
 				service := New(Dependencies{
 					Store: &memoryStore{},
-					HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+					Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 						t.Errorf("unexpected network discovery request for %q: %s", test.entered, req.URL)
 						return nil, errors.New("unexpected request")
 					}),
@@ -94,7 +94,7 @@ func TestDiscoveryRejectsMalformedRemoteRelayURLAsServerMismatch(t *testing.T) {
 			store := &memoryStore{}
 			service := New(Dependencies{
 				Store: store,
-				HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 					return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": test.advertised})
 				}),
 			})
@@ -137,7 +137,7 @@ func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *test
 			service := New(Dependencies{
 				Store: store,
 				Now:   func() time.Time { return now },
-				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					t.Errorf("unexpected network request %s", req.URL)
 					return nil, errors.New("unexpected request")
 				}),
@@ -168,7 +168,7 @@ func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *test
 	store := &memoryStore{saved: prior()}
 	service := New(Dependencies{
 		Store: store,
-		HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 			t.Errorf("manual key with routing query should skip network discovery: %s", req.URL)
 			return nil, errors.New("unexpected request")
 		}),
@@ -221,7 +221,7 @@ func TestDiscoveryUsesCanonicalOriginAndClassifiesRequestUsageErrors(t *testing.
 			var gotURL string
 			service := New(Dependencies{
 				Store: &memoryStore{},
-				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					gotURL = req.URL.String()
 					return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": tc.entered})
 				}),

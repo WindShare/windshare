@@ -84,6 +84,7 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 	pending := saved.Pending
 	run.emit(progress, Progress{Stage: StageInstalling, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID})
 	var response struct{}
+	waitForRetry := run.pollingRetry(ctx, pending, progress, 0)
 	for {
 		current, err := run.dependencies.Store.Load()
 		if err != nil {
@@ -98,12 +99,7 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 		if err == nil {
 			break
 		}
-		stage, retryDelay, ok := transientFailure(err)
-		if !ok {
-			return Result{}, err
-		}
-		run.emit(progress, Progress{Stage: stage, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID, RetryAfter: retryDelay})
-		if err := run.dependencies.Wait(ctx, retryDelay); err != nil {
+		if err := waitForRetry(err); err != nil {
 			return Result{}, err
 		}
 	}

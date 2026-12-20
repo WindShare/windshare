@@ -39,7 +39,7 @@ func TestOverlappingEnrollmentRequests(t *testing.T) {
 			}
 			requests, claims, confirmations := 0, 0, 0
 			deps := Dependencies{Store: store, Now: func() time.Time { return now }}
-			deps.HTTP = fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			deps.Network.client = fakeHTTP(func(r *http.Request) (*http.Response, error) {
 				switch r.URL.Path {
 				case "/.well-known/windshare":
 					return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: relay})
@@ -91,7 +91,7 @@ func TestConcurrentInstallationAcknowledgementsCommitOnce(t *testing.T) {
 			installs++
 		}
 	}
-	deps.HTTP = fakeHTTP(func(r *http.Request) (*http.Response, error) {
+	deps.Network.client = fakeHTTP(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/api/enrollments/installed" {
 			t.Fatal(r.URL)
 		}
@@ -118,7 +118,7 @@ func TestLateEnrollmentCannotReviveCancelledRequest(t *testing.T) {
 		saved.Pending = pending
 		store := &memoryStore{saved: saved}
 		deps := Dependencies{Store: store, Now: func() time.Time { return now }}
-		deps.HTTP = fakeHTTP(func(r *http.Request) (*http.Response, error) {
+		deps.Network.client = fakeHTTP(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path != "/api/enrollments" {
 				t.Fatal(r.URL)
 			}

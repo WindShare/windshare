@@ -233,28 +233,6 @@ func (failure *relayIdentityError) Error() string {
 	return fmt.Sprintf("%s; the relay advertises relay_url %q", relayIdentityMismatchMessage, failure.advertised)
 }
 
-// transientFailure classifies failures that polling loops should back off and
-// retry, mapping transport outages and 5xx responses onto the same progress
-// stage while preserving distinct error types for callers and logs.
-func transientFailure(err error) (stage string, delay time.Duration, ok bool) {
-	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
-		if !proxy.temporary() {
-			return "", 0, false
-		}
-		return codeTemporarilyUnavailable, defaultRetryDelay, true
-	}
-	if _, ok := errors.AsType[*transportError](err); ok {
-		return codeTemporarilyUnavailable, defaultRetryDelay, true
-	}
-	if statusErr, ok := errors.AsType[*serverStatusError](err); ok {
-		return codeTemporarilyUnavailable, statusErr.delay(), true
-	}
-	if failure, ok := errors.AsType[*apiFailure](err); ok && failure.temporary() {
-		return failure.ErrorCode, failure.delay(), true
-	}
-	return "", 0, false
-}
-
 func logFailure(logger *slog.Logger, message string, err error, attrs ...any) {
 	if detail, ok := failureDiagnosticAttr(err); ok {
 		attrs = append(attrs, detail)
@@ -377,7 +355,7 @@ type discovery struct {
 	AccountLoginPage string                       `json:"account_login_page"`
 }
 
-func (r routedRequest) call(out any) error {
+func (r routedRequest) exchange(out any) error {
 	ctx, method := r.req.Context(), r.req.Method
 	response, err := r.client.Do(r.req)
 	if err != nil {
@@ -439,7 +417,7 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	// RFC 8615: WindShare discovery lives at origin root even for subpath mounts.
 	parsed.Path, parsed.RawPath = "/.well-known/windshare", ""
 	var raw json.RawMessage
-	constraint, err := run.dependencies.fetchDiscovery(ctx, parsed, &raw)
+	constraint, err := run.dependencies.Network.fetchDiscovery(ctx, parsed, &raw)
 	if err != nil {
 		return result, err
 	}

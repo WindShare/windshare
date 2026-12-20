@@ -48,7 +48,7 @@ func TestOptionalLoginDoesNotBlockNativeSetup(t *testing.T) {
 				t.Fatal(r.URL)
 				return nil, nil
 			})
-			service := New(Dependencies{Store: store, HTTP: client, Now: func() time.Time { return now }, LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
+			service := New(Dependencies{Store: store, Network: Network{client: client}, Now: func() time.Time { return now }, LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
 				t.Fatal("invalid login triggered a lookup")
 				return nil, nil
 			}})
@@ -91,7 +91,7 @@ func TestExplicitConsoleConstraintPrecedesResumeAndRevocation(t *testing.T) {
 			}
 			store := &memoryStore{saved: saved}
 			client := fakeHTTP(func(r *http.Request) (*http.Response, error) { t.Fatal("unexpected request", r.URL); return nil, nil })
-			service := New(Dependencies{Store: store, HTTP: client, PublicHTTP: client})
+			service := New(Dependencies{Store: store, Network: Network{client: client, public: client}})
 			_, err := service.Run(t.Context(), Request{Operation: AuthorizeDevice, URL: pending.RelayURL, TrustedConsoleOrigin: "https://other.example"}, func(Progress) { t.Fatal("stale approval published") })
 			if !errors.Is(err, ErrConsoleMismatch) || store.saved.Pending != saved.Pending || len(store.saved.revocations) != len(saved.revocations) {
 				t.Fatal(err)
@@ -119,12 +119,12 @@ func TestInitialDialFailureReleasesSetupForManualImport(t *testing.T) {
 				},
 				Dial: func(context.Context, string, string) (net.Conn, error) { return nil, offline },
 			}
-			service := New(Dependencies{Store: store, PublicHTTP: public.Client(), HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: Network{public: public.Client(), client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Host != "relay.example" {
 					return nil, errors.New("offline")
 				}
 				return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: console})
-			})})
+			})}})
 			_, err := service.Run(t.Context(), Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop", TrustedConsoleOrigin: console}, nil)
 			if !errors.Is(err, tc.want) || store.saved.Pending != nil || setupRecovery(t, err).Action != RecoveryRestart {
 				t.Fatal(err, store.saved.Pending)
@@ -143,7 +143,7 @@ func TestInvalidConsoleOnlyBlocksPairing(t *testing.T) {
 	descriptor["console_url"], descriptor["public_relay"] = "https://console.internal", serviceauthority.RelayAnonymous
 	envelope := signNativeFixture(t, descriptor)
 	store := &memoryStore{saved: prior()}
-	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodGet || r.URL.Host != "node.example" {
 			t.Fatal("unexpected pairing request", r.URL)
 		}
@@ -207,7 +207,7 @@ func TestOwnerClaimAndLoginLookupAreIndependent(t *testing.T) {
 					<-ctx.Done()
 					return ctx.Err()
 				},
-				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					if req.URL.Path == "/api/enrollments/installed" {
 						select {
 						case <-stopped:

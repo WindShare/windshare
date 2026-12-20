@@ -147,7 +147,7 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 		if err != nil {
 			return err
 		}
-		if _, err := run.dependencies.proxyFor(req); err != nil {
+		if _, err := run.dependencies.Network.proxyFor(req); err != nil {
 			return err
 		}
 		source = "interactive"
@@ -174,7 +174,7 @@ func (authority claimAuthority) consoleDestination() (destination, error) {
 	if err != nil {
 		return destination{}, err
 	}
-	if authority.RelayConstraint != userNetwork && authority.RelayConstraint != publicOnly {
+	if authority.RelayConstraint != userNetwork && authority.RelayConstraint != publicOnDirectDial {
 		return destination{}, ErrInvalidDestination
 	}
 	if authority.ApprovedConsoleOrigin != d.requiredGrant() {
@@ -189,7 +189,7 @@ func (d destination) directConstraint(relay addressConstraint) addressConstraint
 		return relay
 	}
 	if d.publicDelegation() {
-		return publicOnly
+		return publicOnDirectDial
 	}
 	return userNetwork
 }

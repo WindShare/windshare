@@ -373,6 +373,9 @@ func setupFailure(err error) *Failure {
 	if problem := relaysetup.ConnectionProblemOf(err); problem != "" {
 		return failure("setup_"+string(problem), err)
 	}
+	if errors.Is(err, relaysetup.ErrRevocationPending) {
+		return failure("setup_revocation_pending", err)
+	}
 	return failure("setup_failed", err)
 }
 
@@ -481,7 +484,7 @@ func (a *Application) finishSetupCancellation(operationID string) {
 	case errors.Is(err, relaysetup.ErrRevocationPending):
 		a.setup.State = "failed"
 		a.setup.Recovery = relaysetup.RecoveryRevoke
-		a.setup.Error = failure("setup_revocation_pending", err)
+		a.setup.Error = setupFailure(err)
 	default:
 		a.setup.State = "cancel_failed"
 		a.setup.Recovery = relaysetup.RecoveryRetryCancel

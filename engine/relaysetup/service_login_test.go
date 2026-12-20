@@ -27,7 +27,7 @@ func TestLoopbackAccountLoginSurvivesPairingResume(t *testing.T) {
 			t.Error("loopback login triggered a public address check")
 			return nil, nil
 		},
-		HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.String() {
 			case relay + "/.well-known/windshare":
 				return response(200, envelope)
@@ -159,7 +159,7 @@ func observeLoginDNS(t *testing.T, answers []loginDNSAnswer) ServiceLogin {
 			}
 			return answer.addresses, answer.err
 		},
-		HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path != "/api/enrollments/claim" {
 				t.Fatal("unexpected request", r.URL)
 			}

@@ -46,7 +46,7 @@ func TestRestrictedSetupRejectsInvalidDeviceNameBeforeEnrollment(t *testing.T) {
 						return nil, nil
 					}
 				})
-				service := New(Dependencies{Store: store, HTTP: client})
+				service := New(Dependencies{Store: store, Network: Network{client: client}})
 				_, err := service.Run(t.Context(), Request{URL: "https://private.example",
 					DeviceName: test.input, Operation: operation}, nil)
 				if !errors.Is(err, ErrInvalidDeviceName) {

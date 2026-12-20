@@ -66,13 +66,13 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 			service := New(Dependencies{
 				Store: store, Now: func() time.Time { return now },
 				Log: slog.New(slog.NewJSONHandler(&logs, nil)),
-				Proxy: func(req *http.Request) (*url.URL, error) {
+				Network: NewNetwork(&http.Transport{Proxy: func(req *http.Request) (*url.URL, error) {
 					if req.Method == http.MethodGet {
 						return nil, nil
 					}
 					selections++
 					return proxy, nil
-				},
+				}}),
 				Wait: func(context.Context, time.Duration) error {
 					t.Fatal("authentication requires user intervention")
 					return nil
@@ -117,7 +117,7 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 func TestTemporaryProxyFailureReevaluatesRouteOnRetry(t *testing.T) {
 	proxy, attempts := rejectingProxy(t, http.StatusServiceUnavailable)
 	saved := pendingCredential(time.Now())
-	saved.Pending.RelayConstraint = publicOnly
+	saved.Pending.RelayConstraint = publicOnDirectDial
 	store := &memoryStore{saved: saved}
 	stream, err := diagnostics.NewStream(4, nil)
 	if err != nil {
@@ -125,15 +125,21 @@ func TestTemporaryProxyFailureReevaluatesRouteOnRetry(t *testing.T) {
 	}
 	defer stream.Close()
 	waits, selections := 0, 0
+	network := NewNetwork(&http.Transport{Proxy: func(*http.Request) (*url.URL, error) {
+		selections++
+		if waits == 0 {
+			return proxy, nil
+		}
+		return nil, nil
+	}})
+	network.public = fakeHTTP(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/api/enrollments/installed" || waits != 1 {
+			t.Fatal("unexpected direct retry", req.URL)
+		}
+		return response(http.StatusOK, struct{}{})
+	})
 	service := New(Dependencies{
-		Store: store, Diagnostics: stream.Sink(),
-		Proxy: func(*http.Request) (*url.URL, error) {
-			selections++
-			if waits == 0 {
-				return proxy, nil
-			}
-			return nil, nil
-		},
+		Store: store, Diagnostics: stream.Sink(), Network: network,
 		Wait: func(_ context.Context, delay time.Duration) error {
 			waits++
 			if waits != 1 || delay != defaultRetryDelay {
@@ -141,12 +147,6 @@ func TestTemporaryProxyFailureReevaluatesRouteOnRetry(t *testing.T) {
 			}
 			return nil
 		},
-		PublicHTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
-			if req.URL.Path != "/api/enrollments/installed" || waits != 1 {
-				t.Fatal("unexpected direct retry", req.URL)
-			}
-			return response(http.StatusOK, struct{}{})
-		}),
 	})
 	result, err := service.Run(t.Context(), Request{URL: saved.Pending.RelayURL, Operation: AddProfile}, nil)
 	if err != nil || result.CredentialID != "credential" || attempts.Load() != 1 || selections != 2 || store.saved.Pending != nil {
@@ -168,7 +168,7 @@ func TestProxySelectionFailureDuringInstallation(t *testing.T) {
 	var logs bytes.Buffer
 	service := New(Dependencies{
 		Store: store, Log: slog.New(slog.NewJSONHandler(&logs, nil)),
-		Proxy: func(*http.Request) (*url.URL, error) { return nil, invalid },
+		Network: NewNetwork(&http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return nil, invalid }}),
 		Wait: func(context.Context, time.Duration) error {
 			t.Fatal("configuration error retried")
 			return nil
@@ -193,7 +193,7 @@ func TestProxyFailureRetryPolicy(t *testing.T) {
 		{"unsupported CONNECT", proxyRejection(http.StatusNotImplemented), false},
 		{"timeout", proxyRejection(http.StatusRequestTimeout), true},
 		{"rate limited", proxyRejection(http.StatusTooManyRequests), true},
-		{"refused", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}), false},
+		{"refused", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}), true},
 		{"unknown host", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: &net.DNSError{IsNotFound: true}}), false},
 		{"dial timeout", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: context.DeadlineExceeded}), true},
 	} {

@@ -53,7 +53,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
                 theme
                     .label(
                         if setup.can_retry_revocation() {
-                            locale.text(Text::RevocationPending).to_owned()
+                            locale.revocation_pending_message(error)
                         } else {
                             locale.failure_message(error)
                         },

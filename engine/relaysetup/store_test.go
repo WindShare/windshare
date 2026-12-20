@@ -247,7 +247,7 @@ func TestEnrollmentAndCheckpointRejectUnsafeUserCodes(t *testing.T) {
 		service := New(Dependencies{
 			Store: store,
 			Now:   func() time.Time { return now },
-			HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 				switch req.URL.Path {
 				case "/.well-known/windshare":
 					return response(http.StatusOK, map[string]any{
@@ -267,7 +267,7 @@ func TestEnrollmentAndCheckpointRejectUnsafeUserCodes(t *testing.T) {
 				}
 			}),
 		})
-		service.dependencies.PublicHTTP = service.dependencies.HTTP
+		service.dependencies.Network.public = service.dependencies.Network.client
 		if _, err := service.Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile, DeviceName: "CLI", ConfirmConsole: acceptConsole}, nil); err == nil || !strings.Contains(err.Error(), "invalid enrollment response") {
 			t.Fatalf("enrollment accepted invalid user_code %q: err=%v", bad, err)
 		}

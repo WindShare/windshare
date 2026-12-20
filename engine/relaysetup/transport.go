@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -22,8 +23,8 @@ import (
 type addressConstraint string
 
 const (
-	userNetwork addressConstraint = ""
-	publicOnly  addressConstraint = "public"
+	userNetwork        addressConstraint = ""
+	publicOnDirectDial addressConstraint = "public"
 )
 
 type requestRoute string
@@ -34,48 +35,96 @@ const (
 	routePublicDial  requestRoute = "public_dial"
 )
 
+type httpClient interface {
+	Do(*http.Request) (*http.Response, error)
+}
+
+// Network owns both the route decision and the transport that executes it.
+// Its zero value uses the process proxy configuration.
+type Network struct {
+	proxy  func(*http.Request) (*url.URL, error)
+	client httpClient
+	public httpClient
+}
+
 type routedRequest struct {
 	req    *http.Request
-	client HTTPClient
+	client httpClient
 	route  requestRoute
 }
 
-func (deps *Dependencies) initNetwork() {
-	if deps.HTTP == nil {
-		if deps.Proxy == nil {
-			deps.Proxy = http.ProxyFromEnvironment
+// NewNetwork uses the process proxy configuration for a nil base. An injected
+// transport supplies its own selector and connection settings. Pairing owns
+// the pool, redirect policy, timeout and CONNECT status handling in both cases.
+func NewNetwork(base *http.Transport) Network {
+	var transport *http.Transport
+	if base == nil {
+		// The process-wide RoundTripper may be wrapped by the host.
+		const (
+			idleTimeout      = 90 * time.Second
+			handshakeTimeout = 10 * time.Second
+		)
+		dialer := &net.Dialer{Timeout: requestTimeout}
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment, DialContext: dialer.DialContext,
+			ForceAttemptHTTP2: true, IdleConnTimeout: idleTimeout, TLSHandshakeTimeout: handshakeTimeout,
 		}
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = selectedProxy
-		transport.OnProxyConnectResponse = checkProxyConnect
-		deps.HTTP = &http.Client{
-			Timeout: requestTimeout, Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+	} else {
+		transport = base.Clone()
 	}
+	network := Network{proxy: transport.Proxy}
+	transport.Proxy = selectedProxy
+	onConnect := transport.OnProxyConnectResponse
+	transport.OnProxyConnectResponse = func(ctx context.Context, proxy *url.URL, req *http.Request, res *http.Response) error {
+		// net/http discards the CONNECT status after this hook. Preserve the
+		// caller's hook without letting its text replace the status diagnosis.
+		status := res.StatusCode
+		var err error
+		if onConnect != nil {
+			err = onConnect(ctx, proxy, req, res)
+		}
+		if status != http.StatusOK {
+			return proxyRejection(status)
+		}
+		if err != nil {
+			return &proxyFailure{problem: problemProxyConfig, cause: err}
+		}
+		return nil
+	}
+	network.client = &http.Client{
+		Timeout: requestTimeout, Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return network
+}
+
+func (deps *Dependencies) initNetwork() {
 	if deps.LookupIP == nil {
 		deps.LookupIP = net.DefaultResolver.LookupNetIP
 	}
-	if deps.PublicHTTP == nil {
+	if deps.Network.client == nil {
+		deps.Network = NewNetwork(nil)
+	}
+	if deps.Network.public == nil {
 		client := (publicdial.Policy{Lookup: deps.LookupIP}).Client()
 		client.Timeout = requestTimeout
-		deps.PublicHTTP = client
+		deps.Network.public = client
 	}
 }
 
-func (deps Dependencies) routeRequest(req *http.Request, direct addressConstraint) (routedRequest, error) {
-	proxy, err := deps.proxyFor(req)
+func (network Network) routeRequest(req *http.Request, direct addressConstraint) (routedRequest, error) {
+	proxy, err := network.proxyFor(req)
 	if err != nil {
-		return routedRequest{}, err
+		return routedRequest{route: routeProxy}, err
 	}
 	if proxy != nil {
 		ctx := context.WithValue(req.Context(), proxyKey{}, proxy)
-		return routedRequest{req: req.WithContext(ctx), client: deps.HTTP, route: routeProxy}, nil
+		return routedRequest{req: req.WithContext(ctx), client: network.client, route: routeProxy}, nil
 	}
-	if direct == publicOnly {
-		return routedRequest{req: req, client: deps.PublicHTTP, route: routePublicDial}, nil
+	if direct == publicOnDirectDial {
+		return routedRequest{req: req, client: network.public, route: routePublicDial}, nil
 	}
-	return routedRequest{req: req, client: deps.HTTP, route: routeUserNetwork}, nil
+	return routedRequest{req: req, client: network.client, route: routeUserNetwork}, nil
 }
 
 func (r routedRequest) withTrace(trace *httptrace.ClientTrace) routedRequest {
@@ -85,17 +134,17 @@ func (r routedRequest) withTrace(trace *httptrace.ClientTrace) routedRequest {
 
 // A proxy's socket describes the proxy, never the relay. Only positive
 // evidence of a direct public peer tightens later same-origin requests.
-func (deps Dependencies) fetchDiscovery(ctx context.Context, endpoint *url.URL, raw *json.RawMessage) (addressConstraint, error) {
+func (network Network) fetchDiscovery(ctx context.Context, endpoint *url.URL, raw *json.RawMessage) (addressConstraint, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return userNetwork, ErrInvalidDestination
 	}
-	request, err := deps.routeRequest(req, userNetwork)
+	request, err := network.routeRequest(req, userNetwork)
 	if err != nil {
 		return userNetwork, err
 	}
 	if request.route == routeProxy {
-		return userNetwork, request.call(raw)
+		return userNetwork, request.traceConnection(raw)
 	}
 	var public atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
@@ -106,9 +155,9 @@ func (deps Dependencies) fetchDiscovery(ctx context.Context, endpoint *url.URL, 
 			public.Store(true)
 		}
 	}}
-	err = request.withTrace(trace).call(raw)
+	err = request.withTrace(trace).exchange(raw)
 	if public.Load() {
-		return publicOnly, err
+		return publicOnDirectDial, err
 	}
 	return userNetwork, err
 }
@@ -139,14 +188,14 @@ func (run *workflow) post(ctx context.Context, authority claimAuthority, action 
 	if err != nil {
 		return &unsentError{err}
 	}
-	request, err := run.dependencies.routeRequest(req, d.directConstraint(authority.RelayConstraint))
+	request, err := run.dependencies.Network.routeRequest(req, d.directConstraint(authority.RelayConstraint))
 	switch {
 	case err != nil:
 		err = &unsentError{err}
-	case action == "":
-		err = request.startEnrollment(out)
+	case action == "" || request.route == routeProxy:
+		err = request.traceConnection(out)
 	default:
-		err = request.call(out)
+		err = request.exchange(out)
 	}
 	run.dependencies.recordConsoleRoute(authority.OperationID, enrollmentEndpoint+action, d.delegated(), request.route, err)
 	return err
@@ -175,24 +224,37 @@ func (deps Dependencies) recordConsoleRoute(operationID, endpoint string, delega
 	deps.Diagnostics.Emit(diagnostics.New("relay_console_route", fields))
 }
 
-func (request routedRequest) startEnrollment(out any) error {
-	// Only the initial POST can release a fresh checkpoint. Missing trace
-	// hooks or a lost response are never evidence of non-delivery.
+func (request routedRequest) traceConnection(out any) error {
+	// Only the initial POST consumes unsentError. A missing trace or a lost
+	// response must never release its checkpoint.
 	var started, connected atomic.Bool
 	trace := &httptrace.ClientTrace{
 		GetConn: func(string) { started.Store(true) },
 		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
 	}
-	err := request.withTrace(trace).call(out)
-	if connected.Load() {
+	err := request.withTrace(trace).exchange(out)
+	if err == nil || connected.Load() {
 		return err
 	}
-	failure, failed := errors.AsType[*transportError](err)
-	_, proxyFailed := errors.AsType[*proxyFailure](err)
-	if errors.Is(err, ErrPublicAddress) || (started.Load() && (proxyFailed || (failed && !failure.readingBody))) {
+	if errors.Is(err, ErrPublicAddress) {
 		return &unsentError{err}
 	}
-	return err
+	if !started.Load() {
+		return err
+	}
+	if _, ok := errors.AsType[*proxyFailure](err); ok {
+		return &unsentError{err}
+	}
+	failure, ok := errors.AsType[*transportError](err)
+	if !ok || failure.readingBody {
+		return err
+	}
+	// A broken CONNECT reply can fail before net/http calls the response
+	// hook. Bound retries even when no HTTP status could be parsed.
+	if request.route == routeProxy && !isTLSCertificateError(err) && !isTLSHandshakeError(err) && !errors.Is(err, http.ErrSchemeMismatch) {
+		err = &proxyFailure{problem: problemProxy, cause: failure.cause}
+	}
+	return &unsentError{err}
 }
 
 type unsentError struct{ error }

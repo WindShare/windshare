@@ -28,7 +28,7 @@ func TestKeyReplacementFencesConcurrentChanges(t *testing.T) {
 			p := store.saved.Pending
 			req := Request{URL: p.RelayURL, Operation: AddProfile, AccessKey: "manual", ReplaceOperationID: p.OperationID}
 			var expected Snapshot
-			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 				if r.Method != http.MethodGet {
 					t.Fatal("unexpected post", r.URL)
 				}
@@ -65,7 +65,7 @@ func TestKeyReplacementRequiresExactPairingAndValidKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &memoryStore{saved: clone(initial)}
-			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 				if r.Method != http.MethodGet {
 					t.Fatal("invalid replacement contacted the console")
 				}
@@ -90,7 +90,7 @@ func TestKeyReplacementStorageFailurePreservesPairing(t *testing.T) {
 	failure := errors.New("disk unavailable")
 	store := uncertainSetupStore{memoryStore: &memoryStore{saved: pendingCredential(time.Now())}, failure: failure}
 	original := store.saved.Pending
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodGet {
 			t.Fatal("sent cancellation despite a failed commit")
 		}
@@ -108,7 +108,7 @@ func TestOfflineKeyReplacementUsesLockedPhaseAndRetainsRevocation(t *testing.T) 
 	waiting := claimed.withPhase(awaiting{Enrollment: claimed.enrollment()})
 	store := setupFile(t, waiting)
 	cancels := 0
-	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
 		case "/.well-known/windshare":
 			// Simulate the original process claiming a credential while the probe runs.

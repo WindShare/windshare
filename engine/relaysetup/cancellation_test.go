@@ -35,7 +35,7 @@ func TestOfflineApprovalDoesNotReserveOtherRelays(t *testing.T) {
 			setExpiry(pending, expiry.UnixMilli())
 			store := setupFile(t, pending)
 			cancels := 0
-			deps := Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+			deps := Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path == "/api/enrollments/cancel" {
 					cancels++
 				} else if req.URL.Path != "/.well-known/windshare" {
@@ -81,7 +81,7 @@ func TestRevocationSurvivesRestartAndCoexistsWithAnotherApproval(t *testing.T) {
 	store := setupFile(t, pending)
 	offline := true
 	calls := 0
-	deps := Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	deps := Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host == "other.example" && req.URL.Path == "/.well-known/windshare" {
 			return nil, errors.New("offline")
 		}
@@ -137,7 +137,7 @@ func TestCancellationUsesLockedPhaseAndExactReceipt(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	saved := pendingCredential(now)
 	store := &memoryStore{saved: saved}
-	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		return nil, errors.New("offline")
 	})})
 	// The caller observed an approval, but another process checkpointed the
@@ -146,7 +146,7 @@ func TestCancellationUsesLockedPhaseAndExactReceipt(t *testing.T) {
 	if err := service.cancelPending(t.Context(), stale); !errors.Is(err, ErrRevocationPending) || len(store.saved.revocations) != 1 {
 		t.Fatalf("stale phase lost the revocation: %v", err)
 	}
-	service.dependencies.HTTP = fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service.dependencies.Network.client = fakeHTTP(func(*http.Request) (*http.Response, error) {
 		return response(http.StatusOK, struct{}{})
 	})
 	if err := service.CancelOperation(t.Context(), stale.OperationID); err != nil {
@@ -163,7 +163,7 @@ func TestCancellationUsesLockedPhaseAndExactReceipt(t *testing.T) {
 func TestFailedLocalAbandonmentDoesNotSendCancellation(t *testing.T) {
 	failure := errors.New("disk unavailable")
 	store := uncertainSetupStore{memoryStore: &memoryStore{saved: pendingCredential(time.Now())}, failure: failure}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 		t.Fatal("revocation sent before the local commit")
 		return nil, nil
 	})})

@@ -3,8 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
-	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 
@@ -54,17 +55,15 @@ func TestRelaySetupDeviceNameFailureTakesPrecedenceOverCancellation(t *testing.T
 	const relayURL = "https://relay.example"
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	app, stdout, stderr := newRelayTestApp(t, nil)
-	app.engineConfig.RelaySetup.HTTP = relayNameHTTP(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Path != "/.well-known/windshare" {
-			t.Errorf("unexpected request: %s", request.URL)
-			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/.well-known/windshare" {
+			t.Errorf("unexpected request: %s", r.URL)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: relayDiscoveryBody{
-			Reader: strings.NewReader(`{"version":1,"access":"restricted","relay_url":"https://relay.example","console_url":"https://relay.example"}`),
-			cancel: cancel,
-		}}, nil
-	})
+		_, _ = w.Write([]byte(`{"version":1,"access":"restricted","relay_url":"https://relay.example","console_url":"https://relay.example"}`))
+	}))
+	app, stdout, stderr := newRelayTestApp(t, server.Client())
+	// Cancel once discovery has consumed the response, before name validation.
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{PutIdleConn: func(error) { cancel() }})
 	application, err := app.newApplication(diagnostics.Sink{})
 	if err != nil {
 		t.Fatal(err)
@@ -85,21 +84,4 @@ func TestRelaySetupDeviceNameFailureTakesPrecedenceOverCancellation(t *testing.T
 	if !strings.Contains(stderr.String(), "--name") || strings.Contains(stderr.String(), "same command") {
 		t.Fatalf("input failure has conflicting recovery advice: %q", stderr.String())
 	}
-}
-
-type relayNameHTTP func(*http.Request) (*http.Response, error)
-
-func (client relayNameHTTP) Do(request *http.Request) (*http.Response, error) {
-	return client(request)
-}
-
-type relayDiscoveryBody struct {
-	io.Reader
-	cancel context.CancelFunc
-}
-
-func (body relayDiscoveryBody) Close() error {
-	// Cancel after the response is consumed, without relying on timing sleeps.
-	body.cancel()
-	return nil
 }

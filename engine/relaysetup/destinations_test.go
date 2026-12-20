@@ -50,28 +50,30 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	posted := 0
 	deps := Dependencies{
 		Store: store, Now: func() time.Time { return now },
-		HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-			if r.Method != http.MethodGet || r.URL.String() != "https://relay.example/.well-known/windshare" {
-				t.Fatalf("unexpected direct request: %v", r.URL)
-			}
-			return response(200, discovery{Version: 1, Access: "restricted", RelayURL: "wss://RELAY.example:443/team%2Fa/v2/ws/", ConsoleURL: console})
-		}),
-		PublicHTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-			posted++
-			if store.saved.Pending == nil || r.Method != http.MethodPost || r.URL.Host != "console.example" {
-				t.Fatal("request without a committed destination")
-			}
-			switch r.URL.Path {
-			case "/api/enrollments":
-				return response(201, enrollmentResponse{ID: "device", VerificationURL: console + "/?code=PAIR",
-					UserCode: "PAIR", IntervalMS: 1000, ExpiresAt: now.Add(time.Minute).UnixMilli()})
-			case "/api/enrollments/claim":
-				return response(200, credentialResponse{ID: "id", AccessKey: "device-key"})
-			case "/api/enrollments/installed":
-				return response(200, struct{}{})
-			}
-			return nil, errors.New("unexpected pairing request")
-		}),
+		Network: Network{
+			client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodGet || r.URL.String() != "https://relay.example/.well-known/windshare" {
+					t.Fatalf("unexpected direct request: %v", r.URL)
+				}
+				return response(200, discovery{Version: 1, Access: "restricted", RelayURL: "wss://RELAY.example:443/team%2Fa/v2/ws/", ConsoleURL: console})
+			}),
+			public: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+				posted++
+				if store.saved.Pending == nil || r.Method != http.MethodPost || r.URL.Host != "console.example" {
+					t.Fatal("request without a committed destination")
+				}
+				switch r.URL.Path {
+				case "/api/enrollments":
+					return response(201, enrollmentResponse{ID: "device", VerificationURL: console + "/?code=PAIR",
+						UserCode: "PAIR", IntervalMS: 1000, ExpiresAt: now.Add(time.Minute).UnixMilli()})
+				case "/api/enrollments/claim":
+					return response(200, credentialResponse{ID: "id", AccessKey: "device-key"})
+				case "/api/enrollments/installed":
+					return response(200, struct{}{})
+				}
+				return nil, errors.New("unexpected pairing request")
+			}),
+		},
 	}
 	// A manual import may retain the console link. It is not consent to send
 	// the machine name there on a subsequent pairing.
@@ -151,7 +153,7 @@ func TestResumedApprovalNeverRequestsBrowserLaunch(t *testing.T) {
 			service := New(Dependencies{
 				Store: &memoryStore{saved: saved}, Now: func() time.Time { return now },
 				LookupIP: func(context.Context, string, string) ([]netip.Addr, error) { return tc.addresses, nil },
-				HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
 					if tc.addresses == nil || r.URL.Path != "/api/enrollments/claim" {
 						t.Fatal("unexpected request", r.URL)
 					}
@@ -201,14 +203,14 @@ func TestApprovedConsoleBoundToRecoveryAndCancellation(t *testing.T) {
 	}
 	calls := 0
 	service := New(Dependencies{Store: &memoryStore{saved: saved},
-		HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) { t.Fatal("unexpected direct request"); return nil, nil }),
-		PublicHTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+		Network: publicTestNetwork(t, func(r *http.Request) (*http.Response, error) {
 			calls++
 			if r.URL.Path != "/api/enrollments/cancel" {
 				t.Fatal(r.URL)
 			}
 			return response(200, struct{}{})
-		})})
+		}),
+	})
 	if err := service.Cancel(t.Context(), pending.RelayURL); err != nil || calls != 1 {
 		t.Fatal(err, calls)
 	}

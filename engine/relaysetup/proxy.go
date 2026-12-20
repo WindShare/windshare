@@ -1,13 +1,13 @@
 package relaysetup
 
 import (
-	"context"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 const (
@@ -31,9 +31,9 @@ type proxyFailure struct {
 func (failure *proxyFailure) Error() string {
 	switch failure.problem {
 	case problemProxyAuth:
-		return "the proxy requires authentication. Check your proxy credentials"
+		return "the proxy requires authentication. Check your proxy authentication method and credentials"
 	case problemProxyConfig:
-		return "could not use the configured proxy. Check your proxy settings"
+		return "could not use the configured proxy. Check its protocol, address and port"
 	default:
 		return "could not connect through the proxy. Check your network or proxy settings"
 	}
@@ -48,24 +48,6 @@ func (failure *proxyFailure) diagnostic() slog.Attr {
 	return slog.String("proxy_problem", string(failure.problem))
 }
 
-func (failure *proxyFailure) temporary() bool {
-	switch failure.status {
-	case 0:
-		// No HTTP response was received. Classify the local cause below.
-	case http.StatusRequestTimeout, http.StatusTooManyRequests:
-		return true
-	case http.StatusNotImplemented, http.StatusHTTPVersionNotSupported, http.StatusNetworkAuthenticationRequired:
-		return false
-	default:
-		return failure.status >= http.StatusInternalServerError
-	}
-	if failure.problem == problemProxyConfig || isConnectionRefusedError(failure.cause) || isTLSCertificateError(failure.cause) {
-		return false
-	}
-	dns, ok := errors.AsType[*net.DNSError](failure.cause)
-	return !ok || !dns.IsNotFound
-}
-
 func proxyRejection(status int) *proxyFailure {
 	problem := problemProxy
 	if status == http.StatusProxyAuthRequired {
@@ -74,30 +56,42 @@ func proxyRejection(status int) *proxyFailure {
 	return &proxyFailure{problem: problem, status: status}
 }
 
-// net/http otherwise discards the CONNECT status and returns unstructured,
-// proxy-supplied text. The origin has not received a request at this point.
-func checkProxyConnect(_ context.Context, _ *url.URL, _ *http.Request, response *http.Response) error {
-	if response.StatusCode != http.StatusOK {
-		return proxyRejection(response.StatusCode)
-	}
-	return nil
-}
-
+// Only the transport can distinguish the proxy handshake from an origin
+// failure. A TLS failure after CONNECT belongs to the console.
 func proxyConnectFailure(err error) *proxyFailure {
 	if failure, ok := errors.AsType[*proxyFailure](err); ok {
 		return failure
 	}
-	if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "proxyconnect" {
-		return &proxyFailure{problem: problemProxy, cause: err}
+	op, ok := errors.AsType[*net.OpError](err)
+	if !ok {
+		return nil
 	}
-	return nil
+	switch op.Op {
+	case "proxyconnect":
+		if isTLSHandshakeError(op.Err) || errors.Is(op.Err, http.ErrSchemeMismatch) {
+			return &proxyFailure{problem: problemProxyConfig, cause: err}
+		}
+	case "socks connect":
+		// Go exposes these local SOCKS negotiation errors without sentinels.
+		// Unknown errors keep the bounded retry policy of other dial failures.
+		switch op.Err.Error() {
+		case "no acceptable authentication methods", "username/password authentication failed", "invalid username/password":
+			return &proxyFailure{problem: problemProxyAuth, cause: err}
+		}
+		if strings.HasPrefix(op.Err.Error(), "unsupported authentication method ") {
+			return &proxyFailure{problem: problemProxyAuth, cause: err}
+		}
+	default:
+		return nil
+	}
+	return &proxyFailure{problem: problemProxy, cause: err}
 }
 
-func (deps Dependencies) proxyFor(req *http.Request) (*url.URL, error) {
-	if deps.Proxy == nil {
+func (network Network) proxyFor(req *http.Request) (*url.URL, error) {
+	if network.proxy == nil {
 		return nil, nil
 	}
-	proxy, err := deps.Proxy(req)
+	proxy, err := network.proxy(req)
 	if err != nil {
 		return nil, &proxyFailure{problem: problemProxyConfig, cause: err}
 	}

@@ -31,7 +31,7 @@ func TestExpiredEnrollmentCanBeRestartedWithoutChangingSelections(t *testing.T) 
 	saved.Pending = expiredPending(now)
 	store := &memoryStore{saved: saved}
 	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-		HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 			t.Fatal("expired enrollment contacted server")
 			return nil, nil
 		})})
@@ -47,7 +47,7 @@ func TestCancellationOfClaimedCredentialDoesNotInstallIt(t *testing.T) {
 	saved.Pending = expiredPending(now)
 	saved.Pending = saved.Pending.withPhase(installing{Enrollment: saved.Pending.enrollment(), Credential: credential{ID: "credential", AccessKey: "claimed-key"}})
 	store := &memoryStore{saved: saved}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != "/api/enrollments/cancel" {
 			t.Fatal(req.URL)
 		}
@@ -68,7 +68,7 @@ func TestCancellationInterruptsAnActiveApprovalAndSerializesStorage(t *testing.T
 	store := &memoryStore{saved: saved}
 	waiting := make(chan struct{})
 	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-		HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/api/enrollments/cancel" {
 				return response(200, map[string]bool{"ok": true})
 			}

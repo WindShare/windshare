@@ -46,7 +46,7 @@ func TestImportDuringApprovalCannotBeOverwrittenByCheckpointsOrInstallation(t *t
 				ActiveRelays: []string{"https://only-private.example"}}
 			confirmations := 0
 			service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					switch req.URL.Path {
 					case "/api/enrollments/claim":
 						// A distinct store models a separate CLI importer. The OS lock
@@ -100,7 +100,7 @@ func TestProfileCapacityIsCheckedBeforeEnrollmentAndAcknowledgement(t *testing.T
 			}
 			store := &memoryStore{saved: saved}
 			service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					if req.URL.Path == "/.well-known/windshare" {
 						return response(200, map[string]any{"version": 1, "access": "restricted",
 							"relay_url": "https://private.example", "console_url": "https://console.example"})
@@ -134,7 +134,7 @@ func TestAcknowledgedDiskFailureCanBeCancelledAndCancellationCanResume(t *testin
 	now := time.Unix(100, 0)
 	store := &memoryStore{saved: pendingCredential(now), failInstall: true}
 	confirmed, cancellationRequests := false, 0
-	dependencies := Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	dependencies := Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
 		case "/api/enrollments/installed":
 			confirmed = true
@@ -171,7 +171,7 @@ func TestAnotherServiceCancelsWhileAcknowledgementIsInFlight(t *testing.T) {
 	store := &memoryStore{saved: pendingCredential(time.Unix(100, 0))}
 	var dependencies Dependencies
 	dependencies.Store = store
-	dependencies.HTTP = fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	dependencies.Network.client = fakeHTTP(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path == "/api/enrollments/installed" {
 			if err := New(dependencies).Cancel(t.Context(), "https://private.example"); err != nil {
 				t.Fatal(err)
@@ -203,7 +203,7 @@ func TestSupersededInstallationRetainsRevocationReceipt(t *testing.T) {
 			store := &memoryStore{saved: pendingCredential(now)}
 			original := store.saved.Pending
 			offline := errors.New("offline")
-			canceller := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			canceller := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return nil, offline
 			})})
 			confirm := fakeHTTP(func(req *http.Request) (*http.Response, error) {
@@ -226,7 +226,7 @@ func TestSupersededInstallationRetainsRevocationReceipt(t *testing.T) {
 				return response(http.StatusOK, struct{}{})
 			})
 			installer := New(Dependencies{
-				Store: store, HTTP: confirm,
+				Store: store, Network: Network{client: confirm},
 				Wait: func(context.Context, time.Duration) error { return nil },
 			})
 
@@ -249,7 +249,7 @@ func TestSettingsChangedDuringAcknowledgementCannotPublishOldIntent(t *testing.T
 	store := &memoryStore{saved: pendingCredential(time.Unix(100, 0))}
 	imported := prior()
 	imported.FrontURL = "https://later-choice.example"
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path == "/api/enrollments/installed" {
 			store.saved.FrontURL = imported.FrontURL
 		}
@@ -274,7 +274,7 @@ func TestExpiryAfterClaimClearsTheCurrentCheckpoint(t *testing.T) {
 	setExpiry(saved.Pending, now.Add(time.Minute).UnixMilli())
 	store := &memoryStore{saved: saved}
 	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-		HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+		Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/api/enrollments/claim" {
 				return response(200, map[string]string{"credential_id": "credential", "access_key": "key"})
 			}

@@ -17,11 +17,8 @@ import (
 func newSetupTransportService(t *testing.T, store Store, handler http.HandlerFunc) *Service {
 	t.Helper()
 	server := httptest.NewTestServer(t, handler)
-	service := New(Dependencies{Store: store})
-	// Preserve the default HTTP policy and exercise the production clock and retry wait.
-	service.dependencies.HTTP.(*http.Client).Transport = server.Client().Transport
-	service.dependencies.PublicHTTP.(*http.Client).Transport = server.Client().Transport
-	return service
+	network := NewNetwork(server.Client().Transport.(*http.Transport))
+	return New(Dependencies{Store: store, Network: network})
 }
 
 func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
@@ -46,7 +43,7 @@ func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
 					// Do not turn a stalled response into a successful EOF on cancellation.
 					panic(http.ErrAbortHandler)
 				})
-				timeout := service.dependencies.HTTP.(*http.Client).Timeout
+				timeout := requestTimeout
 				started := time.Now()
 				_, err := service.Run(t.Context(), Request{URL: "https://relay.example", Operation: AddProfile}, nil)
 				var transport *transportError

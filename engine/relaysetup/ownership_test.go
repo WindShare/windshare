@@ -32,7 +32,7 @@ func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 		operation = before.Pending.OperationID
 
 		// A second process gets the same operation while the first is connecting.
-		second := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+		second := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path != "/api/enrollments" {
 				t.Fatal(req.URL)
 			}
@@ -44,7 +44,7 @@ func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 		}
 		return nil, &unsentError{first}
 	})
-	_, err := New(Dependencies{Store: store, HTTP: client}).Run(t.Context(), request, nil)
+	_, err := New(Dependencies{Store: store, Network: Network{client: client}}).Run(t.Context(), request, nil)
 	if !errors.Is(err, first) || errors.Is(err, ErrSetupSuperseded) || setupRecovery(t, err).Action != RecoveryContinue {
 		t.Fatal("shared request should remain resumable", err)
 	}
@@ -64,7 +64,7 @@ func TestLocalConsoleConsentFollowsInstalledMount(t *testing.T) {
 	pending.RelayURL = "https://relay.example/a"
 	pending.ApprovedConsoleOrigin = pending.ConsoleURL
 	store := setupFile(t, pending)
-	deps := Dependencies{Store: store, PublicHTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+	deps := Dependencies{Store: store, Network: publicTestNetwork(t, func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/api/enrollments/installed" {
 			t.Fatal(r.URL)
 		}

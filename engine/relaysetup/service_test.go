@@ -67,6 +67,21 @@ func (store *memoryStore) Update(ctx context.Context, change func(*Snapshot) err
 
 type fakeHTTP func(*http.Request) (*http.Response, error)
 
+func fakeNetwork(client fakeHTTP) Network {
+	return Network{client: client}
+}
+
+func publicTestNetwork(t *testing.T, client fakeHTTP) Network {
+	t.Helper()
+	return Network{
+		client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			t.Fatal("expected public dial", r.URL)
+			return nil, nil
+		}),
+		public: client,
+	}
+}
+
 func (client fakeHTTP) Do(request *http.Request) (*http.Response, error) { return client(request) }
 func response(status int, value any) (*http.Response, error) {
 	body, _ := json.Marshal(value)
@@ -78,7 +93,7 @@ func prior() Snapshot {
 }
 func TestOrdinaryAdditionPreservesSelectionAndFrontend(t *testing.T) {
 	store := &memoryStore{saved: prior()}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != "/.well-known/windshare" {
 			t.Fatal(req.URL)
 		}
@@ -102,7 +117,7 @@ func TestOrdinaryAdditionPreservesSelectionAndFrontend(t *testing.T) {
 func TestDiscoveryIdentifiesTheEndpointOfTheAdvertisedRelay(t *testing.T) {
 	const base = "https://relay.example/team/v2/ws"
 	store := &memoryStore{saved: prior()}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 		return response(200, map[string]any{"version": 1, "access": "open", "relay_url": base})
 	})})
 	if _, err := service.Run(t.Context(), Request{URL: base + "/v2/ws", Operation: AddProfile}, nil); err == nil || !strings.Contains(err.Error(), base) || len(store.saved.Profiles) != 1 {
@@ -115,7 +130,7 @@ func TestDiscoveryIdentifiesTheEndpointOfTheAdvertisedRelay(t *testing.T) {
 
 func TestFirstRelayDoesNotAcquireFrontendAuthorityFromDiscovery(t *testing.T) {
 	store := &memoryStore{saved: Snapshot{ConfiguredOnly: true}}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 		return response(200, map[string]any{"version": 1, "access": "open", "relay_url": "https://open.example", "frontend_url": "https://suggested.example"})
 	})})
 	result, err := service.Run(t.Context(), Request{URL: "https://open.example", Operation: AddProfile}, nil)
@@ -178,7 +193,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 			return nil, nil
 		}
 	})
-	dependencies := Dependencies{Store: store, HTTP: client, PublicHTTP: client, Now: func() time.Time { return now },
+	dependencies := Dependencies{Store: store, Network: Network{client: client, public: client}, Now: func() time.Time { return now },
 		LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 		},
@@ -241,7 +256,7 @@ func TestCancelledRequestKeepsPriorConfigurationAndCanBeExplicitlyAbandoned(t *t
 			return nil, nil
 		}
 	})
-	service := New(Dependencies{Store: store, HTTP: client, PublicHTTP: client, Now: func() time.Time { return now }, Wait: func(context.Context, time.Duration) error { return context.Canceled }})
+	service := New(Dependencies{Store: store, Network: Network{client: client, public: client}, Now: func() time.Time { return now }, Wait: func(context.Context, time.Duration) error { return context.Canceled }})
 	if _, err := service.Run(t.Context(), Request{URL: "https://private.example", DeviceName: "Laptop", ConfirmConsole: acceptConsole, Operation: AddProfile}, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
@@ -258,7 +273,7 @@ func TestCancelledRequestKeepsPriorConfigurationAndCanBeExplicitlyAbandoned(t *t
 
 func TestCancelDistinguishesInvalidURLFromMissingSetup(t *testing.T) {
 	store := &memoryStore{saved: prior()}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		t.Fatalf("cancellation without pending setup contacted %s", req.URL)
 		return nil, nil
 	})})
@@ -279,7 +294,7 @@ func TestCancelDistinguishesInvalidURLFromMissingSetup(t *testing.T) {
 func TestCancelInterruptingDiscoveryBeforePendingIsSaved(t *testing.T) {
 	store := &memoryStore{saved: prior()}
 	discovering := make(chan struct{})
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		close(discovering)
 		<-req.Context().Done()
 		return nil, req.Context().Err()
@@ -322,7 +337,7 @@ func (store commitDespiteCancelStore) Update(ctx context.Context, change func(*S
 
 func TestCancelLosingTheRaceToInstallationReportsNothingCancelled(t *testing.T) {
 	store := commitDespiteCancelStore{memoryStore: &memoryStore{saved: prior()}, committing: make(chan struct{})}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 		return response(200, map[string]any{"version": 1, "access": "open", "relay_url": "https://open.example"})
 	})})
 	result := make(chan error, 1)
@@ -347,7 +362,7 @@ func TestSettingsChangedBeforePendingIsSavedOnlyAsksToStartAgain(t *testing.T) {
 	for _, access := range []string{"open", "restricted"} {
 		t.Run(access, func(t *testing.T) {
 			store := &memoryStore{saved: prior()}
-			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				store.saved.FrontURL = "https://later-choice.example"
 				return response(200, map[string]any{"version": 1, "access": access, "relay_url": "https://private.example",
 					"console_url": "https://private.example"})

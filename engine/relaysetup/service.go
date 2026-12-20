@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/netip"
-	"net/url"
 	"sync"
 	"time"
 
@@ -50,16 +48,9 @@ type Store interface {
 	Update(context.Context, func(*Snapshot) error) (Snapshot, error)
 }
 
-type HTTPClient interface {
-	Do(*http.Request) (*http.Response, error)
-}
 type Dependencies struct {
-	Store      Store
-	HTTP       HTTPClient
-	PublicHTTP HTTPClient
-	// Proxy selects the route for a URL without dialing. An injected HTTP
-	// client that uses a proxy must supply its matching selector.
-	Proxy       func(*http.Request) (*url.URL, error)
+	Store       Store
+	Network     Network
 	LookupIP    func(context.Context, string, string) ([]netip.Addr, error)
 	Now         func() time.Time
 	Random      io.Reader

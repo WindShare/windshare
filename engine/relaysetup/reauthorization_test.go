@@ -42,7 +42,7 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 				}
 				confirmations := 0
 				service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-					HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+					Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 						if req.URL.Path != "/api/enrollments/installed" {
 							t.Fatalf("unexpected request: %s", req.URL)
 						}

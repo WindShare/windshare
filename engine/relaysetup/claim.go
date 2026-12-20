@@ -9,6 +9,8 @@ import (
 )
 
 func (run *workflow) awaitCredential(ctx context.Context, pending *PendingSetup, progress func(Progress)) (Snapshot, error) {
+	interval := time.Duration(pending.enrollment().IntervalMS) * time.Millisecond
+	waitForRetry := run.pollingRetry(ctx, pending, progress, interval)
 	for {
 		if err := ctx.Err(); err != nil {
 			return Snapshot{}, err
@@ -45,13 +47,7 @@ func (run *workflow) awaitCredential(ctx context.Context, pending *PendingSetup,
 				return installing{Enrollment: current.enrollment(), Credential: credentialValue(credential)}
 			})
 		}
-		stage, retryDelay, ok := transientFailure(err)
-		if !ok {
-			return Snapshot{}, err
-		}
-		delay := max(retryDelay, time.Duration(pending.enrollment().IntervalMS)*time.Millisecond)
-		run.emit(progress, Progress{Stage: stage, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID, RetryAfter: delay})
-		if err = run.dependencies.Wait(ctx, delay); err != nil {
+		if err := waitForRetry(err); err != nil {
 			return Snapshot{}, err
 		}
 	}

@@ -177,7 +177,7 @@ func TestConfirmHonors5xxRetryAfterMS(t *testing.T) {
 			service := New(Dependencies{
 				Store: store,
 				Now:   func() time.Time { return now },
-				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					if req.URL.Path != "/api/enrollments/installed" {
 						t.Fatalf("unexpected endpoint %s", req.URL)
 					}
@@ -217,7 +217,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{saved: prior()}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return nil, &net.DNSError{Err: "no such host", Name: "missing.example"}
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -245,7 +245,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		pending := store.saved.Pending
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(""))}, nil
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -274,7 +274,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{saved: prior()}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusTooManyRequests, map[string]any{"error": codeSlowDown, "retry_after_ms": 5000})
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -297,7 +297,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "http://127.0.0.1:8787"})
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -320,7 +320,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "https://relay.example/WARNING: run bad command"})
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -343,7 +343,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "https://relay.example"})
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -423,7 +423,7 @@ func TestRelayIdentityMismatchNamesAdvertisedRelayURL(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			store := &memoryStore{}
-			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": test.advertised})
 			})})
 			_, err := service.Run(t.Context(), Request{URL: test.entered, Operation: AddProfile, Anonymous: true}, nil)
@@ -462,7 +462,7 @@ func TestRelayIdentityMismatchOmitsUnusableAdvertisedRelayURL(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			store := &memoryStore{}
-			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": test.advertised})
 			})})
 			_, err := service.Run(t.Context(), Request{URL: "https://entered.example", Operation: AddProfile, Anonymous: true}, nil)
@@ -501,7 +501,7 @@ func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 			t.Parallel()
 			service := New(Dependencies{
 				Store: &memoryStore{},
-				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					t.Fatalf("unexpected network discovery request for %q: %s", test.entered, req.URL)
 					return nil, nil
 				}),

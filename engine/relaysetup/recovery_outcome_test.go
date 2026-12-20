@@ -60,7 +60,7 @@ func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-				HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 					cancel()
 					return nil, context.Canceled
 				})})
@@ -85,7 +85,7 @@ func TestRecoveryCannotAdoptReplacementWhileClaimIsInFlight(t *testing.T) {
 	saved.Pending = expiredPending(now)
 	setExpiry(saved.Pending, now.Add(time.Minute).UnixMilli())
 	store := &memoryStore{saved: saved}
-	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != "/api/enrollments/claim" {
 			t.Fatal(req.URL)
 		}
@@ -135,7 +135,7 @@ func TestSetupRecoveryDoesNotGuessAfterStorageFailure(t *testing.T) {
 			if scenario == "load" {
 				store.loadErr = failure
 			}
-			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, discovery{Version: 1, Access: "open", RelayURL: "https://open.example"})
 			})})
 			_, err := service.Run(t.Context(), Request{URL: "https://open.example", Operation: AddProfile}, nil)
