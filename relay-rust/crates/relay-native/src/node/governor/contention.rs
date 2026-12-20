@@ -1,16 +1,13 @@
-use super::{PrioritySpan, TICK};
+use super::{PrioritySpan, TICK, pacing::CATCH_UP_WINDOW};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
-use windshare_relay_access::{AccountId, Attribution, Issuer, Principal, entitlement::Class};
+use windshare_relay_access::{AccountId, Issuer, Principal, entitlement::Class};
 
 #[path = "episode.rs"]
 mod episode;
-use episode::{Episode, Output, Turn};
+use episode::{Claim, Episode, Output, QUIET_PERIOD};
 
-// A backlogged scheduler keeps sampling even during long account rotations.
-// An entire qualification period with no observation cannot prove service.
 const QUALIFY_MS: u64 = 150;
-const OBSERVATION_TIMEOUT: Duration = Duration::from_millis(QUALIFY_MS);
 // Ignore wall-clock read jitter when projecting adjacent monotonic intervals.
 const CLOCK_DRIFT_TOLERANCE: Duration = Duration::from_millis(25);
 
@@ -79,60 +76,7 @@ impl Candidates {
     }
 }
 
-// Even a turn that serves only Standard or Lowest is evidence that a
-// backlogged Priority account is rotating through a working public queue.
-#[derive(Default)]
-pub(super) struct Grants {
-    public: bool,
-    priority: Vec<AccountId>,
-}
-
-impl Grants {
-    pub(super) fn clear(&mut self) {
-        self.public = false;
-        self.priority.clear();
-    }
-
-    pub(super) fn record(&mut self, class: Class, attribution: Attribution, reporting: Issuer) {
-        self.public |= class != Class::Owner;
-        if class == Class::Priority
-            && let Attribution::Account {
-                issuer, account, ..
-            } = attribution
-            && issuer == reporting
-        {
-            self.priority.push(account);
-        }
-    }
-
-    pub(super) const fn handoff(&self, remaining_bytes: u64) -> Pressure {
-        if self.public {
-            Pressure::Refill { remaining_bytes }
-        } else {
-            Pressure::Handoff
-        }
-    }
-
-    pub(super) fn finish(&mut self, contenders: &[AccountId]) -> PublicTurn<'_> {
-        // Dropping the last competitor may immediately unblock a grant. That
-        // uncontested grant cannot retrospectively turn queueing into service.
-        if !self.public || contenders.is_empty() {
-            return PublicTurn::Waiting;
-        }
-        self.priority.sort_unstable();
-        self.priority.dedup();
-        PublicTurn::Granted(&self.priority)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum PublicTurn<'a> {
-    Waiting,
-    Granted(&'a [AccountId]),
-}
-
-// Candidates, grants and active episodes all use ascending account order.
-// Consume each ID once, even when a refill serves many accounts at once.
+// Candidates and active episodes both use ascending account order.
 fn take_account(remaining: &mut &[AccountId], id: &AccountId) -> bool {
     while remaining.first().is_some_and(|next| next < id) {
         *remaining = &remaining[1..];
@@ -144,16 +88,33 @@ fn take_account(remaining: &mut &[AccountId], id: &AccountId) -> bool {
     true
 }
 
-impl PublicTurn<'_> {
-    fn take(&mut self, id: &AccountId) -> Turn {
-        let Self::Granted(grants) = self else {
-            return Turn::Waiting;
-        };
-        if take_account(grants, id) {
-            Turn::Granted
+/// Backlogged nodes normally wake on each refill. A slow but regular pump
+/// can still rotate accounts. Missing its cadence beyond the pacer's catch-up
+/// budget cuts the interval, independently of the burst qualification rule.
+#[derive(Clone, Copy)]
+struct Observation {
+    at: Instant,
+    cadence: Duration,
+}
+
+impl Observation {
+    fn covers(self, now: Instant) -> bool {
+        let elapsed = now.duration_since(self.at);
+        elapsed < QUIET_PERIOD && elapsed <= self.cadence + CATCH_UP_WINDOW
+    }
+
+    fn resume(self, now: Instant) -> Self {
+        let elapsed = now.duration_since(self.at);
+        // A wake inside a tick cannot redefine the pump's cadence. Relearn
+        // a slower regular interval without ever bridging the first missed one.
+        let cadence = if elapsed < TICK {
+            self.cadence
+        } else if elapsed >= QUIET_PERIOD {
+            TICK
         } else {
-            Turn::Peer
-        }
+            elapsed
+        };
+        Self { at: now, cadence }
     }
 }
 
@@ -161,9 +122,7 @@ impl PublicTurn<'_> {
 enum ContentionWindow {
     #[default]
     Idle,
-    Saturated {
-        observed: Instant,
-    },
+    Saturated(Observation),
     Handoff {
         until: Instant,
         credit_floor: Option<u64>,
@@ -171,14 +130,14 @@ enum ContentionWindow {
 }
 
 impl ContentionWindow {
-    fn next(self, pressure: Pressure, now: Instant) -> Self {
+    fn next(self, pressure: Pressure, now: Instant, interval: Duration) -> Self {
         if let Pressure::Refill { remaining_bytes } = pressure {
             // Draining a late refill can take several socket handoffs. A new
             // low means grants are outpacing replenishment. Repeated wakes or
             // writes at spare capacity cannot keep renewing the window.
             let draining = match self {
                 Self::Idle => false,
-                Self::Saturated { observed } => now.duration_since(observed) < OBSERVATION_TIMEOUT,
+                Self::Saturated(observed) => observed.covers(now),
                 Self::Handoff {
                     until,
                     credit_floor,
@@ -192,10 +151,14 @@ impl ContentionWindow {
             }
         }
         match (self, pressure) {
-            (_, Pressure::Saturated) => Self::Saturated { observed: now },
+            (Self::Saturated(last), Pressure::Saturated) => Self::Saturated(last.resume(now)),
+            (_, Pressure::Saturated) => Self::Saturated(Observation {
+                at: now,
+                cadence: interval,
+            }),
             (_, Pressure::Idle) => Self::Idle,
-            (Self::Saturated { observed }, _) if now < observed + TICK => Self::Handoff {
-                until: observed + TICK,
+            (Self::Saturated(observed), _) if now < observed.at + TICK => Self::Handoff {
+                until: observed.at + TICK,
                 credit_floor: None,
             },
             (Self::Handoff { until, .. }, _) if now < until => self,
@@ -205,25 +168,38 @@ impl ContentionWindow {
 
     fn confirmed_until(self, now: Instant) -> Instant {
         match self {
-            Self::Saturated { observed } if now.duration_since(observed) >= OBSERVATION_TIMEOUT => {
-                observed + TICK
-            }
+            Self::Saturated(observed) if !observed.covers(now) => observed.at + TICK,
             Self::Handoff { until, .. } => until.min(now),
-            Self::Idle | Self::Saturated { .. } => now,
+            Self::Idle | Self::Saturated(_) => now,
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct Episodes {
+    interval: Duration,
     anchor: Option<Sample>,
+    current: Option<Sample>,
+    latest: Option<Instant>,
+    previous: Option<Instant>,
     window: ContentionWindow,
     accounts: Vec<(AccountId, Episode)>,
 }
 
 impl Episodes {
+    pub(super) fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn needs_candidates(&self, pressure: Pressure, now: Instant) -> bool {
-        !matches!(self.window.next(pressure, now), ContentionWindow::Idle)
+        pressure == Pressure::Saturated
+            || !matches!(
+                self.window.next(pressure, now, self.interval),
+                ContentionWindow::Idle
+            )
     }
 
     // Project an uninterrupted transfer from one anchor so clock-read jitter
@@ -239,48 +215,96 @@ impl Episodes {
         }
     }
 
+    pub(super) const fn competing(&self) -> bool {
+        !matches!(self.window, ContentionWindow::Idle)
+    }
+
+    pub(super) fn accepts(&self, issued: Instant) -> bool {
+        self.competing()
+            && self
+                .current
+                .is_some_and(|at| at.monotonic.duration_since(issued) < TICK)
+    }
+
+    pub(super) fn claim(
+        &mut self,
+        issued: Instant,
+        account: Option<AccountId>,
+        backlogged: bool,
+        emitted: &mut Vec<PrioritySpan>,
+        debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
+    ) {
+        // Only claimed public work proves that the node rotated. A whole
+        // refill counts as one turn regardless of the number of destinations.
+        if self.latest.is_none_or(|last| issued > last) {
+            self.previous = self.latest.replace(issued);
+        }
+        let Some(id) = account else { return };
+        let Ok(index) = self.accounts.binary_search_by_key(&id, |entry| entry.0) else {
+            return;
+        };
+        let at = self
+            .current
+            .expect("claim follows a scheduling observation");
+        // A drained lane can bridge to its next claim, but cannot spend
+        // the gap merely because another writer woke the scheduler.
+        let claim = Claim {
+            issued,
+            previous: self.previous.filter(|last| *last < issued),
+            handoff_end: if backlogged {
+                at.monotonic + TICK
+            } else {
+                at.monotonic
+            },
+        };
+        self.accounts[index].1.confirm(
+            id,
+            at,
+            at.monotonic,
+            Some(claim),
+            &mut Output { emitted, debit },
+        );
+    }
+
     pub(super) fn schedule(
         &mut self,
         at: Sample,
         pressure: Pressure,
         accounts: &[AccountId],
-        turn: PublicTurn<'_>,
         emitted: &mut Vec<PrioritySpan>,
         debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
     ) {
         let at = self.project(at);
+        self.current = Some(at);
         let end = self.window.confirmed_until(at.monotonic);
         self.window = if accounts.is_empty() {
             ContentionWindow::Idle
         } else {
-            self.window.next(pressure, at.monotonic)
+            self.window.next(pressure, at.monotonic, self.interval)
         };
         let mut output = Output { emitted, debit };
         let mut matched = 0;
         let mut remaining = accounts;
-        let mut grants = turn;
         self.accounts.retain_mut(|(id, episode)| {
             let participating = take_account(&mut remaining, id);
             matched += usize::from(participating);
             let competing = participating
                 && match self.window {
-                    ContentionWindow::Saturated { .. } => true,
+                    ContentionWindow::Saturated(_) => true,
                     ContentionWindow::Handoff { .. } => episode.active(),
                     ContentionWindow::Idle => false,
                 };
-            episode.observe(*id, at, end, grants.take(id), competing, &mut output)
+            episode.observe(*id, at, end, competing, &mut output)
         });
-        if matched < accounts.len() && matches!(self.window, ContentionWindow::Saturated { .. }) {
+        if matched < accounts.len() && matches!(self.window, ContentionWindow::Saturated(_)) {
             // Search the sorted prefix only. The candidates are already unique.
             let known = self.accounts.len();
-            let mut grants = turn;
             for &account in accounts {
                 if self.accounts[..known]
                     .binary_search_by_key(&account, |entry| entry.0)
                     .is_err()
                 {
-                    self.accounts
-                        .push((account, Episode::start(at.monotonic, grants.take(&account))));
+                    self.accounts.push((account, Episode::start(at.monotonic)));
                 }
             }
             self.accounts.sort_unstable_by_key(|entry| entry.0);
@@ -297,7 +321,7 @@ impl Episodes {
         let end = self.window.confirmed_until(at.monotonic);
         let mut output = Output { emitted, debit };
         for (account, episode) in &mut self.accounts {
-            episode.confirm(*account, at, end, Turn::Waiting, &mut output);
+            episode.confirm(*account, at, end, None, &mut output);
             episode.publish(output.emitted);
         }
     }
@@ -310,14 +334,16 @@ impl Episodes {
         served: &[AccountId],
     ) -> Vec<PrioritySpan> {
         let mut spans = Vec::new();
-        self.schedule(
-            at,
-            pressure,
-            served,
-            PublicTurn::Granted(served),
-            &mut spans,
-            PrioritySpan::append,
-        );
+        self.schedule(at, pressure, served, &mut spans, PrioritySpan::append);
+        for id in served {
+            self.claim(
+                at.monotonic,
+                Some(*id),
+                true,
+                &mut spans,
+                PrioritySpan::append,
+            );
+        }
         spans
     }
 

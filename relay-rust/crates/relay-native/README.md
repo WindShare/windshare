@@ -68,9 +68,9 @@ between Priority, Standard and Lowest at a 30:5:1 ratio, then fairly across prin
 and sessions. Local service keys receive Priority. Idle capacity is shared.
 
 Official accounts spend priority time only during saturated competition with another
-principal. A grant confirms the opening turn or continuous service since the account's
-previous grant, including peers' turns while the account stayed writable. Queueing
-alone is free. Losing contention, blocking or a scheduler outage breaks continuity.
+principal. Claiming a send permit confirms the opening turn or continued service
+through normal rotation and brief writer handoffs. Queueing and unclaimed
+reservations are free. Blocking or a stalled scheduler breaks continuity.
 After 150 ms of service the entire burst counts. A quiet second separates bursts.
 
 The ledger reserves local service until a receipt or covering status settles its

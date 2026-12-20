@@ -1,72 +1,56 @@
-use super::{PrioritySpan, QUALIFY_MS, Sample, TICK};
+use super::{PrioritySpan, QUALIFY_MS, Sample};
 use std::time::Duration;
 use tokio::time::Instant;
 use windshare_relay_access::AccountId;
 
 // One quiet second separates unrelated spikes, independent of UTC second boundaries.
-const QUIET_PERIOD: Duration = Duration::from_secs(1);
+pub(super) const QUIET_PERIOD: Duration = Duration::from_secs(1);
 // Amortize handoff of continuous service. Reports always drain the qualified tail.
 const PUBLISH_MS: u64 = 1_000;
 
+/// Claims from a single refill share their predecessor even if the writers
+/// consume them in a different order.
 #[derive(Clone, Copy)]
-pub(super) enum Turn {
-    Waiting,
-    Peer,
-    Granted,
+pub(super) struct Claim {
+    pub(super) issued: Instant,
+    pub(super) previous: Option<Instant>,
+    pub(super) handoff_end: Instant,
 }
 
 enum Competition {
     Opening {
         since: Instant,
     },
-    Queued,
     Serving {
         through: Instant,
+        issued: Instant,
         handoff_end: Instant,
-        intervening_turn: bool,
     },
 }
 
 impl Competition {
-    fn new(now: Instant, turn: Turn) -> Self {
-        match turn {
-            Turn::Granted => Self::Serving {
-                through: now,
-                handoff_end: now + TICK,
-                intervening_turn: false,
-            },
-            Turn::Waiting | Turn::Peer => Self::Opening { since: now },
-        }
-    }
-
-    fn confirm(&mut self, end: Instant, turn: Turn) -> Option<(Instant, Instant)> {
-        let granted = matches!(turn, Turn::Granted);
+    fn confirm(&mut self, end: Instant, claim: Option<Claim>) -> Option<(Instant, Instant)> {
         let interval = match self {
-            // Only the account that wins the opening turn can claim it.
-            // A later first grant cannot backfill time spent behind peers.
-            Self::Opening { since } => match turn {
-                Turn::Waiting => None,
-                Turn::Peer => {
-                    *self = Self::Queued;
-                    None
-                }
-                Turn::Granted => {
-                    (end.duration_since(*since) < QUIET_PERIOD).then_some((*since, end))
-                }
-            },
-            Self::Queued => None,
+            Self::Opening { since } => {
+                // The first winner can confirm the opening turn. A later winner
+                // has spent that time queued behind somebody else.
+                let current = claim?;
+                (current.previous.is_none_or(|previous| previous <= *since)
+                    && end.duration_since(*since) < QUIET_PERIOD)
+                    .then_some((*since, end))
+            }
             Self::Serving {
                 through,
+                issued,
                 handoff_end,
-                intervening_turn,
             } => {
-                // A sparse pair alone cannot prove service throughout a long
-                // silence. Keep the boundary until a further grant confirms
-                // rotation, even if this account wins consecutive turns.
-                let continuous =
-                    *intervening_turn || end.duration_since(*handoff_end) < QUIET_PERIOD;
-                if !granted || !continuous {
-                    *intervening_turn |= !matches!(turn, Turn::Waiting);
+                // A single sparse pair cannot establish a long rotation. Leave
+                // its boundary in place for another public turn to confirm.
+                let continuous = claim.is_some_and(|current| {
+                    current.previous.is_some_and(|previous| previous > *issued)
+                        || end.duration_since(*handoff_end) < QUIET_PERIOD
+                });
+                if !continuous {
                     let start = *through;
                     *through = end.min(*handoff_end);
                     return (start < *through).then_some((start, *through));
@@ -74,8 +58,12 @@ impl Competition {
                 Some((*through, end))
             }
         };
-        if granted {
-            *self = Self::new(end, turn);
+        if let Some(last) = claim {
+            *self = Self::Serving {
+                through: end,
+                issued: last.issued,
+                handoff_end: last.handoff_end,
+            };
         }
         interval.filter(|(start, finish)| start < finish)
     }
@@ -181,9 +169,9 @@ impl Burst {
 }
 
 impl Episode {
-    pub(super) fn start(now: Instant, turn: Turn) -> Self {
+    pub(super) fn start(since: Instant) -> Self {
         Self {
-            competition: Some(Competition::new(now, turn)),
+            competition: Some(Competition::Opening { since }),
             burst: Burst::default(),
         }
     }
@@ -197,17 +185,11 @@ impl Episode {
         account: AccountId,
         at: Sample,
         end: Instant,
-        turn: Turn,
+        claim: Option<Claim>,
         output: &mut Output<'_, impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
     ) {
         if let Some(active) = &mut self.competition {
-            // A grant after an expired handoff belongs to a new competition.
-            let turn = if end == at.monotonic {
-                turn
-            } else {
-                Turn::Waiting
-            };
-            if let Some((from, to)) = active.confirm(end, turn) {
+            if let Some((from, to)) = active.confirm(end, claim) {
                 self.burst.record(account, at, from, to, output);
                 self.burst.qualify(output);
             }
@@ -222,15 +204,14 @@ impl Episode {
         account: AccountId,
         at: Sample,
         end: Instant,
-        turn: Turn,
         competing: bool,
         output: &mut Output<'_, impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
     ) -> bool {
         let now = at.monotonic;
-        self.confirm(account, at, end, turn, output);
+        self.confirm(account, at, end, None, output);
         if competing {
             self.competition
-                .get_or_insert_with(|| Competition::new(now, turn));
+                .get_or_insert(Competition::Opening { since: now });
         } else {
             self.competition = None;
         }

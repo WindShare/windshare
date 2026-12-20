@@ -11,18 +11,31 @@ impl Episodes {
         grants: &[AccountId],
     ) -> Vec<PrioritySpan> {
         let mut spans = Vec::new();
-        self.schedule(
-            at,
-            pressure,
-            accounts,
-            if grants.is_empty() {
-                PublicTurn::Waiting
-            } else {
-                PublicTurn::Granted(grants)
-            },
-            &mut spans,
-            PrioritySpan::append,
-        );
+        if pressure == Pressure::Idle && !grants.is_empty() {
+            // A final claim may drain the public queue in the same instant.
+            self.schedule(
+                at,
+                Pressure::Saturated,
+                grants,
+                &mut spans,
+                PrioritySpan::append,
+            );
+        }
+        if pressure != Pressure::Idle {
+            self.schedule(at, pressure, accounts, &mut spans, PrioritySpan::append);
+        }
+        for id in grants {
+            self.claim(
+                at.monotonic,
+                Some(*id),
+                true,
+                &mut spans,
+                PrioritySpan::append,
+            );
+        }
+        if pressure == Pressure::Idle {
+            self.schedule(at, pressure, accounts, &mut spans, PrioritySpan::append);
+        }
         spans
     }
 
@@ -39,7 +52,7 @@ fn measure(origin_ms: u64, ranges: &[(u64, u64)]) -> Vec<PrioritySpan> {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(origin_ms + ms),
     };
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let mut spans = Vec::new();
     for &(from, to) in ranges {
         for ms in (from..to).step_by(5) {
@@ -81,7 +94,7 @@ fn a_quiet_second_restarts_the_grace_period_for_unrelated_spikes() {
 
 #[test]
 fn continuous_service_stays_compact_under_clock_read_jitter() {
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let start = Instant::now();
     let mut spans = Vec::new();
     for ms in (0..=3_500).step_by(5) {
@@ -113,7 +126,7 @@ fn fractional_service_is_independent_of_submillisecond_phase() {
             monotonic: start + Duration::from_micros(us),
             utc: Duration::from_micros(phase + us),
         };
-        let mut tracker = Episodes::default();
+        let mut tracker = Episodes::new(TICK);
         let mut spans = Vec::new();
         for i in 0..1_000 {
             let at = i * 5_000;
@@ -139,7 +152,7 @@ fn a_checkpoint_preserves_grace_and_publishes_a_busy_tail_exactly_once() {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(ms),
     };
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let mut emitted = Vec::new();
     for ms in (0..600_000).step_by(25) {
         emitted.extend(tracker.sample_grants(
@@ -174,7 +187,7 @@ fn a_prior_grant_cannot_pay_for_a_new_wait_during_the_quiet_period() {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(ms),
     };
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let mut emitted = Vec::new();
     for ms in (0..200).step_by(5) {
         emitted.extend(tracker.sample_grants(
@@ -200,7 +213,7 @@ fn reporting_during_refill_cannot_change_qualification() {
         utc: Duration::from_micros(us),
     };
     for checkpoint in [false, true] {
-        let mut tracker = Episodes::default();
+        let mut tracker = Episodes::new(TICK);
         let mut spans = Vec::new();
         for n in 0..30 {
             let us = n * 20_000;
@@ -222,7 +235,7 @@ fn reporting_during_refill_cannot_change_qualification() {
 #[test]
 fn an_isolated_grant_followed_by_queueing_does_not_qualify() {
     let start = Instant::now();
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let mut spans = Vec::new();
     for ms in (0..=2_000).step_by(5) {
         let at = Sample {
@@ -246,7 +259,7 @@ fn a_stalled_scheduler_cannot_bridge_to_a_later_rotation() {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(ms),
     };
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let mut spans = Vec::new();
     for ms in (0..=200).step_by(5) {
         spans.extend(tracker.observe(sample(ms), Pressure::Saturated, &[ACCOUNT]));
@@ -256,7 +269,13 @@ fn a_stalled_scheduler_cannot_bridge_to_a_later_rotation() {
         sample(30_000),
         Pressure::Saturated,
         &[ACCOUNT],
-        PublicTurn::Granted(&[]),
+        &mut spans,
+        PrioritySpan::append,
+    );
+    tracker.claim(
+        sample(30_000).monotonic,
+        None,
+        true,
         &mut spans,
         PrioritySpan::append,
     );
@@ -275,7 +294,7 @@ fn a_stalled_scheduler_cannot_bridge_to_a_later_rotation() {
 #[test]
 fn first_grant_after_others_turns_cannot_retroactively_charge_the_queue() {
     let start = Instant::now();
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let mut spans = Vec::new();
     let mut debit_ms = 0;
     let at = |ms| Sample {
@@ -296,7 +315,13 @@ fn first_grant_after_others_turns_cannot_retroactively_charge_the_queue() {
             at(ms),
             Pressure::Saturated,
             &[ACCOUNT],
-            PublicTurn::Granted(served),
+            &mut spans,
+            &mut debit,
+        );
+        tracker.claim(
+            at(ms).monotonic,
+            served.first().copied(),
+            true,
             &mut spans,
             &mut debit,
         );
@@ -314,14 +339,15 @@ fn first_grant_after_others_turns_cannot_retroactively_charge_the_queue() {
 
 #[test]
 fn consecutive_slow_grants_need_evidence_of_sustained_service() {
+    const PUMP_MS: usize = 100;
     let start = Instant::now();
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(Duration::from_millis(PUMP_MS as u64));
     let mut spans = Vec::new();
     let at = |ms| Sample {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(ms),
     };
-    for ms in (0..=4_000).step_by(100) {
+    for ms in (0..=4_000).step_by(PUMP_MS) {
         let grants: &[AccountId] = if ms % 2_000 == 0 { &[ACCOUNT] } else { &[] };
         spans.extend(tracker.sample_grants(at(ms), Pressure::Saturated, &[ACCOUNT], grants));
         if ms == 2_500 {
@@ -337,7 +363,7 @@ fn consecutive_slow_grants_need_evidence_of_sustained_service() {
 fn joining_and_returning_accounts_only_pay_for_their_own_turns() {
     let start = Instant::now();
     let [a, b, c, d] = [1, 2, 3, 4].map(|id| [id; 16]);
-    let mut episodes = Episodes::default();
+    let mut episodes = Episodes::new(TICK);
     let mut charged = [0; 4];
     for ms in (0..=600).step_by(5) {
         let at = Sample {

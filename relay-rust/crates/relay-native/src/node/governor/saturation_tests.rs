@@ -144,7 +144,7 @@ fn only_distinct_writable_principals_on_saturated_nodes_spend_time() {
 #[test]
 fn episodes_publish_qualified_time_and_tail_before_sleep_without_counting_pauses() {
     let start = Instant::now();
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let mut peers = Candidates::default();
     peers.add(account(1).principal([0; 12]), Class::Priority, ISSUER);
     peers.add(Principal::Local([3; 16]), Class::Standard, ISSUER);
@@ -185,7 +185,7 @@ fn episodes_publish_qualified_time_and_tail_before_sleep_without_counting_pauses
 #[test]
 fn a_new_account_cannot_start_an_episode_during_another_accounts_handoff() {
     let start = Instant::now();
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let mut emitted = Vec::new();
     for ms in 0..=250 {
         let at = Sample {
@@ -204,7 +204,7 @@ fn a_new_account_cannot_start_an_episode_during_another_accounts_handoff() {
 #[test]
 fn pauses_preserve_pending_spans_but_cannot_restart_from_handoff() {
     let start = Instant::now();
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let sample = |ms| Sample {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(100_000 + ms),
@@ -537,7 +537,7 @@ fn active_lanes_tracks_offer_grant_take_remove_and_reset() {
 #[test]
 fn episodes_need_candidates_only_during_saturation_or_handoff_bridge() {
     let start = Instant::now();
-    let mut tracker = Episodes::default();
+    let mut tracker = Episodes::new(TICK);
     let sample = |ms| Sample {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(100_000 + ms),

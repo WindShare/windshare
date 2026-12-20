@@ -305,3 +305,145 @@ fn resume_after_half_second_outage_does_not_qualify_a_short_transfer() {
     state.close_contention(sample(start, 540));
     assert_eq!(state.pending_priority, []);
 }
+
+fn charge_ms(spans: &[PrioritySpan], account: u8) -> u64 {
+    spans
+        .iter()
+        .filter(|s| s.account == [account; 16])
+        .map(|s| s.end_ms - s.start_ms)
+        .sum()
+}
+
+#[test]
+fn one_frame_handoffs_are_independent_of_unrelated_polls() {
+    const FRAME_BYTES: u64 = 10_000;
+    const RATE: u64 = 1_000_000;
+    const RUN_US: u64 = 2_000_000;
+    const HANDOFF_US: u64 = 100;
+    let run = |extra_poll: bool| {
+        let start = Instant::now();
+        let mut state = paced(start, RATE);
+        let writers = [1, 2].map(|id| writer(&mut state, id));
+        let at = |us| Sample {
+            monotonic: start + Duration::from_micros(us),
+            utc: Duration::from_millis(START_MS) + Duration::from_micros(us),
+        };
+        let mut grants = Vec::new();
+        for w in &writers {
+            state.offer(w.lane, std::iter::once(FRAME_BYTES), start);
+        }
+        let step = usize::try_from(TICK.as_micros()).unwrap();
+        for us in (0..=RUN_US).step_by(step) {
+            let now = at(us);
+            state.grant_pending(None, now.monotonic, Some((ISSUER, now)));
+            for w in &writers {
+                if let Some((lane, permit)) = state.take(w.id()) {
+                    grants.push((us, lane));
+                    // The next head arrives at the same instant in both runs.
+                    if extra_poll {
+                        let midway = at(us + HANDOFF_US / 2);
+                        state.grant_pending(None, midway.monotonic, Some((ISSUER, midway)));
+                    }
+                    drop(permit);
+                    let next = at(us + HANDOFF_US);
+                    state.offer(w.lane, std::iter::once(FRAME_BYTES), next.monotonic);
+                    state.grant_pending(Some(w.id()), next.monotonic, Some((ISSUER, next)));
+                }
+            }
+        }
+        state.close_contention(at(RUN_US + HANDOFF_US));
+        (
+            grants,
+            [1, 2].map(|id| charge_ms(&state.pending_priority, id)),
+        )
+    };
+    let (grants, ordinary) = run(false);
+    let (more_polls, observed) = run(true);
+    assert_eq!(grants.len(), 200);
+    assert_eq!(grants, more_polls);
+    // Comparing two zero charges would also pass the skew check.
+    assert!(
+        ordinary
+            .iter()
+            .all(|&ms| ms >= RUN_US / 1_000 - 2 * FRAME_BYTES * 1_000 / RATE)
+    );
+    let max_skew = u64::try_from(TICK.as_millis()).unwrap();
+    assert!(
+        ordinary
+            .into_iter()
+            .zip(observed)
+            .all(|(a, b)| a.abs_diff(b) <= max_skew),
+        "same grants, ordinary_ms={ordinary:?}, extra_poll_ms={observed:?}"
+    );
+}
+
+#[test]
+fn a_stalled_node_cannot_qualify_two_short_transfers() {
+    const STALL_MS: u64 = 120;
+    const ACTIVE_MS: u64 = 40;
+    let start = Instant::now();
+    let mut state = paced(start, 1_000_000);
+    let writers = [1, 2].map(|id| writer(&mut state, id));
+    let step = usize::try_from(TICK.as_millis()).unwrap();
+    for base in [0, ACTIVE_MS + STALL_MS] {
+        for ms in (base..=base + ACTIVE_MS).step_by(step) {
+            let at = sample(start, ms);
+            for w in &writers {
+                state.offer(w.lane, std::iter::repeat(20_000), at.monotonic);
+            }
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            for w in &writers {
+                while state.take(w.id()).is_some() {}
+            }
+        }
+    }
+    state.close_contention(sample(start, 2 * ACTIVE_MS + STALL_MS));
+    assert_eq!(
+        [1, 2].map(|id| charge_ms(&state.pending_priority, id)),
+        [0, 0]
+    );
+}
+
+#[test]
+fn unclaimed_grants_do_not_establish_service() {
+    const FRAME_BYTES: u64 = 65_536;
+    const RUN_MS: u64 = 3_000;
+    let start = Instant::now();
+    let mut state = paced(start, 125_000);
+    let writers = [1, 2].map(|id| writer(&mut state, id));
+    for w in &writers {
+        state.offer(w.lane, std::iter::repeat(FRAME_BYTES), start);
+    }
+    // The pump stays healthy. Neither actor hands any grant to its socket.
+    for ms in (0..=RUN_MS).step_by(usize::try_from(TICK.as_millis()).unwrap()) {
+        let at = sample(start, ms);
+        state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+    }
+    for w in &writers {
+        state.remove(w.lane);
+    }
+    state.close_contention(sample(start, RUN_MS));
+    assert_eq!(
+        [1, 2].map(|id| charge_ms(&state.pending_priority, id)),
+        [0, 0]
+    );
+}
+
+#[test]
+fn an_outage_before_the_first_turn_cannot_qualify_the_opening_wait() {
+    let start = Instant::now();
+    let mut state = paced(start, 1_000_000);
+    let writers = [1, 2].map(|id| writer(&mut state, id));
+    for w in &writers {
+        state.offer(w.lane, std::iter::repeat(20_000), start);
+    }
+    for ms in [0, 200] {
+        let at = sample(start, ms);
+        state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+        for w in &writers {
+            while state.take(w.id()).is_some() {}
+        }
+    }
+    state.close_contention(sample(start, 200));
+    assert_eq!(state.pending_priority, []);
+}

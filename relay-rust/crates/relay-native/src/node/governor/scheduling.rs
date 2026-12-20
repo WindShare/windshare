@@ -1,5 +1,5 @@
-use super::contention::{Candidates, Episodes, Grants, Pressure, PublicTurn, Sample};
-use super::handoff::{Destination, WriterId};
+use super::contention::{Candidates, Episodes, Pressure, Sample};
+use super::handoff::{Destination, Eligibility, WriterId};
 use super::priority_ledger::PriorityLedger;
 use super::{
     Bandwidth, ClassChanges, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service,
@@ -60,7 +60,9 @@ pub(super) struct State {
     classified: u64,
     class_revision: u64,
     candidates: Candidates,
-    grants: Grants,
+    // Empty queues are not scheduler demand. Keep only their expiring handoffs
+    // so an unrelated wake cannot erase an ongoing rotation.
+    drained: BTreeSet<(Instant, u64)>,
     episodes: Episodes,
     pub(super) ledger: PriorityLedger,
     // Grants and closing tails share one buffer until the reporter takes ownership.
@@ -80,8 +82,8 @@ impl State {
             classified: 0,
             class_revision: 0,
             candidates: Candidates::default(),
-            grants: Grants::default(),
-            episodes: Episodes::default(),
+            drained: BTreeSet::new(),
+            episodes: Episodes::new(TICK),
             ledger: PriorityLedger::default(),
             pending_priority: Vec::new(),
         }
@@ -174,6 +176,9 @@ impl State {
         lane.heads
             .extend(sizes.take(SUBMITTED_DATA_FRAMES + 1).skip(known));
         if !was_active && lane.is_active() {
+            if let Some(until) = lane.handoff_until {
+                self.drained.remove(&(until, id));
+            }
             self.active_lanes.insert(id);
         }
         if !lane.heads.is_empty() {
@@ -224,13 +229,25 @@ impl State {
         }
     }
 
+    fn expire_handoffs(&mut self, now: Instant) {
+        while let Some(&(until, id)) = self.drained.first() {
+            if until > now {
+                break;
+            }
+            self.drained.pop_first();
+            self.lanes.get_mut(&id).expect("live handoff").handoff_until = None;
+        }
+    }
+
     pub(super) fn grant_pending(
         &mut self,
         caller: Option<WriterId>,
         now: Instant,
         meter: Option<(Issuer, Sample)>,
     ) {
-        self.grants.clear();
+        self.expire_handoffs(now);
+        let reporting = meter.map(|(issuer, _)| issuer);
+        let mut public_reserved = false;
         let available = self.pacing.replenish(now);
         let mut remaining = available;
         let pressure = loop {
@@ -263,12 +280,20 @@ impl State {
                 }
                 // Full write windows can temporarily withdraw every head. They
                 // may bridge a contest but cannot establish new saturation.
-                Ok(None) if self.active_lanes.len() <= 1 => break Pressure::Idle,
+                Ok(None) if self.active_lanes.len() + self.drained.len() <= 1 => {
+                    break Pressure::Idle;
+                }
                 Err(Unavailable::Bandwidth | Unavailable::Handoff { saturated: true }) => {
                     break Pressure::Saturated;
                 }
                 Ok(None) | Err(Unavailable::Handoff { saturated: false }) => {
-                    break self.grants.handoff(remaining.public_bytes());
+                    break if public_reserved {
+                        Pressure::Refill {
+                            remaining_bytes: remaining.public_bytes(),
+                        }
+                    } else {
+                        Pressure::Handoff
+                    };
                 }
             };
             let id = self
@@ -288,10 +313,11 @@ impl State {
                     .writers
                     .get_mut(&lane.writer)
                     .expect("live destination");
-                writer.grant(id, bytes, now);
-                if let Some((reporting, _)) = meter {
+                let eligibility = Eligibility::classify(lane.class, lane.attribution, reporting);
+                writer.grant(id, eligibility, bytes, now);
+                if !matches!(eligibility, Eligibility::Unmetered) {
                     lane.handoff_until = Some(now + TICK);
-                    self.grants.record(lane.class, lane.attribution, reporting);
+                    public_reserved = true;
                 }
                 if caller != Some(lane.writer) {
                     writer.wake.notify_one();
@@ -315,7 +341,6 @@ impl State {
             at,
             pressure,
             accounts,
-            self.grants.finish(accounts),
             &mut self.pending_priority,
             |span, output| self.ledger.debit(span, output),
         );
@@ -348,6 +373,11 @@ impl State {
             for id in &self.active_lanes {
                 consider(&self.lanes[id]);
             }
+            if self.episodes.competing() {
+                for &(_, id) in &self.drained {
+                    consider(&self.lanes[&id]);
+                }
+            }
         }
     }
 
@@ -356,7 +386,6 @@ impl State {
             at,
             Pressure::Idle,
             &[],
-            PublicTurn::Waiting,
             &mut self.pending_priority,
             |span, output| self.ledger.debit(span, output),
         );
@@ -372,12 +401,35 @@ impl State {
 
     pub(super) fn take(&mut self, writer: WriterId) -> Option<(u64, WritePermit)> {
         let destination = self.writers.get_mut(&writer)?;
-        let (id, permit) = destination.take()?;
+        let (grant, permit) = destination.take()?;
+        let id = grant.lane;
         let lane = self.lanes.get_mut(&id).expect("granted lane");
         debug_assert!(self.active_lanes.contains(&id));
         lane.unclaimed -= 1;
-        if !lane.is_active() {
-            lane.handoff_until = None;
+        let backlogged = lane.is_active();
+        let contested = !matches!(grant.eligibility, Eligibility::Unmetered)
+            && self.episodes.accepts(grant.issued);
+        if contested {
+            let account = match grant.eligibility {
+                Eligibility::Priority(account) => Some(account),
+                _ => None,
+            };
+            self.episodes.claim(
+                grant.issued,
+                account,
+                backlogged,
+                &mut self.pending_priority,
+                |span, output| {
+                    self.ledger.debit(span, output);
+                },
+            );
+        }
+        if !backlogged {
+            if contested && let Some(until) = lane.handoff_until {
+                self.drained.insert((until, id));
+            } else {
+                lane.handoff_until = None;
+            }
             self.active_lanes.remove(&id);
             if destination.residents == 1 {
                 destination.window.scheduled.store(false, Ordering::Relaxed);
@@ -393,6 +445,7 @@ impl State {
     pub(super) fn reset(&mut self) {
         self.scheduler = Scheduler::new(MAX_SESSIONS, MAX_FRAME);
         self.active_lanes.clear();
+        self.drained.clear();
         for session in self.sessions.values_mut() {
             session.directions.clear();
         }
@@ -407,10 +460,14 @@ impl State {
         }
     }
 
-    /// Returns whether the removed lane held pending heads or unclaimed grants.
+    /// Returns whether the removed lane could affect competition.
     pub(super) fn remove(&mut self, id: u64) -> bool {
         let lane = self.lanes.remove(&id).expect("live lane");
         let was_active = lane.is_active();
+        let bridging = !was_active
+            && lane
+                .handoff_until
+                .is_some_and(|until| self.drained.remove(&(until, id)));
         if was_active {
             debug_assert!(self.active_lanes.contains(&id));
             self.active_lanes.remove(&id);
@@ -440,7 +497,7 @@ impl State {
                 self.publish_head(lane.session);
             }
         }
-        was_active
+        was_active || bridging
     }
 
     #[cfg(test)]
