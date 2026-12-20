@@ -2,10 +2,8 @@ use super::{Key, PendingUsage, Reporter, backoff::AuthorityError};
 use crate::storage::node_control::{NextUsageBatch, USAGE_SEQUENCE_CONFLICT_REASON};
 use anyhow::Result;
 use std::{collections::BTreeMap, sync::atomic::Ordering};
-use windshare_relay_access::trust::Generation;
 use windshare_relay_access::usage::{
-    AccountEntitlement, Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES,
-    SettlementBalance, SyncWatermarks, UsageRecord, priority_accounts,
+    Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES, SyncWatermarks, UsageRecord,
 };
 
 const _: () = assert!(crate::config::MAX_RESIDENT_SHARES <= STATUS_BATCH_ENTRIES);
@@ -223,9 +221,9 @@ impl Reporter {
                     acknowledged_seq,
                 },
                 entitlements,
+                acked_before,
             )
             .await?;
-        self.node.usage.advance_settled_epoch(acked_before);
         self.node.access.observe_device_login(issuer, login);
         tracing::debug!(
             event = "authority_status_refreshed",
@@ -242,25 +240,6 @@ impl Reporter {
             sync,
             cursor_advanced: persisted.cursor_advanced,
         })
-    }
-
-    async fn settle(
-        &self,
-        generation: Generation,
-        slot: i64,
-        seq: u64,
-        snapshots: Vec<AccountEntitlement>,
-    ) -> Result<bool> {
-        let node = self.node.clone();
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
-            let _writer = node.lock_control()?;
-            let now = super::super::now().unsigned_abs();
-            let (update, has_more) = store.settle_usage(generation, slot, seq, snapshots, now)?;
-            node.access.apply_access_update(update, now)?;
-            Ok(has_more)
-        })
-        .await?
     }
 
     pub(super) async fn retry(&self) -> Result<BatchDelivery, AuthorityError> {
@@ -287,39 +266,22 @@ impl Reporter {
         let record_count = records.len();
         let (generation, reply, _) = self.report(&pending.batch).await?;
         match reply.result {
-            ReportResult::UsageReceived { acknowledged_seq }
-            | ReportResult::UsageSettled {
-                acknowledged_seq, ..
-            } => {
+            ReportResult::UsageReceived { acknowledged_seq } => {
                 if acknowledged_seq != pending.seq.get() {
                     return Err(AuthorityError::transient(anyhow::anyhow!(
                         "unexpected usage acknowledgement"
                     )));
                 }
-                let has_more = if let ReportResult::UsageSettled { balances, .. } = reply.result {
-                    let snapshots = settlement_snapshots(records, reply.issued_at, balances)?;
-                    let has_more = self
-                        .settle(generation, slot, acknowledged_seq, snapshots)
-                        .await?;
-                    if !has_more {
-                        self.acked_epoch
-                            .fetch_max(flushed_before, Ordering::Release);
-                        self.node.usage.advance_settled_epoch(flushed_before);
-                    }
-                    has_more
-                } else {
-                    self.persist_generation(generation).await?;
-                    let store = self.store.clone();
-                    let has_more = tokio::task::spawn_blocking(move || {
-                        store.acknowledge_usage(issuer, slot, acknowledged_seq)
-                    })
-                    .await??;
-                    if !has_more {
-                        self.acked_epoch
-                            .fetch_max(flushed_before, Ordering::Release);
-                    }
-                    has_more
-                };
+                self.persist_generation(generation).await?;
+                let store = self.store.clone();
+                let has_more = tokio::task::spawn_blocking(move || {
+                    store.acknowledge_usage(issuer, slot, acknowledged_seq)
+                })
+                .await??;
+                if !has_more {
+                    self.acked_epoch
+                        .fetch_max(flushed_before, Ordering::Release);
+                }
                 tracing::info!(
                     event = "usage_batch_acknowledged",
                     batch = ?pending.batch.id,
@@ -372,31 +334,4 @@ impl Reporter {
             ),
         }
     }
-}
-
-fn settlement_snapshots(
-    records: &[UsageRecord],
-    issued_at: u64,
-    balances: Vec<SettlementBalance>,
-) -> Result<Vec<AccountEntitlement>> {
-    let accounts = priority_accounts(records, issued_at);
-    anyhow::ensure!(
-        !accounts.is_empty() && balances.len() == accounts.len(),
-        "incomplete priority settlement"
-    );
-    accounts
-        .into_iter()
-        .zip(balances)
-        .map(|(account, balance)| {
-            let entitlement = balance.entitlement(issued_at);
-            anyhow::ensure!(
-                entitlement.valid_snapshot(issued_at),
-                "invalid settlement snapshot"
-            );
-            Ok(AccountEntitlement {
-                account,
-                entitlement,
-            })
-        })
-        .collect()
 }

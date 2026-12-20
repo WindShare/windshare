@@ -192,7 +192,6 @@ impl PriorityLedger {
     pub(super) fn classify_at(
         &mut self,
         policy: SchedulingPolicy,
-        settled_epoch: u64,
         utc: Duration,
     ) -> SchedulingDecision {
         let (class, allowance) = policy.class(utc.as_secs());
@@ -203,6 +202,7 @@ impl PriorityLedger {
             issuer,
             account,
             quota: Some(snapshot),
+            settled_epoch,
         } = policy
             && self.issuer == Some(issuer)
             && allowance != Allowance::Stale

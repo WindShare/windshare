@@ -5,7 +5,7 @@ mod devices;
 mod policy;
 mod quota;
 pub(crate) use admission::{Authorization, Bearer, Refusal, RefusalReason};
-pub(crate) use control::{AccessSnapshot, AccessUpdate, AuthorityState};
+pub(crate) use control::{AccessSnapshot, AccessUpdate, AuthorityState, SettledAccounts};
 use devices::CredentialIndex;
 pub(crate) use devices::{BoundAccount, DeviceCredential, DeviceKeys};
 pub(super) use policy::PreparedPolicy;
@@ -58,6 +58,7 @@ pub(super) enum SchedulingPolicy {
         issuer: Issuer,
         account: AccountId,
         quota: Option<Quota>,
+        settled_epoch: u64,
     },
 }
 
@@ -397,11 +398,15 @@ impl State {
             Attribution::Anonymous => SchedulingPolicy::Fixed(Class::Lowest),
             Attribution::Account {
                 issuer, account, ..
-            } => SchedulingPolicy::Account {
-                issuer,
-                account,
-                quota: self.quotas.snapshot((issuer, account)),
-            },
+            } => {
+                let (quota, settled_epoch) = self.quotas.scheduling_state((issuer, account));
+                SchedulingPolicy::Account {
+                    issuer,
+                    account,
+                    quota,
+                    settled_epoch,
+                }
+            }
         }
     }
 

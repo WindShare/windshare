@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use windshare_relay_access::{
-    Issuer,
+    AccountId, Issuer,
     blocks::Blocks,
     trust::{self, Generation, TrustStore},
     usage::{NodePolicy, Reply, SignedReply},
@@ -46,6 +46,12 @@ impl AuthorityState {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SettledAccounts<'a> {
+    pub epoch: u64,
+    pub accounts: &'a [(AccountId, u64)],
 }
 
 pub struct AccessUpdate {
@@ -127,14 +133,31 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) fn apply_access_update(&self, mut update: AccessUpdate, now: u64) -> Result<()> {
+    pub(crate) fn apply_access_update(
+        &self,
+        mut update: AccessUpdate,
+        settled: SettledAccounts<'_>,
+        now: u64,
+    ) -> Result<()> {
         let mut state = self.write();
+        let issuer = update.authority.generation.issuer;
         let changed = state.authorities.apply(update.authority)?;
         let retired = state.quotas.retire_before(update.quota_day_floor, now);
         update
             .quotas
             .retain(|&(key, quota)| state.quotas.advance(key, quota, now));
-        if retired != 0 || !update.quotas.is_empty() {
+        // Advance per-account settlement watermarks inside the same write lock so
+        // stopped accounts absent from Status never lose their in-flight local spend.
+        let mut settled_advanced = false;
+        if settled.epoch != 0 {
+            for &(account, day) in settled.accounts {
+                settled_advanced |=
+                    state
+                        .quotas
+                        .mark_settled((issuer, account), day, settled.epoch);
+            }
+        }
+        if retired != 0 || !update.quotas.is_empty() || settled_advanced {
             self.bump_class_revision();
         }
         drop(state);

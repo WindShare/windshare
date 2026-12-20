@@ -13,10 +13,7 @@ pub use reporting::{Authority, Reporter};
 
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
 };
 use windshare_relay_access::{
     AccountId, Attribution, Issuer,
@@ -117,9 +114,6 @@ pub struct Collector {
     issuer: Arc<OnceLock<Issuer>>,
     lookups: Arc<lookup::Requests>,
     records: Arc<Mutex<BTreeMap<Key, PendingUsage>>>,
-    // Highest governor checkpoint epoch whose outbox rows have all been
-    // delivered (or quarantined) and followed by a fresh authority balance.
-    settled_epoch: Arc<AtomicU64>,
 }
 impl Collector {
     pub fn configure(&self, issuer: Issuer) {
@@ -157,14 +151,6 @@ impl Collector {
 
     pub(super) fn reporting_issuer(&self) -> Option<Issuer> {
         self.issuer.get().copied()
-    }
-
-    pub(super) fn settled_epoch(&self) -> u64 {
-        self.settled_epoch.load(Ordering::Acquire)
-    }
-
-    pub(super) fn advance_settled_epoch(&self, epoch: u64) {
-        self.settled_epoch.fetch_max(epoch, Ordering::Release);
     }
 
     pub(super) fn record_priority(&self, spans: &[PrioritySpan]) {

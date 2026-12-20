@@ -359,7 +359,7 @@ fn historical_rows_keep_the_allowance_revision_when_priority_policy_changes() {
 }
 
 #[test]
-fn settlement_matches_split_accounts_and_retries_return_fresh_balances_without_writes() {
+fn split_priority_records_apply_once_and_retries_acknowledge_without_writes() {
     let mut authority = fixture();
     let mut accounts = [1, 2].map(|id| {
         authority
@@ -396,32 +396,27 @@ fn settlement_matches_split_accounts_and_retries_return_fresh_balances_without_w
         ]),
         now,
     );
-    let result = reply(&mut authority, &request);
-    let policy = authority.entitlement_policy(now).unwrap();
-    let expected = |authority: &Authority<Memory, Clock>| ReportResult::UsageSettled {
+    let expected = ReportResult::UsageReceived {
         acknowledged_seq: 1,
-        balances: accounts
-            .iter()
-            .map(|id| {
-                policy
-                    .evaluate(&authority.daily_usage(id, day).unwrap())
-                    .unwrap()
-                    .into()
-            })
-            .collect(),
     };
-    assert_eq!(result, expected(&authority));
+    assert_eq!(reply(&mut authority, &request), expected);
+    assert_eq!(authority.daily_usage(&a, day).unwrap().priority_ms, 3_000);
+    assert_eq!(authority.daily_usage(&b, day).unwrap().priority_ms, 1_000);
+    assert_eq!(
+        authority.daily_usage(&b, day - 1).unwrap().priority_ms,
+        3_000
+    );
     let other = signed(
         &authority,
         &second,
         report(vec![record(a, day, 1_000, 4_000)]),
         now,
     );
-    reply(&mut authority, &other);
+    assert_eq!(reply(&mut authority, &other), expected);
+    authority.store.reset_reads();
     let writes = authority.store.put_count;
-    let retry = reply(&mut authority, &request);
-    assert_ne!(retry, result);
-    assert_eq!(retry, expected(&authority));
+    assert_eq!(reply(&mut authority, &request), expected);
     assert_eq!(authority.store.put_count, writes);
+    assert_eq!(authority.store.key_reads(&key("usage", &a)), 0);
     assert_eq!(authority.daily_usage(&a, day).unwrap().priority_ms, 4_000);
 }

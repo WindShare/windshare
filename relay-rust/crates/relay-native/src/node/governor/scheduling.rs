@@ -72,7 +72,6 @@ pub(super) struct State {
     access: Option<Service>,
     classified: u64,
     class_revision: u64,
-    settled_epoch: u64,
     candidates: Candidates,
     episodes: Episodes,
     pub(super) ledger: PriorityLedger,
@@ -103,7 +102,6 @@ impl State {
             access,
             classified: 0,
             class_revision: 0,
-            settled_epoch: 0,
             candidates: Candidates::default(),
             episodes: Episodes::default(),
             ledger: PriorityLedger::default(),
@@ -150,13 +148,12 @@ impl State {
 
     #[cfg(test)]
     pub(super) fn refresh_classes(&mut self, access: &Service, second: u64) -> ClassChanges {
-        self.refresh_classes_at(access, 0, std::time::Duration::from_secs(second))
+        self.refresh_classes_at(access, std::time::Duration::from_secs(second))
     }
 
     pub(super) fn refresh_classes_at(
         &mut self,
         access: &Service,
-        settled_epoch: u64,
         utc: std::time::Duration,
     ) -> ClassChanges {
         let second = utc.as_secs();
@@ -164,7 +161,6 @@ impl State {
         if !self.ledger.take_change()
             && self.classified == second
             && self.class_revision == revision
-            && self.settled_epoch == settled_epoch
         {
             return ClassChanges::default();
         }
@@ -176,9 +172,7 @@ impl State {
         let classify = access.classifier();
         for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
-            let decision = self
-                .ledger
-                .classify_at(classify(lane.attribution), settled_epoch, utc);
+            let decision = self.ledger.classify_at(classify(lane.attribution), utc);
             lane.class = decision.class();
             if let Some(from) = self.scheduler.reclassify(principal, lane.class) {
                 changes.reclassified.push(Reclassification {
@@ -190,7 +184,6 @@ impl State {
             }
         }
         self.class_revision = revision;
-        self.settled_epoch = settled_epoch;
         self.classified = second;
         changes
     }

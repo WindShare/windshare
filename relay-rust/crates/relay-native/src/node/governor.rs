@@ -169,9 +169,7 @@ impl Governor {
         let mut state = self.state.lock().expect("governor");
         let policy = self.access.classifier()(attribution);
         let utc = Sample::now(Instant::now()).utc;
-        let decision = state
-            .ledger
-            .classify_at(policy, self.usage.settled_epoch(), utc);
+        let decision = state.ledger.classify_at(policy, utc);
         let key = Key::from(flow.session());
         let id = state.register(key, attribution, decision.class(), wake, window)?;
         drop(state);
@@ -252,8 +250,7 @@ impl Governor {
             state.ledger.bind(issuer);
             (issuer, sample)
         });
-        let changes =
-            state.refresh_classes_at(&self.access, self.usage.settled_epoch(), sample.utc);
+        let changes = state.refresh_classes_at(&self.access, sample.utc);
         before_grant(state);
         state.grant_pending(caller, sample.monotonic, meter);
         changes

@@ -71,19 +71,31 @@ impl Quota {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Entry {
+    quota: Quota,
+    // Highest outbox checkpoint epoch reflected by an authority snapshot for this account.
+    settled_epoch: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Quotas {
-    accounts: BTreeMap<AccountKey, Quota>,
+    accounts: BTreeMap<AccountKey, Entry>,
     deadlines: BTreeSet<(u128, AccountKey)>,
     day_floor: u64,
 }
 
 impl Quotas {
     pub(super) fn snapshot(&self, key: AccountKey) -> Option<Quota> {
+        self.scheduling_state(key).0
+    }
+
+    pub(super) fn scheduling_state(&self, key: AccountKey) -> (Option<Quota>, u64) {
         self.accounts
             .get(&key)
             .copied()
-            .filter(|quota| quota.day >= self.day_floor)
+            .filter(|entry| entry.quota.day >= self.day_floor)
+            .map_or((None, 0), |entry| (Some(entry.quota), entry.settled_epoch))
     }
 
     pub(super) fn allowance(&self, key: AccountKey, now: u64) -> Allowance {
@@ -97,13 +109,40 @@ impl Quotas {
             return false;
         }
         let previous = self.accounts.get(&key).copied();
-        if let Some(previous) = previous {
-            if previous.day >= day_floor && next.order_key() <= previous.order_key() {
+        let settled_epoch = if let Some(previous) = previous {
+            if previous.quota.day >= day_floor && next.order_key() <= previous.quota.order_key() {
                 return false;
             }
-            self.deadlines.remove(&(previous.deadline(), key));
+            self.deadlines.remove(&(previous.quota.deadline(), key));
+            if previous.quota.day == next.day {
+                previous.settled_epoch
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        self.insert(
+            key,
+            Entry {
+                quota: next.at(now),
+                settled_epoch,
+            },
+        );
+        true
+    }
+
+    pub(super) fn mark_settled(&mut self, key: AccountKey, day: u64, epoch: u64) -> bool {
+        if epoch == 0 {
+            return false;
         }
-        self.insert(key, next.at(now));
+        let Some(entry) = self.accounts.get_mut(&key) else {
+            return false;
+        };
+        if entry.quota.day != day || epoch <= entry.settled_epoch {
+            return false;
+        }
+        entry.settled_epoch = epoch;
         true
     }
 
@@ -126,18 +165,24 @@ impl Quotas {
                 break;
             }
             self.deadlines.pop_first();
-            let quota = self.accounts.remove(&key).expect("indexed quota");
-            if quota.day >= self.day_floor {
-                self.insert(key, quota.at(now));
+            let entry = self.accounts.remove(&key).expect("indexed quota");
+            if entry.quota.day >= self.day_floor {
+                self.insert(
+                    key,
+                    Entry {
+                        quota: entry.quota.at(now),
+                        settled_epoch: entry.settled_epoch,
+                    },
+                );
             }
             retired += 1;
         }
         retired
     }
 
-    fn insert(&mut self, key: AccountKey, quota: Quota) {
-        self.accounts.insert(key, quota);
-        self.deadlines.insert((quota.deadline(), key));
+    fn insert(&mut self, key: AccountKey, entry: Entry) {
+        self.accounts.insert(key, entry);
+        self.deadlines.insert((entry.quota.deadline(), key));
     }
 }
 

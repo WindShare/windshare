@@ -14,7 +14,6 @@ impl Governor {
             .ledger
             .classify_at(
                 self.access.classifier()(attribution),
-                self.usage.settled_epoch(),
                 Duration::from_secs(now),
             )
             .class()
@@ -95,7 +94,9 @@ fn usage_diagnostics_release_the_scheduler_before_writing() {
     // register a callsite against an absent subscriber.
     crate::test_support::capture_events(|| {
         tracing::subscriber::with_default(subscriber, || {
-            access.apply_access_update(update, 100).unwrap();
+            access
+                .apply_access_update(update, crate::node::access::SettledAccounts::default(), 100)
+                .unwrap();
             assert!(wrote.swap(false, Ordering::Relaxed));
             governor.test_record_service(PrioritySpan {
                 account: id,

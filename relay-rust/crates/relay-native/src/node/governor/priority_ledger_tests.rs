@@ -12,7 +12,21 @@ impl PriorityLedger {
         settled_epoch: u64,
         second: u64,
     ) -> SchedulingDecision {
-        self.classify_at(policy, settled_epoch, Duration::from_secs(second))
+        let policy = match policy {
+            SchedulingPolicy::Account {
+                issuer,
+                account,
+                quota,
+                ..
+            } => SchedulingPolicy::Account {
+                issuer,
+                account,
+                quota,
+                settled_epoch,
+            },
+            fixed @ SchedulingPolicy::Fixed(_) => fixed,
+        };
+        self.classify_at(policy, Duration::from_secs(second))
     }
 }
 
@@ -29,6 +43,7 @@ fn policy(day: u64, version: u64, seconds: u64) -> SchedulingPolicy {
                 remaining_priority_seconds: seconds,
             }),
         }),
+        settled_epoch: 0,
     }
 }
 

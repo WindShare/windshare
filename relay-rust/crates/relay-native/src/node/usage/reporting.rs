@@ -697,15 +697,29 @@ impl Reporter {
         generation: Generation,
         report: AccessReport,
         entitlements: Vec<AccountEntitlement>,
+        settled_epoch: u64,
     ) -> Result<PersistedAccess> {
         let store = self.store.clone();
         let node = self.node.clone();
         tokio::task::spawn_blocking(move || {
             let _writer = node.lock_control()?;
             let now = super::super::now().unsigned_abs();
+            let settled: Vec<_> = if settled_epoch > 0 {
+                entitlements
+                    .iter()
+                    .map(|entry| (entry.account, entry.entitlement.day))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let saved = store.save_access_report(generation, report, entitlements, now)?;
             let refreshed_quotas = saved.update.quotas.len();
-            node.access.apply_access_update(saved.update, now)?;
+            let settled = crate::node::access::SettledAccounts {
+                epoch: settled_epoch,
+                accounts: &settled,
+            };
+            node.access
+                .apply_access_update(saved.update, settled, now)?;
             Ok(PersistedAccess {
                 refreshed_quotas,
                 cursor_advanced: saved.usage_cursor == Some(UsageCursorUpdate::Advanced),

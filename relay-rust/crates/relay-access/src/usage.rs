@@ -214,53 +214,6 @@ pub struct AccountEntitlement {
     pub entitlement: Entitlement,
 }
 
-/// Balances follow sorted, distinct current-day priority accounts in the request.
-///
-/// Omitting repeated account IDs and day bounds keeps a full reply within budget.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SettlementBalance {
-    pub version: u64,
-    #[serde(rename = "bytes")]
-    pub remaining_bytes: u64,
-    #[serde(rename = "seconds")]
-    pub remaining_priority_seconds: u64,
-}
-
-impl From<Entitlement> for SettlementBalance {
-    fn from(snapshot: Entitlement) -> Self {
-        Self {
-            version: snapshot.version,
-            remaining_bytes: snapshot.remaining_bytes,
-            remaining_priority_seconds: snapshot.remaining_priority_seconds,
-        }
-    }
-}
-
-impl SettlementBalance {
-    pub const fn entitlement(self, issued_at: u64) -> Entitlement {
-        Entitlement {
-            day: issued_at / crate::entitlement::DAY_SECONDS,
-            version: self.version,
-            valid_until: crate::entitlement::expires_at(issued_at),
-            remaining_bytes: self.remaining_bytes,
-            remaining_priority_seconds: self.remaining_priority_seconds,
-        }
-    }
-}
-
-pub fn priority_accounts(
-    records: &[UsageRecord],
-    issued_at: u64,
-) -> alloc::collections::BTreeSet<AccountId> {
-    let day = issued_at / crate::entitlement::DAY_SECONDS;
-    records
-        .iter()
-        .filter(|r| r.day == day && !r.priority_intervals.is_empty())
-        .map(|r| r.account)
-        .collect()
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Admission {
@@ -304,10 +257,6 @@ pub enum ReportResult {
     },
     UsageReceived {
         acknowledged_seq: u64,
-    },
-    UsageSettled {
-        acknowledged_seq: u64,
-        balances: Vec<SettlementBalance>,
     },
     UsageConflict {
         acknowledged_seq: u64,

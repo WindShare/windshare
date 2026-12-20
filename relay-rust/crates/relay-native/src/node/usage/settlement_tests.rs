@@ -25,36 +25,52 @@ async fn a_retry_can_settle_a_lost_receipt_before_the_next_status() {
 }
 
 #[tokio::test]
-async fn a_stopped_share_settles_without_a_resident_heartbeat() {
+async fn a_stopped_share_preserves_in_flight_spend_across_empty_status() {
     let (fixture, share) = Settlement::with_share().await;
     fixture.spend_ms(0..FIRST_MS);
     drop(share);
     fixture.flush_first_batch().await;
     fixture.acknowledge().await;
 
-    // A stopped account is absent from status. The persisted snapshot must
-    // already reflect the receipt before a restart or a new share can use it.
-    let restored = fixture
-        .reporter
-        .store
-        .initialize_control(fixture.now)
-        .unwrap();
-    let quota = restored
-        .quotas
-        .iter()
-        .find(|(key, _)| *key == (fixture.issuer, fixture.account))
-        .unwrap()
-        .1;
-    assert_eq!(
-        quota.balance.unwrap().remaining_priority_seconds,
-        REMAINING_SECONDS
-    );
-    assert_eq!(fixture.class(), Class::Priority);
+    // A stopped account is absent from Status, so an empty Status heartbeat must
+    // not advance its per-account settled_epoch or clear its in-flight local spend.
     fixture.reporter.refresh().await.unwrap();
     let _new_share = fixture.reserve(8);
-    fixture.reporter.lookup(&[fixture.account]).await.unwrap();
+    assert_eq!(fixture.class(), Class::Priority);
     fixture.spend_ms(FIRST_MS..LIMIT_MS - 1);
     fixture.assert_last_millisecond();
+
+    // Once Status queries the reconnected account, the authority snapshot reconciles
+    // the prior in-flight batch while preserving the newly earned spend.
+    fixture.reporter.refresh().await.unwrap();
+    assert_eq!(fixture.class(), Class::Standard);
+}
+
+#[tokio::test]
+async fn stopped_exhausted_share_stays_standard_across_empty_status_and_heals_via_lookup() {
+    let (fixture, share) = Settlement::with_share().await;
+    fixture.spend_ms(0..LIMIT_MS);
+    assert_eq!(fixture.class(), Class::Standard);
+    drop(share);
+    fixture
+        .reporter
+        .flush(FlushMode::Due, fixture.now, crate::node::now)
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.reporter.retry().await.unwrap(),
+        outbox::BatchDelivery::Acknowledged { has_more: false }
+    ));
+
+    // Empty Status must not falsely revive the exhausted account to Priority.
+    fixture.reporter.refresh().await.unwrap();
+    let _new_share = fixture.reserve(9);
+    assert_eq!(fixture.class(), Class::Standard);
+
+    // An explicit EntitlementLookup (e.g. after an admin limit boost keeping 90s remaining)
+    // updates this specific account's settled_epoch and heals it cleanly.
+    fixture.reporter.lookup(&[fixture.account]).await.unwrap();
+    assert_eq!(fixture.class(), Class::Priority);
 }
 
 #[tokio::test]

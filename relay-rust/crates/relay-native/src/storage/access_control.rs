@@ -33,7 +33,7 @@ pub struct SavedAccessReport {
     pub usage_cursor: Option<UsageCursorUpdate>,
 }
 
-pub(super) fn save_update(
+fn save_update(
     db: &Connection,
     authority: AuthorityState,
     snapshots: Vec<AccountEntitlement>,

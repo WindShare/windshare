@@ -11,7 +11,7 @@ use windshare_relay_access::{
 };
 
 #[tokio::test]
-async fn only_a_local_receipt_can_clear_local_service_without_a_status() {
+async fn status_clears_local_service_only_after_the_local_outbox_drains() {
     use windshare_relay_access::entitlement::{Class, DEFAULT_DAILY_PRIORITY_SECONDS};
     use windshare_relay_core::identifiers::ShareId;
 
@@ -71,8 +71,9 @@ async fn only_a_local_receipt_can_clear_local_service_without_a_status() {
     assert_eq!(governor.test_class(attribution, now), Class::Standard);
     state.lock().unwrap().fail_usage = false;
     reporter.retry().await.unwrap();
-    // The authority kept the same balance, as for fully overlapping service.
-    assert_eq!(governor.test_class(attribution, now), Class::Priority);
+    // UsageReceived carries no balance; local exhaustion holds until Status
+    // confirms the authority kept the same balance after the outbox drained.
+    assert_eq!(governor.test_class(attribution, now), Class::Standard);
     reporter.refresh().await.unwrap();
     assert_eq!(governor.test_class(attribution, now), Class::Priority);
     server.abort();
