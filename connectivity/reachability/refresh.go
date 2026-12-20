@@ -8,13 +8,19 @@ func (a *Authority) RefreshUnavailable() {
 	defer a.mu.Unlock()
 	now := a.config.Now()
 	for key, resource := range a.resources {
-		if resource.gateway == nil && a.needed(key, now, false) {
-			if resource.cancel != nil {
-				resource.refreshPending = true
-			} else {
-				resource.attempted = false
-				resource.nextGateway = 0
-			}
+		if resource.gateway != nil && !resource.term.unconfirmedExpired(now) {
+			continue
+		}
+		if !a.needed(key, now, false) {
+			continue
+		}
+		// The worker owns retirement. A catalog change may arrive after
+		// expiry but before the worker has discarded the old handle.
+		if resource.cancel != nil || resource.gateway != nil {
+			resource.refreshPending = true
+		} else {
+			resource.attempted = false
+			resource.nextGateway = 0
 		}
 	}
 	a.signal()
