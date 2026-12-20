@@ -43,8 +43,8 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 ```
 
 - Confirm a separate console before sending your device name. CLI and desktop remember the origin locally for each paired relay. Copying `config.json` alone does not transfer consent.
-- Relay discovery and pairing respect `HTTPS_PROXY` and `NO_PROXY`, including confirmed separate consoles. Direct connections to a separate console or a relay discovered on a public address must stay public through retries and cancellation.
-- A separate console must be a public HTTPS origin. Loopback addresses may use different ports with the same scheme.
+- Relay discovery and pairing honor `HTTPS_PROXY` and `NO_PROXY`. The proxy resolves proxied destinations. If proxy authentication fails, check your settings and retry the same command.
+- A separate console requires a public HTTPS origin. Direct connections to it or a relay discovered on a public IP stay on public IPs through retries and cancellation. Loopback addresses may use different ports with the same scheme.
 - For browser pairing without a terminal prompt, pass `--trust-console https://console.example.com`. The origin including port must match even on retries or after prior approval. `--no-browser` leaves the approval link for you to open.
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.

@@ -131,12 +131,6 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 	if err := request.checkConsole(d); err != nil {
 		return err
 	}
-	_, _, route, err := run.dependencies.consoleRequest(ctx, pending.claimAuthority, d, "", nil)
-	if err != nil {
-		return err
-	}
-	run.dependencies.Log.Info("relay_console_route", "operation_id", pending.OperationID,
-		"delegated", d.delegated(), "route", route)
 	if !d.delegated() {
 		return nil
 	}
@@ -147,6 +141,15 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 	case saved.ConsoleApprovals.Allows(pending.RelayURL, d.origin):
 		source = "remembered"
 	default:
+		// Avoid prompting for a route that cannot be selected. Consent can take
+		// arbitrarily long, so the actual send selects its own current route.
+		req, err := pending.consoleRequest(ctx, "", nil)
+		if err != nil {
+			return err
+		}
+		if _, err := run.dependencies.proxyFor(req); err != nil {
+			return err
+		}
 		source = "interactive"
 		run.dependencies.Log.Info("relay_console_confirmation_requested", "operation_id", pending.OperationID,
 			"relay_origin", d.relayOrigin, "console_origin", d.origin)
@@ -180,8 +183,13 @@ func (authority claimAuthority) consoleDestination() (destination, error) {
 	return d, nil
 }
 
-// Direct connections to a separate public console or a relay discovered on a
-// public address pin DNS to public IPs; proxied connections follow user config.
-func (d destination) requiresPublicDial(relay addressConstraint) bool {
-	return d.publicDelegation() || (!d.delegated() && relay == publicOnly)
+// Only a same-origin console inherits the relay's direct dial constraint.
+func (d destination) directConstraint(relay addressConstraint) addressConstraint {
+	if !d.delegated() {
+		return relay
+	}
+	if d.publicDelegation() {
+		return publicOnly
+	}
+	return userNetwork
 }

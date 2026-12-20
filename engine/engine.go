@@ -278,6 +278,7 @@ func New(config Config) (*Engine, error) {
 		_ = revisions.Close()
 		return nil, err
 	}
+	config.RelaySetup.Diagnostics = engineDiagnostics
 	return &Engine{
 		networkState: networkState,
 		network:      network,

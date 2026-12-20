@@ -142,7 +142,7 @@ func TestSeparateConsoleFollowsProxyAfterConsent(t *testing.T) {
 	confirmed := base
 	confirmed.ConfirmConsole = confirm
 	proxyErr = true
-	if _, err := service.Run(t.Context(), confirmed, nil); !errors.Is(err, badProxy) || ConnectionProblemOf(err) != problemUnreachable || prompts != 0 || proxiedPosts != 0 || store.saved.Pending != nil {
+	if _, err := service.Run(t.Context(), confirmed, nil); !errors.Is(err, badProxy) || ConnectionProblemOf(err) != problemProxyConfig || prompts != 0 || proxiedPosts != 0 || store.saved.Pending != nil {
 		t.Fatal("broken proxy selector reached consent or dial", err, prompts, proxiedPosts)
 	}
 	proxyErr = false

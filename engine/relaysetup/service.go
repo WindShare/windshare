@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"sync"
 	"time"
+
+	"github.com/windshare/windshare/core/diagnostics"
 )
 
 type Operation string
@@ -57,12 +59,13 @@ type Dependencies struct {
 	PublicHTTP HTTPClient
 	// Proxy selects the route for a URL without dialing. An injected HTTP
 	// client that uses a proxy must supply its matching selector.
-	Proxy    func(*http.Request) (*url.URL, error)
-	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
-	Now      func() time.Time
-	Random   io.Reader
-	Wait     func(context.Context, time.Duration) error
-	Log      *slog.Logger
+	Proxy       func(*http.Request) (*url.URL, error)
+	LookupIP    func(context.Context, string, string) ([]netip.Addr, error)
+	Now         func() time.Time
+	Random      io.Reader
+	Wait        func(context.Context, time.Duration) error
+	Log         *slog.Logger
+	Diagnostics diagnostics.Sink
 }
 type Request struct {
 	TrustedConsoleOrigin string
@@ -130,7 +133,7 @@ func New(dependencies Dependencies) *Service {
 		dependencies.Wait = wait
 	}
 	if dependencies.Log == nil {
-		dependencies.Log = slog.New(slog.NewJSONHandler(io.Discard, nil))
+		dependencies.Log = slog.New(slog.DiscardHandler)
 	}
 	return &Service{dependencies: dependencies}
 }

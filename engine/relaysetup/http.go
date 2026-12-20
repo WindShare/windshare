@@ -80,6 +80,9 @@ const (
 )
 
 func ConnectionProblemOf(err error) ConnectionProblem {
+	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
+		return proxy.problem
+	}
 	if transport, ok := errors.AsType[*transportError](err); ok {
 		return transport.problem()
 	}
@@ -234,6 +237,12 @@ func (failure *relayIdentityError) Error() string {
 // retry, mapping transport outages and 5xx responses onto the same progress
 // stage while preserving distinct error types for callers and logs.
 func transientFailure(err error) (stage string, delay time.Duration, ok bool) {
+	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
+		if !proxy.temporary() {
+			return "", 0, false
+		}
+		return codeTemporarilyUnavailable, defaultRetryDelay, true
+	}
 	if _, ok := errors.AsType[*transportError](err); ok {
 		return codeTemporarilyUnavailable, defaultRetryDelay, true
 	}
@@ -254,6 +263,9 @@ func logFailure(logger *slog.Logger, message string, err error, attrs ...any) {
 }
 
 func failureDiagnosticAttr(err error) (slog.Attr, bool) {
+	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
+		return proxy.diagnostic(), true
+	}
 	if transport, ok := errors.AsType[*transportError](err); ok && transport.cause != nil {
 		return slog.Any("cause", transport.cause), true
 	}
@@ -365,12 +377,15 @@ type discovery struct {
 	AccountLoginPage string                       `json:"account_login_page"`
 }
 
-func call(client HTTPClient, request *http.Request, out any) error {
-	ctx, method := request.Context(), request.Method
-	response, err := client.Do(request)
+func (r routedRequest) call(out any) error {
+	ctx, method := r.req.Context(), r.req.Method
+	response, err := r.client.Do(r.req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if proxy := proxyConnectFailure(err); proxy != nil {
+			return proxy
 		}
 		if errors.Is(err, publicdial.ErrAddress) {
 			return ErrPublicAddress
@@ -378,6 +393,9 @@ func call(client HTTPClient, request *http.Request, out any) error {
 		return &transportError{method: method, cause: err}
 	}
 	defer response.Body.Close()
+	if r.route == routeProxy && response.StatusCode == http.StatusProxyAuthRequired {
+		return proxyRejection(response.StatusCode)
+	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
