@@ -19,6 +19,7 @@ const maxXMLBytes = 64 * 1024
 const maxXMLDepth = 16
 const (
 	soapInvalidAction                = 401
+	soapActionFailed                 = 501
 	soapOptionalActionNotImplemented = 602
 	soapNotAuthorized                = 606
 	soapNoPinhole                    = 704

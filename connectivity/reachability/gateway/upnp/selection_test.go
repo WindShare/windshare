@@ -189,21 +189,21 @@ func TestAutoUPnPRejectedCachedMappingIsNotReplayed(t *testing.T) {
 	for _, tc := range []struct {
 		serviceType string
 		code        uint16
-		wantWrites  int
+		wantActions []string
 	}{
-		{WANIPv1, 501, 1},
-		{WANIPv2, 501, 1},
-		{WANIPv1, 601, 1},
-		{WANIPv2, 601, 1},
-		{WANIPv1, 718, 2},
-		{WANIPv1, 729, 1},
-		{WANIPv2, 729, 1},
+		{WANIPv1, 501, []string{"AddPortMapping"}},
+		{WANIPv2, 501, []string{"AddAnyPortMapping", "AddPortMapping"}},
+		{WANIPv1, 601, []string{"AddPortMapping"}},
+		{WANIPv2, 601, []string{"AddAnyPortMapping"}},
+		{WANIPv1, 718, []string{"AddPortMapping", "AddPortMapping"}},
+		{WANIPv1, 729, []string{"AddPortMapping"}},
+		{WANIPv2, 729, []string{"AddAnyPortMapping"}},
 	} {
 		code := strconv.Itoa(int(tc.code))
 		t.Run(tc.serviceType+"/"+code, func(t *testing.T) {
 			route := testUPnPRoute()
 			var scans atomic.Int32
-			var ports []string
+			var actions, ports []string
 			auto := Auto{Gateway: route.gateway, Egress: route.egress,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					scans.Add(1)
@@ -217,6 +217,7 @@ func TestAutoUPnPRejectedCachedMappingIsNotReplayed(t *testing.T) {
 						case "GetSpecificPortMappingEntry":
 							return soapFailure("714"), nil
 						case "AddPortMapping", "AddAnyPortMapping":
+							actions = append(actions, action)
 							ports = append(ports, args["NewExternalPort"])
 							return soapFailure(code), nil
 						}
@@ -234,8 +235,8 @@ func TestAutoUPnPRejectedCachedMappingIsNotReplayed(t *testing.T) {
 			req.Endpoint.Protocol = r.TCP
 			_, err := auto.Create(t.Context(), req)
 			if !errors.Is(err, r.ErrUnavailable) || !isSOAPFault(err, tc.code) || scans.Load() != 2 ||
-				len(ports) != tc.wantWrites || (len(ports) == 2 && ports[0] == ports[1]) {
-				t.Fatal(err, scans.Load(), ports)
+				!slices.Equal(actions, tc.wantActions) || (tc.code == soapConflict && ports[0] == ports[1]) {
+				t.Fatal(err, scans.Load(), actions, ports)
 			}
 			if _, err := auto.Create(t.Context(), request()); err != nil || scans.Load() != 2 {
 				t.Fatal("TCP rejection discarded a usable UDP service", err, scans.Load())

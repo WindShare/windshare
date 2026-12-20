@@ -41,7 +41,11 @@ func fallbackForCreation(err error) installFallback {
 	switch f.Action {
 	case "AddAnyPortMapping":
 		switch f.Code {
-		case soapInvalidAction, soapOptionalActionNotImplemented:
+		// Consumer IGDv2 routers commonly report generic 501 Action Failed for
+		// stubbed or broken AddAnyPortMapping while AddPortMapping still works.
+		// HTTP 500 SOAP 501 is already an explicit rejection with no side
+		// effect, so try same-service AddPortMapping before skipping the WAN.
+		case soapInvalidAction, soapActionFailed, soapOptionalActionNotImplemented:
 			return tryFixedPort
 		case soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly, soapNoPorts:
 			return discardService

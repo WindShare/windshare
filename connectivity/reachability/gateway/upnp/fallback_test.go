@@ -212,6 +212,7 @@ func TestAutoUPnPFallbackOnlyOnExplicitRejection(t *testing.T) {
 		{"timeout", WANIPv2, func() (*http.Response, error) { return nil, context.DeadlineExceeded }, []string{"AddAnyPortMapping"}, 0},
 		{"conflict with contradictory HTTP status", WANIPv2, faultWithOKStatus("729"), []string{"AddAnyPortMapping"}, 0},
 		{"action failed with contradictory HTTP status", WANIPv1, faultWithOKStatus("501"), []string{"AddPortMapping", "GetSpecificPortMappingEntry"}, 0},
+		{"automatic port action failed with contradictory HTTP status", WANIPv2, faultWithOKStatus("501"), []string{"AddAnyPortMapping"}, 0},
 		{"ambiguous automatic port rejection", WANIPv2, faultWithOKStatus("601"), []string{"AddAnyPortMapping"}, 0},
 		{"ambiguous fixed port rejection", WANIPv1, faultWithOKStatus("601"), []string{"AddPortMapping", "GetSpecificPortMappingEntry"}, 0},
 		{"missing port", WANIPv2, func() (*http.Response, error) { return soapSuccess("AddAnyPortMapping", ""), nil }, []string{"AddAnyPortMapping"}, 0},
@@ -393,7 +394,8 @@ func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
 		{"fixed port invalid args", WANIPv1, []rejection{{"AddPortMapping", "402"}}},
 		{"fixed port action failed", WANIPv1, []rejection{{"AddPortMapping", "501"}}},
 		{"fixed port argument out of range", WANIPv1, []rejection{{"AddPortMapping", "601"}}},
-		{"automatic port action failed", WANIPv2, []rejection{{"AddAnyPortMapping", "501"}}},
+		{"automatic port invalid args", WANIPv2, []rejection{{"AddAnyPortMapping", "402"}}},
+		{"automatic port action failed then fixed port rejected", WANIPv2, []rejection{{"AddAnyPortMapping", "501"}, {"AddPortMapping", "501"}}},
 		{"automatic port argument out of range", WANIPv2, []rejection{{"AddAnyPortMapping", "601"}}},
 		{"optional automatic action not implemented then fixed port rejected", WANIPv2, []rejection{{"AddAnyPortMapping", "602"}, {"AddPortMapping", "602"}}},
 		{"automatic port external wildcard required", WANIPv2, []rejection{{"AddAnyPortMapping", "727"}}},
@@ -434,20 +436,78 @@ func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
 	}
 }
 
-func TestUPnPAddAnyOptionalNotImplementedFallsBackToFixedPort(t *testing.T) {
-	var actions []string
+func TestUPnPAddAnyRejectionFallsBackToFixedPort(t *testing.T) {
+	for _, code := range []string{"401", "501", "602"} {
+		t.Run("soap-"+code, func(t *testing.T) {
+			var actions []string
+			var fallbackEvents []r.Event
+			client := Client{
+				Service: service(WANIPv2),
+				Observe: func(event r.Event) {
+					if event.Kind == "upnp-add-port-fallback" {
+						fallbackEvents = append(fallbackEvents, event)
+					}
+				},
+				HTTP: func(req *http.Request) (*http.Response, error) {
+					action, _ := readSOAPRequest(t, req)
+					actions = append(actions, action)
+					if action == "AddAnyPortMapping" {
+						return soapFailure(code), nil
+					}
+					return successfulMapping(req), nil
+				},
+			}
+			lease, err := client.Create(t.Context(), request())
+			want := []string{"GetExternalIPAddress", "AddAnyPortMapping", "AddPortMapping", "GetSpecificPortMappingEntry"}
+			wantCode, parseErr := strconv.ParseUint(code, 10, 16)
+			if parseErr != nil {
+				t.Fatal(parseErr)
+			}
+			if err != nil || lease.External.String() != "8.8.8.8:4000" || !slices.Equal(actions, want) {
+				t.Fatal(lease, actions, err)
+			}
+			if len(fallbackEvents) != 1 || !isSOAPFault(fallbackEvents[0].Error, uint16(wantCode)) {
+				t.Fatal(fallbackEvents)
+			}
+		})
+	}
+}
+
+func TestUPnPAddAnyActionFailedFallbackRetriesPortConflict(t *testing.T) {
+	var checked, assigned string
 	client := Client{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
-		action, _ := readSOAPRequest(t, req)
-		actions = append(actions, action)
-		if action == "AddAnyPortMapping" {
-			return soapFailure("602"), nil
+		action, args := readSOAPRequest(t, req)
+		switch action {
+		case "GetExternalIPAddress":
+			return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress>"), nil
+		case "AddAnyPortMapping":
+			return soapFailure("501"), nil
+		case "AddPortMapping":
+			if args["NewExternalPort"] == "4000" {
+				return soapFailure("718"), nil
+			}
+			if args["NewExternalPort"] != checked {
+				t.Fatal(args["NewExternalPort"], checked)
+			}
+			assigned = args["NewExternalPort"]
+			return soapReply(req, ""), nil
+		case "GetSpecificPortMappingEntry":
+			if assigned == "" {
+				checked = args["NewExternalPort"]
+				return soapFailure("714"), nil
+			}
+			if args["NewExternalPort"] != assigned {
+				t.Fatal(args["NewExternalPort"], assigned)
+			}
+			return successfulMapping(req), nil
+		default:
+			t.Fatal(action)
+			return nil, nil
 		}
-		return successfulMapping(req), nil
 	}}
 	lease, err := client.Create(t.Context(), request())
-	want := []string{"GetExternalIPAddress", "AddAnyPortMapping", "AddPortMapping", "GetSpecificPortMappingEntry"}
-	if err != nil || lease.External.String() != "8.8.8.8:4000" || !slices.Equal(actions, want) {
-		t.Fatal(lease, actions, err)
+	if err != nil || assigned == "" || assigned == "4000" || lease.External.String() != "8.8.8.8:"+assigned {
+		t.Fatal(lease, assigned, err)
 	}
 }
 
