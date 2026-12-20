@@ -10,6 +10,7 @@ import type {
 
 const WALL_TIMEOUT_MS = 6_000
 const INTENT_TIMEOUT_MS = 10_000
+const MAX_RETRY_AFTER_SECONDS = 60
 const INVALID_RESPONSE_ERROR_CODE = 'invalid_response'
 const RATE_LIMITED_STATUS = 429
 const RATE_LIMITED_ERROR_CODE = 'rate_limited'
@@ -140,12 +141,14 @@ export interface WallFetchOptions {
 export class DonateApiError extends Error {
   readonly status: number
   readonly code: string | null
+  readonly retryAfterSeconds: number | null
 
-  constructor(status: number, code: string | null) {
+  constructor(status: number, code: string | null, retryAfterSeconds: number | null = null) {
     super(code ?? `Request failed with status ${status}`)
     this.name = 'DonateApiError'
     this.status = status
     this.code = code
+    this.retryAfterSeconds = retryAfterSeconds
   }
 }
 
@@ -170,6 +173,16 @@ export function classifyCryptoIntentError(error: unknown): CryptoIntentErrorKind
     }
   }
   return 'failed'
+}
+
+function retryAfterSeconds(response: Response): number | null {
+  if (response.status !== RATE_LIMITED_STATUS) return null
+  const raw = response.headers.get('Retry-After')
+  // This Worker sends delta-seconds only. An intermediary's malformed response
+  // must not disable checkout indefinitely.
+  if (!raw || !/^\d+$/.test(raw)) return null
+  const seconds = Number(raw)
+  return seconds > 0 && seconds <= MAX_RETRY_AFTER_SECONDS ? seconds : null
 }
 
 async function readErrorCode(response: Response): Promise<string | null> {
@@ -200,7 +213,7 @@ function requestPayload<T>(
   // Keep the deadline and caller cancellation active through body consumption.
   return withAbortSignals([AbortSignal.timeout(timeoutMs), signal], async requestSignal => {
     const response = await fetch(`${DONATE_API_ORIGIN}${path}`, { ...init, signal: requestSignal })
-    if (!response.ok) throw new DonateApiError(response.status, await readErrorCode(response))
+    if (!response.ok) throw new DonateApiError(response.status, await readErrorCode(response), retryAfterSeconds(response))
     const parsed = parse(await readJsonPayload(response, requestSignal))
     if (parsed === null) throw new DonateApiError(response.status, INVALID_RESPONSE_ERROR_CODE)
     return parsed

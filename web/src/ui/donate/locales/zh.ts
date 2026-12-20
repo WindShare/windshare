@@ -37,6 +37,8 @@ export const zh: typeof en = {
   cryptoMessagePlaceholder: '写一句想说的话…',
   cryptoNotice: '满 $5 链上确认完成后将自动展示于致谢墙。',
   cryptoCta: '前往加密支付',
+  cryptoRetry: '重新尝试',
+  cryptoRetryAfter: (seconds: number) => `${seconds} 秒后重试`,
   cryptoSubmitting: '正在创建支付页…',
   cryptoErrInvalid: '请输入有效的美元金额（最多两位小数）。',
   cryptoErrBelowMin: '加密货币赞助最低为 $5。',
@@ -44,11 +46,11 @@ export const zh: typeof en = {
   cryptoErrNameTooLong: `展示昵称最多 ${MAX_DISPLAY_NAME_CODEPOINTS} 个字符。`,
   cryptoErrMessageTooLong: `公开留言最多 ${MAX_MESSAGE_CODEPOINTS} 个字符。`,
   cryptoErrUnavailable: '加密支付通道暂不可用，请选择其他方式。',
-  cryptoErrRateLimited: '请求过于频繁，请稍后再试。',
+  cryptoErrRateLimited: '支付请求较多，请稍后重试。',
   cryptoErrFailed: '暂时无法创建加密支付页，请稍后重试。',
 
   cryptoModeLabel: '加密货币捐赠方式',
-  cryptoSwitchToDirect: '改用扫码直付',
+  cryptoSwitchToDirect: '改用扫码直付（留言不会上墙）',
   cryptoCoinSelectorLabel: '选择加密货币',
   cryptoDirectScanHint: '手机钱包扫码转账',
   cryptoDirectQrLabel: (ticker: string, network: string) =>

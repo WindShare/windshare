@@ -5,6 +5,7 @@ import type {
   NonPrivateVisibilityKind,
   WallVisibility,
 } from './model'
+import type { LimitedBy } from './rate-limit'
 import type { RequestSourceRejectionReason } from './source'
 
 export type WebhookRejectionReason =
@@ -54,6 +55,34 @@ export function logCryptoIntentCreated(fields: {
   })
 }
 
+export type CryptoCheckoutRejectionEvent =
+  | { readonly reason: 'crypto_checkout_paused' }
+  | {
+    readonly reason: 'rate_limited'
+    readonly limitedBy: LimitedBy
+    readonly retryAfterSeconds: number
+  }
+
+export function logCryptoCheckoutRejected(fields: CryptoCheckoutRejectionEvent): void {
+  if (fields.reason === 'crypto_checkout_paused') {
+    emit('info', 'donation.crypto_checkout_rejected', { reason: fields.reason })
+    return
+  }
+  // Elevate shared quota saturation to warn so operators notice when global pressure affects unrelated donors.
+  const level = fields.limitedBy === 'source' ? 'info' : 'warn'
+  emit(level, 'donation.crypto_checkout_rejected', {
+    reason: fields.reason,
+    limited_by: fields.limitedBy,
+    retry_after_seconds: fields.retryAfterSeconds,
+  })
+}
+
+export function logCryptoInvoiceCreated(fields: { readonly intentId: string }): void {
+  emit('info', 'donation.crypto_invoice_created', {
+    intent_id: fields.intentId,
+  })
+}
+
 export function logCryptoInvoiceFailed(fields: {
   readonly intentId: string
   readonly reason: string
@@ -61,6 +90,14 @@ export function logCryptoInvoiceFailed(fields: {
   emit('warn', 'donation.crypto_invoice_failed', {
     intent_id: fields.intentId,
     reason: fields.reason,
+  })
+}
+
+export function logCryptoStorageError(fields: StorageErrorSummary): void {
+  emit('error', 'donation.crypto_storage_error', {
+    message: fields.message,
+    retryable: fields.retryable,
+    overloaded: fields.overloaded,
   })
 }
 

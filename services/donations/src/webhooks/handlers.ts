@@ -1,4 +1,4 @@
-import type { DonationsEnv } from '../env'
+import type { DonationsEnv, RuntimeDeps } from '../env'
 import {
   MAX_WEBHOOK_BODY_BYTES,
   getDonationWallStub,
@@ -25,7 +25,6 @@ import type {
 import {
   lookupAfdianSponsorName,
   queryAfdianOrders,
-  type FetchLike,
 } from '../providers'
 import { parseFixedPointAmount, type ParsedMoney } from '../sanitize'
 import { preparePublicSubmission } from '../wall/review'
@@ -44,11 +43,6 @@ import {
 
 const AFDIAN_PAID_STATUS = 2
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' })
-
-export interface RuntimeDeps {
-  readonly fetchFn: FetchLike
-  readonly nowSec: () => number
-}
 
 async function donationExistsInWall(
   env: DonationsEnv,

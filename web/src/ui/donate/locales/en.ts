@@ -36,6 +36,8 @@ export const en = {
   cryptoMessagePlaceholder: 'Say hello to the community…',
   cryptoNotice: 'Notes on tips of $5+ appear automatically once confirmed on-chain.',
   cryptoCta: 'Continue to NOWPayments',
+  cryptoRetry: 'Try again',
+  cryptoRetryAfter: (seconds: number) => `Try again in ${seconds}s`,
   cryptoSubmitting: 'Creating checkout…',
   cryptoErrInvalid: 'Enter a valid USD amount with up to two decimals.',
   cryptoErrBelowMin: 'Minimum crypto donation is $5.',
@@ -43,11 +45,11 @@ export const en = {
   cryptoErrNameTooLong: `Display name must be ${MAX_DISPLAY_NAME_CODEPOINTS} characters or fewer.`,
   cryptoErrMessageTooLong: `Public note must be ${MAX_MESSAGE_CODEPOINTS} characters or fewer.`,
   cryptoErrUnavailable: 'Crypto checkout is currently unavailable. Please try another channel.',
-  cryptoErrRateLimited: 'Too many requests. Please wait a moment and try again.',
+  cryptoErrRateLimited: 'Checkout is busy. Please try again shortly.',
   cryptoErrFailed: 'Could not start crypto checkout right now. Please try again.',
 
   cryptoModeLabel: 'Crypto donation mode',
-  cryptoSwitchToDirect: 'Switch to direct transfer',
+  cryptoSwitchToDirect: 'Use direct transfer without a wall note',
   cryptoCoinSelectorLabel: 'Select cryptocurrency',
   cryptoDirectScanHint: 'Scan with mobile wallet',
   cryptoDirectQrLabel: (ticker: string, network: string) =>

@@ -1,42 +1,19 @@
 import { ADMIN_APP_CSS, ADMIN_APP_JS, ADMIN_FAVICON_SVG, ADMIN_HTML } from './admin/assets'
 import { handleAdminApi } from './admin/routes'
-import { parseAllowedOrigins, resolveCryptoCheckoutApiKey, type DonationsEnv } from './env'
-import {
-  MAX_CRYPTO_INTENT_BODY_BYTES,
-  adminSecurityHeaders,
-  getDonationWallStub,
-  hasMediaType,
-  jsonResponse,
-  parseJsonObject,
-  readBoundedText,
-} from './http'
-import { requestSource } from './source'
+import { handleCreateCryptoIntent, handleCryptoIntentPreflight } from './checkout/route'
+import type { DonationsEnv, RuntimeDeps } from './env'
+import { adminSecurityHeaders, getDonationWallStub, jsonResponse } from './http'
 import { handleRedeem } from './supershare/redeem'
-import { logCryptoIntentCreated, logCryptoInvoiceFailed, logRequestSourceRejected } from './log'
-import {
-  MAX_DISPLAY_NAME_CODEPOINTS,
-  MAX_MESSAGE_CODEPOINTS,
-} from './model'
-import { createNowPaymentsInvoice, type FetchLike } from './providers'
-import {
-  formatUsdMinorForInvoice,
-  parseCryptoUsdAmount,
-  parseOptionalBoundedText,
-} from './sanitize'
 import {
   handleAfdianWebhook,
   handleKofiWebhook,
   handleNowPaymentsWebhook,
-  type RuntimeDeps,
 } from './webhooks/handlers'
 
 const PUBLIC_WALL_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60'
 const AFDIAN_WEBHOOK_PREFIX = '/v1/donations/webhooks/afdian/'
 
-export interface WorkerDeps {
-  readonly fetchFn?: FetchLike
-  readonly nowSec?: () => number
-}
+type WorkerDeps = Partial<RuntimeDeps>
 
 function resolveRuntimeDeps(deps?: WorkerDeps): RuntimeDeps {
   return {
@@ -89,143 +66,6 @@ async function handlePublicWall(request: Request, env: DonationsEnv): Promise<Re
   return new Response(result.json, { status: 200, headers })
 }
 
-function cryptoCorsHeaders(origin: string): Record<string, string> {
-  return {
-    'Access-Control-Allow-Origin': origin,
-    'Cache-Control': 'no-store',
-    Vary: 'Origin',
-  }
-}
-
-function handleCryptoPreflight(request: Request, env: DonationsEnv): Response {
-  const origin = request.headers.get('Origin')
-  const allowed = parseAllowedOrigins(env.ALLOWED_ORIGINS)
-  if (origin === null || !allowed.has(origin)) {
-    return new Response(null, { status: 403 })
-  }
-  return new Response(null, {
-    status: 204,
-    headers: {
-      'Access-Control-Allow-Origin': origin,
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-      'Access-Control-Max-Age': '600',
-      Vary: 'Origin',
-    },
-  })
-}
-
-function normalizeApiOrigin(raw: string): string {
-  return new URL(raw).origin
-}
-
-function cryptoAmount(value: unknown): number | null {
-  return typeof value === 'string' || typeof value === 'number' ? parseCryptoUsdAmount(value) : null
-}
-
-async function handleCreateCryptoIntent(
-  request: Request,
-  env: DonationsEnv,
-  deps: RuntimeDeps,
-): Promise<Response> {
-  const origin = request.headers.get('Origin')
-  const allowed = parseAllowedOrigins(env.ALLOWED_ORIGINS)
-  if (origin === null || !allowed.has(origin)) {
-    return jsonResponse({ error: 'forbidden_origin' }, 403, { 'Cache-Control': 'no-store' })
-  }
-  const cors = cryptoCorsHeaders(origin)
-
-  const nowPaymentsApiKey = resolveCryptoCheckoutApiKey(env)
-  if (nowPaymentsApiKey === null) {
-    return jsonResponse({ error: 'crypto_not_configured' }, 503, cors)
-  }
-  if (!hasMediaType(request, 'application/json')) {
-    return jsonResponse({ error: 'unsupported_media_type' }, 400, cors)
-  }
-
-  const bodyRead = await readBoundedText(request, MAX_CRYPTO_INTENT_BODY_BYTES)
-  if (!bodyRead.ok) {
-    return jsonResponse({ error: 'body_too_large' }, 413, cors)
-  }
-  const parsed = parseJsonObject(bodyRead.text)
-  if (parsed === null) {
-    return jsonResponse({ error: 'invalid_json' }, 400, cors)
-  }
-
-  const requestedUsdMinor = cryptoAmount(parsed.amountUsd)
-  if (requestedUsdMinor === null) {
-    return jsonResponse({ error: 'invalid_amount' }, 400, cors)
-  }
-
-  // Before checkout the donor can still correct the text. Never persist a clipped
-  // contact that would lose its review signal by the time payment is confirmed.
-  const displayName = parseOptionalBoundedText(parsed.displayName, MAX_DISPLAY_NAME_CODEPOINTS)
-  const message = parseOptionalBoundedText(parsed.message, MAX_MESSAGE_CODEPOINTS)
-  if (!displayName.ok || !message.ok) {
-    return jsonResponse({ error: 'invalid_wall_text' }, 400, cors)
-  }
-
-  const source = requestSource(request, env.TRUSTED_PROXY_IPS)
-  if (!source.ok) {
-    logRequestSourceRejected({
-      route: '/v1/donations/crypto-intents',
-      reason: source.reason,
-      status: source.status,
-    })
-    return jsonResponse({ error: source.error }, source.status, cors)
-  }
-  const created = await getDonationWallStub(env).createCryptoIntent({
-    source: source.key,
-    displayName: displayName.value,
-    message: message.value,
-    requestedUsdMinor,
-    returnOrigin: origin,
-    nowSec: deps.nowSec(),
-  })
-  if (!created.ok) {
-    if (created.code === 'crypto_checkout_paused') {
-      return jsonResponse({ error: created.code }, 503, cors)
-    }
-    return jsonResponse(
-      { error: created.code },
-      429,
-      {
-        ...cors,
-        'Retry-After': String(created.retryAfterSeconds),
-        // Retry-After is not CORS-safelisted; expose it explicitly so cross-origin clients can read it.
-        'Access-Control-Expose-Headers': 'Retry-After',
-      },
-    )
-  }
-
-  const { intent } = created
-  logCryptoIntentCreated({
-    intentId: intent.intentId,
-    requestedUsdMinor: intent.requestedUsdMinor,
-    hasMessage: intent.message !== null,
-  })
-
-  const apiOrigin = normalizeApiOrigin(env.DONATE_API_ORIGIN)
-  const invoice = await createNowPaymentsInvoice({
-    apiKey: nowPaymentsApiKey,
-    priceAmountUsd: Number(formatUsdMinorForInvoice(intent.requestedUsdMinor)),
-    orderId: intent.intentId,
-    ipnCallbackUrl: `${apiOrigin}/v1/donations/webhooks/nowpayments`,
-    successUrl: `${origin}/donate?status=submitted&intent=${encodeURIComponent(intent.intentId)}`,
-    cancelUrl: `${origin}/donate`,
-    fetchFn: deps.fetchFn,
-  })
-  if (!invoice.ok) {
-    logCryptoInvoiceFailed({
-      intentId: intent.intentId,
-      reason: invoice.reason,
-    })
-    return jsonResponse({ error: 'upstream_checkout_failed' }, 502, cors)
-  }
-
-  return jsonResponse({ intentId: intent.intentId, invoiceUrl: invoice.invoiceUrl }, 201, cors)
-}
-
 async function handleWebhookRoute(
   request: Request,
   env: DonationsEnv,
@@ -268,7 +108,7 @@ export async function handleWorkerFetch(
     return handlePublicWall(request, env)
   }
   if (method === 'OPTIONS' && pathname === '/v1/donations/crypto-intents') {
-    return handleCryptoPreflight(request, env)
+    return handleCryptoIntentPreflight(request, env)
   }
   if (method === 'POST' && pathname === '/v1/donations/crypto-intents') {
     return handleCreateCryptoIntent(request, env, runtime)
