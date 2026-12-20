@@ -15,9 +15,8 @@ type installFallback uint8
 
 const (
 	noInstallFallback installFallback = iota
-	tryFixedPort
-	retryPortConflict
 	tryNextService
+	skipConflictingService
 	skipUnreachableService
 	discardService
 )
@@ -41,12 +40,6 @@ func fallbackForCreation(err error) installFallback {
 	switch f.Action {
 	case "AddAnyPortMapping":
 		switch f.Code {
-		// Consumer IGDv2 routers commonly report generic 501 Action Failed for
-		// stubbed or broken AddAnyPortMapping while AddPortMapping still works.
-		// HTTP 500 SOAP 501 is already an explicit rejection with no side
-		// effect, so try same-service AddPortMapping before skipping the WAN.
-		case soapInvalidAction, soapActionFailed, soapOptionalActionNotImplemented:
-			return tryFixedPort
 		case soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly, soapNoPorts:
 			return discardService
 		default:
@@ -55,7 +48,7 @@ func fallbackForCreation(err error) installFallback {
 	case "AddPortMapping":
 		switch f.Code {
 		case soapConflict:
-			return retryPortConflict
+			return skipConflictingService
 		case soapInvalidAction, soapOptionalActionNotImplemented,
 			soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly, soapNoPorts:
 			return discardService
@@ -72,6 +65,29 @@ func fallbackForCreation(err error) installFallback {
 	default:
 		return noInstallFallback
 	}
+}
+
+func shouldFallbackToFixedPort(err error) bool {
+	f, ok := errors.AsType[*SOAPFault](err)
+	if !ok || f.StatusCode != http.StatusInternalServerError || f.Action != "AddAnyPortMapping" {
+		return false
+	}
+	switch f.Code {
+	// Consumer IGDv2 routers commonly report generic 501 Action Failed for
+	// stubbed or broken AddAnyPortMapping while AddPortMapping still works.
+	// HTTP 500 SOAP 501 is already an explicit rejection with no side
+	// effect, so try same-service AddPortMapping before skipping the WAN.
+	case soapInvalidAction, soapActionFailed, soapOptionalActionNotImplemented:
+		return true
+	default:
+		return false
+	}
+}
+
+func isPortConflictFault(err error) bool {
+	f, ok := errors.AsType[*SOAPFault](err)
+	return ok && f.StatusCode == http.StatusInternalServerError &&
+		f.Action == "AddPortMapping" && f.Code == soapConflict
 }
 
 type mappingWrite struct {
@@ -102,18 +118,18 @@ func (u *Client) addMapping(ctx context.Context, request r.Request, action strin
 	}
 }
 
-func (u *Client) reservePort(ctx context.Context, request r.Request) mappingWrite {
+func (u *Client) reservePort(ctx context.Context, request r.Request) (mappingWrite, writeOutcome) {
 	port := request.Endpoint.Local.Port()
 	if u.Service.Type == WANIPv2 {
 		write := u.addMapping(ctx, request, "AddAnyPortMapping", port)
-		if fallbackForCreation(write.err) != tryFixedPort {
-			return write
+		if !shouldFallbackToFixedPort(write.err) {
+			return write, classifyWrite(write.err)
 		}
 		u.trace(request, "upnp-add-port-fallback", write.err)
 	}
 	write := u.addMapping(ctx, request, "AddPortMapping", port)
-	if fallbackForCreation(write.err) != retryPortConflict {
-		return write
+	if !isPortConflictFault(write.err) {
+		return write, classifyWrite(write.err)
 	}
 
 	// An IGD may overwrite a mapping for a different listener on the
@@ -121,17 +137,19 @@ func (u *Client) reservePort(ctx context.Context, request r.Request) mappingWrit
 	alternate := alternatePort(port)
 	_, lookupErr := u.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, alternate))
 	if ctx.Err() != nil {
-		return mappingWrite{err: errors.Join(errRequestNotSent, ctx.Err())}
+		// The vacancy probe was interrupted before any alternate write was sent.
+		return mappingWrite{err: ctx.Err()}, writeNotSent
 	}
 	if errors.Is(lookupErr, errUnauthorized) {
-		return mappingWrite{err: lookupErr}
+		return mappingWrite{err: lookupErr}, writeNotSent
 	}
 	if !confirmsMappingAbsent(lookupErr) {
 		u.trace(request, "upnp-alternate-port-skipped", lookupErr)
-		return write
+		return write, writeRejected
 	}
 	u.trace(request, "upnp-port-conflict-retry", write.err)
-	return u.addMapping(ctx, request, "AddPortMapping", alternate)
+	write = u.addMapping(ctx, request, "AddPortMapping", alternate)
+	return write, classifyWrite(write.err)
 }
 
 func alternatePort(preferred uint16) uint16 {

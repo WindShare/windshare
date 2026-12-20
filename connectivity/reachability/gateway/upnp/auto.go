@@ -87,9 +87,8 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 					return r.Lease{}, err
 				}
 				client.trace(request, "upnp-install-fallback", err)
-			case retryPortConflict:
-				// The reservation step has exhausted any safe port retry.
-				// A conflict leaves the service usable by other endpoints.
+			case skipConflictingService:
+				// A port conflict leaves the service usable by other endpoints.
 				client.trace(request, "upnp-mapping-conflict", err)
 			default:
 				return r.Lease{}, err

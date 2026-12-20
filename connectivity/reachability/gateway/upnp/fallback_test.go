@@ -12,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
@@ -594,6 +596,201 @@ func TestAutoUPnPServiceRejectionDiscardsCachedService(t *testing.T) {
 			mu.Unlock()
 			if err != nil || lease.Token.(autoToken).service.URL != backup.URL || len(touched) != 0 {
 				t.Fatal(lease, touched, err)
+			}
+		})
+	}
+}
+
+func TestUPnPAlternateProbeInterruptDoesNotWrapUnsent(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout bool
+		wantErr error
+	}{
+		{"canceled", false, context.Canceled},
+		{"deadline exceeded", true, context.DeadlineExceeded},
+	} {
+		for _, mode := range []string{"client", "auto"} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var (
+						mu           sync.Mutex
+						events       []string
+						actions      []string
+						backupWrites int
+					)
+					observe := func(event r.Event) {
+						mu.Lock()
+						events = append(events, event.Kind)
+						mu.Unlock()
+					}
+					ctx := t.Context()
+					var cancel context.CancelFunc
+					if tc.timeout {
+						ctx, cancel = context.WithTimeout(ctx, r.DefaultOperationTimeout/4)
+					} else {
+						ctx, cancel = context.WithCancel(ctx)
+					}
+					defer cancel()
+
+					primary := service(WANIPv1)
+					backup := service(WANPPP)
+					backup.URL = "http://192.168.1.1/backup"
+					httpDo := func(req *http.Request) (*http.Response, error) {
+						action, _ := readSOAPRequest(t, req)
+						if req.URL.String() == backup.URL {
+							if action != "GetExternalIPAddress" {
+								mu.Lock()
+								backupWrites++
+								mu.Unlock()
+							}
+							return successfulMapping(req), nil
+						}
+						mu.Lock()
+						actions = append(actions, action)
+						mu.Unlock()
+						switch action {
+						case "GetExternalIPAddress":
+							return successfulMapping(req), nil
+						case "AddPortMapping":
+							return soapFailure("718"), nil
+						case "GetSpecificPortMappingEntry":
+							if !tc.timeout {
+								cancel()
+							}
+							<-req.Context().Done()
+							return nil, req.Context().Err()
+						default:
+							t.Errorf("unexpected action %s", action)
+							return nil, r.ErrInvalid
+						}
+					}
+
+					var err error
+					if mode == "client" {
+						client := Client{Service: primary, HTTP: httpDo, Observe: observe}
+						_, err = client.Create(ctx, request())
+					} else {
+						route := testUPnPRoute()
+						auto := Auto{
+							Gateway: route.gateway,
+							Egress:  route.egress,
+							Observe: observe,
+							discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+								publish([]Service{primary, backup})
+								return nil
+							},
+							HTTP: httpDo,
+						}
+						_, err = auto.Create(ctx, request())
+					}
+
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("err = %v, want %v", err, tc.wantErr)
+					}
+					if errors.Is(err, errRequestNotSent) || strings.Contains(err.Error(), errRequestNotSent.Error()) {
+						t.Fatalf("interrupted vacancy probe wrapped errRequestNotSent: %v", err)
+					}
+					mu.Lock()
+					gotActions := slices.Clone(actions)
+					gotEvents := slices.Clone(events)
+					gotBackupWrites := backupWrites
+					mu.Unlock()
+					wantActions := []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}
+					if !slices.Equal(gotActions, wantActions) {
+						t.Fatalf("actions = %v, want %v", gotActions, wantActions)
+					}
+					if gotBackupWrites != 0 {
+						t.Fatalf("backup WAN received %d writes after interrupt", gotBackupWrites)
+					}
+					for _, forbidden := range []string{"upnp-write-unconfirmed", "upnp-write-not-sent", "upnp-alternate-port-skipped"} {
+						if slices.Contains(gotEvents, forbidden) {
+							t.Fatalf("unexpected trace event %q in %v", forbidden, gotEvents)
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestAutoUPnPConflictFallbackTracesAndKeepsService(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		probeVacant    bool
+		wantEventKinds []string
+	}{
+		{"alternate occupied", false, []string{"upnp-alternate-port-skipped", "upnp-mapping-conflict"}},
+		{"alternate also conflicted", true, []string{"upnp-port-conflict-retry", "upnp-mapping-conflict"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := testUPnPRoute()
+			primary := service(WANIPv1)
+			backup := service(WANPPP)
+			backup.URL = "http://192.168.1.1/backup"
+			var (
+				mu          sync.Mutex
+				events      []string
+				conflictTCP bool
+				scans       atomic.Int32
+			)
+			auto := Auto{
+				Gateway: route.gateway,
+				Egress:  route.egress,
+				Observe: func(event r.Event) {
+					mu.Lock()
+					if conflictTCP {
+						events = append(events, event.Kind)
+					}
+					mu.Unlock()
+				},
+				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					scans.Add(1)
+					publish([]Service{primary, backup})
+					return nil
+				},
+				HTTP: func(req *http.Request) (*http.Response, error) {
+					action, args := readSOAPRequest(t, req)
+					if req.URL.String() == backup.URL || action == "GetExternalIPAddress" {
+						return successfulMapping(req), nil
+					}
+					if args["NewProtocol"] == "TCP" {
+						switch action {
+						case "AddPortMapping":
+							return soapFailure("718"), nil
+						case "GetSpecificPortMappingEntry":
+							if tc.probeVacant {
+								return soapFailure("714"), nil
+							}
+							return foreignMapping(), nil
+						}
+					}
+					return successfulMapping(req), nil
+				},
+			}
+			// Prime the cache with primary for UDP.
+			req := request()
+			if lease, err := auto.Create(t.Context(), req); err != nil || lease.Token.(autoToken).service.URL != primary.URL {
+				t.Fatalf("prime lease=%v err=%v", lease, err)
+			}
+			mu.Lock()
+			conflictTCP = true
+			mu.Unlock()
+			req.Endpoint.Protocol = r.TCP
+			lease, err := auto.Create(t.Context(), req)
+			if err != nil || lease.Token.(autoToken).service.URL != backup.URL {
+				t.Fatalf("fallback lease=%v err=%v", lease, err)
+			}
+			mu.Lock()
+			gotEvents := slices.Clone(events)
+			conflictTCP = false
+			mu.Unlock()
+			if !slices.Equal(gotEvents, tc.wantEventKinds) {
+				t.Fatalf("events = %v, want %v", gotEvents, tc.wantEventKinds)
+			}
+			// A subsequent UDP request must reuse the cached primary without rescanning.
+			if lease, err := auto.Create(t.Context(), request()); err != nil || lease.Token.(autoToken).service.URL != primary.URL || scans.Load() != 2 {
+				t.Fatalf("post-conflict UDP lease=%v scans=%d err=%v", lease, scans.Load(), err)
 			}
 		})
 	}

@@ -31,8 +31,8 @@ func (u *Client) install(ctx context.Context, request r.Request, external netip.
 		lease, err := u.createPinhole(ctx, request)
 		return lease, fallbackForCreation(err), err
 	}
-	write := u.reservePort(ctx, request)
-	switch classifyWrite(write.err) {
+	write, outcome := u.reservePort(ctx, request)
+	switch outcome {
 	case writeNotSent, writeRejected:
 		return r.Lease{}, fallbackForCreation(write.err), write.err
 	case writeUncertain:
