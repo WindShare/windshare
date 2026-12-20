@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
@@ -65,17 +64,7 @@ func TestRelaySetupDeviceNameFailureTakesPrecedenceOverCancellation(t *testing.T
 			cancel: cancel,
 		}}, nil
 	})
-	application, err := app.newApplication(diagnostics.Sink{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	app.application = application
-	t.Cleanup(func() {
-		if err := application.Close(context.Background()); err != nil {
-			t.Error(err)
-		}
-	})
-	// Exercise the wrapped engine error independently of CLI preflight.
+	// Exercise the relaysetup error path independently of CLI preflight.
 	code := app.runRelaySetup(ctx, relaySetupCommand{request: engine.RelaySetupRequest{
 		URL: relayURL, DeviceName: "   ", Operation: relaysetup.AddProfile,
 	}})

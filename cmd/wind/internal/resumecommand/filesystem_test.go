@@ -16,8 +16,8 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/output"
+	"github.com/windshare/windshare/engine/recovery"
 )
 
 func TestFilesystemRunnerHelpUsesOnlyRootOwnedOperationInventory(t *testing.T) {
@@ -36,20 +36,11 @@ func TestFilesystemRunnerHelpUsesOnlyRootOwnedOperationInventory(t *testing.T) {
 		t.Fatalf("stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 }
-func TestFilesystemRunnerUsesEngineRecoveryWithoutCreatingMissingRoot(t *testing.T) {
-	application, err := engine.New(engine.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := application.Close(context.Background()); err != nil {
-			t.Error(err)
-		}
-	})
+func TestFilesystemRunnerUsesLocalRecoveryWithoutCreatingMissingRoot(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 	runner := NewFilesystemRunner(FilesystemConfig{
-		Recovery: application, Input: strings.NewReader(""), Output: stdout,
+		Input: strings.NewReader(""), Output: stdout,
 		RawTerminalOutput: stderr, DiagnosticOutput: testDiagnosticOutput{writer: stderr},
 		Logf: func(format string, args ...any) { _, _ = fmt.Fprintf(stderr, format, args...) },
 	})
@@ -62,7 +53,7 @@ func TestFilesystemRunnerUsesEngineRecoveryWithoutCreatingMissingRoot(t *testing
 	if !strings.Contains(stdout.String(), resumeDestinationBindingReason) ||
 		!strings.Contains(stdout.String(), `destination_binding_reason="not_found"`) ||
 		!strings.Contains(stderr.String(), "output directory was not found") {
-		t.Fatalf("engine failure projection stdout=%q stderr=%q", stdout.String(), stderr.String())
+		t.Fatalf("recovery failure projection stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 
 	regularFile := filepath.Join(t.TempDir(), "afile")
@@ -72,7 +63,7 @@ func TestFilesystemRunnerUsesEngineRecoveryWithoutCreatingMissingRoot(t *testing
 	for _, target := range []string{regularFile, filepath.Join(regularFile, "sub")} {
 		fileOut, fileErr := &bytes.Buffer{}, &bytes.Buffer{}
 		fileRunner := NewFilesystemRunner(FilesystemConfig{
-			Recovery: application, Input: strings.NewReader(""), Output: fileOut,
+			Input: strings.NewReader(""), Output: fileOut,
 			RawTerminalOutput: fileErr, DiagnosticOutput: testDiagnosticOutput{writer: fileErr},
 			Logf: func(format string, args ...any) { _, _ = fmt.Fprintf(fileErr, format, args...) },
 		})
@@ -90,13 +81,13 @@ func TestResumeDiscardProjectsEngineRefusalAfterConfirmation(t *testing.T) {
 	snapshot, _ := newResumeInventorySnapshot([]resumeOperation{testResumeOperation("1", resumeOperationResumable)}, false)
 	for _, test := range []struct {
 		name    string
-		failure *engine.RecoveryFailure
+		failure *recovery.Failure
 		status  string
 	}{
-		{"changed", &engine.RecoveryFailure{Kind: engine.RecoveryFailureChanged, Reason: resumeOperationChangedReason}, resumeDiscardStatusChanged},
-		{"busy", &engine.RecoveryFailure{Kind: engine.RecoveryFailureBusy, Reason: resumeOperationRunningReason}, resumeBusyStatus},
-		{"cancelled", &engine.RecoveryFailure{Kind: engine.RecoveryFailureCancelled, Reason: resumeCommandCancelledReason}, resumeCancelledStatus},
-		{"attention", &engine.RecoveryFailure{Kind: engine.RecoveryFailureNeedsAttention, Reason: resumeOperationUnknownReason}, resumeDiscardStatusNeedsAttention},
+		{"changed", &recovery.Failure{Kind: recovery.FailureChanged, Reason: resumeOperationChangedReason}, resumeDiscardStatusChanged},
+		{"busy", &recovery.Failure{Kind: recovery.FailureBusy, Reason: resumeOperationRunningReason}, resumeBusyStatus},
+		{"cancelled", &recovery.Failure{Kind: recovery.FailureCancelled, Reason: resumeCommandCancelledReason}, resumeCancelledStatus},
+		{"attention", &recovery.Failure{Kind: recovery.FailureNeedsAttention, Reason: resumeOperationUnknownReason}, resumeDiscardStatusNeedsAttention},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			inventory := &fakeResumeStateInventory{snapshot: snapshot, discardFailure: test.failure}
@@ -137,22 +128,12 @@ func TestFilesystemResumeDiscardRaceOmitsMalformedStageAndNativeClass(t *testing
 			opID := createRetainedFilesystemOp(t, ctx, root, 0x21)
 			opDir := filepath.Join(root, ".windshare-tmp", hex.EncodeToString(opID.Bytes()))
 
-			application, err := engine.New(engine.Config{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				if closeErr := application.Close(context.Background()); closeErr != nil {
-					t.Error(closeErr)
-				}
-			})
-
 			stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 			logger := logFunc(func(format string, values ...any) {
 				_, _ = fmt.Fprintf(stderr, format+"\n", values...)
 			})
 			runner := newRunner(resumeDependencies{
-				inventories: filesystemResumeStateInventoryOpener{recovery: application},
+				inventories: filesystemResumeStateInventoryOpener{},
 				confirmation: callbackConfirmationTerminal{
 					onReadLine: func() (string, error) {
 						if err := os.RemoveAll(tc.removeDir(root, opDir)); err != nil {

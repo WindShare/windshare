@@ -29,7 +29,7 @@ func (directory *Directory) LookupAliases(aliases []string) AliasLookup {
 	if directory.current.Usable(now, nodedirectory.DefaultGrace) {
 		lookup.Snapshot = directory.current
 	}
-	if directory.ctx.Err() != nil || len(directory.config.Roots) == 0 || len(directory.config.Mirrors)+len(directory.config.FallbackMirrors) == 0 {
+	if directory.ctx.Err() != nil || !directory.hasRefreshSource() {
 		lookup.Failure = blocked(Unprovisioned, directory.ctx.Err())
 		return lookup
 	}

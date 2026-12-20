@@ -13,7 +13,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
 )
 
 func TestResumeParsersRequireOneExplicitOutputRootAndOrdinal(t *testing.T) {
@@ -230,7 +230,7 @@ func TestResumeListSurfacesUnknownOrBusyRootWithoutNativeDetails(t *testing.T) {
 			wantReason: resumeDestinationUnknownReason,
 		},
 		"busy": {
-			err:        fmt.Errorf("native lock: %w", engine.ErrRecoveryBusy),
+			err:        fmt.Errorf("native lock: %w", recovery.ErrBusy),
 			wantStatus: resumeBusyStatus,
 			wantReason: "destination-already-in-use",
 		},
@@ -344,10 +344,10 @@ func TestResumeDiscardRejectsRedirectedInexactUnknownAndRunningSelections(t *tes
 		t.Run(name, func(t *testing.T) {
 			inventory := &fakeResumeStateInventory{snapshot: test.snapshot}
 			if name == "unknown registry" {
-				inventory.restriction = &engine.RecoveryFailure{Kind: engine.RecoveryFailureNeedsAttention, Reason: resumeRegistryUnknownReason}
+				inventory.restriction = &recovery.Failure{Kind: recovery.FailureNeedsAttention, Reason: resumeRegistryUnknownReason}
 			}
 			if name == "running" {
-				inventory.checkFailure = &engine.RecoveryFailure{Kind: engine.RecoveryFailureBusy, Reason: resumeOperationRunningReason}
+				inventory.checkFailure = &recovery.Failure{Kind: recovery.FailureBusy, Reason: resumeOperationRunningReason}
 			}
 
 			app, stdout, _ := newResumeTestApp()
@@ -633,30 +633,30 @@ type fakeResumeStateInventory struct {
 	discardErr     error
 	discardCalls   int
 	discardID      receivecontract.OperationID
-	restriction    *engine.RecoveryFailure
-	checkFailure   *engine.RecoveryFailure
-	discardFailure *engine.RecoveryFailure
+	restriction    *recovery.Failure
+	checkFailure   *recovery.Failure
+	discardFailure *recovery.Failure
 }
 
 func (inventory *fakeResumeStateInventory) Snapshot() (resumeInventorySnapshot, error) {
 	return inventory.snapshot.Clone(), inventory.snapshotErr
 }
 
-func (inventory *fakeResumeStateInventory) DiscardRestriction() *engine.RecoveryFailure {
+func (inventory *fakeResumeStateInventory) DiscardRestriction() *recovery.Failure {
 	return inventory.restriction
 }
 
-func (inventory *fakeResumeStateInventory) CheckDiscard(receivecontract.OperationID) *engine.RecoveryFailure {
+func (inventory *fakeResumeStateInventory) CheckDiscard(receivecontract.OperationID) *recovery.Failure {
 	return inventory.checkFailure
 }
 
 func (inventory *fakeResumeStateInventory) Discard(
 	_ context.Context,
 	id receivecontract.OperationID,
-) engine.RecoveryDiscardResult {
+) recovery.DiscardResult {
 	inventory.discardCalls++
 	inventory.discardID = id
-	return engine.RecoveryDiscardResult{Report: inventory.discardReport, Err: inventory.discardErr, Failure: inventory.discardFailure}
+	return recovery.DiscardResult{Report: inventory.discardReport, Err: inventory.discardErr, Failure: inventory.discardFailure}
 }
 
 type fakeResumeConfirmationTerminal struct {

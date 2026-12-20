@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"testing"
 
@@ -343,5 +344,57 @@ func TestSnapshotCloneIsolatesRetainedMetadata(t *testing.T) {
 	}
 	if second.Operations[0].Retained.DestinationName != "archive" {
 		t.Fatalf("retained metadata was mutable: %+v", second.Operations[0].Retained)
+	}
+}
+
+func TestRecoveryRetainsIndependentCloseFailuresAlongsidePrimaryFailure(t *testing.T) {
+	for _, operation := range []string{"inspect", "discard without report", "discard cleanup pending"} {
+		t.Run(operation, func(t *testing.T) {
+			primaryCause := errors.New("checkpoint reconciliation failed")
+			firstCloseCause := errors.New("operation lease close failed")
+			secondCloseCause := errors.New("destination authority close failed")
+			primary := annotatedFailure(primaryCause, output.FailureCheckpoint)
+			firstClose := annotatedFailure(firstCloseCause, output.FailureClose)
+			secondClose := annotatedFailure(secondCloseCause, output.FailureClose)
+			mixed := fmt.Errorf("native recovery: %w", errors.Join(primary, errors.Join(firstClose, secondClose)))
+
+			var err error
+			if operation == "inspect" {
+				_, err = Inspect(context.Background(), &recoveryTestAuthority{listErr: mixed})
+				var failure *Failure
+				if !errors.As(err, &failure) || failure.Detail.Stage != output.FailureCheckpoint {
+					t.Fatalf("primary diagnostic changed: %v", err)
+				}
+			} else {
+				listed := testResumeOperation("1", OperationIncomplete)
+				report := DiscardReport{}
+				if operation == "discard cleanup pending" {
+					report = DiscardReport{ID: listed.ID, Status: DiscardCleanupPending}
+				}
+				inventory, inspectErr := Inspect(context.Background(), &recoveryTestAuthority{
+					snapshot:   Snapshot{Operations: []Operation{listed}},
+					report:     report,
+					discardErr: mixed,
+				})
+				if inspectErr != nil {
+					t.Fatal(inspectErr)
+				}
+				result := inventory.Discard(context.Background(), listed.ID)
+				err = result.Err
+				for _, cause := range []error{firstCloseCause, secondCloseCause} {
+					if !errors.Is(result.CleanupError, cause) {
+						t.Fatalf("cleanup lost release cause %v: %v", cause, result.CleanupError)
+					}
+				}
+				if errors.Is(result.CleanupError, primaryCause) {
+					t.Fatalf("primary failure was misclassified as release failure: %v", result.CleanupError)
+				}
+			}
+			for _, cause := range []error{primaryCause, firstCloseCause, secondCloseCause} {
+				if !errors.Is(err, cause) {
+					t.Fatalf("recovery lost original cause %v: %v", cause, err)
+				}
+			}
+		})
 	}
 }

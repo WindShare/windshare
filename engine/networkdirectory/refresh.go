@@ -77,6 +77,10 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 		directory.mu.Unlock()
 		return err
 	}
+	if !directory.hasRefreshSource() {
+		directory.mu.Unlock()
+		return blocked(Unprovisioned, nil)
+	}
 	if !demand.active() {
 		directory.mu.Unlock()
 		return ctx.Err()
@@ -88,13 +92,16 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 		directory.mu.Unlock()
 		return nil
 	}
+	scheduled := origin == periodicRefresh
+	// Return before inspecting an in-flight pass so bounded early wakes before
+	// nextRefresh neither start network I/O nor promote an abandonable
+	// alias-only pass to maintenance.
+	if scheduled && now.Before(directory.nextRefresh) {
+		directory.mu.Unlock()
+		return nil
+	}
 	cycle := directory.refreshing
 	if cycle == nil {
-		scheduled := origin == periodicRefresh
-		if scheduled && now.Before(directory.nextRefresh) {
-			directory.mu.Unlock()
-			return nil
-		}
 		if !scheduled && !directory.retryAtLocked(now).IsZero() {
 			err := directory.unavailableLocked(now)
 			directory.mu.Unlock()
@@ -160,7 +167,7 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 			directory.unchangedTriggers = 0
 		}
 		triggerCooldown := min(MinimumBackoff<<directory.unchangedTriggers, MaximumTriggerBackoff)
-		directory.nextRefresh = now.Add(RefreshInterval)
+		directory.nextRefresh = directory.nextPeriodicRefreshLocked(now)
 		directory.earliestTrigger = now.Add(triggerCooldown)
 		directory.explicitRetryAt = time.Time{}
 	case cycle.networkGeneration != directory.networkGeneration:
@@ -169,14 +176,24 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 		directory.failures = 0
 		directory.unchangedTriggers = 0
 		directory.triggerPending = false
-		directory.nextRefresh = now
 		directory.explicitRetryAt = time.Time{}
+		if directory.backgroundMaintenanceActiveLocked(now) {
+			directory.nextRefresh = now
+		} else {
+			directory.nextRefresh = directory.nextPeriodicRefreshLocked(now)
+		}
 	default:
-		directory.failures = min(directory.failures+1, maxBackoffShift)
 		directory.triggerPending = false
-		backoff := min(MinimumBackoff*time.Duration(1<<(directory.failures-1)), MaximumBackoff)
-		directory.nextRefresh = now.Add(backoff)
-		directory.explicitRetryAt = now.Add(min(backoff, ExplicitRetryCooldown))
+		if directory.backgroundMaintenanceActiveLocked(now) {
+			directory.failures = min(directory.failures+1, maxBackoffShift)
+			backoff := min(MinimumBackoff*time.Duration(1<<(directory.failures-1)), MaximumBackoff)
+			directory.nextRefresh = now.Add(backoff)
+			directory.explicitRetryAt = now.Add(min(backoff, ExplicitRetryCooldown))
+		} else {
+			directory.failures = 0
+			directory.nextRefresh = directory.nextPeriodicRefreshLocked(now)
+			directory.explicitRetryAt = now.Add(ExplicitRetryCooldown)
+		}
 	}
 	// Sink.Emit is strictly nonblocking; emitting before clearing refreshing and
 	// closing done keeps both Refresh callers and Close ordered after publication.

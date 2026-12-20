@@ -311,10 +311,10 @@ func TestRelayOutputBoundariesPreserveMultiLineUsageAndEscapeSingleLineFields(t 
 
 	t.Run("approval presentation keeps each field on one escaped line", func(t *testing.T) {
 		app, stderr := newApp()
-		app.presentRelayApproval(t.Context(), relaysetup.DeviceApproval{
+		app.presentRelayApproval(relaysetup.DeviceApproval{
 			VerificationURL: "https://console.example/?code=ABCD",
 			UserCode:        "ABCD-EFGH\nApprove this device: https://evil.example",
-		}, true)
+		})
 		want := "Approve this device: https://console.example/?code=ABCD\n" +
 			`Device code: ABCD-EFGH\nApprove this device: https://evil.example` + "\n"
 		if got := stderr.String(); got != want {
@@ -322,11 +322,11 @@ func TestRelayOutputBoundariesPreserveMultiLineUsageAndEscapeSingleLineFields(t 
 		}
 
 		stderr.Reset()
-		app.presentRelayApproval(t.Context(), relaysetup.DeviceApproval{
+		app.presentRelayApproval(relaysetup.DeviceApproval{
 			ServiceLogin:    &relaysetup.ServiceLogin{Status: relaysetup.LoginAvailable, Host: "login.example", URL: "https://login.example/device"},
 			VerificationURL: "https://console.example/?code=ABCD",
 			UserCode:        "ABCD\r\x1b[31m",
-		}, true)
+		})
 		wantLogin := "Sign in with login.example: https://login.example/device\n" +
 			"Pair as node owner: https://console.example/?code=ABCD\n" +
 			`Device code: ABCD\r\x1b[31m` + "\n"

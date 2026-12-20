@@ -6,17 +6,12 @@ import (
 
 	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/cmd/wind/internal/command"
-	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
 )
-
-type recoveryInspector interface {
-	InspectRecovery(context.Context, engine.RecoveryAuthority) (*engine.RecoveryInventory, error)
-}
 
 // FilesystemConfig keeps raw terminal detection separate from diagnostic records;
 // the CLI's stderr lock must not hide the underlying terminal file descriptor.
 type FilesystemConfig struct {
-	Recovery          recoveryInspector
 	Input             io.Reader
 	Output            io.Writer
 	RawTerminalOutput io.Writer
@@ -27,7 +22,7 @@ type FilesystemConfig struct {
 func NewFilesystemRunner(config FilesystemConfig) Runner {
 	logger := logFunc(config.Logf)
 	return newRunner(resumeDependencies{
-		inventories: filesystemResumeStateInventoryOpener{recovery: config.Recovery},
+		inventories: filesystemResumeStateInventoryOpener{},
 		confirmation: newStdioResumeConfirmationTerminal(
 			config.Input, config.RawTerminalOutput, config.DiagnosticOutput,
 		),
@@ -38,16 +33,11 @@ func NewFilesystemRunner(config FilesystemConfig) Runner {
 	})
 }
 
-type filesystemResumeStateInventoryOpener struct {
-	recovery recoveryInspector
-}
+type filesystemResumeStateInventoryOpener struct{}
 
-func (opener filesystemResumeStateInventoryOpener) OpenResumeStateInventory(
+func (filesystemResumeStateInventoryOpener) OpenResumeStateInventory(
 	ctx context.Context,
 	rootPath string,
 ) (resumeStateInventory, error) {
-	if opener.recovery == nil {
-		return nil, engine.RecoveryDestinationFailure(engine.ErrRecoveryContract)
-	}
-	return opener.recovery.InspectRecovery(ctx, filesystem.Recovery(filesystem.RecoveryConfig{RootPath: rootPath}))
+	return recovery.Inspect(ctx, filesystem.Recovery(filesystem.RecoveryConfig{RootPath: rootPath}))
 }

@@ -27,6 +27,13 @@ type Snapshot struct {
 
 type FileStore struct{ Settings relayconfig.FileStore }
 
+// TakeCommunityNotice consumes a pending community-paused notice staged by
+// eligibility reconciliation so standalone CLI setup commands can display it
+// without reaching into Settings directly.
+func (store FileStore) TakeCommunityNotice(ctx context.Context) (bool, error) {
+	return store.Settings.TakeCommunityNotice(ctx)
+}
+
 func (store FileStore) Load() (Snapshot, error) {
 	var result Snapshot
 	err := store.Settings.Read(context.Background(), func(tx *statefile.Transaction, settings relayconfig.Config) error {

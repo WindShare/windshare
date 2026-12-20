@@ -10,6 +10,8 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/networkcommand"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
+	"github.com/windshare/windshare/engine/networkdirectory"
+	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 func (a *App) runShare(ctx context.Context, args []string) int {
@@ -25,7 +27,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 		return ExitFailure
 	}
 	defer runtime.Close()
-	closeApp, err := a.ensureApplication(runtime.diagnosticSink())
+	closeApp, err := a.ensureApplication(runtime.diagnosticSink(), shareNetworkPolicy(request))
 	if err != nil {
 		runtime.StageCommandFailure(ExitFailure, classifyFailure(err))
 		return ExitFailure
@@ -280,4 +282,25 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 		CleanupFailure: cleanupFailure,
 	})
 	return code
+}
+
+// shareNetworkPolicy declares command-scoped network policy overrides for
+// wind share. Explicit or saved --front-url overrides skip built-in frontend
+// HEAD probes while keeping LinkHost and BackupEntry intact for alias
+// eligibility. Planned shares keep periodic directory refresh and follow the
+// saved community preference; configured-only and explicit --relay shares
+// disable the community subsystem and refresh the signed directory only when
+// local trust expires so startup stays quiet while ICE keeps signed STUN
+// endpoints over time.
+func shareNetworkPolicy(request shareRequest) networkPolicy {
+	policy := networkPolicy{
+		skipFrontendProbes: request.link.frontURL != "",
+	}
+	if request.relayIntent.Mode() == relayprofile.Planned {
+		policy.disableCommunity = !request.relayIntent.CommunityAllowed()
+		return policy
+	}
+	policy.directoryRefresh = networkdirectory.RefreshWhenExpired
+	policy.disableCommunity = true
+	return policy
 }

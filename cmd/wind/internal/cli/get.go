@@ -22,6 +22,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/networkdirectory"
 )
 
 type receiveCommand string
@@ -65,7 +66,7 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 		return ExitFailure
 	}
 	defer runtime.Close()
-	closeApp, err := a.ensureApplication(runtime.diagnosticSink())
+	closeApp, err := a.ensureApplication(runtime.diagnosticSink(), receiveNetworkPolicy(request))
 	if err != nil {
 		runtime.StageCommandFailure(ExitFailure, classifyFailure(err))
 		return ExitFailure
@@ -512,4 +513,28 @@ func parseBareTimeoutSeconds(value string) (time.Duration, error) {
 		return 0, errNegativeWaitTimeout
 	}
 	return time.Duration(seconds) * time.Second, nil
+}
+
+// receiveNetworkPolicy declares command-scoped network policy overrides for
+// wind get and wind resume retry. Receive commands never format share links or
+// use community nodes as relays, so built-in frontend HEAD probes and the
+// community subsystem are always disabled. Alias-bearing links keep periodic
+// directory refresh so emergency directory updates apply immediately; direct
+// relay links stay quiet while local trust is fresh and refresh on expiry so
+// ICE keeps signed STUN endpoints, while relay-only direct links disable
+// background polling completely because they create no ICE connections.
+func receiveNetworkPolicy(request receiveRequest) networkPolicy {
+	policy := networkPolicy{
+		skipFrontendProbes: true,
+		disableCommunity:   true,
+	}
+	if len(request.link.NodeAliases) > 0 {
+		return policy
+	}
+	if request.connectivity == engine.ConnectivityRelayOnly {
+		policy.directoryRefresh = networkdirectory.RefreshManual
+		return policy
+	}
+	policy.directoryRefresh = networkdirectory.RefreshWhenExpired
+	return policy
 }

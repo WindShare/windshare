@@ -53,7 +53,7 @@ func (pass *mirrorPass) unresolvedAliasResult(mirrors []string) aliasSearchResul
 }
 
 func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle) error {
-	if len(directory.config.Roots) == 0 {
+	if !directory.hasRefreshSource() {
 		return blocked(Unprovisioned, nil)
 	}
 	pass := mirrorPass{seen: make(map[string]bool, MirrorsPerRefresh)}

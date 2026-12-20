@@ -8,7 +8,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
 )
 
 const RetrySynopsis = command.Name + " resume retry [-o <directory>] [--operation <id> [--restart-file <checkpoint-id>]] [--only <path>]..." +
@@ -121,7 +121,7 @@ func renderResumeOperation(itemNumber int, operation resumeOperation) (string, e
 	if operation.Attention != "" {
 		fmt.Fprintf(&output, " reason=%q", operation.Attention)
 	}
-	if operation.Attention == engine.RecoveryAttentionUnclaimed {
+	if operation.Attention == recovery.AttentionUnclaimed {
 		fmt.Fprintf(&output, " review_directory=\".windshare-tmp/%x/\"", operation.ID.Bytes())
 	}
 	output.WriteByte('\n')
@@ -168,7 +168,7 @@ func (textRenderer) DiscardPrompt(
 		return "", err
 	}
 	// Inventory reads the journal without admitting any files for resume.
-	if meta := operation.Retained; meta != nil && operation.State != engine.RecoveryCleanupPending {
+	if meta := operation.Retained; meta != nil && operation.State != recovery.OperationCleanupPending {
 		if meta.StagedBytes != 0 {
 			preview += humanoutput.FormatPendingPartials(meta.StagedBytes, true) + "\n"
 		}

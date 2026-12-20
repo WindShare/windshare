@@ -5,7 +5,6 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/resumecommand"
-	"github.com/windshare/windshare/core/diagnostics"
 )
 
 func (a *App) runResume(ctx context.Context, args []string) int {
@@ -23,20 +22,12 @@ func (a *App) resumeCommand() command.Node {
 	return resumecommand.Command(a.stderrLines(), a.executeResume, retry)
 }
 
-func (a *App) executeResume(ctx context.Context, request resumecommand.Request) (exit command.ExitCode) {
-	closeApp, err := a.ensureApplication(diagnostics.Sink{})
-	if err != nil {
-		return command.ExitFailure
-	}
-	defer func() {
-		code := exit.Int()
-		a.closeCommandApplication(closeApp, &code)
-		exit = command.ExitCode(code)
-	}()
+func (a *App) executeResume(ctx context.Context, request resumecommand.Request) command.ExitCode {
+	// Standalone resume list/discard inspects only destination state without
+	// constructing a transfer Engine, built-in network runtime, or OS watcher.
 	runner := resumecommand.NewFilesystemRunner(resumecommand.FilesystemConfig{
-		Recovery: a.application,
-		Input:    a.Stdin,
-		Output:   a.Stdout,
+		Input:  a.Stdin,
+		Output: a.Stdout,
 		// Resume still needs the raw descriptor for interactivity detection, but
 		// every byte of human output is coordinated by TerminalCanvas.
 		RawTerminalOutput: a.Stderr,

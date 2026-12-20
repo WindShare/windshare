@@ -27,6 +27,7 @@ const (
 	MaximumMirrors        = 8
 	MirrorsPerRefresh     = 3
 	maxBackoffShift       = 10
+	maxScheduleSleep      = RefreshInterval
 
 	refreshStageFetch    = "fetch"
 	refreshStageVerify   = "verify"
@@ -37,12 +38,40 @@ const (
 	mirrorTierFallback = "fallback"
 )
 
+// RefreshMode controls background mirror polling for a Directory.
+// Explicit Refresh and LookupAliases calls always use configured mirrors
+// regardless of RefreshMode.
+// Values are ordered from least to most restrictive; callers should use Narrow
+// rather than relying on numeric ordering directly.
+type RefreshMode uint8
+
+const (
+	// RefreshPeriodic polls configured mirrors on startup and then every RefreshInterval.
+	RefreshPeriodic RefreshMode = iota
+	// RefreshWhenExpired keeps a fresh embedded or cached snapshot without startup
+	// network traffic, polling mirrors once its pre-grace validity expires (entering
+	// the DefaultGrace window while local trust remains usable) or local trust is missing.
+	RefreshWhenExpired
+	// RefreshManual disables background polling while keeping configured mirrors
+	// available for explicit Refresh and LookupAliases calls.
+	RefreshManual
+)
+
+// Narrow returns the more restrictive background refresh mode between mode and other.
+func (mode RefreshMode) Narrow(other RefreshMode) RefreshMode {
+	if other > mode {
+		return other
+	}
+	return mode
+}
+
 type Config struct {
 	Network         string
 	Roots           []nodedirectory.Root
 	Embedded        []byte
 	Mirrors         []string
 	FallbackMirrors []string
+	RefreshMode     RefreshMode
 	Cache           Cache
 	Fetch           func(*http.Request) ([]byte, error)
 	Now             func() time.Time
@@ -78,13 +107,75 @@ func validMirrorURL(raw string) bool {
 	return err == nil && address.Scheme == "https" && address.Host != "" && address.User == nil && address.Fragment == ""
 }
 
+func (directory *Directory) hasRefreshSource() bool {
+	return len(directory.config.Roots) > 0 && len(directory.config.Mirrors)+len(directory.config.FallbackMirrors) > 0
+}
+
 func New(config Config) (*Directory, error) {
 	directory, err := openDirectory(context.Background(), config)
 	if err != nil {
 		return nil, err
 	}
+	if directory.config.RefreshMode == RefreshManual || !directory.hasRefreshSource() {
+		// Keep verified local trust usable and mirrors available for explicit
+		// calls without starting a background polling loop.
+		close(directory.done)
+		return directory, nil
+	}
+	directory.initSchedule()
 	go directory.run()
 	return directory, nil
+}
+
+func (directory *Directory) initSchedule() {
+	if directory.config.RefreshMode != RefreshWhenExpired {
+		return
+	}
+	// Schedule at pre-grace expiry (TrustedUntil(0)) so background refresh runs
+	// during the DefaultGrace buffer while local trust is still usable for ICE.
+	now := directory.config.Now()
+	if directory.current.Usable(now, 0) {
+		directory.nextRefresh = directory.current.TrustedUntil(0)
+	}
+}
+
+// backgroundMaintenanceActiveLocked reports whether background polling owns
+// failure backoff and network-change recovery at now. RefreshManual has no
+// background loop, and RefreshWhenExpired stays silent while local trust is
+// fresh (pre-grace), so failures in those states throttle explicit callers
+// without starting background polling.
+func (directory *Directory) backgroundMaintenanceActiveLocked(now time.Time) bool {
+	switch directory.config.RefreshMode {
+	case RefreshPeriodic:
+		return true
+	case RefreshWhenExpired:
+		return !directory.current.Usable(now, 0)
+	default:
+		return false
+	}
+}
+
+func (directory *Directory) nextPeriodicRefreshLocked(now time.Time) time.Time {
+	switch directory.config.RefreshMode {
+	case RefreshManual:
+		return time.Time{}
+	case RefreshWhenExpired:
+		if directory.current.Usable(now, 0) {
+			return directory.current.TrustedUntil(0)
+		}
+	}
+	return now.Add(RefreshInterval)
+}
+
+// scheduleWaitLocked bounds each monotonic timer sleep to maxScheduleSleep.
+// Go timers pause during OS sleep on Linux/macOS while snapshot expiry tracks
+// wall time, so multi-week RefreshWhenExpired waits would otherwise drift past
+// DefaultGrace; early wakes hit now.Before(nextRefresh) without network I/O.
+func (directory *Directory) scheduleWaitLocked() time.Duration {
+	if directory.nextRefresh.IsZero() {
+		return 0
+	}
+	return min(max(0, directory.nextRefresh.Sub(directory.config.Now())), maxScheduleSleep)
 }
 
 type ProbePolicy uint8
@@ -115,11 +206,17 @@ func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (node
 	// the caller cancels while a mirror request is in flight.
 	close(directory.done)
 	defer directory.Close()
+	if len(directory.config.Roots) == 0 {
+		// Without trust roots no local or remote snapshot can be verified;
+		// keep root-only offline configs below so they still distinguish
+		// local expiry from missing or future-dated snapshots.
+		return nodedirectory.Snapshot{}, blocked(Unprovisioned, nil)
+	}
 	snapshot, usable := directory.Snapshot()
 	if usable {
 		return snapshot, nil
 	}
-	if policy != RefreshIfNeeded || len(config.Mirrors)+len(config.FallbackMirrors) == 0 {
+	if policy != RefreshIfNeeded || !directory.hasRefreshSource() {
 		// A clock behind the issue date also makes a snapshot unusable.
 		if snapshot.Cursor().Generation == 0 || directory.config.Now().Before(snapshot.TrustedUntil(nodedirectory.DefaultGrace)) {
 			return nodedirectory.Snapshot{}, blocked(SnapshotUnavailable, nil)
@@ -145,7 +242,7 @@ func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (node
 }
 
 func openDirectory(parent context.Context, config Config) (*Directory, error) {
-	if config.Network == "" || len(config.Mirrors)+len(config.FallbackMirrors) > MaximumMirrors {
+	if config.Network == "" || len(config.Mirrors)+len(config.FallbackMirrors) > MaximumMirrors || config.RefreshMode > RefreshManual {
 		return nil, blocked(InvalidConfiguration, nodedirectory.ErrFormat)
 	}
 	for _, mirror := range config.Mirrors {
@@ -289,10 +386,20 @@ func (directory *Directory) Refresh(ctx context.Context) error {
 func (directory *Directory) TriggerRefresh() {
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
-	if directory.refreshing != nil || directory.failures != 0 || !directory.earliestTrigger.Before(directory.nextRefresh) {
+	if directory.config.RefreshMode == RefreshManual || !directory.hasRefreshSource() {
 		return
 	}
-	directory.nextRefresh = directory.earliestTrigger
+	if directory.refreshing != nil || directory.failures != 0 {
+		return
+	}
+	target := directory.earliestTrigger
+	if directory.explicitRetryAt.After(target) {
+		target = directory.explicitRetryAt
+	}
+	if !target.Before(directory.nextRefresh) {
+		return
+	}
+	directory.nextRefresh = target
 	directory.triggerPending = true
 	directory.notifySchedule()
 }
@@ -301,13 +408,15 @@ func (directory *Directory) TriggerRefresh() {
 // on a previous network generation so recovery does not wait behind stale outages.
 func (directory *Directory) NetworkChanged() {
 	directory.mu.Lock()
-	if directory.ctx.Err() != nil || len(directory.config.Roots) == 0 || len(directory.config.Mirrors)+len(directory.config.FallbackMirrors) == 0 {
+	if directory.ctx.Err() != nil || !directory.hasRefreshSource() {
 		directory.mu.Unlock()
 		return
 	}
+	now := directory.config.Now()
+	hadExplicitCooldown := now.Before(directory.explicitRetryAt)
+	directory.explicitRetryAt = time.Time{}
 	directory.networkGeneration++
 	directory.notifyChangeLocked()
-	now := directory.config.Now()
 	directory.unchangedTriggers = 0
 	if earliest := now.Add(MinimumBackoff); directory.earliestTrigger.After(earliest) {
 		directory.earliestTrigger = earliest
@@ -316,6 +425,12 @@ func (directory *Directory) NetworkChanged() {
 			directory.notifySchedule()
 		}
 	}
+	// A TriggerRefresh queued behind a prior explicit failure cooldown must not
+	// remain delayed by an outage from the previous network generation.
+	if hadExplicitCooldown && directory.triggerPending && directory.nextRefresh.After(directory.earliestTrigger) {
+		directory.nextRefresh = directory.earliestTrigger
+		directory.notifySchedule()
+	}
 	previousFailures := directory.failures
 	if previousFailures == 0 {
 		directory.mu.Unlock()
@@ -323,8 +438,11 @@ func (directory *Directory) NetworkChanged() {
 	}
 	directory.failures = 0
 	directory.triggerPending = false
-	directory.explicitRetryAt = time.Time{}
-	directory.nextRefresh = now
+	if directory.backgroundMaintenanceActiveLocked(now) {
+		directory.nextRefresh = now
+	} else {
+		directory.nextRefresh = directory.nextPeriodicRefreshLocked(now)
+	}
 	// Sink.Emit is strictly nonblocking; emit under mu so Close stays ordered after publication.
 	directory.emitBackoffReset(now, previousFailures)
 	directory.notifySchedule()
@@ -368,13 +486,15 @@ func (directory *Directory) emitRefreshCompleted(now time.Time, cursor nodedirec
 		return
 	}
 	fields := diagnostics.Fields{
-		"network":      diagnostics.Text(directory.config.Network),
-		"generation":   diagnostics.Uint(cursor.Generation),
-		"serial":       diagnostics.Uint(cursor.Serial),
-		"failures":     diagnostics.Uint(uint64(failures)),
-		"next_refresh": diagnostics.Text(nextRefresh.UTC().Format(time.RFC3339Nano)),
-		"refresh_id":   diagnostics.Uint(directory.refreshID),
-		"origin":       diagnostics.Text(string(directory.refreshing.origin)),
+		"network":    diagnostics.Text(directory.config.Network),
+		"generation": diagnostics.Uint(cursor.Generation),
+		"serial":     diagnostics.Uint(cursor.Serial),
+		"failures":   diagnostics.Uint(uint64(failures)),
+		"refresh_id": diagnostics.Uint(directory.refreshID),
+		"origin":     diagnostics.Text(string(directory.refreshing.origin)),
+	}
+	if !nextRefresh.IsZero() {
+		fields["next_refresh"] = diagnostics.Text(nextRefresh.UTC().Format(time.RFC3339Nano))
 	}
 	if err == nil && unchangedTriggers > 0 {
 		fields["unchanged_triggers"] = diagnostics.Uint(uint64(unchangedTriggers))
@@ -416,7 +536,10 @@ func (directory *Directory) emitMirrorAttempt(now time.Time, read mirrorRead, st
 
 func (directory *Directory) run() {
 	defer close(directory.done)
-	timer := time.NewTimer(0)
+	directory.mu.Lock()
+	delay := directory.scheduleWaitLocked()
+	directory.mu.Unlock()
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	for {
 		select {
@@ -432,7 +555,7 @@ func (directory *Directory) run() {
 		case <-directory.scheduleChanged:
 		default:
 		}
-		delay := max(0, directory.nextRefresh.Sub(directory.config.Now()))
+		delay := directory.scheduleWaitLocked()
 		directory.mu.Unlock()
 		timer.Reset(delay)
 	}

@@ -55,7 +55,7 @@ func (directory *Directory) Unavailability() *UnavailableError {
 	if directory.current.Usable(now, nodedirectory.DefaultGrace) {
 		return nil
 	}
-	if len(directory.config.Roots) == 0 {
+	if !directory.hasRefreshSource() {
 		return blocked(Unprovisioned, nil)
 	}
 	return directory.unavailableLocked(now)
@@ -68,7 +68,9 @@ func (directory *Directory) unavailableLocked(now time.Time) *UnavailableError {
 }
 
 func (directory *Directory) retryAtLocked(now time.Time) time.Time {
-	if directory.failures > 0 && now.Before(directory.explicitRetryAt) {
+	// Explicit retry cooldown is tracked independently of background failure
+	// streaks so modes without active background polling still throttle repeats.
+	if now.Before(directory.explicitRetryAt) {
 		return directory.explicitRetryAt
 	}
 	return time.Time{}
