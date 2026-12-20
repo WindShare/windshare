@@ -1,5 +1,6 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { createFile } from 'mp4box'
+import { transparentWebp } from '../preview/webp-fixtures'
 import { BROWSER_CONTRACT_HOST_PATH } from './contract-host'
 
 const MP4_FIXTURE_BYTES = 768 * 1024
@@ -15,21 +16,18 @@ const HERO_BYTES = 13_057
 
 const MP4_FIXTURE_BASE64 = Buffer.from(buildDeterministicMp4Fixture()).toString('base64')
 
-test('runs production image decode and bounded MP4 seek semantics in the active browser', async ({ page }) => {
-  await page.goto(BROWSER_CONTRACT_HOST_PATH)
-  const pageOrigin = new URL(page.url()).origin
-  expect(pageOrigin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u)
-  const evidence = await page.evaluate(async ({ mp4Base64, mp4BlockBytes }) => {
+async function exerciseMediaPreview(page: Page) {
+  return page.evaluate(async ({ mp4Base64, mp4BlockBytes, webpBase64 }) => {
     const previewPath = '/src/preview/preview.ts'
-    const imageHeaderPath = '/src/preview/image-header.ts'
+    const imagePolicyPath = '/src/preview/image-policy.ts'
     const mp4RangePath = '/src/preview/mp4-range.ts'
     const geometryPath = '/src/content/geometry.ts'
     const brokerPath = '/src/content/broker.ts'
     const connectivityPath = '/src/connectivity/receiver-policy.ts'
-    const [previewModule, imageHeaderModule, mp4RangeModule, geometryModule, brokerModule,
+    const [previewModule, imagePolicyModule, mp4RangeModule, geometryModule, brokerModule,
       connectivityModule] = await Promise.all([
       import(previewPath) as Promise<typeof import('../../src/preview/preview')>,
-      import(imageHeaderPath) as Promise<typeof import('../../src/preview/image-header')>,
+      import(imagePolicyPath) as Promise<typeof import('../../src/preview/image-policy')>,
       import(mp4RangePath) as Promise<typeof import('../../src/preview/mp4-range')>,
       import(geometryPath) as Promise<typeof import('../../src/content/geometry')>,
       import(brokerPath) as Promise<typeof import('../../src/content/broker')>,
@@ -120,6 +118,7 @@ test('runs production image decode and bounded MP4 seek semantics in the active 
           })
         },
       }
+      const release = async () => { releases += 1 }
       const revisions: RevisionReader = {
         async open(fileId, signal) {
           signal?.throwIfAborted()
@@ -129,7 +128,7 @@ test('runs production image decode and bounded MP4 seek semantics in the active 
           return {
             descriptor,
             leaseId: leaseId.slice(),
-            release: async () => { releases += 1 },
+            release,
           }
         },
       }
@@ -141,17 +140,19 @@ test('runs production image decode and bounded MP4 seek semantics in the active 
         expectedSize: descriptor.exactSize,
       })
 
+      const blockOrder = (left: number, right: number) => left - right
+      const totalBlockBytes = (total: number, block: bigint) => {
+        const range = descriptor.geometry.blockPlaintext(block)
+        return total + Number(range.end - range.start)
+      }
       return {
         broker: recordingBroker,
         entry,
         ranges,
         releases: () => releases,
         revisions,
-        upstreamBytes: () => [...new Set(upstreamBlocks)].reduce((total, block) => {
-          const range = descriptor.geometry.blockPlaintext(block)
-          return total + Number(range.end - range.start)
-        }, 0),
-        upstreamBlocks: () => [...new Set(upstreamBlocks)].map(Number).sort((left, right) => left - right),
+        upstreamBytes: () => [...new Set(upstreamBlocks)].reduce(totalBlockBytes, 0),
+        upstreamBlocks: () => [...new Set(upstreamBlocks)].map(Number).sort(blockOrder),
         close: () => {
           productionBroker.close()
           lanes.close()
@@ -224,6 +225,16 @@ test('runs production image decode and bounded MP4 seek semantics in the active 
     }
     imageRuntime.close()
 
+    const webpBytes = Uint8Array.from(atob(webpBase64), (value) => value.charCodeAt(0))
+    const layer = createRuntime(webpBytes, 'layer.webp', 20, imagePolicyModule.IMAGE_HEADER_BYTES)
+    const photo = await previewModule.FilePreview.openAutomaticPhoto(
+      layer.entry, layer.revisions, layer.broker, new AbortController().signal,
+    )
+    const { mimeType, width, height } = photo.current
+    const webp = { mimeType, width, height, blocks: layer.upstreamBlocks() }
+    await photo.close()
+    layer.close()
+
     const binary = atob(mp4Base64)
     const mp4Bytes = Uint8Array.from(binary, (value) => value.charCodeAt(0))
     const videoRuntime = createRuntime(mp4Bytes, 'bounded-two-sample.mp4', 10, mp4BlockBytes)
@@ -283,7 +294,7 @@ test('runs production image decode and bounded MP4 seek semantics in the active 
       latestRevokedAfterClose: await objectUrlIsRevoked(later.url),
       limits: {
         edgeMetadataBytes: mp4RangeModule.VIDEO_EDGE_METADATA_BYTES,
-        headerSniffBytes: imageHeaderModule.IMAGE_HEADER_BYTES,
+        headerSniffBytes: imagePolicyModule.IMAGE_HEADER_BYTES,
         sampleBytes: mp4RangeModule.VIDEO_SAMPLE_BYTES,
       },
       mimeType: initial.mimeType,
@@ -297,8 +308,19 @@ test('runs production image decode and bounded MP4 seek semantics in the active 
     }
     videoRuntime.close()
 
-    return { image: imageEvidence, video: videoEvidence }
-  }, { mp4Base64: MP4_FIXTURE_BASE64, mp4BlockBytes: MP4_BLOCK_BYTES })
+    return { image: imageEvidence, video: videoEvidence, webp }
+  }, {
+    mp4Base64: MP4_FIXTURE_BASE64, mp4BlockBytes: MP4_BLOCK_BYTES,
+    webpBase64: Buffer.from(transparentWebp()).toString('base64'),
+  })
+}
+
+test('runs production image decode and bounded MP4 seek semantics in the active browser', async ({ page }) => {
+  await page.goto(BROWSER_CONTRACT_HOST_PATH)
+  const pageOrigin = new URL(page.url()).origin
+  expect(pageOrigin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u)
+  const evidence = await exerciseMediaPreview(page)
+  expect(evidence.webp).toEqual({ mimeType: 'image/webp', width: 512, height: 256, blocks: [0, 1, 2] })
   expect(evidence.image).toMatchObject({
     currentCleared: true,
     exactPayload: true,
@@ -319,7 +341,6 @@ test('runs production image decode and bounded MP4 seek semantics in the active 
     width: HERO_WIDTH,
   })
   expect(evidence.image.ranges).toEqual([
-    { start: 0, end: HERO_BYTES, priority: 'preview' },
     { start: 0, end: HERO_BYTES, priority: 'preview' },
   ])
   expect(evidence.image.upstreamBlocks).toEqual([0])
