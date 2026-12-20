@@ -178,6 +178,8 @@ func (s *EnvelopeSealer) sealParts(header, payload []byte) (SealedEnvelope, erro
 	copy(plaintext, header)
 	copy(plaintext[len(header):], payload)
 	aad := envelopeAAD(s.binding, sequence, ciphertextLength)
+	// plaintext[:0] overlaps plaintext at offset 0 and has exact capacity
+	// len(plaintext) + EnvelopeTagBytes (s.aead.Overhead()) within frame.
 	s.aead.Seal(plaintext[:0], s.nonce[:], plaintext, aad)
 	s.advance(sequence)
 	return SealedEnvelope{Sequence: sequence, Frame: frame}, nil
@@ -291,7 +293,9 @@ func (o *EnvelopeOpener) Open(frame []byte) (OpenedEnvelope, error) {
 // OpenOwned authenticates and decrypts frame in place, reusing frame's backing
 // array for the returned plaintext. Callers must transfer sole ownership of
 // frame and must not read or reuse frame after calling OpenOwned, whether it
-// succeeds or fails.
+// succeeds or fails. The returned plaintext sub-slices and retains frame's
+// backing array (including the 28-byte header, 16-byte tag, and any larger
+// buffer frame was sliced from).
 func (o *EnvelopeOpener) OpenOwned(frame []byte) (OpenedEnvelope, error) {
 	return o.open(frame, true)
 }
@@ -339,7 +343,10 @@ func (o *EnvelopeOpener) OpenMessage(frame []byte) (OpenedMessage, error) {
 // OpenMessageOwned authenticates and decodes one caller-owned inbound wire
 // frame in place without allocating a separate plaintext buffer. Callers must
 // transfer sole ownership of frame and must not read or reuse frame after
-// calling OpenMessageOwned, whether it succeeds or fails.
+// calling OpenMessageOwned, whether it succeeds or fails. For data fragments,
+// the returned message's plaintext sub-slices and retains frame's backing array
+// (including the 28-byte header, 16-byte tag, and any larger buffer frame was
+// sliced from).
 func (o *EnvelopeOpener) OpenMessageOwned(frame []byte) (OpenedMessage, error) {
 	return o.openMessage(frame, true)
 }

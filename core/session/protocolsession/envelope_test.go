@@ -514,6 +514,11 @@ func TestFragmentSourceBorrowedMessageAndSealParity(t *testing.T) {
 	if err != nil || !bytes.Equal(enc, combined) {
 		t.Fatalf("EncodeMessage err=%v match=%t", err, bytes.Equal(enc, combined))
 	}
+	for _, dir := range []Direction{DirectionSenderToReceiver, DirectionReceiverToSender} {
+		if borrowed.OperationFingerprint(dir) != copied.OperationFingerprint(dir) {
+			t.Fatalf("OperationFingerprint(%d) mismatch between borrowed and copied messages", dir)
+		}
+	}
 
 	// CopyBodyAt across header-only, payload-only, boundary-spanning, and OOB.
 	for _, tc := range []struct {

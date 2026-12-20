@@ -318,7 +318,9 @@ type FragmentSource struct {
 }
 
 // BorrowFragmentSource requires the owner to keep data unchanged until the
-// last source is dropped. Messages own their bytes independently.
+// last source is dropped. Message copies and owns its bytes independently,
+// whereas BorrowedMessage borrows data, which must remain immutable for the
+// lifetime of the returned Message.
 func BorrowFragmentSource(data []byte) FragmentSource {
 	return FragmentSource{data: data}
 }
@@ -482,7 +484,7 @@ func validateCBORValue(value any) error {
 
 func (m Message) OperationFingerprint(direction Direction) [sha256.Size]byte {
 	body := m.bodyBytes()
-	preimage := make([]byte, 0, 2+OperationIDBytes+len(body))
+	preimage := make([]byte, 0, 2+OperationIDBytes+m.BodyLen())
 	preimage = append(preimage, byte(direction), byte(m.kind))
 	if m.hasID {
 		preimage = m.operationID.AppendBigEndian(preimage)
@@ -490,6 +492,9 @@ func (m Message) OperationFingerprint(direction Direction) [sha256.Size]byte {
 		preimage = append(preimage, make([]byte, OperationIDBytes)...)
 	}
 	preimage = append(preimage, body...)
+	if len(m.fragmentPayload) > 0 {
+		preimage = append(preimage, m.fragmentPayload...)
+	}
 	return sha256.Sum256(preimage)
 }
 
