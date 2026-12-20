@@ -24,20 +24,25 @@ func TestDefaultNetworkIndependentOfGlobalTransport(t *testing.T) {
 	}
 }
 
-func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
+func TestProxyHandshakeFailuresPreservePairing(t *testing.T) {
+	start := time.Now()
 	for _, tc := range []struct {
 		name, scheme, reply string
 		problem             ConnectionProblem
 		recovery            time.Duration
 	}{
 		{"HTTP proxy configured as HTTPS", "https", "HTTP/1.1 400 Bad Request\r\n\r\n", problemProxyConfig, 0},
+		{"HTTP proxy configured as SOCKS5", "socks5", "HTTP/1.1 400 Bad Request\r\n\r\n", problemProxyConfig, 0},
+		{"wrong SOCKS version", "socks5h", "\x04\x00", problemProxyConfig, 0},
+		{"truncated SOCKS greeting", "socks5", "H", problemProxy, installationRecoveryWindow},
 		{"SOCKS authentication unavailable", "socks5", "\x05\xff", problemProxyAuth, 0},
 		{"invalid CONNECT response", "http", "unexpected protocol\r\n\r\n", problemProxy, installationRecoveryWindow},
 		{"target disconnects after CONNECT", "http", "HTTP/1.1 200 OK\r\n\r\n", problemUnreachable, installationRecoveryWindow},
 		{"proxy restarting", "http", "", problemProxy, installationRecoveryWindow},
 		{"temporary outage", "http", "HTTP/1.1 503 Unavailable\r\n\r\n", problemProxy, installationRecoveryWindow},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		check := func(t *testing.T, saved Snapshot) {
+			t.Helper()
 			var dials atomic.Int32
 			transport := &http.Transport{
 				Proxy: http.ProxyURL(&url.URL{Scheme: tc.scheme, Host: "proxy.example:8080"}),
@@ -60,9 +65,8 @@ func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
 					return client, nil
 				},
 			}
-			start := time.Now()
 			now := start
-			store := &memoryStore{saved: pendingCredential(now)}
+			store := &memoryStore{saved: saved}
 			initial := store.saved.onlyPairing()
 			waits := 0
 			service := New(Dependencies{Store: store, Network: NewNetwork(transport),
@@ -80,10 +84,25 @@ func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
 			if got := ConnectionProblemOf(err); got != tc.problem || now.Sub(start) != tc.recovery || dials.Load() == 0 {
 				t.Fatalf("problem=%q attempts=%d waits=%d err=%v", got, dials.Load(), waits, err)
 			}
-			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(initial, store.saved.onlyPairing()) {
-				t.Fatal("stopping automatic retries displaced the existing installation")
+			if tc.recovery == 0 && dials.Load() != 1 {
+				t.Fatalf("expected a single proxy handshake, got %d", dials.Load())
 			}
+			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(initial, store.saved.onlyPairing()) {
+				t.Fatal("stopping automatic retries displaced the existing pairing")
+			}
+		}
+		t.Run(tc.name+"/installing", func(t *testing.T) {
+			check(t, pendingCredential(start))
 		})
+		// Retrying an outage until approval expires would legitimately clear the pairing.
+		if tc.recovery == 0 {
+			t.Run(tc.name+"/awaiting", func(t *testing.T) {
+				saved := pendingCredential(start)
+				pending := saved.onlyPairing()
+				pending.phase = awaiting{Enrollment: pending.enrollment()}
+				check(t, saved)
+			})
+		}
 	}
 }
 

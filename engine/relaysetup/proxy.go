@@ -79,12 +79,16 @@ func proxyConnectFailure(err error) *proxyFailure {
 	case "socks connect":
 		// Go exposes these local SOCKS negotiation errors without sentinels.
 		// Unknown errors keep the bounded retry policy of other dial failures.
-		switch op.Err.Error() {
+		reason := op.Err.Error()
+		switch reason {
 		case "no acceptable authentication methods", "username/password authentication failed", "invalid username/password":
 			return &proxyFailure{problem: problemProxyAuth, cause: err}
 		}
-		if strings.HasPrefix(op.Err.Error(), "unsupported authentication method ") {
+		if strings.HasPrefix(reason, "unsupported authentication method ") {
 			return &proxyFailure{problem: problemProxyAuth, cause: err}
+		}
+		if strings.HasPrefix(reason, "unexpected protocol version ") {
+			return &proxyFailure{problem: problemProxyConfig, cause: err}
 		}
 	default:
 		return nil
