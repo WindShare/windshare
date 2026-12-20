@@ -112,6 +112,13 @@ func TestUPnPAlternatePortLifecycle(t *testing.T) {
 }
 
 func TestAutoUPnPFallbackOnlyOnExplicitRejection(t *testing.T) {
+	faultWithOKStatus := func(code string) func() (*http.Response, error) {
+		return func() (*http.Response, error) {
+			resp := soapFailure(code)
+			resp.StatusCode = http.StatusOK
+			return resp, nil
+		}
+	}
 	for _, tc := range []struct {
 		name        string
 		kind        string
@@ -127,11 +134,9 @@ func TestAutoUPnPFallbackOnlyOnExplicitRejection(t *testing.T) {
 		}, []string{"AddAnyPortMapping"}, 0},
 		{"timeout", WANIPv2, func() (*http.Response, error) { return nil, context.DeadlineExceeded }, []string{"AddAnyPortMapping"}, 0},
 		{"unexpected 727 on automatic action", WANIPv2, func() (*http.Response, error) { return soapFailure("727"), nil }, []string{"AddAnyPortMapping"}, 727},
-		{"conflict with contradictory HTTP status", WANIPv2, func() (*http.Response, error) {
-			resp := soapFailure("729")
-			resp.StatusCode = http.StatusOK
-			return resp, nil
-		}, []string{"AddAnyPortMapping"}, 0},
+		{"conflict with contradictory HTTP status", WANIPv2, faultWithOKStatus("729"), []string{"AddAnyPortMapping"}, 0},
+		{"ambiguous automatic port rejection", WANIPv2, faultWithOKStatus("601"), []string{"AddAnyPortMapping"}, 0},
+		{"ambiguous fixed port rejection", WANIPv1, faultWithOKStatus("601"), []string{"AddPortMapping", "GetSpecificPortMappingEntry"}, 0},
 		{"missing port", WANIPv2, func() (*http.Response, error) { return soapSuccess("AddAnyPortMapping", ""), nil }, []string{"AddAnyPortMapping"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,7 +144,7 @@ func TestAutoUPnPFallbackOnlyOnExplicitRejection(t *testing.T) {
 			var actions []string
 			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(tc.kind), service(WANIPv1)})
+					publish([]Service{service(tc.kind), service(WANPPP)})
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {
@@ -182,6 +187,7 @@ func TestAutoUPnPContinuesOnlyAfterKnownServiceRejection(t *testing.T) {
 		{"AddPortMapping", "606", false},
 		{"AddPortMapping", "501", false},
 		{"GetSpecificPortMappingEntry", "401", false},
+		{"GetSpecificPortMappingEntry", "601", false},
 		{"GetSpecificPortMappingEntry", "727", false},
 		{"GetSpecificPortMappingEntry", "729", false},
 		{"DeletePortMapping", "729", false},
@@ -219,7 +225,7 @@ func TestAutoUPnPContinuesOnlyAfterKnownServiceRejection(t *testing.T) {
 }
 
 func TestUPnPRenewalRejectionNeverMovesPort(t *testing.T) {
-	for _, code := range []string{"718", "727", "729"} {
+	for _, code := range []string{"601", "718", "727", "729"} {
 		t.Run(code, func(t *testing.T) {
 			client := UPnP{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, _ := readSOAPRequest(t, req)
@@ -291,6 +297,8 @@ func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
 		name, serviceType string
 		rejections        []rejection
 	}{
+		{"fixed port argument out of range", WANIPv1, []rejection{{"AddPortMapping", "601"}}},
+		{"automatic port argument out of range", WANIPv2, []rejection{{"AddAnyPortMapping", "601"}}},
 		{"same port required after conflict", WANIPv1, []rejection{{"AddPortMapping", "718"}, {"GetSpecificPortMappingEntry", "714"}, {"AddPortMapping", "724"}}},
 		{"external wildcard required", WANIPv1, []rejection{{"AddPortMapping", "727"}}},
 		{"no ports available", WANIPv2, []rejection{{"AddAnyPortMapping", "728"}}},

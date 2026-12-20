@@ -41,20 +41,15 @@ func fallbackForCreation(err error) installFallback {
 		switch f.Code {
 		case soapConflict:
 			return retryPortConflict
-		case soapOtherMechanismConflict:
-			return skipConflictingService
-		case soapInvalidAction, soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly, soapNoPorts:
+		case soapInvalidAction, soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly:
 			return discardService
 		}
+		return fallbackForPortRejection(f.Code)
 	case "AddAnyPortMapping":
-		switch f.Code {
-		case soapInvalidAction:
+		if f.Code == soapInvalidAction {
 			return tryFixedPort
-		case soapOtherMechanismConflict:
-			return skipConflictingService
-		case soapNoPorts:
-			return discardService
 		}
+		return fallbackForPortRejection(f.Code)
 	case "AddPinhole":
 		switch f.Code {
 		case soapInvalidAction:
@@ -65,6 +60,20 @@ func fallbackForCreation(err error) installFallback {
 		}
 	}
 	return noInstallFallback
+}
+
+func fallbackForPortRejection(code uint16) installFallback {
+	switch code {
+	case soapArgumentValueOutOfRange:
+		// A rejected argument says nothing about other mappings using this WAN.
+		return tryNextService
+	case soapOtherMechanismConflict:
+		return skipConflictingService
+	case soapNoPorts:
+		return discardService
+	default:
+		return noInstallFallback
+	}
 }
 
 type mappingWrite struct {

@@ -22,6 +22,7 @@ func TestAutoUPnPPinholeFallbackPreservesCachedService(t *testing.T) {
 		status     int
 		fallback   bool
 	}{
+		{"argument out of range", "601", http.StatusInternalServerError, false},
 		{"capacity exhausted", "701", http.StatusInternalServerError, true},
 		{"protocol unsupported", "705", http.StatusInternalServerError, true},
 		{"authorization denied", "606", http.StatusInternalServerError, false},

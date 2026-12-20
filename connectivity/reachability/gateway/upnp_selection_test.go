@@ -185,12 +185,14 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 	}
 }
 
-func TestAutoUPnPExhaustedCachedConflictIsNotReplayed(t *testing.T) {
+func TestAutoUPnPRejectedCachedMappingIsNotReplayed(t *testing.T) {
 	for _, tc := range []struct {
 		serviceType string
 		code        uint16
 		wantWrites  int
 	}{
+		{WANIPv1, 601, 1},
+		{WANIPv2, 601, 1},
 		{WANIPv1, 718, 2},
 		{WANIPv1, 729, 1},
 		{WANIPv2, 729, 1},
@@ -234,7 +236,7 @@ func TestAutoUPnPExhaustedCachedConflictIsNotReplayed(t *testing.T) {
 				t.Fatal(err, scans.Load(), ports)
 			}
 			if _, err := auto.Create(t.Context(), request()); err != nil || scans.Load() != 2 {
-				t.Fatal("TCP conflict discarded a usable UDP service", err, scans.Load())
+				t.Fatal("TCP rejection discarded a usable UDP service", err, scans.Load())
 			}
 		})
 	}
