@@ -111,12 +111,16 @@ impl Bandwidth {
 }
 
 impl Credit {
+    pub(super) fn public_bytes(&self) -> u64 {
+        self.node.min(self.public)
+    }
+
     pub(super) const fn paced(&self, class: Class) -> bool {
         is_paced(self.paced_public, class)
     }
 
-    pub(super) const fn fits(&self, class: Class, bytes: u64) -> bool {
-        matches!(class, Class::Owner) || (bytes <= self.node && bytes <= self.public)
+    pub(super) fn fits(&self, class: Class, bytes: u64) -> bool {
+        matches!(class, Class::Owner) || bytes <= self.public_bytes()
     }
 
     pub(super) fn reserve(&mut self, class: Class, bytes: u64) -> bool {

@@ -253,12 +253,13 @@ impl State {
                 }
                 // Full write windows can temporarily withdraw every head. They
                 // may bridge a contest but cannot establish new saturation.
-                Ok(None) if self.active_lanes.len() > 1 => break self.grants.handoff(),
-                Ok(None) => break Pressure::Idle,
+                Ok(None) if self.active_lanes.len() <= 1 => break Pressure::Idle,
                 Err(Unavailable::Bandwidth | Unavailable::Handoff { saturated: true }) => {
                     break Pressure::Saturated;
                 }
-                Err(Unavailable::Handoff { saturated: false }) => break self.grants.handoff(),
+                Ok(None) | Err(Unavailable::Handoff { saturated: false }) => {
+                    break self.grants.handoff(remaining.public_bytes());
+                }
             };
             let id = self
                 .sessions

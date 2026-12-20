@@ -3,6 +3,8 @@ use futures_util::FutureExt;
 use std::collections::VecDeque;
 
 const WRITE_US: u64 = 100;
+const FORWARD: [usize; 4] = [0, 1, 2, 3];
+const REVERSE: [usize; 4] = [3, 2, 1, 0];
 const RATE: u64 = 125_000_000;
 const FRAME: u64 = 15_625;
 
@@ -47,7 +49,7 @@ impl Writer {
         WriterId::from(self.window.as_ref())
     }
 
-    fn poll(&mut self, state: &mut State, at: Sample, us: u64, frame: u64) {
+    fn poll(&mut self, state: &mut State, at: Sample, us: u64, frame: u64, write_us: u64) {
         // The socket retains the permit through send(). Both slots may be
         // occupied before the actor sees the first completion.
         let writable = self.in_flight.front().is_some_and(|(due, _)| *due <= us);
@@ -64,7 +66,7 @@ impl Writer {
             let Some((_, permit)) = state.take(self.id()) else {
                 break;
             };
-            let due = self.in_flight.back().map_or(us, |entry| entry.0) + WRITE_US;
+            let due = self.in_flight.back().map_or(us, |entry| entry.0) + write_us;
             self.in_flight.push_back((due, permit));
         }
     }
@@ -72,32 +74,58 @@ impl Writer {
 
 #[test]
 fn simultaneous_writers_keep_their_service_across_socket_completions() {
-    const FORWARD: [usize; 4] = [0, 1, 2, 3];
-    const REVERSE: [usize; 4] = [3, 2, 1, 0];
-    check_writes(FRAME, FORWARD, 2_000);
-    check_writes(FRAME, REVERSE, 500);
-    check_writes(16 * 1024, REVERSE, 500);
-    check_writes(4 * FRAME, FORWARD, 500);
+    check_writes(FRAME, FORWARD, 2_000, WRITE_US, TICK);
+    check_writes(FRAME, REVERSE, 500, WRITE_US, TICK);
+    check_writes(16 * 1024, REVERSE, 500, WRITE_US, TICK);
+    check_writes(4 * FRAME, FORWARD, 500, WRITE_US, TICK);
 }
 
-fn check_writes(frame: u64, order: [usize; 4], duration_ms: u64) {
+#[test]
+fn delayed_refills_keep_metering_while_writers_drain_the_credit() {
+    // Both workloads sustain the cap, but the accumulated credit cannot fit
+    // in the socket windows and takes many completions to spend.
+    check_writes(FRAME, FORWARD, 600, 400, TICK * 4);
+    check_writes(64 * 1024, REVERSE, 600, 2_000, TICK * 2);
+}
+
+#[test]
+fn socket_completions_with_spare_bandwidth_cannot_extend_contention() {
+    // At one frame per millisecond each, four writers can use only half the link.
+    const DURATION_MS: u64 = 600;
+    let (bytes, charged) = run_writes(FRAME, FORWARD, DURATION_MS, 1_000, TICK * 2);
+    assert!(
+        bytes
+            .iter()
+            .all(|&count| count >= FRAME * DURATION_MS * 9 / 10)
+    );
+    assert_eq!(charged, [0; 4]);
+}
+
+fn run_writes(
+    frame: u64,
+    order: [usize; 4],
+    duration_ms: u64,
+    write_us: u64,
+    refill: Duration,
+) -> ([u64; 4], [u64; 4]) {
+    assert!(refill.as_micros().is_multiple_of(u128::from(write_us)));
     let start = Instant::now();
     let mut state = paced(start, RATE);
     let mut writers = [1, 2, 3, 4].map(|id| writer(&mut state, id));
     for writer in &writers {
         state.offer(writer.lane, std::iter::repeat(frame), start);
     }
-    for us in (0..=duration_ms * 1_000).step_by(usize::try_from(WRITE_US).unwrap()) {
+    for us in (0..=duration_ms * 1_000).step_by(usize::try_from(write_us).unwrap()) {
         let elapsed = Duration::from_micros(us);
         let at = Sample {
             monotonic: start + elapsed,
             utc: Duration::from_millis(START_MS) + elapsed,
         };
-        if elapsed.as_micros().is_multiple_of(TICK.as_micros()) {
+        if elapsed.as_micros().is_multiple_of(refill.as_micros()) {
             state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
         }
         for i in order {
-            writers[i].poll(&mut state, at, us, frame);
+            writers[i].poll(&mut state, at, us, frame, write_us);
         }
     }
     state.close_contention(sample(start, duration_ms));
@@ -105,18 +133,24 @@ fn check_writes(frame: u64, order: [usize; 4], duration_ms: u64) {
     for span in state.pending_priority {
         charged[usize::from(span.account[0] - 1)] += span.end_ms - span.start_ms;
     }
-    let bytes = writers.map(|w| w.completed);
+    (writers.map(|w| w.completed), charged)
+}
+
+fn check_writes(frame: u64, order: [usize; 4], duration_ms: u64, write_us: u64, refill: Duration) {
+    let (bytes, charged) = run_writes(frame, order, duration_ms, write_us, refill);
     // Never accept equal charges for writers that failed to saturate the link.
     assert!(
         bytes.iter().sum::<u64>() >= RATE * duration_ms / 1_000 * 99 / 100,
         "{bytes:?}"
     );
-    let edge_ms = u64::try_from((TICK * 2).as_millis()).unwrap();
+    let tick_ms = u64::try_from(TICK.as_millis()).unwrap();
+    let edge_ms = tick_ms * 2;
     assert!(
         charged
             .iter()
-            .all(|&ms| (duration_ms - edge_ms..=duration_ms).contains(&ms)),
-        "frame={frame} order={order:?} bytes={bytes:?} charged_ms={charged:?}"
+            .all(|&ms| (duration_ms - edge_ms..=duration_ms).contains(&ms))
+            && charged.iter().max().unwrap() - charged.iter().min().unwrap() <= tick_ms,
+        "frame={frame} order={order:?} write_us={write_us} refill={refill:?} bytes={bytes:?} charged_ms={charged:?}"
     );
 }
 

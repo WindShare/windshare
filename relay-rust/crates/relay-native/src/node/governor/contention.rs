@@ -32,7 +32,7 @@ impl Sample {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pressure {
     Saturated,
-    Refill,
+    Refill { remaining_bytes: u64 },
     Handoff,
     Idle,
 }
@@ -105,9 +105,9 @@ impl Grants {
         }
     }
 
-    pub(super) const fn handoff(&self) -> Pressure {
+    pub(super) const fn handoff(&self, remaining_bytes: u64) -> Pressure {
         if self.public {
-            Pressure::Refill
+            Pressure::Refill { remaining_bytes }
         } else {
             Pressure::Handoff
         }
@@ -131,12 +131,28 @@ pub(super) enum PublicTurn<'a> {
     Granted(&'a [AccountId]),
 }
 
+// Candidates, grants and active episodes all use ascending account order.
+// Consume each ID once, even when a refill serves many accounts at once.
+fn take_account(remaining: &mut &[AccountId], id: &AccountId) -> bool {
+    while remaining.first().is_some_and(|next| next < id) {
+        *remaining = &remaining[1..];
+    }
+    if remaining.first() != Some(id) {
+        return false;
+    }
+    *remaining = &remaining[1..];
+    true
+}
+
 impl PublicTurn<'_> {
-    fn for_account(self, account: AccountId) -> Turn {
-        match self {
-            Self::Waiting => Turn::Waiting,
-            Self::Granted(accounts) if accounts.binary_search(&account).is_ok() => Turn::Granted,
-            Self::Granted(_) => Turn::Peer,
+    fn take(&mut self, id: &AccountId) -> Turn {
+        let Self::Granted(grants) = self else {
+            return Turn::Waiting;
+        };
+        if take_account(grants, id) {
+            Turn::Granted
+        } else {
+            Turn::Peer
         }
     }
 }
@@ -150,29 +166,40 @@ enum ContentionWindow {
     },
     Handoff {
         until: Instant,
+        credit_floor: Option<u64>,
     },
 }
 
 impl ContentionWindow {
     fn next(self, pressure: Pressure, now: Instant) -> Self {
-        let until = match (self, pressure) {
-            (_, Pressure::Saturated) => return Self::Saturated { observed: now },
-            (Self::Idle, _) | (_, Pressure::Idle) => return Self::Idle,
-            // A refill can consume the entire tick before any socket can write.
-            // Start the handoff at dispatch, once. Subsequent writes cannot
-            // renew it without fresh evidence of bandwidth pressure.
-            (Self::Saturated { observed }, Pressure::Refill)
-                if now.duration_since(observed) < OBSERVATION_TIMEOUT =>
-            {
-                now + TICK
+        if let Pressure::Refill { remaining_bytes } = pressure {
+            // Draining a late refill can take several socket handoffs. A new
+            // low means grants are outpacing replenishment. Repeated wakes or
+            // writes at spare capacity cannot keep renewing the window.
+            let draining = match self {
+                Self::Idle => false,
+                Self::Saturated { observed } => now.duration_since(observed) < OBSERVATION_TIMEOUT,
+                Self::Handoff {
+                    until,
+                    credit_floor,
+                } => now <= until && credit_floor.is_none_or(|floor| remaining_bytes < floor),
+            };
+            if draining {
+                return Self::Handoff {
+                    until: now + TICK,
+                    credit_floor: Some(remaining_bytes),
+                };
             }
-            (Self::Saturated { observed }, _) => observed + TICK,
-            (Self::Handoff { until }, _) => until,
-        };
-        if now < until {
-            Self::Handoff { until }
-        } else {
-            Self::Idle
+        }
+        match (self, pressure) {
+            (_, Pressure::Saturated) => Self::Saturated { observed: now },
+            (_, Pressure::Idle) => Self::Idle,
+            (Self::Saturated { observed }, _) if now < observed + TICK => Self::Handoff {
+                until: observed + TICK,
+                credit_floor: None,
+            },
+            (Self::Handoff { until, .. }, _) if now < until => self,
+            _ => Self::Idle,
         }
     }
 
@@ -181,7 +208,7 @@ impl ContentionWindow {
             Self::Saturated { observed } if now.duration_since(observed) >= OBSERVATION_TIMEOUT => {
                 observed + TICK
             }
-            Self::Handoff { until } => until.min(now),
+            Self::Handoff { until, .. } => until.min(now),
             Self::Idle | Self::Saturated { .. } => now,
         }
     }
@@ -229,39 +256,31 @@ impl Episodes {
             self.window.next(pressure, at.monotonic)
         };
         let mut output = Output { emitted, debit };
-        // Both slices are in account order. Most frames preserve membership,
-        // so a linear walk avoids a tree lookup for every account on every poll.
         let mut matched = 0;
         let mut remaining = accounts;
+        let mut grants = turn;
         self.accounts.retain_mut(|(id, episode)| {
-            while remaining.first().is_some_and(|next| next < id) {
-                remaining = &remaining[1..];
-            }
-            let participating = remaining.first() == Some(id);
-            if participating {
-                remaining = &remaining[1..];
-                matched += 1;
-            }
+            let participating = take_account(&mut remaining, id);
+            matched += usize::from(participating);
             let competing = participating
                 && match self.window {
                     ContentionWindow::Saturated { .. } => true,
                     ContentionWindow::Handoff { .. } => episode.active(),
                     ContentionWindow::Idle => false,
                 };
-            episode.observe(*id, at, end, turn.for_account(*id), competing, &mut output)
+            episode.observe(*id, at, end, grants.take(id), competing, &mut output)
         });
         if matched < accounts.len() && matches!(self.window, ContentionWindow::Saturated { .. }) {
             // Search the sorted prefix only. The candidates are already unique.
             let known = self.accounts.len();
+            let mut grants = turn;
             for &account in accounts {
                 if self.accounts[..known]
                     .binary_search_by_key(&account, |entry| entry.0)
                     .is_err()
                 {
-                    self.accounts.push((
-                        account,
-                        Episode::start(at.monotonic, turn.for_account(account)),
-                    ));
+                    self.accounts
+                        .push((account, Episode::start(at.monotonic, grants.take(&account))));
                 }
             }
             self.accounts.sort_unstable_by_key(|entry| entry.0);
