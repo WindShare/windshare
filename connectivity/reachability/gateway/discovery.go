@@ -80,29 +80,30 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 		return r.Lease{}, err
 	}
 	defer candidates.close()
+	operation, cancel := context.WithTimeout(ctx, r.DefaultOperationTimeout)
+	defer cancel()
+	selection := a.selection(operation, candidates, request)
 	var last error
 	for {
-		service, err := candidates.next(ctx, a.discover)
+		result, err := selection.next(operation)
 		if err != nil {
-			return r.Lease{}, cmp.Or(ctx.Err(), last, err)
+			return r.Lease{}, cmp.Or(operation.Err(), last, err)
 		}
-		client := &UPnP{Service: service, HTTP: a.HTTP, Observe: a.Observe}
-		client.Service.ControlLocal = control
-		external, err := candidates.probe(ctx, client, request)
-		if err != nil {
-			if errors.Is(err, errUnauthorized) || ctx.Err() != nil {
+		client := result.client
+		if err := result.err; err != nil {
+			if errors.Is(err, errUnauthorized) || operation.Err() != nil {
 				return r.Lease{}, err
 			}
-			candidates.invalidateCached()
+			candidates.invalidateCached(client.Service)
 			client.trace(request, "upnp-probe-rejected", err)
 			last = err
 			continue
 		}
-		lease, fallback, err := client.install(ctx, request, external)
+		lease, fallback, err := client.install(operation, request, result.external)
 		if err != nil {
 			switch fallback {
 			case discardService:
-				candidates.invalidateCached()
+				candidates.invalidateCached(client.Service)
 				client.trace(request, "upnp-service-rejected", err)
 			case retryPortConflict, skipServiceForMapping:
 				// The reservation step has exhausted any safe port retry.
@@ -114,7 +115,7 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 			last = err
 			continue
 		}
-		candidates.confirm(service)
+		candidates.confirm(client.Service)
 		lease.Token = autoToken{service: client.Service, token: lease.Token}
 		return lease, nil
 	}

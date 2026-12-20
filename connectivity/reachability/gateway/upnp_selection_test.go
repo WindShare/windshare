@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -112,7 +113,7 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 		{name: "missed discovery", missed: true, wantScans: 2, wantProbes: []string{"/restarted"}},
 		{name: "changed control URL", changed: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/restarted"}},
 		{name: "unresponsive control URL", timeout: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/restarted"}},
-		{name: "slow unchanged URL", slow: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/control"}},
+		{name: "stalled read on unchanged URL", slow: true, wantScans: 2, wantProbes: []string{"/control", "/control", "/control"}},
 		{name: "same control URL", wantScans: 1, wantProbes: []string{"/control", "/control"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,6 +121,7 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 				route := testUPnPRoute()
 				var scans atomic.Int32
 				var probes []string
+				var probeMu sync.Mutex
 				auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						if scans.Add(1) == 1 && tc.missed {
@@ -134,12 +136,15 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 					},
 					HTTP: func(req *http.Request) (*http.Response, error) {
 						if strings.Contains(req.Header.Get("SOAPAction"), "GetExternalIPAddress") {
+							probeMu.Lock()
 							probes = append(probes, req.URL.Path)
-							if (tc.timeout || tc.slow) && len(probes) == 2 {
+							number := len(probes)
+							probeMu.Unlock()
+							if (tc.timeout || tc.slow) && number == 2 {
 								<-req.Context().Done()
 								return nil, req.Context().Err()
 							}
-							if tc.changed && len(probes) > 1 && req.URL.Path == "/control" {
+							if tc.changed && number > 1 && req.URL.Path == "/control" {
 								return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
 							}
 						}
@@ -162,6 +167,7 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 					time.Sleep(r.DefaultHeadStart)
 					authority.Reconcile(t.Context(), nil)
 				}
+				synctest.Wait()
 				if !slices.ContainsFunc(authority.Facts(), func(f r.Fact) bool { return f.Endpoint.Protocol == r.TCP }) {
 					t.Fatal(authority.Facts(), probes)
 				}

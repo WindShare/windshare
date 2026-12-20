@@ -86,11 +86,24 @@ func confirmFirstService(ctx context.Context, cache *upnpCache, route upnpRoute,
 		return Service{}, err
 	}
 	defer candidates.close()
-	first, err := candidates.next(ctx, discover)
-	if err == nil {
-		candidates.confirm(first)
+	if candidates.cached.valid(time.Now()) {
+		return candidates.cached.service, nil
 	}
-	return first, err
+	for {
+		first, changed, err := candidates.poll(ctx, discover)
+		if err != nil {
+			return Service{}, err
+		}
+		if changed == nil {
+			candidates.confirm(first)
+			return first, nil
+		}
+		select {
+		case <-ctx.Done():
+			return Service{}, ctx.Err()
+		case <-changed:
+		}
+	}
 }
 
 func TestUPnPCachePartialDescriptions(t *testing.T) {

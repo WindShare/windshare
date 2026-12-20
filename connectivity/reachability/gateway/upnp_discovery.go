@@ -60,7 +60,6 @@ type upnpCandidates struct {
 	local     netip.Addr
 	preferred *confirmedService
 	cached    confirmedService
-	exclude   Service
 	search    *upnpSearch
 	index     int
 }
@@ -90,44 +89,44 @@ func (c *upnpCache) open(route upnpRoute, local netip.Addr) (*upnpCandidates, er
 	if local.Is6() {
 		preferred = &entry.firewall
 	}
-	return &upnpCandidates{cache: c, route: route, entry: entry, local: local, preferred: preferred}, nil
+	it := &upnpCandidates{cache: c, route: route, entry: entry, local: local, preferred: preferred}
+	if preferred.valid(time.Now()) {
+		it.cached = *preferred
+	}
+	return it, nil
 }
 
-func (it *upnpCandidates) next(ctx context.Context, discover upnpDiscover) (Service, error) {
-	c := it.cache
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// A reader waiting for SSDP must also be able to accept a cached SOAP reply.
+// Snapshot the next candidate and wakeup under the same lock as publication.
+func (it *upnpCandidates) poll(ctx context.Context, discover upnpDiscover) (Service, <-chan struct{}, error) {
+	it.cache.mu.Lock()
+	defer it.cache.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return Service{}, err
+		return Service{}, nil, err
 	}
 	if it.search == nil {
-		if it.cached.until.IsZero() && it.preferred.valid(time.Now()) {
-			it.cached = *it.preferred
-			return it.cached.service, nil
-		}
 		it.search = it.join(ctx, discover)
 	}
 	search := it.search
-	for ctx.Err() == nil {
-		for it.index < len(search.services) {
-			svc := search.services[it.index]
-			it.index++
-			if svc.supports(it.local) && svc != it.exclude {
-				return svc, nil
-			}
+	for it.index < len(search.services) {
+		svc := search.services[it.index]
+		it.index++
+		if svc.supports(it.local) && svc != it.cached.service {
+			return svc, nil, nil
 		}
-		if search.err != nil {
-			return Service{}, search.err
-		}
-		changed := search.changed
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-		case <-changed:
-		}
-		c.mu.Lock()
 	}
-	return Service{}, ctx.Err()
+	if search.err != nil {
+		return Service{}, nil, search.err
+	}
+	return Service{}, search.changed, nil
+}
+
+// Whether the cache was reconfirmed cannot depend on which WAN read is
+// currently in progress or where the service appeared in a description.
+func (it *upnpCandidates) rediscoveredCached() bool {
+	it.cache.mu.Lock()
+	defer it.cache.mu.Unlock()
+	return it.search != nil && slices.Contains(it.search.services, it.cached.service)
 }
 
 // Caller holds the cache lock. A short-lived first caller must not constrain
@@ -146,31 +145,10 @@ func (it *upnpCandidates) join(ctx context.Context, discover upnpDiscover) *upnp
 	return entry.active
 }
 
-// A stale control URL can silently drop requests. Reserve most of the
-// endpoint's budget for rediscovery and installation on a fresh service.
-func (it *upnpCandidates) probe(ctx context.Context, client *UPnP, request r.Request) (netip.Addr, error) {
-	if it.search != nil {
-		return client.probe(ctx, request)
-	}
-	const probeShare = 4
-	budget := r.DefaultOperationTimeout
-	if deadline, ok := ctx.Deadline(); ok {
-		budget = min(budget, time.Until(deadline))
-	}
-	probe, cancel := context.WithTimeout(ctx, budget/probeShare)
-	defer cancel()
-	address, err := client.probe(probe, request)
-	// If SSDP confirms the same slow URL, a shortened read-only probe
-	// may be retried with the remaining budget. Never replay a write.
-	if probe.Err() == nil || err == nil {
-		it.exclude = it.cached.service
-	}
-	return address, err
-}
-
-// Do not invalidate a newer service selected by a concurrent endpoint.
-func (it *upnpCandidates) invalidateCached() {
-	if it.search != nil {
+// A scan may start before the cache hit completes. Only the exact service
+// snapshot rejected by this endpoint can be evicted.
+func (it *upnpCandidates) invalidateCached(service Service) {
+	if service != it.cached.service {
 		return
 	}
 	it.cache.mu.Lock()
@@ -181,7 +159,7 @@ func (it *upnpCandidates) invalidateCached() {
 }
 
 func (it *upnpCandidates) confirm(service Service) {
-	if it.search == nil {
+	if service == it.cached.service {
 		return
 	}
 	it.cache.mu.Lock()
@@ -212,6 +190,7 @@ func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, 
 		}
 		before := len(search.services)
 		for _, svc := range services {
+			svc.ControlLocal = route.local
 			if !slices.Contains(search.services, svc) {
 				search.services = append(search.services, svc)
 			}

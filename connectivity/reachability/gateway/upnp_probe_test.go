@@ -1,0 +1,319 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	r "github.com/windshare/windshare/connectivity/reachability"
+)
+
+func waitForGateway(ctx context.Context, delay time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+		return nil
+	}
+}
+
+func TestAutoUPnPCachedProbeBudget(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name               string
+		probe, rediscovery time.Duration
+		missed             bool
+		wantScans          int32
+	}{
+		{"fast hit", 50 * ms, 950 * ms, false, 1},
+		{"slow discovery and slow probe", 600 * ms, 950 * ms, false, 2},
+		{"same service already being probed", 600 * ms, 10 * ms, false, 2},
+		{"discovery failed before reply", 600 * ms, 10 * ms, true, 2},
+		{"no retry without rediscovery", 1700 * ms, 10 * ms, true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				route := testUPnPRoute()
+				var scans, probes, writes atomic.Int32
+				auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+					discover: func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+						delay := tc.rediscovery
+						if scans.Add(1) == 1 {
+							delay = 950 * ms
+						}
+						if err := waitForGateway(ctx, delay); err != nil {
+							return err
+						}
+						if tc.missed && scans.Load() > 1 {
+							return r.ErrUnavailable
+						}
+						publish([]Service{service(WANIPv1)})
+						return nil
+					},
+					HTTP: func(req *http.Request) (*http.Response, error) {
+						delay := 25 * ms
+						switch action := req.Header.Get("SOAPAction"); {
+						case strings.Contains(action, "GetExternalIPAddress"):
+							delay = tc.probe
+							if probes.Add(1) == 1 {
+								delay = 600 * ms
+							}
+						case strings.Contains(action, "AddPortMapping"):
+							writes.Add(1)
+						}
+						if err := waitForGateway(req.Context(), delay); err != nil {
+							return nil, err
+						}
+						return successfulMapping(req), nil
+					},
+				}
+				for _, protocol := range []r.Protocol{r.UDP, r.TCP} {
+					req := request()
+					req.Endpoint.Protocol = protocol
+					start := time.Now()
+					ctx, cancel := context.WithTimeout(t.Context(), r.DefaultOperationTimeout)
+					_, err := auto.Create(ctx, req)
+					cancel()
+					want := tc.probe + 50*ms
+					if protocol == r.UDP {
+						want = 1600 * ms
+					}
+					if elapsed := time.Since(start); err != nil || elapsed != want {
+						t.Fatalf("protocol=%v after %v (want %v): %v", protocol, elapsed, want, err)
+					}
+				}
+				if scans.Load() != tc.wantScans || probes.Load() != 2 || writes.Load() != 2 {
+					t.Fatalf("scans=%d probes=%d writes=%d", scans.Load(), probes.Load(), writes.Load())
+				}
+			})
+		})
+	}
+}
+
+// Prime the confirmed service through a normal installation. Each test can
+// then control the warm request without timing the cache setup.
+func primedUPnP(t *testing.T) *AutoUPnP {
+	t.Helper()
+	route := testUPnPRoute()
+	auto := &AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+		discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+			publish([]Service{service(WANIPv1)})
+			return nil
+		},
+		HTTP: func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil },
+	}
+	if _, err := auto.Create(t.Context(), request()); err != nil {
+		t.Fatal(err)
+	}
+	return auto
+}
+
+func TestAutoUPnPStalledCachedRead(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		budget        time.Duration
+		retrySucceeds bool
+	}{
+		{"replacement succeeds", r.DefaultOperationTimeout, true},
+		{"shorter caller deadline", 400 * time.Millisecond, true},
+		{"both reads stuck", r.DefaultOperationTimeout, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				auto := primedUPnP(t)
+				var active, reads, writes atomic.Int32
+				auto.HTTP = func(req *http.Request) (*http.Response, error) {
+					switch action := req.Header.Get("SOAPAction"); {
+					case strings.Contains(action, "GetExternalIPAddress"):
+						if active.Add(1) != 1 {
+							t.Error("concurrent probes of one service")
+						}
+						defer active.Add(-1)
+						if reads.Add(1) == 1 || !tc.retrySucceeds {
+							<-req.Context().Done()
+							return nil, req.Context().Err()
+						}
+					case strings.Contains(action, "AddPortMapping"):
+						writes.Add(1)
+					}
+					return successfulMapping(req), nil
+				}
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
+				defer cancel()
+				_, err := auto.Create(ctx, request())
+				synctest.Wait()
+				if active.Load() != 0 || reads.Load() != 2 {
+					t.Fatal(active.Load(), reads.Load())
+				}
+				elapsed := time.Since(start)
+				if tc.retrySucceeds {
+					if err != nil || writes.Load() != 1 || elapsed >= tc.budget {
+						t.Fatal(elapsed, writes.Load(), err)
+					}
+				} else if !errors.Is(err, context.DeadlineExceeded) || elapsed != tc.budget || writes.Load() != 0 {
+					t.Fatal(elapsed, writes.Load(), err)
+				}
+			})
+		})
+	}
+}
+
+func TestAutoUPnPOverlappingProbesSerializeInstall(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		freshDelay time.Duration
+		firstFault string
+		want       []string
+	}{
+		{"cached wins", 120 * time.Millisecond, "", []string{"/control"}},
+		{"fresh wins", 20 * time.Millisecond, "", []string{"/fresh"}},
+		{"cached rejected", 120 * time.Millisecond, "401", []string{"/control", "/fresh"}},
+		{"fresh rejected", 20 * time.Millisecond, "401", []string{"/fresh", "/control"}},
+		{"authorization denied", 20 * time.Millisecond, "606", []string{"/fresh"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				auto := primedUPnP(t)
+				fresh := service(WANPPP)
+				fresh.URL = "http://192.168.1.1/fresh"
+				auto.discover = func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					publish([]Service{service(WANIPv1), fresh})
+					return nil
+				}
+				var reads, active atomic.Int32
+				var writes []string
+				auto.HTTP = func(req *http.Request) (*http.Response, error) {
+					switch action := req.Header.Get("SOAPAction"); {
+					case strings.Contains(action, "GetExternalIPAddress"):
+						reads.Add(1)
+						delay := 600 * time.Millisecond
+						if req.URL.String() == fresh.URL {
+							delay = tc.freshDelay
+						}
+						if err := waitForGateway(req.Context(), delay); err != nil {
+							return nil, err
+						}
+					case strings.Contains(action, "AddPortMapping"):
+						if active.Add(1) != 1 {
+							t.Error("parallel installation")
+						}
+						defer active.Add(-1)
+						writes = append(writes, req.URL.Path)
+						// The other service becomes ready during the first write.
+						if len(writes) == 1 {
+							time.Sleep(150 * time.Millisecond)
+							if tc.firstFault != "" {
+								return soapFailure(tc.firstFault), nil
+							}
+						}
+					}
+					return successfulMapping(req), nil
+				}
+				_, err := auto.Create(t.Context(), request())
+				if tc.firstFault == "606" {
+					if !errors.Is(err, errUnauthorized) {
+						t.Fatal(err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if reads.Load() != 2 || !slices.Equal(writes, tc.want) {
+					t.Fatal(reads.Load(), writes)
+				}
+			})
+		})
+	}
+}
+
+func TestAutoUPnPSharedRediscoverySurvivesCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		auto := primedUPnP(t)
+		var scans, stopped, writes atomic.Int32
+		release := make(chan struct{})
+		auto.discover = func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+			scans.Add(1)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-release:
+				fresh := service(WANIPv1)
+				fresh.URL = "http://192.168.1.1/fresh"
+				publish([]Service{fresh})
+				return nil
+			}
+		}
+		auto.HTTP = func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/control" {
+				<-req.Context().Done()
+				stopped.Add(1)
+				return nil, req.Context().Err()
+			}
+			if strings.Contains(req.Header.Get("SOAPAction"), "AddPortMapping") {
+				writes.Add(1)
+			}
+			return successfulMapping(req), nil
+		}
+		run := func(ctx context.Context, protocol r.Protocol) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				req := request()
+				req.Endpoint.Protocol = protocol
+				_, err := auto.Create(ctx, req)
+				done <- err
+			}()
+			return done
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := run(ctx, r.UDP)
+		second := run(t.Context(), r.TCP)
+		time.Sleep(600 * time.Millisecond)
+		synctest.Wait()
+		if scans.Load() != 1 {
+			t.Fatalf("shared scans=%d", scans.Load())
+		}
+		cancel()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-second; err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if scans.Load() != 1 || stopped.Load() != 2 || writes.Load() != 1 {
+			t.Fatal(scans.Load(), stopped.Load(), writes.Load())
+		}
+	})
+}
+
+func TestAutoUPnPRediscoveredServiceBehindStalledAlternative(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		auto := primedUPnP(t)
+		auto.discover = func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+			other := service(WANPPP)
+			other.URL = "http://192.168.1.1/other"
+			publish([]Service{other, service(WANIPv1)})
+			return nil
+		}
+		var cachedReads atomic.Int32
+		auto.HTTP = func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.Header.Get("SOAPAction"), "GetExternalIPAddress") &&
+				(req.URL.Path == "/other" || cachedReads.Add(1) == 1) {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return successfulMapping(req), nil
+		}
+		if _, err := auto.Create(t.Context(), request()); err != nil || cachedReads.Load() != 2 {
+			t.Fatal(cachedReads.Load(), err)
+		}
+	})
+}
