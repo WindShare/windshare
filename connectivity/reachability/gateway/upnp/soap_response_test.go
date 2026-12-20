@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -227,6 +228,168 @@ func TestSOAPResponseAcceptsHarmlessGatewayQuirks(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("unknown vendor extensions ignored while known fields stay strict", func(t *testing.T) {
+		envelope := func(service, action, inner string) string {
+			return "<s:Envelope xmlns:s=\"" + soapNamespace + "\"><s:Body><u:" + action + "Response xmlns:u=\"" + service + "\">" + inner + "</u:" + action + "Response></s:Body></s:Envelope>"
+		}
+		for _, tc := range []struct {
+			name    string
+			action  string
+			service string
+			inner   string
+			want    map[string]string
+		}{
+			{
+				name:    "nested vendor subtree in GetExternalIPAddress",
+				action:  "GetExternalIPAddress",
+				service: WANIPv1,
+				inner:   "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress><X_VendorMeta><Build>42</Build><Flag><Enabled>1</Enabled></Flag></X_VendorMeta>",
+				want:    map[string]string{"NewExternalIPAddress": "8.8.8.8"},
+			},
+			{
+				name:    "repeated unknown and nested extensions in AddAnyPortMapping",
+				action:  "AddAnyPortMapping",
+				service: WANIPv2,
+				inner:   "<X_Note>a</X_Note><NewReservedPort>54321</NewReservedPort><X_Note>b</X_Note><X_Meta><K>1</K></X_Meta><X_Meta><K>2</K></X_Meta>",
+				want:    map[string]string{"NewReservedPort": "54321"},
+			},
+			{
+				name:    "void action ignores nested and repeated vendor extensions",
+				action:  "AddPortMapping",
+				service: WANIPv1,
+				inner:   "<X_Status><Code>0</Code><Detail>ok</Detail></X_Status><X_Tag>1</X_Tag><X_Tag>2</X_Tag>",
+				want:    map[string]string{},
+			},
+			{
+				name:    "delete action ignores nested vendor extensions",
+				action:  "DeletePortMapping",
+				service: WANIPv1,
+				inner:   "<X_Deleted><Confirmed>1</Confirmed></X_Deleted><X_Deleted/>",
+				want:    map[string]string{},
+			},
+			{
+				name:    "nested vendor child colliding with known field name does not pollute GetSpecificPortMappingEntry",
+				action:  "GetSpecificPortMappingEntry",
+				service: WANIPv1,
+				inner: "<NewInternalClient>192.168.1.2</NewInternalClient>" +
+					"<X_Vendor><NewInternalClient>10.0.0.9</NewInternalClient><NewLeaseDuration>999</NewLeaseDuration></X_Vendor>" +
+					"<NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled>" +
+					"<NewPortMappingDescription>WindShare-ABCDE</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>" +
+					"<NewRemoteHost/><NewRemoteHost/>",
+				want: map[string]string{
+					"NewInternalClient":         "192.168.1.2",
+					"NewInternalPort":           "4000",
+					"NewEnabled":                "1",
+					"NewPortMappingDescription": "WindShare-ABCDE",
+					"NewLeaseDuration":          "120",
+				},
+			},
+			{
+				name:    "IPv6 firewall status ignores colliding nested child",
+				action:  "GetFirewallStatus",
+				service: WANIPv6Firewall,
+				inner:   "<FirewallEnabled>1</FirewallEnabled><X_Info><FirewallEnabled>0</FirewallEnabled></X_Info><InboundPinholeAllowed>1</InboundPinholeAllowed>",
+				want:    map[string]string{"FirewallEnabled": "1", "InboundPinholeAllowed": "1"},
+			},
+			{
+				name:    "AddPinhole ignores colliding nested child and repeated extensions",
+				action:  "AddPinhole",
+				service: WANIPv6Firewall,
+				inner:   "<UniqueID>42</UniqueID><X_Extra><UniqueID>99</UniqueID></X_Extra><X_Extra/>",
+				want:    map[string]string{"UniqueID": "42"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fields, err := decodeSOAPResponse(&http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(envelope(tc.service, tc.action, tc.inner))),
+				}, tc.action, tc.service)
+				if err != nil {
+					t.Fatalf("unexpected err=%v", err)
+				}
+				if !maps.Equal(fields, tc.want) {
+					t.Fatalf("fields=%v, want %v", fields, tc.want)
+				}
+			})
+		}
+
+		deepVendor := strings.Repeat("<X>", maxXMLDepth-2) + strings.Repeat("</X>", maxXMLDepth-2)
+		for _, tc := range []struct {
+			name    string
+			action  string
+			service string
+			inner   string
+		}{
+			{
+				name:    "duplicate known field NewExternalIPAddress",
+				action:  "GetExternalIPAddress",
+				service: WANIPv1,
+				inner:   "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress><NewExternalIPAddress>1.1.1.1</NewExternalIPAddress>",
+			},
+			{
+				name:    "duplicate empty known field NewPortMappingDescription",
+				action:  "GetSpecificPortMappingEntry",
+				service: WANIPv1,
+				inner:   "<NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled><NewPortMappingDescription/><NewPortMappingDescription>x</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>",
+			},
+			{
+				name:    "duplicate known field NewReservedPort",
+				action:  "AddAnyPortMapping",
+				service: WANIPv2,
+				inner:   "<NewReservedPort>54321</NewReservedPort><NewReservedPort>54322</NewReservedPort>",
+			},
+			{
+				name:    "nested child inside known field NewExternalIPAddress",
+				action:  "GetExternalIPAddress",
+				service: WANIPv1,
+				inner:   "<NewExternalIPAddress><inner>8.8.8.8</inner></NewExternalIPAddress>",
+			},
+			{
+				name:    "nested child inside known field NewPortMappingDescription",
+				action:  "GetSpecificPortMappingEntry",
+				service: WANIPv1,
+				inner:   "<NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled><NewPortMappingDescription><x>foo</x></NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration>",
+			},
+			{
+				name:    "mixed nested child inside known field NewReservedPort",
+				action:  "AddAnyPortMapping",
+				service: WANIPv2,
+				inner:   "<NewReservedPort>54321<extra/></NewReservedPort>",
+			},
+			{
+				name:    "stray errorCode at depth 4 inside void action response",
+				action:  "AddPortMapping",
+				service: WANIPv1,
+				inner:   "<errorCode>401</errorCode>",
+			},
+			{
+				name:    "stray errorCode nested inside vendor subtree",
+				action:  "GetExternalIPAddress",
+				service: WANIPv1,
+				inner:   "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress><X_Vendor><Meta><errorCode>401</errorCode></Meta></X_Vendor>",
+			},
+			{
+				name:    "vendor subtree exceeding maxXMLDepth",
+				action:  "AddPortMapping",
+				service: WANIPv1,
+				inner:   deepVendor,
+			},
+		} {
+			t.Run("rejects "+tc.name, func(t *testing.T) {
+				_, err := decodeSOAPResponse(&http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(envelope(tc.service, tc.action, tc.inner))),
+				}, tc.action, tc.service)
+				if !errors.Is(err, r.ErrInvalidResponse) {
+					t.Fatalf("expected ErrInvalidResponse, got %v", err)
+				}
+				if _, ok := errors.AsType[*SOAPFault](err); ok {
+					t.Fatalf("unexpected SOAPFault: %v", err)
+				}
+			})
+		}
+	})
 }
 
 func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
@@ -333,6 +496,42 @@ func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
 		lease, err := auto.Create(t.Context(), request())
 		if err != nil || !deletedPrimary || lease.Token.(autoToken).service.URL != backup.URL {
 			t.Fatalf("lease=%v deletedPrimary=%v err=%v", lease, deletedPrimary, err)
+		}
+	})
+
+	t.Run("create renew delete with nested and repeated vendor extensions", func(t *testing.T) {
+		var deletes int
+		var lastDescription string
+		client := &Client{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
+			action, args := readSOAPRequest(t, req)
+			switch action {
+			case "GetExternalIPAddress":
+				return soapReply(req, "<NewExternalIPAddress>8.8.8.8</NewExternalIPAddress><X_Meta><Router>Vendor</Router></X_Meta>"), nil
+			case "AddAnyPortMapping":
+				lastDescription = args["NewPortMappingDescription"]
+				return soapReply(req, "<NewReservedPort>54321</NewReservedPort><X_Ext>1</X_Ext><X_Ext>2</X_Ext>"), nil
+			case "AddPortMapping":
+				lastDescription = args["NewPortMappingDescription"]
+				return soapReply(req, "<X_Result><Code>0</Code></X_Result><X_Flag/><X_Flag/>"), nil
+			case "GetSpecificPortMappingEntry":
+				return soapReply(req, "<NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled><NewPortMappingDescription>"+lastDescription+"</NewPortMappingDescription><NewLeaseDuration>120</NewLeaseDuration><X_Meta><NewLeaseDuration>0</NewLeaseDuration></X_Meta>"), nil
+			case "DeletePortMapping":
+				deletes++
+				return soapReply(req, "<X_Deleted><Ok>true</Ok></X_Deleted><X_Deleted/>"), nil
+			default:
+				t.Fatalf("unexpected action %s", action)
+				return nil, nil
+			}
+		}}
+		lease, err := client.Create(t.Context(), request())
+		if err != nil || lease.External.String() != "8.8.8.8:54321" {
+			t.Fatalf("lease=%v err=%v", lease, err)
+		}
+		if _, err := client.Renew(t.Context(), request(), lease); err != nil {
+			t.Fatalf("renew err=%v", err)
+		}
+		if err := client.Delete(t.Context(), request(), lease); err != nil || deletes != 1 {
+			t.Fatalf("delete err=%v deletes=%d", err, deletes)
 		}
 	})
 }

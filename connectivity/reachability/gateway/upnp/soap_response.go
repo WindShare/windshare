@@ -41,7 +41,7 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	if status == http.StatusOK && len(bytes.TrimSpace(data)) == 0 && allowsEmptySOAPSuccess(action) {
 		return map[string]string{}, nil
 	}
-	message, err := parseSOAP(data)
+	message, err := parseSOAPResponse(data, action)
 	if err != nil {
 		return nil, err
 	}
@@ -91,10 +91,35 @@ func matchesServiceNamespace(name xml.Name, want string) bool {
 	return isIPv4MappingService(want) && isIPv4MappingService(name.Space)
 }
 
+// Known output arguments consumed by WindShare for each UPnP action. Unknown
+// vendor elements and their nested subtrees inside <action>Response are ignored
+// for forward compatibility, while known fields remain strictly unique flat
+// leaves so ambiguous gateway responses are still rejected.
+func isKnownResponseField(action, key string) bool {
+	switch action {
+	case "GetExternalIPAddress":
+		return key == "NewExternalIPAddress"
+	case "GetFirewallStatus":
+		return key == "FirewallEnabled" || key == "InboundPinholeAllowed"
+	case "AddAnyPortMapping":
+		return key == "NewReservedPort"
+	case "GetSpecificPortMappingEntry":
+		switch key {
+		case "NewInternalClient", "NewInternalPort", "NewEnabled", "NewPortMappingDescription", "NewLeaseDuration":
+			return true
+		}
+	case "AddPinhole":
+		return key == "UniqueID"
+	}
+	return false
+}
+
 type soapMessage struct {
 	envelope, body bool
 	payload        xml.Name
 	fields         map[string]string
+	action         string
+	filterFields   bool
 }
 
 func readSOAPBody(reader io.Reader) ([]byte, error) {
@@ -117,8 +142,19 @@ func readSOAP(reader io.Reader) (soapMessage, error) {
 }
 
 func parseSOAP(data []byte) (soapMessage, error) {
+	return parseSOAPMessage(data, soapMessage{fields: make(map[string]string)})
+}
+
+func parseSOAPResponse(data []byte, action string) (soapMessage, error) {
+	return parseSOAPMessage(data, soapMessage{
+		fields:       make(map[string]string),
+		action:       action,
+		filterFields: true,
+	})
+}
+
+func parseSOAPMessage(data []byte, m soapMessage) (soapMessage, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(data))
-	m := soapMessage{fields: make(map[string]string)}
 	var path []xml.Name
 	for {
 		token, err := decoder.Token()
@@ -180,7 +216,20 @@ func (m *soapMessage) accept(path []xml.Name) bool {
 	if m.payload.Local == "Fault" {
 		return path[len(path)-2].Local != "errorCode"
 	}
-	return len(path) == 4 && m.addField(name.Local)
+	if !m.filterFields {
+		return len(path) == 4 && m.addField(name.Local)
+	}
+	if len(path) == 4 {
+		if !isKnownResponseField(m.action, name.Local) {
+			return true
+		}
+		return m.addField(name.Local)
+	}
+	// Reject nested child elements inside a known output field so malformed
+	// structured values cannot silently degrade to empty or partial text.
+	// Unknown depth-4 elements and their subtrees are ignored (still bounded
+	// by maxXMLDepth and the errorCode check above).
+	return !isKnownResponseField(m.action, path[3].Local)
 }
 
 func (m *soapMessage) addField(key string) bool {
@@ -196,7 +245,13 @@ func (m *soapMessage) text(path []xml.Name, value string) {
 		return
 	}
 	name := path[len(path)-1].Local
-	if m.payload.Local == "Fault" && name != "errorCode" {
+	if m.payload.Local == "Fault" {
+		if name == "errorCode" {
+			m.fields[name] += strings.TrimSpace(value)
+		}
+		return
+	}
+	if len(path) != 4 || (m.filterFields && !isKnownResponseField(m.action, name)) {
 		return
 	}
 	m.fields[name] += strings.TrimSpace(value)
