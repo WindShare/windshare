@@ -144,7 +144,7 @@ fn only_distinct_writable_principals_on_saturated_nodes_spend_time() {
 #[test]
 fn episodes_publish_qualified_time_and_tail_before_sleep_without_counting_pauses() {
     let start = Instant::now();
-    let mut tracker = Episodes::new(TICK);
+    let mut tracker = Episodes::default();
     let mut peers = Candidates::default();
     peers.add(account(1).principal([0; 12]), Class::Priority, ISSUER);
     peers.add(Principal::Local([3; 16]), Class::Standard, ISSUER);
@@ -185,7 +185,7 @@ fn episodes_publish_qualified_time_and_tail_before_sleep_without_counting_pauses
 #[test]
 fn a_new_account_cannot_start_an_episode_during_another_accounts_handoff() {
     let start = Instant::now();
-    let mut tracker = Episodes::new(TICK);
+    let mut tracker = Episodes::default();
     let mut emitted = Vec::new();
     for ms in 0..=250 {
         let at = Sample {
@@ -204,7 +204,7 @@ fn a_new_account_cannot_start_an_episode_during_another_accounts_handoff() {
 #[test]
 fn pauses_preserve_pending_spans_but_cannot_restart_from_handoff() {
     let start = Instant::now();
-    let mut tracker = Episodes::new(TICK);
+    let mut tracker = Episodes::default();
     let sample = |ms| Sample {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(100_000 + ms),
@@ -237,7 +237,7 @@ fn pauses_preserve_pending_spans_but_cannot_restart_from_handoff() {
     assert_eq!(
         emitted,
         [
-            span(2, 100_260, 100_265),
+            span(2, 100_260, 100_267),
             span(1, 100_000, 100_105),
             span(1, 100_270, 100_315)
         ]
@@ -305,9 +305,10 @@ fn one_grant_per_refill(
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    // Exactly one frame fits at each refill. Both actors republish before the next pass.
+    // Exactly one frame fits at each refill. Metering starts on the first claim at `step_ms`.
+    let step = u64::try_from(step_ms).unwrap();
     state.pacing.node.charge(MAX_FRAME);
-    for ms in (0..=duration_ms).step_by(step_ms) {
+    for ms in (0..=duration_ms + step).step_by(step_ms) {
         let now = start + Duration::from_millis(ms);
         for lane in &lanes {
             state.offer(*lane, std::iter::repeat_n(frame, lookahead), now);
@@ -329,7 +330,7 @@ fn one_grant_per_refill(
     }
     assert_eq!(
         state.pending_priority,
-        [span(1, 100_000, 100_000 + duration_ms)],
+        [span(1, 100_000 + step, 100_000 + step + duration_ms)],
         "rate {rate}, step {step_ms}, lookahead {lookahead}, competitor {competitor:?}"
     );
 }
@@ -439,7 +440,7 @@ fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
         .collect::<Vec<_>>();
     let mut both_full_handoffs = 0usize;
     state.pacing.node.charge(MAX_FRAME);
-    for ms in (0..=150).step_by(2) {
+    for ms in (0..=152).step_by(2) {
         let now = start + Duration::from_millis(ms);
         let at = Sample {
             monotonic: now,
@@ -469,7 +470,7 @@ fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
         }
     }
     assert_eq!(both_full_handoffs, 1);
-    assert_eq!(state.pending_priority, [span(1, 100_000, 100_150)]);
+    assert_eq!(state.pending_priority, [span(1, 100_002, 100_152)]);
 }
 
 #[test]
@@ -537,7 +538,7 @@ fn active_lanes_tracks_offer_grant_take_remove_and_reset() {
 #[test]
 fn episodes_need_candidates_only_during_saturation_or_handoff_bridge() {
     let start = Instant::now();
-    let mut tracker = Episodes::new(TICK);
+    let mut tracker = Episodes::default();
     let sample = |ms| Sample {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(100_000 + ms),
@@ -552,16 +553,20 @@ fn episodes_need_candidates_only_during_saturation_or_handoff_bridge() {
         emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[[1; 16]]));
     }
     assert!(tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(149)));
-    assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(150)));
+    assert!(tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(175)));
+    assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(176)));
     assert!(!tracker.needs_candidates(Pressure::Idle, start + Duration::from_millis(146)));
 
-    // Bridge within TICK, then let the handoff window expire with an empty candidate slice:
-    // the pending episode still accrues up to its handoff deadline and publishes the qualified interval.
+    // Bridge for one non-renewable TICK from handoff entry, then let it expire
+    // with an empty candidate slice: the pending episode accrues up to its
+    // handoff deadline and publishes the qualified interval.
     emitted.extend(tracker.observe(sample(148), Pressure::Handoff, &[[1; 16]]));
     assert_eq!(emitted, []);
-    emitted.extend(tracker.observe(sample(152), Pressure::Handoff, &[]));
-    assert_eq!(emitted, [span(1, 100_000, 100_150)]);
+    assert!(tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(152)));
     assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(153)));
+    emitted.extend(tracker.observe(sample(154), Pressure::Handoff, &[]));
+    assert_eq!(emitted, [span(1, 100_000, 100_153)]);
+    assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(155)));
 }
 
 #[test]

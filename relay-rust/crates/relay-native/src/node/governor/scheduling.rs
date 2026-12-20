@@ -1,5 +1,5 @@
 use super::contention::{Candidates, Episodes, Pressure, Sample};
-use super::handoff::{Allocation, Destination, Turn, WriterId};
+use super::handoff::{Destination, WriterId};
 use super::pacing::CATCH_UP_WINDOW;
 use super::priority_ledger::{AuthorityBaseline, PriorityLedger};
 use super::{
@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
@@ -19,9 +20,14 @@ use windshare_relay_access::{
     governor::{Demand, Scheduler},
 };
 
+// Bridge a brief socket handoff after a single-frame writer empties its queue,
+// without keeping a paused lane in contention across slow-frame waits.
+const DRAINED_HANDOFF_WINDOW: Duration = Duration::from_millis(10);
+const _: () = assert!(DRAINED_HANDOFF_WINDOW.as_millis() == 2 * TICK.as_millis());
+
 enum Unavailable {
     Writer(Key),
-    Bandwidth(u64),
+    Bandwidth,
     Handoff { saturated: bool },
 }
 
@@ -32,25 +38,10 @@ struct Lane {
     writer: WriterId,
     heads: VecDeque<u64>,
     unclaimed: usize,
-    participation: Option<Participation>,
+    // Keep a recently claimed backlogged lane visible for one tick while its
+    // write window is full with in-flight socket writes.
+    claimed_until: Option<Instant>,
     queued: bool,
-}
-
-/// A reserved slot can span several refills before its actor gets CPU time.
-/// Cap that evidence at the same backlog the pacer can catch up. Once the
-/// actor takes the last grant only its short socket handoff remains.
-struct Participation {
-    issued: Instant,
-    until: Instant,
-}
-
-impl Participation {
-    fn reserved(issued: Instant) -> Self {
-        Self {
-            issued,
-            until: issued + CATCH_UP_WINDOW,
-        }
-    }
 }
 
 impl Lane {
@@ -72,6 +63,9 @@ pub(super) struct State {
     // Lanes holding pending heads or unclaimed grants; keeps contention sampling
     // proportional to active traffic rather than all resident idle flows.
     active_lanes: BTreeSet<u64>,
+    // Just-drained public lanes retained only for DRAINED_HANDOFF_WINDOW so an
+    // unrelated poll during a brief socket handoff does not split continuous flow.
+    recent_handoffs: BTreeMap<u64, Instant>,
     next_lane: u64,
     writers: BTreeMap<WriterId, Destination>,
     pub(super) pacing: Bandwidth,
@@ -80,62 +74,10 @@ pub(super) struct State {
     class_revision: u64,
     settled_epoch: u64,
     candidates: Candidates,
-    turns: PublicTurns,
     episodes: Episodes,
     pub(super) ledger: PriorityLedger,
     // Grants and closing tails share one buffer until the reporter takes ownership.
     pub(super) pending_priority: Vec<PrioritySpan>,
-}
-
-/// A poll with insufficient credit cannot tell whether a just-drained writer
-/// has missed a turn. The next allocation can. Keep those writers out of the
-/// scheduler's demand queue and retire their votes together on that boundary.
-#[derive(Default)]
-struct PublicTurns {
-    current: Option<Turn>,
-    drained: BTreeSet<u64>,
-}
-
-impl PublicTurns {
-    fn allocate(&mut self, lane: &mut Lane, reporting: Option<Issuer>, now: Instant) -> Allocation {
-        let Some(issuer) = reporting else {
-            return Allocation::Unmetered(now);
-        };
-        let priority_account = match (lane.class, lane.attribution) {
-            (Class::Owner, _) => return Allocation::Unmetered(now),
-            (
-                Class::Priority,
-                Attribution::Account {
-                    issuer: actual,
-                    account,
-                    ..
-                },
-            ) if issuer == actual => Some(account),
-            _ => None,
-        };
-        let turn = self
-            .current
-            .map_or_else(|| Turn::first(now), |last| last.following(now));
-        if !self.is_current(now) {
-            self.drained.clear();
-            self.current = Some(turn);
-        }
-        lane.participation = Some(Participation::reserved(now));
-        Allocation::Public {
-            turn,
-            priority_account,
-        }
-    }
-
-    fn is_current(&self, issued: Instant) -> bool {
-        self.current.is_some_and(|turn| turn.issued == issued)
-    }
-
-    fn includes(&self, lane: &Lane, now: Instant) -> bool {
-        lane.participation
-            .as_ref()
-            .is_some_and(|vote| self.is_current(vote.issued) || now < vote.until)
-    }
 }
 
 impl State {
@@ -154,6 +96,7 @@ impl State {
             sessions: BTreeMap::new(),
             lanes: BTreeMap::new(),
             active_lanes: BTreeSet::new(),
+            recent_handoffs: BTreeMap::new(),
             next_lane: 0,
             writers: BTreeMap::new(),
             pacing: Bandwidth::default(),
@@ -162,8 +105,7 @@ impl State {
             class_revision: 0,
             settled_epoch: 0,
             candidates: Candidates::default(),
-            turns: PublicTurns::default(),
-            episodes: Episodes::new(TICK),
+            episodes: Episodes::default(),
             ledger: PriorityLedger::default(),
             pending_priority: Vec::new(),
         }
@@ -199,7 +141,7 @@ impl State {
                 writer,
                 heads: VecDeque::new(),
                 unclaimed: 0,
-                participation: None,
+                claimed_until: None,
                 queued: false,
             },
         );
@@ -265,7 +207,7 @@ impl State {
             return;
         }
         if !was_active {
-            self.turns.drained.remove(&id);
+            self.recent_handoffs.remove(&id);
             self.active_lanes.insert(id);
         }
         self.writers[&lane.writer]
@@ -318,11 +260,12 @@ impl State {
         now: Instant,
         meter: Option<(Issuer, Sample)>,
     ) {
+        if !self.recent_handoffs.is_empty() {
+            self.recent_handoffs.retain(|_, deadline| now < *deadline);
+        }
         let reporting = meter.map(|(issuer, _)| issuer);
-        let mut public_reserved = false;
         let available = self.pacing.replenish(now);
         let mut remaining = available;
-        let mut blocked_head = None;
         let pressure = loop {
             let result = self.scheduler.try_next(|session, class, bytes| {
                 let id = self.sessions[&session].directions[0];
@@ -343,7 +286,7 @@ impl State {
                 remaining
                     .reserve(class, bytes)
                     .then_some(())
-                    .ok_or(Unavailable::Bandwidth(bytes))
+                    .ok_or(Unavailable::Bandwidth)
             });
             let (session, granted_bytes) = match result {
                 Ok(Some((session, bytes, ()))) => (session, Some(bytes)),
@@ -352,23 +295,15 @@ impl State {
                     (session, None)
                 }
                 // Full write windows can temporarily withdraw every head. They
-                // may bridge a contest but cannot establish new saturation.
-                Ok(None) if self.active_lanes.len() + self.turns.drained.len() <= 1 => {
+                // may bridge a contest briefly, but cannot establish new saturation.
+                Ok(None) if self.active_lanes.len() + self.recent_handoffs.len() <= 1 => {
                     break Pressure::Idle;
                 }
-                Err(Unavailable::Bandwidth(bytes)) => {
-                    blocked_head = Some(bytes);
+                Err(Unavailable::Bandwidth | Unavailable::Handoff { saturated: true }) => {
                     break Pressure::Saturated;
                 }
-                Err(Unavailable::Handoff { saturated: true }) => break Pressure::Saturated,
                 Ok(None) | Err(Unavailable::Handoff { saturated: false }) => {
-                    break if public_reserved {
-                        Pressure::Refill {
-                            remaining_bytes: remaining.public_bytes(),
-                        }
-                    } else {
-                        Pressure::Handoff
-                    };
+                    break Pressure::Handoff;
                 }
             };
             let id = self
@@ -384,13 +319,23 @@ impl State {
                 lane.heads.pop_front();
                 lane.unclaimed += 1;
                 debug_assert!(self.active_lanes.contains(&id));
+                let priority_account = match (reporting, lane.class, lane.attribution) {
+                    (
+                        Some(issuer),
+                        Class::Priority,
+                        Attribution::Account {
+                            issuer: actual,
+                            account,
+                            ..
+                        },
+                    ) if issuer == actual => Some(account),
+                    _ => None,
+                };
                 let writer = self
                     .writers
                     .get_mut(&lane.writer)
                     .expect("live destination");
-                let allocation = self.turns.allocate(lane, reporting, now);
-                public_reserved |= matches!(allocation, Allocation::Public { .. });
-                writer.grant(id, bytes, allocation);
+                writer.grant(id, bytes, now, priority_account);
                 if caller != Some(lane.writer) {
                     writer.wake.notify_one();
                 }
@@ -405,7 +350,7 @@ impl State {
         };
         // A single live lane cannot start a contest. A previous rotation or
         // an outstanding handoff still needs its closing observation.
-        if self.active_lanes.len() + self.turns.drained.len() <= 1 && self.episodes.is_empty() {
+        if self.active_lanes.len() + self.recent_handoffs.len() <= 1 && self.episodes.is_empty() {
             return;
         }
         let accounts = if self.episodes.needs_candidates(pressure, at.monotonic) {
@@ -413,12 +358,6 @@ impl State {
             self.candidates.accounts()
         } else {
             &[]
-        };
-        let pressure = match blocked_head {
-            Some(bytes) if !accounts.is_empty() => {
-                Pressure::Waiting(self.pacing.credit_wait(bytes))
-            }
-            _ => pressure,
         };
         self.episodes.schedule(
             at,
@@ -431,14 +370,18 @@ impl State {
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
         self.candidates.clear();
-        let mut consider = |lane: &Lane| {
-            if self.turns.includes(lane, now)
-                || lane
-                    .heads
-                    .front()
-                    .is_some_and(|&bytes| self.writers[&lane.writer].fits(bytes))
+        let consider = |candidates: &mut Candidates, id: u64, lane: &Lane| {
+            let writer = &self.writers[&lane.writer];
+            let writable = lane.heads.front().is_some_and(|&bytes| writer.fits(bytes));
+            // An unclaimed grant proves admissibility within the pacer's catch-up
+            // window even while the write window is full; drained handoffs are
+            // already bounded to DRAINED_HANDOFF_WINDOW.
+            if writable
+                || (lane.unclaimed != 0 && writer.recent_grant(id, now, CATCH_UP_WINDOW))
+                || lane.claimed_until.is_some_and(|until| now < until)
+                || self.recent_handoffs.contains_key(&id)
             {
-                self.candidates.add(
+                candidates.add(
                     lane.attribution.principal(lane.session.0),
                     lane.class,
                     issuer,
@@ -448,14 +391,16 @@ impl State {
         // A fully busy node can scan the lanes directly, while even a large
         // idle population costs only the lookups for active flows.
         if self.active_lanes.len() == self.lanes.len() {
-            self.lanes.values().for_each(consider);
+            for (&id, lane) in &self.lanes {
+                consider(&mut self.candidates, id, lane);
+            }
         } else {
-            for id in &self.active_lanes {
-                consider(&self.lanes[id]);
+            for &id in &self.active_lanes {
+                consider(&mut self.candidates, id, &self.lanes[&id]);
             }
             if self.episodes.competing() {
-                for id in &self.turns.drained {
-                    consider(&self.lanes[id]);
+                for &id in self.recent_handoffs.keys() {
+                    consider(&mut self.candidates, id, &self.lanes[&id]);
                 }
             }
         }
@@ -497,41 +442,27 @@ impl State {
         debug_assert!(self.active_lanes.contains(&id));
         lane.unclaimed -= 1;
         let backlogged = lane.is_active();
-        let handoff = match grant.allocation {
-            Allocation::Unmetered(_) => None,
-            Allocation::Public {
-                turn,
-                priority_account,
-            } => self
-                .episodes
-                .claim(
-                    turn,
-                    priority_account,
-                    backlogged,
-                    &mut self.pending_priority,
-                    |span, output| {
-                        debit_with_access(&mut self.ledger, self.access.as_ref(), span, output);
-                    },
-                )
-                .map(|until| Participation {
-                    issued: turn.issued,
-                    until,
-                }),
-        };
-        // A FIFO claim cannot retire a later reservation still with the actor.
-        if lane.unclaimed == 0 {
-            lane.participation = handoff;
+        if lane.class != Class::Owner {
+            let claimed_at = self.episodes.claim(
+                grant.issued,
+                grant.priority_account,
+                backlogged,
+                &mut self.pending_priority,
+                |span, output| {
+                    debit_with_access(&mut self.ledger, self.access.as_ref(), span, output);
+                },
+            );
+            if backlogged {
+                lane.claimed_until = Some(claimed_at.unwrap_or(grant.issued) + TICK);
+            } else {
+                lane.claimed_until = None;
+                if let Some(claimed_at) = claimed_at {
+                    self.recent_handoffs
+                        .insert(id, claimed_at + DRAINED_HANDOFF_WINDOW);
+                }
+            }
         }
         if !backlogged {
-            if lane
-                .participation
-                .as_ref()
-                .is_some_and(|vote| self.turns.is_current(vote.issued))
-            {
-                self.turns.drained.insert(id);
-            } else {
-                lane.participation = None;
-            }
             self.active_lanes.remove(&id);
             if destination.residents == 1 {
                 destination.window.scheduled.store(false, Ordering::Relaxed);
@@ -547,14 +478,14 @@ impl State {
     pub(super) fn reset(&mut self) {
         self.scheduler = Scheduler::new(MAX_SESSIONS, MAX_FRAME);
         self.active_lanes.clear();
-        self.turns = PublicTurns::default();
+        self.recent_handoffs.clear();
         for session in self.sessions.values_mut() {
             session.directions.clear();
         }
         for lane in self.lanes.values_mut() {
             lane.heads.clear();
             lane.unclaimed = 0;
-            lane.participation = None;
+            lane.claimed_until = None;
             lane.queued = false;
         }
         for destination in self.writers.values_mut() {
@@ -566,7 +497,7 @@ impl State {
     pub(super) fn remove(&mut self, id: u64) -> bool {
         let lane = self.lanes.remove(&id).expect("live lane");
         let was_active = lane.is_active();
-        let bridging = !was_active && self.turns.drained.remove(&id);
+        let bridging = self.recent_handoffs.remove(&id).is_some();
         if was_active {
             debug_assert!(self.active_lanes.contains(&id));
             self.active_lanes.remove(&id);

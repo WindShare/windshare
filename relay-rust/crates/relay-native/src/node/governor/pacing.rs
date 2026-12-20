@@ -42,64 +42,7 @@ const fn is_paced(paced_public: bool, class: Class) -> bool {
     paced_public && !matches!(class, Class::Owner)
 }
 
-/// A writable head cannot lose a turn until both token buckets can pay for it.
-/// Keep the debt in byte-nanoseconds to avoid rounding a frame boundary or
-/// dividing on every pass through the scheduler.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct CreditWait {
-    missing: u128,
-    rate: u64,
-    frame_bytes: u64,
-}
-
-impl CreditWait {
-    pub(super) fn covers(self, elapsed: Duration) -> bool {
-        self.rate != 0 && elapsed.as_nanos().saturating_mul(u128::from(self.rate)) <= self.missing
-    }
-
-    pub(super) fn covers_pump(self, elapsed: Duration, pump: Duration) -> bool {
-        // Slow frames can take many pumps to earn. Allow the bucket's
-        // ordinary catch-up credit, but never an extra frame's worth of
-        // lateness on a fast link. Use the full frame cost so a poll just
-        // before it becomes affordable cannot shrink the allowance.
-        let frame = u128::from(self.frame_bytes) * CREDIT_PER_BYTE;
-        let slack = if frame > u128::from(self.rate) * CATCH_UP_WINDOW.as_nanos() {
-            CATCH_UP_WINDOW.max(pump)
-        } else {
-            pump
-        };
-        self.covers(elapsed.saturating_sub(slack))
-    }
-
-    fn for_bucket(pacing: &Pacing, bytes: u64) -> Option<Self> {
-        let cost = u128::from(bytes) * CREDIT_PER_BYTE;
-        let bucket = pacing.bucket.as_ref()?;
-        (bucket.credit < cost).then(|| Self {
-            missing: cost - bucket.credit,
-            frame_bytes: bytes,
-            rate: bucket.bytes_per_second,
-        })
-    }
-}
-
 impl Bandwidth {
-    pub(super) fn credit_wait(&self, bytes: u64) -> CreditWait {
-        let public = CreditWait::for_bucket(&self.public, bytes);
-        let node = CreditWait::for_bucket(&self.node, bytes);
-        match (node, public) {
-            // Both budgets must be ready. Frame-sized deficits fit in a
-            // u64 even in byte-nanoseconds, so the cross products fit u128.
-            (Some(a), Some(b))
-                if a.missing * u128::from(b.rate) > b.missing * u128::from(a.rate) =>
-            {
-                a
-            }
-            (_, Some(b)) => b,
-            (Some(a), None) => a,
-            (None, None) => unreachable!("writable head was denied bandwidth"),
-        }
-    }
-
     pub(super) fn configure(
         &mut self,
         bytes_per_second: Option<u64>,

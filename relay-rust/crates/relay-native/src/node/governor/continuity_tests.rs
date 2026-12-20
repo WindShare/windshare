@@ -95,14 +95,6 @@ fn simultaneous_writers_keep_their_service_across_socket_completions() {
 }
 
 #[test]
-fn delayed_refills_keep_metering_while_writers_drain_the_credit() {
-    // Both workloads sustain the cap, but the accumulated credit cannot fit
-    // in the socket windows and takes many completions to spend.
-    check_writes(FRAME, FORWARD, 600, 400, TICK * 4);
-    check_writes(64 * 1024, REVERSE, 600, 2_000, TICK * 2);
-}
-
-#[test]
 fn socket_completions_with_spare_bandwidth_cannot_extend_contention() {
     // At one frame per millisecond each, four writers can use only half the link.
     const DURATION_MS: u64 = 600;
@@ -235,18 +227,6 @@ fn resume_after_half_second_outage_does_not_qualify_a_short_transfer() {
     }
     state.close_contention(sample(start, 540));
     assert_eq!(state.pending_priority, []);
-}
-
-fn service_intervals(mut spans: Vec<PrioritySpan>) -> Vec<PrioritySpan> {
-    // Batch boundaries are incidental. Joining only adjacent spans keeps
-    // duplicate charges visible even when a gap offsets them in the total.
-    spans.sort_unstable();
-    let mut coverage = Vec::new();
-    for span in spans {
-        assert!(span.start_ms < span.end_ms, "{span:?}");
-        span.append(&mut coverage);
-    }
-    coverage
 }
 
 fn charge_ms(spans: &[PrioritySpan], account: u8) -> u64 {
@@ -391,8 +371,396 @@ fn an_outage_before_the_first_turn_cannot_qualify_the_opening_wait() {
     assert_eq!(state.pending_priority, []);
 }
 
-#[path = "equivalence_tests.rs"]
-mod equivalence_tests;
+fn claim_backlogged(writer: &mut Writer, state: &mut State, at: Sample, frame: u64) {
+    loop {
+        state.offer(writer.lane, std::iter::repeat(frame), at.monotonic);
+        state.grant_pending(Some(writer.id()), at.monotonic, Some((ISSUER, at)));
+        let Some((_, permit)) = state.take(writer.id()) else {
+            return;
+        };
+        drop(permit);
+        writer.completed += frame;
+    }
+}
 
-#[path = "handoff_regression_tests.rs"]
-mod handoff_regression_tests;
+#[test]
+fn actual_claims_still_count_after_one_pump_tick() {
+    const FRAME_BYTES: u64 = 20_000;
+    const RATE: u64 = 1_000_000;
+    const DURATION_MS: u64 = 2_000;
+    const WAKE_MS: [u64; 2] = [4, 6];
+    let start = Instant::now();
+    let mut state = paced(start, RATE);
+    let mut writers = [1, 2].map(|id| writer(&mut state, id));
+    for w in &writers {
+        state.offer(w.lane, std::iter::repeat(FRAME_BYTES), start);
+    }
+    let mut wake_at = [None; 2];
+    let tick_ms = u64::try_from(TICK.as_millis()).unwrap();
+    let end = DURATION_MS + 2 * tick_ms;
+    // Both actors wake before the next frame earns enough pacing credit.
+    for ms in 0..=end {
+        let at = sample(start, ms);
+        if ms % tick_ms == 0 {
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+        }
+        for (i, w) in writers.iter_mut().enumerate() {
+            if w.wake.notified().now_or_never().is_some() {
+                wake_at[i].get_or_insert(ms + WAKE_MS[i]);
+            }
+            if wake_at[i] == Some(ms) {
+                wake_at[i] = None;
+                claim_backlogged(w, &mut state, at, FRAME_BYTES);
+            }
+        }
+    }
+    state.close_contention(sample(start, end));
+    let bytes = writers.map(|w| w.completed);
+    assert_eq!(bytes, [RATE * DURATION_MS / 1_000 / 2; 2]);
+    let charged = [1, 2].map(|id| charge_ms(&state.pending_priority, id));
+    let round_ms = 2 * FRAME_BYTES * 1_000 / RATE;
+    assert!(
+        charged.iter().all(|&ms| ms >= DURATION_MS - 2 * round_ms),
+        "bytes={bytes:?} charged_ms={charged:?}"
+    );
+}
+
+#[test]
+fn polling_before_a_refill_at_the_same_instant_preserves_identical_turns() {
+    const RATE: u64 = 1_000_000;
+    const FRAME_BYTES: u64 = 10_000;
+    const RUN_MS: u64 = 2_000;
+    let tick_ms = u64::try_from(TICK.as_millis()).unwrap();
+    let frame_ms = FRAME_BYTES * 1_000 / RATE;
+    let run = |poll_first: bool| {
+        let start = Instant::now();
+        let mut state = paced(start, RATE);
+        let writers = [1, 2].map(|id| writer(&mut state, id));
+        for w in &writers {
+            state.offer(w.lane, std::iter::once(FRAME_BYTES), start);
+        }
+        let mut granted = Vec::new();
+        for ms in (0..=RUN_MS).step_by(usize::try_from(frame_ms).unwrap()) {
+            let at = sample(start, ms);
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            let Some((w, (lane, permit))) = writers
+                .iter()
+                .find_map(|w| state.take(w.id()).map(|grant| (w, grant)))
+            else {
+                continue;
+            };
+            granted.push((ms, lane));
+            // The timer and the next head arrive together. Neither event can
+            // move the next grant forward because only half a frame fits.
+            let next = sample(start, ms + tick_ms);
+            if poll_first {
+                state.grant_pending(None, next.monotonic, Some((ISSUER, next)));
+            }
+            drop(permit);
+            state.offer(w.lane, std::iter::once(FRAME_BYTES), next.monotonic);
+            state.grant_pending(Some(w.id()), next.monotonic, Some((ISSUER, next)));
+            if !poll_first {
+                state.grant_pending(None, next.monotonic, Some((ISSUER, next)));
+            }
+        }
+        state.close_contention(sample(start, RUN_MS + tick_ms));
+        (
+            granted,
+            [1, 2].map(|id| charge_ms(&state.pending_priority, id)),
+        )
+    };
+    let (grants, actor_first) = run(false);
+    let (same, timer_first) = run(true);
+    assert_eq!(u64::try_from(grants.len()).unwrap() * frame_ms, RUN_MS);
+    assert_eq!(grants, same);
+    assert!(
+        actor_first
+            .iter()
+            .zip(timer_first)
+            .all(|(&a, b)| a.min(b) >= RUN_MS - 3 * frame_ms && a.abs_diff(b) <= tick_ms),
+        "actor_first_ms={actor_first:?} timer_first_ms={timer_first:?}"
+    );
+}
+
+#[test]
+fn one_scheduler_outage_cannot_make_the_next_one_billable() {
+    const ACTIVE_MS: u64 = 200;
+    const OUTAGES_MS: [u64; 2] = [950, 900];
+    const FRAME_BYTES: u64 = 20_000;
+    let start = Instant::now();
+    let mut state = paced(start, 1_000_000);
+    let mut writers = [1, 2].map(|id| writer(&mut state, id));
+    let first = ACTIVE_MS + OUTAGES_MS[0];
+    let last = first + OUTAGES_MS[1];
+    let step = usize::try_from(TICK.as_millis()).unwrap();
+    for ms in (0..=ACTIVE_MS).step_by(step).chain([first, last]) {
+        let at = sample(start, ms);
+        for w in &writers {
+            state.offer(w.lane, std::iter::repeat(FRAME_BYTES), at.monotonic);
+        }
+        state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+        for w in &mut writers {
+            while w.wake.notified().now_or_never().is_some() {
+                claim_backlogged(w, &mut state, at, FRAME_BYTES);
+            }
+        }
+    }
+    state.close_contention(sample(start, last));
+    let charged = [1, 2].map(|id| charge_ms(&state.pending_priority, id));
+    let grace = u64::try_from(pacing::CATCH_UP_WINDOW.as_millis()).unwrap();
+    assert!(
+        charged.iter().all(|&ms| ms <= ACTIVE_MS + 2 * grace),
+        "outages_ms={OUTAGES_MS:?} charged_ms={charged:?}"
+    );
+}
+
+#[test]
+fn repeated_overdue_refills_cannot_establish_a_slow_rotation() {
+    const FRAME: u64 = 20_000;
+    const ACTIVE_MS: u64 = 200;
+    let start = Instant::now();
+    for gap in [31, 40, 100, 950] {
+        let mut state = paced(start, 1_000_000);
+        let mut writers = [1, 2].map(|id| writer(&mut state, id));
+        let mut spans = Vec::new();
+        let resume = ACTIVE_MS + 5 * gap;
+        let end = resume + ACTIVE_MS;
+        for ms in (0..=ACTIVE_MS)
+            .step_by(5)
+            .chain((1..5).map(|i| ACTIVE_MS + i * gap))
+            .chain((resume..=end).step_by(5))
+        {
+            let at = sample(start, ms);
+            for w in &writers {
+                state.offer(w.lane, std::iter::repeat(FRAME), at.monotonic);
+            }
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            for w in &mut writers {
+                while w.wake.notified().now_or_never().is_some() {
+                    claim_backlogged(w, &mut state, at, FRAME);
+                }
+            }
+            spans.extend(state.checkpoint_priority(at));
+        }
+        state.close_contention(sample(start, end));
+        spans.extend(state.pending_priority);
+        let grace = u64::try_from(TICK.as_millis()).unwrap();
+        for id in [1, 2] {
+            let overlap = |from: u64, to: u64| {
+                spans
+                    .iter()
+                    .filter(|s| s.account == [id; 16])
+                    .map(|s| {
+                        s.end_ms
+                            .min(START_MS + to)
+                            .saturating_sub(s.start_ms.max(START_MS + from))
+                    })
+                    .sum::<u64>()
+            };
+            assert!(overlap(0, ACTIVE_MS) >= 150);
+            assert!(overlap(resume, end) >= 150);
+            for i in 0..5 {
+                let from = ACTIVE_MS + i * gap;
+                assert!(
+                    overlap(from, from + gap) <= grace,
+                    "gap {gap} ms, index {i}, account {id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn delayed_claims_on_a_full_writer_preserve_both_accounts_service() {
+    const RATE: u64 = 1_000_000;
+    const FRAME_BYTES: u64 = 5_000;
+    const RUN_MS: u64 = 6_000;
+    let tick = u64::try_from(TICK.as_millis()).unwrap();
+    let run = |delay, socket| {
+        let start = Instant::now();
+        let mut state = paced(start, RATE);
+        let mut writers = [1, 2].map(|id| writer(&mut state, id));
+        for w in &writers {
+            state.offer(w.lane, std::iter::repeat(FRAME_BYTES), start);
+        }
+        let mut due = [None; 2];
+        for ms in 0..=RUN_MS {
+            let at = sample(start, ms);
+            if ms % tick == 0 {
+                state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            }
+            for (i, w) in writers.iter_mut().enumerate() {
+                if w.wake.notified().now_or_never().is_some() {
+                    due[i].get_or_insert(ms + [delay, 0][i]);
+                }
+                if due[i] == Some(ms) {
+                    due[i] = None;
+                    if socket {
+                        w.wake.notify_one();
+                    } else {
+                        claim_backlogged(w, &mut state, at, FRAME_BYTES);
+                    }
+                }
+                if socket {
+                    w.poll(&mut state, at, ms * 1_000, FRAME_BYTES, 1_000);
+                }
+            }
+        }
+        state.close_contention(sample(start, RUN_MS));
+        let submitted = writers.map(|w| w.completed + w.in_flight.len() as u64 * FRAME_BYTES);
+        assert_eq!(submitted, [RUN_MS * RATE / 2_000; 2]);
+        [1, 2].map(|id| charge_ms(&state.pending_priority, id))
+    };
+    for delay in [0, 3 * tick - 1, 3 * tick] {
+        for socket in [false, true] {
+            let billed = run(delay, socket);
+            assert!(
+                billed
+                    .iter()
+                    .all(|&ms| (RUN_MS - 6 * tick..=RUN_MS).contains(&ms)),
+                "delay={delay} socket={socket} billed={billed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn slow_link_pause_after_draining_never_bills_the_pause() {
+    // Regression for Defect #1: on a slow link (640 ms/frame), a Priority flow
+    // that drains its queue and pauses for 600 ms before resuming must never
+    // be billed for the pause window — from either cold start or mid-burst.
+    const RATE: u64 = 100_000;
+    const FRAME_BYTES: u64 = 64_000;
+    const FRAME_MS: u64 = FRAME_BYTES * 1_000 / RATE;
+    const PAUSE_MS: u64 = 600;
+    const END_MS: u64 = 2 * FRAME_MS + 100;
+    const SMALL: u64 = 20_000;
+    const BURST_STOP_OFFER_MS: u64 = 600;
+
+    let start = Instant::now();
+    let mut state = State::new();
+    // Leave one full frame of cold-start credit so Priority drains immediately at t=0.
+    state.pacing.node.configure(Some(RATE), start);
+    let priority = writer(&mut state, 1);
+    let std_window = Arc::<WriteWindow>::default();
+    let std_lane = state
+        .register(
+            Key([2; 12], [2; 16], 1),
+            account(2),
+            Class::Standard,
+            Arc::default(),
+            Arc::clone(&std_window),
+        )
+        .unwrap();
+
+    // Cold-start case: Priority offers a single frame at t=0, claims it, and pauses 600 ms.
+    state.offer(priority.lane, std::iter::once(FRAME_BYTES), start);
+    state.offer(std_lane, std::iter::repeat(FRAME_BYTES), start);
+    state.grant_pending(None, start, Some((ISSUER, sample(start, 0))));
+    assert!(state.take(priority.id()).is_some());
+    assert!(state.take(WriterId::from(std_window.as_ref())).is_none());
+
+    for ms in (5..=END_MS).step_by(5) {
+        let at = sample(start, ms);
+        state.offer(std_lane, std::iter::repeat(FRAME_BYTES), at.monotonic);
+        if ms >= PAUSE_MS {
+            state.offer(priority.lane, std::iter::repeat(FRAME_BYTES), at.monotonic);
+        }
+        state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+        while state.take(priority.id()).is_some() {}
+        while state.take(WriterId::from(std_window.as_ref())).is_some() {}
+    }
+    state.close_contention(sample(start, END_MS));
+
+    let pause_overlap: u64 = state
+        .pending_priority
+        .iter()
+        .filter(|span| span.account == [1; 16])
+        .map(|span| {
+            span.end_ms
+                .min(START_MS + PAUSE_MS)
+                .saturating_sub(span.start_ms.max(START_MS))
+        })
+        .sum();
+    assert_eq!(
+        pause_overlap, 0,
+        "charged pause time on slow link: {:?}",
+        state.pending_priority
+    );
+    assert!(
+        charge_ms(&state.pending_priority, 1) >= FRAME_MS,
+        "resumed service did not meter: {:?}",
+        state.pending_priority
+    );
+
+    // Mid-burst case: qualify Priority with fast frames, let its queue drain
+    // completely, pause for a full 600 ms while Standard waits on a slow frame,
+    // then resume and confirm both 0 ms billed during pause and continued billing after.
+    let mut state = paced(start, RATE);
+    let priority = writer(&mut state, 1);
+    let std_window = Arc::<WriteWindow>::default();
+    let std_lane = state
+        .register(
+            Key([2; 12], [2; 16], 1),
+            account(2),
+            Class::Standard,
+            Arc::default(),
+            Arc::clone(&std_window),
+        )
+        .unwrap();
+    let mut drained_at = None;
+    let mut final_end = BURST_STOP_OFFER_MS + 4_000;
+    for ms in (0..=final_end).step_by(5) {
+        let at = sample(start, ms);
+        if ms < BURST_STOP_OFFER_MS {
+            state.offer(priority.lane, std::iter::repeat(SMALL), at.monotonic);
+            state.offer(std_lane, std::iter::repeat(SMALL), at.monotonic);
+        } else if drained_at.is_none_or(|drained| ms < drained + PAUSE_MS) {
+            state.offer(std_lane, std::iter::repeat(FRAME_BYTES), at.monotonic);
+        } else {
+            state.offer(priority.lane, std::iter::repeat(FRAME_BYTES), at.monotonic);
+            state.offer(std_lane, std::iter::repeat(FRAME_BYTES), at.monotonic);
+        }
+        state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+        while state.take(priority.id()).is_some() {}
+        while state.take(WriterId::from(std_window.as_ref())).is_some() {}
+        if ms >= BURST_STOP_OFFER_MS
+            && drained_at.is_none()
+            && !state.active_lanes().contains(&priority.lane)
+        {
+            drained_at = Some(ms);
+            final_end = ms + PAUSE_MS + 3 * FRAME_MS;
+        }
+        if ms >= final_end {
+            break;
+        }
+    }
+    state.close_contention(sample(start, final_end));
+    let drained = drained_at.expect("priority queue drained");
+    let resume_at = drained + PAUSE_MS;
+    let overlap = |from: u64, to: u64| -> u64 {
+        state
+            .pending_priority
+            .iter()
+            .filter(|span| span.account == [1; 16])
+            .map(|span| {
+                span.end_ms
+                    .min(START_MS + to)
+                    .saturating_sub(span.start_ms.max(START_MS + from))
+            })
+            .sum()
+    };
+    let pre_pause = overlap(0, drained);
+    let mid_pause = overlap(drained + 5, resume_at);
+    let post_pause = overlap(resume_at, final_end);
+    assert!(
+        pre_pause >= 150 && post_pause >= FRAME_MS,
+        "pre_pause={pre_pause} post_pause={post_pause} drained={drained} spans={:?}",
+        state.pending_priority
+    );
+    assert_eq!(
+        mid_pause, 0,
+        "charged mid-burst pause [{drained}..{resume_at}): {:?}",
+        state.pending_priority
+    );
+}

@@ -1,5 +1,5 @@
 use super::{TICK, WritePermit, WriteWindow};
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::AccountId;
 
@@ -13,61 +13,13 @@ impl From<&WriteWindow> for WriterId {
     }
 }
 
-/// A quota refresh while a grant is queued must not change which turn
-/// it belongs to or promote a standard allocation to priority service.
-pub(super) enum Allocation {
-    Unmetered(Instant),
-    Public {
-        turn: Turn,
-        priority_account: Option<AccountId>,
-    },
-}
-
-impl Allocation {
-    const fn issued(&self) -> Instant {
-        match self {
-            Self::Unmetered(issued) => *issued,
-            Self::Public { turn, .. } => turn.issued,
-        }
-    }
-}
-
-/// A refill is one public turn, even when several destinations share it.
-/// The predecessor is immutable while the grant waits in a writer's FIFO.
-#[derive(Clone, Copy)]
-pub(super) struct Turn {
-    pub(super) issued: Instant,
-    previous: Option<Instant>,
-}
-
-impl Turn {
-    pub(super) fn has_predecessor_after(self, boundary: Instant) -> bool {
-        self.previous.is_some_and(|previous| previous > boundary)
-    }
-
-    pub(super) const fn first(issued: Instant) -> Self {
-        Self {
-            issued,
-            previous: None,
-        }
-    }
-
-    pub(super) fn following(self, issued: Instant) -> Self {
-        if self.issued == issued {
-            self
-        } else {
-            Self {
-                issued,
-                previous: Some(self.issued),
-            }
-        }
-    }
-}
-
 pub(super) struct Grant {
     pub(super) lane: u64,
     bytes: u64,
-    pub(super) allocation: Allocation,
+    pub(super) issued: Instant,
+    // Captured at grant time so a quota refresh while queued cannot promote a
+    // Standard or Lowest allocation into priority service.
+    pub(super) priority_account: Option<AccountId>,
 }
 
 pub(super) struct Destination {
@@ -92,7 +44,13 @@ impl Destination {
     pub(super) fn awaiting_actor(&self, now: Instant) -> bool {
         self.grants
             .front()
-            .is_some_and(|g| now.duration_since(g.allocation.issued()) < TICK)
+            .is_some_and(|g| now.duration_since(g.issued) < TICK)
+    }
+
+    pub(super) fn recent_grant(&self, lane: u64, now: Instant, window: Duration) -> bool {
+        self.grants
+            .iter()
+            .any(|g| g.lane == lane && now.duration_since(g.issued) < window)
     }
 
     pub(super) fn fits(&self, bytes: u64) -> bool {
@@ -103,11 +61,18 @@ impl Destination {
             .fits(self.grants.len() + 1, promised_bytes + bytes)
     }
 
-    pub(super) fn grant(&mut self, lane: u64, bytes: u64, allocation: Allocation) {
+    pub(super) fn grant(
+        &mut self,
+        lane: u64,
+        bytes: u64,
+        issued: Instant,
+        priority_account: Option<AccountId>,
+    ) {
         self.grants.push_back(Grant {
             lane,
             bytes,
-            allocation,
+            issued,
+            priority_account,
         });
     }
 

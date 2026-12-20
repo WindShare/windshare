@@ -68,10 +68,11 @@ between Priority, Standard and Lowest at a 30:5:1 ratio, then fairly across prin
 and sessions. Local service keys receive Priority. Idle capacity is shared.
 
 Official accounts spend priority time only during saturated competition with another
-principal. Claiming a send permit confirms the opening turn or continued service
-through normal rotation and brief writer handoffs. Queueing and unclaimed
-reservations are free. Blocking or a stalled scheduler breaks continuity.
-After 150 ms of service the entire burst counts. A quiet second separates bursts.
+principal. Metering starts once an account actually claims a send permit, stays
+continuous across normal rotation and bounded writer handoffs, and stops immediately
+on pauses, blocked writers or scheduler stalls. Queueing and unclaimed reservations
+are free. After 150 ms of service the entire burst counts; a quiet second separates
+bursts.
 
 The governor tracks a lightweight per-account estimate of unreflected local
 priority spend alongside the latest authority balance. Authority balance drops

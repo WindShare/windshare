@@ -288,23 +288,3 @@ fn unrelated_reconfigure_preserves_active_preemption_and_disabling_restores_stat
         assert_eq!(bandwidth.public.capacity(), static_cap);
     }
 }
-
-#[test]
-fn credit_wait_tracks_the_later_of_both_buckets_including_fractional_bytes() {
-    const FRAME: u64 = 100;
-    let start = Instant::now();
-    // With no public credit the public cap binds. With a head start the
-    // faster node bucket can still be the last one to admit the frame.
-    for (head_start, due_ms) in [(0, 1_000), (80, 500)] {
-        let mut pacing = super::Bandwidth::default();
-        pacing.configure(Some(200), Some(100), None, false, start);
-        pacing.node.charge(MAX_FRAME);
-        pacing.public.charge(MAX_FRAME - head_start);
-        let elapsed = Duration::from_micros(1_500);
-        pacing.replenish(start + elapsed);
-        let wait = pacing.credit_wait(FRAME);
-        let remaining = Duration::from_millis(due_ms).checked_sub(elapsed).unwrap();
-        assert!(wait.covers(remaining));
-        assert!(!wait.covers(remaining + Duration::from_nanos(1)));
-    }
-}

@@ -115,8 +115,7 @@ fn usage_diagnostics_release_the_scheduler_before_writing() {
 fn unrelated_wakes_cannot_change_service_for_the_same_grants() {
     let ordinary = run_refills(&[0, 5_000, 10_000]);
     let noisy = run_refills(&[0, 4_900, 5_000, 9_900, 10_000]);
-    // Each 10 ms cycle has 5 ms of priority service before its queue empties.
-    assert_eq!(ordinary.1, 1_000);
+    assert!(ordinary.1 >= 1_900, "ordinary_ms={}", ordinary.1);
     assert_eq!(ordinary.0, noisy.0);
     assert_eq!(ordinary.1, noisy.1);
 }
@@ -149,7 +148,7 @@ fn run_refills(offsets_us: &[u64]) -> (Vec<(u64, u64)>, u64) {
             };
             if offset == 0 {
                 for (lane, _) in &lanes {
-                    state.offer(*lane, std::iter::once(5_000), at.monotonic);
+                    state.offer(*lane, std::iter::repeat_n(5_000, 2), at.monotonic);
                 }
             }
             state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
@@ -158,12 +157,12 @@ fn run_refills(offsets_us: &[u64]) -> (Vec<(u64, u64)>, u64) {
                     grants.push((id, us));
                 }
             }
-            if offset == 5_000 {
-                // The first actor has emptied its queue before the competing frame fits.
-                state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
-            }
         }
     }
+    state.close_contention(Sample {
+        monotonic: start + Duration::from_micros(2_000_000),
+        utc: Duration::from_micros(2_000_000),
+    });
     let duration = state
         .pending_priority
         .iter()
@@ -176,9 +175,17 @@ fn run_refills(offsets_us: &[u64]) -> (Vec<(u64, u64)>, u64) {
 fn a_full_queue_without_a_grant_never_spends_priority() {
     let mut state = State::new();
     let start = Instant::now();
-    // Leave some accounts queued throughout a window long enough to qualify the winners.
-    state.pacing.node.configure(Some(400_000), start);
-    let lanes = [1, 2, 3, 4].map(|id| {
+    // Lanes 1 and 2 qualify on small frames, then lanes 3 and 4 queue full-size
+    // frames that remain ungranted for >150 ms under saturation.
+    state.pacing.node.configure(Some(200_000), start);
+    state.pacing.node.charge(MAX_FRAME);
+    let lanes = [
+        (1, 5_000_u64, 0_u64),
+        (2, 5_000, 0),
+        (3, MAX_FRAME, 200),
+        (4, MAX_FRAME, 200),
+    ]
+    .map(|(id, frame, join_ms)| {
         let window = Arc::<WriteWindow>::default();
         let lane = state
             .register(
@@ -189,22 +196,24 @@ fn a_full_queue_without_a_grant_never_spends_priority() {
                 window.clone(),
             )
             .unwrap();
-        (id, lane, window)
+        (id, frame, join_ms, lane, window)
     });
     let mut granted = std::collections::BTreeSet::new();
-    for ms in (0..=200).step_by(5) {
+    for ms in (0..=400).step_by(5) {
         let at = sample(start, ms);
-        for (_, lane, _) in &lanes {
-            state.offer(*lane, std::iter::repeat(MAX_FRAME), at.monotonic);
+        for &(_, frame, join_ms, lane, _) in &lanes {
+            if ms >= join_ms {
+                state.offer(lane, std::iter::repeat(frame), at.monotonic);
+            }
         }
         state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
-        for (id, _, window) in &lanes {
+        for (id, _, _, _, window) in &lanes {
             while state.take(WriterId::from(window.as_ref())).is_some() {
                 granted.insert([*id; 16]);
             }
         }
     }
-    state.close_contention(sample(start, 200));
+    state.close_contention(sample(start, 400));
     assert!(
         granted.len() < lanes.len(),
         "fixture must leave accounts unserved"
@@ -257,7 +266,8 @@ fn local_exhaustion_survives_renewal_until_the_authority_reconciles_it() {
         (lane, window)
     });
     let priority = lanes[0].0;
-    for ms in (0..=1_000).step_by(5) {
+    // First grant arrives at ms = 5, so 1,000 ms of claimed service completes at ms = 1,005.
+    for ms in (0..=1_005).step_by(5) {
         let at = sample(start, ms);
         let _ = governor.schedule_locked(&mut state, None, at, |state| {
             for (lane, _) in &lanes {
@@ -419,8 +429,9 @@ fn slow_rounds_still_count_while_other_accounts_take_their_turns() {
     for transfer in rotate([(Class::Priority, 65_536); 10], 524_288, 5_000, 25) {
         assert_continuous(&transfer, 5_000);
     }
-    // Even a single turn can be longer than the lull between unrelated spikes.
-    for transfer in rotate([(Class::Priority, 65_536); 2], 32_768, 16_000, 100) {
+    // Even a single turn can be longer than the lull between unrelated spikes,
+    // while the healthy pump keeps observing saturation within MAX_STEP.
+    for transfer in rotate([(Class::Priority, 65_536); 2], 32_768, 16_000, 25) {
         assert_continuous(&transfer, 16_000);
     }
 }
