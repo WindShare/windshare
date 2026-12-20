@@ -48,6 +48,7 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
         setup: Setup::Failed {
             context: global_context("setup:1"),
             recovery: Some(SetupRecovery::Restart),
+            suggest_access_key: false,
             error: failure("relay unreachable"),
         },
         ..Model::default()
@@ -155,6 +156,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
         setup: Setup::Failed {
             context: share_context.clone(),
             recovery: Some(SetupRecovery::Cancel),
+            suggest_access_key: false,
             error: failure("settings changed"),
         },
         ..Model::default()
@@ -184,6 +186,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
         setup: Setup::Failed {
             context: global_context("setup:6"),
             recovery: Some(SetupRecovery::Restart),
+            suggest_access_key: false,
             error: failure("stale error"),
         },
         ..Model::default()
@@ -268,6 +271,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
         setup: Setup::Failed {
             context: failed_ctx,
             recovery: Some(SetupRecovery::Restart),
+            suggest_access_key: false,
             error: failure("relay is not saved"),
         },
         ..Model::default()
@@ -280,6 +284,7 @@ fn rejected_setup_keeps_its_failure_while_an_earlier_revocation_is_pending() {
     let revocation = |id| Setup::Failed {
         context: global_context(id),
         recovery: Some(SetupRecovery::Revoke),
+        suggest_access_key: false,
         error: failure("offline"),
     };
     let rejected = Failure::new("request_rejected", "application setup limit reached");
@@ -324,6 +329,7 @@ fn paused_pairing_does_not_hide_another_setup_rejection() {
         setup: Setup::Failed {
             context,
             recovery: Some(SetupRecovery::Continue),
+            suggest_access_key: false,
             error: failure("offline"),
         },
         setup_request: SetupRequest::Rejected {
@@ -677,6 +683,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
         let failed = Setup::Failed {
             context: share_ctx.clone(),
             recovery: Some(settled),
+            suggest_access_key: false,
             error: failure("settled"),
         };
         assert_eq!(settings_setup_banner(&failed), None);
@@ -702,11 +709,13 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
         Setup::Failed {
             context: share_ctx.clone(),
             recovery: Some(SetupRecovery::Cancel),
+            suggest_access_key: false,
             error: failure("settings changed"),
         },
         Setup::Failed {
             context: share_ctx.clone(),
             recovery: Some(SetupRecovery::RetryCancel),
+            suggest_access_key: false,
             error: failure("retry cancel"),
         },
     ] {
@@ -745,6 +754,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
         let share_failed = Setup::Failed {
             context: share_ctx.clone(),
             recovery,
+            suggest_access_key: false,
             error: failure("interrupted"),
         };
         assert!(settings_visible_setup(&share_failed).is_none());

@@ -112,7 +112,7 @@ func (app *App) runRelayCancel(ctx context.Context, args []string) (code int) {
 	if err := app.application.CancelRelaySetup(ctx, address); err != nil {
 		app.writeCompleteLine("relay cancel: %v", err)
 		if errors.Is(err, relaysetup.ErrRevocationPending) {
-			app.writeRelaySetupHint(err)
+			app.writeRelaySetupHint(ctx, err)
 		}
 		return relayCancelExitCode(err)
 	}
@@ -249,8 +249,8 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		code := app.writeRelaySetupFailure(result.Err)
 		// A concrete input error takes precedence over cancellation: retrying
 		// the unchanged command would fail again.
-		if code != ExitUsage && setupNeedsHint(ctx, result.Err) {
-			app.writeRelaySetupHint(result.Err)
+		if code != ExitUsage {
+			app.writeRelaySetupHint(ctx, result.Err)
 		}
 		return code
 	}
@@ -382,31 +382,17 @@ func offeredFrontendHint(offered string, windows bool) (string, bool) {
 	return "Use your receiver website: " + relayActionCommand("frontend", target), true
 }
 
-func setupNeedsHint(ctx context.Context, err error) bool {
+func (app *App) writeRelaySetupHint(ctx context.Context, err error) {
 	failure, ok := errors.AsType[*relaysetup.SetupError](err)
 	if !ok {
-		return false
-	}
-	switch failure.Recovery.Action {
-	case relaysetup.RecoveryContinue, relaysetup.RecoveryBlocked, relaysetup.RecoveryReplace, relaysetup.RecoveryCancel, relaysetup.RecoveryRevoke:
-		return true
-	case relaysetup.RecoveryRestart:
-		return ctx.Err() != nil || failure.SuggestAccessKey()
-	default:
-		return ctx.Err() != nil
-	}
-}
-
-func (app *App) writeRelaySetupHint(err error) {
-	var failure *relaysetup.SetupError
-	if !errors.As(err, &failure) {
 		return
 	}
 	if failure.Recovery.Action == relaysetup.RecoveryRestart && failure.SuggestAccessKey() {
 		app.writeCompleteLine("Retry the command, or use an existing key with relay add --access-key.")
 		return
 	}
-	if failure.Recovery.Action == relaysetup.RecoveryContinue {
+	switch failure.Recovery.Action {
+	case relaysetup.RecoveryContinue:
 		cancel := relayActionCommand("cancel", relayURLCommandArg(failure.Recovery.RelayURL, hostShellIsWindows()))
 		switch {
 		case errors.Is(err, relaysetup.ErrConsoleMismatch):
@@ -414,6 +400,12 @@ func (app *App) writeRelaySetupHint(err error) {
 			return
 		case failure.SuggestAccessKey():
 			app.writeCompleteLine("Repeat the command to continue pairing. Before using relay add --access-key, cancel the saved pairing with: %s", cancel)
+			return
+		}
+	case relaysetup.RecoveryBlocked, relaysetup.RecoveryReplace, relaysetup.RecoveryCancel, relaysetup.RecoveryRevoke:
+		// Outstanding work needs guidance even when the user did not interrupt.
+	default:
+		if ctx.Err() == nil {
 			return
 		}
 	}

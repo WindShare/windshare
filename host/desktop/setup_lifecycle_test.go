@@ -104,8 +104,8 @@ func TestDesktopShutdownSettlesOnlyUnclaimedApprovals(t *testing.T) {
 			submitPairing(t, a, input)
 			if scenario == "proxy-auth" || scenario == "switched-during-approval" {
 				a.work.Wait()
-				if view := a.snapshot().Setup; view.Recovery != relaysetup.RecoveryContinue || view.Error == nil || view.Error.Code != "setup_proxy_auth" {
-					t.Fatal("missing installation recovery", view)
+				if view := a.snapshot().Setup; view.Recovery != relaysetup.RecoveryContinue || !view.SuggestAccessKey || view.Error == nil || view.Error.Code != "setup_proxy_auth" {
+					t.Fatal("missing pairing recovery or key alternative", view)
 				}
 			} else {
 				select {
@@ -117,8 +117,8 @@ func TestDesktopShutdownSettlesOnlyUnclaimedApprovals(t *testing.T) {
 			if scenario == "switched-during-approval" {
 				submitPairing(t, a, SetupInput{ID: "frontend", FrontURL: "https://new-front.example"})
 				a.work.Wait()
-				if !a.snapshot().Setup.FrontendSaved {
-					t.Fatal("independent frontend edit was blocked")
+				if view := a.snapshot().Setup; !view.FrontendSaved || view.SuggestAccessKey {
+					t.Fatal("independent frontend edit inherited pairing failure", view)
 				}
 			}
 			if scenario == "explicit-cancel" {

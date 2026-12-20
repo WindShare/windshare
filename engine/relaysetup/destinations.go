@@ -24,7 +24,7 @@ type ConfirmConsole func(context.Context, ConsoleConfirmation) error
 var (
 	ErrConsoleConfirmation = errors.New("confirm the relay's separate console before pairing")
 	ErrInvalidDestination  = errors.New("use a public HTTPS console, a same-origin console, or matching schemes on loopback")
-	ErrPublicAddress       = errors.New("the console requires a public HTTPS address. Check your network or use an existing access key")
+	ErrPublicAddress       = errors.New("the console requires a public HTTPS address. Check your network")
 	errInvalidConsoleGrant = errors.New("an explicit console requires browser pairing and a public HTTPS or loopback origin")
 	ErrConsoleMismatch     = errors.New("relay console differs from the explicitly approved origin")
 )

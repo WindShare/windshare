@@ -15,6 +15,32 @@ fn pairing(owner: &str) -> SetupContext {
 }
 
 #[test]
+fn key_advice_is_independent_of_the_recovery_action_and_error_code() {
+    for suggested in [false, true] {
+        let mut snapshot = serde_json::json!({
+            "state": "failed",
+            "id": "setup:1",
+            "recovery": "restart",
+            "error": { "code": "setup_timeout", "message": "timeout" }
+        });
+        if suggested {
+            snapshot["suggest_access_key"] = true.into();
+        }
+        let setup: Setup = serde_json::from_value(snapshot).unwrap();
+        assert!(matches!(
+            setup,
+            Setup::Failed {
+                recovery: Some(SetupRecovery::Restart),
+                suggest_access_key,
+                ..
+            } if suggest_access_key == suggested
+        ));
+        assert!(setup.can_configure());
+        assert!(setup.resumable_pairing().is_none());
+    }
+}
+
+#[test]
 fn paused_pairing_remains_recoverable_without_blocking_another_share() {
     for owner in ["share:a", ""] {
         let context = pairing(owner);
@@ -22,6 +48,7 @@ fn paused_pairing_remains_recoverable_without_blocking_another_share() {
             setup: Setup::Failed {
                 context: context.clone(),
                 recovery: Some(SetupRecovery::Continue),
+                suggest_access_key: false,
                 error: Failure::new("setup_failed", "offline"),
             },
             ..Model::default()
@@ -53,6 +80,7 @@ fn active_setup_and_unsettled_cancellation_block_only_other_shares() {
             Setup::Failed {
                 context: context.clone(),
                 recovery: Some(SetupRecovery::RetryCancel),
+                suggest_access_key: false,
                 error: Failure::new("setup_cancel_failed", "offline"),
             },
         ] {

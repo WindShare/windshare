@@ -297,7 +297,7 @@ func TestRelayOutputBoundariesPreserveMultiLineUsageAndEscapeSingleLineFields(t 
 
 	t.Run("interrupted blocked hint stays one escaped line", func(t *testing.T) {
 		app, stderr := newApp()
-		app.writeRelaySetupHint(&relaysetup.SetupError{
+		app.writeRelaySetupHint(t.Context(), &relaysetup.SetupError{
 			Recovery: relaysetup.Recovery{
 				Action:   relaysetup.RecoveryBlocked,
 				RelayURL: "https://relay.example\r\nFAKE\x1b[31m\u202e",

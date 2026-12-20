@@ -451,6 +451,7 @@ func (a *Application) logSetupResult(event string) {
 	}
 	if setup.Error != nil {
 		fields["error_code"] = setup.Error.Code
+		fields["suggest_access_key"] = setup.SuggestAccessKey
 	}
 	a.deps.log(event, fields)
 }

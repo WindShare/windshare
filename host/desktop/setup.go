@@ -126,6 +126,7 @@ type SetupView struct {
 	IsolatedRecords   int                       `json:"isolated_records,omitempty"`
 	RevocationPending bool                      `json:"revocation_pending,omitempty"`
 	Recovery          relaysetup.RecoveryAction `json:"recovery,omitempty"`
+	SuggestAccessKey  bool                      `json:"suggest_access_key,omitempty"`
 	Error             *Failure                  `json:"error,omitempty"`
 }
 
@@ -239,16 +240,16 @@ func (input SetupInput) validate() error {
 	return nil
 }
 
-func setupRecovery(result SetupResult, err error) relaysetup.RecoveryAction {
+func setupRecovery(result SetupResult, err error) (action relaysetup.RecoveryAction, suggestAccessKey bool) {
 	if setupError, ok := errors.AsType[*relaysetup.SetupError](err); ok {
-		return setupError.Recovery.Action
+		return setupError.Recovery.Action, setupError.SuggestAccessKey()
 	}
 	// Only the completed workflow receipt can identify an enrollment to clean up.
 	// An input URL alone does not mean this intent acquired that relay's approval.
 	if result.RelayURL == "" {
-		return relaysetup.RecoveryRestart
+		return relaysetup.RecoveryRestart, false
 	}
-	return ""
+	return "", false
 }
 
 func (a *Application) startSetupAttemptLocked(input SetupInput, step setupStatus) {
@@ -303,7 +304,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	guestRequested := a.setup.guestRequested
 	a.setup.guestRequested = false
 	ownerCommitted := err == nil && result.RelaySaved
-	recovery := setupRecovery(result, err)
+	recovery, suggestAccessKey := setupRecovery(result, err)
 	a.recordPairingLocked(result, recovery, input.replaceOperationID)
 	if guestRequested && !ownerCommitted && !a.closing {
 		input.Anonymous = true
@@ -336,7 +337,8 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	}
 	if cancelled && !errors.Is(err, relaysetup.ErrRevocationPending) {
 		cleanup, reason := a.takeSetupCleanupLocked(recovery, a.setupStopSource)
-		a.setup.State, a.setup.Recovery = "cancelling", ""
+		a.setup.State = "cancelling"
+		a.setup.clearFailure()
 		a.snapshotLocked()
 		a.mu.Unlock()
 		a.finishSetupStop(cleanup, reason)
@@ -352,10 +354,11 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	}
 	if err != nil {
 		a.setup.State = "failed"
-		a.setup.Recovery = recovery
+		a.setup.Recovery, a.setup.SuggestAccessKey = recovery, suggestAccessKey
 		a.setup.Error = setupFailure(err)
 	} else {
-		a.setup.State, a.setup.Recovery = "finished", ""
+		a.setup.State = "finished"
+		a.setup.clearFailure()
 	}
 	a.logSetupResult("host.setup_completed")
 	if err == nil {
@@ -386,6 +389,8 @@ func setupFailure(err error) *Failure {
 		return failure("setup_console_origin", err)
 	case errors.Is(err, relaysetup.ErrPublicAddress):
 		return failure("setup_console_address", err)
+	case errors.Is(err, relaysetup.ErrDenied):
+		return failure("setup_access_denied", err)
 	}
 	if problem := relaysetup.ConnectionProblemOf(err); problem != "" {
 		return failure("setup_"+string(problem), err)
@@ -477,9 +482,14 @@ func (a *Application) stopSetupLocked(source setupStopSource) {
 	}
 }
 
+func (view *SetupView) clearFailure() {
+	view.Recovery, view.SuggestAccessKey, view.Error = "", false, nil
+}
+
 func (a *Application) startSetupCleanupLocked(source setupStopSource) {
 	cleanup, reason := a.takeSetupCleanupLocked(a.setup.Recovery, source)
-	a.setup.State, a.setup.Recovery, a.setup.Error = "cancelling", "", nil
+	a.setup.State = "cancelling"
+	a.setup.clearFailure()
 	a.work.Go(func() { a.finishSetupStop(cleanup, reason) })
 }
 
@@ -493,7 +503,7 @@ func (a *Application) finishSetupStop(receipt relaysetup.PairingReceipt, reason 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.clearSetupStepLocked()
-	a.setup.Recovery, a.setup.Error = "", nil
+	a.setup.clearFailure()
 	switch {
 	case err == nil && reason == relaysetup.ApplicationShutdown:
 		a.deps.log("host.setup_shutdown", map[string]any{"setup_id": a.setup.ID, "operation_id": receipt.OperationID})

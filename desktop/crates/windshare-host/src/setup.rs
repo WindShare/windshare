@@ -25,6 +25,8 @@ pub enum Setup {
         #[serde(flatten)]
         context: SetupContext,
         recovery: Option<SetupRecovery>,
+        #[serde(default)]
+        suggest_access_key: bool,
         error: crate::Failure,
     },
     Cancelling {

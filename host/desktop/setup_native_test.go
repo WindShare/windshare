@@ -282,12 +282,6 @@ func TestProxyFailureDuringCancellationRetainsRevocationAndReason(t *testing.T) 
 	var cancellations atomic.Int32
 	relay := relayWithUnconfirmedInstallation(t, &cancellations)
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
-	setup := newTestNativeSetup(t, store)
-	result, err := setup.run(t.Context(), SetupInput{RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}, nil)
-	if err == nil || result.receipt.OperationID == "" {
-		t.Fatal("expected an unconfirmed installation")
-	}
-
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusProxyAuthRequired)
 	}))
@@ -296,19 +290,32 @@ func TestProxyFailureDuringCancellationRetainsRevocationAndReason(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := relaysetup.FileStore{Settings: store}
-	cancel := relaysetup.New(relaysetup.Dependencies{
-		Store:   files,
-		Network: relaysetup.NewNetwork(&http.Transport{Proxy: http.ProxyURL(address)}),
-	})
-	app, _, _ := fixture(t)
-	app.deps.stopSetup = cancel.StopOperation
-	app.finishSetupStop(result.receipt, relaysetup.AbandonPairing)
-	view := app.snapshot().Setup
-	if view.Recovery != relaysetup.RecoveryRevoke || view.Error == nil || view.Error.Code != "setup_proxy_auth" {
-		t.Fatal("lost proxy diagnosis during revocation", view)
+	// The same proxy error permits a key alternative during pairing only.
+	network := relaysetup.NewNetwork(&http.Transport{Proxy: func(r *http.Request) (*url.URL, error) {
+		switch r.URL.Path {
+		case "/api/enrollments/installed", "/api/enrollments/cancel":
+			return address, nil
+		default:
+			return nil, nil
+		}
+	}})
+	app := pairingApp(t, store, relaysetup.Dependencies{Network: network})
+	submitPairing(t, app, SetupInput{ID: "pair", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile})
+	app.work.Wait()
+	paused := app.snapshot().Setup
+	if paused.Recovery != relaysetup.RecoveryContinue || !paused.SuggestAccessKey || paused.receipt.OperationID == "" {
+		t.Fatal("expected an unconfirmed installation with a key alternative", paused)
 	}
-	if err := setup.stop(t.Context(), result.receipt, relaysetup.AbandonPairing); !errors.Is(err, relaysetup.ErrRevocationPending) || cancellations.Load() != 1 {
+	if reply := app.execute(Request{Command: "cancel_setup", SetupID: paused.ID}); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	app.work.Wait()
+	view := app.snapshot().Setup
+	if view.Recovery != relaysetup.RecoveryRevoke || view.SuggestAccessKey || view.Error == nil || view.Error.Code != "setup_proxy_auth" {
+		t.Fatal("expected proxy diagnosis without a key alternative during revocation", view)
+	}
+	setup := newTestNativeSetup(t, store)
+	if err := setup.stop(t.Context(), paused.receipt, relaysetup.AbandonPairing); !errors.Is(err, relaysetup.ErrRevocationPending) || cancellations.Load() != 1 {
 		t.Fatal("original revocation was not available for retry", err)
 	}
 }

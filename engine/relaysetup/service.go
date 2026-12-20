@@ -23,7 +23,7 @@ const (
 )
 
 var (
-	ErrDenied            = errors.New("relay access was refused; approve this device or install a new access key")
+	ErrDenied            = errors.New("relay access was refused. Check device approval in the relay console")
 	ErrExpired           = errors.New("relay enrollment expired; start setup again")
 	ErrRevocationPending = errors.New("setup cancelled locally, credential revocation still pending")
 	ErrPendingSetup      = errors.New("a pairing for this relay is pending; finish or cancel it first")
@@ -187,7 +187,8 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 		recovery := failure.Recovery
 		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
 			"operation", request.Operation, "operation_id", recovery.OperationID,
-			"relay_url", recovery.RelayURL, "recovery", recovery.Action, "reason", resultErr)
+			"relay_url", recovery.RelayURL, "recovery", recovery.Action,
+			"suggest_access_key", failure.SuggestAccessKey(), "reason", resultErr)
 		resultErr = failure
 	}
 	return result, resultErr

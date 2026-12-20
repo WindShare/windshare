@@ -17,6 +17,38 @@ func setupRecovery(t *testing.T, err error) Recovery {
 	return failure.Recovery
 }
 
+func TestAccessKeyAdviceFollowsFailureAndRecovery(t *testing.T) {
+	discovery := &transportError{route: routeUserNetwork, method: http.MethodGet, cause: context.DeadlineExceeded}
+	proxied := &transportError{route: routeProxy, method: http.MethodGet, cause: context.DeadlineExceeded}
+	console := &transportError{route: routePublicDial, method: http.MethodPost, cause: context.DeadlineExceeded}
+	for _, tc := range []struct {
+		name   string
+		action RecoveryAction
+		cause  error
+		want   bool
+	}{
+		{"direct discovery", RecoveryRestart, discovery, false},
+		{"proxied discovery", RecoveryRestart, proxied, true},
+		{"initial console dial", RecoveryRestart, &unsentError{console}, true},
+		{"initial public address check", RecoveryRestart, &unsentError{ErrPublicAddress}, true},
+		{"access denied", RecoveryRestart, ErrDenied, true},
+		{"saved pairing", RecoveryContinue, console, true},
+		{"saved address check", RecoveryContinue, ErrPublicAddress, true},
+		{"approval denied", RecoveryContinue, ErrDenied, true},
+		{"console mismatch", RecoveryContinue, ErrConsoleMismatch, false},
+		{"revocation", RecoveryRevoke, console, false},
+		{"cancellation", RecoveryRetryCancel, ErrPublicAddress, false},
+		{"unconfirmed storage", RecoveryUnknown, errors.Join(console, ErrDenied), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failure := &SetupError{Recovery: Recovery{Action: tc.action}, cause: tc.cause}
+			if got := failure.SuggestAccessKey(); got != tc.want {
+				t.Fatalf("suggest=%t recovery=%s cause=%v", got, tc.action, tc.cause)
+			}
+		})
+	}
+}
+
 func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 	now := time.Unix(100, 0)
 	pending := expiredPending(now)

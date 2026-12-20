@@ -46,21 +46,24 @@ func (failure *SetupError) Error() string {
 
 func (failure *SetupError) Unwrap() error { return failure.cause }
 
-// SuggestAccessKey keeps the alternative available when the console or a
-// configured proxy is unreachable. A direct relay discovery failure should
-// first prompt the user to fix the relay address or connectivity.
+// SuggestAccessKey recommends an alternative, never authorizes a replacement.
+// A key can avoid console pairing, but cannot fix a direct connection to the
+// relay itself. Users can still save a key while the relay is offline.
 func (failure *SetupError) SuggestAccessKey() bool {
-	switch failure.Recovery.Action {
-	case RecoveryContinue:
-		return ConnectionProblemOf(failure) != "" || errors.Is(failure, ErrPublicAddress) || errors.Is(failure, ErrDenied)
-	case RecoveryRestart:
-		if transport, ok := errors.AsType[*transportError](failure); ok {
-			return transport.method == http.MethodPost || transport.route == routeProxy
-		}
-		return ConnectionProblemOf(failure).IsProxy()
-	default:
+	action := failure.Recovery.Action
+	if action != RecoveryRestart && action != RecoveryContinue {
 		return false
 	}
+	if errors.Is(failure, ErrPublicAddress) || errors.Is(failure, ErrDenied) {
+		return true
+	}
+	if action == RecoveryContinue {
+		return ConnectionProblemOf(failure) != ""
+	}
+	if transport, ok := errors.AsType[*transportError](failure); ok {
+		return transport.method == http.MethodPost || transport.route == routeProxy
+	}
+	return ConnectionProblemOf(failure).IsProxy()
 }
 
 // recoveryStore observes existing transactions only; it performs no extra I/O.
