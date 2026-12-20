@@ -287,11 +287,11 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 // shareNetworkPolicy declares command-scoped network policy overrides for
 // wind share. Explicit or saved --front-url overrides skip built-in frontend
 // HEAD probes while keeping LinkHost and BackupEntry intact for alias
-// eligibility; configured-only and explicit --relay shares also disable
-// background directory polling and the community subsystem so they never
-// initiate unsolicited traffic to built-in or community infrastructure (even
-// after the embedded directory snapshot expires), while retaining verified
-// local trust for STUN while usable.
+// eligibility. Planned shares keep periodic directory refresh and follow the
+// saved community preference; configured-only and explicit --relay shares
+// disable the community subsystem and refresh the signed directory only when
+// local trust expires so startup stays quiet while ICE keeps signed STUN
+// endpoints over time.
 func shareNetworkPolicy(request shareRequest) networkPolicy {
 	policy := networkPolicy{
 		skipFrontendProbes: request.link.frontURL != "",
@@ -300,7 +300,7 @@ func shareNetworkPolicy(request shareRequest) networkPolicy {
 		policy.disableCommunity = !request.relayIntent.CommunityAllowed()
 		return policy
 	}
-	policy.directoryRefresh = networkdirectory.RefreshManual
+	policy.directoryRefresh = networkdirectory.RefreshWhenExpired
 	policy.disableCommunity = true
 	return policy
 }

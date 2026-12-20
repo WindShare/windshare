@@ -380,9 +380,7 @@ func applyNetworkPolicy(base *networkconfig.Config, policy networkPolicy) *netwo
 		return base
 	}
 	scoped := *base
-	if policy.directoryRefresh != networkdirectory.RefreshPeriodic {
-		scoped.Directory.RefreshMode = policy.directoryRefresh
-	}
+	scoped.Directory.RefreshMode = scoped.Directory.RefreshMode.Narrow(policy.directoryRefresh)
 	if policy.skipFrontendProbes {
 		scoped.SkipFrontendProbes = true
 	}

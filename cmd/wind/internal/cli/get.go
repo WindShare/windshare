@@ -518,17 +518,23 @@ func parseBareTimeoutSeconds(value string) (time.Duration, error) {
 // receiveNetworkPolicy declares command-scoped network policy overrides for
 // wind get and wind resume retry. Receive commands never format share links or
 // use community nodes as relays, so built-in frontend HEAD probes and the
-// community subsystem are always disabled. Direct relay links also disable
-// background directory polling while preserving verified local trust for STUN
-// and VerifiedAliases checkpoint retirement; alias-bearing links keep
-// directory refresh enabled.
+// community subsystem are always disabled. Alias-bearing links keep periodic
+// directory refresh so emergency directory updates apply immediately; direct
+// relay links stay quiet while local trust is fresh and refresh on expiry so
+// ICE keeps signed STUN endpoints, while relay-only direct links disable
+// background polling completely because they create no ICE connections.
 func receiveNetworkPolicy(request receiveRequest) networkPolicy {
 	policy := networkPolicy{
 		skipFrontendProbes: true,
 		disableCommunity:   true,
 	}
-	if len(request.link.NodeAliases) == 0 {
-		policy.directoryRefresh = networkdirectory.RefreshManual
+	if len(request.link.NodeAliases) > 0 {
+		return policy
 	}
+	if request.connectivity == engine.ConnectivityRelayOnly {
+		policy.directoryRefresh = networkdirectory.RefreshManual
+		return policy
+	}
+	policy.directoryRefresh = networkdirectory.RefreshWhenExpired
 	return policy
 }
