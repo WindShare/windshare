@@ -231,7 +231,7 @@ impl Desktop {
         session.controller(cx).refresh_preferences();
         let model = session.model(cx).clone();
         let id = id.or_else(|| {
-            let context = model.setup.context().filter(|_| model.setup.unfinished())?;
+            let context = model.live_setup()?;
             self.shares
                 .iter()
                 .find(|share| {
@@ -241,9 +241,9 @@ impl Desktop {
                 .map(|share| share.id)
         });
         let operation = id.and_then(|id| self.native_operation(id)).unwrap_or("");
-        let current = model.setup.context().filter(|context| {
-            model.setup.unfinished() && (operation.is_empty() || context.operation_id == operation)
-        });
+        let current = model
+            .live_setup()
+            .filter(|context| operation.is_empty() || context.operation_id == operation);
         let target = id.map_or(SharingSetupTarget::Defaults, |id| {
             if model.waits_for_official_authorization(operation) {
                 SharingSetupTarget::SwitchRelay(id)
@@ -283,8 +283,8 @@ impl Desktop {
         let Runtime::Native(session) = &self.runtime else {
             return;
         };
-        let setup = &session.model(cx).setup;
-        let Some(context) = setup.context().filter(|_| setup.unfinished()).cloned() else {
+        let model = session.model(cx);
+        let Some(context) = model.live_setup().cloned() else {
             return;
         };
         let id = self.shares.iter().find_map(|share| {

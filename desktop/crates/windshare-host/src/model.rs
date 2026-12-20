@@ -340,9 +340,7 @@ impl Model {
             return match &self.setup {
                 Setup::Finished { .. } => Some(crate::SetupSettlement::Finished),
                 Setup::Cancelled { .. } => Some(crate::SetupSettlement::Cancelled),
-                Setup::Failed { error, .. } | Setup::CancelFailed { error, .. }
-                    if !self.setup.unfinished() =>
-                {
+                Setup::Failed { error, .. } if self.setup.is_settled() => {
                     Some(crate::SetupSettlement::Failed(error))
                 }
                 _ => None,
@@ -435,6 +433,18 @@ impl Model {
             || self.receives.iter().any(ReceiveTransfer::is_active)
     }
 
+    /// Returns the setup context while it still warrants UI attention: active
+    /// setup/cancellation work (even after its share ends), or a paused pairing
+    /// whose owning share is still active (including global Settings setups).
+    pub fn live_setup(&self) -> Option<&crate::SetupContext> {
+        let context = self.setup.context()?;
+        if self.setup.has_active_work() {
+            return Some(context);
+        }
+        (self.setup.is_paused_pairing() && !self.is_operation_ended(&context.operation_id))
+            .then_some(context)
+    }
+
     pub fn unfinished_work(&self) -> UnfinishedWork {
         let mut bits = 0;
         if self.has_active_shares() {
@@ -443,7 +453,7 @@ impl Model {
         if self.has_active_receives() {
             bits |= UnfinishedWork::RECEIVES;
         }
-        if self.setup_pending() || self.setup.unfinished() {
+        if self.setup_pending() || self.setup.has_active_work() {
             bits |= UnfinishedWork::SETUP;
         }
         if self.account_busy() {
@@ -487,7 +497,9 @@ impl Model {
                 crate::SetupRequestKind::Configure | crate::SetupRequestKind::Guest
             );
         }
-        (self.setup.unfinished() || self.setup.can_retry_revocation())
+        (self.setup.has_active_work()
+            || self.setup.is_paused_pairing()
+            || self.setup.can_retry_revocation())
             && !matches!(self.setup, Setup::Cancelling { .. })
             && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }
@@ -628,7 +640,7 @@ impl Model {
                 // Once the host reaches a terminal state for the same setup, an
                 // earlier command rejection (such as a failed CancelSetup) is
                 // superseded by the authoritative host state.
-                if self.setup.context().is_some_and(|ctx| ctx.id == *id) && !self.setup.unfinished()
+                if self.setup.context().is_some_and(|ctx| ctx.id == *id) && self.setup.is_settled()
                 {
                     self.setup_request = crate::SetupRequest::Idle;
                 }
@@ -660,8 +672,15 @@ impl Model {
                         crate::SetupRequestKind::Configure,
                     ) => true,
                     (setup, crate::SetupRequestKind::Cancel { acknowledged: true }) => {
-                        // CancelFailed must release the request so the user can retry cleanup.
-                        matches!(setup, Setup::CancelFailed { .. }) || !setup.unfinished()
+                        // CancelFailed / RetryCancel must release the request so the user can retry cleanup.
+                        matches!(
+                            setup,
+                            Setup::CancelFailed { .. }
+                                | Setup::Failed {
+                                    recovery: Some(crate::SetupRecovery::RetryCancel),
+                                    ..
+                                }
+                        ) || setup.is_settled()
                     }
                     (setup, crate::SetupRequestKind::Guest) => !setup.offers_guest(),
                     _ => false,

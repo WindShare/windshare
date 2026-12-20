@@ -435,9 +435,9 @@ impl SetupDialog {
     ) -> Div {
         let locale = language(cx);
         let action = self.relay_action(cx);
-        let input_ready = self.input_submittable(cx);
-        let label = match action {
-            RelayAction::Connect => self.page.title(),
+        let input_ready = self.input_submittable(cx) && action != RelayAction::CancelFirst;
+        let label = match &action {
+            RelayAction::Connect | RelayAction::CancelFirst => self.page.title(),
             RelayAction::ReplacePairing(_) => Text::ReplacePairingWithKey,
         };
         column()

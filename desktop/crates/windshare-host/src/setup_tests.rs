@@ -1,5 +1,7 @@
 use super::{RelayOperation, Setup, SetupContext, SetupRecovery, SetupStep};
-use crate::{Failure, Model};
+use crate::{
+    Completion, Failure, Model, Operation, OperationState, Outcome, Share, ShareState, StopReason,
+};
 
 fn pairing(owner: &str) -> SetupContext {
     SetupContext {
@@ -41,28 +43,42 @@ fn key_advice_is_independent_of_the_recovery_action_and_error_code() {
 }
 
 #[test]
-fn paused_pairing_remains_recoverable_without_blocking_another_share() {
+fn paused_pairing_remains_recoverable_without_blocking_quit_or_other_shares() {
     for owner in ["share:a", ""] {
         let context = pairing(owner);
-        let model = Model {
-            setup: Setup::Failed {
-                context: context.clone(),
-                recovery: Some(SetupRecovery::Continue),
-                suggest_access_key: false,
-                error: Failure::new("setup_failed", "offline"),
-            },
-            ..Model::default()
-        };
+        for recovery in [
+            Some(SetupRecovery::Continue),
+            Some(SetupRecovery::Cancel),
+            Some(SetupRecovery::Unknown),
+            None,
+        ] {
+            let model = Model {
+                setup: Setup::Failed {
+                    context: context.clone(),
+                    recovery,
+                    suggest_access_key: false,
+                    error: Failure::new("setup_failed", "offline"),
+                },
+                ..Model::default()
+            };
 
-        assert!(model.setup.configuration_blocker_for("share:b").is_none());
-        assert_eq!(model.setup.resumable_pairing(), Some(&context));
-        assert!(model.can_cancel_current_setup());
-        assert!(model.unfinished_work().has_setup());
+            assert!(model.setup.is_paused_pairing(), "{recovery:?}");
+            assert!(!model.setup.has_active_work(), "{recovery:?}");
+            assert!(!model.setup.is_settled(), "{recovery:?}");
+            assert!(model.setup.can_configure(), "{recovery:?}");
+            assert!(model.setup.configuration_blocker_for("share:b").is_none());
+            assert!(model.can_cancel_current_setup(), "{recovery:?}");
+            assert!(!model.unfinished_work().has_setup(), "{recovery:?}");
+            assert_eq!(model.setup_settlement(&context.id), None, "{recovery:?}");
+            if recovery == Some(SetupRecovery::Continue) {
+                assert_eq!(model.setup.resumable_pairing(), Some(&context));
+            }
+        }
     }
 }
 
 #[test]
-fn active_setup_and_unsettled_cancellation_block_only_other_shares() {
+fn active_setup_and_unsettled_cancellation_block_quit_and_other_shares() {
     for owner in ["share:a", ""] {
         let context = pairing(owner);
         for setup in [
@@ -84,9 +100,94 @@ fn active_setup_and_unsettled_cancellation_block_only_other_shares() {
                 error: Failure::new("setup_cancel_failed", "offline"),
             },
         ] {
+            assert!(setup.has_active_work());
+            assert!(!setup.is_paused_pairing());
+            assert!(!setup.is_settled());
+            assert!(!setup.can_configure());
             assert_eq!(setup.configuration_blocker_for("share:b"), Some(&context));
             assert!(setup.configuration_blocker_for(owner).is_none());
             assert!(setup.configuration_blocker_for("").is_none());
+            let model = Model {
+                setup,
+                ..Model::default()
+            };
+            assert!(model.unfinished_work().has_setup());
         }
     }
+}
+
+#[test]
+fn live_setup_drops_ended_share_paused_pairings_but_keeps_active_cleanup() {
+    let ended_share = Operation {
+        id: "share:a".into(),
+        paths: Vec::new(),
+        state: OperationState::Accepted(Box::new(Share {
+            operation_id: "share:a".into(),
+            created_at_ms: 0,
+            selection: None,
+            omissions: None,
+            state: ShareState::Finished {
+                result: Completion {
+                    outcome: Outcome::Stopped,
+                    stop_reason: StopReason::ShareStopped,
+                    error: String::new(),
+                    cleanup_error: String::new(),
+                },
+                error: None,
+                authorization: None,
+            },
+        })),
+    };
+    let share_ctx = pairing("share:a");
+    for recovery in [Some(SetupRecovery::Continue), Some(SetupRecovery::Cancel)] {
+        let model = Model {
+            operations: vec![ended_share.clone()],
+            setup: Setup::Failed {
+                context: share_ctx.clone(),
+                recovery,
+                suggest_access_key: false,
+                error: Failure::new("setup_failed", "offline"),
+            },
+            ..Model::default()
+        };
+        assert_eq!(model.live_setup(), None, "{recovery:?}");
+    }
+
+    // Active cancellation / failure on an ended share still locks Settings and stays visible.
+    for active in [
+        Setup::Cancelling {
+            context: share_ctx.clone(),
+        },
+        Setup::CancelFailed {
+            context: share_ctx.clone(),
+            error: Failure::new("setup_cancel_failed", "offline"),
+        },
+        Setup::Failed {
+            context: share_ctx.clone(),
+            recovery: Some(SetupRecovery::RetryCancel),
+            suggest_access_key: false,
+            error: Failure::new("setup_cancel_failed", "offline"),
+        },
+    ] {
+        let model = Model {
+            operations: vec![ended_share.clone()],
+            setup: active,
+            ..Model::default()
+        };
+        assert_eq!(model.live_setup(), Some(&share_ctx));
+    }
+
+    // Global paused setups are never tied to an ended share.
+    let global_ctx = pairing("");
+    let global_paused = Model {
+        operations: vec![ended_share],
+        setup: Setup::Failed {
+            context: global_ctx.clone(),
+            recovery: Some(SetupRecovery::Continue),
+            suggest_access_key: false,
+            error: Failure::new("setup_failed", "offline"),
+        },
+        ..Model::default()
+    };
+    assert_eq!(global_paused.live_setup(), Some(&global_ctx));
 }

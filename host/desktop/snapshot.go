@@ -20,7 +20,7 @@ func (a *Application) snapshotLocked() Snapshot {
 	next := Snapshot{
 		SuperShareRedemption: a.redemption.view,
 		SessionID:            a.sessionID, Revision: a.snapshotValue.Revision,
-		Shares: make([]Share, 0, len(a.operations)), Setup: a.setup,
+		Shares:      make([]Share, 0, len(a.operations)),
 		Preferences: a.preferences, Account: a.accountView, SenderTrace: a.deps.senderTrace.state(),
 		ReceiveSession:    a.projectReceiveStageLocked(),
 		Receives:          a.projectReceivesLocked(),
@@ -30,8 +30,12 @@ func (a *Application) snapshotLocked() Snapshot {
 	for _, op := range a.operations {
 		view := a.reconcileAndProjectLocked(op)
 		a.recordOfficialAuthorizationFailureLocked(op, view)
+		if view.State.ended() {
+			a.clearEndedShareSetupLocked(op.id, view.State)
+		}
 		next.Shares = append(next.Shares, view)
 	}
+	next.Setup = a.setup
 	slices.SortFunc(next.Shares, func(left, right Share) int { return cmp.Compare(left.OperationID, right.OperationID) })
 	if next.Revision != 0 && next.SuperShareRedemption == a.snapshotValue.SuperShareRedemption && next.SenderTrace == a.snapshotValue.SenderTrace &&
 		reflect.DeepEqual(next.Shares, a.snapshotValue.Shares) && reflect.DeepEqual(next.Setup, a.snapshotValue.Setup) &&
@@ -82,6 +86,22 @@ func (a *Application) snapshot() Snapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.snapshotLocked()
+}
+
+// Once a share ends, drop any paused setup projection tied to it so Settings
+// does not keep a dead return card, while preserving a.pairings and on-disk
+// checkpoints for resuming by address or cleaning up on shutdown.
+func (a *Application) clearEndedShareSetupLocked(operationID string, shareState ShareState) {
+	if a.setup.OperationID != operationID || !a.setup.pausedPairing() {
+		return
+	}
+	a.deps.log("host.setup_projection_cleared", map[string]any{
+		"setup_id":     a.setup.ID,
+		"operation_id": operationID,
+		"recovery":     string(a.setup.Recovery),
+		"share_state":  string(shareState),
+	})
+	a.setup = SetupView{State: "idle"}
 }
 
 // reconcileAndProjectLocked samples each running task snapshot once so

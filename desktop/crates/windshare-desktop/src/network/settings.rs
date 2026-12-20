@@ -49,7 +49,7 @@ impl Desktop {
 
     pub(crate) fn network_attention_tone(&self, cx: &gpui::App) -> Option<Tone> {
         if let Runtime::Native(session) = &self.runtime
-            && session.model(cx).setup.unfinished()
+            && session.model(cx).live_setup().is_some()
         {
             return Some(Tone::Peach);
         }
@@ -361,20 +361,20 @@ impl Desktop {
         if self.setup_modal_open() {
             return None;
         }
-        let setup = &session.model(cx).setup;
+        let model = session.model(cx);
         let super::SettingsSetupBanner::ReturnToShare(context) =
-            super::settings_setup_banner(setup)?
+            super::settings_setup_banner(model)?
         else {
             return None;
         };
-        // Keep paused pairings reachable even after the settings become editable.
+        // Keep paused pairings reachable while their owning share is still active.
         Some(
             theme
                 .card()
                 .px(px(CARD_PADDING_X))
                 .py(px(CARD_PADDING_Y))
                 .border_color(Tone::Peach.accent(theme))
-                .child(self.setup_return_for_context(theme, setup, context, cx)),
+                .child(self.setup_return_for_context(theme, &model.setup, context, cx)),
         )
     }
 
@@ -385,9 +385,9 @@ impl Desktop {
         if self.setup_modal_open() {
             return None;
         }
-        let setup = &session.model(cx).setup;
+        let model = session.model(cx);
         if !matches!(
-            super::settings_setup_banner(setup),
+            super::settings_setup_banner(model),
             Some(super::SettingsSetupBanner::InlineProgress)
         ) {
             return None;
@@ -398,7 +398,7 @@ impl Desktop {
                 .rounded(px(12.))
                 .bg(theme.inset())
                 .gap(px(10.))
-                .child(self.setup_progress(theme, setup, cx)),
+                .child(self.setup_progress(theme, &model.setup, cx)),
         )
     }
 

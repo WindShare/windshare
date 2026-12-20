@@ -53,7 +53,7 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
         },
         ..Model::default()
     };
-    assert!(settings_visible_setup(&failed.setup).is_none());
+    assert!(settings_visible_setup(&failed).is_none());
     assert!(matches!(
         state.inline_feedback(&failed),
         Some(Err(ref error)) if error.message == "relay unreachable"
@@ -664,40 +664,58 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
 }
 
 #[test]
-fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() {
+fn settings_setup_banner_routes_share_scoped_live_setups_and_ignores_ended_paused_pairings() {
     let mut share_ctx = global_context("setup:20");
     share_ctx.operation_id = "share:1".into();
+    let live_model = |setup| Model {
+        operations: vec![operation_with_state("share:1", blocked_state())],
+        setup,
+        ..Model::default()
+    };
+    let ended_model = |setup| Model {
+        operations: vec![operation_with_state(
+            "share:1",
+            finished_state(Outcome::Stopped),
+        )],
+        setup,
+        ..Model::default()
+    };
 
     // Settled or idle states render no banner.
-    assert_eq!(settings_setup_banner(&Setup::Idle), None);
+    assert_eq!(settings_setup_banner(&live_model(Setup::Idle)), None);
     assert_eq!(
-        settings_setup_banner(&Setup::Finished {
+        settings_setup_banner(&live_model(Setup::Finished {
             context: share_ctx.clone(),
             revocation_pending: false,
-        }),
+        })),
         None
     );
     assert_eq!(
-        settings_setup_banner(&Setup::Cancelled {
+        settings_setup_banner(&live_model(Setup::Cancelled {
             context: share_ctx.clone(),
-        }),
+        })),
         None
     );
-    for settled in [SetupRecovery::Restart, SetupRecovery::Blocked] {
-        let failed = Setup::Failed {
+    for settled in [
+        SetupRecovery::Restart,
+        SetupRecovery::Blocked,
+        SetupRecovery::Replace,
+        SetupRecovery::Revoke,
+    ] {
+        let model = live_model(Setup::Failed {
             context: share_ctx.clone(),
             recovery: Some(settled),
             suggest_access_key: false,
             error: failure("settled"),
-        };
-        assert_eq!(settings_setup_banner(&failed), None);
+        });
+        assert_eq!(settings_setup_banner(&model), None);
     }
 
-    // Global setups and cancellation-blocking share setups stay inline.
-    let global_running = Setup::Running {
+    // Global setups and cancellation-blocking live share setups stay inline.
+    let global_running = live_model(Setup::Running {
         context: global_context("setup:21"),
         step: windshare_host::SetupStep::Discovering,
-    };
+    });
     assert_eq!(
         settings_setup_banner(&global_running),
         Some(SettingsSetupBanner::InlineProgress)
@@ -723,15 +741,16 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
             error: failure("retry cancel"),
         },
     ] {
+        let model = live_model(inline_share);
         assert_eq!(
-            settings_setup_banner(&inline_share),
+            settings_setup_banner(&model),
             Some(SettingsSetupBanner::InlineProgress)
         );
     }
 
-    // Share-scoped unfinished setups that do not require cancellation surface a
-    // return card without adopting the setup into Settings' inline feedback.
-    let share_running = Setup::Running {
+    // Live share-scoped setups that do not require cancellation surface a return
+    // card without adopting the setup into Settings' inline feedback.
+    let share_running = live_model(Setup::Running {
         context: share_ctx.clone(),
         step: windshare_host::SetupStep::AwaitingApproval {
             retrying: false,
@@ -743,7 +762,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
                 service_login: None,
             }),
         },
-    };
+    });
     assert!(settings_visible_setup(&share_running).is_none());
     assert_eq!(
         settings_setup_banner(&share_running),
@@ -755,16 +774,64 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
         Some(SetupRecovery::Unknown),
         None,
     ] {
-        let share_failed = Setup::Failed {
+        let model = live_model(Setup::Failed {
             context: share_ctx.clone(),
             recovery,
             suggest_access_key: false,
             error: failure("interrupted"),
-        };
-        assert!(settings_visible_setup(&share_failed).is_none());
+        });
+        assert!(settings_visible_setup(&model).is_none());
         assert_eq!(
-            settings_setup_banner(&share_failed),
+            settings_setup_banner(&model),
             Some(SettingsSetupBanner::ReturnToShare(&share_ctx))
+        );
+    }
+
+    // Once the owning share has ended (stopped, finished, or locally fenced),
+    // paused pairings clear out of Settings while active cleanup remains inline.
+    for recovery in [
+        Some(SetupRecovery::Continue),
+        Some(SetupRecovery::Cancel),
+        Some(SetupRecovery::Unknown),
+        None,
+    ] {
+        let paused = Setup::Failed {
+            context: share_ctx.clone(),
+            recovery,
+            suggest_access_key: false,
+            error: failure("paused"),
+        };
+        assert_eq!(settings_setup_banner(&ended_model(paused.clone())), None);
+        let mut locally_stopping = live_model(paused);
+        locally_stopping
+            .stopping_operations
+            .insert("share:1".into());
+        assert_eq!(settings_setup_banner(&locally_stopping), None);
+    }
+
+    for active_on_ended in [
+        Setup::Cancelling {
+            context: share_ctx.clone(),
+        },
+        Setup::CancelFailed {
+            context: share_ctx.clone(),
+            error: failure("cancel failed"),
+        },
+        Setup::Failed {
+            context: share_ctx.clone(),
+            recovery: Some(SetupRecovery::RetryCancel),
+            suggest_access_key: false,
+            error: failure("retry cancel"),
+        },
+        Setup::Running {
+            context: share_ctx,
+            step: windshare_host::SetupStep::Discovering,
+        },
+    ] {
+        let model = ended_model(active_on_ended);
+        assert_eq!(
+            settings_setup_banner(&model),
+            Some(SettingsSetupBanner::InlineProgress)
         );
     }
 }

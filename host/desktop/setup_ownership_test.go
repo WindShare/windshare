@@ -212,3 +212,153 @@ func TestParkedCleanupCannotOverwriteAnotherFormOrLoseLocalFailure(t *testing.T)
 		t.Fatal("failed local cleanup was not retried on shutdown", err)
 	}
 }
+
+func TestStoppedShareClearsPausedSetupProjectionWhilePreservingPairing(t *testing.T) {
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	var cancels atomic.Int32
+	relayA := relayWithUnconfirmedInstallation(t, &cancels)
+	app := pairingApp(t, store, relaysetup.Dependencies{})
+	blockedPairingShare(t, app, "share:1")
+
+	if r := app.execute(pairingRequest("pause-a", "share:1", relayA.URL, "")); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	app.work.Wait()
+	paused := app.snapshot().Setup
+	if paused.State != "failed" || paused.Recovery != relaysetup.RecoveryContinue || paused.OperationID != "share:1" {
+		t.Fatalf("expected paused share setup, got %+v", paused)
+	}
+
+	task := &fakeShare{
+		id:      "engine:stopped",
+		state:   engine.ShareSnapshot{State: engine.TaskRunning},
+		events:  make(chan engine.Observation, 1),
+		changed: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	prevClose := app.deps.close
+	app.deps.close = func(ctx context.Context) error {
+		task.finish()
+		return prevClose(ctx)
+	}
+	app.deps.start = func(context.Context, engine.ShareRequest) (shareTask, error) { return task, nil }
+	if r := app.execute(Request{Command: "resume", OperationID: "share:1"}); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	awaitShare(t, app, "share:1", func(s Share) bool { return s.State == Preparing })
+	task.mu.Lock()
+	task.state.Ready.Frontend = "https://front.example"
+	task.mu.Unlock()
+	task.ready()
+	awaitShare(t, app, "share:1", func(s Share) bool { return s.State == Sharing })
+	if got := app.snapshot().Setup; got.State != "failed" || got.OperationID != "share:1" {
+		t.Fatalf("active share cleared paused setup too early: %+v", got)
+	}
+
+	stopReply := app.execute(Request{Command: "stop", TaskID: string(task.ID())})
+	if stopReply.Error != nil {
+		t.Fatal(stopReply.Error)
+	}
+	if stopReply.Snapshot == nil || stopReply.Snapshot.Setup.State != "idle" {
+		t.Fatalf("stopping share kept stale paused setup projection: %+v", stopReply.Snapshot)
+	}
+	task.finish()
+	awaitShare(t, app, "share:1", func(s Share) bool { return s.State == Finished })
+	if got := app.snapshot().Setup; got.State != "idle" {
+		t.Fatalf("finished share kept paused setup projection: %+v", got)
+	}
+
+	// Disk checkpoint and session pairing ownership remain intact so Settings can resume directly.
+	saved, err := (relaysetup.FileStore{Settings: store}).Load()
+	if err != nil || saved.PendingFor(relayA.URL) == nil || saved.PendingFor(relayA.URL).OperationID != paused.receipt.OperationID {
+		t.Fatalf("stopping share discarded on-disk pairing: err=%v pending=%+v", err, saved.PendingFor(relayA.URL))
+	}
+	if r := app.execute(pairingRequest("resume-a", "", relayA.URL, "")); r.Error != nil {
+		t.Fatal(r.Error)
+	}
+	app.work.Wait()
+	resumed := app.snapshot().Setup
+	if resumed.receipt.OperationID != paused.receipt.OperationID || resumed.receipt.ResumeCount != 1 {
+		t.Fatalf("resuming after stopped share did not reuse pairing: %+v", resumed)
+	}
+	if err := app.close().Err; err != nil || cancels.Load() != 0 {
+		t.Fatalf("shutdown revoked preserved claimed pairing: err=%v cancels=%d", err, cancels.Load())
+	}
+}
+
+func TestEndedSharePreservesNonPausedSetupStatesAndOtherScopes(t *testing.T) {
+	t.Run("cancel_revocation_pending_preserved", func(t *testing.T) {
+		app, _, _ := fixture(t)
+		blockedPairingShare(t, app, "share:1")
+		app.deps.setup = func(_ context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
+			return SetupResult{receipt: relaysetup.PairingReceipt{OperationID: "pending"}, RelayURL: input.RelayURL}, errors.New("offline")
+		}
+		app.deps.stopSetup = func(_ context.Context, _ relaysetup.PairingReceipt, _ relaysetup.StopReason) error {
+			return relaysetup.ErrRevocationPending
+		}
+		if r := app.execute(pairingRequest("pause", "share:1", "https://relay.example", "")); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		if r := app.execute(Request{Command: "cancel", OperationID: "share:1"}); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		got := app.snapshot().Setup
+		if got.State != "failed" || got.Recovery != relaysetup.RecoveryRevoke {
+			t.Fatalf("ended share wiped revocation-pending outcome: %+v", got)
+		}
+	})
+
+	t.Run("cancel_settled_preserved", func(t *testing.T) {
+		app, _, _ := fixture(t)
+		blockedPairingShare(t, app, "share:1")
+		app.deps.setup = func(_ context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
+			return SetupResult{receipt: relaysetup.PairingReceipt{OperationID: "pending"}, RelayURL: input.RelayURL}, errors.New("offline")
+		}
+		if r := app.execute(pairingRequest("pause", "share:1", "https://relay.example", "")); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		if r := app.execute(Request{Command: "cancel", OperationID: "share:1"}); r.Error != nil {
+			t.Fatal(r.Error)
+		}
+		app.work.Wait()
+		if got := app.snapshot().Setup; got.State != "cancelled" {
+			t.Fatalf("ended share wiped cancelled outcome: %+v", got)
+		}
+	})
+
+	t.Run("global_and_other_share_paused_setups_preserved", func(t *testing.T) {
+		for _, owner := range []string{"", "share:2"} {
+			app, task, _ := fixture(t)
+			if owner != "" {
+				blockedPairingShare(t, app, owner)
+			}
+			app.deps.start = func(context.Context, engine.ShareRequest) (shareTask, error) { return task, nil }
+			app.deps.setup = func(_ context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
+				return SetupResult{receipt: relaysetup.PairingReceipt{OperationID: "pending"}, RelayURL: input.RelayURL}, errors.New("offline")
+			}
+			if r := app.execute(pairingRequest("pause", owner, "https://relay.example", "")); r.Error != nil {
+				t.Fatal(r.Error)
+			}
+			app.work.Wait()
+			req := createRequest()
+			req.OperationID = "share:1"
+			if r := app.execute(req); r.Error != nil {
+				t.Fatal(r.Error)
+			}
+			awaitShare(t, app, "share:1", func(s Share) bool { return s.State == Preparing })
+			task.ready()
+			awaitShare(t, app, "share:1", func(s Share) bool { return s.State == Sharing })
+			if r := app.execute(Request{Command: "stop", TaskID: string(task.ID())}); r.Error != nil {
+				t.Fatal(r.Error)
+			}
+			task.finish()
+			awaitShare(t, app, "share:1", func(s Share) bool { return s.State == Finished })
+			if got := app.snapshot().Setup; got.State != "failed" || got.OperationID != owner {
+				t.Fatalf("stopping unrelated share cleared owner=%q setup: %+v", owner, got)
+			}
+		}
+	})
+}

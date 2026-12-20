@@ -15,6 +15,10 @@ use windshare_host::{
 };
 use windshare_ui::Icon;
 
+#[cfg(test)]
+#[path = "dialog_host_tests.rs"]
+mod tests;
+
 pub(super) struct RelayTarget {
     pub operation: RelayOperation,
     pub url: String,
@@ -97,23 +101,59 @@ pub struct OtherRunningSetup {
     pub share_name: Option<String>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RelayAction {
     Connect,
     ReplacePairing(String),
+    CancelFirst,
+}
+
+fn relay_action_for(
+    setup: &Setup,
+    operation_id: &str,
+    page: SetupPage,
+    relay_url: &str,
+    access_key: &str,
+) -> RelayAction {
+    let matches = |ctx: &windshare_host::SetupContext| {
+        ctx.operation_id == operation_id
+            && ctx.relay_operation.is_some_and(|operation| {
+                page == SetupPage::Relay(operation) && relay_url == ctx.relay_url
+            })
+    };
+    // Submitting the same relay while it requires cancellation would overwrite
+    // RecoveryCancel with RecoveryBlocked and hide the Cancel setup action.
+    if setup.requires_cancellation() && setup.context().is_some_and(matches) {
+        return RelayAction::CancelFirst;
+    }
+    let Some(pairing) = setup.resumable_pairing() else {
+        return RelayAction::Connect;
+    };
+    if !matches(pairing) || access_key.is_empty() {
+        return RelayAction::Connect;
+    }
+    RelayAction::ReplacePairing(pairing.id.clone())
+}
+
+fn keeps_in_flight(model: &Model, setup_id: &str) -> bool {
+    if matches!(
+        &model.setup_request,
+        windshare_host::SetupRequest::Pending { id, .. } if id == setup_id
+    ) {
+        return true;
+    }
+    model.setup.has_active_work() && model.setup.context().is_some_and(|ctx| ctx.id == setup_id)
 }
 
 impl SetupDialog {
     pub(super) fn relay_action(&self, cx: &App) -> RelayAction {
-        let Some(pairing) = self.setup(cx).resumable_pairing() else {
-            return RelayAction::Connect;
-        };
-        if !self.matches_setup_relay(pairing, cx)
-            || self.access_key.read(cx).value().trim().is_empty()
-        {
-            return RelayAction::Connect;
-        }
-        RelayAction::ReplacePairing(pairing.id.clone())
+        relay_action_for(
+            self.setup(cx),
+            self.operation_id(),
+            self.page,
+            self.relay.read(cx).value().trim(),
+            self.access_key.read(cx).value().trim(),
+        )
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
@@ -138,6 +178,7 @@ impl SetupDialog {
                 }
                 let access_key = self.access_key.read(cx).value().trim().to_owned();
                 let access = match self.relay_action(cx) {
+                    RelayAction::CancelFirst => return,
                     RelayAction::ReplacePairing(replace_setup_id) => RelayAccess::ReplacePairing {
                         replace_setup_id,
                         access_key,
@@ -409,7 +450,17 @@ impl SetupDialog {
                 false
             }
             None => {
-                self.in_flight = Some(tracked);
+                if keeps_in_flight(model, &tracked.id) {
+                    self.in_flight = Some(tracked);
+                } else {
+                    tracing::debug!(
+                        event = "desktop.setup_dialog_tracking_released",
+                        session_id = ?model.session_id,
+                        setup_id = %tracked.id,
+                        host_setup_id = model.setup.context().map(|ctx| ctx.id.as_str()),
+                        paused = model.setup.is_paused_pairing(),
+                    );
+                }
                 false
             }
         }
@@ -469,7 +520,7 @@ pub(super) fn dialog_close_action(
 
 pub(super) fn setup_shows_progress(setup: &Setup) -> bool {
     let connecting = setup.context().is_some_and(|ctx| !ctx.relay_url.is_empty());
-    setup.busy() && connecting || (!setup.can_configure() && setup.requires_cancellation())
+    setup.busy() && connecting || (setup.has_active_work() && setup.requires_cancellation())
 }
 
 pub(super) fn other_running_for_model(

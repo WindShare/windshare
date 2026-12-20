@@ -70,27 +70,28 @@ fn setup_finished_feedback(model: &Model) -> Option<Text> {
     }
 }
 
-fn settings_visible_setup(setup: &Setup) -> Option<&SetupContext> {
-    setup.context().filter(|ctx| {
-        setup.unfinished() && (ctx.operation_id.is_empty() || setup.requires_cancellation())
-    })
+fn settings_visible_setup(model: &Model) -> Option<&SetupContext> {
+    let ctx = model.live_setup()?;
+    (ctx.operation_id.is_empty()
+        || model.setup.requires_cancellation()
+        || model.is_operation_ended(&ctx.operation_id))
+    .then_some(ctx)
 }
 
-/// Share-scoped failures keep their return path after the form becomes editable.
+/// Live share-scoped setups keep their return path while the share is still
+/// active, whereas active cancellation/cleanup on an ended share stays inline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsSetupBanner<'a> {
     InlineProgress,
     ReturnToShare(&'a SetupContext),
 }
 
-fn settings_setup_banner(setup: &Setup) -> Option<SettingsSetupBanner<'_>> {
-    if !setup.unfinished() {
-        return None;
-    }
-    if settings_visible_setup(setup).is_some() {
+fn settings_setup_banner(model: &Model) -> Option<SettingsSetupBanner<'_>> {
+    let ctx = model.live_setup()?;
+    if settings_visible_setup(model).is_some() {
         return Some(SettingsSetupBanner::InlineProgress);
     }
-    setup.context().map(SettingsSetupBanner::ReturnToShare)
+    Some(SettingsSetupBanner::ReturnToShare(ctx))
 }
 
 pub fn relay_removed_toast(previous: &Model, current: &Model) -> Option<Text> {
@@ -153,7 +154,7 @@ impl NetworkSettingsState {
             SetupRequest::Pending {
                 id, operation_id, ..
             } if operation_id.is_empty() => Some(id.as_str()),
-            _ => settings_visible_setup(&model.setup).map(|context| context.id.as_str()),
+            _ => settings_visible_setup(model).map(|context| context.id.as_str()),
         }?;
         if self.inline_request_id.as_deref() == Some(active_id) {
             return None;

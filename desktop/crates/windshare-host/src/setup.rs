@@ -170,19 +170,49 @@ impl Setup {
         matches!(self, Self::Running { .. } | Self::Cancelling { .. })
     }
 
-    pub const fn unfinished(&self) -> bool {
-        match self {
-            Self::Running { .. } | Self::Cancelling { .. } | Self::CancelFailed { .. } => true,
-            Self::Failed { recovery, .. } => !matches!(
-                recovery,
-                Some(
-                    SetupRecovery::Restart
-                        | SetupRecovery::Blocked
-                        | SetupRecovery::Replace
-                        | SetupRecovery::Revoke
+    /// True while a setup or cancellation is running or failed to cancel and
+    /// therefore still locks configuration and blocks quiet shutdown.
+    pub const fn has_active_work(&self) -> bool {
+        self.busy()
+            || matches!(
+                self,
+                Self::CancelFailed { .. }
+                    | Self::Failed {
+                        recovery: Some(SetupRecovery::RetryCancel),
+                        ..
+                    }
+            )
+    }
+
+    /// True when a pairing is paused on disk without locking other relays or
+    /// requiring quit confirmation.
+    pub const fn is_paused_pairing(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed { recovery, .. }
+                if !matches!(
+                    recovery,
+                    Some(
+                        SetupRecovery::Restart
+                            | SetupRecovery::Blocked
+                            | SetupRecovery::Replace
+                            | SetupRecovery::Revoke
+                            | SetupRecovery::RetryCancel
+                    )
                 )
-            ),
-            _ => false,
+        )
+    }
+
+    /// True once the setup has reached a terminal outcome that neither locks
+    /// configuration nor remains paused as an active pairing.
+    pub const fn is_settled(&self) -> bool {
+        match self {
+            Self::Finished { .. } | Self::Cancelled { .. } => true,
+            Self::Failed { .. } => !self.has_active_work() && !self.is_paused_pairing(),
+            Self::Idle
+            | Self::Running { .. }
+            | Self::Cancelling { .. }
+            | Self::CancelFailed { .. } => false,
         }
     }
 
@@ -209,18 +239,10 @@ impl Setup {
         }
     }
 
-    // A saved pairing can still be retried or cancelled without reserving
+    // A paused pairing can still be retried or cancelled without reserving
     // the session for its original share or preventing edits to other relays.
     pub const fn can_configure(&self) -> bool {
-        !self.busy()
-            && !matches!(
-                self,
-                Self::CancelFailed { .. }
-                    | Self::Failed {
-                        recovery: Some(SetupRecovery::RetryCancel),
-                        ..
-                    }
-            )
+        !self.has_active_work()
     }
 
     /// The owning share and the global settings dialog can handle the setup

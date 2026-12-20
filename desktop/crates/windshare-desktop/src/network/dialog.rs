@@ -181,8 +181,7 @@ impl SetupDialog {
 
     pub(super) fn shows_setup_failure(&self, cx: &App) -> bool {
         let setup = self.setup(cx);
-        setup.unfinished()
-            && !setup.busy()
+        setup.is_paused_pairing()
             && setup
                 .context()
                 .is_some_and(|ctx| self.matches_setup_relay(ctx, cx))

@@ -247,7 +247,8 @@ fn cancel_setup_ignores_stale_failure_until_acknowledged() {
     let model = shared.model.lock().unwrap();
     assert_eq!(model.setup_request, crate::SetupRequest::Idle);
     assert!(!model.setup_pending());
-    assert!(model.setup.unfinished());
+    assert!(model.setup.has_active_work());
+    assert!(!model.setup.is_settled());
     assert_eq!(model.setup_settlement("setup:1"), None);
 }
 
