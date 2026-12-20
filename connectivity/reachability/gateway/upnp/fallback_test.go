@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -44,7 +44,7 @@ func TestUPnPAlternatePortLifecycle(t *testing.T) {
 			req.Endpoint.Protocol = r.TCP
 			var adds, verifications, deletes, anys int
 			var checked, assigned string
-			client := UPnP{Service: service(kind), HTTP: func(httpReq *http.Request) (*http.Response, error) {
+			client := Client{Service: service(kind), HTTP: func(httpReq *http.Request) (*http.Response, error) {
 				action, args := readSOAPRequest(t, httpReq)
 				port := args["NewExternalPort"]
 				if action != "GetExternalIPAddress" && args["NewProtocol"] != "TCP" {
@@ -153,7 +153,7 @@ func TestAutoUPnPFallbackOnlyOnExplicitRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testUPnPRoute()
 			var actions []string
-			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+			auto := Auto{Gateway: route.gateway, Egress: route.egress,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(tc.kind), service(WANPPP)})
 					return nil
@@ -213,7 +213,7 @@ func TestAutoUPnPContinuesAfterExplicitRejection(t *testing.T) {
 			alternative := service(WANPPP)
 			alternative.URL = "http://192.168.1.1/ppp"
 			used, failed := false, false
-			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+			auto := Auto{Gateway: route.gateway, Egress: route.egress,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(WANIPv1), alternative})
 					return nil
@@ -254,7 +254,7 @@ func TestUPnPRenewalRejectionNeverMovesPort(t *testing.T) {
 		{"http 404", func() *http.Response { return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client := UPnP{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
+			client := Client{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, _ := readSOAPRequest(t, req)
 				if action == "AddAnyPortMapping" {
 					return soapReply(req, "<NewReservedPort>53535</NewReservedPort>"), nil
@@ -286,7 +286,7 @@ func TestUPnPAlternatePortInvalidLeaseCleanup(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var installed, deleted string
-	client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+	client := Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 		action, args := readSOAPRequest(t, req)
 		switch action {
 		case "GetExternalIPAddress":
@@ -342,7 +342,7 @@ func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
 			other := service(WANPPP)
 			other.URL = "http://192.168.1.1/ppp"
 			remaining := tc.rejections
-			client := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+			client := Auto{Gateway: route.gateway, Egress: route.egress,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(tc.serviceType), other})
 					return nil
@@ -370,7 +370,7 @@ func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
 
 func TestUPnPAddAnyOptionalNotImplementedFallsBackToFixedPort(t *testing.T) {
 	var actions []string
-	client := UPnP{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
+	client := Client{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
 		action, _ := readSOAPRequest(t, req)
 		actions = append(actions, action)
 		if action == "AddAnyPortMapping" {
@@ -420,7 +420,7 @@ func TestAutoUPnPServiceRejectionDiscardsCachedService(t *testing.T) {
 			var mu sync.Mutex
 			var phase int
 			var primaryPostFailure []string
-			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+			auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{primary, backup})
 					return nil

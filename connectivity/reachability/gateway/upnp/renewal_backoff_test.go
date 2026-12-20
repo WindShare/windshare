@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -20,7 +20,7 @@ func TestUPnPUnconfirmedPinholeExpiry(t *testing.T) {
 			expires := createdAt.Add(r.DefaultLeaseTTL)
 			var updates []int
 			var creates, deletes int
-			auto := &AutoUPnP{
+			auto := &Auto{
 				Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(WANIPv6Firewall)})

@@ -1,10 +1,11 @@
-package gateway
+package upnp
 
 import (
 	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
@@ -12,6 +13,10 @@ import (
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
+
+func request() r.Request {
+	return r.Request{Endpoint: r.Endpoint{Generation: 1, Egress: "7", Local: netip.MustParseAddrPort("192.168.1.2:4000"), Protocol: r.UDP}, Lifetime: 120 * time.Second}
+}
 
 func soapEnvelope(body string) *http.Response {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("<Envelope><Body>" + body + "</Body></Envelope>"))}
@@ -30,7 +35,7 @@ func TestUPnPMappingLifecycle(t *testing.T) {
 	for _, kind := range []string{WANIPv1, WANIPv2, WANPPP} {
 		req := request()
 		var actions []string
-		client := &UPnP{Service: service(kind), HTTP: func(req *http.Request) (*http.Response, error) {
+		client := &Client{Service: service(kind), HTTP: func(req *http.Request) (*http.Response, error) {
 			action := req.Header.Get("SOAPAction")
 			actions = append(actions, action)
 			body, err := io.ReadAll(req.Body)
@@ -82,7 +87,7 @@ func TestUPnPPinholeWildcardRestrictedLifecycle(t *testing.T) {
 			req.Scope.Remote = netip.MustParseAddrPort(remote)
 		}
 		var actions []string
-		client := &UPnP{Service: service(WANIPv6Firewall), HTTP: func(httpReq *http.Request) (*http.Response, error) {
+		client := &Client{Service: service(WANIPv6Firewall), HTTP: func(httpReq *http.Request) (*http.Response, error) {
 			action := httpReq.Header.Get("SOAPAction")
 			actions = append(actions, action)
 			if strings.Contains(action, "GetFirewallStatus") {
@@ -119,7 +124,7 @@ func TestUPnPPinholeWildcardRestrictedLifecycle(t *testing.T) {
 func TestUPnPPermanentAndMalformedRejected(t *testing.T) {
 	req := request()
 	deleted := false
-	client := &UPnP{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
+	client := &Client{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
 		action := req.Header.Get("SOAPAction")
 		switch {
 		case strings.Contains(action, "GetExternalIPAddress"):
@@ -187,5 +192,28 @@ func TestXMLBoundsAndControlURLs(t *testing.T) {
 		if fmt.Sprint(mappingArgs(req, 55000)["NewExternalPort"]) != "55000" {
 			t.Fatal("port")
 		}
+	}
+}
+
+func TestSOAPHTTPDoesNotFollowRedirectOrUseProxy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/redirect" {
+			http.Redirect(w, req, "http://8.8.8.8/control", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte("<Envelope><Body><GetExternalIPAddressResponse><NewExternalIPAddress>8.8.8.8</NewExternalIPAddress></GetExternalIPAddressResponse></Body></Envelope>"))
+	}))
+	defer server.Close()
+	req := request()
+	req.Endpoint.Local = netip.MustParseAddrPort("127.0.0.1:4000")
+	u := &Client{Service: Service{URL: server.URL, Gateway: netip.MustParseAddr("127.0.0.1"), Egress: "7", Type: WANIPv1}}
+	result, err := u.call(context.Background(), req, "GetExternalIPAddress", nil)
+	if err != nil || result["NewExternalIPAddress"] != "8.8.8.8" {
+		t.Fatal(result, err)
+	}
+	u.Service.URL = server.URL + "/redirect"
+	if _, err = u.call(context.Background(), req, "GetExternalIPAddress", nil); err == nil {
+		t.Fatal("redirect accepted")
 	}
 }

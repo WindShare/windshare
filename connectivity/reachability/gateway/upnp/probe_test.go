@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -46,7 +46,7 @@ func TestAutoUPnPCachedProbeBudget(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				route := testUPnPRoute()
 				var scans, probes, writes, verifications atomic.Int32
-				auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+				auto := Auto{Gateway: route.gateway, Egress: route.egress,
 					discover: func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						delay := tc.rediscovery
 						if scans.Add(1) == 1 {
@@ -111,10 +111,10 @@ func TestAutoUPnPCachedProbeBudget(t *testing.T) {
 
 // Prime the confirmed service through a normal installation. Each test can
 // then control the warm request without timing the cache setup.
-func primedUPnP(t *testing.T) *AutoUPnP {
+func primedUPnP(t *testing.T) *Auto {
 	t.Helper()
 	route := testUPnPRoute()
-	auto := &AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+	auto := &Auto{Gateway: route.gateway, Egress: route.egress,
 		discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 			publish([]Service{service(WANIPv1)})
 			return nil
@@ -194,7 +194,7 @@ func TestAutoUPnPColdProbeScheduling(t *testing.T) {
 					second.URL += "/backup"
 				}
 				var calls, stopped atomic.Int32
-				auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						publish([]Service{first, first, second})
 						return nil
@@ -232,7 +232,7 @@ func TestAutoUPnPReusesFreedProbeSlot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		route := testUPnPRoute()
 		var active, reads atomic.Int32
-		auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+		auto := Auto{Gateway: route.gateway, Egress: route.egress,
 			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 				publish([]Service{service(WANIPv2), service(WANIPv1), service(WANPPP)})
 				return nil

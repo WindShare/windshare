@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"cmp"
@@ -11,7 +11,10 @@ import (
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
-const upnpServiceTTL = time.Minute
+const (
+	upnpServiceTTL       = time.Minute
+	maxRouteCacheEntries = 16
+)
 
 type upnpRoute struct {
 	generation     uint64
@@ -94,7 +97,7 @@ func (c *upnpCache) open(route upnpRoute, local netip.Addr, protocol r.Protocol)
 				delete(c.entries, key)
 			}
 		}
-		if len(c.entries) >= MaxDiscoveryEntries {
+		if len(c.entries) >= maxRouteCacheEntries {
 			return nil, r.ErrCapacity
 		}
 		if c.entries == nil {

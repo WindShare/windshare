@@ -8,7 +8,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability"
-	"github.com/windshare/windshare/connectivity/reachability/gateway"
+	"github.com/windshare/windshare/connectivity/reachability/gateway/upnp"
 	"github.com/windshare/windshare/connectivity/throughput"
 )
 
@@ -33,7 +33,7 @@ func TestDiagnosticDistinguishesUsefulWorkFromNetworkDemand(t *testing.T) {
 }
 
 func TestDiagnosticPreservesSOAPFailureDuringCleanup(t *testing.T) {
-	fault := &gateway.SOAPFault{Action: "GetSpecificPortMappingEntry", StatusCode: 500, Code: 714}
+	fault := &upnp.SOAPFault{Action: "GetSpecificPortMappingEntry", StatusCode: 500, Code: 714}
 	event := reachability.Event{Kind: "lease-failed", Error: errors.Join(fault, reachability.ErrLeaseLost)}
 	record := (Observation{Reachability: &event}).DiagnosticRecord()
 	detail := record.Payload().Get("reachability")

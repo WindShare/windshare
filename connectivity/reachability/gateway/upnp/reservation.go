@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -75,7 +75,7 @@ type mappingWrite struct {
 	err error
 }
 
-func (u *UPnP) addMapping(ctx context.Context, request r.Request, action string, port uint16) mappingWrite {
+func (u *Client) addMapping(ctx context.Context, request r.Request, action string, port uint16) mappingWrite {
 	args := mappingArgs(request, port)
 	result, err := u.call(ctx, request, action, args)
 	if action == "AddAnyPortMapping" {
@@ -98,7 +98,7 @@ func (u *UPnP) addMapping(ctx context.Context, request r.Request, action string,
 	}
 }
 
-func (u *UPnP) reservePort(ctx context.Context, request r.Request) mappingWrite {
+func (u *Client) reservePort(ctx context.Context, request r.Request) mappingWrite {
 	port := request.Endpoint.Local.Port()
 	if u.Service.Type == WANIPv2 {
 		write := u.addMapping(ctx, request, "AddAnyPortMapping", port)

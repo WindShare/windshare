@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"bytes"
@@ -113,7 +113,7 @@ func gatewayHTTP(local netip.Addr) (*http.Client, *http.Transport) {
 	client := &http.Client{Transport: transport, Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return client, transport
 }
-func (u *UPnP) call(ctx context.Context, request r.Request, action string, args map[string]string) (map[string]string, error) {
+func (u *Client) call(ctx context.Context, request r.Request, action string, args map[string]string) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
 	}
@@ -164,4 +164,23 @@ func (u *UPnP) call(ctx context.Context, request r.Request, action string, args 
 	}
 	defer response.Body.Close()
 	return decodeSOAPResponse(response, action, u.Service.Type)
+}
+
+// SOAP argument order follows the UPnP service action schema; alphabetical
+// maps work with permissive devices but fail on conforming ordered decoders.
+func soapArgumentOrder(action string) []string {
+	switch action {
+	case "AddPortMapping", "AddAnyPortMapping":
+		return []string{"NewRemoteHost", "NewExternalPort", "NewProtocol", "NewInternalPort", "NewInternalClient", "NewEnabled", "NewPortMappingDescription", "NewLeaseDuration"}
+	case "GetSpecificPortMappingEntry", "DeletePortMapping":
+		return []string{"NewRemoteHost", "NewExternalPort", "NewProtocol"}
+	case "AddPinhole":
+		return []string{"RemoteHost", "RemotePort", "InternalClient", "InternalPort", "Protocol", "LeaseTime"}
+	case "UpdatePinhole":
+		return []string{"UniqueID", "NewLeaseTime"}
+	case "DeletePinhole":
+		return []string{"UniqueID"}
+	default:
+		return nil
+	}
 }

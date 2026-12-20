@@ -5,8 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"testing"
 	"testing/synctest"
@@ -39,28 +37,6 @@ func TestDatagramExchangeLocalSourceAndCancellation(t *testing.T) {
 	stop()
 	if _, err = DatagramExchange(cancelled, netip.MustParseAddr("127.0.0.1"), server.LocalAddr().(*net.UDPAddr).AddrPort(), nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-canceled dial: %v", err)
-	}
-}
-func TestSOAPHTTPDoesNotFollowRedirectOrUseProxy(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path == "/redirect" {
-			http.Redirect(w, req, "http://8.8.8.8/control", http.StatusFound)
-			return
-		}
-		w.Header().Set("Content-Type", "text/xml")
-		_, _ = w.Write([]byte("<Envelope><Body><GetExternalIPAddressResponse><NewExternalIPAddress>8.8.8.8</NewExternalIPAddress></GetExternalIPAddressResponse></Body></Envelope>"))
-	}))
-	defer server.Close()
-	req := request()
-	req.Endpoint.Local = netip.MustParseAddrPort("127.0.0.1:4000")
-	u := &UPnP{Service: Service{URL: server.URL, Gateway: netip.MustParseAddr("127.0.0.1"), Egress: "7", Type: WANIPv1}}
-	result, err := u.call(context.Background(), req, "GetExternalIPAddress", nil)
-	if err != nil || result["NewExternalIPAddress"] != "8.8.8.8" {
-		t.Fatal(result, err)
-	}
-	u.Service.URL = server.URL + "/redirect"
-	if _, err = u.call(context.Background(), req, "GetExternalIPAddress", nil); err == nil {
-		t.Fatal("redirect accepted")
 	}
 }
 

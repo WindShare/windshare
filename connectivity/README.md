@@ -12,7 +12,7 @@
 | `nativepeer/`, `pionpeer/` | Native resource ownership and fixed-socket Pion `PeerConnection` adaptation |
 | `networkstate/` | Address and egress route snapshots with generation tracking |
 | `socketauthority/` | Bounded, independent per-path UDP/TCP socket ownership and leases |
-| `reachability/`, `reachability/gateway/` | Gateway port-mapping leases and reachability refresh |
+| `reachability/`, `reachability/gateway/`, `reachability/gateway/upnp/` | Gateway port-mapping leases, PCP/NAT-PMP/UPnP clients, and reachability refresh |
 | `iceconfig/`, `icepolicy/` | Immutable ICE inputs and candidate/endpoint selection policy |
 | `turnsession/` | Demand-driven TURN offer coordination and sender-side credential grants |
 | `relayplan/` | Bounded deterministic relay candidate selection |

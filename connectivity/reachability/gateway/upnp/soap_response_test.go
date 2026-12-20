@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -39,7 +39,7 @@ func TestUPnPRejectsAmbiguousWriteResponses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testUPnPRoute()
 			var writes int
-			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+			auto := Auto{Gateway: route.gateway, Egress: route.egress,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(WANIPv2), service(WANPPP)})
 					return nil
@@ -80,7 +80,7 @@ func TestUPnPNamespacedFaultAndFallbackObservation(t *testing.T) {
 	const address = "<s:Envelope xmlns:s=\"" + soapNamespace + "\"><s:Body><u:GetExternalIPAddressResponse xmlns:u=\"" + WANIPv2 + "\"><NewExternalIPAddress>8.8.8.8</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"
 	var events []r.Event
 	route := testUPnPRoute()
-	auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+	auto := Auto{Gateway: route.gateway, Egress: route.egress,
 		Observe: func(event r.Event) { events = append(events, event) },
 		discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 			publish([]Service{service(WANIPv2)})
@@ -231,7 +231,7 @@ func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
 
 	t.Run("create renew delete with no-slash envelope v1 namespace and empty delete", func(t *testing.T) {
 		var deletes int
-		client := &UPnP{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
+		client := &Client{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
 			action, _ := readSOAPRequest(t, req)
 			switch action {
 			case "GetExternalIPAddress":
@@ -267,7 +267,7 @@ func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
 		backup := service(WANPPP)
 		backup.URL = "http://192.168.1.1/backup"
 		var deletedPrimary bool
-		auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+		auto := Auto{Gateway: route.gateway, Egress: route.egress,
 			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 				publish([]Service{service(WANIPv2), backup})
 				return nil

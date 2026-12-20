@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -36,7 +36,7 @@ func TestUPnPAlternateRequiresConfirmedVacancy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var actions []string
-			client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+			client := Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, args := readSOAPRequest(t, req)
 				actions = append(actions, action)
 				switch action {
@@ -85,7 +85,7 @@ func TestAutoUPnPUnsentCreation(t *testing.T) {
 			}
 			backup.URL = "http://192.168.1.1:8081/backup"
 			var attempts int
-			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+			auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(tc.serviceType), backup})
 					return nil
@@ -155,7 +155,7 @@ func TestAutoUPnPReconcilesUncertainFixedPort(t *testing.T) {
 			route := testUPnPRoute()
 			var actions []string
 			var description string
-			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+			auto := Auto{Gateway: route.gateway, Egress: route.egress,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(WANIPv1), service(WANPPP)})
 					return nil
@@ -219,7 +219,7 @@ func TestUPnPUnconfirmedRenewalRequiresFreshEvidence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var previous, current string
 			var actions []string
-			client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+			client := Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, args := readSOAPRequest(t, req)
 				actions = append(actions, action)
 				switch action {
@@ -275,7 +275,7 @@ func TestUPnPRetainedMappingCleanup(t *testing.T) {
 			var actions []string
 			var originalMarker string
 			duration := "120"
-			client := &UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+			client := &Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, args := readSOAPRequest(t, req)
 				actions = append(actions, action)
 				switch action {
@@ -365,7 +365,7 @@ func TestUPnPAcknowledgedRenewalCleanup(t *testing.T) {
 			var marker string
 			renewing := false
 			var actions []string
-			gateway := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+			gateway := Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, args := readSOAPRequest(t, req)
 				actions = append(actions, action)
 				switch action {
@@ -439,7 +439,7 @@ func TestUPnPMappingReadback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var marker string
 			var actions []string
-			gateway := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+			gateway := Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, args := readSOAPRequest(t, req)
 				actions = append(actions, action)
 				switch action {
@@ -476,7 +476,7 @@ func TestUPnPMappingReadback(t *testing.T) {
 }
 
 func TestUPnPRejectsUnownedLeaseOperations(t *testing.T) {
-	client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+	client := Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 		t.Fatal("unowned mapping reached the gateway", req.Header.Get("SOAPAction"))
 		return nil, nil
 	}}
@@ -501,7 +501,7 @@ func TestUPnPRejectsUnownedLeaseOperations(t *testing.T) {
 func TestUPnPAlternatePortRequiresItsOwnWrite(t *testing.T) {
 	for _, echoCurrent := range []bool{false, true} {
 		var original, alternate, port string
-		client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+		client := Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 			action, args := readSOAPRequest(t, req)
 			switch action {
 			case "AddPortMapping":
@@ -565,7 +565,7 @@ func TestUPnPUnconfirmedRenewalWithOmittedOrRewrittenDescription(t *testing.T) {
 			var original string
 			renewing := false
 			var actions []string
-			client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+			client := Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, args := readSOAPRequest(t, req)
 				actions = append(actions, action)
 				switch action {
@@ -620,7 +620,7 @@ func TestUPnPUnconfirmedRenewalBackoffPreservesUnverifiedLease(t *testing.T) {
 			initialExpiry := createdAt.Add(r.DefaultLeaseTTL)
 			var renewTimes []int
 			var adds, deletes int
-			client := &UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+			client := &Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, _ := readSOAPRequest(t, req)
 				switch action {
 				case "AddPortMapping":

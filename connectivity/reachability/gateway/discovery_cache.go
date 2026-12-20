@@ -60,6 +60,10 @@ func (d *Discovery) Close() {
 	}
 	clear(d.entries)
 }
+
+// Gateways builds the ordered default gateways for snapshot, replacing
+// default-router PCP entries with DHCP-backed discovery where available.
+// Observe follows the same concurrency-safety contract as Defaults.
 func (d *Discovery) Gateways(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway {
 	d.mu.Lock()
 	if snapshot.GenerationID() > d.generation {

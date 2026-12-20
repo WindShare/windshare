@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -37,7 +37,7 @@ func TestAutoUPnPPinholeFallbackPreservesCachedService(t *testing.T) {
 				backup.URL = "http://192.168.1.1/backup"
 				var writes []string
 				var scans atomic.Int32
-				auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						scans.Add(1)
 						publish([]Service{primary, backup})
@@ -121,7 +121,7 @@ func TestAutoUPnPVerifiedCreationFallback(t *testing.T) {
 				backup.URL = "http://192.168.1.1/backup"
 				const reserved = "54321"
 				var writes []string
-				auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress,
+				auto := Auto{Gateway: route.gateway, Egress: route.egress,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						publish([]Service{service(WANIPv2), backup})
 						return nil

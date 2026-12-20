@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"cmp"
@@ -15,7 +15,7 @@ import (
 )
 
 type probeResult struct {
-	client   *UPnP
+	client   *Client
 	external netip.Addr
 	err      error
 }
@@ -37,7 +37,7 @@ const (
 // earn a retry, before it hands a result to the serial installer.
 type upnpSelection struct {
 	candidates *upnpCandidates
-	auto       *AutoUPnP
+	auto       *Auto
 	request    r.Request
 
 	results     chan probeResult
@@ -47,7 +47,7 @@ type upnpSelection struct {
 	probeDenial error
 }
 
-func (a *AutoUPnP) selection(ctx context.Context, it *upnpCandidates, request r.Request) *upnpSelection {
+func (a *Auto) selection(ctx context.Context, it *upnpCandidates, request r.Request) *upnpSelection {
 	// A winner can retire the selector before the other HTTP request exits.
 	s := &upnpSelection{candidates: it, auto: a, request: request, results: make(chan probeResult, maxConcurrentProbes)}
 	if !it.cached.until.IsZero() {
@@ -57,8 +57,8 @@ func (a *AutoUPnP) selection(ctx context.Context, it *upnpCandidates, request r.
 	return s
 }
 
-func (s *upnpSelection) client(service Service) *UPnP {
-	return &UPnP{Service: service, HTTP: s.auto.HTTP, Observe: s.auto.Observe}
+func (s *upnpSelection) client(service Service) *Client {
+	return &Client{Service: service, HTTP: s.auto.HTTP, Observe: s.auto.Observe}
 }
 
 func (s *upnpSelection) start(ctx context.Context, service Service) {

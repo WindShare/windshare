@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -11,7 +11,22 @@ import (
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
-func (u *UPnP) install(ctx context.Context, request r.Request, external netip.Addr) (r.Lease, installFallback, error) {
+// Publication authority ends even when deletion fails. Callers deciding
+// whether another write is safe need the deletion result separately.
+var errInvalidLease = errors.Join(r.ErrLeaseLost, r.ErrInvalidResponse)
+
+func (u *Client) revokeInvalid(ctx context.Context, request r.Request, lease r.Lease) error {
+	return errors.Join(errInvalidLease, u.deleteInvalidLease(ctx, request, lease))
+}
+
+// Cleanup must outlive the demand that authorized creation.
+func (u *Client) deleteInvalidLease(ctx context.Context, request r.Request, lease r.Lease) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.DefaultOperationTimeout)
+	defer cancel()
+	return u.Delete(cleanup, request, lease)
+}
+
+func (u *Client) install(ctx context.Context, request r.Request, external netip.Addr) (r.Lease, installFallback, error) {
 	if external.Is6() {
 		lease, err := u.createPinhole(ctx, request)
 		return lease, fallbackForCreation(err), err
@@ -34,7 +49,7 @@ func (u *UPnP) install(ctx context.Context, request r.Request, external netip.Ad
 	return u.confirmMapping(ctx, request, lease, write)
 }
 
-func (u *UPnP) renewMapping(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+func (u *Client) renewMapping(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
 	write := u.addMapping(ctx, request, "AddPortMapping", lease.External.Port())
 	if write.err != nil {
 		// A transport failure does not invalidate an existing lease or
@@ -159,7 +174,7 @@ func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Du
 	return mappingAssessment{decision: rejectMapping}
 }
 
-func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite) (r.Lease, installFallback, error) {
+func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite) (r.Lease, installFallback, error) {
 	previous, renewing := lease.Token.(mappingToken)
 	// A read can race an unacknowledged write. Even a matching marker
 	// authorizes reconciliation only, never installation on a second WAN.
@@ -173,7 +188,7 @@ func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Le
 		// create, but supplies no evidence that the mapping was invalid.
 		if acknowledgedCreate && !errors.Is(err, r.ErrLeaseLost) {
 			lease.Token = write.mappingToken
-			err = errors.Join(err, revokeInvalid(ctx, u, request, lease))
+			err = errors.Join(err, u.revokeInvalid(ctx, request, lease))
 		}
 		return r.Lease{}, noInstallFallback, errors.Join(write.err, err)
 	}
@@ -187,7 +202,7 @@ func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Le
 	case revokeInvalidMapping:
 		lease.Token = write.mappingToken
 		u.trace(request, "upnp-invalid-mapping-rollback", r.ErrInvalidResponse)
-		deleteErr := deleteInvalidLease(ctx, u, request, lease)
+		deleteErr := u.deleteInvalidLease(ctx, request, lease)
 		if acknowledgedCreate && deleteErr == nil {
 			return r.Lease{}, tryNextService, errInvalidLease
 		}

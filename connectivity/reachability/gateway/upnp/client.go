@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -25,20 +25,22 @@ type Service struct {
 	Egress       string
 	ControlLocal netip.Addr
 }
-type UPnP struct {
+type Client struct {
 	Service Service
 	HTTP    HTTPDo
+	// Observe must be concurrency-safe and non-blocking when the same Client
+	// or shared callback is used across concurrent resource operations.
 	Observe func(r.Event)
 }
 type pinholeToken struct{ PinholeID string }
 
-func (u *UPnP) trace(req r.Request, kind string, cause error) {
+func (u *Client) trace(req r.Request, kind string, cause error) {
 	if u.Observe != nil {
 		u.Observe(r.Event{Kind: kind, Endpoint: req.Endpoint, Scope: req.Scope, GatewayID: u.Service.Gateway.String(), Error: cause})
 	}
 }
 
-func (u *UPnP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+func (u *Client) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	external, err := u.probe(ctx, request)
 	if err != nil {
 		return r.Lease{}, err
@@ -49,7 +51,7 @@ func (u *UPnP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 
 // Probe each WAN connection before choosing where to install the rule.
 // A connection without a public address cannot provide an ICE candidate.
-func (u *UPnP) probe(ctx context.Context, request r.Request) (netip.Addr, error) {
+func (u *Client) probe(ctx context.Context, request r.Request) (netip.Addr, error) {
 	local := request.Endpoint.Local.Addr()
 	if request.Endpoint.Egress != u.Service.Egress || !u.Service.supports(local) {
 		return netip.Addr{}, r.ErrUnavailable
@@ -88,7 +90,7 @@ func (s Service) supports(local netip.Addr) bool {
 	return false
 }
 
-func (u *UPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
 	var err error
 	if token, ok := lease.Token.(pinholeToken); ok && token.PinholeID != "" {
 		_, err = u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
@@ -109,7 +111,7 @@ func (u *UPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.L
 	return r.Lease{}, err
 }
 
-func (u *UPnP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
+func (u *Client) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
 	if token, ok := lease.Token.(pinholeToken); ok && token.PinholeID != "" {
 		_, err := u.call(ctx, request, "DeletePinhole", map[string]string{"UniqueID": token.PinholeID})
 		return err
@@ -120,7 +122,7 @@ func (u *UPnP) Delete(ctx context.Context, request r.Request, lease r.Lease) err
 	_, err := u.call(ctx, request, "DeletePortMapping", portArgs(request, lease.External.Port()))
 	return err
 }
-func (u *UPnP) createPinhole(ctx context.Context, request r.Request) (r.Lease, error) {
+func (u *Client) createPinhole(ctx context.Context, request r.Request) (r.Lease, error) {
 	remoteHost := ""
 	remotePort := "0"
 	if request.Scope.Remote.IsValid() {

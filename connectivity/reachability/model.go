@@ -116,7 +116,10 @@ type Config struct {
 	HeadStart        time.Duration
 	Grace            time.Duration
 	OperationTimeout time.Duration
-	Observe          func(Event)
+	// Observe receives Authority lifecycle events. Authority serializes its own
+	// emissions, but callers sharing the same callback with Gateway instances
+	// (such as gateway.Defaults) must make it concurrency-safe and non-blocking.
+	Observe func(Event)
 }
 
 func validEndpoint(e Endpoint) bool {

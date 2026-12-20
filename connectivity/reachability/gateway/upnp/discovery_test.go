@@ -1,4 +1,4 @@
-package gateway
+package upnp
 
 import (
 	"context"
@@ -19,7 +19,7 @@ func TestAutoUPnPConcurrentEndpointsShareOnlyDiscovery(t *testing.T) {
 		route := testUPnPRoute()
 		var discovers, writes, deletes atomic.Int32
 		unblock := make(chan struct{})
-		client := &AutoUPnP{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+		client := &Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
 			discover: func(ctx context.Context, got upnpRoute, publish func([]Service) bool) error {
 				discovers.Add(1)
 				if got != route {
