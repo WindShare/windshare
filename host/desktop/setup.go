@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/windshare/windshare/core/networkendpoint"
@@ -681,13 +682,21 @@ func (a *Application) releaseParkedSetups() {
 	if len(a.pairings) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), setupCancellationTimeout)
-	defer cancel()
+	// Run each parked pairing with its own timeout so an unreachable console
+	// cannot starve another pairing's local shutdown cleanup.
+	var wg sync.WaitGroup
 	for id, pairing := range a.pairings {
-		if err := a.deps.stopSetup(ctx, pairing.receipt, pairing.onExit); err != nil {
-			a.deps.log("host.setup_release_failed", map[string]any{"pairing_id": id, "error": errorText(err)})
-		}
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), setupCancellationTimeout)
+			defer cancel()
+			if err := a.deps.stopSetup(ctx, pairing.receipt, pairing.onExit); err != nil {
+				a.deps.log("host.setup_release_failed", map[string]any{
+					"pairing_id": id, "reason": pairing.onExit, "error": errorText(err),
+				})
+			}
+		})
 	}
+	wg.Wait()
 	a.pairings = nil
 }
 

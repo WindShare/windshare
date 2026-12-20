@@ -196,6 +196,7 @@ func TestProxyFailureRetryPolicy(t *testing.T) {
 		{"refused", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}), true},
 		{"dns not found", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: &net.DNSError{IsNotFound: true}}), true},
 		{"dial timeout", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: context.DeadlineExceeded}), true},
+		{"socks nil inner error", proxyConnectFailure(&net.OpError{Op: "socks connect"}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, retry := transientFailure(installing{}, tc.err)

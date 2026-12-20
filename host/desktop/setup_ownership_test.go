@@ -660,3 +660,72 @@ func TestUnknownRecoveryIsNotPausedAndRetainsAcquiredPairing(t *testing.T) {
 		}
 	})
 }
+
+func TestShutdownReleasesParkedSetupsConcurrentlyWithIndependentTimeouts(t *testing.T) {
+	app, _, _ := fixture(t)
+	app.mu.Lock()
+	app.pairings["parked-a"] = sessionPairing{
+		receipt: relaysetup.PairingReceipt{OperationID: "parked-a"},
+		onExit:  relaysetup.AbandonPairing,
+	}
+	app.pairings["parked-b"] = sessionPairing{
+		receipt: relaysetup.PairingReceipt{OperationID: "parked-b"},
+		onExit:  relaysetup.ApplicationShutdown,
+	}
+	app.mu.Unlock()
+
+	enteredA, enteredB := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	contexts := make(map[string]context.Context, 2)
+	reasons := make(map[string]relaysetup.StopReason, 2)
+	var releaseFailed atomic.Int32
+	app.deps.log = func(event string, _ any) {
+		if event == "host.setup_release_failed" {
+			releaseFailed.Add(1)
+		}
+	}
+	app.deps.stopSetup = func(ctx context.Context, receipt relaysetup.PairingReceipt, reason relaysetup.StopReason) error {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Errorf("missing shutdown cleanup deadline for %s", receipt.OperationID)
+		}
+		mu.Lock()
+		contexts[receipt.OperationID] = ctx
+		reasons[receipt.OperationID] = reason
+		mu.Unlock()
+
+		var peer <-chan struct{}
+		switch receipt.OperationID {
+		case "parked-a":
+			close(enteredA)
+			peer = enteredB
+		case "parked-b":
+			close(enteredB)
+			peer = enteredA
+		default:
+			t.Errorf("unexpected parked pairing %q", receipt.OperationID)
+			return nil
+		}
+		select {
+		case <-peer:
+		case <-time.After(2 * time.Second):
+			t.Errorf("parked setup %s did not run concurrently with sibling", receipt.OperationID)
+		}
+		if receipt.OperationID == "parked-a" {
+			return errors.New("console unreachable")
+		}
+		return nil
+	}
+
+	if err := app.close().Err; err != nil {
+		t.Fatalf("unexpected close error: %v", err)
+	}
+	if contexts["parked-a"] == nil || contexts["parked-b"] == nil || contexts["parked-a"] == contexts["parked-b"] {
+		t.Fatalf("parked setups did not receive independent timeout contexts: %+v", contexts)
+	}
+	if reasons["parked-a"] != relaysetup.AbandonPairing || reasons["parked-b"] != relaysetup.ApplicationShutdown {
+		t.Fatalf("unexpected stop reasons: %+v", reasons)
+	}
+	if releaseFailed.Load() != 1 || app.pairings != nil {
+		t.Fatalf("unexpected failure log count=%d or residual pairings=%+v", releaseFailed.Load(), app.pairings)
+	}
+}

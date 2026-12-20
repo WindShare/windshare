@@ -77,6 +77,9 @@ func proxyConnectFailure(err error) *proxyFailure {
 			return &proxyFailure{problem: problemProxyConfig, cause: err}
 		}
 	case "socks connect":
+		if op.Err == nil {
+			break
+		}
 		// Go exposes these local SOCKS negotiation errors without sentinels.
 		// Unknown errors keep the bounded retry policy of other dial failures.
 		reason := op.Err.Error()

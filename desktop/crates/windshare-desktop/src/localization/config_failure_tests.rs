@@ -1,4 +1,6 @@
+use super::super::Text;
 use super::Language;
+use std::collections::HashSet;
 use windshare_host::{Failure, Setup, SetupConnectionProblem, SetupContext, SetupRecovery};
 
 fn setup_context(id: &str) -> SetupContext {
@@ -25,49 +27,50 @@ fn revocation_failure(problem: Option<SetupConnectionProblem>) -> Failure {
 
 #[test]
 fn revocation_pending_preserves_primary_semantics_and_appends_proxy_guidance() {
-    for (problem, en_guidance, zh_guidance) in [
-        (
-            SetupConnectionProblem::ProxyAuth,
-            "Check your proxy credentials.",
-            "请检查代理认证方式和账号密码。",
-        ),
-        (
-            SetupConnectionProblem::ProxyConfig,
-            "Check the proxy protocol, address and port.",
-            "请检查代理协议、地址和端口。",
-        ),
-        (
-            SetupConnectionProblem::Proxy,
-            "Check your network and proxy settings.",
-            "请检查网络和代理设置。",
-        ),
-    ] {
-        let error = revocation_failure(Some(problem));
-        let setup = Setup::Failed {
-            context: setup_context("setup:1"),
-            recovery: Some(SetupRecovery::Revoke),
-            suggest_access_key: false,
-            error: error.clone(),
-        };
+    let problems = [
+        SetupConnectionProblem::ProxyAuth,
+        SetupConnectionProblem::ProxyConfig,
+        SetupConnectionProblem::Proxy,
+    ];
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        let primary = locale.text(Text::RevocationPending);
+        let mut distinct = HashSet::new();
+        for problem in problems {
+            let error = revocation_failure(Some(problem));
+            let setup = Setup::Failed {
+                context: setup_context("setup:1"),
+                recovery: Some(SetupRecovery::Revoke),
+                suggest_access_key: false,
+                error: error.clone(),
+            };
 
-        let en = Language::English.setup_failure_message(&setup, &error);
-        assert_eq!(
-            en,
-            format!("Pairing cancelled locally. Credential revocation is pending. {en_guidance}")
-        );
-        assert_eq!(Language::English.failure_message(&error), en);
-
-        let zh = Language::SimplifiedChinese.setup_failure_message(&setup, &error);
-        assert_eq!(
-            zh,
-            format!("已在本机取消配对，远端凭据仍待撤销。{zh_guidance}")
-        );
-        assert!(
-            !zh.contains("。 "),
-            "unexpected ASCII space in Chinese: {zh}"
-        );
-        assert_eq!(Language::SimplifiedChinese.failure_message(&error), zh);
+            let rendered = locale.setup_failure_message(&setup, &error);
+            let guidance = locale
+                .proxy_guidance(&error)
+                .expect("proxy problem should provide guidance");
+            assert!(rendered.starts_with(primary));
+            assert!(rendered.ends_with(guidance));
+            assert_ne!(rendered, primary);
+            assert!(!rendered.contains("raw detail"));
+            assert_eq!(locale.failure_message(&error), rendered);
+            if locale == Language::SimplifiedChinese {
+                assert!(
+                    !rendered.contains("。 "),
+                    "unexpected ASCII space in Chinese: {rendered}"
+                );
+            }
+            assert!(
+                distinct.insert(rendered),
+                "proxy problem {problem:?} collided with another guidance message"
+            );
+        }
     }
+
+    let sample = revocation_failure(Some(SetupConnectionProblem::ProxyAuth));
+    assert_ne!(
+        Language::English.failure_message(&sample),
+        Language::SimplifiedChinese.failure_message(&sample)
+    );
 }
 
 #[test]
@@ -86,18 +89,11 @@ fn revocation_pending_never_yields_to_timeout_or_raw_fallback() {
             error: error.clone(),
         };
 
-        assert_eq!(
-            Language::English.setup_failure_message(&setup, &error),
-            "Pairing cancelled locally. Credential revocation is pending."
-        );
-        assert_eq!(
-            Language::SimplifiedChinese.setup_failure_message(&setup, &error),
-            "已在本机取消配对，远端凭据仍待撤销。"
-        );
-        assert_eq!(
-            Language::SimplifiedChinese.failure_message(&error),
-            "已在本机取消配对，远端凭据仍待撤销。"
-        );
+        for locale in [Language::English, Language::SimplifiedChinese] {
+            let primary = locale.text(Text::RevocationPending);
+            assert_eq!(locale.setup_failure_message(&setup, &error), primary);
+            assert_eq!(locale.failure_message(&error), primary);
+        }
     }
 }
 
@@ -111,35 +107,63 @@ fn rejected_command_is_not_misformatted_as_previous_revocation_pending() {
     };
     let rejected = Failure::new("request_rejected", "application setup limit reached");
 
-    assert_eq!(
-        Language::English.setup_failure_message(&previous, &rejected),
-        "application setup limit reached"
-    );
-    assert_eq!(
-        Language::SimplifiedChinese.setup_failure_message(&previous, &rejected),
-        "application setup limit reached"
-    );
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        assert_eq!(
+            locale.setup_failure_message(&previous, &rejected),
+            rejected.message
+        );
+    }
 }
 
 #[test]
 fn non_revocation_proxy_failure_keeps_proxy_headline_and_access_key_advice() {
-    for problem in [Some(SetupConnectionProblem::ProxyAuth), None] {
-        let mut error = Failure::new("setup_proxy_auth", "proxy auth failed");
-        error.connection_problem = problem;
-        let setup = Setup::Failed {
-            context: setup_context("setup:2"),
-            recovery: Some(SetupRecovery::Continue),
-            suggest_access_key: true,
-            error: error.clone(),
-        };
+    let mut with_problem = Failure::new("setup_proxy_auth", "proxy auth failed");
+    with_problem.connection_problem = Some(SetupConnectionProblem::ProxyAuth);
+    let code_only = Failure::new("setup_proxy_auth", "proxy auth failed");
 
-        assert_eq!(
-            Language::English.setup_failure_message(&setup, &error),
-            "Proxy connection failed. Check your proxy credentials. You can also add the relay with an existing access key."
-        );
-        assert_eq!(
-            Language::SimplifiedChinese.setup_failure_message(&setup, &error),
-            "代理连接失败。请检查代理认证方式和账号密码。也可使用已有访问密钥添加中转。"
-        );
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        let base = locale.failure_message(&with_problem);
+        let guidance = locale
+            .proxy_guidance(&with_problem)
+            .expect("setup_proxy_auth should resolve proxy guidance");
+        assert_eq!(base, locale.failure_message(&code_only));
+        assert!(!base.starts_with(locale.text(Text::RevocationPending)));
+        assert!(base.ends_with(guidance));
+        assert_ne!(base, guidance);
+        assert_ne!(base, with_problem.message);
+
+        for error in [&with_problem, &code_only] {
+            let setup_with_advice = Setup::Failed {
+                context: setup_context("setup:2"),
+                recovery: Some(SetupRecovery::Continue),
+                suggest_access_key: true,
+                error: error.clone(),
+            };
+            let setup_without_advice = Setup::Failed {
+                context: setup_context("setup:2"),
+                recovery: Some(SetupRecovery::Continue),
+                suggest_access_key: false,
+                error: error.clone(),
+            };
+
+            let with_advice = locale.setup_failure_message(&setup_with_advice, error);
+            assert!(with_advice.starts_with(&base));
+            assert_ne!(with_advice, base);
+            assert_eq!(
+                locale.setup_failure_message(&setup_without_advice, error),
+                base
+            );
+            if locale == Language::SimplifiedChinese {
+                assert!(
+                    !with_advice.contains("。 "),
+                    "unexpected ASCII space in Chinese: {with_advice}"
+                );
+            }
+        }
     }
+
+    assert_ne!(
+        Language::English.failure_message(&with_problem),
+        Language::SimplifiedChinese.failure_message(&with_problem)
+    );
 }
