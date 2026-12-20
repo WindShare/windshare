@@ -167,8 +167,8 @@ impl Console {
         limiter: Limiter<'_>,
         path: &str,
         body: &Value,
-        now: u64,
     ) -> Result<Reply> {
+        let now = tx.now();
         let mut store = self.access_store(tx, Some(limiter));
         let reply = match path {
             "/api/enrollments" => {
@@ -225,8 +225,8 @@ impl Console {
         path: &str,
         query: &str,
         body: &Value,
-        now: u64,
     ) -> Result<Reply> {
+        let now = tx.now();
         let mut store = self.access_store(tx, None);
         let value = match (method, path) {
             (&Method::GET, "/api/enrollments") => {

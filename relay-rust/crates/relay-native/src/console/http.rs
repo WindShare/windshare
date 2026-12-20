@@ -1,4 +1,4 @@
-use super::{Client, ClientSource, Console, Reply};
+use super::{ClientSource, Console, Reply};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -104,33 +104,30 @@ impl Console {
             .and_then(|v| extract_cookie(v, COOKIE))
             .unwrap_or("")
             .to_owned();
-        let console = self.clone();
-        let node = node.clone();
         let path_and_query = parts
             .uri
             .path_and_query()
             .map_or(path, |value| value.as_str())
             .to_owned();
-        let result = tokio::task::spawn_blocking(move || {
-            console.dispatch(
-                &parts.method,
-                &path_and_query,
-                &value,
-                Client {
-                    session: &session,
-                    source: &source,
-                },
-                u64::try_from(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_millis(),
-                )?,
-                Some(&node),
-            )
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(std::convert::identity);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(anyhow::Error::from)
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).map_err(anyhow::Error::from));
+        let result = match now {
+            Ok(now) => {
+                self.execute(
+                    parts.method,
+                    path_and_query,
+                    value,
+                    session,
+                    source,
+                    now,
+                    Some(node.clone()),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         match result {
             Ok(reply) => self.render(reply),
             Err(reason) => {

@@ -65,8 +65,12 @@ func TestAPIFailureErrorIsPrefixFreeAndSanitized(t *testing.T) {
 		{"truncates utf8 safely", longUTF8, "relay reported " + strings.Repeat("界", maximumReportedCodeBytes/3) + "..."},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := (&apiFailure{ErrorCode: test.code}).Error(); got != test.expected {
+			failure := &apiFailure{ErrorCode: test.code}
+			if got := failure.Error(); got != test.expected {
 				t.Fatalf("Error() for %q = %q; expected %q", test.code, got, test.expected)
+			}
+			if got := errors.Is(failure, ErrInvalidProxySource); got != (test.code == codeInvalidProxySource) {
+				t.Fatalf("errors.Is(%q, ErrInvalidProxySource) = %v", test.code, got)
 			}
 		})
 	}

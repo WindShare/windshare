@@ -59,6 +59,10 @@ const (
 // relayconfig's saved-configuration ErrRelayURL diagnostic contract.
 var ErrDiscoveryQuery = errors.New("relay discovery does not accept query parameters; use the relay base URL")
 
+// ErrInvalidProxySource reports that the relay rejected a source-limited request
+// because its trusted proxy did not forward one valid client IP header.
+var ErrInvalidProxySource = errors.New("relay could not verify client address; check its proxy source-IP header configuration")
+
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
 type transportError struct {
@@ -175,13 +179,17 @@ func (failure *apiFailure) Error() string {
 	case codeInvalidName:
 		return "relay rejected the device name"
 	case codeInvalidProxySource:
-		return "relay could not verify client address; check its proxy source-IP header configuration"
+		return ErrInvalidProxySource.Error()
 	}
 	code := sanitizeRemoteCode(failure.ErrorCode)
 	if code == "" {
 		return "relay rejected the request"
 	}
 	return "relay reported " + code
+}
+
+func (failure *apiFailure) Is(target error) bool {
+	return target == ErrInvalidProxySource && failure.ErrorCode == codeInvalidProxySource
 }
 
 func boundedRetryDelay(retryMS int64) time.Duration {

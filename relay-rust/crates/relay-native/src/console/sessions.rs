@@ -1,7 +1,7 @@
 use super::{
     Console, Digest, Reply, Result,
     database::Management,
-    limits::{Limiter, Operation},
+    limits::{Limiter, Operation, PasswordHashSlot},
     random,
 };
 use anyhow::anyhow;
@@ -19,6 +19,32 @@ use windshare_relay_console::{
 
 const MIN_PASSWORD: usize = 12;
 const MAX_PASSWORD: usize = 256;
+
+pub(super) enum PasswordWork {
+    Initialize {
+        password: String,
+    },
+    Login {
+        password: String,
+        stored_hash: String,
+    },
+    ChangePassword {
+        session: String,
+        current: String,
+        next: String,
+        stored_hash: String,
+    },
+}
+
+impl PasswordWork {
+    pub(super) const fn operation(&self) -> &'static str {
+        match self {
+            Self::Initialize { .. } => "initialize",
+            Self::Login { .. } => "login",
+            Self::ChangePassword { .. } => "password_change",
+        }
+    }
+}
 
 const fn invalid() -> ConsoleError {
     ConsoleError::bad_request("invalid_request")
@@ -78,19 +104,17 @@ fn hash_password(password: &str) -> Result<String> {
         .to_string())
 }
 
-fn verify_password(stored: Option<&str>, password: &str) -> bool {
+fn verify_password(stored: &str, password: &str) -> bool {
     password.len() <= MAX_PASSWORD
-        && stored.is_some_and(|s| {
-            PasswordHash::new(s).is_ok_and(|hash| {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), &hash)
-                    .is_ok()
-            })
+        && PasswordHash::new(stored).is_ok_and(|hash| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &hash)
+                .is_ok()
         })
 }
 
 impl Console {
-    pub(super) fn prepare_initialize(&self, db: &Connection, body: &Value) -> Result<String> {
+    pub(super) fn prepare_initialize(&self, db: &Connection, body: &Value) -> Result<PasswordWork> {
         if initialized(db)?
             || Digest::of(required_str(body, "token")?.as_bytes()) != self.0.bootstrap
         {
@@ -100,12 +124,83 @@ impl Console {
         if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
             return Err(invalid().into());
         }
-        Ok(password.to_owned())
+        Ok(PasswordWork::Initialize {
+            password: password.to_owned(),
+        })
     }
 
-    pub(super) fn finish_initialize(&self, password: &str, now: u64) -> Result<Reply> {
-        let hash = hash_password(password)?;
-        self.with_tx(now, |tx| {
+    pub(super) fn prepare_login(
+        tx: &Management<'_>,
+        limiter: Limiter<'_>,
+        body: &Value,
+    ) -> Result<PasswordWork> {
+        // Reject malformed payloads before spending node/source login budget.
+        let password = required_str(body, "password")?;
+        limiter.throttle(&tx.db, Operation::Login, tx.now())?;
+        // Reject oversized passwords or missing hashes before spending an Argon2 slot.
+        if password.len() > MAX_PASSWORD {
+            return Err(ConsoleError::unauthorized("invalid_password").into());
+        }
+        let Some(stored_hash) = stored_password(&tx.db)? else {
+            return Err(ConsoleError::unauthorized("invalid_password").into());
+        };
+        Ok(PasswordWork::Login {
+            password: password.to_owned(),
+            stored_hash,
+        })
+    }
+
+    pub(super) fn prepare_password_change(
+        tx: &Management<'_>,
+        limiter: Limiter<'_>,
+        session: &str,
+        body: &Value,
+    ) -> Result<PasswordWork> {
+        let current = required_str(body, "current_password")?;
+        let next = required_str(body, "new_password")?;
+        if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&next.len()) {
+            return Err(invalid().into());
+        }
+        limiter.throttle(&tx.db, Operation::PasswordChange, tx.now())?;
+        if current.len() > MAX_PASSWORD {
+            return Err(ConsoleError::forbidden("invalid_password").into());
+        }
+        let Some(stored_hash) = stored_password(&tx.db)? else {
+            return Err(ConsoleError::forbidden("invalid_password").into());
+        };
+        Ok(PasswordWork::ChangePassword {
+            session: session.to_owned(),
+            current: current.to_owned(),
+            next: next.to_owned(),
+            stored_hash,
+        })
+    }
+
+    pub(super) fn finish_password_work(
+        &self,
+        work: PasswordWork,
+        slot: PasswordHashSlot,
+        now: u64,
+    ) -> Result<Reply> {
+        match work {
+            PasswordWork::Initialize { password } => self.finish_initialize(&password, slot, now),
+            PasswordWork::Login {
+                password,
+                stored_hash,
+            } => self.finish_login(&password, &stored_hash, slot, now),
+            PasswordWork::ChangePassword {
+                session,
+                current,
+                next,
+                stored_hash,
+            } => self.finish_password_change(&session, &current, &next, &stored_hash, slot, now),
+        }
+    }
+
+    fn finish_initialize(&self, password: &str, slot: PasswordHashSlot, now: u64) -> Result<Reply> {
+        let (hash, in_flight) = slot.run(|| hash_password(password));
+        let hash = hash?;
+        let reply = self.with_tx(now, |tx| {
             if initialized(&tx.db)? {
                 return Ok(Reply::from_console_error(ConsoleError::forbidden(
                     "initialization_consumed",
@@ -115,81 +210,66 @@ impl Console {
                 .execute("INSERT INTO console_owner VALUES(1,?1)", [hash])?;
             tracing::info!(event = "node_administrator_initialized");
             sign_in(&tx.db, tx.now())
-        })
+        })?;
+        drop(in_flight);
+        Ok(reply)
     }
 
-    pub(super) fn prepare_login(
-        tx: &Management<'_>,
-        limiter: Limiter<'_>,
-        body: &Value,
-    ) -> Result<(String, Option<String>)> {
-        // Reject malformed payloads before spending node/source login budget.
-        let password = required_str(body, "password")?;
-        limiter.throttle(&tx.db, Operation::Login, tx.now())?;
-        Ok((password.to_owned(), stored_password(&tx.db)?))
-    }
-
-    pub(super) fn finish_login(
+    fn finish_login(
         &self,
         password: &str,
-        stored_hash: Option<&str>,
+        stored_hash: &str,
+        slot: PasswordHashSlot,
         now: u64,
     ) -> Result<Reply> {
-        if !verify_password(stored_hash, password) {
+        let (matched, in_flight) = slot.run(|| verify_password(stored_hash, password));
+        if !matched {
+            drop(in_flight);
             return Ok(Reply::from_console_error(ConsoleError::unauthorized(
                 "invalid_password",
             )));
         }
-        self.with_tx(now, |tx| {
+        let reply = self.with_tx(now, |tx| {
             // Reject if the owner rotated the password while Argon2 was running.
-            if stored_password(&tx.db)?.as_deref() != stored_hash {
+            if stored_password(&tx.db)?.as_deref() != Some(stored_hash) {
                 return Ok(Reply::from_console_error(ConsoleError::unauthorized(
                     "invalid_password",
                 )));
             }
             sign_in(&tx.db, tx.now())
-        })
+        })?;
+        drop(in_flight);
+        Ok(reply)
     }
 
-    pub(super) fn prepare_password_change(
-        tx: &Management<'_>,
-        limiter: Limiter<'_>,
-        body: &Value,
-    ) -> Result<(String, String, Option<String>)> {
-        let current = required_str(body, "current_password")?;
-        let next = required_str(body, "new_password")?;
-        if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&next.len()) {
-            return Err(invalid().into());
-        }
-        limiter.throttle(&tx.db, Operation::PasswordChange, tx.now())?;
-        Ok((
-            current.to_owned(),
-            next.to_owned(),
-            stored_password(&tx.db)?,
-        ))
-    }
-
-    pub(super) fn finish_password_change(
+    fn finish_password_change(
         &self,
         session: &str,
         current: &str,
         next: &str,
-        stored_hash: Option<&str>,
+        stored_hash: &str,
+        slot: PasswordHashSlot,
         now: u64,
     ) -> Result<Reply> {
-        if !verify_password(stored_hash, current) {
+        let (hash, in_flight) = slot.run(|| {
+            if !verify_password(stored_hash, current) {
+                return Ok(None);
+            }
+            hash_password(next).map(Some)
+        });
+        let Some(hash) = hash? else {
+            drop(in_flight);
             return Ok(Reply::from_console_error(ConsoleError::forbidden(
                 "invalid_password",
             )));
-        }
-        let hash = hash_password(next)?;
-        self.with_tx(now, |tx| {
+        };
+        let reply = self.with_tx(now, |tx| {
             if !authenticated(&tx.db, session, tx.now())? {
                 return Ok(Reply::from_console_error(ConsoleError::unauthorized(
                     "login_required",
                 )));
             }
-            if stored_password(&tx.db)?.as_deref() != stored_hash {
+            if stored_password(&tx.db)?.as_deref() != Some(stored_hash) {
                 return Ok(Reply::from_console_error(ConsoleError::forbidden(
                     "invalid_password",
                 )));
@@ -202,7 +282,9 @@ impl Console {
                 invalidated_sessions = invalidated
             );
             sign_in(&tx.db, tx.now())
-        })
+        })?;
+        drop(in_flight);
+        Ok(reply)
     }
 
     pub(super) fn logout(db: &Connection, session: &str) -> Result<Reply> {

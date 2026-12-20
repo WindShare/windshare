@@ -681,7 +681,7 @@ fn concurrent_password_rotation_rejects_stale_unlocked_login() {
     let session = post(&console, "/api/initialize", &setup, "")
         .cookie
         .unwrap();
-    let (password, stale_hash) = console
+    let stale_work = console
         .with_tx(100, |tx| {
             let limiter = limits::Limiter {
                 source: &LOCAL_SOURCE,
@@ -700,8 +700,19 @@ fn concurrent_password_rotation_rejects_stale_unlocked_login() {
         .status,
         StatusCode::OK
     );
+    let operation = stale_work.operation();
     let stale = console
-        .finish_login(&password, stale_hash.as_deref(), 200)
+        .finish_password_work(
+            stale_work,
+            console
+                .0
+                .password_budget
+                .try_admit(operation)
+                .unwrap()
+                .try_acquire_sync(operation)
+                .unwrap(),
+            200,
+        )
         .unwrap();
     assert_eq!(stale.status, StatusCode::UNAUTHORIZED);
     assert_eq!(stale.body, json!({"error": "invalid_password"}));

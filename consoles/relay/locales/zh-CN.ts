@@ -113,6 +113,8 @@ export const zhCN = {
   invalidPassword: '密码不正确。',
   setupLinkUsed: '此初始化链接已失效，请使用节点所有者密码登录。',
   slowDown: '请稍后再试。',
+  slowDownSeconds: (seconds: number) => `请求过于频繁，请 ${seconds} 秒后再试。`,
+  slowDownMinutes: (minutes: number) => `请求过于频繁，请 ${minutes} 分钟后再试。`,
   accessDenied: '此请求已失效，请在设备上查看进度。',
   alreadyCompleted: '此请求已完成，请在设备上查看进度。',
   credentialLimit: '此节点的凭据数量已达上限。',

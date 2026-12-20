@@ -1,6 +1,12 @@
 use super::*;
-use crate::console::database;
+use crate::{
+    Database, Endpoint,
+    console::{Console, database},
+    node::{Identity, access::Service},
+};
+use hyper::{Method, StatusCode};
 use rusqlite::Connection;
+use serde_json::json;
 use std::net::Ipv4Addr;
 
 fn spend_source(
@@ -173,4 +179,191 @@ fn counter_ignores_expired_rows_and_resets_without_prior_cleanup() {
     assert_eq!(attempts, 1);
     assert_eq!(expires, i64::try_from(1_000 + 2 * WINDOW_MS).unwrap());
     tx.commit().unwrap();
+}
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "test deliberately holds permits across assertions to verify saturation and handoff"
+)]
+async fn password_budget_caps_active_and_queued_work_and_releases_on_cancel() {
+    let budget = PasswordBudget::with_limits(2, 4);
+    let a1 = budget.try_admit("login").unwrap();
+    let a2 = budget.try_admit("login").unwrap();
+    let a3 = budget.try_admit("login").unwrap();
+    let a4 = budget.try_admit("login").unwrap();
+    assert_eq!(
+        budget.try_admit("login").err(),
+        Some(ConsoleError::too_many_requests(
+            "slow_down",
+            PASSWORD_BUSY_RETRY_MS
+        ))
+    );
+
+    let slot1 = a1.acquire().await;
+    let slot2 = a2.acquire().await;
+    assert_eq!(budget.available_permits(), (0, 0));
+
+    let mut waiting3 = Box::pin(a3.acquire());
+    let mut waiting4 = Box::pin(a4.acquire());
+    assert!(
+        futures_util::poll!(&mut waiting3).is_pending(),
+        "third compute request must wait for one of the two compute permits"
+    );
+    assert!(futures_util::poll!(&mut waiting4).is_pending());
+
+    // Dropping a cancelled waiter frees its in-flight admission slot immediately.
+    drop(waiting4);
+    assert_eq!(budget.available_permits(), (0, 1));
+    let replacement = budget.try_admit("login").unwrap();
+    assert_eq!(budget.available_permits(), (0, 0));
+
+    // Finishing Argon2 releases the compute permit while the DB commit still holds in_flight,
+    // immediately handing the compute slot to the waiting third request.
+    let (value, in_flight1) = slot1.run(|| 42);
+    assert_eq!(value, 42);
+    let slot3 = match futures_util::poll!(&mut waiting3) {
+        std::task::Poll::Ready(slot) => slot,
+        std::task::Poll::Pending => {
+            panic!("releasing compute permit must wake waiting request immediately")
+        }
+    };
+    assert_eq!(budget.available_permits(), (0, 0));
+
+    drop(in_flight1);
+    drop(slot2);
+    drop(slot3);
+    drop(replacement);
+    assert_eq!(budget.available_permits(), (2, 4));
+}
+
+#[tokio::test]
+async fn saturated_password_budget_rejects_excess_logins_without_stalling_fast_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();
+    let store = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
+    let identity = Identity::generate().unwrap();
+    let console = Console::open(&endpoint, &store, Service::default(), &identity, None)
+        .unwrap()
+        .unwrap();
+    let source = ClientSource::Resolved(Ipv4Addr::LOCALHOST.into());
+    let init = console
+        .execute(
+            Method::POST,
+            "/api/initialize".into(),
+            json!({"token": identity.initialization_token(), "password": "owner-password-123"}),
+            String::new(),
+            source.clone(),
+            100,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.status, StatusCode::OK);
+    let session = init.cookie.unwrap();
+
+    // Hold both Argon2 compute permits to simulate saturated password verification.
+    let slot1 = console
+        .0
+        .password_budget
+        .try_admit("login")
+        .unwrap()
+        .acquire()
+        .await;
+    let slot2 = console
+        .0
+        .password_budget
+        .try_admit("login")
+        .unwrap()
+        .acquire()
+        .await;
+
+    // Fast DB-only routes and oversized passwords bypass the Argon2 compute slots.
+    let session_reply = console
+        .execute(
+            Method::GET,
+            "/api/session".into(),
+            json!({}),
+            session.clone(),
+            source.clone(),
+            200,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_reply.status, StatusCode::OK);
+    let oversized = console
+        .execute(
+            Method::POST,
+            "/api/login".into(),
+            json!({"password": "x".repeat(512)}),
+            String::new(),
+            source.clone(),
+            200,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(oversized.body, json!({"error": "invalid_password"}));
+
+    // Fill the remaining in-flight queue slots; the next login fails fast with slow_down.
+    let mut queued = Vec::new();
+    for _ in 2..MAX_IN_FLIGHT_PASSWORD_HASHES {
+        queued.push(console.0.password_budget.try_admit("login").unwrap());
+    }
+    let busy = console
+        .execute(
+            Method::POST,
+            "/api/login".into(),
+            json!({"password": "owner-password-123"}),
+            String::new(),
+            source.clone(),
+            200,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(busy.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        busy.body,
+        json!({"error": "slow_down", "retry_after_ms": PASSWORD_BUSY_RETRY_MS})
+    );
+
+    // Free one queue slot and confirm a queued login waits asynchronously until a compute slot opens.
+    queued.pop();
+    let login_console = console.clone();
+    let mut pending_login = Box::pin(login_console.execute(
+        Method::POST,
+        "/api/login".into(),
+        json!({"password": "owner-password-123"}),
+        String::new(),
+        source.clone(),
+        300,
+        None,
+    ));
+    while console.0.password_budget.available_permits().1 > 0 {
+        tokio::select! {
+            _ = &mut pending_login => panic!("login must wait while both Argon2 slots are busy"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    assert!(
+        futures_util::poll!(&mut pending_login).is_pending(),
+        "admitted login must stay parked until a compute slot frees"
+    );
+    drop(slot1);
+    let completed = pending_login.await.unwrap();
+    assert_eq!(completed.status, StatusCode::OK);
+    assert!(completed.cookie.is_some());
+
+    drop(queued);
+    drop(slot2);
+    assert_eq!(
+        console.0.password_budget.available_permits(),
+        (
+            MAX_CONCURRENT_PASSWORD_HASHES,
+            MAX_IN_FLIGHT_PASSWORD_HASHES
+        )
+    );
 }

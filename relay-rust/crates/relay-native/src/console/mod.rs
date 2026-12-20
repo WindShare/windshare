@@ -37,6 +37,7 @@ struct Inner {
     account_service: Option<crate::node::usage::Authority>,
     bootstrap: Digest,
     source_key: [u8; 32],
+    password_budget: limits::PasswordBudget,
 }
 
 #[derive(Clone, Copy)]
@@ -47,23 +48,17 @@ struct Client<'a> {
 
 enum Outcome<'a> {
     Reply(Reply),
-    Initialize {
-        password: String,
-    },
-    Login {
-        password: String,
-        stored_hash: Option<String>,
-    },
-    ChangePassword {
-        current: String,
-        next: String,
-        stored_hash: Option<String>,
-    },
+    Password(sessions::PasswordWork),
     ViewContribution(&'a crate::node::Runtime),
     UpdateContribution(
         &'a crate::node::Runtime,
         crate::node::contribution::PolicyChanges,
     ),
+}
+
+enum Dispatch {
+    Done(Reply),
+    Password(sessions::PasswordWork),
 }
 
 struct Reply {
@@ -141,6 +136,7 @@ impl Console {
             account_service: authority,
             bootstrap: Digest::of(token.as_bytes()),
             source_key: identity.console_source_key(),
+            password_budget: limits::PasswordBudget::new(),
         }))))
     }
 
@@ -168,30 +164,25 @@ impl Console {
         Ok(value)
     }
 
-    fn dispatch(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal route dispatcher inside one transaction"
+    )]
+    fn route_in_tx<'a>(
         &self,
+        tx: &mut database::Management<'_>,
+        limiter: limits::Limiter<'_>,
         method: &Method,
-        path_and_query: &str,
+        path: &str,
+        query: &str,
         body: &Value,
-        client: Client<'_>,
-        now: u64,
-        node: Option<&crate::node::Runtime>,
-    ) -> Result<Reply> {
-        let (path, query) = path_and_query
-            .split_once('?')
-            .unwrap_or((path_and_query, ""));
-        let mut db = self.lock_db()?;
-        let session = client.session;
-        let limiter = limits::Limiter {
-            source: client.source,
-            key: &self.0.source_key,
-        };
-        let mut tx = database::Management::begin(&mut db, now)?;
-        let contribution = node.filter(|runtime| runtime.has_local_contribution());
-        let result = match (method, path) {
-            (&Method::POST, "/api/initialize") => self
-                .prepare_initialize(&tx.db, body)
-                .map(|password| Outcome::Initialize { password }),
+        session: &str,
+        contribution: Option<&'a crate::node::Runtime>,
+    ) -> Result<Outcome<'a>> {
+        match (method, path) {
+            (&Method::POST, "/api/initialize") => {
+                self.prepare_initialize(&tx.db, body).map(Outcome::Password)
+            }
             (&Method::GET, "/api/session") | (&Method::POST, "/api/login")
                 if !sessions::initialized(&tx.db)? =>
             {
@@ -201,29 +192,21 @@ impl Console {
                 )))
             }
             (&Method::POST, "/api/login") => {
-                Self::prepare_login(&tx, limiter, body).map(|(password, stored_hash)| {
-                    Outcome::Login {
-                        password,
-                        stored_hash,
-                    }
-                })
+                Self::prepare_login(tx, limiter, body).map(Outcome::Password)
             }
             (&Method::POST, "/api/enrollments/account") => {
-                self.approve_account(&tx.db, body, now).map(Outcome::Reply)
+                self.approve_account(tx, body).map(Outcome::Reply)
             }
-            (&Method::POST, path) if is_claimant_endpoint(path) => self
-                .device(&mut tx, limiter, path, body, now)
-                .map(Outcome::Reply),
-            _ if !sessions::authenticated(&tx.db, session, now)? => {
+            (&Method::POST, path) if is_claimant_endpoint(path) => {
+                self.device(tx, limiter, path, body).map(Outcome::Reply)
+            }
+            _ if !sessions::authenticated(&tx.db, session, tx.now())? => {
                 Err(ConsoleError::unauthorized("login_required").into())
             }
             (&Method::POST, "/api/logout") => Self::logout(&tx.db, session).map(Outcome::Reply),
-            (&Method::POST, "/api/password") => Self::prepare_password_change(&tx, limiter, body)
-                .map(|(current, next, stored_hash)| Outcome::ChangePassword {
-                    current,
-                    next,
-                    stored_hash,
-                }),
+            (&Method::POST, "/api/password") => {
+                Self::prepare_password_change(tx, limiter, session, body).map(Outcome::Password)
+            }
             (&Method::GET, "/api/session") => Ok(Outcome::Reply(Reply::ok(json!({
                 "authenticated": true,
                 "capabilities": {
@@ -249,9 +232,40 @@ impl Console {
                 }
             }
             _ => self
-                .manage(&mut tx, method, path, query, body, now)
+                .manage(tx, method, path, query, body)
                 .map(Outcome::Reply),
+        }
+    }
+
+    fn start_dispatch(
+        &self,
+        method: &Method,
+        path_and_query: &str,
+        body: &Value,
+        client: Client<'_>,
+        now: u64,
+        node: Option<&crate::node::Runtime>,
+    ) -> Result<Dispatch> {
+        let (path, query) = path_and_query
+            .split_once('?')
+            .unwrap_or((path_and_query, ""));
+        let mut db = self.lock_db()?;
+        let limiter = limits::Limiter {
+            source: client.source,
+            key: &self.0.source_key,
         };
+        let mut tx = database::Management::begin(&mut db, now)?;
+        let contribution = node.filter(|runtime| runtime.has_local_contribution());
+        let result = self.route_in_tx(
+            &mut tx,
+            limiter,
+            method,
+            path,
+            query,
+            body,
+            client.session,
+            contribution,
+        );
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -270,24 +284,106 @@ impl Console {
         drop(db);
         // Run slow Argon2 work and contribution actions outside `.console.sqlite` so
         // password verification never stalls other console routes or nests locks.
-        let reply = match outcome {
-            Outcome::Reply(reply) => reply,
-            Outcome::Initialize { password } => self.finish_initialize(&password, now)?,
-            Outcome::Login {
-                password,
-                stored_hash,
-            } => self.finish_login(&password, stored_hash.as_deref(), now)?,
-            Outcome::ChangePassword {
-                current,
-                next,
-                stored_hash,
-            } => {
-                self.finish_password_change(session, &current, &next, stored_hash.as_deref(), now)?
+        match outcome {
+            Outcome::Reply(reply) => Ok(Dispatch::Done(reply)),
+            Outcome::Password(work) => Ok(Dispatch::Password(work)),
+            Outcome::ViewContribution(runtime) => {
+                Ok(Dispatch::Done(Reply::ok(runtime.contribution_view()?)))
             }
-            Outcome::ViewContribution(runtime) => Reply::ok(runtime.contribution_view()?),
             Outcome::UpdateContribution(runtime, changes) => {
                 let policy = runtime.update_contribution(changes, i64::try_from(now / 1_000)?)?;
-                Reply::ok(json!({ "policy": policy }))
+                Ok(Dispatch::Done(Reply::ok(json!({ "policy": policy }))))
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "async console entry point matching HTTP parts"
+    )]
+    async fn execute(
+        &self,
+        method: Method,
+        path_and_query: String,
+        body: Value,
+        session: String,
+        source: ClientSource,
+        now: u64,
+        node: Option<crate::node::Runtime>,
+    ) -> Result<Reply> {
+        let path = path_and_query
+            .split_once('?')
+            .map_or(path_and_query.as_str(), |(path, _)| path)
+            .to_owned();
+        let credential_id = body.get("credential_id").cloned();
+        let enrollment_id = body.get("enrollment_id").cloned();
+        let console = self.clone();
+        let dispatch = tokio::task::spawn_blocking(move || {
+            console.start_dispatch(
+                &method,
+                &path_and_query,
+                &body,
+                Client {
+                    session: &session,
+                    source: &source,
+                },
+                now,
+                node.as_ref(),
+            )
+        })
+        .await??;
+        let reply = match dispatch {
+            Dispatch::Done(reply) => reply,
+            Dispatch::Password(work) => match self.0.password_budget.try_admit(work.operation()) {
+                Ok(admitted) => {
+                    // Wait asynchronously for a compute slot so client disconnect or
+                    // HTTP timeout cancels queued requests without occupying blocking threads.
+                    let slot = admitted.acquire().await;
+                    let console = self.clone();
+                    tokio::task::spawn_blocking(move || {
+                        console.finish_password_work(work, slot, now)
+                    })
+                    .await??
+                }
+                Err(error) => Reply::from_console_error(error),
+            },
+        };
+        tracing::debug!(
+            event = "node_console_request",
+            path = %path,
+            status = reply.status.as_u16(),
+            ?credential_id,
+            ?enrollment_id
+        );
+        Ok(reply)
+    }
+
+    #[cfg(test)]
+    fn dispatch(
+        &self,
+        method: &Method,
+        path_and_query: &str,
+        body: &Value,
+        client: Client<'_>,
+        now: u64,
+        node: Option<&crate::node::Runtime>,
+    ) -> Result<Reply> {
+        let path = path_and_query
+            .split_once('?')
+            .map_or(path_and_query, |(path, _)| path);
+        let reply = match self.start_dispatch(method, path_and_query, body, client, now, node)? {
+            Dispatch::Done(reply) => reply,
+            Dispatch::Password(work) => {
+                let operation = work.operation();
+                match self
+                    .0
+                    .password_budget
+                    .try_admit(operation)
+                    .and_then(|admitted| admitted.try_acquire_sync(operation))
+                {
+                    Ok(slot) => self.finish_password_work(work, slot, now)?,
+                    Err(error) => Reply::from_console_error(error),
+                }
             }
         };
         tracing::debug!(

@@ -1,10 +1,125 @@
 use super::Result;
 use rusqlite::{OptionalExtension, Transaction, params};
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::Arc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use windshare_relay_access::source::{bucket_ip, hmac_sha256};
 use windshare_relay_console::{http::ConsoleError, text_id};
 
 const WINDOW_MS: u64 = 60_000;
+// Argon2id defaults to 19 MiB per hash/verify. Bounding active and queued
+// password operations keeps peak memory (~38 MiB) and HTTP wait slots small
+// on constrained VPS nodes while leaving fast SQLite console routes unlocked.
+const MAX_CONCURRENT_PASSWORD_HASHES: usize = 2;
+const MAX_IN_FLIGHT_PASSWORD_HASHES: usize = 6;
+pub(super) const PASSWORD_BUSY_RETRY_MS: u64 = 1_000;
+
+pub(super) struct PasswordBudget {
+    in_flight: Arc<Semaphore>,
+    running: Arc<Semaphore>,
+}
+
+pub(super) struct AdmittedPasswordWork {
+    in_flight: OwnedSemaphorePermit,
+    running: Arc<Semaphore>,
+}
+
+pub(super) struct PasswordHashSlot {
+    in_flight: OwnedSemaphorePermit,
+    running: OwnedSemaphorePermit,
+}
+
+impl PasswordBudget {
+    pub(super) fn new() -> Self {
+        Self::with_limits(
+            MAX_CONCURRENT_PASSWORD_HASHES,
+            MAX_IN_FLIGHT_PASSWORD_HASHES,
+        )
+    }
+
+    pub(super) fn with_limits(running: usize, in_flight: usize) -> Self {
+        debug_assert!(running > 0 && running <= in_flight);
+        Self {
+            in_flight: Arc::new(Semaphore::new(in_flight)),
+            running: Arc::new(Semaphore::new(running)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn available_permits(&self) -> (usize, usize) {
+        (
+            self.running.available_permits(),
+            self.in_flight.available_permits(),
+        )
+    }
+
+    pub(super) fn try_admit(
+        &self,
+        operation: &'static str,
+    ) -> std::result::Result<AdmittedPasswordWork, ConsoleError> {
+        let Ok(in_flight) = Arc::clone(&self.in_flight).try_acquire_owned() else {
+            tracing::warn!(
+                event = "node_console_password_busy",
+                operation,
+                retry_after_ms = PASSWORD_BUSY_RETRY_MS
+            );
+            return Err(ConsoleError::too_many_requests(
+                "slow_down",
+                PASSWORD_BUSY_RETRY_MS,
+            ));
+        };
+        Ok(AdmittedPasswordWork {
+            in_flight,
+            running: Arc::clone(&self.running),
+        })
+    }
+}
+
+impl AdmittedPasswordWork {
+    pub(super) async fn acquire(self) -> PasswordHashSlot {
+        let running = self
+            .running
+            .acquire_owned()
+            .await
+            .expect("password compute semaphore open");
+        PasswordHashSlot {
+            in_flight: self.in_flight,
+            running,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_acquire_sync(
+        self,
+        operation: &'static str,
+    ) -> std::result::Result<PasswordHashSlot, ConsoleError> {
+        let Ok(running) = self.running.try_acquire_owned() else {
+            tracing::warn!(
+                event = "node_console_password_busy",
+                operation,
+                retry_after_ms = PASSWORD_BUSY_RETRY_MS
+            );
+            return Err(ConsoleError::too_many_requests(
+                "slow_down",
+                PASSWORD_BUSY_RETRY_MS,
+            ));
+        };
+        Ok(PasswordHashSlot {
+            in_flight: self.in_flight,
+            running,
+        })
+    }
+}
+
+impl PasswordHashSlot {
+    /// Runs memory-hard Argon2 work while holding the compute permit, then
+    /// frees the compute slot before the SQLite commit transaction acquires DB locks.
+    pub(super) fn run<T>(self, work: impl FnOnce() -> T) -> (T, OwnedSemaphorePermit) {
+        let Self { in_flight, running } = self;
+        let result = work();
+        drop(running);
+        (result, in_flight)
+    }
+}
 
 /// Client address resolved by HTTP ingress for source-isolated console limits.
 /// Only operations spending a source budget require a resolved address; a bad
