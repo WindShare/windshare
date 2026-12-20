@@ -188,3 +188,22 @@ func TestRelayPreferenceEditsReportUnparsableAddressesAsInvalidURLs(t *testing.T
 		}
 	}
 }
+
+func TestConsoleConsentEndsWithPairedProfile(t *testing.T) {
+	const relay = "https://relay.example/a"
+	const console = "https://console.example"
+	grants := ConsoleApprovals{}.With(relay, console)
+	for _, profile := range []relayprofile.Candidate{
+		{PublicURL: relay, ConsoleURL: console},
+		{PublicURL: relay, AccessKey: "key"},
+		{PublicURL: relay, AccessKey: "key", ConsoleURL: "https://other.example"},
+		{PublicURL: "https://relay.example/b", AccessKey: "key", ConsoleURL: console},
+	} {
+		if grants.Retain(Config{Profiles: []relayprofile.Candidate{profile}}).Allows(relay, console) {
+			t.Fatalf("unexpected grant for %s with console %s", profile.PublicURL, profile.ConsoleURL)
+		}
+	}
+	if grants.Retain(Config{}).Allows(relay, console) || !grants.Allows(relay, console) {
+		t.Fatal("removing a profile must retire its grant without changing earlier snapshots")
+	}
+}

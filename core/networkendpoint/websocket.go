@@ -25,6 +25,28 @@ func BaseFromWebSocketURL(endpoint url.URL) (url.URL, bool) {
 	return endpoint, true
 }
 
+// RelayHTTPBase reverses the protocol suffix on a WebSocket endpoint. A
+// mount can itself end in /v2/ws, so callers must pass the full endpoint.
+func RelayHTTPBase(websocketURL string) (*url.URL, error) {
+	endpoint, err := url.Parse(websocketURL)
+	if err != nil {
+		return nil, err
+	}
+	base, ok := BaseFromWebSocketURL(*endpoint)
+	if !ok {
+		return nil, ErrInvalid
+	}
+	switch base.Scheme {
+	case "ws":
+		base.Scheme = "http"
+	case "wss":
+		base.Scheme = "https"
+	default:
+		return nil, ErrInvalid
+	}
+	return &base, nil
+}
+
 // RelayBaseHint is a display address. Routing queries never enter diagnostics.
 type RelayBaseHint struct{ address string }
 

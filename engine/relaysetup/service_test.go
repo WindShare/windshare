@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -46,6 +47,7 @@ func (store *memoryStore) Save(config Snapshot) error {
 			return err
 		}
 	}
+	config.ConsoleApprovals = config.ConsoleApprovals.Retain(config.Config)
 	store.saved = clone(config)
 	return nil
 }
@@ -122,10 +124,13 @@ func TestFirstRelayDoesNotAcquireFrontendAuthorityFromDiscovery(t *testing.T) {
 		t.Fatal(result, store.saved.Config, err)
 	}
 }
+func acceptConsole(context.Context, ConsoleConfirmation) error { return nil }
+
 func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEarly(t *testing.T) {
 	store := &memoryStore{saved: prior(), failInstall: true}
 	now := time.Unix(100, 0)
 	claims, confirmations, requests, waits := 0, 0, 0, 0
+	loginReady := make(chan struct{})
 	var claimDigest string
 	client := fakeHTTP(func(req *http.Request) (*http.Response, error) {
 		var body map[string]string
@@ -173,20 +178,31 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 			return nil, nil
 		}
 	})
-	dependencies := Dependencies{Store: store, HTTP: client, Now: func() time.Time { return now },
+	dependencies := Dependencies{Store: store, HTTP: client, PublicHTTP: client, Now: func() time.Time { return now },
+		LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		},
 		Wait: func(_ context.Context, delay time.Duration) error {
 			waits++
+			select {
+			case <-loginReady:
+			case <-time.After(2 * time.Second):
+				t.Fatal("login not reported during polling")
+			}
 			if delay < 5*time.Second || delay > maximumRetry {
 				t.Fatal(delay)
 			}
 			now = now.Add(delay)
 			return nil
 		}}
-	request := Request{URL: "https://private.example", DeviceName: "Laptop", Operation: AuthorizeDevice}
+	request := Request{URL: "https://private.example", DeviceName: "Laptop", ConfirmConsole: acceptConsole, Operation: AuthorizeDevice}
 	var login *ServiceLogin
 	if _, err := New(dependencies).Run(t.Context(), request, func(event Progress) {
-		if event.Stage == "approval_required" {
-			login = event.ServiceLogin
+		if event.Approval != nil {
+			login = event.Approval.ServiceLogin
+			if login.Status == LoginAvailable {
+				close(loginReady)
+			}
 		}
 	}); err == nil {
 		t.Fatal("disk failure was not surfaced")
@@ -225,8 +241,8 @@ func TestCancelledRequestKeepsPriorConfigurationAndCanBeExplicitlyAbandoned(t *t
 			return nil, nil
 		}
 	})
-	service := New(Dependencies{Store: store, HTTP: client, Now: func() time.Time { return now }, Wait: func(context.Context, time.Duration) error { return context.Canceled }})
-	if _, err := service.Run(t.Context(), Request{URL: "https://private.example", DeviceName: "Laptop", Operation: AddProfile}, nil); !errors.Is(err, context.Canceled) {
+	service := New(Dependencies{Store: store, HTTP: client, PublicHTTP: client, Now: func() time.Time { return now }, Wait: func(context.Context, time.Duration) error { return context.Canceled }})
+	if _, err := service.Run(t.Context(), Request{URL: "https://private.example", DeviceName: "Laptop", ConfirmConsole: acceptConsole, Operation: AddProfile}, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	if store.saved.Pending == nil || len(store.saved.Profiles) != 1 {

@@ -144,7 +144,7 @@ func TestNativeOwnerEnrollmentAndGuestCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	_, err = service.Run(ctx, request, func(p Progress) {
-		if p.Stage == "approval_required" && p.GuestAvailable {
+		if p.Approval != nil && p.Approval.GuestAvailable {
 			cancel()
 		}
 	})

@@ -11,10 +11,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 )
 
 const (
+	ConsoleApprovals     = "console-approvals.json"
 	CommunityEligibility = "community-eligibility.json"
 	Settings             = "settings"
 	maximumCommitBytes   = 256 * 1024
@@ -126,7 +128,7 @@ func (tx *Transaction) location(name string) (string, error) {
 		return tx.path, nil
 	}
 	// Records cannot escape the settings namespace or replace the recovery log.
-	if name != CommunityEligibility && (!filepath.IsLocal(name) || filepath.Dir(filepath.FromSlash(name)) != "setup" || filepath.Ext(name) != ".json") {
+	if name != CommunityEligibility && name != ConsoleApprovals && (!filepath.IsLocal(name) || filepath.Dir(filepath.FromSlash(name)) != "setup" || filepath.Ext(name) != ".json") {
 		return "", errors.New("invalid operation record name")
 	}
 	return filepath.Join(StateDirectory(tx.path), filepath.FromSlash(name)), nil
@@ -165,6 +167,15 @@ func (tx *Transaction) Operations() ([]string, error) {
 	setupDir := filepath.Join(StateDirectory(tx.path), "setup")
 	entries, err := os.ReadDir(setupDir)
 	if errors.Is(err, os.ErrNotExist) {
+		// On Windows ReadDir also reports PATH_NOT_FOUND for an existing
+		// regular file. Only a missing directory means there are no records.
+		if runtime.GOOS == "windows" {
+			if info, statErr := os.Stat(setupDir); statErr == nil && !info.IsDir() {
+				return nil, &fs.PathError{Op: "readdir", Path: setupDir, Err: ErrParentNotDirectory}
+			} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+				return nil, statErr
+			}
+		}
 		return nil, nil
 	}
 	if err != nil {

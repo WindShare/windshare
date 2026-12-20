@@ -1,4 +1,4 @@
-import { IMAGE_FILE_BYTES } from './image-header'
+import { IMAGE_FILE_BYTES } from './image-policy'
 
 const PREVIEWABLE_IMAGE_EXTENSION = /\.(?:png|jpe?g|webp)$/iu
 const PREVIEWABLE_VIDEO_EXTENSION = /\.(?:mp4|m4v)$/iu

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/core/urlhost"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
@@ -25,10 +26,12 @@ const (
 )
 
 type claimAuthority struct {
-	OperationID string `json:"operation_id"`
-	RelayURL    string `json:"relay_url"`
-	ConsoleURL  string `json:"console_url"`
-	ClaimSecret string `json:"claim_secret"`
+	ApprovedConsoleOrigin string            `json:"approved_console_origin,omitempty"`
+	RelayConstraint       addressConstraint `json:"relay_address_constraint,omitempty"`
+	OperationID           string            `json:"operation_id"`
+	RelayURL              string            `json:"relay_url"`
+	ConsoleURL            string            `json:"console_url"`
+	ClaimSecret           string            `json:"claim_secret"`
 }
 
 type setupIntent struct {
@@ -45,12 +48,12 @@ type setupIntent struct {
 }
 
 type enrollment struct {
-	ID                string `json:"id"`
-	UserCode          string `json:"user_code"`
-	VerificationURL   string `json:"verification_url"`
-	ExpiresAt         int64  `json:"expires_at"`
-	IntervalMS        int64  `json:"interval_ms"`
-	AccountInvitation string `json:"account_invitation,omitempty"`
+	ID              string        `json:"id"`
+	UserCode        string        `json:"user_code"`
+	VerificationURL string        `json:"verification_url"`
+	ExpiresAt       int64         `json:"expires_at"`
+	IntervalMS      int64         `json:"interval_ms"`
+	Account         *accountOffer `json:"account,omitempty"`
 }
 type credential struct {
 	Role      relayprofile.CredentialRole `json:"role,omitempty"`
@@ -60,7 +63,11 @@ type credential struct {
 
 // Only an installation checkpoint can publish a credential.
 type setupPhase interface{ stage() string }
-type requesting struct{}
+type requesting struct {
+	// A retry may reach the console even if the original dial fails. Both
+	// responses can still advance this request until one is committed.
+	RetryStarted bool `json:"retry_started,omitempty"`
+}
 type awaiting struct {
 	Enrollment enrollment `json:"enrollment"`
 }
@@ -78,10 +85,18 @@ type PendingSetup struct {
 	phase setupPhase
 }
 
+func (pending *PendingSetup) isInitialRequest() bool {
+	request, ok := pending.phase.(requesting)
+	return ok && !request.RetryStarted
+}
+
 func (pending *PendingSetup) matches(request Request) bool {
-	// Both entry points can reach the same enrollment. An explicit key import
-	// must never continue an approval instead of installing the supplied key.
-	return request.AccessKey == "" && sameRelay(pending.RelayURL, request.URL)
+	if pending == nil || !sameRelay(pending.RelayURL, request.URL) {
+		return false
+	}
+	// Both browser entry points can resume a pairing. An ordinary key import
+	// never acquires it, even at the same address.
+	return request.AccessKey == "" || (request.ReplaceOperationID != "" && request.ReplaceOperationID == pending.OperationID)
 }
 
 func (pending *PendingSetup) enrollment() enrollment {
@@ -108,7 +123,8 @@ func (pending *PendingSetup) withPhase(phase setupPhase) *PendingSetup {
 
 func (authority claimAuthority) validAuthority() bool {
 	secret, err := base64.RawURLEncoding.DecodeString(authority.ClaimSecret)
-	return err == nil && len(secret) == claimSecretBytes && secureEndpoint(authority.ConsoleURL) &&
+	_, destinationErr := authority.consoleDestination()
+	return err == nil && len(secret) == claimSecretBytes && destinationErr == nil &&
 		authority.OperationID != "" && len(authority.OperationID) <= maximumOperationIDBytes &&
 		!strings.ContainsFunc(authority.OperationID, func(c rune) bool {
 			return (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_'
@@ -120,7 +136,7 @@ func (pending *PendingSetup) validate() error {
 	if !pending.validAuthority() || pending.SettingsRevision == "" ||
 		(pending.Operation != AddProfile && pending.Operation != AuthorizeDevice) ||
 		ValidateDeviceName(pending.DeviceName) != nil ||
-		(pending.AccountLoginPage != "" && !secureEndpoint(pending.AccountLoginPage)) {
+		!validLoginPage(pending.RelayURL, pending.AccountLoginPage) {
 		return invalid
 	}
 	console, _ := url.Parse(pending.ConsoleURL)
@@ -140,7 +156,7 @@ func (pending *PendingSetup) validate() error {
 		return invalid
 	}
 	approval := pending.enrollment()
-	if _, err := pending.serviceLogin(approval.AccountInvitation); err != nil {
+	if _, err := pending.offeredLogin(approval.Account); err != nil {
 		return invalid
 	}
 	if !validEnrollment(approval, console) || approval.ExpiresAt <= 0 {
@@ -161,12 +177,16 @@ func validUserCode(code string) bool {
 // validEnrollment checks the console origin binding, user code safety, and
 // polling bounds shared by live enrollment responses and persisted checkpoints.
 func validEnrollment(approval enrollment, console *url.URL) bool {
-	if console == nil {
+	if console == nil || strings.Contains(approval.VerificationURL, "\\") || strings.ContainsFunc(approval.VerificationURL, isUnsafeAdvertisedURLRune) {
 		return false
 	}
 	verification, err := url.Parse(approval.VerificationURL)
-	return err == nil && verification.User == nil &&
-		verification.Scheme == console.Scheme && verification.Host == console.Host &&
+	if err != nil || verification.User != nil || verification.Scheme != console.Scheme {
+		return false
+	}
+	expected, err := urlhost.Origin(console)
+	actual, verifyErr := urlhost.Origin(verification)
+	return err == nil && verifyErr == nil && expected == actual &&
 		approval.ID != "" && validUserCode(approval.UserCode) &&
 		approval.IntervalMS >= minimumPollIntervalMS && approval.IntervalMS <= maximumPollIntervalMS
 }
@@ -226,27 +246,27 @@ func (pending *PendingSetup) restore(disk checkpointDocument) error {
 		return errors.New("missing relay setup intent")
 	}
 	pending.setupIntent = *disk.Intent
+	var err error
 	switch disk.Stage {
-	case "requesting":
-		var value requesting
-		if err := strictDecode(disk.Data, &value); err != nil {
-			return err
-		}
-		pending.phase = value
-	case "awaiting":
-		var value awaiting
-		if err := strictDecode(disk.Data, &value); err != nil {
-			return err
-		}
-		pending.phase = value
-	case "installing":
-		var value installing
-		if err := strictDecode(disk.Data, &value); err != nil {
-			return err
-		}
-		pending.phase = value
+	case (requesting{}).stage():
+		pending.phase, err = restorePhase[requesting](disk.Data)
+	case (awaiting{}).stage():
+		pending.phase, err = restorePhase[awaiting](disk.Data)
+	case (installing{}).stage():
+		pending.phase, err = restorePhase[installing](disk.Data)
 	default:
 		return errors.New("unknown setup checkpoint stage")
 	}
+	if err != nil {
+		return err
+	}
 	return pending.validate()
+}
+
+func restorePhase[T setupPhase](data []byte) (setupPhase, error) {
+	var value T
+	if err := strictDecode(data, &value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }

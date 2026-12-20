@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -78,7 +79,7 @@ func TestRelayCommandsInstallThroughEngineWithoutAdministratorAuthority(t *testi
 					return nil
 				},
 				engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-					Store: relaysetup.FileStore{Settings: store}, HTTP: server.Client(),
+					Store: relaysetup.FileStore{Settings: store}, HTTP: server.Client(), PublicHTTP: server.Client(),
 				}},
 			}
 			t.Cleanup(app.closeTerminalOutput)
@@ -190,9 +191,11 @@ func newRelayTestApp(t *testing.T, client *http.Client) (*App, *bytes.Buffer, *b
 	t.Helper()
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 	var stdout, stderr bytes.Buffer
-	app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-		Store: relaysetup.FileStore{Settings: store}, HTTP: client,
-	}}}
+	setup := relaysetup.Dependencies{Store: relaysetup.FileStore{Settings: store}}
+	if client != nil {
+		setup.HTTP, setup.PublicHTTP = client, client
+	}
+	app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: setup}}
 	t.Cleanup(app.closeTerminalOutput)
 	return app, &stdout, &stderr
 }
@@ -366,6 +369,8 @@ func TestRelayApprovalShowsServiceLoginWithoutAutoOpeningBrowser(t *testing.T) {
 				name += "/no-browser"
 			}
 			t.Run(name, func(t *testing.T) {
+				shown, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
 				server := httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 					var response any
 					switch request.URL.Path {
@@ -377,6 +382,9 @@ func TestRelayApprovalShowsServiceLoginWithoutAutoOpeningBrowser(t *testing.T) {
 							"verification_uri_complete": approveURL, "account_invitation": invitation,
 							"expires_at": time.Now().Add(time.Minute).UnixMilli(), "interval_ms": 5000}
 					case "/api/enrollments/claim":
+						// An already approved code may finish before optional DNS.
+						// Simulate approval only after the user can choose sign-in.
+						<-shown.Done()
 						response = map[string]string{"credential_id": "credential", "access_key": "service-member-key"}
 					case "/api/enrollments/installed":
 						response = map[string]bool{"ok": true}
@@ -390,6 +398,14 @@ func TestRelayApprovalShowsServiceLoginWithoutAutoOpeningBrowser(t *testing.T) {
 					}
 				}))
 				app, stdout, stderr := newRelayTestApp(t, server.Client())
+				app.Stderr = &cancelOnWriteBuffer{buf: stderr, cancel: func() {
+					if strings.Contains(stderr.String(), loginPage+"#invite=") {
+						cancel()
+					}
+				}}
+				app.engineConfig.RelaySetup.LookupIP = func(context.Context, string, string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+				}
 				app.openBrowser = func(_ context.Context, target string) error {
 					t.Errorf("service-login enrollment auto-opened browser for %q", target)
 					return nil
@@ -404,11 +420,11 @@ func TestRelayApprovalShowsServiceLoginWithoutAutoOpeningBrowser(t *testing.T) {
 				out := stderr.String()
 				for _, want := range []string{
 					"Sign in with accounts.example: " + loginPage + "#invite=" + invitation,
-					"Or pair as node owner: " + approveURL,
+					approveURL,
 					"Device code: ABCD-EFGH",
 				} {
-					if !strings.Contains(out, want) {
-						t.Fatalf("stderr missing %q:\n%s", want, out)
+					if strings.Count(out, want) != 1 {
+						t.Fatalf("expected %q exactly once:\n%s", want, out)
 					}
 				}
 				if stdout.Len() != 0 || strings.Contains(out, "service-member-key") {
@@ -568,8 +584,8 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 		Stdout: &stdout, Stderr: &stderr,
 		engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
 			Store: relaysetup.FileStore{Settings: store},
-			HTTP:  server.Client(),
-			Now:   func() time.Time { return now },
+			HTTP:  server.Client(), PublicHTTP: server.Client(),
+			Now: func() time.Time { return now },
 		}},
 	}
 	t.Cleanup(app.closeTerminalOutput)
@@ -592,8 +608,8 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 		Stdout: &pStdout, Stderr: &pStderr,
 		engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
 			Store: relaysetup.FileStore{Settings: pendingStore},
-			HTTP:  server.Client(),
-			Now:   func() time.Time { return now },
+			HTTP:  server.Client(), PublicHTTP: server.Client(),
+			Now: func() time.Time { return now },
 		}},
 	}
 	t.Cleanup(pendingApp.closeTerminalOutput)
@@ -821,7 +837,7 @@ func TestRelaySetupFailureNamesTheOperationOnce(t *testing.T) {
 			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 			var stdout, stderr bytes.Buffer
 			app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-				Store: relaysetup.FileStore{Settings: store}, HTTP: server.Client(),
+				Store: relaysetup.FileStore{Settings: store}, HTTP: server.Client(), PublicHTTP: server.Client(),
 			}}}
 			t.Cleanup(app.closeTerminalOutput)
 			if code := app.Run(t.Context(), []string{"relay", "add", relayURL, "--no-browser"}); code != ExitFailure {
@@ -883,14 +899,14 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			cancelHTTP: func() relaysetup.HTTPClient {
 				return failingHTTPClient{err: &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}}
 			},
-			wantErr: "relay refused the connection",
+			wantErr: "console refused the connection",
 		},
 		{
 			name: "unreachable relay",
 			cancelHTTP: func() relaysetup.HTTPClient {
 				return failingHTTPClient{err: errors.New("dial tcp 192.0.2.1:443: connect: network is unreachable")}
 			},
-			wantErr: "could not reach relay",
+			wantErr: "could not reach console",
 		},
 		{
 			name: "server 503",

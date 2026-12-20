@@ -317,6 +317,8 @@ func (c *SharedBlockCache) removeEntryLocked(element *list.Element) {
 			delete(c.entriesByRev, identity)
 		}
 	}
+	// Eviction releases cache capacity only. Readers and queued sends may
+	// still share this block, so its backing array must never be recycled here.
 	c.lru.Remove(element)
 	c.used -= entry.bytes
 	c.reservation.shrink(entry.bytes)

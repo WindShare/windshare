@@ -361,9 +361,13 @@ func (w *Writer) popNext() *writeEntry {
 }
 
 func (w *Writer) deliver(ctx context.Context, entry *writeEntry) error {
+	kind := entry.message.Kind()
 	sealed, err := w.sealer.SealMessage(entry.message)
+	// A canceled caller can leave the physical send waiting on lane capacity.
+	// Once sealed, even a tiny tail must stop pinning the borrowed block.
+	entry.message = protocolsession.Message{}
 	if err != nil {
-		wrapped := protocolsession.MarkNotSent(&DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.message.Kind(), err)})
+		wrapped := protocolsession.MarkNotSent(&DeliveryError{err: fmt.Errorf("write message kind %d: %w", kind, err)})
 		w.finishEntry(entry, 0, wrapped)
 		return wrapped
 	}
@@ -383,7 +387,7 @@ func (w *Writer) deliver(ctx context.Context, entry *writeEntry) error {
 		w.finishEntry(entry, disposition, stoppedErr)
 		return ctx.Err()
 	}
-	var wrapped error = &DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.message.Kind(), sendErr)}
+	var wrapped error = &DeliveryError{err: fmt.Errorf("write message kind %d: %w", kind, sendErr)}
 	if disposition != framechannel.SendAccepted {
 		wrapped = protocolsession.MarkNotSent(wrapped)
 	}

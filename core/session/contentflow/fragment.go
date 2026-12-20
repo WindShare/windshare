@@ -53,42 +53,62 @@ func bindEncodedBlock(object []byte) encodedBlock {
 	}
 }
 
+// FragmentRecord snapshots every fragment so the caller may immediately reuse object.
 func FragmentRecord(operationID protocolsession.OperationID, object []byte) ([]protocolsession.Message, error) {
 	return bindEncodedBlock(object).fragments(operationID)
 }
 
 func (block encodedBlock) fragments(operationID protocolsession.OperationID) ([]protocolsession.Message, error) {
-	length := block.source.Len()
-	if operationID.IsZero() || block.recordID.IsZero() || length == 0 || length > records.MaxBlockRecordObjectBytes {
-		return nil, ErrFragmentMalformed
+	layout, err := block.layout(operationID)
+	if err != nil {
+		return nil, err
 	}
-	count := (length + MaxFragmentPayloadBytes - 1) / MaxFragmentPayloadBytes
-	if count == 0 || count > MaxFragmentCount {
-		return nil, ErrFragmentMalformed
-	}
-	messages := make([]protocolsession.Message, count)
-	for index := range count {
-		start := index * MaxFragmentPayloadBytes
-		end := min(start+MaxFragmentPayloadBytes, length)
-		var header [FragmentHeaderBytes]byte
-		header[0] = protocolsession.FragmentCodecVersion
-		header[1] = byte(protocolsession.MessageBlockFragment)
-		if index == count-1 {
-			header[2] = 1
-		}
-		operationID.PutBigEndian(header[4:12])
-		copy(header[12:28], block.recordID[:])
-		binary.BigEndian.PutUint32(header[28:32], uint32(index))
-		binary.BigEndian.PutUint32(header[32:36], uint32(count))
-		binary.BigEndian.PutUint32(header[36:40], uint32(length))
-		binary.BigEndian.PutUint32(header[40:44], uint32(end-start))
-		message, err := block.source.Message(header[:], start, end)
+	messages := make([]protocolsession.Message, layout.count)
+	for index := range messages {
+		header, start, end := layout.at(index)
+		messages[index], err = block.source.Message(header[:], start, end)
 		if err != nil {
 			return nil, fmt.Errorf("build block fragment %d: %w", index, err)
 		}
-		messages[index] = message
 	}
 	return messages, nil
+}
+
+// Both snapshot and streaming callers need identical geometry, independently
+// of who owns the payload and how long each fragment can be retained.
+type fragmentLayout struct {
+	operationID   protocolsession.OperationID
+	recordID      records.RecordID
+	length, count int
+}
+
+func (block encodedBlock) layout(operationID protocolsession.OperationID) (fragmentLayout, error) {
+	length := block.source.Len()
+	if operationID.IsZero() || block.recordID.IsZero() || length == 0 || length > records.MaxBlockRecordObjectBytes {
+		return fragmentLayout{}, ErrFragmentMalformed
+	}
+	count := (length + MaxFragmentPayloadBytes - 1) / MaxFragmentPayloadBytes
+	if count > MaxFragmentCount {
+		return fragmentLayout{}, ErrFragmentMalformed
+	}
+	return fragmentLayout{operationID: operationID, recordID: block.recordID, length: length, count: count}, nil
+}
+
+func (layout fragmentLayout) at(index int) (header [FragmentHeaderBytes]byte, start, end int) {
+	start = index * MaxFragmentPayloadBytes
+	end = min(start+MaxFragmentPayloadBytes, layout.length)
+	header[0] = protocolsession.FragmentCodecVersion
+	header[1] = byte(protocolsession.MessageBlockFragment)
+	if index == layout.count-1 {
+		header[2] = 1
+	}
+	layout.operationID.PutBigEndian(header[4:12])
+	copy(header[12:28], layout.recordID[:])
+	binary.BigEndian.PutUint32(header[28:32], uint32(index))
+	binary.BigEndian.PutUint32(header[32:36], uint32(layout.count))
+	binary.BigEndian.PutUint32(header[36:40], uint32(layout.length))
+	binary.BigEndian.PutUint32(header[40:44], uint32(end-start))
+	return header, start, end
 }
 
 // DecodeAuthenticatedFragment must only receive plaintext returned by an

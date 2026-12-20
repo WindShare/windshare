@@ -205,14 +205,8 @@ func (config Config) validateFields() error {
 		if err != nil {
 			return invalidRelayFieldError(fmt.Sprintf("profiles[%d].url", index), err)
 		}
-		for _, page := range []string{profile.ConsoleURL, profile.OfferedFrontend} {
-			if page != "" && ValidateFrontURL(page) != nil {
-				return configDiagnosticError{
-					detail: "invalid relay management or frontend address",
-					field:  fmt.Sprintf("profiles[%d]", index),
-					reason: ReasonInvalidRelayMetadataURL,
-				}
-			}
+		if err := validateRelayMetadata(index, profile); err != nil {
+			return err
 		}
 		saved[endpoint.DialURL] = true
 	}
@@ -232,6 +226,19 @@ func (config Config) validateFields() error {
 			return ErrConfig
 		}
 		seen[endpoint.DialURL] = true
+	}
+	return nil
+}
+
+func validateRelayMetadata(index int, profile relayprofile.Candidate) error {
+	for _, page := range []string{profile.ConsoleURL, profile.OfferedFrontend} {
+		if page != "" && ValidateFrontURL(page) != nil {
+			return configDiagnosticError{
+				detail: "invalid relay management or frontend address",
+				field:  fmt.Sprintf("profiles[%d]", index),
+				reason: ReasonInvalidRelayMetadataURL,
+			}
+		}
 	}
 	return nil
 }

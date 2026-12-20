@@ -39,10 +39,16 @@ impl SetupPage {
 }
 
 fn setup_finished_feedback(model: &Model) -> Option<Text> {
-    let Setup::Finished { context } = &model.setup else {
+    let Setup::Finished {
+        context,
+        revocation_pending,
+    } = &model.setup
+    else {
         return None;
     };
-    if context.frontend_saved {
+    if *revocation_pending {
+        Some(Text::KeySavedRevocationPending)
+    } else if context.frontend_saved {
         Some(Text::FrontendSaved)
     } else if context.relay_saved {
         let enabled = model
@@ -91,7 +97,7 @@ fn settings_setup_banner(setup: &Setup) -> Option<SettingsSetupBanner<'_>> {
 }
 
 pub fn relay_removed_toast(previous: &Model, current: &Model) -> Option<Text> {
-    let Setup::Finished { context } = &current.setup else {
+    let Setup::Finished { context, .. } = &current.setup else {
         return None;
     };
     if !context.relay_removed {
@@ -99,7 +105,7 @@ pub fn relay_removed_toast(previous: &Model, current: &Model) -> Option<Text> {
     }
     let already_shown = matches!(
         &previous.setup,
-        Setup::Finished { context: prev } if prev.id == context.id && prev.relay_removed
+        Setup::Finished { context: prev, .. } if prev.id == context.id && prev.relay_removed
     );
     (!already_shown).then_some(Text::RelayRemoved)
 }

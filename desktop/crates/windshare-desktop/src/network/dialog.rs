@@ -284,6 +284,10 @@ impl SetupDialog {
         }
     }
 
+    pub(crate) fn shows_active_setup(&self, cx: &App) -> bool {
+        self.other_running_setup(cx).is_none() && self.shows_setup_progress(cx)
+    }
+
     pub(super) fn shows_setup_progress(&self, cx: &App) -> bool {
         setup_shows_progress(self.setup(cx))
     }

@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"net/url"
 	"time"
 
 	"github.com/windshare/windshare/core/networkendpoint"
@@ -93,20 +92,8 @@ func inspect(data []byte, now time.Time, domain string, lifetime uint64) (Descri
 // RelayBaseURL is for APIs that append their protocol path. The signed descriptor
 // carries the complete canonical WebSocket endpoint, never an ambiguous base.
 func (descriptor Descriptor) RelayBaseURL() string {
-	endpoint, err := url.Parse(descriptor.RelayEndpoint)
+	base, err := networkendpoint.RelayHTTPBase(descriptor.RelayEndpoint)
 	if err != nil {
-		return ""
-	}
-	base, ok := networkendpoint.BaseFromWebSocketURL(*endpoint)
-	if !ok {
-		return ""
-	}
-	switch base.Scheme {
-	case "ws":
-		base.Scheme = "http"
-	case "wss":
-		base.Scheme = "https"
-	default:
 		return ""
 	}
 	return base.String()

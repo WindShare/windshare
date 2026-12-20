@@ -93,8 +93,8 @@ func TestNativeOpenRelayCanBeSavedBeforeAuthorizingTheDevice(t *testing.T) {
 	input.RelayOperation = relaysetup.AuthorizeDevice
 	var approvalURL string
 	result, err = setup.run(t.Context(), input, func(progress relaysetup.Progress) {
-		if progress.Stage == "approval_required" {
-			approvalURL = progress.VerificationURL
+		if progress.Approval != nil {
+			approvalURL = progress.Approval.VerificationURL
 		}
 	})
 	if err != nil || !result.RelaySaved || enrollments.Load() != 1 || approvalURL != server.URL+"/approve" {
@@ -142,7 +142,7 @@ func TestNativeCancellationRevokesPendingApprovalAndPreservesFrontend(t *testing
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	result, err := setup.run(ctx, SetupInput{RelayURL: server.URL, RelayOperation: relaysetup.AddProfile, FrontURL: "https://chosen.example"}, func(progress relaysetup.Progress) {
-		if progress.Stage == "approval_required" {
+		if progress.Approval != nil {
 			cancel()
 		}
 	})
@@ -158,8 +158,8 @@ func TestNativeCancellationRevokesPendingApprovalAndPreservesFrontend(t *testing
 	}
 }
 
-func TestNativeRevocationFailureAllowsAnotherRelay(t *testing.T) {
-	var cancellations atomic.Int32
+func relayWithUnconfirmedInstallation(t *testing.T, cancellations *atomic.Int32) *httptest.Server {
+	t.Helper()
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := "http://" + r.Host
 		var reply any
@@ -183,7 +183,68 @@ func TestNativeRevocationFailureAllowsAnotherRelay(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(reply)
 	}))
-	defer first.Close()
+	t.Cleanup(first.Close)
+	return first
+}
+
+func TestNativeKeySwitchBindsTheDisplayedPairing(t *testing.T) {
+	var cancellations atomic.Int32
+	relay := relayWithUnconfirmedInstallation(t, &cancellations)
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	setup := newTestNativeSetup(t, store)
+	app, _, _ := fixture(t)
+	app.deps.setup, app.deps.cancelSetup, app.deps.load = setup.run, setup.cancel, store.Load
+	// The discovery response uses the equivalent spelling without a trailing slash.
+	original := SetupInput{ID: "pair", RelayURL: relay.URL + "/", RelayOperation: relaysetup.AddProfile}
+	if reply := app.execute(Request{Command: "configure", Setup: &original}); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	app.work.Wait()
+	failed := app.snapshot().Setup
+	if failed.Recovery != relaysetup.RecoveryContinue || failed.receiptID == "" || failed.RelayURL != original.RelayURL {
+		t.Fatal("not resumable", failed)
+	}
+	switchKey := SetupInput{ID: "switch", RelayURL: original.RelayURL, RelayOperation: original.RelayOperation,
+		AccessKey: "manual-key", ReplaceSetupID: original.ID}
+	for _, change := range []func(*SetupInput){
+		func(i *SetupInput) { i.ReplaceSetupID = "" },
+		func(i *SetupInput) { i.ReplaceSetupID = "stale" },
+		func(i *SetupInput) { i.RelayURL += "other" },
+		func(i *SetupInput) { i.AccessKey = "" },
+		func(i *SetupInput) { i.FrontURL = "https://other.example" },
+	} {
+		invalid := switchKey
+		change(&invalid)
+		if reply := app.execute(Request{Command: "configure", Setup: &invalid}); reply.Error == nil {
+			t.Fatal("conflicting request displaced the pairing")
+		}
+		if current := app.snapshot().Setup; current.ID != failed.ID || current.receiptID != failed.receiptID || cancellations.Load() != 0 {
+			t.Fatal("lost cancellation authority after a rejected switch")
+		}
+	}
+	for range 2 {
+		if reply := app.execute(Request{Command: "configure", Setup: &switchKey}); reply.Error != nil {
+			t.Fatal(reply.Error)
+		}
+		app.work.Wait()
+	}
+	if view := app.snapshot().Setup; view.State != "finished" || !view.RelaySaved || !view.RevocationPending || view.Recovery != "" {
+		t.Fatal("pending cleanup hid the saved key", view)
+	}
+	saved, err := (relaysetup.FileStore{Settings: store}).Load()
+	if err != nil || cancellations.Load() != 1 || saved.Pending != nil || len(saved.Profiles) != 1 ||
+		saved.Profiles[0].AccessKey != switchKey.AccessKey || saved.Profiles[0].Role != relayprofile.Service {
+		t.Fatal("manual key was not saved exactly once", err, cancellations.Load())
+	}
+	switchKey.ID = "late"
+	if reply := app.execute(Request{Command: "configure", Setup: &switchKey}); reply.Error == nil {
+		t.Fatal("a stale switch became an ordinary key import")
+	}
+}
+
+func TestNativeRevocationFailureAllowsAnotherRelay(t *testing.T) {
+	var cancellations atomic.Int32
+	first := relayWithUnconfirmedInstallation(t, &cancellations)
 	other := httptest.NewServer(http.NotFoundHandler())
 	defer other.Close()
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}

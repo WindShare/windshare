@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -43,7 +42,8 @@ func (snapshot Snapshot) revocationFor(address string) (revocation, bool) {
 
 // Replace the installation checkpoint at the same path in one atomic write.
 // A crash leaves either the original installation or a non-installable receipt.
-func stageRevocations(tx *statefile.Transaction, before, after map[string]revocation) error {
+func stageRevocations(tx *statefile.Transaction, original Snapshot, after map[string]revocation) error {
+	before := original.revocations
 	for id := range before {
 		if _, kept := after[id]; !kept {
 			if err := tx.Delete(recordName(id)); err != nil {
@@ -54,6 +54,9 @@ func stageRevocations(tx *statefile.Transaction, before, after map[string]revoca
 	for id, work := range after {
 		if before[id] == work {
 			continue
+		}
+		if original.isolatedOperation(id) {
+			return ErrDamagedSetup
 		}
 		if id != work.OperationID || !work.valid() {
 			return errors.New("invalid credential revocation record")
@@ -78,7 +81,7 @@ func stageRevocations(tx *statefile.Transaction, before, after map[string]revoca
 
 func (run *workflow) notifyCancellation(ctx context.Context, work revocation) error {
 	var response map[string]any
-	err := run.call(ctx, http.MethodPost, endpoint(work.ConsoleURL, "enrollments/cancel"),
+	err := run.post(ctx, work.claimAuthority, "/cancel",
 		map[string]string{"enrollment_id": work.EnrollmentID, "claim_secret": work.ClaimSecret}, &response)
 	if err != nil {
 		logFailure(run.dependencies.Log, "relay_cancel_failed", err,

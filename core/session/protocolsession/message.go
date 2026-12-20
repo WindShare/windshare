@@ -84,7 +84,7 @@ type Message struct {
 	kind        MessageKind
 	hasID       bool
 	bodyOffset  int
-	plaintext   []byte
+	plaintext   plaintextView
 }
 
 func (m Message) Kind() MessageKind { return m.kind }
@@ -93,39 +93,30 @@ func (m Message) OperationID() (OperationID, bool) {
 	return m.operationID, m.hasID
 }
 
-func (m Message) bodyBytes() []byte { return m.plaintext[m.bodyOffset:] }
+func (m Message) body() plaintextView { return m.plaintext.suffix(m.bodyOffset) }
 
-func (m Message) Body() []byte { return bytes.Clone(m.bodyBytes()) }
+func (m Message) Body() []byte { return m.body().clone() }
 
 // BodyLen returns the length of the authenticated message body without copying.
-func (m Message) BodyLen() int { return len(m.plaintext) - m.bodyOffset }
+func (m Message) BodyLen() int { return m.PlaintextLen() - m.bodyOffset }
 
 // CopyBodyAt copies authenticated body bytes starting at offset into dst without
-// exposing the Message's internal backing slice.
+// exposing the Message's internal backing slices.
 func (m Message) CopyBodyAt(dst []byte, offset int) int {
-	if offset < 0 || offset >= m.BodyLen() {
-		return 0
-	}
-	return copy(dst, m.bodyBytes()[offset:])
+	return m.body().copyAt(dst, offset)
 }
 
-// BodyEqualAt reports whether the len(target) authenticated body bytes starting
-// at offset equal target, without exposing or copying the backing slice. The
-// body may extend past offset+len(target); only those len(target) bytes are
-// compared.
+// BodyEqualAt compares exactly len(target) authenticated bytes at offset.
 func (m Message) BodyEqualAt(offset int, target []byte) bool {
-	if offset < 0 || offset > m.BodyLen() || len(target) > m.BodyLen()-offset {
-		return false
-	}
-	return bytes.Equal(m.bodyBytes()[offset:offset+len(target)], target)
+	return m.body().equalAt(offset, target)
 }
 
 // PlaintextLen returns the length of the validated wire plaintext without copying.
-func (m Message) PlaintextLen() int { return len(m.plaintext) }
+func (m Message) PlaintextLen() int { return m.plaintext.len() }
 
 // CanSeal covers envelope framing only. Fragment geometry and control schemas
 // are validated by their respective consumers.
-func (m Message) CanSeal() bool { return len(m.plaintext) != 0 && m.kind.Valid() }
+func (m Message) CanSeal() bool { return m.PlaintextLen() != 0 && m.kind.Valid() }
 
 func (m Message) IsData() bool { return m.kind == MessageBlockFragment }
 
@@ -191,7 +182,7 @@ func NewMessage(kind MessageKind, operationID *OperationID, body []byte) (Messag
 		operationID: id,
 		hasID:       hasID,
 		bodyOffset:  len(plaintext) - len(body),
-		plaintext:   plaintext,
+		plaintext:   plaintextView{first: plaintext},
 	}, nil
 }
 
@@ -226,7 +217,7 @@ func decodeMessage(plaintext []byte, ownership plaintextOwnership) (Message, err
 		if ownership != ownedPlaintext {
 			plaintext = bytes.Clone(plaintext)
 		}
-		return ownedFragmentMessage(operationID, plaintext), nil
+		return fragmentMessage(operationID, plaintextView{first: plaintext}), nil
 	}
 
 	var fields map[uint64]cbor.RawMessage
@@ -250,7 +241,7 @@ func decodeMessage(plaintext []byte, ownership plaintextOwnership) (Message, err
 	if err != nil {
 		return Message{}, err
 	}
-	if !bytes.Equal(message.plaintext, plaintext) {
+	if !bytes.Equal(message.plaintext.contiguous(nil), plaintext) {
 		return Message{}, ErrNonCanonicalMessage
 	}
 	return message, nil
@@ -262,7 +253,7 @@ func EncodeMessage(message Message) ([]byte, error) {
 	if !message.CanSeal() {
 		return nil, ErrInvalidMessage
 	}
-	return bytes.Clone(message.plaintext), nil
+	return message.plaintext.clone(), nil
 }
 
 // FragmentSource shares an encoded object across recipients without exposing
@@ -272,7 +263,9 @@ type FragmentSource struct {
 }
 
 // BorrowFragmentSource requires the owner to keep data unchanged until the
-// last source is dropped. Messages own their bytes independently.
+// last source is dropped. Message copies and owns its bytes independently,
+// whereas BorrowedMessage borrows data, which must remain immutable for the
+// lifetime of the returned Message.
 func BorrowFragmentSource(data []byte) FragmentSource {
 	return FragmentSource{data: data}
 }
@@ -281,31 +274,49 @@ func (s FragmentSource) Len() int { return len(s.data) }
 
 func (s FragmentSource) Clone() []byte { return bytes.Clone(s.data) }
 
-func (s FragmentSource) Message(header []byte, start, end int) (Message, error) {
+func (s FragmentSource) validateFragment(header []byte, start, end int) (OperationID, []byte, error) {
 	if start < 0 || start >= end || end > len(s.data) {
-		return Message{}, fmt.Errorf("%w: fragment range [%d,%d) outside source of %d bytes", ErrInvalidMessage, start, end, len(s.data))
+		return 0, nil, fmt.Errorf("%w: fragment range [%d,%d) outside source of %d bytes", ErrInvalidMessage, start, end, len(s.data))
 	}
-	payload := s.data[start:end]
+	payload := s.data[start:end:end]
 	if len(header) < fragmentRoutingHeaderBytes {
-		return Message{}, ErrFragmentHeader
+		return 0, nil, ErrFragmentHeader
 	}
 	if len(header) > MaxEnvelopePlaintextBytes || len(payload) > MaxEnvelopePlaintextBytes-len(header) {
-		return Message{}, fmt.Errorf("%w: %d bytes", ErrMessageTooLarge, len(header)+len(payload))
+		return 0, nil, fmt.Errorf("%w: %d bytes", ErrMessageTooLarge, len(header)+len(payload))
 	}
 	if !isFragmentPlaintext(header) {
-		return Message{}, fmt.Errorf("%w: expected block fragment header", ErrInvalidMessage)
+		return 0, nil, fmt.Errorf("%w: expected block fragment header", ErrInvalidMessage)
 	}
 	operationID, err := validateFragmentRoutingHeader(header)
 	if err != nil {
-		return Message{}, err
+		return 0, nil, err
 	}
-	owned := make([]byte, len(header)+len(payload))
-	copy(owned, header)
-	copy(owned[len(header):], payload)
-	return ownedFragmentMessage(operationID, owned), nil
+	return operationID, payload, nil
 }
 
-func ownedFragmentMessage(operationID OperationID, plaintext []byte) Message {
+func (s FragmentSource) Message(header []byte, start, end int) (Message, error) {
+	operationID, payload, err := s.validateFragment(header, start, end)
+	if err != nil {
+		return Message{}, err
+	}
+	owned := plaintextView{first: header, second: payload}.clone()
+	return fragmentMessage(operationID, plaintextView{first: owned}), nil
+}
+
+// BorrowedMessage builds a block-fragment Message that clones header and
+// borrows s.data[start:end] without copying the payload. Callers must keep the
+// underlying FragmentSource bytes immutable for the lifetime of the returned
+// Message.
+func (s FragmentSource) BorrowedMessage(header []byte, start, end int) (Message, error) {
+	operationID, payload, err := s.validateFragment(header, start, end)
+	if err != nil {
+		return Message{}, err
+	}
+	return fragmentMessage(operationID, plaintextView{first: bytes.Clone(header), second: payload}), nil
+}
+
+func fragmentMessage(operationID OperationID, plaintext plaintextView) Message {
 	return Message{kind: MessageBlockFragment, operationID: operationID, hasID: true, plaintext: plaintext}
 }
 
@@ -409,16 +420,14 @@ func validateCBORValue(value any) error {
 }
 
 func (m Message) OperationFingerprint(direction Direction) [sha256.Size]byte {
-	body := m.bodyBytes()
-	preimage := make([]byte, 0, 2+OperationIDBytes+len(body))
+	preimage := make([]byte, 0, 2+OperationIDBytes+m.BodyLen())
 	preimage = append(preimage, byte(direction), byte(m.kind))
 	if m.hasID {
 		preimage = m.operationID.AppendBigEndian(preimage)
 	} else {
 		preimage = append(preimage, make([]byte, OperationIDBytes)...)
 	}
-	preimage = append(preimage, body...)
-	return sha256.Sum256(preimage)
+	return sha256.Sum256(m.body().appendTo(preimage))
 }
 
 func (kind MessageKind) Valid() bool {
