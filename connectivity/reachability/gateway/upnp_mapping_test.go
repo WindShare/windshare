@@ -514,3 +514,163 @@ func TestUPnPAlternatePortRequiresItsOwnWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestUPnPUnconfirmedRenewalWithOmittedOrRewrittenDescription(t *testing.T) {
+	disabled := func(description string) *http.Response {
+		body := "<NewLeaseDuration>120</NewLeaseDuration><NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>0</NewEnabled>"
+		if description != "" {
+			body += "<NewPortMappingDescription>" + description + "</NewPortMappingDescription>"
+		}
+		return soapSuccess("GetSpecificPortMappingEntry", body)
+	}
+	for _, tc := range []struct {
+		name     string
+		initial  string
+		reply    func(original string) *http.Response
+		wantLost bool
+	}{
+		{"omitted stays omitted", "", func(string) *http.Response { return installedMapping("60") }, false},
+		{"rewritten stays rewritten", "NAT", func(string) *http.Response { return describedMapping("60", "NAT") }, false},
+		{"omitted replaced by foreign", "", func(string) *http.Response { return describedMapping("120", "another-program") }, true},
+		{"rewritten replaced by foreign", "NAT", func(string) *http.Response { return describedMapping("120", "another-program") }, true},
+		{"rewritten cleared", "NAT", func(string) *http.Response { return installedMapping("120") }, true},
+		{"verified replaced by foreign", "$original", func(string) *http.Response { return describedMapping("120", "another-program") }, true},
+		{"verified cleared", "$original", func(string) *http.Response { return installedMapping("120") }, true},
+		{"omitted disabled", "", func(string) *http.Response { return disabled("") }, true},
+		{"omitted permanent", "", func(string) *http.Response { return installedMapping("0") }, true},
+		{"omitted conflicting target", "", func(string) *http.Response { return foreignMapping() }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var original string
+			renewing := false
+			var actions []string
+			client := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+				action, args := readSOAPRequest(t, req)
+				actions = append(actions, action)
+				switch action {
+				case "AddPortMapping":
+					if !renewing {
+						original = args["NewPortMappingDescription"]
+						return soapReply(req, ""), nil
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+				case "GetSpecificPortMappingEntry":
+					if !renewing {
+						return describedMapping("120", strings.Replace(tc.initial, "$original", original, 1)), nil
+					}
+					return tc.reply(original), nil
+				}
+				return successfulMapping(req), nil
+			}}
+			lease, err := client.Create(t.Context(), request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			renewing = true
+			actions = nil
+			_, err = client.Renew(t.Context(), request(), lease)
+			if !slices.Equal(actions, []string{"AddPortMapping", "GetSpecificPortMappingEntry"}) {
+				t.Fatal("unexpected actions", actions)
+			}
+			if errors.Is(err, r.ErrLeaseLost) != tc.wantLost {
+				t.Fatalf("ErrLeaseLost=%v want %v (err=%v)", errors.Is(err, r.ErrLeaseLost), tc.wantLost, err)
+			}
+			if errors.Is(err, r.ErrRenewalUnconfirmed) != !tc.wantLost {
+				t.Fatalf("ErrRenewalUnconfirmed=%v want %v (err=%v)", errors.Is(err, r.ErrRenewalUnconfirmed), !tc.wantLost, err)
+			}
+		})
+	}
+}
+
+func TestUPnPUnconfirmedRenewalBackoffPreservesUnverifiedLease(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		description string
+		retainOnly  bool
+		recoverAt   int
+	}{
+		{"omitted persistent active", "", false, 0},
+		{"rewritten persistent retain-only", "NAT", true, 0},
+		{"rewritten transient recovery", "NAT", true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			createdAt := now.Add(r.DefaultHeadStart)
+			initialExpiry := createdAt.Add(r.DefaultLeaseTTL)
+			var renewTimes []int
+			var adds, deletes int
+			client := &UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+				action, _ := readSOAPRequest(t, req)
+				switch action {
+				case "AddPortMapping":
+					adds++
+					if adds == 1 {
+						return soapReply(req, ""), nil
+					}
+					renewTimes = append(renewTimes, int(now.Sub(createdAt)/time.Second))
+					if tc.recoverAt > 0 && len(renewTimes) >= tc.recoverAt {
+						return soapReply(req, ""), nil
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+				case "GetSpecificPortMappingEntry":
+					return describedMapping("120", tc.description), nil
+				case "DeletePortMapping":
+					deletes++
+				}
+				return successfulMapping(req), nil
+			}}
+			a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}})
+			d := r.Demand{ID: "live", Endpoint: request().Endpoint, Content: true}
+			reconcile := func() time.Time {
+				t.Helper()
+				d.Until = now.Add(r.DefaultDemandTTL)
+				if err := a.SetDemand(d); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+				for _, f := range a.Facts() {
+					if f.Kind == "ipv4-mapping" {
+						return f.ExpiresAt
+					}
+				}
+				return time.Time{}
+			}
+			reconcile()
+			now = createdAt
+			if got := reconcile(); !got.Equal(initialExpiry) {
+				t.Fatal("initial expiry", got)
+			}
+			d.Direct, d.RetainLease = tc.retainOnly, tc.retainOnly
+			if tc.recoverAt > 0 {
+				now = createdAt.Add(r.DefaultLeaseTTL / 2)
+				if got := reconcile(); !got.Equal(initialExpiry) {
+					t.Fatalf("first unconfirmed renewal dropped lease: got %v want %v", got, initialExpiry)
+				}
+				now = now.Add(2 * time.Second)
+				wantExtended := now.Add(r.DefaultLeaseTTL)
+				if got := reconcile(); !got.Equal(wantExtended) {
+					t.Fatalf("recovery did not extend lease: got %v want %v", got, wantExtended)
+				}
+				a.Close(t.Context())
+				if !slices.Equal(renewTimes, []int{60, 62}) || deletes != 1 {
+					t.Fatalf("renewTimes=%v deletes=%d", renewTimes, deletes)
+				}
+				return
+			}
+			for second := 1; second <= 130; second++ {
+				now = createdAt.Add(time.Duration(second) * time.Second)
+				var want time.Time
+				if now.Before(initialExpiry) {
+					want = initialExpiry
+				}
+				if got := reconcile(); !got.Equal(want) {
+					t.Fatalf("second %d: expires=%v want %v", second, got, want)
+				}
+			}
+			a.Close(t.Context())
+			if !slices.Equal(renewTimes, []int{60, 62, 66, 74, 90, 110}) || deletes != 0 {
+				t.Fatalf("renewTimes=%v deletes=%d", renewTimes, deletes)
+			}
+		})
+	}
+}

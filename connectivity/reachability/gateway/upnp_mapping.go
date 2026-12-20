@@ -51,10 +51,13 @@ func (u *UPnP) renewMapping(ctx context.Context, request r.Request, lease r.Leas
 type mappingToken struct {
 	endpoint r.Endpoint
 	port     uint16
-	// An IGD can acknowledge a renewal but keep echoing the first marker.
-	// Only a marker seen on the mapping can justify a later rollback.
-	issuedMarker   string
-	verifiedMarker string
+	// An IGD can keep echoing the first marker across renewals, or omit and
+	// rewrite descriptions altogether. observedDescription records what the
+	// gateway last echoed so an unconfirmed renewal only reports lease loss on
+	// an actual change; markerVerified marks our own marker for rollback checks.
+	issuedMarker        string
+	observedDescription string
+	markerVerified      bool
 }
 
 func ownsMapping(request r.Request, lease r.Lease) bool {
@@ -114,32 +117,37 @@ const (
 )
 
 type mappingAssessment struct {
-	decision       mappingDecision
-	lifetime       time.Duration
-	verifiedMarker string
+	decision            mappingDecision
+	lifetime            time.Duration
+	observedDescription string
+	markerVerified      bool
 }
 
-func (w mappingWrite) assess(previous mappingToken, limit time.Duration, entry map[string]string) mappingAssessment {
+func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Duration, entry map[string]string) mappingAssessment {
 	target := compareMappingTarget(w.endpoint.Local, entry)
 	if target == targetConflict {
 		return mappingAssessment{decision: rejectMapping}
 	}
 	description := entry["NewPortMappingDescription"]
 	currentMarker := description != "" && description == w.issuedMarker
-	previousMarker := description != "" && description == previous.verifiedMarker
+	previousMarker := renewing && previous.markerVerified && description != "" && description == previous.observedDescription
 	confirmedTarget := w.err == nil && target == targetMatch
 	lifetime, duration := classifyMappingDuration(entry["NewLeaseDuration"], limit)
 	if target == targetMatch && entry["NewEnabled"] == "1" && duration == durationAllowed {
 		// Omitted or rewritten descriptions allow an acknowledged lease, but
-		// must not become evidence of ownership for a future renewal.
+		// must not become evidence of ownership for rollback or creation.
 		if confirmedTarget || currentMarker {
-			result := mappingAssessment{decision: publishMapping, lifetime: lifetime}
-			if currentMarker || previousMarker {
-				result.verifiedMarker = description
+			return mappingAssessment{
+				decision:            publishMapping,
+				lifetime:            lifetime,
+				observedDescription: description,
+				markerVerified:      currentMarker || previousMarker,
 			}
-			return result
 		}
-		if previousMarker || (description != "" && description == previous.issuedMarker) {
+		// Retaining an unchanged gateway description (including omitted or
+		// rewritten ones) avoids revoking an active lease when only the
+		// renewal acknowledgement is ambiguous.
+		if renewing && (description == previous.observedDescription || (description != "" && description == previous.issuedMarker)) {
 			return mappingAssessment{decision: retainPreviousLease}
 		}
 		return mappingAssessment{decision: rejectMapping}
@@ -174,10 +182,11 @@ func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Le
 		}
 		return r.Lease{}, noInstallFallback, errors.Join(write.err, err)
 	}
-	result := write.assess(previous, request.Lifetime, entry)
+	result := write.assess(previous, renewing, request.Lifetime, entry)
 	switch result.decision {
 	case publishMapping:
-		write.verifiedMarker = result.verifiedMarker
+		write.observedDescription = result.observedDescription
+		write.markerVerified = result.markerVerified
 		lease.Token = write.mappingToken
 		lease.Lifetime = result.lifetime
 		return lease, noInstallFallback, nil
