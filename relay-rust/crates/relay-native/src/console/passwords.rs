@@ -14,11 +14,9 @@ use argon2::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 use windshare_relay_console::http::{ConsoleError, required_str};
 
 const MIN_PASSWORD: usize = 12;
@@ -53,34 +51,6 @@ impl PasswordGate {
     }
 }
 
-pub(super) struct CallerState {
-    abandoned: AtomicBool,
-}
-
-impl CallerState {
-    pub(super) const fn active() -> Self {
-        Self {
-            abandoned: AtomicBool::new(false),
-        }
-    }
-
-    fn is_abandoned(&self) -> bool {
-        self.abandoned.load(Ordering::Acquire)
-    }
-
-    fn abandon(&self) {
-        self.abandoned.store(true, Ordering::Release);
-    }
-}
-
-struct AbandonOnDrop(Arc<CallerState>);
-
-impl Drop for AbandonOnDrop {
-    fn drop(&mut self) {
-        self.0.abandon();
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) enum PasswordAction {
     Initialize,
@@ -98,10 +68,35 @@ impl PasswordAction {
     }
 }
 
-enum PreparedPassword {
-    Initialize,
-    Login { stored_hash: String },
-    Change { stored_hash: String },
+#[derive(Clone, Copy)]
+struct ValidatedPassword<'a>(&'a str);
+
+impl<'a> ValidatedPassword<'a> {
+    fn parse(password: &'a str) -> Result<Self> {
+        if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
+            return Err(invalid().into());
+        }
+        Ok(Self(password))
+    }
+
+    const fn as_bytes(&self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+}
+
+enum PreparedPassword<'a> {
+    Initialize {
+        new_password: ValidatedPassword<'a>,
+    },
+    Login {
+        stored_hash: String,
+        password: &'a str,
+    },
+    Change {
+        stored_hash: String,
+        current: &'a str,
+        next: ValidatedPassword<'a>,
+    },
 }
 
 enum ComputedPassword {
@@ -117,15 +112,18 @@ enum ComputedPassword {
     },
 }
 
-const fn invalid() -> ConsoleError {
-    ConsoleError::bad_request("invalid_request")
+impl ComputedPassword {
+    const fn action(&self) -> PasswordAction {
+        match self {
+            Self::Initialize { .. } => PasswordAction::Initialize,
+            Self::Login { .. } => PasswordAction::Login,
+            Self::Change { .. } => PasswordAction::Change,
+        }
+    }
 }
 
-fn validate_new_password(password: &str) -> Result<()> {
-    if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
-        return Err(invalid().into());
-    }
-    Ok(())
+const fn invalid() -> ConsoleError {
+    ConsoleError::bad_request("invalid_request")
 }
 
 fn stored_password(db: &Connection) -> Result<Option<String>> {
@@ -143,8 +141,7 @@ fn require_session(db: &Connection, session: &str, now: u64) -> Result<()> {
     Ok(())
 }
 
-fn hash_password(password: &str) -> Result<String> {
-    validate_new_password(password)?;
+fn hash_password(password: ValidatedPassword<'_>) -> Result<String> {
     let salt = SaltString::encode_b64(&random::<16>()?).map_err(|_| invalid())?;
     Ok(Argon2::default()
         .hash_password(password.as_bytes(), &salt)
@@ -161,24 +158,28 @@ fn matches_password(stored_hash: &str, password: &str) -> bool {
         })
 }
 
-impl PreparedPassword {
-    fn compute(self, body: &Value) -> Result<ComputedPassword> {
+impl PreparedPassword<'_> {
+    fn compute(self) -> Result<ComputedPassword> {
         match self {
-            Self::Initialize => Ok(ComputedPassword::Initialize {
-                new_hash: hash_password(required_str(body, "password")?)?,
+            Self::Initialize { new_password } => Ok(ComputedPassword::Initialize {
+                new_hash: hash_password(new_password)?,
             }),
-            Self::Login { stored_hash } => {
-                if !matches_password(&stored_hash, required_str(body, "password")?) {
+            Self::Login {
+                stored_hash,
+                password,
+            } => {
+                if !matches_password(&stored_hash, password) {
                     return Err(ConsoleError::unauthorized("invalid_password").into());
                 }
                 Ok(ComputedPassword::Login {
                     expected_hash: stored_hash,
                 })
             }
-            Self::Change { stored_hash } => {
-                let current = required_str(body, "current_password")?;
-                let next = required_str(body, "new_password")?;
-                validate_new_password(next)?;
+            Self::Change {
+                stored_hash,
+                current,
+                next,
+            } => {
                 if !matches_password(&stored_hash, current) {
                     return Err(ConsoleError::forbidden("invalid_password").into());
                 }
@@ -192,11 +193,11 @@ impl PreparedPassword {
 }
 
 fn ensure_caller_active(
-    caller: &CallerState,
+    caller: &CancellationToken,
     action: PasswordAction,
     phase: &'static str,
 ) -> Result<()> {
-    if caller.is_abandoned() {
+    if caller.is_cancelled() {
         tracing::debug!(
             event = "node_console_password_abandoned",
             path = action.path(),
@@ -206,6 +207,13 @@ fn ensure_caller_active(
         return Err(anyhow!("password request abandoned during {phase}"));
     }
     Ok(())
+}
+
+pub(super) struct PasswordRequest<'a> {
+    pub(super) action: PasswordAction,
+    pub(super) body: &'a Value,
+    pub(super) session: &'a str,
+    pub(super) caller: &'a CancellationToken,
 }
 
 impl Console {
@@ -218,36 +226,50 @@ impl Console {
         // Wait without occupying a blocking thread. The worker must keep the permit
         // even if the HTTP deadline drops its JoinHandle during an Argon2 call.
         let permit = self.0.password_gate.acquire().await;
-        let caller = Arc::new(CallerState::active());
-        let _abandon = AbandonOnDrop(Arc::clone(&caller));
+        let caller = CancellationToken::new();
+        let _cancel = caller.clone().drop_guard();
         let console = self.clone();
         tokio::task::spawn_blocking(move || {
-            console.password_request(&permit, action, &body, &session, now_ms, &caller)
+            let request = PasswordRequest {
+                action,
+                body: &body,
+                session: &session,
+                caller: &caller,
+            };
+            console.password_request(&permit, &request, now_ms)
         })
         .await?
     }
 
     pub(super) fn password_request(
         &self,
-        _permit: &PasswordPermit,
-        action: PasswordAction,
-        body: &Value,
-        session: &str,
+        permit: &PasswordPermit,
+        request: &PasswordRequest<'_>,
         now: impl Fn() -> Result<u64>,
-        caller: &CallerState,
+    ) -> Result<Reply> {
+        self.password_request_with(permit, request, now, PreparedPassword::compute)
+    }
+
+    fn password_request_with<'a>(
+        &self,
+        _permit: &PasswordPermit,
+        request: &PasswordRequest<'a>,
+        now: impl Fn() -> Result<u64>,
+        compute: impl FnOnce(PreparedPassword<'a>) -> Result<ComputedPassword>,
     ) -> Result<Reply> {
         let mut phase = "begin";
         let result = self
-            .begin_password(action, body, session, &now)
+            .begin_password(request, &now)
             .and_then(|prepared| {
+                ensure_caller_active(request.caller, request.action, phase)?;
                 phase = "compute";
-                ensure_caller_active(caller, action, phase)?;
-                prepared.compute(body)
+                let computed = compute(prepared)?;
+                ensure_caller_active(request.caller, request.action, phase)?;
+                Ok(computed)
             })
             .and_then(|computed| {
                 phase = "finish";
-                ensure_caller_active(caller, action, phase)?;
-                self.finish_password(computed, session, now)
+                self.finish_password(computed, request.session, now, request.caller)
             });
         let reply = match result {
             Ok(reply) => {
@@ -259,8 +281,8 @@ impl Console {
         let error = reply.body.get("error").and_then(Value::as_str);
         tracing::debug!(
             event = "node_console_request",
-            path = action.path(),
-            ?action,
+            path = request.action.path(),
+            action = ?request.action,
             phase,
             status = reply.status.as_u16(),
             ?error,
@@ -268,45 +290,65 @@ impl Console {
         Ok(reply)
     }
 
-    fn begin_password(
+    fn begin_password<'a>(
         &self,
-        action: PasswordAction,
-        body: &Value,
-        session: &str,
+        request: &PasswordRequest<'a>,
         now: impl FnOnce() -> Result<u64>,
-    ) -> Result<PreparedPassword> {
+    ) -> Result<PreparedPassword<'a>> {
+        enum Snapshot<'a> {
+            Initialize(ValidatedPassword<'a>),
+            Login(String),
+            Change(String),
+        }
+
+        ensure_caller_active(request.caller, request.action, "begin")?;
         let mut db = self.lock_db()?;
+        ensure_caller_active(request.caller, request.action, "begin")?;
         let tx = db.transaction()?;
         let now = now()?;
         database::cleanup(&tx, now)?;
-        let prepared = match action {
+        let snapshot = match request.action {
             PasswordAction::Initialize => {
                 if sessions::initialized(&tx)?
-                    || Digest::of(required_str(body, "token")?.as_bytes()) != self.0.bootstrap
+                    || Digest::of(required_str(request.body, "token")?.as_bytes())
+                        != self.0.bootstrap
                 {
                     return Err(ConsoleError::forbidden("initialization_consumed").into());
                 }
-                validate_new_password(required_str(body, "password")?)?;
-                PreparedPassword::Initialize
+                Snapshot::Initialize(ValidatedPassword::parse(required_str(
+                    request.body,
+                    "password",
+                )?)?)
             }
             PasswordAction::Login => {
                 let stored_hash =
                     stored_password(&tx)?.ok_or(ConsoleError::unauthorized("uninitialized"))?;
                 database::throttle(&tx, "login", MAX_LOGIN_ATTEMPTS, now)?;
-                PreparedPassword::Login { stored_hash }
+                Snapshot::Login(stored_hash)
             }
             PasswordAction::Change => {
-                require_session(&tx, session, now)?;
+                require_session(&tx, request.session, now)?;
                 database::throttle(&tx, "password_change", MAX_LOGIN_ATTEMPTS, now)?;
                 let stored_hash =
                     stored_password(&tx)?.ok_or(ConsoleError::forbidden("invalid_password"))?;
-                PreparedPassword::Change { stored_hash }
+                Snapshot::Change(stored_hash)
             }
         };
         // Invalid input and failed verifications still consume the attempt.
         tx.commit()?;
         drop(db);
-        Ok(prepared)
+        match snapshot {
+            Snapshot::Initialize(new_password) => Ok(PreparedPassword::Initialize { new_password }),
+            Snapshot::Login(stored_hash) => Ok(PreparedPassword::Login {
+                stored_hash,
+                password: required_str(request.body, "password")?,
+            }),
+            Snapshot::Change(stored_hash) => Ok(PreparedPassword::Change {
+                stored_hash,
+                current: required_str(request.body, "current_password")?,
+                next: ValidatedPassword::parse(required_str(request.body, "new_password")?)?,
+            }),
+        }
     }
 
     fn finish_password(
@@ -314,8 +356,12 @@ impl Console {
         computed: ComputedPassword,
         session: &str,
         now: impl FnOnce() -> Result<u64>,
+        caller: &CancellationToken,
     ) -> Result<Reply> {
+        let action = computed.action();
+        ensure_caller_active(caller, action, "finish")?;
         let mut db = self.lock_db()?;
+        ensure_caller_active(caller, action, "finish")?;
         let tx = db.transaction()?;
         let now = now()?;
         let initializing = matches!(computed, ComputedPassword::Initialize { .. });

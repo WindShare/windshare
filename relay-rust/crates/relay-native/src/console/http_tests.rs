@@ -137,3 +137,46 @@ async fn abandoned_initialize_request_skips_commit_after_drop() {
         .unwrap();
     assert_eq!(session.body["error"], "uninitialized");
 }
+
+#[tokio::test]
+async fn abandoned_login_waiting_for_database_does_not_consume_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::generate().unwrap();
+    let console = open(
+        &dir.path().join("node.sqlite"),
+        &identity,
+        &Policy::default(),
+    );
+    console
+        .lock_db()
+        .unwrap()
+        .execute("INSERT INTO console_owner VALUES(1,'initial-record')", [])
+        .unwrap();
+    let node = Runtime::default();
+
+    {
+        let _db = console.lock_db().unwrap();
+        let login = console.run(
+            Route::new(Method::POST, "/api/login".parse().unwrap()),
+            json!({"password": "wrong"}),
+            String::new(),
+            &node,
+        );
+        assert!(login.now_or_never().is_none());
+        assert!(console.0.password_gate.try_acquire().is_none());
+    }
+    let _settled = tokio::time::timeout(
+        HTTP_REQUEST_TIMEOUT,
+        console.0.password_gate.acquire_for_test(),
+    )
+    .await
+    .unwrap();
+    let attempts: u32 = console
+        .lock_db()
+        .unwrap()
+        .query_row("SELECT count(*) FROM console_attempts", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(attempts, 0);
+}

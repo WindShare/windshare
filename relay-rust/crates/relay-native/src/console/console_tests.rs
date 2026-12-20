@@ -25,14 +25,14 @@ impl Console {
                     .password_gate
                     .try_acquire()
                     .expect("uncontended password gate in synchronous test");
-                self.password_request(
-                    &permit,
+                let caller = tokio_util::sync::CancellationToken::new();
+                let request = passwords::PasswordRequest {
                     action,
                     body,
                     session,
-                    || Ok(now),
-                    &passwords::CallerState::active(),
-                )
+                    caller: &caller,
+                };
+                self.password_request(&permit, &request, || Ok(now))
             }
             Route::Direct(method, uri) => self.direct(&method, &uri, body, session, now, node),
         }

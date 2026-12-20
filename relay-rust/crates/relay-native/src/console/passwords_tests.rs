@@ -25,6 +25,7 @@ fn initialized_console() -> (tempfile::TempDir, Console, String) {
             },
             "",
             || Ok(START),
+            &CancellationToken::new(),
         )
         .unwrap()
         .cookie
@@ -33,16 +34,32 @@ fn initialized_console() -> (tempfile::TempDir, Console, String) {
 }
 
 fn pending_change(console: &Console, owner: &str) -> ComputedPassword {
-    let prepared = console
-        .begin_password(PasswordAction::Change, &json!({}), owner, || Ok(START))
-        .unwrap();
-    let PreparedPassword::Change { stored_hash } = prepared else {
+    let body = json!({"current_password": "ignored", "new_password": "replacement-password"});
+    let caller = CancellationToken::new();
+    let request = PasswordRequest {
+        action: PasswordAction::Change,
+        body: &body,
+        session: owner,
+        caller: &caller,
+    };
+    let prepared = console.begin_password(&request, || Ok(START)).unwrap();
+    let PreparedPassword::Change { stored_hash, .. } = prepared else {
         panic!("missing password snapshot")
     };
     ComputedPassword::Change {
         previous_hash: stored_hash,
         new_hash: "replacement".into(),
     }
+}
+
+fn attempt_count(console: &Console) -> u32 {
+    console
+        .lock_db()
+        .unwrap()
+        .query_row("SELECT count(*) FROM console_attempts", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
 }
 
 fn rejected(result: Result<Reply>) -> ConsoleError {
@@ -81,7 +98,7 @@ fn management_continues_and_logout_supersedes_a_pending_password_change() {
         .unwrap();
     assert_eq!(logout.status, StatusCode::OK);
     assert_eq!(
-        rejected(console.finish_password(change, &owner, || Ok(START))),
+        rejected(console.finish_password(change, &owner, || Ok(START), &CancellationToken::new())),
         ConsoleError::unauthorized("login_required")
     );
     let db = console.lock_db().unwrap();
@@ -94,7 +111,12 @@ fn password_change_rechecks_expiry_at_commit_without_another_cleanup() {
     let (_dir, console, owner) = initialized_console();
     let change = pending_change(&console, &owner);
     assert_eq!(
-        rejected(console.finish_password(change, &owner, || Ok(START + ADMIN_SESSION_LIFETIME_MS))),
+        rejected(console.finish_password(
+            change,
+            &owner,
+            || Ok(START + ADMIN_SESSION_LIFETIME_MS),
+            &CancellationToken::new()
+        )),
         ConsoleError::unauthorized("login_required")
     );
 }
@@ -103,10 +125,18 @@ fn password_change_rechecks_expiry_at_commit_without_another_cleanup() {
 fn stale_password_results_cannot_create_sessions_or_replace_a_newer_record() {
     let (_dir, console, owner) = initialized_console();
     let change = pending_change(&console, &owner);
+    let login_body = json!({"password": "ignored"});
+    let caller = CancellationToken::new();
+    let login_request = PasswordRequest {
+        action: PasswordAction::Login,
+        body: &login_body,
+        session: "",
+        caller: &caller,
+    };
     let login = console
-        .begin_password(PasswordAction::Login, &json!({}), "", || Ok(START))
+        .begin_password(&login_request, || Ok(START))
         .unwrap();
-    let PreparedPassword::Login { stored_hash } = login else {
+    let PreparedPassword::Login { stored_hash, .. } = login else {
         panic!("missing password snapshot")
     };
     console
@@ -121,12 +151,13 @@ fn stale_password_results_cannot_create_sessions_or_replace_a_newer_record() {
                 expected_hash: stored_hash,
             },
             "",
-            || Ok(START)
+            || Ok(START),
+            &CancellationToken::new(),
         )),
         ConsoleError::unauthorized("invalid_password")
     );
     assert_eq!(
-        rejected(console.finish_password(change, &owner, || Ok(START))),
+        rejected(console.finish_password(change, &owner, || Ok(START), &CancellationToken::new())),
         ConsoleError::forbidden("invalid_password")
     );
     assert_eq!(
@@ -135,7 +166,8 @@ fn stale_password_results_cannot_create_sessions_or_replace_a_newer_record() {
                 new_hash: "late".into()
             },
             "",
-            || Ok(START)
+            || Ok(START),
+            &CancellationToken::new(),
         )),
         ConsoleError::forbidden("initialization_consumed")
     );
@@ -176,12 +208,15 @@ fn initialize_rejects_invalid_password_before_starting_hashing() {
         &identity,
         &Policy::default(),
     );
-    let result = console.begin_password(
-        PasswordAction::Initialize,
-        &json!({"token": identity.initialization_token(), "password": "short"}),
-        "",
-        || Ok(START),
-    );
+    let body = json!({"token": identity.initialization_token(), "password": "short"});
+    let caller = CancellationToken::new();
+    let request = PasswordRequest {
+        action: PasswordAction::Initialize,
+        body: &body,
+        session: "",
+        caller: &caller,
+    };
+    let result = console.begin_password(&request, || Ok(START));
     assert_eq!(
         result.err().unwrap().downcast::<ConsoleError>().unwrap(),
         ConsoleError::bad_request("invalid_request")
@@ -193,20 +228,87 @@ fn initialize_rejects_invalid_password_before_starting_hashing() {
 #[test]
 fn abandoned_caller_aborts_password_request_without_mutating_state() {
     let (_dir, console, owner) = initialized_console();
-    let caller = CallerState::active();
-    caller.abandon();
-    let result = {
-        let permit = console.0.password_gate.try_acquire().unwrap();
-        console.password_request(
-            &permit,
-            PasswordAction::Change,
-            &json!({"current_password": "ignored", "new_password": "replacement-password"}),
-            &owner,
-            || Ok(START),
-            &caller,
-        )
+    let caller = CancellationToken::new();
+    caller.cancel();
+    let body = json!({"current_password": "ignored", "new_password": "replacement-password"});
+    let request = PasswordRequest {
+        action: PasswordAction::Change,
+        body: &body,
+        session: &owner,
+        caller: &caller,
     };
-    assert!(result.is_err());
+    let error = console
+        .password_request(
+            &console.0.password_gate.try_acquire().unwrap(),
+            &request,
+            || Ok(START),
+        )
+        .err()
+        .expect("abandoned request must fail");
+    assert!(
+        error.to_string().contains("abandoned during begin"),
+        "{error}"
+    );
+    assert_eq!(attempt_count(&console), 0);
+    let db = console.lock_db().unwrap();
+    assert_eq!(stored_password(&db).unwrap().as_deref(), Some(INITIAL));
+    assert!(sessions::authenticated(&db, &owner, START).unwrap());
+}
+
+#[test]
+fn abandoned_caller_during_compute_skips_commit_and_reports_compute_phase() {
+    let (_dir, console, owner) = initialized_console();
+    let caller = CancellationToken::new();
+    let body = json!({"current_password": "ignored", "new_password": "replacement-password"});
+    let request = PasswordRequest {
+        action: PasswordAction::Change,
+        body: &body,
+        session: &owner,
+        caller: &caller,
+    };
+    let error = console
+        .password_request_with(
+            &console.0.password_gate.try_acquire().unwrap(),
+            &request,
+            || Ok(START),
+            |prepared| {
+                let PreparedPassword::Change { stored_hash, .. } = prepared else {
+                    panic!("expected prepared password change")
+                };
+                // Simulate the HTTP deadline firing while Argon2 is running.
+                caller.cancel();
+                Ok(ComputedPassword::Change {
+                    previous_hash: stored_hash,
+                    new_hash: "replacement".into(),
+                })
+            },
+        )
+        .err()
+        .expect("abandoned request must fail");
+    assert!(
+        error.to_string().contains("abandoned during compute"),
+        "{error}"
+    );
+    assert_eq!(attempt_count(&console), 1);
+    let db = console.lock_db().unwrap();
+    assert_eq!(stored_password(&db).unwrap().as_deref(), Some(INITIAL));
+    assert!(sessions::authenticated(&db, &owner, START).unwrap());
+}
+
+#[test]
+fn abandoned_caller_at_finish_skips_commit() {
+    let (_dir, console, owner) = initialized_console();
+    let change = pending_change(&console, &owner);
+    let caller = CancellationToken::new();
+    caller.cancel();
+    let error = console
+        .finish_password(change, &owner, || Ok(START), &caller)
+        .err()
+        .expect("abandoned finish must fail");
+    assert!(
+        error.to_string().contains("abandoned during finish"),
+        "{error}"
+    );
     let db = console.lock_db().unwrap();
     assert_eq!(stored_password(&db).unwrap().as_deref(), Some(INITIAL));
     assert!(sessions::authenticated(&db, &owner, START).unwrap());
