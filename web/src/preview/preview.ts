@@ -7,11 +7,10 @@ import {
   continueImageHeader,
   sniffImageHeader,
   IMAGE_HEADER_BYTES,
-  ImagePreviewError,
-  isImageHeaderContinuation,
-  type ImageHeader,
   type ImageHeaderContinuation,
 } from './image-header'
+import { ImagePreviewError, type ImageHeader } from './image-policy'
+import { planImageRead, verifiedImageBlob } from './image-payload'
 import {
   Mp4RangePreview,
   VideoPreviewError,
@@ -225,22 +224,19 @@ export class FilePreview {
       ? this.#source.exactSize
       : BigInt(IMAGE_HEADER_BYTES)
     const header = await this.#source.read(byteRange(0n, headerEnd), signal)
-    const sniffed = sniffImageHeader(header, this.#source.exactSize)
-    if (
-      intent === 'automatic-photo' &&
-      isImageHeaderContinuation(sniffed) &&
-      (sniffed.format === 'png' || (sniffed.format === 'webp' && sniffed.header !== undefined))
-    ) {
-      // IHDR and VP8X fix decoded size; metadata reads cannot make an oversized image eligible.
-      requireAutomaticPhotoHeader(sniffed.header)
-    }
-    const image = await this.#completeImageHeader(sniffed, signal)
     signal.throwIfAborted()
-    if (intent === 'automatic-photo') requireAutomaticPhotoHeader(image)
-    if (image !== undefined) {
-      await this.#initializeImage(image, signal)
+    const sniffed = sniffImageHeader(header, this.#source.exactSize)
+    if (sniffed !== undefined) {
+      const image = await this.#admitImage(sniffed, intent, signal)
+      signal.throwIfAborted()
+      const bytes = headerEnd === this.#source.exactSize
+        ? header
+        : await this.#source.read(byteRange(0n, this.#source.exactSize), signal)
+      signal.throwIfAborted()
+      await this.#initializeImage(image, verifiedImageBlob(bytes, image), signal)
       return
     }
+    if (intent === 'automatic-photo') throw new AutomaticPhotoDeferredError('Use Preview to inspect this file')
     if (!looksLikeMp4(header)) throw new PreviewRuntimeError('File is not a supported preview image or MP4 video')
     const video = await this.#openVideo(this.#source, signal).catch((error: unknown) => {
       throw stillImageFailure(error, header) ?? error
@@ -252,32 +248,29 @@ export class FilePreview {
     await this.seek(0, signal)
   }
 
-  async #completeImageHeader(
-    sniffed: ImageHeader | ImageHeaderContinuation | undefined,
+  async #admitImage(
+    probe: ImageHeader | ImageHeaderContinuation,
+    intent: 'manual' | 'automatic-photo',
     signal: AbortSignal,
-  ): Promise<ImageHeader | undefined> {
+  ): Promise<ImageHeader> {
     const exactSize = this.#source.exactSize
     let walked = 0
-    while (isImageHeaderContinuation(sniffed)) {
+    for (;;) {
+      const plan = planImageRead(probe, exactSize)
+      if (intent === 'automatic-photo' && plan.header !== undefined) requireAutomaticPhotoHeader(plan.header)
+      if (plan.kind === 'payload') return plan.header
+      const { offset } = plan.continuation
       // A walk that stops advancing would reread the same window forever.
-      if (sniffed.offset <= walked) throw new PreviewRuntimeError('Image header walk did not advance')
-      walked = sniffed.offset
-      const start = BigInt(sniffed.offset)
-      const end = start + BigInt(IMAGE_HEADER_BYTES) < exactSize
-        ? start + BigInt(IMAGE_HEADER_BYTES)
-        : exactSize
-      const window = await this.#source.read(byteRange(start, end), signal)
-      sniffed = continueImageHeader(window, sniffed, exactSize)
+      if (offset <= walked) throw new PreviewRuntimeError('Image header walk did not advance')
+      walked = offset
+      const start = BigInt(offset)
+      const end = start + BigInt(IMAGE_HEADER_BYTES)
+      const window = await this.#source.read(byteRange(start, end < exactSize ? end : exactSize), signal)
+      probe = continueImageHeader(window, plan.continuation, exactSize)
     }
-    return sniffed
   }
 
-  async #initializeImage(header: ImageHeader, signal: AbortSignal): Promise<void> {
-    const bytes = await this.#source.read(
-      byteRange(0n, this.#source.exactSize),
-      signal,
-    )
-    const blob = new Blob([bytes], { type: header.mimeType })
+  async #initializeImage(header: ImageHeader, blob: Blob, signal: AbortSignal): Promise<void> {
     let decoded: ImageDecodeResult
     try {
       decoded = await this.#decodeImage(blob, signal)

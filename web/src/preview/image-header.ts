@@ -1,14 +1,14 @@
-import { walkWebp, type WebpImageHeader, type WebpValidationPolicy } from './webp-header'
+import {
+  IMAGE_HEADER_WINDOWS,
+  ImagePreviewError,
+  requirePreviewFileSize,
+  validateDimensions,
+  type HeaderWindow,
+  type ImageHeader,
+} from './image-policy'
+import { walkWebp, type WebpContinuation } from './webp-header'
 
 export const IMAGE_HEADER_BYTES = 64 * 1024
-export const IMAGE_FILE_BYTES = 64 * 1024 * 1024
-export const IMAGE_MAXIMUM_DIMENSION = 16_384
-export const IMAGE_DECODED_BYTES = 128 * 1024 * 1024
-// Bounds the serial JPEG segment or PNG chunk header reads (at most 4 MiB)
-// that a file of many tiny segments could force. Real metadata needs far
-// fewer: a Google Cardboard photo carrying its right-eye image and audio in
-// XMP puts the JPEG frame header 2.8 MiB in, 24 windows deep.
-export const IMAGE_HEADER_WINDOWS = 64
 
 const PNG_SIGNATURE = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)
 const JPEG_START = Uint8Array.of(0xff, 0xd8)
@@ -27,37 +27,18 @@ const PNG_CHUNK_FRAMING_BYTES = 12
 const RIFF = 'RIFF'
 const WEBP = 'WEBP'
 
-export interface ImageHeader {
-  readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
-  readonly width: number
-  readonly height: number
-}
-
 type PngImageHeader = ImageHeader & { readonly mimeType: 'image/png' }
-
-export class ImagePreviewError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options)
-    this.name = 'ImagePreviewError'
-  }
-}
 
 // Camera JPEGs routinely place more than one sniff window of metadata (EXIF
 // previews, MPF, ICC, XMP) before the frame header, and PNG encoders do the
 // same with iCCP, XMP and C2PA chunks before IDAT. Segments and chunks are
 // length-prefixed, so the caller resumes the walk at `offset` with another
 // bounded window instead of reading the skipped payloads.
-export type ImageHeaderContinuation = {
-  readonly offset: number
-  /** Sniff windows already walked, including the initial header window. */
-  readonly windows: number
-} & (
-  | { readonly format: 'jpeg' }
+export type ImageHeaderContinuation =
+  | (HeaderWindow & { readonly format: 'jpeg' })
   // PNG dimensions are known before the walk proves that no acTL precedes IDAT.
-  | { readonly format: 'png'; readonly header: PngImageHeader }
-  // Extended WebP fixes its canvas in VP8X before the walk verifies VP8/VP8L.
-  | { readonly format: 'webp'; readonly header?: WebpImageHeader }
-)
+  | (HeaderWindow & { readonly format: 'png'; readonly header: PngImageHeader })
+  | WebpContinuation
 
 export function isImageHeaderContinuation(
   header: ImageHeader | ImageHeaderContinuation | undefined,
@@ -72,7 +53,7 @@ export function sniffImageHeader(
   if (startsWith(bytes, PNG_SIGNATURE)) return walkPng(bytes, undefined, parsePngHeader(bytes, exactSize), exactSize)
   if (startsWith(bytes, JPEG_START)) return walkJpeg(bytes, undefined, JPEG_START.byteLength, exactSize)
   if (ascii(bytes, 0, 4) === RIFF && ascii(bytes, 8, 12) === WEBP) {
-    return walkWebp(bytes, undefined, exactSize, WEBP_POLICY)
+    return walkWebp(bytes, undefined, exactSize)
   }
   return undefined
 }
@@ -123,7 +104,7 @@ export function continueImageHeader(
   exactSize: bigint,
 ): ImageHeader | ImageHeaderContinuation {
   if (continuation.format === 'png') return walkPng(window, continuation, continuation.header, exactSize)
-  if (continuation.format === 'webp') return walkWebp(window, continuation, exactSize, WEBP_POLICY)
+  if (continuation.format === 'webp') return walkWebp(window, continuation, exactSize)
   return walkJpeg(window, continuation, 0, exactSize)
 }
 
@@ -228,32 +209,6 @@ function nextJpegSegment(
   return { marker, header: offset, length, next: offset + length }
 }
 
-const WEBP_POLICY: WebpValidationPolicy = Object.freeze({
-  maxWindows: IMAGE_HEADER_WINDOWS,
-  createError: (message: string) => new ImagePreviewError(message),
-  requireFileSize: requirePreviewFileSize,
-  validateDimensions,
-})
-
-function requirePreviewFileSize(exactSize: bigint): void {
-  if (exactSize <= 0n || exactSize > BigInt(IMAGE_FILE_BYTES)) {
-    throw new ImagePreviewError('Image encoded size exceeds the preview limit')
-  }
-}
-
-function validateDimensions<Header extends ImageHeader>(header: Header, exactSize: bigint): Header {
-  requirePreviewFileSize(exactSize)
-  if (
-    !Number.isSafeInteger(header.width) || !Number.isSafeInteger(header.height) ||
-    header.width <= 0 || header.height <= 0 ||
-    header.width > IMAGE_MAXIMUM_DIMENSION || header.height > IMAGE_MAXIMUM_DIMENSION ||
-    BigInt(header.width) * BigInt(header.height) * 4n > BigInt(IMAGE_DECODED_BYTES)
-  ) {
-    throw new ImagePreviewError('Image dimensions exceed the decoded-memory limit')
-  }
-  return Object.freeze(header)
-}
-
 function isJpegFrameMarker(marker: number): boolean {
   return (marker >= 0xc0 && marker <= 0xc3) ||
     (marker >= 0xc5 && marker <= 0xc7) ||
@@ -276,4 +231,3 @@ function uint16(bytes: Uint8Array, offset: number): number {
 function uint32(bytes: Uint8Array, offset: number): number {
   return new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0, false)
 }
-

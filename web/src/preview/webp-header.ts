@@ -1,4 +1,11 @@
-import type { ImageHeader, ImageHeaderContinuation } from './image-header'
+import {
+  IMAGE_HEADER_WINDOWS,
+  ImagePreviewError,
+  requirePreviewFileSize,
+  validateDimensions,
+  type HeaderWindow,
+  type ImageHeader,
+} from './image-policy'
 
 const WEBP_RIFF_HEADER_BYTES = 12
 const WEBP_CHUNK_HEADER_BYTES = 8
@@ -13,290 +20,163 @@ const WEBP_VP8L_SIG = 0x2f
 const WEBP_VP8L_VERSION_SHIFT = 29
 
 const WEBP_ENDED = 'WebP ended before image bitstream'
+const WEBP_ANIMATED = 'Animated WebP preview is not supported'
 
-export type WebpImageHeader = ImageHeader & { readonly mimeType: 'image/webp' }
-export type WebpContinuation = Extract<ImageHeaderContinuation, { format: 'webp' }>
+type WebpImageHeader = ImageHeader & { readonly mimeType: 'image/webp' }
 
-export interface WebpValidationPolicy {
-  readonly maxWindows: number
-  readonly createError: (message: string) => Error
-  readonly requireFileSize: (exactSize: bigint) => void
-  readonly validateDimensions: (header: WebpImageHeader, exactSize: bigint) => WebpImageHeader
+// A complete initial sniff always contains the first chunk's dimension fields.
+// Only an extended WebP can require another window before its bitstream.
+export interface WebpContinuation extends HeaderWindow {
+  readonly format: 'webp'
+  readonly header: WebpImageHeader
 }
 
-interface WalkContext {
-  readonly window: Uint8Array
-  readonly windowStart: number
-  readonly windowEnd: number
-  readonly windows: number
-  readonly fileEnd: number
-  readonly exactSize: bigint
-  readonly policy: WebpValidationPolicy
-}
+type Chunk =
+  | { readonly kind: 'canvas'; readonly header: WebpImageHeader; readonly next: number }
+  | { readonly kind: 'bitstream'; readonly header: WebpImageHeader }
+  | { readonly kind: 'skip'; readonly next: number }
+  | { readonly kind: 'read-window' }
 
-type StepOutcome =
-  | { readonly done: true; readonly result: WebpImageHeader | WebpContinuation }
-  | { readonly done: false; readonly offset: number; readonly canvas: WebpImageHeader | undefined }
-
-/**
- * Walks WebP RIFF chunks past VP8X until the actual VP8 or VP8L bitstream
- * header is verified. Trusting VP8X alone allows a tiny crafted file to bypass
- * decoded-memory caps or smuggle ANIM/ANMF chunks with the VP8X animation bit
- * cleared.
- */
 export function walkWebp(
   window: Uint8Array,
   from: WebpContinuation | undefined,
   exactSize: bigint,
-  policy: WebpValidationPolicy,
 ): WebpImageHeader | WebpContinuation {
-  policy.requireFileSize(exactSize)
-  if (from === undefined) verifyInitialRiff(window, exactSize, policy)
+  requirePreviewFileSize(exactSize)
+  const view = new DataView(window.buffer, window.byteOffset, window.byteLength)
+  if (from === undefined) requireRiffSize(view, exactSize)
 
-  const windowStart = from?.offset ?? 0
-  const ctx: WalkContext = {
-    window,
-    windowStart,
-    windowEnd: windowStart + window.byteLength,
-    windows: (from?.windows ?? 0) + 1,
-    fileEnd: Number(exactSize),
-    exactSize,
-    policy,
-  }
+  const start = from?.offset ?? 0
+  const remainingFileBytes = Number(exactSize) - start
   let offset = from === undefined ? WEBP_RIFF_HEADER_BYTES : 0
   let canvas = from?.header
-
   for (;;) {
-    const step = stepChunk(ctx, offset, canvas)
-    if (step.done) return step.result
-    offset = step.offset
-    canvas = step.canvas
-  }
-}
-
-function verifyInitialRiff(
-  window: Uint8Array,
-  exactSize: bigint,
-  policy: WebpValidationPolicy,
-): void {
-  if (window.byteLength < WEBP_RIFF_HEADER_BYTES + WEBP_CHUNK_HEADER_BYTES) {
-    throw policy.createError('WebP header is truncated')
-  }
-  const declared = BigInt(uint32LittleEndian(window, 4)) + 8n
-  if (declared !== exactSize) {
-    throw policy.createError('WebP RIFF length does not match the file')
-  }
-}
-
-function stepChunk(
-  ctx: WalkContext,
-  offset: number,
-  canvas: WebpImageHeader | undefined,
-): StepOutcome {
-  const chunkAbs = ctx.windowStart + offset
-  if (chunkAbs >= ctx.fileEnd) throw ctx.policy.createError(WEBP_ENDED)
-  if (offset + WEBP_CHUNK_HEADER_BYTES > ctx.window.byteLength) {
-    if (chunkAbs + WEBP_CHUNK_HEADER_BYTES > ctx.fileEnd) {
-      throw ctx.policy.createError('WebP chunk header is truncated')
+    const chunk = readChunk(view, offset, remainingFileBytes)
+    if (chunk.kind === 'read-window') {
+      return resumeWebp(from, offset, canvas)
     }
-    return { done: true, result: resumeWebp(ctx, chunkAbs, canvas) }
-  }
-
-  const chunkType = ascii(ctx.window, offset, offset + 4)
-  const chunkLen = uint32LittleEndian(ctx.window, offset + 4)
-  const payloadRel = offset + WEBP_CHUNK_HEADER_BYTES
-  const payloadEnd = chunkAbs + WEBP_CHUNK_HEADER_BYTES + chunkLen
-  // Check unpadded payloadEnd here so an odd-length final bitstream chunk
-  // omitting its trailing RIFF pad byte is still accepted; even-byte padding
-  // is applied only when advancing to a subsequent chunk.
-  if (!Number.isSafeInteger(payloadEnd) || payloadEnd > ctx.fileEnd) {
-    throw ctx.policy.createError('WebP chunk extends past the file')
-  }
-
-  return dispatchChunk(ctx, chunkType, chunkAbs, payloadRel, chunkLen, payloadEnd, canvas)
-}
-
-function dispatchChunk(
-  ctx: WalkContext,
-  chunkType: string,
-  chunkAbs: number,
-  payloadRel: number,
-  chunkLen: number,
-  payloadEnd: number,
-  canvas: WebpImageHeader | undefined,
-): StepOutcome {
-  switch (chunkType) {
-    case 'ANIM':
-    case 'ANMF':
-      throw ctx.policy.createError('Animated WebP preview is not supported')
-    case 'VP8X':
-      return handleVp8x(ctx, chunkAbs, payloadRel, chunkLen, payloadEnd, canvas)
-    case 'VP8 ':
-      return { done: true, result: handleVp8(ctx, chunkAbs, payloadRel, chunkLen, canvas) }
-    case 'VP8L':
-      return { done: true, result: handleVp8l(ctx, chunkAbs, payloadRel, chunkLen, canvas) }
-    default: {
-      if (chunkAbs === WEBP_RIFF_HEADER_BYTES) {
-        throw ctx.policy.createError('Unexpected initial WebP chunk')
-      }
-      const skipped = skipChunk(ctx, chunkLen, payloadEnd, canvas)
-      return typeof skipped === 'number'
-        ? { done: false, offset: skipped, canvas }
-        : { done: true, result: skipped }
+    if (chunk.kind === 'bitstream') {
+      return verifyBitstream(canvas, chunk.header, exactSize)
     }
-  }
-}
-
-function handleVp8x(
-  ctx: WalkContext,
-  chunkAbs: number,
-  payloadRel: number,
-  chunkLen: number,
-  payloadEnd: number,
-  existingCanvas: WebpImageHeader | undefined,
-): StepOutcome {
-  if (chunkAbs !== WEBP_RIFF_HEADER_BYTES || existingCanvas !== undefined) {
-    throw ctx.policy.createError('Unexpected WebP VP8X chunk position')
-  }
-  if (chunkLen < WEBP_VP8X_MIN_PAYLOAD) {
-    throw ctx.policy.createError('WebP VP8X chunk is truncated')
-  }
-  if (payloadRel + WEBP_VP8X_MIN_PAYLOAD > ctx.window.byteLength) {
-    return { done: true, result: resumeWebp(ctx, chunkAbs, existingCanvas) }
-  }
-  if (((ctx.window[payloadRel] ?? 0) & WEBP_VP8X_ANIM_FLAG) !== 0) {
-    throw ctx.policy.createError('Animated WebP preview is not supported')
-  }
-  const width = uint24LittleEndian(ctx.window, payloadRel + 4) + 1
-  const height = uint24LittleEndian(ctx.window, payloadRel + 7) + 1
-  // Validate VP8X bounds before spending continuation reads walking past ICCP/ALPH.
-  const canvas = ctx.policy.validateDimensions({ mimeType: 'image/webp', width, height }, ctx.exactSize)
-  const skipped = skipChunk(ctx, chunkLen, payloadEnd, canvas)
-  return typeof skipped === 'number'
-    ? { done: false, offset: skipped, canvas }
-    : { done: true, result: skipped }
-}
-
-function handleVp8(
-  ctx: WalkContext,
-  chunkAbs: number,
-  payloadRel: number,
-  chunkLen: number,
-  canvas: WebpImageHeader | undefined,
-): WebpImageHeader | WebpContinuation {
-  if (chunkLen < WEBP_VP8_MIN_PAYLOAD) {
-    throw ctx.policy.createError('WebP VP8 bitstream header is truncated')
-  }
-  if (payloadRel + WEBP_VP8_MIN_PAYLOAD > ctx.window.byteLength) {
-    return resumeWebp(ctx, chunkAbs, canvas)
-  }
-  if (((ctx.window[payloadRel] ?? 0) & WEBP_VP8_FRAME_MASK) !== 0) {
-    throw ctx.policy.createError('WebP VP8 frame is not a keyframe')
-  }
-  if (
-    ctx.window[payloadRel + 3] !== 0x9d ||
-    ctx.window[payloadRel + 4] !== 0x01 ||
-    ctx.window[payloadRel + 5] !== 0x2a
-  ) {
-    throw ctx.policy.createError('Invalid WebP VP8 frame signature')
-  }
-  const width = uint16LittleEndian(ctx.window, payloadRel + 6) & WEBP_VP8_DIM_MASK
-  const height = uint16LittleEndian(ctx.window, payloadRel + 8) & WEBP_VP8_DIM_MASK
-  return finishBitstream(ctx, canvas, width, height)
-}
-
-function handleVp8l(
-  ctx: WalkContext,
-  chunkAbs: number,
-  payloadRel: number,
-  chunkLen: number,
-  canvas: WebpImageHeader | undefined,
-): WebpImageHeader | WebpContinuation {
-  if (chunkLen < WEBP_VP8L_MIN_PAYLOAD) {
-    throw ctx.policy.createError('WebP VP8L bitstream header is truncated')
-  }
-  if (payloadRel + WEBP_VP8L_MIN_PAYLOAD > ctx.window.byteLength) {
-    return resumeWebp(ctx, chunkAbs, canvas)
-  }
-  if (ctx.window[payloadRel] !== WEBP_VP8L_SIG) {
-    throw ctx.policy.createError('Invalid WebP VP8L signature')
-  }
-  const bits = uint32LittleEndian(ctx.window, payloadRel + 1)
-  if ((bits >>> WEBP_VP8L_VERSION_SHIFT) !== 0) {
-    throw ctx.policy.createError('Unsupported WebP VP8L version')
-  }
-  const width = (bits & WEBP_VP8_DIM_MASK) + 1
-  const height = ((bits >>> 14) & WEBP_VP8_DIM_MASK) + 1
-  return finishBitstream(ctx, canvas, width, height)
-}
-
-function finishBitstream(
-  ctx: WalkContext,
-  canvas: WebpImageHeader | undefined,
-  width: number,
-  height: number,
-): WebpImageHeader {
-  if (canvas !== undefined) {
-    if (width !== canvas.width || height !== canvas.height) {
-      throw ctx.policy.createError('WebP VP8X dimensions do not match its bitstream')
+    if (chunk.kind === 'canvas') {
+      if (canvas !== undefined) throw new ImagePreviewError('Unexpected WebP VP8X chunk position')
+      canvas = validateDimensions(chunk.header, exactSize)
+    } else if (canvas === undefined) {
+      throw new ImagePreviewError('Unexpected initial WebP chunk')
     }
-    return canvas
+    offset = chunk.next
   }
-  return ctx.policy.validateDimensions({ mimeType: 'image/webp', width, height }, ctx.exactSize)
 }
 
-function skipChunk(
-  ctx: WalkContext,
-  chunkLen: number,
-  payloadEnd: number,
-  canvas: WebpImageHeader | undefined,
-): number | WebpContinuation {
-  const nextAbs = payloadEnd + (chunkLen & 1)
-  if (!Number.isSafeInteger(nextAbs) || nextAbs >= ctx.fileEnd) {
-    throw ctx.policy.createError(WEBP_ENDED)
+function requireRiffSize(view: DataView, exactSize: bigint): void {
+  if (view.byteLength < WEBP_RIFF_HEADER_BYTES + WEBP_CHUNK_HEADER_BYTES) {
+    throw new ImagePreviewError('WebP header is truncated')
   }
-  if (nextAbs >= ctx.windowEnd) {
-    return resumeWebp(ctx, nextAbs, canvas)
+  if (view.getUint32(4, true) + 8 !== Number(exactSize)) {
+    throw new ImagePreviewError('WebP RIFF length does not match the file')
   }
-  return nextAbs - ctx.windowStart
 }
 
 function resumeWebp(
-  ctx: WalkContext,
+  from: WebpContinuation | undefined,
   offset: number,
   header: WebpImageHeader | undefined,
 ): WebpContinuation {
-  if (ctx.windowEnd >= ctx.fileEnd || offset >= ctx.fileEnd) {
-    throw ctx.policy.createError(WEBP_ENDED)
+  if (header === undefined) throw new ImagePreviewError('WebP header is truncated')
+  const windows = (from?.windows ?? 0) + 1
+  if (windows >= IMAGE_HEADER_WINDOWS) throw new ImagePreviewError('WebP metadata exceeds the preview limit')
+  if (offset <= 0) throw new ImagePreviewError('WebP header walk did not advance')
+  return Object.freeze({ format: 'webp', offset: (from?.offset ?? 0) + offset, windows, header })
+}
+
+// Keep offsets relative to the current window. A chunk may span the rest of the
+// file, but only its framing and the dimension fields have to fit in memory.
+function readChunk(view: DataView, offset: number, remainingFileBytes: number): Chunk {
+  if (offset >= remainingFileBytes) throw new ImagePreviewError(WEBP_ENDED)
+  const payload = offset + WEBP_CHUNK_HEADER_BYTES
+  if (payload > remainingFileBytes) throw new ImagePreviewError('WebP chunk header is truncated')
+  if (payload > view.byteLength) return { kind: 'read-window' }
+
+  const type = String.fromCharCode(view.getUint8(offset), view.getUint8(offset + 1),
+    view.getUint8(offset + 2), view.getUint8(offset + 3))
+  const length = view.getUint32(offset + 4, true)
+  const end = payload + length
+  if (end > remainingFileBytes) throw new ImagePreviewError('WebP chunk extends past the file')
+  // Match the native reader's tolerance for a missing final pad byte. Padding
+  // matters only when locating the next chunk.
+  const next = end + (length & 1)
+  return parseChunk(view, type, payload, length, next)
+}
+
+function parseChunk(view: DataView, type: string, payload: number, length: number, next: number): Chunk {
+  switch (type) {
+    case 'ANIM':
+    case 'ANMF':
+      throw new ImagePreviewError(WEBP_ANIMATED)
+    case 'VP8X':
+      if (length < WEBP_VP8X_MIN_PAYLOAD) throw new ImagePreviewError('WebP VP8X chunk is truncated')
+      if (payload + WEBP_VP8X_MIN_PAYLOAD > view.byteLength) return { kind: 'read-window' }
+      return { kind: 'canvas', header: readCanvas(view, payload), next }
+    case 'VP8 ':
+      if (length < WEBP_VP8_MIN_PAYLOAD) throw new ImagePreviewError('WebP VP8 bitstream header is truncated')
+      if (payload + WEBP_VP8_MIN_PAYLOAD > view.byteLength) return { kind: 'read-window' }
+      return { kind: 'bitstream', header: readLossy(view, payload) }
+    case 'VP8L':
+      if (length < WEBP_VP8L_MIN_PAYLOAD) throw new ImagePreviewError('WebP VP8L bitstream header is truncated')
+      if (payload + WEBP_VP8L_MIN_PAYLOAD > view.byteLength) return { kind: 'read-window' }
+      return { kind: 'bitstream', header: readLossless(view, payload) }
+    default:
+      return { kind: 'skip', next }
   }
-  if (ctx.windows >= ctx.policy.maxWindows) {
-    throw ctx.policy.createError('WebP metadata exceeds the preview limit')
+}
+
+function readCanvas(view: DataView, payload: number): WebpImageHeader {
+  if ((view.getUint8(payload) & WEBP_VP8X_ANIM_FLAG) !== 0) throw new ImagePreviewError(WEBP_ANIMATED)
+  return {
+    mimeType: 'image/webp',
+    width: uint24LittleEndian(view, payload + 4) + 1,
+    height: uint24LittleEndian(view, payload + 7) + 1,
   }
-  if (offset <= ctx.windowStart) {
-    throw ctx.policy.createError('WebP header walk did not advance')
+}
+
+function uint24LittleEndian(view: DataView, offset: number): number {
+  return view.getUint16(offset, true) | (view.getUint8(offset + 2) << 16)
+}
+
+function readLossy(view: DataView, payload: number): WebpImageHeader {
+  if ((view.getUint8(payload) & WEBP_VP8_FRAME_MASK) !== 0) {
+    throw new ImagePreviewError('WebP VP8 frame is not a keyframe')
   }
-  return Object.freeze({
-    format: 'webp' as const,
-    offset,
-    windows: ctx.windows,
-    ...(header === undefined ? {} : { header }),
-  })
+  if (view.getUint8(payload + 3) !== 0x9d || view.getUint8(payload + 4) !== 0x01 ||
+      view.getUint8(payload + 5) !== 0x2a) {
+    throw new ImagePreviewError('Invalid WebP VP8 frame signature')
+  }
+  return {
+    mimeType: 'image/webp',
+    width: view.getUint16(payload + 6, true) & WEBP_VP8_DIM_MASK,
+    height: view.getUint16(payload + 8, true) & WEBP_VP8_DIM_MASK,
+  }
 }
 
-function ascii(bytes: Uint8Array, start: number, end: number): string {
-  return String.fromCharCode(...bytes.subarray(start, end))
+function readLossless(view: DataView, payload: number): WebpImageHeader {
+  if (view.getUint8(payload) !== WEBP_VP8L_SIG) throw new ImagePreviewError('Invalid WebP VP8L signature')
+  const bits = view.getUint32(payload + 1, true)
+  if ((bits >>> WEBP_VP8L_VERSION_SHIFT) !== 0) throw new ImagePreviewError('Unsupported WebP VP8L version')
+  return {
+    mimeType: 'image/webp',
+    width: (bits & WEBP_VP8_DIM_MASK) + 1,
+    height: ((bits >>> 14) & WEBP_VP8_DIM_MASK) + 1,
+  }
 }
 
-function uint16LittleEndian(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8)
-}
-
-function uint24LittleEndian(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) |
-    ((bytes[offset + 1] ?? 0) << 8) |
-    ((bytes[offset + 2] ?? 0) << 16)
-}
-
-function uint32LittleEndian(bytes: Uint8Array, offset: number): number {
-  return new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0, true)
+function verifyBitstream(
+  canvas: WebpImageHeader | undefined,
+  frame: WebpImageHeader,
+  exactSize: bigint,
+): WebpImageHeader {
+  if (canvas === undefined) return validateDimensions(frame, exactSize)
+  if (frame.width !== canvas.width || frame.height !== canvas.height) {
+    throw new ImagePreviewError('WebP VP8X dimensions do not match its bitstream')
+  }
+  return canvas
 }
