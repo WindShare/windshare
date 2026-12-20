@@ -201,7 +201,7 @@ impl Rotation {
 
 #[derive(Default)]
 pub(super) struct Episodes {
-    observation_budget: Duration,
+    pump_interval: Duration,
     cadence: Cadence,
     anchor: Option<Sample>,
     rotation: Option<Rotation>,
@@ -211,9 +211,13 @@ pub(super) struct Episodes {
 impl Episodes {
     pub(super) fn new(pump_interval: Duration) -> Self {
         Self {
-            observation_budget: pump_interval + CATCH_UP_WINDOW,
+            pump_interval,
             ..Self::default()
         }
+    }
+
+    fn observation_budget(&self) -> Duration {
+        self.pump_interval + CATCH_UP_WINDOW
     }
 
     fn next_window(&self, pressure: Pressure, now: Instant) -> Option<ContentionWindow> {
@@ -246,8 +250,12 @@ impl Episodes {
         match self.rotation.as_ref().map(|r| r.window) {
             Some(ContentionWindow::Saturated { at, wait }) => {
                 let elapsed = now.duration_since(at);
-                if elapsed <= self.observation_budget
-                    || wait.is_some_and(|debt| debt.covers(elapsed))
+                // A frame that became affordable during the last pump interval
+                // can first be served on this wake. Only the exact credit wait
+                // may establish a slower cadence for subsequent turns.
+                if elapsed <= self.observation_budget()
+                    || wait
+                        .is_some_and(|debt| debt.covers(elapsed.saturating_sub(self.pump_interval)))
                     || self.cadence.covers(elapsed)
                 {
                     now
@@ -328,7 +336,7 @@ impl Episodes {
         {
             let elapsed = at.monotonic.duration_since(previous.at.monotonic);
             self.cadence
-                .observe(previous, elapsed, self.observation_budget);
+                .observe(previous, elapsed, self.observation_budget());
         } else {
             self.cadence = Cadence::Unknown;
         }

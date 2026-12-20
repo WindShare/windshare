@@ -195,6 +195,56 @@ fn late_pump_wakes_while_waiting_for_credit_keep_the_same_turns_and_charges() {
 }
 
 #[test]
+fn polls_before_a_frame_is_affordable_cannot_change_the_next_turn() {
+    const FRAME: u64 = 10_000;
+    const RATE: u64 = 100_000;
+    const FRAME_MS: u64 = FRAME * 1_000 / RATE;
+    const FRAMES: u64 = 10;
+    const GAP_MS: u64 = 40;
+    let run = |sparse: bool, delay: Duration| {
+        let start = Instant::now();
+        let mut state = paced(start, RATE);
+        let mut writers = [1, 2].map(|id| writer(&mut state, id));
+        for w in &writers {
+            state.offer(w.lane, std::iter::repeat(FRAME), start);
+        }
+        let mut turns = Vec::new();
+        let mut at = sample(start, 0);
+        let step = usize::try_from(TICK.as_millis()).unwrap();
+        for ms in (0..=FRAMES * FRAME_MS).step_by(step) {
+            // No omitted poll has enough credit to move a grant forward.
+            let phase = ms % FRAME_MS;
+            if sparse && phase > FRAME_MS - GAP_MS {
+                continue;
+            }
+            at = sample(start, ms);
+            if ms != 0 && phase == 0 {
+                at.monotonic += delay;
+                at.utc += delay;
+            }
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            for w in &mut writers {
+                while w.wake.notified().now_or_never().is_some() {
+                    claim_backlogged(w, &mut state, at, FRAME);
+                    turns.push((at.utc, w.lane, w.completed));
+                }
+            }
+        }
+        state.close_contention(at);
+        (
+            turns,
+            [1, 2].map(|id| charge_ms(&state.pending_priority, id)),
+        )
+    };
+    for delay in [Duration::from_micros(1), Duration::from_millis(1), TICK] {
+        let reference = run(false, delay);
+        assert_eq!(reference.0.len() as u64, FRAMES);
+        assert!(reference.1.iter().all(|&ms| ms >= (FRAMES - 2) * FRAME_MS));
+        assert_eq!(run(true, delay), reference, "wake delay {delay:?}");
+    }
+}
+
+#[test]
 fn repeated_overdue_refills_cannot_establish_a_slow_rotation() {
     const FRAME: u64 = 20_000;
     const ACTIVE_MS: u64 = 200;
