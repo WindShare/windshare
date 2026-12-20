@@ -182,8 +182,8 @@ func TestReceiverParksFailedRelayUntilDemandWithoutReplacingHealthyGeneration(t 
 	ctx, trace, urls := startRelaysetScenario(t, 2)
 	share := prepareRelaysetShare(t, ctx, trace, urls)
 	started := time.Unix(1, 0)
-	clock := &relaysetClock{now: started, waited: make(chan time.Duration, relaysetEventCapacity)}
-	failed := make(chan struct{})
+	clock := &relaysetClock{now: started, step: make(chan chan struct{})}
+	releaseFailure := make(chan struct{})
 	connected := make(chan relayset.ReceiverConnection, relaysetEventCapacity)
 	var primaryDials, secondaryDials atomic.Int32
 	recovery, err := relayset.NewReceiverRecovery(relayset.ReceiverRecoveryOptions{
@@ -197,18 +197,18 @@ func TestReceiverParksFailedRelayUntilDemandWithoutReplacingHealthyGeneration(t 
 		Dial: func(ctx context.Context, config relayv2.ReceiverConfig) (relayset.ReceiverConnection, error) {
 			if config.RelayBaseURL == urls[1] {
 				if secondaryDials.Add(1) == 1 {
-					close(failed)
+					// Retries before publication belong to the initial join.
+					select {
+					case <-releaseFailure:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
 				}
 				if clock.Now().Before(started.Add(outage)) {
 					return nil, &relayv2.RelayError{Code: v2.ErrorNotFound}
 				}
 			} else {
 				primaryDials.Add(1)
-				select {
-				case <-failed:
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
 			}
 			return relayset.DialReceiver(ctx, config)
 		},
@@ -228,20 +228,17 @@ func TestReceiverParksFailedRelayUntilDemandWithoutReplacingHealthyGeneration(t 
 	if waitRelaysetEvent(t, ctx, connected) != primary {
 		t.Fatal("unexpected first connection")
 	}
-	// Observe the failure backoff and two idle checks without sleeping. A healthy
-	// browsing session must not keep probing dormant sender candidates.
-	const idleChecks = 3
-	for range idleChecks {
-		waitRelaysetEvent(t, ctx, clock.waited)
-	}
+	close(releaseFailure)
+	close(waitRelaysetEvent(t, ctx, clock.step)) // failure backoff
+	close(waitRelaysetEvent(t, ctx, clock.step)) // first idle poll
+	parked := waitRelaysetEvent(t, ctx, clock.step)
 	if secondaryDials.Load() != 1 {
 		t.Fatalf("idle receiver retried unavailable relay: attempts=%d", secondaryDials.Load())
 	}
-	if err := clock.Wait(ctx, outage, nil); err != nil {
-		t.Fatal(err)
-	}
+	clock.advance(outage)
 	stopDemand := holdRelaysetNetworkDemand(t, ctx, runtime)
 	defer stopDemand()
+	close(parked)
 	waitRelaysetEvent(t, ctx, connected)
 	requireRelaysetLive(t, runtime, primary, initial)
 	if runtime.LaneSet().Len() != 2 || runtime.ProtocolSessionID() != sessionID || primaryDials.Load() != 1 || secondaryDials.Load() != 2 {

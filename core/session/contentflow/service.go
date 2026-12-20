@@ -393,13 +393,21 @@ func emitBlockPayload(
 	block encodedBlock,
 	emit func(context.Context, protocolsession.Message) error,
 ) error {
-	fragments, err := block.fragments(operationID)
+	// The cache never recycles a published block, even after eviction.
+	// Build only the next message so a blocked or canceled send does not
+	// allocate and retain a batch of unsent fragment headers.
+	layout, err := block.layout(operationID)
 	if err != nil {
 		return err
 	}
-	for _, fragment := range fragments {
+	for index := range layout.count {
 		if err := context.Cause(ctx); err != nil {
 			return err
+		}
+		header, start, end := layout.at(index)
+		fragment, err := block.source.BorrowedMessage(header[:], start, end)
+		if err != nil {
+			return fmt.Errorf("build block fragment %d: %w", index, err)
 		}
 		if err := emit(ctx, fragment); err != nil {
 			return err

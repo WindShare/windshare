@@ -95,6 +95,10 @@ func SendDispositionOf(err error) SendDisposition {
 // in-memory tests implement it without importing session or content semantics.
 // Close can wait for an admitted terminal frame to reach Recv. Its sole reader
 // must keep receiving through shutdown, even after it stops processing frames.
+// Each Frame delivered by Recv transfers sole ownership of its backing slice to
+// the receiver, so the receiver may mutate it in place (e.g., in-place AEAD
+// open) and the transport must not read, write, or reuse that slice after
+// delivery.
 type Channel interface {
 	Send(context.Context, Frame) error
 	SendTerminal(context.Context, Frame) error
