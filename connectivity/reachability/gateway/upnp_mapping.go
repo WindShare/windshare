@@ -60,41 +60,69 @@ func ownsMapping(request r.Request, lease r.Lease) bool {
 		token.port != 0 && token.port == lease.External.Port()
 }
 
-type mappingOwnership uint8
+type mappingTarget uint8
 
 const (
-	ownershipUnknown mappingOwnership = iota
-	previousWrite
-	currentWrite
+	targetIncomplete mappingTarget = iota
+	targetConflict
+	targetMatch
 )
 
-// A successful SOAP response is sufficient on IGDs that omit or rewrite
-// descriptions. Without it only the exact per-write marker proves attribution.
-func (w mappingWrite) ownership(previous mappingToken, entry map[string]string) mappingOwnership {
-	local := w.endpoint.Local
-	if entry["NewInternalClient"] != local.Addr().String() ||
-		entry["NewInternalPort"] != strconv.Itoa(int(local.Port())) {
-		return ownershipUnknown
+func compareMappingTarget(local netip.AddrPort, entry map[string]string) mappingTarget {
+	client, port := entry["NewInternalClient"], entry["NewInternalPort"]
+	// A missing field must not hide a contradiction in the other field.
+	if (client != "" && client != local.Addr().String()) ||
+		(port != "" && port != strconv.Itoa(int(local.Port()))) {
+		return targetConflict
 	}
-	switch classifyWrite(w.err) {
-	case writeAccepted:
-		return currentWrite
-	case writeUncertain:
-		description := entry["NewPortMappingDescription"]
-		if description != "" && description == w.description {
-			return currentWrite
-		}
-		if description != "" && description == previous.description {
-			return previousWrite
-		}
+	if client == "" || port == "" {
+		return targetIncomplete
 	}
-	return ownershipUnknown
+	return targetMatch
 }
 
-func mappingLifetime(limit time.Duration, entry map[string]string) (time.Duration, bool) {
+func (target mappingTarget) usableLifetime(limit time.Duration, entry map[string]string) (time.Duration, bool) {
+	if target != targetMatch || entry["NewEnabled"] != "1" {
+		return 0, false
+	}
 	seconds, err := strconv.ParseUint(entry["NewLeaseDuration"], 10, 32)
 	lifetime := time.Duration(seconds) * time.Second
-	return lifetime, err == nil && lifetime > 0 && lifetime <= limit && entry["NewEnabled"] == "1"
+	return lifetime, err == nil && lifetime > 0 && lifetime <= limit
+}
+
+type mappingDecision uint8
+
+const (
+	rejectMapping mappingDecision = iota
+	retainPreviousLease
+	revokeInvalidMapping
+	publishMapping
+)
+
+func (w mappingWrite) assess(previous mappingToken, limit time.Duration, entry map[string]string) (mappingDecision, time.Duration) {
+	target := compareMappingTarget(w.endpoint.Local, entry)
+	if target == targetConflict {
+		return rejectMapping, 0
+	}
+	description := entry["NewPortMappingDescription"]
+	currentMarker := description != "" && description == w.description
+	confirmedTarget := w.err == nil && target == targetMatch
+	if lifetime, valid := target.usableLifetime(limit, entry); valid {
+		// Some IGDs omit or rewrite descriptions on successful writes.
+		if confirmedTarget || currentMarker {
+			return publishMapping, lifetime
+		}
+		if description != "" && description == previous.description {
+			return retainPreviousLease, 0
+		}
+		return rejectMapping, 0
+	}
+	// DeletePortMapping cannot check a marker. Only this write's marker
+	// can fill gaps in the target, and a different description vetoes rollback.
+	if currentMarker || (confirmedTarget && description == "") {
+		return revokeInvalidMapping, 0
+	}
+	return rejectMapping, 0
 }
 
 func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite) (r.Lease, error) {
@@ -109,20 +137,19 @@ func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Le
 		}
 		return r.Lease{}, errors.Join(write.err, err)
 	}
-	lifetime, valid := mappingLifetime(request.Lifetime, entry)
-	switch write.ownership(previous, entry) {
-	case currentWrite:
+	decision, lifetime := write.assess(previous, request.Lifetime, entry)
+	switch decision {
+	case publishMapping:
 		lease.Token = write.mappingToken
-		if !valid {
-			return r.Lease{}, errors.Join(write.err, revokeInvalid(ctx, u, request, lease))
-		}
 		lease.Lifetime = lifetime
 		return lease, nil
-	case previousWrite:
+	case revokeInvalidMapping:
+		lease.Token = write.mappingToken
+		u.trace(request, "upnp-invalid-mapping-rollback", r.ErrInvalidResponse)
+		return r.Lease{}, errors.Join(write.err, revokeInvalid(ctx, u, request, lease))
+	case retainPreviousLease:
 		// The old lease remains usable only until its original expiry.
-		if valid {
-			return r.Lease{}, write.err
-		}
+		return r.Lease{}, write.err
 	}
 	// Losing authority to publish or renew a mapping does not confer
 	// authority to remove it, even if the IGD reports a permanent lease.
