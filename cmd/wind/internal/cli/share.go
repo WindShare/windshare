@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/networkcommand"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
+	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 func (a *App) runShare(ctx context.Context, args []string) int {
@@ -25,7 +26,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 		return ExitFailure
 	}
 	defer runtime.Close()
-	closeApp, err := a.ensureApplication(runtime.diagnosticSink())
+	closeApp, err := a.ensureApplicationWithScope(runtime.diagnosticSink(), shareNetworkScope(request))
 	if err != nil {
 		runtime.StageCommandFailure(ExitFailure, classifyFailure(err))
 		return ExitFailure
@@ -280,4 +281,18 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 		CleanupFailure: cleanupFailure,
 	})
 	return code
+}
+
+func shareNetworkScope(request shareRequest) applicationNetworkScope {
+	if request.relayIntent.Mode() == relayprofile.Planned {
+		return applicationNetworkScope{}
+	}
+	// Configured-only and explicit --relay shares never use official directory
+	// relays or community relays; skip those background probes, and skip
+	// built-in frontend HEAD probes when an explicit front URL is set.
+	return applicationNetworkScope{
+		disableDirectory: true,
+		disableCommunity: true,
+		disableFrontends: request.link.frontURL != "",
+	}
 }

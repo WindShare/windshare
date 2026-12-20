@@ -104,7 +104,7 @@ func (app *App) runRelayCancel(ctx context.Context, args []string) (code int) {
 	if outcome != requestParseReady {
 		return outcome.exitCode()
 	}
-	closeApp, err := app.ensureApplication(diagnostics.Sink{})
+	closeApp, err := app.ensureApplicationWithScope(diagnostics.Sink{}, applicationNetworkScope{skipNetwork: true})
 	if err != nil {
 		return ExitFailure
 	}

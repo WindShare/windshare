@@ -24,7 +24,7 @@ func (a *App) resumeCommand() command.Node {
 }
 
 func (a *App) executeResume(ctx context.Context, request resumecommand.Request) (exit command.ExitCode) {
-	closeApp, err := a.ensureApplication(diagnostics.Sink{})
+	closeApp, err := a.ensureApplicationWithScope(diagnostics.Sink{}, applicationNetworkScope{skipNetwork: true})
 	if err != nil {
 		return command.ExitFailure
 	}

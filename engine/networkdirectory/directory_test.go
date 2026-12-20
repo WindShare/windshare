@@ -378,3 +378,38 @@ func TestDirectoryRefreshEmitsStructuredDiagnosticsWithoutSlog(t *testing.T) {
 		t.Fatalf("directory bypassed diagnostics sink via slog: %s", slogOutput.String())
 	}
 }
+
+func TestNewWithoutMirrorsDoesNotPollOrPoisonAvailability(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := signing()
+		config := f.config()
+		config.Embedded = f.envelope(t, 1, 1, 0)
+		var calls atomic.Int32
+		config.Fetch = func(*http.Request) ([]byte, error) {
+			calls.Add(1)
+			return nil, errors.New("unexpected fetch")
+		}
+		directory, err := New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directory.Close()
+		synctest.Wait()
+		if calls.Load() != 0 {
+			t.Fatalf("background fetch calls = %d, want 0", calls.Load())
+		}
+		snapshot, usable := directory.Snapshot()
+		if !usable || snapshot.Cursor().Serial != 1 {
+			t.Fatalf("embedded snapshot unusable: usable=%t serial=%d", usable, snapshot.Cursor().Serial)
+		}
+		if failure := directory.Unavailability(); failure != nil {
+			t.Fatalf("unexpected unavailability without mirrors: %+v", failure)
+		}
+		if retryAt := directory.RetryAt(); !retryAt.IsZero() {
+			t.Fatalf("unexpected retry backoff without mirrors: %v", retryAt)
+		}
+		if err := directory.Refresh(context.Background()); err == nil {
+			t.Fatal("explicit Refresh without mirrors unexpectedly succeeded")
+		}
+	})
+}

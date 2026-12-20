@@ -122,7 +122,7 @@ func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
 		},
 	}
 	t.Cleanup(app.closeTerminalOutput)
-	_ = app.Run(t.Context(), []string{"share", sharedPath, "--relay", "https://relay.example", "--front-url", frontend.URL, "--trace", tracePath})
+	_ = app.Run(t.Context(), []string{"share", sharedPath, "--relay", "https://relay.example", "--trace", tracePath})
 
 	data, err := os.ReadFile(tracePath)
 	if err != nil {

@@ -83,6 +83,12 @@ func New(config Config) (*Directory, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(directory.config.Mirrors)+len(directory.config.FallbackMirrors) == 0 {
+		// Without configured mirrors there is no remote source to poll; keep the
+		// verified embedded/cached snapshot usable without spinning a failing loop.
+		close(directory.done)
+		return directory, nil
+	}
 	go directory.run()
 	return directory, nil
 }

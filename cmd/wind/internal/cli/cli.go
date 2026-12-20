@@ -369,11 +369,45 @@ func accountEmptyConfigEnvError(service *account.Service) error {
 // streams are parsed so startup directory and frontend checks enter the trace.
 // The returned closer is idempotent and must run before commandRuntime.Close
 // seals the diagnostic stream.
+type applicationNetworkScope struct {
+	skipNetwork      bool
+	disableDirectory bool
+	disableCommunity bool
+	disableFrontends bool
+}
+
+func scopeNetworkConfig(base *networkconfig.Config, scope applicationNetworkScope) *networkconfig.Config {
+	if base == nil || scope.skipNetwork {
+		return nil
+	}
+	if !scope.disableDirectory && !scope.disableCommunity && !scope.disableFrontends {
+		return base
+	}
+	scoped := *base
+	if scope.disableDirectory {
+		scoped.Directory.Mirrors = nil
+		scoped.Directory.FallbackMirrors = nil
+	}
+	if scope.disableCommunity {
+		scoped.CommunitySettingsPath = ""
+		scoped.BootstrapNodes = nil
+	}
+	if scope.disableFrontends {
+		scoped.LinkHost = ""
+		scoped.BackupEntry = ""
+	}
+	return &scoped
+}
+
 func (a *App) ensureApplication(diagnosticSink diagnostics.Sink) (func() error, error) {
+	return a.ensureApplicationWithScope(diagnosticSink, applicationNetworkScope{})
+}
+
+func (a *App) ensureApplicationWithScope(diagnosticSink diagnostics.Sink, scope applicationNetworkScope) (func() error, error) {
 	if a.application != nil {
 		return func() error { return nil }, nil
 	}
-	application, err := a.newApplication(diagnosticSink)
+	application, err := a.newApplicationWithScope(diagnosticSink, scope)
 	if err != nil {
 		a.writeCompleteLine("%s: initialize application: %v", command.Name, err)
 		return nil, err
@@ -480,9 +514,18 @@ func (a *App) ensureNetwork() (*networkconfig.Config, error) {
 }
 
 func (a *App) newApplication(diagnosticSink diagnostics.Sink) (*engine.Engine, error) {
-	network, err := a.ensureNetwork()
-	if err != nil {
-		return nil, err
+	return a.newApplicationWithScope(diagnosticSink, applicationNetworkScope{})
+}
+
+func (a *App) newApplicationWithScope(diagnosticSink diagnostics.Sink, scope applicationNetworkScope) (*engine.Engine, error) {
+	var network *networkconfig.Config
+	if !scope.skipNetwork {
+		var err error
+		network, err = a.ensureNetwork()
+		if err != nil {
+			return nil, err
+		}
+		network = scopeNetworkConfig(network, scope)
 	}
 	config := a.engineConfig
 	config.Network = network

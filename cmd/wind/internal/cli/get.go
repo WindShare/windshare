@@ -65,7 +65,7 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 		return ExitFailure
 	}
 	defer runtime.Close()
-	closeApp, err := a.ensureApplication(runtime.diagnosticSink())
+	closeApp, err := a.ensureApplicationWithScope(runtime.diagnosticSink(), receiveNetworkScope(request))
 	if err != nil {
 		runtime.StageCommandFailure(ExitFailure, classifyFailure(err))
 		return ExitFailure
@@ -512,4 +512,20 @@ func parseBareTimeoutSeconds(value string) (time.Duration, error) {
 		return 0, errNegativeWaitTimeout
 	}
 	return time.Duration(seconds) * time.Second, nil
+}
+
+func receiveNetworkScope(request receiveRequest) applicationNetworkScope {
+	scope := applicationNetworkScope{
+		// Receive commands never format share links.
+		disableFrontends: true,
+	}
+	if len(request.link.NodeAliases) == 0 {
+		// Direct relay URLs need no directory mirror refresh or community relay
+		// discovery; local verified trust still serves ICE and alias retirement.
+		scope.disableDirectory = true
+		scope.disableCommunity = true
+	} else if request.connectivity == engine.ConnectivityRelayOnly {
+		scope.disableCommunity = true
+	}
+	return scope
 }
