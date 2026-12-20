@@ -403,7 +403,7 @@ func setupFailure(err error) *Failure {
 		if setupErr.Recovery.SettingsChanged {
 			return &Failure{
 				Code:    "setup_replace_conflict",
-				Message: "This relay has an outdated pairing after settings changed. Switch to this key, or clear the key to cancel the old pairing.",
+				Message: "This relay has an outdated pairing after settings changed. Switch to this key, or clear the key and submit again to cancel the old pairing.",
 			}
 		}
 		return &Failure{Code: "setup_replace", Message: "This relay has an unfinished pairing. Clear the key to resume it, or switch to this key."}
@@ -414,6 +414,12 @@ func setupFailure(err error) *Failure {
 			Code:    "setup_pending",
 			Message: "This relay has an unfinished pairing. Finish or cancel it first.",
 		}
+	case errors.Is(err, relaysetup.ErrSettingsChanged):
+		// Only RecoveryCancel presents a Cancel setup action; other recoveries allow retrying directly.
+		if setupErr, ok := errors.AsType[*relaysetup.SetupError](err); ok && setupErr.Recovery.Action == relaysetup.RecoveryCancel {
+			return failure("setup_settings_changed_pending", err)
+		}
+		return failure("setup_settings_changed", err)
 	case errors.Is(err, relaysetup.ErrSetupSuperseded):
 		return failure("setup_superseded", err)
 	case errors.Is(err, relaysetup.ErrDamagedSetup):

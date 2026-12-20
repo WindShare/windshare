@@ -167,3 +167,23 @@ fn non_revocation_proxy_failure_keeps_proxy_headline_and_access_key_advice() {
         Language::SimplifiedChinese.failure_message(&with_problem)
     );
 }
+
+#[test]
+fn settings_changed_setup_failures_localize_in_chinese_and_stay_distinct() {
+    let pending = Failure::new(
+        "setup_settings_changed_pending",
+        "sharing settings changed during relay setup; cancel this setup and start again",
+    );
+    let restart = Failure::new(
+        "setup_settings_changed",
+        "sharing settings changed during relay setup; start again",
+    );
+
+    let zh_pending = Language::SimplifiedChinese.failure_message(&pending);
+    let zh_restart = Language::SimplifiedChinese.failure_message(&restart);
+    assert_ne!(zh_pending, pending.message);
+    assert_ne!(zh_restart, restart.message);
+    assert_ne!(zh_pending, zh_restart);
+    assert_eq!(Language::English.failure_message(&pending), pending.message);
+    assert_eq!(Language::English.failure_message(&restart), restart.message);
+}

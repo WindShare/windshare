@@ -398,6 +398,60 @@ func TestSetupFailureMapsInvalidProxySource(t *testing.T) {
 	}
 }
 
+type setupErrorWithCause struct {
+	*relaysetup.SetupError
+	cause error
+}
+
+func (e setupErrorWithCause) Error() string   { return e.cause.Error() }
+func (e setupErrorWithCause) Unwrap() []error { return []error{e.SetupError, e.cause} }
+
+func TestSetupFailureMapsSettingsChangedByRecovery(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{
+			name: "recovery_cancel",
+			err: setupErrorWithCause{
+				SetupError: &relaysetup.SetupError{Recovery: relaysetup.Recovery{Action: relaysetup.RecoveryCancel}},
+				cause:      relaysetup.ErrSettingsChanged,
+			},
+			wantCode: "setup_settings_changed_pending",
+		},
+		{
+			name: "recovery_restart",
+			err: setupErrorWithCause{
+				SetupError: &relaysetup.SetupError{Recovery: relaysetup.Recovery{Action: relaysetup.RecoveryRestart}},
+				cause:      relaysetup.ErrSettingsChanged,
+			},
+			wantCode: "setup_settings_changed",
+		},
+		{
+			name: "recovery_blocked",
+			err: setupErrorWithCause{
+				SetupError: &relaysetup.SetupError{Recovery: relaysetup.Recovery{Action: relaysetup.RecoveryBlocked}},
+				cause:      relaysetup.ErrSettingsChanged,
+			},
+			wantCode: "setup_settings_changed",
+		},
+		{
+			name:     "unwrapped_settings_changed",
+			err:      relaysetup.ErrSettingsChanged,
+			wantCode: "setup_settings_changed",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := setupFailure(tc.err)
+			if got == nil || got.Code != tc.wantCode {
+				t.Fatalf("setupFailure(%v) = %+v, want code %q", tc.err, got, tc.wantCode)
+			}
+		})
+	}
+}
+
 func TestSetupFailurePreservesRevocationPendingOverSuperseded(t *testing.T) {
 	wrapped := fmt.Errorf("%w: %w", relaysetup.ErrRevocationPending, relaysetup.ErrSetupSuperseded)
 	got := setupFailure(wrapped)

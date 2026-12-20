@@ -285,6 +285,7 @@ func TestDesktopProfileConflictKeepsCancelRecoveryAfterRelayRemoval(t *testing.T
 	app.work.Wait()
 	conflict := app.snapshot().Setup
 	if conflict.State != "failed" || conflict.Recovery != relaysetup.RecoveryCancel ||
+		conflict.Error == nil || conflict.Error.Code != "setup_settings_changed_pending" ||
 		conflict.receipt.OperationID == "" || conflict.receipt.ResumeCount != 1 || installs.Load() != 1 {
 		t.Fatalf("profile conflict lost cancel recovery or retried network: %+v installs=%d", conflict, installs.Load())
 	}
