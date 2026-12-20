@@ -144,9 +144,14 @@ func alternatePort(preferred uint16) uint16 {
 	return port
 }
 
-// Keep the description short for older IGDs. A fresh identifier on every
-// write prevents a previous lease from confirming a lost renewal.
-const mappingIDLength = 16
+// Keep the description within 15 bytes so 16-byte C buffers (including NUL) on
+// older IGDs do not truncate it, while keeping a recognizable WindShare prefix.
+// Five base32 characters (25-bit entropy) still distinguish a fresh write from
+// prior leases when reconciling an unconfirmed reply.
+const (
+	mappingDescriptionPrefix = "WindShare-"
+	mappingIDLength          = 5
+)
 
 func portArgs(request r.Request, port uint16) map[string]string {
 	protocol := "UDP"
@@ -161,7 +166,7 @@ func mappingArgs(request r.Request, port uint16) map[string]string {
 	args["NewInternalPort"] = strconv.Itoa(int(request.Endpoint.Local.Port()))
 	args["NewInternalClient"] = request.Endpoint.Local.Addr().String()
 	args["NewEnabled"] = "1"
-	args["NewPortMappingDescription"] = "WindShare-" + rand.Text()[:mappingIDLength]
+	args["NewPortMappingDescription"] = mappingDescriptionPrefix + rand.Text()[:mappingIDLength]
 	args["NewLeaseDuration"] = seconds(request.Lifetime)
 	return args
 }

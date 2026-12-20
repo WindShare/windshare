@@ -54,10 +54,9 @@ type mappingToken struct {
 	// An IGD can keep echoing the first marker across renewals, or omit and
 	// rewrite descriptions altogether. observedDescription records what the
 	// gateway last echoed so an unconfirmed renewal only reports lease loss on
-	// an actual change; markerVerified marks our own marker for rollback checks.
+	// an actual change.
 	issuedMarker        string
 	observedDescription string
-	markerVerified      bool
 }
 
 func ownsMapping(request r.Request, lease r.Lease) bool {
@@ -120,7 +119,6 @@ type mappingAssessment struct {
 	decision            mappingDecision
 	lifetime            time.Duration
 	observedDescription string
-	markerVerified      bool
 }
 
 func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Duration, entry map[string]string) mappingAssessment {
@@ -130,18 +128,16 @@ func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Du
 	}
 	description := entry["NewPortMappingDescription"]
 	currentMarker := description != "" && description == w.issuedMarker
-	previousMarker := renewing && previous.markerVerified && description != "" && description == previous.observedDescription
 	confirmedTarget := w.err == nil && target == targetMatch
 	lifetime, duration := classifyMappingDuration(entry["NewLeaseDuration"], limit)
 	if target == targetMatch && entry["NewEnabled"] == "1" && duration == durationAllowed {
 		// Omitted or rewritten descriptions allow an acknowledged lease, but
-		// must not become evidence of ownership for rollback or creation.
+		// cannot reconcile an unacknowledged create or renewal.
 		if confirmedTarget || currentMarker {
 			return mappingAssessment{
 				decision:            publishMapping,
 				lifetime:            lifetime,
 				observedDescription: description,
-				markerVerified:      currentMarker || previousMarker,
 			}
 		}
 		// Retaining an unchanged gateway description (including omitted or
@@ -153,12 +149,11 @@ func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Du
 		return mappingAssessment{decision: rejectMapping}
 	}
 
-	// DeletePortMapping cannot check a marker. Only the current marker can
-	// cover an incomplete target or an unacknowledged write.
-	if currentMarker || (confirmedTarget && description == "") {
-		return mappingAssessment{decision: revokeInvalidMapping}
-	}
-	if confirmedTarget && previousMarker && duration == durationOutOfBounds {
+	// DeletePortMapping cannot check a marker. An unacknowledged write or
+	// incomplete target requires the current marker; an acknowledged write
+	// matching our exclusive local endpoint also revokes omitted descriptions
+	// or out-of-bounds durations (such as permanent leases) to protect crash TTL.
+	if currentMarker || (confirmedTarget && (description == "" || duration == durationOutOfBounds)) {
 		return mappingAssessment{decision: revokeInvalidMapping}
 	}
 	return mappingAssessment{decision: rejectMapping}
@@ -186,7 +181,6 @@ func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Le
 	switch result.decision {
 	case publishMapping:
 		write.observedDescription = result.observedDescription
-		write.markerVerified = result.markerVerified
 		lease.Token = write.mappingToken
 		lease.Lifetime = result.lifetime
 		return lease, noInstallFallback, nil

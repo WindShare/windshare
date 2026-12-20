@@ -110,6 +110,7 @@ func TestAutoUPnPVerifiedCreationFallback(t *testing.T) {
 		{"foreign target", foreignMapping, nil, 0, false, false},
 		{"read denied", func() *http.Response { return soapFailure("606") }, nil, 0, true, false},
 		{"permanent mapping removed", func() *http.Response { return installedMapping("0") }, nil, 0, true, true},
+		{"permanent rewritten mapping removed", func() *http.Response { return describedMapping("0", "router") }, nil, 0, true, true},
 		{"cleanup unconfirmed", func() *http.Response { return installedMapping("0") }, io.ErrUnexpectedEOF, 0, true, false},
 		{"cleanup outlives creation", func() *http.Response { return installedMapping("0") }, nil, time.Second, true, false},
 	} {

@@ -340,22 +340,26 @@ func TestUPnPRetainedMappingCleanup(t *testing.T) {
 	}
 }
 
-func TestUPnPPreviousMarkerCleanupRequiresVerifiedOwnership(t *testing.T) {
+func TestUPnPAcknowledgedRenewalCleanup(t *testing.T) {
 	const (
 		client    = "<NewInternalClient>192.168.1.2</NewInternalClient>"
 		port      = "<NewInternalPort>4000</NewInternalPort>"
 		permanent = "<NewLeaseDuration>0</NewLeaseDuration>"
+		overLimit = "<NewLeaseDuration>121</NewLeaseDuration>"
 	)
 	for _, tc := range []struct {
 		name, initial, renewed, fields string
+		wantDelete                     bool
 	}{
-		{"never echoed", "", "$original", client + port + permanent},
-		{"rewritten by gateway", "router", "router", client + port + permanent},
-		{"other mapping", "$original", "other", client + port + permanent},
-		{"partial target", "$original", "$original", client + permanent},
-		{"conflicting target", "$original", "$original", client + "<NewInternalPort>6000</NewInternalPort>" + permanent},
-		{"missing duration", "$original", "$original", client + port},
-		{"invalid duration", "$original", "$original", client + port + "<NewLeaseDuration>bad</NewLeaseDuration>"},
+		{"never echoed", "", "$original", client + port + permanent, true},
+		{"rewritten by gateway", "router", "router", client + port + permanent, true},
+		{"truncated description", "$original", "WindShare", client + port + permanent, true},
+		{"other mapping", "$original", "other", client + port + permanent, true},
+		{"over limit rewritten", "router", "router", client + port + overLimit, true},
+		{"partial target", "$original", "$original", client + permanent, false},
+		{"conflicting target", "$original", "$original", client + "<NewInternalPort>6000</NewInternalPort>" + permanent, false},
+		{"missing duration", "$original", "$original", client + port, false},
+		{"invalid duration", "$original", "$original", client + port + "<NewLeaseDuration>bad</NewLeaseDuration>", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var marker string
@@ -375,6 +379,10 @@ func TestUPnPPreviousMarkerCleanupRequiresVerifiedOwnership(t *testing.T) {
 					}
 					description := strings.Replace(tc.renewed, "$original", marker, 1)
 					return soapReply(req, "<NewEnabled>1</NewEnabled>"+tc.fields+"<NewPortMappingDescription>"+description+"</NewPortMappingDescription>"), nil
+				case "DeletePortMapping":
+					if args["NewExternalPort"] != "4000" || args["NewProtocol"] != "UDP" {
+						t.Fatal("wrong cleanup target", args)
+					}
 				}
 				return successfulMapping(req), nil
 			}}
@@ -385,8 +393,12 @@ func TestUPnPPreviousMarkerCleanupRequiresVerifiedOwnership(t *testing.T) {
 			renewing = true
 			actions = nil
 			_, err = gateway.Renew(t.Context(), request(), lease)
-			if !errors.Is(err, r.ErrLeaseLost) || !slices.Equal(actions, []string{"AddPortMapping", "GetSpecificPortMappingEntry"}) {
-				t.Fatal("unsafe cleanup or invalid lease retained", actions, err)
+			want := []string{"AddPortMapping", "GetSpecificPortMappingEntry"}
+			if tc.wantDelete {
+				want = append(want, "DeletePortMapping")
+			}
+			if !errors.Is(err, r.ErrLeaseLost) || !slices.Equal(actions, want) {
+				t.Fatal("unexpected renewal cleanup or error", actions, err)
 			}
 		})
 	}
@@ -398,7 +410,9 @@ func TestUPnPMappingReadback(t *testing.T) {
 		port      = "<NewInternalPort>4000</NewInternalPort>"
 		current   = "<NewPortMappingDescription>$write</NewPortMappingDescription>"
 		other     = "<NewPortMappingDescription>other-rule</NewPortMappingDescription>"
+		truncated = "<NewPortMappingDescription>WindShare</NewPortMappingDescription>"
 		permanent = "<NewLeaseDuration>0</NewLeaseDuration>"
+		overLimit = "<NewLeaseDuration>121</NewLeaseDuration>"
 		finite    = "<NewLeaseDuration>120</NewLeaseDuration>"
 	)
 	for _, tc := range []struct {
@@ -414,7 +428,11 @@ func TestUPnPMappingReadback(t *testing.T) {
 		{"missing port and foreign marker", client + permanent + other, nil, false, false},
 		{"different client", "<NewInternalClient>192.168.1.3</NewInternalClient>" + permanent + current, nil, false, false},
 		{"different port", "<NewInternalPort>6000</NewInternalPort>" + permanent + current, io.ErrUnexpectedEOF, false, false},
-		{"foreign permanent rule", client + port + permanent + other, nil, false, false},
+		{"acknowledged permanent rewritten", client + port + permanent + other, nil, false, true},
+		{"acknowledged permanent truncated", client + port + permanent + truncated, nil, false, true},
+		{"acknowledged over-limit rewritten", client + port + overLimit + other, nil, false, true},
+		{"uncertain permanent rewritten", client + port + permanent + other, io.ErrUnexpectedEOF, false, false},
+		{"uncertain over-limit rewritten", client + port + overLimit + other, io.ErrUnexpectedEOF, false, false},
 		{"rewritten description", client + port + finite + other, nil, true, false},
 		{"omitted description", client + port + finite, nil, true, false},
 	} {
@@ -427,6 +445,9 @@ func TestUPnPMappingReadback(t *testing.T) {
 				switch action {
 				case "AddPortMapping":
 					marker = args["NewPortMappingDescription"]
+					if !strings.HasPrefix(marker, mappingDescriptionPrefix) || len(marker) != len(mappingDescriptionPrefix)+mappingIDLength || len(marker) > 15 {
+						t.Fatalf("unexpected mapping description %q (len=%d)", marker, len(marker))
+					}
 					if tc.writeErr != nil {
 						return nil, tc.writeErr
 					}
