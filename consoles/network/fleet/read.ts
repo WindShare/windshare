@@ -1,16 +1,5 @@
 import type { AuthorityClient } from '../api'
-import type { NodeDetails, ReceivedSnapshot } from '../model'
-
-export function mergeNodeEntries(current: NodeDetails[], received: NodeDetails[]) {
-  const byKey = new Map(current.map(entry => [entry.spec.node_key, entry]))
-  for (const entry of received) {
-    const key = entry.spec.node_key
-    const cached = byKey.get(key)
-    // A report and its authority-computed freshness belong to the same receipt.
-    if (!cached || entry.version >= cached.version) byKey.set(key, entry)
-  }
-  return [...byKey.values()]
-}
+import type { FleetSnapshot } from '../model'
 
 // Start at the head so deleted nodes disappear and insertions can shift page
 // boundaries. Publish only after the whole previously requested range succeeds.
@@ -27,5 +16,5 @@ export async function readFleet(api: Pick<AuthorityClient, 'fleet' | 'nodes'>, p
   }
   return {
     node_page: { entries, next_cursor: cursor }, ...overview, nodePages, receivedAt: Date.now(),
-  } satisfies Partial<ReceivedSnapshot>
+  } satisfies FleetSnapshot
 }

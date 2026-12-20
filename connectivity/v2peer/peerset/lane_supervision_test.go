@@ -700,7 +700,7 @@ func TestTURNLegReleasesReceiverAttemptMemoryAfterAdmission(t *testing.T) {
 	grant := protocolsession.TURNGrant{
 		ServiceID:  "home",
 		GrantID:    protocolsession.TURNGrantID{1},
-		ValidForMS: 60_000,
+		ValidForMS: 60_000, RenewAfterMS: 45_000,
 	}
 	manager.start(time.Now(), leg, grant)
 

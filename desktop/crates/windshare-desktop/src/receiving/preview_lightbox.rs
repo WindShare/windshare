@@ -2,6 +2,7 @@ use super::{
     preview_controller::{ActiveReceivePreview, PreviewContent},
     preview_model::{PreviewOrigin, preview_position},
     preview_view::{fitted_preview_size, image_can_zoom_actual, preview_meta_caption},
+    selection::BuiltSelection,
     state::{EntryTransferBadge, host_entry_transfer_badge, transfer_to_entry_badge},
 };
 use crate::{
@@ -12,9 +13,7 @@ use crate::{
 };
 use gpui::{App, Context, Div, ObjectFit, Window, div, img, prelude::*, px};
 use std::sync::Arc;
-use windshare_host::{
-    Model, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession, ReceiveTransferKind,
-};
+use windshare_host::{Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveTransferKind};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
 const LIGHTBOX_MAX_WIDTH: f32 = 900.;
@@ -299,12 +298,12 @@ impl Desktop {
             )
     }
 
-    fn lightbox_transfer_badge(
+    fn lightbox_transfer_badge<'a>(
         &self,
-        model: &Model,
+        model: &'a Model,
         session: Option<&ReceiveSession>,
         preview: &ActiveReceivePreview,
-    ) -> Option<EntryTransferBadge> {
+    ) -> Option<EntryTransferBadge<'a>> {
         let session = session?;
         if preview.is_inline() {
             let transfer = self.find_inline_single_file_transfer(model, session)?;
@@ -316,12 +315,13 @@ impl Desktop {
     fn lightbox_primary_action(
         session: Option<&ReceiveSession>,
         preview: &ActiveReceivePreview,
-        badge: Option<EntryTransferBadge>,
+        badge: Option<EntryTransferBadge<'_>>,
         inline_source_changed: bool,
         locale: Language,
         cx: &Context<Self>,
     ) -> Button {
-        if let Some(EntryTransferBadge::Downloaded { reveal_target }) = badge {
+        if let Some(EntryTransferBadge::Downloaded { reveal_target, .. }) = badge {
+            let reveal_target = reveal_target.to_owned();
             return Button::new("preview-open-folder", locale.text(Text::OpenFolder))
                 .icon(Icon::Folder)
                 .style(ButtonStyle::Secondary)
@@ -344,6 +344,7 @@ impl Desktop {
                 .tooltip(locale.text(Text::SourceChangedNeedsNewLink));
         }
         if let Some(EntryTransferBadge::Paused { operation_id }) = badge {
+            let operation_id = operation_id.to_owned();
             let can_resume = session.is_some_and(ReceiveSession::can_download);
             let inline_origin = preview.is_inline();
             return Button::new("preview-resume", locale.text(Text::Resume))
@@ -361,9 +362,10 @@ impl Desktop {
                 }));
         }
         if let Some(EntryTransferBadge::ReviewFiles { operation_id }) = badge {
-            return Self::review_files_button(&operation_id, cx);
+            return Self::review_files_button(operation_id, cx);
         }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = badge {
+            let operation_id = operation_id.to_owned();
             let can_redownload = session.is_some_and(ReceiveSession::can_download);
             let inline_origin = preview.is_inline();
             return Button::new("preview-redownload", locale.text(Text::Redownload))
@@ -400,9 +402,12 @@ impl Desktop {
                 if inline_origin {
                     this.start_native_receive_download(
                         session_id.clone(),
-                        ReceiveSelection::Paths(vec![canonical_path.clone()]),
-                        Some(name.clone()),
-                        Some(ReceiveTransferKind::File),
+                        BuiltSelection::entry(
+                            canonical_path.clone(),
+                            name.clone(),
+                            ReceiveTransferKind::File,
+                        ),
+                        windshare_host::DownloadOrigin::Direct,
                         true,
                         window,
                         cx,

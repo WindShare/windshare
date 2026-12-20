@@ -408,19 +408,23 @@ impl SetupDialog {
         if setup.unfinished() && !setup.busy() {
             return Some(self.progress_view(theme, cx));
         }
-        let (message, tone) = match &self.feedback {
+        match &self.feedback {
             Some(DialogFeedback::RevocationPending { setup_id })
                 if revocation_pending_for(setup, setup_id) =>
             {
-                return Some(self.progress_view(theme, cx));
+                Some(self.progress_view(theme, cx))
             }
-            Some(DialogFeedback::Notice(label)) => (locale.text(*label).to_owned(), Tone::Mint),
-            Some(DialogFeedback::Failure(error)) => (locale.failure_message(error), Tone::Rose),
-            Some(DialogFeedback::RevocationPending { .. }) | None => {
-                (locale.failure_message(self.command_error(cx)?), Tone::Rose)
-            }
-        };
-        Some(theme.caption(message).text_color(tone.text(theme)))
+            Some(DialogFeedback::Notice(label)) => Some(
+                theme
+                    .caption(locale.text(*label))
+                    .text_color(Tone::Mint.text(theme)),
+            ),
+            _ => self.visible_failure(cx).map(|error| {
+                theme
+                    .caption(locale.failure_message(error))
+                    .text_color(Tone::Rose.text(theme))
+            }),
+        }
     }
 
     fn connect_relay_fields(

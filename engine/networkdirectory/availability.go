@@ -19,6 +19,7 @@ const (
 	TrustStateInvalid    BlockingReason = "trust_state_invalid"
 	TrustStateUnwritable BlockingReason = "trust_state_unwritable"
 	SnapshotUnavailable  BlockingReason = "directory_unavailable"
+	RefreshFailed        BlockingReason = "directory_refresh_failed"
 )
 
 // UnavailableError carries the owner's recovery decision, independently of the

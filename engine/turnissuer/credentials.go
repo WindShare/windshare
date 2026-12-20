@@ -83,6 +83,9 @@ func (r *Resolver) request(ctx context.Context, method, address, token string, b
 	if err != nil || len(data) > responseLimit {
 		return errUnavailable
 	}
+	if resp.StatusCode == http.StatusTooManyRequests && method == http.MethodPost {
+		return turngrant.QuotaDenied{Until: retryDeadline(r.options.Now(), resp.Header.Get("Retry-After"), data)}
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		var e struct{ Error string }
 		if resp.StatusCode == http.StatusForbidden && json.Unmarshal(data, &e) == nil && e.Error == "turn_disabled" {
@@ -98,6 +101,9 @@ func (r *Resolver) request(ctx context.Context, method, address, token string, b
 
 func (r *Resolver) issue(ctx context.Context, s source, trace turngrant.Trace) (turngrant.Credential, error) {
 	c := turngrant.Credential{ServiceID: s.ID, URLs: slices.Clone(s.URLs)}
+	if s.EffectiveRole() == relayconfig.RoleFallback {
+		c.Role = p.TURNRoleFallback
+	}
 	switch s.Kind {
 	case relayconfig.TURNStatic:
 		c.Username, c.Password = s.Username, s.Password
@@ -146,7 +152,10 @@ func (r *Resolver) issue(ctx context.Context, s source, trace turngrant.Trace) (
 			r.mu.Unlock()
 			trace.Event("turn_managed_disabled", s.ID, nil)
 		}
-		if err != nil || response.TTL <= 0 || response.TTL > relayconfig.MaximumTURNTTL {
+		if err != nil {
+			return c, err
+		}
+		if response.TTL <= 0 || response.TTL > relayconfig.MaximumTURNTTL {
 			return c, errUnavailable
 		}
 		c.URLs, c.Username, c.Password = response.URLs, response.Username, response.Password

@@ -40,7 +40,7 @@ func TestPartialCoverageKeepsFreshAndRetainedGrants(t *testing.T) {
 	if fresh.Status != p.TURNPartialRetryable || !fresh.HasFallback || len(fresh.Credentials) != 1 || fresh.Credentials[0].ServiceID != "home" {
 		t.Fatal("partial response lost a new grant or its retry")
 	}
-	request := turngrant.IssueRequest{Mode: p.TURNAll, Reusable: map[string]bool{"home": true}}
+	request := turngrant.IssueRequest{Mode: p.TURNAll, Session: cachedServices{"home": true}}
 	partial := r.Issue(t.Context(), request)
 	if partial.Status != p.TURNPartialRetryable || len(partial.Retained) != 1 || len(partial.Credentials) != 0 {
 		t.Fatal("a retained grant hid a transient fallback failure")
@@ -89,7 +89,7 @@ func TestConfirmedFallbackCanReserveTheFourthService(t *testing.T) {
 				}
 				reusable[grant.ServiceID] = true
 			}
-			result = r.Issue(t.Context(), turngrant.IssueRequest{Mode: p.TURNAll, Reusable: reusable})
+			result = r.Issue(t.Context(), turngrant.IssueRequest{Mode: p.TURNAll, Session: cachedServices(reusable)})
 			want := p.TURNOK
 			if tc.parallel == 4 {
 				want = p.TURNPartialRetryable
@@ -131,7 +131,7 @@ func TestDiscoveryRetrySurvivesItsFirstSessionAndSkipsTargetedRenewal(t *testing
 		if target.Status != p.TURNOK || len(target.Credentials) != 1 || gets.Load() != 1 {
 			t.Fatal("targeted manual renewal restarted unrelated discovery")
 		}
-		demand := turngrant.IssueRequest{Mode: p.TURNAll, Reusable: map[string]bool{"home": true}}
+		demand := turngrant.IssueRequest{Mode: p.TURNAll, Session: cachedServices{"home": true}}
 		first, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		abandoned := make(chan turngrant.IssueResult, 1)

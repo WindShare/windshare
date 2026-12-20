@@ -320,23 +320,32 @@ func (store *stubRevisionStore) EndLease(id content.LeaseID, kind content.LeaseE
 func (store *stubRevisionStore) ValidateLease(content.LeaseID, content.FileRevisionDescriptor) error {
 	return store.validateErr
 }
-func (store *stubRevisionStore) ReadBlock(context.Context, content.LeaseID, content.BlockRef) ([]byte, error) {
-	return slices.Clone(store.read), store.readErr
+func (store *stubRevisionStore) ReadBlockInto(_ context.Context, _ content.LeaseID, _ content.BlockRef, dst []byte) error {
+	if store.readErr != nil {
+		return store.readErr
+	}
+	if len(dst) != len(store.read) {
+		return content.ErrInvalidBlockRef
+	}
+	copy(dst, store.read)
+	return nil
 }
 func (store *stubRevisionStore) Close() error { return nil }
 
 type stubRecordEncoder struct {
 	revision    []byte
 	revisionErr error
-	block       []byte
-	blockErr    error
+	prepareErr  error
 }
 
 func (sealer stubRecordEncoder) EncodeRevision(content.FileRevisionDescriptor) ([]byte, error) {
 	return slices.Clone(sealer.revision), sealer.revisionErr
 }
-func (sealer stubRecordEncoder) EncodeBlock(records.BlockRecord) ([]byte, error) {
-	return slices.Clone(sealer.block), sealer.blockErr
+func (sealer stubRecordEncoder) PrepareBlockBuffer(descriptor content.FileRevisionDescriptor, index uint64) ([]byte, []byte, error) {
+	if sealer.prepareErr != nil {
+		return nil, nil, sealer.prepareErr
+	}
+	return (records.Encoder{}).PrepareBlockBuffer(descriptor, index)
 }
 
 func stubService(t *testing.T, descriptor content.FileRevisionDescriptor, store RevisionStore, sealer RecordEncoder) (*SenderService, *SharedBlockCache) {
@@ -442,7 +451,7 @@ func TestStubbedServiceCoversBlockErrorAndEmitterBoundaries(t *testing.T) {
 		results: []content.OpenRevisionResult{{FileID: base.file, Lease: lease}},
 		renew:   lease, read: make([]byte, catalog.MinChunkSize),
 	}
-	sealer := stubRecordEncoder{revision: []byte{1}, block: []byte("sealed")}
+	sealer := &stubRecordEncoder{revision: []byte{1}}
 	service, cache := stubService(t, lease.Descriptor(), store, sealer)
 	defer cache.Close()
 	defer service.Close()
@@ -451,6 +460,11 @@ func TestStubbedServiceCoversBlockErrorAndEmitterBoundaries(t *testing.T) {
 	}
 	request, _ := NewBlockRequest(lease.ID(), []uint64{0})
 	operation := protocolsession.OperationID(151)
+	sealer.prepareErr = errors.New("encoder stopped")
+	if _, err := service.ServeBlocks(t.Context(), operation, request, func(context.Context, protocolsession.Message) error { return nil }); !errors.Is(err, sealer.prepareErr) {
+		t.Fatalf("prepare error = %v", err)
+	}
+	sealer.prepareErr = nil
 	emitErr := errors.New("writer stopped")
 	if _, err := service.ServeBlocks(context.Background(), operation, request, func(context.Context, protocolsession.Message) error { return emitErr }); !errors.Is(err, emitErr) {
 		t.Fatalf("emitter error=%v", err)
@@ -459,8 +473,8 @@ func TestStubbedServiceCoversBlockErrorAndEmitterBoundaries(t *testing.T) {
 	cache.evictOldestLocked()
 	cache.mu.Unlock()
 	store.readErr = errors.New("read failed")
-	if _, err := service.ServeBlocks(context.Background(), operation, request, func(context.Context, protocolsession.Message) error { return nil }); err == nil {
-		t.Fatal("read error hidden")
+	if _, err := service.ServeBlocks(context.Background(), operation, request, func(context.Context, protocolsession.Message) error { return nil }); !errors.Is(err, store.readErr) {
+		t.Fatalf("read error = %v", err)
 	}
 	if _, err := service.ServeBlocks(context.Background(), 0, request, func(context.Context, protocolsession.Message) error { return nil }); !errors.Is(err, ErrOperationIdentity) {
 		t.Fatalf("zero operation error=%v", err)
@@ -492,21 +506,21 @@ func TestCacheAdmissionEvictionCancellationAndCloseEdges(t *testing.T) {
 	cache, _ := NewSharedBlockCache(descriptor.ShareInstance(), 5, process)
 	key0, _ := NewBlockCacheKey(descriptor, 0)
 	key1, _ := NewBlockCacheKey(descriptor, 1)
-	if _, err := cache.get(context.Background(), BlockCacheKey{}, func(context.Context) ([]byte, error) { return []byte{1}, nil }); !errors.Is(err, ErrInvalidCacheKey) {
+	if _, err := cache.loadBlock(context.Background(), BlockCacheKey{}, func(context.Context) ([]byte, error) { return []byte{1}, nil }); !errors.Is(err, ErrInvalidCacheKey) {
 		t.Fatalf("invalid key get error=%v", err)
 	}
-	if _, err := cache.get(context.Background(), key0, nil); !errors.Is(err, ErrInvalidCacheKey) {
+	if _, err := cache.loadBlock(context.Background(), key0, nil); !errors.Is(err, ErrInvalidCacheKey) {
 		t.Fatalf("nil loader error=%v", err)
 	}
-	if _, err := cache.get(context.Background(), key0, func(context.Context) ([]byte, error) { return nil, nil }); err == nil {
+	if _, err := cache.loadBlock(context.Background(), key0, func(context.Context) ([]byte, error) { return nil, nil }); err == nil {
 		t.Fatal("empty loader result accepted")
 	}
-	_, _ = cache.get(context.Background(), key0, func(context.Context) ([]byte, error) { return []byte{1, 2, 3, 4}, nil })
-	_, _ = cache.get(context.Background(), key1, func(context.Context) ([]byte, error) { return []byte{5, 6, 7, 8}, nil })
+	_, _ = cache.loadBlock(context.Background(), key0, func(context.Context) ([]byte, error) { return []byte{1, 2, 3, 4}, nil })
+	_, _ = cache.loadBlock(context.Background(), key1, func(context.Context) ([]byte, error) { return []byte{5, 6, 7, 8}, nil })
 	if cache.UsedBytes() != 4 || process.Used() != 4 {
 		t.Fatalf("LRU usage cache=%d process=%d", cache.UsedBytes(), process.Used())
 	}
-	if _, err := cache.get(context.Background(), key0, func(context.Context) ([]byte, error) { return bytes.Repeat([]byte{1}, 6), nil }); err != nil {
+	if _, err := cache.loadBlock(context.Background(), key0, func(context.Context) ([]byte, error) { return bytes.Repeat([]byte{1}, 6), nil }); err != nil {
 		t.Fatal(err)
 	}
 	if cache.UsedBytes() != 4 {
@@ -522,7 +536,7 @@ func TestCacheAdmissionEvictionCancellationAndCloseEdges(t *testing.T) {
 	}
 	cache.mu.Unlock()
 	go func() {
-		_, err := cache.get(ctx, key0, func(loadContext context.Context) ([]byte, error) {
+		_, err := cache.loadBlock(ctx, key0, func(loadContext context.Context) ([]byte, error) {
 			close(started)
 			<-loadContext.Done()
 			close(cancelled)
@@ -538,7 +552,7 @@ func TestCacheAdmissionEvictionCancellationAndCloseEdges(t *testing.T) {
 	<-cancelled
 	cache.Close()
 	cache.Close()
-	if _, err := cache.get(context.Background(), key0, func(context.Context) ([]byte, error) { return []byte{1}, nil }); !errors.Is(err, ErrServiceClosed) {
+	if _, err := cache.loadBlock(context.Background(), key0, func(context.Context) ([]byte, error) { return []byte{1}, nil }); !errors.Is(err, ErrServiceClosed) {
 		t.Fatalf("closed cache error=%v", err)
 	}
 }

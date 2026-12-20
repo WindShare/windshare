@@ -82,12 +82,16 @@ func TestReceiveDownloadDeduplicatesRunningAndPausedTransfers(t *testing.T) {
 	if res := app.execute(Request{
 		ID: "2", Command: "receive_download", OperationID: "dl-1",
 		Receive: &ReceiveInput{SessionID: sid, Destination: destRoot, SelectionMode: "paths", Paths: []string{"report.pdf"}},
-	}); res.Error != nil {
-		t.Fatalf("first download: %+v", res.Error)
+	}); res.Error != nil || res.DownloadTransferID != "dl-1" {
+		t.Fatalf("first download: owner=%q error=%+v", res.DownloadTransferID, res.Error)
 	}
 	activeSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferDownloading
 	})
+	firstAttempt := activeSnap.Receives[0].Attempt
+	if firstAttempt == 0 {
+		t.Fatal("live transfer is missing its attempt")
+	}
 	if activeSnap.Receives[0].TargetPath != "report.pdf" {
 		t.Fatalf("expected target_path report.pdf, got %q", activeSnap.Receives[0].TargetPath)
 	}
@@ -96,12 +100,15 @@ func TestReceiveDownloadDeduplicatesRunningAndPausedTransfers(t *testing.T) {
 	if res := app.execute(Request{
 		ID: "3", Command: "receive_download", OperationID: "dl-dup",
 		Receive: &ReceiveInput{SessionID: sid, Destination: destRoot, SelectionMode: "paths", Paths: []string{"report.pdf"}},
-	}); res.Error != nil {
-		t.Fatalf("duplicate running download should be idempotent, got %+v", res.Error)
+	}); res.Error != nil || res.DownloadTransferID != "dl-1" {
+		t.Fatalf("duplicate running download should be idempotent, got owner=%q error=%+v", res.DownloadTransferID, res.Error)
 	}
 	mu.Lock()
 	runningCount := len(requests)
 	mu.Unlock()
+	if got := app.snapshot().Receives[0].Attempt; got != firstAttempt {
+		t.Fatalf("joining the running download changed attempt from %d to %d", firstAttempt, got)
+	}
 	if runningCount != 1 || len(app.snapshot().Receives) != 1 {
 		t.Fatalf("duplicate running trigger spawned extra task: requests=%d receives=%d", runningCount, len(app.snapshot().Receives))
 	}
@@ -119,14 +126,17 @@ func TestReceiveDownloadDeduplicatesRunningAndPausedTransfers(t *testing.T) {
 			SessionID: sid, Destination: destRoot, SelectionMode: "paths",
 			Paths: []string{"report.pdf"}, Connectivity: "relay-only",
 		},
-	}); res.Error != nil {
-		t.Fatalf("re-download paused target: %+v", res.Error)
+	}); res.Error != nil || res.DownloadTransferID != "dl-1" {
+		t.Fatalf("re-download paused target: owner=%q error=%+v", res.DownloadTransferID, res.Error)
 	}
 	resumedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return len(requests) == 2 && len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferDownloading
 	})
+	if got := resumedSnap.Receives[0].Attempt; got != firstAttempt+1 {
+		t.Fatalf("resuming should advance the attempt once, got %d after %d", got, firstAttempt)
+	}
 	if resumedSnap.Receives[0].OperationID != "dl-1" {
 		t.Fatalf("expected in-place resume of dl-1, got %q", resumedSnap.Receives[0].OperationID)
 	}
@@ -408,8 +418,8 @@ func TestReceiveDownloadPromotesMatchingRetainedOperation(t *testing.T) {
 			SessionID: readySnap.ReceiveSession.SessionID, Destination: destRoot,
 			SelectionMode: "paths", Paths: []string{"album/photo.jpg"},
 		},
-	}); res.Error != nil {
-		t.Fatalf("download matching retained target: %+v", res.Error)
+	}); res.Error != nil || res.DownloadTransferID != retainedViewID(destRoot, retainedOpID) {
+		t.Fatalf("download matching retained target: owner=%q error=%+v", res.DownloadTransferID, res.Error)
 	}
 	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		return len(s.Receives) == 1 && !s.Receives[0].Retained && s.Receives[0].State == ReceiveTransferDownloading
@@ -1098,11 +1108,11 @@ func TestReceiveDownloadProtectsSourceChangedWithPendingAttentionOrRetainedCheck
 		retention:       engine.ReceiveRetentionCheckpoints,
 		attention:       receiveAttentionCleanupPending,
 	}
-	deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
+	ownerID, dedupErr := app.deduplicateReceiveDownloadLocked(
 		"dl-next", "", nil, shareInstance, capLink, engine.ConnectivityAuto, destRoot, rules,
 	)
 	app.mu.Unlock()
-	if !deduped {
+	if ownerID != "" || dedupErr == nil {
 		t.Fatalf("expected cleanup_pending SourceChanged record to deduplicate")
 	}
 	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "output_needs_attention" {
@@ -1111,11 +1121,11 @@ func TestReceiveDownloadProtectsSourceChangedWithPendingAttentionOrRetainedCheck
 
 	app.mu.Lock()
 	app.receives["dl-attn"].attention = ""
-	deduped, dedupErr = app.deduplicateReceiveDownloadLocked(
+	ownerID, dedupErr = app.deduplicateReceiveDownloadLocked(
 		"dl-next-2", "", nil, shareInstance, capLink, engine.ConnectivityAuto, destRoot, rules,
 	)
 	app.mu.Unlock()
-	if !deduped {
+	if ownerID != "" || dedupErr == nil {
 		t.Fatalf("expected retained-checkpoint SourceChanged record to deduplicate")
 	}
 	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "receive_requires_attention" {

@@ -9,9 +9,12 @@ import { createHash, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from 'miniflare';
+import { unstable_readConfig } from 'wrangler';
 
 const execFileAsync = promisify(execFile);
 const root = fileURLToPath(new URL('../', import.meta.url));
+const relayBursts = unstable_readConfig({ config: join(root, 'wrangler.toml') })
+  .ratelimits.find(binding => binding.name === 'RELAY_BURSTS');
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 const origin = 'https://localhost';
 const password = 'local-access-integration-password';
@@ -50,14 +53,18 @@ const claimant = () => {
   const secret = randomBytes(32);
   return { claim_secret: encode(secret), claim_digest: digest(secret) };
 };
-function options(ownerPassword = password, consoleOrigin = origin, relayOrigin = 'https://127.0.0.1', faults = false, turn = undefined) {
+function options(ownerPassword = password, consoleOrigin = origin, relayOrigin = 'https://127.0.0.1', faults = false, turn = undefined, burst = relayBursts.simple.limit) {
   const shared = { compatibilityDate: '2026-10-17',
     compatibilityFlags: ['web_socket_auto_reply_to_close'], modulesRoot: root };
   const module = (path, type = 'ESModule') => ({ type, path: root + path });
   return convertV4MiniflareOptions({ log: new Log(LogLevel.ERROR), workers: [
     { ...shared, name: 'relay', modules: [...(faults ? [module('tests/access-host.mjs')] : []), module('entry.mjs'), module('build/index.js'), module('build/index_bg.wasm', 'CompiledWasm')],
+      ratelimits: { RELAY_BURSTS: {
+        namespace_id: relayBursts.namespace_id, simple: { ...relayBursts.simple, limit: burst },
+      } },
       bindings: { OWNER_PASSWORD: ownerPassword, CONSOLE_ORIGIN: consoleOrigin, RELAY_URL: relayOrigin, FRONTEND_URL: relayOrigin,
-        ...(turn ? { TURN_KEY: JSON.stringify({key_id:'fixture',api_token:'test-token'}) } : {}) },
+        ...(turn ? { TURN_KEY: JSON.stringify({key_id:'fixture',api_token:'test-token'}) } : {}),
+        ...(turn && faults ? { TURN_TEST_TIME: Date.UTC(2035, 0, 1, 12, 30) } : {}) },
       ...(turn ? { outboundService: turn } : {}),
       durableObjects: { SHARES: { className: 'ShareRelayObject', useSQLite: true },
         ACCESS: { className: 'AccessObject', useSQLite: true } } },
@@ -88,9 +95,71 @@ test('console static assets and non-API routes bypass AccessObject and cache onl
     assert.equal((await worker.fetch(origin + '/missing')).status, 404);
     assert.equal((await worker.fetch(origin + '/', { method: 'POST' })).status, 405);
   }
+  assert.equal((await consoleWorker.fetch(origin + '/api/missing')).status, 404);
+  assert.equal((await consoleWorker.fetch(origin + '/api/session')).status, 401);
+  assert.equal((await consoleWorker.fetch(origin + '/api/enrollments', {
+    headers: { Cookie: '__Host-windshare_admin=invalid' },
+  })).status, 401);
   const authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
   assert.deepEqual(await (await authority.fetch('https://internal/__test/fetches')).json(), { fetches: 0 });
   assert.equal((await authority.fetch(origin + '/')).status, 404);
+});
+
+test('edge rejects malformed credentials and isolates TURN, console and logout bursts', async t => {
+  const messages = [];
+  const mf = new Miniflare({
+    ...options(password, origin, 'https://127.0.0.1', true, () => Response.error(), 1),
+    handleStructuredLogs: ({ message }) => messages.push(message),
+  });
+  t.after(() => mf.dispose());
+  const relay = await mf.getWorker('relay');
+  const authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
+  const fetches = async () => (await (await authority.fetch('https://internal/__test/fetches')).json()).fetches;
+  const headers = { 'CF-Connecting-IP': '192.0.2.20' };
+  const issue = key => relay.fetch('https://127.0.0.1/v2/turn/credentials', {
+    method: 'POST', headers: { ...headers, Authorization: 'Bearer ' + key },
+  });
+  assert.equal((await issue('invalid')).status, 403);
+  assert.equal(await fetches(), 0);
+  const key = 'wsak_' + encode(randomBytes(32));
+  assert.equal((await issue(key)).status, 403);
+  const limited = await issue(key);
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('Retry-After'), String(relayBursts.simple.period));
+  assert.equal(await fetches(), 1);
+  const login = await relay.fetch(origin + '/api/login', {
+    method: 'POST', headers: { ...headers, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  assert.equal(login.status, 200);
+  const session = { ...headers, Cookie: login.headers.get('Set-Cookie').split(';')[0] };
+  const read = () => relay.fetch(origin + '/api/session', { headers: session });
+  assert.equal((await read()).status, 200);
+  assert.equal((await read()).status, 429);
+  assert.equal((await relay.fetch(origin + '/api/turn/status', { headers: session })).status, 429);
+  for (const action of ['toggle', 'limits']) {
+    assert.equal((await relay.fetch(origin + '/api/turn/' + action, {
+      method: 'POST', headers: { ...session, Origin: origin, 'Content-Type': 'application/json' }, body: '{}',
+    })).status, 429);
+  }
+  const logout = () => relay.fetch(origin + '/api/logout', {
+    method: 'POST', headers: { ...session, Origin: origin, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  const signedOut = await logout();
+  assert.equal(signedOut.status, 200);
+  assert.match(signedOut.headers.get('Set-Cookie'), /Max-Age=0/);
+  assert.equal((await logout()).status, 429);
+  t.after(() => {
+    const rejections = messages.filter(line => line.includes('"relay_edge_throttled"')).map(line => JSON.parse(line));
+    assert.deepEqual(rejections.map(({ bucket, operation, rejected }) => [bucket, operation, rejected]), [
+      ['turn', 'issue_turn_credentials', 1],
+      ['console', 'admin_session', 1],
+      ['console', 'turn_status', 1],
+      ['console', 'turn_toggle', 1],
+      ['console', 'turn_limits', 1],
+      ['logout', 'admin_logout', 1],
+    ]);
+  });
 });
 
 test('SQLite access authority survives restart, approval retry, cancellation and password rotation', { timeout: 60_000 }, async () => {
@@ -288,6 +357,11 @@ test('pending enrollments remain discoverable past 1001 installed receipts', asy
     method: 'POST', body: JSON.stringify(installedReceipts),
   });
   assert.equal(seeded.status, 200);
+  const expired = { ...installedReceipts[0], key: 'enrollment:expired', expires: 2,
+    value: { ...installedReceipts[0].value, state: 'Pending' } };
+  await authority.fetch('https://internal/__test/access-entries', {
+    method: 'POST', body: JSON.stringify([expired]),
+  });
   const fresh = claimant();
   const created = await consoleWorker.fetch(origin + '/api/enrollments', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -301,6 +375,10 @@ test('pending enrollments remain discoverable past 1001 installed receipts', asy
   assert.equal(enrollments.length, 1);
   assert.equal(enrollments[0].enrollment_id, enrollment.enrollment_id);
   assert.equal(enrollments[0].user_code, enrollment.user_code);
+  const expiredRows = async () => (await (await authority.fetch('https://internal/__test/expired')).json()).count;
+  assert.equal(await expiredRows(), 1, 'expired records should stay invisible without deletion on request');
+  await authority.fetch('https://internal/__test/alarm');
+  assert.equal(await expiredRows(), 0);
   const approved = await consoleWorker.fetch(origin + '/api/enrollments/approve', {
     method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: cookie },
     body: JSON.stringify({ enrollment_id: enrollment.enrollment_id, user_code: enrollment.user_code }),
@@ -344,6 +422,39 @@ test('production Go protocol clients observe revocation, managed TURN contract a
   assert.equal(upstream, 1, 'only the active fallback escalation may mint upstream TURN credentials');
 });
 
+async function registrationFixture() {
+  const vectors = JSON.parse(await readFile(join(repositoryRoot, 'core/testvectors/v2-session.json'), 'utf8'));
+  const registration = vectors.cases.find(v => v.name === 'relay-capacity-registration');
+  const init = Buffer.from(registration.registerInitB64, 'base64');
+  const headerBytes = 8, shareBytes = 12;
+  const share = encode(init.subarray(headerBytes, headerBytes + shareBytes));
+  return { share, shareBytes, init };
+}
+
+test('a malformed sender key keeps the protocol refusal without opening share storage or calling Access', { timeout: 10_000 }, async t => {
+  const mf = new Miniflare(options(password, origin, 'https://127.0.0.1', true));
+  t.after(() => mf.dispose());
+  const { share, init } = await registrationFixture();
+  const { ACCESS, SHARES } = await mf.getBindings('relay');
+  const response = await mf.dispatchFetch('https://127.0.0.1/v2/ws?share_id=' + share, {
+    headers: { Upgrade: 'websocket', Authorization: 'Bearer invalid' },
+  });
+  assert.equal(response.status, 101);
+  const ws = response.webSocket;
+  ws.accept();
+  const reply = new Promise(resolve => ws.addEventListener('message', resolve, { once: true }));
+  ws.send(init);
+  const frame = Buffer.from((await reply).data);
+  const accessDenied = 13;
+  assert.equal(frame.toString('ascii', 0, 4), 'WS2E');
+  assert.equal(frame.readUInt16BE(6), accessDenied);
+  ws.close();
+  const audit = await SHARES.getByName(share).fetch('https://internal/__test/share-storage');
+  assert.equal((await audit.json()).initialized, false);
+  const calls = await ACCESS.getByName('authority').fetch('https://internal/__test/fetches');
+  assert.equal((await calls.json()).fetches, 0);
+});
+
 async function pendingRegistration(t) {
   const configuration = options(password, origin, 'https://127.0.0.1', true);
   const mf = new Miniflare(configuration);
@@ -358,11 +469,7 @@ async function pendingRegistration(t) {
   const cookie = login.headers.get('Set-Cookie').split(';')[0];
   const created = await (await post('/api/credentials', { name: 'share lifecycle' }, cookie)).json();
   const credential = created.credential.credential_id;
-  const vectors = JSON.parse(await readFile(join(repositoryRoot, 'core/testvectors/v2-session.json'), 'utf8'));
-  const registration = vectors.cases.find(v => v.name === 'relay-capacity-registration');
-  const init = Buffer.from(registration.registerInitB64, 'base64');
-  const headerBytes = 8, shareBytes = 12;
-  const share = encode(init.subarray(headerBytes, headerBytes + shareBytes));
+  const { share, shareBytes, init } = await registrationFixture();
   const response = await mf.dispatchFetch('https://127.0.0.1/v2/ws?share_id=' + share, {
     headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + created.access_key },
   });
@@ -535,7 +642,7 @@ test('failed termination batches preserve retry responsibility without starving 
   } finally { await mf.dispose(); }
 });
 
-test('managed TURN authorizes read-only, pauses new grants and bounds issuance per credential', { timeout: 30_000 }, async t => {
+test('managed TURN reserves durable attempts across devices and pauses only new grants', { timeout: 30_000 }, async t => {
   const relayOrigin = 'https://127.0.0.1';
   const urls = ['turn:localhost:3478', 'turns:localhost:443?transport=tcp'];
   const grant = { urls, username: 'guest', password: 'ephemeral', ttl_seconds: 1800 };
@@ -546,7 +653,7 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
     { urls: [...urls, 'turn:bad@example.org'], username: grant.username, credential: grant.password },
   ];
   let upstream = 0;
-  const mf = new Miniflare(options(password, origin, relayOrigin, true, async request => {
+  const configuration = options(password, origin, relayOrigin, true, async request => {
     assert.equal(request.url, 'https://rtc.live.cloudflare.com/v1/turn/keys/fixture/credentials/generate-ice-servers');
     assert.equal(request.headers.get('authorization'), 'Bearer test-token');
     assert.deepEqual(await request.json(), { ttl: 1800 });
@@ -564,10 +671,11 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
       }), { status: 201 });
     }
     return Response.json({ iceServers }, { status: 201 });
-  }));
+  });
+  const mf = new Miniflare(configuration);
   t.after(() => mf.dispose());
-  const edge = await mf.getWorker('relay');
-  const ui = await mf.getWorker('console');
+  let edge = await mf.getWorker('relay');
+  let ui = await mf.getWorker('console');
   let cookie = '';
   const admin = (path, body) => ui.fetch(origin + '/api/' + path, {
     method: body ? 'POST' : 'GET',
@@ -583,8 +691,11 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
     assert.deepEqual(await response.json(), { error });
   };
   const discovery = async () => (await (await edge.fetch(relayOrigin + '/.well-known/windshare')).json()).managed_turn;
-  const authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
+  let authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
   const changes = async () => (await authority.fetch('https://internal/__test/changes')).json();
+  const status = async () => (await admin('turn/status')).json();
+  const limits = { hourly: 21, daily: 22 };
+  assert.equal((await admin('turn/limits', limits)).status, 401);
   assert.equal(await discovery(), true);
   const empty = await changes();
   await refusal('invalid', 403, 'access_denied');
@@ -605,7 +716,10 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
   assert.equal(upstream, 0);
 
   assert.equal((await admin('turn/toggle', { enabled: true })).status, 200);
-  const before = await changes();
+  for (const invalid of [{}, { daily: null }, { monthly: 1 }, { hourly: 0, daily: 1 }, { hourly: 1, daily: -1 }, { hourly: 0.5, daily: 1 }]) {
+    assert.equal((await admin('turn/limits', invalid)).status, 400);
+  }
+  assert.equal((await admin('turn/limits', limits)).status, 200);
   await refusal(key, 503, 'turn_unavailable');
   for (let i = 1; i < 20; i++) {
     const response = await issue(key);
@@ -613,11 +727,44 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await response.json(), grant);
   }
+  // Recreate the Worker and both object instances with the same SQLite storage.
+  await mf.setOptions(configuration);
+  edge = await mf.getWorker('relay');
+  ui = await mf.getWorker('console');
+  authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
+  assert.deepEqual(await status(), { enabled: true, limits, device_per_minute: 20, used: { hourly: 20, daily: 20 } });
+  const before = await changes();
   const limited = await issue(key);
   assert.equal(limited.status, 429);
-  assert.equal(limited.headers.get('retry-after'), '60');
+  const delay = (await limited.json()).retry_after_ms;
+  assert.equal(delay, 60_000);
+  assert.equal(Number(limited.headers.get('retry-after')), Math.ceil(delay / 1000));
   assert.deepEqual(await changes(), before);
   assert.equal(upstream, 20);
+
+  const other = (await (await admin('credentials', { name: 'second device' })).json()).configuration.access_key;
+  const responses = await Promise.all([issue(other), issue(other)]);
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 429]);
+  const hourly = responses.find(r => r.status === 429);
+  assert.equal(hourly.headers.get('retry-after'), '60');
+  assert.equal((await hourly.json()).retry_after_ms, 60_000);
+  assert.equal(upstream, 21);
+  assert.equal((await admin('turn/toggle', { enabled: false })).status, 200);
+  assert.equal((await admin('turn/toggle', { enabled: true })).status, 200);
+  assert.equal((await issue(other)).status, 429);
+  assert.equal((await admin('turn/limits', { daily: 21 })).status, 200);
+  const updated = await (await admin('turn/limits', { hourly: 23 })).json();
+  assert.deepEqual(updated.limits, { hourly: 23, daily: 21 });
+  assert.deepEqual(updated.used, { hourly: 21, daily: 21 });
+  assert.equal((await issue(other)).status, 429);
+  assert.equal((await admin('turn/limits', { daily: 22 })).status, 200);
+  assert.equal((await issue(other)).status, 200);
+  const daily = await issue(other);
+  assert.equal(daily.status, 429);
+  assert.equal(daily.headers.get('retry-after'), '60');
+  assert.equal((await daily.json()).retry_after_ms, 60_000);
+  assert.deepEqual((await status()).used, { hourly: 22, daily: 22 });
+  assert.equal(upstream, 22);
 
   assert.equal((await admin('credentials/revoke', { credential_id: created.credential.credential_id, terminate_shares: false })).status, 200);
   await refusal(key, 403, 'access_denied');

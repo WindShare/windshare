@@ -66,7 +66,7 @@ func TestExpiredLeasesPreserveDeliveredBytesAcrossMultipleReplacements(t *testin
 		if requested.Offset != wantOffset {
 			t.Fatalf("lease %v reread range %v", lease, requested)
 		}
-		if err := sink.WriteRange(ctx, requested.Offset, []byte{lease[0], lease[0]}); err != nil {
+		if err := sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext([]byte{lease[0], lease[0]})); err != nil {
 			return err
 		}
 		if lease[0] < 3 {
@@ -75,11 +75,11 @@ func TestExpiredLeasesPreserveDeliveredBytesAcrossMultipleReplacements(t *testin
 		return nil
 	}
 	var got []byte
-	sink := transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data []byte) error {
+	sink := transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data content.Plaintext) error {
 		if offset != uint64(len(got)) {
 			t.Fatalf("duplicate or skipped output at %d", offset)
 		}
-		got = append(got, data...)
+		got = append(got, data.Clone()...)
 		return nil
 	})
 	if err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, sink); err != nil {
@@ -119,7 +119,7 @@ func TestReplacementChecksImmutableIdentityBeforeWriting(t *testing.T) {
 				changed, _ := content.NewFileRevisionDescriptor(share, file, revision, geometry, d.ModifiedTime())
 				return NewLease(identity[content.LeaseID](2), changed)
 			}
-			sink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { t.Fatal("mixed versions"); return nil })
+			sink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { t.Fatal("mixed versions"); return nil })
 			for range 2 {
 				err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, sink)
 				reopened, ok := errors.AsType[*content.RevisionReopenedError](err)
@@ -174,7 +174,7 @@ func TestReplacementWithMetadataAgreementStillReleasesMismatchedLease(t *testing
 	source.open = func(context.Context, int) (Lease, error) {
 		return NewLease(identity[content.LeaseID](2), reopenedDescriptor)
 	}
-	sink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { t.Fatal("mixed versions"); return nil })
+	sink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { t.Fatal("mixed versions"); return nil })
 
 	firstErr := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, sink)
 	reopened, ok := errors.AsType[*content.RevisionReopenedError](firstErr)
@@ -215,9 +215,9 @@ func TestConcurrentReadersShareReplacementAndCancellationDoesNotWaitForOwner(t *
 			if id[0] == 1 {
 				return content.ErrLeaseExpired
 			}
-			return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.End-requested.Offset))
+			return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.End-requested.Offset)))
 		}
-		sink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })
+		sink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })
 		read := func(ctx context.Context) error {
 			return reader.ReadRange(ctx, opened.Handle, opened.Descriptor, content.Range{End: 6}, sink)
 		}
@@ -255,7 +255,7 @@ func TestExpiredFreshLeaseWithoutProgressStopsReopening(t *testing.T) {
 	source.read = func(context.Context, content.LeaseID, content.Range, transfer.RangeSink) error {
 		return content.ErrLeaseExpired
 	}
-	err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }))
+	err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }))
 	if !errors.Is(err, content.ErrLeaseExpired) || source.opens != 2 {
 		t.Fatalf("error=%v opens=%d", err, source.opens)
 	}
@@ -274,9 +274,9 @@ func TestCapacityWaitRetainsHandleAndRetriesOnlyMissingRange(t *testing.T) {
 		if id[0] == 1 {
 			return content.ErrLeaseExpired
 		}
-		return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.End-requested.Offset))
+		return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.End-requested.Offset)))
 	}
-	sink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })
+	sink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })
 	if err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, sink); err != capacity {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestOutputAndSourceFailuresCannotAuthorizeLeaseReplacement(t *testing.T) {
 		t.Run(failure.Error(), func(t *testing.T) {
 			reader, source, opened := fixture(t)
 			source.read = func(context.Context, content.LeaseID, content.Range, transfer.RangeSink) error { return failure }
-			err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }))
+			err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }))
 			if err != failure || source.opens != 1 {
 				t.Fatalf("err=%v opens=%d", err, source.opens)
 			}
@@ -301,9 +301,9 @@ func TestOutputAndSourceFailuresCannotAuthorizeLeaseReplacement(t *testing.T) {
 	}
 	reader, source, opened := fixture(t)
 	source.read = func(ctx context.Context, _ content.LeaseID, _ content.Range, sink transfer.RangeSink) error {
-		return sink.WriteRange(ctx, 0, []byte{1})
+		return sink.WriteRange(ctx, 0, content.BorrowPlaintext([]byte{1}))
 	}
-	err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return content.ErrLeaseExpired }))
+	err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return content.ErrLeaseExpired }))
 	if !errors.Is(err, content.ErrLeaseExpired) || source.opens != 1 {
 		t.Fatalf("output error reopened lease: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestReleaseCancelsInFlightReplacementAndCompensatesLateOpen(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			done <- reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }))
+			done <- reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }))
 		}()
 		<-entered
 		if err := reader.ReleaseRevision(context.Background(), opened.Handle); err != nil {
@@ -340,7 +340,7 @@ func TestReleaseCancelsInFlightReplacementAndCompensatesLateOpen(t *testing.T) {
 
 func TestReaderBoundariesAndCleanup(t *testing.T) {
 	reader, source, opened := fixture(t)
-	sink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })
+	sink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })
 	source.read = func(context.Context, content.LeaseID, content.Range, transfer.RangeSink) error { return nil }
 	if err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, sink); !errors.Is(err, transfer.ErrBlockIdentity) {
 		t.Fatal(err)

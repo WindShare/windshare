@@ -29,8 +29,8 @@ func TestTransferCompletesWithoutStallingBeyondRecentTombstoneCap(t *testing.T) 
 		output := make([]byte, len(fixture.fileData))
 		err = receiver.BlockBroker().ReadRange(context.Background(), opened.LeaseID, opened.Descriptor,
 			content.Range{Offset: 0, End: uint64(len(output))},
-			transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data []byte) error {
-				copy(output[offset:], data)
+			transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data content.Plaintext) error {
+				data.CopyTo(output[offset:])
 				return nil
 			}))
 		if err != nil {

@@ -20,7 +20,7 @@ function fixture(onParallelReply: (manager: TURNPaths) => void) {
   const requests: TURNDemand[] = [], started: string[] = [], admitted: string[] = []
   const lanes = new Map([[1, 0]])
   const manager = new TURNPaths({
-    slots: new PeerSlotPool(), now: () => now, identity: () => new Uint8Array(16).fill(1),
+    demand: () => demand, slots: new PeerSlotPool(), now: () => now, identity: () => new Uint8Array(16).fill(1),
     hasDelivered: () => false,
     session: {
       subscribeTURNControls: (callback) => { receive = callback; return () => {} },
@@ -46,10 +46,10 @@ function fixture(onParallelReply: (manager: TURNPaths) => void) {
     manager, requests, started, admitted,
     step: (time: number) => { now = time; manager.step(demand) },
     reply: (request: TURNDemand, status: TURNStatus) => receive(encodeTURNGrants({
-      requestId: request.requestId, status, hasFallback: true,
+      requestId: request.requestId, status, recheck: { parallelMs: 0n, fallbackMs: 0n }, hasFallback: true,
       grants: status !== 'partial_retryable' ? [] : [{
         serviceId: 'home', grantId: new Uint8Array(16).fill(3), urls: ['turn:localhost'],
-        username: 'u', password: 'p', validForMs: 0n,
+        username: 'u', password: 'p', validForMs: 0n, renewAfterMs: 0n, role: 'parallel',
       }],
     })),
   }
@@ -114,7 +114,7 @@ function queuedFixture(start?: ConstructorParameters<typeof TURNPaths>[0]['start
   })
   let now = 0
   const manager = new TURNPaths({
-    session: runtime,
+    session: runtime, demand: () => demand,
     slots: new PeerSlotPool(),
     now: () => now,
     identity: () => new Uint8Array(16).fill(1),
@@ -219,10 +219,10 @@ it('withdraws other queued TURN requests when an authenticated reply marks TURN 
     const server = new EnvelopeSealer(KEY, { ...BINDING, direction: 1 })
     const deliver = async (requestId: bigint, status: TURNStatus, services: string[] = []) => {
       const grants = encodeTURNGrants({
-        requestId, status, hasFallback: false,
+        requestId, status, recheck: { parallelMs: 0n, fallbackMs: 0n }, hasFallback: false,
         grants: services.map((serviceId, index) => ({
           serviceId, grantId: new Uint8Array(16).fill(index + 3), urls: ['turn:localhost'],
-          username: 'u', password: 'p', validForMs: 0n,
+          username: 'u', password: 'p', validForMs: 0n, renewAfterMs: 0n, role: 'parallel',
         })),
       })
       f.channel.receive(await server.seal(encodeMessage(MESSAGE_KIND.turnControl, undefined, grants).plaintext))

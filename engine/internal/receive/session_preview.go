@@ -379,22 +379,22 @@ type rangeBufferSink struct {
 	buf  []byte
 }
 
-func (s *rangeBufferSink) WriteRange(ctx context.Context, offset uint64, data []byte) error {
+func (s *rangeBufferSink) WriteRange(ctx context.Context, offset uint64, data content.Plaintext) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(data) == 0 {
+	if data.Len() == 0 {
 		return nil
 	}
 	if offset < s.base {
 		return transfer.ErrBlockIdentity
 	}
 	rel := offset - s.base
-	if rel > uint64(len(s.buf)) || uint64(len(data)) > uint64(len(s.buf))-rel {
+	if rel > uint64(len(s.buf)) || uint64(data.Len()) > uint64(len(s.buf))-rel {
 		return transfer.ErrBlockIdentity
 	}
 	s.mu.Lock()
-	copy(s.buf[rel:rel+uint64(len(data))], data)
+	data.CopyTo(s.buf[rel:])
 	s.mu.Unlock()
 	return nil
 }

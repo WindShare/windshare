@@ -47,6 +47,7 @@ const (
 	FailureAccountRegistrationPaused     FailureCode = "account_registration_paused"
 	FailureRelayRejected                 FailureCode = "relay_rejected"
 	FailureRelayUnavailable              FailureCode = "relay_unavailable"
+	FailureRelayAliasUnresolved          FailureCode = "relay_alias_unresolved"
 	FailureRelayNotFound                 FailureCode = "relay_not_found"
 	FailureRelayStopped                  FailureCode = "relay_stopped"
 	FailureRelayAccessDenied             FailureCode = "relay_access_denied"
@@ -311,9 +312,23 @@ func classifyRecoveryOutcome(cause error) (Failure, bool) {
 		return Failure{Code: FailureShareStopped}, true
 	case errors.Is(cause, relayset.ErrReceiverWaitExpired):
 		return Failure{Code: FailureDeadline}, true
-	default:
+	}
+	join, ok := errors.AsType[*relayset.ReceiverJoinFailure](cause)
+	if !ok || join == nil {
 		return Failure{}, false
 	}
+	retry := join.RetryCause()
+	if retry == nil {
+		return Failure{}, false
+	}
+	// A refusal belongs to its route. Only the remaining routes explain
+	// why the join timed out, and their original delays may have elapsed.
+	f, known := classifyError(retry)
+	if !known {
+		f = Failure{Code: FailureRelayUnavailable}
+	}
+	f.RetryAfter = join.RetryAfter()
+	return f, true
 }
 
 func classifyTransportError(cause error) (Failure, bool) {
@@ -382,6 +397,8 @@ func classifyNetworkSentinelError(cause error) (Failure, bool) {
 	switch {
 	case errors.Is(cause, networkruntime.ErrUnavailable):
 		return Failure{Code: FailureNetworkUnavailable}, true
+	case errors.Is(cause, networkruntime.ErrAliasUnresolved):
+		return Failure{Code: FailureRelayAliasUnresolved}, true
 	case errors.Is(cause, relayset.ErrReceiverUnavailable):
 		return Failure{Code: FailureRelayNotFound}, true
 	case errors.Is(cause, relayset.ErrReceiverShareChanged), errors.Is(cause, relayset.ErrReceiverAuthentication):

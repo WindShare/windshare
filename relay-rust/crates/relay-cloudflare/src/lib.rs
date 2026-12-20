@@ -8,6 +8,8 @@ mod revocation;
 #[cfg(any(target_arch = "wasm32", test))]
 mod runtime;
 #[cfg(any(target_arch = "wasm32", test))]
+mod turn_budget;
+#[cfg(any(target_arch = "wasm32", test))]
 mod turn_credentials;
 
 #[cfg(target_arch = "wasm32")]

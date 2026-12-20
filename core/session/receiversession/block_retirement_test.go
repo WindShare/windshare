@@ -51,8 +51,8 @@ func testBlockRecoveredWhenRetiredCarrierLosesAcceptedFragments(t *testing.T) {
 	defer cancel()
 	err = receiver.BlockBroker().ReadRange(ctx, opened.LeaseID, opened.Descriptor,
 		content.Range{Offset: 0, End: uint64(len(output))},
-		transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data []byte) error {
-			copy(output[offset:], data)
+		transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data content.Plaintext) error {
+			data.CopyTo(output[offset:])
 			return nil
 		}))
 	if err != nil {
@@ -190,8 +190,8 @@ func testBlockRecoveredWhenRetiredCarrierLosesOperationComplete(t *testing.T) {
 	defer cancel()
 	err = receiver.BlockBroker().ReadRange(ctx, opened.LeaseID, opened.Descriptor,
 		content.Range{Offset: 0, End: uint64(len(output))},
-		transfer.RangeSinkFunc(func(_ context.Context, offset uint64, chunk []byte) error {
-			copy(output[offset:], chunk)
+		transfer.RangeSinkFunc(func(_ context.Context, offset uint64, chunk content.Plaintext) error {
+			chunk.CopyTo(output[offset:])
 			return nil
 		}))
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -60,7 +61,8 @@ func TestCancelledWaiterDoesNotCancelSharedRefresh(t *testing.T) {
 	data := f.envelope(t, 1, 1, 0)
 	config.Mirrors = []string{"https://mirror.example/network"}
 	entered, release := make(chan context.Context, 1), make(chan struct{})
-	config.Fetch = func(ctx context.Context, _ string) ([]byte, error) {
+	config.Fetch = func(req *http.Request) ([]byte, error) {
+		ctx := req.Context()
 		entered <- ctx
 		select {
 		case <-ctx.Done():
@@ -100,7 +102,7 @@ func TestExpiredReleaseSeedStillPreventsGenerationRollback(t *testing.T) {
 	config.Embedded = f.envelope(t, 2, 1, 10*24*time.Hour)
 	config.Mirrors = []string{"https://mirror.example/network"}
 	old := f.envelope(t, 1, 100, 0)
-	config.Fetch = func(context.Context, string) ([]byte, error) { return old, nil }
+	config.Fetch = func(*http.Request) ([]byte, error) { return old, nil }
 	directory, err := New(config)
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +124,8 @@ func TestMirrorFallbackBackoffAndAliasRefresh(t *testing.T) {
 	config.Mirrors = []string{"https://bad.example/network", "https://good.example/network"}
 	data := f.envelope(t, 1, 2, 0)
 	var calls atomic.Int32
-	config.Fetch = func(_ context.Context, address string) ([]byte, error) {
+	config.Fetch = func(req *http.Request) ([]byte, error) {
+		address := req.URL.String()
 		calls.Add(1)
 		if address == config.Mirrors[0] {
 			return []byte(`{}`), nil
@@ -197,7 +200,7 @@ func TestAutomaticRefreshCoalescesAndRetainsFailureBackoff(t *testing.T) {
 		config.Now = func() time.Time { return f.now.Add(time.Since(start)) }
 		var calls atomic.Int32
 		var offline atomic.Bool
-		config.Fetch = func(context.Context, string) ([]byte, error) {
+		config.Fetch = func(*http.Request) ([]byte, error) {
 			calls.Add(1)
 			if offline.Load() {
 				return nil, errors.New("offline")
@@ -257,7 +260,8 @@ func TestCloseJoinsRefreshDuringConcurrentRequests(t *testing.T) {
 		config.Mirrors = []string{"https://mirror.example/network"}
 		entered, release := make(chan struct{}), make(chan struct{})
 		var calls atomic.Int32
-		config.Fetch = func(ctx context.Context, _ string) ([]byte, error) {
+		config.Fetch = func(req *http.Request) ([]byte, error) {
+			ctx := req.Context()
 			calls.Add(1)
 			close(entered)
 			<-ctx.Done()
@@ -307,7 +311,8 @@ func TestDirectoryRefreshEmitsStructuredDiagnosticsWithoutSlog(t *testing.T) {
 	config.Diagnostics = stream.Sink().Bind(diagnostics.Scope{EngineID: "engine-dir"})
 	valid := f.envelope(t, 1, 2, 0)
 	var failAll atomic.Bool
-	config.Fetch = func(_ context.Context, mirror string) ([]byte, error) {
+	config.Fetch = func(req *http.Request) ([]byte, error) {
+		mirror := req.URL.String()
 		if failAll.Load() {
 			return nil, errors.New("offline")
 		}

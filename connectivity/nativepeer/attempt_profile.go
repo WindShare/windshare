@@ -1,11 +1,11 @@
 package nativepeer
 
 import (
-	"fmt"
 	"net/netip"
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
@@ -24,16 +24,10 @@ func (n *NativePeerConnectivity) selectProfileLocked(snapshot networkstate.Snaps
 	if n.config.Pool != nil {
 		pool = n.config.Pool()
 	}
-	v4, v6 := false, false
-	for _, a := range selectAddresses(snapshot.Addresses(), snapshot.Routes()) {
-		v4 = v4 || a.Is4()
-		v6 = v6 || a.Is6()
-	}
-	selection := icepolicy.SelectionRequest{
-		NetworkGenerationID: fmt.Sprint(snapshot.GenerationID()), WaveID: fmt.Sprint(path.waveStarted.UnixNano()),
-		Sequence: sequence, Now: now, UsedEndpointIDs: path.endpointIDs,
-		UsedFailureDomains: path.failureDomains, IPv4: v4, IPv6: v6,
-	}
+	addresses := hostaddress.Select(snapshot.Addresses(), snapshot.Routes())
+	selection := icepolicy.NewSelectionRequest(snapshot.GenerationID(), path.waveStarted, sequence, now, addresses)
+	selection.UsedEndpointIDs = path.endpointIDs
+	selection.UsedFailureDomains = path.failureDomains
 	facts := n.facts.Snapshot()
 	if path.profileStage > 0 && path.primaryProfile.NetworkGenerationID() != selection.NetworkGenerationID {
 		path.primaryProfile = icepolicy.RebindAttemptProfile(path.primaryProfile, selection, facts)

@@ -15,7 +15,7 @@ type outputObservedRangeReader struct {
 }
 
 func (r outputObservedRangeReader) ReadRange(ctx context.Context, _ RevisionHandle, _ content.FileRevisionDescriptor, requested content.Range, sink RangeSink) error {
-	if err := sink.WriteRange(ctx, requested.Offset, make([]byte, requested.Length())); err != nil {
+	if err := sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.Length()))); err != nil {
 		return err
 	}
 	r.buffered()

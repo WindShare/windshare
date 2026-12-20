@@ -266,7 +266,10 @@ impl Desktop {
                 })
             }),
         );
-        let badge = scope.host_badges.get(entry.canonical_path.as_str());
+        let badge = scope
+            .host_badges
+            .get(entry.canonical_path.as_str())
+            .copied();
         let name = Self::explorer_entry_name(theme, scope, index, entry, display_name, window, cx);
         let name_cell = row()
             .h_full()
@@ -382,13 +385,13 @@ impl Desktop {
         scope: &ExplorerScope<'_>,
         index: usize,
         entry: &ReceiveEntry,
-        transfer_badge: Option<&EntryTransferBadge>,
+        transfer_badge: Option<EntryTransferBadge<'_>>,
         cx: &Context<Self>,
     ) -> Button {
         let session = scope.session;
         let locale = language(cx);
-        if let Some(EntryTransferBadge::Downloaded { reveal_target }) = transfer_badge {
-            let target = reveal_target.clone();
+        if let Some(EntryTransferBadge::Downloaded { reveal_target, .. }) = transfer_badge {
+            let target = reveal_target.to_owned();
             return Button::new(("rx-reveal-entry", index), "")
                 .icon(Icon::Folder)
                 .tooltip(locale.text(Text::OpenFolder))
@@ -397,7 +400,7 @@ impl Desktop {
                 }));
         }
         if let Some(EntryTransferBadge::Paused { operation_id }) = transfer_badge {
-            let resume_op = operation_id.clone();
+            let resume_op = operation_id.to_owned();
             return Button::new(("rx-resume-entry", index), "")
                 .icon(Icon::Play)
                 .disabled(!session.can_download())
@@ -407,7 +410,7 @@ impl Desktop {
                 }));
         }
         if let Some(EntryTransferBadge::ReviewFiles { operation_id }) = transfer_badge {
-            let id = operation_id.clone();
+            let id = operation_id.to_owned();
             return Button::new(("rx-review-entry", index), "")
                 .icon(Icon::Alert)
                 .tooltip(locale.text(Text::ReviewFiles))
@@ -416,7 +419,7 @@ impl Desktop {
                 }));
         }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = transfer_badge {
-            let redl_op = operation_id.clone();
+            let redl_op = operation_id.to_owned();
             return Button::new(("rx-redownload-entry", index), "")
                 .icon(Icon::Refresh)
                 .disabled(!session.can_download())
@@ -427,7 +430,7 @@ impl Desktop {
         }
         if let Some(EntryTransferBadge::NeedsNewLink { reveal_target }) = transfer_badge {
             if let Some(target) = reveal_target {
-                let target = target.clone();
+                let target = target.to_owned();
                 return Button::new(("rx-reveal-entry", index), "")
                     .icon(Icon::Folder)
                     .tooltip(locale.text(Text::OpenFolder))

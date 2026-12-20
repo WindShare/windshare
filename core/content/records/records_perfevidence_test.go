@@ -25,7 +25,7 @@ func benchmarkRecordsIdentity[T ~[catalog.IdentityBytes]byte](seed byte) T {
 }
 
 type benchmarkBlock struct {
-	record     BlockRecord
+	source     []byte
 	descriptor content.FileRevisionDescriptor
 	encoder    Encoder
 	decoder    Decoder
@@ -44,12 +44,25 @@ func prepareBenchmarkBlock(b *testing.B, blockBytes uint32) benchmarkBlock {
 	if err != nil {
 		b.Fatal(err)
 	}
-	record, err := NewBlockRecord(descriptor, 0, bytes.Repeat([]byte{0xa5}, int(blockBytes)))
+	return benchmarkBlock{
+		source:     bytes.Repeat([]byte{0xa5}, int(blockBytes)),
+		descriptor: descriptor,
+		decoder:    Decoder{ShareInstance: share},
+	}
+}
+
+// A memory source stands in for ReadBlockInto so the codec measurement
+// includes one fill of the final object and no filesystem or transport cost.
+func (fixture benchmarkBlock) prepareAndFill(b *testing.B) []byte {
+	object, slot, err := fixture.encoder.PrepareBlockBuffer(fixture.descriptor, 0)
 	if err != nil {
 		b.Fatal(err)
 	}
-	return benchmarkBlock{record: record, descriptor: descriptor, decoder: Decoder{ShareInstance: share}}
-
+	if len(slot) != len(fixture.source) {
+		b.Fatal("prepared block length differs from source")
+	}
+	copy(slot, fixture.source)
+	return object
 }
 
 func BenchmarkFileLocalBlock(b *testing.B) {
@@ -58,35 +71,31 @@ func BenchmarkFileLocalBlock(b *testing.B) {
 			fixture := prepareBenchmarkBlock(b, blockBytes)
 			b.ReportAllocs()
 			b.SetBytes(int64(blockBytes))
-			var last []byte
+			var recordBytes int
 			b.ResetTimer()
 			for b.Loop() {
-				var err error
-				last, err = fixture.encoder.EncodeBlock(fixture.record)
-				if err != nil {
-					b.Fatal(err)
-				}
-				opened, err := fixture.decoder.DecodeBlock(fixture.descriptor, 0, last)
+				object := fixture.prepareAndFill(b)
+				recordBytes = len(object)
+				opened, err := fixture.decoder.DecodeBlockOwned(fixture.descriptor, 0, object)
 				if err != nil {
 					b.Fatal(err)
 				}
 				checkBenchmarkBlock(b, opened, fixture.descriptor, blockBytes)
 			}
-			b.ReportMetric(float64(len(last)), "record-bytes/op")
-			b.ReportMetric(float64(len(last)-int(blockBytes)), "record-overhead-bytes/op")
+			b.ReportMetric(float64(recordBytes), "record-bytes/op")
+			b.ReportMetric(float64(recordBytes-int(blockBytes)), "record-overhead-bytes/op")
 			b.ReportMetric(1, "file-local-blocks/op")
 		})
 	}
 }
 
-func BenchmarkOpenBlock(b *testing.B) {
+// A reusable input exercises the defensive-copy API. The production path
+// needs a fresh object per iteration and is covered by BenchmarkFileLocalBlock.
+func BenchmarkDecodeBlockCopy(b *testing.B) {
 	for _, blockBytes := range fileLocalBlockSizes {
 		b.Run(fmt.Sprintf("block_bytes=%07d", blockBytes), func(b *testing.B) {
 			fixture := prepareBenchmarkBlock(b, blockBytes)
-			encoded, err := fixture.encoder.EncodeBlock(fixture.record)
-			if err != nil {
-				b.Fatal(err)
-			}
+			encoded := fixture.prepareAndFill(b)
 			b.ReportAllocs()
 			b.SetBytes(int64(blockBytes))
 			for b.Loop() {
@@ -100,17 +109,14 @@ func BenchmarkOpenBlock(b *testing.B) {
 	}
 }
 
-func BenchmarkEncodeBlock(b *testing.B) {
+func BenchmarkPrepareAndFillBlock(b *testing.B) {
 	for _, blockBytes := range fileLocalBlockSizes {
 		b.Run(fmt.Sprintf("block_bytes=%07d", blockBytes), func(b *testing.B) {
 			fixture := prepareBenchmarkBlock(b, blockBytes)
 			b.ReportAllocs()
 			b.SetBytes(int64(blockBytes))
 			for b.Loop() {
-				encoded, err := fixture.encoder.EncodeBlock(fixture.record)
-				if err != nil {
-					b.Fatal(err)
-				}
+				encoded := fixture.prepareAndFill(b)
 				if len(encoded) <= int(blockBytes) {
 					b.Fatal("encoded block missing header")
 				}

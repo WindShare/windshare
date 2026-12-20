@@ -207,12 +207,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
 }
 
 fn account_summary_with_usage(account: Account, usage: &DailyUsageRecord) -> AccountSummary {
+    let profile = crate::Profile::from(account.profile);
     AccountSummary {
         id: account.id,
         created_at: account.created_at,
         username: account.username,
-        nickname: account.profile.nickname.map(|name| name.value),
-        email: account.profile.email,
+        nickname: profile.nickname.map(|name| name.value),
+        email: profile.email,
         has_password: account.password.is_some(),
         today_bytes: usage.bytes,
         today_priority_seconds: usage.priority_seconds(),

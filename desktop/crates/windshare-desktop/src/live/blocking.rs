@@ -208,9 +208,7 @@ impl Desktop {
             BlockingReason::TrustStateUnwritable => Text::TrustStateUnwritable,
             BlockingReason::SelectedRelaysUnavailable => Text::SelectedRelaysUnavailable,
             BlockingReason::NoRelayCandidates => Text::NoRelayCandidates,
-            BlockingReason::DirectoryUnavailable | BlockingReason::AliasUnavailable => {
-                Text::DirectoryUnavailable
-            }
+            BlockingReason::DirectoryUnavailable => Text::DirectoryUnavailable,
         };
         let config_recovery = share.configuration_recovery();
         let show_reason_caption =

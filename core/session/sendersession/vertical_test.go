@@ -309,30 +309,31 @@ func (store *verticalContentStore) ValidateLease(id content.LeaseID, descriptor 
 	return nil
 }
 
-func (store *verticalContentStore) ReadBlock(
+func (store *verticalContentStore) ReadBlockInto(
 	ctx context.Context,
 	id content.LeaseID,
 	ref content.BlockRef,
-) ([]byte, error) {
+	dst []byte,
+) error {
 	if id != store.lease.ID() || ref.FileRevision() != store.descriptor.FileRevision() {
-		return nil, errors.New("invalid block")
+		return errors.New("invalid block")
 	}
 	if store.readErr != nil {
-		return nil, store.readErr
+		return store.readErr
 	}
 	offset, err := store.descriptor.Geometry().BlockOffset(ref.LocalBlockIndex())
 	if err != nil {
-		return nil, err
+		return err
 	}
 	length, err := store.descriptor.Geometry().BlockPlainLength(ref.LocalBlockIndex())
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if store.blockStart != nil {
 		select {
 		case store.blockStart <- ref.LocalBlockIndex():
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 	if store.blockGate != nil {
@@ -345,11 +346,15 @@ func (store *verticalContentStore) ReadBlock(
 				default:
 				}
 			}
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 	store.blockReads.Add(1)
-	return bytes.Clone(store.data[offset : offset+uint64(length)]), nil
+	if len(dst) != int(length) {
+		return content.ErrInvalidBlockRef
+	}
+	copy(dst, store.data[offset:offset+uint64(length)])
+	return nil
 }
 
 type verticalTerminalConnectivity struct {

@@ -1,13 +1,12 @@
-use crate::{Fault, PepperRing};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use super::{
+    endpoint::{Access, Api, Endpoint, encoded_id},
+    limits, routes,
+};
+use crate::Fault;
 use serde_json::json;
-use windshare_relay_access::{entitlement::DAY_SECONDS, source::daily_bucket_digest};
-use worker::{Context, Env, Method, Request, Response, Result, event};
+use worker::{Context, Env, Method, Request, RequestInit, Response, Result, event};
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
-const REGISTRATION_LIMIT_DOMAIN: &[u8] = b"windshare/authority-registration-ingress/v1";
-const REGISTRATION_WINDOW_SECONDS: u64 =
-    include!(concat!(env!("OUT_DIR"), "/registration_window.rs"));
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const NO_STORE_CACHE_CONTROL: &str = "no-store";
 
@@ -35,52 +34,128 @@ pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Resp
     if request.path().starts_with("/internal/") {
         return Response::error("not found", 404);
     }
-    let usage_report = request.method() == Method::Post && request.path() == "/v1/node/usage";
     let origin = request.headers().get("Origin")?;
     let own = request.url()?.origin().ascii_serialization();
     if !allowed_origin(&request.path(), origin.as_deref(), &own, &env) {
         return Response::error("origin refused", 403);
     }
-    let mut cache_policy = CachePolicy::NoStore;
-    let response = if request.method() == Method::Options {
-        Response::empty()?.with_status(204)
-    } else if request.method() == Method::Get {
-        let path = request.path();
+    let path = request.path();
+    if request.method() == Method::Options {
+        return apply_response_headers(
+            Response::empty()?.with_status(204),
+            origin.as_deref(),
+            CachePolicy::NoStore,
+            false,
+        );
+    }
+    if request.method() == Method::Get {
         if let Some((body, kind)) = console_asset(&path) {
-            if path.starts_with("/assets/") {
-                cache_policy = CachePolicy::Immutable;
-            }
-            asset(body, kind)?
-        } else if path == "/healthz" {
-            Response::from_json(&json!({"status":"ok"}))?
-        } else if path == "/v1/admin/community" {
-            super::community::handle(&request, &env).await?
-        } else {
-            forward(request, &env).await?
+            let policy = if path.starts_with("/assets/") {
+                CachePolicy::Immutable
+            } else {
+                CachePolicy::NoStore
+            };
+            return apply_response_headers(asset(body, kind)?, origin.as_deref(), policy, false);
         }
-    } else {
-        if (request.path().starts_with("/v1/admin/") || request.path().starts_with("/v1/device/"))
-            && origin.is_none()
-        {
-            return Response::error("browser requests require an origin", 403);
+        if path == "/healthz" {
+            return apply_response_headers(
+                Response::from_json(&json!({"status":"ok"}))?,
+                origin.as_deref(),
+                CachePolicy::NoStore,
+                false,
+            );
         }
-        if !matches!(
-            request.path().as_str(),
-            "/v1/node/usage" | "/v1/node/blocks" | "/v1/node/revocations"
-        ) && request
-            .headers()
-            .get("Content-Type")?
-            .is_none_or(|value| !value.starts_with("application/json"))
-        {
-            return Response::error("JSON required", 415);
-        }
-        if super::fleet::handles_edge(&request) {
-            super::fleet::handle_edge(request, &env).await?
-        } else {
-            forward(request, &env).await?
-        }
+    }
+    let endpoint = Endpoint::parse(&request);
+    let response = match endpoint {
+        Some(route) => admit(request, &env, route, origin.is_some()).await?,
+        None => Response::error("not found", 404)?,
     };
-    apply_response_headers(response, origin.as_deref(), cache_policy, usage_report)
+    if js_sys::Math::random() < EDGE_SAMPLE_RATE {
+        let burst = endpoint.map(|route| route.admission().burst_route());
+        tracing::info!(
+            event = "authority_edge_request",
+            operation = burst.map_or("unknown", |route| route.operation),
+            bucket = burst.map(|route| route.bucket),
+            status = response.status_code(),
+            sample_rate = EDGE_SAMPLE_RATE
+        );
+    }
+    apply_response_headers(
+        response,
+        origin.as_deref(),
+        CachePolicy::NoStore,
+        endpoint == Some(Endpoint::Api(Api::Usage)),
+    )
+}
+
+pub(super) const EDGE_SAMPLE_RATE: f64 = 0.01;
+
+fn reject(req: &Request, access: Access, has_origin: bool) -> Result<Option<Response>> {
+    if access == Access::Internal {
+        return Response::error("not found", 404).map(Some);
+    }
+    let headers = req.headers();
+    if req.method() != Method::Get {
+        if !has_origin && matches!(access, Access::Browser | Access::AdminSession) {
+            return Response::error("browser requests require an origin", 403).map(Some);
+        }
+        if access != Access::NodeReport
+            && headers.get("Content-Type")?.is_none_or(|v| {
+                v.split(';')
+                    .next()
+                    .is_none_or(|media| !media.trim().eq_ignore_ascii_case("application/json"))
+            })
+        {
+            return Response::error("JSON required", 415).map(Some);
+        }
+    }
+    if access == Access::AdminSession {
+        let cookie = headers.get("Cookie")?.unwrap_or_default();
+        let session = routes::admin_session(&cookie);
+        if !encoded_id::<32>(session) {
+            return routes::fault(&Fault::administrator_session_required())
+                .map(Some)
+                .map_err(super::failure);
+        }
+        if req.method() != Method::Get {
+            let provided = headers.get("X-CSRF-Token")?.unwrap_or_default();
+            if let Err(fault) = routes::verify_admin_csrf(session, &provided) {
+                return routes::fault(&fault).map(Some).map_err(super::failure);
+            }
+        }
+    }
+    if access == Access::Bearer && !encoded_id::<32>(&routes::bearer(req)?) {
+        return routes::fault(&Fault::Denied {
+            reason: "credentials".into(),
+        })
+        .map(Some)
+        .map_err(super::failure);
+    }
+    Ok(None)
+}
+
+async fn admit(request: Request, env: &Env, route: Endpoint, has_origin: bool) -> Result<Response> {
+    let policy = route.admission();
+    if let Some(response) = reject(&request, policy.access, has_origin)? {
+        return Ok(response);
+    }
+    let length = request
+        .headers()
+        .get("Content-Length")?
+        .and_then(|v| v.parse::<u64>().ok());
+    if length.is_some_and(|n| n > super::MAX_REQUEST_BYTES as u64) {
+        return Response::error("request too large", 413);
+    }
+    let source = source_for_request(&request, env)?;
+    if let Some(fault) = limits::check(env, &request, &policy, &source).await {
+        return routes::fault(&fault).map_err(super::failure);
+    }
+    match route {
+        Endpoint::Community => super::community::handle(&request, env).await,
+        Endpoint::Discovery(action) => super::fleet::handle_edge(action, request, env).await,
+        _ => forward(request, env, &source, length).await,
+    }
 }
 
 fn apply_response_headers(
@@ -146,53 +221,34 @@ pub(super) fn source_for_request(request: &Request, env: &Env) -> Result<String>
     let trusted = env
         .var("TRUSTED_PROXY_IPS")
         .map_or_else(|_| String::new(), |value| value.to_string());
-    crate::source::source_key(peer.as_deref(), forwarded.as_deref(), &trusted)
-        .map_err(super::failure)
+    crate::source::source_key(peer.as_deref(), forwarded.as_deref(), &trusted).map_err(|error| {
+        tracing::warn!(event = "authority_source_rejected", reason = %error);
+        super::failure(error)
+    })
 }
-
-// Count all registration requests before forwarding to the database owner.
-// Discovery, retries and submissions share an intentionally generous short window.
-async fn registration_limited(env: &Env, source: &str) -> Result<bool> {
-    let limiter = env.rate_limiter("REGISTRATION_REQUESTS")?;
-    let peppers =
-        PepperRing::parse(&env.secret("PASSWORD_PEPPER")?.to_string()).map_err(super::failure)?;
-    let day = worker::Date::now().as_millis() / 1000 / DAY_SECONDS;
-    let key = URL_SAFE_NO_PAD.encode(daily_bucket_digest(
-        peppers.active_key(),
-        REGISTRATION_LIMIT_DOMAIN,
-        day,
-        source.as_bytes(),
-    ));
-    Ok(!limiter.limit(key).await?.success)
-}
-
-async fn forward(request: Request, env: &Env) -> Result<Response> {
-    let source = source_for_request(&request, env)?;
-    if request.method() == Method::Post && request.path() == "/v1/accounts" {
-        match registration_limited(env, &source).await {
-            Ok(true) => {
-                tracing::debug!(
-                    event = "registration_ingress_limited",
-                    ray_id = ?request.headers().get("CF-Ray").ok().flatten(),
-                    retry_after = REGISTRATION_WINDOW_SECONDS
-                );
-                return super::routes::fault(&Fault::RateLimited {
-                    retry_after: REGISTRATION_WINDOW_SECONDS,
-                })
-                .map_err(super::failure);
-            }
-            // This layer only sheds load. A binding outage must not block every
-            // registration while the authority can still enforce its own quotas.
-            Err(_) => tracing::warn!(
-                event = "registration_ingress_limiter_unavailable",
-                ray_id = ?request.headers().get("CF-Ray").ok().flatten(),
-                decision = "defer_to_authority",
-            ),
-            Ok(false) => {}
-        }
-    }
-    let mut request = request.clone_mut()?;
-    request.headers_mut()?.set("X-Authority-Source", &source)?;
+async fn forward(
+    mut request: Request,
+    env: &Env,
+    source: &str,
+    length: Option<u64>,
+) -> Result<Response> {
+    // Stream known-length requests straight through. For chunked uploads the
+    // edge has to enforce the same byte limit before waking the singleton.
+    let mut request = if request.method() == Method::Get || length.is_some() {
+        request.clone_mut()?
+    } else {
+        let Some(bytes) = super::read_body(&mut request).await? else {
+            return Response::error("request too large", 413);
+        };
+        Request::new_with_init(
+            request.url()?.as_str(),
+            RequestInit::new()
+                .with_method(request.method())
+                .with_headers(request.headers().clone())
+                .with_body(Some(js_sys::Uint8Array::from(bytes.as_slice()).into())),
+        )?
+    };
+    request.headers_mut()?.set("X-Authority-Source", source)?;
     env.durable_object("AUTHORITY")?
         .id_from_name("network-authority-v1")?
         .get_stub()?

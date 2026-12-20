@@ -1,3 +1,5 @@
+import type { AdminApiClient, ApiFailure } from './api'
+
 export type SignOutGuard = 'none' | 'generating_codes' | 'unsaved_codes'
 export type SignOutConfirmationReason = Exclude<SignOutGuard, 'none'>
 
@@ -6,13 +8,18 @@ export interface SignOutGuardInput {
   readonly hasUnsavedCodes: boolean
 }
 
+export type SignOutFailure =
+  | { readonly recovery: 'refresh_session' }
+  | { readonly recovery: 'retry'; readonly cause: ApiFailure }
+
 export interface ManualSignOutOptions {
   readonly isSigningOut: () => boolean
   readonly isGeneratingCodes: () => boolean
   readonly hasUnsavedCodes: () => boolean
   readonly confirm: (reason: SignOutConfirmationReason) => boolean
   readonly beginSignOut: () => void
-  readonly logout: () => Promise<void>
+  readonly logout: AdminApiClient['logout']
+  readonly signOutFailed: (failure: SignOutFailure) => void
   readonly finishSignOut: () => void
 }
 
@@ -37,10 +44,16 @@ export async function performManualSignOut(options: ManualSignOutOptions): Promi
     return false
   }
   options.beginSignOut()
-  try {
-    await options.logout()
-  } finally {
-    options.finishSignOut()
+  const result = await options.logout()
+  // A retry may find that a previous request succeeded but its reply was lost.
+  const alreadySignedOut = !result.ok && result.status === 401 && result.error === 'unauthorized'
+  if (!result.ok && !alreadySignedOut) {
+    // A new cookie belongs to a different session. Never replay the old sign-out intent against it.
+    options.signOutFailed(result.status === 403 && result.error === 'invalid_csrf_token'
+      ? { recovery: 'refresh_session' }
+      : { recovery: 'retry', cause: result })
+    return false
   }
+  options.finishSignOut()
   return true
 }

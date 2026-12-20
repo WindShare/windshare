@@ -26,7 +26,7 @@ func (invalidRevisionRecordDecoder) DecodeRevision(
 	return content.FileRevisionDescriptor{}, nil
 }
 
-func (invalidRevisionRecordDecoder) DecodeBlock(
+func (invalidRevisionRecordDecoder) DecodeBlockOwned(
 	content.FileRevisionDescriptor,
 	uint64,
 	[]byte,
@@ -145,7 +145,7 @@ func TestLiveRevisionBlockFailuresPreserveFileSettlementAuthority(t *testing.T) 
 			err = receiver.BlockBroker().ReadRange(
 				context.Background(), opened.LeaseID, opened.Descriptor,
 				content.Range{Offset: 0, End: 1},
-				transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }),
+				transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }),
 			)
 			var remote RemoteOperationError
 			value, normalized := boundaryFaultForTest(err)

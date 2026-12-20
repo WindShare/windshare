@@ -1,5 +1,8 @@
 use super::{Language, startup};
-use crate::{feedback::ErrorMessage, live::SubmissionError};
+use crate::{
+    feedback::{CommandNotice, ErrorMessage},
+    live::SubmissionError,
+};
 use windshare_activation::macos::SelectionUrlError;
 use windshare_host::{AdmissionError, RepeatError, SelectionError};
 
@@ -177,6 +180,75 @@ impl Language {
                 "WindShare 正在处理的请求过多，请稍后重试。"
             }
             (_, SubmissionError::Admission(error)) => self.admission_error(error),
+        }
+    }
+
+    pub fn command_failure(
+        self,
+        notice: CommandNotice<'_>,
+        failure: &windshare_host::Failure,
+        count: usize,
+        transfer_name: Option<&str>,
+    ) -> String {
+        let detail = self.failure_message(failure);
+        match (notice, self, count) {
+            (CommandNotice::PreviousDownload, Self::English, 1) => {
+                format!("A download from a previous share didn’t start. {detail}")
+            }
+            (CommandNotice::PreviousDownload, Self::SimplifiedChinese, 1) => {
+                format!("上一个分享的下载未启动。{detail}")
+            }
+            (CommandNotice::PreviousDownload, Self::English, _) => {
+                format!("{count} downloads from a previous share didn’t start. {detail}")
+            }
+            (CommandNotice::PreviousDownload, Self::SimplifiedChinese, _) => {
+                format!("上一个分享的 {count} 项下载未启动。{detail}")
+            }
+            (CommandNotice::CheckedDownload, Self::English, 1) => {
+                format!("Download of the selected items didn’t start. {detail}")
+            }
+            (CommandNotice::CheckedDownload, Self::SimplifiedChinese, 1) => {
+                format!("所选项目的下载未启动。{detail}")
+            }
+            (CommandNotice::CheckedDownload, Self::English, _) => {
+                format!("{count} downloads of selected items didn’t start. {detail}")
+            }
+            (CommandNotice::CheckedDownload, Self::SimplifiedChinese, _) => {
+                format!("有 {count} 次勾选下载未启动。{detail}")
+            }
+            (CommandNotice::Download, Self::English, 1) => {
+                format!("Download didn’t start. {detail}")
+            }
+            (CommandNotice::Download, Self::SimplifiedChinese, 1) => {
+                format!("下载未启动。{detail}")
+            }
+            (CommandNotice::Download, Self::English, _) => {
+                format!("{count} downloads didn’t start. {detail}")
+            }
+            (CommandNotice::Download, Self::SimplifiedChinese, _) => {
+                format!("{count} 项下载未启动。{detail}")
+            }
+            (CommandNotice::TransferDownload(_), _, _) => {
+                match (self, transfer_name.map(Self::safe_display_name)) {
+                    (Self::English, Some(name)) => {
+                        format!("Download of “{name}” didn’t start. {detail}")
+                    }
+                    (Self::SimplifiedChinese, Some(name)) => {
+                        format!("“{name}”的下载未启动。{detail}")
+                    }
+                    (Self::English, None) => {
+                        format!("A download in Transfers didn’t start. {detail}")
+                    }
+                    (Self::SimplifiedChinese, None) => format!("传输列表中的下载未启动。{detail}"),
+                }
+            }
+            (CommandNotice::Operation, _, 1) => detail,
+            (CommandNotice::Operation, Self::English, _) => {
+                format!("{count} operations failed. {detail}")
+            }
+            (CommandNotice::Operation, Self::SimplifiedChinese, _) => {
+                format!("{count} 项操作失败。{detail}")
+            }
         }
     }
 

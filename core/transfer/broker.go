@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -33,15 +32,20 @@ const (
 	DefaultProcessPlaintextBytes = uint64(1) << 30
 )
 
-// PlaintextBudget is shared by receivers without sharing their plaintext.
+// PlaintextBudget limits logical plaintext bytes across receivers. Attempts,
+// deliveries and cached blocks have independent lifetimes even when they share
+// storage. A cached view can also keep its record prefix and allocator padding
+// alive, so this admission limit cannot predict heap usage.
 type PlaintextBudget = bufferbudget.Budget
 
 func NewPlaintextBudget(limit uint64) (*PlaintextBudget, error) {
 	return bufferbudget.New(limit)
 }
 
+// Each delivery keeps its own reservation even when the cache or another
+// reader shares the same storage. Their lifetimes can end independently.
 type deliveredBlock struct {
-	data        []byte
+	data        content.Plaintext
 	route       downloadmetrics.Route
 	reservation bufferbudget.Reservation
 }
@@ -92,7 +96,7 @@ type blockCall struct {
 	deliveryReserved bufferbudget.Reservation
 	expected         uint64
 	activeAttempts   int
-	data             []byte
+	data             content.Plaintext
 	err              error
 }
 
@@ -144,6 +148,8 @@ func NewBlockBroker(config BlockBrokerConfig) (*BlockBroker, error) {
 	}, nil
 }
 
+// GetBlock returns an independent, writable block. Clone after releasing both
+// broker and budget locks so other readers can be admitted during the copy.
 func (b *BlockBroker) GetBlock(ctx context.Context, leaseID content.LeaseID, descriptor content.FileRevisionDescriptor, index uint64) ([]byte, error) {
 	if !b.beginRead() {
 		return nil, ErrBrokerClosed
@@ -151,8 +157,9 @@ func (b *BlockBroker) GetBlock(ctx context.Context, leaseID content.LeaseID, des
 	defer b.readers.Done()
 	block, err := b.getBlock(ctx, leaseID, descriptor, index, nil)
 	defer block.close()
-	return block.data, err
+	return block.data.Clone(), err
 }
+
 func (b *BlockBroker) getBlock(
 	ctx context.Context,
 	leaseID content.LeaseID,
@@ -181,8 +188,8 @@ func (b *BlockBroker) getBlock(
 			b.mu.Unlock()
 			return deliveredBlock{}, ErrBrokerClosed
 		}
-		block, waiting := b.copyCachedLocked(key, consumer)
-		if block.data != nil {
+		block, waiting := b.acquireCachedLocked(key, consumer)
+		if block.data.Len() != 0 {
 			b.mu.Unlock()
 			return block, nil
 		}
@@ -215,7 +222,7 @@ func (b *BlockBroker) getBlock(
 	}
 }
 
-func (b *BlockBroker) copyCachedLocked(key blockKey, consumer *blockConsumer) (deliveredBlock, bool) {
+func (b *BlockBroker) acquireCachedLocked(key blockKey, consumer *blockConsumer) (deliveredBlock, bool) {
 	cached := b.entries[key]
 	if cached == nil {
 		return deliveredBlock{}, false
@@ -223,12 +230,12 @@ func (b *BlockBroker) copyCachedLocked(key blockKey, consumer *blockConsumer) (d
 	if !consumer.ready() {
 		return deliveredBlock{}, true
 	}
-	data, reservation, live := cached.buffer.Copy()
+	data, reservation, live := cached.buffer.Acquire()
 	if !live {
 		delete(b.entries, key)
 		return deliveredBlock{}, false
 	}
-	if data == nil {
+	if data.Len() == 0 {
 		return deliveredBlock{}, true
 	}
 	consumer.admitted()
@@ -294,7 +301,7 @@ func (b *BlockBroker) deliverCall(ctx context.Context, call *blockCall, consumer
 			}
 			continue
 		}
-		bytes := uint64(len(call.data))
+		bytes := uint64(call.data.Len())
 		reservation, reserved := call.deliveryReserved.Transfer()
 		if reserved {
 			call.deliveryReserved = bufferbudget.Reservation{}
@@ -303,7 +310,7 @@ func (b *BlockBroker) deliverCall(ctx context.Context, call *blockCall, consumer
 		}
 		if reserved {
 			consumer.admitted()
-			block := deliveredBlock{data: slices.Clone(call.data), route: call.route, reservation: reservation}
+			block := deliveredBlock{data: call.data, route: call.route, reservation: reservation}
 			b.mu.Unlock()
 			return block, nil
 		}
@@ -373,7 +380,7 @@ func (b *BlockBroker) claimCall(call *blockCall) (func(), <-chan struct{}, error
 		if consumer == nil {
 			return nil, changed, nil
 		}
-		// Canonical content, the first independent delivery, and this attempt have
+		// Canonical content, the first delivery, and this attempt have
 		// separate lifetimes. A canceled hedge cannot lend its pending buffers.
 		bytes += 2 * call.expected
 	}
@@ -417,9 +424,9 @@ func (b *BlockBroker) runLoad(call *blockCall, demand transferlanes.Demand) {
 			}
 			return nil
 		}})
-	var data []byte
+	var data content.Plaintext
 	if err == nil {
-		data = record.Data()
+		data = record.Plaintext()
 	}
 	b.mu.Lock()
 	call.workerDone = true
@@ -451,14 +458,14 @@ func (b *BlockBroker) completeAbandonedCallLocked(call *blockCall, err error) {
 	call.completed = true
 	// Logical cancellation wakes consumers, but admitted workers and their
 	// buffers keep their reservations until physical settlement.
-	call.data, call.err = nil, err
+	call.data, call.err = content.Plaintext{}, err
 	call.cancel()
 	if call.workerDone {
 		b.releaseCallReservationLocked(call)
 	}
 }
 
-func (b *BlockBroker) storeReservedLocked(key blockKey, data []byte, route downloadmetrics.Route, reservation bufferbudget.Reservation) {
+func (b *BlockBroker) storeReservedLocked(key blockKey, data content.Plaintext, route downloadmetrics.Route, reservation bufferbudget.Reservation) {
 	b.pruneEvictedLocked()
 	cached, err := b.account.Store(key, data, reservation)
 	if err != nil {

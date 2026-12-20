@@ -1,4 +1,4 @@
-import type { ConnectionLoad, LoadInterval, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode } from '../model'
+import type { ConnectionLoad, LoadInterval, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode, Zone } from '../model'
 
 export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
   return node.spec.roles.includes('relay')
@@ -29,6 +29,7 @@ export const BITS_PER_MEGABIT = 1_000_000
 export type RelayEgress = { bps: number; capacityMbps: number; utilization: number }
 type Health = {
   currentReport: LoadReport | null
+  policySynced: boolean
   interval: LoadInterval | null
   egress: RelayEgress | null
   issues: NodeIssue[]
@@ -41,9 +42,20 @@ function relayEgress(node: NodeDetails, bps: number): RelayEgress {
   return { bps, capacityMbps, utilization: bps / (capacityMbps * BITS_PER_MEGABIT) }
 }
 
+// The relay reports zero until it has applied its first policy. A saved
+// revision alone cannot confirm application, including after a disable.
+export function reportedPolicyVersion(node: NodeDetails): number | null {
+  const version = node.report?.load.applied_policy_version
+  return version ? version : null
+}
+
+export function policyConfirmed(node: NodeDetails): boolean {
+  return reportedPolicyVersion(node) === node.policy_version
+}
+
 export function nodeHealth(node: NodeDetails): Health {
   // Only the authority can judge heartbeat freshness on its receipt clock.
-  const inactive = { currentReport: null, interval: null, egress: null, limitedPools: [] }
+  const inactive = { currentReport: null, policySynced: false, interval: null, egress: null, limitedPools: [] }
   if (node.state === 'disabled') return { ...inactive, issues: [] }
   if (!node.report) return { ...inactive, issues: ['awaitingReport'] }
   if (node.report_stale) return { ...inactive, issues: ['heartbeatOverdue'] }
@@ -56,13 +68,64 @@ export function nodeHealth(node: NodeDetails): Health {
   const issues: NodeIssue[] = []
   if (limitedPools.length) issues.push('connectionPressure')
   if (interval && interval.admission_refusals > 0) issues.push('recentRefusals')
-  if (load.applied_policy_version < node.version) issues.push('policySyncPending')
-  return { currentReport: node.report, interval, egress, issues, limitedPools }
+  const policySynced = policyConfirmed(node)
+  if (!policySynced) issues.push('policySyncPending')
+  return { currentReport: node.report, policySynced, interval, egress, issues, limitedPools }
 }
 
 function runningVersionKey(build: NodeBuild): string {
   // Release tags are optional even for identical clean source revisions.
   return `${build.commit}:${build.dirty ? 'dirty' : 'clean'}`
+}
+
+type RelayTotals = {
+  relays: number
+  load: { reportingRelays: number; sessions: number; residentShares: number } | null
+  intervals: { sampledRelays: number; bps: number; refusals: number } | null
+}
+
+function relayTotals(): RelayTotals {
+  return { relays: 0, load: null, intervals: null }
+}
+
+// Existing sessions can outlive both a drain and a directory change.
+function addTraffic(totals: RelayTotals, { currentReport, interval }: Health) {
+  totals.relays++
+  if (!currentReport) return
+  const load = totals.load ??= { reportingRelays: 0, sessions: 0, residentShares: 0 }
+  load.reportingRelays++
+  load.sessions += currentReport.load.active_sessions
+  load.residentShares += currentReport.load.resident_shares
+
+  // A first heartbeat has current sessions but no baseline for either delta.
+  if (!interval) return
+  const samples = totals.intervals ??= { sampledRelays: 0, bps: 0, refusals: 0 }
+  samples.sampledRelays++
+  samples.bps += interval.average_egress_bps
+  samples.refusals += interval.admission_refusals
+}
+
+export type AdmissionCounts = { total: number; confirmed: number; missing: number }
+
+type ZoneSummary = RelayTotals & { zone: Zone; primary: AdmissionCounts; canary: AdmissionCounts }
+
+function zoneSummary(zone: Zone): ZoneSummary {
+  return {
+    zone, ...relayTotals(),
+    primary: { total: 0, confirmed: 0, missing: 0 },
+    canary: { total: 0, confirmed: 0, missing: 0 },
+  }
+}
+
+type NodeRow = Health & { node: NodeDetails; listed: boolean }
+
+function addAdmission(zone: ZoneSummary, { node, listed, currentReport, policySynced }: NodeRow) {
+  // Keep drains in the denominator so the last relay leaving a zone remains visible.
+  const tier = node.state === 'canary' ? zone.canary : zone.primary
+  tier.total++
+  if (!listed || node.state === 'draining' || node.admission !== 'accepting') return
+  if (!currentReport) tier.missing++
+  else if (policySynced) tier.confirmed++
 }
 
 export function summarizeNodes(nodes: NodeDetails[], directoryKeys: string[]) {
@@ -71,42 +134,29 @@ export function summarizeNodes(nodes: NodeDetails[], directoryKeys: string[]) {
   const counts: Record<NodeIssue, number> = {
     heartbeatOverdue: 0, connectionPressure: 0, recentRefusals: 0, awaitingReport: 0, policySyncPending: 0,
   }
+  const totals = relayTotals()
+  const zones: Record<Zone, ZoneSummary> = { cn: zoneSummary('cn'), global: zoneSummary('global') }
   let enabled = 0
   let fresh = 0
-  let relays = 0
-  let reportingRelays = 0
-  let bandwidth: { bps: number; sampledRelays: number } | null = null
-  let totals: { sessions: number; residentShares: number } | null = null
+  let listedCount = 0
   const rows = nodes.map(node => ({ node, listed: published.has(node.spec.node_key), ...nodeHealth(node) }))
-  const listedCount = rows.filter(row => row.listed).length
-  for (const { node, currentReport, issues, egress } of rows) {
+  for (const row of rows) {
+    const { node, currentReport, issues } = row
+    if (row.listed) listedCount++
     if (node.state === 'disabled') continue
     enabled++
-    const relay = servesRelay(node)
-    if (relay) relays++
     for (const issue of issues) counts[issue]++
-    if (!currentReport) continue
-    fresh++
-    const { build, load } = currentReport
-    if (build) versions.add(runningVersionKey(build))
-    // Draining relays still serve existing sessions. Shares are node-local records.
-    if (relay) {
-      reportingRelays++
-      totals ??= { sessions: 0, residentShares: 0 }
-      totals.sessions += load.active_sessions
-      totals.residentShares += load.resident_shares
+    if (currentReport) {
+      fresh++
+      if (currentReport.build) versions.add(runningVersionKey(currentReport.build))
     }
-    // A first heartbeat reports current sessions but cannot establish a rate.
-    if (egress) {
-      bandwidth ??= { bps: 0, sampledRelays: 0 }
-      bandwidth.bps += egress.bps
-      bandwidth.sampledRelays++
-    }
+    if (!servesRelay(node)) continue
+    const zone = zones[node.spec.zone]
+    addTraffic(totals, row)
+    addTraffic(zone, row)
+    addAdmission(zone, row)
   }
-  return {
-    rows, counts, listedCount, enabled, fresh, relays, reportingRelays, versionCount: versions.size,
-    load: totals, bandwidth,
-  }
+  return { rows, counts, listedCount, enabled, fresh, versionCount: versions.size, ...totals, zones: Object.values(zones) }
 }
 
 export type FleetSummary = ReturnType<typeof summarizeNodes>

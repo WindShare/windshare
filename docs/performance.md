@@ -30,8 +30,11 @@ benchmark rows, metrics, and behavioral oracles are versioned with the runner.
 Cache insertion timing excludes prior capacity admission and partitioning.
 Multi-lane timing includes those costs and attempt settlement, at 64 KiB and the
 default 1 MiB block size. Adaptive duplicate fetches are reported; retained
-plaintext must reach zero after all attempts settle. These memory-only workloads
-do not measure network or disk throughput.
+plaintext must reach zero after all attempts settle. Native plaintext budgets
+charge each attempt, cached block and delivery by logical file bytes. Shared
+views can retain a record prefix and allocator padding until the last reader
+releases them. Use heap profiles for live memory and B/op for cumulative allocations.
+These in-memory workloads exclude network and disk throughput.
 
 ## Native relay throughput
 
@@ -54,9 +57,10 @@ The metrics include feedback controls per data frame and sends exceeding 1 ms;
 send duration includes socket work and credit waits, not just credit waits.
 Run the same command with `-bench '^BenchmarkNativeRelaySignalingLatency$'` to measure delivery of one 2 KiB frame at a time.
 This isolates transport into memory, without encryption, disk output or WAN
-latency. Use `BenchmarkOpenBlock` in `./core/content/records` to measure the
-canonical block decoder separately. The authenticated envelope path is measured by the
-native and browser content workloads below.
+latency. In `./core/content/records`, `BenchmarkFileLocalBlock` measures direct
+record preparation, an in-memory payload fill and owned decode. Compare it with
+`BenchmarkPrepareAndFillBlock` to isolate decode cost. `BenchmarkDecodeBlockCopy`
+measures the defensive-copy API for reusable inputs.
 
 ## Native receive continuation
 

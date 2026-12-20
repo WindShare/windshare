@@ -397,13 +397,13 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 	app.mu.Lock()
 	linkCap := app.receives["dl-drift"].capability
 	rules, _ := transfer.NewSelectionRules(true, nil)
-	deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
+	ownerID, dedupErr := app.deduplicateReceiveDownloadLocked(
 		"dl-drift-2", "", nil, shareInstance, linkCap,
 		engine.ConnectivityAuto, destRoot, rules,
 	)
 	app.mu.Unlock()
-	if deduped || dedupErr != nil {
-		t.Fatalf("deduplicate auto-retired source-drift history = (%t, %v), want (false, nil)", deduped, dedupErr)
+	if ownerID != "" || dedupErr != nil {
+		t.Fatalf("deduplicate auto-retired source-drift history = (%q, %v), want (empty, nil)", ownerID, dedupErr)
 	}
 
 	// Stopping the share afterwards must transition Continuation to ShareStopped without
@@ -422,13 +422,13 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 		t.Fatalf("dismiss stopped drift transfer: %+v", res.Error)
 	}
 	app.mu.Lock()
-	stoppedDeduped, stoppedDedupErr := app.deduplicateReceiveDownloadLocked(
+	stoppedOwnerID, stoppedDedupErr := app.deduplicateReceiveDownloadLocked(
 		"dl-drift-3", "", nil, shareInstance, linkCap,
 		engine.ConnectivityAuto, destRoot, rules,
 	)
 	app.mu.Unlock()
-	if !stoppedDeduped || stoppedDedupErr == nil {
-		t.Fatalf("deduplicate stopped share after dismiss = (%t, %v), want share_stopped rejection", stoppedDeduped, stoppedDedupErr)
+	if stoppedOwnerID != "" || stoppedDedupErr == nil {
+		t.Fatalf("deduplicate stopped share after dismiss = (%q, %v), want share_stopped rejection", stoppedOwnerID, stoppedDedupErr)
 	}
 	if reqErr, ok := stoppedDedupErr.(requestError); !ok || reqErr.code != "share_stopped" {
 		t.Fatalf("deduplicate stopped share error = %#v, want share_stopped", stoppedDedupErr)
@@ -825,6 +825,14 @@ func TestDeduplicateInterceptsRetainedAttentionRunningAndDiscarding(t *testing.T
 	})
 	if resDiscarding.Error == nil {
 		t.Fatal("discarding dedup must reject while discard is in flight")
+	}
+	for op, reply := range map[receivecontract.OperationID]Message{
+		opCleanup: resCleanup, opRunning: resRunning, opDiscarding: resDiscarding,
+	} {
+		want := ReceiveBlocker{TransferID: retainedViewID(destRoot, op), ReceiveOperationID: encodeIdentity(op[:]), Revision: openSnap.Revision}
+		if reply.DownloadTransferID != "" || reply.ReceiveBlocker == nil || *reply.ReceiveBlocker != want {
+			t.Fatalf("rejection %s: accepted=%q blocker=%+v, want %+v", reply.ID, reply.DownloadTransferID, reply.ReceiveBlocker, want)
+		}
 	}
 	if got := len(app.snapshot().Receives); got != 3 {
 		t.Fatalf("deduplicated rejections must not add duplicate rows: got %d", got)

@@ -73,6 +73,16 @@ pub struct BuiltSelection {
     pub display_kind: Option<ReceiveTransferKind>,
 }
 
+impl BuiltSelection {
+    pub fn entry(path: String, name: String, kind: ReceiveTransferKind) -> Self {
+        Self {
+            selection: ReceiveSelection::Paths(vec![path]),
+            display_name: Some(name),
+            display_kind: Some(kind),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DescendantCounts {
     selected: usize,
@@ -114,6 +124,7 @@ struct SelectionOverride {
 /// selections with exclusions emit `ReceiveSelection::Nodes`.
 #[derive(Default)]
 pub struct SelectionState {
+    revision: u64,
     directories: HashMap<String, SelectionOverride>,
     files: HashMap<String, SelectionOverride>,
     /// Derived per-ancestor counts of active descendant overrides so directory
@@ -126,7 +137,15 @@ impl SelectionState {
         self.directories.is_empty() && self.files.is_empty()
     }
 
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn clear(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        self.revision += 1;
         self.directories.clear();
         self.files.clear();
         self.descendant_counts.clear();
@@ -253,6 +272,9 @@ impl SelectionState {
         parent_ancestry: &[S],
         selected: bool,
     ) -> Result<(), SelectionLimitExceeded> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let inherited = match entries {
             [entry] => self.inherited_selected(parent_ancestry, Some(&entry.node_id)),
             _ => self.inherited_selected(parent_ancestry, None),
@@ -275,6 +297,8 @@ impl SelectionState {
             }
         }
 
+        // A rejected edit leaves the previous selection and its validation feedback intact.
+        self.revision += 1;
         // Reclaim slots before inserting any siblings so even the intermediate set stays bounded.
         for entry in entries {
             if entry.kind == ReceiveEntryKind::Directory {
@@ -352,6 +376,9 @@ impl SelectionState {
         entries: &[ReceiveEntry],
         parent_ancestry: &[S],
     ) -> Result<(), SelectionLimitExceeded> {
+        if self.page_state(entries, parent_ancestry) == EntrySelectionState::Selected {
+            return Ok(());
+        }
         self.set_siblings(entries, parent_ancestry, true)
     }
 

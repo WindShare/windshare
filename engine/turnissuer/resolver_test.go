@@ -21,6 +21,13 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
+type cachedServices map[string]bool
+
+func (s cachedServices) CanReuse(id string) bool { return s[id] }
+func (s cachedServices) Acquire(_ context.Context, _ string, fetch turngrant.FetchCredential) (turngrant.Credential, error) {
+	return fetch()
+}
+
 type transportFunc func(*http.Request) (*http.Response, error)
 
 func (f transportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
@@ -62,7 +69,7 @@ func TestManualIssuersAndRoleBudget(t *testing.T) {
 	if a.URLs[0] != "turn:one" || !a.ExpiresAt.IsZero() || b.Username != "160:"+strings.Repeat("0", 32) || !b.ExpiresAt.Equal(time.Unix(160, 0)) || b.Password != "ftAC/mcvKxRdSoEbctcvfTo8UtQ=" {
 		t.Fatalf("manual grant mismatch, coturn proof %s", b.Password)
 	}
-	result = r.Issue(t.Context(), turngrant.IssueRequest{Mode: p.TURNAll, Reusable: map[string]bool{"static": true, "rest": true}})
+	result = r.Issue(t.Context(), turngrant.IssueRequest{Mode: p.TURNAll, Session: cachedServices{"static": true, "rest": true}})
 	if calls.Load() != 1 || len(result.Retained) != 2 || len(result.Credentials) != 1 || result.Credentials[0].URLs[0] != "turn:one?transport=udp" || len(result.Credentials[0].URLs) != 1 {
 		t.Fatal("escalation did not preserve existing grants and select the cloud filter")
 	}
@@ -107,9 +114,9 @@ func TestManagedDiscoveryFailureAndRevocation(t *testing.T) {
 	if issue(p.TURNParallel).Status != p.TURNRetryLater {
 		t.Fatal("unknown capability is retryable")
 	}
-	r.awaitDiscovery(t.Context(), r.sources[0])
+	r.awaitProbe(t.Context(), turngrant.IssueRequest{}, r.sources[0], r.discover(r.sources[0]))
 	state.Store(1)
-	r.awaitDiscovery(t.Context(), r.sources[0])
+	r.awaitProbe(t.Context(), turngrant.IssueRequest{}, r.sources[0], r.discover(r.sources[0]))
 	if g := issue(p.TURNParallel); g.Status != p.TURNOK || !g.HasFallback || len(g.Credentials) != 0 || issued.Load() != 0 {
 		t.Fatal("fallback charged during parallel demand")
 	}

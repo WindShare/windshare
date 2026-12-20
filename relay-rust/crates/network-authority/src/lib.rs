@@ -44,6 +44,7 @@ pub use password::{PASSWORD_SALT_BYTES, PasswordVerifier, PepperRing, StoredPass
 pub use profile::{EmailVerification, Mailbox};
 pub use signing::Signing;
 pub use store::{Environment, Store};
+pub use usage::{RelaySample, UsageOutcome};
 
 use registration::delivery::RegistrationSends;
 
@@ -90,6 +91,9 @@ mod activity;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "host/fleet/reconcile.rs"]
 mod directory_reconcile;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "host/fleet/observation.rs"]
+mod fleet_observation;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "host/fleet/route.rs"]
 mod fleet_route;

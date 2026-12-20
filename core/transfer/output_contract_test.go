@@ -221,7 +221,7 @@ func (reader *countingRangeReader) ReadRange(
 	sink RangeSink,
 ) error {
 	reader.calls++
-	return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.Length()))
+	return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.Length())))
 }
 
 func TestTransferJobRejectsForeignOrMissingImmediateSettlementAuthority(t *testing.T) {

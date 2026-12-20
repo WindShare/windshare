@@ -210,7 +210,7 @@ func (tc senderStopScenario) run(t *testing.T) {
 	}
 	if tc.sibling {
 		config.Discovery = func() ([]string, *PendingDiscovery) {
-			return nil, &PendingDiscovery{Refresh: func(ctx context.Context) error {
+			return nil, &PendingDiscovery{Refresh: func(ctx context.Context, _ <-chan struct{}) error {
 				<-ctx.Done()
 				return ctx.Err()
 			}}

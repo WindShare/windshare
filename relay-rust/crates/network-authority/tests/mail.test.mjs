@@ -55,8 +55,19 @@ test('the Worker changes email only after the provider accepts delivery and the 
   const refused = await call('/profile/email', { email: partner.address }, 400, otherSecret, '198.51.100.21');
   assert.deepEqual(refused, { kind: 'email_delivery_refused' });
   assert.deepEqual(await unread(), []);
-  const partnerVerified = await call('/profile/email/verify', {
-    email: partner.address, challenge: partner.challenge.id, code: partnerCode,
-  }, 200, otherSecret, '198.51.100.21');
+  const proof = { email: partner.address, challenge: partner.challenge.id, code: partnerCode };
+  const verifyPartner = (status = 200) => call('/profile/email/verify', proof, status, otherSecret);
+  const removePartner = () => mail.reconfigure(config => { delete config.bindings.EXTRA_EMAIL_DOMAINS; });
+
+  // Removing support pauses the change without consuming the delivered code.
+  worker = await removePartner();
+  assert.equal((await verifyPartner(400)).kind, 'unsupported_email');
+  worker = await mail.reconfigure(() => {});
+  const partnerVerified = await verifyPartner();
   assert.equal(partnerVerified.email, 'student@partner.edu');
+
+  // A lost success response must remain recoverable even after the next deployment.
+  worker = await removePartner();
+  assert.deepEqual(await verifyPartner(), partnerVerified);
+  assert.equal((await call('/profile/email', { email: partner.address }, 400, otherSecret)).kind, 'unsupported_email');
 });

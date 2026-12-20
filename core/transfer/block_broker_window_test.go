@@ -49,8 +49,8 @@ func TestBlockBrokerHonorsExactWindowAcrossLaneWidths(t *testing.T) {
 			go func() {
 				result <- broker.ReadRange(
 					ctx, lease, descriptor, content.Range{Offset: 0, End: exactBytes},
-					RangeSinkFunc(func(_ context.Context, _ uint64, data []byte) error {
-						written.Add(uint64(len(data)))
+					RangeSinkFunc(func(_ context.Context, _ uint64, data content.Plaintext) error {
+						written.Add(uint64(data.Len()))
 						return nil
 					}),
 				)

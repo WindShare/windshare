@@ -23,13 +23,17 @@ type RevisionStore interface {
 	RenewLease(content.LeaseID) (content.RevisionLease, error)
 	EndLease(content.LeaseID, content.LeaseEndKind) error
 	ValidateLease(content.LeaseID, content.FileRevisionDescriptor) error
-	ReadBlock(context.Context, content.LeaseID, content.BlockRef) ([]byte, error)
+	// ReadBlockInto fills the entire destination and must not retain it.
+	ReadBlockInto(context.Context, content.LeaseID, content.BlockRef, []byte) error
 	Close() error
 }
 
 type RecordEncoder interface {
 	EncodeRevision(content.FileRevisionDescriptor) ([]byte, error)
-	EncodeBlock(records.BlockRecord) ([]byte, error)
+	// PrepareBlockBuffer gives the caller an exclusive object and its plaintext
+	// slot. Neither slice may be retained by the encoder because the filled
+	// object is shared by all recipients without another copy.
+	PrepareBlockBuffer(content.FileRevisionDescriptor, uint64) (object, payload []byte, err error)
 }
 
 // TransferActivity observes sender-side content delivery without coupling
@@ -346,25 +350,35 @@ func (s *SenderService) blockPayload(
 	leaseID content.LeaseID,
 	descriptor content.FileRevisionDescriptor,
 	index uint64,
-) (cachedBlock, error) {
+) (encodedBlock, error) {
 	if err := s.store.ValidateLease(leaseID, descriptor); err != nil {
 		if content.IsRevisionInvalidated(err) {
 			s.invalidateOwnedRevision(descriptor)
 		} else if errors.Is(err, content.ErrLeaseExpired) || errors.Is(err, content.ErrInvalidLease) {
 			s.detachLease(leaseID)
 		}
-		return cachedBlock{}, errors.Join(errRevisionOperationScope, err)
+		return encodedBlock{}, errors.Join(errRevisionOperationScope, err)
 	}
 	ref, err := content.NewBlockRef(descriptor.FileID(), descriptor.FileRevision(), index, descriptor.Geometry())
 	if err != nil {
-		return cachedBlock{}, err
+		return encodedBlock{}, err
 	}
 	cacheKey, err := NewBlockCacheKey(descriptor, index)
 	if err != nil {
-		return cachedBlock{}, err
+		return encodedBlock{}, err
 	}
-	object, err := s.cache.get(ctx, cacheKey, func(loadContext context.Context) ([]byte, error) {
-		return s.readAndEncodeBlock(loadContext, leaseID, descriptor, index, ref)
+	object, err := s.cache.loadBlock(ctx, cacheKey, func(ctx context.Context) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(errRevisionOperationScope, err)
+		}
+		encoded, payload, err := s.encoder.PrepareBlockBuffer(descriptor, index)
+		if err != nil {
+			return nil, errors.Join(errRevisionOperationScope, err)
+		}
+		if err := s.store.ReadBlockInto(ctx, leaseID, ref, payload); err != nil {
+			return nil, errors.Join(errRevisionOperationScope, err)
+		}
+		return encoded, nil
 	})
 	if content.IsRevisionInvalidated(err) {
 		s.invalidateOwnedRevision(descriptor)
@@ -373,35 +387,13 @@ func (s *SenderService) blockPayload(
 	return object, err
 }
 
-func (s *SenderService) readAndEncodeBlock(
-	ctx context.Context,
-	leaseID content.LeaseID,
-	descriptor content.FileRevisionDescriptor,
-	index uint64,
-	ref content.BlockRef,
-) ([]byte, error) {
-	plaintext, err := s.store.ReadBlock(ctx, leaseID, ref)
-	if err != nil {
-		return nil, errors.Join(errRevisionOperationScope, err)
-	}
-	record, err := records.NewBlockRecord(descriptor, index, plaintext)
-	if err != nil {
-		return nil, errors.Join(errRevisionOperationScope, err)
-	}
-	encoded, err := s.encoder.EncodeBlock(record)
-	if err != nil {
-		return nil, errors.Join(errRevisionOperationScope, err)
-	}
-	return encoded, nil
-}
-
 func emitBlockPayload(
 	ctx context.Context,
 	operationID protocolsession.OperationID,
-	block cachedBlock,
+	block encodedBlock,
 	emit func(context.Context, protocolsession.Message) error,
 ) error {
-	fragments, err := fragmentRecord(operationID, block.recordID, block.payload)
+	fragments, err := block.fragments(operationID)
 	if err != nil {
 		return err
 	}

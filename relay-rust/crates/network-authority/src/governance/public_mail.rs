@@ -1,7 +1,6 @@
 use crate::{
     Authority, Environment, Fault, Mailbox, Store,
-    challenges::EmailOwner,
-    profile::parse_syntax,
+    challenges::{DeliveryTarget, EmailOwner},
     registration::digest,
     store::{key, load, save},
 };
@@ -227,14 +226,15 @@ impl<R: Store, E: Environment> Authority<R, E> {
         &mut self,
         address: &str,
         extra_domains: &[String],
-    ) -> Result<Mailbox> {
-        let (local, domain) = parse_syntax(address)?;
-        ensure!(!local.contains('+'), Fault::InvalidEmail);
+    ) -> Result<DeliveryTarget> {
+        ensure!(!address.contains('+'), Fault::InvalidEmail);
+        let inbox = Mailbox::parse_with_extra_domains(address, extra_domains)?;
         // A verified destination can receive mail even on a restricted plan.
-        // A fresh subaddress reaches the same inbox without reusing that exemption.
+        // The fresh alias must avoid that exemption without resetting the inbox quota.
         let tag = u64::from_be_bytes(self.environment.random()?);
-        let target = format!("{local}+ws{tag:016x}@{domain}");
-        Ok(Mailbox::parse_with_extra_domains(&target, extra_domains)?)
+        let alias = inbox.as_str().replacen('@', &format!("+ws{tag:016x}@"), 1);
+        let destination = Mailbox::parse_with_extra_domains(&alias, extra_domains)?;
+        Ok(DeliveryTarget::PublicProbe { inbox, destination })
     }
 
     /// # Errors

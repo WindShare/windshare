@@ -141,9 +141,9 @@ func TestBlockBrokerRangeReadsOnlyIntersectingLocalBlocks(t *testing.T) {
 	end := uint64(catalog.MinChunkSize)*3 - 11
 	var offsets []uint64
 	var received []byte
-	err := broker.ReadRange(context.Background(), lease, descriptor, content.Range{Offset: start, End: end}, RangeSinkFunc(func(_ context.Context, offset uint64, data []byte) error {
+	err := broker.ReadRange(context.Background(), lease, descriptor, content.Range{Offset: start, End: end}, RangeSinkFunc(func(_ context.Context, offset uint64, data content.Plaintext) error {
 		offsets = append(offsets, offset)
-		received = append(received, data...)
+		received = append(received, data.Clone()...)
 		return nil
 	}))
 	if err != nil {
@@ -160,7 +160,7 @@ func TestBlockBrokerRangeReadsOnlyIntersectingLocalBlocks(t *testing.T) {
 	if !bytes.Equal(received[:catalog.MinChunkSize-7], bytes.Repeat([]byte{1}, catalog.MinChunkSize-7)) {
 		t.Fatal("first clipped block bytes changed")
 	}
-	if err := broker.ReadRange(context.Background(), lease, descriptor, content.Range{}, RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })); !errors.Is(err, ErrInvalidDemand) {
+	if err := broker.ReadRange(context.Background(), lease, descriptor, content.Range{}, RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })); !errors.Is(err, ErrInvalidDemand) {
 		t.Fatalf("empty range error=%v", err)
 	}
 	if err := broker.ReadRange(context.Background(), lease, descriptor, content.Range{Offset: 0, End: 1}, nil); err == nil {
@@ -212,7 +212,7 @@ func TestBlockBrokerReadRangeDispatchesDistinctBlocksAcrossDefaultLanes(t *testi
 		result <- broker.ReadRange(
 			context.Background(), transferID[content.LeaseID](11), descriptor,
 			content.Range{Offset: 0, End: descriptor.ExactSize()},
-			RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }),
+			RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }),
 		)
 	}()
 	first, second := <-started, <-started
@@ -397,7 +397,7 @@ func TestRangeSinkFailureAndLaneLifecycleCancelOnlyCurrentDemand(t *testing.T) {
 	defer broker.Close()
 	defer lanes.Close()
 	sinkErr := errors.New("output stopped")
-	if err := broker.ReadRange(context.Background(), lease, descriptor, content.Range{Offset: 1, End: uint64(catalog.MinChunkSize) + 1}, RangeSinkFunc(func(context.Context, uint64, []byte) error {
+	if err := broker.ReadRange(context.Background(), lease, descriptor, content.Range{Offset: 1, End: uint64(catalog.MinChunkSize) + 1}, RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error {
 		return sinkErr
 	})); !errors.Is(err, sinkErr) {
 		t.Fatalf("sink error=%v", err)

@@ -1,7 +1,6 @@
 package networkruntime
 
 import (
-	"context"
 	"slices"
 	"sync"
 
@@ -83,7 +82,7 @@ func (r *Runtime) Resolve(capability link.Link) ([]string, relayset.CandidateDis
 		return known, nil, nil
 	}
 	if r.directory == nil {
-		failure := r.noCandidates(AliasUnavailable)
+		failure := unavailable(r.directoryError, networkdirectory.Unprovisioned)
 		if len(known) > 0 {
 			return known, func() ([]string, *relayset.PendingDiscovery) {
 				return nil, &relayset.PendingDiscovery{Cause: failure}
@@ -162,17 +161,15 @@ func (d *aliasDiscovery) snapshot() ([]string, *relayset.PendingDiscovery) {
 		return resolved, nil
 	}
 	pending := &relayset.PendingDiscovery{
-		RetryAfter: lookup.RetryAfter, Changed: lookup.Changed,
-		Cause: unavailable(nil, AliasUnavailable),
+		Refresh: lookup.Refresh, Changed: lookup.Changed,
+		NetworkGeneration: lookup.NetworkGeneration,
+		Cause:             ErrAliasUnresolved,
+	}
+	if lookup.Refresh != nil || lookup.RetryAfter > 0 {
+		pending.Schedule = relayset.ScheduleDiscovery(lookup.RetryAfter)
 	}
 	if lookup.Failure != nil {
 		pending.Cause = lookup.Failure
-	}
-	if lookup.Changed != nil {
-		aliases := slices.Clone(missing)
-		pending.Refresh = func(ctx context.Context) error {
-			return d.directory.RefreshAliases(ctx, aliases)
-		}
 	}
 	return resolved, pending
 }

@@ -33,7 +33,8 @@ import (
 
 type RecordDecoder interface {
 	DecodeRevision(catalog.FileID, uint32, []byte) (content.FileRevisionDescriptor, error)
-	DecodeBlock(content.FileRevisionDescriptor, uint64, []byte) (records.BlockRecord, error)
+	// DecodeBlockOwned takes over the completed assembly buffer.
+	DecodeBlockOwned(content.FileRevisionDescriptor, uint64, []byte) (records.BlockRecord, error)
 }
 
 type InstanceSource interface {

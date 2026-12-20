@@ -54,8 +54,8 @@ func TestAttachedFrameChannelsRunDistinctBlocksInParallelAndFanOutTerminal(t *te
 		readResult <- receiver.BlockBroker().ReadRange(
 			context.Background(), opened.LeaseID, opened.Descriptor,
 			content.Range{Offset: 0, End: uint64(len(output))},
-			transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data []byte) error {
-				copy(output[offset:], data)
+			transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data content.Plaintext) error {
+				data.CopyTo(output[offset:])
 				return nil
 			}),
 		)
@@ -151,8 +151,8 @@ func TestSuspendedInitialContentLanePreservesCatalogAndRoutesBlocksPeerFirst(t *
 	if err := receiver.BlockBroker().ReadRange(
 		context.Background(), opened.LeaseID, opened.Descriptor,
 		content.Range{Offset: 0, End: uint64(len(output))},
-		transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data []byte) error {
-			copy(output[offset:], data)
+		transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data content.Plaintext) error {
+			data.CopyTo(output[offset:])
 			return nil
 		}),
 	); err != nil {

@@ -88,7 +88,7 @@ func formatTransferResult(result TransferResult, symbols Symbols) []terminalcanv
 	if hasPrimaryFailure {
 		lines = append(lines, terminalcanvas.NewLine(
 			terminalcanvas.Span{Text: "  Reason: ", Style: terminalcanvas.StyleMuted},
-			terminalcanvas.Span{Text: failureMessage(*result.Failure)},
+			terminalcanvas.Span{Text: receiveFailureMessage(*result.Failure)},
 		))
 	}
 	if result.CleanupFailure != nil && result.CleanupFailure.Valid() {

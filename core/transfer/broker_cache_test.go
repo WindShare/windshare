@@ -30,7 +30,7 @@ func storeBrokerCache(t *testing.T, broker *BlockBroker, key blockKey, data []by
 		t.Fatal(err)
 	}
 	var route downloadmetrics.Route
-	broker.storeReservedLocked(key, data, route, reservation)
+	broker.storeReservedLocked(key, content.BorrowPlaintext(data), route, reservation)
 	return broker.entries[key]
 }
 
@@ -74,7 +74,7 @@ func TestBlockBrokerEvictionCleanupPreservesReplacementInstances(t *testing.T) {
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
 	consumer := &blockConsumer{ready: func() bool { return true }}
-	if copied, waiting := broker.copyCachedLocked(missingKey, consumer); copied.data != nil || waiting {
+	if block, waiting := broker.acquireCachedLocked(missingKey, consumer); block.data.Len() != 0 || waiting {
 		t.Fatal("an evicted entry remained readable")
 	}
 	// The index may already describe a replacement when a pending record is consumed.
@@ -82,7 +82,7 @@ func TestBlockBrokerEvictionCleanupPreservesReplacementInstances(t *testing.T) {
 	if !ok {
 		t.Fatal("replacement reservation failed")
 	}
-	buffer, err := broker.account.Store(replacedKey, []byte{3}, replacementHeld)
+	buffer, err := broker.account.Store(replacedKey, content.BorrowPlaintext([]byte{3}), replacementHeld)
 	if err != nil {
 		t.Fatal(err)
 	}

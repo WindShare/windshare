@@ -55,7 +55,7 @@ func TestFullEscalationDiscoversFallbackAfterFourParallelGrants(t *testing.T) {
 			if probes.Load() != 1 || credentials.Load() != 0 {
 				t.Fatal("parallel demand or targeted renewal spent fallback quota")
 			}
-			all := r.Issue(t.Context(), turngrant.IssueRequest{Mode: p.TURNAll, Reusable: reusable})
+			all := r.Issue(t.Context(), turngrant.IssueRequest{Mode: p.TURNAll, Session: cachedServices(reusable)})
 			if all.Status != p.TURNOK || all.HasFallback != (tc.managed && !tc.paused) || probes.Load() != 2 {
 				t.Fatal("full escalation did not settle the pending capability")
 			}
@@ -83,7 +83,7 @@ func TestDisabledFallbackUncoversFourthConfiguredParallelService(t *testing.T) {
 	if len(parallel.Credentials) != 3 {
 		t.Fatal("known fallback has no reserved slot")
 	}
-	demand := turngrant.IssueRequest{Mode: p.TURNAll, Reusable: map[string]bool{"a": true, "b": true, "c": true}}
+	demand := turngrant.IssueRequest{Mode: p.TURNAll, Session: cachedServices{"a": true, "b": true, "c": true}}
 	partial := r.Issue(t.Context(), demand)
 	if partial.Status != p.TURNPartialRetryable || len(partial.Retained) != 3 || partial.HasFallback {
 		t.Fatal("permanently disabled fallback hid the available fourth parallel service")
@@ -133,7 +133,7 @@ func TestEscalationCanFillOpenPlacesFromLaterPrivateEndpoints(t *testing.T) {
 				t.Fatal("parallel demand lost a confirmed manual service or retried private endpoints")
 			}
 			recovered.Store(true)
-			request := turngrant.IssueRequest{Mode: p.TURNAll, Reusable: reusable}
+			request := turngrant.IssueRequest{Mode: p.TURNAll, Session: cachedServices(reusable)}
 			got := r.Issue(t.Context(), request)
 			r.probes.Wait()
 			wantRetained := min(len(services), p.MaxGrantsPerMessage-1)

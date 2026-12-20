@@ -113,7 +113,12 @@ impl ShareRelayObject {
                     .with_method(Method::Post)
                     .with_body(Some(body.to_string().into())),
             )?;
-            let mut response = access::fetch(&self.env, request).await?;
+            let mut response = access::fetch(
+                &self.env,
+                request,
+                super::edge::Operation::Unmetered("authorize_registration"),
+            )
+            .await?;
             if response.status_code() == 403 {
                 return Ok(RegistrationDecision::Denied);
             }
@@ -191,7 +196,12 @@ impl ShareRelayObject {
                     .with_method(Method::Post)
                     .with_body(Some(serde_json::to_string(&body)?.into())),
             )?;
-            let response = access::fetch(&self.env, request).await?;
+            let response = access::fetch(
+                &self.env,
+                request,
+                super::edge::Operation::Unmetered("retire_registrations"),
+            )
+            .await?;
             if response.status_code() != 200 {
                 return Err(failure(format!(
                     "retirement HTTP {}",

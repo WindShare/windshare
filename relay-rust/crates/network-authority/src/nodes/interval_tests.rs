@@ -20,6 +20,41 @@ fn draining_relay() -> (Authority<Memory, Clock>, String, SigningKey) {
     (auth, admin, node)
 }
 
+#[test]
+fn only_live_relay_status_produces_a_sample_without_extra_storage() {
+    let mut auth = fixture();
+    let node = SigningKey::from_bytes(&[42; 32]);
+    let id = node.verifying_key().to_bytes();
+    let signed = sign_status(&auth, &node, 1, auth.environment.now, 2, 0);
+    for (state, role, expected) in [
+        (NodeState::Disabled, Role::Relay, false),
+        (NodeState::Active, Role::Stun, false),
+        (NodeState::Active, Role::Relay, true),
+        (NodeState::Canary, Role::Relay, true),
+        (NodeState::Draining, Role::Relay, true),
+    ] {
+        let mut enrolled = node_in_state(id, state);
+        enrolled.spec.roles = vec![role];
+        let record = key("node", &id);
+        save(&mut auth.store, &record, &enrolled).unwrap();
+        auth.store.reset_reads();
+        let writes = auth.store.put_count;
+        let sample = auth.usage(&signed).unwrap().relay;
+        assert_eq!(sample.is_some(), expected);
+        assert_eq!(auth.store.key_reads(&record), 1);
+        assert_eq!(auth.store.key_reads(&key("node-load", &id)), 1);
+        assert_eq!(auth.store.put_count, writes + 1);
+    }
+    auth.store.delete(&key("node", &id)).unwrap();
+    save(
+        &mut auth.store,
+        &key("retired-node", &id),
+        &draining_node(id).policy(),
+    )
+    .unwrap();
+    assert!(auth.usage(&signed).unwrap().relay.is_none());
+}
+
 fn corrupt_interval() -> Value {
     json!({
         "seconds": REPORT_INTERVAL_SECONDS,
@@ -93,11 +128,14 @@ fn signed_status_replaces_a_broken_interval_from_raw_counters_with_one_read_and_
     let signed = sign_load(&auth, &node, 2, auth.environment.now, load, None);
     auth.store.reset_reads();
     let writes = auth.store.put_count;
-    let _ = status(&mut auth, &signed);
+    let sample = auth.usage(&signed).unwrap().relay.unwrap();
+    assert_eq!(sample.node, id);
+    assert_eq!(sample.reported_at, auth.environment.now);
     assert_eq!(auth.store.key_reads(&record), 1);
     assert_eq!(auth.store.put_count, writes + 1);
     let detail = auth.node_by_key(&admin, &id).unwrap();
     assert!(detail.cutoff_ready);
+    assert_eq!(sample.interval, detail.report.as_ref().unwrap().interval);
     assert_eq!(
         detail.report.unwrap().interval,
         Some(LoadInterval {

@@ -462,6 +462,8 @@ fn retired_usage_enforces_strict_cursor_without_touching_accounts() {
         }
     );
     assert_eq!(auth.daily_usage_bytes(&session.account, day).unwrap(), 128);
+    let totals = crate::usage::daily::report(&auth.store, auth.environment.now).unwrap();
+    assert_eq!((totals[0].bytes.as_str(), totals[0].accounts), ("128", 1));
 }
 
 #[test]

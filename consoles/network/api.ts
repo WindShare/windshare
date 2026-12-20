@@ -1,9 +1,9 @@
 import { message, MessageError, type Message } from '../ui/locale'
 import { networkCopy } from './locales'
 import { request, RequestError, type FaultMessage, type RequestOptions } from '../ui/request'
-import { decode, encode } from './identity'
+import { encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
-import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
+import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, NodeCommit, NodeReading, NodeReceipt, NodeSnapshot, FleetObservation, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
 
 // The authority can spend 15 seconds waiting for the provider before replying.
 const PUBLIC_MAIL_SEND_TIMEOUT_MS = 20_000
@@ -14,6 +14,16 @@ function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
   return status === null
     ? message(networkCopy, 'nodeHttpError')
     : { format: locale => networkCopy[locale].nodeHttpStatus(status) }
+}
+
+function publicMailRateLimit(fault: Readonly<Record<string, unknown>>): Message {
+  const seconds = fault.retry_after
+  if (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds <= 0) {
+    return message(networkCopy, 'rateLimited')
+  }
+  // The notice stays visible until the next action, so keep its deadline fixed across renders.
+  const retryAt = new Date(Date.now() + seconds * 1000)
+  return { format: locale => networkCopy[locale].retryMailAt(retryAt.toLocaleTimeString(locale)) }
 }
 
 const messages: Readonly<Record<string, FaultMessage>> = {
@@ -92,15 +102,20 @@ export class AuthorityClient {
   fleet = (signal: AbortSignal) =>
     this.read<NodePage & Overview>('nodes', signal)
   nodes = (after: string, signal: AbortSignal) =>
-    this.read<NodePage>('nodes?after=' + encodeURIComponent(after), signal)
+    this.read<NodePage & FleetObservation>('nodes?after=' + encodeURIComponent(after), signal)
   community = (signal: AbortSignal) =>
     this.read<CommunitySnapshot>('community', signal)
-  node = async (id: string, signal: AbortSignal) => {
-    if (!decode(id, 'node')) return null
+  node = async (id: string, signal: AbortSignal): Promise<NodeReading> => {
     try {
-      return await this.read<NodeDetails>('nodes/' + encodeURIComponent(id.trim()), signal)
+      const { observation, ...value } = await this.read<NodeSnapshot & FleetObservation>('nodes/' + encodeURIComponent(id), signal)
+      return { value, observation, receivedAt: Date.now() }
     } catch (error) {
-      if (error instanceof RequestError && error.code === 'node_not_found') return null
+      if (error instanceof RequestError && error.status === 404 && error.code === 'node_not_found') {
+        const { observation } = error.fault
+        if (typeof observation === 'number' && Number.isSafeInteger(observation) && observation > 0) {
+          return { value: null, observation, receivedAt: Date.now() }
+        }
+      }
       throw error
     }
   }
@@ -137,7 +152,15 @@ export class AuthorityClient {
       throw error
     }
   }
-  signOut = () => this.write('logout', {})
+  async signOut(): Promise<'signed_out' | 'session_changed'> {
+    try {
+      await this.write('logout', {})
+      return 'signed_out'
+    } catch (error) {
+      if (error instanceof RequestError && error.code === 'csrf') return 'session_changed'
+      throw error
+    }
+  }
   changePassword = async (currentPassword: string, newPassword: string) => {
     const username = this.username
     if (!username) throw new MessageError(message(networkCopy, 'sessionChanged'))
@@ -153,16 +176,23 @@ export class AuthorityClient {
     }, { messages: { credentials: message(networkCopy, 'invalidCurrentPassword') } })
     this.csrf = result.csrf
   }
+  private async nodeCommand<T extends NodeCommit>(route: string, data: unknown, options: WriteOptions = {}): Promise<NodeReceipt<T>> {
+    const value = await this.write<T & FleetObservation>(route, data, options)
+    return { value, observation: value.observation, receivedAt: Date.now() }
+  }
   discover = (url: string) => this.write<Discovery>('nodes/discover', { url })
-  manage = (node: NodeDetails, action: FleetAction) => this.write('nodes/manage', {
-    node_key: node.spec.node_key, expected_state: node.state, expected_policy_version: node.version, action,
+  manage = (node: NodeDetails, action: FleetAction) => this.nodeCommand<NodeCommit>('nodes/manage', {
+    node_key: node.spec.node_key, expected_state: node.state, expected_policy_version: node.policy_version, action,
   })
-  enroll = (node: Enrollment) => this.write<NodeDetails>('nodes', node)
-  policy = (key: number[], change: PolicyChange) => this.write<NodeDetails>('nodes/policy', { key, change }, { method: 'PUT' })
+  enroll = (node: Enrollment) => this.nodeCommand<NodeSnapshot>('nodes', node)
+  policy = (key: number[], change: PolicyChange) => this.nodeCommand<NodeSnapshot>('nodes/policy', { key, change }, { method: 'PUT' })
   async testPublicMail(email: string) {
     try {
       const delivery = await this.write<{ address: string; challenge: { id: string } }>(
-        'public-mail', { email }, { timeoutMs: PUBLIC_MAIL_SEND_TIMEOUT_MS },
+        'public-mail', { email }, {
+          timeoutMs: PUBLIC_MAIL_SEND_TIMEOUT_MS,
+          messages: { rate_limited: publicMailRateLimit },
+        },
       )
       const id = delivery?.challenge?.id
       if (typeof delivery?.address === 'string' && delivery.address && typeof id === 'string' && id) return delivery

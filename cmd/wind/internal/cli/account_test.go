@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -42,7 +43,7 @@ func TestRunAccountAvoidsTransferEngineLifecycle(t *testing.T) {
 					Directory: networkdirectory.Config{
 						Network: "test",
 						Mirrors: []string{"https://mirror.example/.well-known/windshare-network"},
-						Fetch: func(context.Context, string) ([]byte, error) {
+						Fetch: func(*http.Request) ([]byte, error) {
 							t.Error("account command unexpectedly triggered directory refresh")
 							return nil, errors.New("unexpected network fetch")
 						},

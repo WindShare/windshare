@@ -636,7 +636,7 @@ func (operation *receiverBlockOperation) acceptBlockFragment(
 	if result.Status != contentflow.RecordComplete {
 		return current, progressed, nil
 	}
-	record, err := operation.lane.decoder.DecodeBlock(demand.Descriptor, demand.Index, result.Object)
+	record, err := operation.lane.decoder.DecodeBlockOwned(demand.Descriptor, demand.Index, result.Object)
 	return record, progressed, err
 }
 

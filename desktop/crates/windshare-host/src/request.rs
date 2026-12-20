@@ -4,6 +4,11 @@ use serde::Serialize;
 #[path = "request_tests.rs"]
 mod tests;
 
+pub enum ReloadOrigin {
+    Automatic,
+    UserRetry,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub struct ConflictPageRequest {
     pub revision: u64,
@@ -17,7 +22,10 @@ pub enum Command {
     SetSenderTrace {
         sender_trace: bool,
     },
-    ReloadAccountSelection,
+    ReloadAccountSelection {
+        #[serde(skip_serializing)]
+        origin: ReloadOrigin,
+    },
     SetAccountView {
         account_view_visible: bool,
     },
@@ -83,6 +91,8 @@ pub enum Command {
     ReceiveCloseSession,
     ReceiveDownload {
         operation_id: String,
+        #[serde(skip_serializing)]
+        origin: crate::DownloadOrigin,
         receive: crate::model::ReceiveWireInput,
         /// Retained locally to release the optimistic launch fence when this
         /// exact command settles without altering the wire contract.
@@ -99,7 +109,8 @@ pub enum Command {
         operation_id: String,
     },
     ReceiveResume {
-        operation_id: String,
+        #[serde(flatten)]
+        launch: crate::TransferLaunch,
         #[serde(skip_serializing_if = "Option::is_none")]
         restart_checkpoint: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,7 +119,8 @@ pub enum Command {
         pending_id: u64,
     },
     ReceiveRedownload {
-        operation_id: String,
+        #[serde(flatten)]
+        launch: crate::TransferLaunch,
         discard: crate::DiscardIntent,
         #[serde(skip_serializing_if = "Option::is_none")]
         receive: Option<crate::model::ReceiveWireInput>,
@@ -187,7 +199,7 @@ impl Command {
                 fields.action = Some(if *sender_trace { "enable" } else { "disable" });
                 "set_sender_trace"
             }
-            Self::ReloadAccountSelection => "reload_account_selection",
+            Self::ReloadAccountSelection { .. } => "reload_account_selection",
             Self::SetAccountView {
                 account_view_visible,
             } => {
@@ -308,11 +320,9 @@ impl Command {
                 "receive_pause"
             }
             Self::ReceiveResume {
-                operation_id,
-                receive,
-                ..
+                launch, receive, ..
             } => {
-                fields.operation_id = Some(operation_id);
+                fields.operation_id = Some(&launch.transfer_id);
                 fields.action = receive
                     .as_ref()
                     .and_then(|input| input.connectivity)
@@ -320,11 +330,9 @@ impl Command {
                 "receive_resume"
             }
             Self::ReceiveRedownload {
-                operation_id,
-                receive,
-                ..
+                launch, receive, ..
             } => {
-                fields.operation_id = Some(operation_id);
+                fields.operation_id = Some(&launch.transfer_id);
                 fields.action = receive
                     .as_ref()
                     .and_then(|input| input.connectivity)

@@ -91,22 +91,24 @@ impl Desktop {
             operation_id = %target.operation_id,
         );
         self.navigate(Page::Receive, window, cx);
-        if !self.runtime.is_preview() {
-            self.reset_native_receive(window, cx);
+        if !self.runtime.is_preview() && self.reset_native_receive(window, cx) {
             self.receive_ui.set_pending_resume(target);
         }
         cx.notify();
     }
 
-    pub fn reset_native_receive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, |store, cx| {
-                store.receive_close_session(cx);
-            });
+    pub fn reset_native_receive(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Runtime::Native(session) = &self.runtime
+            && !session
+                .host
+                .clone()
+                .update(cx, crate::live::HostStore::receive_close_session)
+        {
+            return false;
         }
         self.clear_receive_preview(window, cx);
         let _ = self.receive_ui.sync_session(None);
+        self.feedback.reset_receive_session();
         self.clear_error_for(ErrorScope::ReceiveSelection, "receive_reset", cx);
         self.link_input
             .update(cx, |input, cx| input.set_value("", cx));
@@ -115,6 +117,7 @@ impl Desktop {
             .update(cx, |input, cx| input.set_value("", cx));
         let focus = self.link_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        true
     }
 
     pub fn clear_native_receive_open_error(&self, cx: &mut Context<Self>) {
@@ -155,9 +158,8 @@ impl Desktop {
             );
         }
         self.sync_statusbar_receive_indicator(current, cx);
-        self.receive_ui.undismiss_active_dock_transfers(current);
         self.receive_ui
-            .reconcile_inline_transfer_op(previous, current);
+            .reconcile_transfer_bindings(previous, current);
         if let Some(session) = curr_session
             && session.single_file_source_changed
         {
@@ -176,6 +178,8 @@ impl Desktop {
         });
         if session_unavailable {
             self.receive_ui.clear_selection();
+            self.feedback
+                .sync_selection(self.receive_ui.selection_identity());
         }
         if session_changed || location_changed || session_unavailable {
             self.clear_error_for(ErrorScope::ReceiveSelection, "receive_page_changed", cx);
@@ -412,12 +416,16 @@ impl Desktop {
             return;
         }
         self.clear_error_for(ErrorScope::ReceiveSelection, "selection_updated", cx);
+        self.feedback
+            .sync_selection(self.receive_ui.selection_identity());
         cx.notify();
     }
 
     pub(super) fn clear_receive_selection(&mut self, cx: &mut Context<Self>) {
         self.receive_ui.clear_selection();
         self.clear_error_for(ErrorScope::ReceiveSelection, "selection_cleared", cx);
+        self.feedback
+            .sync_selection(self.receive_ui.selection_identity());
         cx.notify();
     }
 

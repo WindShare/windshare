@@ -18,7 +18,6 @@ const (
 	NetworkTrustStateUnwritable = networkdirectory.TrustStateUnwritable
 	NetworkDirectoryUnavailable = networkdirectory.SnapshotUnavailable
 	NetworkNoRelayCandidates    = networkruntime.NoRelayCandidates
-	NetworkAliasUnavailable     = networkruntime.AliasUnavailable
 )
 
 // NetworkUnavailability reports the default network's current blocking reason

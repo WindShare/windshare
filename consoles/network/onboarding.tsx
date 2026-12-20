@@ -5,11 +5,10 @@ import { BackLink, Notice } from '../ui/layout'
 import { message, MessageError } from '../ui/locale'
 import { useCopy } from '../ui/use-locale'
 import type { AuthorityClient } from './api'
-import { encode } from './identity'
 import { networkCopy } from './locales'
-import type { Discovery, NodeDetails, NodeSetup, Role, Zone } from './model'
+import type { Discovery, NodeReceipt, NodeSnapshot, NodeSetup, Role, Zone } from './model'
 
-type Props = { api: AuthorityClient; saved: (node: NodeDetails) => void; refresh: () => Promise<void>; setup?: NodeSetup }
+type Props = { api: AuthorityClient; saved: (node: NodeReceipt<NodeSnapshot>) => void; setup?: NodeSetup }
 type SetupOptions = { zone: Zone; capacityMbps: number }
 
 const BYTES_PER_MBPS = 125_000
@@ -144,7 +143,7 @@ function FreshNodeSetup({ origin, setup, zone, onZoneChange, capacity, onCapacit
   </details>
 }
 
-export function EnrollNode({ api, saved, refresh, setup }: Props) {
+export function EnrollNode({ api, saved, setup }: Props) {
   const t = useCopy(networkCopy)
   const action = useAction()
   const [address, setAddress] = useState('')
@@ -175,8 +174,7 @@ export function EnrollNode({ api, saved, refresh, setup }: Props) {
           zone: data.get('zone') as Zone, region: String(data.get('region')).trim(), provider: String(data.get('provider')).trim(),
           roles, capacity_mbps: Number(data.get('capacity')) })
         saved(added)
-        await refresh()
-        location.hash = 'node/' + encode(added.key)
+        if (location.hash === '#enroll') location.hash = 'node/' + added.value.node.spec.node_key
       })
     }}>
       <dl className="facts"><dt>{t.publicNodeKey}</dt><dd><code>{node.node_key}</code></dd></dl>

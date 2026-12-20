@@ -6,12 +6,13 @@ import (
 	"github.com/windshare/windshare/engine/networkdirectory"
 )
 
-var ErrUnavailable = networkdirectory.ErrUnavailable
-
-const (
-	NoRelayCandidates networkdirectory.BlockingReason = "no_relay_candidates"
-	AliasUnavailable  networkdirectory.BlockingReason = "alias_unavailable"
+var (
+	ErrUnavailable = networkdirectory.ErrUnavailable
+	// A usable directory can lag behind a newly published share.
+	ErrAliasUnresolved = errors.New("relay alias unresolved")
 )
+
+const NoRelayCandidates networkdirectory.BlockingReason = "no_relay_candidates"
 
 // Unavailability reads the current default-network decision without fetching.
 // Applications can reject a retry during cooldown without claiming admission
@@ -44,11 +45,11 @@ func unavailable(cause error, reason networkdirectory.BlockingReason) *networkdi
 	return &networkdirectory.UnavailableError{Reason: reason, Cause: cause}
 }
 
-func (r *Runtime) noCandidates(reason networkdirectory.BlockingReason) error {
+func (r *Runtime) noCandidates() error {
 	if failure := r.Unavailability(); failure != nil {
 		return failure
 	}
-	failure := unavailable(nil, reason)
+	failure := unavailable(nil, NoRelayCandidates)
 	if r.directory != nil {
 		failure.RetryAt = r.directory.RetryAt()
 	}

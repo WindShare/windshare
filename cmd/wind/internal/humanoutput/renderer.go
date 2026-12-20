@@ -278,7 +278,12 @@ func (renderer *Renderer) RenderFallback(event engine.Fallback) {
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	caps := renderer.capabilities.Snapshot()
-	renderer.insert(formatFallback(event, SelectSymbols(caps.Unicode)))
+	symbols := SelectSymbols(caps.Unicode)
+	if renderer.verbose && event.From == engine.TransportWebRTC && event.To == engine.TransportRelay && event.Failure.Code == engine.FailureDirectUnavailable {
+		renderer.insert(statusLine(symbols.Warning, "Direct transfer stopped. Data is continuing over a relay.", terminalcanvas.StyleWarning))
+		return
+	}
+	renderer.insert(formatFallback(event, symbols))
 }
 
 func (renderer *Renderer) RenderProgress(event engine.TransferProgress) {
@@ -366,6 +371,10 @@ func (renderer *Renderer) RenderDiagnostic(record diagnostics.Record) {
 	}
 	symbols := SelectSymbols(renderer.capabilities.Snapshot().Unicode)
 	switch record.Name() {
+	case "receive_admission_decision", "native_connectivity":
+		if line, ok := connectionEvidence(record, symbols); ok {
+			renderer.insert(line)
+		}
 	case "peer_attempt":
 		renderer.insert(formatPeerAttempt(record, symbols))
 	case "receiver_termination":

@@ -7,7 +7,7 @@ import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { AuthorityClient } from '../api'
 import { servesRelay } from './health'
-import type { FleetAction, NodeDetails } from '../model'
+import type { FleetAction, NodeReceipt, NodeDetails } from '../model'
 
 type PendingAction = { kind: 'disable' | 'remove'; earlyCutoff: boolean; node: NodeDetails }
 
@@ -32,11 +32,13 @@ function canEscalateDrainPending(
     (command.kind === 'disable' || command.kind === 'remove') && !command.early_cutoff
 }
 
-function listingToken(node: Pick<NodeDetails, 'state' | 'version'>): string {
-  return `${node.state}:${node.version}`
+function listingToken(node: Pick<NodeDetails, 'state' | 'policy_version'>): string {
+  return `${node.state}:${node.policy_version}`
 }
 
-export function FleetControls({ node, api, refresh }: { node: NodeDetails; api: AuthorityClient; refresh: () => Promise<void> }) {
+export function FleetControls({ node, api, managed }: {
+  node: NodeDetails; api: AuthorityClient; managed: (receipt: NodeReceipt, command: FleetAction, alias: string) => void
+}) {
   const t = useCopy(networkCopy)
   const action = useAction()
   const [pending, setPending] = useState<PendingAction | null>(null)
@@ -49,7 +51,9 @@ export function FleetControls({ node, api, refresh }: { node: NodeDetails; api: 
     void action.run(async () => {
       setFeedbackListing(listingToken(observed))
       try {
-        await api.manage(observed, command)
+        const receipt = await api.manage(observed, command)
+        managed(receipt, command, observed.spec.alias)
+        if ('removed' in receipt.value && location.hash === '#node/' + receipt.value.removed) location.hash = 'nodes'
       } catch (error) {
         if (canEscalateDrainPending(error, command)) {
           // Escalate a stale-snapshot drain conflict straight into the early-cutoff confirmation
@@ -59,12 +63,10 @@ export function FleetControls({ node, api, refresh }: { node: NodeDetails; api: 
         }
         throw error
       }
-      if (command.kind === 'remove') location.hash = 'nodes'
-      await refresh()
     })
   }
   const next = disabled ? 'remove' : 'disable'
-  // Manage preconditions bind to (state, version), so errors expire once a refresh advances either.
+  // Manage preconditions bind to (state, policy_version), so errors expire once a refresh advances either.
   const feedback = feedbackListing === currentListing ? action.feedback : null
   return <section className="panel padded stack"><h2>{t.fleetOperations}</h2>
     <div className="actions">

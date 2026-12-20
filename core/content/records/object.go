@@ -17,10 +17,18 @@ func (Encoder) EncodeRevision(descriptor content.FileRevisionDescriptor) ([]byte
 }
 
 func (Encoder) EncodeBlock(record BlockRecord) ([]byte, error) {
-	if record.DataLength() == 0 {
-		return nil, ErrInvalidRecord
+	if err := validateBlockRecord(record.descriptor, record.index, len(record.data)); err != nil {
+		return nil, err
 	}
 	return encodeBlock(record)
+}
+
+// PrepareBlockBuffer allocates a single buffer sized for the canonical CBOR
+// block record of (descriptor, index) with its deterministic prefix already
+// populated. Callers fill payload with the block plaintext and then treat
+// object as the complete encoded block record.
+func (Encoder) PrepareBlockBuffer(descriptor content.FileRevisionDescriptor, index uint64) (object []byte, payload []byte, err error) {
+	return prepareBlockBuffer(descriptor, index)
 }
 
 // Decoder interprets payloads delivered by the authenticated operation. The
@@ -37,11 +45,31 @@ func (d Decoder) DecodeRevision(file catalog.FileID, chunkSize uint32, payload [
 }
 
 func (d Decoder) DecodeBlock(descriptor content.FileRevisionDescriptor, index uint64, payload []byte) (BlockRecord, error) {
-	if descriptor.ShareInstance() != d.ShareInstance {
-		return BlockRecord{}, ErrObjectIdentity
-	}
-	if len(payload) > MaxBlockRecordObjectBytes {
-		return BlockRecord{}, ErrObjectTooLarge
+	if err := d.validateBlockObject(descriptor, payload); err != nil {
+		return BlockRecord{}, err
 	}
 	return decodeBlock(payload, descriptor, index)
+}
+
+// DecodeBlockOwned decodes a block record while taking ownership of payload so
+// canonical records avoid copying the block plaintext. Callers must not retain
+// or mutate payload after calling DecodeBlockOwned.
+func (d Decoder) DecodeBlockOwned(descriptor content.FileRevisionDescriptor, index uint64, payload []byte) (BlockRecord, error) {
+	if err := d.validateBlockObject(descriptor, payload); err != nil {
+		return BlockRecord{}, err
+	}
+	if data, ok := matchCanonicalBlockPayload(payload, descriptor, index); ok {
+		return newOwnedBlockRecord(descriptor, index, data)
+	}
+	return decodeBlockGeneral(payload, descriptor, index)
+}
+
+func (d Decoder) validateBlockObject(descriptor content.FileRevisionDescriptor, payload []byte) error {
+	if descriptor.ShareInstance() != d.ShareInstance {
+		return ErrObjectIdentity
+	}
+	if len(payload) > MaxBlockRecordObjectBytes {
+		return ErrObjectTooLarge
+	}
+	return nil
 }

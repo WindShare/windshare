@@ -17,9 +17,9 @@ func TestInFlightBlockCanObserveDetachedLeaseBeforeRenewalReply(t *testing.T) {
 		if id[0] == 1 {
 			return content.ErrInvalidLease
 		}
-		return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.End-requested.Offset))
+		return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.End-requested.Offset)))
 	}
-	if err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })); err != nil {
+	if err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })); err != nil {
 		t.Fatal(err)
 	}
 	if source.opens != 2 {
@@ -74,9 +74,9 @@ func TestReplacementCleanupDeadlineIsReportedWhenTheHandleIsReleased(t *testing.
 		if id[0] == 1 {
 			return content.ErrLeaseExpired
 		}
-		return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.Length()))
+		return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.Length())))
 	}
-	sink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })
+	sink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })
 	if err := reader.ReadRange(t.Context(), opened.Handle, opened.Descriptor, content.Range{End: 6}, sink); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestCallerCancellationDuringReplacementCleanupWins(t *testing.T) {
 		}
 		return nil
 	}
-	sink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })
+	sink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })
 	if err := reader.ReadRange(ctx, opened.Handle, opened.Descriptor, content.Range{End: 6}, sink); err != context.Canceled {
 		t.Fatalf("read ended with %v", err)
 	}
@@ -120,7 +120,7 @@ func TestMalformedReplacementCannotAliasOriginalLease(t *testing.T) {
 		source.read = func(context.Context, content.LeaseID, content.Range, transfer.RangeSink) error {
 			return content.ErrLeaseExpired
 		}
-		err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }))
+		err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }))
 		if !errors.Is(err, transfer.ErrRevisionIdentity) || len(source.released) != 0 {
 			t.Fatalf("err=%v releases=%v", err, source.released)
 		}
@@ -136,7 +136,7 @@ func TestStopCancelsReadersAndQueuedOperations(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}
-		sink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })
+		sink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })
 		results := make(chan error, 2)
 		go func() {
 			results <- reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, sink)
@@ -162,9 +162,12 @@ func TestBrokenSourceRangesCannotInventProgress(t *testing.T) {
 	}{{1, []byte{1}}, {0, nil}, {0, make([]byte, 7)}} {
 		reader, source, opened := fixture(t)
 		source.read = func(ctx context.Context, _ content.LeaseID, _ content.Range, sink transfer.RangeSink) error {
-			return sink.WriteRange(ctx, position.offset, position.data)
+			return sink.WriteRange(ctx, position.offset, content.BorrowPlaintext(position.data))
 		}
-		err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { t.Fatal("invalid source reached output"); return nil }))
+		err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error {
+			t.Fatal("invalid source reached output")
+			return nil
+		}))
 		if !errors.Is(err, transfer.ErrBlockIdentity) {
 			t.Fatal(err)
 		}
@@ -257,7 +260,7 @@ func TestReleaseRevisionHonorsCallerCancellationAndShorterDeadline(t *testing.T)
 			}
 			readDone := make(chan error, 1)
 			go func() {
-				readDone <- reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }))
+				readDone <- reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }))
 			}()
 			<-entered
 
@@ -290,7 +293,7 @@ func TestReleaseRevisionHonorsCallerCancellationAndShorterDeadline(t *testing.T)
 			}
 			readDone := make(chan error, 1)
 			go func() {
-				readDone <- reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }))
+				readDone <- reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }))
 			}()
 			<-entered
 
@@ -329,7 +332,7 @@ func TestStopWakesBlockedReleaseRevision(t *testing.T) {
 			}
 			readDone := make(chan error, 1)
 			go func() {
-				readDone <- reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }))
+				readDone <- reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }))
 			}()
 			<-entered
 

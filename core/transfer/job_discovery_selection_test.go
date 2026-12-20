@@ -527,7 +527,7 @@ func (blocks firstRangeSignalBlocks) ReadRange(
 	case blocks.started <- struct{}{}:
 	default:
 	}
-	return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.Length()))
+	return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.Length())))
 }
 
 func TestTransferJobTransfersCommittedSiblingBeforeDelayedDiscovery(t *testing.T) {

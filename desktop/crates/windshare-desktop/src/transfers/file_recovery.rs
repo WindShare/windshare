@@ -67,7 +67,11 @@ impl Desktop {
             .style(ButtonStyle::Ghost)
             .compact()
             .on_press(cx.listener(move |this, (), window, cx| {
-                this.confirm_redownload_native_receive(&id, window, cx);
+                this.confirm_redownload(
+                    windshare_host::TransferLaunch::from_transfers(&id),
+                    window,
+                    cx,
+                );
             }))
     }
 

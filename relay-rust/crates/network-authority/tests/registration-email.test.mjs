@@ -18,6 +18,7 @@ test('the Worker isolates registration email challenges while tracking retries',
       { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     const value = await response.json();
     assert.equal(response.status, status, JSON.stringify(value));
+    if (value.kind === 'rate_limited') assert.equal(response.headers.get('Retry-After'), String(value.retry_after));
     return { response, value };
   }
   const operator = {

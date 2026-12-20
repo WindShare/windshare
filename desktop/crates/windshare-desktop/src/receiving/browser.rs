@@ -1,12 +1,13 @@
 use super::{
     browser_table as table,
+    presentation::ExplorerFooterMode,
     state::{
         EntryTransferBadge, LONG_TITLE_TOOLTIP_COLUMNS, PageSelectionView, SelectionSummary,
-        content_path_text, display_width_columns, host_entry_transfer_badges,
+        content_path_text, display_width_columns,
     },
     transfer_dock::{
-        CompletedScopeMatch, EXPLORER_FOOTER_HEIGHT, ShareTransferDock, completed_scope_match,
-        matching_resumable_transfers, select_share_transfer_dock, separate_resume,
+        CompletedScopeMatch, EXPLORER_FOOTER_HEIGHT, completed_scope_match,
+        matching_resumable_transfers,
     },
 };
 use crate::{
@@ -34,7 +35,7 @@ pub(super) struct ExplorerScope<'a> {
     pub session: &'a ReceiveSession,
     pub selection_summary: SelectionSummary,
     pub page_selection: PageSelectionView,
-    pub host_badges: HashMap<&'a str, EntryTransferBadge>,
+    pub host_badges: &'a HashMap<&'a str, EntryTransferBadge<'a>>,
     pub inline_loading: Option<&'a BrowseLoading>,
 }
 
@@ -84,13 +85,6 @@ pub(super) struct FooterScope {
     pub in_subdir: bool,
     pub scope_path: Option<String>,
     pub completed_scope: CompletedScopeMatch,
-}
-
-enum ExplorerFooterMode<'a> {
-    Selection,
-    Transfer(ShareTransferDock<'a>),
-    Idle,
-    Hidden,
 }
 
 impl Desktop {
@@ -163,11 +157,9 @@ impl Desktop {
             || locale.text(Text::SharedFiles).to_owned(),
             Language::safe_display_name,
         );
-        let dock = select_share_transfer_dock(model, session, |op_id| {
-            self.receive_ui.is_dock_transfer_dismissed(op_id)
-        })
-        .filter(|dock| !session.can_download() || !separate_resume(dock.primary, cx));
-        let excluded_ops: &[&str] = dock
+        let transfers = self.explorer_transfers(model, session, cx);
+        let excluded_ops: &[&str] = transfers
+            .dock
             .as_ref()
             .map_or(&[], |item| item.represented_ops.as_slice());
         let preferred_op = self
@@ -187,36 +179,26 @@ impl Desktop {
             .browse_loading
             .as_ref()
             .filter(|_| self.receive_ui.browse_loading_visible() && !session.entries.is_empty());
-        let summary = self.receive_ui.selection_summary();
+        let summary = transfers.summary;
         let page_selection = self.receive_ui.resolve_session_page_selection(session);
         let scope = ExplorerScope {
             model,
             session,
             selection_summary: summary,
             page_selection,
-            host_badges: host_entry_transfer_badges(model, session),
+            host_badges: &transfers.badges,
             inline_loading,
         };
         let in_subdir = session.is_in_subdirectory();
         let scope_path = in_subdir
             .then(|| session.current_canonical_path())
             .flatten();
-        let completed_scope = if summary.is_empty() {
-            dock.as_ref()
-                .map_or(CompletedScopeMatch::None, |active_dock| {
-                    completed_scope_match(active_dock.primary, scope_path.as_deref())
-                })
-        } else {
-            CompletedScopeMatch::None
-        };
-        let footer_mode = if !summary.is_empty() {
-            ExplorerFooterMode::Selection
-        } else if let Some(active_dock) = dock {
-            ExplorerFooterMode::Transfer(active_dock)
-        } else if session.is_root_permanently_unavailable() {
-            ExplorerFooterMode::Hidden
-        } else {
-            ExplorerFooterMode::Idle
+        let footer_mode = transfers.footer();
+        let completed_scope = match footer_mode {
+            ExplorerFooterMode::Transfer(dock) => {
+                completed_scope_match(dock.primary, scope_path.as_deref())
+            }
+            _ => CompletedScopeMatch::None,
         };
         let footer_scope = FooterScope {
             summary,
@@ -293,7 +275,7 @@ impl Desktop {
                         Some(self.explorer_transfer_bar(
                             theme,
                             session,
-                            &active_dock,
+                            active_dock,
                             &footer_scope,
                             compact,
                             cx,

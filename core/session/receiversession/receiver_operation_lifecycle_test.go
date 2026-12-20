@@ -292,7 +292,7 @@ func TestReceiverTransferDependenciesPromoteClosedRuntimeToSessionFailure(t *tes
 	blockErr := dependencies.ReadRange(
 		context.Background(), opened.Handle, opened.Descriptor,
 		content.Range{Offset: 0, End: 1},
-		transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }),
+		transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }),
 	)
 	assertReceiverTransferSessionFailure(t, "block range", blockErr, transfer.ErrBrokerClosed)
 }
@@ -497,12 +497,12 @@ func (opener *gatedRevisionOpener) DecodeRevision(
 	return opener.RecordDecoder.DecodeRevision(fileID, chunkSize, object)
 }
 
-func (opener *gatedRevisionOpener) DecodeBlock(
+func (opener *gatedRevisionOpener) DecodeBlockOwned(
 	descriptor content.FileRevisionDescriptor,
 	index uint64,
 	object []byte,
 ) (records.BlockRecord, error) {
-	return opener.RecordDecoder.DecodeBlock(descriptor, index, object)
+	return opener.RecordDecoder.DecodeBlockOwned(descriptor, index, object)
 }
 
 func TestReceiverCloseJoinsRevisionOpenerBeforeResourceRelease(t *testing.T) {

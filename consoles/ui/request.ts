@@ -4,13 +4,15 @@ import { sharedCopy } from './locales'
 const requestFailed = message(sharedCopy, 'requestFailed')
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 
+type Fault = Readonly<Record<string, unknown>>
+
 export class RequestError extends MessageError {
-  constructor(readonly status: number, readonly code: string, description: Message) {
+  constructor(readonly status: number, readonly code: string, description: Message, readonly fault: Fault) {
     super(description)
   }
 }
 
-export type FaultMessage = Message | ((fault: Readonly<Record<string, unknown>>) => Message)
+export type FaultMessage = Message | ((fault: Fault) => Message)
 
 export interface RequestOptions extends RequestInit {
   data?: unknown
@@ -21,13 +23,11 @@ export interface RequestOptions extends RequestInit {
 function resolveFaultMessage(
   messages: Readonly<Record<string, FaultMessage>> | undefined,
   code: string,
-  fault: unknown,
+  fault: Fault,
 ): Message {
   if (!messages || !Object.hasOwn(messages, code)) return requestFailed
   const entry = messages[code]
-  if (typeof entry !== 'function') return entry
-  const payload = fault && typeof fault === 'object' ? fault as Readonly<Record<string, unknown>> : {}
-  return entry(payload)
+  return typeof entry === 'function' ? entry(fault) : entry
 }
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -42,10 +42,11 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   })
   if (!response.ok) {
-    const fault = await response.json().catch(() => null)
-    const code = fault?.error ?? fault?.reason ?? fault?.kind ?? ''
-    const description = resolveFaultMessage(messages, code, fault)
-    throw new RequestError(response.status, code, description)
+    const body = await response.json().catch(() => null)
+    const fault: Fault = body && typeof body === 'object' ? body : {}
+    const reason = fault.error ?? fault.reason ?? fault.kind
+    const code = typeof reason === 'string' ? reason : ''
+    throw new RequestError(response.status, code, resolveFaultMessage(messages, code, fault), fault)
   }
   return response.json() as Promise<T>
 }

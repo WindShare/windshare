@@ -98,7 +98,7 @@ fn status_reads_global_allowance_once_and_each_resident_account_once() {
     authority.store.reset_reads();
     authority.environment.reset_now_count();
 
-    let signed_reply = authority.usage(&signed).unwrap();
+    let signed_reply = authority.usage(&signed).unwrap().reply;
     assert_eq!(authority.environment.now_calls(), 1);
     assert_eq!(authority.store.key_reads("settings"), 1);
     assert_eq!(authority.store.key_reads(ALLOWANCE_POLICY_VERSION_KEY), 1);
@@ -147,7 +147,7 @@ fn empty_status_skips_allowance_policy_reads() {
     authority.store.reset_reads();
     authority.environment.reset_now_count();
 
-    let signed_reply = authority.usage(&signed).unwrap();
+    let signed_reply = authority.usage(&signed).unwrap().reply;
     assert_eq!(authority.environment.now_calls(), 1);
     assert_eq!(authority.store.key_reads("settings"), 0);
     assert_eq!(authority.store.key_reads(ALLOWANCE_POLICY_VERSION_KEY), 0);

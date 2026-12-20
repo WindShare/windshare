@@ -169,7 +169,7 @@ ssh "$SSH_ALIAS" sudo -n /usr/local/sbin/windshare-install-wsrelay \
   "$GIT_COMMIT" "$SHA256" < ./wsrelay-linux-amd64
 ```
 
-For a planned relay restart, choose **Drain**. Wait for a fresh report with `applied_policy_version == node.version` and use `active_sessions == 0` to choose a quiet moment. Existing shares still accept joins. For urgent repairs, restart directly.
+For a planned relay restart, choose **Drain**. Wait for a fresh report with `applied_policy_version == node.policy_version` and use `active_sessions == 0` to choose a quiet moment. Existing shares still accept joins. For urgent repairs, restart directly.
 
 The installer verifies the checksum and runs `--check-config` as the service user before switching `current`, and advances `last-healthy` only after confirming the systemd unit is running the target release and passes the loopback health check. If restart or health verification fails—including on retry after an interrupted switch—it restores and verifies `last-healthy` and exits with an error. A failed first install has no `last-healthy` release. After a healthy restart, the host keeps three releases.
 

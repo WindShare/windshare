@@ -62,7 +62,7 @@ func TestRenewalReplyMigratesAfterOriginalCarrierRetires(t *testing.T) {
 		dependencies := receiverTransferDependencies{runtime: receiver}
 		err = dependencies.ReadRange(ctx, opened.Handle, opened.Descriptor,
 			content.Range{Offset: 0, End: uint64(len(fixture.fileData))},
-			transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }))
+			transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }))
 		if err != nil {
 			t.Fatalf("healthy surviving lane cannot continue after a migratable renewal reply: %v", err)
 		}
