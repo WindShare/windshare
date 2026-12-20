@@ -70,7 +70,7 @@ pub struct DeviceApproval {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ConsoleConfirmation {
-    pub relay_origin: String,
+    pub relay_base_url: String,
     pub console_origin: String,
     pub device_name: String,
 }

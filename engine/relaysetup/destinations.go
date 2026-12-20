@@ -12,10 +12,9 @@ import (
 	"github.com/windshare/windshare/core/urlhost"
 )
 
-// ConsoleConfirmation is a decision about one origin, before any device
-// information or recoverable enrollment is published.
+// Consent is remembered per relay mount, but covers the entire console origin.
 type ConsoleConfirmation struct {
-	RelayOrigin   string `json:"relay_origin"`
+	RelayBaseURL  string `json:"relay_base_url"`
 	ConsoleOrigin string `json:"console_origin"`
 	DeviceName    string `json:"device_name"`
 }
@@ -49,9 +48,10 @@ func loopbackHost(host string) bool {
 }
 
 type destination struct {
-	relayOrigin string
-	origin      string
-	loopback    bool
+	relayBaseURL string
+	relayOrigin  string
+	origin       string
+	loopback     bool
 }
 
 func (d destination) delegated() bool { return d.relayOrigin != d.origin }
@@ -69,7 +69,11 @@ func (d destination) requiredGrant() string {
 
 func resolveDestination(relay, target string) (destination, error) {
 	base, err := discoveryBaseURL(relay)
-	if err != nil || !secureEndpoint(base.String()) || !secureEndpoint(target) {
+	if err != nil {
+		return destination{}, ErrInvalidDestination
+	}
+	relayBaseURL := base.String()
+	if !secureEndpoint(relayBaseURL) || !secureEndpoint(target) {
 		return destination{}, ErrInvalidDestination
 	}
 	relayOrigin, err := urlhost.Origin(base)
@@ -82,9 +86,10 @@ func resolveDestination(relay, target string) (destination, error) {
 		return destination{}, ErrInvalidDestination
 	}
 	d := destination{
-		relayOrigin: relayOrigin,
-		origin:      origin,
-		loopback:    base.Scheme == u.Scheme && loopbackHost(base.Hostname()) && loopbackHost(u.Hostname()),
+		relayBaseURL: relayBaseURL,
+		relayOrigin:  relayOrigin,
+		origin:       origin,
+		loopback:     base.Scheme == u.Scheme && loopbackHost(base.Hostname()) && loopbackHost(u.Hostname()),
 	}
 	if d.publicDelegation() {
 		if _, err := (publicdial.Policy{}).RelayOrigin(target); err != nil {
@@ -152,7 +157,7 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 		if request.ConfirmConsole == nil {
 			return ErrConsoleConfirmation
 		}
-		prompt := ConsoleConfirmation{RelayOrigin: d.relayOrigin, ConsoleOrigin: d.origin, DeviceName: pending.DeviceName}
+		prompt := ConsoleConfirmation{RelayBaseURL: d.relayBaseURL, ConsoleOrigin: d.origin, DeviceName: pending.DeviceName}
 		if err := request.ConfirmConsole(ctx, prompt); err != nil {
 			return err
 		}

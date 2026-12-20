@@ -11,7 +11,7 @@ import (
 
 func TestConsoleApprovalIsScopedToRunningSetup(t *testing.T) {
 	app, _, _ := fixture(t)
-	prompt := relaysetup.ConsoleConfirmation{RelayOrigin: "https://chosen.example", ConsoleOrigin: "https://console.example", DeviceName: "Laptop"}
+	prompt := relaysetup.ConsoleConfirmation{RelayBaseURL: "https://chosen.example", ConsoleOrigin: "https://console.example", DeviceName: "Laptop"}
 	app.deps.setup = func(ctx context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
 		err := input.confirmConsole(ctx, prompt)
 		return SetupResult{RelayURL: input.RelayURL, RelaySaved: err == nil}, err
@@ -84,7 +84,7 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 // Rust decodes a tagged enum. Exercise the host projection, including omission
 // of a completed step, independently of the desktop UI.
 func TestSetupStepWireProjection(t *testing.T) {
-	prompt := relaysetup.ConsoleConfirmation{RelayOrigin: "https://relay.example", ConsoleOrigin: "https://console.example", DeviceName: "Laptop"}
+	prompt := relaysetup.ConsoleConfirmation{RelayBaseURL: "https://relay.example", ConsoleOrigin: "https://console.example", DeviceName: "Laptop"}
 	approval := relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew, UserCode: "PAIR", VerificationURL: "https://console.example/approve"}
 	type wireStep struct {
 		Kind     string

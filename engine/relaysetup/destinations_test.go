@@ -42,7 +42,7 @@ func TestDestinationScope(t *testing.T) {
 }
 
 func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
-	const relay = "https://relay.example"
+	const relay = "https://relay.example/team%2Fa/v2/ws"
 	console := "https://console.example"
 	now := time.Unix(100, 0)
 	store := &memoryStore{saved: prior()}
@@ -51,10 +51,10 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	deps := Dependencies{
 		Store: store, Now: func() time.Time { return now },
 		HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-			if r.Method != http.MethodGet || r.URL.Host != "relay.example" {
+			if r.Method != http.MethodGet || r.URL.String() != "https://relay.example/.well-known/windshare" {
 				t.Fatalf("unexpected direct request: %v", r.URL)
 			}
-			return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: console})
+			return response(200, discovery{Version: 1, Access: "restricted", RelayURL: "wss://RELAY.example:443/team%2Fa/v2/ws/", ConsoleURL: console})
 		}),
 		PublicHTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
 			posted++
@@ -90,8 +90,9 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	checkBlocked()
 	confirmed := request
 	confirmed.ConfirmConsole = func(ctx context.Context, prompt ConsoleConfirmation) error {
-		if store.saved.Pending != nil || posted != 0 || prompt != (ConsoleConfirmation{RelayOrigin: relay, ConsoleOrigin: console, DeviceName: request.DeviceName}) {
-			t.Fatal("incorrect or late prompt", prompt)
+		want := ConsoleConfirmation{RelayBaseURL: relay, ConsoleOrigin: console, DeviceName: request.DeviceName}
+		if store.saved.Pending != nil || posted != 0 || prompt != want {
+			t.Fatalf("incorrect or late prompt: got %+v, want %+v", prompt, want)
 		}
 		return nil
 	}

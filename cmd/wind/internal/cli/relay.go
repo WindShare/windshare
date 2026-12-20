@@ -267,7 +267,7 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 }
 
 func (app *App) confirmRelayConsole(ctx context.Context, prompt relaysetup.ConsoleConfirmation) error {
-	app.writeCompleteLine("Relay: %s", prompt.RelayOrigin)
+	app.writeCompleteLine("Relay: %s", prompt.RelayBaseURL)
 	app.writeCompleteLine("Authorization website: %s", prompt.ConsoleOrigin)
 	app.writeCompleteLine("Device name: %q", prompt.DeviceName)
 	input, inOK := app.Stdin.(*os.File)

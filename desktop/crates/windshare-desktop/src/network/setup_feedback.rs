@@ -73,15 +73,16 @@ pub(super) fn setup_progress_panel<V: 'static>(
             let id = context.id.clone();
             panel = panel.child(theme.heading(locale.text(Text::ConsoleConfirmation), 17.));
             for (label, value) in [
-                (Text::RelayAddress, &prompt.relay_origin),
+                (Text::RelayAddress, &prompt.relay_base_url),
                 (Text::ConsoleWebsite, &prompt.console_origin),
                 (Text::ConsoleDeviceName, &prompt.device_name),
             ] {
                 panel = panel.child(
                     column()
+                        .min_w_0()
                         .gap(px(3.))
                         .child(theme.caption(locale.text(label)))
-                        .child(theme.label(value.clone(), 15.)),
+                        .child(theme.label(value.clone(), 15.).min_w_0()),
                 );
             }
             panel = panel

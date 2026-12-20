@@ -419,7 +419,7 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 		return result, err
 	}
 	// RFC 8615: WindShare discovery lives at origin root even for subpath mounts.
-	parsed.Path = "/.well-known/windshare"
+	parsed.Path, parsed.RawPath = "/.well-known/windshare", ""
 	var raw json.RawMessage
 	constraint, err := run.dependencies.fetchDiscovery(ctx, parsed, &raw)
 	if err != nil {
@@ -464,9 +464,8 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	return result, nil
 }
 
-// discoveryBaseURL validates address as a relay discovery base URL and returns
-// its canonical HTTP(S) origin ("http(s)://<host[:port]>") for
-// /.well-known/windshare requests.
+// Discovery is rooted at the origin, but consent identifies the full mount.
+// Keep the escaped path until the discovery request is built.
 // Base-URL validation runs before checking "?" so broken bases (such as empty
 // or out-of-range ports or numeric hosts) keep their base diagnostic, while a
 // valid base with any query suffix reports ErrDiscoveryQuery directly.
@@ -479,17 +478,7 @@ func discoveryBaseURL(address string) (*url.URL, error) {
 	if hasQuery {
 		return nil, ErrDiscoveryQuery
 	}
-	parsed, err := url.Parse(endpoint.IdentityURL)
-	if err != nil {
-		return nil, err
-	}
-	if parsed.Scheme == "wss" {
-		parsed.Scheme = "https"
-	} else {
-		parsed.Scheme = "http"
-	}
-	parsed.Path, parsed.RawPath = "", ""
-	return parsed, nil
+	return networkendpoint.RelayHTTPBase(endpoint.IdentityURL)
 }
 
 // validAdvertisedRelayURL enforces the same base-URL contract as discover() in
