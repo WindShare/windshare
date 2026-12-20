@@ -84,24 +84,20 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 	pending := saved.Pending
 	run.emit(progress, Progress{Stage: StageInstalling, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID})
 	var response struct{}
-	waitForRetry := run.pollingRetry(ctx, pending, progress, 0)
-	for {
+	err := run.poll(ctx, pending, progress, func(attempt context.Context) error {
 		current, err := run.dependencies.Store.Load()
 		if err != nil {
-			return Result{}, err
+			return err
 		}
 		if _, err := pendingInstallation(current, pending); err != nil {
 			run.dependencies.Log.Info("relay_installation_preflight_failed", "operation_id", pending.OperationID,
 				"enrollment_id", pending.enrollment().ID, "reason", err)
-			return Result{}, err
+			return err
 		}
-		err = run.post(ctx, pending.claimAuthority, "/installed", claimant(pending), &response)
-		if err == nil {
-			break
-		}
-		if err := waitForRetry(err); err != nil {
-			return Result{}, err
-		}
+		return run.post(attempt, pending.claimAuthority, "/installed", claimant(pending), &response)
+	})
+	if err != nil {
+		return Result{}, err
 	}
 	committed, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		next, err := pendingInstallation(*current, pending)

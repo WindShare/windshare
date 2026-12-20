@@ -33,7 +33,8 @@ func (run *workflow) emit(progress func(Progress), event Progress) {
 		}
 	}
 	run.dependencies.Log.Info("relay_setup", "stage", event.Stage, "operation_id", event.OperationID,
-		"enrollment_id", event.EnrollmentID, "approval_source", source, "service_login", login, "retry_after", event.RetryAfter)
+		"enrollment_id", event.EnrollmentID, "approval_source", source, "service_login", login, "retry_after", event.RetryAfter,
+		"polling_change", event.PollingChange)
 	if progress != nil {
 		progress(event)
 	}

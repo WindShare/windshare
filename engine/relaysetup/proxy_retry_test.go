@@ -6,9 +6,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -26,13 +28,13 @@ func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
 	for _, tc := range []struct {
 		name, scheme, reply string
 		problem             ConnectionProblem
-		retries             int
+		recovery            time.Duration
 	}{
 		{"HTTP proxy configured as HTTPS", "https", "HTTP/1.1 400 Bad Request\r\n\r\n", problemProxyConfig, 0},
 		{"SOCKS authentication unavailable", "socks5", "\x05\xff", problemProxyAuth, 0},
-		{"invalid CONNECT response", "http", "unexpected protocol\r\n\r\n", problemProxy, maximumProxyRetries},
-		{"proxy restarting", "http", "", problemProxy, maximumProxyRetries},
-		{"temporary outage", "http", "HTTP/1.1 503 Unavailable\r\n\r\n", problemProxy, maximumProxyRetries},
+		{"invalid CONNECT response", "http", "unexpected protocol\r\n\r\n", problemProxy, installationRecoveryWindow},
+		{"proxy restarting", "http", "", problemProxy, installationRecoveryWindow},
+		{"temporary outage", "http", "HTTP/1.1 503 Unavailable\r\n\r\n", problemProxy, installationRecoveryWindow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var dials atomic.Int32
@@ -57,20 +59,24 @@ func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
 					return client, nil
 				},
 			}
-			store := &memoryStore{saved: pendingCredential(time.Now())}
+			start := time.Now()
+			now := start
+			store := &memoryStore{saved: pendingCredential(now)}
 			initial := store.saved.Pending
 			waits := 0
 			service := New(Dependencies{Store: store, Network: NewNetwork(transport),
+				Now: func() time.Time { return now },
 				Wait: func(_ context.Context, delay time.Duration) error {
 					waits++
-					if waits > tc.retries || delay != defaultRetryDelay {
+					now = now.Add(delay)
+					if now.Sub(start) > tc.recovery || delay != defaultRetryDelay {
 						t.Fatalf("unexpected retry %d after %v", waits, delay)
 					}
 					return nil
 				},
 			})
 			_, err := service.Run(t.Context(), Request{URL: initial.RelayURL, Operation: AddProfile}, nil)
-			if got := ConnectionProblemOf(err); got != tc.problem || waits != tc.retries || int(dials.Load()) != waits+1 {
+			if got := ConnectionProblemOf(err); got != tc.problem || now.Sub(start) != tc.recovery || dials.Load() == 0 {
 				t.Fatalf("problem=%q attempts=%d waits=%d err=%v", got, dials.Load(), waits, err)
 			}
 			if setupRecovery(t, err).Action != RecoveryContinue || store.saved.Pending != initial {
@@ -80,85 +86,103 @@ func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
 	}
 }
 
-func TestProxyRestartRecoversWithoutLosingApproval(t *testing.T) {
-	store := &memoryStore{saved: pendingCredential(time.Now())}
-	pending := store.saved.Pending
-	pending.phase = awaiting{Enrollment: pending.enrollment()}
-	refused := &net.OpError{Op: "proxyconnect", Net: "tcp", Err: syscall.ECONNREFUSED}
-	// The two outages together exceed one retry budget. A successful poll
-	// between them must start a fresh one.
-	var claims, installs int
-	network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
-		switch req.URL.Path {
-		case "/api/enrollments/claim":
-			claims++
-			if claims <= maximumProxyRetries {
-				return nil, refused
-			}
-			if claims == maximumProxyRetries+1 {
-				return response(http.StatusBadRequest, apiFailure{ErrorCode: codeAuthorizationPending})
-			}
-			if claims == maximumProxyRetries+2 {
-				return nil, refused
-			}
-			return response(http.StatusOK, credentialResponse{ID: "credential", AccessKey: "paired"})
-		case "/api/enrollments/installed":
-			installs++
-			if installs == 1 {
-				return nil, refused
-			}
-			return response(http.StatusOK, struct{}{})
-		default:
-			t.Fatal("pairing restarted", req.URL)
-			return nil, nil
-		}
-	})
-	network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:8080"})
-	service := New(Dependencies{Store: store, Network: network, Wait: func(_ context.Context, delay time.Duration) error {
-		if delay != defaultRetryDelay {
-			t.Fatal("unexpected retry delay", delay)
-		}
-		return nil
-	}})
-	result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
-	if err != nil || result.CredentialID != "credential" || store.saved.Pending != nil {
-		t.Fatal("pairing did not recover", err)
+func TestProxyOutageRecoversWithinEachPhase(t *testing.T) {
+	for _, duration := range []time.Duration{12 * time.Second, 45 * time.Second} {
+		t.Run(duration.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				store := &memoryStore{saved: pendingCredential(start)}
+				pending := store.saved.Pending
+				pending.phase = awaiting{Enrollment: pending.enrollment()}
+				var installingAt time.Time
+				var changes []PollingChange
+				refused := &net.OpError{Op: "proxyconnect", Net: "tcp", Err: syscall.ECONNREFUSED}
+				network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
+					switch req.URL.Path {
+					case "/api/enrollments/claim":
+						if time.Since(start) < duration {
+							return nil, refused
+						}
+						if time.Since(start) < duration+5*time.Second {
+							return response(http.StatusAccepted, apiFailure{ErrorCode: codeAuthorizationPending})
+						}
+						return response(http.StatusOK, credentialResponse{ID: "credential", AccessKey: "paired"})
+					case "/api/enrollments/installed":
+						if installingAt.IsZero() {
+							installingAt = time.Now()
+						}
+						if time.Since(installingAt) < 12*time.Second {
+							return nil, refused
+						}
+						return response(http.StatusOK, struct{}{})
+					default:
+						t.Fatal("pairing restarted", req.URL)
+						return nil, nil
+					}
+				})
+				network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:8080"})
+				service := New(Dependencies{Store: store, Network: network})
+				result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+					if p.PollingChange != "" {
+						changes = append(changes, p.PollingChange)
+					}
+				})
+				if err != nil || result.CredentialID != "credential" || store.saved.Pending != nil || time.Since(installingAt) != 15*time.Second {
+					t.Fatal("did not recover automatically", err, time.Since(start))
+				}
+				if !slices.Equal(changes, []PollingChange{PollRetrying, PollRecovered, PollRetrying}) {
+					t.Fatalf("polling feedback = %v", changes)
+				}
+			})
+		})
 	}
 }
 
-func TestProxyOutageWhilePollingResumesOnExplicitRetry(t *testing.T) {
-	store := &memoryStore{saved: pendingCredential(time.Now())}
-	pending := store.saved.Pending
-	pending.phase = awaiting{Enrollment: pending.enrollment()}
-	offline := true
-	waits := 0
-	network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
-		if offline {
-			return nil, proxyRejection(http.StatusServiceUnavailable)
+func TestInstallationOutageResumesOnExplicitRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		store := &memoryStore{saved: pendingCredential(start)}
+		pending := store.saved.Pending
+		// The original approval may expire after the server accepted the
+		// installation but before the acknowledgment reached this device.
+		setExpiry(pending, start.Add(10*time.Second).UnixMilli())
+		offline := true
+		attempts := 0
+		network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/api/enrollments/installed" {
+				t.Fatal("pairing restarted", req.URL)
+			}
+			if !offline {
+				return response(http.StatusOK, struct{}{})
+			}
+			if time.Since(start) >= installationRecoveryWindow {
+				t.Fatal("retried outside the recovery window")
+			}
+			attempts++
+			switch attempts % 3 {
+			case 0:
+				return nil, errors.New("connection lost")
+			case 1:
+				return nil, proxyRejection(http.StatusServiceUnavailable)
+			default:
+				return response(http.StatusServiceUnavailable, struct{}{})
+			}
+		})
+		network.proxy = func(*http.Request) (*url.URL, error) {
+			if attempts%3 == 0 {
+				return &url.URL{Scheme: "http", Host: "proxy.example:8080"}, nil
+			}
+			return nil, nil
 		}
-		switch req.URL.Path {
-		case "/api/enrollments/claim":
-			return response(http.StatusOK, credentialResponse{ID: "credential", AccessKey: "paired"})
-		case "/api/enrollments/installed":
-			return response(http.StatusOK, struct{}{})
+		service := New(Dependencies{Store: store, Network: network})
+		request := Request{URL: pending.RelayURL, Operation: AddProfile}
+		_, err := service.Run(t.Context(), request, nil)
+		if time.Since(start) != 30*time.Second || setupRecovery(t, err).Action != RecoveryContinue || store.saved.Pending != pending {
+			t.Fatal(err, time.Since(start))
 		}
-		return nil, errors.New("unexpected restart")
+		offline = false
+		if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.Pending != nil {
+			t.Fatal("retry did not finish", err)
+		}
 	})
-	network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:8080"})
-	service := New(Dependencies{Store: store, Network: network, Wait: func(context.Context, time.Duration) error {
-		waits++
-		if waits > maximumProxyRetries {
-			t.Fatal("retry limit ignored")
-		}
-		return nil
-	}})
-	request := Request{URL: pending.RelayURL, Operation: AddProfile}
-	_, err := service.Run(t.Context(), request, nil)
-	if !ConnectionProblemOf(err).IsProxy() || waits != maximumProxyRetries || setupRecovery(t, err).Action != RecoveryContinue || store.saved.Pending != pending {
-		t.Fatal(err, waits)
-	}
-	offline = false
-	if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.Pending != nil {
-		t.Fatal("retry did not finish", err)
-	}
 }

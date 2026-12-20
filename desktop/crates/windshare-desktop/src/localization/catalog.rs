@@ -283,6 +283,7 @@ messages! {
     ConsoleWebsite => ("Authorization website", "授权网站"),
     RememberConsole => ("After pairing, WindShare will remember this website for this relay.", "配对成功后，WindShare 会记住此中转的授权网站。"),
     ContinuePairing => ("Allow and continue", "允许并继续"),
+    RetryingRelayConsole => ("Relay console temporarily unavailable. Retrying automatically…", "暂时无法连接中转控制台，正在自动重试…"),
     InstallingRelay => ("Saving relay access…", "正在保存中转授权…"),
     ServiceLoginChecking => ("Checking account sign-in. The node owner can already approve this code.", "正在检查账号登录，节点所有者可直接核对验证码并授权。"),
     ServiceLoginUnavailable => ("Account sign-in is unavailable. You can still approve as the node owner.", "账号登录暂不可用，仍可由节点所有者核对验证码并授权。"),

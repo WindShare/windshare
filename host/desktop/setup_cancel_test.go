@@ -126,7 +126,7 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, _ := fixture(t)
 			receipt := tc.receipt
-			receipt.Step = SetupStep{deviceApprovalStep{
+			receipt.Step = SetupStep{state: deviceApprovalStep{
 				Source: relaysetup.ApprovalNew, VerificationURL: "https://console.example/approve", UserCode: "ABCD-EFGH",
 				ServiceLogin: &relaysetup.ServiceLogin{Status: relaysetup.LoginAvailable, URL: "https://account.example/device#invite=token", Host: "account.example"},
 			}}

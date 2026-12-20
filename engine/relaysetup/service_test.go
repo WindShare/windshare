@@ -204,7 +204,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 			case <-time.After(2 * time.Second):
 				t.Fatal("login not reported during polling")
 			}
-			if delay < 5*time.Second || delay > maximumRetry {
+			if delay != 5*time.Second {
 				t.Fatal(delay)
 			}
 			now = now.Add(delay)

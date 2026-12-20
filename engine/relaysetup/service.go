@@ -77,7 +77,18 @@ type Result struct {
 	Enabled, ConfiguredOnly          bool
 	ConsoleURL, OfferedFrontend      string
 }
+
+// PollingChange is independent of approval and service login updates. Only
+// transitions need to reach the user, even during a long outage.
+type PollingChange string
+
+const (
+	PollRetrying  PollingChange = "retrying"
+	PollRecovered PollingChange = "recovered"
+)
+
 type Progress struct {
+	PollingChange                    PollingChange
 	Stage, OperationID, EnrollmentID string
 	Approval                         *DeviceApproval
 	RetryAfter                       time.Duration

@@ -207,9 +207,24 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		return app.writeRelaySetupFailure(err)
 	}
 	var shownEnrollment string
+	retrying := false
 	for observation := range current.Observations() {
 		event, ok := observation.Event.(engine.RelaySetupProgress)
-		if !ok || event.Approval == nil {
+		if !ok {
+			continue
+		}
+		switch {
+		case event.PollingChange == relaysetup.PollRetrying:
+			retrying = true
+			app.writeCompleteLine("Relay console temporarily unavailable. Retrying automatically…")
+		case retrying && event.Stage == relaysetup.StageInstalling:
+			retrying = false
+			app.writeCompleteLine("Device approved. Saving relay access…")
+		case event.PollingChange == relaysetup.PollRecovered:
+			retrying = false
+			app.writeCompleteLine("Relay console connection restored.")
+		}
+		if event.Approval == nil {
 			continue
 		}
 		// The account lookup can finish after the owner code was printed.

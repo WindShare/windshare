@@ -49,8 +49,13 @@ pub enum SetupStep {
     Requesting,
     AwaitingApproval {
         approval: Box<DeviceApproval>,
+        #[serde(default)]
+        retrying: bool,
     },
-    Installing,
+    Installing {
+        #[serde(default)]
+        retrying: bool,
+    },
     Guest,
 }
 
@@ -126,7 +131,7 @@ pub enum SetupRecovery {
 impl Setup {
     pub(crate) fn offers_guest(&self) -> bool {
         matches!(self, Self::Running {
-            step: SetupStep::AwaitingApproval { approval }, ..
+            step: SetupStep::AwaitingApproval { approval, .. }, ..
         } if approval.guest_available && !approval.verification_url.is_empty())
     }
 

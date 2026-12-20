@@ -687,6 +687,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
     let share_running = Setup::Running {
         context: share_ctx.clone(),
         step: windshare_host::SetupStep::AwaitingApproval {
+            retrying: false,
             approval: Box::new(windshare_host::DeviceApproval {
                 source: windshare_host::ApprovalSource::New,
                 verification_url: "https://relay.example/approve".into(),

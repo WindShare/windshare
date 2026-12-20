@@ -58,7 +58,10 @@ func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
 
 // Only the wire projection has optional fields. A live decision carries its
 // own tag, so polling cannot pair a new step with an old prompt.
-type SetupStep struct{ state setupStepState }
+type SetupStep struct {
+	state    setupStepState
+	retrying bool
+}
 
 type setupStepState interface{ kind() string }
 type setupStatus string
@@ -102,7 +105,8 @@ func (step SetupStep) MarshalJSON() ([]byte, error) {
 		Kind     string                          `json:"kind"`
 		Prompt   *relaysetup.ConsoleConfirmation `json:"prompt,omitempty"`
 		Approval *relaysetup.DeviceApproval      `json:"approval,omitempty"`
-	}{step.Kind(), step.Prompt(), step.Approval()})
+		Retrying bool                            `json:"retrying,omitempty"`
+	}{step.Kind(), step.Prompt(), step.Approval(), step.retrying})
 }
 
 type SetupView struct {
@@ -125,8 +129,8 @@ type SetupView struct {
 
 func (view SetupView) busy() bool { return view.State == "running" || view.State == "cancelling" }
 
-// Snapshot equality includes private fields. Keep polling diagnostics outside
-// SetupView so a retry cannot publish a revision or replace a pending decision.
+// Snapshot equality includes private fields. Keep per-attempt diagnostics
+// outside SetupView so only a visible transition publishes a revision.
 type setupDiagnostics struct {
 	lastStep     string
 	lastProgress string
@@ -249,7 +253,7 @@ func setupRecovery(result SetupResult, err error) relaysetup.RecoveryAction {
 func (a *Application) startSetupAttemptLocked(input SetupInput, step setupStatus) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.interruptSetup = cancel
-	a.setup.State, a.setup.Step = "running", SetupStep{step}
+	a.setup.State, a.setup.Step = "running", SetupStep{state: step}
 	// A guest retry shares the setup ID but has its own progress.
 	a.setupDiagnostics = setupDiagnostics{}
 	a.work.Go(func() { a.runSetup(ctx, input) })
@@ -277,9 +281,12 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 	}
 	switch {
 	case progress.Approval != nil:
-		a.setup.Step = SetupStep{deviceApprovalStep(*progress.Approval)}
+		// Account lookup may finish while the console is unreachable.
+		a.setup.Step.state = deviceApprovalStep(*progress.Approval)
 	case progress.Stage == relaysetup.StageInstalling:
-		a.setup.Step = SetupStep{stepInstalling}
+		a.setup.Step = SetupStep{state: stepInstalling}
+	case progress.PollingChange != "":
+		a.setup.Step.retrying = progress.PollingChange == relaysetup.PollRetrying
 	case progress.Stage != "frontend_saved":
 		return
 	}
@@ -400,7 +407,7 @@ func (a *Application) guestSetup(id string) error {
 		return errors.New("no guest approval is pending")
 	}
 	a.setup.guestRequested = true
-	a.setup.Step = SetupStep{stepGuest}
+	a.setup.Step = SetupStep{state: stepGuest}
 	a.interruptSetup()
 	return nil
 }
@@ -504,7 +511,7 @@ func (a *Application) requestConsoleConfirmation(ctx context.Context, prompt rel
 	}
 	approved := make(chan struct{})
 	a.consoleApproval = approved
-	a.setup.Step = SetupStep{confirmConsoleStep(prompt)}
+	a.setup.Step = SetupStep{state: confirmConsoleStep(prompt)}
 	a.snapshotLocked()
 	a.mu.Unlock()
 
@@ -534,7 +541,7 @@ func (a *Application) confirmConsole(id string) error {
 		}
 		return errors.New("no console confirmation is pending")
 	}
-	a.setup.Step = SetupStep{stepRequesting}
+	a.setup.Step = SetupStep{state: stepRequesting}
 	close(a.consoleApproval)
 	a.consoleApproval = nil
 	return nil

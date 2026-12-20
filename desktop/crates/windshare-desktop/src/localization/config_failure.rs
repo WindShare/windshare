@@ -25,10 +25,10 @@ impl Language {
 
     pub fn revocation_pending_message(self, failure: &Failure) -> String {
         let pending = self.text(super::Text::RevocationPending);
-        match self.proxy_guidance(failure) {
-            Some(guidance) => format!("{pending} {guidance}"),
-            None => pending.to_owned(),
-        }
+        self.proxy_guidance(failure).map_or_else(
+            || pending.to_owned(),
+            |guidance| format!("{pending} {guidance}"),
+        )
     }
 
     pub fn failure_message(self, failure: &Failure) -> String {

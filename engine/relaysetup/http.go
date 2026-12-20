@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,7 +29,6 @@ import (
 
 const (
 	maximumResponseBytes     = 64 * 1024
-	maximumRetry             = 30 * time.Second
 	defaultRetryDelay        = 5 * time.Second
 	maximumReportedCodeBytes = 64
 	// maximumAdvertisedRelayURLBytes bounds the advertised relay_url echoed in
@@ -185,7 +185,10 @@ func (failure *apiFailure) Error() string {
 }
 
 func boundedRetryDelay(retryMS int64) time.Duration {
-	milliseconds := min(max(retryMS, time.Second.Milliseconds()), maximumRetry.Milliseconds())
+	// Saturate before converting untrusted milliseconds. A phase deadline may
+	// end the wait, but shortening a server hint would permit an early request.
+	const maxMilliseconds = math.MaxInt64 / int64(time.Millisecond)
+	milliseconds := min(max(retryMS, time.Second.Milliseconds()), maxMilliseconds)
 	return time.Duration(milliseconds) * time.Millisecond
 }
 

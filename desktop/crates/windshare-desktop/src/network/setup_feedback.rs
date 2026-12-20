@@ -17,11 +17,17 @@ pub(super) fn setup_return_panel(
     let locale = language(cx);
     let progress = match setup {
         Setup::Running {
+            step:
+                SetupStep::AwaitingApproval { retrying: true, .. }
+                | SetupStep::Installing { retrying: true },
+            ..
+        } => Text::RetryingRelayConsole,
+        Setup::Running {
             step: SetupStep::ConfirmConsole { .. } | SetupStep::AwaitingApproval { .. },
             ..
         } => Text::AuthorizationRequired,
         Setup::Running {
-            step: SetupStep::Installing,
+            step: SetupStep::Installing { .. },
             ..
         } => Text::InstallingRelay,
         Setup::Cancelling { .. } => Text::CancellingSetup,
@@ -103,7 +109,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
                 );
         }
         Setup::Running {
-            step: SetupStep::AwaitingApproval { approval },
+            step: SetupStep::AwaitingApproval { approval, retrying },
             ..
         } => {
             let url = approval.verification_url.clone();
@@ -149,15 +155,23 @@ pub(super) fn setup_progress_panel<V: 'static>(
                 );
             }
 
+            if *retrying {
+                panel = panel.child(theme.caption(locale.text(Text::RetryingRelayConsole)));
+            }
             if approval.guest_available {
                 panel = panel.child(guest(cx));
             }
         }
         Setup::Running {
-            step: SetupStep::Installing,
+            step: SetupStep::Installing { retrying },
             ..
         } => {
-            panel = panel.child(theme.caption(locale.text(Text::InstallingRelay)));
+            let status = if *retrying {
+                Text::RetryingRelayConsole
+            } else {
+                Text::InstallingRelay
+            };
+            panel = panel.child(theme.caption(locale.text(status)));
         }
         Setup::Running { .. } => {
             panel = panel.child(theme.caption(locale.text(Text::ConnectingRelay)));

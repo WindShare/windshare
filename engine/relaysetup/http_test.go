@@ -34,7 +34,7 @@ func TestRetryDelayBoundsBeforeDurationConversion(t *testing.T) {
 		milliseconds int64
 		expected     time.Duration
 	}{
-		{math.MaxInt64, maximumRetry},
+		{math.MaxInt64, time.Duration(math.MaxInt64).Truncate(time.Millisecond)},
 		{math.MinInt64, time.Second},
 		{5000, 5 * time.Second},
 	} {
@@ -133,11 +133,13 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 		wantStage string
 		wantDelay time.Duration
 	}{
+		{"invalid console certificate", &transportError{cause: x509.UnknownAuthorityError{}}, false, "", 0},
+		{"invalid console host", &transportError{cause: &net.DNSError{IsNotFound: true}}, false, "", 0},
 		{"transport error", &transportError{cause: errors.New("unreachable")}, true, codeTemporarilyUnavailable, defaultRetryDelay},
 		{"server 5xx default delay", statusErr, true, codeTemporarilyUnavailable, defaultRetryDelay},
 		{"server 5xx honors retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 12_000}, true, codeTemporarilyUnavailable, 12 * time.Second},
 		{"server 5xx clamps short retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 250}, true, codeTemporarilyUnavailable, time.Second},
-		{"server 5xx clamps huge retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: math.MaxInt64}, true, codeTemporarilyUnavailable, maximumRetry},
+		{"server 5xx clamps huge retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: math.MaxInt64}, true, codeTemporarilyUnavailable, time.Duration(math.MaxInt64).Truncate(time.Millisecond)},
 		{"server 5xx negative retry_after_ms uses default", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: -1_000}, true, codeTemporarilyUnavailable, defaultRetryDelay},
 		{"api slow_down", &apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000}, true, codeSlowDown, 7 * time.Second},
 		{"api pending", &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, true, codeAuthorizationPending, 3 * time.Second},
@@ -164,7 +166,6 @@ func TestConfirmHonors5xxRetryAfterMS(t *testing.T) {
 		wantDelay time.Duration
 	}{
 		{"json 503 with retry_after_ms", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable","retry_after_ms":12000}`, 12 * time.Second},
-		{"json 503 clamps excessive retry_after_ms", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable","retry_after_ms":90000}`, maximumRetry},
 		{"json 503 without retry_after_ms uses default", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`, defaultRetryDelay},
 		{"html 502 uses default", http.StatusBadGateway, `<html>bad gateway</html>`, defaultRetryDelay},
 	} {
