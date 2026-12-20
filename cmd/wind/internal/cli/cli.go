@@ -376,6 +376,12 @@ type applicationNetworkScope struct {
 	disableFrontends bool
 }
 
+// scopeNetworkConfig returns a shallow clone of base with unused background
+// network inputs cleared, relying on the early-exit invariants in
+// networkdirectory.New (empty Mirrors/FallbackMirrors skips polling),
+// networkruntime.startCommunity (empty CommunitySettingsPath and BootstrapNodes
+// disables community discovery), and networkruntime.checkFrontends (empty
+// LinkHost and BackupEntry skips frontend HEAD probes).
 func scopeNetworkConfig(base *networkconfig.Config, scope applicationNetworkScope) *networkconfig.Config {
 	if base == nil || scope.skipNetwork {
 		return nil

@@ -283,6 +283,9 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	return code
 }
 
+// shareNetworkScope returns the background network scope for wind share.
+// Planned mode keeps the full config—including LinkHost and BackupEntry, which
+// networkruntime.Plan compares against the selected frontend to set useAliases.
 func shareNetworkScope(request shareRequest) applicationNetworkScope {
 	if request.relayIntent.Mode() == relayprofile.Planned {
 		return applicationNetworkScope{}

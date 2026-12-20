@@ -23,7 +23,7 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func signedTestNetworkConfig(t *testing.T, frontendURL string, mirrorFetch func(*http.Request) ([]byte, error)) *networkconfig.Config {
+func signedTestNetworkConfig(t *testing.T, frontendURL string, bootstrapURL string, mirrorFetch func(*http.Request) ([]byte, error)) *networkconfig.Config {
 	t.Helper()
 	now := time.Now().UTC()
 	root := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
@@ -64,10 +64,13 @@ func signedTestNetworkConfig(t *testing.T, frontendURL string, mirrorFetch func(
 	if err != nil {
 		t.Fatal(err)
 	}
+	if bootstrapURL == "" {
+		bootstrapURL = "https://bootstrap.invalid"
+	}
 	return &networkconfig.Config{
 		LinkHost:       frontendURL,
 		BackupEntry:    frontendURL,
-		BootstrapNodes: []string{"https://bootstrap.invalid"},
+		BootstrapNodes: []string{bootstrapURL},
 		Directory: networkdirectory.Config{
 			Network:         "test",
 			Roots:           roots,
@@ -80,19 +83,25 @@ func signedTestNetworkConfig(t *testing.T, frontendURL string, mirrorFetch func(
 }
 
 func TestShareConfiguredRelaysOnlySkipsUnsolicitedNetworkProbes(t *testing.T) {
-	var frontendHits, mirrorHits atomic.Int32
+	var frontendHits, mirrorHits, communityHits atomic.Int32
+	var loadNetworkCalls, relaysCalls atomic.Int32
 	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		frontendHits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer frontend.Close()
+	bootstrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		communityHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer bootstrap.Close()
 
 	dir := t.TempDir()
 	sharedPath := filepath.Join(dir, "sample.txt")
 	if err := os.WriteFile(sharedPath, []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	baseNetwork := signedTestNetworkConfig(t, frontend.URL, func(*http.Request) ([]byte, error) {
+	baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, func(*http.Request) ([]byte, error) {
 		mirrorHits.Add(1)
 		return nil, errors.New("unexpected mirror fetch")
 	})
@@ -101,11 +110,13 @@ func TestShareConfiguredRelaysOnlySkipsUnsolicitedNetworkProbes(t *testing.T) {
 		Stdout: &bytes.Buffer{},
 		Stderr: &bytes.Buffer{},
 		loadNetwork: func() (*networkconfig.Config, error) {
+			loadNetworkCalls.Add(1)
 			return baseNetwork, nil
 		},
 		engineConfig: engine.Config{
 			Share: engine.ShareDependencies{
 				Relays: func(context.Context, []relayprofile.Registration) (engine.ShareRelays, error) {
+					relaysCalls.Add(1)
 					return nil, errors.New("stop after startup")
 				},
 			},
@@ -113,18 +124,29 @@ func TestShareConfiguredRelaysOnlySkipsUnsolicitedNetworkProbes(t *testing.T) {
 	}
 	t.Cleanup(app.closeTerminalOutput)
 
-	_ = app.Run(t.Context(), []string{
+	code := app.Run(t.Context(), []string{
 		"share", sharedPath,
 		"--configured-relays-only",
 		"--relay", "ws://127.0.0.1:18080/v2/ws",
 		"--front-url", "http://127.0.0.1:18080",
 	})
-
+	if code == ExitUsage {
+		t.Fatalf("share exited with ExitUsage: stderr=%q", app.Stderr.(*bytes.Buffer).String())
+	}
+	if loadNetworkCalls.Load() != 1 {
+		t.Fatalf("loadNetwork calls = %d, want 1", loadNetworkCalls.Load())
+	}
+	if relaysCalls.Load() == 0 {
+		t.Fatalf("Share.Relays was not called; stderr=%q", app.Stderr.(*bytes.Buffer).String())
+	}
 	if mirrorHits.Load() != 0 {
 		t.Fatalf("directory mirror fetches = %d, want 0", mirrorHits.Load())
 	}
 	if frontendHits.Load() != 0 {
 		t.Fatalf("frontend HEAD probes = %d, want 0", frontendHits.Load())
+	}
+	if communityHits.Load() != 0 {
+		t.Fatalf("community bootstrap pulls = %d, want 0", communityHits.Load())
 	}
 	// Scoping must not mutate the cached base network config.
 	if len(baseNetwork.Directory.Mirrors) != 1 || baseNetwork.LinkHost != frontend.URL || len(baseNetwork.BootstrapNodes) != 1 {
@@ -133,14 +155,20 @@ func TestShareConfiguredRelaysOnlySkipsUnsolicitedNetworkProbes(t *testing.T) {
 }
 
 func TestGetDirectRelaySkipsUnsolicitedNetworkProbes(t *testing.T) {
-	var frontendHits, mirrorHits atomic.Int32
+	var frontendHits, mirrorHits, communityHits atomic.Int32
+	var loadNetworkCalls, dialCalls atomic.Int32
 	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		frontendHits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer frontend.Close()
+	bootstrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		communityHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer bootstrap.Close()
 
-	baseNetwork := signedTestNetworkConfig(t, frontend.URL, func(*http.Request) ([]byte, error) {
+	baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, func(*http.Request) ([]byte, error) {
 		mirrorHits.Add(1)
 		return nil, errors.New("unexpected mirror fetch")
 	})
@@ -163,21 +191,99 @@ func TestGetDirectRelaySkipsUnsolicitedNetworkProbes(t *testing.T) {
 		Stdout: &bytes.Buffer{},
 		Stderr: &bytes.Buffer{},
 		loadNetwork: func() (*networkconfig.Config, error) {
+			loadNetworkCalls.Add(1)
 			return baseNetwork, nil
 		},
 		receiverDial: func(context.Context, engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+			dialCalls.Add(1)
 			return nil, errors.New("stop dial")
 		},
 	}
 	t.Cleanup(app.closeTerminalOutput)
 
-	_ = app.Run(t.Context(), []string{"get", "-o", t.TempDir(), "--wait", "10ms", rawLink})
-
+	code := app.Run(t.Context(), []string{"get", "-o", t.TempDir(), "--wait-timeout", "10ms", rawLink})
+	if code == ExitUsage {
+		t.Fatalf("get exited with ExitUsage: stderr=%q", app.Stderr.(*bytes.Buffer).String())
+	}
+	if loadNetworkCalls.Load() != 1 {
+		t.Fatalf("loadNetwork calls = %d, want 1", loadNetworkCalls.Load())
+	}
+	if dialCalls.Load() == 0 {
+		t.Fatalf("receiverDial was not called; stderr=%q", app.Stderr.(*bytes.Buffer).String())
+	}
 	if mirrorHits.Load() != 0 {
 		t.Fatalf("directory mirror fetches = %d, want 0", mirrorHits.Load())
 	}
 	if frontendHits.Load() != 0 {
 		t.Fatalf("frontend HEAD probes = %d, want 0", frontendHits.Load())
+	}
+	if communityHits.Load() != 0 {
+		t.Fatalf("community bootstrap pulls = %d, want 0", communityHits.Load())
+	}
+}
+
+func TestGetAliasLinkSkipsFrontendsAndCommunityProbes(t *testing.T) {
+	var frontendHits, communityHits atomic.Int32
+	var loadNetworkCalls, dialCalls atomic.Int32
+	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		frontendHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer frontend.Close()
+	bootstrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		communityHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer bootstrap.Close()
+
+	baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, func(*http.Request) ([]byte, error) {
+		return nil, errors.New("offline mirror")
+	})
+
+	senderKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{10}, 32))
+	capability, err := link.NewSenderAuthenticated(
+		bytes.Repeat([]byte{3}, 16),
+		senderKey.Public().(ed25519.PublicKey),
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability.NodeAliases = []string{"jp1"}
+	rawLink, err := capability.URL("http://127.0.0.1:18080")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := &App{
+		Stdout: &bytes.Buffer{},
+		Stderr: &bytes.Buffer{},
+		loadNetwork: func() (*networkconfig.Config, error) {
+			loadNetworkCalls.Add(1)
+			return baseNetwork, nil
+		},
+		receiverDial: func(context.Context, engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+			dialCalls.Add(1)
+			return nil, errors.New("stop dial")
+		},
+	}
+	t.Cleanup(app.closeTerminalOutput)
+
+	code := app.Run(t.Context(), []string{"get", "-o", t.TempDir(), "--wait-timeout", "10ms", rawLink})
+	if code == ExitUsage {
+		t.Fatalf("get exited with ExitUsage: stderr=%q", app.Stderr.(*bytes.Buffer).String())
+	}
+	if loadNetworkCalls.Load() != 1 {
+		t.Fatalf("loadNetwork calls = %d, want 1", loadNetworkCalls.Load())
+	}
+	if dialCalls.Load() == 0 {
+		t.Fatalf("receiverDial was not called; stderr=%q", app.Stderr.(*bytes.Buffer).String())
+	}
+	if frontendHits.Load() != 0 {
+		t.Fatalf("frontend HEAD probes = %d, want 0", frontendHits.Load())
+	}
+	if communityHits.Load() != 0 {
+		t.Fatalf("community bootstrap pulls = %d, want 0", communityHits.Load())
 	}
 }
 
@@ -186,8 +292,8 @@ func TestReceiveNetworkScopePreservesAliasDirectoryAndSkipsFrontends(t *testing.
 		link:         link.Link{NodeAliases: []string{"jp1"}},
 		connectivity: engine.ConnectivityAuto,
 	})
-	if !aliasScope.disableFrontends || aliasScope.disableDirectory || aliasScope.disableCommunity {
-		t.Fatalf("alias auto scope = %+v, want disableFrontends=true only", aliasScope)
+	if !aliasScope.disableFrontends || aliasScope.disableDirectory || !aliasScope.disableCommunity {
+		t.Fatalf("alias auto scope = %+v, want disableFrontends+disableCommunity with directory enabled", aliasScope)
 	}
 
 	aliasRelayOnly := receiveNetworkScope(receiveRequest{
@@ -195,7 +301,7 @@ func TestReceiveNetworkScopePreservesAliasDirectoryAndSkipsFrontends(t *testing.
 		connectivity: engine.ConnectivityRelayOnly,
 	})
 	if !aliasRelayOnly.disableFrontends || aliasRelayOnly.disableDirectory || !aliasRelayOnly.disableCommunity {
-		t.Fatalf("alias relay-only scope = %+v, want disableFrontends+disableCommunity", aliasRelayOnly)
+		t.Fatalf("alias relay-only scope = %+v, want disableFrontends+disableCommunity with directory enabled", aliasRelayOnly)
 	}
 
 	directScope := receiveNetworkScope(receiveRequest{
@@ -204,6 +310,54 @@ func TestReceiveNetworkScopePreservesAliasDirectoryAndSkipsFrontends(t *testing.
 	})
 	if !directScope.disableFrontends || !directScope.disableDirectory || !directScope.disableCommunity {
 		t.Fatalf("direct scope = %+v, want all background probes disabled", directScope)
+	}
+}
+
+func TestShareNetworkScope(t *testing.T) {
+	candidate := relayprofile.Candidate{PublicURL: "ws://127.0.0.1:18080/v2/ws"}
+	cases := []struct {
+		name string
+		req  shareRequest
+		want applicationNetworkScope
+	}{
+		{
+			name: "planned keeps full network",
+			req:  shareRequest{relayIntent: relayprofile.Plan([]relayprofile.Candidate{candidate})},
+			want: applicationNetworkScope{},
+		},
+		{
+			name: "explicit without front-url keeps frontends",
+			req:  shareRequest{relayIntent: relayprofile.UseExplicit([]relayprofile.Candidate{candidate})},
+			want: applicationNetworkScope{disableDirectory: true, disableCommunity: true},
+		},
+		{
+			name: "explicit with front-url disables all background probes",
+			req: shareRequest{
+				relayIntent: relayprofile.UseExplicit([]relayprofile.Candidate{candidate}),
+				link:        shareLinkPresentation{frontURL: "http://127.0.0.1:18080"},
+			},
+			want: applicationNetworkScope{disableDirectory: true, disableCommunity: true, disableFrontends: true},
+		},
+		{
+			name: "configured-only without front-url keeps frontends",
+			req:  shareRequest{relayIntent: relayprofile.OnlyConfigured([]relayprofile.Candidate{candidate})},
+			want: applicationNetworkScope{disableDirectory: true, disableCommunity: true},
+		},
+		{
+			name: "configured-only with front-url disables all background probes",
+			req: shareRequest{
+				relayIntent: relayprofile.OnlyConfigured([]relayprofile.Candidate{candidate}),
+				link:        shareLinkPresentation{frontURL: "http://127.0.0.1:18080"},
+			},
+			want: applicationNetworkScope{disableDirectory: true, disableCommunity: true, disableFrontends: true},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shareNetworkScope(tc.req); got != tc.want {
+				t.Fatalf("shareNetworkScope() = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

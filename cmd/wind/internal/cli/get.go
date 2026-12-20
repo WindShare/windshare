@@ -516,16 +516,17 @@ func parseBareTimeoutSeconds(value string) (time.Duration, error) {
 
 func receiveNetworkScope(request receiveRequest) applicationNetworkScope {
 	scope := applicationNetworkScope{
-		// Receive commands never format share links.
+		// Receive commands never format share links or use community nodes as
+		// relays; official directory snapshots already supply STUN, and
+		// disabling frontends clears LinkHost/BackupEntry which
+		// community.(*Pool).warm requires for its Origin.
 		disableFrontends: true,
+		disableCommunity: true,
 	}
 	if len(request.link.NodeAliases) == 0 {
-		// Direct relay URLs need no directory mirror refresh or community relay
-		// discovery; local verified trust still serves ICE and alias retirement.
+		// Direct relay URLs need no directory mirror refresh; local verified
+		// trust still serves ICE and alias retirement.
 		scope.disableDirectory = true
-		scope.disableCommunity = true
-	} else if request.connectivity == engine.ConnectivityRelayOnly {
-		scope.disableCommunity = true
 	}
 	return scope
 }
