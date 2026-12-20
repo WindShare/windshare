@@ -4,6 +4,7 @@ use crate::{
     console::{Client, Console, database, passwords::PasswordAction},
     node::{Identity, access::Service},
 };
+use futures_util::FutureExt;
 use hyper::{Method, StatusCode};
 use rusqlite::Connection;
 use serde_json::json;
@@ -309,6 +310,18 @@ async fn password_budget_caps_active_and_queued_work_and_isolates_lanes() {
     assert_eq!(budget.available_permits(PasswordLane::Public), (2, 4));
 }
 
+fn saturate_public(console: &Console) -> Vec<AdmittedPasswordWork> {
+    (0..MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES)
+        .map(|_| {
+            console
+                .0
+                .password_budget
+                .try_admit(PasswordLane::Public, "login")
+                .unwrap()
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn saturated_public_lane_returns_server_busy_without_spending_login_quota() {
     let (_dir, identity, console) = open_console();
@@ -325,18 +338,7 @@ async fn saturated_public_lane_returns_server_busy_without_spending_login_quota(
         .unwrap();
     assert_eq!(init.status, StatusCode::OK);
 
-    // Hold all 6 public in-flight slots.
-    let mut full_load = Vec::new();
-    for _ in 0..MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES {
-        full_load.push(
-            console
-                .0
-                .password_budget
-                .try_admit(PasswordLane::Public, "login")
-                .unwrap(),
-        );
-    }
-
+    let full_load = saturate_public(&console);
     // Repeated load-shed logins return 503 server_busy and never burn source or node quota.
     for _ in 0..15 {
         let busy = console
@@ -389,17 +391,26 @@ async fn saturated_public_lane_returns_server_busy_without_spending_login_quota(
     }
     assert_eq!(attempts_for_scope(&console, "login"), 12);
 
-    // Even when the public lane is saturated again, a caller already over 12/min gets 429 slow_down, not 503.
-    let mut full_again = Vec::new();
-    for _ in 0..MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES {
-        full_again.push(
-            console
-                .0
-                .password_budget
-                .try_admit(PasswordLane::Public, "login")
-                .unwrap(),
-        );
-    }
+    // When the public lane is saturated again, overload sheds lock-free before DB rate checks;
+    // once capacity frees, the caller still receives 429 slow_down with exact remaining window.
+    let full_again = saturate_public(&console);
+    let busy_again = console
+        .run_password_with_clock(
+            PasswordAction::Login,
+            json!({"password": "owner-password-123"}),
+            String::new(),
+            source.clone(),
+            || Ok(500),
+        )
+        .await
+        .unwrap();
+    assert_eq!(busy_again.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        busy_again.body,
+        json!({"error": "server_busy", "retry_after_ms": PASSWORD_BUSY_RETRY_MS})
+    );
+    drop(full_again);
+
     let limited = console
         .run_password_with_clock(
             PasswordAction::Login,
@@ -413,7 +424,34 @@ async fn saturated_public_lane_returns_server_busy_without_spending_login_quota(
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited.body["error"], "slow_down");
     assert_eq!(limited.body["retry_after_ms"], 300 + WINDOW_MS - 500);
-    drop(full_again);
+}
+
+#[tokio::test]
+async fn saturated_public_login_sheds_without_waiting_for_db_lock() {
+    let (_dir, _identity, console) = open_console();
+    let source = ClientSource::Resolved(Ipv4Addr::LOCALHOST.into());
+    let full_load = saturate_public(&console);
+    {
+        let _db = console.lock_db().unwrap();
+        let reply = console
+            .run_password_with_clock(
+                PasswordAction::Login,
+                json!({"password": "owner-password-123"}),
+                String::new(),
+                source,
+                || Ok(200),
+            )
+            .now_or_never()
+            .expect("saturated login must shed before spawn_blocking or SQLite mutex")
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            reply.body,
+            json!({"error": "server_busy", "retry_after_ms": PASSWORD_BUSY_RETRY_MS})
+        );
+    }
+    assert_eq!(attempt_rows(&console), 0);
+    drop(full_load);
 }
 
 #[tokio::test]
@@ -530,16 +568,7 @@ async fn saturated_public_lane_never_blocks_privileged_initialize_or_password_ch
     let source = ClientSource::Resolved(Ipv4Addr::LOCALHOST.into());
 
     // Completely saturate the public login lane before initialization.
-    let mut public_load = Vec::new();
-    for _ in 0..MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES {
-        public_load.push(
-            console
-                .0
-                .password_budget
-                .try_admit(PasswordLane::Public, "login")
-                .unwrap(),
-        );
-    }
+    let public_load = saturate_public(&console);
 
     // Bootstrap initialization succeeds immediately on the privileged lane.
     let init = console

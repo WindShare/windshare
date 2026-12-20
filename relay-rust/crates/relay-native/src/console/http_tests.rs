@@ -47,13 +47,21 @@ async fn dropped_request_leaves_non_password_routes_unblocked_and_releases_permi
         .unwrap()
         .unwrap();
     assert_eq!(reply.body["error"], "uninitialized");
-    assert_eq!(
-        console
-            .0
-            .password_budget
-            .available_permits(PasswordLane::Public),
-        (2, 6)
-    );
+    // The dropped login worker holds its pre-admitted public permit until it wakes
+    // from `lock_db()` and observes cancellation; wait briefly for that release.
+    let deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
+    while console
+        .0
+        .password_budget
+        .available_permits(PasswordLane::Public)
+        != (2, 6)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for dropped login worker to release public permit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]

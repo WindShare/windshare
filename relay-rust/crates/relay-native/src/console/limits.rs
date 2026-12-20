@@ -6,9 +6,10 @@ use windshare_relay_access::source::{bucket_ip, hmac_sha256};
 use windshare_relay_console::{http::ConsoleError, text_id};
 
 const WINDOW_MS: u64 = 60_000;
-// Argon2id defaults to 19 MiB per hash/verify. Separate public and privileged
-// lanes keep unauthenticated login bursts bounded (~38 MiB peak) without
-// starving authenticated password changes or bootstrap initialization.
+// Argon2id defaults to 19 MiB per hash/verify. Separate public (2 concurrent,
+// ~38 MiB) and privileged (1 concurrent, ~19 MiB) lanes keep total concurrent
+// memory bounded (~57 MiB combined peak) while preventing unauthenticated
+// login bursts from starving password changes or bootstrap initialization.
 const MAX_CONCURRENT_PUBLIC_PASSWORD_HASHES: usize = 2;
 const MAX_IN_FLIGHT_PUBLIC_PASSWORD_HASHES: usize = 6;
 const MAX_CONCURRENT_PRIVILEGED_PASSWORD_HASHES: usize = 1;

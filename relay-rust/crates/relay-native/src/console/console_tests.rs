@@ -31,14 +31,13 @@ impl Console {
         match Route::new(method.clone(), path.parse()?) {
             Route::Password(action) => {
                 let caller = tokio_util::sync::CancellationToken::new();
-                let request = passwords::PasswordRequest {
-                    action,
+                let input = passwords::PasswordInput {
                     body,
                     session: client.session,
                     source: client.source,
                     caller: &caller,
                 };
-                self.password_request(&request, || Ok(now))
+                self.password_request(action, &input, || Ok(now))
             }
             Route::Direct(method, uri) => self.direct(&method, &uri, body, client, now, node),
         }
@@ -710,15 +709,18 @@ fn concurrent_password_rotation_rejects_stale_unlocked_login() {
         .unwrap();
     let login_body = json!({"password": "initial-owner-password"});
     let caller = tokio_util::sync::CancellationToken::new();
-    let stale_request = passwords::PasswordRequest {
-        action: passwords::PasswordAction::Login,
+    let stale_input = passwords::PasswordInput {
         body: &login_body,
         session: "",
         source: &LOCAL_SOURCE,
         caller: &caller,
     };
-    let passwords::AdmittedPassword { admitted, prepared } =
-        console.begin_password(&stale_request, || Ok(100)).unwrap();
+    let entry = console
+        .admit_password(passwords::PasswordAction::Login)
+        .unwrap();
+    let passwords::AdmittedPassword { admitted, prepared } = console
+        .begin_password(entry, &stale_input, || Ok(100))
+        .unwrap();
     assert_eq!(
         post(
             &console,

@@ -1,4 +1,7 @@
-//! Password endpoints validate and charge attempt limits inside a short SQLite
+//! Public login requests shed overload against `PasswordBudget` before entering
+//! `spawn_blocking` or SQLite; privileged password endpoints authenticate first
+//! so unauthenticated traffic cannot occupy the privileged lane. All password
+//! endpoints validate and charge attempt limits inside a short SQLite
 //! transaction, acquire bounded Argon2 compute permits asynchronously outside
 //! SQLite, and recheck state before committing. Because non-password endpoints
 //! run concurrently without waiting on Argon2, sessions or passwords can change
@@ -48,11 +51,27 @@ impl PasswordAction {
             Self::Change => "password_change",
         }
     }
+}
 
-    const fn lane(self) -> PasswordLane {
-        match self {
-            Self::Login => PasswordLane::Public,
-            Self::Initialize | Self::Change => PasswordLane::Privileged,
+/// Admission token authorizing a password endpoint to enter `begin_password`.
+///
+/// Encoding the public pre-admission permit in this enum makes it impossible to
+/// run login DB preparation without first shedding overload lock-free, while
+/// keeping privileged endpoints authenticated before acquiring their lane.
+pub(super) struct PasswordEntry(EntryKind);
+
+enum EntryKind {
+    Initialize,
+    Login(AdmittedPasswordWork),
+    Change,
+}
+
+impl PasswordEntry {
+    const fn action(&self) -> PasswordAction {
+        match self.0 {
+            EntryKind::Initialize => PasswordAction::Initialize,
+            EntryKind::Login(_) => PasswordAction::Login,
+            EntryKind::Change => PasswordAction::Change,
         }
     }
 }
@@ -227,8 +246,7 @@ fn resolve_password_reply(
     Ok(reply)
 }
 
-pub(super) struct PasswordRequest<'a> {
-    pub(super) action: PasswordAction,
+pub(super) struct PasswordInput<'a> {
     pub(super) body: &'a Value,
     pub(super) session: &'a str,
     pub(super) source: &'a ClientSource,
@@ -242,6 +260,26 @@ struct Completion<'a> {
 }
 
 impl Console {
+    pub(super) fn admit_password(
+        &self,
+        action: PasswordAction,
+    ) -> std::result::Result<PasswordEntry, ConsoleError> {
+        let kind = match action {
+            // Privileged actions authenticate inside SQLite before claiming
+            // privileged slots so unauthenticated traffic cannot starve admins.
+            PasswordAction::Initialize => EntryKind::Initialize,
+            PasswordAction::Change => EntryKind::Change,
+            // Shed unauthenticated login floods lock-free before spawn_blocking
+            // or contending on the shared console SQLite mutex.
+            PasswordAction::Login => EntryKind::Login(
+                self.0
+                    .password_budget
+                    .try_admit(PasswordLane::Public, action.operation())?,
+            ),
+        };
+        Ok(PasswordEntry(kind))
+    }
+
     pub(super) async fn run_password(
         &self,
         action: PasswordAction,
@@ -264,6 +302,10 @@ impl Console {
     where
         F: Fn() -> Result<u64> + Send + Sync + Clone + 'static,
     {
+        let entry = match self.admit_password(action) {
+            Ok(entry) => entry,
+            Err(error) => return resolve_password_reply(action, "begin", Err(error.into())),
+        };
         let caller = CancellationToken::new();
         let _cancel = caller.clone().drop_guard();
         let console = self.clone();
@@ -271,14 +313,13 @@ impl Console {
         let begin_caller = caller.clone();
         let begin_now = now.clone();
         let begin = tokio::task::spawn_blocking(move || {
-            let request = PasswordRequest {
-                action,
+            let input = PasswordInput {
                 body: &body,
                 session: &begin_session,
                 source: &source,
                 caller: &begin_caller,
             };
-            console.begin_password(&request, begin_now)
+            console.begin_password(entry, &input, begin_now)
         })
         .await?;
         let AdmittedPassword { admitted, prepared } = match begin {
@@ -303,33 +344,41 @@ impl Console {
     #[cfg(test)]
     pub(super) fn password_request(
         &self,
-        request: &PasswordRequest<'_>,
+        action: PasswordAction,
+        input: &PasswordInput<'_>,
         now: impl Fn() -> Result<u64>,
     ) -> Result<Reply> {
-        self.password_request_with(request, now, PreparedPassword::compute)
+        self.password_request_with(action, input, now, PreparedPassword::compute)
     }
 
     #[cfg(test)]
     fn password_request_with(
         &self,
-        request: &PasswordRequest<'_>,
+        action: PasswordAction,
+        input: &PasswordInput<'_>,
         now: impl Fn() -> Result<u64>,
         compute: impl FnOnce(PreparedPassword) -> Result<ComputedPassword>,
     ) -> Result<Reply> {
-        let AdmittedPassword { admitted, prepared } = match self.begin_password(request, &now) {
-            Ok(admitted) => admitted,
-            Err(error) => return resolve_password_reply(request.action, "begin", Err(error)),
+        ensure_caller_active(input.caller, action, "begin")?;
+        let entry = match self.admit_password(action) {
+            Ok(entry) => entry,
+            Err(error) => return resolve_password_reply(action, "begin", Err(error.into())),
         };
-        let slot = match admitted.try_acquire_sync(request.action.operation()) {
+        let AdmittedPassword { admitted, prepared } = match self.begin_password(entry, input, &now)
+        {
+            Ok(admitted) => admitted,
+            Err(error) => return resolve_password_reply(action, "begin", Err(error)),
+        };
+        let slot = match admitted.try_acquire_sync(action.operation()) {
             Ok(slot) => slot,
             Err(error) => {
-                return resolve_password_reply(request.action, "begin", Err(error.into()));
+                return resolve_password_reply(action, "begin", Err(error.into()));
             }
         };
         let completion = Completion {
-            action: request.action,
-            session: request.session,
-            caller: request.caller,
+            action,
+            session: input.session,
+            caller: input.caller,
         };
         self.complete_password(&completion, prepared, slot, now, compute)
     }
@@ -377,44 +426,44 @@ impl Console {
 
     pub(super) fn begin_password(
         &self,
-        request: &PasswordRequest<'_>,
+        entry: PasswordEntry,
+        input: &PasswordInput<'_>,
         now: impl FnOnce() -> Result<u64>,
     ) -> Result<AdmittedPassword> {
-        ensure_caller_active(request.caller, request.action, "begin")?;
+        let action = entry.action();
+        ensure_caller_active(input.caller, action, "begin")?;
         let mut db = self.lock_db()?;
-        ensure_caller_active(request.caller, request.action, "begin")?;
+        ensure_caller_active(input.caller, action, "begin")?;
         let tx = db.transaction()?;
         let now = now()?;
         database::cleanup(&tx, now)?;
         let limiter = Limiter {
-            source: request.source,
+            source: input.source,
             key: &self.0.source_key,
         };
-        let admitted_password = match request.action {
-            PasswordAction::Initialize => {
+        let admitted_password = match entry.0 {
+            EntryKind::Initialize => {
                 if sessions::initialized(&tx)?
-                    || Digest::of(required_str(request.body, "token")?.as_bytes())
-                        != self.0.bootstrap
+                    || Digest::of(required_str(input.body, "token")?.as_bytes()) != self.0.bootstrap
                 {
                     return Err(ConsoleError::forbidden("initialization_consumed").into());
                 }
-                let new_password =
-                    ValidatedPassword::parse(required_str(request.body, "password")?)?;
+                let new_password = ValidatedPassword::parse(required_str(input.body, "password")?)?;
                 let admitted = self
                     .0
                     .password_budget
-                    .try_admit(request.action.lane(), request.action.operation())?;
+                    .try_admit(PasswordLane::Privileged, action.operation())?;
                 AdmittedPassword {
                     admitted,
                     prepared: PreparedPassword::Initialize { new_password },
                 }
             }
-            PasswordAction::Login => {
+            EntryKind::Login(admitted) => {
                 let Some(stored_hash) = stored_password(&tx)? else {
                     return Err(ConsoleError::unauthorized("uninitialized").into());
                 };
                 // Reject malformed payloads before checking source headers or login limits.
-                let password = required_str(request.body, "password")?;
+                let password = required_str(input.body, "password")?;
                 let charge = limiter.prepare(&tx, Operation::Login, now)?;
                 // Charge oversized passwords without occupying an Argon2 compute slot.
                 if password.len() > MAX_PASSWORD {
@@ -422,10 +471,6 @@ impl Console {
                     tx.commit()?;
                     return Err(ConsoleError::unauthorized("invalid_password").into());
                 }
-                let admitted = self
-                    .0
-                    .password_budget
-                    .try_admit(request.action.lane(), request.action.operation())?;
                 charge.commit(&tx)?;
                 AdmittedPassword {
                     admitted,
@@ -435,10 +480,10 @@ impl Console {
                     },
                 }
             }
-            PasswordAction::Change => {
-                require_session(&tx, request.session, now)?;
-                let current = required_str(request.body, "current_password")?;
-                let next = ValidatedPassword::parse(required_str(request.body, "new_password")?)?;
+            EntryKind::Change => {
+                require_session(&tx, input.session, now)?;
+                let current = required_str(input.body, "current_password")?;
+                let next = ValidatedPassword::parse(required_str(input.body, "new_password")?)?;
                 let charge = limiter.prepare(&tx, Operation::PasswordChange, now)?;
                 let Some(stored_hash) =
                     stored_password(&tx)?.filter(|_| current.len() <= MAX_PASSWORD)
@@ -450,7 +495,7 @@ impl Console {
                 let admitted = self
                     .0
                     .password_budget
-                    .try_admit(request.action.lane(), request.action.operation())?;
+                    .try_admit(PasswordLane::Privileged, action.operation())?;
                 charge.commit(&tx)?;
                 AdmittedPassword {
                     admitted,
