@@ -1,7 +1,7 @@
 use super::{
     CommunityNoticeState, NetworkSettingsState, SettingsSetupBanner,
     dialog_host::{
-        DialogCloseAction, DialogFeedback, dialog_close_action, operation_display,
+        DialogCloseAction, DialogFeedback, TrackedSetup, dialog_close_action, operation_display,
         other_running_for_model, revocation_pending_for,
     },
     relay_removed_toast, settings_setup_banner, settings_visible_setup,
@@ -300,12 +300,13 @@ fn rejected_setup_keeps_its_failure_while_an_earlier_revocation_is_pending() {
         let Some(SetupSettlement::Failed(error)) = model.setup_settlement(id) else {
             panic!("expected failed settlement for {id}");
         };
-        DialogFeedback::from_failure(&model.setup, id, error)
+        let tracked = TrackedSetup::by_id(id.into());
+        DialogFeedback::from_failure(&model.setup, tracked, error)
     };
 
     assert!(matches!(
         feedback("setup:2"),
-        DialogFeedback::Failure(error) if *error == rejected
+        DialogFeedback::Failure { error, relay: None } if *error == rejected
     ));
     let DialogFeedback::RevocationPending { setup_id } = feedback("setup:1") else {
         panic!("the original setup must still offer revocation");
@@ -344,9 +345,12 @@ fn paused_pairing_does_not_hide_another_setup_rejection() {
     let Some(SetupSettlement::Failed(error)) = model.setup_settlement("setup:2") else {
         panic!("expected the new request's rejection");
     };
+    let relay_b = "https://b.invalid";
+    let tracked = TrackedSetup::relay("setup:2".into(), RelayOperation::AddProfile, relay_b.into());
     assert!(matches!(
-        DialogFeedback::from_failure(&model.setup, "setup:2", error),
-        DialogFeedback::Failure(error) if *error == rejected
+        DialogFeedback::from_failure(&model.setup, tracked, error),
+        DialogFeedback::Failure { error, relay: Some(target) }
+            if *error == rejected && target.url == relay_b && target.operation == RelayOperation::AddProfile
     ));
     let settings = NetworkSettingsState {
         inline_request_id: Some("setup:2".into()),

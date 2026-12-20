@@ -15,22 +15,69 @@ use windshare_host::{
 };
 use windshare_ui::Icon;
 
+pub(super) struct RelayTarget {
+    pub operation: RelayOperation,
+    pub url: String,
+}
+
+pub(super) struct TrackedSetup {
+    id: String,
+    relay: Option<RelayTarget>,
+}
+
+impl TrackedSetup {
+    pub(super) const fn by_id(id: String) -> Self {
+        Self { id, relay: None }
+    }
+
+    pub(super) const fn relay(id: String, operation: RelayOperation, url: String) -> Self {
+        Self {
+            id,
+            relay: Some(RelayTarget { operation, url }),
+        }
+    }
+
+    fn failure_target(self, setup: &Setup, error: &Failure) -> Option<RelayTarget> {
+        // Saved configuration errors affect every relay, even after editing the address.
+        if error.config_failure.is_some() {
+            return None;
+        }
+        // A reopened dialog may only have the request ID until the host accepts it.
+        self.relay.or_else(|| {
+            let ctx = setup
+                .context()
+                .filter(|ctx| ctx.id == self.id && !ctx.relay_url.is_empty())?;
+            Some(RelayTarget {
+                operation: ctx.relay_operation?,
+                url: ctx.relay_url.clone(),
+            })
+        })
+    }
+}
+
 pub(super) enum DialogFeedback {
     Notice(Text),
-    Failure(Box<Failure>),
-    RevocationPending { setup_id: String },
+    Failure {
+        error: Box<Failure>,
+        relay: Option<RelayTarget>,
+    },
+    RevocationPending {
+        setup_id: String,
+    },
 }
 
 impl DialogFeedback {
-    pub(super) fn from_failure(setup: &Setup, setup_id: &str, error: &Failure) -> Self {
+    pub(super) fn from_failure(setup: &Setup, request: TrackedSetup, error: &Failure) -> Self {
         // A rejected command leaves the previous setup intact. Its recovery
         // actions apply only to the request that owns that setup.
-        if revocation_pending_for(setup, setup_id) {
-            Self::RevocationPending {
-                setup_id: setup_id.to_owned(),
-            }
-        } else {
-            Self::Failure(Box::new(error.clone()))
+        if revocation_pending_for(setup, &request.id) {
+            return Self::RevocationPending {
+                setup_id: request.id,
+            };
+        }
+        Self::Failure {
+            error: Box::new(error.clone()),
+            relay: request.failure_target(setup, error),
         }
     }
 }
@@ -61,13 +108,9 @@ impl SetupDialog {
         let Some(pairing) = self.setup(cx).resumable_pairing() else {
             return RelayAction::Connect;
         };
-        if self.operation_id() != pairing.operation_id
-            || self.relay.read(cx).value().trim() != pairing.relay_url
-            || !matches!(self.page, SetupPage::Relay(op) if Some(op) == pairing.relay_operation)
+        if !self.matches_setup_relay(pairing, cx)
+            || self.access_key.read(cx).value().trim().is_empty()
         {
-            return RelayAction::Connect;
-        }
-        if self.access_key.read(cx).value().trim().is_empty() {
             return RelayAction::Connect;
         }
         RelayAction::ReplacePairing(pairing.id.clone())
@@ -106,15 +149,17 @@ impl SetupDialog {
                     let host = host.clone();
                     let operation_id = operation_id.clone();
                     self.feedback = None;
-                    self.in_flight_id = Some(host.update(cx, |host, cx| {
+                    // A rejection may leave the previous relay in the host snapshot.
+                    let id = host.update(cx, |host, cx| {
                         host.submit_relay_setup(
                             &operation_id,
                             relay_operation,
-                            relay_url,
+                            relay_url.clone(),
                             access,
                             cx,
                         )
-                    }));
+                    });
+                    self.in_flight = Some(TrackedSetup::relay(id, relay_operation, relay_url));
                 }
             }
             SetupPage::ReceiverSite => {
@@ -150,9 +195,10 @@ impl SetupDialog {
         let host = host.clone();
         let operation_id = operation_id.clone();
         self.feedback = None;
-        self.in_flight_id = Some(host.update(cx, |host, cx| {
+        let id = host.update(cx, |host, cx| {
             host.submit_preference(&operation_id, edit, cx)
-        }));
+        });
+        self.in_flight = Some(TrackedSetup::by_id(id));
         cx.notify();
     }
 
@@ -190,7 +236,7 @@ impl SetupDialog {
             return;
         }
         if host.update(cx, |host, cx| host.cancel_setup(setup_id, cx)) {
-            self.in_flight_id = Some(setup_id.to_owned());
+            self.in_flight = Some(TrackedSetup::by_id(setup_id.to_owned()));
         }
         cx.notify();
     }
@@ -208,7 +254,7 @@ impl SetupDialog {
         };
         let host = host.clone();
         if host.update(cx, |host, cx| host.guest_setup(&setup_id, cx)) {
-            self.in_flight_id = Some(setup_id);
+            self.in_flight = Some(TrackedSetup::by_id(setup_id));
         }
         cx.notify();
     }
@@ -335,37 +381,37 @@ impl SetupDialog {
     }
 
     fn settle_in_flight(&mut self, model: &Model, cx: &mut Context<Self>) -> bool {
-        let Some(tracked) = self.in_flight_id.as_deref() else {
+        let Some(tracked) = self.in_flight.take() else {
             return false;
         };
-        match model.setup_settlement(tracked) {
+        match model.setup_settlement(&tracked.id) {
             Some(SetupSettlement::Finished) => {
-                self.in_flight_id = None;
                 self.clear_access_key(cx);
                 self.page = SetupPage::Selection;
                 self.feedback = setup_finished_feedback(model).map(DialogFeedback::Notice);
                 true
             }
             Some(SetupSettlement::Cancelled) => {
-                self.in_flight_id = None;
                 self.clear_access_key(cx);
                 self.feedback = Some(DialogFeedback::Notice(Text::SetupCancelled));
                 false
             }
             Some(SetupSettlement::Failed(error)) => {
-                self.feedback = Some(DialogFeedback::from_failure(&model.setup, tracked, error));
                 tracing::debug!(
                     event = "desktop.setup_dialog_failed",
                     session_id = ?model.session_id,
-                    setup_id = tracked,
+                    setup_id = %tracked.id,
                     host_setup_id = model.setup.context().map(|ctx| ctx.id.as_str()),
                     error_code = %error.code,
-                    retry_revocation = matches!(self.feedback, Some(DialogFeedback::RevocationPending { .. })),
+                    retry_revocation = revocation_pending_for(&model.setup, &tracked.id),
                 );
-                self.in_flight_id = None;
+                self.feedback = Some(DialogFeedback::from_failure(&model.setup, tracked, error));
                 false
             }
-            None => false,
+            None => {
+                self.in_flight = Some(tracked);
+                false
+            }
         }
     }
 }
