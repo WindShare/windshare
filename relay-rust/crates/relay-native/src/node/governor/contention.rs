@@ -1,8 +1,5 @@
 use super::{PrioritySpan, TICK};
-use std::{
-    collections::BTreeMap,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 use windshare_relay_access::{AccountId, Attribution, Issuer, Principal, entitlement::Class};
 
@@ -10,8 +7,10 @@ use windshare_relay_access::{AccountId, Attribution, Issuer, Principal, entitlem
 mod episode;
 use episode::{Episode, Output, Turn};
 
-// After an unobserved outage, fresh grants cannot attest to earlier competition.
-const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(1);
+// A backlogged scheduler keeps sampling even during long account rotations.
+// An entire qualification period with no observation cannot prove service.
+const QUALIFY_MS: u64 = 150;
+const OBSERVATION_TIMEOUT: Duration = Duration::from_millis(QUALIFY_MS);
 // Ignore wall-clock read jitter when projecting adjacent monotonic intervals.
 const CLOCK_DRIFT_TOLERANCE: Duration = Duration::from_millis(25);
 
@@ -33,6 +32,7 @@ impl Sample {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pressure {
     Saturated,
+    Refill,
     Handoff,
     Idle,
 }
@@ -105,8 +105,18 @@ impl Grants {
         }
     }
 
-    pub(super) fn finish(&mut self) -> PublicTurn<'_> {
-        if !self.public {
+    pub(super) const fn handoff(&self) -> Pressure {
+        if self.public {
+            Pressure::Refill
+        } else {
+            Pressure::Handoff
+        }
+    }
+
+    pub(super) fn finish(&mut self, contenders: &[AccountId]) -> PublicTurn<'_> {
+        // Dropping the last competitor may immediately unblock a grant. That
+        // uncontested grant cannot retrospectively turn queueing into service.
+        if !self.public || contenders.is_empty() {
             return PublicTurn::Waiting;
         }
         self.priority.sort_unstable();
@@ -131,36 +141,62 @@ impl PublicTurn<'_> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum ContentionWindow {
+    #[default]
+    Idle,
+    Saturated {
+        observed: Instant,
+    },
+    Handoff {
+        until: Instant,
+    },
+}
+
+impl ContentionWindow {
+    fn next(self, pressure: Pressure, now: Instant) -> Self {
+        let until = match (self, pressure) {
+            (_, Pressure::Saturated) => return Self::Saturated { observed: now },
+            (Self::Idle, _) | (_, Pressure::Idle) => return Self::Idle,
+            // A refill can consume the entire tick before any socket can write.
+            // Start the handoff at dispatch, once. Subsequent writes cannot
+            // renew it without fresh evidence of bandwidth pressure.
+            (Self::Saturated { observed }, Pressure::Refill)
+                if now.duration_since(observed) < OBSERVATION_TIMEOUT =>
+            {
+                now + TICK
+            }
+            (Self::Saturated { observed }, _) => observed + TICK,
+            (Self::Handoff { until }, _) => until,
+        };
+        if now < until {
+            Self::Handoff { until }
+        } else {
+            Self::Idle
+        }
+    }
+
+    fn confirmed_until(self, now: Instant) -> Instant {
+        match self {
+            Self::Saturated { observed } if now.duration_since(observed) >= OBSERVATION_TIMEOUT => {
+                observed + TICK
+            }
+            Self::Handoff { until } => until.min(now),
+            Self::Idle | Self::Saturated { .. } => now,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Episodes {
     anchor: Option<Sample>,
-    handoff_until: Option<Instant>,
-    last_saturated: Option<Instant>,
-    accounts: BTreeMap<AccountId, Episode>,
+    window: ContentionWindow,
+    accounts: Vec<(AccountId, Episode)>,
 }
 
 impl Episodes {
-    fn handoff_deadline(&self, now: Instant) -> Option<Instant> {
-        self.last_saturated
-            .map(|last| last + TICK)
-            .filter(|&deadline| now < deadline)
-    }
-
-    fn confirmed_until(&self, now: Instant) -> Instant {
-        if let Some(last) = self.last_saturated
-            && now.duration_since(last) >= OBSERVATION_TIMEOUT
-        {
-            return last + TICK;
-        }
-        self.handoff_until.map_or(now, |deadline| deadline.min(now))
-    }
-
     pub(super) fn needs_candidates(&self, pressure: Pressure, now: Instant) -> bool {
-        match pressure {
-            Pressure::Saturated => true,
-            Pressure::Handoff => self.handoff_deadline(now).is_some(),
-            Pressure::Idle => false,
-        }
+        !matches!(self.window.next(pressure, now), ContentionWindow::Idle)
     }
 
     // Project an uninterrupted transfer from one anchor so clock-read jitter
@@ -186,32 +222,49 @@ impl Episodes {
         debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
     ) {
         let at = self.project(at);
-        let end = self.confirmed_until(at.monotonic);
-        self.handoff_until = None;
-        match pressure {
-            Pressure::Saturated if !accounts.is_empty() => self.last_saturated = Some(at.monotonic),
-            Pressure::Handoff if !accounts.is_empty() => {
-                self.handoff_until = self.handoff_deadline(at.monotonic);
-            }
-            _ => self.last_saturated = None,
-        }
+        let end = self.window.confirmed_until(at.monotonic);
+        self.window = if accounts.is_empty() {
+            ContentionWindow::Idle
+        } else {
+            self.window.next(pressure, at.monotonic)
+        };
         let mut output = Output { emitted, debit };
-        self.accounts.retain(|&account, episode| {
-            let service = turn.for_account(account);
-            episode.confirm(account, at, end, service, &mut output);
-            let competing = match pressure {
-                Pressure::Saturated => true,
-                Pressure::Handoff => self.handoff_until.is_some() && episode.active(),
-                Pressure::Idle => false,
-            } && accounts.binary_search(&account).is_ok();
-            episode.update(at.monotonic, competing, service, output.emitted)
-        });
-        if pressure == Pressure::Saturated {
-            for &account in accounts {
-                self.accounts
-                    .entry(account)
-                    .or_insert_with(|| Episode::start(at.monotonic, turn.for_account(account)));
+        // Both slices are in account order. Most frames preserve membership,
+        // so a linear walk avoids a tree lookup for every account on every poll.
+        let mut matched = 0;
+        let mut remaining = accounts;
+        self.accounts.retain_mut(|(id, episode)| {
+            while remaining.first().is_some_and(|next| next < id) {
+                remaining = &remaining[1..];
             }
+            let participating = remaining.first() == Some(id);
+            if participating {
+                remaining = &remaining[1..];
+                matched += 1;
+            }
+            let competing = participating
+                && match self.window {
+                    ContentionWindow::Saturated { .. } => true,
+                    ContentionWindow::Handoff { .. } => episode.active(),
+                    ContentionWindow::Idle => false,
+                };
+            episode.observe(*id, at, end, turn.for_account(*id), competing, &mut output)
+        });
+        if matched < accounts.len() && matches!(self.window, ContentionWindow::Saturated { .. }) {
+            // Search the sorted prefix only. The candidates are already unique.
+            let known = self.accounts.len();
+            for &account in accounts {
+                if self.accounts[..known]
+                    .binary_search_by_key(&account, |entry| entry.0)
+                    .is_err()
+                {
+                    self.accounts.push((
+                        account,
+                        Episode::start(at.monotonic, turn.for_account(account)),
+                    ));
+                }
+            }
+            self.accounts.sort_unstable_by_key(|entry| entry.0);
         }
     }
 
@@ -222,10 +275,10 @@ impl Episodes {
         debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
     ) {
         let at = self.project(at);
-        let end = self.confirmed_until(at.monotonic);
+        let end = self.window.confirmed_until(at.monotonic);
         let mut output = Output { emitted, debit };
-        for (&account, episode) in &mut self.accounts {
-            episode.confirm(account, at, end, Turn::Waiting, &mut output);
+        for (account, episode) in &mut self.accounts {
+            episode.confirm(*account, at, end, Turn::Waiting, &mut output);
             episode.publish(output.emitted);
         }
     }
@@ -251,7 +304,9 @@ impl Episodes {
 
     #[cfg(test)]
     pub(super) fn is_active(&self, account: AccountId) -> bool {
-        self.accounts.get(&account).is_some_and(Episode::active)
+        self.accounts
+            .iter()
+            .any(|(id, e)| *id == account && e.active())
     }
 }
 

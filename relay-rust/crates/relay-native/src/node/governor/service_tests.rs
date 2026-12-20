@@ -436,3 +436,6 @@ fn slow_rounds_still_count_while_other_accounts_take_their_turns() {
         assert_continuous(&transfer, 16_000);
     }
 }
+
+#[path = "continuity_tests.rs"]
+mod continuity_tests;

@@ -3,7 +3,7 @@ use super::handoff::{Destination, WriterId};
 use super::priority_ledger::PriorityLedger;
 use super::{
     Bandwidth, ClassChanges, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service,
-    WritePermit, WriteWindow,
+    TICK, WritePermit, WriteWindow,
 };
 use crate::config::SUBMITTED_DATA_FRAMES;
 use std::sync::atomic::Ordering;
@@ -31,6 +31,7 @@ struct Lane {
     writer: WriterId,
     heads: VecDeque<u64>,
     unclaimed: usize,
+    handoff_until: Option<Instant>,
     queued: bool,
 }
 
@@ -116,6 +117,7 @@ impl State {
                 writer,
                 heads: VecDeque::new(),
                 unclaimed: 0,
+                handoff_until: None,
                 queued: false,
             },
         );
@@ -249,11 +251,14 @@ impl State {
                     self.scheduler.withdraw(session);
                     (session, None)
                 }
+                // Full write windows can temporarily withdraw every head. They
+                // may bridge a contest but cannot establish new saturation.
+                Ok(None) if self.active_lanes.len() > 1 => break self.grants.handoff(),
                 Ok(None) => break Pressure::Idle,
                 Err(Unavailable::Bandwidth | Unavailable::Handoff { saturated: true }) => {
                     break Pressure::Saturated;
                 }
-                Err(Unavailable::Handoff { saturated: false }) => break Pressure::Handoff,
+                Err(Unavailable::Handoff { saturated: false }) => break self.grants.handoff(),
             };
             let id = self
                 .sessions
@@ -274,6 +279,7 @@ impl State {
                     .expect("live destination");
                 writer.grant(id, bytes, now);
                 if let Some((reporting, _)) = meter {
+                    lane.handoff_until = Some(now + TICK);
                     self.grants.record(lane.class, lane.attribution, reporting);
                 }
                 if caller != Some(lane.writer) {
@@ -298,7 +304,7 @@ impl State {
             at,
             pressure,
             accounts,
-            self.grants.finish(),
+            self.grants.finish(accounts),
             &mut self.pending_priority,
             |span, output| self.ledger.debit(span, output),
         );
@@ -306,18 +312,30 @@ impl State {
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
         self.candidates.clear();
-        for &id in &self.active_lanes {
-            let lane = &self.lanes[&id];
-            let writer = &self.writers[&lane.writer];
-            let writable = lane.heads.front().is_some_and(|&bytes| writer.fits(bytes));
-            // A recent unclaimed grant proves this writer was admissible before
-            // its window filled or its lookahead drained, regardless of class.
-            if writable || (lane.unclaimed != 0 && writer.recent_grant(id, now)) {
+        let mut consider = |lane: &Lane| {
+            // Taking a grant transfers its capacity reservation into WritePermit.
+            // Neither a full socket window nor the claim itself breaks service.
+            // Only another grant can renew the grace period for a blocked lane.
+            if lane.handoff_until.is_some_and(|until| now < until)
+                || lane
+                    .heads
+                    .front()
+                    .is_some_and(|&bytes| self.writers[&lane.writer].fits(bytes))
+            {
                 self.candidates.add(
                     lane.attribution.principal(lane.session.0),
                     lane.class,
                     issuer,
                 );
+            }
+        };
+        // A fully busy node can scan the lanes directly, while even a large
+        // idle population costs only the lookups for active flows.
+        if self.active_lanes.len() == self.lanes.len() {
+            self.lanes.values().for_each(consider);
+        } else {
+            for id in &self.active_lanes {
+                consider(&self.lanes[id]);
             }
         }
     }
@@ -348,6 +366,7 @@ impl State {
         debug_assert!(self.active_lanes.contains(&id));
         lane.unclaimed -= 1;
         if !lane.is_active() {
+            lane.handoff_until = None;
             self.active_lanes.remove(&id);
             if destination.residents == 1 {
                 destination.window.scheduled.store(false, Ordering::Relaxed);
@@ -369,6 +388,7 @@ impl State {
         for lane in self.lanes.values_mut() {
             lane.heads.clear();
             lane.unclaimed = 0;
+            lane.handoff_until = None;
             lane.queued = false;
         }
         for destination in self.writers.values_mut() {

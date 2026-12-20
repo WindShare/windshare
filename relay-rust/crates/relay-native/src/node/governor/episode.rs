@@ -1,11 +1,10 @@
-use super::{PrioritySpan, Sample, TICK};
+use super::{PrioritySpan, QUALIFY_MS, Sample, TICK};
 use std::time::Duration;
 use tokio::time::Instant;
 use windshare_relay_access::AccountId;
 
 // One quiet second separates unrelated spikes, independent of UTC second boundaries.
 const QUIET_PERIOD: Duration = Duration::from_secs(1);
-const QUALIFY_MS: u64 = 150;
 // Amortize handoff of continuous service. Reports always drain the qualified tail.
 const PUBLISH_MS: u64 = 1_000;
 
@@ -118,20 +117,27 @@ impl Burst {
     ) {
         // Only a gap between confirmed intervals separates bursts. A checkpoint
         // inside a rotation cannot decide whether the next grant will bridge it.
-        if self.last_service.is_some() && self.expired(start) {
+        if let Some(last) = self.last_service
+            && last != start
+            && self.expired(start)
+        {
             self.publish(output.emitted);
             *self = Self::default();
         }
         self.last_service = Some(end);
-        let wall_end = at
-            .utc
-            .saturating_sub(at.monotonic.saturating_duration_since(end));
+        let wall_end = if end == at.monotonic {
+            at.utc
+        } else {
+            at.utc
+                .saturating_sub(at.monotonic.saturating_duration_since(end))
+        };
         let total = self.remainder + (end - start).min(wall_end);
-        let millis = u64::try_from(total.as_millis()).expect("bounded service interval");
-        self.remainder = total.saturating_sub(Duration::from_millis(millis));
-        if millis == 0 {
+        if total < Duration::from_millis(1) {
+            self.remainder = total;
             return;
         }
+        let millis = u64::try_from(total.as_millis()).expect("bounded service interval");
+        self.remainder = total.saturating_sub(Duration::from_millis(millis));
         // Carry fractional service across wakes without rounding both endpoints.
         let end_ms = u64::try_from(
             wall_end
@@ -211,13 +217,17 @@ impl Episode {
         }
     }
 
-    pub(super) fn update(
+    pub(super) fn observe(
         &mut self,
-        now: Instant,
-        competing: bool,
+        account: AccountId,
+        at: Sample,
+        end: Instant,
         turn: Turn,
-        emitted: &mut Vec<PrioritySpan>,
+        competing: bool,
+        output: &mut Output<'_, impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
     ) -> bool {
+        let now = at.monotonic;
+        self.confirm(account, at, end, turn, output);
         if competing {
             self.competition
                 .get_or_insert_with(|| Competition::new(now, turn));
@@ -225,7 +235,7 @@ impl Episode {
             self.competition = None;
         }
         if !competing || self.burst.pending_ms >= PUBLISH_MS {
-            self.publish(emitted);
+            self.publish(output.emitted);
         }
         competing || !self.burst.expired(now)
     }

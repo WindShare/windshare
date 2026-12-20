@@ -332,3 +332,30 @@ fn consecutive_slow_grants_need_evidence_of_sustained_service() {
     spans.extend(tracker.report(at(4_000)));
     assert_eq!(duration_ms(&spans), 4_000);
 }
+
+#[test]
+fn joining_and_returning_accounts_only_pay_for_their_own_turns() {
+    let start = Instant::now();
+    let [a, b, c, d] = [1, 2, 3, 4].map(|id| [id; 16]);
+    let mut episodes = Episodes::default();
+    let mut charged = [0; 4];
+    for ms in (0..=600).step_by(5) {
+        let at = Sample {
+            monotonic: start + Duration::from_millis(ms),
+            utc: Duration::from_millis(ms),
+        };
+        let contenders: &[AccountId] = match ms {
+            0..200 => &[b, d],
+            200..400 => &[a, b, c],
+            400..600 => &[c, d],
+            _ => &[],
+        };
+        for span in episodes.observe(at, Pressure::Saturated, contenders) {
+            charged[usize::from(span.account[0] - 1)] += span.end_ms - span.start_ms;
+            if span.account == d {
+                assert!(span.end_ms <= 200 || span.start_ms >= 400);
+            }
+        }
+    }
+    assert_eq!(charged, [200, 400, 400, 400]);
+}
