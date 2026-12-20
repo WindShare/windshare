@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	soapNamespace      = "http://schemas.xmlsoap.org/soap/envelope/"
-	upnpErrorNamespace = "urn:schemas-upnp-org:control-1-0"
+	soapNamespace        = "http://schemas.xmlsoap.org/soap/envelope/"
+	soapNamespaceNoSlash = "http://schemas.xmlsoap.org/soap/envelope"
+	upnpErrorNamespace   = "urn:schemas-upnp-org:control-1-0"
 )
 
 func decodeSOAPResponse(response *http.Response, action, service string) (map[string]string, error) {
@@ -29,11 +30,22 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	default:
 		return nil, fmt.Errorf("%w: UPnP %s HTTP %d", r.ErrUnavailable, action, status)
 	}
-	message, err := readSOAP(response.Body)
+	data, err := readSOAPBody(response.Body)
 	if err != nil {
 		return nil, err
 	}
-	if status == http.StatusOK && message.payload.Local == action+"Response" && matchesNamespace(message.payload, service) {
+	// Deletion actions return no output arguments; accept an empty HTTP 200
+	// body as best-effort completion. Creation and renewal actions still
+	// require a SOAP response element so an empty HTTP 200 stays unconfirmed
+	// for ownership readback and bounded renewal backoff.
+	if status == http.StatusOK && len(bytes.TrimSpace(data)) == 0 && allowsEmptySOAPSuccess(action) {
+		return map[string]string{}, nil
+	}
+	message, err := parseSOAP(data)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusOK && message.payload.Local == action+"Response" && matchesServiceNamespace(message.payload, service) {
 		return message.fields, nil
 	}
 	if message.payload.Local != "Fault" {
@@ -53,10 +65,29 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	return nil, fault
 }
 
+func allowsEmptySOAPSuccess(action string) bool {
+	return action == "DeletePortMapping" || action == "DeletePinhole"
+}
+
 // Some IGDs omit namespaces. An explicit conflicting namespace or a second
 // payload makes a response ambiguous and must never authorize another write.
 func matchesNamespace(name xml.Name, want string) bool {
 	return name.Space == "" || name.Space == want
+}
+
+// Some IGDs omit the trailing slash on the SOAP 1.1 envelope namespace.
+func matchesSOAPNamespace(name xml.Name) bool {
+	return name.Space == "" || name.Space == soapNamespace || name.Space == soapNamespaceNoSlash
+}
+
+// Dual-version IGDs often reuse WANIPConnection:1 response templates when
+// serving WANIPConnection:2 actions (and vice versa). Keep non-sibling service
+// namespaces rejected so unrelated XML cannot be mistaken for an action reply.
+func matchesServiceNamespace(name xml.Name, want string) bool {
+	if matchesNamespace(name, want) {
+		return true
+	}
+	return (want == WANIPv2 && name.Space == WANIPv1) || (want == WANIPv1 && name.Space == WANIPv2)
 }
 
 type soapMessage struct {
@@ -65,14 +96,26 @@ type soapMessage struct {
 	fields         map[string]string
 }
 
-func readSOAP(reader io.Reader) (soapMessage, error) {
+func readSOAPBody(reader io.Reader) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxXMLBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxXMLBytes {
+		return nil, r.ErrInvalidResponse
+	}
+	return data, nil
+}
+
+func readSOAP(reader io.Reader) (soapMessage, error) {
+	data, err := readSOAPBody(reader)
 	if err != nil {
 		return soapMessage{}, err
 	}
-	if len(data) > maxXMLBytes {
-		return soapMessage{}, r.ErrInvalidResponse
-	}
+	return parseSOAP(data)
+}
+
+func parseSOAP(data []byte) (soapMessage, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	m := soapMessage{fields: make(map[string]string)}
 	var path []xml.Name
@@ -104,13 +147,13 @@ func (m *soapMessage) accept(path []xml.Name) bool {
 	name := path[len(path)-1]
 	switch len(path) {
 	case 1:
-		if m.envelope || name.Local != "Envelope" || !matchesNamespace(name, soapNamespace) {
+		if m.envelope || name.Local != "Envelope" || !matchesSOAPNamespace(name) {
 			return false
 		}
 		m.envelope = true
 		return true
 	case 2:
-		if m.body || !matchesNamespace(name, soapNamespace) {
+		if m.body || !matchesSOAPNamespace(name) {
 			return false
 		}
 		m.body = name.Local == "Body"
@@ -124,7 +167,7 @@ func (m *soapMessage) accept(path []xml.Name) bool {
 			return false
 		}
 		m.payload = name
-		return name.Local != "Fault" || matchesNamespace(name, soapNamespace)
+		return name.Local != "Fault" || matchesSOAPNamespace(name)
 	}
 	if name.Local == "errorCode" {
 		if len(path) != 6 || m.payload.Local != "Fault" || path[3].Local != "detail" ||
