@@ -162,6 +162,31 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 	}
 }
 
+func TestEnrollmentRejectedBeforeCreationClassification(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"invalid_proxy_source", &apiFailure{ErrorCode: codeInvalidProxySource}, true},
+		{"slow_down", &apiFailure{ErrorCode: codeSlowDown, RetryMS: 5_000}, true},
+		{"invalid_name", &apiFailure{ErrorCode: codeInvalidName}, true},
+		{"temporarily_unavailable", &apiFailure{ErrorCode: codeTemporarilyUnavailable}, false},
+		{"uncontracted 4xx code", &apiFailure{ErrorCode: "invalid_request"}, false},
+		{"credential_capacity", &apiFailure{ErrorCode: codeCredentialCapacity}, false},
+		{"already_completed", &apiFailure{ErrorCode: codeAlreadyCompleted}, false},
+		{"server 5xx", &serverStatusError{status: http.StatusServiceUnavailable}, false},
+		{"transport error", &transportError{cause: errors.New("eof"), readingBody: true}, false},
+		{"plain error", errors.New("boom"), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := enrollmentRejectedBeforeCreation(test.err); got != test.want {
+				t.Fatalf("enrollmentRejectedBeforeCreation(%v) = %t, want %t", test.err, got, test.want)
+			}
+		})
+	}
+}
+
 func TestConfirmHonors5xxRetryAfterMS(t *testing.T) {
 	for _, test := range []struct {
 		name      string

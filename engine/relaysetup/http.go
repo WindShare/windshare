@@ -209,6 +209,24 @@ func (failure *apiFailure) temporary() bool {
 	return false
 }
 
+// rejectedBeforeCreation reports coded 4xx refusals that the relay access
+// contract guarantees happen before persisting a new enrollment record
+// (duplicate-claimant lookup runs first, then source/rate/capacity/name
+// checks, and only then persistence). 5xx responses are modeled as
+// serverStatusError and never reach apiFailure.
+func (failure *apiFailure) rejectedBeforeCreation() bool {
+	switch failure.ErrorCode {
+	case codeInvalidProxySource, codeSlowDown, codeInvalidName:
+		return true
+	}
+	return false
+}
+
+func enrollmentRejectedBeforeCreation(err error) bool {
+	failure, ok := errors.AsType[*apiFailure](err)
+	return ok && failure.rejectedBeforeCreation()
+}
+
 // relayIdentityError records a discovery relay_url that does not match the
 // entered address. Only a bounded, safe, discoverable URL is retained so error
 // messages and structured logs never echo oversized text or suggest an address
