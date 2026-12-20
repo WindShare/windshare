@@ -23,6 +23,7 @@ export interface CryptoIntentRequest {
   readonly displayName: string | null
   readonly message: string | null
   readonly amountUsd: string
+  readonly turnstileToken?: string
 }
 
 export interface CryptoIntentResponse {

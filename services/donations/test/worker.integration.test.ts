@@ -38,6 +38,8 @@ const SECRETS = Object.freeze({
   AFDIAN_TOKEN: 'test-afdian-token',
   AFDIAN_WEBHOOK_SECRET: 'test-afdian-webhook-secret-entropy',
   KOFI_VERIFICATION_TOKEN: 'test-kofi-verification-token',
+  DONATE_TURNSTILE_SITE_KEY: 'test-site-key',
+  DONATE_TURNSTILE_SECRET: 'test-siteverify-secret',
   NOWPAYMENTS_API_KEY: 'test-nowpayments-api-key',
   NOWPAYMENTS_IPN_SECRET: 'test-nowpayments-ipn-secret',
   DONATE_ADMIN_PASSWORD: randomBytes(16).toString('hex'),
@@ -90,6 +92,14 @@ function handleOutboundMock(
   request: { url: string; headers: { get(name: string): string | null }; text(): Promise<string> },
 ): Promise<MiniflareResponse> {
   return (async () => {
+    if (request.url === 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
+      const proof = JSON.parse(await request.text()) as { secret: string; response: string }
+      return new MiniflareResponse(JSON.stringify({
+        success: proof.secret === SECRETS.DONATE_TURNSTILE_SECRET && proof.response === 'checkout-proof',
+        hostname: new URL(ALLOWED_ORIGIN).hostname,
+        action: 'donation_crypto_checkout',
+      }), { headers: { 'Content-Type': 'application/json' } })
+    }
     if (request.url === 'https://api.nowpayments.io/v1/invoice') {
       control.nowPaymentsInvoiceCalls += 1
       if (request.headers.get('x-api-key') !== SECRETS.NOWPAYMENTS_API_KEY) {
@@ -253,6 +263,22 @@ async function fetchAdminDonations(cookiePair: string, query?: Record<string, st
   return await response.json() as AdminDonationsPage
 }
 
+async function expectCheckoutVerificationRequired(): Promise<void> {
+  const checkout = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/donations/crypto-checkout`, {
+    headers: { Origin: ALLOWED_ORIGIN },
+  })
+  expect(await checkout.json()).toEqual({
+    turnstile: { siteKey: SECRETS.DONATE_TURNSTILE_SITE_KEY, action: 'donation_crypto_checkout' },
+  })
+  const unverified = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/donations/crypto-intents`, {
+    method: 'POST',
+    headers: { Origin: ALLOWED_ORIGIN, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ amountUsd: '10' }),
+  })
+  expect(unverified.status).toBe(403)
+  expect(outbound.nowPaymentsInvoiceCalls).toBe(0)
+}
+
 async function expectOverlongCheckoutTextRejected(): Promise<void> {
   for (const fields of [
     { displayName: '👍'.repeat(MAX_DISPLAY_NAME_CODEPOINTS + 1) },
@@ -307,6 +333,8 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
 
     await expectOverlongCheckoutTextRejected()
 
+    await expectCheckoutVerificationRequired()
+
     // Valid crypto checkout intent calls NOWPayments /v1/invoice.
     const intentRes = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/donations/crypto-intents`, {
       method: 'POST',
@@ -316,6 +344,7 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
         'CF-Connecting-IP': '203.0.113.10',
       },
       body: JSON.stringify({
+        turnstileToken: 'checkout-proof',
         displayName: 'Crypto Fan',
         message: 'Keep shipping!',
         amountUsd: '10',
@@ -656,9 +685,10 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
     const pausedIntent = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/donations/crypto-intents`, {
       method: 'POST',
       headers: { Origin: ALLOWED_ORIGIN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ amountUsd: '10' }),
+      body: JSON.stringify({ amountUsd: '10', turnstileToken: 'checkout-proof' }),
     })
     expect(pausedIntent.status).toBe(503)
+    expect(await pausedIntent.json()).toEqual({ error: 'crypto_checkout_paused' })
 
     // Logout immediately revokes session in SQLite.
     const logoutRes = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/admin/logout`, {

@@ -1,4 +1,5 @@
 import type { SuperShareRpc } from './supershare/model'
+import type { FetchLike } from './providers'
 import type { RateLimitDecision } from './rate-limit'
 import type {
   AdminConfigPatch,
@@ -52,6 +53,11 @@ export interface DonationWallRpc extends Rpc.DurableObjectBranded {
 
 export interface SuperShareCodesRpc extends Rpc.DurableObjectBranded, SuperShareRpc {}
 
+export interface RuntimeDeps {
+  readonly fetchFn: FetchLike
+  readonly nowSec: () => number
+}
+
 export interface DonationsEnv {
   readonly DONATION_BURSTS?: RateLimit
   readonly DONATION_WALL: DurableObjectNamespace<DonationWallRpc>
@@ -66,6 +72,8 @@ export interface DonationsEnv {
   readonly KOFI_VERIFICATION_TOKEN?: string
   readonly NOWPAYMENTS_API_KEY?: string
   readonly NOWPAYMENTS_IPN_SECRET?: string
+  readonly DONATE_TURNSTILE_SITE_KEY?: string
+  readonly DONATE_TURNSTILE_SECRET?: string
   readonly DONATE_ADMIN_PASSWORD?: string
 }
 

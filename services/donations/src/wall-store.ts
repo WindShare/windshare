@@ -28,7 +28,7 @@ import {
   type WallVisibility,
 } from './model'
 import { firstRow, type SqlStoragePort } from './sqlite'
-import { consumeRateLimitInTx, type RateLimitDecision, type RateLimitScope } from './rate-limit'
+import { consumeRateLimitInTx, type LimitedBy, type RateLimitDecision, type RateLimitScope } from './rate-limit'
 import { determineInitialVisibility } from './wall/visibility'
 import {
   PublicWallProjectionStore,
@@ -68,7 +68,7 @@ export interface WallStoreOptions {
 export type CreateIntentResult =
   | { readonly ok: true; readonly intent: CryptoCheckoutIntent }
   | { readonly ok: false; readonly code: 'crypto_checkout_paused' }
-  | { readonly ok: false; readonly code: 'rate_limited'; readonly retryAfterSeconds: number }
+  | { readonly ok: false; readonly code: 'rate_limited'; readonly retryAfterSeconds: number; readonly limitedBy: LimitedBy }
 
 export type ModerateVisibilityResult =
   | {
@@ -195,7 +195,10 @@ export class WallStore {
       }
       const rateLimit = consumeRateLimitInTx(this.sql, 'crypto', input.source, input.nowSec)
       if (!rateLimit.allowed) {
-        return { ok: false, code: 'rate_limited', retryAfterSeconds: rateLimit.retryAfterSeconds }
+        return {
+          ok: false, code: 'rate_limited',
+          limitedBy: rateLimit.limitedBy, retryAfterSeconds: rateLimit.retryAfterSeconds,
+        }
       }
 
       // Lazily evict a bounded batch of expired intents to avoid unbounded storage growth.

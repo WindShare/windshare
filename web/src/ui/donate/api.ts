@@ -10,6 +10,10 @@ import type {
 
 const WALL_TIMEOUT_MS = 6_000
 const INTENT_TIMEOUT_MS = 10_000
+// Siteverify runs before invoice creation. Its deadline is independent of human interaction.
+const VERIFIED_INTENT_TIMEOUT_MS = 16_000
+const CHECKOUT_CONFIG_TIMEOUT_MS = 5_000
+const MAX_RETRY_AFTER_SECONDS = 60
 const INVALID_RESPONSE_ERROR_CODE = 'invalid_response'
 const RATE_LIMITED_STATUS = 429
 const RATE_LIMITED_ERROR_CODE = 'rate_limited'
@@ -140,18 +144,21 @@ export interface WallFetchOptions {
 export class DonateApiError extends Error {
   readonly status: number
   readonly code: string | null
+  readonly retryAfterSeconds: number | null
 
-  constructor(status: number, code: string | null) {
+  constructor(status: number, code: string | null, retryAfterSeconds: number | null = null) {
     super(code ?? `Request failed with status ${status}`)
     this.name = 'DonateApiError'
     this.status = status
     this.code = code
+    this.retryAfterSeconds = retryAfterSeconds
   }
 }
 
 export type CryptoIntentErrorKind =
   | 'unavailable'
   | 'rate_limited'
+  | 'verification_failed'
   | 'invalid_amount'
   | 'failed'
 
@@ -165,11 +172,22 @@ export function classifyCryptoIntentError(error: unknown): CryptoIntentErrorKind
     if (error.status === RATE_LIMITED_STATUS || error.code === RATE_LIMITED_ERROR_CODE) {
       return 'rate_limited'
     }
+    if (error.code === 'verification_failed') return 'verification_failed'
     if (error.code === INVALID_AMOUNT_ERROR_CODE) {
       return 'invalid_amount'
     }
   }
   return 'failed'
+}
+
+function retryAfterSeconds(response: Response): number | null {
+  if (response.status !== RATE_LIMITED_STATUS) return null
+  const raw = response.headers.get('Retry-After')
+  // This Worker sends delta-seconds only. An intermediary's malformed response
+  // must not disable checkout indefinitely.
+  if (!raw || !/^\d+$/.test(raw)) return null
+  const seconds = Number(raw)
+  return seconds > 0 && seconds <= MAX_RETRY_AFTER_SECONDS ? seconds : null
 }
 
 async function readErrorCode(response: Response): Promise<string | null> {
@@ -200,7 +218,7 @@ function requestPayload<T>(
   // Keep the deadline and caller cancellation active through body consumption.
   return withAbortSignals([AbortSignal.timeout(timeoutMs), signal], async requestSignal => {
     const response = await fetch(`${DONATE_API_ORIGIN}${path}`, { ...init, signal: requestSignal })
-    if (!response.ok) throw new DonateApiError(response.status, await readErrorCode(response))
+    if (!response.ok) throw new DonateApiError(response.status, await readErrorCode(response), retryAfterSeconds(response))
     const parsed = parse(await readJsonPayload(response, requestSignal))
     if (parsed === null) throw new DonateApiError(response.status, INVALID_RESPONSE_ERROR_CODE)
     return parsed
@@ -216,6 +234,23 @@ export function fetchDonationWall(
   }, WALL_TIMEOUT_MS, options.signal, parsePublicWallResponse)
 }
 
+export interface CheckoutChallenge {
+  readonly siteKey: string
+  readonly action: string
+}
+
+export function fetchCheckoutConfig(signal: AbortSignal) {
+  return requestPayload('/v1/donations/crypto-checkout', {
+    method: 'GET', cache: 'no-store',
+  }, CHECKOUT_CONFIG_TIMEOUT_MS, signal, (raw): { turnstile: CheckoutChallenge | null } | null => {
+    if (!isRecord(raw)) return null
+    const widget = raw.turnstile
+    if (widget === null) return { turnstile: null }
+    if (!isRecord(widget) || !isNonEmptyString(widget.siteKey) || !isNonEmptyString(widget.action)) return null
+    return { turnstile: { siteKey: widget.siteKey, action: widget.action } }
+  })
+}
+
 export async function createCryptoIntent(
   payload: CryptoIntentRequest,
   signal?: AbortSignal,
@@ -224,5 +259,5 @@ export async function createCryptoIntent(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
-  }, INTENT_TIMEOUT_MS, signal, parseCryptoIntentResponse)
+  }, payload.turnstileToken ? VERIFIED_INTENT_TIMEOUT_MS : INTENT_TIMEOUT_MS, signal, parseCryptoIntentResponse)
 }

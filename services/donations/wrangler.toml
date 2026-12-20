@@ -46,7 +46,12 @@ enabled = true
 # - NOWPAYMENTS_IPN_SECRET
 # - DONATE_ADMIN_PASSWORD (high-entropy secret, >= 24 chars; e.g. `openssl rand -base64 32`)
 
-# Independent per-source buckets for login, logout and other admin requests.
+# Enable hosted checkout verification after publishing the web client. Set both
+# bindings together via wrangler secret bulk. A partial pair closes new checkout.
+# - DONATE_TURNSTILE_SITE_KEY (public Managed widget for both ALLOWED_ORIGINS hosts)
+# - DONATE_TURNSTILE_SECRET (private Siteverify key)
+#
+# Separate burst buckets keep checkout verification independent of admin traffic.
 [[ratelimits]]
 name = "DONATION_BURSTS"
 namespace_id = "735103"

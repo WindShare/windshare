@@ -1,5 +1,5 @@
 import { parseOptionalIdempotencyKey } from '../idempotency'
-import type { DonationsEnv } from '../env'
+import type { DonationsEnv, RuntimeDeps } from '../env'
 import { adminJsonResponse, getDonationWallStub } from '../http'
 import {
   logAdminManualDonationCreated,
@@ -16,7 +16,6 @@ import {
 } from '../model'
 import { parseFixedPointAmount, parseOptionalBoundedText } from '../sanitize'
 import { stripJoinControls } from '../wall/text'
-import type { RuntimeDeps } from '../webhooks/handlers'
 
 export type ManualDonationParseResult =
   | { readonly ok: true; readonly input: CreateManualDonationInput }

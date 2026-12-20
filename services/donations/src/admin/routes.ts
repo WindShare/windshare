@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { MIN_ADMIN_PASSWORD_LENGTH, resolveAdminPassword, type DonationsEnv } from '../env'
+import { MIN_ADMIN_PASSWORD_LENGTH, resolveAdminPassword, type DonationsEnv, type RuntimeDeps } from '../env'
 import {
   ADMIN_COOKIE_NAME,
   adminJsonResponse,
@@ -49,7 +49,6 @@ import {
   commitDonationsBatchToWall,
   findExistingDonationsInWall,
   toAfdianCommitInput,
-  type RuntimeDeps,
 } from '../webhooks/handlers'
 import { requestSource } from '../source'
 import { BURST_SECONDS, sampleEdge, withinBurst } from '../edge-admission'

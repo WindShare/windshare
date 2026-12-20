@@ -338,6 +338,13 @@ describe('donations worker scaffold', () => {
     // Complete configuration succeeds end-to-end.
     const completeEnv = createEnv({ NOWPAYMENTS_API_KEY: apiKey, NOWPAYMENTS_IPN_SECRET: ipnSecret })
     expect(resolveCryptoCheckoutApiKey(completeEnv)).toBe(apiKey)
+    const beforeConfig = doCalls
+    const config = await handleWorkerFetch(
+      new Request(`${apiOrigin}/v1/donations/crypto-checkout`, { headers: { Origin: allowedOrigin } }),
+      completeEnv,
+    )
+    expect(await config.json()).toEqual({ turnstile: null })
+    expect(doCalls).toBe(beforeConfig)
     const okRes = await postIntent(completeEnv)
     expect(okRes.status).toBe(201)
     expect(await okRes.json()).toEqual({
@@ -356,6 +363,7 @@ describe('donations worker scaffold', () => {
         createCryptoIntent: async () => ({
           ok: false as const,
           code: 'rate_limited' as const,
+          limitedBy: 'global',
           retryAfterSeconds: 42,
         }),
         consumeAdminLoginRateLimit: async () => ({

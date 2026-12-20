@@ -1,30 +1,18 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useRef, useState, type KeyboardEvent } from 'react'
 import { PortalIcon } from '../portal/PortalIcon'
 import { PORTAL_LINKS, SUPPORT_EMAIL } from '../portal/navigation'
 import { usePreferences } from '../preferences/use-preferences'
 import { AlipayPanel } from './AlipayPanel'
 import { DirectCryptoPanel } from './DirectCryptoPanel'
 import { WeChatPanel } from './WeChatPanel'
-import {
-  classifyCryptoIntentError,
-  createCryptoIntent,
-  type CryptoIntentErrorKind,
-} from './api'
+import { CryptoCheckoutForm } from './CryptoCheckoutForm'
+import { useCheckoutDraft } from './use-checkout-draft'
 import {
   DEFAULT_DIRECT_WALLET_ID,
   KOFI_PAGE_URL,
   canCreateCryptoIntent,
   type CryptoWalletId,
 } from './config'
-import {
-  CRYPTO_PRESET_AMOUNTS,
-  DEFAULT_CRYPTO_AMOUNT,
-  MAX_DISPLAY_NAME_CODEPOINTS,
-  MAX_MESSAGE_CODEPOINTS,
-  countCodePoints,
-  validateCryptoCheckoutInput,
-  type CryptoCheckoutValidationReason,
-} from './format'
 import { useDonateCopy } from './locales/use-donate-copy'
 
 type DonateChannel = 'alipay' | 'wechat' | 'kofi' | 'crypto'
@@ -36,247 +24,13 @@ interface DonateActionsProps {
   readonly submittedFromCheckout: boolean
 }
 
-function resolveCryptoApiErrorMessage(
-  kind: CryptoIntentErrorKind,
-  t: ReturnType<typeof useDonateCopy>,
-): string {
-  switch (kind) {
-    case 'unavailable':
-      return t.cryptoErrUnavailable
-    case 'rate_limited':
-      return t.cryptoErrRateLimited
-    case 'invalid_amount':
-      return t.cryptoErrInvalid
-    case 'failed':
-      return t.cryptoErrFailed
-  }
-}
-
-function resolveCryptoValidationError(
-  reason: CryptoCheckoutValidationReason,
-  t: ReturnType<typeof useDonateCopy>,
-): string {
-  switch (reason) {
-    case 'amount_below_min':
-      return t.cryptoErrBelowMin
-    case 'amount_above_max':
-      return t.cryptoErrAboveMax
-    case 'invalid_amount':
-      return t.cryptoErrInvalid
-    case 'display_name_too_long':
-      return t.cryptoErrNameTooLong
-    case 'message_too_long':
-      return t.cryptoErrMessageTooLong
-  }
-}
-
-interface CryptoCheckoutFormProps {
-  readonly onSwitchToDirect?: () => void
-}
-
-function CryptoCheckoutForm({ onSwitchToDirect }: CryptoCheckoutFormProps) {
-  const t = useDonateCopy()
-  const [preset, setPreset] = useState<string>(DEFAULT_CRYPTO_AMOUNT)
-  const [customMode, setCustomMode] = useState(false)
-  const [customAmount, setCustomAmount] = useState('')
-  const [displayName, setDisplayName] = useState('')
-  const [message, setMessage] = useState('')
-  const [submitting, setSubmitting] = useState(false)
-  const [errorText, setErrorText] = useState<string | null>(null)
-  const [errorKind, setErrorKind] = useState<CryptoIntentErrorKind | null>(null)
-  // Single synchronous owner for an in-flight intent request or pending redirect
-  // so re-entry, tab unmount, and bfcache restore share one lifecycle handle.
-  const activeSubmissionRef = useRef<AbortController | null>(null)
-
-  // Soft-limit validation instead of onChange interception or UTF-16 maxLength:
-  // avoids dropping oversized pastes and interrupting CJK IME composition near the cap.
-  const displayNameCount = countCodePoints(displayName)
-  const displayNameOverLimit = displayNameCount > MAX_DISPLAY_NAME_CODEPOINTS
-  const messageCount = countCodePoints(message)
-  const messageOverLimit = messageCount > MAX_MESSAGE_CODEPOINTS
-
-  const clearError = () => {
-    setErrorText(null)
-    setErrorKind(null)
-  }
-
-  useEffect(() => {
-    const handlePageShow = (event: PageTransitionEvent) => {
-      if (!event.persisted) return
-      activeSubmissionRef.current?.abort()
-      activeSubmissionRef.current = null
-      setSubmitting(false)
-    }
-    window.addEventListener('pageshow', handlePageShow)
-    return () => {
-      window.removeEventListener('pageshow', handlePageShow)
-      activeSubmissionRef.current?.abort()
-      activeSubmissionRef.current = null
-    }
-  }, [])
-
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (activeSubmissionRef.current !== null) return
-
-    const validated = validateCryptoCheckoutInput({
-      rawAmount: customMode ? customAmount : preset,
-      displayName,
-      message,
-    })
-    if (!validated.ok) {
-      setErrorText(resolveCryptoValidationError(validated.reason, t))
-      setErrorKind(null)
-      return
-    }
-
-    const controller = new AbortController()
-    activeSubmissionRef.current = controller
-    clearError()
-    setSubmitting(true)
-    try {
-      const response = await createCryptoIntent({
-        displayName: validated.displayName,
-        message: validated.message,
-        amountUsd: validated.amountUsd,
-      }, controller.signal)
-      if (controller.signal.aborted) return
-      window.location.assign(response.invoiceUrl)
-    } catch (error) {
-      if (controller.signal.aborted) return
-      activeSubmissionRef.current = null
-      const kind = classifyCryptoIntentError(error)
-      setErrorKind(kind)
-      setErrorText(resolveCryptoApiErrorMessage(kind, t))
-      setSubmitting(false)
-    }
-  }
-
-  return (
-    <form className="donate-crypto-form" onSubmit={event => void handleSubmit(event)} noValidate>
-      <div className="donate-field">
-        <span className="donate-field-label">{t.cryptoAmountLabel}</span>
-        <div className="donate-amount-grid" role="group" aria-label={t.cryptoAmountLabel}>
-          {CRYPTO_PRESET_AMOUNTS.map(amount => (
-            <button
-              key={amount}
-              type="button"
-              className="donate-amount-chip"
-              aria-pressed={!customMode && preset === amount}
-              onClick={() => {
-                setCustomMode(false)
-                setPreset(amount)
-                clearError()
-              }}
-            >
-              ${amount}
-            </button>
-          ))}
-          <button
-            type="button"
-            className="donate-amount-chip"
-            aria-pressed={customMode}
-            onClick={() => {
-              setCustomMode(true)
-              clearError()
-            }}
-          >
-            {t.cryptoCustom}
-          </button>
-        </div>
-        {customMode && (
-          <input
-            type="text"
-            inputMode="decimal"
-            className="donate-input"
-            value={customAmount}
-            placeholder={t.cryptoCustomPlaceholder}
-            aria-label={t.cryptoCustom}
-            onChange={event => {
-              setCustomAmount(event.target.value)
-              clearError()
-            }}
-          />
-        )}
-      </div>
-
-      <label className="donate-field">
-        <span className="donate-field-head">
-          <span className="donate-field-label">{t.cryptoNameLabel}</span>
-          {displayNameOverLimit && (
-            <span className="donate-counter donate-counter-over" aria-hidden="true">
-              {displayNameCount}/{MAX_DISPLAY_NAME_CODEPOINTS}
-            </span>
-          )}
-        </span>
-        <input
-          type="text"
-          className="donate-input"
-          value={displayName}
-          aria-invalid={displayNameOverLimit || undefined}
-          placeholder={t.cryptoNamePlaceholder}
-          onChange={event => {
-            setDisplayName(event.target.value)
-            clearError()
-          }}
-        />
-      </label>
-
-      <label className="donate-field">
-        <span className="donate-field-head">
-          <span className="donate-field-label">{t.cryptoMessageLabel}</span>
-          <span
-            className={messageOverLimit ? 'donate-counter donate-counter-over' : 'donate-counter'}
-            aria-hidden="true"
-          >
-            {messageCount}/{MAX_MESSAGE_CODEPOINTS}
-          </span>
-        </span>
-        <textarea
-          className="donate-textarea"
-          rows={3}
-          value={message}
-          aria-invalid={messageOverLimit || undefined}
-          placeholder={t.cryptoMessagePlaceholder}
-          onChange={event => {
-            setMessage(event.target.value)
-            clearError()
-          }}
-        />
-      </label>
-
-      {errorText !== null && (
-        <div className="donate-error-block" role="alert">
-          <p className="donate-error">{errorText}</p>
-          {errorKind === 'unavailable' && onSwitchToDirect !== undefined && (
-            <button
-              type="button"
-              className="donate-inline-action"
-              onClick={onSwitchToDirect}
-            >
-              <span>{t.cryptoSwitchToDirect}</span>
-              <PortalIcon name="arrow" size={14} />
-            </button>
-          )}
-        </div>
-      )}
-
-      <button type="submit" className="portal-btn-primary" disabled={submitting}>
-        <span>{submitting ? t.cryptoSubmitting : t.cryptoCta}</span>
-        {!submitting && <PortalIcon name="arrow" size={18} />}
-      </button>
-
-      <p className="donate-note">{t.cryptoNotice}</p>
-    </form>
-  )
-}
-
 export function DonateActions({
   submittedFromCheckout,
 }: DonateActionsProps) {
   const { language } = usePreferences()
   const t = useDonateCopy()
   const [selectedChannel, setSelectedChannel] = useState<DonateChannel | null>(null)
+  const checkoutDraft = useCheckoutDraft()
   const [cryptoMode, setCryptoMode] = useState<CryptoSubMode>('direct')
   const [selectedCoin, setSelectedCoin] = useState<CryptoWalletId>(DEFAULT_DIRECT_WALLET_ID)
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
@@ -430,7 +184,7 @@ export function DonateActions({
                     showSelfHostFooter={false}
                   />
                 ) : (
-                  <CryptoCheckoutForm onSwitchToDirect={() => setCryptoMode('direct')} />
+                  <CryptoCheckoutForm draft={checkoutDraft} onSwitchToDirect={() => setCryptoMode('direct')} />
                 )}
               </>
             ) : (

@@ -303,7 +303,21 @@
   line-height: 1.65;
 }
 
-.donate-crypto-form {
+.donate-crypto-fields {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.donate-checkout-verification:not(:empty) {
+  display: flex;
+  justify-content: center;
+  margin-block-end: 16px;
+}
+
+.donate-crypto-form,
+.donate-crypto-fields {
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -443,6 +457,11 @@
   font-weight: 550;
   cursor: pointer;
   transition: color 160ms;
+}
+
+.donate-inline-action:focus-visible {
+  outline: 2px solid var(--portal-accent);
+  outline-offset: 3px;
 }
 
 .donate-inline-action:hover {

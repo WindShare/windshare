@@ -3,6 +3,7 @@ import {
   DonateApiError,
   classifyCryptoIntentError,
   createCryptoIntent,
+  fetchCheckoutConfig,
   fetchDonationWall,
   parseCryptoIntentResponse,
   parsePublicWallResponse,
@@ -283,6 +284,39 @@ describe('donate public wall response validation', () => {
   })
 })
 
+describe('hosted checkout API contract', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('distinguishes disabled verification from malformed configuration', async () => {
+    const signal = new AbortController().signal
+    const turnstile = { siteKey: 'widget', action: 'donation_crypto_checkout' }
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ turnstile }))
+      .mockResolvedValueOnce(Response.json({ turnstile: null }))
+      .mockResolvedValueOnce(Response.json({ turnstile: { siteKey: 'widget' } }))
+      .mockResolvedValueOnce(Response.json({}))
+    await expect(fetchCheckoutConfig(signal)).resolves.toEqual({ turnstile })
+    await expect(fetchCheckoutConfig(signal)).resolves.toEqual({ turnstile: null })
+    await expect(fetchCheckoutConfig(signal)).rejects.toMatchObject({ code: 'invalid_response' })
+    await expect(fetchCheckoutConfig(signal)).rejects.toMatchObject({ code: 'invalid_response' })
+    expect(fetch.mock.calls[0]?.[1]?.body).toBeUndefined()
+  })
+
+  it('preserves a bounded server delay on 429 only, without automatically resubmitting an intent', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+    const payload = { amountUsd: '25', displayName: null, message: null, turnstileToken: 'test-proof' }
+    const cases = [
+      [429, '12', 12], [429, '-1', null], [429, '0.5', null], [429, '1000000', null], [503, '20', null],
+    ] as const
+    for (const [status, header, expected] of cases) {
+      fetch.mockResolvedValueOnce(new Response(null, { status, headers: { 'Retry-After': header } }))
+      await expect(createCryptoIntent(payload)).rejects.toMatchObject({ status, retryAfterSeconds: expected })
+    }
+    expect(fetch).toHaveBeenCalledTimes(cases.length)
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual(payload)
+  })
+})
+
 describe('donate crypto intent error classification', () => {
   it('classifies paused and unconfigured backend codes as unavailable without catching generic 503s', () => {
     expect(classifyCryptoIntentError(new DonateApiError(503, 'crypto_checkout_paused'))).toBe('unavailable')
@@ -293,6 +327,7 @@ describe('donate crypto intent error classification', () => {
   })
 
   it('classifies rate limit, invalid amount, upstream, and non-API errors', () => {
+    expect(classifyCryptoIntentError(new DonateApiError(403, 'verification_failed'))).toBe('verification_failed')
     expect(classifyCryptoIntentError(new DonateApiError(429, null))).toBe('rate_limited')
     expect(classifyCryptoIntentError(new DonateApiError(429, 'rate_limited'))).toBe('rate_limited')
     expect(classifyCryptoIntentError(new DonateApiError(400, 'invalid_amount'))).toBe('invalid_amount')

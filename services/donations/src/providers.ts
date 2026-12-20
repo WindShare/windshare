@@ -31,11 +31,12 @@ export type NowPaymentsInvoiceResult =
   | { readonly ok: true; readonly invoiceUrl: string }
   | { readonly ok: false; readonly reason: string }
 
-async function postJsonOutbound(
+export async function postJsonOutbound(
   url: string,
   body: unknown,
   headers: Record<string, string>,
   fetchFn: FetchLike,
+  timeoutMs = OUTBOUND_TIMEOUT_MS,
 ): Promise<{ readonly ok: true; readonly json: unknown } | { readonly ok: false; readonly reason: string }> {
   let response: Response
   try {
@@ -46,7 +47,7 @@ async function postJsonOutbound(
         ...headers,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
       // Never follow redirects automatically so upstream API keys cannot leak to redirect targets.
       redirect: 'manual',
     })
