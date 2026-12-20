@@ -164,7 +164,7 @@ describe('bounded image header policy', () => {
   it('rejects a WebP chunk that claims bytes beyond the file', () => {
     const exactSize = 4 * IMAGE_HEADER_BYTES
     const { bytes } = simpleWebpPrefix('VP8 ', exactSize, exactSize)
-    expect(() => sniffImageHeader(bytes, BigInt(exactSize))).toThrow('bounded header sniff')
+    expect(() => sniffImageHeader(bytes, BigInt(exactSize))).toThrow('extends past the file')
   })
 
   it('resumes a JPEG walk past metadata segments larger than the sniff', () => {
@@ -282,5 +282,196 @@ describe('bounded image header policy', () => {
     expect(windows).toHaveLength(IMAGE_HEADER_WINDOWS)
     const overLimit = pngFile(Array<number>(IMAGE_HEADER_WINDOWS).fill(IMAGE_HEADER_BYTES))
     expect(() => sniffWindows(overLimit)).toThrow('PNG metadata exceeds the preview limit')
+  })
+})
+
+
+interface WebpTestChunk {
+  readonly fourCC: string
+  readonly body: Uint8Array
+  readonly noPad?: boolean
+}
+
+function buildWebp(chunks: readonly WebpTestChunk[]): Uint8Array<ArrayBuffer> {
+  let payloadLength = 4
+  for (const chunk of chunks) {
+    payloadLength += 8 + chunk.body.byteLength + (!chunk.noPad && (chunk.body.byteLength & 1) === 1 ? 1 : 0)
+  }
+  const out = new Uint8Array(8 + payloadLength)
+  const view = new DataView(out.buffer)
+  out.set([82, 73, 70, 70], 0)
+  view.setUint32(4, payloadLength, true)
+  out.set([87, 69, 66, 80], 8)
+  let offset = 12
+  for (const chunk of chunks) {
+    for (let i = 0; i < 4; i += 1) out[offset + i] = chunk.fourCC.charCodeAt(i)
+    view.setUint32(offset + 4, chunk.body.byteLength, true)
+    out.set(chunk.body, offset + 8)
+    offset += 8 + chunk.body.byteLength
+    if (!chunk.noPad && (chunk.body.byteLength & 1) === 1) offset += 1
+  }
+  return out
+}
+
+function vp8xBody(width: number, height: number, flags = 0): Uint8Array<ArrayBuffer> {
+  const body = new Uint8Array(10)
+  body[0] = flags
+  const w = width - 1
+  const h = height - 1
+  body[4] = w & 0xff
+  body[5] = (w >>> 8) & 0xff
+  body[6] = (w >>> 16) & 0xff
+  body[7] = h & 0xff
+  body[8] = (h >>> 8) & 0xff
+  body[9] = (h >>> 16) & 0xff
+  return body
+}
+
+function vp8Body(width: number, height: number, keyframe = true, extraLength = 0): Uint8Array<ArrayBuffer> {
+  const body = new Uint8Array(10 + extraLength)
+  const view = new DataView(body.buffer)
+  if (!keyframe) body[0] = 0x01
+  body.set([0x9d, 0x01, 0x2a], 3)
+  view.setUint16(6, width & 0x3fff, true)
+  view.setUint16(8, height & 0x3fff, true)
+  return body
+}
+
+function vp8lBody(width: number, height: number, version = 0, extraLength = 0): Uint8Array<ArrayBuffer> {
+  const body = new Uint8Array(5 + extraLength)
+  const view = new DataView(body.buffer)
+  body[0] = 0x2f
+  const bits = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14) | ((version & 0x7) << 29)
+  view.setUint32(1, bits >>> 0, true)
+  return body
+}
+
+describe('WebP VP8X and bitstream validation', () => {
+  it('rejects crafted VP8X dimension mismatch and sneaky ANIM/ANMF chunks', () => {
+    // Crafted 48-byte VP8X(1x1, flags=0) + VP8(16383x16383) bypasses naive VP8X-only sniffing.
+    const craftedBomb = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(1, 1, 0) },
+      { fourCC: 'VP8 ', body: vp8Body(16_383, 16_383, true) },
+    ])
+    expect(craftedBomb.byteLength).toBe(48)
+    expect(() => sniffWindows(craftedBomb)).toThrow(ImagePreviewError)
+
+    // Mismatched VP8X vs VP8L dimensions must also be rejected.
+    const mismatchLossless = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(64, 64, 0) },
+      { fourCC: 'VP8L', body: vp8lBody(128, 128) },
+    ])
+    expect(() => sniffWindows(mismatchLossless)).toThrow(ImagePreviewError)
+
+    // ANIM or ANMF with cleared VP8X anim bit must still be rejected unconditionally.
+    for (const animChunk of ['ANIM', 'ANMF'] as const) {
+      const sneakyAnim = buildWebp([
+        { fourCC: 'VP8X', body: vp8xBody(64, 64, 0) },
+        { fourCC: animChunk, body: new Uint8Array(24) },
+        { fourCC: 'VP8 ', body: vp8Body(64, 64, true) },
+      ])
+      expect(() => sniffWindows(sneakyAnim))
+        .toThrowError(new ImagePreviewError('Animated WebP preview is not supported'))
+    }
+  })
+
+  it('rejects non-keyframe VP8, unsupported VP8L versions, VP8X-only files, and invalid initial chunks', () => {
+    const nonKeyframe = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(64, 64, 0) },
+      { fourCC: 'VP8 ', body: vp8Body(64, 64, false) },
+    ])
+    expect(() => sniffWindows(nonKeyframe)).toThrow(ImagePreviewError)
+
+    const simpleNonKeyframe = buildWebp([
+      { fourCC: 'VP8 ', body: vp8Body(64, 64, false) },
+    ])
+    expect(() => sniffWindows(simpleNonKeyframe)).toThrow(ImagePreviewError)
+
+    const badVp8lVersion = buildWebp([
+      { fourCC: 'VP8L', body: vp8lBody(64, 64, 1) },
+    ])
+    expect(() => sniffWindows(badVp8lVersion)).toThrow(ImagePreviewError)
+
+    const vp8xOnly = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(64, 64, 0) },
+    ])
+    expect(() => sniffWindows(vp8xOnly)).toThrow(ImagePreviewError)
+
+    const unexpectedInitial = buildWebp([
+      { fourCC: 'JUNK', body: new Uint8Array(8) },
+      { fourCC: 'VP8 ', body: vp8Body(64, 64, true) },
+    ])
+    expect(() => sniffWindows(unexpectedInitial)).toThrow(ImagePreviewError)
+
+    const duplicateVp8x = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(64, 64, 0) },
+      { fourCC: 'VP8X', body: vp8xBody(64, 64, 0) },
+      { fourCC: 'VP8 ', body: vp8Body(64, 64, true) },
+    ])
+    expect(() => sniffWindows(duplicateVp8x)).toThrow(ImagePreviewError)
+  })
+
+  it('accepts valid minimal VP8L files shorter than 30 bytes', () => {
+    // 12B RIFF + 8B VP8L header + 5B bitstream header + 1B payload = 26 bytes.
+    const tiny = buildWebp([
+      { fourCC: 'VP8L', body: vp8lBody(1, 1, 0, 1) },
+    ])
+    expect(tiny.byteLength).toBe(26)
+    expect(sniffWindows(tiny).header).toEqual({ mimeType: 'image/webp', width: 1, height: 1 })
+
+    // Odd-length final bitstream omitting its trailing RIFF pad byte is accepted.
+    const unpaddedOdd = buildWebp([
+      { fourCC: 'VP8L', body: vp8lBody(16, 12, 0, 2), noPad: true },
+    ])
+    expect(unpaddedOdd.byteLength).toBe(27)
+    expect(sniffWindows(unpaddedOdd).header).toEqual({ mimeType: 'image/webp', width: 16, height: 12 })
+  })
+
+  it('resumes a WebP chunk walk past metadata/ALPH larger than the sniff window', () => {
+    const extended = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(1000, 800, 0x10) },
+      { fourCC: 'ICCP', body: new Uint8Array(4 * 1024) },
+      { fourCC: 'ALPH', body: new Uint8Array(128 * 1024) },
+      { fourCC: 'VP8 ', body: vp8Body(1000, 800, true, 32) },
+    ])
+    const { header, windows } = sniffWindows(extended)
+    expect(header).toEqual({ mimeType: 'image/webp', width: 1000, height: 800 })
+    // ICCP and ALPH payloads are skipped by length in a single jump.
+    expect(windows).toEqual([0, 12 + 18 + (8 + 4 * 1024) + (8 + 128 * 1024)])
+
+    // A bitstream chunk header straddling a sniff window boundary is reread whole.
+    for (let shift = 0; shift <= 18; shift += 1) {
+      const alen = IMAGE_HEADER_BYTES - (12 + 18 + 8) - 18 + shift
+      const straddled = buildWebp([
+        { fourCC: 'VP8X', body: vp8xBody(320, 240, 0x10) },
+        { fourCC: 'ALPH', body: new Uint8Array(alen) },
+        { fourCC: 'VP8 ', body: vp8Body(320, 240, true) },
+      ])
+      expect(sniffWindows(straddled).header).toEqual({ mimeType: 'image/webp', width: 320, height: 240 })
+    }
+  })
+
+  it('caps the windows a WebP chunk walk may read and rejects oversized VP8X before continuing', () => {
+    const side = Math.floor(Math.sqrt(IMAGE_DECODED_BYTES / 4)) + 1
+    const oversizedCanvas = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(side, side, 0x10) },
+      { fourCC: 'ALPH', body: new Uint8Array(2 * IMAGE_HEADER_BYTES) },
+      { fourCC: 'VP8 ', body: vp8Body(side, side, true) },
+    ])
+    expect(() => sniffImageHeader(oversizedCanvas.subarray(0, IMAGE_HEADER_BYTES), BigInt(oversizedCanvas.byteLength)))
+      .toThrow('decoded-memory limit')
+
+    const makeManyChunks = (count: number) => buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(64, 64, 0) },
+      ...Array.from({ length: count }, () => ({ fourCC: 'JUNK', body: new Uint8Array(IMAGE_HEADER_BYTES) })),
+      { fourCC: 'VP8 ', body: vp8Body(64, 64, true) },
+    ])
+    const atLimit = makeManyChunks(IMAGE_HEADER_WINDOWS - 1)
+    const { header, windows } = sniffWindows(atLimit)
+    expect(header).toEqual({ mimeType: 'image/webp', width: 64, height: 64 })
+    expect(windows).toHaveLength(IMAGE_HEADER_WINDOWS)
+
+    const overLimit = makeManyChunks(IMAGE_HEADER_WINDOWS)
+    expect(() => sniffWindows(overLimit)).toThrow('WebP metadata exceeds the preview limit')
   })
 })

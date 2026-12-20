@@ -787,4 +787,89 @@ describe('v2 file preview ftyp classification', () => {
     expect(outcome).toMatchObject({ name: 'VideoPreviewError', message: 'MP4 metadata was not found within the bounded box scan' })
     expect((outcome as VideoPreviewError).failure).toBeUndefined()
   })
+
+  it('rejects crafted VP8X WebP dimension mismatch before invoking browser decode', async () => {
+    const body = new Uint8Array(48)
+    const view = new DataView(body.buffer)
+    body.set([82, 73, 70, 70], 0)
+    view.setUint32(4, 40, true)
+    body.set([87, 69, 66, 80], 8)
+    // VP8X claiming 1x1 with anim flag cleared.
+    body.set([86, 80, 56, 88], 12)
+    view.setUint32(16, 10, true)
+    // VP8 keyframe claiming 16383x16383.
+    body.set([86, 80, 56, 32], 30)
+    view.setUint32(34, 10, true)
+    body.set([0x9d, 0x01, 0x2a], 41)
+    view.setUint16(44, 16_383, true)
+    view.setUint16(46, 16_383, true)
+
+    const fixture = runtime(body, 65_536n)
+    const decodeImage = vi.fn(async () => ({ width: 1, height: 1 }))
+    await expect(FilePreview.open(
+      fileEntry(BigInt(body.byteLength), 'crafted.webp'),
+      fixture.revisions, fixture.broker, new AbortController().signal,
+      { decodeImage },
+    )).rejects.toThrow(ImagePreviewError)
+    expect(decodeImage).not.toHaveBeenCalled()
+    expect(fixture.releases()).toBe(1)
+  })
+
+  it('walks extended WebP across sniff windows and defers oversized VP8X automatic photos before continuing', async () => {
+    const makeExtendedWebp = (width: number, height: number): Uint8Array<ArrayBuffer> => {
+      const alphLen = 128 * 1024
+      const payloadLen = 4 + 18 + (8 + alphLen) + 18
+      const out = new Uint8Array(8 + payloadLen)
+      const view = new DataView(out.buffer)
+      out.set([82, 73, 70, 70], 0)
+      view.setUint32(4, payloadLen, true)
+      out.set([87, 69, 66, 80], 8)
+      // VP8X
+      out.set([86, 80, 56, 88], 12)
+      view.setUint32(16, 10, true)
+      out[20] = 0x10
+      const w = width - 1
+      const h = height - 1
+      out.set([w & 0xff, (w >>> 8) & 0xff, (w >>> 16) & 0xff, h & 0xff, (h >>> 8) & 0xff, (h >>> 16) & 0xff], 24)
+      // ALPH
+      out.set([65, 76, 80, 72], 30)
+      view.setUint32(34, alphLen, true)
+      // VP8
+      const vp8Offset = 38 + alphLen
+      out.set([86, 80, 56, 32], vp8Offset)
+      view.setUint32(vp8Offset + 4, 10, true)
+      out.set([0x9d, 0x01, 0x2a], vp8Offset + 11)
+      view.setUint16(vp8Offset + 14, width & 0x3fff, true)
+      view.setUint16(vp8Offset + 16, height & 0x3fff, true)
+      return out
+    }
+
+    // Valid extended WebP opens cleanly across continuation windows.
+    const valid = makeExtendedWebp(640, 480)
+    const validFixture = runtime(valid, 65_536n)
+    const preview = await FilePreview.open(
+      fileEntry(BigInt(valid.byteLength), 'photo.webp'),
+      validFixture.revisions, validFixture.broker, new AbortController().signal,
+      {
+        decodeImage: async () => ({ width: 640, height: 480 }),
+        createObjectUrl: () => 'blob:extended-webp',
+        revokeObjectUrl: () => undefined,
+      },
+    )
+    expect(preview.current).toMatchObject({ kind: 'image', mimeType: 'image/webp', width: 640, height: 480 })
+    await preview.close()
+
+    // Oversized VP8X (>32 MiB RGBA automatic photo cap) defers after block 0 without reading ALPH/VP8 windows.
+    const oversized = makeExtendedWebp(4000, 3000)
+    const autoFixture = runtime(oversized, 65_536n)
+    const decodeImage = vi.fn(async () => ({ width: 4000, height: 3000 }))
+    await expect(FilePreview.openAutomaticPhoto(
+      fileEntry(BigInt(oversized.byteLength), 'huge.webp'),
+      autoFixture.revisions, autoFixture.broker, new AbortController().signal,
+      { decodeImage },
+    )).rejects.toThrow(AutomaticPhotoDeferredError)
+    expect(decodeImage).not.toHaveBeenCalled()
+    expect(autoFixture.lane.calls).toEqual([0n])
+    expect(autoFixture.releases()).toBe(1)
+  })
 })

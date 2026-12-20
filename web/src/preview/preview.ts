@@ -226,8 +226,12 @@ export class FilePreview {
       : BigInt(IMAGE_HEADER_BYTES)
     const header = await this.#source.read(byteRange(0n, headerEnd), signal)
     const sniffed = sniffImageHeader(header, this.#source.exactSize)
-    if (intent === 'automatic-photo' && isImageHeaderContinuation(sniffed) && sniffed.format === 'png') {
-      // IHDR fixes decoded size; metadata reads cannot make an oversized image eligible.
+    if (
+      intent === 'automatic-photo' &&
+      isImageHeaderContinuation(sniffed) &&
+      (sniffed.format === 'png' || (sniffed.format === 'webp' && sniffed.header !== undefined))
+    ) {
+      // IHDR and VP8X fix decoded size; metadata reads cannot make an oversized image eligible.
       requireAutomaticPhotoHeader(sniffed.header)
     }
     const image = await this.#completeImageHeader(sniffed, signal)
