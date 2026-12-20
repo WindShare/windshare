@@ -2,7 +2,7 @@ use super::{Language, formatting::sanitize_display_text};
 use std::fmt::Write as _;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure,
+    Failure, Setup, SetupRecovery,
 };
 
 const CONFIG_FILE_ENV: &str = "WINDSHARE_CONFIG_FILE";
@@ -31,6 +31,27 @@ impl Language {
         )
     }
 
+    pub fn setup_failure_message(self, setup: &Setup, failure: &Failure) -> String {
+        let mut message = self.failure_message(failure);
+        // Cancellation and revocation can fail on the same network path, but
+        // switching credentials is only an alternative for a pairing attempt.
+        if let Setup::Failed {
+            recovery: Some(SetupRecovery::Restart | SetupRecovery::Continue),
+            error,
+            ..
+        } = setup
+            && error == failure
+            && (self.proxy_guidance(failure).is_some()
+                || matches!(failure.code.as_str(), "setup_timeout" | "setup_unreachable"))
+        {
+            message.push_str(match self {
+                Self::English => " You can also add the relay with an existing access key.",
+                Self::SimplifiedChinese => "也可使用已有访问密钥添加中转。",
+            });
+        }
+        message
+    }
+
     pub fn failure_message(self, failure: &Failure) -> String {
         if let Some(config) = failure.config_failure.as_deref() {
             return self.config_failure_error(config);
@@ -40,12 +61,8 @@ impl Language {
         }
         if let Some(guidance) = self.proxy_guidance(failure) {
             return match self {
-                Self::English => format!(
-                    "Proxy connection failed. {guidance} You can also add the relay with an existing access key."
-                ),
-                Self::SimplifiedChinese => {
-                    format!("代理连接失败。{guidance}也可使用已有访问密钥添加中转。")
-                }
+                Self::English => format!("Proxy connection failed. {guidance}"),
+                Self::SimplifiedChinese => format!("代理连接失败。{guidance}"),
             };
         }
         if self == Self::SimplifiedChinese {

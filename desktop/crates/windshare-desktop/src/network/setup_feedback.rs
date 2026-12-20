@@ -61,7 +61,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
                         if setup.can_retry_revocation() {
                             locale.revocation_pending_message(error)
                         } else {
-                            locale.failure_message(error)
+                            locale.setup_failure_message(setup, error)
                         },
                         15.,
                     )

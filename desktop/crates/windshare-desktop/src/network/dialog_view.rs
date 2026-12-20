@@ -412,7 +412,7 @@ impl SetupDialog {
                     .text_color(Tone::Mint.text(theme)),
             ),
             _ => self.visible_failure(cx).map(|error| {
-                let mut message = locale.failure_message(error);
+                let mut message = locale.setup_failure_message(setup, error);
                 if error.code == "setup_pending"
                     && let Some(context) = setup.context()
                     && !context.relay_url.is_empty()

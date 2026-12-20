@@ -74,23 +74,7 @@ func NewNetwork(base *http.Transport) Network {
 	}
 	network := Network{proxy: transport.Proxy}
 	transport.Proxy = selectedProxy
-	onConnect := transport.OnProxyConnectResponse
-	transport.OnProxyConnectResponse = func(ctx context.Context, proxy *url.URL, req *http.Request, res *http.Response) error {
-		// net/http discards the CONNECT status after this hook. Preserve the
-		// caller's hook without letting its text replace the status diagnosis.
-		status := res.StatusCode
-		var err error
-		if onConnect != nil {
-			err = onConnect(ctx, proxy, req, res)
-		}
-		if status != http.StatusOK {
-			return proxyRejection(status)
-		}
-		if err != nil {
-			return &proxyFailure{problem: problemProxyConfig, cause: err}
-		}
-		return nil
-	}
+	observeProxyConnect(transport)
 	network.client = &http.Client{
 		Timeout: requestTimeout, Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -118,7 +102,7 @@ func (network Network) routeRequest(req *http.Request, direct addressConstraint)
 		return routedRequest{route: routeProxy}, err
 	}
 	if proxy != nil {
-		ctx := context.WithValue(req.Context(), proxyKey{}, proxy)
+		ctx := context.WithValue(req.Context(), proxyKey{}, &proxyAttempt{address: proxy})
 		return routedRequest{req: req.WithContext(ctx), client: network.client, route: routeProxy}, nil
 	}
 	if direct == publicOnDirectDial {
@@ -249,9 +233,9 @@ func (request routedRequest) traceConnection(out any) error {
 	if !ok || failure.readingBody {
 		return err
 	}
-	// A broken CONNECT reply can fail before net/http calls the response
-	// hook. Bound retries even when no HTTP status could be parsed.
-	if request.route == routeProxy && !isTLSCertificateError(err) && !isTLSHandshakeError(err) && !errors.Is(err, http.ErrSchemeMismatch) {
+	// A pooled connection can win a race with an outstanding CONNECT.
+	// Only attribute its failure before a connection has been acquired.
+	if proxy := requestProxy(request.req.Context()); proxy != nil && proxy.awaitingConnect.Load() {
 		err = &proxyFailure{problem: problemProxy, cause: failure.cause}
 	}
 	return &unsentError{err}

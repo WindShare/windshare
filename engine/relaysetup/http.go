@@ -61,6 +61,7 @@ var ErrDiscoveryQuery = errors.New("relay discovery does not accept query parame
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
 type transportError struct {
+	route       requestRoute
 	method      string
 	cause       error
 	readingBody bool
@@ -248,6 +249,11 @@ func failureDiagnosticAttr(err error) (slog.Attr, bool) {
 		return proxy.diagnostic(), true
 	}
 	if transport, ok := errors.AsType[*transportError](err); ok && transport.cause != nil {
+		// A proxied transport can include credentials in its underlying error
+		// even when the failure is beyond CONNECT.
+		if transport.route == routeProxy {
+			return slog.String("connection_problem", string(transport.problem())), true
+		}
 		return slog.Any("cause", transport.cause), true
 	}
 	if statusErr, ok := errors.AsType[*serverStatusError](err); ok {
@@ -371,10 +377,10 @@ func (r routedRequest) exchange(out any) error {
 		if errors.Is(err, publicdial.ErrAddress) {
 			return ErrPublicAddress
 		}
-		return &transportError{method: method, cause: err}
+		return &transportError{route: r.route, method: method, cause: err}
 	}
 	defer response.Body.Close()
-	if r.route == routeProxy && response.StatusCode == http.StatusProxyAuthRequired {
+	if response.StatusCode == http.StatusProxyAuthRequired && requestProxy(ctx).forwardsHTTP(r.req.URL) {
 		return proxyRejection(response.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
@@ -382,7 +388,7 @@ func (r routedRequest) exchange(out any) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &transportError{method: method, cause: err, readingBody: true}
+		return &transportError{route: r.route, method: method, cause: err, readingBody: true}
 	}
 	if len(data) > maximumResponseBytes {
 		return errors.New("access service response exceeds the size limit")

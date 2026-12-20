@@ -387,7 +387,7 @@ func setupNeedsHint(ctx context.Context, err error) bool {
 	case relaysetup.RecoveryContinue, relaysetup.RecoveryBlocked, relaysetup.RecoveryReplace, relaysetup.RecoveryCancel, relaysetup.RecoveryRevoke:
 		return true
 	case relaysetup.RecoveryRestart:
-		return ctx.Err() != nil || relaysetup.ConnectionProblemOf(err).IsProxy()
+		return ctx.Err() != nil || failure.SuggestAccessKey()
 	default:
 		return ctx.Err() != nil
 	}
@@ -398,9 +398,8 @@ func (app *App) writeRelaySetupHint(err error) {
 	if !errors.As(err, &failure) {
 		return
 	}
-	proxy := relaysetup.ConnectionProblemOf(err).IsProxy()
-	if proxy && failure.Recovery.Action == relaysetup.RecoveryRestart {
-		app.writeCompleteLine("Retry after checking the proxy, or use an existing key with relay add --access-key.")
+	if failure.Recovery.Action == relaysetup.RecoveryRestart && failure.SuggestAccessKey() {
+		app.writeCompleteLine("Retry the command, or use an existing key with relay add --access-key.")
 		return
 	}
 	if failure.Recovery.Action == relaysetup.RecoveryContinue {
@@ -409,7 +408,7 @@ func (app *App) writeRelaySetupHint(err error) {
 		case errors.Is(err, relaysetup.ErrConsoleMismatch):
 			app.writeCompleteLine("Setup is still saved. To abandon it, run %s", cancel)
 			return
-		case proxy, errors.Is(err, relaysetup.ErrPublicAddress), errors.Is(err, relaysetup.ErrDenied):
+		case failure.SuggestAccessKey():
 			app.writeCompleteLine("Repeat the command to continue pairing. Before using relay add --access-key, cancel the saved pairing with: %s", cancel)
 			return
 		}

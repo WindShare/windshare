@@ -1,6 +1,7 @@
 package relaysetup
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 const (
@@ -56,8 +58,8 @@ func proxyRejection(status int) *proxyFailure {
 	return &proxyFailure{problem: problem, status: status}
 }
 
-// Only the transport can distinguish the proxy handshake from an origin
-// failure. A TLS failure after CONNECT belongs to the console.
+// Dialing the proxy and negotiating SOCKS produce typed errors. The HTTP
+// CONNECT exchange needs separate observation when the response is malformed.
 func proxyConnectFailure(err error) *proxyFailure {
 	if failure, ok := errors.AsType[*proxyFailure](err); ok {
 		return failure
@@ -122,7 +124,61 @@ func validProxy(proxy *url.URL) bool {
 // with discovery tracing or the public dial policy.
 type proxyKey struct{}
 
+type proxyAttempt struct {
+	address         *url.URL
+	awaitingConnect atomic.Bool
+}
+
+// A 407 on an established tunnel is an application response. Only a
+// forward proxy can challenge an ordinary request outside CONNECT.
+func (attempt *proxyAttempt) forwardsHTTP(target *url.URL) bool {
+	return attempt != nil && target.Scheme == "http" &&
+		(attempt.address.Scheme == "http" || attempt.address.Scheme == "https")
+}
+
+func requestProxy(ctx context.Context) *proxyAttempt {
+	attempt, _ := ctx.Value(proxyKey{}).(*proxyAttempt)
+	return attempt
+}
+
 func selectedProxy(req *http.Request) (*url.URL, error) {
-	proxy, _ := req.Context().Value(proxyKey{}).(*url.URL)
-	return proxy, nil
+	if attempt := requestProxy(req.Context()); attempt != nil {
+		return attempt.address, nil
+	}
+	return nil, nil
+}
+
+func observeProxyConnect(transport *http.Transport) {
+	// net/http can return the same untyped I/O error while reading CONNECT
+	// or during TLS inside the tunnel. Only the former implicates the proxy.
+	getHeader := transport.GetProxyConnectHeader
+	transport.GetProxyConnectHeader = func(ctx context.Context, proxy *url.URL, target string) (http.Header, error) {
+		if attempt := requestProxy(ctx); attempt != nil {
+			attempt.awaitingConnect.Store(true)
+		}
+		if getHeader != nil {
+			return getHeader(ctx, proxy, target)
+		}
+		return transport.ProxyConnectHeader, nil
+	}
+	onConnect := transport.OnProxyConnectResponse
+	transport.OnProxyConnectResponse = func(ctx context.Context, proxy *url.URL, req *http.Request, res *http.Response) error {
+		if attempt := requestProxy(ctx); attempt != nil {
+			attempt.awaitingConnect.Store(false)
+		}
+		// net/http discards the CONNECT status after this hook. Preserve the
+		// caller's hook without letting its text replace the status diagnosis.
+		status := res.StatusCode
+		var err error
+		if onConnect != nil {
+			err = onConnect(ctx, proxy, req, res)
+		}
+		if status != http.StatusOK {
+			return proxyRejection(status)
+		}
+		if err != nil {
+			return &proxyFailure{problem: problemProxyConfig, cause: err}
+		}
+		return nil
+	}
 }

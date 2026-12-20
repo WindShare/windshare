@@ -3,6 +3,7 @@ package relaysetup
 import (
 	"context"
 	"errors"
+	"net/http"
 )
 
 // RecoveryAction describes what the last observed transaction permits, rather
@@ -44,6 +45,23 @@ func (failure *SetupError) Error() string {
 }
 
 func (failure *SetupError) Unwrap() error { return failure.cause }
+
+// SuggestAccessKey keeps the alternative available when the console or a
+// configured proxy is unreachable. A direct relay discovery failure should
+// first prompt the user to fix the relay address or connectivity.
+func (failure *SetupError) SuggestAccessKey() bool {
+	switch failure.Recovery.Action {
+	case RecoveryContinue:
+		return ConnectionProblemOf(failure) != "" || errors.Is(failure, ErrPublicAddress) || errors.Is(failure, ErrDenied)
+	case RecoveryRestart:
+		if transport, ok := errors.AsType[*transportError](failure); ok {
+			return transport.method == http.MethodPost || transport.route == routeProxy
+		}
+		return ConnectionProblemOf(failure).IsProxy()
+	default:
+		return false
+	}
+}
 
 // recoveryStore observes existing transactions only; it performs no extra I/O.
 // Each Run owns one instance, so concurrent cancellation cannot overwrite the

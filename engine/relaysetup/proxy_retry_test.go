@@ -33,6 +33,7 @@ func TestProxyHandshakeFailuresPreserveInstallation(t *testing.T) {
 		{"HTTP proxy configured as HTTPS", "https", "HTTP/1.1 400 Bad Request\r\n\r\n", problemProxyConfig, 0},
 		{"SOCKS authentication unavailable", "socks5", "\x05\xff", problemProxyAuth, 0},
 		{"invalid CONNECT response", "http", "unexpected protocol\r\n\r\n", problemProxy, installationRecoveryWindow},
+		{"target disconnects after CONNECT", "http", "HTTP/1.1 200 OK\r\n\r\n", problemUnreachable, installationRecoveryWindow},
 		{"proxy restarting", "http", "", problemProxy, installationRecoveryWindow},
 		{"temporary outage", "http", "HTTP/1.1 503 Unavailable\r\n\r\n", problemProxy, installationRecoveryWindow},
 	} {
