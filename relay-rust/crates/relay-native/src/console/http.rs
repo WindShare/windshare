@@ -1,4 +1,4 @@
-use super::{Console, Reply, Result, Route};
+use super::{Console, Reply, Result, Route, now_ms};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -31,14 +31,6 @@ fn response(status: StatusCode, kind: &str, cache_control: &str, body: Bytes) ->
         .expect("static response headers")
 }
 
-fn now_ms() -> Result<u64> {
-    Ok(u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis(),
-    )?)
-}
-
 impl Console {
     async fn run(
         &self,
@@ -47,19 +39,17 @@ impl Console {
         session: String,
         node: &crate::node::Runtime,
     ) -> Result<Reply> {
-        // Wait without occupying a blocking thread. The worker must keep the gate
-        // even if the HTTP deadline drops its JoinHandle during an Argon2 call.
-        let guard = match route {
-            Route::Password(_) => Some(self.0.password_gate.clone().lock_owned().await),
-            Route::Management(..) => None,
-        };
-        let console = self.clone();
-        let node = node.clone();
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            console.execute(route, &body, &session, now_ms, Some(&node))
-        })
-        .await?
+        match route {
+            Route::Password(action) => self.run_password(action, body, session).await,
+            Route::Direct(method, uri) => {
+                let console = self.clone();
+                let node = node.clone();
+                tokio::task::spawn_blocking(move || {
+                    console.direct(&method, &uri, &body, &session, now_ms()?, Some(&node))
+                })
+                .await?
+            }
+        }
     }
 
     pub(crate) fn handles(path: &str) -> bool {

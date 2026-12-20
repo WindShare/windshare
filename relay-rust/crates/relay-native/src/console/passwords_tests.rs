@@ -20,8 +20,8 @@ fn initialized_console() -> (tempfile::TempDir, Console, String) {
     // Exercise the transaction boundary without spending Argon2 time on each interleaving.
     let owner = console
         .finish_password(
-            Verified::Initialize {
-                hash: INITIAL.into(),
+            ComputedPassword::Initialize {
+                new_hash: INITIAL.into(),
             },
             "",
             || Ok(START),
@@ -32,16 +32,16 @@ fn initialized_console() -> (tempfile::TempDir, Console, String) {
     (dir, console, owner)
 }
 
-fn pending_change(console: &Console, owner: &str) -> Verified {
-    let check = console
+fn pending_change(console: &Console, owner: &str) -> ComputedPassword {
+    let prepared = console
         .begin_password(PasswordAction::Change, &json!({}), owner, || Ok(START))
         .unwrap();
-    let PasswordCheck::Change(expected) = check else {
+    let PreparedPassword::Change { stored_hash } = prepared else {
         panic!("missing password snapshot")
     };
-    Verified::Change {
-        expected,
-        hash: "replacement".into(),
+    ComputedPassword::Change {
+        previous_hash: stored_hash,
+        new_hash: "replacement".into(),
     }
 }
 
@@ -106,7 +106,7 @@ fn stale_password_results_cannot_create_sessions_or_replace_a_newer_record() {
     let login = console
         .begin_password(PasswordAction::Login, &json!({}), "", || Ok(START))
         .unwrap();
-    let PasswordCheck::Login(expected) = login else {
+    let PreparedPassword::Login { stored_hash } = login else {
         panic!("missing password snapshot")
     };
     console
@@ -116,7 +116,13 @@ fn stale_password_results_cannot_create_sessions_or_replace_a_newer_record() {
         .unwrap();
 
     assert_eq!(
-        rejected(console.finish_password(Verified::Login { expected }, "", || Ok(START))),
+        rejected(console.finish_password(
+            ComputedPassword::Login {
+                expected_hash: stored_hash,
+            },
+            "",
+            || Ok(START)
+        )),
         ConsoleError::unauthorized("invalid_password")
     );
     assert_eq!(
@@ -125,8 +131,8 @@ fn stale_password_results_cannot_create_sessions_or_replace_a_newer_record() {
     );
     assert_eq!(
         rejected(console.finish_password(
-            Verified::Initialize {
-                hash: "late".into()
+            ComputedPassword::Initialize {
+                new_hash: "late".into()
             },
             "",
             || Ok(START)
@@ -159,4 +165,49 @@ fn failed_password_checks_consume_independent_attempt_budgets() {
         }
         assert_eq!(attempt().status, StatusCode::TOO_MANY_REQUESTS);
     }
+}
+
+#[test]
+fn initialize_rejects_invalid_password_before_starting_hashing() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::generate().unwrap();
+    let console = open(
+        &dir.path().join("node.sqlite"),
+        &identity,
+        &Policy::default(),
+    );
+    let result = console.begin_password(
+        PasswordAction::Initialize,
+        &json!({"token": identity.initialization_token(), "password": "short"}),
+        "",
+        || Ok(START),
+    );
+    assert_eq!(
+        result.err().unwrap().downcast::<ConsoleError>().unwrap(),
+        ConsoleError::bad_request("invalid_request")
+    );
+    let db = console.lock_db().unwrap();
+    assert_eq!(stored_password(&db).unwrap(), None);
+}
+
+#[test]
+fn abandoned_caller_aborts_password_request_without_mutating_state() {
+    let (_dir, console, owner) = initialized_console();
+    let caller = CallerState::active();
+    caller.abandon();
+    let result = {
+        let permit = console.0.password_gate.try_acquire().unwrap();
+        console.password_request(
+            &permit,
+            PasswordAction::Change,
+            &json!({"current_password": "ignored", "new_password": "replacement-password"}),
+            &owner,
+            || Ok(START),
+            &caller,
+        )
+    };
+    assert!(result.is_err());
+    let db = console.lock_db().unwrap();
+    assert_eq!(stored_password(&db).unwrap().as_deref(), Some(INITIAL));
+    assert!(sessions::authenticated(&db, &owner, START).unwrap());
 }

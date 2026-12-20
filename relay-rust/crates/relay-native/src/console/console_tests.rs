@@ -18,8 +18,24 @@ impl Console {
         now: u64,
         node: Option<&crate::node::Runtime>,
     ) -> Result<Reply> {
-        let route = Route::new(method.clone(), path.parse()?);
-        self.execute(route, body, session, || Ok(now), node)
+        match Route::new(method.clone(), path.parse()?) {
+            Route::Password(action) => {
+                let permit = self
+                    .0
+                    .password_gate
+                    .try_acquire()
+                    .expect("uncontended password gate in synchronous test");
+                self.password_request(
+                    &permit,
+                    action,
+                    body,
+                    session,
+                    || Ok(now),
+                    &passwords::CallerState::active(),
+                )
+            }
+            Route::Direct(method, uri) => self.direct(&method, &uri, body, session, now, node),
+        }
     }
 }
 

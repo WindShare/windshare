@@ -18,11 +18,10 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use hyper::{Method, StatusCode, Uri};
-use passwords::PasswordAction;
+use passwords::{PasswordAction, PasswordGate};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::Mutex as AsyncMutex;
 use windshare_relay_access::Digest;
 use windshare_relay_console::http::{ConsoleError, is_claimant_endpoint};
 
@@ -30,7 +29,7 @@ use windshare_relay_console::http::{ConsoleError, is_claimant_endpoint};
 pub struct Console(Arc<Inner>);
 struct Inner {
     db: Mutex<Connection>,
-    password_gate: Arc<AsyncMutex<()>>,
+    password_gate: PasswordGate,
     access: Service,
     origin: String,
     relay: String,
@@ -41,8 +40,10 @@ struct Inner {
 }
 
 enum Route {
+    /// Serialized two-phase password endpoints that compute Argon2 outside SQLite.
     Password(PasswordAction),
-    Management(Method, Uri),
+    /// Single-transaction console endpoints that do not touch Argon2.
+    Direct(Method, Uri),
 }
 
 impl Route {
@@ -51,7 +52,7 @@ impl Route {
             (&Method::POST, "/api/initialize") => Self::Password(PasswordAction::Initialize),
             (&Method::POST, "/api/login") => Self::Password(PasswordAction::Login),
             (&Method::POST, "/api/password") => Self::Password(PasswordAction::Change),
-            _ => Self::Management(method, uri),
+            _ => Self::Direct(method, uri),
         }
     }
 }
@@ -101,6 +102,14 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
+fn now_ms() -> Result<u64> {
+    Ok(u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?)
+}
+
 impl Console {
     pub(crate) fn open(
         endpoint: &Endpoint,
@@ -132,7 +141,7 @@ impl Console {
         }
         Ok(Some(Self(Arc::new(Inner {
             db: Mutex::new(db),
-            password_gate: Arc::default(),
+            password_gate: PasswordGate::default(),
             access,
             origin,
             relay: endpoint.relay_url().to_owned(),
@@ -154,23 +163,7 @@ impl Console {
             .map_err(|_| anyhow!("console store poisoned"))
     }
 
-    fn execute(
-        &self,
-        route: Route,
-        body: &Value,
-        session: &str,
-        now: impl Fn() -> Result<u64>,
-        node: Option<&crate::node::Runtime>,
-    ) -> Result<Reply> {
-        match route {
-            Route::Password(action) => self.password_request(action, body, session, now),
-            Route::Management(method, uri) => {
-                self.management(&method, &uri, body, session, now()?, node)
-            }
-        }
-    }
-
-    fn management(
+    fn direct(
         &self,
         method: &Method,
         uri: &Uri,
