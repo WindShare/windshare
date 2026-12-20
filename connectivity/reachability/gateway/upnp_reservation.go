@@ -17,13 +17,14 @@ const (
 	noInstallFallback installFallback = iota
 	tryFixedPort
 	retryPortConflict
-	skipServiceForMapping
+	skipConflictingService
+	tryNextService
 	skipUnreachableService
 	discardService
 )
 
-// Only an unsent or explicitly rejected creation can authorize another write.
-// Renewals must stay on their original service and external port.
+// A failed creation alone permits another write only if it was unsent or
+// explicitly rejected. Accepted mappings need separate readback evidence.
 func fallbackForCreation(err error) installFallback {
 	if err == nil || errors.Is(err, errUnauthorized) || errors.Is(err, context.Canceled) {
 		return noInstallFallback
@@ -41,7 +42,7 @@ func fallbackForCreation(err error) installFallback {
 		case soapConflict:
 			return retryPortConflict
 		case soapOtherMechanismConflict:
-			return skipServiceForMapping
+			return skipConflictingService
 		case soapInvalidAction, soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly, soapNoPorts:
 			return discardService
 		}
@@ -50,13 +51,17 @@ func fallbackForCreation(err error) installFallback {
 		case soapInvalidAction:
 			return tryFixedPort
 		case soapOtherMechanismConflict:
-			return skipServiceForMapping
+			return skipConflictingService
 		case soapNoPorts:
 			return discardService
 		}
 	case "AddPinhole":
-		if f.Code == soapInvalidAction {
+		switch f.Code {
+		case soapInvalidAction:
 			return discardService
+		case soapPinholeSpaceExhausted, soapProtocolNotSupported:
+			// Capacity can recover and another protocol may still work.
+			return tryNextService
 		}
 	}
 	return noInstallFallback
@@ -114,8 +119,7 @@ func (u *UPnP) reservePort(ctx context.Context, request r.Request) mappingWrite 
 	if errors.Is(lookupErr, errUnauthorized) {
 		return mappingWrite{err: lookupErr}
 	}
-	fault, ok := errors.AsType[*SOAPFault](lookupErr)
-	if !ok || fault.StatusCode != http.StatusInternalServerError || fault.Code != soapNoMapping {
+	if !confirmsMappingAbsent(lookupErr) {
 		u.trace(request, "upnp-alternate-port-skipped", lookupErr)
 		return write
 	}

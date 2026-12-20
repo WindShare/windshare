@@ -75,7 +75,7 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 		control = local
 	}
 	route := upnpRoute{generation: request.Endpoint.Generation, local: control, gateway: a.Gateway, egress: a.Egress}
-	candidates, err := a.cache.open(route, local)
+	candidates, err := a.cache.open(route, local, request.Endpoint.Protocol)
 	if err != nil {
 		return r.Lease{}, err
 	}
@@ -112,7 +112,14 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 			case discardService:
 				candidates.invalidateCached(client.Service)
 				client.trace(request, "upnp-service-rejected", err)
-			case retryPortConflict, skipServiceForMapping:
+			case tryNextService:
+				// A completed rollback can outlive the original operation.
+				// Keep its failure diagnostic without starting another search.
+				if operation.Err() != nil {
+					return r.Lease{}, err
+				}
+				client.trace(request, "upnp-install-fallback", err)
+			case retryPortConflict, skipConflictingService:
 				// The reservation step has exhausted any safe port retry.
 				// A conflict leaves the service usable by other endpoints.
 				client.trace(request, "upnp-mapping-conflict", err)

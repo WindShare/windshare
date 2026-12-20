@@ -31,8 +31,7 @@ func (u *UPnP) install(ctx context.Context, request r.Request, external netip.Ad
 		GatewayID: u.Service.Gateway.String(), ResourceID: fmt.Sprintf("upnp:%d:%d", request.Endpoint.Protocol, write.port),
 		Kind: "ipv4-mapping",
 	}
-	verified, err := u.confirmMapping(ctx, request, lease, write)
-	return verified, noInstallFallback, err
+	return u.confirmMapping(ctx, request, lease, write)
 }
 
 func (u *UPnP) renewMapping(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
@@ -45,7 +44,8 @@ func (u *UPnP) renewMapping(ctx context.Context, request r.Request, lease r.Leas
 		}
 		u.trace(request, "upnp-renewal-unconfirmed", write.err)
 	}
-	return u.confirmMapping(ctx, request, lease, write)
+	verified, _, err := u.confirmMapping(ctx, request, lease, write)
+	return verified, err
 }
 
 type mappingToken struct {
@@ -125,31 +125,41 @@ func (w mappingWrite) assess(previous mappingToken, limit time.Duration, entry m
 	return rejectMapping, 0
 }
 
-func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite) (r.Lease, error) {
+func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite) (r.Lease, installFallback, error) {
 	previous, renewing := lease.Token.(mappingToken)
+	// A read can race an unacknowledged write. Even a matching marker
+	// authorizes reconciliation only, never installation on a second WAN.
+	acknowledgedCreate := !renewing && write.err == nil
 	entry, err := u.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, write.port))
 	if err != nil {
-		// Only a confirmed new installation needs rollback. Keep a known
-		// lease on transient read failure, and never delete an unknown rule.
-		if !renewing && write.err == nil && !errors.Is(err, r.ErrLeaseLost) {
+		if acknowledgedCreate && confirmsMappingAbsent(err) {
+			return r.Lease{}, tryNextService, err
+		}
+		// An unreadable entry permits best-effort rollback of an acknowledged
+		// create, but supplies no evidence that the mapping was invalid.
+		if acknowledgedCreate && !errors.Is(err, r.ErrLeaseLost) {
 			lease.Token = write.mappingToken
 			err = errors.Join(err, revokeInvalid(ctx, u, request, lease))
 		}
-		return r.Lease{}, errors.Join(write.err, err)
+		return r.Lease{}, noInstallFallback, errors.Join(write.err, err)
 	}
 	decision, lifetime := write.assess(previous, request.Lifetime, entry)
 	switch decision {
 	case publishMapping:
 		lease.Token = write.mappingToken
 		lease.Lifetime = lifetime
-		return lease, nil
+		return lease, noInstallFallback, nil
 	case revokeInvalidMapping:
 		lease.Token = write.mappingToken
 		u.trace(request, "upnp-invalid-mapping-rollback", r.ErrInvalidResponse)
-		return r.Lease{}, errors.Join(write.err, revokeInvalid(ctx, u, request, lease))
+		deleteErr := deleteInvalidLease(ctx, u, request, lease)
+		if acknowledgedCreate && deleteErr == nil {
+			return r.Lease{}, tryNextService, errInvalidLease
+		}
+		return r.Lease{}, noInstallFallback, errors.Join(write.err, errInvalidLease, deleteErr)
 	case retainPreviousLease:
 		// The old lease remains usable only until its original expiry.
-		return r.Lease{}, write.err
+		return r.Lease{}, noInstallFallback, write.err
 	}
 	// Losing authority to publish or renew a mapping does not confer
 	// authority to remove it, even if the IGD reports a permanent lease.
@@ -161,5 +171,5 @@ func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Le
 	if renewing {
 		err = errors.Join(err, r.ErrLeaseLost)
 	}
-	return r.Lease{}, err
+	return r.Lease{}, noInstallFallback, err
 }

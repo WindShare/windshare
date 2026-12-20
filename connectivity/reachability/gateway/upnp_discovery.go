@@ -29,9 +29,26 @@ type upnpCache struct {
 }
 
 type upnpEntry struct {
-	mapping, firewall confirmedService
+	mapping, firewall protocolServices
 	active            *upnpSearch
 	users             int
+}
+
+// Discovery is shared, but one WAN may accept only one transport protocol.
+// A first attempt can borrow the other protocol's hit without another scan.
+type protocolServices struct {
+	udp, tcp confirmedService
+}
+
+func (s *protocolServices) valid(now time.Time) bool {
+	return s.udp.valid(now) || s.tcp.valid(now)
+}
+
+func (s *protocolServices) slots(protocol r.Protocol) (preferred, sibling *confirmedService) {
+	if protocol == r.TCP {
+		return &s.tcp, &s.udp
+	}
+	return &s.udp, &s.tcp
 }
 
 type confirmedService struct {
@@ -59,18 +76,19 @@ type upnpCandidates struct {
 	entry      *upnpEntry
 	local      netip.Addr
 	preferred  *confirmedService
+	sibling    *confirmedService
 	cached     confirmedService
 	search     *upnpSearch
 	index      int
 	seenCached bool
 }
 
-func (c *upnpCache) open(route upnpRoute, local netip.Addr) (*upnpCandidates, error) {
+func (c *upnpCache) open(route upnpRoute, local netip.Addr, protocol r.Protocol) (*upnpCandidates, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := time.Now()
 	entry := c.entries[route]
 	if entry == nil {
-		now := time.Now()
 		for key, stale := range c.entries {
 			if stale.users == 0 && !stale.mapping.valid(now) && !stale.firewall.valid(now) {
 				delete(c.entries, key)
@@ -86,13 +104,16 @@ func (c *upnpCache) open(route upnpRoute, local netip.Addr) (*upnpCandidates, er
 		c.entries[route] = entry
 	}
 	entry.users++
-	preferred := &entry.mapping
+	services := &entry.mapping
 	if local.Is6() {
-		preferred = &entry.firewall
+		services = &entry.firewall
 	}
-	it := &upnpCandidates{cache: c, route: route, entry: entry, local: local, preferred: preferred}
-	if preferred.valid(time.Now()) {
-		it.cached = *preferred
+	it := &upnpCandidates{cache: c, route: route, entry: entry, local: local}
+	it.preferred, it.sibling = services.slots(protocol)
+	if it.preferred.valid(now) {
+		it.cached = *it.preferred
+	} else if it.sibling.valid(now) {
+		it.cached = *it.sibling
 	}
 	return it, nil
 }
@@ -150,8 +171,10 @@ func (it *upnpCandidates) invalidateCached(service Service) {
 	}
 	it.cache.mu.Lock()
 	defer it.cache.mu.Unlock()
-	if *it.preferred == it.cached {
-		*it.preferred = confirmedService{}
+	for _, slot := range []*confirmedService{it.preferred, it.sibling} {
+		if *slot == it.cached {
+			*slot = confirmedService{}
+		}
 	}
 }
 
@@ -159,9 +182,13 @@ func (it *upnpCandidates) confirm(service Service) {
 	it.cache.mu.Lock()
 	defer it.cache.mu.Unlock()
 	now := time.Now()
-	// A successful retry can refill an evicted entry. Preserve a sibling's
-	// newer choice and keep ordinary hits from extending the cache forever.
+	// Preserve a concurrent winner. Borrowing a hit must not let UDP and
+	// TCP keep an old description alive by extending each other's expiry.
 	if it.preferred.valid(now) && (*it.preferred != it.cached || service == it.cached.service) {
+		return
+	}
+	if service == it.cached.service && it.cached.valid(now) {
+		*it.preferred = it.cached
 		return
 	}
 	*it.preferred = confirmedService{service: service, until: now.Add(upnpServiceTTL)}

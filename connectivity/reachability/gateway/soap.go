@@ -20,7 +20,9 @@ const maxXMLDepth = 16
 const (
 	soapInvalidAction          = 401
 	soapNotAuthorized          = 606
+	soapPinholeSpaceExhausted  = 701
 	soapNoPinhole              = 704
+	soapProtocolNotSupported   = 705
 	soapNoMapping              = 714
 	soapConflict               = 718
 	soapSamePortOnly           = 724
@@ -76,6 +78,14 @@ func classifyWrite(err error) writeOutcome {
 func (f *SOAPFault) reportsMissingEntry() bool {
 	return (f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping) ||
 		(f.Action == "UpdatePinhole" && f.Code == soapNoPinhole)
+}
+
+// A contradictory HTTP 200 fault can retire a lease, but cannot authorize
+// a new write on this or another WAN service.
+func confirmsMappingAbsent(err error) bool {
+	f, ok := errors.AsType[*SOAPFault](err)
+	return ok && f.StatusCode == http.StatusInternalServerError &&
+		f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping
 }
 
 func (f *SOAPFault) Unwrap() error {

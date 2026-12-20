@@ -81,7 +81,7 @@ func TestAutoUPnPConcurrentEndpointsShareOnlyDiscovery(t *testing.T) {
 }
 
 func confirmFirstService(ctx context.Context, cache *upnpCache, route upnpRoute, local netip.Addr, discover upnpDiscover) (Service, error) {
-	candidates, err := cache.open(route, local)
+	candidates, err := cache.open(route, local, r.UDP)
 	if err != nil {
 		return Service{}, err
 	}
@@ -195,7 +195,7 @@ func TestUPnPCacheRecoveryPreservesNewerService(t *testing.T) {
 	route := testUPnPRoute()
 	open := func() *upnpCandidates {
 		t.Helper()
-		candidates, err := cache.open(route, route.local)
+		candidates, err := cache.open(route, route.local, r.UDP)
 		if err != nil {
 			t.Fatal(err)
 		}
