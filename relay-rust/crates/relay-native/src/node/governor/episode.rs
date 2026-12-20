@@ -193,14 +193,11 @@ impl Episode {
         claim: Option<Claim>,
         output: &mut Output<'_, impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
     ) {
-        if let Some(active) = &mut self.competition {
-            if let Some((from, to)) = active.confirm(end, claim) {
-                self.burst.record(account, at, from, to, output);
-                self.burst.qualify(output);
-            }
-            if end < at.monotonic {
-                self.competition = None;
-            }
+        if let Some(active) = &mut self.competition
+            && let Some((from, to)) = active.confirm(end, claim)
+        {
+            self.burst.record(account, at, from, to, output);
+            self.burst.qualify(output);
         }
     }
 
@@ -214,6 +211,11 @@ impl Episode {
     ) -> bool {
         let now = at.monotonic;
         self.confirm(account, at, end, None, output);
+        // Only a scheduling observation can break a rotation. A checkpoint
+        // between two regular wakes can publish its tail but cannot time it out.
+        if end < now {
+            self.competition = None;
+        }
         if competing {
             self.competition
                 .get_or_insert(Competition::Opening { since: now });

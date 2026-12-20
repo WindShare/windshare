@@ -20,7 +20,7 @@ use windshare_relay_access::{
 
 enum Unavailable {
     Writer(Key),
-    Bandwidth,
+    Bandwidth(u64),
     Handoff { saturated: bool },
 }
 
@@ -264,6 +264,7 @@ impl State {
         let mut public_reserved = false;
         let available = self.pacing.replenish(now);
         let mut remaining = available;
+        let mut blocked_head = None;
         let pressure = loop {
             let result = self.scheduler.try_next(|session, class, bytes| {
                 let id = self.sessions[&session].directions[0];
@@ -284,7 +285,7 @@ impl State {
                 remaining
                     .reserve(class, bytes)
                     .then_some(())
-                    .ok_or(Unavailable::Bandwidth)
+                    .ok_or(Unavailable::Bandwidth(bytes))
             });
             let (session, granted_bytes) = match result {
                 Ok(Some((session, bytes, ()))) => (session, Some(bytes)),
@@ -297,9 +298,11 @@ impl State {
                 Ok(None) if self.active_lanes.len() + self.turn.drained.len() <= 1 => {
                     break Pressure::Idle;
                 }
-                Err(Unavailable::Bandwidth | Unavailable::Handoff { saturated: true }) => {
+                Err(Unavailable::Bandwidth(bytes)) => {
+                    blocked_head = Some(bytes);
                     break Pressure::Saturated;
                 }
+                Err(Unavailable::Handoff { saturated: true }) => break Pressure::Saturated,
                 Ok(None) | Err(Unavailable::Handoff { saturated: false }) => {
                     break if public_reserved {
                         Pressure::Refill {
@@ -346,11 +349,22 @@ impl State {
         let Some((issuer, at)) = meter else {
             return;
         };
+        // A single live lane cannot start a contest. A previous rotation or
+        // an outstanding handoff still needs its closing observation.
+        if self.active_lanes.len() + self.turn.drained.len() <= 1 && self.episodes.is_empty() {
+            return;
+        }
         let accounts = if self.episodes.needs_candidates(pressure, at.monotonic) {
             self.collect_candidates(issuer, now);
             self.candidates.accounts()
         } else {
             &[]
+        };
+        let pressure = match blocked_head {
+            Some(bytes) if !accounts.is_empty() => {
+                Pressure::Waiting(self.pacing.credit_wait(bytes))
+            }
+            _ => pressure,
         };
         self.episodes.schedule(
             at,

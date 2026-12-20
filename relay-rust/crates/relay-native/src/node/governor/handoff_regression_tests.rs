@@ -144,3 +144,109 @@ fn one_scheduler_outage_cannot_make_the_next_one_billable() {
         "outages_ms={OUTAGES_MS:?} charged_ms={charged:?}"
     );
 }
+
+#[test]
+fn late_pump_wakes_while_waiting_for_credit_keep_the_same_turns_and_charges() {
+    const FRAME: u64 = 65_536;
+    const RATE: u64 = FRAME / 2;
+    const RUN_MS: u64 = 16_000;
+    let run = |step: usize, skip: bool| {
+        let start = Instant::now();
+        let mut state = paced(start, RATE);
+        let mut writers = [1, 2].map(|id| writer(&mut state, id));
+        for writer in &writers {
+            state.offer(writer.lane, std::iter::repeat(FRAME), start);
+        }
+        let mut turns = Vec::new();
+        for ms in (0..=RUN_MS).step_by(step) {
+            // Lose several polls inside a frame without delaying any grant.
+            if skip && (1_005..1_040).contains(&(ms % 4_000)) {
+                continue;
+            }
+            let at = sample(start, ms);
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            for w in &mut writers {
+                while w.wake.notified().now_or_never().is_some() {
+                    claim_backlogged(w, &mut state, at, FRAME);
+                    turns.push((ms, w.lane, w.completed));
+                }
+            }
+        }
+        state.close_contention(sample(start, RUN_MS));
+        (
+            turns,
+            [1, 2].map(|id| charge_ms(&state.pending_priority, id)),
+        )
+    };
+    let nominal = usize::try_from(TICK.as_millis()).unwrap();
+    let reference = run(nominal, false);
+    assert_eq!(reference.0.len(), 8);
+    assert!(reference.1.iter().all(|&ms| ms >= 12_000));
+    for step in [32, 40, 50, 100] {
+        let mut expected = reference.clone();
+        let period = u64::try_from(step).unwrap();
+        // A frame that becomes affordable between polls goes on the next wake.
+        for (ms, _, _) in &mut expected.0 {
+            *ms = ms.div_ceil(period) * period;
+        }
+        assert_eq!(run(step, false), expected, "wake interval {step} ms");
+    }
+    assert_eq!(run(nominal, true), reference);
+}
+
+#[test]
+fn repeated_overdue_refills_cannot_establish_a_slow_rotation() {
+    const FRAME: u64 = 20_000;
+    const ACTIVE_MS: u64 = 200;
+    let start = Instant::now();
+    for gap in [31, 40, 100, 950] {
+        let mut state = paced(start, 1_000_000);
+        let mut writers = [1, 2].map(|id| writer(&mut state, id));
+        let mut spans = Vec::new();
+        let resume = ACTIVE_MS + 5 * gap;
+        let end = resume + ACTIVE_MS;
+        // Here credit would have paid for another frame inside every gap.
+        for ms in (0..=ACTIVE_MS)
+            .step_by(5)
+            .chain((1..5).map(|i| ACTIVE_MS + i * gap))
+            .chain((resume..=end).step_by(5))
+        {
+            let at = sample(start, ms);
+            for w in &writers {
+                state.offer(w.lane, std::iter::repeat(FRAME), at.monotonic);
+            }
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
+            for w in &mut writers {
+                while w.wake.notified().now_or_never().is_some() {
+                    claim_backlogged(w, &mut state, at, FRAME);
+                }
+            }
+            spans.extend(state.checkpoint_priority(at));
+        }
+        state.close_contention(sample(start, end));
+        spans.extend(state.pending_priority);
+        let grace = u64::try_from(TICK.as_millis()).unwrap();
+        for id in [1, 2] {
+            let overlap = |from: u64, to: u64| {
+                spans
+                    .iter()
+                    .filter(|s| s.account == [id; 16])
+                    .map(|s| {
+                        s.end_ms
+                            .min(START_MS + to)
+                            .saturating_sub(s.start_ms.max(START_MS + from))
+                    })
+                    .sum::<u64>()
+            };
+            assert!(overlap(0, ACTIVE_MS) >= 150);
+            assert!(overlap(resume, end) >= 150);
+            for i in 0..5 {
+                let from = ACTIVE_MS + i * gap;
+                assert!(
+                    overlap(from, from + gap) <= grace,
+                    "gap {gap} ms, index {i}, account {id}"
+                );
+            }
+        }
+    }
+}

@@ -1,4 +1,7 @@
-use super::{PrioritySpan, TICK, pacing::CATCH_UP_WINDOW};
+use super::{
+    PrioritySpan, TICK,
+    pacing::{CATCH_UP_WINDOW, CreditWait},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 use windshare_relay_access::{AccountId, Issuer, Principal, entitlement::Class};
@@ -29,6 +32,7 @@ impl Sample {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pressure {
     Saturated,
+    Waiting(CreditWait),
     Refill { remaining_bytes: u64 },
     Handoff,
     Idle,
@@ -94,7 +98,7 @@ fn take_account(remaining: &mut &[AccountId], id: &AccountId) -> bool {
 enum ContentionWindow {
     Saturated {
         at: Instant,
-        deadline: Instant,
+        wait: Option<CreditWait>,
     },
     Handoff {
         until: Instant,
@@ -109,7 +113,7 @@ impl ContentionWindow {
             // low means grants are outpacing replenishment. Repeated wakes or
             // writes at spare capacity cannot keep renewing the window.
             let draining = match self {
-                Self::Saturated { deadline, .. } => now <= deadline,
+                Self::Saturated { .. } => true,
                 Self::Handoff {
                     until,
                     credit_floor,
@@ -131,13 +135,47 @@ impl ContentionWindow {
             _ => None,
         }
     }
+}
 
-    fn confirmed_until(self, now: Instant) -> Instant {
-        match self {
-            Self::Saturated { at, deadline } if now > deadline => at + TICK,
-            Self::Handoff { until, .. } => until.min(now),
-            Self::Saturated { .. } => now,
+/// Only independent observations can establish a slow rhythm. In particular,
+/// a wake that found overdue credit cannot authorize the next late wake.
+#[derive(Default)]
+enum Cadence {
+    #[default]
+    Unknown,
+    Sample(Duration),
+    Regular(Duration),
+}
+
+impl Cadence {
+    fn covers(&self, elapsed: Duration) -> bool {
+        matches!(self, Self::Regular(period) if elapsed.abs_diff(*period) <= TICK)
+    }
+
+    fn observe(&mut self, previous: &Rotation, elapsed: Duration, budget: Duration) {
+        if elapsed.is_zero() {
+            return;
         }
+        if elapsed <= budget || elapsed >= episode::QUIET_PERIOD {
+            *self = Self::Unknown;
+            return;
+        }
+        let supported = match previous.window {
+            // A writable frame still waiting for credit could not have been
+            // sent earlier. During a socket handoff only real claims count.
+            ContentionWindow::Saturated {
+                wait: Some(wait), ..
+            } => wait.covers(elapsed),
+            ContentionWindow::Saturated { wait: None, at } => previous.latest == Some(at),
+            ContentionWindow::Handoff { .. } => false,
+        };
+        *self = match self {
+            _ if !supported => Self::Unknown,
+            Self::Sample(period) | Self::Regular(period) if elapsed.abs_diff(*period) <= TICK => {
+                Self::Regular(*period)
+            }
+            _ => Self::Sample(elapsed),
+        };
     }
 }
 
@@ -164,6 +202,7 @@ impl Rotation {
 #[derive(Default)]
 pub(super) struct Episodes {
     observation_budget: Duration,
+    cadence: Cadence,
     anchor: Option<Sample>,
     rotation: Option<Rotation>,
     accounts: Vec<(AccountId, Episode)>,
@@ -172,8 +211,6 @@ pub(super) struct Episodes {
 impl Episodes {
     pub(super) fn new(pump_interval: Duration) -> Self {
         Self {
-            // Never infer the expected pump period from a missed observation.
-            // That would let one outage authorize billing the next one.
             observation_budget: pump_interval + CATCH_UP_WINDOW,
             ..Self::default()
         }
@@ -184,22 +221,43 @@ impl Episodes {
             Pressure::Idle => None,
             Pressure::Saturated => Some(ContentionWindow::Saturated {
                 at: now,
-                deadline: now + self.observation_budget,
+                wait: None,
+            }),
+            Pressure::Waiting(wait) => Some(ContentionWindow::Saturated {
+                at: now,
+                wait: Some(wait),
             }),
             Pressure::Refill { .. } | Pressure::Handoff => {
-                self.rotation.as_ref()?.window.handoff(pressure, now)
+                let window = self.rotation.as_ref()?.window;
+                if self.confirmed_until(now) < now {
+                    return None;
+                }
+                window.handoff(pressure, now)
             }
         }
     }
 
     pub(super) fn needs_candidates(&self, pressure: Pressure, now: Instant) -> bool {
-        pressure == Pressure::Saturated || self.next_window(pressure, now).is_some()
+        matches!(pressure, Pressure::Saturated | Pressure::Waiting(_))
+            || self.next_window(pressure, now).is_some()
     }
 
     fn confirmed_until(&self, now: Instant) -> Instant {
-        self.rotation
-            .as_ref()
-            .map_or(now, |r| r.window.confirmed_until(now))
+        match self.rotation.as_ref().map(|r| r.window) {
+            Some(ContentionWindow::Saturated { at, wait }) => {
+                let elapsed = now.duration_since(at);
+                if elapsed <= self.observation_budget
+                    || wait.is_some_and(|debt| debt.covers(elapsed))
+                    || self.cadence.covers(elapsed)
+                {
+                    now
+                } else {
+                    at + TICK
+                }
+            }
+            Some(ContentionWindow::Handoff { until, .. }) => now.min(until),
+            None => now,
+        }
     }
 
     // Project an uninterrupted transfer from one anchor so clock-read jitter
@@ -213,6 +271,10 @@ impl Episodes {
             *anchor = at;
             at
         }
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.accounts.is_empty() && self.rotation.is_none()
     }
 
     pub(super) const fn competing(&self) -> bool {
@@ -262,6 +324,14 @@ impl Episodes {
 
     fn advance(&mut self, at: Sample, window: Option<ContentionWindow>) -> Instant {
         let end = self.confirmed_until(at.monotonic);
+        if let (Some(previous), Some(ContentionWindow::Saturated { .. })) = (&self.rotation, window)
+        {
+            let elapsed = at.monotonic.duration_since(previous.at.monotonic);
+            self.cadence
+                .observe(previous, elapsed, self.observation_budget);
+        } else {
+            self.cadence = Cadence::Unknown;
+        }
         match (&mut self.rotation, window) {
             (_, None) => self.rotation = None,
             (Some(rotation), Some(next)) if end == at.monotonic => {
@@ -372,3 +442,7 @@ impl Episodes {
 #[cfg(test)]
 #[path = "contention_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "observation_tests.rs"]
+mod observation_tests;
