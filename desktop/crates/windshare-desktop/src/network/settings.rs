@@ -7,7 +7,7 @@ use super::{
 use crate::{
     desktop::Desktop,
     live::Runtime,
-    localization::{Text, language},
+    localization::{Language, Text, language},
     model::{Action, Overlay},
     preferences::{Persistence, ReceiveConnectivityPreference, ReceiveConnectivitySettings},
 };
@@ -392,13 +392,26 @@ impl Desktop {
         ) {
             return None;
         }
+        let paused = super::settings_paused_pairing(model);
+        let can_resume = paused.is_some_and(|paused| paused.resumable_operation.is_some());
         Some(
             column()
+                .min_w_0()
                 .p(px(14.))
                 .rounded(px(12.))
                 .bg(theme.inset())
                 .gap(px(10.))
-                .child(self.setup_progress(theme, &model.setup, cx)),
+                .when_some(paused, |col, paused| {
+                    col.child(
+                        theme
+                            .label(Language::safe_display_name(paused.relay_url), 14.)
+                            .font_family(FONT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .min_w_0()
+                            .line_clamp(2),
+                    )
+                })
+                .child(self.setup_progress(theme, &model.setup, can_resume, cx)),
         )
     }
 

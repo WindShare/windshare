@@ -94,6 +94,7 @@ impl SetupDialog {
                 super::SetupSource::Native { host, .. } => Some(host),
                 super::SetupSource::Preview { .. } => None,
             },
+            None,
             |cx| {
                 Button::new("connect-as-guest", language(cx).text(Text::ConnectAsGuest))
                     .style(ButtonStyle::Quiet)

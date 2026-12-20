@@ -94,6 +94,34 @@ fn settings_setup_banner(model: &Model) -> Option<SettingsSetupBanner<'_>> {
     Some(SettingsSetupBanner::ReturnToShare(ctx))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PausedInlineSetup<'a> {
+    relay_url: &'a str,
+    resumable_operation: Option<RelayOperation>,
+}
+
+/// Projects relay identity and resume eligibility for paused pairings rendered
+/// inline on Network Settings. `Cancel` pairings still show which relay needs
+/// cleanup while withholding the resume entry until cancelled.
+fn settings_paused_pairing(model: &Model) -> Option<PausedInlineSetup<'_>> {
+    if !model.setup.is_paused_pairing() {
+        return None;
+    }
+    let ctx = settings_visible_setup(model)?;
+    if ctx.relay_url.is_empty() {
+        return None;
+    }
+    let resumable_operation = model
+        .setup
+        .resumable_pairing()
+        .filter(|pairing| pairing.operation_id.is_empty())
+        .and_then(|pairing| pairing.relay_operation);
+    Some(PausedInlineSetup {
+        relay_url: &ctx.relay_url,
+        resumable_operation,
+    })
+}
+
 pub fn relay_removed_toast(previous: &Model, current: &Model) -> Option<Text> {
     let Setup::Finished { context, .. } = &current.setup else {
         return None;

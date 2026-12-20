@@ -1,10 +1,10 @@
 use super::{
-    CommunityNoticeState, NetworkSettingsState, SettingsSetupBanner,
+    CommunityNoticeState, NetworkSettingsState, PausedInlineSetup, SettingsSetupBanner,
     dialog_host::{
         DialogCloseAction, DialogFeedback, TrackedSetup, dialog_close_action, operation_display,
         other_running_for_model, revocation_pending_for,
     },
-    relay_removed_toast, settings_setup_banner, settings_visible_setup,
+    relay_removed_toast, settings_paused_pairing, settings_setup_banner, settings_visible_setup,
 };
 use crate::{localization::Text, model::SharingSetupTarget};
 use windshare_host::{
@@ -965,4 +965,126 @@ fn unknown_recovery_config_failure_settles_without_relay_scope_or_cancel_action(
                 && target.operation == RelayOperation::AddProfile
                 && target.url == relay_url
     ));
+}
+
+#[test]
+fn settings_paused_pairing_projects_relay_url_and_resume_eligibility() {
+    let relay_url = "https://relay.example";
+    let mut ctx = global_context("setup:paused");
+    ctx.relay_url = relay_url.into();
+    let failed = |context: SetupContext, recovery: SetupRecovery| Setup::Failed {
+        context,
+        recovery: Some(recovery),
+        suggest_access_key: false,
+        error: failure("paused"),
+    };
+
+    for operation in [RelayOperation::AddProfile, RelayOperation::AuthorizeDevice] {
+        let mut op_ctx = ctx.clone();
+        op_ctx.relay_operation = Some(operation);
+        let model = Model {
+            setup: failed(op_ctx, SetupRecovery::Continue),
+            ..Model::default()
+        };
+        assert_eq!(
+            settings_paused_pairing(&model),
+            Some(PausedInlineSetup {
+                relay_url,
+                resumable_operation: Some(operation),
+            })
+        );
+    }
+
+    let mut no_op_ctx = ctx.clone();
+    no_op_ctx.relay_operation = None;
+    assert_eq!(
+        settings_paused_pairing(&Model {
+            setup: failed(no_op_ctx, SetupRecovery::Continue),
+            ..Model::default()
+        }),
+        Some(PausedInlineSetup {
+            relay_url,
+            resumable_operation: None,
+        })
+    );
+
+    let mut empty_url_ctx = ctx.clone();
+    empty_url_ctx.relay_url.clear();
+    assert_eq!(
+        settings_paused_pairing(&Model {
+            setup: failed(empty_url_ctx, SetupRecovery::Continue),
+            ..Model::default()
+        }),
+        None
+    );
+
+    let mut share_ctx = ctx.clone();
+    share_ctx.operation_id = "share:1".into();
+    for model in [
+        Model {
+            setup: failed(ctx.clone(), SetupRecovery::Cancel),
+            ..Model::default()
+        },
+        Model {
+            operations: vec![operation_with_state("share:1", blocked_state())],
+            setup: failed(share_ctx.clone(), SetupRecovery::Cancel),
+            ..Model::default()
+        },
+    ] {
+        assert_eq!(
+            settings_paused_pairing(&model),
+            Some(PausedInlineSetup {
+                relay_url,
+                resumable_operation: None,
+            })
+        );
+    }
+
+    // Ended share-scoped Cancel, live share-scoped Continue (routed to ReturnToShare),
+    // and non-paused states do not project inline paused details.
+    for model in [
+        Model {
+            operations: vec![operation_with_state(
+                "share:1",
+                finished_state(Outcome::Stopped),
+            )],
+            setup: failed(share_ctx.clone(), SetupRecovery::Cancel),
+            ..Model::default()
+        },
+        Model {
+            operations: vec![operation_with_state("share:1", blocked_state())],
+            setup: failed(share_ctx, SetupRecovery::Continue),
+            ..Model::default()
+        },
+        Model {
+            setup: Setup::Running {
+                context: ctx.clone(),
+                step: windshare_host::SetupStep::Discovering,
+            },
+            ..Model::default()
+        },
+        Model {
+            setup: Setup::Cancelling {
+                context: ctx.clone(),
+            },
+            ..Model::default()
+        },
+        Model {
+            setup: Setup::CancelFailed {
+                context: ctx.clone(),
+                error: failure("cancel failed"),
+            },
+            ..Model::default()
+        },
+        Model {
+            setup: failed(ctx.clone(), SetupRecovery::RetryCancel),
+            ..Model::default()
+        },
+        Model {
+            setup: failed(ctx, SetupRecovery::Replace),
+            ..Model::default()
+        },
+    ] {
+        assert_eq!(settings_paused_pairing(&model), None);
+    }
 }
