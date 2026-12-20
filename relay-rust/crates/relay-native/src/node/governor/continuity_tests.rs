@@ -73,6 +73,20 @@ impl Writer {
 }
 
 #[test]
+fn extending_a_queued_lane_grants_each_frame_once() {
+    let now = Instant::now();
+    let mut state = State::new();
+    let w = writer(&mut state, 1);
+    state.offer(w.lane, std::iter::once(FRAME), now);
+    state.offer(w.lane, [FRAME, FRAME].into_iter(), now);
+    state.grant_pending(None, now, None);
+
+    assert!(state.take(w.id()).is_some());
+    assert!(state.take(w.id()).is_some());
+    assert!(state.active_lanes().is_empty());
+}
+
+#[test]
 fn a_peer_refresh_mid_rotation_keeps_the_writer_in_priority() {
     use windshare_relay_access::entitlement::Entitlement;
     const INITIAL_SECONDS: u64 = 30;

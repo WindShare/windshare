@@ -84,20 +84,17 @@ impl PublicTurn {
         }
     }
 
-    fn includes(&self, lane: &Lane, now: Instant) -> bool {
+    fn includes(&self, lane: &Lane, cutoff: Option<Instant>) -> bool {
         // In a burst a full socket may span several allocations before the
         // actor gets to run. Only new reservations renew that socket grace.
-        lane.last_reservation
-            .is_some_and(|issued| Some(issued) == self.issued || now.duration_since(issued) < TICK)
+        lane.last_reservation.is_some_and(|issued| {
+            Some(issued) == self.issued || cutoff.is_none_or(|at| issued > at)
+        })
     }
 }
 
 impl State {
     pub(super) fn new() -> Self {
-        Self::with_pump_interval(TICK)
-    }
-
-    pub(super) fn with_pump_interval(interval: std::time::Duration) -> Self {
         Self {
             scheduler: Scheduler::new(MAX_SESSIONS, MAX_FRAME),
             sessions: BTreeMap::new(),
@@ -110,7 +107,7 @@ impl State {
             class_revision: 0,
             candidates: Candidates::default(),
             turn: PublicTurn::default(),
-            episodes: Episodes::new(interval),
+            episodes: Episodes::new(TICK),
             ledger: PriorityLedger::default(),
             pending_priority: Vec::new(),
         }
@@ -202,16 +199,18 @@ impl State {
         let known = lane.unclaimed + lane.heads.len();
         lane.heads
             .extend(sizes.take(SUBMITTED_DATA_FRAMES + 1).skip(known));
-        if !was_active && lane.is_active() {
+        // More lookahead cannot change an already queued head or its position.
+        if lane.queued || lane.heads.is_empty() {
+            return;
+        }
+        if !was_active {
             self.turn.drained.remove(&id);
             self.active_lanes.insert(id);
         }
-        if !lane.heads.is_empty() {
-            self.writers[&lane.writer]
-                .window
-                .scheduled
-                .store(true, Ordering::Relaxed);
-        }
+        self.writers[&lane.writer]
+            .window
+            .scheduled
+            .store(true, Ordering::Relaxed);
         let session = lane.session;
         if self.enqueue(id, now) {
             self.publish_head(session);
@@ -225,11 +224,9 @@ impl State {
         // Mirror `grant_pending`: only paced lanes hold a scheduler turn during
         // actor handoff; unpaced and owner lanes compete only when writable.
         let paced = self.pacing.paced(lane.class);
-        if lane.queued
-            || !lane.heads.front().is_some_and(|&bytes| {
-                destination.fits(bytes) || (paced && destination.awaiting_actor(now))
-            })
-        {
+        if !lane.heads.front().is_some_and(|&bytes| {
+            destination.fits(bytes) || (paced && destination.awaiting_actor(now))
+        }) {
             return false;
         }
         let directions = &mut self
@@ -377,11 +374,12 @@ impl State {
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
         self.candidates.clear();
+        let handoff_cutoff = now.checked_sub(TICK);
         let mut consider = |lane: &Lane| {
             // Taking a grant transfers its capacity reservation into WritePermit.
             // Neither a full socket window nor the claim itself breaks service.
             // Only another grant can renew the grace period for a blocked lane.
-            if self.turn.includes(lane, now)
+            if self.turn.includes(lane, handoff_cutoff)
                 || lane
                     .heads
                     .front()
