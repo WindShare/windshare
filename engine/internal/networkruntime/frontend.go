@@ -96,7 +96,7 @@ func (r *Runtime) handleNetworkChange() {
 }
 
 func (r *Runtime) checkFrontends() {
-	if r.config.Background.SkipFrontendProbes || r.config.LinkHost == "" {
+	if r.config.SkipFrontendProbes || r.config.LinkHost == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, frontendTimeout)

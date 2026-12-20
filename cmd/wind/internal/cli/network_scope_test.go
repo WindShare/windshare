@@ -97,18 +97,18 @@ func TestApplyNetworkPolicyPreservesIdentityAndNarrowsMonotonically(t *testing.T
 	base.CommunitySettingsPath = "/tmp/config.json"
 
 	policy := networkPolicy{
-		directoryRefresh: networkdirectory.RefreshManual,
-		background: networkconfig.BackgroundPolicy{
-			SkipFrontendProbes:     true,
-			SkipCommunityDiscovery: true,
-		},
+		directoryRefresh:   networkdirectory.RefreshManual,
+		skipFrontendProbes: true,
+		disableCommunity:   true,
 	}
 	scoped := applyNetworkPolicy(base, policy)
 	if scoped == base {
 		t.Fatal("applyNetworkPolicy did not clone non-zero policy")
 	}
-	if scoped.Directory.RefreshMode != networkdirectory.RefreshManual || scoped.Background != policy.background {
-		t.Fatalf("scoped policy = (%v, %+v), want (%v, %+v)", scoped.Directory.RefreshMode, scoped.Background, policy.directoryRefresh, policy.background)
+	if scoped.Directory.RefreshMode != networkdirectory.RefreshManual ||
+		!scoped.SkipFrontendProbes || !scoped.DisableCommunity {
+		t.Fatalf("scoped policy = (refresh=%v, skipFrontend=%t, disableCommunity=%t), want (%v, true, true)",
+			scoped.Directory.RefreshMode, scoped.SkipFrontendProbes, scoped.DisableCommunity, policy.directoryRefresh)
 	}
 	// Trust and identity fields must remain intact rather than being erased.
 	if scoped.LinkHost != base.LinkHost || scoped.BackupEntry != base.BackupEntry ||
@@ -117,18 +117,16 @@ func TestApplyNetworkPolicyPreservesIdentityAndNarrowsMonotonically(t *testing.T
 		scoped.Authority != base.Authority {
 		t.Fatalf("applyNetworkPolicy unexpectedly wiped identity/trust fields: %+v", scoped)
 	}
-	if base.Directory.RefreshMode != networkdirectory.RefreshPeriodic || base.Background != (networkconfig.BackgroundPolicy{}) {
+	if base.Directory.RefreshMode != networkdirectory.RefreshPeriodic || base.SkipFrontendProbes || base.DisableCommunity {
 		t.Fatalf("base network config was mutated: %+v", base)
 	}
 
-	// Narrowing one field must never re-enable background loops already disabled on base.
+	// Narrowing one field must never re-enable behavior already disabled on base.
 	base.Directory.RefreshMode = networkdirectory.RefreshManual
-	base.Background.SkipCommunityDiscovery = true
-	narrowed := applyNetworkPolicy(base, networkPolicy{
-		background: networkconfig.BackgroundPolicy{SkipFrontendProbes: true},
-	})
+	base.DisableCommunity = true
+	narrowed := applyNetworkPolicy(base, networkPolicy{skipFrontendProbes: true})
 	if narrowed.Directory.RefreshMode != networkdirectory.RefreshManual ||
-		!narrowed.Background.SkipCommunityDiscovery || !narrowed.Background.SkipFrontendProbes {
+		!narrowed.DisableCommunity || !narrowed.SkipFrontendProbes {
 		t.Fatalf("applyNetworkPolicy widened base restrictions: %+v", narrowed)
 	}
 }
@@ -339,45 +337,39 @@ func TestReceiveNetworkPolicy(t *testing.T) {
 		want networkPolicy
 	}{
 		{
-			name: "direct relay link disables all background network probes",
+			name: "direct relay link disables directory polling, frontend probes, and community",
 			req: receiveRequest{
 				link:         link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
 				connectivity: engine.ConnectivityAuto,
 			},
 			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshManual,
-				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes:     true,
-					SkipCommunityDiscovery: true,
-				},
+				directoryRefresh:   networkdirectory.RefreshManual,
+				skipFrontendProbes: true,
+				disableCommunity:   true,
 			},
 		},
 		{
-			name: "direct relay-only link disables all background network probes",
+			name: "direct relay-only link disables directory polling, frontend probes, and community",
 			req: receiveRequest{
 				link:         link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
 				connectivity: engine.ConnectivityRelayOnly,
 			},
 			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshManual,
-				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes:     true,
-					SkipCommunityDiscovery: true,
-				},
+				directoryRefresh:   networkdirectory.RefreshManual,
+				skipFrontendProbes: true,
+				disableCommunity:   true,
 			},
 		},
 		{
-			name: "alias link keeps periodic directory and skips frontend and community probes",
+			name: "alias link keeps periodic directory and disables frontend probes and community",
 			req: receiveRequest{
 				link:         link.Link{NodeAliases: []string{"jp1"}},
 				connectivity: engine.ConnectivityAuto,
 			},
 			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshPeriodic,
-				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes:     true,
-					SkipCommunityDiscovery: true,
-				},
+				directoryRefresh:   networkdirectory.RefreshPeriodic,
+				skipFrontendProbes: true,
+				disableCommunity:   true,
 			},
 		},
 	}
@@ -408,55 +400,45 @@ func TestShareNetworkPolicy(t *testing.T) {
 				relayIntent: relayprofile.Plan([]relayprofile.Candidate{candidate}),
 				link:        shareLinkPresentation{frontURL: "https://front.example"},
 			},
-			want: networkPolicy{
-				background: networkconfig.BackgroundPolicy{SkipFrontendProbes: true},
-			},
+			want: networkPolicy{skipFrontendProbes: true},
 		},
 		{
-			name: "planned with community off disables community discovery",
+			name: "planned with community off disables community subsystem",
 			req: shareRequest{
 				relayIntent: relayprofile.Plan([]relayprofile.Candidate{candidate}).WithoutCommunity(),
 			},
-			want: networkPolicy{
-				background: networkconfig.BackgroundPolicy{SkipCommunityDiscovery: true},
-			},
+			want: networkPolicy{disableCommunity: true},
 		},
 		{
-			name: "explicit without front-url disables directory and community polling",
+			name: "explicit without front-url disables directory polling and community",
 			req:  shareRequest{relayIntent: relayprofile.UseExplicit([]relayprofile.Candidate{candidate})},
 			want: networkPolicy{
 				directoryRefresh: networkdirectory.RefreshManual,
-				background: networkconfig.BackgroundPolicy{
-					SkipCommunityDiscovery: true,
-				},
+				disableCommunity: true,
 			},
 		},
 		{
-			name: "explicit with front-url skips all background network probes",
+			name: "explicit with front-url disables directory polling, frontend probes, and community",
 			req: shareRequest{
 				relayIntent: relayprofile.UseExplicit([]relayprofile.Candidate{candidate}),
 				link:        shareLinkPresentation{frontURL: "http://127.0.0.1:18080"},
 			},
 			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshManual,
-				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes:     true,
-					SkipCommunityDiscovery: true,
-				},
+				directoryRefresh:   networkdirectory.RefreshManual,
+				skipFrontendProbes: true,
+				disableCommunity:   true,
 			},
 		},
 		{
-			name: "configured-only with front-url skips all background network probes",
+			name: "configured-only with front-url disables directory polling, frontend probes, and community",
 			req: shareRequest{
 				relayIntent: relayprofile.OnlyConfigured([]relayprofile.Candidate{candidate}),
 				link:        shareLinkPresentation{frontURL: "http://127.0.0.1:18080"},
 			},
 			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshManual,
-				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes:     true,
-					SkipCommunityDiscovery: true,
-				},
+				directoryRefresh:   networkdirectory.RefreshManual,
+				skipFrontendProbes: true,
+				disableCommunity:   true,
 			},
 		},
 	}

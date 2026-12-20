@@ -367,11 +367,12 @@ func accountEmptyConfigEnvError(service *account.Service) error {
 	return nil
 }
 
-// networkPolicy declares command-scoped network background behavior without
+// networkPolicy declares command-scoped network policy overrides without
 // mutating trust or identity fields on the cached base network config.
 type networkPolicy struct {
-	directoryRefresh networkdirectory.RefreshMode
-	background       networkconfig.BackgroundPolicy
+	directoryRefresh   networkdirectory.RefreshMode
+	skipFrontendProbes bool
+	disableCommunity   bool
 }
 
 func applyNetworkPolicy(base *networkconfig.Config, policy networkPolicy) *networkconfig.Config {
@@ -382,11 +383,11 @@ func applyNetworkPolicy(base *networkconfig.Config, policy networkPolicy) *netwo
 	if policy.directoryRefresh != networkdirectory.RefreshPeriodic {
 		scoped.Directory.RefreshMode = policy.directoryRefresh
 	}
-	if policy.background.SkipFrontendProbes {
-		scoped.Background.SkipFrontendProbes = true
+	if policy.skipFrontendProbes {
+		scoped.SkipFrontendProbes = true
 	}
-	if policy.background.SkipCommunityDiscovery {
-		scoped.Background.SkipCommunityDiscovery = true
+	if policy.disableCommunity {
+		scoped.DisableCommunity = true
 	}
 	return &scoped
 }

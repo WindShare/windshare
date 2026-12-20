@@ -22,7 +22,6 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
-	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/networkdirectory"
 )
 
@@ -516,19 +515,17 @@ func parseBareTimeoutSeconds(value string) (time.Duration, error) {
 	return time.Duration(seconds) * time.Second, nil
 }
 
-// receiveNetworkPolicy declares command-scoped background network behavior for
+// receiveNetworkPolicy declares command-scoped network policy overrides for
 // wind get and wind resume retry. Receive commands never format share links or
-// use community nodes as relays, so built-in frontend HEAD probes and
-// background community discovery are always disabled. Direct relay links also
-// disable background directory polling while preserving verified local trust
-// for STUN and VerifiedAliases checkpoint retirement; alias-bearing links keep
+// use community nodes as relays, so built-in frontend HEAD probes and the
+// community subsystem are always disabled. Direct relay links also disable
+// background directory polling while preserving verified local trust for STUN
+// and VerifiedAliases checkpoint retirement; alias-bearing links keep
 // directory refresh enabled.
 func receiveNetworkPolicy(request receiveRequest) networkPolicy {
 	policy := networkPolicy{
-		background: networkconfig.BackgroundPolicy{
-			SkipFrontendProbes:     true,
-			SkipCommunityDiscovery: true,
-		},
+		skipFrontendProbes: true,
+		disableCommunity:   true,
 	}
 	if len(request.link.NodeAliases) == 0 {
 		policy.directoryRefresh = networkdirectory.RefreshManual

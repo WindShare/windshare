@@ -8,29 +8,26 @@ import (
 	"github.com/windshare/windshare/engine/networkdirectory"
 )
 
-// BackgroundPolicy separates optional background maintenance loops from
-// network trust and identity fields on Config. The zero value enables full
-// long-lived host behavior.
-type BackgroundPolicy struct {
+type Config struct {
+	CommunitySettingsPath string
+	CommunityPaused       func()
+	BootstrapNodes        []string
+	// DisableCommunity turns off the entire community subsystem—peer
+	// discovery, local community-peers.json cache loading, warming, foreground
+	// Plan() community relay selection and bootstrap, Unavailability()
+	// community fallback, community STUN, owned-relay eligibility observation,
+	// and runtime RelaySettingsChanged community pause notices—while leaving
+	// CommunitySettingsPath and BootstrapNodes intact.
+	DisableCommunity bool
+	Authority        *account.Config
+	Directory        networkdirectory.Config
+	LinkHost         string
+	BackupEntry      string
 	// SkipFrontendProbes disables background HEAD health checks on LinkHost
 	// and BackupEntry while preserving their identity for link formatting
 	// and alias eligibility.
-	SkipFrontendProbes bool
-	// SkipCommunityDiscovery disables background community peer discovery,
-	// warming, and owned-relay eligibility observation.
-	SkipCommunityDiscovery bool
-}
-
-type Config struct {
-	CommunitySettingsPath    string
-	CommunityPaused          func()
-	BootstrapNodes           []string
-	Authority                *account.Config
-	Directory                networkdirectory.Config
-	LinkHost                 string
-	BackupEntry              string
+	SkipFrontendProbes       bool
 	GlobalPairCoversMainland bool
-	Background               BackgroundPolicy
 }
 
 type Candidate struct {

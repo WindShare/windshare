@@ -30,7 +30,7 @@ const (
 )
 
 func (r *Runtime) startCommunity() {
-	if r.config.Background.SkipCommunityDiscovery {
+	if r.config.DisableCommunity {
 		return
 	}
 	if r.config.CommunitySettingsPath == "" && len(r.config.BootstrapNodes) == 0 {

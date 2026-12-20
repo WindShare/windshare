@@ -10,7 +10,6 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/networkcommand"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
-	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
@@ -285,25 +284,23 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	return code
 }
 
-// shareNetworkPolicy declares command-scoped background network behavior for
+// shareNetworkPolicy declares command-scoped network policy overrides for
 // wind share. Explicit or saved --front-url overrides skip built-in frontend
 // HEAD probes while keeping LinkHost and BackupEntry intact for alias
 // eligibility; configured-only and explicit --relay shares also disable
-// background directory polling and community discovery so they never initiate
-// unsolicited traffic to built-in or community infrastructure (even after the
-// embedded directory snapshot expires), while retaining verified local trust
-// for STUN while usable.
+// background directory polling and the community subsystem so they never
+// initiate unsolicited traffic to built-in or community infrastructure (even
+// after the embedded directory snapshot expires), while retaining verified
+// local trust for STUN while usable.
 func shareNetworkPolicy(request shareRequest) networkPolicy {
 	policy := networkPolicy{
-		background: networkconfig.BackgroundPolicy{
-			SkipFrontendProbes: request.link.frontURL != "",
-		},
+		skipFrontendProbes: request.link.frontURL != "",
 	}
 	if request.relayIntent.Mode() == relayprofile.Planned {
-		policy.background.SkipCommunityDiscovery = !request.relayIntent.CommunityAllowed()
+		policy.disableCommunity = !request.relayIntent.CommunityAllowed()
 		return policy
 	}
 	policy.directoryRefresh = networkdirectory.RefreshManual
-	policy.background.SkipCommunityDiscovery = true
+	policy.disableCommunity = true
 	return policy
 }
