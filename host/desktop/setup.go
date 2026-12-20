@@ -405,7 +405,7 @@ func setupFailure(err error) *Failure {
 	case errors.Is(err, relaysetup.ErrPendingSetup):
 		return &Failure{
 			Code:    "setup_pending",
-			Message: "Finish or cancel the pending pairing first. To resume it, enter only this relay address.",
+			Message: "This relay has an unfinished pairing. Finish or cancel it first.",
 		}
 	case errors.Is(err, relaysetup.ErrSetupSuperseded):
 		return failure("setup_superseded", err)

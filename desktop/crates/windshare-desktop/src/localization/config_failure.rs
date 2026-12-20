@@ -107,7 +107,7 @@ impl Language {
                 "setup_access_denied" => return "中转拒绝了访问。请在控制台确认此设备是否已获授权。".into(),
                 "setup_replace" => return "此中转有未完成的配对。清空密钥可继续配对，也可以改用此密钥。".into(),
                 "setup_proxy_source" => return "此节点无法识别客户端来源地址，请检查反向代理的来源 IP 请求头配置。".into(),
-                "setup_pending" => return "请先完成或取消已有配对。仅填写以下地址可继续配对。".into(),
+                "setup_pending" => return "此中转有未完成的配对，请先完成或取消。".into(),
                 "setup_superseded" => return "原配对已完成、取消或被替换，请核对当前中转设置。".into(),
                 "setup_timeout" => return "连接超时，请稍后重试。".into(),
                 "setup_dns" => return "无法解析服务地址，请检查地址和 DNS 设置。".into(),
