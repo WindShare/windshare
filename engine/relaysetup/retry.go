@@ -9,9 +9,11 @@ import (
 
 const installationRecoveryWindow = 30 * time.Second
 
-// A new polling phase or manual resume starts with a clean window. Only a
-// response from the pairing protocol can end a continuous outage. A different
-// route or a different kind of network error still belongs to the same outage.
+// A new polling phase or manual resume starts with a clean outage indicator.
+// pollOutage tracks continuous availability outages for UI feedback and for
+// preserving the original outage cause if a follow-up attempt stalls into the
+// phase deadline. Phase lifetimes themselves are bounded separately so
+// rate-limit responses cannot extend installation indefinitely.
 type pollOutage struct {
 	since    time.Time
 	failure  error
@@ -40,20 +42,23 @@ func (outage *pollOutage) observe(started, now time.Time, failure error, stage s
 }
 
 // Approval expires on the server's clock. A lost installation acknowledgment
-// may still be recoverable after that expiry, so only the outage limits it.
-func (outage pollOutage) deadline(phase setupPhase, started time.Time) time.Time {
+// may still be recoverable after that expiry, so only the interactive recovery
+// window limits installation polling.
+func pollDeadline(phase setupPhase, phaseStart time.Time) time.Time {
 	if approval, ok := phase.(awaiting); ok {
 		return time.UnixMilli(approval.Enrollment.ExpiresAt)
 	}
-	if outage.failure != nil {
-		return outage.since.Add(installationRecoveryWindow)
-	}
-	return started.Add(installationRecoveryWindow)
+	return phaseStart.Add(installationRecoveryWindow)
 }
 
 func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress func(Progress), attempt func(context.Context) error) error {
-	var interval time.Duration
-	if approval, ok := pending.phase.(awaiting); ok {
+	var (
+		deadline    time.Time
+		hasDeadline bool
+		interval    time.Duration
+	)
+	approval, waiting := pending.phase.(awaiting)
+	if waiting {
 		interval = time.Duration(approval.Enrollment.IntervalMS) * time.Millisecond
 	}
 	var outage pollOutage
@@ -62,9 +67,12 @@ func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress f
 			return err
 		}
 		started := run.dependencies.Now()
-		deadline := outage.deadline(pending.phase, started)
+		if !hasDeadline {
+			deadline = pollDeadline(pending.phase, started)
+			hasDeadline = true
+		}
 		if !started.Before(deadline) {
-			return run.endPolling(pending, outage)
+			return run.endPolling(pending, outage.failure)
 		}
 		// Bound the in-flight request as well as the backoff. The parent must
 		// remain usable for the checkpoint or expiry cleanup after polling.
@@ -79,25 +87,27 @@ func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress f
 			return ctx.Err()
 		}
 		if timedOut {
-			return run.endPolling(pending, outage)
+			return run.endPolling(pending, outage.failure)
 		}
-		stage, delay, retry := transientFailure(err)
+		stage, delay, retry := transientFailure(pending.phase, err)
 		if !retry {
 			return err
 		}
 		now := run.dependencies.Now()
 		delay = max(delay, interval)
-		change := outage.observe(started, now, err, stage, delay)
-		if _, waiting := pending.phase.(awaiting); waiting || outage.failure != nil {
-			if !now.Before(deadline) {
-				return run.endPolling(pending, outage)
+		remaining := deadline.Sub(now)
+		if waiting {
+			if remaining <= 0 {
+				return run.endPolling(pending, outage.failure)
 			}
-			delay = min(delay, deadline.Sub(now))
-		} else if delay > installationRecoveryWindow {
-			// A healthy but rate-limited console may ask for a longer wait
-			// than we can offer interactively. Let the caller resume later.
-			return err
+			delay = min(delay, remaining)
+		} else if delay >= remaining {
+			// Another installation retry cannot start before the interactive
+			// window ends; surface the real failure immediately and keep the
+			// checkpoint resumable instead of sleeping without retrying.
+			return run.endPolling(pending, err, "retry_after", delay, "remaining", max(remaining, 0))
 		}
+		change := outage.observe(started, now, err, stage, delay)
 		run.emit(progress, Progress{Stage: stage, OperationID: pending.OperationID,
 			EnrollmentID: pending.enrollment().ID, RetryAfter: delay, PollingChange: change})
 		if err := run.dependencies.Wait(ctx, delay); err != nil {
@@ -106,18 +116,22 @@ func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress f
 	}
 }
 
-func (run *workflow) endPolling(pending *PendingSetup, outage pollOutage) error {
+func (run *workflow) endPolling(pending *PendingSetup, failure error, attrs ...any) error {
 	if _, waiting := pending.phase.(awaiting); waiting {
 		return ErrExpired
 	}
-	err := outage.failure
-	if err == nil {
-		err = &transportError{method: http.MethodPost, cause: context.DeadlineExceeded}
+	if failure == nil {
+		failure = &transportError{method: http.MethodPost, cause: context.DeadlineExceeded}
 	}
-	logFailure(run.dependencies.Log, "relay_installation_recovery_exhausted", err,
-		"operation_id", pending.OperationID, "enrollment_id", pending.enrollment().ID,
-		"window", installationRecoveryWindow, "problem", ConnectionProblemOf(err))
-	return err
+	fields := []any{
+		"operation_id", pending.OperationID,
+		"enrollment_id", pending.enrollment().ID,
+		"window", installationRecoveryWindow,
+		"problem", ConnectionProblemOf(failure),
+	}
+	fields = append(fields, attrs...)
+	logFailure(run.dependencies.Log, "relay_installation_recovery_exhausted", failure, fields...)
+	return failure
 }
 
 // Windows (WSAHOST_NOT_FOUND) and macOS (EAI_NONAME) report offline or
@@ -145,10 +159,10 @@ func retryableProxyFailure(failure *proxyFailure) bool {
 	}
 }
 
-// transientFailure classifies failures that polling loops should back off and
-// retry, mapping transport outages and 5xx responses onto the same progress
+// transientFailure classifies failures that a polling phase should back off
+// and retry, mapping transport outages and 5xx responses onto the same progress
 // stage while preserving distinct error types for callers and logs.
-func transientFailure(err error) (stage string, delay time.Duration, ok bool) {
+func transientFailure(phase setupPhase, err error) (stage string, delay time.Duration, ok bool) {
 	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
 		if !retryableProxyFailure(proxy) {
 			return "", 0, false
@@ -164,7 +178,7 @@ func transientFailure(err error) (stage string, delay time.Duration, ok bool) {
 	if statusErr, ok := errors.AsType[*serverStatusError](err); ok {
 		return codeTemporarilyUnavailable, statusErr.delay(), true
 	}
-	if failure, ok := errors.AsType[*apiFailure](err); ok && failure.temporary() {
+	if failure, ok := errors.AsType[*apiFailure](err); ok && failure.retryableDuring(phase) {
 		return failure.ErrorCode, failure.delay(), true
 	}
 	return "", 0, false

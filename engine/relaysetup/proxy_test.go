@@ -198,7 +198,7 @@ func TestProxyFailureRetryPolicy(t *testing.T) {
 		{"dial timeout", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: context.DeadlineExceeded}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, retry := transientFailure(tc.err)
+			_, _, retry := transientFailure(installing{}, tc.err)
 			if retry != tc.retry || !ConnectionProblemOf(tc.err).IsProxy() {
 				t.Fatal(tc.err, retry)
 			}

@@ -26,6 +26,7 @@ func TestDefaultNetworkIndependentOfGlobalTransport(t *testing.T) {
 
 func TestProxyHandshakeFailuresPreservePairing(t *testing.T) {
 	start := time.Now()
+	lastRetryAt := installationRecoveryWindow - defaultRetryDelay
 	for _, tc := range []struct {
 		name, scheme, reply string
 		problem             ConnectionProblem
@@ -34,12 +35,12 @@ func TestProxyHandshakeFailuresPreservePairing(t *testing.T) {
 		{"HTTP proxy configured as HTTPS", "https", "HTTP/1.1 400 Bad Request\r\n\r\n", problemProxyConfig, 0},
 		{"HTTP proxy configured as SOCKS5", "socks5", "HTTP/1.1 400 Bad Request\r\n\r\n", problemProxyConfig, 0},
 		{"wrong SOCKS version", "socks5h", "\x04\x00", problemProxyConfig, 0},
-		{"truncated SOCKS greeting", "socks5", "H", problemProxy, installationRecoveryWindow},
+		{"truncated SOCKS greeting", "socks5", "H", problemProxy, lastRetryAt},
 		{"SOCKS authentication unavailable", "socks5", "\x05\xff", problemProxyAuth, 0},
-		{"invalid CONNECT response", "http", "unexpected protocol\r\n\r\n", problemProxy, installationRecoveryWindow},
-		{"target disconnects after CONNECT", "http", "HTTP/1.1 200 OK\r\n\r\n", problemUnreachable, installationRecoveryWindow},
-		{"proxy restarting", "http", "", problemProxy, installationRecoveryWindow},
-		{"temporary outage", "http", "HTTP/1.1 503 Unavailable\r\n\r\n", problemProxy, installationRecoveryWindow},
+		{"invalid CONNECT response", "http", "unexpected protocol\r\n\r\n", problemProxy, lastRetryAt},
+		{"target disconnects after CONNECT", "http", "HTTP/1.1 200 OK\r\n\r\n", problemUnreachable, lastRetryAt},
+		{"proxy restarting", "http", "", problemProxy, lastRetryAt},
+		{"temporary outage", "http", "HTTP/1.1 503 Unavailable\r\n\r\n", problemProxy, lastRetryAt},
 	} {
 		check := func(t *testing.T, saved Snapshot) {
 			t.Helper()
@@ -197,8 +198,8 @@ func TestInstallationOutageResumesOnExplicitRetry(t *testing.T) {
 		service := New(Dependencies{Store: store, Network: network})
 		request := Request{URL: pending.RelayURL, Operation: AddProfile}
 		_, err := service.Run(t.Context(), request, nil)
-		if time.Since(start) != 30*time.Second || setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
-			t.Fatal(err, time.Since(start))
+		if time.Since(start) != installationRecoveryWindow-defaultRetryDelay || attempts != 6 || setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+			t.Fatal(err, time.Since(start), attempts)
 		}
 		offline = false
 		if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.onlyPairing() != nil {

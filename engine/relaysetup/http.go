@@ -209,10 +209,15 @@ func (failure *apiFailure) delay() time.Duration {
 	return boundedRetryDelay(failure.RetryMS)
 }
 
-func (failure *apiFailure) temporary() bool {
+func (failure *apiFailure) retryableDuring(phase setupPhase) bool {
 	switch failure.ErrorCode {
-	case codeAuthorizationPending, codeSlowDown, codeTemporarilyUnavailable:
+	case codeSlowDown, codeTemporarilyUnavailable:
 		return true
+	case codeAuthorizationPending:
+		// Only /claim polls for browser approval; /installed cannot advance an
+		// unclaimed enrollment, so authorization_pending there is a state mismatch.
+		_, waiting := phase.(awaiting)
+		return waiting
 	}
 	return false
 }

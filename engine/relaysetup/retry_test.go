@@ -3,6 +3,7 @@ package relaysetup
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -25,7 +26,7 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 		{"approval expires during request", true, true, false, 13 * time.Second, ErrExpired},
 		{"approval expires during backoff", true, false, false, 13 * time.Second, ErrExpired},
 		{"installation stalls after slow failure", false, true, false, 30 * time.Second, nil},
-		{"installation cannot retry before server hint", false, false, false, 30 * time.Second, nil},
+		{"installation cannot retry before server hint", false, false, false, 0, nil},
 		{"cancel during request", false, true, true, 26 * time.Second, context.Canceled},
 		{"cancel during backoff", true, false, true, 7 * time.Second, context.Canceled},
 	} {
@@ -44,6 +45,7 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 					time.AfterFunc(tc.wantDuration, cancel)
 				}
 				var requests []time.Duration
+				var changes []PollingChange
 				network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					requests = append(requests, time.Since(start))
 					if !tc.stalled {
@@ -60,7 +62,11 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 					return nil, req.Context().Err()
 				})
 				service := New(Dependencies{Store: store, Network: network})
-				_, err := service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
+				_, err := service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+					if p.PollingChange != "" {
+						changes = append(changes, p.PollingChange)
+					}
+				})
 				if time.Since(start) != tc.wantDuration || err == nil {
 					t.Fatalf("elapsed=%v requests=%v err=%v", time.Since(start), requests, err)
 				}
@@ -75,6 +81,15 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 				}
 				if !unchangedAfterResume(pending, store.saved.onlyPairing()) || setupRecovery(t, err).Action != RecoveryContinue {
 					t.Fatal("interrupting polling discarded the checkpoint")
+				}
+				if !tc.awaitApproval && !tc.stalled {
+					statusErr, ok := errors.AsType[*serverStatusError](err)
+					if !ok || statusErr.status != http.StatusServiceUnavailable {
+						t.Fatalf("err=%v, want HTTP 503 serverStatusError", err)
+					}
+					if len(changes) != 0 {
+						t.Fatalf("emitted retrying feedback without scheduling a retry: %v", changes)
+					}
 				}
 				if !tc.awaitApproval && tc.stalled {
 					if !slices.Equal(requests, []time.Duration{0, 24 * time.Second}) || (!tc.cancel && !ConnectionProblemOf(err).IsProxy()) {
@@ -118,7 +133,7 @@ func TestApprovalRespectsLongServerBackoff(t *testing.T) {
 	})
 }
 
-func TestSuccessfulProtocolResponseResetsInstallationOutage(t *testing.T) {
+func TestInstallationProtocolResponseClearsOutageWithinWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		store := &memoryStore{saved: pendingCredential(start)}
@@ -126,12 +141,12 @@ func TestSuccessfulProtocolResponseResetsInstallationOutage(t *testing.T) {
 		var changes []PollingChange
 		network := fakeNetwork(func(*http.Request) (*http.Response, error) {
 			switch time.Since(start) {
-			case 20 * time.Second:
-				return response(http.StatusTooManyRequests, apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000})
-			case 47 * time.Second:
+			case 6 * time.Second:
+				return response(http.StatusTooManyRequests, apiFailure{ErrorCode: codeSlowDown, RetryMS: 6_000})
+			case 18 * time.Second:
 				return response(http.StatusOK, struct{}{})
 			default:
-				return response(http.StatusServiceUnavailable, apiFailure{RetryMS: 10_000})
+				return response(http.StatusServiceUnavailable, apiFailure{RetryMS: 6_000})
 			}
 		})
 		service := New(Dependencies{Store: store, Network: network})
@@ -143,6 +158,169 @@ func TestSuccessfulProtocolResponseResetsInstallationOutage(t *testing.T) {
 		if err != nil || !slices.Equal(changes, []PollingChange{PollRetrying, PollRecovered, PollRetrying}) {
 			t.Fatal(err, time.Since(start), changes)
 		}
+	})
+}
+
+func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
+	t.Run("transient slow_down recovers within window", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			store := &memoryStore{saved: pendingCredential(start)}
+			pending := store.saved.onlyPairing()
+			var attempts []time.Duration
+			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
+				attempts = append(attempts, time.Since(start))
+				if len(attempts) == 1 {
+					return response(http.StatusTooManyRequests, apiFailure{ErrorCode: codeSlowDown, RetryMS: 10_000})
+				}
+				return response(http.StatusOK, struct{}{})
+			})
+			service := New(Dependencies{Store: store, Network: network})
+			result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
+			if err != nil || result.CredentialID != "credential" || !slices.Equal(attempts, []time.Duration{0, 10 * time.Second}) {
+				t.Fatalf("result=%+v err=%v attempts=%v", result, err, attempts)
+			}
+		})
+	})
+
+	t.Run("repeated slow_down stops within window and preserves cause", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			store := &memoryStore{saved: pendingCredential(start)}
+			pending := store.saved.onlyPairing()
+			throttled := true
+			var attempts []time.Duration
+			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
+				attempts = append(attempts, time.Since(start))
+				if throttled {
+					return response(http.StatusTooManyRequests, apiFailure{ErrorCode: codeSlowDown, RetryMS: 10_000})
+				}
+				return response(http.StatusOK, struct{}{})
+			})
+			service := New(Dependencies{Store: store, Network: network})
+			request := Request{URL: pending.RelayURL, Operation: AddProfile}
+			_, err := service.Run(t.Context(), request, nil)
+			failure, ok := errors.AsType[*apiFailure](err)
+			if !ok || failure.ErrorCode != codeSlowDown || failure.status != http.StatusTooManyRequests {
+				t.Fatalf("err=%v, want slow_down apiFailure", err)
+			}
+			if time.Since(start) != 20*time.Second || !slices.Equal(attempts, []time.Duration{0, 10 * time.Second, 20 * time.Second}) {
+				t.Fatalf("elapsed=%v attempts=%v", time.Since(start), attempts)
+			}
+			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+				t.Fatalf("lost resumable pairing: %v", err)
+			}
+			throttled = false
+			if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.onlyPairing() != nil {
+				t.Fatalf("manual resume failed: %v", err)
+			}
+		})
+	})
+
+	t.Run("alternating 503 and slow_down cannot extend installation window", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			store := &memoryStore{saved: pendingCredential(start)}
+			pending := store.saved.onlyPairing()
+			var attempts []time.Duration
+			var changes []PollingChange
+			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
+				elapsed := time.Since(start)
+				attempts = append(attempts, elapsed)
+				if elapsed == 20*time.Second {
+					return response(http.StatusTooManyRequests, apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000})
+				}
+				return response(http.StatusServiceUnavailable, apiFailure{RetryMS: 10_000})
+			})
+			service := New(Dependencies{Store: store, Network: network})
+			_, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+				if p.PollingChange != "" {
+					changes = append(changes, p.PollingChange)
+				}
+			})
+			statusErr, ok := errors.AsType[*serverStatusError](err)
+			if !ok || statusErr.status != http.StatusServiceUnavailable {
+				t.Fatalf("err=%v, want HTTP 503 serverStatusError", err)
+			}
+			if time.Since(start) != 27*time.Second || !slices.Equal(attempts, []time.Duration{0, 10 * time.Second, 20 * time.Second, 27 * time.Second}) {
+				t.Fatalf("elapsed=%v attempts=%v", time.Since(start), attempts)
+			}
+			if !slices.Equal(changes, []PollingChange{PollRetrying, PollRecovered}) {
+				t.Fatalf("changes=%v, want [retrying recovered]", changes)
+			}
+			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+				t.Fatalf("lost resumable pairing: %v", err)
+			}
+		})
+	})
+
+	t.Run("authorization_pending during installation fails immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			store := &memoryStore{saved: pendingCredential(start)}
+			pending := store.saved.onlyPairing()
+			attempts := 0
+			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
+				attempts++
+				return response(http.StatusAccepted, apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 5_000})
+			})
+			service := New(Dependencies{Store: store, Network: network})
+			_, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
+			failure, ok := errors.AsType[*apiFailure](err)
+			if !ok || failure.ErrorCode != codeAuthorizationPending || attempts != 1 || time.Since(start) != 0 {
+				t.Fatalf("attempts=%d elapsed=%v err=%v", attempts, time.Since(start), err)
+			}
+			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+				t.Fatalf("lost resumable pairing: %v", err)
+			}
+		})
+	})
+
+	t.Run("huge slow_down hint stops immediately without overflow", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			store := &memoryStore{saved: pendingCredential(start)}
+			pending := store.saved.onlyPairing()
+			attempts := 0
+			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
+				attempts++
+				return response(http.StatusTooManyRequests, apiFailure{ErrorCode: codeSlowDown, RetryMS: math.MaxInt64})
+			})
+			service := New(Dependencies{Store: store, Network: network})
+			_, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
+			failure, ok := errors.AsType[*apiFailure](err)
+			if !ok || failure.ErrorCode != codeSlowDown || attempts != 1 || time.Since(start) != 0 {
+				t.Fatalf("attempts=%d elapsed=%v err=%v", attempts, time.Since(start), err)
+			}
+			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+				t.Fatalf("lost resumable pairing: %v", err)
+			}
+		})
+	})
+
+	t.Run("stalled retry after slow_down reports timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			store := &memoryStore{saved: pendingCredential(start)}
+			pending := store.saved.onlyPairing()
+			attempts := 0
+			network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
+				attempts++
+				if attempts == 1 {
+					return response(http.StatusTooManyRequests, apiFailure{ErrorCode: codeSlowDown, RetryMS: 5_000})
+				}
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})
+			service := New(Dependencies{Store: store, Network: network})
+			_, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
+			if attempts != 2 || time.Since(start) != installationRecoveryWindow || ConnectionProblemOf(err) != problemTimeout {
+				t.Fatalf("attempts=%d elapsed=%v problem=%q err=%v", attempts, time.Since(start), ConnectionProblemOf(err), err)
+			}
+			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+				t.Fatalf("lost resumable pairing: %v", err)
+			}
+		})
 	})
 }
 
@@ -213,7 +391,7 @@ func TestPollingRecoversFromDNSNotFound(t *testing.T) {
 				}
 				service := New(Dependencies{Store: store, Network: network})
 				_, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
-				if time.Since(start) != installationRecoveryWindow || attempts < 2 {
+				if time.Since(start) != installationRecoveryWindow-defaultRetryDelay || attempts != 6 {
 					t.Fatalf("elapsed=%v attempts=%d err=%v", time.Since(start), attempts, err)
 				}
 				if got := ConnectionProblemOf(err); got != tc.wantProblem {

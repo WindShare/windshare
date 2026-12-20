@@ -47,7 +47,7 @@ func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
 				started := time.Now()
 				_, err := service.Run(t.Context(), Request{URL: "https://relay.example", Operation: AddProfile}, nil)
 				var transport *transportError
-				stage, _, transient := transientFailure(err)
+				stage, _, transient := transientFailure(installing{}, err)
 				if !errors.As(err, &transport) || !transient || stage != codeTemporarilyUnavailable ||
 					err.Error() != "request to relay timed out" || time.Since(started) != timeout {
 					t.Fatalf("discovery error=%v stage=%q transient=%t elapsed=%s, want timeout after %s",
