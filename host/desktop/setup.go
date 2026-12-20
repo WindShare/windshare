@@ -125,6 +125,13 @@ type SetupView struct {
 
 func (view SetupView) busy() bool { return view.State == "running" || view.State == "cancelling" }
 
+// Snapshot equality includes private fields. Keep polling diagnostics outside
+// SetupView so a retry cannot publish a revision or replace a pending decision.
+type setupDiagnostics struct {
+	lastStep     string
+	lastProgress string
+}
+
 type setupCommand struct {
 	input       SetupInput
 	operationID string
@@ -193,17 +200,14 @@ func (a *Application) configure(request Request) error {
 	if err := input.validate(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a.interruptSetup = cancel
 	a.setup = SetupView{
-		State: "running", ID: input.ID, OperationID: request.OperationID, Step: SetupStep{stepDiscovering},
+		ID: input.ID, OperationID: request.OperationID,
 		RelayURL: input.RelayURL, RelayOperation: input.RelayOperation,
 	}
 	a.setupRequests[input.ID] = setupCommand{input: *input, operationID: request.OperationID}
-	a.work.Add(1)
 	run := *input
 	run.replaceOperationID = replacement
-	go a.runSetup(ctx, run)
+	a.startSetupAttemptLocked(run, stepDiscovering)
 	return nil
 }
 
@@ -242,6 +246,23 @@ func setupRecovery(result SetupResult, err error) relaysetup.RecoveryAction {
 	return ""
 }
 
+func (a *Application) startSetupAttemptLocked(input SetupInput, step setupStatus) {
+	ctx, cancel := context.WithCancel(context.Background())
+	a.interruptSetup = cancel
+	a.setup.State, a.setup.Step = "running", SetupStep{step}
+	// A guest retry shares the setup ID but has its own progress.
+	a.setupDiagnostics = setupDiagnostics{}
+	a.work.Go(func() { a.runSetup(ctx, input) })
+}
+
+func (a *Application) clearSetupStepLocked() {
+	// Cancellation can clear the prompt before the worker and cleanup finish.
+	if kind := a.setup.Step.Kind(); kind != "" {
+		a.setupDiagnostics.lastStep = kind
+	}
+	a.setup.Step = SetupStep{}
+}
+
 func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -250,6 +271,9 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 	}
 	if a.setup.State != "running" || a.setup.guestRequested {
 		return
+	}
+	if progress.Stage != "" {
+		a.setupDiagnostics.lastProgress = progress.Stage
 	}
 	switch {
 	case progress.Approval != nil:
@@ -263,7 +287,6 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 }
 
 func (a *Application) runSetup(ctx context.Context, input SetupInput) {
-	defer a.work.Done()
 	input.confirmConsole = a.requestConsoleConfirmation
 	result, err := a.deps.setup(ctx, input, a.reportSetupProgress)
 	preferences, preferencesErr := a.deps.load()
@@ -272,14 +295,10 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.setup.guestRequested = false
 	ownerCommitted := err == nil && result.RelaySaved
 	if guestRequested && !ownerCommitted && !a.closing {
-		a.setup.State, a.setup.Step = "running", SetupStep{stepGuest}
-		next, cancel := context.WithCancel(context.Background())
-		a.interruptSetup = cancel
-		a.work.Add(1)
 		input.Anonymous = true
 		input.FrontURL = ""
+		a.startSetupAttemptLocked(input, stepGuest)
 		a.mu.Unlock()
-		go a.runSetup(next, input)
 		return
 	}
 	if preferencesErr == nil {
@@ -300,7 +319,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	cancelled := (ctx.Err() != nil && !guestSuperseded && !switchCommitted) || a.closing
 	a.interruptSetup()
 	a.interruptSetup = nil
-	a.setup.Step = SetupStep{}
+	a.clearSetupStepLocked()
 	if cancelled && !errors.Is(err, relaysetup.ErrRevocationPending) {
 		cleanup := a.setup.cleanupID(setupRecovery(result, err))
 		a.setup.State, a.setup.Recovery = "cancelling", ""
@@ -422,7 +441,7 @@ func (a *Application) cancelSetupLocked() {
 	switch a.setup.State {
 	case "running":
 		a.setup.State = "cancelling"
-		a.setup.Step = SetupStep{}
+		a.clearSetupStepLocked()
 		a.interruptSetup()
 	case "failed", "cancel_failed":
 		// Once local cancellation has settled, neither closing the app nor
@@ -448,7 +467,7 @@ func (a *Application) finishSetupCancellation(operationID string) {
 	cancel()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.setup.Step = SetupStep{}
+	a.clearSetupStepLocked()
 	a.setup.Recovery, a.setup.Error = "", nil
 	switch {
 	case err == nil:
@@ -490,7 +509,7 @@ func (a *Application) requestConsoleConfirmation(ctx context.Context, prompt rel
 		a.mu.Lock()
 		if a.consoleApproval == approved {
 			a.consoleApproval = nil
-			a.setup.Step = SetupStep{}
+			a.clearSetupStepLocked()
 		}
 		a.mu.Unlock()
 		return ctx.Err()

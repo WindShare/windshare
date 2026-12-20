@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -192,6 +193,95 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 		}
 		if !found {
 			t.Fatalf("no log event has fields %v:\n%s", fields, body)
+		}
+	}
+}
+
+func TestSetupResultLogsDistinguishStepFromProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name, step, progress string
+		err                  error
+	}{
+		{"installed", "installing", "installed", nil},
+		{"installation interrupted", "installing", "temporarily_unavailable", context.DeadlineExceeded},
+		{"approval expired", "awaiting_approval", "expired", relaysetup.ErrExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := fixture(t)
+			var result map[string]any
+			a.deps.log = func(event string, fields any) {
+				if event == "host.setup_completed" {
+					result = fields.(map[string]any)
+				}
+			}
+			a.deps.setup = func(_ context.Context, input SetupInput, report func(relaysetup.Progress)) (SetupResult, error) {
+				report(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{UserCode: "private-code"}})
+				if tc.step == "installing" {
+					report(relaysetup.Progress{Stage: relaysetup.StageInstalling})
+				}
+				before := a.snapshot().Revision
+				report(relaysetup.Progress{Stage: tc.progress})
+				if a.snapshot().Revision != before {
+					t.Error("diagnostic progress published another snapshot")
+				}
+				return SetupResult{RelayURL: input.RelayURL, RelaySaved: tc.err == nil}, tc.err
+			}
+			req := setupRequest()
+			req.OperationID = ""
+			if reply := a.execute(req); reply.Error != nil {
+				t.Fatal(reply.Error)
+			}
+			a.work.Wait()
+			if result["last_step"] != tc.step || result["last_progress"] != tc.progress {
+				t.Fatalf("setup log = %v, want step %q and progress %q", result, tc.step, tc.progress)
+			}
+			if data, err := json.Marshal(result); err != nil || strings.Contains(string(data), "private-code") {
+				t.Fatalf("invalid or sensitive setup diagnostics: %s (%v)", data, err)
+			}
+			if a.snapshot().Setup.Step != (SetupStep{}) {
+				t.Fatal("terminal setup retained a live step")
+			}
+		})
+	}
+}
+
+func TestSetupLogProgressIsScopedToTheAttempt(t *testing.T) {
+	a, _, _ := fixture(t)
+	var result map[string]any
+	a.deps.log = func(event string, fields any) {
+		if event == "host.setup_cancelled" || event == "host.setup_completed" {
+			result = fields.(map[string]any)
+		}
+	}
+	for _, tc := range []struct {
+		id, command, state, step string
+		progress                 any
+	}{
+		{"setup:1", "cancel_setup", "cancelled", "awaiting_approval", "authorization_pending"},
+		{"setup:2", "", "finished", "discovering", nil},
+		{"setup:3", "guest_setup", "finished", "guest", nil},
+	} {
+		a.deps.setup = func(ctx context.Context, input SetupInput, report func(relaysetup.Progress)) (SetupResult, error) {
+			if input.Anonymous || tc.command == "" {
+				return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
+			}
+			report(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{GuestAvailable: true}})
+			report(relaysetup.Progress{Stage: "authorization_pending"})
+			if reply := a.execute(Request{Command: tc.command, SetupID: input.ID}); reply.Error != nil {
+				t.Error(reply.Error)
+			}
+			// A late poll from the interrupted owner must not replace the accepted progress.
+			report(relaysetup.Progress{Stage: "expired"})
+			return SetupResult{RelayURL: input.RelayURL}, ctx.Err()
+		}
+		req := setupRequest()
+		req.OperationID, req.Setup.ID = "", tc.id
+		if reply := a.execute(req); reply.Error != nil {
+			t.Fatal(reply.Error)
+		}
+		a.work.Wait()
+		if result["setup_id"] != tc.id || result["state"] != tc.state || result["last_step"] != tc.step || result["last_progress"] != tc.progress {
+			t.Fatalf("unexpected log for %s: %v", tc.id, result)
 		}
 	}
 }

@@ -130,6 +130,7 @@ type Application struct {
 	preferences              relayconfig.Preferences
 	communityNotice          uint64
 	setup                    SetupView
+	setupDiagnostics         setupDiagnostics
 	setupRequests            map[string]setupCommand
 	interruptSetup           context.CancelFunc
 	consoleApproval          chan struct{}
