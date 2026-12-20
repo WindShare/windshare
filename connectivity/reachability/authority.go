@@ -190,7 +190,7 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 	for _, d := range a.demands {
 		key := resourceKey{d.Endpoint, d.Scope}
 		if !d.Direct && a.resources[key] == nil && len(a.resources) < a.config.Capacity {
-			a.resources[key] = &resource{request: Request{Endpoint: d.Endpoint, Scope: d.Scope, Lifetime: a.config.LeaseTTL}, started: now}
+			a.resources[key] = &resource{request: Request{Endpoint: d.Endpoint, Scope: d.Scope, Lifetime: a.config.LeaseTTL, observe: a.emit}, started: now}
 		}
 	}
 	keys := make([]resourceKey, 0, len(a.resources))

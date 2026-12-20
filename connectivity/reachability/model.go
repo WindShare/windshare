@@ -50,7 +50,16 @@ type Request struct {
 	Endpoint Endpoint
 	Scope    Scope
 	Lifetime time.Duration
+	observe  func(Event)
 }
+
+// Trace keeps gateway decisions correlated with the demand that triggered them.
+func (req Request) Trace(kind, gatewayID string, cause error) {
+	if req.observe != nil {
+		req.observe(Event{Kind: kind, Endpoint: req.Endpoint, Scope: req.Scope, GatewayID: gatewayID, Error: cause})
+	}
+}
+
 type Lease struct {
 	External        netip.AddrPort
 	Lifetime        time.Duration

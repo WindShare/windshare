@@ -1,28 +1,21 @@
 package gateway
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
 	"io"
-	"net"
-	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
 const maxServices = 8
-const maxDiscoveryReplies = 16
-const ssdpAddress = "239.255.255.250:1900"
-const ssdpSearch = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
 
 func EgressID(index int) string { return strconv.Itoa(index) }
 
@@ -55,8 +48,9 @@ type AutoUPnP struct {
 	Gateway      netip.Addr
 	Egress       string
 	ControlLocal netip.Addr
-	Discover     func(context.Context, netip.Addr, netip.Addr, string) ([]Service, error)
 	HTTP         HTTPDo
+	discover     upnpDiscover
+	cache        upnpCache
 }
 type autoToken struct {
 	service Service
@@ -70,29 +64,47 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 	if request.Endpoint.Egress != a.Egress {
 		return r.Lease{}, r.ErrUnavailable
 	}
-	discover := a.Discover
-	if discover == nil {
-		discover = DiscoverUPnP
-	}
 	local := request.Endpoint.Local.Addr()
-	if a.ControlLocal.IsValid() {
-		local = a.ControlLocal
+	if local.Is4() && request.Scope.Remote.IsValid() || local.Is6() && !r.PublicAddress(local) {
+		return r.Lease{}, r.ErrUnavailable
 	}
-	services, err := discover(ctx, local, a.Gateway, a.Egress)
+	control := a.ControlLocal
+	if !control.IsValid() {
+		control = local
+	}
+	route := upnpRoute{generation: request.Endpoint.Generation, local: control, gateway: a.Gateway, egress: a.Egress}
+	services, err := a.cache.lookup(ctx, route, local, a.discover)
 	if err != nil {
 		return r.Lease{}, err
 	}
+	last := r.ErrUnavailable
 	for _, service := range services {
-		service.ControlLocal = local
+		service.ControlLocal = control
 		client := &UPnP{Service: service, HTTP: a.HTTP}
-		lease, err := client.Create(ctx, request)
-		if err == nil {
-			lease.Token = autoToken{service: service, token: lease.Token}
-			return lease, nil
+		external, err := client.probe(ctx, request)
+		if err != nil {
+			if isSOAPFault(err, soapNotAuthorized) || ctx.Err() != nil {
+				return r.Lease{}, err
+			}
+			last = err
+			continue
 		}
+		lease, err := client.install(ctx, request, external)
+		if err != nil {
+			// A missing action is local to this service. After an ambiguous
+			// write, another WAN connection could create a duplicate rule.
+			if isSOAPFault(err, soapInvalidAction) && !errors.Is(err, r.ErrLeaseLost) {
+				last = err
+				continue
+			}
+			return r.Lease{}, err
+		}
+		lease.Token = autoToken{service: service, token: lease.Token}
+		return lease, nil
 	}
-	return r.Lease{}, r.ErrUnavailable
+	return r.Lease{}, last
 }
+
 func (a *AutoUPnP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
 	token, ok := lease.Token.(autoToken)
 	if !ok {
@@ -113,65 +125,7 @@ func (a *AutoUPnP) Delete(ctx context.Context, request r.Request, lease r.Lease)
 	lease.Token = token.token
 	return (&UPnP{Service: token.service, HTTP: a.HTTP}).Delete(ctx, request, lease)
 }
-func DiscoverUPnP(ctx context.Context, local, gateway netip.Addr, egress string) ([]Service, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !local.Is4() || !gateway.Is4() {
-		return nil, r.ErrUnavailable
-	}
-	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, 0)))
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	deadline := time.Now().Add(time.Second)
-	if bound, ok := ctx.Deadline(); ok && bound.Before(deadline) {
-		deadline = bound
-	}
-	_ = conn.SetDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-	defer stop()
-	if _, err = conn.WriteToUDPAddrPort([]byte(ssdpSearch), netip.MustParseAddrPort(ssdpAddress)); err != nil {
-		return nil, err
-	}
-	buffer := make([]byte, 4096)
-	for range maxDiscoveryReplies {
-		n, source, err := conn.ReadFromUDPAddrPort(buffer)
-		if err != nil {
-			return nil, err
-		}
-		if source.Addr().Unmap() != gateway.Unmap() {
-			continue
-		}
-		response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(buffer[:n])), nil)
-		if err != nil {
-			continue
-		}
-		location := response.Header.Get("Location")
-		_ = response.Body.Close()
-		if !validControlURL(location, gateway) {
-			continue
-		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
-		if err != nil {
-			return nil, err
-		}
-		client, transport := gatewayHTTP(local)
-		description, err := client.Do(request)
-		transport.CloseIdleConnections()
-		if err != nil {
-			return nil, err
-		}
-		services, parseErr := ParseDescription(description.Body, location, gateway, egress)
-		_ = description.Body.Close()
-		if description.StatusCode != http.StatusOK {
-			return nil, r.ErrUnavailable
-		}
-		return services, parseErr
-	}
-	return nil, r.ErrUnavailable
-}
+
 func ParseDescription(reader io.Reader, location string, gateway netip.Addr, egress string) ([]Service, error) {
 	body, err := io.ReadAll(io.LimitReader(reader, maxXMLBytes+1))
 	if err != nil {

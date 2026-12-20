@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,8 +20,38 @@ import (
 
 const maxXMLBytes = 64 * 1024
 const maxXMLDepth = 16
-const soapNoMapping = "714"
-const soapNoPinhole = "704"
+const (
+	soapInvalidAction = 401
+	soapNotAuthorized = 606
+	soapNoPinhole     = 704
+	soapNoMapping     = 714
+	soapConflict      = 718
+)
+
+// SOAP codes belong to the action. HTTP status alone cannot tell us whether
+// a write was rejected or its reply was lost.
+type SOAPFault struct {
+	Action     string
+	StatusCode int
+	Code       uint16
+}
+
+func (f *SOAPFault) Error() string {
+	return fmt.Sprintf("UPnP %s: HTTP %d SOAP %d", f.Action, f.StatusCode, f.Code)
+}
+
+func isSOAPFault(err error, code uint16) bool {
+	fault, ok := errors.AsType[*SOAPFault](err)
+	return ok && fault.Code == code
+}
+
+func (f *SOAPFault) Unwrap() error {
+	if (f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping) ||
+		(f.Action == "UpdatePinhole" && f.Code == soapNoPinhole) {
+		return r.ErrLeaseLost
+	}
+	return r.ErrUnavailable
+}
 
 type HTTPDo func(*http.Request) (*http.Response, error)
 
@@ -88,14 +119,15 @@ func (u *UPnP) call(ctx context.Context, request r.Request, action string, args 
 	if err != nil {
 		return nil, err
 	}
-	// These SOAP faults explicitly report that the addressed resource is absent.
-	// Other faults and transport failures do not revoke an existing finite lease.
-	if (action == "GetSpecificPortMappingEntry" && result["errorCode"] == soapNoMapping) ||
-		(action == "UpdatePinhole" && result["errorCode"] == soapNoPinhole) {
-		return nil, fmt.Errorf("%w: UPnP SOAP %s", r.ErrLeaseLost, result["errorCode"])
+	if raw := result["errorCode"]; raw != "" {
+		code, err := strconv.ParseUint(raw, 10, 16)
+		if err != nil || len(raw) != 3 {
+			return nil, r.ErrInvalidResponse
+		}
+		return nil, &SOAPFault{Action: action, StatusCode: response.StatusCode, Code: uint16(code)}
 	}
-	if response.StatusCode != http.StatusOK || result["errorCode"] != "" {
-		return nil, fmt.Errorf("%w: UPnP HTTP %d SOAP %s", r.ErrUnavailable, response.StatusCode, result["errorCode"])
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: UPnP %s HTTP %d", r.ErrUnavailable, action, response.StatusCode)
 	}
 	return result, nil
 }

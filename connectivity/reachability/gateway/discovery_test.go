@@ -88,11 +88,12 @@ func TestGatewayDefaultsAndAutomaticUPnP(t *testing.T) {
 		t.Fatal(defaults)
 	}
 	auto := &AutoUPnP{Gateway: netip.MustParseAddr("192.168.1.1"), Egress: "7", ControlLocal: netip.MustParseAddr("192.168.1.2"),
-		Discover: func(_ context.Context, local, gw netip.Addr, egress string) ([]Service, error) {
-			if local.String() != "192.168.1.2" || egress != "7" {
-				t.Fatal("egress affinity")
+		discover: func(_ context.Context, route upnpRoute, publish func([]Service) bool) error {
+			if route.local.String() != "192.168.1.2" || route.egress != "7" {
+				return errors.New("egress affinity")
 			}
-			return []Service{service("unknown"), service(WANIPv6Firewall)}, nil
+			publish([]Service{service("unknown"), service(WANIPv6Firewall)})
+			return nil
 		},
 		HTTP: func(req *http.Request) (*http.Response, error) {
 			action := req.Header.Get("SOAPAction")
@@ -124,8 +125,9 @@ func TestGatewayDefaultsAndAutomaticUPnP(t *testing.T) {
 	if err = auto.Delete(context.Background(), req, r.Lease{}); err == nil {
 		t.Fatal("invalid delete token")
 	}
-	auto.Discover = func(context.Context, netip.Addr, netip.Addr, string) ([]Service, error) {
-		return nil, errors.New("discovery")
+	req.Endpoint.Generation++
+	auto.discover = func(context.Context, upnpRoute, func([]Service) bool) error {
+		return errors.New("discovery")
 	}
 	if _, err = auto.Create(context.Background(), req); err == nil {
 		t.Fatal("discovery failure")
@@ -134,7 +136,7 @@ func TestGatewayDefaultsAndAutomaticUPnP(t *testing.T) {
 	if _, err = auto.Create(context.Background(), req); err == nil {
 		t.Fatal("egress")
 	}
-	if _, err = DiscoverUPnP(context.Background(), netip.MustParseAddr("::1"), netip.MustParseAddr("192.168.1.1"), "7"); err == nil {
+	if err = discoverUPnP(context.Background(), upnpRoute{local: netip.MustParseAddr("::1"), gateway: auto.Gateway}, nil); err == nil {
 		t.Fatal("IPv6 SSDP")
 	}
 }
