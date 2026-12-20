@@ -89,16 +89,14 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 		if err != nil {
 			return r.Lease{}, cmp.Or(operation.Err(), last, err)
 		}
-		client := result.client
-		if err := result.err; err != nil {
-			if errors.Is(err, errUnauthorized) || operation.Err() != nil {
+		if result.err != nil {
+			if err := operation.Err(); err != nil {
 				return r.Lease{}, err
 			}
-			candidates.invalidateCached(client.Service)
-			client.trace(request, "upnp-probe-rejected", err)
-			last = err
+			last = selection.rejectProbe(result)
 			continue
 		}
+		client := result.client
 		lease, fallback, err := client.install(operation, request, result.external)
 		if err != nil {
 			switch fallback {

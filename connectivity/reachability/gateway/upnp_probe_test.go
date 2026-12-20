@@ -320,6 +320,73 @@ func TestAutoUPnPCachedProbeRetry(t *testing.T) {
 	}
 }
 
+func TestAutoUPnPProbeDenialKeepsOnlyPendingReads(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name, denied string
+		replyAt      time.Duration
+		readErr      error
+		wantWrites   []string
+		wantErr      error
+	}{
+		{"backup denied", "/backup", 600 * ms, nil, []string{"/control"}, nil},
+		{"cached denied", "/control", 600 * ms, nil, []string{"/backup"}, nil},
+		{"no cached retry after denial", "/backup", 600 * ms, io.EOF, nil, errUnauthorized},
+		{"stalled cached read", "/backup", 3 * time.Second, nil, nil, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				auto := primedUPnP(t)
+				backup, third := service(WANPPP), service(WANIPv1)
+				backup.URL = "http://192.168.1.1/backup"
+				third.URL = "http://192.168.1.1/third"
+				auto.discover = func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					// Rediscovery makes the cached read eligible for a retry on EOF.
+					publish([]Service{service(WANIPv1), backup})
+					if tc.readErr == nil {
+						publish([]Service{third})
+					}
+					return nil
+				}
+				var reads atomic.Int32
+				var writes []string
+				start := time.Now()
+				auto.HTTP = func(req *http.Request) (*http.Response, error) {
+					switch action := req.Header.Get("SOAPAction"); {
+					case strings.Contains(action, "GetExternalIPAddress"):
+						reads.Add(1)
+						if req.URL.Path == tc.denied {
+							if req.URL.Path == "/backup" {
+								return soapFailure("606"), nil
+							}
+							// Let the alternate start before the cached service refuses.
+							time.Sleep(550 * ms)
+							resp := soapEnvelope("")
+							resp.StatusCode = http.StatusForbidden
+							return resp, nil
+						}
+						if err := waitForGateway(req.Context(), time.Until(start.Add(tc.replyAt))); err != nil {
+							return nil, err
+						}
+						if tc.readErr != nil {
+							return nil, tc.readErr
+						}
+					case strings.Contains(action, "AddPortMapping"):
+						writes = append(writes, req.URL.Path)
+					}
+					return successfulMapping(req), nil
+				}
+				_, err := auto.Create(t.Context(), request())
+				synctest.Wait()
+				wantElapsed := min(tc.replyAt, r.DefaultOperationTimeout)
+				if !errors.Is(err, tc.wantErr) || time.Since(start) != wantElapsed || reads.Load() != 2 || !slices.Equal(writes, tc.wantWrites) {
+					t.Fatalf("elapsed=%v reads=%d writes=%v err=%v", time.Since(start), reads.Load(), writes, err)
+				}
+			})
+		})
+	}
+}
+
 func TestAutoUPnPOverlappingProbesSerializeInstall(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -39,10 +40,11 @@ type upnpSelection struct {
 	auto       *AutoUPnP
 	request    r.Request
 
-	results    chan probeResult
-	inFlight   int
-	headStart  <-chan time.Time
-	cachedRead cachedProbeState
+	results     chan probeResult
+	inFlight    int
+	headStart   <-chan time.Time
+	cachedRead  cachedProbeState
+	probeDenial error
 }
 
 func (a *AutoUPnP) selection(ctx context.Context, it *upnpCandidates, request r.Request) *upnpSelection {
@@ -76,7 +78,26 @@ func (s *upnpSelection) start(ctx context.Context, service Service) {
 	}()
 }
 
+func (s *upnpSelection) rejectProbe(result probeResult) error {
+	result.client.trace(s.request, "upnp-probe-rejected", result.err)
+	if errors.Is(result.err, errUnauthorized) {
+		// Authorization can differ across endpoints sharing this cache.
+		s.probeDenial = result.err
+	} else {
+		s.candidates.invalidateCached(result.client.Service)
+	}
+	return cmp.Or(s.probeDenial, result.err)
+}
+
 func (s *upnpSelection) schedule(ctx context.Context) (<-chan struct{}, error) {
+	// An independent read may still succeed. Never refill a freed slot
+	// or retry a rediscovered service after an authorization denial.
+	if s.probeDenial != nil {
+		if s.inFlight == 0 {
+			return nil, s.probeDenial
+		}
+		return nil, nil
+	}
 	if s.headStart != nil || s.inFlight == maxConcurrentProbes {
 		return nil, nil
 	}
