@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sync/atomic"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -173,11 +174,19 @@ func (s *EnvelopeSealer) seal(plaintext plaintextView) (SealedEnvelope, error) {
 	copy(frame[16:EnvelopeHeaderBytes], s.nonce[:])
 	aad := envelopeAAD(s.binding, sequence, ciphertextLength)
 
-	// Fixed-tag GCM has room for the entire result in dst. Split fragments
-	// reuse it in place, while contiguous sources remain read-only and disjoint.
+	// Split fragments use dst as scratch. Only the bytes returned by Seal
+	// are ciphertext, even when an implementation allocates its own output.
 	src := plaintext.contiguous(dst)
-	s.aead.Seal(dst[:0], s.nonce[:], src, aad)
+	ciphertext := s.aead.Seal(dst[:0], s.nonce[:], src, aad)
 	s.advance(sequence)
+	if len(ciphertext) != len(dst) {
+		// The nonce was consumed. Continuing would leave a gap in this lane.
+		s.Stop()
+		return SealedEnvelope{}, fmt.Errorf("%w: sealed %d bytes, want %d", ErrEnvelopeMalformed, len(ciphertext), len(dst))
+	}
+	if &ciphertext[0] != &dst[0] {
+		copy(dst, ciphertext)
+	}
 	return SealedEnvelope{Sequence: sequence, Frame: frame}, nil
 }
 
@@ -300,7 +309,7 @@ func (o *EnvelopeOpener) open(frame []byte, inPlace bool) (OpenedEnvelope, error
 		return OpenedEnvelope{}, ErrEnvelopeAuthentication
 	}
 	if inPlace {
-		plaintext = plaintext[:len(plaintext):len(plaintext)]
+		plaintext = slices.Clip(plaintext)
 	}
 	o.advance(header.sequence)
 	return OpenedEnvelope{Sequence: header.sequence, Plaintext: plaintext}, nil
