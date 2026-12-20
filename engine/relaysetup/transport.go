@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -66,7 +67,7 @@ func NewNetwork(base *http.Transport) Network {
 		)
 		dialer := &net.Dialer{Timeout: requestTimeout}
 		transport = &http.Transport{
-			Proxy: http.ProxyFromEnvironment, DialContext: dialer.DialContext,
+			Proxy: environmentProxy(os.Getenv), DialContext: dialer.DialContext,
 			ForceAttemptHTTP2: true, IdleConnTimeout: idleTimeout, TLSHandshakeTimeout: handshakeTimeout,
 		}
 	} else {

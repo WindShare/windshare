@@ -1,6 +1,7 @@
 package relaysetup
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+
+	"golang.org/x/net/http/httpproxy"
 )
 
 const (
@@ -87,6 +90,55 @@ func proxyConnectFailure(err error) *proxyFailure {
 		return nil
 	}
 	return &proxyFailure{problem: problemProxy, cause: err}
+}
+
+func environmentProxy(getenv func(string) string) func(*http.Request) (*url.URL, error) {
+	// Preserve net/http's uppercase precedence. The standalone x/net package
+	// prefers lowercase when both spellings are present.
+	value := func(name string) string {
+		return cmp.Or(getenv(name), getenv(strings.ToLower(name)))
+	}
+	addresses := map[string]string{"http": value("HTTP_PROXY"), "https": value("HTTPS_PROXY")}
+
+	// httpproxy silently drops some malformed proxies and reparses others
+	// with a different host. Give it a fixed URL solely to match exclusions.
+	// Only the original setting can supply an address to the transport.
+	const matchOnly = "http://proxy.invalid"
+	rules := httpproxy.Config{
+		HTTPProxy: matchOnly, HTTPSProxy: matchOnly,
+		NoProxy: value("NO_PROXY"), CGI: getenv("REQUEST_METHOD") != "",
+	}
+	match := rules.ProxyFunc()
+	return func(req *http.Request) (*url.URL, error) {
+		raw := addresses[req.URL.Scheme]
+		if raw == "" {
+			return nil, nil
+		}
+		if selected, err := match(req.URL); err != nil || selected == nil {
+			return nil, err
+		}
+		return parseProxyAddress(raw)
+	}
+}
+
+func parseProxyAddress(raw string) (*url.URL, error) {
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	proxy, err := url.Parse(raw)
+	// Parse errors can quote credentials, including in malformed userinfo.
+	if err != nil || strings.HasSuffix(proxy.Host, ":") {
+		return nil, errors.New("invalid proxy address")
+	}
+	// net/url permits multiple colons in non-HTTP hosts. SOCKS still
+	// needs one unambiguous endpoint, with brackets around IPv6.
+	if strings.Contains(proxy.Hostname(), ":") && !strings.HasPrefix(proxy.Host, "[") {
+		return nil, errors.New("invalid proxy host")
+	}
+	if (proxy.Path != "" && proxy.Path != "/") || proxy.RawQuery != "" || proxy.Fragment != "" {
+		return nil, errors.New("unexpected proxy path, query or fragment")
+	}
+	return proxy, nil
 }
 
 func (network Network) proxyFor(req *http.Request) (*url.URL, error) {
