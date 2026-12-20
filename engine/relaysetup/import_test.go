@@ -1,8 +1,10 @@
 package relaysetup
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -216,5 +218,90 @@ func TestProfileConflictSurvivesShutdownAndReversal(t *testing.T) {
 	result, err := service.Run(t.Context(), Request{URL: p.RelayURL, Operation: AddProfile}, nil)
 	if err != nil || result.CredentialID != p.credential().ID {
 		t.Fatal("restored profile could not resume the installation", err)
+	}
+}
+
+func TestResumeProfileConflictFailsBeforeNetworkOrProgress(t *testing.T) {
+	now := time.Unix(100, 0)
+	for _, stage := range []string{"requesting", "awaiting", "installing", "expired awaiting"} {
+		t.Run(stage, func(t *testing.T) {
+			store := &memoryStore{saved: pendingCredential(now)}
+			p := store.saved.onlyPairing()
+			switch stage {
+			case "requesting":
+				p.phase = requesting{}
+			case "awaiting":
+				approval := p.enrollment()
+				approval.Account = &accountOffer{Invitation: "aW52aXRl"}
+				p.AccountLoginPage = "https://accounts.example/device"
+				p.phase = awaiting{Enrollment: approval}
+			case "installing":
+				// Installing survives browser expiry and must still surface RecoveryCancel.
+				setExpiry(p, now.Add(-time.Minute).UnixMilli())
+			case "expired awaiting":
+				approval := p.enrollment()
+				approval.ExpiresAt = now.Add(-time.Minute).UnixMilli()
+				p.phase = awaiting{Enrollment: approval}
+			}
+			store.saved.Profiles = append(store.saved.Profiles, p.profile("temporary-key"))
+
+			allowCancel := false
+			service := New(Dependencies{
+				Store: store,
+				Now:   func() time.Time { return now },
+				LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
+					t.Fatal("profile conflict triggered DNS lookup")
+					return nil, nil
+				},
+				Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+					if allowCancel && r.URL.Path == "/api/enrollments/cancel" {
+						return response(http.StatusOK, struct{}{})
+					}
+					t.Fatalf("unexpected request during %s conflict: %s %s", stage, r.Method, r.URL)
+					return nil, nil
+				}),
+			})
+
+			var events []Progress
+			result, err := service.Run(t.Context(), Request{URL: p.RelayURL, Operation: AddProfile}, func(event Progress) {
+				events = append(events, event)
+			})
+			if stage == "expired awaiting" {
+				if !errors.Is(err, ErrExpired) || setupRecovery(t, err).Action != RecoveryRestart {
+					t.Fatalf("expired awaiting conflict = (%v, %+v), want ErrExpired + RecoveryRestart", err, setupRecovery(t, err))
+				}
+				if store.saved.onlyPairing() != nil {
+					t.Fatal("expired awaiting pairing remained on disk")
+				}
+				if len(events) != 1 || events[0].Stage != "expired" || events[0].Approval != nil {
+					t.Fatalf("unexpected progress events for expired awaiting: %+v", events)
+				}
+				return
+			}
+
+			if !errors.Is(err, ErrSettingsChanged) {
+				t.Fatalf("Run error = %v, want ErrSettingsChanged", err)
+			}
+			recovery := setupRecovery(t, err)
+			active := store.saved.onlyPairing()
+			if active == nil || active.ResumeCount != 1 || active.phase.stage() != stage {
+				t.Fatalf("unexpected pending state after %s conflict: %+v", stage, active)
+			}
+			if recovery.Action != RecoveryCancel || recovery.PairingReceipt != active.receipt() || result.Pairing != active.receipt() {
+				t.Fatalf("recovery=%+v result.Pairing=%+v want RecoveryCancel with %+v", recovery, result.Pairing, active.receipt())
+			}
+			if len(events) != 0 {
+				t.Fatalf("profile conflict emitted progress before failing: %+v", events)
+			}
+
+			// The acquired receipt must remain usable to abandon the conflicting pairing.
+			allowCancel = true
+			if err := service.StopOperation(t.Context(), result.Pairing, AbandonPairing); err != nil {
+				t.Fatalf("StopOperation failed for acquired receipt: %v", err)
+			}
+			if store.saved.onlyPairing() != nil {
+				t.Fatal("StopOperation did not clear the conflicting pairing")
+			}
+		})
 	}
 }

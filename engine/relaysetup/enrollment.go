@@ -57,7 +57,20 @@ func (run *workflow) resumeEnrollment(ctx context.Context, pending *PendingSetup
 	pending = saved.pairings[pending.OperationID]
 	run.dependencies.Log.Info("relay_enrollment_resumed", "operation_id", pending.OperationID,
 		"resume_count", pending.ResumeCount, "phase", pending.phase.stage())
+	// Acquire the receipt before rejecting a reversible profile conflict so
+	// callers keep RecoveryCancel cleanup authority instead of falling back to
+	// RecoveryBlocked, while stopping before remote requests or progress flashes.
+	if pending.validity(saved) == profileConflict && !run.expiredApproval(pending) {
+		run.dependencies.Log.Info("relay_setup_settings_changed", "operation_id", pending.OperationID,
+			"enrollment_id", pending.enrollment().ID, "phase", pending.phase.stage())
+		return Result{Pairing: pending.receipt()}, errSettingsChangedWhilePending
+	}
 	return run.enroll(ctx, pending, ApprovalResumed, progress)
+}
+
+func (run *workflow) expiredApproval(pending *PendingSetup) bool {
+	approval, ok := pending.phase.(awaiting)
+	return ok && run.dependencies.Now().UnixMilli() >= approval.Enrollment.ExpiresAt
 }
 
 func (run *workflow) enroll(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (Result, error) {
@@ -87,7 +100,7 @@ func (run *workflow) advanceEnrollment(ctx context.Context, pending *PendingSetu
 	if pending.phase.stage() == (installing{}).stage() {
 		return run.confirm(ctx, pending, progress)
 	}
-	if run.dependencies.Now().UnixMilli() >= pending.enrollment().ExpiresAt {
+	if run.expiredApproval(pending) {
 		return Result{}, ErrExpired
 	}
 	claimed, err := run.awaitApproval(ctx, pending, source, progress)

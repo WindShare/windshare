@@ -232,3 +232,69 @@ func TestDesktopPausedPairingAllowsAnotherRelayAndExplicitKeySwitchAfterRestart(
 		t.Fatal("switch lost another relay or failed to retire the original pairing", err)
 	}
 }
+
+func TestDesktopProfileConflictKeepsCancelRecoveryAfterRelayRemoval(t *testing.T) {
+	var installs, cancels atomic.Int32
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := "http://" + r.Host
+		var reply any
+		switch r.URL.Path {
+		case "/.well-known/windshare":
+			reply = map[string]any{"version": 1, "access": "restricted", "relay_url": origin, "console_url": origin}
+		case "/api/enrollments":
+			reply = map[string]any{"enrollment_id": "reauth", "user_code": "CODE", "verification_uri_complete": origin + "/approve", "expires_at": time.Now().Add(time.Minute).UnixMilli(), "interval_ms": 1000}
+		case "/api/enrollments/claim":
+			reply = map[string]string{"credential_id": "new-device", "access_key": "new-key"}
+		case "/api/enrollments/installed":
+			installs.Add(1)
+			reply = "unexpected response"
+		case "/api/enrollments/cancel":
+			cancels.Add(1)
+			reply = struct{}{}
+		default:
+			t.Errorf("unexpected setup endpoint %s", r.URL.Path)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(reply)
+	}))
+	defer relay.Close()
+
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	if err := store.Save(relayconfig.Config{
+		Profiles: []relayprofile.Candidate{{PublicURL: relay.URL, AccessKey: "old-key"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app := pairingApp(t, store, relaysetup.Dependencies{})
+	submitPairing(t, app, SetupInput{ID: "reauth", RelayURL: relay.URL, RelayOperation: relaysetup.AuthorizeDevice})
+	app.work.Wait()
+	if view := app.snapshot().Setup; view.Recovery != relaysetup.RecoveryContinue || installs.Load() != 1 {
+		t.Fatalf("reauthorization did not pause during installation: %+v installs=%d", view, installs.Load())
+	}
+
+	submitPairing(t, app, SetupInput{ID: "remove", Preference: &relayconfig.PreferenceEdit{Action: "remove", Value: relay.URL}})
+	app.work.Wait()
+	if view := app.snapshot().Setup; !view.RelayRemoved {
+		t.Fatalf("relay removal did not commit: %+v", view)
+	}
+
+	// Resuming after removing the relay creates a profile conflict; desktop must
+	// still acquire RecoveryCancel so the user can cancel without deadlocking.
+	submitPairing(t, app, SetupInput{ID: "add-again", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile})
+	app.work.Wait()
+	conflict := app.snapshot().Setup
+	if conflict.State != "failed" || conflict.Recovery != relaysetup.RecoveryCancel ||
+		conflict.receipt.OperationID == "" || conflict.receipt.ResumeCount != 1 || installs.Load() != 1 {
+		t.Fatalf("profile conflict lost cancel recovery or retried network: %+v installs=%d", conflict, installs.Load())
+	}
+
+	if reply := app.execute(Request{Command: "cancel_setup", SetupID: "add-again"}); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	app.work.Wait()
+	saved, err := (relaysetup.FileStore{Settings: store}).Load()
+	if err != nil || app.snapshot().Setup.State != "cancelled" || cancels.Load() != 1 || saved.PendingFor(relay.URL) != nil {
+		t.Fatalf("cancel_setup did not retire conflicting pairing: state=%+v cancels=%d pending=%+v err=%v",
+			app.snapshot().Setup, cancels.Load(), saved.PendingFor(relay.URL), err)
+	}
+}
