@@ -447,3 +447,6 @@ fn an_outage_before_the_first_turn_cannot_qualify_the_opening_wait() {
     state.close_contention(sample(start, 200));
     assert_eq!(state.pending_priority, []);
 }
+
+#[path = "handoff_regression_tests.rs"]
+mod handoff_regression_tests;

@@ -5,7 +5,7 @@ use windshare_relay_access::{AccountId, Issuer, Principal, entitlement::Class};
 
 #[path = "episode.rs"]
 mod episode;
-use episode::{Claim, Episode, Output, QUIET_PERIOD};
+use episode::{Claim, Episode, Output};
 
 const QUALIFY_MS: u64 = 150;
 // Ignore wall-clock read jitter when projecting adjacent monotonic intervals.
@@ -88,41 +88,14 @@ fn take_account(remaining: &mut &[AccountId], id: &AccountId) -> bool {
     true
 }
 
-/// Backlogged nodes normally wake on each refill. A slow but regular pump
-/// can still rotate accounts. Missing its cadence beyond the pacer's catch-up
-/// budget cuts the interval, independently of the burst qualification rule.
+/// Saturation establishes a contest. A socket handoff can only extend one,
+/// and must show new progress before it can extend it again.
 #[derive(Clone, Copy)]
-struct Observation {
-    at: Instant,
-    cadence: Duration,
-}
-
-impl Observation {
-    fn covers(self, now: Instant) -> bool {
-        let elapsed = now.duration_since(self.at);
-        elapsed < QUIET_PERIOD && elapsed <= self.cadence + CATCH_UP_WINDOW
-    }
-
-    fn resume(self, now: Instant) -> Self {
-        let elapsed = now.duration_since(self.at);
-        // A wake inside a tick cannot redefine the pump's cadence. Relearn
-        // a slower regular interval without ever bridging the first missed one.
-        let cadence = if elapsed < TICK {
-            self.cadence
-        } else if elapsed >= QUIET_PERIOD {
-            TICK
-        } else {
-            elapsed
-        };
-        Self { at: now, cadence }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
 enum ContentionWindow {
-    #[default]
-    Idle,
-    Saturated(Observation),
+    Saturated {
+        at: Instant,
+        deadline: Instant,
+    },
     Handoff {
         until: Instant,
         credit_floor: Option<u64>,
@@ -130,76 +103,103 @@ enum ContentionWindow {
 }
 
 impl ContentionWindow {
-    fn next(self, pressure: Pressure, now: Instant, interval: Duration) -> Self {
+    fn handoff(self, pressure: Pressure, now: Instant) -> Option<Self> {
         if let Pressure::Refill { remaining_bytes } = pressure {
             // Draining a late refill can take several socket handoffs. A new
             // low means grants are outpacing replenishment. Repeated wakes or
             // writes at spare capacity cannot keep renewing the window.
             let draining = match self {
-                Self::Idle => false,
-                Self::Saturated(observed) => observed.covers(now),
+                Self::Saturated { deadline, .. } => now <= deadline,
                 Self::Handoff {
                     until,
                     credit_floor,
                 } => now <= until && credit_floor.is_none_or(|floor| remaining_bytes < floor),
             };
             if draining {
-                return Self::Handoff {
+                return Some(Self::Handoff {
                     until: now + TICK,
                     credit_floor: Some(remaining_bytes),
-                };
+                });
             }
         }
-        match (self, pressure) {
-            (Self::Saturated(last), Pressure::Saturated) => Self::Saturated(last.resume(now)),
-            (_, Pressure::Saturated) => Self::Saturated(Observation {
-                at: now,
-                cadence: interval,
-            }),
-            (_, Pressure::Idle) => Self::Idle,
-            (Self::Saturated(observed), _) if now < observed.at + TICK => Self::Handoff {
-                until: observed.at + TICK,
+        match self {
+            Self::Saturated { at, .. } if now < at + TICK => Some(Self::Handoff {
+                until: at + TICK,
                 credit_floor: None,
-            },
-            (Self::Handoff { until, .. }, _) if now < until => self,
-            _ => Self::Idle,
+            }),
+            Self::Handoff { until, .. } if now < until => Some(self),
+            _ => None,
         }
     }
 
     fn confirmed_until(self, now: Instant) -> Instant {
         match self {
-            Self::Saturated(observed) if !observed.covers(now) => observed.at + TICK,
+            Self::Saturated { at, deadline } if now > deadline => at + TICK,
             Self::Handoff { until, .. } => until.min(now),
-            Self::Idle | Self::Saturated(_) => now,
+            Self::Saturated { .. } => now,
         }
+    }
+}
+
+/// Reservations only become public turns when claimed. A delayed actor can
+/// confirm its own contest, never one that began after its reservation.
+struct Rotation {
+    since: Instant,
+    at: Sample,
+    window: ContentionWindow,
+    latest: Option<Instant>,
+    previous: Option<Instant>,
+}
+
+impl Rotation {
+    fn record(&mut self, issued: Instant) -> Option<Instant> {
+        // Claims for the same refill share a predecessor regardless of wake order.
+        if self.latest.is_none_or(|last| issued > last) {
+            self.previous = self.latest.replace(issued);
+        }
+        self.previous.filter(|last| *last < issued)
     }
 }
 
 #[derive(Default)]
 pub(super) struct Episodes {
-    interval: Duration,
+    observation_budget: Duration,
     anchor: Option<Sample>,
-    current: Option<Sample>,
-    latest: Option<Instant>,
-    previous: Option<Instant>,
-    window: ContentionWindow,
+    rotation: Option<Rotation>,
     accounts: Vec<(AccountId, Episode)>,
 }
 
 impl Episodes {
-    pub(super) fn new(interval: Duration) -> Self {
+    pub(super) fn new(pump_interval: Duration) -> Self {
         Self {
-            interval,
+            // Never infer the expected pump period from a missed observation.
+            // That would let one outage authorize billing the next one.
+            observation_budget: pump_interval + CATCH_UP_WINDOW,
             ..Self::default()
         }
     }
 
+    fn next_window(&self, pressure: Pressure, now: Instant) -> Option<ContentionWindow> {
+        match pressure {
+            Pressure::Idle => None,
+            Pressure::Saturated => Some(ContentionWindow::Saturated {
+                at: now,
+                deadline: now + self.observation_budget,
+            }),
+            Pressure::Refill { .. } | Pressure::Handoff => {
+                self.rotation.as_ref()?.window.handoff(pressure, now)
+            }
+        }
+    }
+
     pub(super) fn needs_candidates(&self, pressure: Pressure, now: Instant) -> bool {
-        pressure == Pressure::Saturated
-            || !matches!(
-                self.window.next(pressure, now, self.interval),
-                ContentionWindow::Idle
-            )
+        pressure == Pressure::Saturated || self.next_window(pressure, now).is_some()
+    }
+
+    fn confirmed_until(&self, now: Instant) -> Instant {
+        self.rotation
+            .as_ref()
+            .map_or(now, |r| r.window.confirmed_until(now))
     }
 
     // Project an uninterrupted transfer from one anchor so clock-read jitter
@@ -216,14 +216,7 @@ impl Episodes {
     }
 
     pub(super) const fn competing(&self) -> bool {
-        !matches!(self.window, ContentionWindow::Idle)
-    }
-
-    pub(super) fn accepts(&self, issued: Instant) -> bool {
-        self.competing()
-            && self
-                .current
-                .is_some_and(|at| at.monotonic.duration_since(issued) < TICK)
+        self.rotation.is_some()
     }
 
     pub(super) fn claim(
@@ -233,24 +226,24 @@ impl Episodes {
         backlogged: bool,
         emitted: &mut Vec<PrioritySpan>,
         debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
-    ) {
-        // Only claimed public work proves that the node rotated. A whole
-        // refill counts as one turn regardless of the number of destinations.
-        if self.latest.is_none_or(|last| issued > last) {
-            self.previous = self.latest.replace(issued);
-        }
-        let Some(id) = account else { return };
-        let Ok(index) = self.accounts.binary_search_by_key(&id, |entry| entry.0) else {
-            return;
+    ) -> bool {
+        let Some(rotation) = &mut self.rotation else {
+            return false;
         };
-        let at = self
-            .current
-            .expect("claim follows a scheduling observation");
+        if issued < rotation.since {
+            return false;
+        }
+        let previous = rotation.record(issued);
+        let Some(id) = account else { return true };
+        let Ok(index) = self.accounts.binary_search_by_key(&id, |entry| entry.0) else {
+            return true;
+        };
+        let at = rotation.at;
         // A drained lane can bridge to its next claim, but cannot spend
         // the gap merely because another writer woke the scheduler.
         let claim = Claim {
             issued,
-            previous: self.previous.filter(|last| *last < issued),
+            previous,
             handoff_end: if backlogged {
                 at.monotonic + TICK
             } else {
@@ -264,6 +257,28 @@ impl Episodes {
             Some(claim),
             &mut Output { emitted, debit },
         );
+        true
+    }
+
+    fn advance(&mut self, at: Sample, window: Option<ContentionWindow>) -> Instant {
+        let end = self.confirmed_until(at.monotonic);
+        match (&mut self.rotation, window) {
+            (_, None) => self.rotation = None,
+            (Some(rotation), Some(next)) if end == at.monotonic => {
+                rotation.at = at;
+                rotation.window = next;
+            }
+            (_, Some(window)) => {
+                self.rotation = Some(Rotation {
+                    since: at.monotonic,
+                    at,
+                    window,
+                    latest: None,
+                    previous: None,
+                });
+            }
+        }
+        end
     }
 
     pub(super) fn schedule(
@@ -275,13 +290,12 @@ impl Episodes {
         debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
     ) {
         let at = self.project(at);
-        self.current = Some(at);
-        let end = self.window.confirmed_until(at.monotonic);
-        self.window = if accounts.is_empty() {
-            ContentionWindow::Idle
+        let window = if accounts.is_empty() {
+            None
         } else {
-            self.window.next(pressure, at.monotonic, self.interval)
+            self.next_window(pressure, at.monotonic)
         };
+        let end = self.advance(at, window);
         let mut output = Output { emitted, debit };
         let mut matched = 0;
         let mut remaining = accounts;
@@ -289,14 +303,14 @@ impl Episodes {
             let participating = take_account(&mut remaining, id);
             matched += usize::from(participating);
             let competing = participating
-                && match self.window {
-                    ContentionWindow::Saturated(_) => true,
-                    ContentionWindow::Handoff { .. } => episode.active(),
-                    ContentionWindow::Idle => false,
+                && match window {
+                    Some(ContentionWindow::Saturated { .. }) => true,
+                    Some(ContentionWindow::Handoff { .. }) => episode.active(),
+                    None => false,
                 };
             episode.observe(*id, at, end, competing, &mut output)
         });
-        if matched < accounts.len() && matches!(self.window, ContentionWindow::Saturated(_)) {
+        if matched < accounts.len() && matches!(window, Some(ContentionWindow::Saturated { .. })) {
             // Search the sorted prefix only. The candidates are already unique.
             let known = self.accounts.len();
             for &account in accounts {
@@ -318,7 +332,7 @@ impl Episodes {
         debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
     ) {
         let at = self.project(at);
-        let end = self.window.confirmed_until(at.monotonic);
+        let end = self.confirmed_until(at.monotonic);
         let mut output = Output { emitted, debit };
         for (account, episode) in &mut self.accounts {
             episode.confirm(*account, at, end, None, &mut output);

@@ -35,9 +35,14 @@ impl Competition {
                 // The first winner can confirm the opening turn. A later winner
                 // has spent that time queued behind somebody else.
                 let current = claim?;
+                if current.issued < *since {
+                    return None;
+                }
+                // A late first claim confirms the opening reservation, not
+                // the time the task spent asleep before it picked it up.
                 (current.previous.is_none_or(|previous| previous <= *since)
-                    && end.duration_since(*since) < QUIET_PERIOD)
-                    .then_some((*since, end))
+                    && current.issued.duration_since(*since) < QUIET_PERIOD)
+                    .then_some((*since, current.issued))
             }
             Self::Serving {
                 through,

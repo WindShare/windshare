@@ -293,15 +293,16 @@ fn a_stalled_scheduler_cannot_bridge_to_a_later_rotation() {
 
 #[test]
 fn first_grant_after_others_turns_cannot_retroactively_charge_the_queue() {
+    const PUMP_MS: usize = 100;
     let start = Instant::now();
-    let mut tracker = Episodes::new(TICK);
+    let mut tracker = Episodes::new(Duration::from_millis(PUMP_MS as u64));
     let mut spans = Vec::new();
     let mut debit_ms = 0;
     let at = |ms| Sample {
         monotonic: start + Duration::from_millis(ms),
         utc: Duration::from_millis(ms),
     };
-    for ms in (0..=3_500).step_by(100) {
+    for ms in (0..=3_500).step_by(PUMP_MS) {
         let served: &[AccountId] = if ms == 2_000 || ms == 3_500 {
             &[ACCOUNT]
         } else {
@@ -384,4 +385,59 @@ fn joining_and_returning_accounts_only_pay_for_their_own_turns() {
         }
     }
     assert_eq!(charged, [200, 400, 400, 400]);
+}
+
+#[test]
+fn late_claims_cannot_charge_sleep_or_reopen_an_interrupted_turn() {
+    let start = Instant::now();
+    let at = |ms| Sample {
+        monotonic: start + Duration::from_millis(ms),
+        utc: Duration::from_millis(ms),
+    };
+    let mut tracker = Episodes::new(TICK);
+    let mut spans = Vec::new();
+    // The first reservation was issued at 20 ms. A healthy pump cannot
+    // turn the actor's delay in claiming it into priority service.
+    for ms in (0..=300).step_by(5) {
+        tracker.schedule(
+            at(ms),
+            Pressure::Saturated,
+            &[ACCOUNT],
+            &mut spans,
+            PrioritySpan::append,
+        );
+    }
+    assert!(tracker.claim(
+        at(20).monotonic,
+        Some(ACCOUNT),
+        true,
+        &mut spans,
+        PrioritySpan::append
+    ));
+    assert_eq!(tracker.report(at(300)), []);
+    // An older reservation is still queued in the writer, but the intervening
+    // outage means it is no evidence of service in the new contest.
+    tracker.schedule(
+        at(400),
+        Pressure::Saturated,
+        &[ACCOUNT],
+        &mut spans,
+        PrioritySpan::append,
+    );
+    assert!(!tracker.claim(
+        at(280).monotonic,
+        Some(ACCOUNT),
+        true,
+        &mut spans,
+        PrioritySpan::append
+    ));
+    for ms in (405..=700).step_by(5) {
+        spans.extend(tracker.observe(at(ms), Pressure::Saturated, &[ACCOUNT]));
+    }
+    spans.extend(tracker.report(at(700)));
+    let grace = u64::try_from(TICK.as_millis()).unwrap();
+    assert!((320..=320 + grace).contains(&duration_ms(&spans)));
+    assert!(spans.iter().all(|s| {
+        s.end_ms <= 20 || (s.start_ms >= 300 && s.end_ms <= 300 + grace) || s.start_ms >= 400
+    }));
 }

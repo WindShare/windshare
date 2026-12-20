@@ -313,7 +313,9 @@ fn rotate<const N: usize>(
     duration_ms: u64,
     step_ms: usize,
 ) -> [Transfer; N] {
-    let mut state = State::new();
+    // The fixture drives the pump at step_ms, independently of the time it
+    // takes to accumulate enough credit to send a frame.
+    let mut state = State::with_pump_interval(Duration::from_millis(step_ms as u64));
     let start = Instant::now();
     state.pacing.node.configure(Some(rate), start);
     state.pacing.node.charge(MAX_FRAME);
@@ -435,8 +437,10 @@ fn slow_rounds_still_count_while_other_accounts_take_their_turns() {
         assert_continuous(&transfer, 5_000);
     }
     // Even a single turn can be longer than the lull between unrelated spikes.
-    for transfer in rotate([(Class::Priority, 65_536); 2], 32_768, 16_000, 100) {
-        assert_continuous(&transfer, 16_000);
+    for step in [usize::try_from(TICK.as_millis()).unwrap(), 100] {
+        for transfer in rotate([(Class::Priority, 65_536); 2], 32_768, 16_000, step) {
+            assert_continuous(&transfer, 16_000);
+        }
     }
 }
 
