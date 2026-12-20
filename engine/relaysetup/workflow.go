@@ -40,6 +40,8 @@ func (run *workflow) emit(progress func(Progress), event Progress) {
 }
 
 var (
+	errReplacingWithClaimedKey = errors.New("choose a different access key or finish pairing this device")
+	errMissingReplacementKey   = errors.New("replacing a relay pairing requires an access key")
 	errUnknownOperation        = errors.New("unknown relay setup operation")
 	errGuestRequiresKeylessAdd = errors.New("guest access requires adding a relay without a key")
 )
@@ -50,6 +52,8 @@ func IsUsageError(err error) bool {
 	return errors.Is(err, ErrInvalidDeviceName) ||
 		errors.Is(err, ErrDiscoveryQuery) ||
 		errors.Is(err, errUnknownOperation) ||
+		errors.Is(err, errMissingReplacementKey) ||
+		errors.Is(err, errReplacingWithClaimedKey) ||
 		errors.Is(err, errInvalidConsoleGrant) ||
 		errors.Is(err, errGuestRequiresKeylessAdd) ||
 		relayconfig.IsUsageError(err)
@@ -64,6 +68,9 @@ func validateSetupRequest(request Request) error {
 	}
 	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
 		return errGuestRequiresKeylessAdd
+	}
+	if request.ReplaceOperationID != "" && request.AccessKey == "" {
+		return errMissingReplacementKey
 	}
 	if request.AccessKey != "" {
 		return relayconfig.ValidateRelayURL(request.URL)
@@ -80,6 +87,9 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	if err != nil {
 		return Result{}, err
 	}
+	if request.ReplaceOperationID != "" {
+		return run.replacePairing(ctx, saved, request)
+	}
 	if pending := saved.Pending; pending != nil {
 		if !request.Anonymous && pending.matches(request) {
 			return run.resumeEnrollment(ctx, saved, request, progress)
@@ -90,7 +100,8 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 		}
 	}
 	if request.AccessKey != "" {
-		return run.installManualKey(ctx, saved, request)
+		profile := run.manualProfile(ctx, saved, request)
+		return run.install(ctx, saved.SettingsRevision(), profile, relayconfig.Config.ReplaceIdentity)
 	}
 	if work, ok := saved.revocationFor(request.URL); ok {
 		if err := request.checkSavedConsole(work.claimAuthority); err != nil {
@@ -152,7 +163,7 @@ func (run *workflow) releaseForReplacement(ctx context.Context, pending *Pending
 	return run.dependencies.Store.Load()
 }
 
-func (run *workflow) installManualKey(ctx context.Context, saved Snapshot, request Request) (Result, error) {
+func (run *workflow) manualProfile(ctx context.Context, saved Snapshot, request Request) relayprofile.Candidate {
 	profile := saved.CredentialProfile(request.URL, request.AccessKey)
 	// Manual credentials also work with offline relays. Discovery is public
 	// and bounded so an unavailable console cannot prevent installation.
@@ -166,7 +177,7 @@ func (run *workflow) installManualKey(ctx context.Context, saved Snapshot, reque
 		profile.ConsoleURL = capability.ConsoleURL
 		profile.OfferedFrontend = capability.OfferedFrontend
 	}
-	return run.install(ctx, saved.SettingsRevision(), profile, relayconfig.Config.ReplaceIdentity)
+	return profile
 }
 
 func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, request Request, discovery discovery, progress func(Progress)) (Result, error) {

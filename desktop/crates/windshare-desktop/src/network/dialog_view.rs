@@ -1,6 +1,6 @@
 use super::{
     SetupDialog, SetupDialogEvent, SetupPage,
-    dialog_host::{DialogFeedback, revocation_pending_for},
+    dialog_host::{DialogFeedback, RelayAction, revocation_pending_for},
     relay_preferences::{
         community_toggle, relay_actions_drawer, relay_actions_toggle, relay_mode_option,
     },
@@ -412,9 +412,15 @@ impl SetupDialog {
                     .text_color(Tone::Mint.text(theme)),
             ),
             _ => self.visible_failure(cx).map(|error| {
-                theme
-                    .caption(locale.failure_message(error))
-                    .text_color(Tone::Rose.text(theme))
+                let mut message = locale.failure_message(error);
+                if error.code == "setup_pending"
+                    && let Some(context) = setup.context()
+                    && !context.relay_url.is_empty()
+                {
+                    message.push(' ');
+                    message.push_str(&Language::safe_display_name(&context.relay_url));
+                }
+                theme.caption(message).text_color(Tone::Rose.text(theme))
             }),
         }
     }
@@ -428,7 +434,13 @@ impl SetupDialog {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let input_ready = self.input_submittable(cx);
+        let action = self.relay_action(cx);
+        let input_ready = self.input_submittable(cx) && action != RelayAction::Conflict;
+        let label = match action {
+            RelayAction::Connect => self.page.title(),
+            RelayAction::ReplacePairing(_) => Text::ReplacePairingWithKey,
+            RelayAction::Conflict => Text::CancelPairingFirst,
+        };
         column()
             .gap(px(16.))
             .child(
@@ -448,11 +460,16 @@ impl SetupDialog {
                     .gap(px(8.))
                     .flex_wrap()
                     .child(
-                        Button::new("connect-relay", locale.text(self.page.title()))
+                        Button::new("connect-relay", locale.text(label))
                             .icon(Icon::Link)
                             .style(ButtonStyle::Primary)
                             .disabled(blocked || !input_ready)
-                            .on_press(cx.listener(|this, (), _, cx| this.submit(cx))),
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                // A delayed click may only abandon the pairing shown at render.
+                                if this.relay_action(cx) == action {
+                                    this.submit(cx);
+                                }
+                            })),
                     )
                     .child(Self::back_button(busy, close_on_back, cx)),
             )

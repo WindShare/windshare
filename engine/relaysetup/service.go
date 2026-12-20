@@ -71,10 +71,13 @@ type Request struct {
 	URL, DeviceName      string
 	AccessKey            string
 	Operation            Operation
+	// A key import may replace only the exact pairing the caller chose to abandon.
+	ReplaceOperationID string
 }
 type Result struct {
 	// Report skipped files separately from the requested relay's outcome.
 	IsolatedRecords                  []RecordIssue
+	RevocationPending                bool
 	RelayURL, CredentialID, FrontURL string
 	ActiveRelays                     []string
 	Enabled, ConfiguredOnly          bool

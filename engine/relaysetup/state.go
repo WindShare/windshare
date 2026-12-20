@@ -91,9 +91,12 @@ func (pending *PendingSetup) isInitialRequest() bool {
 }
 
 func (pending *PendingSetup) matches(request Request) bool {
-	// Both entry points can reach the same enrollment. An explicit key import
-	// must never continue an approval instead of installing the supplied key.
-	return request.AccessKey == "" && sameRelay(pending.RelayURL, request.URL)
+	if pending == nil || !sameRelay(pending.RelayURL, request.URL) {
+		return false
+	}
+	// Both browser entry points can resume a pairing. An ordinary key import
+	// never acquires it, even at the same address.
+	return request.AccessKey == "" || (request.ReplaceOperationID != "" && request.ReplaceOperationID == pending.OperationID)
 }
 
 func (pending *PendingSetup) enrollment() enrollment {

@@ -442,7 +442,8 @@ func (a *Application) logSetupResult(event string) {
 		"relay_origin": endpointOrigin(setup.RelayURL), "state": setup.State, "stage": setup.Step.Kind(),
 		"frontend_saved": setup.FrontendSaved, "relay_saved": setup.RelaySaved,
 		"relay_removed": setup.RelayRemoved, "recovery": setup.Recovery,
-		"relay_operation": setup.RelayOperation,
+		"revocation_pending": setup.RevocationPending,
+		"relay_operation":    setup.RelayOperation,
 	}
 	if setup.Error != nil {
 		fields["error_code"] = setup.Error.Code

@@ -14,6 +14,8 @@ pub enum Setup {
     Finished {
         #[serde(flatten)]
         context: SetupContext,
+        #[serde(default)]
+        revocation_pending: bool,
     },
     Failed {
         #[serde(flatten)]
@@ -144,7 +146,7 @@ impl Setup {
         match self {
             Self::Idle => None,
             Self::Running { context, .. }
-            | Self::Finished { context }
+            | Self::Finished { context, .. }
             | Self::Failed { context, .. }
             | Self::Cancelling { context }
             | Self::Cancelled { context }
@@ -167,7 +169,7 @@ impl Setup {
         }
     }
 
-    pub const fn revocation_pending(&self) -> bool {
+    pub const fn can_retry_revocation(&self) -> bool {
         matches!(
             self,
             Self::Failed {
@@ -175,6 +177,19 @@ impl Setup {
                 ..
             }
         )
+    }
+
+    pub const fn resumable_pairing(&self) -> Option<&SetupContext> {
+        if let Self::Failed {
+            context,
+            recovery: Some(SetupRecovery::Continue),
+            ..
+        } = self
+        {
+            Some(context)
+        } else {
+            None
+        }
     }
 
     pub fn can_configure(&self, operation: &str) -> bool {

@@ -72,7 +72,10 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
     let mut context = global_context("setup:2");
     context.relay_saved = true;
     let mut finished = Model {
-        setup: Setup::Finished { context },
+        setup: Setup::Finished {
+            context,
+            revocation_pending: false,
+        },
         ..Model::default()
     };
     finished.preferences.relays.push(SavedRelay {
@@ -106,6 +109,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     let mut finished_global = Model {
         setup: Setup::Finished {
             context: finished_ctx,
+            revocation_pending: false,
         },
         ..Model::default()
     };
@@ -215,6 +219,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     let global_removed = Model {
         setup: Setup::Finished {
             context: global_removed_ctx,
+            revocation_pending: false,
         },
         ..Model::default()
     };
@@ -235,6 +240,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     let share_removed = Model {
         setup: Setup::Finished {
             context: share_removed_ctx,
+            revocation_pending: false,
         },
         ..Model::default()
     };
@@ -248,7 +254,10 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     let mut saved_ctx = global_context("setup:12");
     saved_ctx.relay_saved = true;
     let saved = Model {
-        setup: Setup::Finished { context: saved_ctx },
+        setup: Setup::Finished {
+            context: saved_ctx,
+            revocation_pending: false,
+        },
         ..Model::default()
     };
     assert!(relay_removed_toast(&share_removed, &saved).is_none());
@@ -571,6 +580,7 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
             operations: vec![operation_with_state("op:1", ended_state)],
             setup: Setup::Finished {
                 context: auth_ctx.clone(),
+                revocation_pending: false,
             },
             ..Model::default()
         };
@@ -619,6 +629,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
     assert_eq!(
         settings_setup_banner(&Setup::Finished {
             context: share_ctx.clone(),
+            revocation_pending: false,
         }),
         None
     );

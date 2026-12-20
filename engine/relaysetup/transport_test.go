@@ -118,8 +118,23 @@ func TestSeparateConsoleChecksItsOwnProxyBeforeConsent(t *testing.T) {
 		t.Fatal("direct console unavailable", err, prompts, posts)
 	}
 	blocked = true
-	if _, err := New(deps).Run(t.Context(), req, nil); !errors.Is(err, ErrConsoleProxy) || posts != 1 || prompts != 1 || store.saved.Pending == nil {
+	_, err := New(deps).Run(t.Context(), req, nil)
+	if !errors.Is(err, ErrConsoleProxy) || posts != 1 || prompts != 1 || store.saved.Pending == nil {
 		t.Fatal("resumed request bypassed the proxy or lost its receipt", err, prompts, posts)
+	}
+	recovery := setupRecovery(t, err)
+	if recovery.Action != RecoveryContinue || recovery.OperationID == "" {
+		t.Fatal("missing replacement target", recovery)
+	}
+	key := Request{URL: relay, Operation: AddProfile, AccessKey: "replacement"}
+	if _, err := service.Run(t.Context(), key, nil); !errors.Is(err, ErrPendingSetup) {
+		t.Fatal("plain import abandoned a pairing", err)
+	}
+	key.ReplaceOperationID = recovery.OperationID
+	result, err := service.Run(t.Context(), key, nil)
+	if err != nil || result.RevocationPending || store.saved.Pending != nil || posts != 1 || prompts != 1 ||
+		store.saved.Profiles[1].AccessKey != key.AccessKey {
+		t.Fatal("proxy fallback failed or restarted browser authorization", err, prompts, posts)
 	}
 }
 

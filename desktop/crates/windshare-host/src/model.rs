@@ -472,7 +472,7 @@ impl Model {
         }
         if matches!(
             &self.setup,
-            Setup::Finished { context } | Setup::Cancelled { context } if context.id == setup_id
+            Setup::Finished { context, .. } | Setup::Cancelled { context } if context.id == setup_id
         ) {
             return false;
         }
@@ -487,7 +487,7 @@ impl Model {
                 crate::SetupRequestKind::Configure | crate::SetupRequestKind::Guest
             );
         }
-        (self.setup.unfinished() || self.setup.revocation_pending())
+        (self.setup.unfinished() || self.setup.can_retry_revocation())
             && !matches!(self.setup, Setup::Cancelling { .. })
             && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }

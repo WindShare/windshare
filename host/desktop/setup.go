@@ -15,23 +15,26 @@ import (
 )
 
 type SetupInput struct {
-	confirmConsole relaysetup.ConfirmConsole
-	Anonymous      bool                        `json:"anonymous,omitempty"`
-	ID             string                      `json:"id"`
-	RelayURL       string                      `json:"relay_url"`
-	FrontURL       string                      `json:"front_url"`
-	AccessKey      string                      `json:"access_key,omitempty"`
-	RelayOperation relaysetup.Operation        `json:"relay_operation,omitempty"`
-	Preference     *relayconfig.PreferenceEdit `json:"preference,omitempty"`
+	confirmConsole     relaysetup.ConfirmConsole
+	replaceOperationID string
+	ReplaceSetupID     string                      `json:"replace_setup_id,omitempty"`
+	Anonymous          bool                        `json:"anonymous,omitempty"`
+	ID                 string                      `json:"id"`
+	RelayURL           string                      `json:"relay_url"`
+	FrontURL           string                      `json:"front_url"`
+	AccessKey          string                      `json:"access_key,omitempty"`
+	RelayOperation     relaysetup.Operation        `json:"relay_operation,omitempty"`
+	Preference         *relayconfig.PreferenceEdit `json:"preference,omitempty"`
 }
 
 type SetupResult struct {
-	receiptID       string
-	IsolatedRecords int
-	FrontendSaved   bool
-	RelayURL        string
-	RelaySaved      bool
-	RelayRemoved    bool
+	receiptID         string
+	RevocationPending bool
+	IsolatedRecords   int
+	FrontendSaved     bool
+	RelayURL          string
+	RelaySaved        bool
+	RelayRemoved      bool
 }
 
 func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
@@ -103,20 +106,21 @@ func (step SetupStep) MarshalJSON() ([]byte, error) {
 }
 
 type SetupView struct {
-	Step            SetupStep `json:"step,omitzero"`
-	guestRequested  bool
-	receiptID       string
-	State           string                    `json:"state"`
-	ID              string                    `json:"id,omitempty"`
-	OperationID     string                    `json:"operation_id,omitempty"`
-	RelayURL        string                    `json:"relay_url,omitempty"`
-	RelayOperation  relaysetup.Operation      `json:"relay_operation,omitempty"`
-	FrontendSaved   bool                      `json:"frontend_saved"`
-	RelaySaved      bool                      `json:"relay_saved"`
-	RelayRemoved    bool                      `json:"relay_removed"`
-	IsolatedRecords int                       `json:"isolated_records,omitempty"`
-	Recovery        relaysetup.RecoveryAction `json:"recovery,omitempty"`
-	Error           *Failure                  `json:"error,omitempty"`
+	Step              SetupStep `json:"step,omitzero"`
+	guestRequested    bool
+	receiptID         string
+	State             string                    `json:"state"`
+	ID                string                    `json:"id,omitempty"`
+	OperationID       string                    `json:"operation_id,omitempty"`
+	RelayURL          string                    `json:"relay_url,omitempty"`
+	RelayOperation    relaysetup.Operation      `json:"relay_operation,omitempty"`
+	FrontendSaved     bool                      `json:"frontend_saved"`
+	RelaySaved        bool                      `json:"relay_saved"`
+	RelayRemoved      bool                      `json:"relay_removed"`
+	IsolatedRecords   int                       `json:"isolated_records,omitempty"`
+	RevocationPending bool                      `json:"revocation_pending,omitempty"`
+	Recovery          relaysetup.RecoveryAction `json:"recovery,omitempty"`
+	Error             *Failure                  `json:"error,omitempty"`
 }
 
 func (view SetupView) busy() bool { return view.State == "running" || view.State == "cancelling" }
@@ -124,6 +128,30 @@ func (view SetupView) busy() bool { return view.State == "running" || view.State
 type setupCommand struct {
 	input       SetupInput
 	operationID string
+}
+
+// A rendered setup ID authorizes one decision. Only the host may translate it
+// into the durable operation ID, which can outlive this desktop session.
+func (view SetupView) replacementFor(input SetupInput, operationID string) (string, error) {
+	if view.State != "failed" || view.Recovery != relaysetup.RecoveryContinue {
+		if input.ReplaceSetupID != "" {
+			return "", relaysetup.ErrSetupSuperseded
+		}
+		return "", nil
+	}
+	// Reject conflicting submissions before they displace the cancellable view.
+	if view.OperationID != operationID || input.RelayURL != view.RelayURL ||
+		input.FrontURL != "" || input.Anonymous || input.Preference != nil {
+		return "", relaysetup.ErrPendingSetup
+	}
+	if input.ReplaceSetupID == "" && input.AccessKey == "" {
+		return "", nil
+	}
+	if input.ReplaceSetupID != view.ID || view.receiptID == "" || input.AccessKey == "" ||
+		input.RelayOperation != view.RelayOperation {
+		return "", relaysetup.ErrPendingSetup
+	}
+	return view.receiptID, nil
 }
 
 func (a *Application) configure(request Request) error {
@@ -146,8 +174,9 @@ func (a *Application) configure(request Request) error {
 	if a.setup.State == "cancel_failed" || a.setup.Recovery == relaysetup.RecoveryCancel || a.setup.Recovery == relaysetup.RecoveryRetryCancel {
 		return errors.New("cancel the unfinished relay setup before starting another")
 	}
-	if a.setup.State == "failed" && a.setup.Recovery == relaysetup.RecoveryContinue && a.setup.OperationID != request.OperationID {
-		return errors.New("finish or cancel the pending relay setup first")
+	replacement, err := a.setup.replacementFor(*input, request.OperationID)
+	if err != nil {
+		return err
 	}
 	if len(a.setupRequests) >= maximumOperations {
 		return errors.New("application setup limit reached")
@@ -172,7 +201,9 @@ func (a *Application) configure(request Request) error {
 	}
 	a.setupRequests[input.ID] = setupCommand{input: *input, operationID: request.OperationID}
 	a.work.Add(1)
-	go a.runSetup(ctx, *input)
+	run := *input
+	run.replaceOperationID = replacement
+	go a.runSetup(ctx, run)
 	return nil
 }
 
@@ -257,12 +288,16 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.RelayRemoved = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.RelayRemoved
 	a.setup.RelayURL = result.RelayURL
 	a.setup.IsolatedRecords = result.IsolatedRecords
+	a.setup.RevocationPending = result.RevocationPending
 	a.setup.receiptID = result.receiptID
 	// guestSetup interrupts ctx to switch to anonymous access, not to cancel
 	// setup. If owner approval already committed before the interrupt took
 	// effect, keep the saved owner credential and finish normally.
 	guestSuperseded := guestRequested && ownerCommitted
-	cancelled := (ctx.Err() != nil && !guestSuperseded) || a.closing
+	// A key switch can still be notifying the old console after the new key
+	// is durable. A late cancel must not report that the switch was undone.
+	switchCommitted := input.replaceOperationID != "" && result.RelaySaved
+	cancelled := (ctx.Err() != nil && !guestSuperseded && !switchCommitted) || a.closing
 	a.interruptSetup()
 	a.interruptSetup = nil
 	a.setup.Step = SetupStep{}
@@ -302,6 +337,10 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 
 func setupFailure(err error) *Failure {
 	switch {
+	case errors.Is(err, relaysetup.ErrPendingSetup):
+		return failure("setup_pending", errors.New("Finish or cancel the pending pairing first. To resume it, enter only this relay address."))
+	case errors.Is(err, relaysetup.ErrSetupSuperseded):
+		return failure("setup_superseded", err)
 	case errors.Is(err, relaysetup.ErrDamagedSetup):
 		return failure("setup_damaged_record", err)
 	case errors.Is(err, relaysetup.ErrInvalidDestination):

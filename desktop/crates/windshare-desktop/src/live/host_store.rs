@@ -161,12 +161,12 @@ impl HostStore {
         operation_id: &str,
         relay_operation: windshare_host::RelayOperation,
         relay_url: String,
-        access_key: String,
+        access: windshare_host::RelayAccess,
         cx: &mut Context<Self>,
     ) -> String {
         let id = self
             .controller
-            .setup_relay(operation_id, relay_operation, relay_url, access_key);
+            .setup_relay(operation_id, relay_operation, relay_url, access);
         self.browser_setup = Some(id.clone());
         self.refresh(cx);
         id

@@ -443,7 +443,7 @@ fn cancel_setup_rejects_superseded_failed_setup_while_retry_is_pending() {
         "share:1",
         RelayOperation::AddProfile,
         "https://relay.example".into(),
-        String::new(),
+        RelayAccess::Pair,
     );
     let _ = receiver.try_recv().unwrap();
 
@@ -476,7 +476,7 @@ fn cancel_setup_rejects_superseded_failed_setup_while_retry_is_pending() {
         "share:1",
         RelayOperation::AddProfile,
         "https://relay.example".into(),
-        String::new(),
+        RelayAccess::Pair,
     );
     assert!(matches!(
         receiver.try_recv().unwrap(),
@@ -504,7 +504,7 @@ fn running_setup_clears_pending_configure_and_remains_cancellable() {
         "share:1",
         RelayOperation::AddProfile,
         "https://relay.example".into(),
-        String::new(),
+        RelayAccess::Pair,
     );
     let _ = receiver.try_recv().unwrap();
 

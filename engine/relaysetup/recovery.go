@@ -61,7 +61,7 @@ func (store *recoveryStore) Load() (Snapshot, error) {
 	} else {
 		// Only the initial load may adopt an existing enrollment. A later
 		// read can observe a new operation at exactly the same relay address.
-		if store.recovery.Action == RecoveryUnknown && saved.Pending != nil && saved.Pending.matches(store.request) {
+		if store.recovery.Action == RecoveryUnknown && saved.Pending.matches(store.request) {
 			store.ownedID = saved.Pending.OperationID
 		}
 		store.observe(saved)

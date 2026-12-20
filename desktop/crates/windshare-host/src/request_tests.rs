@@ -119,7 +119,9 @@ fn credential_commands_project_only_diagnostic_fields() {
             id: "relay-setup".into(),
             relay_url: "https://relay.example".into(),
             relay_operation: Some(RelayOperation::AddProfile),
-            access_key: "relay-key-fixture".into(),
+            access: super::RelayAccess::Key {
+                access_key: "relay-key-fixture".into(),
+            },
             ..SetupInput::default()
         },
     };
@@ -130,10 +132,35 @@ fn credential_commands_project_only_diagnostic_fields() {
     let wire = serde_json::to_value(&command).unwrap();
     assert_eq!(wire["setup"]["relay_operation"], "add");
     assert_eq!(wire["setup"]["access_key"], "relay-key-fixture");
+    assert!(wire["setup"].get("replace_setup_id").is_none());
     assert_eq!(
         serde_json::to_value(RelayOperation::AuthorizeDevice).unwrap(),
         "authorize_device"
     );
+}
+
+#[test]
+fn replacing_a_pairing_identifies_the_previous_setup_without_logging_the_key() {
+    let command = Command::Configure {
+        operation_id: "share".into(),
+        setup: SetupInput {
+            id: "new-setup".into(),
+            relay_url: "https://relay.example".into(),
+            relay_operation: Some(RelayOperation::AddProfile),
+            access: super::RelayAccess::ReplacePairing {
+                replace_setup_id: "original-setup".into(),
+                access_key: "new-key-fixture".into(),
+            },
+            ..SetupInput::default()
+        },
+    };
+    let fields = command.log_fields();
+    assert_eq!(fields.action, Some("replace_pairing"));
+    assert!(!format!("{fields:?}").contains("new-key-fixture"));
+    let wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(wire["setup"]["id"], "new-setup");
+    assert_eq!(wire["setup"]["replace_setup_id"], "original-setup");
+    assert_eq!(wire["setup"]["access_key"], "new-key-fixture");
 }
 
 #[test]

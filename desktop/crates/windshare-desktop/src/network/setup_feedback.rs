@@ -52,7 +52,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
             panel = panel.child(
                 theme
                     .label(
-                        if setup.revocation_pending() {
+                        if setup.can_retry_revocation() {
                             locale.text(Text::RevocationPending).to_owned()
                         } else {
                             locale.failure_message(error)
@@ -164,7 +164,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
         }
         _ => return panel,
     }
-    let cancel_label = if setup.revocation_pending() {
+    let cancel_label = if setup.can_retry_revocation() {
         Text::RetryRevocation
     } else if matches!(setup, Setup::CancelFailed { .. }) {
         Text::RetrySetupCancellation

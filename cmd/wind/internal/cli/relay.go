@@ -381,10 +381,16 @@ func (app *App) writeRelaySetupHint(err error) {
 	if !errors.As(err, &failure) {
 		return
 	}
-	if errors.Is(err, relaysetup.ErrConsoleMismatch) && failure.Recovery.Action == relaysetup.RecoveryContinue {
+	if failure.Recovery.Action == relaysetup.RecoveryContinue {
 		cancel := relayActionCommand("cancel", relayURLCommandArg(failure.Recovery.RelayURL, hostShellIsWindows()))
-		app.writeCompleteLine("Setup is still saved. To abandon it, run %s", cancel)
-		return
+		switch {
+		case errors.Is(err, relaysetup.ErrConsoleMismatch):
+			app.writeCompleteLine("Setup is still saved. To abandon it, run %s", cancel)
+			return
+		case errors.Is(err, relaysetup.ErrConsoleProxy), errors.Is(err, relaysetup.ErrPublicAddress), errors.Is(err, relaysetup.ErrDenied):
+			app.writeCompleteLine("Repeat the command to continue pairing. Before using relay add --access-key, cancel the saved pairing with: %s", cancel)
+			return
+		}
 	}
 	app.writeCompleteLine("%s", interruptedRelaySetupHint(failure.Recovery, hostShellIsWindows()))
 }
