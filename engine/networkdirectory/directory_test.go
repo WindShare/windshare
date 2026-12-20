@@ -433,202 +433,96 @@ func TestNewWithoutMirrorsDoesNotPollOrPoisonAvailability(t *testing.T) {
 			}
 			defer directory.Close()
 			synctest.Wait()
-			if calls.Load() != 0 || directory.BackgroundRefreshEnabled() {
-				t.Fatalf("unprovisioned directory polled: calls=%d enabled=%t", calls.Load(), directory.BackgroundRefreshEnabled())
+			if calls.Load() != 0 {
+				t.Fatalf("unprovisioned directory polled: calls=%d", calls.Load())
 			}
 		})
 	})
 }
 
-func TestRefreshModesAndPersistedFreshness(t *testing.T) {
-	t.Run("RefreshManual skips background polling while keeping mirrors usable", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f := signing()
-			stale := f.envelope(t, 1, 1, 0)
-			fresh := f.envelope(t, 1, 2, 0)
-			config := f.config()
-			config.Embedded = stale
-			config.Mirrors = []string{"https://mirror.example/directory"}
-			config.RefreshMode = RefreshManual
-			var calls atomic.Int32
-			config.Fetch = func(*http.Request) ([]byte, error) {
-				calls.Add(1)
-				return fresh, nil
-			}
-			directory, err := New(config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer directory.Close()
-			synctest.Wait()
-			if calls.Load() != 0 {
-				t.Fatalf("RefreshManual background fetches = %d, want 0", calls.Load())
-			}
-			if directory.BackgroundRefreshEnabled() {
-				t.Fatal("RefreshManual reported BackgroundRefreshEnabled=true")
-			}
-			lookup := directory.LookupAliases([]string{"missing"})
-			if lookup.Failure != nil || lookup.Refresh == nil {
-				t.Fatalf("RefreshManual poisoned LookupAliases: %+v", lookup)
-			}
-			if err := directory.Refresh(context.Background()); err != nil {
-				t.Fatalf("explicit Refresh in RefreshManual failed: %v", err)
-			}
-			snapshot, usable := directory.Snapshot()
-			if !usable || snapshot.Cursor().Serial != 2 || calls.Load() != 1 {
-				t.Fatalf("after explicit Refresh: usable=%t serial=%d calls=%d", usable, snapshot.Cursor().Serial, calls.Load())
-			}
-		})
+func TestRefreshManualSkipsBackgroundPollingWhileKeepingExplicitCallsUsable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := signing()
+		stale := f.envelope(t, 1, 1, 0)
+		fresh := f.envelope(t, 1, 2, 0)
+		config := f.config()
+		config.Embedded = stale
+		config.Mirrors = []string{"https://mirror.example/directory"}
+		config.RefreshMode = RefreshManual
+		var calls atomic.Int32
+		config.Fetch = func(*http.Request) ([]byte, error) {
+			calls.Add(1)
+			return fresh, nil
+		}
+		directory, err := New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directory.Close()
+		synctest.Wait()
+		if calls.Load() != 0 {
+			t.Fatalf("RefreshManual background fetches = %d, want 0", calls.Load())
+		}
+		// TriggerRefresh must remain a harmless no-op without a background loop.
+		directory.TriggerRefresh()
+		synctest.Wait()
+		if calls.Load() != 0 {
+			t.Fatalf("TriggerRefresh polled in RefreshManual: calls=%d", calls.Load())
+		}
+		lookup := directory.LookupAliases([]string{"missing"})
+		if lookup.Failure != nil || lookup.Refresh == nil {
+			t.Fatalf("RefreshManual poisoned LookupAliases: %+v", lookup)
+		}
+		if err := directory.Refresh(context.Background()); err != nil {
+			t.Fatalf("explicit Refresh in RefreshManual failed: %v", err)
+		}
+		snapshot, usable := directory.Snapshot()
+		if !usable || snapshot.Cursor().Serial != 2 || calls.Load() != 1 {
+			t.Fatalf("after explicit Refresh: usable=%t serial=%d calls=%d", usable, snapshot.Cursor().Serial, calls.Load())
+		}
 	})
+}
 
-	t.Run("RefreshWhenExpired stays silent while usable and refreshes at expiry", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f := signing()
-			initial := f.envelope(t, 1, 1, 0)
-			start := time.Now()
-			nowFn := func() time.Time { return f.now.Add(time.Since(start)) }
-			var calls atomic.Int32
-			config := f.config()
-			config.Embedded = initial
-			config.Mirrors = []string{"https://mirror.example/directory"}
-			config.RefreshMode = RefreshWhenExpired
-			config.Now = nowFn
-			config.Fetch = func(*http.Request) ([]byte, error) {
+func TestRefreshPeriodicPollsOnEveryRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := signing()
+		initial := f.envelope(t, 1, 1, 0)
+		updated := f.envelope(t, 1, 2, 0)
+		cache := NewFileCache(filepath.Join(t.TempDir(), "config.json"), f.config().Network)
+		var calls atomic.Int32
+		makeConfig := func(reply []byte) Config {
+			cfg := f.config()
+			cfg.Embedded = initial
+			cfg.Mirrors = []string{"https://mirror.example/directory"}
+			cfg.Cache = cache
+			cfg.Fetch = func(*http.Request) ([]byte, error) {
 				calls.Add(1)
-				return f.envelope(t, 1, 2, -8*24*time.Hour), nil
+				return reply, nil
 			}
-			directory, err := New(config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer directory.Close()
-			synctest.Wait()
-			if calls.Load() != 0 {
-				t.Fatalf("RefreshWhenExpired fetched while usable: calls=%d", calls.Load())
-			}
-			snapshot, usable := directory.Snapshot()
-			if !usable {
-				t.Fatal("embedded snapshot should be usable initially")
-			}
-			untilExpiry := snapshot.TrustedUntil(nodedirectory.DefaultGrace).Sub(nowFn())
-			time.Sleep(untilExpiry - time.Second)
-			synctest.Wait()
-			if calls.Load() != 0 {
-				t.Fatalf("RefreshWhenExpired fetched before expiry: calls=%d", calls.Load())
-			}
-			time.Sleep(time.Second)
-			synctest.Wait()
-			if calls.Load() != 1 {
-				t.Fatalf("RefreshWhenExpired did not refresh at expiry: calls=%d", calls.Load())
-			}
-			updated, usable := directory.Snapshot()
-			if !usable || updated.Cursor().Serial != 2 {
-				t.Fatalf("post-expiry snapshot = (usable=%t serial=%d), want (true, 2)", usable, updated.Cursor().Serial)
-			}
-		})
-	})
+			return cfg
+		}
 
-	t.Run("RefreshWhenExpired refreshes immediately when local snapshot is expired", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f := signing()
-			expired := f.envelope(t, 1, 1, 10*24*time.Hour)
-			fresh := f.envelope(t, 1, 2, 0)
-			var calls atomic.Int32
-			config := f.config()
-			config.Embedded = expired
-			config.Mirrors = []string{"https://mirror.example/directory"}
-			config.RefreshMode = RefreshWhenExpired
-			config.Fetch = func(*http.Request) ([]byte, error) {
-				calls.Add(1)
-				return fresh, nil
-			}
-			directory, err := New(config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer directory.Close()
-			synctest.Wait()
-			snapshot, usable := directory.Snapshot()
-			if calls.Load() != 1 || !usable || snapshot.Cursor().Serial != 2 {
-				t.Fatalf("expired RefreshWhenExpired = (calls=%d usable=%t serial=%d), want (1, true, 2)", calls.Load(), usable, snapshot.Cursor().Serial)
-			}
-		})
-	})
+		first, err := New(makeConfig(initial))
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		first.Close()
+		if calls.Load() != 1 {
+			t.Fatalf("first startup fetches = %d, want 1", calls.Load())
+		}
 
-	t.Run("RefreshPeriodic reuses recent FileCache RefreshedAt across restarts", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f := signing()
-			embedded := f.envelope(t, 1, 1, 0)
-			cache := NewFileCache(filepath.Join(t.TempDir(), "config.json"), f.config().Network)
-			current := f.now
-			nowFn := func() time.Time { return current }
-			var calls atomic.Int32
-			makeConfig := func() Config {
-				cfg := f.config()
-				cfg.Embedded = embedded
-				cfg.Mirrors = []string{"https://mirror.example/directory"}
-				cfg.Cache = cache
-				cfg.Now = nowFn
-				cfg.Fetch = func(*http.Request) ([]byte, error) {
-					calls.Add(1)
-					return embedded, nil
-				}
-				return cfg
-			}
-
-			// First run has no persisted RefreshedAt and refreshes immediately.
-			first, err := New(makeConfig())
-			if err != nil {
-				t.Fatal(err)
-			}
-			synctest.Wait()
-			first.Close()
-			if calls.Load() != 1 {
-				t.Fatalf("cold startup fetches = %d, want 1", calls.Load())
-			}
-
-			// Second run 10 minutes later reuses persisted freshness without fetching,
-			// while still allowing explicit TriggerRefresh immediately.
-			current = f.now.Add(10 * time.Minute)
-			second, err := New(makeConfig())
-			if err != nil {
-				t.Fatal(err)
-			}
-			synctest.Wait()
-			if calls.Load() != 1 {
-				second.Close()
-				t.Fatalf("warm restart within RefreshInterval fetched: calls=%d", calls.Load())
-			}
-			second.TriggerRefresh()
-			synctest.Wait()
-			second.Close()
-			if calls.Load() != 2 {
-				t.Fatalf("TriggerRefresh did not fire on warm restart: calls=%d", calls.Load())
-			}
-
-			// Run after RefreshInterval elapses fetches again.
-			current = f.now.Add(RefreshInterval)
-			third, err := New(makeConfig())
-			if err != nil {
-				t.Fatal(err)
-			}
-			synctest.Wait()
-			third.Close()
-			if calls.Load() != 3 {
-				t.Fatalf("restart after RefreshInterval did not refresh: calls=%d", calls.Load())
-			}
-
-			// A clock jump behind persisted RefreshedAt must not suppress refresh.
-			current = f.now.Add(RefreshInterval - time.Minute)
-			fourth, err := New(makeConfig())
-			if err != nil {
-				t.Fatal(err)
-			}
-			synctest.Wait()
-			fourth.Close()
-			if calls.Load() != 4 {
-				t.Fatalf("restart with future RefreshedAt skipped refresh: calls=%d", calls.Load())
-			}
-		})
+		// A fresh process (e.g. desktop restart or automatic wind share) must
+		// still refresh immediately so emergency directory updates apply promptly.
+		second, err := New(makeConfig(updated))
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		snapshot, usable := second.Snapshot()
+		second.Close()
+		if calls.Load() != 2 || !usable || snapshot.Cursor().Serial != 2 {
+			t.Fatalf("restart refresh = (calls=%d usable=%t serial=%d), want (2, true, 2)", calls.Load(), usable, snapshot.Cursor().Serial)
+		}
 	})
 }

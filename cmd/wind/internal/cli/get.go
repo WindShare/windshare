@@ -516,29 +516,22 @@ func parseBareTimeoutSeconds(value string) (time.Duration, error) {
 	return time.Duration(seconds) * time.Second, nil
 }
 
-// receiveNetworkPolicy declares background network behavior for wind get and
-// wind resume retry. Receive commands never format share links or authenticate
-// official accounts. Direct relay links refresh the signed directory only once
-// local trust expires (or never in relay-only mode, which creates no ICE), and
-// auto/p2p-only downloads retain host-only community STUN as a fallback when
-// official directory STUN is unavailable.
+// receiveNetworkPolicy declares command-scoped background network behavior for
+// wind get and wind resume retry. Receive commands never format share links or
+// use community nodes as relays, so built-in frontend HEAD probes and
+// background community discovery are always disabled. Direct relay links also
+// disable background directory polling while preserving verified local trust
+// for STUN and VerifiedAliases checkpoint retirement; alias-bearing links keep
+// directory refresh enabled.
 func receiveNetworkPolicy(request receiveRequest) networkPolicy {
 	policy := networkPolicy{
 		background: networkconfig.BackgroundPolicy{
-			SkipFrontendProbes: true,
-			SkipAccountService: true,
-			CommunityDiscovery: networkconfig.CommunityDiscoverySTUNFallback,
+			SkipFrontendProbes:     true,
+			SkipCommunityDiscovery: true,
 		},
 	}
-	if request.connectivity == engine.ConnectivityRelayOnly {
-		policy.background.CommunityDiscovery = networkconfig.CommunityDiscoveryDisabled
-	}
 	if len(request.link.NodeAliases) == 0 {
-		if request.connectivity == engine.ConnectivityRelayOnly {
-			policy.directoryRefresh = networkdirectory.RefreshManual
-		} else {
-			policy.directoryRefresh = networkdirectory.RefreshWhenExpired
-		}
+		policy.directoryRefresh = networkdirectory.RefreshManual
 	}
 	return policy
 }

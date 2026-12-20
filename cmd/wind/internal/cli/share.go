@@ -285,12 +285,14 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	return code
 }
 
-// shareNetworkPolicy declares background network behavior for wind share.
-// Explicit frontends skip built-in HEAD probes while keeping LinkHost and
-// BackupEntry intact for alias eligibility. Configured-only and explicit
-// --relay shares skip community discovery and account initialization, while
-// still refreshing the signed directory if local trust expires so STUN remains
-// usable.
+// shareNetworkPolicy declares command-scoped background network behavior for
+// wind share. Explicit or saved --front-url overrides skip built-in frontend
+// HEAD probes while keeping LinkHost and BackupEntry intact for alias
+// eligibility; configured-only and explicit --relay shares also disable
+// background directory polling and community discovery so they never initiate
+// unsolicited traffic to built-in or community infrastructure (even after the
+// embedded directory snapshot expires), while retaining verified local trust
+// for STUN while usable.
 func shareNetworkPolicy(request shareRequest) networkPolicy {
 	policy := networkPolicy{
 		background: networkconfig.BackgroundPolicy{
@@ -298,13 +300,10 @@ func shareNetworkPolicy(request shareRequest) networkPolicy {
 		},
 	}
 	if request.relayIntent.Mode() == relayprofile.Planned {
-		if !request.relayIntent.CommunityAllowed() {
-			policy.background.CommunityDiscovery = networkconfig.CommunityDiscoveryDisabled
-		}
+		policy.background.SkipCommunityDiscovery = !request.relayIntent.CommunityAllowed()
 		return policy
 	}
-	policy.directoryRefresh = networkdirectory.RefreshWhenExpired
-	policy.background.SkipAccountService = true
-	policy.background.CommunityDiscovery = networkconfig.CommunityDiscoveryDisabled
+	policy.directoryRefresh = networkdirectory.RefreshManual
+	policy.background.SkipCommunityDiscovery = true
 	return policy
 }

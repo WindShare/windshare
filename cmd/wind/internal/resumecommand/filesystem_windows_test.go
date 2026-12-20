@@ -21,7 +21,6 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/output"
 	"golang.org/x/sys/windows"
 )
@@ -45,21 +44,11 @@ func TestWindowsCLIResumeDiscardRetriesAfterPartHandleReleased(t *testing.T) {
 	}
 	t.Cleanup(closeLock)
 
-	application, err := engine.New(engine.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if closeErr := application.Close(context.Background()); closeErr != nil {
-			t.Error(closeErr)
-		}
-	})
-
 	runCLI := func(confirmLine string, args ...string) (command.ExitCode, string, string) {
 		stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 		logger := logFunc(func(format string, values ...any) { _, _ = fmt.Fprintf(stderr, format+"\n", values...) })
 		runner := newRunner(resumeDependencies{
-			inventories:  filesystemResumeStateInventoryOpener{recovery: EngineRecovery(application)},
+			inventories:  filesystemResumeStateInventoryOpener{},
 			confirmation: &fakeResumeConfirmationTerminal{interactive: true, line: confirmLine},
 			parser:       flagRequestParser{},
 			renderer:     textRenderer{},
@@ -139,21 +128,11 @@ func TestWindowsCLIResumeDiscardRetriesAfterOpDirHandleReleased(t *testing.T) {
 	}
 	t.Cleanup(closeLock)
 
-	application, err := engine.New(engine.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if closeErr := application.Close(context.Background()); closeErr != nil {
-			t.Error(closeErr)
-		}
-	})
-
 	runCLI := func(confirmLine string, args ...string) (command.ExitCode, string, string) {
 		stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 		logger := logFunc(func(format string, values ...any) { _, _ = fmt.Fprintf(stderr, format+"\n", values...) })
 		runner := newRunner(resumeDependencies{
-			inventories:  filesystemResumeStateInventoryOpener{recovery: EngineRecovery(application)},
+			inventories:  filesystemResumeStateInventoryOpener{},
 			confirmation: &fakeResumeConfirmationTerminal{interactive: true, line: confirmLine},
 			parser:       flagRequestParser{},
 			renderer:     textRenderer{},

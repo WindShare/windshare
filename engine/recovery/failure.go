@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/output"
 )
 
@@ -55,11 +54,10 @@ func (detail FailureDetail) Valid() bool {
 var ErrBusy = output.ErrBusy
 
 type Failure struct {
-	Kind         FailureKind
-	Reason       string
-	Detail       FailureDetail
-	Cause        error
-	Observations <-chan task.Observation
+	Kind   FailureKind
+	Reason string
+	Detail FailureDetail
+	Cause  error
 }
 
 func (failure *Failure) Error() string {
@@ -88,8 +86,7 @@ func classifyFailure(err error, operation bool) *Failure {
 		failure.Reason = string(AttentionOperation)
 	}
 	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
-		errors.Is(err, task.ErrCancelled), errors.Is(err, task.ErrApplicationClosed):
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		failure.Kind, failure.Reason = FailureCancelled, reasonCancelled
 	case errors.Is(err, ErrBusy):
 		failure.Kind, failure.Reason = FailureBusy, reasonDestinationBusy

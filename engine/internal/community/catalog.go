@@ -38,16 +38,10 @@ const (
 	exchangePath          = "/discovery/v1/peers"
 )
 
-// Scope identifies a community verification target. Generation > 0 with an
-// empty Origin verifies host identity and UDP STUN without browser-Origin
-// WebSocket relay admission; setting Origin adds relay admission for that origin.
 type Scope struct {
 	Origin     string
 	Generation uint64
 }
-
-func (s Scope) warmsHost() bool  { return s.Generation > 0 }
-func (s Scope) warmsRelay() bool { return s.Generation > 0 && s.Origin != "" }
 
 // hostObservation tracks origin-independent liveness proved by a signed live
 // descriptor and dial policy (IP binding and verified STUN endpoints).

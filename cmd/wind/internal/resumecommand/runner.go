@@ -6,8 +6,8 @@ import (
 	"fmt"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
-	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/output"
+	"github.com/windshare/windshare/engine/recovery"
 )
 
 // Command returns the resume command node sharing execution dispatch and help
@@ -174,20 +174,20 @@ func (runner Runner) executeList(ctx context.Context, rootPath string) command.E
 	return command.ExitOK
 }
 
-func recoveryFailure(err error) *engine.RecoveryFailure {
-	if failure, ok := errors.AsType[*engine.RecoveryFailure](err); ok {
+func recoveryFailure(err error) *recovery.Failure {
+	if failure, ok := errors.AsType[*recovery.Failure](err); ok {
 		return failure
 	}
-	return engine.RecoveryDestinationFailure(err)
+	return recovery.DestinationFailure(err)
 }
 
-func failureStatus(failure *engine.RecoveryFailure, attentionStatus string) string {
+func failureStatus(failure *recovery.Failure, attentionStatus string) string {
 	switch failure.Kind {
-	case engine.RecoveryFailureBusy:
+	case recovery.FailureBusy:
 		return resumeBusyStatus
-	case engine.RecoveryFailureChanged:
+	case recovery.FailureChanged:
 		return resumeDiscardStatusChanged
-	case engine.RecoveryFailureCancelled:
+	case recovery.FailureCancelled:
 		return resumeCancelledStatus
 	default:
 		return attentionStatus
@@ -206,9 +206,9 @@ func (runner Runner) reportListOpenFailure(err error) command.ExitCode {
 	}
 	message := "destination state could not be verified; no objects were changed"
 	switch failure.Kind {
-	case engine.RecoveryFailureCancelled:
+	case recovery.FailureCancelled:
 		message = "command was cancelled; no additional objects were changed"
-	case engine.RecoveryFailureBusy:
+	case recovery.FailureBusy:
 		message = "destination resume authority is already in use"
 	default:
 		if binding := destinationBindingResumeMessage(failure.Detail); binding != "" {
@@ -289,7 +289,7 @@ func (runner Runner) executeDiscard(ctx context.Context, rootPath string, itemNu
 		return runner.reportDiscardSettlement(itemNumber, result)
 	}
 	if result.Failure == nil {
-		return runner.reportDiscardOpenFailure(itemNumber, engine.ErrRecoveryContract)
+		return runner.reportDiscardOpenFailure(itemNumber, recovery.ErrContract)
 	}
 	return runner.reportDiscardFailure(itemNumber, result.Failure)
 }
@@ -298,7 +298,7 @@ func (runner Runner) reportDiscardOpenFailure(itemNumber int, err error) command
 	return runner.reportDiscardFailure(itemNumber, recoveryFailure(err))
 }
 
-func (runner Runner) reportDiscardFailure(itemNumber int, failure *engine.RecoveryFailure) command.ExitCode {
+func (runner Runner) reportDiscardFailure(itemNumber int, failure *recovery.Failure) command.ExitCode {
 	message := "selected operation could not be verified; final and foreign objects were preserved"
 	switch failure.Reason {
 	case resumeRegistryUnknownReason:
@@ -314,7 +314,7 @@ func (runner Runner) reportDiscardFailure(itemNumber int, failure *engine.Recove
 	default:
 		if binding := destinationBindingResumeMessage(failure.Detail); binding != "" {
 			message = binding
-		} else if failure.Kind == engine.RecoveryFailureNeedsAttention && failure.Reason != resumeOperationUnknownReason {
+		} else if failure.Kind == recovery.FailureNeedsAttention && failure.Reason != resumeOperationUnknownReason {
 			message = "destination state could not be verified; no objects were changed"
 		}
 	}
@@ -324,7 +324,7 @@ func (runner Runner) reportDiscardFailure(itemNumber int, failure *engine.Recove
 	)
 }
 
-func destinationBindingResumeMessage(detail engine.RecoveryFailureDetail) string {
+func destinationBindingResumeMessage(detail recovery.FailureDetail) string {
 	if detail.Stage != output.FailureDestinationBinding {
 		return ""
 	}
@@ -386,7 +386,7 @@ func (runner Runner) reportDiscardControlWithDetail(
 
 func (runner Runner) reportDiscardSettlement(
 	itemNumber int,
-	result engine.RecoveryDiscardResult,
+	result recovery.DiscardResult,
 ) command.ExitCode {
 	rendered, err := runner.dependencies.renderer.DiscardReport(itemNumber, result.Report)
 	if err != nil {
@@ -406,7 +406,7 @@ func (runner Runner) reportDiscardSettlement(
 			"resume discard: owned state was discarded, but destination authority did not close cleanly",
 		)
 	case resumeDiscardStatusCleanupPending:
-		if result.Report.Attention == engine.RecoveryAttentionUnclaimed {
+		if result.Report.Attention == recovery.AttentionUnclaimed {
 			runner.dependencies.logger.Logf("resume discard: %s", CleanupReviewMessage(result.Report.ID))
 			break
 		}

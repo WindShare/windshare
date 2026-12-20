@@ -6,8 +6,8 @@ import (
 
 	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/output"
+	"github.com/windshare/windshare/engine/recovery"
 )
 
 const (
@@ -46,10 +46,10 @@ const (
 )
 
 var (
-	errResumeStateContract     = engine.ErrRecoveryContract
+	errResumeStateContract     = recovery.ErrContract
 	errResumeTerminalRequired  = errors.New("resume discard confirmation requires an interactive terminal")
 	errResumeConfirmationInput = errors.New("resume discard confirmation could not be read")
-	newResumeInventorySnapshot = engine.NewRecoverySnapshot
+	newResumeInventorySnapshot = recovery.NewSnapshot
 )
 
 // Request is a validated resume list or discard invocation ready to execute.
@@ -90,7 +90,7 @@ func (detail resumeFailureDetail) Valid() bool {
 
 // Native OS error classes only refine a stage surfaced by engine/recovery;
 // control and race outcomes (changed/busy/cancelled) keep Detail empty.
-func presentFailureDetail(failure *engine.RecoveryFailure) resumeFailureDetail {
+func presentFailureDetail(failure *recovery.Failure) resumeFailureDetail {
 	if failure == nil || failure.Detail.Stage == 0 {
 		return resumeFailureDetail{}
 	}
@@ -104,26 +104,26 @@ func presentFailureDetail(failure *engine.RecoveryFailure) resumeFailureDetail {
 	return detail
 }
 
-type resumeOperationState = engine.RecoveryOperationState
-type resumeOperation = engine.RecoveryOperation
-type resumeBlockedItem = engine.RecoveryBlockedItem
-type resumeInventorySnapshot = engine.RecoverySnapshot
-type resumeDiscardReport = engine.RecoveryDiscardReport
+type resumeOperationState = recovery.OperationState
+type resumeOperation = recovery.Operation
+type resumeBlockedItem = recovery.BlockedItem
+type resumeInventorySnapshot = recovery.Snapshot
+type resumeDiscardReport = recovery.DiscardReport
 
 const (
-	resumeOperationIncomplete       = engine.RecoveryIncomplete
-	resumeOperationResumable        = engine.RecoveryResumable
-	resumeOperationCleanupPending   = engine.RecoveryCleanupPending
-	resumeOperationNeedsAttention   = engine.RecoveryNeedsAttention
-	resumeBlockedPublicationUnknown = engine.RecoveryBlockedPublicationUnknown
-	resumeBlockedCheckpointInvalid  = engine.RecoveryBlockedCheckpointInvalid
+	resumeOperationIncomplete       = recovery.OperationIncomplete
+	resumeOperationResumable        = recovery.OperationResumable
+	resumeOperationCleanupPending   = recovery.OperationCleanupPending
+	resumeOperationNeedsAttention   = recovery.OperationNeedsAttention
+	resumeBlockedPublicationUnknown = recovery.BlockedPublicationUnknown
+	resumeBlockedCheckpointInvalid  = recovery.BlockedCheckpointInvalid
 )
 
 type resumeStateInventory interface {
 	Snapshot() (resumeInventorySnapshot, error)
-	DiscardRestriction() *engine.RecoveryFailure
-	CheckDiscard(receivecontract.OperationID) *engine.RecoveryFailure
-	Discard(context.Context, receivecontract.OperationID) engine.RecoveryDiscardResult
+	DiscardRestriction() *recovery.Failure
+	CheckDiscard(receivecontract.OperationID) *recovery.Failure
+	Discard(context.Context, receivecontract.OperationID) recovery.DiscardResult
 }
 
 type resumeStateInventoryOpener interface {

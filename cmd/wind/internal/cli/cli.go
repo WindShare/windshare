@@ -379,8 +379,15 @@ func applyNetworkPolicy(base *networkconfig.Config, policy networkPolicy) *netwo
 		return base
 	}
 	scoped := *base
-	scoped.Directory.RefreshMode = policy.directoryRefresh
-	scoped.Background = policy.background
+	if policy.directoryRefresh != networkdirectory.RefreshPeriodic {
+		scoped.Directory.RefreshMode = policy.directoryRefresh
+	}
+	if policy.background.SkipFrontendProbes {
+		scoped.Background.SkipFrontendProbes = true
+	}
+	if policy.background.SkipCommunityDiscovery {
+		scoped.Background.SkipCommunityDiscovery = true
+	}
 	return &scoped
 }
 

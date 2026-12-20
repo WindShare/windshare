@@ -29,7 +29,7 @@ import (
 	"github.com/windshare/windshare/engine/relaysetup"
 )
 
-func signedTestNetworkConfig(t *testing.T, frontendURL string, bootstrapURL string, mirrorFetch func(*http.Request) ([]byte, error)) *networkconfig.Config {
+func signedTestNetworkConfig(t *testing.T, frontendURL, bootstrapURL string, snapshotAge time.Duration, mirrorFetch func(*http.Request) ([]byte, error)) *networkconfig.Config {
 	t.Helper()
 	now := time.Now().UTC()
 	root := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
@@ -40,7 +40,7 @@ func signedTestNetworkConfig(t *testing.T, frontendURL string, bootstrapURL stri
 		Network:    "test",
 		Generation: 1,
 		Key:        base64.RawURLEncoding.EncodeToString(online.Public().(ed25519.PublicKey)),
-		NotBefore:  now.Add(-time.Hour),
+		NotBefore:  now.Add(-snapshotAge - time.Hour),
 		ExpiresAt:  now.Add(30 * 24 * time.Hour),
 	}, "root", root)
 	if err != nil {
@@ -51,8 +51,8 @@ func signedTestNetworkConfig(t *testing.T, frontendURL string, bootstrapURL stri
 		Network:    "test",
 		Generation: 1,
 		Serial:     1,
-		IssuedAt:   now.Add(-time.Minute),
-		ExpiresAt:  now.Add(24 * time.Hour),
+		IssuedAt:   now.Add(-snapshotAge - time.Minute),
+		ExpiresAt:  now.Add(-snapshotAge + 24*time.Hour),
 		Nodes: []nodedirectory.Node{{
 			Alias:        "jp1",
 			NodeKey:      base64.RawURLEncoding.EncodeToString(online.Public().(ed25519.PublicKey)),
@@ -92,23 +92,22 @@ func signedTestNetworkConfig(t *testing.T, frontendURL string, bootstrapURL stri
 	}
 }
 
-func TestApplyNetworkPolicyPreservesIdentityFieldsWithoutMutatingBase(t *testing.T) {
-	base := signedTestNetworkConfig(t, "https://front.example", "https://seed.example", nil)
+func TestApplyNetworkPolicyPreservesIdentityAndNarrowsMonotonically(t *testing.T) {
+	base := signedTestNetworkConfig(t, "https://front.example", "https://seed.example", 0, nil)
 	base.CommunitySettingsPath = "/tmp/config.json"
 
 	policy := networkPolicy{
-		directoryRefresh: networkdirectory.RefreshWhenExpired,
+		directoryRefresh: networkdirectory.RefreshManual,
 		background: networkconfig.BackgroundPolicy{
-			SkipFrontendProbes: true,
-			SkipAccountService: true,
-			CommunityDiscovery: networkconfig.CommunityDiscoverySTUNFallback,
+			SkipFrontendProbes:     true,
+			SkipCommunityDiscovery: true,
 		},
 	}
 	scoped := applyNetworkPolicy(base, policy)
 	if scoped == base {
 		t.Fatal("applyNetworkPolicy did not clone non-zero policy")
 	}
-	if scoped.Directory.RefreshMode != networkdirectory.RefreshWhenExpired || scoped.Background != policy.background {
+	if scoped.Directory.RefreshMode != networkdirectory.RefreshManual || scoped.Background != policy.background {
 		t.Fatalf("scoped policy = (%v, %+v), want (%v, %+v)", scoped.Directory.RefreshMode, scoped.Background, policy.directoryRefresh, policy.background)
 	}
 	// Trust and identity fields must remain intact rather than being erased.
@@ -121,70 +120,99 @@ func TestApplyNetworkPolicyPreservesIdentityFieldsWithoutMutatingBase(t *testing
 	if base.Directory.RefreshMode != networkdirectory.RefreshPeriodic || base.Background != (networkconfig.BackgroundPolicy{}) {
 		t.Fatalf("base network config was mutated: %+v", base)
 	}
+
+	// Narrowing one field must never re-enable background loops already disabled on base.
+	base.Directory.RefreshMode = networkdirectory.RefreshManual
+	base.Background.SkipCommunityDiscovery = true
+	narrowed := applyNetworkPolicy(base, networkPolicy{
+		background: networkconfig.BackgroundPolicy{SkipFrontendProbes: true},
+	})
+	if narrowed.Directory.RefreshMode != networkdirectory.RefreshManual ||
+		!narrowed.Background.SkipCommunityDiscovery || !narrowed.Background.SkipFrontendProbes {
+		t.Fatalf("applyNetworkPolicy widened base restrictions: %+v", narrowed)
+	}
 }
 
 func TestShareConfiguredRelaysOnlySkipsUnsolicitedNetworkProbes(t *testing.T) {
-	var frontendHits, mirrorHits, communityHits atomic.Int32
-	var loadNetworkCalls, relaysCalls atomic.Int32
-	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		frontendHits.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer frontend.Close()
-	bootstrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		communityHits.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer bootstrap.Close()
+	for _, tc := range []struct {
+		name        string
+		snapshotAge time.Duration
+	}{
+		{name: "fresh embedded snapshot", snapshotAge: 0},
+		{name: "expired embedded snapshot", snapshotAge: 10 * 24 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var frontendHits, mirrorHits, communityHits atomic.Int32
+			var loadNetworkCalls, relaysCalls atomic.Int32
+			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				frontendHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer frontend.Close()
+			bootstrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				communityHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer bootstrap.Close()
 
-	dir := t.TempDir()
-	sharedPath := filepath.Join(dir, "sample.txt")
-	if err := os.WriteFile(sharedPath, []byte("hello"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, func(*http.Request) ([]byte, error) {
-		mirrorHits.Add(1)
-		return nil, errors.New("unexpected mirror fetch")
-	})
+			dir := t.TempDir()
+			sharedPath := filepath.Join(dir, "sample.txt")
+			if err := os.WriteFile(sharedPath, []byte("hello"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, tc.snapshotAge, func(*http.Request) ([]byte, error) {
+				mirrorHits.Add(1)
+				return nil, errors.New("unexpected mirror fetch")
+			})
 
-	app := &App{
-		Stdout: &bytes.Buffer{},
-		Stderr: &bytes.Buffer{},
-		loadNetwork: func() (*networkconfig.Config, error) {
-			loadNetworkCalls.Add(1)
-			return baseNetwork, nil
-		},
-		engineConfig: engine.Config{
-			Share: engine.ShareDependencies{
-				Relays: func(context.Context, []relayprofile.Registration) (engine.ShareRelays, error) {
-					relaysCalls.Add(1)
-					return nil, errors.New("stop after startup")
+			app := &App{
+				Stdout: &bytes.Buffer{},
+				Stderr: &bytes.Buffer{},
+				loadNetwork: func() (*networkconfig.Config, error) {
+					loadNetworkCalls.Add(1)
+					return baseNetwork, nil
 				},
-			},
-		},
-	}
-	t.Cleanup(app.closeTerminalOutput)
+				engineConfig: engine.Config{
+					Share: engine.ShareDependencies{
+						Relays: func(context.Context, []relayprofile.Registration) (engine.ShareRelays, error) {
+							relaysCalls.Add(1)
+							return nil, errors.New("stop after startup")
+						},
+					},
+				},
+			}
+			t.Cleanup(app.closeTerminalOutput)
 
-	code := app.Run(t.Context(), []string{
-		"share", sharedPath,
-		"--configured-relays-only",
-		"--relay", "ws://127.0.0.1:18080/v2/ws",
-		"--front-url", "http://127.0.0.1:18080",
-	})
-	if code == ExitUsage {
-		t.Fatalf("share exited with ExitUsage: stderr=%q", app.Stderr.(*bytes.Buffer).String())
-	}
-	if loadNetworkCalls.Load() != 1 || relaysCalls.Load() == 0 {
-		t.Fatalf("loadNetwork=%d relays=%d stderr=%q", loadNetworkCalls.Load(), relaysCalls.Load(), app.Stderr.(*bytes.Buffer).String())
-	}
-	if mirrorHits.Load() != 0 || frontendHits.Load() != 0 || communityHits.Load() != 0 {
-		t.Fatalf("unexpected probes: mirrors=%d frontends=%d community=%d", mirrorHits.Load(), frontendHits.Load(), communityHits.Load())
+			code := app.Run(t.Context(), []string{
+				"share", sharedPath,
+				"--configured-relays-only",
+				"--relay", "ws://127.0.0.1:18080/v2/ws",
+				"--front-url", "http://127.0.0.1:18080",
+			})
+			if code == ExitUsage {
+				t.Fatalf("share exited with ExitUsage: stderr=%q", app.Stderr.(*bytes.Buffer).String())
+			}
+			if loadNetworkCalls.Load() != 1 || relaysCalls.Load() == 0 {
+				t.Fatalf("loadNetwork=%d relays=%d stderr=%q", loadNetworkCalls.Load(), relaysCalls.Load(), app.Stderr.(*bytes.Buffer).String())
+			}
+			if mirrorHits.Load() != 0 || frontendHits.Load() != 0 || communityHits.Load() != 0 {
+				t.Fatalf("unexpected probes: mirrors=%d frontends=%d community=%d", mirrorHits.Load(), frontendHits.Load(), communityHits.Load())
+			}
+		})
 	}
 }
 
 func TestGetDirectRelaySkipsUnsolicitedNetworkProbes(t *testing.T) {
-	for _, connectivity := range []string{"auto", "relay-only"} {
-		t.Run(connectivity, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		connectivity string
+		snapshotAge  time.Duration
+	}{
+		{name: "auto fresh snapshot", connectivity: "auto", snapshotAge: 0},
+		{name: "auto expired snapshot", connectivity: "auto", snapshotAge: 10 * 24 * time.Hour},
+		{name: "relay-only expired snapshot", connectivity: "relay-only", snapshotAge: 10 * 24 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var frontendHits, mirrorHits, communityHits atomic.Int32
 			var loadNetworkCalls, dialCalls atomic.Int32
 			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -198,7 +226,7 @@ func TestGetDirectRelaySkipsUnsolicitedNetworkProbes(t *testing.T) {
 			}))
 			defer bootstrap.Close()
 
-			baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, func(*http.Request) ([]byte, error) {
+			baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, tc.snapshotAge, func(*http.Request) ([]byte, error) {
 				mirrorHits.Add(1)
 				return nil, errors.New("unexpected mirror fetch")
 			})
@@ -231,7 +259,7 @@ func TestGetDirectRelaySkipsUnsolicitedNetworkProbes(t *testing.T) {
 			}
 			t.Cleanup(app.closeTerminalOutput)
 
-			code := app.Run(t.Context(), []string{"get", "-o", t.TempDir(), "--connectivity", connectivity, "--wait-timeout", "10ms", rawLink})
+			code := app.Run(t.Context(), []string{"get", "-o", t.TempDir(), "--connectivity", tc.connectivity, "--wait-timeout", "10ms", rawLink})
 			if code == ExitUsage {
 				t.Fatalf("get exited with ExitUsage: stderr=%q", app.Stderr.(*bytes.Buffer).String())
 			}
@@ -245,7 +273,7 @@ func TestGetDirectRelaySkipsUnsolicitedNetworkProbes(t *testing.T) {
 	}
 }
 
-func TestGetAliasLinkSkipsFrontendsAndCommunityWhenDirectorySuppliesSTUN(t *testing.T) {
+func TestGetAliasLinkKeepsDirectoryRefreshAndSkipsFrontendsAndCommunity(t *testing.T) {
 	var frontendHits, communityHits atomic.Int32
 	var loadNetworkCalls, dialCalls atomic.Int32
 	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -259,7 +287,7 @@ func TestGetAliasLinkSkipsFrontendsAndCommunityWhenDirectorySuppliesSTUN(t *test
 	}))
 	defer bootstrap.Close()
 
-	baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, func(*http.Request) ([]byte, error) {
+	baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, 0, func(*http.Request) ([]byte, error) {
 		return nil, errors.New("offline mirror")
 	})
 
@@ -311,37 +339,21 @@ func TestReceiveNetworkPolicy(t *testing.T) {
 		want networkPolicy
 	}{
 		{
-			name: "direct auto refreshes only on expiry with community STUN fallback",
+			name: "direct relay link disables all background network probes",
 			req: receiveRequest{
 				link:         link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
 				connectivity: engine.ConnectivityAuto,
 			},
 			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshWhenExpired,
+				directoryRefresh: networkdirectory.RefreshManual,
 				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes: true,
-					SkipAccountService: true,
-					CommunityDiscovery: networkconfig.CommunityDiscoverySTUNFallback,
+					SkipFrontendProbes:     true,
+					SkipCommunityDiscovery: true,
 				},
 			},
 		},
 		{
-			name: "direct p2p-only keeps STUN refresh and community fallback",
-			req: receiveRequest{
-				link:         link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
-				connectivity: engine.ConnectivityP2POnly,
-			},
-			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshWhenExpired,
-				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes: true,
-					SkipAccountService: true,
-					CommunityDiscovery: networkconfig.CommunityDiscoverySTUNFallback,
-				},
-			},
-		},
-		{
-			name: "direct relay-only disables all background network probes",
+			name: "direct relay-only link disables all background network probes",
 			req: receiveRequest{
 				link:         link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
 				connectivity: engine.ConnectivityRelayOnly,
@@ -349,14 +361,13 @@ func TestReceiveNetworkPolicy(t *testing.T) {
 			want: networkPolicy{
 				directoryRefresh: networkdirectory.RefreshManual,
 				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes: true,
-					SkipAccountService: true,
-					CommunityDiscovery: networkconfig.CommunityDiscoveryDisabled,
+					SkipFrontendProbes:     true,
+					SkipCommunityDiscovery: true,
 				},
 			},
 		},
 		{
-			name: "alias auto keeps periodic directory with community STUN fallback",
+			name: "alias link keeps periodic directory and skips frontend and community probes",
 			req: receiveRequest{
 				link:         link.Link{NodeAliases: []string{"jp1"}},
 				connectivity: engine.ConnectivityAuto,
@@ -364,24 +375,8 @@ func TestReceiveNetworkPolicy(t *testing.T) {
 			want: networkPolicy{
 				directoryRefresh: networkdirectory.RefreshPeriodic,
 				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes: true,
-					SkipAccountService: true,
-					CommunityDiscovery: networkconfig.CommunityDiscoverySTUNFallback,
-				},
-			},
-		},
-		{
-			name: "alias relay-only keeps periodic directory and disables community",
-			req: receiveRequest{
-				link:         link.Link{NodeAliases: []string{"jp1"}},
-				connectivity: engine.ConnectivityRelayOnly,
-			},
-			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshPeriodic,
-				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes: true,
-					SkipAccountService: true,
-					CommunityDiscovery: networkconfig.CommunityDiscoveryDisabled,
+					SkipFrontendProbes:     true,
+					SkipCommunityDiscovery: true,
 				},
 			},
 		},
@@ -423,47 +418,44 @@ func TestShareNetworkPolicy(t *testing.T) {
 				relayIntent: relayprofile.Plan([]relayprofile.Candidate{candidate}).WithoutCommunity(),
 			},
 			want: networkPolicy{
-				background: networkconfig.BackgroundPolicy{CommunityDiscovery: networkconfig.CommunityDiscoveryDisabled},
+				background: networkconfig.BackgroundPolicy{SkipCommunityDiscovery: true},
 			},
 		},
 		{
-			name: "explicit without front-url refreshes only on expiry and keeps built-in frontend probe",
+			name: "explicit without front-url disables directory and community polling",
 			req:  shareRequest{relayIntent: relayprofile.UseExplicit([]relayprofile.Candidate{candidate})},
 			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshWhenExpired,
+				directoryRefresh: networkdirectory.RefreshManual,
 				background: networkconfig.BackgroundPolicy{
-					SkipAccountService: true,
-					CommunityDiscovery: networkconfig.CommunityDiscoveryDisabled,
+					SkipCommunityDiscovery: true,
 				},
 			},
 		},
 		{
-			name: "explicit with front-url skips frontend community and account background work",
+			name: "explicit with front-url skips all background network probes",
 			req: shareRequest{
 				relayIntent: relayprofile.UseExplicit([]relayprofile.Candidate{candidate}),
 				link:        shareLinkPresentation{frontURL: "http://127.0.0.1:18080"},
 			},
 			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshWhenExpired,
+				directoryRefresh: networkdirectory.RefreshManual,
 				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes: true,
-					SkipAccountService: true,
-					CommunityDiscovery: networkconfig.CommunityDiscoveryDisabled,
+					SkipFrontendProbes:     true,
+					SkipCommunityDiscovery: true,
 				},
 			},
 		},
 		{
-			name: "configured-only with front-url skips frontend community and account background work",
+			name: "configured-only with front-url skips all background network probes",
 			req: shareRequest{
 				relayIntent: relayprofile.OnlyConfigured([]relayprofile.Candidate{candidate}),
 				link:        shareLinkPresentation{frontURL: "http://127.0.0.1:18080"},
 			},
 			want: networkPolicy{
-				directoryRefresh: networkdirectory.RefreshWhenExpired,
+				directoryRefresh: networkdirectory.RefreshManual,
 				background: networkconfig.BackgroundPolicy{
-					SkipFrontendProbes: true,
-					SkipAccountService: true,
-					CommunityDiscovery: networkconfig.CommunityDiscoveryDisabled,
+					SkipFrontendProbes:     true,
+					SkipCommunityDiscovery: true,
 				},
 			},
 		},
@@ -532,7 +524,7 @@ func TestManagementCommandsBypassEngineAndUnsolicitedNetworkProbes(t *testing.T)
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer bootstrap.Close()
-		baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, func(*http.Request) ([]byte, error) {
+		baseNetwork := signedTestNetworkConfig(t, frontend.URL, bootstrap.URL, 0, func(*http.Request) ([]byte, error) {
 			mirrorHits.Add(1)
 			return nil, errors.New("unexpected mirror fetch")
 		})

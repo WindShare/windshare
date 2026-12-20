@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/engine/internal/statefile"
@@ -20,10 +19,9 @@ import (
 const maximumCacheBytes = 2 * nodedirectory.MaximumEnvelopeBytes
 
 type Record struct {
-	Cursor      nodedirectory.Cursor `json:"cursor"`
-	Envelope    []byte               `json:"envelope"`
-	Aliases     map[string]string    `json:"aliases"`
-	RefreshedAt time.Time            `json:"refreshed_at,omitempty"`
+	Cursor   nodedirectory.Cursor `json:"cursor"`
+	Envelope []byte               `json:"envelope"`
+	Aliases  map[string]string    `json:"aliases"`
 }
 
 func (record Record) clone() Record {
@@ -102,8 +100,7 @@ func (cache *FileCache) Update(ctx context.Context, change func(Record) (Record,
 			return err
 		}
 		if record.Cursor.Generation != 0 && committed.Cursor == record.Cursor &&
-			bytes.Equal(committed.Envelope, record.Envelope) && maps.Equal(committed.Aliases, record.Aliases) &&
-			committed.RefreshedAt.Equal(record.RefreshedAt) {
+			bytes.Equal(committed.Envelope, record.Envelope) && maps.Equal(committed.Aliases, record.Aliases) {
 			return nil
 		}
 		data, err := json.Marshal(committed)

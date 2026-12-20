@@ -92,7 +92,7 @@ func New(config *networkconfig.Config, now func() time.Time, selectionSeed strin
 		r.directoryError = err
 		r.emitDirectoryInitFailure(directoryConfig.Network, err)
 	}
-	if config.Authority != nil && !config.Background.SkipAccountService {
+	if config.Authority != nil {
 		authority := *config.Authority
 		authority.Now, authority.ResolveNode, authority.Diagnostics = now, r.officialNode, sink
 		r.accounts, err = account.New(authority)

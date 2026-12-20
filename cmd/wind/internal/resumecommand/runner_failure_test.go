@@ -8,8 +8,8 @@ import (
 
 	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/cmd/wind/internal/command"
-	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/output"
+	"github.com/windshare/windshare/engine/recovery"
 )
 
 func TestRunnerFailsClosedAtInjectedPresentationBoundaries(t *testing.T) {
@@ -261,13 +261,13 @@ func TestResumeFailureDetailRejectsOrphanNativeClassAndGatesStage(t *testing.T) 
 	}
 	for _, tc := range []struct {
 		name    string
-		failure *engine.RecoveryFailure
+		failure *recovery.Failure
 		want    resumeFailureDetail
 	}{
 		{
 			name: "changed race suppresses native class without stage",
-			failure: &engine.RecoveryFailure{
-				Kind:   engine.RecoveryFailureChanged,
+			failure: &recovery.Failure{
+				Kind:   recovery.FailureChanged,
 				Reason: resumeOperationChangedReason,
 				Cause:  notFoundCause,
 			},
@@ -275,8 +275,8 @@ func TestResumeFailureDetailRejectsOrphanNativeClassAndGatesStage(t *testing.T) 
 		},
 		{
 			name: "cancelled failure suppresses joined native class without stage",
-			failure: &engine.RecoveryFailure{
-				Kind:   engine.RecoveryFailureCancelled,
+			failure: &recovery.Failure{
+				Kind:   recovery.FailureCancelled,
 				Reason: resumeCommandCancelledReason,
 				Cause:  errors.Join(context.Canceled, accessDeniedCause),
 			},
@@ -284,20 +284,20 @@ func TestResumeFailureDetailRejectsOrphanNativeClassAndGatesStage(t *testing.T) 
 		},
 		{
 			name: "mismatched native stage is not attached to surfaced stage",
-			failure: &engine.RecoveryFailure{
-				Kind:   engine.RecoveryFailureNeedsAttention,
+			failure: &recovery.Failure{
+				Kind:   recovery.FailureNeedsAttention,
 				Reason: resumeAuthorityCloseReason,
-				Detail: engine.RecoveryFailureDetail{Stage: output.FailureClose},
+				Detail: recovery.FailureDetail{Stage: output.FailureClose},
 				Cause:  accessDeniedCause,
 			},
 			want: resumeFailureDetail{Stage: output.FailureClose},
 		},
 		{
 			name: "matching surfaced stage preserves native class",
-			failure: &engine.RecoveryFailure{
-				Kind:   engine.RecoveryFailureNeedsAttention,
+			failure: &recovery.Failure{
+				Kind:   recovery.FailureNeedsAttention,
 				Reason: resumeNativeDurabilityReason,
-				Detail: engine.RecoveryFailureDetail{Stage: output.FailureDurability},
+				Detail: recovery.FailureDetail{Stage: output.FailureDurability},
 				Cause:  accessDeniedCause,
 			},
 			want: resumeFailureDetail{

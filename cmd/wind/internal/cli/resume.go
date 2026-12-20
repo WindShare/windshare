@@ -25,14 +25,9 @@ func (a *App) resumeCommand() command.Node {
 func (a *App) executeResume(ctx context.Context, request resumecommand.Request) command.ExitCode {
 	// Standalone resume list/discard inspects only destination state without
 	// constructing a transfer Engine, built-in network runtime, or OS watcher.
-	recovery := resumecommand.LocalRecovery()
-	if a.application != nil {
-		recovery = resumecommand.EngineRecovery(a.application)
-	}
 	runner := resumecommand.NewFilesystemRunner(resumecommand.FilesystemConfig{
-		Recovery: recovery,
-		Input:    a.Stdin,
-		Output:   a.Stdout,
+		Input:  a.Stdin,
+		Output: a.Stdout,
 		// Resume still needs the raw descriptor for interactivity detection, but
 		// every byte of human output is coordinated by TerminalCanvas.
 		RawTerminalOutput: a.Stderr,

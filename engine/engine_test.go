@@ -538,7 +538,7 @@ func TestReceiveFacadeSettlesInvalidRequestAndClosesAdmission(t *testing.T) {
 	if _, err := application.StartRelaySetup(context.Background(), RelaySetupRequest{}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed relay setup = %v", err)
 	}
-	if err := application.CancelRelaySetup(context.Background(), "https://relay.example"); !errors.Is(err, ErrClosed) {
+	if err := application.CancelRelaySetupOperation(context.Background(), "op-1"); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed relay cancellation = %v", err)
 	}
 }

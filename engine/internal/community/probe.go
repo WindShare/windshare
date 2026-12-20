@@ -83,7 +83,7 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 		ip:         ip,
 		stun:       p.stunAddresses(live, ip, base.Hostname()),
 	}
-	if scope.warmsRelay() && d.Services.Relay && d.PublicRelay == serviceauthority.RelayAnonymous {
+	if d.Services.Relay && d.PublicRelay == serviceauthority.RelayAnonymous {
 		if !live.Services.Relay || live.PublicRelay != serviceauthority.RelayAnonymous {
 			// Admit origin-independent STUN from the freshly signed live descriptor
 			// even while anonymous relaying is temporarily exhausted or unavailable.

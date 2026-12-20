@@ -103,15 +103,9 @@ func (app *App) runRelayCancel(ctx context.Context, args []string) int {
 	if outcome != requestParseReady {
 		return outcome.exitCode()
 	}
-	var err error
-	if app.application != nil {
-		err = app.application.CancelRelaySetup(ctx, address)
-	} else {
-		// Standalone relay cancel operates directly on relaysetup without
-		// starting a transfer Engine or built-in network probes.
-		err = relaysetup.New(app.engineConfig.RelaySetup).Cancel(ctx, address)
-	}
-	if err != nil {
+	// Standalone relay cancel operates directly on relaysetup without
+	// starting a transfer Engine or built-in network probes.
+	if err := relaysetup.New(app.engineConfig.RelaySetup).Cancel(ctx, address); err != nil {
 		app.writeCompleteLine("relay cancel: %v", err)
 		if errors.Is(err, relaysetup.ErrRevocationPending) {
 			app.writeRelaySetupHint(err)
@@ -212,7 +206,12 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 		app.presentRelayApproval(ctx, *event.Approval, setup.noBrowser)
 		shownEnrollment = event.EnrollmentID
 	}
-	receipt, setupErr := app.executeRelaySetup(ctx, setup.request, handleProgress)
+	// Standalone relay add/onboard runs relaysetup directly without starting a
+	// transfer Engine or unsolicited built-in directory/community/frontend loops.
+	receipt, setupErr := relaysetup.New(app.engineConfig.RelaySetup).Run(ctx, setup.request, handleProgress)
+	if setupErr == nil {
+		app.deliverRelaySetupCommunityNotice(ctx)
+	}
 	if issues := receipt.IsolatedRecords; len(issues) != 0 {
 		for _, issue := range issues {
 			app.writeCompleteLine("Skipped pairing record %s (%s).", issue.Path, issue.Reason)
@@ -254,50 +253,16 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 	return ExitOK
 }
 
-func (app *App) executeRelaySetup(
-	ctx context.Context,
-	request engine.RelaySetupRequest,
-	onProgress func(engine.RelaySetupProgress),
-) (engine.RelaySetupResult, error) {
-	if app.application != nil {
-		current, err := app.application.StartRelaySetup(ctx, request)
-		if err != nil {
-			return engine.RelaySetupResult{}, err
-		}
-		for observation := range current.Observations() {
-			if event, ok := observation.Event.(engine.RelaySetupProgress); ok {
-				onProgress(event)
-			}
-		}
-		result, err := current.Wait(context.Background())
-		if err != nil {
-			return result.Value, err
-		}
-		return result.Value, result.Err
-	}
-	// Standalone relay add/onboard runs relaysetup directly without starting a
-	// transfer Engine or unsolicited built-in directory/community/frontend loops.
-	result, err := relaysetup.New(app.engineConfig.RelaySetup).Run(ctx, request, onProgress)
-	if err == nil {
-		app.deliverRelaySetupCommunityNotice(ctx)
-	}
-	return result, err
+type communityNoticeStore interface {
+	TakeCommunityNotice(context.Context) (bool, error)
 }
 
 func (app *App) deliverRelaySetupCommunityNotice(ctx context.Context) {
-	var settings relayconfig.FileStore
-	switch store := app.engineConfig.RelaySetup.Store.(type) {
-	case relaysetup.FileStore:
-		settings = store.Settings
-	case *relaysetup.FileStore:
-		if store == nil {
-			return
-		}
-		settings = store.Settings
-	default:
+	notices, ok := app.engineConfig.RelaySetup.Store.(communityNoticeStore)
+	if !ok {
 		return
 	}
-	if show, err := settings.TakeCommunityNotice(ctx); err == nil && show {
+	if show, err := notices.TakeCommunityNotice(ctx); err == nil && show {
 		app.writeCompleteLine(communityPausedMessage)
 	}
 }

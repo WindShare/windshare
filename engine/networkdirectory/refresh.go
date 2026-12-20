@@ -164,7 +164,7 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 			directory.unchangedTriggers = 0
 		}
 		triggerCooldown := min(MinimumBackoff<<directory.unchangedTriggers, MaximumTriggerBackoff)
-		directory.nextRefresh = directory.nextPeriodicRefreshLocked(now)
+		directory.nextRefresh = now.Add(RefreshInterval)
 		directory.earliestTrigger = now.Add(triggerCooldown)
 		directory.explicitRetryAt = time.Time{}
 	case cycle.networkGeneration != directory.networkGeneration:

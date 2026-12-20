@@ -43,13 +43,8 @@ const (
 type RefreshMode uint8
 
 const (
-	// RefreshPeriodic polls configured mirrors on startup when no recent cached
-	// refresh exists and then every RefreshInterval.
+	// RefreshPeriodic polls configured mirrors on startup and then every RefreshInterval.
 	RefreshPeriodic RefreshMode = iota
-	// RefreshWhenExpired keeps a currently usable embedded or cached snapshot
-	// without background network traffic, polling mirrors only once local trust
-	// expires or is missing.
-	RefreshWhenExpired
 	// RefreshManual disables background polling while keeping configured mirrors
 	// available for explicit Refresh and LookupAliases calls.
 	RefreshManual
@@ -116,12 +111,6 @@ func New(config Config) (*Directory, error) {
 	return directory, nil
 }
 
-// BackgroundRefreshEnabled reports whether this Directory is provisioned with
-// mirrors and permitted to refresh automatically without an explicit trigger.
-func (directory *Directory) BackgroundRefreshEnabled() bool {
-	return directory != nil && directory.config.RefreshMode != RefreshManual && directory.hasRefreshSource()
-}
-
 type ProbePolicy uint8
 
 const (
@@ -154,7 +143,7 @@ func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (node
 	if usable {
 		return snapshot, nil
 	}
-	if policy != RefreshIfNeeded || len(config.Mirrors)+len(config.FallbackMirrors) == 0 {
+	if policy != RefreshIfNeeded || !directory.hasRefreshSource() {
 		// A clock behind the issue date also makes a snapshot unusable.
 		if snapshot.Cursor().Generation == 0 || directory.config.Now().Before(snapshot.TrustedUntil(nodedirectory.DefaultGrace)) {
 			return nodedirectory.Snapshot{}, blocked(SnapshotUnavailable, nil)
@@ -234,7 +223,6 @@ func openDirectory(parent context.Context, config Config) (*Directory, error) {
 		cancel()
 		return nil, blocked(TrustStateInvalid, nodedirectory.ErrRollback)
 	}
-	refreshedAt := record.RefreshedAt
 	if len(config.Embedded) > 0 {
 		// An expired embedded export is still verifiable history. It cannot
 		// displace a newer cached generation, even after that cache expires.
@@ -243,43 +231,12 @@ func openDirectory(parent context.Context, config Config) (*Directory, error) {
 			cancel()
 			return nil, blocked(InvalidConfiguration, err)
 		}
-		committed, err := directory.commit(ctx, snapshot, time.Time{})
-		if err != nil && !errors.Is(err, nodedirectory.ErrRollback) {
+		if err := directory.commit(ctx, snapshot); err != nil && !errors.Is(err, nodedirectory.ErrRollback) {
 			cancel()
 			return nil, err
 		}
-		if err == nil {
-			refreshedAt = committed.RefreshedAt
-		}
 	}
-	directory.initSchedule(refreshedAt)
 	return directory, nil
-}
-
-func (directory *Directory) initSchedule(refreshedAt time.Time) {
-	now := directory.config.Now()
-	if !directory.current.Usable(now, nodedirectory.DefaultGrace) {
-		return
-	}
-	switch directory.config.RefreshMode {
-	case RefreshWhenExpired:
-		directory.nextRefresh = directory.current.TrustedUntil(nodedirectory.DefaultGrace)
-	case RefreshPeriodic:
-		// Reuse a recent live mirror check across short-lived processes without
-		// letting a clock jump into the future suppress refreshes indefinitely.
-		if !refreshedAt.IsZero() && !refreshedAt.After(now) {
-			if until := refreshedAt.Add(RefreshInterval); until.After(now) {
-				directory.nextRefresh = until
-			}
-		}
-	}
-}
-
-func (directory *Directory) nextPeriodicRefreshLocked(now time.Time) time.Time {
-	if directory.config.RefreshMode == RefreshWhenExpired && directory.current.Usable(now, nodedirectory.DefaultGrace) {
-		return directory.current.TrustedUntil(nodedirectory.DefaultGrace)
-	}
-	return now.Add(RefreshInterval)
 }
 
 // Changed closes on a new snapshot, a network change or shutdown. Subscribe
@@ -305,15 +262,13 @@ func (directory *Directory) Snapshot() (nodedirectory.Snapshot, bool) {
 }
 
 func (directory *Directory) install(ctx context.Context, next nodedirectory.Snapshot) error {
-	now := directory.config.Now()
-	if !next.Usable(now, nodedirectory.DefaultGrace) {
+	if !next.Usable(directory.config.Now(), nodedirectory.DefaultGrace) {
 		return nodedirectory.ErrExpired
 	}
-	_, err := directory.commit(ctx, next, now.UTC())
-	return err
+	return directory.commit(ctx, next)
 }
 
-func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snapshot, refreshedAt time.Time) (Record, error) {
+func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snapshot) error {
 	var rejected error
 	record, err := directory.config.Cache.Update(ctx, func(previous Record) (Record, error) {
 		if err := nodedirectory.Compare(previous.Cursor, next.Cursor()); err != nil {
@@ -325,32 +280,24 @@ func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snaps
 			rejected = err
 			return Record{}, err
 		}
-		recordedRefresh := previous.RefreshedAt
-		if previous.Cursor != next.Cursor() {
-			recordedRefresh = refreshedAt
-		} else if !refreshedAt.IsZero() && (recordedRefresh.IsZero() || refreshedAt.Before(recordedRefresh) || refreshedAt.Sub(recordedRefresh) >= RefreshInterval) {
-			// Advance the persisted refresh marker only once per RefreshInterval on
-			// unchanged cursors so repeated alias lookups do not churn the cache file.
-			recordedRefresh = refreshedAt
-		}
-		return Record{Cursor: next.Cursor(), Envelope: next.Envelope(), Aliases: aliases, RefreshedAt: recordedRefresh}, nil
+		return Record{Cursor: next.Cursor(), Envelope: next.Envelope(), Aliases: aliases}, nil
 	})
 	if err != nil {
 		if rejected != nil {
-			return Record{}, rejected
+			return rejected
 		}
-		return Record{}, blocked(TrustStateUnwritable, err)
+		return blocked(TrustStateUnwritable, err)
 	}
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
 	if err := nodedirectory.Compare(directory.highest, next.Cursor()); err != nil {
-		return Record{}, err
+		return err
 	}
 	if directory.highest != record.Cursor {
 		directory.notifyChangeLocked()
 	}
 	directory.current, directory.highest = next, record.Cursor
-	return record, nil
+	return nil
 }
 
 // Refresh starts an active read or joins the pass already in flight.
@@ -366,6 +313,9 @@ func (directory *Directory) Refresh(ctx context.Context) error {
 func (directory *Directory) TriggerRefresh() {
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
+	if directory.config.RefreshMode == RefreshManual || !directory.hasRefreshSource() {
+		return
+	}
 	if directory.refreshing != nil || directory.failures != 0 || !directory.earliestTrigger.Before(directory.nextRefresh) {
 		return
 	}
@@ -493,13 +443,7 @@ func (directory *Directory) emitMirrorAttempt(now time.Time, read mirrorRead, st
 
 func (directory *Directory) run() {
 	defer close(directory.done)
-	directory.mu.Lock()
-	delay := time.Duration(0)
-	if !directory.nextRefresh.IsZero() {
-		delay = max(0, directory.nextRefresh.Sub(directory.config.Now()))
-	}
-	directory.mu.Unlock()
-	timer := time.NewTimer(delay)
+	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		select {

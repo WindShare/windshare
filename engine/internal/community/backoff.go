@@ -96,7 +96,7 @@ func (p peer) failureState(scope Scope, now time.Time) (probeBackoff, bool) {
 }
 
 func (p peer) warmBlocked(scope Scope, now time.Time) bool {
-	if scope.warmsRelay() && p.d.PublicRelay == serviceauthority.RelayAnonymous && p.relaySuppressed(now) {
+	if p.d.PublicRelay == serviceauthority.RelayAnonymous && p.relaySuppressed(now) {
 		return true
 	}
 	if b, ok := p.failureState(scope, now); ok && b.until.After(now) {
@@ -106,10 +106,8 @@ func (p peer) warmBlocked(scope Scope, now time.Time) bool {
 }
 
 func (p *peer) clearFailure(scope Scope) {
-	if scope.warmsRelay() {
-		p.relaySuppressedUntil = time.Time{}
-		p.relaySuppressedIssuedAt = 0
-	}
+	p.relaySuppressedUntil = time.Time{}
+	p.relaySuppressedIssuedAt = 0
 	if len(p.failures) == 0 {
 		return
 	}

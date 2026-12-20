@@ -7,7 +7,6 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/output"
 )
 
@@ -348,8 +347,6 @@ type DiscardResult struct {
 	Failure      *Failure
 	Err          error
 	CleanupError error
-	// The facade supplies a completed, bounded stream after native leases join.
-	Observations <-chan task.Observation
 }
 
 func (result DiscardResult) Successful() bool {
