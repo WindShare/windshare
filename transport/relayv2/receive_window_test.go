@@ -7,9 +7,21 @@ import (
 	"testing/synctest"
 
 	"github.com/windshare/windshare/core/framechannel"
+	"github.com/windshare/windshare/core/session/channeltest"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2/internal/receiveledger"
 )
+
+func TestReceiveWindowTransfersFrameOwnership(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		link := newTestLink(t.Context(), newScriptedSocket(), true)
+		defer link.stop(nil)
+		channel := link.installFixed(relaySessionID(81))
+		channeltest.CheckReceiveOwnership(t, channel, func(frame framechannel.Frame) error {
+			return channel.deliver(frame)
+		})
+	})
+}
 
 func TestBothRolesCoalesceConsumptionUntilWriterIsAvailable(t *testing.T) {
 	const burstFrames = 16

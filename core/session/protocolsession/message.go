@@ -80,12 +80,11 @@ var messageDecMode = func() cbor.DecMode {
 // because catalog, revision, and block schemas belong to their business modules.
 // For MessageBlockFragment, Body returns the complete binary fragment plaintext.
 type Message struct {
-	operationID     OperationID
-	kind            MessageKind
-	hasID           bool
-	bodyOffset      int
-	plaintext       []byte
-	fragmentPayload []byte
+	operationID OperationID
+	kind        MessageKind
+	hasID       bool
+	bodyOffset  int
+	plaintext   plaintextView
 }
 
 func (m Message) Kind() MessageKind { return m.kind }
@@ -94,74 +93,26 @@ func (m Message) OperationID() (OperationID, bool) {
 	return m.operationID, m.hasID
 }
 
-func (m Message) bodyBytes() []byte { return m.plaintext[m.bodyOffset:] }
+func (m Message) body() plaintextView { return m.plaintext.suffix(m.bodyOffset) }
 
-func (m Message) Body() []byte {
-	if len(m.fragmentPayload) == 0 {
-		return bytes.Clone(m.bodyBytes())
-	}
-	header := m.bodyBytes()
-	out := make([]byte, len(header)+len(m.fragmentPayload))
-	copy(out, header)
-	copy(out[len(header):], m.fragmentPayload)
-	return out
-}
+func (m Message) Body() []byte { return m.body().clone() }
 
 // BodyLen returns the length of the authenticated message body without copying.
-func (m Message) BodyLen() int { return len(m.plaintext) - m.bodyOffset + len(m.fragmentPayload) }
+func (m Message) BodyLen() int { return m.PlaintextLen() - m.bodyOffset }
 
 // CopyBodyAt copies authenticated body bytes starting at offset into dst without
-// exposing the Message's internal backing slice.
+// exposing the Message's internal backing slices.
 func (m Message) CopyBodyAt(dst []byte, offset int) int {
-	total := m.BodyLen()
-	if offset < 0 || offset >= total || len(dst) == 0 {
-		return 0
-	}
-	if len(m.fragmentPayload) == 0 {
-		return copy(dst, m.bodyBytes()[offset:])
-	}
-	header := m.bodyBytes()
-	copied := 0
-	if offset < len(header) {
-		copied = copy(dst, header[offset:])
-		if copied == len(dst) {
-			return copied
-		}
-		offset = 0
-	} else {
-		offset -= len(header)
-	}
-	return copied + copy(dst[copied:], m.fragmentPayload[offset:])
+	return m.body().copyAt(dst, offset)
 }
 
-// BodyEqualAt reports whether the len(target) authenticated body bytes starting
-// at offset equal target, without exposing or copying the backing slice. The
-// body may extend past offset+len(target); only those len(target) bytes are
-// compared.
+// BodyEqualAt compares exactly len(target) authenticated bytes at offset.
 func (m Message) BodyEqualAt(offset int, target []byte) bool {
-	total := m.BodyLen()
-	if offset < 0 || offset > total || len(target) > total-offset {
-		return false
-	}
-	if len(m.fragmentPayload) == 0 {
-		return bytes.Equal(m.bodyBytes()[offset:offset+len(target)], target)
-	}
-	header := m.bodyBytes()
-	if offset < len(header) {
-		headLen := min(len(target), len(header)-offset)
-		if !bytes.Equal(header[offset:offset+headLen], target[:headLen]) {
-			return false
-		}
-		target = target[headLen:]
-		offset = 0
-	} else {
-		offset -= len(header)
-	}
-	return bytes.Equal(m.fragmentPayload[offset:offset+len(target)], target)
+	return m.body().equalAt(offset, target)
 }
 
 // PlaintextLen returns the length of the validated wire plaintext without copying.
-func (m Message) PlaintextLen() int { return len(m.plaintext) + len(m.fragmentPayload) }
+func (m Message) PlaintextLen() int { return m.plaintext.len() }
 
 // CanSeal covers envelope framing only. Fragment geometry and control schemas
 // are validated by their respective consumers.
@@ -231,7 +182,7 @@ func NewMessage(kind MessageKind, operationID *OperationID, body []byte) (Messag
 		operationID: id,
 		hasID:       hasID,
 		bodyOffset:  len(plaintext) - len(body),
-		plaintext:   plaintext,
+		plaintext:   plaintextView{first: plaintext},
 	}, nil
 }
 
@@ -266,7 +217,7 @@ func decodeMessage(plaintext []byte, ownership plaintextOwnership) (Message, err
 		if ownership != ownedPlaintext {
 			plaintext = bytes.Clone(plaintext)
 		}
-		return ownedFragmentMessage(operationID, plaintext), nil
+		return fragmentMessage(operationID, plaintextView{first: plaintext}), nil
 	}
 
 	var fields map[uint64]cbor.RawMessage
@@ -290,7 +241,7 @@ func decodeMessage(plaintext []byte, ownership plaintextOwnership) (Message, err
 	if err != nil {
 		return Message{}, err
 	}
-	if !bytes.Equal(message.plaintext, plaintext) {
+	if !bytes.Equal(message.plaintext.contiguous(nil), plaintext) {
 		return Message{}, ErrNonCanonicalMessage
 	}
 	return message, nil
@@ -302,13 +253,7 @@ func EncodeMessage(message Message) ([]byte, error) {
 	if !message.CanSeal() {
 		return nil, ErrInvalidMessage
 	}
-	if len(message.fragmentPayload) == 0 {
-		return bytes.Clone(message.plaintext), nil
-	}
-	out := make([]byte, len(message.plaintext)+len(message.fragmentPayload))
-	copy(out, message.plaintext)
-	copy(out[len(message.plaintext):], message.fragmentPayload)
-	return out, nil
+	return message.plaintext.clone(), nil
 }
 
 // FragmentSource shares an encoded object across recipients without exposing
@@ -355,10 +300,8 @@ func (s FragmentSource) Message(header []byte, start, end int) (Message, error) 
 	if err != nil {
 		return Message{}, err
 	}
-	owned := make([]byte, len(header)+len(payload))
-	copy(owned, header)
-	copy(owned[len(header):], payload)
-	return ownedFragmentMessage(operationID, owned), nil
+	owned := plaintextView{first: header, second: payload}.clone()
+	return fragmentMessage(operationID, plaintextView{first: owned}), nil
 }
 
 // BorrowedMessage builds a block-fragment Message that clones header and
@@ -370,16 +313,10 @@ func (s FragmentSource) BorrowedMessage(header []byte, start, end int) (Message,
 	if err != nil {
 		return Message{}, err
 	}
-	return Message{
-		kind:            MessageBlockFragment,
-		operationID:     operationID,
-		hasID:           true,
-		plaintext:       bytes.Clone(header),
-		fragmentPayload: payload,
-	}, nil
+	return fragmentMessage(operationID, plaintextView{first: bytes.Clone(header), second: payload}), nil
 }
 
-func ownedFragmentMessage(operationID OperationID, plaintext []byte) Message {
+func fragmentMessage(operationID OperationID, plaintext plaintextView) Message {
 	return Message{kind: MessageBlockFragment, operationID: operationID, hasID: true, plaintext: plaintext}
 }
 
@@ -483,7 +420,6 @@ func validateCBORValue(value any) error {
 }
 
 func (m Message) OperationFingerprint(direction Direction) [sha256.Size]byte {
-	body := m.bodyBytes()
 	preimage := make([]byte, 0, 2+OperationIDBytes+m.BodyLen())
 	preimage = append(preimage, byte(direction), byte(m.kind))
 	if m.hasID {
@@ -491,11 +427,7 @@ func (m Message) OperationFingerprint(direction Direction) [sha256.Size]byte {
 	} else {
 		preimage = append(preimage, make([]byte, OperationIDBytes)...)
 	}
-	preimage = append(preimage, body...)
-	if len(m.fragmentPayload) > 0 {
-		preimage = append(preimage, m.fragmentPayload...)
-	}
-	return sha256.Sum256(preimage)
+	return sha256.Sum256(m.body().appendTo(preimage))
 }
 
 func (kind MessageKind) Valid() bool {

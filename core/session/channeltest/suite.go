@@ -95,13 +95,7 @@ func Run(t *testing.T, factory Factory) {
 		require(t, !gotOutbound.Terminal && bytes.Equal(gotOutbound.Frame, wantOutbound),
 			"outbound frame changed after caller reused its buffer")
 
-		inbound := patternedFrame(0x36, 257)
-		wantInbound := append(framechannel.Frame(nil), inbound...)
-		err = fixture.Deliver(inbound)
-		require(t, err == nil, "deliver ownership frame: %v", err)
-		mutate(inbound)
-		require(t, bytes.Equal(receiveFrame(t, fixture.Channel), wantInbound),
-			"inbound frame changed after peer reused its buffer")
+		CheckReceiveOwnership(t, fixture.Channel, fixture.Deliver)
 
 		terminal := patternedFrame(0x37, 64)
 		wantTerminal := append(framechannel.Frame(nil), terminal...)
@@ -283,6 +277,30 @@ func Run(t *testing.T, factory Factory) {
 		require(t, fixture.Channel.Send(context.Background(), framechannel.Frame{1}) != nil,
 			"Send succeeded after remote close")
 	})
+}
+
+// CheckReceiveOwnership covers the receive contract independently so adapters
+// with their own admission and shutdown fixtures can use the same checks.
+func CheckReceiveOwnership(t *testing.T, channel framechannel.Channel, deliver func(framechannel.Frame) error) {
+	t.Helper()
+	input := patternedFrame(0x36, 257)
+	want := bytes.Clone(input)
+	err := deliver(input)
+	require(t, err == nil, "first inbound delivery: %v", err)
+	mutate(input)
+	first := receiveFrame(t, channel)
+	require(t, bytes.Equal(first, want), "inbound frame changed after peer reused its buffer")
+
+	// A lane may decrypt a frame in place and retain it across later receives.
+	clear(first)
+	wantSecond := bytes.Clone(input)
+	err = deliver(input)
+	require(t, err == nil, "second inbound delivery: %v", err)
+	second := receiveFrame(t, channel)
+	require(t, bytes.Equal(second, wantSecond), "receiver mutation changed a later frame")
+	require(t, bytes.Equal(first, make([]byte, len(first))), "transport reused a delivered frame")
+	mutate(second)
+	require(t, bytes.Equal(input, wantSecond), "receiver mutation changed the peer buffer")
 }
 
 func openFixture(t *testing.T, factory Factory) Fixture {

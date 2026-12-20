@@ -276,6 +276,38 @@ func TestLaneWriterTerminalPreemptsQueuedAndRejectsSubsequentSends(t *testing.T)
 	wg.Wait()
 }
 
+func TestWriterDropsBorrowedBlockBeforeTransportWait(t *testing.T) {
+	// A caller can cancel after sealing while the lane is still waiting for
+	// capacity. Even a short last fragment would then keep its whole block live.
+	header := []byte{protocolsession.FragmentCodecVersion, byte(protocolsession.MessageBlockFragment), 1, 0}
+	header = protocolsession.OperationID(1).AppendBigEndian(header)
+	source := protocolsession.BorrowFragmentSource(make([]byte, framechannel.MaxFrameSize))
+	tail, err := source.BorrowedMessage(header, source.Len()-1, source.Len())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := prepareWriteEntry(writeClassData, tail, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := &scriptedSendChannel{
+		started: make(chan struct{}),
+		onSend: func(context.Context) error {
+			if entry.message.PlaintextLen() != 0 {
+				t.Fatal("in-flight write still retains the plaintext during transport send")
+			}
+			return io.ErrClosedPipe
+		},
+	}
+	writer, err := New(channel, &passThroughSealer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.deliver(t.Context(), entry); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("transport failure = %v", err)
+	}
+}
+
 func TestLaneWriterDeliveryErrorWrapsSealAndSendFailures(t *testing.T) {
 	t.Run("seal failure", func(t *testing.T) {
 		base, peer := newMemoryChannelPair()

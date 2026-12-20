@@ -142,51 +142,20 @@ func (s *EnvelopeSealer) NextSequence() (uint64, error) {
 	return s.next, nil
 }
 
-// SealMessage seals a validated Message directly from its immutable plaintext
-// buffer(s) without an intermediate EncodeMessage clone.
+// SealMessage avoids an intermediate EncodeMessage clone.
 func (s *EnvelopeSealer) SealMessage(message Message) (SealedEnvelope, error) {
 	if !message.CanSeal() {
 		return SealedEnvelope{}, ErrInvalidMessage
 	}
-	if len(message.fragmentPayload) > 0 {
-		return s.sealParts(message.plaintext, message.fragmentPayload)
-	}
-	return s.Seal(message.plaintext)
-}
-
-func (s *EnvelopeSealer) sealParts(header, payload []byte) (SealedEnvelope, error) {
-	if len(header) > MaxEnvelopePlaintextBytes || len(payload) > MaxEnvelopePlaintextBytes-len(header) {
-		return SealedEnvelope{}, ErrEnvelopeTooLarge
-	}
-	plainLen := len(header) + len(payload)
-	frameSize, err := EnvelopeFrameSize(plainLen)
-	if err != nil {
-		return SealedEnvelope{}, err
-	}
-	sequence, err := s.NextSequence()
-	if err != nil {
-		return SealedEnvelope{}, err
-	}
-	ciphertextLength := uint32(plainLen + s.aead.Overhead())
-	frame := make([]byte, frameSize)
-	frame[0] = WireVersion
-	frame[1] = byte(s.binding.Direction)
-	binary.BigEndian.PutUint64(frame[4:12], sequence)
-	binary.BigEndian.PutUint32(frame[12:16], ciphertextLength)
-	copy(frame[16:EnvelopeHeaderBytes], s.nonce[:])
-	plaintext := frame[EnvelopeHeaderBytes : EnvelopeHeaderBytes+plainLen]
-	copy(plaintext, header)
-	copy(plaintext[len(header):], payload)
-	aad := envelopeAAD(s.binding, sequence, ciphertextLength)
-	// plaintext[:0] overlaps plaintext at offset 0 and has exact capacity
-	// len(plaintext) + EnvelopeTagBytes (s.aead.Overhead()) within frame.
-	s.aead.Seal(plaintext[:0], s.nonce[:], plaintext, aad)
-	s.advance(sequence)
-	return SealedEnvelope{Sequence: sequence, Frame: frame}, nil
+	return s.seal(message.plaintext)
 }
 
 func (s *EnvelopeSealer) Seal(plaintext []byte) (SealedEnvelope, error) {
-	frameSize, err := EnvelopeFrameSize(len(plaintext))
+	return s.seal(plaintextView{first: plaintext})
+}
+
+func (s *EnvelopeSealer) seal(plaintext plaintextView) (SealedEnvelope, error) {
+	frameSize, err := EnvelopeFrameSize(plaintext.len())
 	if err != nil {
 		return SealedEnvelope{}, err
 	}
@@ -194,15 +163,20 @@ func (s *EnvelopeSealer) Seal(plaintext []byte) (SealedEnvelope, error) {
 	if err != nil {
 		return SealedEnvelope{}, err
 	}
-	ciphertextLength := uint32(len(plaintext) + s.aead.Overhead())
-	frame := make([]byte, EnvelopeHeaderBytes, frameSize)
+	frame := make([]byte, frameSize)
+	dst := frame[EnvelopeHeaderBytes:]
+	ciphertextLength := uint32(len(dst))
 	frame[0] = WireVersion
 	frame[1] = byte(s.binding.Direction)
 	binary.BigEndian.PutUint64(frame[4:12], sequence)
 	binary.BigEndian.PutUint32(frame[12:16], ciphertextLength)
 	copy(frame[16:EnvelopeHeaderBytes], s.nonce[:])
 	aad := envelopeAAD(s.binding, sequence, ciphertextLength)
-	frame = s.aead.Seal(frame, s.nonce[:], plaintext, aad)
+
+	// Fixed-tag GCM has room for the entire result in dst. Split fragments
+	// reuse it in place, while contiguous sources remain read-only and disjoint.
+	src := plaintext.contiguous(dst)
+	s.aead.Seal(dst[:0], s.nonce[:], src, aad)
 	s.advance(sequence)
 	return SealedEnvelope{Sequence: sequence, Frame: frame}, nil
 }

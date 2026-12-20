@@ -417,8 +417,14 @@ func TestSealMessageAndOpenMessageParityAndErrorWrapping(t *testing.T) {
 	header[1] = byte(MessageBlockFragment)
 	header[2] = 1
 	OperationID(42).PutBigEndian(header[4:12])
-	source := BorrowFragmentSource(bytes.Repeat([]byte{0x5a}, 1024))
+	// Fill the entire frame so the borrowed payload and the tag share exactly
+	// the available space, even when switching layouts on the same lane.
+	source := BorrowFragmentSource(bytes.Repeat([]byte{0x5a}, MaxEnvelopePlaintextBytes-len(header)))
 	fragMsg, err := source.Message(header, 0, source.Len())
+	if err != nil {
+		t.Fatal(err)
+	}
+	borrowed, err := source.BorrowedMessage(header, 0, source.Len())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +438,7 @@ func TestSealMessageAndOpenMessageParityAndErrorWrapping(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, msg := range []Message{fragMsg, ctrlMsg} {
+	for _, msg := range []Message{fragMsg, ctrlMsg, borrowed} {
 		sealedDirect, err := sealerDirect.SealMessage(msg)
 		if err != nil {
 			t.Fatalf("SealMessage kind=%d: %v", msg.Kind(), err)
@@ -455,6 +461,10 @@ func TestSealMessageAndOpenMessageParityAndErrorWrapping(t *testing.T) {
 		if opened.Sequence != sealedDirect.Sequence || opened.Message.Kind() != msg.Kind() || !bytes.Equal(opened.Message.Body(), msg.Body()) {
 			t.Fatalf("opened message mismatch for kind=%d", msg.Kind())
 		}
+	}
+
+	if !borrowed.BodyEqualAt(0, fragMsg.Body()) {
+		t.Fatal("sealing changed the shared fragment source")
 	}
 
 	// Corrupted ciphertext wraps ErrEnvelopeRejected.
@@ -507,12 +517,18 @@ func TestFragmentSourceBorrowedMessageAndSealParity(t *testing.T) {
 	if !ok || gotOp != wantOp {
 		t.Fatalf("operationID=%v ok=%t want=%v", gotOp, ok, wantOp)
 	}
-	if !bytes.Equal(borrowed.Body(), combined) {
+	body := borrowed.Body()
+	if !bytes.Equal(body, combined) {
 		t.Fatal("Body mismatch")
 	}
 	enc, err := EncodeMessage(borrowed)
 	if err != nil || !bytes.Equal(enc, combined) {
 		t.Fatalf("EncodeMessage err=%v match=%t", err, bytes.Equal(enc, combined))
+	}
+	clear(body)
+	clear(enc)
+	if !borrowed.BodyEqualAt(0, combined) {
+		t.Fatal("caller-owned copies alias the borrowed fragment")
 	}
 	for _, dir := range []Direction{DirectionSenderToReceiver, DirectionReceiverToSender} {
 		if borrowed.OperationFingerprint(dir) != copied.OperationFingerprint(dir) {
@@ -689,8 +705,11 @@ func TestOpenOwnedAndOpenMessageOwnedParityAndFailure(t *testing.T) {
 			!bytes.Equal(ownedOpened.Message.Body(), refOpened.Message.Body()) {
 			t.Fatalf("OpenMessageOwned mismatch for kind=%d", msg.Kind())
 		}
-		if msg.Kind() == MessageBlockFragment && cap(ownedOpened.Message.plaintext) != len(ownedOpened.Message.plaintext) {
-			t.Fatalf("fragment plaintext cap=%d != len=%d", cap(ownedOpened.Message.plaintext), len(ownedOpened.Message.plaintext))
+		if msg.Kind() == MessageBlockFragment {
+			plaintext := ownedOpened.Message.plaintext.contiguous(nil)
+			if cap(plaintext) != len(plaintext) {
+				t.Fatalf("fragment plaintext cap=%d != len=%d", cap(plaintext), len(plaintext))
+			}
 		}
 	}
 
