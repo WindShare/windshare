@@ -5,6 +5,12 @@ use windshare_relay_access::entitlement::Class;
 const ISSUER: Issuer = [7; 32];
 const ACCOUNT: AccountId = [1; 16];
 
+impl PriorityLedger {
+    fn classify(&mut self, policy: SchedulingPolicy, second: u64) -> SchedulingDecision {
+        self.classify_at(policy, Duration::from_secs(second))
+    }
+}
+
 fn policy(day: u64, version: u64, seconds: u64) -> SchedulingPolicy {
     SchedulingPolicy::Account {
         issuer: ISSUER,
@@ -205,6 +211,116 @@ fn successive_remote_charges_can_cover_separate_local_batches() {
     ledger.observe_status(ISSUER, 2, vec![(ACCOUNT, 0)]);
     ledger.finish(ISSUER, 2);
     assert_eq!(ledger.classify(second, 90).class(), Class::Standard);
+}
+
+#[test]
+fn delayed_service_has_the_same_exhaustion_boundary_across_refresh_and_receipt_orders() {
+    for refresh_first in [false, true] {
+        for settle_first in [false, true] {
+            let mut ledger = PriorityLedger::default();
+            ledger.bind(ISSUER);
+            ledger.classify(policy(0, 1, 30), 0);
+            let peer = policy(0, 2, 11);
+            // The first 19 seconds are common to both nodes. Our next turn
+            // confirms the entire 20s interval, possibly after the peer refresh.
+            if refresh_first {
+                ledger.classify(peer, 21);
+            }
+            debit(&mut ledger, 2_000, 22_000);
+            assert_eq!(ledger.classify(peer, 22).class(), Class::Priority);
+            let batch = || Dispatch::from_records(1, 1, &[record(2_000, 22_000)]);
+            ledger.dispatch(ISSUER, batch());
+            let current = if settle_first {
+                ledger.observe_status(ISSUER, 1, vec![(ACCOUNT, 0)]);
+                policy(0, 3, 10)
+            } else {
+                peer
+            };
+            assert_eq!(ledger.classify(current, 22).class(), Class::Priority);
+            debit(&mut ledger, 22_000, 31_999);
+            ledger.dispatch(ISSUER, batch());
+            assert_eq!(ledger.classify(current, 31).class(), Class::Priority);
+            debit(&mut ledger, 31_999, 32_000);
+            assert_eq!(
+                ledger.classify(current, 32),
+                SchedulingDecision::LocalPriorityExhausted
+            );
+            // A covering status and the eventual receipt must retire the full
+            // 20s report only once, leaving all 10s earned in flight reserved.
+            ledger.finish(ISSUER, 1);
+            assert_eq!(
+                ledger.classify(policy(0, 3, 10), 32).class(),
+                Class::Standard
+            );
+        }
+    }
+}
+
+#[test]
+fn each_decrease_can_only_cover_new_gaps_before_its_own_cutoff() {
+    let mut ledger = PriorityLedger::default();
+    ledger.bind(ISSUER);
+    ledger.classify(policy(0, 1, 30), 0);
+    // The first drop exceeds the pending service. A subsequent refresh
+    // cannot roll its unused portion into a later rotation.
+    ledger.classify_at(policy(0, 2, 15), Duration::from_millis(15_750));
+    let later = policy(0, 3, 12);
+    ledger.classify(later, 22);
+    debit(&mut ledger, 14_250, 15_000);
+    debit(&mut ledger, 14_250, 16_000);
+    debit(&mut ledger, 15_000, 30_749);
+    // Of 16.499s, 1.5s predates the first cutoff and 3s uses the second.
+    assert_eq!(ledger.classify(later, 30).class(), Class::Priority);
+    debit(&mut ledger, 30_749, 30_750);
+    assert_eq!(
+        ledger.classify(later, 30),
+        SchedulingDecision::LocalPriorityExhausted
+    );
+}
+
+#[test]
+fn a_receipt_and_peer_drop_share_one_offset_across_a_late_rotation() {
+    let mut ledger = PriorityLedger::default();
+    ledger.bind(ISSUER);
+    ledger.classify(policy(0, 1, 30), 0);
+    debit(&mut ledger, 2_000, 7_000);
+    ledger.dispatch(
+        ISSUER,
+        Dispatch::from_records(1, 1, &[record(2_000, 7_000)]),
+    );
+    ledger.finish(ISSUER, 1);
+    // The first 5s settle our report. Only 14s of this drop can offset
+    // the delayed service, even though the later snapshot is unchanged.
+    let peer = policy(0, 2, 11);
+    ledger.classify(peer, 22);
+    ledger.classify(peer, 23);
+    debit(&mut ledger, 7_000, 31_999);
+    assert_eq!(ledger.classify(peer, 31).class(), Class::Priority);
+    debit(&mut ledger, 31_999, 32_000);
+    assert_eq!(
+        ledger.classify(peer, 32),
+        SchedulingDecision::LocalPriorityExhausted
+    );
+}
+
+#[test]
+fn unused_overlap_expires_on_clock_rollback_or_a_new_day() {
+    for day in [0, 1] {
+        let mut ledger = PriorityLedger::default();
+        ledger.bind(ISSUER);
+        ledger.classify(policy(0, 1, 30), 0);
+        let reduced = policy(0, 2, 10);
+        ledger.classify(reduced, 25);
+        let start = day * DAY_SECONDS + 5;
+        let current = policy(day, 2, 10);
+        ledger.expire(start);
+        assert_eq!(ledger.classify(current, start).class(), Class::Priority);
+        debit(&mut ledger, start * 1_000, (start + 10) * 1_000);
+        assert_eq!(
+            ledger.classify(current, start + 10),
+            SchedulingDecision::LocalPriorityExhausted
+        );
+    }
 }
 
 #[test]

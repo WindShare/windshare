@@ -12,7 +12,10 @@ impl Governor {
         state.ledger.bind(self.usage.reporting_issuer().unwrap());
         state
             .ledger
-            .classify(self.access.classifier()(attribution), now)
+            .classify_at(
+                self.access.classifier()(attribution),
+                Duration::from_secs(now),
+            )
             .class()
     }
 

@@ -168,15 +168,15 @@ impl Governor {
     ) -> Option<LaneLease> {
         let mut state = self.state.lock().expect("governor");
         let policy = self.access.classifier()(attribution);
-        let now = super::now().unsigned_abs();
-        let decision = state.ledger.classify(policy, now);
+        let utc = Sample::now(Instant::now()).utc;
+        let decision = state.ledger.classify_at(policy, utc);
         let key = Key::from(flow.session());
         let id = state.register(key, attribution, decision.class(), wake, window)?;
         drop(state);
         if let Principal::Account { issuer, account } = attribution.principal(key.0) {
             tracing::debug!(
                 event = "governor_lane_registered",
-                ?issuer, ?account, lane = id, applied_at = now,
+                ?issuer, ?account, lane = id, applied_at = utc.as_secs(),
                 authority_allowance = ?decision.authority_allowance(),
                 effective_class = ?decision.class(),
                 reason = decision.reason(),
@@ -250,7 +250,7 @@ impl Governor {
             state.ledger.bind(issuer);
             (issuer, sample)
         });
-        let changes = state.refresh_classes(&self.access, sample.utc.as_secs());
+        let changes = state.refresh_classes_at(&self.access, sample.utc);
         before_grant(state);
         state.grant_pending(caller, sample.monotonic, meter);
         changes

@@ -73,6 +73,89 @@ impl Writer {
 }
 
 #[test]
+fn a_peer_refresh_mid_rotation_keeps_the_writer_in_priority() {
+    use windshare_relay_access::entitlement::Entitlement;
+    const INITIAL_SECONDS: u64 = 30;
+    const REPORTED_SECONDS: u64 = 19;
+    const FIRST_TURN_MS: u64 = 2_000;
+    const REMOTE_REFRESH_MS: u64 = FIRST_TURN_MS + REPORTED_SECONDS * 1_000;
+    const NEXT_TURN_MS: u64 = 22_000;
+    const FRAME_BYTES: u64 = 65_536;
+    let start = Instant::now();
+    let mut state = paced(start, FRAME_BYTES / 2);
+    let writers = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|id| writer(&mut state, id));
+    let access = Service::default();
+    let update = |id, version, seconds, now| {
+        let snapshot = Entitlement {
+            day: 0,
+            version,
+            valid_until: now + 300,
+            remaining_bytes: 1_000_000_000,
+            remaining_priority_seconds: seconds,
+        };
+        assert!(access.refresh(ISSUER, [id; 16], snapshot, now));
+    };
+    for id in 1..=10 {
+        update(id, 1, INITIAL_SECONDS, START_MS / 1_000);
+    }
+    let usage = Collector::default();
+    usage.configure(ISSUER);
+    let governor = Governor::new(access.clone(), usage);
+    let mut turns = Vec::new();
+    let step = usize::try_from(TICK.as_millis()).unwrap();
+    for ms in (0..=NEXT_TURN_MS).step_by(step) {
+        let at = sample(start, ms);
+        if ms == REMOTE_REFRESH_MS {
+            // Another relay reported [2s, 21s) before the next local turn.
+            update(1, 2, INITIAL_SECONDS - REPORTED_SECONDS, at.utc.as_secs());
+        }
+        governor.schedule_locked(&mut state, None, at, |state| {
+            for w in &writers {
+                state.offer(w.lane, std::iter::repeat(FRAME_BYTES), at.monotonic);
+            }
+        });
+        for w in &writers {
+            while let Some((lane, _)) = state.take(w.id()) {
+                if lane == writers[0].lane {
+                    turns.push(ms);
+                }
+            }
+        }
+    }
+    assert_eq!(turns, [FIRST_TURN_MS, NEXT_TURN_MS]);
+    let at = sample(start, NEXT_TURN_MS);
+    let spans = state.checkpoint_priority(at);
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|span| span.account == [1; 16])
+            .map(|span| span.end_ms - span.start_ms)
+            .sum::<u64>(),
+        NEXT_TURN_MS - FIRST_TURN_MS
+    );
+    // A truncated refresh timestamp would lose the subsecond part of START_MS.
+    // Spend all but 1ms of the actual remaining 10s, then the final millisecond.
+    let mut start_ms = START_MS + NEXT_TURN_MS;
+    let exhaustion_ms = START_MS + FIRST_TURN_MS + INITIAL_SECONDS * 1_000;
+    for (end_ms, class) in [
+        (exhaustion_ms - 1, Class::Priority),
+        (exhaustion_ms, Class::Standard),
+    ] {
+        state.ledger.debit(
+            PrioritySpan {
+                account: [1; 16],
+                start_ms,
+                end_ms,
+            },
+            &mut Vec::new(),
+        );
+        state.refresh_classes_at(&access, Duration::from_millis(end_ms));
+        assert_eq!(state.lane_class(writers[0].lane), class);
+        start_ms = end_ms;
+    }
+}
+
+#[test]
 fn simultaneous_writers_keep_their_service_across_socket_completions() {
     check_writes(FRAME, FORWARD, 2_000, WRITE_US, TICK);
     check_writes(FRAME, REVERSE, 500, WRITE_US, TICK);

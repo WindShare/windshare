@@ -2,11 +2,14 @@
 //! a receipt can settle, without changing the scheduling estimate.
 use super::{PrioritySpan, SchedulingDecision};
 use crate::node::access::SchedulingPolicy;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 use windshare_relay_access::{
     AccountId, Issuer,
     entitlement::{Allowance, DAY_SECONDS},
-    usage::{DAY_MILLIS, MILLIS_PER_SECOND, UsageRecord},
+    usage::{DAY_MILLIS, DayIntervalMs, MAX_RECORD_INTERVALS, MILLIS_PER_SECOND, UsageRecord},
 };
 
 #[path = "service_coverage.rs"]
@@ -15,6 +18,66 @@ use service_coverage::Coverage;
 
 type AccountDay = (AccountId, u64);
 
+// Entitlements report a balance, not the peer's intervals. Treat a decrease
+// as possible overlap only for service already elapsed when we observed it.
+// Separate cutoffs prevent a later refresh from extending an older decrease.
+struct BalanceDrop {
+    before_ms: u32,
+    unmatched_ms: u64,
+}
+
+#[derive(Default)]
+struct PendingOverlap(VecDeque<BalanceDrop>);
+
+impl PendingOverlap {
+    fn observe(&mut self, utc: Duration, unmatched_ms: u64) {
+        if unmatched_ms == 0 && self.0.is_empty() {
+            return;
+        }
+        let before_ms = u32::try_from(utc.as_millis() % u128::from(DAY_MILLIS))
+            .expect("UTC millisecond within day");
+        // A clock rollback cannot carry an old cutoff into new service.
+        while self.0.back().is_some_and(|drop| drop.before_ms > before_ms) {
+            self.0.pop_back();
+        }
+        if unmatched_ms == 0 || before_ms == 0 {
+            return;
+        }
+        if let Some(last) = self.0.back_mut()
+            && last.before_ms == before_ms
+        {
+            last.unmatched_ms += unmatched_ms;
+            return;
+        }
+        // Bound speculative history like the local coverage index. Losing an
+        // old estimate cannot discard usage or extend a discount into the future.
+        if self.0.len() == MAX_RECORD_INTERVALS {
+            self.0.pop_front();
+        }
+        self.0.push_back(BalanceDrop {
+            before_ms,
+            unmatched_ms,
+        });
+    }
+
+    fn consume(&mut self, DayIntervalMs(start, end): DayIntervalMs) -> u64 {
+        let mut cursor = start;
+        while let Some(drop) = self.0.front_mut() {
+            let eligible = end.min(drop.before_ms).saturating_sub(cursor);
+            let matched = u64::from(eligible).min(drop.unmatched_ms);
+            cursor += u32::try_from(matched).expect("bounded by service interval");
+            drop.unmatched_ms -= matched;
+            if drop.unmatched_ms == 0 || end >= drop.before_ms {
+                self.0.pop_front();
+            }
+            if cursor == end {
+                break;
+            }
+        }
+        u64::from(cursor - start)
+    }
+}
+
 #[derive(Default)]
 struct Estimate {
     version: u64,
@@ -22,18 +85,18 @@ struct Estimate {
     unsettled_ms: u64,
     reserved_ms: u64,
     coverage: Coverage,
+    pending_overlap: PendingOverlap,
 }
 
 impl Estimate {
-    fn refresh(&mut self, version: u64, remaining_seconds: u64) {
+    fn refresh(&mut self, version: u64, remaining_seconds: u64, utc: Duration) {
         let remaining_ms = remaining_seconds.saturating_mul(MILLIS_PER_SECOND);
-        // A peer can report the same service before our batch leaves the node.
-        // Each decrease can offset only the reservation already held at refresh.
         let decrease_ms = self.authority_ms.saturating_sub(remaining_ms);
-        self.reserved_ms = self
-            .reserved_ms
-            .saturating_sub(decrease_ms)
-            .min(self.unsettled_ms);
+        // The existing reservation has first claim, including a batch whose
+        // receipt arrived with this balance. Only the excess can cover late turns.
+        let matched_ms = decrease_ms.min(self.reserved_ms);
+        self.pending_overlap.observe(utc, decrease_ms - matched_ms);
+        self.reserved_ms = (self.reserved_ms - matched_ms).min(self.unsettled_ms);
         self.authority_ms = remaining_ms;
         self.version = version;
     }
@@ -42,9 +105,16 @@ impl Estimate {
         self.reserved_ms >= self.authority_ms
     }
 
-    const fn debit(&mut self, duration_ms: u64) {
+    fn debit(&mut self, interval: DayIntervalMs, mut publish: impl FnMut(DayIntervalMs)) {
+        // Only newly published gaps can consume overlap. The authority still
+        // needs their full duration for interval union and receipt matching.
+        let mut matched_ms = 0;
+        let duration_ms = self.coverage.record(interval, |gap| {
+            matched_ms += self.pending_overlap.consume(gap);
+            publish(gap);
+        });
         self.unsettled_ms += duration_ms;
-        self.reserved_ms += duration_ms;
+        self.reserved_ms += duration_ms - matched_ms;
     }
 
     const fn settle(&mut self, duration_ms: u64) {
@@ -188,6 +258,9 @@ pub(super) struct Exhaustion {
     day: u64,
     version: u64,
     estimated_at_ms: u64,
+    authority_ms: u64,
+    reserved_ms: u64,
+    unsettled_ms: u64,
 }
 
 impl Exhaustion {
@@ -197,6 +270,8 @@ impl Exhaustion {
             issuer = ?self.issuer, account = ?self.account,
             day = self.day, version = self.version,
             estimated_at_ms = self.estimated_at_ms,
+            authority_ms = self.authority_ms, reserved_ms = self.reserved_ms,
+            unsettled_ms = self.unsettled_ms,
         );
     }
 }
@@ -225,8 +300,12 @@ impl PriorityLedger {
         }
     }
 
-    pub(super) fn classify(&mut self, policy: SchedulingPolicy, now: u64) -> SchedulingDecision {
-        let (class, allowance) = policy.class(now);
+    pub(super) fn classify_at(
+        &mut self,
+        policy: SchedulingPolicy,
+        utc: Duration,
+    ) -> SchedulingDecision {
+        let (class, allowance) = policy.class(utc.as_secs());
         let Some(allowance) = allowance else {
             return SchedulingDecision::Fixed(class);
         };
@@ -240,7 +319,7 @@ impl PriorityLedger {
             && let Some(balance) = snapshot.balance
         {
             let estimate = self.accounts.entry((account, snapshot.day)).or_default();
-            estimate.refresh(snapshot.version, balance.remaining_priority_seconds);
+            estimate.refresh(snapshot.version, balance.remaining_priority_seconds, utc);
             if allowance == Allowance::Available && estimate.exhausted() {
                 return SchedulingDecision::LocalPriorityExhausted;
             }
@@ -252,7 +331,7 @@ impl PriorityLedger {
         let account = span.account;
         for (day, interval) in span.intervals() {
             let offset = day * DAY_MILLIS;
-            let mut publish = |range: windshare_relay_access::usage::DayIntervalMs| {
+            let mut publish = |range: DayIntervalMs| {
                 PrioritySpan {
                     account,
                     start_ms: offset + u64::from(range.0),
@@ -266,9 +345,8 @@ impl PriorityLedger {
             }
             let key = (account, day);
             let estimate = self.accounts.entry(key).or_default();
-            let delta = estimate.coverage.record(interval, publish);
             let was_exhausted = estimate.exhausted();
-            estimate.debit(delta);
+            estimate.debit(interval, publish);
             if !was_exhausted && estimate.exhausted() {
                 self.changed = true;
                 self.exhausted.push(Exhaustion {
@@ -277,6 +355,9 @@ impl PriorityLedger {
                     day,
                     version: estimate.version,
                     estimated_at_ms: offset + u64::from(interval.1),
+                    authority_ms: estimate.authority_ms,
+                    reserved_ms: estimate.reserved_ms,
+                    unsettled_ms: estimate.unsettled_ms,
                 });
             }
         }

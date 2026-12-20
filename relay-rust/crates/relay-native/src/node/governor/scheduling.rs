@@ -124,7 +124,17 @@ impl State {
         Some(id)
     }
 
+    #[cfg(test)]
     pub(super) fn refresh_classes(&mut self, access: &Service, second: u64) -> ClassChanges {
+        self.refresh_classes_at(access, std::time::Duration::from_secs(second))
+    }
+
+    pub(super) fn refresh_classes_at(
+        &mut self,
+        access: &Service,
+        utc: std::time::Duration,
+    ) -> ClassChanges {
+        let second = utc.as_secs();
         let revision = access.class_revision();
         if !self.ledger.take_change()
             && self.classified == second
@@ -140,7 +150,7 @@ impl State {
         let classify = access.classifier();
         for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
-            let decision = self.ledger.classify(classify(lane.attribution), second);
+            let decision = self.ledger.classify_at(classify(lane.attribution), utc);
             lane.class = decision.class();
             if let Some(from) = self.scheduler.reclassify(principal, lane.class) {
                 changes.reclassified.push(Reclassification {
