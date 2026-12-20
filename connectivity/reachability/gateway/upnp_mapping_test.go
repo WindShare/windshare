@@ -209,6 +209,7 @@ func TestUPnPUnconfirmedRenewalRequiresFreshEvidence(t *testing.T) {
 	}{
 		{"renewed", func(_, current string) *http.Response { return describedMapping("90", current) }, true, false, false},
 		{"old lease", func(previous, _ string) *http.Response { return describedMapping("120", previous) }, false, false, false},
+		{"old permanent", func(previous, _ string) *http.Response { return describedMapping("0", previous) }, false, true, false},
 		{"foreign permanent", func(_, _ string) *http.Response { return describedMapping("0", "user-rule") }, false, true, false},
 		{"anonymous permanent", func(_, _ string) *http.Response { return installedMapping("0") }, false, true, false},
 		{"own permanent", func(_, current string) *http.Response { return describedMapping("0", current) }, false, true, true},
@@ -252,6 +253,135 @@ func TestUPnPUnconfirmedRenewalRequiresFreshEvidence(t *testing.T) {
 			}
 			if tc.wantRenew && (renewed.External != lease.External || renewed.Lifetime != 90*time.Second) {
 				t.Fatal(renewed)
+			}
+		})
+	}
+}
+
+func TestUPnPRetainedMappingCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		validRenewals   int
+		invalidDuration string
+	}{
+		{"permanent on first renewal", 0, "0"},
+		{"over limit after two renewals", 2, "121"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			var actions []string
+			var originalMarker string
+			duration := "120"
+			client := &UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+				action, args := readSOAPRequest(t, req)
+				actions = append(actions, action)
+				switch action {
+				case "AddPortMapping":
+					if originalMarker == "" {
+						originalMarker = args["NewPortMappingDescription"]
+					} else if originalMarker == args["NewPortMappingDescription"] {
+						t.Error("renewal reused the initial marker")
+					}
+				case "GetSpecificPortMappingEntry":
+					return describedMapping(duration, originalMarker), nil
+				case "DeletePortMapping":
+					if args["NewExternalPort"] != "4000" || args["NewProtocol"] != "UDP" {
+						t.Error("wrong cleanup target", args)
+					}
+				}
+				return successfulMapping(req), nil
+			}}
+			a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}})
+			d := r.Demand{ID: "direct", Endpoint: request().Endpoint, Content: true}
+			step := func(delta time.Duration) {
+				t.Helper()
+				now = now.Add(delta)
+				d.Until = now.Add(r.DefaultDemandTTL)
+				if err := a.SetDemand(d); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+			}
+
+			step(0)
+			step(r.DefaultHeadStart)
+			if originalMarker == "" || !slices.Equal(actions, []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}) {
+				t.Fatal("unexpected installation", actions)
+			}
+			d.Direct, d.RetainLease = true, true
+			renew := []string{"AddPortMapping", "GetSpecificPortMappingEntry"}
+			for range tc.validRenewals {
+				actions = nil
+				step(r.DefaultLeaseTTL / 2)
+				facts := a.Facts()
+				if !slices.Equal(actions, renew) || len(facts) != 1 || !facts[0].ExpiresAt.Equal(now.Add(r.DefaultLeaseTTL)) {
+					t.Fatal("valid renewal with unchanged description", actions, facts)
+				}
+			}
+
+			actions = nil
+			duration = tc.invalidDuration
+			step(r.DefaultLeaseTTL / 2)
+			if !slices.Equal(actions, append(renew, "DeletePortMapping")) || len(a.Facts()) != 0 {
+				t.Fatal("expected a single rollback and withdrawal", actions, a.Facts())
+			}
+			actions = nil
+			step(r.DefaultGrace)
+			a.Close(t.Context())
+			if len(actions) != 0 {
+				t.Fatal("retained demand recreated or deleted a lost lease", actions)
+			}
+		})
+	}
+}
+
+func TestUPnPPreviousMarkerCleanupRequiresVerifiedOwnership(t *testing.T) {
+	const (
+		client    = "<NewInternalClient>192.168.1.2</NewInternalClient>"
+		port      = "<NewInternalPort>4000</NewInternalPort>"
+		permanent = "<NewLeaseDuration>0</NewLeaseDuration>"
+	)
+	for _, tc := range []struct {
+		name, initial, renewed, fields string
+	}{
+		{"never echoed", "", "$original", client + port + permanent},
+		{"rewritten by gateway", "router", "router", client + port + permanent},
+		{"other mapping", "$original", "other", client + port + permanent},
+		{"partial target", "$original", "$original", client + permanent},
+		{"conflicting target", "$original", "$original", client + "<NewInternalPort>6000</NewInternalPort>" + permanent},
+		{"missing duration", "$original", "$original", client + port},
+		{"invalid duration", "$original", "$original", client + port + "<NewLeaseDuration>bad</NewLeaseDuration>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var marker string
+			renewing := false
+			var actions []string
+			gateway := UPnP{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+				action, args := readSOAPRequest(t, req)
+				actions = append(actions, action)
+				switch action {
+				case "AddPortMapping":
+					if marker == "" {
+						marker = args["NewPortMappingDescription"]
+					}
+				case "GetSpecificPortMappingEntry":
+					if !renewing {
+						return describedMapping("120", strings.Replace(tc.initial, "$original", marker, 1)), nil
+					}
+					description := strings.Replace(tc.renewed, "$original", marker, 1)
+					return soapReply(req, "<NewEnabled>1</NewEnabled>"+tc.fields+"<NewPortMappingDescription>"+description+"</NewPortMappingDescription>"), nil
+				}
+				return successfulMapping(req), nil
+			}}
+			lease, err := gateway.Create(t.Context(), request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			renewing = true
+			actions = nil
+			_, err = gateway.Renew(t.Context(), request(), lease)
+			if !errors.Is(err, r.ErrLeaseLost) || !slices.Equal(actions, []string{"AddPortMapping", "GetSpecificPortMappingEntry"}) {
+				t.Fatal("unsafe cleanup or invalid lease retained", actions, err)
 			}
 		})
 	}
@@ -329,8 +459,8 @@ func TestUPnPRejectsUnownedLeaseOperations(t *testing.T) {
 	tcp.Protocol = r.TCP
 	for _, token := range []any{
 		nil,
-		mappingToken{endpoint: udp, port: 45000, description: "different-port"},
-		mappingToken{endpoint: tcp, port: 4000, description: "different-protocol"},
+		mappingToken{endpoint: udp, port: 45000, issuedMarker: "different-port"},
+		mappingToken{endpoint: tcp, port: 4000, issuedMarker: "different-protocol"},
 	} {
 		lease := r.Lease{External: netip.MustParseAddrPort("8.8.8.8:4000"), Token: token}
 		if _, err := client.Renew(t.Context(), request(), lease); !errors.Is(err, r.ErrInvalid) {

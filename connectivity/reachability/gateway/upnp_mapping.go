@@ -49,14 +49,17 @@ func (u *UPnP) renewMapping(ctx context.Context, request r.Request, lease r.Leas
 }
 
 type mappingToken struct {
-	endpoint    r.Endpoint
-	port        uint16
-	description string
+	endpoint r.Endpoint
+	port     uint16
+	// An IGD can acknowledge a renewal but keep echoing the first marker.
+	// Only a marker seen on the mapping can justify a later rollback.
+	issuedMarker   string
+	verifiedMarker string
 }
 
 func ownsMapping(request r.Request, lease r.Lease) bool {
 	token, ok := lease.Token.(mappingToken)
-	return ok && token.description != "" && token.endpoint == request.Endpoint &&
+	return ok && token.issuedMarker != "" && token.endpoint == request.Endpoint &&
 		token.port != 0 && token.port == lease.External.Port()
 }
 
@@ -81,13 +84,24 @@ func compareMappingTarget(local netip.AddrPort, entry map[string]string) mapping
 	return targetMatch
 }
 
-func (target mappingTarget) usableLifetime(limit time.Duration, entry map[string]string) (time.Duration, bool) {
-	if target != targetMatch || entry["NewEnabled"] != "1" {
-		return 0, false
+type mappingDuration uint8
+
+const (
+	durationUnknown mappingDuration = iota
+	durationAllowed
+	durationOutOfBounds
+)
+
+func classifyMappingDuration(raw string, limit time.Duration) (time.Duration, mappingDuration) {
+	seconds, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return 0, durationUnknown
 	}
-	seconds, err := strconv.ParseUint(entry["NewLeaseDuration"], 10, 32)
 	lifetime := time.Duration(seconds) * time.Second
-	return lifetime, err == nil && lifetime > 0 && lifetime <= limit
+	if lifetime == 0 || lifetime > limit {
+		return lifetime, durationOutOfBounds
+	}
+	return lifetime, durationAllowed
 }
 
 type mappingDecision uint8
@@ -99,30 +113,47 @@ const (
 	publishMapping
 )
 
-func (w mappingWrite) assess(previous mappingToken, limit time.Duration, entry map[string]string) (mappingDecision, time.Duration) {
+type mappingAssessment struct {
+	decision       mappingDecision
+	lifetime       time.Duration
+	verifiedMarker string
+}
+
+func (w mappingWrite) assess(previous mappingToken, limit time.Duration, entry map[string]string) mappingAssessment {
 	target := compareMappingTarget(w.endpoint.Local, entry)
 	if target == targetConflict {
-		return rejectMapping, 0
+		return mappingAssessment{decision: rejectMapping}
 	}
 	description := entry["NewPortMappingDescription"]
-	currentMarker := description != "" && description == w.description
+	currentMarker := description != "" && description == w.issuedMarker
+	previousMarker := description != "" && description == previous.verifiedMarker
 	confirmedTarget := w.err == nil && target == targetMatch
-	if lifetime, valid := target.usableLifetime(limit, entry); valid {
-		// Some IGDs omit or rewrite descriptions on successful writes.
+	lifetime, duration := classifyMappingDuration(entry["NewLeaseDuration"], limit)
+	if target == targetMatch && entry["NewEnabled"] == "1" && duration == durationAllowed {
+		// Omitted or rewritten descriptions allow an acknowledged lease, but
+		// must not become evidence of ownership for a future renewal.
 		if confirmedTarget || currentMarker {
-			return publishMapping, lifetime
+			result := mappingAssessment{decision: publishMapping, lifetime: lifetime}
+			if currentMarker || previousMarker {
+				result.verifiedMarker = description
+			}
+			return result
 		}
-		if description != "" && description == previous.description {
-			return retainPreviousLease, 0
+		if previousMarker || (description != "" && description == previous.issuedMarker) {
+			return mappingAssessment{decision: retainPreviousLease}
 		}
-		return rejectMapping, 0
+		return mappingAssessment{decision: rejectMapping}
 	}
-	// DeletePortMapping cannot check a marker. Only this write's marker
-	// can fill gaps in the target, and a different description vetoes rollback.
+
+	// DeletePortMapping cannot check a marker. Only the current marker can
+	// cover an incomplete target or an unacknowledged write.
 	if currentMarker || (confirmedTarget && description == "") {
-		return revokeInvalidMapping, 0
+		return mappingAssessment{decision: revokeInvalidMapping}
 	}
-	return rejectMapping, 0
+	if confirmedTarget && previousMarker && duration == durationOutOfBounds {
+		return mappingAssessment{decision: revokeInvalidMapping}
+	}
+	return mappingAssessment{decision: rejectMapping}
 }
 
 func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite) (r.Lease, installFallback, error) {
@@ -143,11 +174,12 @@ func (u *UPnP) confirmMapping(ctx context.Context, request r.Request, lease r.Le
 		}
 		return r.Lease{}, noInstallFallback, errors.Join(write.err, err)
 	}
-	decision, lifetime := write.assess(previous, request.Lifetime, entry)
-	switch decision {
+	result := write.assess(previous, request.Lifetime, entry)
+	switch result.decision {
 	case publishMapping:
+		write.verifiedMarker = result.verifiedMarker
 		lease.Token = write.mappingToken
-		lease.Lifetime = lifetime
+		lease.Lifetime = result.lifetime
 		return lease, noInstallFallback, nil
 	case revokeInvalidMapping:
 		lease.Token = write.mappingToken
