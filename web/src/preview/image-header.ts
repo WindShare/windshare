@@ -6,9 +6,7 @@ import {
   type HeaderWindow,
   type ImageHeader,
 } from './image-policy'
-import { walkWebp, type WebpContinuation } from './webp-header'
-
-export const IMAGE_HEADER_BYTES = 64 * 1024
+import { hasWebpSignature, walkWebp, type WebpContinuation } from './webp-header'
 
 const PNG_SIGNATURE = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)
 const JPEG_START = Uint8Array.of(0xff, 0xd8)
@@ -24,8 +22,6 @@ const PNG_IHDR_END = 33
 const PNG_CHUNK_HEADER_BYTES = 8
 // Length, type and CRC frame every PNG chunk payload.
 const PNG_CHUNK_FRAMING_BYTES = 12
-const RIFF = 'RIFF'
-const WEBP = 'WEBP'
 
 type PngImageHeader = ImageHeader & { readonly mimeType: 'image/png' }
 
@@ -52,9 +48,7 @@ export function sniffImageHeader(
 ): ImageHeader | ImageHeaderContinuation | undefined {
   if (startsWith(bytes, PNG_SIGNATURE)) return walkPng(bytes, undefined, parsePngHeader(bytes, exactSize), exactSize)
   if (startsWith(bytes, JPEG_START)) return walkJpeg(bytes, undefined, JPEG_START.byteLength, exactSize)
-  if (ascii(bytes, 0, 4) === RIFF && ascii(bytes, 8, 12) === WEBP) {
-    return walkWebp(bytes, undefined, exactSize)
-  }
+  if (hasWebpSignature(bytes)) return walkWebp(bytes, undefined, exactSize)
   return undefined
 }
 

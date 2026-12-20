@@ -3,12 +3,12 @@ import { describe, expect, it } from 'vitest'
 import {
   continueImageHeader,
   sniffImageHeader,
-  IMAGE_HEADER_BYTES,
   isImageHeaderContinuation,
 } from '../../src/preview/image-header'
 import {
   IMAGE_DECODED_BYTES,
   IMAGE_FILE_BYTES,
+  IMAGE_HEADER_BYTES,
   IMAGE_HEADER_WINDOWS,
   ImagePreviewError,
 } from '../../src/preview/image-policy'

@@ -6,6 +6,7 @@ import type { CatalogEntry } from '../../src/catalog/records'
 import { ConnectivityRouteAuthority } from '../../src/connectivity/receiver-policy'
 import { byteRange, FileGeometry, type ByteRange } from '../../src/content/geometry'
 import {
+  BLOCK_BROKER_PARALLEL_READS,
   BlockBroker,
   LaneSet,
   type BlockDemand,
@@ -14,9 +15,8 @@ import {
 } from '../../src/content/broker'
 import type { BlockRecord, FileRevisionDescriptor } from '../../src/content/records'
 import type { RevisionReader } from '../../src/content/session-services'
-import { AUTOMATIC_PHOTO_ENCODED_BYTES, AutomaticPhotoDeferredError } from '../../src/preview/automatic-photo'
-import { IMAGE_HEADER_BYTES } from '../../src/preview/image-header'
-import { ImagePreviewError } from '../../src/preview/image-policy'
+import { AutomaticPhotoDeferredError } from '../../src/preview/automatic-photo'
+import { IMAGE_HEADER_BYTES, ImagePreviewError } from '../../src/preview/image-policy'
 import { buildWebp, transparentWebp, vp8Header, vp8lHeader, vp8xBody } from './webp-fixtures'
 import { VideoPreviewError, type Mp4Segment, type PreviewRangeSource } from '../../src/preview/mp4-range'
 import { FaultScope, SourceFaultCode, TransferFaultError, sourceFault } from '../../src/transfer/fault'
@@ -794,7 +794,8 @@ describe('v2 file preview ftyp classification', () => {
 describe('WebP preview reads', () => {
   it.each(['open', 'openAutomaticPhoto'] as const)('%s reads a small extended WebP without serial metadata requests', async (operation) => {
     const bytes = transparentWebp()
-    const fixture = runtime(bytes, BigInt(IMAGE_HEADER_BYTES))
+    // A sender may use small blocks even for a photo well within the transfer budget.
+    const fixture = runtime(bytes, 8n * 1024n)
     const readRange = vi.fn(fixture.broker.readRange)
     const urls = urlPorts({ decodeImage: async () => ({ width: 512, height: 256 }) })
     const preview = await FilePreview[operation](
@@ -807,6 +808,27 @@ describe('WebP preview reads', () => {
     ])
     expect(preview.current).toMatchObject({ kind: 'image', mimeType: 'image/webp', width: 512, height: 256 })
     expect(fixture.releases()).toBe(1)
+    await preview.close()
+  })
+
+  it('keeps the remaining blocks in one read when a manual WebP fits one parallel window', async () => {
+    const blockSize = 512 * 1024
+    const bytes = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(2048, 2048, 0x10) },
+      { fourCC: 'ALPH', body: new Uint8Array(1 + 2048 * 2048) },
+      { fourCC: 'VP8 ', body: vp8Header(2048, 2048) },
+    ])
+    const fixture = runtime(bytes, BigInt(blockSize))
+    const readRange = vi.fn(fixture.broker.readRange)
+    const urls = urlPorts({ decodeImage: async () => ({ width: 2048, height: 2048 }) })
+    const preview = await FilePreview.open(
+      fileEntry(BigInt(bytes.length), 'layer.webp'), fixture.revisions, { readRange },
+      new AbortController().signal, urls.ports,
+    )
+    expect(readRange.mock.calls.map(([, , range]) => range)).toEqual([
+      byteRange(0n, BigInt(IMAGE_HEADER_BYTES)), fixture.descriptor.geometry.wholeFile(),
+    ])
+    expect(fixture.lane.calls).toHaveLength(1 + BLOCK_BROKER_PARALLEL_READS)
     await preview.close()
   })
 
@@ -847,6 +869,50 @@ describe('WebP preview reads', () => {
     expect(fixture.releases()).toBe(1)
   })
 
+  it.each([
+    ['ANIM', new Uint8Array(6)],
+    ['ANMF', new Uint8Array(24)],
+    ['VP8X', vp8xBody(64, 64)],
+    ['VP8 ', vp8Header(64, 64)],
+    ['VP8L', vp8lHeader(64, 64)],
+  ] as const)('rejects trailing %s in the buffered file before decode', async (fourCC, body) => {
+    const bytes = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(64, 64) },
+      { fourCC: 'VP8 ', body: vp8Header(64, 64, true, IMAGE_HEADER_BYTES + 1) },
+      { fourCC, body },
+    ])
+    const fixture = runtime(bytes, BigInt(IMAGE_HEADER_BYTES))
+    const decodeImage = vi.fn(async () => ({ width: 64, height: 64 }))
+    await expect(FilePreview.open(
+      fileEntry(BigInt(bytes.length), 'still.webp'), fixture.revisions, fixture.broker,
+      new AbortController().signal, { decodeImage },
+    )).rejects.toThrow(ImagePreviewError)
+    expect(decodeImage).not.toHaveBeenCalled()
+    expect(fixture.releases()).toBe(1)
+  })
+
+  it('skips padded metadata around a late bitstream without further range reads', async () => {
+    const iccExifXmpFlags = 0x2c
+    const bytes = buildWebp([
+      { fourCC: 'VP8X', body: vp8xBody(64, 64, iccExifXmpFlags) },
+      { fourCC: 'ICCP', body: new Uint8Array(IMAGE_HEADER_BYTES + 1) },
+      { fourCC: 'VP8L', body: vp8lHeader(64, 64) },
+      { fourCC: 'EXIF', body: new Uint8Array(IMAGE_HEADER_BYTES + 1) },
+      { fourCC: 'XMP ', body: new Uint8Array(7) },
+      { fourCC: 'JUNK', body: new Uint8Array(3), noPad: true },
+    ])
+    const fixture = runtime(bytes, BigInt(IMAGE_HEADER_BYTES))
+    const readRange = vi.fn(fixture.broker.readRange)
+    const urls = urlPorts({ decodeImage: async () => ({ width: 64, height: 64 }) })
+    const preview = await FilePreview.openAutomaticPhoto(
+      fileEntry(BigInt(bytes.length), 'still.webp'), fixture.revisions, { readRange },
+      new AbortController().signal, urls.ports,
+    )
+    expect(readRange).toHaveBeenCalledTimes(2)
+    expect(preview.imageBlob?.size).toBe(bytes.length)
+    await preview.close()
+  })
+
   it('rejects a changed canvas in the actual payload even when its frame agrees', async () => {
     const makeFile = (width: number) => buildWebp([
       { fourCC: 'VP8X', body: vp8xBody(width, 64) },
@@ -870,19 +936,21 @@ describe('WebP preview reads', () => {
     expect(fixture.releases()).toBe(1)
   })
 
-  it('checks a large manual preview by jumping over metadata before a full transfer', async () => {
+  it('checks a multi-window manual preview before a full transfer', async () => {
+    const blockSize = 512 * 1024
+    const frameBlock = BLOCK_BROKER_PARALLEL_READS + 1
     const bytes = buildWebp([
       { fourCC: 'VP8X', body: vp8xBody(64, 64, 0x10) },
-      { fourCC: 'ALPH', body: new Uint8Array(AUTOMATIC_PHOTO_ENCODED_BYTES) },
+      { fourCC: 'ALPH', body: new Uint8Array(frameBlock * blockSize) },
       { fourCC: 'VP8 ', body: vp8Header(128, 128) },
     ])
-    const fixture = runtime(bytes, BigInt(IMAGE_HEADER_BYTES))
+    const fixture = runtime(bytes, BigInt(blockSize))
     const decodeImage = vi.fn()
     await expect(FilePreview.open(
       fileEntry(BigInt(bytes.length), 'layer.webp'), fixture.revisions, fixture.broker,
       new AbortController().signal, { decodeImage },
     )).rejects.toThrow('dimensions do not match')
-    expect(fixture.lane.calls).toEqual([0n, BigInt(AUTOMATIC_PHOTO_ENCODED_BYTES / IMAGE_HEADER_BYTES)])
+    expect(fixture.lane.calls).toEqual([0n, BigInt(frameBlock)])
     expect(decodeImage).not.toHaveBeenCalled()
     expect(fixture.releases()).toBe(1)
   })

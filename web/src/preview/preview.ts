@@ -6,11 +6,10 @@ import type { FileRevisionDescriptor } from '../content/records'
 import {
   continueImageHeader,
   sniffImageHeader,
-  IMAGE_HEADER_BYTES,
   type ImageHeaderContinuation,
 } from './image-header'
-import { ImagePreviewError, type ImageHeader } from './image-policy'
-import { planImageRead, verifiedImageBlob } from './image-payload'
+import { IMAGE_HEADER_BYTES, ImagePreviewError, type ImageHeader } from './image-policy'
+import { createPreviewBlob, planImageRead } from './image-payload'
 import {
   Mp4RangePreview,
   VideoPreviewError,
@@ -233,7 +232,7 @@ export class FilePreview {
         ? header
         : await this.#source.read(byteRange(0n, this.#source.exactSize), signal)
       signal.throwIfAborted()
-      await this.#initializeImage(image, verifiedImageBlob(bytes, image), signal)
+      await this.#initializeImage(image, createPreviewBlob(bytes, image), signal)
       return
     }
     if (intent === 'automatic-photo') throw new AutomaticPhotoDeferredError('Use Preview to inspect this file')
@@ -256,9 +255,9 @@ export class FilePreview {
     const exactSize = this.#source.exactSize
     let walked = 0
     for (;;) {
-      const plan = planImageRead(probe, exactSize)
-      if (intent === 'automatic-photo' && plan.header !== undefined) requireAutomaticPhotoHeader(plan.header)
-      if (plan.kind === 'payload') return plan.header
+      const plan = planImageRead(probe, this.#opened.descriptor.geometry)
+      if (intent === 'automatic-photo' && plan.expected !== undefined) requireAutomaticPhotoHeader(plan.expected)
+      if (plan.kind === 'payload') return plan.expected
       const { offset } = plan.continuation
       // A walk that stops advancing would reread the same window forever.
       if (offset <= walked) throw new PreviewRuntimeError('Image header walk did not advance')

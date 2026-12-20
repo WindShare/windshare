@@ -1,6 +1,7 @@
 export const IMAGE_FILE_BYTES = 64 * 1024 * 1024
 export const IMAGE_MAXIMUM_DIMENSION = 16_384
 export const IMAGE_DECODED_BYTES = 128 * 1024 * 1024
+export const IMAGE_HEADER_BYTES = 64 * 1024
 // Bounds serial metadata reads across image formats (at most 4 MiB)
 // that a file of many tiny segments could force. Real metadata needs far
 // fewer: a Google Cardboard photo carrying its right-eye image and audio in

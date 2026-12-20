@@ -1,46 +1,35 @@
-import { AUTOMATIC_PHOTO_ENCODED_BYTES } from './automatic-photo'
-import {
-  IMAGE_HEADER_BYTES,
-  continueImageHeader,
-  isImageHeaderContinuation,
-  sniffImageHeader,
-  type ImageHeaderContinuation,
-} from './image-header'
-import { ImagePreviewError, type ImageHeader } from './image-policy'
+import { MAXIMUM_CHUNK_BYTES } from '../catalog/records'
+import { BLOCK_BROKER_PARALLEL_READS } from '../content/broker'
+import { byteRange, type FileGeometry } from '../content/geometry'
+import { isImageHeaderContinuation, type ImageHeaderContinuation } from './image-header'
+import { IMAGE_HEADER_BYTES, type ImageHeader } from './image-policy'
+import { verifyWebpPayload } from './webp-header'
 
 type ImageReadPlan =
-  | { readonly kind: 'payload'; readonly header: ImageHeader }
-  | { readonly kind: 'window'; readonly continuation: ImageHeaderContinuation; readonly header: ImageHeader | undefined }
+  | { readonly kind: 'payload'; readonly expected: ImageHeader }
+  | { readonly kind: 'window'; readonly continuation: ImageHeaderContinuation; readonly expected: ImageHeader | undefined }
 
-export function planImageRead(probe: ImageHeader | ImageHeaderContinuation, exactSize: bigint): ImageReadPlan {
-  if (!isImageHeaderContinuation(probe)) return { kind: 'payload', header: probe }
+export function planImageRead(probe: ImageHeader | ImageHeaderContinuation, geometry: FileGeometry): ImageReadPlan {
+  if (!isImageHeaderContinuation(probe)) return { kind: 'payload', expected: probe }
 
-  // VP8X fixes the budget before ALPH or ICCP. Within the automatic transfer
-  // allowance, a separate bitstream read would serialize otherwise parallel
-  // blocks. Larger manual previews still reject bad headers before a full read.
-  if (probe.format === 'webp' && exactSize <= BigInt(AUTOMATIC_PHOTO_ENCODED_BYTES)) {
-    return { kind: 'payload', header: probe.header }
+  if (probe.format === 'webp') {
+    // VP8X already bounds the canvas. Waiting for a separate frame probe can
+    // serialize a whole parallel window behind a small final block.
+    if (shouldReadWebpPayload(geometry)) return { kind: 'payload', expected: probe.canvas }
+    return { kind: 'window', continuation: probe, expected: probe.canvas }
   }
-  return { kind: 'window', continuation: probe, header: 'header' in probe ? probe.header : undefined }
+  return { kind: 'window', continuation: probe, expected: probe.format === 'png' ? probe.header : undefined }
 }
 
-export function verifiedImageBlob(bytes: Uint8Array<ArrayBuffer>, header: ImageHeader): Blob {
-  if (header.mimeType === 'image/webp') verifyWebpPayload(bytes, header)
-  return new Blob([bytes], { type: header.mimeType })
+function shouldReadWebpPayload(geometry: FileGeometry): boolean {
+  // Even with tiny sender blocks, avoid a speculative round trip for a file
+  // costing at most one maximum-sized block. Larger reads use actual geometry.
+  if (geometry.exactSize <= BigInt(MAXIMUM_CHUNK_BYTES)) return true
+  const initial = geometry.blocksCovering(byteRange(0n, BigInt(IMAGE_HEADER_BYTES)))
+  return geometry.blockCount - initial.end <= BigInt(BLOCK_BROKER_PARALLEL_READS)
 }
 
-function verifyWebpPayload(bytes: Uint8Array, expected: ImageHeader): void {
-  // Check the very bytes handed to the decoder, including when earlier ranges
-  // came from a different cache entry. Subarrays preserve the same walk limits
-  // without copying metadata or scheduling more network reads.
-  const size = BigInt(bytes.byteLength)
-  let probe = sniffImageHeader(bytes.subarray(0, IMAGE_HEADER_BYTES), size)
-  while (isImageHeaderContinuation(probe) && probe.format === 'webp') {
-    const window = bytes.subarray(probe.offset, probe.offset + IMAGE_HEADER_BYTES)
-    probe = continueImageHeader(window, probe, size)
-  }
-  if (probe === undefined || isImageHeaderContinuation(probe) || probe.mimeType !== expected.mimeType ||
-      probe.width !== expected.width || probe.height !== expected.height) {
-    throw new ImagePreviewError('WebP payload disagrees with its preview header')
-  }
+export function createPreviewBlob(bytes: Uint8Array<ArrayBuffer>, expected: ImageHeader): Blob {
+  if (expected.mimeType === 'image/webp') verifyWebpPayload(bytes, expected)
+  return new Blob([bytes], { type: expected.mimeType })
 }

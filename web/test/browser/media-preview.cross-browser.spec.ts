@@ -19,15 +19,15 @@ const MP4_FIXTURE_BASE64 = Buffer.from(buildDeterministicMp4Fixture()).toString(
 async function exerciseMediaPreview(page: Page) {
   return page.evaluate(async ({ mp4Base64, mp4BlockBytes, webpBase64 }) => {
     const previewPath = '/src/preview/preview.ts'
-    const imageHeaderPath = '/src/preview/image-header.ts'
+    const imagePolicyPath = '/src/preview/image-policy.ts'
     const mp4RangePath = '/src/preview/mp4-range.ts'
     const geometryPath = '/src/content/geometry.ts'
     const brokerPath = '/src/content/broker.ts'
     const connectivityPath = '/src/connectivity/receiver-policy.ts'
-    const [previewModule, imageHeaderModule, mp4RangeModule, geometryModule, brokerModule,
+    const [previewModule, imagePolicyModule, mp4RangeModule, geometryModule, brokerModule,
       connectivityModule] = await Promise.all([
       import(previewPath) as Promise<typeof import('../../src/preview/preview')>,
-      import(imageHeaderPath) as Promise<typeof import('../../src/preview/image-header')>,
+      import(imagePolicyPath) as Promise<typeof import('../../src/preview/image-policy')>,
       import(mp4RangePath) as Promise<typeof import('../../src/preview/mp4-range')>,
       import(geometryPath) as Promise<typeof import('../../src/content/geometry')>,
       import(brokerPath) as Promise<typeof import('../../src/content/broker')>,
@@ -226,7 +226,7 @@ async function exerciseMediaPreview(page: Page) {
     imageRuntime.close()
 
     const webpBytes = Uint8Array.from(atob(webpBase64), (value) => value.charCodeAt(0))
-    const layer = createRuntime(webpBytes, 'layer.webp', 20, imageHeaderModule.IMAGE_HEADER_BYTES)
+    const layer = createRuntime(webpBytes, 'layer.webp', 20, imagePolicyModule.IMAGE_HEADER_BYTES)
     const photo = await previewModule.FilePreview.openAutomaticPhoto(
       layer.entry, layer.revisions, layer.broker, new AbortController().signal,
     )
@@ -294,7 +294,7 @@ async function exerciseMediaPreview(page: Page) {
       latestRevokedAfterClose: await objectUrlIsRevoked(later.url),
       limits: {
         edgeMetadataBytes: mp4RangeModule.VIDEO_EDGE_METADATA_BYTES,
-        headerSniffBytes: imageHeaderModule.IMAGE_HEADER_BYTES,
+        headerSniffBytes: imagePolicyModule.IMAGE_HEADER_BYTES,
         sampleBytes: mp4RangeModule.VIDEO_SAMPLE_BYTES,
       },
       mimeType: initial.mimeType,
