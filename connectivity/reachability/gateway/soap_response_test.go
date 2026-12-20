@@ -59,6 +59,21 @@ func TestUPnPRejectsAmbiguousWriteResponses(t *testing.T) {
 	}
 }
 
+func TestUPnPRejectsUnrelatedPinholeFaultsOnHTTP200(t *testing.T) {
+	for _, tc := range []struct{ action, code string }{
+		{"AddPinhole", "704"},
+		{"DeletePinhole", "704"},
+		{"UpdatePinhole", "714"},
+	} {
+		response := soapFailure(tc.code)
+		response.StatusCode = http.StatusOK
+		_, err := decodeSOAPResponse(response, tc.action, WANIPv6Firewall)
+		if !errors.Is(err, r.ErrInvalidResponse) || errors.Is(err, r.ErrLeaseLost) {
+			t.Errorf("%s SOAP %s: expected ambiguous response, got %v", tc.action, tc.code, err)
+		}
+	}
+}
+
 func TestUPnPNamespacedFaultAndFallbackObservation(t *testing.T) {
 	const fault = "<s:Envelope xmlns:s=\"" + soapNamespace + "\"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns=\"" + upnpErrorNamespace + "\"><errorCode>401</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
 	const address = "<s:Envelope xmlns:s=\"" + soapNamespace + "\"><s:Body><u:GetExternalIPAddressResponse xmlns:u=\"" + WANIPv2 + "\"><NewExternalIPAddress>8.8.8.8</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"

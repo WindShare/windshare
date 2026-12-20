@@ -73,12 +73,16 @@ func classifyWrite(err error) writeOutcome {
 	return writeUncertain
 }
 
+func (f *SOAPFault) reportsMissingEntry() bool {
+	return (f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping) ||
+		(f.Action == "UpdatePinhole" && f.Code == soapNoPinhole)
+}
+
 func (f *SOAPFault) Unwrap() error {
 	if f.Code == soapNotAuthorized {
 		return errUnauthorized
 	}
-	if (f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping) ||
-		(f.Action == "UpdatePinhole" && f.Code == soapNoPinhole) {
+	if f.reportsMissingEntry() {
 		return r.ErrLeaseLost
 	}
 	return r.ErrUnavailable

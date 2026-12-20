@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -118,6 +120,87 @@ func TestUPnPRenewalPublicationAuthority(t *testing.T) {
 			a.Close(t.Context())
 			if lost && deleted != wantDeletes {
 				t.Fatal("close must not delete a lost mapping")
+			}
+		})
+	}
+}
+
+func TestUPnPPinholeRenewalLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		direct bool
+	}{
+		{"missing", http.StatusInternalServerError, false},
+		{"missing-http-ok", http.StatusOK, false},
+		{"retain-only", http.StatusOK, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var created int
+			var renewed, deleted []string
+			client := &UPnP{Service: service(WANIPv6Firewall), HTTP: func(req *http.Request) (*http.Response, error) {
+				message, err := readSOAP(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				switch message.payload.Local {
+				case "GetFirewallStatus":
+					return soapReply(req, "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>1</InboundPinholeAllowed>"), nil
+				case "AddPinhole":
+					created++
+					return soapReply(req, "<UniqueID>"+strconv.Itoa(created)+"</UniqueID>"), nil
+				case "UpdatePinhole":
+					renewed = append(renewed, message.fields["UniqueID"])
+					if len(renewed) == 1 {
+						return nil, context.DeadlineExceeded
+					}
+					response := soapFailure("704")
+					response.StatusCode = tc.status
+					return response, nil
+				case "DeletePinhole":
+					deleted = append(deleted, message.fields["UniqueID"])
+				default:
+					t.Errorf("unexpected action %s", message.payload.Local)
+				}
+				return soapReply(req, ""), nil
+			}}
+			now := time.Unix(100, 0)
+			a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}})
+			d := r.Demand{ID: "path", Endpoint: request().Endpoint, Content: true}
+			d.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
+			reconcile := func(after time.Duration) []r.Fact {
+				t.Helper()
+				now = now.Add(after)
+				d.Until = now.Add(r.DefaultDemandTTL)
+				if err := a.SetDemand(d); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+				return a.Facts()
+			}
+			reconcile(0)
+			initial := reconcile(r.DefaultHeadStart)
+			if len(initial) != 2 {
+				t.Fatal("expected native IPv6 and a pinhole", initial)
+			}
+			d.Direct, d.RetainLease = tc.direct, tc.direct
+			if facts := reconcile(r.DefaultLeaseTTL / 2); !slices.Equal(facts, initial) {
+				t.Fatal("timeout changed the unexpired lease", facts)
+			}
+			if facts := reconcile(r.DefaultOperationTimeout); len(facts) != 1 || facts[0].Kind != "native-ipv6" {
+				t.Fatal("missing pinhole must leave only native IPv6", facts)
+			}
+			facts := reconcile(r.DefaultOperationTimeout)
+			a.Close(t.Context())
+			if !slices.Equal(renewed, []string{"1", "1"}) {
+				t.Fatal("unexpected renewal attempts", renewed)
+			}
+			if tc.direct {
+				if created != 1 || len(deleted) != 0 {
+					t.Fatal("retain-only demand recreated or deleted a missing pinhole", created, deleted)
+				}
+			} else if created != 2 || len(facts) != 2 || !slices.Equal(deleted, []string{"2"}) {
+				t.Fatal("expected only the replacement pinhole to be published and cleaned up", created, facts, deleted)
 			}
 		})
 	}

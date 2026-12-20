@@ -42,12 +42,13 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	if err != nil || len(raw) != 3 || code < 400 {
 		return nil, r.ErrInvalidResponse
 	}
-	// Some IGDs return HTTP 200 for a missing entry. This is evidence of
-	// absence on a read, never permission to repeat an ambiguous write.
-	if status == http.StatusOK && (action != "GetSpecificPortMappingEntry" || code != soapNoMapping) {
+	fault := &SOAPFault{Action: action, StatusCode: status, Code: uint16(code)}
+	// Some IGDs report missing entries with HTTP 200. Accept only explicit
+	// absence so an ambiguous creation reply cannot authorize another write.
+	if status == http.StatusOK && !fault.reportsMissingEntry() {
 		return nil, r.ErrInvalidResponse
 	}
-	return nil, &SOAPFault{Action: action, StatusCode: status, Code: uint16(code)}
+	return nil, fault
 }
 
 // Some IGDs omit namespaces. An explicit conflicting namespace or a second
