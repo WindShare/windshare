@@ -56,6 +56,7 @@ func TestAPIFailureErrorIsPrefixFreeAndSanitized(t *testing.T) {
 		{"credential capacity", codeCredentialCapacity, "relay has reached its device credential limit"},
 		{"already completed", codeAlreadyCompleted, "relay enrollment was already completed"},
 		{"invalid name", codeInvalidName, "relay rejected the device name"},
+		{"invalid proxy source", codeInvalidProxySource, "relay could not verify client address; check its proxy source-IP header configuration"},
 		{"unknown code", "invalid_request", "relay reported invalid_request"},
 		{"empty code", "", "relay rejected the request"},
 		{"control only", "\x1b\n\r\t  ", "relay rejected the request"},
@@ -143,6 +144,7 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 		{"api pending", &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, true, codeAuthorizationPending, 3 * time.Second},
 		{"api unavailable", &apiFailure{ErrorCode: codeTemporarilyUnavailable, RetryMS: 2_000}, true, codeTemporarilyUnavailable, 2 * time.Second},
 		{"api terminal refusal", &apiFailure{ErrorCode: "invalid_request"}, false, "", 0},
+		{"api invalid proxy source", &apiFailure{ErrorCode: codeInvalidProxySource}, false, "", 0},
 		{"api credential capacity", &apiFailure{ErrorCode: codeCredentialCapacity}, false, "", 0},
 		{"plain error", errors.New("boom"), false, "", 0},
 	} {

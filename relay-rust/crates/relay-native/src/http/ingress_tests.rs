@@ -237,18 +237,21 @@ async fn console_enrollment_isolates_proxy_sources_and_recovers_without_spending
     };
     let office = "192.0.2.10";
     let other = "192.0.2.11";
-    enroll(peer(), "malformed", 1, 400).await;
+    let malformed = enroll(peer(), "malformed", 1, 400).await;
+    assert_eq!(malformed["error"], "invalid_proxy_source");
     let first = enroll(peer(), office, 1, 200).await;
-    for id in 2..=48 {
+    for id in 2..=30 {
         enroll(peer(), office, id, 200).await;
     }
-    let limited = enroll(peer(), office, 49, 429).await;
+    let limited = enroll(peer(), office, 31, 429).await;
     assert_eq!(limited["error"], "slow_down");
     assert!(limited["retry_after_ms"].as_u64().unwrap() > 0);
     assert_eq!(enroll(peer(), office, 1, 200).await, first);
+    // Existing enrollment recovery succeeds even when a proxy header is malformed.
+    assert_eq!(enroll(peer(), "malformed", 1, 200).await, first);
     // A direct connection from the same office cannot substitute a forwarded address.
-    enroll("192.0.2.10:4321".parse().unwrap(), other, 49, 429).await;
-    enroll(peer(), other, 49, 200).await;
+    enroll("192.0.2.10:4321".parse().unwrap(), other, 31, 429).await;
+    enroll(peer(), other, 31, 200).await;
 }
 
 #[tokio::test]

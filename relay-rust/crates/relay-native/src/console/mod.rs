@@ -18,9 +18,10 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use hyper::{Method, StatusCode};
+pub use limits::ClientSource;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use windshare_relay_access::Digest;
 use windshare_relay_console::http::{ConsoleError, is_claimant_endpoint};
 
@@ -41,11 +42,23 @@ struct Inner {
 #[derive(Clone, Copy)]
 struct Client<'a> {
     session: &'a str,
-    source: Result<std::net::IpAddr, ConsoleError>,
+    source: &'a ClientSource,
 }
 
 enum Outcome<'a> {
     Reply(Reply),
+    Initialize {
+        password: String,
+    },
+    Login {
+        password: String,
+        stored_hash: Option<String>,
+    },
+    ChangePassword {
+        current: String,
+        next: String,
+        stored_hash: Option<String>,
+    },
     ViewContribution(&'a crate::node::Runtime),
     UpdateContribution(
         &'a crate::node::Runtime,
@@ -135,6 +148,26 @@ impl Console {
         &self.0.origin
     }
 
+    fn lock_db(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.0
+            .db
+            .lock()
+            .map_err(|_| anyhow!("console store poisoned"))
+    }
+
+    fn with_tx<T>(
+        &self,
+        now: u64,
+        action: impl FnOnce(&mut database::Management<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut db = self.lock_db()?;
+        let mut tx = database::Management::begin(&mut db, now)?;
+        let value = action(&mut tx)?;
+        tx.commit()?;
+        drop(db);
+        Ok(value)
+    }
+
     fn dispatch(
         &self,
         method: &Method,
@@ -147,22 +180,18 @@ impl Console {
         let (path, query) = path_and_query
             .split_once('?')
             .unwrap_or((path_and_query, ""));
-        let mut db = self
-            .0
-            .db
-            .lock()
-            .map_err(|_| anyhow!("console store poisoned"))?;
+        let mut db = self.lock_db()?;
         let session = client.session;
-        let source = limits::Source {
-            address: client.source,
+        let limiter = limits::Limiter {
+            source: client.source,
             key: &self.0.source_key,
         };
-        let mut tx = database::Management::begin(&mut db, source, now)?;
+        let mut tx = database::Management::begin(&mut db, now)?;
         let contribution = node.filter(|runtime| runtime.has_local_contribution());
         let result = match (method, path) {
-            (&Method::POST, "/api/initialize") => {
-                self.initialize(&tx.db, body, now).map(Outcome::Reply)
-            }
+            (&Method::POST, "/api/initialize") => self
+                .prepare_initialize(&tx.db, body)
+                .map(|password| Outcome::Initialize { password }),
             (&Method::GET, "/api/session") | (&Method::POST, "/api/login")
                 if !sessions::initialized(&tx.db)? =>
             {
@@ -171,20 +200,30 @@ impl Console {
                     "uninitialized",
                 )))
             }
-            (&Method::POST, "/api/login") => Self::login(&tx, body, now).map(Outcome::Reply),
+            (&Method::POST, "/api/login") => {
+                Self::prepare_login(&tx, limiter, body).map(|(password, stored_hash)| {
+                    Outcome::Login {
+                        password,
+                        stored_hash,
+                    }
+                })
+            }
             (&Method::POST, "/api/enrollments/account") => {
                 self.approve_account(&tx.db, body, now).map(Outcome::Reply)
             }
-            (&Method::POST, path) if is_claimant_endpoint(path) => {
-                self.device(&mut tx, path, body, now).map(Outcome::Reply)
-            }
+            (&Method::POST, path) if is_claimant_endpoint(path) => self
+                .device(&mut tx, limiter, path, body, now)
+                .map(Outcome::Reply),
             _ if !sessions::authenticated(&tx.db, session, now)? => {
                 Err(ConsoleError::unauthorized("login_required").into())
             }
             (&Method::POST, "/api/logout") => Self::logout(&tx.db, session).map(Outcome::Reply),
-            (&Method::POST, "/api/password") => {
-                Self::change_password(&tx, body, now).map(Outcome::Reply)
-            }
+            (&Method::POST, "/api/password") => Self::prepare_password_change(&tx, limiter, body)
+                .map(|(current, next, stored_hash)| Outcome::ChangePassword {
+                    current,
+                    next,
+                    stored_hash,
+                }),
             (&Method::GET, "/api/session") => Ok(Outcome::Reply(Reply::ok(json!({
                 "authenticated": true,
                 "capabilities": {
@@ -229,10 +268,22 @@ impl Console {
             tracing::debug!(event = "device_credential_published", credential_id = ?id);
         }
         drop(db);
-        // Apply contribution actions outside `.console.sqlite` so console auth never nests
-        // with `Runtime::control_writer` or `node.sqlite`.
+        // Run slow Argon2 work and contribution actions outside `.console.sqlite` so
+        // password verification never stalls other console routes or nests locks.
         let reply = match outcome {
             Outcome::Reply(reply) => reply,
+            Outcome::Initialize { password } => self.finish_initialize(&password, now)?,
+            Outcome::Login {
+                password,
+                stored_hash,
+            } => self.finish_login(&password, stored_hash.as_deref(), now)?,
+            Outcome::ChangePassword {
+                current,
+                next,
+                stored_hash,
+            } => {
+                self.finish_password_change(session, &current, &next, stored_hash.as_deref(), now)?
+            }
             Outcome::ViewContribution(runtime) => Reply::ok(runtime.contribution_view()?),
             Outcome::UpdateContribution(runtime, changes) => {
                 let policy = runtime.update_contribution(changes, i64::try_from(now / 1_000)?)?;

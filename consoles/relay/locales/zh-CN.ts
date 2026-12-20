@@ -118,4 +118,5 @@ export const zhCN = {
   credentialLimit: '此节点的凭据数量已达上限。',
   invalidName: '请输入一个简短、易于识别的名称。',
   invalidValues: '此节点无法接受提交的值，请检查表单后重试。',
+  invalidProxySource: '此节点无法识别客户端来源地址，请检查反向代理的来源 IP 请求头配置。',
 } satisfies typeof en

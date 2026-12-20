@@ -46,6 +46,7 @@ const (
 	codeCredentialCapacity     = "credential_capacity"
 	codeAlreadyCompleted       = "already_completed"
 	codeInvalidName            = "invalid_name"
+	codeInvalidProxySource     = "invalid_proxy_source"
 
 	// WSAECONNREFUSED from Winsock; stdlib syscall.ECONNREFUSED on Windows is a
 	// synthetic placeholder that does not match real connectex errors.
@@ -173,6 +174,8 @@ func (failure *apiFailure) Error() string {
 		return "relay enrollment was already completed"
 	case codeInvalidName:
 		return "relay rejected the device name"
+	case codeInvalidProxySource:
+		return "relay could not verify client address; check its proxy source-IP header configuration"
 	}
 	code := sanitizeRemoteCode(failure.ErrorCode)
 	if code == "" {

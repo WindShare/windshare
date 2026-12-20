@@ -8,10 +8,13 @@ use windshare_relay_console::{
 };
 use windshare_relay_core::identifiers::ShareId;
 
+const LOCAL_SOURCE: ClientSource =
+    ClientSource::Resolved(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
 pub(super) fn client(session: &str) -> Client<'_> {
     Client {
         session,
-        source: Ok(std::net::Ipv4Addr::LOCALHOST.into()),
+        source: &LOCAL_SOURCE,
     }
 }
 
@@ -554,6 +557,12 @@ fn login_source_limits_survive_restart_without_blocking_another_network() {
         post(&console, "/api/initialize", &setup, "").status,
         StatusCode::OK
     );
+    // Malformed payloads fail fast without spending the login budget.
+    for _ in 0..5 {
+        let malformed = post(&console, "/api/login", &json!({}), "");
+        assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+        assert_eq!(malformed.body["error"], "invalid_request");
+    }
     let login = json!({"password": password});
     assert_eq!(
         post(&console, "/api/login", &login, "").status,
@@ -561,7 +570,7 @@ fn login_source_limits_survive_restart_without_blocking_another_network() {
     );
     // Exercise committed failures without running a password hash for each attempt.
     let rejected = json!({"password": "x".repeat(512)});
-    for _ in 1..8 {
+    for _ in 1..12 {
         assert_eq!(
             post(&console, "/api/login", &rejected, "").status,
             StatusCode::UNAUTHORIZED
@@ -572,15 +581,131 @@ fn login_source_limits_survive_restart_without_blocking_another_network() {
     let limited = post(&console, "/api/login", &login, "");
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited.body["error"], "slow_down");
+    let remote_source = ClientSource::Resolved("192.0.2.1".parse().unwrap());
     let remote = Client {
         session: "",
-        source: Ok("192.0.2.1".parse().unwrap()),
+        source: &remote_source,
     };
     let reply = console
         .dispatch(&Method::POST, "/api/login", &login, remote, 200, None)
         .unwrap();
     assert_eq!(reply.status, StatusCode::OK);
     assert!(reply.cookie.is_some());
+}
+
+#[test]
+fn invalid_proxy_header_rejects_login_without_breaking_sessions_or_password_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.sqlite");
+    let identity = Identity::generate().unwrap();
+    let console = open(&path, &identity, &Policy::default());
+    let setup =
+        json!({"token": identity.initialization_token(), "password": "initial-owner-password"});
+    let bad_source = ClientSource::InvalidProxyHeader {
+        peer: std::net::Ipv4Addr::LOCALHOST.into(),
+        reason: "trusted proxy source IP missing".into(),
+    };
+    let bad = |session| Client {
+        session,
+        source: &bad_source,
+    };
+    let initialized = console
+        .dispatch(&Method::POST, "/api/initialize", &setup, bad(""), 100, None)
+        .unwrap();
+    assert_eq!(initialized.status, StatusCode::OK);
+    let session = initialized.cookie.unwrap();
+
+    let login = console
+        .dispatch(
+            &Method::POST,
+            "/api/login",
+            &json!({"password": "initial-owner-password"}),
+            bad(""),
+            100,
+            None,
+        )
+        .unwrap();
+    assert_eq!(login.status, StatusCode::BAD_REQUEST);
+    assert_eq!(login.body, json!({"error": "invalid_proxy_source"}));
+
+    assert_eq!(
+        console
+            .dispatch(
+                &Method::GET,
+                "/api/session",
+                &json!({}),
+                bad(&session),
+                100,
+                None
+            )
+            .unwrap()
+            .status,
+        StatusCode::OK
+    );
+    let rotated = console
+        .dispatch(
+            &Method::POST,
+            "/api/password",
+            &json!({"current_password": "initial-owner-password", "new_password": "rotated-owner-password"}),
+            bad(&session),
+            100,
+            None,
+        )
+        .unwrap();
+    assert_eq!(rotated.status, StatusCode::OK);
+    let replacement = rotated.cookie.unwrap();
+    assert_eq!(
+        console
+            .dispatch(
+                &Method::POST,
+                "/api/logout",
+                &json!({}),
+                bad(&replacement),
+                100,
+                None
+            )
+            .unwrap()
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[test]
+fn concurrent_password_rotation_rejects_stale_unlocked_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.sqlite");
+    let identity = Identity::generate().unwrap();
+    let console = open(&path, &identity, &Policy::default());
+    let setup =
+        json!({"token": identity.initialization_token(), "password": "initial-owner-password"});
+    let session = post(&console, "/api/initialize", &setup, "")
+        .cookie
+        .unwrap();
+    let (password, stale_hash) = console
+        .with_tx(100, |tx| {
+            let limiter = limits::Limiter {
+                source: &LOCAL_SOURCE,
+                key: &console.0.source_key,
+            };
+            Console::prepare_login(tx, limiter, &json!({"password": "initial-owner-password"}))
+        })
+        .unwrap();
+    assert_eq!(
+        post(
+            &console,
+            "/api/password",
+            &json!({"current_password": "initial-owner-password", "new_password": "rotated-owner-password"}),
+            &session,
+        )
+        .status,
+        StatusCode::OK
+    );
+    let stale = console
+        .finish_login(&password, stale_hash.as_deref(), 200)
+        .unwrap();
+    assert_eq!(stale.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(stale.body, json!({"error": "invalid_password"}));
+    assert!(stale.cookie.is_none());
 }
 
 fn open_contribution_fixture() -> (tempfile::TempDir, Console, crate::node::Runtime, String) {

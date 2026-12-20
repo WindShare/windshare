@@ -1,4 +1,4 @@
-use super::{Result, limits::Source};
+use super::Result;
 use crate::node::access::{BoundAccount, DeviceCredential, DeviceKeys};
 use anyhow::ensure;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -9,19 +9,23 @@ const PENDING_ENROLLMENTS: &str = "json_extract(body, '$.state') = 'Pending'";
 
 pub(super) struct Management<'db> {
     pub db: Transaction<'db>,
-    pub(super) source: Source<'db>,
+    now: u64,
     credential: Option<DeviceCredential>,
 }
 
 impl<'db> Management<'db> {
-    pub(super) fn begin(db: &'db mut Connection, source: Source<'db>, now: u64) -> Result<Self> {
+    pub(super) fn begin(db: &'db mut Connection, now: u64) -> Result<Self> {
         let db = db.transaction()?;
         cleanup(&db, now)?;
         Ok(Self {
             db,
-            source,
+            now,
             credential: None,
         })
+    }
+
+    pub(super) const fn now(&self) -> u64 {
+        self.now
     }
 
     pub(super) fn save_credential(&mut self, key: Credential) -> Result<bool> {

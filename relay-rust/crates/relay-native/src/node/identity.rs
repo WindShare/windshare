@@ -109,11 +109,15 @@ impl Identity {
     }
 
     pub(crate) fn console_source_key(&self) -> [u8; 32] {
-        // Keep short-lived counters valid across restarts without another operator secret.
-        windshare_relay_access::source::hmac_sha256(
-            &self.seed,
-            &[b"windshare/node-console/source-key/v1"],
+        use ed25519_dalek::Signer;
+        // Derive a stable per-node HMAC key via Ed25519 so counters survive restarts
+        // without another operator secret or cross-primitive reuse of the raw seed.
+        Sha256::digest(
+            self.key()
+                .sign(b"windshare/node-console/source-key/v1")
+                .to_bytes(),
         )
+        .into()
     }
 
     pub(crate) fn initialization_token(&self) -> String {

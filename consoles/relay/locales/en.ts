@@ -116,4 +116,5 @@ export const en = {
   credentialLimit: 'This node has reached its credential limit.',
   invalidName: 'Enter a short, descriptive name.',
   invalidValues: 'This node could not accept these values. Check the form and try again.',
+  invalidProxySource: 'This node could not identify your network address. Check its proxy source-IP header configuration.',
 }

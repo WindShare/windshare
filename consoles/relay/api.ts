@@ -55,6 +55,7 @@ const messages = {
   credential_capacity: message(relayCopy, 'credentialLimit'),
   invalid_name: message(relayCopy, 'invalidName'),
   invalid_request: message(relayCopy, 'invalidValues'),
+  invalid_proxy_source: message(relayCopy, 'invalidProxySource'),
 }
 
 export class RelayClient {

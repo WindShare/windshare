@@ -1,4 +1,10 @@
-use super::{Console, Digest, Reply, Result, database::Management, limits::Operation, random};
+use super::{
+    Console, Digest, Reply, Result,
+    database::Management,
+    limits::{Limiter, Operation},
+    random,
+};
+use anyhow::anyhow;
 use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
@@ -40,6 +46,14 @@ pub(super) fn authenticated(db: &Connection, session: &str, now: u64) -> Result<
     )?)
 }
 
+fn stored_password(db: &Connection) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT password FROM console_owner WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
 fn sign_in(db: &Connection, now: u64) -> Result<Reply> {
     let secret = text_id(&random::<32>()?);
     db.execute(
@@ -56,73 +70,139 @@ fn sign_in(db: &Connection, now: u64) -> Result<Reply> {
 }
 
 fn hash_password(password: &str) -> Result<String> {
-    if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
-        return Err(invalid().into());
-    }
-    let salt = SaltString::encode_b64(&random::<16>()?).map_err(|_| invalid())?;
+    let salt =
+        SaltString::encode_b64(&random::<16>()?).map_err(|e| anyhow!("password salt: {e}"))?;
     Ok(Argon2::default()
         .hash_password(password.as_bytes(), &salt)
-        .map_err(|_| invalid())?
+        .map_err(|e| anyhow!("password hash: {e}"))?
         .to_string())
 }
 
-fn verify_stored_password(db: &Connection, password: &str) -> Result<bool> {
-    let stored: Option<String> = db
-        .query_row("SELECT password FROM console_owner WHERE id=1", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    Ok(password.len() <= MAX_PASSWORD
-        && stored.as_ref().is_some_and(|s| {
+fn verify_password(stored: Option<&str>, password: &str) -> bool {
+    password.len() <= MAX_PASSWORD
+        && stored.is_some_and(|s| {
             PasswordHash::new(s).is_ok_and(|hash| {
                 Argon2::default()
                     .verify_password(password.as_bytes(), &hash)
                     .is_ok()
             })
-        }))
+        })
 }
 
 impl Console {
-    pub(super) fn initialize(&self, db: &Connection, body: &Value, now: u64) -> Result<Reply> {
+    pub(super) fn prepare_initialize(&self, db: &Connection, body: &Value) -> Result<String> {
         if initialized(db)?
             || Digest::of(required_str(body, "token")?.as_bytes()) != self.0.bootstrap
         {
             return Err(ConsoleError::forbidden("initialization_consumed").into());
         }
-        let hash = hash_password(required_str(body, "password")?)?;
-        db.execute("INSERT INTO console_owner VALUES(1,?1)", [hash])?;
-        tracing::info!(event = "node_administrator_initialized");
-        sign_in(db, now)
-    }
-
-    pub(super) fn login(tx: &Management<'_>, body: &Value, now: u64) -> Result<Reply> {
-        tx.throttle(Operation::Login, now)?;
-        let db = &tx.db;
-        if !verify_stored_password(db, required_str(body, "password")?)? {
-            return Err(ConsoleError::unauthorized("invalid_password").into());
+        let password = required_str(body, "password")?;
+        if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
+            return Err(invalid().into());
         }
-        sign_in(db, now)
+        Ok(password.to_owned())
     }
 
-    pub(super) fn change_password(tx: &Management<'_>, body: &Value, now: u64) -> Result<Reply> {
-        tx.throttle(Operation::PasswordChange, now)?;
-        let db = &tx.db;
+    pub(super) fn finish_initialize(&self, password: &str, now: u64) -> Result<Reply> {
+        let hash = hash_password(password)?;
+        self.with_tx(now, |tx| {
+            if initialized(&tx.db)? {
+                return Ok(Reply::from_console_error(ConsoleError::forbidden(
+                    "initialization_consumed",
+                )));
+            }
+            tx.db
+                .execute("INSERT INTO console_owner VALUES(1,?1)", [hash])?;
+            tracing::info!(event = "node_administrator_initialized");
+            sign_in(&tx.db, tx.now())
+        })
+    }
+
+    pub(super) fn prepare_login(
+        tx: &Management<'_>,
+        limiter: Limiter<'_>,
+        body: &Value,
+    ) -> Result<(String, Option<String>)> {
+        // Reject malformed payloads before spending node/source login budget.
+        let password = required_str(body, "password")?;
+        limiter.throttle(&tx.db, Operation::Login, tx.now())?;
+        Ok((password.to_owned(), stored_password(&tx.db)?))
+    }
+
+    pub(super) fn finish_login(
+        &self,
+        password: &str,
+        stored_hash: Option<&str>,
+        now: u64,
+    ) -> Result<Reply> {
+        if !verify_password(stored_hash, password) {
+            return Ok(Reply::from_console_error(ConsoleError::unauthorized(
+                "invalid_password",
+            )));
+        }
+        self.with_tx(now, |tx| {
+            // Reject if the owner rotated the password while Argon2 was running.
+            if stored_password(&tx.db)?.as_deref() != stored_hash {
+                return Ok(Reply::from_console_error(ConsoleError::unauthorized(
+                    "invalid_password",
+                )));
+            }
+            sign_in(&tx.db, tx.now())
+        })
+    }
+
+    pub(super) fn prepare_password_change(
+        tx: &Management<'_>,
+        limiter: Limiter<'_>,
+        body: &Value,
+    ) -> Result<(String, String, Option<String>)> {
         let current = required_str(body, "current_password")?;
         let next = required_str(body, "new_password")?;
         if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&next.len()) {
             return Err(invalid().into());
         }
-        if !verify_stored_password(db, current)? {
-            return Err(ConsoleError::forbidden("invalid_password").into());
+        limiter.throttle(&tx.db, Operation::PasswordChange, tx.now())?;
+        Ok((
+            current.to_owned(),
+            next.to_owned(),
+            stored_password(&tx.db)?,
+        ))
+    }
+
+    pub(super) fn finish_password_change(
+        &self,
+        session: &str,
+        current: &str,
+        next: &str,
+        stored_hash: Option<&str>,
+        now: u64,
+    ) -> Result<Reply> {
+        if !verify_password(stored_hash, current) {
+            return Ok(Reply::from_console_error(ConsoleError::forbidden(
+                "invalid_password",
+            )));
         }
         let hash = hash_password(next)?;
-        db.execute("UPDATE console_owner SET password=?1 WHERE id=1", [hash])?;
-        let invalidated = db.execute("DELETE FROM console_sessions", [])?;
-        tracing::info!(
-            event = "node_administrator_password_changed",
-            invalidated_sessions = invalidated
-        );
-        sign_in(db, now)
+        self.with_tx(now, |tx| {
+            if !authenticated(&tx.db, session, tx.now())? {
+                return Ok(Reply::from_console_error(ConsoleError::unauthorized(
+                    "login_required",
+                )));
+            }
+            if stored_password(&tx.db)?.as_deref() != stored_hash {
+                return Ok(Reply::from_console_error(ConsoleError::forbidden(
+                    "invalid_password",
+                )));
+            }
+            tx.db
+                .execute("UPDATE console_owner SET password=?1 WHERE id=1", [hash])?;
+            let invalidated = tx.db.execute("DELETE FROM console_sessions", [])?;
+            tracing::info!(
+                event = "node_administrator_password_changed",
+                invalidated_sessions = invalidated
+            );
+            sign_in(&tx.db, tx.now())
+        })
     }
 
     pub(super) fn logout(db: &Connection, session: &str) -> Result<Reply> {
