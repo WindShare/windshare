@@ -148,13 +148,13 @@ func TestImportRejectsOldSwitchButAllowsFreshKey(t *testing.T) {
 		}
 		return nil, errors.New("offline")
 	})})
-	req := Request{URL: p.RelayURL, Operation: AddProfile, AccessKey: "manual", ReplaceOperationID: p.OperationID}
+	req := Request{URL: p.RelayURL, Operation: AddProfile, AccessKey: "manual", Replacement: ownedSwitch(p.receipt())}
 	_, err := service.Run(t.Context(), req, nil)
 	if !errors.Is(err, ErrSettingsChanged) || setupRecovery(t, err).Action != RecoveryRestart ||
 		store.saved.SettingsRevision() != prior().SettingsRevision() || store.saved.onlyPairing() != nil {
 		t.Fatal("previous switch confirmation survived import", err)
 	}
-	req.ReplaceOperationID = ""
+	req.Replacement = KeyReplacement{}
 	result, err := service.Run(t.Context(), req, nil)
 	if err != nil || !result.RevocationPending || store.saved.revocations[p.OperationID] != p.revocation() {
 		t.Fatal("fresh key could not be saved offline", err)

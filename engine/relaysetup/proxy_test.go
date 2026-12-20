@@ -100,7 +100,7 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 				if _, err := service.Run(t.Context(), key, nil); !errors.Is(err, ErrPendingSetup) {
 					t.Fatal("plain key import displaced the pairing", err)
 				}
-				key.ReplaceOperationID = recovery.OperationID
+				key.Replacement = recovery.Replacement()
 			}
 			result, err := service.Run(t.Context(), key, nil)
 			if err != nil || store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 2 || store.saved.Profiles[1].AccessKey != key.AccessKey {

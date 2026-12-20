@@ -196,11 +196,11 @@ func TestDesktopPausedPairingAllowsAnotherRelayAndExplicitKeySwitchAfterRestart(
 	a := SetupInput{ID: "first", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
 	submitPairing(t, app, a)
 	app.work.Wait()
-	receipt := app.snapshot().Setup.receipt.OperationID
+	receipt := app.snapshot().Setup.receipt
 	b := SetupInput{ID: "second", RelayURL: other.URL, RelayOperation: relaysetup.AddProfile, AccessKey: "second-key"}
 	submitPairing(t, app, b)
 	app.work.Wait()
-	if !app.snapshot().Setup.RelaySaved || receipt == "" {
+	if !app.snapshot().Setup.RelaySaved || receipt.OperationID == "" {
 		t.Fatal("unrelated key was blocked")
 	}
 	if err := app.close().Err; err != nil {
@@ -212,10 +212,18 @@ func TestDesktopPausedPairingAllowsAnotherRelayAndExplicitKeySwitchAfterRestart(
 	submitPairing(t, restarted, a)
 	restarted.work.Wait()
 	offer := restarted.snapshot().Setup
-	if offer.Recovery != relaysetup.RecoveryReplace || offer.replaceID != receipt || cancellations.Load() != 0 {
+	if offer.Recovery != relaysetup.RecoveryReplace || offer.replacement.Target() != receipt || cancellations.Load() != 0 {
 		t.Fatal("ordinary key submission should expose only an explicit replacement", offer)
 	}
-	a.ID, a.ReplaceSetupID = "switch", offer.ID
+	a.ID, a.ReplaceSetupID, a.AccessKey = "invalid", offer.ID, "invalid key"
+	submitPairing(t, restarted, a)
+	restarted.work.Wait()
+	rejected := restarted.snapshot().Setup
+	if rejected.Recovery != relaysetup.RecoveryReplace || rejected.replacement != offer.replacement ||
+		rejected.receipt.OperationID != "" || rejected.Error == nil || rejected.Error.Code == "setup_replace" || cancellations.Load() != 0 {
+		t.Fatal("a failed switch must report the key error without acquiring the observed pairing", rejected)
+	}
+	a.ID, a.ReplaceSetupID, a.AccessKey = "switch", rejected.ID, "manual-key"
 	submitPairing(t, restarted, a)
 	restarted.work.Wait()
 	saved, err := (relaysetup.FileStore{Settings: store}).Load()

@@ -65,9 +65,15 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 	}
 	current, err := setup.engine.StartRelaySetup(ctx, engine.RelaySetupRequest{
 		URL: input.RelayURL, Anonymous: input.Anonymous, Operation: input.RelayOperation, AccessKey: input.AccessKey,
-		DeviceName: setup.defaultDeviceName(), ConfirmConsole: input.confirmConsole, ReplaceOperationID: input.replaceOperationID,
+		DeviceName: setup.defaultDeviceName(), ConfirmConsole: input.confirmConsole, Replacement: input.replacement,
 	})
 	if err != nil {
+		// A cancel can beat task admission. The previous pairing still belongs
+		// to its holder even though no replacement transaction has run.
+		result.receipt = input.replacement.OwnedReceipt()
+		if result.receipt.OperationID != "" {
+			result.RelayURL = input.RelayURL
+		}
 		return result, err
 	}
 	for observation := range current.Observations() {
@@ -94,11 +100,9 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 			// the user submitted so clients need no URL normalization of their own.
 			result.RelayURL = input.RelayURL
 		}
-		switch failure.Recovery.Action {
-		case relaysetup.RecoveryContinue, relaysetup.RecoveryReplace:
-			result.replaceID = failure.Recovery.OperationID
-		case relaysetup.RecoveryRevoke:
-			result.receipt = relaysetup.PairingReceipt{OperationID: failure.Recovery.OperationID}
+		result.replacement = failure.Recovery.Replacement()
+		if failure.Recovery.Action == relaysetup.RecoveryRevoke {
+			result.receipt = failure.Recovery.PairingReceipt
 		}
 	}
 	return result, err

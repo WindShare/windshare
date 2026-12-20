@@ -40,7 +40,7 @@ func TestResumeFencesEarlierCleanupBeforeFirstRequest(t *testing.T) {
 				calls++
 				// The new client has not made any progress or returned its result yet.
 				for _, reason := range []StopReason{AbandonPairing, ApplicationShutdown} {
-					if err := old.StopOperation(t.Context(), before.receipt(), reason); !errors.Is(err, ErrNoPendingSetup) {
+					if err := old.StopOperation(t.Context(), before.receipt(), reason); !errors.Is(err, ErrSetupSuperseded) {
 						t.Fatalf("stale %s reclaimed the pairing: %v", reason, err)
 					}
 				}

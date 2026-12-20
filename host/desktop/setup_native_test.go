@@ -243,6 +243,68 @@ func TestNativeKeySwitchBindsTheDisplayedPairing(t *testing.T) {
 	}
 }
 
+func TestCancelKeySwitchUsesOriginalAcquisition(t *testing.T) {
+	for _, scenario := range []string{"rejected key", "cancel before admission", "resumed elsewhere"} {
+		t.Run(scenario, func(t *testing.T) {
+			var cancellations atomic.Int32
+			relay := relayWithUnconfirmedInstallation(t, &cancellations)
+			settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+			store := relaysetup.FileStore{Settings: settings}
+			app := pairingApp(t, settings, relaysetup.Dependencies{})
+			input := SetupInput{ID: "pair", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
+			submitPairing(t, app, input)
+			app.work.Wait()
+			// A resumed pairing cannot be cancelled with a receipt reconstructed from its ID.
+			input.ID = "resume"
+			submitPairing(t, app, input)
+			app.work.Wait()
+			paused := app.snapshot().Setup
+			if paused.Recovery != relaysetup.RecoveryContinue || paused.receipt.ResumeCount != 1 {
+				t.Fatal("expected a resumed installation", paused)
+			}
+
+			input.ID, input.ReplaceSetupID, input.AccessKey = "switch", paused.ID, "invalid key"
+			if scenario == "cancel before admission" {
+				run := app.deps.setup
+				app.deps.setup = func(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
+					<-ctx.Done()
+					return run(ctx, input, progress)
+				}
+			}
+			submitPairing(t, app, input)
+			if scenario != "cancel before admission" {
+				app.work.Wait()
+				if failed := app.snapshot().Setup; failed.Recovery != relaysetup.RecoveryContinue || failed.receipt != paused.receipt || cancellations.Load() != 0 {
+					t.Fatal("rejected key should leave the original pairing resumable", failed)
+				}
+			}
+			if scenario == "resumed elsewhere" {
+				other := relaysetup.New(relaysetup.Dependencies{Store: store})
+				result, err := other.Run(t.Context(), relaysetup.Request{URL: relay.URL, Operation: relaysetup.AddProfile}, nil)
+				if err == nil || result.Pairing.OperationID != paused.receipt.OperationID || result.Pairing.ResumeCount != 2 {
+					t.Fatal("second client did not resume the installation", err)
+				}
+			}
+			if reply := app.execute(Request{Command: "cancel_setup", SetupID: input.ID}); reply.Error != nil {
+				t.Fatal(reply.Error)
+			}
+			app.work.Wait()
+			saved, err := store.Load()
+			view := app.snapshot().Setup
+			if err != nil || len(saved.Profiles) != 0 || view.State != "failed" || view.Error == nil {
+				t.Fatal("cannot report an unconfirmed cancellation as successful", view, err)
+			}
+			if scenario == "resumed elsewhere" {
+				if saved.PendingFor(relay.URL) == nil || cancellations.Load() != 0 || view.Recovery != relaysetup.RecoveryBlocked {
+					t.Fatal("stale cancellation did not respect the new acquisition", view)
+				}
+			} else if saved.PendingFor(relay.URL) != nil || cancellations.Load() != 1 || view.Recovery != relaysetup.RecoveryRevoke {
+				t.Fatal("expected local cleanup and a retry for the failed revocation", view, cancellations.Load())
+			}
+		})
+	}
+}
+
 func TestNativeRevocationFailureAllowsAnotherRelay(t *testing.T) {
 	var cancellations atomic.Int32
 	first := relayWithUnconfirmedInstallation(t, &cancellations)

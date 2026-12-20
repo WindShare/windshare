@@ -66,11 +66,11 @@ type Request struct {
 	AccessKey            string
 	Operation            Operation
 	// A key import may replace only the exact pairing the caller chose to abandon.
-	ReplaceOperationID string
+	Replacement KeyReplacement
 }
 type Result struct {
-	// Pairing identifies the enrollment actually acquired by this run, including
-	// on interruption. An observed replacement offer carries no cleanup authority.
+	// Pairing identifies the acquisition held by this run, including a
+	// previous acquisition retained across a rejected key replacement.
 	Pairing PairingReceipt
 	// Report skipped files separately from the requested relay's outcome.
 	IsolatedRecords                  []RecordIssue
@@ -171,22 +171,25 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 	if service.dependencies.Store == nil {
 		return Result{}, errors.New("relay configuration storage is unavailable")
 	}
-	store := &recoveryStore{Store: service.dependencies.Store, request: request,
+	store := &recoveryStore{Store: service.dependencies.Store, url: request.URL,
 		recovery: Recovery{Action: RecoveryUnknown, RelayURL: request.URL}}
 	dependencies := service.dependencies
 	dependencies.Store = store
 	run := workflow{dependencies: dependencies}
 	result, resultErr = run.execute(ctx, request, progress)
 	result.IsolatedRecords = store.isolated
-	service.logIsolated(store.isolated, store.ownedID)
+	if resultErr != nil && request.Replacement.target.OperationID != "" {
+		result.Pairing = request.Replacement.OwnedReceipt()
+	}
+	service.logIsolated(store.isolated, result.Pairing.OperationID)
 	if resultErr != nil {
 		failure, ok := errors.AsType[*SetupError](resultErr)
 		if !ok {
-			failure = &SetupError{Recovery: store.recovery, cause: resultErr}
+			failure = &SetupError{Recovery: store.outcome(result.Pairing, request.Replacement), cause: resultErr}
 		}
 		recovery := failure.Recovery
 		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
-			"operation", request.Operation, "operation_id", recovery.OperationID,
+			"operation", request.Operation, "operation_id", recovery.OperationID, "resume_count", recovery.ResumeCount,
 			"relay_url", recovery.RelayURL, "recovery", recovery.Action,
 			"suggest_access_key", failure.SuggestAccessKey(), "reason", resultErr)
 		resultErr = failure

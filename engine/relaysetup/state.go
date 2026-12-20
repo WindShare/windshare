@@ -77,7 +77,7 @@ func (requesting) stage() string { return "requesting" }
 func (awaiting) stage() string   { return "awaiting" }
 func (installing) stage() string { return "installing" }
 
-// PairingReceipt limits cleanup to one acquisition of a durable enrollment.
+// PairingReceipt identifies one acquisition for cleanup and key replacement.
 // Another client can resume the same operation without changing its phase.
 type PairingReceipt struct {
 	OperationID string
@@ -104,7 +104,7 @@ func (pending *PendingSetup) matches(request Request) bool {
 	}
 	// Both browser entry points can resume a pairing. An ordinary key import
 	// never acquires it, even at the same address.
-	return request.AccessKey == "" || (request.ReplaceOperationID != "" && request.ReplaceOperationID == pending.OperationID)
+	return request.AccessKey == "" || request.Replacement.target == pending.receipt()
 }
 
 func (pending *PendingSetup) enrollment() enrollment {

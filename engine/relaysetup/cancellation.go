@@ -82,7 +82,7 @@ func (service *Service) StopOperation(ctx context.Context, receipt PairingReceip
 		if pending.receipt() != receipt {
 			service.dependencies.Log.Info("relay_setup_cleanup_superseded", "operation_id", operationID,
 				"expected_resume_count", receipt.ResumeCount, "current_resume_count", pending.ResumeCount)
-			return ErrNoPendingSetup
+			return ErrSetupSuperseded
 		}
 		// A temporary profile conflict or expired browser code doesn't
 		// tell us whether the server already activated the claimed key.
@@ -131,6 +131,9 @@ func (current *Snapshot) abandonPairing(pending *PendingSetup) (*PendingSetup, e
 		return nil, err
 	}
 	active := current.pairings[pending.OperationID]
+	if active.receipt() != pending.receipt() {
+		return nil, ErrSetupSuperseded
+	}
 	if _, ok := active.phase.(installing); ok {
 		if work := active.revocation(); !work.inUse(*current) {
 			current.trackRevocation(work)
@@ -145,10 +148,10 @@ func (current *Snapshot) retireInvalidated(pending *PendingSetup) error {
 		return err
 	}
 	active := current.pairings[pending.OperationID]
-	if active.receipt() != pending.receipt() || active.RelayRevision != pending.RelayRevision || active.validity(*current) != invalidatedByImport {
+	if active.RelayRevision != pending.RelayRevision || active.validity(*current) != invalidatedByImport {
 		return ErrSetupSuperseded
 	}
-	_, err := current.abandonPairing(active)
+	_, err := current.abandonPairing(pending)
 	return err
 }
 
@@ -163,7 +166,7 @@ func (run *workflow) retireInvalidated(ctx context.Context, pending *PendingSetu
 		return err
 	}
 	run.logInvalidation(saved, pending)
-	if request.ReplaceOperationID != "" {
+	if request.Replacement.target.OperationID != "" {
 		// An old switch confirmation cannot authorize writing into a new import.
 		return errSettingsChangedBeforePending
 	}

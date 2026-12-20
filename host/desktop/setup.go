@@ -15,21 +15,21 @@ import (
 )
 
 type SetupInput struct {
-	confirmConsole     relaysetup.ConfirmConsole
-	replaceOperationID string
-	ReplaceSetupID     string                      `json:"replace_setup_id,omitempty"`
-	Anonymous          bool                        `json:"anonymous,omitempty"`
-	ID                 string                      `json:"id"`
-	RelayURL           string                      `json:"relay_url"`
-	FrontURL           string                      `json:"front_url"`
-	AccessKey          string                      `json:"access_key,omitempty"`
-	RelayOperation     relaysetup.Operation        `json:"relay_operation,omitempty"`
-	Preference         *relayconfig.PreferenceEdit `json:"preference,omitempty"`
+	confirmConsole relaysetup.ConfirmConsole
+	replacement    relaysetup.KeyReplacement
+	ReplaceSetupID string                      `json:"replace_setup_id,omitempty"`
+	Anonymous      bool                        `json:"anonymous,omitempty"`
+	ID             string                      `json:"id"`
+	RelayURL       string                      `json:"relay_url"`
+	FrontURL       string                      `json:"front_url"`
+	AccessKey      string                      `json:"access_key,omitempty"`
+	RelayOperation relaysetup.Operation        `json:"relay_operation,omitempty"`
+	Preference     *relayconfig.PreferenceEdit `json:"preference,omitempty"`
 }
 
 type SetupResult struct {
 	receipt           relaysetup.PairingReceipt
-	replaceID         string
+	replacement       relaysetup.KeyReplacement
 	RevocationPending bool
 	IsolatedRecords   int
 	FrontendSaved     bool
@@ -114,7 +114,7 @@ type SetupView struct {
 	Step              SetupStep `json:"step,omitzero"`
 	guestRequested    bool
 	receipt           relaysetup.PairingReceipt
-	replaceID         string
+	replacement       relaysetup.KeyReplacement
 	State             string                    `json:"state"`
 	ID                string                    `json:"id,omitempty"`
 	OperationID       string                    `json:"operation_id,omitempty"`
@@ -144,27 +144,28 @@ type setupCommand struct {
 	operationID string
 }
 
-// A rendered setup ID authorizes one decision. Only the host may translate it
-// into the durable operation ID, which can outlive this desktop session.
-func (view SetupView) replacementFor(input SetupInput, operationID string) (string, error) {
+// A rendered setup ID authorizes one decision. Only the host can resolve it
+// to the exact pairing acquisition offered by the engine.
+func (view SetupView) replacementFor(input SetupInput, operationID string) (relaysetup.KeyReplacement, error) {
+	var none relaysetup.KeyReplacement
 	if input.ReplaceSetupID == "" {
 		// A different relay is independent. An ordinary key submission must
 		// never silently consume a pairing already displayed for this address.
 		if view.State == "failed" && view.Recovery == relaysetup.RecoveryContinue &&
 			input.AccessKey != "" && input.RelayURL == view.RelayURL && operationID == view.OperationID && input.RelayOperation == view.RelayOperation {
-			return "", relaysetup.ErrPendingSetup
+			return none, relaysetup.ErrPendingSetup
 		}
-		return "", nil
+		return none, nil
 	}
-	if view.State != "failed" || (view.Recovery != relaysetup.RecoveryContinue && view.Recovery != relaysetup.RecoveryReplace) {
-		return "", relaysetup.ErrSetupSuperseded
+	if view.State != "failed" || view.replacement == none {
+		return none, relaysetup.ErrSetupSuperseded
 	}
-	if input.ReplaceSetupID != view.ID || view.replaceID == "" || input.AccessKey == "" ||
+	if input.ReplaceSetupID != view.ID || input.AccessKey == "" ||
 		view.OperationID != operationID || input.RelayURL != view.RelayURL || input.RelayOperation != view.RelayOperation ||
 		input.FrontURL != "" || input.Anonymous || input.Preference != nil {
-		return "", relaysetup.ErrPendingSetup
+		return none, relaysetup.ErrPendingSetup
 	}
-	return view.replaceID, nil
+	return view.replacement, nil
 }
 
 func (a *Application) configure(request Request) error {
@@ -212,7 +213,7 @@ func (a *Application) configure(request Request) error {
 	}
 	a.setupRequests[input.ID] = setupCommand{input: *input, operationID: request.OperationID}
 	run := *input
-	run.replaceOperationID = replacement
+	run.replacement = replacement
 	a.startSetupAttemptLocked(run, stepDiscovering)
 	return nil
 }
@@ -305,7 +306,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.setup.guestRequested = false
 	ownerCommitted := err == nil && result.RelaySaved
 	recovery, suggestAccessKey := setupRecovery(result, err)
-	a.recordPairingLocked(result, recovery, input.replaceOperationID)
+	a.recordPairingLocked(result, recovery, input.replacement.Target())
 	if guestRequested && !ownerCommitted && !a.closing {
 		input.Anonymous = true
 		input.FrontURL = ""
@@ -320,14 +321,14 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.setup.RelayURL = result.RelayURL
 	a.setup.IsolatedRecords = result.IsolatedRecords
 	a.setup.RevocationPending = result.RevocationPending
-	a.setup.receipt, a.setup.replaceID = result.receipt, result.replaceID
+	a.setup.receipt, a.setup.replacement = result.receipt, result.replacement
 	// guestSetup interrupts ctx to switch to anonymous access, not to cancel
 	// setup. If owner approval already committed before the interrupt took
 	// effect, keep the saved owner credential and finish normally.
 	guestSuperseded := guestRequested && ownerCommitted
 	// A key switch can still be notifying the old console after the new key
 	// is durable. A late cancel must not report that the switch was undone.
-	switchCommitted := input.replaceOperationID != "" && result.RelaySaved
+	switchCommitted := input.replacement.Target().OperationID != "" && result.RelaySaved
 	cancelled := (ctx.Err() != nil && !guestSuperseded && !switchCommitted) || a.closing
 	a.interruptSetup()
 	a.interruptSetup = nil
@@ -372,7 +373,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 }
 
 func setupFailure(err error) *Failure {
-	if setupErr, ok := errors.AsType[*relaysetup.SetupError](err); ok && setupErr.Recovery.Action == relaysetup.RecoveryReplace {
+	if setupErr, ok := errors.AsType[*relaysetup.SetupError](err); ok && setupErr.Recovery.Action == relaysetup.RecoveryReplace && errors.Is(err, relaysetup.ErrPendingSetup) {
 		return &Failure{Code: "setup_replace", Message: "This relay has an unfinished pairing. Clear the key to resume it, or switch to this key."}
 	}
 	switch {
@@ -454,7 +455,7 @@ func (a *Application) cancelSetupRequest(id string) error {
 
 func (view SetupView) cleanupReceipt(recovery relaysetup.RecoveryAction) relaysetup.PairingReceipt {
 	// A blocked request observes another operation's receipt without owning it.
-	if view.RelaySaved || recovery == relaysetup.RecoveryRestart || recovery == relaysetup.RecoveryBlocked || recovery == relaysetup.RecoveryReplace {
+	if view.RelaySaved || !recovery.AllowsCleanup() {
 		return relaysetup.PairingReceipt{}
 	}
 	return view.receipt
@@ -484,6 +485,7 @@ func (a *Application) stopSetupLocked(source setupStopSource) {
 
 func (view *SetupView) clearFailure() {
 	view.Recovery, view.SuggestAccessKey, view.Error = "", false, nil
+	view.replacement = relaysetup.KeyReplacement{}
 }
 
 func (a *Application) startSetupCleanupLocked(source setupStopSource) {
@@ -512,6 +514,10 @@ func (a *Application) finishSetupStop(receipt relaysetup.PairingReceipt, reason 
 		return
 	case err == nil:
 		a.setup.State = "cancelled"
+	case errors.Is(err, relaysetup.ErrSetupSuperseded):
+		a.setup.State = "failed"
+		a.setup.Recovery = relaysetup.RecoveryBlocked
+		a.setup.Error = setupFailure(err)
 	case errors.Is(err, relaysetup.ErrDamagedSetup):
 		// Retrying cleanup cannot restore missing authority. Keep other relays usable.
 		a.setup.State = "failed"
@@ -546,22 +552,26 @@ type sessionPairing struct {
 	onExit  relaysetup.StopReason
 }
 
-func (a *Application) recordPairingLocked(result SetupResult, recovery relaysetup.RecoveryAction, replacement string) {
+func (a *Application) recordPairingLocked(result SetupResult, recovery relaysetup.RecoveryAction, replacement relaysetup.PairingReceipt) {
 	if result.RelaySaved {
-		delete(a.pairings, replacement)
+		delete(a.pairings, replacement.OperationID)
 	}
 	receipt := result.receipt
 	id := receipt.OperationID
 	if id == "" {
 		return
 	}
-	if result.RelaySaved || recovery == relaysetup.RecoveryRestart || recovery == relaysetup.RecoveryRevoke || recovery == relaysetup.RecoveryBlocked {
+	if result.RelaySaved || !recovery.AllowsCleanup() || recovery == relaysetup.RecoveryRevoke {
 		delete(a.pairings, id)
 		return
 	}
 	// Only the creating share can retain cascade rights through uninterrupted
 	// retries. A gap means a different client resumed the enrollment in between.
 	previous := a.pairings[id]
+	if previous.receipt == receipt {
+		// Retaining a receipt after a rejected key switch is not a new resume.
+		return
+	}
 	shareID := a.setup.OperationID
 	if receipt.ResumeCount != 0 && (previous.shareID != shareID || previous.receipt.ResumeCount+1 != receipt.ResumeCount) {
 		shareID = ""
@@ -578,7 +588,7 @@ func (a *Application) takeSetupCleanupLocked(recovery relaysetup.RecoveryAction,
 	reason := relaysetup.AbandonPairing
 	switch source {
 	case stopWithShare:
-		if a.pairings[receipt.OperationID].shareID != a.setup.OperationID {
+		if owner := a.pairings[receipt.OperationID]; owner.shareID != a.setup.OperationID || owner.receipt != receipt {
 			// Interrupt this form, but leave a borrowed pairing available on disk.
 			return relaysetup.PairingReceipt{}, reason
 		}
@@ -619,7 +629,7 @@ func (a *Application) abandonParkedLocked(shareID, activeID string) {
 			a.deps.log("host.parked_pairing_cleanup", map[string]any{
 				"operation_id": shareID, "pairing_id": id, "error": errorText(err),
 			})
-			if err == nil || errors.Is(err, relaysetup.ErrRevocationPending) || errors.Is(err, relaysetup.ErrDamagedSetup) {
+			if err == nil || errors.Is(err, relaysetup.ErrRevocationPending) || errors.Is(err, relaysetup.ErrDamagedSetup) || errors.Is(err, relaysetup.ErrSetupSuperseded) {
 				return
 			}
 			// A failed local transaction has no durable revocation yet. Preserve

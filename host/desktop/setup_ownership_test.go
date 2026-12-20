@@ -34,7 +34,7 @@ func pairingRequest(id, shareID, url, key string) Request {
 
 func TestShareCancellationFollowsPairingsAcrossForms(t *testing.T) {
 	const share = "original"
-	for _, scenario := range []string{"two paused", "B installed", "key offer", "settings origin", "settings takeover", "other share", "own retry", "intervening client"} {
+	for _, scenario := range []string{"two paused", "B installed", "key offer", "settings origin", "settings takeover", "other share", "own retry", "failed switch after retry", "intervening client"} {
 		t.Run(scenario, func(t *testing.T) {
 			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
 			var first, second atomic.Int32
@@ -71,7 +71,7 @@ func TestShareCancellationFollowsPairingsAcrossForms(t *testing.T) {
 				}
 			case "key offer":
 				offer := submit(pairingRequest("offer", "", a.URL, "manual-key"))
-				if offer.Recovery != relaysetup.RecoveryReplace || offer.replaceID != paused.receipt.OperationID {
+				if offer.Recovery != relaysetup.RecoveryReplace || offer.replacement.Target() != paused.receipt {
 					t.Fatal("missing key replacement offer")
 				}
 			default:
@@ -91,12 +91,19 @@ func TestShareCancellationFollowsPairingsAcrossForms(t *testing.T) {
 					next = "other"
 					blockedPairingShare(t, app, next)
 				}
-				if scenario != "own retry" {
+				if scenario != "own retry" && scenario != "failed switch after retry" {
 					wantA = 0
 				}
 				retry := submit(pairingRequest("retry", next, a.URL+"/", ""))
 				if retry.receipt.OperationID != paused.receipt.OperationID || retry.receipt.ResumeCount != wantResumes {
 					t.Fatal("retry did not acquire the original enrollment", retry)
+				}
+				if scenario == "failed switch after retry" {
+					change := pairingRequest("switch", next, retry.RelayURL, "invalid key")
+					change.Setup.ReplaceSetupID = retry.ID
+					if rejected := submit(change); rejected.receipt != retry.receipt || rejected.Recovery != relaysetup.RecoveryContinue {
+						t.Fatal("key rejection lost the share's acquisition", rejected)
+					}
 				}
 			}
 			for range 2 {

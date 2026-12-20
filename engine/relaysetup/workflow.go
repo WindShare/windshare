@@ -72,7 +72,7 @@ func validateSetupRequest(request Request) error {
 	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
 		return errGuestRequiresKeylessAdd
 	}
-	if request.ReplaceOperationID != "" && request.AccessKey == "" {
+	if request.Replacement.target.OperationID != "" && request.AccessKey == "" {
 		return errMissingReplacementKey
 	}
 	if request.AccessKey != "" {
@@ -90,7 +90,7 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	if err != nil {
 		return Result{}, err
 	}
-	if request.ReplaceOperationID != "" {
+	if request.Replacement.target.OperationID != "" {
 		return run.replacePairing(ctx, saved, request)
 	}
 	if pending := saved.PendingFor(request.URL); pending != nil {
@@ -176,7 +176,7 @@ func (run *workflow) releaseForReplacement(ctx context.Context, saved Snapshot, 
 		return saved, err
 	}
 	if request.AccessKey != "" && pending.validity(saved) == pairingCurrent {
-		return Snapshot{}, &SetupError{Recovery: Recovery{Action: RecoveryReplace, RelayURL: request.URL, OperationID: pending.OperationID}, cause: ErrPendingSetup}
+		return Snapshot{}, &SetupError{Recovery: Recovery{Action: RecoveryReplace, RelayURL: request.URL, PairingReceipt: pending.receipt()}, cause: ErrPendingSetup}
 	}
 	if !request.Anonymous || !pending.matches(request) || !pending.GuestAvailable {
 		return Snapshot{}, ErrPendingSetup
