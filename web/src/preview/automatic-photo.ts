@@ -1,5 +1,5 @@
 import type { CatalogEntry } from '../catalog/records'
-import type { ImageHeader } from './image-header'
+import type { ImageHeader } from './image-policy'
 
 // Automatic presentation is optional: these smaller budgets leave the manual
 // preview's larger allowance available without competing with the first download.
@@ -20,10 +20,7 @@ export function isAutomaticPhotoCandidate(entry: CatalogEntry): boolean {
     /\.(png|jpe?g|webp)$/i.test(entry.name)
 }
 
-export function requireAutomaticPhotoHeader(header: ImageHeader | undefined): asserts header is ImageHeader {
-  if (header === undefined) {
-    throw new AutomaticPhotoDeferredError('Use Preview to inspect this file')
-  }
+export function requireAutomaticPhotoHeader(header: ImageHeader): void {
   if (BigInt(header.width) * BigInt(header.height) * 4n > BigInt(AUTOMATIC_PHOTO_DECODED_BYTES)) {
     throw new AutomaticPhotoDeferredError('Use Preview for this larger image')
   }
