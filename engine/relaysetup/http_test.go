@@ -139,7 +139,9 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 		wantDelay time.Duration
 	}{
 		{"invalid console certificate", &transportError{cause: x509.UnknownAuthorityError{}}, false, "", 0},
-		{"invalid console host", &transportError{cause: &net.DNSError{IsNotFound: true}}, false, "", 0},
+		{"tls handshake error", &transportError{cause: tls.AlertError(40)}, false, "", 0},
+		{"scheme mismatch", &transportError{cause: http.ErrSchemeMismatch}, false, "", 0},
+		{"dns not found", &transportError{cause: &net.DNSError{IsNotFound: true}}, true, codeTemporarilyUnavailable, defaultRetryDelay},
 		{"transport error", &transportError{cause: errors.New("unreachable")}, true, codeTemporarilyUnavailable, defaultRetryDelay},
 		{"server 5xx default delay", statusErr, true, codeTemporarilyUnavailable, defaultRetryDelay},
 		{"server 5xx honors retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 12_000}, true, codeTemporarilyUnavailable, 12 * time.Second},

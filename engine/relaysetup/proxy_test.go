@@ -194,7 +194,7 @@ func TestProxyFailureRetryPolicy(t *testing.T) {
 		{"timeout", proxyRejection(http.StatusRequestTimeout), true},
 		{"rate limited", proxyRejection(http.StatusTooManyRequests), true},
 		{"refused", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}), true},
-		{"unknown host", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: &net.DNSError{IsNotFound: true}}), false},
+		{"dns not found", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: &net.DNSError{IsNotFound: true}}), true},
 		{"dial timeout", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: context.DeadlineExceeded}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

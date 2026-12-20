@@ -3,7 +3,6 @@ package relaysetup
 import (
 	"context"
 	"errors"
-	"net"
 	"net/http"
 	"time"
 )
@@ -121,10 +120,13 @@ func (run *workflow) endPolling(pending *PendingSetup, outage pollOutage) error 
 	return err
 }
 
+// Windows (WSAHOST_NOT_FOUND) and macOS (EAI_NONAME) report offline or
+// roaming DNS failures as net.DNSError{IsNotFound: true}. Initial discovery
+// and enrollment creation do not poll, so polling relies on phase deadlines
+// rather than treating IsNotFound as permanent.
 func retryableConnectionFailure(cause error) bool {
-	dns, ok := errors.AsType[*net.DNSError](cause)
 	return !isTLSCertificateError(cause) && !isTLSHandshakeError(cause) &&
-		!errors.Is(cause, http.ErrSchemeMismatch) && (!ok || !dns.IsNotFound)
+		!errors.Is(cause, http.ErrSchemeMismatch)
 }
 
 func retryableProxyFailure(failure *proxyFailure) bool {

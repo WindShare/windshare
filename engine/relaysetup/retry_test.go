@@ -3,7 +3,10 @@ package relaysetup
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/http/httptrace"
+	"net/url"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -141,4 +144,126 @@ func TestSuccessfulProtocolResponseResetsInstallationOutage(t *testing.T) {
 			t.Fatal(err, time.Since(start), changes)
 		}
 	})
+}
+
+func TestPollingRecoversFromDNSNotFound(t *testing.T) {
+	directErr := &net.DNSError{Err: "no such host", Name: "console.example", IsNotFound: true}
+	proxyErr := &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "proxy.example", IsNotFound: true}}
+	for _, tc := range []struct {
+		name        string
+		err         error
+		useProxy    bool
+		wantProblem ConnectionProblem
+	}{
+		{"direct", directErr, false, problemDNS},
+		{"proxy", proxyErr, true, problemProxy},
+	} {
+		t.Run(tc.name+"/recovers across phases", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				store := &memoryStore{saved: pendingCredential(start)}
+				pending := store.saved.onlyPairing()
+				pending.phase = awaiting{Enrollment: pending.enrollment()}
+				claims, installs := 0, 0
+				network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
+					switch req.URL.Path {
+					case "/api/enrollments/claim":
+						claims++
+						if claims <= 2 {
+							return nil, tc.err
+						}
+						return response(http.StatusOK, credentialResponse{ID: "credential", AccessKey: "paired"})
+					case "/api/enrollments/installed":
+						installs++
+						if installs <= 2 {
+							return nil, tc.err
+						}
+						return response(http.StatusOK, struct{}{})
+					default:
+						t.Fatalf("unexpected request %s", req.URL)
+						return nil, nil
+					}
+				})
+				if tc.useProxy {
+					network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:8080"})
+				}
+				service := New(Dependencies{Store: store, Network: network})
+				result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
+				if err != nil || result.CredentialID != "credential" || store.saved.onlyPairing() != nil {
+					t.Fatalf("result=%+v err=%v pending=%+v", result, err, store.saved.onlyPairing())
+				}
+				if claims != 3 || installs != 3 {
+					t.Fatalf("claims=%d installs=%d, want 3 and 3", claims, installs)
+				}
+			})
+		})
+
+		t.Run(tc.name+"/persistent outage stops at installation window", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				store := &memoryStore{saved: pendingCredential(start)}
+				pending := store.saved.onlyPairing()
+				attempts := 0
+				network := fakeNetwork(func(*http.Request) (*http.Response, error) {
+					attempts++
+					return nil, tc.err
+				})
+				if tc.useProxy {
+					network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:8080"})
+				}
+				service := New(Dependencies{Store: store, Network: network})
+				_, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
+				if time.Since(start) != installationRecoveryWindow || attempts < 2 {
+					t.Fatalf("elapsed=%v attempts=%d err=%v", time.Since(start), attempts, err)
+				}
+				if got := ConnectionProblemOf(err); got != tc.wantProblem {
+					t.Fatalf("problem=%q, want %q (err=%v)", got, tc.wantProblem, err)
+				}
+				if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+					t.Fatalf("lost resumable pairing: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestInitialSetupFailsImmediatelyOnDNSNotFound(t *testing.T) {
+	dnsErr := &net.DNSError{Err: "no such host", Name: "missing.example", IsNotFound: true}
+	for _, stage := range []string{"discovery", "enrollment creation"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				store := &memoryStore{saved: prior()}
+				attempts := 0
+				handler := fakeHTTP(func(req *http.Request) (*http.Response, error) {
+					attempts++
+					if stage == "enrollment creation" && req.URL.Path == "/.well-known/windshare" {
+						return response(http.StatusOK, discovery{
+							Version: 1, Access: "restricted",
+							RelayURL: "https://relay.example", ConsoleURL: "https://missing.example",
+						})
+					}
+					if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.GetConn != nil {
+						trace.GetConn(req.Host)
+					}
+					return nil, dnsErr
+				})
+				service := New(Dependencies{Store: store, Network: Network{client: handler, public: handler}})
+				_, err := service.Run(t.Context(), Request{
+					URL: "https://relay.example", DeviceName: "Laptop",
+					Operation: AddProfile, TrustedConsoleOrigin: "https://missing.example",
+				}, nil)
+				wantAttempts := 1
+				if stage == "enrollment creation" {
+					wantAttempts = 2
+				}
+				if time.Since(start) != 0 || attempts != wantAttempts || !errors.Is(err, dnsErr) || ConnectionProblemOf(err) != problemDNS {
+					t.Fatalf("elapsed=%v attempts=%d problem=%q err=%v", time.Since(start), attempts, ConnectionProblemOf(err), err)
+				}
+				if store.saved.onlyPairing() != nil || setupRecovery(t, err).Action != RecoveryRestart {
+					t.Fatalf("initial failure retained pending pairing: %+v %v", store.saved.onlyPairing(), err)
+				}
+			})
+		})
+	}
 }
