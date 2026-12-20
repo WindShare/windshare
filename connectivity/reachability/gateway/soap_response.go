@@ -23,6 +23,8 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return nil, fmt.Errorf("%w: UPnP %s HTTP %d", errUnauthorized, action, status)
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return nil, fmt.Errorf("%w: UPnP %s HTTP %d", errControlUnsupported, action, status)
 	case http.StatusOK, http.StatusInternalServerError:
 	default:
 		return nil, fmt.Errorf("%w: UPnP %s HTTP %d", r.ErrUnavailable, action, status)

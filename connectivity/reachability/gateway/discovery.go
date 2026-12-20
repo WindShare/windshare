@@ -117,7 +117,7 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 					return r.Lease{}, err
 				}
 				client.trace(request, "upnp-install-fallback", err)
-			case retryPortConflict, skipConflictingService:
+			case retryPortConflict:
 				// The reservation step has exhausted any safe port retry.
 				// A conflict leaves the service usable by other endpoints.
 				client.trace(request, "upnp-mapping-conflict", err)

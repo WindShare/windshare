@@ -17,7 +17,6 @@ const (
 	noInstallFallback installFallback = iota
 	tryFixedPort
 	retryPortConflict
-	skipConflictingService
 	tryNextService
 	skipUnreachableService
 	discardService
@@ -32,45 +31,40 @@ func fallbackForCreation(err error) installFallback {
 	if errors.Is(err, errRequestNotSent) {
 		return skipUnreachableService
 	}
+	if errors.Is(err, errControlUnsupported) {
+		return discardService
+	}
 	f, ok := errors.AsType[*SOAPFault](err)
 	if !ok || f.StatusCode != http.StatusInternalServerError {
 		return noInstallFallback
 	}
 	switch f.Action {
+	case "AddAnyPortMapping":
+		switch f.Code {
+		case soapInvalidAction, soapOptionalActionNotImplemented:
+			return tryFixedPort
+		case soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly, soapNoPorts:
+			return discardService
+		default:
+			return tryNextService
+		}
 	case "AddPortMapping":
 		switch f.Code {
 		case soapConflict:
 			return retryPortConflict
-		case soapInvalidAction, soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly:
+		case soapInvalidAction, soapOptionalActionNotImplemented,
+			soapSamePortOnly, soapPermanentOnly, soapExternalWildcardOnly, soapNoPorts:
 			return discardService
-		}
-		return fallbackForPortRejection(f.Code)
-	case "AddAnyPortMapping":
-		if f.Code == soapInvalidAction {
-			return tryFixedPort
-		}
-		return fallbackForPortRejection(f.Code)
-	case "AddPinhole":
-		switch f.Code {
-		case soapInvalidAction:
-			return discardService
-		case soapPinholeSpaceExhausted, soapProtocolNotSupported:
-			// Capacity can recover and another protocol may still work.
+		default:
 			return tryNextService
 		}
-	}
-	return noInstallFallback
-}
-
-func fallbackForPortRejection(code uint16) installFallback {
-	switch code {
-	case soapArgumentValueOutOfRange:
-		// A rejected argument says nothing about other mappings using this WAN.
-		return tryNextService
-	case soapOtherMechanismConflict:
-		return skipConflictingService
-	case soapNoPorts:
-		return discardService
+	case "AddPinhole":
+		switch f.Code {
+		case soapInvalidAction, soapOptionalActionNotImplemented:
+			return discardService
+		default:
+			return tryNextService
+		}
 	default:
 		return noInstallFallback
 	}

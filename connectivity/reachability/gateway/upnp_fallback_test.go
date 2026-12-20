@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
@@ -132,9 +133,19 @@ func TestAutoUPnPFallbackOnlyOnExplicitRejection(t *testing.T) {
 			resp.StatusCode = http.StatusUnauthorized
 			return resp, nil
 		}, []string{"AddAnyPortMapping"}, 0},
+		{"http forbidden", WANIPv1, func() (*http.Response, error) {
+			resp := soapEnvelope("")
+			resp.StatusCode = http.StatusForbidden
+			return resp, nil
+		}, []string{"AddPortMapping"}, 0},
+		{"http service unavailable", WANIPv2, func() (*http.Response, error) {
+			resp := soapEnvelope("")
+			resp.StatusCode = http.StatusServiceUnavailable
+			return resp, nil
+		}, []string{"AddAnyPortMapping"}, 0},
 		{"timeout", WANIPv2, func() (*http.Response, error) { return nil, context.DeadlineExceeded }, []string{"AddAnyPortMapping"}, 0},
-		{"unexpected 727 on automatic action", WANIPv2, func() (*http.Response, error) { return soapFailure("727"), nil }, []string{"AddAnyPortMapping"}, 727},
 		{"conflict with contradictory HTTP status", WANIPv2, faultWithOKStatus("729"), []string{"AddAnyPortMapping"}, 0},
+		{"action failed with contradictory HTTP status", WANIPv1, faultWithOKStatus("501"), []string{"AddPortMapping", "GetSpecificPortMappingEntry"}, 0},
 		{"ambiguous automatic port rejection", WANIPv2, faultWithOKStatus("601"), []string{"AddAnyPortMapping"}, 0},
 		{"ambiguous fixed port rejection", WANIPv1, faultWithOKStatus("601"), []string{"AddPortMapping", "GetSpecificPortMappingEntry"}, 0},
 		{"missing port", WANIPv2, func() (*http.Response, error) { return soapSuccess("AddAnyPortMapping", ""), nil }, []string{"AddAnyPortMapping"}, 0},
@@ -172,7 +183,7 @@ func TestAutoUPnPFallbackOnlyOnExplicitRejection(t *testing.T) {
 	}
 }
 
-func TestAutoUPnPContinuesOnlyAfterKnownServiceRejection(t *testing.T) {
+func TestAutoUPnPContinuesAfterExplicitRejection(t *testing.T) {
 	for _, tc := range []struct {
 		failedAction    string
 		code            string
@@ -181,11 +192,16 @@ func TestAutoUPnPContinuesOnlyAfterKnownServiceRejection(t *testing.T) {
 		{"GetExternalIPAddress", "401", true},
 		{"GetExternalIPAddress", "606", false},
 		{"AddPortMapping", "401", true},
+		{"AddPortMapping", "402", true},
+		{"AddPortMapping", "501", true},
+		{"AddPortMapping", "600", true},
+		{"AddPortMapping", "602", true},
+		{"AddPortMapping", "715", true},
+		{"AddPortMapping", "716", true},
 		{"AddPortMapping", "725", true},
 		{"AddPortMapping", "728", true},
 		{"AddPortMapping", "718", true},
 		{"AddPortMapping", "606", false},
-		{"AddPortMapping", "501", false},
 		{"GetSpecificPortMappingEntry", "401", false},
 		{"GetSpecificPortMappingEntry", "601", false},
 		{"GetSpecificPortMappingEntry", "727", false},
@@ -225,8 +241,19 @@ func TestAutoUPnPContinuesOnlyAfterKnownServiceRejection(t *testing.T) {
 }
 
 func TestUPnPRenewalRejectionNeverMovesPort(t *testing.T) {
-	for _, code := range []string{"601", "718", "727", "729"} {
-		t.Run(code, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure func() *http.Response
+	}{
+		{"501", func() *http.Response { return soapFailure("501") }},
+		{"601", func() *http.Response { return soapFailure("601") }},
+		{"602", func() *http.Response { return soapFailure("602") }},
+		{"718", func() *http.Response { return soapFailure("718") }},
+		{"727", func() *http.Response { return soapFailure("727") }},
+		{"729", func() *http.Response { return soapFailure("729") }},
+		{"http 404", func() *http.Response { return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			client := UPnP{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, _ := readSOAPRequest(t, req)
 				if action == "AddAnyPortMapping" {
@@ -245,10 +272,10 @@ func TestUPnPRenewalRejectionNeverMovesPort(t *testing.T) {
 				if action != "AddPortMapping" || args["NewExternalPort"] != "53535" {
 					t.Fatal(action, args)
 				}
-				return soapFailure(code), nil
+				return tc.failure(), nil
 			}
 			_, err = client.Renew(t.Context(), request(), lease)
-			if calls != 1 || !errors.Is(err, r.ErrUnavailable) || errors.Is(err, r.ErrLeaseLost) {
+			if calls != 1 || !errors.Is(err, r.ErrUnavailable) || errors.Is(err, r.ErrLeaseLost) || errors.Is(err, r.ErrRenewalUnconfirmed) {
 				t.Fatal(calls, err)
 			}
 		})
@@ -297,8 +324,13 @@ func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
 		name, serviceType string
 		rejections        []rejection
 	}{
+		{"fixed port invalid args", WANIPv1, []rejection{{"AddPortMapping", "402"}}},
+		{"fixed port action failed", WANIPv1, []rejection{{"AddPortMapping", "501"}}},
 		{"fixed port argument out of range", WANIPv1, []rejection{{"AddPortMapping", "601"}}},
+		{"automatic port action failed", WANIPv2, []rejection{{"AddAnyPortMapping", "501"}}},
 		{"automatic port argument out of range", WANIPv2, []rejection{{"AddAnyPortMapping", "601"}}},
+		{"optional automatic action not implemented then fixed port rejected", WANIPv2, []rejection{{"AddAnyPortMapping", "602"}, {"AddPortMapping", "602"}}},
+		{"automatic port external wildcard required", WANIPv2, []rejection{{"AddAnyPortMapping", "727"}}},
 		{"same port required after conflict", WANIPv1, []rejection{{"AddPortMapping", "718"}, {"GetSpecificPortMappingEntry", "714"}, {"AddPortMapping", "724"}}},
 		{"external wildcard required", WANIPv1, []rejection{{"AddPortMapping", "727"}}},
 		{"no ports available", WANIPv2, []rejection{{"AddAnyPortMapping", "728"}}},
@@ -331,6 +363,111 @@ func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
 			lease, err := client.Create(t.Context(), request())
 			if err != nil || lease.Token.(autoToken).service.URL != other.URL || len(remaining) != 0 {
 				t.Fatal(lease, err, remaining)
+			}
+		})
+	}
+}
+
+func TestUPnPAddAnyOptionalNotImplementedFallsBackToFixedPort(t *testing.T) {
+	var actions []string
+	client := UPnP{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
+		action, _ := readSOAPRequest(t, req)
+		actions = append(actions, action)
+		if action == "AddAnyPortMapping" {
+			return soapFailure("602"), nil
+		}
+		return successfulMapping(req), nil
+	}}
+	lease, err := client.Create(t.Context(), request())
+	want := []string{"GetExternalIPAddress", "AddAnyPortMapping", "AddPortMapping", "GetSpecificPortMappingEntry"}
+	if err != nil || lease.External.String() != "8.8.8.8:4000" || !slices.Equal(actions, want) {
+		t.Fatal(lease, actions, err)
+	}
+}
+
+func TestAutoUPnPServiceRejectionDiscardsCachedService(t *testing.T) {
+	httpStatus := func(code int) func() *http.Response {
+		return func() *http.Response {
+			return &http.Response{StatusCode: code, Body: http.NoBody}
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		serviceType string
+		local       string
+		action      string
+		failure     func() *http.Response
+	}{
+		{"fixed port HTTP 404", WANIPv1, "192.168.1.2:4000", "AddPortMapping", httpStatus(http.StatusNotFound)},
+		{"fixed port HTTP 405", WANIPv1, "192.168.1.2:4000", "AddPortMapping", httpStatus(http.StatusMethodNotAllowed)},
+		{"fixed port HTTP 501", WANIPv1, "192.168.1.2:4000", "AddPortMapping", httpStatus(http.StatusNotImplemented)},
+		{"automatic port HTTP 404", WANIPv2, "192.168.1.2:4000", "AddAnyPortMapping", httpStatus(http.StatusNotFound)},
+		{"automatic port SOAP 727", WANIPv2, "192.168.1.2:4000", "AddAnyPortMapping", func() *http.Response { return soapFailure("727") }},
+		{"fixed port SOAP 602", WANIPv1, "192.168.1.2:4000", "AddPortMapping", func() *http.Response { return soapFailure("602") }},
+		{"pinhole HTTP 404", WANIPv6Firewall, "[2606:4700::1]:4000", "AddPinhole", httpStatus(http.StatusNotFound)},
+		{"pinhole HTTP 405", WANIPv6Firewall, "[2606:4700::1]:4000", "AddPinhole", httpStatus(http.StatusMethodNotAllowed)},
+		{"pinhole HTTP 501", WANIPv6Firewall, "[2606:4700::1]:4000", "AddPinhole", httpStatus(http.StatusNotImplemented)},
+		{"pinhole SOAP 602", WANIPv6Firewall, "[2606:4700::1]:4000", "AddPinhole", func() *http.Response { return soapFailure("602") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := testUPnPRoute()
+			primary := service(tc.serviceType)
+			backup := service(tc.serviceType)
+			if tc.serviceType != WANIPv6Firewall {
+				backup = service(WANPPP)
+			}
+			backup.URL = "http://192.168.1.1/backup"
+			var mu sync.Mutex
+			var phase int
+			var primaryPostFailure []string
+			auto := AutoUPnP{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					publish([]Service{primary, backup})
+					return nil
+				},
+				HTTP: func(req *http.Request) (*http.Response, error) {
+					action, _ := readSOAPRequest(t, req)
+					if req.URL.String() == primary.URL {
+						mu.Lock()
+						if phase >= 2 {
+							primaryPostFailure = append(primaryPostFailure, action)
+						}
+						reject := phase == 1 && action == tc.action
+						if reject {
+							phase = 2
+						}
+						mu.Unlock()
+						if reject {
+							return tc.failure(), nil
+						}
+					}
+					if action == "AddAnyPortMapping" {
+						return soapReply(req, "<NewReservedPort>4000</NewReservedPort>"), nil
+					}
+					return successfulMapping(req), nil
+				},
+			}
+			req := request()
+			req.Endpoint.Local = netip.MustParseAddrPort(tc.local)
+			if _, err := auto.Create(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			phase = 1
+			mu.Unlock()
+			req.Endpoint.Protocol = r.TCP
+			lease, err := auto.Create(t.Context(), req)
+			if err != nil || lease.Token.(autoToken).service.URL != backup.URL {
+				t.Fatal(lease, err)
+			}
+			// Neither readback during fallback nor a follow-up UDP request should touch the evicted service.
+			req.Endpoint.Protocol = r.UDP
+			lease, err = auto.Create(t.Context(), req)
+			mu.Lock()
+			touched := slices.Clone(primaryPostFailure)
+			mu.Unlock()
+			if err != nil || lease.Token.(autoToken).service.URL != backup.URL || len(touched) != 0 {
+				t.Fatal(lease, touched, err)
 			}
 		})
 	}

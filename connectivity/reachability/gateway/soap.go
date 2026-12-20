@@ -18,26 +18,24 @@ import (
 const maxXMLBytes = 64 * 1024
 const maxXMLDepth = 16
 const (
-	soapInvalidAction           = 401
-	soapArgumentValueOutOfRange = 601
-	soapNotAuthorized           = 606
-	soapPinholeSpaceExhausted   = 701
-	soapNoPinhole               = 704
-	soapProtocolNotSupported    = 705
-	soapNoMapping               = 714
-	soapConflict                = 718
-	soapSamePortOnly            = 724
-	soapPermanentOnly           = 725
-	soapExternalWildcardOnly    = 727
-	soapNoPorts                 = 728
-	soapOtherMechanismConflict  = 729
+	soapInvalidAction                = 401
+	soapOptionalActionNotImplemented = 602
+	soapNotAuthorized                = 606
+	soapNoPinhole                    = 704
+	soapNoMapping                    = 714
+	soapConflict                     = 718
+	soapSamePortOnly                 = 724
+	soapPermanentOnly                = 725
+	soapExternalWildcardOnly         = 727
+	soapNoPorts                      = 728
 )
 
 var errRequestNotSent = errors.New("UPnP request not sent")
 var errUnauthorized = fmt.Errorf("%w: gateway authorization denied", r.ErrUnavailable)
+var errControlUnsupported = fmt.Errorf("%w: gateway control endpoint unsupported", r.ErrUnavailable)
 
-// SOAP codes belong to the action. HTTP status alone cannot tell us whether
-// a write was rejected or its reply was lost.
+// SOAP codes belong to the action. A generic HTTP 500 without a valid fault
+// cannot tell us whether a write was rejected or its reply was lost.
 type SOAPFault struct {
 	Action     string
 	StatusCode int
@@ -61,8 +59,9 @@ const (
 	writeAccepted
 )
 
-// Only a failure before transmission rules out side effects. A timeout or
-// broken connection alone cannot tell us whether the IGD applied the write.
+// Only pre-send failures, explicit SOAP faults, authorization denials, and
+// unsupported control endpoints (HTTP 404/405/501) rule out side effects. A
+// timeout or broken connection alone cannot tell us whether the write landed.
 func classifyWrite(err error) writeOutcome {
 	if err == nil {
 		return writeAccepted
@@ -70,7 +69,7 @@ func classifyWrite(err error) writeOutcome {
 	if errors.Is(err, errRequestNotSent) {
 		return writeNotSent
 	}
-	if _, fault := errors.AsType[*SOAPFault](err); fault || errors.Is(err, errUnauthorized) {
+	if _, fault := errors.AsType[*SOAPFault](err); fault || errors.Is(err, errUnauthorized) || errors.Is(err, errControlUnsupported) {
 		return writeRejected
 	}
 	return writeUncertain

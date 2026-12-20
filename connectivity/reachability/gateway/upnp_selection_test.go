@@ -191,6 +191,8 @@ func TestAutoUPnPRejectedCachedMappingIsNotReplayed(t *testing.T) {
 		code        uint16
 		wantWrites  int
 	}{
+		{WANIPv1, 501, 1},
+		{WANIPv2, 501, 1},
 		{WANIPv1, 601, 1},
 		{WANIPv2, 601, 1},
 		{WANIPv1, 718, 2},
