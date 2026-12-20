@@ -1,7 +1,7 @@
 use crate::{
     Account, Authority, Credential, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier,
     Registration, RegistrationOutcome, RegistrationPolicy, Session, Store, StoredPassword,
-    admission::WorkIssuance,
+    admission::{LoginTarget, WorkIssuance},
     profile::{StoredProfile, email_owner_key},
     store::{key, load, save},
 };
@@ -66,6 +66,10 @@ pub fn username(name: &str) -> Result<String> {
         Fault::Invalid
     );
     Ok(name)
+}
+
+pub fn username_key(name: &str) -> String {
+    format!("username/{name}")
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
@@ -170,6 +174,31 @@ impl<R: Store, E: Environment> Authority<R, E> {
             .map(RegistrationOutcome::Created)
     }
 
+    fn load_account_login(&self, name: &str) -> Result<LoginTarget<(AccountId, StoredPassword)>> {
+        let Some(id) = load::<AccountId>(&self.store, &username_key(name))? else {
+            return Ok(LoginTarget::Unknown);
+        };
+        let account = load::<Account>(&self.store, &key("account", &id))?.ok_or(Fault::Invalid)?;
+        Ok(account.password.map_or(LoginTarget::Unknown, |password| {
+            LoginTarget::Found((id, password))
+        }))
+    }
+
+    pub(crate) fn verify_account_login(
+        &mut self,
+        source: &str,
+        name: &str,
+        verifier: &PasswordVerifier,
+    ) -> Result<Account> {
+        let name = username(name)?;
+        self.admit_account_login(
+            source,
+            |authority| authority.load_account_login(&name),
+            verifier,
+            Self::ensure_account,
+        )
+    }
+
     /// Authenticates an account password verifier and mints a fresh device credential.
     ///
     /// # Errors
@@ -202,9 +231,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let sealed = StoredPassword::seal(verifier, salt, self.environment.password_peppers());
         if account.username.as_deref() != Some(name.as_str()) {
             if let Some(previous) = &account.username {
-                self.store.delete(&format!("username/{previous}"))?;
+                self.store.delete(&username_key(previous))?;
             }
-            save(&mut self.store, &format!("username/{name}"), &account.id)?;
+            save(&mut self.store, &username_key(&name), &account.id)?;
         }
         let pepper_id = sealed.pepper_id().to_owned();
         account.username = Some(name);

@@ -15,13 +15,39 @@ fn assert_wait<T: std::fmt::Debug>(result: Result<T>, seconds: u64) {
 }
 
 #[test]
-fn account_reserve_allows_a_typo_and_correction_despite_repeated_failures() {
+fn single_source_failures_preserve_full_burst_and_match_unknown_usernames() {
+    let mut authority = fixture();
+    let correct = test_verifier("correct");
+    let wrong = test_verifier("incorrect");
+    let (id, _) = seed_password_account(&mut authority, 1, "alice", &correct);
+
+    // Existing and unknown usernames must hit the same single-IP limit on attempt 11
+    // so a single source cannot distinguish registered accounts from misses.
+    for (source, target) in [("probe-existing", "alice"), ("probe-missing", "missing")] {
+        for _ in 0..10 {
+            assert_credentials(authority.login(source, target, &wrong));
+        }
+        let before = authority.store.put_count;
+        assert_wait(authority.login(source, target, &wrong), 60);
+        assert_eq!(authority.store.put_count, before);
+    }
+
+    // A normal caller on a fresh source gets 9 mistakes and still succeeds on try 10.
+    for _ in 0..9 {
+        assert_credentials(authority.login("home", " ALICE ", &wrong));
+    }
+    let session = authority.login("home", "alice", &correct).unwrap();
+    assert_eq!(session.account, id);
+}
+
+#[test]
+fn single_attacker_source_cannot_drain_account_headroom_for_another_source() {
     let mut authority = fixture();
     let correct = test_verifier("correct");
     let wrong = test_verifier("incorrect");
     let (id, secret) = seed_password_account(&mut authority, 1, "alice", &correct);
 
-    for _ in 0..7 {
+    for _ in 0..10 {
         assert_credentials(authority.login("repeat", " ALICE ", &wrong));
     }
     for _ in 0..3 {
@@ -31,12 +57,17 @@ fn account_reserve_allows_a_typo_and_correction_despite_repeated_failures() {
         authority.environment.now += 60;
         assert_credentials(authority.login("repeat", "alice", &wrong));
     }
-    assert_credentials(authority.login("laptop", "alice", &wrong));
-    let session = authority.login("laptop", "alice", &correct).unwrap();
+
+    // Even after sustained single-source pressure, another source keeps a full burst,
+    // including shared-NAT callers that already had multiple typos.
+    for _ in 0..3 {
+        assert_credentials(authority.login("office-nat", "alice", &wrong));
+    }
+    let session = authority.login("office-nat", "alice", &correct).unwrap();
     assert_eq!(session.account, id);
     assert_eq!(authority.refresh(&secret).unwrap().account, id);
-    // Independent success cannot reset someone else's failure history.
-    assert_wait(authority.login("repeat", "alice", &wrong), 120);
+    // Independent success cannot reset another source's cooldown.
+    assert_wait(authority.login("repeat", "alice", &wrong), 60);
 }
 
 #[test]
@@ -47,7 +78,7 @@ fn distributed_failures_remain_bounded_across_rollover_without_charging_denials(
     authority.environment.now = (authority.environment.now / DAY_SECONDS + 1) * DAY_SECONDS - 1;
     let (_, secret) = seed_password_account(&mut authority, 1, "alice", &correct);
     seed_password_account(&mut authority, 2, "bob", &correct);
-    for i in 0..10 {
+    for i in 0..20 {
         assert_credentials(authority.login(&format!("source{i}"), "alice", &wrong));
     }
 
@@ -69,43 +100,61 @@ fn distributed_failures_remain_bounded_across_rollover_without_charging_denials(
 }
 
 #[test]
-fn administrator_failure_policy_is_independent_of_the_entered_name() {
+fn admin_blind_probes_do_not_drain_global_failure_capacity_while_targeted_failures_are_bounded() {
     let mut authority = fixture();
     let correct = test_verifier("correct");
     let wrong = test_verifier("incorrect");
     authority
-        .initialize_admin("init", "init", "admin", &correct)
+        .initialize_admin("init", "init", "operator", &correct)
         .unwrap();
 
-    // Both failure modes compete for the same ordinary capacity.
-    for _ in 0..10 {
-        assert_credentials(authority.admin_login("first", "admin", &wrong));
-        assert_credentials(authority.admin_login("second", "other", &correct));
+    // Blind distributed probes with wrong usernames never touch global admin budgets.
+    for i in 0..40 {
+        assert_credentials(authority.admin_login(&format!("bot{i}"), "admin", &correct));
     }
-    for name in ["admin", "other"] {
-        assert_credentials(authority.admin_login("third", name, &wrong));
+    assert_eq!(
+        authority
+            .store
+            .scan("throttle/admin-failure-global/", None)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        authority
+            .store
+            .scan("throttle/admin-session-global/", None)
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Known-username failures share the global failure ceiling (30 burst, 2s refill)
+    // without locking out an existing session or spending on successful logins.
+    for i in 0..3 {
+        let source = format!("targeted{i}");
+        for _ in 0..10 {
+            assert_credentials(authority.admin_login(&source, " OPERATOR ", &wrong));
+        }
     }
     let before = authority.store.put_count;
-    for name in ["admin", "other"] {
-        assert_wait(authority.admin_login("third", name, &wrong), 6);
-    }
+    assert_wait(authority.admin_login("fresh-op", "operator", &correct), 2);
     assert_eq!(authority.store.put_count, before);
 
-    let session = authority
-        .admin_login("operator", " ADMIN ", &correct)
-        .unwrap();
-    authority.require_admin(&session).unwrap();
-    for i in 0..8 {
-        assert_credentials(authority.admin_login(&format!("new{i}"), "other", &wrong));
-    }
-    for name in ["admin", "other"] {
-        assert_wait(authority.admin_login("fresh", name, &wrong), 2);
-    }
-    authority.require_admin(&session).unwrap();
     authority.environment.now += 2;
-    authority
-        .admin_login("operator", "admin", &correct)
+    let first = authority
+        .admin_login("fresh-op", "operator", &correct)
         .unwrap();
+    authority.require_admin(&first).unwrap();
+    // Successful login does not consume the single refilled failure credit.
+    let second = authority
+        .admin_login("backup-op", "operator", &correct)
+        .unwrap();
+    authority.require_admin(&second).unwrap();
+
+    assert_credentials(authority.admin_login("backup-op", "operator", &wrong));
+    assert_wait(authority.admin_login("fresh-op", "operator", &correct), 2);
+    authority.require_admin(&first).unwrap();
 }
 
 #[test]

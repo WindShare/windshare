@@ -1,7 +1,7 @@
 use crate::{
     Authority, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier, Rate, Store,
     StoredPassword,
-    admission::ThrottleTarget,
+    admission::{LoginTarget, ThrottleTarget},
     password::invalid_credentials,
     registration::{digest, username},
     store::{key, load, save},
@@ -84,17 +84,18 @@ impl<R: Store, E: Environment> Authority<R, E> {
         verifier: &PasswordVerifier,
     ) -> Result<String> {
         let name = username(name)?;
-        self.admit_admin_login(source, |authority| {
-            let administrator = load::<Administrator>(&authority.store, ADMINISTRATOR_KEY)?
-                .ok_or(Fault::Invalid)?;
-            // Fixed-width comparison and unconditional verification keep both
-            // failure modes on the same path independent of the supplied name.
-            let matches = digest(&name).ct_eq(&digest(&administrator.username));
-            let password_matches = administrator
-                .password
-                .verify(verifier, authority.environment.password_peppers());
-            Ok(bool::from(matches) & password_matches)
-        })?;
+        self.admit_admin_login(
+            source,
+            |authority| {
+                let administrator = load::<Administrator>(&authority.store, ADMINISTRATOR_KEY)?
+                    .ok_or(Fault::Invalid)?;
+                if !bool::from(digest(&name).ct_eq(&digest(&administrator.username))) {
+                    return Ok(LoginTarget::Unknown);
+                }
+                Ok(LoginTarget::Found(administrator.password))
+            },
+            verifier,
+        )?;
         self.admin_session()
     }
 

@@ -1,7 +1,8 @@
 mod issuance;
 mod login;
-mod username;
+mod password_change;
 pub use issuance::WorkIssuance;
+pub use login::LoginTarget;
 
 use crate::{
     Authority, Challenge, Environment, Fault, Mailbox, Rate, Registration, RegistrationMode,
@@ -90,7 +91,11 @@ impl TokenBucket {
     }
 
     const fn spend(&mut self, rate: &Rate) {
-        self.credit -= 1;
+        debug_assert!(
+            self.credit > 0,
+            "CheckedBudget must guarantee available credit"
+        );
+        self.credit = self.credit.saturating_sub(1);
         self.mark_expiry(rate);
     }
 
@@ -101,31 +106,23 @@ impl TokenBucket {
             .saturating_add(missing.saturating_mul(rate.refill_seconds));
     }
 
-    const fn wait_for(&self, rate: &Rate, credits: u64, now: u64) -> u64 {
-        credits
-            .saturating_sub(self.credit)
-            .saturating_mul(rate.refill_seconds)
-            .saturating_sub(now.saturating_sub(self.updated))
-    }
-
     const fn retry_after(&self, rate: &Rate, now: u64) -> u64 {
-        self.wait_for(rate, 1, now)
+        if self.credit == 0 {
+            rate.refill_seconds
+                .saturating_sub(now.saturating_sub(self.updated))
+        } else {
+            0
+        }
     }
 }
 
-// A checked budget can be spent only inside the same synchronous transaction.
-// Login needs the decision before verification and charges failures afterwards.
-struct Budget<'a> {
-    scope: &'a str,
+/// Verified rate-limit reservation ready to spend inside the same synchronous transaction.
+/// Can only be constructed after admission succeeds so empty buckets cannot be spent.
+#[must_use = "spend the reserved budget or drop it explicitly on a non-charging outcome"]
+struct CheckedBudget {
     key: String,
     bucket: TokenBucket,
     rate: Rate,
-}
-
-impl Budget<'_> {
-    const fn retry_after(&self, now: u64) -> u64 {
-        self.bucket.retry_after(&self.rate, now)
-    }
 }
 
 fn admit(scope: &str, retry_after: u64) -> Result<()> {
@@ -248,27 +245,22 @@ impl<R: Store, E: Environment> Authority<R, E> {
         URL_SAFE_NO_PAD.encode(&digest[..SOURCE_LOG_DIGEST_BYTES])
     }
 
-    fn budget<'a>(
+    fn load_bucket(
         &self,
-        scope: &'a str,
+        scope: &str,
         target: ThrottleTarget<'_>,
-        rate: Rate,
+        rate: &Rate,
         now: u64,
-    ) -> Result<Budget<'a>> {
+    ) -> Result<(String, TokenBucket)> {
         let key = self.throttle_key(scope, target, now);
-        let bucket = TokenBucket::load(&self.store, &key, &rate, now)?;
-        Ok(Budget {
-            scope,
-            key,
-            bucket,
-            rate,
-        })
+        let bucket = TokenBucket::load(&self.store, &key, rate, now)?;
+        Ok((key, bucket))
     }
 
-    fn spend_budgets<'a>(
+    fn spend_budgets(
         &mut self,
         now: u64,
-        budgets: impl IntoIterator<Item = Budget<'a>>,
+        budgets: impl IntoIterator<Item = CheckedBudget>,
     ) -> Result<()> {
         self.store.prune_rate_limits(now)?;
         for mut budget in budgets {
@@ -278,15 +270,15 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(())
     }
 
-    fn checked_source<'a>(
+    fn checked_source(
         &self,
-        scope: &'a str,
+        scope: &str,
         source: &str,
         rate: Rate,
         now: u64,
-    ) -> Result<Budget<'a>> {
-        let budget = self.budget(scope, ThrottleTarget::Source(source), rate, now)?;
-        let retry_after = budget.retry_after(now);
+    ) -> Result<CheckedBudget> {
+        let (key, bucket) = self.load_bucket(scope, ThrottleTarget::Source(source), &rate, now)?;
+        let retry_after = bucket.retry_after(&rate, now);
         tracing::trace!(
             event = "authority_source_admission",
             scope,
@@ -294,7 +286,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             retry_after,
         );
         admit(scope, retry_after)?;
-        Ok(budget)
+        Ok(CheckedBudget { key, bucket, rate })
     }
 
     pub(crate) fn check_throttle(
@@ -304,38 +296,47 @@ impl<R: Store, E: Environment> Authority<R, E> {
         rate: &Rate,
     ) -> Result<()> {
         let now = self.environment.now();
-        let budget = self.budget(scope, target, rate.clone(), now)?;
-        admit(scope, budget.retry_after(now))
+        let (_, bucket) = self.load_bucket(scope, target, rate, now)?;
+        admit(scope, bucket.retry_after(rate, now))
     }
 
-    fn checked_budgets<'a, const N: usize>(
+    fn checked_budgets<const N: usize>(
         &self,
         now: u64,
-        limits: [(&'a str, ThrottleTarget<'_>, Rate); N],
-        wait: impl Fn(&Budget<'_>) -> u64,
-    ) -> Result<Vec<Budget<'a>>> {
-        let mut budgets = Vec::with_capacity(N);
+        limits: [(&str, ThrottleTarget<'_>, Rate); N],
+    ) -> Result<Vec<CheckedBudget>> {
+        let mut loaded = Vec::with_capacity(N);
         let mut blocker = ("", 0);
         for (scope, target, rate) in limits {
-            let budget = self.budget(scope, target, rate, now)?;
-            let retry_after = wait(&budget);
+            let (key, bucket) = self.load_bucket(scope, target, &rate, now)?;
+            let retry_after = bucket.retry_after(&rate, now);
             if retry_after > blocker.1 {
                 blocker = (scope, retry_after);
             }
-            budgets.push(budget);
+            loaded.push((key, bucket, rate));
         }
         admit(blocker.0, blocker.1)?;
-        Ok(budgets)
+        Ok(loaded
+            .into_iter()
+            .map(|(key, bucket, rate)| CheckedBudget { key, bucket, rate })
+            .collect())
+    }
+
+    fn throttle_all_at<const N: usize>(
+        &mut self,
+        now: u64,
+        limits: [(&str, ThrottleTarget<'_>, Rate); N],
+    ) -> Result<()> {
+        // Global backpressure must leave an innocent caller's local budget intact.
+        let budgets = self.checked_budgets(now, limits)?;
+        self.spend_budgets(now, budgets)
     }
 
     pub(crate) fn throttle_all<const N: usize>(
         &mut self,
         limits: [(&str, ThrottleTarget<'_>, Rate); N],
     ) -> Result<()> {
-        // Global backpressure must leave an innocent caller's local budget intact.
-        let now = self.environment.now();
-        let budgets = self.checked_budgets(now, limits, |b| b.retry_after(now))?;
-        self.spend_budgets(now, budgets)
+        self.throttle_all_at(self.environment.now(), limits)
     }
 
     // A request started before delivery cannot know its revision. Resolve that

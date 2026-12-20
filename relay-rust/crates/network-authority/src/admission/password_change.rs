@@ -1,5 +1,8 @@
 use super::ThrottleTarget;
-use crate::{Account, Authority, Credential, Environment, Fault, Rate, Store, store::load};
+use crate::{
+    Account, Authority, Credential, Environment, Fault, Rate, Store, registration::username_key,
+    store::load,
+};
 use anyhow::Result;
 use windshare_relay_access::AccountId;
 
@@ -46,7 +49,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
             Err(error) => {
                 // Failed credentials spend only the caller's source bucket without
                 // touching account or global password-change capacity.
-                self.spend_budgets(now, [caller])?;
+                if error.is::<Fault>() {
+                    self.spend_budgets(now, [caller])?;
+                }
                 return Err(error);
             }
         };
@@ -64,7 +69,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     PASSWORD_CHANGE_GLOBAL_RATE,
                 ),
             ],
-            |b| b.retry_after(now),
         )?;
         // Never consult the index after either budget is exhausted. The two
         // outcomes commit disjoint charges in the host transaction.
@@ -98,9 +102,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     CONFLICTS_PER_ACCOUNT,
                 ),
             ],
-            |b| b.retry_after(now),
         )?;
-        let owner = load::<AccountId>(&self.store, &format!("username/{name}"))?;
+        let owner = load::<AccountId>(&self.store, &username_key(name))?;
         if owner.is_some_and(|id| id != account) {
             self.spend_budgets(now, conflicts)?;
             tracing::debug!(event = "username_conflict", account = ?account);

@@ -243,7 +243,8 @@ fn password_change_limits_atomically_without_burning_global_on_invalid_input() {
         Fault::RateLimited { retry_after: 60 }
     ));
 
-    // Switching networks cannot reset the account's change budget.
+    // All 5 password changes remain available from the same source after conflicts,
+    // and switching networks afterwards cannot reset the account's change budget.
     for _ in 0..5 {
         authority
             .set_password("typo-ip", &secret_a, "alice", &verifier)
@@ -414,13 +415,21 @@ fn admin_session_issuance_is_independent_of_failed_logins() {
         .unwrap();
     authority.require_admin(&admin_session).unwrap();
 
-    // Failed guesses must not consume the session issuance budget.
+    // Wrong admin usernames spend only source capacity, never global failure or session budgets.
     for _ in 0..10 {
         assert!(matches!(
             fault_of(authority.admin_login("wrong-user-ip", "not-admin", &verifier)),
             Fault::Denied { reason } if reason == "credentials"
         ));
     }
+    assert_eq!(
+        authority
+            .store
+            .scan("throttle/admin-failure-global/", None)
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(
         authority
             .store
