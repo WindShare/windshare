@@ -46,6 +46,7 @@ const (
 	codeCredentialCapacity     = "credential_capacity"
 	codeAlreadyCompleted       = "already_completed"
 	codeInvalidName            = "invalid_name"
+	codeInvalidProxySource     = "invalid_proxy_source"
 
 	// WSAECONNREFUSED from Winsock; stdlib syscall.ECONNREFUSED on Windows is a
 	// synthetic placeholder that does not match real connectex errors.
@@ -57,6 +58,10 @@ const (
 // rejecting queries during discovery belongs to relaysetup rather than
 // relayconfig's saved-configuration ErrRelayURL diagnostic contract.
 var ErrDiscoveryQuery = errors.New("relay discovery does not accept query parameters; use the relay base URL")
+
+// ErrInvalidProxySource reports that the relay rejected a source-limited request
+// because its trusted proxy did not forward one valid client IP header.
+var ErrInvalidProxySource = errors.New("relay could not verify client address; check its proxy source-IP header configuration")
 
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
@@ -173,12 +178,18 @@ func (failure *apiFailure) Error() string {
 		return "relay enrollment was already completed"
 	case codeInvalidName:
 		return "relay rejected the device name"
+	case codeInvalidProxySource:
+		return ErrInvalidProxySource.Error()
 	}
 	code := sanitizeRemoteCode(failure.ErrorCode)
 	if code == "" {
 		return "relay rejected the request"
 	}
 	return "relay reported " + code
+}
+
+func (failure *apiFailure) Is(target error) bool {
+	return target == ErrInvalidProxySource && failure.ErrorCode == codeInvalidProxySource
 }
 
 func boundedRetryDelay(retryMS int64) time.Duration {
@@ -196,6 +207,24 @@ func (failure *apiFailure) temporary() bool {
 		return true
 	}
 	return false
+}
+
+// rejectedBeforeCreation reports coded 4xx refusals that the relay access
+// contract guarantees happen before persisting a new enrollment record
+// (duplicate-claimant lookup runs first, then source/rate/capacity/name
+// checks, and only then persistence). 5xx responses are modeled as
+// serverStatusError and never reach apiFailure.
+func (failure *apiFailure) rejectedBeforeCreation() bool {
+	switch failure.ErrorCode {
+	case codeInvalidProxySource, codeSlowDown, codeInvalidName:
+		return true
+	}
+	return false
+}
+
+func enrollmentRejectedBeforeCreation(err error) bool {
+	failure, ok := errors.AsType[*apiFailure](err)
+	return ok && failure.rejectedBeforeCreation()
 }
 
 // relayIdentityError records a discovery relay_url that does not match the

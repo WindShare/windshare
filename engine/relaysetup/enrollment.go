@@ -126,6 +126,22 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 	return installationResult(committed.Config, pending.RelayURL, pending.credential().ID), nil
 }
 
+const (
+	releaseDispositionUnsent                 = "unsent"
+	releaseDispositionRejectedBeforeCreation = "rejected_before_creation"
+)
+
+func uncreatedEnrollmentDisposition(err error) (string, bool) {
+	switch {
+	case definitelyUnsent(err):
+		return releaseDispositionUnsent, true
+	case enrollmentRejectedBeforeCreation(err):
+		return releaseDispositionRejectedBeforeCreation, true
+	default:
+		return "", false
+	}
+}
+
 func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Snapshot, error) {
 	pending := saved.Pending
 	secret, err := base64.RawURLEncoding.DecodeString(pending.ClaimSecret)
@@ -136,10 +152,13 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 	var response enrollmentResponse
 	if err := run.post(ctx, pending.claimAuthority, "",
 		map[string]string{"device_name": pending.DeviceName, "claim_digest": encode(digest[:])}, &response); err != nil {
-		if pending.isInitialRequest() && definitelyUnsent(err) {
-			released, clearErr := run.releaseUnsent(ctx, pending)
-			run.dependencies.Log.Info("relay_enrollment_unsent", "operation_id", pending.OperationID, "reason", err, "released", released)
-			return Snapshot{}, errors.Join(err, clearErr)
+		if pending.isInitialRequest() {
+			if disposition, ok := uncreatedEnrollmentDisposition(err); ok {
+				released, clearErr := run.releaseUncreated(ctx, pending)
+				logFailure(run.dependencies.Log, "relay_enrollment_released", err,
+					"operation_id", pending.OperationID, "disposition", disposition, "reason", err, "released", released)
+				return Snapshot{}, errors.Join(err, clearErr)
+			}
 		}
 		return Snapshot{}, err
 	}

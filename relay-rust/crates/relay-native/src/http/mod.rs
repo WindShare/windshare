@@ -267,7 +267,18 @@ impl RequestService<'_> {
             && path != self.ingress.endpoint.path
             && crate::console::Console::handles(path)
         {
-            return Ok(console.handle(request, &self.ingress.node).await);
+            let source = match self
+                .ingress
+                .sources
+                .resolve(self.peer.ip(), request.headers())
+            {
+                Ok(ip) => crate::console::ClientSource::Resolved(ip),
+                Err(error) => crate::console::ClientSource::InvalidProxyHeader {
+                    peer: self.peer.ip(),
+                    reason: error.to_string(),
+                },
+            };
+            return Ok(console.handle(request, source, &self.ingress.node).await);
         }
         let response = match self.ingress.route(&request) {
             Route::Reply(response) => response,

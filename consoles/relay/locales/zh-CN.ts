@@ -113,9 +113,13 @@ export const zhCN = {
   invalidPassword: '密码不正确。',
   setupLinkUsed: '此初始化链接已失效，请使用节点所有者密码登录。',
   slowDown: '请稍后再试。',
+  slowDownSeconds: (seconds: number) => `请求过于频繁，请 ${seconds} 秒后再试。`,
+  slowDownMinutes: (minutes: number) => `请求过于频繁，请 ${minutes} 分钟后再试。`,
+  serverBusy: '此节点正忙，请稍后重试。',
   accessDenied: '此请求已失效，请在设备上查看进度。',
   alreadyCompleted: '此请求已完成，请在设备上查看进度。',
   credentialLimit: '此节点的凭据数量已达上限。',
   invalidName: '请输入一个简短、易于识别的名称。',
   invalidValues: '此节点无法接受提交的值，请检查表单后重试。',
+  invalidProxySource: '此节点无法识别客户端来源地址，请检查反向代理的来源 IP 请求头配置。',
 } satisfies typeof en

@@ -1,4 +1,6 @@
-use super::{AccessObject, Database, failure, key, random};
+use super::{AccessObject, Database, failure, key, random, trace};
+use crate::attempt_limit::RateLimitOutcome;
+use serde_json::json;
 use windshare_relay_access::{Credential, Digest, Enrollment, EnrollmentState};
 use windshare_relay_console::{
     access::{AccessError, AccessStore},
@@ -10,7 +12,6 @@ use worker::Result;
 
 const ENROLLMENT_ATTEMPTS: u32 = 30;
 const GLOBAL_ENROLLMENT_ATTEMPTS: u32 = 1000;
-const ENROLLMENT_RETRY_MS: u64 = 60_000;
 
 pub(super) struct CloudflareAccessStore<'a> {
     db: &'a Database,
@@ -50,7 +51,7 @@ impl AccessStore for CloudflareAccessStore<'_> {
             .enrollment_source_scope
             .as_deref()
             .ok_or_else(|| AccessError::Store(failure("missing enrollment source bucket")))?;
-        let allowed = AccessObject::consume_rate_limits(
+        if let RateLimitOutcome::Limited { retry_after_ms } = AccessObject::consume_rate_limits(
             self.db,
             &[
                 ("enroll:global", GLOBAL_ENROLLMENT_ATTEMPTS),
@@ -58,9 +59,13 @@ impl AccessStore for CloudflareAccessStore<'_> {
             ],
             now,
         )
-        .map_err(AccessError::Store)?;
-        if !allowed {
-            return Err(ConsoleError::too_many_requests("slow_down", ENROLLMENT_RETRY_MS).into());
+        .map_err(AccessError::Store)?
+        {
+            trace(
+                "access_rate_limited",
+                &json!({"operation": "enroll", "retry_after_ms": retry_after_ms}),
+            );
+            return Err(ConsoleError::too_many_requests("slow_down", retry_after_ms).into());
         }
         Ok(())
     }

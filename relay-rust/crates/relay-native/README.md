@@ -25,7 +25,11 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
   exact HTTP(S) `origins` and optional `allow_localhost`. Origin policy is separate
   from sender authorization.
 - `proxy`: optional `{"peers":["127.0.0.1","::1"],"header":"CF-Connecting-IP"}`.
-  Only these socket peers may supply one source IP; malformed trusted headers fail.
+  Only these socket peers may supply a source IP. They must overwrite the header with one valid IP.
+  Without this setting, clients behind a proxy share its source limits.
+- Per 60-second window, admin login allows 12 attempts per source and 48 per node.
+  New device pairings allow 30 per source and 120 per node. Each IPv4 address or IPv6
+  `/64` shares one source allowance. Retrying an existing pairing costs no additional slot.
 - `connections`: independent `senders` (512), `receivers` (256), `controls` (32).
   Per-IP limits are `senders_per_source` (128), `receivers_per_source` (128) and
   `controls_per_source` (8). Replace the former `business` settings before restart.

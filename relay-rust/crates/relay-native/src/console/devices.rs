@@ -1,4 +1,7 @@
-use super::{Console, Reply, Result, database};
+use super::{
+    Console, Reply, Result, database,
+    limits::{Limiter, Operation},
+};
 use crate::node::access::Service;
 use anyhow::anyhow;
 use hyper::{Method, StatusCode};
@@ -13,8 +16,6 @@ use windshare_relay_console::{
     http::ConsoleError,
     text_id,
 };
-
-const ENROLL_LIMIT_PER_MINUTE: u32 = 60;
 
 pub(super) fn require_credential_capacity(db: &Connection) -> Result<()> {
     if database::active_credentials(db)? >= MAX_ACTIVE_CREDENTIALS {
@@ -33,6 +34,7 @@ fn into_anyhow<T>(result: std::result::Result<T, AccessError<anyhow::Error>>) ->
 
 struct NativeAccessStore<'a, 'db> {
     tx: &'a mut database::Management<'db>,
+    limiter: Option<Limiter<'a>>,
     access: &'a Service,
     owner: [u8; 16],
 }
@@ -48,11 +50,16 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         &mut self,
         now: u64,
     ) -> std::result::Result<(), AccessError<anyhow::Error>> {
-        database::throttle(&self.tx.db, "enroll", ENROLL_LIMIT_PER_MINUTE, now).map_err(|error| {
-            error
-                .downcast::<ConsoleError>()
-                .map_or_else(AccessError::Store, AccessError::Rejected)
-        })
+        let limiter = self
+            .limiter
+            .ok_or_else(|| AccessError::Store(anyhow!("enrollment limiter missing")))?;
+        limiter
+            .throttle(&self.tx.db, Operation::Enrollment, now)
+            .map_err(|error| {
+                error
+                    .downcast::<ConsoleError>()
+                    .map_or_else(AccessError::Store, AccessError::Rejected)
+            })
     }
 
     fn pending_enrollment_count(&self) -> Result<usize> {
@@ -144,9 +151,11 @@ impl Console {
     fn access_store<'a, 'db>(
         &'a self,
         tx: &'a mut database::Management<'db>,
+        limiter: Option<Limiter<'a>>,
     ) -> NativeAccessStore<'a, 'db> {
         NativeAccessStore {
             tx,
+            limiter,
             access: &self.0.access,
             owner: self.0.owner,
         }
@@ -155,11 +164,12 @@ impl Console {
     pub(super) fn device(
         &self,
         tx: &mut database::Management<'_>,
+        limiter: Limiter<'_>,
         path: &str,
         body: &Value,
-        now: u64,
     ) -> Result<Reply> {
-        let mut store = self.access_store(tx);
+        let now = tx.now();
+        let mut store = self.access_store(tx, Some(limiter));
         let reply = match path {
             "/api/enrollments" => {
                 let outcome = into_anyhow(access::enroll(&mut store, body, now))?;
@@ -215,9 +225,9 @@ impl Console {
         path: &str,
         query: &str,
         body: &Value,
-        now: u64,
     ) -> Result<Reply> {
-        let mut store = self.access_store(tx);
+        let now = tx.now();
+        let mut store = self.access_store(tx, None);
         let value = match (method, path) {
             (&Method::GET, "/api/enrollments") => {
                 into_anyhow(access::list_pending_enrollments(&store))?

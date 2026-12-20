@@ -80,6 +80,11 @@ export class AccessObject extends DurableObject {
       await this.ctx.storage.deleteAlarm();
       return this.rust.alarm();
     }
+    if (path === '/__test/now' && request.method === 'POST') {
+      const { now } = await request.json();
+      Date.now = () => now;
+      return new Response('ok');
+    }
     if (path === '/__test/access-entries' && request.method === 'POST') {
       const entries = await request.json();
       this.ctx.storage.transactionSync(() => {
