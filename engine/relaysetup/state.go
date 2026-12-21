@@ -36,11 +36,12 @@ type claimAuthority struct {
 
 type setupIntent struct {
 	claimAuthority
+	ResumeCount      uint64                       `json:"resume_count,omitempty"`
 	Node             relayprofile.NodeIdentity    `json:"node,omitzero"`
 	GuestAvailable   bool                         `json:"guest_available,omitempty"`
 	PublicRelay      serviceauthority.PublicRelay `json:"public_relay,omitempty"`
 	ManagedTurn      bool                         `json:"managed_turn,omitempty"`
-	SettingsRevision string                       `json:"settings_revision"`
+	RelayRevision    pairingRevision              `json:"relay_revision"`
 	OfferedFrontend  string                       `json:"offered_frontend,omitempty"`
 	AccountLoginPage string                       `json:"account_login_page,omitempty"`
 	DeviceName       string                       `json:"device_name"`
@@ -63,11 +64,7 @@ type credential struct {
 
 // Only an installation checkpoint can publish a credential.
 type setupPhase interface{ stage() string }
-type requesting struct {
-	// A retry may reach the console even if the original dial fails. Both
-	// responses can still advance this request until one is committed.
-	RetryStarted bool `json:"retry_started,omitempty"`
-}
+type requesting struct{}
 type awaiting struct {
 	Enrollment enrollment `json:"enrollment"`
 }
@@ -80,14 +77,25 @@ func (requesting) stage() string { return "requesting" }
 func (awaiting) stage() string   { return "awaiting" }
 func (installing) stage() string { return "installing" }
 
+// PairingReceipt identifies one acquisition for cleanup and key replacement.
+// Another client can resume the same operation without changing its phase.
+type PairingReceipt struct {
+	OperationID string
+	ResumeCount uint64
+}
+
+func (pending *PendingSetup) receipt() PairingReceipt {
+	return PairingReceipt{OperationID: pending.OperationID, ResumeCount: pending.ResumeCount}
+}
+
 type PendingSetup struct {
 	setupIntent
 	phase setupPhase
 }
 
 func (pending *PendingSetup) isInitialRequest() bool {
-	request, ok := pending.phase.(requesting)
-	return ok && !request.RetryStarted
+	_, ok := pending.phase.(requesting)
+	return ok && pending.ResumeCount == 0
 }
 
 func (pending *PendingSetup) matches(request Request) bool {
@@ -96,7 +104,7 @@ func (pending *PendingSetup) matches(request Request) bool {
 	}
 	// Both browser entry points can resume a pairing. An ordinary key import
 	// never acquires it, even at the same address.
-	return request.AccessKey == "" || (request.ReplaceOperationID != "" && request.ReplaceOperationID == pending.OperationID)
+	return request.AccessKey == "" || request.Replacement.target == pending.receipt()
 }
 
 func (pending *PendingSetup) enrollment() enrollment {
@@ -133,7 +141,7 @@ func (authority claimAuthority) validAuthority() bool {
 
 func (pending *PendingSetup) validate() error {
 	invalid := errors.New("invalid relay setup checkpoint")
-	if !pending.validAuthority() || pending.SettingsRevision == "" ||
+	if !pending.validAuthority() || pending.RelayRevision.profile == "" ||
 		(pending.Operation != AddProfile && pending.Operation != AuthorizeDevice) ||
 		ValidateDeviceName(pending.DeviceName) != nil ||
 		!validLoginPage(pending.RelayURL, pending.AccountLoginPage) {

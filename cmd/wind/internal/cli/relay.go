@@ -109,7 +109,7 @@ func (app *App) runRelayCancel(ctx context.Context, args []string) int {
 	if err := relaysetup.New(app.engineConfig.RelaySetup).Cancel(ctx, address); err != nil {
 		app.writeCompleteLine("relay cancel: %v", err)
 		if errors.Is(err, relaysetup.ErrRevocationPending) {
-			app.writeRelaySetupHint(err)
+			app.writeRelaySetupHint(ctx, err)
 		}
 		return relayCancelExitCode(err)
 	}
@@ -194,26 +194,46 @@ func (app *App) parseRelayURL(flags *command.FlagSet, synopsis string, args []st
 
 func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int {
 	setup.request.ConfirmConsole = app.confirmRelayConsole
+	presenter := app.newRelaySetupPresenter(ctx, setup.noBrowser)
+	defer presenter.stop()
+	// Standalone relay add/onboard runs relaysetup directly without starting a
+	// transfer Engine or unsolicited built-in directory/community/frontend loops.
+	receipt, setupErr := relaysetup.New(app.engineConfig.RelaySetup).Run(ctx, setup.request, presenter.handle)
+	// Stop any still-blocked browser launcher and join its goroutine before
+	// emitting community notices or final results so stderr writes stay ordered.
+	presenter.stop()
+	if setupErr == nil {
+		app.deliverRelaySetupCommunityNotice(ctx)
+	}
+	app.writeIsolatedPairingRecords(receipt.IsolatedRecords)
+	if setupErr != nil {
+		code := app.writeRelaySetupFailure(setupErr)
+		// A concrete input error takes precedence over cancellation: retrying
+		// the unchanged command would fail again.
+		if code != ExitUsage {
+			app.writeRelaySetupHint(ctx, setupErr)
+		}
+		return code
+	}
+	return app.writeRelaySetupReceipt(receipt)
+}
+
+type relaySetupPresenter struct {
+	app             *App
+	noBrowser       bool
+	shownEnrollment string
+	retrying        bool
+	launchBrowser   func(target string)
+	stopBrowser     func()
+}
+
+func (app *App) newRelaySetupPresenter(ctx context.Context, noBrowser bool) *relaySetupPresenter {
 	browserCtx, cancelBrowser := context.WithCancel(ctx)
 	var browserWG sync.WaitGroup
-	defer func() {
-		cancelBrowser()
-		browserWG.Wait()
-	}()
-	var shownEnrollment string
-	handleProgress := func(event engine.RelaySetupProgress) {
-		if event.Approval == nil {
-			return
-		}
-		// The account lookup can finish after the owner code was printed.
-		if shownEnrollment == event.EnrollmentID {
-			app.presentServiceLogin(event.Approval.ServiceLogin)
-			return
-		}
-		app.presentRelayApproval(*event.Approval)
-		shownEnrollment = event.EnrollmentID
-		if !setup.noBrowser && event.Approval.Source == relaysetup.ApprovalNew && event.Approval.ServiceLogin == nil && app.openBrowser != nil {
-			target := event.Approval.VerificationURL
+	return &relaySetupPresenter{
+		app:       app,
+		noBrowser: noBrowser,
+		launchBrowser: func(target string) {
 			// Launch the OS browser asynchronously so a blocking launcher (such as
 			// xdg-open waiting on a newly spawned browser or a hung D-Bus call)
 			// never delays /api/enrollments/claim polling.
@@ -222,38 +242,69 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 					app.writeCompleteLine("Open the approval URL on another device and confirm the code.")
 				}
 			})
-		}
+		},
+		stopBrowser: func() {
+			cancelBrowser()
+			browserWG.Wait()
+		},
 	}
-	// Standalone relay add/onboard runs relaysetup directly without starting a
-	// transfer Engine or unsolicited built-in directory/community/frontend loops.
-	receipt, setupErr := relaysetup.New(app.engineConfig.RelaySetup).Run(ctx, setup.request, handleProgress)
-	// Stop any still-blocked browser launcher and join its goroutine before
-	// emitting community notices or final results so stderr writes stay ordered.
-	cancelBrowser()
-	browserWG.Wait()
-	if setupErr == nil {
-		app.deliverRelaySetupCommunityNotice(ctx)
+}
+
+func (presenter *relaySetupPresenter) stop() {
+	presenter.stopBrowser()
+}
+
+func (presenter *relaySetupPresenter) handle(event engine.RelaySetupProgress) {
+	presenter.presentPollingTransition(event)
+	if event.Approval == nil {
+		return
 	}
-	if issues := receipt.IsolatedRecords; len(issues) != 0 {
-		for _, issue := range issues {
-			app.writeCompleteLine("Skipped pairing record %s (%s).", issue.Path, issue.Reason)
-		}
-		app.writeCompleteLine("Check your relay consoles and revoke unused device credentials. After review, move the listed files to a private backup outside the setup directory.")
+	// The account lookup can finish after the owner code was printed.
+	if presenter.shownEnrollment == event.EnrollmentID {
+		presenter.app.presentServiceLogin(event.Approval.ServiceLogin)
+		return
 	}
-	if setupErr != nil {
-		code := app.writeRelaySetupFailure(setupErr)
-		// A concrete input error takes precedence over cancellation: retrying
-		// the unchanged command would fail again.
-		if code != ExitUsage && setupNeedsHint(ctx, setupErr) {
-			app.writeRelaySetupHint(setupErr)
-		}
-		return code
+	presenter.app.presentRelayApproval(*event.Approval)
+	presenter.shownEnrollment = event.EnrollmentID
+	if !presenter.noBrowser && event.Approval.Source == relaysetup.ApprovalNew && event.Approval.ServiceLogin == nil && presenter.app.openBrowser != nil {
+		presenter.launchBrowser(event.Approval.VerificationURL)
 	}
+}
+
+func (presenter *relaySetupPresenter) presentPollingTransition(event engine.RelaySetupProgress) {
+	switch {
+	case event.PollingChange == relaysetup.PollRetrying:
+		presenter.retrying = true
+		presenter.app.writeCompleteLine("Relay console temporarily unavailable. Retrying automatically…")
+	case presenter.retrying && event.Stage == relaysetup.StageInstalling:
+		presenter.retrying = false
+		presenter.app.writeCompleteLine("Device approved. Saving relay access…")
+	case event.PollingChange == relaysetup.PollRecovered:
+		presenter.retrying = false
+		presenter.app.writeCompleteLine("Relay console connection restored.")
+	}
+}
+
+func (app *App) writeIsolatedPairingRecords(issues []relaysetup.RecordIssue) {
+	if len(issues) == 0 {
+		return
+	}
+	for _, issue := range issues {
+		app.writeCompleteLine("Skipped pairing record %s (%s).", issue.Path, issue.Reason)
+	}
+	app.writeCompleteLine("Check your relay consoles and revoke unused device credentials. After review, move the listed files to a private backup outside the setup directory.")
+}
+
+func (app *App) writeRelaySetupReceipt(receipt relaysetup.Result) int {
 	mode := relayconfig.Automatic
 	if receipt.ConfiguredOnly {
 		mode = relayconfig.Selected
 	}
 	app.writeCompleteLine("Relay saved: %s (%s)", receipt.RelayURL, relayEnabledLabel(receipt.Enabled))
+	if receipt.RevocationPending {
+		app.writeCompleteLine("Retry revoking the previous device credential with %s",
+			relayActionCommand("cancel", relayURLCommandArg(receipt.RelayURL, hostShellIsWindows())))
+	}
 	front := receipt.FrontURL
 	if front == "" {
 		var err error
@@ -381,32 +432,30 @@ func offeredFrontendHint(offered string, windows bool) (string, bool) {
 	return "Use your receiver website: " + relayActionCommand("frontend", target), true
 }
 
-func setupNeedsHint(ctx context.Context, err error) bool {
+func (app *App) writeRelaySetupHint(ctx context.Context, err error) {
 	failure, ok := errors.AsType[*relaysetup.SetupError](err)
 	if !ok {
-		return false
-	}
-	switch failure.Recovery.Action {
-	case relaysetup.RecoveryContinue, relaysetup.RecoveryBlocked, relaysetup.RecoveryCancel, relaysetup.RecoveryRevoke:
-		return true
-	default:
-		return ctx.Err() != nil
-	}
-}
-
-func (app *App) writeRelaySetupHint(err error) {
-	var failure *relaysetup.SetupError
-	if !errors.As(err, &failure) {
 		return
 	}
-	if failure.Recovery.Action == relaysetup.RecoveryContinue {
+	if failure.Recovery.Action == relaysetup.RecoveryRestart && failure.SuggestAccessKey() {
+		app.writeCompleteLine("Retry the command, or use an existing key with relay add --access-key.")
+		return
+	}
+	switch failure.Recovery.Action {
+	case relaysetup.RecoveryContinue:
 		cancel := relayActionCommand("cancel", relayURLCommandArg(failure.Recovery.RelayURL, hostShellIsWindows()))
 		switch {
 		case errors.Is(err, relaysetup.ErrConsoleMismatch):
 			app.writeCompleteLine("Setup is still saved. To abandon it, run %s", cancel)
 			return
-		case errors.Is(err, relaysetup.ErrConsoleProxy), errors.Is(err, relaysetup.ErrPublicAddress), errors.Is(err, relaysetup.ErrDenied):
+		case failure.SuggestAccessKey():
 			app.writeCompleteLine("Repeat the command to continue pairing. Before using relay add --access-key, cancel the saved pairing with: %s", cancel)
+			return
+		}
+	case relaysetup.RecoveryBlocked, relaysetup.RecoveryReplace, relaysetup.RecoveryCancel, relaysetup.RecoveryRevoke:
+		// Outstanding work needs guidance even when the user did not interrupt.
+	default:
+		if ctx.Err() == nil {
 			return
 		}
 	}
@@ -426,7 +475,10 @@ func interruptedRelaySetupHint(recovery relaysetup.Recovery, windows bool) strin
 		return "Other relays are available. Retry revocation with " + cancelCmd
 	case relaysetup.RecoveryRetryCancel:
 		return "Cancellation is unfinished; run " + cancelCmd + " to finish it."
-	case relaysetup.RecoveryBlocked:
+	case relaysetup.RecoveryBlocked, relaysetup.RecoveryReplace:
+		if recovery.SettingsChanged {
+			return "Run " + cancelCmd + " to cancel the saved setup, then run the same command again."
+		}
 		return "Finish the pending setup for " + recovery.RelayURL + ", or cancel it with: " + cancelCmd
 	default:
 		return "Setup state could not be confirmed."

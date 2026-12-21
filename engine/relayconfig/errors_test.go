@@ -275,13 +275,13 @@ func TestLoadAndSaveDiagnosticsPreserveOpKindOriginPathAndSafety(t *testing.T) {
 
 	t.Run("save to directory reports save op and not regular file", func(t *testing.T) {
 		t.Setenv(ConfigFileEnvironment, directory)
-		err := Save(Config{Profiles: []relayprofile.Candidate{}})
+		err := Replace(Config{Profiles: []relayprofile.Candidate{}})
 		desc, ok := DescribeError(err)
 		if !ok || desc.Op != OpSave || desc.Kind != FailureNotRegularFile || desc.Origin != OriginEnvironment || !errors.Is(err, statefile.ErrNotRegularFile) {
-			t.Fatalf("Save(dir) = %v (desc=%+v ok=%v)", err, desc, ok)
+			t.Fatalf("Replace(dir) = %v (desc=%+v ok=%v)", err, desc, ok)
 		}
 		if got := err.Error(); !strings.Contains(got, "cannot save sharing configuration to "+ConfigFileEnvironment+":") || !strings.Contains(got, "destination must be a regular file") {
-			t.Fatalf("Save(dir).Error() = %q", got)
+			t.Fatalf("Replace(dir).Error() = %q", got)
 		}
 		if formatted := FormatSaveError(err); formatted != err.Error() {
 			t.Fatalf("FormatSaveError(dir) = %q != err.Error() = %q", formatted, err.Error())
@@ -316,7 +316,7 @@ func TestLoadAndSaveDiagnosticsPreserveOpKindOriginPathAndSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv(ConfigFileEnvironment, cfgPath)
-		err := Save(Config{Profiles: []relayprofile.Candidate{{
+		err := Replace(Config{Profiles: []relayprofile.Candidate{{
 			PublicURL: "https://native.example",
 			AccessKey: "owner-key",
 			Role:      relayprofile.Owner,
@@ -324,7 +324,7 @@ func TestLoadAndSaveDiagnosticsPreserveOpKindOriginPathAndSafety(t *testing.T) {
 		}}})
 		desc, ok := DescribeError(err)
 		if !ok || desc.Op != OpSave || desc.Kind != FailureNotDirectory || !errors.Is(err, statefile.ErrParentNotDirectory) {
-			t.Fatalf("Save(sidecar blocked) = %v (desc=%+v ok=%v)", err, desc, ok)
+			t.Fatalf("Replace(sidecar blocked) = %v (desc=%+v ok=%v)", err, desc, ok)
 		}
 		if desc.TargetPath() == cfgPath || !strings.Contains(desc.TargetPath(), statefile.StateDirectory(cfgPath)) {
 			t.Fatalf("sidecar parent error misattributed to config.json: target=%q user=%q", desc.TargetPath(), desc.UserPath())
@@ -371,10 +371,10 @@ func TestLoadAndSaveDiagnosticsPreserveOpKindOriginPathAndSafety(t *testing.T) {
 				AccessKey: strings.Repeat("k", 1100),
 			})
 		}
-		err := Save(huge)
+		err := Replace(huge)
 		desc, ok := DescribeError(err)
 		if !ok || desc.Op != OpSave || desc.Kind != FailureOversized || desc.Origin != OriginEnvironment || desc.Path != path || !IsUsageError(err) {
-			t.Fatalf("Save(oversized) = %v (desc=%+v ok=%v)", err, desc, ok)
+			t.Fatalf("Replace(oversized) = %v (desc=%+v ok=%v)", err, desc, ok)
 		}
 
 		saveNotFound := wrapConfigError(path, OriginEnvironment, OpSave, &os.LinkError{
@@ -474,11 +474,11 @@ func TestEmptyEnvPathRejectedConsistentlyAcrossPathAndStore(t *testing.T) {
 	if _, err := (FileStore{}).Location(); !errors.Is(err, ErrEmptyConfigFileEnv) {
 		t.Fatalf("FileStore.Location() = %v, want ErrEmptyConfigFileEnv", err)
 	}
-	if err := Save(Config{Profiles: nil}); !errors.Is(err, ErrConfig) {
-		t.Fatalf("invalid config Save() = %v, want ErrConfig before destination check", err)
+	if err := Replace(Config{Profiles: nil}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("invalid config Replace() = %v, want ErrConfig before destination check", err)
 	}
-	if err := Save(emptyConfig()); !errors.Is(err, ErrEmptyConfigFileEnv) {
-		t.Fatalf("Save() = %v, want ErrEmptyConfigFileEnv", err)
+	if err := Replace(emptyConfig()); !errors.Is(err, ErrEmptyConfigFileEnv) {
+		t.Fatalf("Replace() = %v, want ErrEmptyConfigFileEnv", err)
 	}
 }
 

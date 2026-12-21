@@ -34,7 +34,7 @@ func TestRetryDelayBoundsBeforeDurationConversion(t *testing.T) {
 		milliseconds int64
 		expected     time.Duration
 	}{
-		{math.MaxInt64, maximumRetry},
+		{math.MaxInt64, time.Duration(math.MaxInt64).Truncate(time.Millisecond)},
 		{math.MinInt64, time.Second},
 		{5000, 5 * time.Second},
 	} {
@@ -133,30 +133,37 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name      string
+		phase     setupPhase
 		err       error
 		wantOK    bool
 		wantStage string
 		wantDelay time.Duration
 	}{
-		{"transport error", &transportError{cause: errors.New("unreachable")}, true, codeTemporarilyUnavailable, defaultRetryDelay},
-		{"server 5xx default delay", statusErr, true, codeTemporarilyUnavailable, defaultRetryDelay},
-		{"server 5xx honors retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 12_000}, true, codeTemporarilyUnavailable, 12 * time.Second},
-		{"server 5xx clamps short retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 250}, true, codeTemporarilyUnavailable, time.Second},
-		{"server 5xx clamps huge retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: math.MaxInt64}, true, codeTemporarilyUnavailable, maximumRetry},
-		{"server 5xx negative retry_after_ms uses default", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: -1_000}, true, codeTemporarilyUnavailable, defaultRetryDelay},
-		{"api slow_down", &apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000}, true, codeSlowDown, 7 * time.Second},
-		{"api pending", &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, true, codeAuthorizationPending, 3 * time.Second},
-		{"api unavailable", &apiFailure{ErrorCode: codeTemporarilyUnavailable, RetryMS: 2_000}, true, codeTemporarilyUnavailable, 2 * time.Second},
-		{"api terminal refusal", &apiFailure{ErrorCode: "invalid_request"}, false, "", 0},
-		{"api invalid proxy source", &apiFailure{ErrorCode: codeInvalidProxySource}, false, "", 0},
-		{"api credential capacity", &apiFailure{ErrorCode: codeCredentialCapacity}, false, "", 0},
-		{"plain error", errors.New("boom"), false, "", 0},
+		{"invalid console certificate", awaiting{}, &transportError{cause: x509.UnknownAuthorityError{}}, false, "", 0},
+		{"tls handshake error", awaiting{}, &transportError{cause: tls.AlertError(40)}, false, "", 0},
+		{"scheme mismatch", awaiting{}, &transportError{cause: http.ErrSchemeMismatch}, false, "", 0},
+		{"dns not found", awaiting{}, &transportError{cause: &net.DNSError{IsNotFound: true}}, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"transport error", awaiting{}, &transportError{cause: errors.New("unreachable")}, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"server 5xx default delay", awaiting{}, statusErr, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"server 5xx honors retry_after_ms", awaiting{}, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 12_000}, true, codeTemporarilyUnavailable, 12 * time.Second},
+		{"server 5xx clamps short retry_after_ms", awaiting{}, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 250}, true, codeTemporarilyUnavailable, time.Second},
+		{"server 5xx clamps huge retry_after_ms", awaiting{}, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: math.MaxInt64}, true, codeTemporarilyUnavailable, time.Duration(math.MaxInt64).Truncate(time.Millisecond)},
+		{"server 5xx negative retry_after_ms uses default", awaiting{}, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: -1_000}, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"api slow_down while awaiting", awaiting{}, &apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000}, true, codeSlowDown, 7 * time.Second},
+		{"api slow_down while installing", installing{}, &apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000}, true, codeSlowDown, 7 * time.Second},
+		{"api pending while awaiting", awaiting{}, &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, true, codeAuthorizationPending, 3 * time.Second},
+		{"api pending while installing is terminal", installing{}, &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, false, "", 0},
+		{"api unavailable", installing{}, &apiFailure{ErrorCode: codeTemporarilyUnavailable, RetryMS: 2_000}, true, codeTemporarilyUnavailable, 2 * time.Second},
+		{"api terminal refusal", awaiting{}, &apiFailure{ErrorCode: "invalid_request"}, false, "", 0},
+		{"api invalid proxy source", awaiting{}, &apiFailure{ErrorCode: codeInvalidProxySource}, false, "", 0},
+		{"api credential capacity", awaiting{}, &apiFailure{ErrorCode: codeCredentialCapacity}, false, "", 0},
+		{"plain error", awaiting{}, errors.New("boom"), false, "", 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stage, delay, ok := transientFailure(test.err)
+			stage, delay, ok := transientFailure(test.phase, test.err)
 			if ok != test.wantOK || stage != test.wantStage || delay != test.wantDelay {
-				t.Fatalf("transientFailure() = (%q, %s, %t), want (%q, %s, %t)",
-					stage, delay, ok, test.wantStage, test.wantDelay, test.wantOK)
+				t.Fatalf("transientFailure(%T) = (%q, %s, %t), want (%q, %s, %t)",
+					test.phase, stage, delay, ok, test.wantStage, test.wantDelay, test.wantOK)
 			}
 		})
 	}
@@ -168,13 +175,13 @@ func TestEnrollmentRejectedBeforeCreationClassification(t *testing.T) {
 		err  error
 		want bool
 	}{
-		{"invalid_proxy_source", &apiFailure{ErrorCode: codeInvalidProxySource}, true},
-		{"slow_down", &apiFailure{ErrorCode: codeSlowDown, RetryMS: 5_000}, true},
-		{"invalid_name", &apiFailure{ErrorCode: codeInvalidName}, true},
-		{"temporarily_unavailable", &apiFailure{ErrorCode: codeTemporarilyUnavailable}, false},
-		{"uncontracted 4xx code", &apiFailure{ErrorCode: "invalid_request"}, false},
-		{"credential_capacity", &apiFailure{ErrorCode: codeCredentialCapacity}, false},
-		{"already_completed", &apiFailure{ErrorCode: codeAlreadyCompleted}, false},
+		{"invalid_proxy_source", &apiFailure{status: http.StatusBadRequest, ErrorCode: codeInvalidProxySource}, true},
+		{"slow_down", &apiFailure{status: http.StatusTooManyRequests, ErrorCode: codeSlowDown, RetryMS: 5_000}, true},
+		{"invalid_name", &apiFailure{status: http.StatusBadRequest, ErrorCode: codeInvalidName}, true},
+		{"temporarily_unavailable", &apiFailure{status: http.StatusBadRequest, ErrorCode: codeTemporarilyUnavailable}, false},
+		{"uncontracted 4xx code", &apiFailure{status: http.StatusBadRequest, ErrorCode: "invalid_request"}, false},
+		{"credential_capacity", &apiFailure{status: http.StatusTooManyRequests, ErrorCode: codeCredentialCapacity}, false},
+		{"already_completed", &apiFailure{status: http.StatusConflict, ErrorCode: codeAlreadyCompleted}, false},
 		{"server 5xx", &serverStatusError{status: http.StatusServiceUnavailable}, false},
 		{"transport error", &transportError{cause: errors.New("eof"), readingBody: true}, false},
 		{"plain error", errors.New("boom"), false},
@@ -195,7 +202,6 @@ func TestConfirmHonors5xxRetryAfterMS(t *testing.T) {
 		wantDelay time.Duration
 	}{
 		{"json 503 with retry_after_ms", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable","retry_after_ms":12000}`, 12 * time.Second},
-		{"json 503 clamps excessive retry_after_ms", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable","retry_after_ms":90000}`, maximumRetry},
 		{"json 503 without retry_after_ms uses default", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`, defaultRetryDelay},
 		{"html 502 uses default", http.StatusBadGateway, `<html>bad gateway</html>`, defaultRetryDelay},
 	} {
@@ -208,7 +214,7 @@ func TestConfirmHonors5xxRetryAfterMS(t *testing.T) {
 			service := New(Dependencies{
 				Store: store,
 				Now:   func() time.Time { return now },
-				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					if req.URL.Path != "/api/enrollments/installed" {
 						t.Fatalf("unexpected endpoint %s", req.URL)
 					}
@@ -248,7 +254,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{saved: prior()}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return nil, &net.DNSError{Err: "no such host", Name: "missing.example"}
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -273,10 +279,10 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 	t.Run("cancel 5xx failure logs http_status", func(t *testing.T) {
 		var logs bytes.Buffer
 		store := &memoryStore{saved: pendingCredential(time.Now())}
-		pending := store.saved.Pending
+		pending := store.saved.onlyPairing()
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(""))}, nil
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -305,7 +311,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{saved: prior()}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusTooManyRequests, map[string]any{"error": codeSlowDown, "retry_after_ms": 5000})
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -318,7 +324,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
 			t.Fatalf("log json: %v (%q)", err, logs.String())
 		}
-		if record["msg"] != "relay_setup_failed" || record["error_code"] != codeSlowDown {
+		if record["msg"] != "relay_setup_failed" || record["error_code"] != codeSlowDown || record["http_status"] != float64(http.StatusTooManyRequests) {
 			t.Fatalf("unexpected refusal log record: %v", record)
 		}
 	})
@@ -328,7 +334,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "http://127.0.0.1:8787"})
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -351,7 +357,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "https://relay.example/WARNING: run bad command"})
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -374,7 +380,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 		store := &memoryStore{}
 		service := New(Dependencies{
 			Store: store,
-			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "https://relay.example"})
 			}),
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -454,7 +460,7 @@ func TestRelayIdentityMismatchNamesAdvertisedRelayURL(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			store := &memoryStore{}
-			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": test.advertised})
 			})})
 			_, err := service.Run(t.Context(), Request{URL: test.entered, Operation: AddProfile, Anonymous: true}, nil)
@@ -493,7 +499,7 @@ func TestRelayIdentityMismatchOmitsUnusableAdvertisedRelayURL(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			store := &memoryStore{}
-			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": test.advertised})
 			})})
 			_, err := service.Run(t.Context(), Request{URL: "https://entered.example", Operation: AddProfile, Anonymous: true}, nil)
@@ -532,7 +538,7 @@ func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 			t.Parallel()
 			service := New(Dependencies{
 				Store: &memoryStore{},
-				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					t.Fatalf("unexpected network discovery request for %q: %s", test.entered, req.URL)
 					return nil, nil
 				}),

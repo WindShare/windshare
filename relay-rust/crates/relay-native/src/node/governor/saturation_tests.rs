@@ -10,6 +10,14 @@ use windshare_relay_access::{
 const ISSUER: Issuer = [7; 32];
 const FRAME: u64 = 16 * 1024;
 
+fn span(id: u8, start_ms: u64, end_ms: u64) -> PrioritySpan {
+    PrioritySpan {
+        account: [id; 16],
+        start_ms,
+        end_ms,
+    }
+}
+
 fn account(id: u8) -> Attribution {
     Attribution::Account {
         issuer: ISSUER,
@@ -23,7 +31,7 @@ fn served(
     peers: [Attribution; 2],
     stalled: Option<usize>,
     priority_spent: bool,
-) -> Vec<(AccountId, u64)> {
+) -> Vec<AccountId> {
     let access = Service::default();
     let mut state = State::new();
     let start = Instant::now();
@@ -63,7 +71,6 @@ fn served(
             )
             .unwrap()
     });
-    let mut emitted = Vec::new();
     for ms in 0..400 {
         let offset = Duration::from_millis(ms);
         let now = start + offset;
@@ -73,27 +80,34 @@ fn served(
         };
         for (i, lane) in lanes.into_iter().enumerate() {
             state.offer(lane, std::iter::repeat(FRAME), now);
-            emitted.extend(state.grant_pending(None, now, Some((ISSUER, at))));
+            state.grant_pending(None, now, Some((ISSUER, at)));
             while let Some((_, permit)) = state.take(WriterId::from(windows[i].as_ref())) {
                 drop(permit);
             }
         }
     }
-    emitted.sort_unstable();
-    emitted
+    let mut accounts: Vec<_> = state
+        .pending_priority
+        .into_iter()
+        .map(|span| span.account)
+        .collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    accounts
 }
 
 #[test]
 fn only_distinct_writable_principals_on_saturated_nodes_spend_time() {
+    const NONE: &[AccountId] = &[];
     for rate in [625_000, 1_250_000, 12_500_000, 37_500_000] {
         assert_eq!(
             served(Some(rate), [account(1), account(2)], None, false),
-            [([1; 16], 100), ([2; 16], 100)],
+            [[1; 16], [2; 16]],
             "rate {rate}"
         );
         assert_eq!(
             served(Some(rate), [account(1), account(2)], None, true),
-            [([1; 16], 100)]
+            [[1; 16]]
         );
         assert_eq!(
             served(
@@ -102,11 +116,11 @@ fn only_distinct_writable_principals_on_saturated_nodes_spend_time() {
                 None,
                 false
             ),
-            [([1; 16], 100)]
+            [[1; 16]]
         );
         assert_eq!(
             served(Some(rate), [account(1), account(1)], None, false),
-            []
+            NONE
         );
         for stalled in [0, 1] {
             assert_eq!(
@@ -116,19 +130,19 @@ fn only_distinct_writable_principals_on_saturated_nodes_spend_time() {
                     Some(stalled),
                     false
                 ),
-                []
+                NONE
             );
         }
     }
     assert_eq!(
         served(Some(1_000_000_000), [account(1), account(2)], None, false),
-        []
+        NONE
     );
-    assert_eq!(served(None, [account(1), account(2)], None, false), []);
+    assert_eq!(served(None, [account(1), account(2)], None, false), NONE);
 }
 
 #[test]
-fn episodes_emit_before_sleep_split_midnight_and_clamp_process_pauses() {
+fn episodes_publish_qualified_time_and_tail_before_sleep_without_counting_pauses() {
     let start = Instant::now();
     let mut tracker = Episodes::default();
     let mut peers = Candidates::default();
@@ -153,13 +167,19 @@ fn episodes_emit_before_sleep_split_midnight_and_clamp_process_pauses() {
         };
         emitted.extend(sample(ms, pressure));
     }
+    let midnight_ms = DAY_SECONDS * 1_000;
+    assert_eq!(emitted, [span(1, midnight_ms - 150, midnight_ms)]);
     assert_eq!(
-        emitted,
-        [([1; 16], DAY_SECONDS - 1), ([1; 16], DAY_SECONDS)]
+        sample(301, Pressure::Idle),
+        [span(1, midnight_ms, midnight_ms + 151)]
     );
-    assert_eq!(sample(301, Pressure::Idle), []);
+    // The new grant is within the same burst. Only the writer handoff can
+    // count before the long pause, regardless of when the next wake arrives.
     assert_eq!(sample(1200, Pressure::Saturated), []);
-    assert_eq!(sample(40_000, Pressure::Idle), []);
+    assert_eq!(
+        sample(40_000, Pressure::Idle),
+        [span(1, midnight_ms + 1_050, midnight_ms + 1_055),]
+    );
 }
 
 #[test]
@@ -178,11 +198,11 @@ fn a_new_account_cannot_start_an_episode_during_another_accounts_handoff() {
             emitted.extend(tracker.observe(at, Pressure::Handoff, &[[1; 16], [2; 16]]));
         }
     }
-    assert_eq!(emitted, [([1; 16], 100)]);
+    assert_eq!(emitted, [span(1, 100_000, 100_150)]);
 }
 
 #[test]
-fn same_second_inactive_episodes_preserve_threshold_dedup_and_block_handoff_restart() {
+fn pauses_preserve_pending_spans_but_cannot_restart_from_handoff() {
     let start = Instant::now();
     let mut tracker = Episodes::default();
     let sample = |ms| Sample {
@@ -207,14 +227,21 @@ fn same_second_inactive_episodes_preserve_threshold_dedup_and_block_handoff_rest
         emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[b]));
         emitted.extend(tracker.observe(sample(ms + 2), Pressure::Handoff, &[a, b]));
     }
-    assert_eq!(emitted, [(b, 100)]);
+    assert_eq!(emitted, [span(2, 100_110, 100_260)]);
 
-    // Returning under actual saturation accumulates the remaining 50ms once, without double-billing.
+    // Only the two competing ranges count. Waiting for the other principal is free.
     emitted.clear();
     for ms in (270..=500).step_by(5) {
         emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[a]));
     }
-    assert_eq!(emitted, [(a, 100)]);
+    assert_eq!(
+        emitted,
+        [
+            span(2, 100_260, 100_267),
+            span(1, 100_000, 100_105),
+            span(1, 100_270, 100_315)
+        ]
+    );
 }
 
 #[test]
@@ -278,15 +305,15 @@ fn one_grant_per_refill(
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    let mut emitted = Vec::new();
-    // Exactly one frame fits at each refill. Both actors republish before the next pass.
+    // Exactly one frame fits at each refill. Metering starts on the first claim at `step_ms`.
+    let step = u64::try_from(step_ms).unwrap();
     state.pacing.node.charge(MAX_FRAME);
-    for ms in (0..=duration_ms).step_by(step_ms) {
+    for ms in (0..=duration_ms + step).step_by(step_ms) {
         let now = start + Duration::from_millis(ms);
         for lane in &lanes {
             state.offer(*lane, std::iter::repeat_n(frame, lookahead), now);
         }
-        emitted.extend(state.grant_pending(
+        state.grant_pending(
             None,
             now,
             Some((
@@ -296,14 +323,14 @@ fn one_grant_per_refill(
                     utc: Duration::from_millis(100_000 + ms),
                 },
             )),
-        ));
+        );
         for window in &windows {
             drop(state.take(WriterId::from(window.as_ref())));
         }
     }
     assert_eq!(
-        emitted,
-        [([1; 16], 100)],
+        state.pending_priority,
+        [span(1, 100_000 + step, 100_000 + step + duration_ms)],
         "rate {rate}, step {step_ms}, lookahead {lookahead}, competitor {competitor:?}"
     );
 }
@@ -348,14 +375,13 @@ fn unclaimed_competitor_grant_expires_without_billing_stalled_peer() {
         })
         .collect::<Vec<_>>();
     let frame = rate * 4 / 1000;
-    let mut emitted = Vec::new();
     state.pacing.node.charge(MAX_FRAME);
     for ms in (0..=400).step_by(4) {
         let now = start + Duration::from_millis(ms);
         for lane in &lanes {
             state.offer(*lane, std::iter::repeat_n(frame, 3), now);
         }
-        emitted.extend(state.grant_pending(
+        state.grant_pending(
             None,
             now,
             Some((
@@ -365,11 +391,11 @@ fn unclaimed_competitor_grant_expires_without_billing_stalled_peer() {
                     utc: Duration::from_millis(100_000 + ms),
                 },
             )),
-        ));
+        );
         // Only the Priority actor claims grants; the Standard actor stalls on its first grant.
         drop(state.take(WriterId::from(windows[0].as_ref())));
     }
-    assert_eq!(emitted, []);
+    assert_eq!(state.pending_priority, []);
 }
 
 #[test]
@@ -412,10 +438,9 @@ fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    let mut emitted = Vec::new();
     let mut both_full_handoffs = 0usize;
     state.pacing.node.charge(MAX_FRAME);
-    for ms in (0..=150).step_by(2) {
+    for ms in (0..=152).step_by(2) {
         let now = start + Duration::from_millis(ms);
         let at = Sample {
             monotonic: now,
@@ -424,7 +449,7 @@ fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
         for lane in &lanes {
             state.offer(*lane, std::iter::repeat_n(frame, 3), now);
         }
-        emitted.extend(state.grant_pending(None, now, Some((ISSUER, at))));
+        state.grant_pending(None, now, Some((ISSUER, at)));
         // On Standard's first WFQ turn (ms = 12), defer both actors across ms = 14
         // (Priority granted) and ms = 16 (Pressure::Handoff while both writers are full
         // and neither receives a grant in that pass), then drain and catch up at ms = 16.
@@ -438,14 +463,14 @@ fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
             assert!(state.is_bridging_handoff(now));
             assert!(took_priority && took_standard);
             both_full_handoffs += 1;
-            emitted.extend(state.grant_pending(None, now, Some((ISSUER, at))));
+            state.grant_pending(None, now, Some((ISSUER, at)));
             for window in &windows {
                 drop(state.take(WriterId::from(window.as_ref())));
             }
         }
     }
     assert_eq!(both_full_handoffs, 1);
-    assert_eq!(emitted, [([1; 16], 100)]);
+    assert_eq!(state.pending_priority, [span(1, 100_002, 100_152)]);
 }
 
 #[test]
@@ -478,7 +503,7 @@ fn active_lanes_tracks_offer_grant_take_remove_and_reset() {
     );
     state.assert_active_lanes_consistent();
 
-    let _ = state.grant_pending(None, now, None);
+    state.grant_pending(None, now, None);
     assert_eq!(
         state.active_lanes().iter().copied().collect::<Vec<_>>(),
         [first]
@@ -528,16 +553,20 @@ fn episodes_need_candidates_only_during_saturation_or_handoff_bridge() {
         emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[[1; 16]]));
     }
     assert!(tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(149)));
-    assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(150)));
+    assert!(tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(175)));
+    assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(176)));
     assert!(!tracker.needs_candidates(Pressure::Idle, start + Duration::from_millis(146)));
 
-    // Bridge within TICK, then let the handoff window expire with an empty candidate slice:
-    // the pending episode still accrues up to its handoff deadline and emits the second.
+    // Bridge for one non-renewable TICK from handoff entry, then let it expire
+    // with an empty candidate slice: the pending episode accrues up to its
+    // handoff deadline and publishes the qualified interval.
     emitted.extend(tracker.observe(sample(148), Pressure::Handoff, &[[1; 16]]));
     assert_eq!(emitted, []);
-    emitted.extend(tracker.observe(sample(152), Pressure::Handoff, &[]));
-    assert_eq!(emitted, [([1; 16], 100)]);
+    assert!(tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(152)));
     assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(153)));
+    emitted.extend(tracker.observe(sample(154), Pressure::Handoff, &[]));
+    assert_eq!(emitted, [span(1, 100_000, 100_153)]);
+    assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(155)));
 }
 
 #[test]
@@ -607,7 +636,7 @@ fn resident_idle_lanes_stay_excluded_and_only_active_drop_reevaluates_contention
 
     state.offer(priority_id, std::iter::repeat_n(FRAME, 2), start);
     state.offer(competitor_id, std::iter::repeat_n(FRAME, 2), start);
-    let _ = state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
+    state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
     assert_eq!(state.active_lanes().len(), 2);
     assert!(state.is_bridging_handoff(start));
     state.assert_active_lanes_consistent();
@@ -702,7 +731,7 @@ fn active_lane_drop_refreshes_entitlement_classes_before_granting_and_metering()
     for lane in [lane1, lane2, lane3] {
         state.offer(lane, std::iter::repeat_n(MAX_FRAME, 2), start);
     }
-    let _ = state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
+    state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
     assert!(state.is_episode_active([1; 16]));
     assert!(!state.is_episode_active([2; 16]));
     drop(state);

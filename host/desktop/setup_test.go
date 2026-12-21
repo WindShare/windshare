@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,10 +154,10 @@ func TestShutdownWithdrawsLiveSharesBeforeRevokingEnrollment(t *testing.T) {
 	a.deps.setup = func(ctx context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
 		close(entered)
 		<-ctx.Done()
-		return SetupResult{RelayURL: input.RelayURL, receiptID: "pending"}, ctx.Err()
+		return SetupResult{RelayURL: input.RelayURL, receipt: relaysetup.PairingReceipt{OperationID: "pending"}}, ctx.Err()
 	}
 	var revoked bool
-	a.deps.cancelSetup = func(context.Context, string) error {
+	a.deps.stopSetup = func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
 		revoked = true
 		// An unreachable relay can consume the whole cleanup budget here.
 		if task.Snapshot().State != engine.TaskStopping {
@@ -394,5 +395,86 @@ func TestSetupFailureMapsInvalidProxySource(t *testing.T) {
 	got := setupFailure(relaysetup.ErrInvalidProxySource)
 	if got == nil || got.Code != "setup_proxy_source" {
 		t.Fatalf("setupFailure(ErrInvalidProxySource) = %+v, want setup_proxy_source", got)
+	}
+}
+
+type setupErrorWithCause struct {
+	*relaysetup.SetupError
+	cause error
+}
+
+func (e setupErrorWithCause) Error() string   { return e.cause.Error() }
+func (e setupErrorWithCause) Unwrap() []error { return []error{e.SetupError, e.cause} }
+
+func TestSetupFailureMapsSettingsChangedByRecovery(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{
+			name: "recovery_cancel",
+			err: setupErrorWithCause{
+				SetupError: &relaysetup.SetupError{Recovery: relaysetup.Recovery{Action: relaysetup.RecoveryCancel}},
+				cause:      relaysetup.ErrSettingsChanged,
+			},
+			wantCode: "setup_settings_changed_pending",
+		},
+		{
+			name: "recovery_restart",
+			err: setupErrorWithCause{
+				SetupError: &relaysetup.SetupError{Recovery: relaysetup.Recovery{Action: relaysetup.RecoveryRestart}},
+				cause:      relaysetup.ErrSettingsChanged,
+			},
+			wantCode: "setup_settings_changed",
+		},
+		{
+			name: "recovery_blocked",
+			err: setupErrorWithCause{
+				SetupError: &relaysetup.SetupError{Recovery: relaysetup.Recovery{Action: relaysetup.RecoveryBlocked}},
+				cause:      relaysetup.ErrSettingsChanged,
+			},
+			wantCode: "setup_settings_changed",
+		},
+		{
+			name:     "unwrapped_settings_changed",
+			err:      relaysetup.ErrSettingsChanged,
+			wantCode: "setup_settings_changed",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := setupFailure(tc.err)
+			if got == nil || got.Code != tc.wantCode {
+				t.Fatalf("setupFailure(%v) = %+v, want code %q", tc.err, got, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestSetupFailurePreservesRevocationPendingOverSuperseded(t *testing.T) {
+	wrapped := fmt.Errorf("%w: %w", relaysetup.ErrRevocationPending, relaysetup.ErrSetupSuperseded)
+	got := setupFailure(wrapped)
+	if got == nil || got.Code != "setup_revocation_pending" || got.ConnectionProblem != "" {
+		t.Fatalf("setupFailure(revocation+superseded) = %+v, want setup_revocation_pending without connection problem", got)
+	}
+	if superseded := setupFailure(relaysetup.ErrSetupSuperseded); superseded == nil || superseded.Code != "setup_superseded" {
+		t.Fatalf("setupFailure(superseded) = %+v, want setup_superseded", superseded)
+	}
+}
+
+func TestFinishSetupStopPrioritizesRevocationPendingOverSuperseded(t *testing.T) {
+	a, _, _ := fixture(t)
+	a.deps.stopSetup = func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error {
+		return fmt.Errorf("%w: %w", relaysetup.ErrRevocationPending, relaysetup.ErrSetupSuperseded)
+	}
+	a.mu.Lock()
+	a.setup = SetupView{ID: "setup:1", State: "cancelling", RelayURL: "https://relay.example"}
+	a.mu.Unlock()
+	a.finishSetupStop(relaysetup.PairingReceipt{OperationID: "op-1"}, relaysetup.AbandonPairing)
+	view := a.snapshot().Setup
+	if view.State != "failed" || view.Recovery != relaysetup.RecoveryRevoke ||
+		view.Error == nil || view.Error.Code != "setup_revocation_pending" {
+		t.Fatalf("unexpected setup view after wrapped revocation failure: %+v", view)
 	}
 }

@@ -247,15 +247,22 @@ fn cancel_setup_ignores_stale_failure_until_acknowledged() {
     let model = shared.model.lock().unwrap();
     assert_eq!(model.setup_request, crate::SetupRequest::Idle);
     assert!(!model.setup_pending());
-    assert!(model.setup.unfinished());
+    assert!(model.setup.has_active_work());
+    assert!(!model.setup.is_settled());
     assert_eq!(model.setup_settlement("setup:1"), None);
 }
 
 #[test]
 fn terminal_failures_settle_acknowledged_cancel_without_reserving_setup() {
-    for (recovery, code, can_retry_cancel) in [
-        ("restart", "setup_damaged_record", false),
-        ("revoke", "setup_revocation_pending", true),
+    for (recovery, code, wire_problem, expected_problem, can_retry_cancel) in [
+        ("restart", "setup_damaged_record", None, None, false),
+        (
+            "revoke",
+            "setup_revocation_pending",
+            Some("proxy_auth"),
+            Some(crate::SetupConnectionProblem::ProxyAuth),
+            true,
+        ),
     ] {
         let (shared, mut pending) = pending_create();
         shared.update(|draft| {
@@ -265,6 +272,10 @@ fn terminal_failures_settle_acknowledged_cancel_without_reserving_setup() {
                 kind: crate::SetupRequestKind::Cancel { acknowledged: true },
             };
         });
+        let mut error_json = serde_json::json!({ "code": code, "message": "cleanup failed" });
+        if let Some(problem) = wire_problem {
+            error_json["connection_problem"] = serde_json::json!(problem);
+        }
         let settled = serde_json::json!({
             "version": 1,
             "snapshot": {
@@ -276,7 +287,7 @@ fn terminal_failures_settle_acknowledged_cancel_without_reserving_setup() {
                     "id": "setup:1",
                     "operation_id": "share:a",
                     "recovery": recovery,
-                    "error": { "code": code, "message": "cleanup failed" }
+                    "error": error_json
                 }
             }
         });
@@ -284,7 +295,7 @@ fn terminal_failures_settle_acknowledged_cancel_without_reserving_setup() {
         let model = Arc::clone(&shared.model.lock().unwrap());
         assert!(!model.setup_pending(), "{recovery}");
         assert!(!model.unfinished_work().has_setup(), "{recovery}");
-        assert!(model.setup.can_configure("share:b"), "{recovery}");
+        assert!(model.setup.can_configure(), "{recovery}");
         assert_eq!(
             model.can_cancel_setup("setup:1"),
             can_retry_cancel,
@@ -292,7 +303,8 @@ fn terminal_failures_settle_acknowledged_cancel_without_reserving_setup() {
         );
         assert!(matches!(
             model.setup_settlement("setup:1"),
-            Some(crate::SetupSettlement::Failed(error)) if error.code == code
+            Some(crate::SetupSettlement::Failed(error))
+                if error.code == code && error.connection_problem == expected_problem
         ));
     }
 }

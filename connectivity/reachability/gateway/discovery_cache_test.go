@@ -34,7 +34,7 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 	defer discovery.Close()
 	observer := networkstate.Observer{}
 	snapshot := discoverySnapshot(&observer, 0)
-	gateways := discovery.Gateways(snapshot)
+	gateways := discovery.Gateways(snapshot, nil)
 	client := gateways[0].(*discoveredPCP)
 	var used []netip.Addr
 	client.fallback.Exchange = func(_ context.Context, _ netip.Addr, server netip.AddrPort, body []byte) ([]byte, error) {
@@ -93,13 +93,13 @@ func TestDiscoveryRetirementAndWorkerBound(t *testing.T) {
 		return DHCPOptions{V4: []byte{4, 192, 168, 1, 9}}, nil
 	}})
 	observer := networkstate.Observer{}
-	first := discovery.Gateways(discoverySnapshot(&observer, 0))[0].(*discoveredPCP)
+	first := discovery.Gateways(discoverySnapshot(&observer, 0), nil)[0].(*discoveredPCP)
 	_ = discovery.lookup(first.key, first.address)
 	<-started
-	second := discovery.Gateways(discoverySnapshot(&observer, 1))[0].(*discoveredPCP)
+	second := discovery.Gateways(discoverySnapshot(&observer, 1), nil)[0].(*discoveredPCP)
 	_ = discovery.lookup(second.key, second.address)
 	<-started
-	third := discovery.Gateways(discoverySnapshot(&observer, 2))[0].(*discoveredPCP)
+	third := discovery.Gateways(discoverySnapshot(&observer, 2), nil)[0].(*discoveredPCP)
 	_ = discovery.lookup(third.key, third.address)
 	discovery.mu.Lock()
 	entries := len(discovery.entries)
@@ -137,7 +137,7 @@ func TestDiscoveryUnavailableDoesNotNotifyAndIPv6Grouping(t *testing.T) {
 		return DHCPOptions{}, r.ErrUnavailable
 	}})
 	observer := networkstate.Observer{}
-	client := discovery.Gateways(discoverySnapshot(&observer, 0))[0].(*discoveredPCP)
+	client := discovery.Gateways(discoverySnapshot(&observer, 0), nil)[0].(*discoveredPCP)
 	_ = discovery.lookup(client.key, client.address)
 	<-done
 	discovery.Close()

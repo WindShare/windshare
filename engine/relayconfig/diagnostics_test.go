@@ -91,7 +91,7 @@ func TestSavedRelayAddressDiagnosticsIdentifyTheRepairFile(t *testing.T) {
 	if err != nil || string(after) != string(input) {
 		t.Fatal("rejection changed the saved configuration:", err)
 	}
-	if err := store.Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err != nil {
+	if err := store.Replace(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Load(); err != nil {

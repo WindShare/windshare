@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	SettingsImport       = "settings-import"
 	ConsoleApprovals     = "console-approvals.json"
 	CommunityEligibility = "community-eligibility.json"
 	Settings             = "settings"
@@ -128,7 +129,7 @@ func (tx *Transaction) location(name string) (string, error) {
 		return tx.path, nil
 	}
 	// Records cannot escape the settings namespace or replace the recovery log.
-	if name != CommunityEligibility && name != ConsoleApprovals && (!filepath.IsLocal(name) || filepath.Dir(filepath.FromSlash(name)) != "setup" || filepath.Ext(name) != ".json") {
+	if name != SettingsImport && name != CommunityEligibility && name != ConsoleApprovals && (!filepath.IsLocal(name) || filepath.Dir(filepath.FromSlash(name)) != "setup" || filepath.Ext(name) != ".json") {
 		return "", errors.New("invalid operation record name")
 	}
 	return filepath.Join(StateDirectory(tx.path), filepath.FromSlash(name)), nil

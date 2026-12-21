@@ -22,19 +22,39 @@ type memoryStore struct {
 	failInstall bool
 }
 
+func (s Snapshot) onlyPairing() *PendingSetup {
+	if len(s.pairings) > 1 {
+		panic("ambiguous single-relay fixture")
+	}
+	for _, pending := range s.pairings {
+		return pending
+	}
+	return nil
+}
+
+func (s *Snapshot) seedPairing(pending *PendingSetup) {
+	s.pairings = nil
+	if pending != nil {
+		pending.RelayRevision = s.relayRevision(pending.RelayURL)
+		s.trackPairing(pending)
+	}
+}
+
 func clone(config Snapshot) Snapshot {
 	config.revocations = maps.Clone(config.revocations)
 	config.Profiles = slices.Clone(config.Profiles)
 	config.ActiveRelays = slices.Clone(config.ActiveRelays)
-	if config.Pending != nil {
-		pending := *config.Pending
-		config.Pending = &pending
+	config.pairings = maps.Clone(config.pairings)
+	config.observedPublicRelays = nil
+	for id, entry := range config.pairings {
+		pending := *entry
+		config.pairings[id] = &pending
 	}
 	return config
 }
 func (store *memoryStore) Load() (Snapshot, error) { return clone(store.saved), nil }
 func (store *memoryStore) Save(config Snapshot) error {
-	if store.failInstall && config.Pending == nil && len(config.revocations) == 0 {
+	if store.failInstall && len(config.pairings) == 0 && len(config.revocations) == 0 {
 		return errors.New("disk unavailable")
 	}
 	if config.SettingsRevision() != store.saved.SettingsRevision() {
@@ -42,8 +62,8 @@ func (store *memoryStore) Save(config Snapshot) error {
 			return err
 		}
 	}
-	if config.Pending != nil {
-		if err := config.Pending.validate(); err != nil {
+	for _, pending := range config.pairings {
+		if err := pending.validate(); err != nil {
 			return err
 		}
 	}
@@ -67,6 +87,21 @@ func (store *memoryStore) Update(ctx context.Context, change func(*Snapshot) err
 
 type fakeHTTP func(*http.Request) (*http.Response, error)
 
+func fakeNetwork(client fakeHTTP) Network {
+	return Network{client: client}
+}
+
+func publicTestNetwork(t *testing.T, client fakeHTTP) Network {
+	t.Helper()
+	return Network{
+		client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			t.Fatal("expected public dial", r.URL)
+			return nil, nil
+		}),
+		public: client,
+	}
+}
+
 func (client fakeHTTP) Do(request *http.Request) (*http.Response, error) { return client(request) }
 func response(status int, value any) (*http.Response, error) {
 	body, _ := json.Marshal(value)
@@ -78,7 +113,7 @@ func prior() Snapshot {
 }
 func TestOrdinaryAdditionPreservesSelectionAndFrontend(t *testing.T) {
 	store := &memoryStore{saved: prior()}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != "/.well-known/windshare" {
 			t.Fatal(req.URL)
 		}
@@ -102,7 +137,7 @@ func TestOrdinaryAdditionPreservesSelectionAndFrontend(t *testing.T) {
 func TestDiscoveryIdentifiesTheEndpointOfTheAdvertisedRelay(t *testing.T) {
 	const base = "https://relay.example/team/v2/ws"
 	store := &memoryStore{saved: prior()}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 		return response(200, map[string]any{"version": 1, "access": "open", "relay_url": base})
 	})})
 	if _, err := service.Run(t.Context(), Request{URL: base + "/v2/ws", Operation: AddProfile}, nil); err == nil || !strings.Contains(err.Error(), base) || len(store.saved.Profiles) != 1 {
@@ -115,7 +150,7 @@ func TestDiscoveryIdentifiesTheEndpointOfTheAdvertisedRelay(t *testing.T) {
 
 func TestFirstRelayDoesNotAcquireFrontendAuthorityFromDiscovery(t *testing.T) {
 	store := &memoryStore{saved: Snapshot{ConfiguredOnly: true}}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 		return response(200, map[string]any{"version": 1, "access": "open", "relay_url": "https://open.example", "frontend_url": "https://suggested.example"})
 	})})
 	result, err := service.Run(t.Context(), Request{URL: "https://open.example", Operation: AddProfile}, nil)
@@ -150,7 +185,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 		case "/api/enrollments":
 			requests++
 			claimDigest = body["claim_digest"]
-			if store.saved.Pending == nil || claimDigest == "" {
+			if store.saved.onlyPairing() == nil || claimDigest == "" {
 				t.Fatal("request not durably bound to client")
 			}
 			return response(200, map[string]any{"enrollment_id": "enrollment", "user_code": "ABCD-EFGH", "account_invitation": "aW52aXRl", "verification_uri_complete": "https://console.example/?code=ABCD-EFGH", "expires_at": now.Add(time.Minute).UnixMilli(), "interval_ms": 5000})
@@ -162,13 +197,13 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 			if claims == 2 {
 				return response(503, map[string]any{"error": "temporarily_unavailable", "retry_after_ms": 1000})
 			}
-			if body["claim_secret"] == "" || store.saved.Pending.enrollment().ID != "enrollment" {
+			if body["claim_secret"] == "" || store.saved.onlyPairing().enrollment().ID != "enrollment" {
 				t.Fatal("claim preceded durable enrollment")
 			}
 			return response(200, map[string]string{"access_key": "client-only-key", "credential_id": "credential"})
 		case "/api/enrollments/installed":
 			confirmations++
-			if store.saved.Pending.credential().AccessKey != "client-only-key" || len(store.saved.Profiles) != 1 ||
+			if store.saved.onlyPairing().credential().AccessKey != "client-only-key" || len(store.saved.Profiles) != 1 ||
 				!slices.Equal(store.saved.ActiveRelays, []string{"https://public.example"}) {
 				t.Fatal("incomplete setup changed the active selection")
 			}
@@ -178,7 +213,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 			return nil, nil
 		}
 	})
-	dependencies := Dependencies{Store: store, HTTP: client, PublicHTTP: client, Now: func() time.Time { return now },
+	dependencies := Dependencies{Store: store, Network: Network{client: client, public: client}, Now: func() time.Time { return now },
 		LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 		},
@@ -189,7 +224,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 			case <-time.After(2 * time.Second):
 				t.Fatal("login not reported during polling")
 			}
-			if delay < 5*time.Second || delay > maximumRetry {
+			if delay != 5*time.Second {
 				t.Fatal(delay)
 			}
 			now = now.Add(delay)
@@ -210,7 +245,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 	if login == nil || login.URL != "https://accounts.example/device#invite=aW52aXRl" {
 		t.Fatalf("lost the account login destination during enrollment: %v", login)
 	}
-	if store.saved.Pending == nil || !store.saved.Pending.ManagedTurn || store.saved.Pending.credential().AccessKey != "client-only-key" || len(store.saved.Profiles) != 1 {
+	if store.saved.onlyPairing() == nil || !store.saved.onlyPairing().ManagedTurn || store.saved.onlyPairing().credential().AccessKey != "client-only-key" || len(store.saved.Profiles) != 1 {
 		t.Fatal("lost pending installation")
 	}
 	store.failInstall = false
@@ -218,7 +253,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 	if err != nil || result.CredentialID != "credential" || requests != 1 || claims != 3 || confirmations != 2 || waits != 2 {
 		t.Fatalf("recovery repeated enrollment: %+v %v", result, err)
 	}
-	if len(store.saved.Profiles) != 2 || !store.saved.Profiles[1].ManagedTurn || store.saved.Pending != nil || store.saved.FrontURL != "https://chosen.example" ||
+	if len(store.saved.Profiles) != 2 || !store.saved.Profiles[1].ManagedTurn || store.saved.onlyPairing() != nil || store.saved.FrontURL != "https://chosen.example" ||
 		!slices.Equal(store.saved.ActiveRelays, []string{"https://public.example", "https://private.example"}) {
 		t.Fatal("private selection did not commit atomically")
 	}
@@ -241,24 +276,24 @@ func TestCancelledRequestKeepsPriorConfigurationAndCanBeExplicitlyAbandoned(t *t
 			return nil, nil
 		}
 	})
-	service := New(Dependencies{Store: store, HTTP: client, PublicHTTP: client, Now: func() time.Time { return now }, Wait: func(context.Context, time.Duration) error { return context.Canceled }})
+	service := New(Dependencies{Store: store, Network: Network{client: client, public: client}, Now: func() time.Time { return now }, Wait: func(context.Context, time.Duration) error { return context.Canceled }})
 	if _, err := service.Run(t.Context(), Request{URL: "https://private.example", DeviceName: "Laptop", ConfirmConsole: acceptConsole, Operation: AddProfile}, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if store.saved.Pending == nil || len(store.saved.Profiles) != 1 {
+	if store.saved.onlyPairing() == nil || len(store.saved.Profiles) != 1 {
 		t.Fatal("interruption lost transaction or changed configuration")
 	}
-	if err := service.Cancel(t.Context(), "https://other.example"); !errors.Is(err, ErrPendingSetup) {
+	if err := service.Cancel(t.Context(), "https://other.example"); !errors.Is(err, ErrNoPendingSetup) {
 		t.Fatalf("cancel a different relay: %v", err)
 	}
-	if err := service.Cancel(t.Context(), "wss://PRIVATE.example:443/"); err != nil || store.saved.Pending != nil || len(store.saved.Profiles) != 1 {
+	if err := service.Cancel(t.Context(), "wss://PRIVATE.example:443/"); err != nil || store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 1 {
 		t.Fatalf("cancel an equivalent relay URL: %v", err)
 	}
 }
 
 func TestCancelDistinguishesInvalidURLFromMissingSetup(t *testing.T) {
 	store := &memoryStore{saved: prior()}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		t.Fatalf("cancellation without pending setup contacted %s", req.URL)
 		return nil, nil
 	})})
@@ -271,7 +306,7 @@ func TestCancelDistinguishesInvalidURLFromMissingSetup(t *testing.T) {
 			t.Fatalf("Cancel(%q) = %v, want invalid relay URL", address, err)
 		}
 	}
-	if store.saved.Pending != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
+	if store.saved.onlyPairing() != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
 		t.Fatal("cancellation without pending setup changed settings")
 	}
 }
@@ -279,7 +314,7 @@ func TestCancelDistinguishesInvalidURLFromMissingSetup(t *testing.T) {
 func TestCancelInterruptingDiscoveryBeforePendingIsSaved(t *testing.T) {
 	store := &memoryStore{saved: prior()}
 	discovering := make(chan struct{})
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		close(discovering)
 		<-req.Context().Done()
 		return nil, req.Context().Err()
@@ -296,7 +331,7 @@ func TestCancelInterruptingDiscoveryBeforePendingIsSaved(t *testing.T) {
 	if err := service.Cancel(t.Context(), "https://private.example"); err != nil {
 		t.Fatalf("cancelling an unsaved running setup: %v", err)
 	}
-	if err := <-result; !errors.Is(err, context.Canceled) || store.saved.Pending != nil {
+	if err := <-result; !errors.Is(err, context.Canceled) || store.saved.onlyPairing() != nil {
 		t.Fatalf("running setup was not cancelled: %v", err)
 	}
 }
@@ -322,7 +357,7 @@ func (store commitDespiteCancelStore) Update(ctx context.Context, change func(*S
 
 func TestCancelLosingTheRaceToInstallationReportsNothingCancelled(t *testing.T) {
 	store := commitDespiteCancelStore{memoryStore: &memoryStore{saved: prior()}, committing: make(chan struct{})}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 		return response(200, map[string]any{"version": 1, "access": "open", "relay_url": "https://open.example"})
 	})})
 	result := make(chan error, 1)
@@ -347,14 +382,14 @@ func TestSettingsChangedBeforePendingIsSavedOnlyAsksToStartAgain(t *testing.T) {
 	for _, access := range []string{"open", "restricted"} {
 		t.Run(access, func(t *testing.T) {
 			store := &memoryStore{saved: prior()}
-			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 				store.saved.FrontURL = "https://later-choice.example"
 				return response(200, map[string]any{"version": 1, "access": access, "relay_url": "https://private.example",
 					"console_url": "https://private.example"})
 			})})
 			_, err := service.Run(t.Context(), Request{URL: "https://private.example", DeviceName: "Laptop", Operation: AddProfile}, nil)
-			if !errors.Is(err, ErrSettingsChanged) || store.saved.Pending != nil {
-				t.Fatalf("Run = %v, pending=%v", err, store.saved.Pending)
+			if !errors.Is(err, ErrSettingsChanged) || store.saved.onlyPairing() != nil {
+				t.Fatalf("Run = %v, pending=%v", err, store.saved.onlyPairing())
 			}
 			if recovery := setupRecovery(t, err); recovery.Action != RecoveryRestart {
 				t.Fatalf("recovery requires a setup that was never saved: %+v", recovery)

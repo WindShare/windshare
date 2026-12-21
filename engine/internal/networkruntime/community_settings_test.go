@@ -91,7 +91,7 @@ func TestRelaySettingsChangedResetsOriginWakesDiscoveryAndDeliversNotice(t *test
 	settingsPath := filepath.Join(t.TempDir(), "config.json")
 	store := relayconfig.FileStore{Path: settingsPath}
 	communityOff := false
-	if err := store.Save(relayconfig.Config{Profiles: []relayprofile.Candidate{}, CommunityNodes: &communityOff}); err != nil {
+	if err := store.Replace(relayconfig.Config{Profiles: []relayprofile.Candidate{}, CommunityNodes: &communityOff}); err != nil {
 		t.Fatal(err)
 	}
 	rawPeers, err := json.Marshal([]json.RawMessage{gossip})
@@ -258,7 +258,7 @@ func TestICEPoolRetainsCommunitySTUNAcrossFrontURLOverridesAndRespectsOptOut(t *
 
 	settingsPath := filepath.Join(t.TempDir(), "config.json")
 	store := relayconfig.FileStore{Path: settingsPath}
-	if err := store.Save(relayconfig.Config{Profiles: []relayprofile.Candidate{}}); err != nil {
+	if err := store.Replace(relayconfig.Config{Profiles: []relayprofile.Candidate{}}); err != nil {
 		t.Fatal(err)
 	}
 	rawPeers, err := json.Marshal([]json.RawMessage{gossip})
@@ -378,7 +378,7 @@ func TestUnavailabilityUsesSavedFrontURLForCustomFrontendBuilds(t *testing.T) {
 
 	settingsPath := filepath.Join(t.TempDir(), "config.json")
 	store := relayconfig.FileStore{Path: settingsPath}
-	if err := store.Save(relayconfig.Config{Profiles: []relayprofile.Candidate{}}); err != nil {
+	if err := store.Replace(relayconfig.Config{Profiles: []relayprofile.Candidate{}}); err != nil {
 		t.Fatal(err)
 	}
 	rawPeers, err := json.Marshal([]json.RawMessage{gossip})
@@ -492,7 +492,7 @@ func TestCheckFrontendsFailoverRewarmsCommunityEvenAfterDefaultShare(t *testing.
 
 	settingsPath := filepath.Join(t.TempDir(), "config.json")
 	store := relayconfig.FileStore{Path: settingsPath}
-	if err := store.Save(relayconfig.Config{Profiles: []relayprofile.Candidate{}}); err != nil {
+	if err := store.Replace(relayconfig.Config{Profiles: []relayprofile.Candidate{}}); err != nil {
 		t.Fatal(err)
 	}
 	rawPeers, err := json.Marshal([]json.RawMessage{gossip})
@@ -759,7 +759,7 @@ func TestCorruptEligibilityEmitsTraceAndSelfHeals(t *testing.T) {
 		},
 		ActiveRelays: []string{"https://owned.example"},
 	}
-	if err := store.Save(ownedCfg); err != nil {
+	if err := store.Replace(ownedCfg); err != nil {
 		t.Fatalf("Save with corrupt eligibility failed: %v", err)
 	}
 	if _, allowed := r.communitySettings(t.Context()); !allowed {

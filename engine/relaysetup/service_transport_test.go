@@ -17,11 +17,8 @@ import (
 func newSetupTransportService(t *testing.T, store Store, handler http.HandlerFunc) *Service {
 	t.Helper()
 	server := httptest.NewTestServer(t, handler)
-	service := New(Dependencies{Store: store})
-	// Preserve the default HTTP policy and exercise the production clock and retry wait.
-	service.dependencies.HTTP.(*http.Client).Transport = server.Client().Transport
-	service.dependencies.PublicHTTP.(*http.Client).Transport = server.Client().Transport
-	return service
+	network := NewNetwork(server.Client().Transport.(*http.Transport))
+	return New(Dependencies{Store: store, Network: network})
 }
 
 func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
@@ -46,11 +43,11 @@ func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
 					// Do not turn a stalled response into a successful EOF on cancellation.
 					panic(http.ErrAbortHandler)
 				})
-				timeout := service.dependencies.HTTP.(*http.Client).Timeout
+				timeout := requestTimeout
 				started := time.Now()
 				_, err := service.Run(t.Context(), Request{URL: "https://relay.example", Operation: AddProfile}, nil)
 				var transport *transportError
-				stage, _, transient := transientFailure(err)
+				stage, _, transient := transientFailure(installing{}, err)
 				if !errors.As(err, &transport) || !transient || stage != codeTemporarilyUnavailable ||
 					err.Error() != "request to relay timed out" || time.Since(started) != timeout {
 					t.Fatalf("discovery error=%v stage=%q transient=%t elapsed=%s, want timeout after %s",
@@ -60,7 +57,7 @@ func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
 				if requests != 1 || !canceled {
 					t.Fatalf("discovery requests=%d canceled=%t", requests, canceled)
 				}
-				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.Pending != nil {
+				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.onlyPairing() != nil {
 					t.Fatal("failed discovery changed saved configuration")
 				}
 			})
@@ -139,10 +136,10 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 					t.Fatalf("setup completed before cancellation: %v", runErr)
 				default:
 				}
-				if len(claims) != 1 || store.saved.Pending == nil || store.saved.Pending.enrollment().ID != "enrollment" {
-					t.Fatalf("setup did not reach the pending claim: claims=%v pending=%+v", claims, store.saved.Pending)
+				if len(claims) != 1 || store.saved.onlyPairing() == nil || store.saved.onlyPairing().enrollment().ID != "enrollment" {
+					t.Fatalf("setup did not reach the pending claim: claims=%v pending=%+v", claims, store.saved.onlyPairing())
 				}
-				operationID := store.saved.Pending.OperationID
+				operationID := store.saved.onlyPairing().OperationID
 				canceledAt := time.Now()
 				cancel()
 				synctest.Wait()
@@ -154,8 +151,8 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 				if !errors.Is(runErr, context.Canceled) || time.Since(canceledAt) != 0 {
 					t.Fatalf("setup cancellation error=%v elapsed=%s", runErr, time.Since(canceledAt))
 				}
-				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.Pending == nil ||
-					store.saved.Pending.OperationID != operationID || store.saved.Pending.credential().AccessKey != "" {
+				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.onlyPairing() == nil ||
+					store.saved.onlyPairing().OperationID != operationID || store.saved.onlyPairing().credential().AccessKey != "" {
 					t.Fatal("cancellation changed configuration or lost the resumable transaction")
 				}
 				synctest.Sleep(pollInterval)
@@ -170,7 +167,7 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 				if enrollments != 1 || len(claims) != 2 || !maps.Equal(claims[0], claims[1]) || confirmations != 1 {
 					t.Fatalf("resume changed enrollment identity: enrollments=%d claims=%v confirmations=%d", enrollments, claims, confirmations)
 				}
-				if store.saved.Pending != nil || len(store.saved.Profiles) != len(initial.Profiles)+1 ||
+				if store.saved.onlyPairing() != nil || len(store.saved.Profiles) != len(initial.Profiles)+1 ||
 					store.saved.FrontURL != initial.FrontURL || !slices.Equal(store.saved.ActiveRelays, append(slices.Clone(initial.ActiveRelays), relayURL)) {
 					t.Fatal("resumed installation did not commit the private relay selection")
 				}

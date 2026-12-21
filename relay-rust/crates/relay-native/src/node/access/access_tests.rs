@@ -739,6 +739,44 @@ fn class_revision_tracks_quota_and_owner_policy_mutations() {
     assert!(service.class_revision() > rev);
     rev = service.class_revision();
 
+    // Advancing an account's per-account settled_epoch bumps class_revision even
+    // when its persisted quota snapshot did not change (e.g. same-second quarantine).
+    service
+        .apply_access_update(
+            AccessUpdate {
+                authority: generation.into(),
+                quotas: Vec::new(),
+                quota_day_floor: ticket.entitlement.day,
+            },
+            SettledAccounts {
+                epoch: 3,
+                accounts: &[(ticket.account, ticket.entitlement.day)],
+            },
+            NOW,
+        )
+        .unwrap();
+    assert!(service.class_revision() > rev);
+    rev = service.class_revision();
+    // Absent accounts or non-advancing epochs leave class_revision untouched.
+    service
+        .apply_access_update(
+            AccessUpdate {
+                authority: generation.into(),
+                quotas: Vec::new(),
+                quota_day_floor: ticket.entitlement.day,
+            },
+            SettledAccounts {
+                epoch: 3,
+                accounts: &[
+                    (ticket.account, ticket.entitlement.day),
+                    ([9; 16], ticket.entitlement.day),
+                ],
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(service.class_revision(), rev);
+
     // Advancing `quota_day_floor` retires active quotas even with no new quota entries.
     service
         .apply_access_update(
@@ -747,6 +785,7 @@ fn class_revision_tracks_quota_and_owner_policy_mutations() {
                 quotas: Vec::new(),
                 quota_day_floor: ticket.entitlement.day + 1,
             },
+            SettledAccounts::default(),
             NOW,
         )
         .unwrap();

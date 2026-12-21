@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,7 +29,6 @@ import (
 
 const (
 	maximumResponseBytes     = 64 * 1024
-	maximumRetry             = 30 * time.Second
 	defaultRetryDelay        = 5 * time.Second
 	maximumReportedCodeBytes = 64
 	// maximumAdvertisedRelayURLBytes bounds the advertised relay_url echoed in
@@ -66,6 +66,7 @@ var ErrInvalidProxySource = errors.New("relay could not verify client address; c
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
 type transportError struct {
+	route       requestRoute
 	method      string
 	cause       error
 	readingBody bool
@@ -85,6 +86,9 @@ const (
 )
 
 func ConnectionProblemOf(err error) ConnectionProblem {
+	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
+		return proxy.problem
+	}
 	if transport, ok := errors.AsType[*transportError](err); ok {
 		return transport.problem()
 	}
@@ -155,6 +159,7 @@ func (failure *serverStatusError) delay() time.Duration {
 }
 
 type apiFailure struct {
+	status    int
 	ErrorCode string `json:"error"`
 	RetryMS   int64  `json:"retry_after_ms"`
 }
@@ -193,7 +198,11 @@ func (failure *apiFailure) Is(target error) bool {
 }
 
 func boundedRetryDelay(retryMS int64) time.Duration {
-	milliseconds := min(max(retryMS, time.Second.Milliseconds()), maximumRetry.Milliseconds())
+	// Saturate untrusted milliseconds before converting to time.Duration so
+	// callers receive an overflow-safe hint while each polling phase enforces
+	// its own wait bound and retains the raw server hint for diagnostics.
+	const maxMilliseconds = math.MaxInt64 / int64(time.Millisecond)
+	milliseconds := min(max(retryMS, time.Second.Milliseconds()), maxMilliseconds)
 	return time.Duration(milliseconds) * time.Millisecond
 }
 
@@ -201,30 +210,34 @@ func (failure *apiFailure) delay() time.Duration {
 	return boundedRetryDelay(failure.RetryMS)
 }
 
-func (failure *apiFailure) temporary() bool {
+func (failure *apiFailure) retryableDuring(phase setupPhase) bool {
 	switch failure.ErrorCode {
-	case codeAuthorizationPending, codeSlowDown, codeTemporarilyUnavailable:
+	case codeSlowDown, codeTemporarilyUnavailable:
 		return true
+	case codeAuthorizationPending:
+		// Only /claim polls for browser approval; /installed cannot advance an
+		// unclaimed enrollment, so authorization_pending there is a state mismatch.
+		_, waiting := phase.(awaiting)
+		return waiting
 	}
 	return false
 }
 
-// rejectedBeforeCreation reports coded 4xx refusals that the relay access
-// contract guarantees happen before persisting a new enrollment record
-// (duplicate-claimant lookup runs first, then source/rate/capacity/name
-// checks, and only then persistence). 5xx responses are modeled as
-// serverStatusError and never reach apiFailure.
-func (failure *apiFailure) rejectedBeforeCreation() bool {
-	switch failure.ErrorCode {
-	case codeInvalidProxySource, codeSlowDown, codeInvalidName:
-		return true
-	}
-	return false
-}
-
+// Only these status/code pairs on the creation endpoint precede persistence.
+// A code alone may also appear on an unexpected response or during polling.
 func enrollmentRejectedBeforeCreation(err error) bool {
 	failure, ok := errors.AsType[*apiFailure](err)
-	return ok && failure.rejectedBeforeCreation()
+	if !ok {
+		return false
+	}
+	switch failure.status {
+	case http.StatusBadRequest:
+		return failure.ErrorCode == codeInvalidName || failure.ErrorCode == codeInvalidProxySource
+	case http.StatusTooManyRequests:
+		return failure.ErrorCode == codeSlowDown
+	default:
+		return false
+	}
 }
 
 // relayIdentityError records a discovery relay_url that does not match the
@@ -259,22 +272,6 @@ func (failure *relayIdentityError) Error() string {
 	return fmt.Sprintf("%s; the relay advertises relay_url %q", relayIdentityMismatchMessage, failure.advertised)
 }
 
-// transientFailure classifies failures that polling loops should back off and
-// retry, mapping transport outages and 5xx responses onto the same progress
-// stage while preserving distinct error types for callers and logs.
-func transientFailure(err error) (stage string, delay time.Duration, ok bool) {
-	if _, ok := errors.AsType[*transportError](err); ok {
-		return codeTemporarilyUnavailable, defaultRetryDelay, true
-	}
-	if statusErr, ok := errors.AsType[*serverStatusError](err); ok {
-		return codeTemporarilyUnavailable, statusErr.delay(), true
-	}
-	if failure, ok := errors.AsType[*apiFailure](err); ok && failure.temporary() {
-		return failure.ErrorCode, failure.delay(), true
-	}
-	return "", 0, false
-}
-
 func logFailure(logger *slog.Logger, message string, err error, attrs ...any) {
 	if detail, ok := failureDiagnosticAttr(err); ok {
 		attrs = append(attrs, detail)
@@ -283,7 +280,15 @@ func logFailure(logger *slog.Logger, message string, err error, attrs ...any) {
 }
 
 func failureDiagnosticAttr(err error) (slog.Attr, bool) {
+	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
+		return proxy.diagnostic(), true
+	}
 	if transport, ok := errors.AsType[*transportError](err); ok && transport.cause != nil {
+		// A proxied transport can include credentials in its underlying error
+		// even when the failure is beyond CONNECT.
+		if transport.route == routeProxy {
+			return slog.String("connection_problem", string(transport.problem())), true
+		}
 		return slog.Any("cause", transport.cause), true
 	}
 	if statusErr, ok := errors.AsType[*serverStatusError](err); ok {
@@ -291,7 +296,7 @@ func failureDiagnosticAttr(err error) (slog.Attr, bool) {
 	}
 	if apiErr, ok := errors.AsType[*apiFailure](err); ok {
 		if code := sanitizeRemoteCode(apiErr.ErrorCode); code != "" {
-			return slog.String("error_code", code), true
+			return slog.Group("", slog.Int("http_status", apiErr.status), slog.String("error_code", code)), true
 		}
 	}
 	if mismatch, ok := errors.AsType[*relayIdentityError](err); ok && mismatch.advertised != "" {
@@ -394,25 +399,31 @@ type discovery struct {
 	AccountLoginPage string                       `json:"account_login_page"`
 }
 
-func call(client HTTPClient, request *http.Request, out any) error {
-	ctx, method := request.Context(), request.Method
-	response, err := client.Do(request)
+func (r routedRequest) exchange(out any) error {
+	ctx, method := r.req.Context(), r.req.Method
+	response, err := r.client.Do(r.req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if proxy := proxyConnectFailure(err); proxy != nil {
+			return proxy
+		}
 		if errors.Is(err, publicdial.ErrAddress) {
 			return ErrPublicAddress
 		}
-		return &transportError{method: method, cause: err}
+		return &transportError{route: r.route, method: method, cause: err}
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusProxyAuthRequired && requestProxy(ctx).forwardsHTTP(r.req.URL) {
+		return proxyRejection(response.StatusCode)
+	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &transportError{method: method, cause: err, readingBody: true}
+		return &transportError{route: r.route, method: method, cause: err, readingBody: true}
 	}
 	if len(data) > maximumResponseBytes {
 		return errors.New("access service response exceeds the size limit")
@@ -429,7 +440,7 @@ func call(client HTTPClient, request *http.Request, out any) error {
 			retryMS: parseRetryAfterMS(data),
 		}
 	}
-	failure := &apiFailure{}
+	failure := &apiFailure{status: response.StatusCode}
 	if json.Unmarshal(data, failure) != nil || failure.ErrorCode == "" {
 		return errors.New("unsupported relay access endpoint")
 	}
@@ -450,7 +461,7 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	// RFC 8615: WindShare discovery lives at origin root even for subpath mounts.
 	parsed.Path, parsed.RawPath = "/.well-known/windshare", ""
 	var raw json.RawMessage
-	constraint, err := run.dependencies.fetchDiscovery(ctx, parsed, &raw)
+	constraint, err := run.dependencies.Network.fetchDiscovery(ctx, parsed, &raw)
 	if err != nil {
 		return result, err
 	}

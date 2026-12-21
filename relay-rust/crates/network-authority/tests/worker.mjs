@@ -156,7 +156,7 @@ test('the local Worker preserves account and node policy across signed reports a
     return decoded.result;
   }
   const usage = (value, options) => nodeRequest('/v1/node/usage',
-    'windshare/node-usage/v2\0', 'windshare/authority-response/v4\0', value, options);
+    'windshare/node-usage/v3\0', 'windshare/authority-response/v4\0', value, options);
   const status = () => usage({ ...batch, id: [...randomBytes(16)] });
   const initial = await status();
   assert.equal(initial.kind, 'status');
@@ -233,13 +233,14 @@ test('the local Worker preserves account and node policy across signed reports a
   const day = Math.floor(batch.created_at / 86400);
   const report = {
     ...batch,
-    body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345, priority_intervals: [[0, 2]] }] },
+    body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345, priority_intervals_ms: [[0, 2000]] }] },
   };
   await usage({
     ...batch,
     id: [...randomBytes(16)],
     body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345 }], build },
   }, { status: 400 });
+  const receipt = { kind: 'usage_received', acknowledged_seq: 1 };
   const dailyUsage = async path => (await call(path, undefined, adminGet)).value.daily_relay_usage;
   await authority.fetch('https://authority/__test/tx-commit-fail', {
     method: 'POST', body: JSON.stringify({ count: 1 }),
@@ -247,7 +248,7 @@ test('the local Worker preserves account and node policy across signed reports a
   await usage(report, { status: 503 });
   assert.deepEqual(await dailyUsage(nodesEndpoint), fleet.daily_relay_usage);
   await resetWrites();
-  assert.deepEqual(await usage(report), { kind: 'usage_received', acknowledged_seq: 1 });
+  assert.deepEqual(await usage(report), receipt);
   // One account balance, one cursor and a single network summary.
   assert.deepEqual(await writes(), { queries: 3, rowsWritten: 3 });
   const lookup = await usage({
@@ -263,7 +264,7 @@ test('the local Worker preserves account and node policy across signed reports a
   const remaining = afterFirst.entitlements[0].entitlement.remaining_bytes;
   assert.equal(remaining, allowance.remaining_bytes - 12345);
   await resetWrites();
-  assert.deepEqual(await usage(report), { kind: 'usage_received', acknowledged_seq: 1 });
+  assert.deepEqual(await usage(report), receipt);
   assert.deepEqual(
     await usage({
       ...batch,

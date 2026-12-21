@@ -18,7 +18,7 @@ func TestEligibilityOnlyTracksEnrolledNativeOwnersAndNotifiesOnce(t *testing.T) 
 	config := emptyConfig()
 	set := func(p relayprofile.Candidate) {
 		config.Profiles = []relayprofile.Candidate{p}
-		if err := store.Save(config); err != nil {
+		if err := store.Replace(config); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -98,7 +98,7 @@ func TestConfigWritesReconcileEligibilityAndReadsStayLockFree(t *testing.T) {
 		t.Helper()
 		cfg := emptyConfig()
 		cfg.Profiles = []relayprofile.Candidate{owner}
-		if err := store.Save(cfg); err != nil {
+		if err := store.Replace(cfg); err != nil {
 			t.Fatal(err)
 		}
 		if err := statefile.Transact(t.Context(), path, func(tx *statefile.Transaction) error {
@@ -126,13 +126,13 @@ func TestConfigWritesReconcileEligibilityAndReadsStayLockFree(t *testing.T) {
 		t.Fatalf("Update left stale disk eligibility: %+v", stored)
 	}
 
-	// FileStore.Save must also reconcile disk eligibility on full config replacement.
+	// FileStore.Replace must also reconcile disk eligibility on full config replacement.
 	pauseOwner()
-	if err := store.Save(emptyConfig()); err != nil {
+	if err := store.Replace(emptyConfig()); err != nil {
 		t.Fatal(err)
 	}
 	if stored := readStored(); stored.Paused || stored.Notified || len(stored.Disabled) != 0 {
-		t.Fatalf("Save left stale disk eligibility: %+v", stored)
+		t.Fatalf("Replace left stale disk eligibility: %+v", stored)
 	}
 
 	// Manual out-of-band edit of config.json still evaluates accurately on lock-free read.
@@ -171,7 +171,7 @@ func TestCorruptEligibilityDoesNotBrickConfigWritesAndRepairsOnSave(t *testing.T
 	cfg := emptyConfig()
 	cfg.Profiles = []relayprofile.Candidate{owner}
 	cfg.ActiveRelays = []string{owner.PublicURL}
-	if err := store.Save(cfg); err != nil {
+	if err := store.Replace(cfg); err != nil {
 		t.Fatal(err)
 	}
 
@@ -203,13 +203,13 @@ func TestCorruptEligibilityDoesNotBrickConfigWritesAndRepairsOnSave(t *testing.T
 		t.Fatalf("ReadCommunityState after Update repair failed: %v", err)
 	}
 
-	// FileStore.Save must also repair corrupt derived eligibility state.
+	// FileStore.Replace must also repair corrupt derived eligibility state.
 	corruptEligibility()
-	if err := store.Save(emptyConfig()); err != nil {
-		t.Fatalf("FileStore.Save blocked by corrupt eligibility: %v", err)
+	if err := store.Replace(emptyConfig()); err != nil {
+		t.Fatalf("FileStore.Replace blocked by corrupt eligibility: %v", err)
 	}
 	if _, _, err := store.ReadCommunityState(t.Context()); err != nil {
-		t.Fatalf("ReadCommunityState after Save repair failed: %v", err)
+		t.Fatalf("ReadCommunityState after Replace repair failed: %v", err)
 	}
 
 	// Corrupting config.json itself must still fail with a non-eligibility error.

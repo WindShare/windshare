@@ -20,7 +20,7 @@ func TestTURNConfigurationSurvivesSaveAndShareSelection(t *testing.T) {
 	}
 	relay := relayprofile.Candidate{PublicURL: "https://private.example", AccessKey: "device-key", ManagedTurn: true}
 	config := Config{TURNServices: services, Profiles: []relayprofile.Candidate{relay}, ActiveRelays: []string{relay.PublicURL}}
-	if err := store.Save(config); err != nil {
+	if err := store.Replace(config); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := store.Load()

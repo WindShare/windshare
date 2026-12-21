@@ -24,8 +24,7 @@ type ConfirmConsole func(context.Context, ConsoleConfirmation) error
 var (
 	ErrConsoleConfirmation = errors.New("confirm the relay's separate console before pairing")
 	ErrInvalidDestination  = errors.New("use a public HTTPS console, a same-origin console, or matching schemes on loopback")
-	ErrPublicAddress       = errors.New("the console requires a public HTTPS address. Check your network or use an existing access key")
-	ErrConsoleProxy        = errors.New("the configured proxy prevents verifying the console's public address. Use a direct connection or add the relay with an existing access key")
+	ErrPublicAddress       = errors.New("the console requires a public HTTPS address. Check your network")
 	errInvalidConsoleGrant = errors.New("an explicit console requires browser pairing and a public HTTPS or loopback origin")
 	ErrConsoleMismatch     = errors.New("relay console differs from the explicitly approved origin")
 )
@@ -132,15 +131,6 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 	if err := request.checkConsole(d); err != nil {
 		return err
 	}
-	public := d.requiresPublicDial(pending.RelayConstraint)
-	run.dependencies.Log.Info("relay_console_route", "operation_id", pending.OperationID,
-		"delegated", d.delegated(), "public_dial", public)
-	// Do not ask for consent or reserve a pairing slot for a blocked route.
-	if public {
-		if _, _, err := run.dependencies.consoleRequest(ctx, pending.claimAuthority, d, "", nil); err != nil {
-			return err
-		}
-	}
 	if !d.delegated() {
 		return nil
 	}
@@ -151,6 +141,15 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 	case saved.ConsoleApprovals.Allows(pending.RelayURL, d.origin):
 		source = "remembered"
 	default:
+		// Avoid prompting for a route that cannot be selected. Consent can take
+		// arbitrarily long, so the actual send selects its own current route.
+		req, err := pending.consoleRequest(ctx, "", nil)
+		if err != nil {
+			return err
+		}
+		if _, err := run.dependencies.Network.proxyFor(req); err != nil {
+			return err
+		}
 		source = "interactive"
 		run.dependencies.Log.Info("relay_console_confirmation_requested", "operation_id", pending.OperationID,
 			"relay_origin", d.relayOrigin, "console_origin", d.origin)
@@ -175,7 +174,7 @@ func (authority claimAuthority) consoleDestination() (destination, error) {
 	if err != nil {
 		return destination{}, err
 	}
-	if authority.RelayConstraint != userNetwork && authority.RelayConstraint != publicOnly {
+	if authority.RelayConstraint != userNetwork && authority.RelayConstraint != publicOnDirectDial {
 		return destination{}, ErrInvalidDestination
 	}
 	if authority.ApprovedConsoleOrigin != d.requiredGrant() {
@@ -184,7 +183,13 @@ func (authority claimAuthority) consoleDestination() (destination, error) {
 	return d, nil
 }
 
-// Only a same-origin request inherits the relay's discovery route.
-func (d destination) requiresPublicDial(relay addressConstraint) bool {
-	return d.publicDelegation() || (!d.delegated() && relay == publicOnly)
+// Only a same-origin console inherits the relay's direct dial constraint.
+func (d destination) directConstraint(relay addressConstraint) addressConstraint {
+	if !d.delegated() {
+		return relay
+	}
+	if d.publicDelegation() {
+		return publicOnDirectDial
+	}
+	return userNetwork
 }

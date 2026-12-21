@@ -135,6 +135,14 @@ func TestContentAfterBrowseTricklesBeforeSiblingLeaseCompletes(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("UDP mapping never reached active attempt")
 	}
+	select {
+	case change := <-changes:
+		if !change.MappingReady {
+			t.Fatal(change)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mapping retry hint waited for the slower TCP lease")
+	}
 	close(gateway.releaseTCP)
 	<-done
 	if len(h.requests) != 1 || len(config.MappedEndpoints) != 0 || len(config.CurrentMappings()) != 2 {
@@ -142,11 +150,8 @@ func TestContentAfterBrowseTricklesBeforeSiblingLeaseCompletes(t *testing.T) {
 	}
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
-			t.Fatal(change)
-		}
+		t.Fatal("duplicate mapping retry hint", change)
 	default:
-		t.Fatal("mapping did not preserve retry hint")
 	}
 	setDemand(false)
 	if len(config.CurrentMappings()) != 0 {

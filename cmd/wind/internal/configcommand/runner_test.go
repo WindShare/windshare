@@ -214,7 +214,7 @@ func TestImportSurfacesSpecificValidationAndDestinationDiagnostics(t *testing.T)
 	saveRunner := Runner{
 		Input:  strings.NewReader(importedConfiguration),
 		Output: bufferLines{buffer: &output},
-		Save:   relayconfig.Save,
+		Save:   relayconfig.Replace,
 	}
 	if code := saveRunner.Run(context.Background(), []string{"import", "-"}); code != command.ExitFailure {
 		t.Fatalf("directory save exit=%v, want ExitFailure", code)

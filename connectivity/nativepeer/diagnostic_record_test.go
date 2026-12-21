@@ -1,11 +1,14 @@
 package nativepeer
 
 import (
+	"errors"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/pionpeer"
+	"github.com/windshare/windshare/connectivity/reachability"
+	"github.com/windshare/windshare/connectivity/reachability/gateway/upnp"
 	"github.com/windshare/windshare/connectivity/throughput"
 )
 
@@ -26,5 +29,15 @@ func TestDiagnosticDistinguishesUsefulWorkFromNetworkDemand(t *testing.T) {
 	p := source.DiagnosticRecord().Payload().Get("parallelism")
 	if p.Get("network_waiting_bytes").Uint() != math.MaxUint64 || p.Get("capacity_waiting_bytes").Uint() != 20 || p.Get("useful_rate").Uint() != 123 || p.Get("output_rate").Uint() != 456 || p.Get("retry_after_ms").Uint() != 30000 {
 		t.Fatal("demand and measured delivery conflated")
+	}
+}
+
+func TestDiagnosticPreservesSOAPFailureDuringCleanup(t *testing.T) {
+	fault := &upnp.SOAPFault{Action: "GetSpecificPortMappingEntry", StatusCode: 500, Code: 714}
+	event := reachability.Event{Kind: "lease-failed", Error: errors.Join(fault, reachability.ErrLeaseLost)}
+	record := (Observation{Reachability: &event}).DiagnosticRecord()
+	detail := record.Payload().Get("reachability")
+	if detail.Get("soap_action").Text() != fault.Action || detail.Get("soap_code").Uint() != 714 || detail.Get("http_status").Uint() != 500 {
+		t.Fatal("SOAP failure lost when combined with lease cleanup")
 	}
 }

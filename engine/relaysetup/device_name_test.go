@@ -28,7 +28,7 @@ func TestRestrictedSetupRejectsInvalidDeviceNameBeforeEnrollment(t *testing.T) {
 			t.Run(string(operation)+"/"+test.name, func(t *testing.T) {
 				settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 				initial := prior()
-				if err := settings.Save(initial.Config); err != nil {
+				if err := settings.Replace(initial.Config); err != nil {
 					t.Fatal(err)
 				}
 				store := FileStore{Settings: settings}
@@ -46,17 +46,17 @@ func TestRestrictedSetupRejectsInvalidDeviceNameBeforeEnrollment(t *testing.T) {
 						return nil, nil
 					}
 				})
-				service := New(Dependencies{Store: store, HTTP: client})
+				service := New(Dependencies{Store: store, Network: Network{client: client}})
 				_, err := service.Run(t.Context(), Request{URL: "https://private.example",
 					DeviceName: test.input, Operation: operation}, nil)
 				if !errors.Is(err, ErrInvalidDeviceName) {
 					t.Fatalf("error = %v, want ErrInvalidDeviceName", err)
 				}
 				saved, err := store.Load()
-				if err != nil || enrollments != 0 || saved.Pending != nil ||
+				if err != nil || enrollments != 0 || saved.onlyPairing() != nil ||
 					saved.SettingsRevision() != initial.SettingsRevision() {
 					t.Fatalf("rejected input changed setup: requests=%d pending=%v load=%v",
-						enrollments, saved.Pending != nil, err)
+						enrollments, saved.onlyPairing() != nil, err)
 				}
 				if err := service.Cancel(t.Context(), "https://private.example"); !errors.Is(err, ErrNoPendingSetup) {
 					t.Fatalf("rejected input blocked cancellation: %v", err)

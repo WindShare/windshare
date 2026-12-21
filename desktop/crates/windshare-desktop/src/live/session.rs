@@ -278,7 +278,7 @@ impl Desktop {
             Runtime::Native(session),
             windshare_host::Setup::Running {
                 context,
-                step: SetupStep::AwaitingApproval { approval },
+                step: SetupStep::AwaitingApproval { approval, .. },
             },
         ) = (&self.runtime, setup)
         else {

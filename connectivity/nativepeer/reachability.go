@@ -68,6 +68,14 @@ func (n *NativePeerConnectivity) mappedLocked(path *pathResources) []pionpeer.Ma
 	return mapped
 }
 
+func (n *NativePeerConnectivity) syncMappingReadyLocked(key pathKey, path *pathResources) {
+	mapped := n.hasMappingLocked(path)
+	if mapped && !path.mapped {
+		n.notifyLocked(key.session, path, Change{NetworkGenerationID: path.generation, MappingReady: true})
+	}
+	path.mapped = mapped
+}
+
 // The path-level MappingReady edge is for retry scheduling. Each new external
 // mapping (e.g. TCP after UDP) can also supplement an already checking ICE
 // attempt.
@@ -80,9 +88,14 @@ func (n *NativePeerConnectivity) mappingAvailable(fact reachability.Fact) {
 	if n.closed || fact.Endpoint.Generation != n.generation {
 		return
 	}
-	for _, path := range n.paths {
+	for key, path := range n.paths {
 		if path.retired || path.direct || !path.content || !slices.Contains(n.pathEndpointsLocked(path), fact.Endpoint) {
 			continue
+		}
+		// Wake deferred attempts before a sibling's discovery window closes.
+		// Recheck authority because the callback can race a withdrawal.
+		if !path.mapped {
+			n.syncMappingReadyLocked(key, path)
 		}
 		path.refreshMappingsLocked()
 	}

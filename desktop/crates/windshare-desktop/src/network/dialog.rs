@@ -1,7 +1,7 @@
 use super::{
     SetupPage,
     dialog_host::{
-        DialogFeedback, OtherRunningSetup, ShareDisplay, operation_display,
+        DialogFeedback, OtherRunningSetup, ShareDisplay, TrackedSetup, operation_display,
         other_running_for_model, revocation_pending_for, setup_shows_progress,
     },
 };
@@ -13,7 +13,7 @@ use crate::{
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Window,
 };
-use windshare_host::{PreferenceEdit, RelayOperation, RelayPreferences, Setup};
+use windshare_host::{PreferenceEdit, RelayOperation, RelayPreferences, Setup, SetupContext};
 use windshare_ui::{Input, InputEvent};
 
 const IDLE_SETUP: Setup = Setup::Idle;
@@ -49,7 +49,7 @@ pub struct SetupDialog {
     pub(super) frontend: Entity<Input>,
     pub(super) expanded_relay: Option<String>,
     pub(super) feedback: Option<DialogFeedback>,
-    pub(super) in_flight_id: Option<String>,
+    pub(super) in_flight: Option<TrackedSetup>,
     overlay_scope: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -91,7 +91,7 @@ impl SetupDialog {
                 },
             ));
         }
-        let in_flight_id = match &source {
+        let in_flight = match &source {
             SetupSource::Native { host, operation_id } => {
                 subscriptions.push(HostStore::observe(host, cx, |this, change, cx| {
                     this.on_host_updated(change, cx);
@@ -99,7 +99,7 @@ impl SetupDialog {
                 host.read(cx)
                     .model()
                     .in_flight_setup_id(operation_id)
-                    .map(str::to_owned)
+                    .map(|id| TrackedSetup::by_id(id.to_owned()))
             }
             SetupSource::Preview { .. } => None,
         };
@@ -112,7 +112,7 @@ impl SetupDialog {
             frontend,
             expanded_relay: None,
             feedback: None,
-            in_flight_id,
+            in_flight,
             overlay_scope,
             _subscriptions: subscriptions,
         };
@@ -168,23 +168,48 @@ impl SetupDialog {
         }
     }
 
+    fn matches_relay(&self, operation: RelayOperation, url: &str, cx: &App) -> bool {
+        self.page == SetupPage::Relay(operation) && self.relay.read(cx).value().trim() == url
+    }
+
+    pub(super) fn matches_setup_relay(&self, context: &SetupContext, cx: &App) -> bool {
+        context.operation_id == self.operation_id()
+            && context
+                .relay_operation
+                .is_some_and(|operation| self.matches_relay(operation, &context.relay_url, cx))
+    }
+
+    pub(super) fn shows_setup_failure(&self, cx: &App) -> bool {
+        let setup = self.setup(cx);
+        setup.is_paused_pairing()
+            && setup
+                .context()
+                .is_some_and(|ctx| self.matches_setup_relay(ctx, cx))
+    }
+
     pub(crate) fn visible_failure<'a>(
         &'a self,
         cx: &'a App,
     ) -> Option<&'a windshare_host::Failure> {
-        let setup = self.setup(cx);
-        if !self.form_visible(cx) || (setup.unfinished() && !setup.busy()) {
+        if !self.form_visible(cx) || self.shows_setup_failure(cx) {
             return None;
         }
         match &self.feedback {
-            Some(DialogFeedback::Failure(error)) => Some(error.as_ref()),
+            Some(DialogFeedback::Failure { error, relay })
+                if relay
+                    .as_ref()
+                    .is_none_or(|target| self.matches_relay(target.operation, &target.url, cx)) =>
+            {
+                Some(error.as_ref())
+            }
             Some(DialogFeedback::Notice(_)) => None,
             Some(DialogFeedback::RevocationPending { setup_id })
-                if revocation_pending_for(setup, setup_id) =>
+                if revocation_pending_for(self.setup(cx), setup_id) =>
             {
                 None
             }
-            Some(DialogFeedback::RevocationPending { .. }) | None => {
+            Some(DialogFeedback::Failure { .. } | DialogFeedback::RevocationPending { .. })
+            | None => {
                 // Loading the saved relays is a dependency of the form, unlike other
                 // refreshes that can happen while the dialog is open.
                 match &self.source {
@@ -225,7 +250,7 @@ impl SetupDialog {
     pub(super) fn busy(&self, cx: &App) -> bool {
         self.pending(cx)
             || self.selection_disabled(cx)
-            || self.setup(cx).unfinished()
+            || !self.setup(cx).can_configure()
             || self.share_ended(cx)
     }
 
@@ -308,14 +333,14 @@ impl SetupDialog {
     }
 
     pub(super) fn set_page(&mut self, page: SetupPage, cx: &mut Context<Self>) {
-        if self.pending(cx) || self.setup(cx).unfinished() {
+        if self.pending(cx) || !self.setup(cx).can_configure() {
             return;
         }
         self.switch_page(page, None, cx);
     }
 
     pub fn prepare_relay_authorization(&mut self, relay_url: String, cx: &mut Context<Self>) {
-        if self.pending(cx) || self.setup(cx).unfinished() {
+        if self.pending(cx) || !self.setup(cx).can_configure() {
             return;
         }
         self.switch_page(

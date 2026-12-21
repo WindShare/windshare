@@ -16,10 +16,10 @@ import (
 func setupFile(t *testing.T, pending *PendingSetup) FileStore {
 	t.Helper()
 	store := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}}
-	if err := store.Settings.Save(prior().Config); err != nil {
+	if err := store.Settings.Replace(prior().Config); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Update(t.Context(), func(s *Snapshot) error { s.Pending = pending; return nil }); err != nil {
+	if _, err := store.Update(t.Context(), func(s *Snapshot) error { s.seedPairing(pending); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	return store
@@ -35,7 +35,7 @@ func TestOfflineApprovalDoesNotReserveOtherRelays(t *testing.T) {
 			setExpiry(pending, expiry.UnixMilli())
 			store := setupFile(t, pending)
 			cancels := 0
-			deps := Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+			deps := Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path == "/api/enrollments/cancel" {
 					cancels++
 				} else if req.URL.Path != "/.well-known/windshare" {
@@ -67,7 +67,7 @@ func TestOfflineApprovalDoesNotReserveOtherRelays(t *testing.T) {
 				t.Fatal(err)
 			}
 			saved, err := store.Load()
-			if err != nil || saved.Pending != nil || len(saved.revocations) != 0 || len(saved.Profiles) != 2 ||
+			if err != nil || saved.onlyPairing() != nil || len(saved.revocations) != 0 || len(saved.Profiles) != 2 ||
 				saved.Profiles[1].AccessKey != "manual-key" || saved.Profiles[1].PublicURL != target || saved.FrontURL != prior().FrontURL {
 				t.Fatalf("offline key import did not persist independently: %v", err)
 			}
@@ -77,11 +77,11 @@ func TestOfflineApprovalDoesNotReserveOtherRelays(t *testing.T) {
 
 func TestRevocationSurvivesRestartAndCoexistsWithAnotherApproval(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	pending := pendingCredential(now).Pending
+	pending := pendingCredential(now).onlyPairing()
 	store := setupFile(t, pending)
 	offline := true
 	calls := 0
-	deps := Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	deps := Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host == "other.example" && req.URL.Path == "/.well-known/windshare" {
 			return nil, errors.New("offline")
 		}
@@ -114,11 +114,10 @@ func TestRevocationSurvivesRestartAndCoexistsWithAnotherApproval(t *testing.T) {
 	other.ApprovedConsoleOrigin = other.ConsoleURL
 	setExpiry(other, now.Add(time.Minute).UnixMilli())
 	if _, err := store.Update(t.Context(), func(s *Snapshot) error {
-		if s.Pending != nil || len(s.revocations) != 1 {
+		if s.onlyPairing() != nil || len(s.revocations) != 1 {
 			t.Fatal("revocation lost or still reserving setup")
 		}
-		other.SettingsRevision = s.SettingsRevision()
-		s.Pending = other
+		s.seedPairing(other)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -128,7 +127,7 @@ func TestRevocationSurvivesRestartAndCoexistsWithAnotherApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := store.Load()
-	if err != nil || len(saved.revocations) != 0 || calls != 2 || saved.Pending == nil || saved.Pending.OperationID != other.OperationID || len(saved.Profiles) != 2 {
+	if err != nil || len(saved.revocations) != 0 || calls != 2 || saved.onlyPairing() == nil || saved.onlyPairing().OperationID != other.OperationID || len(saved.Profiles) != 2 {
 		t.Fatalf("retry affected a different operation: %v", err)
 	}
 }
@@ -137,25 +136,25 @@ func TestCancellationUsesLockedPhaseAndExactReceipt(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	saved := pendingCredential(now)
 	store := &memoryStore{saved: saved}
-	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		return nil, errors.New("offline")
 	})})
 	// The caller observed an approval, but another process checkpointed the
 	// claim before cancellation acquired the write lock.
-	stale := saved.Pending.withPhase(awaiting{Enrollment: saved.Pending.enrollment()})
+	stale := saved.onlyPairing().withPhase(awaiting{Enrollment: saved.onlyPairing().enrollment()})
 	if err := service.cancelPending(t.Context(), stale); !errors.Is(err, ErrRevocationPending) || len(store.saved.revocations) != 1 {
 		t.Fatalf("stale phase lost the revocation: %v", err)
 	}
-	service.dependencies.HTTP = fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service.dependencies.Network.client = fakeHTTP(func(*http.Request) (*http.Response, error) {
 		return response(http.StatusOK, struct{}{})
 	})
-	if err := service.CancelOperation(t.Context(), stale.OperationID); err != nil {
+	if err := service.StopOperation(t.Context(), stale.receipt(), AbandonPairing); err != nil {
 		t.Fatal(err)
 	}
 	replacement := expiredPending(now)
 	replacement.OperationID = "replacement"
-	store.saved.Pending = replacement
-	if err := service.CancelOperation(t.Context(), stale.OperationID); !errors.Is(err, ErrNoPendingSetup) || store.saved.Pending == nil {
+	store.saved.seedPairing(replacement)
+	if err := service.StopOperation(t.Context(), stale.receipt(), AbandonPairing); !errors.Is(err, ErrNoPendingSetup) || store.saved.onlyPairing() == nil {
 		t.Fatalf("stale cancellation touched a new setup at the same URL: %v", err)
 	}
 }
@@ -163,11 +162,11 @@ func TestCancellationUsesLockedPhaseAndExactReceipt(t *testing.T) {
 func TestFailedLocalAbandonmentDoesNotSendCancellation(t *testing.T) {
 	failure := errors.New("disk unavailable")
 	store := uncertainSetupStore{memoryStore: &memoryStore{saved: pendingCredential(time.Now())}, failure: failure}
-	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
 		t.Fatal("revocation sent before the local commit")
 		return nil, nil
 	})})
-	if err := service.Cancel(t.Context(), store.saved.Pending.RelayURL); !errors.Is(err, failure) || errors.Is(err, ErrRevocationPending) || store.saved.Pending == nil {
+	if err := service.Cancel(t.Context(), store.saved.onlyPairing().RelayURL); !errors.Is(err, failure) || errors.Is(err, ErrRevocationPending) || store.saved.onlyPairing() == nil {
 		t.Fatalf("local persistence failure reported as deferrable: %v", err)
 	}
 }

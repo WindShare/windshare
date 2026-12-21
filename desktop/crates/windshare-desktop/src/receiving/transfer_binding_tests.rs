@@ -108,6 +108,7 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
         code: "receive_failed".into(),
         message: "conflict".into(),
         engine_code: Some("checkpoint_revision_conflict".into()),
+        connection_problem: None,
         destination_binding: None,
         retry_after_ms: None,
         source_path: None,

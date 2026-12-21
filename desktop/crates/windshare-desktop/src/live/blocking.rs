@@ -2,12 +2,13 @@ use crate::{
     account::AccountEntry,
     desktop::Desktop,
     localization::{Language, Text, language},
-    model::{Action, ConfigurationRecovery, Share},
+    model::{Action, ConfigurationRecovery, Share, ShareSource},
 };
-use gpui::{Div, prelude::*, px};
+use gpui::{App, Div, prelude::*, px};
 use std::time::{Duration, SystemTime};
 use windshare_host::{
     AccountState, AccountView, BlockingReason, ConfigFailureKind, CreationBlock, RecoveryAction,
+    Setup, SetupContext,
 };
 use windshare_ui::{ButtonStyle, Icon, Theme, column, row};
 
@@ -23,11 +24,23 @@ pub fn retry_deadline(blocking: CreationBlock) -> Option<SystemTime> {
 }
 
 impl Desktop {
-    fn setup_blocked_share(&self, theme: Theme, share: &Share, cx: &Context<Self>) -> Option<Div> {
-        let crate::model::ShareSource::Native { operation_id } = &share.source else {
+    pub(crate) fn share_setup_blocker<'a>(
+        &self,
+        share: &Share,
+        cx: &'a App,
+    ) -> Option<(&'a Setup, &'a SetupContext)> {
+        let (super::Runtime::Native(session), ShareSource::Native { operation_id }) =
+            (&self.runtime, &share.source)
+        else {
             return None;
         };
-        let progress = self.setup_return(theme, operation_id, cx)?;
+        let setup = &session.model(cx).setup;
+        Some((setup, setup.configuration_blocker_for(operation_id)?))
+    }
+
+    fn setup_blocked_share(&self, theme: Theme, share: &Share, cx: &Context<Self>) -> Option<Div> {
+        let (setup, context) = self.share_setup_blocker(share, cx)?;
+        let progress = self.setup_return_for_context(theme, setup, context, cx);
         Some(
             column().w_full().items_center().py(px(24.)).child(
                 theme

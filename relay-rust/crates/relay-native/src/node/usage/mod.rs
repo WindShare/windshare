@@ -18,7 +18,9 @@ use std::{
 use windshare_relay_access::{
     AccountId, Attribution, Issuer,
     entitlement::DAY_SECONDS,
-    usage::{DayInterval, REPORT_INTERVAL_SECONDS, canonicalize, union},
+    usage::{
+        DAY_MILLIS, DayIntervalMs, MILLIS_PER_SECOND, REPORT_INTERVAL_SECONDS, canonicalize, union,
+    },
 };
 
 /// Micro-usage below this threshold stays coalesced in memory up to
@@ -30,14 +32,67 @@ const MICRO_USAGE_MAX_AGE_SECONDS: u64 = 5 * REPORT_INTERVAL_SECONDS;
 
 type Key = (Issuer, AccountId, u64);
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct PrioritySpan {
+    pub account: AccountId,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl PrioritySpan {
+    // A grant can qualify across midnight. Reservation and reporting must
+    // partition that exact span identically, even after a wall-clock step.
+    pub(super) fn intervals(mut self) -> impl Iterator<Item = (u64, DayIntervalMs)> {
+        std::iter::from_fn(move || {
+            if self.start_ms >= self.end_ms {
+                return None;
+            }
+            let day = self.start_ms / DAY_MILLIS;
+            let offset = day * DAY_MILLIS;
+            let end = self.end_ms.min(offset.saturating_add(DAY_MILLIS));
+            let interval = DayIntervalMs(
+                u32::try_from(self.start_ms - offset).expect("UTC millisecond"),
+                u32::try_from(end - offset).expect("UTC millisecond"),
+            );
+            self.start_ms = end;
+            Some((day, interval))
+        })
+    }
+
+    pub(super) fn append(self, spans: &mut Vec<Self>) {
+        if let Some(last) = spans.last_mut()
+            && last.account == self.account
+            && last.end_ms == self.start_ms
+        {
+            last.end_ms = self.end_ms;
+        } else {
+            spans.push(self);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PendingUsage {
     pub bytes: u64,
-    pub priority_intervals: Vec<DayInterval>,
+    pub priority_intervals: Vec<DayIntervalMs>,
     pub first_recorded_at: u64,
 }
 
 impl PendingUsage {
+    fn add_interval(&mut self, interval: DayIntervalMs) {
+        // Wall-clock corrections can place a later publication before an earlier one.
+        match self.priority_intervals.last_mut() {
+            Some(last) if last.0 > interval.0 => {
+                self.priority_intervals.push(interval);
+                canonicalize(&mut self.priority_intervals);
+            }
+            Some(last) if last.1 >= interval.0 => {
+                last.1 = last.1.max(interval.1);
+            }
+            _ => self.priority_intervals.push(interval),
+        }
+    }
+
     const fn is_due(&self, day: u64, now: u64) -> bool {
         !self.priority_intervals.is_empty()
             || self.bytes >= MICRO_USAGE_FLUSH_BYTES
@@ -98,36 +153,28 @@ impl Collector {
         self.issuer.get().copied()
     }
 
-    pub(super) fn record_priority(&self, seconds: &[(AccountId, u64)]) {
+    pub(super) fn record_priority(&self, spans: &[PrioritySpan]) {
         let Some(issuer) = self.reporting_issuer() else {
             return;
         };
-        if seconds.is_empty() {
-            return;
-        }
-        let mut records = self.records.lock().expect("usage collector");
-        for &(account, timestamp) in seconds {
-            let start = u32::try_from(timestamp % DAY_SECONDS).expect("UTC second");
-            let entry = records
-                .entry((issuer, account, timestamp / DAY_SECONDS))
-                .or_insert_with(|| PendingUsage {
-                    bytes: 0,
-                    priority_intervals: Vec::new(),
-                    first_recorded_at: timestamp,
-                });
-            entry.first_recorded_at = entry.first_recorded_at.min(timestamp);
-            let interval = DayInterval(start, start + 1);
-            // Usually extends the last interval. Two governor callers can publish out of order.
-            match entry.priority_intervals.last_mut() {
-                Some(last) if last.1 == start => last.1 = interval.1,
-                Some(last) if last.1 > start => {
-                    entry.priority_intervals.push(interval);
-                    canonicalize(&mut entry.priority_intervals);
-                }
-                _ => entry.priority_intervals.push(interval),
+        // A fragmented minute can contain thousands of spans. Split and coalesce
+        // them before taking the lock shared with completed socket writes.
+        let mut records = BTreeMap::new();
+        for span in spans {
+            for (day, interval) in span.intervals() {
+                let timestamp = day * DAY_SECONDS + u64::from(interval.0) / MILLIS_PER_SECOND;
+                let entry = records
+                    .entry((issuer, span.account, day))
+                    .or_insert_with(|| PendingUsage {
+                        bytes: 0,
+                        priority_intervals: Vec::new(),
+                        first_recorded_at: timestamp,
+                    });
+                entry.first_recorded_at = entry.first_recorded_at.min(timestamp);
+                entry.add_interval(interval);
             }
         }
-        drop(records);
+        self.restore(records);
     }
 
     pub(crate) fn take_entitlement_requests(&self) -> Vec<AccountId> {
@@ -168,12 +215,14 @@ impl Collector {
 
     fn restore(&self, records: BTreeMap<Key, PendingUsage>) {
         let mut pending = self.records.lock().expect("usage collector");
-        for (key, restored) in records {
+        for (key, mut restored) in records {
             pending
                 .entry(key)
                 .and_modify(|entry| {
                     entry.bytes = entry.bytes.saturating_add(restored.bytes);
-                    if !restored.priority_intervals.is_empty() {
+                    if entry.priority_intervals.is_empty() {
+                        entry.priority_intervals = std::mem::take(&mut restored.priority_intervals);
+                    } else if !restored.priority_intervals.is_empty() {
                         entry.priority_intervals =
                             union(&entry.priority_intervals, &restored.priority_intervals);
                     }

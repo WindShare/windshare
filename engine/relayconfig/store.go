@@ -10,10 +10,11 @@ const (
 	privateFileMode = 0o600
 )
 
-// Save replaces the entire allowed set. Merging would silently retain providers
-// that a newly imported private-only configuration deliberately excludes.
-func Save(config Config) error {
-	return (FileStore{}).Save(config)
+// Replace replaces the entire allowed set and invalidates any pending relay
+// pairings. Merging would silently retain providers that a newly imported
+// private-only configuration deliberately excludes.
+func Replace(config Config) error {
+	return (FileStore{}).Replace(config)
 }
 
 func (config Config) document() document {

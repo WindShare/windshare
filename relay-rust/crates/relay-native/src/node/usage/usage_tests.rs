@@ -15,6 +15,8 @@ use windshare_relay_access::{
 mod clock;
 #[path = "priority_tests.rs"]
 mod priority;
+#[path = "settlement_tests.rs"]
+mod settlement;
 
 fn usage_store(path: &Path) -> Database {
     let relay = Endpoint::parse("ws://localhost:8787/v2/ws")
@@ -374,10 +376,13 @@ struct FakeAuthority {
     certificate: String,
     daily_limit: u64,
     fail_usage: bool,
+    lose_receipt: bool,
+    priority_seconds: u64,
     fail_status: Option<hyper::StatusCode>,
     fail_lookup: Option<hyper::StatusCode>,
     block_version: u64,
     used_bytes: u64,
+    received_priority_ms: BTreeMap<AccountId, u64>,
     entitlement_version: u64,
     acknowledged_seq: u64,
     last_digest: Option<[u8; 32]>,
@@ -414,10 +419,13 @@ impl FakeAuthority {
             certificate,
             daily_limit,
             fail_usage,
+            lose_receipt: false,
+            priority_seconds: 600,
             fail_status: None,
             fail_lookup: None,
             block_version: 3,
             used_bytes: 0,
+            received_priority_ms: BTreeMap::new(),
             entitlement_version: 0,
             acknowledged_seq: 0,
             last_digest: None,
@@ -454,7 +462,7 @@ impl FakeAuthority {
                             .saturating_add(ENTITLEMENT_LIFETIME)
                             .min((day + 1) * DAY_SECONDS),
                         remaining_bytes: remaining,
-                        remaining_priority_seconds: 600,
+                        remaining_priority_seconds: self.priority_seconds,
                     },
                 }
             })
@@ -531,9 +539,16 @@ impl FakeAuthority {
                 } else if seq.get() == self.acknowledged_seq + 1 {
                     for record in records {
                         self.used_bytes = self.used_bytes.saturating_add(record.bytes);
+                        for interval in &record.priority_intervals {
+                            *self.received_priority_ms.entry(record.account).or_default() +=
+                                interval.duration_ms();
+                        }
                     }
                     self.acknowledged_seq = seq.get();
                     self.last_digest = Some(digest);
+                    if std::mem::take(&mut self.lose_receipt) {
+                        return FakeResponse::Status(hyper::StatusCode::BAD_GATEWAY);
+                    }
                     ReportResult::UsageReceived {
                         acknowledged_seq: self.acknowledged_seq,
                     }

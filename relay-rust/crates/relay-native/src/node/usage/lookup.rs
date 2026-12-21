@@ -4,7 +4,11 @@ use super::{
 };
 use crate::storage::AccessReport;
 use anyhow::ensure;
-use std::{collections::BTreeSet, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, atomic::Ordering},
+    time::Duration,
+};
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
     AccountId,
@@ -173,6 +177,7 @@ pub(super) fn valid_entitlements(
 
 impl Reporter {
     pub(super) async fn lookup(&self, accounts: &[AccountId]) -> Result<(), AuthorityError> {
+        let acked_before = self.acked_epoch.load(Ordering::Acquire);
         let batch = Batch {
             id: super::super::identity::random()?,
             node: self.signing_key.verifying_key().to_bytes(),
@@ -195,7 +200,12 @@ impl Reporter {
             super::super::now().unsigned_abs(),
         )?;
         let persisted = self
-            .persist_access(generation, AccessReport::Entitlements, entitlements)
+            .persist_access(
+                generation,
+                AccessReport::Entitlements,
+                entitlements,
+                acked_before,
+            )
             .await?;
         tracing::debug!(event = "stale_entitlement_refreshed", node = ?batch.node, batch = ?batch.id,
             accounts = accounts.len(), refreshed = persisted.refreshed_quotas);

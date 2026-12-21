@@ -240,6 +240,12 @@ func TestInterruptedRelaySetupHintQuotesRelayURLWithoutGluedPunctuation(t *testi
 	if got := interruptedRelaySetupHint(relaysetup.Recovery{Action: relaysetup.RecoveryUnknown}, false); !strings.Contains(got, "could not be confirmed") {
 		t.Fatalf("unknown hint = %q", got)
 	}
+	for _, action := range []relaysetup.RecoveryAction{relaysetup.RecoveryReplace, relaysetup.RecoveryBlocked} {
+		got := interruptedRelaySetupHint(relaysetup.Recovery{Action: action, RelayURL: "https://relay.example", SettingsChanged: true}, false)
+		if !strings.Contains(got, "wind relay cancel https://relay.example") || strings.Contains(got, "Finish the pending setup") {
+			t.Fatalf("%s settings-changed hint = %q, want cancel-first guidance", action, got)
+		}
+	}
 }
 
 func TestSelectedModeNoEnabledRelayWarningQuotesWithoutGluedPunctuation(t *testing.T) {
@@ -297,7 +303,7 @@ func TestRelayOutputBoundariesPreserveMultiLineUsageAndEscapeSingleLineFields(t 
 
 	t.Run("interrupted blocked hint stays one escaped line", func(t *testing.T) {
 		app, stderr := newApp()
-		app.writeRelaySetupHint(&relaysetup.SetupError{
+		app.writeRelaySetupHint(t.Context(), &relaysetup.SetupError{
 			Recovery: relaysetup.Recovery{
 				Action:   relaysetup.RecoveryBlocked,
 				RelayURL: "https://relay.example\r\nFAKE\x1b[31m\u202e",

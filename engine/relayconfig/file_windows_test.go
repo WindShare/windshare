@@ -17,7 +17,7 @@ func TestWindowsReplacementKeepsOwnerOnlyAccess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	t.Setenv(ConfigFileEnvironment, path)
 	for range 2 {
-		if err := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example", AccessKey: "private-token"}}}); err != nil {
+		if err := Replace(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example", AccessKey: "private-token"}}}); err != nil {
 			t.Fatal(err)
 		}
 		descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
@@ -68,7 +68,7 @@ func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(handle)
-	saveErr := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://replacement.example"}}})
+	saveErr := Replace(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://replacement.example"}}})
 	if saveErr == nil {
 		t.Fatal("replacement of a locked destination succeeded")
 	}

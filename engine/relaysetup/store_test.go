@@ -18,13 +18,13 @@ import (
 func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 	settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 	initial := prior()
-	if err := settings.Save(initial.Config); err != nil {
+	if err := settings.Replace(initial.Config); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(settings.Path)
 	store := FileStore{Settings: settings}
 	pending := expiredPending(time.Now())
-	if _, err := store.Update(t.Context(), func(snapshot *Snapshot) error { snapshot.Pending = pending; return nil }); err != nil {
+	if _, err := store.Update(t.Context(), func(snapshot *Snapshot) error { snapshot.seedPairing(pending); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(settings.Path)
@@ -37,22 +37,22 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 	}
 	imported := initial.Config
 	imported.FrontURL = "https://updated.example"
-	if err := settings.Save(imported); err != nil {
+	if err := settings.Replace(imported); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := store.Load()
-	if err != nil || snapshot.Pending == nil || snapshot.Pending.OperationID != pending.OperationID ||
+	if err != nil || snapshot.onlyPairing() == nil || snapshot.onlyPairing().OperationID != pending.OperationID ||
 		snapshot.SettingsRevision() != imported.SettingsRevision() {
 		t.Fatal("import lost operation or settings", snapshot, err)
 	}
-	if snapshot.Pending.SettingsRevision == snapshot.SettingsRevision() {
+	if snapshot.onlyPairing().RelayRevision == snapshot.relayRevision(pending.RelayURL) {
 		t.Fatal("settings edits were excluded from revision")
 	}
 	if err := os.WriteFile(journal, []byte("broken checkpoint"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err = store.Load()
-	if err != nil || snapshot.Pending != nil || len(snapshot.isolated) != 1 || snapshot.isolated[0].Path != journal {
+	if err != nil || snapshot.onlyPairing() != nil || len(snapshot.isolated) != 1 || snapshot.isolated[0].Path != journal {
 		t.Fatal("corrupt checkpoint was not isolated", err, snapshot.isolated)
 	}
 	if config, err := settings.Load(); err != nil || config.SettingsRevision() != imported.SettingsRevision() {
@@ -63,7 +63,7 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 func TestCheckpointDecoderRejectsIllegalStagePayloads(t *testing.T) {
 	pending := expiredPending(time.Now())
 	for _, stage := range []setupPhase{
-		requesting{}, requesting{RetryStarted: true}, pending.phase,
+		requesting{}, pending.phase,
 		installing{Enrollment: pending.enrollment(), Credential: credential{ID: "credential", AccessKey: "key"}},
 	} {
 		value := pending.withPhase(stage)
@@ -247,7 +247,7 @@ func TestEnrollmentAndCheckpointRejectUnsafeUserCodes(t *testing.T) {
 		service := New(Dependencies{
 			Store: store,
 			Now:   func() time.Time { return now },
-			HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+			Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 				switch req.URL.Path {
 				case "/.well-known/windshare":
 					return response(http.StatusOK, map[string]any{
@@ -267,7 +267,7 @@ func TestEnrollmentAndCheckpointRejectUnsafeUserCodes(t *testing.T) {
 				}
 			}),
 		})
-		service.dependencies.PublicHTTP = service.dependencies.HTTP
+		service.dependencies.Network.public = service.dependencies.Network.client
 		if _, err := service.Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile, DeviceName: "CLI", ConfirmConsole: acceptConsole}, nil); err == nil || !strings.Contains(err.Error(), "invalid enrollment response") {
 			t.Fatalf("enrollment accepted invalid user_code %q: err=%v", bad, err)
 		}

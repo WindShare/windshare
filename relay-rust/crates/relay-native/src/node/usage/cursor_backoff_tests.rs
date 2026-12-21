@@ -1,7 +1,7 @@
 use super::*;
 use crate::storage::node_control::{NextUsageBatch, OVERSIZED_USAGE_BATCH_REASON};
 use windshare_relay_access::usage::{
-    DayInterval, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, USAGE_DOMAIN, UsageRecord,
+    DayIntervalMs, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, USAGE_DOMAIN, UsageRecord,
 };
 
 fn enqueue_batches(harness: &TestHarness, count: usize) {
@@ -31,15 +31,13 @@ async fn status_does_not_wake_rejected_usage_after_self_acknowledged_batch_in_sa
     let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
 
-    // t=0: batch 1 succeeds (next drain at +10s) and healthy status observes seq=1 (+60s).
+    // Two successful batches must not wake a later rejected submission at the status beat.
     harness.step(&mut schedule, &signals, 0).await;
-    assert_eq!(schedule.next_usage(), Some(harness.at(10)));
     assert_eq!(schedule.next_status(), harness.at(60));
 
     // t=10s: batch 2 succeeds inside the 60s window, advancing authority and local cursor to 2.
     harness.step(&mut schedule, &signals, 10).await;
     assert_eq!(schedule.usage_attempts(), 0);
-    assert_eq!(schedule.next_usage(), Some(harness.at(20)));
     assert_eq!(harness.state.lock().unwrap().acknowledged_seq, 2);
 
     // t=20s: batch 3 fails with 400 Rejected -> backs off +60s to t=80s.
@@ -83,6 +81,47 @@ async fn status_does_not_override_retry_after_after_self_acknowledged_batch_in_s
     harness.step(&mut schedule, &signals, 60).await;
     assert_eq!(schedule.usage_attempts(), 1);
     assert_eq!(schedule.next_usage(), Some(harness.at(140)));
+}
+
+#[tokio::test]
+async fn healthy_drain_cannot_bypass_a_rate_limited_status_heartbeat() {
+    let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
+    mock.status_response = MockResponse::Error(StatusCode::TOO_MANY_REQUESTS, Some("120"));
+    let harness = TestHarness::start(mock, true).await;
+    enqueue_batches(&harness, 2);
+    let signals = SyncSignals::default();
+    let mut schedule = harness.schedule();
+    harness.step(&mut schedule, &signals, 0).await;
+    harness.step(&mut schedule, &signals, 10).await;
+    assert_eq!(schedule.next_usage(), None);
+    assert_eq!(schedule.next_status(), harness.at(120));
+    assert_eq!(
+        harness.state.lock().unwrap().events,
+        ["usage", "status", "usage"]
+    );
+}
+
+#[tokio::test]
+async fn recovering_status_and_cursor_progress_cannot_shorten_usage_retry_after() {
+    let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
+    mock.usage_response = MockResponse::Error(StatusCode::SERVICE_UNAVAILABLE, Some("120"));
+    mock.status_response = MockResponse::Error(StatusCode::SERVICE_UNAVAILABLE, None);
+    let harness = TestHarness::start(mock, true).await;
+    enqueue_batches(&harness, 1);
+    let signals = SyncSignals::default();
+    let mut schedule = harness.schedule();
+    harness.step(&mut schedule, &signals, 0).await;
+    {
+        let mut authority = harness.state.lock().unwrap();
+        authority.status_response = MockResponse::Ok;
+        authority.acknowledged_seq = 1;
+        authority.usage_response = MockResponse::Ok;
+    }
+    harness.step(&mut schedule, &signals, 60).await;
+    assert_eq!(schedule.next_usage(), Some(harness.at(120)));
+    harness.step(&mut schedule, &signals, 120).await;
+    assert_eq!(schedule.next_usage(), None);
+    assert!(!harness.store.has_pending_usage(harness.issuer).unwrap());
 }
 
 #[tokio::test]
@@ -144,10 +183,10 @@ async fn usage_conflict_quarantines_head_batch_advances_cursor_and_drains_follow
     let mut schedule = harness.schedule();
 
     // Beat 0: first batch stamps seq=6, receives signed UsageConflict(6), quarantines it,
-    // advances local cursor to 6, and schedules the follow-up batch on the 10s drain cadence.
+    // advances local cursor to 6, and resumes healthy draining.
     harness.step(&mut schedule, &signals, 0).await;
     assert_eq!(schedule.usage_attempts(), 0);
-    assert_eq!(schedule.next_usage(), Some(harness.at(10)));
+    assert_eq!(schedule.next_usage(), Some(harness.at(5)));
     assert_eq!(schedule.next_status(), harness.at(60));
     assert_eq!(
         harness.state.lock().unwrap().events,
@@ -169,9 +208,9 @@ async fn usage_conflict_quarantines_head_batch_advances_cursor_and_drains_follow
     assert_eq!(seq, Some(6));
     drop(sql);
 
-    // t=10s: the second batch stamps seq=7 and drains cleanly without head-of-line deadlock.
+    // The second batch can now stamp seq=7.
     harness.state.lock().unwrap().usage_response = MockResponse::Ok;
-    harness.step(&mut schedule, &signals, 10).await;
+    harness.step(&mut schedule, &signals, 5).await;
     assert_eq!(schedule.next_usage(), None);
     assert_eq!(harness.state.lock().unwrap().acknowledged_seq, 7);
     let node = harness.reporter.signing_key.verifying_key().to_bytes();
@@ -267,7 +306,7 @@ async fn usage_conflict_wakes_backed_off_status_heartbeat() {
 
 fn oversized_valid_records(wall_now: u64) -> Vec<UsageRecord> {
     let intervals: Vec<_> = (0..u32::try_from(MAX_RECORD_INTERVALS).unwrap())
-        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .map(|i| DayIntervalMs(2 * i, 2 * i + 1))
         .collect();
     let day = (wall_now / DAY_SECONDS).saturating_sub(1);
     let records: Vec<_> = (1u8..=12)

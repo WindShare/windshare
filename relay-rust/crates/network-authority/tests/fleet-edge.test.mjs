@@ -537,7 +537,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
       wire_bytes: 0, forwarded_bytes: 0, admission_refusals: 0,
     } },
   }));
-  const signature = sign(null, Buffer.concat([Buffer.from('windshare/node-usage/v2\0'), heartbeat]), nodeKey);
+  const signature = sign(null, Buffer.concat([Buffer.from('windshare/node-usage/v3\0'), heartbeat]), nodeKey);
   const report = () => worker.fetch('https://localhost/v1/node/usage', {
     method: 'POST', body: Buffer.concat([heartbeat, signature]),
   });

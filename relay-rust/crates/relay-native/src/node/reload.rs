@@ -1,6 +1,6 @@
 use super::{
-    Configuration, Runtime, Settings, State, access::PreparedPolicy, budget::Limits,
-    descriptor::InstalledIdentity, now, usage::Authority,
+    AvailabilityChange, Configuration, Runtime, Settings, State, access::PreparedPolicy,
+    budget::Limits, descriptor::InstalledIdentity, now, usage::Authority,
 };
 use crate::storage::budget::BudgetRecords;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -200,7 +200,7 @@ impl Runtime {
             && settings.services.relay
             && settings.access.contributing
             && settings.authority.is_none();
-        let publication = self.governor.publish_capacity(
+        let (publication, availability) = self.governor.publish_capacity(
             settings.ceiling.bytes_per_second,
             settings.contribution.bytes_per_second,
             settings.host_uplink,
@@ -209,7 +209,7 @@ impl Runtime {
                 state.budgets.advance(budgets);
                 state.settings = settings;
                 let publication = self.access.publish_policy(controller, access);
-                self.refresh_availability(&mut state, timestamp);
+                let availability = self.refresh_availability(&mut state, timestamp);
                 self.services
                     .store(state.settings.services.to_bits(), Ordering::Release);
                 self.has_budgets.store(
@@ -219,7 +219,7 @@ impl Runtime {
                 );
                 self.schedule_rollover(&state);
                 self.bump_descriptor_revision();
-                publication
+                (publication, availability)
             },
         );
         let bootstrap_nodes_changed = self.bootstrap_nodes.send_if_modified(|current| {
@@ -268,6 +268,7 @@ impl Runtime {
         let relay_budget = state.settings.relay_budget;
         state.unpaced_relay_warned = unpaced_relay;
         drop(state);
+        availability.log();
         if let Some(local) = self.local_contribution.get() {
             local.record_node(ceiling, relay_budget);
         }
@@ -285,7 +286,7 @@ impl Runtime {
         }
     }
 
-    fn refresh_availability(&self, state: &mut State, timestamp: i64) {
+    fn refresh_availability(&self, state: &mut State, timestamp: i64) -> AvailabilityChange {
         let exhausted = state.budgets.node_remaining(&state.settings) == 0;
         if !state.settings.services.relay || exhausted || state.storage_failed {
             self.revoke(
@@ -295,12 +296,14 @@ impl Runtime {
                 } else {
                     "service_disabled"
                 },
-            );
+            )
         } else if state.unavailable {
             state.unavailable = false;
             self.unavailable.store(false, Ordering::Release);
             self.bump_descriptor_revision();
-            tracing::info!(event = "relay_service_available", timestamp);
+            AvailabilityChange::Available { timestamp }
+        } else {
+            AvailabilityChange::Unchanged
         }
     }
 
@@ -346,10 +349,11 @@ impl Runtime {
 
         let mut state = self.state.lock().expect("node state");
         state.budgets.advance(budgets);
-        self.refresh_availability(&mut state, timestamp);
+        let availability = self.refresh_availability(&mut state, timestamp);
         self.schedule_rollover(&state);
         self.bump_descriptor_revision();
         drop(state);
+        availability.log();
         Ok(())
     }
 
@@ -406,7 +410,7 @@ impl Runtime {
             let timestamp = now();
             if summary.elapsed() >= SUMMARY_INTERVAL {
                 // Prune expired quota entries periodically even while the governor sleeps idle.
-                self.access.expire_quotas(timestamp.unsigned_abs());
+                self.access.expire_quotas(timestamp.unsigned_abs()).log();
                 let snapshot = self.snapshot();
                 tracing::info!(event = "node_load_summary", summary = ?snapshot);
                 summary = Instant::now();

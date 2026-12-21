@@ -8,7 +8,7 @@ use windshare_relay_access::entitlement::Class;
 
 // A delayed wake can span several governor ticks. Leave room for the bytes
 // earned during that delay plus any leftover credit smaller than a frame.
-const CATCH_UP_WINDOW: Duration = Duration::from_millis(25);
+pub(super) const CATCH_UP_WINDOW: Duration = Duration::from_millis(25);
 const CREDIT_PER_BYTE: u128 = Duration::from_secs(1).as_nanos();
 const FRAME_CREDIT: u128 = MAX_FRAME as u128 * CREDIT_PER_BYTE;
 
