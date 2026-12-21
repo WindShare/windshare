@@ -70,7 +70,7 @@ func (a *Authority) preserveRenewal(key resourceKey, r *resource, now time.Time)
 	if a.closed || key.endpoint.Generation <= a.retiredThrough || (!hold.expires.IsZero() && !hold.expires.After(now)) {
 		return 0
 	}
-	a.holds.put(key, r.term.pending.routers, hold)
+	a.holds.put(holdKey{resourceKey: key}, r.term.pending.routers, hold)
 	return max(0, hold.expires.Sub(now))
 }
 

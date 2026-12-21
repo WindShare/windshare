@@ -348,8 +348,15 @@ func TestUPnPRenewalRejectionNeverMovesPort(t *testing.T) {
 			}
 			renewedResult := client.Renew(t.Context(), request(), lease)
 			err = renewedResult.Err
-			if calls != 1 || !errors.Is(err, r.ErrUnavailable) || renewedResult.Status != r.LeaseUnchanged {
-				t.Fatal(calls, err)
+			want := r.LeaseUnchanged
+			if tc.name == "718" {
+				want = r.LeaseLost
+				if !errors.Is(err, r.ErrLeaseLost) || renewedResult.Conflict == nil || renewedResult.Conflict.ExternalPort != 53535 || renewedResult.Outstanding != nil {
+					t.Fatal("rejection lost the assigned port or reported a possible write", renewedResult)
+				}
+			}
+			if calls != 1 || !errors.Is(err, r.ErrUnavailable) || renewedResult.Status != want {
+				t.Fatal(calls, err, renewedResult.Status)
 			}
 		})
 	}

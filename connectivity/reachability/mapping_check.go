@@ -12,7 +12,7 @@ const (
 
 type creationHold struct {
 	expires time.Time
-	// Only a permanent rule at a known location can be rechecked.
+	// Only an exact vacancy check can lift a permanent rule or a port conflict.
 	checkAbsent MappingCheck
 	checkAfter  time.Time
 	firstCheck  checkPurpose
@@ -21,9 +21,10 @@ type creationHold struct {
 // The demand owns cancellation and scheduling. Only the original target
 // identifies the evidence a successful read can retire.
 type mappingRead struct {
-	router routerKey
-	target resourceKey
-	read   MappingCheck
+	router  routerKey
+	target  holdKey
+	read    MappingCheck
+	purpose checkPurpose
 }
 
 func (h creationHold) canCheck(now time.Time, purpose checkPurpose) bool {
@@ -33,9 +34,9 @@ func (h creationHold) canCheck(now time.Time, purpose checkPurpose) bool {
 
 // Two reads at most per rule. Capacity pressure can spend only one of
 // them, leaving the original endpoint a chance to resolve its own hold.
-func (records routerHolds) reserve(router routerKey, target resourceKey, purpose checkPurpose) mappingRead {
+func (records routerHolds) reserve(router routerKey, target holdKey, purpose checkPurpose) mappingRead {
 	hold := records[target]
-	check := mappingRead{router: router, target: target, read: hold.checkAbsent}
+	check := mappingRead{router: router, target: target, read: hold.checkAbsent, purpose: purpose}
 	if hold.firstCheck == unchecked {
 		hold.firstCheck = purpose
 	} else {
@@ -50,11 +51,30 @@ func (a *Authority) nextCheck(key resourceKey, r *resource, now time.Time, histo
 		return mappingRead{}
 	}
 	for router, records := range a.holds {
-		if records[key].canCheck(now, checkOwnMapping) && r.recoveryFor(router.addr).reserveCheck(now) {
-			return records.reserve(router, key, checkOwnMapping)
+		if !router.onRoute(key) {
+			continue
+		}
+		for target, hold := range records {
+			if !target.blocks(key) || !hold.canCheck(now, checkOwnMapping) || !r.recoveryFor(router.addr).reserveCheck(now) {
+				continue
+			}
+			if target.externalPort != 0 {
+				a.shareConflictCheck(router, target)
+			}
+			return records.reserve(router, target, checkOwnMapping)
 		}
 	}
 	return history.next(a, key, r, now)
+}
+
+// The same external port can be requested by several local listeners. Charge
+// them together under the authority lock before any worker can send the read.
+func (a *Authority) shareConflictCheck(router routerKey, target holdKey) {
+	for key, waiting := range a.resources {
+		if router.onRoute(key) && target.blocks(key) && waiting.gateway == nil {
+			waiting.recoveryFor(router.addr).checkedMapping = true
+		}
+	}
 }
 
 // All workers waiting on one saturated route share one read per pass.
@@ -69,7 +89,7 @@ func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.
 		if !records.saturated() || !router.onRoute(key) || !router.addr.IsValid() {
 			continue
 		}
-		if _, held := records[key]; held || !r.creation.waitingFor(router.addr) {
+		if records.blocked(key) || !r.creation.waitingFor(router.addr) {
 			continue
 		}
 		budget := r.recoveryFor(router.addr)
@@ -101,11 +121,23 @@ func (records routerHolds) reserveHistory(router routerKey, active map[resourceK
 	for target, hold := range records {
 		// A live resource (including a grace-period handoff) owns its
 		// own recovery and may already be verifying this exact rule.
-		if active[target] == nil && hold.canCheck(now, checkCapacity) {
+		if hold.canCheck(now, checkCapacity) && !target.inUse(router, active) {
 			return records.reserve(router, target, checkCapacity)
 		}
 	}
 	return mappingRead{}
+}
+
+func (target holdKey) inUse(router routerKey, active map[resourceKey]*resource) bool {
+	if target.externalPort == 0 {
+		return active[target.resourceKey] != nil
+	}
+	for key := range active {
+		if router.onRoute(key) && target.blocks(key) {
+			return true
+		}
+	}
+	return false
 }
 
 // Like a gateway step, a readback runs outside the authority lock under

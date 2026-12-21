@@ -19,7 +19,7 @@ type mappingRecovery struct {
 	unresolvedWrites int
 	expiredTerms     int
 	retryAt          time.Time
-	checkedPermanent bool
+	checkedMapping   bool
 	historyChecks    int
 }
 
@@ -42,7 +42,7 @@ func (r *resource) groupRecovery(group RouterGroup) *mappingRecovery {
 			budget.unresolvedWrites = max(budget.unresolvedWrites, previous.unresolvedWrites)
 			budget.expiredTerms = max(budget.expiredTerms, previous.expiredTerms)
 			budget.historyChecks = max(budget.historyChecks, previous.historyChecks)
-			budget.checkedPermanent = budget.checkedPermanent || previous.checkedPermanent
+			budget.checkedMapping = budget.checkedMapping || previous.checkedMapping
 		}
 		r.recovery[addr.Unmap()] = budget
 	}
@@ -98,9 +98,9 @@ func (b *mappingRecovery) canCheckHistory(now time.Time) bool {
 }
 
 func (b *mappingRecovery) reserveCheck(now time.Time) bool {
-	if b.checkedPermanent || b.blocked(now) {
+	if b.checkedMapping || b.blocked(now) {
 		return false
 	}
-	b.checkedPermanent = true
+	b.checkedMapping = true
 	return true
 }

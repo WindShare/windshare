@@ -142,7 +142,30 @@ func (router routerKey) onRoute(key resourceKey) bool {
 // A write may outlive all demand for the socket. Keep only the exclusion,
 // never a lease, a worker, or an entry in the active resource budget.
 type creationHolds map[routerKey]routerHolds
-type routerHolds map[resourceKey]creationHold
+type routerHolds map[holdKey]creationHold
+
+// A write constrains its original resource. A conflict also constrains any
+// other local listener that would request the same external port on this route.
+type holdKey struct {
+	resourceKey
+	externalPort uint16
+}
+
+func (target holdKey) blocks(key resourceKey) bool {
+	return target.resourceKey == key || (target.externalPort != 0 &&
+		target.externalPort == key.endpoint.Local.Port() &&
+		target.endpoint.Protocol == key.endpoint.Protocol &&
+		target.endpoint.Local.Addr().Is4() == key.endpoint.Local.Addr().Is4())
+}
+
+func (records routerHolds) blocked(key resourceKey) bool {
+	for target := range records {
+		if target.blocks(key) {
+			return true
+		}
+	}
+	return false
+}
 
 func (records routerHolds) saturated() bool { return len(records) >= DefaultCapacity }
 
@@ -171,7 +194,7 @@ func (holds creationHolds) excluded(key resourceKey) []netip.Addr {
 		}
 		// Fail closed for a saturated router instead of evicting evidence.
 		// At most one already admitted pass (Capacity workers) can overshoot.
-		if _, held := records[key]; held || records.saturated() {
+		if records.saturated() || records.blocked(key) {
 			excluded = append(excluded, router.addr)
 		}
 	}
@@ -198,7 +221,7 @@ func (m MappingEvidence) hold(now time.Time, requested time.Duration) creationHo
 	return creationHold{checkAbsent: m.CheckAbsent, checkAfter: now.Add(requested)}
 }
 
-func (holds creationHolds) put(key resourceKey, group RouterGroup, hold creationHold) {
+func (holds creationHolds) put(key holdKey, group RouterGroup, hold creationHold) {
 	// Another protocol may expose only one address of the original server.
 	for _, addr := range group {
 		router := key.router(addr)
@@ -211,7 +234,7 @@ func (holds creationHolds) put(key resourceKey, group RouterGroup, hold creation
 
 func (holds creationHolds) record(key resourceKey, group RouterGroup, now time.Time, requested time.Duration, mapping MappingEvidence) (string, time.Duration) {
 	hold := mapping.hold(now, requested)
-	holds.put(key, group, hold)
+	holds.put(holdKey{resourceKey: key}, group, hold)
 	if !hold.expires.IsZero() {
 		return "lease-write-unconfirmed", hold.expires.Sub(now)
 	}
@@ -219,6 +242,22 @@ func (holds creationHolds) record(key resourceKey, group RouterGroup, now time.T
 		return "lease-permanent-rollback-failed", 0
 	}
 	return "lease-permanent-unconfirmed", 0
+}
+
+// A late write can expire independently of a conflicting listener. Even a
+// finite foreign lease may be renewed, so its duration cannot prove vacancy.
+func (holds creationHolds) recordConstraints(key resourceKey, group RouterGroup, now time.Time, requested time.Duration, result LeaseResult) (string, time.Duration) {
+	var kind string
+	var delay time.Duration
+	if result.Outstanding != nil {
+		kind, delay = holds.record(key, group, now, requested, *result.Outstanding)
+	}
+	if conflict := result.Conflict; conflict != nil {
+		target := holdKey{resourceKey: key, externalPort: conflict.ExternalPort}
+		holds.put(target, group, creationHold{checkAfter: now.Add(requested), checkAbsent: conflict.CheckAbsent})
+		return "lease-port-conflict", max(delay, requested)
+	}
+	return kind, delay
 }
 
 func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (creationTarget, []netip.Addr) {
@@ -328,6 +367,7 @@ func (result gatewayResult) routers() RouterGroup {
 // by a surviving owner, but cancellation cannot resolve an uncertain write.
 func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gatewayResult, now time.Time) (Event, bool) {
 	candidate := result.gateway
+	constrained := result.Outstanding != nil || result.Conflict != nil
 	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, Error: result.Err}
 	if candidate.router.IsValid() {
 		event.GatewayID = candidate.router.String()
@@ -342,20 +382,20 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 	case r.refreshPending:
 		r.creation.reset()
 		r.refreshPending = false
-	case result.Outstanding != nil && len(result.Router.Group) > 0:
+	case constrained && len(result.Router.Group) > 0:
 		r.creation.suspend(result, r.operationUntil)
-	case result.Outstanding == nil && !result.interrupted:
+	case !constrained && !result.interrupted:
 		r.creation.advance(candidate, result.batch.deferred)
 	}
 	if result.batch.allDeferred() {
 		event.Kind = "lease-creation-deferred"
 	}
-	if result.Outstanding != nil && !a.closed && key.endpoint.Generation > a.retiredThrough {
+	if constrained && !a.closed && key.endpoint.Generation > a.retiredThrough {
 		group := result.routers()
 		if result.Router.Server.IsValid() {
 			event.GatewayID = result.Router.Server.String()
 		}
-		event.Kind, event.CreationHold = a.holds.record(key, group, now, r.request.Lifetime, *result.Outstanding)
+		event.Kind, event.CreationHold = a.holds.recordConstraints(key, group, now, r.request.Lifetime, result.LeaseResult)
 		budget := r.groupRecovery(group)
 		delay := budget.recordFailure(now)
 		if budget.exhausted() {
@@ -366,7 +406,7 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 	}
 	// Do not spin on a canceled probe. The maintenance tick will pick it
 	// up if demand survives. An independent fallback need not wait for it.
-	if result.oldGateway != nil || (result.interrupted && result.Outstanding == nil) {
+	if result.oldGateway != nil || (result.interrupted && !constrained) {
 		return event, false
 	}
 	next, _ := a.operationDue(key, r, now)

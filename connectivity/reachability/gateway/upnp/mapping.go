@@ -67,6 +67,13 @@ func (u *Client) install(ctx context.Context, request r.Request, external netip.
 
 func (u *Client) renewMapping(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
 	write := u.addMapping(ctx, request, "AddPortMapping", lease.External.Port())
+	if isPortConflictFault(write.err) {
+		// A rejected renewal can mean the port has changed hands. Even
+		// cleanup using the old handle could now remove another listener.
+		result := r.Lost(errors.Join(write.err, r.ErrLeaseLost))
+		result.Conflict = u.portConflict(request, write.port)
+		return result
+	}
 	if write.err != nil {
 		// A transport failure does not invalidate an existing lease or
 		// extend its original expiry. An empty ACK can still be reconciled.
@@ -181,6 +188,7 @@ type mappingDecision uint8
 
 const (
 	rejectMapping mappingDecision = iota
+	conflictingMapping
 	retainPreviousLease
 	revokeInvalidMapping
 	publishMapping
@@ -198,7 +206,10 @@ func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Du
 	currentMarker := description != "" && description == w.issuedMarker
 	// Another listener's lifetime cannot establish how long our write may survive.
 	// Incomplete targets need the fresh marker to link the observation to this write.
-	if target == targetConflict || (target == targetIncomplete && !currentMarker) {
+	if target == targetConflict {
+		return mappingAssessment{decision: conflictingMapping}
+	}
+	if target == targetIncomplete && !currentMarker {
 		return mappingAssessment{decision: rejectMapping}
 	}
 
@@ -266,6 +277,15 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 	if renewing {
 		err = errors.Join(err, r.ErrLeaseLost)
 	}
+	if result.decision == conflictingMapping {
+		lost := r.Lost(err)
+		if write.err != nil {
+			// A late write and another listener's current occupancy can coexist.
+			lost = r.UnresolvedWrite(r.MappingEvidence{}, err)
+		}
+		lost.Conflict = u.portConflict(request, write.port)
+		return lost, noInstallFallback
+	}
 	return u.unresolvedMapping(request, write.port, result, err)
 }
 
@@ -281,16 +301,24 @@ func (u *Client) unresolvedMapping(request r.Request, port uint16, result mappin
 		evidence.Source = r.FailedMappingRollback
 	}
 	if lifetime.kind == lifetimePermanent {
-		// Snapshot the selected WAN service and actual external port, even if
-		// discovery later prefers a sibling or the original demand ends.
-		client := Client{Service: u.Service, HTTP: u.HTTP}
-		evidence.CheckAbsent = func(ctx context.Context) (bool, error) {
-			_, err := client.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, port))
-			if confirmsMappingAbsent(err) {
-				return true, nil
-			}
-			return false, err
-		}
+		evidence.CheckAbsent = u.checkVacancy(request, port)
 	}
 	return r.UnresolvedWrite(evidence, cause), noInstallFallback
+}
+
+func (u *Client) portConflict(request r.Request, port uint16) *r.PortConflict {
+	return &r.PortConflict{ExternalPort: port, CheckAbsent: u.checkVacancy(request, port)}
+}
+
+// Discovery may later prefer another WAN, and AddAnyPortMapping may have
+// reserved a different port than the one suggested by the local listener.
+func (u *Client) checkVacancy(request r.Request, port uint16) r.MappingCheck {
+	client := Client{Service: u.Service, HTTP: u.HTTP}
+	return func(ctx context.Context) (bool, error) {
+		_, err := client.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, port))
+		if confirmsMappingAbsent(err) {
+			return true, nil
+		}
+		return false, err
+	}
 }

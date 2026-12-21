@@ -35,6 +35,13 @@ type MappingEvidence struct {
 	CheckAbsent MappingCheck
 }
 
+// PortConflict identifies an occupied external port independently of whether
+// our write landed. Only a read of the original mapping can clear it.
+type PortConflict struct {
+	ExternalPort uint16
+	CheckAbsent  MappingCheck
+}
+
 // RouterSelection pins a multi-router operation to its actual control
 // endpoint and the aliases admitted with it, even after a catalog refresh.
 type RouterSelection struct {
@@ -48,6 +55,7 @@ type LeaseResult struct {
 	Status      LeaseStatus
 	Lease       Lease
 	Outstanding *MappingEvidence
+	Conflict    *PortConflict
 	Router      RouterSelection
 	Err         error
 }

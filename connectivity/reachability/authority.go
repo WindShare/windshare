@@ -288,7 +288,7 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	result := gatewayResult{gateway: gateway, oldGateway: r.gateway, oldLease: r.lease}
 	a.mu.Unlock()
 	if check.read != nil {
-		if check.target != key {
+		if check.purpose == checkCapacity {
 			a.emit(Event{Kind: "lease-capacity-check", Endpoint: key.endpoint, Scope: key.scope, GatewayID: check.router.addr.String()})
 		}
 		absent, err := check.read(operation)
