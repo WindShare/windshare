@@ -16,6 +16,8 @@ pub enum Setup {
         step: SetupStep,
     },
     Finished {
+        #[serde(default)]
+        revocation_pending: bool,
         #[serde(flatten)]
         context: SetupContext,
     },
@@ -24,6 +26,7 @@ pub enum Setup {
         context: SetupContext,
         #[serde(default)]
         suggest_access_key: bool,
+        interrupted_installation: Option<String>,
         error: crate::Failure,
     },
     Cancelling {

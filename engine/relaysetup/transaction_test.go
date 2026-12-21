@@ -143,7 +143,7 @@ func TestAcknowledgedDiskFailureCanBeCancelledAndCancellationCanResume(t *testin
 		t.Fatal("expected failure to clear cancellation on disk")
 	}
 	store.failInstall = false
-	if err := New(dependencies).Cancel(t.Context(), "https://private.example"); err != nil {
+	if err := New(dependencies).Cleanup(t.Context(), "https://private.example"); err != nil {
 		t.Fatal(err)
 	}
 	if cancellationRequests != 2 || store.saved.onlyInstallation() != nil || len(store.saved.revocations) != 0 || !slices.Equal(store.saved.Profiles, prior().Profiles) {

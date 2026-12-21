@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/url"
 
+	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
@@ -60,12 +61,21 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, pr
 		if resultErr == nil {
 			return
 		}
-		if ctx.Err() != nil || errors.Is(resultErr, ErrSettingsChanged) || errors.Is(resultErr, ErrExpired) || errors.Is(resultErr, ErrDenied) {
+		// Shutdown and deadlines detach the caller. Only a deliberate cancellation
+		// withdraws the user's approval while the acknowledgement is outstanding.
+		cause := context.Cause(ctx)
+		withdrawn := errors.Is(cause, context.Canceled) || errors.Is(cause, task.ErrCancelled) || errors.Is(cause, task.ErrShareStopped)
+		if withdrawn || errors.Is(resultErr, ErrSettingsChanged) || errors.Is(resultErr, ErrExpired) || errors.Is(resultErr, ErrDenied) {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 			defer cancel()
 			if err := run.abandon(cleanup, pending); err != nil && !errors.Is(err, ErrSetupSuperseded) {
 				resultErr = errors.Join(resultErr, err)
 			}
+			return
+		}
+		if !errors.Is(resultErr, ErrSetupSuperseded) {
+			run.dependencies.Log.Info("relay_installation_interrupted", "operation_id", pending.OperationID, "generation", pending.Generation, "cause", cause, "reason", resultErr)
+			resultErr = &InterruptedInstallation{Attempt: pending.attempt(), err: resultErr}
 		}
 	}()
 

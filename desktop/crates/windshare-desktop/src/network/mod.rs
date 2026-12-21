@@ -14,6 +14,8 @@ use windshare_host::{
     Model, RelayOperation, RelayPreferences, Setup, SetupContext, SetupRequest, SetupSettlement,
 };
 
+use windshare_ui::Tone;
+
 #[cfg(test)]
 #[path = "network_tests.rs"]
 mod tests;
@@ -38,11 +40,24 @@ impl SetupPage {
     }
 }
 
+const fn setup_notice_tone(label: Text) -> Tone {
+    match label {
+        Text::RelaySavedCleanupPending => Tone::Peach,
+        _ => Tone::Mint,
+    }
+}
+
 fn setup_finished_feedback(model: &Model) -> Option<Text> {
-    let Setup::Finished { context } = &model.setup else {
+    let Setup::Finished {
+        context,
+        revocation_pending,
+    } = &model.setup
+    else {
         return None;
     };
-    if context.frontend_saved {
+    if *revocation_pending {
+        Some(Text::RelaySavedCleanupPending)
+    } else if context.frontend_saved {
         Some(Text::FrontendSaved)
     } else if context.relay_saved {
         let enabled = model

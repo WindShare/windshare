@@ -123,6 +123,22 @@ func TestStopCausesAndCleanupAreIndependent(t *testing.T) {
 	}
 }
 
+func TestParentDeadlineRetainsCauseForInterruptedWork(t *testing.T) {
+	parent, cancel := context.WithDeadline(t.Context(), time.Unix(1, 0))
+	defer cancel()
+	current, err := Start(parent, testConfig(func(ctx context.Context, _ Control) Completion[int] {
+		<-ctx.Done()
+		return Completion[int]{Outcome: OutcomeCancelled, Err: context.Cause(ctx)}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := current.Wait(t.Context())
+	if err != nil || result.StopReason != Cancelled || !errors.Is(result.Err, context.DeadlineExceeded) {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+}
+
 func TestParentCancellationCarriesValuesButCleanupOutlivesParent(t *testing.T) {
 	type key struct{}
 	parent, cancel := context.WithCancel(context.WithValue(context.Background(), key{}, "trace"))

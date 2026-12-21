@@ -2,7 +2,6 @@ package relaysetup
 
 import (
 	"context"
-
 	"errors"
 	"log/slog"
 	"maps"
@@ -41,7 +40,7 @@ func (snapshot Snapshot) HasPendingInstallation(address string) bool {
 }
 
 // installationFor matches the relay mount, including equivalent HTTPS and WSS
-// spellings. Only its operation ID may mutate or retire the returned pairing.
+// spellings. Only the matching attempt may commit or retire it.
 func (snapshot Snapshot) installationFor(address string) *installationRecord {
 	for _, pending := range snapshot.installations {
 		if sameRelay(pending.RelayURL, address) {
@@ -69,6 +68,10 @@ type FileStore struct{ Settings relayconfig.FileStore }
 // without reaching into Settings directly.
 func (store FileStore) TakeCommunityNotice(ctx context.Context) (bool, error) {
 	return store.Settings.TakeCommunityNotice(ctx)
+}
+
+func (store FileStore) WithRevocation(ctx context.Context, digest string, action func() error) error {
+	return store.Settings.WithRevocation(ctx, digest, action)
 }
 
 func (store FileStore) Load() (Snapshot, error) {
@@ -165,10 +168,13 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 		// remains a pure view of persisted state.
 		observed := current.observedPublicRelays
 		current.observedPublicRelays = nil
-		if err := stageSettings(tx, revision, current.Config); err != nil {
-			return err
+		changed := revision != current.SettingsRevision()
+		if changed {
+			if err := relayconfig.StageSettings(tx, current.Config); err != nil {
+				return err
+			}
 		}
-		if revision != current.SettingsRevision() || len(observed) != 0 {
+		if changed || len(observed) != 0 {
 			if _, err := relayconfig.ReconcileEligibility(tx, current.Config, observed); err != nil {
 				return err
 			}
@@ -187,17 +193,6 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 		return nil
 	})
 	return result, err
-}
-
-func stageSettings(tx *statefile.Transaction, revision string, next relayconfig.Config) error {
-	if revision == next.SettingsRevision() {
-		return nil
-	}
-	data, err := relayconfig.Encode(next)
-	if err != nil {
-		return err
-	}
-	return tx.Put(statefile.Settings, data)
 }
 
 func stageInstallations(tx *statefile.Transaction, original, current Snapshot) error {

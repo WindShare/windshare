@@ -34,7 +34,7 @@ fn share_wire_contract_enforces_state_specific_payloads() {
     }))
     .unwrap();
     assert!(
-        matches!(setup, Setup::Finished { context } if context.operation_id.is_empty() && !context.relay_removed)
+        matches!(setup, Setup::Finished { context, .. } if context.operation_id.is_empty() && !context.relay_removed)
     );
     let removed_setup: Setup = serde_json::from_value(serde_json::json!({
         "state": "finished", "id": "setup:2", "operation_id": "share:1", "relay_removed": true

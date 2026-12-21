@@ -73,7 +73,7 @@ func TestRevocationSurvivesRestartAndCoexistsWithAnotherApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	offline = false
-	if err := New(deps).Cancel(t.Context(), pending.RelayURL); err != nil {
+	if err := New(deps).Cleanup(t.Context(), pending.RelayURL); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := store.Load()

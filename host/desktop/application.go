@@ -131,7 +131,7 @@ type Application struct {
 	setup                    SetupView
 	setupDiagnostics         setupDiagnostics
 	setupRequests            map[string]setupCommand
-	interruptSetup           context.CancelFunc
+	interruptSetup           context.CancelCauseFunc
 	consoleApproval          chan struct{}
 	lifetime                 context.Context
 	cancelLifetime           context.CancelFunc
@@ -354,7 +354,7 @@ func (a *Application) cancel(id string) error {
 		a.operations[id] = op
 	}
 	if a.setup.OperationID == id {
-		a.stopSetupLocked()
+		a.stopSetupLocked(context.Canceled)
 	}
 	if op.cancel != nil {
 		op.cancel(nil)
@@ -394,7 +394,7 @@ func (a *Application) beginShutdown() {
 		}
 	}
 	a.cancelLifetime()
-	a.stopSetupLocked()
+	a.stopSetupLocked(engine.ErrApplicationClosed)
 	a.deps.log("host.shutdown_started", map[string]any{
 		"session_id": a.sessionID, "share_tasks": runningShares, "pending_admissions": admissions,
 	})

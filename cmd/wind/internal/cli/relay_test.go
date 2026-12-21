@@ -104,7 +104,7 @@ func TestRelayCommandsInstallThroughEngineWithoutAdministratorAuthority(t *testi
 
 func TestRelayHelpCompletesBeforeOperation(t *testing.T) {
 	const relayURL = "https://relay.example"
-	for _, operation := range []string{"add", "onboard", "cancel"} {
+	for _, operation := range []string{"add", "onboard", "cancel", "cleanup"} {
 		for _, help := range []string{"-h", "-help", "--help"} {
 			for _, args := range [][]string{
 				{operation, help},
@@ -891,7 +891,7 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			diagnostic := test.wantErr
 			output := stderr.String()
 			if stdout.Len() != 0 || strings.Count(output, "relay cancel: ") != 1 ||
-				!strings.Contains(output, diagnostic) || !strings.Contains(output, "Retry relay cancel") {
+				!strings.Contains(output, diagnostic) || !strings.Contains(output, "wind relay cleanup "+relayURL) {
 				t.Fatalf("stdout=%q stderr=%q, want one failure with %q and a retry command", stdout.String(), output, diagnostic)
 			}
 		})

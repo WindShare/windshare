@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/windshare/windshare/engine/internal/statefile"
+	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
@@ -19,18 +20,8 @@ type revocation struct {
 	KeyDigest    string `json:"key_digest"`
 }
 
-// The claimant can outlive the configuration that retired it. A later import
-// may adopt the same key, but a receipt must never contain an installable key.
-func credentialDigest(key string) string {
-	if key == "" {
-		return ""
-	}
-	digest := sha256.Sum256([]byte(key))
-	return encode(digest[:])
-}
-
 func (work revocation) matchesKey(key string) bool {
-	return key != "" && work.KeyDigest == credentialDigest(key)
+	return key != "" && work.KeyDigest == relayconfig.CredentialDigest(key)
 }
 
 func (work revocation) inUse(saved Snapshot) bool {
@@ -54,15 +45,6 @@ func (snapshot *Snapshot) trackRevocation(work revocation) {
 		snapshot.revocations = make(map[string]revocation)
 	}
 	snapshot.revocations[work.OperationID] = work
-}
-
-func (snapshot Snapshot) revocationFor(address string) (revocation, bool) {
-	for _, work := range snapshot.revocations {
-		if sameRelay(address, work.RelayURL) {
-			return work, true
-		}
-	}
-	return revocation{}, false
 }
 
 // Replace the installation checkpoint at the same path in one atomic write.
@@ -107,23 +89,43 @@ func (run *Service) notifyCancellation(ctx context.Context, work revocation) err
 	return nil
 }
 
-func (run *Service) revoke(ctx context.Context, saved Snapshot, work revocation) error {
-	if work.inUse(saved) {
-		run.dependencies.Log.Info("relay_revocation_skipped", "operation_id", work.OperationID, "reason", "credential_in_use")
-	} else if err := run.notifyCancellation(ctx, work); err != nil {
-		return fmt.Errorf("%w: %w", ErrRevocationPending, err)
-	}
-	_, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		// A concurrent retry may already have settled this receipt and a new
-		// setup for the same address may now own the active checkpoint.
-		if current.revocations[work.OperationID] == work {
-			delete(current.revocations, work.OperationID)
+func (run *Service) revoke(ctx context.Context, work revocation) error {
+	store := run.dependencies.Store
+	err := store.WithRevocation(ctx, work.KeyDigest, func() error {
+		// Discovery and earlier cleanups may have raced a full import. Check
+		// the exact receipt under the settings lock after reserving this key.
+		var send bool
+		_, err := store.Update(ctx, func(current *Snapshot) error {
+			if current.revocations[work.OperationID] != work {
+				return nil
+			}
+			if work.inUse(*current) {
+				delete(current.revocations, work.OperationID)
+				run.dependencies.Log.Info("relay_revocation_skipped", "operation_id", work.OperationID, "reason", "credential_in_use")
+				return nil
+			}
+			send = true
+			return nil
+		})
+		if err != nil || !send {
+			return err
 		}
-		return nil
+		if err := run.notifyCancellation(ctx, work); err != nil {
+			return err
+		}
+		_, err = store.Update(ctx, func(current *Snapshot) error {
+			if current.revocations[work.OperationID] == work {
+				delete(current.revocations, work.OperationID)
+			}
+			return nil
+		})
+		if err == nil {
+			run.emit(nil, Progress{Stage: "cancelled", OperationID: work.OperationID, EnrollmentID: work.EnrollmentID})
+		}
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrRevocationPending, err)
 	}
-	run.emit(nil, Progress{Stage: "cancelled", OperationID: work.OperationID, EnrollmentID: work.EnrollmentID})
 	return nil
 }

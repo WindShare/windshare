@@ -14,21 +14,23 @@ import (
 )
 
 type SetupInput struct {
-	confirmConsole relaysetup.ConfirmConsole
-	Anonymous      bool                        `json:"anonymous,omitempty"`
-	ID             string                      `json:"id"`
-	RelayURL       string                      `json:"relay_url"`
-	FrontURL       string                      `json:"front_url"`
-	AccessKey      string                      `json:"access_key,omitempty"`
-	RelayOperation relaysetup.Operation        `json:"relay_operation,omitempty"`
-	Preference     *relayconfig.PreferenceEdit `json:"preference,omitempty"`
+	confirmConsole      relaysetup.ConfirmConsole
+	Anonymous           bool                        `json:"anonymous,omitempty"`
+	ID                  string                      `json:"id"`
+	RelayURL            string                      `json:"relay_url"`
+	FrontURL            string                      `json:"front_url"`
+	RestartInstallation string                      `json:"restart_installation,omitempty"`
+	AccessKey           string                      `json:"access_key,omitempty"`
+	RelayOperation      relaysetup.Operation        `json:"relay_operation,omitempty"`
+	Preference          *relayconfig.PreferenceEdit `json:"preference,omitempty"`
 }
 
 type SetupResult struct {
-	FrontendSaved bool
-	RelayURL      string
-	RelaySaved    bool
-	RelayRemoved  bool
+	RevocationPending bool
+	FrontendSaved     bool
+	RelayURL          string
+	RelaySaved        bool
+	RelayRemoved      bool
 }
 
 func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
@@ -106,18 +108,20 @@ func (step SetupStep) MarshalJSON() ([]byte, error) {
 }
 
 type SetupView struct {
-	Step             SetupStep `json:"step,omitzero"`
-	guestRequested   bool
-	State            string               `json:"state"`
-	ID               string               `json:"id,omitempty"`
-	OperationID      string               `json:"operation_id,omitempty"`
-	RelayURL         string               `json:"relay_url,omitempty"`
-	RelayOperation   relaysetup.Operation `json:"relay_operation,omitempty"`
-	FrontendSaved    bool                 `json:"frontend_saved"`
-	RelaySaved       bool                 `json:"relay_saved"`
-	RelayRemoved     bool                 `json:"relay_removed"`
-	SuggestAccessKey bool                 `json:"suggest_access_key,omitempty"`
-	Error            *Failure             `json:"error,omitempty"`
+	Step                    SetupStep `json:"step,omitzero"`
+	guestRequested          bool
+	State                   string               `json:"state"`
+	ID                      string               `json:"id,omitempty"`
+	OperationID             string               `json:"operation_id,omitempty"`
+	RelayURL                string               `json:"relay_url,omitempty"`
+	RelayOperation          relaysetup.Operation `json:"relay_operation,omitempty"`
+	FrontendSaved           bool                 `json:"frontend_saved"`
+	RelaySaved              bool                 `json:"relay_saved"`
+	RelayRemoved            bool                 `json:"relay_removed"`
+	InterruptedInstallation string               `json:"interrupted_installation,omitempty"`
+	RevocationPending       bool                 `json:"revocation_pending,omitempty"`
+	SuggestAccessKey        bool                 `json:"suggest_access_key,omitempty"`
+	Error                   *Failure             `json:"error,omitempty"`
 }
 
 func (view SetupView) busy() bool { return view.State == "running" || view.State == "cancelling" }
@@ -176,6 +180,9 @@ func (a *Application) configure(request Request) error {
 }
 
 func (input SetupInput) validate() error {
+	if input.RestartInstallation != "" && (input.RelayURL == "" || input.Anonymous || input.AccessKey != "") {
+		return errors.New("restarting requires browser pairing")
+	}
 	if input.Preference != nil && (input.RelayURL != "" || input.FrontURL != "" || input.Anonymous) {
 		return errors.New("invalid sharing settings request")
 	}
@@ -199,7 +206,7 @@ func (input SetupInput) validate() error {
 }
 
 func (a *Application) startSetupAttemptLocked(input SetupInput, step setupStatus) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	a.interruptSetup = cancel
 	a.setup.State, a.setup.Step = "running", SetupStep{state: step}
 	// A guest retry shares the setup ID but has its own progress.
@@ -259,6 +266,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	}
 	if guestRequested && !ownerCommitted && !a.closing && !errors.Is(err, relaysetup.ErrCancellationUnconfirmed) {
 		input.Anonymous = true
+		input.RestartInstallation = ""
 		input.FrontURL = ""
 		a.startSetupAttemptLocked(input, stepGuest)
 		a.mu.Unlock()
@@ -271,7 +279,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.setup.RelayURL = result.RelayURL
 	// A late cancellation cannot roll back a committed local change.
 	cancelled := a.setup.State == "cancelling" || a.closing
-	a.interruptSetup()
+	a.interruptSetup(nil)
 	a.interruptSetup = nil
 	a.clearSetupStepLocked()
 	defer a.mu.Unlock()
@@ -283,10 +291,14 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	}
 	if err != nil {
 		a.setup.State = "failed"
+		if interrupted, ok := errors.AsType[*relaysetup.InterruptedInstallation](err); ok {
+			a.setup.InterruptedInstallation = interrupted.Attempt
+		}
 		a.setup.SuggestAccessKey = relaysetup.SuggestAccessKey(err)
 		a.setup.Error = setupFailure(err)
 	} else {
 		a.setup.State = "finished"
+		a.setup.RevocationPending = result.RevocationPending
 	}
 	a.logSetupResult("host.setup_completed")
 	if err == nil && !cancelled {
@@ -357,7 +369,7 @@ func (a *Application) guestSetup(id string) error {
 	}
 	a.setup.guestRequested = true
 	a.setup.Step = SetupStep{state: stepGuest}
-	a.interruptSetup()
+	a.interruptSetup(context.Canceled)
 	return nil
 }
 
@@ -371,18 +383,18 @@ func (a *Application) cancelSetupRequest(id string) error {
 		}
 		return errors.New("relay setup not found")
 	}
-	a.stopSetupLocked()
+	a.stopSetupLocked(context.Canceled)
 	return nil
 }
 
-func (a *Application) stopSetupLocked() {
+func (a *Application) stopSetupLocked(cause error) {
 	if a.setup.State != "running" {
 		return
 	}
 	a.setup.guestRequested = false
 	a.setup.State = "cancelling"
 	a.clearSetupStepLocked()
-	a.interruptSetup()
+	a.interruptSetup(cause)
 }
 
 // A setup owns at most one console decision. Keep the waiter out of snapshots:

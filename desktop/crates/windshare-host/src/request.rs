@@ -148,6 +148,9 @@ pub enum Command {
 pub enum RelayAccess {
     #[default]
     Pair,
+    Restart {
+        restart_installation: String,
+    },
     Key {
         access_key: String,
     },

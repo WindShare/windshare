@@ -117,6 +117,7 @@ func validEnrollment(approval enrollment, console *url.URL) bool {
 // installation. Browser codes, sign-in links and invitations never reach disk.
 type installationRecord struct {
 	installTarget
+	Generation   uint64     `json:"generation"`
 	EnrollmentID string     `json:"enrollment_id"`
 	Credential   credential `json:"credential"`
 }

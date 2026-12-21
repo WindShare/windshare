@@ -398,7 +398,10 @@ impl Desktop {
         let locale = language(cx);
         let feedback = self.network_ui.inline_feedback(model)?;
         let (message, tone) = match feedback {
-            Ok(label) => (locale.text(label).to_owned(), Tone::Mint),
+            Ok(label) => (
+                locale.text(label).to_owned(),
+                super::setup_notice_tone(label),
+            ),
             Err(error) => (
                 locale.setup_failure_message(&model.setup, &error),
                 Tone::Rose,

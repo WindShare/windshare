@@ -1,0 +1,118 @@
+package relaysetup
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/windshare/windshare/engine/relayconfig"
+)
+
+func queueRevocation(t *testing.T, store FileStore, pending *installationRecord) {
+	t.Helper()
+	if _, err := store.Update(t.Context(), func(s *Snapshot) error {
+		s.trackInstallation(pending)
+		return s.retire(pending)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRevocationRechecksOwnershipAfterDiscovery(t *testing.T) {
+	p := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, p)
+	queueRevocation(t, store, p)
+	imported := prior().Config
+	imported.Profiles = append(imported.Profiles, p.profile(p.Credential))
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet {
+			t.Fatal("contacted the console after another client adopted the credential", r.URL)
+		}
+		if err := store.Settings.Replace(imported); err != nil {
+			t.Fatal(err)
+		}
+		return response(200, discovery{Version: 1, RelayURL: p.RelayURL, ConsoleURL: p.RelayURL, Access: "restricted"})
+	})})
+	_, err := service.Run(t.Context(), Request{URL: p.RelayURL, DeviceName: "test", Operation: AddProfile}, nil)
+	if !errors.Is(err, ErrSettingsChanged) {
+		t.Fatal(err)
+	}
+	after, err := store.Load()
+	if err != nil || len(after.revocations) != 0 || after.SettingsRevision() != imported.SettingsRevision() {
+		t.Fatal("import did not take over the credential", err)
+	}
+}
+
+func TestRevocationOnlyBlocksConflictingImportsDuringRequest(t *testing.T) {
+	p := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, p)
+	imported := prior().Config
+	imported.Profiles = append(imported.Profiles, p.profile(p.Credential))
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/api/enrollments/cancel" {
+			t.Fatal(r.URL)
+		}
+		if err := store.Settings.Replace(imported); !errors.Is(err, relayconfig.ErrCredentialRevoking) {
+			t.Fatalf("concurrent adoption allowed: %v", err)
+		}
+		_, err := store.Update(t.Context(), func(s *Snapshot) error {
+			s.Config = imported
+			return nil
+		})
+		if !errors.Is(err, relayconfig.ErrCredentialRevoking) {
+			t.Fatalf("concurrent setup bypassed revocation: %v", err)
+		}
+		if err := store.Settings.Replace(prior().Config); err != nil {
+			t.Fatal("unrelated import blocked during cancellation", err)
+		}
+		return response(http.StatusServiceUnavailable, struct{}{})
+	})})
+	if err := service.Cancel(t.Context(), p.RelayURL); !errors.Is(err, ErrRevocationPending) {
+		t.Fatal(err)
+	}
+	if err := store.Settings.Replace(imported); err != nil {
+		t.Fatal("lease outlived request", err)
+	}
+	if err := service.Cleanup(t.Context(), p.RelayURL); err != nil {
+		t.Fatal("imported credential was revoked", err)
+	}
+}
+
+func TestCleanupAttemptsEveryReceiptWithoutAbandoningNewInstallation(t *testing.T) {
+	p := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, p)
+	for _, id := range []string{"first", "second"} {
+		previous := *p
+		previous.OperationID, previous.EnrollmentID = id, id
+		previous.Credential.AccessKey = "key-" + id
+		queueRevocation(t, store, &previous)
+	}
+	calls := map[string]int{}
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		id := body["enrollment_id"]
+		if id != "first" && id != "second" {
+			t.Fatal("cancelled newer installation")
+		}
+		calls[id]++
+		if id == "first" && calls[id] == 1 {
+			return response(503, struct{}{})
+		}
+		return response(200, struct{}{})
+	})})
+	if err := service.Cleanup(t.Context(), p.RelayURL); !errors.Is(err, ErrRevocationPending) || len(calls) != 2 {
+		t.Fatalf("partial cleanup calls=%v err=%v", calls, err)
+	}
+	if err := service.Cleanup(t.Context(), p.RelayURL); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.Load()
+	if err != nil || !p.owns(after.installationFor(p.RelayURL)) || len(after.revocations) != 0 || calls["first"] != 2 || calls["second"] != 1 {
+		t.Fatalf("cleanup calls=%v err=%v", calls, err)
+	}
+}

@@ -45,7 +45,7 @@ func TestDesktopFullImportAllowsExistingKeyAfterShutdown(t *testing.T) {
 	input := SetupInput{ID: "first", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
 	submitPairing(t, app, input)
 	app.work.Wait()
-	if app.snapshot().Setup.State != "failed" {
+	if failed := app.snapshot().Setup; failed.State != "failed" || failed.InterruptedInstallation == "" {
 		t.Fatal("expected interrupted installation")
 	}
 	imported := relayconfig.Config{FrontURL: "https://new.example", Profiles: []relayprofile.Candidate{{PublicURL: "https://other.example"}}}
@@ -60,7 +60,7 @@ func TestDesktopFullImportAllowsExistingKeyAfterShutdown(t *testing.T) {
 	submitPairing(t, restarted, input)
 	restarted.work.Wait()
 	view := restarted.snapshot().Setup
-	if !view.RelaySaved || cancellations.Load() != 1 {
+	if !view.RelaySaved || !view.RevocationPending || cancellations.Load() != 1 {
 		t.Fatal("manual setup must succeed even if revocation fails", view)
 	}
 	saved, err := store.Load()

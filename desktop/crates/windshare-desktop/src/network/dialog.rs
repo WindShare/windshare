@@ -168,7 +168,7 @@ impl SetupDialog {
         }
     }
 
-    fn matches_relay(&self, operation: RelayOperation, url: &str, cx: &App) -> bool {
+    pub(super) fn matches_relay(&self, operation: RelayOperation, url: &str, cx: &App) -> bool {
         self.page == SetupPage::Relay(operation) && self.relay.read(cx).value().trim() == url
     }
 

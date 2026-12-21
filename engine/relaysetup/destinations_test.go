@@ -145,7 +145,7 @@ func TestApprovedConsoleBoundToRecoveryAndCancellation(t *testing.T) {
 	if work.valid() {
 		t.Fatal("revocation without a key digest could target an installed key")
 	}
-	work.KeyDigest = credentialDigest(pending.Credential.AccessKey)
+	work.KeyDigest = relayconfig.CredentialDigest(pending.Credential.AccessKey)
 	if !work.valid() {
 		t.Fatal("valid revocation rejected")
 	}

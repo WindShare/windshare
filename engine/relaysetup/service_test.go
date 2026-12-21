@@ -22,6 +22,15 @@ type memoryStore struct {
 	failInstall bool
 }
 
+func (snapshot Snapshot) revocationFor(address string) (revocation, bool) {
+	for _, work := range snapshot.revocations {
+		if sameRelay(address, work.RelayURL) {
+			return work, true
+		}
+	}
+	return revocation{}, false
+}
+
 func (s Snapshot) onlyInstallation() *installationRecord {
 	if len(s.installations) > 1 {
 		panic("ambiguous single-relay fixture")
@@ -51,6 +60,9 @@ func clone(config Snapshot) Snapshot {
 		config.installations[id] = &pending
 	}
 	return config
+}
+func (store *memoryStore) WithRevocation(_ context.Context, _ string, action func() error) error {
+	return action()
 }
 func (store *memoryStore) Load() (Snapshot, error) { return clone(store.saved), nil }
 func (store *memoryStore) Save(config Snapshot) error {

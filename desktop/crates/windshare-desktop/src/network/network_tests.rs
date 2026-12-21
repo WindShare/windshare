@@ -47,6 +47,7 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
         setup: Setup::Failed {
             context: global_context("setup:1"),
             suggest_access_key: false,
+            interrupted_installation: None,
             error: failure("relay unreachable"),
         },
         ..Model::default()
@@ -71,7 +72,10 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
     let mut context = global_context("setup:2");
     context.relay_saved = true;
     let mut finished = Model {
-        setup: Setup::Finished { context },
+        setup: Setup::Finished {
+            revocation_pending: false,
+            context,
+        },
         ..Model::default()
     };
     finished.preferences.relays.push(SavedRelay {
@@ -104,6 +108,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     finished_ctx.relay_saved = true;
     let mut finished_global = Model {
         setup: Setup::Finished {
+            revocation_pending: false,
             context: finished_ctx,
         },
         ..Model::default()
@@ -175,6 +180,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
         setup: Setup::Failed {
             context: global_context("setup:6"),
             suggest_access_key: false,
+            interrupted_installation: None,
             error: failure("stale error"),
         },
         ..Model::default()
@@ -209,6 +215,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     global_removed_ctx.relay_removed = true;
     let global_removed = Model {
         setup: Setup::Finished {
+            revocation_pending: false,
             context: global_removed_ctx,
         },
         ..Model::default()
@@ -229,6 +236,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     share_removed_ctx.relay_removed = true;
     let share_removed = Model {
         setup: Setup::Finished {
+            revocation_pending: false,
             context: share_removed_ctx,
         },
         ..Model::default()
@@ -243,7 +251,10 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     let mut saved_ctx = global_context("setup:12");
     saved_ctx.relay_saved = true;
     let saved = Model {
-        setup: Setup::Finished { context: saved_ctx },
+        setup: Setup::Finished {
+            revocation_pending: false,
+            context: saved_ctx,
+        },
         ..Model::default()
     };
     assert!(relay_removed_toast(&share_removed, &saved).is_none());
@@ -254,6 +265,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
         setup: Setup::Failed {
             context: failed_ctx,
             suggest_access_key: false,
+            interrupted_installation: None,
             error: failure("relay is not saved"),
         },
         ..Model::default()
@@ -525,6 +537,7 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
         let auth_done_share_ended = Model {
             operations: vec![operation_with_state("op:1", ended_state)],
             setup: Setup::Finished {
+                revocation_pending: false,
                 context: auth_ctx.clone(),
             },
             ..Model::default()
@@ -610,6 +623,7 @@ fn config_failure_settles_without_relay_scope_or_cancel_action() {
         setup: Setup::Failed {
             context,
             suggest_access_key: false,
+            interrupted_installation: None,
             error: config_error.clone(),
         },
         ..Model::default()
@@ -640,6 +654,7 @@ fn config_failure_settles_without_relay_scope_or_cancel_action() {
         setup: Setup::Failed {
             context: generic_ctx,
             suggest_access_key: false,
+            interrupted_installation: None,
             error: generic_error.clone(),
         },
         ..Model::default()

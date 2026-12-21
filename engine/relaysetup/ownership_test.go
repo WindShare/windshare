@@ -16,7 +16,12 @@ import (
 )
 
 func unchangedAfterResume(before, after *installationRecord) bool {
-	return reflect.DeepEqual(before, after)
+	if before == nil || after == nil || after.Generation != before.Generation+1 {
+		return false
+	}
+	expected := *before
+	expected.Generation++
+	return reflect.DeepEqual(&expected, after)
 }
 
 func TestLocalConsoleConsentFollowsInstalledMount(t *testing.T) {

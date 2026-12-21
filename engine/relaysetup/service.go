@@ -26,7 +26,7 @@ var (
 	ErrDenied                  = errors.New("relay access was refused. Check device approval in the relay console")
 	ErrExpired                 = errors.New("relay enrollment expired; start setup again")
 	ErrCancellationUnconfirmed = errors.New("could not confirm local cancellation. Check relay settings before retrying")
-	ErrRevocationPending       = errors.New("local setup cancelled. Remote revocation could not be confirmed")
+	ErrRevocationPending       = errors.New("remote credential revocation could not be confirmed")
 	ErrNoPendingSetup          = errors.New("no interrupted relay installation to cancel")
 	ErrSetupRunning            = errors.New("relay setup is already running; finish or cancel it first")
 	ErrSettingsChanged         = errors.New("sharing settings changed during relay setup. Start again")
@@ -35,6 +35,7 @@ var (
 
 type Store interface {
 	Load() (Snapshot, error)
+	WithRevocation(context.Context, string, func() error) error
 	Update(context.Context, func(*Snapshot) error) (Snapshot, error)
 }
 
@@ -50,6 +51,8 @@ type Dependencies struct {
 }
 
 type Request struct {
+	// RestartInstallation identifies the exact failed attempt the user chose to discard.
+	RestartInstallation  string
 	TrustedConsoleOrigin string
 	ConfirmConsole       ConfirmConsole
 	Anonymous            bool
@@ -61,6 +64,7 @@ type Request struct {
 type Result struct {
 	RelayURL, CredentialID, FrontURL string
 	ActiveRelays                     []string
+	RevocationPending                bool
 	Enabled, ConfiguredOnly          bool
 	ConsoleURL, OfferedFrontend      string
 }
@@ -170,6 +174,9 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 // SuggestAccessKey offers a route around an unavailable console. Direct
 // connectivity failures to the relay itself still need a network fix.
 func SuggestAccessKey(err error) bool {
+	if errors.Is(err, ErrRevocationPending) || errors.Is(err, ErrCancellationUnconfirmed) {
+		return false
+	}
 	if errors.Is(err, ErrPublicAddress) || errors.Is(err, ErrDenied) {
 		return true
 	}

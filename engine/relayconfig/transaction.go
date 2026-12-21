@@ -119,11 +119,30 @@ func (store FileStore) replaceEncoded(config Config, data []byte) error {
 	return wrapTransactionError(path, origin, OpSave, err, false)
 }
 
+// StageSettings lets setup commit settings alongside its own approvals and
+// eligibility changes. Every settings writer must respect in-flight revocation.
+func StageSettings(tx *statefile.Transaction, config Config) error {
+	data, err := encode(config)
+	if err != nil {
+		return err
+	}
+	return stageEncodedSettings(tx, config, data)
+}
+
+func stageEncodedSettings(tx *statefile.Transaction, config Config, data []byte) error {
+	if err := checkRevocations(tx, config); err != nil {
+		return err
+	}
+	return tx.Put(statefile.Settings, data)
+}
+
 func stageConfiguration(tx *statefile.Transaction, config Config, data []byte) error {
+	// Pruning compares the old and new mounts. A staged write would mask
+	// a profile removed outside the store and revive its previous consent.
 	if err := pruneConsoleApprovals(tx, config); err != nil {
 		return err
 	}
-	if err := tx.Put(statefile.Settings, data); err != nil {
+	if err := stageEncodedSettings(tx, config, data); err != nil {
 		return err
 	}
 	_, err := ReconcileEligibility(tx, config, nil)

@@ -38,18 +38,19 @@ wind relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-
 wind relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]
 wind relay list | mode <automatic|selected> | enable <url> | disable <url> | remove <url>
 wind relay community <on|off> | frontend <url|default>
-wind relay cancel <url>
+wind relay cancel <url> | cleanup <url>
 wind config import <file|-> [--front-url <url>] [-v|--verbose]
 ```
 
 - Confirm a separate console before sending your device name. CLI and desktop remember the origin locally for each paired relay. Copying `config.json` alone does not transfer consent.
 - Discovery and pairing use `HTTPS_PROXY` and `NO_PROXY` from the process environment. Restart the command or app after changing them.
-- Browser approval retries through outages and capacity limits until the code expires. After freeing a slot, approve the same code again. If you quit before receiving a key, start again. Installation pauses immediately if full or after up to 30 seconds offline. If confirmation is interrupted, repeat the command for the same relay.
+- Browser approval retries through outages and capacity limits until the code expires. After freeing a slot, approve the same code again. If you quit before receiving a key, start again.
+- Installation pauses immediately if full or after up to 30 seconds offline. Repeat the command for the same relay to resume. Quitting the desktop app preserves a claimed key.
 - A separate console requires a public HTTPS origin. For proxied requests, the proxy resolves the destination and WindShare cannot verify its final IP. Direct connections to a separate console or a relay discovered on a public IP must stay public, including on retry and cancellation. Loopback addresses may use different ports with the same scheme.
 - For browser pairing without a terminal prompt, pass `--trust-console https://console.example.com`. The origin including port must match even on retries or after prior approval. `--no-browser` leaves the approval link for you to open.
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.
-- Use Ctrl+C to stop active pairing. `relay cancel <url>` abandons an interrupted installation. If the console is offline, cleanup retries on the next setup for that relay.
+- Ctrl+C cancels active pairing. Use `relay cancel <url>` to abandon an interrupted installation, then add the relay again for a fresh approval. `relay cleanup <url>` retries all outstanding revocations without cancelling a newer installation.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`). This invalidates unfinished pairings.
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
 

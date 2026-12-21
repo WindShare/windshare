@@ -20,22 +20,21 @@ func (run *Service) dismiss(pending *browserPairing) {
 
 // Retire the installable key before contacting the relay. A late acknowledgement
 // can no longer publish it, even if cancellation loses its response.
-func (current *Snapshot) retire(pending *installationRecord) {
+func (current *Snapshot) retire(pending *installationRecord) error {
+	if pending == nil || !pending.owns(current.installations[pending.OperationID]) {
+		return ErrSetupSuperseded
+	}
 	delete(current.installations, pending.OperationID)
-	work := revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.EnrollmentID, KeyDigest: credentialDigest(pending.Credential.AccessKey)}
+	work := revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.EnrollmentID, KeyDigest: relayconfig.CredentialDigest(pending.Credential.AccessKey)}
 	if !work.inUse(*current) {
 		current.trackRevocation(work)
 	}
+	return nil
 }
 
 func (run *Service) abandon(ctx context.Context, pending *installationRecord) error {
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		active := current.installations[pending.OperationID]
-		if active == nil || active.claimAuthority != pending.claimAuthority {
-			return ErrSetupSuperseded
-		}
-		current.retire(active)
-		return nil
+		return current.retire(pending)
 	})
 	if err != nil {
 		if errors.Is(err, ErrSetupSuperseded) {
@@ -44,45 +43,65 @@ func (run *Service) abandon(ctx context.Context, pending *installationRecord) er
 		return errors.Join(ErrCancellationUnconfirmed, err)
 	}
 	if work, ok := saved.revocations[pending.OperationID]; ok {
-		return run.revoke(ctx, saved, work)
+		return run.revoke(ctx, work)
 	}
 	return nil
 }
 
 // Only revisit receipts for the requested relay. A missing console must not
 // prevent another credential from being saved or become a UI workflow.
-func (run *Service) retryRevocations(ctx context.Context, saved Snapshot, request Request) {
+func (run *Service) retryRevocations(ctx context.Context, saved Snapshot, request Request) error {
 	cleanup, cancel := context.WithTimeout(ctx, cleanupTimeout)
 	defer cancel()
-	for _, work := range saved.revocations {
-		if !sameRelay(request.URL, work.RelayURL) || request.checkSavedConsole(work.claimAuthority) != nil {
-			continue
-		}
-		if err := run.revoke(cleanup, saved, work); err != nil {
-			run.dependencies.Log.Warn("relay_cleanup_deferred", "operation_id", work.OperationID, "reason", err)
-			return
-		}
-	}
+	return run.cleanup(cleanup, saved, request)
 }
 
-// Cancel is the CLI escape hatch for a previously interrupted installation.
-// Active browser requests belong to their caller and stop with its context.
-func (service *Service) Cancel(ctx context.Context, address string) error {
+func (run *Service) cleanup(ctx context.Context, saved Snapshot, request Request) error {
+	var failures []error
+	for _, work := range saved.revocations {
+		if !sameRelay(request.URL, work.RelayURL) {
+			continue
+		}
+		if err := request.checkSavedConsole(work.claimAuthority); err != nil {
+			failures = append(failures, errors.Join(ErrRevocationPending, err))
+			continue
+		}
+		if err := run.revoke(ctx, work); err != nil {
+			run.dependencies.Log.Warn("relay_cleanup_deferred", "operation_id", work.OperationID, "reason", err)
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (service *Service) records(address string) (Snapshot, error) {
 	if err := relayconfig.ValidateRelayURL(address); err != nil {
-		return err
+		return Snapshot{}, err
 	}
 	if service.dependencies.Store == nil {
-		return errors.New("relay configuration storage is unavailable")
+		return Snapshot{}, errors.New("relay configuration storage is unavailable")
 	}
-	saved, err := service.dependencies.Store.Load()
+	return service.dependencies.Store.Load()
+}
+
+// Cancel abandons the current installation. Retrying cleanup must never
+// implicitly withdraw a newer approval for the same relay.
+func (service *Service) Cancel(ctx context.Context, address string) error {
+	saved, err := service.records(address)
 	if err != nil {
 		return err
 	}
 	if pending := saved.installationFor(address); pending != nil {
 		return service.abandon(ctx, pending)
 	}
-	if work, ok := saved.revocationFor(address); ok {
-		return service.revoke(ctx, saved, work)
-	}
 	return ErrNoPendingSetup
+}
+
+// Cleanup is idempotent, including when another process already finished it.
+func (service *Service) Cleanup(ctx context.Context, address string) error {
+	saved, err := service.records(address)
+	if err != nil {
+		return err
+	}
+	return service.cleanup(ctx, saved, Request{URL: address})
 }

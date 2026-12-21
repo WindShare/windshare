@@ -401,7 +401,7 @@ impl SetupDialog {
             Some(DialogFeedback::Notice(label)) => Some(
                 theme
                     .caption(locale.text(*label))
-                    .text_color(Tone::Mint.text(theme)),
+                    .text_color(super::setup_notice_tone(*label).text(theme)),
             ),
             _ => self.visible_failure(cx).map(|error| {
                 theme
@@ -420,7 +420,12 @@ impl SetupDialog {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let label = self.page.title();
+        let interrupted = self.interrupted_installation(cx);
+        let label = if interrupted.is_some() {
+            Text::RetrySave
+        } else {
+            self.page.title()
+        };
         let input_ready = self.input_submittable(cx);
         column()
             .gap(px(16.))
@@ -449,6 +454,17 @@ impl SetupDialog {
                                 this.submit(cx);
                             })),
                     )
+                    .when_some(interrupted, |actions, attempt| {
+                        let attempt = attempt.to_owned();
+                        actions.child(
+                            Button::new("restart-relay-pairing", locale.text(Text::RestartPairing))
+                                .style(ButtonStyle::Secondary)
+                                .disabled(blocked)
+                                .on_press(cx.listener(move |this, (), _, cx| {
+                                    this.restart_pairing(&attempt, cx);
+                                })),
+                        )
+                    })
                     .child(Self::back_button(busy, close_on_back, cx)),
             )
     }

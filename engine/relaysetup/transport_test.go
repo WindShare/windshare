@@ -320,7 +320,7 @@ func TestCancellationUsesCurrentProxyWithoutLosingPublicConstraint(t *testing.T)
 				})
 			}
 			retry := New(Dependencies{Store: store, Network: Network{client: client(false), public: client(true)}})
-			if err := retry.Cancel(t.Context(), address); err != nil || calls != 1 || len(store.saved.revocations) != 0 {
+			if err := retry.Cleanup(t.Context(), address); err != nil || calls != 1 || len(store.saved.revocations) != 0 {
 				t.Fatal("could not settle revocation", err, calls)
 			}
 		})

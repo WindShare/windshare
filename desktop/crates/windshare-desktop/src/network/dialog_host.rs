@@ -94,7 +94,38 @@ fn keeps_in_flight(model: &Model, setup_id: &str) -> bool {
 }
 
 impl SetupDialog {
+    pub(super) fn interrupted_installation<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+        let Setup::Failed {
+            context,
+            interrupted_installation,
+            error,
+            ..
+        } = self.setup(cx)
+        else {
+            return None;
+        };
+        if self.visible_failure(cx) != Some(error)
+            || context.operation_id != self.operation_id()
+            || !self.access_key.read(cx).value().trim().is_empty()
+            || !self.matches_relay(context.relay_operation?, &context.relay_url, cx)
+        {
+            return None;
+        }
+        interrupted_installation.as_deref()
+    }
+
+    pub(super) fn restart_pairing(&mut self, attempt: &str, cx: &mut Context<Self>) {
+        // The dialog can receive a newer host snapshot between render and click.
+        if self.interrupted_installation(cx) == Some(attempt) {
+            self.submit_with_restart(Some(attempt), cx);
+        }
+    }
+
     pub fn submit(&mut self, cx: &mut Context<Self>) {
+        self.submit_with_restart(None, cx);
+    }
+
+    fn submit_with_restart(&mut self, restart: Option<&str>, cx: &mut Context<Self>) {
         if !self.is_preview() && self.busy(cx) {
             return;
         }
@@ -110,10 +141,12 @@ impl SetupDialog {
                     return;
                 }
                 let access_key = self.access_key.read(cx).value().trim().to_owned();
-                let access = if access_key.is_empty() {
-                    RelayAccess::Pair
-                } else {
-                    RelayAccess::Key { access_key }
+                let access = match (restart, access_key.is_empty()) {
+                    (Some(attempt), true) => RelayAccess::Restart {
+                        restart_installation: attempt.to_owned(),
+                    },
+                    (None, true) => RelayAccess::Pair,
+                    (_, false) => RelayAccess::Key { access_key },
                 };
                 if let SetupSource::Native { host, operation_id } = &self.source {
                     let host = host.clone();
