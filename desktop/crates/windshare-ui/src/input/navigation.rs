@@ -1,4 +1,39 @@
+use super::{Input, purpose::Purpose};
 use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Direction {
+    Backward,
+    Forward,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MoveUnit {
+    Grapheme,
+    Word,
+    Line,
+}
+
+impl Input {
+    pub(super) fn boundary(&self, direction: Direction, unit: MoveUnit) -> usize {
+        // Masked fields must not reveal punctuation or whitespace through word jumps.
+        let unit = if self.purpose == Purpose::Password && unit == MoveUnit::Word {
+            MoveUnit::Line
+        } else {
+            unit
+        };
+        let text = self.value();
+        let cursor = self.buffer.cursor();
+        match (direction, unit) {
+            (Direction::Backward, MoveUnit::Grapheme) => previous_grapheme(text, cursor),
+            (Direction::Forward, MoveUnit::Grapheme) => next_grapheme(text, cursor),
+            (Direction::Backward, MoveUnit::Word) => previous_word(text, cursor),
+            (Direction::Forward, MoveUnit::Word) => next_word(text, cursor),
+            (Direction::Backward, MoveUnit::Line) => 0,
+            (Direction::Forward, MoveUnit::Line) => text.len(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TokenClass {
@@ -21,14 +56,14 @@ fn classify_grapheme(grapheme: &str) -> TokenClass {
     }
 }
 
-pub(super) fn previous_grapheme(text: &str, cursor: usize) -> usize {
+fn previous_grapheme(text: &str, cursor: usize) -> usize {
     text[..cursor]
         .grapheme_indices(true)
         .next_back()
         .map_or(0, |(index, _)| index)
 }
 
-pub(super) fn next_grapheme(text: &str, cursor: usize) -> usize {
+fn next_grapheme(text: &str, cursor: usize) -> usize {
     text[cursor..]
         .grapheme_indices(true)
         .nth(1)
@@ -58,8 +93,8 @@ pub(super) fn previous_word(text: &str, cursor: usize) -> usize {
     boundary
 }
 
-/// Walks forward over leading whitespace and then one contiguous token run,
-/// mirroring [`previous_word`] so left/right word navigation lands on identical stops.
+/// Forward motion lands at the end of the next token. Backward motion lands
+/// at its start, so the two directions skip opposite sides of a whitespace gap.
 pub(super) fn next_word(text: &str, cursor: usize) -> usize {
     let mut iter = text[cursor..].grapheme_indices(true).peekable();
     while iter

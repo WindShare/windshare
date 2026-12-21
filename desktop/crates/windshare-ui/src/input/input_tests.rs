@@ -1,19 +1,70 @@
 use super::{
+    buffer::{Edit, EditEffect, TextBuffer},
     navigation::{next_word, previous_word},
     paint::{ScrollRequest, resolve_scroll},
-    sanitize_single_line,
 };
 
 #[test]
-fn sanitize_single_line_replaces_newlines_and_preserves_plain_text() {
+fn unchanged_edits_preserve_content_even_when_the_selection_collapses() {
+    let mut buffer = TextBuffer::default();
     assert_eq!(
-        sanitize_single_line("https://windshare.top/abc#key".into()),
-        "https://windshare.top/abc#key"
+        buffer.replace(0..0, "a\r\nb\n", Edit::Commit),
+        EditEffect::Content
+    );
+    assert_eq!(buffer.value(), "a  b ");
+    assert_eq!(
+        buffer.replace(5..5, "", Edit::Commit),
+        EditEffect::Unchanged
     );
     assert_eq!(
-        sanitize_single_line("line1\r\nline2\n".into()),
-        "line1  line2 "
+        buffer.replace(0..5, "a\r\nb\n", Edit::Commit),
+        EditEffect::Unchanged
     );
+    buffer.select_all();
+    assert_eq!(
+        buffer.replace(buffer.selection(), "a  b ", Edit::Commit),
+        EditEffect::Selection
+    );
+    assert_eq!(buffer.selection(), 5..5);
+    buffer.move_cursor(0, false);
+    assert_eq!(
+        buffer.replace(0..0, "", Edit::Commit),
+        EditEffect::Unchanged
+    );
+}
+
+#[test]
+fn preedit_uses_relative_utf16_offsets_and_commits_identical_text_once() {
+    let mut buffer = TextBuffer::default();
+    buffer.replace(0..0, "😃后", Edit::Commit);
+    let preedit = |selection| Edit::Preedit {
+        selection_utf16: Some(selection),
+    };
+    let range = buffer.replacement_range(Some(2..2));
+    assert_eq!(
+        buffer.replace(range, "你🌏", preedit(1..3)),
+        EditEffect::Content
+    );
+    assert_eq!(buffer.value(), "😃你🌏后");
+    assert_eq!(&buffer.value()[buffer.selection()], "🌏");
+    assert_eq!(buffer.utf16_range(buffer.selection()), 3..5);
+    let range = buffer.replacement_range(None);
+    assert_eq!(
+        buffer.replace(range, "你🌏", preedit(2..8)),
+        EditEffect::Unchanged
+    );
+    let range = buffer.replacement_range(None);
+    assert_eq!(
+        buffer.replace(range, "你🌏", preedit(3..3)),
+        EditEffect::Selection
+    );
+    let range = buffer.replacement_range(None);
+    assert_eq!(
+        buffer.replace(range, "你🌏", Edit::Commit),
+        EditEffect::Composition
+    );
+    assert!(buffer.marked().is_none());
+    assert_eq!(buffer.utf16_range(buffer.selection()), 5..5);
 }
 
 #[test]
@@ -78,7 +129,7 @@ fn resolve_scroll_relaxes_when_viewport_widens_and_guards_zero_width() {
 }
 
 #[test]
-fn word_navigation_handles_urls_and_whitespace_symmetrically() {
+fn word_navigation_shares_url_stops_and_skips_whitespace_directionally() {
     let url = "https://windshare-main.d2ee.de";
     let mut stops = vec![url.len()];
     let mut cursor = url.len();
@@ -114,6 +165,8 @@ fn word_navigation_handles_urls_and_whitespace_symmetrically() {
     }
     assert_eq!(forward, stops);
 
+    assert_eq!(next_word("foo bar", 0), 3);
+    assert_eq!(previous_word("foo bar", 7), 4);
     assert_eq!(previous_word("hello   world  ", 15), 8);
     assert_eq!(previous_word("hello   world  ", 8), 0);
     assert_eq!(next_word("  hello   world", 0), 7);

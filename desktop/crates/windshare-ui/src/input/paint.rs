@@ -1,7 +1,7 @@
-use super::{
-    Bounds, ContentMask, Entity, INPUT_FONT_SIZE, INPUT_LINE_HEIGHT, Input, IntoElement, Pixels,
-    ShapedLine, SharedString, Styled, TextAlign, TextRun, Theme, Window, canvas, fill, point, px,
-    size,
+use super::{INPUT_FONT_SIZE, INPUT_LINE_HEIGHT, Input, Theme};
+use gpui::{
+    Bounds, ContentMask, ElementInputHandler, Entity, IntoElement, Pixels, Point, ShapedLine,
+    SharedString, Styled, TextAlign, TextRun, Window, canvas, fill, point, px, size,
 };
 
 const CARET_WIDTH: f32 = 1.5;
@@ -73,14 +73,113 @@ pub(super) fn resolve_scroll(
     next.clamp(0., max_scroll)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum HitTest {
+    WithinBounds,
+    Drag,
+}
+
+pub(super) struct Viewport {
+    bounds: Bounds<Pixels>,
+    run: TextRun,
+    line: Option<ShapedLine>,
+}
+
+impl Viewport {
+    pub(super) fn invalidate_text(&mut self) {
+        self.line = None;
+    }
+}
+
+fn shape_line(text: SharedString, run: &TextRun, window: &Window) -> ShapedLine {
+    window
+        .text_system()
+        .shape_line(text, px(INPUT_FONT_SIZE), std::slice::from_ref(run), None)
+}
+
+impl Input {
+    fn scroll_for(&self, line: &ShapedLine, width: Pixels) -> Pixels {
+        if self.value().is_empty() {
+            return px(0.);
+        }
+        let caret = line.x_for_index(self.display_offset(self.buffer.cursor()));
+        px(resolve_scroll(
+            f32::from(self.scroll),
+            f32::from(caret),
+            f32::from(line.width()),
+            f32::from(width),
+            self.scroll_request,
+        ))
+    }
+
+    // Native IMEs can query coordinates synchronously after changing the preedit.
+    // Keep the canvas font across edits and reshape once if paint has not caught up.
+    fn geometry(&mut self, window: &Window) -> Option<(&ShapedLine, Bounds<Pixels>, Pixels)> {
+        if self.value().is_empty() {
+            return None;
+        }
+        if self.viewport.as_ref()?.line.is_none() {
+            let text: SharedString = self.display_value().into();
+            let viewport = self.viewport.as_mut()?;
+            viewport.run.len = text.len();
+            viewport.line = Some(shape_line(text, &viewport.run, window));
+        }
+        let viewport = self.viewport.as_ref()?;
+        let line = viewport.line.as_ref()?;
+        Some((
+            line,
+            viewport.bounds,
+            self.scroll_for(line, viewport.bounds.size.width),
+        ))
+    }
+
+    pub(super) fn index_at(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        hit: HitTest,
+    ) -> usize {
+        let Some((line, bounds, scroll)) = self.geometry(window) else {
+            return 0;
+        };
+        let x = match hit {
+            HitTest::WithinBounds => position.x.clamp(bounds.left(), bounds.right()),
+            HitTest::Drag => position.x,
+        };
+        let index = line.closest_index_for_x(x - bounds.left() + scroll);
+        self.value_offset(index)
+    }
+
+    pub(super) fn range_bounds(
+        &mut self,
+        range: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+    ) -> Bounds<Pixels> {
+        let start = self.display_offset(range.start);
+        let end = self.display_offset(range.end);
+        let Some((line, _, scroll)) = self.geometry(window) else {
+            // Placeholder glyphs never contribute to the IME insertion point.
+            return Bounds::from_corners(bounds.origin, point(bounds.left(), bounds.bottom()));
+        };
+        let x = |index| {
+            (bounds.left() + line.x_for_index(index) - scroll).clamp(bounds.left(), bounds.right())
+        };
+        Bounds::from_corners(
+            point(x(start), bounds.top()),
+            point(x(end), bounds.bottom()),
+        )
+    }
+}
+
 fn shape(
     field: &Input,
     bounds: Bounds<Pixels>,
     theme: Theme,
     window: &Window,
-) -> (ShapedLine, Pixels) {
+) -> (ShapedLine, TextRun, Pixels) {
     let style = window.text_style();
-    let text: SharedString = if field.value.is_empty() {
+    let text: SharedString = if field.value().is_empty() {
         field.placeholder.clone()
     } else {
         field.display_value().into()
@@ -88,7 +187,7 @@ fn shape(
     let run = TextRun {
         len: text.len(),
         font: style.font(),
-        color: if field.value.is_empty() || field.disabled {
+        color: if field.value().is_empty() || field.disabled {
             theme.muted_text()
         } else {
             style.color
@@ -97,22 +196,9 @@ fn shape(
         underline: None,
         strikethrough: None,
     };
-    let line = window
-        .text_system()
-        .shape_line(text, px(INPUT_FONT_SIZE), &[run], None);
-    let scroll = if field.value.is_empty() {
-        px(0.)
-    } else {
-        let caret = line.x_for_index(field.display_offset(field.cursor));
-        px(resolve_scroll(
-            f32::from(field.scroll),
-            f32::from(caret),
-            f32::from(line.width()),
-            f32::from(bounds.size.width),
-            field.scroll_request,
-        ))
-    };
-    (line, scroll)
+    let line = shape_line(text, &run, window);
+    let scroll = field.scroll_for(&line, bounds.size.width);
+    (line, run, scroll)
 }
 
 pub(super) fn text_canvas(input: Entity<Input>) -> impl IntoElement {
@@ -122,26 +208,26 @@ pub(super) fn text_canvas(input: Entity<Input>) -> impl IntoElement {
             let theme = Theme::current(window, cx);
             shape(layout_input.read(cx), bounds, theme, window)
         },
-        move |bounds, (line, scroll), window, cx| {
+        move |bounds, (line, run, scroll), window, cx| {
             let theme = Theme::current(window, cx);
             let field = input.read(cx);
             let accent_color = field.accent_color(theme);
             let selection_color = field.selection_color(theme);
-            let selected = field.selection();
+            let selected = field.buffer.selection();
             let selection =
                 field.display_offset(selected.start)..field.display_offset(selected.end);
             let focused = !field.disabled && field.focus.is_focused(window);
-            let cursor = field.display_offset(field.cursor);
+            let cursor = field.display_offset(field.buffer.cursor());
             let marked = field
-                .marked
-                .as_ref()
+                .buffer
+                .marked()
                 .filter(|_| !field.disabled)
                 .map(|range| field.display_offset(range.start)..field.display_offset(range.end));
             let origin = point(bounds.left() - scroll, bounds.top());
             if !field.disabled {
                 window.handle_input(
                     &field.focus,
-                    super::ElementInputHandler::new(bounds, input.clone()),
+                    ElementInputHandler::new(bounds, input.clone()),
                     cx,
                 );
             }
@@ -191,8 +277,11 @@ pub(super) fn text_canvas(input: Entity<Input>) -> impl IntoElement {
                 }
             });
             input.update(cx, |field, _| {
-                field.layout = Some(line);
-                field.bounds = Some(bounds);
+                field.viewport = Some(Viewport {
+                    bounds,
+                    run,
+                    line: Some(line),
+                });
                 field.scroll = scroll;
                 field.scroll_request = ScrollRequest::Minimal;
             });

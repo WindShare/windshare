@@ -297,7 +297,10 @@ impl RenderOnce for Button {
             .when(!self.disabled, |el| {
                 el.cursor_pointer()
                     .focusable()
-                    .when_some(self.focus, |el, handle| el.track_focus(&handle))
+                    // GPUI takes tab participation from an explicit handle when present.
+                    .when_some(self.focus, |el, handle| {
+                        el.track_focus(&handle.tab_stop(true))
+                    })
                     .tab_index(0)
                     .hover_tracked(window, |s| {
                         s.bg(colors.hover).text_color(colors.hover_foreground)
