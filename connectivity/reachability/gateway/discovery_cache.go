@@ -42,13 +42,19 @@ type Discovery struct {
 	closed     bool
 	routes     []networkstate.Route
 	changes    chan []r.GatewayNetwork
+	workers    chan struct{}
 }
 
 func NewDiscovery(source DHCPSource) *Discovery {
 	if source == nil {
 		source = SystemDHCPSource{}
 	}
-	return &Discovery{source: source, entries: make(map[discoveryKey]*discoveryEntry), changes: make(chan []r.GatewayNetwork, 1)}
+	return &Discovery{
+		source:  source,
+		entries: make(map[discoveryKey]*discoveryEntry),
+		changes: make(chan []r.GatewayNetwork, 1),
+		workers: platformDHCPWorkers,
+	}
 }
 
 func (d *Discovery) Changes() <-chan []r.GatewayNetwork { return d.changes }
@@ -126,11 +132,8 @@ func (d *Discovery) lookup(key discoveryKey, address networkstate.Address) pcpCa
 	if len(d.entries) >= MaxDiscoveryEntries {
 		return pcpCatalog{}
 	}
-	select {
-	case platformDHCPWorkers <- struct{}{}:
-	default:
-		return pcpCatalog{}
-	}
+	// Reserve the entry before waiting for a worker. Concurrent probes share
+	// one waiter per interface, bounded by MaxDiscoveryEntries per generation.
 	ctx, cancel := context.WithCancel(context.Background())
 	entry := &discoveryEntry{cancel: cancel}
 	d.entries[key] = entry
@@ -139,7 +142,17 @@ func (d *Discovery) lookup(key discoveryKey, address networkstate.Address) pcpCa
 }
 
 func (d *Discovery) acquire(ctx context.Context, key discoveryKey, address networkstate.Address, entry *discoveryEntry) {
-	defer func() { <-platformDHCPWorkers }()
+	// A full worker pool is transient. A different network's DHCP completion
+	// will not cause another lookup here, so wait off the mapping path.
+	select {
+	case d.workers <- struct{}{}:
+		defer func() { <-d.workers }()
+	case <-ctx.Done():
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	options, err := d.source.Acquire(ctx, address)
 	if err != nil {
 		return
@@ -162,7 +175,7 @@ func (d *Discovery) acquire(ctx context.Context, key discoveryKey, address netwo
 func (d *Discovery) publishChanges(key discoveryKey, catalog pcpCatalog) {
 	var changed []r.GatewayNetwork
 	for _, route := range d.routes {
-		if route.InterfaceIndex != key.index || !catalog.replaces(route.Gateway) {
+		if route.InterfaceIndex != key.index || !catalog.hasAlternativeTo(route.Gateway) {
 			continue
 		}
 		network := r.NewGatewayNetwork(key.generation, EgressID(key.index), route.Gateway)
@@ -202,17 +215,40 @@ func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease,
 		return r.Lease{}, r.ErrUnavailable
 	}
 	catalog := p.discovery.lookup(p.key, p.address)
-	for _, server := range catalog.forRoute(router, p.fallback.Egress) {
+	servers := catalog.forRoute(router, p.fallback.Egress)
+	return p.createFrom(ctx, request, servers)
+}
+
+// All candidates share the gateway step's deadline. A fast rejection leaves
+// its unused time for later addresses, while silence cannot consume their share.
+func (p *discoveredPCP) createFrom(ctx context.Context, request r.Request, servers []PCPServer) (r.Lease, error) {
+	remaining := 0
+	for _, server := range servers {
+		remaining += len(server.Addresses)
+	}
+	ctx, cancel := pcpWindow(ctx)
+	defer cancel()
+	for _, server := range servers {
+		// RFC 7488 section 3: alternate addresses of one server share the
+		// mapping identity. Independent servers require separate nonces.
+		token, err := p.fallback.newToken()
+		if err != nil {
+			return r.Lease{}, err
+		}
 		for _, address := range server.Addresses {
 			client := *p.fallback
 			client.Server = netip.AddrPortFrom(address, controlPort)
-			lease, err := client.Create(ctx, request)
+			lease, err := client.tryAddress(ctx, request, token, remaining)
 			if err == nil {
 				lease.Token = discoveredToken{server: client.Server, token: lease.Token}
 				return lease, nil
 			}
 			if ctx.Err() != nil {
 				return r.Lease{}, ctx.Err()
+			}
+			remaining--
+			if remaining > 0 {
+				client.trace(request, "pcp-candidate-failed", err)
 			}
 		}
 	}
@@ -233,6 +269,7 @@ func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Le
 	}
 	return lease, err
 }
+
 func (p *discoveredPCP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
 	token, ok := lease.Token.(discoveredToken)
 	if !ok {

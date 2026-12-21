@@ -99,7 +99,7 @@ func (c pcpCatalog) forFamily(address netip.Addr) []PCPServer {
 	return c.v6
 }
 
-func (c pcpCatalog) replaces(router netip.Addr) bool {
+func (c pcpCatalog) hasAlternativeTo(router netip.Addr) bool {
 	if !router.IsValid() || router.IsUnspecified() {
 		return false
 	}

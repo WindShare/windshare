@@ -87,51 +87,79 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 	}
 }
 func TestDiscoveryRetirementAndWorkerBound(t *testing.T) {
-	started := make(chan struct{}, MaxDHCPWorkers)
-	release := make(chan struct{})
-	discovery := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
-		started <- struct{}{}
-		<-release
-		return DHCPOptions{V4: []byte{4, 192, 168, 1, 9}}, nil
-	}})
-	observer := networkstate.Observer{}
-	first := discovery.Gateways(discoverySnapshot(&observer, 0), nil)[0].(*discoveredPCP)
-	_ = discovery.lookup(first.key, first.address)
-	<-started
-	second := discovery.Gateways(discoverySnapshot(&observer, 1), nil)[0].(*discoveredPCP)
-	_ = discovery.lookup(second.key, second.address)
-	<-started
-	third := discovery.Gateways(discoverySnapshot(&observer, 2), nil)[0].(*discoveredPCP)
-	_ = discovery.lookup(third.key, third.address)
-	discovery.mu.Lock()
-	entries := len(discovery.entries)
-	discovery.mu.Unlock()
-	if entries != 0 {
-		t.Fatal("cancelled blocking calls lost worker capacity")
-	}
-	discovery.Close()
-	close(release)
-	// Completion is synchronized through the source capacity rather than sleeping.
-	deadline := time.After(time.Second)
-	for range MaxDHCPWorkers {
-		select {
-		case platformDHCPWorkers <- struct{}{}:
-		case <-deadline:
-			t.Fatal("worker did not finish")
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{}, MaxDHCPWorkers+1)
+		release := make(chan struct{})
+		d := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
+			started <- struct{}{}
+			// A synchronous platform call may ignore cancellation until it returns.
+			<-release
+			return DHCPOptions{V4: []byte{4, 192, 168, 1, 9}}, nil
+		}})
+		d.workers = make(chan struct{}, MaxDHCPWorkers)
+		observer := networkstate.Observer{}
+		for i := range MaxDHCPWorkers + 1 {
+			p := d.Gateways(discoverySnapshot(&observer, uint64(i)), nil)[0].(*discoveredPCP)
+			d.lookup(p.key, p.address)
+			synctest.Wait()
 		}
-	}
-	for range MaxDHCPWorkers {
-		<-platformDHCPWorkers
-	}
-	select {
-	case <-discovery.Changes():
-		t.Fatal("stale generation published DHCP")
-	default:
-	}
-	if options := discovery.lookup(first.key, first.address); len(options.v4) != 0 {
-		t.Fatal("closed discovery")
-	}
+		if len(started) != MaxDHCPWorkers || len(d.workers) != MaxDHCPWorkers {
+			t.Fatal("retired calls must hold capacity until the platform returns")
+		}
+		d.Close()
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		if len(started) != MaxDHCPWorkers || len(d.workers) != 0 || len(d.Changes()) != 0 {
+			t.Fatal("retired work ran, leaked capacity or published a change")
+		}
+	})
 }
+
+func TestDiscoveryQueuesOneLookupPerInterface(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		state := multiInterfaceState()
+		snapshot, _ := (&networkstate.Observer{}).Observe(state, time.Now())
+		release := make(chan struct{})
+		calls := make(chan int, len(state.Routes)+1)
+		d := NewDiscovery(fakeDHCPSource{acquire: func(_ context.Context, address networkstate.Address) (DHCPOptions, error) {
+			calls <- address.InterfaceIndex
+			if address.InterfaceIndex != 9 {
+				<-release
+				return DHCPOptions{}, r.ErrUnavailable
+			}
+			return DHCPOptions{V4: []byte{4, 10, 0, 9, 99}}, nil
+		}})
+		defer d.Close()
+		d.workers = make(chan struct{}, MaxDHCPWorkers)
+		var queued *discoveredPCP
+		for _, gw := range d.Gateways(snapshot, nil) {
+			if p, ok := gw.(*discoveredPCP); ok {
+				queued = p
+				d.lookup(p.key, p.address)
+				synctest.Wait()
+			}
+		}
+		req := request()
+		req.Endpoint.Egress = queued.fallback.Egress
+		req.Endpoint.Local = netip.AddrPortFrom(queued.address.IP, req.Endpoint.Local.Port())
+		checkPCPServer(t, queued, req, "10.0.9.1", true)
+		synctest.Wait()
+		if len(calls) != MaxDHCPWorkers {
+			t.Fatal("a queued lookup bypassed the process limit")
+		}
+		close(release)
+		synctest.Wait()
+		if len(calls) != len(state.Routes) || len(d.Changes()) != 1 {
+			t.Fatalf("platform calls=%d changes=%d", len(calls), len(d.Changes()))
+		}
+		if got := <-d.Changes(); !slices.Equal(got, []r.GatewayNetwork{req.Endpoint.GatewayNetwork()}) {
+			t.Fatalf("unexpected network refresh: %v", got)
+		}
+		checkPCPServer(t, queued, req, "10.0.9.99", false)
+	})
+}
+
 func TestDiscoveryUnavailableDoesNotNotify(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
@@ -171,15 +199,20 @@ func dualStackDiscoverySnapshot(observer *networkstate.Observer) networkstate.Sn
 	return snapshot
 }
 
+func multiInterfaceState() networkstate.State {
+	var state networkstate.State
+	for _, index := range []int{7, 8, 9} {
+		ip := netip.AddrFrom4([4]byte{10, 0, byte(index), 1})
+		state.Addresses = append(state.Addresses, networkstate.Address{IP: ip.Next(), InterfaceIndex: index})
+		state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: index, Family: 4, Gateway: ip})
+	}
+	return state
+}
+
 func TestDiscoveryCoalescesOnlyChangedNetworks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		observer := networkstate.Observer{}
-		var state networkstate.State
-		for _, index := range []int{7, 8, 9} {
-			ip := netip.AddrFrom4([4]byte{10, 0, byte(index), 1})
-			state.Addresses = append(state.Addresses, networkstate.Address{IP: ip.Next(), InterfaceIndex: index})
-			state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: index, Family: 4, Gateway: ip})
-		}
+		state := multiInterfaceState()
 		snapshot, _ := observer.Observe(state, time.Now())
 		d := NewDiscovery(fakeDHCPSource{acquire: func(_ context.Context, address networkstate.Address) (DHCPOptions, error) {
 			// The third interface re-advertises its existing default router.
@@ -286,12 +319,13 @@ func TestDiscoveryChangeDuringDefaultRouterProbe(t *testing.T) {
 	v6 := netip.MustParseAddr("2001:4860::1").As16()
 	mapped := netip.MustParseAddr("192.168.1.9").As16()
 	for _, tc := range []struct {
-		name   string
-		option []byte
-		want   []string
+		name    string
+		option  []byte
+		want    []string
+		windows int
 	}{
-		{"other family keeps fallback progress", v6[:], []string{"192.168.1.1", "NAT-PMP"}},
-		{"new IPv4 server gets a chance", mapped[:], []string{"192.168.1.1", "192.168.1.9", "NAT-PMP"}},
+		{"other family keeps fallback progress", v6[:], []string{"192.168.1.1", "192.168.1.1", "NAT-PMP"}, 1},
+		{"new IPv4 server gets a chance", mapped[:], []string{"192.168.1.1", "192.168.1.1", "192.168.1.9", "192.168.1.9", "NAT-PMP"}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -325,7 +359,7 @@ func TestDiscoveryChangeDuringDefaultRouterProbe(t *testing.T) {
 				a.Reconcile(t.Context(), nil)
 				time.Sleep(r.DefaultHeadStart)
 				start := time.Now()
-				for range len(tc.want) {
+				for range tc.windows + 1 {
 					if !a.Reconcile(t.Context(), nil).FallbackPending {
 						break
 					}
@@ -333,7 +367,7 @@ func TestDiscoveryChangeDuringDefaultRouterProbe(t *testing.T) {
 				if !slices.Equal(attempts, tc.want) || len(a.Facts()) != 1 {
 					t.Fatalf("attempts = %v, want %v and a usable lease", attempts, tc.want)
 				}
-				wantDelay := time.Duration(len(tc.want)-1) * r.DefaultOperationTimeout
+				wantDelay := time.Duration(tc.windows) * r.DefaultOperationTimeout
 				if elapsed := time.Since(start); elapsed != wantDelay {
 					t.Fatalf("NAT-PMP fallback after %s, want %s", elapsed, wantDelay)
 				}

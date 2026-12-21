@@ -19,6 +19,7 @@ type PCP struct {
 	Egress   string
 	Exchange Exchange
 	Nonce    func([]byte) (int, error)
+	Observe  func(r.Event)
 }
 type pcpToken struct {
 	Nonce [12]byte
@@ -26,23 +27,34 @@ type pcpToken struct {
 }
 
 func (p *PCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+	token, err := p.newToken()
+	if err != nil {
+		return r.Lease{}, err
+	}
+	ctx, cancel := pcpWindow(ctx)
+	defer cancel()
+	return p.mapping(ctx, request, r.Lease{Token: token}, leaseMapping)
+}
+
+func (p *PCP) newToken() (pcpToken, error) {
 	token := pcpToken{}
 	nonce := p.Nonce
 	if nonce == nil {
 		nonce = rand.Read
 	}
-	if _, err := nonce(token.Nonce[:]); err != nil {
-		return r.Lease{}, err
-	}
-	return p.mapping(ctx, request, r.Lease{Token: token}, leaseMapping)
+	_, err := nonce(token.Nonce[:])
+	return token, err
 }
+
 func (p *PCP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
 	return p.mapping(ctx, request, lease, leaseMapping)
 }
+
 func (p *PCP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
 	_, err := p.mapping(ctx, request, lease, deleteMapping)
 	return err
 }
+
 func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
@@ -58,6 +70,24 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	if !ok {
 		return r.Lease{}, r.ErrInvalid
 	}
+	body := encodePCPMap(request, token, previous.External, seconds)
+	var response []byte
+	if op == leaseMapping && !previous.External.IsValid() {
+		response, err = p.probe(ctx, request, body)
+	} else {
+		exchange := p.Exchange
+		if exchange == nil {
+			exchange = DatagramExchange
+		}
+		response, err = exchange(ctx, request.Endpoint.Local.Addr(), p.Server, body)
+	}
+	if err != nil {
+		return r.Lease{}, err
+	}
+	return p.acceptMapping(ctx, request, token, op, response)
+}
+
+func encodePCPMap(request r.Request, token pcpToken, suggested netip.AddrPort, seconds uint32) []byte {
 	body := make([]byte, pcpMapLength)
 	body[0] = 2
 	body[1] = 1
@@ -67,21 +97,21 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	copy(body[24:36], token.Nonce[:])
 	body[36] = byte(request.Endpoint.Protocol)
 	binary.BigEndian.PutUint16(body[40:42], request.Endpoint.Local.Port())
-	if op == leaseMapping {
-		if previous.External.IsValid() {
-			binary.BigEndian.PutUint16(body[42:44], previous.External.Port())
-			external := previous.External.Addr().As16()
-			copy(body[44:60], external[:])
-		} else if request.Endpoint.Local.Addr().Is4() {
-			// RFC 6887 §5 & §11.1: IPv4 MAP requests without a known external
-			// address must send the IPv4 all-zeros address (::ffff:0.0.0.0).
-			external := netip.IPv4Unspecified().As16()
-			copy(body[44:60], external[:])
-		}
+	// RFC 6887 §13.3: deletion must clear the suggestion and omit FILTER.
+	if seconds == 0 {
+		return body
 	}
-	// RFC 6887 §13.3: MAP deletion requests (lifetime 0) must not include the
-	// FILTER option; servers return MALFORMED_OPTION if present.
-	if op == leaseMapping && request.Scope.Remote.IsValid() {
+	if suggested.IsValid() {
+		binary.BigEndian.PutUint16(body[42:44], suggested.Port())
+		external := suggested.Addr().As16()
+		copy(body[44:60], external[:])
+	} else if request.Endpoint.Local.Addr().Is4() {
+		// RFC 6887 §5 & §11.1: IPv4 MAP requests without a known external
+		// address must send the IPv4 all-zeros address (::ffff:0.0.0.0).
+		external := netip.IPv4Unspecified().As16()
+		copy(body[44:60], external[:])
+	}
+	if request.Scope.Remote.IsValid() {
 		// FILTER is optional code 3 and precisely preserves the remote restriction.
 		filter := make([]byte, 24)
 		filter[0] = 3
@@ -92,21 +122,17 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 		copy(filter[8:24], remote[:])
 		body = append(body, filter...)
 	}
-	exchange := p.Exchange
-	if exchange == nil {
-		exchange = DatagramExchange
-	}
-	response, err := exchange(ctx, request.Endpoint.Local.Addr(), p.Server, body)
-	if err != nil {
-		return r.Lease{}, err
-	}
+	return body
+}
+
+func (p *PCP) acceptMapping(ctx context.Context, request r.Request, token pcpToken, op mappingOperation, response []byte) (r.Lease, error) {
 	if len(response) < 24 || len(response) > maxDatagram || len(response)%4 != 0 || response[0] != 2 || response[1] != 129 {
 		return r.Lease{}, r.ErrInvalidResponse
 	}
 	if response[3] != 0 {
 		return r.Lease{}, fmt.Errorf("%w: PCP result %d", r.ErrUnavailable, response[3])
 	}
-	if len(response) < pcpMapLength || !bytes.Equal(response[24:36], token.Nonce[:]) || response[36] != body[36] || !bytes.Equal(response[40:42], body[40:42]) {
+	if len(response) < pcpMapLength || !bytes.Equal(response[24:36], token.Nonce[:]) || response[36] != byte(request.Endpoint.Protocol) || binary.BigEndian.Uint16(response[40:42]) != request.Endpoint.Local.Port() {
 		return r.Lease{}, r.ErrInvalidResponse
 	}
 	lifetime := time.Duration(binary.BigEndian.Uint32(response[4:8])) * time.Second
