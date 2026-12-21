@@ -95,7 +95,8 @@ func TestPCPServerAddressSelection(t *testing.T) {
 					return nil, ctx.Err()
 				}
 				start := time.Now()
-				lease, err := p.Create(t.Context(), request())
+				leaseResult := p.Create(t.Context(), request())
+				lease, err := leaseResult.Lease, leaseResult.Err
 				elapsed := time.Since(start)
 				mu.Lock()
 				defer mu.Unlock()
@@ -142,7 +143,8 @@ func TestPCPServerSkipsDelayOnHardFailure(t *testing.T) {
 					}
 				}
 				start := time.Now()
-				lease, err := p.Create(t.Context(), request())
+				leaseResult := p.Create(t.Context(), request())
+				lease, err := leaseResult.Lease, leaseResult.Err
 				if err != nil || lease.GatewayID != provisionedServer(3).String() || time.Since(start) != delay {
 					t.Fatalf("winner=%s elapsed=%v err=%v", lease.GatewayID, time.Since(start), err)
 				}
@@ -185,7 +187,8 @@ func TestPCPServerPromotesLiveAlternate(t *testing.T) {
 					<-ctx.Done()
 					return nil, ctx.Err()
 				}
-				lease, err := p.Create(t.Context(), request())
+				leaseResult := p.Create(t.Context(), request())
+				lease, err := leaseResult.Lease, leaseResult.Err
 				elapsed := time.Since(start)
 				if bSends != 1 || cStart <= bStart {
 					t.Fatalf("B sent %d times, B started at %v, C at %v", bSends, bStart, cStart)
@@ -225,7 +228,8 @@ func TestPCPServerAcceptsGrantDuringRotation(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		lease, err := p.Create(t.Context(), request())
+		leaseResult := p.Create(t.Context(), request())
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil || lease.GatewayID != provisionedServer(2).String() {
 			t.Fatalf("winner=%s err=%v", lease.GatewayID, err)
 		}
@@ -281,7 +285,8 @@ func TestPCPServerOwnsOneMapping(t *testing.T) {
 					}
 					return reply, nil
 				}
-				lease, err := p.Create(t.Context(), request())
+				leaseResult := p.Create(t.Context(), request())
+				lease, err := leaseResult.Lease, leaseResult.Err
 				if len(creates) != int(tc.addresses) {
 					t.Fatalf("unexpected attempts: %v", creates)
 				}
@@ -294,7 +299,8 @@ func TestPCPServerOwnsOneMapping(t *testing.T) {
 				if err != nil || len(deletes) != 0 || lease.GatewayID != provisionedServer(tc.winner).String() {
 					t.Fatalf("winner=%s err=%v deletes=%v creates=%v", lease.GatewayID, err, deletes, creates)
 				}
-				renewed, err := p.Renew(t.Context(), request(), lease)
+				leaseResult = p.Renew(t.Context(), request(), lease)
+				renewed, err := leaseResult.Lease, leaseResult.Err
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -393,7 +399,7 @@ func TestPCPServerAvoidsLastMomentSends(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
 				defer cancel()
 				start := time.Now()
-				if _, err := p.Create(ctx, request()); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != tc.budget || calls != 1 {
+				if err := p.Create(ctx, request()).Err; !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != tc.budget || calls != 1 {
 					t.Fatalf("calls=%d elapsed=%v err=%v", calls, time.Since(start), err)
 				}
 			})

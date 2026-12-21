@@ -48,13 +48,17 @@ func (u *Client) trace(req r.Request, kind string, cause error) {
 	}
 }
 
-func (u *Client) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+func (u *Client) CreationRouter() netip.Addr { return u.Service.Gateway }
+
+func (u *Client) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	external, err := u.probe(ctx, request)
 	if err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
-	lease, _, err := u.install(ctx, request, external)
-	return lease, err
+	plan := reservationPlan{request: request}
+	result, _ := u.install(ctx, &plan, external)
+	result.RejectedPorts = plan.rejected
+	return result
 }
 
 // Probe each WAN connection before choosing where to install the rule.
@@ -134,36 +138,49 @@ func (s Service) supports(local netip.Addr) bool {
 	}
 }
 
-func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
-	var err error
-	if token, ok := lease.Token.(pinholeToken); ok && token.owns(request) {
-		_, err = u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
+// Transport failures keep the normal retry cadence. A missing reply
+// can still hide a write, unlike a failed dial or explicit rejection.
+func renewalWriteFailure(err error) r.LeaseResult {
+	if classifyWrite(err) == writeUncertain {
+		return r.UnconfirmedRenewal(err, r.RetryNormally)
+	}
+	return r.Failed(err)
+}
+
+func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
+	if ownsMapping(request, lease) {
+		return u.renewMapping(ctx, request, lease)
+	}
+	token, ok := lease.Token.(pinholeToken)
+	if !ok || !token.owns(request) {
+		return r.Failed(r.ErrInvalid)
+	}
+	_, err := u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
+	switch {
+	case err == nil:
 		lease.Lifetime = request.Lifetime
-	} else if ownsMapping(request, lease) {
-		lease, err = u.renewMapping(ctx, request, lease)
-	} else {
-		return r.Lease{}, r.ErrInvalid
+		return r.Granted(lease)
+	case reportsMissingEntry(err):
+		return r.Lost(err)
+	case errors.Is(err, r.ErrInvalidResponse):
+		return r.UnconfirmedRenewal(err, r.RetryWithBackoff)
+	default:
+		return renewalWriteFailure(err)
 	}
-	if err == nil {
-		return lease, nil
-	}
-	// IPv4 readback can resolve an empty acknowledgement or prove loss
-	// of ownership. Only a reply still ambiguous after that check needs backoff.
-	if errors.Is(err, r.ErrInvalidResponse) && !errors.Is(err, r.ErrLeaseLost) {
-		err = fmt.Errorf("%w: %w", r.ErrRenewalUnconfirmed, err)
-	}
-	return r.Lease{}, err
 }
 
 func (u *Client) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
 	if token, ok := lease.Token.(pinholeToken); ok && token.owns(request) {
 		_, err := u.call(ctx, request, "DeletePinhole", map[string]string{"UniqueID": token.PinholeID})
+		if confirmsAbsence("DeletePinhole", soapNoPinhole, err) {
+			return nil
+		}
 		return err
 	}
-	if !ownsMapping(request, lease) {
-		return r.ErrInvalid
+	absent, err := u.deleteMapping(ctx, request, lease)
+	if absent {
+		return nil
 	}
-	_, err := u.call(ctx, request, "DeletePortMapping", portArgs(request, lease.External.Port()))
 	return err
 }
 func (u *Client) createPinhole(ctx context.Context, request r.Request) (r.Lease, error) {

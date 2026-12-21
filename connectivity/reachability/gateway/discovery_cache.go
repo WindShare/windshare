@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"net/netip"
 	"slices"
 	"sync"
 
@@ -202,7 +201,7 @@ type discoveredPCP struct {
 	fallback  *PCP
 }
 type discoveredToken struct {
-	server netip.AddrPort
+	router r.RouterSelection
 	token  any
 }
 
@@ -212,32 +211,45 @@ func (p *discoveredPCP) Applicable(request r.Request) bool {
 	return p.fallback.Applicable(request)
 }
 
-func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+func (p *discoveredPCP) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	if err := ctx.Err(); err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
-	if !p.Applicable(request) {
-		return r.Lease{}, r.ErrUnavailable
+	servers, err := p.CreationGroups(request)
+	if err != nil {
+		return r.Failed(err)
 	}
-	router := p.fallback.Server.Addr()
-	catalog := p.discovery.lookup(p.key, p.address)
-	servers := catalog.forRoute(router, p.fallback.Egress)
-	return p.createFrom(ctx, request, servers)
+	return p.CreateOn(ctx, request, r.RouterBatch{Groups: servers})
 }
 
-func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+func (p *discoveredPCP) CreationGroups(request r.Request) ([]r.RouterGroup, error) {
+	if !p.Applicable(request) {
+		return nil, r.ErrUnavailable
+	}
+	catalog := p.discovery.lookup(p.key, p.address)
+	servers := catalog.forRoute(p.fallback.Server.Addr(), p.fallback.Egress)
+	groups := make([]r.RouterGroup, len(servers))
+	for i, server := range servers {
+		groups[i] = server.Addresses
+	}
+	return groups, nil
+}
+
+func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
 	token, ok := lease.Token.(discoveredToken)
 	if !ok {
-		return r.Lease{}, r.ErrInvalid
+		return r.Failed(r.ErrInvalid)
 	}
 	client := *p.fallback
-	client.Server = token.server
+	client.Server = token.router.Server
 	lease.Token = token.token
-	lease, err := client.Renew(ctx, request, lease)
-	if err == nil {
-		lease.Token = discoveredToken{server: client.Server, token: lease.Token}
+	result := client.Renew(ctx, request, lease)
+	result.Router = token.router
+	if result.Status == r.LeaseGranted {
+		token.token = result.Lease.Token
+		result.Lease.Token = token
 	}
-	return lease, err
+	return result
 }
 
 func (p *discoveredPCP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
@@ -246,7 +258,7 @@ func (p *discoveredPCP) Delete(ctx context.Context, request r.Request, lease r.L
 		return r.ErrInvalid
 	}
 	client := *p.fallback
-	client.Server = token.server
+	client.Server = token.router.Server
 	lease.Token = token.token
 	return client.Delete(ctx, request, lease)
 }

@@ -103,7 +103,7 @@ func TestSharedFirewallUsesEachSocketAddressAndStrictFamily(t *testing.T) {
 			if v4Auto.Applicable(req) {
 				t.Fatalf("IPv4 Auto accepted IPv6 request %s", address)
 			}
-			if _, err := v4Auto.Create(t.Context(), req); !errors.Is(err, r.ErrUnavailable) {
+			if err := v4Auto.Create(t.Context(), req).Err; !errors.Is(err, r.ErrUnavailable) {
 				t.Fatalf("IPv4 Auto Create(v6) = %v, want ErrUnavailable", err)
 			}
 			// Standalone Client without custom HTTP rejects cross-family local/gateway.
@@ -111,19 +111,20 @@ func TestSharedFirewallUsesEachSocketAddressAndStrictFamily(t *testing.T) {
 			if _, err := crossClient.call(t.Context(), req, "GetFirewallStatus", nil); !errors.Is(err, errRequestNotSent) || !errors.Is(err, r.ErrUnavailable) {
 				t.Fatalf("cross-family Client.call = %v, want errRequestNotSent+ErrUnavailable", err)
 			}
-			lease, err := auto.Create(t.Context(), req)
+			leaseResult := auto.Create(t.Context(), req)
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil {
 				t.Fatal(err)
 			}
 			other := req
 			other.Endpoint.Protocol = r.TCP
-			if _, err = auto.Renew(t.Context(), other, lease); !errors.Is(err, r.ErrInvalid) {
+			if err = auto.Renew(t.Context(), other, lease).Err; !errors.Is(err, r.ErrInvalid) {
 				t.Fatal(err)
 			}
 			if err = auto.Delete(t.Context(), other, lease); !errors.Is(err, r.ErrInvalid) {
 				t.Fatal(err)
 			}
-			if _, err = auto.Renew(t.Context(), req, lease); err != nil {
+			if err = auto.Renew(t.Context(), req, lease).Err; err != nil {
 				t.Fatal(err)
 			}
 			if err = auto.Delete(t.Context(), req, lease); err != nil {
@@ -145,17 +146,25 @@ func (g *refreshablePCP) Applicable(req r.Request) bool {
 	return req.Endpoint.Local.Addr().Is4() == g.ipv4
 }
 
-func (g *refreshablePCP) Create(_ context.Context, req r.Request) (r.Lease, error) {
-	if !g.available.Load() {
-		return r.Lease{}, r.ErrUnavailable
-	}
+// The DHCP server is independent of the router with the unresolved write.
+func (g *refreshablePCP) CreationRouter() netip.Addr {
 	if g.ipv4 {
-		return r.Lease{External: netip.MustParseAddrPort("8.8.8.8:4000"), Lifetime: req.Lifetime, GatewayID: "dhcp-pcp-v4", ResourceID: "pcp:v4", Kind: "ipv4-mapping"}, nil
+		return netip.MustParseAddr("192.168.1.9")
 	}
-	return r.Lease{External: req.Endpoint.Local, Lifetime: req.Lifetime, GatewayID: "dhcp-pcp", ResourceID: "pcp:1", Kind: "ipv6-pinhole"}, nil
+	return netip.MustParseAddr("fe80::9%7")
 }
 
-func (g *refreshablePCP) Renew(ctx context.Context, req r.Request, _ r.Lease) (r.Lease, error) {
+func (g *refreshablePCP) Create(_ context.Context, req r.Request) r.LeaseResult {
+	if !g.available.Load() {
+		return r.Failed(r.ErrUnavailable)
+	}
+	if g.ipv4 {
+		return r.Granted(r.Lease{External: netip.MustParseAddrPort("8.8.8.8:4000"), Lifetime: req.Lifetime, GatewayID: "dhcp-pcp-v4", ResourceID: "pcp:v4", Kind: "ipv4-mapping"})
+	}
+	return r.Granted(r.Lease{External: req.Endpoint.Local, Lifetime: req.Lifetime, GatewayID: "dhcp-pcp", ResourceID: "pcp:1", Kind: "ipv6-pinhole"})
+}
+
+func (g *refreshablePCP) Renew(ctx context.Context, req r.Request, _ r.Lease) r.LeaseResult {
 	return g.Create(ctx, req)
 }
 
@@ -177,8 +186,8 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 		{"disabled write", false, 1, true, "upnp-firewall-disabled", errFirewallDisabled},
 		{"prohibited", false, 1, true, "upnp-pinhole-prohibited", errInboundPinholeProhibited},
 		{"denied", true, 1, false, "", nil},
-		{"lost response", true, 1, false, "", nil},
-		{"missing handle", true, 1, false, "", nil},
+		{"lost response", false, 1, false, "", nil},
+		{"missing handle", false, 1, false, "", nil},
 		{"accepted", false, 1, false, "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -260,6 +269,14 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 					}) {
 						t.Fatalf("missing upnp-route-cooldown-skipped with %v: %+v", tc.wantPolicyErr, observed)
 					}
+				}
+				// Authority holds uncertain writes until expiry. Only a refusal
+				// is terminal for the entire network generation.
+				held := slices.ContainsFunc(observed, func(e r.Event) bool {
+					return e.Kind == "lease-write-unconfirmed" && e.CreationHold == r.DefaultLeaseTTL && e.GatewayID == native.Gateway.String()
+				})
+				if held != (tc.name == "lost response" || tc.name == "missing handle") {
+					t.Fatalf("unexpected write hold: %+v", observed)
 				}
 				gotSkipped := slices.ContainsFunc(observed, func(e r.Event) bool { return e.Kind == "upnp-terminal-skipped" })
 				if gotSkipped != tc.terminal {
@@ -346,7 +363,7 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 				req := request()
 				req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4500")
 				start := time.Now()
-				_, err := auto.Create(t.Context(), req)
+				err := auto.Create(t.Context(), req).Err
 				<-stopped
 				if !errors.Is(err, tc.wantErr) || !errors.Is(err, r.ErrUnavailable) {
 					t.Fatalf("first Create err = %v, want %v", err, tc.wantErr)
@@ -379,7 +396,7 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 				tcpReq.Endpoint.Protocol = r.TCP
 				writesBeforeCooldown := wan1Writes.Load()
 				start = time.Now()
-				_, err = auto.Create(t.Context(), tcpReq)
+				err = auto.Create(t.Context(), tcpReq).Err
 				if !errors.Is(err, errRouteCooldown) || !errors.Is(err, tc.wantErr) || !errors.Is(err, r.ErrUnavailable) {
 					t.Fatalf("cooldown Create err = %v, want errRouteCooldown+%v", err, tc.wantErr)
 				}
@@ -398,7 +415,8 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 				// After upnpServiceTTL expires, the same route re-probes and can confirm a service.
 				allowPinhole.Store(true)
 				time.Sleep(upnpServiceTTL)
-				lease, err := auto.Create(t.Context(), req)
+				leaseResult := auto.Create(t.Context(), req)
+				lease, err := leaseResult.Lease, leaseResult.Err
 				if err != nil || lease.Token.(autoToken).service.URL != wan1.URL || scans.Load() != 2 {
 					t.Fatalf("post-TTL Create lease=%+v err=%v scans=%d", lease, err, scans.Load())
 				}
@@ -408,7 +426,7 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 				allowPinhole.Store(false)
 				probesBeforeFlip := wan1Probes.Load()
 				writesBeforeFlip := wan1Writes.Load()
-				if _, err = auto.Create(t.Context(), req); !errors.Is(err, tc.wantErr) {
+				if err = auto.Create(t.Context(), req).Err; !errors.Is(err, tc.wantErr) {
 					t.Fatalf("warm flip err = %v, want %v", err, tc.wantErr)
 				}
 				wantWritesAfterFlip := writesBeforeFlip
@@ -418,7 +436,7 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 				if scans.Load() != 2 || wan1Probes.Load() != probesBeforeFlip+1 || wan1Writes.Load() != wantWritesAfterFlip {
 					t.Fatalf("warm flip triggered rediscovery: scans=%d probes=%d writes=%d", scans.Load(), wan1Probes.Load(), wan1Writes.Load())
 				}
-				if _, err = auto.Create(t.Context(), tcpReq); !errors.Is(err, errRouteCooldown) || !errors.Is(err, tc.wantErr) {
+				if err = auto.Create(t.Context(), tcpReq).Err; !errors.Is(err, errRouteCooldown) || !errors.Is(err, tc.wantErr) {
 					t.Fatalf("post-flip cooldown err = %v, want errRouteCooldown+%v", err, tc.wantErr)
 				}
 				if scans.Load() != 2 || wan1Probes.Load() != probesBeforeFlip+1 || wan1Writes.Load() != wantWritesAfterFlip {
@@ -429,7 +447,8 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 				allowPinhole.Store(true)
 				nextGen := req
 				nextGen.Endpoint.Generation++
-				lease, err = auto.Create(t.Context(), nextGen)
+				leaseResult = auto.Create(t.Context(), nextGen)
+				lease, err = leaseResult.Lease, leaseResult.Err
 				if err != nil || lease.Token.(autoToken).service.URL != wan1.URL || scans.Load() != 3 {
 					t.Fatalf("generation switch Create lease=%+v err=%v scans=%d", lease, err, scans.Load())
 				}
@@ -442,6 +461,7 @@ func TestIPv4ConflictVacancyCancelAllowsAuthorityRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		route := testUPnPRoute()
 		var canceledOnce atomic.Bool
+		var installed string
 		probeEntered := make(chan struct{})
 		auto := &Auto{
 			Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
@@ -450,18 +470,23 @@ func TestIPv4ConflictVacancyCancelAllowsAuthorityRetry(t *testing.T) {
 				return nil
 			},
 			HTTP: func(req *http.Request) (*http.Response, error) {
-				action, _ := readSOAPRequest(t, req)
+				action, args := readSOAPRequest(t, req)
+				port := args["NewExternalPort"]
 				switch action {
 				case "AddPortMapping":
-					if !canceledOnce.Load() {
+					if port == "4000" {
 						return soapFailure("718"), nil
 					}
+					installed = port
 					return successfulMapping(req), nil
 				case "GetSpecificPortMappingEntry":
 					if canceledOnce.CompareAndSwap(false, true) {
 						close(probeEntered)
 						<-req.Context().Done()
 						return nil, req.Context().Err()
+					}
+					if port != installed {
+						return soapFailure("714"), nil
 					}
 					return successfulMapping(req), nil
 				default:
@@ -492,7 +517,9 @@ func TestIPv4ConflictVacancyCancelAllowsAuthorityRetry(t *testing.T) {
 		a.Withdraw("long")
 		<-reconcileDone
 		a.Reconcile(t.Context(), nil)
-		if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool { return f.GatewayID == route.gateway.String() }) {
+		if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool {
+			return f.GatewayID == route.gateway.String() && f.External.Port() != req.Endpoint.Local.Port()
+		}) {
 			t.Fatalf("canceled read-only vacancy probe permanently disabled UPnP: %+v", a.Facts())
 		}
 	})
@@ -679,13 +706,14 @@ func TestMultiWANProbeDenialWithInstallStopOperationDoesNotPoisonSecondWAN(t *te
 			},
 		}
 		req := request()
-		if _, err := auto.Create(t.Context(), req); !errors.Is(err, context.DeadlineExceeded) {
+		if err := auto.Create(t.Context(), req).Err; !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("first Create err = %v, want DeadlineExceeded", err)
 		}
 		if auto.cache.isTerminal(route, req) {
 			t.Fatal("WAN1 606 + WAN2 stopOperation poisoned route terminal set")
 		}
-		lease, err := auto.Create(t.Context(), req)
+		leaseResult := auto.Create(t.Context(), req)
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil || lease.Token.(autoToken).service.URL != wan2.URL {
 			t.Fatalf("second Create lease=%+v err=%v, want wan2", lease, err)
 		}

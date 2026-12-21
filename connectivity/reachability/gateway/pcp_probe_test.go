@@ -36,7 +36,8 @@ func TestDiscoverySameRouterRecoversLostPCPRequest(t *testing.T) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(t.Context(), r.DefaultOperationTimeout)
 		defer cancel()
-		lease, err := p.Create(ctx, request())
+		leaseResult := p.Create(ctx, request())
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil || lease.GatewayID != p.fallback.Server.String() {
 			t.Fatal(lease, err)
 		}
@@ -93,7 +94,7 @@ func TestPCPProbeHonorsWithdrawalAndShortDeadline(t *testing.T) {
 				<-ctx.Done()
 				return nil, ctx.Err()
 			}
-			if _, err := p.Create(ctx, request()); ctx.Err() == nil || !errors.Is(err, ctx.Err()) || calls != 1 {
+			if err := p.Create(ctx, request()).Err; ctx.Err() == nil || !errors.Is(err, ctx.Err()) || calls != 1 {
 				t.Fatalf("withdraw=%t calls=%d err=%v", withdraw, calls, err)
 			}
 		})
@@ -136,11 +137,13 @@ func TestPCPAddressBudgetsPreserveServerIdentity(t *testing.T) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(t.Context(), r.DefaultOperationTimeout)
 		defer cancel()
-		lease, err := p.Create(ctx, request())
+		leaseResult := p.Create(ctx, request())
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil || time.Since(start) >= r.DefaultOperationTimeout {
 			t.Fatalf("creation took %s: %v", time.Since(start), err)
 		}
-		lease, err = p.Renew(ctx, request(), lease)
+		leaseResult = p.Renew(ctx, request(), lease)
+		lease, err = leaseResult.Lease, leaseResult.Err
 		if err != nil {
 			t.Fatal(err)
 		}

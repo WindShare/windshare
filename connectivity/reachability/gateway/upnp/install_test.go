@@ -57,14 +57,15 @@ func TestAutoUPnPPinholeFallbackPreservesCachedService(t *testing.T) {
 				}
 				req := request()
 				req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
-				if _, err := auto.Create(t.Context(), req); err != nil {
+				if err := auto.Create(t.Context(), req).Err; err != nil {
 					t.Fatal(err)
 				}
 				if scans.Load() != 1 {
 					t.Fatal("unexpected initial discovery count", scans.Load())
 				}
 				req.Endpoint.Protocol = r.TCP
-				lease, err := auto.Create(t.Context(), req)
+				leaseResult := auto.Create(t.Context(), req)
+				lease, err := leaseResult.Lease, leaseResult.Err
 				want := []string{primary.URL, primary.URL}
 				if tc.fallback {
 					want = append(want, backup.URL)
@@ -76,13 +77,13 @@ func TestAutoUPnPPinholeFallbackPreservesCachedService(t *testing.T) {
 				}
 				req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4001")
 				if tc.fallback {
-					if _, err := auto.Create(t.Context(), req); err != nil {
+					if err := auto.Create(t.Context(), req).Err; err != nil {
 						t.Fatal(err)
 					}
 					want = append(want, backup.URL)
 				}
 				req.Endpoint.Protocol = r.UDP
-				if _, err := auto.Create(t.Context(), req); err != nil || !slices.Equal(writes, append(want, primary.URL)) {
+				if err := auto.Create(t.Context(), req).Err; err != nil || !slices.Equal(writes, append(want, primary.URL)) {
 					t.Fatal("unexpected service selection", writes, err)
 				}
 				if tc.fallback && scans.Load() != 2 {
@@ -160,7 +161,8 @@ func TestAutoUPnPVerifiedCreationFallback(t *testing.T) {
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), r.DefaultOperationTimeout/4)
 				defer cancel()
-				lease, err := auto.Create(ctx, request())
+				leaseResult := auto.Create(ctx, request())
+				lease, err := leaseResult.Lease, leaseResult.Err
 				want := []string{"AddAnyPortMapping"}
 				if tc.wantDelete {
 					want = append(want, "DeletePortMapping")

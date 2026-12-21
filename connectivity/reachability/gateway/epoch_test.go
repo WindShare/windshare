@@ -21,21 +21,25 @@ func TestPCPAndNATPMPRecreateAfterEpochReset(t *testing.T) {
 		binary.BigEndian.PutUint32(response[4:8], epoch)
 		return response, nil
 	}}
-	first, err := pcp.Create(ctx, req)
+	firstResult := pcp.Create(ctx, req)
+	first, err := firstResult.Lease, firstResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := pmp.Create(ctx, req)
+	secondResult := pmp.Create(ctx, req)
+	second, err := secondResult.Lease, secondResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
 	epoch = 1
-	first, err = pcp.Renew(ctx, req, first)
-	if err != nil || !first.ServerRestarted || first.ServerEpoch != 1 {
+	firstResult = pcp.Renew(ctx, req, first)
+	first, err = firstResult.Lease, firstResult.Err
+	if err != nil || firstResult.Restart == nil || first.GrantEpoch != 1 || first.ObservedEpoch() != 1 {
 		t.Fatal(first, err)
 	}
-	second, err = pmp.Renew(ctx, req, second)
-	if err != nil || !second.ServerRestarted || second.ServerEpoch != 1 {
+	secondResult = pmp.Renew(ctx, req, second)
+	second, err = secondResult.Lease, secondResult.Err
+	if err != nil || secondResult.Restart == nil || second.GrantEpoch != 1 || second.ObservedEpoch() != 1 {
 		t.Fatal(second, err)
 	}
 	if err = pcp.Delete(ctx, req, first); err != nil {

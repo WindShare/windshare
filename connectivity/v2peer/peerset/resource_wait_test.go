@@ -234,17 +234,17 @@ func TestRemoteNetworkChangeWakesNextWaveWithoutBypassingBudget(t *testing.T) {
 
 type stubMappedGateway struct{}
 
-func (stubMappedGateway) Create(_ context.Context, _ reachability.Request) (reachability.Lease, error) {
-	return reachability.Lease{
+func (stubMappedGateway) Create(_ context.Context, _ reachability.Request) reachability.LeaseResult {
+	return reachability.Granted(reachability.Lease{
 		External:   netip.MustParseAddrPort("8.8.8.8:4242"),
 		Lifetime:   time.Minute,
 		GatewayID:  "stub",
 		ResourceID: "mapping",
 		Kind:       "pcp",
-	}, nil
+	})
 }
 
-func (g stubMappedGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+func (g stubMappedGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) reachability.LeaseResult {
 	return g.Create(ctx, req)
 }
 

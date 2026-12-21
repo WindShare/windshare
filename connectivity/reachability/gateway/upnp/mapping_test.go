@@ -22,17 +22,18 @@ func foreignMapping() *http.Response {
 
 func TestUPnPAlternateRequiresConfirmedVacancy(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		lookup func() (*http.Response, error)
+		name           string
+		lookup         func() (*http.Response, error)
+		wantRejections int
 	}{
-		{"another local listener", func() (*http.Response, error) { return foreignMapping(), nil }},
-		{"unknown", func() (*http.Response, error) { return nil, io.ErrUnexpectedEOF }},
-		{"denied", func() (*http.Response, error) { return soapFailure("606"), nil }},
+		{"another local listener", func() (*http.Response, error) { return foreignMapping(), nil }, 2},
+		{"unknown", func() (*http.Response, error) { return nil, io.ErrUnexpectedEOF }, 1},
+		{"denied", func() (*http.Response, error) { return soapFailure("606"), nil }, 1},
 		{"contradictory status", func() (*http.Response, error) {
 			resp := soapFailure("714")
 			resp.StatusCode = http.StatusOK
 			return resp, nil
-		}},
+		}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var actions []string
@@ -54,7 +55,11 @@ func TestUPnPAlternateRequiresConfirmedVacancy(t *testing.T) {
 					return nil, nil
 				}
 			}}
-			_, err := client.Create(t.Context(), request())
+			result := client.Create(t.Context(), request())
+			if len(result.RejectedPorts) != tc.wantRejections || result.Outstanding != nil {
+				t.Fatal("probe confused occupation, read failure or pending write", result)
+			}
+			err := result.Err
 			if err == nil || !slices.Equal(actions, []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}) {
 				t.Fatal(actions, err)
 			}
@@ -120,7 +125,8 @@ func TestAutoUPnPUnsentCreation(t *testing.T) {
 					}
 				},
 			}
-			lease, err := auto.Create(ctx, req)
+			leaseResult := auto.Create(ctx, req)
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if attempts != 1 {
 				t.Fatal("primary creation attempts", attempts)
 			}
@@ -187,7 +193,8 @@ func TestAutoUPnPReconcilesUncertainFixedPort(t *testing.T) {
 					}
 				},
 			}
-			lease, err := auto.Create(t.Context(), request())
+			leaseResult := auto.Create(t.Context(), request())
+			lease, err := leaseResult.Lease, leaseResult.Err
 			want := []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}
 			if tc.wantDelete {
 				want = append(want, "DeletePortMapping")
@@ -242,20 +249,22 @@ func TestUPnPUnconfirmedRenewalRequiresFreshEvidence(t *testing.T) {
 				}
 				return successfulMapping(req), nil
 			}}
-			lease, err := client.Create(t.Context(), request())
+			leaseResult := client.Create(t.Context(), request())
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil {
 				t.Fatal(err)
 			}
 			actions = nil
-			renewed, err := client.Renew(t.Context(), request(), lease)
+			renewedResult := client.Renew(t.Context(), request(), lease)
+			renewed, err := renewedResult.Lease, renewedResult.Err
 			want := []string{"AddPortMapping", "GetSpecificPortMappingEntry"}
 			if tc.wantDelete {
 				want = append(want, "DeletePortMapping")
 			}
-			if current == "" || current == previous || !slices.Equal(actions, want) || (err == nil) != tc.wantRenew || errors.Is(err, r.ErrLeaseLost) != tc.wantLost {
+			if current == "" || current == previous || !slices.Equal(actions, want) || (err == nil) != tc.wantRenew || (renewedResult.Status == r.LeaseLost) != tc.wantLost {
 				t.Fatal(actions, renewed, err)
 			}
-			if errors.Is(err, r.ErrRenewalUnconfirmed) != (!tc.wantRenew && !tc.wantLost) {
+			if (renewedResult.Retry == r.RetryWithBackoff) != (!tc.wantRenew && !tc.wantLost) {
 				t.Fatal("renewal classification ignored the readback", err)
 			}
 			if tc.wantRenew && (renewed.External != lease.External || renewed.Lifetime != 90*time.Second) {
@@ -390,13 +399,14 @@ func TestUPnPAcknowledgedRenewalCleanup(t *testing.T) {
 				}
 				return successfulMapping(req), nil
 			}}
-			lease, err := gateway.Create(t.Context(), request())
+			leaseResult := gateway.Create(t.Context(), request())
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil {
 				t.Fatal(err)
 			}
 			renewing = true
 			actions = nil
-			_, err = gateway.Renew(t.Context(), request(), lease)
+			err = gateway.Renew(t.Context(), request(), lease).Err
 			want := []string{"AddPortMapping", "GetSpecificPortMappingEntry"}
 			if tc.wantDelete {
 				want = append(want, "DeletePortMapping")
@@ -464,7 +474,8 @@ func TestUPnPMappingReadback(t *testing.T) {
 				}
 				return successfulMapping(req), nil
 			}}
-			lease, err := gateway.Create(t.Context(), request())
+			leaseResult := gateway.Create(t.Context(), request())
+			lease, err := leaseResult.Lease, leaseResult.Err
 			want := []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}
 			if tc.wantDelete {
 				want = append(want, "DeletePortMapping")
@@ -493,7 +504,7 @@ func TestUPnPRejectsUnownedLeaseOperations(t *testing.T) {
 		mappingToken{endpoint: tcp, port: 4000, issuedMarker: "different-protocol"},
 	} {
 		lease := r.Lease{External: netip.MustParseAddrPort("8.8.8.8:4000"), Token: token}
-		if _, err := client.Renew(t.Context(), request(), lease); !errors.Is(err, r.ErrInvalid) {
+		if err := client.Renew(t.Context(), request(), lease).Err; !errors.Is(err, r.ErrInvalid) {
 			t.Fatal(err)
 		}
 		if err := client.Delete(t.Context(), request(), lease); !errors.Is(err, r.ErrInvalid) {
@@ -533,7 +544,11 @@ func TestUPnPAlternatePortRequiresItsOwnWrite(t *testing.T) {
 				return nil, nil
 			}
 		}}
-		lease, err := client.Create(t.Context(), request())
+		leaseResult := client.Create(t.Context(), request())
+		lease, err := leaseResult.Lease, leaseResult.Err
+		if len(leaseResult.RejectedPorts) != 1 || leaseResult.RejectedPorts[0].ExternalPort != 4000 || (leaseResult.Outstanding != nil) == echoCurrent {
+			t.Fatal("lost preferred rejection or confused it with alternate write evidence", leaseResult)
+		}
 		if alternate == "" || original == alternate || (err == nil) != echoCurrent || lease.External.IsValid() != echoCurrent {
 			t.Fatal(echoCurrent, lease, err)
 		}
@@ -587,21 +602,20 @@ func TestUPnPUnconfirmedRenewalWithOmittedOrRewrittenDescription(t *testing.T) {
 				}
 				return successfulMapping(req), nil
 			}}
-			lease, err := client.Create(t.Context(), request())
+			leaseResult := client.Create(t.Context(), request())
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil {
 				t.Fatal(err)
 			}
 			renewing = true
 			actions = nil
-			_, err = client.Renew(t.Context(), request(), lease)
+			renewedResult := client.Renew(t.Context(), request(), lease)
+			err = renewedResult.Err
 			if !slices.Equal(actions, []string{"AddPortMapping", "GetSpecificPortMappingEntry"}) {
 				t.Fatal("unexpected actions", actions)
 			}
-			if errors.Is(err, r.ErrLeaseLost) != tc.wantLost {
-				t.Fatalf("ErrLeaseLost=%v want %v (err=%v)", errors.Is(err, r.ErrLeaseLost), tc.wantLost, err)
-			}
-			if errors.Is(err, r.ErrRenewalUnconfirmed) != !tc.wantLost {
-				t.Fatalf("ErrRenewalUnconfirmed=%v want %v (err=%v)", errors.Is(err, r.ErrRenewalUnconfirmed), !tc.wantLost, err)
+			if (renewedResult.Status == r.LeaseLost) != tc.wantLost || (renewedResult.Retry == r.RetryWithBackoff) == tc.wantLost {
+				t.Fatalf("status=%v wantLost=%v (err=%v)", renewedResult.Status, tc.wantLost, err)
 			}
 		})
 	}

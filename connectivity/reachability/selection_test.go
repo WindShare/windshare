@@ -17,12 +17,12 @@ func (g *scopedGateway) Applicable(req Request) bool { return g.applicable(req) 
 
 func TestIPv4FallbackDoesNotWaitForSlowIPv6(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		first := &fakeGateway{create: func(ctx context.Context, req Request) (Lease, error) {
+		first := &fakeGateway{create: func(ctx context.Context, req Request) LeaseResult {
 			if req.Endpoint.Local.Addr().Is6() {
 				<-ctx.Done()
-				return Lease{}, ctx.Err()
+				return Failed(ctx.Err())
 			}
-			return Lease{}, ErrUnavailable
+			return Failed(ErrUnavailable)
 		}}
 		v4 := &scopedGateway{applicable: func(req Request) bool {
 			return req.Endpoint.Local.Addr().Is4()
@@ -54,7 +54,7 @@ func TestIPv4FallbackDoesNotWaitForSlowIPv6(t *testing.T) {
 
 func TestLongGatewayPlanYieldsAndResumes(t *testing.T) {
 	now := time.Now()
-	bad := &fakeGateway{create: func(context.Context, Request) (Lease, error) { return Lease{}, ErrUnavailable }}
+	bad := &fakeGateway{create: func(context.Context, Request) LeaseResult { return Failed(ErrUnavailable) }}
 	good := &fakeGateway{}
 	var plan []Gateway
 	for range maxStepsPerPass {
@@ -77,9 +77,9 @@ func TestLongGatewayPlanYieldsAndResumes(t *testing.T) {
 
 func TestSlowGatewayYieldsPassWithoutCompoundingTimeouts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		slow := &fakeGateway{create: func(ctx context.Context, _ Request) (Lease, error) {
+		slow := &fakeGateway{create: func(ctx context.Context, _ Request) LeaseResult {
 			<-ctx.Done()
-			return Lease{}, ctx.Err()
+			return Failed(ctx.Err())
 		}}
 		good := &fakeGateway{}
 		a := New(Config{Gateways: []Gateway{slow, slow, good}})

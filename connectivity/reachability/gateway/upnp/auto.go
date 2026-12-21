@@ -59,6 +59,8 @@ type autoToken struct {
 	token   any
 }
 
+func (a *Auto) CreationRouter() netip.Addr { return a.Gateway }
+
 func (a *Auto) Applicable(request r.Request) bool {
 	if request.Endpoint.Egress != a.Egress {
 		return false
@@ -90,75 +92,72 @@ const (
 	createOutcomeCooldown
 )
 
-func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+func (a *Auto) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	if err := ctx.Err(); err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	if !a.Applicable(request) {
-		return r.Lease{}, r.ErrUnavailable
+		return r.Failed(r.ErrUnavailable)
 	}
 	local := request.Endpoint.Local.Addr()
 	route := a.routeFor(request)
 	if a.cache.isTerminal(route, request) {
 		a.trace(request, "upnp-terminal-skipped", r.ErrUnavailable)
-		return r.Lease{}, r.ErrUnavailable
+		return r.Failed(r.ErrUnavailable)
 	}
 	candidates, err := a.cache.open(route, local, request.Endpoint.Protocol)
 	if err != nil {
 		if errors.Is(err, errRouteCooldown) {
 			a.trace(request, "upnp-route-cooldown-skipped", err)
 		}
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	defer candidates.close()
 	operation, cancel := context.WithTimeout(ctx, r.DefaultOperationTimeout)
 	defer cancel()
 	selection := a.selection(operation, candidates, request)
-	lease, outcome, err := selection.create(operation)
-	if err != nil {
-		switch outcome {
-		case createOutcomeTerminal:
-			a.cache.markTerminal(route, request)
-		case createOutcomeCooldown:
-			a.cache.markCooldown(route, err)
-		}
+	plan := reservationPlan{request: request}
+	result, outcome := selection.install(operation, &plan)
+	switch outcome {
+	case createOutcomeTerminal:
+		a.cache.markTerminal(route, request)
+	case createOutcomeCooldown:
+		a.cache.markCooldown(route, result.Err)
 	}
-	return lease, err
+	result.RejectedPorts = plan.rejected
+	return result
 }
 
-func (s *upnpSelection) create(operation context.Context) (r.Lease, createOutcome, error) {
-	request, candidates := s.request, s.candidates
+func (s *upnpSelection) install(operation context.Context, plan *reservationPlan) (r.LeaseResult, createOutcome) {
+	candidates := s.candidates
 	var last error
 	for {
 		result, err := s.next(operation)
 		if err != nil {
-			return r.Lease{}, createOutcomeNone, cmp.Or(operation.Err(), last, err)
+			return r.Failed(s.failure(operation, last, err)), createOutcomeNone
 		}
 		if result.err != nil {
 			if err := operation.Err(); err != nil {
-				return r.Lease{}, createOutcomeNone, err
+				return r.Failed(err), createOutcomeNone
 			}
 			if isFirewallPolicyStop(result.err) {
-				// Deterministic router policy replies (FirewallEnabled=0 or
-				// InboundPinholeAllowed=0) settle this route without waiting
-				// out the rest of ssdpWindow or probing other WAN services.
-				return r.Lease{}, createOutcomeCooldown, result.err
+				return r.Failed(result.err), createOutcomeCooldown
 			}
 			last = s.rejectProbe(result)
 			continue
 		}
 		client := result.client
-		lease, fallback, err := client.install(operation, request, result.external)
-		if err != nil {
-			if outcome, stop := s.rejectInstall(operation, client, fallback, err); stop != nil {
-				return r.Lease{}, outcome, stop
-			}
-			last = err
-			continue
+		outcome, fallback := client.install(operation, plan, result.external)
+		if outcome.Status == r.LeaseGranted {
+			candidates.confirm(client.Service)
+			outcome.Lease.Token = autoToken{service: client.Service, token: outcome.Lease.Token}
+			return outcome, createOutcomeNone
 		}
-		candidates.confirm(client.Service)
-		lease.Token = autoToken{service: client.Service, token: lease.Token}
-		return lease, createOutcomeNone, nil
+		if decision, stop := s.rejectInstall(operation, client, fallback, outcome.Err); stop != nil {
+			outcome.Err = stop
+			return outcome, decision
+		}
+		last = outcome.Err
 	}
 }
 
@@ -206,17 +205,32 @@ func (s *upnpSelection) rejectInstall(operation context.Context, client *Client,
 	return createOutcomeNone, nil
 }
 
-func (a *Auto) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+func (s *upnpSelection) failure(ctx context.Context, last, discovery error) error {
+	if ctx.Err() != nil || last == nil {
+		return cmp.Or(ctx.Err(), discovery)
+	}
+	// Report discovery noise separately so the selected WAN's SOAP
+	// diagnostic remains available to the caller.
+	if report, ok := errors.AsType[*descriptionReport](discovery); ok && report.failed > 0 && s.auto.Observe != nil {
+		s.auto.Observe(r.Event{
+			Kind: "upnp-description-failures", Endpoint: s.request.Endpoint, Scope: s.request.Scope,
+			GatewayID: s.auto.Gateway.String(), Error: report,
+		})
+	}
+	return last
+}
+
+func (a *Auto) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
 	token, ok := lease.Token.(autoToken)
 	if !ok {
-		return r.Lease{}, r.ErrInvalid
+		return r.Failed(r.ErrInvalid)
 	}
 	lease.Token = token.token
-	renewed, err := a.client(token.service).Renew(ctx, request, lease)
-	if err == nil {
-		renewed.Token = autoToken{service: token.service, token: renewed.Token}
+	renewed := a.client(token.service).Renew(ctx, request, lease)
+	if renewed.Status == r.LeaseGranted {
+		renewed.Lease.Token = autoToken{service: token.service, token: renewed.Lease.Token}
 	}
-	return renewed, err
+	return renewed
 }
 
 func (a *Auto) Delete(ctx context.Context, request r.Request, lease r.Lease) error {

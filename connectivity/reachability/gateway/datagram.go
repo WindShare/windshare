@@ -4,6 +4,7 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -12,6 +13,10 @@ import (
 const controlPort = 5351
 const maxDatagram = 1100
 
+// Only a failed dial or send rules out a write. A canceled read can race
+// the gateway applying the datagram, including during shutdown.
+var errDatagramNotSent = errors.New("gateway datagram not sent")
+
 type Exchange func(context.Context, netip.Addr, netip.AddrPort, []byte) ([]byte, error)
 
 // DatagramExchange uses a connected UDP socket so replies from a different
@@ -19,7 +24,7 @@ type Exchange func(context.Context, netip.Addr, netip.AddrPort, []byte) ([]byte,
 func DatagramExchange(ctx context.Context, local netip.Addr, server netip.AddrPort, request []byte) ([]byte, error) {
 	conn, err := dialDatagram(ctx, local, server)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(errDatagramNotSent, err)
 	}
 	return exchangeAndClose(ctx, conn, request)
 }
@@ -55,12 +60,12 @@ func closeOnCancel(ctx context.Context, conn io.Closer) func() {
 
 func sendDatagram(ctx context.Context, conn io.ReadWriter, request []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, errors.Join(errDatagramNotSent, err)
 	}
 	// The authority retries a canceled probe for surviving demand, but
 	// advances to another gateway on an independent network failure.
 	if _, err := conn.Write(request); err != nil {
-		return nil, cmp.Or(ctx.Err(), err)
+		return nil, errors.Join(errDatagramNotSent, cmp.Or(ctx.Err(), err))
 	}
 	response := make([]byte, maxDatagram+1)
 	n, err := conn.Read(response)

@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+
 	"strconv"
 	"strings"
 	"sync"
@@ -21,11 +23,11 @@ import (
 )
 
 const (
-	ssdpIPv4            = "239.255.255.250:1900"
-	ssdpIPv6            = "[FF02::C]:1900"
-	ssdpSearch          = "M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:"
-	ssdpWindow          = time.Second
-	ssdpRetryDelay      = 250 * time.Millisecond
+	ssdpIPv4               = "239.255.255.250:1900"
+	ssdpIPv6               = "[FF02::C]:1900"
+	ssdpSearch             = "M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:"
+	ssdpWindow             = time.Second
+	ssdpRetryDelay         = 250 * time.Millisecond
 	maxDiscoveryReplies    = 16
 	maxDescriptionURLs     = 3
 	maxSSDPPacket          = 4096
@@ -89,6 +91,16 @@ type descriptionResult struct {
 	err      error
 }
 
+type descriptionReport struct {
+	fetched, failed, unsupported int
+	cause                        error
+}
+
+func (d *descriptionReport) Error() string {
+	return fmt.Sprintf("UPnP discovery (descriptions=%d failed=%d unsupported=%d): %v", d.fetched, d.failed, d.unsupported, d.cause)
+}
+func (d *descriptionReport) Unwrap() error { return d.cause }
+
 // A slow description must not block receiving another IGD's reply or
 // retransmitting within MX. Each distinct location starts at most one GET.
 // Only this goroutine publishes, so consumers observe whole descriptions.
@@ -109,12 +121,13 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 	locations := make(chan string, maxDescriptionURLs)
 	results := make(chan descriptionResult, maxDescriptionURLs)
 	var scanCompleted bool
-	var scanErr, last error
+	var scanErr error
 	workers.Go(func() {
 		scanCompleted, scanErr = scanLocations(work, conn, route, locations, observe)
 		close(locations)
 	})
-	pending := 0
+	var pending, fetched, unsupported int
+	var failures []error
 	matched := false
 	for locations != nil || pending > 0 {
 		select {
@@ -126,28 +139,36 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 				continue
 			}
 			pending++
+			fetched++
 			workers.Go(func() {
 				services, err := route.description(work, location, do)
 				results <- descriptionResult{services, err}
 			})
 		case result := <-results:
 			pending--
-			if result.err != nil {
-				last = result.err
-			} else if len(result.services) != 0 && ctx.Err() == nil {
-				if route.hasMatch(result.services) {
-					matched = true
-				}
+			switch {
+			case result.err != nil:
+				failures = append(failures, result.err)
+			case len(result.services) == 0:
+				unsupported++
+			case ctx.Err() == nil:
+				matched = matched || route.hasMatch(result.services)
 				if publish(result.services) {
 					return nil
 				}
 			}
 		}
 	}
-	if ctx.Err() == nil && last == nil && scanErr == nil && scanCompleted && !matched {
+	if ctx.Err() == nil && len(failures) == 0 && scanErr == nil && scanCompleted && !matched {
 		return errDiscoveryEmpty
 	}
-	return cmp.Or(ctx.Err(), last, scanErr, r.ErrUnavailable)
+	if ctx.Err() != nil || fetched == 0 {
+		return cmp.Or(ctx.Err(), scanErr, r.ErrUnavailable)
+	}
+	// Concurrent completions have no meaningful last error. Preserve all
+	// bounded failures so a later 404 cannot obscure an invalid description.
+	cause := cmp.Or(errors.Join(failures...), scanErr, r.ErrUnavailable)
+	return &descriptionReport{fetched: fetched, failed: len(failures), unsupported: unsupported, cause: cause}
 }
 
 // Both targets and the one retransmission share the same MX window, reply
@@ -332,11 +353,15 @@ func (route upnpRoute) description(ctx context.Context, location string, do HTTP
 	}
 	response, err := do(req)
 	if err != nil {
+		// Description URLs come from the network and can carry private query data.
+		if requestErr, ok := errors.AsType[*url.Error](err); ok {
+			return nil, requestErr.Err
+		}
 		return nil, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: UPnP description HTTP %d", r.ErrUnavailable, response.StatusCode)
+		return nil, fmt.Errorf("UPnP description HTTP %d: %w", response.StatusCode, r.ErrUnavailable)
 	}
 	return ParseDescription(response.Body, location, route.gateway, route.egress)
 }

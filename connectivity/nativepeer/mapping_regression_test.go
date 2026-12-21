@@ -16,10 +16,10 @@ import (
 
 type pinholeGateway struct{ mappedGateway }
 
-func (g *pinholeGateway) Create(_ context.Context, request reachability.Request) (reachability.Lease, error) {
-	return reachability.Lease{External: request.Endpoint.Local, Lifetime: time.Minute, GatewayID: "fake", ResourceID: "pinhole", Kind: "pcp"}, nil
+func (g *pinholeGateway) Create(_ context.Context, request reachability.Request) reachability.LeaseResult {
+	return reachability.Granted(reachability.Lease{External: request.Endpoint.Local, Lifetime: time.Minute, GatewayID: "fake", ResourceID: "pinhole", Kind: "pcp"})
 }
-func (g *pinholeGateway) Renew(ctx context.Context, request reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+func (g *pinholeGateway) Renew(ctx context.Context, request reachability.Request, _ reachability.Lease) reachability.LeaseResult {
 	return g.Create(ctx, request)
 }
 
@@ -119,19 +119,19 @@ type dualStackGateway struct {
 	releaseIPv6 chan struct{}
 }
 
-func (g *dualStackGateway) Create(ctx context.Context, req reachability.Request) (reachability.Lease, error) {
+func (g *dualStackGateway) Create(ctx context.Context, req reachability.Request) reachability.LeaseResult {
 	if req.Endpoint.Local.Addr().Is4() {
 		return g.mappedGateway.Create(ctx, req)
 	}
 	select {
 	case <-ctx.Done():
-		return reachability.Lease{}, ctx.Err()
+		return reachability.Failed(ctx.Err())
 	case <-g.releaseIPv6:
 		return (&pinholeGateway{}).Create(ctx, req)
 	}
 }
 
-func (g *dualStackGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+func (g *dualStackGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) reachability.LeaseResult {
 	return g.Create(ctx, req)
 }
 
@@ -277,7 +277,7 @@ type pinholeFirstGateway struct {
 	releaseIPv4TCP chan struct{}
 }
 
-func (g *pinholeFirstGateway) Create(ctx context.Context, req reachability.Request) (reachability.Lease, error) {
+func (g *pinholeFirstGateway) Create(ctx context.Context, req reachability.Request) reachability.LeaseResult {
 	if req.Endpoint.Local.Addr().Is6() {
 		return (&pinholeGateway{}).Create(ctx, req)
 	}
@@ -287,13 +287,13 @@ func (g *pinholeFirstGateway) Create(ctx context.Context, req reachability.Reque
 	}
 	select {
 	case <-ctx.Done():
-		return reachability.Lease{}, ctx.Err()
+		return reachability.Failed(ctx.Err())
 	case <-wait:
 		return g.mappedGateway.Create(ctx, req)
 	}
 }
 
-func (g *pinholeFirstGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+func (g *pinholeFirstGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) reachability.LeaseResult {
 	return g.Create(ctx, req)
 }
 
@@ -303,17 +303,17 @@ type staggeredDualStackGateway struct {
 	secondIP   netip.Addr
 }
 
-func (g *staggeredDualStackGateway) Create(ctx context.Context, req reachability.Request) (reachability.Lease, error) {
+func (g *staggeredDualStackGateway) Create(ctx context.Context, req reachability.Request) reachability.LeaseResult {
 	if req.Endpoint.Local.Addr() == g.secondIP {
 		select {
 		case <-ctx.Done():
-			return reachability.Lease{}, ctx.Err()
+			return reachability.Failed(ctx.Err())
 		case <-g.secondIPv6:
 		}
 	}
 	return g.dualStackGateway.Create(ctx, req)
 }
 
-func (g *staggeredDualStackGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+func (g *staggeredDualStackGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) reachability.LeaseResult {
 	return g.Create(ctx, req)
 }

@@ -78,6 +78,11 @@ func classifyWrite(err error) writeOutcome {
 	return writeUncertain
 }
 
+func reportsMissingEntry(err error) bool {
+	f, ok := errors.AsType[*SOAPFault](err)
+	return ok && f.reportsMissingEntry()
+}
+
 func (f *SOAPFault) reportsMissingEntry() bool {
 	return (f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping) ||
 		(f.Action == "UpdatePinhole" && f.Code == soapNoPinhole)
@@ -86,9 +91,13 @@ func (f *SOAPFault) reportsMissingEntry() bool {
 // A contradictory HTTP 200 fault can retire a lease, but cannot authorize
 // a new write on this or another WAN service.
 func confirmsMappingAbsent(err error) bool {
+	return confirmsAbsence("GetSpecificPortMappingEntry", soapNoMapping, err)
+}
+
+func confirmsAbsence(action string, code uint16, err error) bool {
 	f, ok := errors.AsType[*SOAPFault](err)
 	return ok && f.StatusCode == http.StatusInternalServerError &&
-		f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping
+		f.Action == action && f.Code == code
 }
 
 func (f *SOAPFault) Unwrap() error {

@@ -53,7 +53,7 @@ func TestUPnPRejectsAmbiguousWriteResponses(t *testing.T) {
 					return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 				},
 			}
-			_, err := auto.Create(t.Context(), request())
+			err := auto.Create(t.Context(), request()).Err
 			if _, ok := errors.AsType[*SOAPFault](err); ok || err == nil || writes != 1 {
 				t.Fatal(writes, err)
 			}
@@ -98,7 +98,7 @@ func TestUPnPNamespacedFaultAndFallbackObservation(t *testing.T) {
 		},
 	}
 	req := request()
-	if _, err := auto.Create(t.Context(), req); err != nil {
+	if err := auto.Create(t.Context(), req).Err; err != nil {
 		t.Fatal(err)
 	}
 	if len(events) != 1 || events[0].Kind != "upnp-add-port-fallback" || events[0].Endpoint != req.Endpoint ||
@@ -419,11 +419,12 @@ func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
 				return nil, nil
 			}
 		}}
-		lease, err := client.Create(t.Context(), request())
+		leaseResult := client.Create(t.Context(), request())
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil || lease.External.String() != "8.8.8.8:54321" {
 			t.Fatalf("lease=%v err=%v", lease, err)
 		}
-		if _, err := client.Renew(t.Context(), request(), lease); err != nil {
+		if err := client.Renew(t.Context(), request(), lease).Err; err != nil {
 			t.Fatalf("renew err=%v", err)
 		}
 		if err := client.Delete(t.Context(), request(), lease); err != nil || deletes != 1 {
@@ -450,11 +451,12 @@ func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
 				return nil, nil
 			}
 		}}
-		lease, err := client.Create(t.Context(), request())
+		leaseResult := client.Create(t.Context(), request())
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil || lease.External.String() != "8.8.8.8:4000" {
 			t.Fatalf("lease=%v err=%v", lease, err)
 		}
-		if _, err := client.Renew(t.Context(), request(), lease); err != nil {
+		if err := client.Renew(t.Context(), request(), lease).Err; err != nil {
 			t.Fatalf("renew err=%v", err)
 		}
 		if err := client.Delete(t.Context(), request(), lease); err != nil || deletes != 1 {
@@ -493,7 +495,8 @@ func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
 				}
 			},
 		}
-		lease, err := auto.Create(t.Context(), request())
+		leaseResult := auto.Create(t.Context(), request())
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil || !deletedPrimary || lease.Token.(autoToken).service.URL != backup.URL {
 			t.Fatalf("lease=%v deletedPrimary=%v err=%v", lease, deletedPrimary, err)
 		}
@@ -523,11 +526,12 @@ func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
 				return nil, nil
 			}
 		}}
-		lease, err := client.Create(t.Context(), request())
+		leaseResult := client.Create(t.Context(), request())
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil || lease.External.String() != "8.8.8.8:54321" {
 			t.Fatalf("lease=%v err=%v", lease, err)
 		}
-		if _, err := client.Renew(t.Context(), request(), lease); err != nil {
+		if err := client.Renew(t.Context(), request(), lease).Err; err != nil {
 			t.Fatalf("renew err=%v", err)
 		}
 		if err := client.Delete(t.Context(), request(), lease); err != nil || deletes != 1 {

@@ -44,7 +44,8 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 		used = append(used, server.Addr())
 		return pcpResponse(body), nil
 	}
-	lease, err := client.Create(context.Background(), request())
+	leaseResult := client.Create(context.Background(), request())
+	lease, err := leaseResult.Lease, leaseResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,14 +59,16 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cache completion not observed")
 	}
-	lease, err = client.Create(context.Background(), request())
+	leaseResult = client.Create(context.Background(), request())
+	lease, err = leaseResult.Lease, leaseResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
 	if used[1].String() != "192.168.1.9" {
 		t.Fatal("DHCP precedence", used)
 	}
-	lease, err = client.Renew(context.Background(), request(), lease)
+	leaseResult = client.Renew(context.Background(), request(), lease)
+	lease, err = leaseResult.Lease, leaseResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,14 +78,14 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 	if used[2].String() != "192.168.1.9" || used[3].String() != "192.168.1.9" {
 		t.Fatal("renewal changed server")
 	}
-	if _, err = client.Renew(context.Background(), request(), r.Lease{}); err == nil {
+	if err = client.Renew(context.Background(), request(), r.Lease{}).Err; err == nil {
 		t.Fatal("bad token")
 	}
 	if err = client.Delete(context.Background(), request(), r.Lease{}); err == nil {
 		t.Fatal("bad token")
 	}
 	option[0] = 0
-	if _, err := client.Create(t.Context(), request()); err != nil || used[4].String() != "192.168.1.9" {
+	if err := client.Create(t.Context(), request()).Err; err != nil || used[4].String() != "192.168.1.9" {
 		t.Fatal("platform buffer mutated cached servers", used, err)
 	}
 }
@@ -309,7 +312,7 @@ func checkPCPServer(t *testing.T, client *discoveredPCP, req r.Request, want str
 		}
 		return response, nil
 	}
-	_, err := client.Create(t.Context(), req)
+	err := client.Create(t.Context(), req).Err
 	if (err != nil) != fail || !slices.Equal(used, []netip.Addr{netip.MustParseAddr(want)}) {
 		t.Fatalf("servers = %v, err = %v, want only %s, failure = %t", used, err, want, fail)
 	}

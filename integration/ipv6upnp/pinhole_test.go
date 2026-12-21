@@ -160,8 +160,9 @@ func openFirewall(t *testing.T, local netip.AddrPort) {
 		}
 		req := r.Request{Endpoint: r.Endpoint{Generation: snapshot.GenerationID(), Egress: auto.Egress, Local: local, Protocol: r.UDP}, Lifetime: time.Minute}
 		t.Logf("discover from %s via %s, control from %s", auto.DiscoveryLocal, auto.Gateway, local.Addr())
-		lease, err := auto.Create(ctx, req)
-		check(t, err)
+		result := auto.Create(ctx, req)
+		check(t, result.Err)
+		lease := result.Lease
 		t.Cleanup(func() {
 			cleanup, stop := context.WithTimeout(context.Background(), timeout)
 			defer stop()
@@ -170,8 +171,7 @@ func openFirewall(t *testing.T, local netip.AddrPort) {
 		if lease.External != local || lease.Kind != "ipv6-pinhole" {
 			t.Fatal(lease)
 		}
-		_, err = auto.Renew(ctx, req, lease)
-		check(t, err)
+		check(t, auto.Renew(ctx, req, lease).Err)
 		return
 	}
 	t.Fatal("no IPv6 UPnP route", snapshot.Routes(), snapshot.Addresses())

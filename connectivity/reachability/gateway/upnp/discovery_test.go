@@ -52,14 +52,15 @@ func TestAutoUPnPConcurrentEndpointsShareOnlyDiscovery(t *testing.T) {
 		}
 		leader, cancel := context.WithCancel(t.Context())
 		first := make(chan error, 1)
-		go func() { _, err := client.Create(leader, request()); first <- err }()
+		go func() { err := client.Create(leader, request()).Err; first <- err }()
 		synctest.Wait()
 		followers := make(chan error, 2)
 		for _, proto := range []r.Protocol{r.TCP, r.UDP} {
 			go func() {
 				req := request()
 				req.Endpoint.Protocol = proto
-				lease, err := client.Create(t.Context(), req)
+				leaseResult := client.Create(t.Context(), req)
+				lease, err := leaseResult.Lease, leaseResult.Err
 				if err == nil {
 					err = client.Delete(t.Context(), req, lease)
 				}
@@ -546,7 +547,7 @@ func TestAutoUPnPEmptyScanCooldownLifecycle(t *testing.T) {
 				tcpReq := req
 				tcpReq.Endpoint.Protocol = r.TCP
 				start = time.Now()
-				_, err := auto.Create(t.Context(), tcpReq)
+				err := auto.Create(t.Context(), tcpReq).Err
 				if elapsed := time.Since(start); elapsed != 0 || scans.Load() != 1 {
 					t.Fatalf("sibling Create during cooldown elapsed=%v scans=%d, want 0/1", elapsed, scans.Load())
 				}
@@ -567,7 +568,8 @@ func TestAutoUPnPEmptyScanCooldownLifecycle(t *testing.T) {
 				// After upnpServiceTTL expires, the route rescans and can confirm a service.
 				available.Store(true)
 				time.Sleep(upnpServiceTTL)
-				lease, err := auto.Create(t.Context(), tcpReq)
+				leaseResult := auto.Create(t.Context(), tcpReq)
+				lease, err := leaseResult.Lease, leaseResult.Err
 				if err != nil || !lease.External.IsValid() || scans.Load() != 2 {
 					t.Fatalf("post-TTL Create lease=%+v err=%v scans=%d", lease, err, scans.Load())
 				}
@@ -576,16 +578,17 @@ func TestAutoUPnPEmptyScanCooldownLifecycle(t *testing.T) {
 				available.Store(false)
 				gen2 := req
 				gen2.Endpoint.Generation++
-				if _, err := auto.Create(t.Context(), gen2); !errors.Is(err, errDiscoveryEmpty) {
+				if err := auto.Create(t.Context(), gen2).Err; !errors.Is(err, errDiscoveryEmpty) {
 					t.Fatalf("gen2 empty Create err = %v, want errDiscoveryEmpty", err)
 				}
-				if _, err := auto.Create(t.Context(), gen2); !errors.Is(err, errRouteCooldown) {
+				if err := auto.Create(t.Context(), gen2).Err; !errors.Is(err, errRouteCooldown) {
 					t.Fatalf("gen2 repeat Create err = %v, want errRouteCooldown", err)
 				}
 				available.Store(true)
 				gen3 := gen2
 				gen3.Endpoint.Generation++
-				lease, err = auto.Create(t.Context(), gen3)
+				leaseResult = auto.Create(t.Context(), gen3)
+				lease, err = leaseResult.Lease, leaseResult.Err
 				if err != nil || !lease.External.IsValid() || scans.Load() != 4 {
 					t.Fatalf("generation switch Create lease=%+v err=%v scans=%d", lease, err, scans.Load())
 				}
@@ -724,13 +727,14 @@ func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
 					firstCtx, cancel = context.WithTimeout(firstCtx, ssdpRetryDelay/2)
 					defer cancel()
 				}
-				if _, err := auto.Create(firstCtx, v6Req); err == nil {
+				if err := auto.Create(firstCtx, v6Req).Err; err == nil {
 					t.Fatal("first Create unexpectedly succeeded")
 				}
 				firstAttempt.Store(false)
 
 				// None of the error/cancel/truncation/probe-failure cases may write a cooldown.
-				lease, err := auto.Create(t.Context(), v6Req)
+				leaseResult := auto.Create(t.Context(), v6Req)
+				lease, err := leaseResult.Lease, leaseResult.Err
 				if err != nil || !lease.External.IsValid() || scans.Load() != 2 {
 					t.Fatalf("second Create lease=%+v err=%v scans=%d, want immediate rescan success", lease, err, scans.Load())
 				}

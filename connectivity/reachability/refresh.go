@@ -31,25 +31,28 @@ func (a *Authority) RefreshUnavailable(changed []GatewayNetwork) {
 	now := a.config.Now()
 	for key, resource := range a.resources {
 		// A resource with no applicable gateways has nothing to rewind or retry.
-		if len(resource.plan.order) == 0 {
+		if len(resource.creation.catalog) == 0 {
 			continue
 		}
 		if !slices.Contains(changed, key.endpoint.GatewayNetwork()) {
 			continue
 		}
-		if resource.gateway != nil && !resource.term.unconfirmedExpired(now) {
+		if resource.term != nil && resource.term.canRenew(now) {
 			continue
 		}
 		if !a.needed(key, now, false) {
 			continue
 		}
 		refreshed = append(refreshed, key)
-		// The worker owns retirement. A catalog change may arrive after
-		// expiry but before the worker has discarded the old handle.
-		if resource.cancel != nil || resource.gateway != nil {
+		// Wake retirement at expiry. It always reopens the plan under
+		// the last write's hold, regardless of the discovery event.
+		if resource.term != nil {
+			continue
+		}
+		if resource.cancel != nil {
 			resource.refreshPending = true
 		} else {
-			resource.plan.next = 0
+			resource.creation.reset()
 		}
 	}
 	a.mu.Unlock()

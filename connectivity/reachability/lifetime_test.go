@@ -11,7 +11,7 @@ func TestExpiredDemandDoesNotStartFallback(t *testing.T) {
 	now := time.Unix(100, 0)
 	d := testDemand(now)
 	d.Until = now.Add(3 * time.Second)
-	g := &fakeGateway{create: func(ctx context.Context, _ Request) (Lease, error) {
+	g := &fakeGateway{create: func(ctx context.Context, _ Request) LeaseResult {
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > time.Second || time.Until(deadline) <= 0 {
 			t.Error("probe is not bounded by the remaining live demand")
@@ -20,7 +20,7 @@ func TestExpiredDemandDoesNotStartFallback(t *testing.T) {
 			t.Error("probe started after demand expiry")
 		}
 		now = now.Add(2 * time.Second)
-		return Lease{}, ErrUnavailable
+		return Failed(ErrUnavailable)
 	}}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g, g, g}})
 	if err := a.SetDemand(d); err != nil {
@@ -45,7 +45,7 @@ func TestEquivalentDemandDeadlineAndWithdrawal(t *testing.T) {
 	second.ID = "other"
 	second.Until = now.Add(5 * time.Second)
 	var a *Authority
-	g := &fakeGateway{create: func(ctx context.Context, _ Request) (Lease, error) {
+	g := &fakeGateway{create: func(ctx context.Context, _ Request) LeaseResult {
 		deadline, ok := ctx.Deadline()
 		if remaining := time.Until(deadline); !ok || remaining > 3*time.Second || remaining < 2*time.Second {
 			t.Error("equivalent resource did not use its latest live demand")
@@ -54,7 +54,7 @@ func TestEquivalentDemandDeadlineAndWithdrawal(t *testing.T) {
 		if ctx.Err() == nil {
 			t.Error("shortened live ownership did not cancel old deadline")
 		}
-		return Lease{}, ctx.Err()
+		return Failed(ctx.Err())
 	}}
 	a = New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, OperationTimeout: 10 * time.Second})
 	if err := a.SetDemand(d); err != nil {
@@ -66,12 +66,12 @@ func TestEquivalentDemandDeadlineAndWithdrawal(t *testing.T) {
 	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
 	a.Reconcile(context.Background(), nil)
-	g.create = func(ctx context.Context, request Request) (Lease, error) {
+	g.create = func(ctx context.Context, request Request) LeaseResult {
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > time.Second {
 			t.Error("remaining equivalent demand did not bound the replacement probe")
 		}
-		return testLease(request), nil
+		return Granted(testLease(request))
 	}
 	a.Reconcile(context.Background(), nil)
 	if g.creates != 2 || len(a.Facts()) != 1 {
@@ -87,10 +87,10 @@ func TestLateLeaseCleanupSurvivesDemandAndParentExpiry(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	g := &fakeGateway{
-		create: func(_ context.Context, request Request) (Lease, error) {
+		create: func(_ context.Context, request Request) LeaseResult {
 			now = now.Add(2 * time.Second)
 			cancel()
-			return testLease(request), nil
+			return Granted(testLease(request))
 		},
 		delete: func(ctx context.Context, _ Request, _ Lease) error {
 			deadline, ok := ctx.Deadline()
@@ -117,17 +117,17 @@ func TestSlowDiscoveryDoesNotBlockRenewalOrRevocation(t *testing.T) {
 	now := time.Unix(100, 0)
 	renewed, revoked, probing, release := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	g := &fakeGateway{
-		create: func(_ context.Context, request Request) (Lease, error) {
+		create: func(_ context.Context, request Request) LeaseResult {
 			if request.Endpoint.Local.Port() == 4002 {
 				close(probing)
 				<-release
-				return Lease{}, ErrUnavailable
+				return Failed(ErrUnavailable)
 			}
-			return testLease(request), nil
+			return Granted(testLease(request))
 		},
-		renew: func(_ context.Context, request Request, _ Lease) (Lease, error) {
+		renew: func(_ context.Context, request Request, _ Lease) LeaseResult {
 			close(renewed)
-			return testLease(request), nil
+			return Granted(testLease(request))
 		},
 		delete: func(_ context.Context, request Request, _ Lease) error {
 			if request.Endpoint.Local.Port() == 4001 {

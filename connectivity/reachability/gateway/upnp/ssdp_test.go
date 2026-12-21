@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -161,6 +163,60 @@ func TestSSDPRetransmissionAndLocationTrust(t *testing.T) {
 	})
 }
 
+func TestSSDPDescriptionRecoveryOnLoopback(t *testing.T) {
+	var missing atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/missing":
+			missing.Add(1)
+			// A valid-looking body cannot turn a failed GET into a candidate.
+			w.WriteHeader(http.StatusNotFound)
+		case "/broken":
+			_, _ = io.WriteString(w, "<root>")
+			return
+		}
+		body := ssdpDescription(WANIPv2, WANIPv6Firewall).Body
+		defer body.Close()
+		_, _ = io.Copy(w, body)
+	}))
+	defer server.Close()
+
+	source := server.Listener.Addr().String()
+	socket := &ssdpFixture{replies: []ssdpReply{
+		{source: source, location: server.URL + "/missing"},
+		{source: source, location: server.URL + "/missing"},
+		{source: source, location: server.URL + "/broken"},
+		{source: source, location: server.URL + "/igd2"},
+	}}
+	loopback := netip.MustParseAddrPort(source).Addr().Unmap()
+	route := upnpRoute{local: loopback, gateway: loopback, egress: "7"}
+	client, transport := gatewayHTTP(loopback, loopback)
+	defer transport.CloseIdleConnections()
+	var services []Service
+	// Drain the scan as shared discovery does. A quick valid description
+	// must not hide a later invalid publication.
+	err := searchSSDP(t.Context(), socket, route, client.Do, func(batch []Service) bool {
+		services = append(services, batch...)
+		return false
+	}, nil)
+	if !errors.Is(err, r.ErrInvalidResponse) || !errors.Is(err, r.ErrUnavailable) {
+		t.Fatalf("incomplete discovery diagnostics: %v", err)
+	}
+	if missing.Load() != 1 || len(services) != 2 || services[0].Type != WANIPv2 || services[1].Type != WANIPv6Firewall {
+		t.Fatalf("missing hits=%d services=%v scan=%v", missing.Load(), services, err)
+	}
+}
+
+func TestSSDPDescriptionTransportErrorOmitsURL(t *testing.T) {
+	const location = "http://192.168.1.1/device.xml?token=private"
+	_, err := testUPnPRoute().description(t.Context(), location, func(req *http.Request) (*http.Response, error) {
+		return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: io.ErrUnexpectedEOF}
+	})
+	if !errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "private") {
+		t.Fatal(err)
+	}
+}
+
 func TestSSDPDiscoveryBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -248,6 +304,41 @@ func TestSSDPFastDescriptionCancelsSlowSibling(t *testing.T) {
 			t.Fatal("description request survived search")
 		}
 	})
+}
+
+func TestDescriptionFailuresRemainObservableAfterProbeRejection(t *testing.T) {
+	route := testUPnPRoute()
+	const source = "192.168.1.1:1900"
+	const base = "http://192.168.1.1/"
+	var report error
+	auto := &Auto{Gateway: route.gateway, Egress: route.egress,
+		discover: func(ctx context.Context, route upnpRoute, publish func([]Service) bool) error {
+			socket := &ssdpFixture{replies: []ssdpReply{{source: source, location: base + "missing"}, {source: source, location: base + "broken"}, {source: source, location: base + "igd"}}}
+			return searchSSDP(ctx, socket, route, func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/missing":
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+				case "/broken":
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<root>"))}, nil
+				default:
+					return ssdpDescription(WANIPv1), nil
+				}
+			}, publish, nil)
+		},
+		HTTP: func(*http.Request) (*http.Response, error) { return soapFailure("501"), nil },
+		Observe: func(event r.Event) {
+			if event.Kind == "upnp-description-failures" {
+				report = event.Error
+			}
+		},
+	}
+	err := auto.Create(t.Context(), request()).Err
+	if !isSOAPFault(err, soapActionFailed) || errors.Is(err, r.ErrInvalidResponse) {
+		t.Fatal("incorrect probe classification", err)
+	}
+	if !errors.Is(report, r.ErrInvalidResponse) || !errors.Is(report, r.ErrUnavailable) {
+		t.Fatal("missing description failures", report)
+	}
 }
 
 func TestSSDPEmptyDiscoveryClassification(t *testing.T) {
@@ -454,13 +545,13 @@ func TestAutoUPnPRejectedLocationEntersCooldown(t *testing.T) {
 		}
 		req := request()
 		req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4502")
-		if _, err := auto.Create(t.Context(), req); !errors.Is(err, errDiscoveryEmpty) {
+		if err := auto.Create(t.Context(), req).Err; !errors.Is(err, errDiscoveryEmpty) {
 			t.Fatalf("first Create err = %v, want errDiscoveryEmpty", err)
 		}
 		start := time.Now()
 		tcpReq := req
 		tcpReq.Endpoint.Protocol = r.TCP
-		if _, err := auto.Create(t.Context(), tcpReq); !errors.Is(err, errRouteCooldown) || !errors.Is(err, errDiscoveryEmpty) {
+		if err := auto.Create(t.Context(), tcpReq).Err; !errors.Is(err, errRouteCooldown) || !errors.Is(err, errDiscoveryEmpty) {
 			t.Fatalf("second Create err = %v, want errRouteCooldown+errDiscoveryEmpty", err)
 		}
 		if elapsed := time.Since(start); elapsed != 0 || scans.Load() != 1 {

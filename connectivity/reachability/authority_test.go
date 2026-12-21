@@ -13,27 +13,27 @@ type fakeGateway struct {
 	mu                       sync.Mutex
 	delete                   func(context.Context, Request, Lease) error
 	creates, renews, deletes int
-	create                   func(context.Context, Request) (Lease, error)
-	renew                    func(context.Context, Request, Lease) (Lease, error)
+	create                   func(context.Context, Request) LeaseResult
+	renew                    func(context.Context, Request, Lease) LeaseResult
 }
 
-func (g *fakeGateway) Create(ctx context.Context, request Request) (Lease, error) {
+func (g *fakeGateway) Create(ctx context.Context, request Request) LeaseResult {
 	g.mu.Lock()
 	g.creates++
 	g.mu.Unlock()
 	if g.create != nil {
 		return g.create(ctx, request)
 	}
-	return testLease(request), nil
+	return Granted(testLease(request))
 }
-func (g *fakeGateway) Renew(ctx context.Context, request Request, lease Lease) (Lease, error) {
+func (g *fakeGateway) Renew(ctx context.Context, request Request, lease Lease) LeaseResult {
 	g.mu.Lock()
 	g.renews++
 	g.mu.Unlock()
 	if g.renew != nil {
 		return g.renew(ctx, request, lease)
 	}
-	return testLease(request), nil
+	return Granted(testLease(request))
 }
 func (g *fakeGateway) Delete(ctx context.Context, request Request, lease Lease) error {
 	g.mu.Lock()
@@ -153,10 +153,10 @@ func TestEquivalentDemandsAndDistinctScopes(t *testing.T) {
 }
 func TestInvalidLeaseFallbackAndDemandLimits(t *testing.T) {
 	now := time.Unix(1000, 0)
-	bad := &fakeGateway{create: func(_ context.Context, r Request) (Lease, error) {
+	bad := &fakeGateway{create: func(_ context.Context, r Request) LeaseResult {
 		lease := testLease(r)
 		lease.External = netip.MustParseAddrPort("100.64.0.1:5000")
-		return lease, nil
+		return Granted(lease)
 	}}
 	good := &fakeGateway{}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{bad, good}, Capacity: 1})
@@ -196,10 +196,10 @@ func TestLateCompletionAfterWithdrawRevoked(t *testing.T) {
 	now := time.Unix(1000, 0)
 	started := make(chan struct{})
 	release := make(chan struct{})
-	g := &fakeGateway{create: func(ctx context.Context, r Request) (Lease, error) {
+	g := &fakeGateway{create: func(ctx context.Context, r Request) LeaseResult {
 		close(started)
 		<-release
-		return testLease(r), nil
+		return Granted(testLease(r))
 	}}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}})
 	if err := a.SetDemand(testDemand(now)); err != nil {
@@ -219,7 +219,7 @@ func TestLateCompletionAfterWithdrawRevoked(t *testing.T) {
 }
 func TestRenewFailureExpiryAndIPv6(t *testing.T) {
 	now := time.Unix(1000, 0)
-	g := &fakeGateway{renew: func(context.Context, Request, Lease) (Lease, error) { return Lease{}, ErrUnavailable }}
+	g := &fakeGateway{renew: func(context.Context, Request, Lease) LeaseResult { return Failed(ErrUnavailable) }}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: 10 * time.Second})
 	d := testDemand(now)
 	d.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
@@ -298,11 +298,11 @@ func TestReconcileReportsLeaseReadyFactsIncrementally(t *testing.T) {
 	port := uint16(55000)
 	releaseTCP := make(chan struct{})
 	g := &fakeGateway{
-		create: func(ctx context.Context, r Request) (Lease, error) {
+		create: func(ctx context.Context, r Request) LeaseResult {
 			if r.Endpoint.Protocol == TCP {
 				select {
 				case <-ctx.Done():
-					return Lease{}, ctx.Err()
+					return Failed(ctx.Err())
 				case <-releaseTCP:
 				}
 			}
@@ -310,16 +310,16 @@ func TestReconcileReportsLeaseReadyFactsIncrementally(t *testing.T) {
 			p := port
 			port++
 			mu.Unlock()
-			return Lease{
+			return Granted(Lease{
 				External:   netip.AddrPortFrom(netip.MustParseAddr("8.8.8.8"), p),
 				Lifetime:   r.Lifetime,
 				GatewayID:  "router",
 				ResourceID: "mapping",
 				Kind:       "ipv4-mapping",
-			}, nil
+			})
 		},
-		renew: func(_ context.Context, r Request, current Lease) (Lease, error) {
-			return current, nil
+		renew: func(_ context.Context, r Request, current Lease) LeaseResult {
+			return Granted(current)
 		},
 	}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: 20 * time.Second})
