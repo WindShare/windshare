@@ -29,7 +29,10 @@ func (u *Client) deleteInvalidLease(ctx context.Context, request r.Request, leas
 func (u *Client) install(ctx context.Context, request r.Request, external netip.Addr) (r.Lease, installFallback, error) {
 	if external.Is6() {
 		lease, err := u.createPinhole(ctx, request)
-		return lease, fallbackForCreation(err), err
+		if err != nil {
+			return r.Lease{}, fallbackForCreation(err), err
+		}
+		return lease, stopOperation, nil
 	}
 	write, outcome := u.reservePort(ctx, request)
 	switch outcome {
