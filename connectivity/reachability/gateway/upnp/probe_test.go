@@ -190,11 +190,13 @@ func TestAutoUPnPColdProbeScheduling(t *testing.T) {
 				req := request()
 				first, second := service(tc.first), service(tc.second)
 				if tc.first == WANIPv6Firewall {
+					route = firewallRoute()
 					req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
+					first, second = ipv6Service(tc.first), ipv6Service(tc.second)
 					second.URL += "/backup"
 				}
 				var calls, stopped atomic.Int32
-				auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						publish([]Service{first, first, second})
 						return nil

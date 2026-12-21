@@ -2,9 +2,18 @@ package peerset
 
 import (
 	"context"
+	"errors"
+	"net/netip"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	pion "github.com/pion/webrtc/v4"
+	"github.com/windshare/windshare/connectivity/nativepeer"
+	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/pionpeer"
+	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -67,4 +76,548 @@ func TestResourceRetryRemainsCancelable(t *testing.T) {
 	if stop := receive(t, done); stop == nil || !stop.Stopped {
 		t.Fatal(stop)
 	}
+}
+
+func TestMappingNoticeOnlyShortensConnectivityWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := newClock()
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{owner: owner, ctx: t.Context(), demand: ContentDemand, wake: make(chan struct{}, 1)}
+		done := make(chan bool, 1)
+		notice := nativepeer.Change{RemoteMappingReady: true}
+		go func() { done <- path.wait(RefillWindow, waitForBudget) }()
+		refill := nextTimer(t, clock, RefillWindow)
+		path.handleNativeChange(t.Context(), notice)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("mapping notice refilled a spent wave")
+		default:
+		}
+		clock.advance(RefillWindow)
+		refill.fire(clock.Now())
+		if !receive(t, done) {
+			t.Fatal("budget wait did not complete")
+		}
+		if mapping, remoteNetwork := takePendingHints(path); !mapping || remoteNetwork {
+			t.Fatalf("budget wait hint state = (mapping=%v, remoteNetwork=%v), want (true, false)", mapping, remoteNetwork)
+		}
+		go func() { done <- path.wait(MappingOpportunityDelay, waitForConnectivity) }()
+		nextTimer(t, clock, MappingOpportunityDelay)
+		path.handleNativeChange(t.Context(), notice)
+		if !receive(t, done) {
+			t.Fatal("late mapping did not wake the reserved opportunity")
+		}
+		if mapping, remoteNetwork := takePendingHints(path); !mapping || remoteNetwork {
+			t.Fatalf("connectivity wait hint state = (mapping=%v, remoteNetwork=%v), want (true, false)", mapping, remoteNetwork)
+		}
+	})
+}
+
+func TestNextWaveDiscardsStaleMappingNotice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := newClock()
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{owner: owner, ctx: t.Context(), demand: ContentDemand, wake: make(chan struct{}, 1), resourceChanges: make(chan struct{}, 1)}
+		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		done := make(chan *Result, 1)
+		go func() { done <- path.nextWave(&wave) }()
+		refill := nextTimer(t, clock, RefillWindow)
+		path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
+		synctest.Wait()
+		clock.advance(RefillWindow)
+		refill.fire(clock.Now())
+		if stop := receive(t, done); stop != nil {
+			t.Fatalf("nextWave stopped unexpectedly: %+v", stop)
+		}
+		if mapping, remoteNetwork := pendingHints(path); mapping || remoteNetwork {
+			t.Fatalf("stale hints survived RefillWindow into fresh wave: mapping=%v remoteNetwork=%v", mapping, remoteNetwork)
+		}
+	})
+}
+
+func TestRemoteNetworkChangeWakesNextWaveWithoutBypassingBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := newClock()
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{
+			owner:           owner,
+			ctx:             t.Context(),
+			demand:          ContentDemand,
+			wake:            make(chan struct{}, 1),
+			resourceChanges: make(chan struct{}, 1),
+		}
+		remoteChange := nativepeer.Change{RemoteNetworkChanged: true}
+
+		// RemoteNetworkChanged must not bypass token-bucket refill or resource backpressure.
+		waitDone := make(chan bool, 1)
+		go func() { waitDone <- path.wait(RefillWindow, waitForBudget) }()
+		budgetTimer := nextTimer(t, clock, RefillWindow)
+		path.handleNativeChange(t.Context(), remoteChange)
+		synctest.Wait()
+		select {
+		case <-waitDone:
+			t.Fatal("remote network change bypassed waitForBudget")
+		default:
+		}
+		clock.advance(RefillWindow)
+		budgetTimer.fire(clock.Now())
+		if !receive(t, waitDone) {
+			t.Fatal("budget wait did not complete")
+		}
+		if mapping, remoteNetwork := takePendingHints(path); mapping || !remoteNetwork {
+			t.Fatalf("budget wait hint state = (mapping=%v, remoteNetwork=%v), want (false, true)", mapping, remoteNetwork)
+		}
+
+		// MappingReady still cannot break nextWave, while RemoteNetworkChanged wakes it
+		// and clears both pending hints before the fresh wave starts.
+		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		nextDone := make(chan *Result, 1)
+		go func() { nextDone <- path.nextWave(&wave) }()
+		nextTimer(t, clock, RefillWindow)
+		path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
+		synctest.Wait()
+		select {
+		case stop := <-nextDone:
+			t.Fatalf("mapping notice broke nextWave sleep: %+v", stop)
+		default:
+		}
+		clock.advance(5 * time.Second)
+		path.handleNativeChange(t.Context(), remoteChange)
+		if stop := receive(t, nextDone); stop != nil {
+			t.Fatalf("nextWave stopped unexpectedly: %+v", stop)
+		}
+		if path.hasConnectivityHint() || path.consumeRestart() != nil {
+			t.Fatal("nextWave wake leaked stale connectivity hint or restart cause")
+		}
+		if wave.attempts != 0 || wave.started != clock.Now() {
+			t.Fatalf("nextWave did not start a fresh wave: %+v", wave)
+		}
+
+		// A RemoteNetworkChanged received during the final attempt or backoff drains
+		// p.wake before nextWave; entering nextWave must consume it instead of sleeping RefillWindow.
+		path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
+		path.handleNativeChange(t.Context(), remoteChange)
+		<-path.wake
+		wave = recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		clock.advance(time.Second)
+		if stop := path.nextWave(&wave); stop != nil {
+			t.Fatalf("pre-pending remote network change did not wake nextWave: %+v", stop)
+		}
+		select {
+		case timer := <-clock.timers:
+			t.Fatalf("nextWave armed %s timer despite pending remote network change", timer.duration)
+		default:
+		}
+		if path.hasConnectivityHint() {
+			t.Fatal("nextWave leaked stale hints after immediate remote-network wake")
+		}
+
+		// Within a wave, RemoteNetworkChanged still shortens connectivity waits.
+		go func() { waitDone <- path.wait(MappingOpportunityDelay, waitForConnectivity) }()
+		nextTimer(t, clock, MappingOpportunityDelay)
+		path.handleNativeChange(t.Context(), remoteChange)
+		if !receive(t, waitDone) || !path.consumeConnectivityHint() {
+			t.Fatal("remote network change did not wake connectivity wait")
+		}
+	})
+}
+
+type stubMappedGateway struct{}
+
+func (stubMappedGateway) Create(_ context.Context, _ reachability.Request) (reachability.Lease, error) {
+	return reachability.Lease{
+		External:   netip.MustParseAddrPort("8.8.8.8:4242"),
+		Lifetime:   time.Minute,
+		GatewayID:  "stub",
+		ResourceID: "mapping",
+		Kind:       "pcp",
+	}, nil
+}
+
+func (g stubMappedGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+	return g.Create(ctx, req)
+}
+
+func (stubMappedGateway) Delete(context.Context, reachability.Request, reachability.Lease) error {
+	return nil
+}
+
+type mutableNetworkSource struct {
+	mu    sync.Mutex
+	state networkstate.State
+}
+
+func (m *mutableNetworkSource) Snapshot(context.Context) (networkstate.State, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state, nil
+}
+
+func encodePathControl(t *testing.T, pathID v2signal.PeerPathID, seq uint64, kind protocolsession.PeerPathControlKind) []byte {
+	t.Helper()
+	body, err := protocolsession.EncodePeerPathControl(protocolsession.PeerPathControl{
+		PeerPathID:          [16]byte(pathID),
+		NetworkGenerationID: [16]byte{2},
+		ControlSequence:     seq,
+		Kind:                kind,
+		ValidFor:            time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testing.T) {
+	sessionID := protocolsession.ProtocolSessionID{11}
+	pathID := v2signal.PeerPathID{22}
+
+	t.Run("remote network change survives remote mapping ready without echo", func(t *testing.T) {
+		clock := newClock()
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+		})
+		defer native.Close(context.Background())
+
+		controls := &fakePathControls{sent: make(chan []byte, 4)}
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes, err := native.SetDemand([16]byte(sessionID), pathID, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{
+			owner:           owner,
+			key:             pathKey{session: sessionID, path: pathID},
+			ctx:             t.Context(),
+			demand:          ContentDemand,
+			resourceActive:  true,
+			config:          PathConfig{Native: native, Controls: controls},
+			wake:            make(chan struct{}, 1),
+			resourceChanges: make(chan struct{}, 1),
+		}
+
+		// Queue both remote notices into the single-slot mailbox before draining.
+		if _, ok := native.ApplyControl([16]byte(sessionID), encodePathControl(t, pathID, 1, protocolsession.PeerPathNetworkChanged)); !ok {
+			t.Fatal("PeerPathNetworkChanged rejected")
+		}
+		if _, ok := native.ApplyControl([16]byte(sessionID), encodePathControl(t, pathID, 2, protocolsession.PeerPathMappingReady)); !ok {
+			t.Fatal("PeerPathMappingReady rejected")
+		}
+		path.handleNativeChange(t.Context(), <-changes)
+		<-path.wake
+
+		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		clock.advance(time.Second)
+		if stop := path.nextWave(&wave); stop != nil {
+			t.Fatalf("coalesced remote network change did not wake nextWave: %+v", stop)
+		}
+		select {
+		case timer := <-clock.timers:
+			t.Fatalf("nextWave armed %s timer after coalesced remote network change", timer.duration)
+		default:
+		}
+		select {
+		case body := <-controls.sent:
+			t.Fatalf("remote mapping notice was echoed back: %x", body)
+		default:
+		}
+	})
+
+	t.Run("remote network change survives local mapping ready and emits local mapping", func(t *testing.T) {
+		clock := newClock()
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now, Gateways: []reachability.Gateway{stubMappedGateway{}}}),
+			Connect: func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
+				return nil, errors.New("capture")
+			},
+		})
+		defer native.Close(context.Background())
+
+		controls := &fakePathControls{sent: make(chan []byte, 4)}
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes, err := native.SetDemand([16]byte(sessionID), pathID, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = native.NewPeerConnection(t.Context(), nativepeer.AttemptRequest{
+			ProtocolSessionID: [16]byte(sessionID),
+			Binding:           v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
+		})
+		native.Maintain(t.Context())
+		clock.advance(reachability.DefaultHeadStart)
+
+		path := &Path{
+			owner:             owner,
+			key:               pathKey{session: sessionID, path: pathID},
+			ctx:               t.Context(),
+			demand:            ContentDemand,
+			resourceActive:    true,
+			networkGeneration: 1,
+			config:            PathConfig{Native: native, Controls: controls},
+			wake:              make(chan struct{}, 1),
+			resourceChanges:   make(chan struct{}, 1),
+		}
+
+		// RemoteNetworkChanged arrives first, then local mapping finishes before drain.
+		if _, ok := native.ApplyControl([16]byte(sessionID), encodePathControl(t, pathID, 1, protocolsession.PeerPathNetworkChanged)); !ok {
+			t.Fatal("PeerPathNetworkChanged rejected")
+		}
+		native.Maintain(t.Context())
+
+		path.handleNativeChange(t.Context(), <-changes)
+		<-path.wake
+
+		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		clock.advance(time.Second)
+		if stop := path.nextWave(&wave); stop != nil {
+			t.Fatalf("coalesced remote network change + local mapping did not wake nextWave: %+v", stop)
+		}
+		select {
+		case timer := <-clock.timers:
+			t.Fatalf("nextWave armed %s timer despite pending remote network change", timer.duration)
+		default:
+		}
+		control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+		if err != nil || control.Kind != protocolsession.PeerPathMappingReady {
+			t.Fatalf("local mapping notice = (%+v, %v), want PeerPathMappingReady", control, err)
+		}
+	})
+
+	t.Run("local network change survives remote mapping ready without echo", func(t *testing.T) {
+		clock := newClock()
+		source := &mutableNetworkSource{
+			state: networkstate.State{
+				Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.0.2.1"), InterfaceIndex: 1}},
+			},
+		}
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(source, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+			Connect: func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
+				return nil, errors.New("capture")
+			},
+		})
+		defer native.Close(context.Background())
+
+		controls := &fakePathControls{sent: make(chan []byte, 4)}
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes, err := native.SetDemand([16]byte(sessionID), pathID, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = native.NewPeerConnection(t.Context(), nativepeer.AttemptRequest{
+			ProtocolSessionID: [16]byte(sessionID),
+			Binding:           v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
+		})
+		path := &Path{
+			owner:             owner,
+			key:               pathKey{session: sessionID, path: pathID},
+			ctx:               t.Context(),
+			demand:            ContentDemand,
+			resourceActive:    true,
+			networkGeneration: 1,
+			config:            PathConfig{Native: native, Controls: controls},
+			wake:              make(chan struct{}, 1),
+			resourceChanges:   make(chan struct{}, 1),
+		}
+
+		// Local network transitions to generation 2, then remote mapping collides before drain.
+		source.mu.Lock()
+		source.state.ResumeSequence++
+		source.mu.Unlock()
+		native.Maintain(t.Context())
+		clock.advance(time.Millisecond)
+		native.Maintain(t.Context())
+		if got := native.NetworkGeneration(); got != 2 {
+			t.Fatalf("native.NetworkGeneration() = %d, want 2 before collision", got)
+		}
+		if _, ok := native.ApplyControl([16]byte(sessionID), encodePathControl(t, pathID, 1, protocolsession.PeerPathMappingReady)); !ok {
+			t.Fatal("PeerPathMappingReady rejected")
+		}
+
+		path.handleNativeChange(t.Context(), <-changes)
+		if cause := path.consumeRestart(); !errors.Is(cause, errNetworkGenerationReplaced) {
+			t.Fatalf("restart cause = %v, want errNetworkGenerationReplaced", cause)
+		}
+		path.mu.Lock()
+		gotGen := path.networkGeneration
+		path.mu.Unlock()
+		if gotGen != 2 {
+			t.Fatalf("path.networkGeneration = %d, want 2", gotGen)
+		}
+		select {
+		case body := <-controls.sent:
+			t.Fatalf("remote mapping notice was echoed after local network change: %x", body)
+		default:
+		}
+	})
+}
+
+func TestInFlightConnectivityHintWakesAfterAttemptWithoutBackoff(t *testing.T) {
+	t.Run("mapping ready during attempt skips afterAttempt backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, 4)
+			path, err := owner.Open(t.Context(), PathConfig{
+				Demand:  ContentDemand,
+				Content: newTestLaneOwner(),
+				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+					a := newAttempt()
+					attempts <- a
+					return a, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			first := receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			synctest.Wait()
+
+			// Deliver RemoteMappingReady while attempt 1 is inside awaitAttemptAdmission
+			// so p.wake is drained before attempt 1 settles.
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
+			synctest.Wait()
+			if len(path.wake) != 0 {
+				t.Fatal("expected awaitAttemptAdmission to drain p.wake")
+			}
+			select {
+			case <-attempts:
+				t.Fatal("mapping ready interrupted active attempt")
+			default:
+			}
+
+			_ = first.Close()
+			second := receive(t, attempts)
+			// The next timer must be attempt 2's cap, not afterAttempt's 1s backoff.
+			nextTimer(t, clock, DefaultAttemptBudget)
+			synctest.Wait()
+			if path.hasConnectivityHint() {
+				t.Fatal("attempt 2 did not consume pending mapping hint")
+			}
+
+			// Without another hint, attempt 2 failure still honors its 2s backoff.
+			_ = second.Close()
+			nextTimer(t, clock, 2*time.Second)
+		})
+	})
+
+	t.Run("remote network change during final wave attempt skips backoff and nextWave sleep", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, 6)
+			path, err := owner.Open(t.Context(), PathConfig{
+				Demand:  ContentDemand,
+				Content: newTestLaneOwner(),
+				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+					a := newAttempt()
+					attempts <- a
+					return a, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			for i := 1; i < AttemptsPerWave; i++ {
+				attempt := receive(t, attempts)
+				nextTimer(t, clock, DefaultAttemptBudget)
+				_ = attempt.Close()
+				backoff := time.Duration(i) * time.Second
+				timer := nextTimer(t, clock, backoff)
+				clock.advance(backoff)
+				timer.fire(clock.Now())
+			}
+
+			finalAttempt := receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			synctest.Wait()
+
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteNetworkChanged: true})
+			synctest.Wait()
+			if len(path.wake) != 0 {
+				t.Fatal("expected awaitAttemptAdmission to drain p.wake")
+			}
+
+			_ = finalAttempt.Close()
+			// Must skip both the 3s afterAttempt backoff and the 600s RefillWindow sleep.
+			receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			if path.hasConnectivityHint() {
+				t.Fatal("fresh wave leaked stale remote network hint")
+			}
+		})
+	})
+
+	t.Run("pre-pending hints do not bypass waitForBudget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := &Path{
+				owner:           owner,
+				ctx:             t.Context(),
+				demand:          ContentDemand,
+				wake:            make(chan struct{}, 1),
+				resourceChanges: make(chan struct{}, 1),
+			}
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true, RemoteNetworkChanged: true})
+			<-path.wake
+
+			waitDone := make(chan bool, 1)
+			go func() { waitDone <- path.wait(RefillWindow, waitForBudget) }()
+			budgetTimer := nextTimer(t, clock, RefillWindow)
+			synctest.Wait()
+			select {
+			case <-waitDone:
+				t.Fatal("pre-pending connectivity hints bypassed waitForBudget")
+			default:
+			}
+			clock.advance(RefillWindow)
+			budgetTimer.fire(clock.Now())
+			if !receive(t, waitDone) {
+				t.Fatal("budget wait did not complete")
+			}
+			if mapping, remoteNetwork := pendingHints(path); !mapping || !remoteNetwork {
+				t.Fatalf("waitForBudget lost pre-pending connectivity hints: mapping=%v remoteNetwork=%v", mapping, remoteNetwork)
+			}
+		})
+	})
 }

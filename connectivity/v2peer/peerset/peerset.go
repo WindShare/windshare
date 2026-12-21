@@ -206,32 +206,33 @@ func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
 }
 
 type Path struct {
-	sequence          uint64
-	networkGeneration uint64
-	restartCause      error
-	mappingPending    bool
-	supply            *transferlanes.RouteSupply
-	resourceActive    bool
-	retired           bool
-	closing           bool
-	resourceChanges   chan struct{}
-	deferred          *reservedAttempt
-	owner             *PeerSet
-	config            PathConfig
-	key               pathKey
-	ctx               context.Context
-	cancel            context.CancelFunc
-	nativeMu          sync.Mutex
-	mu                sync.Mutex
-	demand            Demand
-	slot              *peerslot.Lease
-	binding           v2signal.Binding
-	lane              session.LaneIdentity
-	laneDone          <-chan struct{}
-	result            Result
-	wake              chan struct{}
-	done, ready       chan struct{}
-	readyOnce         sync.Once
+	sequence             uint64
+	networkGeneration    uint64
+	restartCause         error
+	mappingPending       bool
+	remoteNetworkPending bool
+	supply               *transferlanes.RouteSupply
+	resourceActive       bool
+	retired              bool
+	closing              bool
+	resourceChanges      chan struct{}
+	deferred             *reservedAttempt
+	owner                *PeerSet
+	config               PathConfig
+	key                  pathKey
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	nativeMu             sync.Mutex
+	mu                   sync.Mutex
+	demand               Demand
+	slot                 *peerslot.Lease
+	binding              v2signal.Binding
+	lane                 session.LaneIdentity
+	laneDone             <-chan struct{}
+	result               Result
+	wake                 chan struct{}
+	done, ready          chan struct{}
+	readyOnce            sync.Once
 }
 
 func (p *Path) SetDemand(demand Demand) error {
@@ -306,7 +307,62 @@ func (p *Path) signalResourceChange() {
 	default:
 	}
 }
-func (p *Path) wait(delay time.Duration) bool {
+
+type waitReason uint8
+
+const (
+	waitForBudget waitReason = iota
+	waitForNextWave
+	waitForConnectivity
+)
+
+type waitDisposition uint8
+
+const (
+	waitSleep waitDisposition = iota
+	waitWake
+	waitStop
+)
+
+func (p *Path) canWakeWaitLocked(reason waitReason) bool {
+	switch reason {
+	case waitForConnectivity:
+		return p.mappingPending || p.remoteNetworkPending
+	case waitForNextWave:
+		return p.remoteNetworkPending
+	default:
+		return false
+	}
+}
+
+func (p *Path) pollWait(reason waitReason) waitDisposition {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx.Err() != nil || p.demand == NoDemand {
+		return waitStop
+	}
+	if p.restartCause != nil {
+		p.restartCause = nil
+		return waitWake
+	}
+	if p.canWakeWaitLocked(reason) {
+		return waitWake
+	}
+	return waitSleep
+}
+
+// Mapping notices only accelerate retries within the active wave.
+// Remote network changes may also wake a spent wave's inter-wave sleep,
+// while never advancing token-bucket refills or overriding backpressure.
+// Entry polling keeps wait level-triggered even when an earlier phase
+// (such as awaitAttemptAdmission) already drained p.wake.
+func (p *Path) wait(delay time.Duration, reason waitReason) bool {
+	switch p.pollWait(reason) {
+	case waitStop:
+		return false
+	case waitWake:
+		return true
+	}
 	timer := p.owner.config.Clock.NewTimer(delay)
 	defer timer.Stop()
 	for {
@@ -314,11 +370,11 @@ func (p *Path) wait(delay time.Duration) bool {
 		case <-p.ctx.Done():
 			return false
 		case <-p.wake:
-			if p.mappingReady() || p.consumeRestart() != nil {
-				return true
-			}
-			if p.currentDemand() == NoDemand {
+			switch p.pollWait(reason) {
+			case waitStop:
 				return false
+			case waitWake:
+				return true
 			}
 		case <-timer.C():
 			return true

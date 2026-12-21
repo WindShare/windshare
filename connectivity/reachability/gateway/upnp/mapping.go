@@ -29,16 +29,24 @@ func (u *Client) deleteInvalidLease(ctx context.Context, request r.Request, leas
 func (u *Client) install(ctx context.Context, request r.Request, external netip.Addr) (r.Lease, installFallback, error) {
 	if external.Is6() {
 		lease, err := u.createPinhole(ctx, request)
-		return lease, fallbackForCreation(err), err
+		if err != nil {
+			return r.Lease{}, fallbackForCreation(err), err
+		}
+		return lease, stopOperation, nil
 	}
 	write, outcome := u.reservePort(ctx, request)
 	switch outcome {
-	case writeNotSent, writeRejected:
+	case writeNotSent:
+		if errors.Is(write.err, context.Canceled) || errors.Is(write.err, context.DeadlineExceeded) {
+			return r.Lease{}, stopOperation, write.err
+		}
+		return r.Lease{}, fallbackForCreation(write.err), write.err
+	case writeRejected:
 		return r.Lease{}, fallbackForCreation(write.err), write.err
 	case writeUncertain:
 		u.trace(request, "upnp-write-unconfirmed", write.err)
 		if write.port == 0 {
-			return r.Lease{}, noInstallFallback, write.err
+			return r.Lease{}, stopUnsafe, write.err
 		}
 	}
 	lease := r.Lease{
@@ -190,7 +198,7 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 			lease.Token = write.mappingToken
 			err = errors.Join(err, u.revokeInvalid(ctx, request, lease))
 		}
-		return r.Lease{}, noInstallFallback, errors.Join(write.err, err)
+		return r.Lease{}, stopUnsafe, errors.Join(write.err, err)
 	}
 	result := write.assess(previous, renewing, request.Lifetime, entry)
 	switch result.decision {
@@ -198,7 +206,7 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 		write.observedDescription = result.observedDescription
 		lease.Token = write.mappingToken
 		lease.Lifetime = result.lifetime
-		return lease, noInstallFallback, nil
+		return lease, stopOperation, nil
 	case revokeInvalidMapping:
 		lease.Token = write.mappingToken
 		u.trace(request, "upnp-invalid-mapping-rollback", r.ErrInvalidResponse)
@@ -206,10 +214,10 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 		if acknowledgedCreate && deleteErr == nil {
 			return r.Lease{}, tryNextService, errInvalidLease
 		}
-		return r.Lease{}, noInstallFallback, errors.Join(write.err, errInvalidLease, deleteErr)
+		return r.Lease{}, stopUnsafe, errors.Join(write.err, errInvalidLease, deleteErr)
 	case retainPreviousLease:
 		// The old lease remains usable only until its original expiry.
-		return r.Lease{}, noInstallFallback, write.err
+		return r.Lease{}, stopUnsafe, write.err
 	}
 	// Losing authority to publish or renew a mapping does not confer
 	// authority to remove it, even if the IGD reports a permanent lease.
@@ -221,5 +229,5 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 	if renewing {
 		err = errors.Join(err, r.ErrLeaseLost)
 	}
-	return r.Lease{}, noInstallFallback, err
+	return r.Lease{}, stopUnsafe, err
 }

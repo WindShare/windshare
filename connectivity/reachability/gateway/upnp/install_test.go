@@ -25,19 +25,19 @@ func TestAutoUPnPPinholeFallbackPreservesCachedService(t *testing.T) {
 		{"action failed", "501", http.StatusInternalServerError, true},
 		{"argument out of range", "601", http.StatusInternalServerError, true},
 		{"capacity exhausted", "701", http.StatusInternalServerError, true},
-		{"inbound prohibited", "703", http.StatusInternalServerError, true},
 		{"protocol unsupported", "705", http.StatusInternalServerError, true},
+		{"wildcard src ip", "708", http.StatusInternalServerError, true},
 		{"authorization denied", "606", http.StatusInternalServerError, false},
 		{"contradictory status", "701", http.StatusOK, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				route := testUPnPRoute()
-				primary, backup := service(WANIPv6Firewall), service(WANIPv6Firewall)
-				backup.URL = "http://192.168.1.1/backup"
+				route := firewallRoute()
+				primary, backup := ipv6Service(WANIPv6Firewall), ipv6Service(WANIPv6Firewall)
+				backup.URL = "http://[fe80::1]/backup"
 				var writes []string
 				var scans atomic.Int32
-				auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						scans.Add(1)
 						publish([]Service{primary, backup})

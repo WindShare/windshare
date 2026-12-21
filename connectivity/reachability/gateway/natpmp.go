@@ -17,6 +17,12 @@ type NATPMP struct {
 }
 type pmpToken struct{ Epoch uint32 }
 
+var _ r.Selector = (*NATPMP)(nil)
+
+func (p *NATPMP) Applicable(request r.Request) bool {
+	return request.Endpoint.Egress == p.Egress && request.Endpoint.Local.Addr().Is4() && !request.Scope.Remote.IsValid() && p.Server.Addr().Is4()
+}
+
 func (p *NATPMP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	return p.mapping(ctx, request, r.Lease{}, leaseMapping)
 }
@@ -35,7 +41,7 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	if err != nil {
 		return r.Lease{}, err
 	}
-	if request.Endpoint.Egress != p.Egress || !request.Endpoint.Local.Addr().Is4() || request.Scope.Remote.IsValid() || !p.Server.Addr().Is4() {
+	if !p.Applicable(request) {
 		return r.Lease{}, r.ErrUnavailable
 	}
 	exchange := p.Exchange

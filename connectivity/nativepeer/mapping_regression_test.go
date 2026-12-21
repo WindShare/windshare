@@ -113,3 +113,207 @@ func TestProvenTCPAllocatesMappingBeforeFreshAttemptAndRetainsOnlyExactProtocol(
 	}
 	_ = h.native.Close(context.Background())
 }
+
+type dualStackGateway struct {
+	mappedGateway
+	releaseIPv6 chan struct{}
+}
+
+func (g *dualStackGateway) Create(ctx context.Context, req reachability.Request) (reachability.Lease, error) {
+	if req.Endpoint.Local.Addr().Is4() {
+		return g.mappedGateway.Create(ctx, req)
+	}
+	select {
+	case <-ctx.Done():
+		return reachability.Lease{}, ctx.Err()
+	case <-g.releaseIPv6:
+		return (&pinholeGateway{}).Create(ctx, req)
+	}
+}
+
+func (g *dualStackGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+	return g.Create(ctx, req)
+}
+
+func TestPinholeAfterTranslationWakesOnceWithoutAnotherCandidate(t *testing.T) {
+	h := newHarness(t)
+	h.monitor.state.Addresses = append(h.monitor.state.Addresses,
+		networkstate.Address{IP: netip.MustParseAddr("2001:4860::123"), InterfaceIndex: 1},
+		networkstate.Address{IP: netip.MustParseAddr("2001:4860::456"), InterfaceIndex: 1},
+	)
+	h.monitor.state.Routes = []networkstate.Route{{InterfaceIndex: 1, Family: 6}, {InterfaceIndex: 1, Family: 4}}
+	sockets := socketauthority.New(socketauthority.Config{
+		ListenTCP: func(string, string) (net.Listener, error) { return nil, reachability.ErrUnavailable },
+		ListenPacket: func(_, address string) (net.PacketConn, error) {
+			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			ip := netip.MustParseAddrPort(address).Addr()
+			return addressedPacket{conn, &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: conn.LocalAddr().(*net.UDPAddr).Port}}, nil
+		},
+	})
+	defer sockets.Close()
+	h.native.config.Sockets = sockets
+	defer h.native.Close(context.Background())
+	secondIPv6 := make(chan struct{})
+	gateway := &dualStackGateway{releaseIPv6: make(chan struct{})}
+	staggered := &staggeredDualStackGateway{
+		dualStackGateway: gateway,
+		secondIPv6:       secondIPv6,
+		secondIP:         netip.MustParseAddr("2001:4860::456"),
+	}
+	h.native.config.Reachability = reachability.New(reachability.Config{Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{staggered}})
+	req := request(1)
+	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.native.NewPeerConnection(t.Context(), req)
+	h.native.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	done := make(chan struct{})
+	go func() { defer close(done); h.native.Maintain(t.Context()) }()
+	select {
+	case change := <-changes:
+		if !change.LocalMappingReady {
+			t.Error(change)
+		}
+	case <-time.After(time.Second):
+		t.Error("IPv4 waited for IPv6")
+	}
+	close(gateway.releaseIPv6)
+	select {
+	case change := <-changes:
+		if !change.LocalMappingReady {
+			t.Fatal(change)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new ingress permission was hidden by the IPv4 translation")
+	}
+	close(secondIPv6)
+	<-done
+	select {
+	case extra := <-changes:
+		t.Fatal("second IPv6 GUA pinhole re-emitted MappingReady", extra)
+	default:
+	}
+	path := h.native.paths[pathKey{req.ProtocolSessionID, req.Binding.PeerPathID}]
+	if mapped := h.native.mappedLocked(path); len(mapped) != 1 || !mapped[0].Local.Addr().Is4() {
+		t.Fatal(mapped)
+	}
+	h.now = h.now.Add(time.Minute / 2)
+	h.native.Maintain(t.Context())
+	select {
+	case extra := <-changes:
+		t.Fatal("renewal retried ICE", extra)
+	default:
+	}
+}
+
+func TestTranslationAfterPinholeWakesOnce(t *testing.T) {
+	h := newHarness(t)
+	h.monitor.state.Addresses = append(h.monitor.state.Addresses,
+		networkstate.Address{IP: netip.MustParseAddr("2001:4860::123"), InterfaceIndex: 1},
+		networkstate.Address{IP: netip.MustParseAddr("2001:4860::456"), InterfaceIndex: 1},
+	)
+	h.monitor.state.Routes = []networkstate.Route{{InterfaceIndex: 1, Family: 6}, {InterfaceIndex: 1, Family: 4}}
+	sockets := socketauthority.New(socketauthority.Config{
+		ListenPacket: func(_, address string) (net.PacketConn, error) {
+			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			ip := netip.MustParseAddrPort(address).Addr()
+			return addressedPacket{conn, &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: conn.LocalAddr().(*net.UDPAddr).Port}}, nil
+		},
+	})
+	defer sockets.Close()
+	h.native.config.Sockets = sockets
+	defer h.native.Close(context.Background())
+	releaseIPv4 := make(chan struct{})
+	releaseIPv4TCP := make(chan struct{})
+	gateway := &pinholeFirstGateway{releaseIPv4: releaseIPv4, releaseIPv4TCP: releaseIPv4TCP}
+	h.native.config.Reachability = reachability.New(reachability.Config{Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{gateway}})
+	req := request(1)
+	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.native.NewPeerConnection(t.Context(), req)
+	h.native.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	done := make(chan struct{})
+	go func() { defer close(done); h.native.Maintain(t.Context()) }()
+	select {
+	case change := <-changes:
+		if !change.LocalMappingReady {
+			t.Fatal(change)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("IPv6 pinhole did not emit MappingReady")
+	}
+	close(releaseIPv4)
+	select {
+	case change := <-changes:
+		if !change.LocalMappingReady {
+			t.Fatal(change)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("late IPv4 translation was hidden by earlier IPv6 pinhole")
+	}
+	close(releaseIPv4TCP)
+	<-done
+	select {
+	case extra := <-changes:
+		t.Fatal("second translated protocol re-emitted MappingReady", extra)
+	default:
+	}
+}
+
+type pinholeFirstGateway struct {
+	mappedGateway
+	releaseIPv4    chan struct{}
+	releaseIPv4TCP chan struct{}
+}
+
+func (g *pinholeFirstGateway) Create(ctx context.Context, req reachability.Request) (reachability.Lease, error) {
+	if req.Endpoint.Local.Addr().Is6() {
+		return (&pinholeGateway{}).Create(ctx, req)
+	}
+	wait := g.releaseIPv4
+	if req.Endpoint.Protocol == reachability.TCP {
+		wait = g.releaseIPv4TCP
+	}
+	select {
+	case <-ctx.Done():
+		return reachability.Lease{}, ctx.Err()
+	case <-wait:
+		return g.mappedGateway.Create(ctx, req)
+	}
+}
+
+func (g *pinholeFirstGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+	return g.Create(ctx, req)
+}
+
+type staggeredDualStackGateway struct {
+	*dualStackGateway
+	secondIPv6 chan struct{}
+	secondIP   netip.Addr
+}
+
+func (g *staggeredDualStackGateway) Create(ctx context.Context, req reachability.Request) (reachability.Lease, error) {
+	if req.Endpoint.Local.Addr() == g.secondIP {
+		select {
+		case <-ctx.Done():
+			return reachability.Lease{}, ctx.Err()
+		case <-g.secondIPv6:
+		}
+	}
+	return g.dualStackGateway.Create(ctx, req)
+}
+
+func (g *staggeredDualStackGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+	return g.Create(ctx, req)
+}

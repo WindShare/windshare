@@ -78,16 +78,20 @@ func TestAutoUPnPUnsentCreation(t *testing.T) {
 			defer cancel()
 			route := testUPnPRoute()
 			req := request()
+			primary := service(tc.serviceType)
 			backup := service(WANPPP)
-			if tc.serviceType == WANIPv6Firewall {
-				req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
-				backup = service(WANIPv6Firewall)
-			}
 			backup.URL = "http://192.168.1.1:8081/backup"
+			if tc.serviceType == WANIPv6Firewall {
+				route = firewallRoute()
+				req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
+				primary = ipv6Service(WANIPv6Firewall)
+				backup = ipv6Service(WANIPv6Firewall)
+				backup.URL = "http://[fe80::1]:8081/backup"
+			}
 			var attempts int
-			auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+			auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(tc.serviceType), backup})
+					publish([]Service{primary, backup})
 					return nil
 				},
 				HTTP: func(httpReq *http.Request) (*http.Response, error) {

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
@@ -24,14 +25,18 @@ func testUPnPRoute() upnpRoute {
 type ssdpReply struct {
 	source   string
 	location string
+	raw      string
 }
 
 type ssdpFixture struct {
 	init     sync.Once
 	closed   chan struct{}
 	deadline time.Time
+	target   netip.AddrPort
 	searches []string
 	replies  []ssdpReply
+	writeErr func(version string) error
+	readErr  error
 }
 
 func (s *ssdpFixture) done() chan struct{} {
@@ -49,11 +54,23 @@ func (s *ssdpFixture) SetDeadline(end time.Time) error {
 }
 
 func (s *ssdpFixture) WriteToUDPAddrPort(packet []byte, target netip.AddrPort) (int, error) {
-	if target.String() != ssdpAddress || !strings.HasPrefix(string(packet), "M-SEARCH * HTTP/1.1\r\n") {
+	want := s.target
+	if !want.IsValid() {
+		want = netip.MustParseAddrPort(ssdpIPv4)
+	}
+	host := strings.ToUpper(netip.AddrPortFrom(want.Addr().WithZone(""), want.Port()).String())
+	if target != want || !strings.HasPrefix(string(packet), "M-SEARCH * HTTP/1.1\r\n") ||
+		!strings.Contains(string(packet), "\r\nHOST: "+host+"\r\n") {
 		return 0, errors.New("invalid multicast search")
 	}
 	_, version, _ := strings.Cut(string(packet), "\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:")
-	s.searches = append(s.searches, strings.TrimSuffix(version, "\r\n\r\n"))
+	version = strings.TrimSuffix(version, "\r\n\r\n")
+	if s.writeErr != nil {
+		if err := s.writeErr(version); err != nil {
+			return 0, err
+		}
+	}
+	s.searches = append(s.searches, version)
 	return len(packet), nil
 }
 
@@ -61,6 +78,8 @@ func (s *ssdpFixture) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
 	reply := ssdpReply{}
 	if len(s.replies) > 0 {
 		reply, s.replies = s.replies[0], s.replies[1:]
+	} else if s.readErr != nil {
+		return 0, netip.AddrPort{}, s.readErr
 	}
 	if reply.source == "" {
 		select {
@@ -70,7 +89,10 @@ func (s *ssdpFixture) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
 			return 0, netip.AddrPort{}, context.Canceled
 		}
 	}
-	body := "HTTP/1.1 200 OK\r\nLocation: " + reply.location + "\r\n\r\n"
+	body := reply.raw
+	if body == "" {
+		body = "HTTP/1.1 200 OK\r\nLocation: " + reply.location + "\r\n\r\n"
+	}
 	return copy(b, body), netip.MustParseAddrPort(reply.source), nil
 }
 
@@ -89,18 +111,21 @@ func TestSSDPRetransmissionAndLocationTrust(t *testing.T) {
 		const base = "http://192.168.1.1/"
 		socket := &ssdpFixture{replies: []ssdpReply{
 			{}, // The first pair of datagrams was lost.
-			{"192.168.1.3:1900", base + "spoof"},
-			{gateway, "http://192.168.1.3/wrong"},
-			{gateway, base + "broken"},
-			{gateway, base + "broken"},
-			{gateway, base + "v1"},
-			{gateway, base + "v1"},
-			{gateway, base + "v2"},
+			{source: "192.168.1.3:1900", location: base + "spoof"},
+			{source: gateway, location: "http://192.168.1.3/wrong"},
+			{source: gateway, location: "http://192.168.1.3/wrong"},
+			{source: gateway, location: base + "broken"},
+			{source: gateway, location: base + "broken"},
+			{source: gateway, location: base + "v1"},
+			{source: gateway, location: base + "v1"},
+			{source: gateway, location: base + "v2"},
 		}}
 		var mu sync.Mutex
 		var gets, published []string
+		var events []r.Event
+		route := testUPnPRoute()
 		start := time.Now()
-		err := searchSSDP(t.Context(), socket, testUPnPRoute(), func(req *http.Request) (*http.Response, error) {
+		err := searchSSDP(t.Context(), socket, route, func(req *http.Request) (*http.Response, error) {
 			mu.Lock()
 			gets = append(gets, req.URL.Path)
 			mu.Unlock()
@@ -117,9 +142,16 @@ func TestSSDPRetransmissionAndLocationTrust(t *testing.T) {
 				published = append(published, service.Type)
 			}
 			return len(published) == 3
-		})
+		}, func(e r.Event) { events = append(events, e) })
 		if err != nil || !slices.Equal(socket.searches, []string{"1", "2", "1", "2"}) || time.Since(start) != ssdpRetryDelay {
 			t.Fatal(err, socket.searches, time.Since(start))
+		}
+		if len(events) != 1 || events[0].Kind != "upnp-location-rejected" ||
+			events[0].Endpoint != (r.Endpoint{Generation: route.generation, Egress: route.egress}) ||
+			events[0].GatewayID != route.gateway.String() ||
+			!errors.Is(events[0].Error, r.ErrInvalidResponse) ||
+			!strings.Contains(events[0].Error.Error(), "http://192.168.1.3/wrong") {
+			t.Fatalf("events = %+v", events)
 		}
 		slices.Sort(gets)
 		slices.Sort(published)
@@ -145,9 +177,12 @@ func TestSSDPDiscoveryBudget(t *testing.T) {
 				start := time.Now()
 				ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
 				defer cancel()
-				err := searchSSDP(ctx, socket, testUPnPRoute(), nil, nil)
+				err := searchSSDP(ctx, socket, testUPnPRoute(), nil, nil, nil)
 				if err == nil || len(socket.searches) != tc.sends || time.Since(start) != tc.want {
 					t.Fatal(err, socket.searches, time.Since(start))
+				}
+				if wantEmpty := tc.name == "single window"; errors.Is(err, errDiscoveryEmpty) != wantEmpty {
+					t.Fatalf("errors.Is(%v, errDiscoveryEmpty) = %v, want %v", err, !wantEmpty, wantEmpty)
 				}
 			})
 		})
@@ -163,9 +198,9 @@ func TestSSDPEarlySuccessAndBoundedReplies(t *testing.T) {
 		wantGets int
 		success  bool
 	}{
-		{"first usable", []ssdpReply{{gateway, base + "good"}}, 1, true},
-		{"limit descriptions", []ssdpReply{{gateway, base + "a"}, {gateway, base + "b"}, {gateway, base + "c"}, {gateway, base + "good"}}, maxDescriptionURLs, false},
-		{"limit packets", append(slices.Repeat([]ssdpReply{{"192.168.1.3:1900", base + "bad"}}, maxDiscoveryReplies), ssdpReply{gateway, base + "good"}), 0, false},
+		{"first usable", []ssdpReply{{source: gateway, location: base + "good"}}, 1, true},
+		{"limit descriptions", []ssdpReply{{source: gateway, location: base + "a"}, {source: gateway, location: base + "b"}, {source: gateway, location: base + "c"}, {source: gateway, location: base + "good"}}, maxDescriptionURLs, false},
+		{"limit packets", append(slices.Repeat([]ssdpReply{{source: "192.168.1.3:1900", location: base + "bad"}}, maxDiscoveryReplies), ssdpReply{source: gateway, location: base + "good"}), 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			socket := &ssdpFixture{replies: tc.replies}
@@ -176,7 +211,7 @@ func TestSSDPEarlySuccessAndBoundedReplies(t *testing.T) {
 					return ssdpDescription(WANIPv2, WANIPv6Firewall), nil
 				}
 				return ssdpDescription("unsupported"), nil
-			}, func([]Service) bool { return true })
+			}, func([]Service) bool { return true }, nil)
 			if (err == nil) != tc.success || int(gets.Load()) != tc.wantGets || !slices.Equal(socket.searches, []string{"1", "2"}) {
 				t.Fatal(err, gets.Load(), socket.searches)
 			}
@@ -188,7 +223,7 @@ func TestSSDPFastDescriptionCancelsSlowSibling(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const source = "192.168.1.1:1900"
 		const base = "http://192.168.1.1/"
-		socket := &ssdpFixture{replies: []ssdpReply{{source, base + "slow-v2"}, {source, base + "v1"}}}
+		socket := &ssdpFixture{replies: []ssdpReply{{source: source, location: base + "slow-v2"}, {source: source, location: base + "v1"}}}
 		slow := make(chan struct{})
 		stopped := make(chan struct{})
 		start := time.Now()
@@ -203,7 +238,7 @@ func TestSSDPFastDescriptionCancelsSlowSibling(t *testing.T) {
 			}
 			<-slow
 			return ssdpDescription(WANIPv1), nil
-		}, func(services []Service) bool { return services[0].Type == WANIPv1 })
+		}, func(services []Service) bool { return services[0].Type == WANIPv1 }, nil)
 		if err != nil || time.Since(start) != 0 {
 			t.Fatal(err, time.Since(start))
 		}
@@ -211,6 +246,238 @@ func TestSSDPFastDescriptionCancelsSlowSibling(t *testing.T) {
 		case <-stopped:
 		default:
 			t.Fatal("description request survived search")
+		}
+	})
+}
+
+func TestSSDPEmptyDiscoveryClassification(t *testing.T) {
+	const v4Router = "192.168.1.1:1900"
+	const v4Base = "http://192.168.1.1/"
+	const v6Router = "[fe80::1%7]:1900"
+	const v6Base = "http://[fe80::1]:5000/"
+	for _, tc := range []struct {
+		name      string
+		route     upnpRoute
+		socket    func() *ssdpFixture
+		do        HTTPDo
+		wantEmpty bool
+	}{
+		{
+			name:      "ipv4 clean zero replies",
+			route:     testUPnPRoute(),
+			socket:    func() *ssdpFixture { return &ssdpFixture{} },
+			wantEmpty: true,
+		},
+		{
+			name:      "ipv6 clean zero replies",
+			route:     firewallRoute(),
+			socket:    func() *ssdpFixture { return &ssdpFixture{target: netip.MustParseAddrPort("[ff02::c%7]:1900")} },
+			wantEmpty: true,
+		},
+		{
+			name:  "ipv6 only mismatched family service",
+			route: firewallRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{
+					target:  netip.MustParseAddrPort("[ff02::c%7]:1900"),
+					replies: []ssdpReply{{source: v6Router, location: v6Base + "root.xml"}},
+				}
+			},
+			do:        func(*http.Request) (*http.Response, error) { return ssdpDescription(WANIPv1), nil },
+			wantEmpty: true,
+		},
+		{
+			name:  "matching service published but publish returned false",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: []ssdpReply{{source: v4Router, location: v4Base + "root.xml"}}}
+			},
+			do:        func(*http.Request) (*http.Response, error) { return ssdpDescription(WANIPv1), nil },
+			wantEmpty: false,
+		},
+		{
+			name:  "truncated by maxDiscoveryReplies noise",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: slices.Repeat([]ssdpReply{{source: "192.168.1.9:1900", location: v4Base + "noise"}}, maxDiscoveryReplies)}
+			},
+			wantEmpty: false,
+		},
+		{
+			name:  "truncated by maxDescriptionURLs",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: []ssdpReply{
+					{source: v4Router, location: v4Base + "a"},
+					{source: v4Router, location: v4Base + "b"},
+					{source: v4Router, location: v4Base + "c"},
+				}}
+			},
+			do:        func(*http.Request) (*http.Response, error) { return ssdpDescription("unsupported"), nil },
+			wantEmpty: false,
+		},
+		{
+			name:  "partial udp send failure",
+			route: firewallRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{
+					target: netip.MustParseAddrPort("[ff02::c%7]:1900"),
+					writeErr: func(version string) error {
+						if version == "2" {
+							return errors.New("send igd2 failed")
+						}
+						return nil
+					},
+				}
+			},
+			wantEmpty: false,
+		},
+		{
+			name:  "udp read error",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{readErr: errors.New("udp read failed")}
+			},
+			wantEmpty: false,
+		},
+		{
+			name:  "description http non-200",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: []ssdpReply{{source: v4Router, location: v4Base + "root.xml"}}}
+			},
+			do: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: http.NoBody}, nil
+			},
+			wantEmpty: false,
+		},
+		{
+			name:  "description malformed xml",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: []ssdpReply{{source: v4Router, location: v4Base + "root.xml"}}}
+			},
+			do: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<root>"))}, nil
+			},
+			wantEmpty: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), r.DefaultOperationTimeout)
+				defer cancel()
+				err := searchSSDP(ctx, tc.socket(), tc.route, tc.do, func([]Service) bool { return false }, nil)
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				if errors.Is(err, errDiscoveryEmpty) != tc.wantEmpty {
+					t.Fatalf("searchSSDP err = %v, wantEmpty = %v", err, tc.wantEmpty)
+				}
+				if tc.wantEmpty && !errors.Is(err, r.ErrUnavailable) {
+					t.Fatalf("errDiscoveryEmpty did not wrap ErrUnavailable: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestSSDPRejectedLocationFilteringAndTruncation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		route := firewallRoute()
+		const router = "[fe80::1%7]:1900"
+		// Place a 3-byte UTF-8 rune across the maxTracedLocationBytes boundary.
+		prefix := "http://[2001:4860::1]/"
+		longBase := prefix + strings.Repeat("a", maxTracedLocationBytes-len(prefix)-1) + "中"
+		socket := &ssdpFixture{
+			target: netip.MustParseAddrPort("[ff02::c%7]:1900"),
+			replies: []ssdpReply{
+				{source: router, raw: "HTTP/1.1 500 Internal Server Error\r\nLocation: http://[2001:4860::1]/err\r\n\r\n"},
+				{source: router, raw: "HTTP/1.1 200 OK\r\nLocation: \r\n\r\n"},
+				{source: router, raw: "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:2\r\n\r\n"},
+				{source: router, location: longBase + "/one"},
+				{source: router, location: longBase + "/two"},
+				{},
+				{source: router, location: "http://[2001:4860::1]:5000/rootDesc.xml"},
+				{source: router, location: "http://[2001:4860::1]:5000/rootDesc.xml"},
+			},
+		}
+		var gets atomic.Int32
+		var events []r.Event
+		err := searchSSDP(t.Context(), socket, route, func(*http.Request) (*http.Response, error) {
+			gets.Add(1)
+			return ssdpDescription(WANIPv6Firewall), nil
+		}, func([]Service) bool { return true }, func(e r.Event) { events = append(events, e) })
+		if !errors.Is(err, errDiscoveryEmpty) || !errors.Is(err, r.ErrUnavailable) || gets.Load() != 0 {
+			t.Fatalf("err=%v gets=%d, want errDiscoveryEmpty and 0 GETs", err, gets.Load())
+		}
+		if len(events) != 2 {
+			t.Fatalf("events = %+v, want 2 deduplicated events", events)
+		}
+		wantTruncated := strings.TrimSuffix(longBase, "中") + "..."
+		if !utf8.ValidString(events[0].Error.Error()) || !strings.Contains(events[0].Error.Error(), wantTruncated) {
+			t.Fatalf("truncated event = %+v, want %q", events[0], wantTruncated)
+		}
+		if !strings.Contains(events[1].Error.Error(), "http://[2001:4860::1]:5000/rootDesc.xml") {
+			t.Fatalf("second event = %+v", events[1])
+		}
+	})
+}
+
+func TestAutoUPnPRejectedLocationEntersCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		route := firewallRoute()
+		const router = "[fe80::1%7]:1900"
+		const rejectedURL = "http://[2001:4860::1]:5000/rootDesc.xml"
+		var scans atomic.Int32
+		var events []r.Event
+		observe := func(e r.Event) { events = append(events, e) }
+		auto := &Auto{
+			Gateway:        route.gateway,
+			Egress:         route.egress,
+			DiscoveryLocal: route.local,
+			Observe:        observe,
+			discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
+				scans.Add(1)
+				socket := &ssdpFixture{
+					target: netip.MustParseAddrPort("[ff02::c%7]:1900"),
+					replies: []ssdpReply{
+						{source: router, location: rejectedURL},
+						{source: router, location: rejectedURL},
+					},
+				}
+				return searchSSDP(ctx, socket, key, func(*http.Request) (*http.Response, error) {
+					t.Errorf("unexpected description GET for rejected location")
+					return nil, errors.New("unexpected GET")
+				}, publish, observe)
+			},
+		}
+		req := request()
+		req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4502")
+		if _, err := auto.Create(t.Context(), req); !errors.Is(err, errDiscoveryEmpty) {
+			t.Fatalf("first Create err = %v, want errDiscoveryEmpty", err)
+		}
+		start := time.Now()
+		tcpReq := req
+		tcpReq.Endpoint.Protocol = r.TCP
+		if _, err := auto.Create(t.Context(), tcpReq); !errors.Is(err, errRouteCooldown) || !errors.Is(err, errDiscoveryEmpty) {
+			t.Fatalf("second Create err = %v, want errRouteCooldown+errDiscoveryEmpty", err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 || scans.Load() != 1 {
+			t.Fatalf("second Create elapsed=%v scans=%d, want 0/1", elapsed, scans.Load())
+		}
+		rejectedCount := 0
+		cooldownSkipped := false
+		for _, e := range events {
+			switch e.Kind {
+			case "upnp-location-rejected":
+				rejectedCount++
+			case "upnp-route-cooldown-skipped":
+				cooldownSkipped = true
+			}
+		}
+		if rejectedCount != 1 || !cooldownSkipped {
+			t.Fatalf("rejectedCount=%d cooldownSkipped=%v events=%+v", rejectedCount, cooldownSkipped, events)
 		}
 	})
 }

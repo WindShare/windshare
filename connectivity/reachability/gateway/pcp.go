@@ -27,6 +27,12 @@ type pcpToken struct {
 	Epoch uint32
 }
 
+var _ r.Selector = (*PCP)(nil)
+
+func (p *PCP) Applicable(request r.Request) bool {
+	return request.Endpoint.Egress == p.Egress && p.Server.IsValid() && request.Endpoint.Local.Addr().Is4() == p.Server.Addr().Is4()
+}
+
 func (p *PCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	token, err := p.newToken()
 	if err != nil {
@@ -88,7 +94,7 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	if err != nil {
 		return r.Lease{}, err
 	}
-	if request.Endpoint.Egress != p.Egress || !p.Server.IsValid() || request.Endpoint.Local.Addr().Is4() != p.Server.Addr().Is4() {
+	if !p.Applicable(request) {
 		return r.Lease{}, r.ErrUnavailable
 	}
 	token, ok := previous.Token.(pcpToken)

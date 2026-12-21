@@ -206,14 +206,20 @@ type discoveredToken struct {
 	token  any
 }
 
+var _ r.Selector = (*discoveredPCP)(nil)
+
+func (p *discoveredPCP) Applicable(request r.Request) bool {
+	return p.fallback.Applicable(request)
+}
+
 func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
 	}
-	router := p.fallback.Server.Addr()
-	if request.Endpoint.Egress != p.fallback.Egress || request.Endpoint.Local.Addr().Is4() != router.Is4() {
+	if !p.Applicable(request) {
 		return r.Lease{}, r.ErrUnavailable
 	}
+	router := p.fallback.Server.Addr()
 	catalog := p.discovery.lookup(p.key, p.address)
 	servers := catalog.forRoute(router, p.fallback.Egress)
 	return p.createFrom(ctx, request, servers)
