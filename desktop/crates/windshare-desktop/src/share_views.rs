@@ -87,7 +87,7 @@ impl Desktop {
             )
     }
     fn visible_shares(&self, cx: &Context<Self>) -> Vec<&Share> {
-        let query = self.search.read(cx).value().to_lowercase();
+        let query = self.search.read(cx).editing_text().to_lowercase();
         self.shares
             .iter()
             .filter(|share| {

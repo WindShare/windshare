@@ -1,11 +1,10 @@
 use super::{
     Input, InputEvent,
-    buffer::Edit,
     navigation::{Direction, MoveUnit},
     paint::ScrollRequest,
     purpose::Purpose,
 };
-use gpui::{ClipboardItem, Context, KeyDownEvent, Keystroke, Window};
+use gpui::{ClipboardItem, Context, EntityInputHandler, KeyDownEvent, Keystroke, Window};
 
 #[derive(PartialEq, Eq)]
 enum Command {
@@ -90,6 +89,9 @@ impl Input {
             return;
         }
         cx.stop_propagation();
+        if matches!(command, Command::SelectAll | Command::Move { .. }) {
+            self.finish_composition(window, cx);
+        }
         let selection = self.buffer.selection();
         match command {
             Command::Submit => cx.emit(InputEvent::Submit),
@@ -100,16 +102,16 @@ impl Input {
             Command::Copy | Command::Cut => {
                 if !selection.is_empty() && self.purpose == Purpose::Text {
                     cx.write_to_clipboard(ClipboardItem::new_string(
-                        self.value()[selection.clone()].into(),
+                        self.editing_text()[selection.clone()].into(),
                     ));
                     if command == Command::Cut {
-                        self.replace(selection, "", Edit::Commit, window, cx);
+                        self.replace(selection, "", window, cx);
                     }
                 }
             }
             Command::Paste => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.replace(selection, &text, Edit::Commit, window, cx);
+                if let Some(item) = cx.read_from_clipboard() {
+                    self.paste(item, window, cx);
                 }
             }
             Command::Move {
@@ -137,7 +139,7 @@ impl Input {
                     selection
                 };
                 if !range.is_empty() {
-                    self.replace(range, "", Edit::Commit, window, cx);
+                    self.replace(range, "", window, cx);
                 }
             }
         }

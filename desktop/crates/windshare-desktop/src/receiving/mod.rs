@@ -328,8 +328,8 @@ impl Desktop {
             .receive_open_request
             .error()
             .map(|failure| locale.receive_open_error(failure));
-        let link_empty = self.link_input.read(cx).value().trim().is_empty();
-        let key_empty = needs_key && self.receive_ui.key_input.read(cx).value().trim().is_empty();
+        let link_empty = self.link_input.read(cx).value().is_empty();
+        let key_empty = needs_key && self.receive_ui.key_input.read(cx).value().is_empty();
         let disabled = model.receive_open_request.is_pending()
             || self.runtime.selection_disabled(cx)
             || link_empty

@@ -92,7 +92,8 @@ impl SetupDialog {
                 window,
                 |this, _, event, _, cx| match event {
                     InputEvent::Submit => this.submit(cx),
-                    InputEvent::Changed => cx.notify(),
+                    InputEvent::ValueChanged => cx.notify(),
+                    InputEvent::DraftChanged | InputEvent::Pasted => {}
                 },
             ));
         }

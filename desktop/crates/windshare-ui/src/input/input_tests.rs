@@ -1,35 +1,42 @@
 use super::{
-    buffer::{Edit, EditEffect, TextBuffer},
+    buffer::{DisplayChange, Edit, EditEffect, TextBuffer, ValuePolicy},
     navigation::{next_word, previous_word},
     paint::{ScrollRequest, resolve_scroll},
 };
+
+const fn effect(display: DisplayChange, value_changed: bool) -> EditEffect {
+    EditEffect {
+        display,
+        value_changed,
+    }
+}
 
 #[test]
 fn unchanged_edits_preserve_content_even_when_the_selection_collapses() {
     let mut buffer = TextBuffer::default();
     assert_eq!(
         buffer.replace(0..0, "a\r\nb\n", Edit::Commit),
-        EditEffect::Content
+        effect(DisplayChange::Text, true)
     );
     assert_eq!(buffer.value(), "a  b ");
     assert_eq!(
         buffer.replace(5..5, "", Edit::Commit),
-        EditEffect::Unchanged
+        effect(DisplayChange::None, false)
     );
     assert_eq!(
         buffer.replace(0..5, "a\r\nb\n", Edit::Commit),
-        EditEffect::Unchanged
+        effect(DisplayChange::None, false)
     );
     buffer.select_all();
     assert_eq!(
         buffer.replace(buffer.selection(), "a  b ", Edit::Commit),
-        EditEffect::Selection
+        effect(DisplayChange::Selection, false)
     );
     assert_eq!(buffer.selection(), 5..5);
     buffer.move_cursor(0, false);
     assert_eq!(
         buffer.replace(0..0, "", Edit::Commit),
-        EditEffect::Unchanged
+        effect(DisplayChange::None, false)
     );
 }
 
@@ -43,27 +50,30 @@ fn preedit_uses_relative_utf16_offsets_and_commits_identical_text_once() {
     let range = buffer.replacement_range(Some(2..2));
     assert_eq!(
         buffer.replace(range, "你🌏", preedit(1..3)),
-        EditEffect::Content
+        effect(DisplayChange::Text, false)
     );
-    assert_eq!(buffer.value(), "😃你🌏后");
-    assert_eq!(&buffer.value()[buffer.selection()], "🌏");
+    assert_eq!(buffer.value(), "😃后");
+    assert_eq!(buffer.text(), "😃你🌏后");
+    assert_eq!(&buffer.text()[buffer.selection()], "🌏");
     assert_eq!(buffer.utf16_range(buffer.selection()), 3..5);
     let range = buffer.replacement_range(None);
     assert_eq!(
         buffer.replace(range, "你🌏", preedit(2..8)),
-        EditEffect::Unchanged
+        effect(DisplayChange::None, false)
     );
     let range = buffer.replacement_range(None);
     assert_eq!(
         buffer.replace(range, "你🌏", preedit(3..3)),
-        EditEffect::Selection
+        effect(DisplayChange::Selection, false)
     );
     let range = buffer.replacement_range(None);
     assert_eq!(
         buffer.replace(range, "你🌏", Edit::Commit),
-        EditEffect::Composition
+        effect(DisplayChange::Mark, true)
     );
+    assert_eq!(buffer.value(), "😃你🌏后");
     assert!(buffer.marked().is_none());
+    assert!(buffer.unmark().is_none());
     assert_eq!(buffer.utf16_range(buffer.selection()), 5..5);
 }
 
@@ -171,4 +181,135 @@ fn word_navigation_shares_url_stops_and_skips_whitespace_directionally() {
     assert_eq!(previous_word("hello   world  ", 8), 0);
     assert_eq!(next_word("  hello   world", 0), 7);
     assert_eq!(next_word("  hello   world", 7), 15);
+}
+
+#[test]
+fn cancelled_preedit_restores_the_replaced_selection_and_committed_value() {
+    let mut buffer = TextBuffer::default();
+    buffer.replace(0..0, "a🌏b", Edit::Commit);
+    for explicit in [false, true] {
+        buffer.set_selection_utf16(1..3);
+        for candidate in ["n", "ni", "你"] {
+            let update = buffer.native_edit(
+                None,
+                candidate,
+                Edit::Preedit {
+                    selection_utf16: None,
+                },
+            );
+            assert_eq!(update, effect(DisplayChange::Text, false));
+            assert_eq!(buffer.value(), "a🌏b");
+        }
+        let cancel = buffer.native_edit(explicit.then_some(1..2), "", Edit::Commit);
+        assert_eq!(cancel, effect(DisplayChange::Text, false));
+        assert_eq!(buffer.text(), "a🌏b");
+        assert_eq!(buffer.utf16_range(buffer.selection()), 1..3);
+        assert!(buffer.marked().is_none());
+    }
+    assert!(buffer.native_edit(None, "", Edit::Commit).value_changed);
+    assert_eq!(buffer.value(), "ab");
+}
+
+#[test]
+fn composition_ends_once_and_only_net_value_changes_reach_forms() {
+    let mut buffer = TextBuffer::default();
+    let candidate = || Edit::Preedit {
+        selection_utf16: None,
+    };
+    buffer.replace(0..0, "a", Edit::Commit);
+    buffer.native_edit(None, "n", candidate());
+    assert_eq!(
+        buffer.native_edit(None, "", candidate()),
+        effect(DisplayChange::Text, false)
+    );
+    assert_eq!(buffer.text(), "a");
+    buffer.native_edit(None, "你", candidate());
+    assert_eq!(buffer.unmark(), Some(effect(DisplayChange::Mark, true)));
+    assert_eq!(buffer.value(), "a你");
+    buffer.select_all();
+    buffer.native_edit(None, "ni", candidate());
+    assert_eq!(
+        buffer.native_edit(None, "a你", Edit::Commit),
+        effect(DisplayChange::Text, false)
+    );
+    buffer.native_edit(None, "x", candidate());
+    assert!(
+        buffer
+            .replace(0..buffer.text().len(), "", Edit::Commit)
+            .value_changed
+    );
+    assert_eq!(buffer.value(), "");
+    assert!(buffer.marked().is_none());
+}
+
+#[test]
+fn trimmed_values_follow_the_submitted_text_while_preserving_edit_coordinates() {
+    let mut buffer = TextBuffer::default();
+    buffer.policy = ValuePolicy::Trimmed;
+    let link = "https://example.org/s/ID";
+    buffer.replace(0..0, link, Edit::Commit);
+    buffer.select_all();
+    let paste = buffer.replace(buffer.selection(), &format!(" {link}\r\n"), Edit::Commit);
+    assert_eq!(paste, effect(DisplayChange::Text, false));
+    assert_eq!(buffer.value(), link);
+    assert_eq!(buffer.cursor(), buffer.text().len());
+    buffer.native_edit(
+        None,
+        " ",
+        Edit::Preedit {
+            selection_utf16: None,
+        },
+    );
+    assert!(!buffer.unmark().unwrap().value_changed);
+    assert!(buffer.replace(2..2, " ", Edit::Commit).value_changed);
+    assert_eq!(buffer.value(), "h ttps://example.org/s/ID");
+}
+
+#[test]
+fn trimmed_edits_match_full_value_comparison_at_each_boundary() {
+    let mut buffer = TextBuffer::default();
+    buffer.policy = ValuePolicy::Trimmed;
+    for original in ["", "  ", "a", " a b ", "\u{3000}中 a"] {
+        for (start, _) in original.char_indices().chain([(original.len(), ' ')]) {
+            for end in (start..=original.len()).filter(|&i| original.is_char_boundary(i)) {
+                for inserted in ["", " ", " a", "b ", "中", "  a b"] {
+                    buffer.replace(0..buffer.text().len(), original, Edit::Commit);
+                    let change = buffer.replace(start..end, inserted, Edit::Commit);
+                    assert_eq!(
+                        change.value_changed,
+                        original.trim() != buffer.text().trim(),
+                        "{original:?} {start}..{end} {inserted:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn word_edits_stop_between_han_and_version_numbers_in_both_directions() {
+    let name = "2026年12月设计素材v2";
+    let version = name.len() - 2;
+    assert_eq!(previous_word(name, name.len()), version);
+    assert_eq!(next_word(name, version), name.len());
+    assert_eq!(previous_word(name, version), "2026年12月设计素".len());
+    assert_eq!(next_word(name, 0), "2026".len());
+    for text in [
+        name,
+        "abc def了",
+        "🌏.文件_v2",
+        "e\u{301}cole版本3",
+        "example.com/a-b",
+    ] {
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let end = next_word(text, cursor);
+            assert!(end > cursor);
+            assert_eq!(
+                previous_word(text, end),
+                cursor + text[cursor..].len() - text[cursor..].trim_start().len()
+            );
+            cursor = end;
+        }
+    }
 }

@@ -22,7 +22,7 @@ impl Input {
         } else {
             unit
         };
-        let text = self.value();
+        let text = self.editing_text();
         let cursor = self.buffer.cursor();
         match (direction, unit) {
             (Direction::Backward, MoveUnit::Grapheme) => previous_grapheme(text, cursor),
@@ -84,8 +84,18 @@ pub(super) fn previous_word(text: &str, cursor: usize) -> usize {
         return 0;
     };
     let target = classify_grapheme(first);
+    // Unicode separates Han characters from adjacent Latin text and digits.
+    // Keep the finer punctuation stops for URLs such as example.org.
+    let limit = if target == TokenClass::Word {
+        text[..boundary + first.len()]
+            .split_word_bound_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    } else {
+        0
+    };
     for (index, grapheme) in iter {
-        if classify_grapheme(grapheme) != target {
+        if index < limit || classify_grapheme(grapheme) != target {
             break;
         }
         boundary = index;
@@ -107,9 +117,18 @@ pub(super) fn next_word(text: &str, cursor: usize) -> usize {
         return text.len();
     };
     let target = classify_grapheme(first);
-    let mut end = cursor + first_index + first.len();
+    let start = cursor + first_index;
+    let limit = if target == TokenClass::Word {
+        text[start..]
+            .split_word_bounds()
+            .next()
+            .map_or(text.len(), |word| start + word.len())
+    } else {
+        text.len()
+    };
+    let mut end = start + first.len();
     for (index, grapheme) in iter {
-        if classify_grapheme(grapheme) != target {
+        if cursor + index >= limit || classify_grapheme(grapheme) != target {
             break;
         }
         end = cursor + index + grapheme.len();

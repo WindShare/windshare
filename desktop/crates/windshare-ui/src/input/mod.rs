@@ -10,17 +10,21 @@ mod purpose;
 mod tests;
 
 use crate::{INPUT_FONT_SIZE, INPUT_LINE_HEIGHT, Theme, Tone};
-use buffer::{Edit, EditEffect, TextBuffer};
+use buffer::{DisplayChange, Edit, EditEffect, TextBuffer, ValuePolicy};
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Role, SharedString, Window, div, prelude::*, px,
+    App, Context, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent, Pixels, Role,
+    SharedString, Window, div, prelude::*, px,
 };
 use paint::{ScrollRequest, Viewport};
 use std::ops::Range;
 
-#[derive(Clone, Copy)]
 pub enum InputEvent {
-    Changed,
+    /// The committed value changed, including when the IME accepts the displayed draft.
+    ValueChanged,
+    /// Only the editable text changed. Live search can follow it without submitting it.
+    DraftChanged,
+    /// Plain text was accepted, even if it replaced an identical selection.
+    Pasted,
     Submit,
 }
 
@@ -83,17 +87,31 @@ impl Input {
             |tone| tone.accent(theme).opacity(0.35),
         )
     }
+    /// Ignore outer whitespace when reading and comparing committed values.
+    pub const fn trimmed(mut self) -> Self {
+        self.buffer.policy = ValuePolicy::Trimmed;
+        self
+    }
+
+    /// The text as displayed, including any unconfirmed IME candidate.
+    pub fn editing_text(&self) -> &str {
+        self.buffer.text()
+    }
+
+    /// Form value after applying the field's whitespace policy, excluding IME drafts.
     pub fn value(&self) -> &str {
         self.buffer.value()
     }
 
     pub fn set_value(&mut self, value: impl AsRef<str>, cx: &mut Context<Self>) {
         self.selecting = false;
-        if self.apply_edit(0..self.value().len(), value.as_ref(), Edit::Commit, cx)
-            != EditEffect::Unchanged
-        {
+        let effect =
+            self.buffer
+                .replace(0..self.editing_text().len(), value.as_ref(), Edit::Commit);
+        if effect.display != DisplayChange::None {
             self.scroll = px(0.);
         }
+        self.publish(effect, cx);
     }
 
     pub fn set_labels(
@@ -119,6 +137,9 @@ impl Input {
         if disabled {
             // Drop transient drag and IME composition state so locking never leaves dangling edits.
             self.selecting = false;
+            if let Some(effect) = self.buffer.cancel_composition() {
+                self.publish(effect, cx);
+            }
             self.buffer.move_cursor(self.buffer.cursor(), false);
         }
         cx.notify();
@@ -128,41 +149,48 @@ impl Input {
             window.focus(&self.focus, cx);
         }
     }
-    fn apply_edit(
-        &mut self,
-        range: Range<usize>,
-        text: &str,
-        edit: Edit,
-        cx: &mut Context<Self>,
-    ) -> EditEffect {
-        let effect = self.buffer.replace(range, text, edit);
-        if effect == EditEffect::Content {
-            if let Some(viewport) = &mut self.viewport {
-                viewport.invalidate_text();
-            }
-            cx.emit(InputEvent::Changed);
+    fn publish(&mut self, effect: EditEffect, cx: &mut Context<Self>) {
+        if effect.display == DisplayChange::Text
+            && let Some(viewport) = &mut self.viewport
+        {
+            viewport.invalidate_text();
         }
-        if effect != EditEffect::Unchanged {
+        if effect.value_changed {
+            cx.emit(InputEvent::ValueChanged);
+        } else if effect.display == DisplayChange::Text {
+            cx.emit(InputEvent::DraftChanged);
+        }
+        if effect.display != DisplayChange::None {
             self.scroll_request = ScrollRequest::RevealContext;
             cx.notify();
         }
-        effect
+    }
+
+    fn edited(&mut self, effect: EditEffect, window: &Window, cx: &mut Context<Self>) {
+        self.publish(effect, cx);
+        match effect.display {
+            DisplayChange::Text | DisplayChange::Mark => {
+                window.notify_text_input_changed(&self.focus);
+            }
+            DisplayChange::Selection => window.notify_text_selection_changed(&self.focus),
+            DisplayChange::None => {}
+        }
     }
 
     fn replace(
         &mut self,
         range: Range<usize>,
         text: &str,
-        edit: Edit,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        match self.apply_edit(range, text, edit, cx) {
-            EditEffect::Content | EditEffect::Composition => {
-                window.notify_text_input_changed(&self.focus);
-            }
-            EditEffect::Selection => window.notify_text_selection_changed(&self.focus),
-            EditEffect::Unchanged => {}
+        let effect = self.buffer.replace(range, text, Edit::Commit);
+        self.edited(effect, window, cx);
+    }
+
+    fn finish_composition(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(effect) = self.buffer.unmark() {
+            self.edited(effect, window, cx);
         }
     }
 
@@ -184,6 +212,7 @@ impl Input {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        self.finish_composition(window, cx);
         if event.click_count >= 2 {
             self.buffer.select_all();
             // Do not start a drag selection after select-all, or slight pointer
@@ -196,16 +225,11 @@ impl Input {
         }
         self.selection_changed(ScrollRequest::Minimal, window, cx);
     }
-    fn on_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.selecting {
+    fn extend_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || !self.focus.is_focused(window) || !window.is_window_active() {
             return;
         }
-        let next = self.index_at(event.position, window, paint::HitTest::Drag);
+        let next = self.index_at(window.mouse_position(), window, paint::HitTest::Drag);
         if next == self.buffer.cursor() {
             return;
         }
@@ -252,14 +276,17 @@ impl Render for Input {
                     .focus(|s| s.border_color(focus_color))
                     .on_key_down(cx.listener(Self::key))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-                    .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, _| this.selecting = false),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.selecting = false),
+                        cx.listener(|this, _, window, cx| {
+                            // A fast drag can finish before GPUI paints the pressed state.
+                            this.extend_drag(window, cx);
+                            this.selecting = false;
+                        }),
                     )
             })
             .child(paint::text_canvas(cx.entity()))

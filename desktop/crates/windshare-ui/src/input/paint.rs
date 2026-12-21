@@ -1,7 +1,8 @@
 use super::{INPUT_FONT_SIZE, INPUT_LINE_HEIGHT, Input, Theme};
 use gpui::{
-    Bounds, ContentMask, ElementInputHandler, Entity, IntoElement, Pixels, Point, ShapedLine,
-    SharedString, Styled, TextAlign, TextRun, Window, canvas, fill, point, px, size,
+    Bounds, ContentMask, DispatchPhase, ElementInputHandler, Entity, IntoElement, MouseMoveEvent,
+    Pixels, Point, ShapedLine, SharedString, Styled, TextAlign, TextRun, Window, canvas, fill,
+    point, px, size,
 };
 
 const CARET_WIDTH: f32 = 1.5;
@@ -99,7 +100,7 @@ fn shape_line(text: SharedString, run: &TextRun, window: &Window) -> ShapedLine 
 
 impl Input {
     fn scroll_for(&self, line: &ShapedLine, width: Pixels) -> Pixels {
-        if self.value().is_empty() {
+        if self.editing_text().is_empty() {
             return px(0.);
         }
         let caret = line.x_for_index(self.display_offset(self.buffer.cursor()));
@@ -115,7 +116,7 @@ impl Input {
     // Native IMEs can query coordinates synchronously after changing the preedit.
     // Keep the canvas font across edits and reshape once if paint has not caught up.
     fn geometry(&mut self, window: &Window) -> Option<(&ShapedLine, Bounds<Pixels>, Pixels)> {
-        if self.value().is_empty() {
+        if self.editing_text().is_empty() {
             return None;
         }
         if self.viewport.as_ref()?.line.is_none() {
@@ -179,7 +180,7 @@ fn shape(
     window: &Window,
 ) -> (ShapedLine, TextRun, Pixels) {
     let style = window.text_style();
-    let text: SharedString = if field.value().is_empty() {
+    let text: SharedString = if field.editing_text().is_empty() {
         field.placeholder.clone()
     } else {
         field.display_value().into()
@@ -187,7 +188,7 @@ fn shape(
     let run = TextRun {
         len: text.len(),
         font: style.font(),
-        color: if field.value().is_empty() || field.disabled {
+        color: if field.editing_text().is_empty() || field.disabled {
             theme.muted_text()
         } else {
             style.color
@@ -199,6 +200,16 @@ fn shape(
     let line = shape_line(text, &run, window);
     let scroll = field.scroll_for(&line, bounds.size.width);
     (line, run, scroll)
+}
+
+// Div mouse moves stop at the hitbox. Check the active drag at dispatch time
+// so a quick press, move and release also work within a single painted frame.
+fn track_drag(input: Entity<Input>, window: &mut Window) {
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture && event.dragging() && input.read(cx).selecting {
+            input.update(cx, |field, cx| field.extend_drag(window, cx));
+        }
+    });
 }
 
 pub(super) fn text_canvas(input: Entity<Input>) -> impl IntoElement {
@@ -224,7 +235,16 @@ pub(super) fn text_canvas(input: Entity<Input>) -> impl IntoElement {
                 .filter(|_| !field.disabled)
                 .map(|range| field.display_offset(range.start)..field.display_offset(range.end));
             let origin = point(bounds.left() - scroll, bounds.top());
+            if focused && field.selecting && !selection.is_empty() && scroll != field.scroll {
+                let x = window.mouse_position().x;
+                // A stationary pointer beyond an edge can reveal more text until the next
+                // frame no longer scrolls or the user releases the button.
+                if (x < bounds.left() && cursor > 0) || (x > bounds.right() && cursor < line.len) {
+                    window.on_next_frame(window.handler_for(&input, Input::extend_drag));
+                }
+            }
             if !field.disabled {
+                track_drag(input.clone(), window);
                 window.handle_input(
                     &field.focus,
                     ElementInputHandler::new(bounds, input.clone()),
