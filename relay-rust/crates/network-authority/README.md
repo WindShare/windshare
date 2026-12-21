@@ -99,7 +99,7 @@ give Lowest. Compare `governor_priority_estimate_exhausted`
 Usage retries preserve batch IDs and accounting days across restarts.
 Revocations and blocks persist until an explicit newer decision.
 
-Deploy matching relay and authority builds for `priority_intervals_ms`. Drain
+Deploy matching relay and authority builds for node usage v3 (`priority_intervals_ms`). Drain
 old usage outboxes first. The millisecond ledger requires fresh daily usage
 records.
 

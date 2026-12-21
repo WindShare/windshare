@@ -156,7 +156,7 @@ test('the local Worker preserves account and node policy across signed reports a
     return decoded.result;
   }
   const usage = (value, options) => nodeRequest('/v1/node/usage',
-    'windshare/node-usage/v2\0', 'windshare/authority-response/v4\0', value, options);
+    'windshare/node-usage/v3\0', 'windshare/authority-response/v4\0', value, options);
   const status = () => usage({ ...batch, id: [...randomBytes(16)] });
   const initial = await status();
   assert.equal(initial.kind, 'status');

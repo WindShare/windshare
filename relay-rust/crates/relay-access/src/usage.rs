@@ -17,7 +17,7 @@ pub const STATUS_BATCH_ENTRIES: usize = 1024;
 pub const MAX_REPORT_BYTES: usize = 512 * 1024;
 // Matches the signed 64-bit SQLite integer range used by relay node outboxes.
 pub const MAX_USAGE_SEQ: u64 = i64::MAX.cast_unsigned();
-pub const USAGE_DOMAIN: &[u8] = b"windshare/node-usage/v2\0";
+pub const USAGE_DOMAIN: &[u8] = b"windshare/node-usage/v3\0";
 pub const RESPONSE_DOMAIN: &[u8] = b"windshare/authority-response/v4\0";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

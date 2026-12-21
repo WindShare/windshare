@@ -420,3 +420,72 @@ fn split_priority_records_apply_once_and_retries_acknowledge_without_writes() {
     assert_eq!(authority.store.key_reads(&key("usage", &a)), 0);
     assert_eq!(authority.daily_usage(&a, day).unwrap().priority_ms, 4_000);
 }
+
+#[test]
+fn legacy_v2_usage_domain_is_rejected_even_for_status_and_byte_only_batches() {
+    let mut authority = fixture();
+    let account = authority
+        .register("source", registration(1))
+        .unwrap()
+        .account;
+    let node = SigningKey::from_bytes(&[9; 32]);
+    authority.seed_node(node.verifying_key().to_bytes(), Zone::Global, "relay");
+    let now = authority.environment.now;
+    let day = now / DAY_SECONDS;
+    let bodies = [
+        ReportBody::Status {
+            resident_accounts: vec![account],
+            build: None,
+            load: Load {
+                relay_budget: None,
+                applied_policy_version: 0,
+                resident_shares: 0,
+                active_sessions: 1,
+                wire_bytes: 0,
+                forwarded_bytes: 0,
+                admission_refusals: 0,
+                connections: None,
+            },
+        },
+        ReportBody::Usage {
+            seq: NonZeroU64::MIN,
+            records: vec![UsageRecord {
+                account,
+                day,
+                bytes: 64,
+                priority_intervals: Vec::new(),
+            }],
+        },
+        ReportBody::EntitlementLookup {
+            accounts: vec![account],
+        },
+    ];
+    for body in bodies {
+        let batch = Batch {
+            id: [7; 16],
+            node: node.verifying_key().to_bytes(),
+            issuer: authority.signing.generation.issuer,
+            created_at: now,
+            body,
+        };
+        let legacy = trust::sign(
+            b"windshare/node-usage/v2\0",
+            &serde_json::to_vec(&batch).unwrap(),
+            &node,
+        );
+        let fault = authority
+            .usage(&legacy)
+            .unwrap_err()
+            .downcast::<Fault>()
+            .unwrap();
+        assert!(
+            matches!(fault, Fault::Denied { ref reason } if reason == "node_signature"),
+            "expected node_signature rejection, got {fault:?}"
+        );
+    }
+    let current = status_batch(&authority, &node, account, 8);
+    assert!(matches!(
+        reply(&mut authority, &current),
+        ReportResult::Status { .. }
+    ));
+}
