@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"cmp"
 	"bytes"
 	"context"
 	"encoding/xml"
@@ -20,9 +21,16 @@ import (
 )
 
 const maxServices = 8
-const maxDiscoveryReplies = 16
+const maxDiscoveryReplies = 32
+const maxDescriptionFetches = 8
 const ssdpAddress = "239.255.255.250:1900"
-const ssdpSearch = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+
+// Query IGDv2 before IGDv1 so routers exposing WANIPConnection:2 or
+// WANIPv6FirewallControl:1 are discovered while IGDv1-only gateways still reply.
+const (
+	ssdpSearchIGDv2 = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:2\r\n\r\n"
+	ssdpSearchIGDv1 = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+)
 
 func EgressID(index int) string { return strconv.Itoa(index) }
 
@@ -90,6 +98,9 @@ func (a *AutoUPnP) Create(ctx context.Context, request r.Request) (r.Lease, erro
 			lease.Token = autoToken{service: service, token: lease.Token}
 			return lease, nil
 		}
+		if ctx.Err() != nil {
+			return r.Lease{}, ctx.Err()
+		}
 	}
 	return r.Lease{}, r.ErrUnavailable
 }
@@ -114,6 +125,10 @@ func (a *AutoUPnP) Delete(ctx context.Context, request r.Request, lease r.Lease)
 	return (&UPnP{Service: token.service, HTTP: a.HTTP}).Delete(ctx, request, lease)
 }
 func DiscoverUPnP(ctx context.Context, local, gateway netip.Addr, egress string) ([]Service, error) {
+	return discoverUPnP(ctx, local, gateway, egress, netip.MustParseAddrPort(ssdpAddress), nil)
+}
+
+func discoverUPnP(ctx context.Context, local, gateway netip.Addr, egress string, target netip.AddrPort, do HTTPDo) ([]Service, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -122,55 +137,116 @@ func DiscoverUPnP(ctx context.Context, local, gateway netip.Addr, egress string)
 	}
 	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, 0)))
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(ctx.Err(), err)
 	}
-	defer conn.Close()
 	deadline := time.Now().Add(time.Second)
 	if bound, ok := ctx.Deadline(); ok && bound.Before(deadline) {
 		deadline = bound
 	}
 	_ = conn.SetDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-	defer stop()
-	if _, err = conn.WriteToUDPAddrPort([]byte(ssdpSearch), netip.MustParseAddrPort(ssdpAddress)); err != nil {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer func() {
+		if stop() {
+			_ = conn.Close()
+		}
+	}()
+	if err := sendSSDPProbes(ctx, conn, target); err != nil {
 		return nil, err
 	}
+	if do == nil {
+		client, transport := gatewayHTTP(local)
+		defer transport.CloseIdleConnections()
+		do = client.Do
+	}
+	return readSSDPServices(ctx, conn, gateway, egress, do)
+}
+
+func sendSSDPProbes(ctx context.Context, conn *net.UDPConn, target netip.AddrPort) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var sent int
+	var writeErr error
+	for _, probe := range [2]string{ssdpSearchIGDv2, ssdpSearchIGDv1} {
+		if _, err := conn.WriteToUDPAddrPort([]byte(probe), target); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			writeErr = err
+			continue
+		}
+		sent++
+	}
+	if sent == 0 {
+		return cmp.Or(ctx.Err(), writeErr)
+	}
+	return nil
+}
+
+func readSSDPServices(ctx context.Context, conn *net.UDPConn, gateway netip.Addr, egress string, do HTTPDo) ([]Service, error) {
+	seenLocations := make(map[string]struct{}, maxDescriptionFetches)
 	buffer := make([]byte, 4096)
 	for range maxDiscoveryReplies {
 		n, source, err := conn.ReadFromUDPAddrPort(buffer)
 		if err != nil {
-			return nil, err
+			return nil, cmp.Or(ctx.Err(), err)
 		}
 		if source.Addr().Unmap() != gateway.Unmap() {
 			continue
 		}
-		response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(buffer[:n])), nil)
-		if err != nil {
+		location, ok := parseSSDPLocation(buffer[:n], gateway)
+		if !ok {
 			continue
 		}
-		location := response.Header.Get("Location")
-		_ = response.Body.Close()
-		if !validControlURL(location, gateway) {
+		if _, duplicate := seenLocations[location]; duplicate {
 			continue
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
+		if len(seenLocations) >= maxDescriptionFetches {
+			break
+		}
+		seenLocations[location] = struct{}{}
+		services, err := fetchDescription(ctx, do, location, gateway, egress)
 		if err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
 		}
-		client, transport := gatewayHTTP(local)
-		description, err := client.Do(request)
-		transport.CloseIdleConnections()
-		if err != nil {
-			return nil, err
+		if len(services) > 0 {
+			return services, nil
 		}
-		services, parseErr := ParseDescription(description.Body, location, gateway, egress)
-		_ = description.Body.Close()
-		if description.StatusCode != http.StatusOK {
-			return nil, r.ErrUnavailable
-		}
-		return services, parseErr
 	}
-	return nil, r.ErrUnavailable
+	return nil, cmp.Or(ctx.Err(), r.ErrUnavailable)
+}
+
+func parseSSDPLocation(raw []byte, gateway netip.Addr) (string, bool) {
+	response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), nil)
+	if err != nil {
+		return "", false
+	}
+	statusCode := response.StatusCode
+	location := strings.TrimSpace(response.Header.Get("Location"))
+	_ = response.Body.Close()
+	if statusCode != http.StatusOK || !validControlURL(location, gateway) {
+		return "", false
+	}
+	return location, true
+}
+
+func fetchDescription(ctx context.Context, do HTTPDo, location string, gateway netip.Addr, egress string) ([]Service, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
+	if err != nil {
+		return nil, err
+	}
+	description, err := do(request)
+	if err != nil {
+		return nil, cmp.Or(ctx.Err(), err)
+	}
+	defer description.Body.Close()
+	if description.StatusCode != http.StatusOK {
+		return nil, r.ErrUnavailable
+	}
+	return ParseDescription(description.Body, location, gateway, egress)
 }
 func ParseDescription(reader io.Reader, location string, gateway netip.Addr, egress string) ([]Service, error) {
 	body, err := io.ReadAll(io.LimitReader(reader, maxXMLBytes+1))
