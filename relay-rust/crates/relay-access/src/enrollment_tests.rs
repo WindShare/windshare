@@ -24,8 +24,12 @@ fn approval_claim_retry_and_install_keep_one_credential() {
             last_approval_limit: None
         })
     );
-    enrollment.approve([2; 16], 1).unwrap();
-    enrollment.approve([3; 16], 2).unwrap();
+    enrollment.approve_pending([2; 16], 1).unwrap();
+    assert_eq!(enrollment.approved_credential(2), Ok(Some([2; 16])));
+    assert_eq!(
+        enrollment.approve_pending([3; 16], 2),
+        Err(Refusal::AlreadyCompleted)
+    );
     assert!(matches!(
         enrollment.poll(Digest::of(b"claim"), 2),
         Err(Refusal::SlowDown { .. })
@@ -78,7 +82,10 @@ fn capacity_notice_survives_repeated_polls_until_approval() {
         );
         assert!(enrollment.awaiting_approval());
     }
-    enrollment.approve([3; 16], POLL_INTERVAL_MS).unwrap();
+    assert_eq!(enrollment.approved_credential(POLL_INTERVAL_MS), Ok(None));
+    enrollment
+        .approve_pending([3; 16], POLL_INTERVAL_MS)
+        .unwrap();
     enrollment.defer_approval(CredentialLimit::Node);
     assert_eq!(
         enrollment.poll(claimant, POLL_INTERVAL_MS * 2),
@@ -91,7 +98,7 @@ fn capacity_notice_survives_repeated_polls_until_approval() {
 #[test]
 fn uninstalled_cancellation_and_expiry_materialize_no_credential() {
     let mut enrollment = request();
-    enrollment.approve([2; 16], 0).unwrap();
+    enrollment.approve_pending([2; 16], 0).unwrap();
     assert_eq!(
         enrollment.poll(Digest::of(b"claim"), 0),
         Ok(Poll::Approved {
@@ -103,7 +110,10 @@ fn uninstalled_cancellation_and_expiry_materialize_no_credential() {
         Err(Refusal::Expired)
     );
     assert_eq!(enrollment.cancel(Digest::of(b"claim")), Ok(None));
-    assert_eq!(enrollment.approve([3; 16], 1), Err(Refusal::Cancelled));
+    assert_eq!(
+        enrollment.approve_pending([3; 16], 1),
+        Err(Refusal::Cancelled)
+    );
 }
 
 #[test]

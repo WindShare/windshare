@@ -8,7 +8,7 @@ use crate::{
         CREDENTIAL_HISTORY_PAGE_SIZE, CredentialUsage, MAX_ACCOUNT_CREDENTIALS,
         RevokedCredentialPosition, credential_history,
     },
-    http::{ConsoleError, optional_bool, required_id, required_str},
+    http::{ConsoleError, STATUS_CONFLICT, optional_bool, required_id, required_str},
     new_access_key, pending_enrollment_view, service_configuration, text_id, user_code,
 };
 use serde_json::{Value, json};
@@ -123,7 +123,7 @@ pub trait AccessStore {
         limit: usize,
     ) -> Result<Vec<Credential>, Self::Error>;
 
-    /// Resolves the principal that owns a newly installed enrollment credential.
+    /// Resolves the binding fixed at approval, before or after installation.
     ///
     /// # Errors
     /// Propagates host storage errors.
@@ -435,12 +435,12 @@ pub fn list_pending_enrollments<S: AccessStore>(store: &S) -> Result<Value, Acce
     Ok(json!({"enrollments": enrollments}))
 }
 
-/// Approves a pending enrollment after confirming the device-displayed user code.
+/// Approves a device for the node owner after confirming its user code.
 ///
 /// # Errors
-/// Returns [`AccessError::Rejected`] for invalid input, wrong user code, expiry, or
-/// credential capacity limits, and [`AccessError::Store`] on persistence failure.
-pub fn approve<S: AccessStore>(
+/// Rejects invalid codes, expired or completed requests, prior account approvals
+/// and capacity limits. Storage failures propagate as [`AccessError::Store`].
+pub fn approve_owner<S: AccessStore>(
     store: &mut S,
     body: &Value,
     now: u64,
@@ -456,11 +456,24 @@ pub fn approve<S: AccessStore>(
     if supplied_code != enrollment.user_code {
         return Err(Refusal::AccessDenied.into());
     }
-    if enrollment.awaiting_approval()
-        && let Err(limit) = store
-            .credential_usage()
-            .map_err(AccessError::Store)?
-            .require_node_slot()
+    if let Some(credential) = enrollment.approved_credential(now)? {
+        // A stale owner page can outlive account approval and even installation.
+        // Resolve ownership exactly as installation does, before considering capacity.
+        let principal = store
+            .device_principal(&credential)
+            .map_err(AccessError::Store)?;
+        if matches!(principal, DevicePrincipal::Account(_)) {
+            return Err(ConsoleError::new(STATUS_CONFLICT, "already_approved_by_account").into());
+        }
+        if matches!(enrollment.state, EnrollmentState::Installed { .. }) {
+            return Err(Refusal::AlreadyCompleted.into());
+        }
+        return Ok(ApproveOutcome { enrollment_id });
+    }
+    if let Err(limit) = store
+        .credential_usage()
+        .map_err(AccessError::Store)?
+        .require_node_slot()
     {
         enrollment.defer_approval(limit);
         store
@@ -469,7 +482,7 @@ pub fn approve<S: AccessStore>(
         return Err(limit.into());
     }
     let credential_id = random_array(store).map_err(AccessError::Store)?;
-    enrollment.approve(credential_id, now)?;
+    enrollment.approve_pending(credential_id, now)?;
     store
         .save_enrollment(&enrollment)
         .map_err(AccessError::Store)?;

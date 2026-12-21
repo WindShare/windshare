@@ -200,14 +200,14 @@ fn enrollment_activates_only_on_install_and_supports_recovery_and_cancel() {
     };
     assert_eq!(body, ConsoleError::from_refusal(Refusal::Pending).body());
     assert_eq!(
-        rejected(approve(
+        rejected(approve_owner(
             &mut store,
             &json!({"enrollment_id": text_id(&first.enrollment.id), "user_code": "WRONG"}),
             103,
         )),
         ConsoleError::from_refusal(Refusal::AccessDenied)
     );
-    approve(
+    approve_owner(
         &mut store,
         &json!({
             "enrollment_id": text_id(&first.enrollment.id),

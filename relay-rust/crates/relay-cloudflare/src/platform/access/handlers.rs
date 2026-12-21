@@ -174,16 +174,18 @@ impl AccessObject {
             Management::Enrollments => finish(access::list_pending_enrollments(&store), |value| {
                 reply(&value, 200)
             }),
-            Management::Approve => finish(access::approve(&mut store, body, now), |outcome| {
-                trace(
-                    "enrollment_approved",
-                    &json!({
-                        "enrollment_id": text_id(&outcome.enrollment_id),
-                        "principal_id": text_id(&CloudflareAccessStore::owner_principal(db)?),
-                    }),
-                );
-                reply(&json!({"ok": true}), 200)
-            }),
+            Management::Approve => {
+                finish(access::approve_owner(&mut store, body, now), |outcome| {
+                    trace(
+                        "enrollment_approved",
+                        &json!({
+                            "enrollment_id": text_id(&outcome.enrollment_id),
+                            "principal_id": text_id(&CloudflareAccessStore::owner_principal(db)?),
+                        }),
+                    );
+                    reply(&json!({"ok": true}), 200)
+                })
+            }
         }
     }
 

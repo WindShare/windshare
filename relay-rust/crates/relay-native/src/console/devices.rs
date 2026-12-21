@@ -238,7 +238,7 @@ impl Console {
                 into_anyhow(access::list_pending_enrollments(&store))?
             }
             (&Method::POST, "/api/enrollments/approve") => {
-                let outcome = into_anyhow(access::approve(&mut store, body, now))?;
+                let outcome = into_anyhow(access::approve_owner(&mut store, body, now))?;
                 tracing::info!(
                     event = "enrollment_approved",
                     enrollment_id = %text_id(&outcome.enrollment_id)

@@ -1,4 +1,4 @@
-use crate::{Digest, Refusal};
+use crate::{CredentialId, Digest, Refusal};
 use alloc::string::String;
 use serde::{Deserialize, Serialize};
 
@@ -105,18 +105,28 @@ impl Enrollment {
         }
     }
 
+    /// Retries must match the principal bound to the original credential, even after claim.
+    ///
     /// # Errors
-    /// Approval cannot revive cancelled, expired or completed requests.
-    pub fn approve(&mut self, credential: [u8; 16], now: u64) -> Result<(), Refusal> {
+    /// Expired and cancelled codes cannot be reused for approval.
+    pub fn approved_credential(&self, now: u64) -> Result<Option<CredentialId>, Refusal> {
         self.live(now)?;
         match self.state {
-            EnrollmentState::Pending { .. } => {
-                self.state = EnrollmentState::Approved { credential }
-            }
-            EnrollmentState::Approved { .. } | EnrollmentState::Claimed { .. } => {}
-            EnrollmentState::Installed { .. } => return Err(Refusal::AlreadyCompleted),
-            EnrollmentState::Cancelled => return Err(Refusal::Cancelled),
+            EnrollmentState::Pending { .. } => Ok(None),
+            EnrollmentState::Approved { credential }
+            | EnrollmentState::Claimed { credential }
+            | EnrollmentState::Installed { credential } => Ok(Some(credential)),
+            EnrollmentState::Cancelled => Err(Refusal::Cancelled),
         }
+    }
+
+    /// # Errors
+    /// Only a live, pending request can accept a new credential.
+    pub fn approve_pending(&mut self, credential: CredentialId, now: u64) -> Result<(), Refusal> {
+        if self.approved_credential(now)?.is_some() {
+            return Err(Refusal::AlreadyCompleted);
+        }
+        self.state = EnrollmentState::Approved { credential };
         Ok(())
     }
 

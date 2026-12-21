@@ -193,6 +193,52 @@ fn service_approval_installs_an_account_key_and_node_revocation_survives_restart
     ));
 }
 
+#[test]
+fn stale_owner_approval_reports_the_account_binding_through_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::parse("wss://relay.example/v2/ws").unwrap();
+    let db = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
+    let (signing, root, generation) = authority();
+    let console = open_console(
+        &endpoint,
+        &db,
+        &Identity::generate().unwrap(),
+        generation,
+        &root,
+    );
+    let admin = sessions::sign_in(&console.lock_db().unwrap(), 100)
+        .unwrap()
+        .cookie
+        .unwrap();
+    let device = request_account_device(&console, &signing, generation, [5; 32]);
+    let pending = get(&console, "/api/enrollments", &admin);
+    let stale = &pending.body["enrollments"][0];
+    let expect_conflict = || {
+        let reply = post(&console, "/api/enrollments/approve", stale, &admin);
+        assert_eq!(reply.status, StatusCode::CONFLICT);
+        assert_eq!(reply.body["error"], "already_approved_by_account");
+    };
+
+    let account = || post(&console, "/api/enrollments/account", &device.approval, "");
+    assert_eq!(account().status, StatusCode::OK);
+    expect_conflict();
+    let claim = post(&console, "/api/enrollments/claim", &device.claim, "");
+    assert_eq!(claim.body["role"], "account");
+    expect_conflict();
+    assert_eq!(account().status, StatusCode::OK);
+    assert_eq!(
+        post(&console, "/api/enrollments/installed", &device.claim, "").status,
+        StatusCode::OK
+    );
+    expect_conflict();
+    let inventory = get(&console, "/api/credentials", &admin);
+    assert_eq!(
+        inventory.body["usage"],
+        json!({"issued": 1, "account_bound": 1})
+    );
+    assert_eq!(inventory.body["credentials"][0]["source"], "account_device");
+}
+
 fn seed_account_devices(console: &Console, generation: Generation, count: usize) {
     // Seed in one transaction so a boundary test does not need hundreds of signed approvals.
     let mut db = console.lock_db().unwrap();
@@ -294,16 +340,17 @@ fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
     assert_eq!(waiting.body["error"], "authorization_pending");
     assert_eq!(waiting.body["last_approval_limit"], "account");
     at_capacity(approve(&blocked));
-    assert_eq!(
+    let owner = || {
         post(
             &console,
             "/api/enrollments/approve",
             &pending.body["enrollments"][0],
-            &admin
+            &admin,
         )
-        .status,
-        StatusCode::OK
-    );
+    };
+    assert_eq!(owner().status, StatusCode::OK);
+    assert_eq!(owner().status, StatusCode::OK);
+    assert_eq!(approve(&blocked).status, StatusCode::FORBIDDEN);
     let claimed = console
         .dispatch(
             &Method::POST,
@@ -315,6 +362,7 @@ fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
         )
         .unwrap();
     assert_eq!(claimed.body["role"], "owner");
+    assert_eq!(owner().status, StatusCode::OK);
 
     pair(&console, &admin, [4; 32]);
     assert_eq!(issue_key().status, StatusCode::CREATED);
