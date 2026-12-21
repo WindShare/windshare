@@ -1,6 +1,6 @@
 use super::SetupDialog;
 use crate::localization::{Text, language};
-use gpui::{App, Context, Div, prelude::*, px};
+use gpui::{App, ClickEvent, Context, Div, KeyboardButton, prelude::*, px};
 use windshare_host::{InstallationDecision, InstallationOffer, RelayAccess};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, column, row};
 
@@ -36,8 +36,11 @@ impl SetupDialog {
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        let action = self.relay_action(cx);
-        // Enter in a text field must never discard a claimed credential.
+        self.submit_default(self.relay_action(cx), cx);
+    }
+
+    fn submit_default(&mut self, action: RelayAction, cx: &mut Context<Self>) {
+        // Enter is the form default even on the focused button. It cannot discard a claimed key.
         if !matches!(action, RelayAction::Replace(_)) {
             self.submit_action(action, cx);
         }
@@ -112,8 +115,20 @@ impl SetupDialog {
             RelayAction::EnterKey => Text::UseRelayKey,
             RelayAction::Replace(_) => Text::ReplacePairingWithKey,
         };
-        let offer = self.offer(cx);
         let input_ready = self.input_submittable(cx) && action != RelayAction::EnterKey;
+        let submit = cx.listener(move |this, event: &ClickEvent, _, cx| {
+            let current = this.relay_action(cx);
+            if current != action {
+                return;
+            }
+            match event {
+                ClickEvent::Keyboard(key) if key.button == KeyboardButton::Enter => {
+                    this.submit_default(current, cx);
+                }
+                _ => this.submit_action(current, cx),
+            }
+        });
+        let offer = self.offer(cx);
         column()
             .gap(px(16.))
             .child(
@@ -137,11 +152,7 @@ impl SetupDialog {
                             .icon(Icon::Link)
                             .style(ButtonStyle::Primary)
                             .disabled(blocked || !input_ready)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                if this.relay_action(cx) == action {
-                                    this.submit_action(action.clone(), cx);
-                                }
-                            })),
+                            .on_press_with_event(submit),
                     )
                     .when(offer.is_some(), |actions| {
                         actions.child(
