@@ -101,6 +101,56 @@ func TestUPnPCreationCancellationWithSurvivingDemand(t *testing.T) {
 	}
 }
 
+func TestMissingMappingOnRollbackAllowsImmediateRefresh(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var writes, deletes int
+	client := &Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+		action, _, err := readSOAPRequestBody(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		switch action {
+		case "AddPortMapping":
+			writes++
+		case "GetSpecificPortMappingEntry":
+			if writes == 1 {
+				return describedMapping("0", "router"), nil
+			}
+		case "DeletePortMapping":
+			deletes++
+			if deletes == 1 {
+				return soapFailure("714"), nil
+			}
+		}
+		return successfulMapping(req), nil
+	}}
+	a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}})
+	defer a.Close(t.Context())
+	d := r.Demand{ID: "live", Endpoint: request().Endpoint, Content: true, Until: now.Add(r.DefaultDemandTTL)}
+	if err := a.SetDemand(d); err != nil {
+		t.Fatal(err)
+	}
+	var ready []r.Fact
+	onReady := func(f r.Fact) { ready = append(ready, f) }
+	a.Reconcile(t.Context(), onReady)
+	now = now.Add(r.DefaultHeadStart)
+	a.Reconcile(t.Context(), onReady)
+	if facts := a.Facts(); writes != 1 || deletes != 1 || len(ready) != 0 || len(facts) != 0 {
+		t.Fatalf("invalid permanent mapping: writes=%d deletes=%d ready=%v facts=%v", writes, deletes, ready, facts)
+	}
+
+	// A confirmed absence lets the same demand recover without waiting for a lease timeout.
+	a.RefreshUnavailable()
+	a.Reconcile(t.Context(), onReady)
+	facts := a.Facts()
+	if writes != 2 || deletes != 1 || len(facts) != 1 || facts[0].Endpoint != d.Endpoint {
+		t.Fatalf("after refresh: writes=%d deletes=%d facts=%v", writes, deletes, facts)
+	}
+	if len(ready) != 1 || ready[0] != facts[0] {
+		t.Fatalf("ready notifications %v, want %v", ready, facts)
+	}
+}
+
 func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
 	for _, tc := range []struct {
 		name, duration string
