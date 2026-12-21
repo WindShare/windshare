@@ -248,6 +248,7 @@ fn charge_usage_deduplicates_account_existence_checks_across_days() {
         }
     );
     assert_eq!(authority.store.key_reads(&key("account", &account)), 1);
+    assert_eq!(authority.store.key_reads(ALLOWANCE_POLICY_VERSION_KEY), 0);
     assert_eq!(authority.daily_usage_bytes(&account, day - 1).unwrap(), 250);
     assert_eq!(authority.daily_usage_bytes(&account, day).unwrap(), 750);
 }

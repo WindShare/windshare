@@ -1,18 +1,29 @@
 use super::contention::{Candidates, Episodes, Pressure, Sample};
 use super::handoff::{Destination, WriterId};
-use super::{Bandwidth, Key, MAX_FRAME, MAX_SESSIONS, Service, WritePermit, WriteWindow};
+use super::pacing::CATCH_UP_WINDOW;
+use super::priority_ledger::{AuthorityBaseline, PriorityLedger};
+use super::{
+    Bandwidth, ClassChanges, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service,
+    TICK, WritePermit, WriteWindow,
+};
 use crate::config::SUBMITTED_DATA_FRAMES;
 use std::sync::atomic::Ordering;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
-    AccountId, Attribution, Issuer, Principal,
+    Attribution, Issuer,
     entitlement::Class,
     governor::{Demand, Scheduler},
 };
+
+// Bridge a brief socket handoff after a single-frame writer empties its queue,
+// without keeping a paused lane in contention across slow-frame waits.
+const DRAINED_HANDOFF_WINDOW: Duration = Duration::from_millis(10);
+const _: () = assert!(DRAINED_HANDOFF_WINDOW.as_millis() == 2 * TICK.as_millis());
 
 enum Unavailable {
     Writer(Key),
@@ -27,6 +38,9 @@ struct Lane {
     writer: WriterId,
     heads: VecDeque<u64>,
     unclaimed: usize,
+    // Keep a recently claimed backlogged lane visible for one tick while its
+    // write window is full with in-flight socket writes.
+    claimed_until: Option<Instant>,
     queued: bool,
 }
 
@@ -49,29 +63,49 @@ pub(super) struct State {
     // Lanes holding pending heads or unclaimed grants; keeps contention sampling
     // proportional to active traffic rather than all resident idle flows.
     active_lanes: BTreeSet<u64>,
+    // Just-drained public lanes retained only for DRAINED_HANDOFF_WINDOW so an
+    // unrelated poll during a brief socket handoff does not split continuous flow.
+    recent_handoffs: BTreeMap<u64, Instant>,
     next_lane: u64,
     writers: BTreeMap<WriterId, Destination>,
     pub(super) pacing: Bandwidth,
+    access: Option<Service>,
     classified: u64,
     class_revision: u64,
     candidates: Candidates,
     episodes: Episodes,
+    pub(super) ledger: PriorityLedger,
+    // Grants and closing tails share one buffer until the reporter takes ownership.
+    pub(super) pending_priority: Vec<PrioritySpan>,
 }
 
 impl State {
+    pub(super) fn with_access(access: Service) -> Self {
+        Self::build(Some(access))
+    }
+
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::build(None)
+    }
+
+    fn build(access: Option<Service>) -> Self {
         Self {
             scheduler: Scheduler::new(MAX_SESSIONS, MAX_FRAME),
             sessions: BTreeMap::new(),
             lanes: BTreeMap::new(),
             active_lanes: BTreeSet::new(),
+            recent_handoffs: BTreeMap::new(),
             next_lane: 0,
             writers: BTreeMap::new(),
             pacing: Bandwidth::default(),
+            access,
             classified: 0,
             class_revision: 0,
             candidates: Candidates::default(),
             episodes: Episodes::default(),
+            ledger: PriorityLedger::default(),
+            pending_priority: Vec::new(),
         }
     }
 
@@ -105,37 +139,53 @@ impl State {
                 writer,
                 heads: VecDeque::new(),
                 unclaimed: 0,
+                claimed_until: None,
                 queued: false,
             },
         );
         Some(id)
     }
 
-    pub(super) fn refresh_classes(
+    #[cfg(test)]
+    pub(super) fn refresh_classes(&mut self, access: &Service, second: u64) -> ClassChanges {
+        self.refresh_classes_at(access, std::time::Duration::from_secs(second))
+    }
+
+    pub(super) fn refresh_classes_at(
         &mut self,
         access: &Service,
-        second: u64,
-    ) -> Vec<(Principal, Class, Class)> {
+        utc: std::time::Duration,
+    ) -> ClassChanges {
+        let second = utc.as_secs();
         let revision = access.class_revision();
-        if self.classified == second && self.class_revision == revision {
-            return Vec::new();
+        if !self.ledger.take_change()
+            && self.classified == second
+            && self.class_revision == revision
+        {
+            return ClassChanges::default();
         }
+        let mut changes = ClassChanges::default();
         if self.classified != second {
-            access.expire_quotas(second);
+            changes.pruning = access.expire_quotas(second);
+            self.ledger.expire(second);
         }
-        let mut reclassified = Vec::new();
-        let classify = access.classifier(second);
+        let classify = access.classifier();
         for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
-            let to = classify(lane.attribution);
-            lane.class = to;
-            if let Some(from) = self.scheduler.reclassify(principal, to) {
-                reclassified.push((principal, from, to));
+            let decision = self.ledger.classify_at(classify(lane.attribution), utc);
+            lane.class = decision.class();
+            if let Some(from) = self.scheduler.reclassify(principal, lane.class) {
+                changes.reclassified.push(Reclassification {
+                    principal,
+                    from,
+                    decision,
+                    applied_at: second,
+                });
             }
         }
         self.class_revision = revision;
         self.classified = second;
-        reclassified
+        changes
     }
 
     pub(super) fn offer(&mut self, id: u64, sizes: impl Iterator<Item = u64>, now: Instant) {
@@ -145,15 +195,18 @@ impl State {
         let known = lane.unclaimed + lane.heads.len();
         lane.heads
             .extend(sizes.take(SUBMITTED_DATA_FRAMES + 1).skip(known));
-        if !was_active && lane.is_active() {
+        // More lookahead cannot change an already queued head or its position.
+        if lane.queued || lane.heads.is_empty() {
+            return;
+        }
+        if !was_active {
+            self.recent_handoffs.remove(&id);
             self.active_lanes.insert(id);
         }
-        if !lane.heads.is_empty() {
-            self.writers[&lane.writer]
-                .window
-                .scheduled
-                .store(true, Ordering::Relaxed);
-        }
+        self.writers[&lane.writer]
+            .window
+            .scheduled
+            .store(true, Ordering::Relaxed);
         let session = lane.session;
         if self.enqueue(id, now) {
             self.publish_head(session);
@@ -167,11 +220,9 @@ impl State {
         // Mirror `grant_pending`: only paced lanes hold a scheduler turn during
         // actor handoff; unpaced and owner lanes compete only when writable.
         let paced = self.pacing.paced(lane.class);
-        if lane.queued
-            || !lane.heads.front().is_some_and(|&bytes| {
-                destination.fits(bytes) || (paced && destination.awaiting_actor(now))
-            })
-        {
+        if !lane.heads.front().is_some_and(|&bytes| {
+            destination.fits(bytes) || (paced && destination.awaiting_actor(now))
+        }) {
             return false;
         }
         let directions = &mut self
@@ -201,7 +252,11 @@ impl State {
         caller: Option<WriterId>,
         now: Instant,
         meter: Option<(Issuer, Sample)>,
-    ) -> Vec<(AccountId, u64)> {
+    ) {
+        if !self.recent_handoffs.is_empty() {
+            self.recent_handoffs.retain(|_, deadline| now < *deadline);
+        }
+        let reporting = meter.map(|(issuer, _)| issuer);
         let available = self.pacing.replenish(now);
         let mut remaining = available;
         let pressure = loop {
@@ -232,11 +287,17 @@ impl State {
                     self.scheduler.withdraw(session);
                     (session, None)
                 }
-                Ok(None) => break Pressure::Idle,
+                // Full write windows can temporarily withdraw every head. They
+                // may bridge a contest briefly, but cannot establish new saturation.
+                Ok(None) if self.active_lanes.len() + self.recent_handoffs.len() <= 1 => {
+                    break Pressure::Idle;
+                }
                 Err(Unavailable::Bandwidth | Unavailable::Handoff { saturated: true }) => {
                     break Pressure::Saturated;
                 }
-                Err(Unavailable::Handoff { saturated: false }) => break Pressure::Handoff,
+                Ok(None) | Err(Unavailable::Handoff { saturated: false }) => {
+                    break Pressure::Handoff;
+                }
             };
             let id = self
                 .sessions
@@ -251,11 +312,23 @@ impl State {
                 lane.heads.pop_front();
                 lane.unclaimed += 1;
                 debug_assert!(self.active_lanes.contains(&id));
+                let priority_account = match (reporting, lane.class, lane.attribution) {
+                    (
+                        Some(issuer),
+                        Class::Priority,
+                        Attribution::Account {
+                            issuer: actual,
+                            account,
+                            ..
+                        },
+                    ) if issuer == actual => Some(account),
+                    _ => None,
+                };
                 let writer = self
                     .writers
                     .get_mut(&lane.writer)
                     .expect("live destination");
-                writer.grant(id, bytes, now);
+                writer.grant(id, bytes, now, priority_account);
                 if caller != Some(lane.writer) {
                     writer.wake.notify_one();
                 }
@@ -266,45 +339,123 @@ impl State {
         };
         self.pacing.charge(&available, &remaining);
         let Some((issuer, at)) = meter else {
-            return Vec::new();
+            return;
         };
-        if !self.episodes.needs_candidates(pressure, at.monotonic) {
-            return self.episodes.observe(at, pressure, &[]);
+        // A single live lane cannot start a contest. A previous rotation or
+        // an outstanding handoff still needs its closing observation.
+        if self.active_lanes.len() + self.recent_handoffs.len() <= 1 && self.episodes.is_empty() {
+            return;
         }
-        self.collect_candidates(issuer, now);
-        self.episodes
-            .observe(at, pressure, self.candidates.accounts())
+        let accounts = if self.episodes.needs_candidates(pressure, at.monotonic) {
+            self.collect_candidates(issuer, now);
+            self.candidates.accounts()
+        } else {
+            &[]
+        };
+        self.episodes.schedule(
+            at,
+            pressure,
+            accounts,
+            &mut self.pending_priority,
+            |span, output| debit_with_access(&mut self.ledger, self.access.as_ref(), span, output),
+        );
     }
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
         self.candidates.clear();
-        for &id in &self.active_lanes {
-            let lane = &self.lanes[&id];
+        let consider = |candidates: &mut Candidates, id: u64, lane: &Lane| {
             let writer = &self.writers[&lane.writer];
             let writable = lane.heads.front().is_some_and(|&bytes| writer.fits(bytes));
-            // A recent unclaimed grant proves this writer was admissible before
-            // its window filled or its lookahead drained, regardless of class.
-            if writable || (lane.unclaimed != 0 && writer.recent_grant(id, now)) {
-                self.candidates.add(
+            // An unclaimed grant proves admissibility within the pacer's catch-up
+            // window even while the write window is full; drained handoffs are
+            // already bounded to DRAINED_HANDOFF_WINDOW.
+            if writable
+                || (lane.unclaimed != 0 && writer.recent_grant(id, now, CATCH_UP_WINDOW))
+                || lane.claimed_until.is_some_and(|until| now < until)
+                || self.recent_handoffs.contains_key(&id)
+            {
+                candidates.add(
                     lane.attribution.principal(lane.session.0),
                     lane.class,
                     issuer,
                 );
             }
+        };
+        // A fully busy node can scan the lanes directly, while even a large
+        // idle population costs only the lookups for active flows.
+        if self.active_lanes.len() == self.lanes.len() {
+            for (&id, lane) in &self.lanes {
+                consider(&mut self.candidates, id, lane);
+            }
+        } else {
+            for &id in &self.active_lanes {
+                consider(&mut self.candidates, id, &self.lanes[&id]);
+            }
+            if self.episodes.competing() {
+                for &id in self.recent_handoffs.keys() {
+                    consider(&mut self.candidates, id, &self.lanes[&id]);
+                }
+            }
         }
     }
 
-    pub(super) fn close_contention(&mut self, at: Sample) -> Vec<(AccountId, u64)> {
-        self.episodes.observe(at, Pressure::Idle, &[])
+    pub(super) fn close_contention(&mut self, at: Sample) {
+        self.episodes.schedule(
+            at,
+            Pressure::Idle,
+            &[],
+            &mut self.pending_priority,
+            |span, output| debit_with_access(&mut self.ledger, self.access.as_ref(), span, output),
+        );
+    }
+
+    pub(super) fn checkpoint_priority(&mut self, at: Sample) -> Vec<PrioritySpan> {
+        self.episodes
+            .checkpoint(at, &mut self.pending_priority, |span, output| {
+                debit_with_access(&mut self.ledger, self.access.as_ref(), span, output);
+            });
+        std::mem::take(&mut self.pending_priority)
+    }
+
+    #[cfg(test)]
+    pub(super) fn debit_span(&mut self, span: PrioritySpan) {
+        debit_with_access(
+            &mut self.ledger,
+            self.access.as_ref(),
+            span,
+            &mut self.pending_priority,
+        );
     }
 
     pub(super) fn take(&mut self, writer: WriterId) -> Option<(u64, WritePermit)> {
         let destination = self.writers.get_mut(&writer)?;
-        let (id, permit) = destination.take()?;
+        let (grant, permit) = destination.take()?;
+        let id = grant.lane;
         let lane = self.lanes.get_mut(&id).expect("granted lane");
         debug_assert!(self.active_lanes.contains(&id));
         lane.unclaimed -= 1;
-        if !lane.is_active() {
+        let backlogged = lane.is_active();
+        if lane.class != Class::Owner {
+            let claimed_at = self.episodes.claim(
+                grant.issued,
+                grant.priority_account,
+                backlogged,
+                &mut self.pending_priority,
+                |span, output| {
+                    debit_with_access(&mut self.ledger, self.access.as_ref(), span, output);
+                },
+            );
+            if backlogged {
+                lane.claimed_until = Some(claimed_at.unwrap_or(grant.issued) + TICK);
+            } else {
+                lane.claimed_until = None;
+                if let Some(claimed_at) = claimed_at {
+                    self.recent_handoffs
+                        .insert(id, claimed_at + DRAINED_HANDOFF_WINDOW);
+                }
+            }
+        }
+        if !backlogged {
             self.active_lanes.remove(&id);
             if destination.residents == 1 {
                 destination.window.scheduled.store(false, Ordering::Relaxed);
@@ -320,12 +471,14 @@ impl State {
     pub(super) fn reset(&mut self) {
         self.scheduler = Scheduler::new(MAX_SESSIONS, MAX_FRAME);
         self.active_lanes.clear();
+        self.recent_handoffs.clear();
         for session in self.sessions.values_mut() {
             session.directions.clear();
         }
         for lane in self.lanes.values_mut() {
             lane.heads.clear();
             lane.unclaimed = 0;
+            lane.claimed_until = None;
             lane.queued = false;
         }
         for destination in self.writers.values_mut() {
@@ -333,10 +486,11 @@ impl State {
         }
     }
 
-    /// Returns whether the removed lane held pending heads or unclaimed grants.
+    /// Returns whether the removed lane could affect competition.
     pub(super) fn remove(&mut self, id: u64) -> bool {
         let lane = self.lanes.remove(&id).expect("live lane");
         let was_active = lane.is_active();
+        let bridging = self.recent_handoffs.remove(&id).is_some();
         if was_active {
             debug_assert!(self.active_lanes.contains(&id));
             self.active_lanes.remove(&id);
@@ -366,7 +520,7 @@ impl State {
                 self.publish_head(lane.session);
             }
         }
-        was_active
+        was_active || bridging
     }
 
     #[cfg(test)]
@@ -385,7 +539,7 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn is_episode_active(&self, account: AccountId) -> bool {
+    pub(super) fn is_episode_active(&self, account: windshare_relay_access::AccountId) -> bool {
         self.episodes.is_active(account)
     }
 
@@ -398,4 +552,16 @@ impl State {
             .collect();
         assert_eq!(self.active_lanes, expected);
     }
+}
+
+fn debit_with_access(
+    ledger: &mut PriorityLedger,
+    access: Option<&Service>,
+    span: PrioritySpan,
+    output: &mut Vec<PrioritySpan>,
+) {
+    ledger.debit(span, output, |issuer, account, day, now| {
+        let (version, remaining_seconds) = access?.priority_baseline(issuer, account, day, now)?;
+        Some(AuthorityBaseline::from_seconds(version, remaining_seconds))
+    });
 }

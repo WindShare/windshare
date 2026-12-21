@@ -135,13 +135,10 @@ impl<'a> SyncSession<'a> {
         tracing::warn!(event="access_sync_failed", ?stream, ?issuer, target=self.target,
             failure_class=error.class.as_str(), status=error.status, attempt=self.failures.attempts(),
             retry_in_secs=delay.as_secs(), %error);
-        // Rejected (4xx) and RateLimited (429 / Retry-After) honor their own backoff window
-        // rather than letting a Status recovery bypass Retry-After or storm a rejecting endpoint.
-        let recoverable = matches!(
-            error.class,
-            FailureClass::Unauthorized | FailureClass::Transient
-        );
-        if self.wait(delay, recoverable).await {
+        if self
+            .wait(delay, self.failures.can_retry_on_recovery())
+            .await
+        {
             self.failures.reset();
         }
     }

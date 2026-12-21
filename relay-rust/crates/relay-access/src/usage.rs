@@ -3,7 +3,9 @@ mod intervals;
 use crate::{AccountId, Issuer, build::NodeBuild, entitlement::Entitlement};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::num::NonZeroU64;
-pub use intervals::{DayInterval, MAX_RECORD_INTERVALS, canonicalize, union};
+pub use intervals::{
+    DAY_MILLIS, DayIntervalMs, MAX_RECORD_INTERVALS, MILLIS_PER_SECOND, canonicalize, union,
+};
 use serde::{Deserialize, Serialize};
 
 pub const REPORT_INTERVAL_SECONDS: u64 = 60;
@@ -15,7 +17,7 @@ pub const STATUS_BATCH_ENTRIES: usize = 1024;
 pub const MAX_REPORT_BYTES: usize = 512 * 1024;
 // Matches the signed 64-bit SQLite integer range used by relay node outboxes.
 pub const MAX_USAGE_SEQ: u64 = i64::MAX.cast_unsigned();
-pub const USAGE_DOMAIN: &[u8] = b"windshare/node-usage/v2\0";
+pub const USAGE_DOMAIN: &[u8] = b"windshare/node-usage/v3\0";
 pub const RESPONSE_DOMAIN: &[u8] = b"windshare/authority-response/v4\0";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -24,8 +26,12 @@ pub struct UsageRecord {
     pub account: AccountId,
     pub day: u64,
     pub bytes: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub priority_intervals: Vec<DayInterval>,
+    #[serde(
+        rename = "priority_intervals_ms",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub priority_intervals: Vec<DayIntervalMs>,
 }
 
 impl UsageRecord {

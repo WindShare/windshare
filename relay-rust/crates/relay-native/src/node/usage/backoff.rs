@@ -3,10 +3,8 @@ use reqwest::StatusCode;
 use std::{fmt, time::Duration};
 use windshare_relay_access::usage::REPORT_INTERVAL_SECONDS;
 
-/// Pacing between consecutive backlog batches once delivery is succeeding,
-/// and initial transient retry delay for usage and access sync.
-pub(super) const DRAIN_INTERVAL: Duration = Duration::from_secs(10);
-pub(super) const STATUS_INTERVAL: Duration = Duration::from_secs(REPORT_INTERVAL_SECONDS);
+const TRANSIENT_RETRY_BASE: Duration = Duration::from_secs(10);
+const STATUS_RETRY_BASE: Duration = Duration::from_secs(REPORT_INTERVAL_SECONDS);
 const RATE_LIMITED_MIN_DELAY: Duration = Duration::from_secs(30);
 const CLIENT_ERROR_MIN_DELAY: Duration = Duration::from_secs(REPORT_INTERVAL_SECONDS);
 const TRANSIENT_MAX_BACKOFF: Duration = Duration::from_secs(5 * REPORT_INTERVAL_SECONDS);
@@ -132,8 +130,6 @@ pub(super) fn parse_retry_after(value: &str, now_secs: u64) -> Option<Duration> 
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct BackoffPolicy {
-    pub drain_interval: Duration,
-    pub status_interval: Duration,
     pub transient_base: Duration,
     pub rate_limited_base: Duration,
     pub client_error_base: Duration,
@@ -144,9 +140,7 @@ pub(super) struct BackoffPolicy {
 
 impl BackoffPolicy {
     pub const FAST_RETRY: Self = Self {
-        drain_interval: DRAIN_INTERVAL,
-        status_interval: STATUS_INTERVAL,
-        transient_base: DRAIN_INTERVAL,
+        transient_base: TRANSIENT_RETRY_BASE,
         rate_limited_base: RATE_LIMITED_MIN_DELAY,
         client_error_base: CLIENT_ERROR_MIN_DELAY,
         transient_max: TRANSIENT_MAX_BACKOFF,
@@ -155,10 +149,8 @@ impl BackoffPolicy {
     };
 
     pub const STATUS_HEARTBEAT: Self = Self {
-        drain_interval: DRAIN_INTERVAL,
-        status_interval: STATUS_INTERVAL,
-        transient_base: STATUS_INTERVAL,
-        rate_limited_base: STATUS_INTERVAL,
+        transient_base: STATUS_RETRY_BASE,
+        rate_limited_base: STATUS_RETRY_BASE,
         client_error_base: CLIENT_ERROR_MIN_DELAY,
         transient_max: TRANSIENT_MAX_BACKOFF,
         long_max: LONG_MAX_BACKOFF,
@@ -176,11 +168,20 @@ impl BackoffPolicy {
     }
 }
 
+// A healthy sibling request proves reachability, but cannot lift a server
+// limit. A newer cursor can also make a rejected usage sequence valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EarlyRetry {
+    Never,
+    CursorAdvance,
+    RecoveryOrCursorAdvance,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Backoff {
     policy: BackoffPolicy,
     attempts: u32,
-    last_failure: Option<FailureClass>,
+    early_retry: EarlyRetry,
 }
 
 impl Backoff {
@@ -188,7 +189,7 @@ impl Backoff {
         Self {
             policy,
             attempts: 0,
-            last_failure: None,
+            early_retry: EarlyRetry::Never,
         }
     }
 
@@ -200,13 +201,17 @@ impl Backoff {
         self.attempts
     }
 
-    pub const fn last_failure(&self) -> Option<FailureClass> {
-        self.last_failure
+    pub const fn can_retry_on_recovery(&self) -> bool {
+        matches!(self.early_retry, EarlyRetry::RecoveryOrCursorAdvance)
+    }
+
+    pub const fn can_retry_on_cursor_advance(&self) -> bool {
+        !matches!(self.early_retry, EarlyRetry::Never)
     }
 
     pub const fn reset(&mut self) {
         self.attempts = 0;
-        self.last_failure = None;
+        self.early_retry = EarlyRetry::Never;
     }
 
     pub fn record_failure(
@@ -229,7 +234,14 @@ impl Backoff {
         jitter_bps: u16,
     ) -> Duration {
         self.attempts = self.attempts.saturating_add(1);
-        self.last_failure = Some(class);
+        self.early_retry = match class {
+            FailureClass::RateLimited => EarlyRetry::Never,
+            _ if retry_after.is_some_and(|delay| !delay.is_zero()) => EarlyRetry::Never,
+            FailureClass::Rejected => EarlyRetry::CursorAdvance,
+            FailureClass::Transient | FailureClass::Unauthorized => {
+                EarlyRetry::RecoveryOrCursorAdvance
+            }
+        };
         let (base, cap) = self.policy.bounds(class);
         let shift = self.attempts.saturating_sub(1).min(MAX_BACKOFF_SHIFT);
         let multiplier = 1u32 << shift;

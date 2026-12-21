@@ -1,7 +1,7 @@
 use super::{Key, PendingUsage, Reporter, backoff::AuthorityError};
 use crate::storage::node_control::{NextUsageBatch, USAGE_SEQUENCE_CONFLICT_REASON};
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 use windshare_relay_access::usage::{
     Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES, SyncWatermarks, UsageRecord,
 };
@@ -74,6 +74,7 @@ impl Reporter {
         reference_now: u64,
         clock: impl FnOnce() -> i64,
     ) -> Result<bool> {
+        let checkpointed_epoch = self.node.governor.checkpoint_priority();
         let records = match mode {
             FlushMode::All => self.node.usage.drain_all(),
             FlushMode::Due => {
@@ -90,26 +91,28 @@ impl Reporter {
             }
         };
         if records.is_empty() {
+            self.flushed_epoch
+                .fetch_max(checkpointed_epoch, Ordering::Release);
             return Ok(false);
         }
         // The scheduling tick can precede a concurrent write across UTC midnight.
         let created_at = records.iter().fold(
             clock().max(0).cast_unsigned(),
             |latest, ((_, _, day), usage)| {
-                let start = day.saturating_mul(super::DAY_SECONDS);
-                latest.max(
-                    start.saturating_add(
-                        usage
-                            .priority_intervals
-                            .last()
-                            .map_or(0, |i| u64::from(i.1)),
-                    ),
-                )
+                let end = usage
+                    .priority_intervals
+                    .last()
+                    .and_then(|interval| interval.absolute_end_seconds(*day))
+                    .unwrap_or_else(|| day.saturating_mul(super::DAY_SECONDS));
+                latest.max(end)
             },
         );
         let result = self.persist(&records, created_at).await;
         if result.is_err() {
             self.node.usage.restore(records);
+        } else {
+            self.flushed_epoch
+                .fetch_max(checkpointed_epoch, Ordering::Release);
         }
         result
     }
@@ -141,11 +144,36 @@ impl Reporter {
             for record in chunks.iter().flatten().filter(|r| !r.priority_intervals.is_empty()) {
                 tracing::debug!(event = "priority_intervals_flushed", ?node, account = ?record.account,
                     day = record.day, intervals = record.priority_intervals.len(),
-                    seconds = record.priority_intervals.iter().map(|i| i.seconds()).sum::<u64>());
+                    duration_ms = record.priority_intervals.iter().map(|i| i.duration_ms()).sum::<u64>());
             }
             Ok::<_, anyhow::Error>(())
         }).await??;
         Ok(true)
+    }
+
+    pub(super) async fn log_usage_backlog(
+        &self,
+        now: u64,
+        schedule: &super::reporting::ReportSchedule,
+    ) -> Result<()> {
+        let store = self.store.clone();
+        let issuer = self.authority.issuer()?;
+        let backlog = tokio::task::spawn_blocking(move || store.usage_backlog(issuer)).await??;
+        if let Some(backlog) = backlog {
+            tracing::info!(
+                event = "usage_backlog",
+                node = ?self.signing_key.verifying_key().to_bytes(),
+                ?issuer,
+                head_slot = backlog.head_slot,
+                head_age_secs = now.saturating_sub(backlog.head_created_at),
+                queued_batches = backlog.batches,
+                queued_record_bytes = backlog.record_bytes,
+                truncated = backlog.truncated,
+                waiting_for_cursor = schedule.is_waiting_for_cursor(),
+                retry_attempts = schedule.usage_attempts(),
+            );
+        }
+        Ok(())
     }
 
     pub(super) async fn needs_cursor_bootstrap(&self) -> Result<bool> {
@@ -155,6 +183,7 @@ impl Reporter {
     }
 
     pub(super) async fn refresh(&self) -> Result<StatusRefresh, AuthorityError> {
+        let acked_before = self.acked_epoch.load(Ordering::Acquire);
         let issuer = self.authority.issuer()?;
         let batch = self.status_batch(issuer, super::super::now().unsigned_abs())?;
         let (generation, reply, login) = self.report(&batch).await?;
@@ -192,6 +221,7 @@ impl Reporter {
                     acknowledged_seq,
                 },
                 entitlements,
+                acked_before,
             )
             .await?;
         self.node.access.observe_device_login(issuer, login);
@@ -213,6 +243,7 @@ impl Reporter {
     }
 
     pub(super) async fn retry(&self) -> Result<BatchDelivery, AuthorityError> {
+        let flushed_before = self.flushed_epoch.load(Ordering::Acquire);
         let store = self.store.clone();
         let issuer = self.authority.issuer()?;
         let node = self.signing_key.verifying_key().to_bytes();
@@ -222,13 +253,18 @@ impl Reporter {
             {
                 NextUsageBatch::Ready(pending) => pending,
                 NextUsageBatch::WaitingForCursor => return Ok(BatchDelivery::WaitingForCursor),
-                NextUsageBatch::Empty => return Ok(BatchDelivery::Idle),
+                NextUsageBatch::Empty => {
+                    self.acked_epoch
+                        .fetch_max(flushed_before, Ordering::Release);
+                    return Ok(BatchDelivery::Idle);
+                }
             };
-        let (generation, reply, _) = self.report(&pending.batch).await?;
-        let record_count = match &pending.batch.body {
-            ReportBody::Usage { records, .. } => records.len(),
-            ReportBody::EntitlementLookup { .. } | ReportBody::Status { .. } => 0,
+        let ReportBody::Usage { records, .. } = &pending.batch.body else {
+            unreachable!("only usage batches are queued")
         };
+        let slot = pending.slot;
+        let record_count = records.len();
+        let (generation, reply, _) = self.report(&pending.batch).await?;
         match reply.result {
             ReportResult::UsageReceived { acknowledged_seq } => {
                 if acknowledged_seq != pending.seq.get() {
@@ -238,11 +274,14 @@ impl Reporter {
                 }
                 self.persist_generation(generation).await?;
                 let store = self.store.clone();
-                let slot = pending.slot;
                 let has_more = tokio::task::spawn_blocking(move || {
                     store.acknowledge_usage(issuer, slot, acknowledged_seq)
                 })
                 .await??;
+                if !has_more {
+                    self.acked_epoch
+                        .fetch_max(flushed_before, Ordering::Release);
+                }
                 tracing::info!(
                     event = "usage_batch_acknowledged",
                     batch = ?pending.batch.id,
@@ -267,6 +306,10 @@ impl Reporter {
                     store.quarantine_conflicting_usage(issuer, slot, seq)
                 })
                 .await??;
+                if !outcome.has_more {
+                    self.acked_epoch
+                        .fetch_max(flushed_before, Ordering::Release);
+                }
                 if outcome.quarantined {
                     tracing::error!(
                         event = "usage_batch_quarantined",

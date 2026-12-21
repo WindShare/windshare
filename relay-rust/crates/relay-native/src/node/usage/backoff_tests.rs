@@ -180,7 +180,7 @@ fn exponential_backoff_caps_honors_retry_after_and_applies_upward_jitter() {
         status.record_failure_with_jitter(FailureClass::Unauthorized, None, 0),
         Duration::from_secs(120)
     );
-    assert_eq!(status.last_failure(), Some(FailureClass::Unauthorized));
+    assert!(status.can_retry_on_recovery());
     assert_eq!(status.attempts(), 2);
 }
 
@@ -593,7 +593,7 @@ impl TestHarness {
 }
 
 #[tokio::test]
-async fn usage_only_failures_back_off_while_status_stays_healthy_then_drain_at_10s() {
+async fn usage_only_failures_back_off_independently_then_resume_healthy_draining() {
     let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
     mock.usage_response = MockResponse::Error(StatusCode::INTERNAL_SERVER_ERROR, None);
     let harness = TestHarness::start(mock, true).await;
@@ -629,14 +629,16 @@ async fn usage_only_failures_back_off_while_status_stays_healthy_then_drain_at_1
     assert_eq!(schedule.usage_attempts(), 3);
     assert_eq!(schedule.next_usage(), Some(harness.at(70)));
 
-    // Recover usage at t=70s: batch 1 succeeds and schedules batch 2 at the 10s drain cadence.
+    // Recovery must clear the failure penalty without starting a busy loop.
     harness.state.lock().unwrap().usage_response = MockResponse::Ok;
     harness.step(&mut schedule, &signals, 70).await;
     assert_eq!(schedule.usage_attempts(), 0);
-    assert_eq!(schedule.next_usage(), Some(harness.at(80)));
+    let next = schedule.next_usage().unwrap();
+    assert!(next > harness.at(70) && next < harness.at(70) + NO_JITTER_USAGE.transient_base);
 
-    // t=80s: batch 2 drains and outbox becomes idle (no further 10s polling).
-    harness.step(&mut schedule, &signals, 80).await;
+    harness
+        .step(&mut schedule, &signals, (next - harness.t0).as_secs())
+        .await;
     assert_eq!(schedule.next_usage(), None);
     assert_eq!(harness.state.lock().unwrap().acknowledged_seq, 2);
 }
@@ -783,8 +785,6 @@ async fn failed_cursor_bootstrap_backs_off_status_and_resumes_usage_once_bootstr
 
 fn fast_sync_policy(base: Duration, long: Duration) -> BackoffPolicy {
     BackoffPolicy {
-        drain_interval: base,
-        status_interval: base,
         transient_base: base,
         rate_limited_base: base,
         client_error_base: long,

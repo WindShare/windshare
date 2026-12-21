@@ -1,6 +1,6 @@
 use super::*;
 use crate::usage::daily::{initialize, report};
-use windshare_relay_access::usage::DayInterval;
+use windshare_relay_access::usage::DayIntervalMs;
 
 #[test]
 fn daily_usage_counts_only_first_positive_charge_across_nodes_and_restarts() {
@@ -20,7 +20,7 @@ fn daily_usage_counts_only_first_positive_charge_across_nodes_and_restarts() {
         account,
         day,
         bytes,
-        priority_intervals: vec![DayInterval(0, 10)],
+        priority_intervals: vec![DayIntervalMs(0, 10_000)],
     };
     let batch = Batch {
         id: [9; 16],
@@ -44,6 +44,8 @@ fn daily_usage_counts_only_first_positive_charge_across_nodes_and_restarts() {
     reply(&mut authority, &signed);
     // Four account-days, one cursor and one projection even across midnight.
     assert_eq!(authority.store.put_count - before, 6);
+    let usage = authority.daily_usage(&a, today).unwrap();
+    assert_eq!((usage.bytes, usage.priority_seconds()), (15, 10));
     authority.store.reset_reads();
     let days = report(&authority.store, now).unwrap();
     assert_eq!(

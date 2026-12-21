@@ -2,36 +2,39 @@ use crate::{entitlement::DAY_SECONDS, trust::CLOCK_SKEW};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-/// Half-open UTC seconds relative to one usage day. The tuple is also its wire form.
+/// Half-open UTC milliseconds relative to one usage day. The tuple is also its wire form.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct DayInterval(pub u32, pub u32);
+pub struct DayIntervalMs(pub u32, pub u32);
 
+pub const MILLIS_PER_SECOND: u64 = 1_000;
+pub const DAY_MILLIS: u64 = DAY_SECONDS * MILLIS_PER_SECOND;
 pub const MAX_RECORD_INTERVALS: usize = 4096;
 
-impl DayInterval {
-    pub fn absolute_end(self, day: u64) -> Option<u64> {
-        day.checked_mul(DAY_SECONDS)?.checked_add(u64::from(self.1))
+impl DayIntervalMs {
+    pub fn absolute_end_seconds(self, day: u64) -> Option<u64> {
+        day.checked_mul(DAY_SECONDS)?
+            .checked_add(u64::from(self.1).div_ceil(MILLIS_PER_SECOND))
     }
 
-    pub const fn seconds(self) -> u64 {
+    pub const fn duration_ms(self) -> u64 {
         self.1.saturating_sub(self.0) as u64
     }
 }
 
-pub(super) fn valid(intervals: &[DayInterval], day: u64, created_at: u64) -> bool {
+pub(super) fn valid(intervals: &[DayIntervalMs], day: u64, created_at: u64) -> bool {
     intervals.len() <= MAX_RECORD_INTERVALS
         && intervals
             .iter()
-            .all(|i| i.0 < i.1 && u64::from(i.1) <= DAY_SECONDS)
+            .all(|i| i.0 < i.1 && u64::from(i.1) <= DAY_MILLIS)
         && intervals.windows(2).all(|pair| pair[0].1 < pair[1].0)
         && intervals.last().is_none_or(|last| {
-            last.absolute_end(day)
+            last.absolute_end_seconds(day)
                 .is_some_and(|end| end <= created_at.saturating_add(CLOCK_SKEW))
         })
 }
 
 /// Fold touching and overlapping intervals in place, keeping disjoint gaps lossless.
-pub fn canonicalize(intervals: &mut Vec<DayInterval>) {
+pub fn canonicalize(intervals: &mut Vec<DayIntervalMs>) {
     intervals.sort_unstable();
     intervals.dedup_by(|next, previous| {
         if next.0 <= previous.1 {
@@ -43,10 +46,10 @@ pub fn canonicalize(intervals: &mut Vec<DayInterval>) {
     });
 }
 
-/// A linear union of two canonical sets. Adjacent seconds can arrive from different
+/// A linear union of two canonical sets. Adjacent spans can arrive from different
 /// nodes, or from writes racing a failed outbox transaction.
-pub fn union(left: &[DayInterval], right: &[DayInterval]) -> Vec<DayInterval> {
-    let mut result: Vec<DayInterval> = Vec::with_capacity(left.len() + right.len());
+pub fn union(left: &[DayIntervalMs], right: &[DayIntervalMs]) -> Vec<DayIntervalMs> {
+    let mut result: Vec<DayIntervalMs> = Vec::with_capacity(left.len() + right.len());
     let mut a = left.iter().copied().peekable();
     let mut b = right.iter().copied().peekable();
     while let Some(next) = match (a.peek(), b.peek()) {
