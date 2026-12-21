@@ -61,7 +61,7 @@ export const en = {
   differentCode: 'Enter a different code',
   matchCode: 'Match this code with the one on your device.',
   approving: 'Approving…',
-  approveDevice: 'Approve device',
+  approveDevice: 'Approve as an owner device',
   credentials: 'Active credentials',
   credentialHistory: 'Revoked credentials',
   noRevokedCredentials: 'No revoked credentials',

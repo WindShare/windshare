@@ -63,7 +63,7 @@ export const zhCN = {
   differentCode: '输入其他配对码',
   matchCode: '请核对下方配对码与设备上显示的是否一致。',
   approving: '正在批准…',
-  approveDevice: '批准设备',
+  approveDevice: '批准为自用设备',
   credentials: '有效凭据',
   credentialHistory: '已撤销凭据',
   noRevokedCredentials: '暂无已撤销的凭据',
