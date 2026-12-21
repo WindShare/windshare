@@ -105,12 +105,14 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 	// the consumer has selected a service and stopped reading.
 	locations := make(chan string, maxDescriptionURLs)
 	results := make(chan descriptionResult, maxDescriptionURLs)
+	var scanCompleted bool
 	var scanErr, last error
 	workers.Go(func() {
-		scanErr = scanLocations(work, conn, route.gateway, locations)
+		scanCompleted, scanErr = scanLocations(work, conn, route.gateway, locations)
 		close(locations)
 	})
 	pending := 0
+	matched := false
 	for locations != nil || pending > 0 {
 		select {
 		case <-ctx.Done():
@@ -129,21 +131,33 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 			pending--
 			if result.err != nil {
 				last = result.err
-			} else if len(result.services) != 0 && ctx.Err() == nil && publish(result.services) {
-				return nil
+			} else if len(result.services) != 0 && ctx.Err() == nil {
+				if route.hasMatch(result.services) {
+					matched = true
+				}
+				if publish(result.services) {
+					return nil
+				}
 			}
 		}
+	}
+	if ctx.Err() == nil && last == nil && scanErr == nil && scanCompleted && !matched {
+		return errDiscoveryEmpty
 	}
 	return cmp.Or(ctx.Err(), last, scanErr, r.ErrUnavailable)
 }
 
 // Both targets and the one retransmission share the same MX window, reply
-// budget and set of descriptions already fetched.
-func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, locations chan<- string) error {
+// budget and set of descriptions already fetched. The boolean reports whether
+// discovery ran the full window (including retransmission) without truncation
+// or partial send failure so callers only cool down clean empty scans.
+func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, locations chan<- string) (bool, error) {
 	now := time.Now()
 	end := now.Add(ssdpWindow)
+	fullWindow := true
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
 		end = deadline
+		fullWindow = false
 	}
 	deadlines := []time.Time{end}
 	if retry := now.Add(ssdpRetryDelay); retry.Before(end) {
@@ -152,15 +166,22 @@ func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, loc
 	var buffer [maxSSDPPacket]byte
 	seen := make(map[string]bool)
 	replies := 0
+	allSent := true
+	rounds := 0
 	for _, deadline := range deadlines {
 		if !time.Now().Before(end) {
 			break
 		}
 		if err := conn.SetDeadline(deadline); err != nil {
-			return err
+			return false, err
 		}
-		if err := sendSSDPSearch(ctx, conn, gateway); err != nil {
-			return err
+		completeSend, err := sendSSDPSearch(ctx, conn, gateway)
+		if err != nil {
+			return false, err
+		}
+		rounds++
+		if !completeSend {
+			allSent = false
 		}
 		for time.Now().Before(deadline) && ctx.Err() == nil {
 			location, err := readLocation(conn, buffer[:], gateway)
@@ -168,7 +189,7 @@ func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, loc
 				if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
 					break
 				}
-				return err
+				return false, err
 			}
 			replies++
 			if location != "" && !seen[location] {
@@ -176,14 +197,17 @@ func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, loc
 				locations <- location
 			}
 			if replies == maxDiscoveryReplies || len(seen) == maxDescriptionURLs {
-				return nil
+				return false, nil
 			}
 		}
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return fullWindow && allSent && rounds == len(deadlines), nil
 }
 
-func sendSSDPSearch(ctx context.Context, conn ssdpSocket, gateway netip.Addr) error {
+func sendSSDPSearch(ctx context.Context, conn ssdpSocket, gateway netip.Addr) (bool, error) {
 	host := ssdpIPv4
 	if gateway.Is6() {
 		host = ssdpIPv6
@@ -192,21 +216,22 @@ func sendSSDPSearch(ctx context.Context, conn ssdpSocket, gateway netip.Addr) er
 	target = netip.AddrPortFrom(target.Addr().WithZone(gateway.Zone()), target.Port())
 	search := fmt.Sprintf(ssdpSearch, host)
 	var last error
-	sent := false
-	for _, version := range []string{"1", "2"} {
+	sent := 0
+	versions := []string{"1", "2"}
+	for _, version := range versions {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		if _, err := conn.WriteToUDPAddrPort([]byte(search+version+"\r\n\r\n"), target); err != nil {
 			last = err
 		} else {
-			sent = true
+			sent++
 		}
 	}
-	if sent {
-		return nil
+	if sent > 0 {
+		return sent == len(versions), nil
 	}
-	return last
+	return false, last
 }
 
 // Go may render the received scope ID as an interface name. An unscoped
@@ -253,7 +278,7 @@ func (route upnpRoute) description(ctx context.Context, location string, do HTTP
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, r.ErrUnavailable
+		return nil, fmt.Errorf("%w: UPnP description HTTP %d", r.ErrUnavailable, response.StatusCode)
 	}
 	return ParseDescription(response.Body, location, route.gateway, route.egress)
 }

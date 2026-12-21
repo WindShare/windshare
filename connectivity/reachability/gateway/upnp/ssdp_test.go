@@ -33,6 +33,8 @@ type ssdpFixture struct {
 	target   netip.AddrPort
 	searches []string
 	replies  []ssdpReply
+	writeErr func(version string) error
+	readErr  error
 }
 
 func (s *ssdpFixture) done() chan struct{} {
@@ -60,7 +62,13 @@ func (s *ssdpFixture) WriteToUDPAddrPort(packet []byte, target netip.AddrPort) (
 		return 0, errors.New("invalid multicast search")
 	}
 	_, version, _ := strings.Cut(string(packet), "\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:")
-	s.searches = append(s.searches, strings.TrimSuffix(version, "\r\n\r\n"))
+	version = strings.TrimSuffix(version, "\r\n\r\n")
+	if s.writeErr != nil {
+		if err := s.writeErr(version); err != nil {
+			return 0, err
+		}
+	}
+	s.searches = append(s.searches, version)
 	return len(packet), nil
 }
 
@@ -68,6 +76,8 @@ func (s *ssdpFixture) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
 	reply := ssdpReply{}
 	if len(s.replies) > 0 {
 		reply, s.replies = s.replies[0], s.replies[1:]
+	} else if s.readErr != nil {
+		return 0, netip.AddrPort{}, s.readErr
 	}
 	if reply.source == "" {
 		select {
@@ -156,6 +166,9 @@ func TestSSDPDiscoveryBudget(t *testing.T) {
 				if err == nil || len(socket.searches) != tc.sends || time.Since(start) != tc.want {
 					t.Fatal(err, socket.searches, time.Since(start))
 				}
+				if wantEmpty := tc.name == "single window"; errors.Is(err, errDiscoveryEmpty) != wantEmpty {
+					t.Fatalf("errors.Is(%v, errDiscoveryEmpty) = %v, want %v", err, !wantEmpty, wantEmpty)
+				}
 			})
 		})
 	}
@@ -220,4 +233,136 @@ func TestSSDPFastDescriptionCancelsSlowSibling(t *testing.T) {
 			t.Fatal("description request survived search")
 		}
 	})
+}
+
+func TestSSDPEmptyDiscoveryClassification(t *testing.T) {
+	const v4Router = "192.168.1.1:1900"
+	const v4Base = "http://192.168.1.1/"
+	const v6Router = "[fe80::1%7]:1900"
+	const v6Base = "http://[fe80::1]:5000/"
+	for _, tc := range []struct {
+		name      string
+		route     upnpRoute
+		socket    func() *ssdpFixture
+		do        HTTPDo
+		wantEmpty bool
+	}{
+		{
+			name:      "ipv4 clean zero replies",
+			route:     testUPnPRoute(),
+			socket:    func() *ssdpFixture { return &ssdpFixture{} },
+			wantEmpty: true,
+		},
+		{
+			name:      "ipv6 clean zero replies",
+			route:     firewallRoute(),
+			socket:    func() *ssdpFixture { return &ssdpFixture{target: netip.MustParseAddrPort("[ff02::c%7]:1900")} },
+			wantEmpty: true,
+		},
+		{
+			name:  "ipv6 only mismatched family service",
+			route: firewallRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{
+					target:  netip.MustParseAddrPort("[ff02::c%7]:1900"),
+					replies: []ssdpReply{{v6Router, v6Base + "root.xml"}},
+				}
+			},
+			do:        func(*http.Request) (*http.Response, error) { return ssdpDescription(WANIPv1), nil },
+			wantEmpty: true,
+		},
+		{
+			name:  "matching service published but publish returned false",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: []ssdpReply{{v4Router, v4Base + "root.xml"}}}
+			},
+			do:        func(*http.Request) (*http.Response, error) { return ssdpDescription(WANIPv1), nil },
+			wantEmpty: false,
+		},
+		{
+			name:  "truncated by maxDiscoveryReplies noise",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: slices.Repeat([]ssdpReply{{"192.168.1.9:1900", v4Base + "noise"}}, maxDiscoveryReplies)}
+			},
+			wantEmpty: false,
+		},
+		{
+			name:  "truncated by maxDescriptionURLs",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: []ssdpReply{
+					{v4Router, v4Base + "a"},
+					{v4Router, v4Base + "b"},
+					{v4Router, v4Base + "c"},
+				}}
+			},
+			do:        func(*http.Request) (*http.Response, error) { return ssdpDescription("unsupported"), nil },
+			wantEmpty: false,
+		},
+		{
+			name:  "partial udp send failure",
+			route: firewallRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{
+					target: netip.MustParseAddrPort("[ff02::c%7]:1900"),
+					writeErr: func(version string) error {
+						if version == "2" {
+							return errors.New("send igd2 failed")
+						}
+						return nil
+					},
+				}
+			},
+			wantEmpty: false,
+		},
+		{
+			name:  "udp read error",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{readErr: errors.New("udp read failed")}
+			},
+			wantEmpty: false,
+		},
+		{
+			name:  "description http non-200",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: []ssdpReply{{v4Router, v4Base + "root.xml"}}}
+			},
+			do: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: http.NoBody}, nil
+			},
+			wantEmpty: false,
+		},
+		{
+			name:  "description malformed xml",
+			route: testUPnPRoute(),
+			socket: func() *ssdpFixture {
+				return &ssdpFixture{replies: []ssdpReply{{v4Router, v4Base + "root.xml"}}}
+			},
+			do: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<root>"))}, nil
+			},
+			wantEmpty: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), r.DefaultOperationTimeout)
+				defer cancel()
+				err := searchSSDP(ctx, tc.socket(), tc.route, tc.do, func([]Service) bool { return false })
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				if errors.Is(err, errDiscoveryEmpty) != tc.wantEmpty {
+					t.Fatalf("searchSSDP err = %v, wantEmpty = %v", err, tc.wantEmpty)
+				}
+				if tc.wantEmpty && !errors.Is(err, r.ErrUnavailable) {
+					t.Fatalf("errDiscoveryEmpty did not wrap ErrUnavailable: %v", err)
+				}
+			})
+		})
+	}
 }

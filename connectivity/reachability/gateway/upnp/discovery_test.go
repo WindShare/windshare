@@ -3,9 +3,12 @@ package upnp
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -428,5 +431,373 @@ func TestUPnPCacheCooldownClearsServicesExpiresAndSupersedesOnConfirm(t *testing
 			t.Fatalf("post-TTL open = %+v err=%v, want uncached candidates", afterTTL, err)
 		}
 		afterTTL.close()
+	})
+}
+
+func TestAutoUPnPEmptyScanCooldownLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		route        upnpRoute
+		local        string
+		target       netip.AddrPort
+		router       string
+		location     string
+		mismatchType string
+		matchType    string
+	}{
+		{
+			name:      "ipv6 zero replies",
+			route:     firewallRoute(),
+			local:     "[2001:4860::1]:4500",
+			target:    netip.MustParseAddrPort("[ff02::c%7]:1900"),
+			router:    "[fe80::1%7]:1900",
+			location:  "http://[fe80::1]:5000/root.xml",
+			matchType: WANIPv6Firewall,
+		},
+		{
+			name:         "ipv6 mismatched family description",
+			route:        firewallRoute(),
+			local:        "[2001:4860::1]:4501",
+			target:       netip.MustParseAddrPort("[ff02::c%7]:1900"),
+			router:       "[fe80::1%7]:1900",
+			location:     "http://[fe80::1]:5000/root.xml",
+			mismatchType: WANIPv1,
+			matchType:    WANIPv6Firewall,
+		},
+		{
+			name:      "ipv4 zero replies",
+			route:     testUPnPRoute(),
+			local:     "192.168.1.2:4000",
+			target:    netip.MustParseAddrPort(ssdpIPv4),
+			router:    "192.168.1.1:1900",
+			location:  "http://192.168.1.1/root.xml",
+			matchType: WANIPv1,
+		},
+		{
+			name:         "ipv4 mismatched family description",
+			route:        testUPnPRoute(),
+			local:        "192.168.1.2:4000",
+			target:       netip.MustParseAddrPort(ssdpIPv4),
+			router:       "192.168.1.1:1900",
+			location:     "http://192.168.1.1/root.xml",
+			mismatchType: WANIPv6Firewall,
+			matchType:    WANIPv1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var scans atomic.Int32
+				var available atomic.Bool
+				var mu sync.Mutex
+				var events []r.Event
+				observe := func(e r.Event) {
+					mu.Lock()
+					events = append(events, e)
+					mu.Unlock()
+				}
+				auto := &Auto{
+					Gateway:        tc.route.gateway,
+					Egress:         tc.route.egress,
+					DiscoveryLocal: tc.route.local,
+					Observe:        observe,
+					HTTP:           func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil },
+					discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
+						scans.Add(1)
+						socket := &ssdpFixture{target: tc.target}
+						serviceKind := tc.mismatchType
+						if available.Load() {
+							serviceKind = tc.matchType
+						}
+						if serviceKind != "" {
+							socket.replies = []ssdpReply{{tc.router, tc.location}}
+						}
+						return searchSSDP(ctx, socket, key, func(*http.Request) (*http.Response, error) {
+							return ssdpDescription(serviceKind), nil
+						}, publish)
+					},
+				}
+
+				req := request()
+				req.Endpoint.Local = netip.MustParseAddrPort(tc.local)
+				authority := r.New(r.Config{Gateways: []r.Gateway{auto}, Observe: observe})
+				defer authority.Close(t.Context())
+				if err := authority.SetDemand(r.Demand{ID: "udp", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
+					t.Fatal(err)
+				}
+				authority.Reconcile(t.Context(), nil)
+				time.Sleep(r.DefaultHeadStart)
+
+				// First scan runs full ssdpWindow and records 60s route cooldown.
+				start := time.Now()
+				authority.Reconcile(t.Context(), nil)
+				if elapsed := time.Since(start); elapsed != ssdpWindow || scans.Load() != 1 {
+					t.Fatalf("first scan elapsed=%v scans=%d, want %v/1", elapsed, scans.Load(), ssdpWindow)
+				}
+
+				// Within 60s, RefreshUnavailable skips in 0ms with cooldown trace.
+				start = time.Now()
+				authority.RefreshUnavailable()
+				authority.Reconcile(t.Context(), nil)
+				if elapsed := time.Since(start); elapsed != 0 || scans.Load() != 1 {
+					t.Fatalf("RefreshUnavailable during cooldown elapsed=%v scans=%d, want 0/1", elapsed, scans.Load())
+				}
+
+				// Within 60s, a new sibling endpoint on the same route skips in 0ms.
+				tcpReq := req
+				tcpReq.Endpoint.Protocol = r.TCP
+				start = time.Now()
+				_, err := auto.Create(t.Context(), tcpReq)
+				if elapsed := time.Since(start); elapsed != 0 || scans.Load() != 1 {
+					t.Fatalf("sibling Create during cooldown elapsed=%v scans=%d, want 0/1", elapsed, scans.Load())
+				}
+				if !errors.Is(err, errRouteCooldown) || !errors.Is(err, errDiscoveryEmpty) || !errors.Is(err, r.ErrUnavailable) {
+					t.Fatalf("cooldown Create err = %v, want errRouteCooldown+errDiscoveryEmpty", err)
+				}
+				mu.Lock()
+				hasCooldownTrace := slices.ContainsFunc(events, func(e r.Event) bool {
+					return e.Kind == "upnp-route-cooldown-skipped" &&
+						errors.Is(e.Error, errRouteCooldown) &&
+						errors.Is(e.Error, errDiscoveryEmpty)
+				})
+				mu.Unlock()
+				if !hasCooldownTrace {
+					t.Fatalf("missing upnp-route-cooldown-skipped trace: %+v", events)
+				}
+
+				// After upnpServiceTTL expires, the route rescans and can confirm a service.
+				available.Store(true)
+				time.Sleep(upnpServiceTTL)
+				lease, err := auto.Create(t.Context(), tcpReq)
+				if err != nil || !lease.External.IsValid() || scans.Load() != 2 {
+					t.Fatalf("post-TTL Create lease=%+v err=%v scans=%d", lease, err, scans.Load())
+				}
+
+				// Re-enter empty cooldown on a fresh generation, then verify generation switch clears it immediately.
+				available.Store(false)
+				gen2 := req
+				gen2.Endpoint.Generation++
+				if _, err := auto.Create(t.Context(), gen2); !errors.Is(err, errDiscoveryEmpty) {
+					t.Fatalf("gen2 empty Create err = %v, want errDiscoveryEmpty", err)
+				}
+				if _, err := auto.Create(t.Context(), gen2); !errors.Is(err, errRouteCooldown) {
+					t.Fatalf("gen2 repeat Create err = %v, want errRouteCooldown", err)
+				}
+				available.Store(true)
+				gen3 := gen2
+				gen3.Endpoint.Generation++
+				lease, err = auto.Create(t.Context(), gen3)
+				if err != nil || !lease.External.IsValid() || scans.Load() != 4 {
+					t.Fatalf("generation switch Create lease=%+v err=%v scans=%d", lease, err, scans.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
+	const v6Router = "[fe80::1%7]:1900"
+	const v6Location = "http://[fe80::1]:5000/root.xml"
+	v6Target := netip.MustParseAddrPort("[ff02::c%7]:1900")
+	route := firewallRoute()
+	v6Req := request()
+	v6Req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4600")
+
+	for _, tc := range []struct {
+		name          string
+		cancelMidScan bool
+		firstSocket   func() *ssdpFixture
+		firstDesc     HTTPDo
+		firstSOAP     HTTPDo
+	}{
+		{
+			name:        "udp read error",
+			firstSocket: func() *ssdpFixture { return &ssdpFixture{target: v6Target, readErr: errors.New("socket failed")} },
+		},
+		{
+			name: "partial udp send error",
+			firstSocket: func() *ssdpFixture {
+				return &ssdpFixture{
+					target: v6Target,
+					writeErr: func(version string) error {
+						if version == "2" {
+							return errors.New("igd2 send failed")
+						}
+						return nil
+					},
+				}
+			},
+		},
+		{
+			name: "description http non-200",
+			firstSocket: func() *ssdpFixture {
+				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+			},
+			firstDesc: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			},
+		},
+		{
+			name: "description http timeout",
+			firstSocket: func() *ssdpFixture {
+				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+			},
+			firstDesc: func(req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			},
+		},
+		{
+			name: "description malformed xml",
+			firstSocket: func() *ssdpFixture {
+				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+			},
+			firstDesc: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<root>"))}, nil
+			},
+		},
+		{
+			name:          "context canceled during scan",
+			cancelMidScan: true,
+			firstSocket:   func() *ssdpFixture { return &ssdpFixture{target: v6Target} },
+		},
+		{
+			name: "truncated by maxDiscoveryReplies noise",
+			firstSocket: func() *ssdpFixture {
+				return &ssdpFixture{
+					target:  v6Target,
+					replies: slices.Repeat([]ssdpReply{{"[fe80::99%7]:1900", v6Location}}, maxDiscoveryReplies),
+				}
+			},
+		},
+		{
+			name: "truncated by maxDescriptionURLs",
+			firstSocket: func() *ssdpFixture {
+				return &ssdpFixture{
+					target: v6Target,
+					replies: []ssdpReply{
+						{v6Router, "http://[fe80::1]:5000/a"},
+						{v6Router, "http://[fe80::1]:5000/b"},
+						{v6Router, "http://[fe80::1]:5000/c"},
+					},
+				}
+			},
+			firstDesc: func(*http.Request) (*http.Response, error) { return ssdpDescription(WANIPv1), nil },
+		},
+		{
+			name: "matching service found but soap probe failed transiently",
+			firstSocket: func() *ssdpFixture {
+				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+			},
+			firstDesc: func(*http.Request) (*http.Response, error) { return ssdpDescription(WANIPv6Firewall), nil },
+			firstSOAP: func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var scans atomic.Int32
+				var firstAttempt atomic.Bool
+				firstAttempt.Store(true)
+				auto := &Auto{
+					Gateway:        route.gateway,
+					Egress:         route.egress,
+					DiscoveryLocal: route.local,
+					HTTP: func(req *http.Request) (*http.Response, error) {
+						if firstAttempt.Load() && tc.firstSOAP != nil {
+							return tc.firstSOAP(req)
+						}
+						return successfulMapping(req), nil
+					},
+					discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
+						if scans.Add(1) == 1 {
+							return searchSSDP(ctx, tc.firstSocket(), key, tc.firstDesc, publish)
+						}
+						socket := &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+						return searchSSDP(ctx, socket, key, func(*http.Request) (*http.Response, error) {
+							return ssdpDescription(WANIPv6Firewall), nil
+						}, publish)
+					},
+				}
+
+				firstCtx := t.Context()
+				if tc.cancelMidScan {
+					var cancel context.CancelFunc
+					firstCtx, cancel = context.WithTimeout(firstCtx, ssdpRetryDelay/2)
+					defer cancel()
+				}
+				if _, err := auto.Create(firstCtx, v6Req); err == nil {
+					t.Fatal("first Create unexpectedly succeeded")
+				}
+				firstAttempt.Store(false)
+
+				// None of the error/cancel/truncation/probe-failure cases may write a cooldown.
+				lease, err := auto.Create(t.Context(), v6Req)
+				if err != nil || !lease.External.IsValid() || scans.Load() != 2 {
+					t.Fatalf("second Create lease=%+v err=%v scans=%d, want immediate rescan success", lease, err, scans.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestUPnPCacheEmptyScanPreservesConfirmedServiceAndPolicyCooldown(t *testing.T) {
+	route := firewallRoute()
+	v6 := netip.MustParseAddr("2001:4860::1")
+
+	t.Run("preserves concurrent confirmed service", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var cache upnpCache
+			release := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				_, err := confirmFirstService(t.Context(), &cache, route, v6, func(ctx context.Context, _ upnpRoute, _ func([]Service) bool) error {
+					<-release
+					return errDiscoveryEmpty
+				})
+				done <- err
+			}()
+			synctest.Wait()
+
+			winner, err := cache.open(route, v6, r.UDP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			winner.confirm(ipv6Service(WANIPv6Firewall))
+			winner.close()
+
+			close(release)
+			if err := <-done; !errors.Is(err, errDiscoveryEmpty) {
+				t.Fatalf("empty scan err = %v, want errDiscoveryEmpty", err)
+			}
+			reopened, err := cache.open(route, v6, r.UDP)
+			if err != nil || reopened.cached.service != ipv6Service(WANIPv6Firewall) {
+				t.Fatalf("empty scan overwrote confirmed service: reopened=%+v err=%v", reopened, err)
+			}
+			reopened.close()
+		})
+	})
+
+	t.Run("preserves concurrent policy cooldown cause", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var cache upnpCache
+			release := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				_, err := confirmFirstService(t.Context(), &cache, route, v6, func(ctx context.Context, _ upnpRoute, _ func([]Service) bool) error {
+					<-release
+					return errDiscoveryEmpty
+				})
+				done <- err
+			}()
+			synctest.Wait()
+
+			cache.markCooldown(route, errFirewallDisabled)
+			close(release)
+			if err := <-done; !errors.Is(err, errDiscoveryEmpty) {
+				t.Fatalf("empty scan err = %v, want errDiscoveryEmpty", err)
+			}
+			if _, err := cache.open(route, v6, r.UDP); !errors.Is(err, errRouteCooldown) || !errors.Is(err, errFirewallDisabled) || errors.Is(err, errDiscoveryEmpty) {
+				t.Fatalf("open err = %v, want preserved errFirewallDisabled cooldown", err)
+			}
+		})
 	})
 }

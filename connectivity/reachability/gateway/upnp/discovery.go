@@ -19,7 +19,10 @@ const (
 	maxTerminalEntries   = r.DefaultCapacity
 )
 
-var errRouteCooldown = errors.New("UPnP route cooldown active")
+var (
+	errRouteCooldown  = errors.New("UPnP route cooldown active")
+	errDiscoveryEmpty = fmt.Errorf("%w: no UPnP service discovered", r.ErrUnavailable)
+)
 
 type routeCooldown struct {
 	until time.Time
@@ -34,6 +37,20 @@ type upnpRoute struct {
 	generation     uint64
 	egress         string
 	local, gateway netip.Addr
+}
+
+func (route upnpRoute) matches(service Service) bool {
+	if service.Egress != route.egress {
+		return false
+	}
+	if route.gateway.Is4() {
+		return service.Gateway.Is4() && isIPv4MappingService(service.Type)
+	}
+	return route.gateway.Is6() && service.Gateway.Is6() && service.Type == WANIPv6Firewall
+}
+
+func (route upnpRoute) hasMatch(services []Service) bool {
+	return slices.ContainsFunc(services, route.matches)
 }
 
 type terminalKey struct {
@@ -78,8 +95,10 @@ func (s *terminalSet) add(key terminalKey) {
 
 type upnpDiscover func(context.Context, upnpRoute, func([]Service) bool) error
 
-// A description is only a candidate. Sharing an unverified service or a failed
-// search would spend a later endpoint's only opportunity to try this gateway.
+// A description is only a candidate. Unverified services and transient or
+// incomplete discovery failures are never shared; only deterministic route
+// unavailability (router policy refusal or a clean empty SSDP window) cools
+// down for upnpServiceTTL within the current network generation.
 type upnpCache struct {
 	mu      sync.Mutex
 	entries map[upnpRoute]*upnpEntry
@@ -372,6 +391,14 @@ func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, 
 		return
 	}
 	entry.active = nil
+	now := time.Now()
+	// Cool down only after a clean empty scan that neither found a matching
+	// service nor raced a confirmed service or a more specific policy cooldown.
+	if ctx.Err() == nil && errors.Is(err, errDiscoveryEmpty) &&
+		!route.hasMatch(search.services) &&
+		!entry.services.valid(now) && !entry.cooldown.active(now) {
+		entry.cooldown = routeCooldown{until: now.Add(upnpServiceTTL), cause: errDiscoveryEmpty}
+	}
 	search.err = cmp.Or(ctx.Err(), err, r.ErrUnavailable)
 	close(search.changed)
 }
