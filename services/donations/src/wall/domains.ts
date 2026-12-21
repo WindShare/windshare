@@ -19,8 +19,12 @@ const MAIL_SUFFIXES = new Set([
   ...SOFTWARE_SUFFIXES, 'ai', 'cloud', 'de', 'edu', 'education', 'fr', 'gov', 'jp', 'ru', 'tech',
 ])
 
+// These suffixes can also open a reply. Only a conversation on both sides
+// of the handle can disambiguate them. They don't establish a bare link.
+const AMBIGUOUS_MAIL_SUFFIXES = new Set(['art', 'live', 'me', 'us'])
+
 export function mailSuffixKind(label: string): 'known' | 'ambiguous' | 'unknown' {
-  const kind = hostSuffixKind(label)
-  if (kind === 'bare' || MAIL_SUFFIXES.has(label.toLowerCase())) return 'known'
-  return kind
+  const suffix = label.toLowerCase()
+  if (BARE_SUFFIXES.has(suffix) || MAIL_SUFFIXES.has(suffix)) return 'known'
+  return AMBIGUOUS_MAIL_SUFFIXES.has(suffix) ? 'ambiguous' : 'unknown'
 }

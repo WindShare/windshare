@@ -110,11 +110,14 @@ describe('public wall text', () => {
     expect(classify(null, prefix + 'bob@example.org')).toEqual(contact)
   })
 
-  it('keeps image and invitation links out of recent donations and top supporters after settlement', () => {
+  it('applies the same contact and link decisions to recent donations and top supporters after settlement', () => {
     const { store, db } = createInMemoryWallStoreWithDb()
     const now = 1_760_000_000
     const donations = [
       ['Alice.Dev', 'ASP.NET/C#12', 'published'],
+      ['Kudos @WindShare. Wow!', 'Thank you so much @WindShare. Awesome!', 'published'],
+      ['Bob', 'You can email alice @example. live for help.', 'pending_review'],
+      ['My email address alice @example. live for help.', 'Thanks', 'pending_review'],
       ['example.net/qr.png', 'Thanks', 'pending_review'],
       ['Bob', 'example.net/login#invite', 'pending_review'],
     ] as const
@@ -126,9 +129,15 @@ describe('public wall text', () => {
     }
     const wall = JSON.parse(createWallStoreFromDb(db).getPublicWallSnapshot().json) as PublicWallResponse
     db.close()
-    const visible = [{ displayName: 'Alice.Dev', message: 'ASP.NET/C#12' }]
-    expect(wall.entries).toMatchObject(visible)
-    expect(wall.topSupporters).toMatchObject(visible)
+    const visible = [
+      { displayName: 'Alice.Dev', message: 'ASP.NET/C#12' },
+      { displayName: 'Kudos @WindShare. Wow!', message: 'Thank you so much @WindShare. Awesome!' },
+    ]
+    for (const entries of [wall.entries, wall.topSupporters]) {
+      expect(entries.map(({ displayName, message }) => ({ displayName, message })))
+        .toEqual(expect.arrayContaining(visible))
+      expect(entries).toHaveLength(visible.length)
+    }
   })
 
   it('preserves phone boundaries before compatibility normalization and detects full-width contacts', () => {
@@ -247,6 +256,12 @@ describe('contact and link review on the public wall', () => {
   it('keeps explicitly introduced addresses in review even when the suffix starts a sentence', () => {
     for (const text of [
       'Email me at alice @example. live for help.',
+      'You can email alice @example. live for help.',
+      'My email address alice @example. live for help.',
+      'Email me directly at alice @example. live for help.',
+      'Please email alex @studio. design for details.',
+      'Thanks for the update, email alex @studio. design for details!',
+      'You can contact alex @studio. music to follow up.',
       'My email is alice @example. us if you need help.',
       'Email (work): alice @example. live, happy to help.',
       'Contact me at alice @example. live, happy to help.',
@@ -284,6 +299,10 @@ describe('contact and link review on the public wall', () => {
       'Bravo @Mira. Wow!', 'Merci @Kai. Me too!', 'Danke @Nia. Super, merci ❤️',
       'Bravo @Mira. Cool ❤️', 'The email sharing feature @Bob. Great work!', 'Merci @Kai. Me too',
       'Kudos @Bob. Awesome!', 'Bravo @Mira. Awesome!',
+      'Kudos @Alice. Great!', 'Kudos @Alicia. Great!', 'Kudos @WindShare. Wow!',
+      'Thank you so much @WindShare. Awesome!', 'Thanks @Bob. Live long and prosper!',
+      'Nice work @Contributors. Fantastic!', 'Love the email feature @Team. Great work.',
+      'Gracias @Contributors. Buen trabajo', 'Danke @Bob. Sehr hilfreich.',
     ]) {
       for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
         expect(classify(null, variant), variant).toEqual({ kind: 'published' })
@@ -493,14 +512,22 @@ describe('contact and link review on the public wall', () => {
   it('preserves the distinction between replies and addresses at every display cutoff', () => {
     for (const [context, text, reviewReason] of [
       ['', 'Kudos @Bob. Great work!', null],
+      ['', 'Kudos @WindShare. Wow!', null],
+      ['', 'Thank you so much @WindShare. Awesome!', null],
       ['', 'Thank you so much @Bob. It works!', null],
       ['', 'Thanks @Bob. Me too!', null],
       ['', 'Kudos @Bob. Me too!', null],
       ['', 'Bravo @Mira. Wow!', null],
       ['', 'alice @example. live', 'pii_detected'],
+      ['', 'alice @example. live for help!', 'pii_detected'],
       ['', 'alice @example. Cloud.', 'pii_detected'],
       ['', 'alice @example. com @Bob. Great work!', 'pii_detected'],
       ['Email me at ', 'alice @example. live for help.', 'pii_detected'],
+      ['You can email ', 'alice @example. live for help.', 'pii_detected'],
+      ['My email address ', 'alice @example. live for help.', 'pii_detected'],
+      ['Email me directly at ', 'alice @example. live for help.', 'pii_detected'],
+      ['You can email ', 'alice @example. design for details.', 'pii_detected'],
+      ['Email: ', 'alice @example. live @example.org', 'pii_detected'],
       ['Email (work): ', 'alice @example. live, happy to help.', 'pii_detected'],
     ] as const) {
       for (let end = 1; end <= text.length; end++) {
