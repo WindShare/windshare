@@ -1,5 +1,6 @@
 use super::{
-    Bounds, Context, EntityInputHandler, Input, Pixels, Point, Range, UTF16Selection, Window, point,
+    Bounds, Context, EntityInputHandler, Input, InputEvent, Pixels, Point, Range, UTF16Selection,
+    Window, paint::ScrollRequest, point, sanitize_single_line,
 };
 
 impl EntityInputHandler for Input {
@@ -44,6 +45,7 @@ impl EntityInputHandler for Input {
         let bytes = self.byte_range(range);
         self.anchor = bytes.start;
         self.cursor = bytes.end;
+        self.scroll_request = ScrollRequest::RevealContext;
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
@@ -93,15 +95,23 @@ impl EntityInputHandler for Input {
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
         let start = bytes.start;
-        self.replace(bytes, text, window, cx);
-        self.marked = (!text.is_empty()).then_some(start..self.cursor);
+        let clean = sanitize_single_line(text.to_owned());
+        self.value.replace_range(bytes, &clean);
+        let end = start + clean.len();
+        self.marked = (!clean.is_empty()).then_some(start..end);
         if let Some(selection) = selection {
             let origin = self.to_utf16(start);
-            let units = text.encode_utf16().count();
+            let units = clean.encode_utf16().count();
             self.anchor = self.byte_offset(origin + selection.start.min(units));
             self.cursor = self.byte_offset(origin + selection.end.min(units));
+        } else {
+            self.anchor = end;
+            self.cursor = end;
         }
+        self.scroll_request = ScrollRequest::RevealContext;
         window.notify_text_input_changed(&self.focus);
+        cx.emit(InputEvent::Changed);
+        cx.notify();
     }
     fn bounds_for_range(
         &mut self,
@@ -110,17 +120,28 @@ impl EntityInputHandler for Input {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let bytes = self.byte_range(range);
+        if self.value.is_empty() {
+            // An empty input shapes its placeholder text, so anchor IME popups at
+            // the content origin instead of comparing against placeholder layout.
+            return Some(Bounds::from_corners(
+                bounds.origin,
+                point(bounds.left(), bounds.bottom()),
+            ));
+        }
         let line = self.layout.as_ref()?;
+        if line.text.as_ref() != self.display_value() {
+            return None;
+        }
+        let bytes = self.byte_range(range);
+        let start_x = (bounds.left() + line.x_for_index(self.display_offset(bytes.start))
+            - self.scroll)
+            .clamp(bounds.left(), bounds.right());
+        let end_x = (bounds.left() + line.x_for_index(self.display_offset(bytes.end))
+            - self.scroll)
+            .clamp(bounds.left(), bounds.right());
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + line.x_for_index(self.display_offset(bytes.start)) - self.scroll,
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + line.x_for_index(self.display_offset(bytes.end)) - self.scroll,
-                bounds.bottom(),
-            ),
+            point(start_x, bounds.top()),
+            point(end_x, bounds.bottom()),
         ))
     }
     fn character_index_for_point(
@@ -129,6 +150,13 @@ impl EntityInputHandler for Input {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.to_utf16(self.index_at(point)))
+        if self.value.is_empty() {
+            return Some(0);
+        }
+        let line = self.layout.as_ref()?;
+        if line.text.as_ref() != self.display_value() {
+            return None;
+        }
+        Some(self.to_utf16(self.index_at(point, true)))
     }
 }

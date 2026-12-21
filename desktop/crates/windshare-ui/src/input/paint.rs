@@ -1,4 +1,77 @@
-use super::*;
+use super::{
+    Bounds, ContentMask, Entity, INPUT_FONT_SIZE, INPUT_LINE_HEIGHT, Input, IntoElement, Pixels,
+    ShapedLine, SharedString, Styled, TextAlign, TextRun, Theme, Window, canvas, fill, point, px,
+    size,
+};
+
+const CARET_WIDTH: f32 = 1.5;
+const CARET_HEIGHT: f32 = 22.;
+const CARET_TOP_INSET: f32 = 2.;
+/// Right-edge clearance keeping the full caret quad inside the clipped text area,
+/// including at fractional display scales.
+const CARET_TRAIL_MARGIN: f32 = 2.;
+/// Fraction of usable viewport width revealed when keyboard edits or navigation
+/// approach a scrolled edge, capped so wide fields do not jump excessively.
+const REVEAL_VIEWPORT_RATIO: f32 = 0.25;
+const MAX_REVEAL_WIDTH: f32 = 96.;
+/// Distance from a scrolled edge at which keyboard edits/navigation proactively
+/// pull neighboring characters into view so users are never backspacing blind.
+const EDGE_LOOKAHEAD: f32 = 16.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScrollRequest {
+    /// Clamp scroll to content bounds and keep the caret minimally visible
+    /// without jumping (used for pointer interaction, resizes, and idle repaints).
+    Minimal,
+    /// Reveal contextual characters past scrolled edges after keyboard navigation
+    /// or text mutations.
+    RevealContext,
+}
+
+pub(super) fn resolve_scroll(
+    current: f32,
+    caret: f32,
+    content_width: f32,
+    viewport_width: f32,
+    request: ScrollRequest,
+) -> f32 {
+    let usable_width = viewport_width - CARET_TRAIL_MARGIN;
+    if content_width <= 0. || usable_width <= 0. {
+        return 0.;
+    }
+    let max_scroll = (content_width - usable_width).max(0.);
+    if max_scroll == 0. {
+        return 0.;
+    }
+
+    let caret = caret.clamp(0., content_width);
+    let scroll = current.clamp(0., max_scroll);
+    let next = match request {
+        ScrollRequest::Minimal => {
+            if caret < scroll {
+                caret
+            } else if caret > scroll + usable_width {
+                caret - usable_width
+            } else {
+                scroll
+            }
+        }
+        ScrollRequest::RevealContext => {
+            let reveal = (usable_width * REVEAL_VIEWPORT_RATIO).min(MAX_REVEAL_WIDTH);
+            let lookahead = EDGE_LOOKAHEAD.min(reveal);
+            if scroll > 0. && caret < scroll + lookahead {
+                (caret - reveal).max(0.)
+            } else if scroll < max_scroll && caret > scroll + usable_width - lookahead {
+                caret - usable_width + reveal
+            } else if caret > scroll + usable_width {
+                caret - usable_width
+            } else {
+                scroll
+            }
+        }
+    };
+    next.clamp(0., max_scroll)
+}
 
 fn shape(
     field: &Input,
@@ -27,15 +100,17 @@ fn shape(
     let line = window
         .text_system()
         .shape_line(text, px(INPUT_FONT_SIZE), &[run], None);
-    let caret = line.x_for_index(field.display_offset(field.cursor));
     let scroll = if field.value.is_empty() {
         px(0.)
     } else {
-        field
-            .scroll
-            .max(caret - bounds.size.width + px(2.))
-            .min(caret)
-            .max(px(0.))
+        let caret = line.x_for_index(field.display_offset(field.cursor));
+        px(resolve_scroll(
+            f32::from(field.scroll),
+            f32::from(caret),
+            f32::from(line.width()),
+            f32::from(bounds.size.width),
+            field.scroll_request,
+        ))
     };
     (line, scroll)
 }
@@ -66,52 +141,60 @@ pub(super) fn text_canvas(input: Entity<Input>) -> impl IntoElement {
             if !field.disabled {
                 window.handle_input(
                     &field.focus,
-                    ElementInputHandler::new(bounds, input.clone()),
+                    super::ElementInputHandler::new(bounds, input.clone()),
                     cx,
                 );
             }
-            if focused && !selection.is_empty() {
-                window.paint_quad(fill(
-                    Bounds::from_corners(
-                        point(origin.x + line.x_for_index(selection.start), bounds.top()),
-                        point(origin.x + line.x_for_index(selection.end), bounds.bottom()),
-                    ),
-                    selection_color,
-                ));
-            }
-            let _ = line.paint(
-                origin,
-                px(INPUT_LINE_HEIGHT),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-            if focused && selection.is_empty() {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(origin.x + line.x_for_index(cursor), bounds.top() + px(2.)),
-                        size(px(1.5), px(22.)),
-                    ),
-                    accent_color,
-                ));
-            }
-            if let Some(marked) = &marked {
-                window.paint_quad(fill(
-                    Bounds::from_corners(
-                        point(
-                            origin.x + line.x_for_index(marked.start),
-                            bounds.bottom() - px(1.),
+            // The outer input box's overflow mask only insets borders, not horizontal
+            // padding. Clip text, selection, caret, and IME marks to the inner content box.
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if focused && !selection.is_empty() {
+                    window.paint_quad(fill(
+                        Bounds::from_corners(
+                            point(origin.x + line.x_for_index(selection.start), bounds.top()),
+                            point(origin.x + line.x_for_index(selection.end), bounds.bottom()),
                         ),
-                        point(origin.x + line.x_for_index(marked.end), bounds.bottom()),
-                    ),
-                    accent_color,
-                ));
-            }
+                        selection_color,
+                    ));
+                }
+                let _ = line.paint(
+                    origin,
+                    px(INPUT_LINE_HEIGHT),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                if focused && selection.is_empty() {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(
+                                origin.x + line.x_for_index(cursor),
+                                bounds.top() + px(CARET_TOP_INSET),
+                            ),
+                            size(px(CARET_WIDTH), px(CARET_HEIGHT)),
+                        ),
+                        accent_color,
+                    ));
+                }
+                if let Some(marked) = &marked {
+                    window.paint_quad(fill(
+                        Bounds::from_corners(
+                            point(
+                                origin.x + line.x_for_index(marked.start),
+                                bounds.bottom() - px(1.),
+                            ),
+                            point(origin.x + line.x_for_index(marked.end), bounds.bottom()),
+                        ),
+                        accent_color,
+                    ));
+                }
+            });
             input.update(cx, |field, _| {
                 field.layout = Some(line);
                 field.bounds = Some(bounds);
                 field.scroll = scroll;
+                field.scroll_request = ScrollRequest::Minimal;
             });
         },
     )
