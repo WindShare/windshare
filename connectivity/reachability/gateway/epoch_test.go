@@ -34,12 +34,12 @@ func TestPCPAndNATPMPRecreateAfterEpochReset(t *testing.T) {
 	epoch = 1
 	firstResult = pcp.Renew(ctx, req, first)
 	first, err = firstResult.Lease, firstResult.Err
-	if err != nil || first.Restart == nil || first.GrantEpoch != 1 || first.ObservedEpoch() != 1 {
+	if err != nil || firstResult.Restart == nil || first.GrantEpoch != 1 || first.ObservedEpoch() != 1 {
 		t.Fatal(first, err)
 	}
 	secondResult = pmp.Renew(ctx, req, second)
 	second, err = secondResult.Lease, secondResult.Err
-	if err != nil || second.Restart == nil || second.GrantEpoch != 1 || second.ObservedEpoch() != 1 {
+	if err != nil || secondResult.Restart == nil || second.GrantEpoch != 1 || second.ObservedEpoch() != 1 {
 		t.Fatal(second, err)
 	}
 	if err = pcp.Delete(ctx, req, first); err != nil {

@@ -77,14 +77,20 @@ func TestNATPMPAddressRecheckOrdersSiblingGrants(t *testing.T) {
 		confirmedEpoch = 1
 	)
 	for _, tc := range []struct {
-		name     string
-		tcpEpoch uint32
-		first    r.Protocol
+		name        string
+		tcpEpoch    uint32
+		first       r.Protocol
+		recheckErr  error
+		rollbackErr error
 	}{
-		{"new TCP published", confirmedEpoch, r.TCP},
-		{"new TCP in flight", confirmedEpoch, r.UDP},
-		{"old TCP published", oldEpoch, r.TCP},
-		{"old TCP in flight", oldEpoch, r.UDP},
+		{"new TCP published", confirmedEpoch, r.TCP, nil, nil},
+		{"new TCP in flight", confirmedEpoch, r.UDP, nil, nil},
+		{"old TCP published", oldEpoch, r.TCP, nil, nil},
+		{"old TCP in flight", oldEpoch, r.UDP, nil, nil},
+		{"timeout with new TCP published", confirmedEpoch, r.TCP, context.DeadlineExceeded, nil},
+		{"timeout with new TCP in flight", confirmedEpoch, r.UDP, context.DeadlineExceeded, r.ErrUnavailable},
+		{"timeout with old TCP published", oldEpoch, r.TCP, context.DeadlineExceeded, r.ErrUnavailable},
+		{"timeout with old TCP in flight", oldEpoch, r.UDP, context.DeadlineExceeded, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -94,12 +100,15 @@ func TestNATPMPAddressRecheckOrdersSiblingGrants(t *testing.T) {
 				// Public address queries carry no protocol. Two local addresses
 				// distinguish the callers while keeping the same gateway and egress.
 				tcp.Local = netip.MustParseAddrPort("192.168.1.3:4000")
-				reset, tcpReply, published := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				reset, tcpReply, settled := make(chan struct{}), make(chan struct{}), make(chan struct{})
 				var udpCalls, tcpCalls int
 				p := &NATPMP{Egress: udp.Egress, Server: provisionedServer(1)}
 				p.Exchange = func(_ context.Context, local netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
 					reply := pmpResponse(body)
 					if len(body) != 2 && binary.BigEndian.Uint32(body[8:]) == 0 {
+						if local == udp.Local.Addr() {
+							return reply, tc.rollbackErr
+						}
 						return reply, nil
 					}
 					epoch := uint32(oldEpoch)
@@ -112,7 +121,7 @@ func TestNATPMPAddressRecheckOrdersSiblingGrants(t *testing.T) {
 						if tcpCalls == 2 {
 							close(tcpReply)
 							if tc.first == r.UDP {
-								<-published
+								<-settled
 							}
 						}
 					} else {
@@ -124,7 +133,10 @@ func TestNATPMPAddressRecheckOrdersSiblingGrants(t *testing.T) {
 						case 3:
 							<-tcpReply
 							if tc.first == r.TCP {
-								<-published
+								<-settled
+							}
+							if tc.recheckErr != nil {
+								return nil, tc.recheckErr
 							}
 							epoch = confirmedEpoch
 						}
@@ -132,7 +144,11 @@ func TestNATPMPAddressRecheckOrdersSiblingGrants(t *testing.T) {
 					binary.BigEndian.PutUint32(reply[4:8], epoch)
 					return reply, nil
 				}
-				a := r.New(r.Config{Gateways: []r.Gateway{p}})
+				a := r.New(r.Config{Gateways: []r.Gateway{p}, Observe: func(e r.Event) {
+					if e.Endpoint.Protocol == tc.first && (e.Kind == "lease-ready" || e.Kind == "gateway-unavailable") {
+						close(settled)
+					}
+				}})
 				defer a.Close(t.Context())
 				for id, endpoint := range map[string]r.Endpoint{"udp": udp, "tcp": tcp} {
 					if err := a.SetDemand(r.Demand{ID: id, Endpoint: endpoint, Content: true, Until: time.Now().Add(r.DefaultDemandTTL)}); err != nil {
@@ -141,20 +157,18 @@ func TestNATPMPAddressRecheckOrdersSiblingGrants(t *testing.T) {
 				}
 				a.Reconcile(t.Context(), nil)
 				time.Sleep(r.DefaultHeadStart)
-				a.Reconcile(t.Context(), func(fact r.Fact) {
-					if fact.Endpoint.Protocol == tc.first {
-						close(published)
-					}
-				})
+				a.Reconcile(t.Context(), nil)
 				facts := a.Facts()
-				if tc.tcpEpoch == oldEpoch {
-					if len(facts) != 1 || facts[0].Endpoint != udp {
-						t.Fatal("pre-restart TCP grant survived", facts)
-					}
-					return
+				var haveTCP, haveUDP bool
+				for _, fact := range facts {
+					haveTCP = haveTCP || fact.Endpoint == tcp
+					haveUDP = haveUDP || fact.Endpoint == udp
 				}
-				if len(facts) != 2 {
-					t.Fatal("lost post-restart grant", facts)
+				if haveTCP != (tc.tcpEpoch == confirmedEpoch) || haveUDP != (tc.recheckErr == nil) {
+					t.Fatal("wrong mappings after restart", facts)
+				}
+				if tc.tcpEpoch == oldEpoch {
+					return
 				}
 				a.Reconcile(t.Context(), nil)
 				if udpCalls != 3 || tcpCalls != 2 {
@@ -187,7 +201,7 @@ func TestNATPMPRenewalDetectsResetSinceAddressConfirmation(t *testing.T) {
 		t.Fatal("lost confirmation", first)
 	}
 	next := p.Renew(t.Context(), request(), first.Lease)
-	if next.Err != nil || next.Lease.Restart == nil || next.Lease.ObservedEpoch() != 0 || len(epochs) != 0 {
+	if next.Err != nil || next.Restart == nil || next.Lease.ObservedEpoch() != 0 || len(epochs) != 0 {
 		t.Fatal("missed second reset", next)
 	}
 }
@@ -260,12 +274,55 @@ func TestNATPMPRestartRequiresConfirmedAddressOrRemoval(t *testing.T) {
 				!errors.Is(got.Err, r.ErrLeaseLost) || reads != wantReads || writes != 1 || deletes != 1 {
 				t.Fatal("unresolved address", got, reads, writes, deletes)
 			}
+			if got.Restart == nil || got.Restart.GatewayID != p.Server.String() {
+				t.Fatal("rollback lost reset evidence", got.Restart)
+			}
 			if tc.removeErr == nil {
 				if got.Outstanding != nil {
 					t.Fatal("confirmed removal blocked fallback", got.Outstanding)
 				}
 			} else if m := got.Outstanding; m == nil || m.Source != r.FailedMappingRollback || m.Lifetime != lifetime || !errors.Is(got.Err, tc.removeErr) {
 				t.Fatal("lost grant evidence", got, m)
+			}
+		})
+	}
+}
+
+func TestNATPMPFailedRenewalEpochEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		addressEpoch uint32
+		mapReply     func([]byte) ([]byte, error)
+		reset        bool
+		pending      bool
+	}{
+		{"reset before lost reply", 0, func([]byte) ([]byte, error) { return nil, context.DeadlineExceeded }, true, true},
+		{"ordinary lost reply", 100, func([]byte) ([]byte, error) { return nil, context.DeadlineExceeded }, false, true},
+		{"refusal after reset", 100, func(reply []byte) ([]byte, error) {
+			reply[3] = 2
+			clear(reply[10:])
+			return reply, nil
+		}, true, false},
+		{"wrong internal port", 100, func(reply []byte) ([]byte, error) {
+			reply[8]++
+			return reply, nil
+		}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &NATPMP{Egress: request().Endpoint.Egress, Server: provisionedServer(1)}
+			p.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+				reply := pmpResponse(body)
+				if len(body) == 2 {
+					binary.BigEndian.PutUint32(reply[4:8], tc.addressEpoch)
+					return reply, nil
+				}
+				clear(reply[4:8])
+				return tc.mapReply(reply)
+			}
+			old := r.Lease{GatewayID: p.Server.String(), GrantEpoch: 100, External: netip.MustParseAddrPort("8.8.8.8:55000")}
+			got := p.Renew(t.Context(), request(), old)
+			if (got.Restart != nil) != tc.reset || (got.Status == r.LeaseLost) != tc.reset || (got.Outstanding != nil) != tc.pending {
+				t.Fatal("reset and write evidence must be independent", got)
 			}
 		})
 	}

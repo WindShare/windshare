@@ -18,7 +18,7 @@ type resource struct {
 	recovery       map[netip.Addr]*mappingRecovery
 	graceUntil     time.Time
 	refreshPending bool
-	restarts       map[string]ServerRestart
+	restarts       map[string]restartWindow
 	term           *leaseTerm
 	operationUntil time.Time
 	cancel         context.CancelFunc
@@ -298,15 +298,16 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 		result := a.tryGateway(ctx, r, target, excluded)
 		a.mu.Lock()
 		now := a.config.Now()
+		if !a.acceptGatewayEpoch(key, r, result, now) {
+			r.cancel = nil
+			a.mu.Unlock()
+			a.signal()
+			a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.Lease.GatewayID})
+			return false
+		}
 		if result.Status == LeaseGranted {
-			term := a.confirmGrant(key, r, result, now)
+			term := result.confirmedTerm(now)
 			switch {
-			case term == nil:
-				r.cancel = nil
-				a.mu.Unlock()
-				a.signal()
-				a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.Lease.GatewayID})
-				return false
 			case a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, result.previous != nil):
 				delete(a.resources, key)
 				r.term = term
@@ -323,7 +324,7 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 				}
 				a.emit(Event{
 					Kind: "lease-ready", Endpoint: key.endpoint, Scope: key.scope, GatewayID: fact.GatewayID,
-					ServerEpoch: result.Lease.GrantEpoch, ServerRestarted: result.Lease.Restart != nil,
+					ServerEpoch: result.Lease.GrantEpoch, ServerRestarted: result.Restart != nil,
 				})
 				a.signal()
 				return false
@@ -338,24 +339,34 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 		// Only the untried tail of this window can run inline. A new gateway
 		// or a recovered group gets a separate budget on the next pass.
 		resume := target.gateway == result.gateway && target.continuation != nil && ctx.Err() == nil
-		r.restarts = nil
 		if !resume {
 			r.cancel = nil
 		}
 		a.mu.Unlock()
 
-		if !resume && result.previous == nil && !result.batch.allDeferred() {
-			a.emit(Event{Kind: "gateway-unavailable", Endpoint: key.endpoint, Scope: key.scope, Error: result.Err})
-		}
-		if lost {
-			a.signal()
-			a.emit(Event{Kind: "lease-lost", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.previous.lease.GatewayID, Error: result.Err})
-		}
-		a.emit(event)
+		a.reportGatewayFailure(key, result, event, lost, resume)
 		if !resume {
 			return target.gateway != nil
 		}
 	}
+}
+
+func (a *Authority) reportGatewayFailure(key resourceKey, result gatewayResult, event Event, lost, resume bool) {
+	if restart := result.Restart; restart != nil {
+		event.GatewayID = restart.GatewayID
+		event.ServerRestarted = true
+		event.ServerEpoch = restart.ObservedEpoch
+	}
+	if !resume && result.previous == nil && !result.batch.allDeferred() {
+		a.emit(Event{Kind: "gateway-unavailable", Endpoint: key.endpoint, Scope: key.scope, Error: result.Err})
+	}
+	if lost || result.Restart != nil {
+		a.signal()
+	}
+	if lost {
+		a.emit(Event{Kind: "lease-lost", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.previous.lease.GatewayID, Error: result.Err})
+	}
+	a.emit(event)
 }
 
 func (a *Authority) tryGateway(operation context.Context, r *resource, target creationTarget, excluded []netip.Addr) gatewayResult {
@@ -390,6 +401,7 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 		// An invalid grant can still identify the server whose term failed.
 		rollback := RollbackInvalidGrant(operation, gateway, r.request, result.Lease, a.config.OperationTimeout)
 		rollback.Router = result.Router
+		rollback.Restart = result.Restart
 		result.LeaseResult = rollback
 	}
 	return result
@@ -423,24 +435,6 @@ type gatewayResult struct {
 	issued      time.Time
 }
 
-// Caller holds a.mu. A grant can establish a restart even when it reaches
-// us too late to publish. Only a superseded epoch invalidates the write itself.
-func (a *Authority) confirmGrant(key resourceKey, r *resource, result gatewayResult, now time.Time) *leaseTerm {
-	lease := result.Lease
-	restart, observed := r.restarts[lease.GatewayID]
-	r.restarts = nil
-	if observed && lease.Restart == nil && restart.supersedes(lease.GrantEpoch) {
-		if r.term != nil {
-			r.term.renewal.at = now
-		}
-		return nil
-	}
-	if lease.Restart != nil {
-		a.invalidateRestartedLeases(key, r, lease.GatewayID, *lease.Restart, now)
-	}
-	return result.confirmedTerm(now)
-}
-
 func (r *resource) install(term *leaseTerm) {
 	if len(r.recovery) != 0 {
 		if r.term == nil {
@@ -458,29 +452,5 @@ func (term *leaseTerm) fact(key resourceKey) Fact {
 	return Fact{
 		Endpoint: key.endpoint, Scope: key.scope, External: term.lease.External,
 		ExpiresAt: term.expires, Kind: term.lease.Kind, GatewayID: term.lease.GatewayID,
-	}
-}
-
-// Grants through the last confirmed reading can belong to the new epoch,
-// including those installed while a sibling was confirming its address.
-func (restart ServerRestart) supersedes(grantEpoch uint32) bool {
-	return grantEpoch > restart.ObservedEpoch
-}
-
-// Caller holds a.mu so sibling replies cannot publish an obsolete server epoch.
-func (a *Authority) invalidateRestartedLeases(key resourceKey, r *resource, gatewayID string, restart ServerRestart, now time.Time) {
-	for otherKey, other := range a.resources {
-		if other == r || otherKey.endpoint.Egress != key.endpoint.Egress {
-			continue
-		}
-		if other.cancel != nil {
-			if other.restarts == nil {
-				other.restarts = make(map[string]ServerRestart)
-			}
-			other.restarts[gatewayID] = restart
-		}
-		if term := other.term; term != nil && term.lease.GatewayID == gatewayID && restart.supersedes(term.lease.GrantEpoch) {
-			term.invalidate(now)
-		}
 	}
 }

@@ -72,12 +72,23 @@ type RouterSelection struct {
 	Group  RouterGroup
 }
 
+// A validated reply can prove loss of gateway state even when the operation
+// yields no publishable lease. Epoch zero is valid immediately after a reset.
+type ServerRestart struct {
+	GatewayID     string
+	ObservedEpoch uint32
+	// A drop within this operation bounds the reset. Zero means the only
+	// earlier sample came from a previous lease, possibly many seconds ago.
+	BeforeEpoch uint32
+}
+
 // LeaseResult separates the right to publish from evidence that another
 // allocation could duplicate a write. Err is diagnostic only.
 type LeaseResult struct {
 	Status        LeaseStatus
 	Retry         RenewalRetry
 	Lease         Lease
+	Restart       *ServerRestart
 	Outstanding   *MappingEvidence
 	DisputedPort  *PortConflict
 	RejectedPorts []PortRejection

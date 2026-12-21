@@ -13,11 +13,12 @@ const (
 // A term exists only while we have a handle. The publication deadline,
 // duplicate-write exclusion and retry schedule answer different questions.
 type leaseTerm struct {
-	gateway *gatewayCandidate
-	lease   Lease
-	expires time.Time
-	mapping mappingRecord
-	renewal renewalPlan
+	gateway     *gatewayCandidate
+	lease       Lease
+	confirmedAt time.Time
+	expires     time.Time
+	mapping     mappingRecord
+	renewal     renewalPlan
 }
 
 type renewalPlan struct {
@@ -30,7 +31,7 @@ func (result gatewayResult) confirmedTerm(received time.Time) *leaseTerm {
 	// Publish through the earliest expiry and exclude duplicates through the latest.
 	lifetime := result.Lease.Lifetime
 	return &leaseTerm{
-		gateway: result.gateway, lease: result.Lease,
+		gateway: result.gateway, lease: result.Lease, confirmedAt: received,
 		expires: result.issued.Add(lifetime),
 		mapping: mappingRecord{routers: result.routers(), grantUntil: received.Add(lifetime)},
 		renewal: renewalPlan{at: result.issued.Add(lifetime / 2)},
@@ -41,7 +42,7 @@ func (result gatewayResult) confirmedTerm(received time.Time) *leaseTerm {
 // duplicate creation. The expired handle cannot authorize a rollback.
 func (result gatewayResult) expiredGrantResult() LeaseResult {
 	return LeaseResult{
-		Status: LeaseLost, Router: result.Router, Err: ErrLeaseLost,
+		Status: LeaseLost, Router: result.Router, Restart: result.Restart, Err: ErrLeaseLost,
 		Outstanding: &MappingEvidence{Source: expiredGrant, Lifetime: result.Lease.Lifetime},
 	}
 }

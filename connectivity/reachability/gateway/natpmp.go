@@ -17,9 +17,25 @@ type NATPMP struct {
 	Exchange Exchange
 }
 
-type pmpAddress struct {
-	ip    netip.Addr
-	epoch uint32
+// Each endpoint can query the same server concurrently. Only ordered replies
+// from one operation can locate a reset between its address and MAP requests.
+type pmpExchange struct {
+	*NATPMP
+	previousEpoch uint32
+	latestEpoch   uint32
+	restart       *r.ServerRestart
+}
+
+func (p *pmpExchange) observe(epoch uint32) {
+	if epoch < p.latestEpoch {
+		p.restart = &r.ServerRestart{GatewayID: p.Server.String(), BeforeEpoch: p.latestEpoch}
+	} else if p.restart == nil && epoch < p.previousEpoch {
+		p.restart = &r.ServerRestart{GatewayID: p.Server.String()}
+	}
+	p.latestEpoch = epoch
+	if p.restart != nil {
+		p.restart.ObservedEpoch = epoch
+	}
 }
 
 func (p *NATPMP) CreationRouter() netip.Addr { return p.Server.Addr() }
@@ -45,7 +61,12 @@ func (p *NATPMP) exchange(ctx context.Context, local netip.Addr, body []byte) ([
 	return exchange(ctx, local, p.Server, body)
 }
 
-func (p *NATPMP) publicAddress(ctx context.Context, local netip.Addr) (pmpAddress, error) {
+type pmpAddress struct {
+	ip    netip.Addr
+	epoch uint32
+}
+
+func (p *pmpExchange) publicAddress(ctx context.Context, local netip.Addr) (pmpAddress, error) {
 	response, err := p.exchange(ctx, local, []byte{0, 0})
 	if err != nil {
 		return pmpAddress{}, err
@@ -53,14 +74,14 @@ func (p *NATPMP) publicAddress(ctx context.Context, local netip.Addr) (pmpAddres
 	if err := ctx.Err(); err != nil {
 		return pmpAddress{}, err
 	}
-	if err = validatePMP(response, 128, 12); err != nil {
+	if err = p.acceptReply(response, 128, 12, 0); err != nil {
 		return pmpAddress{}, err
 	}
 	ip := netip.AddrFrom4([4]byte(response[8:12]))
 	if !r.PublicAddress(ip) {
 		return pmpAddress{}, r.ErrInvalidResponse
 	}
-	return pmpAddress{ip: ip, epoch: binary.BigEndian.Uint32(response[4:8])}, nil
+	return pmpAddress{ip: ip, epoch: p.latestEpoch}, nil
 }
 
 type pmpMapping struct {
@@ -73,7 +94,7 @@ func (m pmpMapping) liveAt(epoch uint32) bool {
 	return epoch >= m.epoch && time.Duration(epoch-m.epoch)*time.Second < m.lifetime
 }
 
-func (p *NATPMP) mapPort(ctx context.Context, endpoint r.Endpoint, suggested uint16, seconds uint32) (pmpMapping, error) {
+func (p *pmpExchange) mapPort(ctx context.Context, endpoint r.Endpoint, suggested uint16, seconds uint32) (pmpMapping, error) {
 	opcode := byte(1)
 	if endpoint.Protocol == r.TCP {
 		opcode = 2
@@ -87,20 +108,28 @@ func (p *NATPMP) mapPort(ctx context.Context, endpoint r.Endpoint, suggested uin
 	if err != nil {
 		return pmpMapping{}, err
 	}
-	if err = validatePMP(response, opcode+128, 16); err != nil {
+	if err = p.acceptReply(response, opcode+128, 16, endpoint.Local.Port()); err != nil {
 		return pmpMapping{}, err
 	}
-	if binary.BigEndian.Uint16(response[8:10]) != endpoint.Local.Port() {
-		return pmpMapping{}, r.ErrInvalidResponse
-	}
 	return pmpMapping{
-		epoch:    binary.BigEndian.Uint32(response[4:8]),
+		epoch:    p.latestEpoch,
 		port:     binary.BigEndian.Uint16(response[10:12]),
 		lifetime: time.Duration(binary.BigEndian.Uint32(response[12:16])) * time.Second,
 	}, nil
 }
 
 func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) r.LeaseResult {
+	exchange := pmpExchange{NATPMP: p, previousEpoch: previous.ObservedEpoch()}
+	result := exchange.run(ctx, request, previous, op)
+	result.Restart = exchange.restart
+	if op == renewMapping && result.Restart != nil && result.Status == r.LeaseUnchanged {
+		// The original handle is obsolete even if the new write is uncertain.
+		result.Status = r.LeaseLost
+	}
+	return result
+}
+
+func (p *pmpExchange) run(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) r.LeaseResult {
 	if err := ctx.Err(); err != nil {
 		return r.Failed(err)
 	}
@@ -145,7 +174,7 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	// external address was learned before the router reset its mapping table.
 	lease := r.Lease{Renewal: r.ReapplyMapping, Lifetime: mapping.lifetime}
 	if mapping.port == 0 || mapping.lifetime > request.Lifetime {
-		return r.RollbackInvalidGrant(ctx, p, request, lease, r.DefaultOperationTimeout)
+		return r.RollbackInvalidGrant(ctx, p.NATPMP, request, lease, r.DefaultOperationTimeout)
 	}
 
 	if mapping.epoch < public.epoch {
@@ -156,15 +185,12 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 			err = r.ErrInvalidResponse
 		}
 		if err != nil {
-			result := r.RollbackInvalidGrant(ctx, p, request, lease, r.DefaultOperationTimeout)
+			result := r.RollbackInvalidGrant(ctx, p.NATPMP, request, lease, r.DefaultOperationTimeout)
 			result.Err = fmt.Errorf("%w: NAT-PMP epoch reset (%d to %d), address confirmation: %w: %w",
 				r.ErrUnavailable, public.epoch, mapping.epoch, err, result.Err)
 			return result
 		}
 		public = fresh
-		lease.Restart = &r.ServerRestart{ObservedEpoch: fresh.epoch}
-	} else if mapping.epoch < previous.ObservedEpoch() {
-		lease.Restart = &r.ServerRestart{ObservedEpoch: mapping.epoch}
 	}
 
 	lease.External = netip.AddrPortFrom(public.ip, mapping.port)
@@ -172,13 +198,19 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	lease.ResourceID = fmt.Sprintf("pmp:%d:%d", request.Endpoint.Protocol, local.Port())
 	lease.Kind = "ipv4-mapping"
 	lease.GrantEpoch = mapping.epoch
+	lease.AddressEpoch = public.epoch
 	return r.Granted(lease)
 }
 
-func validatePMP(response []byte, opcode byte, length int) error {
+func (p *pmpExchange) acceptReply(response []byte, opcode byte, length int, internalPort uint16) error {
 	if len(response) != length || response[0] != 0 || response[1] != opcode {
 		return r.ErrInvalidResponse
 	}
+	if internalPort != 0 && binary.BigEndian.Uint16(response[8:10]) != internalPort {
+		return r.ErrInvalidResponse
+	}
+	// Even a negative response carries the gateway clock (RFC 6886 §3.5).
+	p.observe(binary.BigEndian.Uint32(response[4:8]))
 	if result := binary.BigEndian.Uint16(response[2:4]); result != 0 {
 		return fmt.Errorf("%w: NAT-PMP result %d", r.ErrUnavailable, result)
 	}

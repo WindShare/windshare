@@ -49,7 +49,11 @@ func (p *PCP) newToken() (pcpToken, error) {
 }
 
 func (p *PCP) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
-	return p.attempt(ctx, request, lease, renewMapping).finish(ctx, request)
+	result := p.attempt(ctx, request, lease, renewMapping).finish(ctx, request)
+	if result.Status == r.LeaseGranted && result.Lease.GrantEpoch < lease.ObservedEpoch() {
+		result.Restart = &r.ServerRestart{GatewayID: result.Lease.GatewayID, ObservedEpoch: result.Lease.GrantEpoch}
+	}
+	return result
 }
 
 func (p *PCP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
@@ -120,12 +124,7 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	if err != nil {
 		return r.Lease{}, err
 	}
-	lease, err := p.decodeMapping(request, token, op, response)
-	// A successful MAP after restart has already recreated this resource.
-	if err == nil && op == renewMapping && lease.GrantEpoch < previous.ObservedEpoch() {
-		lease.Restart = &r.ServerRestart{ObservedEpoch: lease.GrantEpoch}
-	}
-	return lease, err
+	return p.decodeMapping(request, token, op, response)
 }
 
 func encodePCPMap(request r.Request, token pcpToken, suggested netip.AddrPort, seconds uint32) []byte {

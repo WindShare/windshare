@@ -50,8 +50,9 @@ func TestRestartCannotBeOverwrittenByInflightOldEpoch(t *testing.T) {
 					}
 					wait(oldStarted)
 					lease := leaseAt(request, 1)
-					lease.Restart = &ServerRestart{ObservedEpoch: lease.GrantEpoch}
-					return Granted(lease)
+					result := Granted(lease)
+					result.Restart = &ServerRestart{GatewayID: lease.GatewayID, ObservedEpoch: lease.GrantEpoch}
+					return result
 				},
 			}
 			a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: 20 * time.Second, Observe: func(event Event) {

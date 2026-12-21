@@ -154,6 +154,7 @@ func (target holdKey) inUse(router routerKey, active map[resourceKey]*resource) 
 func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappingRead, absent bool, err error) bool {
 	a.mu.Lock()
 	r.cancel = nil
+	r.restarts = nil
 	if r.refreshPending {
 		r.creation.reset()
 		r.refreshPending = false
