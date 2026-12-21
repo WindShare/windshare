@@ -88,15 +88,22 @@ func (p *Path) consumeRestart() error {
 	p.restartCause = nil
 	return requested
 }
-func (p *Path) consumeMapping() bool {
+
+func (p *Path) hasConnectivityHint() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ready := p.mappingPending
+	return p.mappingPending || p.remoteNetworkPending
+}
+
+func (p *Path) consumeConnectivityHint() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ready := p.mappingPending || p.remoteNetworkPending
 	p.mappingPending = false
+	p.remoteNetworkPending = false
 	return ready
 }
 
-func (p *Path) mappingReady() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.mappingPending }
 func (p *Path) mappingDemand() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -136,23 +143,27 @@ func (s *PeerSet) applyPeerPathControl(session protocolsession.ProtocolSessionID
 	}
 }
 func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change) {
-
 	p.mu.Lock()
 	if change.Retired {
 		p.retired = true
 		p.restartCause = errNetworkGenerationReplaced
 	}
-	if change.MappingReady || change.RemoteNetworkChanged {
+	if change.LocalMappingReady || change.RemoteMappingReady {
 		p.mappingPending = true
 	}
-	if change.NetworkGenerationID != 0 && p.networkGeneration != 0 && change.NetworkGenerationID != p.networkGeneration {
+	if change.RemoteNetworkChanged {
+		p.remoteNetworkPending = true
+	}
+	if change.NetworkGenerationID > p.networkGeneration {
+		if p.networkGeneration != 0 {
+			p.restartCause = errNetworkGenerationReplaced
+		}
+		p.networkGeneration = change.NetworkGenerationID
+	} else if change.LocalNetworkChanged && change.NetworkGenerationID == 0 && p.networkGeneration != 0 {
 		p.restartCause = errNetworkGenerationReplaced
 	}
-	if change.NetworkGenerationID != 0 {
-		p.networkGeneration = change.NetworkGenerationID
-	}
 	p.mu.Unlock()
-	if change.MappingReady && !change.Remote {
+	if change.LocalMappingReady && !change.Retired {
 		p.sendControl(ctx, protocolsession.PeerPathMappingReady)
 	}
 	select {

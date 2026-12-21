@@ -22,6 +22,8 @@ const (
 	soapActionFailed                 = 501
 	soapOptionalActionNotImplemented = 602
 	soapNotAuthorized                = 606
+	soapFirewallDisabled             = 702
+	soapInboundPinholeNotAllowed     = 703
 	soapNoPinhole                    = 704
 	soapNoMapping                    = 714
 	soapConflict                     = 718
@@ -76,6 +78,11 @@ func classifyWrite(err error) writeOutcome {
 	return writeUncertain
 }
 
+func reportsMissingEntry(err error) bool {
+	f, ok := errors.AsType[*SOAPFault](err)
+	return ok && f.reportsMissingEntry()
+}
+
 func (f *SOAPFault) reportsMissingEntry() bool {
 	return (f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping) ||
 		(f.Action == "UpdatePinhole" && f.Code == soapNoPinhole)
@@ -84,9 +91,13 @@ func (f *SOAPFault) reportsMissingEntry() bool {
 // A contradictory HTTP 200 fault can retire a lease, but cannot authorize
 // a new write on this or another WAN service.
 func confirmsMappingAbsent(err error) bool {
+	return confirmsAbsence("GetSpecificPortMappingEntry", soapNoMapping, err)
+}
+
+func confirmsAbsence(action string, code uint16, err error) bool {
 	f, ok := errors.AsType[*SOAPFault](err)
 	return ok && f.StatusCode == http.StatusInternalServerError &&
-		f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping
+		f.Action == action && f.Code == code
 }
 
 func (f *SOAPFault) Unwrap() error {
@@ -95,6 +106,16 @@ func (f *SOAPFault) Unwrap() error {
 	}
 	if f.reportsMissingEntry() {
 		return r.ErrLeaseLost
+	}
+	// Align AddPinhole 702/703 with GetFirewallStatus policy sentinels so
+	// cooldown errors carry the same cause classification without losing *SOAPFault.
+	if f.StatusCode == http.StatusInternalServerError && f.Action == "AddPinhole" {
+		switch f.Code {
+		case soapFirewallDisabled:
+			return errFirewallDisabled
+		case soapInboundPinholeNotAllowed:
+			return errInboundPinholeProhibited
+		}
 	}
 	return r.ErrUnavailable
 }
@@ -107,13 +128,34 @@ func validControlURL(raw string, gateway netip.Addr) bool {
 		return false
 	}
 	host, err := netip.ParseAddr(parsed.Hostname())
-	return err == nil && host.Unmap() == gateway.Unmap() && !host.IsUnspecified() && !host.IsMulticast()
+	if err != nil || host.IsUnspecified() || host.IsMulticast() {
+		return false
+	}
+	if gateway.Is6() && gateway.IsLinkLocalUnicast() {
+		// LOCATION and controlURL normally omit the receiver's interface.
+		// A supplied zone must never select a different egress.
+		return gateway.Zone() != "" && (host.Zone() == "" || host.Zone() == gateway.Zone()) && host.WithZone("") == gateway.WithZone("")
+	}
+	return host.Unmap() == gateway.Unmap()
 }
-func gatewayHTTP(local netip.Addr) (*http.Client, *http.Transport) {
-	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IP(local.AsSlice()), Zone: local.Zone()}, Timeout: 2 * time.Second}).DialContext, DisableKeepAlives: true}
-	client := &http.Client{Transport: transport, Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+const gatewayTimeout = 2 * time.Second
+
+func gatewayHTTP(local, gateway netip.Addr) (*http.Client, *http.Transport) {
+	dialer := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(local, 0)), Timeout: gatewayTimeout}
+	// Pin the dial to the snapshot, including its zone, without leaking a
+	// machine-local interface identifier into the HTTP Host header.
+	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(gateway.String(), port))
+	}}
+	client := &http.Client{Transport: transport, Timeout: gatewayTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return client, transport
 }
+
 func (u *Client) call(ctx context.Context, request r.Request, action string, args map[string]string) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
@@ -149,10 +191,10 @@ func (u *Client) call(ctx context.Context, request r.Request, action string, arg
 	do := u.HTTP
 	if do == nil {
 		local := request.Endpoint.Local.Addr()
-		if u.Service.ControlLocal.IsValid() {
-			local = u.Service.ControlLocal
+		if !local.IsValid() || local.Is4() != u.Service.Gateway.Is4() {
+			return nil, fmt.Errorf("%w: %w", errRequestNotSent, r.ErrUnavailable)
 		}
-		client, transport := gatewayHTTP(local)
+		client, transport := gatewayHTTP(local, u.Service.Gateway)
 		defer transport.CloseIdleConnections()
 		do = client.Do
 	}

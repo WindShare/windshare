@@ -87,7 +87,7 @@ func TestAutoUPnPCachedProbeBudget(t *testing.T) {
 					req.Endpoint.Protocol = protocol
 					start := time.Now()
 					ctx, cancel := context.WithTimeout(t.Context(), r.DefaultOperationTimeout)
-					_, err := auto.Create(ctx, req)
+					err := auto.Create(ctx, req).Err
 					cancel()
 					want := tc.probe + 50*ms
 					if protocol == r.UDP {
@@ -121,7 +121,7 @@ func primedUPnP(t *testing.T) *Auto {
 		},
 		HTTP: func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil },
 	}
-	if _, err := auto.Create(t.Context(), request()); err != nil {
+	if err := auto.Create(t.Context(), request()).Err; err != nil {
 		t.Fatal(err)
 	}
 	return auto
@@ -158,7 +158,7 @@ func TestAutoUPnPStalledCachedRead(t *testing.T) {
 				start := time.Now()
 				ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
 				defer cancel()
-				_, err := auto.Create(ctx, request())
+				err := auto.Create(ctx, request()).Err
 				synctest.Wait()
 				if active.Load() != 0 || reads.Load() != 1 {
 					t.Fatal(active.Load(), reads.Load())
@@ -190,11 +190,13 @@ func TestAutoUPnPColdProbeScheduling(t *testing.T) {
 				req := request()
 				first, second := service(tc.first), service(tc.second)
 				if tc.first == WANIPv6Firewall {
+					route = firewallRoute()
 					req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
+					first, second = ipv6Service(tc.first), ipv6Service(tc.second)
 					second.URL += "/backup"
 				}
 				var calls, stopped atomic.Int32
-				auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						publish([]Service{first, first, second})
 						return nil
@@ -215,7 +217,8 @@ func TestAutoUPnPColdProbeScheduling(t *testing.T) {
 					},
 				}
 				start := time.Now()
-				lease, err := auto.Create(t.Context(), req)
+				leaseResult := auto.Create(t.Context(), req)
+				lease, err := leaseResult.Lease, leaseResult.Err
 				synctest.Wait()
 				if err != nil || calls.Load() != tc.wantSOAP || (stopped.Load() == 1) != tc.stalled {
 					t.Fatal(lease, err, calls.Load(), stopped.Load())
@@ -257,7 +260,8 @@ func TestAutoUPnPReusesFreedProbeSlot(t *testing.T) {
 				return successfulMapping(q), nil
 			},
 		}
-		lease, err := auto.Create(t.Context(), request())
+		leaseResult := auto.Create(t.Context(), request())
+		lease, err := leaseResult.Lease, leaseResult.Err
 		synctest.Wait()
 		if err != nil || lease.Token.(autoToken).service.Type != WANPPP || active.Load() != 0 || reads.Load() != 3 {
 			t.Fatal(lease, err, active.Load(), reads.Load())
@@ -302,7 +306,7 @@ func TestAutoUPnPCachedProbeRetry(t *testing.T) {
 					}
 					return successfulMapping(req), nil
 				}
-				_, err := auto.Create(t.Context(), request())
+				err := auto.Create(t.Context(), request()).Err
 				var wantWrites int32
 				if tc.wantErr == nil {
 					wantWrites = 1
@@ -311,7 +315,7 @@ func TestAutoUPnPCachedProbeRetry(t *testing.T) {
 					t.Fatal(err, reads.Load(), writes.Load())
 				}
 				if tc.wantErr == nil {
-					if _, err := auto.Create(t.Context(), request()); err != nil || scans.Load() != 1 {
+					if err := auto.Create(t.Context(), request()).Err; err != nil || scans.Load() != 1 {
 						t.Fatal("did not reuse recovered service", err, scans.Load())
 					}
 				}
@@ -376,7 +380,7 @@ func TestAutoUPnPProbeDenialKeepsOnlyPendingReads(t *testing.T) {
 					}
 					return successfulMapping(req), nil
 				}
-				_, err := auto.Create(t.Context(), request())
+				err := auto.Create(t.Context(), request()).Err
 				synctest.Wait()
 				wantElapsed := min(tc.replyAt, r.DefaultOperationTimeout)
 				if !errors.Is(err, tc.wantErr) || time.Since(start) != wantElapsed || reads.Load() != 2 || !slices.Equal(writes, tc.wantWrites) {
@@ -438,7 +442,7 @@ func TestAutoUPnPOverlappingProbesSerializeInstall(t *testing.T) {
 					}
 					return successfulMapping(req), nil
 				}
-				_, err := auto.Create(t.Context(), request())
+				err := auto.Create(t.Context(), request()).Err
 				if tc.firstFault == "606" {
 					if !errors.Is(err, errUnauthorized) {
 						t.Fatal(err)
@@ -487,7 +491,7 @@ func TestAutoUPnPSharedRediscoverySurvivesCancellation(t *testing.T) {
 			go func() {
 				req := request()
 				req.Endpoint.Protocol = protocol
-				_, err := auto.Create(ctx, req)
+				err := auto.Create(ctx, req).Err
 				done <- err
 			}()
 			return done
@@ -554,7 +558,7 @@ func TestAutoUPnPRediscoveredServiceBehindStalledAlternative(t *testing.T) {
 					}
 					return successfulMapping(req), nil
 				}
-				_, err := auto.Create(t.Context(), request())
+				err := auto.Create(t.Context(), request()).Err
 				synctest.Wait()
 				if !errors.Is(err, tc.wantErr) || cachedReads.Load() != tc.wantReads || otherReads.Load() != 1 {
 					t.Fatal(cachedReads.Load(), otherReads.Load(), err)

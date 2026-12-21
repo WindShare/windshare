@@ -1,9 +1,6 @@
 package reachability
 
-import (
-	"errors"
-	"time"
-)
+import "time"
 
 // The last attempt still fits inside the second half of a default lease,
 // leaving room for gateway latency. Shorter terms can exhaust time first.
@@ -13,62 +10,139 @@ const (
 	maxUnconfirmedRetries = 5
 )
 
+// A term exists only while we have a handle. The publication deadline,
+// duplicate-write exclusion and retry schedule answer different questions.
 type leaseTerm struct {
+	gateway     *gatewayCandidate
+	lease       Lease
+	confirmedAt time.Time
 	expires     time.Time
-	renewAt     time.Time
-	unconfirmed int
+	mapping     mappingRecord
+	renewal     renewalPlan
 }
 
-func confirmedTerm(issued time.Time, lifetime time.Duration) leaseTerm {
-	// Response latency must never extend the permission granted by the gateway.
-	return leaseTerm{expires: issued.Add(lifetime), renewAt: issued.Add(lifetime / 2)}
+type renewalPlan struct {
+	at       time.Time
+	backoffs int
 }
 
-func (t leaseTerm) unconfirmedExpired(now time.Time) bool {
-	return t.unconfirmed > 0 && !now.Before(t.expires)
+func (result gatewayResult) confirmedTerm(received time.Time) *leaseTerm {
+	// The grant could have taken effect anywhere between request and reply.
+	// Publish through the earliest expiry and exclude duplicates through the latest.
+	lifetime := result.Lease.Lifetime
+	return &leaseTerm{
+		gateway: result.gateway, lease: result.Lease, confirmedAt: received,
+		expires: result.issued.Add(lifetime),
+		mapping: mappingRecord{routers: result.routers(), grantUntil: received.Add(lifetime)},
+		renewal: renewalPlan{at: result.issued.Add(lifetime / 2)},
+	}
 }
 
-func (t *leaseTerm) backoff(now time.Time) time.Duration {
-	t.unconfirmed++
-	if t.unconfirmed <= maxUnconfirmedRetries {
-		delay := min(initialRenewalBackoff<<(t.unconfirmed-1), maxRenewalBackoff)
-		if next := now.Add(delay); next.Before(t.expires) {
-			t.renewAt = next
+// The router confirmed the write, so only its reported lifetime bounds
+// duplicate creation. The expired handle cannot authorize a rollback.
+func (result gatewayResult) expiredGrantResult() LeaseResult {
+	return LeaseResult{
+		Status: LeaseLost, Router: result.Router, Restart: result.Restart, Err: ErrLeaseLost,
+		Outstanding: &MappingEvidence{Source: expiredGrant, Lifetime: result.Lease.Lifetime},
+	}
+}
+
+func (t *leaseTerm) live(now time.Time) bool {
+	return t != nil && now.Before(t.expires)
+}
+
+func (t *leaseTerm) canRenew(now time.Time) bool {
+	return t.live(now) || t.lease.Renewal == ReapplyMapping
+}
+
+// A sibling has observed a new gateway epoch. The old grant and its
+// evidence are gone, but the protocol identity can recover the same MAP.
+func (t *leaseTerm) invalidate(now time.Time) {
+	t.expires = now
+	t.mapping = mappingRecord{routers: t.mapping.routers, grantUntil: now}
+	t.renewal = renewalPlan{at: now}
+}
+
+func (p *renewalPlan) backoff(now, expires time.Time) time.Duration {
+	p.backoffs++
+	if p.backoffs <= maxUnconfirmedRetries {
+		delay := min(initialRenewalBackoff<<(p.backoffs-1), maxRenewalBackoff)
+		if next := now.Add(delay); next.Before(expires) {
+			p.at = next
 			return delay
 		}
 	}
 	// Exhaustion stops writes but leaves the original lease usable until expiry.
-	t.renewAt = t.expires
+	p.at = expires
 	return 0
 }
 
-func (r *resource) forgetLease() {
-	r.gateway = nil
-	r.lease = Lease{}
-	r.term = leaseTerm{}
-	r.nextGateway = 0
-	r.refreshPending = false
+func (a *Authority) expireRenewal(key resourceKey, r *resource, now time.Time, cause error) Event {
+	term := r.term
+	event := Event{
+		Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: term.lease.GatewayID, Error: cause,
+		CreationHold: a.preserveMapping(key, term.mapping, now),
+	}
+	// Give other routers one window at expiry. A delayed pass (e.g. after
+	// sleep) must not restart a wait that has already elapsed.
+	budget := r.groupRecovery(term.mapping.routers)
+	budget.retryAt = term.expires.Add(a.config.OperationTimeout)
+	if delay := budget.retryAt.Sub(now); delay > event.CreationHold {
+		event.RetryAfter = delay
+	}
+	return r.endFailedTerm(budget, event)
 }
 
-// Caller holds a.mu. A transient failure cannot erase evidence of an
-// ambiguous reply. Only a confirmed new term resets the retry budget.
-func (a *Authority) failResource(r *resource, stillNeeded bool, err error, now time.Time) Event {
-	event := Event{Kind: "lease-failed", Endpoint: r.request.Endpoint, Scope: r.request.Scope, GatewayID: r.lease.GatewayID, Error: err}
-	switch {
-	case r.gateway == nil:
-		r.failCreation(stillNeeded, err)
-	case errors.Is(err, ErrLeaseLost):
-		r.forgetLease()
-		r.attempted = false
-	case errors.Is(err, ErrRenewalUnconfirmed):
-		event.RetryAfter = r.term.backoff(now)
+// Retiring the handle is the single charge point, whether a renewal
+// proved loss immediately or remained unresolved through expiry.
+func (r *resource) endFailedTerm(budget *mappingRecovery, event Event) Event {
+	budget.failedTerms++
+	if budget.exhausted() {
+		event.Kind = recoveryExhaustedEvent
+		event.RetryAfter = 0
+	}
+	r.term = nil
+	r.creation.reset()
+	r.refreshPending = false
+	return event
+}
+
+// A transient failure cannot erase evidence of an ambiguous reply.
+// Retries against a live handle never spend reinstallation attempts.
+func (a *Authority) failRenewal(key resourceKey, r *resource, result gatewayResult, now time.Time) Event {
+	term := r.term
+	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, GatewayID: term.lease.GatewayID, Error: result.Err}
+	if result.Status == LeaseLost {
+		if len(result.RejectedPorts) > 0 {
+			// Refusing the port ends the grant. A previous unanswered renewal
+			// could still arrive, so its original deadline survives separately.
+			a.retainRejections(key, result, now)
+			event.Kind = "lease-port-rejected"
+			event.ExternalPort = term.lease.External.Port()
+			term.mapping.grantUntil = now
+			event.CreationHold = a.preserveMapping(key, term.mapping, now)
+		}
+		a.retainConstraints(key, result, now, &event)
+		return r.endFailedTerm(r.groupRecovery(result.routers()), event)
+	}
+	if evidence := result.Outstanding; evidence != nil {
+		term.mapping.observe(result.Router.Group, evidence.hold(now, r.request.Lifetime))
+		event.CreationHold = max(0, term.mapping.hold().expires.Sub(now))
+	}
+	// A MAP may reuse its stable identity once after expiry. Failure ends
+	// this term even when the reply did not settle the last write.
+	if !term.live(now) {
+		return a.expireRenewal(key, r, now, result.Err)
+	}
+	if result.Retry == RetryWithBackoff {
+		event.RetryAfter = term.renewal.backoff(now, term.expires)
 		if event.RetryAfter == 0 {
 			event.Kind = "lease-renewal-exhausted"
 		} else {
 			event.Kind = "lease-renewal-backoff"
 		}
-	default:
-		r.term.renewAt = now.Add(a.config.OperationTimeout)
+	} else {
+		term.renewal.at = minTime(now.Add(a.config.OperationTimeout), term.expires)
 	}
 	return event
 }

@@ -18,6 +18,21 @@ import (
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
+func pendingHints(p *Path) (mapping, remoteNetwork bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mappingPending, p.remoteNetworkPending
+}
+
+func takePendingHints(p *Path) (mapping, remoteNetwork bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	mapping, remoteNetwork = p.mappingPending, p.remoteNetworkPending
+	p.mappingPending = false
+	p.remoteNetworkPending = false
+	return mapping, remoteNetwork
+}
+
 type fakeNetwork struct{}
 
 func (fakeNetwork) Snapshot(context.Context) (networkstate.State, error) {
@@ -138,11 +153,19 @@ func TestAuthenticatedPathControlsWakeOnlyTheExistingOwnerAndRevokeRetires(t *te
 			t.Fatal(err)
 		}
 		receive(t, path.wake)
-		if kind != protocolsession.PeerPathRevoke && !path.consumeMapping() {
-			t.Fatal("missing reserved-attempt signal")
-		}
-		if kind == protocolsession.PeerPathRevoke && path.consumeRestart() == nil {
-			t.Fatal("missing generation retirement")
+		switch kind {
+		case protocolsession.PeerPathMappingReady:
+			if mapping, remoteNetwork := takePendingHints(path); !mapping || remoteNetwork {
+				t.Fatal("missing mapping-ready signal or leaked remote-network flag")
+			}
+		case protocolsession.PeerPathNetworkChanged:
+			if mapping, remoteNetwork := takePendingHints(path); !remoteNetwork || mapping {
+				t.Fatal("missing remote-network-changed signal or leaked mapping flag")
+			}
+		case protocolsession.PeerPathRevoke:
+			if path.consumeRestart() == nil {
+				t.Fatal("missing generation retirement")
+			}
 		}
 	}
 	path.mu.Lock()
@@ -184,16 +207,26 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	path.mappingPending = true
 	path.mu.Unlock()
 	first.Close()
-	// Mapping readiness wakes the existing path; it cannot create an overlapping PC.
-	var timer *testTimer
-	for timer == nil {
-		next := receive(t, clock.timers)
-		if next.duration == time.Second {
-			timer = next
+	// Mapping readiness wakes the existing path without waiting out the retry
+	// backoff, consumes the deferred reservation rather than charging a third
+	// unit, and never creates an overlapping PC.
+	second := receive(t, attempts)
+	for draining := true; draining; {
+		select {
+		case timer := <-clock.timers:
+			if timer.duration == time.Second {
+				t.Fatalf("afterAttempt armed %s backoff despite pending mapping", timer.duration)
+			}
+		default:
+			draining = false
 		}
 	}
-	timer.fire(clock.Now())
-	second := receive(t, attempts)
+	owner.config.Budget.mu.Lock()
+	remaining := owner.config.Budget.attempts
+	owner.config.Budget.mu.Unlock()
+	if remaining != AttemptsPerWindow-2 {
+		t.Fatalf("remaining attempt budget = %v, want %d (deferred reservation consumed by mapping retry)", remaining, AttemptsPerWindow-2)
+	}
 	second.admit()
 	receive(t, path.Ready())
 	path.mu.Lock()

@@ -31,12 +31,7 @@ var (
 	ErrUnavailable     = errors.New("gateway capability unavailable")
 	ErrInvalidResponse = errors.New("invalid gateway response")
 	ErrClosed          = errors.New("reachability authority closed")
-	// ErrLeaseLost means a renewal no longer authorizes the previous endpoint.
-	// Other errors retain the previous lease only until its original expiry.
-	ErrLeaseLost = errors.New("gateway lease lost")
-	// ErrRenewalUnconfirmed marks an unusable renewal reply after any
-	// protocol-specific verification. A transport timeout alone is transient.
-	ErrRenewalUnconfirmed = errors.New("gateway renewal unconfirmed")
+	ErrLeaseLost       = errors.New("gateway lease lost")
 )
 
 type Endpoint struct {
@@ -53,24 +48,50 @@ type Request struct {
 	Endpoint Endpoint
 	Scope    Scope
 	Lifetime time.Duration
-}
-type Lease struct {
-	External        netip.AddrPort
-	Lifetime        time.Duration
-	GatewayID       string
-	ResourceID      string
-	Kind            string
-	Token           any
-	ServerEpoch     uint32
-	ServerRestarted bool
+	// A creation snapshot for this router only. No historical constraints
+	// belong to the handle used for renewal or deletion.
+	ExcludedPorts []ServicePort
 }
 
-// Gateway implementations must respect context cancellation and support calls
-// for independent resources concurrently. ErrLeaseLost withdraws authority
-// immediately. ErrRenewalUnconfirmed permits bounded retries until expiry.
+// RenewalMode describes the lifetime of the protocol identity. A PCP nonce
+// or NAT-PMP internal endpoint can address the same MAP after expiry. UPnP
+// port numbers and pinhole IDs alone cannot prove ownership then.
+type RenewalMode uint8
+
+const (
+	RenewWithinTerm RenewalMode = iota
+	ReapplyMapping
+)
+
+type Lease struct {
+	Renewal    RenewalMode
+	External   netip.AddrPort
+	Lifetime   time.Duration
+	GatewayID  string
+	ResourceID string
+	Kind       string
+	Token      any
+	// The grant is dated by the mapping reply, even when the gateway's
+	// clock advances before the external address can be confirmed.
+	GrantEpoch   uint32
+	AddressEpoch uint32
+}
+
+func (l Lease) ObservedEpoch() uint32 {
+	return max(l.GrantEpoch, l.AddressEpoch)
+}
+
+// MappingCheck can only query the original mapping. Only (true, nil)
+// proves absence. An unreadable entry never permits another write.
+type MappingCheck func(context.Context) (absent bool, err error)
+
+// Gateway implementations must respect cancellation and support concurrent
+// operations on independent resources. A silent protocol probe alone must
+// never prevent fallback to another supported protocol.
 type Gateway interface {
-	Create(context.Context, Request) (Lease, error)
-	Renew(context.Context, Request, Lease) (Lease, error)
+	Create(context.Context, Request) LeaseResult
+	Renew(context.Context, Request, Lease) LeaseResult
+	// Only confirmed removal or confirmed absence permits a nil result.
 	Delete(context.Context, Request, Lease) error
 }
 type Demand struct {
@@ -91,11 +112,15 @@ type Fact struct {
 	GatewayID string
 }
 type Event struct {
-	Kind            string
-	Endpoint        Endpoint
-	Scope           Scope
-	GatewayID       string
-	RetryAfter      time.Duration
+	Kind         string
+	Endpoint     Endpoint
+	Scope        Scope
+	GatewayID    string
+	ExternalPort uint16
+	RetryAfter   time.Duration
+	// CreationHold is the minimum delay for the affected router only.
+	// Independent candidates may be ready now, or demand may end before retry.
+	CreationHold    time.Duration
 	Error           error
 	ServerEpoch     uint32
 	ServerRestarted bool

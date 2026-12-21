@@ -36,14 +36,16 @@ func TestNATPMPActualPortAndProtocol(t *testing.T) {
 			bodies = append(bodies, append([]byte(nil), body...))
 			return pmpResponse(body), nil
 		}}
-		lease, err := p.Create(context.Background(), req)
+		leaseResult := p.Create(context.Background(), req)
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil {
 			t.Fatal(err)
 		}
 		if lease.External.Port() != 55000 || lease.External.Addr().String() != "8.8.8.8" {
 			t.Fatal(lease)
 		}
-		lease, err = p.Renew(context.Background(), req, lease)
+		leaseResult = p.Renew(context.Background(), req, lease)
+		lease, err = leaseResult.Lease, leaseResult.Err
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,29 +99,23 @@ func TestNATPMPErrors(t *testing.T) {
 			}
 			return b
 		},
-		func(b []byte) []byte {
-			if len(b) == 16 {
-				binary.BigEndian.PutUint32(b[4:8], 99)
-			}
-			return b
-		},
 	}
 	for i, alter := range cases {
 		p.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
 			return alter(pmpResponse(body)), nil
 		}
-		if _, err := p.Create(context.Background(), req); err == nil {
+		if err := p.Create(context.Background(), req).Err; err == nil {
 			t.Fatalf("case %d", i)
 		}
 	}
 	p.Exchange = func(context.Context, netip.Addr, netip.AddrPort, []byte) ([]byte, error) {
 		return nil, errors.New("network")
 	}
-	if _, err := p.Create(context.Background(), req); err == nil {
+	if err := p.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("network")
 	}
 	req.Scope.Remote = netip.MustParseAddrPort("1.1.1.1:4000")
-	if _, err := p.Create(context.Background(), req); !errors.Is(err, r.ErrUnavailable) {
+	if err := p.Create(context.Background(), req).Err; !errors.Is(err, r.ErrUnavailable) {
 		t.Fatal("restriction")
 	}
 }
@@ -173,5 +169,20 @@ func TestNATPMPProbeRetriedForRemainingDemand(t *testing.T) {
 	authority.Reconcile(t.Context(), nil)
 	if len(authority.Facts()) != 1 {
 		t.Fatal("withdrawal abandoned the remaining owner's mapping")
+	}
+}
+
+func TestNATPMPLeavesRejectedPortUnspecified(t *testing.T) {
+	req := request()
+	req.ExcludedPorts = []r.ServicePort{{ServiceID: "wan", ExternalPort: req.Endpoint.Local.Port()}}
+	p := &NATPMP{Egress: req.Endpoint.Egress, Server: netip.MustParseAddrPort("192.168.1.1:5351"),
+		Exchange: func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+			if len(body) == 12 && (binary.BigEndian.Uint16(body[4:6]) != req.Endpoint.Local.Port() || binary.BigEndian.Uint16(body[6:8]) != 0) {
+				t.Fatalf("unexpected port selection %x", body)
+			}
+			return pmpResponse(body), nil
+		}}
+	if result := p.Create(t.Context(), req); result.Status != r.LeaseGranted || result.Lease.External.Port() != 55000 {
+		t.Fatal("lost independent assignment", result)
 	}
 }

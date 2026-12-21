@@ -158,7 +158,7 @@ func TestAuthenticatedDemandExpiresAndWatermarkPreventsResurrection(t *testing.T
 	if _, ok := h.native.ApplyControl(session, controlBytes(t, 2, protocolsession.PeerPathRevoke, 0)); !ok {
 		t.Fatal("revoke rejected")
 	}
-	notify(h.native.paths[key], Change{NetworkGenerationID: 3})
+	notify(h.native.paths[key], Change{LocalNetworkChanged: true, NetworkGenerationID: 3})
 	if change := <-h.native.paths[key].changes; !change.Retired {
 		t.Fatal("network change replaced terminal retirement", change)
 	}
@@ -225,5 +225,85 @@ func TestSTUNSuccessSurvivesCandidateDeduplication(t *testing.T) {
 	if len(facts.Endpoints) != 0 || len(facts.Profiles) != 1 || !facts.Profiles[0].ServerReflexiveProduced ||
 		!facts.Profiles[0].ObservedAt.Equal(discovered) {
 		t.Fatal(facts)
+	}
+}
+
+func TestNotifyCoalescesOrthogonalChangesWithoutLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pending Change
+		next    Change
+		want    Change
+	}{
+		{
+			name:    "remote mapping ready does not drop remote network change",
+			pending: Change{RemoteNetworkChanged: true},
+			next:    Change{RemoteMappingReady: true},
+			want:    Change{RemoteNetworkChanged: true, RemoteMappingReady: true},
+		},
+		{
+			name:    "local mapping ready does not drop remote network change",
+			pending: Change{RemoteNetworkChanged: true},
+			next:    Change{LocalMappingReady: true, NetworkGenerationID: 1},
+			want:    Change{RemoteNetworkChanged: true, LocalMappingReady: true, NetworkGenerationID: 1},
+		},
+		{
+			name:    "remote network change preserves unread local mapping ready",
+			pending: Change{LocalMappingReady: true, NetworkGenerationID: 1},
+			next:    Change{RemoteNetworkChanged: true},
+			want:    Change{LocalMappingReady: true, RemoteNetworkChanged: true, NetworkGenerationID: 1},
+		},
+		{
+			name:    "remote mapping ready does not overwrite local network change or echo locally",
+			pending: Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+			next:    Change{RemoteMappingReady: true},
+			want:    Change{LocalNetworkChanged: true, RemoteMappingReady: true, NetworkGenerationID: 2},
+		},
+		{
+			name:    "local network change supersedes unread prior-generation local mapping",
+			pending: Change{LocalMappingReady: true, NetworkGenerationID: 1},
+			next:    Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+			want:    Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+		},
+		{
+			name:    "same-generation local mapping survives after local network change",
+			pending: Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+			next:    Change{LocalMappingReady: true, NetworkGenerationID: 2},
+			want:    Change{LocalNetworkChanged: true, LocalMappingReady: true, NetworkGenerationID: 2},
+		},
+		{
+			name:    "stale prior-generation local mapping is dropped against newer local generation",
+			pending: Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+			next:    Change{LocalMappingReady: true, NetworkGenerationID: 1},
+			want:    Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+		},
+		{
+			name:    "remote network change supersedes unread remote mapping from old network",
+			pending: Change{RemoteMappingReady: true},
+			next:    Change{RemoteNetworkChanged: true},
+			want:    Change{RemoteNetworkChanged: true},
+		},
+		{
+			name:    "pending retirement stays terminal across subsequent events",
+			pending: Change{Retired: true, NetworkGenerationID: 1},
+			next:    Change{LocalNetworkChanged: true, LocalMappingReady: true, NetworkGenerationID: 3},
+			want:    Change{Retired: true, NetworkGenerationID: 3},
+		},
+		{
+			name:    "incoming retirement supersedes pending non-terminal notices",
+			pending: Change{LocalNetworkChanged: true, LocalMappingReady: true, RemoteNetworkChanged: true, NetworkGenerationID: 2},
+			next:    Change{Retired: true},
+			want:    Change{Retired: true, NetworkGenerationID: 2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := &pathResources{changes: make(chan Change, 1)}
+			notify(path, tc.pending)
+			notify(path, tc.next)
+			got := <-path.changes
+			if got != tc.want {
+				t.Fatalf("coalesced change = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }

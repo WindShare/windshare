@@ -58,17 +58,34 @@ type Config struct {
 	ObservationCapacity int
 	Side                string
 }
+
+// Change coalesces orthogonal path facts delivered through a single-slot mailbox.
+// Local and remote notices are kept separate so coalescing never drops a network
+// transition or echoes a remote mapping notice back to the peer.
 type Change struct {
+	LocalNetworkChanged  bool
+	LocalMappingReady    bool
 	RemoteNetworkChanged bool
-	Remote               bool
+	RemoteMappingReady   bool
 	Retired              bool
 	NetworkGenerationID  uint64
-	MappingReady         bool
 }
+
+func (c Change) hasLocalControl() bool {
+	return c.LocalNetworkChanged || c.LocalMappingReady
+}
+
 type pathKey struct {
 	session [16]byte
 	path    v2signal.PeerPathID
 }
+type pathPermissions struct {
+	translated bool
+	host       bool
+}
+
+func (p pathPermissions) any() bool { return p.translated || p.host }
+
 type pathResources struct {
 	optionalDone                  chan struct{}
 	releaseOptional               func()
@@ -80,7 +97,7 @@ type pathResources struct {
 	lease                         *socketauthority.Lease
 	generation                    uint64
 	content, direct               bool
-	mapped                        bool
+	permissions                   pathPermissions
 	mappedLocal                   netip.AddrPort
 	mappedProtocol                reachability.Protocol
 	changes                       chan Change
@@ -279,7 +296,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 					attempt.cancel()
 				}
 			}
-			n.notifyLocked(key.session, path, Change{NetworkGenerationID: n.generation})
+			n.notifyLocked(key.session, path, Change{LocalNetworkChanged: true, NetworkGenerationID: n.generation})
 		}
 		return true
 	}
@@ -346,21 +363,44 @@ func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) reac
 	}
 	return result
 }
+func mergeChange(pending, next Change) Change {
+	generation := max(pending.NetworkGenerationID, next.NetworkGenerationID)
+	if pending.Retired || next.Retired {
+		return Change{Retired: true, NetworkGenerationID: generation}
+	}
+	// A newer local network generation retires prior-generation sockets and
+	// gateway leases, so superseded local mapping readiness must not survive
+	// across the transition. Likewise, a remote network switch supersedes any
+	// unread remote mapping readiness from the remote's previous network.
+	nextSupersedesLocal := next.LocalNetworkChanged ||
+		(pending.NetworkGenerationID != 0 && next.NetworkGenerationID > pending.NetworkGenerationID)
+	pendingSupersedesLocal := next.NetworkGenerationID != 0 && pending.NetworkGenerationID > next.NetworkGenerationID
+	localMappingReady := (next.LocalMappingReady && !pendingSupersedesLocal) ||
+		(pending.LocalMappingReady && !nextSupersedesLocal)
+	remoteMappingReady := next.RemoteMappingReady || (pending.RemoteMappingReady && !next.RemoteNetworkChanged)
+	return Change{
+		LocalNetworkChanged:  pending.LocalNetworkChanged || next.LocalNetworkChanged,
+		LocalMappingReady:    localMappingReady,
+		RemoteNetworkChanged: pending.RemoteNetworkChanged || next.RemoteNetworkChanged,
+		RemoteMappingReady:   remoteMappingReady,
+		NetworkGenerationID:  generation,
+	}
+}
+
 func notify(path *pathResources, change Change) {
 	select {
 	case path.changes <- change:
+		return
 	default:
-		select {
-		case pending := <-path.changes:
-			if pending.Retired {
-				change = pending
-			}
-		default:
-		}
-		select {
-		case path.changes <- change:
-		default:
-		}
+	}
+	select {
+	case pending := <-path.changes:
+		change = mergeChange(pending, change)
+	default:
+	}
+	select {
+	case path.changes <- change:
+	default:
 	}
 }
 func demandID(key pathKey, index int) string {
@@ -428,7 +468,7 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *p
 
 func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) {
 	// A lease can be advertised before the whole gateway pass settles.
-	if !n.closed && (path.mapped || n.hasMappingLocked(path)) {
+	if !n.closed && (path.permissions.any() || n.hasMappingLocked(path)) {
 		n.scheduleCleanupLocked(n.config.Reachability, false)
 	}
 	if path.lease != nil {

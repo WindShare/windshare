@@ -86,7 +86,7 @@ func TestMappingRetryUsesRemainingWaveForNativeChecking(t *testing.T) {
 	first.Close()
 	backoff := nextTimer(t, clock, time.Second)
 	clock.advance(time.Second)
-	path.handleNativeChange(path.ctx, nativepeer.Change{MappingReady: true, Remote: true})
+	path.handleNativeChange(path.ctx, nativepeer.Change{RemoteMappingReady: true})
 	backoff.fire(clock.Now())
 	receive(t, attempts)
 	cap := nextTimer(t, clock, 45*time.Second)

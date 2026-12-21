@@ -137,7 +137,7 @@ func TestUPnPPinholeRenewalLoss(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var created int
 			var renewed, deleted []string
-			client := &Client{Service: service(WANIPv6Firewall), HTTP: func(req *http.Request) (*http.Response, error) {
+			client := &Client{Service: ipv6Service(WANIPv6Firewall), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, fields, err := readSOAPRequestBody(req.Body)
 				if err != nil {
 					return nil, err
@@ -225,7 +225,7 @@ func TestInvalidUPnPCreateCleansUpAfterCancellation(t *testing.T) {
 		}
 		return soapReply(req, ""), nil
 	}}
-	_, err := client.Create(ctx, request())
+	err := client.Create(ctx, request()).Err
 	if !errors.Is(err, r.ErrLeaseLost) || !deleted {
 		t.Fatal("late invalid installation retained", err)
 	}

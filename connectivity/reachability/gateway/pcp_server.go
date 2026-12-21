@@ -46,38 +46,46 @@ func pcpShare(ctx context.Context, remaining int) (context.Context, context.Canc
 	return context.WithTimeout(ctx, pcpSlot(ctx, remaining))
 }
 
-func (p *discoveredPCP) createFrom(ctx context.Context, request r.Request, servers []PCPServer) (r.Lease, error) {
+// Probe the snapshot admitted by the plan. A late DHCP response must not
+// redirect an authorized write to a server with an outstanding mapping.
+func (p *discoveredPCP) CreateOn(ctx context.Context, request r.Request, batch r.RouterBatch) r.LeaseResult {
 	ctx, cancel := pcpWindow(ctx)
 	defer cancel()
+	servers := batch.Groups
 	for i, server := range servers {
 		if err := ctx.Err(); err != nil {
-			return r.Lease{}, err
+			return r.Failed(err)
 		}
-		if i > 0 && pcpTimeLeft(ctx) < pcpMinReplyTime {
+		if (i > 0 || batch.Continuing()) && pcpTimeLeft(ctx) < pcpMinReplyTime {
 			break
 		}
 		// RFC 7488 §§3–4: all addresses of a server refer to one mapping.
 		// Independent servers must never share a nonce or compete for a lease.
 		token, err := p.fallback.newToken()
 		if err != nil {
-			return r.Lease{}, err
+			return r.Failed(err)
 		}
 		window, stop := pcpShare(ctx, len(servers)-i)
-		result := p.fallback.probeServer(window, request, token, server.Addresses)
-		lease, err := result.finish(window, request)
+		result := p.fallback.probeServer(window, request, token, server)
+		outcome := result.finish(window, request)
 		stop()
-		if err == nil {
-			lease.Token = discoveredToken{server: result.client.Server, token: lease.Token}
-			return lease, nil
+		// Commit the hold before another server can succeed or cancellation
+		// can erase the failed rollback. The plan retains independent servers.
+		if outcome.Status == r.LeaseGranted || outcome.Outstanding != nil {
+			outcome.Router = r.RouterSelection{Server: result.client.Server, Group: server}
+			if outcome.Status == r.LeaseGranted {
+				outcome.Lease.Token = discoveredToken{router: outcome.Router, token: outcome.Lease.Token}
+			}
+			return outcome
 		}
 		if ctx.Err() != nil {
-			return r.Lease{}, ctx.Err()
+			return r.Failed(ctx.Err())
 		}
 		if i+1 < len(servers) {
-			result.client.trace(request, "pcp-server-failed", err)
+			result.client.trace(request, "pcp-server-failed", outcome.Err)
 		}
 	}
-	return r.Lease{}, r.ErrUnavailable
+	return r.Failed(r.ErrUnavailable)
 }
 
 // A probe owns its socket until it completes or the scheduler retires it.
@@ -122,7 +130,7 @@ func (s *pcpServerProbes) startNext(ctx context.Context) pcpAddressProbe {
 	work, cancel := context.WithCancel(ctx)
 	done := make(chan pcpResult, 1)
 	go func() {
-		result := client.attempt(work, s.request, s.previous)
+		result := client.attempt(work, s.request, s.previous, createMapping)
 		cancel()
 		done <- result
 	}()
@@ -184,7 +192,7 @@ func (p PCP) probeServer(ctx context.Context, request r.Request, token pcpToken,
 	previous := r.Lease{Token: token}
 	if len(addresses) == 1 || pcpTimeLeft(ctx) < pcpMinReplyTime {
 		p.Server = netip.AddrPortFrom(addresses[0], controlPort)
-		return p.attempt(ctx, request, previous)
+		return p.attempt(ctx, request, previous, createMapping)
 	}
 
 	probes := pcpServerProbes{client: p, request: request, previous: previous, addresses: addresses}
@@ -200,8 +208,9 @@ func (p PCP) probeServer(ctx context.Context, request r.Request, token pcpToken,
 			}
 			return result
 		}
-		// Keep one confirmed grant for cleanup if no address succeeds.
-		if !errors.Is(failure.err, errUnusablePCPMapping) {
+		// All aliases use one nonce. If none is usable, revoke once and
+		// retain the longest term that could survive a lost deletion reply.
+		if !errors.Is(failure.err, errUnusablePCPMapping) || result.lease.Lifetime > failure.lease.Lifetime {
 			failure = result
 		}
 		if ctx.Err() == nil {

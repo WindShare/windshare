@@ -42,7 +42,7 @@ func TestAutoUPnPKeepsListeningUntilUsableMapping(t *testing.T) {
 		auto := Auto{Gateway: route.gateway, Egress: route.egress,
 			discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
 				scans.Add(1)
-				socket := &ssdpFixture{replies: []ssdpReply{{source, base + "v2"}, {source, base + "duplicate"}, {source, base + "v1"}}}
+				socket := &ssdpFixture{replies: []ssdpReply{{source: source, location: base + "v2"}, {source: source, location: base + "duplicate"}, {source: source, location: base + "v1"}}}
 				return searchSSDP(ctx, socket, key, func(req *http.Request) (*http.Response, error) {
 					if req.URL.Path == "/v1" {
 						select {
@@ -53,7 +53,7 @@ func TestAutoUPnPKeepsListeningUntilUsableMapping(t *testing.T) {
 						return ssdpDescription(WANIPv1), nil
 					}
 					return ssdpDescription(WANIPv2, WANIPv6Firewall), nil
-				}, publish)
+				}, publish, nil)
 			},
 			HTTP: func(req *http.Request) (*http.Response, error) {
 				action := req.Header.Get("SOAPAction")
@@ -72,7 +72,7 @@ func TestAutoUPnPKeepsListeningUntilUsableMapping(t *testing.T) {
 		for _, protocol := range []r.Protocol{r.UDP, r.TCP} {
 			req := request()
 			req.Endpoint.Protocol = protocol
-			if _, err := auto.Create(t.Context(), req); err != nil {
+			if err := auto.Create(t.Context(), req).Err; err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -97,7 +97,7 @@ func TestAutoUPnPFastSuccessStopsSearch(t *testing.T) {
 			HTTP: func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil },
 		}
 		start := time.Now()
-		if _, err := auto.Create(t.Context(), request()); err != nil {
+		if err := auto.Create(t.Context(), request()).Err; err != nil {
 			t.Fatal(err)
 		}
 		<-stopped
@@ -229,16 +229,16 @@ func TestAutoUPnPRejectedCachedMappingIsNotReplayed(t *testing.T) {
 				},
 			}
 			req := request()
-			if _, err := auto.Create(t.Context(), req); err != nil {
+			if err := auto.Create(t.Context(), req).Err; err != nil {
 				t.Fatal(err)
 			}
 			req.Endpoint.Protocol = r.TCP
-			_, err := auto.Create(t.Context(), req)
+			err := auto.Create(t.Context(), req).Err
 			if !errors.Is(err, r.ErrUnavailable) || !isSOAPFault(err, tc.code) || scans.Load() != 2 ||
 				!slices.Equal(actions, tc.wantActions) || (tc.code == soapConflict && ports[0] == ports[1]) {
 				t.Fatal(err, scans.Load(), actions, ports)
 			}
-			if _, err := auto.Create(t.Context(), request()); err != nil || scans.Load() != 2 {
+			if err := auto.Create(t.Context(), request()).Err; err != nil || scans.Load() != 2 {
 				t.Fatal("TCP rejection discarded a usable UDP service", err, scans.Load())
 			}
 		})

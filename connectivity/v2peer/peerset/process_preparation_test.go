@@ -73,7 +73,7 @@ func TestNativeMappingOpportunityAtWaveBoundary(t *testing.T) {
 				}
 			}
 			clock.advance(WaveBudget - tc.left)
-			p.handleNativeChange(p.ctx, nativepeer.Change{MappingReady: true, Remote: true})
+			p.handleNativeChange(p.ctx, nativepeer.Change{RemoteMappingReady: true})
 			opportunity, stop := p.prepareOpportunity(&wave)
 			if tc.left >= MinimumAttemptOpportunity {
 				if got := receive(t, wait); got != tc.left-MinimumAttemptOpportunity {

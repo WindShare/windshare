@@ -39,7 +39,7 @@ func TestAwaitAttemptAdmissionRejectsNativeInterruptionsWhenDoneWins(t *testing.
 				name: "network generation replaced",
 				interrupt: func(ctx context.Context, _ context.CancelFunc, path *Path) {
 					path.networkGeneration = 1
-					path.handleNativeChange(ctx, nativepeer.Change{NetworkGenerationID: 2})
+					path.handleNativeChange(ctx, nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
 				},
 				wantCause: errNetworkGenerationReplaced,
 			},
@@ -177,7 +177,7 @@ func TestAwaitAttemptAdmissionRejectsNativeInterruptionsWhenDoneWins(t *testing.
 				done:              make(chan struct{}),
 				ready:             make(chan struct{}),
 			}
-			path.handleNativeChange(ctx, nativepeer.Change{MappingReady: true, NetworkGenerationID: 1})
+			path.handleNativeChange(ctx, nativepeer.Change{LocalMappingReady: true, NetworkGenerationID: 1})
 
 			gotLane, result, admitted := path.awaitAttemptAdmission(attempt, func() {}, nil, func() {}, func() {})
 			cancel()
@@ -284,7 +284,7 @@ func TestPathRunSuppressesReadyAndTraceOnAdmissionInterruptions(t *testing.T) {
 							p.mu.Lock()
 							p.networkGeneration = 1
 							p.mu.Unlock()
-							p.handleNativeChange(ctx, nativepeer.Change{NetworkGenerationID: 2})
+							p.handleNativeChange(ctx, nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
 							return attempt, nil
 						}
 						if signalled(pathRef.Load().Ready()) {

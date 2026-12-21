@@ -17,11 +17,11 @@ type staggeredGateway struct {
 	releaseTCP chan struct{}
 }
 
-func (g *staggeredGateway) Create(ctx context.Context, req reachability.Request) (reachability.Lease, error) {
+func (g *staggeredGateway) Create(ctx context.Context, req reachability.Request) reachability.LeaseResult {
 	if req.Endpoint.Protocol == reachability.TCP {
 		select {
 		case <-ctx.Done():
-			return reachability.Lease{}, ctx.Err()
+			return reachability.Failed(ctx.Err())
 		case <-g.releaseTCP:
 		}
 	}
@@ -30,12 +30,12 @@ func (g *staggeredGateway) Create(ctx context.Context, req reachability.Request)
 
 type failingGateway struct{ calls atomic.Int32 }
 
-func (g *failingGateway) Create(context.Context, reachability.Request) (reachability.Lease, error) {
+func (g *failingGateway) Create(context.Context, reachability.Request) reachability.LeaseResult {
 	g.calls.Add(1)
-	return reachability.Lease{}, errors.New("port unreachable")
+	return reachability.Failed(errors.New("port unreachable"))
 }
-func (g *failingGateway) Renew(context.Context, reachability.Request, reachability.Lease) (reachability.Lease, error) {
-	return reachability.Lease{}, errors.New("port unreachable")
+func (g *failingGateway) Renew(context.Context, reachability.Request, reachability.Lease) reachability.LeaseResult {
+	return reachability.Failed(errors.New("port unreachable"))
 }
 func (g *failingGateway) Delete(context.Context, reachability.Request, reachability.Lease) error {
 	return nil
@@ -137,7 +137,7 @@ func TestContentAfterBrowseTricklesBeforeSiblingLeaseCompletes(t *testing.T) {
 	}
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
+		if !change.LocalMappingReady {
 			t.Fatal(change)
 		}
 	case <-time.After(time.Second):
@@ -199,7 +199,7 @@ func TestMaintenanceAdvancesMultiGatewayFallbackWithoutTickerDelay(t *testing.T)
 	h.native.wakeMaintenance()
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
+		if !change.LocalMappingReady {
 			t.Fatalf("unexpected change: %+v", change)
 		}
 	case <-time.After(MaintenanceInterval / 2):

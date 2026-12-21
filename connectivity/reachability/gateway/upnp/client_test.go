@@ -31,6 +31,9 @@ func soapReply(req *http.Request, body string) *http.Response {
 func service(kind string) Service {
 	return Service{URL: "http://192.168.1.1/control", Type: kind, Gateway: netip.MustParseAddr("192.168.1.1"), Egress: "7"}
 }
+func ipv6Service(kind string) Service {
+	return Service{URL: "http://[fe80::1]/control", Type: kind, Gateway: netip.MustParseAddr("fe80::1%7"), Egress: "7"}
+}
 func TestUPnPMappingLifecycle(t *testing.T) {
 	for _, kind := range []string{WANIPv1, WANIPv2, WANPPP} {
 		req := request()
@@ -56,7 +59,8 @@ func TestUPnPMappingLifecycle(t *testing.T) {
 				return soapReply(req, ""), nil
 			}
 		}}
-		lease, err := client.Create(context.Background(), req)
+		leaseResult := client.Create(context.Background(), req)
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil {
 			t.Fatal(kind, err)
 		}
@@ -67,7 +71,8 @@ func TestUPnPMappingLifecycle(t *testing.T) {
 		if lease.External.Port() != port || lease.Lifetime != time.Minute {
 			t.Fatal(lease)
 		}
-		lease, err = client.Renew(context.Background(), req, lease)
+		leaseResult = client.Renew(context.Background(), req, lease)
+		lease, err = leaseResult.Lease, leaseResult.Err
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +92,7 @@ func TestUPnPPinholeWildcardRestrictedLifecycle(t *testing.T) {
 			req.Scope.Remote = netip.MustParseAddrPort(remote)
 		}
 		var actions []string
-		client := &Client{Service: service(WANIPv6Firewall), HTTP: func(httpReq *http.Request) (*http.Response, error) {
+		client := &Client{Service: ipv6Service(WANIPv6Firewall), HTTP: func(httpReq *http.Request) (*http.Response, error) {
 			action := httpReq.Header.Get("SOAPAction")
 			actions = append(actions, action)
 			if strings.Contains(action, "GetFirewallStatus") {
@@ -102,14 +107,16 @@ func TestUPnPPinholeWildcardRestrictedLifecycle(t *testing.T) {
 			}
 			return soapReply(httpReq, ""), nil
 		}}
-		lease, err := client.Create(context.Background(), req)
+		leaseResult := client.Create(context.Background(), req)
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil {
 			t.Fatal(err)
 		}
 		if lease.External != req.Endpoint.Local || lease.ResourceID != "pinhole:77" {
 			t.Fatal(lease)
 		}
-		lease, err = client.Renew(context.Background(), req, lease)
+		leaseResult = client.Renew(context.Background(), req, lease)
+		lease, err = leaseResult.Lease, leaseResult.Err
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,32 +145,37 @@ func TestUPnPPermanentAndMalformedRejected(t *testing.T) {
 			return installedMapping("0"), nil
 		}
 	}}
-	if _, err := client.Create(context.Background(), req); err == nil || !deleted {
+	if err := client.Create(context.Background(), req).Err; err == nil || !deleted {
 		t.Fatal("permanent mapping accepted/leaked")
 	}
 	for _, response := range []string{"<NewExternalIPAddress>10.0.0.1</NewExternalIPAddress>", "<errorCode>606</errorCode>", "<bad>"} {
 		client.HTTP = func(req *http.Request) (*http.Response, error) { return soapReply(req, response), nil }
-		if _, err := client.Create(context.Background(), req); err == nil {
+		if err := client.Create(context.Background(), req).Err; err == nil {
 			t.Fatal(response)
 		}
 	}
 	client.Service.URL = "http://8.8.8.8/control"
-	if _, err := client.Create(context.Background(), req); err == nil {
+	if err := client.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("untrusted control")
 	}
-	client.Service = service(WANIPv6Firewall)
-	if _, err := client.Create(context.Background(), req); err == nil {
+	client.Service = ipv6Service(WANIPv6Firewall)
+	if err := client.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("IPv4 pinhole")
 	}
 	req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
+	client.Service = ipv6Service(WANIPv6Firewall)
+	if err := client.Create(context.Background(), req).Err; err == nil {
+		t.Fatal("IPv4 gateway accepted IPv6 pinhole")
+	}
+	client.Service = ipv6Service(WANIPv6Firewall)
 	client.HTTP = func(req *http.Request) (*http.Response, error) {
 		return soapReply(req, "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>"), nil
 	}
-	if _, err := client.Create(context.Background(), req); err == nil {
+	if err := client.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("pinhole disallowed")
 	}
 	client.Service = service("unknown")
-	if _, err := client.Create(context.Background(), request()); err == nil {
+	if err := client.Create(context.Background(), request()).Err; err == nil {
 		t.Fatal("unknown service")
 	}
 }
