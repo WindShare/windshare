@@ -60,7 +60,7 @@ fn get(console: &Console, path: &str, session: &str) -> Reply {
         .unwrap()
 }
 
-fn post(console: &Console, path: &str, body: &Value, session: &str) -> Reply {
+pub(super) fn post(console: &Console, path: &str, body: &Value, session: &str) -> Reply {
     console
         .dispatch(&Method::POST, path, body, client(session), 100, None)
         .unwrap()
@@ -76,7 +76,7 @@ fn revoke(console: &Console, session: &str, id: [u8; 16]) -> StatusCode {
     .status
 }
 
-fn pair(console: &Console, session: &str, secret: [u8; 32]) -> String {
+pub(super) fn pair(console: &Console, session: &str, secret: [u8; 32]) -> String {
     let req = post(
         console,
         "/api/enrollments",

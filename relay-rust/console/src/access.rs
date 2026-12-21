@@ -3,8 +3,11 @@
 //! Host-specific concerns—admin authentication, session persistence, rate-limit policy,
 //! account-authority bindings, and transport framing—stay in each host adapter.
 use crate::{
-    MAX_ACTIVE_CREDENTIALS, MAX_RECORDS, claimed_key, credential_view,
-    credentials::{CREDENTIAL_HISTORY_PAGE_SIZE, RevokedCredentialPosition, credential_history},
+    MAX_RECORDS, claimed_key, credential_view,
+    credentials::{
+        CREDENTIAL_HISTORY_PAGE_SIZE, CredentialUsage, RevokedCredentialPosition,
+        credential_history,
+    },
     http::{ConsoleError, optional_bool, required_id, required_str},
     new_access_key, pending_enrollment_view, service_configuration, text_id, user_code,
 };
@@ -31,6 +34,12 @@ impl<E> From<Refusal> for AccessError<E> {
     fn from(error: Refusal) -> Self {
         Self::Rejected(ConsoleError::from_refusal(error))
     }
+}
+
+/// Ownership comes from the durable approval, never from a client-supplied role.
+pub enum DevicePrincipal {
+    Owner([u8; 16]),
+    Account([u8; 16]),
 }
 
 /// Persistence and entropy port implemented by each relay host.
@@ -83,7 +92,7 @@ pub trait AccessStore {
     ///
     /// # Errors
     /// Propagates host storage errors.
-    fn active_credential_count(&self) -> Result<usize, Self::Error>;
+    fn credential_usage(&self) -> Result<CredentialUsage, Self::Error>;
 
     /// Loads a credential by identifier.
     ///
@@ -111,10 +120,10 @@ pub trait AccessStore {
     ///
     /// # Errors
     /// Propagates host storage errors.
-    fn principal_for_installed(
+    fn device_principal(
         &mut self,
         credential_id: &[u8; 16],
-    ) -> Result<[u8; 16], Self::Error>;
+    ) -> Result<DevicePrincipal, Self::Error>;
 
     /// Persists a created or revoked credential. Returns `true` when durable state changed.
     ///
@@ -177,17 +186,6 @@ fn random_array<const N: usize, S: AccessStore>(store: &mut S) -> Result<[u8; N]
     let mut bytes = [0_u8; N];
     store.fill_random(&mut bytes)?;
     Ok(bytes)
-}
-
-fn require_credential_capacity<S: AccessStore>(store: &S) -> Result<(), AccessError<S::Error>> {
-    if store
-        .active_credential_count()
-        .map_err(AccessError::Store)?
-        >= MAX_ACTIVE_CREDENTIALS
-    {
-        return Err(ConsoleError::too_many_requests("credential_capacity", 0).into());
-    }
-    Ok(())
 }
 
 /// Starts or idempotently recovers a device enrollment request.
@@ -325,11 +323,23 @@ pub fn installed<S: AccessStore>(
             newly_installed: false,
         });
     }
-    require_credential_capacity(store)?;
+    // Approval does not reserve a slot. Check again in the activation transaction,
+    // after the idempotent receipt path, so retries work even when the node is full.
+    let usage = store.credential_usage().map_err(AccessError::Store)?;
+    let principal = match store
+        .device_principal(&credential)
+        .map_err(AccessError::Store)?
+    {
+        DevicePrincipal::Owner(id) => {
+            usage.require_node_slot()?;
+            id
+        }
+        DevicePrincipal::Account(id) => {
+            usage.require_account_slot()?;
+            id
+        }
+    };
     let access_key = claimed_key(&secret);
-    let principal = store
-        .principal_for_installed(&credential)
-        .map_err(AccessError::Store)?;
     store
         .save_credential(&Credential {
             id: credential,
@@ -424,7 +434,10 @@ pub fn approve<S: AccessStore>(
     if supplied_code != enrollment.user_code {
         return Err(Refusal::AccessDenied.into());
     }
-    require_credential_capacity(store)?;
+    store
+        .credential_usage()
+        .map_err(AccessError::Store)?
+        .require_node_slot()?;
     let credential_id = random_array(store).map_err(AccessError::Store)?;
     enrollment.approve(credential_id, now)?;
     store
@@ -486,7 +499,10 @@ pub fn create_service_key<S: AccessStore>(
 ) -> Result<CreatedCredential, AccessError<S::Error>> {
     let name = required_str(body, "name")?;
     validate_name(name)?;
-    require_credential_capacity(store)?;
+    store
+        .credential_usage()
+        .map_err(AccessError::Store)?
+        .require_node_slot()?;
     let access_key = new_access_key(random_array(store).map_err(AccessError::Store)?);
     let credential = Credential {
         id: random_array(store).map_err(AccessError::Store)?,

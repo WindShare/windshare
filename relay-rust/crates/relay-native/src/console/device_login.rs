@@ -65,7 +65,15 @@ impl Console {
             account: grant.account,
         };
         if e.state == EnrollmentState::Pending {
-            super::devices::require_credential_capacity(db)?;
+            let usage = database::credential_usage(db)?;
+            usage.require_account_slot().inspect_err(|_| {
+                tracing::debug!(
+                    event = "account_credential_capacity_reached",
+                    enrollment = ?e.id,
+                    account_bound = usage.account_bound,
+                    owner_issued = usage.owner_issued
+                );
+            })?;
             e.approve(e.id, now).map_err(ConsoleError::from_refusal)?;
             db.execute(
                 "INSERT INTO console_account_bindings(credential,issuer,account) VALUES(?1,?2,?3)",

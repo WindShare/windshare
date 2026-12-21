@@ -5,24 +5,16 @@ use super::{
 use crate::node::access::Service;
 use anyhow::anyhow;
 use hyper::{Method, StatusCode};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use windshare_relay_access::{Credential, Digest, Enrollment};
 use windshare_relay_console::{
-    MAX_ACTIVE_CREDENTIALS,
-    access::{self, AccessError, AccessStore},
-    credentials::RevokedCredentialPosition,
+    access::{self, AccessError, AccessStore, DevicePrincipal},
+    credentials::{CredentialUsage, RevokedCredentialPosition},
     enrollment_response,
     http::ConsoleError,
     text_id,
 };
-
-pub(super) fn require_credential_capacity(db: &Connection) -> Result<()> {
-    if database::active_credentials(db)? >= MAX_ACTIVE_CREDENTIALS {
-        return Err(ConsoleError::too_many_requests("credential_capacity", 0).into());
-    }
-    Ok(())
-}
 
 fn into_anyhow<T>(result: std::result::Result<T, AccessError<anyhow::Error>>) -> Result<T> {
     match result {
@@ -98,8 +90,8 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         database::save_enrollment(&self.tx.db, enrollment)
     }
 
-    fn active_credential_count(&self) -> Result<usize> {
-        database::active_credentials(&self.tx.db)
+    fn credential_usage(&self) -> Result<CredentialUsage> {
+        database::credential_usage(&self.tx.db)
     }
 
     fn credential(&self, id: &[u8; 16]) -> Result<Option<Credential>> {
@@ -121,9 +113,11 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         ))
     }
 
-    fn principal_for_installed(&mut self, credential_id: &[u8; 16]) -> Result<[u8; 16]> {
-        Ok(database::binding(&self.tx.db, credential_id)?
-            .map_or(self.owner, |binding| binding.account))
+    fn device_principal(&mut self, credential_id: &[u8; 16]) -> Result<DevicePrincipal> {
+        Ok(match database::binding(&self.tx.db, credential_id)? {
+            Some(binding) => DevicePrincipal::Account(binding.account),
+            None => DevicePrincipal::Owner(self.owner),
+        })
     }
 
     fn save_credential(&mut self, credential: &Credential) -> Result<bool> {

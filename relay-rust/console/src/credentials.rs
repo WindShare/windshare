@@ -1,9 +1,41 @@
-use crate::{credential_view, text_id};
+use crate::{MAX_ACTIVE_CREDENTIALS, credential_view, http::ConsoleError, text_id};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use windshare_relay_access::{Credential, CredentialState};
 
 pub const CREDENTIAL_HISTORY_PAGE_SIZE: usize = 50;
+
+const CAPACITY_REACHED: ConsoleError = ConsoleError::too_many_requests("credential_capacity", 0);
+const OWNER_RESERVED_CREDENTIALS: usize = 50;
+pub const MAX_ACCOUNT_CREDENTIALS: usize = MAX_ACTIVE_CREDENTIALS - OWNER_RESERVED_CREDENTIALS;
+
+/// A service key has its own principal but still belongs to the owner's issuance budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialUsage {
+    pub owner_issued: usize,
+    pub account_bound: usize,
+}
+
+impl CredentialUsage {
+    /// # Errors
+    /// All new credentials, including owner-issued keys, must fit the node limit.
+    pub const fn require_node_slot(self) -> Result<(), ConsoleError> {
+        if self.owner_issued.saturating_add(self.account_bound) >= MAX_ACTIVE_CREDENTIALS {
+            return Err(CAPACITY_REACHED);
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects account devices at either the account ceiling or the node limit.
+    pub const fn require_account_slot(self) -> Result<(), ConsoleError> {
+        // Charging owner-issued keys against this ceiling would reserve their slots twice.
+        if self.account_bound >= MAX_ACCOUNT_CREDENTIALS {
+            return Err(CAPACITY_REACHED);
+        }
+        self.require_node_slot()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RevokedCredentialPosition {

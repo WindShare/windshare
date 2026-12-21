@@ -61,12 +61,15 @@ impl AccessStore for MemoryStore {
         Ok(())
     }
 
-    fn active_credential_count(&self) -> Result<usize, Self::Error> {
-        Ok(self
-            .credentials
-            .values()
-            .filter(|c| c.state == CredentialState::Active)
-            .count())
+    fn credential_usage(&self) -> Result<CredentialUsage, Self::Error> {
+        Ok(CredentialUsage {
+            owner_issued: self
+                .credentials
+                .values()
+                .filter(|c| c.state == CredentialState::Active)
+                .count(),
+            account_bound: 0,
+        })
     }
 
     fn credential(&self, id: &[u8; 16]) -> Result<Option<Credential>, Self::Error> {
@@ -104,11 +107,11 @@ impl AccessStore for MemoryStore {
         Ok(revoked.into_iter().map(|(_, _, c)| c).collect())
     }
 
-    fn principal_for_installed(
+    fn device_principal(
         &mut self,
         _credential_id: &[u8; 16],
-    ) -> Result<[u8; 16], Self::Error> {
-        Ok(self.owner)
+    ) -> Result<DevicePrincipal, Self::Error> {
+        Ok(DevicePrincipal::Owner(self.owner))
     }
 
     fn save_credential(&mut self, credential: &Credential) -> Result<bool, Self::Error> {
@@ -131,6 +134,33 @@ fn rejected<T>(result: Result<T, AccessError<&'static str>>) -> ConsoleError {
         Err(AccessError::Store(error)) => panic!("unexpected store error: {error}"),
         Ok(()) => panic!("expected rejection"),
     }
+}
+
+#[test]
+fn credential_limits_enforce_the_total_and_account_ceilings_independently() {
+    use crate::{MAX_ACTIVE_CREDENTIALS, credentials::MAX_ACCOUNT_CREDENTIALS};
+
+    let full = CredentialUsage {
+        owner_issued: MAX_ACTIVE_CREDENTIALS - MAX_ACCOUNT_CREDENTIALS + 1,
+        account_bound: MAX_ACCOUNT_CREDENTIALS - 1,
+    };
+    let capacity = ConsoleError::too_many_requests("credential_capacity", 0);
+    assert_eq!(full.require_node_slot(), Err(capacity));
+    assert_eq!(full.require_account_slot(), Err(capacity));
+
+    let one_left = CredentialUsage {
+        owner_issued: full.owner_issued - 1,
+        ..full
+    };
+    assert!(one_left.require_account_slot().is_ok());
+
+    // Nodes already above the account ceiling keep their existing keys.
+    let over_limit = CredentialUsage {
+        owner_issued: 0,
+        account_bound: MAX_ACCOUNT_CREDENTIALS + 1,
+    };
+    assert_eq!(over_limit.require_account_slot(), Err(capacity));
+    assert!(over_limit.require_node_slot().is_ok());
 }
 
 #[test]
@@ -184,11 +214,11 @@ fn enrollment_activates_only_on_install_and_supports_recovery_and_cancel() {
 
     let claimed = claim(&mut store, &claim_body, 102 + 5_000).unwrap();
     assert_eq!(claimed.body["expires_at"], first.enrollment.expires_at);
-    assert_eq!(store.active_credential_count().unwrap(), 0);
+    assert_eq!(store.credential_usage().unwrap().owner_issued, 0);
 
     let install_first = installed(&mut store, &claim_body, 5_200).unwrap();
     assert!(install_first.newly_installed);
-    assert_eq!(store.active_credential_count().unwrap(), 1);
+    assert_eq!(store.credential_usage().unwrap().owner_issued, 1);
     let install_retry = installed(&mut store, &claim_body, 5_300).unwrap();
     assert!(!install_retry.newly_installed);
 

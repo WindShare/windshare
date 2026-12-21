@@ -265,6 +265,7 @@ impl Console {
             event = "node_console_request",
             path,
             status = reply.status.as_u16(),
+            error = reply.body.get("error").and_then(serde_json::Value::as_str),
             credential_id = ?body.get("credential_id"),
             enrollment_id = ?body.get("enrollment_id")
         );

@@ -1,17 +1,22 @@
-use super::{tests::client, *};
+use super::{
+    tests::{client, pair, post},
+    *,
+};
 use crate::node::access::{
     AuthorityState, Authorization, Bearer, Policy, Refusal, RefusalReason, TrustedIssuer,
 };
 use ed25519_dalek::SigningKey;
 use windshare_relay_access::{
-    Attribution,
+    Attribution, Credential, CredentialState,
     device_login::{Approval, Invitation},
     entitlement::Entitlement,
     trust::Generation,
     usage::NodePolicy,
 };
-use windshare_relay_console::text_id;
+use windshare_relay_console::{credentials::MAX_ACCOUNT_CREDENTIALS, text_id};
 use windshare_relay_core::{access::RegistrationDecision, identifiers::ShareId};
+
+const ACCOUNT: [u8; 16] = [7; 16];
 
 fn open_console(
     endpoint: &Endpoint,
@@ -64,12 +69,7 @@ fn admitted_as(console: &Console, share: ShareId, key: &Bearer, account: Attribu
     )
 }
 
-#[test]
-fn service_approval_installs_an_account_key_and_node_revocation_survives_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let endpoint = Endpoint::parse("wss://relay.example/v2/ws").unwrap();
-    let db = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
-    let identity = Identity::generate().unwrap();
+fn authority() -> (SigningKey, SigningKey, Generation) {
     let signing = SigningKey::from_bytes(&[42; 32]);
     let root = SigningKey::from_bytes(&[41; 32]);
     let generation = Generation {
@@ -79,30 +79,38 @@ fn service_approval_installs_an_account_key_and_node_revocation_survives_restart
         not_before: 0,
         expires_at: 3600,
     };
-    let setup = || open_console(&endpoint, &db, &identity, generation, &root);
-    let console = setup();
-    let post = |path, body: &Value| {
-        console
-            .dispatch(&Method::POST, path, body, client(""), 10000, None)
-            .unwrap()
-    };
-    let secret = [9; 32];
+    (signing, root, generation)
+}
+
+struct AccountEnrollment {
+    id: [u8; 16],
+    approval: Value,
+    claim: Value,
+}
+
+fn request_account_device(
+    console: &Console,
+    signing: &SigningKey,
+    generation: Generation,
+    secret: [u8; 32],
+) -> AccountEnrollment {
     let req = post(
+        console,
         "/api/enrollments",
         &json!({"device_name":"Laptop","claim_digest":text_id(&Digest::of(&secret).0)}),
+        "",
     );
     let invite = Invitation::verify(
         req.body["account_invitation"].as_str().unwrap(),
         generation.issuer,
-        10000,
+        100,
     )
     .unwrap();
-    let account = [7; 16];
     let grant = Approval {
-        node: identity.key().verifying_key().to_bytes(),
+        node: invite.node,
         issuer: generation.issuer,
         enrollment: invite.enrollment,
-        account,
+        account: ACCOUNT,
         expires_ms: invite.expires_ms,
         entitlement: Entitlement {
             version: 1,
@@ -112,25 +120,40 @@ fn service_approval_installs_an_account_key_and_node_revocation_survives_restart
             remaining_priority_seconds: 600,
         },
     };
-    let approve = json!({"approval":grant.issue(&signing).unwrap()});
+    AccountEnrollment {
+        id: invite.enrollment,
+        approval: json!({"approval": grant.issue(signing).unwrap()}),
+        claim: json!({"enrollment_id":req.body["enrollment_id"], "claim_secret":text_id(&secret)}),
+    }
+}
+
+#[test]
+fn service_approval_installs_an_account_key_and_node_revocation_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::parse("wss://relay.example/v2/ws").unwrap();
+    let db = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
+    let identity = Identity::generate().unwrap();
+    let (signing, root, generation) = authority();
+    let setup = || open_console(&endpoint, &db, &identity, generation, &root);
+    let console = setup();
+    let device = request_account_device(&console, &signing, generation, [9; 32]);
     for _ in 0..2 {
         assert_eq!(
-            post("/api/enrollments/account", &approve).status,
+            post(&console, "/api/enrollments/account", &device.approval, "").status,
             StatusCode::OK
         );
     }
-    let claim = json!({"enrollment_id":req.body["enrollment_id"],"claim_secret":text_id(&secret)});
-    let claimed = post("/api/enrollments/claim", &claim);
+    let claimed = post(&console, "/api/enrollments/claim", &device.claim, "");
     assert_eq!(claimed.body["role"], "account");
     let key = Bearer::new(claimed.body["access_key"].as_str().unwrap());
     assert_eq!(
-        post("/api/enrollments/installed", &claim).status,
+        post(&console, "/api/enrollments/installed", &device.claim, "").status,
         StatusCode::OK
     );
     let attribution = Attribution::Account {
         issuer: generation.issuer,
-        account,
-        credential: invite.enrollment,
+        account: ACCOUNT,
+        credential: device.id,
     };
     let share = ShareId::new([1; 12]).unwrap();
     assert!(admitted_as(&console, share, &key, attribution));
@@ -153,7 +176,7 @@ fn service_approval_installs_an_account_key_and_node_revocation_survives_restart
         .dispatch(
             &Method::POST,
             "/api/credentials/revoke",
-            &json!({"credential_id":text_id(&invite.enrollment)}),
+            &json!({"credential_id":text_id(&device.id)}),
             client(&admin),
             11000,
             None,
@@ -168,4 +191,106 @@ fn service_approval_installs_an_account_key_and_node_revocation_survives_restart
             reason: RefusalReason::CredentialInactive,
         })
     ));
+}
+
+fn seed_account_devices(console: &Console, generation: Generation, count: usize) {
+    // Seed in one transaction so a boundary test does not need hundreds of signed approvals.
+    let mut db = console.lock_db().unwrap();
+    let tx = db.transaction().unwrap();
+    for i in 0..count {
+        let id = (i as u128).to_le_bytes();
+        database::save_key(
+            &tx,
+            &Credential {
+                id,
+                principal: ACCOUNT,
+                name: "Existing device".into(),
+                digest: Digest::of(&id),
+                created_at: 1,
+                last_used_at: None,
+                state: CredentialState::Active,
+            },
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO console_account_bindings(credential,issuer,account) VALUES(?1,?2,?3)",
+            rusqlite::params![
+                id.as_slice(),
+                generation.issuer.as_slice(),
+                ACCOUNT.as_slice()
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let keys = database::keys(&db).unwrap();
+    drop(db);
+    console.0.access.restore_devices(keys);
+}
+
+#[test]
+fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::parse("wss://relay.example/v2/ws").unwrap();
+    let db = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
+    let (signing, root, generation) = authority();
+    let console = open_console(
+        &endpoint,
+        &db,
+        &Identity::generate().unwrap(),
+        generation,
+        &root,
+    );
+    seed_account_devices(&console, generation, MAX_ACCOUNT_CREDENTIALS - 1);
+    let admin = sessions::sign_in(&console.lock_db().unwrap(), 100)
+        .unwrap()
+        .cookie
+        .unwrap();
+    let issue_key = || {
+        post(
+            &console,
+            "/api/credentials",
+            &json!({"name": "automation"}),
+            &admin,
+        )
+    };
+    let request = |n| request_account_device(&console, &signing, generation, [n; 32]);
+    let approve = |device: &AccountEnrollment| {
+        post(&console, "/api/enrollments/account", &device.approval, "")
+    };
+    let install = |device: &AccountEnrollment| {
+        post(&console, "/api/enrollments/installed", &device.claim, "")
+    };
+    let at_capacity = |reply: Reply| {
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(reply.body["error"], "credential_capacity");
+    };
+
+    // A manual key must leave the last account slot available.
+    assert_eq!(issue_key().status, StatusCode::CREATED);
+    let first = request(1);
+    let second = request(2);
+    for device in [&first, &second] {
+        assert_eq!(approve(device).status, StatusCode::OK);
+        assert_eq!(
+            post(&console, "/api/enrollments/claim", &device.claim, "").status,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(install(&first).status, StatusCode::OK);
+    assert_eq!(approve(&first).status, StatusCode::OK);
+    assert_eq!(install(&first).status, StatusCode::OK);
+    at_capacity(install(&second));
+    at_capacity(approve(&request(3)));
+
+    pair(&console, &admin, [4; 32]);
+    assert_eq!(issue_key().status, StatusCode::CREATED);
+    let revoked = post(
+        &console,
+        "/api/credentials/revoke",
+        &json!({"credential_id": text_id(&first.id)}),
+        &admin,
+    );
+    assert_eq!(revoked.status, StatusCode::OK);
+    assert_eq!(install(&second).status, StatusCode::OK);
 }

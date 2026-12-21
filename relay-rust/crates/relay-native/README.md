@@ -55,6 +55,9 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
   Owner traffic bypasses public pacing and the public daily budget.
 - `node.access`: local credentials/owner principals, trusted issuer certificates,
   `shares_per_principal` and `owner_reserved_shares`.
+- The console allows 1,000 active credentials. Account-approved devices can occupy
+  up to 950. Owner-approved devices and service keys can use all available slots.
+  Revoking a credential frees its slot.
 - `node.authority`: official usage endpoint and issuer; see
   [Authority setup](../network-authority/README.md). Local owners require no authority.
 

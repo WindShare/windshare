@@ -3,6 +3,7 @@ use crate::node::access::{BoundAccount, DeviceCredential, DeviceKeys};
 use anyhow::ensure;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use windshare_relay_access::{Credential, Enrollment, EnrollmentState};
+use windshare_relay_console::credentials::CredentialUsage;
 
 const ACTIVE_CREDENTIALS: &str = "json_extract(body, '$.state') = 'Active'";
 const PENDING_ENROLLMENTS: &str = "json_extract(body, '$.state') = 'Pending'";
@@ -63,13 +64,23 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn active_credentials(db: &Connection) -> Result<usize> {
-    let count: u32 = db.query_row(
-        &format!("SELECT count(*) FROM console_credentials WHERE {ACTIVE_CREDENTIALS}"),
+pub(super) fn credential_usage(db: &Connection) -> Result<CredentialUsage> {
+    // Account bindings precede installation and survive revocation. Only active
+    // credentials consume capacity, regardless of how many bindings remain.
+    let (owner_issued, account_bound): (u32, u32) = db.query_row(
+        &format!(
+            "SELECT count(*) - count(credential), count(credential)
+             FROM console_credentials INDEXED BY console_active_credentials
+             LEFT JOIN console_account_bindings ON id = credential
+             WHERE {ACTIVE_CREDENTIALS}"
+        ),
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok(usize::try_from(count)?)
+    Ok(CredentialUsage {
+        owner_issued: usize::try_from(owner_issued)?,
+        account_bound: usize::try_from(account_bound)?,
+    })
 }
 
 pub(super) fn cleanup(db: &Connection, now: u64) -> Result<()> {
