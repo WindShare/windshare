@@ -5,11 +5,12 @@ import { mailSuffixKind } from './domains'
 const EMAIL_HEAD = /[a-z0-9._%+-]{1,64}\s*@\s*[a-z0-9-]{1,63}\s*[.。]\s*(?=([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*))/gi
 const NEXT_ADDRESS = new RegExp('^' + EMAIL_HEAD.source, 'i')
 const MENTION_END = /\s@[a-z0-9-]+[.。]\s+$/i
-// A mail label can introduce the address through intervening words, but
-// must not carry over from a previous sentence or another contact.
-const MAIL_CONTEXT = /(?:邮箱|\be-?mail\b)[\p{L}\p{M}\s:]*$/iu
 const WORD_BEFORE_HANDLE = /^[a-z]+\s+@/i
-const DIRECT_THANKS = /(?<![a-z0-9._%+-])thank(?:s|\s+you)$/i
+const MAILBOX_LABEL = /(?:邮箱(?:地址)?|\bmy\s+e-?mail|\be-?mail\s+address)$/iu
+const CONTACT_NOUN = /\b(?:e-?mail|contact)$/iu
+const LABEL_SEPARATOR = /[:,\p{Dash}]$/u
+const ADDRESS_LEAD_IN = /(?:[是为]|\b(?:is|at|me(?:\s+at)?)|\([\p{L}\p{M}\s-]+\))$/iu
+const DIRECT_THANKS = /(?<![a-z0-9._%+-])(?:thank(?:s|\s+you)|kudos|cheers)$/i
 const SENTENCE_END = /\p{Sentence_Terminal}/u
 const LATIN_WORD = /[\p{Script=Latin}\p{M}]+/gu
 
@@ -33,6 +34,17 @@ export function containsMobile(visible: string, full: string): boolean {
   return start >= 0 && start < visible.length
 }
 
+// An embedded noun like "email" in "adding email support @Bob" is a topic.
+// A label on its own, a separator or a direct introduction identifies an address.
+function introducesAddress(before: string): boolean {
+  const prefix = before.trimEnd()
+  const introduction = prefix.replace(LABEL_SEPARATOR, '').trimEnd()
+  const label = introduction.replace(ADDRESS_LEAD_IN, '').trimEnd()
+  if (MAILBOX_LABEL.test(label)) return true
+  const noun = CONTACT_NOUN.exec(label)
+  return noun !== null && (noun.index === 0 || label !== prefix)
+}
+
 // Only the opening words matter. A trailing acknowledgment can follow a
 // domain ("Museum Thanks!") or a reply ("Great work, thanks!").
 function startsReply(text: string): boolean {
@@ -43,7 +55,7 @@ function startsReply(text: string): boolean {
   return thanks?.index === 0 || prose.includes(' ')
 }
 
-type SpacedEmail = 'address' | 'mention' | 'ambiguous'
+type SpacedEmail = 'address' | 'mention' | 'possibleLink'
 
 // Classify the original sentence before applying the display limit. A cut
 // through the handle or the first word of a reply cannot turn it into mail.
@@ -57,13 +69,15 @@ function classifySpacedEmail(full: string, head: RegExpExecArray, suffix: string
   const handleStart = head.index + head[0].indexOf('@')
   const thanked = DIRECT_THANKS.test(full.slice(0, handleStart).trimEnd())
   if (suffix.includes('.')) {
-    return thanked || following[suffix.length] === '/' ? 'ambiguous' : 'address'
+    return thanked || following[suffix.length] === '/' ? 'possibleLink' : 'address'
   }
 
   const reply = startsReply(following)
   // A dual-use suffix needs both signs of a conversation ("Thanks @Bob. Me too!").
   if (kind === 'ambiguous') return thanked && reply ? 'mention' : 'address'
-  return thanked || reply ? 'mention' : 'ambiguous'
+  // A single label without a reply completes the address even if the display
+  // stops at the period. A separate contact is checked at its own boundary.
+  return thanked || reply ? 'mention' : 'address'
 }
 
 // A second mention cannot borrow the suffix of an address, as in
@@ -75,15 +89,15 @@ function startsSeparateAddress(text: string): boolean {
 }
 
 function hasVisibleEmail(visible: string, full: string, head: RegExpExecArray, suffix: string): boolean {
-  if (MAIL_CONTEXT.test(full.slice(0, head.index))) return true
+  if (introducesAddress(full.slice(0, head.index))) return true
   const kind = classifySpacedEmail(full, head, suffix)
   const suffixStart = head.index + head[0].length
   if (suffixStart >= visible.length) {
     return kind === 'address' && !startsSeparateAddress(full.slice(suffixStart))
   }
 
-  // An ambiguous suffix warrants review once visible. An extension outside
-  // the display cannot erase a recognizable suffix such as ".info".
+  // A possible link only matters once visible. An extension beyond the
+  // display cannot erase a recognizable suffix such as ".info".
   if (kind !== 'mention') return true
   return suffixStart + suffix.length > visible.length && mailSuffixKind(visible.slice(suffixStart)) !== 'unknown'
 }

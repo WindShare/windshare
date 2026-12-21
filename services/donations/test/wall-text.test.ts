@@ -246,6 +246,12 @@ describe('contact and link review on the public wall', () => {
     for (const text of [
       'Email me at alice @example. live for help.',
       'My email is alice @example. us if you need help.',
+      'Email (work): alice @example. live, happy to help.',
+      'Contact me at alice @example. live, happy to help.',
+      'My e-mail — alice @example. live, happy to help.',
+      'My email alice @example. live for help.',
+      '我的邮箱 alice @example. live for help.',
+      'Email (work) alice @example. live for help.',
       'E-mail: thanks @team. great work ❤️',
       '我的邮箱是 alice @team. live for help!',
     ]) {
@@ -264,6 +270,10 @@ describe('contact and link review on the public wall', () => {
       'Thank you so much @Bob. It works great ❤️', 'Kudos @Alice. Great work, thanks!',
       'Cheers @Bob. Love this ❤️', 'Kudos @Alice. Great work, team!', 'Thanks @Bob. Me too!',
       'Email works! Kudos @Bob. Great work!', 'Kudos @Sam. I ❤️ WindShare', 'Cheers @Bob. Nice, very useful!',
+      'Love the email sharing feature @Bob. Great work!',
+      'Thanks for fixing email notifications for us @Bob. Great work!',
+      'Love the email feature @Bob. Great work!', 'Thanks for adding email support @Bob. Great work!',
+      'Kudos @Bob. Wow!', 'Kudos @Bob. Me too!', 'Cheers @Sam. Yay!',
     ]) {
       for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
         expect(classify(null, variant), variant).toEqual({ kind: 'published' })
@@ -409,6 +419,7 @@ describe('contact and link review on the public wall', () => {
     const { store } = createInMemoryWallStoreWithDb()
     const before = store.getPublicWallSnapshot()
     const now = 1_760_000_000
+    const throughPeriod = 'alice @example.'
     const samples = [
       { prefix: '👩‍💻' + '谢'.repeat(127), contact: '13812345678', shown: '1381234567' },
       { prefix: '👨‍👩‍👧‍👦' + '谢'.repeat(122), contact: 'bob@example.cn', shown: 'bob@example' },
@@ -423,7 +434,9 @@ describe('contact and link review on the public wall', () => {
       ...['alice @mail', 'alice @mail.'].map(shown => ({
         prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - shown.length), contact: 'alice @mail. example.com', shown,
       })),
-      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 15), contact: 'alice @example. com/help', shown: 'alice @example.' },
+      ...['com/help', 'live'].map(tail => ({
+        prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - throughPeriod.length), contact: throughPeriod + ' ' + tail, shown: throughPeriod,
+      })),
       ...['Email me at a', 'Email me at alice @example.', 'Email me at alice @example. live'].map(shown => ({
         prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - shown.length), contact: 'Email me at alice @example. live for help.', shown,
       })),
@@ -472,9 +485,12 @@ describe('contact and link review on the public wall', () => {
       ['', 'Kudos @Bob. Great work!', null],
       ['', 'Thank you so much @Bob. It works!', null],
       ['', 'Thanks @Bob. Me too!', null],
+      ['', 'Kudos @Bob. Me too!', null],
+      ['', 'alice @example. live', 'pii_detected'],
       ['', 'alice @example. Cloud.', 'pii_detected'],
       ['', 'alice @example. com @Bob. Great work!', 'pii_detected'],
       ['Email me at ', 'alice @example. live for help.', 'pii_detected'],
+      ['Email (work): ', 'alice @example. live, happy to help.', 'pii_detected'],
     ] as const) {
       for (let end = 1; end <= text.length; end++) {
         expectWallCut(context + text.slice(0, end), text.slice(end), reviewReason)
