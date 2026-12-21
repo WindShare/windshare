@@ -217,6 +217,7 @@ describe('contact and link review on the public wall', () => {
       '邮箱：alice @example. Cloud.', '邮箱：alice @example. Live 谢谢', 'Email: Alice @Example. Work!',
       'alice @example. Cloud 谢谢', 'alice+news @example. Cloud.', 'Thanks @Bob. Wow! a@example.org',
       'alice @Example. Museum 谢谢！', 'alice @Example. Museum Thanks!', 'alice @EXAMPLE. FR merci!',
+      'thanks @example. net for help.', 'Email: thanks @example. me too!',
       'thanks @example. info', 'Alice @example. Net works!', 'alice @example. edu thanks!',
       'alice @example. FR!', 'alice @example. Fr.', 'alice @example. ru thanks!', 'alice @example. unusual!',
     ]) {
@@ -232,10 +233,28 @@ describe('contact and link review on the public wall', () => {
     expect(preparePublicSubmission(null, raw)).toMatchObject({ message: visible, reviewReason: 'pii_detected' })
   })
 
-  it('publishes ordinary replies regardless of how the handle is capitalized', () => {
+  it('keeps explicitly introduced addresses in review even when the suffix starts a sentence', () => {
+    for (const text of [
+      'Email me at alice @example. live for help.',
+      'My email is alice @example. us if you need help.',
+      'E-mail: thanks @team. great work ❤️',
+      '我的邮箱是 alice @team. live for help!',
+    ]) {
+      for (const variant of [text, text.toUpperCase()]) {
+        const pending = { kind: 'pending_review', reason: 'pii_detected' }
+        expect(classify(null, variant), variant).toEqual(pending)
+        expect(classify(variant, null), variant).toEqual(pending)
+      }
+    }
+  })
+
+  it('publishes ordinary replies regardless of case, punctuation and emoji', () => {
     for (const text of [
       'Kudos @bob. Great work!', 'Kudos @Bob. Great work', 'Cheers @alice. Thanks!',
       'Bravo @sam. It’s great!', 'Merci @luna. Très bien!',
+      'Thank you so much @Bob. It works great ❤️', 'Kudos @Alice. Great work, thanks!',
+      'Cheers @Bob. Love this ❤️', 'Kudos @Alice. Great work, team!', 'Thanks @Bob. Me too!',
+      'Email works! Kudos @Bob. Great work!', 'Kudos @Sam. I ❤️ WindShare', 'Cheers @Bob. Nice, very useful!',
     ]) {
       for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
         expect(classify(null, variant), variant).toEqual({ kind: 'published' })
@@ -392,6 +411,13 @@ describe('contact and link review on the public wall', () => {
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 6) + '9\u200D', contact: '13812345678', shown: '1381' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 15), contact: 'alice\n@ example . com', shown: 'alice @ example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 14), contact: 'alice @example. edu', shown: 'alice @example' },
+      ...['alice @mail', 'alice @mail.'].map(shown => ({
+        prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - shown.length), contact: 'alice @mail. example.com', shown,
+      })),
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 15), contact: 'alice @example. com/help', shown: 'alice @example.' },
+      ...['Email me at a', 'Email me at alice @example.', 'Email me at alice @example. live'].map(shown => ({
+        prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - shown.length), contact: 'Email me at alice @example. live for help.', shown,
+      })),
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 14), contact: 'alice @example. Info!', shown: 'alice @example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 20), contact: 'Email: thanks @mail. example.edu', shown: 'Email: thanks @mail.' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 17), contact: 'Thanks @Bob. information!', shown: 'Thanks @Bob. info' },
@@ -432,11 +458,16 @@ describe('contact and link review on the public wall', () => {
     }
   })
 
-  it('does not borrow a wholly hidden contact to turn a visible thank-you into an email', () => {
-    const visible = 'Thanks @Bob.'.padStart(MAX_MESSAGE_CODEPOINTS, '谢')
-    for (const tail of ['bob@example.org', 'me @example.org', '13812345678', 'https://example.org', 't.me/group']) {
-      expect(preparePublicSubmission(null, visible + ' ' + tail), tail)
-        .toMatchObject({ message: visible, reviewReason: null })
+  it('keeps a visible mention independent of a wholly hidden reply or contact', () => {
+    for (const mention of ['Thanks @Bob.', 'Kudos @Bob.']) {
+      const name = mention.padStart(MAX_DISPLAY_NAME_CODEPOINTS, '谢')
+      const note = mention.padStart(MAX_MESSAGE_CODEPOINTS, '谢')
+      for (const tail of ['Great work!', 'bob@example.org', 'me @example.org', '13812345678', 'https://example.org', 't.me/group']) {
+        expect(preparePublicSubmission(name + ' ' + tail, null), tail)
+          .toMatchObject({ displayName: name, reviewReason: null })
+        expect(preparePublicSubmission(null, note + ' ' + tail), tail)
+          .toMatchObject({ message: note, reviewReason: null })
+      }
     }
   })
 
