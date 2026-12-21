@@ -97,6 +97,48 @@ func (p *Path) consumeMapping() bool {
 }
 
 func (p *Path) mappingReady() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.mappingPending }
+
+func (p *Path) consumeRemoteNetwork() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	changed := p.remoteNetworkPending
+	p.remoteNetworkPending = false
+	return changed
+}
+
+func (p *Path) remoteNetworkReady() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.remoteNetworkPending
+}
+
+func (p *Path) hasConnectivityHint() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mappingPending || p.remoteNetworkPending
+}
+
+func (p *Path) consumeConnectivityHint() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ready := p.mappingPending || p.remoteNetworkPending
+	p.mappingPending = false
+	p.remoteNetworkPending = false
+	return ready
+}
+
+func (p *Path) canWakeWait(reason waitReason) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch reason {
+	case waitForConnectivity:
+		return p.mappingPending || p.remoteNetworkPending
+	case waitForNextWave:
+		return p.remoteNetworkPending
+	default:
+		return false
+	}
+}
 func (p *Path) mappingDemand() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -142,8 +184,11 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 		p.retired = true
 		p.restartCause = errNetworkGenerationReplaced
 	}
-	if change.MappingReady || change.RemoteNetworkChanged {
+	if change.MappingReady {
 		p.mappingPending = true
+	}
+	if change.RemoteNetworkChanged {
+		p.remoteNetworkPending = true
 	}
 	if change.NetworkGenerationID != 0 && p.networkGeneration != 0 && change.NetworkGenerationID != p.networkGeneration {
 		p.restartCause = errNetworkGenerationReplaced

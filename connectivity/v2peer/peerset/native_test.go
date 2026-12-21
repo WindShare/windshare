@@ -138,11 +138,19 @@ func TestAuthenticatedPathControlsWakeOnlyTheExistingOwnerAndRevokeRetires(t *te
 			t.Fatal(err)
 		}
 		receive(t, path.wake)
-		if kind != protocolsession.PeerPathRevoke && !path.consumeMapping() {
-			t.Fatal("missing reserved-attempt signal")
-		}
-		if kind == protocolsession.PeerPathRevoke && path.consumeRestart() == nil {
-			t.Fatal("missing generation retirement")
+		switch kind {
+		case protocolsession.PeerPathMappingReady:
+			if !path.consumeMapping() || path.remoteNetworkReady() {
+				t.Fatal("missing mapping-ready signal or leaked remote-network flag")
+			}
+		case protocolsession.PeerPathNetworkChanged:
+			if !path.consumeRemoteNetwork() || path.mappingReady() {
+				t.Fatal("missing remote-network-changed signal or leaked mapping flag")
+			}
+		case protocolsession.PeerPathRevoke:
+			if path.consumeRestart() == nil {
+				t.Fatal("missing generation retirement")
+			}
 		}
 	}
 	path.mu.Lock()

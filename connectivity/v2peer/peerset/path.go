@@ -126,13 +126,23 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 		p.mu.Unlock()
 		return &result
 	}
-	p.mu.Unlock()
-	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForBudget) {
+	if p.ctx.Err() != nil || p.demand == NoDemand {
+		p.mu.Unlock()
 		return &Result{Stopped: true}
 	}
-	// Discard stale mapping notices from the spent wave so the fresh wave
-	// keeps its deferred late-mapping opportunity intact.
-	p.consumeMapping()
+	// A remote network change or local restart that arrived during the wave's
+	// final attempt or backoff already drained p.wake; consume it atomically
+	// before sleeping so the fresh wave does not stall for RefillWindow.
+	wakeImmediately := p.remoteNetworkPending || p.restartCause != nil
+	p.remoteNetworkPending = false
+	p.restartCause = nil
+	p.mu.Unlock()
+	if !wakeImmediately && !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForNextWave) {
+		return &Result{Stopped: true}
+	}
+	// Discard stale mapping and remote-network hints from the spent wave so
+	// the fresh wave keeps its deferred late-mapping opportunity intact.
+	p.consumeConnectivityHint()
 	*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 	return nil
 }
@@ -141,7 +151,7 @@ func (p *Path) awaitMappingOpportunity(wave recoveryWave) bool {
 	if p.config.Purpose != v2signal.ThroughputExploration && wave.attempts == 0 && p.deferred == nil && p.config.Native != nil && p.currentDemand() == ContentDemand {
 		p.deferred = p.budget().reserveDeferred(now, p.attemptBudget())
 	}
-	if p.deferred == nil || wave.attempts != AttemptsPerWave-1 || p.mappingReady() {
+	if p.deferred == nil || wave.attempts != AttemptsPerWave-1 || p.hasConnectivityHint() {
 		return true
 	}
 	delay := max(min(MappingOpportunityDelay, WaveBudget-p.minimumOpportunity())-now.Sub(wave.started), 0)
@@ -189,7 +199,7 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 }
 
 func (p *Path) reserveAttemptBudget(now time.Time, attempts int, limit time.Duration) (func(time.Duration), time.Duration) {
-	ready := p.consumeMapping()
+	ready := p.consumeConnectivityHint()
 	if p.deferred != nil && (ready || attempts == AttemptsPerWave-1) {
 		return p.takeDeferred(), 0
 	}

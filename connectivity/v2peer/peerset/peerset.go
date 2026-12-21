@@ -206,32 +206,33 @@ func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
 }
 
 type Path struct {
-	sequence          uint64
-	networkGeneration uint64
-	restartCause      error
-	mappingPending    bool
-	supply            *transferlanes.RouteSupply
-	resourceActive    bool
-	retired           bool
-	closing           bool
-	resourceChanges   chan struct{}
-	deferred          *reservedAttempt
-	owner             *PeerSet
-	config            PathConfig
-	key               pathKey
-	ctx               context.Context
-	cancel            context.CancelFunc
-	nativeMu          sync.Mutex
-	mu                sync.Mutex
-	demand            Demand
-	slot              *peerslot.Lease
-	binding           v2signal.Binding
-	lane              session.LaneIdentity
-	laneDone          <-chan struct{}
-	result            Result
-	wake              chan struct{}
-	done, ready       chan struct{}
-	readyOnce         sync.Once
+	sequence             uint64
+	networkGeneration    uint64
+	restartCause         error
+	mappingPending       bool
+	remoteNetworkPending bool
+	supply               *transferlanes.RouteSupply
+	resourceActive       bool
+	retired              bool
+	closing              bool
+	resourceChanges      chan struct{}
+	deferred             *reservedAttempt
+	owner                *PeerSet
+	config               PathConfig
+	key                  pathKey
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	nativeMu             sync.Mutex
+	mu                   sync.Mutex
+	demand               Demand
+	slot                 *peerslot.Lease
+	binding              v2signal.Binding
+	lane                 session.LaneIdentity
+	laneDone             <-chan struct{}
+	result               Result
+	wake                 chan struct{}
+	done, ready          chan struct{}
+	readyOnce            sync.Once
 }
 
 func (p *Path) SetDemand(demand Demand) error {
@@ -311,11 +312,13 @@ type waitReason uint8
 
 const (
 	waitForBudget waitReason = iota
+	waitForNextWave
 	waitForConnectivity
 )
 
-// Mapping notices can accelerate a connectivity retry. They cannot renew
-// a spent wave, advance a budget refill or override resource backpressure.
+// Mapping notices only accelerate retries within the active wave.
+// Remote network changes may also wake a spent wave's inter-wave sleep,
+// while never advancing token-bucket refills or overriding backpressure.
 func (p *Path) wait(delay time.Duration, reason waitReason) bool {
 	timer := p.owner.config.Clock.NewTimer(delay)
 	defer timer.Stop()
@@ -324,11 +327,11 @@ func (p *Path) wait(delay time.Duration, reason waitReason) bool {
 		case <-p.ctx.Done():
 			return false
 		case <-p.wake:
-			if (reason == waitForConnectivity && p.mappingReady()) || p.consumeRestart() != nil {
-				return true
-			}
-			if p.currentDemand() == NoDemand {
+			if p.ctx.Err() != nil || p.currentDemand() == NoDemand {
 				return false
+			}
+			if p.consumeRestart() != nil || p.canWakeWait(reason) {
+				return true
 			}
 		case <-timer.C():
 			return true

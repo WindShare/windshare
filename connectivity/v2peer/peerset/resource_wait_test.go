@@ -128,3 +128,90 @@ func TestNextWaveDiscardsStaleMappingNotice(t *testing.T) {
 		}
 	})
 }
+
+func TestRemoteNetworkChangeWakesNextWaveWithoutBypassingBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := newClock()
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{
+			owner:           owner,
+			ctx:             t.Context(),
+			demand:          ContentDemand,
+			wake:            make(chan struct{}, 1),
+			resourceChanges: make(chan struct{}, 1),
+		}
+		remoteChange := nativepeer.Change{Remote: true, RemoteNetworkChanged: true}
+
+		// RemoteNetworkChanged must not bypass token-bucket refill or resource backpressure.
+		waitDone := make(chan bool, 1)
+		go func() { waitDone <- path.wait(RefillWindow, waitForBudget) }()
+		budgetTimer := nextTimer(t, clock, RefillWindow)
+		path.handleNativeChange(t.Context(), remoteChange)
+		synctest.Wait()
+		select {
+		case <-waitDone:
+			t.Fatal("remote network change bypassed waitForBudget")
+		default:
+		}
+		clock.advance(RefillWindow)
+		budgetTimer.fire(clock.Now())
+		if !receive(t, waitDone) || !path.consumeRemoteNetwork() {
+			t.Fatal("budget wait swallowed remote network change")
+		}
+
+		// MappingReady still cannot break nextWave, while RemoteNetworkChanged wakes it
+		// and clears both pending hints before the fresh wave starts.
+		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		nextDone := make(chan *Result, 1)
+		go func() { nextDone <- path.nextWave(&wave) }()
+		nextTimer(t, clock, RefillWindow)
+		path.handleNativeChange(t.Context(), nativepeer.Change{Remote: true, MappingReady: true})
+		synctest.Wait()
+		select {
+		case stop := <-nextDone:
+			t.Fatalf("mapping notice broke nextWave sleep: %+v", stop)
+		default:
+		}
+		clock.advance(5 * time.Second)
+		path.handleNativeChange(t.Context(), remoteChange)
+		if stop := receive(t, nextDone); stop != nil {
+			t.Fatalf("nextWave stopped unexpectedly: %+v", stop)
+		}
+		if path.hasConnectivityHint() || path.consumeRestart() != nil {
+			t.Fatal("nextWave wake leaked stale connectivity hint or restart cause")
+		}
+		if wave.attempts != 0 || wave.started != clock.Now() {
+			t.Fatalf("nextWave did not start a fresh wave: %+v", wave)
+		}
+
+		// A RemoteNetworkChanged received during the final attempt or backoff drains
+		// p.wake before nextWave; entering nextWave must consume it instead of sleeping RefillWindow.
+		path.handleNativeChange(t.Context(), nativepeer.Change{Remote: true, MappingReady: true})
+		path.handleNativeChange(t.Context(), remoteChange)
+		<-path.wake
+		wave = recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		clock.advance(time.Second)
+		if stop := path.nextWave(&wave); stop != nil {
+			t.Fatalf("pre-pending remote network change did not wake nextWave: %+v", stop)
+		}
+		select {
+		case timer := <-clock.timers:
+			t.Fatalf("nextWave armed %s timer despite pending remote network change", timer.duration)
+		default:
+		}
+		if path.hasConnectivityHint() {
+			t.Fatal("nextWave leaked stale hints after immediate remote-network wake")
+		}
+
+		// Within a wave, RemoteNetworkChanged still shortens connectivity waits.
+		go func() { waitDone <- path.wait(MappingOpportunityDelay, waitForConnectivity) }()
+		nextTimer(t, clock, MappingOpportunityDelay)
+		path.handleNativeChange(t.Context(), remoteChange)
+		if !receive(t, waitDone) || !path.consumeConnectivityHint() {
+			t.Fatal("remote network change did not wake connectivity wait")
+		}
+	})
+}
