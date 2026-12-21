@@ -85,6 +85,11 @@ func (s *upnpSelection) rejectProbe(result probeResult) error {
 		// Authorization can differ across endpoints sharing this cache.
 		s.probeDenial = result.err
 	} else {
+		if errors.Is(result.err, errInboundPinholeProhibited) {
+			// Separate WAN services may have different firewall policies; keep
+			// probing siblings but remember the policy refusal if all fail.
+			s.inboundProhibited = result.err
+		}
 		s.candidates.invalidateCached(result.client.Service)
 	}
 	return cmp.Or(s.probeDenial, result.err)

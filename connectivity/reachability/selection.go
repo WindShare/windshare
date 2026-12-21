@@ -5,14 +5,13 @@ import (
 	"errors"
 )
 
-// A protocol may be inapplicable on one endpoint and a useful fallback on
-// another. Keep the original route order within each preference.
+// A protocol may be inapplicable on one endpoint and a compatibility fallback
+// on another. Keep the original route order within each preference.
 type Preference uint8
 
 const (
 	Inapplicable Preference = iota
 	Preferred
-	Alternate
 	Compatibility
 )
 
@@ -34,7 +33,7 @@ func (p *gatewayPlan) take() Gateway {
 }
 
 func planGateways(gateways []Gateway, req Request) gatewayPlan {
-	var preferred, alternate, compatibility []Gateway
+	var preferred, compatibility []Gateway
 	for _, g := range gateways {
 		priority := Preferred
 		if s, ok := g.(selector); ok {
@@ -43,26 +42,22 @@ func planGateways(gateways []Gateway, req Request) gatewayPlan {
 		switch priority {
 		case Preferred:
 			preferred = append(preferred, g)
-		case Alternate:
-			alternate = append(alternate, g)
 		case Compatibility:
 			compatibility = append(compatibility, g)
 		}
 	}
-	return gatewayPlan{order: append(append(preferred, alternate...), compatibility...)}
+	return gatewayPlan{order: append(preferred, compatibility...)}
 }
 
-// A refresh may rewind a search, but only ordinary failures may advance it
-// in this pass. An unsafe create retires the plan until the resource is gone.
+// A refresh may rewind a search, while ordinary failures advance the plan.
+// A canceled probe for surviving demand retries the same gateway next pass.
 func (r *resource) failCreation(stillNeeded bool, err error) {
 	switch {
-	case errors.Is(err, ErrNoFallback):
-		r.plan = gatewayPlan{}
 	case r.refreshPending:
 		r.plan.next = 0
 	case stillNeeded && errors.Is(err, context.Canceled):
 		// A shorter equivalent demand may have canceled an in-flight probe.
-		r.plan.next--
+		r.plan.next = max(0, r.plan.next-1)
 	}
 	r.refreshPending = false
 }

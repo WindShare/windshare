@@ -114,3 +114,59 @@ func TestDefaultsSelectScopedDiscoveryPerEgress(t *testing.T) {
 		t.Fatal(sources)
 	}
 }
+
+func TestDefaultsPairsIPv4CompatAndPreservesIPv6RouteMetricOrder(t *testing.T) {
+	observer := networkstate.Observer{}
+	snapshot, _ := observer.Observe(networkstate.State{
+		Addresses: []networkstate.Address{
+			{IP: netip.MustParseAddr("192.168.1.2"), InterfaceIndex: 7},
+			{IP: netip.MustParseAddr("fe80::a%7"), InterfaceIndex: 7},
+			{IP: netip.MustParseAddr("2001:4860::a"), InterfaceIndex: 7},
+			{IP: netip.MustParseAddr("10.0.0.2"), InterfaceIndex: 9},
+			{IP: netip.MustParseAddr("2001:4860::b"), InterfaceIndex: 9},
+		},
+		Routes: []networkstate.Route{
+			{InterfaceIndex: 7, Family: 4, Gateway: netip.MustParseAddr("192.168.1.1"), Metric: 10},
+			{InterfaceIndex: 7, Family: 6, Gateway: netip.MustParseAddr("fe80::1%7"), Metric: 10},
+			{InterfaceIndex: 7, Family: 6, Gateway: netip.MustParseAddr("fe80::2%7"), Metric: 20},
+			{InterfaceIndex: 9, Family: 4, Gateway: netip.MustParseAddr("10.0.0.1"), Metric: 10},
+			{InterfaceIndex: 9, Family: 6, Gateway: netip.MustParseAddr("2001:4860::1"), Metric: 10},
+		},
+	}, time.Now())
+	defaults := Defaults(snapshot, nil)
+	v6Req7 := r.Request{Endpoint: r.Endpoint{Generation: 1, Egress: "7", Local: netip.MustParseAddrPort("[2001:4860::a]:4000"), Protocol: r.UDP}}
+	v6Req9 := r.Request{Endpoint: r.Endpoint{Generation: 1, Egress: "9", Local: netip.MustParseAddrPort("[2001:4860::b]:4000"), Protocol: r.UDP}}
+	var order7 []string
+	var compat9 r.Preference
+	for _, gw := range defaults {
+		switch g := gw.(type) {
+		case *PCP:
+			if g.Preference(v6Req7) == r.Preferred {
+				order7 = append(order7, "pcp:"+g.Server.Addr().String())
+			}
+		case *upnp.Auto:
+			if g.Egress == "7" {
+				pref := g.Preference(v6Req7)
+				if g.Gateway.Is4() && pref != r.Inapplicable {
+					t.Fatalf("paired IPv4 UPnP advertised standalone IPv6 preference %v", pref)
+				}
+				if g.Gateway.Is6() {
+					if pref != r.Preferred {
+						t.Fatalf("native IPv6 UPnP preference = %v, want Preferred", pref)
+					}
+					order7 = append(order7, "upnp:"+g.Gateway.String())
+				}
+			}
+			if g.Egress == "9" && g.Gateway.Is4() {
+				compat9 = g.Preference(v6Req9)
+			}
+		}
+	}
+	wantOrder7 := []string{"pcp:fe80::1%7", "upnp:fe80::1%7", "pcp:fe80::2%7", "upnp:fe80::2%7"}
+	if !slices.Equal(order7, wantOrder7) {
+		t.Fatalf("egress 7 IPv6 order = %v, want %v", order7, wantOrder7)
+	}
+	if compat9 != r.Compatibility {
+		t.Fatalf("unpaired IPv4 UPnP on egress 9 preference = %v, want Compatibility", compat9)
+	}
+}

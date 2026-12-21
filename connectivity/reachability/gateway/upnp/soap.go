@@ -33,7 +33,8 @@ const (
 )
 
 var errRequestNotSent = errors.New("UPnP request not sent")
-var errUnauthorized = fmt.Errorf("%w: gateway authorization denied: %w", r.ErrUnavailable, r.ErrNoFallback)
+var errUnauthorized = fmt.Errorf("%w: gateway authorization denied", r.ErrUnavailable)
+var errInboundPinholeProhibited = fmt.Errorf("%w: inbound IPv6 pinholes prohibited by firewall policy", r.ErrUnavailable)
 var errControlUnsupported = fmt.Errorf("%w: gateway control endpoint unsupported", r.ErrUnavailable)
 
 // SOAP codes belong to the action. A generic HTTP 500 without a valid fault

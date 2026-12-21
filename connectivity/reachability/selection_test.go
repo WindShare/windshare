@@ -26,7 +26,7 @@ func TestIPv4FallbackDoesNotWaitForSlowIPv6(t *testing.T) {
 		}}
 		v4 := &scopedGateway{preference: func(req Request) Preference {
 			if req.Endpoint.Local.Addr().Is4() {
-				return Alternate
+				return Compatibility
 			}
 			return Inapplicable
 		}}
@@ -76,4 +76,49 @@ func TestLongGatewayPlanYieldsAndResumes(t *testing.T) {
 	if a.Reconcile(t.Context(), nil).FallbackPending || good.creates != 1 || bad.creates != maxStepsPerPass {
 		t.Fatal("lost gateway cursor")
 	}
+}
+
+func TestSlowGatewayYieldsPassWithoutCompoundingTimeouts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slow := &fakeGateway{create: func(ctx context.Context, _ Request) (Lease, error) {
+			<-ctx.Done()
+			return Lease{}, ctx.Err()
+		}}
+		good := &fakeGateway{}
+		a := New(Config{Gateways: []Gateway{slow, slow, good}})
+		defer a.Close(t.Context())
+		if err := a.SetDemand(testDemand(time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		a.Reconcile(t.Context(), nil)
+		time.Sleep(DefaultHeadStart)
+		started := time.Now()
+		res := a.Reconcile(t.Context(), nil)
+		if !res.FallbackPending || slow.creates != 1 || good.creates != 0 || time.Since(started) != DefaultOperationTimeout {
+			t.Fatalf("res=%+v slow=%d good=%d elapsed=%s", res, slow.creates, good.creates, time.Since(started))
+		}
+		// New demand arriving between passes is registered before the slow chain finishes.
+		other := testDemand(time.Now())
+		other.ID = "second-peer"
+		other.Endpoint.Local = netip.MustParseAddrPort("192.168.1.5:4001")
+		if err := a.SetDemand(other); err != nil {
+			t.Fatal(err)
+		}
+		res = a.Reconcile(t.Context(), nil)
+		if !res.FallbackPending || slow.creates != 2 || good.creates != 0 {
+			t.Fatalf("second pass res=%+v slow=%d good=%d", res, slow.creates, good.creates)
+		}
+		// Pass 3 finishes the first peer immediately while the newly registered
+		// second peer begins its own bounded step in parallel.
+		pass3 := time.Now()
+		var firstReady time.Time
+		res = a.Reconcile(t.Context(), func(f Fact) {
+			if f.Endpoint == testDemand(pass3).Endpoint {
+				firstReady = time.Now()
+			}
+		})
+		if !res.FallbackPending || good.creates != 1 || slow.creates != 3 || !firstReady.Equal(pass3) {
+			t.Fatalf("third pass res=%+v good=%d slow=%d firstReady=%s", res, good.creates, slow.creates, firstReady.Sub(pass3))
+		}
+	})
 }

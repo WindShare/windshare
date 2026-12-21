@@ -69,6 +69,13 @@ type pathKey struct {
 	session [16]byte
 	path    v2signal.PeerPathID
 }
+type pathPermissions struct {
+	translated bool
+	host       bool
+}
+
+func (p pathPermissions) any() bool { return p.translated || p.host }
+
 type pathResources struct {
 	optionalDone                  chan struct{}
 	releaseOptional               func()
@@ -80,7 +87,7 @@ type pathResources struct {
 	lease                         *socketauthority.Lease
 	generation                    uint64
 	content, direct               bool
-	permissions                   map[reachability.Endpoint]netip.AddrPort
+	permissions                   pathPermissions
 	mappedLocal                   netip.AddrPort
 	mappedProtocol                reachability.Protocol
 	changes                       chan Change
@@ -433,7 +440,7 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *p
 
 func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) {
 	// A lease can be advertised before the whole gateway pass settles.
-	if !n.closed && (len(path.permissions) > 0 || n.hasMappingLocked(path)) {
+	if !n.closed && (path.permissions.any() || n.hasMappingLocked(path)) {
 		n.scheduleCleanupLocked(n.config.Reachability, false)
 	}
 	if path.lease != nil {

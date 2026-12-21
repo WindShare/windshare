@@ -130,6 +130,9 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForBudget) {
 		return &Result{Stopped: true}
 	}
+	// Discard stale mapping notices from the spent wave so the fresh wave
+	// keeps its deferred late-mapping opportunity intact.
+	p.consumeMapping()
 	*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 	return nil
 }

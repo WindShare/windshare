@@ -22,6 +22,7 @@ func EgressID(index int) string { return strconv.Itoa(index) }
 func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway {
 	var gateways []r.Gateway
 	addresses := snapshot.Addresses()
+	primaryIPv4UPnP := make(map[string]*upnp.Auto)
 	for _, route := range snapshot.Routes() {
 		if !route.Gateway.IsValid() || route.Gateway.IsUnspecified() {
 			continue
@@ -33,7 +34,17 @@ func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway
 			gateways = append(gateways, &NATPMP{Server: server, Egress: egress})
 		}
 		if local, ok := discoverySource(addresses, route); ok {
-			gateways = append(gateways, &upnp.Auto{Gateway: route.Gateway, Egress: egress, DiscoveryLocal: local, Observe: observe})
+			auto := &upnp.Auto{Gateway: route.Gateway, Egress: egress, DiscoveryLocal: local, Observe: observe}
+			if route.Gateway.Is4() {
+				if primaryIPv4UPnP[egress] == nil {
+					primaryIPv4UPnP[egress] = auto
+				}
+			} else if compat := primaryIPv4UPnP[egress]; compat != nil {
+				// Snapshot routes sort IPv4 before IPv6, so the primary IPv4
+				// UPnP gateway for this egress is already registered.
+				auto.AttachIPv4Compat(compat)
+			}
+			gateways = append(gateways, auto)
 		}
 	}
 	return gateways

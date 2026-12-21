@@ -103,3 +103,28 @@ func TestMappingNoticeOnlyShortensConnectivityWait(t *testing.T) {
 		}
 	})
 }
+
+func TestNextWaveDiscardsStaleMappingNotice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := newClock()
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{owner: owner, ctx: t.Context(), demand: ContentDemand, wake: make(chan struct{}, 1), resourceChanges: make(chan struct{}, 1)}
+		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		done := make(chan *Result, 1)
+		go func() { done <- path.nextWave(&wave) }()
+		refill := nextTimer(t, clock, RefillWindow)
+		path.handleNativeChange(t.Context(), nativepeer.Change{Remote: true, MappingReady: true})
+		synctest.Wait()
+		clock.advance(RefillWindow)
+		refill.fire(clock.Now())
+		if stop := receive(t, done); stop != nil {
+			t.Fatalf("nextWave stopped unexpectedly: %+v", stop)
+		}
+		if path.mappingReady() {
+			t.Fatal("stale mapping notice survived RefillWindow into fresh wave")
+		}
+	})
+}

@@ -163,9 +163,14 @@ func (a *Authority) Facts() []Fact {
 	return facts
 }
 
-// One normal protocol chain can finish without waiting on a slow sibling.
-// Yield longer multi-router chains so new demands and renewals get a turn.
-const maxStepsPerPass = 3
+// Fast local failures (e.g. ICMP unreachable or immediate refusal) can advance
+// through one protocol chain without waiting on a slow sibling, while slow
+// timeouts yield after one step so new demands and renewals stay bounded near
+// OperationTimeout.
+const (
+	maxStepsPerPass     = 3
+	fastFallbackDivisor = 4
+)
 
 // Reconcile runs independent resources concurrently. Each step rechecks
 // demand and deadlines. Serialized passes preserve single-flight.
@@ -199,11 +204,16 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 		keys = append(keys, key)
 	}
 	a.mu.Unlock()
+	fastBudget := a.config.OperationTimeout / fastFallbackDivisor
 	var fallbackPending atomic.Bool
 	var workers sync.WaitGroup
 	for _, key := range keys {
 		workers.Go(func() {
-			for range maxStepsPerPass {
+			for step := range maxStepsPerPass {
+				if step > 0 && a.config.Now().Sub(now) >= fastBudget {
+					fallbackPending.Store(true)
+					return
+				}
 				if !a.reconcileResource(ctx, key, onLeaseReady) {
 					return
 				}
@@ -343,7 +353,7 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 		r.restarts = nil
 		r.term.renewAt = now
 		if oldGateway == nil {
-			r.plan.next--
+			r.plan.next = max(0, r.plan.next-1)
 		}
 		a.mu.Unlock()
 		a.signal()

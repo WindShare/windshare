@@ -1,7 +1,6 @@
 package nativepeer
 
 import (
-	"net/netip"
 	"slices"
 
 	"github.com/windshare/windshare/connectivity/pionpeer"
@@ -70,24 +69,22 @@ func (n *NativePeerConnectivity) mappedLocked(path *pathResources) []pionpeer.Ma
 }
 
 func (n *NativePeerConnectivity) syncMappingReadyLocked(key pathKey, path *pathResources) {
-	var current map[reachability.Endpoint]netip.AddrPort
-	var hostOpened bool
+	var current pathPermissions
 	for _, fact := range n.mappingFactsLocked(path) {
 		// Native host facts exist even before a gateway has allowed ingress.
 		if fact.GatewayID == "" {
 			continue
 		}
-		if current == nil {
-			current = make(map[reachability.Endpoint]netip.AddrPort)
-		}
-		current[fact.Endpoint] = fact.External
-		if fact.External == fact.Endpoint.Local && path.permissions[fact.Endpoint] != fact.External {
-			hostOpened = true
+		if fact.External == fact.Endpoint.Local {
+			current.host = true
+		} else {
+			current.translated = true
 		}
 	}
 	// Translated siblings trickle into the running checklist. A newly open
-	// host socket has no extra candidate to advertise, so it needs a wake.
-	ready := len(current) > 0 && (len(path.permissions) == 0 || hostOpened)
+	// host socket has no extra candidate to advertise, so emit one wake when
+	// host ingress first opens without firing per GUA/protocol sibling.
+	ready := (current.any() && !path.permissions.any()) || (current.host && !path.permissions.host)
 	path.permissions = current
 	if ready && path.content && !path.retired && !path.direct && path.generation == n.generation {
 		n.notifyLocked(key.session, path, Change{NetworkGenerationID: path.generation, MappingReady: true})

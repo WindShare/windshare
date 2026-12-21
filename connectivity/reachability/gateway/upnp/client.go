@@ -70,12 +70,15 @@ func (u *Client) probe(ctx context.Context, request r.Request) (netip.Addr, erro
 		if err != nil {
 			return netip.Addr{}, err
 		}
+		enabled := status["FirewallEnabled"]
+		if enabled != "1" && enabled != "true" {
+			return netip.Addr{}, r.ErrUnavailable
+		}
 		allowed := status["InboundPinholeAllowed"]
 		if allowed == "0" || allowed == "false" {
-			return netip.Addr{}, errUnauthorized
+			return netip.Addr{}, errInboundPinholeProhibited
 		}
-		enabled := status["FirewallEnabled"]
-		if (enabled != "1" && enabled != "true") || (allowed != "1" && allowed != "true") {
+		if allowed != "1" && allowed != "true" {
 			return netip.Addr{}, r.ErrUnavailable
 		}
 		return local, nil

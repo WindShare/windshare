@@ -26,11 +26,8 @@ const (
 )
 
 var (
-	ErrInvalid  = errors.New("invalid reachability request")
-	ErrCapacity = errors.New("reachability capacity exhausted")
-	// ErrNoFallback forbids further creates for this resource, including
-	// catalog refreshes after denial or an unconfirmed gateway write.
-	ErrNoFallback      = errors.New("gateway fallback prohibited")
+	ErrInvalid         = errors.New("invalid reachability request")
+	ErrCapacity        = errors.New("reachability capacity exhausted")
 	ErrUnavailable     = errors.New("gateway capability unavailable")
 	ErrInvalidResponse = errors.New("invalid gateway response")
 	ErrClosed          = errors.New("reachability authority closed")

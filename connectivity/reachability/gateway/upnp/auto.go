@@ -20,12 +20,30 @@ type Auto struct {
 	// gateways (and alongside reachability.Authority.Observe when shared).
 	// Callers must supply a concurrency-safe, non-blocking callback that does
 	// not reenter Authority.
-	Observe  func(r.Event)
-	discover upnpDiscover
-	cache    upnpCache
+	Observe     func(r.Event)
+	compat      *Auto
+	compatOwner *Auto
+	discover    upnpDiscover
+	cache       upnpCache
+}
+
+// AttachIPv4Compat binds a same-egress IPv4 Auto as the cross-family IPv6
+// firewall fallback. Once paired, the IPv4 Auto stops advertising standalone
+// IPv6 compatibility so native IPv6 policy denials and uncertain writes stay
+// enclosed within UPnP without blocking unrelated protocols like DHCP PCP.
+func (a *Auto) AttachIPv4Compat(compat *Auto) {
+	if a == nil || compat == nil || a.compat != nil || compat.compatOwner != nil ||
+		!a.Gateway.Is6() || !compat.Gateway.Is4() || a.Egress != compat.Egress {
+		return
+	}
+	a.compat = compat
+	compat.compatOwner = a
 }
 
 func (a *Auto) client(service Service) *Client {
+	if service.Gateway.Is4() && a.compat != nil {
+		return a.compat.client(service)
+	}
 	return &Client{Service: service, compatIPv4: a.DiscoveryLocal, HTTP: a.HTTP, Observe: a.Observe}
 }
 
@@ -41,18 +59,25 @@ func (a *Auto) Preference(request r.Request) r.Preference {
 	ip := request.Endpoint.Local.Addr()
 	switch {
 	case ip.Is4() && a.Gateway.Is4() && !request.Scope.Remote.IsValid():
-		// Preserve IPv4 metric order, including NAT-PMP and UPnP on the
-		// best route before considering a lower-priority router.
+		// Preserve route metric order across PCP, NAT-PMP, and UPnP.
 		return r.Preferred
 	case ip.Is6() && r.PublicAddress(ip):
 		if a.Gateway.Is6() {
-			return r.Alternate
+			return r.Preferred
 		}
-		if a.Gateway.Is4() && a.DiscoveryLocal.Is4() {
+		if a.Gateway.Is4() && a.DiscoveryLocal.Is4() && a.compatOwner == nil {
 			return r.Compatibility
 		}
 	}
 	return r.Inapplicable
+}
+
+func (a *Auto) routeFor(request r.Request) upnpRoute {
+	source := a.DiscoveryLocal
+	if !source.IsValid() {
+		source = request.Endpoint.Local.Addr()
+	}
+	return upnpRoute{generation: request.Endpoint.Generation, local: source, gateway: a.Gateway, egress: a.Egress}
 }
 
 func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
@@ -62,43 +87,64 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if a.Preference(request) == r.Inapplicable {
 		return r.Lease{}, r.ErrUnavailable
 	}
-	local := request.Endpoint.Local.Addr()
-	source := a.DiscoveryLocal
-	if !source.IsValid() {
-		source = local
+	lease, terminal, err := a.createSingle(ctx, request)
+	if err == nil {
+		return lease, nil
 	}
-	route := upnpRoute{generation: request.Endpoint.Generation, local: source, gateway: a.Gateway, egress: a.Egress}
+	if terminal || a.compat == nil || !request.Endpoint.Local.Addr().Is6() || ctx.Err() != nil {
+		return r.Lease{}, err
+	}
+	compatLease, _, compatErr := a.compat.createSingle(ctx, request)
+	if compatErr != nil {
+		return r.Lease{}, compatErr
+	}
+	return compatLease, nil
+}
+
+func (a *Auto) createSingle(ctx context.Context, request r.Request) (r.Lease, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return r.Lease{}, false, err
+	}
+	local := request.Endpoint.Local.Addr()
+	route := a.routeFor(request)
+	if a.cache.isTerminal(route, request) {
+		return r.Lease{}, true, r.ErrUnavailable
+	}
 	candidates, err := a.cache.open(route, local, request.Endpoint.Protocol)
 	if err != nil {
-		return r.Lease{}, err
+		return r.Lease{}, false, err
 	}
 	defer candidates.close()
 	operation, cancel := context.WithTimeout(ctx, r.DefaultOperationTimeout)
 	defer cancel()
 	selection := a.selection(operation, candidates, request)
-	lease, err := selection.create(operation)
-	if err != nil && selection.inboundProhibited != nil {
-		// Separate WAN services may have different policies. A second
-		// address for this gateway can reach the same prohibited service.
-		return r.Lease{}, errors.Join(r.ErrNoFallback, selection.inboundProhibited, err)
+	lease, terminal, err := selection.create(operation)
+	if err != nil && terminal {
+		a.cache.markTerminal(route, request)
 	}
-	return lease, err
+	return lease, terminal, err
 }
 
-func (s *upnpSelection) create(operation context.Context) (r.Lease, error) {
+func (s *upnpSelection) create(operation context.Context) (r.Lease, bool, error) {
 	request, candidates := s.request, s.candidates
 	var last error
 	for {
 		result, err := s.next(operation)
 		if err != nil {
 			if s.probeDenial != nil {
-				return r.Lease{}, errors.Join(s.probeDenial, operation.Err())
+				return r.Lease{}, true, errors.Join(s.probeDenial, operation.Err())
 			}
-			return r.Lease{}, cmp.Or(operation.Err(), last, err)
+			if s.inboundProhibited != nil {
+				return r.Lease{}, true, errors.Join(s.inboundProhibited, cmp.Or(operation.Err(), last, err))
+			}
+			return r.Lease{}, false, cmp.Or(operation.Err(), last, err)
 		}
 		if result.err != nil {
 			if err := operation.Err(); err != nil {
-				return r.Lease{}, errors.Join(err, s.probeDenial, result.err)
+				denied := s.probeDenial != nil || errors.Is(result.err, errUnauthorized)
+				prohibited := (s.inboundProhibited != nil || errors.Is(result.err, errInboundPinholeProhibited)) &&
+					!errors.Is(err, context.Canceled)
+				return r.Lease{}, denied || prohibited, errors.Join(err, s.probeDenial, s.inboundProhibited, result.err)
 			}
 			last = s.rejectProbe(result)
 			continue
@@ -106,25 +152,28 @@ func (s *upnpSelection) create(operation context.Context) (r.Lease, error) {
 		client := result.client
 		lease, fallback, err := client.install(operation, request, result.external)
 		if err != nil {
-			if stop := s.rejectInstall(operation, client, fallback, err); stop != nil {
-				return r.Lease{}, stop
+			if terminal, stop := s.rejectInstall(operation, client, fallback, err); stop != nil {
+				if !terminal && s.inboundProhibited != nil && !errors.Is(stop, context.Canceled) {
+					return r.Lease{}, true, errors.Join(s.inboundProhibited, stop)
+				}
+				return r.Lease{}, terminal, stop
 			}
 			last = err
 			continue
 		}
 		candidates.confirm(client.Service)
 		lease.Token = autoToken{service: client.Service, token: lease.Token}
-		return lease, nil
+		return lease, false, nil
 	}
 }
 
-// A nil result allows another distinct service within this discovery.
-func (s *upnpSelection) rejectInstall(operation context.Context, client *Client, fallback installFallback, err error) error {
+// A nil stop error allows another distinct service within this discovery.
+func (s *upnpSelection) rejectInstall(operation context.Context, client *Client, fallback installFallback, err error) (terminal bool, stop error) {
 	request := s.request
 	switch fallback {
 	case skipUnreachableService:
 		if operation.Err() != nil {
-			return operation.Err()
+			return false, operation.Err()
 		}
 		// A failed dial after a successful probe does not invalidate
 		// the confirmed service for other endpoints.
@@ -139,22 +188,21 @@ func (s *upnpSelection) rejectInstall(operation context.Context, client *Client,
 		// A completed rollback can outlive the original operation.
 		// Keep its failure diagnostic without starting another search.
 		if operation.Err() != nil {
-			return err
+			return false, err
 		}
 		client.trace(request, "upnp-install-fallback", err)
 	case skipConflictingService:
 		// A port conflict leaves the service usable by other endpoints.
 		client.trace(request, "upnp-mapping-conflict", err)
+	case stopOperation:
+		return false, err
 	default:
-		// A second control address may reach the very same firewall.
-		// Preserve the installation decision across gateway boundaries.
-		if errors.Is(err, errRequestNotSent) {
-			return err
-		}
+		// Preserve an unsafe or unauthorized installation decision across
+		// compatibility control addresses and catalog refreshes for this router.
 		client.trace(request, "upnp-fallback-stopped", err)
-		return errors.Join(r.ErrNoFallback, err)
+		return true, err
 	}
-	return nil
+	return false, nil
 }
 
 func (a *Auto) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
