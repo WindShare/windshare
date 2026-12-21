@@ -72,6 +72,70 @@ func TestOptionalLoginDoesNotBlockNativeSetup(t *testing.T) {
 	}
 }
 
+func TestGuestSwitchRechecksRelayAccessAndOriginalRevision(t *testing.T) {
+	const address = "https://node.example"
+	for _, scenario := range []string{"key-before-click", "key-during-discovery", "access-closed", "setup-cancelled"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := &memoryStore{saved: prior()}
+			saveKey := func() {
+				store.saved.Profiles = append(store.saved.Profiles, store.saved.CredentialProfile(address, "new-key"))
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			dismissed := false
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/.well-known/windshare":
+					access := "open"
+					if dismissed {
+						switch scenario {
+						case "key-during-discovery":
+							saveKey()
+						case "access-closed":
+							access = "restricted"
+						}
+					}
+					return response(200, discovery{Version: 1, Platform: "native", Access: access, RelayURL: address, ConsoleURL: address})
+				case "/api/enrollments":
+					return enrollmentReply(address, time.Now())
+				case "/api/enrollments/cancel":
+					dismissed = true
+					if scenario == "setup-cancelled" {
+						cancel()
+					}
+					return response(200, struct{}{})
+				}
+				t.Fatalf("unexpected endpoint %s", r.URL.Path)
+				return nil, nil
+			})})
+			_, err := service.Run(ctx, Request{URL: address, Operation: AddProfile, DeviceName: "Laptop"}, func(p Progress) {
+				if p.Approval == nil {
+					return
+				}
+				if scenario == "key-before-click" {
+					saveKey()
+				}
+				if p.Approval.ConnectAsGuest == nil || !p.Approval.ConnectAsGuest() {
+					t.Fatal("open relay did not offer a guest switch")
+				}
+			})
+			if !dismissed || err == nil {
+				t.Fatal("guest choice must dismiss approval without installing", err)
+			}
+			switch scenario {
+			case "key-before-click", "key-during-discovery":
+				if !errors.Is(err, ErrSettingsChanged) || len(store.saved.Profiles) != 2 || store.saved.Profiles[1].AccessKey != "new-key" {
+					t.Fatal("stale guest choice replaced the credential", err)
+				}
+			default:
+				if store.saved.ProfileNumber(address) != 0 || (scenario == "setup-cancelled" && !errors.Is(err, context.Canceled)) {
+					t.Fatal("guest installed despite cancellation or restricted access", err)
+				}
+			}
+		})
+	}
+}
+
 func TestExplicitConsoleConstraintPrecedesResumeAndRevocation(t *testing.T) {
 	saved := pendingCredential(time.Now())
 	pending := saved.onlyInstallation()

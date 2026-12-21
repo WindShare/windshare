@@ -32,6 +32,8 @@ func (authority claimAuthority) claimant(enrollmentID string) map[string]string 
 	return map[string]string{"enrollment_id": enrollmentID, "claim_secret": authority.ClaimSecret}
 }
 
+var errGuestSelected = errors.New("guest access selected during approval")
+
 // Only /installed can activate a key. Losing an earlier step costs at most
 // another approval, so no browser codes or invitations need to survive exit.
 func (run *Service) enroll(ctx context.Context, pending *browserPairing, progress func(Progress)) (Result, error) {
@@ -46,7 +48,7 @@ func (run *Service) finishApproval(ctx context.Context, pending *browserPairing,
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
 			run.emit(progress, Progress{Stage: "expired", OperationID: pending.OperationID, EnrollmentID: pending.Enrollment.ID})
-		} else if ctx.Err() != nil || errors.Is(err, ErrSettingsChanged) {
+		} else if ctx.Err() != nil || errors.Is(err, ErrSettingsChanged) || errors.Is(err, errGuestSelected) {
 			run.dismiss(pending)
 		}
 		return Result{}, err

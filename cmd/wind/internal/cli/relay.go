@@ -371,7 +371,7 @@ func (app *App) presentServiceLogin(login *relaysetup.ServiceLogin) {
 }
 
 func (app *App) presentRelayApproval(event relaysetup.DeviceApproval) {
-	if event.GuestAvailable {
+	if event.ConnectAsGuest != nil {
 		app.writeCompleteLine("For guest access, interrupt this command and run %s relay add --anonymous with the same relay address.", command.Name)
 	}
 	app.presentServiceLogin(event.ServiceLogin)

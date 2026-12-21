@@ -57,7 +57,7 @@ func TestConsoleApprovalIsScopedToRunningSetup(t *testing.T) {
 func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 	app, _, _ := fixture(t)
 	app.deps.setup = func(_ context.Context, input SetupInput, report func(relaysetup.Progress)) (SetupResult, error) {
-		approval := &relaysetup.DeviceApproval{UserCode: "PAIR", VerificationURL: "https://console.example/approve", GuestAvailable: true}
+		approval := &relaysetup.DeviceApproval{UserCode: "PAIR", VerificationURL: "https://console.example/approve", ConnectAsGuest: func() bool { return true }}
 		report(relaysetup.Progress{Approval: approval})
 		report(relaysetup.Progress{Stage: "temporarily_unavailable", PollingChange: relaysetup.PollRetrying})
 		report(relaysetup.Progress{Stage: "authorization_pending", ApprovalLimitNotice: relaysetup.ApprovalAccountFull, PollingChange: relaysetup.PollRecovered})
@@ -68,7 +68,7 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 		updated := *approval
 		updated.ServiceLogin = &relaysetup.ServiceLogin{Status: relaysetup.LoginUnavailable}
 		report(relaysetup.Progress{Approval: &updated})
-		if step := app.snapshot().Setup.Step; !step.retrying || step.lastApprovalLimit != relaysetup.ApprovalAccountFull || step.Approval() == nil || *step.Approval() != updated {
+		if step := app.snapshot().Setup.Step; !step.retrying || step.lastApprovalLimit != relaysetup.ApprovalAccountFull || step.Approval() == nil || *step.Approval() != approvalStep(updated) {
 			t.Error("account lookup lost retry state or approval", step)
 		}
 		report(relaysetup.Progress{Stage: "authorization_pending", PollingChange: relaysetup.PollRecovered})
@@ -76,7 +76,7 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 		if recovered.lastApprovalLimit != relaysetup.ApprovalAccountFull {
 			t.Error("connection recovery cleared the last approval limit without a new notice", recovered)
 		}
-		if recovered.retrying || recovered.Kind() != "awaiting_approval" || recovered.Approval() == nil || *recovered.Approval() != updated {
+		if recovered.retrying || recovered.Kind() != "awaiting_approval" || recovered.Approval() == nil || *recovered.Approval() != approvalStep(updated) {
 			t.Error("polling replaced a pending user decision", recovered)
 		}
 		report(relaysetup.Progress{Stage: relaysetup.StageInstalling})
@@ -101,11 +101,11 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 // of a completed step, independently of the desktop UI.
 func TestSetupStepWireProjection(t *testing.T) {
 	prompt := relaysetup.ConsoleConfirmation{RelayBaseURL: "https://relay.example", ConsoleOrigin: "https://console.example", DeviceName: "Laptop"}
-	approval := relaysetup.DeviceApproval{UserCode: "PAIR", VerificationURL: "https://console.example/approve"}
+	approval := deviceApprovalStep{UserCode: "PAIR", VerificationURL: "https://console.example/approve", GuestAvailable: true}
 	type wireStep struct {
 		Kind              string
 		Prompt            *relaysetup.ConsoleConfirmation
-		Approval          *relaysetup.DeviceApproval
+		Approval          *deviceApprovalStep
 		Retrying          bool
 		LastApprovalLimit relaysetup.ApprovalLimit `json:"last_approval_limit"`
 	}
@@ -114,10 +114,10 @@ func TestSetupStepWireProjection(t *testing.T) {
 		want *wireStep
 	}{
 		{SetupStep{state: confirmConsoleStep(prompt)}, &wireStep{Kind: "confirm_console", Prompt: &prompt}},
-		{SetupStep{state: deviceApprovalStep(approval)}, &wireStep{Kind: "awaiting_approval", Approval: &approval}},
-		{SetupStep{state: deviceApprovalStep(approval), lastApprovalLimit: relaysetup.ApprovalAccountFull},
+		{SetupStep{state: approval}, &wireStep{Kind: "awaiting_approval", Approval: &approval}},
+		{SetupStep{state: approval, lastApprovalLimit: relaysetup.ApprovalAccountFull},
 			&wireStep{Kind: "awaiting_approval", Approval: &approval, LastApprovalLimit: relaysetup.ApprovalAccountFull}},
-		{SetupStep{state: deviceApprovalStep(approval), lastApprovalLimit: relaysetup.ApprovalNodeFull},
+		{SetupStep{state: approval, lastApprovalLimit: relaysetup.ApprovalNodeFull},
 			&wireStep{Kind: "awaiting_approval", Approval: &approval, LastApprovalLimit: relaysetup.ApprovalNodeFull}},
 		{SetupStep{state: stepInstalling, retrying: true}, &wireStep{Kind: "installing", Retrying: true}},
 		{SetupStep{}, nil},

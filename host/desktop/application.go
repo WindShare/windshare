@@ -132,6 +132,7 @@ type Application struct {
 	setupDiagnostics         setupDiagnostics
 	setupRequests            map[string]setupCommand
 	interruptSetup           context.CancelCauseFunc
+	connectAsGuest           func() bool
 	consoleApproval          chan struct{}
 	lifetime                 context.Context
 	cancelLifetime           context.CancelFunc

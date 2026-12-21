@@ -81,7 +81,10 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 	if request.AccessKey != "" {
 		return run.install(ctx, saved, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)
 	}
-	if pending != nil && !request.Anonymous {
+	if request.Anonymous {
+		return run.installGuest(ctx, saved, request.URL)
+	}
+	if pending != nil {
 		if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
 			return Result{}, err
 		}
@@ -93,26 +96,33 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 	if err != nil {
 		return Result{}, err
 	}
-	if request.Anonymous && discovery.Access != "open" {
-		return Result{}, errors.New("relay does not permit guest access")
-	}
 	if discovery.needsEnrollment(request) || request.Installation.Action == RestartInstallation {
 		return run.startEnrollment(ctx, saved, request, discovery, progress)
 	}
-	candidate := relayprofile.Candidate{PublicURL: discovery.RelayURL, Node: discovery.Node, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend}
-	update := relayconfig.Config.RefreshMetadata
-	if request.Anonymous {
-		update = relayconfig.Config.ReplaceIdentity
+	return run.install(ctx, saved, discovery.profile(), relayconfig.Config.RefreshMetadata)
+}
+
+func (d discovery) profile() relayprofile.Candidate {
+	return relayprofile.Candidate{PublicURL: d.RelayURL, Node: d.Node, ConsoleURL: d.ConsoleURL, ManagedTurn: d.ManagedTurn, OfferedFrontend: d.OfferedFrontend}
+}
+
+func (run *Service) installGuest(ctx context.Context, observed Snapshot, address string) (Result, error) {
+	// Public access can change while the browser is open. Refresh the relay's
+	// capabilities without adopting newer local settings as user consent.
+	discovery, err := run.discover(ctx, address)
+	if err != nil {
+		return Result{}, err
 	}
-	return run.install(ctx, saved, candidate, update)
+	if discovery.Access != "open" {
+		return Result{}, errors.New("relay does not permit guest access")
+	}
+	return run.install(ctx, observed, discovery.profile(), relayconfig.Config.ReplaceIdentity)
 }
 
 // A native owner's address-only setup must not silently become a guest
 // installation just because the advertised console was rejected.
 func (d discovery) needsEnrollment(request Request) bool {
 	switch {
-	case request.Anonymous:
-		return false
 	case request.Operation == AuthorizeDevice, request.TrustedConsoleOrigin != "", d.Access != "open":
 		return true
 	default:
@@ -197,6 +207,14 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	}
 	revocationPending := run.retryRevocations(ctx, saved, request) != nil
 	result, err := run.enrollIfCurrent(ctx, pending, progress)
+	if errors.Is(err, errGuestSelected) {
+		result, err = run.installGuest(ctx, saved, pending.RelayURL)
+		run.dependencies.Log.Info("relay_guest_switch", "operation_id", pending.OperationID,
+			"enrollment_id", pending.Enrollment.ID, "settings_changed", errors.Is(err, ErrSettingsChanged), "error", err)
+		if err == nil {
+			return result, nil
+		}
+	}
 	result.RevocationPending = revocationPending
 	return result, err
 }

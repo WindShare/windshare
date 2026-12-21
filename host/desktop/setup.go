@@ -63,7 +63,21 @@ type SetupStep struct {
 type setupStepState interface{ kind() string }
 type setupStatus string
 type confirmConsoleStep relaysetup.ConsoleConfirmation
-type deviceApprovalStep relaysetup.DeviceApproval
+type deviceApprovalStep struct {
+	VerificationURL string                   `json:"verification_url"`
+	UserCode        string                   `json:"user_code"`
+	GuestAvailable  bool                     `json:"guest_available"`
+	ServiceLogin    *relaysetup.ServiceLogin `json:"service_login,omitempty"`
+}
+
+// Keep the live choice out of snapshots. Only the current approval can act
+// on it, even if a client replays an earlier snapshot.
+func approvalStep(approval relaysetup.DeviceApproval) deviceApprovalStep {
+	return deviceApprovalStep{
+		VerificationURL: approval.VerificationURL, UserCode: approval.UserCode,
+		GuestAvailable: approval.ConnectAsGuest != nil, ServiceLogin: approval.ServiceLogin,
+	}
+}
 
 const (
 	stepDiscovering setupStatus = "discovering"
@@ -90,9 +104,9 @@ func (step SetupStep) Prompt() *relaysetup.ConsoleConfirmation {
 	return nil
 }
 
-func (step SetupStep) Approval() *relaysetup.DeviceApproval {
+func (step SetupStep) Approval() *deviceApprovalStep {
 	if approval, ok := step.state.(deviceApprovalStep); ok {
-		return (*relaysetup.DeviceApproval)(&approval)
+		return &approval
 	}
 	return nil
 }
@@ -101,15 +115,14 @@ func (step SetupStep) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Kind              string                          `json:"kind"`
 		Prompt            *relaysetup.ConsoleConfirmation `json:"prompt,omitempty"`
-		Approval          *relaysetup.DeviceApproval      `json:"approval,omitempty"`
+		Approval          *deviceApprovalStep             `json:"approval,omitempty"`
 		Retrying          bool                            `json:"retrying,omitempty"`
 		LastApprovalLimit relaysetup.ApprovalLimit        `json:"last_approval_limit,omitempty"`
 	}{step.Kind(), step.Prompt(), step.Approval(), step.retrying, step.lastApprovalLimit})
 }
 
 type SetupView struct {
-	Step                    SetupStep `json:"step,omitzero"`
-	guestRequested          bool
+	Step                    SetupStep            `json:"step,omitzero"`
 	State                   string               `json:"state"`
 	ID                      string               `json:"id,omitempty"`
 	OperationID             string               `json:"operation_id,omitempty"`
@@ -175,7 +188,7 @@ func (a *Application) configure(request Request) error {
 		RelayURL: input.RelayURL, RelayOperation: input.RelayOperation,
 	}
 	a.setupRequests[input.ID] = setupCommand{input: *input, operationID: request.OperationID}
-	a.startSetupAttemptLocked(*input, stepDiscovering)
+	a.startSetupLocked(*input)
 	return nil
 }
 
@@ -208,7 +221,7 @@ func (input SetupInput) validate() error {
 	return nil
 }
 
-func (a *Application) startSetupAttemptLocked(input SetupInput, step setupStatus) {
+func (a *Application) startSetupLocked(input SetupInput) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	a.interruptSetup = cancel
 	switch input.Action {
@@ -219,9 +232,8 @@ func (a *Application) startSetupAttemptLocked(input SetupInput, step setupStatus
 	case relaysetup.ResumeInstallation:
 		a.setup.State, a.setup.Step = "running", SetupStep{state: stepInstalling}
 	default:
-		a.setup.State, a.setup.Step = "running", SetupStep{state: step}
+		a.setup.State, a.setup.Step = "running", SetupStep{state: stepDiscovering}
 	}
-	// A guest retry shares the setup ID but has its own progress.
 	a.setupDiagnostics = setupDiagnostics{}
 	a.work.Go(func() { a.runSetup(ctx, input) })
 }
@@ -231,6 +243,7 @@ func (a *Application) clearSetupStepLocked() {
 	if kind := a.setup.Step.Kind(); kind != "" {
 		a.setupDiagnostics.lastStep = kind
 	}
+	a.connectAsGuest = nil
 	a.setup.Step = SetupStep{}
 }
 
@@ -240,7 +253,7 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 	if progress.Stage == "frontend_saved" {
 		a.setup.FrontendSaved = true
 	}
-	if a.setup.State != "running" || a.setup.guestRequested {
+	if a.setup.State != "running" || (a.setup.Step.state == stepGuest && progress.Stage != relaysetup.StageInstalling) {
 		return
 	}
 	if progress.Stage != "" {
@@ -249,8 +262,10 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 	switch {
 	case progress.Approval != nil:
 		// Account lookup may finish while the console is unreachable.
-		a.setup.Step.state = deviceApprovalStep(*progress.Approval)
+		a.connectAsGuest = progress.Approval.ConnectAsGuest
+		a.setup.Step.state = approvalStep(*progress.Approval)
 	case progress.Stage == relaysetup.StageInstalling:
+		a.connectAsGuest = nil
 		a.setup.Step = SetupStep{state: stepInstalling}
 	case progress.PollingChange != "" || progress.ApprovalLimitNotice != "":
 		if progress.PollingChange != "" {
@@ -270,29 +285,15 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	result, err := a.deps.setup(ctx, input, a.reportSetupProgress)
 	preferences, preferencesErr := a.deps.load()
 	a.mu.Lock()
-	guestRequested := a.setup.guestRequested
-	a.setup.guestRequested = false
-	ownerCommitted := err == nil && result.RelaySaved
-	if guestRequested && ownerCommitted {
-		a.deps.log("host.setup_guest_superseded", map[string]any{"setup_id": a.setup.ID, "operation_id": a.setup.OperationID, "relay_origin": endpointOrigin(result.RelayURL)})
-	}
-	if guestRequested && !ownerCommitted && !a.closing && !errors.Is(err, relaysetup.ErrCancellationUnconfirmed) {
-		a.setup.RevocationPending = result.RevocationPending || errors.Is(err, relaysetup.ErrRevocationPending)
-		input.Anonymous = true
-		input.InstallationDecision = relaysetup.InstallationDecision{}
-		input.FrontURL = ""
-		a.startSetupAttemptLocked(input, stepGuest)
-		a.mu.Unlock()
-		return
-	}
+	defer a.mu.Unlock()
 	if preferencesErr == nil {
 		a.preferences = preferences.Preferences(a.deps.defaultFrontend)
 	}
 	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.RelayRemoved = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.RelayRemoved
 	a.setup.RelayURL = result.RelayURL
-	// A failed guest fallback may not have reached the previous cleanup.
-	a.setup.RevocationPending = result.RevocationPending || (err != nil && a.setup.RevocationPending)
+	a.setup.RevocationPending = result.RevocationPending
 	// A late cancellation cannot roll back a committed local change.
+	committed := err == nil && result.RelaySaved
 	cancelled := a.setup.State == "cancelling" || a.closing
 	if input.Action == relaysetup.AbandonInstallation {
 		// A stale attempt must report its own failure, never a successful discard.
@@ -301,8 +302,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.interruptSetup(nil)
 	a.interruptSetup = nil
 	a.clearSetupStepLocked()
-	defer a.mu.Unlock()
-	if cancelled && !ownerCommitted && !errors.Is(err, relaysetup.ErrRevocationPending) && !errors.Is(err, relaysetup.ErrCancellationUnconfirmed) {
+	if cancelled && !committed && !errors.Is(err, relaysetup.ErrRevocationPending) && !errors.Is(err, relaysetup.ErrCancellationUnconfirmed) {
 		a.setup.State = "cancelled"
 		a.logSetupResult("host.setup_cancelled")
 		a.snapshotLocked()
@@ -381,15 +381,19 @@ func (a *Application) guestSetup(id string) error {
 	}
 	// Late, duplicate, or replayed guest opt-ins for a setup that already switched
 	// to guest access or left the running approval phase are idempotent no-ops.
-	if a.setup.State != "running" || a.setup.guestRequested || a.setup.Step.state == stepGuest {
+	if a.setup.State != "running" || a.setup.Step.state == stepGuest {
 		return nil
 	}
-	if approval := a.setup.Step.Approval(); approval == nil || !approval.GuestAvailable {
+	if a.setup.Step.Approval() == nil || a.connectAsGuest == nil {
 		return errors.New("no guest approval is pending")
 	}
-	a.setup.guestRequested = true
+	if !a.connectAsGuest() {
+		a.deps.log("host.setup_guest_superseded", map[string]any{"setup_id": id, "operation_id": a.setup.OperationID, "relay_origin": endpointOrigin(a.setup.RelayURL)})
+		return nil
+	}
+	a.connectAsGuest = nil
 	a.setup.Step = SetupStep{state: stepGuest}
-	a.interruptSetup(context.Canceled)
+	a.setupDiagnostics = setupDiagnostics{}
 	return nil
 }
 
@@ -411,7 +415,6 @@ func (a *Application) stopSetupLocked(cause error) {
 	if a.setup.State != "running" {
 		return
 	}
-	a.setup.guestRequested = false
 	a.setup.State = "cancelling"
 	a.clearSetupStepLocked()
 	a.interruptSetup(cause)

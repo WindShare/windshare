@@ -201,7 +201,7 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 				t.Error("guest retry overwrote committed owner credential")
 			}
 			progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
-				GuestAvailable:  true,
+				ConnectAsGuest:  func() bool { return false },
 				VerificationURL: "https://console.example/approve",
 				UserCode:        "ABCD-EFGH",
 			}})
@@ -245,22 +245,19 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 			return start(ctx, request)
 		}
 		approvalReady := make(chan struct{})
-		var anonymousSeen atomic.Bool
+		chosen := make(chan struct{})
 		a.deps.setup = func(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
-			if !input.Anonymous {
-				progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
-					GuestAvailable:  true,
-					VerificationURL: "https://console.example/approve",
-					UserCode:        "ABCD-EFGH",
-				}})
-				close(approvalReady)
-				<-ctx.Done()
-				return SetupResult{RelayURL: input.RelayURL}, ctx.Err()
+			progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
+				ConnectAsGuest:  func() bool { close(chosen); return true },
+				VerificationURL: "https://console.example/approve",
+				UserCode:        "ABCD-EFGH",
+			}})
+			close(approvalReady)
+			select {
+			case <-ctx.Done():
+				return SetupResult{}, ctx.Err()
+			case <-chosen:
 			}
-			if input.FrontURL != "" {
-				t.Errorf("guest retry re-sent front_url: %q", input.FrontURL)
-			}
-			anonymousSeen.Store(true)
 			saved.Store(true)
 			return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
 		}
@@ -278,8 +275,8 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 		a.work.Wait()
 
 		view := a.snapshot().Setup
-		if view.State != "finished" || !view.RelaySaved || !anonymousSeen.Load() || starts.Load() != 1 {
-			t.Fatalf("guest opt-in did not complete cleanly: setup=%+v anon=%v starts=%d", view, anonymousSeen.Load(), starts.Load())
+		if view.State != "finished" || !view.RelaySaved || starts.Load() != 1 {
+			t.Fatalf("guest opt-in did not complete cleanly: setup=%+v starts=%d", view, starts.Load())
 		}
 	})
 
@@ -291,7 +288,7 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 		var racePending atomic.Bool
 		a.deps.setup = func(_ context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
 			progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
-				GuestAvailable:  true,
+				ConnectAsGuest:  func() bool { return false },
 				VerificationURL: "https://console.example/approve",
 				UserCode:        "ABCD-EFGH",
 			}})
@@ -328,23 +325,22 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 	t.Run("duplicate_and_replayed_requests_are_idempotent", func(t *testing.T) {
 		a, _, _ := fixture(t)
 		approvalReady, guestStarted, releaseGuest := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		releaseOwner := make(chan struct{})
+		chosen := make(chan struct{})
 		var emitStaleProgress func(relaysetup.Progress)
-		var anonymousCalls atomic.Int32
+		var guestCalls atomic.Int32
 		a.deps.setup = func(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
-			if !input.Anonymous {
-				emitStaleProgress = progress
-				progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
-					GuestAvailable:  true,
-					VerificationURL: "https://console.example/approve",
-					UserCode:        "ABCD-EFGH",
-				}})
-				close(approvalReady)
-				<-ctx.Done()
-				<-releaseOwner
-				return SetupResult{RelayURL: input.RelayURL}, ctx.Err()
+			emitStaleProgress = progress
+			progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
+				ConnectAsGuest:  func() bool { guestCalls.Add(1); close(chosen); return true },
+				VerificationURL: "https://console.example/approve",
+				UserCode:        "ABCD-EFGH",
+			}})
+			close(approvalReady)
+			select {
+			case <-ctx.Done():
+				return SetupResult{}, ctx.Err()
+			case <-chosen:
 			}
-			anonymousCalls.Add(1)
 			close(guestStarted)
 			<-releaseGuest
 			return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
@@ -362,19 +358,18 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 		}
 		// Stale progress emitted while unwinding owner approval must not re-expose approval state.
 		emitStaleProgress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
-			GuestAvailable:  true,
+			ConnectAsGuest:  func() bool { return false },
 			VerificationURL: "https://console.example/approve",
 			UserCode:        "ABCD-EFGH",
 		}})
 		if view := a.snapshot().Setup; view.Step.Approval() != nil {
 			t.Fatalf("stale progress restored approval after guest_setup: %+v", view)
 		}
-		// Replay/double-click while guestRequested is set must succeed idempotently.
+		// Replaying a click must never invoke the choice twice.
 		if reply := a.execute(Request{Command: "guest_setup", SetupID: req.Setup.ID}); reply.Error != nil {
-			t.Fatalf("duplicate guest_setup during guestRequested failed: %+v", reply.Error)
+			t.Fatalf("duplicate guest_setup during guest transition failed: %+v", reply.Error)
 		}
 
-		close(releaseOwner)
 		<-guestStarted
 		// Replay while anonymous stage is running must also succeed idempotently.
 		if reply := a.execute(Request{Command: "guest_setup", SetupID: req.Setup.ID}); reply.Error != nil {
@@ -384,8 +379,8 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 		close(releaseGuest)
 		a.work.Wait()
 		before := a.snapshot()
-		if before.Setup.State != "finished" || anonymousCalls.Load() != 1 {
-			t.Fatalf("guest setup did not finish once: setup=%+v calls=%d", before.Setup, anonymousCalls.Load())
+		if before.Setup.State != "finished" || guestCalls.Load() != 1 {
+			t.Fatalf("guest setup did not finish once: setup=%+v calls=%d", before.Setup, guestCalls.Load())
 		}
 		// Late replay after completion must be a no-op with unchanged revision.
 		reply := a.execute(Request{Command: "guest_setup", SetupID: req.Setup.ID})
@@ -420,7 +415,6 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 		entered, release := make(chan struct{}), make(chan struct{})
 		a.deps.setup = func(_ context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
 			progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{
-				GuestAvailable:  false,
 				VerificationURL: "https://console.example/approve",
 				UserCode:        "PRIV-CODE",
 			}})
@@ -434,7 +428,7 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 			t.Fatal(reply.Error)
 		}
 		<-entered
-		// Private relay approval (GuestAvailable == false) must reject guest_setup while running.
+		// Private approvals must reject a guest switch while running.
 		if reply := a.execute(Request{Command: "guest_setup", SetupID: req.Setup.ID}); reply.Error == nil {
 			t.Fatal("private relay accepted guest_setup while running")
 		}

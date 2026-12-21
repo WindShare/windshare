@@ -135,7 +135,15 @@ func TestNativeOwnerEnrollmentAndGuestCancellation(t *testing.T) {
 			}
 		})})
 	request := Request{URL: address, Operation: AddProfile, DeviceName: "laptop"}
-	if _, err := service.Run(t.Context(), request, nil); err != nil {
+	var chooseGuest func() bool
+	if _, err := service.Run(t.Context(), request, func(p Progress) {
+		if p.Approval != nil {
+			chooseGuest = p.Approval.ConnectAsGuest
+		}
+		if p.Stage == StageInstalling && (chooseGuest == nil || chooseGuest()) {
+			t.Fatal("a stale guest click interrupted an already claimed credential")
+		}
+	}); err != nil {
 		t.Fatal(err)
 	}
 	owned, err := store.Load()
@@ -145,7 +153,7 @@ func TestNativeOwnerEnrollmentAndGuestCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	_, err = service.Run(ctx, request, func(p Progress) {
-		if p.Approval != nil && p.Approval.GuestAvailable {
+		if p.Approval != nil && p.Approval.ConnectAsGuest != nil {
 			cancel()
 		}
 	})

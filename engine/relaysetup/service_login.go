@@ -132,16 +132,37 @@ func (pending *browserPairing) serviceLogin(invitation string) (*ServiceLogin, e
 	return &ServiceLogin{Status: LoginAvailable, URL: page.String(), Host: page.Host}, nil
 }
 
+func (run *Service) awaitApproval(ctx context.Context, pending *browserPairing, progress func(Progress)) (*installationRecord, error) {
+	if !pending.GuestAvailable {
+		return run.pollApproval(ctx, pending, nil, progress)
+	}
+	// A guest choice can stop an in-flight claim, but must leave the parent
+	// available for rediscovery and the version-checked local commit.
+	polling, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	chooseGuest := func() bool {
+		stop(errGuestSelected)
+		return errors.Is(context.Cause(polling), errGuestSelected)
+	}
+	claimed, err := run.pollApproval(polling, pending, chooseGuest, progress)
+	// A durable claim wins a simultaneous click. Its confirmation must run
+	// under the original setup context, independent of the expired prompt.
+	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(polling), errGuestSelected) {
+		return nil, errGuestSelected
+	}
+	return claimed, err
+}
+
 // Only public delegations need DNS screening. The owner can approve the
 // device immediately, even while that check is pending.
-func (run *Service) awaitApproval(ctx context.Context, pending *browserPairing, progress func(Progress)) (*installationRecord, error) {
+func (run *Service) pollApproval(ctx context.Context, pending *browserPairing, chooseGuest func() bool, progress func(Progress)) (*installationRecord, error) {
 	enrolled := pending.Enrollment
 	approval := func(login *ServiceLogin) Progress {
 		return Progress{
 			Stage: "approval_required", OperationID: pending.OperationID, EnrollmentID: enrolled.ID,
 			Approval: &DeviceApproval{
 				VerificationURL: enrolled.VerificationURL, UserCode: enrolled.UserCode,
-				GuestAvailable: pending.GuestAvailable, ServiceLogin: login,
+				ConnectAsGuest: chooseGuest, ServiceLogin: login,
 			},
 		}
 	}

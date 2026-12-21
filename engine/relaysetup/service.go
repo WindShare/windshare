@@ -104,10 +104,12 @@ const StageInstalling = "installing"
 // DeviceApproval is a user decision, independent of polling and transport
 // progress. Each client owns the gesture that may launch a browser.
 type DeviceApproval struct {
-	VerificationURL string        `json:"verification_url"`
-	UserCode        string        `json:"user_code"`
-	GuestAvailable  bool          `json:"guest_available"`
-	ServiceLogin    *ServiceLogin `json:"service_login,omitempty"`
+	VerificationURL string `json:"verification_url"`
+	UserCode        string `json:"user_code"`
+	// Choosing guest interrupts only this browser approval. A late choice
+	// returns false once a credential owns the installation.
+	ConnectAsGuest func() bool   `json:"-"`
+	ServiceLogin   *ServiceLogin `json:"service_login,omitempty"`
 }
 
 func (Progress) EngineEvent() {}
