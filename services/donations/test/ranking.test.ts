@@ -137,12 +137,18 @@ describe('top supporters ranking semantics', () => {
     expect(key('Ａlice 👩‍💻  ' + england)).toBe(key('alice 👩‍💻 ' + england))
   })
 
-  it('keeps one adjacent ideograph selector without validating glyph registration', () => {
+  it('gives ideograph variants a single slot and preserves the winning display name', () => {
     const key = normalizeSupporterNameKey
-    expect(key('葛\u{E0100}野')).not.toBe(key('葛\u{E0101}野'))
-    expect(key('神\uFE00')).not.toBe(key('神'))
+    expect(key('葛\u{E0100}野')).toBe(key('葛\u{E0101}野'))
+    expect(key('神\uFE00')).toBe(key('神'))
     expect(key('葛\u2063\u{E0100}野')).toBe(key('葛野'))
-    expect(key('葛\u{E0100}\u{E0101}野')).toBe(key('葛\u{E0100}野'))
+    const winner = makeEntry({ id: 'winner', displayName: '阿明\uFE0F', amountMinor: 4000 })
+    expect(selectTopSupporters([
+      makeEntry({ id: 'first', displayName: '阿明', amountMinor: 3000 }),
+      winner,
+      makeEntry({ id: 'last', displayName: '阿明\u{E01EF}', amountMinor: 2000 }),
+    ])).toEqual([winner])
+    expect(winner.displayName).toBe('阿明\uFE0F')
   })
 
   it('ignores standalone formatting and join controls outside emoji in the ranking key only', () => {

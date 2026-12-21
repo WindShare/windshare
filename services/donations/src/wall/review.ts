@@ -5,55 +5,34 @@ import {
   type TextReviewReason,
 } from '../model'
 import { sanitizePlainText, truncateForDisplay } from '../sanitize'
-import { containsLink, isKnownDomainSuffix } from './links'
-import { foldWidth } from './text'
+import { containsMobile, inspectEmails } from './contacts'
+import { containsLink } from './links'
 
-// Two labels establish contact evidence. Keep subsequent sentence punctuation
-// outside the address so masking it can't hide an independent link.
-const EMAIL_CANDIDATE = /[a-z0-9._%+-]{1,64}\s*@\s*[a-z0-9-]{1,63}\s*[.。]\s*[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*/gi
-const WORD_AFTER_MENTION = /\s@[a-z0-9-]+[.。]\s+(\S+)$/i
+const IGNORABLES = /\p{Default_Ignorable_Code_Point}/gu
+const NUMBER_MARKER = /\p{Other_Number}/u
 
-// Only allow separators at group boundaries to avoid joining unrelated digits.
-const MOBILE_SEPARATOR = String.raw`\s*(?:[.\p{Dash}]\s*)?`
-const MAINLAND_MOBILE = new RegExp(
-  String.raw`(?<!\d)(?:\+86${MOBILE_SEPARATOR})?1[3-9]\d(?:${MOBILE_SEPARATOR}\d{4}){2}(?!\d)`,
-  'u',
-)
-
-// "Thanks @Alice. Great work!" resembles a spaced email. Leave prose and
-// independent links visible, but keep contact evidence for a multi-label domain.
-function maskEmail(candidate: string): string {
-  const word = WORD_AFTER_MENTION.exec(candidate)?.[1]
-  if (!word || isKnownDomainSuffix(word)) return ' '
-  return word.includes('.') ? word : candidate
-}
-
-function reviewText(text: string): string {
-  return foldWidth(text.replace(/\p{Default_Ignorable_Code_Point}/gu, ''))
-}
-
-function contactStartsInPrefix(text: string, prefixLength: number): boolean {
-  const phone = text.search(MAINLAND_MOBILE)
-  if (phone >= 0 && phone < prefixLength) return true
-  for (const match of text.matchAll(EMAIL_CANDIDATE)) {
-    if (match.index >= prefixLength) break
-    if (maskEmail(match[0]) !== match[0]) return true
-  }
-  return false
+function preserveNumberMarkers(text: string): string {
+  return text.replace(/[^\p{Other_Number}]+/gu, run => run.normalize('NFKC'))
 }
 
 function reviewField(full: string | null, display: string | null): TextReviewReason | null {
   if (full === null || display === null) return null
-  const visible = reviewText(display)
-  // A separate link takes priority over an email's own domain.
-  const outsideEmails = visible.replace(EMAIL_CANDIDATE, maskEmail)
-  if (containsLink(outsideEmails)) return 'url_detected'
-  if (outsideEmails !== visible || MAINLAND_MOBILE.test(visible)) return 'pii_detected'
+  const visible = display.replace(IGNORABLES, '')
+  const text = full === display ? visible : full.replace(IGNORABLES, '')
 
-  // A clipped phone or email can expose most of a contact. Ignore anything
-  // wholly beyond the cutoff, comparing offsets in the same normalized form.
-  if (full !== display && contactStartsInPrefix(reviewText(full), visible.length)) return 'pii_detected'
-  return null
+  // Compatibility folding can expand or shrink text. Compare offsets only
+  // between a prefix and a full field normalized the same way.
+  const foldedVisible = visible.normalize('NFKC')
+  const foldedText = text === visible ? foldedVisible : text.normalize('NFKC')
+  const { hasEmail, outsideEmails } = inspectEmails(foldedVisible, foldedText)
+  if (containsLink(outsideEmails)) return 'url_detected'
+  if (hasEmail || containsMobile(foldedVisible, foldedText)) return 'pii_detected'
+
+  // A list marker like ① can otherwise turn an adjacent phone into 12 digits.
+  if (!NUMBER_MARKER.test(text)) return null
+  const prefix = preserveNumberMarkers(visible)
+  const originalMarkers = text === visible ? prefix : preserveNumberMarkers(text)
+  return containsMobile(prefix, originalMarkers) ? 'pii_detected' : null
 }
 
 export function preparePublicSubmission(

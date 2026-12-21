@@ -5,8 +5,7 @@ export function stripJoinControls(value: string): string {
   return JOIN_CONTROLS.reduce((text, mark) => text.replaceAll(mark, ''), value)
 }
 
-// Whole-string NFKC would merge names like 阿明² and 阿明2, and turn a list
-// marker like ① into a digit adjoining a phone number.
+// Whole-string NFKC would merge distinct supporter names like 阿明² and 阿明2.
 const WIDTH_FORMS = /[\uFF01-\uFFEE]+/gu
 
 export function foldWidth(value: string): string {

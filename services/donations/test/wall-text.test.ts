@@ -67,7 +67,8 @@ describe('public wall text', () => {
       'Node.js / Vue.js', 'John.Doe', 'WindShare v1.0', 'README.md', 'Alice.Dev', 'Artist.me',
       'ASP.NET/React+C#12', 'Socket.IO/Node.js', 'WindShare.app？Mac 也能用吗',
       '/Applications/WindShare.app/Contents/MacOS', 'example.net', 'example.app/download',
-      'example.net/api#12', 'example.io/report.pdf', 'example.dev/theme/app.css',
+      'example.net/api#12', 'example.dev/theme/app.css', 'example.io/report.pdfx',
+      'example.net/docs/Node.js',
     ]) {
       expect(classify(text, null), text).toEqual({ kind: 'published' })
       expect(classify(null, text), text).toEqual({ kind: 'published' })
@@ -78,6 +79,8 @@ describe('public wall text', () => {
     for (const text of [
       'https://example.app/download', 'www.socket.io/React', 'https://asp.net/React/C#12',
       'promo.example.dev', 'example.io:8080', 'Alice.Dev?ref=test', 'Ａｌｉｃｅ．Ｄｅｖ？ref=wall',
+      'example.io/report.pdf', 'example.net/install.zip', 'Alice.Dev/files/Win.ZIP#v2',
+      '下载 example.app/bin/tool.dmg。', 'example.me/更新/说明.pdf', 'example.ai/install.zip',
       'ASP.NET/React+C#12?ref=wall', 'ASP.NET/C# 和 example.com', 'Socket.IO/React t.me/channel',
     ]) {
       const pending = { kind: 'pending_review', reason: 'url_detected' }
@@ -96,6 +99,9 @@ describe('public wall text', () => {
       '联系电话①138 1234 5678', '手机：＋８６13812345678', '13812345678②',
       '①138\u200D12345678', '①１３８１２３４５６７８', '＋８６１３８１２３４５６７８',
       'ａｌｉｃｅ＠ｅｘａｍｐｌｅ．ｃｏｍ', 'alice＠example.com', 'alice@ma\u200Dil.example.com',
+      '①③⑧①②③④⑤⑥⑦⑧', '𝟙𝟛𝟠 𝟙𝟚𝟛𝟜 𝟝𝟞𝟟𝟠', '138﹒1234﹒5678',
+      '①138﹒1234﹒5678', '①𝟙𝟛𝟠 𝟙𝟚𝟛𝟜 𝟝𝟞𝟟𝟠',
+      'alice﹫example.net', 'alice﹫example.com', 'alice@example﹒org',
     ]) {
       const pending = { kind: 'pending_review', reason: 'pii_detected' }
       expect(classify(text, null), text).toEqual(pending)
@@ -113,6 +119,10 @@ describe('public wall text', () => {
       'alice @example.com', 'alice@ example.com', 'alice @ example.net', 'alice @example. com',
       'alice@example .com', 'alice @ 163 。 com', 'alice＠mail . example.com', 'a+b @ example . org',
       'Alice @Example. Com!', 'contact @example. net thanks', 'alice @example. uk!', 'alice @example. uk thank you',
+      'alice @example. ai', 'alice @example. edu', 'alice @example. jp', 'alice @example. de',
+      'alice @example. tech', 'alice @example. education', 'alice @ example. edu', 'alice @example . edu',
+      'Alice @Example. Com Thanks!', 'thanks @example. edu', 'Thanks @Alice. alice@example.com',
+      'Thanks @Alice. bob @example. ai', 'alice @mail. Example.edu',
     ]) {
       expect(preparePublicSubmission(text, null), text).toMatchObject({ displayName: text, reviewReason: 'pii_detected' })
       expect(preparePublicSubmission(null, text), text).toMatchObject({ message: text, reviewReason: 'pii_detected' })
@@ -127,7 +137,10 @@ describe('public wall text', () => {
   })
 
   it('keeps a sentence following a mention separate from an email domain', () => {
-    for (const text of ['Thanks @Alice. Great work!', 'Thanks @WindShare. Love it!', 'thanks @bob. well done!']) {
+    for (const text of [
+      'Thanks @Alice. Great work!', 'Thanks @WindShare. Love it!', 'thanks @bob. well done!',
+      'Thanks @Alice. Cheers.', 'Thanks @Alice. awesome', 'Thank you @Bob. So helpful!', 'Kudos @Alice. Thanks!',
+    ]) {
       expect(classify(null, text), text).toEqual({ kind: 'published' })
       expect(classify(text, null), text).toEqual({ kind: 'published' })
     }
@@ -147,7 +160,7 @@ describe('public wall text', () => {
       'alice@example.com。t.me/group', 'alice@example。com。https://example.test',
       'alice @ example . com。t.me/group', 'alice @ example.com. https://example.test',
       'Thanks @Alice. t.me', 'Thanks @Alice. example.org', 'Thanks @Alice. https://example.test',
-      'Thanks @Alice. t.me/group', '138.1234.5678 example.org',
+      'Thanks @Alice. t.me/group', '138.1234.5678 example.org', 'alice﹫example.com example.io/x.pdf',
     ]) {
       expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     }
@@ -240,6 +253,10 @@ describe('public wall text', () => {
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 13), contact: 'alice@example。com', shown: 'alice@example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 11), contact: '138.1234.5678', shown: '138.1234.56' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 15), contact: 'alice\n@ example . com', shown: 'alice @ example' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 14), contact: 'alice @example. edu', shown: 'alice @example' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 10), contact: '①③⑧①②③④⑤⑥⑦⑧', shown: '①③⑧①②③④⑤⑥⑦' },
+      { prefix: '…' + '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 2), contact: 'a﹫example.net', shown: 'a' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 5) + '①', contact: '𝟙𝟛𝟠𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠', shown: '𝟙𝟛𝟠𝟙' },
     ]
     for (const [index, { prefix, contact, shown }] of samples.entries()) {
       const input = toAfdianCommitInput({
@@ -264,10 +281,10 @@ describe('public wall text', () => {
     const name = '👩‍💻' + '赞'.repeat(19) + '13812345678'
     expect(classify(name, '谢谢')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
     expect(classify(name, 'example.com')).toEqual({ kind: 'pending_review', reason: 'url_detected' })
-    const visible = '谢'.repeat(MAX_MESSAGE_CODEPOINTS)
+    const visible = '𝐀' + '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 1)
     for (const tail of [
       '13812345678', '138  1234‑5678', '138.1234.5678', 'bob@example.cn', 'bob@example。cn',
-      'bob @ example . cn', 'https://example.com', '谢谢',
+      'bob @ example . cn', 'https://example.com', '谢谢', 'alice @example. edu', '𝟙𝟛𝟠𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠',
     ]) {
       expect(preparePublicSubmission(null, visible + tail)).toMatchObject({ message: visible, reviewReason: null })
     }

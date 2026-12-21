@@ -7,7 +7,7 @@ import {
 import { foldWidth } from './text'
 
 const MAX_RANKABLE_MINOR_DIGITS = 4
-const RANKING_RULE_VERSION = 6
+const RANKING_RULE_VERSION = 7
 
 // Fixed reference micro-USD per 1 major currency unit, used solely to establish a
 // stable cross-currency ordering for Top Supporters without rewriting original amounts.
@@ -74,16 +74,20 @@ export function computeComparableUsdScore(
   return BigInt(amountMinor) * microUsdPerMajor * scale
 }
 
-// Preserve whole emoji and ideograph variants without tracking a glyph registry.
-// Stray invisible marks shouldn't give an otherwise identical name another slot.
+const HAS_IGNORABLE = /\p{Default_Ignorable_Code_Point}/u
+// Only complete emoji keep their formatting in the key. A font's support
+// for an ideograph variant should never decide how many slots a name gets.
 const NAME_FORMATTING = new RegExp(
-  String.raw`(\p{Emoji_Presentation}\uFE0E|\p{RGI_Emoji}|\p{Unified_Ideograph}\p{Variation_Selector})|\p{Default_Ignorable_Code_Point}`,
+  String.raw`(\p{Emoji_Presentation}\uFE0E|\p{RGI_Emoji})|\p{Default_Ignorable_Code_Point}`,
   'gv',
 )
 
 export function normalizeSupporterNameKey(displayName: string | null): string | null {
   if (displayName === null) return null
-  const key = foldWidth(displayName.replace(NAME_FORMATTING, '$1'))
+  const name = HAS_IGNORABLE.test(displayName)
+    ? displayName.replace(NAME_FORMATTING, '$1')
+    : displayName
+  const key = foldWidth(name)
     .normalize('NFC')
     .trim()
     .replace(/\s+/g, ' ')

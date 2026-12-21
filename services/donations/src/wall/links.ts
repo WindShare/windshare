@@ -5,15 +5,11 @@ const BARE_SUFFIXES = new Set([
   'biz', 'cc', 'cn', 'co', 'com', 'gg', 'info', 'link', 'ly',
   'online', 'org', 'shop', 'site', 'top', 'uk', 'vip', 'xyz',
 ])
-// Slashes and fragments are common in software names and technical discussions.
-// For ambiguous domains require a subdomain, port or explicit query parameter.
+// A slash alone can separate two technologies. Limit file evidence to
+// documents, archives and installers so names like Socket.IO/Node.js stay public.
 const AMBIGUOUS_SUFFIXES = new Set(['app', 'dev', 'io', 'me', 'net'])
 const PORT_OR_QUERY = /^(?::\d|(?:\/[^\s?]*)?\?[^\s?#=]+=)/
-
-export function isKnownDomainSuffix(label: string): boolean {
-  const suffix = label.toLowerCase()
-  return BARE_SUFFIXES.has(suffix) || AMBIGUOUS_SUFFIXES.has(suffix)
-}
+const DOWNLOAD_PATH = /^\/[^\s?#]*\.(?:pdf|zip|7z|rar|tar|gz|xz|exe|msi|dmg|pkg|apk|deb|rpm|appimage)\b/i
 
 export function containsLink(text: string): boolean {
   if (LINK_PREFIX.test(text) || SHORT_LINK.test(text)) return true
@@ -22,9 +18,10 @@ export function containsLink(text: string): boolean {
     if (!suffix) continue
     const ending = suffix.toLowerCase()
     if (BARE_SUFFIXES.has(ending)) return true
+    const tail = text.slice(match.index + host.length)
+    if (DOWNLOAD_PATH.test(tail)) return true
     if (!AMBIGUOUS_SUFFIXES.has(ending)) continue
-    if (host.indexOf('.') !== host.lastIndexOf('.')) return true
-    if (PORT_OR_QUERY.test(text.slice(match.index + host.length))) return true
+    if (host.indexOf('.') !== host.lastIndexOf('.') || PORT_OR_QUERY.test(tail)) return true
   }
   return false
 }
