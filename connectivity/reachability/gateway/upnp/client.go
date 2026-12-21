@@ -46,7 +46,9 @@ func (u *Client) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	if err != nil {
 		return r.Failed(err)
 	}
-	result, _ := u.install(ctx, request, external)
+	plan := reservationPlan{request: request}
+	result, _ := u.install(ctx, &plan, external)
+	result.RejectedPorts = plan.rejected
 	return result
 }
 

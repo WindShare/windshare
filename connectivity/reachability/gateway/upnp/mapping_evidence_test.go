@@ -395,7 +395,7 @@ func TestRollbackMustProveAbsenceToDiscardLifetime(t *testing.T) {
 				}
 				return successfulMapping(req), nil
 			}}
-			result, fallback := client.install(t.Context(), request(), netip.MustParseAddr("8.8.8.8"))
+			result, fallback := client.install(t.Context(), &reservationPlan{request: request()}, netip.MustParseAddr("8.8.8.8"))
 			if result.Status != r.LeaseLost || !errors.Is(result.Err, r.ErrLeaseLost) ||
 				(result.Outstanding == nil) != tc.absent || (fallback == tryNextService) != tc.absent {
 				t.Fatal(result, fallback)

@@ -59,9 +59,10 @@ func gatewayCandidates(gateways []Gateway) []gatewayCandidate {
 // hands the remaining time to a surviving owner. Deferred groups can
 // start a new window once their holds lift.
 type creationTarget struct {
-	gateway      *gatewayCandidate
-	deferred     []RouterGroup
-	continuation *RouterBatch
+	gateway       *gatewayCandidate
+	deferred      []RouterGroup
+	continuation  *RouterBatch
+	excludedPorts []ServicePort
 }
 
 type creationPlan struct {
@@ -149,19 +150,17 @@ type routerHolds map[holdKey]creationHold
 // other local listener that would request the same external port on this route.
 type holdKey struct {
 	resourceKey
-	externalPort uint16
+	ServicePort
 }
 
-func (target holdKey) blocks(key resourceKey) bool {
-	return target.resourceKey == key || (target.externalPort != 0 &&
-		target.externalPort == key.endpoint.Local.Port() &&
-		target.endpoint.Protocol == key.endpoint.Protocol &&
-		target.endpoint.Local.Addr().Is4() == key.endpoint.Local.Addr().Is4())
+func (target holdKey) affects(key resourceKey) bool {
+	return (target.ServiceID == "" && target.resourceKey == key) ||
+		(target.ExternalPort == key.endpoint.Local.Port() && target.sameTransport(key))
 }
 
 func (records routerHolds) blocked(key resourceKey) bool {
 	for target := range records {
-		if target.blocks(key) {
+		if target.ServiceID == "" && target.affects(key) {
 			return true
 		}
 	}
@@ -228,6 +227,8 @@ func (holds creationHolds) put(key holdKey, group RouterGroup, hold creationHold
 		router := key.router(addr)
 		if holds[router] == nil {
 			holds[router] = make(routerHolds)
+		} else if hold.rejectedBy != nil && holds[router].rejected(key.resourceKey, key.ServicePort) {
+			continue
 		}
 		holds[router][key] = hold
 	}
@@ -253,8 +254,8 @@ func (holds creationHolds) recordConstraints(key resourceKey, group RouterGroup,
 	if result.Outstanding != nil {
 		kind, delay = holds.record(key, group, now, requested, *result.Outstanding)
 	}
-	if conflict := result.Conflict; conflict != nil {
-		target := holdKey{resourceKey: key, externalPort: conflict.ExternalPort}
+	if conflict := result.DisputedPort; conflict != nil {
+		target := holdKey{resourceKey: key, ServicePort: ServicePort{ExternalPort: conflict.ExternalPort}}
 		holds.put(target, group, creationHold{checkAfter: now.Add(requested), checkAbsent: conflict.CheckAbsent})
 		return "lease-port-conflict", max(delay, requested)
 	}
@@ -286,7 +287,9 @@ func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (c
 			target.continuation = nil
 		}
 		if target.eligible(excluded) {
-			return *target, excluded
+			admitted := *target
+			admitted.excludedPorts = a.holds[key.router(target.gateway.router)].excludedPorts(key)
+			return admitted, excluded
 		}
 	}
 	return creationTarget{}, nil
@@ -307,6 +310,7 @@ func (t creationTarget) create(ctx context.Context, request Request, excluded []
 	var batch creationBatch
 	dynamic, ok := t.gateway.Gateway.(multiRouterGateway)
 	if !ok {
+		request.ExcludedPorts = t.excludedPorts
 		return t.gateway.Create(ctx, request), batch
 	}
 	groups := t.deferred
@@ -365,7 +369,7 @@ func (result gatewayResult) routers() RouterGroup {
 }
 
 func (result gatewayResult) constrainsCreation() bool {
-	return result.Outstanding != nil || result.Conflict != nil
+	return result.Outstanding != nil || result.DisputedPort != nil
 }
 
 // Evidence restricts when another write is safe. The operation that failed

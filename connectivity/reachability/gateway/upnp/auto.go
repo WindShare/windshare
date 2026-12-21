@@ -56,21 +56,29 @@ func (a *Auto) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	operation, cancel := context.WithTimeout(ctx, r.DefaultOperationTimeout)
 	defer cancel()
 	selection := a.selection(operation, candidates, request)
+	plan := reservationPlan{request: request}
+	result := selection.install(operation, &plan)
+	result.RejectedPorts = plan.rejected
+	return result
+}
+
+func (s *upnpSelection) install(operation context.Context, plan *reservationPlan) r.LeaseResult {
+	request, candidates := s.request, s.candidates
 	var last error
 	for {
-		result, err := selection.next(operation)
+		result, err := s.next(operation)
 		if err != nil {
-			return r.Failed(selection.failure(operation, last, err))
+			return r.Failed(s.failure(operation, last, err))
 		}
 		if result.err != nil {
 			if err := operation.Err(); err != nil {
 				return r.Failed(err)
 			}
-			last = selection.rejectProbe(result)
+			last = s.rejectProbe(result)
 			continue
 		}
 		client := result.client
-		outcome, fallback := client.install(operation, request, result.external)
+		outcome, fallback := client.install(operation, plan, result.external)
 		if outcome.Status == r.LeaseGranted {
 			candidates.confirm(client.Service)
 			outcome.Lease.Token = autoToken{service: client.Service, token: outcome.Lease.Token}

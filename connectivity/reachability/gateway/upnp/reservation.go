@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	randv2 "math/rand/v2"
 	"net/http"
+	"slices"
 	"strconv"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
@@ -29,6 +31,9 @@ func fallbackForCreation(err error) installFallback {
 	}
 	if errors.Is(err, errRequestNotSent) {
 		return skipUnreachableService
+	}
+	if errors.Is(err, errPortExcluded) {
+		return skipConflictingService
 	}
 	if errors.Is(err, errControlUnsupported) {
 		return discardService
@@ -118,8 +123,31 @@ func (u *Client) addMapping(ctx context.Context, request r.Request, action strin
 	}
 }
 
-func (u *Client) reservePort(ctx context.Context, request r.Request) (mappingWrite, writeOutcome) {
+// Selection is serial across WANs. Each explicit refusal belongs to the
+// operation even when a later write succeeds, times out, or is canceled.
+type reservationPlan struct {
+	request  r.Request
+	rejected []r.PortRejection
+}
+
+var errPortExcluded = fmt.Errorf("%w: UPnP external port previously rejected", r.ErrUnavailable)
+
+func (p *reservationPlan) reject(u *Client, port uint16) {
+	if len(p.rejected) == 0 {
+		// The caller can reuse its snapshot for concurrent operations.
+		p.request.ExcludedPorts = slices.Clip(p.request.ExcludedPorts)
+	}
+	target := r.ServicePort{ServiceID: u.Service.URL, ExternalPort: port}
+	p.rejected = append(p.rejected, r.PortRejection{ServicePort: target, CheckAbsent: u.checkVacancy(p.request, port)})
+	p.request.ExcludedPorts = append(p.request.ExcludedPorts, target)
+}
+
+func (u *Client) reservePort(ctx context.Context, plan *reservationPlan) (mappingWrite, writeOutcome) {
+	request := plan.request
 	port := request.Endpoint.Local.Port()
+	if request.PortExcluded(u.Service.URL, port) {
+		return u.reserveAlternate(ctx, plan, errPortExcluded)
+	}
 	if u.Service.Type == WANIPv2 {
 		write := u.addMapping(ctx, request, "AddAnyPortMapping", port)
 		if !shouldFallbackToFixedPort(write.err) {
@@ -132,9 +160,18 @@ func (u *Client) reservePort(ctx context.Context, request r.Request) (mappingWri
 		return write, classifyWrite(write.err)
 	}
 
+	plan.reject(u, port)
+	return u.reserveAlternate(ctx, plan, write.err)
+}
+
+func (u *Client) reserveAlternate(ctx context.Context, plan *reservationPlan, conflict error) (mappingWrite, writeOutcome) {
 	// An IGD may overwrite a mapping for a different listener on the
 	// same host. Only a definite absence permits trying the random port.
-	alternate := alternatePort(port)
+	request := plan.request
+	alternate := alternatePort(request, u.Service.URL)
+	if alternate == 0 {
+		return mappingWrite{err: conflict}, writeRejected
+	}
 	_, lookupErr := u.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, alternate))
 	if ctx.Err() != nil {
 		// The vacancy probe was interrupted before any alternate write was sent.
@@ -145,22 +182,37 @@ func (u *Client) reservePort(ctx context.Context, request r.Request) (mappingWri
 	}
 	if !confirmsMappingAbsent(lookupErr) {
 		u.trace(request, "upnp-alternate-port-skipped", lookupErr)
-		return write, writeRejected
+		return mappingWrite{err: conflict}, writeRejected
 	}
-	u.trace(request, "upnp-port-conflict-retry", write.err)
-	write = u.addMapping(ctx, request, "AddPortMapping", alternate)
+	u.trace(request, "upnp-port-conflict-retry", conflict)
+	write := u.addMapping(ctx, request, "AddPortMapping", alternate)
+	if isPortConflictFault(write.err) {
+		plan.reject(u, alternate)
+	}
 	return write, classifyWrite(write.err)
 }
 
-func alternatePort(preferred uint16) uint16 {
+func alternatePort(request r.Request, serviceID string) uint16 {
 	const firstDynamicPort = 49152
-	const lastDynamicPort = 65535
-	// Sample uniformly from the dynamic range with the occupied port removed.
-	if preferred < firstDynamicPort {
-		return uint16(firstDynamicPort + randv2.IntN(lastDynamicPort-firstDynamicPort+1))
+	const dynamicPorts = 65536 - firstDynamicPort
+	// Sample uniformly from the remaining range. Only one candidate gets
+	// a network probe, regardless of how many ports were rejected.
+	var excluded []uint16
+	for _, entry := range request.ExcludedPorts {
+		if entry.AppliesTo(serviceID) && entry.ExternalPort >= firstDynamicPort {
+			excluded = append(excluded, entry.ExternalPort)
+		}
 	}
-	port := uint16(firstDynamicPort + randv2.IntN(lastDynamicPort-firstDynamicPort))
-	if port >= preferred {
+	slices.Sort(excluded)
+	excluded = slices.Compact(excluded)
+	if len(excluded) == dynamicPorts {
+		return 0
+	}
+	port := uint16(firstDynamicPort + randv2.IntN(dynamicPorts-len(excluded)))
+	for _, blocked := range excluded {
+		if port < blocked {
+			break
+		}
 		port++
 	}
 	return port

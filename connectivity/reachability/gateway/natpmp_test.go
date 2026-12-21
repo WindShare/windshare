@@ -171,3 +171,18 @@ func TestNATPMPProbeRetriedForRemainingDemand(t *testing.T) {
 		t.Fatal("withdrawal abandoned the remaining owner's mapping")
 	}
 }
+
+func TestNATPMPLeavesRejectedPortUnspecified(t *testing.T) {
+	req := request()
+	req.ExcludedPorts = []r.ServicePort{{ServiceID: "wan", ExternalPort: req.Endpoint.Local.Port()}}
+	p := &NATPMP{Egress: req.Endpoint.Egress, Server: netip.MustParseAddrPort("192.168.1.1:5351"),
+		Exchange: func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+			if len(body) == 12 && (binary.BigEndian.Uint16(body[4:6]) != req.Endpoint.Local.Port() || binary.BigEndian.Uint16(body[6:8]) != 0) {
+				t.Fatalf("unexpected port selection %x", body)
+			}
+			return pmpResponse(body), nil
+		}}
+	if result := p.Create(t.Context(), req); result.Status != r.LeaseGranted || result.Lease.External.Port() != 55000 {
+		t.Fatal("lost independent assignment", result)
+	}
+}

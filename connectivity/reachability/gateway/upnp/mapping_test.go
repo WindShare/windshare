@@ -537,6 +537,9 @@ func TestUPnPAlternatePortRequiresItsOwnWrite(t *testing.T) {
 		}}
 		leaseResult := client.Create(t.Context(), request())
 		lease, err := leaseResult.Lease, leaseResult.Err
+		if len(leaseResult.RejectedPorts) != 1 || leaseResult.RejectedPorts[0].ExternalPort != 4000 || (leaseResult.Outstanding != nil) == echoCurrent {
+			t.Fatal("lost preferred rejection or confused it with alternate write evidence", leaseResult)
+		}
 		if alternate == "" || original == alternate || (err == nil) != echoCurrent || lease.External.IsValid() != echoCurrent {
 			t.Fatal(echoCurrent, lease, err)
 		}

@@ -351,7 +351,7 @@ func TestUPnPRenewalRejectionNeverMovesPort(t *testing.T) {
 			want := r.LeaseUnchanged
 			if tc.name == "718" {
 				want = r.LeaseLost
-				if !errors.Is(err, r.ErrLeaseLost) || renewedResult.Conflict == nil || renewedResult.Conflict.ExternalPort != 53535 || renewedResult.Outstanding != nil {
+				if !errors.Is(err, r.ErrLeaseLost) || renewedResult.DisputedPort == nil || renewedResult.DisputedPort.ExternalPort != 53535 || renewedResult.Outstanding != nil {
 					t.Fatal("rejection lost the assigned port or reported a possible write", renewedResult)
 				}
 			}
@@ -682,10 +682,10 @@ func TestUPnPAlternateProbeInterruptDoesNotWrapUnsent(t *testing.T) {
 						}
 					}
 
-					var err error
+					var result r.LeaseResult
 					if mode == "client" {
 						client := Client{Service: primary, HTTP: httpDo, Observe: observe}
-						err = client.Create(ctx, request()).Err
+						result = client.Create(ctx, request())
 					} else {
 						route := testUPnPRoute()
 						auto := Auto{
@@ -698,9 +698,12 @@ func TestUPnPAlternateProbeInterruptDoesNotWrapUnsent(t *testing.T) {
 							},
 							HTTP: httpDo,
 						}
-						err = auto.Create(ctx, request()).Err
+						result = auto.Create(ctx, request())
 					}
-
+					if len(result.RejectedPorts) != 1 || result.RejectedPorts[0].ExternalPort != 4000 || result.Outstanding != nil {
+						t.Fatal("interruption lost the rejected port or invented a write", result)
+					}
+					err := result.Err
 					if !errors.Is(err, tc.wantErr) {
 						t.Fatalf("err = %v, want %v", err, tc.wantErr)
 					}

@@ -42,8 +42,22 @@ type MappingEvidence struct {
 	CheckAbsent MappingCheck
 }
 
-// PortConflict identifies an occupied external port independently of whether
-// our write landed. Only a read of the original mapping can clear it.
+// ServicePort names one reservation on the selected router and transport.
+// Independent WAN services may each accept the same external port.
+type ServicePort struct {
+	ServiceID    string
+	ExternalPort uint16
+}
+
+// A rejected reservation never acquired a handle. Other reservations, even
+// a successful one in the same operation, cannot prove this port is free.
+type PortRejection struct {
+	ServicePort
+	CheckAbsent MappingCheck
+}
+
+// PortConflict disputes ownership of a mapping we wrote or tried to renew.
+// Reusing the resource itself is unsafe until the original entry is gone.
 type PortConflict struct {
 	ExternalPort uint16
 	CheckAbsent  MappingCheck
@@ -59,13 +73,14 @@ type RouterSelection struct {
 // LeaseResult separates the right to publish from evidence that another
 // allocation could duplicate a write. Err is diagnostic only.
 type LeaseResult struct {
-	Status      LeaseStatus
-	Retry       RenewalRetry
-	Lease       Lease
-	Outstanding *MappingEvidence
-	Conflict    *PortConflict
-	Router      RouterSelection
-	Err         error
+	Status        LeaseStatus
+	Retry         RenewalRetry
+	Lease         Lease
+	Outstanding   *MappingEvidence
+	DisputedPort  *PortConflict
+	RejectedPorts []PortRejection
+	Router        RouterSelection
+	Err           error
 }
 
 // UnconfirmedRenewal preserves the existing grant without extending it.

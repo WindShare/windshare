@@ -16,6 +16,9 @@ type creationHold struct {
 	checkAbsent MappingCheck
 	checkAfter  time.Time
 	firstCheck  checkPurpose
+	// A rejection consumes its gateway step while other ports stay usable.
+	// Remember exactly which candidate can benefit from confirmed vacancy.
+	rejectedBy *gatewayCandidate
 }
 
 // The demand owns cancellation and scheduling. Only the original target
@@ -54,11 +57,17 @@ func (a *Authority) nextCheck(key resourceKey, r *resource, now time.Time, histo
 		if !router.onRoute(key) {
 			continue
 		}
+		blocked := records.blocked(key)
 		for target, hold := range records {
-			if !target.blocks(key) || !hold.canCheck(now, checkOwnMapping) || !r.recoveryFor(router.addr).reserveCheck(now) {
+			// Spend the shared check on a disputed mapping before a rejected
+			// port that cannot restore access to the router on its own.
+			if blocked && hold.rejectedBy != nil {
 				continue
 			}
-			if target.externalPort != 0 {
+			if !target.affects(key) || !hold.canCheck(now, checkOwnMapping) || !r.recoveryFor(router.addr).reserveCheck(now) {
+				continue
+			}
+			if target.ExternalPort != 0 {
 				a.shareConflictCheck(router, target)
 			}
 			return records.reserve(router, target, checkOwnMapping)
@@ -71,7 +80,7 @@ func (a *Authority) nextCheck(key resourceKey, r *resource, now time.Time, histo
 // them together under the authority lock before any worker can send the read.
 func (a *Authority) shareConflictCheck(router routerKey, target holdKey) {
 	for key, waiting := range a.resources {
-		if router.onRoute(key) && target.blocks(key) && waiting.term == nil {
+		if router.onRoute(key) && target.affects(key) && waiting.term == nil {
 			waiting.recoveryFor(router.addr).checkedMapping = true
 		}
 	}
@@ -129,11 +138,11 @@ func (records routerHolds) reserveHistory(router routerKey, active map[resourceK
 }
 
 func (target holdKey) inUse(router routerKey, active map[resourceKey]*resource) bool {
-	if target.externalPort == 0 {
+	if target.ExternalPort == 0 {
 		return active[target.resourceKey] != nil
 	}
 	for key := range active {
-		if router.onRoute(key) && target.blocks(key) {
+		if router.onRoute(key) && target.affects(key) {
 			return true
 		}
 	}
@@ -149,12 +158,20 @@ func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappi
 		r.creation.reset()
 		r.refreshPending = false
 	}
-	event := Event{Kind: "lease-mapping-present", Endpoint: check.target.endpoint, Scope: check.target.scope, GatewayID: check.router.addr.String(), Error: err}
+	event := Event{Kind: "lease-mapping-present", Endpoint: check.target.endpoint, Scope: check.target.scope, GatewayID: check.router.addr.String(), ExternalPort: check.target.ExternalPort, Error: err}
 	switch {
 	case err != nil:
 		event.Kind = "lease-mapping-check-failed"
 	case absent:
+		gateway := a.holds[check.router][check.target].rejectedBy
 		delete(a.holds[check.router], check.target)
+		if gateway != nil && check.purpose == checkOwnMapping {
+			for other, waiting := range a.resources {
+				if check.router.onRoute(other) && check.target.affects(other) && waiting.term == nil {
+					waiting.creation.pending[gateway.index] = creationTarget{gateway: gateway}
+				}
+			}
+		}
 		event.Kind = "lease-mapping-absent"
 	}
 	now := a.config.Now()

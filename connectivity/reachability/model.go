@@ -48,6 +48,9 @@ type Request struct {
 	Endpoint Endpoint
 	Scope    Scope
 	Lifetime time.Duration
+	// A creation snapshot for this router only. No historical constraints
+	// belong to the handle used for renewal or deletion.
+	ExcludedPorts []ServicePort
 }
 
 // RenewalMode describes the lifetime of the protocol identity. A PCP nonce
@@ -118,11 +121,12 @@ type Fact struct {
 	GatewayID string
 }
 type Event struct {
-	Kind       string
-	Endpoint   Endpoint
-	Scope      Scope
-	GatewayID  string
-	RetryAfter time.Duration
+	Kind         string
+	Endpoint     Endpoint
+	Scope        Scope
+	GatewayID    string
+	ExternalPort uint16
+	RetryAfter   time.Duration
 	// CreationHold is the minimum delay for the affected router only.
 	// Independent candidates may be ready now, or demand may end before retry.
 	CreationHold    time.Duration

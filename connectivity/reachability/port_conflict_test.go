@@ -24,7 +24,7 @@ func TestPortConflictScopeAndRecovery(t *testing.T) {
 			return Granted(testLease(req))
 		}
 		lost := UnresolvedWrite(MappingEvidence{}, io.ErrUnexpectedEOF)
-		lost.Conflict = &PortConflict{ExternalPort: assigned, CheckAbsent: func(context.Context) (bool, error) {
+		lost.DisputedPort = &PortConflict{ExternalPort: assigned, CheckAbsent: func(context.Context) (bool, error) {
 			checks.Add(1)
 			return false, nil
 		}}
@@ -93,7 +93,7 @@ func TestConflictSharesVacancyReadAcrossListeners(t *testing.T) {
 	var checks atomic.Int32
 	g.create = func(_ context.Context, req Request) LeaseResult {
 		lost := Lost(ErrLeaseLost)
-		lost.Conflict = &PortConflict{ExternalPort: req.Endpoint.Local.Port(), CheckAbsent: func(context.Context) (bool, error) {
+		lost.DisputedPort = &PortConflict{ExternalPort: req.Endpoint.Local.Port(), CheckAbsent: func(context.Context) (bool, error) {
 			checks.Add(1)
 			return false, nil
 		}}
@@ -121,5 +121,60 @@ func TestConflictSharesVacancyReadAcrossListeners(t *testing.T) {
 	step(time.Second, 3)
 	if checks.Load() != 1 || g.creates != 1 {
 		t.Fatal("duplicated conflict recovery", checks.Load(), g.creates)
+	}
+}
+
+func TestSharedRejectionClearsOnlyTheOriginatingCandidate(t *testing.T) {
+	now := time.Unix(1000, 0)
+	router := netip.MustParseAddr("192.168.1.1")
+	first, owner := &routedGateway{router: router}, &routedGateway{router: router}
+	first.create = func(context.Context, Request) LeaseResult { return Failed(ErrUnavailable) }
+	var checks, arrivals atomic.Int32
+	ready := make(chan struct{})
+	owner.create = func(ctx context.Context, request Request) LeaseResult {
+		if checks.Load() != 0 {
+			if request.PortExcluded("wan", 4000) {
+				t.Error("one vacancy check left duplicate exclusions")
+			}
+			return Granted(testLease(request))
+		}
+		// Both listeners must enter before either rejection reaches Authority.
+		if arrivals.Add(1) == 2 {
+			close(ready)
+		}
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			t.Error("listeners did not overlap")
+			return Failed(ctx.Err())
+		}
+		result := Failed(ErrUnavailable)
+		result.RejectedPorts = []PortRejection{{
+			ServicePort: ServicePort{ServiceID: "wan", ExternalPort: 4000},
+			CheckAbsent: func(context.Context) (bool, error) { checks.Add(1); return true, nil },
+		}}
+		return result
+	}
+	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{first, owner}})
+	defer a.Close(t.Context())
+	step := func(delta time.Duration) {
+		t.Helper()
+		now = now.Add(delta)
+		for _, addr := range []string{"192.168.1.5:4000", "192.168.1.6:4000"} {
+			d := testDemand(now)
+			d.ID, d.Endpoint.Local = addr, netip.MustParseAddrPort(addr)
+			if err := a.SetDemand(d); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a.Reconcile(t.Context(), nil)
+	}
+	step(0)
+	step(DefaultHeadStart)
+	step(0)
+	step(DefaultLeaseTTL)
+	step(0)
+	if checks.Load() != 1 || first.creates != 2 || owner.creates != 4 || len(a.Facts()) != 2 {
+		t.Fatal("unexpected recovery", checks.Load(), first.creates, owner.creates, a.Facts())
 	}
 }

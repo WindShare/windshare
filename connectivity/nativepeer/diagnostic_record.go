@@ -132,6 +132,9 @@ func reachabilityDiagnosticFields(r *reachability.Event) diag.Fields {
 	if r.GatewayID != "" {
 		detail["gateway_id"] = diag.Text(r.GatewayID)
 	}
+	if r.ExternalPort != 0 {
+		detail["external_port"] = diag.Uint(uint64(r.ExternalPort))
+	}
 	if r.CreationHold > 0 {
 		detail["creation_hold_ms"] = diag.Millis(r.CreationHold)
 	}

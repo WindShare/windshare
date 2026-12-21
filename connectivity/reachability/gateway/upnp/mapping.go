@@ -36,7 +36,8 @@ func (u *Client) deleteMapping(ctx context.Context, request r.Request, lease r.L
 	return err == nil || confirmsAbsence("DeletePortMapping", soapNoMapping, err), err
 }
 
-func (u *Client) install(ctx context.Context, request r.Request, external netip.Addr) (r.LeaseResult, installFallback) {
+func (u *Client) install(ctx context.Context, plan *reservationPlan, external netip.Addr) (r.LeaseResult, installFallback) {
+	request := plan.request
 	if external.Is6() {
 		lease, err := u.createPinhole(ctx, request)
 		if classifyWrite(err) == writeUncertain {
@@ -47,7 +48,7 @@ func (u *Client) install(ctx context.Context, request r.Request, external netip.
 		}
 		return r.Granted(lease), noInstallFallback
 	}
-	write, outcome := u.reservePort(ctx, request)
+	write, outcome := u.reservePort(ctx, plan)
 	switch outcome {
 	case writeNotSent, writeRejected:
 		return r.Failed(write.err), fallbackForCreation(write.err)
@@ -71,7 +72,7 @@ func (u *Client) renewMapping(ctx context.Context, request r.Request, lease r.Le
 		// A rejected renewal can mean the port has changed hands. Even
 		// cleanup using the old handle could now remove another listener.
 		result := r.Lost(errors.Join(write.err, r.ErrLeaseLost))
-		result.Conflict = u.portConflict(request, write.port)
+		result.DisputedPort = u.portConflict(request, write.port)
 		return result
 	}
 	if write.err != nil {
@@ -283,7 +284,7 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 			// A late write and another listener's current occupancy can coexist.
 			lost = r.UnresolvedWrite(r.MappingEvidence{}, err)
 		}
-		lost.Conflict = u.portConflict(request, write.port)
+		lost.DisputedPort = u.portConflict(request, write.port)
 		return lost, noInstallFallback
 	}
 	return u.unresolvedMapping(request, write.port, result, err)
@@ -314,6 +315,8 @@ func (u *Client) portConflict(request r.Request, port uint16) *r.PortConflict {
 // reserved a different port than the one suggested by the local listener.
 func (u *Client) checkVacancy(request r.Request, port uint16) r.MappingCheck {
 	client := Client{Service: u.Service, HTTP: u.HTTP}
+	// A long-lived check must not retain a snapshot of unrelated ports.
+	request.ExcludedPorts = nil
 	return func(ctx context.Context) (bool, error) {
 		_, err := client.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, port))
 		if confirmsMappingAbsent(err) {

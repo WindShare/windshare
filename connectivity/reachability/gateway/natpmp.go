@@ -119,9 +119,12 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 		if err != nil {
 			return r.Failed(err)
 		}
-		suggested = local.Port()
 		if previous.External.IsValid() {
 			suggested = previous.External.Port()
+		} else if !request.PortExcluded("", local.Port()) {
+			// NAT-PMP cannot distinguish WAN services. A zero suggestion
+			// leaves a conflicting port out of the request.
+			suggested = local.Port()
 		}
 	}
 	mapping, err := p.mapPort(ctx, request.Endpoint, suggested, seconds)
