@@ -205,6 +205,12 @@ type discoveredToken struct {
 	token  any
 }
 
+var _ r.Selector = (*discoveredPCP)(nil)
+
+func (p *discoveredPCP) Applicable(request r.Request) bool {
+	return p.fallback.Applicable(request)
+}
+
 func (p *discoveredPCP) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	if err := ctx.Err(); err != nil {
 		return r.Failed(err)
@@ -217,7 +223,7 @@ func (p *discoveredPCP) Create(ctx context.Context, request r.Request) r.LeaseRe
 }
 
 func (p *discoveredPCP) CreationGroups(request r.Request) ([]r.RouterGroup, error) {
-	if request.Endpoint.Egress != p.fallback.Egress || request.Endpoint.Local.Addr().Is4() != p.fallback.Server.Addr().Is4() {
+	if !p.Applicable(request) {
 		return nil, r.ErrUnavailable
 	}
 	catalog := p.discovery.lookup(p.key, p.address)

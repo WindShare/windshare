@@ -38,10 +38,9 @@ func TestGatewayDiagnosticsDoNotControlScheduling(t *testing.T) {
 		return a.Reconcile(t.Context(), nil).FallbackPending
 	}
 	step(0)
-	if !step(DefaultHeadStart) {
-		t.Fatal("diagnostic cancellation suppressed independent fallback")
+	if step(DefaultHeadStart) {
+		t.Fatal("diagnostic cancellation delayed independent fallback")
 	}
-	step(0)
 	original := a.Facts()
 	if len(original) != 1 || first.creates != 1 || second.creates != 1 {
 		t.Fatal("unexpected fallback", original, first.creates, second.creates)

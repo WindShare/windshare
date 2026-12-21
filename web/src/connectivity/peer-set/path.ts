@@ -584,7 +584,8 @@ export class PeerRecoverySupervisor {
       attemptId,
     )
     const reason = failure.kind === 'local-transient' ? failure.reason : decision.reason
-    return this.#waitForRetry(backoff.effectiveDelayMilliseconds, reason, wave, retryOrdinal, signal)
+    const minimum = Math.max(backoff.localDelayMilliseconds, backoff.authenticatedRetryAfterMilliseconds)
+    return this.#waitForRetry(backoff.effectiveDelayMilliseconds, reason, wave, retryOrdinal, signal, minimum)
   }
 
   async #waitForRetainedNotBefore(wave: WaveBudget, signal: AbortSignal): Promise<boolean> {
@@ -599,6 +600,7 @@ export class PeerRecoverySupervisor {
     wave: WaveBudget,
     retryOrdinal: number,
     signal: AbortSignal,
+    minimum = delay,
   ): Promise<boolean> {
     const remaining = wave.remaining(this.#activity.now())
     if (delay > remaining.wave || delay > remaining.session) {
@@ -618,13 +620,17 @@ export class PeerRecoverySupervisor {
       reason,
     })
     try {
-      await this.#clock.sleep(delay, signal)
+      await wave.waitForRetry(this.#clock, signal, delay, minimum)
     } catch {
       if (signal.aborted) {
         this.#settleOwnerCancellation()
       } else {
         this.#stopPath('local-contract')
       }
+      return false
+    }
+    if (signal.aborted) {
+      this.#settleOwnerCancellation()
       return false
     }
     const exhaustion = wave.exhaustion(this.#activity.now())

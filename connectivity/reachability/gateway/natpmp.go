@@ -17,6 +17,12 @@ type NATPMP struct {
 	Exchange Exchange
 }
 
+var _ r.Selector = (*NATPMP)(nil)
+
+func (p *NATPMP) Applicable(request r.Request) bool {
+	return request.Endpoint.Egress == p.Egress && request.Endpoint.Local.Addr().Is4() && !request.Scope.Remote.IsValid() && p.Server.Addr().Is4()
+}
+
 // Each endpoint can query the same server concurrently. Only ordered replies
 // from one operation can locate a reset between its address and MAP requests.
 type pmpExchange struct {
@@ -138,7 +144,7 @@ func (p *pmpExchange) run(ctx context.Context, request r.Request, previous r.Lea
 		return r.Failed(err)
 	}
 	local := request.Endpoint.Local
-	if request.Endpoint.Egress != p.Egress || !local.Addr().Is4() || request.Scope.Remote.IsValid() || !p.Server.Addr().Is4() {
+	if !p.Applicable(request) {
 		return r.Failed(r.ErrUnavailable)
 	}
 	var public pmpAddress

@@ -67,19 +67,19 @@ type creationTarget struct {
 
 type creationPlan struct {
 	startAt time.Time
-	catalog []gatewayCandidate
+	catalog []*gatewayCandidate
 	pending []creationTarget
 }
 
-func newCreationPlan(startAt time.Time, gateways []gatewayCandidate) creationPlan {
-	p := creationPlan{startAt: startAt, catalog: gateways, pending: make([]creationTarget, len(gateways))}
+func newCreationPlan(startAt time.Time, gateways []gatewayCandidate, req Request) creationPlan {
+	p := creationPlan{startAt: startAt, catalog: planGateways(gateways, req), pending: make([]creationTarget, len(gateways))}
 	p.reset()
 	return p
 }
 
 func (p *creationPlan) reset() {
-	for i := range p.catalog {
-		p.pending[i] = creationTarget{gateway: &p.catalog[i]}
+	for _, gateway := range p.catalog {
+		p.pending[gateway.index] = creationTarget{gateway: gateway}
 	}
 }
 

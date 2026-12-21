@@ -16,7 +16,9 @@ import (
 type installFallback uint8
 
 const (
-	noInstallFallback installFallback = iota
+	stopUnsafe installFallback = iota
+	stopOperation
+	stopCooldown
 	tryNextService
 	skipConflictingService
 	skipUnreachableService
@@ -26,21 +28,28 @@ const (
 // A failed creation alone permits another write only if it was unsent or
 // explicitly rejected. Accepted mappings need separate readback evidence.
 func fallbackForCreation(err error) installFallback {
-	if err == nil || errors.Is(err, errUnauthorized) || errors.Is(err, context.Canceled) {
-		return noInstallFallback
+	if err == nil || errors.Is(err, errUnauthorized) {
+		return stopUnsafe
 	}
 	if errors.Is(err, errRequestNotSent) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return stopOperation
+		}
 		return skipUnreachableService
 	}
 	if errors.Is(err, errPortExcluded) {
 		return skipConflictingService
+	}
+	if errors.Is(err, context.Canceled) {
+		// A request canceled after being sent on the wire has an uncertain outcome.
+		return stopUnsafe
 	}
 	if errors.Is(err, errControlUnsupported) {
 		return discardService
 	}
 	f, ok := errors.AsType[*SOAPFault](err)
 	if !ok || f.StatusCode != http.StatusInternalServerError {
-		return noInstallFallback
+		return stopUnsafe
 	}
 	switch f.Action {
 	case "AddAnyPortMapping":
@@ -62,13 +71,15 @@ func fallbackForCreation(err error) installFallback {
 		}
 	case "AddPinhole":
 		switch f.Code {
+		case soapFirewallDisabled, soapInboundPinholeNotAllowed:
+			return stopCooldown
 		case soapInvalidAction, soapOptionalActionNotImplemented:
 			return discardService
 		default:
 			return tryNextService
 		}
 	default:
-		return noInstallFallback
+		return stopUnsafe
 	}
 }
 

@@ -30,6 +30,10 @@ func (a *Authority) RefreshUnavailable(changed []GatewayNetwork) {
 	a.mu.Lock()
 	now := a.config.Now()
 	for key, resource := range a.resources {
+		// A resource with no applicable gateways has nothing to rewind or retry.
+		if len(resource.creation.catalog) == 0 {
+			continue
+		}
 		if !slices.Contains(changed, key.endpoint.GatewayNetwork()) {
 			continue
 		}

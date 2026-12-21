@@ -156,7 +156,7 @@ func TestPermanentMappingReadbackIsBoundedByDemand(t *testing.T) {
 			route := testUPnPRoute()
 			original := service(WANIPv2)
 			const reserved = "53001"
-			auto := &Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+			auto := &Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{original})
 					return nil

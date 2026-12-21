@@ -69,18 +69,31 @@ func (n *NativePeerConnectivity) mappedLocked(path *pathResources) []pionpeer.Ma
 }
 
 func (n *NativePeerConnectivity) syncMappingReadyLocked(key pathKey, path *pathResources) {
-	mapped := n.hasMappingLocked(path)
-	if mapped && !path.mapped {
-		n.notifyLocked(key.session, path, Change{NetworkGenerationID: path.generation, MappingReady: true})
+	var current pathPermissions
+	for _, fact := range n.mappingFactsLocked(path) {
+		// Native host facts exist even before a gateway has allowed ingress.
+		if fact.GatewayID == "" {
+			continue
+		}
+		if fact.External == fact.Endpoint.Local {
+			current.host = true
+		} else {
+			current.translated = true
+		}
 	}
-	path.mapped = mapped
+	// Emit at most one wake per permission kind (first translated mapping and
+	// first host pinhole) regardless of arrival order: a late translated mapping
+	// must still wake an idle/backing-off IPv4 peer after an earlier IPv6
+	// pinhole, while additional GUA/protocol siblings stay coalesced.
+	ready := (current.translated && !path.permissions.translated) || (current.host && !path.permissions.host)
+	path.permissions = current
+	if ready && path.content && !path.retired && !path.direct && path.generation == n.generation {
+		n.notifyLocked(key.session, path, Change{LocalMappingReady: true, NetworkGenerationID: path.generation})
+	}
 }
 
-// The path-level MappingReady edge is for retry scheduling. Each new external
-// mapping (e.g. TCP after UDP) can also supplement an already checking ICE
-// attempt.
 func (n *NativePeerConnectivity) mappingAvailable(fact reachability.Fact) {
-	if fact.Scope.Remote.IsValid() || fact.External == fact.Endpoint.Local {
+	if fact.Scope.Remote.IsValid() {
 		return
 	}
 	n.mu.Lock()
@@ -94,10 +107,10 @@ func (n *NativePeerConnectivity) mappingAvailable(fact reachability.Fact) {
 		}
 		// Wake deferred attempts before a sibling's discovery window closes.
 		// Recheck authority because the callback can race a withdrawal.
-		if !path.mapped {
-			n.syncMappingReadyLocked(key, path)
+		n.syncMappingReadyLocked(key, path)
+		if fact.External != fact.Endpoint.Local {
+			path.refreshMappingsLocked()
 		}
-		path.refreshMappingsLocked()
 	}
 }
 

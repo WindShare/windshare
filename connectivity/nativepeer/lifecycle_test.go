@@ -47,7 +47,7 @@ func TestMappingFactsAreFrozenOnlyIntoFreshAttemptAndRetainedOnlyForSelectedLane
 	h.native.Maintain(context.Background())
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
+		if !change.LocalMappingReady {
 			t.Fatal(change)
 		}
 	default:
@@ -113,7 +113,7 @@ func TestSenderMaintenancePublishesOnlyNewLocalFacts(t *testing.T) {
 	changes, _ := h.native.SetDemand(session, pathID, true, false)
 	_ = changes
 	path := h.native.paths[pathKey{session, pathID}]
-	notify(path, Change{MappingReady: true})
+	notify(path, Change{LocalMappingReady: true})
 	var sent []protocolsession.PeerPathControl
 	send := func(_ context.Context, body []byte) error {
 		control, err := protocolsession.DecodePeerPathControl(body)
@@ -126,18 +126,47 @@ func TestSenderMaintenancePublishesOnlyNewLocalFacts(t *testing.T) {
 	if len(sent) != 1 || sent[0].Kind != protocolsession.PeerPathMappingReady {
 		t.Fatal(sent)
 	}
-	notify(path, Change{Remote: true, MappingReady: true})
+	notify(path, Change{RemoteMappingReady: true})
 	h.native.flushSessionControls(context.Background(), session, send)
 	if len(sent) != 1 {
 		t.Fatal("remote mapping echoed")
 	}
-	notify(path, Change{NetworkGenerationID: 2})
+	notify(path, Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
 	h.native.flushSessionControls(context.Background(), session, send)
 	if len(sent) != 2 || sent[1].Kind != protocolsession.PeerPathNetworkChanged {
 		t.Fatal(sent)
 	}
-	notify(path, Change{MappingReady: true})
-	notify(path, Change{NetworkGenerationID: 4})
+	// Remote control colliding with an unread local network change must not
+	// suppress PeerPathNetworkChanged or echo PeerPathMappingReady.
+	notify(path, Change{LocalNetworkChanged: true, NetworkGenerationID: 3})
+	notify(path, Change{RemoteMappingReady: true})
+	h.native.flushSessionControls(context.Background(), session, send)
+	if len(sent) != 3 || sent[2].Kind != protocolsession.PeerPathNetworkChanged {
+		t.Fatalf("coalesced local network change + remote mapping sent = %+v", sent)
+	}
+	// A newer local network transition supersedes an unread prior-generation mapping.
+	notify(path, Change{LocalMappingReady: true, NetworkGenerationID: 3})
+	notify(path, Change{LocalNetworkChanged: true, NetworkGenerationID: 4})
+	h.native.flushSessionControls(context.Background(), session, send)
+	if len(sent) != 4 || sent[3].Kind != protocolsession.PeerPathNetworkChanged {
+		t.Fatalf("superseded local mapping + local network change sent = %+v", sent)
+	}
+	// Same-generation local mapping after local network change emits both in causal order.
+	notify(path, Change{LocalNetworkChanged: true, NetworkGenerationID: 5})
+	notify(path, Change{LocalMappingReady: true, NetworkGenerationID: 5})
+	h.native.flushSessionControls(context.Background(), session, send)
+	if len(sent) != 6 || sent[4].Kind != protocolsession.PeerPathNetworkChanged || sent[5].Kind != protocolsession.PeerPathMappingReady {
+		t.Fatalf("local network change + same-generation mapping sent = %+v", sent)
+	}
+	// Incoming remote network notice must not drop an unread local mapping ready.
+	notify(path, Change{LocalMappingReady: true, NetworkGenerationID: 5})
+	notify(path, Change{RemoteNetworkChanged: true})
+	h.native.flushSessionControls(context.Background(), session, send)
+	if len(sent) != 7 || sent[6].Kind != protocolsession.PeerPathMappingReady {
+		t.Fatalf("local mapping + remote network change sent = %+v", sent)
+	}
+	notify(path, Change{LocalMappingReady: true})
+	notify(path, Change{LocalNetworkChanged: true, NetworkGenerationID: 6})
 	h.native.flushSessionControls(context.Background(), session, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -755,8 +784,8 @@ func TestRetainMaintenanceReconcilesMappingAsynchronously(t *testing.T) {
 
 	select {
 	case change := <-changes:
-		if !change.MappingReady || change.NetworkGenerationID != 1 {
-			t.Fatalf("mapping change = %+v, want MappingReady on generation 1", change)
+		if !change.LocalMappingReady || change.NetworkGenerationID != 1 {
+			t.Fatalf("mapping change = %+v, want LocalMappingReady on generation 1", change)
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("async reconciler did not publish MappingReady")

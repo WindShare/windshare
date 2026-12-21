@@ -14,16 +14,16 @@ import (
 func TestUPnPUnconfirmedPinholeExpiry(t *testing.T) {
 	for _, mode := range []string{"active", "retain-only"} {
 		t.Run(mode, func(t *testing.T) {
-			route := testUPnPRoute()
+			route := firewallRoute()
 			now := time.Unix(100, 0)
 			createdAt := now.Add(r.DefaultHeadStart)
 			expires := createdAt.Add(r.DefaultLeaseTTL)
 			var updates []int
 			var creates, deletes int
 			auto := &Auto{
-				Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(WANIPv6Firewall)})
+					publish([]Service{ipv6Service(WANIPv6Firewall)})
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {

@@ -71,11 +71,11 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 		}
 		n.observeLifecycleLocked(key, path, PathClosed, 0)
 		n.releaseLeaseLocked(key, path)
-		notify(path, Change{Retired: true, Remote: true, NetworkGenerationID: path.generation})
+		notify(path, Change{Retired: true})
 	case protocolsession.PeerPathMappingReady:
-		notify(path, Change{NetworkGenerationID: path.generation, MappingReady: true, Remote: true})
+		notify(path, Change{RemoteMappingReady: true})
 	case protocolsession.PeerPathNetworkChanged:
-		notify(path, Change{NetworkGenerationID: path.generation, RemoteNetworkChanged: true, Remote: true})
+		notify(path, Change{RemoteNetworkChanged: true})
 	}
 	return control, true
 }
@@ -155,7 +155,7 @@ func (n *NativePeerConnectivity) runMaintenance(ctx context.Context, prev <-chan
 		case <-prev:
 		}
 	}
-	// Gateway reconciliation performs bounded router I/O (up to OperationTimeout).
+	// Gateway reconciliation performs bounded router I/O (OperationTimeout per step).
 	// Isolate it on a single coalescing worker so network transitions, attempt
 	// cancellations, and authority retirements are never delayed behind slow gateways.
 	reconcileWake := make(chan struct{}, 1)
@@ -263,7 +263,7 @@ func (n *NativePeerConnectivity) wakeMaintenance() {
 
 func (n *NativePeerConnectivity) notifyLocked(session [16]byte, path *pathResources, change Change) {
 	notify(path, change)
-	if change.Remote {
+	if !change.hasLocalControl() {
 		return
 	}
 	for _, ch := range n.sessionWaiters[session] {
@@ -322,27 +322,26 @@ func (n *NativePeerConnectivity) flushSessionControls(ctx context.Context, sessi
 		return
 	}
 	n.mu.Lock()
-	var pending []struct {
+	type pendingControl struct {
 		path v2signal.PeerPathID
 		kind protocolsession.PeerPathControlKind
 	}
+	var pending []pendingControl
 	for key, path := range n.paths {
 		if key.session != session {
 			continue
 		}
 		select {
 		case change := <-path.changes:
-			if change.Remote {
+			if change.Retired {
 				continue
 			}
-			kind := protocolsession.PeerPathNetworkChanged
-			if change.MappingReady {
-				kind = protocolsession.PeerPathMappingReady
+			if change.LocalNetworkChanged {
+				pending = append(pending, pendingControl{key.path, protocolsession.PeerPathNetworkChanged})
 			}
-			pending = append(pending, struct {
-				path v2signal.PeerPathID
-				kind protocolsession.PeerPathControlKind
-			}{key.path, kind})
+			if change.LocalMappingReady {
+				pending = append(pending, pendingControl{key.path, protocolsession.PeerPathMappingReady})
+			}
 		default:
 		}
 	}

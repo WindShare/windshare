@@ -14,11 +14,13 @@ func TestRenewalCleanupRequiresConsistentAbsence(t *testing.T) {
 	for _, tc := range []struct{ service, missing string }{{WANIPv1, "714"}, {WANIPv6Firewall, "704"}} {
 		t.Run(tc.service, func(t *testing.T) {
 			req := request()
+			svc := service(tc.service)
 			if tc.service == WANIPv6Firewall {
+				svc = ipv6Service(tc.service)
 				req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
 			}
 			status := http.StatusOK
-			client := &Client{Service: service(tc.service), HTTP: func(req *http.Request) (*http.Response, error) {
+			client := &Client{Service: svc, HTTP: func(req *http.Request) (*http.Response, error) {
 				action, _ := readSOAPRequest(t, req)
 				switch action {
 				case "DeletePortMapping", "DeletePinhole":
@@ -124,7 +126,7 @@ func TestRenewalReadbackSeparatesLeaseLossFromAbsence(t *testing.T) {
 			now := time.Unix(1000, 0)
 			var creates, renewals, reads, deletes int
 			route := testUPnPRoute()
-			auto := &Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+			auto := &Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(WANIPv2)})
 					return nil

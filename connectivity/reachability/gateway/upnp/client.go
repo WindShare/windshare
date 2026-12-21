@@ -3,8 +3,10 @@ package upnp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
@@ -18,11 +20,10 @@ const (
 )
 
 type Service struct {
-	URL          string
-	Type         string
-	Gateway      netip.Addr
-	Egress       string
-	ControlLocal netip.Addr
+	URL     string
+	Type    string
+	Gateway netip.Addr
+	Egress  string
 }
 type Client struct {
 	Service Service
@@ -31,7 +32,15 @@ type Client struct {
 	// or shared callback is used across concurrent resource operations.
 	Observe func(r.Event)
 }
-type pinholeToken struct{ PinholeID string }
+type pinholeToken struct {
+	PinholeID string
+	endpoint  r.Endpoint
+	scope     r.Scope
+}
+
+func (t pinholeToken) owns(req r.Request) bool {
+	return t.PinholeID != "" && t.endpoint == req.Endpoint && t.scope == req.Scope
+}
 
 func (u *Client) trace(req r.Request, kind string, cause error) {
 	if u.Observe != nil {
@@ -60,14 +69,7 @@ func (u *Client) probe(ctx context.Context, request r.Request) (netip.Addr, erro
 		return netip.Addr{}, r.ErrUnavailable
 	}
 	if local.Is6() {
-		status, err := u.call(ctx, request, "GetFirewallStatus", nil)
-		if err != nil {
-			return netip.Addr{}, err
-		}
-		if status["FirewallEnabled"] != "1" || status["InboundPinholeAllowed"] != "1" {
-			return netip.Addr{}, r.ErrUnavailable
-		}
-		return local, nil
+		return u.probeFirewall(ctx, request, local)
 	}
 	if request.Scope.Remote.IsValid() {
 		return netip.Addr{}, r.ErrUnavailable
@@ -83,6 +85,39 @@ func (u *Client) probe(ctx context.Context, request r.Request) (netip.Addr, erro
 	return external, nil
 }
 
+var (
+	errFirewallDisabled         = fmt.Errorf("%w: IPv6 firewall disabled", r.ErrUnavailable)
+	errInboundPinholeProhibited = fmt.Errorf("%w: inbound IPv6 pinholes prohibited by firewall policy", r.ErrUnavailable)
+)
+
+func isFirewallPolicyStop(err error) bool {
+	return errors.Is(err, errFirewallDisabled) || errors.Is(err, errInboundPinholeProhibited)
+}
+
+func (u *Client) probeFirewall(ctx context.Context, request r.Request, local netip.Addr) (netip.Addr, error) {
+	status, err := u.call(ctx, request, "GetFirewallStatus", nil)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	enabled, ok := parseUPnPBool(status["FirewallEnabled"])
+	if !ok {
+		return netip.Addr{}, r.ErrUnavailable
+	}
+	if !enabled {
+		u.trace(request, "upnp-firewall-disabled", nil)
+		return netip.Addr{}, errFirewallDisabled
+	}
+	allowed, ok := parseUPnPBool(status["InboundPinholeAllowed"])
+	if !ok {
+		return netip.Addr{}, r.ErrUnavailable
+	}
+	if !allowed {
+		u.trace(request, "upnp-pinhole-prohibited", nil)
+		return netip.Addr{}, errInboundPinholeProhibited
+	}
+	return local, nil
+}
+
 func isIPv4MappingService(service string) bool {
 	switch service {
 	case WANIPv1, WANIPv2, WANPPP:
@@ -95,9 +130,9 @@ func isIPv4MappingService(service string) bool {
 func (s Service) supports(local netip.Addr) bool {
 	switch {
 	case isIPv4MappingService(s.Type):
-		return local.Is4()
+		return s.Gateway.Is4() && local.Is4()
 	case s.Type == WANIPv6Firewall:
-		return local.Is6() && r.PublicAddress(local)
+		return s.Gateway.Is6() && local.Is6() && r.PublicAddress(local)
 	default:
 		return false
 	}
@@ -117,7 +152,7 @@ func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) r.
 		return u.renewMapping(ctx, request, lease)
 	}
 	token, ok := lease.Token.(pinholeToken)
-	if !ok || token.PinholeID == "" {
+	if !ok || !token.owns(request) {
 		return r.Failed(r.ErrInvalid)
 	}
 	_, err := u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
@@ -135,7 +170,7 @@ func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) r.
 }
 
 func (u *Client) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
-	if token, ok := lease.Token.(pinholeToken); ok && token.PinholeID != "" {
+	if token, ok := lease.Token.(pinholeToken); ok && token.owns(request) {
 		_, err := u.call(ctx, request, "DeletePinhole", map[string]string{"UniqueID": token.PinholeID})
 		if confirmsAbsence("DeletePinhole", soapNoPinhole, err) {
 			return nil
@@ -163,8 +198,19 @@ func (u *Client) createPinhole(ctx context.Context, request r.Request) (r.Lease,
 	if _, err = strconv.ParseUint(id, 10, 16); err != nil {
 		return r.Lease{}, r.ErrInvalidResponse
 	}
-	return r.Lease{External: request.Endpoint.Local, Lifetime: request.Lifetime, GatewayID: u.Service.Gateway.String(), ResourceID: "pinhole:" + id, Kind: "ipv6-pinhole", Token: pinholeToken{PinholeID: id}}, nil
+	return r.Lease{External: request.Endpoint.Local, Lifetime: request.Lifetime, GatewayID: u.Service.Gateway.String(), ResourceID: "pinhole:" + id, Kind: "ipv6-pinhole", Token: pinholeToken{PinholeID: id, endpoint: request.Endpoint, scope: request.Scope}}, nil
 }
 func seconds(lifetime time.Duration) string {
 	return strconv.FormatInt(int64(lifetime/time.Second), 10)
+}
+
+func parseUPnPBool(raw string) (value, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true":
+		return true, true
+	case "0", "false":
+		return false, true
+	default:
+		return false, false
+	}
 }

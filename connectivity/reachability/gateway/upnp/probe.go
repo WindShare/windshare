@@ -58,7 +58,7 @@ func (a *Auto) selection(ctx context.Context, it *upnpCandidates, request r.Requ
 }
 
 func (s *upnpSelection) client(service Service) *Client {
-	return &Client{Service: service, HTTP: s.auto.HTTP, Observe: s.auto.Observe}
+	return s.auto.client(service)
 }
 
 func (s *upnpSelection) start(ctx context.Context, service Service) {
@@ -101,7 +101,7 @@ func (s *upnpSelection) schedule(ctx context.Context) (<-chan struct{}, error) {
 	if s.headStart != nil || s.inFlight == maxConcurrentProbes {
 		return nil, nil
 	}
-	service, changed, err := s.candidates.poll(ctx, s.auto.discover)
+	service, changed, err := s.candidates.poll(ctx, s.auto.discoverFunc())
 	switch {
 	case err == nil && changed == nil:
 		s.start(ctx, service)

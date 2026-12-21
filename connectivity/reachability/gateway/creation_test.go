@@ -20,17 +20,17 @@ func TestUnconfirmedPinholeAllowsImmediateIPv6PCP(t *testing.T) {
 	local := netip.MustParseAddrPort("[2606:4700::1]:4000")
 	observer := networkstate.Observer{}
 	snapshot, _ := observer.Observe(networkstate.State{
-		Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.168.1.2"), InterfaceIndex: 7}, {IP: local.Addr(), InterfaceIndex: 7}},
+		Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.168.1.2"), InterfaceIndex: 7}, {IP: local.Addr(), InterfaceIndex: 7}, {IP: netip.MustParseAddr("fe80::2%7"), InterfaceIndex: 7}},
 		Routes:    []networkstate.Route{{InterfaceIndex: 7, Family: 4, Gateway: netip.MustParseAddr("192.168.1.1")}, {InterfaceIndex: 7, Family: 6, Gateway: netip.MustParseAddr("fe80::1%7")}},
 	}, now)
 	discovery := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) { return DHCPOptions{}, nil }})
 	defer discovery.Close()
 	gateways := discovery.Gateways(snapshot, nil)
-	auto := gateways[2].(*upnp.Auto)
+	auto := gateways[4].(*upnp.Auto)
 	writes := 0
 	// Replace only SSDP selection. The SOAP client and PCP codec exercise
-	// the same failure classification and candidate ordering as production.
-	gateways[2] = &upnp.Client{Service: upnp.Service{URL: "http://192.168.1.1/ctl", Type: upnp.WANIPv6Firewall, Egress: auto.Egress, Gateway: auto.Gateway, ControlLocal: auto.ControlLocal},
+	// the same failure classification as production.
+	firewall := &upnp.Client{Service: upnp.Service{URL: "http://[fe80::1]/ctl", Type: upnp.WANIPv6Firewall, Egress: auto.Egress, Gateway: auto.Gateway},
 		HTTP: func(req *http.Request) (*http.Response, error) {
 			if strings.Contains(req.Header.Get("SOAPAction"), "GetFirewallStatus") {
 				body := "<Envelope><Body><GetFirewallStatusResponse><FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>1</InboundPinholeAllowed></GetFirewallStatusResponse></Body></Envelope>"
@@ -40,7 +40,9 @@ func TestUnconfirmedPinholeAllowsImmediateIPv6PCP(t *testing.T) {
 			return nil, io.ErrUnexpectedEOF
 		},
 	}
-	pcp := gateways[3].(*discoveredPCP).fallback
+	// A second IPv6 router remains independent of the unconfirmed pinhole.
+	pcp := &PCP{Server: netip.MustParseAddrPort("[fe80::3%7]:5351"), Egress: auto.Egress}
+	gateways = []r.Gateway{firewall, pcp}
 	pcp.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, pkt []byte) ([]byte, error) {
 		out := pcpResponse(pkt)
 		ip := local.Addr().As16()
@@ -198,10 +200,8 @@ func TestPCPGrantRestoresRecoveryOnlyForItsRouterGroup(t *testing.T) {
 			if len(p.authority.Facts()) != 0 {
 				t.Fatal("lost PCP grant remained published")
 			}
-			for _, pending := range []bool{true, true, false} {
-				if step() != pending {
-					t.Fatal("expected PCP, NAT-PMP, then UPnP")
-				}
+			if step() || p.natCalls != 2 {
+				t.Fatal("expected quick PCP and NAT-PMP refusals to reach UPnP in the same pass")
 			}
 			if p.writes != 2 {
 				t.Fatal("failed to fall back to UPnP after lease loss", p.writes)

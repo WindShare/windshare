@@ -167,10 +167,28 @@ func (a *Authority) Facts() []Fact {
 	return facts
 }
 
-// Reconcile is invoked by the connectivity owner's background maintenance
-// worker. Each resource owns one gateway window per pass, including the
-// independent servers remaining after a failed rollback. Joining workers
-// between windows keeps capacity bounded and operations single-flight.
+// Fast local failures (e.g. ICMP unreachable or immediate refusal) can advance
+// through one protocol chain without waiting on a slow sibling, while slow
+// timeouts yield after one step so new demands and renewals stay bounded near
+// OperationTimeout.
+const (
+	maxStepsPerPass     = 3
+	fastFallbackDivisor = 4
+)
+
+type stepOutcome uint8
+
+const (
+	stepDone stepOutcome = iota
+	// stepContinue permits another fast fallback step within the same pass.
+	stepContinue
+	// stepYieldFallback reports FallbackPending so a rewound plan runs on the
+	// next pass rather than looping again inside the current pass.
+	stepYieldFallback
+)
+
+// Reconcile runs independent resources concurrently. Each step rechecks
+// demand and deadlines. Serialized passes preserve single-flight.
 //
 // When onLeaseReady is non-nil, it is invoked outside the state lock as soon as
 // a lease is created or changes its external endpoint, without waiting for
@@ -192,9 +210,10 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 	for _, d := range a.demands {
 		key := resourceKey{d.Endpoint, d.Scope}
 		if !d.Direct && a.resources[key] == nil && len(a.resources) < a.config.Capacity {
+			req := Request{Endpoint: d.Endpoint, Scope: d.Scope, Lifetime: a.config.LeaseTTL}
 			a.resources[key] = &resource{
-				request:  Request{Endpoint: d.Endpoint, Scope: d.Scope, Lifetime: a.config.LeaseTTL},
-				creation: newCreationPlan(now.Add(a.config.HeadStart), a.gateways),
+				request:  req,
+				creation: newCreationPlan(now.Add(a.config.HeadStart), a.gateways, req),
 			}
 		}
 	}
@@ -203,21 +222,34 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 		keys = append(keys, key)
 	}
 	a.mu.Unlock()
+	fastBudget := a.config.OperationTimeout / fastFallbackDivisor
 	var fallbackPending atomic.Bool
 	var history historyPass
 	var workers sync.WaitGroup
 	for _, key := range keys {
 		workers.Go(func() {
-			if a.reconcileResource(ctx, key, onLeaseReady, &history) {
-				fallbackPending.Store(true)
+			for step := range maxStepsPerPass {
+				if step > 0 && a.config.Now().Sub(now) >= fastBudget {
+					fallbackPending.Store(true)
+					return
+				}
+				switch a.reconcileResource(ctx, key, onLeaseReady, &history) {
+				case stepDone:
+					return
+				case stepYieldFallback:
+					fallbackPending.Store(true)
+					return
+				case stepContinue:
+				}
 			}
+			fallbackPending.Store(true)
 		})
 	}
 	workers.Wait()
 	return ReconcileResult{FallbackPending: fallbackPending.Load()}
 }
 
-func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLeaseReady func(Fact), history *historyPass) bool {
+func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLeaseReady func(Fact), history *historyPass) stepOutcome {
 	a.mu.Lock()
 	r := a.resources[key]
 	now := a.config.Now()
@@ -238,19 +270,19 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		}
 		if now.Before(r.graceUntil) && !a.closed && key.endpoint.Generation > a.retiredThrough {
 			a.mu.Unlock()
-			return false
+			return stepDone
 		}
 		delete(a.resources, key)
 		a.mu.Unlock()
 		if r.term != nil {
 			a.releaseLease(ctx, key, r)
 		}
-		return false
+		return stepDone
 	}
 	r.graceUntil = time.Time{}
 	if ctx.Err() != nil {
 		a.mu.Unlock()
-		return false
+		return stepDone
 	}
 	target, excluded := a.operationDue(key, r, now)
 	var check mappingRead
@@ -259,7 +291,7 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		check = a.nextCheck(key, r, now, history)
 		if check.read == nil {
 			a.mu.Unlock()
-			return false
+			return stepDone
 		}
 	}
 	r.operationUntil = minTime(a.demandUntil(key, now, r.term != nil), now.Add(a.config.OperationTimeout))
@@ -287,13 +319,20 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 			a.emit(Event{Kind: "lease-capacity-check", Endpoint: key.endpoint, Scope: key.scope, GatewayID: check.router.addr.String()})
 		}
 		absent, err := check.read(operation)
-		return a.finishMappingCheck(key, r, check, absent, err)
+		if a.finishMappingCheck(key, r, check, absent, err) {
+			return stepYieldFallback
+		}
+		return stepDone
 	}
 
-	return a.runGatewayWindow(operation, key, r, target, excluded, onLeaseReady) && ctx.Err() == nil
+	outcome := a.runGatewayWindow(operation, key, r, target, excluded, onLeaseReady)
+	if ctx.Err() != nil {
+		return stepDone
+	}
+	return outcome
 }
 
-func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *resource, target creationTarget, excluded []netip.Addr, onLeaseReady func(Fact)) bool {
+func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *resource, target creationTarget, excluded []netip.Addr, onLeaseReady func(Fact)) stepOutcome {
 	for {
 		result := a.tryGateway(ctx, r, target, excluded)
 		a.mu.Lock()
@@ -303,7 +342,7 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 			a.mu.Unlock()
 			a.signal()
 			a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.Lease.GatewayID})
-			return false
+			return stepDone
 		}
 		if result.Status == LeaseGranted {
 			term := result.confirmedTerm(now)
@@ -313,7 +352,7 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 				r.term = term
 				a.mu.Unlock()
 				a.releaseLease(ctx, key, r)
-				return false
+				return stepDone
 			case term.live(now):
 				announce := !result.previous.live(now) || term.lease.External != result.previous.lease.External
 				r.install(term)
@@ -327,17 +366,18 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 					ServerEpoch: result.Lease.GrantEpoch, ServerRestarted: result.Restart != nil,
 				})
 				a.signal()
-				return false
+				return stepDone
 			default:
 				result.LeaseResult = result.expiredGrantResult()
 			}
 		}
 
+		refreshing := r.refreshPending
 		event := a.finishWithoutLease(key, r, result, now)
 		lost := result.previous != nil && r.term == nil
 		target, excluded = a.nextAfterFailure(key, r, result, now)
-		// Only the untried tail of this window can run inline. A new gateway
-		// or a recovered group gets a separate budget on the next pass.
+		// Only the untried tail can share this deadline. A new gateway
+		// must recheck demand and the remaining fast fallback budget.
 		resume := target.gateway == result.gateway && target.continuation != nil && ctx.Err() == nil
 		if !resume {
 			r.cancel = nil
@@ -346,7 +386,15 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 
 		a.reportGatewayFailure(key, result, event, lost, resume)
 		if !resume {
-			return target.gateway != nil
+			if target.gateway == nil {
+				return stepDone
+			}
+			// A refresh rewinds the plan. Recovery and uncertain writes require
+			// a fresh admission pass, even when the failure was immediate.
+			if refreshing || result.previous != nil || result.constrainsCreation() || result.interrupted {
+				return stepYieldFallback
+			}
+			return stepContinue
 		}
 	}
 }

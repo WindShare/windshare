@@ -1,6 +1,9 @@
 package reachability
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 type checkPurpose uint8
 
@@ -168,7 +171,7 @@ func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappi
 		delete(a.holds[check.router], check.target)
 		if gateway != nil && check.purpose == checkOwnMapping {
 			for other, waiting := range a.resources {
-				if check.router.onRoute(other) && check.target.affects(other) && waiting.term == nil {
+				if check.router.onRoute(other) && check.target.affects(other) && waiting.term == nil && slices.Contains(waiting.creation.catalog, gateway) {
 					waiting.creation.pending[gateway.index] = creationTarget{gateway: gateway}
 				}
 			}

@@ -16,7 +16,7 @@ import (
 var errInvalidLease = errors.Join(r.ErrLeaseLost, r.ErrInvalidResponse)
 
 func unknownWrite(cause error) (r.LeaseResult, installFallback) {
-	return r.UnresolvedWrite(r.MappingEvidence{}, cause), noInstallFallback
+	return r.UnresolvedWrite(r.MappingEvidence{}, cause), stopOperation
 }
 
 // Cleanup must outlive the demand that authorized creation.
@@ -46,11 +46,17 @@ func (u *Client) install(ctx context.Context, plan *reservationPlan, external ne
 		if err != nil {
 			return r.Failed(err), fallbackForCreation(err)
 		}
-		return r.Granted(lease), noInstallFallback
+		return r.Granted(lease), stopOperation
 	}
 	write, outcome := u.reservePort(ctx, plan)
 	switch outcome {
-	case writeNotSent, writeRejected:
+	case writeNotSent:
+		// Cancellation during a read-only vacancy check leaves no live write.
+		if errors.Is(write.err, context.Canceled) || errors.Is(write.err, context.DeadlineExceeded) {
+			return r.Failed(write.err), stopOperation
+		}
+		return r.Failed(write.err), fallbackForCreation(write.err)
+	case writeRejected:
 		return r.Failed(write.err), fallbackForCreation(write.err)
 	case writeUncertain:
 		u.trace(request, "upnp-write-unconfirmed", write.err)
@@ -98,15 +104,15 @@ func (u *Client) failedReadback(ctx context.Context, request r.Request, lease r.
 			return unknownWrite(cause)
 		}
 		if renewing {
-			return r.Lost(cause), noInstallFallback
+			return r.Lost(cause), stopOperation
 		}
 		return r.Lost(cause), tryNextService
 	case renewing:
 		if write.err != nil || errors.Is(readErr, r.ErrInvalidResponse) {
-			return r.UnconfirmedRenewal(cause, r.RetryWithBackoff), noInstallFallback
+			return r.UnconfirmedRenewal(cause, r.RetryWithBackoff), stopOperation
 		}
 		// The write was acknowledged even if the verification read never left.
-		return r.UnconfirmedRenewal(cause, r.RetryNormally), noInstallFallback
+		return r.UnconfirmedRenewal(cause, r.RetryNormally), stopOperation
 	case write.err != nil:
 		return unknownWrite(cause)
 	}
@@ -119,7 +125,7 @@ func (u *Client) failedReadback(ctx context.Context, request r.Request, lease r.
 	if !absent {
 		return unknownWrite(cause)
 	}
-	return r.Lost(cause), noInstallFallback
+	return r.Lost(cause), stopOperation
 }
 
 type mappingToken struct {
@@ -250,7 +256,7 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 		write.observedDescription = result.observedDescription
 		lease.Token = write.mappingToken
 		lease.Lifetime = result.lifetime.duration
-		return r.Granted(lease), noInstallFallback
+		return r.Granted(lease), stopOperation
 	case revokeInvalidMapping:
 		lease.Token = write.mappingToken
 		u.trace(request, "upnp-invalid-mapping-rollback", r.ErrInvalidResponse)
@@ -263,10 +269,10 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 		if !renewing && write.err == nil {
 			return r.Lost(cause), tryNextService
 		}
-		return r.Lost(cause), noInstallFallback
+		return r.Lost(cause), stopOperation
 	case retainPreviousLease:
 		// The old lease remains usable only until its original expiry.
-		return r.UnconfirmedRenewal(write.err, r.RetryWithBackoff), noInstallFallback
+		return r.UnconfirmedRenewal(write.err, r.RetryWithBackoff), stopOperation
 	}
 	// Losing authority to publish or renew a mapping does not confer
 	// authority to remove it, even if the IGD reports a permanent lease.
@@ -285,7 +291,7 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 			lost = r.UnresolvedWrite(r.MappingEvidence{}, err)
 		}
 		lost.DisputedPort = u.portConflict(request, write.port)
-		return lost, noInstallFallback
+		return lost, stopOperation
 	}
 	return u.unresolvedMapping(request, write.port, result, err)
 }
@@ -304,7 +310,7 @@ func (u *Client) unresolvedMapping(request r.Request, port uint16, result mappin
 	if lifetime.kind == lifetimePermanent {
 		evidence.CheckAbsent = u.checkVacancy(request, port)
 	}
-	return r.UnresolvedWrite(evidence, cause), noInstallFallback
+	return r.UnresolvedWrite(evidence, cause), stopOperation
 }
 
 func (u *Client) portConflict(request r.Request, port uint16) *r.PortConflict {

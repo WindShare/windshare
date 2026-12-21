@@ -33,6 +33,10 @@ func TestUPnPCreationCancellationWithSurvivingDemand(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				route := testUPnPRoute()
+				svc := service(tc.serviceType)
+				if tc.serviceType == WANIPv6Firewall {
+					route, svc = firewallRoute(), ipv6Service(tc.serviceType)
+				}
 				var a *r.Authority
 				var interrupted bool
 				var writes, deletes int
@@ -40,9 +44,9 @@ func TestUPnPCreationCancellationWithSurvivingDemand(t *testing.T) {
 				var failure error
 				var hold time.Duration
 				auto := &Auto{
-					Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+					Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-						publish([]Service{service(tc.serviceType)})
+						publish([]Service{svc})
 						return nil
 					},
 					HTTP: func(req *http.Request) (*http.Response, error) {

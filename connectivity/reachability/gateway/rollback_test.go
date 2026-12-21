@@ -159,7 +159,7 @@ func TestDatagramFallbackAfterRollback(t *testing.T) {
 					pending = step(r.DefaultLeaseTTL / 2)
 				}
 				if mode != "rollback" && mode != "renewal" {
-					if !pending || step(0) || fallback != 1 {
+					if pending || fallback != 1 || step(0) || fallback != 1 {
 						t.Fatal("ordinary fallback blocked", hold, fallback)
 					}
 					return

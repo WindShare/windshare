@@ -44,11 +44,11 @@ func TestGrantDeadlineAndIndependentFallback(t *testing.T) {
 			}
 			step()
 			now = now.Add(DefaultHeadStart)
-			if !step() {
-				t.Fatal("first probe did not advance")
-			}
 			expires := now.Add(lifetime)
 			pending := step()
+			if first.creates != 1 || primary.creates != 1 {
+				t.Fatal("quick rejection did not advance to the next gateway")
+			}
 			if tc.live {
 				if pending || len(announced) != 1 || announced[0].ExpiresAt != expires || backup.creates != 0 {
 					t.Fatal("usable grant did not keep its original deadline", pending, announced)

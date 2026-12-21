@@ -127,9 +127,12 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 		return &result
 	}
 	p.mu.Unlock()
-	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0)) {
+	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForNextWave) {
 		return &Result{Stopped: true}
 	}
+	// Discard stale mapping and remote-network hints from the spent wave so
+	// the fresh wave keeps its deferred late-mapping opportunity intact.
+	p.consumeConnectivityHint()
 	*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 	return nil
 }
@@ -138,12 +141,12 @@ func (p *Path) awaitMappingOpportunity(wave recoveryWave) bool {
 	if p.config.Purpose != v2signal.ThroughputExploration && wave.attempts == 0 && p.deferred == nil && p.config.Native != nil && p.currentDemand() == ContentDemand {
 		p.deferred = p.budget().reserveDeferred(now, p.attemptBudget())
 	}
-	if p.deferred == nil || wave.attempts != AttemptsPerWave-1 || p.mappingReady() {
+	if p.deferred == nil || wave.attempts != AttemptsPerWave-1 || p.hasConnectivityHint() {
 		return true
 	}
 	delay := max(min(MappingOpportunityDelay, WaveBudget-p.minimumOpportunity())-now.Sub(wave.started), 0)
 	p.setResourceActive(true)
-	return p.wait(delay)
+	return p.wait(delay, waitForConnectivity)
 }
 func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Result) {
 	if !p.awaitMappingOpportunity(*wave) {
@@ -161,7 +164,7 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 		if p.config.StopAfterWave {
 			return nil, &Result{Cause: ErrWaveExhausted}
 		}
-		if !p.wait(delay) {
+		if !p.wait(delay, waitForBudget) {
 			return nil, &Result{Stopped: true}
 		}
 		return nil, nil
@@ -186,7 +189,7 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 }
 
 func (p *Path) reserveAttemptBudget(now time.Time, attempts int, limit time.Duration) (func(time.Duration), time.Duration) {
-	ready := p.consumeMapping()
+	ready := p.consumeConnectivityHint()
 	if p.deferred != nil && (ready || attempts == AttemptsPerWave-1) {
 		return p.takeDeferred(), 0
 	}
@@ -250,13 +253,13 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 	// wall-clock wave and application rate limits, but return its negotiation allowance.
 	if deferred {
 		wave.attempts--
-		if !p.wait(ResourceRetryDelay) {
+		if !p.wait(ResourceRetryDelay, waitForBudget) {
 			return &Result{Stopped: true}
 		}
 		return nil
 	}
 	delay := time.Duration(wave.attempts) * time.Second
-	if !p.wait(delay) {
+	if !p.wait(delay, waitForConnectivity) {
 		return &Result{Stopped: true}
 	}
 	return nil

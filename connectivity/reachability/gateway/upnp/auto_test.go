@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
@@ -34,12 +37,13 @@ func TestDescriptionBoundsAndTrust(t *testing.T) {
 }
 
 func TestAutomaticUPnPLifecycleAndValidation(t *testing.T) {
-	auto := &Auto{Gateway: netip.MustParseAddr("192.168.1.1"), Egress: "7", ControlLocal: netip.MustParseAddr("192.168.1.2"),
-		discover: func(_ context.Context, route upnpRoute, publish func([]Service) bool) error {
-			if route.local.String() != "192.168.1.2" || route.egress != "7" {
+	route := firewallRoute()
+	auto := &Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
+		discover: func(_ context.Context, got upnpRoute, publish func([]Service) bool) error {
+			if got.local != route.local || got.gateway != route.gateway || got.egress != route.egress {
 				return errors.New("egress affinity")
 			}
-			publish([]Service{service("unknown"), service(WANIPv6Firewall)})
+			publish([]Service{ipv6Service("unknown"), ipv6Service(WANIPv6Firewall)})
 			return nil
 		},
 		HTTP: func(req *http.Request) (*http.Response, error) {
@@ -85,7 +89,139 @@ func TestAutomaticUPnPLifecycleAndValidation(t *testing.T) {
 	if err = auto.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("egress")
 	}
-	if err = discoverUPnP(context.Background(), upnpRoute{local: netip.MustParseAddr("::1"), gateway: auto.Gateway}, nil); err == nil {
+	if err = discoverUPnP(context.Background(), upnpRoute{local: netip.MustParseAddr("::1"), gateway: auto.Gateway}, nil, nil); err == nil {
 		t.Fatal("IPv6 SSDP")
 	}
+}
+
+func TestAutoApplicableDiscoveryRouteContract(t *testing.T) {
+	v6Req := request()
+	v6Req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
+	for _, tc := range []struct {
+		name    string
+		egress  string
+		gateway netip.Addr
+		local   netip.Addr
+		want    bool
+	}{
+		{"valid ipv6 route", "7", netip.MustParseAddr("fe80::1%7"), netip.MustParseAddr("fe80::2%7"), true},
+		{"missing discovery local", "7", netip.MustParseAddr("fe80::1%7"), netip.Addr{}, false},
+		{"non-link-local discovery local", "7", netip.MustParseAddr("fe80::1%7"), netip.MustParseAddr("2606:4700::2"), false},
+		{"unscoped discovery local", "7", netip.MustParseAddr("fe80::1%7"), netip.MustParseAddr("fe80::2"), false},
+		{"mismatched discovery local zone", "7", netip.MustParseAddr("fe80::1%7"), netip.MustParseAddr("fe80::2%12"), false},
+		{"non-link-local gateway", "7", netip.MustParseAddr("2606:4700::1"), netip.MustParseAddr("fe80::2%7"), false},
+		{"unscoped gateway", "7", netip.MustParseAddr("fe80::1"), netip.MustParseAddr("fe80::2%7"), false},
+		{"mismatched gateway zone", "7", netip.MustParseAddr("fe80::1%12"), netip.MustParseAddr("fe80::2%7"), false},
+		{"ipv4-mapped discovery local", "7", netip.MustParseAddr("fe80::1%7"), netip.MustParseAddr("::ffff:192.168.1.2"), false},
+		{"non-numeric egress", "eth0", netip.MustParseAddr("fe80::1%eth0"), netip.MustParseAddr("fe80::2%eth0"), false},
+		{"zero egress", "0", netip.MustParseAddr("fe80::1%0"), netip.MustParseAddr("fe80::2%0"), false},
+		{"negative egress", "-1", netip.MustParseAddr("fe80::1%-1"), netip.MustParseAddr("fe80::2%-1"), false},
+		{"signed egress", "+7", netip.MustParseAddr("fe80::1%+7"), netip.MustParseAddr("fe80::2%+7"), false},
+		{"leading-zero egress", "07", netip.MustParseAddr("fe80::1%07"), netip.MustParseAddr("fe80::2%07"), false},
+	} {
+		t.Run("ipv6/"+tc.name, func(t *testing.T) {
+			req := v6Req
+			req.Endpoint.Egress = tc.egress
+			var discovers atomic.Int32
+			auto := &Auto{
+				Egress:         tc.egress,
+				Gateway:        tc.gateway,
+				DiscoveryLocal: tc.local,
+				discover: func(context.Context, upnpRoute, func([]Service) bool) error {
+					discovers.Add(1)
+					return r.ErrUnavailable
+				},
+			}
+			if got := auto.Applicable(req); got != tc.want {
+				t.Fatalf("Applicable() = %v, want %v", got, tc.want)
+			}
+			if tc.want {
+				return
+			}
+			if err := auto.Create(t.Context(), req).Err; !errors.Is(err, r.ErrUnavailable) {
+				t.Fatalf("Create() = %v, want ErrUnavailable", err)
+			}
+			if discovers.Load() != 0 || len(auto.cache.entries) != 0 {
+				t.Fatalf("inapplicable IPv6 Auto started discovery=%d or allocated cache=%d", discovers.Load(), len(auto.cache.entries))
+			}
+			if err := discoverUPnP(t.Context(), auto.routeFor(req), nil, nil); !errors.Is(err, r.ErrUnavailable) {
+				t.Fatalf("discoverUPnP() = %v, want ErrUnavailable", err)
+			}
+		})
+	}
+
+	v4Req := request()
+	for _, tc := range []struct {
+		name  string
+		local netip.Addr
+		want  bool
+	}{
+		{"omitted discovery local", netip.Addr{}, true},
+		{"valid ipv4 discovery local", netip.MustParseAddr("192.168.1.2"), true},
+		{"ipv6 discovery local", netip.MustParseAddr("fe80::2%7"), false},
+		{"ipv4-mapped discovery local", netip.MustParseAddr("::ffff:192.168.1.2"), false},
+	} {
+		t.Run("ipv4/"+tc.name, func(t *testing.T) {
+			var discovers atomic.Int32
+			auto := &Auto{
+				Egress:         "7",
+				Gateway:        netip.MustParseAddr("192.168.1.1"),
+				DiscoveryLocal: tc.local,
+				discover: func(context.Context, upnpRoute, func([]Service) bool) error {
+					discovers.Add(1)
+					return r.ErrUnavailable
+				},
+			}
+			if got := auto.Applicable(v4Req); got != tc.want {
+				t.Fatalf("Applicable() = %v, want %v", got, tc.want)
+			}
+			if !tc.want {
+				if err := auto.Create(t.Context(), v4Req).Err; !errors.Is(err, r.ErrUnavailable) {
+					t.Fatalf("Create() = %v, want ErrUnavailable", err)
+				}
+				if discovers.Load() != 0 || len(auto.cache.entries) != 0 {
+					t.Fatalf("inapplicable IPv4 Auto started discovery=%d or allocated cache=%d", discovers.Load(), len(auto.cache.entries))
+				}
+				if err := discoverUPnP(t.Context(), auto.routeFor(v4Req), nil, nil); !errors.Is(err, r.ErrUnavailable) {
+					t.Fatalf("discoverUPnP() = %v, want ErrUnavailable", err)
+				}
+			}
+		})
+	}
+
+	// Authority skips misconfigured IPv6 Auto at planning time without emitting
+	// misleading gateway-unavailable events or touching its cache.
+	synctest.Test(t, func(t *testing.T) {
+		var discovers atomic.Int32
+		var events []r.Event
+		auto := &Auto{
+			Egress:  "7",
+			Gateway: netip.MustParseAddr("fe80::1%7"),
+			discover: func(context.Context, upnpRoute, func([]Service) bool) error {
+				discovers.Add(1)
+				return r.ErrUnavailable
+			},
+		}
+		authority := r.New(r.Config{
+			Gateways: []r.Gateway{auto},
+			Observe:  func(e r.Event) { events = append(events, e) },
+		})
+		defer authority.Close(t.Context())
+		if err := authority.SetDemand(r.Demand{
+			ID:       "v6",
+			Content:  true,
+			Endpoint: v6Req.Endpoint,
+			Until:    time.Now().Add(time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		authority.Reconcile(t.Context(), nil)
+		time.Sleep(r.DefaultHeadStart)
+		authority.Reconcile(t.Context(), nil)
+		authority.RefreshUnavailable([]r.GatewayNetwork{v6Req.Endpoint.GatewayNetwork()})
+		authority.Reconcile(t.Context(), nil)
+		if discovers.Load() != 0 || len(auto.cache.entries) != 0 || len(events) != 0 {
+			t.Fatalf("misconfigured IPv6 Auto ran in Authority: discovers=%d cache=%d events=%+v", discovers.Load(), len(auto.cache.entries), events)
+		}
+	})
 }
