@@ -187,10 +187,13 @@ async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
                 )
                 .unwrap();
             held_sender
-                .promote_role(RoleRequest::Sender {
-                    mode: RegistrationMode::Fresh,
-                    registration: init.registration(),
-                })
+                .promote_role(
+                    RoleRequest::Sender {
+                        mode: RegistrationMode::Fresh,
+                        registration: init.registration(),
+                    },
+                    AdmissionPriority::Authenticated,
+                )
                 .unwrap();
             let held_receiver = capacity
                 .accept(
@@ -201,7 +204,9 @@ async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
                     AdmissionPriority::Authenticated,
                 )
                 .unwrap();
-            held_receiver.promote_role(RoleRequest::Receiver).unwrap();
+            held_receiver
+                .promote_role(RoleRequest::Receiver, AdmissionPriority::Authenticated)
+                .unwrap();
 
             for (id, frame, expected) in [
                 (
@@ -252,10 +257,13 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
                 )
                 .unwrap();
             held_sender
-                .promote_role(RoleRequest::Sender {
-                    mode: RegistrationMode::Fresh,
-                    registration: init.registration(),
-                })
+                .promote_role(
+                    RoleRequest::Sender {
+                        mode: RegistrationMode::Fresh,
+                        registration: init.registration(),
+                    },
+                    AdmissionPriority::Authenticated,
+                )
                 .unwrap();
 
             let (refused, mut writer, closure) = harness
@@ -423,7 +431,7 @@ async fn misbound_connection_share_aborts_at_ingress_without_admission_refusal()
 }
 
 #[test]
-fn host_role_gate_fails_closed_on_missing_port_and_share_mismatch() {
+fn host_role_gate_rejects_missing_port_missing_residency_and_share_mismatch() {
     use super::super::ingress::HostRoleGate;
     use crate::test_support::capture_events;
     use std::collections::BTreeMap;
@@ -434,9 +442,14 @@ fn host_role_gate_fails_closed_on_missing_port_and_share_mismatch() {
     let wrong_share = ShareId::new([0x7f; 12]).unwrap();
     let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
 
+    let residency = Runtime::default()
+        .access
+        .reserve(share, windshare_relay_access::Attribution::Anonymous)
+        .unwrap();
     let mut ports = BTreeMap::new();
     let mut gate = HostRoleGate {
         share,
+        residency: Some(&residency),
         ports: &ports,
     };
     let mut decision = RoleDecision::Allow;
@@ -456,8 +469,18 @@ fn host_role_gate_fails_closed_on_missing_port_and_share_mismatch() {
     let (misbound_port, _writer, _closure) =
         connection::test_channel_for(reference(100), wrong_share, Runtime::default());
     ports.insert(reference(100), misbound_port);
+    assert_eq!(
+        HostRoleGate {
+            share,
+            residency: None,
+            ports: &ports
+        }
+        .admit(reference(100), RoleRequest::Receiver),
+        RoleDecision::Refuse(crate::config::ADMISSION_RETRY)
+    );
     let mut gate = HostRoleGate {
         share,
+        residency: Some(&residency),
         ports: &ports,
     };
     let mut mismatch_decision = RoleDecision::Allow;

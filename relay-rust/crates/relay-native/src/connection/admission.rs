@@ -1,7 +1,7 @@
 //! Global and source capacity stay with every task that can retain socket resources.
 use super::{
     ConnectionLimits,
-    handover::{HandoverBudget, HandoverScope, Senders},
+    handover::{HandoverBudget, HandoverScope, SenderLease, Senders},
     pools::{Pool, Slot, Usage, public_sender_limit},
 };
 use crate::node::access::Bearer;
@@ -24,6 +24,8 @@ use windshare_relay_core::{
 const OWNER_CAPACITY_DIVISOR: u32 = 8;
 const AUTHENTICATED_CAPACITY_DIVISOR: u32 = 8;
 
+/// A capacity tier. During upgrade an authenticated share can sponsor a
+/// handshake at the middle tier without authenticating the caller.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum AdmissionPriority {
     Anonymous,
@@ -128,7 +130,6 @@ impl std::error::Error for Refusal {}
 
 pub struct Admission {
     pub(crate) usage: crate::node::usage::Meter,
-    priority: AdmissionPriority,
     capacity: Arc<Capacity>,
     source: IpAddr,
     share: ShareId,
@@ -230,12 +231,14 @@ impl Capacity {
         );
         Ok(Arc::new(Admission {
             usage: crate::node::usage::Meter::default(),
-            priority,
             capacity: Arc::clone(self),
             source,
             share,
             connection,
-            slot: Mutex::new(Slot::Control),
+            slot: Mutex::new(Slot {
+                pool: Pool::Control,
+                priority,
+            }),
             bearer: OnceLock::new(),
             share_attribution: Arc::new(OnceLock::new()),
         }))
@@ -276,18 +279,20 @@ impl State {
         &mut self,
         admission: &Admission,
         request: RoleRequest<'_>,
+        priority: AdmissionPriority,
         public_limit: usize,
     ) -> Result<Slot, Refusal> {
         let source = admission.source;
-        let priority = admission.priority;
         let limits = admission.capacity.limits;
-        let slot = match request {
-            RoleRequest::Sender { registration, .. } => {
-                Slot::Sender(registration.route().share_id())
-            }
-            RoleRequest::Receiver => Slot::Receiver,
+        let pool = match request {
+            RoleRequest::Sender { .. } => Pool::Sender,
+            RoleRequest::Receiver => Pool::Receiver,
         };
-        let pool = slot.pool();
+        let sender_lease = SenderLease {
+            connection: admission.connection,
+            source,
+            priority,
+        };
         let local = *self.sources.get(&source).expect("admitted source");
         let (global_limit, source_limit) = pool.limits(limits);
         let source_cap = admission_limit(source_limit, priority);
@@ -310,7 +315,7 @@ impl State {
                     registration,
                 } = request
                     && let Some(scope) = self.senders.try_handover(
-                        admission,
+                        sender_lease,
                         *registration,
                         HandoverBudget {
                             limits,
@@ -338,7 +343,7 @@ impl State {
         if handover.is_none()
             && let RoleRequest::Sender { registration, .. } = request
         {
-            self.senders.insert(admission, *registration);
+            self.senders.insert(sender_lease, *registration);
         }
         let local = self.sources.get_mut(&source).expect("admitted source");
         match handover {
@@ -358,13 +363,13 @@ impl State {
         }
         self.total.controls -= 1;
         local.controls -= 1;
-        Ok(slot)
+        Ok(Slot { pool, priority })
     }
 
     fn release(&mut self, admission: &Admission, slot: Slot) {
-        match slot {
-            Slot::Sender(share) => {
-                let charge = self.senders.release(share, admission.connection);
+        match slot.pool {
+            Pool::Sender => {
+                let charge = self.senders.release(admission.share, admission.connection);
                 if charge.public {
                     self.public.senders -= 1;
                 }
@@ -376,18 +381,14 @@ impl State {
                     self.decrement_source(source, Pool::Sender);
                 }
             }
-            Slot::Control | Slot::Receiver => {
-                self.release_pool(admission.source, admission.priority, slot.pool());
+            pool @ (Pool::Control | Pool::Receiver) => {
+                if pool == Pool::Receiver && slot.priority != AdmissionPriority::Owner {
+                    self.public[pool] -= 1;
+                }
+                self.total[pool] -= 1;
+                self.decrement_source(admission.source, pool);
             }
         }
-    }
-
-    fn release_pool(&mut self, source: IpAddr, priority: AdmissionPriority, pool: Pool) {
-        if pool != Pool::Control && priority != AdmissionPriority::Owner {
-            self.public[pool] -= 1;
-        }
-        self.total[pool] -= 1;
-        self.decrement_source(source, pool);
     }
 
     fn decrement_source(&mut self, source: IpAddr, pool: Pool) {
@@ -400,8 +401,8 @@ impl State {
 }
 
 impl Admission {
-    pub const fn priority(&self) -> AdmissionPriority {
-        self.priority
+    pub fn priority(&self) -> AdmissionPriority {
+        self.slot.lock().expect("admission lock").priority
     }
 
     pub(crate) fn set_bearer(&self, bearer: Bearer) {
@@ -429,41 +430,42 @@ impl Admission {
     /// Promote a lifecycle-validated connection from the control pool into its
     /// long-lived sender or receiver pool. Called exclusively through `RoleGate`
     /// so unauthenticated frames, absent-share probes, and `STOP` stay in control.
-    pub fn promote_role(&self, request: RoleRequest<'_>) -> Result<(), Refusal> {
+    pub fn promote_role(
+        &self,
+        request: RoleRequest<'_>,
+        priority: AdmissionPriority,
+    ) -> Result<(), Refusal> {
         if let RoleRequest::Sender { registration, .. } = request
             && registration.route().share_id() != self.share
         {
             // Lifecycle validates share identity before RoleGate; fail closed so a
-            // wiring bug cannot promote in relay-core while leaving Slot::Control here.
+            // wiring bug cannot promote in relay-core while retaining a control slot here.
             tracing::warn!(
                 event = "connection_role_share_mismatch",
                 connection = ?self.connection,
                 share = ?self.share,
                 registration_share = ?registration.route().share_id(),
                 source = %self.source,
-                priority = ?self.priority,
+                ?priority,
             );
             return Err(Refusal::ShareMismatch);
         }
         let mut slot = self.slot.lock().expect("admission lock");
-        if !matches!(*slot, Slot::Control) {
+        if slot.pool != Pool::Control {
             return Ok(());
         }
-        let pool = match request {
-            RoleRequest::Sender { .. } => Pool::Sender,
-            RoleRequest::Receiver => Pool::Receiver,
-        };
+        let control_priority = slot.priority;
         let public_limit = self.capacity.public_limit();
         let mut state = self.capacity.state.lock().expect("admission lock");
-        *slot = state.promote(self, request, public_limit).inspect_err(|&reason| {
+        *slot = state.promote(self, request, priority, public_limit).inspect_err(|&reason| {
             state.refusals.record(reason);
             tracing::debug!(event = "connection_admission_refused", connection = ?self.connection,
-                share = ?self.share, source = %self.source, priority = ?self.priority, ?pool, %reason);
+                share = ?self.share, source = %self.source, ?control_priority, ?priority, pool = ?request.role(), %reason);
         })?;
         drop(state);
         drop(slot);
         tracing::debug!(event = "connection_role_admitted", connection = ?self.connection,
-            share = ?self.share, source = %self.source, priority = ?self.priority, ?pool);
+            share = ?self.share, source = %self.source, ?control_priority, ?priority, pool = ?request.role());
         Ok(())
     }
 }
@@ -481,8 +483,8 @@ impl Drop for Admission {
             connection = ?self.connection,
             share = ?self.share,
             source = %self.source,
-            priority = ?self.priority,
-            ?slot
+            priority = ?slot.priority,
+            pool = ?slot.pool
         );
     }
 }

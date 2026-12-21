@@ -564,7 +564,7 @@ async fn connect_share(
     let admission = crate::test_support::socket_admission_for(share);
     if let Some(secret) = secret {
         let mut bearer = crate::node::access::Bearer::new(secret);
-        registry.node.access.admission_priority(
+        registry.node.access.control_priority(
             share,
             Some(&mut bearer),
             registry.environment.now().0 / 1000,

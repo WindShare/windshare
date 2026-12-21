@@ -13,6 +13,10 @@ impl Residency {
     pub const fn attribution(&self) -> Attribution {
         self.attribution
     }
+
+    pub(crate) fn role_priority(&self) -> AdmissionPriority {
+        self.access.read().priority_for(self.attribution)
+    }
 }
 
 impl Drop for Residency {

@@ -352,10 +352,13 @@ async fn health_survives_full_business_and_control_budgets_and_upgrade_owns_its_
     )
     .unwrap();
     business
-        .promote_role(windshare_relay_core::share::RoleRequest::Sender {
-            mode: windshare_relay_core::registration::RegistrationMode::Fresh,
-            registration: init.registration(),
-        })
+        .promote_role(
+            windshare_relay_core::share::RoleRequest::Sender {
+                mode: windshare_relay_core::registration::RegistrationMode::Fresh,
+                registration: init.registration(),
+            },
+            crate::connection::AdmissionPriority::Authenticated,
+        )
         .unwrap();
     let (response, upgraded) = exchange(&ingress, &format!("{UPGRADE_REQUEST}\r\n")).await;
     assert!(response.starts_with("HTTP/1.1 101 "));

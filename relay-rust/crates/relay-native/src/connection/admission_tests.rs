@@ -1,4 +1,4 @@
-use super::*;
+use super::{AdmissionPriority::Authenticated, *};
 use crate::test_support::{Fixture, connection};
 use std::time::Duration;
 use windshare_relay_core::registration::RegisterInit;
@@ -64,8 +64,8 @@ fn full_sender_capacity_preserves_bounded_stop_ingress() {
             crate::connection::AdmissionPriority::Authenticated,
         )
         .unwrap();
-    first.promote_role(fresh(&init)).unwrap();
-    second.promote_role(fresh(&init)).unwrap();
+    first.promote_role(fresh(&init), Authenticated).unwrap();
+    second.promote_role(fresh(&init), Authenticated).unwrap();
     assert_eq!(
         capacity.state.lock().unwrap().total,
         Usage {
@@ -93,7 +93,7 @@ fn full_sender_capacity_preserves_bounded_stop_ingress() {
         )
         .unwrap();
     assert_eq!(
-        competing.promote_role(fresh(&init)),
+        competing.promote_role(fresh(&init), Authenticated),
         Err(Refusal::Global(Pool::Sender)),
     );
     let other = "192.0.2.2".parse().unwrap();
@@ -157,8 +157,8 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
             crate::connection::AdmissionPriority::Authenticated,
         )
         .unwrap();
-    first.promote_role(fresh(&init)).unwrap();
-    first.promote_role(fresh(&init)).unwrap();
+    first.promote_role(fresh(&init), Authenticated).unwrap();
+    first.promote_role(fresh(&init), Authenticated).unwrap();
     let competing = capacity
         .accept(
             SOURCE_A,
@@ -169,10 +169,10 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
         )
         .unwrap();
     assert_eq!(
-        competing.promote_role(fresh(&init)),
+        competing.promote_role(fresh(&init), Authenticated),
         Err(Refusal::Source(Pool::Sender))
     );
-    second.promote_role(fresh(&init)).unwrap();
+    second.promote_role(fresh(&init), Authenticated).unwrap();
     assert_eq!(
         capacity.state.lock().unwrap().total,
         Usage {
@@ -182,7 +182,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
         }
     );
     drop(first);
-    competing.promote_role(fresh(&init)).unwrap();
+    competing.promote_role(fresh(&init), Authenticated).unwrap();
     drop(second);
     drop(competing);
     assert_eq!(capacity.state.lock().unwrap().total, Usage::default());
@@ -230,7 +230,9 @@ fn socket_descendants_keep_both_budgets_until_the_last_owner_is_destroyed() {
             )
             .unwrap();
         if business {
-            supervisor.promote_role(fresh(&init)).unwrap();
+            supervisor
+                .promote_role(fresh(&init), Authenticated)
+                .unwrap();
         }
         let writer = Arc::clone(&supervisor);
         let reader = Arc::clone(&supervisor);
@@ -255,7 +257,9 @@ fn socket_descendants_keep_both_budgets_until_the_last_owner_is_destroyed() {
                 crate::connection::AdmissionPriority::Authenticated,
             )
             .unwrap();
-        replacement.promote_role(fresh(&init)).unwrap();
+        replacement
+            .promote_role(fresh(&init), Authenticated)
+            .unwrap();
     }
 }
 

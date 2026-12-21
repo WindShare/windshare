@@ -31,7 +31,7 @@ fn open(
     request: RoleRequest<'_>,
 ) -> Result<Arc<Admission>, Refusal> {
     let lease = capacity.accept(source, share, connection(id), UnixMillis(0), priority)?;
-    lease.promote_role(request)?;
+    lease.promote_role(request, priority)?;
     Ok(lease)
 }
 
@@ -320,15 +320,18 @@ fn handover_allows_owner_upgrade_and_rejects_owner_downgrade_across_public_ceili
             );
         }
         // Anonymous -> Owner upgrade succeeds with zero public_overlaps (only `original` is public).
-        let promoted = open(
-            &cap,
-            replacement_source,
-            share_a,
-            13,
-            AdmissionPriority::Owner,
-            resume(&reg_a),
-        )
-        .unwrap();
+        let promoted = cap
+            .accept(
+                replacement_source,
+                share_a,
+                connection(13),
+                UnixMillis(0),
+                AdmissionPriority::Authenticated,
+            )
+            .unwrap();
+        promoted
+            .promote_role(resume(&reg_a), AdmissionPriority::Owner)
+            .unwrap();
         assert_eq!(cap.snapshot().senders.in_use, 2);
         assert_eq!(cap.snapshot().public.unwrap().senders, 1);
         assert_eq!(cap.state.lock().unwrap().senders.overlaps(), 1);

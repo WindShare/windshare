@@ -172,14 +172,14 @@ impl AuthorizedIdentity<'_> {
 }
 
 impl Service {
-    pub(crate) fn admission_priority(
+    pub(crate) fn control_priority(
         &self,
         share: ShareId,
         bearer: Option<&mut Bearer>,
         now: u64,
     ) -> AdmissionPriority {
         let state = self.read();
-        if let Some(priority) = state.known_priority(share, bearer.as_deref()) {
+        if let Some(priority) = state.known_control_priority(share, bearer.as_deref()) {
             return priority;
         }
         drop(state);
@@ -192,7 +192,7 @@ impl Service {
 
         let state = self.read();
         let priority = state
-            .known_priority(share, Some(bearer))
+            .known_control_priority(share, Some(bearer))
             .unwrap_or_else(|| {
                 state
                     .authorized_identity(share, Some(bearer), Some(Ok(proof.as_ref())), now)
@@ -286,27 +286,28 @@ impl Service {
 }
 
 impl State {
-    fn known_priority(&self, share: ShareId, bearer: Option<&Bearer>) -> Option<AdmissionPriority> {
-        let resident = self
-            .residents
-            .get(&share)
-            .map(|(attribution, _)| *attribution)
-            .filter(|attribution| {
-                *attribution != Attribution::Anonymous && !self.denied(share, *attribution)
-            });
+    fn known_control_priority(
+        &self,
+        share: ShareId,
+        bearer: Option<&Bearer>,
+    ) -> Option<AdmissionPriority> {
         let local = bearer.and_then(|bearer| self.credentials.get(bearer.digest));
-        let local_attribution = local.and_then(|entry| self.local_attribution(entry));
-        if resident.is_some_and(|attribution| self.owner(attribution))
-            || local_attribution.is_some_and(|attribution| self.owner(attribution))
+        if let Some(attribution) = local
+            .and_then(|entry| self.local_attribution(entry))
+            .filter(|value| !self.denied(share, *value))
         {
-            Some(AdmissionPriority::Owner)
-        } else if resident.is_some()
-            || local_attribution.is_some_and(|attribution| !self.denied(share, attribution))
-        {
-            Some(AdmissionPriority::Authenticated)
-        } else {
-            local.map(|_| AdmissionPriority::Anonymous)
+            return Some(self.priority_for(attribution));
         }
+
+        // JOIN, RESUME and STOP normally arrive without a node credential. A
+        // registered share can give them headroom over anonymous traffic, but
+        // only the caller's own local credential can spend the owner reserve.
+        if self.residents.get(&share).is_some_and(|(attribution, _)| {
+            *attribution != Attribution::Anonymous && !self.denied(share, *attribution)
+        }) {
+            return Some(AdmissionPriority::Authenticated);
+        }
+        local.map(|_| AdmissionPriority::Anonymous)
     }
 
     fn authorized_identity(

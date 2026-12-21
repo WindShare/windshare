@@ -12,6 +12,7 @@ use windshare_relay_core::{
 
 pub(super) struct HostRoleGate<'a> {
     pub(super) share: ShareId,
+    pub(super) residency: Option<&'a crate::node::access::Residency>,
     pub(super) ports: &'a BTreeMap<ConnectionRef, Outbox>,
 }
 
@@ -28,7 +29,21 @@ impl RoleGate for HostRoleGate<'_> {
             );
             return RoleDecision::Refuse(crate::config::ADMISSION_RETRY);
         };
-        match outbox.admission().promote_role(request) {
+        // REGISTER has reserved this share, JOIN and RESUME target its live
+        // route. A socket may predate both the route and its current owner.
+        let Some(residency) = self.residency else {
+            tracing::error!(
+                event = "connection_role_residency_missing",
+                share = ?self.share,
+                ?connection,
+                role = ?request.role(),
+            );
+            return RoleDecision::Refuse(crate::config::ADMISSION_RETRY);
+        };
+        match outbox
+            .admission()
+            .promote_role(request, residency.role_priority())
+        {
             Ok(()) => RoleDecision::Allow,
             Err(Refusal::ShareMismatch) => {
                 // Event::Connected binds admission.share to Actor.identity.share and
@@ -101,6 +116,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                     now,
                     &mut HostRoleGate {
                         share: self.identity.share,
+                        residency: self.residency.as_ref(),
                         ports: &self.ports,
                     },
                 );

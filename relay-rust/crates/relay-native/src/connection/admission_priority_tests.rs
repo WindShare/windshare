@@ -38,7 +38,7 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_role_capaci
                 priority,
             )?;
             if let Some(request) = request {
-                slot.promote_role(request)?;
+                slot.promote_role(request, priority)?;
             }
             Ok(slot)
         };
@@ -173,13 +173,15 @@ fn lowering_public_ceiling_preserves_existing_and_owner_connections() {
             UnixMillis(0),
             priority,
         )?;
-        a.promote_role(fresh)?;
+        a.promote_role(fresh, priority)?;
         Ok(a)
     };
     let first = open(1, AdmissionPriority::Anonymous).unwrap();
     let second = open(2, AdmissionPriority::Authenticated).unwrap();
     limit(2);
-    first.promote_role(fresh).unwrap();
+    first
+        .promote_role(fresh, AdmissionPriority::Anonymous)
+        .unwrap();
     assert!(matches!(
         open(3, AdmissionPriority::Anonymous),
         Err(Refusal::PublicCeiling)
@@ -193,4 +195,54 @@ fn lowering_public_ceiling_preserves_existing_and_owner_connections() {
     drop(second);
     assert!(open(6, AdmissionPriority::Anonymous).is_ok());
     drop(owner);
+}
+
+#[test]
+fn release_uses_the_priority_charged_at_role_admission() {
+    use AdmissionPriority::{Authenticated, Owner};
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
+    let capacity = Capacity::new(
+        ConnectionLimits::default(),
+        crate::config::CONNECTION_ATTEMPTS,
+        UnixMillis(0),
+    )
+    .unwrap();
+
+    for (control, role) in [(Authenticated, Owner), (Owner, Authenticated)] {
+        for request in [
+            RoleRequest::Sender {
+                mode: RegistrationMode::Fresh,
+                registration: init.registration(),
+            },
+            RoleRequest::Receiver,
+        ] {
+            let lease = capacity
+                .accept(
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                    share,
+                    connection(1),
+                    UnixMillis(0),
+                    control,
+                )
+                .unwrap();
+            lease.promote_role(request, role).unwrap();
+            assert_eq!(lease.priority(), role);
+            let expected = match request {
+                RoleRequest::Sender { .. } => Pool::Sender,
+                RoleRequest::Receiver => Pool::Receiver,
+            };
+            assert_eq!(
+                capacity.state.lock().unwrap().public[expected],
+                usize::from(role != Owner)
+            );
+            drop(lease);
+            let state = capacity.state.lock().unwrap();
+            assert_eq!(state.public, Usage::default());
+            assert_eq!(state.total, Usage::default());
+            assert!(state.sources.is_empty());
+            drop(state);
+        }
+    }
 }

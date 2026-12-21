@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::CONNECTION_ATTEMPTS,
-    connection::{Capacity, ConnectionLimits},
+    connection::{AdmissionPriority, Capacity, ConnectionLimits},
     test_support::{Fixture, connection},
 };
 use std::net::{IpAddr, Ipv4Addr};
@@ -26,17 +26,20 @@ impl Drop for DestructionProbe {
             fixture.identity().share,
             connection(2),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated,
+            AdmissionPriority::Authenticated,
         );
         if self.business {
             let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
             assert!(
                 attempt
                     .unwrap()
-                    .promote_role(RoleRequest::Sender {
-                        mode: RegistrationMode::Fresh,
-                        registration: init.registration(),
-                    })
+                    .promote_role(
+                        RoleRequest::Sender {
+                            mode: RegistrationMode::Fresh,
+                            registration: init.registration(),
+                        },
+                        AdmissionPriority::Authenticated
+                    )
                     .is_err()
             );
         } else {
@@ -74,11 +77,13 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
                 share,
                 connection(1),
                 UnixMillis(0),
-                crate::connection::AdmissionPriority::Authenticated,
+                AdmissionPriority::Authenticated,
             )
             .unwrap();
         if business {
-            admission.promote_role(fresh).unwrap();
+            admission
+                .promote_role(fresh, AdmissionPriority::Authenticated)
+                .unwrap();
         }
         let socket = AdmittedSocket::new(
             DestructionProbe {
@@ -94,9 +99,11 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
                 share,
                 connection(3),
                 UnixMillis(0),
-                crate::connection::AdmissionPriority::Authenticated,
+                AdmissionPriority::Authenticated,
             )
             .unwrap();
-        replacement.promote_role(fresh).unwrap();
+        replacement
+            .promote_role(fresh, AdmissionPriority::Authenticated)
+            .unwrap();
     }
 }
