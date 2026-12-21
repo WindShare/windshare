@@ -87,7 +87,7 @@ func TestAutomaticUPnPLifecycleAndValidation(t *testing.T) {
 	if _, err = auto.Create(context.Background(), req); err == nil {
 		t.Fatal("egress")
 	}
-	if err = discoverUPnP(context.Background(), upnpRoute{local: netip.MustParseAddr("::1"), gateway: auto.Gateway}, nil); err == nil {
+	if err = discoverUPnP(context.Background(), upnpRoute{local: netip.MustParseAddr("::1"), gateway: auto.Gateway}, nil, nil); err == nil {
 		t.Fatal("IPv6 SSDP")
 	}
 }
@@ -142,7 +142,7 @@ func TestAutoApplicableDiscoveryRouteContract(t *testing.T) {
 			if discovers.Load() != 0 || len(auto.cache.entries) != 0 {
 				t.Fatalf("inapplicable IPv6 Auto started discovery=%d or allocated cache=%d", discovers.Load(), len(auto.cache.entries))
 			}
-			if err := discoverUPnP(t.Context(), auto.routeFor(req), nil); !errors.Is(err, r.ErrUnavailable) {
+			if err := discoverUPnP(t.Context(), auto.routeFor(req), nil, nil); !errors.Is(err, r.ErrUnavailable) {
 				t.Fatalf("discoverUPnP() = %v, want ErrUnavailable", err)
 			}
 		})
@@ -180,7 +180,7 @@ func TestAutoApplicableDiscoveryRouteContract(t *testing.T) {
 				if discovers.Load() != 0 || len(auto.cache.entries) != 0 {
 					t.Fatalf("inapplicable IPv4 Auto started discovery=%d or allocated cache=%d", discovers.Load(), len(auto.cache.entries))
 				}
-				if err := discoverUPnP(t.Context(), auto.routeFor(v4Req), nil); !errors.Is(err, r.ErrUnavailable) {
+				if err := discoverUPnP(t.Context(), auto.routeFor(v4Req), nil, nil); !errors.Is(err, r.ErrUnavailable) {
 					t.Fatalf("discoverUPnP() = %v, want ErrUnavailable", err)
 				}
 			}

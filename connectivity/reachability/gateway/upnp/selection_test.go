@@ -42,7 +42,7 @@ func TestAutoUPnPKeepsListeningUntilUsableMapping(t *testing.T) {
 		auto := Auto{Gateway: route.gateway, Egress: route.egress,
 			discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
 				scans.Add(1)
-				socket := &ssdpFixture{replies: []ssdpReply{{source, base + "v2"}, {source, base + "duplicate"}, {source, base + "v1"}}}
+				socket := &ssdpFixture{replies: []ssdpReply{{source: source, location: base + "v2"}, {source: source, location: base + "duplicate"}, {source: source, location: base + "v1"}}}
 				return searchSSDP(ctx, socket, key, func(req *http.Request) (*http.Response, error) {
 					if req.URL.Path == "/v1" {
 						select {
@@ -53,7 +53,7 @@ func TestAutoUPnPKeepsListeningUntilUsableMapping(t *testing.T) {
 						return ssdpDescription(WANIPv1), nil
 					}
 					return ssdpDescription(WANIPv2, WANIPv6Firewall), nil
-				}, publish)
+				}, publish, nil)
 			},
 			HTTP: func(req *http.Request) (*http.Response, error) {
 				action := req.Header.Get("SOAPAction")

@@ -29,22 +29,36 @@ func TestIPv6SSDPBindsLocationAndControlToReplyLink(t *testing.T) {
 		socket := &ssdpFixture{target: netip.MustParseAddrPort("[ff02::c%7]:1900")}
 		socket.replies = []ssdpReply{
 			{},
-			{"[fe80::1%12]:1900", location + "/wrong-link"},
-			{"[fe80::1]:1900", location + "/unscoped"},
-			{"[fe80::3%7]:1900", location + "/wrong-source"},
-			{router, "http://[fe80::1%2512]/wrong-zone"},
-			{router, "http://[2001:4860::1]/other"},
-			{router, location},
+			{source: "[fe80::1%12]:1900", location: location + "/wrong-link"},
+			{source: "[fe80::1]:1900", location: location + "/unscoped"},
+			{source: "[fe80::3%7]:1900", location: location + "/wrong-source"},
+			{source: router, location: "http://[fe80::1%2512]/wrong-zone"},
+			{source: router, location: "http://[2001:4860::1]/other"},
+			{source: router, location: "http://[2001:4860::1]/other"},
+			{source: router, location: location},
 		}
 		var found []Service
+		var events []r.Event
 		err := searchSSDP(t.Context(), socket, route, func(req *http.Request) (*http.Response, error) {
 			if req.URL.String() != location {
 				t.Errorf("unexpected GET %s", req.URL)
 			}
 			return ssdpDescription(WANIPv6Firewall), nil
-		}, func(services []Service) bool { found = services; return true })
+		}, func(services []Service) bool { found = services; return true }, func(e r.Event) { events = append(events, e) })
 		if err != nil || !slices.Equal(socket.searches, []string{"1", "2", "1", "2"}) || len(found) != 1 || found[0].Gateway != route.gateway || found[0].URL != "http://[fe80::1]:5000/ctl" {
 			t.Fatal(err, found, socket.searches)
+		}
+		wantRejected := []string{"http://[fe80::1%2512]/wrong-zone", "http://[2001:4860::1]/other"}
+		if len(events) != len(wantRejected) {
+			t.Fatalf("events = %+v, want %d rejected location traces", events, len(wantRejected))
+		}
+		wantEndpoint := r.Endpoint{Generation: route.generation, Egress: route.egress}
+		for i, wantURL := range wantRejected {
+			e := events[i]
+			if e.Kind != "upnp-location-rejected" || e.Endpoint != wantEndpoint || e.GatewayID != route.gateway.String() ||
+				!errors.Is(e.Error, r.ErrInvalidResponse) || !strings.Contains(e.Error.Error(), wantURL) {
+				t.Fatalf("event[%d] = %+v, want upnp-location-rejected for %q", i, e, wantURL)
+			}
 		}
 		for _, bad := range []string{"http://[fe80::1%2512]/ctl", "http://[fe80::2]/ctl", "http://[2001:4860::1]/ctl"} {
 			xml := "<root><service><serviceType>" + WANIPv6Firewall + "</serviceType><controlURL>" + bad + "</controlURL></service></root>"

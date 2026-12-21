@@ -101,7 +101,7 @@ func (s *upnpSelection) schedule(ctx context.Context) (<-chan struct{}, error) {
 	if s.headStart != nil || s.inFlight == maxConcurrentProbes {
 		return nil, nil
 	}
-	service, changed, err := s.candidates.poll(ctx, s.auto.discover)
+	service, changed, err := s.candidates.poll(ctx, s.auto.discoverFunc())
 	switch {
 	case err == nil && changed == nil:
 		s.start(ctx, service)

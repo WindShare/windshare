@@ -509,11 +509,11 @@ func TestAutoUPnPEmptyScanCooldownLifecycle(t *testing.T) {
 							serviceKind = tc.matchType
 						}
 						if serviceKind != "" {
-							socket.replies = []ssdpReply{{tc.router, tc.location}}
+							socket.replies = []ssdpReply{{source: tc.router, location: tc.location}}
 						}
 						return searchSSDP(ctx, socket, key, func(*http.Request) (*http.Response, error) {
 							return ssdpDescription(serviceKind), nil
-						}, publish)
+						}, publish, observe)
 					},
 				}
 
@@ -630,7 +630,7 @@ func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
 		{
 			name: "description http non-200",
 			firstSocket: func() *ssdpFixture {
-				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{source: v6Router, location: v6Location}}}
 			},
 			firstDesc: func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
@@ -639,7 +639,7 @@ func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
 		{
 			name: "description http timeout",
 			firstSocket: func() *ssdpFixture {
-				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{source: v6Router, location: v6Location}}}
 			},
 			firstDesc: func(req *http.Request) (*http.Response, error) {
 				<-req.Context().Done()
@@ -649,7 +649,7 @@ func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
 		{
 			name: "description malformed xml",
 			firstSocket: func() *ssdpFixture {
-				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{source: v6Router, location: v6Location}}}
 			},
 			firstDesc: func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<root>"))}, nil
@@ -665,7 +665,7 @@ func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
 			firstSocket: func() *ssdpFixture {
 				return &ssdpFixture{
 					target:  v6Target,
-					replies: slices.Repeat([]ssdpReply{{"[fe80::99%7]:1900", v6Location}}, maxDiscoveryReplies),
+					replies: slices.Repeat([]ssdpReply{{source: "[fe80::99%7]:1900", location: v6Location}}, maxDiscoveryReplies),
 				}
 			},
 		},
@@ -675,9 +675,9 @@ func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
 				return &ssdpFixture{
 					target: v6Target,
 					replies: []ssdpReply{
-						{v6Router, "http://[fe80::1]:5000/a"},
-						{v6Router, "http://[fe80::1]:5000/b"},
-						{v6Router, "http://[fe80::1]:5000/c"},
+						{source: v6Router, location: "http://[fe80::1]:5000/a"},
+						{source: v6Router, location: "http://[fe80::1]:5000/b"},
+						{source: v6Router, location: "http://[fe80::1]:5000/c"},
 					},
 				}
 			},
@@ -686,7 +686,7 @@ func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
 		{
 			name: "matching service found but soap probe failed transiently",
 			firstSocket: func() *ssdpFixture {
-				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+				return &ssdpFixture{target: v6Target, replies: []ssdpReply{{source: v6Router, location: v6Location}}}
 			},
 			firstDesc: func(*http.Request) (*http.Response, error) { return ssdpDescription(WANIPv6Firewall), nil },
 			firstSOAP: func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF },
@@ -709,12 +709,12 @@ func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
 					},
 					discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
 						if scans.Add(1) == 1 {
-							return searchSSDP(ctx, tc.firstSocket(), key, tc.firstDesc, publish)
+							return searchSSDP(ctx, tc.firstSocket(), key, tc.firstDesc, publish, nil)
 						}
-						socket := &ssdpFixture{target: v6Target, replies: []ssdpReply{{v6Router, v6Location}}}
+						socket := &ssdpFixture{target: v6Target, replies: []ssdpReply{{source: v6Router, location: v6Location}}}
 						return searchSSDP(ctx, socket, key, func(*http.Request) (*http.Response, error) {
 							return ssdpDescription(WANIPv6Firewall), nil
-						}, publish)
+						}, publish, nil)
 					},
 				}
 

@@ -44,6 +44,16 @@ func (a *Auto) client(service Service) *Client {
 	return &Client{Service: service, HTTP: a.HTTP, Observe: a.Observe}
 }
 
+func (a *Auto) discoverFunc() upnpDiscover {
+	if a.discover != nil {
+		return a.discover
+	}
+	observe := a.Observe
+	return func(ctx context.Context, route upnpRoute, publish func([]Service) bool) error {
+		return discoverUPnP(ctx, route, publish, observe)
+	}
+}
+
 type autoToken struct {
 	service Service
 	token   any

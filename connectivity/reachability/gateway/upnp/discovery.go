@@ -309,7 +309,9 @@ func (it *upnpCandidates) join(ctx context.Context, discover upnpDiscover) *upnp
 	entry := it.entry
 	if entry.active == nil {
 		if discover == nil {
-			discover = discoverUPnP
+			discover = func(ctx context.Context, route upnpRoute, publish func([]Service) bool) error {
+				return discoverUPnP(ctx, route, publish, nil)
+			}
 		}
 		work, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.DefaultOperationTimeout)
 		entry.active = &upnpSearch{cancel: cancel, changed: make(chan struct{})}

@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 	"golang.org/x/net/ipv6"
@@ -24,9 +26,10 @@ const (
 	ssdpSearch          = "M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:"
 	ssdpWindow          = time.Second
 	ssdpRetryDelay      = 250 * time.Millisecond
-	maxDiscoveryReplies = 16
-	maxDescriptionURLs  = 3
-	maxSSDPPacket       = 4096
+	maxDiscoveryReplies    = 16
+	maxDescriptionURLs     = 3
+	maxSSDPPacket          = 4096
+	maxTracedLocationBytes = 256
 )
 
 type ssdpSocket interface {
@@ -36,7 +39,7 @@ type ssdpSocket interface {
 	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
 }
 
-func discoverUPnP(ctx context.Context, route upnpRoute, publish func([]Service) bool) error {
+func discoverUPnP(ctx context.Context, route upnpRoute, publish func([]Service) bool, observe func(r.Event)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -46,7 +49,7 @@ func discoverUPnP(ctx context.Context, route upnpRoute, publish func([]Service) 
 	}
 	client, transport := gatewayHTTP(route.local, route.gateway)
 	defer transport.CloseIdleConnections()
-	return searchSSDP(ctx, conn, route, client.Do, publish)
+	return searchSSDP(ctx, conn, route, client.Do, publish, observe)
 }
 
 func ipv6DiscoveryInterface(egress string, local, gateway netip.Addr) (int, bool) {
@@ -89,7 +92,7 @@ type descriptionResult struct {
 // A slow description must not block receiving another IGD's reply or
 // retransmitting within MX. Each distinct location starts at most one GET.
 // Only this goroutine publishes, so consumers observe whole descriptions.
-func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo, publish func([]Service) bool) error {
+func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo, publish func([]Service) bool, observe func(r.Event)) error {
 	work, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	stop := context.AfterFunc(work, func() { _ = conn.Close() })
@@ -108,7 +111,7 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 	var scanCompleted bool
 	var scanErr, last error
 	workers.Go(func() {
-		scanCompleted, scanErr = scanLocations(work, conn, route.gateway, locations)
+		scanCompleted, scanErr = scanLocations(work, conn, route, locations, observe)
 		close(locations)
 	})
 	pending := 0
@@ -151,7 +154,7 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 // budget and set of descriptions already fetched. The boolean reports whether
 // discovery ran the full window (including retransmission) without truncation
 // or partial send failure so callers only cool down clean empty scans.
-func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, locations chan<- string) (bool, error) {
+func scanLocations(ctx context.Context, conn ssdpSocket, route upnpRoute, locations chan<- string, observe func(r.Event)) (bool, error) {
 	now := time.Now()
 	end := now.Add(ssdpWindow)
 	fullWindow := true
@@ -163,9 +166,7 @@ func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, loc
 	if retry := now.Add(ssdpRetryDelay); retry.Before(end) {
 		deadlines = []time.Time{retry, end}
 	}
-	var buffer [maxSSDPPacket]byte
-	seen := make(map[string]bool)
-	replies := 0
+	scan := ssdpScan{route: route, conn: conn, locations: locations, observe: observe, seen: make(map[string]bool)}
 	allSent := true
 	rounds := 0
 	for _, deadline := range deadlines {
@@ -175,36 +176,87 @@ func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, loc
 		if err := conn.SetDeadline(deadline); err != nil {
 			return false, err
 		}
-		completeSend, err := sendSSDPSearch(ctx, conn, gateway)
+		completeSend, err := sendSSDPSearch(ctx, conn, route.gateway)
 		if err != nil {
 			return false, err
 		}
 		rounds++
-		if !completeSend {
-			allSent = false
-		}
-		for time.Now().Before(deadline) && ctx.Err() == nil {
-			location, err := readLocation(conn, buffer[:], gateway)
-			if err != nil {
-				if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
-					break
-				}
-				return false, err
-			}
-			replies++
-			if location != "" && !seen[location] {
-				seen[location] = true
-				locations <- location
-			}
-			if replies == maxDiscoveryReplies || len(seen) == maxDescriptionURLs {
-				return false, nil
-			}
+		allSent = allSent && completeSend
+		capped, err := scan.readUntil(ctx, deadline)
+		if err != nil || capped {
+			return false, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	return fullWindow && allSent && rounds == len(deadlines), nil
+}
+
+type ssdpScan struct {
+	route     upnpRoute
+	conn      ssdpSocket
+	locations chan<- string
+	observe   func(r.Event)
+	buffer    [maxSSDPPacket]byte
+	seen      map[string]bool
+	rejected  map[string]struct{}
+	replies   int
+}
+
+func (s *ssdpScan) readUntil(ctx context.Context, deadline time.Time) (capped bool, err error) {
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		location, badLocation, err := readLocation(s.conn, s.buffer[:], s.route.gateway)
+		if err != nil {
+			if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
+				return false, nil
+			}
+			return false, err
+		}
+		s.replies++
+		s.observeRejected(ctx, badLocation)
+		if location != "" && !s.seen[location] {
+			s.seen[location] = true
+			s.locations <- location
+		}
+		if s.replies == maxDiscoveryReplies || len(s.seen) == maxDescriptionURLs {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *ssdpScan) observeRejected(ctx context.Context, raw string) {
+	if raw == "" || s.observe == nil || ctx.Err() != nil {
+		return
+	}
+	traced := truncateTracedLocation(raw)
+	if s.rejected == nil {
+		s.rejected = make(map[string]struct{})
+	}
+	if _, dup := s.rejected[traced]; dup {
+		return
+	}
+	s.rejected[traced] = struct{}{}
+	// SSDP discovery is route-scoped rather than endpoint-scoped, so
+	// only route generation, egress, and gateway identity are attributed.
+	s.observe(r.Event{
+		Kind:      "upnp-location-rejected",
+		Endpoint:  r.Endpoint{Generation: s.route.generation, Egress: s.route.egress},
+		GatewayID: s.route.gateway.String(),
+		Error:     fmt.Errorf("%w: %q", r.ErrInvalidResponse, traced),
+	})
+}
+
+func truncateTracedLocation(raw string) string {
+	if len(raw) <= maxTracedLocationBytes {
+		return raw
+	}
+	cut := maxTracedLocationBytes
+	for cut > 0 && maxTracedLocationBytes-cut < utf8.UTFMax && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	return raw[:cut] + "..."
 }
 
 func sendSSDPSearch(ctx context.Context, conn ssdpSocket, gateway netip.Addr) (bool, error) {
@@ -250,21 +302,27 @@ func sameGateway(source, gateway netip.Addr) bool {
 	return err == nil && strconv.Itoa(iface.Index) == gateway.Zone()
 }
 
-func readLocation(conn ssdpSocket, buffer []byte, gateway netip.Addr) (string, error) {
+func readLocation(conn ssdpSocket, buffer []byte, gateway netip.Addr) (location, rejected string, err error) {
 	n, source, err := conn.ReadFromUDPAddrPort(buffer)
 	if err != nil || !sameGateway(source.Addr().Unmap(), gateway.Unmap()) {
-		return "", err
+		return "", "", err
 	}
 	response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(buffer[:n])), nil)
 	if err != nil {
-		return "", nil
+		return "", "", nil
 	}
 	defer response.Body.Close()
-	location := response.Header.Get("Location")
-	if response.StatusCode != http.StatusOK || !validControlURL(location, gateway) {
-		return "", nil
+	if response.StatusCode != http.StatusOK {
+		return "", "", nil
 	}
-	return location, nil
+	location = response.Header.Get("Location")
+	if strings.TrimSpace(location) == "" {
+		return "", "", nil
+	}
+	if !validControlURL(location, gateway) {
+		return "", location, nil
+	}
+	return location, "", nil
 }
 
 func (route upnpRoute) description(ctx context.Context, location string, do HTTPDo) ([]Service, error) {

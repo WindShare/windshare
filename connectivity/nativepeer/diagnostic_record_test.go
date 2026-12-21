@@ -2,6 +2,7 @@ package nativepeer
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -39,5 +40,34 @@ func TestDiagnosticPreservesSOAPFailureDuringCleanup(t *testing.T) {
 	detail := record.Payload().Get("reachability")
 	if detail.Get("soap_action").Text() != fault.Action || detail.Get("soap_code").Uint() != 714 || detail.Get("http_status").Uint() != 500 {
 		t.Fatal("SOAP failure lost when combined with lease cleanup")
+	}
+	if detail.Get("gateway_id").Present() {
+		t.Fatal("unexpected empty gateway_id")
+	}
+}
+
+func TestDiagnosticIncludesReachabilityGatewayID(t *testing.T) {
+	n := newTestConnectivity(t, Config{ObservationCapacity: 4, Side: SideSender})
+	defer n.Close(t.Context())
+	event := reachability.Event{
+		Kind:      "upnp-location-rejected",
+		Endpoint:  reachability.Endpoint{Generation: 3, Egress: "7"},
+		GatewayID: "fe80::1%7",
+		Error:     fmt.Errorf("%w: %q", reachability.ErrInvalidResponse, "http://[2001:4860::1]:5000/rootDesc.xml"),
+	}
+	n.observeReachability(event)
+	observation := <-n.Observations()
+	if observation.Subject.NetworkGenerationID != 3 ||
+		observation.Subject.ProtocolSessionID != ([16]byte{}) ||
+		observation.Subject.PeerPathID != ([16]byte{}) {
+		t.Fatalf("unexpected subject attribution: %+v", observation.Subject)
+	}
+	record := observation.DiagnosticRecord()
+	if record.Payload().Get("kind").Text() != "upnp-location-rejected" || record.Payload().Get("network_generation_id").Uint() != 3 {
+		t.Fatalf("unexpected header fields: %+v", record.Payload())
+	}
+	detail := record.Payload().Get("reachability")
+	if detail.Get("gateway_id").Text() != "fe80::1%7" || detail.Get("reason").Text() != event.Error.Error() {
+		t.Fatalf("unexpected reachability detail: %+v", detail)
 	}
 }
