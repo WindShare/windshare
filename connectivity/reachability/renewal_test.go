@@ -84,7 +84,7 @@ func TestUnconfirmedRenewalShortTerm(t *testing.T) {
 	}
 	now = expires
 	// Discovery can wake maintenance before the next timer tick retires the old lease.
-	a.RefreshUnavailable()
+	a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
 	a.Reconcile(t.Context(), nil)
 	if g.renews != 2 || g.creates != 2 || g.deletes != 0 || len(a.Facts()) != 1 {
 		t.Fatalf("lost discovery wake at expiry: renews=%d creates=%d deletes=%d facts=%v", g.renews, g.creates, g.deletes, a.Facts())

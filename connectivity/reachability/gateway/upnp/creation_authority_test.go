@@ -223,7 +223,7 @@ func TestMissingMappingOnRollbackAllowsImmediateRefresh(t *testing.T) {
 	}
 
 	// A confirmed absence lets the same demand recover without waiting for a lease timeout.
-	a.RefreshUnavailable()
+	a.RefreshUnavailable([]r.GatewayNetwork{d.Endpoint.GatewayNetwork()})
 	a.Reconcile(t.Context(), onReady)
 	facts := a.Facts()
 	if writes != 2 || deletes != 1 || len(facts) != 1 || facts[0].Endpoint != d.Endpoint {
@@ -306,7 +306,7 @@ func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
 			now = now.Add(r.DefaultGrace)
 			a.Reconcile(t.Context(), nil)
 			step(0)
-			a.RefreshUnavailable()
+			a.RefreshUnavailable([]r.GatewayNetwork{d.Endpoint.GatewayNetwork()})
 			boundary := r.DefaultLeaseTTL
 			if tc.hold > 0 {
 				boundary = min(boundary, tc.hold)

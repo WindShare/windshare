@@ -93,7 +93,7 @@ func TestUnownedMappingDefersOnlyRecreation(t *testing.T) {
 			} else {
 				step(now.Add(time.Second))
 			}
-			a.RefreshUnavailable()
+			a.RefreshUnavailable([]r.GatewayNetwork{d.Endpoint.GatewayNetwork()})
 			if tc.wait == 0 {
 				step(issued.Add(r.DefaultLeaseTTL))
 				step(issued.Add(24 * time.Hour))
@@ -212,7 +212,7 @@ func TestPermanentMappingReadbackIsBoundedByDemand(t *testing.T) {
 			active(0)
 			active(r.DefaultHeadStart)
 			for range 3 {
-				a.RefreshUnavailable()
+				a.RefreshUnavailable([]r.GatewayNetwork{d.Endpoint.GatewayNetwork()})
 				active(r.DefaultLeaseTTL)
 			}
 			if reads != 2 || writes != 1 || deletes != 1 || len(a.Facts()) != 0 {
@@ -281,7 +281,7 @@ func TestPermanentMappingRecoveryStopsAfterRepeatedLostRollback(t *testing.T) {
 	step(r.DefaultHeadStart)
 	const heartbeat = r.DefaultDemandTTL / 2
 	for elapsed := time.Duration(0); elapsed < 20*time.Minute; elapsed += heartbeat {
-		a.RefreshUnavailable()
+		a.RefreshUnavailable([]r.GatewayNetwork{d.Endpoint.GatewayNetwork()})
 		step(heartbeat)
 	}
 	if writes != 2 || deletes != 2 || checks != 1 || len(a.Facts()) != 0 {

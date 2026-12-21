@@ -75,7 +75,7 @@ func TestFiniteMappingRecoveryAfterLostRollback(t *testing.T) {
 					d.ID += "-next"
 					continue
 				}
-				a.RefreshUnavailable()
+				a.RefreshUnavailable([]r.GatewayNetwork{d.Endpoint.GatewayNetwork()})
 				step()
 				if ready != 0 {
 					break

@@ -132,7 +132,7 @@ func startPCPRefresh(t *testing.T, options []byte, hold time.Duration) *pcpRefre
 	for range gateways {
 		a.Reconcile(t.Context(), nil)
 	}
-	a.RefreshUnavailable()
+	a.RefreshUnavailable([]r.GatewayNetwork{p.demand.Endpoint.GatewayNetwork()})
 	for range gateways {
 		a.Reconcile(t.Context(), nil)
 	}
@@ -145,7 +145,7 @@ func startPCPRefresh(t *testing.T, options []byte, hold time.Duration) *pcpRefre
 	case <-time.After(time.Second):
 		t.Fatal("missing catalog refresh")
 	}
-	a.RefreshUnavailable()
+	a.RefreshUnavailable([]r.GatewayNetwork{p.demand.Endpoint.GatewayNetwork()})
 	return p
 }
 
@@ -165,7 +165,7 @@ func TestCatalogRefreshSkipsConflictingPCPServerGroup(t *testing.T) {
 	}, hold)
 	p.check(t, 1, "192.168.1.1", "192.168.1.9")
 	// Neither a catalog change nor expiry can displace the independent lease.
-	p.authority.RefreshUnavailable()
+	p.authority.RefreshUnavailable([]r.GatewayNetwork{p.demand.Endpoint.GatewayNetwork()})
 	p.now = p.now.Add(hold)
 	p.check(t, 1, "192.168.1.1", "192.168.1.9", "192.168.1.9")
 }

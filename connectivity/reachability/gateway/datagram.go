@@ -17,6 +17,14 @@ type Exchange func(context.Context, netip.Addr, netip.AddrPort, []byte) ([]byte,
 // DatagramExchange uses a connected UDP socket so replies from a different
 // gateway/source port cannot be mistaken for a control response.
 func DatagramExchange(ctx context.Context, local netip.Addr, server netip.AddrPort, request []byte) ([]byte, error) {
+	conn, err := dialDatagram(ctx, local, server)
+	if err != nil {
+		return nil, err
+	}
+	return exchangeAndClose(ctx, conn, request)
+}
+
+func dialDatagram(ctx context.Context, local netip.Addr, server netip.AddrPort) (net.Conn, error) {
 	network := "udp6"
 	if local.Is4() {
 		network = "udp4"
@@ -26,18 +34,26 @@ func DatagramExchange(ctx context.Context, local netip.Addr, server netip.AddrPo
 	if err != nil {
 		return nil, cmp.Or(ctx.Err(), err)
 	}
-	return exchangeAndClose(ctx, conn, request)
+	return conn, nil
+}
+
+func exchangeAndClose(ctx context.Context, conn io.ReadWriteCloser, request []byte) ([]byte, error) {
+	defer closeOnCancel(ctx, conn)()
+	return sendDatagram(ctx, conn, request)
 }
 
 // Each exchange owns its socket. Closing on cancellation gives the context
 // sole control of the deadline, so a later socket deadline cannot undo it.
-func exchangeAndClose(ctx context.Context, conn io.ReadWriteCloser, request []byte) ([]byte, error) {
+func closeOnCancel(ctx context.Context, conn io.Closer) func() {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer func() {
+	return func() {
 		if stop() {
 			_ = conn.Close()
 		}
-	}()
+	}
+}
+
+func sendDatagram(ctx context.Context, conn io.ReadWriter, request []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

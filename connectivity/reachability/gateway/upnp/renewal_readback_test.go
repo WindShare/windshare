@@ -74,7 +74,7 @@ func TestRenewalReadbackSeparatesLeaseLossFromAbsence(t *testing.T) {
 			}
 			// A catalog refresh can make this router eligible again before its
 			// renewed rule expires. Only definitive absence permits that write.
-			a.RefreshUnavailable()
+			a.RefreshUnavailable([]r.GatewayNetwork{request().Endpoint.GatewayNetwork()})
 			if tc.hold > 0 {
 				step(time.Second)
 				if creates != 1 {

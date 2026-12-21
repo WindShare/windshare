@@ -53,7 +53,7 @@ func TestExhaustedRecoveryPreservesEvidenceAndIndependentFallback(t *testing.T) 
 	expires := now.Add(finalHold)
 	primary.create = nil
 	backup.create = nil
-	a.RefreshUnavailable()
+	a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
 	step(0)
 	if backup.creates != 2 || alias.creates != 0 || len(a.Facts()) != 1 {
 		t.Fatal("exhausted router blocked independent recovery")

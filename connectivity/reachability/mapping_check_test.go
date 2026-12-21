@@ -163,7 +163,7 @@ func TestHistoryChecksShareBudgetAcrossBlockedDownloads(t *testing.T) {
 		}
 		now = now.Add(DefaultDemandTTL / 2)
 		demand()
-		a.RefreshUnavailable()
+		a.RefreshUnavailable([]GatewayNetwork{d.Endpoint.GatewayNetwork()})
 	}
 	if len(checked) != 2 || checked[0] == checked[1] {
 		t.Fatalf("wanted two distinct historical mappings, got %v", checked)
@@ -329,7 +329,7 @@ func TestHistoryCheckRespectsWriteRecoveryBudget(t *testing.T) {
 			if err := a.SetDemand(d); err != nil {
 				t.Fatal(err)
 			}
-			a.RefreshUnavailable()
+			a.RefreshUnavailable([]GatewayNetwork{d.Endpoint.GatewayNetwork()})
 			a.Reconcile(t.Context(), nil)
 			a.Reconcile(t.Context(), nil)
 			if checks != tc.wantChecks || g.creates != tc.wantChecks {

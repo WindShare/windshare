@@ -29,7 +29,7 @@ func TestUnconfirmedCreationDefersGatewayWrites(t *testing.T) {
 			var failure Event
 			first := &fakeGateway{create: func(context.Context, Request) LeaseResult {
 				if tc.refreshDuring {
-					a.RefreshUnavailable()
+					a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
 				}
 				return UnresolvedWrite(MappingEvidence{}, tc.cause)
 			}}
@@ -62,7 +62,7 @@ func TestUnconfirmedCreationDefersGatewayWrites(t *testing.T) {
 			}
 			first.create = nil
 			if tc.refreshAfter {
-				a.RefreshUnavailable()
+				a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
 			}
 			now = now.Add(lifetime - time.Nanosecond)
 			a.Reconcile(t.Context(), nil)
@@ -109,7 +109,7 @@ func TestCreationHoldSkipsOnlyConflictingRouters(t *testing.T) {
 	if reconcile() || alias.creates != 0 || other.creates != 1 {
 		t.Fatal("wrong fallback")
 	}
-	a.RefreshUnavailable()
+	a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
 	if reconcile() || primary.creates != 1 || alias.creates != 0 || other.creates != 2 {
 		t.Fatal("refresh lost replay protection or independent fallback")
 	}
@@ -201,7 +201,7 @@ func TestCreationHoldOutlivesGraceWithoutOccupyingCapacity(t *testing.T) {
 	}
 	pause()
 	activate(d)
-	a.RefreshUnavailable()
+	a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
 	now = expires.Add(-time.Nanosecond)
 	a.Reconcile(t.Context(), nil)
 	if g.creates != 2 || len(a.Facts()) != 0 {
