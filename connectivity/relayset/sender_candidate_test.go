@@ -66,9 +66,14 @@ func TestRegistrationCredentialCannotFollowRedirect(t *testing.T) {
 	}))
 	config := newSenderRelayTestConfig(t, nil, nil, nil)
 	config.Candidate = Candidate{PublicURL: "https://relay.example", Authorization: StaticKey("bound-token")}
-	dial := registrationDialOptions(0, false, config.Candidate.reserveAuthorization(false))
+	lifecycle, err := NewSenderLifecycle(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lifecycle.StopRecovery()
+	dial := lifecycle.registrationDialOptions(config.Candidate.reserveAuthorization(false))
 	dial.HTTPClient.Transport = server.Client().Transport
-	_, err := relayv2.DialSender(t.Context(), relayv2.SenderConfig{
+	_, err = relayv2.DialSender(t.Context(), relayv2.SenderConfig{
 		RelayBaseURL: config.Candidate.PublicURL, Init: config.Fresh, SenderPrivateKey: config.PrivateKey,
 		ResumeToken: config.ResumeToken, Descriptor: config.Descriptor,
 		Dial: dial,
@@ -84,7 +89,12 @@ func TestRegistrationCredentialCannotFollowRedirect(t *testing.T) {
 func TestStopDoesNotUseDeploymentRegistrationAuthority(t *testing.T) {
 	requests := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests <- r.Header.Get("Authorization")
+		select {
+		case requests <- r.Header.Get("Authorization"):
+		default:
+			t.Error("unexpected retry during a long server cooldown")
+		}
+		w.Header().Set("Retry-After", "30")
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()

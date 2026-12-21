@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -17,6 +19,7 @@ func verifyBudgetRecovery(binary, database string, settings json.RawMessage) {
 	process := startNode(binary, database, "127.0.0.1:0", settings)
 	defer func() { process.kill() }()
 	expectAnonymousBackoff(process.endpoint)
+	verifyConcurrentOwnerStops(process.endpoint)
 	f := newFixture()
 	sender := registerRuntime(process.endpoint, f, false)
 	address := process.address
@@ -63,6 +66,41 @@ func verifyBudgetRecovery(binary, database string, settings json.RawMessage) {
 	offline := map[string]any{"services": map[string]bool{"relay": false, "stun": true}, "relay_budget": nil}
 	process = startNode(binary, database+".offline", address, offline)
 	expectAnonymousBackoff(process.endpoint)
+}
+
+// Desktop shutdown withdraws all shares together. Eight concurrent STOPs
+// would exceed the seven standard handshakes available to a single IP.
+func verifyConcurrentOwnerStops(endpoint string) {
+	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
+	defer cancel()
+	candidate := relayset.Candidate{
+		PublicURL:     strings.TrimSuffix(endpoint, v2.WebSocketPath),
+		Authorization: relayset.StaticKey(os.Getenv("WINDSHARE_RELAY_ACCESS_KEY")),
+	}
+	var controls relayset.SenderControls
+	var shares [8]*relayset.SenderLifecycle
+	for i := range shares {
+		f := newFixture()
+		sender, err := relayset.NewSenderLifecycle(relayset.SenderLifecycleConfig{
+			Controls: &controls, Candidate: candidate, Fresh: f.init.Registration,
+			PrivateKey: f.key, ResumeToken: f.token, Descriptor: f.descriptor,
+		})
+		check(err)
+		check(sender.WaitReady(ctx))
+		shares[i] = sender
+	}
+	start := make(chan struct{})
+	results := make(chan error, len(shares))
+	for _, sender := range shares {
+		go func() {
+			<-start
+			results <- sender.Cleanup(ctx)
+		}()
+	}
+	close(start)
+	for range shares {
+		check(<-results)
+	}
 }
 
 func expectAnonymousBackoff(endpoint string) {

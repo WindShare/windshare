@@ -115,6 +115,7 @@ type Dependencies struct {
 	Peers            func(nativeconnectivity.SenderConfig) (Peers, error)
 	PollNetwork      func(context.Context, func())
 	Attempts         func(string) relayset.AttemptControl
+	RelayControls    *relayset.SenderControls
 	ObserveAttempt   func(string, relayset.Attempt)
 }
 

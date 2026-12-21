@@ -247,13 +247,20 @@ func (lifecycle *SenderLifecycle) attemptCause(caller, recovery context.Context,
 func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Context, resume bool, permit AttemptPermit, attempt *Attempt, authorization Authorization) error {
 	init := lifecycle.config.Fresh
 	var descriptor []byte
+	var dialOptions relayv2.DialOptions
 	if resume {
+		release, err := lifecycle.acquireControl(recovery, resumeControl)
+		if err != nil {
+			return err
+		}
+		defer release()
 		init = lifecycle.resume
+		dialOptions = lifecycle.controlDialOptions()
 	} else {
 		descriptor = lifecycle.config.Descriptor
+		dialOptions = lifecycle.registrationDialOptions(authorization)
 	}
 	dialContext, cancel := context.WithTimeout(recovery, senderRelayAttemptTimeout)
-	dialOptions := lifecycle.dialOptions(resume, authorization)
 	stageAttempt := *attempt
 	dialOptions.ObserveStage = func(stage relayv2.DialStage) {
 		event := stageAttempt
