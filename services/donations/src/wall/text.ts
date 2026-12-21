@@ -5,7 +5,10 @@ export function stripJoinControls(value: string): string {
   return JOIN_CONTROLS.reduce((text, mark) => text.replaceAll(mark, ''), value)
 }
 
-// Remove these before composition so an intervening mark cannot keep adjacent letters apart.
-export function stripDefaultIgnorables(value: string): string {
-  return value.replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+// Whole-string NFKC would merge names like 阿明² and 阿明2, and turn a list
+// marker like ① into a digit adjoining a phone number.
+const WIDTH_FORMS = /[\uFF01-\uFFEE]+/gu
+
+export function foldWidth(value: string): string {
+  return value.replace(WIDTH_FORMS, forms => forms.normalize('NFKC'))
 }

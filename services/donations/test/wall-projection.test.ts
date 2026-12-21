@@ -155,6 +155,7 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     { first: '👩‍💻', second: '👩💻', fingerprint: 'proj-v1-3935bd84521ceecd' }, // v2
     { first: '阿明²', second: '阿明2', fingerprint: 'proj-v1-a3ed7815b2cb454b' }, // v3
     { first: '葛\u{E0100}野', second: '葛\u{E0101}野', fingerprint: 'proj-v1-172d6a5fb9e88a6d' }, // v4
+    { first: '阿明', second: '阿明\u{E01EF}', fingerprint: 'proj-v1-217173510d636dac' }, // v5
   ])('keeps $first and $second distinct on writes and rebuilds', ({ first, second, fingerprint }) => {
     const { store, db } = createInMemoryWallStoreWithDb()
     const donations = [

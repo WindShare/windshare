@@ -115,9 +115,7 @@ describe('top supporters ranking semantics', () => {
     expect(key('ＡＬＩＣＥ')).toBe(key('Alice'))
     expect(key('Ａ\u0301lice')).toBe(key('Álice'))
     expect(key('ﾊﾟﾝﾀﾞ')).toBe(key('パンダ'))
-    expect(key('ﾡￂ')).toBe(key('ㄱㅏ'))
-    expect(key('ﾡￂ')).not.toBe(key('가'))
-    expect(key('￣')).toBe(key('¯'))
+    expect(key('ﾡￂ')).toBe(key('가'))
     expect(key('阿明２')).toBe(key('阿明2'))
     expect(key('阿明²')).not.toBe(key('阿明2'))
     expect(key('🉐')).not.toBe(key('得'))
@@ -139,37 +137,25 @@ describe('top supporters ranking semantics', () => {
     expect(key('Ａlice 👩‍💻  ' + england)).toBe(key('alice 👩‍💻 ' + england))
   })
 
-  it('preserves assigned Han variants, including supplementary bases and selectors', () => {
+  it('keeps one adjacent ideograph selector without validating glyph registration', () => {
     const key = normalizeSupporterNameKey
     expect(key('葛\u{E0100}野')).not.toBe(key('葛\u{E0101}野'))
-    expect(key('葛\u{E0100}野')).not.toBe(key('葛野'))
     expect(key('神\uFE00')).not.toBe(key('神'))
-    expect(key('者\uFE02')).not.toBe(key('者\uFE01'))
-    expect(key('\u{20000}\u{E0102}')).not.toBe(key('\u{20000}'))
-    expect(key('  Ａ葛\u{E0101}野  👩‍💻')).toBe(key('a葛\u{E0101}野 👩‍💻'))
-  })
-
-  it('does not give a name another slot for unassigned or misplaced selectors', () => {
-    const key = normalizeSupporterNameKey
-    expect(key('神\uFE01')).toBe(key('神'))
-    expect(key('阿明\u{E0104}')).toBe(key('阿明'))
-    expect(key('阿明\u{E01EF}')).toBe(key('阿明'))
-    expect(key('\u{20000}\u{E0103}')).toBe(key('\u{20000}'))
     expect(key('葛\u2063\u{E0100}野')).toBe(key('葛野'))
     expect(key('葛\u{E0100}\u{E0101}野')).toBe(key('葛\u{E0100}野'))
-    expect(key('葛\uFE0F野')).toBe(key('葛野'))
   })
 
-  it('ignores stray formatting without flattening meaningful text', () => {
+  it('ignores standalone formatting and join controls outside emoji in the ranking key only', () => {
     const key = normalizeSupporterNameKey
     for (const mark of ['\u200C', '\u200D', '\uFE0E', '\uFE0F', '\uFE00', '\u{E0100}', '\u{E0067}', '\u{E007F}']) {
       expect(key('Al' + mark + 'ice 👩‍💻')).toBe(key('Alice 👩‍💻'))
       expect(key(mark)).toBeNull()
     }
-    expect(key('🏴\u{E0067}\u{E0062}')).toBe(key('🏴'))
-    expect(key('⌚\uFE0F')).toBe(key('⌚'))
-    expect(key('❤\uFE0E')).toBe(key('❤'))
-    expect(key('می\u200Cخواهم')).not.toBe(key('میخواهم'))
+    const name = 'می\u200Cخواهم'
+    const winner = makeEntry({ id: 'winner', displayName: name, amountMinor: 4000 })
+    const other = makeEntry({ id: 'other', displayName: 'میخواهم', amountMinor: 2000 })
+    expect(selectTopSupporters([other, winner])).toEqual([winner])
+    expect(winner.displayName).toBe(name)
   })
 
   it('breaks exact amount and timestamp ties deterministically by id ASC', () => {

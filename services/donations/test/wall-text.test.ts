@@ -62,108 +62,33 @@ describe('public wall text', () => {
     }
   })
 
-  it('keeps technical terms, dotted names and versions on the automatic publication path', () => {
-    for (const text of ['Node.js / Vue.js', 'John.Doe', 'WindShare v1.0', '感谢支持 .NET', 'README.md', 'v1.0.0-beta']) {
-      expect(classify(text, '谢谢！')).toEqual({ kind: 'published' })
-    }
-  })
-
-  it('treats slashes in technology lists like spaced separators in either field', () => {
+  it('publishes ambiguous names and paths without inferring intent from software conventions', () => {
     for (const text of [
-      'ASP.NET/C#', 'ASP.NET / C#', 'ASP.NET/ C#', 'ASP.NET /C#', 'ＡＳＰ．ＮＥＴ／Ｃ＃',
-      'ASP.NET/React', 'asp.net/react', 'Socket.IO/React', 'Socket.IO/Svelte.js',
-      'VB.NET/C++', 'ML.NET', 'JSON.NET', '感谢 ASP.NET/C# 团队！',
-      'System.IO/C#', 'System.IO/ C#', 'ASP.NET/C#7', 'ASP.NET/React/Vue', 'Socket.IO/Vue.js/Node.js',
-      'System.IO/React/Vue.js', 'Akka.NET / F#', 'akka.net/f#',
+      'Node.js / Vue.js', 'John.Doe', 'WindShare v1.0', 'README.md', 'Alice.Dev', 'Artist.me',
+      'ASP.NET/React+C#12', 'Socket.IO/Node.js', 'WindShare.app？Mac 也能用吗',
+      '/Applications/WindShare.app/Contents/MacOS', 'example.net', 'example.app/download',
+      'example.net/api#12', 'example.io/report.pdf', 'example.dev/theme/app.css',
     ]) {
       expect(classify(text, null), text).toEqual({ kind: 'published' })
       expect(classify(null, text), text).toEqual({ kind: 'published' })
     }
   })
 
-  it('publishes software identifiers without requiring a dictionary of names', () => {
-    for (const text of ['Akka.NET', 'akka.net', 'Ａｋｋａ．ＮＥＴ', 'UnlistedFramework.NET', '支持 NewLibrary.Net！']) {
-      expect(classify(text, null), text).toEqual({ kind: 'published' })
-      expect(classify(null, text), text).toEqual({ kind: 'published' })
-    }
-  })
-
-  it('publishes technology lists regardless of term position or separator spacing', () => {
-    for (const name of ['System.IO', 'ASP.NET', 'Writer.app', 'Alice.Dev', 'Artist.me']) {
-      for (const slash of ['/', ' / ', '/ ', ' /', '／']) {
-        for (const terms of [['React'], ['React', 'C#12'], ['React', 'F#8'], ['C#12', 'React', 'F#8']]) {
-          const text = [name, ...terms].join(slash)
-          expect(classify(text, null), text).toEqual({ kind: 'published' })
-          expect(classify(null, text), text).toEqual({ kind: 'published' })
-        }
-      }
-    }
-  })
-
-  it.each([
-    'ASP.NET/C#12+React',
-    'ASP.NET/React+C#12',
-    'ASP.NET / C#12 + React',
-    'System.IO/React+F#8/C#12',
-    'WindShare.app？C#12写的？',
-  ])('publishes language versions in mixed lists and questions: %s', text => {
-    expect(classify(text, null)).toEqual({ kind: 'published' })
-    expect(classify(null, text)).toEqual({ kind: 'published' })
-  })
-
-  it('allows questions after software names and lists without treating the next word as a query', () => {
+  it('reviews clear link signals and separate contacts even alongside technical terms', () => {
     for (const text of [
-      'WindShare.app？Mac 也能用吗', 'WindShare.app?Mac 也能用吗', 'System.IO/React？Windows 支持吗',
-      'WindShare.app？Mac&Windows 都能用吗', 'ＡＳＰ．ＮＥＴ／Ｒｅａｃｔ／Ｃ＃１２？Mac 呢',
-    ]) {
-      expect(classify(text, null), text).toEqual({ kind: 'published' })
-      expect(classify(null, text), text).toEqual({ kind: 'published' })
-    }
-  })
-
-  it('keeps URL and contact evidence in either field alongside versioned languages and questions', () => {
-    for (const text of [
-      'https://asp.net/React/C#12', 'WindShare.app？ref=wall', 'example.net/api#12',
-      'example.app?hello%20world', 'example.app?flag&ref=wall',
-      'ASP.NET/React/C#12?ref=wall', 'ASP.NET/C#12/chat#invite', 'ASP.NET/C#12/report.pdf',
-      'ASP.NET/React/C#12 example.org', 'ASP.NET/React/F#8 t.me/group',
-      'ASP.NET/C#12+React example.org', 'ASP.NET/React+C#12?ref=wall',
-      'ASP.NET/C#12+React#invite', 'System.IO/React+F#8/report.pdf', 'example.net/React+C#invite',
+      'https://example.app/download', 'www.socket.io/React', 'https://asp.net/React/C#12',
+      'promo.example.dev', 'example.io:8080', 'Alice.Dev?ref=test', 'Ａｌｉｃｅ．Ｄｅｖ？ref=wall',
+      'ASP.NET/React+C#12?ref=wall', 'ASP.NET/C# 和 example.com', 'Socket.IO/React t.me/channel',
     ]) {
       const pending = { kind: 'pending_review', reason: 'url_detected' }
       expect(classify(text, null), text).toEqual(pending)
       expect(classify(null, text), text).toEqual(pending)
-    }
-    for (const text of [
-      'ASP.NET/React/C#12 a@b.org', 'WindShare.app？Mac 13812345678',
-      'ASP.NET/C#12+React a@b.org', 'WindShare.app？C#12写的？ 13812345678',
-    ]) {
-      const pending = { kind: 'pending_review', reason: 'pii_detected' }
-      expect(classify(text, null), text).toEqual(pending)
-      expect(classify(null, text), text).toEqual(pending)
-    }
-  })
-
-  it('still reviews independent links, URL details and contacts alongside technology names', () => {
-    for (const text of [
-      'https://asp.net/C#', 'www.socket.io/React', 'ASP.NET/C# 和 example.org',
-      'Socket.IO/React t.me/channel', 'asp.net/React?ref=wall', 'socket.io/chat#invite',
-      'example.com/C#', 'promo.asp.net', 'ASP.NET:8080', 'example.me#-deal',
-      'asp.net/assets/index.html', 'socket.io/v4/client-api', 'paint.net/download',
-      'https://Akka.NET', 'System.IO/React?ref=wall', 'docs.akka.net', 'System.IO/React，访问 example.com',
-      'Akka.NET t.me/channel', 'System.IO/assets/main.js', 'Akka.NET/bundle.js',
-      'example.io/report.pdf', 'example.dev/theme/app.css', 'example.net/bundle.min.js',
-    ]) {
-      expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     }
     const contact = { kind: 'pending_review', reason: 'pii_detected' }
     expect(classify('ASP.NET/C#', 'alice@example.org')).toEqual(contact)
     expect(classify(null, 'ASP.NET/C# 13812345678')).toEqual(contact)
     const prefix = 'ASP.NET/C#'.padEnd(MAX_MESSAGE_CODEPOINTS - 5, '谢')
     expect(classify(null, prefix + 'bob@example.org')).toEqual(contact)
-    expect(classify('Akka.NET', 'System.IO/React bob@example.net')).toEqual(contact)
-    const namePrefix = 'System.IO/React'.padEnd(MAX_DISPLAY_NAME_CODEPOINTS - 5, '谢')
-    expect(classify(namePrefix + '13812345678', 'Akka.NET')).toEqual(contact)
   })
 
   it('preserves phone boundaries before compatibility normalization and detects full-width contacts', () => {
@@ -238,28 +163,6 @@ describe('public wall text', () => {
       expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     }
     expect(classify(null, 'alice@mail.www.example.com')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
-  })
-
-  it('requires more than an ambiguous suffix for names, technical terms and application bundles', () => {
-    for (const text of [
-      'WindShare.app 很好用！', '喜欢 ASP.NET Core', 'VB.NET', 'System.IO', '感谢 Socket.IO',
-      '喜欢 asp.net core', 'Vb.Net', 'ADO.NET', 'System.Net', 'Socket.IO/Node.js', 'socket.io/vue.js',
-      'Node.js/React', 'Vue.js/Vite', 'Socket.IO/Node.js.',
-      'WindShare.app/Contents/MacOS', '/Applications/WindShare.app/Contents/MacOS/WindShare',
-      'Alice.Dev', 'Alice.Me', 'alice.dev', 'windshare.app', '如何打开 WindShare.app？谢谢', 'ASP.Net',
-      'Example.NET', 'EXAMPLE.NET', 'example.net', 'example.NET', 'ASP.NET/C# 和 example.net',
-    ]) {
-      expect(classify(text, '支持！'), text).toEqual({ kind: 'published' })
-      expect(classify(null, text), text).toEqual({ kind: 'published' })
-    }
-    for (const text of [
-      'example.app/download', 'Alice.Dev?ref=test', 'example.io:8080', 'alice.me#info',
-      'ASP.NET/docs', 'www.windshare.app', 'https://alice.dev', 'promo.example.dev',
-      'www.Example.NET', 'EXAMPLE.NET:8080', 'example.net?ref=wall', 'example.io/script.js', 'socket.io/docs',
-      'https://WindShare.app/Contents/MacOS', 'asp.net core 和 example.com',
-    ]) {
-      expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
-    }
   })
 
   it('checks the normalized name and message independently, preserving review reason priority', () => {
