@@ -100,3 +100,95 @@ func TestUPnPCreationCancellationWithSurvivingDemand(t *testing.T) {
 		})
 	}
 }
+
+func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name, duration string
+		hold           time.Duration
+		renewal        bool
+	}{
+		{"permanent", "0", 0, false},
+		{"longer than requested", "180", 180 * time.Second, false},
+		{"renewed as permanent", "0", 0, true},
+		{"unreadable renewal duration", "", r.DefaultLeaseTTL, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1000, 0)
+			var writes, deletes int
+			invalid := !tc.renewal
+			client := &Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+				action, _ := readSOAPRequest(t, req)
+				switch action {
+				case "AddPortMapping":
+					writes++
+				case "GetSpecificPortMappingEntry":
+					if invalid {
+						return installedMapping(tc.duration), nil
+					}
+				case "DeletePortMapping":
+					deletes++
+					if invalid {
+						return nil, io.ErrUnexpectedEOF
+					}
+				}
+				return successfulMapping(req), nil
+			}}
+			var failure r.Event
+			a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client},
+				Observe: func(e r.Event) {
+					if e.Kind == "lease-permanent-rollback-failed" || e.Kind == "lease-creation-unconfirmed" {
+						failure = e
+					}
+				},
+			})
+			defer a.Close(t.Context())
+			d := r.Demand{ID: "live", Endpoint: request().Endpoint, Content: true}
+			step := func(delta time.Duration) {
+				t.Helper()
+				now = now.Add(delta)
+				d.Until = now.Add(r.DefaultDemandTTL)
+				if err := a.SetDemand(d); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+			}
+			step(0)
+			step(r.DefaultHeadStart)
+			if tc.renewal {
+				invalid = true
+				step(r.DefaultLeaseTTL / 2)
+			}
+			if len(a.Facts()) != 0 || deletes != 1 || failure.CreationHold != tc.hold || failure.RetryAfter != 0 ||
+				!errors.Is(failure.Error, io.ErrUnexpectedEOF) || !errors.Is(failure.Error, r.ErrCreationUnconfirmed) {
+				t.Fatal("lost cleanup evidence", failure, deletes, a.Facts())
+			}
+			initialWrites := writes
+			invalid = false
+			a.Withdraw(d.ID)
+			a.Reconcile(t.Context(), nil)
+			now = now.Add(r.DefaultGrace)
+			a.Reconcile(t.Context(), nil)
+			step(0)
+			a.RefreshUnavailable()
+			step(r.DefaultLeaseTTL - r.DefaultGrace - time.Nanosecond)
+			if writes != initialWrites || len(a.Facts()) != 0 {
+				t.Fatal("requested term overrode actual term")
+			}
+			if tc.hold == 0 {
+				step(24 * time.Hour)
+				if writes != initialWrites || len(a.Facts()) != 0 {
+					t.Fatal("permanent mapping was replayed")
+				}
+				a.Retire(d.Endpoint.Generation)
+				d.Endpoint.Generation++
+				step(0)
+				step(r.DefaultHeadStart)
+			} else {
+				step(tc.hold - r.DefaultLeaseTTL + time.Nanosecond)
+			}
+			if writes != initialWrites+1 || len(a.Facts()) != 1 {
+				t.Fatal("mapping did not recover", writes, a.Facts())
+			}
+		})
+	}
+}

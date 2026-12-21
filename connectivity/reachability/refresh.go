@@ -19,7 +19,7 @@ func (a *Authority) RefreshUnavailable() {
 		if resource.cancel != nil || resource.gateway != nil {
 			resource.refreshPending = true
 		} else {
-			resource.nextGateway = 0
+			resource.creation.reset()
 		}
 	}
 	a.signal()

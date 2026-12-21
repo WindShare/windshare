@@ -55,6 +55,16 @@ type descriptionResult struct {
 	err      error
 }
 
+type descriptionReport struct {
+	fetched, failed, unsupported int
+	cause                        error
+}
+
+func (d *descriptionReport) Error() string {
+	return fmt.Sprintf("UPnP discovery (descriptions=%d failed=%d unsupported=%d): %v", d.fetched, d.failed, d.unsupported, d.cause)
+}
+func (d *descriptionReport) Unwrap() error { return d.cause }
+
 // A slow description must not block receiving another IGD's reply or
 // retransmitting within MX. Each distinct location starts at most one GET.
 // Only this goroutine publishes, so consumers observe whole descriptions.
@@ -114,7 +124,7 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 	// Concurrent completions have no meaningful last error. Preserve all
 	// bounded failures so a later 404 cannot obscure an invalid description.
 	cause := cmp.Or(errors.Join(failures...), scanErr, r.ErrUnavailable)
-	return fmt.Errorf("UPnP discovery (descriptions=%d failed=%d unsupported=%d): %w", fetched, len(failures), unsupported, cause)
+	return &descriptionReport{fetched: fetched, failed: len(failures), unsupported: unsupported, cause: cause}
 }
 
 // Both targets and the one retransmission share the same MX window, reply

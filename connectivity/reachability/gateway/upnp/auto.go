@@ -3,6 +3,7 @@ package upnp
 import (
 	"cmp"
 	"context"
+	"errors"
 	"net/netip"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
@@ -28,6 +29,8 @@ type autoToken struct {
 	service Service
 	token   any
 }
+
+func (a *Auto) CreationRouter() netip.Addr { return a.Gateway }
 
 func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
@@ -57,7 +60,7 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	for {
 		result, err := selection.next(operation)
 		if err != nil {
-			return r.Lease{}, cmp.Or(operation.Err(), last, err)
+			return r.Lease{}, selection.failure(operation, last, err)
 		}
 		if result.err != nil {
 			if err := operation.Err(); err != nil {
@@ -100,6 +103,21 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 		lease.Token = autoToken{service: client.Service, token: lease.Token}
 		return lease, nil
 	}
+}
+
+func (s *upnpSelection) failure(ctx context.Context, last, discovery error) error {
+	if ctx.Err() != nil || last == nil {
+		return cmp.Or(ctx.Err(), discovery)
+	}
+	// Unrelated HTTP failures help diagnose discovery, but must not
+	// change how the authority classifies a SOAP failure.
+	if report, ok := errors.AsType[*descriptionReport](discovery); ok && report.failed > 0 && s.auto.Observe != nil {
+		s.auto.Observe(r.Event{
+			Kind: "upnp-description-failures", Endpoint: s.request.Endpoint, Scope: s.request.Scope,
+			GatewayID: s.auto.Gateway.String(), Error: report,
+		})
+	}
+	return last
 }
 
 func (a *Auto) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {

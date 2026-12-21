@@ -4,6 +4,7 @@ package reachability
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"time"
 )
@@ -68,9 +69,24 @@ type Lease struct {
 	ServerRestarted bool
 }
 
+// UnconfirmedMapping preserves a gateway-reported duration when cleanup
+// failed. Zero denotes an explicitly permanent mapping. A lost reply without
+// duration evidence uses ErrCreationUnconfirmed alone.
+type UnconfirmedMapping struct {
+	Lifetime time.Duration
+	Cause    error
+}
+
+func (e *UnconfirmedMapping) Error() string {
+	return fmt.Sprintf("%v: %v", ErrCreationUnconfirmed, e.Cause)
+}
+func (e *UnconfirmedMapping) Unwrap() error        { return e.Cause }
+func (e *UnconfirmedMapping) Is(target error) bool { return target == ErrCreationUnconfirmed }
+
 // Gateway implementations must respect context cancellation and support calls
-// for independent resources concurrently. Create wraps ErrCreationUnconfirmed
-// when a write may have taken effect and could not be reconciled or undone.
+// for independent resources concurrently. ErrCreationUnconfirmed opts a
+// non-repeatable allocation into replay protection. A silent protocol probe
+// alone must not prevent fallback to another supported protocol.
 // ErrLeaseLost withdraws authority immediately. ErrRenewalUnconfirmed permits
 // bounded retries until expiry.
 type Gateway interface {
@@ -96,11 +112,14 @@ type Fact struct {
 	GatewayID string
 }
 type Event struct {
-	Kind            string
-	Endpoint        Endpoint
-	Scope           Scope
-	GatewayID       string
-	RetryAfter      time.Duration
+	Kind       string
+	Endpoint   Endpoint
+	Scope      Scope
+	GatewayID  string
+	RetryAfter time.Duration
+	// CreationHold is the minimum delay for the affected router only.
+	// Independent candidates may be ready now, or demand may end before retry.
+	CreationHold    time.Duration
 	Error           error
 	ServerEpoch     uint32
 	ServerRestarted bool

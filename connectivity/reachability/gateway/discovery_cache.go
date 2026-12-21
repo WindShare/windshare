@@ -169,6 +169,10 @@ type discoveredToken struct {
 }
 
 func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+	return p.CreateExcluding(ctx, request, nil)
+}
+
+func (p *discoveredPCP) CreateExcluding(ctx context.Context, request r.Request, excluded []netip.Addr) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
 	}
@@ -184,6 +188,11 @@ func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease,
 		return r.Lease{}, err
 	}
 	for _, server := range servers {
+		// DHCP lists aliases of the same server together. Reaching one via
+		// its second address would bypass the original write exclusion.
+		if slices.ContainsFunc(excluded, func(blocked netip.Addr) bool { return slices.Contains(server.Addresses, blocked) }) {
+			continue
+		}
 		for _, address := range server.Addresses {
 			if address.Is4() != request.Endpoint.Local.Addr().Is4() {
 				continue

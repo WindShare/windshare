@@ -46,24 +46,15 @@ func (r *resource) forgetLease() {
 	r.gateway = nil
 	r.lease = Lease{}
 	r.term = leaseTerm{}
-	r.nextGateway = 0
+	r.creation.reset()
 	r.refreshPending = false
 }
 
 // Caller holds a.mu. A transient failure cannot erase evidence of an
 // ambiguous reply. Only a confirmed new term resets the retry budget.
-func (a *Authority) failResource(r *resource, stillNeeded bool, err error, now time.Time) Event {
+func (r *resource) failRenewal(err error, now time.Time, timeout time.Duration) Event {
 	event := Event{Kind: "lease-failed", Endpoint: r.request.Endpoint, Scope: r.request.Scope, GatewayID: r.lease.GatewayID, Error: err}
 	switch {
-	case r.gateway == nil:
-		r.failCreation(stillNeeded, err)
-		if errors.Is(err, ErrCreationUnconfirmed) {
-			// The gateway may have installed the rule just before the reply
-			// was lost. Its requested lifetime bounds the replay hold.
-			r.createAfter = now.Add(r.request.Lifetime)
-			event.Kind = "lease-creation-unconfirmed"
-			event.RetryAfter = r.request.Lifetime
-		}
 	case errors.Is(err, ErrLeaseLost):
 		r.forgetLease()
 	case errors.Is(err, ErrRenewalUnconfirmed):
@@ -74,7 +65,7 @@ func (a *Authority) failResource(r *resource, stillNeeded bool, err error, now t
 			event.Kind = "lease-renewal-backoff"
 		}
 	default:
-		r.term.renewAt = now.Add(a.config.OperationTimeout)
+		r.term.renewAt = now.Add(timeout)
 	}
 	return event
 }

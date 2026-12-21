@@ -25,6 +25,8 @@ type pcpToken struct {
 	Epoch uint32
 }
 
+func (p *PCP) CreationRouter() netip.Addr { return p.Server.Addr() }
+
 func (p *PCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	token := pcpToken{}
 	nonce := p.Nonce

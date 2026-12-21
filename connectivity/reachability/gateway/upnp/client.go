@@ -40,6 +40,8 @@ func (u *Client) trace(req r.Request, kind string, cause error) {
 	}
 }
 
+func (u *Client) CreationRouter() netip.Addr { return u.Service.Gateway }
+
 func (u *Client) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	external, err := u.probe(ctx, request)
 	if err != nil {

@@ -17,6 +17,8 @@ type NATPMP struct {
 }
 type pmpToken struct{ Epoch uint32 }
 
+func (p *NATPMP) CreationRouter() netip.Addr { return p.Server.Addr() }
+
 func (p *NATPMP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	return p.mapping(ctx, request, r.Lease{}, leaseMapping)
 }

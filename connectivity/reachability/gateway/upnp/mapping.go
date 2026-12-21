@@ -138,6 +138,7 @@ const (
 type mappingAssessment struct {
 	decision            mappingDecision
 	lifetime            time.Duration
+	durationKnown       bool
 	observedDescription string
 }
 
@@ -157,6 +158,7 @@ func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Du
 			return mappingAssessment{
 				decision:            publishMapping,
 				lifetime:            lifetime,
+				durationKnown:       true,
 				observedDescription: description,
 			}
 		}
@@ -174,7 +176,7 @@ func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Du
 	// matching our exclusive local endpoint also revokes omitted descriptions
 	// or out-of-bounds durations (such as permanent leases) to protect crash TTL.
 	if currentMarker || (confirmedTarget && (description == "" || duration == durationOutOfBounds)) {
-		return mappingAssessment{decision: revokeInvalidMapping}
+		return mappingAssessment{decision: revokeInvalidMapping, lifetime: lifetime, durationKnown: duration != durationUnknown}
 	}
 	return mappingAssessment{decision: rejectMapping}
 }
@@ -218,7 +220,12 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 			return r.Lease{}, tryNextService, errInvalidLease
 		}
 		cause := errors.Join(write.err, errInvalidLease, deleteErr)
-		if !renewing && deleteErr != nil {
+		if deleteErr != nil && result.durationKnown {
+			// A router that ignored the requested lifetime may even have
+			// installed a permanent rule. A failed delete cannot shorten it.
+			return r.Lease{}, noInstallFallback, &r.UnconfirmedMapping{Lifetime: result.lifetime, Cause: cause}
+		}
+		if deleteErr != nil {
 			return unconfirmedCreation(cause)
 		}
 		return r.Lease{}, noInstallFallback, cause

@@ -43,22 +43,7 @@ func (value Observation) DiagnosticRecord() diag.Record {
 	}
 	if r := value.Reachability; r != nil {
 		fields["kind"] = diag.Text(r.Kind)
-		reason := ""
-		if r.Error != nil {
-			reason = r.Error.Error()
-		}
-		detail := diag.Fields{"local_endpoint": diagnosticEndpoint(r.Endpoint.Local), "remote_scope": diagnosticEndpoint(r.Scope.Remote),
-			"protocol": diag.Text(diagnosticProtocol(r.Endpoint.Protocol)), "reason": diag.Text(reason), "server_epoch": diag.Number(float64(r.ServerEpoch)), "server_restarted": diag.Bool(r.ServerRestarted)}
-		if r.RetryAfter > 0 {
-			detail["retry_after_ms"] = diag.Millis(r.RetryAfter)
-		}
-		if fault, ok := errors.AsType[soapDiagnostic](r.Error); ok {
-			action, code, status := fault.SOAPDetails()
-			detail["soap_action"] = diag.Text(action)
-			detail["soap_code"] = diag.Uint(uint64(code))
-			detail["http_status"] = diag.Int(int64(status))
-		}
-		fields["reachability"] = diag.Object(detail)
+		fields["reachability"] = diag.Object(reachabilityDiagnosticFields(r))
 	}
 	if p := value.Provider; p != nil {
 		fields["kind"], fields["state"], at = diag.Text(p.Milestone), diag.Text(p.State), p.At
@@ -135,4 +120,29 @@ func providerDiagnosticFields(fields diag.Fields, p *pionpeer.Event) {
 			"local_port": diag.Number(float64(pair.LocalPort)), "remote_port": diag.Number(float64(pair.RemotePort)),
 			"pair_rtt_ms": diag.Millis(pair.RoundTripTime)})
 	}
+}
+
+func reachabilityDiagnosticFields(r *reachability.Event) diag.Fields {
+	reason := ""
+	if r.Error != nil {
+		reason = r.Error.Error()
+	}
+	detail := diag.Fields{"local_endpoint": diagnosticEndpoint(r.Endpoint.Local), "remote_scope": diagnosticEndpoint(r.Scope.Remote),
+		"protocol": diag.Text(diagnosticProtocol(r.Endpoint.Protocol)), "reason": diag.Text(reason), "server_epoch": diag.Number(float64(r.ServerEpoch)), "server_restarted": diag.Bool(r.ServerRestarted)}
+	if r.GatewayID != "" {
+		detail["gateway_id"] = diag.Text(r.GatewayID)
+	}
+	if r.CreationHold > 0 {
+		detail["creation_hold_ms"] = diag.Millis(r.CreationHold)
+	}
+	if r.RetryAfter > 0 {
+		detail["retry_after_ms"] = diag.Millis(r.RetryAfter)
+	}
+	if fault, ok := errors.AsType[soapDiagnostic](r.Error); ok {
+		action, code, status := fault.SOAPDetails()
+		detail["soap_action"] = diag.Text(action)
+		detail["soap_code"] = diag.Uint(uint64(code))
+		detail["http_status"] = diag.Int(int64(status))
+	}
+	return detail
 }

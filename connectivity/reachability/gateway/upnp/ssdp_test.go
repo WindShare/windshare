@@ -270,3 +270,38 @@ func TestSSDPFastDescriptionCancelsSlowSibling(t *testing.T) {
 		}
 	})
 }
+
+func TestDescriptionFailuresRemainObservableAfterProbeRejection(t *testing.T) {
+	route := testUPnPRoute()
+	const source = "192.168.1.1:1900"
+	const base = "http://192.168.1.1/"
+	var report error
+	auto := &Auto{Gateway: route.gateway, Egress: route.egress,
+		discover: func(ctx context.Context, route upnpRoute, publish func([]Service) bool) error {
+			socket := &ssdpFixture{replies: []ssdpReply{{source, base + "missing"}, {source, base + "broken"}, {source, base + "igd"}}}
+			return searchSSDP(ctx, socket, route, func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/missing":
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+				case "/broken":
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<root>"))}, nil
+				default:
+					return ssdpDescription(WANIPv1), nil
+				}
+			}, publish)
+		},
+		HTTP: func(*http.Request) (*http.Response, error) { return soapFailure("501"), nil },
+		Observe: func(event r.Event) {
+			if event.Kind == "upnp-description-failures" {
+				report = event.Error
+			}
+		},
+	}
+	_, err := auto.Create(t.Context(), request())
+	if !isSOAPFault(err, soapActionFailed) || errors.Is(err, r.ErrInvalidResponse) {
+		t.Fatal("incorrect probe classification", err)
+	}
+	if !errors.Is(report, r.ErrInvalidResponse) || !errors.Is(report, r.ErrUnavailable) {
+		t.Fatal("missing description failures", report)
+	}
+}
