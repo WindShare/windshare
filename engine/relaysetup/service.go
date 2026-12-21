@@ -82,6 +82,7 @@ const (
 )
 
 type Result struct {
+	activationAttempt                string
 	RelayURL, CredentialID, FrontURL string
 	ActiveRelays                     []string
 	Revocations                      RevocationStatus

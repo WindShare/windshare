@@ -69,6 +69,18 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 	if input.RelayURL == "" {
 		return result, nil
 	}
+	receipt, err := setup.runRelay(ctx, input, progress)
+	result.Revocations = receipt.Revocations
+	if err != nil {
+		result.RelayURL = input.RelayURL
+		result.uncommittedAttempt = receipt.UncommittedAttempt(input.InstallationDecision, err)
+		return result, err
+	}
+	result.RelayURL, result.RelaySaved = receipt.RelayURL, input.Action != relaysetup.AbandonInstallation
+	return result, nil
+}
+
+func (setup nativeSetup) runRelay(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (relaysetup.Result, error) {
 	current, err := setup.engine.StartRelaySetup(ctx, engine.RelaySetupRequest{
 		URL: input.RelayURL, Anonymous: input.Anonymous, Operation: input.RelayOperation, AccessKey: input.AccessKey,
 		DeviceName: setup.defaultDeviceName(), ConfirmConsole: input.confirmConsole,
@@ -76,7 +88,7 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 		StartRevocations: input.startRevocations,
 	})
 	if err != nil {
-		return result, err
+		return relaysetup.Result{}, err
 	}
 	for observation := range current.Observations() {
 		if event, ok := observation.Event.(engine.RelaySetupProgress); ok && progress != nil {
@@ -84,14 +96,8 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 		}
 	}
 	settled, err := current.Wait(context.Background())
-	if err == nil {
-		err = settled.Err
+	if err != nil {
+		return relaysetup.Result{}, err
 	}
-	result.Revocations = settled.Value.Revocations
-	if err == nil {
-		result.RelayURL, result.RelaySaved = settled.Value.RelayURL, input.Action != relaysetup.AbandonInstallation
-		return result, nil
-	}
-	result.RelayURL = input.RelayURL
-	return result, err
+	return settled.Value, settled.Err
 }

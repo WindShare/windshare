@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+
+	"github.com/windshare/windshare/engine/relayconfig"
 )
 
 // A plain add may discover unfinished work. Once a user acts on a displayed
@@ -89,6 +91,26 @@ func (e *InterruptedInstallation) Error() string {
 }
 
 func (e *InterruptedInstallation) Unwrap() error { return e.err }
+
+// UncommittedAttempt scopes a late discard to the installation this request
+// was saving. Before a resume acquires its next generation, the user can
+// still abandon the displayed attempt. A replacement prompt never owns it.
+func (result Result) UncommittedAttempt(choice InstallationDecision, err error) string {
+	if err == nil || errors.Is(err, relayconfig.ErrCommitUnknown) || errors.Is(err, ErrSetupSuperseded) {
+		return ""
+	}
+	if result.activationAttempt != "" {
+		if _, interrupted := errors.AsType[*InterruptedInstallation](err); interrupted {
+			return result.activationAttempt
+		}
+		// Activation already settled its own retirement, including any failure.
+		return ""
+	}
+	if choice.Action == ResumeInstallation {
+		return choice.Attempt
+	}
+	return ""
+}
 
 const revisionSeparator = ":"
 

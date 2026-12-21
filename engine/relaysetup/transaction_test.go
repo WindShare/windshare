@@ -115,6 +115,51 @@ func TestProfileCapacityIsCheckedBeforeEnrollmentAndAcknowledgement(t *testing.T
 	}
 }
 
+func TestClaimSurvivesLosingTheLastProfileSlotDuringApproval(t *testing.T) {
+	const relay = "https://private.example"
+	const other = "https://last.example"
+	store := &memoryStore{saved: prior()}
+	for i := len(store.saved.Profiles); i < relayconfig.MaximumProfiles-1; i++ {
+		store.saved.Profiles = append(store.saved.Profiles, relayprofile.Candidate{PublicURL: fmt.Sprintf("https://relay-%d.example", i)})
+	}
+	var claims, activations int
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/.well-known/windshare":
+			return response(200, discovery{Version: 1, RelayURL: relay, ConsoleURL: relay, Access: "restricted"})
+		case "/api/enrollments":
+			return enrollmentReply(relay, time.Now())
+		case "/api/enrollments/claim":
+			claims++
+			next, err := store.saved.ReplaceIdentity(relayprofile.Candidate{PublicURL: other})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.saved.Config = next
+			return response(200, credentialResponse{ID: "approved", AccessKey: "issued-key"})
+		case "/api/enrollments/installed":
+			activations++
+			return response(200, struct{}{})
+		}
+		t.Fatal(r.URL)
+		return nil, nil
+	})})
+	input := Request{Operation: AddProfile, URL: relay, DeviceName: "Laptop"}
+	_, err := service.Run(t.Context(), input, nil)
+	offer, ok := errors.AsType[*InterruptedInstallation](err)
+	if !errors.Is(err, relayconfig.ErrProfileLimitReached) || !ok || offer.Options != CanResume ||
+		!store.saved.HasPendingInstallation(relay) || activations != 0 || store.saved.ProfileNumber(other) == 0 {
+		t.Fatal("full settings must keep the claim without activating it", err)
+	}
+	if err := store.saved.RemoveRelay(other); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.Run(t.Context(), input, nil)
+	if err != nil || claims != 1 || activations != 1 || result.CredentialID != "approved" || store.saved.HasPendingInstallation(relay) {
+		t.Fatalf("resume after freeing a slot: claims=%d activations=%d err=%v", claims, activations, err)
+	}
+}
+
 func TestAcknowledgedDiskFailureCanBeCancelledAndCancellationCanResume(t *testing.T) {
 	now := time.Unix(100, 0)
 	store := &memoryStore{saved: pendingCredential(now), failInstall: true}

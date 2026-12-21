@@ -157,6 +157,11 @@ func TestNativeCancellationRevokesPendingApprovalAndPreservesFrontend(t *testing
 
 func relayWithUnconfirmedInstallation(t *testing.T, cancellations *atomic.Int32) *httptest.Server {
 	t.Helper()
+	return installationRelay(t, cancellations, "unexpected response", http.StatusServiceUnavailable)
+}
+
+func installationRelay(t *testing.T, cancellations *atomic.Int32, installed any, cancelStatus int) *httptest.Server {
+	t.Helper()
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := "http://" + r.Host
 		var reply any
@@ -168,12 +173,11 @@ func relayWithUnconfirmedInstallation(t *testing.T, cancellations *atomic.Int32)
 		case "/api/enrollments/claim":
 			reply = map[string]string{"credential_id": "first", "access_key": "first-key"}
 		case "/api/enrollments/installed":
-			// A lost or malformed response cannot rule out remote activation.
-			reply = "unexpected response"
+			reply = installed
 		case "/api/enrollments/cancel":
 			cancellations.Add(1)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+			w.WriteHeader(cancelStatus)
+			reply = struct{}{}
 		default:
 			t.Errorf("unexpected setup endpoint %s", r.URL.Path)
 			return

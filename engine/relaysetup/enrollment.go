@@ -60,7 +60,12 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, sl
 	// After a lost reply the remote key may be live. Retry the idempotent
 	// acknowledgement on the next add, unless this intent was withdrawn.
 	defer func() {
-		if resultErr == nil || errors.Is(resultErr, relayconfig.ErrCommitUnknown) {
+		if resultErr == nil {
+			return
+		}
+		offer := pending.options(pending.RelayRevision)
+		result.activationAttempt = offer.Attempt
+		if errors.Is(resultErr, relayconfig.ErrCommitUnknown) {
 			return
 		}
 		// A share can stop while its relay is being configured. Only a
@@ -70,14 +75,14 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, sl
 		if invalid || errors.Is(cause, task.ErrUserCancelled) {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 			defer cancel()
-			if err := run.abandon(cleanup, pending); err != nil && !errors.Is(err, ErrSetupSuperseded) {
+			if err := run.abandon(cleanup, pending); err != nil {
 				resultErr = errors.Join(resultErr, err)
 			}
 			return
 		}
 		if !errors.Is(resultErr, ErrSetupSuperseded) {
 			run.dependencies.Log.Info("relay_installation_interrupted", "operation_id", pending.OperationID, "generation", pending.Generation, "cause", cause, "reason", resultErr)
-			resultErr = pending.options(pending.RelayRevision).interrupted(resultErr)
+			resultErr = offer.interrupted(resultErr)
 		}
 	}()
 

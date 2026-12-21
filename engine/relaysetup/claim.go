@@ -54,7 +54,9 @@ func (run *Service) awaitCredential(ctx context.Context, pending *browserPairing
 		if current.installationFor(claimed.RelayURL) != nil || current.installations[claimed.OperationID] != nil || current.revocations[claimed.OperationID].OperationID != "" {
 			return ErrSetupSuperseded
 		}
-		if _, err := current.ReplaceIdentity(claimed.profile(claimed.Credential)); err != nil {
+		// Another relay may have taken the last slot during browser approval.
+		// Capacity limits activation, not the durability of a valid claim.
+		if err := claimed.validate(); err != nil {
 			return err
 		}
 		current.trackInstallation(claimed)

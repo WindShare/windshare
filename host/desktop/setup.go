@@ -27,11 +27,12 @@ type SetupInput struct {
 }
 
 type SetupResult struct {
-	Revocations   relaysetup.RevocationStatus
-	FrontendSaved bool
-	RelayURL      string
-	RelaySaved    bool
-	RelayRemoved  bool
+	uncommittedAttempt string
+	Revocations        relaysetup.RevocationStatus
+	FrontendSaved      bool
+	RelayURL           string
+	RelaySaved         bool
+	RelayRemoved       bool
 }
 
 func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
@@ -297,16 +298,32 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		revocations = nil
 	default:
 	}
-	a.publishSetupResult(input, result, err)
+	a.publishSetupResult(ctx, input, result, err)
 	if revocations != nil {
 		// The next pairing can start while this receipt is still in flight.
 		a.settleRelayRevocations(input.ID, <-revocations == relaysetup.RevocationClear)
 	}
 }
 
-func (a *Application) publishSetupResult(input SetupInput, result SetupResult, err error) {
+func (a *Application) publishSetupResult(ctx context.Context, input SetupInput, result SetupResult, err error) {
 	preferences, preferencesErr := a.deps.load()
 	a.mu.Lock()
+	// Serialize the final intent check with cancelSetupRequest. The engine
+	// may have returned before Cancel arrived, even during the load above.
+	cause := context.Cause(ctx)
+	discard := input.Action == relaysetup.AbandonInstallation
+	if errors.Is(cause, engine.ErrUserCancelled) && result.uncommittedAttempt != "" {
+		// Cancelling holds the setup slot until publication. Keep storage
+		// and network I/O outside mu and never replay a frontend or key edit.
+		a.mu.Unlock()
+		a.deps.log("host.setup_abandon_interrupted", map[string]any{"setup_id": input.ID, "relay_origin": endpointOrigin(input.RelayURL)})
+		_, err = a.deps.setup(context.WithoutCancel(ctx), SetupInput{
+			ID: input.ID, RelayURL: input.RelayURL, RelayOperation: input.RelayOperation,
+			InstallationDecision: relaysetup.InstallationDecision{Action: relaysetup.AbandonInstallation, Attempt: result.uncommittedAttempt},
+		}, nil)
+		discard = true
+		a.mu.Lock()
+	}
 	defer a.mu.Unlock()
 	if preferencesErr == nil {
 		a.preferences = preferences.Preferences(a.deps.defaultFrontend)
@@ -316,15 +333,11 @@ func (a *Application) publishSetupResult(input SetupInput, result SetupResult, e
 	a.setup.RevocationPending = result.Revocations != relaysetup.RevocationClear
 	// A late cancellation cannot roll back a committed local change.
 	committed := err == nil && result.RelaySaved
-	cancelled := a.setup.State == "cancelling" || a.closing
-	if input.Action == relaysetup.AbandonInstallation {
-		// A stale attempt must report its own failure, never a successful discard.
-		cancelled = err == nil
-	}
+	cancelled := cause != nil || discard || a.closing
 	a.interruptSetup(nil)
 	a.interruptSetup = nil
 	a.clearSetupStepLocked()
-	if cancelled && !committed && !errors.Is(err, relaysetup.ErrRevocationPending) && !errors.Is(err, relaysetup.ErrCancellationUnconfirmed) {
+	if cancelled && !committed && cancellationConfirmed(discard, err) {
 		a.setup.State = "cancelled"
 		a.logSetupResult("host.setup_cancelled")
 		a.snapshotLocked()
@@ -354,6 +367,16 @@ func (a *Application) publishSetupResult(input SetupInput, result SetupResult, e
 		}
 	}
 	a.snapshotLocked()
+}
+
+func cancellationConfirmed(discard bool, err error) bool {
+	if discard {
+		return err == nil
+	}
+	return !errors.Is(err, relayconfig.ErrCommitUnknown) &&
+		!errors.Is(err, relaysetup.ErrSetupSuperseded) &&
+		!errors.Is(err, relaysetup.ErrRevocationPending) &&
+		!errors.Is(err, relaysetup.ErrCancellationUnconfirmed)
 }
 
 func (a *Application) finishRelayRevocations(id, address string) {
