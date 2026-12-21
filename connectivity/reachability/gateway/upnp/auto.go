@@ -98,21 +98,11 @@ func (s *upnpSelection) create(operation context.Context) (r.Lease, bool, error)
 	for {
 		result, err := s.next(operation)
 		if err != nil {
-			canceled := errors.Is(operation.Err(), context.Canceled)
-			if s.probeDenial != nil {
-				return r.Lease{}, !canceled, errors.Join(s.probeDenial, operation.Err())
-			}
-			if s.inboundProhibited != nil {
-				return r.Lease{}, !canceled, errors.Join(s.inboundProhibited, cmp.Or(operation.Err(), last, err))
-			}
 			return r.Lease{}, false, cmp.Or(operation.Err(), last, err)
 		}
 		if result.err != nil {
 			if err := operation.Err(); err != nil {
-				canceled := errors.Is(err, context.Canceled)
-				denied := (s.probeDenial != nil || errors.Is(result.err, errUnauthorized)) && !canceled
-				prohibited := (s.inboundProhibited != nil || errors.Is(result.err, errInboundPinholeProhibited)) && !canceled
-				return r.Lease{}, denied || prohibited, errors.Join(err, s.probeDenial, s.inboundProhibited, result.err)
+				return r.Lease{}, false, err
 			}
 			last = s.rejectProbe(result)
 			continue
@@ -121,9 +111,6 @@ func (s *upnpSelection) create(operation context.Context) (r.Lease, bool, error)
 		lease, fallback, err := client.install(operation, request, result.external)
 		if err != nil {
 			if terminal, stop := s.rejectInstall(operation, client, fallback, err); stop != nil {
-				if !terminal && s.inboundProhibited != nil && !errors.Is(stop, context.Canceled) {
-					return r.Lease{}, true, errors.Join(s.inboundProhibited, stop)
-				}
 				return r.Lease{}, terminal, stop
 			}
 			last = err
@@ -150,9 +137,6 @@ func (s *upnpSelection) rejectInstall(operation context.Context, client *Client,
 		s.candidates.invalidateCached(client.Service)
 		client.trace(request, "upnp-service-rejected", err)
 	case tryNextService:
-		if fault, ok := errors.AsType[*SOAPFault](err); ok && fault.Action == "AddPinhole" && fault.Code == soapInboundProhibited {
-			s.inboundProhibited = fault
-		}
 		// A completed rollback can outlive the original operation.
 		// Keep its failure diagnostic without starting another search.
 		if operation.Err() != nil {

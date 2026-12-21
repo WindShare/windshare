@@ -151,17 +151,18 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		terminal      bool
+		wantWrites    int
 		wantNoAuthErr bool
 	}{
-		{"absent", false, false},
-		{"firewall disabled", false, true},
-		{"denied", true, false},
-		{"prohibited", true, false},
-		{"policy", true, true},
-		{"text policy", true, true},
-		{"lost response", true, false},
-		{"missing handle", true, false},
-		{"accepted", false, false},
+		{"absent", false, 0, false},
+		{"firewall disabled", false, 0, true},
+		{"policy", false, 0, true},
+		{"text policy", false, 0, true},
+		{"prohibited", false, 2, false},
+		{"denied", true, 1, false},
+		{"lost response", true, 1, false},
+		{"missing handle", true, 1, false},
+		{"accepted", false, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -208,16 +209,11 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 				a.Reconcile(t.Context(), nil)
 				time.Sleep(r.DefaultHeadStart)
 				a.Reconcile(t.Context(), nil)
-				// Refresh while PCP is still unavailable must not replay unsafe UPnP writes.
+				// Refresh while PCP is still unavailable must not replay unsafe or denied UPnP writes.
 				a.RefreshUnavailable()
 				a.Reconcile(t.Context(), nil)
-				var want []string
-				switch tc.name {
-				case "denied", "prohibited", "lost response", "missing handle", "accepted":
-					want = []string{"v6"}
-				}
-				if !slices.Equal(writes, want) {
-					t.Fatalf("writes = %v, want %v", writes, want)
+				if len(writes) != tc.wantWrites {
+					t.Fatalf("writes = %v (len %d), want %d", writes, len(writes), tc.wantWrites)
 				}
 				if tc.wantNoAuthErr {
 					for _, event := range observed {
@@ -229,19 +225,20 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 				if tc.name == "firewall disabled" && !slices.ContainsFunc(observed, func(e r.Event) bool { return e.Kind == "upnp-firewall-disabled" }) {
 					t.Fatalf("missing upnp-firewall-disabled trace: %+v", observed)
 				}
+				gotSkipped := slices.ContainsFunc(observed, func(e r.Event) bool { return e.Kind == "upnp-terminal-skipped" })
+				if gotSkipped != tc.terminal {
+					t.Fatalf("upnp-terminal-skipped = %v, want %v (events: %+v)", gotSkipped, tc.terminal, observed)
+				}
 				// A late DHCP-discovered PCP server must still succeed on refresh even
 				// after UPnP policy refusal or an unconfirmed UPnP write.
-				if tc.terminal {
-					if !slices.ContainsFunc(observed, func(e r.Event) bool { return e.Kind == "upnp-terminal-skipped" }) {
-						t.Fatalf("missing upnp-terminal-skipped trace on refresh: %+v", observed)
-					}
+				if tc.name != "accepted" {
 					pcp.available.Store(true)
 					a.RefreshUnavailable()
 					a.Reconcile(t.Context(), nil)
 					if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool { return f.GatewayID == "dhcp-pcp" }) {
-						t.Fatalf("UPnP terminal decision blocked DHCP PCP refresh: %+v", a.Facts())
+						t.Fatalf("UPnP failure blocked DHCP PCP refresh: %+v", a.Facts())
 					}
-					if !slices.Equal(writes, want) {
+					if len(writes) != tc.wantWrites {
 						t.Fatalf("refresh replayed UPnP writes: %v", writes)
 					}
 				}
@@ -428,92 +425,166 @@ func TestIPv4UPnPTerminalFailureStillAllowsDHCPPCPOnRefresh(t *testing.T) {
 	})
 }
 
-func TestMultiWANPolicyCancelDoesNotPoisonSecondWAN(t *testing.T) {
+func TestMultiWANProbeInterruptDoesNotPoisonSecondWAN(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		wan1Delay time.Duration
 		wan1Reply func(*http.Request) *http.Response
 	}{
+		{"firewall disabled", 0, func(req *http.Request) *http.Response {
+			return soapReply(req, "<FirewallEnabled>0</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>")
+		}},
 		{"inbound prohibited", 0, func(req *http.Request) *http.Response {
 			return soapReply(req, "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>")
 		}},
 		// Delay wan1 past headStart (500ms) so wan2 is already probing in parallel
-		// before wan1's 606 arrives; canceling the operation must not poison wan2.
+		// before wan1's 606 arrives; interrupting wan2 must not poison wan2.
 		{"authorization denied", 600 * time.Millisecond, func(*http.Request) *http.Response { return soapFailure("606") }},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				route := firewallRoute()
-				wan1 := Service{URL: "http://[fe80::1]/wan1", Type: WANIPv6Firewall, Gateway: route.gateway, Egress: route.egress}
-				wan2 := Service{URL: "http://[fe80::1]/wan2", Type: WANIPv6Firewall, Gateway: route.gateway, Egress: route.egress}
-				var canceledOnce atomic.Bool
-				wan1Done := make(chan struct{})
-				wan2Entered := make(chan struct{})
-				var wan1Once sync.Once
-				auto := &Auto{
-					Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
-					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-						publish([]Service{wan1, wan2})
-						return nil
-					},
-					HTTP: func(req *http.Request) (*http.Response, error) {
-						if req.URL.String() == wan1.URL && strings.Contains(req.Header.Get("SOAPAction"), "GetFirewallStatus") {
-							if tc.wan1Delay > 0 {
-								if err := waitForGateway(req.Context(), tc.wan1Delay); err != nil {
-									return nil, err
+		for _, mode := range []string{"canceled", "deadline-exceeded"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					route := firewallRoute()
+					wan1 := Service{URL: "http://[fe80::1]/wan1", Type: WANIPv6Firewall, Gateway: route.gateway, Egress: route.egress}
+					wan2 := Service{URL: "http://[fe80::1]/wan2", Type: WANIPv6Firewall, Gateway: route.gateway, Egress: route.egress}
+					var interruptedOnce atomic.Bool
+					wan1Done := make(chan struct{})
+					wan2Entered := make(chan struct{})
+					var wan1Once sync.Once
+					auto := &Auto{
+						Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
+						discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+							publish([]Service{wan1, wan2})
+							return nil
+						},
+						HTTP: func(req *http.Request) (*http.Response, error) {
+							if req.URL.String() == wan1.URL && strings.Contains(req.Header.Get("SOAPAction"), "GetFirewallStatus") {
+								if tc.wan1Delay > 0 {
+									if err := waitForGateway(req.Context(), tc.wan1Delay); err != nil {
+										return nil, err
+									}
+								}
+								wan1Once.Do(func() { close(wan1Done) })
+								return tc.wan1Reply(req), nil
+							}
+							if req.URL.String() == wan2.URL && strings.Contains(req.Header.Get("SOAPAction"), "GetFirewallStatus") {
+								if interruptedOnce.CompareAndSwap(false, true) {
+									close(wan2Entered)
+									<-req.Context().Done()
+									return nil, req.Context().Err()
 								}
 							}
-							wan1Once.Do(func() { close(wan1Done) })
-							return tc.wan1Reply(req), nil
+							return successfulMapping(req), nil
+						},
+					}
+					a := r.New(r.Config{Gateways: []r.Gateway{auto}})
+					defer a.Close(t.Context())
+					req := request()
+					req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4800")
+					if err := a.SetDemand(r.Demand{ID: "long", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
+						t.Fatal(err)
+					}
+					a.Reconcile(t.Context(), nil)
+					time.Sleep(r.DefaultHeadStart)
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						a.Reconcile(t.Context(), nil)
+					}()
+					<-wan1Done
+					<-wan2Entered
+					synctest.Wait()
+					if mode == "canceled" {
+						// Replace longer demand with a shorter surviving demand (< OperationTimeout
+						// remaining) so Authority cancels wan2's read-only probe with context.Canceled.
+						if err := a.SetDemand(r.Demand{ID: "short", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Second)}); err != nil {
+							t.Fatal(err)
 						}
-						if req.URL.String() == wan2.URL && strings.Contains(req.Header.Get("SOAPAction"), "GetFirewallStatus") {
-							if canceledOnce.CompareAndSwap(false, true) {
-								close(wan2Entered)
-								<-req.Context().Done()
-								return nil, req.Context().Err()
-							}
+						a.Withdraw("long")
+						<-done
+						// Extend surviving demand so the retry has enough budget for headStart + wan2.
+						if err := a.SetDemand(r.Demand{ID: "short", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						// Let OperationTimeout expire naturally with context.DeadlineExceeded,
+						// then verify RefreshUnavailable can still succeed via wan2.
+						<-done
+						a.RefreshUnavailable()
+					}
+					if auto.cache.isTerminal(route, req) {
+						t.Fatalf("%s multi-WAN probe poisoned route terminal set", mode)
+					}
+					a.Reconcile(t.Context(), nil)
+					if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool { return f.GatewayID == route.gateway.String() }) {
+						t.Fatalf("wan2 was blocked after %s multi-WAN probe: %+v", mode, a.Facts())
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestMultiWANProbeDenialWithInstallStopOperationDoesNotPoisonSecondWAN(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		route := testUPnPRoute()
+		wan1 := Service{URL: "http://192.168.1.1/wan1", Type: WANIPv1, Gateway: route.gateway, Egress: route.egress}
+		wan2 := Service{URL: "http://192.168.1.1/wan2", Type: WANPPP, Gateway: route.gateway, Egress: route.egress}
+		var timedOutOnce atomic.Bool
+		wan1Denied := make(chan struct{})
+		var wan1Once sync.Once
+		auto := &Auto{
+			Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
+			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+				publish([]Service{wan1, wan2})
+				return nil
+			},
+			HTTP: func(req *http.Request) (*http.Response, error) {
+				action, _ := readSOAPRequest(t, req)
+				if req.URL.String() == wan1.URL && action == "GetExternalIPAddress" {
+					// Delay past headStart so wan2 starts probing in parallel before 606 arrives.
+					if err := waitForGateway(req.Context(), 600*time.Millisecond); err != nil {
+						return nil, err
+					}
+					wan1Once.Do(func() { close(wan1Denied) })
+					return soapFailure("606"), nil
+				}
+				if req.URL.String() == wan2.URL {
+					switch action {
+					case "GetExternalIPAddress":
+						select {
+						case <-wan1Denied:
+						case <-req.Context().Done():
+							return nil, req.Context().Err()
 						}
 						return successfulMapping(req), nil
-					},
+					case "AddPortMapping":
+						if !timedOutOnce.Load() {
+							return soapFailure("718"), nil
+						}
+					case "GetSpecificPortMappingEntry":
+						if timedOutOnce.CompareAndSwap(false, true) {
+							// Timeout during read-only vacancy probe yields stopOperation.
+							<-req.Context().Done()
+							return nil, req.Context().Err()
+						}
+					}
 				}
-				a := r.New(r.Config{Gateways: []r.Gateway{auto}})
-				defer a.Close(t.Context())
-				req := request()
-				req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4800")
-				if err := a.SetDemand(r.Demand{ID: "long", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
-					t.Fatal(err)
-				}
-				a.Reconcile(t.Context(), nil)
-				time.Sleep(r.DefaultHeadStart)
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					a.Reconcile(t.Context(), nil)
-				}()
-				<-wan1Done
-				<-wan2Entered
-				synctest.Wait()
-				// Replace longer demand with a shorter surviving demand (< OperationTimeout
-				// remaining) so Authority cancels wan2's read-only probe with context.Canceled.
-				if err := a.SetDemand(r.Demand{ID: "short", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Second)}); err != nil {
-					t.Fatal(err)
-				}
-				a.Withdraw("long")
-				<-done
-				if auto.cache.isTerminal(route, req) {
-					t.Fatal("canceled multi-WAN probe poisoned route terminal set")
-				}
-				// Extend surviving demand so the retry has enough budget for headStart + wan2.
-				if err := a.SetDemand(r.Demand{ID: "short", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
-					t.Fatal(err)
-				}
-				a.Reconcile(t.Context(), nil)
-				if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool { return f.GatewayID == route.gateway.String() }) {
-					t.Fatalf("wan2 was blocked after canceled multi-WAN probe: %+v", a.Facts())
-				}
-			})
-		})
-	}
+				return successfulMapping(req), nil
+			},
+		}
+		req := request()
+		if _, err := auto.Create(t.Context(), req); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("first Create err = %v, want DeadlineExceeded", err)
+		}
+		if auto.cache.isTerminal(route, req) {
+			t.Fatal("WAN1 606 + WAN2 stopOperation poisoned route terminal set")
+		}
+		lease, err := auto.Create(t.Context(), req)
+		if err != nil || lease.Token.(autoToken).service.URL != wan2.URL {
+			t.Fatalf("second Create lease=%+v err=%v, want wan2", lease, err)
+		}
+	})
 }
 
 func TestTerminalSetEvictsOldestFIFO(t *testing.T) {

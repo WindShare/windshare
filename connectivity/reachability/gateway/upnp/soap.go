@@ -22,7 +22,6 @@ const (
 	soapActionFailed                 = 501
 	soapOptionalActionNotImplemented = 602
 	soapNotAuthorized                = 606
-	soapInboundProhibited            = 703
 	soapNoPinhole                    = 704
 	soapNoMapping                    = 714
 	soapConflict                     = 718
@@ -34,7 +33,6 @@ const (
 
 var errRequestNotSent = errors.New("UPnP request not sent")
 var errUnauthorized = fmt.Errorf("%w: gateway authorization denied", r.ErrUnavailable)
-var errInboundPinholeProhibited = fmt.Errorf("%w: inbound IPv6 pinholes prohibited by firewall policy", r.ErrUnavailable)
 var errControlUnsupported = fmt.Errorf("%w: gateway control endpoint unsupported", r.ErrUnavailable)
 
 // SOAP codes belong to the action. A generic HTTP 500 without a valid fault
