@@ -139,12 +139,14 @@ func (run *workflow) endPolling(pending *PendingSetup, failure error, attrs ...a
 	if failure == nil {
 		failure = &transportError{method: http.MethodPost, cause: context.DeadlineExceeded}
 	}
-	fields := []any{
+	base := [...]any{
 		"operation_id", pending.OperationID,
 		"enrollment_id", pending.enrollment().ID,
 		"window", installationRecoveryWindow,
 		"problem", ConnectionProblemOf(failure),
 	}
+	fields := make([]any, 0, len(base)+len(attrs))
+	fields = append(fields, base[:]...)
 	fields = append(fields, attrs...)
 	logFailure(run.dependencies.Log, "relay_installation_recovery_exhausted", failure, fields...)
 	return failure

@@ -121,7 +121,7 @@ func (work revocation) failure(err error) *SetupError {
 	// Completion may race a different active setup. Only this receipt can
 	// identify the retry, even if the final storage transaction failed.
 	return &SetupError{
-		Recovery: Recovery{Action: RecoveryRevoke, PairingReceipt: PairingReceipt{OperationID: work.OperationID}, RelayURL: work.RelayURL},
+		Recovery: Recovery{Action: RecoveryRevoke, OperationID: work.OperationID, RelayURL: work.RelayURL},
 		cause:    fmt.Errorf("%w: %w", ErrRevocationPending, err),
 	}
 }
