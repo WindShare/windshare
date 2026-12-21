@@ -268,6 +268,14 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		}
 	}
 	r.operationUntil = minTime(a.demandUntil(key, now, r.gateway != nil), now.Add(a.config.OperationTimeout))
+	// A later maintenance pass may have a different parent. Preserve the
+	// original caller's cutoff in the authority clock's time domain.
+	if deadline, ok := ctx.Deadline(); ok {
+		r.operationUntil = minTime(r.operationUntil, now.Add(time.Until(deadline)))
+	}
+	if target.continuation != nil {
+		r.operationUntil = minTime(r.operationUntil, target.continuation.until)
+	}
 	if r.term.pending != nil {
 		// A delayed retry must not start using an expired handle.
 		r.operationUntil = minTime(r.operationUntil, r.term.expires)

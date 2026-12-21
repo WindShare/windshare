@@ -189,6 +189,133 @@ func TestDatagramFallbackAfterRollback(t *testing.T) {
 	}
 }
 
+func TestPCPRollbackSharesProbeDeadline(t *testing.T) {
+	const grantDelay = 800 * time.Millisecond
+	for _, tc := range []struct {
+		name            string
+		rollbackDelay   time.Duration
+		wantSilentSends int
+		wantFallback    time.Duration
+	}{
+		{"remaining window", 0, 2, r.DefaultOperationTimeout},
+		{"no time for retry", 300 * time.Millisecond, 1, r.DefaultOperationTimeout},
+		{"too late to probe", 1150 * time.Millisecond, 0, 1950 * time.Millisecond},
+		{"cleanup outlives probes", 1500 * time.Millisecond, 0, 2300 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := provisionedPCP(t, 1, 1)
+				var grants, deletes, silentSends int
+				p.fallback.Exchange = func(ctx context.Context, _ netip.Addr, dst netip.AddrPort, body []byte) ([]byte, error) {
+					if dst == provisionedServer(2) {
+						silentSends++
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					if binary.BigEndian.Uint32(body[4:8]) == 0 {
+						deletes++
+						time.Sleep(tc.rollbackDelay)
+						return nil, r.ErrUnavailable
+					}
+					grants++
+					time.Sleep(grantDelay)
+					reply := pcpResponse(body)
+					clear(reply[42:44])
+					return reply, nil
+				}
+				other := &NATPMP{Egress: request().Endpoint.Egress, Server: provisionedServer(9),
+					Exchange: func(ctx context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+						if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) != r.DefaultOperationTimeout {
+							t.Error("independent gateway inherited a PCP deadline")
+						}
+						return pmpResponse(body), nil
+					},
+				}
+				a := r.New(r.Config{Gateways: []r.Gateway{p, other}})
+				defer a.Close(t.Context())
+				if err := a.SetDemand(r.Demand{ID: "download", Endpoint: request().Endpoint, Content: true, Until: time.Now().Add(r.DefaultDemandTTL)}); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+				time.Sleep(r.DefaultHeadStart)
+				start := time.Now()
+				for range 3 {
+					if !a.Reconcile(t.Context(), nil).FallbackPending {
+						break
+					}
+				}
+				if facts := a.Facts(); len(facts) != 1 || facts[0].GatewayID != other.Server.String() {
+					t.Fatal("independent gateway did not take over", facts)
+				}
+				if elapsed := time.Since(start); elapsed != tc.wantFallback || grants != 1 || deletes != 1 || silentSends != tc.wantSilentSends {
+					t.Fatalf("fallback after %v, grants=%d deletes=%d silent sends=%d, want %v and %d sends", elapsed, grants, deletes, silentSends, tc.wantFallback, tc.wantSilentSends)
+				}
+			})
+		})
+	}
+}
+
+func TestPCPRepeatedRollbackKeepsCutoffUntilRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			window = time.Second
+			pause  = 100 * time.Millisecond
+			hold   = 4 * time.Second
+		)
+		p := provisionedPCP(t, 1, 1, 1)
+		var servers []byte
+		var recovered bool
+		p.fallback.Exchange = func(ctx context.Context, _ netip.Addr, dst netip.AddrPort, body []byte) ([]byte, error) {
+			if binary.BigEndian.Uint32(body[4:8]) == 0 {
+				return nil, r.ErrUnavailable
+			}
+			host := dst.Addr().As4()[3]
+			servers = append(servers, host)
+			if recovered {
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) != pcpRetransmitAfter {
+					t.Error("recovery lost its normal first probe window")
+				}
+				return pcpResponse(body), nil
+			}
+			if host == 3 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			time.Sleep(pause)
+			reply := pcpResponse(body)
+			clear(reply[42:44])
+			binary.BigEndian.PutUint32(reply[4:8], uint32(hold/time.Second))
+			return reply, nil
+		}
+		a := r.New(r.Config{Gateways: []r.Gateway{p}})
+		defer a.Close(t.Context())
+		if err := a.SetDemand(r.Demand{ID: "download", Endpoint: request().Endpoint, Content: true, Until: time.Now().Add(r.DefaultDemandTTL)}); err != nil {
+			t.Fatal(err)
+		}
+		a.Reconcile(t.Context(), nil)
+		time.Sleep(r.DefaultHeadStart)
+		start := time.Now()
+		// Later maintenance passes can have a longer parent deadline. The
+		// pauses between them must also come out of the original window.
+		first, cancel := context.WithTimeout(t.Context(), window)
+		a.Reconcile(first, nil)
+		cancel()
+		time.Sleep(pause)
+		a.Reconcile(t.Context(), nil)
+		time.Sleep(pause)
+		a.Reconcile(t.Context(), nil)
+		if elapsed := time.Since(start); elapsed != window || !slices.Equal(servers, []byte{1, 2, 3}) {
+			t.Fatalf("probe window %v, servers %v", elapsed, servers)
+		}
+		recovered = true
+		time.Sleep(time.Until(start.Add(pause + hold)))
+		a.Reconcile(t.Context(), nil)
+		if len(a.Facts()) != 1 || !slices.Equal(servers, []byte{1, 2, 3, 1}) {
+			t.Fatal("expired hold did not permit fresh recovery", servers, a.Facts())
+		}
+	})
+}
+
 func TestPCPRollbackIsolatesLogicalServer(t *testing.T) {
 	for _, renew := range []bool{false, true} {
 		name := "create"

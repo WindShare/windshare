@@ -48,14 +48,15 @@ func pcpShare(ctx context.Context, remaining int) (context.Context, context.Canc
 
 // Probe the snapshot admitted by the plan. A late DHCP response must not
 // redirect an authorized write to a server with an outstanding mapping.
-func (p *discoveredPCP) CreateOn(ctx context.Context, request r.Request, servers []r.RouterGroup) r.LeaseResult {
+func (p *discoveredPCP) CreateOn(ctx context.Context, request r.Request, batch r.RouterBatch) r.LeaseResult {
 	ctx, cancel := pcpWindow(ctx)
 	defer cancel()
+	servers := batch.Groups
 	for i, server := range servers {
 		if err := ctx.Err(); err != nil {
 			return r.Failed(err)
 		}
-		if i > 0 && pcpTimeLeft(ctx) < pcpMinReplyTime {
+		if (i > 0 || batch.Continuing()) && pcpTimeLeft(ctx) < pcpMinReplyTime {
 			break
 		}
 		// RFC 7488 §§3–4: all addresses of a server refer to one mapping.

@@ -23,9 +23,18 @@ func (group RouterGroup) blocked(excluded []netip.Addr) bool {
 	})
 }
 
+// RouterBatch is the admitted part of one probe window. A continuation
+// still needs enough time for a reply, even at its first remaining server.
+type RouterBatch struct {
+	Groups []RouterGroup
+	until  time.Time
+}
+
+func (b RouterBatch) Continuing() bool { return !b.until.IsZero() }
+
 type multiRouterGateway interface {
 	CreationGroups(Request) ([]RouterGroup, error)
-	CreateOn(context.Context, Request, []RouterGroup) LeaseResult
+	CreateOn(context.Context, Request, RouterBatch) LeaseResult
 }
 
 type gatewayCandidate struct {
@@ -46,11 +55,12 @@ func gatewayCandidates(gateways []Gateway) []gatewayCandidate {
 	return candidates
 }
 
-// Each slot starts with the whole gateway. Once resolved, only untried
-// groups remain. Holds live outside the plan and can outlast the resource.
+// Untried servers share the original window across maintenance passes.
+// Deferred groups can start a new window once their holds lift.
 type creationTarget struct {
-	gateway *gatewayCandidate
-	groups  []RouterGroup
+	gateway      *gatewayCandidate
+	deferred     []RouterGroup
+	continuation *RouterBatch
 }
 
 type creationPlan struct {
@@ -78,7 +88,7 @@ func (p *creationPlan) waitingFor(addr netip.Addr) bool {
 		if target.gateway == nil {
 			continue
 		}
-		if target.gateway.router == addr || slices.ContainsFunc(target.groups, func(group RouterGroup) bool {
+		if target.gateway.router == addr || slices.ContainsFunc(target.deferred, func(group RouterGroup) bool {
 			return slices.Contains(group, addr)
 		}) {
 			return true
@@ -92,18 +102,18 @@ func (p *creationPlan) advance(gateway *gatewayCandidate, deferred []RouterGroup
 		p.pending[gateway.index] = creationTarget{}
 		return
 	}
-	p.pending[gateway.index] = creationTarget{gateway: gateway, groups: deferred}
+	p.pending[gateway.index] = creationTarget{gateway: gateway, deferred: deferred}
 }
 
 func (t creationTarget) eligible(excluded []netip.Addr) bool {
 	if t.gateway == nil {
 		return false
 	}
-	if len(excluded) == 0 {
+	if t.continuation != nil || len(excluded) == 0 {
 		return true
 	}
-	if len(t.groups) != 0 {
-		return slices.ContainsFunc(t.groups, func(group RouterGroup) bool { return !group.blocked(excluded) })
+	if len(t.deferred) != 0 {
+		return slices.ContainsFunc(t.deferred, func(group RouterGroup) bool { return !group.blocked(excluded) })
 	}
 	if _, dynamic := t.gateway.Gateway.(multiRouterGateway); dynamic {
 		return true
@@ -230,9 +240,13 @@ func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (c
 	if slices.Contains(excluded, netip.Addr{}) {
 		return creationTarget{}, nil
 	}
-	for _, target := range r.creation.pending {
+	for i := range r.creation.pending {
+		target := &r.creation.pending[i]
+		if target.continuation != nil && !now.Before(target.continuation.until) {
+			target.continuation = nil
+		}
 		if target.eligible(excluded) {
-			return target, excluded
+			return *target, excluded
 		}
 	}
 	return creationTarget{}, nil
@@ -241,11 +255,12 @@ func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (c
 // Partition before the first probe so a slow independent server cannot
 // consume a held group later in DHCP order. Ready groups share one deadline.
 type creationBatch struct {
-	ready, deferred []RouterGroup
+	RouterBatch
+	deferred []RouterGroup
 }
 
 func (b creationBatch) allDeferred() bool {
-	return len(b.ready) == 0 && len(b.deferred) > 0
+	return len(b.Groups) == 0 && len(b.deferred) > 0
 }
 
 func (t creationTarget) create(ctx context.Context, request Request, excluded []netip.Addr) (LeaseResult, creationBatch) {
@@ -254,8 +269,12 @@ func (t creationTarget) create(ctx context.Context, request Request, excluded []
 	if !ok {
 		return t.gateway.Create(ctx, request), batch
 	}
-	groups := t.groups
-	if len(groups) == 0 {
+	groups := t.deferred
+	if t.continuation != nil {
+		groups = t.continuation.Groups
+		batch.until = t.continuation.until
+		batch.deferred = t.deferred
+	} else if len(groups) == 0 {
 		var err error
 		groups, err = dynamic.CreationGroups(request)
 		if err != nil {
@@ -263,31 +282,37 @@ func (t creationTarget) create(ctx context.Context, request Request, excluded []
 		}
 	}
 	if len(excluded) == 0 {
-		batch.ready = groups
-		return dynamic.CreateOn(ctx, request, groups), batch
-	}
-	for _, group := range groups {
-		if group.blocked(excluded) {
-			batch.deferred = append(batch.deferred, group)
-		} else {
-			batch.ready = append(batch.ready, group)
+		batch.Groups = groups
+	} else {
+		for _, group := range groups {
+			if group.blocked(excluded) {
+				batch.deferred = append(batch.deferred, group)
+			} else {
+				batch.Groups = append(batch.Groups, group)
+			}
 		}
 	}
 	if batch.allDeferred() {
 		return LeaseResult{}, batch
 	}
-	return dynamic.CreateOn(ctx, request, batch.ready), batch
+	return dynamic.CreateOn(ctx, request, batch.RouterBatch), batch
 }
 
-// An unresolved write ends the batch at the responding server. Keep it
-// for recovery, plus untried servers, without replaying earlier failures.
-func (b creationBatch) remaining(responder netip.Addr) []RouterGroup {
-	for i, group := range b.ready {
-		if slices.Contains(group, responder) {
-			return append(b.deferred, b.ready[i:]...)
+// Recording a possible write yields to the authority. Only the responder
+// waits for recovery. Later independent servers keep the original cutoff.
+func (p *creationPlan) suspend(result gatewayResult, until time.Time) {
+	b := result.batch
+	for i, group := range b.Groups {
+		if slices.Contains(group, result.Router.Server.Addr()) {
+			target := creationTarget{gateway: result.gateway, deferred: append(b.deferred, group)}
+			if tail := b.Groups[i+1:]; len(tail) > 0 {
+				target.continuation = &RouterBatch{Groups: tail, until: until}
+			}
+			p.pending[result.gateway.index] = target
+			return
 		}
 	}
-	return b.deferred
+	p.advance(result.gateway, b.deferred)
 }
 
 // Static gateways describe their router up front. A discovery client can
@@ -318,7 +343,7 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 		r.creation.reset()
 		r.refreshPending = false
 	case result.Outstanding != nil && len(result.Router.Group) > 0:
-		r.creation.advance(candidate, result.batch.remaining(result.Router.Server.Addr()))
+		r.creation.suspend(result, r.operationUntil)
 	case result.Outstanding == nil && !result.interrupted:
 		r.creation.advance(candidate, result.batch.deferred)
 	}

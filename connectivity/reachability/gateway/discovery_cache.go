@@ -213,7 +213,7 @@ func (p *discoveredPCP) Create(ctx context.Context, request r.Request) r.LeaseRe
 	if err != nil {
 		return r.Failed(err)
 	}
-	return p.CreateOn(ctx, request, servers)
+	return p.CreateOn(ctx, request, r.RouterBatch{Groups: servers})
 }
 
 func (p *discoveredPCP) CreationGroups(request r.Request) ([]r.RouterGroup, error) {

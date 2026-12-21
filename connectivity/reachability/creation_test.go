@@ -224,8 +224,8 @@ func (g *groupedGateway) CreationGroups(Request) ([]RouterGroup, error) {
 	return g.groups, nil
 }
 
-func (g *groupedGateway) CreateOn(_ context.Context, req Request, groups []RouterGroup) LeaseResult {
-	for _, group := range groups {
+func (g *groupedGateway) CreateOn(_ context.Context, req Request, batch RouterBatch) LeaseResult {
+	for _, group := range batch.Groups {
 		g.probed = append(g.probed, group[0])
 		if group[0] == g.groups[1][0] {
 			return Granted(testLease(req))
