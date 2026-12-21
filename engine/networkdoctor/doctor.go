@@ -66,7 +66,7 @@ func addresses(snapshot networkstate.Snapshot) []Address {
 			}
 		}
 		for _, route := range routes {
-			if route.InterfaceIndex == item.Index && ((route.Family == 4 && item.IP.Is4()) || (route.Family == 6 && item.IP.Is6())) {
+			if route.AppliesTo(item.Index, item.IP) {
 				item.DefaultRoute = true
 				break
 			}

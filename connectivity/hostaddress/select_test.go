@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/socketauthority"
@@ -378,4 +379,44 @@ func TestAddressSelectionScopesFakeIPFilterToVPNAndRanksRFC2544AsNonGlobal(t *te
 			t.Fatalf("Select = %v, want %v", got, want)
 		}
 	})
+}
+
+func TestBoundSourceKeepsItsSlotWithoutDisplacingGeneralDefaults(t *testing.T) {
+	primary := netip.MustParseAddr("2001:db8::1")
+	bound := netip.MustParseAddr("192.168.1.200")
+	lan := netip.MustParseAddr("192.168.1.2")
+	inputs := []networkstate.Address{
+		{InterfaceIndex: 1, IP: lan},
+		{InterfaceIndex: 1, IP: bound},
+		{InterfaceIndex: 2, IP: primary},
+	}
+	routes := []networkstate.Route{
+		{InterfaceIndex: 1, Family: 4, Source: bound},
+		{InterfaceIndex: 2, Family: 6, Metric: ^uint32(0)},
+	}
+	if got := Select(inputs, routes); !slices.Equal(got, []netip.Addr{primary, bound, lan}) {
+		t.Fatalf("mixed defaults = %v", got)
+	}
+	// Routers for an excluded source must not promote unrelated addresses.
+	inputs = append(inputs[:1], networkstate.Address{InterfaceIndex: 3, IP: netip.MustParseAddr("192.168.2.1"), Class: networkstate.ClassWiFi})
+	if got := Candidates(inputs, routes); len(got) != 2 || got[0].InterfaceIndex != 3 {
+		t.Fatalf("orphaned source: %v", got)
+	}
+}
+
+func TestPolicyOnlyIPv6SurvivesSnapshotAndSocketSelection(t *testing.T) {
+	source := netip.MustParseAddr("2001:db8:1::7")
+	observer := networkstate.Observer{}
+	snap, _ := observer.Observe(networkstate.State{
+		Addresses: []networkstate.Address{{InterfaceIndex: 4, IP: source}, {InterfaceIndex: 4, IP: netip.MustParseAddr("2001:db8:2::7")}},
+		Routes:    []networkstate.Route{{InterfaceIndex: 4, Family: 6, Source: source}},
+	}, time.Now())
+	got := Select(snap.Addresses(), snap.Routes())
+	if !slices.Equal(got, []netip.Addr{source}) {
+		t.Fatalf("IPv6 socket addresses = %v", got)
+	}
+	authority := socketauthority.New(socketauthority.Config{})
+	if _, err := authority.Request([16]byte{1}, snap.GenerationID(), [16]byte{2}, got); err != nil {
+		t.Fatal(err)
+	}
 }

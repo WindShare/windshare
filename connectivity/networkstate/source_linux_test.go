@@ -83,7 +83,7 @@ func TestLinuxRoutesSkipsMissingOIFAndUnsupportedFamilies(t *testing.T) {
 		),
 	}
 
-	got, err := linuxRoutes(messages, interfaces)
+	got, err := linuxRoutes(messages, linuxActiveInterfaces(interfaces), nil, nil)
 	if err != nil {
 		t.Fatalf("linuxRoutes error: %v", err)
 	}
@@ -98,142 +98,52 @@ func TestLinuxRoutesSkipsMissingOIFAndUnsupportedFamilies(t *testing.T) {
 	}
 }
 
-func TestLinuxRoutesFiltersNonMainTablesFlagsAndInactiveInterfaces(t *testing.T) {
-	up := net.FlagUp | net.FlagRunning | net.FlagBroadcast | net.FlagMulticast
-	down := net.FlagBroadcast | net.FlagMulticast
-	loopback := net.FlagUp | net.FlagLoopback | net.FlagRunning
-	interfaces := []net.Interface{
-		{Index: 1, Name: "lo", Flags: loopback},
-		{Index: 2, Name: "eth0", Flags: up},
-		{Index: 3, Name: "eth1", Flags: up},
-		{Index: 4, Name: "eth2", Flags: down},
+func TestLinuxRouteEligibility(t *testing.T) {
+	active := linuxActiveInterfaces([]net.Interface{
+		{Index: 1, Flags: net.FlagUp | net.FlagLoopback},
+		{Index: 2, Flags: net.FlagUp},
+		{Index: 3},
+	})
+	main := testRouteOpts{table: unix.RT_TABLE_MAIN}
+	flags := func(flags uint32) testRouteOpts { return testRouteOpts{table: unix.RT_TABLE_MAIN, flags: flags} }
+	gateway := func(ip string) []byte {
+		return testNetlinkAttrBytes(syscall.RTA_GATEWAY, netip.MustParseAddr(ip).AsSlice())
 	}
-
-	fe80Gateway := netip.MustParseAddr("fe80::1").As16()
-	multicastGateway := []byte{224, 0, 0, 1}
-
-	messages := []syscall.NetlinkMessage{
-		// Policy routing table <= 255 (table 100, metric 0).
-		testNetlinkRouteMessageWithOpts(
-			syscall.AF_INET,
-			testRouteOpts{table: 100},
-			testNetlinkAttrUint32(syscall.RTA_OIF, 3),
-			testNetlinkAttrUint32(unix.RTA_TABLE, 100),
-			testNetlinkAttrBytes(syscall.RTA_GATEWAY, []byte{10, 20, 0, 1}),
-		),
-		// Extended policy routing table > 255 (table 51820 via RTA_TABLE with RT_TABLE_COMPAT).
-		testNetlinkRouteMessageWithOpts(
-			syscall.AF_INET,
-			testRouteOpts{table: unix.RT_TABLE_COMPAT},
-			testNetlinkAttrUint32(syscall.RTA_OIF, 3),
-			testNetlinkAttrUint32(unix.RTA_TABLE, 51820),
-		),
-		// RTA_TABLE overriding rtm_table=RT_TABLE_MAIN.
-		testNetlinkRouteMessageWithOpts(
-			syscall.AF_INET,
-			testRouteOpts{table: unix.RT_TABLE_MAIN},
-			testNetlinkAttrUint32(syscall.RTA_OIF, 3),
-			testNetlinkAttrUint32(unix.RTA_TABLE, 200),
-		),
-		// TOS-specific route in main table.
-		testNetlinkRouteMessageWithOpts(
-			syscall.AF_INET,
-			testRouteOpts{table: unix.RT_TABLE_MAIN, tos: 0x10},
-			testNetlinkAttrUint32(syscall.RTA_OIF, 3),
-			testNetlinkAttrUint32(syscall.RTA_PRIORITY, 20),
-			testNetlinkAttrBytes(syscall.RTA_GATEWAY, []byte{10, 20, 0, 254}),
-		),
-		// Cloned route.
-		testNetlinkRouteMessageWithOpts(
-			syscall.AF_INET,
-			testRouteOpts{table: unix.RT_TABLE_MAIN, flags: unix.RTM_F_CLONED},
-			testNetlinkAttrUint32(syscall.RTA_OIF, 2),
-		),
-		// Dead nexthop route.
-		testNetlinkRouteMessageWithOpts(
-			syscall.AF_INET,
-			testRouteOpts{table: unix.RT_TABLE_MAIN, flags: unix.RTNH_F_DEAD},
-			testNetlinkAttrUint32(syscall.RTA_OIF, 2),
-		),
-		// Linkdown (NO-CARRIER) route with onlink flag.
-		testNetlinkRouteMessageWithOpts(
-			syscall.AF_INET,
-			testRouteOpts{table: unix.RT_TABLE_MAIN, flags: unix.RTNH_F_LINKDOWN | unix.RTNH_F_ONLINK},
-			testNetlinkAttrUint32(syscall.RTA_OIF, 3),
-			testNetlinkAttrUint32(syscall.RTA_PRIORITY, 50),
-			testNetlinkAttrBytes(syscall.RTA_GATEWAY, []byte{10, 30, 0, 1}),
-		),
-		// Loopback interface default route.
-		testNetlinkRouteMessage(
-			syscall.AF_INET,
-			testNetlinkAttrUint32(syscall.RTA_OIF, 1),
-			testNetlinkAttrUint32(syscall.RTA_PRIORITY, 10),
-		),
-		// Administratively down interface default route.
-		testNetlinkRouteMessage(
-			syscall.AF_INET,
-			testNetlinkAttrUint32(syscall.RTA_OIF, 4),
-			testNetlinkAttrUint32(syscall.RTA_PRIORITY, 10),
-		),
-		// Unknown interface index.
-		testNetlinkRouteMessage(
-			syscall.AF_INET,
-			testNetlinkAttrUint32(syscall.RTA_OIF, 99),
-		),
-		// Loopback and multicast gateways.
-		testNetlinkRouteMessage(
-			syscall.AF_INET,
-			testNetlinkAttrUint32(syscall.RTA_OIF, 2),
-			testNetlinkAttrBytes(syscall.RTA_GATEWAY, []byte{127, 0, 0, 1}),
-		),
-		testNetlinkRouteMessage(
-			syscall.AF_INET,
-			testNetlinkAttrUint32(syscall.RTA_OIF, 2),
-			testNetlinkAttrBytes(syscall.RTA_GATEWAY, multicastGateway),
-		),
-		// Valid main-table IPv4 route with onlink flag (allowed) and RTA_TABLE=RT_TABLE_MAIN.
-		testNetlinkRouteMessageWithOpts(
-			syscall.AF_INET,
-			testRouteOpts{table: unix.RT_TABLE_UNSPEC, flags: unix.RTNH_F_ONLINK},
-			testNetlinkAttrUint32(syscall.RTA_OIF, 2),
-			testNetlinkAttrUint32(syscall.RTA_PRIORITY, 100),
-			testNetlinkAttrUint32(unix.RTA_TABLE, unix.RT_TABLE_MAIN),
-			testNetlinkAttrBytes(syscall.RTA_GATEWAY, []byte{192, 168, 1, 1}),
-		),
-		// Valid main-table IPv6 route with link-local gateway.
-		testNetlinkRouteMessage(
-			syscall.AF_INET6,
-			testNetlinkAttrUint32(syscall.RTA_OIF, 2),
-			testNetlinkAttrUint32(syscall.RTA_PRIORITY, 100),
-			testNetlinkAttrBytes(syscall.RTA_GATEWAY, fe80Gateway[:]),
-		),
-	}
-
-	got, err := linuxRoutes(messages, interfaces)
-	if err != nil {
-		t.Fatalf("linuxRoutes error: %v", err)
-	}
-	want := []Route{
-		{
-			InterfaceIndex: 2,
-			Gateway:        netip.MustParseAddr("192.168.1.1"),
-			Family:         4,
-			Metric:         100,
-		},
-		{
-			InterfaceIndex: 2,
-			Gateway:        netip.MustParseAddr("fe80::1%2"),
-			Family:         6,
-			Metric:         100,
-		},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("linuxRoutes returned %d routes (%+v), want %d (%+v)", len(got), got, len(want), want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("linuxRoutes[%d] = %+v, want %+v", i, got[i], want[i])
-		}
+	table := func(n uint32) []byte { return testNetlinkAttrUint32(unix.RTA_TABLE, n) }
+	for _, tc := range []struct {
+		name  string
+		opts  testRouteOpts
+		index uint32
+		extra []byte
+		want  bool
+	}{
+		{"no gateway", main, 2, nil, true},
+		{"onlink", flags(unix.RTNH_F_ONLINK), 2, nil, true},
+		{"table override to main", testRouteOpts{table: unix.RT_TABLE_UNSPEC}, 2, table(unix.RT_TABLE_MAIN), true},
+		{"unreferenced table", testRouteOpts{table: 100}, 2, nil, false},
+		{"extended table", testRouteOpts{table: unix.RT_TABLE_COMPAT}, 2, table(51820), false},
+		{"override from main", main, 2, table(100), false},
+		{"TOS", testRouteOpts{table: unix.RT_TABLE_MAIN, tos: 0x10}, 2, nil, false},
+		{"cloned", flags(unix.RTM_F_CLONED), 2, nil, false},
+		{"dead", flags(unix.RTNH_F_DEAD), 2, nil, false},
+		{"onlink without carrier", flags(unix.RTNH_F_LINKDOWN | unix.RTNH_F_ONLINK), 2, nil, false},
+		{"loopback interface", main, 1, nil, false},
+		{"down", main, 3, nil, false},
+		{"unknown interface", main, 99, nil, false},
+		{"loopback router", main, 2, gateway("127.0.0.1"), false},
+		{"multicast router", main, 2, gateway("224.0.0.1"), false},
+		{"short table attribute", main, 2, testNetlinkAttrBytes(unix.RTA_TABLE, []byte{1}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message := testNetlinkRouteMessageWithOpts(syscall.AF_INET, tc.opts, testNetlinkAttrUint32(syscall.RTA_OIF, tc.index), tc.extra)
+			addresses := []Address{address("192.0.2.10", 2)}
+			calls := 0
+			lookup := func(netip.Addr) (linuxDefaultRoute, bool) { calls++; return linuxDefaultRoute{}, false }
+			got, err := linuxRoutes([]syscall.NetlinkMessage{message}, active, addresses, lookup)
+			if err != nil || (len(got) == 1) != tc.want || (tc.want && calls != 0) {
+				t.Fatalf("routes=%v err=%v lookups=%d", got, err, calls)
+			}
+		})
 	}
 }
 
@@ -360,7 +270,7 @@ func TestLinuxAddressesClassifiesVirtualBridgesAndOverlays(t *testing.T) {
 		testNetlinkAddrMessage(3, []byte{172, 18, 0, 1}),
 		testNetlinkAddrMessage(4, []byte{100, 80, 102, 46}),
 	}
-	got, err := linuxAddresses(messages, interfaces, linkKinds, time.Unix(1000, 0))
+	got, err := linuxAddresses(messages, linuxActiveInterfaces(interfaces), linkKinds, time.Unix(1000, 0))
 	if err != nil {
 		t.Fatalf("linuxAddresses error: %v", err)
 	}

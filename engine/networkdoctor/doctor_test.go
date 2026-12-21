@@ -205,3 +205,16 @@ func TestAddressOnMultipleInterfacesKeepsRouteOwnership(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestDefaultRouteScopedToLocalSource(t *testing.T) {
+	bound := netip.MustParseAddr("192.0.2.21")
+	lan := netip.MustParseAddr("192.0.2.20")
+	d := Doctor{source: state{
+		Addresses: []networkstate.Address{{InterfaceIndex: 1, IP: lan}, {InterfaceIndex: 1, IP: bound}},
+		Routes:    []networkstate.Route{{InterfaceIndex: 1, Family: 4, Source: bound}},
+	}}
+	got := d.Run(t.Context(), false).Addresses
+	if len(got) != 2 || got[0].IP != bound || !got[0].DefaultRoute || got[1].IP != lan || got[1].DefaultRoute {
+		t.Fatalf("diagnosed addresses = %v", got)
+	}
+}

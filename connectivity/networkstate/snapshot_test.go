@@ -169,3 +169,26 @@ func TestSystemSourceReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestScopedDefaultsExpireWithSourceAndIgnoreDumpOrder(t *testing.T) {
+	now := time.Unix(1000, 0)
+	a, b := address("2001:db8::2", 3), address("2001:db8::3", 3)
+	a.PreferredUntil = now.Add(time.Minute)
+	state := State{
+		Addresses: []Address{a, b},
+		Routes: []Route{
+			{InterfaceIndex: 3, Family: 6, Source: a.IP},
+			{InterfaceIndex: 3, Family: 6, Source: b.IP},
+		},
+	}
+	observer := Observer{}
+	observer.Observe(state, now)
+	slices.Reverse(state.Routes)
+	if _, changed := observer.Observe(state, now); changed {
+		t.Fatal("route dump order changed generation")
+	}
+	snap, changed := observer.Observe(state, now.Add(time.Minute))
+	if !changed || !slices.Equal(snap.LocalAddresses(), []netip.Addr{b.IP}) || len(snap.Routes()) != 1 || snap.Routes()[0].Source != b.IP {
+		t.Fatalf("expired source retained: %+v", snap)
+	}
+}

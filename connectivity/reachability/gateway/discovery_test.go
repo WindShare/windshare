@@ -81,6 +81,32 @@ func TestMixedDHCPGroupsKeepTheirBoundaries(t *testing.T) {
 	}
 }
 
+func TestSourceRoutesShareDiscoveryOnlyOnTheirOwnEgress(t *testing.T) {
+	router := netip.MustParseAddr("192.168.1.1")
+	state := networkstate.State{}
+	for _, c := range []struct {
+		index  int
+		source string
+	}{
+		{2, "192.168.1.2"}, {2, "192.168.1.3"}, {3, "192.168.1.4"},
+	} {
+		ip := netip.MustParseAddr(c.source)
+		state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: c.index, IP: ip})
+		state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: c.index, Family: 4, Gateway: router, Source: ip})
+	}
+	snapshot, _ := (&networkstate.Observer{}).Observe(state, time.Now())
+	gateways := Defaults(snapshot, nil)
+	var egresses []string
+	for _, client := range gateways {
+		if p, ok := client.(*PCP); ok {
+			egresses = append(egresses, p.Egress)
+		}
+	}
+	if len(gateways) != 6 || !slices.Equal(egresses, []string{"2", "3"}) {
+		t.Fatalf("gateway count %d, PCP egresses %v", len(gateways), egresses)
+	}
+}
+
 func TestGatewayDefaultsOrderAndObserverWiring(t *testing.T) {
 	observer := networkstate.Observer{}
 	snapshot, _ := observer.Observe(networkstate.State{
