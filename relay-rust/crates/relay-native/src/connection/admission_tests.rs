@@ -1,4 +1,4 @@
-use super::{AdmissionPriority::Authenticated, *};
+use super::{CapacityTier::Standard, *};
 use crate::test_support::{Fixture, connection};
 use std::time::Duration;
 use windshare_relay_core::registration::RegisterInit;
@@ -52,7 +52,7 @@ fn full_sender_capacity_preserves_bounded_stop_ingress() {
             share,
             connection(1),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated,
+            crate::connection::CapacityTier::Standard,
         )
         .unwrap();
     let second = capacity
@@ -61,11 +61,11 @@ fn full_sender_capacity_preserves_bounded_stop_ingress() {
             share,
             connection(2),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated,
+            crate::connection::CapacityTier::Standard,
         )
         .unwrap();
-    first.promote_role(fresh(&init), Authenticated).unwrap();
-    second.promote_role(fresh(&init), Authenticated).unwrap();
+    first.promote_role(fresh(&init), Standard).unwrap();
+    second.promote_role(fresh(&init), Standard).unwrap();
     assert_eq!(
         capacity.state.lock().unwrap().total,
         Usage {
@@ -80,7 +80,7 @@ fn full_sender_capacity_preserves_bounded_stop_ingress() {
             share,
             connection(3),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated,
+            crate::connection::CapacityTier::Standard,
         )
         .unwrap();
     let competing = capacity
@@ -89,11 +89,11 @@ fn full_sender_capacity_preserves_bounded_stop_ingress() {
             share,
             connection(4),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated,
+            crate::connection::CapacityTier::Standard,
         )
         .unwrap();
     assert_eq!(
-        competing.promote_role(fresh(&init), Authenticated),
+        competing.promote_role(fresh(&init), Standard),
         Err(Refusal::Global(Pool::Sender)),
     );
     let other = "192.0.2.2".parse().unwrap();
@@ -103,7 +103,7 @@ fn full_sender_capacity_preserves_bounded_stop_ingress() {
             share,
             connection(5),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated
+            crate::connection::CapacityTier::Standard
         ),
         Err(Refusal::Global(Pool::Control))
     ));
@@ -135,7 +135,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
             share,
             connection(1),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated,
+            crate::connection::CapacityTier::Standard,
         )
         .unwrap();
     assert!(matches!(
@@ -144,7 +144,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
             share,
             connection(2),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated
+            crate::connection::CapacityTier::Standard
         ),
         Err(Refusal::Source(Pool::Control))
     ));
@@ -154,25 +154,25 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
             share,
             connection(3),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated,
+            crate::connection::CapacityTier::Standard,
         )
         .unwrap();
-    first.promote_role(fresh(&init), Authenticated).unwrap();
-    first.promote_role(fresh(&init), Authenticated).unwrap();
+    first.promote_role(fresh(&init), Standard).unwrap();
+    first.promote_role(fresh(&init), Standard).unwrap();
     let competing = capacity
         .accept(
             SOURCE_A,
             share,
             connection(4),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated,
+            crate::connection::CapacityTier::Standard,
         )
         .unwrap();
     assert_eq!(
-        competing.promote_role(fresh(&init), Authenticated),
+        competing.promote_role(fresh(&init), Standard),
         Err(Refusal::Source(Pool::Sender))
     );
-    second.promote_role(fresh(&init), Authenticated).unwrap();
+    second.promote_role(fresh(&init), Standard).unwrap();
     assert_eq!(
         capacity.state.lock().unwrap().total,
         Usage {
@@ -182,7 +182,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
         }
     );
     drop(first);
-    competing.promote_role(fresh(&init), Authenticated).unwrap();
+    competing.promote_role(fresh(&init), Standard).unwrap();
     drop(second);
     drop(competing);
     assert_eq!(capacity.state.lock().unwrap().total, Usage::default());
@@ -195,7 +195,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
                     share,
                     connection(id),
                     UnixMillis(0),
-                    crate::connection::AdmissionPriority::Owner,
+                    crate::connection::CapacityTier::Owner,
                 )
                 .unwrap(),
         );
@@ -206,7 +206,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
             share,
             connection(10),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Owner
+            crate::connection::CapacityTier::Owner
         ),
         Err(Refusal::AttemptRate)
     ));
@@ -226,13 +226,11 @@ fn socket_descendants_keep_both_budgets_until_the_last_owner_is_destroyed() {
                 share,
                 connection(1),
                 UnixMillis(0),
-                crate::connection::AdmissionPriority::Authenticated,
+                crate::connection::CapacityTier::Standard,
             )
             .unwrap();
         if business {
-            supervisor
-                .promote_role(fresh(&init), Authenticated)
-                .unwrap();
+            supervisor.promote_role(fresh(&init), Standard).unwrap();
         }
         let writer = Arc::clone(&supervisor);
         let reader = Arc::clone(&supervisor);
@@ -254,12 +252,10 @@ fn socket_descendants_keep_both_budgets_until_the_last_owner_is_destroyed() {
                 share,
                 connection(2),
                 UnixMillis(0),
-                crate::connection::AdmissionPriority::Authenticated,
+                crate::connection::CapacityTier::Standard,
             )
             .unwrap();
-        replacement
-            .promote_role(fresh(&init), Authenticated)
-            .unwrap();
+        replacement.promote_role(fresh(&init), Standard).unwrap();
     }
 }
 
@@ -275,7 +271,7 @@ fn closing_does_not_refund_the_attempt_rate() {
                     share,
                     connection(id),
                     UnixMillis(0),
-                    crate::connection::AdmissionPriority::Owner,
+                    crate::connection::CapacityTier::Owner,
                 )
                 .unwrap(),
         );
@@ -286,7 +282,7 @@ fn closing_does_not_refund_the_attempt_rate() {
             share,
             connection(9),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Owner
+            crate::connection::CapacityTier::Owner
         ),
         Err(Refusal::AttemptRate)
     ));
@@ -296,7 +292,7 @@ fn closing_does_not_refund_the_attempt_rate() {
             share,
             connection(10),
             UnixMillis(99),
-            crate::connection::AdmissionPriority::Owner
+            crate::connection::CapacityTier::Owner
         ),
         Err(Refusal::AttemptRate)
     ));
@@ -309,7 +305,7 @@ fn closing_does_not_refund_the_attempt_rate() {
                 share,
                 connection(11),
                 UnixMillis(100),
-                crate::connection::AdmissionPriority::Owner
+                crate::connection::CapacityTier::Owner
             )
             .is_ok()
     );
@@ -325,7 +321,7 @@ fn mapped_ipv4_cannot_create_a_second_source_budget() {
             share,
             connection(1),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated,
+            crate::connection::CapacityTier::Standard,
         )
         .unwrap();
     assert!(matches!(
@@ -334,7 +330,7 @@ fn mapped_ipv4_cannot_create_a_second_source_budget() {
             share,
             connection(2),
             UnixMillis(0),
-            crate::connection::AdmissionPriority::Authenticated
+            crate::connection::CapacityTier::Standard
         ),
         Err(Refusal::Source(Pool::Control))
     ));

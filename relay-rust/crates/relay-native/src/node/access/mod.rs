@@ -215,8 +215,8 @@ impl Service {
         self.read().policy.public_connections
     }
 
-    pub fn share_limit(&self, priority: crate::connection::AdmissionPriority) -> usize {
-        self.read().share_limit(priority)
+    pub fn share_limit(&self, tier: crate::connection::CapacityTier) -> usize {
+        self.read().share_limit(tier)
     }
 
     pub(super) fn class_revision(&self) -> u64 {
@@ -350,15 +350,13 @@ impl State {
             .any(|blocks| blocks.shares.contains(share.as_bytes()))
     }
 
-    fn share_limit(&self, priority: crate::connection::AdmissionPriority) -> usize {
-        use crate::connection::AdmissionPriority;
+    fn share_limit(&self, tier: crate::connection::CapacityTier) -> usize {
+        use crate::connection::CapacityTier;
         let public = crate::config::MAX_RESIDENT_SHARES - self.policy.owner_reserved_shares;
-        match priority {
-            AdmissionPriority::Owner => crate::config::MAX_RESIDENT_SHARES,
-            AdmissionPriority::Authenticated => public,
-            AdmissionPriority::Anonymous => {
-                public - public / policy::AUTHENTICATED_CAPACITY_DIVISOR
-            }
+        match tier {
+            CapacityTier::Owner => crate::config::MAX_RESIDENT_SHARES,
+            CapacityTier::Standard => public,
+            CapacityTier::Anonymous => public - public / policy::STANDARD_CAPACITY_DIVISOR,
         }
     }
 
@@ -475,14 +473,14 @@ impl State {
         matches!(attribution, Attribution::Credential { principal, .. } if self.policy.owner_principals.contains(&principal))
     }
 
-    fn priority_for(&self, attribution: Attribution) -> crate::connection::AdmissionPriority {
-        use crate::connection::AdmissionPriority;
+    fn tier_for(&self, attribution: Attribution) -> crate::connection::CapacityTier {
+        use crate::connection::CapacityTier;
         if self.owner(attribution) {
-            AdmissionPriority::Owner
+            CapacityTier::Owner
         } else if matches!(attribution, Attribution::Anonymous) {
-            AdmissionPriority::Anonymous
+            CapacityTier::Anonymous
         } else {
-            AdmissionPriority::Authenticated
+            CapacityTier::Standard
         }
     }
 }

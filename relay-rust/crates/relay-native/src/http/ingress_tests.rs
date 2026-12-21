@@ -23,7 +23,7 @@ fn admission(ingress: &Ingress) -> Result<Arc<Admission>> {
         crate::test_support::Fixture::new().identity().share,
         connection(1),
         ingress.environment.now(),
-        crate::connection::AdmissionPriority::Authenticated,
+        crate::connection::CapacityTier::Standard,
     )?)
 }
 
@@ -357,7 +357,7 @@ async fn health_survives_full_business_and_control_budgets_and_upgrade_owns_its_
                 mode: windshare_relay_core::registration::RegistrationMode::Fresh,
                 registration: init.registration(),
             },
-            crate::connection::AdmissionPriority::Authenticated,
+            crate::connection::CapacityTier::Standard,
         )
         .unwrap();
     let (response, upgraded) = exchange(&ingress, &format!("{UPGRADE_REQUEST}\r\n")).await;

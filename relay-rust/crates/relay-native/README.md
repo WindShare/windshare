@@ -33,11 +33,12 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
 - `connections`: independent `senders` (512), `receivers` (256), `controls` (32).
   Per-IP limits are `senders_per_source` (128), `receivers_per_source` (128) and
   `controls_per_source` (8). Replace the former `business` settings before restart.
-  Each pool reserves owner and authenticated capacity. Only a valid owner key
-  unlocks the owner handshake reserve. After admission, sender and receiver
-  slots follow the share’s priority, including anonymous downloads and sender
-  reconnects. Matching live sender
-  resumes (including across source IPs when destination per-IP capacity allows)
+  The three capacity tiers are anonymous, standard and owner. A non-anonymous
+  share grants visitors standard handshake capacity. Only a valid owner key
+  unlocks the owner handshake reserve. Sender and receiver slots follow the
+  share’s tier. Native clients coordinate concurrent stops and reconnects per
+  relay without resending registration keys. Matching live sender resumes
+  (including across source IPs when destination per-IP capacity allows)
   get a bounded temporary sender overlap (up to 1/8, rounded up, of each sender
   limit: global, per IP, and public) without consuming control/STOP slots or
   eroding reserved receiver headroom. If fronting `wsrelay` with Nginx, raise

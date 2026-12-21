@@ -60,7 +60,7 @@ impl Registry {
     pub fn attach(
         &self,
         share: ShareId,
-        priority: crate::connection::AdmissionPriority,
+        tier: crate::connection::CapacityTier,
     ) -> Result<Arc<Handle>> {
         let mut actors = self
             .actors
@@ -89,7 +89,7 @@ impl Registry {
             }
             true
         });
-        let limit = self.node.access.share_limit(priority);
+        let limit = self.node.access.share_limit(tier);
         ensure!(actors.len() < limit, "resident share capacity exhausted");
         let identity = Identity {
             relay: self.endpoint.identity,
@@ -173,7 +173,7 @@ impl Server {
         });
         // Lost-owner grace starts at process recovery, not at the next request.
         for record in records {
-            registry.attach(record.share(), crate::connection::AdmissionPriority::Owner)?;
+            registry.attach(record.share(), crate::connection::CapacityTier::Owner)?;
         }
         Ok(Self {
             registry,

@@ -217,7 +217,7 @@ impl RequestService<'_> {
                 share,
                 self.connection,
                 self.ingress.environment.now(),
-                self.ingress.node.access.control_priority(
+                self.ingress.node.access.control_tier(
                     share,
                     bearer.as_mut(),
                     self.ingress.environment.now().0 / 1000,

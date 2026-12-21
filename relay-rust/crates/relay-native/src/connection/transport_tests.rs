@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::CONNECTION_ATTEMPTS,
-    connection::{AdmissionPriority, Capacity, ConnectionLimits},
+    connection::{Capacity, CapacityTier, ConnectionLimits},
     test_support::{Fixture, connection},
 };
 use std::net::{IpAddr, Ipv4Addr};
@@ -26,7 +26,7 @@ impl Drop for DestructionProbe {
             fixture.identity().share,
             connection(2),
             UnixMillis(0),
-            AdmissionPriority::Authenticated,
+            CapacityTier::Standard,
         );
         if self.business {
             let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
@@ -38,7 +38,7 @@ impl Drop for DestructionProbe {
                             mode: RegistrationMode::Fresh,
                             registration: init.registration(),
                         },
-                        AdmissionPriority::Authenticated
+                        CapacityTier::Standard
                     )
                     .is_err()
             );
@@ -77,12 +77,12 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
                 share,
                 connection(1),
                 UnixMillis(0),
-                AdmissionPriority::Authenticated,
+                CapacityTier::Standard,
             )
             .unwrap();
         if business {
             admission
-                .promote_role(fresh, AdmissionPriority::Authenticated)
+                .promote_role(fresh, CapacityTier::Standard)
                 .unwrap();
         }
         let socket = AdmittedSocket::new(
@@ -99,11 +99,11 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
                 share,
                 connection(3),
                 UnixMillis(0),
-                AdmissionPriority::Authenticated,
+                CapacityTier::Standard,
             )
             .unwrap();
         replacement
-            .promote_role(fresh, AdmissionPriority::Authenticated)
+            .promote_role(fresh, CapacityTier::Standard)
             .unwrap();
     }
 }

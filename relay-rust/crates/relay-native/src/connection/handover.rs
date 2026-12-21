@@ -1,5 +1,5 @@
 use super::{
-    AdmissionPriority, ConnectionLimits, admission::admission_limit, pools::public_sender_limit,
+    CapacityTier, ConnectionLimits, admission::admission_limit, pools::public_sender_limit,
 };
 use std::{collections::BTreeMap, net::IpAddr};
 use windshare_relay_core::{
@@ -54,12 +54,12 @@ pub(super) struct Senders {
 pub(super) struct SenderLease {
     pub(super) connection: ConnectionRef,
     pub(super) source: IpAddr,
-    pub(super) priority: AdmissionPriority,
+    pub(super) tier: CapacityTier,
 }
 
 impl SenderLease {
     const fn is_public(self) -> bool {
-        !matches!(self.priority, AdmissionPriority::Owner)
+        !matches!(self.tier, CapacityTier::Owner)
     }
 }
 
@@ -119,12 +119,11 @@ impl Senders {
             .unwrap_or(0);
         // Reserve high-priority handover headroom with the same 1/8 tiering used
         // for primary pools; floor division keeps small caps (1..=7) unstarved.
-        if self.overlaps
-            >= admission_limit(handover_limit(budget.limits.senders), incoming.priority)
+        if self.overlaps >= admission_limit(handover_limit(budget.limits.senders), incoming.tier)
             || source_overlaps
                 >= admission_limit(
                     handover_limit(budget.limits.senders_per_source),
-                    incoming.priority,
+                    incoming.tier,
                 )
         {
             return None;
@@ -142,9 +141,7 @@ impl Senders {
         // after initial upgrade, or owner promotion) while rejecting downgrades
         // so a lower-priority socket cannot hijack a higher-priority slot or
         // bypass a saturated public ceiling.
-        if matches.next().is_some()
-            || old.replacement.is_some()
-            || incoming.priority < old.active.priority
+        if matches.next().is_some() || old.replacement.is_some() || incoming.tier < old.active.tier
         {
             return None;
         }

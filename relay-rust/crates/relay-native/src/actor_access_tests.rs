@@ -1,6 +1,6 @@
 use super::{Actor, Event, Frozen, Generation, Recovery, Runtime, read};
 use crate::{
-    connection::{self, AdmissionPriority, Capacity, ConnectionLimits, Writer},
+    connection::{self, Capacity, CapacityTier, ConnectionLimits, Writer},
     node::access::{AuthorityState, Bearer, Policy, TrustedIssuer},
     storage::{Database, Persistence},
     test_support::{Fixture, connection as reference, socket_admission},
@@ -65,7 +65,7 @@ async fn with_sender(
     let admission = socket_admission();
     if let Some(bearer) = bearer {
         let mut bearer = Bearer::new(bearer);
-        node.access.control_priority(
+        node.access.control_tier(
             fixture.identity().share,
             Some(&mut bearer),
             fixture.now(false).0 / 1000,
@@ -372,10 +372,10 @@ impl AccessHarness {
         let now = UnixMillis(self.now.load(std::sync::atomic::Ordering::Acquire));
         let share = fixture.identity().share;
         let mut bearer = bearer.map(Bearer::new);
-        let priority = self
+        let tier = self
             .node
             .access
-            .control_priority(share, bearer.as_mut(), now.0 / 1000);
+            .control_tier(share, bearer.as_mut(), now.0 / 1000);
         let admission = self
             .capacity
             .accept(
@@ -383,7 +383,7 @@ impl AccessHarness {
                 share,
                 reference(id),
                 now,
-                priority,
+                tier,
             )
             .unwrap();
         if let Some(bearer) = bearer {
@@ -707,11 +707,11 @@ async fn draining_preserves_join_and_resume_for_an_existing_owner_share() {
                     windshare_relay_core::identifiers::ShareId::new([7; 12]).unwrap(),
                     reference(id),
                     fixture.now(false),
-                    AdmissionPriority::Anonymous,
+                    CapacityTier::Anonymous,
                 )
                 .unwrap();
             guest
-                .promote_role(RoleRequest::Receiver, AdmissionPriority::Anonymous)
+                .promote_role(RoleRequest::Receiver, CapacityTier::Anonymous)
                 .unwrap();
             guest
         });

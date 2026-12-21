@@ -1,5 +1,5 @@
 use super::{BoundAccount, Service, State, devices::CredentialEntry};
-use crate::connection::AdmissionPriority;
+use crate::connection::CapacityTier;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::sync::Arc;
 use windshare_relay_access::{
@@ -172,38 +172,38 @@ impl AuthorizedIdentity<'_> {
 }
 
 impl Service {
-    pub(crate) fn control_priority(
+    pub(crate) fn control_tier(
         &self,
         share: ShareId,
         bearer: Option<&mut Bearer>,
         now: u64,
-    ) -> AdmissionPriority {
+    ) -> CapacityTier {
         let state = self.read();
-        if let Some(priority) = state.known_control_priority(share, bearer.as_deref()) {
-            return priority;
+        if let Some(tier) = state.known_control_tier(share, bearer.as_deref()) {
+            return tier;
         }
         drop(state);
         let Some(bearer) = bearer else {
-            return AdmissionPriority::Anonymous;
+            return CapacityTier::Anonymous;
         };
         let Ok(proof) = bearer.ticket_proof(self, now) else {
-            return AdmissionPriority::Anonymous;
+            return CapacityTier::Anonymous;
         };
 
         let state = self.read();
-        let priority = state
-            .known_control_priority(share, Some(bearer))
+        let tier = state
+            .known_control_tier(share, Some(bearer))
             .unwrap_or_else(|| {
                 state
                     .authorized_identity(share, Some(bearer), Some(Ok(proof.as_ref())), now)
-                    .map_or(AdmissionPriority::Anonymous, |identity| {
-                        state.priority_for(identity.attribution())
+                    .map_or(CapacityTier::Anonymous, |identity| {
+                        state.tier_for(identity.attribution())
                     })
             });
         drop(state);
         // Keep proof of the signature on this connection. Policy is checked again at REGISTER.
         bearer.ticket = TicketEvidence::Verified(proof);
-        priority
+        tier
     }
 
     pub(crate) fn egress_owner(
@@ -286,17 +286,13 @@ impl Service {
 }
 
 impl State {
-    fn known_control_priority(
-        &self,
-        share: ShareId,
-        bearer: Option<&Bearer>,
-    ) -> Option<AdmissionPriority> {
+    fn known_control_tier(&self, share: ShareId, bearer: Option<&Bearer>) -> Option<CapacityTier> {
         let local = bearer.and_then(|bearer| self.credentials.get(bearer.digest));
         if let Some(attribution) = local
             .and_then(|entry| self.local_attribution(entry))
             .filter(|value| !self.denied(share, *value))
         {
-            return Some(self.priority_for(attribution));
+            return Some(self.tier_for(attribution));
         }
 
         // JOIN, RESUME and STOP normally arrive without a node credential. A
@@ -305,9 +301,9 @@ impl State {
         if self.residents.get(&share).is_some_and(|(attribution, _)| {
             *attribution != Attribution::Anonymous && !self.denied(share, *attribution)
         }) {
-            return Some(AdmissionPriority::Authenticated);
+            return Some(CapacityTier::Standard);
         }
-        local.map(|_| AdmissionPriority::Anonymous)
+        local.map(|_| CapacityTier::Anonymous)
     }
 
     fn authorized_identity(

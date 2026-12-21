@@ -26,7 +26,7 @@ mod admission;
 mod handover;
 mod limits;
 mod pools;
-pub use admission::{Admission, AdmissionPriority, Capacity, Refusal};
+pub use admission::{Admission, Capacity, CapacityTier, Refusal};
 pub use limits::ConnectionLimits;
 mod runtime;
 mod transport;

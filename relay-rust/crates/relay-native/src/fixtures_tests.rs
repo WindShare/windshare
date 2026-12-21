@@ -208,7 +208,7 @@ pub fn socket_admission_for(
         share,
         connection(1),
         windshare_relay_core::clock::UnixMillis(0),
-        crate::connection::AdmissionPriority::Authenticated,
+        crate::connection::CapacityTier::Standard,
     )
     .unwrap()
 }

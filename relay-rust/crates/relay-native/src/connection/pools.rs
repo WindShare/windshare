@@ -1,4 +1,4 @@
-use super::{AdmissionPriority, ConnectionLimits};
+use super::{CapacityTier, ConnectionLimits};
 use std::ops::{Index, IndexMut};
 
 // Keep the single operator-defined public ceiling, including receivers.
@@ -37,7 +37,7 @@ impl Pool {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Slot {
     pub(super) pool: Pool,
-    pub(super) priority: AdmissionPriority,
+    pub(super) tier: CapacityTier,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

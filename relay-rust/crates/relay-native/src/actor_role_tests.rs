@@ -1,6 +1,6 @@
 use super::{Actor, Event, Frozen, Generation, Recovery, Runtime, read};
 use crate::{
-    connection::{self, Admission, AdmissionPriority, Capacity, Closure, ConnectionLimits, Writer},
+    connection::{self, Admission, Capacity, CapacityTier, Closure, ConnectionLimits, Writer},
     node::access::Policy,
     storage::Database,
     test_support::{Fixture, connection as reference},
@@ -49,11 +49,11 @@ impl RoleHarness {
         capacity: &Arc<Capacity>,
         id: u64,
         share: ShareId,
-        priority: AdmissionPriority,
+        tier: CapacityTier,
         now: UnixMillis,
     ) -> (Arc<Admission>, Writer, watch::Receiver<Closure>) {
         let lease = capacity
-            .accept(SOURCE, share, reference(id), now, priority)
+            .accept(SOURCE, share, reference(id), now, tier)
             .unwrap();
         let (port, writer, closure) =
             connection::channel(reference(id), Arc::clone(&lease), self.node.clone());
@@ -164,7 +164,7 @@ async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
         async |harness| {
             // 1) A 1-frame RESUME_INIT and 2-frame vacant RESUME probe stay in Control.
             let (probe, mut writer, _) = harness
-                .connect(&capacity, 10, share, AdmissionPriority::Anonymous, at)
+                .connect(&capacity, 10, share, CapacityTier::Anonymous, at)
                 .await;
             harness.send(10, fixture.bytes("resumeInitB64")).await;
             harness.send(10, fixture.bytes("resumeCredentialB64")).await;
@@ -178,13 +178,7 @@ async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
             // 2) With both host role pools full, denied anonymous REGISTER and vacant
             //    JOIN still return AccessDenied / NotFound without inflating refusals.
             let held_sender = capacity
-                .accept(
-                    SOURCE,
-                    share,
-                    reference(1),
-                    at,
-                    AdmissionPriority::Authenticated,
-                )
+                .accept(SOURCE, share, reference(1), at, CapacityTier::Standard)
                 .unwrap();
             held_sender
                 .promote_role(
@@ -192,20 +186,14 @@ async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
                         mode: RegistrationMode::Fresh,
                         registration: init.registration(),
                     },
-                    AdmissionPriority::Authenticated,
+                    CapacityTier::Standard,
                 )
                 .unwrap();
             let held_receiver = capacity
-                .accept(
-                    SOURCE,
-                    share,
-                    reference(2),
-                    at,
-                    AdmissionPriority::Authenticated,
-                )
+                .accept(SOURCE, share, reference(2), at, CapacityTier::Standard)
                 .unwrap();
             held_receiver
-                .promote_role(RoleRequest::Receiver, AdmissionPriority::Authenticated)
+                .promote_role(RoleRequest::Receiver, CapacityTier::Standard)
                 .unwrap();
 
             for (id, frame, expected) in [
@@ -217,7 +205,7 @@ async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
                 (12, fixture.bytes("joinB64"), ErrorFrame::NotFound),
             ] {
                 let (lease, mut writer, closure) = harness
-                    .connect(&capacity, id, share, AdmissionPriority::Anonymous, at)
+                    .connect(&capacity, id, share, CapacityTier::Anonymous, at)
                     .await;
                 harness.send(id, frame).await;
                 assert_refused(&mut writer, expected).await;
@@ -248,13 +236,7 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
         vec![fixture.seed(false), resume_seed(&fixture)],
         async |harness| {
             let held_sender = capacity
-                .accept(
-                    SOURCE,
-                    share,
-                    reference(1),
-                    at,
-                    AdmissionPriority::Authenticated,
-                )
+                .accept(SOURCE, share, reference(1), at, CapacityTier::Standard)
                 .unwrap();
             held_sender
                 .promote_role(
@@ -262,12 +244,12 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
                         mode: RegistrationMode::Fresh,
                         registration: init.registration(),
                     },
-                    AdmissionPriority::Authenticated,
+                    CapacityTier::Standard,
                 )
                 .unwrap();
 
             let (refused, mut writer, closure) = harness
-                .connect(&capacity, 20, share, AdmissionPriority::Authenticated, at)
+                .connect(&capacity, 20, share, CapacityTier::Standard, at)
                 .await;
             harness.send(20, fixture.bytes("registerInitB64")).await;
             assert_refused(
@@ -281,7 +263,7 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
             drop(refused);
 
             let (stop, mut stop_writer, _) = harness
-                .connect(&capacity, 21, share, AdmissionPriority::Authenticated, at)
+                .connect(&capacity, 21, share, CapacityTier::Standard, at)
                 .await;
             harness.send(21, fixture.bytes("stopInitB64")).await;
             let _stop_challenge = read(&mut stop_writer).await;
@@ -308,7 +290,7 @@ async fn join_session_install_refusal_uses_fast_refusal_close() {
         vec![fixture.seed(false)],
         async |harness| {
             let (sender, mut sender_writer, _) = harness
-                .connect(&capacity, 1, share, AdmissionPriority::Authenticated, at)
+                .connect(&capacity, 1, share, CapacityTier::Standard, at)
                 .await;
             harness.send(1, fixture.bytes("registerInitB64")).await;
             let _challenge = read(&mut sender_writer).await;
@@ -324,7 +306,7 @@ async fn join_session_install_refusal_uses_fast_refusal_close() {
             undersized[offset..offset + 8].copy_from_slice(&1_u64.to_be_bytes());
             undersized[offset + 8..].copy_from_slice(&1_u64.to_be_bytes());
             let (receiver, mut receiver_writer, closure) = harness
-                .connect(&capacity, 2, share, AdmissionPriority::Authenticated, at)
+                .connect(&capacity, 2, share, CapacityTier::Standard, at)
                 .await;
             harness.send(2, undersized).await;
             assert_refused(
@@ -370,7 +352,7 @@ async fn misbound_connection_share_aborts_at_ingress_without_admission_refusal()
             vec![fixture.seed(false)],
             async |harness| {
                 let (sender, mut sender_writer, _) = harness
-                    .connect(&capacity, 1, share, AdmissionPriority::Authenticated, at)
+                    .connect(&capacity, 1, share, CapacityTier::Standard, at)
                     .await;
                 harness.send(1, fixture.bytes("registerInitB64")).await;
                 let _challenge = read(&mut sender_writer).await;
@@ -384,13 +366,7 @@ async fn misbound_connection_share_aborts_at_ingress_without_admission_refusal()
                     (22, fixture.bytes("stopInitB64")),
                 ] {
                     let (misbound, mut writer, closure) = harness
-                        .connect(
-                            &capacity,
-                            id,
-                            wrong_share,
-                            AdmissionPriority::Authenticated,
-                            at,
-                        )
+                        .connect(&capacity, id, wrong_share, CapacityTier::Standard, at)
                         .await;
                     harness.send(id, frame).await;
                     assert_closed(&mut writer).await;
@@ -412,7 +388,7 @@ async fn misbound_connection_share_aborts_at_ingress_without_admission_refusal()
 
                 // The existing share actor and healthy sender remain unaffected.
                 let (receiver, mut receiver_writer, _) = harness
-                    .connect(&capacity, 2, share, AdmissionPriority::Authenticated, at)
+                    .connect(&capacity, 2, share, CapacityTier::Standard, at)
                     .await;
                 harness.send(2, fixture.bytes("joinB64")).await;
                 assert_eq!(&read(&mut receiver_writer).await[..4], b"WS2D");

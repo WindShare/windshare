@@ -10,7 +10,7 @@ use windshare_relay_access::{Credential, Issuer, trust::Generation};
 
 const DEFAULT_PRINCIPAL_SHARES: usize = 16;
 const DEFAULT_OWNER_RESERVE: usize = 32;
-pub(super) const AUTHENTICATED_CAPACITY_DIVISOR: usize = 8;
+pub(super) const STANDARD_CAPACITY_DIVISOR: usize = 8;
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]

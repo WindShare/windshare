@@ -42,7 +42,7 @@ impl RoleGate for HostRoleGate<'_> {
         };
         match outbox
             .admission()
-            .promote_role(request, residency.role_priority())
+            .promote_role(request, residency.role_tier())
         {
             Ok(()) => RoleDecision::Allow,
             Err(Refusal::ShareMismatch) => {
