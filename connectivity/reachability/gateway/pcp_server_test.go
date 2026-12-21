@@ -33,6 +33,19 @@ func provisionedPCP(t *testing.T, counts ...byte) *discoveredPCP {
 	return p
 }
 
+func provisionedServer(host byte) netip.AddrPort {
+	return netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 168, 1, host}), controlPort)
+}
+
+func delayedPCPResponse(ctx context.Context, body []byte, delay time.Duration) ([]byte, error) {
+	select {
+	case <-time.After(delay):
+		return pcpResponse(body), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func TestPCPServerAddressSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -42,9 +55,11 @@ func TestPCPServerAddressSelection(t *testing.T) {
 	}{
 		{"single fast", []byte{1}, 1, 20 * time.Millisecond},
 		{"preferred fast", []byte{2}, 1, 20 * time.Millisecond},
+		{"preferred fast among six", []byte{6}, 1, 20 * time.Millisecond},
 		{"preferred delayed", []byte{2}, 1, 1250 * time.Millisecond},
 		{"preferred among six", []byte{6}, 1, 400 * time.Millisecond},
 		{"only alternate", []byte{2}, 2, 20 * time.Millisecond},
+		{"slow alternate", []byte{2}, 2, 850 * time.Millisecond},
 		{"last alternate", []byte{6}, 6, 20 * time.Millisecond},
 		{"next independent server", []byte{2, 1}, 3, 20 * time.Millisecond},
 		{"all silent", []byte{8}, 0, 0},
@@ -74,12 +89,7 @@ func TestPCPServerAddressSelection(t *testing.T) {
 					mu.Unlock()
 					defer func() { mu.Lock(); active--; mu.Unlock() }()
 					if host == tc.responder {
-						select {
-						case <-time.After(time.Until(arrival)):
-							return pcpResponse(body), nil
-						case <-ctx.Done():
-							return nil, ctx.Err()
-						}
+						return delayedPCPResponse(ctx, body, time.Until(arrival))
 					}
 					<-ctx.Done()
 					return nil, ctx.Err()
@@ -98,7 +108,7 @@ func TestPCPServerAddressSelection(t *testing.T) {
 					}
 					return
 				}
-				want := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 168, 1, tc.responder}), controlPort)
+				want := provisionedServer(tc.responder)
 				if err != nil || lease.GatewayID != want.String() || !time.Now().Equal(due) {
 					t.Fatalf("winner=%s err=%v elapsed=%v sends=%v", lease.GatewayID, err, elapsed, sends)
 				}
@@ -114,26 +124,48 @@ func TestPCPServerAddressSelection(t *testing.T) {
 }
 
 func TestPCPServerSkipsDelayOnHardFailure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		p := provisionedPCP(t, 3)
-		start := time.Now()
-		p.fallback.Exchange = func(_ context.Context, _ netip.Addr, dst netip.AddrPort, body []byte) ([]byte, error) {
-			if dst.Addr().As4()[3] < 3 {
-				return nil, r.ErrUnavailable
-			}
-			return pcpResponse(body), nil
-		}
-		if _, err := p.Create(t.Context(), request()); err != nil || !time.Now().Equal(start) {
-			t.Fatal(err, time.Since(start))
-		}
-	})
+	for _, delay := range []time.Duration{0, 850 * time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Two immediate rejections leave the whole window for the
+				// next address, even with silent alternates behind it.
+				p := provisionedPCP(t, 6)
+				p.fallback.Exchange = func(ctx context.Context, _ netip.Addr, dst netip.AddrPort, body []byte) ([]byte, error) {
+					switch dst.Addr().As4()[3] {
+					case 1, 2:
+						return nil, r.ErrUnavailable
+					case 3:
+						return delayedPCPResponse(ctx, body, delay)
+					default:
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+				}
+				start := time.Now()
+				lease, err := p.Create(t.Context(), request())
+				if err != nil || lease.GatewayID != provisionedServer(3).String() || time.Since(start) != delay {
+					t.Fatalf("winner=%s elapsed=%v err=%v", lease.GatewayID, time.Since(start), err)
+				}
+			})
+		})
+	}
 }
 
 func TestPCPServerOwnsOneMapping(t *testing.T) {
-	for _, mode := range []string{"duplicate success", "invalid then valid", "all invalid"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		addresses   byte
+		winner      byte
+		lateSuccess byte
+	}{
+		{name: "duplicate success", addresses: 2, winner: 2, lateSuccess: 1},
+		{name: "invalid then valid", addresses: 2, winner: 2},
+		{name: "invalid then duplicate success", addresses: 3, winner: 3, lateSuccess: 2},
+		{name: "all invalid", addresses: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				p := provisionedPCP(t, 2)
+				p := provisionedPCP(t, tc.addresses)
 				var mu sync.Mutex
 				var nonce [12]byte
 				var deletes, renewals, creates []byte
@@ -159,24 +191,26 @@ func TestPCPServerOwnsOneMapping(t *testing.T) {
 					}
 					creates = append(creates, host)
 					mu.Unlock()
-					if host == 1 && mode == "duplicate success" {
+					if host == tc.lateSuccess {
 						// The original reply is already in flight when the
 						// alternate wins. Its mapping must survive cancellation.
 						<-ctx.Done()
-					}
-					if mode == "all invalid" || (mode == "invalid then valid" && host == 1) {
+					} else if host != tc.winner {
 						binary.BigEndian.PutUint16(reply[42:44], 0)
 					}
 					return reply, nil
 				}
 				lease, err := p.Create(t.Context(), request())
-				if mode == "all invalid" {
-					if err == nil || len(deletes) != 1 || len(creates) != 2 {
+				if len(creates) != int(tc.addresses) {
+					t.Fatalf("unexpected attempts: %v", creates)
+				}
+				if tc.winner == 0 {
+					if err == nil || len(deletes) != 1 {
 						t.Fatalf("err=%v deletes=%v creates=%v", err, deletes, creates)
 					}
 					return
 				}
-				if err != nil || len(deletes) != 0 || len(creates) != 2 || lease.GatewayID != "192.168.1.2:5351" {
+				if err != nil || len(deletes) != 0 || lease.GatewayID != provisionedServer(tc.winner).String() {
 					t.Fatalf("winner=%s err=%v deletes=%v creates=%v", lease.GatewayID, err, deletes, creates)
 				}
 				renewed, err := p.Renew(t.Context(), request(), lease)
@@ -186,7 +220,7 @@ func TestPCPServerOwnsOneMapping(t *testing.T) {
 				if err := p.Delete(t.Context(), request(), renewed); err != nil {
 					t.Fatal(err)
 				}
-				if len(renewals) != 1 || renewals[0] != 2 || len(deletes) != 1 || deletes[0] != 2 {
+				if len(renewals) != 1 || renewals[0] != tc.winner || len(deletes) != 1 || deletes[0] != tc.winner {
 					t.Fatalf("wrong owner: renewals=%v deletes=%v", renewals, deletes)
 				}
 			})

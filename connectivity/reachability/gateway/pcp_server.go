@@ -93,26 +93,34 @@ func (p PCP) probeServer(ctx context.Context, request r.Request, token pcpToken,
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	results := make(chan pcpResult, 2)
-	go func() { results <- p.attempt(work, request, previous) }()
-	delay := min(pcpAlternateDelay, pcpSlot(ctx, len(addresses)))
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case primary := <-results:
-		if primary.err == nil || ctx.Err() != nil {
-			return primary
+	best := pcpResult{client: p, err: r.ErrUnavailable}
+	for len(addresses) > 1 {
+		go func(primary PCP) { results <- primary.attempt(work, request, previous) }(p)
+		timer := time.NewTimer(min(pcpAlternateDelay, pcpSlot(ctx, len(addresses))))
+		select {
+		case primary := <-results:
+			timer.Stop()
+			best = best.preferSuccess(primary)
+			if primary.err == nil || ctx.Err() != nil || pcpTimeLeft(ctx) < pcpMinReplyTime {
+				return best
+			}
+			// No other socket is listening yet. The next address can use
+			// the remaining server window without delaying later alternates.
+			p.trace(request, "pcp-candidate-failed", primary.err)
+			addresses = addresses[1:]
+			p.Server = netip.AddrPortFrom(addresses[0], controlPort)
+			p.trace(request, "pcp-alternate", nil)
+		case <-timer.C:
+			go func() { results <- p.alternates(work, request, previous, addresses[1:]) }()
+			first := <-results
+			if first.err == nil {
+				cancel()
+			}
+			second := <-results
+			return best.preferSuccess(first).preferSuccess(second)
 		}
-		p.trace(request, "pcp-candidate-failed", primary.err)
-		return primary.preferSuccess(p.alternates(work, request, previous, addresses[1:]))
-	case <-timer.C:
-		go func() { results <- p.alternates(work, request, previous, addresses[1:]) }()
 	}
-	first := <-results
-	if first.err == nil {
-		cancel()
-	}
-	second := <-results
-	return first.preferSuccess(second)
+	return best.preferSuccess(p.attempt(work, request, previous))
 }
 
 func (p PCP) alternates(ctx context.Context, request r.Request, previous r.Lease, addresses []netip.Addr) pcpResult {
