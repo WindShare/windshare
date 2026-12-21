@@ -4,11 +4,10 @@ import { isKnownMailSuffix } from './domains'
 // "Thanks @Alice. bob@example.org", bob starts the next address.
 const EMAIL_HEAD = /[a-z0-9._%+-]{1,64}\s*@\s*[a-z0-9-]{1,63}\s*[.。]\s*(?=([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*))/gi
 const MENTION_END = /\s@[a-z0-9-]+[.。]\s+$/i
-const DIRECT_THANKS = /(?:^|\s)thank(?:s|\s+you)$/i
-const SENTENCE_START = /^\p{Lu}\p{Ll}*(?:['’]\p{L}|\s+[\p{L}\p{Extended_Pictographic}])/u
-const SENTENCE_END = /^\p{L}+(?:\s+\p{L}+)+[.!?]/u
-const LONG_WORD = /^[a-z]{4,}$/i
-const SINGLE_SENTENCE = /^\p{Lu}\p{Ll}+[.!?]/u
+const MAIL_LABEL = /(?:邮箱|e-?mail)\s*:?$/iu
+const DIRECT_THANKS = /(?<![a-z0-9._%+-])thank(?:s|\s+you)$/i
+const NAMED_MENTION = /^[a-zA-Z]+\s+@[A-Z]/
+const REPLY = /^\p{L}+(?:['’]\p{L}|\s+[\p{L}\p{Extended_Pictographic}]|[!?])/u
 
 // A formatting mark can separate a phone from another digit or occur inside it.
 // Consume marks only between digits so the outer guards still reject continuous order IDs.
@@ -30,19 +29,43 @@ export function containsMobile(visible: string, full: string): boolean {
   return start >= 0 && start < visible.length
 }
 
-function isMention(text: string, head: RegExpExecArray, suffix: string): boolean {
-  // "Info." and "Online Thanks!" look like prose even in a spaced address.
-  if (isKnownMailSuffix(suffix)) return false
-  const following = text.slice(head.index + head[0].length)
-  if (SENTENCE_START.test(following)) return true
+type EmailEvidence = 'address' | 'ambiguous' | 'mention'
 
-  // A short label can be a country code even when followed by "thanks!".
-  // A direct acknowledgment also supports informal replies without capitals.
+function followsThanks(visible: string, head: RegExpExecArray): boolean {
   const handleStart = head.index + head[0].indexOf('@')
-  const thanked = DIRECT_THANKS.test(text.slice(0, handleStart).trimEnd())
-  const longWord = LONG_WORD.test(suffix)
-  if (SENTENCE_END.test(following)) return longWord || thanked
-  return longWord && (thanked || SINGLE_SENTENCE.test(following))
+  return handleStart < visible.length && DIRECT_THANKS.test(visible.slice(0, handleStart).trimEnd())
+}
+
+// A clipped domain can itself end in a recognizable suffix. Extending the
+// word outside the display limit must not erase that evidence.
+function hasMailSuffix(visible: string, start: number, suffix: string): boolean {
+  if (isKnownMailSuffix(suffix)) return true
+  if (start >= visible.length || start + suffix.length <= visible.length) return false
+  return isKnownMailSuffix(visible.slice(start))
+}
+
+function classifyEmail(visible: string, full: string, head: RegExpExecArray, suffix: string): EmailEvidence {
+  if (!MENTION_END.test(head[0])) return 'address'
+
+  const suffixStart = head.index + head[0].length
+  const end = suffixStart + suffix.length
+  const possibleLink = suffix.includes('.') || full.startsWith('://', end)
+  if (MAIL_LABEL.test(visible.slice(0, head.index).trimEnd())) return possibleLink ? 'ambiguous' : 'address'
+
+  // In "Thanks @Bob. me@example.org" the second address has its own
+  // visibility boundary. Its local part is not a suffix of the mention.
+  const thanked = followsThanks(visible, head)
+  if (thanked && suffixStart >= visible.length && (possibleLink || full.slice(end).trimStart().startsWith('@'))) {
+    return 'mention'
+  }
+  if (possibleLink) return 'ambiguous'
+
+  if (hasMailSuffix(visible, suffixStart, suffix)) return 'address'
+
+  // Only visible prose can support reading an ambiguous address as a mention.
+  if (thanked) return 'mention'
+  if (NAMED_MENTION.test(head[0]) && REPLY.test(visible.slice(suffixStart))) return 'mention'
+  return 'ambiguous'
 }
 
 export function inspectEmails(visible: string, full: string) {
@@ -52,21 +75,17 @@ export function inspectEmails(visible: string, full: string) {
   let outsideEmails = ''
   let cursor = 0
   for (const head of full.matchAll(EMAIL_HEAD)) {
-    // Keep evidence from a clipped address, but never scan hidden text for links.
     if (head.index >= visible.length) break
     const suffix = head[1]
     if (!suffix) continue
-    const suffixStart = head.index + head[0].length
-    const end = suffixStart + suffix.length
-    const afterHandle = MENTION_END.test(head[0])
-    // A dotted suffix can be a multi-label email or a separate link. Retain
-    // contact evidence even when the visible prefix cuts off the link.
-    const separateLink = afterHandle && (suffix.includes('.') || full.startsWith('://', end))
-    if (afterHandle && !separateLink && isMention(full, head, suffix)) continue
+    const kind = classifyEmail(visible, full, head, suffix)
+    if (kind === 'mention') continue
 
+    // After a possible handle the next word might be an independent link.
+    // Keep it visible to link review while retaining the contact evidence.
     hasEmail = true
     outsideEmails += visible.slice(cursor, head.index) + ' '
-    cursor = separateLink ? suffixStart : end
+    cursor = head.index + head[0].length + (kind === 'address' ? suffix.length : 0)
   }
   return { hasEmail, outsideEmails: outsideEmails + visible.slice(cursor) }
 }

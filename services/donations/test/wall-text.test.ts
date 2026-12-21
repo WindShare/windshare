@@ -138,8 +138,11 @@ describe('public wall text', () => {
       'alice @example. ai', 'alice @example. edu', 'alice @example. jp', 'alice @example. de',
       'alice @example. tech', 'alice @example. education', 'alice @ example. edu', 'alice @example . edu',
       'Alice @Example. Com Thanks!', 'thanks @example. edu', 'Thanks @Alice. alice@example.com',
-      'Thanks @Alice. bob @example. ai', 'alice @mail. Example.edu',
+      'Thanks @Alice. bob @example. ai', 'alice @mail. Example.edu', 'Alice @mail. Example.edu',
+      'Thanks @mail. example.edu', 'Alice @example. Fr.', 'Email: thanks @example. Cloud.',
       '邮箱：alice @example. Info.', '邮箱：alice @example. Info！', 'alice @example. Online Thanks!',
+      '邮箱：alice @example. Cloud.', '邮箱：alice @example. Live 谢谢', 'Email: Alice @Example. Work!',
+      'alice @example. Cloud 谢谢', 'alice+news @example. Cloud.', 'Thanks @Bob. Wow! a@example.org',
       'thanks @example. info', 'Alice @example. Net works!', 'alice @example. edu thanks!',
       'alice @example. FR!', 'alice @example. Fr.', 'alice @example. ru thanks!', 'alice @example. unusual!',
     ]) {
@@ -162,6 +165,7 @@ describe('public wall text', () => {
       'Thanks @Alice. I love it!', 'Thank you @Bob. You made my day!', 'Thank you @Bob. It works great!',
       'Kudos @Alice. well done!', 'Bravo @Bob. It works!', 'Cheers @Sam. It’s great!',
       'Thanks @Bob. I ❤️ WindShare', 'Thank you @Bob. so good!',
+      'Thanks @Bob. Wow!', 'Thank you @Bob. Hi!', 'Thanks @Bob. Yay!', 'kudos @Alice. great work!',
     ]) {
       expect(classify(null, text), text).toEqual({ kind: 'published' })
       expect(classify(text, null), text).toEqual({ kind: 'published' })
@@ -182,6 +186,7 @@ describe('public wall text', () => {
       'alice@example.com。t.me/group', 'alice@example。com。https://example.test',
       'alice @ example . com。t.me/group', 'alice @ example.com. https://example.test',
       'Thanks @Alice. t.me', 'Thanks @Alice. example.org', 'Thanks @Alice. https://example.test',
+      '邮箱：alice @example. t.me/group', 'Email: alice @example. https://example.test',
       'Thanks @Alice. t.me/group', '138.1234.5678 example.org', 'alice﹫example.com example.io/x.pdf',
     ]) {
       expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
@@ -291,6 +296,11 @@ describe('public wall text', () => {
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 15), contact: 'alice\n@ example . com', shown: 'alice @ example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 14), contact: 'alice @example. edu', shown: 'alice @example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 14), contact: 'alice @example. Info!', shown: 'alice @example' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 20), contact: 'Email: thanks @mail. example.edu', shown: 'Email: thanks @mail.' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 17), contact: 'Thanks @Bob. information!', shown: 'Thanks @Bob. info' },
+      ...['邮箱：alice @example', '邮箱：alice @example. Clo', '邮箱：alice @example. Cloud'].map(shown => ({
+        prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - shown.length), contact: '邮箱：alice @example. Cloud.', shown,
+      })),
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 10), contact: '①③⑧①②③④⑤⑥⑦⑧', shown: '①③⑧①②③④⑤⑥⑦' },
       { prefix: '…' + '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 2), contact: 'a﹫example.net', shown: 'a' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 5) + '①', contact: '𝟙𝟛𝟠𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠', shown: '𝟙𝟛𝟠𝟙' },
@@ -308,6 +318,29 @@ describe('public wall text', () => {
       expect(record.message).toBe(prefix + shown)
     }
     expect(store.getPublicWallSnapshot()).toEqual(before)
+  })
+
+  it('keeps visible contact evidence independent of prose beyond either display limit', () => {
+    for (const tail of ['邮箱：alice @example. Cloud', 'alice @example. Cloud']) {
+      const name = tail.padStart(MAX_DISPLAY_NAME_CODEPOINTS, '谢')
+      const note = tail.padStart(MAX_MESSAGE_CODEPOINTS, '谢')
+      for (const extra of ['', '.', ' 谢谢', ' Thanks!']) {
+        expect(preparePublicSubmission(name + extra, null)).toMatchObject({
+          displayName: name, reviewReason: 'pii_detected',
+        })
+        expect(preparePublicSubmission(null, note + extra)).toMatchObject({
+          message: note, reviewReason: 'pii_detected',
+        })
+      }
+    }
+  })
+
+  it('does not borrow a wholly hidden contact to turn a visible thank-you into an email', () => {
+    const visible = 'Thanks @Bob.'.padStart(MAX_MESSAGE_CODEPOINTS, '谢')
+    for (const tail of ['bob@example.org', 'me @example.org', '13812345678', 'https://example.org', 't.me/group']) {
+      expect(preparePublicSubmission(null, visible + ' ' + tail), tail)
+        .toMatchObject({ message: visible, reviewReason: null })
+    }
   })
 
   it('checks clipped names but does not hold messages for wholly discarded content', () => {
