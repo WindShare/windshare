@@ -226,17 +226,12 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	r := a.resources[key]
 	now := a.config.Now()
 	if r.term.unconfirmedExpired(now) {
-		// An ambiguous write does not authorize deleting a stale ID or
-		// starting a fresh installation loop on every demand heartbeat.
-		gatewayID := r.lease.GatewayID
-		refresh := r.refreshPending
-		r.forgetLease()
-		if !refresh {
-			r.creation.exhaust()
-		}
+		// Expiry retires the handle, not the last possible write. Reopen
+		// independent candidates under the same exclusions as creation.
+		event := a.expireRenewal(key, r, now)
 		a.mu.Unlock()
 		a.signal()
-		a.emit(Event{Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: gatewayID})
+		a.emit(event)
 		a.mu.Lock()
 		now = a.config.Now()
 	}
@@ -273,7 +268,7 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		}
 	}
 	r.operationUntil = minTime(a.demandUntil(key, now, r.gateway != nil), now.Add(a.config.OperationTimeout))
-	if r.term.unconfirmed > 0 {
+	if r.term.pending != nil {
 		// A delayed retry must not start using an expired handle.
 		r.operationUntil = minTime(r.operationUntil, r.term.expires)
 	}
@@ -332,6 +327,13 @@ func (a *Authority) deleteLease(ctx context.Context, r *resource) {
 	operation, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.config.OperationTimeout)
 	defer cancel()
 	err := r.gateway.Delete(operation, r.request, r.lease)
+	if err != nil && r.term.pending != nil {
+		// Demand may end before expiry. A failed revocation cannot free
+		// the same port for a later owner while a renewal may survive.
+		a.mu.Lock()
+		a.preserveRenewal(resourceKey{r.request.Endpoint, r.request.Scope}, r, a.config.Now())
+		a.mu.Unlock()
+	}
 	a.emit(Event{Kind: "lease-revoked", Endpoint: r.request.Endpoint, Scope: r.request.Scope, GatewayID: r.lease.GatewayID, Error: err})
 	a.signal()
 }
@@ -387,8 +389,12 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 	if lease.ServerRestarted {
 		a.invalidateRestartedLeases(key, r, lease, now)
 	}
-	if oldGateway == nil && len(r.recovery) != 0 {
-		r.restoreRecovery(result.routers())
+	if len(r.recovery) != 0 {
+		if oldGateway == nil {
+			r.restoreCreation(result.routers())
+		} else {
+			r.restoreRecovery(result.routers())
+		}
 	}
 	r.refreshPending = false
 	r.gateway = gateway

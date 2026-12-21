@@ -13,9 +13,11 @@ const (
 
 // Recovery belongs to one resource and router. Catalog refreshes can replace
 // the candidate plan and expired evidence can be pruned without forgiving a
-// failed write. Only a confirmed lease or resource release ends the episode.
+// failed write. A confirmed creation resets failed writes, but only a
+// confirmed renewal breaks a cycle of successful installs that never renew.
 type mappingRecovery struct {
 	unresolvedWrites int
+	expiredTerms     int
 	retryAt          time.Time
 	checkedPermanent bool
 	historyChecks    int
@@ -38,6 +40,7 @@ func (r *resource) groupRecovery(group RouterGroup) *mappingRecovery {
 	for _, addr := range group[1:] {
 		if previous := r.recovery[addr.Unmap()]; previous != nil && previous != budget {
 			budget.unresolvedWrites = max(budget.unresolvedWrites, previous.unresolvedWrites)
+			budget.expiredTerms = max(budget.expiredTerms, previous.expiredTerms)
 			budget.historyChecks = max(budget.historyChecks, previous.historyChecks)
 			budget.checkedPermanent = budget.checkedPermanent || previous.checkedPermanent
 		}
@@ -54,8 +57,21 @@ func (r *resource) restoreRecovery(group RouterGroup) {
 	}
 }
 
+func (r *resource) restoreCreation(group RouterGroup) {
+	var expired int
+	for _, addr := range group {
+		if b := r.recovery[addr.Unmap()]; b != nil {
+			expired = max(expired, b.expiredTerms)
+		}
+	}
+	r.restoreRecovery(group)
+	if expired > 0 {
+		r.groupRecovery(group).expiredTerms = expired
+	}
+}
+
 func (b *mappingRecovery) exhausted() bool {
-	return b.unresolvedWrites > maxMappingRetries
+	return b.unresolvedWrites > maxMappingRetries || b.expiredTerms > maxMappingRetries
 }
 
 func (b *mappingRecovery) blocked(now time.Time) bool {

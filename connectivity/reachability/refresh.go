@@ -40,9 +40,12 @@ func (a *Authority) RefreshUnavailable(changed []GatewayNetwork) {
 			continue
 		}
 		refreshed = append(refreshed, key)
-		// The worker owns retirement. A catalog change may arrive after
-		// expiry but before the worker has discarded the old handle.
-		if resource.cancel != nil || resource.gateway != nil {
+		// Wake retirement at expiry. It always reopens the plan under
+		// the last write's hold, regardless of the discovery event.
+		if resource.gateway != nil {
+			continue
+		}
+		if resource.cancel != nil {
 			resource.refreshPending = true
 		} else {
 			resource.creation.reset()

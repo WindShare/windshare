@@ -89,13 +89,13 @@ func (f *SOAPFault) reportsMissingEntry() bool {
 // A contradictory HTTP 200 fault can retire a lease, but cannot authorize
 // a new write on this or another WAN service.
 func confirmsMappingAbsent(err error) bool {
-	return confirmsNoMapping("GetSpecificPortMappingEntry", err)
+	return confirmsAbsence("GetSpecificPortMappingEntry", soapNoMapping, err)
 }
 
-func confirmsNoMapping(action string, err error) bool {
+func confirmsAbsence(action string, code uint16, err error) bool {
 	f, ok := errors.AsType[*SOAPFault](err)
 	return ok && f.StatusCode == http.StatusInternalServerError &&
-		f.Action == action && f.Code == soapNoMapping
+		f.Action == action && f.Code == code
 }
 
 func (f *SOAPFault) Unwrap() error {

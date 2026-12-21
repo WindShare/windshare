@@ -13,6 +13,8 @@ const (
 	LeaseUnchanged LeaseStatus = iota
 	LeaseGranted
 	LeaseLost
+	// RenewalUnconfirmed retains the original term and backs off retries.
+	// Without a more specific observation the write may last the requested term.
 	RenewalUnconfirmed
 )
 
@@ -48,6 +50,13 @@ type LeaseResult struct {
 	Outstanding *MappingEvidence
 	Router      RouterSelection
 	Err         error
+}
+
+func (result LeaseResult) renewalEvidence() *MappingEvidence {
+	if result.Status == RenewalUnconfirmed && result.Outstanding == nil {
+		return &MappingEvidence{Source: UnknownWrite}
+	}
+	return result.Outstanding
 }
 
 func Granted(lease Lease) LeaseResult {

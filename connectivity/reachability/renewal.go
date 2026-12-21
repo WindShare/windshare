@@ -11,9 +11,19 @@ const (
 )
 
 type leaseTerm struct {
-	expires     time.Time
-	renewAt     time.Time
-	unconfirmed int
+	expires  time.Time
+	renewAt  time.Time
+	backoffs int
+	// A confirmed renewal or proven loss supersedes this write. Until then
+	// its possible lifetime is independent of the published deadline.
+	pending *renewalHold
+}
+
+// Pin the addresses selected for the write. A later discovery refresh can
+// change which aliases the router advertises before the lease expires.
+type renewalHold struct {
+	routers RouterGroup
+	hold    creationHold
 }
 
 func confirmedTerm(issued time.Time, lifetime time.Duration) leaseTerm {
@@ -22,13 +32,13 @@ func confirmedTerm(issued time.Time, lifetime time.Duration) leaseTerm {
 }
 
 func (t leaseTerm) unconfirmedExpired(now time.Time) bool {
-	return t.unconfirmed > 0 && !now.Before(t.expires)
+	return t.pending != nil && !now.Before(t.expires)
 }
 
 func (t *leaseTerm) backoff(now time.Time) time.Duration {
-	t.unconfirmed++
-	if t.unconfirmed <= maxUnconfirmedRetries {
-		delay := min(initialRenewalBackoff<<(t.unconfirmed-1), maxRenewalBackoff)
+	t.backoffs++
+	if t.backoffs <= maxUnconfirmedRetries {
+		delay := min(initialRenewalBackoff<<(t.backoffs-1), maxRenewalBackoff)
 		if next := now.Add(delay); next.Before(t.expires) {
 			t.renewAt = next
 			return delay
@@ -37,6 +47,31 @@ func (t *leaseTerm) backoff(now time.Time) time.Duration {
 	// Exhaustion stops writes but leaves the original lease usable until expiry.
 	t.renewAt = t.expires
 	return 0
+}
+
+// Count one failed term, regardless of the number of in-term retries.
+func (a *Authority) expireRenewal(key resourceKey, r *resource, now time.Time) Event {
+	event := Event{
+		Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: r.lease.GatewayID,
+		CreationHold: a.preserveRenewal(key, r, now),
+	}
+	budget := r.groupRecovery(r.term.pending.routers)
+	budget.expiredTerms++
+	if budget.exhausted() {
+		event.Kind = "lease-mapping-recovery-exhausted"
+	}
+	r.forgetLease()
+	return event
+}
+
+// Caller holds a.mu. A delayed maintenance pass cannot restart the hold.
+func (a *Authority) preserveRenewal(key resourceKey, r *resource, now time.Time) time.Duration {
+	hold := r.term.pending.hold
+	if a.closed || key.endpoint.Generation <= a.retiredThrough || (!hold.expires.IsZero() && !hold.expires.After(now)) {
+		return 0
+	}
+	a.holds.put(key, r.term.pending.routers, hold)
+	return max(0, hold.expires.Sub(now))
 }
 
 func (r *resource) forgetLease() {
@@ -49,19 +84,25 @@ func (r *resource) forgetLease() {
 
 // Caller holds a.mu. A transient failure cannot erase evidence of an
 // ambiguous reply. Only a confirmed new term resets the retry budget.
-func (r *resource) failRenewal(result LeaseResult, now time.Time, timeout time.Duration) Event {
+func (r *resource) failRenewal(result gatewayResult, now time.Time, timeout time.Duration) Event {
 	event := Event{Kind: "lease-failed", Endpoint: r.request.Endpoint, Scope: r.request.Scope, GatewayID: r.lease.GatewayID, Error: result.Err}
-	switch result.Status {
-	case LeaseLost:
+	if result.Status == LeaseLost {
 		r.forgetLease()
-	case RenewalUnconfirmed:
+		return event
+	}
+	if evidence := result.renewalEvidence(); evidence != nil {
+		hold := evidence.hold(now, r.request.Lifetime)
+		r.term.pending = &renewalHold{routers: result.routers(), hold: hold}
+		event.CreationHold = max(0, hold.expires.Sub(now))
+	}
+	if result.Status == RenewalUnconfirmed {
 		event.RetryAfter = r.term.backoff(now)
 		if event.RetryAfter == 0 {
 			event.Kind = "lease-renewal-exhausted"
 		} else {
 			event.Kind = "lease-renewal-backoff"
 		}
-	default:
+	} else {
 		r.term.renewAt = now.Add(timeout)
 	}
 	return event

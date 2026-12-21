@@ -63,22 +63,21 @@ func TestUPnPUnconfirmedPinholeExpiry(t *testing.T) {
 				t.Fatal("initial pinhole expiry", got)
 			}
 			d.Direct, d.RetainLease = mode == "retain-only", mode == "retain-only"
-			for second := 1; second <= 600; second++ {
-				now = createdAt.Add(time.Duration(second) * time.Second)
+			// The last UpdatePinhole may have succeeded at second 110.
+			retryAt := createdAt.Add(110*time.Second + r.DefaultLeaseTTL)
+			for now = createdAt.Add(time.Second); now.Before(retryAt); now = now.Add(time.Second) {
 				var want time.Time
 				if now.Before(expires) {
 					want = expires
 				}
 				if got := reconcile(); got != want {
-					t.Fatalf("second %d: pinhole expires at %v, want %v", second, got, want)
+					t.Fatalf("after %s: pinhole expires at %v, want %v", now.Sub(createdAt), got, want)
 				}
 			}
 			if creates != 1 || deletes != 0 || !slices.Equal(updates, []int{60, 62, 66, 74, 90, 110}) {
 				t.Fatalf("creates=%d deletes=%d update times=%v", creates, deletes, updates)
 			}
-			// A real catalog change can authorize fresh discovery. Repeated
-			// demand heartbeats and a retained direct path cannot.
-			a.RefreshUnavailable([]r.GatewayNetwork{d.Endpoint.GatewayNetwork()})
+			// Only active demand can reapply, even without a discovery wake.
 			got := reconcile()
 			a.Close(t.Context())
 			if d.Direct {

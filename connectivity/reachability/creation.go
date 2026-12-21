@@ -71,8 +71,6 @@ func (p *creationPlan) reset() {
 	}
 }
 
-func (p *creationPlan) exhaust() { clear(p.pending) }
-
 // History can only help a candidate that is still waiting for this router.
 // A resolved discovery target may have several aliases for a single server.
 func (p *creationPlan) waitingFor(addr netip.Addr) bool {
@@ -183,17 +181,14 @@ func (m MappingEvidence) holdDuration(requested time.Duration) time.Duration {
 	}
 }
 
-func (holds creationHolds) record(key resourceKey, group RouterGroup, now time.Time, requested time.Duration, mapping MappingEvidence) (string, time.Duration) {
-	duration := mapping.holdDuration(requested)
-	kind := "lease-write-unconfirmed"
-	hold := creationHold{expires: now.Add(duration)}
-	if duration == 0 {
-		hold = creationHold{checkAbsent: mapping.CheckAbsent, checkAfter: now.Add(requested)}
-		kind = "lease-permanent-unconfirmed"
-		if mapping.Source == FailedMappingRollback {
-			kind = "lease-permanent-rollback-failed"
-		}
+func (m MappingEvidence) hold(now time.Time, requested time.Duration) creationHold {
+	if duration := m.holdDuration(requested); duration > 0 {
+		return creationHold{expires: now.Add(duration)}
 	}
+	return creationHold{checkAbsent: m.CheckAbsent, checkAfter: now.Add(requested)}
+}
+
+func (holds creationHolds) put(key resourceKey, group RouterGroup, hold creationHold) {
 	// Another protocol may expose only one address of the original server.
 	for _, addr := range group {
 		router := key.router(addr)
@@ -202,7 +197,18 @@ func (holds creationHolds) record(key resourceKey, group RouterGroup, now time.T
 		}
 		holds[router][key] = hold
 	}
-	return kind, duration
+}
+
+func (holds creationHolds) record(key resourceKey, group RouterGroup, now time.Time, requested time.Duration, mapping MappingEvidence) (string, time.Duration) {
+	hold := mapping.hold(now, requested)
+	holds.put(key, group, hold)
+	if !hold.expires.IsZero() {
+		return "lease-write-unconfirmed", hold.expires.Sub(now)
+	}
+	if mapping.Source == FailedMappingRollback {
+		return "lease-permanent-rollback-failed", 0
+	}
+	return "lease-permanent-unconfirmed", 0
 }
 
 func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (creationTarget, []netip.Addr) {
@@ -303,7 +309,11 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 	}
 	switch {
 	case result.oldGateway != nil:
-		event = r.failRenewal(result.LeaseResult, now, a.config.OperationTimeout)
+		event = r.failRenewal(result, now, a.config.OperationTimeout)
+		if r.gateway != nil {
+			// Retries against a live handle never spend reallocation attempts.
+			return event, false
+		}
 	case r.refreshPending:
 		r.creation.reset()
 		r.refreshPending = false

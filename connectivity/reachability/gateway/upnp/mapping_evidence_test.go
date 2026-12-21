@@ -115,7 +115,7 @@ func TestUnownedMappingDefersOnlyRecreation(t *testing.T) {
 }
 
 func TestMappingLifetimeRequiresRelatedTarget(t *testing.T) {
-	write := mappingWrite{mappingToken: mappingToken{endpoint: request().Endpoint, issuedMarker: "fresh"}, err: io.ErrUnexpectedEOF}
+	write := mappingWrite{endpoint: request().Endpoint, issuedMarker: "fresh", err: io.ErrUnexpectedEOF}
 	for _, tc := range []struct {
 		name, client, port, description string
 		want                            lifetimeKind

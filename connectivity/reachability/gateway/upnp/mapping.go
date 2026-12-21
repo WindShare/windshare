@@ -23,10 +23,17 @@ func unknownWrite(cause error) (r.LeaseResult, installFallback) {
 func (u *Client) deleteInvalidLease(ctx context.Context, request r.Request, lease r.Lease) (absent bool, err error) {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.DefaultOperationTimeout)
 	defer cancel()
-	// The rule can disappear before rollback. Preserve the SOAP fault for
-	// diagnostics even when it proves that cleanup has already succeeded.
-	err = u.Delete(cleanup, request, lease)
-	return err == nil || confirmsNoMapping("DeletePortMapping", err), err
+	return u.deleteMapping(cleanup, request, lease)
+}
+
+// A rule can disappear before cleanup. Rollback retains the SOAP fault
+// for diagnostics even when revocation has already achieved its goal.
+func (u *Client) deleteMapping(ctx context.Context, request r.Request, lease r.Lease) (absent bool, err error) {
+	if !ownsMapping(request, lease) {
+		return false, r.ErrInvalid
+	}
+	_, err = u.call(ctx, request, "DeletePortMapping", portArgs(request, lease.External.Port()))
+	return err == nil || confirmsAbsence("DeletePortMapping", soapNoMapping, err), err
 }
 
 func (u *Client) install(ctx context.Context, request r.Request, external netip.Addr) (r.LeaseResult, installFallback) {
@@ -64,7 +71,7 @@ func (u *Client) renewMapping(ctx context.Context, request r.Request, lease r.Le
 		// A transport failure does not invalidate an existing lease or
 		// extend its original expiry. An empty ACK can still be reconciled.
 		if !errors.Is(write.err, r.ErrInvalidResponse) {
-			return r.Failed(write.err)
+			return renewalWriteFailure(write.err)
 		}
 		u.trace(request, "upnp-renewal-unconfirmed", write.err)
 	}
@@ -90,7 +97,8 @@ func (u *Client) failedReadback(ctx context.Context, request r.Request, lease r.
 		if write.err != nil || errors.Is(readErr, r.ErrInvalidResponse) {
 			return unconfirmedRenewal(cause), noInstallFallback
 		}
-		return r.Failed(cause), noInstallFallback
+		// The write was acknowledged even if the verification read never left.
+		return transientAfterWrite(cause), noInstallFallback
 	case write.err != nil:
 		return unknownWrite(cause)
 	}
