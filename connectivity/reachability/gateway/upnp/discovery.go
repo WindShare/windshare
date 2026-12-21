@@ -3,6 +3,7 @@ package upnp
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sync"
@@ -17,6 +18,8 @@ const (
 	maxTerminalEntries   = r.DefaultCapacity
 )
 
+var errFirewallAbsentCached = fmt.Errorf("%w: cached IGD has no IPv6 firewall service", r.ErrUnavailable)
+
 type upnpRoute struct {
 	generation     uint64
 	egress         string
@@ -26,6 +29,85 @@ type upnpRoute struct {
 type terminalKey struct {
 	endpoint r.Endpoint
 	scope    r.Scope
+}
+
+// terminalSet bounds per-generation terminal records with FIFO eviction so
+// currently active endpoints (at most DefaultCapacity) remain protected even
+// in long-lived processes without silently dropping new terminal decisions.
+type terminalSet struct {
+	entries map[terminalKey]struct{}
+	order   []terminalKey
+	head    int
+}
+
+func (s *terminalSet) has(key terminalKey) bool {
+	_, ok := s.entries[key]
+	return ok
+}
+
+func (s *terminalSet) len() int {
+	return len(s.entries)
+}
+
+func (s *terminalSet) clear() {
+	clear(s.entries)
+	s.order = s.order[:0]
+	s.head = 0
+}
+
+func (s *terminalSet) add(key terminalKey) {
+	if _, exists := s.entries[key]; exists {
+		return
+	}
+	if s.entries == nil {
+		s.entries = make(map[terminalKey]struct{})
+	}
+	if len(s.order) < maxTerminalEntries {
+		s.order = append(s.order, key)
+	} else {
+		delete(s.entries, s.order[s.head])
+		s.order[s.head] = key
+		s.head = (s.head + 1) % maxTerminalEntries
+	}
+	s.entries[key] = struct{}{}
+}
+
+// FirewallGate coordinates terminal IPv6 firewall decisions (authorization
+// denial, inbound policy refusal, or unconfirmed AddPinhole writes) across
+// native IPv6 and same-egress IPv4 compatibility UPnP gateways while keeping
+// each gateway's discovery cache and OperationTimeout independent.
+type FirewallGate struct {
+	mu         sync.Mutex
+	generation uint64
+	blocked    terminalSet
+}
+
+func (g *FirewallGate) isBlocked(req r.Request) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if req.Endpoint.Generation != g.generation {
+		return false
+	}
+	return g.blocked.has(terminalKey{req.Endpoint, req.Scope})
+}
+
+func (g *FirewallGate) block(req r.Request) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if req.Endpoint.Generation < g.generation {
+		return
+	}
+	if req.Endpoint.Generation > g.generation {
+		g.generation = req.Endpoint.Generation
+		g.blocked.clear()
+	}
+	g.blocked.add(terminalKey{req.Endpoint, req.Scope})
 }
 
 type upnpDiscover func(context.Context, upnpRoute, func([]Service) bool) error
@@ -40,7 +122,7 @@ type upnpCache struct {
 type upnpEntry struct {
 	mapping, firewall protocolServices
 	noFirewallUntil   time.Time
-	terminal          map[terminalKey]struct{}
+	terminal          terminalSet
 	active            *upnpSearch
 	users             int
 }
@@ -103,7 +185,7 @@ func (c *upnpCache) entryLocked(route upnpRoute, now time.Time) (*upnpEntry, err
 			continue
 		}
 		if key.generation < route.generation ||
-			(!stale.mapping.valid(now) && !stale.firewall.valid(now) && !now.Before(stale.noFirewallUntil) && len(stale.terminal) == 0) {
+			(!stale.mapping.valid(now) && !stale.firewall.valid(now) && !now.Before(stale.noFirewallUntil) && stale.terminal.len() == 0) {
 			delete(c.entries, key)
 		}
 	}
@@ -125,8 +207,7 @@ func (c *upnpCache) isTerminal(route upnpRoute, req r.Request) bool {
 	if entry == nil {
 		return false
 	}
-	_, ok := entry.terminal[terminalKey{req.Endpoint, req.Scope}]
-	return ok
+	return entry.terminal.has(terminalKey{req.Endpoint, req.Scope})
 }
 
 func (c *upnpCache) markTerminal(route upnpRoute, req r.Request) {
@@ -136,14 +217,7 @@ func (c *upnpCache) markTerminal(route upnpRoute, req r.Request) {
 	if err != nil {
 		return
 	}
-	if entry.terminal == nil {
-		entry.terminal = make(map[terminalKey]struct{})
-	}
-	key := terminalKey{req.Endpoint, req.Scope}
-	if _, exists := entry.terminal[key]; exists || len(entry.terminal) >= maxTerminalEntries {
-		return
-	}
-	entry.terminal[key] = struct{}{}
+	entry.terminal.add(terminalKey{req.Endpoint, req.Scope})
 }
 
 func (c *upnpCache) open(route upnpRoute, local netip.Addr, protocol r.Protocol) (*upnpCandidates, error) {
@@ -155,7 +229,7 @@ func (c *upnpCache) open(route upnpRoute, local netip.Addr, protocol r.Protocol)
 		return nil, err
 	}
 	if local.Is6() && !entry.firewall.valid(now) && now.Before(entry.noFirewallUntil) {
-		return nil, r.ErrUnavailable
+		return nil, errFirewallAbsentCached
 	}
 	entry.users++
 	services := &entry.mapping

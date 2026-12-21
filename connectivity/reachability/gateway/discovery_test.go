@@ -115,7 +115,7 @@ func TestDefaultsSelectScopedDiscoveryPerEgress(t *testing.T) {
 	}
 }
 
-func TestDefaultsPairsIPv4CompatAndPreservesIPv6RouteMetricOrder(t *testing.T) {
+func TestDefaultsSharesFirewallGateAndPreservesIPv6RouteMetricOrder(t *testing.T) {
 	observer := networkstate.Observer{}
 	snapshot, _ := observer.Observe(networkstate.State{
 		Addresses: []networkstate.Address{
@@ -136,25 +136,31 @@ func TestDefaultsPairsIPv4CompatAndPreservesIPv6RouteMetricOrder(t *testing.T) {
 	defaults := Defaults(snapshot, nil)
 	v6Req7 := r.Request{Endpoint: r.Endpoint{Generation: 1, Egress: "7", Local: netip.MustParseAddrPort("[2001:4860::a]:4000"), Protocol: r.UDP}}
 	v6Req9 := r.Request{Endpoint: r.Endpoint{Generation: 1, Egress: "9", Local: netip.MustParseAddrPort("[2001:4860::b]:4000"), Protocol: r.UDP}}
-	var order7 []string
-	var compat9 r.Preference
+	var preferred7 []string
+	var compat7, compat9 r.Preference
+	var v4Gate7, primaryV6Gate7, secondaryV6Gate7 *upnp.FirewallGate
 	for _, gw := range defaults {
 		switch g := gw.(type) {
 		case *PCP:
 			if g.Preference(v6Req7) == r.Preferred {
-				order7 = append(order7, "pcp:"+g.Server.Addr().String())
+				preferred7 = append(preferred7, "pcp:"+g.Server.Addr().String())
 			}
 		case *upnp.Auto:
 			if g.Egress == "7" {
 				pref := g.Preference(v6Req7)
-				if g.Gateway.Is4() && pref != r.Inapplicable {
-					t.Fatalf("paired IPv4 UPnP advertised standalone IPv6 preference %v", pref)
-				}
-				if g.Gateway.Is6() {
+				if g.Gateway.Is4() {
+					compat7 = pref
+					v4Gate7 = g.FirewallGate
+				} else {
 					if pref != r.Preferred {
 						t.Fatalf("native IPv6 UPnP preference = %v, want Preferred", pref)
 					}
-					order7 = append(order7, "upnp:"+g.Gateway.String())
+					preferred7 = append(preferred7, "upnp:"+g.Gateway.String())
+					if g.Gateway == netip.MustParseAddr("fe80::1%7") {
+						primaryV6Gate7 = g.FirewallGate
+					} else {
+						secondaryV6Gate7 = g.FirewallGate
+					}
 				}
 			}
 			if g.Egress == "9" && g.Gateway.Is4() {
@@ -162,11 +168,28 @@ func TestDefaultsPairsIPv4CompatAndPreservesIPv6RouteMetricOrder(t *testing.T) {
 			}
 		}
 	}
-	wantOrder7 := []string{"pcp:fe80::1%7", "upnp:fe80::1%7", "pcp:fe80::2%7", "upnp:fe80::2%7"}
-	if !slices.Equal(order7, wantOrder7) {
-		t.Fatalf("egress 7 IPv6 order = %v, want %v", order7, wantOrder7)
+	wantPreferred7 := []string{"pcp:fe80::1%7", "upnp:fe80::1%7", "pcp:fe80::2%7", "upnp:fe80::2%7"}
+	if !slices.Equal(preferred7, wantPreferred7) {
+		t.Fatalf("egress 7 IPv6 preferred order = %v, want %v", preferred7, wantPreferred7)
 	}
-	if compat9 != r.Compatibility {
-		t.Fatalf("unpaired IPv4 UPnP on egress 9 preference = %v, want Compatibility", compat9)
+	if compat7 != r.Compatibility || compat9 != r.Compatibility {
+		t.Fatalf("IPv4 UPnP compatibility preferences = (%v, %v), want Compatibility", compat7, compat9)
+	}
+	if v4Gate7 == nil || v4Gate7 != primaryV6Gate7 {
+		t.Fatalf("primary IPv4/IPv6 UPnP on egress 7 did not share FirewallGate: v4=%p v6=%p", v4Gate7, primaryV6Gate7)
+	}
+	if secondaryV6Gate7 != nil {
+		t.Fatalf("secondary IPv6 router inherited primary FirewallGate: %p", secondaryV6Gate7)
+	}
+
+	// Verify pairing is independent of route family order.
+	gates := make(map[string]*upnp.FirewallGate)
+	boundV4, boundV6 := make(map[string]bool), make(map[string]bool)
+	firstV6 := primaryFirewallGate("7", false, gates, boundV4, boundV6)
+	firstV4 := primaryFirewallGate("7", true, gates, boundV4, boundV6)
+	secondV6 := primaryFirewallGate("7", false, gates, boundV4, boundV6)
+	secondV4 := primaryFirewallGate("7", true, gates, boundV4, boundV6)
+	if firstV6 == nil || firstV6 != firstV4 || secondV6 != nil || secondV4 != nil {
+		t.Fatalf("order-independent gate pairing failed: v6=%p v4=%p v6_2=%p v4_2=%p", firstV6, firstV4, secondV6, secondV4)
 	}
 }

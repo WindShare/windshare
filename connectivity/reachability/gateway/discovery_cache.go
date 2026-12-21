@@ -168,6 +168,8 @@ type discoveredToken struct {
 	token  any
 }
 
+var _ r.Selector = (*discoveredPCP)(nil)
+
 func (p *discoveredPCP) Preference(request r.Request) r.Preference {
 	return p.fallback.Preference(request)
 }

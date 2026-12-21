@@ -81,10 +81,11 @@ func (n *NativePeerConnectivity) syncMappingReadyLocked(key pathKey, path *pathR
 			current.translated = true
 		}
 	}
-	// Translated siblings trickle into the running checklist. A newly open
-	// host socket has no extra candidate to advertise, so emit one wake when
-	// host ingress first opens without firing per GUA/protocol sibling.
-	ready := (current.any() && !path.permissions.any()) || (current.host && !path.permissions.host)
+	// Emit at most one wake per permission kind (first translated mapping and
+	// first host pinhole) regardless of arrival order: a late translated mapping
+	// must still wake an idle/backing-off IPv4 peer after an earlier IPv6
+	// pinhole, while additional GUA/protocol siblings stay coalesced.
+	ready := (current.translated && !path.permissions.translated) || (current.host && !path.permissions.host)
 	path.permissions = current
 	if ready && path.content && !path.retired && !path.direct && path.generation == n.generation {
 		n.notifyLocked(key.session, path, Change{NetworkGenerationID: path.generation, MappingReady: true})

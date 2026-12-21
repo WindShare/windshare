@@ -17,6 +17,8 @@ type NATPMP struct {
 }
 type pmpToken struct{ Epoch uint32 }
 
+var _ r.Selector = (*NATPMP)(nil)
+
 func (p *NATPMP) Preference(request r.Request) r.Preference {
 	if request.Endpoint.Egress != p.Egress || !request.Endpoint.Local.Addr().Is4() || request.Scope.Remote.IsValid() || !p.Server.Addr().Is4() {
 		return r.Inapplicable

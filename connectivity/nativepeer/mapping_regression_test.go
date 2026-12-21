@@ -211,6 +211,92 @@ func TestPinholeAfterTranslationWakesOnceWithoutAnotherCandidate(t *testing.T) {
 	}
 }
 
+func TestTranslationAfterPinholeWakesOnce(t *testing.T) {
+	h := newHarness(t)
+	h.monitor.state.Addresses = append(h.monitor.state.Addresses,
+		networkstate.Address{IP: netip.MustParseAddr("2001:4860::123"), InterfaceIndex: 1},
+		networkstate.Address{IP: netip.MustParseAddr("2001:4860::456"), InterfaceIndex: 1},
+	)
+	h.monitor.state.Routes = []networkstate.Route{{InterfaceIndex: 1, Family: 6}, {InterfaceIndex: 1, Family: 4}}
+	sockets := socketauthority.New(socketauthority.Config{
+		ListenPacket: func(_, address string) (net.PacketConn, error) {
+			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			ip := netip.MustParseAddrPort(address).Addr()
+			return addressedPacket{conn, &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: conn.LocalAddr().(*net.UDPAddr).Port}}, nil
+		},
+	})
+	defer sockets.Close()
+	h.native.config.Sockets = sockets
+	defer h.native.Close(context.Background())
+	releaseIPv4 := make(chan struct{})
+	releaseIPv4TCP := make(chan struct{})
+	gateway := &pinholeFirstGateway{releaseIPv4: releaseIPv4, releaseIPv4TCP: releaseIPv4TCP}
+	h.native.config.Reachability = reachability.New(reachability.Config{Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{gateway}})
+	req := request(1)
+	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.native.NewPeerConnection(t.Context(), req)
+	h.native.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	done := make(chan struct{})
+	go func() { defer close(done); h.native.Maintain(t.Context()) }()
+	select {
+	case change := <-changes:
+		if !change.MappingReady {
+			t.Fatal(change)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("IPv6 pinhole did not emit MappingReady")
+	}
+	close(releaseIPv4)
+	select {
+	case change := <-changes:
+		if !change.MappingReady {
+			t.Fatal(change)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("late IPv4 translation was hidden by earlier IPv6 pinhole")
+	}
+	close(releaseIPv4TCP)
+	<-done
+	select {
+	case extra := <-changes:
+		t.Fatal("second translated protocol re-emitted MappingReady", extra)
+	default:
+	}
+}
+
+type pinholeFirstGateway struct {
+	mappedGateway
+	releaseIPv4    chan struct{}
+	releaseIPv4TCP chan struct{}
+}
+
+func (g *pinholeFirstGateway) Create(ctx context.Context, req reachability.Request) (reachability.Lease, error) {
+	if req.Endpoint.Local.Addr().Is6() {
+		return (&pinholeGateway{}).Create(ctx, req)
+	}
+	wait := g.releaseIPv4
+	if req.Endpoint.Protocol == reachability.TCP {
+		wait = g.releaseIPv4TCP
+	}
+	select {
+	case <-ctx.Done():
+		return reachability.Lease{}, ctx.Err()
+	case <-wait:
+		return g.mappedGateway.Create(ctx, req)
+	}
+}
+
+func (g *pinholeFirstGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+	return g.Create(ctx, req)
+}
+
 type staggeredDualStackGateway struct {
 	*dualStackGateway
 	secondIPv6 chan struct{}

@@ -25,6 +25,8 @@ type pcpToken struct {
 	Epoch uint32
 }
 
+var _ r.Selector = (*PCP)(nil)
+
 func (p *PCP) Preference(request r.Request) r.Preference {
 	if request.Endpoint.Egress != p.Egress || !p.Server.IsValid() || request.Endpoint.Local.Addr().Is4() != p.Server.Addr().Is4() {
 		return r.Inapplicable

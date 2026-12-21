@@ -15,36 +15,34 @@ type Auto struct {
 	Gateway        netip.Addr
 	Egress         string
 	DiscoveryLocal netip.Addr
-	HTTP           HTTPDo
+	// FirewallGate optionally coordinates terminal IPv6 firewall decisions
+	// across native IPv6 and same-egress IPv4 compatibility gateways without
+	// coupling their Preference or OperationTimeout budgets.
+	FirewallGate *FirewallGate
+	HTTP         HTTPDo
 	// Observe may be invoked concurrently across independent resources and
 	// gateways (and alongside reachability.Authority.Observe when shared).
 	// Callers must supply a concurrency-safe, non-blocking callback that does
 	// not reenter Authority.
-	Observe     func(r.Event)
-	compat      *Auto
-	compatOwner *Auto
-	discover    upnpDiscover
-	cache       upnpCache
+	Observe  func(r.Event)
+	discover upnpDiscover
+	cache    upnpCache
 }
 
-// AttachIPv4Compat binds a same-egress IPv4 Auto as the cross-family IPv6
-// firewall fallback. Once paired, the IPv4 Auto stops advertising standalone
-// IPv6 compatibility so native IPv6 policy denials and uncertain writes stay
-// enclosed within UPnP without blocking unrelated protocols like DHCP PCP.
-func (a *Auto) AttachIPv4Compat(compat *Auto) {
-	if a == nil || compat == nil || a.compat != nil || compat.compatOwner != nil ||
-		!a.Gateway.Is6() || !compat.Gateway.Is4() || a.Egress != compat.Egress {
-		return
+var _ r.Selector = (*Auto)(nil)
+
+func (a *Auto) trace(req r.Request, kind string, cause error) {
+	if a.Observe != nil {
+		a.Observe(r.Event{Kind: kind, Endpoint: req.Endpoint, Scope: req.Scope, GatewayID: a.Gateway.String(), Error: cause})
 	}
-	a.compat = compat
-	compat.compatOwner = a
 }
 
 func (a *Auto) client(service Service) *Client {
-	if service.Gateway.Is4() && a.compat != nil {
-		return a.compat.client(service)
+	var compatIPv4 netip.Addr
+	if service.Gateway.Is4() && a.DiscoveryLocal.Is4() {
+		compatIPv4 = a.DiscoveryLocal
 	}
-	return &Client{Service: service, compatIPv4: a.DiscoveryLocal, HTTP: a.HTTP, Observe: a.Observe}
+	return &Client{Service: service, compatIPv4: compatIPv4, HTTP: a.HTTP, Observe: a.Observe}
 }
 
 type autoToken struct {
@@ -65,7 +63,7 @@ func (a *Auto) Preference(request r.Request) r.Preference {
 		if a.Gateway.Is6() {
 			return r.Preferred
 		}
-		if a.Gateway.Is4() && a.DiscoveryLocal.Is4() && a.compatOwner == nil {
+		if a.Gateway.Is4() && a.DiscoveryLocal.Is4() {
 			return r.Compatibility
 		}
 	}
@@ -87,32 +85,26 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if a.Preference(request) == r.Inapplicable {
 		return r.Lease{}, r.ErrUnavailable
 	}
-	lease, terminal, err := a.createSingle(ctx, request)
-	if err == nil {
-		return lease, nil
-	}
-	if terminal || a.compat == nil || !request.Endpoint.Local.Addr().Is6() || ctx.Err() != nil {
-		return r.Lease{}, err
-	}
-	compatLease, _, compatErr := a.compat.createSingle(ctx, request)
-	if compatErr != nil {
-		return r.Lease{}, compatErr
-	}
-	return compatLease, nil
-}
-
-func (a *Auto) createSingle(ctx context.Context, request r.Request) (r.Lease, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return r.Lease{}, false, err
-	}
 	local := request.Endpoint.Local.Addr()
 	route := a.routeFor(request)
 	if a.cache.isTerminal(route, request) {
-		return r.Lease{}, true, r.ErrUnavailable
+		a.trace(request, "upnp-terminal-skipped", r.ErrUnavailable)
+		return r.Lease{}, r.ErrUnavailable
+	}
+	if local.Is6() && a.FirewallGate.isBlocked(request) {
+		kind := "upnp-terminal-skipped"
+		if a.Gateway.Is4() {
+			kind = "upnp-firewall-compat-blocked"
+		}
+		a.trace(request, kind, r.ErrUnavailable)
+		return r.Lease{}, r.ErrUnavailable
 	}
 	candidates, err := a.cache.open(route, local, request.Endpoint.Protocol)
 	if err != nil {
-		return r.Lease{}, false, err
+		if errors.Is(err, errFirewallAbsentCached) {
+			a.trace(request, "upnp-firewall-absent-cached", err)
+		}
+		return r.Lease{}, err
 	}
 	defer candidates.close()
 	operation, cancel := context.WithTimeout(ctx, r.DefaultOperationTimeout)
@@ -121,8 +113,11 @@ func (a *Auto) createSingle(ctx context.Context, request r.Request) (r.Lease, bo
 	lease, terminal, err := selection.create(operation)
 	if err != nil && terminal {
 		a.cache.markTerminal(route, request)
+		if local.Is6() {
+			a.FirewallGate.block(request)
+		}
 	}
-	return lease, terminal, err
+	return lease, err
 }
 
 func (s *upnpSelection) create(operation context.Context) (r.Lease, bool, error) {
@@ -131,19 +126,20 @@ func (s *upnpSelection) create(operation context.Context) (r.Lease, bool, error)
 	for {
 		result, err := s.next(operation)
 		if err != nil {
+			canceled := errors.Is(operation.Err(), context.Canceled)
 			if s.probeDenial != nil {
-				return r.Lease{}, true, errors.Join(s.probeDenial, operation.Err())
+				return r.Lease{}, !canceled, errors.Join(s.probeDenial, operation.Err())
 			}
 			if s.inboundProhibited != nil {
-				return r.Lease{}, true, errors.Join(s.inboundProhibited, cmp.Or(operation.Err(), last, err))
+				return r.Lease{}, !canceled, errors.Join(s.inboundProhibited, cmp.Or(operation.Err(), last, err))
 			}
 			return r.Lease{}, false, cmp.Or(operation.Err(), last, err)
 		}
 		if result.err != nil {
 			if err := operation.Err(); err != nil {
-				denied := s.probeDenial != nil || errors.Is(result.err, errUnauthorized)
-				prohibited := (s.inboundProhibited != nil || errors.Is(result.err, errInboundPinholeProhibited)) &&
-					!errors.Is(err, context.Canceled)
+				canceled := errors.Is(err, context.Canceled)
+				denied := (s.probeDenial != nil || errors.Is(result.err, errUnauthorized)) && !canceled
+				prohibited := (s.inboundProhibited != nil || errors.Is(result.err, errInboundPinholeProhibited)) && !canceled
 				return r.Lease{}, denied || prohibited, errors.Join(err, s.probeDenial, s.inboundProhibited, result.err)
 			}
 			last = s.rejectProbe(result)

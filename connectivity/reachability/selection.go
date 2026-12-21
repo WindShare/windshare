@@ -15,9 +15,15 @@ const (
 	Compatibility
 )
 
-// Gateways without a selector are already scoped by their caller. Preference
-// must be pure since the authority builds the plan under its state lock.
-type selector interface{ Preference(Request) Preference }
+// Selector is optionally implemented by a Gateway to scope itself to matching
+// endpoints and declare fallback priority. Gateways that do not implement
+// Selector are treated as Preferred for every endpoint.
+//
+// Preference must be pure and non-blocking because Authority builds each
+// resource's gateway plan while holding its state lock.
+type Selector interface {
+	Preference(Request) Preference
+}
 
 type gatewayPlan struct {
 	order []Gateway
@@ -36,7 +42,7 @@ func planGateways(gateways []Gateway, req Request) gatewayPlan {
 	var preferred, compatibility []Gateway
 	for _, g := range gateways {
 		priority := Preferred
-		if s, ok := g.(selector); ok {
+		if s, ok := g.(Selector); ok {
 			priority = s.Preference(req)
 		}
 		switch priority {

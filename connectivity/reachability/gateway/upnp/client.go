@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
@@ -66,22 +67,7 @@ func (u *Client) probe(ctx context.Context, request r.Request) (netip.Addr, erro
 		return netip.Addr{}, r.ErrUnavailable
 	}
 	if local.Is6() {
-		status, err := u.call(ctx, request, "GetFirewallStatus", nil)
-		if err != nil {
-			return netip.Addr{}, err
-		}
-		enabled := status["FirewallEnabled"]
-		if enabled != "1" && enabled != "true" {
-			return netip.Addr{}, r.ErrUnavailable
-		}
-		allowed := status["InboundPinholeAllowed"]
-		if allowed == "0" || allowed == "false" {
-			return netip.Addr{}, errInboundPinholeProhibited
-		}
-		if allowed != "1" && allowed != "true" {
-			return netip.Addr{}, r.ErrUnavailable
-		}
-		return local, nil
+		return u.probeFirewall(ctx, request, local)
 	}
 	if request.Scope.Remote.IsValid() {
 		return netip.Addr{}, r.ErrUnavailable
@@ -95,6 +81,29 @@ func (u *Client) probe(ctx context.Context, request r.Request) (netip.Addr, erro
 		return netip.Addr{}, r.ErrInvalidResponse
 	}
 	return external, nil
+}
+
+func (u *Client) probeFirewall(ctx context.Context, request r.Request, local netip.Addr) (netip.Addr, error) {
+	status, err := u.call(ctx, request, "GetFirewallStatus", nil)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	enabled, ok := parseUPnPBool(status["FirewallEnabled"])
+	if !ok {
+		return netip.Addr{}, r.ErrUnavailable
+	}
+	if !enabled {
+		u.trace(request, "upnp-firewall-disabled", nil)
+		return netip.Addr{}, r.ErrUnavailable
+	}
+	allowed, ok := parseUPnPBool(status["InboundPinholeAllowed"])
+	if !ok {
+		return netip.Addr{}, r.ErrUnavailable
+	}
+	if !allowed {
+		return netip.Addr{}, errInboundPinholeProhibited
+	}
+	return local, nil
 }
 
 func isIPv4MappingService(service string) bool {
@@ -168,4 +177,15 @@ func (u *Client) createPinhole(ctx context.Context, request r.Request) (r.Lease,
 }
 func seconds(lifetime time.Duration) string {
 	return strconv.FormatInt(int64(lifetime/time.Second), 10)
+}
+
+func parseUPnPBool(raw string) (value, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true":
+		return true, true
+	case "0", "false":
+		return false, true
+	default:
+		return false, false
+	}
 }
