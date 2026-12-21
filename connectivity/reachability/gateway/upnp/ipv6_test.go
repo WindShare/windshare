@@ -657,6 +657,9 @@ func TestTerminalSetEvictsOldestFIFO(t *testing.T) {
 	for i := range maxTerminalEntries + overflow {
 		set.add(makeKey(1, uint16(1000+i)))
 	}
+	if set.len() != maxTerminalEntries {
+		t.Fatalf("len = %d, want %d", set.len(), maxTerminalEntries)
+	}
 	for i := range overflow {
 		if set.has(makeKey(1, uint16(1000+i))) {
 			t.Fatalf("oldest entry %d was not evicted", i)
@@ -666,9 +669,5 @@ func TestTerminalSetEvictsOldestFIFO(t *testing.T) {
 		if !set.has(makeKey(1, uint16(1000+i))) {
 			t.Fatalf("recent active entry %d lost protection", i)
 		}
-	}
-	set.clear()
-	if set.len() != 0 || set.has(makeKey(1, uint16(1000+overflow))) {
-		t.Fatal("clear did not reset terminalSet")
 	}
 }

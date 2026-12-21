@@ -59,12 +59,6 @@ func (s *terminalSet) len() int {
 	return len(s.entries)
 }
 
-func (s *terminalSet) clear() {
-	clear(s.entries)
-	s.order = s.order[:0]
-	s.head = 0
-}
-
 func (s *terminalSet) add(key terminalKey) {
 	if _, exists := s.entries[key]; exists {
 		return
