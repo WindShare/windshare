@@ -51,7 +51,7 @@ impl AccessStore for MemoryStore {
         Ok(self
             .enrollments
             .values()
-            .filter(|e| e.state == EnrollmentState::Pending)
+            .filter(|e| e.awaiting_approval())
             .cloned()
             .collect())
     }
@@ -61,12 +61,15 @@ impl AccessStore for MemoryStore {
         Ok(())
     }
 
-    fn active_credential_count(&self) -> Result<usize, Self::Error> {
-        Ok(self
-            .credentials
-            .values()
-            .filter(|c| c.state == CredentialState::Active)
-            .count())
+    fn credential_usage(&self) -> Result<CredentialUsage, Self::Error> {
+        Ok(CredentialUsage {
+            owner_issued: self
+                .credentials
+                .values()
+                .filter(|c| c.state == CredentialState::Active)
+                .count(),
+            account_bound: 0,
+        })
     }
 
     fn credential(&self, id: &[u8; 16]) -> Result<Option<Credential>, Self::Error> {
@@ -104,11 +107,11 @@ impl AccessStore for MemoryStore {
         Ok(revoked.into_iter().map(|(_, _, c)| c).collect())
     }
 
-    fn principal_for_installed(
+    fn device_principal(
         &mut self,
         _credential_id: &[u8; 16],
-    ) -> Result<[u8; 16], Self::Error> {
-        Ok(self.owner)
+    ) -> Result<DevicePrincipal, Self::Error> {
+        Ok(DevicePrincipal::Owner(self.owner))
     }
 
     fn save_credential(&mut self, credential: &Credential) -> Result<bool, Self::Error> {
@@ -134,6 +137,42 @@ fn rejected<T>(result: Result<T, AccessError<&'static str>>) -> ConsoleError {
 }
 
 #[test]
+fn credential_limits_enforce_the_total_and_account_ceilings_independently() {
+    use crate::{MAX_ACTIVE_CREDENTIALS, credentials::MAX_ACCOUNT_CREDENTIALS};
+
+    let full = CredentialUsage {
+        owner_issued: MAX_ACTIVE_CREDENTIALS - MAX_ACCOUNT_CREDENTIALS + 1,
+        account_bound: MAX_ACCOUNT_CREDENTIALS - 1,
+    };
+    assert_eq!(full.require_node_slot(), Err(CredentialLimit::Node));
+    assert_eq!(full.require_account_slot(), Err(CredentialLimit::Node));
+
+    let both = CredentialUsage {
+        owner_issued: MAX_ACTIVE_CREDENTIALS - MAX_ACCOUNT_CREDENTIALS,
+        account_bound: MAX_ACCOUNT_CREDENTIALS,
+    };
+    assert_eq!(both.require_node_slot(), Err(CredentialLimit::Node));
+    assert_eq!(both.require_account_slot(), Err(CredentialLimit::Account));
+
+    let one_left = CredentialUsage {
+        owner_issued: full.owner_issued - 1,
+        ..full
+    };
+    assert!(one_left.require_account_slot().is_ok());
+
+    // Nodes already above the account ceiling keep their existing keys.
+    let over_limit = CredentialUsage {
+        owner_issued: 0,
+        account_bound: MAX_ACCOUNT_CREDENTIALS + 1,
+    };
+    assert_eq!(
+        over_limit.require_account_slot(),
+        Err(CredentialLimit::Account)
+    );
+    assert!(over_limit.require_node_slot().is_ok());
+}
+
+#[test]
 fn enrollment_activates_only_on_install_and_supports_recovery_and_cancel() {
     let mut store = MemoryStore {
         owner: [9; 16],
@@ -156,19 +195,19 @@ fn enrollment_activates_only_on_install_and_supports_recovery_and_cancel() {
         "enrollment_id": text_id(&first.enrollment.id),
         "claim_secret": text_id(&secret),
     });
+    let ClaimOutcome::Pending { body } = claim(&mut store, &claim_body, 102).unwrap() else {
+        panic!("approval is still pending")
+    };
+    assert_eq!(body, ConsoleError::from_refusal(Refusal::Pending).body());
     assert_eq!(
-        rejected(claim(&mut store, &claim_body, 102)),
-        ConsoleError::from_refusal(Refusal::Pending)
-    );
-    assert_eq!(
-        rejected(approve(
+        rejected(approve_owner(
             &mut store,
             &json!({"enrollment_id": text_id(&first.enrollment.id), "user_code": "WRONG"}),
             103,
         )),
         ConsoleError::from_refusal(Refusal::AccessDenied)
     );
-    approve(
+    approve_owner(
         &mut store,
         &json!({
             "enrollment_id": text_id(&first.enrollment.id),
@@ -182,20 +221,27 @@ fn enrollment_activates_only_on_install_and_supports_recovery_and_cancel() {
         json!({"enrollments": []})
     );
 
-    let claimed = claim(&mut store, &claim_body, 102 + 5_000).unwrap();
-    assert_eq!(claimed.body["expires_at"], first.enrollment.expires_at);
-    assert_eq!(store.active_credential_count().unwrap(), 0);
+    let ClaimOutcome::Issued {
+        body,
+        credential_id,
+        ..
+    } = claim(&mut store, &claim_body, 102 + 5_000).unwrap()
+    else {
+        panic!("approved device must receive its credential")
+    };
+    assert_eq!(body["expires_at"], first.enrollment.expires_at);
+    assert_eq!(store.credential_usage().unwrap().owner_issued, 0);
 
     let install_first = installed(&mut store, &claim_body, 5_200).unwrap();
     assert!(install_first.newly_installed);
-    assert_eq!(store.active_credential_count().unwrap(), 1);
+    assert_eq!(store.credential_usage().unwrap().owner_issued, 1);
     let install_retry = installed(&mut store, &claim_body, 5_300).unwrap();
     assert!(!install_retry.newly_installed);
 
     let cancelled = cancel(&mut store, &claim_body, 5_400).unwrap();
     assert!(cancelled.found);
-    assert_eq!(cancelled.cancelled_credential, Some(claimed.credential_id));
-    assert_eq!(store.cancelled, vec![claimed.credential_id]);
+    assert_eq!(cancelled.cancelled_credential, Some(credential_id));
+    assert_eq!(store.cancelled, vec![credential_id]);
     assert_eq!(
         rejected(installed(&mut store, &claim_body, 5_500)),
         ConsoleError::from_refusal(Refusal::Cancelled)
@@ -222,6 +268,7 @@ fn service_keys_validate_names_and_paginate_revoked_history() {
     )
     .unwrap();
     assert_eq!(created.body["role"], "service");
+    assert_eq!(created.body["credential"]["source"], "service_key");
     assert_eq!(
         created.body["configuration"]["url"],
         "https://relay.example"

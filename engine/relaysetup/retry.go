@@ -68,6 +68,7 @@ func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress f
 		interval = time.Duration(approval.Enrollment.IntervalMS) * time.Millisecond
 	}
 	var outage pollOutage
+	var notices approvalNotices
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -123,12 +124,34 @@ func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress f
 			// checkpoint resumable instead of sleeping without retrying.
 			return run.endPolling(pending, err, "retry_after", delay, "remaining", max(remaining, 0))
 		}
-		change := outage.observe(started, now, err, stage, delay)
-		run.emit(progress, Progress{Stage: stage, OperationID: pending.OperationID,
-			EnrollmentID: pending.enrollment().ID, RetryAfter: delay, PollingChange: change})
+		run.emit(progress, Progress{
+			Stage: stage, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID,
+			RetryAfter: delay, PollingChange: outage.observe(started, now, err, stage, delay),
+			ApprovalLimitNotice: notices.observe(err),
+		})
 		if err := run.dependencies.Wait(ctx, delay); err != nil {
 			return err
 		}
+	}
+}
+
+// The relay repeats its last decision for resumed claimants. Only a change
+// needs a new notice, even across an intervening transport outage.
+type approvalNotices struct {
+	last ApprovalLimit
+}
+
+func (notices *approvalNotices) observe(err error) ApprovalLimit {
+	failure, ok := errors.AsType[*apiFailure](err)
+	if !ok || failure.ErrorCode != codeAuthorizationPending || failure.LastApprovalLimit == notices.last {
+		return ""
+	}
+	switch failure.LastApprovalLimit {
+	case ApprovalAccountFull, ApprovalNodeFull:
+		notices.last = failure.LastApprovalLimit
+		return notices.last
+	default:
+		return ""
 	}
 }
 
