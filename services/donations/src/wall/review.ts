@@ -9,10 +9,16 @@ import { containsMobile, inspectEmails } from './contacts'
 import { containsLink } from './links'
 
 const IGNORABLES = /\p{Default_Ignorable_Code_Point}/gu
-const NUMBER_MARKER = /\p{Other_Number}/u
+const BETWEEN_MARKERS = /[^\p{Other_Number}\p{Letter_Number}\p{Other_Symbol}\p{Modifier_Letter}]+/gu
 
-function preserveNumberMarkers(text: string): string {
-  return text.replace(/[^\p{Other_Number}]+/gu, run => run.normalize('NFKC'))
+function foldAroundMarkers(text: string): string {
+  return text.replace(BETWEEN_MARKERS, run => run.normalize('NFKC'))
+}
+
+function reviewText(visible: string, full: string): TextReviewReason | null {
+  const { hasEmail, outsideEmails } = inspectEmails(visible, full)
+  if (containsLink(outsideEmails)) return 'url_detected'
+  return hasEmail || containsMobile(visible, full) ? 'pii_detected' : null
 }
 
 function reviewField(full: string | null, display: string | null): TextReviewReason | null {
@@ -24,15 +30,15 @@ function reviewField(full: string | null, display: string | null): TextReviewRea
   // between a prefix and a full field normalized the same way.
   const foldedVisible = visible.normalize('NFKC')
   const foldedText = text === visible ? foldedVisible : text.normalize('NFKC')
-  const { hasEmail, outsideEmails } = inspectEmails(foldedVisible, foldedText)
-  if (containsLink(outsideEmails)) return 'url_detected'
-  if (hasEmail || containsMobile(foldedVisible, foldedText)) return 'pii_detected'
+  const reason = reviewText(foldedVisible, foldedText)
 
-  // A list marker like ① can otherwise turn an adjacent phone into 12 digits.
-  if (!NUMBER_MARKER.test(text)) return null
-  const prefix = preserveNumberMarkers(visible)
-  const originalMarkers = text === visible ? prefix : preserveNumberMarkers(text)
-  return containsMobile(prefix, originalMarkers) ? 'pii_detected' : null
+  // NFKC can join a marker to a phone or host (①t.me becomes 1t.me).
+  // Retain those boundaries while still folding full-width text on either side.
+  if (reason === 'url_detected' || foldedText === text) return reason
+  const withMarkers = foldAroundMarkers(text)
+  if (withMarkers === foldedText) return reason
+  const prefix = visible === text ? withMarkers : foldAroundMarkers(visible)
+  return reviewText(prefix, withMarkers) ?? reason
 }
 
 export function preparePublicSubmission(

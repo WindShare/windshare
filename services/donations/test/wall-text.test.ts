@@ -68,7 +68,7 @@ describe('public wall text', () => {
       'ASP.NET/React+C#12', 'Socket.IO/Node.js', 'WindShare.app？Mac 也能用吗',
       '/Applications/WindShare.app/Contents/MacOS', 'example.net', 'example.app/download',
       'example.net/api#12', 'example.dev/theme/app.css', 'example.io/report.pdfx',
-      'example.net/docs/Node.js',
+      'example.net/docs/Node.js', 'Socket.IO/HTML', 'example.dev/index.htmlx',
     ]) {
       expect(classify(text, null), text).toEqual({ kind: 'published' })
       expect(classify(null, text), text).toEqual({ kind: 'published' })
@@ -80,6 +80,7 @@ describe('public wall text', () => {
       'https://example.app/download', 'www.socket.io/React', 'https://asp.net/React/C#12',
       'promo.example.dev', 'example.io:8080', 'Alice.Dev?ref=test', 'Ａｌｉｃｅ．Ｄｅｖ？ref=wall',
       'example.io/report.pdf', 'example.net/install.zip', 'Alice.Dev/files/Win.ZIP#v2',
+      'example.io/index.html', 'example.dev/invite.html', 'example.app/page.HTM#news',
       '下载 example.app/bin/tool.dmg。', 'example.me/更新/说明.pdf', 'example.ai/install.zip',
       'ASP.NET/React+C#12?ref=wall', 'ASP.NET/C# 和 example.com', 'Socket.IO/React t.me/channel',
     ]) {
@@ -123,6 +124,9 @@ describe('public wall text', () => {
       'alice @example. tech', 'alice @example. education', 'alice @ example. edu', 'alice @example . edu',
       'Alice @Example. Com Thanks!', 'thanks @example. edu', 'Thanks @Alice. alice@example.com',
       'Thanks @Alice. bob @example. ai', 'alice @mail. Example.edu',
+      '邮箱：alice @example. Info.', '邮箱：alice @example. Info！', 'alice @example. Online Thanks!',
+      'thanks @example. info', 'Alice @example. Net works!', 'alice @example. edu thanks!',
+      'alice @example. FR!', 'alice @example. Fr.', 'alice @example. ru thanks!', 'alice @example. unusual!',
     ]) {
       expect(preparePublicSubmission(text, null), text).toMatchObject({ displayName: text, reviewReason: 'pii_detected' })
       expect(preparePublicSubmission(null, text), text).toMatchObject({ message: text, reviewReason: 'pii_detected' })
@@ -140,6 +144,9 @@ describe('public wall text', () => {
     for (const text of [
       'Thanks @Alice. Great work!', 'Thanks @WindShare. Love it!', 'thanks @bob. well done!',
       'Thanks @Alice. Cheers.', 'Thanks @Alice. awesome', 'Thank you @Bob. So helpful!', 'Kudos @Alice. Thanks!',
+      'Thanks @Alice. I love it!', 'Thank you @Bob. You made my day!', 'Thank you @Bob. It works great!',
+      'Kudos @Alice. well done!', 'Bravo @Bob. It works!', 'Cheers @Sam. It’s great!',
+      'Thanks @Bob. I ❤️ WindShare', 'Thank you @Bob. so good!',
     ]) {
       expect(classify(null, text), text).toEqual({ kind: 'published' })
       expect(classify(text, null), text).toEqual({ kind: 'published' })
@@ -176,6 +183,19 @@ describe('public wall text', () => {
       expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     }
     expect(classify(null, 'alice@mail.www.example.com')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
+  })
+
+  it('retains link boundaries next to list markers and keeps email domains masked', () => {
+    const link = { kind: 'pending_review', reason: 'url_detected' }
+    for (const text of [
+      '①t.me/group', '①telegram.me/team', '①wa.me/12345', '①www.example.ai',
+      '①ｔ．ｍｅ/group', 'Ⓐt.me/group', 'Ⅲt.me/group', 'ⁱt.me/group',
+    ]) {
+      expect(classify(text, null), text).toEqual(link)
+      expect(classify(null, text), text).toEqual(link)
+    }
+    expect(classify(null, 'alice@example.org ①t.me/group')).toEqual(link)
+    expect(classify(null, '①alice＠www.example.org')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
   })
 
   it('checks the normalized name and message independently, preserving review reason priority', () => {
@@ -254,6 +274,7 @@ describe('public wall text', () => {
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 11), contact: '138.1234.5678', shown: '138.1234.56' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 15), contact: 'alice\n@ example . com', shown: 'alice @ example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 14), contact: 'alice @example. edu', shown: 'alice @example' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 14), contact: 'alice @example. Info!', shown: 'alice @example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 10), contact: '①③⑧①②③④⑤⑥⑦⑧', shown: '①③⑧①②③④⑤⑥⑦' },
       { prefix: '…' + '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 2), contact: 'a﹫example.net', shown: 'a' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 5) + '①', contact: '𝟙𝟛𝟠𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠', shown: '𝟙𝟛𝟠𝟙' },
