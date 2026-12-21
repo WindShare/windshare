@@ -187,10 +187,21 @@ func TestSTUNIndependentFamilyEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoints := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:1"), netip.MustParseAddrPort("192.0.2.3:1"), netip.MustParseAddrPort("[fd00::2]:1"), netip.MustParseAddrPort("[2001:db8::2]:1")}
-	checks := probeSTUN(t.Context(), testBinding{}, endpoints, pool)
-	if len(checks) != 2 || checks[0].Reason != "timeout" || checks[0].Local != "192.0.2.2" || checks[1].Local != "2001:db8::2" || checks[1].Status != Passed {
-		t.Fatal(checks)
+	v4a := netip.MustParseAddrPort("192.0.2.2:1")
+	v4b := netip.MustParseAddrPort("192.0.2.3:1")
+	ula := netip.MustParseAddrPort("[fd00::2]:1")
+	global := netip.MustParseAddrPort("[2001:db8::2]:1")
+	// A ULA on the preferred interface can outrank a global address on a VPN.
+	for _, v6 := range []struct{ first, second netip.AddrPort }{
+		{ula, global},
+		{global, ula},
+	} {
+		endpoints := []netip.AddrPort{v4a, v4b, v6.first, v6.second}
+		checks := probeSTUN(t.Context(), testBinding{}, endpoints, pool)
+		if len(checks) != 2 || checks[0].Reason != TimedOut || checks[1].Status != Passed ||
+			checks[0].Local != v4a.Addr().String() || checks[1].Local != v6.first.Addr().String() {
+			t.Fatalf("expected first socket per family from %v, got %+v", endpoints, checks)
+		}
 	}
 }
 

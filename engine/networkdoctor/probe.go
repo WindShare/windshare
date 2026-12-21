@@ -78,8 +78,8 @@ func skippedSockets(reason Reason) []Check {
 }
 
 func probeSTUN(ctx context.Context, mux hoststun.Binding, endpoints []netip.AddrPort, pool icepolicy.ICEEndpointPool) []Check {
-	// Sample one socket per family from the same bounded first attempt. Selecting
-	// twice can spend two waves' worth of distinct endpoints on a dual-stack host.
+	// Keep the first primary socket per family so probes match the reported
+	// interface preference. Both families share one STUN server budget.
 	var locals [2]netip.AddrPort
 	var ips []netip.Addr
 	for _, local := range endpoints {
@@ -87,12 +87,8 @@ func probeSTUN(ctx context.Context, mux hoststun.Binding, endpoints []netip.Addr
 		if local.Addr().Is6() {
 			slot = 1
 		}
-		if !locals[slot].IsValid() || (local.Addr().Is6() && locals[slot].Addr().IsPrivate() && !local.Addr().IsPrivate()) {
+		if !locals[slot].IsValid() {
 			locals[slot] = local
-		}
-	}
-	for _, local := range locals {
-		if local.IsValid() {
 			ips = append(ips, local.Addr())
 		}
 	}
