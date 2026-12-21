@@ -59,13 +59,16 @@ func Start[T any](parent context.Context, config Config[T]) (*Task[T], error) {
 	}
 	current.emit(Lifecycle{State: Running})
 	stopParent := context.AfterFunc(parent, func() {
-		// A deadline stops execution without withdrawing the user's intent.
-		// Keep the same lifecycle reason while exposing the cause to the runner.
-		if errors.Is(parent.Err(), context.DeadlineExceeded) || errors.Is(context.Cause(parent), context.DeadlineExceeded) {
+		// A runner may need to distinguish a direct user decision from an
+		// interrupted caller even when both settle as Cancelled.
+		switch cause := context.Cause(parent); {
+		case errors.Is(parent.Err(), context.DeadlineExceeded), errors.Is(cause, context.DeadlineExceeded):
 			current.stop(Cancelled, context.DeadlineExceeded)
-			return
+		case errors.Is(cause, ErrUserCancelled):
+			current.stop(Cancelled, ErrUserCancelled)
+		default:
+			current.Stop(Reason(parent))
 		}
-		current.Stop(Reason(parent))
 	})
 	control := Control{
 		ID: config.ID, Now: config.Now, Random: config.Random, Emit: current.emit, Diagnostics: config.Diagnostics,

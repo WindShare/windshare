@@ -84,9 +84,9 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 				if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
 					t.Fatal(err)
 				}
-				if tc.wantErr == ErrExpired || tc.cancel {
+				if tc.awaitApproval {
 					if store.saved.onlyInstallation() != nil {
-						t.Fatal("expired or cancelled setup still blocks new installations")
+						t.Fatal("interrupted browser approval left an installation")
 					}
 					return
 				}

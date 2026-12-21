@@ -50,7 +50,7 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 - For browser pairing without a terminal prompt, pass `--trust-console https://console.example.com`. The origin including port must match even on retries or after prior approval. `--no-browser` leaves the approval link for you to open.
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.
-- Ctrl+C cancels active pairing. `relay cleanup <url>` retries revocations without cancelling a newer installation. If records are unreadable, check the relay consoles for unused credentials.
+- Ctrl+C abandons active pairing. SIGHUP and SIGTERM preserve a claimed key for the next attempt. `relay cleanup <url>` retries revocations without cancelling a newer installation. If records are unreadable, check the relay consoles for unused credentials.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`). This invalidates unfinished pairings.
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
 

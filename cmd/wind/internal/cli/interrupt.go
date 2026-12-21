@@ -6,6 +6,8 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+
+	"github.com/windshare/windshare/engine"
 )
 
 const (
@@ -41,8 +43,8 @@ func runCLIWithInterruptEscalation(
 	forceExit func(int),
 	run func(context.Context) int,
 ) int {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 
 	finished := make(chan struct{})
 	monitorDone := make(chan struct{})
@@ -74,7 +76,13 @@ func runCLIWithInterruptEscalation(
 				}
 				interruptReceived = interruptReceived || request == os.Interrupt
 				stateMu.Unlock()
-				cancel()
+				// Only Ctrl+C targets the command itself. The first signal fixes
+				// the cause even if the terminal closes during settlement.
+				if request == os.Interrupt {
+					cancel(engine.ErrUserCancelled)
+				} else {
+					cancel(nil)
+				}
 			}
 		}
 	}()

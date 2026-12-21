@@ -407,7 +407,7 @@ func (a *Application) cancelSetupRequest(id string) error {
 		}
 		return errors.New("relay setup not found")
 	}
-	a.stopSetupLocked(context.Canceled)
+	a.stopSetupLocked(engine.ErrUserCancelled)
 	return nil
 }
 

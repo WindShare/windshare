@@ -20,6 +20,10 @@ type TaskSettlement = task.Settlement
 type TaskCompletion[T any] = task.Completion[T]
 type TaskResult[T any] = task.Result[T]
 
+// ErrUserCancelled is a context cause for a user explicitly cancelling the
+// current operation. Stopping a parent workflow must not imply that intent.
+var ErrUserCancelled = task.ErrUserCancelled
+
 // ErrApplicationClosed lets a host signal shutdown before it receives a task handle.
 var ErrApplicationClosed = task.ErrApplicationClosed
 

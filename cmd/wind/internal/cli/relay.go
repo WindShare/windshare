@@ -433,7 +433,7 @@ func (app *App) writeRelaySetupHint(ctx context.Context, address string, err err
 		app.writeCompleteLine("Resume with %s, or run %s to abandon this installation before switching access.", relayActionCommand("add", arg), relayActionCommand("cancel", arg))
 		return
 	}
-	if _, ok := errors.AsType[*relaysetup.InterruptedInstallation](err); ok && ctx.Err() == nil {
+	if _, ok := errors.AsType[*relaysetup.InterruptedInstallation](err); ok {
 		app.writeCompleteLine("Repeat the command to resume. To abandon this installation, run %s", relayActionCommand("cancel", relayURLCommandArg(address, hostShellIsWindows())))
 		return
 	}

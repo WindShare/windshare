@@ -6,14 +6,16 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/windshare/windshare/engine/internal/task"
 )
 
 func TestPreviousCallerCannotAbandonResumedInstallation(t *testing.T) {
 	p := pendingCredential(time.Now()).onlyInstallation()
 	store := setupFile(t, p)
 	input := Request{URL: p.RelayURL, Operation: AddProfile, DeviceName: "Laptop"}
-	old, stop := context.WithCancel(t.Context())
-	defer stop()
+	old, stop := context.WithCancelCause(t.Context())
+	defer stop(nil)
 	started, joined := make(chan struct{}), make(chan error, 1)
 	cancellations := 0
 	deps := Dependencies{Store: store}
@@ -43,7 +45,7 @@ func TestPreviousCallerCannotAbandonResumedInstallation(t *testing.T) {
 		if req.URL.Path != "/api/enrollments/installed" {
 			t.Fatal(req.URL)
 		}
-		stop()
+		stop(task.ErrUserCancelled)
 		if err := <-joined; !errors.Is(err, context.Canceled) {
 			t.Fatalf("old caller: %v", err)
 		}
@@ -59,25 +61,86 @@ func TestPreviousCallerCannotAbandonResumedInstallation(t *testing.T) {
 	}
 }
 
-func TestConfirmationDeadlinePreservesClaim(t *testing.T) {
-	p := pendingCredential(time.Now()).onlyInstallation()
-	store := setupFile(t, p)
-	ctx, cancel := context.WithCancelCause(t.Context())
-	defer cancel(nil)
-	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Path != "/api/enrollments/installed" {
-			t.Fatal(req.URL)
-		}
-		cancel(context.DeadlineExceeded)
-		return nil, req.Context().Err()
-	})})
-	_, err := service.Run(ctx, Request{URL: p.RelayURL, Operation: AddProfile}, nil)
-	if _, ok := errors.AsType[*InterruptedInstallation](err); !ok {
-		t.Fatalf("missing interrupted installation: %v", err)
+func TestInterruptionDuringClaimHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rejection error
+	}{
+		{"caller stopped", nil},
+		{"import before shutdown", ErrSettingsChanged},
+		{"guest selected", errGuestSelected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pending := approvalFixture(time.Now())
+			pending.GuestAvailable = true
+			store := &memoryStore{saved: prior()}
+			ctx, interrupt := context.WithCancel(t.Context())
+			defer interrupt()
+			var guest func() bool
+			var dismissed bool
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/api/enrollments/cancel":
+					dismissed = true
+					return response(http.StatusOK, struct{}{})
+				case "/api/enrollments/claim":
+					// The relay replied just as the caller stopped waiting.
+					switch tc.rejection {
+					case ErrSettingsChanged:
+						store.saved.importID = "new-import"
+						interrupt()
+					case errGuestSelected:
+						if guest == nil || !guest() {
+							t.Fatal("guest selection was unavailable")
+						}
+					default:
+						interrupt()
+					}
+					return response(http.StatusOK, credentialResponse{ID: "device", AccessKey: "fixture-key"})
+				default:
+					t.Fatal("interrupted claim must not activate", req.URL)
+					return nil, nil
+				}
+			})})
+			_, err := service.finishApproval(ctx, pending, func(p Progress) {
+				if p.Approval != nil {
+					guest = p.Approval.ConnectAsGuest
+				}
+			})
+			claimed := store.saved.installationFor(pending.RelayURL)
+			if tc.rejection != nil {
+				if !errors.Is(err, tc.rejection) || claimed != nil || !dismissed {
+					t.Fatalf("superseded claim survived: dismissed=%v err=%v", dismissed, err)
+				}
+			} else if _, ok := errors.AsType[*InterruptedInstallation](err); !ok || claimed == nil || claimed.Credential.ID != "device" || dismissed {
+				t.Fatalf("interruption lost the claim: dismissed=%v err=%v", dismissed, err)
+			}
+		})
 	}
-	after, err := store.Load()
-	if err != nil || !unchangedAfterResume(p, after.installationFor(p.RelayURL)) {
-		t.Fatalf("deadline discarded approval: %v", err)
+}
+
+func TestInterruptedConfirmationPreservesClaim(t *testing.T) {
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, task.ErrCancelled, task.ErrShareStopped} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			store := &memoryStore{saved: pendingCredential(time.Now())}
+			p := store.saved.onlyInstallation()
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != "/api/enrollments/installed" {
+					t.Fatal(req.URL)
+				}
+				cancel(cause)
+				return nil, req.Context().Err()
+			})})
+			_, err := service.Run(ctx, Request{URL: p.RelayURL, Operation: AddProfile}, nil)
+			if _, ok := errors.AsType[*InterruptedInstallation](err); !ok {
+				t.Fatalf("missing interrupted installation: %v", err)
+			}
+			if !unchangedAfterResume(p, store.saved.installationFor(p.RelayURL)) || len(store.saved.revocations) != 0 {
+				t.Fatal("interruption discarded approval")
+			}
+		})
 	}
 }
 

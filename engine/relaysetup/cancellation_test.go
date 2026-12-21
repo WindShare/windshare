@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -106,14 +107,14 @@ func TestFailedLocalAbandonmentDoesNotSendCancellation(t *testing.T) {
 func TestCancelDuringActivationCannotResumeAndNextKeyImportCleansUp(t *testing.T) {
 	pending := pendingCredential(time.Now()).onlyInstallation()
 	store := setupFile(t, pending)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
 	activations, cancellations := 0, 0
 	deps := Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
 		case "/api/enrollments/installed":
 			activations++
-			cancel()
+			cancel(task.ErrUserCancelled)
 			return nil, req.Context().Err()
 		case "/api/enrollments/cancel":
 			cancellations++

@@ -39,10 +39,15 @@ func (run *Service) awaitCredential(ctx context.Context, pending *browserPairing
 	default:
 		return nil, errors.New("invalid enrollment credential role")
 	}
-	// Fence concurrent edits and persist the credential before the first
-	// request that can activate it, never while the browser is still open.
+	// Preserve a complete claim across shutdown before any request can
+	// activate it. Only the bounded local write outlives the caller.
 	claimed := &installationRecord{installTarget: pending.installTarget, EnrollmentID: approval.ID, Credential: credential(issued)}
-	_, err = run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+	handoff, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	_, err = run.dependencies.Store.Update(handoff, func(current *Snapshot) error {
+		if errors.Is(context.Cause(ctx), errGuestSelected) {
+			return context.Canceled
+		}
 		if current.relayRevision(claimed.RelayURL) != claimed.RelayRevision {
 			return ErrSettingsChanged
 		}

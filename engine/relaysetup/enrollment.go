@@ -63,11 +63,11 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, pr
 		if resultErr == nil {
 			return
 		}
-		// Shutdown and deadlines detach the caller. Only a deliberate cancellation
-		// withdraws the user's approval while the acknowledgement is outstanding.
+		// A share can stop while its relay is being configured. Only a
+		// cancellation directed at pairing withdraws the user's approval.
 		cause := context.Cause(ctx)
-		withdrawn := errors.Is(cause, context.Canceled) || errors.Is(cause, task.ErrCancelled) || errors.Is(cause, task.ErrShareStopped)
-		if withdrawn || errors.Is(resultErr, ErrSettingsChanged) || errors.Is(resultErr, ErrExpired) || errors.Is(resultErr, ErrDenied) {
+		invalid := errors.Is(resultErr, ErrSettingsChanged) || errors.Is(resultErr, ErrExpired) || errors.Is(resultErr, ErrDenied)
+		if invalid || errors.Is(cause, task.ErrUserCancelled) {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 			defer cancel()
 			if err := run.abandon(cleanup, pending); err != nil && !errors.Is(err, ErrSetupSuperseded) {
