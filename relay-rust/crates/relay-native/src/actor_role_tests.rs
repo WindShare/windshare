@@ -277,6 +277,69 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
 }
 
 #[tokio::test]
+async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let at = fixture.now(true);
+    // Keep host and source limits out of the way so only this share can refuse.
+    let limits = ConnectionLimits::default();
+    let capacity = Capacity::new(
+        ConnectionLimits {
+            controls_per_source: limits.controls,
+            ..limits
+        },
+        crate::config::CONNECTION_ATTEMPTS,
+        at,
+    )
+    .unwrap();
+    let slots = crate::config::limits().handshakes.concurrent as u64;
+    with_role_actor(
+        Runtime::default(),
+        &fixture,
+        at,
+        vec![fixture.seed(true)],
+        async |harness| {
+            let mut visitors = Vec::new();
+            for id in 1..=slots {
+                visitors.push(
+                    harness
+                        .connect(&capacity, id, share, CapacityTier::Standard, at)
+                        .await,
+                );
+            }
+            let refused = slots + 1;
+            let (_, mut writer, closure) = harness
+                .connect(&capacity, refused, share, CapacityTier::Owner, at)
+                .await;
+            assert_refused(
+                &mut writer,
+                ErrorFrame::Admission(crate::config::ADMISSION_RETRY),
+            )
+            .await;
+            assert_eq!(*closure.borrow(), Closure::Refuse);
+            assert_eq!(harness.node.snapshot().admission_refusals, 1);
+
+            drop(visitors.pop());
+            harness
+                .tx
+                .send(Event::Closed(
+                    reference(slots),
+                    tokio::sync::oneshot::channel().0,
+                ))
+                .await
+                .unwrap();
+            let retry = refused + 1;
+            let (_, mut writer, _) = harness
+                .connect(&capacity, retry, share, CapacityTier::Owner, at)
+                .await;
+            harness.send(retry, fixture.bytes("stopInitB64")).await;
+            assert_eq!(read(&mut writer).await, fixture.bytes("stopChallengeB64"));
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn join_session_install_refusal_uses_fast_refusal_close() {
     let fixture = Fixture::new();
     let share = fixture.identity().share;

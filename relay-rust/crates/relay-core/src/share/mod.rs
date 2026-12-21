@@ -122,13 +122,7 @@ impl<O: Observer> ShareRelay<O> {
         gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
         match input {
-            Input::Connected(connection) => {
-                let result = self.connect(connection, now);
-                if result.is_err() && self.generations.connection(&connection).is_none() {
-                    step.outputs.push(Output::Close(connection));
-                }
-                result
-            }
+            Input::Connected(connection) => self.connect(connection, now, step),
             Input::Register(authorization) => self.register(authorization, now, step, gate),
             Input::Unsupported(connection) => {
                 Self::send(
