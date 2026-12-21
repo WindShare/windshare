@@ -151,6 +151,87 @@ func TestPCPServerSkipsDelayOnHardFailure(t *testing.T) {
 	}
 }
 
+func TestPCPServerPromotesLiveAlternate(t *testing.T) {
+	const slowReply = 850 * time.Millisecond
+	for _, tc := range []struct {
+		name        string
+		rejectAfter time.Duration
+	}{
+		{"before stagger", 490 * time.Millisecond},
+		{"after stagger", 510 * time.Millisecond},
+		{"near next stagger", 950 * time.Millisecond},
+		{"preferred silent", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := provisionedPCP(t, 3)
+				start := time.Now()
+				var bSends int
+				var bStart, cStart time.Duration
+				p.fallback.Exchange = func(ctx context.Context, _ netip.Addr, dst netip.AddrPort, body []byte) ([]byte, error) {
+					switch dst.Addr().As4()[3] {
+					case 1:
+						if tc.rejectAfter > 0 {
+							time.Sleep(tc.rejectAfter)
+							return nil, r.ErrUnavailable
+						}
+					case 2:
+						bSends++
+						bStart = time.Since(start)
+						return delayedPCPResponse(ctx, body, slowReply)
+					case 3:
+						cStart = time.Since(start)
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				lease, err := p.Create(t.Context(), request())
+				elapsed := time.Since(start)
+				if bSends != 1 || cStart <= bStart {
+					t.Fatalf("B sent %d times, B started at %v, C at %v", bSends, bStart, cStart)
+				}
+				if tc.rejectAfter == 0 {
+					// A still owns the preferred slot. B and C share the rest.
+					wantC := pcpAlternateDelay + (r.DefaultOperationTimeout-pcpAlternateDelay)/2
+					if bStart != pcpAlternateDelay || cStart != wantC || elapsed != r.DefaultOperationTimeout || !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("B=%v C=%v elapsed=%v err=%v", bStart, cStart, elapsed, err)
+					}
+					return
+				}
+				if bStart != min(tc.rejectAfter, pcpAlternateDelay) || cStart != bStart+pcpAlternateDelay {
+					t.Fatalf("promotion changed the stagger: B=%v C=%v", bStart, cStart)
+				}
+				if elapsed != bStart+slowReply || err != nil || lease.GatewayID != provisionedServer(2).String() {
+					t.Fatalf("B=%v winner=%s elapsed=%v err=%v", bStart, lease.GatewayID, elapsed, err)
+				}
+			})
+		})
+	}
+}
+
+func TestPCPServerAcceptsGrantDuringRotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := provisionedPCP(t, 3)
+		p.fallback.Exchange = func(ctx context.Context, _ netip.Addr, dst netip.AddrPort, body []byte) ([]byte, error) {
+			switch dst.Addr().As4()[3] {
+			case 2:
+				// The socket has already read a valid reply when the scheduler
+				// cancels the alternate to make room for the next address.
+				<-ctx.Done()
+				return pcpResponse(body), nil
+			case 3:
+				t.Error("started a third probe despite a confirmed grant")
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		lease, err := p.Create(t.Context(), request())
+		if err != nil || lease.GatewayID != provisionedServer(2).String() {
+			t.Fatalf("winner=%s err=%v", lease.GatewayID, err)
+		}
+	})
+}
+
 func TestPCPServerOwnsOneMapping(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

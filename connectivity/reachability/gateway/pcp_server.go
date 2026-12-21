@@ -37,8 +37,8 @@ func pcpSlot(ctx context.Context, remaining int) time.Duration {
 	return max(pcpMinReplyTime, pcpTimeLeft(ctx)/time.Duration(remaining))
 }
 
-// Reserve time for later independent servers, or for the remaining serial
-// alternates. The preferred socket always has the entire server window.
+// Independent servers cannot share a mapping, so reserve a separate window
+// for each one before scheduling its addresses.
 func pcpShare(ctx context.Context, remaining int) (context.Context, context.CancelFunc) {
 	if remaining == 1 {
 		return ctx, func() {}
@@ -80,79 +80,138 @@ func (p *discoveredPCP) createFrom(ctx context.Context, request r.Request, serve
 	return r.Lease{}, r.ErrUnavailable
 }
 
-// The preferred address and one sequential chain of alternates are the
-// only possible concurrent senders. Join both before returning authority:
-// a late second grant is the same mapping and must never delete the winner.
+// A probe owns its socket until it completes or the scheduler retires it.
+// Both roles use the server deadline. Only the scheduler knows whether the
+// alternate still needs to yield its slot to another address.
+type pcpAddressProbe struct {
+	client    PCP
+	done      <-chan pcpResult
+	cancel    context.CancelFunc
+	staggerAt time.Time
+	rotateAt  time.Time
+}
+
+func (probe pcpAddressProbe) stop() pcpResult {
+	probe.cancel()
+	return <-probe.done
+}
+
+type pcpServerProbes struct {
+	client    PCP
+	request   r.Request
+	previous  r.Lease
+	addresses []netip.Addr
+	next      int
+
+	preferred, alternate pcpAddressProbe
+}
+
+func (s *pcpServerProbes) canStart(ctx context.Context) bool {
+	return s.next < len(s.addresses) && ctx.Err() == nil && pcpTimeLeft(ctx) >= pcpMinReplyTime
+}
+
+func (s *pcpServerProbes) startNext(ctx context.Context) pcpAddressProbe {
+	client := s.client
+	client.Server = netip.AddrPortFrom(s.addresses[s.next], controlPort)
+	if s.next > 0 {
+		client.trace(s.request, "pcp-alternate", nil)
+	}
+	now := time.Now()
+	slot := pcpSlot(ctx, len(s.addresses)-s.next)
+	s.next++
+	work, cancel := context.WithCancel(ctx)
+	done := make(chan pcpResult, 1)
+	go func() {
+		result := client.attempt(work, s.request, s.previous)
+		cancel()
+		done <- result
+	}()
+	return pcpAddressProbe{
+		client:    client,
+		done:      done,
+		cancel:    cancel,
+		staggerAt: now.Add(min(pcpAlternateDelay, slot)),
+		rotateAt:  now.Add(slot),
+	}
+}
+
+func (s *pcpServerProbes) nextWake(ctx context.Context) <-chan time.Time {
+	if !s.canStart(ctx) {
+		return nil
+	}
+	if s.alternate.done != nil {
+		return time.After(time.Until(s.alternate.rotateAt))
+	}
+	return time.After(time.Until(s.preferred.staggerAt))
+}
+
+// A completed probe leaves at most one listener, always in the preferred slot.
+func (s *pcpServerProbes) wait(ctx context.Context) pcpResult {
+	for {
+		select {
+		case result := <-s.preferred.done:
+			// Promotion preserves the in-flight MAP and measures the next
+			// stagger from its original send, even after a late rejection.
+			s.preferred, s.alternate = s.alternate, pcpAddressProbe{}
+			if result.err != nil && s.preferred.done != nil && ctx.Err() == nil {
+				s.preferred.client.trace(s.request, "pcp-alternate-promoted", nil)
+			}
+			return result
+		case result := <-s.alternate.done:
+			s.alternate = pcpAddressProbe{}
+			return result
+		case <-s.nextWake(ctx):
+			if !s.canStart(ctx) {
+				continue
+			}
+			if s.alternate.done == nil {
+				s.alternate = s.startNext(ctx)
+				continue
+			}
+			// Cancellation may race a grant already read from the socket.
+			result := s.alternate.stop()
+			s.alternate = pcpAddressProbe{}
+			if errors.Is(result.err, context.Canceled) && ctx.Err() == nil {
+				result.client.trace(s.request, "pcp-alternate-expired", nil)
+				continue
+			}
+			return result
+		}
+	}
+}
+
 func (p PCP) probeServer(ctx context.Context, request r.Request, token pcpToken, addresses []netip.Addr) pcpResult {
-	p.Server = netip.AddrPortFrom(addresses[0], controlPort)
 	previous := r.Lease{Token: token}
 	if len(addresses) == 1 || pcpTimeLeft(ctx) < pcpMinReplyTime {
+		p.Server = netip.AddrPortFrom(addresses[0], controlPort)
 		return p.attempt(ctx, request, previous)
 	}
 
-	work, cancel := context.WithCancel(ctx)
-	defer cancel()
-	results := make(chan pcpResult, 2)
-	best := pcpResult{client: p, err: r.ErrUnavailable}
-	for len(addresses) > 1 {
-		go func(primary PCP) { results <- primary.attempt(work, request, previous) }(p)
-		timer := time.NewTimer(min(pcpAlternateDelay, pcpSlot(ctx, len(addresses))))
-		select {
-		case primary := <-results:
-			timer.Stop()
-			best = best.preferSuccess(primary)
-			if primary.err == nil || ctx.Err() != nil || pcpTimeLeft(ctx) < pcpMinReplyTime {
-				return best
-			}
-			// No other socket is listening yet. The next address can use
-			// the remaining server window without delaying later alternates.
-			p.trace(request, "pcp-candidate-failed", primary.err)
-			addresses = addresses[1:]
-			p.Server = netip.AddrPortFrom(addresses[0], controlPort)
-			p.trace(request, "pcp-alternate", nil)
-		case <-timer.C:
-			go func() { results <- p.alternates(work, request, previous, addresses[1:]) }()
-			first := <-results
-			if first.err == nil {
-				cancel()
-			}
-			second := <-results
-			return best.preferSuccess(first).preferSuccess(second)
-		}
-	}
-	return best.preferSuccess(p.attempt(work, request, previous))
-}
-
-func (p PCP) alternates(ctx context.Context, request r.Request, previous r.Lease, addresses []netip.Addr) pcpResult {
-	best := pcpResult{client: p, err: r.ErrUnavailable}
-	for i, address := range addresses {
-		if ctx.Err() != nil || pcpTimeLeft(ctx) < pcpMinReplyTime {
-			break
-		}
-		p.Server = netip.AddrPortFrom(address, controlPort)
-		p.trace(request, "pcp-alternate", nil)
-		attempt, cancel := pcpShare(ctx, len(addresses)-i)
-		result := p.attempt(attempt, request, previous)
-		cancel()
+	probes := pcpServerProbes{client: p, request: request, previous: previous, addresses: addresses}
+	probes.preferred = probes.startNext(ctx)
+	var failure pcpResult
+	for {
+		result := probes.wait(ctx)
 		if result.err == nil {
+			// Both addresses refer to one mapping. Join the other probe
+			// before returning the winner, without revoking a second grant.
+			if probes.preferred.done != nil {
+				probes.preferred.stop()
+			}
 			return result
 		}
-		if ctx.Err() == nil {
-			p.trace(request, "pcp-candidate-failed", result.err)
+		// Keep one confirmed grant for cleanup if no address succeeds.
+		if !errors.Is(failure.err, errUnusablePCPMapping) {
+			failure = result
 		}
-		best = best.preferSuccess(result)
+		if ctx.Err() == nil {
+			result.client.trace(request, "pcp-candidate-failed", result.err)
+		}
+		if probes.preferred.done == nil {
+			if !probes.canStart(ctx) {
+				return failure
+			}
+			probes.preferred = probes.startNext(ctx)
+		}
 	}
-	return best
-}
-
-// If nobody can supply a usable lease, retain one confirmed grant for
-// revocation. A timeout or malformed datagram alone never authorizes deletion.
-func (first pcpResult) preferSuccess(other pcpResult) pcpResult {
-	if first.err == nil {
-		return first
-	}
-	if other.err != nil && errors.Is(first.err, errUnusablePCPMapping) {
-		return first
-	}
-	return other
 }
