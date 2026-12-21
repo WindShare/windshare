@@ -83,7 +83,8 @@ func TestLinuxRoutesSkipsMissingOIFAndUnsupportedFamilies(t *testing.T) {
 		),
 	}
 
-	got, err := linuxRoutes(messages, linuxActiveInterfaces(interfaces), nil, nil)
+	state, err := linuxNetworkState(t.Context(), messages, linuxActiveInterfaces(interfaces), nil, nil)
+	got := state.Routes
 	if err != nil {
 		t.Fatalf("linuxRoutes error: %v", err)
 	}
@@ -138,8 +139,9 @@ func TestLinuxRouteEligibility(t *testing.T) {
 			message := testNetlinkRouteMessageWithOpts(syscall.AF_INET, tc.opts, testNetlinkAttrUint32(syscall.RTA_OIF, tc.index), tc.extra)
 			addresses := []Address{address("192.0.2.10", 2)}
 			calls := 0
-			lookup := func(netip.Addr) (linuxDefaultRoute, bool) { calls++; return linuxDefaultRoute{}, false }
-			got, err := linuxRoutes([]syscall.NetlinkMessage{message}, active, addresses, lookup)
+			lookup := func(netip.Addr, netip.Addr) (linuxDefaultRoute, error) { calls++; return linuxDefaultRoute{}, nil }
+			state, err := linuxNetworkState(t.Context(), []syscall.NetlinkMessage{message}, active, addresses, lookup)
+			got := state.Routes
 			if err != nil || (len(got) == 1) != tc.want || (tc.want && calls != 0) {
 				t.Fatalf("routes=%v err=%v lookups=%d", got, err, calls)
 			}

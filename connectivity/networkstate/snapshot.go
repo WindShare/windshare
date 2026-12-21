@@ -28,35 +28,19 @@ type Address struct {
 	ValidUntil     time.Time
 }
 
-// Route is a default egress. Source is set only when the OS confirmed
-// that egress for a particular local address on a policy-routed interface.
-type Route struct {
-	Source         netip.Addr
-	InterfaceIndex int
-	Gateway        netip.Addr
-	Family         int
-	Metric         uint32
-}
-
-func (r Route) AppliesTo(index int, ip netip.Addr) bool {
-	return r.InterfaceIndex == index && (!r.Source.IsValid() || r.Source == ip) &&
-		((r.Family == 4 && ip.Is4()) || (r.Family == 6 && ip.Is6()))
-}
-
-// Preference keeps every general default ahead of source-bound alternatives.
-// The full metric range remains available within either group.
-func (r Route) Preference() uint64 {
-	const sourceBound = 1 << 32
-	if r.Source.IsValid() {
-		return sourceBound + uint64(r.Metric)
-	}
-	return uint64(r.Metric)
+type localAddress struct {
+	index int
+	ip    netip.Addr
 }
 
 type State struct {
 	Addresses      []Address
 	Routes         []Route
 	ResumeSequence uint64
+
+	// An inconclusive policy lookup may keep a local ICE candidate, but
+	// grants no router, default-route status or interface priority.
+	unconfirmedIPv6 map[localAddress]struct{}
 }
 type Snapshot struct {
 	generation uint64
@@ -76,24 +60,11 @@ func (s Snapshot) LocalAddresses() []netip.Addr {
 func normalize(state State, now time.Time) State {
 	result := State{
 		ResumeSequence: state.ResumeSequence,
-		Routes:         normalizeRoutes(state.Routes),
 	}
 	for _, a := range state.Addresses {
 		a.IP = a.IP.Unmap()
 		if !a.IP.IsValid() || a.IP.IsUnspecified() || a.IP.IsLoopback() || a.IP.IsMulticast() || a.Tentative || a.Deprecated || (!a.ValidUntil.IsZero() && !now.Before(a.ValidUntil)) || (!a.PreferredUntil.IsZero() && !now.Before(a.PreferredUntil)) {
 			continue
-		}
-		if a.IP.Is6() && a.IP.IsGlobalUnicast() && !a.IP.IsPrivate() {
-			routed := false
-			for _, route := range result.Routes {
-				if route.AppliesTo(a.InterfaceIndex, a.IP) {
-					routed = true
-					break
-				}
-			}
-			if !routed {
-				continue
-			}
 		}
 		result.Addresses = append(result.Addresses, a)
 	}
@@ -104,47 +75,17 @@ func normalize(state State, now time.Time) State {
 		return a.IP.Compare(b.IP)
 	})
 	result.Addresses = slices.Compact(result.Addresses)
-	// A source can expire between the routing dump and normalization. Its
-	// router must leave the generation with it, even if the NIC stays up.
-	result.Routes = slices.DeleteFunc(result.Routes, func(r Route) bool {
-		return r.Source.IsValid() && !slices.ContainsFunc(result.Addresses, func(a Address) bool {
+	result.Routes = normalizeRoutes(state.Routes, result.Addresses)
+	result.Addresses = slices.DeleteFunc(result.Addresses, func(a Address) bool {
+		if !a.IP.Is6() || !a.IP.IsGlobalUnicast() || a.IP.IsPrivate() {
+			return false
+		}
+		_, uncertain := state.unconfirmedIPv6[localAddress{a.InterfaceIndex, a.IP}]
+		return !uncertain && !slices.ContainsFunc(result.Routes, func(r Route) bool {
 			return r.AppliesTo(a.InterfaceIndex, a.IP)
 		})
 	})
 	return result
-}
-
-func normalizeRoutes(routes []Route) []Route {
-	if len(routes) == 0 {
-		return nil
-	}
-	normalized := make([]Route, 0, len(routes))
-	for _, route := range routes {
-		// Routes without a valid egress interface or IP family (such as Linux
-		// ECMP routes without RTA_OIF) cannot bind addresses or gateways.
-		if route.InterfaceIndex <= 0 || (route.Family != 4 && route.Family != 6) {
-			continue
-		}
-		route.Source = route.Source.Unmap()
-		route.Gateway = route.Gateway.Unmap()
-		normalized = append(normalized, route)
-	}
-	if len(normalized) == 0 {
-		return nil
-	}
-	slices.SortFunc(normalized, func(a, b Route) int {
-		if n := cmp.Compare(a.Family, b.Family); n != 0 {
-			return n
-		}
-		if n := cmp.Compare(a.Preference(), b.Preference()); n != 0 {
-			return n
-		}
-		if n := cmp.Compare(a.InterfaceIndex, b.InterfaceIndex); n != 0 {
-			return n
-		}
-		return cmp.Or(a.Gateway.Compare(b.Gateway), a.Source.Compare(b.Source))
-	})
-	return slices.Compact(normalized)
 }
 
 // Lifetimes count down in OS snapshots; only suitability transitions invalidate

@@ -16,6 +16,7 @@ import (
 const pcpMapLength = 60
 
 type PCP struct {
+	Sources  r.GatewaySources
 	Server   netip.AddrPort
 	Egress   string
 	Exchange Exchange
@@ -29,7 +30,9 @@ type pcpToken struct {
 var _ r.Selector = (*PCP)(nil)
 
 func (p *PCP) Applicable(request r.Request) bool {
-	return request.Endpoint.Egress == p.Egress && p.Server.IsValid() && request.Endpoint.Local.Addr().Is4() == p.Server.Addr().Is4()
+	local := request.Endpoint.Local.Addr()
+	return request.Endpoint.Egress == p.Egress && p.Server.IsValid() &&
+		local.Is4() == p.Server.Addr().Is4() && p.Sources.Allows(local)
 }
 
 func (p *PCP) CreationRouter() netip.Addr { return p.Server.Addr() }

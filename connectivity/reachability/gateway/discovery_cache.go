@@ -99,18 +99,22 @@ func (d *Discovery) Gateways(snapshot networkstate.Snapshot, observe func(r.Even
 		}
 		var address networkstate.Address
 		for _, candidate := range addresses {
-			if EgressID(candidate.InterfaceIndex) == pcp.Egress && candidate.IP.Is4() == pcp.Server.Addr().Is4() {
+			if EgressID(candidate.InterfaceIndex) == pcp.Egress && candidate.IP.Is4() == pcp.Server.Addr().Is4() && pcp.Sources.Allows(candidate.IP) {
 				address = candidate
 				break
 			}
 		}
-		if address.IP.IsValid() {
+		// DHCPv4 may provision IPv6 servers. A v4 router already has a
+		// matching local source and must not switch to another subnet.
+		if address.IP.Is6() {
 			for _, candidate := range addresses {
 				if candidate.InterfaceIndex == address.InterfaceIndex && candidate.IP.Is4() {
 					address = candidate
 					break
 				}
 			}
+		}
+		if address.IP.IsValid() {
 			gateways[i] = &discoveredPCP{discovery: d, key: discoveryKey{snapshot.GenerationID(), address.InterfaceIndex}, address: address, fallback: pcp}
 		}
 	}

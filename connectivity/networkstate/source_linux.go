@@ -53,11 +53,7 @@ func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	routes, err := linuxRoutes(messages, active, addresses, linuxPolicyLookup(ctx))
-	if err != nil {
-		return State{}, err
-	}
-	return State{Addresses: addresses, Routes: routes}, ctx.Err()
+	return linuxNetworkState(ctx, messages, active, addresses, linuxFIBMatch)
 }
 
 func linuxNetlinkMessages(kind int) ([]syscall.NetlinkMessage, error) {

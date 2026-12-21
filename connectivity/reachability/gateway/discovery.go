@@ -20,16 +20,11 @@ func EgressID(index int) string { return strconv.Itoa(index) }
 // must pass a concurrency-safe, non-blocking callback that does not reenter
 // Authority.
 func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway {
-	// One router can be selected by many source rules. Each protocol needs
-	// only one client per egress and router, including for IPv6 privacy IPs.
-	type router struct {
-		index   int
-		gateway netip.Addr
-	}
+	routes, addresses := snapshot.Routes(), snapshot.Addresses()
+	bindings := routerSources(routes)
 	seen := make(map[router]bool)
 	var gateways []r.Gateway
-	addresses := snapshot.Addresses()
-	for _, route := range snapshot.Routes() {
+	for _, route := range routes {
 		if !route.Gateway.IsValid() || route.Gateway.IsUnspecified() {
 			continue
 		}
@@ -38,14 +33,16 @@ func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway
 			continue
 		}
 		seen[key] = true
+		sources := bindings[key]
 		egress := EgressID(route.InterfaceIndex)
 		server := netip.AddrPortFrom(route.Gateway, controlPort)
-		gateways = append(gateways, &PCP{Server: server, Egress: egress, Observe: observe})
+		gateways = append(gateways, &PCP{Sources: sources, Server: server, Egress: egress, Observe: observe})
 		if route.Gateway.Is4() {
-			gateways = append(gateways, &NATPMP{Server: server, Egress: egress})
+			gateways = append(gateways, &NATPMP{Sources: sources, Server: server, Egress: egress})
 		}
-		if local, ok := discoverySource(addresses, route); ok {
+		if local, ok := discoverySource(addresses, route, sources); ok {
 			gateways = append(gateways, &upnp.Auto{
+				Sources:        sources,
 				Gateway:        route.Gateway,
 				Egress:         egress,
 				DiscoveryLocal: local,
@@ -56,18 +53,45 @@ func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway
 	return gateways
 }
 
+type router struct {
+	index   int
+	gateway netip.Addr
+}
+
+// The snapshot resolves overlapping routes to individual local addresses.
+// Collect the entire set before de-duplicating gateways in preference order.
+func routerSources(routes []networkstate.Route) map[router]r.GatewaySources {
+	var bindings map[router]r.GatewaySources
+	for _, route := range routes {
+		if !route.Source.IsSingleIP() || !route.Gateway.IsValid() {
+			continue
+		}
+		if bindings == nil {
+			bindings = make(map[router]r.GatewaySources)
+		}
+		key := router{route.InterfaceIndex, route.Gateway}
+		if bindings[key] == nil {
+			bindings[key] = make(r.GatewaySources)
+		}
+		bindings[key][route.Source.Addr()] = struct{}{}
+	}
+	return bindings
+}
+
 // Only an on-link router can be identified by link-scoped SSDP. A router's
 // other addresses are not evidence that they belong to this default route.
-func discoverySource(addresses []networkstate.Address, route networkstate.Route) (netip.Addr, bool) {
+func discoverySource(addresses []networkstate.Address, route networkstate.Route, sources r.GatewaySources) (netip.Addr, bool) {
 	zone := EgressID(route.InterfaceIndex)
 	for _, address := range addresses {
 		if address.InterfaceIndex != route.InterfaceIndex {
 			continue
 		}
 		ip := address.IP
-		if route.Gateway.Is4() && ip.Is4() {
+		if route.Gateway.Is4() && ip.Is4() && sources.Allows(ip) {
 			return ip, true
 		}
+		// IPv6 SSDP must bind a link-local address even when only a
+		// global source is eligible for the resulting firewall pinhole.
 		if route.Gateway.Is6() && route.Gateway.IsLinkLocalUnicast() && route.Gateway.Zone() == zone &&
 			ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() == zone {
 			return ip, true

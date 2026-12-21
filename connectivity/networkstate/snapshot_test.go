@@ -177,8 +177,8 @@ func TestScopedDefaultsExpireWithSourceAndIgnoreDumpOrder(t *testing.T) {
 	state := State{
 		Addresses: []Address{a, b},
 		Routes: []Route{
-			{InterfaceIndex: 3, Family: 6, Source: a.IP},
-			{InterfaceIndex: 3, Family: 6, Source: b.IP},
+			{InterfaceIndex: 3, Family: 6, Origin: RoutePolicy, Source: netip.PrefixFrom(a.IP, a.IP.BitLen())},
+			{InterfaceIndex: 3, Family: 6, Origin: RoutePolicy, Source: netip.PrefixFrom(b.IP, b.IP.BitLen())},
 		},
 	}
 	observer := Observer{}
@@ -188,7 +188,42 @@ func TestScopedDefaultsExpireWithSourceAndIgnoreDumpOrder(t *testing.T) {
 		t.Fatal("route dump order changed generation")
 	}
 	snap, changed := observer.Observe(state, now.Add(time.Minute))
-	if !changed || !slices.Equal(snap.LocalAddresses(), []netip.Addr{b.IP}) || len(snap.Routes()) != 1 || snap.Routes()[0].Source != b.IP {
+	if !changed || !slices.Equal(snap.LocalAddresses(), []netip.Addr{b.IP}) || len(snap.Routes()) != 1 || snap.Routes()[0].Source.Addr() != b.IP {
 		t.Fatalf("expired source retained: %+v", snap)
+	}
+}
+
+func TestOverlappingDefaultsResolveBeforeGatewaySelection(t *testing.T) {
+	a, b, c := address("2001:db8:1::2", 7), address("2001:db8:1::3", 7), address("2001:db8:2::2", 7)
+	host := netip.PrefixFrom(a.IP, a.IP.BitLen())
+	subnet := netip.MustParsePrefix("2001:db8:1::/64")
+	routes := []Route{
+		{InterfaceIndex: 7, Family: 6, Source: host, Metric: 1},
+		{InterfaceIndex: 7, Family: 6, Source: subnet, Metric: 20},
+		{InterfaceIndex: 7, Family: 6, Metric: 10},
+		{InterfaceIndex: 7, Family: 6, Source: host, Origin: RoutePolicy, Metric: 40},
+		{InterfaceIndex: 7, Family: 6, Source: subnet, Metric: 30},
+	}
+	observer := Observer{}
+	state := State{Addresses: []Address{a, b, c}, Routes: routes}
+	now := time.Unix(1000, 0)
+	snap, _ := observer.Observe(state, now)
+	for _, tc := range []struct {
+		ip      netip.Addr
+		metrics []uint32
+	}{{a.IP, []uint32{40}}, {b.IP, []uint32{20, 30}}, {c.IP, []uint32{10}}} {
+		var got []uint32
+		for _, r := range snap.Routes() {
+			if r.AppliesTo(7, tc.ip) {
+				got = append(got, r.Metric)
+			}
+		}
+		if !slices.Equal(got, tc.metrics) {
+			t.Fatalf("%v routes %v, want %v", tc.ip, got, tc.metrics)
+		}
+	}
+	slices.Reverse(routes)
+	if _, changed := observer.Observe(state, now); changed {
+		t.Fatal("dump order changed route ownership")
 	}
 }

@@ -4,6 +4,7 @@ package networkstate
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
@@ -29,18 +30,25 @@ func TestLinuxPolicyRoutesFollowBoundSources(t *testing.T) {
 	observe := func(messages ...syscall.NetlinkMessage) Snapshot {
 		t.Helper()
 		addresses := []Address{source, other, primary, address("fe80::5%3", 3)}
-		calls := 0
-		routes, err := linuxRoutes(messages, active, addresses, func(ip netip.Addr) (linuxDefaultRoute, bool) {
-			calls++
+		calls := make(map[netip.Addr]int)
+		state, err := linuxNetworkState(t.Context(), messages, active, addresses, func(ip, _ netip.Addr) (linuxDefaultRoute, error) {
+			calls[ip]++
 			if ip != source.IP && ip != other.IP {
 				t.Fatalf("unrelated lookup for %v", ip)
 			}
-			return selected, ip == source.IP
+			if ip == source.IP {
+				return selected, nil
+			}
+			return linuxDefaultRoute{}, nil
 		})
-		if err != nil || calls != 2 {
-			t.Fatalf("routes=%v err=%v lookups=%d", routes, err, calls)
+		wantCalls := 1
+		if selected.table != 51820 {
+			wantCalls = len(linuxLookupIPv6)
 		}
-		snap, _ := observer.Observe(State{Addresses: addresses, Routes: routes}, time.Unix(1000, 0))
+		if err != nil || calls[source.IP] != wantCalls || calls[other.IP] != len(linuxLookupIPv6) {
+			t.Fatalf("routes=%v err=%v lookups=%v", state.Routes, err, calls)
+		}
+		snap, _ := observer.Observe(state, time.Unix(1000, 0))
 		return snap
 	}
 
@@ -53,7 +61,8 @@ func TestLinuxPolicyRoutesFollowBoundSources(t *testing.T) {
 		t.Fatalf("mixed addresses: %v", mixed.LocalAddresses())
 	}
 	wantPolicy := selected.Route
-	wantPolicy.Source = source.IP
+	wantPolicy.Source = netip.PrefixFrom(source.IP, source.IP.BitLen())
+	wantPolicy.Origin = RoutePolicy
 	if got := mixed.Routes(); len(got) != 2 || got[0].InterfaceIndex != 2 || got[1] != wantPolicy {
 		t.Fatalf("mixed defaults: %v", got)
 	}
@@ -73,11 +82,11 @@ func TestLinuxPolicyGatewayChangesAdvanceGeneration(t *testing.T) {
 		msg := testNetlinkRouteMessageWithOpts(unix.AF_INET, testRouteOpts{table: 100},
 			testNetlinkAttrUint32(unix.RTA_OIF, 2), testNetlinkAttrBytes(unix.RTA_GATEWAY, router.AsSlice()))
 		selected := linuxDefaultRoute{table: 100, Route: Route{InterfaceIndex: 2, Gateway: router, Family: 4}}
-		routes, err := linuxRoutes([]syscall.NetlinkMessage{msg}, active, []Address{local}, func(netip.Addr) (linuxDefaultRoute, bool) { return selected, true })
+		state, err := linuxNetworkState(t.Context(), []syscall.NetlinkMessage{msg}, active, []Address{local}, func(netip.Addr, netip.Addr) (linuxDefaultRoute, error) { return selected, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
-		snap, changed := observer.Observe(State{Addresses: []Address{local}, Routes: routes}, time.Unix(int64(i), 0))
+		snap, changed := observer.Observe(state, time.Unix(int64(i), 0))
 		if !changed || snap.GenerationID() != uint64(i+1) || len(snap.Routes()) != 1 || snap.Routes()[0].Gateway != router {
 			t.Fatalf("gateway switch missed: %+v", snap)
 		}
@@ -122,5 +131,95 @@ func TestLinuxLookupMatchesUnmarkedSourceBoundUDP(t *testing.T) {
 		if len(want) > 0 {
 			t.Fatalf("missing route selectors: %v", want)
 		}
+	}
+}
+
+func TestLinuxPolicyRequiresMatchingEvidence(t *testing.T) {
+	active := linuxActiveInterfaces([]net.Interface{{Index: 2, Flags: net.FlagUp}})
+	local := address("2001:db8:1::5", 2)
+	candidate := testNetlinkRouteMessageWithOpts(unix.AF_INET6, testRouteOpts{table: 100},
+		testNetlinkAttrUint32(unix.RTA_OIF, 2))
+	selected := linuxDefaultRoute{table: 100, Route: Route{Family: 6, InterfaceIndex: 2}}
+	other := linuxDefaultRoute{table: unix.RT_TABLE_MAIN, Route: Route{Family: 6, InterfaceIndex: 3}}
+	for _, tc := range []struct {
+		name                    string
+		first, second           linuxDefaultRoute
+		err                     error
+		wantAddress, wantRouter bool
+	}{
+		{"second target matches after a different default", other, selected, nil, true, true},
+		{"both targets use other defaults", other, other, nil, false, false},
+		{"no applicable rule", linuxDefaultRoute{}, linuxDefaultRoute{}, nil, false, false},
+		{"two more specific destinations", linuxDefaultRoute{}, linuxDefaultRoute{}, errLinuxNotDefault, true, false},
+		{"lookup unavailable", linuxDefaultRoute{}, linuxDefaultRoute{}, unix.EOPNOTSUPP, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := func(source, target netip.Addr) (linuxDefaultRoute, error) {
+				if target == linuxLookupIPv6[0] {
+					return tc.first, tc.err
+				}
+				return tc.second, tc.err
+			}
+			state, err := linuxNetworkState(t.Context(), []syscall.NetlinkMessage{candidate}, active, []Address{local}, lookup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot, _ := (&Observer{}).Observe(state, time.Now())
+			if slices.Contains(snapshot.LocalAddresses(), local.IP) != tc.wantAddress || (len(snapshot.Routes()) > 0) != tc.wantRouter {
+				t.Fatalf("addresses=%v routes=%v", snapshot.LocalAddresses(), snapshot.Routes())
+			}
+		})
+	}
+}
+
+func TestLinuxIPv6SourcePrefixIsNotAnInterfaceDefault(t *testing.T) {
+	active := linuxActiveInterfaces([]net.Interface{{Index: 2, Flags: net.FlagUp}})
+	a, b := address("2001:db8:1::5", 2), address("2001:db8:2::5", 2)
+	oif := testNetlinkAttrUint32(unix.RTA_OIF, 2)
+	msg := testNetlinkRouteMessage(unix.AF_INET6, oif, testNetlinkAttrBytes(unix.RTA_SRC, a.IP.AsSlice()))
+	msg.Data[2] = 64 // rtm_src_len
+	state, err := linuxNetworkState(t.Context(), []syscall.NetlinkMessage{msg}, active, []Address{a, b}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Routes) != 1 || state.Routes[0].Source != netip.MustParsePrefix("2001:db8:1::/64") {
+		t.Fatalf("source prefix lost: %+v", state.Routes)
+	}
+	snapshot, _ := (&Observer{}).Observe(state, time.Now())
+	if !slices.Equal(snapshot.LocalAddresses(), []netip.Addr{a.IP}) || snapshot.Routes()[0].Origin != RouteMain {
+		t.Fatalf("scoped main default: %+v", snapshot)
+	}
+	for _, bad := range []syscall.NetlinkMessage{
+		testNetlinkRouteMessage(unix.AF_INET6, oif),
+		testNetlinkRouteMessage(unix.AF_INET6, oif, testNetlinkAttrBytes(unix.RTA_SRC, []byte{10, 0, 0, 1})),
+	} {
+		bad.Data[2] = 64
+		if entry, err := parseLinuxDefault(bad); err != nil || entry.InterfaceIndex != 0 {
+			t.Fatalf("invalid source broadened: %+v %v", entry, err)
+		}
+	}
+}
+
+func TestLinuxFIBErrorsDistinguishNoRuleFromUncertainResult(t *testing.T) {
+	for _, tc := range []struct {
+		errno syscall.Errno
+		want  error
+	}{
+		{unix.ENETUNREACH, nil},
+		{unix.EHOSTUNREACH, unix.EHOSTUNREACH},
+		{unix.EOPNOTSUPP, unix.EOPNOTSUPP},
+	} {
+		data := make([]byte, unix.NLMSG_HDRLEN+4)
+		header := unix.NlMsghdr{Len: uint32(len(data)), Type: unix.NLMSG_ERROR}
+		if _, err := binary.Encode(data, binary.NativeEndian, header); err != nil {
+			t.Fatal(err)
+		}
+		binary.NativeEndian.PutUint32(data[unix.NLMSG_HDRLEN:], uint32(-int32(tc.errno)))
+		if got, err := linuxFIBReply(data); !errors.Is(err, tc.want) || got.InterfaceIndex != 0 {
+			t.Fatalf("%v returned route %+v, error %v", tc.errno, got, err)
+		}
+	}
+	if _, err := linuxFIBReply(nil); !errors.Is(err, errLinuxRouteReply) {
+		t.Fatalf("empty netlink reply: %v", err)
 	}
 }

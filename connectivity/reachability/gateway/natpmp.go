@@ -12,6 +12,7 @@ import (
 )
 
 type NATPMP struct {
+	Sources  r.GatewaySources
 	Server   netip.AddrPort
 	Egress   string
 	Exchange Exchange
@@ -20,7 +21,9 @@ type NATPMP struct {
 var _ r.Selector = (*NATPMP)(nil)
 
 func (p *NATPMP) Applicable(request r.Request) bool {
-	return request.Endpoint.Egress == p.Egress && request.Endpoint.Local.Addr().Is4() && !request.Scope.Remote.IsValid() && p.Server.Addr().Is4()
+	local := request.Endpoint.Local.Addr()
+	return request.Endpoint.Egress == p.Egress && local.Is4() && !request.Scope.Remote.IsValid() &&
+		p.Server.Addr().Is4() && p.Sources.Allows(local)
 }
 
 // Each endpoint can query the same server concurrently. Only ordered replies

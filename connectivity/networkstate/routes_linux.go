@@ -3,7 +3,9 @@
 package networkstate
 
 import (
+	"context"
 	"encoding/binary"
+	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
@@ -19,10 +21,10 @@ type linuxDefaultRoute struct {
 	table uint32
 }
 
-type linuxRouteLookup func(netip.Addr) (linuxDefaultRoute, bool)
+type linuxRouteLookup func(source, target netip.Addr) (linuxDefaultRoute, error)
 
-func linuxRoutes(messages []syscall.NetlinkMessage, active map[int]net.Interface, addresses []Address, lookup linuxRouteLookup) ([]Route, error) {
-	var routes []Route
+func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, active map[int]net.Interface, addresses []Address, lookup linuxRouteLookup) (State, error) {
+	state := State{Addresses: addresses}
 	type egress struct {
 		index int
 		ipv4  bool
@@ -31,37 +33,46 @@ func linuxRoutes(messages []syscall.NetlinkMessage, active map[int]net.Interface
 	for _, message := range messages {
 		entry, err := parseLinuxDefault(message)
 		if err != nil {
-			return nil, err
+			return State{}, err
 		}
 		if _, ok := active[entry.InterfaceIndex]; !ok {
 			continue
 		}
 		if entry.table == unix.RT_TABLE_MAIN {
-			routes = append(routes, entry.Route)
+			state.Routes = append(state.Routes, entry.Route)
 			continue
 		}
 		key := egress{entry.InterfaceIndex, entry.Family == 4}
 		policies[key] = append(policies[key], entry)
 	}
 	if len(policies) == 0 {
-		return routes, nil
+		return state, ctx.Err()
 	}
 
-	// Metrics do not compare across tables. A dumped policy default is evidence
-	// only for local sockets whose source actually selects it, even when the
-	// same family also has a main-table uplink.
 	for _, addr := range addresses {
 		candidates := policies[egress{addr.InterfaceIndex, addr.IP.Is4()}]
-		if len(candidates) == 0 || !addr.IP.IsGlobalUnicast() || addr.Tentative || addr.Deprecated {
+		if !addr.IP.IsGlobalUnicast() || addr.Tentative || addr.Deprecated || !slices.ContainsFunc(candidates, func(r linuxDefaultRoute) bool {
+			return r.AppliesTo(addr.InterfaceIndex, addr.IP)
+		}) {
 			continue
 		}
-		selected, ok := lookup(addr.IP)
-		if ok && slices.Contains(candidates, selected) {
-			selected.Source = addr.IP
-			routes = append(routes, selected.Route)
+		route, err := resolveLinuxPolicy(ctx, addr, candidates, lookup)
+		if ctx.Err() != nil {
+			return State{}, ctx.Err()
+		}
+		if err != nil {
+			slog.DebugContext(ctx, "linux_policy_route_unconfirmed", "interface_index", addr.InterfaceIndex, "source_bits", addr.IP.BitLen(), "error", err)
+			if addr.IP.Is6() && !addr.IP.IsPrivate() {
+				if state.unconfirmedIPv6 == nil {
+					state.unconfirmedIPv6 = make(map[localAddress]struct{})
+				}
+				state.unconfirmedIPv6[localAddress{addr.InterfaceIndex, addr.IP}] = struct{}{}
+			}
+		} else if route.InterfaceIndex != 0 {
+			state.Routes = append(state.Routes, route)
 		}
 	}
-	return routes, nil
+	return state, nil
 }
 
 // The dump and the kernel's FIB match must satisfy the same eligibility rules.
@@ -94,9 +105,21 @@ func parseLinuxDefault(message syscall.NetlinkMessage) (linuxDefaultRoute, error
 		return linuxDefaultRoute{}, err
 	}
 	for _, attr := range attrs {
-		if !entry.applyAttribute(attr.Attr.Type&linuxNetlinkAttrTypeMask, attr.Value) {
+		kind := attr.Attr.Type & linuxNetlinkAttrTypeMask
+		if kind == unix.RTA_SRC && header.Src_len > 0 {
+			ip, ok := netip.AddrFromSlice(attr.Value)
+			if !ok || ip.Is4() != (entry.Family == 4) {
+				return linuxDefaultRoute{}, nil
+			}
+			entry.Source = netip.PrefixFrom(ip, int(header.Src_len)).Masked()
+		}
+		if !entry.applyAttribute(kind, attr.Value) {
 			return linuxDefaultRoute{}, nil
 		}
+	}
+	// A missing or malformed selector must never widen a scoped route.
+	if header.Src_len > 0 && !entry.Source.IsValid() {
+		return linuxDefaultRoute{}, nil
 	}
 	// Multipath routes without a top-level OIF have no single socket owner.
 	if entry.InterfaceIndex <= 0 || entry.table == unix.RT_TABLE_UNSPEC {

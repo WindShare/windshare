@@ -391,7 +391,7 @@ func TestBoundSourceKeepsItsSlotWithoutDisplacingGeneralDefaults(t *testing.T) {
 		{InterfaceIndex: 2, IP: primary},
 	}
 	routes := []networkstate.Route{
-		{InterfaceIndex: 1, Family: 4, Source: bound},
+		{InterfaceIndex: 1, Family: 4, Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(bound, bound.BitLen())},
 		{InterfaceIndex: 2, Family: 6, Metric: ^uint32(0)},
 	}
 	if got := Select(inputs, routes); !slices.Equal(got, []netip.Addr{primary, bound, lan}) {
@@ -409,7 +409,7 @@ func TestPolicyOnlyIPv6SurvivesSnapshotAndSocketSelection(t *testing.T) {
 	observer := networkstate.Observer{}
 	snap, _ := observer.Observe(networkstate.State{
 		Addresses: []networkstate.Address{{InterfaceIndex: 4, IP: source}, {InterfaceIndex: 4, IP: netip.MustParseAddr("2001:db8:2::7")}},
-		Routes:    []networkstate.Route{{InterfaceIndex: 4, Family: 6, Source: source}},
+		Routes:    []networkstate.Route{{InterfaceIndex: 4, Family: 6, Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(source, source.BitLen())}},
 	}, time.Now())
 	got := Select(snap.Addresses(), snap.Routes())
 	if !slices.Equal(got, []netip.Addr{source}) {
@@ -418,5 +418,27 @@ func TestPolicyOnlyIPv6SurvivesSnapshotAndSocketSelection(t *testing.T) {
 	authority := socketauthority.New(socketauthority.Config{})
 	if _, err := authority.Request([16]byte{1}, snap.GenerationID(), [16]byte{2}, got); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPolicyUplinkProtectsSiblingLANFromVirtualBridges(t *testing.T) {
+	const uplink = 40
+	v6 := netip.MustParseAddr("2001:db8:1::5")
+	lan := netip.MustParseAddr("192.168.10.5")
+	addresses := []networkstate.Address{
+		{InterfaceIndex: uplink, Class: networkstate.ClassVirtual, IP: v6},
+		{InterfaceIndex: uplink, Class: networkstate.ClassVirtual, IP: lan},
+	}
+	for i := 1; i <= socketauthority.MaxAddressesPerPath; i++ {
+		addresses = append(addresses, networkstate.Address{InterfaceIndex: i, Class: networkstate.ClassVirtual,
+			IP: netip.AddrFrom4([4]byte{172, 16, byte(i), 1})})
+	}
+	route := networkstate.Route{InterfaceIndex: uplink, Family: 6, Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(v6, v6.BitLen())}
+	got := Select(addresses, []networkstate.Route{route})
+	if len(got) != socketauthority.MaxAddressesPerPath || got[0] != v6 || got[1] != lan || route.AppliesTo(uplink, lan) {
+		t.Fatalf("routed bridge lost its LAN or granted it a default: %v", got)
+	}
+	if got := Select(addresses[1:], []networkstate.Route{route}); slices.Contains(got, lan) {
+		t.Fatalf("absent policy source promoted the bridge: %v", got)
 	}
 }

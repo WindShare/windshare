@@ -93,7 +93,7 @@ func TestSourceRoutesShareDiscoveryOnlyOnTheirOwnEgress(t *testing.T) {
 	} {
 		ip := netip.MustParseAddr(c.source)
 		state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: c.index, IP: ip})
-		state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: c.index, Family: 4, Gateway: router, Source: ip})
+		state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: c.index, Family: 4, Gateway: router, Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(ip, ip.BitLen())})
 	}
 	snapshot, _ := (&networkstate.Observer{}).Observe(state, time.Now())
 	gateways := Defaults(snapshot, nil)
@@ -101,6 +101,11 @@ func TestSourceRoutesShareDiscoveryOnlyOnTheirOwnEgress(t *testing.T) {
 	for _, client := range gateways {
 		if p, ok := client.(*PCP); ok {
 			egresses = append(egresses, p.Egress)
+			for _, addr := range state.Addresses {
+				if p.Sources.Allows(addr.IP) != (p.Egress == EgressID(addr.InterfaceIndex)) {
+					t.Fatalf("router on %v has sources %v", p.Egress, p.Sources)
+				}
+			}
 		}
 	}
 	if len(gateways) != 6 || !slices.Equal(egresses, []string{"2", "3"}) {
@@ -300,5 +305,75 @@ func TestDiscoveryGatewaysPreserveSelectorScoping(t *testing.T) {
 	want := []netip.Addr{netip.MustParseAddr("fe80::1%7")}
 	if !slices.Equal(probed, want) || unavailable != 1 {
 		t.Fatalf("probed = %v, unavailable = %d, want %v / 1", probed, unavailable, want)
+	}
+}
+
+func TestSourcePolicyScopesAllGatewayProtocols(t *testing.T) {
+	lan := netip.MustParseAddr("10.0.0.5")
+	bound := netip.MustParseAddr("10.10.1.5")
+	main := netip.MustParseAddr("10.0.0.1")
+	router := netip.MustParseAddr("10.10.1.1")
+	state := networkstate.State{
+		Addresses: []networkstate.Address{{InterfaceIndex: 7, IP: lan}, {InterfaceIndex: 7, IP: bound}},
+		Routes: []networkstate.Route{
+			{InterfaceIndex: 7, Family: 4, Gateway: main},
+			{InterfaceIndex: 7, Family: 4, Gateway: router, Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(bound, bound.BitLen())},
+		},
+	}
+	snapshot, _ := (&networkstate.Observer{}).Observe(state, time.Now())
+	discovery := NewDiscovery(nil)
+	defer discovery.Close()
+	clients := discovery.Gateways(snapshot, nil)
+	if len(clients) != 6 {
+		t.Fatalf("gateways: %v", clients)
+	}
+	for _, tc := range []struct {
+		offset                int
+		server, source, wrong netip.Addr
+	}{{0, main, lan, bound}, {3, router, bound, lan}} {
+		pcp := clients[tc.offset].(*discoveredPCP)
+		pmp := clients[tc.offset+1].(*NATPMP)
+		auto := clients[tc.offset+2].(*upnp.Auto)
+		if pcp.fallback.Server.Addr() != tc.server || pcp.address.IP != tc.source ||
+			pmp.Server.Addr() != tc.server || auto.Gateway != tc.server || auto.DiscoveryLocal != tc.source {
+			t.Fatalf("gateway %v selected DHCP %v, UPnP %v", tc.server, pcp.address.IP, auto.DiscoveryLocal)
+		}
+		for _, client := range []r.Selector{pcp.fallback, pcp, pmp, auto} {
+			req := request()
+			req.Endpoint.Local = netip.AddrPortFrom(tc.source, 4000)
+			if !client.Applicable(req) {
+				t.Errorf("%T rejected valid source %v for %v", client, tc.source, tc.server)
+			}
+			req.Endpoint.Local = netip.AddrPortFrom(tc.wrong, 4000)
+			if client.Applicable(req) {
+				t.Errorf("%T accepted unrelated source %v for %v", client, tc.wrong, tc.server)
+			}
+		}
+	}
+}
+
+func TestIPv6PolicyScopesEndpointWithoutChangingDiscoveryZone(t *testing.T) {
+	local := netip.MustParseAddr("fe80::10%7")
+	bound := netip.MustParseAddr("2606:4700::10")
+	state := networkstate.State{
+		Addresses: []networkstate.Address{{InterfaceIndex: 7, IP: local}, {InterfaceIndex: 7, IP: bound}},
+		Routes: []networkstate.Route{{InterfaceIndex: 7, Family: 6, Gateway: netip.MustParseAddr("fe80::1%7"),
+			Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(bound, bound.BitLen())}},
+	}
+	snap, _ := (&networkstate.Observer{}).Observe(state, time.Now())
+	clients := Defaults(snap, nil)
+	if len(clients) != 2 || clients[1].(*upnp.Auto).DiscoveryLocal != local {
+		t.Fatalf("scoped IPv6 discovery: %v", clients)
+	}
+	for _, client := range clients {
+		req := request()
+		req.Endpoint.Local = netip.AddrPortFrom(bound, 4000)
+		if !client.(r.Selector).Applicable(req) {
+			t.Fatalf("%T rejected bound IPv6", client)
+		}
+		req.Endpoint.Local = netip.AddrPortFrom(bound.Next(), 4000)
+		if client.(r.Selector).Applicable(req) {
+			t.Fatalf("%T accepted unrelated IPv6", client)
+		}
 	}
 }
