@@ -208,10 +208,11 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 	}
 	a.mu.Unlock()
 	var fallbackPending atomic.Bool
+	var history historyPass
 	var workers sync.WaitGroup
 	for _, key := range keys {
 		workers.Go(func() {
-			if a.reconcileResource(ctx, key, onLeaseReady) {
+			if a.reconcileResource(ctx, key, onLeaseReady, &history) {
 				fallbackPending.Store(true)
 			}
 		})
@@ -220,7 +221,7 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 	return ReconcileResult{FallbackPending: fallbackPending.Load()}
 }
 
-func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLeaseReady func(Fact)) bool {
+func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLeaseReady func(Fact), history *historyPass) bool {
 	a.mu.Lock()
 	r := a.resources[key]
 	now := a.config.Now()
@@ -262,12 +263,11 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	}
 	target, excluded := a.operationDue(key, r, now)
 	gateway := target.gateway
-	var check MappingCheck
-	var router netip.Addr
+	var check mappingRead
 	if gateway == nil {
 		// A readback must never displace a renewal or an independent fallback.
-		router, check = a.holds.nextCheck(key, r, now)
-		if check == nil {
+		check = a.nextCheck(key, r, now, history)
+		if check.read == nil {
 			a.mu.Unlock()
 			return false
 		}
@@ -284,10 +284,13 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	r.cancel = cancel
 	result := gatewayResult{gateway: gateway, oldGateway: r.gateway, oldLease: r.lease}
 	a.mu.Unlock()
-	if check != nil {
-		absent, err := check(operation)
+	if check.read != nil {
+		if check.target != key {
+			a.emit(Event{Kind: "lease-capacity-check", Endpoint: key.endpoint, Scope: key.scope, GatewayID: check.router.addr.String()})
+		}
+		absent, err := check.read(operation)
 		cancel()
-		return a.finishMappingCheck(key, r, router, absent, err)
+		return a.finishMappingCheck(key, r, check, absent, err)
 	}
 
 	result.issued = a.config.Now()

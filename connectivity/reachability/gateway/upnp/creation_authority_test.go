@@ -333,3 +333,79 @@ func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
 		})
 	}
 }
+
+func TestUPnPFullHistoryRecoversForFreshPort(t *testing.T) {
+	now := time.Unix(1000, 0)
+	original := request().Endpoint
+	const reservedBase = 53000
+	var writes, rollbacks, checks int
+	installed := make(map[string]string)
+	client := &Client{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
+		action, args := readSOAPRequest(t, req)
+		port := args["NewExternalPort"]
+		switch action {
+		case "AddAnyPortMapping":
+			writes++
+			reserved := strconv.Itoa(reservedBase + writes)
+			installed[reserved] = args["NewInternalPort"]
+			return soapReply(req, "<NewReservedPort>"+reserved+"</NewReservedPort>"), nil
+		case "GetSpecificPortMappingEntry":
+			internal, present := installed[port]
+			if !present {
+				checks++
+				external, err := strconv.Atoi(port)
+				if err != nil || external <= reservedBase || external > reservedBase+r.DefaultCapacity || args["NewProtocol"] != "UDP" {
+					t.Errorf("queried an unknown mapping: %v", args)
+				}
+				return soapFailure("714"), nil
+			}
+			if writes > r.DefaultCapacity {
+				return successfulMapping(req), nil
+			}
+			return soapReply(req, "<NewLeaseDuration>0</NewLeaseDuration><NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>"+internal+"</NewInternalPort><NewEnabled>1</NewEnabled>"), nil
+		case "DeletePortMapping":
+			delete(installed, port)
+			if writes <= r.DefaultCapacity {
+				// The IGD applied the rollback but lost its reply.
+				rollbacks++
+				return nil, io.ErrUnexpectedEOF
+			}
+		}
+		return successfulMapping(req), nil
+	}}
+	a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}})
+	defer a.Close(t.Context())
+	demand := func(offset int) {
+		t.Helper()
+		ep := original
+		ep.Local = netip.AddrPortFrom(original.Local.Addr(), original.Local.Port()+uint16(offset))
+		if err := a.SetDemand(r.Demand{ID: "transfer", Endpoint: ep, Content: true, Until: now.Add(r.DefaultDemandTTL)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step := func(delta time.Duration) bool {
+		now = now.Add(delta)
+		return a.Reconcile(t.Context(), nil).FallbackPending
+	}
+	for i := range r.DefaultCapacity {
+		demand(i + 1)
+		step(0)
+		step(r.DefaultHeadStart)
+		a.Withdraw("transfer")
+		step(0)
+		step(r.DefaultGrace)
+	}
+	step(r.DefaultLeaseTTL)
+	if rollbacks != r.DefaultCapacity || checks != 0 || len(installed) != 0 {
+		t.Fatalf("unexpected history: rollbacks=%d checks=%d installed=%d", rollbacks, checks, len(installed))
+	}
+	demand(0)
+	step(0)
+	if !step(r.DefaultHeadStart) || checks != 1 || writes != r.DefaultCapacity || rollbacks != r.DefaultCapacity {
+		t.Fatalf("expected a read-only history check before retry: checks=%d writes=%d rollbacks=%d", checks, writes, rollbacks)
+	}
+	step(0)
+	if facts := a.Facts(); len(facts) != 1 || facts[0].Endpoint != original || writes != r.DefaultCapacity+1 || checks != 1 {
+		t.Fatalf("fresh port did not recover: facts=%v writes=%d checks=%d", facts, writes, checks)
+	}
+}

@@ -73,6 +73,22 @@ func (p *creationPlan) reset() {
 
 func (p *creationPlan) exhaust() { clear(p.pending) }
 
+// History can only help a candidate that is still waiting for this router.
+// A resolved discovery target may have several aliases for a single server.
+func (p *creationPlan) waitingFor(addr netip.Addr) bool {
+	for _, target := range p.pending {
+		if target.gateway == nil {
+			continue
+		}
+		if target.gateway.router == addr || slices.ContainsFunc(target.groups, func(group RouterGroup) bool {
+			return slices.Contains(group, addr)
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *creationPlan) advance(gateway *gatewayCandidate, deferred []RouterGroup) {
 	if len(deferred) == 0 {
 		p.pending[gateway.index] = creationTarget{}
@@ -111,9 +127,16 @@ func (key resourceKey) router(addr netip.Addr) routerKey {
 	return routerKey{generation: key.endpoint.Generation, egress: key.endpoint.Egress, addr: addr.Unmap()}
 }
 
+func (router routerKey) onRoute(key resourceKey) bool {
+	return router.generation == key.endpoint.Generation && router.egress == key.endpoint.Egress
+}
+
 // A write may outlive all demand for the socket. Keep only the exclusion,
 // never a lease, a worker, or an entry in the active resource budget.
-type creationHolds map[routerKey]map[resourceKey]creationHold
+type creationHolds map[routerKey]routerHolds
+type routerHolds map[resourceKey]creationHold
+
+func (records routerHolds) saturated() bool { return len(records) >= DefaultCapacity }
 
 func (holds creationHolds) prune(now time.Time, retiredThrough uint64) {
 	for router, records := range holds {
@@ -135,12 +158,12 @@ func (holds creationHolds) prune(now time.Time, retiredThrough uint64) {
 func (holds creationHolds) excluded(key resourceKey) []netip.Addr {
 	var excluded []netip.Addr
 	for router, records := range holds {
-		if router.generation != key.endpoint.Generation || router.egress != key.endpoint.Egress {
+		if !router.onRoute(key) {
 			continue
 		}
 		// Fail closed for a saturated router instead of evicting evidence.
 		// At most one already admitted pass (Capacity workers) can overshoot.
-		if _, held := records[key]; held || len(records) >= DefaultCapacity {
+		if _, held := records[key]; held || records.saturated() {
 			excluded = append(excluded, router.addr)
 		}
 	}
@@ -164,7 +187,7 @@ func (holds creationHolds) record(key resourceKey, addr netip.Addr, now time.Tim
 	router := key.router(addr)
 	records := holds[router]
 	if records == nil {
-		records = make(map[resourceKey]creationHold)
+		records = make(routerHolds)
 		holds[router] = records
 	}
 	duration := mapping.holdDuration(requested)

@@ -7,6 +7,7 @@ import (
 
 const (
 	maxMappingRetries     = 4
+	maxHistoryChecks      = 2
 	initialMappingBackoff = 10 * time.Second
 )
 
@@ -17,6 +18,7 @@ type mappingRecovery struct {
 	unresolvedWrites int
 	retryAt          time.Time
 	checkedPermanent bool
+	historyChecks    int
 }
 
 func (r *resource) recoveryFor(router netip.Addr) *mappingRecovery {
@@ -60,6 +62,12 @@ func (b *mappingRecovery) recordFailure(now time.Time) time.Duration {
 	delay := initialMappingBackoff << (b.unresolvedWrites - 2)
 	b.retryAt = now.Add(delay)
 	return delay
+}
+
+// A capacity read is useful only if releasing a slot can unblock this
+// resource. It never consumes the resource's own permanent-rule read.
+func (b *mappingRecovery) canCheckHistory(now time.Time) bool {
+	return !b.blocked(now) && b.historyChecks < maxHistoryChecks
 }
 
 func (b *mappingRecovery) reserveCheck(now time.Time) bool {
