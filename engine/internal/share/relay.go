@@ -91,5 +91,5 @@ func relayRegistrationIdentity(material liveshare.RegistrationMaterial) (v2.Shar
 func wakeOnNetworkChange(ctx context.Context, wake func()) {
 	watcher := networkstate.NewWatcher(networkstate.WatcherConfig{})
 	defer watcher.Close()
-	watcher.Watch(ctx, func(networkstate.Snapshot) { wake() })
+	watcher.WatchEgress(ctx, wake)
 }

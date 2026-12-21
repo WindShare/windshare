@@ -3,6 +3,7 @@ package networkstate
 
 import (
 	"cmp"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"time"
@@ -33,12 +34,21 @@ type State struct {
 	Routes         []Route
 	ResumeSequence uint64
 }
+
 type Snapshot struct {
-	generation uint64
-	state      State
+	generation       uint64
+	egressGeneration uint64
+	state            State
 }
 
+// GenerationID identifies the full settled host observation, including on-link candidates.
 func (s Snapshot) GenerationID() uint64 { return s.generation }
+
+// EgressGenerationID is the observation that last changed outbound network facts.
+// It travels with the snapshot so pull callers and subscribers agree even if
+// several observations coalesce before a subscriber runs.
+func (s Snapshot) EgressGenerationID() uint64 { return s.egressGeneration }
+
 func (s Snapshot) Addresses() []Address { return slices.Clone(s.state.Addresses) }
 func (s Snapshot) Routes() []Route      { return slices.Clone(s.state.Routes) }
 
@@ -55,6 +65,25 @@ func (s Snapshot) LocalAddresses() []netip.Addr {
 	}
 	return out
 }
+
+// IsGlobalIPv6 excludes unique-local addresses, which can serve private
+// networks without any default route.
+func IsGlobalIPv6(ip netip.Addr) bool {
+	return ip.Is6() && ip.IsGlobalUnicast() && !ip.IsPrivate()
+}
+
+// A global IPv6 source without an applicable default can still reach an
+// on-link peer. Keep it in the host snapshot, but exclude it from egress
+// comparisons regardless of which sockets a direct connection selected.
+func (s State) egressView() State {
+	s.Addresses = slices.DeleteFunc(slices.Clone(s.Addresses), func(a Address) bool {
+		return IsGlobalIPv6(a.IP) && !slices.ContainsFunc(s.Routes, func(r Route) bool {
+			return r.AppliesTo(a.InterfaceIndex, a.IP)
+		})
+	})
+	return s
+}
+
 func normalize(state State, now time.Time) State {
 	result := State{
 		ResumeSequence: state.ResumeSequence,
@@ -107,7 +136,7 @@ type Observer struct {
 func (o *Observer) Observe(state State, now time.Time) (Snapshot, bool) {
 	state = normalize(state, now)
 	if o.current.generation == 0 {
-		o.current = Snapshot{generation: 1, state: state}
+		o.current = Snapshot{generation: 1, egressGeneration: 1, state: state}
 		return o.current, true
 	}
 	if o.current.state.Equivalent(state) {
@@ -122,7 +151,13 @@ func (o *Observer) Observe(state State, now time.Time) (Snapshot, bool) {
 	if now.Sub(o.pendingSince) < o.Debounce {
 		return o.current, false
 	}
-	o.current = Snapshot{generation: o.current.generation + 1, state: state}
+	generation := o.current.generation + 1
+	egress := generation
+	if o.current.state.egressView().Equivalent(state.egressView()) {
+		egress = o.current.egressGeneration
+		slog.Debug("network_egress_retained", "observation", generation, "egress_generation", egress)
+	}
+	o.current = Snapshot{generation: generation, egressGeneration: egress, state: state}
 	o.pendingSet = false
 	return o.current, true
 }

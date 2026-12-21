@@ -102,7 +102,7 @@ func New(config *networkconfig.Config, now func() time.Time, selectionSeed strin
 		}
 	}
 	r.startCommunity()
-	changes, unsubscribe := r.watcher.Subscribe()
+	changes, unsubscribe := r.watcher.SubscribeEgress()
 	go r.run(changes, unsubscribe)
 	return r, nil
 }
@@ -154,7 +154,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 			return Selection{}, err
 		}
 	}
-	scope := r.scope(front.primary)
+	scope := community.Scope{Origin: frontendOrigin(front.primary)}
 	var allowed bool
 	var settings relayconfig.Config
 	if !only && intent.CommunityAllowed() && scope.Origin != "" {
@@ -163,7 +163,12 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 			return Selection{}, err
 		}
 	}
-	build := func() (relayplan.Plan, error) { return r.planFor(urls, only, scope, allowed) }
+	build := func() (relayplan.Plan, error) {
+		// Bootstrap may cross a network change. Freeze community verification,
+		// relay health and subsequent registration checks to the same observation.
+		scope.Generation = r.generation()
+		return r.planFor(urls, only, scope, allowed)
+	}
 	plan, err := build()
 	if allowed {
 		r.observeShareOrigin(frontend, settings.FrontURL, scope.Origin)
@@ -226,7 +231,7 @@ func (r *Runtime) planFor(configured []string, only bool, scope community.Scope,
 			payload = snapshot.Payload()
 		}
 	}
-	generation, now := r.generation(), r.now()
+	generation, now := scope.Generation, r.now()
 	return relayplan.Build(relayplan.Input{Community: peers, Configured: configured, Directory: payload, NetworkGeneration: strconv.FormatUint(generation, 10), Now: now,
 		SelectionSeed: r.selectionSeed, Observations: r.health.Snapshot(generation, now), Policy: relayplan.Policy{ConfiguredOnly: only, GlobalPairCoversMainland: r.config.GlobalPairCoversMainland}})
 }
@@ -257,7 +262,7 @@ func (r *Runtime) officialNode(address string) (account.Node, bool) {
 
 func (r *Runtime) generation() uint64 {
 	// The first snapshot describes the same network as a cold-start handshake.
-	return max(1, r.watcher.Current().GenerationID())
+	return max(1, r.watcher.Current().EgressGenerationID())
 }
 
 // noRedirectHTTPClient enforces the non-redirect probe policy in one place

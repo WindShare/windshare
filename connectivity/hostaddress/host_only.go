@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"net/netip"
 	"slices"
+
+	"github.com/windshare/windshare/connectivity/networkstate"
 )
 
 func (routes routePreferenceIndex) hostOnly(c Candidate) bool {
 	_, routed := routes.byAddress[c]
-	return c.IP.Is6() && c.IP.IsGlobalUnicast() && !c.IP.IsPrivate() && !routed
+	return !routed && networkstate.IsGlobalIPv6(c.IP)
 }
 
 // A global IPv6 address can reach an on-link peer even if no sampled

@@ -9,7 +9,6 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/turnissuer"
 
-	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
@@ -77,9 +76,7 @@ func (engine *Engine) StartShare(ctx context.Context, request ShareRequest) (*Sh
 	injected := engine.config.Share
 	pollNetwork := injected.PollNetwork
 	if pollNetwork == nil {
-		pollNetwork = func(ctx context.Context, wake func()) {
-			engine.networkState.Watch(ctx, func(networkstate.Snapshot) { wake() })
-		}
+		pollNetwork = engine.networkState.WatchEgress
 	}
 	dependencies := share.Dependencies{
 		Controller: controller, RevisionCapacity: engine.revisions,
