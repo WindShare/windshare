@@ -168,14 +168,12 @@ fn backlog_sample_is_bounded_per_issuer_and_ages_the_fifo_head() {
         .unwrap();
     assert_eq!(db.usage_backlog(ISSUER_A).unwrap(), None);
 
-    let head = db
-        .enqueue_usage(ISSUER_A, NODE, 100, std::slice::from_ref(&batch))
+    db.enqueue_usage(ISSUER_A, NODE, 100, std::slice::from_ref(&batch))
         .unwrap();
     let limit = usize::try_from(BACKLOG_SAMPLE_LIMIT).unwrap();
     db.enqueue_usage(ISSUER_A, NODE, 90, &vec![batch; limit])
         .unwrap();
     let sample = db.usage_backlog(ISSUER_A).unwrap().unwrap();
-    assert_eq!(sample.head_slot, head);
     assert_eq!(sample.head_created_at, 100);
     assert_eq!(sample.batches, BACKLOG_SAMPLE_LIMIT);
     assert_eq!(sample.record_bytes, bytes * u64::from(BACKLOG_SAMPLE_LIMIT));
@@ -185,12 +183,27 @@ fn backlog_sample_is_bounded_per_issuer_and_ages_the_fifo_head() {
     let NextUsageBatch::Ready(pending) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
         panic!("expected a stamped batch");
     };
+    assert_eq!(sample.head_slot, pending.slot);
     db.acknowledge_usage(ISSUER_A, pending.slot, pending.seq.get())
         .unwrap();
     let remaining = db.usage_backlog(ISSUER_A).unwrap().unwrap();
     assert!(!remaining.truncated);
     assert_eq!(remaining.batches, BACKLOG_SAMPLE_LIMIT);
+    assert!(remaining.head_slot > sample.head_slot);
     assert_eq!(remaining.head_created_at, 90);
+}
+
+#[test]
+fn enqueue_usage_rejects_empty_submission() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("node.db"));
+    db.initialize_control(0).unwrap();
+
+    let err = db
+        .enqueue_usage(ISSUER_A, NODE, DAY_SECONDS, &[])
+        .unwrap_err();
+    assert!(err.to_string().contains("empty usage submission"), "{err}");
+    assert!(!db.has_pending_usage(ISSUER_A).unwrap());
 }
 
 #[test]

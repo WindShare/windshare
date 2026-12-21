@@ -221,8 +221,9 @@ impl Database {
         node: [u8; 32],
         created_at: u64,
         batches: &[Vec<UsageRecord>],
-    ) -> Result<i64> {
+    ) -> Result<()> {
         ensure!(issuer != [0; 32] && node != [0; 32], "invalid usage batch");
+        ensure!(!batches.is_empty(), "empty usage submission");
         let created_at_sql = i64::try_from(created_at)?;
         let budget = super::usage_batch::Budget::new(issuer, node, created_at)?;
         let mut encoded = Vec::with_capacity(batches.len());
@@ -245,19 +246,16 @@ impl Database {
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
-        let mut first_slot = None;
         for records in encoded {
             transaction.execute(
                 "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
                  VALUES(?1,?2,?3,?4,NULL,NULL)",
                 params![issuer.as_slice(), node.as_slice(), created_at_sql, records,],
             )?;
-            first_slot.get_or_insert_with(|| transaction.last_insert_rowid());
         }
-        let first_slot = first_slot.ok_or_else(|| anyhow!("empty usage submission"))?;
         transaction.commit()?;
         drop(connection);
-        Ok(first_slot)
+        Ok(())
     }
 
     /// Returns the head-of-line usage batch once the authority cursor is known, stamping its
