@@ -229,6 +229,8 @@ describe('contact and link review on the public wall', () => {
       'thanks @example. net for help.', 'Email: thanks @example. me too!',
       'thanks @example. info', 'Alice @example. Net works!', 'alice @example. edu thanks!',
       'alice @example. FR!', 'alice @example. Fr.', 'alice @example. ru thanks!', 'alice @example. unusual!',
+      'alice @example. us', 'alice @example. us!', 'alice @example. live ❤️', 'alice @example. art',
+      'alice @example. us thanks!', 'alice @example. me!', 'alice @example. me for help.',
     ]) {
       expect(preparePublicSubmission(text, null), text).toMatchObject({ displayName: text, reviewReason: 'pii_detected' })
       expect(preparePublicSubmission(null, text), text).toMatchObject({ message: text, reviewReason: 'pii_detected' })
@@ -254,6 +256,11 @@ describe('contact and link review on the public wall', () => {
       'Email (work) alice @example. live for help.',
       'E-mail: thanks @team. great work ❤️',
       '我的邮箱是 alice @team. live for help!',
+      'Contact via support alex @team. live for details.',
+      'You can email us via alex @team. live for details.',
+      'My email address is alice @example. live for help.',
+      'My email (work) alex @team. us for support.',
+      'Email principal alex @team. us pour les détails.',
     ]) {
       for (const variant of [text, text.toUpperCase()]) {
         const pending = { kind: 'pending_review', reason: 'pii_detected' }
@@ -274,6 +281,9 @@ describe('contact and link review on the public wall', () => {
       'Thanks for fixing email notifications for us @Bob. Great work!',
       'Love the email feature @Bob. Great work!', 'Thanks for adding email support @Bob. Great work!',
       'Kudos @Bob. Wow!', 'Kudos @Bob. Me too!', 'Cheers @Sam. Yay!',
+      'Bravo @Mira. Wow!', 'Merci @Kai. Me too!', 'Danke @Nia. Super, merci ❤️',
+      'Bravo @Mira. Cool ❤️', 'The email sharing feature @Bob. Great work!', 'Merci @Kai. Me too',
+      'Kudos @Bob. Awesome!', 'Bravo @Mira. Awesome!',
     ]) {
       for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
         expect(classify(null, variant), variant).toEqual({ kind: 'published' })
@@ -486,6 +496,7 @@ describe('contact and link review on the public wall', () => {
       ['', 'Thank you so much @Bob. It works!', null],
       ['', 'Thanks @Bob. Me too!', null],
       ['', 'Kudos @Bob. Me too!', null],
+      ['', 'Bravo @Mira. Wow!', null],
       ['', 'alice @example. live', 'pii_detected'],
       ['', 'alice @example. Cloud.', 'pii_detected'],
       ['', 'alice @example. com @Bob. Great work!', 'pii_detected'],

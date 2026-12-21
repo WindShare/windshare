@@ -5,14 +5,18 @@ import { mailSuffixKind } from './domains'
 const EMAIL_HEAD = /[a-z0-9._%+-]{1,64}\s*@\s*[a-z0-9-]{1,63}\s*[.。]\s*(?=([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*))/gi
 const NEXT_ADDRESS = new RegExp('^' + EMAIL_HEAD.source, 'i')
 const MENTION_END = /\s@[a-z0-9-]+[.。]\s+$/i
-const WORD_BEFORE_HANDLE = /^[a-z]+\s+@/i
-const MAILBOX_LABEL = /(?:邮箱(?:地址)?|\bmy\s+e-?mail|\be-?mail\s+address)$/iu
-const CONTACT_NOUN = /\b(?:e-?mail|contact)$/iu
-const LABEL_SEPARATOR = /[:,\p{Dash}]$/u
-const ADDRESS_LEAD_IN = /(?:[是为]|\b(?:is|at|me(?:\s+at)?)|\([\p{L}\p{M}\s-]+\))$/iu
-const DIRECT_THANKS = /(?<![a-z0-9._%+-])(?:thank(?:s|\s+you)|kudos|cheers)$/i
+const PLAIN_MENTION = /^[a-z]+\s+@([a-z0-9-]+)/i
+const CONTACT_LABEL = /邮箱|\b(?:e-?mail|contact)\b/giu
+const LABEL_BOUNDARY = /[\p{Sentence_Terminal}@;]/u
+const LABEL_SEPARATOR = /[:\p{Dash}\p{Close_Punctuation}]$/u
+const WORD = /[\p{L}\p{M}]+/gu
+const MAX_LABEL_GAP_WORDS = 2
+const MAX_SHORT_WORD_LETTERS = 3
+const DIRECT_THANKS = /(?<![a-z0-9._%+-])thank(?:s|\s+you)$/i
 const SENTENCE_END = /\p{Sentence_Terminal}/u
 const LATIN_WORD = /[\p{Script=Latin}\p{M}]+/gu
+const REACTION_MARK = /[!?\p{Extended_Pictographic}]/u
+const MAX_COMPACT_HANDLE_LETTERS = 5
 
 // A formatting mark can separate a phone from another digit or occur inside it.
 // Consume marks only between digits so the outer guards still reject continuous order IDs.
@@ -34,25 +38,43 @@ export function containsMobile(visible: string, full: string): boolean {
   return start >= 0 && start < visible.length
 }
 
-// An embedded noun like "email" in "adding email support @Bob" is a topic.
-// A label on its own, a separator or a direct introduction identifies an address.
-function introducesAddress(before: string): boolean {
-  const prefix = before.trimEnd()
-  const introduction = prefix.replace(LABEL_SEPARATOR, '').trimEnd()
-  const label = introduction.replace(ADDRESS_LEAD_IN, '').trimEnd()
-  if (MAILBOX_LABEL.test(label)) return true
-  const noun = CONTACT_NOUN.exec(label)
-  return noun !== null && (noun.index === 0 || label !== prefix)
+function isShortWord(word: string): boolean {
+  return word.length <= MAX_SHORT_WORD_LETTERS
 }
 
-// Only the opening words matter. A trailing acknowledgment can follow a
-// domain ("Museum Thanks!") or a reply ("Great work, thanks!").
-function startsReply(text: string): boolean {
+// A label and its qualifier can stand alone. In a longer sentence an
+// embedded mention of email needs a separator or short connecting words
+// to distinguish a contact prompt from feedback about an email feature.
+function introducesAddress(before: string): boolean {
+  const clause = before.trimEnd().split(LABEL_BOUNDARY).at(-1) ?? ''
+  const label = [...clause.matchAll(CONTACT_LABEL)].at(-1)
+  if (!label) return false
+  const gap = clause.slice(label.index + label[0].length)
+  const words = gap.match(WORD) ?? []
+  if (words.length > MAX_LABEL_GAP_WORDS) return false
+  const leading = clause.slice(0, label.index).match(WORD) ?? []
+  if (LABEL_SEPARATOR.test(gap) || leading.length === 0) return true
+  const nearest = words.at(-1)
+  if (!nearest) return leading.length === 1
+  return leading.length === 1 ? isShortWord(nearest) : words.every(isShortWord)
+}
+
+// A trailing acknowledgment can follow both a domain and a reply. Use only
+// the opening fragment so a later sentence cannot clear an address.
+function startsReply(text: string, kind: 'ambiguous' | 'unknown', handle: string): boolean {
   const [opening = ''] = text.split(SENTENCE_END, 1)
-  const words = opening.match(LATIN_WORD)?.join(' ') ?? ''
-  const thanks = DIRECT_THANKS.exec(words)
-  const prose = words.slice(0, thanks?.index).trimEnd()
-  return thanks?.index === 0 || prose.includes(' ')
+  const words = opening.match(LATIN_WORD) ?? []
+  const phrase = words.join(' ')
+  const thanks = DIRECT_THANKS.exec(phrase)
+  const prose = phrase.slice(0, thanks?.index).trimEnd()
+  const brief = words.length > 0 && words.every(isShortWord)
+  // A dual-use suffix must be part of a reply. A bare label with punctuation
+  // is still an address, even if that punctuation is an exclamation mark.
+  if (kind === 'ambiguous') return prose.includes(' ') && brief
+  if (prose.includes(' ') || thanks?.index === 0) return true
+  // A lone reaction is weak evidence. Limit this exception to compact
+  // handles so punctuation on its own cannot excuse every unknown suffix.
+  return handle.length <= MAX_COMPACT_HANDLE_LETTERS && REACTION_MARK.test(text.slice(0, opening.length + 1))
 }
 
 type SpacedEmail = 'address' | 'mention' | 'possibleLink'
@@ -61,7 +83,8 @@ type SpacedEmail = 'address' | 'mention' | 'possibleLink'
 // through the handle or the first word of a reply cannot turn it into mail.
 function classifySpacedEmail(full: string, head: RegExpExecArray, suffix: string): SpacedEmail {
   const kind = mailSuffixKind(suffix)
-  if (kind === 'known' || !WORD_BEFORE_HANDLE.test(head[0])) return 'address'
+  const handle = PLAIN_MENTION.exec(head[0])?.[1]
+  if (kind === 'known' || !handle) return 'address'
   const following = full.slice(head.index + head[0].length)
   // Numeric groups belong to phone review. Link review sees the visible URL.
   if (!/[a-z]/i.test(suffix) || following.startsWith('://', suffix.length)) return 'mention'
@@ -72,12 +95,8 @@ function classifySpacedEmail(full: string, head: RegExpExecArray, suffix: string
     return thanked || following[suffix.length] === '/' ? 'possibleLink' : 'address'
   }
 
-  const reply = startsReply(following)
-  // A dual-use suffix needs both signs of a conversation ("Thanks @Bob. Me too!").
-  if (kind === 'ambiguous') return thanked && reply ? 'mention' : 'address'
-  // A single label without a reply completes the address even if the display
-  // stops at the period. A separate contact is checked at its own boundary.
-  return thanked || reply ? 'mention' : 'address'
+  if (kind === 'unknown' && thanked) return 'mention'
+  return startsReply(following, kind, handle) ? 'mention' : 'address'
 }
 
 // A second mention cannot borrow the suffix of an address, as in
