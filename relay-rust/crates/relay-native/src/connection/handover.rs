@@ -1,6 +1,5 @@
 use super::{
-    Admission, AdmissionPriority, ConnectionLimits, admission::admission_limit,
-    pools::public_sender_limit,
+    CapacityTier, ConnectionLimits, admission::admission_limit, pools::public_sender_limit,
 };
 use std::{collections::BTreeMap, net::IpAddr};
 use windshare_relay_core::{
@@ -52,36 +51,28 @@ pub(super) struct Senders {
 }
 
 #[derive(Clone, Copy)]
-struct Lease {
-    connection: ConnectionRef,
-    source: IpAddr,
-    priority: AdmissionPriority,
+pub(super) struct SenderLease {
+    pub(super) connection: ConnectionRef,
+    pub(super) source: IpAddr,
+    pub(super) tier: CapacityTier,
 }
 
-impl Lease {
-    const fn from_admission(admission: &Admission) -> Self {
-        Self {
-            connection: admission.connection,
-            source: admission.source(),
-            priority: admission.priority(),
-        }
-    }
-
+impl SenderLease {
     const fn is_public(self) -> bool {
-        !matches!(self.priority, AdmissionPriority::Owner)
+        !matches!(self.tier, CapacityTier::Owner)
     }
 }
 
 struct Sender {
-    active: Lease,
+    active: SenderLease,
     registration: Registration,
-    replacement: Option<Lease>,
+    replacement: Option<SenderLease>,
 }
 
 impl Sender {
-    const fn new(admission: &Admission, registration: Registration) -> Self {
+    const fn new(active: SenderLease, registration: Registration) -> Self {
         Self {
-            active: Lease::from_admission(admission),
+            active,
             registration,
             replacement: None,
         }
@@ -103,12 +94,12 @@ impl Senders {
         self.source_overlaps.get(&source).copied().unwrap_or(0)
     }
 
-    pub(super) fn insert(&mut self, admission: &Admission, registration: Registration) {
+    pub(super) fn insert(&mut self, lease: SenderLease, registration: Registration) {
         let share = registration.route().share_id();
         self.by_share
             .entry(share)
             .or_default()
-            .push(Sender::new(admission, registration));
+            .push(Sender::new(lease, registration));
     }
 
     /// Admit a bounded temporary sender overlap for a lifecycle-validated live
@@ -117,11 +108,10 @@ impl Senders {
     /// on the destination IP immediately to prevent per-source TOCTOU.
     pub(super) fn try_handover(
         &mut self,
-        admission: &Admission,
+        incoming: SenderLease,
         registration: Registration,
         budget: HandoverBudget,
     ) -> Option<HandoverScope> {
-        let incoming = Lease::from_admission(admission);
         let source_overlaps = self
             .source_overlaps
             .get(&incoming.source)
@@ -129,12 +119,11 @@ impl Senders {
             .unwrap_or(0);
         // Reserve high-priority handover headroom with the same 1/8 tiering used
         // for primary pools; floor division keeps small caps (1..=7) unstarved.
-        if self.overlaps
-            >= admission_limit(handover_limit(budget.limits.senders), incoming.priority)
+        if self.overlaps >= admission_limit(handover_limit(budget.limits.senders), incoming.tier)
             || source_overlaps
                 >= admission_limit(
                     handover_limit(budget.limits.senders_per_source),
-                    incoming.priority,
+                    incoming.tier,
                 )
         {
             return None;
@@ -152,9 +141,7 @@ impl Senders {
         // after initial upgrade, or owner promotion) while rejecting downgrades
         // so a lower-priority socket cannot hijack a higher-priority slot or
         // bypass a saturated public ceiling.
-        if matches.next().is_some()
-            || old.replacement.is_some()
-            || incoming.priority < old.active.priority
+        if matches.next().is_some() || old.replacement.is_some() || incoming.tier < old.active.tier
         {
             return None;
         }

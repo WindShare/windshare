@@ -14,7 +14,7 @@ fn pool_snapshot() -> ConnectionLoad {
     let pool = |limit, in_use| PoolLoad {
         in_use,
         limit,
-        authenticated_limit: limit - limit / 8,
+        standard_limit: limit - limit / 8,
         anonymous_limit: limit - 2 * (limit / 8),
         refusals: 1,
     };

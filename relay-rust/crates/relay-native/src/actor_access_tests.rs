@@ -1,6 +1,6 @@
 use super::{Actor, Event, Frozen, Generation, Recovery, Runtime, read};
 use crate::{
-    connection::{self, Writer},
+    connection::{self, Capacity, CapacityTier, ConnectionLimits, Writer},
     node::access::{AuthorityState, Bearer, Policy, TrustedIssuer},
     storage::{Database, Persistence},
     test_support::{Fixture, connection as reference, socket_admission},
@@ -24,7 +24,9 @@ use windshare_relay_access::{
     trust::Generation as SigningGeneration,
     usage::{Admission, NodePolicy},
 };
-use windshare_relay_core::{challenge::ChallengeSeed, error_frame::ErrorFrame};
+use windshare_relay_core::{
+    challenge::ChallengeSeed, clock::UnixMillis, error_frame::ErrorFrame, share::RoleRequest,
+};
 
 const OWNER_KEY: &str = "test-owner-key";
 const SERVICE_KEY: &str = "test-local-service-key";
@@ -63,7 +65,7 @@ async fn with_sender(
     let admission = socket_admission();
     if let Some(bearer) = bearer {
         let mut bearer = Bearer::new(bearer);
-        node.access.admission_priority(
+        node.access.control_tier(
             fixture.identity().share,
             Some(&mut bearer),
             fixture.now(false).0 / 1000,
@@ -315,6 +317,7 @@ fn resume_seed(fixture: &Fixture) -> ChallengeSeed {
 }
 
 struct AccessHarness {
+    capacity: Arc<Capacity>,
     tx: mpsc::Sender<Event>,
     node: Runtime,
     now: Arc<AtomicU64>,
@@ -346,7 +349,19 @@ async fn with_access_actor(
         Recovery::vacant(&store),
         node.clone(),
     )));
-    let harness = AccessHarness { tx, node, now };
+    let capacity = Capacity::new(
+        ConnectionLimits::default(),
+        crate::config::CONNECTION_ATTEMPTS,
+        fixture.now(false),
+    )
+    .unwrap();
+    assert!(capacity.access.set(node.access.clone()).is_ok());
+    let harness = AccessHarness {
+        capacity,
+        tx,
+        node,
+        now,
+    };
     exercise(&harness).await;
     drop(harness);
     timeout(TEST_BUDGET, actor).await.unwrap().unwrap().unwrap();
@@ -354,14 +369,24 @@ async fn with_access_actor(
 
 impl AccessHarness {
     async fn connect(&self, id: u64, bearer: Option<&str>, fixture: &Fixture) -> Writer {
-        let admission = socket_admission();
+        let now = UnixMillis(self.now.load(std::sync::atomic::Ordering::Acquire));
+        let share = fixture.identity().share;
+        let mut bearer = bearer.map(Bearer::new);
+        let tier = self
+            .node
+            .access
+            .control_tier(share, bearer.as_mut(), now.0 / 1000);
+        let admission = self
+            .capacity
+            .accept(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                share,
+                reference(id),
+                now,
+                tier,
+            )
+            .unwrap();
         if let Some(bearer) = bearer {
-            let mut bearer = Bearer::new(bearer);
-            self.node.access.admission_priority(
-                fixture.identity().share,
-                Some(&mut bearer),
-                fixture.now(false).0 / 1000,
-            );
             admission.set_bearer(bearer);
         }
         let (port, writer, _) = connection::channel(reference(id), admission, self.node.clone());
@@ -661,7 +686,8 @@ async fn restricted_nonresident_share_refuses_each_join_including_pending_siblin
 async fn draining_preserves_join_and_resume_for_an_existing_owner_share() {
     let fixture = Fixture::new();
     let now_seconds = fixture.now(false).0 / 1000;
-    let (generation, _account_bearer, policy) = access_fixture(now_seconds);
+    let (generation, _account_bearer, mut policy) = access_fixture(now_seconds);
+    policy.public_connections = 2;
     let directory = tempfile::tempdir().unwrap();
     let store = Database::open(
         &directory.path().join("authority.sqlite"),
@@ -672,6 +698,23 @@ async fn draining_preserves_join_and_resume_for_an_existing_owner_share() {
     node.access.configure(policy).unwrap();
     set_admission(&node, generation, 1, Admission::Accepting);
     with_access_actor(node.clone(), store, &fixture, async |harness| {
+        // Public receivers exhaust the community ceiling before the owner publishes.
+        let guests = [10, 11].map(|id| {
+            let guest = harness
+                .capacity
+                .accept(
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                    windshare_relay_core::identifiers::ShareId::new([7; 12]).unwrap(),
+                    reference(id),
+                    fixture.now(false),
+                    CapacityTier::Anonymous,
+                )
+                .unwrap();
+            guest
+                .promote_role(RoleRequest::Receiver, CapacityTier::Anonymous)
+                .unwrap();
+            guest
+        });
         let _sender = harness.publish(1, Some(OWNER_KEY), &fixture).await;
         set_admission(&node, generation, 2, Admission::Draining);
         harness
@@ -679,12 +722,20 @@ async fn draining_preserves_join_and_resume_for_an_existing_owner_share() {
             .send(Event::Disconnected(reference(1)))
             .await
             .unwrap();
-        let mut resumed = harness.start_resume(2, Some(OWNER_KEY), &fixture).await;
+        let mut resumed = harness.start_resume(2, None, &fixture).await;
         assert_eq!(&read(&mut resumed).await[..4], b"WS2Q");
         harness.send(2, fixture.bytes("resumeProofB64")).await;
         assert_eq!(read(&mut resumed).await, fixture.bytes("registeredB64"));
         let mut joined = harness.send_join(3, &fixture).await;
         assert_eq!(&read(&mut joined).await[..4], b"WS2D");
+        drop(guests);
+        let load = harness.capacity.snapshot();
+        assert_eq!(load.receivers.in_use, 1);
+        let public = load.public.unwrap();
+        assert_eq!(
+            (public.senders, public.receivers, public.refusals),
+            (0, 0, 0)
+        );
     })
     .await;
 }

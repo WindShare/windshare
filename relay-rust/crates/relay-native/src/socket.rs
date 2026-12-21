@@ -64,7 +64,7 @@ pub async fn serve(
     )
     .await;
     let share = upgrade.share;
-    let handle = registry.attach(share, upgrade.admission.priority())?;
+    let handle = registry.attach(share, upgrade.admission.tier())?;
     tracing::debug!(event = "socket_connected", ?share, ?connection);
     let (stop, stopping) = watch::channel(false);
     let running = handle.generation.admit(

@@ -324,7 +324,7 @@ fn connection_load_round_trips_with_optional_public_ceiling_and_rate_refusals() 
     let pool = |limit, in_use| PoolLoad {
         in_use,
         limit,
-        authenticated_limit: limit - limit / 8,
+        standard_limit: limit - limit / 8,
         anonymous_limit: limit - 2 * (limit / 8),
         refusals: 1,
     };

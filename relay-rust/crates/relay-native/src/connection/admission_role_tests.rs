@@ -39,10 +39,10 @@ fn open(
         share,
         connection(id),
         UnixMillis(0),
-        AdmissionPriority::Authenticated,
+        CapacityTier::Standard,
     )?;
     if let Some(request) = request {
-        lease.promote_role(request)?;
+        lease.promote_role(request, CapacityTier::Standard)?;
     }
     Ok(lease)
 }
@@ -104,8 +104,12 @@ fn saturation_is_independent_in_both_directions_and_per_source() {
         Err(Refusal::Global(Pool::Receiver))
     ));
     let stop = open(&cap, OTHER, share, 9, None).unwrap();
-    receiver.promote_role(fresh(&reg)).unwrap();
-    sender.promote_role(RoleRequest::Receiver).unwrap();
+    receiver
+        .promote_role(fresh(&reg), CapacityTier::Standard)
+        .unwrap();
+    sender
+        .promote_role(RoleRequest::Receiver, CapacityTier::Standard)
+        .unwrap();
     let usage = cap.snapshot();
     assert_eq!(
         (
@@ -168,15 +172,17 @@ fn public_ceiling_reserves_joins_without_distorting_pool_thresholds() {
             share,
             connection(69),
             UnixMillis(0),
-            AdmissionPriority::Owner,
+            CapacityTier::Owner,
         )
         .unwrap();
-    owner.promote_role(fresh(&reg)).unwrap();
+    owner
+        .promote_role(fresh(&reg), CapacityTier::Owner)
+        .unwrap();
     let snapshot = cap.snapshot();
     // Pool thresholds reflect static node pool capacity even when owner traffic
     // and a public contribution ceiling are both active.
-    assert_eq!(snapshot.senders.authenticated_limit, 448);
-    assert_eq!(snapshot.receivers.authenticated_limit, 224);
+    assert_eq!(snapshot.senders.standard_limit, 448);
+    assert_eq!(snapshot.receivers.standard_limit, 224);
     assert_eq!(snapshot.senders.refusals, 0);
     assert_eq!(snapshot.receivers.refusals, 0);
     let public = snapshot.public.expect("configured public ceiling");
@@ -215,10 +221,14 @@ fn matching_resume_replaces_full_sender_on_same_ip_and_across_roaming_ips() {
                 share,
                 connection(8),
                 UnixMillis(0),
-                AdmissionPriority::Anonymous,
+                CapacityTier::Anonymous,
             )
             .unwrap();
-        assert!(lower_priority.promote_role(resume(&reg)).is_err());
+        assert!(
+            lower_priority
+                .promote_role(resume(&reg), CapacityTier::Anonymous)
+                .is_err()
+        );
         drop(lower_priority);
         let replacement = open(&cap, replacement_source, share, 3, Some(resume(&reg))).unwrap();
         assert!(open(&cap, replacement_source, share, 4, Some(resume(&reg))).is_err());
@@ -434,7 +444,7 @@ fn handover_limits_scale_with_sender_budgets_independently_of_controls() {
         .enumerate()
         .map(|(i, (share, reg))| open(&cap, LOCAL, *share, i as u64 + 1, Some(fresh(reg))).unwrap())
         .collect();
-    // 28 / 32 is the Authenticated threshold for senders = 32.
+    // 28 / 32 is the Standard threshold for senders = 32.
     let pending: Vec<_> = shares[..4]
         .iter()
         .enumerate()
@@ -444,13 +454,15 @@ fn handover_limits_scale_with_sender_budgets_independently_of_controls() {
                 *share,
                 connection(100 + i as u64),
                 UnixMillis(0),
-                AdmissionPriority::Authenticated,
+                CapacityTier::Standard,
             )
             .unwrap()
         })
         .collect();
     for (lease, (_, reg)) in pending.iter().zip(&shares[..4]) {
-        lease.promote_role(resume(reg)).unwrap();
+        lease
+            .promote_role(resume(reg), CapacityTier::Standard)
+            .unwrap();
     }
     assert_eq!(cap.snapshot().controls.in_use, 0);
     assert_eq!(cap.snapshot().senders.in_use, 28);
@@ -491,11 +503,11 @@ fn mismatched_route_share_and_unrelated_registrations_cannot_poison_handover() {
             share_b,
             connection(2),
             UnixMillis(0),
-            AdmissionPriority::Owner,
+            CapacityTier::Owner,
         )
         .unwrap();
     assert_eq!(
-        misrouted.promote_role(fresh(&reg_a)),
+        misrouted.promote_role(fresh(&reg_a), CapacityTier::Owner),
         Err(Refusal::ShareMismatch)
     );
     assert_eq!(cap.snapshot().senders.in_use, 1);
@@ -547,7 +559,7 @@ fn attempt_rate_refusals_do_not_increment_control_pool_refusals() {
             share,
             connection(1),
             UnixMillis(0),
-            AdmissionPriority::Owner,
+            CapacityTier::Owner,
         )
         .unwrap();
     assert_eq!(
@@ -556,7 +568,7 @@ fn attempt_rate_refusals_do_not_increment_control_pool_refusals() {
             share,
             connection(2),
             UnixMillis(0),
-            AdmissionPriority::Owner
+            CapacityTier::Owner
         )
         .err(),
         Some(Refusal::AttemptRate)
@@ -580,9 +592,9 @@ fn metrics_observe_listener_lifetime_and_priority_reserves() {
     let snapshot = metrics.snapshot().connections.unwrap();
     assert_eq!(
         (
-            snapshot.senders.authenticated_limit,
-            snapshot.receivers.authenticated_limit,
-            snapshot.controls.authenticated_limit
+            snapshot.senders.standard_limit,
+            snapshot.receivers.standard_limit,
+            snapshot.controls.standard_limit
         ),
         (448, 224, 28)
     );

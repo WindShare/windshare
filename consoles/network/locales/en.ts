@@ -208,7 +208,7 @@ export const en = {
   appliedPolicy: 'Policy (applied / saved)', residentShares: 'Resident shares',
   senderConnections: 'Sender connections', receiverConnections: 'Receiver connections', controlConnections: 'Control connections',
   anonymousLimit: (limit: number) => `Anonymous threshold ${number.format(limit)}`,
-  authenticatedLimit: (limit: number) => `Authenticated threshold ${number.format(limit)}`,
+  standardLimit: (limit: number) => `Standard threshold ${number.format(limit)}`,
   totalRefusals: (count: number) => `${number.format(count)} total ${count === 1 ? 'refusal' : 'refusals'}`,
   attemptRateRefusals: (count: number) => `${number.format(count)} rate-limited in total`,
   publicConnectionCeiling: 'Public connection ceiling',

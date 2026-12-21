@@ -111,6 +111,41 @@ fn damaged_interval_is_local_to_one_node_and_never_written_back_by_console_reads
 }
 
 #[test]
+fn legacy_pool_limits_survive_rollout_and_rewrite_on_the_next_status() {
+    let (mut auth, admin, node) = draining_relay();
+    let id = node.verifying_key().to_bytes();
+    let record = key("node-load", &id);
+    let mut row: Value = load(&auth.store, &record).unwrap().unwrap();
+    let pools = &mut row["load"]["connections"];
+    for name in ["senders", "receivers", "controls"] {
+        let fields = pools[name].as_object_mut().unwrap();
+        let limit = fields.remove("standard_limit").unwrap();
+        fields.insert("authenticated_limit".into(), limit);
+    }
+    save(&mut auth.store, &record, &row).unwrap();
+
+    let detail = auth.node_by_key(&admin, &id).unwrap();
+    let previous = detail.report.unwrap().heartbeat;
+    assert_eq!(previous.load.connections.as_deref(), Some(&pool_snapshot()));
+
+    // The authority upgrades first, so the next signed report can still use the old name.
+    auth.environment.now += REPORT_INTERVAL_SECONDS;
+    let batch_id = [2_u8; 16];
+    let batch = json!({
+        "id": batch_id,
+        "node": id,
+        "issuer": auth.signing.generation.issuer,
+        "created_at": auth.environment.now,
+        "body": { "kind": "status", "resident_accounts": [], "load": row["load"] }
+    });
+    let signed = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), &node);
+    let sample = auth.usage(&signed).unwrap().relay.unwrap();
+    assert_eq!(sample.interval.unwrap().seconds, REPORT_INTERVAL_SECONDS);
+    let updated: Value = load(&auth.store, &record).unwrap().unwrap();
+    assert_eq!(updated["load"]["connections"], json!(pool_snapshot()));
+}
+
+#[test]
 fn signed_status_replaces_a_broken_interval_from_raw_counters_with_one_read_and_write() {
     let (mut auth, admin, node) = draining_relay();
     let id = node.verifying_key().to_bytes();

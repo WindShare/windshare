@@ -7,7 +7,7 @@ export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
 // Reserved capacity can block new admissions before the physical pool fills.
 // Refusals are cumulative and can also be caused by per-source limits.
 function poolUnderPressure(pool: PoolLoad, anonymous: boolean): boolean {
-  const threshold = anonymous ? Math.min(pool.anonymous_limit, pool.authenticated_limit) : pool.authenticated_limit
+  const threshold = anonymous ? Math.min(pool.anonymous_limit, pool.standard_limit) : pool.standard_limit
   return pool.in_use > 0 && pool.in_use >= threshold
 }
 

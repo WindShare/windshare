@@ -124,6 +124,9 @@ func accessScenario(endpoint, console string) {
 	revokedTURN := issueManagedTURN(baseURL, first.AccessKey, true, p.TURNAll)
 	require(revokedTURN.Status == p.TURNRetryLater && len(revokedTURN.Credentials) == 0, fmt.Sprintf("revoked credential unexpectedly issued managed TURN: status=%v count=%d", revokedTURN.Status, len(revokedTURN.Credentials)))
 	probe(sender, 2)
+	// A fresh connection must still recover the receipt after the production
+	// client releases its STOP socket without a WebSocket close handshake.
+	stopRuntime(endpoint, stopped)
 	stop(endpoint, stopped)
 	check(sender.CloseNow())
 	sender = register(endpoint, f, true)

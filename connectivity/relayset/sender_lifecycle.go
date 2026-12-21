@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
-	"log/slog"
 	mathrand "math/rand/v2"
 	"net/http"
 	"slices"
@@ -39,6 +38,8 @@ type SenderLifecycleConfig struct {
 	ObserveConnection            func(SenderConnection) func()
 	ObserveAttempt               func(Attempt)
 	Attempts                     AttemptControl
+	// Shared by all shares of an engine. Standalone lifecycles may omit it.
+	Controls *SenderControls
 	// Jitter is applied only in the slow phase, keeping short outages responsive.
 	Jitter func(time.Duration) time.Duration
 }
@@ -112,6 +113,7 @@ type SenderLifecycle struct {
 	acceptMu   sync.Mutex
 
 	config              SenderLifecycleConfig
+	relay               v2.RelayIdentity
 	resume              v2.RegisterInit
 	stopID              v2.StopID
 	connection          SenderConnection
@@ -133,8 +135,12 @@ type SenderLifecycle struct {
 }
 
 func NewSenderLifecycle(config SenderLifecycleConfig) (*SenderLifecycle, error) {
+	endpoint, err := config.Candidate.validatedEndpoint()
+	if err != nil {
+		return nil, errors.Join(relayv2.ErrProtocol, err)
+	}
 	resume, err := relayv2.ResumeInit(config.Fresh)
-	if err != nil || config.Candidate.Validate() != nil || len(config.PrivateKey) != ed25519.PrivateKeySize ||
+	if err != nil || len(config.PrivateKey) != ed25519.PrivateKeySize ||
 		len(config.Descriptor) == 0 || len(config.Descriptor) > v2.MaxDescriptorBytes ||
 		sha256.Sum256(config.Descriptor) != config.Fresh.DescriptorDigest || sha256.Sum256(config.ResumeToken[:]) != config.Fresh.ResumeTokenHash {
 		return nil, errors.Join(relayv2.ErrProtocol, err)
@@ -166,6 +172,7 @@ func NewSenderLifecycle(config SenderLifecycleConfig) (*SenderLifecycle, error) 
 	recoveryContext, cancel := context.WithCancel(context.Background())
 	lifecycle := &SenderLifecycle{
 		config:            config,
+		relay:             endpoint.Identity,
 		resume:            resume,
 		stopID:            stopID,
 		connection:        connection,
@@ -376,20 +383,7 @@ func (lifecycle *SenderLifecycle) Cleanup(ctx context.Context) error {
 		defer lifecycle.recoveryMu.Unlock()
 		var stopErr error
 		if lifecycle.mayHaveRegistered {
-			var result relayv2.StopResult
-			result, stopErr = relayv2.Stop(ctx, relayv2.StopConfig{
-				RelayBaseURL:     lifecycle.config.Candidate.PublicURL,
-				ShareID:          lifecycle.config.Fresh.ShareID,
-				ShareInstance:    lifecycle.config.Fresh.ShareInstance,
-				PKHash:           lifecycle.config.Fresh.PKHash,
-				StopID:           lifecycle.stopID,
-				Dial:             lifecycle.dialOptions(true, Authorization{}),
-				SenderPrivateKey: lifecycle.config.PrivateKey,
-			})
-			if result == relayv2.StopAbsent {
-				slog.DebugContext(ctx, "relay_cleanup_route_absent",
-					"share_instance_id", lifecycle.config.Fresh.ShareInstance, "stop_id", lifecycle.stopID)
-			}
+			stopErr = lifecycle.stopRoute(ctx)
 		}
 		lifecycle.mu.Lock()
 		connection := lifecycle.connection

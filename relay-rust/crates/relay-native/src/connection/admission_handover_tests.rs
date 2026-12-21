@@ -27,11 +27,11 @@ fn open(
     source: IpAddr,
     share: ShareId,
     id: u64,
-    priority: AdmissionPriority,
+    tier: CapacityTier,
     request: RoleRequest<'_>,
 ) -> Result<Arc<Admission>, Refusal> {
-    let lease = capacity.accept(source, share, connection(id), UnixMillis(0), priority)?;
-    lease.promote_role(request)?;
+    let lease = capacity.accept(source, share, connection(id), UnixMillis(0), tier)?;
+    lease.promote_role(request, tier)?;
     Ok(lease)
 }
 
@@ -109,44 +109,36 @@ fn global_handover_overlaps_preserve_priority_reserves_and_tier_overlap_caps() {
         .map(|seed| registration_variant(&base, seed))
         .collect();
     let mut next_id = 1u64;
-    let mut admit = |ip, (share, reg): (ShareId, Registration), priority, is_resume| {
+    let mut admit = |ip, (share, reg): (ShareId, Registration), tier, is_resume| {
         let id = next_id;
         next_id += 1;
         let req = if is_resume { resume(&reg) } else { fresh(&reg) };
-        open(&cap, ip, share, id, priority, req)
+        open(&cap, ip, share, id, tier, req)
     };
 
     let mut held = Vec::new();
     let tiers = [
-        (AdmissionPriority::Anonymous, 0..384, 48, 0, 6, 384, 48),
-        (
-            AdmissionPriority::Authenticated,
-            384..448,
-            8,
-            10,
-            2,
-            448,
-            56,
-        ),
-        (AdmissionPriority::Owner, 448..512, 8, 20, 2, 512, 64),
+        (CapacityTier::Anonymous, 0..384, 48, 0, 6, 384, 48),
+        (CapacityTier::Standard, 384..448, 8, 10, 2, 448, 56),
+        (CapacityTier::Owner, 448..512, 8, 20, 2, 512, 64),
     ];
-    for (priority, range, overlap_count, ip_base, ip_spread, formal_total, overlap_total) in tiers {
+    for (tier, range, overlap_count, ip_base, ip_spread, formal_total, overlap_total) in tiers {
         let start = range.start;
         for (i, &variant) in variants[range].iter().enumerate() {
-            held.push(admit(source_ip(ip_base + i % ip_spread), variant, priority, false).unwrap());
+            held.push(admit(source_ip(ip_base + i % ip_spread), variant, tier, false).unwrap());
         }
         assert_eq!(
-            admit(source_ip(ip_base + 9), variants[514], priority, false).err(),
+            admit(source_ip(ip_base + 9), variants[514], tier, false).err(),
             Some(Refusal::Global(Pool::Sender))
         );
         for (i, &variant) in variants[start..start + overlap_count].iter().enumerate() {
-            held.push(admit(source_ip(ip_base + i % ip_spread), variant, priority, true).unwrap());
+            held.push(admit(source_ip(ip_base + i % ip_spread), variant, tier, true).unwrap());
         }
         assert_eq!(
             admit(
                 source_ip(ip_base + overlap_count % ip_spread),
                 variants[start + overlap_count],
-                priority,
+                tier,
                 true
             )
             .err(),
@@ -168,33 +160,33 @@ fn per_source_handover_overlaps_preserve_priority_reserves_and_tier_caps() {
         .map(|seed| registration_variant(&base, seed))
         .collect();
     let mut next_id = 1u64;
-    let mut admit = |ip, (share, reg): (ShareId, Registration), priority, is_resume| {
+    let mut admit = |ip, (share, reg): (ShareId, Registration), tier, is_resume| {
         let id = next_id;
         next_id += 1;
         let req = if is_resume { resume(&reg) } else { fresh(&reg) };
-        open(&cap, ip, share, id, priority, req)
+        open(&cap, ip, share, id, tier, req)
     };
 
     let mut held = Vec::new();
     let tiers = [
-        (AdmissionPriority::Anonymous, 0..96, 12, 96, 12),
-        (AdmissionPriority::Authenticated, 96..112, 2, 112, 14),
-        (AdmissionPriority::Owner, 112..128, 2, 128, 16),
+        (CapacityTier::Anonymous, 0..96, 12, 96, 12),
+        (CapacityTier::Standard, 96..112, 2, 112, 14),
+        (CapacityTier::Owner, 112..128, 2, 128, 16),
     ];
-    for (priority, range, overlap_count, expected_source, expected_overlaps) in tiers {
+    for (tier, range, overlap_count, expected_source, expected_overlaps) in tiers {
         let start = range.start;
         for &variant in &variants[range] {
-            held.push(admit(LOCAL, variant, priority, false).unwrap());
+            held.push(admit(LOCAL, variant, tier, false).unwrap());
         }
         assert_eq!(
-            admit(LOCAL, variants[129], priority, false).err(),
+            admit(LOCAL, variants[129], tier, false).err(),
             Some(Refusal::Source(Pool::Sender))
         );
         for &variant in &variants[start..start + overlap_count] {
-            held.push(admit(LOCAL, variant, priority, true).unwrap());
+            held.push(admit(LOCAL, variant, tier, true).unwrap());
         }
         assert_eq!(
-            admit(LOCAL, variants[start + overlap_count], priority, true).err(),
+            admit(LOCAL, variants[start + overlap_count], tier, true).err(),
             Some(Refusal::Source(Pool::Sender))
         );
         let state = cap.state.lock().unwrap();
@@ -207,7 +199,7 @@ fn per_source_handover_overlaps_preserve_priority_reserves_and_tier_caps() {
 }
 
 #[test]
-fn handover_allows_anonymous_to_authenticated_upgrade_and_blocks_subsequent_downgrade() {
+fn handover_allows_anonymous_to_standard_upgrade_and_blocks_subsequent_downgrade() {
     let base = Fixture::new().bytes("registerInitB64");
     let (share_a, reg_a) = registration_variant(&base, 1);
 
@@ -220,7 +212,7 @@ fn handover_allows_anonymous_to_authenticated_upgrade_and_blocks_subsequent_down
             LOCAL,
             share_a,
             1,
-            AdmissionPriority::Anonymous,
+            CapacityTier::Anonymous,
             fresh(&reg_a),
         )
         .unwrap();
@@ -229,7 +221,7 @@ fn handover_allows_anonymous_to_authenticated_upgrade_and_blocks_subsequent_down
             replacement_source,
             share_a,
             2,
-            AdmissionPriority::Authenticated,
+            CapacityTier::Standard,
             resume(&reg_a),
         )
         .unwrap();
@@ -240,7 +232,7 @@ fn handover_allows_anonymous_to_authenticated_upgrade_and_blocks_subsequent_down
             LOCAL,
             share_a,
             3,
-            AdmissionPriority::Anonymous,
+            CapacityTier::Anonymous,
             RoleRequest::Receiver,
         )
         .unwrap();
@@ -253,14 +245,14 @@ fn handover_allows_anonymous_to_authenticated_upgrade_and_blocks_subsequent_down
         assert_eq!(cap.snapshot().public.unwrap().senders, 1);
         assert_eq!(cap.state.lock().unwrap().senders.public_overlaps(), 0);
         if original_closes_first {
-            // Once the upgraded Authenticated survivor owns the lease, Anonymous cannot downgrade it.
+            // Once the upgraded Standard survivor owns the lease, Anonymous cannot downgrade it.
             assert_eq!(
                 open(
                     &cap,
                     replacement_source,
                     share_a,
                     4,
-                    AdmissionPriority::Anonymous,
+                    CapacityTier::Anonymous,
                     resume(&reg_a),
                 )
                 .err(),
@@ -296,39 +288,31 @@ fn handover_allows_owner_upgrade_and_rejects_owner_downgrade_across_public_ceili
             LOCAL,
             share_a,
             10,
-            AdmissionPriority::Anonymous,
+            CapacityTier::Anonymous,
             fresh(&reg_a),
         )
         .unwrap();
-        let owner_b = open(
-            &cap,
-            THIRD,
-            share_b,
-            11,
-            AdmissionPriority::Owner,
-            fresh(&reg_b),
-        )
-        .unwrap();
+        let owner_b = open(&cap, THIRD, share_b, 11, CapacityTier::Owner, fresh(&reg_b)).unwrap();
         // Owner -> non-Owner downgrade cannot bypass saturated PublicCeiling (1 / 1).
-        for downgrade in [
-            AdmissionPriority::Anonymous,
-            AdmissionPriority::Authenticated,
-        ] {
+        for downgrade in [CapacityTier::Anonymous, CapacityTier::Standard] {
             assert_eq!(
                 open(&cap, THIRD, share_b, 12, downgrade, resume(&reg_b)).err(),
                 Some(Refusal::PublicCeiling)
             );
         }
         // Anonymous -> Owner upgrade succeeds with zero public_overlaps (only `original` is public).
-        let promoted = open(
-            &cap,
-            replacement_source,
-            share_a,
-            13,
-            AdmissionPriority::Owner,
-            resume(&reg_a),
-        )
-        .unwrap();
+        let promoted = cap
+            .accept(
+                replacement_source,
+                share_a,
+                connection(13),
+                UnixMillis(0),
+                CapacityTier::Standard,
+            )
+            .unwrap();
+        promoted
+            .promote_role(resume(&reg_a), CapacityTier::Owner)
+            .unwrap();
         assert_eq!(cap.snapshot().senders.in_use, 2);
         assert_eq!(cap.snapshot().public.unwrap().senders, 1);
         assert_eq!(cap.state.lock().unwrap().senders.overlaps(), 1);
@@ -338,7 +322,7 @@ fn handover_allows_owner_upgrade_and_rejects_owner_downgrade_across_public_ceili
             LOCAL,
             share_a,
             14,
-            AdmissionPriority::Anonymous,
+            CapacityTier::Anonymous,
             RoleRequest::Receiver,
         )
         .unwrap();
@@ -383,7 +367,7 @@ fn cross_ip_handover_into_source_with_same_ip_overlaps_uses_formal_source_count(
                 LOCAL,
                 share,
                 i as u64 + 1,
-                AdmissionPriority::Anonymous,
+                CapacityTier::Anonymous,
                 fresh(&reg),
             )
             .unwrap(),
@@ -396,13 +380,13 @@ fn cross_ip_handover_into_source_with_same_ip_overlaps_uses_formal_source_count(
                 LOCAL,
                 share,
                 200 + i as u64,
-                AdmissionPriority::Anonymous,
+                CapacityTier::Anonymous,
                 resume(&reg),
             )
             .unwrap(),
         );
     }
-    // Fill Authenticated global ceiling (112) via OTHER; one Authenticated sender on OTHER
+    // Fill Standard global ceiling (112) via OTHER; one Standard sender on OTHER
     // then roams onto LOCAL via RESUME while LOCAL has 96 formal + 12 same-IP overlaps.
     for (i, &(share, reg)) in variants[96..112].iter().enumerate() {
         held.push(
@@ -411,7 +395,7 @@ fn cross_ip_handover_into_source_with_same_ip_overlaps_uses_formal_source_count(
                 OTHER,
                 share,
                 400 + i as u64,
-                AdmissionPriority::Authenticated,
+                CapacityTier::Standard,
                 fresh(&reg),
             )
             .unwrap(),
@@ -423,7 +407,7 @@ fn cross_ip_handover_into_source_with_same_ip_overlaps_uses_formal_source_count(
         LOCAL,
         roam_share,
         500,
-        AdmissionPriority::Authenticated,
+        CapacityTier::Standard,
         resume(&roam_reg),
     )
     .unwrap();

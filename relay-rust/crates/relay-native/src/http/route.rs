@@ -112,6 +112,21 @@ fn share_hint<B>(request: &Request<B>) -> Result<ShareId> {
     share.ok_or_else(|| anyhow!("missing share_id routing hint"))
 }
 
+pub(super) fn capacity_refusal(owner_reserve: bool) -> Response<ResponseBody> {
+    let mut response = reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "relay connection capacity exceeded\n",
+    );
+    // A generic proxy 503 or a node cooldown must never solicit a local key.
+    if owner_reserve {
+        response.headers_mut().insert(
+            "windshare-admission",
+            header::HeaderValue::from_static("owner-reserve"),
+        );
+    }
+    response
+}
+
 pub(super) fn unavailable(body: &'static str) -> Response<ResponseBody> {
     let mut response = reply(StatusCode::SERVICE_UNAVAILABLE, body);
     response.headers_mut().insert(

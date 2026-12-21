@@ -1,5 +1,5 @@
 use super::*;
-use crate::connection::AdmissionPriority::Authenticated;
+use crate::connection::CapacityTier::Standard;
 use crate::{
     connection,
     test_support::{Fixture, connection as reference},
@@ -184,7 +184,7 @@ async fn assert_reaped_without_actor(server: Server, share: ShareId) {
 async fn rebuild_waits_for_writer_destruction_and_fences_old_callbacks() {
     let (_directory, registry, fixture) = registry();
     let share = fixture.identity().share;
-    let old = registry.attach(share, Authenticated).unwrap();
+    let old = registry.attach(share, Standard).unwrap();
     let HeldSocket {
         server,
         mut client,
@@ -221,14 +221,14 @@ async fn rebuild_waits_for_writer_destruction_and_fences_old_callbacks() {
     timeout(TEST_BUDGET, started).await.unwrap().unwrap();
     assert!(!socket.is_finished());
     assert!(
-        registry.attach(share, Authenticated).is_err(),
+        registry.attach(share, Standard).is_err(),
         "closed mailbox bypassed live writer"
     );
     let sibling = ShareId::new([2; 12]).unwrap();
-    let _sibling = registry.attach(sibling, Authenticated).unwrap();
+    let _sibling = registry.attach(sibling, Standard).unwrap();
     assert_eq!(registry.actors.lock().unwrap().len(), 2);
     assert!(
-        registry.attach(share, Authenticated).is_err(),
+        registry.attach(share, Standard).is_err(),
         "another share's eviction sweep lost the barrier"
     );
     assert!(old.generation.admit(&old.tx, async {}).is_err());
@@ -242,7 +242,7 @@ async fn rebuild_waits_for_writer_destruction_and_fences_old_callbacks() {
     timeout(TEST_BUDGET, old.generation.wait_released())
         .await
         .unwrap();
-    let next = registry.attach(share, Authenticated).unwrap();
+    let next = registry.attach(share, Standard).unwrap();
     assert_ne!(
         next.generation.identity().incarnation,
         old.generation.identity().incarnation
@@ -297,9 +297,9 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
     let share = fixture.identity().share;
     let source = "192.0.2.1".parse().unwrap();
     let admission = capacity
-        .accept(source, share, reference(1), now, Authenticated)
+        .accept(source, share, reference(1), now, Standard)
         .unwrap();
-    let old = registry.attach(share, Authenticated).unwrap();
+    let old = registry.attach(share, Standard).unwrap();
     let HeldSocket {
         server,
         mut client,
@@ -341,7 +341,7 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
     let actor = old.task.clone();
     assert!(
         capacity
-            .accept(source, share, reference(2), now, Authenticated)
+            .accept(source, share, reference(2), now, Standard)
             .is_err()
     );
     let other = capacity
@@ -350,7 +350,7 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
             share,
             reference(3),
             registry.environment.now(),
-            Authenticated,
+            Standard,
         )
         .unwrap();
     assert!(
@@ -360,7 +360,7 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
                 share,
                 reference(4),
                 now,
-                Authenticated
+                Standard
             )
             .is_err()
     );
@@ -389,7 +389,7 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
     assert!(reopened.generation() > NonZeroU64::MIN);
     assert!(
         capacity
-            .accept(source, share, reference(5), now, Authenticated)
+            .accept(source, share, reference(5), now, Standard)
             .is_ok()
     );
 }
@@ -560,11 +560,11 @@ async fn connect_share(
     conn_id: u64,
     secret: Option<&str>,
 ) -> (Arc<Handle>, connection::Writer) {
-    let handle = registry.attach(share, Authenticated).unwrap();
+    let handle = registry.attach(share, Standard).unwrap();
     let admission = crate::test_support::socket_admission_for(share);
     if let Some(secret) = secret {
         let mut bearer = crate::node::access::Bearer::new(secret);
-        registry.node.access.admission_priority(
+        registry.node.access.control_tier(
             share,
             Some(&mut bearer),
             registry.environment.now().0 / 1000,

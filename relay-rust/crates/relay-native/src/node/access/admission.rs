@@ -1,5 +1,5 @@
 use super::{BoundAccount, Service, State, devices::CredentialEntry};
-use crate::connection::AdmissionPriority;
+use crate::connection::CapacityTier;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::sync::Arc;
 use windshare_relay_access::{
@@ -172,38 +172,47 @@ impl AuthorizedIdentity<'_> {
 }
 
 impl Service {
-    pub(crate) fn admission_priority(
+    pub(crate) fn control_tier(
         &self,
         share: ShareId,
         bearer: Option<&mut Bearer>,
         now: u64,
-    ) -> AdmissionPriority {
+    ) -> CapacityTier {
         let state = self.read();
-        if let Some(priority) = state.known_priority(share, bearer.as_deref()) {
-            return priority;
+        if let Some(tier) = state.known_control_tier(share, bearer.as_deref()) {
+            return tier;
         }
         drop(state);
         let Some(bearer) = bearer else {
-            return AdmissionPriority::Anonymous;
+            return CapacityTier::Anonymous;
         };
         let Ok(proof) = bearer.ticket_proof(self, now) else {
-            return AdmissionPriority::Anonymous;
+            return CapacityTier::Anonymous;
         };
 
         let state = self.read();
-        let priority = state
-            .known_priority(share, Some(bearer))
+        let tier = state
+            .known_control_tier(share, Some(bearer))
             .unwrap_or_else(|| {
                 state
                     .authorized_identity(share, Some(bearer), Some(Ok(proof.as_ref())), now)
-                    .map_or(AdmissionPriority::Anonymous, |identity| {
-                        state.priority_for(identity.attribution())
+                    .map_or(CapacityTier::Anonymous, |identity| {
+                        state.tier_for(identity.attribution())
                     })
             });
         drop(state);
         // Keep proof of the signature on this connection. Policy is checked again at REGISTER.
         bearer.ticket = TicketEvidence::Verified(proof);
-        priority
+        tier
+    }
+
+    pub(crate) fn may_offer_owner_reserve(&self, share: ShareId) -> bool {
+        // An owner's STOP or RESUME can arrive before residency is restored after a restart.
+        // A hint never grants capacity: the retry must present a valid owner key.
+        let state = self.read();
+        state
+            .resident_attribution(share)
+            .is_none_or(|attribution| state.owner(attribution))
     }
 
     pub(crate) fn egress_owner(
@@ -218,12 +227,7 @@ impl Service {
         // An explicit bearer that does not match an active local credential
         // (such as an official account ticket) cannot represent an owner share.
         let attribution = forwarded
-            .or_else(|| {
-                state
-                    .residents
-                    .get(&share)
-                    .map(|(attribution, _)| *attribution)
-            })
+            .or_else(|| state.resident_attribution(share))
             .or_else(|| {
                 let entry = state.credentials.get(bearer?.digest)?;
                 state
@@ -286,27 +290,30 @@ impl Service {
 }
 
 impl State {
-    fn known_priority(&self, share: ShareId, bearer: Option<&Bearer>) -> Option<AdmissionPriority> {
-        let resident = self
-            .residents
+    fn resident_attribution(&self, share: ShareId) -> Option<Attribution> {
+        self.residents
             .get(&share)
-            .map(|(attribution, _)| *attribution)
-            .filter(|attribution| {
-                *attribution != Attribution::Anonymous && !self.denied(share, *attribution)
-            });
+            .map(|&(attribution, _)| attribution)
+    }
+
+    fn known_control_tier(&self, share: ShareId, bearer: Option<&Bearer>) -> Option<CapacityTier> {
         let local = bearer.and_then(|bearer| self.credentials.get(bearer.digest));
-        let local_attribution = local.and_then(|entry| self.local_attribution(entry));
-        if resident.is_some_and(|attribution| self.owner(attribution))
-            || local_attribution.is_some_and(|attribution| self.owner(attribution))
+        if let Some(attribution) = local
+            .and_then(|entry| self.local_attribution(entry))
+            .filter(|value| !self.denied(share, *value))
         {
-            Some(AdmissionPriority::Owner)
-        } else if resident.is_some()
-            || local_attribution.is_some_and(|attribution| !self.denied(share, attribution))
-        {
-            Some(AdmissionPriority::Authenticated)
-        } else {
-            local.map(|_| AdmissionPriority::Anonymous)
+            return Some(self.tier_for(attribution));
         }
+
+        // JOIN, RESUME and STOP normally arrive without a node credential. A
+        // registered share can give them headroom over anonymous traffic, but
+        // only the caller's own local credential can spend the owner reserve.
+        if self.resident_attribution(share).is_some_and(|attribution| {
+            attribution != Attribution::Anonymous && !self.denied(share, attribution)
+        }) {
+            return Some(CapacityTier::Standard);
+        }
+        local.map(|_| CapacityTier::Anonymous)
     }
 
     fn authorized_identity(

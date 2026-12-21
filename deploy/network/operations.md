@@ -160,7 +160,7 @@ On Nginx hosts, also merge [worker limits](nginx-workers.conf.template) into the
 
 Keep node state in `/var/lib/windshare-network`. For **node schema v9**, back up the old database and start with a fresh relay SQLite database. Keep the identity file and separate `.console.sqlite`. This resets self-hosted `contribution` policy and `relay_budgets`.
 
-Deploy the updated authority before nodes that add signed heartbeat fields and do not roll it back behind them. Keep matching builds for signed status v4 and block snapshots. When migrating authority keys from `restriction/*` to `block/*`, recreate the authority Durable Object or re-apply active blocks in place. Install the helper as root on each node and stream a trusted binary with its expected SHA-256.
+Upgrade the authority first. Do not roll it back after it stores `standard_limit`, even if nodes still send `authenticated_limit`. Keep matching builds for signed status v4 and block snapshots. When migrating authority keys from `restriction/*` to `block/*`, recreate the authority Durable Object or re-apply active blocks in place. Install the helper as root on each node and stream a trusted binary with its expected SHA-256.
 
 ```sh
 sudo install -o root -g root -m 0755 scripts/deploy/network/install-wsrelay.sh \

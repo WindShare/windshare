@@ -1,6 +1,5 @@
-use super::ConnectionLimits;
+use super::{CapacityTier, ConnectionLimits};
 use std::ops::{Index, IndexMut};
-use windshare_relay_core::identifiers::ShareId;
 
 // Keep the single operator-defined public ceiling, including receivers.
 // A small node must still have room for a sender and its first recipient.
@@ -36,20 +35,9 @@ impl Pool {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Slot {
-    Control,
-    Sender(ShareId),
-    Receiver,
-}
-
-impl Slot {
-    pub(super) const fn pool(self) -> Pool {
-        match self {
-            Self::Control => Pool::Control,
-            Self::Sender(_) => Pool::Sender,
-            Self::Receiver => Pool::Receiver,
-        }
-    }
+pub(super) struct Slot {
+    pub(super) pool: Pool,
+    pub(super) tier: CapacityTier,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

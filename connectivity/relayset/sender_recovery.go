@@ -74,60 +74,81 @@ func (lifecycle *SenderLifecycle) recoverOwned(callerContext context.Context) er
 	return lifecycle.recoverRegistration(callerContext, recoveryContext)
 }
 
-func (lifecycle *SenderLifecycle) recoverRegistration(callerContext, recoveryContext context.Context) error {
-	deadline := lifecycle.config.Clock.Now().Add(senderRelayRecoveryWindow)
-	delay := senderRelayRetryInitial
-	attempt := uint32(1)
-	slow := false
-	waitingAnnounced := false
-	for {
-		if err := lifecycle.waitForServerRetry(callerContext, recoveryContext); err != nil {
+type recoverySchedule struct {
+	deadline         time.Time
+	delay            time.Duration
+	slow             bool
+	waitingAnnounced bool
+}
+
+func (lifecycle *SenderLifecycle) recoverRegistration(caller, recovery context.Context) error {
+	schedule := recoverySchedule{
+		deadline: lifecycle.config.Clock.Now().Add(senderRelayRecoveryWindow),
+		delay:    senderRelayRetryInitial,
+	}
+	for number := uint32(1); ; number = nextAttemptNumber(number) {
+		if err := lifecycle.waitForServerRetry(caller, recovery); err != nil {
 			return err
 		}
-		resume := lifecycle.resumeNext
-		permit, authorization, err := lifecycle.acquireRegistrationAttempt(recoveryContext, resume, attempt)
-		if err != nil {
-			return lifecycle.attemptCause(callerContext, recoveryContext, err)
+		event := Attempt{
+			ShareInstance: lifecycle.config.Fresh.ShareInstance, Number: number, State: AttemptStarted,
+			Generation: lifecycle.generation, Slow: schedule.slow, Resume: lifecycle.resumeNext,
 		}
-		started := lifecycle.config.Clock.Now()
-		event := Attempt{ShareInstance: lifecycle.config.Fresh.ShareInstance, Number: attempt, State: AttemptStarted, Generation: lifecycle.generation, Slow: slow, Resume: resume}
-		lifecycle.observeRecoveryAttempt(event)
-		dialErr := lifecycle.connectAttempt(callerContext, recoveryContext, resume, permit, &event, authorization)
-		cause := lifecycle.recoveryCause(callerContext, recoveryContext)
-		releaseAttemptPermit(permit, cause, dialErr)
-		event.Duration = lifecycle.config.Clock.Now().Sub(started)
-		if cause != nil {
-			return cause
+		if err := lifecycle.runRegistrationAttempt(caller, recovery, &event, &schedule); err != nil {
+			return err
 		}
-		if dialErr == nil {
-			lifecycle.serverRetryAt = time.Time{}
-			event.State, event.Generation = AttemptSucceeded, lifecycle.generation
-			lifecycle.observeRecoveryAttempt(event)
+		if event.State == AttemptSucceeded {
 			return nil
 		}
-		if errors.Is(dialErr, errParked) {
-			event.State = AttemptParked
-			lifecycle.observeRecoveryAttempt(event)
-			attempt = nextAttemptNumber(attempt)
-			continue
+		if event.NextDelay > 0 {
+			if err := lifecycle.config.Clock.Wait(recovery, event.NextDelay, lifecycle.wake); err != nil {
+				return lifecycle.attemptCause(caller, recovery, err)
+			}
+			schedule.delay = min(schedule.delay*2, senderRelayRetryMaximum)
 		}
-		if errors.Is(dialErr, errReauthorize) {
-			attempt = nextAttemptNumber(attempt)
-			continue
-		}
-		if terminalErr := lifecycle.terminalDialFailure(&event, authorization, dialErr); terminalErr != nil {
-			return terminalErr
-		}
-		if err := lifecycle.markRetrying(); err != nil {
-			return err
-		}
-		wait := lifecycle.nextRetryWait(&event, &slow, &waitingAnnounced, deadline, delay)
-		if err := lifecycle.config.Clock.Wait(recoveryContext, wait, lifecycle.wake); err != nil {
-			return lifecycle.attemptCause(callerContext, recoveryContext, err)
-		}
-		delay = min(delay*2, senderRelayRetryMaximum)
-		attempt = nextAttemptNumber(attempt)
 	}
+}
+
+func (lifecycle *SenderLifecycle) runRegistrationAttempt(caller, recovery context.Context, event *Attempt, schedule *recoverySchedule) error {
+	admission, err := lifecycle.acquireRegistrationAttempt(recovery, event.Resume, event.Number)
+	if err != nil {
+		return lifecycle.attemptCause(caller, recovery, err)
+	}
+	// Publish a server cooldown to sibling shares before waking the next
+	// queued resume. Local backoff always runs outside both permits.
+	if admission.releaseControl != nil {
+		defer admission.releaseControl()
+	}
+	started := lifecycle.config.Clock.Now()
+	lifecycle.observeRecoveryAttempt(*event)
+	dialErr := lifecycle.connectAttempt(caller, recovery, event, admission)
+	cause := lifecycle.recoveryCause(caller, recovery)
+	releaseAttemptPermit(admission.permit, cause, dialErr)
+	event.Duration = lifecycle.config.Clock.Now().Sub(started)
+	switch {
+	case cause != nil:
+		return cause
+	case dialErr == nil:
+		lifecycle.serverRetryAt = time.Time{}
+		event.State, event.Generation = AttemptSucceeded, lifecycle.generation
+		lifecycle.observeRecoveryAttempt(*event)
+		return nil
+	case errors.Is(dialErr, errParked):
+		event.State = AttemptParked
+		lifecycle.observeRecoveryAttempt(*event)
+		return nil
+	case errors.Is(dialErr, errReauthorize):
+		event.State = AttemptAuthorization
+		return nil
+	}
+	if err := lifecycle.terminalDialFailure(event, admission.authorization, dialErr); err != nil {
+		return err
+	}
+	if err := lifecycle.markRetrying(); err != nil {
+		return err
+	}
+	lifecycle.scheduleRetry(event, schedule)
+	return nil
 }
 
 func nextAttemptNumber(attempt uint32) uint32 {
@@ -159,20 +180,19 @@ func (lifecycle *SenderLifecycle) markRetrying() error {
 	return nil
 }
 
-func (lifecycle *SenderLifecycle) nextRetryWait(event *Attempt, slow, waitingAnnounced *bool, deadline time.Time, delay time.Duration) time.Duration {
+func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recoverySchedule) {
 	now := lifecycle.config.Clock.Now()
-	*slow = *slow || !now.Add(delay).Before(deadline)
-	wait := max(lifecycle.retryDelay(delay, *slow), event.ServerRetryAt.Sub(now))
+	schedule.slow = schedule.slow || !now.Add(schedule.delay).Before(schedule.deadline)
+	event.NextDelay = max(lifecycle.retryDelay(schedule.delay, schedule.slow), event.ServerRetryAt.Sub(now))
 	// Announce the actual wait crossing the fast window without delaying this retry further.
-	*slow = *slow || !now.Add(wait).Before(deadline)
-	event.NextDelay = wait
+	schedule.slow = schedule.slow || !now.Add(event.NextDelay).Before(schedule.deadline)
 	lifecycle.observeRecoveryAttempt(*event)
-	if *slow && !*waitingAnnounced {
-		event.State, event.Failure, event.Slow, event.NextDelay = AttemptWaiting, nil, true, wait
-		lifecycle.observeRecoveryAttempt(*event)
-		*waitingAnnounced = true
+	if schedule.slow && !schedule.waitingAnnounced {
+		waiting := *event
+		waiting.State, waiting.Failure, waiting.Slow = AttemptWaiting, nil, true
+		lifecycle.observeRecoveryAttempt(waiting)
+		schedule.waitingAnnounced = true
 	}
-	return wait
 }
 
 func (lifecycle *SenderLifecycle) beginAttempt(ctx context.Context) (AttemptPermit, error) {
@@ -244,16 +264,19 @@ func (lifecycle *SenderLifecycle) attemptCause(caller, recovery context.Context,
 
 // connectAttempt contains ownership arbitration around one bounded handshake.
 // A success observed after cancellation is retired before it can advertise readiness.
-func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Context, resume bool, permit AttemptPermit, attempt *Attempt, authorization Authorization) error {
+func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Context, attempt *Attempt, admission dialAdmission) error {
+	resume, authorization := attempt.Resume, admission.authorization
 	init := lifecycle.config.Fresh
 	var descriptor []byte
+	var dialOptions relayv2.DialOptions
 	if resume {
 		init = lifecycle.resume
+		dialOptions = lifecycle.controlDialOptions()
 	} else {
 		descriptor = lifecycle.config.Descriptor
+		dialOptions = lifecycle.registrationDialOptions(authorization)
 	}
 	dialContext, cancel := context.WithTimeout(recovery, senderRelayAttemptTimeout)
-	dialOptions := lifecycle.dialOptions(resume, authorization)
 	stageAttempt := *attempt
 	dialOptions.ObserveStage = func(stage relayv2.DialStage) {
 		event := stageAttempt
@@ -298,7 +321,7 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 	if err == nil && !connection.valid() {
 		err = relayv2.ErrProtocol
 	}
-	if err == nil && permit != nil && !permit.Admit() {
+	if err == nil && admission.permit != nil && !admission.permit.Admit() {
 		err = errParked
 	}
 	if err == nil {

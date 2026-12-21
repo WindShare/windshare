@@ -405,12 +405,22 @@ fn control_concurrency_and_attempt_rate_remain_bounded() {
             .refusal,
         None
     );
-    assert_eq!(
-        relay
-            .handle(Input::Connected(connection(2)), fixture.at)
-            .refusal,
-        Some(Error::Capacity)
-    );
+    let duplicate = relay.handle(Input::Connected(connection(1)), fixture.at);
+    assert_eq!(duplicate.refusal, Some(Error::UnknownConnection));
+    assert!(duplicate.outputs.is_empty());
+
+    let refused = relay.handle(Input::Connected(connection(2)), fixture.at);
+    assert_eq!(refused.refusal, Some(Error::Capacity));
+    assert!(matches!(
+        refused.outputs.as_slice(),
+        [
+            Output::Send {
+                connection: target,
+                control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)),
+            },
+            Output::Close(closed),
+        ] if *target == connection(2) && closed == target && *retry == ADMISSION_RETRY
+    ));
     let _ = relay.handle(Input::Closed(connection(1)), fixture.at);
     assert_eq!(
         relay
@@ -419,15 +429,15 @@ fn control_concurrency_and_attempt_rate_remain_bounded() {
         None
     );
     let _ = relay.handle(Input::Closed(connection(2)), fixture.at);
-    assert_eq!(
-        relay
-            .handle(
-                Input::Connected(connection(3)),
-                UnixMillis(fixture.at.0 + 99)
-            )
-            .refusal,
-        Some(Error::HandshakeRate)
+    let throttled = relay.handle(
+        Input::Connected(connection(3)),
+        UnixMillis(fixture.at.0 + 99),
     );
+    assert_eq!(throttled.refusal, Some(Error::HandshakeRate));
+    assert!(matches!(
+        throttled.outputs.as_slice(),
+        [Output::Close(target)] if *target == connection(3)
+    ));
     assert_eq!(
         relay
             .handle(

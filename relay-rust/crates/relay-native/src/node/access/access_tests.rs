@@ -1,5 +1,5 @@
 use super::*;
-use crate::connection::AdmissionPriority;
+use crate::connection::CapacityTier;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use windshare_relay_access::{
@@ -133,8 +133,8 @@ fn old_tickets_do_not_revive_allowance_or_revoked_credentials() {
     let mut token = Bearer::new(&URL_SAFE_NO_PAD.encode(ticket.issue(generation, &key).unwrap()));
     let attribution = ticket.attribution();
     assert_eq!(
-        service.admission_priority(share(1), Some(&mut token), NOW),
-        AdmissionPriority::Authenticated
+        service.control_tier(share(1), Some(&mut token), NOW),
+        CapacityTier::Standard
     );
     assert_eq!(service.class(attribution, NOW).1, Some(Allowance::Stale));
     assert!(matches!(
@@ -214,8 +214,8 @@ fn registration_retries_generation_mismatches_and_revalidates_cached_proof() {
     let previous_token = URL_SAFE_NO_PAD.encode(ticket.issue(generation, &key).unwrap());
     let mut previous_bearer = Bearer::new(&previous_token);
     assert_eq!(
-        service.admission_priority(share(1), Some(&mut previous_bearer), NOW),
-        AdmissionPriority::Authenticated
+        service.control_tier(share(1), Some(&mut previous_bearer), NOW),
+        CapacityTier::Standard
     );
     assert!(matches!(
         service.authorize(share(1), Some(&previous_bearer), ticket.expires_at),
@@ -238,8 +238,8 @@ fn registration_retries_generation_mismatches_and_revalidates_cached_proof() {
     let next_token = URL_SAFE_NO_PAD.encode(next_ticket.issue(next_generation, &next_key).unwrap());
     let mut next_bearer = Bearer::new(&next_token);
     assert_eq!(
-        service.admission_priority(share(1), Some(&mut next_bearer), NOW),
-        AdmissionPriority::Anonymous
+        service.control_tier(share(1), Some(&mut next_bearer), NOW),
+        CapacityTier::Anonymous
     );
     assert!(matches!(
         service.authorize(share(1), Some(&next_bearer), NOW),
@@ -314,8 +314,8 @@ fn removing_an_issuer_disables_new_admission_and_preserves_generation_high_water
     let (service, ticket, key, generation, mut policy) = identity();
     let mut token = Bearer::new(&URL_SAFE_NO_PAD.encode(ticket.issue(generation, &key).unwrap()));
     assert_eq!(
-        service.admission_priority(share(1), Some(&mut token), NOW),
-        AdmissionPriority::Authenticated
+        service.control_tier(share(1), Some(&mut token), NOW),
+        CapacityTier::Standard
     );
     service
         .apply_authority(
@@ -351,10 +351,8 @@ fn removing_an_issuer_disables_new_admission_and_preserves_generation_high_water
     ));
 }
 
-#[test]
-fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
-    let service = Service::default();
-    let credential = Credential {
+fn owner_key() -> Credential {
+    Credential {
         source: windshare_relay_access::CredentialSource::Configuration,
         principal: [1; 16],
         id: [2; 16],
@@ -363,7 +361,55 @@ fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
         created_at: NOW,
         last_used_at: None,
         state: CredentialState::Active,
-    };
+    }
+}
+
+fn guest_key() -> Credential {
+    Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
+        principal: [3; 16],
+        id: [4; 16],
+        name: "guest".into(),
+        digest: Digest::of(b"guest-secret"),
+        created_at: NOW,
+        last_used_at: None,
+        state: CredentialState::Active,
+    }
+}
+
+#[test]
+fn owner_control_reserve_requires_an_active_owner_credential() {
+    let (service, ticket, key, generation, mut policy) = identity();
+    let owner = owner_key();
+    let attribution = owner.active_attribution().unwrap();
+    policy.owner_principals.push(owner.principal);
+    policy.credentials = vec![owner, guest_key()];
+    service.configure(policy.clone()).unwrap();
+    let target = share(1);
+    let resident = service.reserve(target, attribution).unwrap();
+    let tier =
+        |token: Option<&str>| service.control_tier(target, token.map(Bearer::new).as_mut(), NOW);
+    let account = URL_SAFE_NO_PAD.encode(ticket.issue(generation, &key).unwrap());
+    assert_eq!(tier(Some("owner-secret")), CapacityTier::Owner);
+    for token in [
+        None,
+        Some("unknown"),
+        Some("guest-secret"),
+        Some(account.as_str()),
+    ] {
+        assert_eq!(tier(token), CapacityTier::Standard);
+    }
+    assert_eq!(resident.role_tier(), CapacityTier::Owner);
+    policy.credentials[0].state = CredentialState::Revoked { at: NOW };
+    service.configure(policy).unwrap();
+    assert_eq!(tier(Some("owner-secret")), CapacityTier::Anonymous);
+    assert_eq!(tier(None), CapacityTier::Anonymous);
+}
+
+#[test]
+fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
+    let service = Service::default();
+    let credential = owner_key();
     service
         .configure(Policy {
             owner_reserved_shares: crate::config::MAX_RESIDENT_SHARES - 1,
@@ -382,8 +428,8 @@ fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
     ));
     let mut token = Bearer::new("owner-secret");
     assert_eq!(
-        service.admission_priority(share(2), Some(&mut token), NOW),
-        AdmissionPriority::Owner
+        service.control_tier(share(2), Some(&mut token), NOW),
+        CapacityTier::Owner
     );
     assert_eq!(
         service.credential_by_id([2; 16]).unwrap().last_used_at,
@@ -410,26 +456,8 @@ fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
 #[test]
 fn owner_can_use_all_reserved_shares_beyond_per_principal_limit() {
     let service = Service::default();
-    let owner_credential = Credential {
-        source: windshare_relay_access::CredentialSource::Configuration,
-        principal: [1; 16],
-        id: [2; 16],
-        name: "owner".into(),
-        digest: Digest::of(b"owner-secret"),
-        created_at: NOW,
-        last_used_at: None,
-        state: CredentialState::Active,
-    };
-    let guest_credential = Credential {
-        source: windshare_relay_access::CredentialSource::Configuration,
-        principal: [3; 16],
-        id: [4; 16],
-        name: "guest".into(),
-        digest: Digest::of(b"guest-secret"),
-        created_at: NOW,
-        last_used_at: None,
-        state: CredentialState::Active,
-    };
+    let owner_credential = owner_key();
+    let guest_credential = guest_key();
     let default_policy = Policy::default();
     let owner_reserve = default_policy.owner_reserved_shares;
     let per_principal = default_policy.shares_per_principal;
@@ -607,8 +635,8 @@ fn self_hosted_contribution_opt_out_keeps_local_service_keys_and_rejects_public_
 
     let mut owner_bearer = Bearer::new("owner-secret");
     assert_eq!(
-        service.admission_priority(share(1), Some(&mut owner_bearer), NOW),
-        AdmissionPriority::Owner
+        service.control_tier(share(1), Some(&mut owner_bearer), NOW),
+        CapacityTier::Owner
     );
     assert!(matches!(
         service.authorize(share(1), Some(&owner_bearer), NOW),
@@ -621,8 +649,8 @@ fn self_hosted_contribution_opt_out_keeps_local_service_keys_and_rejects_public_
 
     let mut service_bearer = Bearer::new("service-secret");
     assert_eq!(
-        service.admission_priority(share(2), Some(&mut service_bearer), NOW),
-        AdmissionPriority::Authenticated
+        service.control_tier(share(2), Some(&mut service_bearer), NOW),
+        CapacityTier::Standard
     );
     let Authorization::Granted {
         attribution: local_service,
@@ -646,8 +674,8 @@ fn self_hosted_contribution_opt_out_keeps_local_service_keys_and_rejects_public_
     let mut account_bearer =
         Bearer::new(&URL_SAFE_NO_PAD.encode(ticket.issue(generation, &key).unwrap()));
     assert_eq!(
-        service.admission_priority(share(4), Some(&mut account_bearer), NOW),
-        AdmissionPriority::Anonymous
+        service.control_tier(share(4), Some(&mut account_bearer), NOW),
+        CapacityTier::Anonymous
     );
     assert!(matches!(
         service.authorize(share(4), Some(&account_bearer), NOW),

@@ -1,7 +1,7 @@
 //! Global and source capacity stay with every task that can retain socket resources.
 use super::{
     ConnectionLimits,
-    handover::{HandoverBudget, HandoverScope, Senders},
+    handover::{HandoverBudget, HandoverScope, SenderLease, Senders},
     pools::{Pool, Slot, Usage, public_sender_limit},
 };
 use crate::node::access::Bearer;
@@ -22,32 +22,34 @@ use windshare_relay_core::{
 };
 
 const OWNER_CAPACITY_DIVISOR: u32 = 8;
-const AUTHENTICATED_CAPACITY_DIVISOR: u32 = 8;
+const STANDARD_CAPACITY_DIVISOR: u32 = 8;
 
+/// A share can sponsor Standard handshake capacity for visitors without
+/// authenticating them. Only a verified owner can use the Owner handshake reserve.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum AdmissionPriority {
+pub enum CapacityTier {
     Anonymous,
-    Authenticated,
+    Standard,
     Owner,
 }
 
-pub(super) const fn admission_limit(total: usize, priority: AdmissionPriority) -> usize {
+pub(super) const fn admission_limit(total: usize, tier: CapacityTier) -> usize {
     let owner = total / OWNER_CAPACITY_DIVISOR as usize;
-    let authenticated = total / AUTHENTICATED_CAPACITY_DIVISOR as usize;
-    match priority {
-        AdmissionPriority::Owner => total,
-        AdmissionPriority::Authenticated => total - owner,
-        AdmissionPriority::Anonymous => total - owner - authenticated,
+    let standard = total / STANDARD_CAPACITY_DIVISOR as usize;
+    match tier {
+        CapacityTier::Owner => total,
+        CapacityTier::Standard => total - owner,
+        CapacityTier::Anonymous => total - owner - standard,
     }
 }
 
-const fn attempt_reserve(burst: u32, priority: AdmissionPriority) -> u32 {
+const fn attempt_reserve(burst: u32, tier: CapacityTier) -> u32 {
     let owner = burst / OWNER_CAPACITY_DIVISOR;
-    let authenticated = burst / AUTHENTICATED_CAPACITY_DIVISOR;
-    match priority {
-        AdmissionPriority::Owner => 0,
-        AdmissionPriority::Authenticated => owner,
-        AdmissionPriority::Anonymous => owner + authenticated,
+    let standard = burst / STANDARD_CAPACITY_DIVISOR;
+    match tier {
+        CapacityTier::Owner => 0,
+        CapacityTier::Standard => owner,
+        CapacityTier::Anonymous => owner + standard,
     }
 }
 
@@ -128,7 +130,6 @@ impl std::error::Error for Refusal {}
 
 pub struct Admission {
     pub(crate) usage: crate::node::usage::Meter,
-    priority: AdmissionPriority,
     capacity: Arc<Capacity>,
     source: IpAddr,
     share: ShareId,
@@ -175,9 +176,8 @@ impl Capacity {
             PoolLoad {
                 in_use: state.total[pool] as u64,
                 limit: limit as u64,
-                authenticated_limit: admission_limit(limit, AdmissionPriority::Authenticated)
-                    as u64,
-                anonymous_limit: admission_limit(limit, AdmissionPriority::Anonymous) as u64,
+                standard_limit: admission_limit(limit, CapacityTier::Standard) as u64,
+                anonymous_limit: admission_limit(limit, CapacityTier::Anonymous) as u64,
                 refusals: state.refusals.for_pool(pool),
             }
         };
@@ -197,18 +197,29 @@ impl Capacity {
         }
     }
 
+    /// A capacity hint never spends a slot or an attempt. The retry must still
+    /// qualify as an owner and pass the live capacity checks at upgrade.
+    pub(crate) fn owner_reserve_available(&self, source: IpAddr, now: UnixMillis) -> bool {
+        let state = self.state.lock().expect("admission lock");
+        let mut attempts = state.attempts;
+        state
+            .check_control_slots(self.limits, source.to_canonical(), CapacityTier::Owner)
+            .is_ok()
+            && attempts.attempt(now)
+    }
+
     pub fn accept(
         self: &Arc<Self>,
         source: IpAddr,
         share: ShareId,
         connection: ConnectionRef,
         now: UnixMillis,
-        priority: AdmissionPriority,
+        tier: CapacityTier,
     ) -> Result<Arc<Admission>, Refusal> {
         let source = source.to_canonical();
         let mut state = self.state.lock().expect("admission lock");
         state
-            .accept(self.limits, source, now, priority)
+            .accept(self.limits, source, now, tier)
             .inspect_err(|&reason| {
                 state.refusals.record(reason);
                 tracing::debug!(
@@ -216,7 +227,7 @@ impl Capacity {
                     ?connection,
                     ?share,
                     %source,
-                    ?priority,
+                    ?tier,
                     %reason
                 );
             })?;
@@ -226,16 +237,18 @@ impl Capacity {
             ?connection,
             ?share,
             %source,
-            ?priority
+            ?tier
         );
         Ok(Arc::new(Admission {
             usage: crate::node::usage::Meter::default(),
-            priority,
             capacity: Arc::clone(self),
             source,
             share,
             connection,
-            slot: Mutex::new(Slot::Control),
+            slot: Mutex::new(Slot {
+                pool: Pool::Control,
+                tier,
+            }),
             bearer: OnceLock::new(),
             share_attribution: Arc::new(OnceLock::new()),
         }))
@@ -243,14 +256,13 @@ impl Capacity {
 }
 
 impl State {
-    fn accept(
-        &mut self,
+    fn check_control_slots(
+        &self,
         limits: ConnectionLimits,
         source: IpAddr,
-        now: UnixMillis,
-        priority: AdmissionPriority,
+        tier: CapacityTier,
     ) -> Result<(), Refusal> {
-        if self.total.controls >= admission_limit(limits.controls, priority) {
+        if self.total.controls >= admission_limit(limits.controls, tier) {
             return Err(Refusal::Global(Pool::Control));
         }
         if self
@@ -259,11 +271,22 @@ impl State {
             .copied()
             .unwrap_or_default()
             .controls
-            >= admission_limit(limits.controls_per_source, priority)
+            >= admission_limit(limits.controls_per_source, tier)
         {
             return Err(Refusal::Source(Pool::Control));
         }
-        let reserve = attempt_reserve(self.attempts.burst(), priority);
+        Ok(())
+    }
+
+    fn accept(
+        &mut self,
+        limits: ConnectionLimits,
+        source: IpAddr,
+        now: UnixMillis,
+        tier: CapacityTier,
+    ) -> Result<(), Refusal> {
+        self.check_control_slots(limits, source, tier)?;
+        let reserve = attempt_reserve(self.attempts.burst(), tier);
         if !self.attempts.attempt_with_reserve(now, reserve) {
             return Err(Refusal::AttemptRate);
         }
@@ -276,26 +299,28 @@ impl State {
         &mut self,
         admission: &Admission,
         request: RoleRequest<'_>,
+        tier: CapacityTier,
         public_limit: usize,
     ) -> Result<Slot, Refusal> {
         let source = admission.source;
-        let priority = admission.priority;
         let limits = admission.capacity.limits;
-        let slot = match request {
-            RoleRequest::Sender { registration, .. } => {
-                Slot::Sender(registration.route().share_id())
-            }
-            RoleRequest::Receiver => Slot::Receiver,
+        let pool = match request {
+            RoleRequest::Sender { .. } => Pool::Sender,
+            RoleRequest::Receiver => Pool::Receiver,
         };
-        let pool = slot.pool();
+        let sender_lease = SenderLease {
+            connection: admission.connection,
+            source,
+            tier,
+        };
         let local = *self.sources.get(&source).expect("admitted source");
         let (global_limit, source_limit) = pool.limits(limits);
-        let source_cap = admission_limit(source_limit, priority);
-        let check = if priority != AdmissionPriority::Owner
+        let source_cap = admission_limit(source_limit, tier);
+        let check = if tier != CapacityTier::Owner
             && self.public[pool] >= self.public.threshold(pool, public_limit)
         {
             Err(Refusal::PublicCeiling)
-        } else if self.total[pool] >= admission_limit(global_limit, priority) {
+        } else if self.total[pool] >= admission_limit(global_limit, tier) {
             Err(Refusal::Global(pool))
         } else if local[pool] >= source_cap {
             Err(Refusal::Source(pool))
@@ -310,7 +335,7 @@ impl State {
                     registration,
                 } = request
                     && let Some(scope) = self.senders.try_handover(
-                        admission,
+                        sender_lease,
                         *registration,
                         HandoverBudget {
                             limits,
@@ -325,7 +350,7 @@ impl State {
                         connection = ?admission.connection,
                         share = ?admission.share,
                         %source,
-                        ?priority,
+                        ?tier,
                         ?scope,
                         overlaps = self.senders.overlaps()
                     );
@@ -338,12 +363,12 @@ impl State {
         if handover.is_none()
             && let RoleRequest::Sender { registration, .. } = request
         {
-            self.senders.insert(admission, *registration);
+            self.senders.insert(sender_lease, *registration);
         }
         let local = self.sources.get_mut(&source).expect("admitted source");
         match handover {
             None => {
-                if priority != AdmissionPriority::Owner {
+                if tier != CapacityTier::Owner {
                     self.public[pool] += 1;
                 }
                 self.total[pool] += 1;
@@ -358,13 +383,13 @@ impl State {
         }
         self.total.controls -= 1;
         local.controls -= 1;
-        Ok(slot)
+        Ok(Slot { pool, tier })
     }
 
     fn release(&mut self, admission: &Admission, slot: Slot) {
-        match slot {
-            Slot::Sender(share) => {
-                let charge = self.senders.release(share, admission.connection);
+        match slot.pool {
+            Pool::Sender => {
+                let charge = self.senders.release(admission.share, admission.connection);
                 if charge.public {
                     self.public.senders -= 1;
                 }
@@ -376,18 +401,14 @@ impl State {
                     self.decrement_source(source, Pool::Sender);
                 }
             }
-            Slot::Control | Slot::Receiver => {
-                self.release_pool(admission.source, admission.priority, slot.pool());
+            pool @ (Pool::Control | Pool::Receiver) => {
+                if pool == Pool::Receiver && slot.tier != CapacityTier::Owner {
+                    self.public[pool] -= 1;
+                }
+                self.total[pool] -= 1;
+                self.decrement_source(admission.source, pool);
             }
         }
-    }
-
-    fn release_pool(&mut self, source: IpAddr, priority: AdmissionPriority, pool: Pool) {
-        if pool != Pool::Control && priority != AdmissionPriority::Owner {
-            self.public[pool] -= 1;
-        }
-        self.total[pool] -= 1;
-        self.decrement_source(source, pool);
     }
 
     fn decrement_source(&mut self, source: IpAddr, pool: Pool) {
@@ -400,8 +421,8 @@ impl State {
 }
 
 impl Admission {
-    pub const fn priority(&self) -> AdmissionPriority {
-        self.priority
+    pub fn tier(&self) -> CapacityTier {
+        self.slot.lock().expect("admission lock").tier
     }
 
     pub(crate) fn set_bearer(&self, bearer: Bearer) {
@@ -429,41 +450,42 @@ impl Admission {
     /// Promote a lifecycle-validated connection from the control pool into its
     /// long-lived sender or receiver pool. Called exclusively through `RoleGate`
     /// so unauthenticated frames, absent-share probes, and `STOP` stay in control.
-    pub fn promote_role(&self, request: RoleRequest<'_>) -> Result<(), Refusal> {
+    pub fn promote_role(
+        &self,
+        request: RoleRequest<'_>,
+        tier: CapacityTier,
+    ) -> Result<(), Refusal> {
         if let RoleRequest::Sender { registration, .. } = request
             && registration.route().share_id() != self.share
         {
             // Lifecycle validates share identity before RoleGate; fail closed so a
-            // wiring bug cannot promote in relay-core while leaving Slot::Control here.
+            // wiring bug cannot promote in relay-core while retaining a control slot here.
             tracing::warn!(
                 event = "connection_role_share_mismatch",
                 connection = ?self.connection,
                 share = ?self.share,
                 registration_share = ?registration.route().share_id(),
                 source = %self.source,
-                priority = ?self.priority,
+                ?tier,
             );
             return Err(Refusal::ShareMismatch);
         }
         let mut slot = self.slot.lock().expect("admission lock");
-        if !matches!(*slot, Slot::Control) {
+        if slot.pool != Pool::Control {
             return Ok(());
         }
-        let pool = match request {
-            RoleRequest::Sender { .. } => Pool::Sender,
-            RoleRequest::Receiver => Pool::Receiver,
-        };
+        let control_tier = slot.tier;
         let public_limit = self.capacity.public_limit();
         let mut state = self.capacity.state.lock().expect("admission lock");
-        *slot = state.promote(self, request, public_limit).inspect_err(|&reason| {
+        *slot = state.promote(self, request, tier, public_limit).inspect_err(|&reason| {
             state.refusals.record(reason);
             tracing::debug!(event = "connection_admission_refused", connection = ?self.connection,
-                share = ?self.share, source = %self.source, priority = ?self.priority, ?pool, %reason);
+                share = ?self.share, source = %self.source, ?control_tier, ?tier, pool = ?request.role(), %reason);
         })?;
         drop(state);
         drop(slot);
         tracing::debug!(event = "connection_role_admitted", connection = ?self.connection,
-            share = ?self.share, source = %self.source, priority = ?self.priority, ?pool);
+            share = ?self.share, source = %self.source, ?control_tier, ?tier, pool = ?request.role());
         Ok(())
     }
 }
@@ -481,8 +503,8 @@ impl Drop for Admission {
             connection = ?self.connection,
             share = ?self.share,
             source = %self.source,
-            priority = ?self.priority,
-            ?slot
+            tier = ?slot.tier,
+            pool = ?slot.pool
         );
     }
 }

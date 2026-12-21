@@ -97,7 +97,10 @@ impl MonthlyBudget {
 pub struct PoolLoad {
     pub in_use: u64,
     pub limit: u64,
-    pub authenticated_limit: u64,
+    // Recording a heartbeat requires reading the previous node-load row first.
+    // Retire the alias once all nodes and retained rows use standard_limit.
+    #[serde(alias = "authenticated_limit")]
+    pub standard_limit: u64,
     pub anonymous_limit: u64,
     pub refusals: u64,
 }

@@ -1,5 +1,5 @@
 use super::{Attribution, Refusal, RefusalReason, Service, ShareId};
-use crate::connection::AdmissionPriority;
+use crate::connection::CapacityTier;
 use windshare_relay_core::access::RegistrationDecision;
 
 /// A resident share owns its slot across receiver joins and sender reconnects.
@@ -12,6 +12,10 @@ pub struct Residency {
 impl Residency {
     pub const fn attribution(&self) -> Attribution {
         self.attribution
+    }
+
+    pub(crate) fn role_tier(&self) -> CapacityTier {
+        self.access.read().tier_for(self.attribution)
     }
 }
 
@@ -65,8 +69,8 @@ impl Service {
             }
             *references += 1;
         } else {
-            let priority = state.priority_for(attribution);
-            let principal_limited = priority == AdmissionPriority::Authenticated && {
+            let tier = state.tier_for(attribution);
+            let principal_limited = tier == CapacityTier::Standard && {
                 let principal = attribution.principal(*share.as_bytes());
                 state
                     .residents
@@ -78,7 +82,7 @@ impl Service {
             if principal_limited {
                 return Err(Refusal::unavailable(RefusalReason::PrincipalShareLimit));
             }
-            if state.residents.len() >= state.share_limit(priority) {
+            if state.residents.len() >= state.share_limit(tier) {
                 return Err(Refusal::unavailable(RefusalReason::ResidentShareCapacity));
             }
             state.residents.insert(share, (attribution, 1));

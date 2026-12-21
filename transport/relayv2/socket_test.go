@@ -55,6 +55,77 @@ func (s *observedReadSocket) Read(ctx context.Context) (websocket.MessageType, [
 	return kind, frame, err
 }
 
+type stopSocket struct {
+	*scriptedSocket
+	immediate, graceful int
+}
+
+func (s *stopSocket) CloseNow() error {
+	s.immediate++
+	return s.scriptedSocket.CloseNow()
+}
+
+func (s *stopSocket) Close(code websocket.StatusCode, reason string) error {
+	s.graceful++
+	return s.scriptedSocket.Close(code, reason)
+}
+
+func stopOnScriptedSocket(t *testing.T, socket *scriptedSocket, stopID v2.StopID) (StopResult, error) {
+	t.Helper()
+	fixture := newClientFixture(t)
+	observed := &stopSocket{scriptedSocket: socket}
+	result, err := Stop(t.Context(), StopConfig{
+		RelayBaseURL: "https://relay.example", ShareID: fixture.fresh.ShareID,
+		ShareInstance: fixture.fresh.ShareInstance, PKHash: fixture.fresh.PKHash,
+		StopID: stopID, SenderPrivateKey: fixture.privateKey,
+		Dial: DialOptions{SocketDialer: func(context.Context, string, http.Header) (BinarySocket, error) {
+			return observed, nil
+		}},
+	})
+	if observed.immediate != 1 || observed.graceful != 0 {
+		t.Fatalf("STOP socket release: immediate=%d graceful=%d, result=%v err=%v", observed.immediate, observed.graceful, result, err)
+	}
+	return result, err
+}
+
+func TestStopReleasesSocketAndValidatesReceipt(t *testing.T) {
+	stopID := v2.StopID{1}
+	for _, tc := range []struct {
+		name    string
+		receipt v2.StopID
+	}{
+		{"confirmed", stopID},
+		{"unrelated", v2.StopID{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket := newScriptedSocket()
+			socket.respond(challengeFrame(t, v2.ChallengeStop))
+			frame, err := (v2.Stopped{StopID: tc.receipt}).MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			socket.respond(frame)
+			result, err := stopOnScriptedSocket(t, socket, stopID)
+			if tc.receipt == stopID {
+				if result != StopRevoked || err != nil {
+					t.Fatalf("confirmed STOP = %v, %v", result, err)
+				}
+			} else if result != 0 || !errors.Is(err, ErrProtocol) {
+				t.Fatalf("unrelated receipt = %v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestStopReleasesSocketOnReadTimeout(t *testing.T) {
+	socket := newScriptedSocket()
+	socket.reads <- scriptedMessage{err: context.DeadlineExceeded}
+	result, err := stopOnScriptedSocket(t, socket, v2.StopID{1})
+	if result != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed out STOP = %v, %v", result, err)
+	}
+}
+
 func TestRelaySocketReadContract(t *testing.T) {
 	t.Run("buffered", func(t *testing.T) {
 		checkRelaySocketReads(t, DialOptions{})

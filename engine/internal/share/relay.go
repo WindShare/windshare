@@ -55,6 +55,7 @@ func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Depe
 		LifecycleObservationCapacity: capacity,
 		ObserveConnection:            o.attachRelay,
 		Attempts:                     attempts,
+		Controls:                     d.RelayControls,
 		Clock:                        d.Clock,
 		ObserveAttempt: func(attempt relayset.Attempt) {
 			if attempt.State != relayset.AttemptParked && attempt.State != relayset.AttemptStage {

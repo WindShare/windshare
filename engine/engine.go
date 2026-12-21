@@ -207,6 +207,7 @@ type Engine struct {
 	catalog         *catalog.BudgetAccount
 	cache           *contentflow.ProcessCacheBudget
 	receiveCapacity *liveshare.ReceiveCapacity
+	senderControls  relayset.SenderControls
 	connectivity    *nativeconnectivity.Capacity
 	tasks           map[task.ID]managedTask
 	closing         bool

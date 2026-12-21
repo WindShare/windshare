@@ -1,12 +1,12 @@
-use super::ChallengeRequest;
-use super::RuntimeStatus;
+use super::admission::ADMISSION_RETRY;
 use super::generations::Connection;
 use super::{
-    Admission, ConnectionPhase, ConnectionRef, Control, Error, Observer, Output, RelayDecision,
-    RelayStep, RoleGate, RoleRequest, ShareRelay,
+    Admission, ChallengeRequest, ConnectionPhase, ConnectionRef, Control, Error, Observer, Output,
+    RelayDecision, RelayStep, RoleGate, RoleRequest, RuntimeStatus, ShareRelay,
 };
 use crate::{
     clock::UnixMillis,
+    error_frame::ErrorFrame,
     handshake::{AdmissionRequest, ChallengeStep, CloseReason, Outcome, Step as HandshakeStep},
     lifecycle::{Cancellation, Event},
     registration::{RegisterInit, RegistrationMode},
@@ -30,25 +30,37 @@ impl<O: Observer> ShareRelay<O> {
         &mut self,
         connection: ConnectionRef,
         now: UnixMillis,
+        step: &mut RelayStep,
     ) -> Result<(), Error> {
-        if self.runtime == RuntimeStatus::ReloadRequired {
-            return Err(Error::Unavailable);
-        }
-        if let Err(error) = self.generations.connect(connection, now) {
-            let decision = match error {
-                Error::Capacity => Some(RelayDecision::ControlCapacity {
+        let result = match self.runtime {
+            RuntimeStatus::Running => self.generations.connect(connection, now),
+            RuntimeStatus::ReloadRequired => Err(Error::Unavailable),
+        };
+        let decision = match result {
+            Ok(()) => Some(RelayDecision::Connected),
+            Err(Error::Capacity) => {
+                // The first frame (including STOP) hasn't arrived yet. A bare close
+                // would hide a retryable refusal behind an ambiguous transport error.
+                Self::send(
+                    step,
+                    connection,
+                    Control::Error(ErrorFrame::Admission(ADMISSION_RETRY)),
+                );
+                Some(RelayDecision::ControlCapacity {
                     usage: self.connection_usage(),
-                }),
-                Error::HandshakeRate => Some(RelayDecision::HandshakeRateLimited),
-                _ => None,
-            };
-            if let Some(decision) = decision {
-                self.trace(Some(connection), decision, now);
+                })
             }
-            return Err(error);
+            Err(Error::HandshakeRate) => Some(RelayDecision::HandshakeRateLimited),
+            Err(_) => None,
+        };
+        if let Some(decision) = decision {
+            self.trace(Some(connection), decision, now);
         }
-        self.trace(Some(connection), RelayDecision::Connected, now);
-        Ok(())
+        // A refused socket has no generation to disconnect. Never close a live duplicate.
+        if result.is_err() && self.generations.connection(&connection).is_none() {
+            step.outputs.push(Output::Close(connection));
+        }
+        result
     }
 
     pub(super) fn register(
@@ -230,11 +242,7 @@ impl<O: Observer> ShareRelay<O> {
                             .connection(&connection)
                             .and_then(Connection::fresh_attribution);
                         let Some(attribution) = attribution else {
-                            Self::send(
-                                step,
-                                connection,
-                                Control::Error(crate::error_frame::ErrorFrame::AccessDenied),
-                            );
+                            Self::send(step, connection, Control::Error(ErrorFrame::AccessDenied));
                             self.disconnect(connection, now, step);
                             return Ok(());
                         };

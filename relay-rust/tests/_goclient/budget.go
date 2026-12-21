@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -17,6 +19,7 @@ func verifyBudgetRecovery(binary, database string, settings json.RawMessage) {
 	process := startNode(binary, database, "127.0.0.1:0", settings)
 	defer func() { process.kill() }()
 	expectAnonymousBackoff(process.endpoint)
+	verifyConcurrentOwnerStops(process.endpoint)
 	f := newFixture()
 	sender := registerRuntime(process.endpoint, f, false)
 	address := process.address
@@ -63,6 +66,89 @@ func verifyBudgetRecovery(binary, database string, settings json.RawMessage) {
 	offline := map[string]any{"services": map[string]bool{"relay": false, "stun": true}, "relay_budget": nil}
 	process = startNode(binary, database+".offline", address, offline)
 	expectAnonymousBackoff(process.endpoint)
+}
+
+// Desktop shutdown withdraws all shares together. Eight concurrent STOPs
+// would exceed the seven standard handshakes available to a single IP.
+func verifyConcurrentOwnerStops(endpoint string) {
+	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
+	defer cancel()
+	candidate := relayset.Candidate{
+		PublicURL:     strings.TrimSuffix(endpoint, v2.WebSocketPath),
+		Authorization: relayset.StaticKey(os.Getenv("WINDSHARE_RELAY_ACCESS_KEY")),
+	}
+	var controls relayset.SenderControls
+	var shares [8]*relayset.SenderLifecycle
+	var published [len(shares)]fixture
+	for i := range shares {
+		f := newFixture()
+		published[i] = f
+		sender, err := relayset.NewSenderLifecycle(relayset.SenderLifecycleConfig{
+			Controls: &controls, Candidate: candidate, Fresh: f.init.Registration,
+			PrivateKey: f.key, ResumeToken: f.token, Descriptor: f.descriptor,
+		})
+		check(err)
+		check(sender.WaitReady(ctx))
+		shares[i] = sender
+	}
+	verifyOwnerControlReserve(ctx, endpoint, candidate, published[:len(shares)-1])
+	start := make(chan struct{})
+	results := make(chan error, len(shares))
+	for _, sender := range shares {
+		go func() {
+			<-start
+			results <- sender.Cleanup(ctx)
+		}()
+	}
+	close(start)
+	for range shares {
+		check(<-results)
+	}
+}
+
+// Visitors on the same NAT occupy every standard slot. Only the local
+// sender can use the eighth slot, including after its original socket dies.
+func verifyOwnerControlReserve(ctx context.Context, endpoint string, candidate relayset.Candidate, visitors []fixture) {
+	f := newFixture()
+	initial := registerRuntime(endpoint, f, false)
+	resumed := make(chan struct{}, 1)
+	sender, err := relayset.NewSenderLifecycle(relayset.SenderLifecycleConfig{
+		Initial: initial, Candidate: candidate, Fresh: f.init.Registration,
+		PrivateKey: f.key, ResumeToken: f.token, Descriptor: f.descriptor,
+		ObserveAttempt: func(a relayset.Attempt) {
+			if a.State == relayset.AttemptSucceeded && a.Resume {
+				resumed <- struct{}{}
+			}
+		},
+	})
+	check(err)
+	defer sender.StopRecovery()
+	for _, visit := range visitors {
+		socket, _ := dialWithCredential(endpoint, visit.init.Registration.ShareID, false)
+		defer socket.CloseNow()
+	}
+	receiver, err := relayv2.DialReceiver(ctx, relayv2.ReceiverConfig{
+		RelayBaseURL: candidate.PublicURL, ShareID: f.init.Registration.ShareID,
+	})
+	if receiver != nil {
+		_ = receiver.Close()
+	}
+	busy, ok := errors.AsType[*relayv2.WebSocketDialError](err)
+	require(ok && busy.StatusCode == http.StatusServiceUnavailable, "visitor used owner reserve")
+
+	check(initial.Close())
+	ended := make(chan error, 1)
+	go func() { _, err := sender.Accept(ctx); ended <- err }()
+	select {
+	case <-resumed:
+	case err := <-ended:
+		panic(fmt.Sprintf("owner resume ended: %v", err))
+	case <-ctx.Done():
+		panic("owner could not resume under standard pressure")
+	}
+	check(sender.Cleanup(ctx))
+	check(ctx.Err())
+	require(errors.Is(<-ended, relayset.ErrStopped), "owner accept survived cleanup")
 }
 
 func expectAnonymousBackoff(endpoint string) {
