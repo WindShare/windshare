@@ -2,7 +2,6 @@ package reachability
 
 import (
 	"context"
-	"errors"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -246,7 +245,7 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		delete(a.resources, key)
 		a.mu.Unlock()
 		if r.gateway != nil {
-			a.deleteLease(ctx, r)
+			a.releaseLease(ctx, key, r)
 		}
 		return false
 	}
@@ -352,11 +351,10 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 	// erase evidence of a write.
 	result.interrupted = operation.Err() == context.Canceled
 	if result.Status == LeaseGranted && !validLease(result.Lease, a.config.LeaseTTL) {
-		a.deleteLease(operation, &resource{request: r.request, gateway: gateway, lease: result.Lease})
 		// An invalid grant can still identify the server whose term failed.
-		lost := Lost(errors.Join(ErrInvalidResponse, ErrLeaseLost))
-		lost.Router = result.Router
-		result.LeaseResult = lost
+		rollback := RollbackInvalidGrant(operation, gateway, r.request, result.Lease, a.config.OperationTimeout)
+		rollback.Router = result.Router
+		result.LeaseResult = rollback
 	}
 	return result
 }
@@ -369,21 +367,6 @@ func minTime(first, second time.Time) time.Time {
 }
 func validLease(lease Lease, limit time.Duration) bool {
 	return lease.External.IsValid() && lease.External.Port() != 0 && PublicAddress(lease.External.Addr()) && lease.Lifetime > 0 && lease.Lifetime <= limit && lease.GatewayID != "" && lease.ResourceID != ""
-}
-func (a *Authority) deleteLease(ctx context.Context, r *resource) {
-	// Revocation has independent bounded ownership after demand or work expiry.
-	operation, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.config.OperationTimeout)
-	defer cancel()
-	err := r.gateway.Delete(operation, r.request, r.lease)
-	if err != nil && r.term.pending != nil {
-		// Demand may end before expiry. A failed revocation cannot free
-		// the same port for a later owner while a renewal may survive.
-		a.mu.Lock()
-		a.preserveRenewal(resourceKey{r.request.Endpoint, r.request.Scope}, r, a.config.Now())
-		a.mu.Unlock()
-	}
-	a.emit(Event{Kind: "lease-revoked", Endpoint: r.request.Endpoint, Scope: r.request.Scope, GatewayID: r.lease.GatewayID, Error: err})
-	a.signal()
 }
 func (a *Authority) Close(ctx context.Context) {
 	a.mu.Lock()
@@ -407,7 +390,7 @@ type gatewayResult struct {
 
 func (a *Authority) finishGrant(ctx context.Context, key resourceKey, r *resource, result gatewayResult, onLeaseReady func(Fact)) {
 	gateway, oldGateway, oldLease := result.gateway, result.oldGateway, result.oldLease
-	lease, issued := result.Lease, result.issued
+	lease := result.Lease
 	a.mu.Lock()
 	r.cancel = nil
 	now := a.config.Now()
@@ -426,17 +409,17 @@ func (a *Authority) finishGrant(ctx context.Context, key resourceKey, r *resourc
 	if lease.ServerRestarted {
 		a.invalidateRestartedLeases(key, r, lease, now)
 	}
+	r.term = result.confirmedTerm(now)
 	if len(r.recovery) != 0 {
 		if oldGateway == nil {
-			r.restoreCreation(result.routers())
+			r.restoreCreation(r.term.routers)
 		} else {
-			r.restoreRecovery(result.routers())
+			r.restoreRecovery(r.term.routers)
 		}
 	}
 	r.refreshPending = false
 	r.gateway = gateway
 	r.lease = lease
-	r.term = confirmedTerm(issued, lease.Lifetime)
 	stillNeeded = stillNeeded && now.Before(r.term.expires)
 	if !stillNeeded {
 		delete(a.resources, key)
@@ -451,7 +434,7 @@ func (a *Authority) finishGrant(ctx context.Context, key resourceKey, r *resourc
 	}
 	a.mu.Unlock()
 	if !stillNeeded {
-		a.deleteLease(ctx, r)
+		a.releaseLease(ctx, key, r)
 		return
 	}
 	if onLeaseReady != nil && (oldGateway == nil || lease.External != oldLease.External) {
@@ -474,7 +457,9 @@ func (a *Authority) invalidateRestartedLeases(key resourceKey, r *resource, leas
 			other.restarts[lease.GatewayID] = lease.ServerEpoch
 		}
 		if other.lease.GatewayID == lease.GatewayID && other.lease.ServerEpoch > lease.ServerEpoch {
-			other.term = leaseTerm{expires: now, renewAt: now}
+			// A new epoch cancels the old grant, but a retry still addresses
+			// the same server and can leave a new unconfirmed mapping.
+			other.term = leaseTerm{expires: now, renewAt: now, routers: other.term.routers, mappingUntil: now}
 		}
 	}
 }

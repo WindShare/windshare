@@ -309,6 +309,69 @@ func TestPermanentMappingRecoveryStopsAfterRepeatedLostRollback(t *testing.T) {
 	}
 }
 
+func TestReleaseRequiresConfirmedAbsenceBeforeReservingAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		deleteResult func(*http.Request) (*http.Response, error)
+		wantWrites   int
+	}{
+		{"deleted", func(req *http.Request) (*http.Response, error) { return soapReply(req, ""), nil }, 2},
+		{"absent", func(*http.Request) (*http.Response, error) { return soapFailure("714"), nil }, 2},
+		{"timeout", func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded }, 1},
+		{"contradictory absence", func(*http.Request) (*http.Response, error) {
+			response := soapFailure("714")
+			response.StatusCode = http.StatusOK
+			return response, nil
+		}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			var writes, deletes, checks int
+			client := &Client{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
+				action, _ := readSOAPRequest(t, req)
+				switch action {
+				case "AddAnyPortMapping":
+					writes++
+					return soapReply(req, "<NewReservedPort>55001</NewReservedPort>"), nil
+				case "DeletePortMapping":
+					deletes++
+					return tc.deleteResult(req)
+				case "GetSpecificPortMappingEntry":
+					checks++
+				}
+				return successfulMapping(req), nil
+			}}
+			a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}})
+			defer a.Close(t.Context())
+			d := r.Demand{ID: "path", Endpoint: request().Endpoint, Until: now.Add(r.DefaultDemandTTL), Content: true}
+			resume := func() {
+				t.Helper()
+				if err := a.SetDemand(d); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+				now = now.Add(r.DefaultHeadStart)
+				a.Reconcile(t.Context(), nil)
+			}
+			resume()
+			a.Withdraw(d.ID)
+			a.Reconcile(t.Context(), nil)
+			resume()
+			if deletes != 0 || writes != 1 || len(a.Facts()) != 1 {
+				t.Fatal("brief pause lost the live grant")
+			}
+			a.Withdraw(d.ID)
+			a.Reconcile(t.Context(), nil)
+			now = now.Add(r.DefaultGrace)
+			a.Reconcile(t.Context(), nil)
+			resume()
+			if deletes != 1 || writes != tc.wantWrites || checks != writes || len(a.Facts()) != tc.wantWrites-1 {
+				t.Fatalf("deletes=%d writes=%d checks=%d facts=%v", deletes, writes, checks, a.Facts())
+			}
+		})
+	}
+}
+
 func TestRollbackMustProveAbsenceToDiscardLifetime(t *testing.T) {
 	for _, tc := range []struct {
 		name, code string

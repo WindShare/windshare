@@ -14,21 +14,22 @@ type leaseTerm struct {
 	expires  time.Time
 	renewAt  time.Time
 	backoffs int
-	// A confirmed renewal or proven loss supersedes this write. Until then
-	// its possible lifetime is independent of the published deadline.
-	pending *renewalHold
+	// The discovery catalog can change before release. Only the original
+	// responder and its aliases identify the mapping we might leave behind.
+	routers      RouterGroup
+	mappingUntil time.Time
+	pending      *creationHold
 }
 
-// Pin the addresses selected for the write. A later discovery refresh can
-// change which aliases the router advertises before the lease expires.
-type renewalHold struct {
-	routers RouterGroup
-	hold    creationHold
-}
-
-func confirmedTerm(issued time.Time, lifetime time.Duration) leaseTerm {
-	// Response latency must never extend the permission granted by the gateway.
-	return leaseTerm{expires: issued.Add(lifetime), renewAt: issued.Add(lifetime / 2)}
+func (result gatewayResult) confirmedTerm(received time.Time) leaseTerm {
+	// The grant could have taken effect anywhere between request and reply.
+	// Publish only through the earliest expiry, avoid duplicate writes through
+	// the latest. Neither deadline moves when cleanup takes time.
+	lifetime := result.Lease.Lifetime
+	return leaseTerm{
+		expires: result.issued.Add(lifetime), renewAt: result.issued.Add(lifetime / 2),
+		routers: result.routers(), mappingUntil: received.Add(lifetime),
+	}
 }
 
 func (t leaseTerm) unconfirmedExpired(now time.Time) bool {
@@ -50,20 +51,10 @@ func (t *leaseTerm) backoff(now time.Time) time.Duration {
 }
 
 func (a *Authority) expireRenewal(key resourceKey, r *resource, now time.Time) Event {
-	return r.endFailedTerm(r.term.pending.routers, Event{
+	return r.endFailedTerm(r.term.routers, Event{
 		Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: r.lease.GatewayID,
-		CreationHold: a.preserveRenewal(key, r, now),
+		CreationHold: a.preserveMapping(key, r.term, now),
 	})
-}
-
-// Caller holds a.mu. A delayed maintenance pass cannot restart the hold.
-func (a *Authority) preserveRenewal(key resourceKey, r *resource, now time.Time) time.Duration {
-	hold := r.term.pending.hold
-	if a.closed || key.endpoint.Generation <= a.retiredThrough || (!hold.expires.IsZero() && !hold.expires.After(now)) {
-		return 0
-	}
-	a.holds.put(holdKey{resourceKey: key}, r.term.pending.routers, hold)
-	return max(0, hold.expires.Sub(now))
 }
 
 // Retiring the handle is the single charge point, whether a renewal
@@ -92,8 +83,13 @@ func (a *Authority) failRenewal(key resourceKey, r *resource, result gatewayResu
 	}
 	if evidence := result.renewalEvidence(); evidence != nil {
 		hold := evidence.hold(now, r.request.Lifetime)
-		r.term.pending = &renewalHold{routers: result.routers(), hold: hold}
-		event.CreationHold = max(0, hold.expires.Sub(now))
+		if len(result.Router.Group) > 0 {
+			r.term.routers = result.Router.Group
+		}
+		if r.term.pending == nil || hold.outlasts(r.term.pending.expires) {
+			r.term.pending = &hold
+		}
+		event.CreationHold = max(0, r.term.pending.expires.Sub(now))
 	}
 	if result.Status == RenewalUnconfirmed {
 		event.RetryAfter = r.term.backoff(now)

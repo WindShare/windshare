@@ -70,6 +70,7 @@ type MappingCheck func(context.Context) (absent bool, err error)
 type Gateway interface {
 	Create(context.Context, Request) LeaseResult
 	Renew(context.Context, Request, Lease) LeaseResult
+	// Only confirmed removal or confirmed absence permits a nil result.
 	Delete(context.Context, Request, Lease) error
 }
 type Demand struct {

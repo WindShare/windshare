@@ -78,7 +78,7 @@ func (p PCP) attempt(ctx context.Context, request r.Request, previous r.Lease) p
 
 func (result pcpResult) finish(ctx context.Context, request r.Request) r.LeaseResult {
 	if errors.Is(result.err, errUnusablePCPMapping) {
-		return revokeInvalid(ctx, &result.client, request, result.lease)
+		return r.RollbackInvalidGrant(ctx, &result.client, request, result.lease, r.DefaultOperationTimeout)
 	}
 	if errors.Is(result.err, errZeroPCPLifetime) {
 		return r.Lost(result.err)
