@@ -72,44 +72,6 @@ func (s *terminalSet) add(key terminalKey) {
 	s.entries[key] = struct{}{}
 }
 
-// FirewallGate coordinates terminal IPv6 firewall decisions (authorization
-// denial, inbound policy refusal, or unconfirmed AddPinhole writes) across
-// native IPv6 and same-egress IPv4 compatibility UPnP gateways while keeping
-// each gateway's discovery cache and OperationTimeout independent.
-type FirewallGate struct {
-	mu         sync.Mutex
-	generation uint64
-	blocked    terminalSet
-}
-
-func (g *FirewallGate) isBlocked(req r.Request) bool {
-	if g == nil {
-		return false
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if req.Endpoint.Generation != g.generation {
-		return false
-	}
-	return g.blocked.has(terminalKey{req.Endpoint, req.Scope})
-}
-
-func (g *FirewallGate) block(req r.Request) {
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if req.Endpoint.Generation < g.generation {
-		return
-	}
-	if req.Endpoint.Generation > g.generation {
-		g.generation = req.Endpoint.Generation
-		g.blocked.clear()
-	}
-	g.blocked.add(terminalKey{req.Endpoint, req.Scope})
-}
-
 type upnpDiscover func(context.Context, upnpRoute, func([]Service) bool) error
 
 // A description is only a candidate. Sharing an unverified service or a failed
@@ -117,14 +79,16 @@ type upnpDiscover func(context.Context, upnpRoute, func([]Service) bool) error
 type upnpCache struct {
 	mu      sync.Mutex
 	entries map[upnpRoute]*upnpEntry
+	seq     uint64
 }
 
 type upnpEntry struct {
-	mapping, firewall protocolServices
-	noFirewallUntil   time.Time
-	terminal          terminalSet
-	active            *upnpSearch
-	users             int
+	services        protocolServices
+	noFirewallUntil time.Time
+	terminal        terminalSet
+	active          *upnpSearch
+	users           int
+	lastUsed        uint64
 }
 
 // Discovery is shared, but one WAN may accept only one transport protocol.
@@ -176,8 +140,14 @@ type upnpCandidates struct {
 	seenCached bool
 }
 
+func (c *upnpCache) nextSeq() uint64 {
+	c.seq++
+	return c.seq
+}
+
 func (c *upnpCache) entryLocked(route upnpRoute, now time.Time) (*upnpEntry, error) {
 	if entry := c.entries[route]; entry != nil {
+		entry.lastUsed = c.nextSeq()
 		return entry, nil
 	}
 	for key, stale := range c.entries {
@@ -185,17 +155,34 @@ func (c *upnpCache) entryLocked(route upnpRoute, now time.Time) (*upnpEntry, err
 			continue
 		}
 		if key.generation < route.generation ||
-			(!stale.mapping.valid(now) && !stale.firewall.valid(now) && !now.Before(stale.noFirewallUntil) && stale.terminal.len() == 0) {
+			(!stale.services.valid(now) && !now.Before(stale.noFirewallUntil) && stale.terminal.len() == 0) {
 			delete(c.entries, key)
 		}
 	}
 	if len(c.entries) >= maxRouteCacheEntries {
-		return nil, r.ErrCapacity
+		var victim upnpRoute
+		var victimFound, victimExpired bool
+		var victimUsed uint64
+		for key, candidate := range c.entries {
+			if candidate.users != 0 {
+				continue
+			}
+			expired := !candidate.services.valid(now) && !now.Before(candidate.noFirewallUntil)
+			if !victimFound ||
+				(expired && !victimExpired) ||
+				(expired == victimExpired && candidate.lastUsed < victimUsed) {
+				victim, victimFound, victimExpired, victimUsed = key, true, expired, candidate.lastUsed
+			}
+		}
+		if !victimFound {
+			return nil, r.ErrCapacity
+		}
+		delete(c.entries, victim)
 	}
 	if c.entries == nil {
 		c.entries = make(map[upnpRoute]*upnpEntry)
 	}
-	entry := &upnpEntry{}
+	entry := &upnpEntry{lastUsed: c.nextSeq()}
 	c.entries[route] = entry
 	return entry, nil
 }
@@ -207,7 +194,11 @@ func (c *upnpCache) isTerminal(route upnpRoute, req r.Request) bool {
 	if entry == nil {
 		return false
 	}
-	return entry.terminal.has(terminalKey{req.Endpoint, req.Scope})
+	if entry.terminal.has(terminalKey{req.Endpoint, req.Scope}) {
+		entry.lastUsed = c.nextSeq()
+		return true
+	}
+	return false
 }
 
 func (c *upnpCache) markTerminal(route upnpRoute, req r.Request) {
@@ -228,16 +219,12 @@ func (c *upnpCache) open(route upnpRoute, local netip.Addr, protocol r.Protocol)
 	if err != nil {
 		return nil, err
 	}
-	if local.Is6() && !entry.firewall.valid(now) && now.Before(entry.noFirewallUntil) {
+	if local.Is6() && !entry.services.valid(now) && now.Before(entry.noFirewallUntil) {
 		return nil, errFirewallAbsentCached
 	}
 	entry.users++
-	services := &entry.mapping
-	if local.Is6() {
-		services = &entry.firewall
-	}
 	it := &upnpCandidates{cache: c, route: route, entry: entry, local: local}
-	it.preferred, it.sibling = services.slots(protocol)
+	it.preferred, it.sibling = entry.services.slots(protocol)
 	if it.preferred.valid(now) {
 		it.cached = *it.preferred
 	} else if it.sibling.valid(now) {
@@ -362,8 +349,8 @@ func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, 
 	}
 	// A full scan that received valid IGD descriptions without an IPv6
 	// firewall service proves this router has none; skip repeated IPv6
-	// compatibility scans for upnpServiceTTL without caching missed discovery.
-	if ctx.Err() == nil && len(search.services) > 0 {
+	// firewall scans for upnpServiceTTL without caching missed discovery.
+	if route.gateway.Is6() && ctx.Err() == nil && len(search.services) > 0 {
 		if slices.ContainsFunc(search.services, func(s Service) bool { return s.Type == WANIPv6Firewall }) {
 			entry.noFirewallUntil = time.Time{}
 		} else {

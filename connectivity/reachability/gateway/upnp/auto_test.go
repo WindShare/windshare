@@ -34,12 +34,13 @@ func TestDescriptionBoundsAndTrust(t *testing.T) {
 }
 
 func TestAutomaticUPnPLifecycleAndValidation(t *testing.T) {
-	auto := &Auto{Gateway: netip.MustParseAddr("192.168.1.1"), Egress: "7", DiscoveryLocal: netip.MustParseAddr("192.168.1.2"),
-		discover: func(_ context.Context, route upnpRoute, publish func([]Service) bool) error {
-			if route.local.String() != "192.168.1.2" || route.egress != "7" {
+	route := firewallRoute()
+	auto := &Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
+		discover: func(_ context.Context, got upnpRoute, publish func([]Service) bool) error {
+			if got.local != route.local || got.gateway != route.gateway || got.egress != route.egress {
 				return errors.New("egress affinity")
 			}
-			publish([]Service{service("unknown"), service(WANIPv6Firewall)})
+			publish([]Service{ipv6Service("unknown"), ipv6Service(WANIPv6Firewall)})
 			return nil
 		},
 		HTTP: func(req *http.Request) (*http.Response, error) {

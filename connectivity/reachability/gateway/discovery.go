@@ -22,9 +22,6 @@ func EgressID(index int) string { return strconv.Itoa(index) }
 func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway {
 	var gateways []r.Gateway
 	addresses := snapshot.Addresses()
-	firewallGates := make(map[string]*upnp.FirewallGate)
-	boundV4 := make(map[string]bool)
-	boundV6 := make(map[string]bool)
 	for _, route := range snapshot.Routes() {
 		if !route.Gateway.IsValid() || route.Gateway.IsUnspecified() {
 			continue
@@ -36,42 +33,15 @@ func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway
 			gateways = append(gateways, &NATPMP{Server: server, Egress: egress})
 		}
 		if local, ok := discoverySource(addresses, route); ok {
-			gate := primaryFirewallGate(egress, route.Gateway.Is4(), firewallGates, boundV4, boundV6)
 			gateways = append(gateways, &upnp.Auto{
 				Gateway:        route.Gateway,
 				Egress:         egress,
 				DiscoveryLocal: local,
-				FirewallGate:   gate,
 				Observe:        observe,
 			})
 		}
 	}
 	return gateways
-}
-
-// primaryFirewallGate pairs the primary IPv4 and IPv6 UPnP gateways on one
-// egress regardless of route ordering so terminal IPv6 firewall decisions do
-// not replay across address families, while additional routers stay independent.
-func primaryFirewallGate(
-	egress string,
-	isV4 bool,
-	gates map[string]*upnp.FirewallGate,
-	boundV4, boundV6 map[string]bool,
-) *upnp.FirewallGate {
-	bound := boundV6
-	if isV4 {
-		bound = boundV4
-	}
-	if bound[egress] {
-		return nil
-	}
-	bound[egress] = true
-	gate := gates[egress]
-	if gate == nil {
-		gate = &upnp.FirewallGate{}
-		gates[egress] = gate
-	}
-	return gate
 }
 
 // Only an on-link router can be identified by link-scoped SSDP. A router's

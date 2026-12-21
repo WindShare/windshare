@@ -10,10 +10,10 @@ import (
 
 type scopedGateway struct {
 	fakeGateway
-	preference func(Request) Preference
+	applicable func(Request) bool
 }
 
-func (g *scopedGateway) Preference(req Request) Preference { return g.preference(req) }
+func (g *scopedGateway) Applicable(req Request) bool { return g.applicable(req) }
 
 func TestIPv4FallbackDoesNotWaitForSlowIPv6(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -24,13 +24,10 @@ func TestIPv4FallbackDoesNotWaitForSlowIPv6(t *testing.T) {
 			}
 			return Lease{}, ErrUnavailable
 		}}
-		v4 := &scopedGateway{preference: func(req Request) Preference {
-			if req.Endpoint.Local.Addr().Is4() {
-				return Compatibility
-			}
-			return Inapplicable
+		v4 := &scopedGateway{applicable: func(req Request) bool {
+			return req.Endpoint.Local.Addr().Is4()
 		}}
-		a := New(Config{Gateways: []Gateway{v4, first}})
+		a := New(Config{Gateways: []Gateway{first, v4}})
 		defer a.Close(t.Context())
 		one := testDemand(time.Now())
 		two := one

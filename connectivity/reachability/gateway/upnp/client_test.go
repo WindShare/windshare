@@ -31,6 +31,9 @@ func soapReply(req *http.Request, body string) *http.Response {
 func service(kind string) Service {
 	return Service{URL: "http://192.168.1.1/control", Type: kind, Gateway: netip.MustParseAddr("192.168.1.1"), Egress: "7"}
 }
+func ipv6Service(kind string) Service {
+	return Service{URL: "http://[fe80::1]/control", Type: kind, Gateway: netip.MustParseAddr("fe80::1%7"), Egress: "7"}
+}
 func TestUPnPMappingLifecycle(t *testing.T) {
 	for _, kind := range []string{WANIPv1, WANIPv2, WANPPP} {
 		req := request()
@@ -87,7 +90,7 @@ func TestUPnPPinholeWildcardRestrictedLifecycle(t *testing.T) {
 			req.Scope.Remote = netip.MustParseAddrPort(remote)
 		}
 		var actions []string
-		client := &Client{Service: service(WANIPv6Firewall), HTTP: func(httpReq *http.Request) (*http.Response, error) {
+		client := &Client{Service: ipv6Service(WANIPv6Firewall), HTTP: func(httpReq *http.Request) (*http.Response, error) {
 			action := httpReq.Header.Get("SOAPAction")
 			actions = append(actions, action)
 			if strings.Contains(action, "GetFirewallStatus") {
@@ -151,11 +154,16 @@ func TestUPnPPermanentAndMalformedRejected(t *testing.T) {
 	if _, err := client.Create(context.Background(), req); err == nil {
 		t.Fatal("untrusted control")
 	}
-	client.Service = service(WANIPv6Firewall)
+	client.Service = ipv6Service(WANIPv6Firewall)
 	if _, err := client.Create(context.Background(), req); err == nil {
 		t.Fatal("IPv4 pinhole")
 	}
 	req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
+	client.Service = service(WANIPv6Firewall)
+	if _, err := client.Create(context.Background(), req); err == nil {
+		t.Fatal("IPv4 gateway accepted IPv6 pinhole")
+	}
+	client.Service = ipv6Service(WANIPv6Firewall)
 	client.HTTP = func(req *http.Request) (*http.Response, error) {
 		return soapReply(req, "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>"), nil
 	}

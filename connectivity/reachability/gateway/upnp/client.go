@@ -26,10 +26,8 @@ type Service struct {
 	Egress  string
 }
 type Client struct {
-	// Only legacy IPv4 control of an IPv6 firewall needs a different source.
-	compatIPv4 netip.Addr
-	Service    Service
-	HTTP       HTTPDo
+	Service Service
+	HTTP    HTTPDo
 	// Observe must be concurrency-safe and non-blocking when the same Client
 	// or shared callback is used across concurrent resource operations.
 	Observe func(r.Event)
@@ -118,9 +116,9 @@ func isIPv4MappingService(service string) bool {
 func (s Service) supports(local netip.Addr) bool {
 	switch {
 	case isIPv4MappingService(s.Type):
-		return local.Is4()
+		return s.Gateway.Is4() && local.Is4()
 	case s.Type == WANIPv6Firewall:
-		return local.Is6() && r.PublicAddress(local)
+		return s.Gateway.Is6() && local.Is6() && r.PublicAddress(local)
 	default:
 		return false
 	}

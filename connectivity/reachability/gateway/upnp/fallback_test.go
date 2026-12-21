@@ -540,11 +540,14 @@ func TestAutoUPnPServiceRejectionDiscardsCachedService(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testUPnPRoute()
 			primary := service(tc.serviceType)
-			backup := service(tc.serviceType)
-			if tc.serviceType != WANIPv6Firewall {
-				backup = service(WANPPP)
-			}
+			backup := service(WANPPP)
 			backup.URL = "http://192.168.1.1/backup"
+			if tc.serviceType == WANIPv6Firewall {
+				route = firewallRoute()
+				primary = ipv6Service(WANIPv6Firewall)
+				backup = ipv6Service(WANIPv6Firewall)
+				backup.URL = "http://[fe80::1]/backup"
+			}
 			var mu sync.Mutex
 			var phase int
 			var primaryPostFailure []string

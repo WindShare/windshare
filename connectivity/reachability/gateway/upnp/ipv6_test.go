@@ -61,17 +61,15 @@ func firewallAuto(route upnpRoute, do HTTPDo) *Auto {
 			if key != route {
 				return r.ErrInvalid
 			}
-			s := service(WANIPv6Firewall)
-			if route.gateway.Is6() {
-				s.URL = "http://[fe80::1]/ctl"
-				s.Gateway = route.gateway
-			}
+			s := ipv6Service(WANIPv6Firewall)
+			s.URL = "http://[fe80::1]/ctl"
+			s.Gateway = route.gateway
 			publish([]Service{s})
 			return nil
 		}}
 }
 
-func TestSharedFirewallUsesEachSocketAddress(t *testing.T) {
+func TestSharedFirewallUsesEachSocketAddressAndStrictFamily(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var scans atomic.Int32
 		auto := firewallAuto(firewallRoute(), func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil })
@@ -80,16 +78,28 @@ func TestSharedFirewallUsesEachSocketAddress(t *testing.T) {
 			scans.Add(1)
 			return discover(ctx, key, publish)
 		}
+		v4Req := request()
+		if auto.Applicable(v4Req) {
+			t.Fatal("IPv6 Auto accepted IPv4 request")
+		}
+		v4Auto := &Auto{Egress: "7", Gateway: netip.MustParseAddr("192.168.1.1"), DiscoveryLocal: netip.MustParseAddr("192.168.1.2")}
 		for _, address := range []string{"[2001:4860::1]:4100", "[2001:4860::2]:4200"} {
 			req := request()
 			req.Endpoint.Local = netip.MustParseAddrPort(address)
+			if v4Auto.Applicable(req) {
+				t.Fatalf("IPv4 Auto accepted IPv6 request %s", address)
+			}
+			if _, err := v4Auto.Create(t.Context(), req); !errors.Is(err, r.ErrUnavailable) {
+				t.Fatalf("IPv4 Auto Create(v6) = %v, want ErrUnavailable", err)
+			}
+			// Standalone Client without custom HTTP rejects cross-family local/gateway.
+			crossClient := &Client{Service: service(WANIPv6Firewall)}
+			if _, err := crossClient.call(t.Context(), req, "GetFirewallStatus", nil); !errors.Is(err, errRequestNotSent) || !errors.Is(err, r.ErrUnavailable) {
+				t.Fatalf("cross-family Client.call = %v, want errRequestNotSent+ErrUnavailable", err)
+			}
 			lease, err := auto.Create(t.Context(), req)
 			if err != nil {
 				t.Fatal(err)
-			}
-			s := lease.Token.(autoToken).service
-			if auto.client(s).controlSource(req.Endpoint) != req.Endpoint.Local.Addr() {
-				t.Fatal("endpoint inherited discovery source")
 			}
 			other := req
 			other.Endpoint.Protocol = r.TCP
@@ -117,11 +127,8 @@ type refreshablePCP struct {
 	available atomic.Bool
 }
 
-func (g *refreshablePCP) Preference(req r.Request) r.Preference {
-	if req.Endpoint.Local.Addr().Is4() == g.ipv4 {
-		return r.Preferred
-	}
-	return r.Inapplicable
+func (g *refreshablePCP) Applicable(req r.Request) bool {
+	return req.Endpoint.Local.Addr().Is4() == g.ipv4
 }
 
 func (g *refreshablePCP) Create(_ context.Context, req r.Request) (r.Lease, error) {
@@ -140,20 +147,20 @@ func (g *refreshablePCP) Renew(ctx context.Context, req r.Request, _ r.Lease) (r
 
 func (g *refreshablePCP) Delete(context.Context, r.Request, r.Lease) error { return nil }
 
-func TestFirewallCompatibilityRequiresSafeFailure(t *testing.T) {
+func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
-		compatibility bool
+		terminal      bool
 		wantNoAuthErr bool
 	}{
-		{"absent", true, false},
-		{"firewall disabled", true, true},
-		{"denied", false, false},
-		{"prohibited", false, false},
-		{"policy", false, true},
-		{"text policy", false, true},
-		{"lost response", false, false},
-		{"missing handle", false, false},
+		{"absent", false, false},
+		{"firewall disabled", false, true},
+		{"denied", true, false},
+		{"prohibited", true, false},
+		{"policy", true, true},
+		{"text policy", true, true},
+		{"lost response", true, false},
+		{"missing handle", true, false},
 		{"accepted", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -190,29 +197,11 @@ func TestFirewallCompatibilityRequiresSafeFailure(t *testing.T) {
 					return successfulMapping(req), nil
 				})
 				native.Observe = observe
-				compat := firewallAuto(testUPnPRoute(), func(req *http.Request) (*http.Response, error) {
-					if strings.Contains(req.Header.Get("SOAPAction"), "AddPinhole") {
-						writes = append(writes, "v4")
-					}
-					return successfulMapping(req), nil
-				})
-				compat.Observe = observe
-				gate := &FirewallGate{}
-				native.FirewallGate = gate
-				compat.FirewallGate = gate
 				pcp := &refreshablePCP{}
-				a := r.New(r.Config{Gateways: []r.Gateway{compat, pcp, native}, Observe: observe})
+				a := r.New(r.Config{Gateways: []r.Gateway{pcp, native}, Observe: observe})
 				defer a.Close(t.Context())
 				req := request()
 				req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4400")
-				if compat.client(service(WANIPv6Firewall)).controlSource(req.Endpoint) != compat.DiscoveryLocal {
-					t.Fatal("wrong paired IPv4 control source")
-				}
-				v6Svc := service(WANIPv6Firewall)
-				v6Svc.Gateway = firewallRoute().gateway
-				if native.client(v6Svc).compatIPv4.IsValid() {
-					t.Fatalf("IPv6 client polluted compatIPv4 with %v", native.client(v6Svc).compatIPv4)
-				}
 				if err := a.SetDemand(r.Demand{ID: "v6", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
 					t.Fatal(err)
 				}
@@ -222,15 +211,13 @@ func TestFirewallCompatibilityRequiresSafeFailure(t *testing.T) {
 				// Refresh while PCP is still unavailable must not replay unsafe UPnP writes.
 				a.RefreshUnavailable()
 				a.Reconcile(t.Context(), nil)
-				want := []string{"v6"}
-				if tc.compatibility {
-					want = []string{"v4"}
-				}
-				if tc.name == "policy" || tc.name == "text policy" {
-					want = nil
+				var want []string
+				switch tc.name {
+				case "denied", "prohibited", "lost response", "missing handle", "accepted":
+					want = []string{"v6"}
 				}
 				if !slices.Equal(writes, want) {
-					t.Fatal(writes)
+					t.Fatalf("writes = %v, want %v", writes, want)
 				}
 				if tc.wantNoAuthErr {
 					for _, event := range observed {
@@ -244,10 +231,7 @@ func TestFirewallCompatibilityRequiresSafeFailure(t *testing.T) {
 				}
 				// A late DHCP-discovered PCP server must still succeed on refresh even
 				// after UPnP policy refusal or an unconfirmed UPnP write.
-				if !tc.compatibility && tc.name != "accepted" {
-					if !slices.ContainsFunc(observed, func(e r.Event) bool { return e.Kind == "upnp-firewall-compat-blocked" }) {
-						t.Fatalf("missing upnp-firewall-compat-blocked trace: %+v", observed)
-					}
+				if tc.terminal {
 					if !slices.ContainsFunc(observed, func(e r.Event) bool { return e.Kind == "upnp-terminal-skipped" }) {
 						t.Fatalf("missing upnp-terminal-skipped trace on refresh: %+v", observed)
 					}
@@ -363,15 +347,17 @@ func TestIPv4ConflictVacancyCancelAllowsAuthorityRetry(t *testing.T) {
 	})
 }
 
-func TestCompletedIPv4OnlyScanSkipsDuplicateIPv6CompatScans(t *testing.T) {
+func TestCompletedIPv6ScanWithoutFirewallSkipsDuplicateScans(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		route := testUPnPRoute()
+		route := firewallRoute()
 		var scans atomic.Int32
+		var events []string
 		auto := &Auto{
 			Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
+			Observe: func(e r.Event) { events = append(events, e.Kind) },
 			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 				scans.Add(1)
-				publish([]Service{service(WANIPv1)})
+				publish([]Service{ipv6Service(WANIPv1)})
 				return nil
 			},
 			HTTP: func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil },
@@ -379,14 +365,17 @@ func TestCompletedIPv4OnlyScanSkipsDuplicateIPv6CompatScans(t *testing.T) {
 		v6 := request()
 		v6.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4600")
 		if _, err := auto.Create(t.Context(), v6); !errors.Is(err, r.ErrUnavailable) {
-			t.Fatalf("first v6 compat err = %v, want ErrUnavailable", err)
+			t.Fatalf("first v6 err = %v, want ErrUnavailable", err)
 		}
 		v6.Endpoint.Protocol = r.TCP
 		if _, err := auto.Create(t.Context(), v6); !errors.Is(err, r.ErrUnavailable) {
-			t.Fatalf("second v6 compat err = %v, want ErrUnavailable", err)
+			t.Fatalf("second v6 err = %v, want ErrUnavailable", err)
 		}
 		if scans.Load() != 1 {
-			t.Fatalf("expected 1 completed IPv4-only scan, got %d", scans.Load())
+			t.Fatalf("expected 1 completed scan, got %d", scans.Load())
+		}
+		if !slices.Contains(events, "upnp-firewall-absent-cached") {
+			t.Fatalf("missing upnp-firewall-absent-cached trace: %v", events)
 		}
 	})
 }
@@ -439,155 +428,6 @@ func TestIPv4UPnPTerminalFailureStillAllowsDHCPPCPOnRefresh(t *testing.T) {
 	})
 }
 
-func TestDualStackIPv6TimeoutPreservesFullIPv4CompatBudgetAndCachesNoFirewall(t *testing.T) {
-	t.Run("native silent SSDP leaves full compat budget for slow IPv4 firewall", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			gate := &FirewallGate{}
-			v6Route := firewallRoute()
-			v4Route := testUPnPRoute()
-			native := &Auto{
-				Egress: v6Route.egress, Gateway: v6Route.gateway, DiscoveryLocal: v6Route.local, FirewallGate: gate,
-				discover: func(ctx context.Context, _ upnpRoute, _ func([]Service) bool) error {
-					if err := waitForGateway(ctx, ssdpWindow); err != nil {
-						return err
-					}
-					return r.ErrUnavailable
-				},
-			}
-			compat := &Auto{
-				Egress: v4Route.egress, Gateway: v4Route.gateway, DiscoveryLocal: v4Route.local, FirewallGate: gate,
-				discover: func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					// Exceeds the leftover <1s budget that a shared 2s timeout would leave.
-					if err := waitForGateway(ctx, 1200*time.Millisecond); err != nil {
-						return err
-					}
-					publish([]Service{service(WANIPv6Firewall)})
-					return nil
-				},
-				HTTP: func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil },
-			}
-			a := r.New(r.Config{Gateways: []r.Gateway{compat, native}})
-			defer a.Close(t.Context())
-			req := request()
-			req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4700")
-			if err := a.SetDemand(r.Demand{ID: "v6", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
-				t.Fatal(err)
-			}
-			a.Reconcile(t.Context(), nil)
-			time.Sleep(r.DefaultHeadStart)
-			if !a.Reconcile(t.Context(), nil).FallbackPending {
-				t.Fatal("slow native IPv6 discovery did not schedule compat follow-up pass")
-			}
-			if a.Reconcile(t.Context(), nil).FallbackPending {
-				t.Fatal("compat lease did not settle resource")
-			}
-			if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool { return f.GatewayID == v4Route.gateway.String() }) {
-				t.Fatalf("IPv4 compat failed under fresh OperationTimeout: %+v", a.Facts())
-			}
-		})
-	})
-
-	t.Run("native 2s HTTP timeout still falls back to IPv4 compat", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			gate := &FirewallGate{}
-			native := firewallAuto(firewallRoute(), func(req *http.Request) (*http.Response, error) {
-				<-req.Context().Done()
-				return nil, req.Context().Err()
-			})
-			native.FirewallGate = gate
-			compat := firewallAuto(testUPnPRoute(), func(req *http.Request) (*http.Response, error) {
-				return successfulMapping(req), nil
-			})
-			compat.FirewallGate = gate
-			a := r.New(r.Config{Gateways: []r.Gateway{compat, native}})
-			defer a.Close(t.Context())
-			req := request()
-			req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4701")
-			if err := a.SetDemand(r.Demand{ID: "v6", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
-				t.Fatal(err)
-			}
-			a.Reconcile(t.Context(), nil)
-			time.Sleep(r.DefaultHeadStart)
-			if !a.Reconcile(t.Context(), nil).FallbackPending {
-				t.Fatal("timed out native IPv6 probe did not yield for compat fallback")
-			}
-			a.Reconcile(t.Context(), nil)
-			if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool { return f.GatewayID == testUPnPRoute().gateway.String() }) {
-				t.Fatalf("native 2s timeout skipped IPv4 compat: %+v", a.Facts())
-			}
-		})
-	})
-
-	t.Run("paired silent IPv6 SSDP plus full IPv4-only SSDP caches noFirewallUntil", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			gate := &FirewallGate{}
-			v6Route := firewallRoute()
-			v4Route := testUPnPRoute()
-			var v4Scans atomic.Int32
-			var mu sync.Mutex
-			var eventKinds []string
-			observe := func(e r.Event) {
-				mu.Lock()
-				eventKinds = append(eventKinds, e.Kind)
-				mu.Unlock()
-			}
-			native := &Auto{
-				Egress: v6Route.egress, Gateway: v6Route.gateway, DiscoveryLocal: v6Route.local, FirewallGate: gate, Observe: observe,
-				discover: func(ctx context.Context, _ upnpRoute, _ func([]Service) bool) error {
-					if err := waitForGateway(ctx, ssdpWindow); err != nil {
-						return err
-					}
-					return r.ErrUnavailable
-				},
-			}
-			compat := &Auto{
-				Egress: v4Route.egress, Gateway: v4Route.gateway, DiscoveryLocal: v4Route.local, FirewallGate: gate, Observe: observe,
-				discover: func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					v4Scans.Add(1)
-					publish([]Service{service(WANIPv1)})
-					// Simulate full ssdpWindow waiting for any additional descriptions.
-					if err := waitForGateway(ctx, ssdpWindow); err != nil {
-						return err
-					}
-					return r.ErrUnavailable
-				},
-			}
-			a := r.New(r.Config{Gateways: []r.Gateway{compat, native}, Observe: observe})
-			defer a.Close(t.Context())
-			udp := request().Endpoint
-			udp.Local = netip.MustParseAddrPort("[2001:4860::1]:4702")
-			if err := a.SetDemand(r.Demand{ID: "v6-udp", Content: true, Endpoint: udp, Until: time.Now().Add(time.Minute)}); err != nil {
-				t.Fatal(err)
-			}
-			a.Reconcile(t.Context(), nil)
-			time.Sleep(r.DefaultHeadStart)
-			a.Reconcile(t.Context(), nil) // native 1s SSDP
-			a.Reconcile(t.Context(), nil) // compat 1s IPv4-only SSDP completes and caches noFirewallUntil
-			if v4Scans.Load() != 1 {
-				t.Fatalf("v4Scans after UDP = %d, want 1", v4Scans.Load())
-			}
-			tcp := udp
-			tcp.Protocol = r.TCP
-			if err := a.SetDemand(r.Demand{ID: "v6-tcp", Content: true, Endpoint: tcp, Until: time.Now().Add(time.Minute)}); err != nil {
-				t.Fatal(err)
-			}
-			a.Reconcile(t.Context(), nil)
-			time.Sleep(r.DefaultHeadStart)
-			a.Reconcile(t.Context(), nil)
-			a.Reconcile(t.Context(), nil)
-			if v4Scans.Load() != 1 {
-				t.Fatalf("noFirewallUntil cache missed on paired dual-stack path: v4Scans=%d", v4Scans.Load())
-			}
-			mu.Lock()
-			gotEvents := slices.Clone(eventKinds)
-			mu.Unlock()
-			if !slices.Contains(gotEvents, "upnp-firewall-absent-cached") {
-				t.Fatalf("missing upnp-firewall-absent-cached trace: %v", gotEvents)
-			}
-		})
-	})
-}
-
 func TestMultiWANPolicyCancelDoesNotPoisonSecondWAN(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -606,13 +446,12 @@ func TestMultiWANPolicyCancelDoesNotPoisonSecondWAN(t *testing.T) {
 				route := firewallRoute()
 				wan1 := Service{URL: "http://[fe80::1]/wan1", Type: WANIPv6Firewall, Gateway: route.gateway, Egress: route.egress}
 				wan2 := Service{URL: "http://[fe80::1]/wan2", Type: WANIPv6Firewall, Gateway: route.gateway, Egress: route.egress}
-				gate := &FirewallGate{}
 				var canceledOnce atomic.Bool
 				wan1Done := make(chan struct{})
 				wan2Entered := make(chan struct{})
 				var wan1Once sync.Once
 				auto := &Auto{
-					Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local, FirewallGate: gate,
+					Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						publish([]Service{wan1, wan2})
 						return nil
@@ -661,8 +500,8 @@ func TestMultiWANPolicyCancelDoesNotPoisonSecondWAN(t *testing.T) {
 				}
 				a.Withdraw("long")
 				<-done
-				if gate.isBlocked(req) {
-					t.Fatal("canceled multi-WAN probe poisoned FirewallGate")
+				if auto.cache.isTerminal(route, req) {
+					t.Fatal("canceled multi-WAN probe poisoned route terminal set")
 				}
 				// Extend surviving demand so the retry has enough budget for headStart + wan2.
 				if err := a.SetDemand(r.Demand{ID: "short", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
@@ -677,100 +516,30 @@ func TestMultiWANPolicyCancelDoesNotPoisonSecondWAN(t *testing.T) {
 	}
 }
 
-func TestIPv4CompatTerminalBlocksNativeRetryOnRefresh(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		gate := &FirewallGate{}
-		v6Route := firewallRoute()
-		var nativeAvailable atomic.Bool
-		var nativeWrites, compatWrites atomic.Int32
-		native := &Auto{
-			Egress: v6Route.egress, Gateway: v6Route.gateway, DiscoveryLocal: v6Route.local, FirewallGate: gate,
-			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-				if !nativeAvailable.Load() {
-					return r.ErrUnavailable
-				}
-				s := service(WANIPv6Firewall)
-				s.URL = "http://[fe80::1]/ctl"
-				s.Gateway = v6Route.gateway
-				publish([]Service{s})
-				return nil
-			},
-			HTTP: func(req *http.Request) (*http.Response, error) {
-				if strings.Contains(req.Header.Get("SOAPAction"), "AddPinhole") {
-					nativeWrites.Add(1)
-				}
-				return successfulMapping(req), nil
-			},
-		}
-		compat := firewallAuto(testUPnPRoute(), func(req *http.Request) (*http.Response, error) {
-			if strings.Contains(req.Header.Get("SOAPAction"), "AddPinhole") {
-				compatWrites.Add(1)
-				return nil, io.ErrUnexpectedEOF
-			}
-			return successfulMapping(req), nil
-		})
-		compat.FirewallGate = gate
-		pcp := &refreshablePCP{}
-		a := r.New(r.Config{Gateways: []r.Gateway{compat, pcp, native}})
-		defer a.Close(t.Context())
-		req := request()
-		req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4900")
-		if err := a.SetDemand(r.Demand{ID: "v6", Content: true, Endpoint: req.Endpoint, Until: time.Now().Add(time.Minute)}); err != nil {
-			t.Fatal(err)
-		}
-		a.Reconcile(t.Context(), nil)
-		time.Sleep(r.DefaultHeadStart)
-		a.Reconcile(t.Context(), nil)
-		if compatWrites.Load() != 1 || nativeWrites.Load() != 0 {
-			t.Fatalf("initial writes native=%d compat=%d", nativeWrites.Load(), compatWrites.Load())
-		}
-		// Even if native IPv6 IGD responds on refresh, an uncertain compat write
-		// must prevent replaying AddPinhole on the native router while PCP still works.
-		nativeAvailable.Store(true)
-		a.RefreshUnavailable()
-		a.Reconcile(t.Context(), nil)
-		if nativeWrites.Load() != 0 || compatWrites.Load() != 1 {
-			t.Fatalf("refresh replayed AddPinhole: native=%d compat=%d", nativeWrites.Load(), compatWrites.Load())
-		}
-		pcp.available.Store(true)
-		a.RefreshUnavailable()
-		a.Reconcile(t.Context(), nil)
-		if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool { return f.GatewayID == "dhcp-pcp" }) {
-			t.Fatalf("compat terminal blocked DHCP PCP refresh: %+v", a.Facts())
-		}
-	})
-}
-
 func TestTerminalSetEvictsOldestFIFO(t *testing.T) {
-	gate := &FirewallGate{}
-	makeReq := func(gen uint64, port uint16) r.Request {
+	var set terminalSet
+	makeKey := func(gen uint64, port uint16) terminalKey {
 		req := request()
 		req.Endpoint.Generation = gen
 		req.Endpoint.Local = netip.AddrPortFrom(netip.MustParseAddr("2001:4860::1"), port)
-		return req
+		return terminalKey{req.Endpoint, req.Scope}
 	}
 	const overflow = 5
 	for i := range maxTerminalEntries + overflow {
-		gate.block(makeReq(1, uint16(1000+i)))
+		set.add(makeKey(1, uint16(1000+i)))
 	}
 	for i := range overflow {
-		if gate.isBlocked(makeReq(1, uint16(1000+i))) {
+		if set.has(makeKey(1, uint16(1000+i))) {
 			t.Fatalf("oldest entry %d was not evicted", i)
 		}
 	}
 	for i := overflow; i < maxTerminalEntries+overflow; i++ {
-		if !gate.isBlocked(makeReq(1, uint16(1000+i))) {
+		if !set.has(makeKey(1, uint16(1000+i))) {
 			t.Fatalf("recent active entry %d lost protection", i)
 		}
 	}
-	// Advancing generation clears obsolete entries and ignores stale blocks.
-	gen2 := makeReq(2, 9000)
-	if gate.isBlocked(gen2) {
-		t.Fatal("stale generation leaked into generation 2")
-	}
-	gate.block(gen2)
-	gate.block(makeReq(1, 9001))
-	if !gate.isBlocked(gen2) || gate.isBlocked(makeReq(1, 9001)) {
-		t.Fatal("generation isolation failed")
+	set.clear()
+	if set.len() != 0 || set.has(makeKey(1, uint16(1000+overflow))) {
+		t.Fatal("clear did not reset terminalSet")
 	}
 }

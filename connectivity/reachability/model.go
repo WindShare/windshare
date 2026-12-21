@@ -67,7 +67,7 @@ type Lease struct {
 
 // Gateway implementations must respect context cancellation and support calls
 // for independent resources concurrently. Gateways may also implement Selector
-// to filter inapplicable endpoints and declare fallback preference.
+// to filter inapplicable endpoints.
 // ErrLeaseLost withdraws authority immediately. ErrRenewalUnconfirmed permits
 // bounded retries until expiry.
 type Gateway interface {

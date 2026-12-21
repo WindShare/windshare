@@ -15,11 +15,7 @@ type Auto struct {
 	Gateway        netip.Addr
 	Egress         string
 	DiscoveryLocal netip.Addr
-	// FirewallGate optionally coordinates terminal IPv6 firewall decisions
-	// across native IPv6 and same-egress IPv4 compatibility gateways without
-	// coupling their Preference or OperationTimeout budgets.
-	FirewallGate *FirewallGate
-	HTTP         HTTPDo
+	HTTP           HTTPDo
 	// Observe may be invoked concurrently across independent resources and
 	// gateways (and alongside reachability.Authority.Observe when shared).
 	// Callers must supply a concurrency-safe, non-blocking callback that does
@@ -38,11 +34,7 @@ func (a *Auto) trace(req r.Request, kind string, cause error) {
 }
 
 func (a *Auto) client(service Service) *Client {
-	var compatIPv4 netip.Addr
-	if service.Gateway.Is4() && a.DiscoveryLocal.Is4() {
-		compatIPv4 = a.DiscoveryLocal
-	}
-	return &Client{Service: service, compatIPv4: compatIPv4, HTTP: a.HTTP, Observe: a.Observe}
+	return &Client{Service: service, HTTP: a.HTTP, Observe: a.Observe}
 }
 
 type autoToken struct {
@@ -50,24 +42,15 @@ type autoToken struct {
 	token   any
 }
 
-func (a *Auto) Preference(request r.Request) r.Preference {
+func (a *Auto) Applicable(request r.Request) bool {
 	if request.Endpoint.Egress != a.Egress {
-		return r.Inapplicable
+		return false
 	}
 	ip := request.Endpoint.Local.Addr()
-	switch {
-	case ip.Is4() && a.Gateway.Is4() && !request.Scope.Remote.IsValid():
-		// Preserve route metric order across PCP, NAT-PMP, and UPnP.
-		return r.Preferred
-	case ip.Is6() && r.PublicAddress(ip):
-		if a.Gateway.Is6() {
-			return r.Preferred
-		}
-		if a.Gateway.Is4() && a.DiscoveryLocal.Is4() {
-			return r.Compatibility
-		}
+	if ip.Is4() {
+		return a.Gateway.Is4() && !request.Scope.Remote.IsValid()
 	}
-	return r.Inapplicable
+	return ip.Is6() && a.Gateway.Is6() && r.PublicAddress(ip)
 }
 
 func (a *Auto) routeFor(request r.Request) upnpRoute {
@@ -82,21 +65,13 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
 	}
-	if a.Preference(request) == r.Inapplicable {
+	if !a.Applicable(request) {
 		return r.Lease{}, r.ErrUnavailable
 	}
 	local := request.Endpoint.Local.Addr()
 	route := a.routeFor(request)
 	if a.cache.isTerminal(route, request) {
 		a.trace(request, "upnp-terminal-skipped", r.ErrUnavailable)
-		return r.Lease{}, r.ErrUnavailable
-	}
-	if local.Is6() && a.FirewallGate.isBlocked(request) {
-		kind := "upnp-terminal-skipped"
-		if a.Gateway.Is4() {
-			kind = "upnp-firewall-compat-blocked"
-		}
-		a.trace(request, kind, r.ErrUnavailable)
 		return r.Lease{}, r.ErrUnavailable
 	}
 	candidates, err := a.cache.open(route, local, request.Endpoint.Protocol)
@@ -113,9 +88,6 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	lease, terminal, err := selection.create(operation)
 	if err != nil && terminal {
 		a.cache.markTerminal(route, request)
-		if local.Is6() {
-			a.FirewallGate.block(request)
-		}
 	}
 	return lease, err
 }
@@ -194,7 +166,7 @@ func (s *upnpSelection) rejectInstall(operation context.Context, client *Client,
 		return false, err
 	default:
 		// Preserve an unsafe or unauthorized installation decision across
-		// compatibility control addresses and catalog refreshes for this router.
+		// catalog refreshes for this router.
 		client.trace(request, "upnp-fallback-stopped", err)
 		return true, err
 	}

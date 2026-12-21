@@ -5,24 +5,14 @@ import (
 	"errors"
 )
 
-// A protocol may be inapplicable on one endpoint and a compatibility fallback
-// on another. Keep the original route order within each preference.
-type Preference uint8
-
-const (
-	Inapplicable Preference = iota
-	Preferred
-	Compatibility
-)
-
 // Selector is optionally implemented by a Gateway to scope itself to matching
-// endpoints and declare fallback priority. Gateways that do not implement
-// Selector are treated as Preferred for every endpoint.
+// endpoints. Gateways that do not implement Selector are treated as applicable
+// to every endpoint.
 //
-// Preference must be pure and non-blocking because Authority builds each
+// Applicable must be pure and non-blocking because Authority builds each
 // resource's gateway plan while holding its state lock.
 type Selector interface {
-	Preference(Request) Preference
+	Applicable(Request) bool
 }
 
 type gatewayPlan struct {
@@ -39,20 +29,14 @@ func (p *gatewayPlan) take() Gateway {
 }
 
 func planGateways(gateways []Gateway, req Request) gatewayPlan {
-	var preferred, compatibility []Gateway
+	var order []Gateway
 	for _, g := range gateways {
-		priority := Preferred
-		if s, ok := g.(Selector); ok {
-			priority = s.Preference(req)
+		if s, ok := g.(Selector); ok && !s.Applicable(req) {
+			continue
 		}
-		switch priority {
-		case Preferred:
-			preferred = append(preferred, g)
-		case Compatibility:
-			compatibility = append(compatibility, g)
-		}
+		order = append(order, g)
 	}
-	return gatewayPlan{order: append(preferred, compatibility...)}
+	return gatewayPlan{order: order}
 }
 
 // A refresh may rewind a search, while ordinary failures advance the plan.

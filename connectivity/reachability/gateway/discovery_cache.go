@@ -170,15 +170,15 @@ type discoveredToken struct {
 
 var _ r.Selector = (*discoveredPCP)(nil)
 
-func (p *discoveredPCP) Preference(request r.Request) r.Preference {
-	return p.fallback.Preference(request)
+func (p *discoveredPCP) Applicable(request r.Request) bool {
+	return p.fallback.Applicable(request)
 }
 
 func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
 	}
-	if p.Preference(request) == r.Inapplicable {
+	if !p.Applicable(request) {
 		return r.Lease{}, r.ErrUnavailable
 	}
 	options := p.discovery.lookup(p.key, p.address)

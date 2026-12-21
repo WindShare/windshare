@@ -108,7 +108,7 @@ func confirmFirstService(ctx context.Context, cache *upnpCache, route upnpRoute,
 
 func TestUPnPCachePartialDescriptions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		route := testUPnPRoute()
+		route := firewallRoute()
 		v6 := netip.MustParseAddr("2606:4700::1")
 		var cache upnpCache
 		first, second := make(chan struct{}), make(chan struct{})
@@ -116,21 +116,21 @@ func TestUPnPCachePartialDescriptions(t *testing.T) {
 		discover := func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
 			calls.Add(1)
 			<-first
-			if publish([]Service{service(WANIPv1)}) {
-				return errors.New("stopped after v1")
+			if publish([]Service{ipv6Service(WANIPv1)}) {
+				return errors.New("stopped after inapplicable service")
 			}
 			select {
 			case <-second:
-				publish([]Service{service(WANIPv2), service(WANIPv6Firewall)})
+				publish([]Service{ipv6Service(WANIPv6Firewall)})
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 			return nil
 		}
 		done := make(chan string, 2)
-		for _, addr := range []netip.Addr{route.local, v6} {
+		for range 2 {
 			go func() {
-				firstService, err := confirmFirstService(t.Context(), &cache, route, addr, discover)
+				firstService, err := confirmFirstService(t.Context(), &cache, route, v6, discover)
 				if err != nil || firstService.Type == "" {
 					done <- "missing"
 					return
@@ -140,12 +140,17 @@ func TestUPnPCachePartialDescriptions(t *testing.T) {
 		}
 		synctest.Wait()
 		close(first)
-		if got := <-done; got != WANIPv1 {
-			t.Fatal(got)
+		synctest.Wait()
+		select {
+		case got := <-done:
+			t.Fatalf("settled on inapplicable description: %s", got)
+		default:
 		}
 		close(second)
-		if got := <-done; got != WANIPv6Firewall {
-			t.Fatal(got)
+		for range 2 {
+			if got := <-done; got != WANIPv6Firewall {
+				t.Fatal(got)
+			}
 		}
 		if calls.Load() != 1 {
 			t.Fatal("duplicated discovery")
@@ -163,7 +168,7 @@ func TestUPnPCacheExpiryAndIsolation(t *testing.T) {
 			if calls.Add(1) == 1 {
 				return missing
 			}
-			publish([]Service{service(WANIPv2), service(WANIPv6Firewall)})
+			publish([]Service{service(WANIPv2)})
 			return nil
 		}
 		check := func(key upnpRoute, want int32, wantErr error) {
@@ -249,6 +254,98 @@ func TestUPnPCacheRetiresLastWaiterAndRejectsLateReply(t *testing.T) {
 				close(release)
 				synctest.Wait()
 			}
+		}
+	})
+}
+
+func TestUPnPCacheEvictsIdleExpiredAndOldestSameGenerationEntries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var cache upnpCache
+		routeFor := func(octet byte) upnpRoute {
+			return upnpRoute{
+				generation: 1,
+				egress:     "7",
+				gateway:    netip.MustParseAddr("192.168.1.1"),
+				local:      netip.AddrFrom4([4]byte{192, 168, 1, octet}),
+			}
+		}
+		// Fill capacity with a mix of unexpired confirmed services and idle
+		// terminal-only (expired) entries in the same generation.
+		for i := range maxRouteCacheEntries {
+			route := routeFor(byte(10 + i))
+			if i == 1 || i == 2 {
+				req := request()
+				req.Endpoint.Local = netip.AddrPortFrom(route.local, 4000)
+				cache.markTerminal(route, req)
+				continue
+			}
+			candidates, err := cache.open(route, route.local, r.UDP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidates.confirm(service(WANIPv1))
+			candidates.close()
+		}
+		// Overflowing capacity must prefer the oldest expired idle entry (i=1)
+		// over unexpired confirmed services (i=0).
+		overflow1 := routeFor(100)
+		c1, err := cache.open(overflow1, overflow1.local, r.UDP)
+		if err != nil {
+			t.Fatalf("eviction failed with idle expired entries present: %v", err)
+		}
+		c1.confirm(service(WANIPv1))
+		c1.close()
+		req1 := request()
+		req1.Endpoint.Local = netip.AddrPortFrom(routeFor(11).local, 4000)
+		req2 := request()
+		req2.Endpoint.Local = netip.AddrPortFrom(routeFor(12).local, 4000)
+		if cache.isTerminal(routeFor(11), req1) {
+			t.Fatal("oldest expired terminal entry was not evicted first")
+		}
+		if !cache.isTerminal(routeFor(12), req2) {
+			t.Fatal("newer expired terminal entry was evicted prematurely")
+		}
+		// Touching route 12 keeps route 10 (oldest valid) intact until route 12
+		// is evicted next because expired idle entries beat valid ones.
+		overflow2 := routeFor(101)
+		c2, err := cache.open(overflow2, overflow2.local, r.UDP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c2.confirm(service(WANIPv1))
+		c2.close()
+		if cache.isTerminal(routeFor(12), req2) {
+			t.Fatal("remaining expired terminal entry was not evicted before valid services")
+		}
+		// Once all entries are valid and idle, the oldest idle entry (route 10) is evicted.
+		overflow3 := routeFor(102)
+		c3, err := cache.open(overflow3, overflow3.local, r.UDP)
+		if err != nil {
+			t.Fatalf("eviction failed with idle valid entries present: %v", err)
+		}
+		c3.close()
+		if _, exists := cache.entries[routeFor(10)]; exists {
+			t.Fatal("oldest idle valid entry was not evicted")
+		}
+
+		// When every slot has an active user, capacity is strictly enforced.
+		var busy upnpCache
+		var held []*upnpCandidates
+		for i := range maxRouteCacheEntries {
+			route := routeFor(byte(200 + i))
+			it, err := busy.open(route, route.local, r.UDP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held = append(held, it)
+		}
+		defer func() {
+			for _, it := range held {
+				it.close()
+			}
+		}()
+		if _, err := busy.open(routeFor(250), routeFor(250).local, r.UDP); !errors.Is(err, r.ErrCapacity) {
+			t.Fatalf("busy cache overflow err = %v, want ErrCapacity", err)
 		}
 	})
 }

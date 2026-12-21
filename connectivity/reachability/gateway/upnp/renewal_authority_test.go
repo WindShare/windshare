@@ -137,7 +137,7 @@ func TestUPnPPinholeRenewalLoss(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var created int
 			var renewed, deleted []string
-			client := &Client{Service: service(WANIPv6Firewall), HTTP: func(req *http.Request) (*http.Response, error) {
+			client := &Client{Service: ipv6Service(WANIPv6Firewall), HTTP: func(req *http.Request) (*http.Response, error) {
 				action, fields, err := readSOAPRequestBody(req.Body)
 				if err != nil {
 					return nil, err

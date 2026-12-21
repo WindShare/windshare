@@ -137,14 +137,6 @@ func gatewayHTTP(local, gateway netip.Addr) (*http.Client, *http.Transport) {
 	return client, transport
 }
 
-func (u *Client) controlSource(endpoint r.Endpoint) netip.Addr {
-	ip := endpoint.Local.Addr()
-	if u.Service.Gateway.Is4() && ip.Is6() {
-		return u.compatIPv4
-	}
-	return ip
-}
-
 func (u *Client) call(ctx context.Context, request r.Request, action string, args map[string]string) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
@@ -179,7 +171,7 @@ func (u *Client) call(ctx context.Context, request r.Request, action string, arg
 	req.Header.Set("SOAPAction", "\""+u.Service.Type+"#"+action+"\"")
 	do := u.HTTP
 	if do == nil {
-		local := u.controlSource(request.Endpoint)
+		local := request.Endpoint.Local.Addr()
 		if !local.IsValid() || local.Is4() != u.Service.Gateway.Is4() {
 			return nil, fmt.Errorf("%w: %w", errRequestNotSent, r.ErrUnavailable)
 		}

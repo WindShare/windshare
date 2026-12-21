@@ -32,9 +32,9 @@ func TestAutoUPnPPinholeFallbackPreservesCachedService(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				route := testUPnPRoute()
-				primary, backup := service(WANIPv6Firewall), service(WANIPv6Firewall)
-				backup.URL = "http://192.168.1.1/backup"
+				route := firewallRoute()
+				primary, backup := ipv6Service(WANIPv6Firewall), ipv6Service(WANIPv6Firewall)
+				backup.URL = "http://[fe80::1]/backup"
 				var writes []string
 				var scans atomic.Int32
 				auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
