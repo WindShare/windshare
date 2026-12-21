@@ -128,7 +128,7 @@ type NativePeerConnectivity struct {
 	facts                 *icepolicy.FactStore
 	generation            uint64
 	automaticReachability bool
-	snapshotState         networkstate.Snapshot
+	addresses             localAddressPlan
 }
 
 var ErrCapacityRequired = errors.New("native connectivity requires admission")
@@ -275,7 +275,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	previous := n.generation
 	n.generation = snapshot.GenerationID()
 	n.facts = icepolicy.NewFactStore(fmt.Sprint(n.generation))
-	n.snapshotState = snapshot
+	n.addresses = planLocalAddresses(snapshot)
 	if n.automaticReachability {
 		previousAuthority := n.config.Reachability
 		gateways := n.config.Discovery.Gateways(snapshot, n.observeReachability)
@@ -292,7 +292,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 		}
 		for key, path := range n.paths {
 			for attempt := range path.attempts {
-				if attempt.snapshot.GenerationID() != n.generation {
+				if attempt.generation != n.generation {
 					attempt.cancel()
 				}
 			}
@@ -446,15 +446,6 @@ func (n *NativePeerConnectivity) CloseSession(session [16]byte) {
 	for _, path := range paths {
 		n.ClosePath(session, path)
 	}
-}
-
-func (n *NativePeerConnectivity) egressLocked(address netip.Addr) string {
-	for _, entry := range n.snapshotState.Addresses() {
-		if entry.IP == address {
-			return gateway.EgressID(entry.InterfaceIndex)
-		}
-	}
-	return ""
 }
 
 func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *pathResources) {

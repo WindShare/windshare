@@ -8,20 +8,6 @@ import (
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
-func (n *NativePeerConnectivity) pathEndpointsLocked(path *pathResources) []reachability.Endpoint {
-	if path.lease == nil {
-		return nil
-	}
-	var endpoints []reachability.Endpoint
-	udp, tcp := path.lease.PrimaryEndpoints()
-	for _, local := range udp {
-		endpoints = append(endpoints, reachability.Endpoint{Generation: path.generation, Egress: n.egressLocked(local.Addr()), Local: local, Protocol: reachability.UDP})
-	}
-	for _, local := range tcp {
-		endpoints = append(endpoints, reachability.Endpoint{Generation: path.generation, Egress: n.egressLocked(local.Addr()), Local: local, Protocol: reachability.TCP})
-	}
-	return endpoints
-}
 func (n *NativePeerConnectivity) refreshDemandLocked(key pathKey, path *pathResources) {
 	if n.config.Reachability == nil {
 		return
@@ -133,7 +119,7 @@ func (p *PreparedAttempt) currentMappings(allocation *socketauthority.Lease) []p
 	defer n.mu.Unlock()
 	path := p.path
 	if n.closed || p.ctx.Err() != nil || n.paths[p.key] != path || path.retired ||
-		!path.content || path.direct || n.generation != p.snapshot.GenerationID() ||
+		!path.content || path.direct || n.generation != p.generation ||
 		!path.lease.SameAllocation(allocation) {
 		return nil
 	}

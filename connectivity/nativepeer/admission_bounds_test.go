@@ -62,7 +62,7 @@ func TestDelayedPollCannotRetireCurrentGenerationLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
-	if prepared.snapshot.GenerationID() != generation || prepared.path.lease == nil || prepared.path.lease.GenerationID() != generation {
+	if prepared.generation != generation || prepared.path.lease == nil || prepared.path.lease.GenerationID() != generation {
 		t.Fatal("delayed first-generation sample displaced the current lease")
 	}
 }
