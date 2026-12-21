@@ -206,6 +206,15 @@ impl Service {
         tier
     }
 
+    pub(crate) fn may_offer_owner_reserve(&self, share: ShareId) -> bool {
+        // An owner's STOP or RESUME can arrive before residency is restored after a restart.
+        // A hint never grants capacity: the retry must present a valid owner key.
+        let state = self.read();
+        state
+            .resident_attribution(share)
+            .is_none_or(|attribution| state.owner(attribution))
+    }
+
     pub(crate) fn egress_owner(
         &self,
         share: ShareId,
@@ -218,12 +227,7 @@ impl Service {
         // An explicit bearer that does not match an active local credential
         // (such as an official account ticket) cannot represent an owner share.
         let attribution = forwarded
-            .or_else(|| {
-                state
-                    .residents
-                    .get(&share)
-                    .map(|(attribution, _)| *attribution)
-            })
+            .or_else(|| state.resident_attribution(share))
             .or_else(|| {
                 let entry = state.credentials.get(bearer?.digest)?;
                 state
@@ -286,6 +290,12 @@ impl Service {
 }
 
 impl State {
+    fn resident_attribution(&self, share: ShareId) -> Option<Attribution> {
+        self.residents
+            .get(&share)
+            .map(|&(attribution, _)| attribution)
+    }
+
     fn known_control_tier(&self, share: ShareId, bearer: Option<&Bearer>) -> Option<CapacityTier> {
         let local = bearer.and_then(|bearer| self.credentials.get(bearer.digest));
         if let Some(attribution) = local
@@ -298,8 +308,8 @@ impl State {
         // JOIN, RESUME and STOP normally arrive without a node credential. A
         // registered share can give them headroom over anonymous traffic, but
         // only the caller's own local credential can spend the owner reserve.
-        if self.residents.get(&share).is_some_and(|(attribution, _)| {
-            *attribution != Attribution::Anonymous && !self.denied(share, *attribution)
+        if self.resident_attribution(share).is_some_and(|attribution| {
+            attribution != Attribution::Anonymous && !self.denied(share, attribution)
         }) {
             return Some(CapacityTier::Standard);
         }

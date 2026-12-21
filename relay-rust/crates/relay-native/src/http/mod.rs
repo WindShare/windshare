@@ -216,20 +216,20 @@ impl RequestService<'_> {
             .node
             .access
             .control_tier(share, bearer.as_mut(), now.0 / 1000);
-        let uncredentialed = bearer.is_none();
+        let has_bearer = bearer.is_some();
         self.ingress
             .capacity
             .accept(source, share, self.connection, now, tier)
             .map_or_else(
                 |_| {
                     self.ingress.node.metrics.admission_refused();
-                    let reserve = uncredentialed
-                        && self.ingress.capacity.owner_reserve_available(source, now);
-                    if reserve {
-                        tracing::debug!(event = "owner_reserve_offered", ?share,
-                            connection = ?self.connection, %source, ?tier);
+                    if has_bearer || !self.ingress.capacity.owner_reserve_available(source, now) {
+                        return route::capacity_refusal(false);
                     }
-                    route::capacity_refusal(reserve)
+                    let offered = self.ingress.node.access.may_offer_owner_reserve(share);
+                    tracing::debug!(event = "owner_reserve_hint", ?share,
+                        connection = ?self.connection, %source, ?tier, offered);
+                    route::capacity_refusal(offered)
                 },
                 |admission| {
                     if let Some(bearer) = bearer {

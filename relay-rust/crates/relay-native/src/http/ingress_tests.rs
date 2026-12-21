@@ -377,6 +377,56 @@ async fn health_survives_full_business_and_control_budgets_and_upgrade_owns_its_
 }
 
 #[tokio::test]
+async fn owner_reserve_hint_tracks_resident_ownership_under_control_pressure() {
+    use crate::node::{Identity, access::Policy};
+    use windshare_relay_access::{Attribution, Credential, CredentialSource, Digest};
+
+    let ingress = ingress_with_limits(32, ConnectionLimits::default());
+    let access = &ingress.node.access;
+    let key = Credential {
+        source: CredentialSource::Configuration,
+        digest: Digest::of(b"configured-key"),
+        ..Identity::generate().unwrap().owner()
+    };
+    let principal = key.principal;
+    let local = key.active_attribution().unwrap();
+    let mut policy = Policy::default();
+    policy.credentials.push(key);
+    access.configure(policy.clone()).unwrap();
+
+    let request = format!("{UPGRADE_REQUEST}\r\n");
+    let (_, first) = exchange(&ingress, &request).await;
+    let share = first.unwrap().unwrap().share;
+    let _held: Vec<_> = std::iter::from_fn(|| admission(&ingress).ok()).collect();
+    let check_hint = async |expected| {
+        let (response, upgrade) = exchange(&ingress, &request).await;
+        assert!(upgrade.unwrap().is_none());
+        assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+        assert_eq!(
+            response.contains("windshare-admission: owner-reserve\r\n"),
+            expected,
+            "{response}"
+        );
+    };
+
+    check_hint(true).await;
+    let anonymous = access.reserve(share, Attribution::Anonymous).unwrap();
+    check_hint(false).await;
+    drop(anonymous);
+
+    let _resident = access.reserve(share, local).unwrap();
+    check_hint(false).await;
+    // Both requests use Standard capacity. Only the share's ownership changes.
+    policy.owner_principals.push(principal);
+    access.configure(policy).unwrap();
+    check_hint(true).await;
+    let retry = format!("{UPGRADE_REQUEST}Authorization: Bearer configured-key\r\n\r\n");
+    let (response, upgrade) = exchange(&ingress, &retry).await;
+    assert!(response.starts_with("HTTP/1.1 101 "), "{response}");
+    assert!(upgrade.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn upgrade_preserves_frames_read_with_request_headers() {
     let ingress = ingress(16);
     let (server, mut client) = tokio::io::duplex(TEST_PIPE_BYTES);
