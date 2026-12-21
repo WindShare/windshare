@@ -61,7 +61,7 @@ func TestDiscoveryCompletingDuringProbeIsNotLost(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); a.Reconcile(context.Background(), nil) }()
 	<-started
-	a.RefreshUnavailable()
+	a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
 	close(release)
 	<-done
 	g.create = nil
