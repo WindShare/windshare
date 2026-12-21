@@ -15,8 +15,10 @@ import (
 // whether another write is safe need the deletion result separately.
 var errInvalidLease = errors.Join(r.ErrLeaseLost, r.ErrInvalidResponse)
 
-func (u *Client) revokeInvalid(ctx context.Context, request r.Request, lease r.Lease) error {
-	return errors.Join(errInvalidLease, u.deleteInvalidLease(ctx, request, lease))
+// The selector and the authority both decide whether to issue another write.
+// Preserve the underlying cause (including cancellation) for diagnostics.
+func unconfirmedCreation(cause error) (r.Lease, installFallback, error) {
+	return r.Lease{}, noInstallFallback, fmt.Errorf("%w: %w", r.ErrCreationUnconfirmed, cause)
 }
 
 // Cleanup must outlive the demand that authorized creation.
@@ -29,6 +31,9 @@ func (u *Client) deleteInvalidLease(ctx context.Context, request r.Request, leas
 func (u *Client) install(ctx context.Context, request r.Request, external netip.Addr) (r.Lease, installFallback, error) {
 	if external.Is6() {
 		lease, err := u.createPinhole(ctx, request)
+		if classifyWrite(err) == writeUncertain {
+			return unconfirmedCreation(err)
+		}
 		return lease, fallbackForCreation(err), err
 	}
 	write, outcome := u.reservePort(ctx, request)
@@ -38,7 +43,7 @@ func (u *Client) install(ctx context.Context, request r.Request, external netip.
 	case writeUncertain:
 		u.trace(request, "upnp-write-unconfirmed", write.err)
 		if write.port == 0 {
-			return r.Lease{}, noInstallFallback, write.err
+			return unconfirmedCreation(write.err)
 		}
 	}
 	lease := r.Lease{
@@ -181,16 +186,22 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 	acknowledgedCreate := !renewing && write.err == nil
 	entry, err := u.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, write.port))
 	if err != nil {
+		if renewing {
+			return r.Lease{}, noInstallFallback, errors.Join(write.err, err)
+		}
 		if acknowledgedCreate && confirmsMappingAbsent(err) {
 			return r.Lease{}, tryNextService, err
 		}
-		// An unreadable entry permits best-effort rollback of an acknowledged
-		// create, but supplies no evidence that the mapping was invalid.
-		if acknowledgedCreate && !errors.Is(err, r.ErrLeaseLost) {
-			lease.Token = write.mappingToken
-			err = errors.Join(err, u.revokeInvalid(ctx, request, lease))
+		if !acknowledgedCreate || errors.Is(err, r.ErrLeaseLost) {
+			return unconfirmedCreation(errors.Join(write.err, err))
 		}
-		return r.Lease{}, noInstallFallback, errors.Join(write.err, err)
+		// An unreadable entry permits rollback of an acknowledged create.
+		// Only a confirmed deletion makes a later retry safe.
+		lease.Token = write.mappingToken
+		if deleteErr := u.deleteInvalidLease(ctx, request, lease); deleteErr != nil {
+			return unconfirmedCreation(errors.Join(err, errInvalidLease, deleteErr))
+		}
+		return r.Lease{}, noInstallFallback, errors.Join(err, errInvalidLease)
 	}
 	result := write.assess(previous, renewing, request.Lifetime, entry)
 	switch result.decision {
@@ -206,7 +217,11 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 		if acknowledgedCreate && deleteErr == nil {
 			return r.Lease{}, tryNextService, errInvalidLease
 		}
-		return r.Lease{}, noInstallFallback, errors.Join(write.err, errInvalidLease, deleteErr)
+		cause := errors.Join(write.err, errInvalidLease, deleteErr)
+		if !renewing && deleteErr != nil {
+			return unconfirmedCreation(cause)
+		}
+		return r.Lease{}, noInstallFallback, cause
 	case retainPreviousLease:
 		// The old lease remains usable only until its original expiry.
 		return r.Lease{}, noInstallFallback, write.err
@@ -219,7 +234,7 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 	}
 	u.trace(request, "upnp-mapping-ownership-unconfirmed", err)
 	if renewing {
-		err = errors.Join(err, r.ErrLeaseLost)
+		return r.Lease{}, noInstallFallback, errors.Join(err, r.ErrLeaseLost)
 	}
-	return r.Lease{}, noInstallFallback, err
+	return unconfirmedCreation(err)
 }

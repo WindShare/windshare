@@ -34,6 +34,9 @@ var (
 	// ErrLeaseLost means a renewal no longer authorizes the previous endpoint.
 	// Other errors retain the previous lease only until its original expiry.
 	ErrLeaseLost = errors.New("gateway lease lost")
+	// ErrCreationUnconfirmed means a rule may still exist without a usable
+	// lease. A wrapped cancellation alone cannot authorize another creation.
+	ErrCreationUnconfirmed = errors.New("gateway creation unconfirmed")
 	// ErrRenewalUnconfirmed marks an unusable renewal reply after any
 	// protocol-specific verification. A transport timeout alone is transient.
 	ErrRenewalUnconfirmed = errors.New("gateway renewal unconfirmed")
@@ -66,8 +69,10 @@ type Lease struct {
 }
 
 // Gateway implementations must respect context cancellation and support calls
-// for independent resources concurrently. ErrLeaseLost withdraws authority
-// immediately. ErrRenewalUnconfirmed permits bounded retries until expiry.
+// for independent resources concurrently. Create wraps ErrCreationUnconfirmed
+// when a write may have taken effect and could not be reconciled or undone.
+// ErrLeaseLost withdraws authority immediately. ErrRenewalUnconfirmed permits
+// bounded retries until expiry.
 type Gateway interface {
 	Create(context.Context, Request) (Lease, error)
 	Renew(context.Context, Request, Lease) (Lease, error)

@@ -15,9 +15,8 @@ type resourceKey struct {
 }
 type resource struct {
 	request        Request
-	started        time.Time
+	createAfter    time.Time
 	graceUntil     time.Time
-	attempted      bool
 	refreshPending bool
 	restarts       map[string]uint32
 	gateway        Gateway
@@ -189,7 +188,10 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 	for _, d := range a.demands {
 		key := resourceKey{d.Endpoint, d.Scope}
 		if !d.Direct && a.resources[key] == nil && len(a.resources) < a.config.Capacity {
-			a.resources[key] = &resource{request: Request{Endpoint: d.Endpoint, Scope: d.Scope, Lifetime: a.config.LeaseTTL}, started: now}
+			a.resources[key] = &resource{
+				request:     Request{Endpoint: d.Endpoint, Scope: d.Scope, Lifetime: a.config.LeaseTTL},
+				createAfter: now.Add(a.config.HeadStart),
+			}
 		}
 	}
 	keys := make([]resourceKey, 0, len(a.resources))
@@ -209,6 +211,16 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 	workers.Wait()
 	return ReconcileResult{FallbackPending: fallbackPending.Load()}
 }
+
+// Routine maintenance and immediate fallback must agree on when a write is
+// due. A catalog refresh can rewind selection without shortening createAfter.
+func (a *Authority) operationDue(r *resource, now time.Time) bool {
+	if r.gateway != nil {
+		return !now.Before(r.term.renewAt)
+	}
+	return r.nextGateway < len(a.config.Gateways) && !now.Before(r.createAfter)
+}
+
 func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLeaseReady func(Fact)) bool {
 	a.mu.Lock()
 	r := a.resources[key]
@@ -217,8 +229,11 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		// An ambiguous write does not authorize deleting a stale ID or
 		// starting a fresh installation loop on every demand heartbeat.
 		gatewayID := r.lease.GatewayID
-		r.attempted = !r.refreshPending
+		refresh := r.refreshPending
 		r.forgetLease()
+		if !refresh {
+			r.nextGateway = len(a.config.Gateways)
+		}
 		a.mu.Unlock()
 		a.signal()
 		a.emit(Event{Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: gatewayID})
@@ -242,11 +257,7 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		return false
 	}
 	r.graceUntil = time.Time{}
-	if r.gateway != nil && now.Before(r.term.renewAt) {
-		a.mu.Unlock()
-		return false
-	}
-	if ctx.Err() != nil || (r.gateway == nil && (r.attempted || now.Sub(r.started) < a.config.HeadStart)) {
+	if ctx.Err() != nil || !a.operationDue(r, now) {
 		a.mu.Unlock()
 		return false
 	}
@@ -264,17 +275,17 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	oldLease := r.lease
 	gateway := oldGateway
 	if gateway == nil {
-		if r.nextGateway < len(a.config.Gateways) {
-			gateway = a.config.Gateways[r.nextGateway]
-			r.nextGateway++
-		}
-		r.attempted = r.nextGateway >= len(a.config.Gateways)
+		gateway = a.config.Gateways[r.nextGateway]
+		r.nextGateway++
 	}
 	a.mu.Unlock()
 	var lease Lease
-	err := ErrUnavailable
 	issued := a.config.Now()
-	if operation.Err() == nil && issued.Before(r.operationUntil) && gateway != nil {
+	err := operation.Err()
+	if err == nil && (!issued.Before(r.operationUntil) || gateway == nil) {
+		err = ErrUnavailable
+	}
+	if err == nil {
 		if oldGateway != nil {
 			lease, err = gateway.Renew(operation, r.request, oldLease)
 		} else {
@@ -340,7 +351,6 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 		r.term.renewAt = now
 		if oldGateway == nil {
 			r.nextGateway = max(0, r.nextGateway-1)
-			r.attempted = false
 		}
 		a.mu.Unlock()
 		a.signal()
@@ -352,9 +362,9 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 	if err != nil || gateway == nil || !validLease(lease, a.config.LeaseTTL) {
 		failure := a.failResource(r, stillNeeded, err, now)
 		lost := oldGateway != nil && r.gateway == nil
-		// Only request an immediate follow-up pass when a gateway attempt
-		// strictly advanced nextGateway and another fallback gateway remains.
-		fallbackPending := ctx.Err() == nil && oldGateway == nil && stillNeeded && !r.attempted && !errors.Is(err, context.Canceled)
+		// Canceled probes wait for maintenance even if another owner remains.
+		fallbackPending := oldGateway == nil && stillNeeded && ctx.Err() == nil &&
+			!errors.Is(err, context.Canceled) && a.operationDue(r, now)
 		a.mu.Unlock()
 		if lost {
 			a.signal()
@@ -397,15 +407,12 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 
 func (r *resource) failCreation(stillNeeded bool, err error) {
 	if r.refreshPending {
-		r.attempted = false
 		r.nextGateway = 0
 		r.refreshPending = false
-	}
-	if stillNeeded && errors.Is(err, context.Canceled) {
+	} else if stillNeeded && errors.Is(err, context.Canceled) {
 		// A shorter equivalent demand may cancel an in-flight probe while
 		// another live owner still authorizes a new, shorter operation.
 		r.nextGateway = max(0, r.nextGateway-1)
-		r.attempted = false
 	}
 }
 

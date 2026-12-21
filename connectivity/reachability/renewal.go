@@ -57,9 +57,15 @@ func (a *Authority) failResource(r *resource, stillNeeded bool, err error, now t
 	switch {
 	case r.gateway == nil:
 		r.failCreation(stillNeeded, err)
+		if errors.Is(err, ErrCreationUnconfirmed) {
+			// The gateway may have installed the rule just before the reply
+			// was lost. Its requested lifetime bounds the replay hold.
+			r.createAfter = now.Add(r.request.Lifetime)
+			event.Kind = "lease-creation-unconfirmed"
+			event.RetryAfter = r.request.Lifetime
+		}
 	case errors.Is(err, ErrLeaseLost):
 		r.forgetLease()
-		r.attempted = false
 	case errors.Is(err, ErrRenewalUnconfirmed):
 		event.RetryAfter = r.term.backoff(now)
 		if event.RetryAfter == 0 {
