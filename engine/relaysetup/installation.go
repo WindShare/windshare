@@ -2,7 +2,7 @@ package relaysetup
 
 import (
 	"context"
-	"strconv"
+	"errors"
 
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -21,8 +21,12 @@ func installationResult(saved relayconfig.Config, address, credentialID string) 
 
 func (run *Service) install(ctx context.Context, observed Snapshot, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
 	pending := observed.installationFor(candidate.PublicURL)
+	expected := observed.relayRevision(candidate.PublicURL)
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if current.relayRevision(candidate.PublicURL) != observed.relayRevision(candidate.PublicURL) {
+		if revision := current.relayRevision(candidate.PublicURL); revision != expected {
+			if pending != nil && pending.owns(current.installations[pending.OperationID]) {
+				return pending.offer(revision, ErrSettingsChanged)
+			}
 			return ErrSettingsChanged
 		}
 		if pending != nil {
@@ -47,7 +51,16 @@ func (run *Service) install(ctx context.Context, observed Snapshot, candidate re
 		return err
 	})
 	if err != nil {
+		// A rejected key or failed write can retry the same choice. A different
+		// attempt or revision must never inherit that choice.
+		if pending != nil && !errors.Is(err, ErrSetupSuperseded) && !errors.Is(err, ErrSettingsChanged) {
+			err = pending.offer(expected, err)
+		}
 		return Result{}, err
+	}
+	if pending != nil {
+		run.dependencies.Log.Info("relay_installation_replaced", "operation_id", pending.OperationID, "generation", pending.Generation,
+			"profile_changed", expected.Profile != pending.RelayRevision.Profile, "import_changed", expected.ImportID != pending.RelayRevision.ImportID)
 	}
 	// Offline key imports commit independently of the old console.
 	result := installationResult(saved.Config, candidate.PublicURL, "")
@@ -68,19 +81,6 @@ func pendingInstallation(current Snapshot, pending *installationRecord) (relayco
 
 func (pending installTarget) profile(key credential) relayprofile.Candidate {
 	return relayprofile.Candidate{PublicURL: pending.RelayURL, Node: pending.Node, Role: key.Role, AccessKey: key.AccessKey, ConsoleURL: pending.ConsoleURL, ManagedTurn: pending.ManagedTurn, OfferedFrontend: pending.OfferedFrontend}
-}
-
-// InterruptedInstallation identifies the only attempt a recovery action may target.
-type InterruptedInstallation struct {
-	Attempt string
-	err     error
-}
-
-func (e *InterruptedInstallation) Error() string { return e.err.Error() }
-func (e *InterruptedInstallation) Unwrap() error { return e.err }
-
-func (pending *installationRecord) attempt() string {
-	return pending.OperationID + "." + strconv.FormatUint(pending.Generation, 10)
 }
 
 func (pending *installationRecord) owns(active *installationRecord) bool {

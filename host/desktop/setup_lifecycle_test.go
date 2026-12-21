@@ -37,6 +37,52 @@ func submitPairing(t *testing.T, a *Application, input SetupInput) {
 	}
 }
 
+func TestDesktopReplacesInterruptedAuthorizationAfterRelayRemoval(t *testing.T) {
+	var cancellations atomic.Int32
+	relay := relayWithUnconfirmedInstallation(t, &cancellations)
+	settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	if err := settings.Replace(relayconfig.Config{
+		Profiles: []relayprofile.Candidate{{PublicURL: relay.URL, AccessKey: "old-key"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app := pairingApp(t, settings, relaysetup.Dependencies{})
+	run := func(input SetupInput) SetupView {
+		t.Helper()
+		submitPairing(t, app, input)
+		app.work.Wait()
+		return app.snapshot().Setup
+	}
+	original := run(SetupInput{ID: "reauth", RelayURL: relay.URL, RelayOperation: relaysetup.AuthorizeDevice})
+	if original.InterruptedInstallation == "" {
+		t.Fatal("expected interrupted reauthorization")
+	}
+	removed := run(SetupInput{ID: "remove", Preference: &relayconfig.PreferenceEdit{Action: "remove", Value: relay.URL}})
+	if !removed.RelayRemoved {
+		t.Fatal("failed to remove the saved relay")
+	}
+
+	input := SetupInput{ID: "add", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile, AccessKey: "manual-key"}
+	offer := run(input)
+	if offer.InterruptedInstallation == "" || offer.InterruptedInstallation == original.InterruptedInstallation || cancellations.Load() != 0 {
+		t.Fatal("missing a replacement choice for the removed relay")
+	}
+	input.ID, input.AccessKey = "invalid", "invalid key"
+	input.InstallationDecision = relaysetup.InstallationDecision{Action: relaysetup.ReplaceInstallation, Attempt: offer.InterruptedInstallation}
+	rejected := run(input)
+	if rejected.InterruptedInstallation != offer.InterruptedInstallation || cancellations.Load() != 0 {
+		t.Fatal("rejected key lost the replacement choice")
+	}
+
+	input.ID, input.AccessKey = "corrected", "manual-key"
+	done := run(input)
+	saved, err := (relaysetup.FileStore{Settings: settings}).Load()
+	if err != nil || !done.RelaySaved || !done.RevocationPending || cancellations.Load() != 1 ||
+		saved.HasPendingInstallation(relay.URL) || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != input.AccessKey {
+		t.Fatalf("unavailable console prevented manual replacement: %v", err)
+	}
+}
+
 func TestDesktopFullImportAllowsExistingKeyAfterShutdown(t *testing.T) {
 	var cancellations atomic.Int32
 	relay := relayWithUnconfirmedInstallation(t, &cancellations)

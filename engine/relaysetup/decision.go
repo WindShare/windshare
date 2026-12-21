@@ -1,6 +1,12 @@
 package relaysetup
 
-import "errors"
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"errors"
+	"strconv"
+	"strings"
+)
 
 // A plain add may discover unfinished work. Once a user acts on a displayed
 // installation, the choice belongs only to that attempt, across CLI and desktop.
@@ -38,21 +44,73 @@ func (choice InstallationDecision) ValidateInstallation(hasKey, guest bool) erro
 	}
 }
 
+// InterruptedInstallation carries an opaque reference to the displayed attempt.
+// Callers echo it unchanged, including when switching from recovery to a key.
+type InterruptedInstallation struct {
+	Attempt string
+	err     error
+}
+
+func (e *InterruptedInstallation) Error() string { return e.err.Error() }
+func (e *InterruptedInstallation) Unwrap() error { return e.err }
+
+const revisionSeparator = ":"
+
+func (pending *installationRecord) attemptID() string {
+	return pending.OperationID + "." + strconv.FormatUint(pending.Generation, 10)
+}
+
+func (pending *installationRecord) attempt() string {
+	return pending.attemptAt(pending.RelayRevision)
+}
+
+// The profile revision fingerprints a saved key. Scope it to this claim so the
+// desktop never sees a reusable fingerprint or the settings import marker.
+func (pending *installationRecord) attemptAt(observed pairingRevision) string {
+	id := pending.attemptID()
+	tag := hmac.New(sha256.New, []byte(pending.ClaimSecret))
+	tag.Write([]byte(id + "\x00" + observed.ImportID + "\x00" + observed.Profile))
+	return id + revisionSeparator + encode(tag.Sum(nil))
+}
+
+func (pending *installationRecord) offer(observed pairingRevision, cause error) error {
+	// A full import withdraws the original grant even for an identical profile.
+	if observed.ImportID != pending.RelayRevision.ImportID {
+		return cause
+	}
+	return &InterruptedInstallation{Attempt: pending.attemptAt(observed), err: cause}
+}
+
 func (request Request) target(saved Snapshot) (*installationRecord, error) {
 	pending := saved.installationFor(request.URL)
-	if request.Installation.Action != "" {
-		if pending == nil || pending.attempt() != request.Installation.Attempt {
-			return nil, ErrSetupSuperseded
+	choice := request.Installation
+	if choice.Action == "" {
+		if pending != nil && (request.AccessKey != "" || request.Anonymous) && pending.RelayRevision.ImportID == saved.importID {
+			return nil, pending.offer(saved.relayRevision(request.URL), ErrInstallationPending)
 		}
-		// An explicit cancellation can still release a stale installation.
-		if request.Installation.Action != AbandonInstallation && saved.relayRevision(request.URL) != pending.RelayRevision {
+		return pending, nil
+	}
+
+	id, _, ok := strings.Cut(choice.Attempt, revisionSeparator)
+	if pending == nil || !ok || id != pending.attemptID() {
+		return nil, ErrSetupSuperseded
+	}
+	current := saved.relayRevision(request.URL)
+	switch choice.Action {
+	case ReplaceInstallation:
+		// A manual key is a new decision about the displayed profile, including
+		// its absence after removal. Never rebase the claimed key itself.
+		if current.ImportID != pending.RelayRevision.ImportID || choice.Attempt != pending.attemptAt(current) {
+			return nil, pending.offer(current, ErrSettingsChanged)
+		}
+	case AbandonInstallation:
+		// The original recovery prompt can release its claim even after removal.
+		if choice.Attempt != pending.attempt() && choice.Attempt != pending.attemptAt(current) {
 			return nil, ErrSettingsChanged
 		}
-	} else if pending != nil && (request.AccessKey != "" || request.Anonymous) {
-		// A successful full import already withdrew the old authorization.
-		// An ordinary key or guest request cannot retire an otherwise live grant.
-		if pending.RelayRevision.ImportID == saved.importID {
-			return nil, &InterruptedInstallation{Attempt: pending.attempt(), err: ErrInstallationPending}
+	default:
+		if current != pending.RelayRevision || choice.Attempt != pending.attempt() {
+			return nil, ErrSettingsChanged
 		}
 	}
 	return pending, nil
