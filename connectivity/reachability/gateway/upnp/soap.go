@@ -76,6 +76,11 @@ func classifyWrite(err error) writeOutcome {
 	return writeUncertain
 }
 
+func reportsMissingEntry(err error) bool {
+	f, ok := errors.AsType[*SOAPFault](err)
+	return ok && f.reportsMissingEntry()
+}
+
 func (f *SOAPFault) reportsMissingEntry() bool {
 	return (f.Action == "GetSpecificPortMappingEntry" && f.Code == soapNoMapping) ||
 		(f.Action == "UpdatePinhole" && f.Code == soapNoPinhole)

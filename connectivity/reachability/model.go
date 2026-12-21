@@ -4,7 +4,6 @@ package reachability
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/netip"
 	"time"
 )
@@ -32,15 +31,7 @@ var (
 	ErrUnavailable     = errors.New("gateway capability unavailable")
 	ErrInvalidResponse = errors.New("invalid gateway response")
 	ErrClosed          = errors.New("reachability authority closed")
-	// ErrLeaseLost means a renewal no longer authorizes the previous endpoint.
-	// Other errors retain the previous lease only until its original expiry.
-	ErrLeaseLost = errors.New("gateway lease lost")
-	// ErrCreationUnconfirmed means a rule may still exist without a usable
-	// lease. A wrapped cancellation alone cannot authorize another creation.
-	ErrCreationUnconfirmed = errors.New("gateway creation unconfirmed")
-	// ErrRenewalUnconfirmed marks an unusable renewal reply after any
-	// protocol-specific verification. A transport timeout alone is transient.
-	ErrRenewalUnconfirmed = errors.New("gateway renewal unconfirmed")
+	ErrLeaseLost       = errors.New("gateway lease lost")
 )
 
 type Endpoint struct {
@@ -73,40 +64,12 @@ type Lease struct {
 // proves absence. An unreadable entry never permits another write.
 type MappingCheck func(context.Context) (absent bool, err error)
 
-// MappingEvidence distinguishes a matching entry that might predate our
-// write from a rule linked to the write by an acknowledgement or fresh marker.
-type MappingEvidence uint8
-
-const (
-	UnattributedEntry MappingEvidence = iota
-	FailedMappingRollback
-)
-
-// UnconfirmedMapping records a related rule after a rejected claim or a
-// failed rollback. Zero denotes an explicitly permanent rule. Unknown
-// lifetimes use ErrCreationUnconfirmed alone.
-type UnconfirmedMapping struct {
-	Evidence    MappingEvidence
-	Lifetime    time.Duration
-	CheckAbsent MappingCheck
-	Cause       error
-}
-
-func (e *UnconfirmedMapping) Error() string {
-	return fmt.Sprintf("%v: %v", ErrCreationUnconfirmed, e.Cause)
-}
-func (e *UnconfirmedMapping) Unwrap() error        { return e.Cause }
-func (e *UnconfirmedMapping) Is(target error) bool { return target == ErrCreationUnconfirmed }
-
-// Gateway implementations must respect context cancellation and support calls
-// for independent resources concurrently. ErrCreationUnconfirmed opts a
-// non-repeatable allocation into replay protection. A silent protocol probe
-// alone must not prevent fallback to another supported protocol.
-// ErrLeaseLost withdraws authority immediately. ErrRenewalUnconfirmed permits
-// bounded retries until expiry.
+// Gateway implementations must respect cancellation and support concurrent
+// operations on independent resources. A silent protocol probe alone must
+// never prevent fallback to another supported protocol.
 type Gateway interface {
-	Create(context.Context, Request) (Lease, error)
-	Renew(context.Context, Request, Lease) (Lease, error)
+	Create(context.Context, Request) LeaseResult
+	Renew(context.Context, Request, Lease) LeaseResult
 	Delete(context.Context, Request, Lease) error
 }
 type Demand struct {

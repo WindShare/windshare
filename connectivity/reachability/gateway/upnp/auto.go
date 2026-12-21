@@ -32,16 +32,16 @@ type autoToken struct {
 
 func (a *Auto) CreationRouter() netip.Addr { return a.Gateway }
 
-func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+func (a *Auto) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	if err := ctx.Err(); err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	if request.Endpoint.Egress != a.Egress {
-		return r.Lease{}, r.ErrUnavailable
+		return r.Failed(r.ErrUnavailable)
 	}
 	local := request.Endpoint.Local.Addr()
 	if local.Is4() && request.Scope.Remote.IsValid() || local.Is6() && !r.PublicAddress(local) {
-		return r.Lease{}, r.ErrUnavailable
+		return r.Failed(r.ErrUnavailable)
 	}
 	control := a.ControlLocal
 	if !control.IsValid() {
@@ -50,7 +50,7 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	route := upnpRoute{generation: request.Endpoint.Generation, local: control, gateway: a.Gateway, egress: a.Egress}
 	candidates, err := a.cache.open(route, local, request.Endpoint.Protocol)
 	if err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	defer candidates.close()
 	operation, cancel := context.WithTimeout(ctx, r.DefaultOperationTimeout)
@@ -60,48 +60,47 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	for {
 		result, err := selection.next(operation)
 		if err != nil {
-			return r.Lease{}, selection.failure(operation, last, err)
+			return r.Failed(selection.failure(operation, last, err))
 		}
 		if result.err != nil {
 			if err := operation.Err(); err != nil {
-				return r.Lease{}, err
+				return r.Failed(err)
 			}
 			last = selection.rejectProbe(result)
 			continue
 		}
 		client := result.client
-		lease, fallback, err := client.install(operation, request, result.external)
-		if err != nil {
-			switch fallback {
-			case skipUnreachableService:
-				if operation.Err() != nil {
-					return r.Lease{}, operation.Err()
-				}
-				// A failed dial after a successful probe does not invalidate
-				// the confirmed service for other endpoints.
-				client.trace(request, "upnp-write-not-sent", err)
-			case discardService:
-				candidates.invalidateCached(client.Service)
-				client.trace(request, "upnp-service-rejected", err)
-			case tryNextService:
-				// A completed rollback can outlive the original operation.
-				// Keep its failure diagnostic without starting another search.
-				if operation.Err() != nil {
-					return r.Lease{}, err
-				}
-				client.trace(request, "upnp-install-fallback", err)
-			case skipConflictingService:
-				// A port conflict leaves the service usable by other endpoints.
-				client.trace(request, "upnp-mapping-conflict", err)
-			default:
-				return r.Lease{}, err
-			}
-			last = err
-			continue
+		outcome, fallback := client.install(operation, request, result.external)
+		if outcome.Status == r.LeaseGranted {
+			candidates.confirm(client.Service)
+			outcome.Lease.Token = autoToken{service: client.Service, token: outcome.Lease.Token}
+			return outcome
 		}
-		candidates.confirm(client.Service)
-		lease.Token = autoToken{service: client.Service, token: lease.Token}
-		return lease, nil
+		switch fallback {
+		case skipUnreachableService:
+			if operation.Err() != nil {
+				return r.Failed(operation.Err())
+			}
+			// A failed dial after a successful probe does not invalidate
+			// the confirmed service for other endpoints.
+			client.trace(request, "upnp-write-not-sent", outcome.Err)
+		case discardService:
+			candidates.invalidateCached(client.Service)
+			client.trace(request, "upnp-service-rejected", outcome.Err)
+		case tryNextService:
+			// A completed rollback can outlive the original operation.
+			// Keep its failure diagnostic without starting another search.
+			if operation.Err() != nil {
+				return outcome
+			}
+			client.trace(request, "upnp-install-fallback", outcome.Err)
+		case skipConflictingService:
+			// A port conflict leaves the service usable by other endpoints.
+			client.trace(request, "upnp-mapping-conflict", outcome.Err)
+		default:
+			return outcome
+		}
+		last = outcome.Err
 	}
 }
 
@@ -109,8 +108,8 @@ func (s *upnpSelection) failure(ctx context.Context, last, discovery error) erro
 	if ctx.Err() != nil || last == nil {
 		return cmp.Or(ctx.Err(), discovery)
 	}
-	// Unrelated HTTP failures help diagnose discovery, but must not
-	// change how the authority classifies a SOAP failure.
+	// Report discovery noise separately so the selected WAN's SOAP
+	// diagnostic remains available to the caller.
 	if report, ok := errors.AsType[*descriptionReport](discovery); ok && report.failed > 0 && s.auto.Observe != nil {
 		s.auto.Observe(r.Event{
 			Kind: "upnp-description-failures", Endpoint: s.request.Endpoint, Scope: s.request.Scope,
@@ -120,17 +119,17 @@ func (s *upnpSelection) failure(ctx context.Context, last, discovery error) erro
 	return last
 }
 
-func (a *Auto) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+func (a *Auto) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
 	token, ok := lease.Token.(autoToken)
 	if !ok {
-		return r.Lease{}, r.ErrInvalid
+		return r.Failed(r.ErrInvalid)
 	}
 	lease.Token = token.token
-	renewed, err := (&Client{Service: token.service, HTTP: a.HTTP, Observe: a.Observe}).Renew(ctx, request, lease)
-	if err == nil {
-		renewed.Token = autoToken{service: token.service, token: renewed.Token}
+	renewed := (&Client{Service: token.service, HTTP: a.HTTP, Observe: a.Observe}).Renew(ctx, request, lease)
+	if renewed.Status == r.LeaseGranted {
+		renewed.Lease.Token = autoToken{service: token.service, token: renewed.Lease.Token}
 	}
-	return renewed, err
+	return renewed
 }
 
 func (a *Auto) Delete(ctx context.Context, request r.Request, lease r.Lease) error {

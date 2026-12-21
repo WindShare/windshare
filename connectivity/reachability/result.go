@@ -1,0 +1,58 @@
+package reachability
+
+import "time"
+
+// LeaseStatus describes publication authority. Only a confirmed reply can
+// extend a term. A transient failure keeps any existing term unchanged.
+type LeaseStatus uint8
+
+const (
+	LeaseUnchanged LeaseStatus = iota
+	LeaseGranted
+	LeaseLost
+	RenewalUnconfirmed
+)
+
+// MappingSource describes how a remaining rule relates to the attempted write.
+type MappingSource uint8
+
+const (
+	UnknownWrite MappingSource = iota
+	UnattributedEntry
+	FailedMappingRollback
+)
+
+// MappingEvidence survives cancellation and loss of the lease. UnknownWrite
+// has no observed lifetime. For an observed rule only, zero means permanent.
+type MappingEvidence struct {
+	Source      MappingSource
+	Lifetime    time.Duration
+	CheckAbsent MappingCheck
+}
+
+// LeaseResult separates the right to publish from evidence that another
+// allocation could duplicate a write. Err is diagnostic only.
+type LeaseResult struct {
+	Status      LeaseStatus
+	Lease       Lease
+	Outstanding *MappingEvidence
+	Err         error
+}
+
+func Granted(lease Lease) LeaseResult {
+	return LeaseResult{Status: LeaseGranted, Lease: lease}
+}
+
+func Failed(err error) LeaseResult {
+	return LeaseResult{Status: LeaseUnchanged, Err: err}
+}
+
+func Lost(err error) LeaseResult {
+	return LeaseResult{Status: LeaseLost, Err: err}
+}
+
+// UnresolvedWrite covers both creation and renewal. Neither an old handle
+// nor the possibly installed rule is safe to publish or revoke.
+func UnresolvedWrite(evidence MappingEvidence, err error) LeaseResult {
+	return LeaseResult{Status: LeaseLost, Outstanding: &evidence, Err: err}
+}

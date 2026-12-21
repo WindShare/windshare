@@ -10,23 +10,23 @@ import (
 func TestRenewalRetryBudgetFollowsConfirmedTerm(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		failure error
+		failure LeaseResult
 		want    []int
 	}{
-		{"unconfirmed", ErrRenewalUnconfirmed, []int{60, 62, 66, 126, 128, 132}},
-		{"timeout", context.DeadlineExceeded, []int{60, 62, 64, 124, 126, 128}},
-		{"other invalid response", ErrInvalidResponse, []int{60, 62, 64, 124, 126, 128}},
+		{"unconfirmed", LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}, []int{60, 62, 66, 126, 128, 132}},
+		{"timeout", Failed(context.DeadlineExceeded), []int{60, 62, 64, 124, 126, 128}},
+		{"other invalid response", Failed(ErrInvalidResponse), []int{60, 62, 64, 124, 126, 128}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Unix(100, 0)
 			start := now.Add(DefaultHeadStart)
 			var updates []int
-			g := &fakeGateway{renew: func(_ context.Context, req Request, _ Lease) (Lease, error) {
+			g := &fakeGateway{renew: func(_ context.Context, req Request, _ Lease) LeaseResult {
 				updates = append(updates, int(now.Sub(start)/time.Second))
 				if len(updates)%3 != 0 {
-					return Lease{}, tc.failure
+					return tc.failure
 				}
-				return testLease(req), nil
+				return Granted(testLease(req))
 			}}
 			a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}})
 			defer a.Close(t.Context())
@@ -53,11 +53,11 @@ func TestUnconfirmedRenewalShortTerm(t *testing.T) {
 	const lifetime = 12 * time.Second
 	start := now.Add(DefaultHeadStart)
 	expires := start.Add(lifetime)
-	g := &fakeGateway{renew: func(ctx context.Context, _ Request, _ Lease) (Lease, error) {
+	g := &fakeGateway{renew: func(ctx context.Context, _ Request, _ Lease) LeaseResult {
 		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > expires.Sub(now) {
 			t.Error("renewal retry outlives the confirmed lease")
 		}
-		return Lease{}, ErrRenewalUnconfirmed
+		return LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}
 	}}
 	var events []Event
 	a := New(Config{

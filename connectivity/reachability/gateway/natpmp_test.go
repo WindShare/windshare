@@ -36,14 +36,16 @@ func TestNATPMPActualPortAndProtocol(t *testing.T) {
 			bodies = append(bodies, append([]byte(nil), body...))
 			return pmpResponse(body), nil
 		}}
-		lease, err := p.Create(context.Background(), req)
+		leaseResult := p.Create(context.Background(), req)
+		lease, err := leaseResult.Lease, leaseResult.Err
 		if err != nil {
 			t.Fatal(err)
 		}
 		if lease.External.Port() != 55000 || lease.External.Addr().String() != "8.8.8.8" {
 			t.Fatal(lease)
 		}
-		lease, err = p.Renew(context.Background(), req, lease)
+		leaseResult = p.Renew(context.Background(), req, lease)
+		lease, err = leaseResult.Lease, leaseResult.Err
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,18 +110,18 @@ func TestNATPMPErrors(t *testing.T) {
 		p.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
 			return alter(pmpResponse(body)), nil
 		}
-		if _, err := p.Create(context.Background(), req); err == nil {
+		if err := p.Create(context.Background(), req).Err; err == nil {
 			t.Fatalf("case %d", i)
 		}
 	}
 	p.Exchange = func(context.Context, netip.Addr, netip.AddrPort, []byte) ([]byte, error) {
 		return nil, errors.New("network")
 	}
-	if _, err := p.Create(context.Background(), req); err == nil {
+	if err := p.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("network")
 	}
 	req.Scope.Remote = netip.MustParseAddrPort("1.1.1.1:4000")
-	if _, err := p.Create(context.Background(), req); !errors.Is(err, r.ErrUnavailable) {
+	if err := p.Create(context.Background(), req).Err; !errors.Is(err, r.ErrUnavailable) {
 		t.Fatal("restriction")
 	}
 }

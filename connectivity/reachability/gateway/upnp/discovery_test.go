@@ -49,14 +49,15 @@ func TestAutoUPnPConcurrentEndpointsShareOnlyDiscovery(t *testing.T) {
 		}
 		leader, cancel := context.WithCancel(t.Context())
 		first := make(chan error, 1)
-		go func() { _, err := client.Create(leader, request()); first <- err }()
+		go func() { err := client.Create(leader, request()).Err; first <- err }()
 		synctest.Wait()
 		followers := make(chan error, 2)
 		for _, proto := range []r.Protocol{r.TCP, r.UDP} {
 			go func() {
 				req := request()
 				req.Endpoint.Protocol = proto
-				lease, err := client.Create(t.Context(), req)
+				leaseResult := client.Create(t.Context(), req)
+				lease, err := leaseResult.Lease, leaseResult.Err
 				if err == nil {
 					err = client.Delete(t.Context(), req, lease)
 				}

@@ -52,7 +52,7 @@ func TestUnownedMappingDefersOnlyRecreation(t *testing.T) {
 			}}
 			var held r.Event
 			a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}, Observe: func(e r.Event) {
-				if e.Kind == "lease-creation-unconfirmed" || e.Kind == "lease-permanent-unconfirmed" {
+				if e.Kind == "lease-write-unconfirmed" || e.Kind == "lease-permanent-unconfirmed" {
 					held = e
 				}
 			}})
@@ -78,7 +78,7 @@ func TestUnownedMappingDefersOnlyRecreation(t *testing.T) {
 				step(now.Add(r.DefaultLeaseTTL / 2))
 			}
 			issued, initial := now, writes
-			if len(a.Facts()) != 0 || deletes != 0 || !errors.Is(held.Error, r.ErrCreationUnconfirmed) || held.CreationHold != tc.wait ||
+			if len(a.Facts()) != 0 || deletes != 0 || held.Kind == "" || held.CreationHold != tc.wait ||
 				errors.Is(held.Error, r.ErrLeaseLost) != tc.renewal || (!tc.renewal && !errors.Is(held.Error, io.ErrUnexpectedEOF)) {
 				t.Fatalf("wrong disposition or missing evidence: %+v deletes=%d facts=%v", held, deletes, a.Facts())
 			}
@@ -332,15 +332,15 @@ func TestRollbackMustProveAbsenceToDiscardLifetime(t *testing.T) {
 				}
 				return successfulMapping(req), nil
 			}}
-			lease, fallback, err := client.install(t.Context(), request(), netip.MustParseAddr("8.8.8.8"))
-			if lease.External.IsValid() || !errors.Is(err, r.ErrLeaseLost) ||
-				errors.Is(err, r.ErrCreationUnconfirmed) == tc.absent || (fallback == tryNextService) != tc.absent {
-				t.Fatal(lease, fallback, err)
+			result, fallback := client.install(t.Context(), request(), netip.MustParseAddr("8.8.8.8"))
+			if result.Status != r.LeaseLost || !errors.Is(result.Err, r.ErrLeaseLost) ||
+				(result.Outstanding == nil) != tc.absent || (fallback == tryNextService) != tc.absent {
+				t.Fatal(result, fallback)
 			}
 			if tc.absent {
-				fault, ok := errors.AsType[*SOAPFault](err)
+				fault, ok := errors.AsType[*SOAPFault](result.Err)
 				if !ok || fault.Code != soapNoMapping || fault.Action != "DeletePortMapping" {
-					t.Fatal("discarded rollback diagnostic", err)
+					t.Fatal("discarded rollback diagnostic", result.Err)
 				}
 			}
 		})

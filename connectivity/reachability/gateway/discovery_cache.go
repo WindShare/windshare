@@ -168,13 +168,13 @@ type discoveredToken struct {
 	token  any
 }
 
-func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+func (p *discoveredPCP) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	if err := ctx.Err(); err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	servers, err := p.CreationGroups(request)
 	if err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	return p.CreateOn(ctx, request, servers)
 }
@@ -200,7 +200,7 @@ func (p *discoveredPCP) CreationGroups(request r.Request) ([]r.RouterGroup, erro
 
 // Use the exact discovery snapshot admitted by the plan. A late DHCP reply
 // must not redirect an authorized write to another server.
-func (p *discoveredPCP) CreateOn(ctx context.Context, request r.Request, groups []r.RouterGroup) (r.Lease, error) {
+func (p *discoveredPCP) CreateOn(ctx context.Context, request r.Request, groups []r.RouterGroup) r.LeaseResult {
 	for _, group := range groups {
 		for _, address := range group {
 			if address.Is4() != request.Endpoint.Local.Addr().Is4() {
@@ -208,32 +208,32 @@ func (p *discoveredPCP) CreateOn(ctx context.Context, request r.Request, groups 
 			}
 			client := *p.fallback
 			client.Server = netip.AddrPortFrom(address, controlPort)
-			lease, err := client.Create(ctx, request)
-			if err == nil {
-				lease.Token = discoveredToken{server: client.Server, token: lease.Token}
-				return lease, nil
+			result := client.Create(ctx, request)
+			if result.Status == r.LeaseGranted {
+				result.Lease.Token = discoveredToken{server: client.Server, token: result.Lease.Token}
+				return result
 			}
 			if ctx.Err() != nil {
-				return r.Lease{}, ctx.Err()
+				return r.Failed(ctx.Err())
 			}
 		}
 	}
-	return r.Lease{}, r.ErrUnavailable
+	return r.Failed(r.ErrUnavailable)
 }
 
-func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
 	token, ok := lease.Token.(discoveredToken)
 	if !ok {
-		return r.Lease{}, r.ErrInvalid
+		return r.Failed(r.ErrInvalid)
 	}
 	client := *p.fallback
 	client.Server = token.server
 	lease.Token = token.token
-	lease, err := client.Renew(ctx, request, lease)
-	if err == nil {
-		lease.Token = discoveredToken{server: client.Server, token: lease.Token}
+	result := client.Renew(ctx, request, lease)
+	if result.Status == r.LeaseGranted {
+		result.Lease.Token = discoveredToken{server: client.Server, token: result.Lease.Token}
 	}
-	return lease, err
+	return result
 }
 func (p *discoveredPCP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
 	token, ok := lease.Token.(discoveredToken)

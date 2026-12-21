@@ -13,19 +13,19 @@ func TestLiveDemandTimerCancelsGatewayWork(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var canceled bool
-				awaitExpiry := func(ctx context.Context) (Lease, error) {
+				awaitExpiry := func(ctx context.Context) LeaseResult {
 					<-ctx.Done()
 					canceled = errors.Is(ctx.Err(), context.DeadlineExceeded)
-					return Lease{}, ctx.Err()
+					return Failed(ctx.Err())
 				}
 				g := &fakeGateway{
-					create: func(ctx context.Context, request Request) (Lease, error) {
+					create: func(ctx context.Context, request Request) LeaseResult {
 						if operation == "create" {
 							return awaitExpiry(ctx)
 						}
-						return testLease(request), nil
+						return Granted(testLease(request))
 					},
-					renew: func(ctx context.Context, _ Request, _ Lease) (Lease, error) { return awaitExpiry(ctx) },
+					renew: func(ctx context.Context, _ Request, _ Lease) LeaseResult { return awaitExpiry(ctx) },
 					delete: func(ctx context.Context, _ Request, _ Lease) error {
 						if ctx.Err() != nil {
 							t.Error("expiry canceled independent revocation")

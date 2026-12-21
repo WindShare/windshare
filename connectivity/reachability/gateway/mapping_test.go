@@ -28,10 +28,10 @@ func TestInvalidLeaseNeverIssuesDeletion(t *testing.T) {
 		req := request()
 		for _, lifetime := range []time.Duration{-time.Second, 0, time.Second - time.Nanosecond, (math.MaxUint32 + 1) * time.Second} {
 			req.Lifetime = lifetime
-			if _, err := gateway.Create(t.Context(), req); !errors.Is(err, r.ErrInvalid) {
+			if err := gateway.Create(t.Context(), req).Err; !errors.Is(err, r.ErrInvalid) {
 				t.Fatalf("%T Create(%v): %v", gateway, lifetime, err)
 			}
-			if _, err := gateway.Renew(t.Context(), req, r.Lease{Token: tc.token}); !errors.Is(err, r.ErrInvalid) {
+			if err := gateway.Renew(t.Context(), req, r.Lease{Token: tc.token}).Err; !errors.Is(err, r.ErrInvalid) {
 				t.Fatalf("%T Renew(%v): %v", gateway, lifetime, err)
 			}
 		}

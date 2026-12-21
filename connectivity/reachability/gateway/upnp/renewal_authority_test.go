@@ -225,7 +225,7 @@ func TestInvalidUPnPCreateCleansUpAfterCancellation(t *testing.T) {
 		}
 		return soapReply(req, ""), nil
 	}}
-	_, err := client.Create(ctx, request())
+	err := client.Create(ctx, request()).Err
 	if !errors.Is(err, r.ErrLeaseLost) || !deleted {
 		t.Fatal("late invalid installation retained", err)
 	}

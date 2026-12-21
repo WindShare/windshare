@@ -38,6 +38,7 @@ func TestUPnPCreationCancellationWithSurvivingDemand(t *testing.T) {
 				var writes, deletes int
 				var ready bool
 				var failure error
+				var hold time.Duration
 				auto := &Auto{
 					Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
@@ -72,6 +73,9 @@ func TestUPnPCreationCancellationWithSurvivingDemand(t *testing.T) {
 						if event.Kind == "gateway-unavailable" {
 							failure = event.Error
 						}
+						if event.Kind == "lease-write-unconfirmed" {
+							hold = event.CreationHold
+						}
 					},
 				})
 				defer a.Close(t.Context())
@@ -93,8 +97,8 @@ func TestUPnPCreationCancellationWithSurvivingDemand(t *testing.T) {
 				time.Sleep(r.DefaultHeadStart)
 				reconcile()
 				reconcile()
-				if !errors.Is(failure, context.Canceled) || errors.Is(failure, r.ErrCreationUnconfirmed) != !tc.wantReady {
-					t.Fatalf("unexpected cancellation classification: %v", failure)
+				if !errors.Is(failure, context.Canceled) || (hold > 0) != !tc.wantReady {
+					t.Fatalf("unexpected cancellation classification: %v, hold=%s", failure, hold)
 				}
 				if !interrupted || writes != tc.wantWrites || deletes != tc.wantDeletes || ready != tc.wantReady {
 					t.Fatalf("interrupted=%t writes=%d deletes=%d ready=%t", interrupted, writes, deletes, ready)
@@ -269,7 +273,7 @@ func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
 			var failure r.Event
 			a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client},
 				Observe: func(e r.Event) {
-					if e.Kind == "lease-permanent-rollback-failed" || e.Kind == "lease-creation-unconfirmed" {
+					if e.Kind == "lease-permanent-rollback-failed" || e.Kind == "lease-write-unconfirmed" {
 						failure = e
 					}
 				},
@@ -292,7 +296,7 @@ func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
 				step(r.DefaultLeaseTTL / 2)
 			}
 			if len(a.Facts()) != 0 || deletes != 1 || failure.CreationHold != tc.hold || failure.RetryAfter != 0 ||
-				!errors.Is(failure.Error, io.ErrUnexpectedEOF) || !errors.Is(failure.Error, r.ErrCreationUnconfirmed) {
+				!errors.Is(failure.Error, io.ErrUnexpectedEOF) {
 				t.Fatal("lost cleanup evidence", failure, deletes, a.Facts())
 			}
 			initialWrites := writes

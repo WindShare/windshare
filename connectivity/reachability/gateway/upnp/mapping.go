@@ -15,10 +15,8 @@ import (
 // whether another write is safe need the deletion result separately.
 var errInvalidLease = errors.Join(r.ErrLeaseLost, r.ErrInvalidResponse)
 
-// The selector and the authority both decide whether to issue another write.
-// Preserve the underlying cause (including cancellation) for diagnostics.
-func unconfirmedCreation(cause error) (r.Lease, installFallback, error) {
-	return r.Lease{}, noInstallFallback, fmt.Errorf("%w: %w", r.ErrCreationUnconfirmed, cause)
+func unknownWrite(cause error) (r.LeaseResult, installFallback) {
+	return r.UnresolvedWrite(r.MappingEvidence{}, cause), noInstallFallback
 }
 
 // Cleanup must outlive the demand that authorized creation.
@@ -31,22 +29,25 @@ func (u *Client) deleteInvalidLease(ctx context.Context, request r.Request, leas
 	return err == nil || confirmsNoMapping("DeletePortMapping", err), err
 }
 
-func (u *Client) install(ctx context.Context, request r.Request, external netip.Addr) (r.Lease, installFallback, error) {
+func (u *Client) install(ctx context.Context, request r.Request, external netip.Addr) (r.LeaseResult, installFallback) {
 	if external.Is6() {
 		lease, err := u.createPinhole(ctx, request)
 		if classifyWrite(err) == writeUncertain {
-			return unconfirmedCreation(err)
+			return unknownWrite(err)
 		}
-		return lease, fallbackForCreation(err), err
+		if err != nil {
+			return r.Failed(err), fallbackForCreation(err)
+		}
+		return r.Granted(lease), noInstallFallback
 	}
 	write, outcome := u.reservePort(ctx, request)
 	switch outcome {
 	case writeNotSent, writeRejected:
-		return r.Lease{}, fallbackForCreation(write.err), write.err
+		return r.Failed(write.err), fallbackForCreation(write.err)
 	case writeUncertain:
 		u.trace(request, "upnp-write-unconfirmed", write.err)
 		if write.port == 0 {
-			return unconfirmedCreation(write.err)
+			return unknownWrite(write.err)
 		}
 	}
 	lease := r.Lease{
@@ -57,18 +58,52 @@ func (u *Client) install(ctx context.Context, request r.Request, external netip.
 	return u.confirmMapping(ctx, request, lease, write)
 }
 
-func (u *Client) renewMapping(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+func (u *Client) renewMapping(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
 	write := u.addMapping(ctx, request, "AddPortMapping", lease.External.Port())
 	if write.err != nil {
 		// A transport failure does not invalidate an existing lease or
 		// extend its original expiry. An empty ACK can still be reconciled.
 		if !errors.Is(write.err, r.ErrInvalidResponse) {
-			return r.Lease{}, write.err
+			return r.Failed(write.err)
 		}
 		u.trace(request, "upnp-renewal-unconfirmed", write.err)
 	}
-	verified, _, err := u.confirmMapping(ctx, request, lease, write)
-	return verified, err
+	verified, _ := u.confirmMapping(ctx, request, lease, write)
+	return verified
+}
+
+// Both creation and renewal can race a readback after a lost ACK. Even
+// definitive absence at read time cannot exclude a late write in that case.
+func (u *Client) failedReadback(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite, readErr error) (r.LeaseResult, installFallback) {
+	_, renewing := lease.Token.(mappingToken)
+	cause := errors.Join(write.err, readErr)
+	switch {
+	case reportsMissingEntry(readErr):
+		if write.err != nil || !confirmsMappingAbsent(readErr) {
+			return unknownWrite(cause)
+		}
+		if renewing {
+			return r.Lost(cause), noInstallFallback
+		}
+		return r.Lost(cause), tryNextService
+	case renewing:
+		if write.err != nil || errors.Is(readErr, r.ErrInvalidResponse) {
+			return unconfirmedRenewal(cause), noInstallFallback
+		}
+		return r.Failed(cause), noInstallFallback
+	case write.err != nil:
+		return unknownWrite(cause)
+	}
+
+	// An unreadable entry permits rollback of an acknowledged create.
+	// Only a confirmed deletion makes a later retry safe.
+	lease.Token = write.mappingToken
+	absent, deleteErr := u.deleteInvalidLease(ctx, request, lease)
+	cause = errors.Join(readErr, errInvalidLease, deleteErr)
+	if !absent {
+		return unknownWrite(cause)
+	}
+	return r.Lost(cause), noInstallFallback
 }
 
 type mappingToken struct {
@@ -183,39 +218,19 @@ func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Du
 	return result
 }
 
-func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite) (r.Lease, installFallback, error) {
-	previous, renewing := lease.Token.(mappingToken)
-	// A read can race an unacknowledged write. Even a matching marker
-	// authorizes reconciliation only, never installation on a second WAN.
-	acknowledgedCreate := !renewing && write.err == nil
+func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite) (r.LeaseResult, installFallback) {
 	entry, err := u.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, write.port))
 	if err != nil {
-		if renewing {
-			return r.Lease{}, noInstallFallback, errors.Join(write.err, err)
-		}
-		if acknowledgedCreate && confirmsMappingAbsent(err) {
-			return r.Lease{}, tryNextService, err
-		}
-		if !acknowledgedCreate || errors.Is(err, r.ErrLeaseLost) {
-			return unconfirmedCreation(errors.Join(write.err, err))
-		}
-		// An unreadable entry permits rollback of an acknowledged create.
-		// Only a confirmed deletion makes a later retry safe.
-		lease.Token = write.mappingToken
-		absent, deleteErr := u.deleteInvalidLease(ctx, request, lease)
-		cause := errors.Join(err, errInvalidLease, deleteErr)
-		if !absent {
-			return unconfirmedCreation(cause)
-		}
-		return r.Lease{}, noInstallFallback, cause
+		return u.failedReadback(ctx, request, lease, write, err)
 	}
+	previous, renewing := lease.Token.(mappingToken)
 	result := write.assess(previous, renewing, request.Lifetime, entry)
 	switch result.decision {
 	case publishMapping:
 		write.observedDescription = result.observedDescription
 		lease.Token = write.mappingToken
 		lease.Lifetime = result.lifetime.duration
-		return lease, noInstallFallback, nil
+		return r.Granted(lease), noInstallFallback
 	case revokeInvalidMapping:
 		lease.Token = write.mappingToken
 		u.trace(request, "upnp-invalid-mapping-rollback", r.ErrInvalidResponse)
@@ -224,13 +239,14 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 		if !absent {
 			return u.unresolvedMapping(request, write.port, result, cause)
 		}
-		if acknowledgedCreate {
-			return r.Lease{}, tryNextService, cause
+		// An unacknowledged write may still be in flight on this WAN.
+		if !renewing && write.err == nil {
+			return r.Lost(cause), tryNextService
 		}
-		return r.Lease{}, noInstallFallback, cause
+		return r.Lost(cause), noInstallFallback
 	case retainPreviousLease:
 		// The old lease remains usable only until its original expiry.
-		return r.Lease{}, noInstallFallback, write.err
+		return unconfirmedRenewal(write.err), noInstallFallback
 	}
 	// Losing authority to publish or renew a mapping does not confer
 	// authority to remove it, even if the IGD reports a permanent lease.
@@ -247,14 +263,14 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 
 // A rejected claim and a failed rollback both leave a possible rule behind.
 // Neither grants a lease or permission to delete on a later pass.
-func (u *Client) unresolvedMapping(request r.Request, port uint16, result mappingAssessment, cause error) (r.Lease, installFallback, error) {
+func (u *Client) unresolvedMapping(request r.Request, port uint16, result mappingAssessment, cause error) (r.LeaseResult, installFallback) {
 	lifetime := result.lifetime
 	if lifetime.kind == lifetimeUnknown {
-		return unconfirmedCreation(cause)
+		return unknownWrite(cause)
 	}
-	evidence := &r.UnconfirmedMapping{Lifetime: lifetime.duration, Cause: cause}
+	evidence := r.MappingEvidence{Source: r.UnattributedEntry, Lifetime: lifetime.duration}
 	if result.decision == revokeInvalidMapping {
-		evidence.Evidence = r.FailedMappingRollback
+		evidence.Source = r.FailedMappingRollback
 	}
 	if lifetime.kind == lifetimePermanent {
 		// Snapshot the selected WAN service and actual external port, even if
@@ -268,5 +284,5 @@ func (u *Client) unresolvedMapping(request r.Request, port uint16, result mappin
 			return false, err
 		}
 	}
-	return r.Lease{}, noInstallFallback, evidence
+	return r.UnresolvedWrite(evidence, cause), noInstallFallback
 }

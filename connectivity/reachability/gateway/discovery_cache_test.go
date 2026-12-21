@@ -41,7 +41,8 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 		used = append(used, server.Addr())
 		return pcpResponse(body), nil
 	}
-	lease, err := client.Create(context.Background(), request())
+	leaseResult := client.Create(context.Background(), request())
+	lease, err := leaseResult.Lease, leaseResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,14 +56,16 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cache completion not observed")
 	}
-	lease, err = client.Create(context.Background(), request())
+	leaseResult = client.Create(context.Background(), request())
+	lease, err = leaseResult.Lease, leaseResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
 	if used[1].String() != "192.168.1.9" {
 		t.Fatal("DHCP precedence", used)
 	}
-	lease, err = client.Renew(context.Background(), request(), lease)
+	leaseResult = client.Renew(context.Background(), request(), lease)
+	lease, err = leaseResult.Lease, leaseResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +75,7 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 	if used[2].String() != "192.168.1.9" || used[3].String() != "192.168.1.9" {
 		t.Fatal("renewal changed server")
 	}
-	if _, err = client.Renew(context.Background(), request(), r.Lease{}); err == nil {
+	if err = client.Renew(context.Background(), request(), r.Lease{}).Err; err == nil {
 		t.Fatal("bad token")
 	}
 	if err = client.Delete(context.Background(), request(), r.Lease{}); err == nil {

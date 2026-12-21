@@ -9,15 +9,15 @@ import (
 
 func TestRestartInvalidatesOlderGatewayFacts(t *testing.T) {
 	now := time.Unix(1000, 0)
-	g := &fakeGateway{create: func(_ context.Context, request Request) (Lease, error) {
+	g := &fakeGateway{create: func(_ context.Context, request Request) LeaseResult {
 		lease := testLease(request)
 		lease.ServerEpoch = 100
-		return lease, nil
-	}, renew: func(_ context.Context, request Request, old Lease) (Lease, error) {
+		return Granted(lease)
+	}, renew: func(_ context.Context, request Request, old Lease) LeaseResult {
 		lease := testLease(request)
 		lease.ServerEpoch = 1
 		lease.ServerRestarted = old.ServerEpoch > 1
-		return lease, nil
+		return Granted(lease)
 	}}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: 20 * time.Second})
 	first := testDemand(now)
@@ -47,10 +47,10 @@ func TestDiscoveryCompletingDuringProbeIsNotLost(t *testing.T) {
 	now := time.Unix(1000, 0)
 	started := make(chan struct{})
 	release := make(chan struct{})
-	g := &fakeGateway{create: func(_ context.Context, request Request) (Lease, error) {
+	g := &fakeGateway{create: func(_ context.Context, request Request) LeaseResult {
 		close(started)
 		<-release
-		return Lease{}, ErrUnavailable
+		return Failed(ErrUnavailable)
 	}}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}})
 	if err := a.SetDemand(testDemand(now)); err != nil {

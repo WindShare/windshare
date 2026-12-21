@@ -162,11 +162,13 @@ func TestUPnPAlternatePortLifecycle(t *testing.T) {
 				}
 				return soapReply(httpReq, ""), nil
 			}}
-			lease, err := client.Create(t.Context(), req)
+			leaseResult := client.Create(t.Context(), req)
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil || assigned == "" || lease.External.String() != "8.8.8.8:"+assigned || lease.ResourceID != "upnp:6:"+assigned {
 				t.Fatal(lease, err)
 			}
-			renewed, err := client.Renew(t.Context(), req, lease)
+			renewedResult := client.Renew(t.Context(), req, lease)
+			renewed, err := renewedResult.Lease, renewedResult.Err
 			if err != nil || renewed.External != lease.External {
 				t.Fatal(renewed, err)
 			}
@@ -236,7 +238,7 @@ func TestAutoUPnPFallbackOnlyOnExplicitRejection(t *testing.T) {
 					return tc.failure()
 				},
 			}
-			_, err := auto.Create(t.Context(), request())
+			err := auto.Create(t.Context(), request()).Err
 			if err == nil || !slices.Equal(actions, tc.wantActions) {
 				t.Fatal(actions, err)
 			}
@@ -301,7 +303,7 @@ func TestAutoUPnPContinuesAfterExplicitRejection(t *testing.T) {
 					return successfulMapping(req), nil
 				},
 			}
-			_, err := auto.Create(t.Context(), request())
+			err := auto.Create(t.Context(), request()).Err
 			if !failed || used != tc.wantAlternative || (err == nil) != tc.wantAlternative {
 				t.Fatal(failed, used, err)
 			}
@@ -330,7 +332,8 @@ func TestUPnPRenewalRejectionNeverMovesPort(t *testing.T) {
 				}
 				return successfulMapping(req), nil
 			}}
-			lease, err := client.Create(t.Context(), request())
+			leaseResult := client.Create(t.Context(), request())
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -343,8 +346,9 @@ func TestUPnPRenewalRejectionNeverMovesPort(t *testing.T) {
 				}
 				return tc.failure(), nil
 			}
-			_, err = client.Renew(t.Context(), request(), lease)
-			if calls != 1 || !errors.Is(err, r.ErrUnavailable) || errors.Is(err, r.ErrLeaseLost) || errors.Is(err, r.ErrRenewalUnconfirmed) {
+			renewedResult := client.Renew(t.Context(), request(), lease)
+			err = renewedResult.Err
+			if calls != 1 || !errors.Is(err, r.ErrUnavailable) || renewedResult.Status != r.LeaseUnchanged {
 				t.Fatal(calls, err)
 			}
 		})
@@ -381,7 +385,7 @@ func TestUPnPAlternatePortInvalidLeaseCleanup(t *testing.T) {
 		}
 		return soapReply(req, ""), nil
 	}}
-	_, err := client.Create(ctx, request())
+	err := client.Create(ctx, request()).Err
 	if !errors.Is(err, r.ErrLeaseLost) || installed == "" || deleted != installed {
 		t.Fatal(err, installed, deleted)
 	}
@@ -430,7 +434,8 @@ func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
 					return soapFailure(fault.code), nil
 				},
 			}
-			lease, err := client.Create(t.Context(), request())
+			leaseResult := client.Create(t.Context(), request())
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil || lease.Token.(autoToken).service.URL != other.URL || len(remaining) != 0 {
 				t.Fatal(lease, err, remaining)
 			}
@@ -459,7 +464,8 @@ func TestUPnPAddAnyRejectionFallsBackToFixedPort(t *testing.T) {
 					return successfulMapping(req), nil
 				},
 			}
-			lease, err := client.Create(t.Context(), request())
+			leaseResult := client.Create(t.Context(), request())
+			lease, err := leaseResult.Lease, leaseResult.Err
 			want := []string{"GetExternalIPAddress", "AddAnyPortMapping", "AddPortMapping", "GetSpecificPortMappingEntry"}
 			wantCode, parseErr := strconv.ParseUint(code, 10, 16)
 			if parseErr != nil {
@@ -507,7 +513,8 @@ func TestUPnPAddAnyActionFailedFallbackRetriesPortConflict(t *testing.T) {
 			return nil, nil
 		}
 	}}
-	lease, err := client.Create(t.Context(), request())
+	leaseResult := client.Create(t.Context(), request())
+	lease, err := leaseResult.Lease, leaseResult.Err
 	if err != nil || assigned == "" || assigned == "4000" || lease.External.String() != "8.8.8.8:"+assigned {
 		t.Fatal(lease, assigned, err)
 	}
@@ -577,20 +584,22 @@ func TestAutoUPnPServiceRejectionDiscardsCachedService(t *testing.T) {
 			}
 			req := request()
 			req.Endpoint.Local = netip.MustParseAddrPort(tc.local)
-			if _, err := auto.Create(t.Context(), req); err != nil {
+			if err := auto.Create(t.Context(), req).Err; err != nil {
 				t.Fatal(err)
 			}
 			mu.Lock()
 			phase = 1
 			mu.Unlock()
 			req.Endpoint.Protocol = r.TCP
-			lease, err := auto.Create(t.Context(), req)
+			leaseResult := auto.Create(t.Context(), req)
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil || lease.Token.(autoToken).service.URL != backup.URL {
 				t.Fatal(lease, err)
 			}
 			// Neither readback during fallback nor a follow-up UDP request should touch the evicted service.
 			req.Endpoint.Protocol = r.UDP
-			lease, err = auto.Create(t.Context(), req)
+			leaseResult = auto.Create(t.Context(), req)
+			lease, err = leaseResult.Lease, leaseResult.Err
 			mu.Lock()
 			touched := slices.Clone(primaryPostFailure)
 			mu.Unlock()
@@ -669,7 +678,7 @@ func TestUPnPAlternateProbeInterruptDoesNotWrapUnsent(t *testing.T) {
 					var err error
 					if mode == "client" {
 						client := Client{Service: primary, HTTP: httpDo, Observe: observe}
-						_, err = client.Create(ctx, request())
+						err = client.Create(ctx, request()).Err
 					} else {
 						route := testUPnPRoute()
 						auto := Auto{
@@ -682,7 +691,7 @@ func TestUPnPAlternateProbeInterruptDoesNotWrapUnsent(t *testing.T) {
 							},
 							HTTP: httpDo,
 						}
-						_, err = auto.Create(ctx, request())
+						err = auto.Create(ctx, request()).Err
 					}
 
 					if !errors.Is(err, tc.wantErr) {
@@ -770,14 +779,15 @@ func TestAutoUPnPConflictFallbackTracesAndKeepsService(t *testing.T) {
 			}
 			// Prime the cache with primary for UDP.
 			req := request()
-			if lease, err := auto.Create(t.Context(), req); err != nil || lease.Token.(autoToken).service.URL != primary.URL {
-				t.Fatalf("prime lease=%v err=%v", lease, err)
+			if result := auto.Create(t.Context(), req); result.Err != nil || result.Lease.Token.(autoToken).service.URL != primary.URL {
+				t.Fatalf("prime lease=%v err=%v", result.Lease, result.Err)
 			}
 			mu.Lock()
 			conflictTCP = true
 			mu.Unlock()
 			req.Endpoint.Protocol = r.TCP
-			lease, err := auto.Create(t.Context(), req)
+			leaseResult := auto.Create(t.Context(), req)
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil || lease.Token.(autoToken).service.URL != backup.URL {
 				t.Fatalf("fallback lease=%v err=%v", lease, err)
 			}
@@ -789,8 +799,8 @@ func TestAutoUPnPConflictFallbackTracesAndKeepsService(t *testing.T) {
 				t.Fatalf("events = %v, want %v", gotEvents, tc.wantEventKinds)
 			}
 			// A subsequent UDP request must reuse the cached primary without rescanning.
-			if lease, err := auto.Create(t.Context(), request()); err != nil || lease.Token.(autoToken).service.URL != primary.URL || scans.Load() != 2 {
-				t.Fatalf("post-conflict UDP lease=%v scans=%d err=%v", lease, scans.Load(), err)
+			if result := auto.Create(t.Context(), request()); result.Err != nil || result.Lease.Token.(autoToken).service.URL != primary.URL || scans.Load() != 2 {
+				t.Fatalf("post-conflict UDP lease=%v scans=%d err=%v", result.Lease, scans.Load(), result.Err)
 			}
 		})
 	}

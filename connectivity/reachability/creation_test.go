@@ -27,11 +27,11 @@ func TestUnconfirmedCreationDefersGatewayWrites(t *testing.T) {
 			now := time.Unix(1000, 0)
 			var a *Authority
 			var failure Event
-			first := &fakeGateway{create: func(context.Context, Request) (Lease, error) {
+			first := &fakeGateway{create: func(context.Context, Request) LeaseResult {
 				if tc.refreshDuring {
 					a.RefreshUnavailable()
 				}
-				return Lease{}, errors.Join(ErrCreationUnconfirmed, tc.cause)
+				return UnresolvedWrite(MappingEvidence{}, tc.cause)
 			}}
 			backup := &fakeGateway{}
 			gateways := []Gateway{first}
@@ -42,7 +42,7 @@ func TestUnconfirmedCreationDefersGatewayWrites(t *testing.T) {
 			a = New(Config{
 				Now: func() time.Time { return now }, LeaseTTL: lifetime, Gateways: gateways,
 				Observe: func(event Event) {
-					if event.Kind == "lease-creation-unconfirmed" {
+					if event.Kind == "lease-write-unconfirmed" {
 						failure = event
 					}
 				},
@@ -89,12 +89,12 @@ func TestCreationHoldSkipsOnlyConflictingRouters(t *testing.T) {
 	const lifetime = 12 * time.Second
 	now := time.Unix(1000, 0)
 	primary := &routedGateway{router: netip.MustParseAddr("192.168.1.1")}
-	primary.create = func(context.Context, Request) (Lease, error) {
-		return Lease{}, errors.Join(ErrCreationUnconfirmed, io.ErrUnexpectedEOF)
+	primary.create = func(context.Context, Request) LeaseResult {
+		return UnresolvedWrite(MappingEvidence{}, io.ErrUnexpectedEOF)
 	}
 	alias := &routedGateway{router: netip.MustParseAddr("::ffff:192.168.1.1")}
 	other := &routedGateway{router: netip.MustParseAddr("192.168.1.254")}
-	other.create = func(context.Context, Request) (Lease, error) { return Lease{}, ErrUnavailable }
+	other.create = func(context.Context, Request) LeaseResult { return Failed(ErrUnavailable) }
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{primary, alias, other}, LeaseTTL: lifetime})
 	defer a.Close(t.Context())
 	if err := a.SetDemand(testDemand(now)); err != nil {
@@ -148,7 +148,7 @@ func TestCreationHoldCapacityIsolatedByRoute(t *testing.T) {
 			for i := 1; i <= tc.held; i++ {
 				endpoint := source
 				endpoint.Local = netip.AddrPortFrom(source.Local.Addr(), source.Local.Port()+uint16(i))
-				a.holds.record(resourceKey{endpoint: endpoint}, router, now, DefaultLeaseTTL, ErrCreationUnconfirmed)
+				a.holds.record(resourceKey{endpoint: endpoint}, router, now, DefaultLeaseTTL, MappingEvidence{})
 			}
 			d := testDemand(now)
 			d.Endpoint.Generation, d.Endpoint.Egress = tc.generation, tc.egress
@@ -168,8 +168,8 @@ func TestCreationHoldCapacityIsolatedByRoute(t *testing.T) {
 func TestCreationHoldOutlivesGraceWithoutOccupyingCapacity(t *testing.T) {
 	const lifetime = 20 * time.Second
 	now := time.Unix(1000, 0)
-	g := &fakeGateway{create: func(context.Context, Request) (Lease, error) {
-		return Lease{}, errors.Join(ErrCreationUnconfirmed, io.ErrUnexpectedEOF)
+	g := &fakeGateway{create: func(context.Context, Request) LeaseResult {
+		return UnresolvedWrite(MappingEvidence{}, io.ErrUnexpectedEOF)
 	}}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, Capacity: 1, LeaseTTL: lifetime})
 	defer a.Close(t.Context())
@@ -224,14 +224,14 @@ func (g *groupedGateway) CreationGroups(Request) ([]RouterGroup, error) {
 	return g.groups, nil
 }
 
-func (g *groupedGateway) CreateOn(_ context.Context, req Request, groups []RouterGroup) (Lease, error) {
+func (g *groupedGateway) CreateOn(_ context.Context, req Request, groups []RouterGroup) LeaseResult {
 	for _, group := range groups {
 		g.probed = append(g.probed, group[0])
 		if group[0] == g.groups[1][0] {
-			return testLease(req), nil
+			return Granted(testLease(req))
 		}
 	}
-	return Lease{}, ErrUnavailable
+	return Failed(ErrUnavailable)
 }
 
 func TestDeferredGroupsResumeOnSeparateExpirations(t *testing.T) {
@@ -252,8 +252,8 @@ func TestDeferredGroupsResumeOnSeparateExpirations(t *testing.T) {
 	a.Reconcile(t.Context(), nil)
 	now = now.Add(DefaultHeadStart)
 	key := resourceKey{endpoint: d.Endpoint, scope: d.Scope}
-	a.holds.record(key, first, now, time.Second, ErrCreationUnconfirmed)
-	a.holds.record(key, second, now, 2*time.Second, ErrCreationUnconfirmed)
+	a.holds.record(key, first, now, time.Second, MappingEvidence{})
+	a.holds.record(key, second, now, 2*time.Second, MappingEvidence{})
 	step := func(want ...netip.Addr) {
 		t.Helper()
 		if a.Reconcile(t.Context(), nil).FallbackPending || g.creates != 0 || !slices.Equal(g.probed, want) {

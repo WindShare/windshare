@@ -42,14 +42,16 @@ func TestPCPProxyActualTupleRenewRevoke(t *testing.T) {
 		}
 		return response, nil
 	}}
-	lease, err := p.Create(ctx, req)
+	leaseResult := p.Create(ctx, req)
+	lease, err := leaseResult.Lease, leaseResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
 	if lease.External.Port() != 55000 || lease.Lifetime != time.Minute || lease.Kind != "ipv4-mapping" {
 		t.Fatal(lease)
 	}
-	renewed, err := p.Renew(ctx, req, lease)
+	renewedResult := p.Renew(ctx, req, lease)
+	renewed, err := renewedResult.Lease, renewedResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +81,8 @@ func TestPCPIPv6FilterAndFailures(t *testing.T) {
 		copy(response[44:60], ip[:])
 		return response, nil
 	}
-	lease, err := p.Create(context.Background(), req)
+	leaseResult := p.Create(context.Background(), req)
+	lease, err := leaseResult.Lease, leaseResult.Err
 	if err != nil || lease.Kind != "ipv6-pinhole" {
 		t.Fatal(lease, err)
 	}
@@ -104,7 +107,7 @@ func TestPCPIPv6FilterAndFailures(t *testing.T) {
 			p.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
 				return test.alter(pcpResponse(body)), nil
 			}
-			if _, err := p.Create(context.Background(), req); err == nil {
+			if err := p.Create(context.Background(), req).Err; err == nil {
 				t.Fatal("accepted malformed response")
 			}
 		})
@@ -112,18 +115,18 @@ func TestPCPIPv6FilterAndFailures(t *testing.T) {
 	p.Exchange = func(context.Context, netip.Addr, netip.AddrPort, []byte) ([]byte, error) {
 		return nil, errors.New("network")
 	}
-	if _, err = p.Create(context.Background(), req); err == nil {
+	if err = p.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("network")
 	}
 	p.Nonce = func([]byte) (int, error) { return 0, errors.New("entropy") }
-	if _, err = p.Create(context.Background(), req); err == nil {
+	if err = p.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("nonce")
 	}
-	if _, err = p.Renew(context.Background(), req, r.Lease{}); !errors.Is(err, r.ErrInvalid) {
+	if err = p.Renew(context.Background(), req, r.Lease{}).Err; !errors.Is(err, r.ErrInvalid) {
 		t.Fatal(err)
 	}
 	p.Egress = "wrong"
-	if _, err = p.Renew(context.Background(), req, lease); !errors.Is(err, r.ErrUnavailable) {
+	if err = p.Renew(context.Background(), req, lease).Err; !errors.Is(err, r.ErrUnavailable) {
 		t.Fatal(err)
 	}
 }
@@ -151,11 +154,13 @@ func TestPCPRequestWireEncoding(t *testing.T) {
 				}
 				return response, nil
 			}
-			lease, err := p.Create(t.Context(), req)
+			leaseResult := p.Create(t.Context(), req)
+			lease, err := leaseResult.Lease, leaseResult.Err
 			if err != nil {
 				t.Fatal(err)
 			}
-			renewed, err := p.Renew(t.Context(), req, lease)
+			renewedResult := p.Renew(t.Context(), req, lease)
+			renewed, err := renewedResult.Lease, renewedResult.Err
 			if err != nil {
 				t.Fatal(err)
 			}

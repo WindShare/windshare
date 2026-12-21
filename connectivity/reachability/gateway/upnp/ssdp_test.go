@@ -297,7 +297,7 @@ func TestDescriptionFailuresRemainObservableAfterProbeRejection(t *testing.T) {
 			}
 		},
 	}
-	_, err := auto.Create(t.Context(), request())
+	err := auto.Create(t.Context(), request()).Err
 	if !isSOAPFault(err, soapActionFailed) || errors.Is(err, r.ErrInvalidResponse) {
 		t.Fatal("incorrect probe classification", err)
 	}

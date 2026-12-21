@@ -9,11 +9,11 @@ import (
 func TestDiscoveryRefreshIsOnlyForUnavailableDemand(t *testing.T) {
 	now := time.Unix(1000, 0)
 	available := false
-	g := &fakeGateway{create: func(_ context.Context, request Request) (Lease, error) {
+	g := &fakeGateway{create: func(_ context.Context, request Request) LeaseResult {
 		if !available {
-			return Lease{}, ErrUnavailable
+			return Failed(ErrUnavailable)
 		}
-		return testLease(request), nil
+		return Granted(testLease(request))
 	}}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}})
 	if err := a.SetDemand(testDemand(now)); err != nil {

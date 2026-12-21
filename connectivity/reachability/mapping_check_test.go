@@ -15,24 +15,23 @@ func TestMappingRecoveryResetsOnlyOnTheSuccessfulRouter(t *testing.T) {
 	primary := &routedGateway{router: netip.MustParseAddr("192.168.1.1")}
 	backup := &routedGateway{router: netip.MustParseAddr("192.168.1.254")}
 	var primaryChecks, backupChecks int
-	lostRollback := func(checks *int) error {
-		return &UnconfirmedMapping{
-			Evidence: FailedMappingRollback,
-			Cause:    errors.Join(ErrLeaseLost, io.ErrUnexpectedEOF),
+	lostRollback := func(checks *int) LeaseResult {
+		return UnresolvedWrite(MappingEvidence{
+			Source: FailedMappingRollback,
 			CheckAbsent: func(context.Context) (bool, error) {
 				*checks++
 				return true, nil
 			},
-		}
+		}, errors.Join(ErrLeaseLost, io.ErrUnexpectedEOF))
 	}
-	primary.create = func(context.Context, Request) (Lease, error) {
-		return Lease{}, lostRollback(&primaryChecks)
+	primary.create = func(context.Context, Request) LeaseResult {
+		return lostRollback(&primaryChecks)
 	}
-	backup.create = func(context.Context, Request) (Lease, error) {
-		return Lease{}, lostRollback(&backupChecks)
+	backup.create = func(context.Context, Request) LeaseResult {
+		return lostRollback(&backupChecks)
 	}
-	backup.renew = func(context.Context, Request, Lease) (Lease, error) {
-		return Lease{}, lostRollback(&backupChecks)
+	backup.renew = func(context.Context, Request, Lease) LeaseResult {
+		return lostRollback(&backupChecks)
 	}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{primary, backup}, LeaseTTL: lifetime})
 	defer a.Close(t.Context())
@@ -80,11 +79,11 @@ func TestUnresolvedPermanentMappingLimitsChecksAcrossResources(t *testing.T) {
 	now := time.Unix(1000, 0)
 	checks := 0
 	g := &routedGateway{router: netip.MustParseAddr("192.168.1.1")}
-	g.create = func(context.Context, Request) (Lease, error) {
-		return Lease{}, &UnconfirmedMapping{Cause: io.ErrUnexpectedEOF, CheckAbsent: func(context.Context) (bool, error) {
+	g.create = func(context.Context, Request) LeaseResult {
+		return UnresolvedWrite(MappingEvidence{Source: UnattributedEntry, CheckAbsent: func(context.Context) (bool, error) {
 			checks++
 			return false, context.DeadlineExceeded
-		}}
+		}}, io.ErrUnexpectedEOF)
 	}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: time.Second})
 	defer a.Close(t.Context())

@@ -3,7 +3,6 @@ package upnp
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/netip"
 	"strconv"
 	"time"
@@ -42,13 +41,13 @@ func (u *Client) trace(req r.Request, kind string, cause error) {
 
 func (u *Client) CreationRouter() netip.Addr { return u.Service.Gateway }
 
-func (u *Client) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+func (u *Client) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	external, err := u.probe(ctx, request)
 	if err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
-	lease, _, err := u.install(ctx, request, external)
-	return lease, err
+	result, _ := u.install(ctx, request, external)
+	return result
 }
 
 // Probe each WAN connection before choosing where to install the rule.
@@ -102,25 +101,30 @@ func (s Service) supports(local netip.Addr) bool {
 	}
 }
 
-func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
-	var err error
-	if token, ok := lease.Token.(pinholeToken); ok && token.PinholeID != "" {
-		_, err = u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
+func unconfirmedRenewal(err error) r.LeaseResult {
+	return r.LeaseResult{Status: r.RenewalUnconfirmed, Err: err}
+}
+
+func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
+	if ownsMapping(request, lease) {
+		return u.renewMapping(ctx, request, lease)
+	}
+	token, ok := lease.Token.(pinholeToken)
+	if !ok || token.PinholeID == "" {
+		return r.Failed(r.ErrInvalid)
+	}
+	_, err := u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
+	switch {
+	case err == nil:
 		lease.Lifetime = request.Lifetime
-	} else if ownsMapping(request, lease) {
-		lease, err = u.renewMapping(ctx, request, lease)
-	} else {
-		return r.Lease{}, r.ErrInvalid
+		return r.Granted(lease)
+	case reportsMissingEntry(err):
+		return r.Lost(err)
+	case errors.Is(err, r.ErrInvalidResponse):
+		return unconfirmedRenewal(err)
+	default:
+		return r.Failed(err)
 	}
-	if err == nil {
-		return lease, nil
-	}
-	// IPv4 readback can resolve an empty acknowledgement or prove loss
-	// of ownership. Only a reply still ambiguous after that check needs backoff.
-	if errors.Is(err, r.ErrInvalidResponse) && !errors.Is(err, r.ErrLeaseLost) {
-		err = fmt.Errorf("%w: %w", r.ErrRenewalUnconfirmed, err)
-	}
-	return r.Lease{}, err
 }
 
 func (u *Client) Delete(ctx context.Context, request r.Request, lease r.Lease) error {

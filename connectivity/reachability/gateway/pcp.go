@@ -27,38 +27,37 @@ type pcpToken struct {
 
 func (p *PCP) CreationRouter() netip.Addr { return p.Server.Addr() }
 
-func (p *PCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+func (p *PCP) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	token := pcpToken{}
 	nonce := p.Nonce
 	if nonce == nil {
 		nonce = rand.Read
 	}
 	if _, err := nonce(token.Nonce[:]); err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	return p.mapping(ctx, request, r.Lease{Token: token}, leaseMapping)
 }
-func (p *PCP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+func (p *PCP) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
 	return p.mapping(ctx, request, lease, leaseMapping)
 }
 func (p *PCP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
-	_, err := p.mapping(ctx, request, lease, deleteMapping)
-	return err
+	return p.mapping(ctx, request, lease, deleteMapping).Err
 }
-func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) (r.Lease, error) {
+func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) r.LeaseResult {
 	if err := ctx.Err(); err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	seconds, err := op.lifetimeSeconds(request.Lifetime)
 	if err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	if request.Endpoint.Egress != p.Egress || !p.Server.IsValid() || request.Endpoint.Local.Addr().Is4() != p.Server.Addr().Is4() {
-		return r.Lease{}, r.ErrUnavailable
+		return r.Failed(r.ErrUnavailable)
 	}
 	token, ok := previous.Token.(pcpToken)
 	if !ok {
-		return r.Lease{}, r.ErrInvalid
+		return r.Failed(r.ErrInvalid)
 	}
 	body := make([]byte, pcpMapLength)
 	body[0] = 2
@@ -100,23 +99,23 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	}
 	response, err := exchange(ctx, request.Endpoint.Local.Addr(), p.Server, body)
 	if err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	if len(response) < 24 || len(response) > maxDatagram || len(response)%4 != 0 || response[0] != 2 || response[1] != 129 {
-		return r.Lease{}, r.ErrInvalidResponse
+		return r.Failed(r.ErrInvalidResponse)
 	}
 	if response[3] != 0 {
-		return r.Lease{}, fmt.Errorf("%w: PCP result %d", r.ErrUnavailable, response[3])
+		return r.Failed(fmt.Errorf("%w: PCP result %d", r.ErrUnavailable, response[3]))
 	}
 	if len(response) < pcpMapLength || !bytes.Equal(response[24:36], token.Nonce[:]) || response[36] != body[36] || !bytes.Equal(response[40:42], body[40:42]) {
-		return r.Lease{}, r.ErrInvalidResponse
+		return r.Failed(r.ErrInvalidResponse)
 	}
 	lifetime := time.Duration(binary.BigEndian.Uint32(response[4:8])) * time.Second
 	if op == deleteMapping {
 		if lifetime != 0 {
-			return r.Lease{}, r.ErrInvalidResponse
+			return r.Failed(r.ErrInvalidResponse)
 		}
-		return r.Lease{}, nil
+		return r.LeaseResult{}
 	}
 	var ip [16]byte
 	copy(ip[:], response[44:60])
@@ -125,9 +124,9 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	// private first-hop mappings never become public candidate facts.
 	if lifetime <= 0 || lifetime > request.Lifetime || external.Port() == 0 || !r.PublicAddress(external.Addr()) {
 		if lifetime > 0 {
-			return r.Lease{}, revokeInvalid(ctx, p, request, r.Lease{External: external, Token: token})
+			return r.Lost(revokeInvalid(ctx, p, request, r.Lease{External: external, Token: token}))
 		}
-		return r.Lease{}, fmt.Errorf("%w: %w", r.ErrLeaseLost, r.ErrInvalidResponse)
+		return r.Lost(fmt.Errorf("%w: %w", r.ErrLeaseLost, r.ErrInvalidResponse))
 	}
 	epoch := binary.BigEndian.Uint32(response[8:12])
 	// A successful MAP after restart has already recreated this resource. Keep
@@ -138,5 +137,5 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	if request.Endpoint.Local.Addr().Is6() {
 		kind = "ipv6-pinhole"
 	}
-	return r.Lease{External: external, Lifetime: lifetime, GatewayID: p.Server.String(), ResourceID: fmt.Sprintf("pcp:%x", token.Nonce), Kind: kind, Token: token, ServerEpoch: epoch, ServerRestarted: restarted}, nil
+	return r.Granted(r.Lease{External: external, Lifetime: lifetime, GatewayID: p.Server.String(), ResourceID: fmt.Sprintf("pcp:%x", token.Nonce), Kind: kind, Token: token, ServerEpoch: epoch, ServerRestarted: restarted})
 }

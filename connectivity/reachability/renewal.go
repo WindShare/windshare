@@ -1,9 +1,6 @@
 package reachability
 
-import (
-	"errors"
-	"time"
-)
+import "time"
 
 // The last attempt still fits inside the second half of a default lease,
 // leaving room for gateway latency. Shorter terms can exhaust time first.
@@ -52,12 +49,12 @@ func (r *resource) forgetLease() {
 
 // Caller holds a.mu. A transient failure cannot erase evidence of an
 // ambiguous reply. Only a confirmed new term resets the retry budget.
-func (r *resource) failRenewal(err error, now time.Time, timeout time.Duration) Event {
-	event := Event{Kind: "lease-failed", Endpoint: r.request.Endpoint, Scope: r.request.Scope, GatewayID: r.lease.GatewayID, Error: err}
-	switch {
-	case errors.Is(err, ErrLeaseLost):
+func (r *resource) failRenewal(result LeaseResult, now time.Time, timeout time.Duration) Event {
+	event := Event{Kind: "lease-failed", Endpoint: r.request.Endpoint, Scope: r.request.Scope, GatewayID: r.lease.GatewayID, Error: result.Err}
+	switch result.Status {
+	case LeaseLost:
 		r.forgetLease()
-	case errors.Is(err, ErrRenewalUnconfirmed):
+	case RenewalUnconfirmed:
 		event.RetryAfter = r.term.backoff(now)
 		if event.RetryAfter == 0 {
 			event.Kind = "lease-renewal-exhausted"

@@ -2,7 +2,6 @@ package reachability
 
 import (
 	"context"
-	"errors"
 	"net/netip"
 	"slices"
 	"time"
@@ -26,7 +25,7 @@ func (group RouterGroup) blocked(excluded []netip.Addr) bool {
 
 type multiRouterGateway interface {
 	CreationGroups(Request) ([]RouterGroup, error)
-	CreateOn(context.Context, Request, []RouterGroup) (Lease, error)
+	CreateOn(context.Context, Request, []RouterGroup) LeaseResult
 }
 
 type gatewayCandidate struct {
@@ -148,31 +147,36 @@ func (holds creationHolds) excluded(key resourceKey) []netip.Addr {
 	return excluded
 }
 
-func (holds creationHolds) record(key resourceKey, addr netip.Addr, now time.Time, requested time.Duration, failure error) (string, time.Duration) {
+// A matching entry may predate an unacknowledged write. Only an
+// attributed rule can establish a shorter actual term.
+func (m MappingEvidence) holdDuration(requested time.Duration) time.Duration {
+	switch {
+	case m.Source == UnknownWrite:
+		return requested
+	case m.Source == UnattributedEntry && m.Lifetime > 0:
+		return max(requested, m.Lifetime)
+	default:
+		return m.Lifetime
+	}
+}
+
+func (holds creationHolds) record(key resourceKey, addr netip.Addr, now time.Time, requested time.Duration, mapping MappingEvidence) (string, time.Duration) {
 	router := key.router(addr)
 	records := holds[router]
 	if records == nil {
 		records = make(map[resourceKey]creationHold)
 		holds[router] = records
 	}
-	duration := requested
-	if mapping, ok := errors.AsType[*UnconfirmedMapping](failure); ok {
-		if mapping.Lifetime == 0 {
-			records[key] = creationHold{checkAbsent: mapping.CheckAbsent, checkAfter: now.Add(requested)}
-			if mapping.Evidence == FailedMappingRollback {
-				return "lease-permanent-rollback-failed", 0
-			}
-			return "lease-permanent-unconfirmed", 0
+	duration := mapping.holdDuration(requested)
+	if duration == 0 {
+		records[key] = creationHold{checkAbsent: mapping.CheckAbsent, checkAfter: now.Add(requested)}
+		if mapping.Source == FailedMappingRollback {
+			return "lease-permanent-rollback-failed", 0
 		}
-		duration = mapping.Lifetime
-		// A matching entry may predate an unacknowledged write. Only a
-		// positively attributed rule can establish a shorter actual term.
-		if mapping.Evidence == UnattributedEntry {
-			duration = max(requested, duration)
-		}
+		return "lease-permanent-unconfirmed", 0
 	}
 	records[key] = creationHold{expires: now.Add(duration)}
-	return "lease-creation-unconfirmed", duration
+	return "lease-write-unconfirmed", duration
 }
 
 func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (creationTarget, []netip.Addr) {
@@ -207,19 +211,18 @@ func (b creationBatch) allDeferred() bool {
 	return len(b.ready) == 0 && len(b.deferred) > 0
 }
 
-func (t creationTarget) create(ctx context.Context, request Request, excluded []netip.Addr) (Lease, creationBatch, error) {
+func (t creationTarget) create(ctx context.Context, request Request, excluded []netip.Addr) (LeaseResult, creationBatch) {
 	var batch creationBatch
 	dynamic, ok := t.gateway.Gateway.(multiRouterGateway)
 	if !ok || (len(t.groups) == 0 && len(excluded) == 0) {
-		lease, err := t.gateway.Create(ctx, request)
-		return lease, batch, err
+		return t.gateway.Create(ctx, request), batch
 	}
 	groups := t.groups
 	if len(groups) == 0 {
 		var err error
 		groups, err = dynamic.CreationGroups(request)
 		if err != nil {
-			return Lease{}, batch, err
+			return Failed(err), batch
 		}
 	}
 	for _, group := range groups {
@@ -230,40 +233,37 @@ func (t creationTarget) create(ctx context.Context, request Request, excluded []
 		}
 	}
 	if batch.allDeferred() {
-		return Lease{}, batch, nil
+		return LeaseResult{}, batch
 	}
-	lease, err := dynamic.CreateOn(ctx, request, batch.ready)
-	return lease, batch, err
+	return dynamic.CreateOn(ctx, request, batch.ready), batch
 }
 
 // Only terminal failures consume a candidate. A canceled read can be retried
 // by a surviving owner, but cancellation cannot resolve an uncertain write.
 func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gatewayResult, now time.Time) (Event, bool) {
-	err, candidate := result.err, result.gateway
-	uncertain := errors.Is(err, ErrCreationUnconfirmed)
-	canceledProbe := errors.Is(err, context.Canceled) && !uncertain
-	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, Error: err}
+	candidate := result.gateway
+	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, Error: result.Err}
 	if candidate.router.IsValid() {
 		event.GatewayID = candidate.router.String()
 	}
 	switch {
-	case r.gateway != nil:
-		event = r.failRenewal(err, now, a.config.OperationTimeout)
+	case result.oldGateway != nil:
+		event = r.failRenewal(result.LeaseResult, now, a.config.OperationTimeout)
 	case r.refreshPending:
 		r.creation.reset()
 		r.refreshPending = false
-	case !uncertain && !canceledProbe:
+	case result.Outstanding == nil && !result.interrupted:
 		r.creation.advance(candidate, result.batch.deferred)
 	}
 	if result.batch.allDeferred() {
 		event.Kind = "lease-creation-deferred"
 	}
-	if uncertain && !a.closed && key.endpoint.Generation > a.retiredThrough {
-		event.Kind, event.CreationHold = a.holds.record(key, candidate.router, now, r.request.Lifetime, err)
+	if result.Outstanding != nil && !a.closed && key.endpoint.Generation > a.retiredThrough {
+		event.Kind, event.CreationHold = a.holds.record(key, candidate.router, now, r.request.Lifetime, *result.Outstanding)
 	}
 	// Do not spin on a canceled probe. The maintenance tick will pick it
 	// up if demand survives. An independent fallback need not wait for it.
-	if result.oldGateway != nil || canceledProbe {
+	if result.oldGateway != nil || (result.interrupted && result.Outstanding == nil) {
 		return event, false
 	}
 	next, _ := a.operationDue(key, r, now)

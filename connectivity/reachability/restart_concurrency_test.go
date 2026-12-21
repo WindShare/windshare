@@ -25,24 +25,24 @@ func TestRestartCannotBeOverwrittenByInflightOldEpoch(t *testing.T) {
 					t.Error("missing restart ordering milestone")
 				}
 			}
-			oldResponse := func(request Request) (Lease, error) {
+			oldResponse := func(request Request) LeaseResult {
 				close(oldStarted)
 				wait(restarted)
-				return leaseAt(request, 100), nil
+				return Granted(leaseAt(request, 100))
 			}
 			g := &fakeGateway{
-				create: func(_ context.Context, request Request) (Lease, error) {
+				create: func(_ context.Context, request Request) LeaseResult {
 					if fresh {
-						return leaseAt(request, 1), nil
+						return Granted(leaseAt(request, 1))
 					}
 					if maintenance && request.Endpoint.Local.Port() == 4001 {
 						return oldResponse(request)
 					}
-					return leaseAt(request, 100), nil
+					return Granted(leaseAt(request, 100))
 				},
-				renew: func(_ context.Context, request Request, _ Lease) (Lease, error) {
+				renew: func(_ context.Context, request Request, _ Lease) LeaseResult {
 					if fresh {
-						return leaseAt(request, 1), nil
+						return Granted(leaseAt(request, 1))
 					}
 					if request.Endpoint.Local.Port() == 4001 {
 						return oldResponse(request)
@@ -50,7 +50,7 @@ func TestRestartCannotBeOverwrittenByInflightOldEpoch(t *testing.T) {
 					wait(oldStarted)
 					lease := leaseAt(request, 1)
 					lease.ServerRestarted = true
-					return lease, nil
+					return Granted(lease)
 				},
 			}
 			a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: 20 * time.Second, Observe: func(event Event) {

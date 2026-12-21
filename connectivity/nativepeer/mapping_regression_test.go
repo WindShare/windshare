@@ -16,10 +16,10 @@ import (
 
 type pinholeGateway struct{ mappedGateway }
 
-func (g *pinholeGateway) Create(_ context.Context, request reachability.Request) (reachability.Lease, error) {
-	return reachability.Lease{External: request.Endpoint.Local, Lifetime: time.Minute, GatewayID: "fake", ResourceID: "pinhole", Kind: "pcp"}, nil
+func (g *pinholeGateway) Create(_ context.Context, request reachability.Request) reachability.LeaseResult {
+	return reachability.Granted(reachability.Lease{External: request.Endpoint.Local, Lifetime: time.Minute, GatewayID: "fake", ResourceID: "pinhole", Kind: "pcp"})
 }
-func (g *pinholeGateway) Renew(ctx context.Context, request reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+func (g *pinholeGateway) Renew(ctx context.Context, request reachability.Request, _ reachability.Lease) reachability.LeaseResult {
 	return g.Create(ctx, request)
 }
 

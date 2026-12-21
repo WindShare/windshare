@@ -43,7 +43,7 @@ func TestDiagnosticPreservesSOAPFailureDuringCleanup(t *testing.T) {
 }
 
 func TestDiagnosticSeparatesRouterHoldFromRetry(t *testing.T) {
-	event := reachability.Event{Kind: "lease-creation-unconfirmed", GatewayID: "192.168.1.1", CreationHold: reachability.DefaultLeaseTTL}
+	event := reachability.Event{Kind: "lease-write-unconfirmed", GatewayID: "192.168.1.1", CreationHold: reachability.DefaultLeaseTTL}
 	detail := (Observation{Reachability: &event}).DiagnosticRecord().Payload().Get("reachability")
 	if detail.Get("gateway_id").Text() != event.GatewayID || detail.Get("creation_hold_ms").Uint() != uint64(event.CreationHold.Milliseconds()) || detail.Get("retry_after_ms").Uint() != 0 {
 		t.Fatal("a router exclusion must not advertise a scheduled retry", detail)

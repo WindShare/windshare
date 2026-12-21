@@ -22,10 +22,10 @@ import (
 
 type mappedGateway struct{ deletes atomic.Int32 }
 
-func (g *mappedGateway) Create(_ context.Context, request reachability.Request) (reachability.Lease, error) {
-	return reachability.Lease{External: netip.MustParseAddrPort("8.8.8.8:4242"), Lifetime: time.Minute, GatewayID: "fake", ResourceID: "mapping", Kind: "pcp"}, nil
+func (g *mappedGateway) Create(_ context.Context, request reachability.Request) reachability.LeaseResult {
+	return reachability.Granted(reachability.Lease{External: netip.MustParseAddrPort("8.8.8.8:4242"), Lifetime: time.Minute, GatewayID: "fake", ResourceID: "mapping", Kind: "pcp"})
 }
-func (g *mappedGateway) Renew(ctx context.Context, request reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+func (g *mappedGateway) Renew(ctx context.Context, request reachability.Request, _ reachability.Lease) reachability.LeaseResult {
 	return g.Create(ctx, request)
 }
 func (g *mappedGateway) Delete(context.Context, reachability.Request, reachability.Lease) error {
@@ -564,7 +564,7 @@ func newBlockingGateway() *blockingGateway {
 
 func (g *blockingGateway) unblockAll() { g.unblock.Do(func() { close(g.release) }) }
 
-func (g *blockingGateway) Create(ctx context.Context, _ reachability.Request) (reachability.Lease, error) {
+func (g *blockingGateway) Create(ctx context.Context, _ reachability.Request) reachability.LeaseResult {
 	g.enter.Do(func() { close(g.entered) })
 	<-ctx.Done()
 	select {
@@ -572,10 +572,10 @@ func (g *blockingGateway) Create(ctx context.Context, _ reachability.Request) (r
 	default:
 	}
 	<-g.release
-	return reachability.Lease{}, ctx.Err()
+	return reachability.Failed(ctx.Err())
 }
 
-func (g *blockingGateway) Renew(ctx context.Context, request reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+func (g *blockingGateway) Renew(ctx context.Context, request reachability.Request, _ reachability.Lease) reachability.LeaseResult {
 	return g.Create(ctx, request)
 }
 

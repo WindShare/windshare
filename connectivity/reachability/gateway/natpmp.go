@@ -19,26 +19,25 @@ type pmpToken struct{ Epoch uint32 }
 
 func (p *NATPMP) CreationRouter() netip.Addr { return p.Server.Addr() }
 
-func (p *NATPMP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
+func (p *NATPMP) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	return p.mapping(ctx, request, r.Lease{}, leaseMapping)
 }
-func (p *NATPMP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
+func (p *NATPMP) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
 	return p.mapping(ctx, request, lease, leaseMapping)
 }
 func (p *NATPMP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
-	_, err := p.mapping(ctx, request, lease, deleteMapping)
-	return err
+	return p.mapping(ctx, request, lease, deleteMapping).Err
 }
-func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) (r.Lease, error) {
+func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) r.LeaseResult {
 	if err := ctx.Err(); err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	seconds, err := op.lifetimeSeconds(request.Lifetime)
 	if err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	if request.Endpoint.Egress != p.Egress || !request.Endpoint.Local.Addr().Is4() || request.Scope.Remote.IsValid() || !p.Server.Addr().Is4() {
-		return r.Lease{}, r.ErrUnavailable
+		return r.Failed(r.ErrUnavailable)
 	}
 	exchange := p.Exchange
 	if exchange == nil {
@@ -49,15 +48,15 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	if op == leaseMapping {
 		response, err := exchange(ctx, request.Endpoint.Local.Addr(), p.Server, []byte{0, 0})
 		if err != nil {
-			return r.Lease{}, err
+			return r.Failed(err)
 		}
 		if err = validatePMP(response, 128, 12); err != nil {
-			return r.Lease{}, err
+			return r.Failed(err)
 		}
 		externalIP = netip.AddrFrom4([4]byte(response[8:12]))
 		publicEpoch = binary.BigEndian.Uint32(response[4:8])
 		if !r.PublicAddress(externalIP) {
-			return r.Lease{}, r.ErrInvalidResponse
+			return r.Failed(r.ErrInvalidResponse)
 		}
 	}
 	opcode := byte(1)
@@ -76,38 +75,38 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	}
 	binary.BigEndian.PutUint32(body[8:12], seconds)
 	if err := ctx.Err(); err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	response, err := exchange(ctx, request.Endpoint.Local.Addr(), p.Server, body)
 	if err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	if err = validatePMP(response, opcode+128, 16); err != nil {
-		return r.Lease{}, err
+		return r.Failed(err)
 	}
 	if binary.BigEndian.Uint16(response[8:10]) != request.Endpoint.Local.Port() {
-		return r.Lease{}, r.ErrInvalidResponse
+		return r.Failed(r.ErrInvalidResponse)
 	}
 	lifetime := time.Duration(binary.BigEndian.Uint32(response[12:16])) * time.Second
 	if op == deleteMapping {
 		if lifetime != 0 {
-			return r.Lease{}, r.ErrInvalidResponse
+			return r.Failed(r.ErrInvalidResponse)
 		}
-		return r.Lease{}, nil
+		return r.LeaseResult{}
 	}
 	epoch := binary.BigEndian.Uint32(response[4:8])
 	previousToken, _ := previous.Token.(pmpToken)
 	if epoch < publicEpoch {
-		return r.Lease{}, fmt.Errorf("%w: %w: NAT-PMP server epoch reset", r.ErrLeaseLost, r.ErrUnavailable)
+		return r.Lost(fmt.Errorf("%w: %w: NAT-PMP server epoch reset", r.ErrLeaseLost, r.ErrUnavailable))
 	}
 	external := netip.AddrPortFrom(externalIP, binary.BigEndian.Uint16(response[10:12]))
 	if external.Port() == 0 || lifetime <= 0 || lifetime > request.Lifetime {
 		if lifetime > 0 {
-			return r.Lease{}, revokeInvalid(ctx, p, request, r.Lease{External: external, Token: pmpToken{Epoch: epoch}})
+			return r.Lost(revokeInvalid(ctx, p, request, r.Lease{External: external, Token: pmpToken{Epoch: epoch}}))
 		}
-		return r.Lease{}, fmt.Errorf("%w: %w", r.ErrLeaseLost, r.ErrInvalidResponse)
+		return r.Lost(fmt.Errorf("%w: %w", r.ErrLeaseLost, r.ErrInvalidResponse))
 	}
-	return r.Lease{External: external, Lifetime: lifetime, GatewayID: p.Server.String(), ResourceID: fmt.Sprintf("pmp:%d:%d", request.Endpoint.Protocol, request.Endpoint.Local.Port()), Kind: "ipv4-mapping", Token: pmpToken{Epoch: epoch}, ServerEpoch: epoch, ServerRestarted: previousToken.Epoch > 0 && epoch < previousToken.Epoch}, nil
+	return r.Granted(r.Lease{External: external, Lifetime: lifetime, GatewayID: p.Server.String(), ResourceID: fmt.Sprintf("pmp:%d:%d", request.Endpoint.Protocol, request.Endpoint.Local.Port()), Kind: "ipv4-mapping", Token: pmpToken{Epoch: epoch}, ServerEpoch: epoch, ServerRestarted: previousToken.Epoch > 0 && epoch < previousToken.Epoch})
 }
 func validatePMP(response []byte, opcode byte, length int) error {
 	if len(response) != length || response[0] != 0 || response[1] != opcode {

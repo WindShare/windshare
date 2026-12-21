@@ -55,18 +55,20 @@ func TestAutomaticUPnPLifecycleAndValidation(t *testing.T) {
 	}
 	req := request()
 	req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
-	lease, err := auto.Create(context.Background(), req)
+	leaseResult := auto.Create(context.Background(), req)
+	lease, err := leaseResult.Lease, leaseResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err = auto.Renew(context.Background(), req, lease)
+	leaseResult = auto.Renew(context.Background(), req, lease)
+	lease, err = leaseResult.Lease, leaseResult.Err
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = auto.Delete(context.Background(), req, lease); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = auto.Renew(context.Background(), req, r.Lease{}); err == nil {
+	if err = auto.Renew(context.Background(), req, r.Lease{}).Err; err == nil {
 		t.Fatal("invalid token")
 	}
 	if err = auto.Delete(context.Background(), req, r.Lease{}); err == nil {
@@ -76,11 +78,11 @@ func TestAutomaticUPnPLifecycleAndValidation(t *testing.T) {
 	auto.discover = func(context.Context, upnpRoute, func([]Service) bool) error {
 		return errors.New("discovery")
 	}
-	if _, err = auto.Create(context.Background(), req); err == nil {
+	if err = auto.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("discovery failure")
 	}
 	auto.Egress = "other"
-	if _, err = auto.Create(context.Background(), req); err == nil {
+	if err = auto.Create(context.Background(), req).Err; err == nil {
 		t.Fatal("egress")
 	}
 	if err = discoverUPnP(context.Background(), upnpRoute{local: netip.MustParseAddr("::1"), gateway: auto.Gateway}, nil); err == nil {
