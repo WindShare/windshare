@@ -13,15 +13,13 @@ import (
 
 func TestConflictingPortNeedsConfirmedVacancy(t *testing.T) {
 	for _, tc := range []struct {
-		name, duration                               string
-		renew, lostReply, reject, resume, closeEarly bool
+		name, duration           string
+		renew, lostReply, resume bool
 	}{
 		{name: "acknowledged creation", duration: "1"},
 		{name: "lost reply", duration: "0", lostReply: true},
 		{name: "resumed transfer", duration: "3600", lostReply: true, resume: true},
 		{name: "renewal", duration: "invalid", renew: true},
-		{name: "rejected renewal", renew: true, reject: true},
-		{name: "close after rejected renewal", renew: true, reject: true, closeEarly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Unix(1000, 0)
@@ -36,9 +34,6 @@ func TestConflictingPortNeedsConfirmedVacancy(t *testing.T) {
 				if conflict {
 					switch action {
 					case "AddPortMapping":
-						if tc.reject {
-							return soapFailure("718"), nil
-						}
 						if tc.lostReply {
 							return nil, io.ErrUnexpectedEOF
 						}
@@ -77,13 +72,6 @@ func TestConflictingPortNeedsConfirmedVacancy(t *testing.T) {
 				t.Fatal("retained or revoked another listener", actions, a.Facts())
 			}
 			actions = nil
-			if tc.closeEarly {
-				a.Close(t.Context())
-				if len(actions) != 0 {
-					t.Fatal("closed a lost mapping", actions)
-				}
-				return
-			}
 			observed := now
 			if tc.resume {
 				a.Withdraw(d.ID)
@@ -110,6 +98,144 @@ func TestConflictingPortNeedsConfirmedVacancy(t *testing.T) {
 				t.Fatal("unexpected recovery", actions, a.Facts())
 			}
 		})
+	}
+}
+
+// A renewal only addresses the live grant. Recovery happens during a later
+// creation pass, under the same demand and retry limits as an initial mapping.
+func TestRenewalConflictRecovery(t *testing.T) {
+	for _, mode := range []string{"active", "resume", "close", "prior timeout", "same port required"} {
+		t.Run(mode, func(t *testing.T) {
+			var grants, reads, probes, deletes int
+			var lost, vacant, confirmed, timedOut bool
+			var alternate, installed string
+			g := conflictGateway(func(req *http.Request) (*http.Response, error) {
+				action, args := readSOAPRequest(t, req)
+				port := args["NewExternalPort"]
+				switch action {
+				case "GetExternalIPAddress":
+					probes++
+				case "GetSpecificPortMappingEntry":
+					if port == installed {
+						return successfulMapping(req), nil
+					}
+					if port == "4000" {
+						reads++
+						if !vacant {
+							return foreignMapping(), nil
+						}
+						confirmed = true
+					} else {
+						alternate = port
+					}
+					return soapFailure("714"), nil
+				case "AddPortMapping":
+					if port == "4000" {
+						if installed == port {
+							if mode == "prior timeout" && !timedOut {
+								timedOut = true
+								return nil, io.ErrUnexpectedEOF
+							}
+							lost, installed = true, ""
+							return soapFailure("718"), nil
+						}
+						if lost && !confirmed {
+							t.Error("retried occupied port without confirming vacancy")
+						}
+					} else {
+						if port != alternate {
+							t.Error("alternate was not checked", port)
+						}
+						if mode == "same port required" {
+							return soapFailure("724"), nil
+						}
+					}
+					grants++
+					installed = port
+				case "DeletePortMapping":
+					if port != installed || (port == "4000" && !confirmed) {
+						t.Errorf("removed unowned mapping %s", port)
+					}
+					deletes++
+				}
+				return successfulMapping(req), nil
+			}, service(WANIPv1))
+			d := newConflictDownload(t, g)
+			d.step(r.DefaultLeaseTTL / 2)
+			firstRenewal := d.now
+			if mode == "prior timeout" {
+				if !timedOut || len(d.a.Facts()) != 1 {
+					t.Fatal("lost a live grant on timeout")
+				}
+				d.step(r.DefaultOperationTimeout)
+			}
+			if !lost || len(d.a.Facts()) != 0 || alternate != "" || deletes != 0 || probes != 1 {
+				t.Fatal("renewal advertised, replaced or removed a lost grant", d.a.Facts(), alternate, deletes, probes)
+			}
+			switch mode {
+			case "close":
+				d.a.Close(t.Context())
+				if deletes != 0 || reads != 0 || probes != 1 {
+					t.Fatal("shutdown touched a disputed mapping")
+				}
+				return
+			case "resume":
+				d.resume()
+			case "prior timeout":
+				d.resume()
+				d.step(firstRenewal.Add(r.DefaultLeaseTTL - time.Nanosecond).Sub(d.now))
+				if probes != 1 || reads != 0 || grants != 1 {
+					t.Fatal("a later refusal erased an earlier possible write", probes, reads, grants)
+				}
+				d.step(time.Nanosecond)
+			default:
+				d.step(0)
+			}
+			if alternate == "" || reads != 0 || probes != 2 || deletes != 0 {
+				t.Fatal("expected a single fresh reservation without touching the old port", alternate, reads, probes, deletes)
+			}
+			if mode == "same port required" {
+				vacant = true
+				if len(d.a.Facts()) != 0 || !d.step(r.DefaultLeaseTTL) || !confirmed || grants != 1 {
+					t.Fatal("expected a vacancy check before returning to the preferred port")
+				}
+				d.step(0)
+			}
+			if facts := d.a.Facts(); grants != 2 || len(facts) != 1 || (facts[0].External.Port() == 4000) != confirmed {
+				t.Fatal("wrong recovered mapping", grants, facts)
+			}
+		})
+	}
+}
+
+func TestRenewalConflictExcludesAssignedPort(t *testing.T) {
+	const assigned = "53535"
+	var allocations, renewals int
+	g := conflictGateway(func(req *http.Request) (*http.Response, error) {
+		action, args := readSOAPRequest(t, req)
+		port := args["NewExternalPort"]
+		switch action {
+		case "AddAnyPortMapping":
+			allocations++
+			// The IGD can ignore the suggestion and return the same port again.
+			return soapReply(req, "<NewReservedPort>"+assigned+"</NewReservedPort>"), nil
+		case "AddPortMapping":
+			if port == assigned {
+				renewals++
+				return soapFailure("718"), nil
+			}
+		case "DeletePortMapping":
+			if port == assigned {
+				t.Error("deleted the port lost at renewal")
+			}
+		}
+		return successfulMapping(req), nil
+	}, service(WANIPv2))
+	d := newConflictDownload(t, g)
+	d.step(r.DefaultLeaseTTL / 2)
+	d.resume()
+	if facts := d.a.Facts(); len(facts) != 1 || facts[0].External.Port() != d.demand.Endpoint.Local.Port() || allocations != 1 || renewals != 1 {
+		t.Fatal("expected the unaffected preferred port", facts, allocations, renewals)
 	}
 }
 

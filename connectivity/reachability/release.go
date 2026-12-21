@@ -54,19 +54,31 @@ func (a *Authority) releaseLease(ctx context.Context, key resourceKey, r *resour
 // The discovery catalog can change before release. Keep the responder
 // and its aliases with the longest possible lifetime of the original rule.
 type mappingRecord struct {
-	routers RouterGroup
-	hold    creationHold
+	routers    RouterGroup
+	grantUntil time.Time
+	pending    *creationHold
+}
+
+// A new observation can extend the possible lifetime, never shorten it.
+// Permanent observations keep their exact vacancy check.
+func (h creationHold) outlasts(until time.Time) bool {
+	return !until.IsZero() && (h.expires.IsZero() || h.expires.After(until))
 }
 
 func (m *mappingRecord) observe(group RouterGroup, hold creationHold) {
 	if len(group) > 0 {
 		m.routers = group
 	}
-	// Permanent observations have no deadline and retain their vacancy check.
-	until := m.hold.expires
-	if !until.IsZero() && (hold.expires.IsZero() || hold.expires.After(until)) {
-		m.hold = hold
+	if m.pending == nil || hold.outlasts(m.pending.expires) {
+		m.pending = &hold
 	}
+}
+
+func (m mappingRecord) hold() creationHold {
+	if m.pending != nil && m.pending.outlasts(m.grantUntil) {
+		return *m.pending
+	}
+	return creationHold{expires: m.grantUntil}
 }
 
 // Caller holds a.mu. Evidence survives the handle without retaining the active
@@ -75,7 +87,7 @@ func (a *Authority) preserveMapping(key resourceKey, mapping mappingRecord, now 
 	if a.closed || key.endpoint.Generation <= a.retiredThrough {
 		return 0
 	}
-	hold := mapping.hold
+	hold := mapping.hold()
 	if !hold.expires.IsZero() && !hold.expires.After(now) {
 		return 0
 	}

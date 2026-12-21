@@ -123,7 +123,7 @@ func (u *Client) addMapping(ctx context.Context, request r.Request, action strin
 	}
 }
 
-// Selection is serial across WANs. Each explicit refusal belongs to the
+// Selection is serial across WANs. Each occupied port belongs to the
 // operation even when a later write succeeds, times out, or is canceled.
 type reservationPlan struct {
 	request  r.Request
@@ -132,14 +132,29 @@ type reservationPlan struct {
 
 var errPortExcluded = fmt.Errorf("%w: UPnP external port previously rejected", r.ErrUnavailable)
 
+func (u *Client) rejectedPort(request r.Request, port uint16) r.PortRejection {
+	return r.PortRejection{
+		ServicePort: r.ServicePort{ServiceID: u.Service.URL, ExternalPort: port},
+		CheckAbsent: u.checkVacancy(request, port),
+	}
+}
+
 func (p *reservationPlan) reject(u *Client, port uint16) {
 	if len(p.rejected) == 0 {
 		// The caller can reuse its snapshot for concurrent operations.
 		p.request.ExcludedPorts = slices.Clip(p.request.ExcludedPorts)
 	}
-	target := r.ServicePort{ServiceID: u.Service.URL, ExternalPort: port}
-	p.rejected = append(p.rejected, r.PortRejection{ServicePort: target, CheckAbsent: u.checkVacancy(p.request, port)})
-	p.request.ExcludedPorts = append(p.request.ExcludedPorts, target)
+	rejected := u.rejectedPort(p.request, port)
+	p.rejected = append(p.rejected, rejected)
+	p.request.ExcludedPorts = append(p.request.ExcludedPorts, rejected.ServicePort)
+}
+
+// AddAnyPortMapping accepts a suggestion but cannot exclude ports. A fixed
+// request still lets this WAN map the listener when its preferred port is free.
+func (s Service) canUseAddAny(request r.Request) bool {
+	return s.Type == WANIPv2 && !slices.ContainsFunc(request.ExcludedPorts, func(port r.ServicePort) bool {
+		return port.AppliesTo(s.URL)
+	})
 }
 
 func (u *Client) reservePort(ctx context.Context, plan *reservationPlan) (mappingWrite, writeOutcome) {
@@ -148,7 +163,7 @@ func (u *Client) reservePort(ctx context.Context, plan *reservationPlan) (mappin
 	if request.PortExcluded(u.Service.URL, port) {
 		return u.reserveAlternate(ctx, plan, errPortExcluded)
 	}
-	if u.Service.Type == WANIPv2 {
+	if u.Service.canUseAddAny(request) {
 		write := u.addMapping(ctx, request, "AddAnyPortMapping", port)
 		if !shouldFallbackToFixedPort(write.err) {
 			return write, classifyWrite(write.err)
@@ -173,6 +188,10 @@ func (u *Client) reserveAlternate(ctx context.Context, plan *reservationPlan, co
 		return mappingWrite{err: conflict}, writeRejected
 	}
 	_, lookupErr := u.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, alternate))
+	if lookupErr == nil {
+		// Another listener may later prefer this port, even if this demand just ended.
+		plan.reject(u, alternate)
+	}
 	if ctx.Err() != nil {
 		// The vacancy probe was interrupted before any alternate write was sent.
 		return mappingWrite{err: ctx.Err()}, writeNotSent

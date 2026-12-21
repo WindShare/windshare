@@ -22,17 +22,18 @@ func foreignMapping() *http.Response {
 
 func TestUPnPAlternateRequiresConfirmedVacancy(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		lookup func() (*http.Response, error)
+		name           string
+		lookup         func() (*http.Response, error)
+		wantRejections int
 	}{
-		{"another local listener", func() (*http.Response, error) { return foreignMapping(), nil }},
-		{"unknown", func() (*http.Response, error) { return nil, io.ErrUnexpectedEOF }},
-		{"denied", func() (*http.Response, error) { return soapFailure("606"), nil }},
+		{"another local listener", func() (*http.Response, error) { return foreignMapping(), nil }, 2},
+		{"unknown", func() (*http.Response, error) { return nil, io.ErrUnexpectedEOF }, 1},
+		{"denied", func() (*http.Response, error) { return soapFailure("606"), nil }, 1},
 		{"contradictory status", func() (*http.Response, error) {
 			resp := soapFailure("714")
 			resp.StatusCode = http.StatusOK
 			return resp, nil
-		}},
+		}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var actions []string
@@ -54,7 +55,11 @@ func TestUPnPAlternateRequiresConfirmedVacancy(t *testing.T) {
 					return nil, nil
 				}
 			}}
-			err := client.Create(t.Context(), request()).Err
+			result := client.Create(t.Context(), request())
+			if len(result.RejectedPorts) != tc.wantRejections || result.Outstanding != nil {
+				t.Fatal("probe confused occupation, read failure or pending write", result)
+			}
+			err := result.Err
 			if err == nil || !slices.Equal(actions, []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}) {
 				t.Fatal(actions, err)
 			}

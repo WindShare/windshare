@@ -51,14 +51,14 @@ type ServicePort struct {
 	ExternalPort uint16
 }
 
-// A rejected reservation never acquired a handle. Other reservations, even
-// a successful one in the same operation, cannot prove this port is free.
+// A refusal or an occupied entry rules out one service port. Neither
+// authorizes a delete or implies an in-flight write to the same resource.
 type PortRejection struct {
 	ServicePort
 	CheckAbsent MappingCheck
 }
 
-// PortConflict disputes ownership of a mapping we wrote or tried to renew.
+// PortConflict means a write and its readback disagree on the target.
 // Reusing the resource itself is unsafe until the original entry is gone.
 type PortConflict struct {
 	ExternalPort uint16

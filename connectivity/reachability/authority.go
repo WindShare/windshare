@@ -374,7 +374,9 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 	default:
 		result.LeaseResult, result.batch = target.create(operation, r.request, excluded)
 		if len(result.RejectedPorts) > 0 {
-			a.retainRejections(r.request, result)
+			a.mu.Lock()
+			a.retainRejections(resourceKey{r.request.Endpoint, r.request.Scope}, result, a.config.Now())
+			a.mu.Unlock()
 			for _, rejected := range result.RejectedPorts {
 				a.emit(Event{Kind: "lease-port-rejected", Endpoint: r.request.Endpoint, Scope: r.request.Scope,
 					GatewayID: gateway.router.String(), ExternalPort: rejected.ExternalPort})

@@ -1,5 +1,7 @@
 package reachability
 
+import "time"
+
 // An empty service identifies a router-wide dispute or a protocol that
 // cannot choose a WAN. Neither can establish independent port ownership.
 func (port ServicePort) AppliesTo(serviceID string) bool {
@@ -43,16 +45,14 @@ func (records routerHolds) rejected(key resourceKey, port ServicePort) bool {
 	return false
 }
 
-// Rejections survive fallback, even if its lease is granted or rolled back.
-func (a *Authority) retainRejections(request Request, result gatewayResult) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed || request.Endpoint.Generation <= a.retiredThrough {
+// Caller holds a.mu. A renewal retires its handle under the same lock.
+// Creation must keep rejections even if a later grant needs rollback.
+func (a *Authority) retainRejections(key resourceKey, result gatewayResult, now time.Time) {
+	if a.closed || key.endpoint.Generation <= a.retiredThrough {
 		return
 	}
-	key := resourceKey{endpoint: request.Endpoint, scope: request.Scope}
 	group := result.routers()
-	after := a.config.Now().Add(request.Lifetime)
+	after := now.Add(a.config.LeaseTTL)
 	for _, rejected := range result.RejectedPorts {
 		target := holdKey{resourceKey: key, ServicePort: rejected.ServicePort}
 		a.holds.put(target, group, creationHold{checkAfter: after, checkAbsent: rejected.CheckAbsent, rejectedBy: result.gateway})

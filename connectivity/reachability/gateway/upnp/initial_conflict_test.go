@@ -103,6 +103,7 @@ func TestInitialConflictPreservesAlternateOnResume(t *testing.T) {
 					}
 					if port != installed {
 						if fault == "occupied" {
+							rejected = port
 							return foreignMapping(), nil
 						}
 						return soapFailure("714"), nil
@@ -133,7 +134,7 @@ func TestInitialConflictPreservesAlternateOnResume(t *testing.T) {
 				t.Fatalf("preferred=%d checks=%d suggestions=%d grants=%d deletes=%d facts=%v", preferred, checks, suggestions, grants, deletes, d.a.Facts())
 			}
 			if rejected != "" {
-				// A new listener can prefer the port whose alternate write raced another client.
+				// A new listener can prefer the port that was occupied during the probe or the write.
 				port, err := strconv.ParseUint(rejected, 10, 16)
 				if err != nil {
 					t.Fatal(err)

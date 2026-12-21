@@ -32,7 +32,7 @@ func (result gatewayResult) confirmedTerm(received time.Time) *leaseTerm {
 	return &leaseTerm{
 		gateway: result.gateway, lease: result.Lease,
 		expires: result.issued.Add(lifetime),
-		mapping: mappingRecord{routers: result.routers(), hold: creationHold{expires: received.Add(lifetime)}},
+		mapping: mappingRecord{routers: result.routers(), grantUntil: received.Add(lifetime)},
 		renewal: renewalPlan{at: result.issued.Add(lifetime / 2)},
 	}
 }
@@ -58,7 +58,7 @@ func (t *leaseTerm) canRenew(now time.Time) bool {
 // evidence are gone, but the protocol identity can recover the same MAP.
 func (t *leaseTerm) invalidate(now time.Time) {
 	t.expires = now
-	t.mapping.hold = creationHold{expires: now}
+	t.mapping = mappingRecord{routers: t.mapping.routers, grantUntil: now}
 	t.renewal = renewalPlan{at: now}
 }
 
@@ -112,12 +112,21 @@ func (a *Authority) failRenewal(key resourceKey, r *resource, result gatewayResu
 	term := r.term
 	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, GatewayID: term.lease.GatewayID, Error: result.Err}
 	if result.Status == LeaseLost {
+		if len(result.RejectedPorts) > 0 {
+			// Refusing the port ends the grant. A previous unanswered renewal
+			// could still arrive, so its original deadline survives separately.
+			a.retainRejections(key, result, now)
+			event.Kind = "lease-port-rejected"
+			event.ExternalPort = term.lease.External.Port()
+			term.mapping.grantUntil = now
+			event.CreationHold = a.preserveMapping(key, term.mapping, now)
+		}
 		a.retainConstraints(key, result, now, &event)
 		return r.endFailedTerm(r.groupRecovery(result.routers()), event)
 	}
 	if evidence := result.Outstanding; evidence != nil {
 		term.mapping.observe(result.Router.Group, evidence.hold(now, r.request.Lifetime))
-		event.CreationHold = max(0, term.mapping.hold.expires.Sub(now))
+		event.CreationHold = max(0, term.mapping.hold().expires.Sub(now))
 	}
 	// A MAP may reuse its stable identity once after expiry. Failure ends
 	// this term even when the reply did not settle the last write.

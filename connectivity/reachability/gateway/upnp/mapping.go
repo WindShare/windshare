@@ -69,10 +69,10 @@ func (u *Client) install(ctx context.Context, plan *reservationPlan, external ne
 func (u *Client) renewMapping(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
 	write := u.addMapping(ctx, request, "AddPortMapping", lease.External.Port())
 	if isPortConflictFault(write.err) {
-		// A rejected renewal can mean the port has changed hands. Even
-		// cleanup using the old handle could now remove another listener.
+		// The IGD refused this write. Retire the old handle immediately,
+		// but only exclude the assigned port from the next creation pass.
 		result := r.Lost(errors.Join(write.err, r.ErrLeaseLost))
-		result.DisputedPort = u.portConflict(request, write.port)
+		result.RejectedPorts = []r.PortRejection{u.rejectedPort(request, write.port)}
 		return result
 	}
 	if write.err != nil {
