@@ -235,6 +235,80 @@ func TestPermanentMappingReadbackIsBoundedByDemand(t *testing.T) {
 	}
 }
 
+func TestPermanentMappingRecoveryStopsAfterRepeatedLostRollback(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var installed, healthy bool
+	var writes, deletes, checks int
+	client := &Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+		action, _ := readSOAPRequest(t, req)
+		switch action {
+		case "AddPortMapping":
+			writes++
+			installed = true
+		case "GetSpecificPortMappingEntry":
+			if !installed {
+				checks++
+				return soapFailure("714"), nil
+			}
+			if !healthy {
+				return installedMapping("0"), nil
+			}
+		case "DeletePortMapping":
+			deletes++
+			installed = false
+			if !healthy {
+				// The gateway applies every rollback but loses its response.
+				return nil, io.ErrUnexpectedEOF
+			}
+		}
+		return successfulMapping(req), nil
+	}}
+	a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: []r.Gateway{client}})
+	defer a.Close(t.Context())
+	d := r.Demand{ID: "download", Endpoint: request().Endpoint, Content: true}
+	step := func(elapsed time.Duration) {
+		t.Helper()
+		now = now.Add(elapsed)
+		d.Until = now.Add(r.DefaultDemandTTL)
+		if err := a.SetDemand(d); err != nil {
+			t.Fatal(err)
+		}
+		if a.Reconcile(t.Context(), nil).FallbackPending {
+			a.Reconcile(t.Context(), nil)
+		}
+	}
+	step(0)
+	step(r.DefaultHeadStart)
+	const heartbeat = r.DefaultDemandTTL / 2
+	for elapsed := time.Duration(0); elapsed < 20*time.Minute; elapsed += heartbeat {
+		a.RefreshUnavailable()
+		step(heartbeat)
+	}
+	if writes != 2 || deletes != 2 || checks != 1 || len(a.Facts()) != 0 {
+		t.Fatalf("continuous demand replayed failed recovery: writes=%d deletes=%d checks=%d", writes, deletes, checks)
+	}
+
+	// A new owner during grace still shares the old resource and budget.
+	a.Withdraw(d.ID)
+	a.Reconcile(t.Context(), nil)
+	d.ID = "replacement"
+	step(time.Second)
+	if checks != 1 || writes != 2 {
+		t.Fatal("grace handoff replenished recovery", checks, writes)
+	}
+	a.Withdraw(d.ID)
+	a.Reconcile(t.Context(), nil)
+	now = now.Add(r.DefaultGrace)
+	a.Reconcile(t.Context(), nil)
+	healthy = true
+	d.ID = "later"
+	step(0)
+	step(r.DefaultHeadStart)
+	if checks != 2 || writes != 3 || len(a.Facts()) != 1 {
+		t.Fatal("later demand failed to verify absence and recover", checks, writes, a.Facts())
+	}
+}
+
 func TestRollbackMustProveAbsenceToDiscardLifetime(t *testing.T) {
 	for _, tc := range []struct {
 		name, code string

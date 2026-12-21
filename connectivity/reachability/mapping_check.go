@@ -5,34 +5,37 @@ import (
 	"time"
 )
 
+// An unresolved rule gets one read and one more on a later resource.
+const maxChecksPerMapping = 2
+
 type creationHold struct {
 	expires time.Time
 	// Only a permanent rule at a known location can be rechecked.
 	checkAbsent MappingCheck
 	checkAfter  time.Time
-	checkedAt   time.Time
+	checks      uint8
 }
 
-// Allow one read at the point a blind retry would have happened. Reserve
-// one more for a later demand after the original resource was released.
-// Neither maintenance ticks nor discovery refreshes replenish this budget.
+// A confirmed absence clears the hold, but a failed replacement can install
+// another permanent rule. Charge the resource as well so that cycle cannot
+// repeat on the same router until a lease succeeds or the resource is released.
 func (holds creationHolds) nextCheck(key resourceKey, r *resource, now time.Time) (netip.Addr, MappingCheck) {
 	if r.gateway != nil || now.Before(r.creation.startAt) {
 		return netip.Addr{}, nil
 	}
 	for router, records := range holds {
 		hold := records[key]
-		if hold.checkAbsent == nil || now.Before(hold.checkAfter) {
+		if hold.checkAbsent == nil || now.Before(hold.checkAfter) || r.checkedRouters[router] {
 			continue
 		}
+		if r.checkedRouters == nil {
+			r.checkedRouters = make(map[netip.Addr]bool)
+		}
+		r.checkedRouters[router] = true
 		check := hold.checkAbsent
-		switch {
-		case hold.checkedAt.IsZero():
-			hold.checkedAt = now
-		case r.creation.startAt.After(hold.checkedAt):
+		hold.checks++
+		if hold.checks == maxChecksPerMapping {
 			hold.checkAbsent = nil
-		default:
-			continue
 		}
 		records[key] = hold
 		return router, check

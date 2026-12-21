@@ -16,6 +16,7 @@ type resourceKey struct {
 type resource struct {
 	request        Request
 	creation       creationPlan
+	checkedRouters map[netip.Addr]bool
 	graceUntil     time.Time
 	refreshPending bool
 	restarts       map[string]uint32
@@ -385,6 +386,9 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 	if lease.ServerRestarted {
 		a.invalidateRestartedLeases(key, r, lease, now)
 	}
+	// A confirmed lease ends this router's recovery episode. An independent
+	// fallback must not replenish the failing router's budget.
+	delete(r.checkedRouters, gateway.router)
 	r.refreshPending = false
 	r.gateway = gateway
 	r.lease = lease
