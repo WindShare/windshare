@@ -6,9 +6,11 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"sync"
 	"time"
 
@@ -72,12 +74,13 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 	// the consumer has selected a service and stopped reading.
 	locations := make(chan string, maxDescriptionURLs)
 	results := make(chan descriptionResult, maxDescriptionURLs)
-	var scanErr, last error
+	var scanErr error
 	workers.Go(func() {
 		scanErr = scanLocations(work, conn, route.gateway, locations)
 		close(locations)
 	})
-	pending := 0
+	var pending, fetched, unsupported int
+	var failures []error
 	for locations != nil || pending > 0 {
 		select {
 		case <-ctx.Done():
@@ -88,20 +91,30 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 				continue
 			}
 			pending++
+			fetched++
 			workers.Go(func() {
 				services, err := route.description(work, location, do)
 				results <- descriptionResult{services, err}
 			})
 		case result := <-results:
 			pending--
-			if result.err != nil {
-				last = result.err
-			} else if len(result.services) != 0 && ctx.Err() == nil && publish(result.services) {
+			switch {
+			case result.err != nil:
+				failures = append(failures, result.err)
+			case len(result.services) == 0:
+				unsupported++
+			case ctx.Err() == nil && publish(result.services):
 				return nil
 			}
 		}
 	}
-	return cmp.Or(ctx.Err(), last, scanErr, r.ErrUnavailable)
+	if ctx.Err() != nil || fetched == 0 {
+		return cmp.Or(ctx.Err(), scanErr, r.ErrUnavailable)
+	}
+	// Concurrent completions have no meaningful last error. Preserve all
+	// bounded failures so a later 404 cannot obscure an invalid description.
+	cause := cmp.Or(errors.Join(failures...), scanErr, r.ErrUnavailable)
+	return fmt.Errorf("UPnP discovery (descriptions=%d failed=%d unsupported=%d): %w", fetched, len(failures), unsupported, cause)
 }
 
 // Both targets and the one retransmission share the same MX window, reply
@@ -194,11 +207,15 @@ func (route upnpRoute) description(ctx context.Context, location string, do HTTP
 	}
 	response, err := do(req)
 	if err != nil {
+		// Description URLs come from the network and can carry private query data.
+		if requestErr, ok := errors.AsType[*url.Error](err); ok {
+			return nil, requestErr.Err
+		}
 		return nil, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, r.ErrUnavailable
+		return nil, fmt.Errorf("UPnP description HTTP %d: %w", response.StatusCode, r.ErrUnavailable)
 	}
 	return ParseDescription(response.Body, location, route.gateway, route.egress)
 }

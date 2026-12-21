@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -127,6 +129,60 @@ func TestSSDPRetransmissionAndLocationTrust(t *testing.T) {
 			t.Fatal(gets, published)
 		}
 	})
+}
+
+func TestSSDPDescriptionRecoveryOnLoopback(t *testing.T) {
+	var missing atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/missing":
+			missing.Add(1)
+			// A valid-looking body cannot turn a failed GET into a candidate.
+			w.WriteHeader(http.StatusNotFound)
+		case "/broken":
+			_, _ = io.WriteString(w, "<root>")
+			return
+		}
+		body := ssdpDescription(WANIPv2, WANIPv6Firewall).Body
+		defer body.Close()
+		_, _ = io.Copy(w, body)
+	}))
+	defer server.Close()
+
+	source := server.Listener.Addr().String()
+	socket := &ssdpFixture{replies: []ssdpReply{
+		{source, server.URL + "/missing"},
+		{source, server.URL + "/missing"},
+		{source, server.URL + "/broken"},
+		{source, server.URL + "/igd2"},
+	}}
+	loopback := netip.MustParseAddrPort(source).Addr().Unmap()
+	route := upnpRoute{local: loopback, gateway: loopback, egress: "7"}
+	client, transport := gatewayHTTP(loopback)
+	defer transport.CloseIdleConnections()
+	var services []Service
+	// Drain the scan as shared discovery does. A quick valid description
+	// must not hide a later invalid publication.
+	err := searchSSDP(t.Context(), socket, route, client.Do, func(batch []Service) bool {
+		services = append(services, batch...)
+		return false
+	})
+	if !errors.Is(err, r.ErrInvalidResponse) || !errors.Is(err, r.ErrUnavailable) {
+		t.Fatalf("incomplete discovery diagnostics: %v", err)
+	}
+	if missing.Load() != 1 || len(services) != 2 || services[0].Type != WANIPv2 || services[1].Type != WANIPv6Firewall {
+		t.Fatalf("missing hits=%d services=%v scan=%v", missing.Load(), services, err)
+	}
+}
+
+func TestSSDPDescriptionTransportErrorOmitsURL(t *testing.T) {
+	const location = "http://192.168.1.1/device.xml?token=private"
+	_, err := testUPnPRoute().description(t.Context(), location, func(req *http.Request) (*http.Response, error) {
+		return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: io.ErrUnexpectedEOF}
+	})
+	if !errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "private") {
+		t.Fatal(err)
+	}
 }
 
 func TestSSDPDiscoveryBudget(t *testing.T) {
