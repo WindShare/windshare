@@ -26,8 +26,10 @@ const (
 	interfaceClassVPN      = 3
 )
 
+type addressTier int
+
 const (
-	bucketTierRoutedNonVPN = iota
+	bucketTierRoutedNonVPN addressTier = iota
 	bucketTierCrossFamilyRoutedNonVPN
 	bucketTierRoutedVPN
 	bucketTierUnroutedOther
@@ -35,6 +37,9 @@ const (
 	bucketTierUnroutedVirtual
 	bucketTierCount
 )
+
+// An unrouted bridge must wait for spare capacity even if it offers the only IPv6 address.
+func (t addressTier) fallbackOnly() bool { return t == bucketTierUnroutedVirtual }
 
 const (
 	addressScopeGlobal    = 0
@@ -89,14 +94,15 @@ func Candidates(addresses []networkstate.Address, routes []networkstate.Route) S
 	eligible := filterEligibleAddresses(addresses)
 	groups, bucketClass := groupAddressBuckets(eligible)
 	preferences := indexDefaultRoutes(routes, groups)
-	standby := takeHostOnly(groups, bucketClass, preferences)
+	standby, standbyTier := takeHostOnly(groups, bucketClass, preferences)
 	ordered := orderAddressBuckets(groups, bucketClass, preferences)
 	const limit = socketauthority.MaxAddressesPerPath
 	result := make([]Candidate, 0, min(len(eligible), limit))
 	// With no known routes keep family diversity ahead of duplicate LAN
 	// aliases, but never displace a primary interface's first opportunity.
 	budget := limit
-	if standby.IP.IsValid() && len(preferences.byAddress) == 0 && len(ordered.primary) < limit &&
+	canReserve := standby.IP.IsValid() && !standbyTier.fallbackOnly()
+	if canReserve && len(preferences.byAddress) == 0 && len(ordered.primary) < limit &&
 		!slices.ContainsFunc(ordered.primary, func(k addressBucketKey) bool { return k.v6 }) {
 		budget--
 	}
@@ -244,7 +250,7 @@ func orderAddressBuckets(
 			slices.SortFunc(tierFamilies[tier][familySlot], compareBucketInfo)
 		}
 		target := &ordered.primary
-		if tier == bucketTierUnroutedVirtual {
+		if tier.fallbackOnly() {
 			target = &ordered.fallback
 		}
 		v4 := tierFamilies[tier][0]
@@ -329,7 +335,7 @@ func classifyBucket(
 	key addressBucketKey, first netip.Addr,
 	classRank int,
 	routes routePreferenceIndex,
-) (int, networkstate.Route) {
+) (addressTier, networkstate.Route) {
 	route, direct := routes.byAddress[Candidate{IP: first, InterfaceIndex: key.index}]
 	if !direct {
 		route = routes.byFamily[addressBucketKey{index: key.index, v6: !key.v6}]
@@ -337,7 +343,7 @@ func classifyBucket(
 	return bucketTier(classRank, direct, route.InterfaceIndex > 0), route
 }
 
-func bucketTier(classRank int, direct, uplink bool) int {
+func bucketTier(classRank int, direct, uplink bool) addressTier {
 	switch {
 	case classRank == interfaceClassVPN:
 		if uplink {

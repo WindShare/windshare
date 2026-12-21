@@ -493,6 +493,26 @@ func TestUnconfirmedIPv6UsesOnlyOneSpareSlot(t *testing.T) {
 	}
 }
 
+func TestUnroutedVirtualIPv6UsesOnlySpareLANCapacity(t *testing.T) {
+	const limit = socketauthority.MaxAddressesPerPath
+	bridge := networkstate.Address{InterfaceIndex: 2, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("2001:db8::2")}
+	addresses := []networkstate.Address{bridge}
+	for i := 1; i <= limit; i++ {
+		addresses = append(addresses, networkstate.Address{
+			InterfaceIndex: 1, Class: networkstate.ClassEthernet, IP: netip.AddrFrom4([4]byte{192, 168, 1, byte(i)}),
+		})
+	}
+
+	full := Candidates(addresses, nil)
+	if len(full.Primary) != limit || full.HostOnly.IP.IsValid() {
+		t.Fatalf("unrouted bridge displaced a LAN address: %+v", full)
+	}
+	spare := Candidates(addresses[:limit], nil)
+	if len(spare.Primary) != limit-1 || spare.HostOnly.IP != bridge.IP {
+		t.Fatalf("unused slot should allow a host-only bridge address: %+v", spare)
+	}
+}
+
 func TestPolicyTransportDoesNotChooseBetweenInterfaces(t *testing.T) {
 	a := netip.MustParseAddr("192.168.1.2")
 	b := netip.MustParseAddr("192.168.2.2")

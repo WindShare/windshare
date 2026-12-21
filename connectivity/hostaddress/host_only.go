@@ -9,23 +9,27 @@ import (
 // A global IPv6 address can reach an on-link peer even if no sampled
 // Internet route uses it. One spare socket per path preserves this chance
 // without multiplying work for rotating addresses or container networks.
-func takeHostOnly(groups map[addressBucketKey][]netip.Addr, classes map[addressBucketKey]int, routes routePreferenceIndex) Candidate {
+func takeHostOnly(
+	groups map[addressBucketKey][]netip.Addr,
+	classes map[addressBucketKey]int,
+	routes routePreferenceIndex,
+) (Candidate, addressTier) {
 	var best Candidate
-	bestRank := 0
+	var bestTier addressTier
 	for key, ips := range groups {
 		if !key.v6 {
 			continue
 		}
 		_, routed6 := routes.byFamily[key]
 		_, routed4 := routes.byFamily[addressBucketKey{index: key.index}]
-		rank := bucketTier(classes[key], false, routed4 || routed6)
+		tier := bucketTier(classes[key], false, routed4 || routed6)
 		kept := slices.DeleteFunc(ips, func(ip netip.Addr) bool {
 			c := Candidate{IP: ip, InterfaceIndex: key.index}
 			if _, ok := routes.byAddress[c]; ok || !ip.IsGlobalUnicast() || ip.IsPrivate() {
 				return false
 			}
-			if !best.IP.IsValid() || cmp.Or(cmp.Compare(rank, bestRank), cmp.Compare(key.index, best.InterfaceIndex), ip.Compare(best.IP)) < 0 {
-				best, bestRank = c, rank
+			if !best.IP.IsValid() || cmp.Or(cmp.Compare(tier, bestTier), cmp.Compare(key.index, best.InterfaceIndex), ip.Compare(best.IP)) < 0 {
+				best, bestTier = c, tier
 			}
 			return true
 		})
@@ -35,5 +39,5 @@ func takeHostOnly(groups map[addressBucketKey][]netip.Addr, classes map[addressB
 			groups[key] = kept
 		}
 	}
-	return best
+	return best, bestTier
 }
