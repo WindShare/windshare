@@ -99,12 +99,6 @@ func TestNATPMPErrors(t *testing.T) {
 			}
 			return b
 		},
-		func(b []byte) []byte {
-			if len(b) == 16 {
-				binary.BigEndian.PutUint32(b[4:8], 99)
-			}
-			return b
-		},
 	}
 	for i, alter := range cases {
 		p.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
