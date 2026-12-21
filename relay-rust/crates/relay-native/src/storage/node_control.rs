@@ -356,7 +356,12 @@ impl Database {
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
-        let has_more = acknowledge(&transaction, issuer, slot, acknowledged_seq)?;
+        transaction.execute(
+            "DELETE FROM usage_outbox WHERE slot=?1 AND issuer=?2",
+            params![slot, issuer.as_slice()],
+        )?;
+        write_usage_cursor(&transaction, issuer, acknowledged_seq)?;
+        let has_more = has_pending_usage(&transaction, issuer)?;
         transaction.commit()?;
         drop(connection);
         Ok(has_more)
@@ -406,15 +411,6 @@ impl Database {
             has_more,
         })
     }
-}
-
-fn acknowledge(db: &Connection, issuer: Issuer, slot: i64, acknowledged_seq: u64) -> Result<bool> {
-    db.execute(
-        "DELETE FROM usage_outbox WHERE slot=?1 AND issuer=?2",
-        params![slot, issuer.as_slice()],
-    )?;
-    write_usage_cursor(db, issuer, acknowledged_seq)?;
-    has_pending_usage(db, issuer)
 }
 
 pub(super) fn write_usage_cursor(

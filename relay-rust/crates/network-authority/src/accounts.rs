@@ -167,14 +167,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     pub(crate) fn entitlement_policy(&self, now: u64) -> Result<EntitlementPolicy> {
-        self.entitlement_policy_for(now, &self.settings()?)
-    }
-
-    pub(crate) fn entitlement_policy_for(
-        &self,
-        now: u64,
-        settings: &crate::Settings,
-    ) -> Result<EntitlementPolicy> {
+        let settings = self.settings()?;
         Ok(EntitlementPolicy {
             day: now / DAY_SECONDS,
             valid_until: entitlement_expiry(now),
