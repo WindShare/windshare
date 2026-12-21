@@ -32,6 +32,8 @@ const (
 	UnknownWrite MappingSource = iota
 	UnattributedEntry
 	FailedMappingRollback
+	// A confirmed grant can outlive the deadline for safe publication.
+	expiredGrant
 )
 
 // MappingEvidence survives cancellation and loss of the lease. UnknownWrite

@@ -37,6 +37,15 @@ func (result gatewayResult) confirmedTerm(received time.Time) *leaseTerm {
 	}
 }
 
+// The router confirmed the write, so only its reported lifetime bounds
+// duplicate creation. The expired handle cannot authorize a rollback.
+func (result gatewayResult) expiredGrantResult() LeaseResult {
+	return LeaseResult{
+		Status: LeaseLost, Router: result.Router, Err: ErrLeaseLost,
+		Outstanding: &MappingEvidence{Source: expiredGrant, Lifetime: result.Lease.Lifetime},
+	}
+}
+
 func (t *leaseTerm) live(now time.Time) bool {
 	return t != nil && now.Before(t.expires)
 }

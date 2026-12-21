@@ -161,7 +161,7 @@ func (a *Authority) Facts() []Fact {
 			facts = append(facts, Fact{Endpoint: key.endpoint, Scope: key.scope, External: key.endpoint.Local, Kind: "native-ipv6"})
 		}
 		if r.term.live(now) {
-			facts = append(facts, Fact{Endpoint: key.endpoint, Scope: key.scope, External: r.term.lease.External, ExpiresAt: r.term.expires, Kind: r.term.lease.Kind, GatewayID: r.term.lease.GatewayID})
+			facts = append(facts, r.term.fact(key))
 		}
 	}
 	return facts
@@ -296,13 +296,42 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *resource, target creationTarget, excluded []netip.Addr, onLeaseReady func(Fact)) bool {
 	for {
 		result := a.tryGateway(ctx, r, target, excluded)
-		if result.Status == LeaseGranted {
-			a.finishGrant(ctx, key, r, result, onLeaseReady)
-			return false
-		}
-
 		a.mu.Lock()
 		now := a.config.Now()
+		if result.Status == LeaseGranted {
+			term := a.confirmGrant(key, r, result, now)
+			switch {
+			case term == nil:
+				r.cancel = nil
+				a.mu.Unlock()
+				a.signal()
+				a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.Lease.GatewayID})
+				return false
+			case a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, result.previous != nil):
+				delete(a.resources, key)
+				r.term = term
+				a.mu.Unlock()
+				a.releaseLease(ctx, key, r)
+				return false
+			case term.live(now):
+				announce := !result.previous.live(now) || term.lease.External != result.previous.lease.External
+				r.install(term)
+				fact := term.fact(key)
+				a.mu.Unlock()
+				if onLeaseReady != nil && announce {
+					onLeaseReady(fact)
+				}
+				a.emit(Event{
+					Kind: "lease-ready", Endpoint: key.endpoint, Scope: key.scope, GatewayID: fact.GatewayID,
+					ServerEpoch: result.Lease.GrantEpoch, ServerRestarted: result.Lease.Restart != nil,
+				})
+				a.signal()
+				return false
+			default:
+				result.LeaseResult = result.expiredGrantResult()
+			}
+		}
+
 		event := a.finishWithoutLease(key, r, result, now)
 		lost := result.previous != nil && r.term == nil
 		target, excluded = a.nextAfterFailure(key, r, result, now)
@@ -392,61 +421,42 @@ type gatewayResult struct {
 	issued      time.Time
 }
 
-func (a *Authority) finishGrant(ctx context.Context, key resourceKey, r *resource, result gatewayResult, onLeaseReady func(Fact)) {
-	previous := result.previous
+// Caller holds a.mu. A grant can establish a restart even when it reaches
+// us too late to publish. Only a superseded epoch invalidates the write itself.
+func (a *Authority) confirmGrant(key resourceKey, r *resource, result gatewayResult, now time.Time) *leaseTerm {
 	lease := result.Lease
-	a.mu.Lock()
-	r.cancel = nil
-	now := a.config.Now()
-	// A reply already in flight at a sibling's restart must not resurrect the
-	// old server epoch after that sibling invalidated published authority.
-	if restart, ok := r.restarts[lease.GatewayID]; ok && lease.Restart == nil && restart.supersedes(lease.GrantEpoch) {
-		r.restarts = nil
+	restart, observed := r.restarts[lease.GatewayID]
+	r.restarts = nil
+	if observed && lease.Restart == nil && restart.supersedes(lease.GrantEpoch) {
 		if r.term != nil {
 			r.term.renewal.at = now
 		}
-		a.mu.Unlock()
-		a.signal()
-		a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID})
-		return
+		return nil
 	}
-	r.restarts = nil
-	stillNeeded := !a.closed && a.needed(key, now, previous != nil) && key.endpoint.Generation > a.retiredThrough
 	if lease.Restart != nil {
 		a.invalidateRestartedLeases(key, r, lease.GatewayID, *lease.Restart, now)
 	}
-	r.term = result.confirmedTerm(now)
+	return result.confirmedTerm(now)
+}
+
+func (r *resource) install(term *leaseTerm) {
 	if len(r.recovery) != 0 {
-		if previous == nil {
-			r.restoreCreation(r.term.mapping.routers)
+		if r.term == nil {
+			r.restoreCreation(term.mapping.routers)
 		} else {
-			r.restoreRecovery(r.term.mapping.routers)
+			r.restoreRecovery(term.mapping.routers)
 		}
 	}
+	r.term = term
+	r.cancel = nil
 	r.refreshPending = false
-	stillNeeded = stillNeeded && r.term.live(now)
-	announce := !previous.live(now) || lease.External != previous.lease.External
-	if !stillNeeded {
-		delete(a.resources, key)
+}
+
+func (term *leaseTerm) fact(key resourceKey) Fact {
+	return Fact{
+		Endpoint: key.endpoint, Scope: key.scope, External: term.lease.External,
+		ExpiresAt: term.expires, Kind: term.lease.Kind, GatewayID: term.lease.GatewayID,
 	}
-	fact := Fact{
-		Endpoint:  key.endpoint,
-		Scope:     key.scope,
-		External:  lease.External,
-		ExpiresAt: r.term.expires,
-		Kind:      lease.Kind,
-		GatewayID: lease.GatewayID,
-	}
-	a.mu.Unlock()
-	if !stillNeeded {
-		a.releaseLease(ctx, key, r)
-		return
-	}
-	if onLeaseReady != nil && announce {
-		onLeaseReady(fact)
-	}
-	a.emit(Event{Kind: "lease-ready", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID, ServerEpoch: lease.GrantEpoch, ServerRestarted: lease.Restart != nil})
-	a.signal()
 }
 
 // Grants through the last confirmed reading can belong to the new epoch,

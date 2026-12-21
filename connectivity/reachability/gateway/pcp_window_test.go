@@ -167,3 +167,59 @@ func TestPCPRollbackDoesNotWaitForSibling(t *testing.T) {
 		}
 	})
 }
+
+func TestPCPExpiredGrantKeepsIndependentServers(t *testing.T) {
+	for _, mode := range []string{"creation", "renewal"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const leaseTTL = 8 * time.Second
+				p := provisionedPCP(t, 1, 1, 1)
+				expire := mode == "creation"
+				var probes []netip.AddrPort
+				p.fallback.Exchange = func(_ context.Context, _ netip.Addr, dst netip.AddrPort, pkt []byte) ([]byte, error) {
+					probes = append(probes, dst)
+					if dst == provisionedServer(1) {
+						// The time spent probing the first server counts against the
+						// publication window of the next grant in the same operation.
+						time.Sleep(600 * time.Millisecond)
+						return nil, r.ErrUnavailable
+					}
+					reply := pcpResponse(pkt)
+					if dst == provisionedServer(2) && expire {
+						delay := 500 * time.Millisecond
+						if mode == "renewal" {
+							delay = time.Second
+						}
+						time.Sleep(delay)
+						binary.BigEndian.PutUint32(reply[4:8], 1)
+					}
+					return reply, nil
+				}
+				a := r.New(r.Config{Gateways: []r.Gateway{p}, LeaseTTL: leaseTTL})
+				defer a.Close(t.Context())
+				if err := a.SetDemand(r.Demand{ID: "udp", Endpoint: request().Endpoint, Content: true, Until: time.Now().Add(r.DefaultDemandTTL)}); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+				time.Sleep(r.DefaultHeadStart)
+				step := func() bool { return a.Reconcile(t.Context(), nil).FallbackPending }
+				pending := step()
+				if mode == "renewal" {
+					expire = true
+					time.Sleep(leaseTTL / 2)
+					if !step() || len(a.Facts()) != 0 {
+						t.Fatal("expired renewal did not wake independent fallback", probes, a.Facts())
+					}
+					pending = step()
+				}
+				facts := a.Facts()
+				if pending || len(facts) != 1 || facts[0].GatewayID != provisionedServer(3).String() {
+					t.Fatal("independent PCP server was not used", probes, facts)
+				}
+				if mode == "creation" && len(probes) != 3 {
+					t.Fatal("expired grant rewound the probe window", probes)
+				}
+			})
+		})
+	}
+}

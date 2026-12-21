@@ -237,6 +237,9 @@ func (holds creationHolds) put(key holdKey, group RouterGroup, hold creationHold
 func (holds creationHolds) record(key resourceKey, group RouterGroup, now time.Time, requested time.Duration, mapping MappingEvidence) (string, time.Duration) {
 	hold := mapping.hold(now, requested)
 	holds.put(holdKey{resourceKey: key}, group, hold)
+	if mapping.Source == expiredGrant {
+		return "lease-expired-on-arrival", hold.expires.Sub(now)
+	}
 	if !hold.expires.IsZero() {
 		return "lease-write-unconfirmed", hold.expires.Sub(now)
 	}
@@ -421,10 +424,12 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 	return event
 }
 
-// Recheck authorization under the same lock that recorded the write. A
-// cancellation alone must not spin on a probe that made no progress.
+// Recheck authorization under the same lock that recorded the write.
 func (a *Authority) nextAfterFailure(key resourceKey, r *resource, result gatewayResult, now time.Time) (creationTarget, []netip.Addr) {
-	if result.previous != nil || (result.interrupted && !result.constrainsCreation()) {
+	// A lost term with an outstanding write excludes its responder now.
+	// Let independent routers run before the next tick can lift a short hold.
+	// Without that exclusion, an immediate restart could repeat the same probe.
+	if r.term != nil || (!result.constrainsCreation() && (result.previous != nil || result.interrupted)) {
 		return creationTarget{}, nil
 	}
 	if a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, false) {
