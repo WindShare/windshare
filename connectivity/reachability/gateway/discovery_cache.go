@@ -211,6 +211,7 @@ func (p *discoveredPCP) CreateOn(ctx context.Context, request r.Request, groups 
 			result := client.Create(ctx, request)
 			if result.Status == r.LeaseGranted {
 				result.Lease.Token = discoveredToken{server: client.Server, token: result.Lease.Token}
+				result.CreationGroup = group
 				return result
 			}
 			if ctx.Err() != nil {

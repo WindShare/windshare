@@ -25,13 +25,9 @@ func (holds creationHolds) nextCheck(key resourceKey, r *resource, now time.Time
 	}
 	for router, records := range holds {
 		hold := records[key]
-		if hold.checkAbsent == nil || now.Before(hold.checkAfter) || r.checkedRouters[router.addr] {
+		if hold.checkAbsent == nil || now.Before(hold.checkAfter) || !r.recoveryFor(router.addr).reserveCheck(now) {
 			continue
 		}
-		if r.checkedRouters == nil {
-			r.checkedRouters = make(map[netip.Addr]bool)
-		}
-		r.checkedRouters[router.addr] = true
 		check := hold.checkAbsent
 		hold.checks++
 		if hold.checks == maxChecksPerMapping {

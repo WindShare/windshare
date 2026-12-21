@@ -1,0 +1,71 @@
+package reachability
+
+import (
+	"net/netip"
+	"time"
+)
+
+const (
+	maxMappingRetries     = 4
+	initialMappingBackoff = 10 * time.Second
+)
+
+// Recovery belongs to one resource and router. Catalog refreshes can replace
+// the candidate plan and expired evidence can be pruned without forgiving a
+// failed write. Only a confirmed lease or resource release ends the episode.
+type mappingRecovery struct {
+	unresolvedWrites int
+	retryAt          time.Time
+	checkedPermanent bool
+}
+
+func (r *resource) recoveryFor(router netip.Addr) *mappingRecovery {
+	if r.recovery == nil {
+		r.recovery = make(map[netip.Addr]*mappingRecovery)
+	}
+	if r.recovery[router] == nil {
+		r.recovery[router] = &mappingRecovery{}
+	}
+	return r.recovery[router]
+}
+
+// A grant from an independent fallback cannot replenish a failing router.
+// Use the same set of aliases that identified the server during selection.
+func (r *resource) restoreRecovery(router netip.Addr, group RouterGroup) {
+	if len(group) == 0 {
+		delete(r.recovery, router)
+		return
+	}
+	for _, addr := range group {
+		delete(r.recovery, addr.Unmap())
+	}
+}
+
+func (b *mappingRecovery) exhausted() bool {
+	return b.unresolvedWrites > maxMappingRetries
+}
+
+func (b *mappingRecovery) blocked(now time.Time) bool {
+	return b.exhausted() || now.Before(b.retryAt)
+}
+
+// The first retry can run as soon as the previous rule is gone. Spread
+// subsequent chances across a transient outage even on short-lived rules.
+// The evidence hold remains an independent lower bound on every write.
+func (b *mappingRecovery) recordFailure(now time.Time) time.Duration {
+	b.unresolvedWrites++
+	if b.unresolvedWrites == 1 || b.exhausted() {
+		return 0
+	}
+	delay := initialMappingBackoff << (b.unresolvedWrites - 2)
+	b.retryAt = now.Add(delay)
+	return delay
+}
+
+func (b *mappingRecovery) reserveCheck(now time.Time) bool {
+	if b.checkedPermanent || b.blocked(now) {
+		return false
+	}
+	b.checkedPermanent = true
+	return true
+}

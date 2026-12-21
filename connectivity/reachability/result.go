@@ -36,7 +36,10 @@ type LeaseResult struct {
 	Status      LeaseStatus
 	Lease       Lease
 	Outstanding *MappingEvidence
-	Err         error
+	// Multi-router gateways identify the logical server that granted creation.
+	// A later catalog refresh may already have changed its addresses.
+	CreationGroup RouterGroup
+	Err           error
 }
 
 func Granted(lease Lease) LeaseResult {

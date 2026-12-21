@@ -190,6 +190,11 @@ func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (c
 		return creationTarget{}, nil
 	}
 	excluded := a.holds.excluded(key)
+	for router, budget := range r.recovery {
+		if budget.blocked(now) && !slices.Contains(excluded, router) {
+			excluded = append(excluded, router)
+		}
+	}
 	if slices.Contains(excluded, netip.Addr{}) {
 		return creationTarget{}, nil
 	}
@@ -260,6 +265,13 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 	}
 	if result.Outstanding != nil && !a.closed && key.endpoint.Generation > a.retiredThrough {
 		event.Kind, event.CreationHold = a.holds.record(key, candidate.router, now, r.request.Lifetime, *result.Outstanding)
+		budget := r.recoveryFor(candidate.router)
+		delay := budget.recordFailure(now)
+		if budget.exhausted() {
+			event.Kind = "lease-mapping-recovery-exhausted"
+		} else if event.CreationHold > 0 && delay > event.CreationHold {
+			event.RetryAfter = delay
+		}
 	}
 	// Do not spin on a canceled probe. The maintenance tick will pick it
 	// up if demand survives. An independent fallback need not wait for it.

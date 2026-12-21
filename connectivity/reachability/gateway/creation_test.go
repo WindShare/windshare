@@ -72,6 +72,7 @@ func TestUnconfirmedPinholeAllowsImmediateIPv6PCP(t *testing.T) {
 type pcpRefresh struct {
 	now              time.Time
 	authority        *r.Authority
+	fallback         *PCP
 	demand           r.Demand
 	servers          []string
 	natCalls, writes int
@@ -96,6 +97,7 @@ func startPCPRefresh(t *testing.T, options []byte, hold time.Duration) *pcpRefre
 	t.Cleanup(discovery.Close)
 	gateways := discovery.Gateways(snapshot, nil)
 	fallback := gateways[0].(*discoveredPCP).fallback
+	p.fallback = fallback
 	fallback.Exchange = func(_ context.Context, _ netip.Addr, server netip.AddrPort, pkt []byte) ([]byte, error) {
 		p.servers = append(p.servers, server.Addr().String())
 		if server == fallback.Server || server.Addr().String() == "192.168.1.8" {
@@ -166,6 +168,51 @@ func TestCatalogRefreshSkipsConflictingPCPServerGroup(t *testing.T) {
 	p.authority.RefreshUnavailable()
 	p.now = p.now.Add(hold)
 	p.check(t, 1, "192.168.1.1", "192.168.1.9", "192.168.1.9")
+}
+
+func TestPCPGrantRestoresRecoveryOnlyForItsRouterGroup(t *testing.T) {
+	const hold = 5 * time.Second
+	for _, tc := range []struct {
+		name       string
+		options    []byte
+		wantWrites int
+	}{
+		{"alias", []byte{8, 192, 168, 1, 9, 192, 168, 1, 1}, 3},
+		{"independent", []byte{4, 192, 168, 1, 9}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := startPCPRefresh(t, tc.options, hold)
+			p.now = p.now.Add(hold)
+			p.check(t, 1, "192.168.1.1", "192.168.1.9")
+
+			// The server withdraws the PCP grant and refuses new allocations.
+			// Only an alias of the original router earned a fresh UPnP retry.
+			p.fallback.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, pkt []byte) ([]byte, error) {
+				response := pcpResponse(pkt)
+				clear(response[4:8])
+				return response, nil
+			}
+			step := func() bool { return p.authority.Reconcile(t.Context(), nil).FallbackPending }
+			p.now = p.now.Add(hold / 2)
+			step()
+			if len(p.authority.Facts()) != 0 {
+				t.Fatal("lost PCP grant remained published")
+			}
+			for _, pending := range []bool{true, true, false} {
+				if step() != pending {
+					t.Fatal("expected PCP, NAT-PMP, then UPnP")
+				}
+			}
+			if p.writes != 2 {
+				t.Fatal("failed to fall back to UPnP after lease loss", p.writes)
+			}
+			p.now = p.now.Add(hold)
+			step()
+			if p.writes != tc.wantWrites {
+				t.Fatalf("UPnP writes %d, want %d", p.writes, tc.wantWrites)
+			}
+		})
+	}
 }
 
 func TestPCPResumesOnlyDeferredGroups(t *testing.T) {
