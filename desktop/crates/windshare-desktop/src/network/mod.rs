@@ -44,7 +44,7 @@ impl SetupPage {
 
 const fn setup_notice_tone(label: Text) -> Tone {
     match label {
-        Text::RelaySavedCleanupPending | Text::RevocationPending => Tone::Peach,
+        Text::RelaySavedCleanupPending => Tone::Peach,
         _ => Tone::Mint,
     }
 }
@@ -57,7 +57,9 @@ const fn setup_cancelled_feedback(model: &Model) -> Text {
             ..
         }
     ) {
-        Text::RevocationPending
+        // A pending receipt can still be in flight. Only the relay's
+        // recovery row should offer intervention after a failed attempt.
+        Text::PairingAbandonedLocally
     } else {
         Text::SetupCancelled
     }

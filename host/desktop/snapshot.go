@@ -33,8 +33,10 @@ func (a *Application) snapshotLocked() Snapshot {
 		next.Shares = append(next.Shares, view)
 	}
 	next.Setup = a.setup
+	next.RelayRecoveryRevision = a.relayRecoveryRevision
 	slices.SortFunc(next.Shares, func(left, right Share) int { return cmp.Compare(left.OperationID, right.OperationID) })
-	if next.Revision != 0 && next.SuperShareRedemption == a.snapshotValue.SuperShareRedemption && next.SenderTrace == a.snapshotValue.SenderTrace &&
+	if next.Revision != 0 && next.RelayRecoveryRevision == a.snapshotValue.RelayRecoveryRevision &&
+		next.SuperShareRedemption == a.snapshotValue.SuperShareRedemption && next.SenderTrace == a.snapshotValue.SenderTrace &&
 		reflect.DeepEqual(next.Shares, a.snapshotValue.Shares) && reflect.DeepEqual(next.Setup, a.snapshotValue.Setup) &&
 		reflect.DeepEqual(next.Preferences, a.snapshotValue.Preferences) && accountViewEqual(next.Account, a.snapshotValue.Account) &&
 		reflect.DeepEqual(next.ReceiveSession, a.snapshotValue.ReceiveSession) && reflect.DeepEqual(next.Receives, a.snapshotValue.Receives) &&

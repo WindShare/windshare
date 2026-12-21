@@ -74,13 +74,14 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 		return Result{}, err
 	}
 	if request.Installation.Action == AbandonInstallation {
-		cleanup, cancel := context.WithTimeout(ctx, cleanupTimeout)
+		local, cancel := context.WithTimeout(ctx, cleanupTimeout)
 		defer cancel()
-		result := Result{RelayURL: request.URL}
+		cleanup := &pairingCleanup{start: request.StartRevocations}
 		if saved.revocationStatus(request.URL) != RevocationClear {
-			result.Revocations = RevocationDeferred
+			cleanup.status = RevocationDeferred
 		}
-		return result, run.abandon(cleanup, pending)
+		err := run.abandon(local, pending, cleanup)
+		return Result{RelayURL: request.URL, Revocations: cleanup.finish()}, err
 	}
 	if request.AccessKey != "" {
 		return run.install(ctx, saved, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)

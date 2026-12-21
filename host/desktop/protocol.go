@@ -368,17 +368,18 @@ const (
 )
 
 type Snapshot struct {
-	SuperShareRedemption *SuperShareRedemption   `json:"supershare_redemption,omitempty"`
-	SessionID            string                  `json:"session_id"`
-	Revision             uint64                  `json:"revision"`
-	Shares               []Share                 `json:"shares"`
-	Preferences          relayconfig.Preferences `json:"preferences"`
-	Setup                SetupView               `json:"setup"`
-	SenderTrace          SenderTraceState        `json:"sender_trace"`
-	Account              *AccountView            `json:"account,omitempty"`
-	ReceiveSession       *ReceiveSessionView     `json:"receive_session,omitempty"`
-	RetainedScanError    *Failure                `json:"retained_scan_error,omitempty"`
-	Receives             []ReceiveView           `json:"receives"`
+	SuperShareRedemption  *SuperShareRedemption   `json:"supershare_redemption,omitempty"`
+	SessionID             string                  `json:"session_id"`
+	Revision              uint64                  `json:"revision"`
+	Shares                []Share                 `json:"shares"`
+	Preferences           relayconfig.Preferences `json:"preferences"`
+	Setup                 SetupView               `json:"setup"`
+	RelayRecoveryRevision uint64                  `json:"relay_recovery_revision,omitempty"`
+	SenderTrace           SenderTraceState        `json:"sender_trace"`
+	Account               *AccountView            `json:"account,omitempty"`
+	ReceiveSession        *ReceiveSessionView     `json:"receive_session,omitempty"`
+	RetainedScanError     *Failure                `json:"retained_scan_error,omitempty"`
+	Receives              []ReceiveView           `json:"receives"`
 }
 
 func (s Snapshot) active() bool {

@@ -228,8 +228,7 @@ func (a *Application) startSetupLocked(input SetupInput) {
 	a.interruptSetup = cancel
 	switch input.Action {
 	case relaysetup.AbandonInstallation:
-		// An explicit discard is already a cancellation. A second Cancel
-		// must not interrupt the local retirement or its bounded cleanup.
+		// A second Cancel must not interrupt the local retirement.
 		a.setup.State, a.setup.Step = "cancelling", SetupStep{}
 	case relaysetup.ResumeInstallation:
 		a.setup.State, a.setup.Step = "running", SetupStep{state: stepInstalling}
@@ -286,48 +285,56 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	input.confirmConsole = a.requestConsoleConfirmation
 	var revocations <-chan relaysetup.RevocationStatus
 	input.startRevocations = func(work relaysetup.RevocationWork) {
+		// A replacement may itself be abandoned while the old credential
+		// is still being revoked. Run both immediately and join their results.
+		previous := revocations
 		done := make(chan relaysetup.RevocationStatus, 1)
 		revocations = done
-		a.work.Go(func() { done <- work(a.lifetime) })
+		a.work.Go(func() {
+			status := work(a.lifetime)
+			if previous != nil && <-previous != relaysetup.RevocationClear {
+				status = relaysetup.RevocationDeferred
+			}
+			done <- status
+		})
 	}
 	result, err := a.deps.setup(ctx, input, a.reportSetupProgress)
-	// A browser approval may take longer than cleanup. Avoid flashing a
-	// pending warning when the retired credential has already been revoked.
-	select {
-	case result.Revocations = <-revocations:
-		revocations = nil
-	default:
-	}
-	a.publishSetupResult(ctx, input, result, err)
-	if revocations != nil {
-		// The next pairing can start while this receipt is still in flight.
-		a.settleRelayRevocations(input.ID, <-revocations == relaysetup.RevocationClear)
-	}
-}
-
-func (a *Application) publishSetupResult(ctx context.Context, input SetupInput, result SetupResult, err error) {
 	preferences, preferencesErr := a.deps.load()
 	a.mu.Lock()
 	// Serialize the final intent check with cancelSetupRequest. The engine
 	// may have returned before Cancel arrived, even during the load above.
 	cause := context.Cause(ctx)
-	discard := input.Action == relaysetup.AbandonInstallation
 	if errors.Is(cause, engine.ErrUserCancelled) && result.uncommittedAttempt != "" {
 		// Cancelling holds the setup slot until publication. Keep storage
 		// and network I/O outside mu and never replay a frontend or key edit.
 		a.mu.Unlock()
 		a.deps.log("host.setup_abandon_interrupted", map[string]any{"setup_id": input.ID, "relay_origin": endpointOrigin(input.RelayURL)})
-		_, err = a.deps.setup(context.WithoutCancel(ctx), SetupInput{
+		input = SetupInput{
 			ID: input.ID, RelayURL: input.RelayURL, RelayOperation: input.RelayOperation,
 			InstallationDecision: relaysetup.InstallationDecision{Action: relaysetup.AbandonInstallation, Attempt: result.uncommittedAttempt},
-		}, nil)
-		discard = true
+			startRevocations:     input.startRevocations,
+		}
+		result, err = a.deps.setup(context.WithoutCancel(ctx), input, nil)
 		a.mu.Lock()
 	}
-	defer a.mu.Unlock()
 	if preferencesErr == nil {
 		a.preferences = preferences.Preferences(a.deps.defaultFrontend)
 	}
+	// Fast responses can already be reflected in the first settled snapshot.
+	select {
+	case result.Revocations = <-revocations:
+		revocations = nil
+	default:
+	}
+	a.publishSetupResultLocked(input, result, err, cause)
+	a.mu.Unlock()
+	if revocations != nil {
+		a.settleRelayRevocations(input.ID, <-revocations == relaysetup.RevocationClear)
+	}
+}
+
+func (a *Application) publishSetupResultLocked(input SetupInput, result SetupResult, err, cause error) {
+	discard := input.Action == relaysetup.AbandonInstallation
 	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.RelayRemoved = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.RelayRemoved
 	a.setup.RelayURL = result.RelayURL
 	a.setup.RevocationPending = result.Revocations != relaysetup.RevocationClear
@@ -390,10 +397,16 @@ func (a *Application) settleRelayRevocations(id string, cleared bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.deps.log("host.relay_revocations_settled", map[string]any{"setup_id": id, "pending": !cleared, "current": a.setup.ID == id})
-	if cleared && a.setup.ID == id && !a.closing {
-		a.setup.RevocationPending = false
-		a.snapshotLocked()
+	if a.closing {
+		return
 	}
+	if a.setup.ID == id {
+		a.setup.RevocationPending = !cleared
+	}
+	// The settings page may still show this relay after another setup took
+	// over. Invalidate its on-demand recovery view without replacing that setup.
+	a.relayRecoveryRevision++
+	a.snapshotLocked()
 }
 
 func setupFailure(err error) *Failure {

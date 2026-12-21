@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -58,8 +59,8 @@ type Dependencies struct {
 type RevocationWork func(context.Context) RevocationStatus
 
 type Request struct {
-	// When provided, start the batch once on the application's lifetime
-	// and join it on shutdown. Standalone callers own only their setup task.
+	// Each batch belongs to the application lifetime. A pairing may first
+	// release old slots and later retire its own interrupted installation.
 	StartRevocations     func(RevocationWork)
 	Installation         InstallationDecision
 	TrustedConsoleOrigin string
@@ -136,6 +137,7 @@ func (Progress) EngineEvent() {}
 type Service struct {
 	dependencies Dependencies
 	active       atomic.Bool
+	revoking     sync.Map // revocation → *revocationAttempt
 }
 
 const requestTimeout = 20 * time.Second

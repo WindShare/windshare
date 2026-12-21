@@ -52,7 +52,11 @@ func (service *Service) Recovery() (Recovery, error) {
 		row(pending.RelayURL).Installation = &offer
 	}
 	for _, work := range saved.revocations {
-		row(work.RelayURL).RevocationPending = true
+		// An active attempt needs no user intervention. The host refreshes
+		// recovery after it settles, including if setup has moved elsewhere.
+		if _, active := service.revoking.Load(work); !active {
+			row(work.RelayURL).RevocationPending = true
+		}
 	}
 	slices.SortFunc(view.Relays, func(a, b RelayRecovery) int { return strings.Compare(a.RelayURL, b.RelayURL) })
 	return view, nil

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,124 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
+
+func TestAbandonmentReleasesSetupBeforeRevocation(t *testing.T) {
+	for _, phase := range []string{"recovery", "installing", "before publication"} {
+		t.Run(phase, func(t *testing.T) {
+			var cancellations atomic.Int32
+			relay := installationRelay(t, &cancellations, "unconfirmed", http.StatusOK)
+			other := installationRelay(t, &cancellations, struct{}{}, http.StatusOK)
+			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+			installing, revoking, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var attempts atomic.Int32
+			network := relaysetup.NewNetwork(&http.Transport{Proxy: func(r *http.Request) (*url.URL, error) {
+				switch r.URL.Path {
+				case "/api/enrollments/installed":
+					if phase == "installing" {
+						close(installing)
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+				case "/api/enrollments/cancel":
+					if attempts.Add(1) == 1 {
+						close(revoking)
+						select {
+						case <-release:
+							if phase == "recovery" {
+								return nil, context.DeadlineExceeded
+							}
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+					}
+				}
+				return nil, nil
+			}})
+			app := pairingApp(t, store, relaysetup.Dependencies{Network: network})
+			input := SetupInput{ID: "first", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
+			cancel := func() {
+				if reply := app.execute(Request{Command: "cancel_setup", SetupID: "first"}); reply.Error != nil {
+					t.Error(reply.Error)
+				}
+			}
+			if phase == "before publication" {
+				run := app.deps.setup
+				app.deps.setup = func(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
+					result, err := run(ctx, input, progress)
+					if result.uncommittedAttempt != "" {
+						cancel()
+					}
+					return result, err
+				}
+			}
+			submitPairing(t, app, input)
+			switch phase {
+			case "recovery":
+				app.work.Wait()
+				input.ID = "discard"
+				input.InstallationDecision = relaysetup.InstallationDecision{
+					Action: relaysetup.AbandonInstallation, Attempt: app.snapshot().Setup.InterruptedInstallation.Attempt,
+				}
+				submitPairing(t, app, input)
+			case "installing":
+				select {
+				case <-installing:
+					cancel()
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing activation")
+				}
+			}
+			select {
+			case <-revoking:
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing revocation")
+			}
+			discarded := waitSnapshotCondition(t, app, func(s Snapshot) bool { return s.Setup.State == "cancelled" })
+			if discarded.Setup.RelaySaved || !discarded.Setup.RevocationPending || discarded.Setup.Error != nil {
+				t.Fatal("local abandonment did not settle independently", discarded.Setup)
+			}
+			// A fresh process sees the durable receipt. This host must not
+			// invite a retry while it already owns the request.
+			reopened := relaysetup.New(relaysetup.Dependencies{Store: relaysetup.FileStore{Settings: store}})
+			saved, err := reopened.Recovery()
+			if err != nil || len(saved.Relays) != 1 || saved.Relays[0].Installation != nil || !saved.Relays[0].RevocationPending {
+				t.Fatal("missing durable retirement", saved, err)
+			}
+			if view, err := app.deps.relayRecovery(); err != nil || len(view.Relays) != 0 {
+				t.Fatal("in-flight receipt offered for retry", view, err)
+			}
+			submitPairing(t, app, SetupInput{ID: "second", RelayURL: other.URL, RelayOperation: relaysetup.AddProfile, AccessKey: "other-key"})
+			before := waitSnapshotCondition(t, app, func(s Snapshot) bool { return s.Setup.ID == "second" && s.Setup.RelaySaved })
+			if phase == "installing" {
+				if err := app.close().Err; err != nil {
+					t.Fatal(err)
+				}
+				if err := reopened.RetryRevocations(t.Context(), relay.URL); err != nil || cancellations.Load() != 1 {
+					t.Fatal("shutdown lost the pending receipt or leaked its lease", err)
+				}
+				return
+			}
+			close(release)
+			app.work.Wait()
+			after := app.snapshot()
+			if after.Setup != before.Setup || after.RelayRecoveryRevision <= before.RelayRecoveryRevision {
+				t.Fatal("settlement did not independently refresh recovery", after.Setup)
+			}
+			if phase == "recovery" {
+				view, err := app.deps.relayRecovery()
+				if err != nil || len(view.Relays) != 1 || view.Relays[0].RelayURL != relay.URL || !view.Relays[0].RevocationPending {
+					t.Fatal("failed revocation not retryable on original relay", view, err)
+				}
+				if err := app.deps.retryRelayRevocations(t.Context(), relay.URL); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if view, err := reopened.Recovery(); err != nil || len(view.Relays) != 0 || cancellations.Load() != 1 {
+				t.Fatal("receipt not settled exactly once", view, err)
+			}
+		})
+	}
+}
 
 func TestDesktopRevocationOutlivesReplacement(t *testing.T) {
 	for _, initialStatus := range []int{http.StatusOK, http.StatusServiceUnavailable} {

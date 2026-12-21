@@ -33,6 +33,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub setup: Setup,
     #[serde(default)]
+    pub relay_recovery_revision: u64,
+    #[serde(default)]
     pub preferences: crate::RelayPreferences,
     pub account: Option<crate::AccountView>,
     #[serde(default)]
@@ -213,6 +215,7 @@ pub struct Model {
     pub sender_trace: SenderTrace,
     pub sender_trace_change: SenderTraceChange,
     pub setup: Setup,
+    pub relay_recovery_revision: u64,
     pub preferences: crate::RelayPreferences,
     pub account: Option<crate::AccountView>,
     pub receive_session: Option<ReceiveSession>,
@@ -238,6 +241,7 @@ impl Default for Model {
             sender_trace: SenderTrace::Unavailable,
             sender_trace_change: SenderTraceChange::Idle,
             setup: Setup::Idle,
+            relay_recovery_revision: 0,
             preferences: crate::RelayPreferences::default(),
             account: None,
             receive_session: None,
@@ -527,6 +531,7 @@ impl Model {
         self.session_id = Some(snapshot.session_id);
         self.revision = snapshot.revision;
         self.setup = snapshot.setup;
+        self.relay_recovery_revision = snapshot.relay_recovery_revision;
         self.preferences = snapshot.preferences;
         self.account = snapshot.account;
         self.sender_trace = snapshot.sender_trace;

@@ -32,7 +32,7 @@ func (current *Snapshot) retire(pending *installationRecord) error {
 	return nil
 }
 
-func (run *Service) abandon(ctx context.Context, pending *installationRecord) error {
+func (run *Service) abandon(ctx context.Context, pending *installationRecord, cleanup *pairingCleanup) error {
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		return current.retire(pending)
 	})
@@ -43,9 +43,31 @@ func (run *Service) abandon(ctx context.Context, pending *installationRecord) er
 		return errors.Join(ErrCancellationUnconfirmed, err)
 	}
 	run.dependencies.Log.Info("relay_installation_abandoned", "operation_id", pending.OperationID, "generation", pending.Generation)
-	if work, ok := saved.revocations[pending.OperationID]; ok {
-		return run.revoke(ctx, work, run.notifyCancellation)
+	work, ok := saved.revocations[pending.OperationID]
+	if !ok {
+		return nil
 	}
+	revoke := run.reserveRevocation(work, run.notifyCancellation)
+	if cleanup == nil || cleanup.start == nil {
+		return revoke(ctx)
+	}
+	// The receipt is durable and cannot be installed. Only the remote
+	// acknowledgement may outlive this pairing, never the local decision.
+	// An explicit discard only owns this receipt, not older failed ones.
+	previous := cleanup.status
+	cleanup.status = RevocationRunning
+	cleanup.start(func(lifetime context.Context) RevocationStatus {
+		attempt, cancel := context.WithTimeout(lifetime, cleanupTimeout)
+		defer cancel()
+		if err := revoke(attempt); err != nil {
+			run.dependencies.Log.Warn("relay_cleanup_deferred", "operation_id", work.OperationID, "reason", err)
+			return RevocationDeferred
+		}
+		if previous == RevocationDeferred {
+			return RevocationDeferred
+		}
+		return RevocationClear
+	})
 	return nil
 }
 
@@ -74,7 +96,8 @@ func (run *Service) retryReceipt(ctx context.Context, request Request, work revo
 	if err := request.checkSavedConsole(work.claimAuthority); err != nil {
 		return errors.Join(ErrRevocationPending, err)
 	}
-	err := run.revoke(ctx, work, notify)
+	revoke := run.reserveRevocation(work, notify)
+	err := revoke(ctx)
 	if err != nil {
 		run.dependencies.Log.Warn("relay_cleanup_deferred", "operation_id", work.OperationID, "reason", err)
 	}
@@ -99,7 +122,7 @@ func (service *Service) Cancel(ctx context.Context, address string) error {
 		return err
 	}
 	if pending := saved.installationFor(address); pending != nil {
-		return service.abandon(ctx, pending)
+		return service.abandon(ctx, pending, nil)
 	}
 	if len(saved.invalidRecords) != 0 {
 		return ErrDamagedRecord

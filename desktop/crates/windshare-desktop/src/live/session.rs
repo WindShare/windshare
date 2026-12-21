@@ -321,7 +321,8 @@ impl Desktop {
         if previous_model.setup != model.setup {
             self.open_requested_approval(&model.setup, window, cx);
         }
-        if (previous_model.setup != model.setup && model.setup.is_settled())
+        if previous_model.relay_recovery_revision != model.relay_recovery_revision
+            || (previous_model.setup != model.setup && model.setup.is_settled())
             || (previous_model.connection != Connection::Connected
                 && model.connection == Connection::Connected)
         {

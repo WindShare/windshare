@@ -149,8 +149,8 @@ func TestDesktopKeepsRevocationWarningAlongsideInterruptedReplacement(t *testing
 	input.ID, input.Attempt = "abandon", replacement.InterruptedInstallation.Attempt
 	submitPairing(t, app, input)
 	app.work.Wait()
-	if discarded := app.snapshot().Setup; discarded.RelaySaved || discarded.Error == nil || discarded.Error.Code != "setup_revocation_pending" || cancellations.Load() != 2 {
-		t.Fatalf("missing remote failure after discard: %+v", discarded)
+	if discarded := app.snapshot().Setup; discarded.State != "cancelled" || discarded.RelaySaved || discarded.Error != nil || !discarded.RevocationPending || cancellations.Load() != 2 {
+		t.Fatalf("remote failure obscured the local discard: %+v", discarded)
 	}
 	saved, err := (relaysetup.FileStore{Settings: store}).Load()
 	if err != nil || saved.HasPendingInstallation(relay.URL) {

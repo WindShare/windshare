@@ -100,6 +100,35 @@ func (run *Service) notifyCancellation(ctx context.Context, work revocation) err
 
 type cancellationSender func(context.Context, revocation) error
 
+type revocationAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+// Reserve before handing work to the host. An immediate re-pair can then
+// observe the same slot release even if the worker hasn't started yet.
+// The file lease still protects against imports and other processes.
+func (run *Service) reserveRevocation(work revocation, notify cancellationSender) func(context.Context) error {
+	attempt := &revocationAttempt{done: make(chan struct{})}
+	if active, loaded := run.revoking.LoadOrStore(work, attempt); loaded {
+		owner := active.(*revocationAttempt)
+		return func(ctx context.Context) error {
+			select {
+			case <-owner.done:
+				return owner.err
+			case <-ctx.Done():
+				return errors.Join(ErrRevocationPending, ctx.Err())
+			}
+		}
+	}
+	return func(ctx context.Context) error {
+		attempt.err = run.revoke(ctx, work, notify)
+		run.revoking.Delete(work)
+		close(attempt.done)
+		return attempt.err
+	}
+}
+
 func (run *Service) revoke(ctx context.Context, work revocation, notify cancellationSender) error {
 	store := run.dependencies.Store
 	err := store.WithRevocation(ctx, work.KeyDigest, func() error {
@@ -141,14 +170,18 @@ func (run *Service) revoke(ctx context.Context, work revocation, notify cancella
 	return nil
 }
 
-// An installed credential can still occupy the last device slot after the
-// client lost its acknowledgement. Only the issuing console can release it.
-type slotRelease struct {
+// One setup may release slots left by earlier installations and then
+// abandon its own claim. Only standalone callers must join before returning.
+type pairingCleanup struct {
+	start     func(RevocationWork)
+	status    RevocationStatus
 	available <-chan bool
 	join      func() RevocationStatus
 }
 
-func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Request, console string) *slotRelease {
+// An installed credential can still occupy the last device slot after the
+// client lost its acknowledgement. Only the issuing console can release it.
+func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Request, console string) *pairingCleanup {
 	var current, previous []revocation
 	for _, work := range saved.revocations {
 		if !sameRelay(request.URL, work.RelayURL) {
@@ -160,8 +193,9 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 			previous = append(previous, work)
 		}
 	}
+	release := &pairingCleanup{start: request.StartRevocations}
 	if len(current)+len(previous) == 0 {
-		return nil
+		return release
 	}
 
 	available := make(chan bool, 1)
@@ -191,11 +225,12 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 		}
 		return status
 	}
-	if request.StartRevocations != nil {
-		request.StartRevocations(func(lifetime context.Context) RevocationStatus {
+	if release.start != nil {
+		release.start(func(lifetime context.Context) RevocationStatus {
 			return batch(lifetime, run.notifyCancellation)
 		})
-		return &slotRelease{available: available}
+		release.available, release.status = available, RevocationRunning
+		return release
 	}
 
 	// A standalone command cannot leave a worker behind. Allow the local
@@ -224,12 +259,12 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 			return <-done
 		}
 	}
-	return &slotRelease{available: available, join: join}
+	return &pairingCleanup{available: available, join: join}
 }
 
 // Approval reserves no device slot. Only the console can decide whether a
 // successful revocation satisfies the node or account limit. Retry at most once.
-func (release *slotRelease) retryActivation(ctx context.Context, err error) bool {
+func (release *pairingCleanup) retryActivation(ctx context.Context, err error) bool {
 	if release == nil || release.available == nil {
 		return false
 	}
@@ -245,12 +280,9 @@ func (release *slotRelease) retryActivation(ctx context.Context, err error) bool
 	}
 }
 
-func (release *slotRelease) finish() RevocationStatus {
-	if release == nil {
-		return RevocationClear
-	}
+func (release *pairingCleanup) finish() RevocationStatus {
 	if release.join == nil {
-		return RevocationRunning
+		return release.status
 	}
 	return release.join()
 }

@@ -130,6 +130,7 @@ type Application struct {
 	subscribers              map[*subscription]struct{}
 	preferences              relayconfig.Preferences
 	communityNotice          uint64
+	relayRecoveryRevision    uint64
 	setup                    SetupView
 	setupDiagnostics         setupDiagnostics
 	setupRequests            map[string]setupCommand

@@ -36,14 +36,14 @@ var errGuestSelected = errors.New("guest access selected during approval")
 
 // Only /installed can activate a key. Losing an earlier step costs at most
 // another approval, so no browser codes or invitations need to survive exit.
-func (run *Service) enroll(ctx context.Context, pending *browserPairing, slots *slotRelease, progress func(Progress)) (Result, error) {
+func (run *Service) enroll(ctx context.Context, pending *browserPairing, cleanup *pairingCleanup, progress func(Progress)) (Result, error) {
 	if err := run.requestEnrollment(ctx, pending); err != nil {
 		return Result{}, err
 	}
-	return run.finishApproval(ctx, pending, slots, progress)
+	return run.finishApproval(ctx, pending, cleanup, progress)
 }
 
-func (run *Service) finishApproval(ctx context.Context, pending *browserPairing, slots *slotRelease, progress func(Progress)) (Result, error) {
+func (run *Service) finishApproval(ctx context.Context, pending *browserPairing, cleanup *pairingCleanup, progress func(Progress)) (Result, error) {
 	claimed, err := run.awaitApproval(ctx, pending, progress)
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
@@ -53,10 +53,10 @@ func (run *Service) finishApproval(ctx context.Context, pending *browserPairing,
 		}
 		return Result{}, err
 	}
-	return run.confirm(ctx, claimed, slots, progress)
+	return run.confirm(ctx, claimed, cleanup, progress)
 }
 
-func (run *Service) confirm(ctx context.Context, pending *installationRecord, slots *slotRelease, progress func(Progress)) (result Result, resultErr error) {
+func (run *Service) confirm(ctx context.Context, pending *installationRecord, cleanup *pairingCleanup, progress func(Progress)) (result Result, resultErr error) {
 	// Derive recovery options from the snapshot that blocked activation or
 	// commit. A later read could describe a different edit or a new pairing.
 	observed := pending.RelayRevision
@@ -86,9 +86,9 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, sl
 		cause := context.Cause(ctx)
 		invalid := errors.Is(resultErr, ErrExpired) || errors.Is(resultErr, ErrDenied)
 		if invalid || errors.Is(cause, task.ErrUserCancelled) {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+			local, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 			defer cancel()
-			if err := run.abandon(cleanup, pending); err != nil {
+			if err := run.abandon(local, pending, cleanup); err != nil {
 				resultErr = errors.Join(resultErr, err)
 			}
 			return
@@ -117,7 +117,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, sl
 	}
 	err := run.poll(ctx, plan, progress, func(attempt context.Context) error {
 		err := activate(attempt)
-		if !slots.retryActivation(attempt, err) {
+		if !cleanup.retryActivation(attempt, err) {
 			return err
 		}
 		run.dependencies.Log.Info("relay_installation_retry_after_revocation", "operation_id", pending.OperationID, "reason", err)

@@ -105,7 +105,7 @@ func TestLateAbandonmentTargetsOnlyTheInterruptedActivation(t *testing.T) {
 					t.Fatal("stale cancellation reported success", view)
 				}
 			case "remote failure":
-				if view.Error == nil || view.Error.Code != "setup_revocation_pending" || len(recovery.Relays) != 1 ||
+				if view.State != "cancelled" || view.Error != nil || !view.RevocationPending || len(recovery.Relays) != 1 ||
 					!recovery.Relays[0].RevocationPending || recovery.Relays[0].Installation != nil || cancellations.Load() != 1 {
 					t.Fatal("remote failure must leave only a retryable receipt", view)
 				}

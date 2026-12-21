@@ -82,6 +82,7 @@ func TestRestartActivationRacingRevocation(t *testing.T) {
 		wantErr      error
 	}{
 		{"freed node slot", codeCredentialCapacity, http.StatusOK, nil},
+		{"re-pair during abandonment", codeCredentialCapacity, http.StatusOK, nil},
 		{"freed account slot", codeAccountCredentialCapacity, http.StatusOK, nil},
 		{"still full", codeAccountCredentialCapacity, http.StatusOK, ErrAccountCredentialCapacity},
 		{"revocation failed", codeCredentialCapacity, http.StatusServiceUnavailable, ErrCredentialCapacity},
@@ -146,6 +147,23 @@ func TestRestartActivationRacingRevocation(t *testing.T) {
 					}
 					return nil, errors.New("unexpected request")
 				})})
+				if tc.name == "re-pair during abandonment" {
+					// The new enrollment must join the in-flight cancellation when
+					// the console reports capacity, without sending a second request.
+					request.Installation.Action = AbandonInstallation
+					request.StartRevocations = func(work RevocationWork) {
+						go func() {
+							if status := work(t.Context()); status != RevocationClear {
+								t.Errorf("cleanup failed: %v", status)
+							}
+						}()
+					}
+					if result, err := service.Commit(t.Context(), request, nil); err != nil || result.Revocations != RevocationRunning {
+						t.Fatalf("abandonment waited for the console: status=%v err=%v", result.Revocations, err)
+					}
+					<-cancelling
+					request.Installation = InstallationDecision{}
+				}
 				result, err := service.Run(t.Context(), request, nil)
 				after, readErr := store.Load()
 				if !errors.Is(err, tc.wantErr) || readErr != nil || enrollments != 1 || claims != 1 {

@@ -325,6 +325,7 @@ messages! {
     RestartPairing => ("Pair again", "重新配对"),
     RelaySavedCleanupPending => ("Relay saved. Previous credential pending revocation.", "中转已保存，旧凭据待撤销。"),
     RevocationPending => ("Cancelled locally. Remote revocation is unconfirmed. Check the relay console.", "已在本机取消，未能确认远端撤销。请在中转控制台核对设备。"),
+    PairingAbandonedLocally => ("Pairing cancelled on this device", "已在本机放弃此次授权"),
     SetupCancelled => ("Setup cancelled", "设置已取消"),
     RelayUnavailable => ("Relay admission ended · Existing transfers may continue", "中转已无法接入 · 已连接的传输可能仍在继续"),
     HostClosed => ("WindShare has stopped", "WindShare 已停止"),
