@@ -310,25 +310,37 @@ describe('contact and link review on the public wall', () => {
       'Bravo @sam. It’s great!', 'Merci @luna. Très bien!',
       'Thank you so much @Bob. It works great ❤️', 'Kudos @Alice. Great work, thanks!',
       'Cheers @Bob. Love this ❤️', 'Kudos @Alice. Great work, team!', 'Thanks @Bob. Me too!',
+      'Love email UI @Max. Great job!',
       'Email works! Kudos @Bob. Great work!', 'Kudos @Sam. I ❤️ WindShare', 'Cheers @Bob. Nice, very useful!',
-      'Love the email sharing feature @Bob. Great work!',
       'Thanks for fixing email notifications for us @Bob. Great work!',
-      'Love the email feature @Bob. Great work!', 'Thanks for adding email support @Bob. Great work!',
       'Kudos @Bob. Wow!', 'Kudos @Bob. Me too!', 'Cheers @Sam. Yay!',
       'Bravo @Mira. Wow!', 'Merci @Kai. Me too!', 'Danke @Nia. Super, merci ❤️',
-      'Bravo @Mira. Cool ❤️', 'The email sharing feature @Bob. Great work!', 'Merci @Kai. Me too',
+      'Bravo @Mira. Cool ❤️', 'Merci @Kai. Me too',
       'Kudos @Bob. Awesome!', 'Bravo @Mira. Awesome!',
       'Kudos @Alice. Great!', 'Kudos @Alicia. Great!', 'Kudos @WindShare. Wow!',
       'Thank you so much @WindShare. Awesome!', 'Thanks @Bob. Live long and prosper!',
-      'Nice work @Contributors. Fantastic!', 'Love the email feature @Team. Great work.',
+      'Nice work @Contributors. Fantastic!',
       'Gracias @Contributors. Buen trabajo', 'Danke @Bob. Sehr hilfreich.',
       'Gracias @Ana. Genial!', 'Danke @Max. Super!', 'Awesome @Bob. Thanks!',
-      'I love your email feature @Bob. Great work!', 'alice @example. unusual!',
-      'Thanks for email support, nice work @Team. It works!', 'Thank you so much @WindShare. Wow!',
+      'alice @example. unusual!', 'Thank you so much @WindShare. Wow!',
     ]) {
       for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
         expect(classify(null, variant), variant).toEqual({ kind: 'published' })
         expect(classify(variant, null), variant).toEqual({ kind: 'published' })
+      }
+    }
+  })
+
+  it('preserves feedback while reviewing a clipped field that still looks like an introduced address', () => {
+    for (const text of [
+      'Love the email sharing feature @Bob. Great work!',
+      'Love the email feature @Bob. Great work!', 'Thanks for adding email support @Bob. Great work!',
+      'The email sharing feature @Bob. Great work!', 'Love the email feature @Team. Great work.',
+      'I love your email feature @Bob. Great work!', 'Thanks for email support, nice work @Team. It works!',
+    ]) {
+      for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
+        expect(classify(null, variant), variant).toEqual({ kind: 'published' })
+        expect(classify(variant, null), variant).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
       }
     }
   })
@@ -511,6 +523,7 @@ describe('contact review at the public display limit', () => {
     const before = store.getPublicWallSnapshot()
     const now = 1_760_000_000
     const throughPeriod = 'alice @example.'
+    const shownEmail = 'You can email alice @example. unusual'
     const samples = [
       { prefix: '👩‍💻' + '谢'.repeat(127), contact: '13812345678', shown: '1381234567' },
       { prefix: '👨‍👩‍👧‍👦' + '谢'.repeat(122), contact: 'bob@example.cn', shown: 'bob@example' },
@@ -525,6 +538,7 @@ describe('contact review at the public display limit', () => {
       ...['alice @mail', 'alice @mail.'].map(shown => ({
         prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - shown.length), contact: 'alice @mail. example.com', shown,
       })),
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - shownEmail.length), contact: shownEmail + ' for help.', shown: shownEmail },
       ...['com/help', 'live'].map(tail => ({
         prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - throughPeriod.length), contact: throughPeriod + ' ' + tail, shown: throughPeriod,
       })),
@@ -571,6 +585,32 @@ describe('contact review at the public display limit', () => {
     }
   })
 
+  it.each(['You can email', 'My email address', 'Email me directly at'])(
+    'keeps addresses introduced by "%s" in review despite hidden prose',
+    prompt => {
+      const prefix = prompt + ' '
+      for (const address of ['alice @example. unusual', 'a @b. test']) {
+        expectWallCut(prefix, address + ' for help.', null)
+        for (let end = 1; end < address.length; end++) {
+          expectWallCut(prefix + address.slice(0, end), address.slice(end) + ' for help.', 'pii_detected')
+        }
+        for (const hidden of ['', ' for help.', ' Thanks!', 'ly for details.']) {
+          expectWallCut(prefix + address, hidden, 'pii_detected')
+        }
+      }
+    },
+  )
+
+  it('only uses the visible reply to interpret feedback about email', () => {
+    const text = 'Love the email feature @Team. Great work.'
+    const candidateStart = text.indexOf('feature')
+    const replyStart = text.indexOf('work.')
+    for (let end = 1; end <= text.length; end++) {
+      const pending = end > candidateStart && end <= replyStart
+      expectWallCut(text.slice(0, end), text.slice(end), pending ? 'pii_detected' : null)
+    }
+  })
+
   it('never uses hidden punctuation, prose or a longer word to dismiss a visible mailbox', () => {
     for (const shown of [
       'alice @example. design', 'You can email a @b. design',
@@ -608,7 +648,6 @@ describe('contact review at the public display limit', () => {
       ['Thanks please email ', 'alice @example. museum for details.', 'pii_detected'],
       ['', 'Nice work @WindShare. Great.', null],
       ['', 'Danke @Max. Super!', null],
-      ['', 'Love the email feature @Team. Great work.', null],
       ['Thanks for your help — email me, use ', 'alex @studio. design for details.', 'pii_detected'],
       ['', 'alice @example. Cloud.', 'pii_detected'],
       ['', 'alice @example. com @Bob. Great work!', 'pii_detected'],

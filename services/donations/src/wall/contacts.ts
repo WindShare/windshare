@@ -34,13 +34,13 @@ export function containsMobile(visible: string, full: string): boolean {
   return start >= 0 && start < visible.length
 }
 
-// An unlisted suffix does not cancel a contact prompt. An embedded
-// mention of email can describe a feature when a separate reply follows.
-function introducesAddress(clause: string, suffix: string, tail: string): boolean {
+// The source may complete a clipped address. Only a visible continuation
+// can show that an embedded reference to email concerns a feature.
+function introducesAddress(clause: string, suffix: string, visibleTail: string): boolean {
   const label = [...clause.matchAll(CONTACT_LABEL)].at(-1)
   if (!label) return false
   if (label.index === 0 || !/mail$/i.test(label[0]) || FIELD_SEPARATOR.test(clause)) return true
-  if (!CONTINUATION.test(tail) || /\s\p{Dash}\s/u.test(clause)) return true
+  if (!CONTINUATION.test(visibleTail) || /\s\p{Dash}\s/u.test(clause)) return true
   return !clause.includes(',', label.index) && mailSuffixKind(suffix) !== 'unknown'
 }
 
@@ -84,12 +84,12 @@ function hasVisibleEmail(visible: string, full: string, head: RegExpExecArray, s
   const clause = full.slice(0, head.index).trimEnd().split(CLAUSE_BOUNDARY).at(-1)?.trimStart() ?? ''
   const suffixStart = head.index + head[0].length
   const suffixEnd = suffixStart + suffix.length
-  const tail = full.slice(suffixEnd)
-  if (introducesAddress(clause, suffix, tail)) return true
+  if (introducesAddress(clause, suffix, visible.slice(suffixEnd))) return true
 
   const clipped = suffixStart < visible.length && visible.length < suffixEnd
   if (clipped && isVisibleMailSuffix(visible.slice(suffixStart))) return true
 
+  const tail = full.slice(suffixEnd)
   // A reaction entirely outside the display cannot clear a visible domain.
   if (visible.length === suffixEnd && REACTION.test(tail) && isVisibleMailSuffix(suffix)) return true
   const following = full.slice(suffixStart)
