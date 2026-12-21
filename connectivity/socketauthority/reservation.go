@@ -1,10 +1,6 @@
 package socketauthority
 
-import (
-	"fmt"
-	"net/netip"
-	"slices"
-)
+import "fmt"
 
 // CapacityError preserves the accounting decision across admission and tracing.
 type CapacityError struct {
@@ -32,7 +28,7 @@ func (a *Authority) notifyLocked() { close(a.changed); a.changed = make(chan str
 type Request struct {
 	authority *Authority
 	key       pathKey
-	addresses []netip.Addr
+	plan      AddressPlan
 }
 
 // Changes must be sampled before Reserve so a concurrent release cannot be lost.
@@ -56,12 +52,12 @@ func (a *Authority) essentialReserveLocked() int {
 	reserve := 0
 	for path := range a.entries {
 		if path.optional {
-			reserve = max(reserve, len(path.addresses))
+			reserve = max(reserve, path.plan.required())
 		}
 	}
 	for _, reservation := range a.reservations {
 		if reservation.optional {
-			reserve = max(reserve, len(reservation.request.addresses))
+			reserve = max(reserve, reservation.request.plan.required())
 		}
 	}
 	return reserve
@@ -78,9 +74,9 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 	}
 	if entry := a.paths[r.key]; entry != nil {
 		if entry.closing != nil {
-			return nil, a.udpCapacityLocked(len(r.addresses))
+			return nil, a.udpCapacityLocked(r.plan.required())
 		}
-		if !slices.Equal(entry.addresses, r.addresses) {
+		if !entry.plan.equal(r.plan) {
 			return nil, ErrInvalid
 		}
 		// Reuse the warm local endpoints across serialized retries once the
@@ -93,14 +89,14 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 	}
 	reserve := 0
 	if optional {
-		reserve = max(len(r.addresses), a.essentialReserveLocked())
+		reserve = max(r.plan.required(), a.essentialReserveLocked())
 	}
-	if a.reservations[r.key] != nil || a.udpCount+a.udpReserved+len(r.addresses)+reserve > a.config.UDPCapacity {
-		return nil, a.udpCapacityLocked(len(r.addresses))
+	if a.reservations[r.key] != nil || a.udpCount+a.udpReserved+r.plan.required()+reserve > a.config.UDPCapacity {
+		return nil, a.udpCapacityLocked(r.plan.required())
 	}
 	reservation := &Reservation{request: r, optional: optional}
 	a.reservations[r.key] = reservation
-	a.udpReserved += len(r.addresses)
+	a.udpReserved += r.plan.required()
 	return reservation, nil
 }
 
@@ -131,8 +127,8 @@ func (r *Reservation) Activate() (*Lease, error) {
 		return r.lease, nil
 	}
 	delete(a.reservations, r.request.key)
-	a.udpReserved -= len(r.request.addresses)
-	lease, err := a.acquireLocked(r.request.key, r.request.addresses, r.optional)
+	a.udpReserved -= r.request.plan.required()
+	lease, err := a.acquireLocked(r.request.key, r.request.plan, r.optional)
 	a.notifyLocked()
 	a.mu.Unlock()
 	return lease, err
@@ -151,7 +147,7 @@ func (r *Reservation) Close() {
 	r.settled = true
 	if r.lease == nil {
 		delete(a.reservations, r.request.key)
-		a.udpReserved -= len(r.request.addresses)
+		a.udpReserved -= r.request.plan.required()
 		a.notifyLocked()
 	}
 	a.mu.Unlock()

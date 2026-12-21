@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/hoststun"
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -36,16 +37,17 @@ func (d Doctor) Run(ctx context.Context, active bool) Report {
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
 	report := Report{Active: active, Addresses: []Address{}}
+	var sockets socketauthority.AddressPlan
 	snapshot, _, err := networkstate.NewMonitor(d.source, 0).Poll(ctx, time.Now())
 	if err == nil {
-		report.Addresses = addresses(snapshot)
+		report.Addresses, sockets = addresses(snapshot)
 	} else if ctx.Err() == nil {
 		report.Checks = append(report.Checks, inspectionError(Interfaces, SnapshotUnavailable))
 	}
 	if active && ctx.Err() == nil {
 		plan := d.plan(ctx)
 		report.RelayScope = plan.scope
-		report.Checks = append(report.Checks, plan.run(ctx, report.Addresses, err)...)
+		report.Checks = append(report.Checks, plan.run(ctx, sockets, err)...)
 	}
 	if err := ctx.Err(); err != nil {
 		report.Checks = append(report.Checks, inspectionError(Inspection, failure(err)))
@@ -53,11 +55,15 @@ func (d Doctor) Run(ctx context.Context, active bool) Report {
 	return report
 }
 
-func addresses(snapshot networkstate.Snapshot) []Address {
+func addresses(snapshot networkstate.Snapshot) ([]Address, socketauthority.AddressPlan) {
 	all, routes := snapshot.Addresses(), snapshot.Routes()
 	selected := hostaddress.Candidates(all, routes)
-	result := make([]Address, 0, len(selected))
-	for _, candidate := range selected {
+	candidates := selected.Primary
+	if selected.HostOnly.IP.IsValid() {
+		candidates = append(candidates, selected.HostOnly)
+	}
+	result := make([]Address, 0, len(candidates))
+	for _, candidate := range candidates {
 		item := Address{IP: candidate.IP, Index: candidate.InterfaceIndex}
 		for _, addr := range all {
 			if addr.InterfaceIndex == item.Index && addr.IP == item.IP {
@@ -73,5 +79,5 @@ func addresses(snapshot networkstate.Snapshot) []Address {
 		}
 		result = append(result, item)
 	}
-	return result
+	return result, selected.SocketPlan()
 }

@@ -23,7 +23,7 @@ var _ r.Selector = (*NATPMP)(nil)
 func (p *NATPMP) Applicable(request r.Request) bool {
 	local := request.Endpoint.Local.Addr()
 	return request.Endpoint.Egress == p.Egress && local.Is4() && !request.Scope.Remote.IsValid() &&
-		p.Server.Addr().Is4() && p.Sources.Allows(local)
+		p.Server.Addr().Is4() && p.Sources.AllowsEndpoint(request.Endpoint)
 }
 
 // Each endpoint can query the same server concurrently. Only ordered replies

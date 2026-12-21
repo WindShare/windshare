@@ -93,7 +93,7 @@ func TestSourceRoutesShareDiscoveryOnlyOnTheirOwnEgress(t *testing.T) {
 	} {
 		ip := netip.MustParseAddr(c.source)
 		state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: c.index, IP: ip})
-		state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: c.index, Family: 4, Gateway: router, Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(ip, ip.BitLen())})
+		state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: c.index, Family: 4, Gateway: router, Origin: networkstate.RoutePolicyUDP, Source: netip.PrefixFrom(ip, ip.BitLen())})
 	}
 	snapshot, _ := (&networkstate.Observer{}).Observe(state, time.Now())
 	gateways := Defaults(snapshot, nil)
@@ -317,7 +317,7 @@ func TestSourcePolicyScopesAllGatewayProtocols(t *testing.T) {
 		Addresses: []networkstate.Address{{InterfaceIndex: 7, IP: lan}, {InterfaceIndex: 7, IP: bound}},
 		Routes: []networkstate.Route{
 			{InterfaceIndex: 7, Family: 4, Gateway: main},
-			{InterfaceIndex: 7, Family: 4, Gateway: router, Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(bound, bound.BitLen())},
+			{InterfaceIndex: 7, Family: 4, Gateway: router, Origin: networkstate.RoutePolicyUDP, Source: netip.PrefixFrom(bound, bound.BitLen())},
 		},
 	}
 	snapshot, _ := (&networkstate.Observer{}).Observe(state, time.Now())
@@ -358,7 +358,7 @@ func TestIPv6PolicyScopesEndpointWithoutChangingDiscoveryZone(t *testing.T) {
 	state := networkstate.State{
 		Addresses: []networkstate.Address{{InterfaceIndex: 7, IP: local}, {InterfaceIndex: 7, IP: bound}},
 		Routes: []networkstate.Route{{InterfaceIndex: 7, Family: 6, Gateway: netip.MustParseAddr("fe80::1%7"),
-			Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(bound, bound.BitLen())}},
+			Origin: networkstate.RoutePolicyUDP, Source: netip.PrefixFrom(bound, bound.BitLen())}},
 	}
 	snap, _ := (&networkstate.Observer{}).Observe(state, time.Now())
 	clients := Defaults(snap, nil)
@@ -375,5 +375,50 @@ func TestIPv6PolicyScopesEndpointWithoutChangingDiscoveryZone(t *testing.T) {
 		if client.(r.Selector).Applicable(req) {
 			t.Fatalf("%T accepted unrelated IPv6", client)
 		}
+	}
+}
+
+func TestGatewayGrantsFollowEndpointTransport(t *testing.T) {
+	local := netip.MustParseAddr("192.168.1.2")
+	main := netip.MustParseAddr("192.168.1.1")
+	udp := netip.MustParseAddr("192.168.1.3")
+	tcp := netip.MustParseAddr("192.168.1.4")
+	for _, tc := range []struct {
+		name     string
+		udp, tcp netip.Addr
+	}{
+		{"UDP override", udp, main}, {"TCP override", main, tcp}, {"separate policies", udp, tcp}, {"same router", udp, udp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := networkstate.State{Addresses: []networkstate.Address{{IP: local, InterfaceIndex: 7}},
+				Routes: []networkstate.Route{{InterfaceIndex: 7, Family: 4, Gateway: main}}}
+			for origin, gw := range map[networkstate.RouteOrigin]netip.Addr{networkstate.RoutePolicyUDP: tc.udp, networkstate.RoutePolicyTCP: tc.tcp} {
+				if gw != main {
+					state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: 7, Family: 4, Gateway: gw, Origin: origin, Source: netip.PrefixFrom(local, local.BitLen())})
+				}
+			}
+			snap, _ := (&networkstate.Observer{}).Observe(state, time.Now())
+			clients := Defaults(snap, nil)
+			routers := 2
+			if tc.udp == tc.tcp {
+				routers = 1
+			}
+			if len(clients) != 3*routers {
+				t.Fatalf("gateways=%v", clients)
+			}
+			for proto, gw := range map[r.Protocol]netip.Addr{r.UDP: tc.udp, r.TCP: tc.tcp} {
+				req := request()
+				req.Endpoint.Protocol = proto
+				var accepted []netip.Addr
+				for _, client := range clients {
+					if client.(r.Selector).Applicable(req) {
+						accepted = append(accepted, client.(interface{ CreationRouter() netip.Addr }).CreationRouter())
+					}
+				}
+				if !slices.Equal(accepted, []netip.Addr{gw, gw, gw}) {
+					t.Fatalf("protocol %v accepted %v, want only %v", proto, accepted, gw)
+				}
+			}
+		})
 	}
 }

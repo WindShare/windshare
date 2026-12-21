@@ -32,7 +32,7 @@ var _ r.Selector = (*PCP)(nil)
 func (p *PCP) Applicable(request r.Request) bool {
 	local := request.Endpoint.Local.Addr()
 	return request.Endpoint.Egress == p.Egress && p.Server.IsValid() &&
-		local.Is4() == p.Server.Addr().Is4() && p.Sources.Allows(local)
+		local.Is4() == p.Server.Addr().Is4() && p.Sources.AllowsEndpoint(request.Endpoint)
 }
 
 func (p *PCP) CreationRouter() netip.Addr { return p.Server.Addr() }

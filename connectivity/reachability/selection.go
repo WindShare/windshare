@@ -2,13 +2,30 @@ package reachability
 
 import "net/netip"
 
-// GatewaySources is frozen before publication. Nil means an interface-wide
-// default. Scoped routers share one client across all matching endpoints.
-type GatewaySources map[netip.Addr]struct{}
+// MappingProtocols describes the traffic through the mapping. The gateway
+// control protocol itself can use UDP for both kinds of mappings.
+type MappingProtocols uint8
+
+const (
+	MapUDP MappingProtocols = 1 << iota
+	MapTCP
+)
+
+// Nil means an interface-wide default. Scoped routers share one client
+// across all allowed sources, with independent grants for each transport.
+type GatewaySources map[netip.Addr]MappingProtocols
 
 func (s GatewaySources) Allows(ip netip.Addr) bool {
-	_, ok := s[ip]
-	return s == nil || ok
+	return s == nil || s[ip] != 0
+}
+
+func (s GatewaySources) AllowsEndpoint(endpoint Endpoint) bool {
+	if s == nil {
+		return true
+	}
+	allowed := s[endpoint.Local.Addr()]
+	return (endpoint.Protocol == UDP && allowed&MapUDP != 0) ||
+		(endpoint.Protocol == TCP && allowed&MapTCP != 0)
 }
 
 // Selector is optionally implemented by a Gateway to scope itself to matching

@@ -34,6 +34,9 @@ func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway
 		}
 		seen[key] = true
 		sources := bindings[key]
+		if sources != nil && len(sources) == 0 {
+			continue
+		}
 		egress := EgressID(route.InterfaceIndex)
 		server := netip.AddrPortFrom(route.Gateway, controlPort)
 		gateways = append(gateways, &PCP{Sources: sources, Server: server, Egress: egress, Observe: observe})
@@ -58,24 +61,52 @@ type router struct {
 	gateway netip.Addr
 }
 
-// The snapshot resolves overlapping routes to individual local addresses.
-// Collect the entire set before de-duplicating gateways in preference order.
+// A consistent policy decision supersedes only its source and transport.
+// Even a gatewayless policy route can establish that a protocol bypasses
+// the main router. Equal-priority main alternatives retain failover.
 func routerSources(routes []networkstate.Route) map[router]r.GatewaySources {
-	var bindings map[router]r.GatewaySources
+	type source struct {
+		index int
+		ip    netip.Addr
+	}
+	policy := make(map[source]r.MappingProtocols)
+	for _, route := range routes {
+		if route.Origin == networkstate.RouteMain {
+			continue
+		}
+		key := source{route.InterfaceIndex, route.Source.Addr()}
+		policy[key] |= policyProtocols(route.Origin)
+	}
+	bindings := make(map[router]r.GatewaySources)
 	for _, route := range routes {
 		if !route.Source.IsSingleIP() || !route.Gateway.IsValid() {
 			continue
-		}
-		if bindings == nil {
-			bindings = make(map[router]r.GatewaySources)
 		}
 		key := router{route.InterfaceIndex, route.Gateway}
 		if bindings[key] == nil {
 			bindings[key] = make(r.GatewaySources)
 		}
-		bindings[key][route.Source.Addr()] = struct{}{}
+		ip := route.Source.Addr()
+		allowed := policyProtocols(route.Origin)
+		if route.Origin == networkstate.RouteMain {
+			allowed = (r.MapUDP | r.MapTCP) &^ policy[source{key.index, ip}]
+		}
+		if allowed != 0 {
+			bindings[key][ip] |= allowed
+		}
 	}
 	return bindings
+}
+
+func policyProtocols(origin networkstate.RouteOrigin) r.MappingProtocols {
+	switch origin {
+	case networkstate.RoutePolicyUDP:
+		return r.MapUDP
+	case networkstate.RoutePolicyTCP:
+		return r.MapTCP
+	default:
+		return 0
+	}
 }
 
 // Only an on-link router can be identified by link-scoped SSDP. A router's

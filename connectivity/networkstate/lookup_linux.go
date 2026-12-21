@@ -13,44 +13,45 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Lookups are local kernel decisions, never packets. Documentation addresses
-// provide unrelated destinations if the first one is covered by a LAN prefix.
-// A more-specific match is never evidence for a default route.
+// Both destinations are local kernel queries, never packets. A single
+// target may have its own rule or a more specific route.
 var (
 	linuxLookupIPv4 = [...]netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("198.51.100.1")}
 	linuxLookupIPv6 = [...]netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("3fff::1")}
 )
 
-// A target can have its own routing rule. Only a match against the dump
-// proves this source uses the candidate. A different default is evidence
-// against it only after both destinations have had a chance to match.
-func resolveLinuxPolicy(ctx context.Context, addr Address, candidates []linuxDefaultRoute, lookup linuxRouteLookup) (Route, error) {
+// A destination-specific rule can redirect even a default-prefix match.
+// Consistent samples give us a useful policy egress for this transport.
+// Disagreement leaves the source eligible for host ICE without promoting
+// the sampled gateway or invalidating an independent main-table route.
+func resolveLinuxPolicy(ctx context.Context, addr Address, candidates []linuxDefaultRoute, protocol byte, lookup linuxRouteLookup) (Route, error) {
 	targets := linuxLookupIPv6
 	if addr.IP.Is4() {
 		targets = linuxLookupIPv4
 	}
-	var inconclusive error
-	decided := false
-	for _, target := range targets {
+	var match linuxDefaultRoute
+	for i, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return Route{}, err
 		}
-		entry, err := lookup(addr.IP, target)
+		entry, err := lookup(addr.IP, target, protocol)
 		if err != nil {
-			inconclusive = err
-			continue
+			return Route{}, err
 		}
-		if entry.AppliesTo(addr.InterfaceIndex, addr.IP) && slices.Contains(candidates, entry) {
-			entry.Origin = RoutePolicy
-			entry.Source = netip.PrefixFrom(addr.IP, addr.IP.BitLen())
-			return entry.Route, nil
+		if !entry.AppliesTo(addr.InterfaceIndex, addr.IP) || !slices.Contains(candidates, entry) {
+			return Route{}, nil
 		}
-		decided = true
+		if i > 0 && entry != match {
+			return Route{}, nil
+		}
+		match = entry
 	}
-	if decided {
-		return Route{}, nil
+	match.Source = netip.PrefixFrom(addr.IP, addr.IP.BitLen())
+	match.Origin = RoutePolicyUDP
+	if protocol == unix.IPPROTO_TCP {
+		match.Origin = RoutePolicyTCP
 	}
-	return Route{}, inconclusive
+	return match.Route, nil
 }
 
 var errLinuxRouteReply = errors.New("invalid route lookup response")
@@ -58,14 +59,14 @@ var errLinuxNotDefault = errors.New("lookup did not resolve to a usable default"
 
 // Give each request its own unicast socket. A rejected or unavailable policy
 // lookup must not block polling or invalidate unrelated main-table routes.
-func linuxFIBMatch(source, target netip.Addr) (linuxDefaultRoute, error) {
+func linuxFIBMatch(source, target netip.Addr, protocol byte) (linuxDefaultRoute, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, unix.NETLINK_ROUTE)
 	if err != nil {
 		return linuxDefaultRoute{}, err
 	}
 	defer func() { _ = unix.Close(fd) }()
 	kernel := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
-	request := linuxRouteRequest(source, target)
+	request := linuxRouteRequest(source, target, protocol)
 	if request == nil {
 		return linuxDefaultRoute{}, unix.EINVAL
 	}
@@ -97,9 +98,7 @@ func linuxFIBReply(data []byte) (linuxDefaultRoute, error) {
 			return linuxDefaultRoute{}, errLinuxRouteReply
 		}
 		errno := syscall.Errno(-int32(binary.NativeEndian.Uint32(reply.Data)))
-		// A host without an applicable routing rule has no default. Other
-		// failures (e.g. an unsupported lookup or an unreachable prefix)
-		// cannot establish whether a default applies to ordinary traffic.
+		// This result only describes the sampled destination.
 		if errno == unix.ENETUNREACH {
 			return linuxDefaultRoute{}, nil
 		}
@@ -112,8 +111,8 @@ func linuxFIBReply(data []byte) (linuxDefaultRoute, error) {
 	return entry, err
 }
 
-func linuxRouteRequest(source, target netip.Addr) []byte {
-	// Match a source-bound UDP socket without forcing an interface or table.
+func linuxRouteRequest(source, target netip.Addr, protocol byte) []byte {
+	// Match a source-bound socket without forcing an interface or table.
 	// FIB_MATCH reports the actual prefix instead of a cloned host route.
 	header := unix.RtMsg{Family: unix.AF_INET6, Src_len: uint8(source.BitLen()), Dst_len: uint8(target.BitLen()), Flags: unix.RTM_F_FIB_MATCH}
 	if source.Is4() {
@@ -127,7 +126,7 @@ func linuxRouteRequest(source, target netip.Addr) []byte {
 	}
 	data = appendLinuxRouteAttr(data, unix.RTA_SRC, source.AsSlice())
 	data = appendLinuxRouteAttr(data, unix.RTA_DST, target.AsSlice())
-	data = appendLinuxRouteAttr(data, unix.RTA_IP_PROTO, []byte{unix.IPPROTO_UDP})
+	data = appendLinuxRouteAttr(data, unix.RTA_IP_PROTO, []byte{protocol})
 	message := unix.NlMsghdr{Len: uint32(len(data)), Type: unix.RTM_GETROUTE, Flags: unix.NLM_F_REQUEST}
 	if _, err := binary.Encode(data, binary.NativeEndian, message); err != nil {
 		return nil

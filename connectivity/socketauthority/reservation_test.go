@@ -10,7 +10,7 @@ import (
 
 func socketRequest(t *testing.T, a *Authority, path byte) *Request {
 	t.Helper()
-	r, err := a.Request([16]byte{1}, 1, [16]byte{path}, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
+	r, err := a.Request([16]byte{1}, 1, [16]byte{path}, AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestMultiHomedOptionalPathsAndEssentialReserveFitDefaultBudgets(t *testing.
 			}
 			openPath := func(path byte, optional bool) *Lease {
 				t.Helper()
-				req, err := a.Request([16]byte{1}, 1, [16]byte{path}, addresses)
+				req, err := a.Request([16]byte{1}, 1, [16]byte{path}, AddressPlan{Primary: addresses})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -167,7 +167,7 @@ func TestMultiHomedOptionalPathsAndEssentialReserveFitDefaultBudgets(t *testing.
 			openPath(2, true)
 			openPath(3, true)
 			if addressCount == MaxAddressesPerPath {
-				req, err := a.Request([16]byte{1}, 1, [16]byte{4}, addresses)
+				req, err := a.Request([16]byte{1}, 1, [16]byte{4}, AddressPlan{Primary: addresses})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -294,7 +294,7 @@ func TestReservationAbandonmentAndFailedActivationReturnCapacity(t *testing.T) {
 	}
 	var absent *Reservation
 	absent.Close()
-	if _, err := a.Request([16]byte{1}, 1, [16]byte{1}, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}); !errors.Is(err, ErrInvalid) {
+	if _, err := a.Request([16]byte{1}, 1, [16]byte{1}, AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("impossible request should not queue", err)
 	}
 }
@@ -433,7 +433,7 @@ func TestClaimReleaseNotifiesTightCapacityWaiterAndAuthorityCloseCleansSupersede
 	t.Run("authority close closes both superseded and current allocations", func(t *testing.T) {
 		a := New(Config{UDPCapacity: 2})
 		r := socketRequest(t, a, 1)
-		lease1, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.addresses)
+		lease1, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.plan.Primary)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -442,7 +442,7 @@ func TestClaimReleaseNotifiesTightCapacityWaiterAndAuthorityCloseCleansSupersede
 			t.Fatal(err)
 		}
 		defer release1()
-		lease2, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.addresses)
+		lease2, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.plan.Primary)
 		if err != nil {
 			t.Fatal(err)
 		}

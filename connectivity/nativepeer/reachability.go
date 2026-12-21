@@ -13,10 +13,11 @@ func (n *NativePeerConnectivity) pathEndpointsLocked(path *pathResources) []reac
 		return nil
 	}
 	var endpoints []reachability.Endpoint
-	for _, local := range path.lease.Endpoints() {
+	udp, tcp := path.lease.PrimaryEndpoints()
+	for _, local := range udp {
 		endpoints = append(endpoints, reachability.Endpoint{Generation: path.generation, Egress: n.egressLocked(local.Addr()), Local: local, Protocol: reachability.UDP})
 	}
-	for _, local := range path.lease.TCPEndpoints() {
+	for _, local := range tcp {
 		endpoints = append(endpoints, reachability.Endpoint{Generation: path.generation, Egress: n.egressLocked(local.Addr()), Local: local, Protocol: reachability.TCP})
 	}
 	return endpoints

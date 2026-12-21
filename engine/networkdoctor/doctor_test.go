@@ -67,7 +67,7 @@ func TestInvalidSettingsDoNotFallBackToPublicServices(t *testing.T) {
 	if strings.Contains(string(data), "secret") {
 		t.Fatal("unsafe settings detail")
 	}
-	checks := d.plan(t.Context()).probeSockets(t.Context(), []Address{{IP: netip.MustParseAddr("127.0.0.1")}}, socketauthority.Config{})
+	checks := d.plan(t.Context()).probeSockets(t.Context(), socketauthority.AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}, socketauthority.Config{})
 	if checks[0].Status != Passed || checks[1].Status != Passed || checks[2] != skipped(STUN, SettingsUnavailable) {
 		t.Fatal("settings failure must preserve local socket evidence", checks)
 	}
@@ -140,7 +140,7 @@ func TestRelayFailureDoesNotFollowRedirect(t *testing.T) {
 }
 
 func TestSocketLifetimeAndOptionalTCPFailure(t *testing.T) {
-	addresses := []Address{{IP: netip.MustParseAddr("127.0.0.1")}}
+	addresses := socketauthority.AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}
 	plan := probePlan{}
 	var udp net.Addr
 	result := plan.probeSockets(t.Context(), addresses, socketauthority.Config{
@@ -187,9 +187,9 @@ func TestSTUNIndependentFamilyEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoints := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:1"), netip.MustParseAddrPort("192.0.2.3:1"), netip.MustParseAddrPort("[2001:db8::2]:1")}
+	endpoints := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:1"), netip.MustParseAddrPort("192.0.2.3:1"), netip.MustParseAddrPort("[fd00::2]:1"), netip.MustParseAddrPort("[2001:db8::2]:1")}
 	checks := probeSTUN(t.Context(), testBinding{}, endpoints, pool)
-	if len(checks) != 2 || checks[0].Reason != "timeout" || checks[0].Local != "192.0.2.2" || checks[1].Status != Passed {
+	if len(checks) != 2 || checks[0].Reason != "timeout" || checks[0].Local != "192.0.2.2" || checks[1].Local != "2001:db8::2" || checks[1].Status != Passed {
 		t.Fatal(checks)
 	}
 }
@@ -211,7 +211,7 @@ func TestDefaultRouteScopedToLocalSource(t *testing.T) {
 	lan := netip.MustParseAddr("192.0.2.20")
 	d := Doctor{source: state{
 		Addresses: []networkstate.Address{{InterfaceIndex: 1, IP: lan}, {InterfaceIndex: 1, IP: bound}},
-		Routes:    []networkstate.Route{{InterfaceIndex: 1, Family: 4, Origin: networkstate.RoutePolicy, Source: netip.PrefixFrom(bound, bound.BitLen())}},
+		Routes:    []networkstate.Route{{InterfaceIndex: 1, Family: 4, Origin: networkstate.RoutePolicyUDP, Source: netip.PrefixFrom(bound, bound.BitLen())}},
 	}}
 	got := d.Run(t.Context(), false).Addresses
 	if len(got) != 2 || got[0].IP != bound || !got[0].DefaultRoute || got[1].IP != lan || got[1].DefaultRoute {

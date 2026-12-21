@@ -18,7 +18,7 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-func (p probePlan) run(ctx context.Context, addresses []Address, snapshotErr error) []Check {
+func (p probePlan) run(ctx context.Context, plan socketauthority.AddressPlan, snapshotErr error) []Check {
 	ctx, cancel := context.WithTimeout(ctx, hoststun.Timeout+time.Second)
 	defer cancel()
 	// Keep output stable regardless of which service replies first.
@@ -31,30 +31,26 @@ func (p probePlan) run(ctx context.Context, addresses []Address, snapshotErr err
 	if snapshotErr != nil {
 		results = skippedSockets(SnapshotUnavailable)
 	} else {
-		results = p.probeSockets(ctx, addresses, socketauthority.Config{})
+		results = p.probeSockets(ctx, plan, socketauthority.Config{})
 	}
 	wg.Wait()
 	results = append(results, p.checks...)
 	return append(results, relays...)
 }
 
-func (p probePlan) probeSockets(ctx context.Context, addresses []Address, config socketauthority.Config) []Check {
+func (p probePlan) probeSockets(ctx context.Context, plan socketauthority.AddressPlan, config socketauthority.Config) []Check {
 	if err := ctx.Err(); err != nil {
 		return skippedSockets(failure(err))
 	}
-	if len(addresses) == 0 {
+	if len(plan.Primary) == 0 && !plan.HostOnly.IsValid() {
 		return skippedSockets(NoCandidate)
-	}
-	ips := make([]netip.Addr, len(addresses))
-	for i, addr := range addresses {
-		ips[i] = addr.IP
 	}
 	// A private authority cannot consume real transfer reservations or retain a
 	// lease across runs. Its only path mirrors the complete first ICE allocation.
 	authority := socketauthority.New(config)
 	defer authority.Close()
 	const localID = 1
-	lease, err := authority.Acquire([16]byte{localID}, localID, [16]byte{localID}, ips)
+	lease, err := authority.AcquirePlan([16]byte{localID}, localID, [16]byte{localID}, plan)
 	if err != nil {
 		checks := skippedSockets(UDPUnavailable)
 		checks[0] = result(UDP, err)
@@ -70,7 +66,11 @@ func (p probePlan) probeSockets(ctx context.Context, addresses []Address, config
 		return append(checks, result(STUN, err))
 	}
 	defer release()
-	return append(checks, probeSTUN(ctx, mux, lease.Endpoints(), p.pool)...)
+	endpoints, _ := lease.PrimaryEndpoints()
+	if len(endpoints) == 0 {
+		return append(checks, skipped(STUN, NoCandidate))
+	}
+	return append(checks, probeSTUN(ctx, mux, endpoints, p.pool)...)
 }
 
 func skippedSockets(reason Reason) []Check {
@@ -87,8 +87,12 @@ func probeSTUN(ctx context.Context, mux hoststun.Binding, endpoints []netip.Addr
 		if local.Addr().Is6() {
 			slot = 1
 		}
-		if !locals[slot].IsValid() {
+		if !locals[slot].IsValid() || (local.Addr().Is6() && locals[slot].Addr().IsPrivate() && !local.Addr().IsPrivate()) {
 			locals[slot] = local
+		}
+	}
+	for _, local := range locals {
+		if local.IsValid() {
 			ips = append(ips, local.Addr())
 		}
 	}

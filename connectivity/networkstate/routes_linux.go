@@ -21,7 +21,7 @@ type linuxDefaultRoute struct {
 	table uint32
 }
 
-type linuxRouteLookup func(source, target netip.Addr) (linuxDefaultRoute, error)
+type linuxRouteLookup func(source, target netip.Addr, protocol byte) (linuxDefaultRoute, error)
 
 func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, active map[int]net.Interface, addresses []Address, lookup linuxRouteLookup) (State, error) {
 	state := State{Addresses: addresses}
@@ -56,20 +56,16 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 		}) {
 			continue
 		}
-		route, err := resolveLinuxPolicy(ctx, addr, candidates, lookup)
-		if ctx.Err() != nil {
-			return State{}, ctx.Err()
-		}
-		if err != nil {
-			slog.DebugContext(ctx, "linux_policy_route_unconfirmed", "interface_index", addr.InterfaceIndex, "source_bits", addr.IP.BitLen(), "error", err)
-			if addr.IP.Is6() && !addr.IP.IsPrivate() {
-				if state.unconfirmedIPv6 == nil {
-					state.unconfirmedIPv6 = make(map[localAddress]struct{})
-				}
-				state.unconfirmedIPv6[localAddress{addr.InterfaceIndex, addr.IP}] = struct{}{}
+		for _, protocol := range [...]byte{unix.IPPROTO_UDP, unix.IPPROTO_TCP} {
+			route, err := resolveLinuxPolicy(ctx, addr, candidates, protocol, lookup)
+			if ctx.Err() != nil {
+				return State{}, ctx.Err()
 			}
-		} else if route.InterfaceIndex != 0 {
-			state.Routes = append(state.Routes, route)
+			if err != nil {
+				slog.DebugContext(ctx, "linux_policy_route_unconfirmed", "interface_index", addr.InterfaceIndex, "source_bits", addr.IP.BitLen(), "protocol", protocol, "error", err)
+			} else if route.InterfaceIndex != 0 {
+				state.Routes = append(state.Routes, route)
+			}
 		}
 	}
 	return state, nil

@@ -102,9 +102,9 @@ func TestLinkLocalIPv6ExcludedFromAddressAndSTUNSelection(t *testing.T) {
 	}, nil)
 	want := []netip.Addr{
 		netip.MustParseAddr("169.254.1.2"),
-		netip.MustParseAddr("2001:4860::1"),
-		netip.MustParseAddr("192.168.1.10"),
 		netip.MustParseAddr("fd00::1"),
+		netip.MustParseAddr("192.168.1.10"),
+		netip.MustParseAddr("2001:4860::1"),
 	}
 	if !slices.Equal(chosen, want) {
 		t.Fatalf("selectAddresses = %v, want %v", chosen, want)
@@ -223,5 +223,37 @@ func TestPrewarmIsSessionOwnedUntilSessionClose(t *testing.T) {
 	h.native.CloseSession(session)
 	if !h.native.ClaimPrewarm([16]byte{2}) {
 		t.Fatal("new authenticated session denied")
+	}
+}
+
+func TestHostOnlyIPv6StaysOffPublicDiscoveryAndMappingPaths(t *testing.T) {
+	h := newHarness(t)
+	ip := netip.MustParseAddr("2001:db8:1::5")
+	h.monitor.state.Addresses = append(h.monitor.state.Addresses, networkstate.Address{InterfaceIndex: 1, IP: ip})
+	pool, err := icepolicy.NewICEEndpointPool([]icepolicy.Endpoint{
+		{ID: "v6", Family: "ipv6", URL: "stun:[2001:db8::1]:3478", Trust: "local", Enabled: true},
+		{ID: "v4", Family: "ipv4", URL: "stun:192.0.2.1:3478", Trust: "local", Enabled: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.native.config.Pool = func() icepolicy.ICEEndpointPool { return pool }
+	_, _ = h.native.NewPeerConnection(t.Context(), request(1))
+	if len(h.requests) != 1 {
+		t.Fatal("no attempt")
+	}
+	got := h.requests[0]
+	lease := got.SocketLease
+	if len(lease.Endpoints()) != 2 || lease.HostOnly() != ip || len(lease.TCPEndpoints()) != 2 {
+		t.Fatal(lease.Endpoints(), lease.TCPEndpoints())
+	}
+	if servers := got.ICE.DiscoveryServers(); len(servers) != 1 || servers[0].Host != "192.0.2.1" {
+		t.Fatal(servers)
+	}
+	h.native.mu.Lock()
+	endpoints := h.native.pathEndpointsLocked(&pathResources{lease: lease, generation: lease.GenerationID()})
+	h.native.mu.Unlock()
+	if len(endpoints) != 2 || endpoints[0].Local.Addr() == ip || endpoints[1].Local.Addr() == ip {
+		t.Fatalf("gateway demand: %v", endpoints)
 	}
 }

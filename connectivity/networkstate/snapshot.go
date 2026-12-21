@@ -28,19 +28,10 @@ type Address struct {
 	ValidUntil     time.Time
 }
 
-type localAddress struct {
-	index int
-	ip    netip.Addr
-}
-
 type State struct {
 	Addresses      []Address
 	Routes         []Route
 	ResumeSequence uint64
-
-	// An inconclusive policy lookup may keep a local ICE candidate, but
-	// grants no router, default-route status or interface priority.
-	unconfirmedIPv6 map[localAddress]struct{}
 }
 type Snapshot struct {
 	generation uint64
@@ -63,7 +54,7 @@ func normalize(state State, now time.Time) State {
 	}
 	for _, a := range state.Addresses {
 		a.IP = a.IP.Unmap()
-		if !a.IP.IsValid() || a.IP.IsUnspecified() || a.IP.IsLoopback() || a.IP.IsMulticast() || a.Tentative || a.Deprecated || (!a.ValidUntil.IsZero() && !now.Before(a.ValidUntil)) || (!a.PreferredUntil.IsZero() && !now.Before(a.PreferredUntil)) {
+		if a.InterfaceIndex <= 0 || !a.IP.IsValid() || a.IP.IsUnspecified() || a.IP.IsLoopback() || a.IP.IsMulticast() || a.Tentative || a.Deprecated || (!a.ValidUntil.IsZero() && !now.Before(a.ValidUntil)) || (!a.PreferredUntil.IsZero() && !now.Before(a.PreferredUntil)) {
 			continue
 		}
 		result.Addresses = append(result.Addresses, a)
@@ -76,15 +67,6 @@ func normalize(state State, now time.Time) State {
 	})
 	result.Addresses = slices.Compact(result.Addresses)
 	result.Routes = normalizeRoutes(state.Routes, result.Addresses)
-	result.Addresses = slices.DeleteFunc(result.Addresses, func(a Address) bool {
-		if !a.IP.Is6() || !a.IP.IsGlobalUnicast() || a.IP.IsPrivate() {
-			return false
-		}
-		_, uncertain := state.unconfirmedIPv6[localAddress{a.InterfaceIndex, a.IP}]
-		return !uncertain && !slices.ContainsFunc(result.Routes, func(r Route) bool {
-			return r.AppliesTo(a.InterfaceIndex, a.IP)
-		})
-	})
 	return result
 }
 

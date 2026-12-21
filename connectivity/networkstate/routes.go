@@ -10,7 +10,10 @@ type RouteOrigin uint8
 
 const (
 	RouteMain RouteOrigin = iota
-	RoutePolicy
+	// Policy samples are local to a source and transport. They can coexist
+	// with a main-table default even when all three gateways differ.
+	RoutePolicyUDP
+	RoutePolicyTCP
 )
 
 // Route describes a default egress. In raw State, Source can be a prefix
@@ -30,11 +33,6 @@ func (r Route) AppliesTo(index int, ip netip.Addr) bool {
 		((r.Family == 4 && ip.Is4()) || (r.Family == 6 && ip.Is6()))
 }
 
-// Metrics on a policy table cannot displace a main-table uplink.
-func (r Route) ComparePreference(other Route) int {
-	return cmp.Or(cmp.Compare(r.Origin, other.Origin), cmp.Compare(r.Metric, other.Metric))
-}
-
 func normalizeRoutes(routes []Route, addresses []Address) []Route {
 	if len(routes) == 0 {
 		return nil
@@ -46,7 +44,7 @@ func normalizeRoutes(routes []Route, addresses []Address) []Route {
 		if route.InterfaceIndex <= 0 || (route.Family != 4 && route.Family != 6) {
 			continue
 		}
-		if route.Origin == RoutePolicy && !route.Source.IsSingleIP() {
+		if route.Origin > RoutePolicyTCP || (route.Origin != RouteMain && !route.Source.IsSingleIP()) {
 			continue
 		}
 		route.Source = route.Source.Masked()
@@ -61,7 +59,7 @@ func normalizeRoutes(routes []Route, addresses []Address) []Route {
 		if n := cmp.Compare(a.Family, b.Family); n != 0 {
 			return n
 		}
-		if n := a.ComparePreference(b); n != 0 {
+		if n := cmp.Or(cmp.Compare(a.Origin, b.Origin), cmp.Compare(a.Metric, b.Metric)); n != 0 {
 			return n
 		}
 		if n := cmp.Compare(a.InterfaceIndex, b.InterfaceIndex); n != 0 {
@@ -72,9 +70,9 @@ func normalizeRoutes(routes []Route, addresses []Address) []Route {
 	return slices.Compact(normalized)
 }
 
-// Project overlapping defaults once, before routing facts reach ICE, gateway
-// discovery and diagnostics. Expired sources leave the generation with
-// their routes. Unscoped links retain their interface-wide defaults.
+// Only prefixes in the same table compete for specificity. Keep policy
+// observations alongside the main default so consumers can distinguish
+// transport-specific evidence from an interface-wide route.
 func bindRouteSources(routes []Route, addresses []Address) []Route {
 	type link struct {
 		index int
@@ -100,21 +98,15 @@ func bindRouteSources(routes []Route, addresses []Address) []Route {
 	}
 	for _, a := range addresses {
 		group := scoped[link{a.InterfaceIndex, a.IP.Is4()}]
-		start := len(bound)
-		var best Route
+		mainBits := -1
 		for _, r := range group {
-			if !r.AppliesTo(a.InterfaceIndex, a.IP) {
-				continue
+			if r.Origin == RouteMain && r.AppliesTo(a.InterfaceIndex, a.IP) {
+				mainBits = max(mainBits, r.Source.Bits())
 			}
-			// A confirmed policy decision overrides even a matching main-table
-			// host prefix. Equally specific alternatives retain failover.
-			scope := cmp.Or(cmp.Compare(r.Source.Bits(), best.Source.Bits()), cmp.Compare(r.Origin, best.Origin))
-			if scope < 0 {
+		}
+		for _, r := range group {
+			if !r.AppliesTo(a.InterfaceIndex, a.IP) || (r.Origin == RouteMain && r.Source.Bits() != mainBits) {
 				continue
-			}
-			if scope > 0 {
-				best = r
-				bound = bound[:start]
 			}
 			r.Source = netip.PrefixFrom(a.IP, a.IP.BitLen())
 			bound = append(bound, r)

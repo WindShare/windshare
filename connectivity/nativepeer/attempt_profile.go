@@ -5,7 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
@@ -13,7 +12,7 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
 
-func (n *NativePeerConnectivity) selectProfileLocked(snapshot networkstate.Snapshot, path *pathResources, sequence uint64, now time.Time) icepolicy.AttemptICEProfile {
+func (n *NativePeerConnectivity) selectProfileLocked(snapshot networkstate.Snapshot, addresses []netip.Addr, path *pathResources, sequence uint64, now time.Time) icepolicy.AttemptICEProfile {
 	if path.waveStarted.IsZero() || now.Sub(path.waveStarted) >= WaveLifetime {
 		path.waveStarted = now
 		path.endpointIDs = nil
@@ -24,7 +23,6 @@ func (n *NativePeerConnectivity) selectProfileLocked(snapshot networkstate.Snaps
 	if n.config.Pool != nil {
 		pool = n.config.Pool()
 	}
-	addresses := hostaddress.Select(snapshot.Addresses(), snapshot.Routes())
 	selection := icepolicy.NewSelectionRequest(snapshot.GenerationID(), path.waveStarted, sequence, now, addresses)
 	selection.UsedEndpointIDs = path.endpointIDs
 	selection.UsedFailureDomains = path.failureDomains

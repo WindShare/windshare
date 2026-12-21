@@ -63,7 +63,7 @@ type autoToken struct {
 func (a *Auto) CreationRouter() netip.Addr { return a.Gateway }
 
 func (a *Auto) Applicable(request r.Request) bool {
-	if request.Endpoint.Egress != a.Egress || !a.Sources.Allows(request.Endpoint.Local.Addr()) {
+	if request.Endpoint.Egress != a.Egress || !a.Sources.AllowsEndpoint(request.Endpoint) {
 		return false
 	}
 	ip := request.Endpoint.Local.Addr()
