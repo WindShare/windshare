@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -27,6 +28,7 @@ func pairingApp(t *testing.T, store relayconfig.FileStore, deps relaysetup.Depen
 	setup := newNativeSetup(store, e)
 	a, _, _ := fixture(t)
 	a.deps.setup, a.deps.load = setup.run, store.Load
+	a.deps.relayRecovery, a.deps.retryRelayRevocations = e.RelayRecovery, e.RetryRelayRevocations
 	return a
 }
 
@@ -54,7 +56,7 @@ func TestDesktopReplacesInterruptedAuthorizationAfterRelayRemoval(t *testing.T) 
 		return app.snapshot().Setup
 	}
 	original := run(SetupInput{ID: "reauth", RelayURL: relay.URL, RelayOperation: relaysetup.AuthorizeDevice})
-	if original.InterruptedInstallation == "" {
+	if original.InterruptedInstallation.Attempt == "" {
 		t.Fatal("expected interrupted reauthorization")
 	}
 	removed := run(SetupInput{ID: "remove", Preference: &relayconfig.PreferenceEdit{Action: "remove", Value: relay.URL}})
@@ -64,13 +66,13 @@ func TestDesktopReplacesInterruptedAuthorizationAfterRelayRemoval(t *testing.T) 
 
 	input := SetupInput{ID: "add", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile, AccessKey: "manual-key"}
 	offer := run(input)
-	if offer.InterruptedInstallation == "" || offer.InterruptedInstallation == original.InterruptedInstallation || cancellations.Load() != 0 {
+	if offer.InterruptedInstallation.Options != relaysetup.CanReplace || offer.InterruptedInstallation.Attempt == "" || offer.InterruptedInstallation.Attempt == original.InterruptedInstallation.Attempt || cancellations.Load() != 0 {
 		t.Fatal("missing a replacement choice for the removed relay")
 	}
 	input.ID, input.AccessKey = "invalid", "invalid key"
-	input.InstallationDecision = relaysetup.InstallationDecision{Action: relaysetup.ReplaceInstallation, Attempt: offer.InterruptedInstallation}
+	input.InstallationDecision = relaysetup.InstallationDecision{Action: relaysetup.ReplaceInstallation, Attempt: offer.InterruptedInstallation.Attempt}
 	rejected := run(input)
-	if rejected.InterruptedInstallation != offer.InterruptedInstallation || cancellations.Load() != 0 {
+	if rejected.InterruptedInstallation.Attempt != offer.InterruptedInstallation.Attempt || cancellations.Load() != 0 {
 		t.Fatal("rejected key lost the replacement choice")
 	}
 
@@ -91,7 +93,7 @@ func TestDesktopFullImportAllowsExistingKeyAfterShutdown(t *testing.T) {
 	input := SetupInput{ID: "first", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
 	submitPairing(t, app, input)
 	app.work.Wait()
-	if failed := app.snapshot().Setup; failed.State != "failed" || failed.InterruptedInstallation == "" {
+	if failed := app.snapshot().Setup; failed.State != "failed" || failed.InterruptedInstallation.Attempt == "" {
 		t.Fatal("expected interrupted installation")
 	}
 	imported := relayconfig.Config{FrontURL: "https://new.example", Profiles: []relayprofile.Candidate{{PublicURL: "https://other.example"}}}
@@ -123,7 +125,7 @@ func TestDesktopKeepsRevocationWarningAlongsideInterruptedReplacement(t *testing
 	input := SetupInput{ID: "first", RelayURL: relay.URL, RelayOperation: relaysetup.AddProfile}
 	submitPairing(t, app, input)
 	app.work.Wait()
-	original := app.snapshot().Setup.InterruptedInstallation
+	original := app.snapshot().Setup.InterruptedInstallation.Attempt
 	if original == "" {
 		t.Fatal("missing initial attempt")
 	}
@@ -133,7 +135,7 @@ func TestDesktopKeepsRevocationWarningAlongsideInterruptedReplacement(t *testing
 	submitPairing(t, app, input)
 	app.work.Wait()
 	replacement := app.snapshot().Setup
-	if replacement.State != "failed" || replacement.Error == nil || replacement.Error.Code == "setup_revocation_pending" || !replacement.RevocationPending || replacement.InterruptedInstallation == "" || replacement.InterruptedInstallation == original || cancellations.Load() != 1 {
+	if replacement.State != "failed" || replacement.Error == nil || replacement.Error.Code == "setup_revocation_pending" || !replacement.RevocationPending || replacement.InterruptedInstallation.Attempt == "" || replacement.InterruptedInstallation.Attempt == original || cancellations.Load() != 1 {
 		t.Fatalf("lost primary failure or previous cancellation: %+v", replacement)
 	}
 
@@ -144,7 +146,7 @@ func TestDesktopKeepsRevocationWarningAlongsideInterruptedReplacement(t *testing
 		t.Fatalf("stale discard affected the replacement: %+v", stale)
 	}
 
-	input.ID, input.Attempt = "abandon", replacement.InterruptedInstallation
+	input.ID, input.Attempt = "abandon", replacement.InterruptedInstallation.Attempt
 	submitPairing(t, app, input)
 	app.work.Wait()
 	if discarded := app.snapshot().Setup; discarded.RelaySaved || discarded.Error == nil || discarded.Error.Code != "setup_revocation_pending" || cancellations.Load() != 2 {
@@ -178,5 +180,38 @@ func TestDesktopAbandonmentNeverReportsASavedRelay(t *testing.T) {
 	app.work.Wait()
 	if view := app.snapshot().Setup; view.State != "cancelled" || view.RelaySaved || view.Error != nil {
 		t.Fatalf("unexpected discard result: %+v", view)
+	}
+}
+
+func TestSavingRelayDoesNotWaitForOldRevocations(t *testing.T) {
+	app, _, _ := fixture(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	app.deps.retryRelayRevocations = func(ctx context.Context, _ string) error {
+		close(started)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	app.deps.setup = func(_ context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
+		return SetupResult{RelayURL: input.RelayURL, RelaySaved: true, RevocationPending: input.ID == "first"}, nil
+	}
+	submitPairing(t, app, SetupInput{ID: "first", RelayURL: "https://first.example", RelayOperation: relaysetup.AddProfile})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing post-commit revocation")
+	}
+	if view := app.snapshot().Setup; view.State != "finished" || !view.RelaySaved || !view.RevocationPending {
+		t.Fatalf("cleanup delayed the committed profile: %+v", view)
+	}
+	submitPairing(t, app, SetupInput{ID: "second", RelayURL: "https://second.example", RelayOperation: relaysetup.AddProfile})
+	close(release)
+	app.work.Wait()
+	if view := app.snapshot().Setup; view.ID != "second" || view.State != "finished" || view.RevocationPending {
+		t.Fatalf("late cleanup changed the new setup: %+v", view)
 	}
 }

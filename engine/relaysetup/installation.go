@@ -53,12 +53,10 @@ func (run *Service) install(ctx context.Context, observed Snapshot, candidate re
 	}
 	// Offline key imports commit independently of the old console.
 	result := installationResult(saved.Config, candidate.PublicURL, "")
-	if recovering {
-		// The new key is active. Defer network cleanup until the receipt is on disk.
-		result.RevocationPending = saved.hasRevocation(candidate.PublicURL)
-	} else {
-		result.RevocationPending = run.retryRevocations(ctx, saved, Request{URL: candidate.PublicURL}) != nil
-	}
+	// Even if publication left a busy sidecar, the application can use the
+	// profile. A retry must reopen the receipt and pass the write transaction
+	// in revoke before it is allowed to contact the console.
+	result.RevocationPending = saved.hasRevocation(candidate.PublicURL)
 	return result, nil
 }
 
@@ -119,10 +117,6 @@ func (run *Service) resume(ctx context.Context, pending *installationRecord, req
 	}
 	run.dependencies.Log.Info("relay_installation_resumed", "operation_id", next.OperationID, "generation", next.Generation)
 	result, err := run.confirm(ctx, &next, progress)
-	if err == nil {
-		result.RevocationPending = run.retryRevocations(ctx, saved, request) != nil
-	} else {
-		result.RevocationPending = saved.hasRevocation(request.URL)
-	}
+	result.RevocationPending = saved.hasRevocation(request.URL)
 	return result, err
 }

@@ -31,6 +31,50 @@ fn pending_create() -> (Shared, BTreeMap<u64, Request>) {
 }
 
 #[test]
+fn relay_recovery_is_private_and_independent_of_foreground_setup() {
+    let (shared, mut pending) = pending_create();
+    let original = Arc::clone(&shared.model.lock().unwrap());
+    let (reply, recovery) = async_channel::bounded(1);
+    pending.insert(
+        2,
+        Request {
+            id: "2".into(),
+            command: Command::RelayRecovery { reply },
+        },
+    );
+    let (reply, retry) = async_channel::bounded(1);
+    pending.insert(
+        3,
+        Request {
+            id: "3".into(),
+            command: Command::RetryRelayRevocations {
+                relay_url: "https://relay.example".into(),
+                reply,
+            },
+        },
+    );
+    receive(
+        &shared,
+        &mut pending,
+        r#"{"version":1,"id":"3","error":{"code":"setup_revocation_pending","message":"offline"}}"#,
+    )
+    .unwrap();
+    assert!(retry.is_closed() && retry.is_empty());
+    receive(&shared, &mut pending, r#"{"version":1,"id":"2","relay_recovery":{
+        "relays":[{"relay_url":"https://relay.example","installation":{"attempt":"a","options":"replace"},"revocation_pending":true}],
+        "damaged_records":["setup/bad.json"]
+    }}"#).unwrap();
+    let view = recovery.try_recv().unwrap();
+    assert!(
+        matches!(&view.relays[0].installation, Some(crate::InstallationOffer::Replace { attempt }) if attempt == "a")
+    );
+    assert!(view.relays[0].revocation_pending);
+    assert_eq!(view.damaged_records, ["setup/bad.json"]);
+    assert!(pending.contains_key(&1));
+    assert!(Arc::ptr_eq(&original, &shared.model.lock().unwrap()));
+}
+
+#[test]
 fn empty_control_frames_never_acknowledge_unanswered_commands() {
     let (shared, mut pending) = pending_create();
     receive(&shared, &mut pending, r#"{"version":1}"#).unwrap();

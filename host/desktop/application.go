@@ -63,6 +63,8 @@ type dependencies struct {
 	discardReceive        func(context.Context, string, receivecontract.OperationID, receivecontract.DiscardPolicy) (recovery.DiscardReport, error)
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
+	relayRecovery         func() (relaysetup.Recovery, error)
+	retryRelayRevocations func(context.Context, string) error
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
 	log                   func(string, any)
 	addDropped            func(uint64)

@@ -10,6 +10,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/relaysetup"
 )
 
 func TestControlAuthenticatesAndRecoversAfterLostCreateReply(t *testing.T) {
@@ -99,5 +100,79 @@ func TestObservationsStayOutOfControlQueueAndSnapshotsCarryRelayAvailability(t *
 		snapshot.Shares[0].Relay.Available != 1 || snapshot.Shares[0].Relay.Total != 1 ||
 		!snapshot.Shares[0].Relay.EverReady {
 		t.Fatalf("unexpected relay availability snapshot: %+v", snapshot.Shares[0].Relay)
+	}
+}
+
+func TestRelayRecoveryRepliesDoNotBlockControlOrPublishSetup(t *testing.T) {
+	a, _, _ := fixture(t)
+	const relay = "https://relay.example"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	a.deps.retryRelayRevocations = func(ctx context.Context, url string) error {
+		if url != relay {
+			t.Error("retry lost its target")
+		}
+		close(entered)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	a.deps.relayRecovery = func() (relaysetup.Recovery, error) {
+		return relaysetup.Recovery{Relays: []relaysetup.RelayRecovery{{
+			RelayURL: relay, RevocationPending: true,
+			Installation: &relaysetup.InstallationOffer{Options: relaysetup.CanResume, Attempt: "claim"},
+		}}}, nil
+	}
+	server, err := listen(a, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws://"+server.address+"/control", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer token"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.CloseNow() }()
+	read := func() Message {
+		t.Helper()
+		var reply Message
+		if err := wsjson.Read(ctx, conn, &reply); err != nil || reply.Error != nil {
+			t.Fatalf("unexpected control response: %v %v", err, reply.Error)
+		}
+		return reply
+	}
+	initial := read()
+	if initial.Snapshot == nil || initial.RelayRecovery != nil {
+		t.Fatal("startup published recovery")
+	}
+	if err := wsjson.Write(ctx, conn, Request{ID: "1", Command: "retry_relay_revocations", RelayURL: relay}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := wsjson.Write(ctx, conn, Request{ID: "2", Command: "relay_recovery"}); err != nil {
+		t.Fatal(err)
+	}
+	reply := read()
+	if reply.ID != "2" || reply.Snapshot != nil || reply.RelayRecovery == nil || len(reply.RelayRecovery.Relays) != 1 {
+		t.Fatal("recovery failed to return independently")
+	}
+	item := reply.RelayRecovery.Relays[0]
+	if item.Installation == nil || item.Installation.Options != relaysetup.CanResume || !item.RevocationPending {
+		t.Fatal("pending installation and revocation must coexist")
+	}
+	close(release)
+	if reply := read(); reply.ID != "1" || reply.Snapshot != nil || a.snapshot().Revision != initial.Snapshot.Revision {
+		t.Fatal("revocation retry touched the foreground workflow")
 	}
 }

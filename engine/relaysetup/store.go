@@ -17,7 +17,7 @@ type Snapshot struct {
 	relayconfig.Config
 	ConsoleApprovals relayconfig.ConsoleApprovals
 	importID         string
-	invalidRecords   int
+	invalidRecords   []string
 	installations    map[string]*installationRecord
 	revocations      map[string]revocation
 	// observedPublicRelays carries transaction-scoped observations from an
@@ -166,7 +166,7 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 			}
 		}
 	}
-	snapshot.invalidRecords++
+	snapshot.invalidRecords = append(snapshot.invalidRecords, name)
 	slog.Warn("relay_installation_record_invalid", "record", name)
 	return nil
 }

@@ -150,8 +150,10 @@ func Start(network *networkconfig.Config, redemption RedemptionService) (*Host, 
 			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root, Diagnostics: trace.captureSink()}).Discard(ctx, id, policy)
 		},
 		close: application.Close, load: relayconfig.Load, log: log.Record, addDropped: log.AddDropped,
-		setup:       setup.run,
-		senderTrace: trace,
+		relayRecovery:         application.RelayRecovery,
+		retryRelayRevocations: application.RetryRelayRevocations,
+		setup:                 setup.run,
+		senderTrace:           trace,
 	}
 	if accounts := application.Accounts(); accounts != nil {
 		deps.accounts = accounts

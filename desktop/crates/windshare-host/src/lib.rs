@@ -32,9 +32,9 @@ pub use config_failure::{
 };
 pub use model::ShareAuthorization;
 pub use setup::{
-    ApprovalLimit, DeviceApproval, PreferenceEdit, RelayMode, RelayOperation, RelayPreferences,
-    SavedRelay, ServiceLogin, Setup, SetupContext, SetupRequest, SetupRequestKind, SetupSettlement,
-    SetupStep,
+    ApprovalLimit, DeviceApproval, InstallationOffer, PendingRelay, PreferenceEdit, RelayMode,
+    RelayOperation, RelayPreferences, RelayRecovery, SavedRelay, ServiceLogin, Setup, SetupContext,
+    SetupRequest, SetupRequestKind, SetupSettlement, SetupStep,
 };
 pub use supershare::{RedemptionStatus, SuperSharePlan, SuperShareRedemption, SuperShareRequest};
 

@@ -22,7 +22,7 @@ impl Desktop {
             })
     }
 
-    fn open_setup_dialog(
+    pub(super) fn open_setup_dialog(
         &mut self,
         target: SharingSetupTarget,
         page: SetupPage,

@@ -14,12 +14,20 @@ type RelaySetupProgress = relaysetup.Progress
 
 func (engine *Engine) StartRelaySetup(ctx context.Context, request RelaySetupRequest) (*Task[RelaySetupResult], error) {
 	return start(engine, ctx, func(ctx context.Context, control task.Control) task.Completion[RelaySetupResult] {
-		result, err := engine.relaySetup.Run(ctx, request, func(event relaysetup.Progress) { control.Emit(event) })
+		result, err := engine.relaySetup.Commit(ctx, request, func(event relaysetup.Progress) { control.Emit(event) })
 		if err == nil && request.Installation.Action != relaysetup.AbandonInstallation {
 			engine.network.RelaySettingsChanged(ctx)
 		}
 		return task.Completion[RelaySetupResult]{Value: result, Settlement: relaySetupSettlement(ctx, err)}
 	})
+}
+
+func (engine *Engine) RelayRecovery() (relaysetup.Recovery, error) {
+	return engine.relaySetup.Recovery()
+}
+
+func (engine *Engine) RetryRelayRevocations(ctx context.Context, address string) error {
+	return engine.relaySetup.RetryRevocations(ctx, address)
 }
 
 // NotifyRelaySettingsChanged delivers any newly pending community eligibility

@@ -197,7 +197,7 @@ func TestDamagedReceiptCannotCertifyCleanupOrBlockValidWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := store.Load()
-	if err != nil || len(saved.revocations) != 0 || saved.invalidRecords != 1 {
+	if err != nil || len(saved.revocations) != 0 || len(saved.invalidRecords) != 1 {
 		t.Fatalf("corrupt record blocked cleanup: %v", err)
 	}
 }

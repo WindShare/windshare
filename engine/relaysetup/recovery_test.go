@@ -103,6 +103,13 @@ func TestClaimedInstallationResumesAfterProcessExit(t *testing.T) {
 			t.Fatalf("browser field %s persisted after claim", field)
 		}
 	}
+	restarted := New(Dependencies{Store: store})
+	view, err := restarted.Recovery()
+	if err != nil || len(view.Relays) != 1 || view.Relays[0].RelayURL != request.URL ||
+		view.Relays[0].Installation == nil || view.Relays[0].Installation.Options != CanResume {
+		t.Fatal("a first installation must be discoverable after process exit", err)
+	}
+	request.Installation = InstallationDecision{Action: ResumeInstallation, Attempt: view.Relays[0].Installation.Attempt}
 	confirmations := 0
 	network := fakeNetwork(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodPost || r.URL.String() != request.URL+"/api/enrollments/installed" {
@@ -125,5 +132,91 @@ func TestClaimedInstallationResumesAfterProcessExit(t *testing.T) {
 	after, err := store.Load()
 	if err != nil || after.installationFor(request.URL) != nil || len(after.Profiles) != 1 || after.Profiles[0].AccessKey != issued.AccessKey {
 		t.Fatal("resume did not commit the claimed key and retire the pending installation", err)
+	}
+}
+
+func TestRecoveryOffersFollowRelayEditsAndImports(t *testing.T) {
+	p := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, p)
+	service := New(Dependencies{Store: store})
+	option := func(expected InstallationOptions) InstallationOffer {
+		t.Helper()
+		view, err := service.Recovery()
+		if err != nil || len(view.Relays) != 1 || view.Relays[0].Installation == nil || view.Relays[0].Installation.Options != expected {
+			t.Fatalf("expected %s: %v %v", expected, view, err)
+		}
+		return *view.Relays[0].Installation
+	}
+	original := option(CanResume)
+	settings, err := store.Settings.Update(t.Context(), func(c *relayconfig.Config) error {
+		c.Profiles = append(c.Profiles, p.profile(credential{AccessKey: "concurrent-edit"}))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := option(CanReplace)
+	if original.Attempt == changed.Attempt {
+		t.Fatal("old consent survived a concurrent edit")
+	}
+	if err := store.Settings.Replace(settings); err != nil {
+		t.Fatal(err)
+	}
+	withdrawn := option(CanOnlyAbandon)
+	state, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []InstallationAction{ResumeInstallation, RestartInstallation, ReplaceInstallation, AbandonInstallation} {
+		req := Request{URL: p.RelayURL, Installation: InstallationDecision{Action: action, Attempt: withdrawn.Attempt}}
+		_, err := req.target(state)
+		if (err == nil) != (action == AbandonInstallation) {
+			t.Fatalf("wrong import permissions for %s: %v", action, err)
+		}
+	}
+}
+
+func TestRecoverySeparatesRevocationsAndMalformedFiles(t *testing.T) {
+	p := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, p)
+	previous := *p
+	previous.OperationID, previous.EnrollmentID = "previous", "old-device"
+	previous.Credential.AccessKey = "old-manual-key"
+	previous.RelayURL = "wss://PRIVATE.example:443/"
+	queueRevocation(t, store, &previous)
+	bad := "setup/unreadable.json"
+	if err := os.WriteFile(filepath.Join(store.Settings.Path+".state", bad), []byte("broken-secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		var body map[string]string
+		if r.URL.Path != "/api/enrollments/cancel" || json.NewDecoder(r.Body).Decode(&body) != nil || body["enrollment_id"] != previous.EnrollmentID {
+			t.Fatal("contacted a different enrollment")
+		}
+		calls++
+		return response(200, struct{}{})
+	})})
+	before, err := service.Recovery()
+	if err != nil || calls != 0 || len(before.Relays) != 1 || !before.Relays[0].RevocationPending ||
+		before.Relays[0].Installation == nil || len(before.DamagedRecords) != 1 || before.DamagedRecords[0] != bad {
+		t.Fatalf("unexpected pending work: %+v %v", before, err)
+	}
+	data, err := json.Marshal(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{p.ClaimSecret, p.Credential.AccessKey, previous.Credential.AccessKey, previous.EnrollmentID, "broken-secret", p.RelayRevision.Profile} {
+		if private != "" && strings.Contains(string(data), private) {
+			t.Fatal("private setup state escaped the engine")
+		}
+	}
+	if err := service.RetryRevocations(t.Context(), before.Relays[0].RelayURL); err != nil {
+		t.Fatal(err)
+	}
+	after, err := service.Recovery()
+	if err != nil || calls != 1 || len(after.Relays) != 1 || after.Relays[0].RevocationPending || after.Relays[0].Installation == nil ||
+		*after.Relays[0].Installation != *before.Relays[0].Installation || len(after.DamagedRecords) != 1 {
+		t.Fatal("retry altered unrelated work", err)
 	}
 }

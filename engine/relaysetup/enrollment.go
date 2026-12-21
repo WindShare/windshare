@@ -77,7 +77,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, pr
 		}
 		if !errors.Is(resultErr, ErrSetupSuperseded) {
 			run.dependencies.Log.Info("relay_installation_interrupted", "operation_id", pending.OperationID, "generation", pending.Generation, "cause", cause, "reason", resultErr)
-			resultErr = &InterruptedInstallation{Attempt: pending.attempt(), err: resultErr}
+			resultErr = pending.offer(pending.RelayRevision, resultErr)
 		}
 	}()
 

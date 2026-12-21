@@ -149,7 +149,18 @@ func wait(ctx context.Context, duration time.Duration) error {
 	}
 }
 
-func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (result Result, resultErr error) {
+// Run is the standalone workflow. A short-lived caller can settle outstanding
+// revocations before it exits. A live host can publish Commit immediately.
+func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
+	result, err := service.Commit(ctx, request, progress)
+	if err == nil && result.RevocationPending && request.Installation.Action != AbandonInstallation {
+		saved, loadErr := service.records(request.URL)
+		result.RevocationPending = loadErr != nil || service.retryRevocations(ctx, saved, request) != nil
+	}
+	return result, err
+}
+
+func (service *Service) Commit(ctx context.Context, request Request, progress func(Progress)) (result Result, resultErr error) {
 	if request.TrustedConsoleOrigin != "" {
 		origin, err := ParseConsoleOrigin(request.TrustedConsoleOrigin)
 		if err != nil || request.Anonymous || request.AccessKey != "" || request.Installation.Action == AbandonInstallation {

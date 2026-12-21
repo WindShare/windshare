@@ -363,6 +363,8 @@ impl Command {
             | Self::Create { .. }
             | Self::Repeat { .. }
             | Self::ReceiveOpen { .. }
+            | Self::RelayRecovery { .. }
+            | Self::RetryRelayRevocations { .. }
             | Self::ReceiveConflictPage { .. }
             | Self::SetSenderTrace { .. } => Dedicated,
         }

@@ -1,5 +1,59 @@
 use serde::Deserialize;
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RelayRecovery {
+    pub relays: Vec<PendingRelay>,
+    #[serde(default)]
+    pub damaged_records: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct PendingRelay {
+    pub relay_url: String,
+    pub installation: Option<InstallationOffer>,
+    pub revocation_pending: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "options", rename_all = "snake_case")]
+pub enum InstallationOffer {
+    Resume { attempt: String },
+    Replace { attempt: String },
+    Abandon { attempt: String },
+}
+
+impl InstallationOffer {
+    pub fn attempt(&self) -> &str {
+        match self {
+            Self::Resume { attempt } | Self::Replace { attempt } | Self::Abandon { attempt } => {
+                attempt
+            }
+        }
+    }
+}
+
+impl crate::Controller {
+    pub async fn relay_recovery(&self) -> Option<RelayRecovery> {
+        let (reply, response) = async_channel::bounded(1);
+        self.enqueue_command(crate::request::Command::RelayRecovery { reply })
+            .ok()?;
+        let _ = self.shared.wake.notify();
+        response.recv().await.ok()
+    }
+
+    pub async fn retry_relay_revocations(&self, relay_url: String) -> bool {
+        let (reply, response) = async_channel::bounded(1);
+        if self
+            .enqueue_command(crate::request::Command::RetryRelayRevocations { relay_url, reply })
+            .is_err()
+        {
+            return false;
+        }
+        let _ = self.shared.wake.notify();
+        response.recv().await.is_ok()
+    }
+}
+
 #[cfg(test)]
 #[path = "setup_tests.rs"]
 mod tests;
@@ -28,7 +82,7 @@ pub enum Setup {
         context: SetupContext,
         #[serde(default)]
         suggest_access_key: bool,
-        interrupted_installation: Option<String>,
+        interrupted_installation: Option<InstallationOffer>,
         error: crate::Failure,
     },
     Cancelling {

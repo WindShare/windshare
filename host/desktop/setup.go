@@ -122,19 +122,19 @@ func (step SetupStep) MarshalJSON() ([]byte, error) {
 }
 
 type SetupView struct {
-	Step                    SetupStep            `json:"step,omitzero"`
-	State                   string               `json:"state"`
-	ID                      string               `json:"id,omitempty"`
-	OperationID             string               `json:"operation_id,omitempty"`
-	RelayURL                string               `json:"relay_url,omitempty"`
-	RelayOperation          relaysetup.Operation `json:"relay_operation,omitempty"`
-	FrontendSaved           bool                 `json:"frontend_saved"`
-	RelaySaved              bool                 `json:"relay_saved"`
-	RelayRemoved            bool                 `json:"relay_removed"`
-	InterruptedInstallation string               `json:"interrupted_installation,omitempty"`
-	RevocationPending       bool                 `json:"revocation_pending,omitempty"`
-	SuggestAccessKey        bool                 `json:"suggest_access_key,omitempty"`
-	Error                   *Failure             `json:"error,omitempty"`
+	Step                    SetupStep                    `json:"step,omitzero"`
+	State                   string                       `json:"state"`
+	ID                      string                       `json:"id,omitempty"`
+	OperationID             string                       `json:"operation_id,omitempty"`
+	RelayURL                string                       `json:"relay_url,omitempty"`
+	RelayOperation          relaysetup.Operation         `json:"relay_operation,omitempty"`
+	FrontendSaved           bool                         `json:"frontend_saved"`
+	RelaySaved              bool                         `json:"relay_saved"`
+	RelayRemoved            bool                         `json:"relay_removed"`
+	InterruptedInstallation relaysetup.InstallationOffer `json:"interrupted_installation,omitzero"`
+	RevocationPending       bool                         `json:"revocation_pending,omitempty"`
+	SuggestAccessKey        bool                         `json:"suggest_access_key,omitempty"`
+	Error                   *Failure                     `json:"error,omitempty"`
 }
 
 func (view SetupView) busy() bool { return view.State == "running" || view.State == "cancelling" }
@@ -311,7 +311,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	if err != nil {
 		a.setup.State = "failed"
 		if interrupted, ok := errors.AsType[*relaysetup.InterruptedInstallation](err); ok {
-			a.setup.InterruptedInstallation = interrupted.Attempt
+			a.setup.InterruptedInstallation = interrupted.InstallationOffer
 		}
 		a.setup.SuggestAccessKey = relaysetup.SuggestAccessKey(err)
 		a.setup.Error = setupFailure(err)
@@ -319,6 +319,11 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		a.setup.State = "finished"
 	}
 	a.logSetupResult("host.setup_completed")
+	if committed && result.RevocationPending && !a.closing {
+		// The local profile is usable now. A one-shot retry belongs to the
+		// application lifetime and must never occupy the next setup slot.
+		a.work.Go(func() { a.finishRelayRevocations(input.ID, result.RelayURL) })
+	}
 	if err == nil && !cancelled {
 		for _, pending := range a.operations {
 			if setupResumesPhase(pending.phase) && result.affectsAdmission(pending.explicitRelays) {
@@ -327,6 +332,17 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		}
 	}
 	a.snapshotLocked()
+}
+
+func (a *Application) finishRelayRevocations(id, address string) {
+	err := a.deps.retryRelayRevocations(a.lifetime, address)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.deps.log("host.relay_revocations_settled", map[string]any{"setup_id": id, "pending": err != nil, "current": a.setup.ID == id})
+	if err == nil && a.setup.ID == id && !a.closing {
+		a.setup.RevocationPending = false
+		a.snapshotLocked()
+	}
 }
 
 func setupFailure(err error) *Failure {

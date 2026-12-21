@@ -113,6 +113,8 @@ impl SetupDialog {
                     let host = host.clone();
                     let operation_id = operation_id.clone();
                     self.feedback = None;
+                    self.installation = None;
+                    self.show_recovery_actions = false;
                     // A rejection may leave the previous relay in the host snapshot.
                     let id = host.update(cx, |host, cx| {
                         host.submit_relay_setup(
@@ -364,6 +366,23 @@ impl SetupDialog {
                     host_setup_id = model.setup.context().map(|ctx| ctx.id.as_str()),
                     error_code = %error.code,
                 );
+                if let Setup::Failed {
+                    context,
+                    interrupted_installation: Some(offer),
+                    ..
+                } = &model.setup
+                    && context.id == tracked.id
+                    && context.operation_id == self.operation_id()
+                    && let Some(operation) = context.relay_operation
+                {
+                    self.installation = Some((
+                        RelayTarget {
+                            operation,
+                            url: context.relay_url.clone(),
+                        },
+                        offer.clone(),
+                    ));
+                }
                 self.feedback = Some(DialogFeedback::from_failure(&model.setup, tracked, error));
                 false
             }

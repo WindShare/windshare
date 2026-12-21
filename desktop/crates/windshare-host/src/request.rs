@@ -19,6 +19,15 @@ pub struct ConflictPageRequest {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     Preferences,
+    RelayRecovery {
+        #[serde(skip_serializing)]
+        reply: async_channel::Sender<crate::RelayRecovery>,
+    },
+    RetryRelayRevocations {
+        relay_url: String,
+        #[serde(skip_serializing)]
+        reply: async_channel::Sender<()>,
+    },
     SetSenderTrace {
         sender_trace: bool,
     },
@@ -219,6 +228,8 @@ impl Command {
         let mut fields = CommandLog::default();
         let command = match self {
             Self::Preferences => "preferences",
+            Self::RelayRecovery { .. } => "relay_recovery",
+            Self::RetryRelayRevocations { .. } => "retry_relay_revocations",
             Self::SetSenderTrace { sender_trace } => {
                 fields.action = Some(if *sender_trace { "enable" } else { "disable" });
                 "set_sender_trace"

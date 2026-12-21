@@ -1,6 +1,7 @@
 mod dialog;
 mod dialog_host;
 mod dialog_view;
+mod recovery;
 mod relay_form;
 mod relay_preferences;
 mod settings;
@@ -159,6 +160,7 @@ impl CommunityNoticeState {
 
 #[derive(Default)]
 pub struct NetworkSettingsState {
+    recovery: recovery::RecoveryState,
     pub expanded_relay: Option<String>,
     pub inline_request_id: Option<String>,
 }
@@ -166,6 +168,7 @@ pub struct NetworkSettingsState {
 impl NetworkSettingsState {
     pub fn clear_transient(&mut self) {
         self.expanded_relay = None;
+        self.recovery.expanded = None;
         self.inline_request_id = None;
     }
 

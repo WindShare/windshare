@@ -302,15 +302,18 @@ impl Desktop {
         if let Some(progress) = self.inline_setup_banner(theme, cx) {
             card = card.child(progress);
         }
+        card = self.append_relay_recovery(card, theme, prefs, cx);
         if prefs.relays.is_empty() {
-            card = card.child(
-                row()
-                    .px(px(14.))
-                    .py(px(14.))
-                    .rounded(px(12.))
-                    .bg(theme.inset())
-                    .child(theme.caption(locale.text(Text::NoCustomRelays))),
-            );
+            if !self.network_ui.recovery.has_pending() {
+                card = card.child(
+                    row()
+                        .px(px(14.))
+                        .py(px(14.))
+                        .rounded(px(12.))
+                        .bg(theme.inset())
+                        .child(theme.caption(locale.text(Text::NoCustomRelays))),
+                );
+            }
         } else {
             // Keep rows inside a zero-gap container so divider lines sit symmetrically
             // between items instead of adding card gap above each border.
@@ -479,6 +482,10 @@ impl Desktop {
                             .line_clamp(2),
                     )
                     .child(trailing),
+            )
+            .when_some(
+                self.saved_relay_recovery(&relay.url, theme, cx),
+                gpui::ParentElement::child,
             )
             .when(expanded, |col| {
                 let reauth_url = relay.url.clone();

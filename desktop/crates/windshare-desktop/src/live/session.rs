@@ -321,6 +321,12 @@ impl Desktop {
         if previous_model.setup != model.setup {
             self.open_requested_approval(&model.setup, window, cx);
         }
+        if (previous_model.setup != model.setup && model.setup.is_settled())
+            || (previous_model.connection != Connection::Connected
+                && model.connection == Connection::Connected)
+        {
+            self.refresh_relay_recovery(cx);
+        }
         self.network_ui.prune_expanded(&model.preferences);
         self.project_native_shares(model);
         self.sync_native_receive_state(previous_model, model, window, cx);

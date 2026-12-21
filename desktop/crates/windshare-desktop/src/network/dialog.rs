@@ -49,6 +49,11 @@ pub struct SetupDialog {
     pub(super) frontend: Entity<Input>,
     pub(super) expanded_relay: Option<String>,
     pub(super) feedback: Option<DialogFeedback>,
+    pub(super) installation: Option<(
+        super::dialog_host::RelayTarget,
+        windshare_host::InstallationOffer,
+    )>,
+    pub(super) show_recovery_actions: bool,
     pub(super) in_flight: Option<TrackedSetup>,
     overlay_scope: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -112,6 +117,8 @@ impl SetupDialog {
             frontend,
             expanded_relay: None,
             feedback: None,
+            installation: None,
+            show_recovery_actions: false,
             in_flight,
             overlay_scope,
             _subscriptions: subscriptions,
@@ -350,6 +357,8 @@ impl SetupDialog {
     ) {
         self.page = page;
         self.feedback = None;
+        self.installation = None;
+        self.show_recovery_actions = false;
         self.access_key
             .update(cx, |input, cx| input.set_value("", cx));
         match page {

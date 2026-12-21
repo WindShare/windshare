@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relaysetup"
 	"github.com/windshare/windshare/host/desktop/internal/filereview"
 	"github.com/windshare/windshare/host/desktop/internal/omissions"
 )
@@ -424,6 +425,7 @@ func (e requestError) Error() string { return e.err.Error() }
 func (e requestError) Unwrap() error { return e.err }
 
 type Message struct {
+	RelayRecovery  *relaysetup.Recovery     `json:"relay_recovery,omitempty"`
 	ConflictPage   []ReceiveItemFailureView `json:"conflict_page,omitempty"`
 	Version        int                      `json:"version"`
 	ID             string                   `json:"id,omitempty"`

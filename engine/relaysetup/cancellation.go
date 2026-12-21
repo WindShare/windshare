@@ -95,7 +95,7 @@ func (service *Service) Cancel(ctx context.Context, address string) error {
 	if pending := saved.installationFor(address); pending != nil {
 		return service.abandon(ctx, pending)
 	}
-	if saved.invalidRecords != 0 {
+	if len(saved.invalidRecords) != 0 {
 		return ErrDamagedRecord
 	}
 	return ErrNoPendingSetup
@@ -110,7 +110,7 @@ func (service *Service) Cleanup(ctx context.Context, address string) error {
 	err = service.cleanup(ctx, saved, Request{URL: address})
 	// A damaged file cannot safely identify its relay. Still process every
 	// valid receipt, but an explicit audit cannot certify a clean result.
-	if saved.invalidRecords != 0 {
+	if len(saved.invalidRecords) != 0 {
 		return errors.Join(err, ErrDamagedRecord)
 	}
 	return err

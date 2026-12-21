@@ -46,7 +46,7 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 		if request.Account != nil && accountHandlerFor(account.Operation(request.Account.Action)) != nil {
 			fields.Action = request.Account.Action
 		}
-	case "switch_relay":
+	case "switch_relay", "retry_relay_revocations":
 		fields.RelayOrigin = endpointOrigin(request.RelayURL)
 	case "configure":
 		if request.Setup != nil {

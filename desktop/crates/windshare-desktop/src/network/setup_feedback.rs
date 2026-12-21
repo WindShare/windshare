@@ -175,7 +175,18 @@ pub(super) fn setup_progress_panel<V: 'static>(
         }
         _ => return panel,
     }
-    panel.child(cancel_button(Text::CancelSetup, cx))
+    let label = if matches!(
+        setup,
+        Setup::Running {
+            step: SetupStep::Installing { .. },
+            ..
+        }
+    ) {
+        Text::AbandonInstallation
+    } else {
+        Text::CancelSetup
+    };
+    panel.child(cancel_button(label, cx))
 }
 
 impl Desktop {
