@@ -196,7 +196,7 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 		if !d.Direct && a.resources[key] == nil && len(a.resources) < a.config.Capacity {
 			a.resources[key] = &resource{
 				request:  Request{Endpoint: d.Endpoint, Scope: d.Scope, Lifetime: a.config.LeaseTTL},
-				creation: creationPlan{startAt: now.Add(a.config.HeadStart), tried: make([]bool, len(a.gateways))},
+				creation: newCreationPlan(now.Add(a.config.HeadStart), a.gateways),
 			}
 		}
 	}
@@ -254,7 +254,8 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		return false
 	}
 	r.graceUntil = time.Time{}
-	gateway, excluded := a.operationDue(key, r, now)
+	target, excluded := a.operationDue(key, r, now)
+	gateway := target.gateway
 	if ctx.Err() != nil || gateway == nil {
 		a.mu.Unlock()
 		return false
@@ -269,31 +270,29 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	budget := r.operationUntil.Sub(now)
 	operation, cancel := context.WithTimeout(ctx, budget)
 	r.cancel = cancel
-	oldGateway := r.gateway
-	oldLease := r.lease
+	result := gatewayResult{gateway: gateway, oldGateway: r.gateway, oldLease: r.lease}
 	a.mu.Unlock()
-	var lease Lease
-	issued := a.config.Now()
-	err := operation.Err()
-	if err == nil && (!issued.Before(r.operationUntil) || gateway.Gateway == nil) {
-		err = ErrUnavailable
+
+	result.issued = a.config.Now()
+	switch {
+	case operation.Err() != nil:
+		result.err = operation.Err()
+	case !result.issued.Before(r.operationUntil) || gateway.Gateway == nil:
+		result.err = ErrUnavailable
+	case result.oldGateway != nil:
+		result.lease, result.err = gateway.Renew(operation, r.request, result.oldLease)
+	default:
+		result.lease, result.batch, result.err = target.create(operation, r.request, excluded)
 	}
-	if err == nil {
-		if oldGateway != nil {
-			lease, err = gateway.Renew(operation, r.request, oldLease)
-		} else {
-			lease, err = gateway.create(operation, r.request, excluded)
-		}
-		if err == nil && !validLease(lease, a.config.LeaseTTL) {
-			a.deleteLease(operation, &resource{request: r.request, gateway: gateway, lease: lease})
-			err = errors.Join(ErrInvalidResponse, ErrLeaseLost)
-		}
+	if result.hasLease() && !validLease(result.lease, a.config.LeaseTTL) {
+		a.deleteLease(operation, &resource{request: r.request, gateway: gateway, lease: result.lease})
+		result.err = errors.Join(ErrInvalidResponse, ErrLeaseLost)
 	}
 	cancel()
-	if oldGateway == nil && err != nil {
-		a.emit(Event{Kind: "gateway-unavailable", Endpoint: key.endpoint, Scope: key.scope, Error: err})
+	if result.oldGateway == nil && result.err != nil {
+		a.emit(Event{Kind: "gateway-unavailable", Endpoint: key.endpoint, Scope: key.scope, Error: result.err})
 	}
-	return a.finishResource(ctx, key, r, gatewayResult{gateway: gateway, oldGateway: oldGateway, oldLease: oldLease, lease: lease, issued: issued, err: err}, onLeaseReady)
+	return a.finishResource(ctx, key, r, result, onLeaseReady)
 }
 
 func minTime(first, second time.Time) time.Time {
@@ -324,12 +323,18 @@ func (a *Authority) Close(ctx context.Context) {
 }
 
 type gatewayResult struct {
+	batch      creationBatch
 	gateway    *gatewayCandidate
 	oldGateway *gatewayCandidate
 	oldLease   Lease
 	lease      Lease
 	issued     time.Time
 	err        error
+}
+
+// A discovery pass can defer every group without sending a request.
+func (result *gatewayResult) hasLease() bool {
+	return result.err == nil && !result.batch.allDeferred()
 }
 
 func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *resource, result gatewayResult, onLeaseReady func(Fact)) bool {
@@ -340,7 +345,7 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 	now := a.config.Now()
 	// A reply already in flight at a sibling's restart must not resurrect the
 	// old server epoch after that sibling invalidated published authority.
-	if epoch, restarted := r.restarts[lease.GatewayID]; err == nil && restarted && lease.ServerEpoch > epoch && !lease.ServerRestarted {
+	if epoch, restarted := r.restarts[lease.GatewayID]; restarted && result.hasLease() && lease.ServerEpoch > epoch && !lease.ServerRestarted {
 		r.restarts = nil
 		r.term.renewAt = now
 		a.mu.Unlock()
@@ -350,15 +355,15 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 	}
 	r.restarts = nil
 	stillNeeded := !a.closed && a.needed(key, now, oldGateway != nil) && key.endpoint.Generation > a.retiredThrough
-	if err != nil {
-		failure, fallback := a.failOperation(key, r, result, now)
+	if !result.hasLease() {
+		event, fallback := a.finishWithoutLease(key, r, result, now)
 		lost := oldGateway != nil && r.gateway == nil
 		a.mu.Unlock()
 		if lost {
 			a.signal()
 			a.emit(Event{Kind: "lease-lost", Endpoint: key.endpoint, Scope: key.scope, GatewayID: oldLease.GatewayID, Error: err})
 		}
-		a.emit(failure)
+		a.emit(event)
 		return fallback && stillNeeded && ctx.Err() == nil
 	}
 	if lease.ServerRestarted {

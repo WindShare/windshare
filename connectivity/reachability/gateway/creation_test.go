@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -68,8 +69,19 @@ func TestUnconfirmedPinholeAllowsImmediateIPv6PCP(t *testing.T) {
 	t.Fatal("independent IPv6 PCP did not establish a pinhole", a.Facts(), writes)
 }
 
-func TestCatalogRefreshSkipsConflictingPCPServerGroup(t *testing.T) {
-	now := time.Unix(1000, 0)
+type pcpRefresh struct {
+	now              time.Time
+	authority        *r.Authority
+	demand           r.Demand
+	servers          []string
+	natCalls, writes int
+}
+
+// Release DHCP only after the default router has an unconfirmed UPnP write.
+// The default and .8 reject PCP. Other addresses can establish a lease.
+func startPCPRefresh(t *testing.T, options []byte, hold time.Duration) *pcpRefresh {
+	t.Helper()
+	p := &pcpRefresh{now: time.Unix(1000, 0)}
 	observer := networkstate.Observer{}
 	snapshot := discoverySnapshot(&observer, 0)
 	ready := make(chan struct{})
@@ -79,25 +91,20 @@ func TestCatalogRefreshSkipsConflictingPCPServerGroup(t *testing.T) {
 			return DHCPOptions{}, ctx.Err()
 		case <-ready:
 		}
-		return DHCPOptions{V4: []byte{
-			8, 192, 168, 1, 2, 192, 168, 1, 1,
-			4, 192, 168, 1, 9,
-		}}, nil
+		return DHCPOptions{V4: options}, nil
 	}})
-	defer discovery.Close()
+	t.Cleanup(discovery.Close)
 	gateways := discovery.Gateways(snapshot, nil)
-	var pcpServers []netip.Addr
-	var natCalls int
 	fallback := gateways[0].(*discoveredPCP).fallback
 	fallback.Exchange = func(_ context.Context, _ netip.Addr, server netip.AddrPort, pkt []byte) ([]byte, error) {
-		pcpServers = append(pcpServers, server.Addr())
-		if server == fallback.Server {
+		p.servers = append(p.servers, server.Addr().String())
+		if server == fallback.Server || server.Addr().String() == "192.168.1.8" {
 			return nil, r.ErrUnavailable
 		}
 		return pcpResponse(pkt), nil
 	}
 	gateways[1].(*NATPMP).Exchange = func(context.Context, netip.Addr, netip.AddrPort, []byte) ([]byte, error) {
-		natCalls++
+		p.natCalls++
 		return nil, r.ErrUnavailable
 	}
 	auto := gateways[2].(*upnp.Auto)
@@ -107,17 +114,19 @@ func TestCatalogRefreshSkipsConflictingPCPServerGroup(t *testing.T) {
 				body := "<Envelope><Body><GetExternalIPAddressResponse><NewExternalIPAddress>8.8.8.8</NewExternalIPAddress></GetExternalIPAddressResponse></Body></Envelope>"
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 			}
+			p.writes++
 			return nil, io.ErrUnexpectedEOF
 		},
 	}
-	a := r.New(r.Config{Now: func() time.Time { return now }, Gateways: gateways})
-	defer a.Close(t.Context())
-	d := r.Demand{ID: "path", Endpoint: request().Endpoint, Content: true, Until: now.Add(r.DefaultDemandTTL)}
-	if err := a.SetDemand(d); err != nil {
+	a := r.New(r.Config{Now: func() time.Time { return p.now }, Gateways: gateways, LeaseTTL: hold})
+	p.authority = a
+	t.Cleanup(func() { a.Close(context.Background()) })
+	p.demand = r.Demand{ID: "path", Endpoint: request().Endpoint, Content: true, Until: p.now.Add(r.DefaultDemandTTL)}
+	if err := a.SetDemand(p.demand); err != nil {
 		t.Fatal(err)
 	}
 	a.Reconcile(t.Context(), nil)
-	now = now.Add(r.DefaultHeadStart)
+	p.now = p.now.Add(r.DefaultHeadStart)
 	for range gateways {
 		a.Reconcile(t.Context(), nil)
 	}
@@ -125,8 +134,8 @@ func TestCatalogRefreshSkipsConflictingPCPServerGroup(t *testing.T) {
 	for range gateways {
 		a.Reconcile(t.Context(), nil)
 	}
-	if len(pcpServers) != 1 || natCalls != 1 {
-		t.Fatal("replayed a conflicting router", pcpServers, natCalls)
+	if len(p.servers) != 1 || p.natCalls != 1 || p.writes != 1 {
+		t.Fatal("replayed a conflicting router", p.servers, p.natCalls, p.writes)
 	}
 	close(ready)
 	select {
@@ -135,8 +144,63 @@ func TestCatalogRefreshSkipsConflictingPCPServerGroup(t *testing.T) {
 		t.Fatal("missing catalog refresh")
 	}
 	a.RefreshUnavailable()
-	a.Reconcile(t.Context(), nil)
-	if len(pcpServers) != 2 || pcpServers[1].String() != "192.168.1.9" || len(a.Facts()) != 1 {
-		t.Fatal("new independent PCP server unavailable", pcpServers, a.Facts())
+	return p
+}
+
+func (p *pcpRefresh) check(t *testing.T, leases int, servers ...string) {
+	t.Helper()
+	result := p.authority.Reconcile(t.Context(), nil)
+	if result.FallbackPending || !slices.Equal(p.servers, servers) || p.natCalls != 1 || p.writes != 1 || len(p.authority.Facts()) != leases {
+		t.Fatalf("PCP %v, NAT-PMP calls %d, UPnP writes %d, leases %v, fallback pending %v", p.servers, p.natCalls, p.writes, p.authority.Facts(), result.FallbackPending)
 	}
+}
+
+func TestCatalogRefreshSkipsConflictingPCPServerGroup(t *testing.T) {
+	const hold = 5 * time.Second
+	p := startPCPRefresh(t, []byte{
+		8, 192, 168, 1, 2, 192, 168, 1, 1,
+		4, 192, 168, 1, 9,
+	}, hold)
+	p.check(t, 1, "192.168.1.1", "192.168.1.9")
+	// Neither a catalog change nor expiry can displace the independent lease.
+	p.authority.RefreshUnavailable()
+	p.now = p.now.Add(hold)
+	p.check(t, 1, "192.168.1.1", "192.168.1.9", "192.168.1.9")
+}
+
+func TestPCPResumesOnlyDeferredGroups(t *testing.T) {
+	const shortHold = 5 * time.Second
+	aliases := []byte{8, 192, 168, 1, 9, 192, 168, 1, 1}
+	independent := []byte{4, 192, 168, 1, 8}
+	for _, tc := range []struct {
+		name    string
+		options []byte
+		hold    time.Duration
+		before  []string
+	}{
+		{"only held aliases", aliases, shortHold, []string{"192.168.1.1"}},
+		{"failed before held", slices.Concat(independent, aliases), shortHold, []string{"192.168.1.1", "192.168.1.8"}},
+		{"failed after held", slices.Concat(aliases, independent), r.DefaultLeaseTTL, []string{"192.168.1.1", "192.168.1.8"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := startPCPRefresh(t, tc.options, tc.hold)
+			expires := p.now.Add(tc.hold)
+			for p.now.Before(expires) {
+				p.check(t, 0, tc.before...)
+				p.now = p.now.Add(min(r.DefaultDemandTTL/2, expires.Sub(p.now)))
+				p.demand.Until = p.now.Add(r.DefaultDemandTTL)
+				if err := p.authority.SetDemand(p.demand); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p.check(t, 1, append(tc.before, "192.168.1.9")...)
+		})
+	}
+	t.Run("withdrawn", func(t *testing.T) {
+		p := startPCPRefresh(t, aliases, shortHold)
+		p.check(t, 0, "192.168.1.1")
+		p.authority.Withdraw(p.demand.ID)
+		p.now = p.now.Add(shortHold)
+		p.check(t, 0, "192.168.1.1")
+	})
 }

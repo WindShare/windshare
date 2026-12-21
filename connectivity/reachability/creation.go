@@ -14,10 +14,19 @@ type creationRouter interface {
 	CreationRouter() netip.Addr
 }
 
-// Dynamic gateways resolve their servers after selection. Pass an immutable
-// exclusion list so late DHCP results cannot redirect a write to a held router.
+// RouterGroup contains alternative control addresses for one logical server.
+// A hold on any alias applies to the whole group.
+type RouterGroup []netip.Addr
+
+func (group RouterGroup) blocked(excluded []netip.Addr) bool {
+	return slices.ContainsFunc(excluded, func(addr netip.Addr) bool {
+		return slices.Contains(group, addr)
+	})
+}
+
 type multiRouterGateway interface {
-	CreateExcluding(context.Context, Request, []netip.Addr) (Lease, error)
+	CreationGroups(Request) ([]RouterGroup, error)
+	CreateOn(context.Context, Request, []RouterGroup) (Lease, error)
 }
 
 type gatewayCandidate struct {
@@ -38,19 +47,56 @@ func gatewayCandidates(gateways []Gateway) []gatewayCandidate {
 	return candidates
 }
 
-// Exhaustion belongs to a discovery pass. A skipped router stays eligible
-// after its hold, even when every other candidate has already been tried.
-type creationPlan struct {
-	startAt time.Time
-	tried   []bool
+// Each slot starts with the whole gateway. Once resolved, only untried
+// groups remain. Holds live outside the plan and can outlast the resource.
+type creationTarget struct {
+	gateway *gatewayCandidate
+	groups  []RouterGroup
 }
 
-func (p *creationPlan) reset() { clear(p.tried) }
+type creationPlan struct {
+	startAt time.Time
+	catalog []gatewayCandidate
+	pending []creationTarget
+}
 
-func (p *creationPlan) exhaust() {
-	for i := range p.tried {
-		p.tried[i] = true
+func newCreationPlan(startAt time.Time, gateways []gatewayCandidate) creationPlan {
+	p := creationPlan{startAt: startAt, catalog: gateways, pending: make([]creationTarget, len(gateways))}
+	p.reset()
+	return p
+}
+
+func (p *creationPlan) reset() {
+	for i := range p.catalog {
+		p.pending[i] = creationTarget{gateway: &p.catalog[i]}
 	}
+}
+
+func (p *creationPlan) exhaust() { clear(p.pending) }
+
+func (p *creationPlan) advance(gateway *gatewayCandidate, deferred []RouterGroup) {
+	if len(deferred) == 0 {
+		p.pending[gateway.index] = creationTarget{}
+		return
+	}
+	p.pending[gateway.index] = creationTarget{gateway: gateway, groups: deferred}
+}
+
+func (t creationTarget) eligible(excluded []netip.Addr) bool {
+	if t.gateway == nil {
+		return false
+	}
+	if len(excluded) == 0 {
+		return true
+	}
+	if len(t.groups) != 0 {
+		return slices.ContainsFunc(t.groups, func(group RouterGroup) bool { return !group.blocked(excluded) })
+	}
+	if _, dynamic := t.gateway.Gateway.(multiRouterGateway); dynamic {
+		return true
+	}
+	router := t.gateway.router
+	return router.IsValid() && !slices.Contains(excluded, router)
 }
 
 // A write may outlive all demand for the socket. Keep only the exclusion,
@@ -93,45 +139,70 @@ func (holds creationHolds) record(key resourceKey, router netip.Addr, now time.T
 	holds[router][key] = until
 }
 
-func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (*gatewayCandidate, []netip.Addr) {
+func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (creationTarget, []netip.Addr) {
 	if r.gateway != nil {
 		if now.Before(r.term.renewAt) {
-			return nil, nil
+			return creationTarget{}, nil
 		}
-		return r.gateway, nil
+		return creationTarget{gateway: r.gateway}, nil
 	}
 	if now.Before(r.creation.startAt) {
-		return nil, nil
+		return creationTarget{}, nil
 	}
 	excluded := a.holds.excluded(key)
 	if slices.Contains(excluded, netip.Addr{}) {
-		return nil, nil
+		return creationTarget{}, nil
 	}
-	for i, tried := range r.creation.tried {
-		if tried {
-			continue
-		}
-		candidate := &a.gateways[i]
-		if len(excluded) == 0 || (candidate.router.IsValid() && !slices.Contains(excluded, candidate.router)) {
-			return candidate, nil
-		}
-		if _, ok := candidate.Gateway.(multiRouterGateway); ok {
-			return candidate, excluded
+	for _, target := range r.creation.pending {
+		if target.eligible(excluded) {
+			return target, excluded
 		}
 	}
-	return nil, nil
+	return creationTarget{}, nil
 }
 
-func (g *gatewayCandidate) create(ctx context.Context, request Request, excluded []netip.Addr) (Lease, error) {
-	if dynamic, ok := g.Gateway.(multiRouterGateway); ok && len(excluded) > 0 {
-		return dynamic.CreateExcluding(ctx, request, excluded)
+// Partition before the first probe so a slow independent server cannot
+// consume a held group later in DHCP order. Ready groups share one deadline.
+type creationBatch struct {
+	ready, deferred []RouterGroup
+}
+
+func (b creationBatch) allDeferred() bool {
+	return len(b.ready) == 0 && len(b.deferred) > 0
+}
+
+func (t creationTarget) create(ctx context.Context, request Request, excluded []netip.Addr) (Lease, creationBatch, error) {
+	var batch creationBatch
+	dynamic, ok := t.gateway.Gateway.(multiRouterGateway)
+	if !ok || (len(t.groups) == 0 && len(excluded) == 0) {
+		lease, err := t.gateway.Create(ctx, request)
+		return lease, batch, err
 	}
-	return g.Create(ctx, request)
+	groups := t.groups
+	if len(groups) == 0 {
+		var err error
+		groups, err = dynamic.CreationGroups(request)
+		if err != nil {
+			return Lease{}, batch, err
+		}
+	}
+	for _, group := range groups {
+		if group.blocked(excluded) {
+			batch.deferred = append(batch.deferred, group)
+		} else {
+			batch.ready = append(batch.ready, group)
+		}
+	}
+	if batch.allDeferred() {
+		return Lease{}, batch, nil
+	}
+	lease, err := dynamic.CreateOn(ctx, request, batch.ready)
+	return lease, batch, err
 }
 
 // Only terminal failures consume a candidate. A canceled read can be retried
 // by a surviving owner, but cancellation cannot resolve an uncertain write.
-func (a *Authority) failOperation(key resourceKey, r *resource, result gatewayResult, now time.Time) (Event, bool) {
+func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gatewayResult, now time.Time) (Event, bool) {
 	err, candidate := result.err, result.gateway
 	uncertain := errors.Is(err, ErrCreationUnconfirmed)
 	canceledProbe := errors.Is(err, context.Canceled) && !uncertain
@@ -146,7 +217,10 @@ func (a *Authority) failOperation(key resourceKey, r *resource, result gatewayRe
 		r.creation.reset()
 		r.refreshPending = false
 	case !uncertain && !canceledProbe:
-		r.creation.tried[candidate.index] = true
+		r.creation.advance(candidate, result.batch.deferred)
+	}
+	if result.batch.allDeferred() {
+		event.Kind = "lease-creation-deferred"
 	}
 	if uncertain && !a.closed && key.endpoint.Generation > a.retiredThrough {
 		duration := r.request.Lifetime
@@ -166,5 +240,5 @@ func (a *Authority) failOperation(key resourceKey, r *resource, result gatewayRe
 		return event, false
 	}
 	next, _ := a.operationDue(key, r, now)
-	return event, next != nil
+	return event, next.gateway != nil
 }

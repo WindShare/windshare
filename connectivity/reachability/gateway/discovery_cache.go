@@ -169,15 +169,19 @@ type discoveredToken struct {
 }
 
 func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
-	return p.CreateExcluding(ctx, request, nil)
-}
-
-func (p *discoveredPCP) CreateExcluding(ctx context.Context, request r.Request, excluded []netip.Addr) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
 	}
+	servers, err := p.CreationGroups(request)
+	if err != nil {
+		return r.Lease{}, err
+	}
+	return p.CreateOn(ctx, request, servers)
+}
+
+func (p *discoveredPCP) CreationGroups(request r.Request) ([]r.RouterGroup, error) {
 	if request.Endpoint.Egress != p.fallback.Egress || request.Endpoint.Local.Addr().Is4() != p.fallback.Server.Addr().Is4() {
-		return r.Lease{}, r.ErrUnavailable
+		return nil, r.ErrUnavailable
 	}
 	options := p.discovery.lookup(p.key, p.address)
 	if request.Endpoint.Local.Addr().Is6() {
@@ -185,15 +189,20 @@ func (p *discoveredPCP) CreateExcluding(ctx context.Context, request r.Request, 
 	}
 	servers, err := DiscoverPCP(PCPDiscovery{Egress: p.fallback.Egress, DHCPv4: options.V4, DHCPv6: options.V6, DefaultRouters: []netip.Addr{p.fallback.Server.Addr()}})
 	if err != nil {
-		return r.Lease{}, err
+		return nil, err
 	}
-	for _, server := range servers {
-		// DHCP lists aliases of the same server together. Reaching one via
-		// its second address would bypass the original write exclusion.
-		if slices.ContainsFunc(excluded, func(blocked netip.Addr) bool { return slices.Contains(server.Addresses, blocked) }) {
-			continue
-		}
-		for _, address := range server.Addresses {
+	groups := make([]r.RouterGroup, len(servers))
+	for i, server := range servers {
+		groups[i] = server.Addresses
+	}
+	return groups, nil
+}
+
+// Use the exact discovery snapshot admitted by the plan. A late DHCP reply
+// must not redirect an authorized write to another server.
+func (p *discoveredPCP) CreateOn(ctx context.Context, request r.Request, groups []r.RouterGroup) (r.Lease, error) {
+	for _, group := range groups {
+		for _, address := range group {
 			if address.Is4() != request.Endpoint.Local.Addr().Is4() {
 				continue
 			}
@@ -211,6 +220,7 @@ func (p *discoveredPCP) CreateExcluding(ctx context.Context, request r.Request, 
 	}
 	return r.Lease{}, r.ErrUnavailable
 }
+
 func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
 	token, ok := lease.Token.(discoveredToken)
 	if !ok {

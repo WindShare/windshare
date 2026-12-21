@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 )
@@ -165,5 +166,66 @@ func TestCreationHoldOutlivesGraceWithoutOccupyingCapacity(t *testing.T) {
 	a.Reconcile(t.Context(), nil)
 	if g.creates != 3 || len(a.Facts()) != 1 {
 		t.Fatal("resumed demand did not recover")
+	}
+}
+
+type groupedGateway struct {
+	fakeGateway
+	groups []RouterGroup
+	probed []netip.Addr
+}
+
+func (g *groupedGateway) CreationGroups(Request) ([]RouterGroup, error) {
+	return g.groups, nil
+}
+
+func (g *groupedGateway) CreateOn(_ context.Context, req Request, groups []RouterGroup) (Lease, error) {
+	for _, group := range groups {
+		g.probed = append(g.probed, group[0])
+		if group[0] == g.groups[1][0] {
+			return testLease(req), nil
+		}
+	}
+	return Lease{}, ErrUnavailable
+}
+
+func TestDeferredGroupsResumeOnSeparateExpirations(t *testing.T) {
+	now := time.Unix(1000, 0)
+	first := netip.MustParseAddr("192.168.1.1")
+	second := netip.MustParseAddr("192.168.1.2")
+	g := &groupedGateway{groups: []RouterGroup{{first}, {second}}}
+	var events []Event
+	a := New(Config{
+		Now: func() time.Time { return now }, Gateways: []Gateway{g},
+		Observe: func(e Event) { events = append(events, e) },
+	})
+	defer a.Close(t.Context())
+	d := testDemand(now)
+	if err := a.SetDemand(d); err != nil {
+		t.Fatal(err)
+	}
+	a.Reconcile(t.Context(), nil)
+	now = now.Add(DefaultHeadStart)
+	key := resourceKey{endpoint: d.Endpoint, scope: d.Scope}
+	a.holds.record(key, first, now, time.Second)
+	a.holds.record(key, second, now, 2*time.Second)
+	step := func(want ...netip.Addr) {
+		t.Helper()
+		if a.Reconcile(t.Context(), nil).FallbackPending || g.creates != 0 || !slices.Equal(g.probed, want) {
+			t.Fatalf("probes %v, unrestricted calls %d, want only %v", g.probed, g.creates, want)
+		}
+	}
+	step()
+	step()
+	if len(events) != 1 || events[0].Kind != "lease-creation-deferred" || events[0].Error != nil {
+		t.Fatal("deferral reported as failure or rescheduled during hold", events)
+	}
+	now = now.Add(time.Second)
+	step(first)
+	step(first)
+	now = now.Add(time.Second)
+	step(first, second)
+	if len(a.Facts()) != 1 {
+		t.Fatal("last deferred server did not supply a lease")
 	}
 }
