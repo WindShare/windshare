@@ -172,35 +172,54 @@ func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease,
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
 	}
-	if request.Endpoint.Egress != p.fallback.Egress || request.Endpoint.Local.Addr().Is4() != p.fallback.Server.Addr().Is4() {
+	wantV4 := request.Endpoint.Local.Addr().Is4()
+	if request.Endpoint.Egress != p.fallback.Egress || wantV4 != p.fallback.Server.Addr().Is4() {
 		return r.Lease{}, r.ErrUnavailable
 	}
 	options := p.discovery.lookup(p.key, p.address)
-	if request.Endpoint.Local.Addr().Is6() {
+	if !wantV4 {
 		options.V4 = nil
 	}
-	servers, err := DiscoverPCP(PCPDiscovery{Egress: p.fallback.Egress, DHCPv4: options.V4, DHCPv6: options.V6, DefaultRouters: []netip.Addr{p.fallback.Server.Addr()}})
+	servers, err := DiscoverPCP(PCPDiscovery{Egress: p.fallback.Egress, DHCPv4: options.V4, DHCPv6: options.V6})
 	if err != nil {
 		return r.Lease{}, err
 	}
-	for _, server := range servers {
-		for _, address := range server.Addresses {
-			if address.Is4() != request.Endpoint.Local.Addr().Is4() {
-				continue
-			}
-			client := *p.fallback
-			client.Server = netip.AddrPortFrom(address, controlPort)
-			lease, err := client.Create(ctx, request)
-			if err == nil {
-				lease.Token = discoveredToken{server: client.Server, token: lease.Token}
-				return lease, nil
-			}
-			if ctx.Err() != nil {
-				return r.Lease{}, ctx.Err()
-			}
+	addresses := familyAddresses(servers, wantV4)
+	if len(addresses) == 0 {
+		// DHCP servers for the other IP family (including native IPv6 or
+		// unmapped IPv4-mapped DHCPv6 addresses) must not suppress default-router
+		// fallback for this request's family.
+		fallback, err := DiscoverPCP(PCPDiscovery{Egress: p.fallback.Egress, DefaultRouters: []netip.Addr{p.fallback.Server.Addr()}})
+		if err != nil {
+			return r.Lease{}, err
+		}
+		addresses = familyAddresses(fallback, wantV4)
+	}
+	for _, address := range addresses {
+		client := *p.fallback
+		client.Server = netip.AddrPortFrom(address, controlPort)
+		lease, err := client.Create(ctx, request)
+		if err == nil {
+			lease.Token = discoveredToken{server: client.Server, token: lease.Token}
+			return lease, nil
+		}
+		if ctx.Err() != nil {
+			return r.Lease{}, ctx.Err()
 		}
 	}
 	return r.Lease{}, r.ErrUnavailable
+}
+
+func familyAddresses(servers []PCPServer, wantV4 bool) []netip.Addr {
+	var addresses []netip.Addr
+	for _, server := range servers {
+		for _, address := range server.Addresses {
+			if address.Is4() == wantV4 {
+				addresses = append(addresses, address)
+			}
+		}
+	}
+	return addresses
 }
 func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
 	token, ok := lease.Token.(discoveredToken)
