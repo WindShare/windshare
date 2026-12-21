@@ -219,42 +219,6 @@ func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease,
 	return p.createFrom(ctx, request, servers)
 }
 
-// All candidates share the gateway step's deadline. A fast rejection leaves
-// its unused time for later addresses, while silence cannot consume their share.
-func (p *discoveredPCP) createFrom(ctx context.Context, request r.Request, servers []PCPServer) (r.Lease, error) {
-	remaining := 0
-	for _, server := range servers {
-		remaining += len(server.Addresses)
-	}
-	ctx, cancel := pcpWindow(ctx)
-	defer cancel()
-	for _, server := range servers {
-		// RFC 7488 section 3: alternate addresses of one server share the
-		// mapping identity. Independent servers require separate nonces.
-		token, err := p.fallback.newToken()
-		if err != nil {
-			return r.Lease{}, err
-		}
-		for _, address := range server.Addresses {
-			client := *p.fallback
-			client.Server = netip.AddrPortFrom(address, controlPort)
-			lease, err := client.tryAddress(ctx, request, token, remaining)
-			if err == nil {
-				lease.Token = discoveredToken{server: client.Server, token: lease.Token}
-				return lease, nil
-			}
-			if ctx.Err() != nil {
-				return r.Lease{}, ctx.Err()
-			}
-			remaining--
-			if remaining > 0 {
-				client.trace(request, "pcp-candidate-failed", err)
-			}
-		}
-	}
-	return r.Lease{}, r.ErrUnavailable
-}
-
 func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
 	token, ok := lease.Token.(discoveredToken)
 	if !ok {
