@@ -71,6 +71,50 @@ func TestSwitchingAccessNeedsConsentAndRechecksOwnership(t *testing.T) {
 	}
 }
 
+type editedBeforeTakeover struct {
+	*memoryStore
+	edit func(*Snapshot)
+}
+
+func (store *editedBeforeTakeover) Update(ctx context.Context, change func(*Snapshot) error) (Snapshot, error) {
+	if store.edit != nil {
+		store.edit(&store.saved)
+		store.edit = nil
+	}
+	return store.memoryStore.Update(ctx, change)
+}
+
+func TestResumeRechecksSettingsBeforeTakingOwnership(t *testing.T) {
+	for _, options := range []InstallationOptions{CanReplace, CanOnlyAbandon} {
+		t.Run(string(options), func(t *testing.T) {
+			store := &editedBeforeTakeover{memoryStore: &memoryStore{saved: pendingCredential(time.Now())}}
+			p := store.saved.onlyInstallation()
+			store.edit = func(saved *Snapshot) {
+				if options == CanOnlyAbandon {
+					saved.importID = "imported"
+				} else {
+					saved.Profiles = append(saved.Profiles, p.profile(credential{AccessKey: "other-key"}))
+				}
+			}
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+				t.Fatal("conflicting recovery contacted the console", r.URL)
+				return nil, nil
+			})})
+			resume := InstallationDecision{Action: ResumeInstallation, Attempt: p.attempt()}
+			for _, choice := range []InstallationDecision{resume, {}} {
+				input := Request{Operation: AddProfile, URL: p.RelayURL, Installation: choice}
+				_, err := service.Run(t.Context(), input, nil)
+				offer, ok := errors.AsType[*InterruptedInstallation](err)
+				if !errors.Is(err, ErrSettingsChanged) || !ok || offer.Options != options ||
+					offer.Attempt != p.attemptAt(store.saved.relayRevision(p.RelayURL)) ||
+					!p.owns(store.saved.onlyInstallation()) || len(store.saved.revocations) != 0 {
+					t.Fatalf("action %q failed to preserve the claim and report current options: %v", choice.Action, err)
+				}
+			}
+		})
+	}
+}
+
 func TestDisplayedInstallationCanResumeOrBeAbandoned(t *testing.T) {
 	for _, action := range []InstallationAction{ResumeInstallation, AbandonInstallation} {
 		store := &memoryStore{saved: pendingCredential(time.Now())}

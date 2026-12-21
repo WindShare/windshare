@@ -25,7 +25,7 @@ func (run *Service) install(ctx context.Context, observed Snapshot, candidate re
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		if revision := current.relayRevision(candidate.PublicURL); revision != expected {
 			if pending != nil && pending.owns(current.installations[pending.OperationID]) {
-				return pending.offer(revision, ErrSettingsChanged)
+				return pending.options(revision).replacementError(ErrSettingsChanged)
 			}
 			return ErrSettingsChanged
 		}
@@ -43,7 +43,7 @@ func (run *Service) install(ctx context.Context, observed Snapshot, candidate re
 		// A rejected key or failed write can retry the same choice. A different
 		// attempt or revision must never inherit that choice.
 		if pending != nil && !errors.Is(err, relayconfig.ErrCommitUnknown) && !errors.Is(err, ErrSetupSuperseded) && !errors.Is(err, ErrSettingsChanged) {
-			err = pending.offer(expected, err)
+			err = pending.options(expected).replacementError(err)
 		}
 		return Result{}, err
 	}
@@ -108,6 +108,12 @@ func (run *Service) resume(ctx context.Context, pending *installationRecord, req
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		if !pending.owns(current.installations[pending.OperationID]) || next.Generation == 0 {
 			return ErrSetupSuperseded
+		}
+		// A conflict already present at takeover must never reach activation
+		// cleanup, which can revoke a key after a lost acknowledgement.
+		offer := pending.options(current.relayRevision(pending.RelayURL))
+		if err := offer.checkResume(request.Installation); err != nil {
+			return err
 		}
 		current.trackInstallation(&next)
 		return nil

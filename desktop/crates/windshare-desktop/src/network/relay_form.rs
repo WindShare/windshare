@@ -23,6 +23,8 @@ impl SetupDialog {
         let has_key = !self.access_key.read(cx).value().trim().is_empty();
         match self.offer(cx) {
             None => RelayAction::Connect,
+            // After an import, a new key is independent of the withdrawn pairing.
+            Some(InstallationOffer::Abandon { .. }) if has_key => RelayAction::Connect,
             Some(InstallationOffer::Resume { attempt }) if !has_key => {
                 RelayAction::Resume(attempt.clone())
             }
@@ -107,7 +109,8 @@ impl SetupDialog {
         let label = match action {
             RelayAction::Connect => self.page.title(),
             RelayAction::Resume(_) => Text::ContinueSaving,
-            RelayAction::EnterKey | RelayAction::Replace(_) => Text::ReplacePairingWithKey,
+            RelayAction::EnterKey => Text::UseRelayKey,
+            RelayAction::Replace(_) => Text::ReplacePairingWithKey,
         };
         let offer = self.offer(cx);
         let input_ready = self.input_submittable(cx) && action != RelayAction::EnterKey;

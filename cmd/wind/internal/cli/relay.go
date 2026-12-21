@@ -428,13 +428,21 @@ func (app *App) writeCleanupHint(address string) {
 }
 
 func (app *App) writeRelaySetupHint(ctx context.Context, address string, err error) {
-	if errors.Is(err, relaysetup.ErrInstallationPending) {
+	if pending, ok := errors.AsType[*relaysetup.InterruptedInstallation](err); ok {
 		arg := relayURLCommandArg(address, hostShellIsWindows())
-		app.writeCompleteLine("Resume with %s, or run %s to abandon this installation before switching access.", relayActionCommand("add", arg), relayActionCommand("cancel", arg))
-		return
-	}
-	if _, ok := errors.AsType[*relaysetup.InterruptedInstallation](err); ok {
-		app.writeCompleteLine("Repeat the command to resume. To abandon this installation, run %s", relayActionCommand("cancel", relayURLCommandArg(address, hostShellIsWindows())))
+		cancel := relayActionCommand("cancel", arg)
+		switch pending.Options {
+		case relaysetup.CanResume:
+			if errors.Is(err, relaysetup.ErrInstallationPending) {
+				app.writeCompleteLine("Resume with %s, or run %s to abandon this installation before switching access.", relayActionCommand("add", arg), cancel)
+			} else {
+				app.writeCompleteLine("Repeat the command to resume. To abandon this installation, run %s", cancel)
+			}
+		case relaysetup.CanReplace:
+			app.writeCompleteLine("To switch access from the CLI, first abandon this pairing with %s", cancel)
+		case relaysetup.CanOnlyAbandon:
+			app.writeCompleteLine("To discard the old pairing, run %s", cancel)
+		}
 		return
 	}
 	switch {

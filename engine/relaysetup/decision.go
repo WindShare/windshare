@@ -76,7 +76,18 @@ type InterruptedInstallation struct {
 	err error
 }
 
-func (e *InterruptedInstallation) Error() string { return e.err.Error() }
+func (e *InterruptedInstallation) Error() string {
+	if errors.Is(e.err, ErrSettingsChanged) || errors.Is(e.err, ErrInstallationPending) {
+		switch e.Options {
+		case CanReplace:
+			return "relay settings changed. This installation can no longer be resumed"
+		case CanOnlyAbandon:
+			return "imported settings invalidated this pairing"
+		}
+	}
+	return e.err.Error()
+}
+
 func (e *InterruptedInstallation) Unwrap() error { return e.err }
 
 const revisionSeparator = ":"
@@ -98,37 +109,53 @@ func (pending *installationRecord) attemptAt(observed PairingRevision) string {
 	return id + revisionSeparator + encode(tag.Sum(nil))
 }
 
-func (pending *installationRecord) offer(observed PairingRevision, cause error) error {
-	// A full import withdraws the original grant even for an identical profile.
-	offer := pending.options(observed)
+func (offer InstallationOffer) interrupted(cause error) error {
+	return &InterruptedInstallation{InstallationOffer: offer, err: cause}
+}
+
+// A full import withdraws any prior consent to replace this claim. A new
+// manual key can be submitted independently against the imported settings.
+func (offer InstallationOffer) replacementError(cause error) error {
 	if offer.Options == CanOnlyAbandon {
 		return cause
 	}
-	return &InterruptedInstallation{InstallationOffer: offer, err: cause}
+	return offer.interrupted(cause)
+}
+
+func (offer InstallationOffer) checkResume(choice InstallationDecision) error {
+	// Repeating an address-only add selects the current claim. A displayed
+	// action must also match the revision that the user saw.
+	if offer.Options != CanResume || (choice.Action != "" && choice.Attempt != offer.Attempt) {
+		return offer.interrupted(ErrSettingsChanged)
+	}
+	return nil
 }
 
 func (request Request) target(saved Snapshot) (*installationRecord, error) {
 	pending := saved.installationFor(request.URL)
 	choice := request.Installation
-	if choice.Action == "" {
-		if pending != nil && (request.AccessKey != "" || request.Anonymous) && pending.RelayRevision.ImportID == saved.importID {
-			return nil, pending.offer(saved.relayRevision(request.URL), ErrInstallationPending)
+	if choice.Action != "" {
+		id, _, ok := strings.Cut(choice.Attempt, revisionSeparator)
+		if pending == nil || !ok || id != pending.attemptID() {
+			return nil, ErrSetupSuperseded
 		}
-		return pending, nil
+	} else if pending == nil {
+		return nil, nil
 	}
 
-	id, _, ok := strings.Cut(choice.Attempt, revisionSeparator)
-	if pending == nil || !ok || id != pending.attemptID() {
-		return nil, ErrSetupSuperseded
+	offer := pending.options(saved.relayRevision(request.URL))
+	if choice.Action == "" && (request.AccessKey != "" || request.Anonymous) {
+		if offer.Options == CanOnlyAbandon {
+			return nil, nil
+		}
+		return nil, offer.interrupted(ErrInstallationPending)
 	}
-	current := saved.relayRevision(request.URL)
-	offer := pending.options(current)
 	switch choice.Action {
 	case ReplaceInstallation:
 		// A manual key is a new decision about the displayed profile, including
 		// its absence after removal. Never rebase the claimed key itself.
 		if offer.Options == CanOnlyAbandon || choice.Attempt != offer.Attempt {
-			return nil, pending.offer(current, ErrSettingsChanged)
+			return nil, offer.replacementError(ErrSettingsChanged)
 		}
 	case AbandonInstallation:
 		// The original recovery prompt can release its claim even after removal.
@@ -136,8 +163,8 @@ func (request Request) target(saved Snapshot) (*installationRecord, error) {
 			return nil, ErrSettingsChanged
 		}
 	default:
-		if offer.Options != CanResume || choice.Attempt != offer.Attempt {
-			return nil, ErrSettingsChanged
+		if err := offer.checkResume(choice); err != nil {
+			return nil, err
 		}
 	}
 	return pending, nil

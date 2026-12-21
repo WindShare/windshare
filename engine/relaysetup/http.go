@@ -271,6 +271,11 @@ func (failure *relayIdentityError) Error() string {
 }
 
 func logFailure(logger *slog.Logger, message string, err error, attrs ...any) {
+	if pending, ok := errors.AsType[*InterruptedInstallation](err); ok {
+		// Only the operation and generation belong in traces, never the revision tag.
+		attemptID, _, _ := strings.Cut(pending.Attempt, revisionSeparator)
+		attrs = append(attrs, "installation_attempt", attemptID, "installation_options", pending.Options)
+	}
 	if detail, ok := failureDiagnosticAttr(err); ok {
 		attrs = append(attrs, detail)
 	}

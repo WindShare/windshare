@@ -2,7 +2,7 @@ use super::{Language, formatting::sanitize_display_text};
 use std::fmt::Write as _;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure, Setup, SetupConnectionProblem,
+    Failure, InstallationOffer, Setup, SetupConnectionProblem,
 };
 
 #[cfg(test)]
@@ -58,11 +58,28 @@ impl Language {
         if let Setup::Failed {
             revocation_pending,
             suggest_access_key,
+            interrupted_installation,
             error,
             ..
         } = setup
             && error == failure
         {
+            if matches!(
+                failure.code.as_str(),
+                "setup_settings_changed" | "setup_installation_pending"
+            ) {
+                match interrupted_installation {
+                    Some(InstallationOffer::Replace { .. }) => {
+                        self.text(super::Text::RelayProfileChanged)
+                            .clone_into(&mut message);
+                    }
+                    Some(InstallationOffer::Abandon { .. }) => {
+                        self.text(super::Text::RelayImportReplaced)
+                            .clone_into(&mut message);
+                    }
+                    _ => {}
+                }
+            }
             if *revocation_pending && failure.code != Failure::CODE_SETUP_REVOCATION_PENDING {
                 if self == Self::English {
                     if !message.ends_with('.') {

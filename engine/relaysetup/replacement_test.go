@@ -47,13 +47,19 @@ func TestKeyReplacementUsesDisplayedRelayAfterRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := replacementOffer(t, service, input)
-	for _, action := range []InstallationAction{ResumeInstallation, RestartInstallation, ReplaceInstallation} {
-		stale := Request{Operation: AddProfile, URL: input.URL, Installation: InstallationDecision{Action: action, Attempt: before.Attempt}}
+	for _, action := range []InstallationAction{"", ResumeInstallation, RestartInstallation, ReplaceInstallation} {
+		stale := Request{Operation: AddProfile, URL: input.URL}
+		if action != "" {
+			stale.Installation = InstallationDecision{Action: action, Attempt: before.Attempt}
+		}
 		if action == ReplaceInstallation {
 			stale.AccessKey = input.AccessKey
 		}
-		if _, err := service.Run(t.Context(), stale, nil); !errors.Is(err, ErrSettingsChanged) || probes != 0 || cancels != 0 {
-			t.Fatalf("stale %s passed preflight: %v", action, err)
+		_, err := service.Run(t.Context(), stale, nil)
+		offer, ok := errors.AsType[*InterruptedInstallation](err)
+		if !errors.Is(err, ErrSettingsChanged) || !ok || offer.Options != CanReplace || offer.Attempt != after.Attempt ||
+			probes != 0 || cancels != 0 || store.saved.ProfileNumber(input.URL) != 0 || !pending.owns(store.saved.onlyInstallation()) {
+			t.Fatalf("action %q after removal: probes=%d cancels=%d err=%v", action, probes, cancels, err)
 		}
 	}
 	// Editing another relay must not invalidate the choice or get rolled back.
