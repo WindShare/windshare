@@ -15,6 +15,8 @@ type BinarySocket interface {
 	Read(context.Context) (websocket.MessageType, []byte, error)
 	Write(context.Context, websocket.MessageType, []byte) error
 	Close(websocket.StatusCode, string) error
+	// CloseNow releases the connection without waiting for a peer close frame.
+	CloseNow() error
 	SetReadLimit(int64)
 }
 

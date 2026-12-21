@@ -438,7 +438,7 @@ const (
 
 // Stop signs a fresh challenge. After a lost reply, retry with the same StopID
 // to recover the receipt within its retention period.
-func Stop(ctx context.Context, config StopConfig) (result StopResult, err error) {
+func Stop(ctx context.Context, config StopConfig) (StopResult, error) {
 	endpoint, err := v2.RelayEndpointForShare(config.RelayBaseURL, config.ShareID)
 	if err != nil {
 		return 0, errors.Join(ErrProtocol, err)
@@ -455,15 +455,9 @@ func Stop(ctx context.Context, config StopConfig) (result StopResult, err error)
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		// A matching STOPPED is durable. Waiting for a second acknowledgement
-		// at the WebSocket layer would hold a slot needed by other withdrawals.
-		if closer, ok := socket.(interface{ CloseNow() error }); ok && result == StopRevoked {
-			_ = closer.CloseNow()
-			return
-		}
-		_ = socket.Close(websocket.StatusNormalClosure, "")
-	}()
+	// A close handshake cannot change the outcome of this one-shot exchange.
+	// Its independent timeout would hold a relay slot past the cleanup deadline.
+	defer func() { _ = socket.CloseNow() }()
 	if err := writeBinary(ctx, socket, initBytes); err != nil {
 		return 0, err
 	}

@@ -186,48 +186,47 @@ func TestDialClientsAndOpaqueChannels(t *testing.T) {
 	})
 }
 
-func TestStopAbsenceRequiresSubmittedProof(t *testing.T) {
-	fixture := newClientFixture(t)
+func TestStopRelayErrors(t *testing.T) {
+	const retry = 250 * time.Millisecond
 	for _, tc := range []struct {
 		name      string
 		challenge bool
-		code      v2.ErrorCode
+		refusal   v2.ErrorFrame
 	}{
-		{"before proof", false, v2.ErrorNotFound},
-		{"after proof", true, v2.ErrorNotFound},
-		{"rejected proof", true, v2.ErrorInvalidProof},
-		{"different stop", true, v2.ErrorStopped},
+		{"busy before proof", false, v2.ErrorFrame{Code: v2.ErrorAdmission, RetryAfter: retry}},
+		{"busy after proof", true, v2.ErrorFrame{Code: v2.ErrorAdmission, RetryAfter: retry}},
+		{"absent before proof", false, v2.ErrorFrame{Code: v2.ErrorNotFound}},
+		{"absent after proof", true, v2.ErrorFrame{Code: v2.ErrorNotFound}},
+		{"rejected proof", true, v2.ErrorFrame{Code: v2.ErrorInvalidProof}},
+		{"different stop", true, v2.ErrorFrame{Code: v2.ErrorStopped}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			socket := newScriptedSocket()
 			if tc.challenge {
 				socket.respond(challengeFrame(t, v2.ChallengeStop))
 			}
-			refusal, err := (v2.ErrorFrame{Code: tc.code}).MarshalBinary()
+			refusal, err := tc.refusal.MarshalBinary()
 			if err != nil {
 				t.Fatal(err)
 			}
 			socket.respond(refusal)
-			result, err := Stop(t.Context(), StopConfig{
-				RelayBaseURL: "https://relay.example", ShareID: fixture.fresh.ShareID,
-				ShareInstance: fixture.fresh.ShareInstance, PKHash: fixture.fresh.PKHash,
-				StopID: v2.StopID{1}, SenderPrivateKey: fixture.privateKey,
-				Dial: DialOptions{SocketDialer: socket.dial},
-			})
+			result, err := stopOnScriptedSocket(t, socket, v2.StopID{1})
 			assertWriteMagic(t, socket, "WS2X")
-			if !tc.challenge {
-				if result != 0 || !errors.Is(err, ErrProtocol) {
-					t.Fatalf("early refusal = %v, %v", result, err)
-				}
-				return
+			if tc.challenge {
+				assertWriteMagic(t, socket, "WS2V")
 			}
-			assertWriteMagic(t, socket, "WS2V")
-			if tc.code == v2.ErrorNotFound {
-				if result != StopAbsent || err != nil {
-					t.Fatalf("absent = %v, %v", result, err)
+			switch {
+			case tc.refusal.Code != v2.ErrorNotFound:
+				e, ok := errors.AsType[*RelayError](err)
+				if !ok || e.Code != tc.refusal.Code || e.RetryAfter != tc.refusal.RetryAfter || result != 0 {
+					t.Fatalf("refusal = %v, %v", result, err)
 				}
-			} else if e, ok := errors.AsType[*RelayError](err); !ok || e.Code != tc.code || result != 0 {
-				t.Fatalf("refusal = %v, %v", result, err)
+			case !tc.challenge:
+				if result != 0 || !errors.Is(err, ErrProtocol) {
+					t.Fatalf("early absence = %v, %v", result, err)
+				}
+			case result != StopAbsent || err != nil:
+				t.Fatalf("absent = %v, %v", result, err)
 			}
 		})
 	}
@@ -1017,6 +1016,10 @@ func (socket *scriptedSocket) Write(ctx context.Context, kind websocket.MessageT
 }
 
 func (socket *scriptedSocket) Close(websocket.StatusCode, string) error {
+	return socket.CloseNow()
+}
+
+func (socket *scriptedSocket) CloseNow() error {
 	socket.once.Do(func() { close(socket.done) })
 	return nil
 }

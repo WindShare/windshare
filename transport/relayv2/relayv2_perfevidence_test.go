@@ -250,6 +250,10 @@ func (socket *registrationContractSocket) Write(
 }
 
 func (socket *registrationContractSocket) Close(websocket.StatusCode, string) error {
+	return socket.CloseNow()
+}
+
+func (socket *registrationContractSocket) CloseNow() error {
 	socket.closeOnce.Do(func() { close(socket.done) })
 	return nil
 }

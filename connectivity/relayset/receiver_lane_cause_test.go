@@ -209,6 +209,10 @@ func (s *scriptedRelaySocket) Write(ctx context.Context, _ websocket.MessageType
 }
 
 func (s *scriptedRelaySocket) Close(websocket.StatusCode, string) error {
+	return s.CloseNow()
+}
+
+func (s *scriptedRelaySocket) CloseNow() error {
 	s.once.Do(func() { close(s.done) })
 	return nil
 }
