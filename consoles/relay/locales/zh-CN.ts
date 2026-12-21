@@ -73,7 +73,7 @@ export const zhCN = {
   grantAccess: '配对设备或创建服务密钥，即可授予节点访问权限。',
   status: '状态',
   actions: '操作',
-  neverUsed: '尚未使用',
+  noUsageRecorded: '暂无使用记录',
   lastUsed: '上次使用',
   revoked: '已撤销',
   active: '有效',

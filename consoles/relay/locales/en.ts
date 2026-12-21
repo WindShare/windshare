@@ -71,7 +71,7 @@ export const en = {
   grantAccess: 'Pair a device or create a service key to grant access.',
   status: 'Status',
   actions: 'Actions',
-  neverUsed: 'Never used',
+  noUsageRecorded: 'No usage recorded',
   lastUsed: 'Last used',
   revoked: 'Revoked',
   active: 'Active',

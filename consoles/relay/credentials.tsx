@@ -95,7 +95,7 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
       <tbody>{page.credentials.map(item => <tr key={item.credential_id}>
         <th scope="row"><div className="credential-name"><span className="row-icon"><Icon name="key" size={19} /></span>
           <div><bdi>{item.name}</bdi><small>{t.credentialSources[item.source]}</small></div></div></th>
-        <td className="credential-used">{item.last_used_at == null ? t.neverUsed : <>
+        <td className="credential-used">{item.last_used_at == null ? t.noUsageRecorded : <>
           <span className="mobile-label">{t.lastUsed} </span><DateStamp millis={item.last_used_at} /></>}</td>
         <td className="credential-status">{item.revoked_at == null ? <Badge tone="good">{t.active}</Badge> : <>
           <span className="mobile-label">{t.revokedAt} </span><DateStamp millis={item.revoked_at} /></>}</td>
