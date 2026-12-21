@@ -1,15 +1,15 @@
 use super::{
-    CommunityNoticeState, NetworkSettingsState, PausedInlineSetup, SettingsSetupBanner,
+    CommunityNoticeState, NetworkSettingsState,
     dialog_host::{
         DialogCloseAction, DialogFeedback, TrackedSetup, dialog_close_action, operation_display,
-        other_running_for_model, revocation_pending_for,
+        other_running_for_model,
     },
-    relay_removed_toast, settings_paused_pairing, settings_setup_banner, settings_visible_setup,
+    relay_removed_toast, settings_setup_banner,
 };
 use crate::{localization::Text, model::SharingSetupTarget};
 use windshare_host::{
     BlockingReason, Completion, CreationBlock, Failure, Model, Operation, OperationState, Outcome,
-    RecoveryAction, RelayOperation, SavedRelay, Setup, SetupContext, SetupRecovery, SetupRequest,
+    RecoveryAction, RelayOperation, SavedRelay, Setup, SetupContext, SetupRequest,
     SetupRequestKind, SetupSettlement, Share, ShareAuthorization, ShareState, StopReason,
 };
 
@@ -22,7 +22,6 @@ fn global_context(id: &str) -> SetupContext {
         relay_operation: Some(RelayOperation::AddProfile),
         relay_saved: false,
         relay_removed: false,
-        isolated_records: 0,
     }
 }
 
@@ -46,14 +45,15 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
 
     let failed = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context: global_context("setup:1"),
-            recovery: Some(SetupRecovery::Restart),
             suggest_access_key: false,
+            interrupted_installation: None,
             error: failure("relay unreachable"),
         },
         ..Model::default()
     };
-    assert!(settings_visible_setup(&failed).is_none());
+    assert!(settings_setup_banner(&failed).is_none());
     assert!(matches!(
         state.inline_feedback(&failed),
         Some(Err(ref error)) if error.message == "relay unreachable"
@@ -74,8 +74,8 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
     context.relay_saved = true;
     let mut finished = Model {
         setup: Setup::Finished {
-            context,
             revocation_pending: false,
+            context,
         },
         ..Model::default()
     };
@@ -109,8 +109,8 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     finished_ctx.relay_saved = true;
     let mut finished_global = Model {
         setup: Setup::Finished {
-            context: finished_ctx,
             revocation_pending: false,
+            context: finished_ctx,
         },
         ..Model::default()
     };
@@ -150,14 +150,9 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     assert_eq!(state.observe_active_setup(&running_share), None);
     assert_eq!(state.inline_request_id, None);
 
-    // A cancellation-blocking setup is shown inline on settings and stays tracked,
-    // without duplicating the error below the banner while still unfinished.
     let cancel_required = Model {
-        setup: Setup::Failed {
+        setup: Setup::Cancelling {
             context: share_context.clone(),
-            recovery: Some(SetupRecovery::Cancel),
-            suggest_access_key: false,
-            error: failure("settings changed"),
         },
         ..Model::default()
     };
@@ -172,6 +167,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     // settings must report cancellation instead of a stale failure.
     let cancelled_share = Model {
         setup: Setup::Cancelled {
+            revocation_pending: false,
             context: share_context,
         },
         ..Model::default()
@@ -184,9 +180,10 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     // Already-settled setups must not resurface stale errors on navigation.
     let settled_failure = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context: global_context("setup:6"),
-            recovery: Some(SetupRecovery::Restart),
             suggest_access_key: false,
+            interrupted_installation: None,
             error: failure("stale error"),
         },
         ..Model::default()
@@ -221,8 +218,8 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     global_removed_ctx.relay_removed = true;
     let global_removed = Model {
         setup: Setup::Finished {
-            context: global_removed_ctx,
             revocation_pending: false,
+            context: global_removed_ctx,
         },
         ..Model::default()
     };
@@ -242,8 +239,8 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     share_removed_ctx.relay_removed = true;
     let share_removed = Model {
         setup: Setup::Finished {
-            context: share_removed_ctx,
             revocation_pending: false,
+            context: share_removed_ctx,
         },
         ..Model::default()
     };
@@ -258,8 +255,8 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     saved_ctx.relay_saved = true;
     let saved = Model {
         setup: Setup::Finished {
-            context: saved_ctx,
             revocation_pending: false,
+            context: saved_ctx,
         },
         ..Model::default()
     };
@@ -269,94 +266,15 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     failed_ctx.relay_removed = false;
     let failed = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context: failed_ctx,
-            recovery: Some(SetupRecovery::Restart),
             suggest_access_key: false,
+            interrupted_installation: None,
             error: failure("relay is not saved"),
         },
         ..Model::default()
     };
     assert!(relay_removed_toast(&saved, &failed).is_none());
-}
-
-#[test]
-fn rejected_setup_keeps_its_failure_while_an_earlier_revocation_is_pending() {
-    let revocation = |id| Setup::Failed {
-        context: global_context(id),
-        recovery: Some(SetupRecovery::Revoke),
-        suggest_access_key: false,
-        error: failure("offline"),
-    };
-    let rejected = Failure::new("request_rejected", "application setup limit reached");
-    let model = Model {
-        setup: revocation("setup:1"),
-        setup_request: SetupRequest::Rejected {
-            id: "setup:2".into(),
-            error: rejected.clone(),
-        },
-        ..Model::default()
-    };
-    let feedback = |id: &str| {
-        let Some(SetupSettlement::Failed(error)) = model.setup_settlement(id) else {
-            panic!("expected failed settlement for {id}");
-        };
-        let tracked = TrackedSetup::by_id(id.into());
-        DialogFeedback::from_failure(&model.setup, tracked, error)
-    };
-
-    assert!(matches!(
-        feedback("setup:2"),
-        DialogFeedback::Failure { error, relay: None } if *error == rejected
-    ));
-    let DialogFeedback::RevocationPending { setup_id } = feedback("setup:1") else {
-        panic!("the original setup must still offer revocation");
-    };
-    assert!(revocation_pending_for(&model.setup, &setup_id));
-    assert!(!revocation_pending_for(&revocation("setup:3"), &setup_id));
-    assert!(!revocation_pending_for(
-        &Setup::Cancelled {
-            context: global_context(&setup_id),
-        },
-        &setup_id
-    ));
-}
-
-#[test]
-fn paused_pairing_does_not_hide_another_setup_rejection() {
-    let mut context = global_context("setup:1");
-    context.operation_id = "share:a".into();
-    let rejected = failure("request rejected");
-    let model = Model {
-        setup: Setup::Failed {
-            context,
-            recovery: Some(SetupRecovery::Continue),
-            suggest_access_key: false,
-            error: failure("offline"),
-        },
-        setup_request: SetupRequest::Rejected {
-            id: "setup:2".into(),
-            error: rejected.clone(),
-        },
-        ..Model::default()
-    };
-
-    assert!(other_running_for_model(&model, "share:b").is_none());
-    assert!(model.setup_settlement("setup:1").is_none());
-    let Some(SetupSettlement::Failed(error)) = model.setup_settlement("setup:2") else {
-        panic!("expected the new request's rejection");
-    };
-    let relay_b = "https://b.invalid";
-    let tracked = TrackedSetup::relay("setup:2".into(), RelayOperation::AddProfile, relay_b.into());
-    assert!(matches!(
-        DialogFeedback::from_failure(&model.setup, tracked, error),
-        DialogFeedback::Failure { error, relay: Some(target) }
-            if *error == rejected && target.url == relay_b && target.operation == RelayOperation::AddProfile
-    ));
-    let settings = NetworkSettingsState {
-        inline_request_id: Some("setup:2".into()),
-        ..NetworkSettingsState::default()
-    };
-    assert!(matches!(settings.inline_feedback(&model), Some(Err(error)) if *error == rejected));
 }
 
 #[test]
@@ -499,6 +417,7 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
     let setup_cancelled_share_blocked = Model {
         operations: vec![operation_with_state("op:1", blocked_state())],
         setup: Setup::Cancelled {
+            revocation_pending: false,
             context: cancelled_ctx,
         },
         ..Model::default()
@@ -623,8 +542,8 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
         let auth_done_share_ended = Model {
             operations: vec![operation_with_state("op:1", ended_state)],
             setup: Setup::Finished {
-                context: auth_ctx.clone(),
                 revocation_pending: false,
+                context: auth_ctx.clone(),
             },
             ..Model::default()
         };
@@ -664,171 +583,6 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
 }
 
 #[test]
-fn settings_setup_banner_routes_share_scoped_live_setups_and_ignores_ended_paused_pairings() {
-    let mut share_ctx = global_context("setup:20");
-    share_ctx.operation_id = "share:1".into();
-    let live_model = |setup| Model {
-        operations: vec![operation_with_state("share:1", blocked_state())],
-        setup,
-        ..Model::default()
-    };
-    let ended_model = |setup| Model {
-        operations: vec![operation_with_state(
-            "share:1",
-            finished_state(Outcome::Stopped),
-        )],
-        setup,
-        ..Model::default()
-    };
-
-    // Settled or idle states render no banner.
-    assert_eq!(settings_setup_banner(&live_model(Setup::Idle)), None);
-    assert_eq!(
-        settings_setup_banner(&live_model(Setup::Finished {
-            context: share_ctx.clone(),
-            revocation_pending: false,
-        })),
-        None
-    );
-    assert_eq!(
-        settings_setup_banner(&live_model(Setup::Cancelled {
-            context: share_ctx.clone(),
-        })),
-        None
-    );
-    for settled in [
-        Some(SetupRecovery::Restart),
-        Some(SetupRecovery::Blocked),
-        Some(SetupRecovery::Replace),
-        Some(SetupRecovery::Revoke),
-        Some(SetupRecovery::Unknown),
-        None,
-    ] {
-        let model = live_model(Setup::Failed {
-            context: share_ctx.clone(),
-            recovery: settled,
-            suggest_access_key: false,
-            error: failure("settled"),
-        });
-        assert_eq!(settings_setup_banner(&model), None, "{settled:?}");
-    }
-
-    // Global setups and cancellation-blocking live share setups stay inline.
-    let global_running = live_model(Setup::Running {
-        context: global_context("setup:21"),
-        step: windshare_host::SetupStep::Discovering,
-    });
-    assert_eq!(
-        settings_setup_banner(&global_running),
-        Some(SettingsSetupBanner::InlineProgress)
-    );
-    for inline_share in [
-        Setup::Cancelling {
-            context: share_ctx.clone(),
-        },
-        Setup::CancelFailed {
-            context: share_ctx.clone(),
-            error: failure("cancel failed"),
-        },
-        Setup::Failed {
-            context: share_ctx.clone(),
-            recovery: Some(SetupRecovery::Cancel),
-            suggest_access_key: false,
-            error: failure("settings changed"),
-        },
-        Setup::Failed {
-            context: share_ctx.clone(),
-            recovery: Some(SetupRecovery::RetryCancel),
-            suggest_access_key: false,
-            error: failure("retry cancel"),
-        },
-    ] {
-        let model = live_model(inline_share);
-        assert_eq!(
-            settings_setup_banner(&model),
-            Some(SettingsSetupBanner::InlineProgress)
-        );
-    }
-
-    // Live share-scoped setups that do not require cancellation surface a return
-    // card without adopting the setup into Settings' inline feedback.
-    let share_running = live_model(Setup::Running {
-        context: share_ctx.clone(),
-        step: windshare_host::SetupStep::AwaitingApproval {
-            retrying: false,
-            last_approval_limit: None,
-            approval: Box::new(windshare_host::DeviceApproval {
-                source: windshare_host::ApprovalSource::New,
-                verification_url: "https://relay.example/approve".into(),
-                user_code: "ABCD-1234".into(),
-                guest_available: false,
-                service_login: None,
-            }),
-        },
-    });
-    assert!(settings_visible_setup(&share_running).is_none());
-    assert_eq!(
-        settings_setup_banner(&share_running),
-        Some(SettingsSetupBanner::ReturnToShare(&share_ctx))
-    );
-
-    let paused_share = live_model(Setup::Failed {
-        context: share_ctx.clone(),
-        recovery: Some(SetupRecovery::Continue),
-        suggest_access_key: false,
-        error: failure("interrupted"),
-    });
-    assert!(settings_visible_setup(&paused_share).is_none());
-    assert_eq!(
-        settings_setup_banner(&paused_share),
-        Some(SettingsSetupBanner::ReturnToShare(&share_ctx))
-    );
-
-    // Once the owning share has ended (stopped, finished, or locally fenced),
-    // paused pairings clear out of Settings while active cleanup remains inline.
-    for recovery in [Some(SetupRecovery::Continue), Some(SetupRecovery::Cancel)] {
-        let paused = Setup::Failed {
-            context: share_ctx.clone(),
-            recovery,
-            suggest_access_key: false,
-            error: failure("paused"),
-        };
-        assert_eq!(settings_setup_banner(&ended_model(paused.clone())), None);
-        let mut locally_stopping = live_model(paused);
-        locally_stopping
-            .stopping_operations
-            .insert("share:1".into());
-        assert_eq!(settings_setup_banner(&locally_stopping), None);
-    }
-
-    for active_on_ended in [
-        Setup::Cancelling {
-            context: share_ctx.clone(),
-        },
-        Setup::CancelFailed {
-            context: share_ctx.clone(),
-            error: failure("cancel failed"),
-        },
-        Setup::Failed {
-            context: share_ctx.clone(),
-            recovery: Some(SetupRecovery::RetryCancel),
-            suggest_access_key: false,
-            error: failure("retry cancel"),
-        },
-        Setup::Running {
-            context: share_ctx,
-            step: windshare_host::SetupStep::Discovering,
-        },
-    ] {
-        let model = ended_model(active_on_ended);
-        assert_eq!(
-            settings_setup_banner(&model),
-            Some(SettingsSetupBanner::InlineProgress)
-        );
-    }
-}
-
-#[test]
 fn community_notice_state_surfaces_initial_latch_and_tracks_dismissal() {
     let mut state = CommunityNoticeState::default();
     assert!(!state.visible());
@@ -855,46 +609,7 @@ fn community_notice_state_surfaces_initial_latch_and_tracks_dismissal() {
 }
 
 #[test]
-fn settings_inline_feedback_preserves_revocation_pending_over_connection_problem() {
-    for (problem, expected_zh) in [
-        (
-            windshare_host::SetupConnectionProblem::Timeout,
-            "已在本机取消配对，远端凭据仍待撤销。",
-        ),
-        (
-            windshare_host::SetupConnectionProblem::ProxyAuth,
-            "已在本机取消配对，远端凭据仍待撤销。请检查代理认证方式和账号密码。",
-        ),
-    ] {
-        let mut error = Failure::new(
-            Failure::CODE_SETUP_REVOCATION_PENDING,
-            "setup cancelled locally, credential revocation still pending: dial failed",
-        );
-        error.connection_problem = Some(problem);
-        let model = Model {
-            setup: Setup::Failed {
-                context: global_context("setup:1"),
-                recovery: Some(SetupRecovery::Revoke),
-                suggest_access_key: false,
-                error,
-            },
-            ..Model::default()
-        };
-        let settings = NetworkSettingsState {
-            inline_request_id: Some("setup:1".into()),
-            ..NetworkSettingsState::default()
-        };
-        let Some(Err(feedback_error)) = settings.inline_feedback(&model) else {
-            panic!("expected inline failure feedback for {problem:?}");
-        };
-        let message = crate::localization::Language::SimplifiedChinese
-            .setup_failure_message(&model.setup, &feedback_error);
-        assert_eq!(message, expected_zh, "problem={problem:?}");
-    }
-}
-
-#[test]
-fn unknown_recovery_config_failure_settles_without_relay_scope_or_cancel_action() {
+fn config_failure_settles_without_relay_scope_or_cancel_action() {
     let mut config_error = failure("invalid config");
     config_error.config_failure = Some(Box::new(windshare_host::ConfigFailure {
         operation: windshare_host::ConfigAccessOp::Load,
@@ -911,9 +626,10 @@ fn unknown_recovery_config_failure_settles_without_relay_scope_or_cancel_action(
     context.relay_url = relay_url.into();
     let model = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context,
-            recovery: Some(SetupRecovery::Unknown),
             suggest_access_key: false,
+            interrupted_installation: None,
             error: config_error.clone(),
         },
         ..Model::default()
@@ -924,7 +640,7 @@ fn unknown_recovery_config_failure_settles_without_relay_scope_or_cancel_action(
     assert_eq!(settings_setup_banner(&model), None);
     let Some(SetupSettlement::Failed(settled)) = model.setup_settlement("setup:unknown-config")
     else {
-        panic!("expected RecoveryUnknown config failure to settle");
+        panic!("expected config failure to settle");
     };
     let tracked = TrackedSetup::relay(
         "setup:unknown-config".into(),
@@ -936,15 +652,16 @@ fn unknown_recovery_config_failure_settles_without_relay_scope_or_cancel_action(
         DialogFeedback::Failure { error, relay: None } if *error == config_error
     ));
 
-    // Non-config RecoveryUnknown errors still settle scoped to the submitted relay.
+    // Non-config errors still settle scoped to the submitted relay.
     let generic_error = failure("disk temporarily busy");
     let mut generic_ctx = global_context("setup:unknown-generic");
     generic_ctx.relay_url = relay_url.into();
     let generic_model = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context: generic_ctx,
-            recovery: Some(SetupRecovery::Unknown),
             suggest_access_key: false,
+            interrupted_installation: None,
             error: generic_error.clone(),
         },
         ..Model::default()
@@ -952,7 +669,7 @@ fn unknown_recovery_config_failure_settles_without_relay_scope_or_cancel_action(
     let Some(SetupSettlement::Failed(settled)) =
         generic_model.setup_settlement("setup:unknown-generic")
     else {
-        panic!("expected RecoveryUnknown storage error to settle");
+        panic!("expected storage error to settle");
     };
     let tracked = TrackedSetup::relay(
         "setup:unknown-generic".into(),
@@ -966,126 +683,4 @@ fn unknown_recovery_config_failure_settles_without_relay_scope_or_cancel_action(
                 && target.operation == RelayOperation::AddProfile
                 && target.url == relay_url
     ));
-}
-
-#[test]
-fn settings_paused_pairing_projects_relay_url_and_resume_eligibility() {
-    let relay_url = "https://relay.example";
-    let mut ctx = global_context("setup:paused");
-    ctx.relay_url = relay_url.into();
-    let failed = |context: SetupContext, recovery: SetupRecovery| Setup::Failed {
-        context,
-        recovery: Some(recovery),
-        suggest_access_key: false,
-        error: failure("paused"),
-    };
-
-    for operation in [RelayOperation::AddProfile, RelayOperation::AuthorizeDevice] {
-        let mut op_ctx = ctx.clone();
-        op_ctx.relay_operation = Some(operation);
-        let model = Model {
-            setup: failed(op_ctx, SetupRecovery::Continue),
-            ..Model::default()
-        };
-        assert_eq!(
-            settings_paused_pairing(&model),
-            Some(PausedInlineSetup {
-                relay_url,
-                resumable_operation: Some(operation),
-            })
-        );
-    }
-
-    let mut no_op_ctx = ctx.clone();
-    no_op_ctx.relay_operation = None;
-    assert_eq!(
-        settings_paused_pairing(&Model {
-            setup: failed(no_op_ctx, SetupRecovery::Continue),
-            ..Model::default()
-        }),
-        Some(PausedInlineSetup {
-            relay_url,
-            resumable_operation: None,
-        })
-    );
-
-    let mut empty_url_ctx = ctx.clone();
-    empty_url_ctx.relay_url.clear();
-    assert_eq!(
-        settings_paused_pairing(&Model {
-            setup: failed(empty_url_ctx, SetupRecovery::Continue),
-            ..Model::default()
-        }),
-        None
-    );
-
-    let mut share_ctx = ctx.clone();
-    share_ctx.operation_id = "share:1".into();
-    for model in [
-        Model {
-            setup: failed(ctx.clone(), SetupRecovery::Cancel),
-            ..Model::default()
-        },
-        Model {
-            operations: vec![operation_with_state("share:1", blocked_state())],
-            setup: failed(share_ctx.clone(), SetupRecovery::Cancel),
-            ..Model::default()
-        },
-    ] {
-        assert_eq!(
-            settings_paused_pairing(&model),
-            Some(PausedInlineSetup {
-                relay_url,
-                resumable_operation: None,
-            })
-        );
-    }
-
-    // Ended share-scoped Cancel, live share-scoped Continue (routed to ReturnToShare),
-    // and non-paused states do not project inline paused details.
-    for model in [
-        Model {
-            operations: vec![operation_with_state(
-                "share:1",
-                finished_state(Outcome::Stopped),
-            )],
-            setup: failed(share_ctx.clone(), SetupRecovery::Cancel),
-            ..Model::default()
-        },
-        Model {
-            operations: vec![operation_with_state("share:1", blocked_state())],
-            setup: failed(share_ctx, SetupRecovery::Continue),
-            ..Model::default()
-        },
-        Model {
-            setup: Setup::Running {
-                context: ctx.clone(),
-                step: windshare_host::SetupStep::Discovering,
-            },
-            ..Model::default()
-        },
-        Model {
-            setup: Setup::Cancelling {
-                context: ctx.clone(),
-            },
-            ..Model::default()
-        },
-        Model {
-            setup: Setup::CancelFailed {
-                context: ctx.clone(),
-                error: failure("cancel failed"),
-            },
-            ..Model::default()
-        },
-        Model {
-            setup: failed(ctx.clone(), SetupRecovery::RetryCancel),
-            ..Model::default()
-        },
-        Model {
-            setup: failed(ctx, SetupRecovery::Replace),
-            ..Model::default()
-        },
-    ] {
-        assert_eq!(settings_paused_pairing(&model), None);
-    }
 }

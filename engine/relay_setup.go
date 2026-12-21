@@ -14,28 +14,20 @@ type RelaySetupProgress = relaysetup.Progress
 
 func (engine *Engine) StartRelaySetup(ctx context.Context, request RelaySetupRequest) (*Task[RelaySetupResult], error) {
 	return start(engine, ctx, func(ctx context.Context, control task.Control) task.Completion[RelaySetupResult] {
-		result, err := engine.relaySetup.Run(ctx, request, func(event relaysetup.Progress) { control.Emit(event) })
-		if err == nil {
+		result, err := engine.relaySetup.Commit(ctx, request, func(event relaysetup.Progress) { control.Emit(event) })
+		if err == nil && request.Installation.Action != relaysetup.AbandonInstallation {
 			engine.network.RelaySettingsChanged(ctx)
 		}
 		return task.Completion[RelaySetupResult]{Value: result, Settlement: relaySetupSettlement(ctx, err)}
 	})
 }
 
-// StopRelaySetupOperation targets only the receipt returned by a joined setup.
-func (engine *Engine) StopRelaySetupOperation(ctx context.Context, receipt relaysetup.PairingReceipt, reason relaysetup.StopReason) error {
-	// Cancellation changes durable local and remote state, so shutdown must join
-	// it just as it joins enrollment instead of admitting work after Close.
-	current, err := start(engine, ctx, func(ctx context.Context, _ task.Control) task.Completion[struct{}] {
-		return task.Completion[struct{}]{Settlement: relaySetupSettlement(ctx, engine.relaySetup.StopOperation(ctx, receipt, reason))}
-	})
-	if err != nil {
-		return err
-	}
-	// The task already inherits ctx. Join it so a timeout cannot mask the
-	// distinction between a failed local write and a deferred revocation.
-	result, err := current.Wait(context.Background())
-	return errors.Join(err, result.Err)
+func (engine *Engine) RelayRecovery() (relaysetup.Recovery, error) {
+	return engine.relaySetup.Recovery()
+}
+
+func (engine *Engine) RetryRelayRevocations(ctx context.Context, address string) error {
+	return engine.relaySetup.RetryRevocations(ctx, address)
 }
 
 // NotifyRelaySettingsChanged delivers any newly pending community eligibility

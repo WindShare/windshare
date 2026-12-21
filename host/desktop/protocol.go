@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relaysetup"
 	"github.com/windshare/windshare/host/desktop/internal/filereview"
 	"github.com/windshare/windshare/host/desktop/internal/omissions"
 )
@@ -300,12 +301,6 @@ func (s ShareState) ended() bool {
 	return s == Stopping || s == Finished
 }
 
-// leftSetupStage reports whether the share has published a live link or ended,
-// after which it can never return to pre-link setup or recovery.
-func (s ShareState) leftSetupStage() bool {
-	return s == Sharing || s.ended()
-}
-
 type Share struct {
 	OperationID   string                     `json:"operation_id"`
 	TaskID        string                     `json:"task_id,omitempty"`
@@ -373,17 +368,18 @@ const (
 )
 
 type Snapshot struct {
-	SuperShareRedemption *SuperShareRedemption   `json:"supershare_redemption,omitempty"`
-	SessionID            string                  `json:"session_id"`
-	Revision             uint64                  `json:"revision"`
-	Shares               []Share                 `json:"shares"`
-	Preferences          relayconfig.Preferences `json:"preferences"`
-	Setup                SetupView               `json:"setup"`
-	SenderTrace          SenderTraceState        `json:"sender_trace"`
-	Account              *AccountView            `json:"account,omitempty"`
-	ReceiveSession       *ReceiveSessionView     `json:"receive_session,omitempty"`
-	RetainedScanError    *Failure                `json:"retained_scan_error,omitempty"`
-	Receives             []ReceiveView           `json:"receives"`
+	SuperShareRedemption  *SuperShareRedemption   `json:"supershare_redemption,omitempty"`
+	SessionID             string                  `json:"session_id"`
+	Revision              uint64                  `json:"revision"`
+	Shares                []Share                 `json:"shares"`
+	Preferences           relayconfig.Preferences `json:"preferences"`
+	Setup                 SetupView               `json:"setup"`
+	RelayRecoveryRevision uint64                  `json:"relay_recovery_revision,omitempty"`
+	SenderTrace           SenderTraceState        `json:"sender_trace"`
+	Account               *AccountView            `json:"account,omitempty"`
+	ReceiveSession        *ReceiveSessionView     `json:"receive_session,omitempty"`
+	RetainedScanError     *Failure                `json:"retained_scan_error,omitempty"`
+	Receives              []ReceiveView           `json:"receives"`
 }
 
 func (s Snapshot) active() bool {
@@ -430,6 +426,7 @@ func (e requestError) Error() string { return e.err.Error() }
 func (e requestError) Unwrap() error { return e.err }
 
 type Message struct {
+	RelayRecovery  *relaysetup.Recovery     `json:"relay_recovery,omitempty"`
 	ConflictPage   []ReceiveItemFailureView `json:"conflict_page,omitempty"`
 	Version        int                      `json:"version"`
 	ID             string                   `json:"id,omitempty"`

@@ -3,6 +3,7 @@ package statefile
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,9 +32,10 @@ var (
 )
 
 type mutation struct {
-	Name   string `json:"name"`
-	Data   []byte `json:"data,omitempty"`
-	Delete bool   `json:"delete,omitempty"`
+	Name    string `json:"name"`
+	Data    []byte `json:"data,omitempty"`
+	Delete  bool   `json:"delete,omitempty"`
+	StageID string `json:"stage_id,omitempty"`
 }
 
 // Transaction coordinates settings and operation records in one local namespace.
@@ -41,6 +43,8 @@ type mutation struct {
 type Transaction struct {
 	path    string
 	changes map[string]mutation
+	// Only a read-only snapshot may use a verified journal while a sidecar is busy.
+	recovered map[string]mutation
 }
 
 func StateDirectory(path string) string { return path + ".state" }
@@ -50,7 +54,7 @@ func (tx *Transaction) SettingsPath() string { return tx.path }
 
 // Read observes local state without requiring a writable directory or lock
 // when no multi-file commit is awaiting recovery. A pending commit is
-// recovered first via Transact so readers never observe a partial commit.
+// resolved under the writer lock so readers never observe a partial commit.
 func Read(ctx context.Context, path string, action func(*Transaction) error) error {
 	if path == "" {
 		return os.ErrInvalid
@@ -80,8 +84,15 @@ func Read(ctx context.Context, path string, action func(*Transaction) error) err
 		}
 		return err
 	}
-	return Transact(ctx, path, func(tx *Transaction) error {
-		return action(&Transaction{path: tx.path})
+	return WithLock(ctx, path, func() error {
+		tx := &Transaction{path: path}
+		if err := tx.recover(ctx); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return action(tx)
 	})
 }
 
@@ -136,7 +147,11 @@ func (tx *Transaction) location(name string) (string, error) {
 }
 
 func (tx *Transaction) Read(name string) ([]byte, error) {
-	if edit, ok := tx.changes[name]; ok {
+	edits := tx.changes
+	if edits == nil {
+		edits = tx.recovered
+	}
+	if edit, ok := edits[name]; ok {
 		if edit.Delete {
 			return nil, os.ErrNotExist
 		}
@@ -165,6 +180,27 @@ func (tx *Transaction) Read(name string) ([]byte, error) {
 }
 
 func (tx *Transaction) Operations() ([]string, error) {
+	names, err := tx.storedOperations()
+	if err != nil || len(tx.recovered) == 0 {
+		return names, err
+	}
+	// A journal can add or delete receipts as well as replace them.
+	result := names[:0]
+	for _, name := range names {
+		if _, replaced := tx.recovered[name]; !replaced {
+			result = append(result, name)
+		}
+	}
+	for name, change := range tx.recovered {
+		if !change.Delete && filepath.Dir(name) == "setup" {
+			result = append(result, name)
+		}
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
+func (tx *Transaction) storedOperations() ([]string, error) {
 	setupDir := filepath.Join(StateDirectory(tx.path), "setup")
 	entries, err := os.ReadDir(setupDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -196,8 +232,10 @@ func (tx *Transaction) Operations() ([]string, error) {
 	return names, nil
 }
 
+func (tx *Transaction) readOnly() bool { return tx.changes == nil }
+
 func (tx *Transaction) Put(name string, data []byte) error {
-	if tx.changes == nil {
+	if tx.readOnly() {
 		return errors.New("state transaction is read-only")
 	}
 	if _, err := tx.location(name); err != nil {
@@ -208,7 +246,7 @@ func (tx *Transaction) Put(name string, data []byte) error {
 }
 
 func (tx *Transaction) Delete(name string) error {
-	if tx.changes == nil {
+	if tx.readOnly() {
 		return errors.New("state transaction is read-only")
 	}
 	if name == Settings {
@@ -221,7 +259,7 @@ func (tx *Transaction) Delete(name string) error {
 	return nil
 }
 
-func (tx *Transaction) apply(ctx context.Context, changes []mutation) error {
+func (tx *Transaction) apply(ctx context.Context, changes []mutation, write func(context.Context, string, []byte) error) error {
 	for _, edit := range changes {
 		path, err := tx.location(edit.Name)
 		if err != nil {
@@ -230,7 +268,7 @@ func (tx *Transaction) apply(ctx context.Context, changes []mutation) error {
 		if edit.Delete {
 			err = Remove(path)
 		} else {
-			err = Write(ctx, path, edit.Data)
+			err = write(ctx, path, edit.Data)
 		}
 		if err != nil {
 			return err
@@ -243,28 +281,45 @@ func (tx *Transaction) commit(ctx context.Context) error {
 	if len(tx.changes) == 0 {
 		return nil
 	}
+	settings, publishing := tx.changes[Settings]
+	if marker, importing := tx.changes[SettingsImport]; importing && (!publishing || !marker.valid()) {
+		return ErrCorruptCommit
+	}
+	if publishing && len(tx.changes) == 1 {
+		return publishSettings(ctx, tx.path, settings.Data)
+	}
 	changes := make([]mutation, 0, len(tx.changes))
 	for _, change := range tx.changes {
-		changes = append(changes, change)
+		if change.Name != Settings {
+			changes = append(changes, change)
+		}
 	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Name < changes[j].Name })
-	if len(changes) == 1 {
-		return tx.apply(ctx, changes)
+	if publishing {
+		settings.StageID = rand.Text()
+		return tx.commitSettings(ctx, settings, changes, replaceFile)
 	}
-	data, err := json.Marshal(changes)
+	if len(changes) == 1 {
+		return tx.apply(ctx, changes, Write)
+	}
+	data, err := encodeJournal(changes)
 	if err != nil {
 		return err
 	}
-	if len(data) > maximumCommitBytes {
-		return errors.New("local commit is too large")
-	}
-	// Publishing this intent commits the whole operation. Every subsequent reader
-	// or importer finishes it before seeing or replacing the settings.
+	// Without a settings rename, the journal itself commits the records.
 	if err := Write(ctx, filepath.Join(StateDirectory(tx.path), commitName), data); err != nil {
 		return err
 	}
 	slog.Debug("local_state_commit", "settings_path", tx.path, "records", recordNames(changes))
 	return tx.recover(ctx)
+}
+
+func encodeJournal(changes []mutation) ([]byte, error) {
+	data, err := json.Marshal(changes)
+	if len(data) > maximumCommitBytes {
+		return nil, errors.New("local commit is too large")
+	}
+	return data, err
 }
 
 func (tx *Transaction) recover(ctx context.Context) error {
@@ -306,16 +361,29 @@ func (tx *Transaction) recoverWith(ctx context.Context, open func(string) (*os.F
 		return &fs.PathError{Op: "read", Path: path, Err: ErrCorruptCommit}
 	}
 	seen := make(map[string]bool)
+	var settings mutation
+	sidecars := changes[:0]
 	for _, change := range changes {
 		if _, err := tx.location(change.Name); err != nil {
 			return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: %w", ErrCorruptCommit, err)}
 		}
-		if seen[change.Name] || change.Delete && (change.Name == Settings || len(change.Data) != 0) {
+		if seen[change.Name] || !change.valid() {
 			return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: invalid mutation", ErrCorruptCommit)}
 		}
 		seen[change.Name] = true
+		if change.Name == Settings {
+			settings = change
+		} else {
+			sidecars = append(sidecars, change)
+		}
 	}
-	if err := tx.apply(ctx, changes); err != nil {
+	if seen[Settings] {
+		return tx.recoverSettings(ctx, settings, sidecars)
+	}
+	if seen[SettingsImport] {
+		return ErrCorruptCommit
+	}
+	if err := tx.apply(ctx, changes, Write); err != nil {
 		return fmt.Errorf("local commit awaiting recovery: %w", err)
 	}
 	if err := Remove(path); err != nil {

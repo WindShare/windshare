@@ -107,7 +107,7 @@ func TestMalformedEnvironmentProxyDuringInstallation(t *testing.T) {
 	})
 	network.client, network.public = blocked, blocked
 	store := &memoryStore{saved: pendingCredential(time.Now())}
-	pending := store.saved.onlyPairing()
+	pending := store.saved.onlyInstallation()
 	var logs bytes.Buffer
 	service := New(Dependencies{
 		Network: network, Store: store, Log: slog.New(slog.NewJSONHandler(&logs, nil)),
@@ -123,15 +123,14 @@ func TestMalformedEnvironmentProxyDuringInstallation(t *testing.T) {
 	if strings.Contains(err.Error()+logs.String(), secret) {
 		t.Fatal("proxy credentials reached a diagnostic")
 	}
-	if recovery := setupRecovery(t, err); recovery.Action != RecoveryContinue || recovery.OperationID != pending.OperationID ||
-		store.saved.onlyPairing() == nil || store.saved.onlyPairing().credential() != pending.credential() {
+	if store.saved.onlyInstallation() == nil || store.saved.onlyInstallation().Credential != pending.Credential {
 		t.Fatal("lost the claimed credential")
 	}
 
 	// A broken proxy can block discovery, but it must not prevent offline import.
 	key := Request{URL: "https://other.example", Operation: AddProfile, AccessKey: "existing-key"}
 	if _, err := service.Run(t.Context(), key, nil); err != nil || len(store.saved.Profiles) != 2 ||
-		store.saved.Profiles[1].AccessKey != key.AccessKey || store.saved.PendingFor(pending.RelayURL) == nil {
+		store.saved.Profiles[1].AccessKey != key.AccessKey || store.saved.installationFor(pending.RelayURL) == nil {
 		t.Fatal("offline import failed or displaced a pending installation", err)
 	}
 }

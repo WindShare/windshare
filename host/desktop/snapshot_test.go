@@ -331,9 +331,8 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 		log:   func(string, any) {},
 		close: func(context.Context) error { return nil },
 		setup: func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error) {
-			return SetupResult{RelayURL: "https://relay.example", receipt: relaysetup.PairingReceipt{OperationID: "enrollment-1"}}, netErr
+			return SetupResult{RelayURL: "https://relay.example"}, netErr
 		},
-		stopSetup: func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error { return netErr },
 	})
 	t.Cleanup(func() { _ = setupApp.close() })
 	setupReq := setupRequest()
@@ -345,14 +344,6 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 	if setupErr := setupApp.snapshot().Setup.Error; setupErr == nil ||
 		setupErr.Code != "setup_failed" || setupErr.EngineCode != "" {
 		t.Fatalf("setup_failed error = %+v, want empty EngineCode", setupErr)
-	}
-	if reply := setupApp.execute(Request{ID: "cancel-setup", Command: "cancel_setup", SetupID: setupReq.Setup.ID}); reply.Error != nil {
-		t.Fatal(reply.Error)
-	}
-	setupApp.work.Wait()
-	if cancelErr := setupApp.snapshot().Setup.Error; cancelErr == nil ||
-		cancelErr.Code != "setup_cancel_failed" || cancelErr.EngineCode != "" {
-		t.Fatalf("setup_cancel_failed error = %+v, want empty EngineCode", cancelErr)
 	}
 
 	// Account command failures stay pure host/account failures even when wrapping net/url errors.

@@ -1,6 +1,6 @@
 use crate::{Icon, StatefulHover, Theme, Tone, icon, typography::ControlText};
 use gpui::{
-    AnyElement, App, AppContext, DefiniteLength, ElementId, FocusHandle, Pixels, Role,
+    AnyElement, App, AppContext, ClickEvent, DefiniteLength, ElementId, FocusHandle, Pixels, Role,
     SharedString, Window, div, prelude::*, px,
 };
 use std::rc::Rc;
@@ -25,7 +25,7 @@ enum ButtonSize {
     Large,
 }
 
-type PressHandler = Rc<dyn Fn(&(), &mut Window, &mut App)>;
+type PressHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 enum ButtonLeading {
     Icon(Icon),
@@ -228,7 +228,13 @@ impl Button {
         self.tooltip = Some(text.into());
         self
     }
-    pub fn on_press(mut self, f: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
+    pub fn on_press(self, f: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
+        self.on_press_with_event(move |_, window, cx| f(&(), window, cx))
+    }
+    pub fn on_press_with_event(
+        mut self,
+        f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.handler = Some(Rc::new(f));
         self
     }
@@ -300,10 +306,10 @@ impl RenderOnce for Button {
                     .focus_visible(|s| s.border_color(colors.focus).shadow_sm())
                     // GPUI maps Enter/Space release to a click for focused elements.
                     // A separate key-down handler would activate toggles twice.
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |event, window, cx| {
                         cx.stop_propagation();
                         if let Some(f) = &handler {
-                            f(&(), window, cx);
+                            f(event, window, cx);
                         }
                     })
             })

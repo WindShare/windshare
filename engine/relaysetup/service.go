@@ -5,11 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
@@ -23,28 +24,22 @@ const (
 )
 
 var (
-	ErrDenied            = errors.New("relay access was refused. Check device approval in the relay console")
-	ErrExpired           = errors.New("relay enrollment expired; start setup again")
-	ErrRevocationPending = errors.New("setup cancelled locally, credential revocation still pending")
-	ErrPendingSetup      = errors.New("a pairing for this relay is pending; finish or cancel it first")
-	ErrNoPendingSetup    = errors.New("no relay setup is pending; nothing was cancelled")
-	ErrDamagedSetup      = errors.New("cannot verify a damaged pairing record. Check the relay console and revoke any unused device credentials")
-	ErrSetupRunning      = errors.New("relay setup is already running; finish or cancel it first")
-	ErrSettingsChanged   = errors.New("sharing settings changed during relay setup")
-	ErrSetupSuperseded   = errors.New("relay setup was completed, cancelled or replaced")
-)
-
-// The recovery for ErrSettingsChanged depends on whether a pending record
-// exists: before one is saved there is nothing to cancel, and once one is saved
-// it must be retired before replacing that same relay identity.
-var (
-	errSettingsChangedBeforePending = fmt.Errorf("%w; start again", ErrSettingsChanged)
-	errSettingsChangedWhilePending  = fmt.Errorf("%w; cancel this setup and start again", ErrSettingsChanged)
-	errFinishedBeforeCancel         = fmt.Errorf("relay setup finished before it could be cancelled; %w", ErrNoPendingSetup)
+	ErrDenied                  = errors.New("relay access was refused. Check device approval in the relay console")
+	ErrExpired                 = errors.New("relay enrollment expired; start setup again")
+	ErrCancellationUnconfirmed = errors.New("could not confirm local cancellation. Check relay settings before retrying")
+	ErrRevocationPending       = errors.New("remote credential revocation could not be confirmed")
+	ErrDamagedRecord           = errors.New("some relay records are unreadable. Check your relay consoles for unused device credentials")
+	ErrInstallationPending     = errors.New("a device key is awaiting installation for this relay")
+	ErrNoPendingSetup          = errors.New("no interrupted relay installation to cancel")
+	ErrSetupRunning            = errors.New("relay setup is already running; finish or cancel it first")
+	ErrSettingsChanged         = errors.New("sharing settings changed during relay setup. Start again")
+	ErrSetupSuperseded         = errors.New("relay setup was completed, cancelled or replaced")
 )
 
 type Store interface {
 	Load() (Snapshot, error)
+	PairingRevision(context.Context, string) (PairingRevision, error)
+	WithRevocation(context.Context, string, func() error) error
 	Update(context.Context, func(*Snapshot) error) (Snapshot, error)
 }
 
@@ -58,25 +53,40 @@ type Dependencies struct {
 	Log         *slog.Logger
 	Diagnostics diagnostics.Sink
 }
+
+// RevocationWork is a single batch of already retired credentials. A live
+// application can own it through shutdown independently of the pairing task.
+type RevocationWork func(context.Context) RevocationStatus
+
 type Request struct {
+	// Each batch belongs to the application lifetime. A pairing may first
+	// release old slots and later retire its own interrupted installation.
+	StartRevocations     func(RevocationWork)
+	Installation         InstallationDecision
 	TrustedConsoleOrigin string
 	ConfirmConsole       ConfirmConsole
 	Anonymous            bool
 	URL, DeviceName      string
 	AccessKey            string
 	Operation            Operation
-	// A key import may replace only the exact pairing the caller chose to abandon.
-	Replacement KeyReplacement
 }
+
+// RevocationStatus distinguishes an unstarted retry from a batch already
+// owned by the application or deferred for an explicit user retry.
+type RevocationStatus uint8
+
+const (
+	RevocationClear RevocationStatus = iota
+	RevocationDue
+	RevocationRunning
+	RevocationDeferred
+)
+
 type Result struct {
-	// Pairing identifies the acquisition held by this run, including a
-	// previous acquisition retained across a rejected key replacement.
-	Pairing PairingReceipt
-	// Report skipped files separately from the requested relay's outcome.
-	IsolatedRecords                  []RecordIssue
-	RevocationPending                bool
+	activationAttempt                string
 	RelayURL, CredentialID, FrontURL string
 	ActiveRelays                     []string
+	Revocations                      RevocationStatus
 	Enabled, ConfiguredOnly          bool
 	ConsoleURL, OfferedFrontend      string
 }
@@ -109,31 +119,25 @@ type Progress struct {
 	RetryAfter                       time.Duration
 }
 
-type ApprovalSource string
-
-const (
-	ApprovalNew     ApprovalSource = "new"
-	ApprovalResumed ApprovalSource = "resumed"
-	StageInstalling                = "installing"
-)
+const StageInstalling = "installing"
 
 // DeviceApproval is a user decision, independent of polling and transport
 // progress. Each client owns the gesture that may launch a browser.
 type DeviceApproval struct {
-	Source          ApprovalSource `json:"source"`
-	VerificationURL string         `json:"verification_url"`
-	UserCode        string         `json:"user_code"`
-	GuestAvailable  bool           `json:"guest_available"`
-	ServiceLogin    *ServiceLogin  `json:"service_login,omitempty"`
+	VerificationURL string `json:"verification_url"`
+	UserCode        string `json:"user_code"`
+	// Choosing guest interrupts only this browser approval. A late choice
+	// returns false once a credential owns the installation.
+	ConnectAsGuest func() bool   `json:"-"`
+	ServiceLogin   *ServiceLogin `json:"service_login,omitempty"`
 }
 
 func (Progress) EngineEvent() {}
 
 type Service struct {
-	workflow
-	mu         sync.Mutex
-	active     *activity
-	cancelling bool
+	dependencies Dependencies
+	active       atomic.Bool
+	revoking     sync.Map // revocation → *revocationAttempt
 }
 
 const requestTimeout = 20 * time.Second
@@ -154,6 +158,7 @@ func New(dependencies Dependencies) *Service {
 	}
 	return &Service{dependencies: dependencies}
 }
+
 func wait(ctx context.Context, duration time.Duration) error {
 	timer := time.NewTimer(duration)
 	defer timer.Stop()
@@ -164,10 +169,25 @@ func wait(ctx context.Context, duration time.Duration) error {
 		return nil
 	}
 }
-func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (result Result, resultErr error) {
+
+// Run is the standalone workflow. A short-lived caller can settle outstanding
+// revocations before it exits. A live host can publish Commit immediately.
+func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
+	result, err := service.Commit(ctx, request, progress)
+	if err == nil && result.Revocations == RevocationDue {
+		saved, loadErr := service.records(request.URL)
+		result.Revocations = RevocationClear
+		if loadErr != nil || service.retryRevocations(ctx, saved, request) != nil {
+			result.Revocations = RevocationDeferred
+		}
+	}
+	return result, err
+}
+
+func (service *Service) Commit(ctx context.Context, request Request, progress func(Progress)) (result Result, resultErr error) {
 	if request.TrustedConsoleOrigin != "" {
 		origin, err := ParseConsoleOrigin(request.TrustedConsoleOrigin)
-		if err != nil || request.Anonymous || request.AccessKey != "" {
+		if err != nil || request.Anonymous || request.AccessKey != "" || request.Installation.Action == AbandonInstallation {
 			return Result{}, errInvalidConsoleGrant
 		}
 		request.TrustedConsoleOrigin = origin
@@ -175,37 +195,32 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 	if err := validateSetupRequest(request); err != nil {
 		return Result{}, err
 	}
-	ctx, finish, err := service.begin(ctx, request.URL)
-	if err != nil {
-		return Result{}, err
+	if !service.active.CompareAndSwap(false, true) {
+		return Result{}, ErrSetupRunning
 	}
-	defer func() { finish(resultErr == nil) }()
+	defer service.active.Store(false)
 	if service.dependencies.Store == nil {
 		return Result{}, errors.New("relay configuration storage is unavailable")
 	}
-	store := &recoveryStore{Store: service.dependencies.Store, url: request.URL,
-		recovery: Recovery{Action: RecoveryUnknown, RelayURL: request.URL}}
-	dependencies := service.dependencies
-	dependencies.Store = store
-	run := workflow{dependencies: dependencies}
-	result, resultErr = run.execute(ctx, request, progress)
-	result.IsolatedRecords = store.isolated
-	if resultErr != nil && request.Replacement.target.OperationID != "" {
-		result.Pairing = request.Replacement.OwnedReceipt()
-	}
-	service.logIsolated(store.isolated, result.Pairing.OperationID)
+	result, resultErr = service.execute(ctx, request, progress)
 	if resultErr != nil {
-		failure, ok := errors.AsType[*SetupError](resultErr)
-		if !ok {
-			failure = &SetupError{Recovery: store.outcome(result.Pairing, request.Replacement), cause: resultErr}
-		}
-		recovery := failure.Recovery
 		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
-			"operation", request.Operation, "operation_id", recovery.OperationID, "resume_count", recovery.ResumeCount,
-			"relay_url", recovery.RelayURL, "recovery", recovery.Action,
-			"settings_changed", recovery.SettingsChanged,
-			"suggest_access_key", failure.SuggestAccessKey(), "reason", resultErr)
-		resultErr = failure
+			"operation", request.Operation, "relay_url", request.URL, "suggest_access_key", SuggestAccessKey(resultErr), "reason", resultErr)
 	}
 	return result, resultErr
+}
+
+// SuggestAccessKey offers a route around an unavailable console. Direct
+// connectivity failures to the relay itself still need a network fix.
+func SuggestAccessKey(err error) bool {
+	if errors.Is(err, ErrRevocationPending) || errors.Is(err, ErrCancellationUnconfirmed) {
+		return false
+	}
+	if errors.Is(err, ErrPublicAddress) || errors.Is(err, ErrDenied) {
+		return true
+	}
+	if transport, ok := errors.AsType[*transportError](err); ok {
+		return transport.method == http.MethodPost || transport.route == routeProxy
+	}
+	return ConnectionProblemOf(err).IsProxy()
 }

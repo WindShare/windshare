@@ -34,99 +34,41 @@ type claimAuthority struct {
 	ClaimSecret           string            `json:"claim_secret"`
 }
 
-type setupIntent struct {
+// PairingRevision binds approval to one saved profile. A full import replaces
+// the allowed set even when that profile is identical.
+type PairingRevision struct {
+	ImportID string `json:"import_id,omitempty"`
+	Profile  string `json:"profile"`
+}
+
+type installTarget struct {
 	claimAuthority
-	ResumeCount      uint64                       `json:"resume_count,omitempty"`
-	Node             relayprofile.NodeIdentity    `json:"node,omitzero"`
-	GuestAvailable   bool                         `json:"guest_available,omitempty"`
-	PublicRelay      serviceauthority.PublicRelay `json:"public_relay,omitempty"`
-	ManagedTurn      bool                         `json:"managed_turn,omitempty"`
-	RelayRevision    pairingRevision              `json:"relay_revision"`
-	OfferedFrontend  string                       `json:"offered_frontend,omitempty"`
-	AccountLoginPage string                       `json:"account_login_page,omitempty"`
-	DeviceName       string                       `json:"device_name"`
-	Operation        Operation                    `json:"operation"`
+	Node            relayprofile.NodeIdentity    `json:"node,omitzero"`
+	PublicRelay     serviceauthority.PublicRelay `json:"public_relay,omitempty"`
+	ManagedTurn     bool                         `json:"managed_turn,omitempty"`
+	RelayRevision   PairingRevision              `json:"relay_revision"`
+	OfferedFrontend string                       `json:"offered_frontend,omitempty"`
 }
 
 type enrollment struct {
-	ID              string        `json:"id"`
-	UserCode        string        `json:"user_code"`
-	VerificationURL string        `json:"verification_url"`
-	ExpiresAt       int64         `json:"expires_at"`
-	IntervalMS      int64         `json:"interval_ms"`
-	Account         *accountOffer `json:"account,omitempty"`
+	ID, UserCode, VerificationURL string
+	ExpiresAt, IntervalMS         int64
+	Account                       *accountOffer
 }
+
 type credential struct {
 	Role      relayprofile.CredentialRole `json:"role,omitempty"`
 	AccessKey string                      `json:"access_key"`
 	ID        string                      `json:"id"`
 }
 
-// Only an installation checkpoint can publish a credential.
-type setupPhase interface{ stage() string }
-type requesting struct{}
-type awaiting struct {
-	Enrollment enrollment `json:"enrollment"`
-}
-type installing struct {
-	Enrollment enrollment `json:"enrollment"`
-	Credential credential `json:"credential"`
-}
-
-func (requesting) stage() string { return "requesting" }
-func (awaiting) stage() string   { return "awaiting" }
-func (installing) stage() string { return "installing" }
-
-// PairingReceipt identifies one acquisition for cleanup and key replacement.
-// Another client can resume the same operation without changing its phase.
-type PairingReceipt struct {
-	OperationID string
-	ResumeCount uint64
-}
-
-func (pending *PendingSetup) receipt() PairingReceipt {
-	return PairingReceipt{OperationID: pending.OperationID, ResumeCount: pending.ResumeCount}
-}
-
-type PendingSetup struct {
-	setupIntent
-	phase setupPhase
-}
-
-func (pending *PendingSetup) isInitialRequest() bool {
-	_, ok := pending.phase.(requesting)
-	return ok && pending.ResumeCount == 0
-}
-
-func (pending *PendingSetup) matches(request Request) bool {
-	if pending == nil || !sameRelay(pending.RelayURL, request.URL) {
-		return false
-	}
-	// Both browser entry points can resume a pairing. An ordinary key import
-	// never acquires it, even at the same address.
-	return request.AccessKey == "" || request.Replacement.target == pending.receipt()
-}
-
-func (pending *PendingSetup) enrollment() enrollment {
-	switch phase := pending.phase.(type) {
-	case awaiting:
-		return phase.Enrollment
-	case installing:
-		return phase.Enrollment
-	default:
-		return enrollment{}
-	}
-}
-func (pending *PendingSetup) credential() credential {
-	if phase, ok := pending.phase.(installing); ok {
-		return phase.Credential
-	}
-	return credential{}
-}
-func (pending *PendingSetup) withPhase(phase setupPhase) *PendingSetup {
-	next := *pending
-	next.phase = phase
-	return &next
+// Browser-only data never enters a storage transaction.
+type browserPairing struct {
+	installTarget
+	GuestAvailable   bool
+	DeviceName       string
+	AccountLoginPage string
+	Enrollment       enrollment
 }
 
 func (authority claimAuthority) validAuthority() bool {
@@ -139,38 +81,11 @@ func (authority claimAuthority) validAuthority() bool {
 		})
 }
 
-func (pending *PendingSetup) validate() error {
-	invalid := errors.New("invalid relay setup checkpoint")
-	if !pending.validAuthority() || pending.RelayRevision.profile == "" ||
-		(pending.Operation != AddProfile && pending.Operation != AuthorizeDevice) ||
-		ValidateDeviceName(pending.DeviceName) != nil ||
-		!validLoginPage(pending.RelayURL, pending.AccountLoginPage) {
-		return invalid
+func (pending *installationRecord) validate() error {
+	if !pending.validAuthority() || pending.RelayRevision.Profile == "" || pending.EnrollmentID == "" || pending.Credential.ID == "" || pending.Credential.AccessKey == "" {
+		return errors.New("invalid relay installation")
 	}
-	console, _ := url.Parse(pending.ConsoleURL)
-	candidate := relayprofile.Candidate{PublicURL: pending.RelayURL, Role: pending.credential().Role, AccessKey: pending.credential().AccessKey}
-	if candidate.Validate() != nil {
-		return invalid
-	}
-	switch phase := pending.phase.(type) {
-	case requesting:
-		return nil
-	case installing:
-		if phase.Credential.ID == "" || phase.Credential.AccessKey == "" {
-			return invalid
-		}
-	case awaiting:
-	default:
-		return invalid
-	}
-	approval := pending.enrollment()
-	if _, err := pending.offeredLogin(approval.Account); err != nil {
-		return invalid
-	}
-	if !validEnrollment(approval, console) || approval.ExpiresAt <= 0 {
-		return invalid
-	}
-	return nil
+	return pending.profile(pending.Credential).Validate()
 }
 
 // validUserCode ensures a relay-supplied device code is a bounded single-line
@@ -183,7 +98,7 @@ func validUserCode(code string) bool {
 }
 
 // validEnrollment checks the console origin binding, user code safety, and
-// polling bounds shared by live enrollment responses and persisted checkpoints.
+// polling bounds before displaying the approval link.
 func validEnrollment(approval enrollment, console *url.URL) bool {
 	if console == nil || strings.Contains(approval.VerificationURL, "\\") || strings.ContainsFunc(approval.VerificationURL, isUnsafeAdvertisedURLRune) {
 		return false
@@ -199,26 +114,28 @@ func validEnrollment(approval enrollment, console *url.URL) bool {
 		approval.IntervalMS >= minimumPollIntervalMS && approval.IntervalMS <= maximumPollIntervalMS
 }
 
-type checkpointDocument struct {
-	Intent *setupIntent    `json:"intent,omitempty"`
-	Stage  string          `json:"stage"`
-	Data   json.RawMessage `json:"data"`
+// Keep only what is needed to confirm activation or revoke an interrupted
+// installation. Browser codes, sign-in links and invitations never reach disk.
+type installationRecord struct {
+	installTarget
+	Generation   uint64     `json:"generation"`
+	EnrollmentID string     `json:"enrollment_id"`
+	Credential   credential `json:"credential"`
 }
 
-func (pending *PendingSetup) MarshalJSON() ([]byte, error) {
-	if err := pending.validate(); err != nil {
-		return nil, err
-	}
-	data, err := json.Marshal(pending.phase)
-	if err != nil {
-		return nil, err
-	}
-	encoded, err := json.Marshal(checkpointDocument{Intent: &pending.setupIntent, Stage: pending.phase.stage(), Data: data})
-	if err == nil && len(encoded) > maximumCheckpointBytes {
-		return nil, errors.New("setup checkpoint too large")
-	}
-	return encoded, err
+type checkpointDocument struct {
+	Installation *installationRecord `json:"installation,omitempty"`
+	Revocation   *revocation         `json:"revocation,omitempty"`
 }
+
+func encodeRecord(record checkpointDocument) ([]byte, error) {
+	data, err := json.Marshal(record)
+	if len(data) > maximumCheckpointBytes {
+		return nil, errors.New("installation record too large")
+	}
+	return data, err
+}
+
 func strictDecode(data []byte, value any) error {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return errors.New("checkpoint object is null")
@@ -233,48 +150,4 @@ func strictDecode(data []byte, value any) error {
 		return errors.New("trailing checkpoint data")
 	}
 	return nil
-}
-func (disk *checkpointDocument) decode(data []byte) error {
-	if len(data) > maximumCheckpointBytes {
-		return errors.New("setup checkpoint too large")
-	}
-	return strictDecode(data, disk)
-}
-
-func (pending *PendingSetup) UnmarshalJSON(data []byte) error {
-	var disk checkpointDocument
-	if err := disk.decode(data); err != nil {
-		return err
-	}
-	return pending.restore(disk)
-}
-
-func (pending *PendingSetup) restore(disk checkpointDocument) error {
-	if disk.Intent == nil {
-		return errors.New("missing relay setup intent")
-	}
-	pending.setupIntent = *disk.Intent
-	var err error
-	switch disk.Stage {
-	case (requesting{}).stage():
-		pending.phase, err = restorePhase[requesting](disk.Data)
-	case (awaiting{}).stage():
-		pending.phase, err = restorePhase[awaiting](disk.Data)
-	case (installing{}).stage():
-		pending.phase, err = restorePhase[installing](disk.Data)
-	default:
-		return errors.New("unknown setup checkpoint stage")
-	}
-	if err != nil {
-		return err
-	}
-	return pending.validate()
-}
-
-func restorePhase[T setupPhase](data []byte) (setupPhase, error) {
-	var value T
-	if err := strictDecode(data, &value); err != nil {
-		return nil, err
-	}
-	return value, nil
 }

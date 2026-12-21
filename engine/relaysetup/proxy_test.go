@@ -43,7 +43,7 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 			proxy, attempts := rejectingProxy(t, http.StatusProxyAuthRequired)
 			now := time.Unix(100, 0)
 			saved := pendingCredential(now)
-			pending := saved.onlyPairing()
+			pending := saved.onlyInstallation()
 			relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
 					t.Errorf("unexpected relay request %s", r.Method)
@@ -53,11 +53,8 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 			}))
 			defer relay.Close()
 			pending.RelayURL, pending.ApprovedConsoleOrigin = relay.URL, pending.ConsoleURL
-			switch stage {
-			case "fresh":
-				saved.pairings = nil
-			case "awaiting":
-				pending.phase = awaiting{Enrollment: pending.enrollment()}
+			if stage != "installing" {
+				saved = prior()
 			}
 
 			store := &memoryStore{saved: saved}
@@ -79,36 +76,39 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 				},
 			})
 			request := Request{URL: relay.URL, DeviceName: "Laptop", Operation: AddProfile, TrustedConsoleOrigin: pending.ConsoleURL}
-			_, err := service.Run(t.Context(), request, nil)
+			var err error
+			if stage == "awaiting" {
+				approval := approvalFixture(now)
+				approval.installTarget = pending.installTarget
+				_, err = service.awaitApproval(t.Context(), approval, nil)
+			} else {
+				_, err = service.Run(t.Context(), request, nil)
+			}
 			if ConnectionProblemOf(err) != problemProxyAuth || attempts.Load() != 1 || selections != 1 {
 				t.Fatalf("err=%v, CONNECTs=%d, selections=%d", err, attempts.Load(), selections)
 			}
 			if !strings.Contains(logs.String(), `"proxy_status":407`) {
 				t.Fatalf("missing proxy status: %s", logs.String())
 			}
-			recovery := setupRecovery(t, err)
 			key := Request{URL: relay.URL, Operation: AddProfile, AccessKey: "replacement"}
-			if stage == "fresh" {
-				if recovery.Action != RecoveryRestart || store.saved.onlyPairing() != nil {
-					t.Fatal("unsent enrollment blocked key import", recovery)
-				}
-			} else {
-				if recovery.Action != RecoveryContinue || recovery.OperationID != pending.OperationID ||
-					store.saved.onlyPairing() == nil || store.saved.onlyPairing().phase.stage() != stage {
-					t.Fatal("lost the pairing receipt", recovery)
-				}
-				if _, err := service.Run(t.Context(), key, nil); !errors.Is(err, ErrPendingSetup) {
-					t.Fatal("plain key import displaced the pairing", err)
-				}
-				key.Replacement = recovery.Replacement()
+			if (store.saved.onlyInstallation() != nil) != (stage == "installing") {
+				t.Fatal("only a claimed credential may persist")
 			}
-			result, err := service.Run(t.Context(), key, nil)
-			if err != nil || store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 2 || store.saved.Profiles[1].AccessKey != key.AccessKey {
+			_, err = service.Run(t.Context(), key, nil)
+			if stage == "installing" {
+				conflict, ok := errors.AsType[*InterruptedInstallation](err)
+				if !ok || !errors.Is(err, ErrInstallationPending) || attempts.Load() != 1 {
+					t.Fatal("key import contacted the console before confirmation", err)
+				}
+				key.Installation = InstallationDecision{Action: ReplaceInstallation, Attempt: conflict.Attempt}
+				_, err = service.Run(t.Context(), key, nil)
+			}
+			if err != nil || store.saved.onlyInstallation() != nil || len(store.saved.Profiles) != 2 || store.saved.Profiles[1].AccessKey != key.AccessKey {
 				t.Fatal("manual installation failed", err)
 			}
 			work, tracked := store.saved.revocationFor(relay.URL)
-			if tracked != (stage == "installing") || result.RevocationPending != tracked || (tracked && work != pending.revocation()) {
-				t.Fatal("incorrect cleanup after proxy failure", tracked, result.RevocationPending)
+			if tracked != (stage == "installing") || (tracked && work.OperationID != pending.OperationID) {
+				t.Fatal("incorrect cleanup after proxy failure")
 			}
 		})
 	}
@@ -117,7 +117,7 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 func TestTemporaryProxyFailureReevaluatesRouteOnRetry(t *testing.T) {
 	proxy, attempts := rejectingProxy(t, http.StatusServiceUnavailable)
 	saved := pendingCredential(time.Now())
-	saved.onlyPairing().RelayConstraint = publicOnDirectDial
+	saved.onlyInstallation().RelayConstraint = publicOnDirectDial
 	store := &memoryStore{saved: saved}
 	stream, err := diagnostics.NewStream(4, nil)
 	if err != nil {
@@ -148,13 +148,13 @@ func TestTemporaryProxyFailureReevaluatesRouteOnRetry(t *testing.T) {
 			return nil
 		},
 	})
-	result, err := service.Run(t.Context(), Request{URL: saved.onlyPairing().RelayURL, Operation: AddProfile}, nil)
-	if err != nil || result.CredentialID != "credential" || attempts.Load() != 1 || selections != 2 || store.saved.onlyPairing() != nil {
+	result, err := service.Run(t.Context(), Request{URL: saved.onlyInstallation().RelayURL, Operation: AddProfile}, nil)
+	if err != nil || result.CredentialID != "credential" || attempts.Load() != 1 || selections != 2 || store.saved.onlyInstallation() != nil {
 		t.Fatal(err, result.CredentialID, attempts.Load(), selections)
 	}
 	stream.Close()
 	first, second := (<-stream.Records()).Payload(), (<-stream.Records()).Payload()
-	if first.Get("operation_id").Text() != saved.onlyPairing().OperationID || second.Get("operation_id").Text() != saved.onlyPairing().OperationID ||
+	if first.Get("operation_id").Text() != saved.onlyInstallation().OperationID || second.Get("operation_id").Text() != saved.onlyInstallation().OperationID ||
 		first.Get("route").Text() != string(routeProxy) || first.Get("proxy_status").Uint() != http.StatusServiceUnavailable ||
 		second.Get("route").Text() != string(routePublicDial) || !second.Get("success").Bool() {
 		t.Fatal("diagnostics lost the route change", first, second)
@@ -174,8 +174,8 @@ func TestProxySelectionFailureDuringInstallation(t *testing.T) {
 			return nil
 		},
 	})
-	_, err := service.Run(t.Context(), Request{URL: store.saved.onlyPairing().RelayURL, Operation: AddProfile}, nil)
-	if !errors.Is(err, invalid) || ConnectionProblemOf(err) != problemProxyConfig || setupRecovery(t, err).Action != RecoveryContinue {
+	_, err := service.Run(t.Context(), Request{URL: store.saved.onlyInstallation().RelayURL, Operation: AddProfile}, nil)
+	if !errors.Is(err, invalid) || ConnectionProblemOf(err) != problemProxyConfig || store.saved.onlyInstallation() == nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(err.Error()+logs.String(), secret) {
@@ -199,7 +199,7 @@ func TestProxyFailureRetryPolicy(t *testing.T) {
 		{"socks nil inner error", proxyConnectFailure(&net.OpError{Op: "socks connect"}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, retry := transientFailure(installing{}, tc.err)
+			_, _, retry := transientFailure(installationPoll, tc.err)
 			if retry != tc.retry || !ConnectionProblemOf(tc.err).IsProxy() {
 				t.Fatal(tc.err, retry)
 			}

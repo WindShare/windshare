@@ -34,7 +34,7 @@ fn share_wire_contract_enforces_state_specific_payloads() {
     }))
     .unwrap();
     assert!(
-        matches!(setup, Setup::Finished { context, revocation_pending: false } if context.operation_id.is_empty() && !context.relay_removed)
+        matches!(setup, Setup::Finished { context, .. } if context.operation_id.is_empty() && !context.relay_removed)
     );
     let removed_setup: Setup = serde_json::from_value(serde_json::json!({
         "state": "finished", "id": "setup:2", "operation_id": "share:1", "relay_removed": true
@@ -94,6 +94,7 @@ fn snapshot(revision: u64, shares: Vec<Share>) -> Snapshot {
         revision,
         shares,
         setup: Setup::Idle,
+        relay_recovery_revision: 0,
         preferences: crate::RelayPreferences::default(),
         account: None,
         supershare_redemption: None,
@@ -152,6 +153,7 @@ fn snapshots_cannot_move_backwards_or_cross_host_sessions() {
         revision: 100,
         shares: vec![],
         setup: Setup::Idle,
+        relay_recovery_revision: 0,
         preferences: crate::RelayPreferences::default(),
         account: None,
         supershare_redemption: None,
@@ -300,26 +302,6 @@ fn setup_settlement_reconciles_host_state_without_local_request_mirror() {
     assert_eq!(model.setup_settlement("setup:other"), None);
     assert_eq!(model.setup_settlement(""), None);
 
-    // Unfinished Failed(Cancel) clears pending request without settling early;
-    // when share cancellation drives the same setup to Cancelled, it settles cleanly.
-    model.setup_request = crate::SetupRequest::Pending {
-        id: "setup:2".into(),
-        operation_id: "share:a".into(),
-        kind: crate::SetupRequestKind::Configure,
-    };
-    let mut cancel_required = snapshot(3, vec![]);
-    cancel_required.setup = serde_json::from_value(serde_json::json!({
-        "state": "failed",
-        "id": "setup:2",
-        "operation_id": "share:a",
-        "recovery": "cancel",
-        "error": { "code": "setup_failed", "message": "settings changed" }
-    }))
-    .unwrap();
-    model.reconcile(cancel_required);
-    assert_eq!(model.setup_request, crate::SetupRequest::Idle);
-    assert_eq!(model.setup_settlement("setup:2"), None);
-
     let mut cancelling = snapshot(4, vec![]);
     cancelling.setup = serde_json::from_value(serde_json::json!({
         "state": "cancelling",
@@ -344,12 +326,10 @@ fn setup_settlement_reconciles_host_state_without_local_request_mirror() {
         Some(crate::SetupSettlement::Cancelled)
     );
 
-    // Terminal host failure (recovery: restart) settles as Failed from host state.
     let mut failed = snapshot(6, vec![]);
     failed.setup = serde_json::from_value(serde_json::json!({
         "state": "failed",
         "id": "setup:3",
-        "recovery": "restart",
         "error": { "code": "setup_failed", "message": "relay unreachable" }
     }))
     .unwrap();
@@ -716,44 +696,14 @@ fn can_cancel_setup_enforces_state_and_pending_request_ownership() {
     assert!(!model.can_cancel_setup("setup:1"));
     assert!(!model.can_cancel_current_setup());
 
-    // Terminal failures (Restart / Blocked) have no pending enrollment to cancel.
-    for (rev, recovery) in [(3, "restart"), (4, "blocked")] {
-        let mut terminal_fail = snapshot(rev, vec![]);
-        terminal_fail.setup = serde_json::from_value(serde_json::json!({
-            "state": "failed",
-            "id": format!("setup:{rev}"),
-            "recovery": recovery,
-            "error": { "code": "setup_failed", "message": "failed" }
-        }))
-        .unwrap();
-        model.reconcile(terminal_fail);
-        assert!(
-            !model.can_cancel_setup(&format!("setup:{rev}")),
-            "{recovery}"
-        );
-        assert!(!model.can_cancel_current_setup(), "{recovery}");
-    }
-
-    // CancelFailed is cancellable when idle, but disabled once a cancel or newer configure is pending.
-    let mut cancel_failed = snapshot(5, vec![]);
-    cancel_failed.setup = serde_json::from_value(serde_json::json!({
-        "state": "cancel_failed",
-        "id": "setup:5",
-        "error": { "code": "setup_cancel_failed", "message": "offline" }
+    let mut terminal_fail = snapshot(3, vec![]);
+    terminal_fail.setup = serde_json::from_value(serde_json::json!({
+        "state": "failed",
+    "id": "setup:3",
+        "error": { "code": "setup_failed", "message": "failed" }
     }))
     .unwrap();
-    model.reconcile(cancel_failed);
-    assert!(model.can_cancel_setup("setup:5"));
-    assert!(model.can_cancel_current_setup());
-
-    model.setup_request = crate::SetupRequest::Pending {
-        id: "setup:5".into(),
-        operation_id: String::new(),
-        kind: crate::SetupRequestKind::Cancel {
-            acknowledged: false,
-        },
-    };
-    assert!(!model.can_cancel_setup("setup:5"));
+    model.reconcile(terminal_fail);
     assert!(!model.can_cancel_current_setup());
 }
 

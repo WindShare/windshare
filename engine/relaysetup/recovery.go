@@ -3,205 +3,71 @@ package relaysetup
 import (
 	"context"
 	"errors"
-	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/windshare/windshare/core/networkendpoint"
 )
 
-// RecoveryAction describes what the last observed transaction permits, rather
-// than equating every persisted checkpoint with a resumable installation.
-type RecoveryAction string
-
-const (
-	RecoveryUnknown     RecoveryAction = "unknown"
-	RecoveryRestart     RecoveryAction = "restart"
-	RecoveryContinue    RecoveryAction = "continue"
-	RecoveryCancel      RecoveryAction = "cancel"
-	RecoveryRetryCancel RecoveryAction = "retry_cancel"
-	RecoveryRevoke      RecoveryAction = "revoke"
-	RecoveryBlocked     RecoveryAction = "blocked"
-	// A key submission may offer a switch without acquiring cancellation authority.
-	RecoveryReplace RecoveryAction = "replace"
-)
-
-// AllowsCleanup applies only to a receipt acquired by the caller. A revocation
-// retry still needs its receipt after the local pairing has been retired, and
-// uncertain storage or admission failures preserve cleanup eligibility for any
-// non-empty receipt already acquired while remaining a no-op without a receipt.
-func (action RecoveryAction) AllowsCleanup() bool {
-	switch action {
-	case RecoveryRestart, RecoveryBlocked, RecoveryReplace:
-		return false
-	default:
-		return true
-	}
-}
-
+// Recovery is a private, on-demand view. Neither credentials nor the authority
+// to contact a console should enter preferences or recurring task snapshots.
 type Recovery struct {
-	Action          RecoveryAction
-	RelayURL        string
-	SettingsChanged bool
-	PairingReceipt
-	revision pairingRevision
+	Relays         []RelayRecovery `json:"relays"`
+	DamagedRecords []string        `json:"damaged_records,omitempty"`
 }
 
-// KeyReplacement binds a choice to the exact acquisition and relay revision
-// shown to the user. A failed switch can retain existing cleanup rights, but
-// cannot create them.
-type KeyReplacement struct {
-	target   PairingReceipt
-	source   RecoveryAction
-	revision pairingRevision
+type RelayRecovery struct {
+	RelayURL          string             `json:"relay_url"`
+	Installation      *InstallationOffer `json:"installation,omitempty"`
+	RevocationPending bool               `json:"revocation_pending"`
 }
 
-func (r Recovery) Replacement() KeyReplacement {
-	if r.OperationID == "" {
-		return KeyReplacement{}
+func (service *Service) Recovery() (Recovery, error) {
+	if service.dependencies.Store == nil {
+		return Recovery{}, errors.New("relay configuration storage is unavailable")
 	}
-	switch r.Action {
-	case RecoveryContinue, RecoveryReplace:
-		return KeyReplacement{target: r.PairingReceipt, source: r.Action, revision: r.revision}
-	default:
-		return KeyReplacement{}
-	}
-}
-
-func (k KeyReplacement) Target() PairingReceipt { return k.target }
-
-func (k KeyReplacement) OwnedReceipt() PairingReceipt {
-	if k.source == RecoveryContinue {
-		return k.target
-	}
-	return PairingReceipt{}
-}
-
-// expectedRevision returns the relay revision the caller confirmed against.
-// A zero revision falls back to the pairing's baseline so callers that only
-// hold an acquisition receipt still require an unchanged profile.
-func (k KeyReplacement) expectedRevision(pending *PendingSetup) pairingRevision {
-	if k.revision.profile != "" {
-		return k.revision
-	}
-	return pending.RelayRevision
-}
-
-// SetupError carries the workflow's last transaction outcome to its caller.
-// Reading storage again to explain an interruption could block shutdown and
-// describe a different operation started after this one finished.
-type SetupError struct {
-	Recovery Recovery
-	cause    error
-}
-
-func (failure *SetupError) Error() string {
-	// The receipt identifies why setup ended. Keep the broader supersession
-	// error in the chain without suggesting installation might have succeeded.
-	if failure.Recovery.Action == RecoveryRevoke && errors.Is(failure.cause, ErrSetupSuperseded) {
-		return ErrRevocationPending.Error()
-	}
-	return failure.cause.Error()
-}
-
-func (failure *SetupError) Unwrap() error { return failure.cause }
-
-// SuggestAccessKey recommends an alternative, never authorizes a replacement.
-// A key can avoid console pairing, but cannot fix a direct connection to the
-// relay itself. Users can still save a key while the relay is offline.
-func (failure *SetupError) SuggestAccessKey() bool {
-	action := failure.Recovery.Action
-	if action != RecoveryRestart && action != RecoveryContinue {
-		return false
-	}
-	if errors.Is(failure, ErrPublicAddress) || errors.Is(failure, ErrDenied) {
-		return true
-	}
-	if action == RecoveryContinue {
-		return ConnectionProblemOf(failure) != ""
-	}
-	if transport, ok := errors.AsType[*transportError](failure); ok {
-		return transport.method == http.MethodPost || transport.route == routeProxy
-	}
-	return ConnectionProblemOf(failure).IsProxy()
-}
-
-// recoveryStore observes existing transactions only; it performs no extra I/O.
-// Each Run owns one instance, so concurrent cancellation cannot overwrite the
-// failed run's receipt before its caller consumes it.
-type recoveryStore struct {
-	Store
-	url      string
-	recovery Recovery
-	validity pairingValidity
-	isolated []RecordIssue
-}
-
-func (store *recoveryStore) Load() (Snapshot, error) {
-	saved, err := store.Store.Load()
+	saved, err := service.dependencies.Store.Load()
 	if err != nil {
-		store.recovery.Action = RecoveryUnknown
-	} else {
-		store.observe(saved)
+		return Recovery{}, err
 	}
-	return saved, err
+	view := Recovery{Relays: make([]RelayRecovery, 0, len(saved.installations)), DamagedRecords: saved.invalidRecords}
+	// Use the same mount identity as setup and the exact spelling of an
+	// existing preference. Desktop callers never have to normalize addresses.
+	rows := make(map[string]int)
+	row := func(address string) *RelayRecovery {
+		endpoint, _ := networkendpoint.NormalizeRelay(address) // validated at load
+		if index, ok := rows[endpoint.DialURL]; ok {
+			return &view.Relays[index]
+		}
+		if number := saved.ProfileNumber(address); number != 0 {
+			address = saved.Profiles[number-1].PublicURL
+		}
+		index := len(view.Relays)
+		rows[endpoint.DialURL] = index
+		view.Relays = append(view.Relays, RelayRecovery{RelayURL: address})
+		return &view.Relays[index]
+	}
+	for _, pending := range saved.installations {
+		offer := pending.options(saved.relayRevision(pending.RelayURL))
+		row(pending.RelayURL).Installation = &offer
+	}
+	for _, work := range saved.revocations {
+		// An active attempt needs no user intervention. The host refreshes
+		// recovery after it settles, including if setup has moved elsewhere.
+		if _, active := service.revoking.Load(work); !active {
+			row(work.RelayURL).RevocationPending = true
+		}
+	}
+	slices.SortFunc(view.Relays, func(a, b RelayRecovery) int { return strings.Compare(a.RelayURL, b.RelayURL) })
+	return view, nil
 }
 
-func (store *recoveryStore) Update(ctx context.Context, change func(*Snapshot) error) (Snapshot, error) {
-	rejected := false
-	saved, err := store.Store.Update(ctx, func(current *Snapshot) error {
-		store.observe(*current)
-		err := change(current)
-		rejected = err != nil
+// A UI retry applies to known receipts for this relay. Damaged records cannot
+// be attributed to it and are reported separately by Recovery.
+func (service *Service) RetryRevocations(ctx context.Context, address string) error {
+	saved, err := service.records(address)
+	if err != nil {
 		return err
-	})
-	switch {
-	case err == nil:
-		store.observe(saved)
-	case !rejected:
-		// A storage error can occur after the durable commit point. Neither the
-		// old checkpoint nor the proposed replacement is then safe to promise.
-		store.recovery.Action = RecoveryUnknown
 	}
-	return saved, err
-}
-
-func (store *recoveryStore) observe(saved Snapshot) {
-	store.isolated = saved.isolated
-	pending := saved.PendingFor(store.url)
-	if pending == nil {
-		store.validity = pairingCurrent
-		store.recovery = Recovery{Action: RecoveryRestart, RelayURL: store.url}
-		return
-	}
-	store.validity = pending.validity(saved)
-	store.recovery = Recovery{
-		RelayURL:        pending.RelayURL,
-		SettingsChanged: store.validity == profileConflict,
-		PairingReceipt:  pending.receipt(),
-		Action:          RecoveryContinue,
-		revision:        saved.relayRevision(pending.RelayURL),
-	}
-	if store.validity != pairingCurrent {
-		store.recovery.Action = RecoveryCancel
-	}
-}
-
-// Only enrollment can acquire a pairing. Observing a newer acquisition during
-// a transaction must never transfer its cancellation or replacement rights.
-func (store *recoveryStore) outcome(acquired PairingReceipt, replacement KeyReplacement) Recovery {
-	r := store.recovery
-	if r.Action != RecoveryContinue && r.Action != RecoveryCancel {
-		return r
-	}
-	switch {
-	case replacement.target.OperationID != "" && r.PairingReceipt != replacement.target:
-		r.Action = RecoveryBlocked
-	case replacement.source == RecoveryReplace && store.validity != invalidatedByImport &&
-		replacement.revision.profile != "" && r.revision == replacement.revision:
-		r.Action = RecoveryReplace
-	case r.OperationID != acquired.OperationID:
-		r.Action = RecoveryBlocked
-	default:
-		// Concurrent browser attempts can still advance the same enrollment.
-		// Keep the receipt from this run even if a newer attempt wrote the phase.
-		r.PairingReceipt = acquired
-	}
-	return r
+	return service.retryRevocations(ctx, saved, Request{URL: address})
 }

@@ -58,7 +58,18 @@ func Start[T any](parent context.Context, config Config[T]) (*Task[T], error) {
 		result: Result[T]{StartedAt: started}, project: config.Project, publish: producer.TryPublish,
 	}
 	current.emit(Lifecycle{State: Running})
-	stopParent := context.AfterFunc(parent, func() { current.Stop(Reason(parent)) })
+	stopParent := context.AfterFunc(parent, func() {
+		// A runner may need to distinguish a direct user decision from an
+		// interrupted caller even when both settle as Cancelled.
+		switch cause := context.Cause(parent); {
+		case errors.Is(parent.Err(), context.DeadlineExceeded), errors.Is(cause, context.DeadlineExceeded):
+			current.stop(Cancelled, context.DeadlineExceeded)
+		case errors.Is(cause, ErrUserCancelled):
+			current.stop(Cancelled, ErrUserCancelled)
+		default:
+			current.Stop(Reason(parent))
+		}
+	})
 	control := Control{
 		ID: config.ID, Now: config.Now, Random: config.Random, Emit: current.emit, Diagnostics: config.Diagnostics,
 		StateChanged: current.notifyChanged,
@@ -115,7 +126,11 @@ func (current *Task[T]) Cancel() { current.Stop(Cancelled) }
 // Stop is kept inside the engine boundary so callers can only explicitly stop a
 // share or cancel a task, while the application owns the close reason.
 func (current *Task[T]) Stop(reason StopReason) {
-	if reason.cause() == nil {
+	current.stop(reason, reason.cause())
+}
+
+func (current *Task[T]) stop(reason StopReason, cause error) {
+	if cause == nil {
 		return
 	}
 	current.mu.Lock()
@@ -126,7 +141,7 @@ func (current *Task[T]) Stop(reason StopReason) {
 	current.state = Stopping
 	current.reason = reason
 	current.emit(Lifecycle{State: Stopping, StopReason: reason})
-	current.cancel(reason.cause())
+	current.cancel(cause)
 	current.notifyLocked()
 }
 

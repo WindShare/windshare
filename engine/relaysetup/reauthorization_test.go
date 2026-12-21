@@ -1,7 +1,6 @@
 package relaysetup
 
 import (
-	"errors"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -30,12 +29,11 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 					t.Fatal(err)
 				}
 				store := FileStore{Settings: settings}
-				pending := pendingCredential(now).onlyPairing()
+				pending := pendingCredential(now).onlyInstallation()
 				pending.ManagedTurn = true
-				pending.Operation = operation
 
 				if _, err := store.Update(t.Context(), func(current *Snapshot) error {
-					current.seedPairing(pending)
+					current.seedInstallation(pending)
 					return nil
 				}); err != nil {
 					t.Fatal(err)
@@ -67,14 +65,14 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 					t.Fatal("reauthorization changed relay selection or skipped confirmation")
 				}
 				if scenario == "concurrent-credential-import" {
-					if !errors.Is(runErr, ErrSettingsChanged) || current.Profiles[0].AccessKey != importedKey ||
-						current.onlyPairing() == nil || !current.onlyPairing().ManagedTurn || current.onlyPairing().credential().AccessKey != pending.credential().AccessKey {
-						t.Fatalf("concurrent credential import lost its authority or cancellation checkpoint: %v", runErr)
+					if current.Profiles[0].AccessKey != importedKey {
+						t.Fatal("reauthorization overwrote the imported credential")
 					}
+					checkInstallationConflict(t, current, pending, runErr, CanOnlyAbandon)
 					return
 				}
-				if runErr != nil || result.CredentialID != pending.credential().ID || current.onlyPairing() != nil ||
-					!current.Profiles[0].ManagedTurn || current.Profiles[0].AccessKey != pending.credential().AccessKey {
+				if runErr != nil || result.CredentialID != pending.Credential.ID || current.onlyInstallation() != nil ||
+					!current.Profiles[0].ManagedTurn || current.Profiles[0].AccessKey != pending.Credential.AccessKey {
 					t.Fatalf("successful reauthorization did not persist the approved credential: %v", runErr)
 				}
 			})

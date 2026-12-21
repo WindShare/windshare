@@ -24,7 +24,7 @@ mod preview;
 mod receive;
 pub use receive::ReceiveOpenRequest;
 mod request;
-pub use request::{ConflictPageRequest, RelayAccess};
+pub use request::{ConflictPageRequest, InstallationDecision, RelayAccess};
 mod setup;
 mod supershare;
 pub use config_failure::{
@@ -32,9 +32,9 @@ pub use config_failure::{
 };
 pub use model::ShareAuthorization;
 pub use setup::{
-    ApprovalLimit, ApprovalSource, DeviceApproval, PreferenceEdit, RelayMode, RelayOperation,
-    RelayPreferences, SavedRelay, ServiceLogin, Setup, SetupContext, SetupRecovery, SetupRequest,
-    SetupRequestKind, SetupSettlement, SetupStep,
+    ApprovalLimit, DeviceApproval, InstallationOffer, PendingRelay, PreferenceEdit, RelayMode,
+    RelayOperation, RelayPreferences, RelayRecovery, SavedRelay, ServiceLogin, Setup, SetupContext,
+    SetupRequest, SetupRequestKind, SetupSettlement, SetupStep,
 };
 pub use supershare::{RedemptionStatus, SuperSharePlan, SuperShareRedemption, SuperShareRequest};
 

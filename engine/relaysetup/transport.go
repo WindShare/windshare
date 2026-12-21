@@ -160,7 +160,7 @@ func (authority claimAuthority) consoleRequest(ctx context.Context, action strin
 }
 
 // Cancellation and recovery must enforce the same constraints as installation.
-func (run *workflow) post(ctx context.Context, authority claimAuthority, action string, body, out any) error {
+func (run *Service) post(ctx context.Context, authority claimAuthority, action string, body, out any) error {
 	d, err := authority.consoleDestination()
 	if err != nil {
 		return err
@@ -171,13 +171,13 @@ func (run *workflow) post(ctx context.Context, authority claimAuthority, action 
 	}
 	req, err := authority.consoleRequest(ctx, action, bytes.NewReader(encoded))
 	if err != nil {
-		return &unsentError{err}
+		return err
 	}
 	request, err := run.dependencies.Network.routeRequest(req, d.directConstraint(authority.RelayConstraint))
 	switch {
 	case err != nil:
-		err = &unsentError{err}
-	case action == "" || request.route == routeProxy:
+		return err
+	case request.route == routeProxy:
 		err = request.traceConnection(out)
 	default:
 		err = request.exchange(out)
@@ -187,7 +187,7 @@ func (run *workflow) post(ctx context.Context, authority claimAuthority, action 
 }
 
 func (deps Dependencies) recordConsoleRoute(operationID, endpoint string, delegated bool, route requestRoute, err error) {
-	deps.Log.Info("relay_console_route", "operation_id", operationID, "delegated", delegated, "endpoint", endpoint, "route", route)
+	logFailure(deps.Log, "relay_console_route", err, "operation_id", operationID, "delegated", delegated, "endpoint", endpoint, "route", route)
 	if !deps.Diagnostics.Enabled() {
 		return
 	}
@@ -210,8 +210,6 @@ func (deps Dependencies) recordConsoleRoute(operationID, endpoint string, delega
 }
 
 func (request routedRequest) traceConnection(out any) error {
-	// Only the initial POST consumes unsentError. A missing trace or a lost
-	// response must never release its checkpoint.
 	var started, connected atomic.Bool
 	trace := &httptrace.ClientTrace{
 		GetConn: func(string) { started.Store(true) },
@@ -222,13 +220,13 @@ func (request routedRequest) traceConnection(out any) error {
 		return err
 	}
 	if errors.Is(err, ErrPublicAddress) {
-		return &unsentError{err}
+		return err
 	}
 	if !started.Load() {
 		return err
 	}
 	if _, ok := errors.AsType[*proxyFailure](err); ok {
-		return &unsentError{err}
+		return err
 	}
 	failure, ok := errors.AsType[*transportError](err)
 	if !ok || failure.readingBody {
@@ -239,14 +237,5 @@ func (request routedRequest) traceConnection(out any) error {
 	if proxy := requestProxy(request.req.Context()); proxy != nil && proxy.awaitingConnect.Load() {
 		err = &proxyFailure{problem: problemProxy, cause: failure.cause}
 	}
-	return &unsentError{err}
-}
-
-type unsentError struct{ error }
-
-func (e *unsentError) Unwrap() error { return e.error }
-
-func definitelyUnsent(err error) bool {
-	_, unsent := errors.AsType[*unsentError](err)
-	return unsent
+	return err
 }

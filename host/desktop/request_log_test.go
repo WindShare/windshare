@@ -262,17 +262,17 @@ func TestSetupLogProgressIsScopedToTheAttempt(t *testing.T) {
 		{"setup:3", "guest_setup", "finished", "guest", nil},
 	} {
 		a.deps.setup = func(ctx context.Context, input SetupInput, report func(relaysetup.Progress)) (SetupResult, error) {
-			if input.Anonymous || tc.command == "" {
+			if tc.command == "" {
 				return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
 			}
-			report(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{GuestAvailable: true}})
+			report(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{ConnectAsGuest: func() bool { return true }}})
 			report(relaysetup.Progress{Stage: "authorization_pending"})
 			if reply := a.execute(Request{Command: tc.command, SetupID: input.ID}); reply.Error != nil {
 				t.Error(reply.Error)
 			}
 			// A late poll from the interrupted owner must not replace the accepted progress.
 			report(relaysetup.Progress{Stage: "expired"})
-			return SetupResult{RelayURL: input.RelayURL}, ctx.Err()
+			return SetupResult{RelayURL: input.RelayURL, RelaySaved: ctx.Err() == nil}, ctx.Err()
 		}
 		req := setupRequest()
 		req.OperationID, req.Setup.ID = "", tc.id

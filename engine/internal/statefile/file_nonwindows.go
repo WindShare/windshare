@@ -14,3 +14,7 @@ func createPrivateFile(path string) (*os.File, error) {
 func replaceFile(_ context.Context, source, destination string) error {
 	return os.Rename(source, destination)
 }
+
+func replaceFileOnce(ctx context.Context, source, destination string) error {
+	return replaceFile(ctx, source, destination)
+}

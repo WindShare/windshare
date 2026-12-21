@@ -399,10 +399,35 @@ func readRequests(ctx context.Context, conn *websocket.Conn, requests chan<- Req
 	}
 }
 
+// These replies belong to the requesting settings page. Publishing them in
+// snapshots would make every transfer update carry historical setup records.
+func (a *Application) relayRecoveryReply(ctx context.Context, request Request) Message {
+	reply := Message{Version: ProtocolVersion, ID: request.ID}
+	if request.Command == "retry_relay_revocations" {
+		if err := a.deps.retryRelayRevocations(ctx, request.RelayURL); err != nil {
+			reply.Error = setupFailure(err)
+		}
+	} else {
+		recovery, err := a.deps.relayRecovery()
+		if err != nil {
+			reply.Error = failure("relay_recovery_unavailable", err)
+		} else {
+			reply.RelayRecovery = &recovery
+		}
+	}
+	a.logRequestResult(request, reply.Error)
+	return reply
+}
+
 func (s *server) control(conn *websocket.Conn) {
 	ctx, cancel := context.WithCancel(context.Background())
 	conn.SetReadLimit(maximumMessageBytes)
 	requests := make(chan Request)
+	// Bound outstanding reads and retries per client. Waiting on a relay must
+	// never stall the control socket, even while another setup is running.
+	const recoveryLimit = 4
+	recoveryReplies := make(chan Message, recoveryLimit)
+	recoveryPending := 0
 	readerDone := make(chan struct{})
 	go func() { defer close(readerDone); readRequests(ctx, conn, requests) }()
 	defer func() { cancel(); _ = conn.CloseNow(); <-readerDone }()
@@ -430,11 +455,24 @@ func (s *server) control(conn *websocket.Conn) {
 			if !ok {
 				return
 			}
-			if request.Command == "set_account_view" {
+			switch request.Command {
+			case "relay_recovery", "retry_relay_revocations":
+				if recoveryPending >= recoveryLimit {
+					message = Message{Version: ProtocolVersion, ID: request.ID, Error: &Failure{Code: "relay_recovery_busy"}}
+					break
+				}
+				recoveryPending++
+				s.workers.Go(func() {
+					recoveryReplies <- s.app.relayRecoveryReply(ctx, request)
+				})
+				continue
+			case "set_account_view":
 				message = s.app.setAccountView(notifications, request)
-			} else {
+			default:
 				message = s.app.execute(request)
 			}
+		case message = <-recoveryReplies:
+			recoveryPending--
 		case next := <-notifications.snapshots:
 			if next.Revision <= snapshot.Revision {
 				continue

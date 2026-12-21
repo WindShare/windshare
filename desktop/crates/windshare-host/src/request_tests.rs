@@ -140,27 +140,74 @@ fn credential_commands_project_only_diagnostic_fields() {
 }
 
 #[test]
-fn replacing_a_pairing_identifies_the_previous_setup_without_logging_the_key() {
+fn manual_relay_access_sends_the_key_without_logging_it() {
     let command = Command::Configure {
         operation_id: "share".into(),
         setup: SetupInput {
             id: "new-setup".into(),
             relay_url: "https://relay.example".into(),
             relay_operation: Some(RelayOperation::AddProfile),
-            access: super::RelayAccess::ReplacePairing {
-                replace_setup_id: "original-setup".into(),
+            access: super::RelayAccess::Key {
                 access_key: "new-key-fixture".into(),
             },
             ..SetupInput::default()
         },
     };
     let fields = command.log_fields();
-    assert_eq!(fields.action, Some("replace_pairing"));
     assert!(!format!("{fields:?}").contains("new-key-fixture"));
     let wire = serde_json::to_value(&command).unwrap();
     assert_eq!(wire["setup"]["id"], "new-setup");
-    assert_eq!(wire["setup"]["replace_setup_id"], "original-setup");
     assert_eq!(wire["setup"]["access_key"], "new-key-fixture");
+}
+
+#[test]
+fn installation_commands_bind_the_displayed_attempt_without_logging_secrets() {
+    use super::{InstallationDecision, RelayAccess};
+    let attempt = "attempt-fixture".to_owned();
+    for (action, decision) in [
+        (
+            "resume",
+            InstallationDecision::Resume {
+                attempt: attempt.clone(),
+            },
+        ),
+        (
+            "restart",
+            InstallationDecision::Restart {
+                attempt: attempt.clone(),
+            },
+        ),
+        (
+            "replace",
+            InstallationDecision::Replace {
+                attempt: attempt.clone(),
+                access_key: "new-key-fixture".into(),
+            },
+        ),
+        (
+            "abandon",
+            InstallationDecision::Abandon {
+                attempt: attempt.clone(),
+            },
+        ),
+    ] {
+        let command = Command::Configure {
+            operation_id: "share".into(),
+            setup: SetupInput {
+                access: RelayAccess::Installation(decision),
+                ..SetupInput::default()
+            },
+        };
+        let fields = format!("{:?}", command.log_fields());
+        assert!(!fields.contains("new-key-fixture") && !fields.contains(&attempt));
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["setup"]["installation_action"], action);
+        assert_eq!(wire["setup"]["attempt"], attempt);
+        assert_eq!(
+            wire["setup"]["access_key"].as_str(),
+            (action == "replace").then_some("new-key-fixture")
+        );
+    }
 }
 
 #[test]

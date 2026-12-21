@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"golang.org/x/sys/windows"
 )
@@ -52,6 +53,14 @@ func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "config.json")
 	t.Setenv(ConfigFileEnvironment, path)
+	if err := Replace(emptyConfig()); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(path+".state", "settings-import")
+	previousID, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
 	before := []byte("previous bytes")
 	if err := os.WriteFile(path, before, privateFileMode); err != nil {
 		t.Fatal(err)
@@ -78,10 +87,10 @@ func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
 		t.Fatal("failed commit changed the prior configuration:", err)
 	}
-	entries, err := os.ReadDir(directory)
-	if err != nil || len(entries) != 2 || entries[1].Name() != "config.json.lock" {
-		t.Fatal("failed commit left staged credentials:", err)
+	if id, err := os.ReadFile(marker); err != nil || string(id) != string(previousID) {
+		t.Fatal("failed import invalidated pending installation", err)
 	}
+	assertNoStagedConfig(t, path)
 }
 
 func TestWindowsLoadInvalidPathDoesNotExposeLockOrCommitPath(t *testing.T) {
@@ -101,4 +110,57 @@ func TestWindowsLoadInvalidPathDoesNotExposeLockOrCommitPath(t *testing.T) {
 	if got := err.Error(); strings.Contains(got, ".lock") || strings.Contains(got, "commit.json") {
 		t.Fatalf("Load() error exposed internal sidecar path: %q", got)
 	}
+}
+
+func TestWindowsImportReadsCommittedSettingsWhileMarkerIsLocked(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.json")
+	store := FileStore{Path: path}
+	if err := store.Replace(emptyConfig()); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(statefile.StateDirectory(path), statefile.SettingsImport)
+	before, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, err := windows.UTF16PtrFromString(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committedID string
+	func() {
+		defer windows.CloseHandle(handle)
+		next := emptyConfig()
+		next.FrontURL = "https://new.example"
+		err := store.Replace(next)
+		if desc, ok := DescribeError(err); !ok || desc.Kind != FailureCommitPending {
+			t.Errorf("expected committed settings pending recovery, got %v", err)
+		}
+		if got, err := store.Load(); err != nil || got.FrontURL != next.FrontURL {
+			t.Errorf("blocked sharing despite a committed configuration: %v", err)
+		}
+		err = store.Read(t.Context(), func(tx *statefile.Transaction, got Config) error {
+			id, err := tx.Read(statefile.SettingsImport)
+			committedID = string(id)
+			if err != nil || committedID == "" || committedID == string(before) || got.FrontURL != next.FrontURL {
+				t.Fatalf("mixed settings and approval revisions: %v", err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(marker); err != nil || string(after) != committedID {
+		t.Fatalf("did not finish the original import: %v", err)
+	}
+	assertNoStagedConfig(t, path)
 }

@@ -4,6 +4,7 @@ package task
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -33,6 +34,7 @@ const (
 
 var (
 	ErrCancelled         = errors.New("task cancelled")
+	ErrUserCancelled     = fmt.Errorf("%w by user", context.Canceled)
 	ErrShareStopped      = errors.New("share explicitly stopped")
 	ErrApplicationClosed = errors.New("application closed")
 )

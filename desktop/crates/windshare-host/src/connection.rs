@@ -46,6 +46,7 @@ struct Envelope {
     download_transfer_id: Option<String>,
     receive_blocker: Option<crate::ReceiveBlocker>,
     conflict_page: Option<Vec<crate::ReceiveItemFailure>>,
+    relay_recovery: Option<crate::RelayRecovery>,
     error: Option<crate::Failure>,
 }
 
@@ -254,18 +255,33 @@ fn receive(shared: &Shared, pending: &mut BTreeMap<u64, Request>, text: &str) ->
         .parse::<u64>()
         .ok()
         .and_then(|id| pending.remove(&id));
-    if let Some(Request {
-        command: Command::ReceiveConflictPage { reply, .. },
-        ..
-    }) = &acknowledged
-    {
-        if message.error.is_none()
-            && let Some(items) = message.conflict_page
-            && !items.is_empty()
-        {
-            let _ = reply.try_send(items);
+    // Request-scoped results must not overwrite the current setup or produce
+    // a shared model update. Dropping the sender communicates failure.
+    match acknowledged.as_ref().map(|request| &request.command) {
+        Some(Command::ReceiveConflictPage { reply, .. }) => {
+            if message.error.is_none()
+                && let Some(items) = message.conflict_page
+                && !items.is_empty()
+            {
+                let _ = reply.try_send(items);
+            }
+            return Ok(());
         }
-        return Ok(());
+        Some(Command::RelayRecovery { reply }) => {
+            if message.error.is_none()
+                && let Some(view) = message.relay_recovery
+            {
+                let _ = reply.try_send(view);
+            }
+            return Ok(());
+        }
+        Some(Command::RetryRelayRevocations { reply, .. }) => {
+            if message.error.is_none() {
+                let _ = reply.try_send(());
+            }
+            return Ok(());
+        }
+        _ => {}
     }
     if acknowledged.is_none() && message.error.is_none() && message.snapshot.is_none() {
         return Ok(());

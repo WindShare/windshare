@@ -12,7 +12,7 @@ const nativeKeyAccess = "local-key"
 var ErrLocalCredentialRequired = errors.New("this node requires an access key from its owner")
 
 // Only the signed payload can advertise pairing for a native node.
-func (run *workflow) discoverNative(raw []byte) (discovery, error) {
+func (run *Service) discoverNative(raw []byte) (discovery, error) {
 	descriptor, err := serviceauthority.InspectDescriptor(raw, run.dependencies.Now())
 	if err != nil {
 		return discovery{}, err

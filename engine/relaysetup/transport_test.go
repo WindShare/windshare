@@ -2,7 +2,6 @@ package relaysetup
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -74,7 +73,7 @@ func TestSameOriginPairingUsesRelayNetwork(t *testing.T) {
 				deps.Network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: net.JoinHostPort(tc.peer, "8080")})
 			}
 			result, err := New(deps).Run(t.Context(), Request{URL: relay, DeviceName: "Laptop", Operation: AddProfile}, nil)
-			if err != nil || gets != 1 || posts != 3 || result.CredentialID != "id" || store.saved.onlyPairing() != nil {
+			if err != nil || gets != 1 || posts != 3 || result.CredentialID != "id" || store.saved.onlyInstallation() != nil {
 				t.Fatal(err, gets, posts, result.CredentialID)
 			}
 		})
@@ -106,7 +105,7 @@ func TestSeparateConsoleFollowsProxyAfterConsent(t *testing.T) {
 				if r.Method != http.MethodPost || r.URL.Host != "console.example" {
 					t.Fatalf("unexpected proxied request: %s %s", r.Method, r.URL)
 				}
-				if store.saved.onlyPairing() == nil || store.saved.onlyPairing().ApprovedConsoleOrigin != console {
+				if r.URL.Path == "/api/enrollments/installed" && (store.saved.onlyInstallation() == nil || store.saved.onlyInstallation().ApprovedConsoleOrigin != console) {
 					t.Fatal("proxied request bypassed console consent")
 				}
 				proxiedPosts++
@@ -130,12 +129,12 @@ func TestSeparateConsoleFollowsProxyAfterConsent(t *testing.T) {
 	}
 	base := Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop"}
 	service := New(deps)
-	if _, err := service.Run(t.Context(), base, nil); !errors.Is(err, ErrConsoleConfirmation) || proxiedPosts != 0 || directPosts != 0 || store.saved.onlyPairing() != nil {
+	if _, err := service.Run(t.Context(), base, nil); !errors.Is(err, ErrConsoleConfirmation) || proxiedPosts != 0 || directPosts != 0 || store.saved.onlyInstallation() != nil {
 		t.Fatal("unconfirmed proxied console bypassed consent", err, proxiedPosts, directPosts)
 	}
 	confirm := func(_ context.Context, prompt ConsoleConfirmation) error {
 		want := ConsoleConfirmation{RelayBaseURL: relay, ConsoleOrigin: console, DeviceName: base.DeviceName}
-		if prompt != want || proxiedPosts != 0 || store.saved.onlyPairing() != nil {
+		if prompt != want || proxiedPosts != 0 || store.saved.onlyInstallation() != nil {
 			t.Fatalf("unexpected consent prompt: got %+v, want %+v", prompt, want)
 		}
 		prompts++
@@ -144,12 +143,12 @@ func TestSeparateConsoleFollowsProxyAfterConsent(t *testing.T) {
 	confirmed := base
 	confirmed.ConfirmConsole = confirm
 	proxyErr = true
-	if _, err := service.Run(t.Context(), confirmed, nil); !errors.Is(err, badProxy) || ConnectionProblemOf(err) != problemProxyConfig || prompts != 0 || proxiedPosts != 0 || store.saved.onlyPairing() != nil {
+	if _, err := service.Run(t.Context(), confirmed, nil); !errors.Is(err, badProxy) || ConnectionProblemOf(err) != problemProxyConfig || prompts != 0 || proxiedPosts != 0 || store.saved.onlyInstallation() != nil {
 		t.Fatal("broken proxy selector reached consent or dial", err, prompts, proxiedPosts)
 	}
 	proxyErr = false
 	result, err := service.Run(t.Context(), confirmed, nil)
-	if err != nil || result.CredentialID != "id" || prompts != 1 || proxiedPosts != 3 || directPosts != 0 || store.saved.onlyPairing() != nil {
+	if err != nil || result.CredentialID != "id" || prompts != 1 || proxiedPosts != 3 || directPosts != 0 || store.saved.onlyInstallation() != nil {
 		t.Fatal("confirmed proxied console failed", err, result.CredentialID, prompts, proxiedPosts, directPosts)
 	}
 	reauth := base
@@ -210,13 +209,13 @@ func TestSeparateConsoleSwitchesBetweenDirectAndProxy(t *testing.T) {
 		ConfirmConsole: func(context.Context, ConsoleConfirmation) error { prompts++; return nil },
 	}
 	// A NO_PROXY exception for the console must keep direct public-IP pinning.
-	if _, err := New(deps).Run(t.Context(), req, nil); !errors.Is(err, lost) || prompts != 1 || directPosts != 1 || proxiedPosts != 0 || store.saved.onlyPairing() == nil {
+	if _, err := New(deps).Run(t.Context(), req, nil); !errors.Is(err, lost) || prompts != 1 || directPosts != 1 || proxiedPosts != 0 || store.saved.onlyInstallation() != nil {
 		t.Fatal("direct NO_PROXY console did not use PublicHTTP", err, prompts, directPosts, proxiedPosts)
 	}
-	// Enabling a proxy later lets the saved pairing resume over the proxy.
+	// A fresh enrollment asks again before using the newly configured proxy.
 	proxyConsole = true
 	result, err := New(deps).Run(t.Context(), req, nil)
-	if err != nil || result.CredentialID != "id" || prompts != 1 || directPosts != 1 || proxiedPosts != 3 || store.saved.onlyPairing() != nil {
+	if err != nil || result.CredentialID != "id" || prompts != 2 || directPosts != 1 || proxiedPosts != 3 || store.saved.onlyInstallation() != nil {
 		t.Fatal("resumed pairing did not switch to proxy", err, result.CredentialID, prompts, directPosts, proxiedPosts)
 	}
 }
@@ -242,10 +241,19 @@ func TestPublicDiscoveryKeepsPublicDialPolicyOnResume(t *testing.T) {
 		observePeer(r, "1.1.1.1")
 		return response(200, discovery{Version: 1, Access: "restricted", RelayURL: address, ConsoleURL: address})
 	})}}
-	// A lost response leaves the original request eligible for replay.
+	// Simulate losing the response after installation may have committed.
 	original := deps.Network.public
-	deps.Network.public = fakeHTTP(func(*http.Request) (*http.Response, error) { return nil, errors.New("lost response") })
-	if _, err := New(deps).Run(t.Context(), Request{URL: address, Operation: AddProfile, DeviceName: "Test"}, nil); err == nil || store.saved.onlyPairing() == nil {
+	deps.Network.public = fakeHTTP(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/api/enrollments":
+			return enrollmentReply(address, time.Now())
+		case "/api/enrollments/claim":
+			return response(200, credentialResponse{ID: "id", AccessKey: "device-key"})
+		default:
+			return response(200, "malformed acknowledgement")
+		}
+	})
+	if _, err := New(deps).Run(t.Context(), Request{URL: address, Operation: AddProfile, DeviceName: "Test"}, nil); err == nil || store.saved.onlyInstallation() == nil {
 		t.Fatal("missing recovery record", err)
 	}
 	deps.Network.public = original
@@ -254,15 +262,6 @@ func TestPublicDiscoveryKeepsPublicDialPolicyOnResume(t *testing.T) {
 		if !errors.Is(err, ErrPublicAddress) || lookups != pass {
 			t.Fatalf("pass %d: %v, lookups=%d", pass, err, lookups)
 		}
-		raw, err := json.Marshal(store.saved.onlyPairing())
-		if err != nil {
-			t.Fatal(err)
-		}
-		var restored PendingSetup
-		if err := json.Unmarshal(raw, &restored); err != nil {
-			t.Fatal(err)
-		}
-		store.saved.trackPairing(&restored)
 	}
 }
 
@@ -282,12 +281,12 @@ func TestCancellationUsesCurrentProxyWithoutLosingPublicConstraint(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			saved := pendingCredential(time.Unix(100, 0))
-			saved.onlyPairing().RelayConstraint = tc.constraint
+			saved.onlyInstallation().RelayConstraint = tc.constraint
 			if tc.separate {
-				saved.onlyPairing().RelayURL = "https://relay.example"
-				saved.onlyPairing().ApprovedConsoleOrigin = saved.onlyPairing().ConsoleURL
+				saved.onlyInstallation().RelayURL = "https://relay.example"
+				saved.onlyInstallation().ApprovedConsoleOrigin = saved.onlyInstallation().ConsoleURL
 			}
-			address := saved.onlyPairing().RelayURL
+			address := saved.onlyInstallation().RelayURL
 			store := &memoryStore{saved: saved}
 			network := NewNetwork(&http.Transport{
 				Proxy: proxy,
@@ -306,7 +305,7 @@ func TestCancellationUsesCurrentProxyWithoutLosingPublicConstraint(t *testing.T)
 			if err := service.Cancel(t.Context(), address); !errors.Is(err, offline) || !errors.Is(err, ErrRevocationPending) {
 				t.Fatal("incorrect cancellation outcome", err)
 			}
-			if work, ok := store.saved.revocationFor(address); !ok || work.RelayConstraint != tc.constraint || work.ApprovedConsoleOrigin != saved.onlyPairing().ApprovedConsoleOrigin {
+			if work, ok := store.saved.revocationFor(address); !ok || work.RelayConstraint != tc.constraint || work.ApprovedConsoleOrigin != saved.onlyInstallation().ApprovedConsoleOrigin {
 				t.Fatal("revocation lost its original authority")
 			}
 			// A later attempt on a direct network still enforces direct public-IP pinning.
@@ -321,7 +320,7 @@ func TestCancellationUsesCurrentProxyWithoutLosingPublicConstraint(t *testing.T)
 				})
 			}
 			retry := New(Dependencies{Store: store, Network: Network{client: client(false), public: client(true)}})
-			if err := retry.Cancel(t.Context(), address); err != nil || calls != 1 || len(store.saved.revocations) != 0 {
+			if err := retry.Cleanup(t.Context(), address); err != nil || calls != 1 || len(store.saved.revocations) != 0 {
 				t.Fatal("could not settle revocation", err, calls)
 			}
 		})

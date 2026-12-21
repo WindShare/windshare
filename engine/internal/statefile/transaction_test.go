@@ -2,6 +2,7 @@ package statefile
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -11,7 +12,7 @@ import (
 	"time"
 )
 
-func TestRecoveryCompletesSettingsAndOperationRemovalBeforeImport(t *testing.T) {
+func TestRecoveryRespectsSettingsRenameBeforeNextImport(t *testing.T) {
 	for _, applied := range []int{0, 1, 2} {
 		t.Run(string(rune('0'+applied)), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.json")
@@ -24,27 +25,44 @@ func TestRecoveryCompletesSettingsAndOperationRemovalBeforeImport(t *testing.T) 
 			if err := Write(t.Context(), journal, []byte("installing")); err != nil {
 				t.Fatal(err)
 			}
-			changes := []mutation{{Name: Settings, Data: []byte("installed")}, {Name: record, Delete: true}}
+			settings := mutation{Name: Settings, Data: []byte("installed"), StageID: rand.Text()}
+			changes := []mutation{{Name: record, Delete: true}, settings}
+			if err := Write(t.Context(), tx.stagingPath(settings), settings.Data); err != nil {
+				t.Fatal(err)
+			}
 			data, _ := json.Marshal(changes)
 			if err := Write(t.Context(), filepath.Join(StateDirectory(path), commitName), data); err != nil {
 				t.Fatal(err)
 			}
-			if err := tx.apply(t.Context(), changes[:applied]); err != nil {
-				t.Fatal(err)
+			want := "before"
+			if applied >= 1 {
+				if err := replaceFile(t.Context(), tx.stagingPath(settings), path); err != nil {
+					t.Fatal(err)
+				}
+				want = "installed"
+			}
+			if applied == 2 {
+				if err := Remove(journal); err != nil {
+					t.Fatal(err)
+				}
 			}
 			// Each prefix models a process exit after a durable commit step.
 			recovered, err := ReadSettings(t.Context(), path)
-			if err != nil || string(recovered) != "installed" {
+			if err != nil || string(recovered) != want {
 				t.Fatal("settings load did not recover", err)
 			}
 			err = Transact(t.Context(), path, func(current *Transaction) error {
 				data, err := current.Read(Settings)
-				if err != nil || string(data) != "installed" {
+				if err != nil || string(data) != want {
 					t.Fatal("reader observed partial installation", string(data), err)
 				}
 				names, err := current.Operations()
-				if err != nil || len(names) != 0 {
-					t.Fatal("installed credential could still be cancelled", names, err)
+				wantRecords := 0
+				if applied == 0 {
+					wantRecords = 1
+				}
+				if err != nil || len(names) != wantRecords {
+					t.Fatal("installation record does not match commit point", names, err)
 				}
 				return current.Put(Settings, []byte("later import"))
 			})
@@ -128,8 +146,10 @@ func TestRejectedTransactionAndCancelledLockDoNotPublish(t *testing.T) {
 
 func TestInvalidRecoveryLogCannotEscapeOrPartiallyApply(t *testing.T) {
 	for _, changes := range [][]mutation{
-		{{Name: Settings, Data: []byte("bad")}, {Name: "../outside", Delete: true}},
-		{{Name: Settings, Data: []byte("bad")}, {Name: Settings, Data: []byte("duplicate")}},
+		{{Name: Settings, Data: []byte("bad"), StageID: rand.Text()}, {Name: "../outside", Delete: true}},
+		{{Name: Settings, Data: []byte("bad"), StageID: rand.Text()}, {Name: Settings, Data: []byte("duplicate"), StageID: rand.Text()}},
+		{{Name: Settings, StageID: "../outside"}, {Name: "setup/a.json", Delete: true}},
+		{{Name: Settings}, {Name: "setup/a.json", Delete: true}},
 		{{Name: Settings, Delete: true}, {Name: "setup/a.json", Delete: true}},
 	} {
 		path := filepath.Join(t.TempDir(), "config.json")
@@ -150,7 +170,7 @@ func TestInvalidRecoveryLogCannotEscapeOrPartiallyApply(t *testing.T) {
 	}
 }
 
-func TestFailedPublicationKeepsRecoveryIntent(t *testing.T) {
+func TestFailedPublicationCannotReplaySettings(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "config.json")
 	// A directory at the destination causes publication to fail before replacing it.
@@ -166,16 +186,17 @@ func TestFailedPublicationKeepsRecoveryIntent(t *testing.T) {
 	if err == nil {
 		t.Fatal("publication to directory succeeded")
 	}
-	if _, err := os.Stat(filepath.Join(StateDirectory(path), commitName)); err != nil {
-		t.Fatal("lost recovery intent", err)
+	if _, err := os.Stat(filepath.Join(StateDirectory(path), commitName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unpublished transaction can be replayed", err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	if err := Transact(t.Context(), path, func(tx *Transaction) error {
-		data, err := tx.Read(Settings)
-		if err != nil || string(data) != "installed" {
-			t.Fatal(data, err)
+		for _, name := range []string{Settings, "setup/operation.json"} {
+			if _, err := tx.Read(name); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("failed save reappeared", name, err)
+			}
 		}
 		return nil
 	}); err != nil {
@@ -247,8 +268,12 @@ func TestReadIsLockFreeReadOnlyAndHonorsCancelDuringRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// When commit.json recovery is pending, Read enters Transact and honors caller cancellation.
-	changes := []mutation{{Name: Settings, Data: []byte("recovered")}, {Name: CommunityEligibility, Data: []byte("{}")}}
+	// Recovery must acquire the same lock as a writer and honor cancellation.
+	changes := []mutation{{Name: CommunityEligibility, Data: []byte("{}")}, {Name: Settings, Data: []byte("recovered"), StageID: rand.Text()}}
+	if err := Write(t.Context(), path, []byte("recovered")); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
 	commitData, _ := json.Marshal(changes)
 	if err := Write(t.Context(), filepath.Join(StateDirectory(path), commitName), commitData); err != nil {
 		close(release)
@@ -336,7 +361,7 @@ func TestRecoverFailsClosedOnNonRegularAndStatError(t *testing.T) {
 		if err := Write(t.Context(), path, []byte("original")); err != nil {
 			t.Fatal(err)
 		}
-		changes := []mutation{{Name: Settings, Data: []byte("updated")}, {Name: CommunityEligibility, Data: []byte("{}")}}
+		changes := []mutation{{Name: Settings, Data: []byte("updated"), StageID: rand.Text()}, {Name: CommunityEligibility, Data: []byte("{}")}}
 		commitData, _ := json.Marshal(changes)
 		commitPath := filepath.Join(StateDirectory(path), commitName)
 		if err := Write(t.Context(), commitPath, commitData); err != nil {

@@ -447,7 +447,6 @@ fn cancel_setup_rejects_superseded_failed_setup_while_retry_is_pending() {
     );
     let _ = receiver.try_recv().unwrap();
 
-    // First setup fails with Recovery::Continue: still unfinished and cancellable.
     let failed: Snapshot = serde_json::from_value(serde_json::json!({
         "session_id": "session",
         "revision": 1,
@@ -458,7 +457,6 @@ fn cancel_setup_rejects_superseded_failed_setup_while_retry_is_pending() {
             "operation_id": "share:1",
             "relay_url": "https://relay.example",
             "relay_operation": "add",
-            "recovery": "continue",
             "error": { "code": "setup_failed", "message": "temporary network error" }
         }
     }))
@@ -467,8 +465,9 @@ fn cancel_setup_rejects_superseded_failed_setup_while_retry_is_pending() {
         .shared
         .update(|draft| draft.write().reconcile(failed));
     assert_eq!(controller.model().setup_request, SetupRequest::Idle);
-    assert!(controller.model().can_cancel_setup(&first));
-    assert!(controller.model().can_cancel_current_setup());
+    assert!(!controller.model().can_cancel_setup(&first));
+    assert!(!controller.model().can_cancel_current_setup());
+    assert!(!controller.model().has_unfinished_work());
 
     // User retries (`Configure("setup:2")`): before the host replies, cancelling the
     // superseded `first` setup must be rejected without clobbering `second`.

@@ -1,13 +1,11 @@
 package relaysetup
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -53,47 +51,15 @@ func TestRestrictedSetupRejectsInvalidDeviceNameBeforeEnrollment(t *testing.T) {
 					t.Fatalf("error = %v, want ErrInvalidDeviceName", err)
 				}
 				saved, err := store.Load()
-				if err != nil || enrollments != 0 || saved.onlyPairing() != nil ||
+				if err != nil || enrollments != 0 || saved.onlyInstallation() != nil ||
 					saved.SettingsRevision() != initial.SettingsRevision() {
 					t.Fatalf("rejected input changed setup: requests=%d pending=%v load=%v",
-						enrollments, saved.onlyPairing() != nil, err)
+						enrollments, saved.onlyInstallation() != nil, err)
 				}
 				if err := service.Cancel(t.Context(), "https://private.example"); !errors.Is(err, ErrNoPendingSetup) {
 					t.Fatalf("rejected input blocked cancellation: %v", err)
 				}
 			})
-		}
-	}
-}
-
-func TestDeviceNameCheckpointRoundTrip(t *testing.T) {
-	for _, name := range []string{
-		strings.Repeat("a", maximumDeviceNameBytes),
-		strings.Repeat("界", 42) + "ab",
-		"Ricky's 笔记本",
-		"  My laptop  ",
-		"\ufffd",
-	} {
-		pending := expiredPending(time.Now())
-		pending.DeviceName = name
-		encoded, err := json.Marshal(pending)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var restored PendingSetup
-		if err := json.Unmarshal(encoded, &restored); err != nil || restored.DeviceName != name {
-			t.Fatalf("name did not round-trip unchanged: before=%q after=%q error=%v",
-				name, restored.DeviceName, err)
-		}
-	}
-}
-
-func TestDeviceNameCheckpointRejectsInvalidUTF8(t *testing.T) {
-	for _, name := range []string{"\xff", strings.Repeat("a", maximumDeviceNameBytes-1) + "\xff"} {
-		pending := expiredPending(time.Now())
-		pending.DeviceName = name
-		if _, err := json.Marshal(pending); err == nil {
-			t.Fatal("checkpoint accepted a name JSON would silently replace")
 		}
 	}
 }

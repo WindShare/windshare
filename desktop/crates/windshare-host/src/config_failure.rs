@@ -17,6 +17,8 @@ pub enum ConfigFailureKind {
     ParentNotDirectory,
     NotRegularFile,
     CorruptCommit,
+    CommitPending,
+    CommitUnknown,
     StorageIo,
     Oversized,
     RepeatedMember,

@@ -60,6 +60,38 @@ func TestImportFromFileAndStdin(t *testing.T) {
 	}
 }
 
+func TestImportReportsCommitOutcomeWithoutRetrying(t *testing.T) {
+	for _, tc := range []struct {
+		cause error
+		code  command.ExitCode
+		event string
+	}{
+		{relayconfig.ErrCommitPending, command.ExitOK, "committed"},
+		{relayconfig.ErrCommitUnknown, command.ExitFailure, "commit_unknown"},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			var output bytes.Buffer
+			attempts := 0
+			runner := Runner{
+				Input: strings.NewReader(importedConfiguration), Output: bufferLines{buffer: &output},
+				TraceHandler: slog.NewJSONHandler(&output, nil),
+				Save: func(relayconfig.Config) error {
+					attempts++
+					return errors.Join(tc.cause, errors.New("secret-canary"))
+				},
+			}
+			if code := runner.Run(t.Context(), []string{"import", "-", "--verbose"}); code != tc.code || attempts != 1 {
+				t.Fatalf("exit=%v saves=%v", code, attempts)
+			}
+			assertImportTrace(t, output.String(), []string{"started", "validated", tc.event})
+			assertPrivateOutput(t, output.String())
+			if !strings.Contains(output.String(), relayconfig.FormatSaveError(tc.cause)) {
+				t.Fatal("missing commit diagnostic", output.String())
+			}
+		})
+	}
+}
+
 func TestImportFailureDoesNotSaveOrExposePrivateInput(t *testing.T) {
 	for _, scenario := range []struct {
 		name, input string

@@ -19,6 +19,15 @@ pub struct ConflictPageRequest {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     Preferences,
+    RelayRecovery {
+        #[serde(skip_serializing)]
+        reply: async_channel::Sender<crate::RelayRecovery>,
+    },
+    RetryRelayRevocations {
+        relay_url: String,
+        #[serde(skip_serializing)]
+        reply: async_channel::Sender<()>,
+    },
     SetSenderTrace {
         sender_trace: bool,
     },
@@ -148,13 +157,19 @@ pub enum Command {
 pub enum RelayAccess {
     #[default]
     Pair,
+    Installation(InstallationDecision),
     Key {
         access_key: String,
     },
-    ReplacePairing {
-        replace_setup_id: String,
-        access_key: String,
-    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "installation_action", rename_all = "snake_case")]
+pub enum InstallationDecision {
+    Resume { attempt: String },
+    Restart { attempt: String },
+    Replace { attempt: String, access_key: String },
+    Abandon { attempt: String },
 }
 
 #[derive(Default, Serialize)]
@@ -213,6 +228,8 @@ impl Command {
         let mut fields = CommandLog::default();
         let command = match self {
             Self::Preferences => "preferences",
+            Self::RelayRecovery { .. } => "relay_recovery",
+            Self::RetryRelayRevocations { .. } => "retry_relay_revocations",
             Self::SetSenderTrace { sender_trace } => {
                 fields.action = Some(if *sender_trace { "enable" } else { "disable" });
                 "set_sender_trace"
@@ -274,10 +291,7 @@ impl Command {
             } => {
                 fields.operation_id = (!operation_id.is_empty()).then_some(operation_id.as_str());
                 fields.setup_id = Some(&setup.id);
-                fields.action = match setup.access {
-                    RelayAccess::ReplacePairing { .. } => Some("replace_pairing"),
-                    _ => setup.preference.as_ref().map(crate::PreferenceEdit::action),
-                };
+                fields.action = setup.preference.as_ref().map(crate::PreferenceEdit::action);
                 "configure"
             }
             Self::ConfirmConsole { setup_id } => {

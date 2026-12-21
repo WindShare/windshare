@@ -58,7 +58,7 @@ func TestOptionalLoginDoesNotBlockNativeSetup(t *testing.T) {
 					approval = p.Approval
 				}
 			})
-			if err != nil || len(store.saved.Profiles) != 2 || store.saved.onlyPairing() != nil {
+			if err != nil || len(store.saved.Profiles) != 2 || store.saved.onlyInstallation() != nil {
 				t.Fatal(err)
 			}
 			if tc.guest {
@@ -72,31 +72,81 @@ func TestOptionalLoginDoesNotBlockNativeSetup(t *testing.T) {
 	}
 }
 
-func TestExplicitConsoleConstraintPrecedesResumeAndRevocation(t *testing.T) {
-	now := time.Now()
-	for _, stage := range []string{"requesting", "awaiting", "installing", "revoking"} {
-		t.Run(stage, func(t *testing.T) {
-			saved := pendingCredential(now)
-			pending := saved.onlyPairing()
-			pending.RelayURL = "https://relay.example"
-			pending.ApprovedConsoleOrigin = pending.ConsoleURL
-			switch stage {
-			case "requesting":
-				pending.phase = requesting{}
-			case "awaiting":
-				pending.phase = awaiting{Enrollment: pending.enrollment()}
-			case "revoking":
-				saved.trackRevocation(revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.enrollment().ID})
-				saved.pairings = nil
+func TestGuestSwitchRechecksRelayAccessAndOriginalRevision(t *testing.T) {
+	const address = "https://node.example"
+	for _, scenario := range []string{"key-before-click", "key-during-discovery", "access-closed", "setup-cancelled"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := &memoryStore{saved: prior()}
+			saveKey := func() {
+				store.saved.Profiles = append(store.saved.Profiles, store.saved.CredentialProfile(address, "new-key"))
 			}
-			store := &memoryStore{saved: saved}
-			client := fakeHTTP(func(r *http.Request) (*http.Response, error) { t.Fatal("unexpected request", r.URL); return nil, nil })
-			service := New(Dependencies{Store: store, Network: Network{client: client, public: client}})
-			_, err := service.Run(t.Context(), Request{Operation: AuthorizeDevice, URL: pending.RelayURL, TrustedConsoleOrigin: "https://other.example"}, func(Progress) { t.Fatal("stale approval published") })
-			if !errors.Is(err, ErrConsoleMismatch) || store.saved.onlyPairing() != saved.onlyPairing() || len(store.saved.revocations) != len(saved.revocations) {
-				t.Fatal(err)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			dismissed := false
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/.well-known/windshare":
+					access := "open"
+					if dismissed {
+						switch scenario {
+						case "key-during-discovery":
+							saveKey()
+						case "access-closed":
+							access = "restricted"
+						}
+					}
+					return response(200, discovery{Version: 1, Platform: "native", Access: access, RelayURL: address, ConsoleURL: address})
+				case "/api/enrollments":
+					return enrollmentReply(address, time.Now())
+				case "/api/enrollments/cancel":
+					dismissed = true
+					if scenario == "setup-cancelled" {
+						cancel()
+					}
+					return response(200, struct{}{})
+				}
+				t.Fatalf("unexpected endpoint %s", r.URL.Path)
+				return nil, nil
+			})})
+			_, err := service.Run(ctx, Request{URL: address, Operation: AddProfile, DeviceName: "Laptop"}, func(p Progress) {
+				if p.Approval == nil {
+					return
+				}
+				if scenario == "key-before-click" {
+					saveKey()
+				}
+				if p.Approval.ConnectAsGuest == nil || !p.Approval.ConnectAsGuest() {
+					t.Fatal("open relay did not offer a guest switch")
+				}
+			})
+			if !dismissed || err == nil {
+				t.Fatal("guest choice must dismiss approval without installing", err)
+			}
+			switch scenario {
+			case "key-before-click", "key-during-discovery":
+				if !errors.Is(err, ErrSettingsChanged) || len(store.saved.Profiles) != 2 || store.saved.Profiles[1].AccessKey != "new-key" {
+					t.Fatal("stale guest choice replaced the credential", err)
+				}
+			default:
+				if store.saved.ProfileNumber(address) != 0 || (scenario == "setup-cancelled" && !errors.Is(err, context.Canceled)) {
+					t.Fatal("guest installed despite cancellation or restricted access", err)
+				}
 			}
 		})
+	}
+}
+
+func TestExplicitConsoleConstraintPrecedesResumeAndRevocation(t *testing.T) {
+	saved := pendingCredential(time.Now())
+	pending := saved.onlyInstallation()
+	pending.RelayURL = "https://relay.example"
+	pending.ApprovedConsoleOrigin = pending.ConsoleURL
+	store := &memoryStore{saved: saved}
+	client := fakeHTTP(func(r *http.Request) (*http.Response, error) { t.Fatal("unexpected request", r.URL); return nil, nil })
+	service := New(Dependencies{Store: store, Network: Network{client: client, public: client}})
+	_, err := service.Run(t.Context(), Request{Operation: AuthorizeDevice, URL: pending.RelayURL, TrustedConsoleOrigin: "https://other.example"}, func(Progress) { t.Fatal("stale approval published") })
+	if !errors.Is(err, ErrConsoleMismatch) || store.saved.onlyInstallation() != saved.onlyInstallation() || len(store.saved.revocations) != len(saved.revocations) {
+		t.Fatal(err)
 	}
 }
 
@@ -126,8 +176,8 @@ func TestInitialDialFailureReleasesSetupForManualImport(t *testing.T) {
 				return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: console})
 			})}})
 			_, err := service.Run(t.Context(), Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop", TrustedConsoleOrigin: console}, nil)
-			if !errors.Is(err, tc.want) || store.saved.onlyPairing() != nil || setupRecovery(t, err).Action != RecoveryRestart {
-				t.Fatal(err, store.saved.onlyPairing())
+			if !errors.Is(err, tc.want) || store.saved.onlyInstallation() != nil {
+				t.Fatal(err, store.saved.onlyInstallation())
 			}
 			_, err = service.Run(t.Context(), Request{URL: "https://another.example", Operation: AddProfile, AccessKey: "manual"}, nil)
 			if err != nil || len(store.saved.Profiles) != 2 {
@@ -150,7 +200,7 @@ func TestInvalidConsoleOnlyBlocksPairing(t *testing.T) {
 		return response(200, envelope)
 	})})
 	request := Request{Operation: AddProfile, URL: relay, DeviceName: "Laptop"}
-	if _, err := service.Run(t.Context(), request, nil); !errors.Is(err, ErrInvalidDestination) || store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 1 {
+	if _, err := service.Run(t.Context(), request, nil); !errors.Is(err, ErrInvalidDestination) || store.saved.onlyInstallation() != nil || len(store.saved.Profiles) != 1 {
 		t.Fatal("invalid console silently installed a guest", err)
 	}
 	request.Anonymous = true
@@ -172,13 +222,10 @@ func TestOwnerClaimAndLoginLookupAreIndependent(t *testing.T) {
 		t.Run(winner, func(t *testing.T) {
 			now := time.Unix(100, 0)
 			saved := prior()
-			pending := expiredPending(now)
-			saved.seedPairing(pending)
-			setExpiry(pending, now.Add(2*time.Second).UnixMilli())
+			pending := approvalFixture(now)
+			pending.Enrollment.ExpiresAt = now.Add(2 * time.Second).UnixMilli()
 			pending.AccountLoginPage = "https://accounts.example/device"
-			enrolled := pending.enrollment()
-			enrolled.Account = &accountOffer{Invitation: "aW52aXRl"}
-			pending.phase = awaiting{Enrollment: enrolled}
+			pending.Enrollment.Account = &accountOffer{Invitation: "aW52aXRl"}
 			var updates []*DeviceApproval
 			checking := make(chan struct{})
 			checked := make(chan struct{})
@@ -187,7 +234,7 @@ func TestOwnerClaimAndLoginLookupAreIndependent(t *testing.T) {
 			defer cancel()
 			service := New(Dependencies{Store: &memoryStore{saved: saved}, Now: func() time.Time { return now },
 				LookupIP: func(ctx context.Context, _, host string) ([]netip.Addr, error) {
-					if host != "accounts.example" || len(updates) != 1 || updates[0].UserCode != enrolled.UserCode || updates[0].ServiceLogin.Status != LoginChecking || updates[0].ServiceLogin.URL != "" {
+					if host != "accounts.example" || len(updates) != 1 || updates[0].UserCode != pending.Enrollment.UserCode || updates[0].ServiceLogin.Status != LoginChecking || updates[0].ServiceLogin.URL != "" {
 						t.Error("owner code must precede DNS")
 					}
 					if winner == "owner during retry delay" {
@@ -230,7 +277,7 @@ func TestOwnerClaimAndLoginLookupAreIndependent(t *testing.T) {
 					}
 					return response(200, credentialResponse{ID: "id", AccessKey: "owner", Role: relayprofile.Owner})
 				})})
-			result, err := service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+			result, err := service.finishApproval(ctx, pending, nil, func(p Progress) {
 				if p.Approval == nil {
 					return
 				}

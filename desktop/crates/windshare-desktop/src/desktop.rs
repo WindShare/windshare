@@ -231,17 +231,19 @@ impl Desktop {
             self.super_share
                 .update(cx, crate::supershare::SuperShare::leave);
         }
-        if page == Page::Settings {
-            if !self.settings_section_available(self.settings_section, cx) {
-                self.settings_section = SettingsSection::General;
-            }
-            self.refresh_settings_section(cx);
+        if page == Page::Settings && !self.settings_section_available(self.settings_section, cx) {
+            self.settings_section = SettingsSection::General;
         }
         if matches!(page, Page::Receive | Page::Transfers) {
             self.refresh_retained_receives(cx);
         }
         let previous_page = self.page;
         self.page = page;
+        if page == Page::Settings {
+            self.refresh_settings_section(cx);
+        } else {
+            self.leave_relay_recovery();
+        }
         self.clear_feedback_on_navigate(previous_page, page, cx);
         self.clear_modal_receive_preview_on_navigate(window, cx);
         self.overlays.clear();
@@ -290,13 +292,18 @@ impl Desktop {
         }
     }
 
-    fn refresh_settings_section(&self, cx: &App) {
+    fn refresh_settings_section(&mut self, cx: &Context<Self>) {
         let Runtime::Native(session) = &self.runtime else {
             return;
         };
         session.controller(cx).refresh_preferences();
         if self.settings_section == SettingsSection::Account {
             session.controller(cx).reload_account_selection();
+        }
+        if self.settings_section == SettingsSection::Network {
+            self.refresh_relay_recovery(cx);
+        } else {
+            self.leave_relay_recovery();
         }
     }
     pub fn focus_task(&self, window: &mut Window, cx: &mut App) {
@@ -517,9 +524,6 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Vec<gpui::Div> {
         let mut notices = self.runtime_notices(theme, rendered_config, cx);
-        if let Some(error) = self.runtime.setup_cancellation_error(cx) {
-            notices.push(self.setup_cancellation_notice(theme, &error, cx));
-        }
         if let Some(notice) = self.community_paused_notice(theme, cx) {
             notices.push(notice);
         }

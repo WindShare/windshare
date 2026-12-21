@@ -30,12 +30,11 @@ func TestEnrollmentThroughTunnel(t *testing.T) {
 		name, scheme string
 		fault        tunnelFault
 		problem      ConnectionProblem
-		recovery     RecoveryAction
 	}{
-		{"interrupted handshake", "http", dropHandshake, problemUnreachable, RecoveryRestart},
-		{"handshake timeout", "https", stallHandshake, problemTimeout, RecoveryRestart},
-		{"lost enrollment response", "http", dropResponse, problemUnreachable, RecoveryContinue},
-		{"407 inside tunnel", "https", origin407, "", RecoveryContinue},
+		{"interrupted handshake", "http", dropHandshake, problemUnreachable},
+		{"handshake timeout", "https", stallHandshake, problemTimeout},
+		{"lost enrollment response", "http", dropResponse, problemUnreachable},
+		{"407 inside tunnel", "https", origin407, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -67,19 +66,18 @@ func TestEnrollmentThroughTunnel(t *testing.T) {
 				service := New(Dependencies{Store: store, Network: NewNetwork(transport)})
 				_, err := service.Run(t.Context(), Request{URL: relay, DeviceName: "Laptop", Operation: AddProfile, TrustedConsoleOrigin: console}, nil)
 				synctest.Wait()
-				failure, ok := errors.AsType[*SetupError](err)
-				if !ok || tunnels != 1 || ConnectionProblemOf(err) != tc.problem || failure.Recovery.Action != tc.recovery {
+				if err == nil || tunnels != 1 || ConnectionProblemOf(err) != tc.problem {
 					t.Fatalf("tunnels=%d problem=%q err=%v", tunnels, ConnectionProblemOf(err), err)
 				}
 				sent := tc.fault == dropResponse || tc.fault == origin407
-				if definitelyUnsent(err) == sent || (store.saved.PendingFor(relay) != nil) != sent {
-					t.Fatalf("sent=%t pending=%t err=%v", sent, store.saved.PendingFor(relay) != nil, err)
+				if store.saved.installationFor(relay) != nil {
+					t.Fatalf("sent=%t pending=%t err=%v", sent, store.saved.installationFor(relay) != nil, err)
 				}
 				if tc.fault == origin407 {
 					if _, ok := errors.AsType[*apiFailure](err); !ok {
 						t.Fatalf("lost application response: %v", err)
 					}
-				} else if !failure.SuggestAccessKey() {
+				} else if !SuggestAccessKey(err) {
 					t.Fatal("missing key alternative after connection failure")
 				}
 			})

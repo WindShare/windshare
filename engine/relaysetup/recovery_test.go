@@ -8,50 +8,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
-func expiredPending(now time.Time) *PendingSetup {
-	return &PendingSetup{RelayRevision: prior().relayRevision("https://private.example"),
-		OperationID: "operation", RelayURL: "https://private.example", ConsoleURL: "https://private.example",
-		DeviceName: "Laptop", ClaimSecret: encode(make([]byte, claimSecretBytes)), Operation: AddProfile,
-		phase: awaiting{Enrollment: enrollment{ID: "enrollment", UserCode: "ABCD-EFGH", VerificationURL: "https://private.example/",
-			IntervalMS: 5000, ExpiresAt: now.Add(-time.Minute).UnixMilli()}}}
-}
-func setExpiry(pending *PendingSetup, expires int64) {
-	switch phase := pending.phase.(type) {
-	case awaiting:
-		phase.Enrollment.ExpiresAt = expires
-		pending.phase = phase
-	case installing:
-		phase.Enrollment.ExpiresAt = expires
-		pending.phase = phase
+func approvalFixture(now time.Time) *browserPairing {
+	return &browserPairing{
+		installTarget: installTarget{
+			claimAuthority: claimAuthority{OperationID: "operation", RelayURL: "https://private.example", ConsoleURL: "https://private.example", ClaimSecret: encode(make([]byte, claimSecretBytes))},
+			RelayRevision:  prior().relayRevision("https://private.example"),
+		},
+		DeviceName: "Laptop", Enrollment: enrollment{ID: "enrollment", UserCode: "ABCD-EFGH", VerificationURL: "https://private.example/", IntervalMS: 5000, ExpiresAt: now.Add(time.Minute).UnixMilli()},
 	}
 }
-func TestExpiredEnrollmentCanBeRestartedWithoutChangingSelections(t *testing.T) {
-	now := time.Unix(100, 0)
-	saved := prior()
-	saved.seedPairing(expiredPending(now))
-	store := &memoryStore{saved: saved}
-	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-		Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
-			t.Fatal("expired enrollment contacted server")
-			return nil, nil
-		})})
-	_, err := service.Run(t.Context(), Request{URL: saved.onlyPairing().RelayURL, Operation: AddProfile}, nil)
-	if !errors.Is(err, ErrExpired) || store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 1 ||
-		store.saved.ActiveRelays[0] != prior().ActiveRelays[0] {
-		t.Fatalf("expired transaction remained installed or blocked: %v", err)
-	}
-}
+
 func TestCancellationOfClaimedCredentialDoesNotInstallIt(t *testing.T) {
 	now := time.Unix(100, 0)
-	saved := prior()
-	saved.seedPairing(expiredPending(now))
-	saved.seedPairing(saved.onlyPairing().withPhase(installing{Enrollment: saved.onlyPairing().enrollment(), Credential: credential{ID: "credential", AccessKey: "claimed-key"}}))
+	saved := pendingCredential(now)
 	store := &memoryStore{saved: saved}
 	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != "/api/enrollments/cancel" {
@@ -59,43 +35,11 @@ func TestCancellationOfClaimedCredentialDoesNotInstallIt(t *testing.T) {
 		}
 		return response(200, map[string]bool{"ok": true})
 	})})
-	if err := service.Cancel(t.Context(), saved.onlyPairing().RelayURL); err != nil {
+	if err := service.Cancel(t.Context(), saved.onlyInstallation().RelayURL); err != nil {
 		t.Fatal(err)
 	}
-	if store.saved.onlyPairing() != nil || len(store.saved.Profiles) != 1 {
+	if store.saved.onlyInstallation() != nil || len(store.saved.Profiles) != 1 {
 		t.Fatal("cancellation installed credential")
-	}
-}
-func TestCancellationInterruptsAnActiveApprovalAndSerializesStorage(t *testing.T) {
-	now := time.Unix(100, 0)
-	saved := prior()
-	saved.seedPairing(expiredPending(now))
-	setExpiry(saved.onlyPairing(), now.Add(time.Minute).UnixMilli())
-	store := &memoryStore{saved: saved}
-	waiting := make(chan struct{})
-	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-		Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
-			if req.URL.Path == "/api/enrollments/cancel" {
-				return response(200, map[string]bool{"ok": true})
-			}
-			return response(202, map[string]any{"error": "authorization_pending", "retry_after_ms": 5000})
-		}),
-		Wait: func(ctx context.Context, _ time.Duration) error { close(waiting); <-ctx.Done(); return ctx.Err() },
-	})
-	result := make(chan error, 1)
-	request := Request{URL: saved.onlyPairing().RelayURL, Operation: AddProfile}
-	go func() { _, err := service.Run(t.Context(), request, nil); result <- err }()
-	<-waiting
-	if _, err := service.Run(t.Context(), request, nil); !errors.Is(err, ErrSetupRunning) {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	if err := service.Cancel(ctx, request.URL); err != nil {
-		t.Fatal(err)
-	}
-	if !errors.Is(<-result, context.Canceled) || store.saved.onlyPairing() != nil {
-		t.Fatal("approval was not cancelled")
 	}
 }
 
@@ -116,6 +60,10 @@ func TestClaimedInstallationResumesAfterProcessExit(t *testing.T) {
 			case "/api/enrollments":
 				return enrollmentReply(request.URL, time.Now())
 			case "/api/enrollments/claim":
+				entries, err := os.ReadDir(filepath.Join(path+".state", "setup"))
+				if len(entries) != 0 || err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("browser approval wrote a setup record before claim: %v", err)
+				}
 				return response(http.StatusOK, issued)
 			case "/api/enrollments/installed":
 				// Returning an error would let deferred cleanup change the state a restart sees.
@@ -142,10 +90,26 @@ func TestClaimedInstallationResumesAfterProcessExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending := before.PendingFor(request.URL)
-	if len(before.Profiles) != 0 || pending == nil || pending.credential().ID != issued.ID {
+	pending := before.installationFor(request.URL)
+	if len(before.Profiles) != 0 || pending == nil || pending.Credential.ID != issued.ID {
 		t.Fatal("interrupted installation must retain the claimed credential without publishing it")
 	}
+	raw, err := os.ReadFile(filepath.Join(store.Settings.Path+".state", recordName(pending.OperationID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"user_code", "verification_uri", "verification_url", "device_name", "account_invitation", "account_login_page", "expires_at"} {
+		if strings.Contains(string(raw), field) {
+			t.Fatalf("browser field %s persisted after claim", field)
+		}
+	}
+	restarted := New(Dependencies{Store: store})
+	view, err := restarted.Recovery()
+	if err != nil || len(view.Relays) != 1 || view.Relays[0].RelayURL != request.URL ||
+		view.Relays[0].Installation == nil || view.Relays[0].Installation.Options != CanResume {
+		t.Fatal("a first installation must be discoverable after process exit", err)
+	}
+	request.Installation = InstallationDecision{Action: ResumeInstallation, Attempt: view.Relays[0].Installation.Attempt}
 	confirmations := 0
 	network := fakeNetwork(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodPost || r.URL.String() != request.URL+"/api/enrollments/installed" {
@@ -155,7 +119,7 @@ func TestClaimedInstallationResumesAfterProcessExit(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatal(err)
 		}
-		if body["enrollment_id"] != pending.enrollment().ID || body["claim_secret"] != pending.ClaimSecret {
+		if body["enrollment_id"] != pending.EnrollmentID || body["claim_secret"] != pending.ClaimSecret {
 			t.Fatal("confirmation did not use the saved enrollment")
 		}
 		confirmations++
@@ -166,7 +130,93 @@ func TestClaimedInstallationResumesAfterProcessExit(t *testing.T) {
 		t.Fatalf("resume: confirmations=%d credential=%q err=%v", confirmations, result.CredentialID, err)
 	}
 	after, err := store.Load()
-	if err != nil || after.PendingFor(request.URL) != nil || len(after.Profiles) != 1 || after.Profiles[0].AccessKey != issued.AccessKey {
+	if err != nil || after.installationFor(request.URL) != nil || len(after.Profiles) != 1 || after.Profiles[0].AccessKey != issued.AccessKey {
 		t.Fatal("resume did not commit the claimed key and retire the pending installation", err)
+	}
+}
+
+func TestRecoveryOffersFollowRelayEditsAndImports(t *testing.T) {
+	p := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, p)
+	service := New(Dependencies{Store: store})
+	option := func(expected InstallationOptions) InstallationOffer {
+		t.Helper()
+		view, err := service.Recovery()
+		if err != nil || len(view.Relays) != 1 || view.Relays[0].Installation == nil || view.Relays[0].Installation.Options != expected {
+			t.Fatalf("expected %s: %v %v", expected, view, err)
+		}
+		return *view.Relays[0].Installation
+	}
+	original := option(CanResume)
+	settings, err := store.Settings.Update(t.Context(), func(c *relayconfig.Config) error {
+		c.Profiles = append(c.Profiles, p.profile(credential{AccessKey: "concurrent-edit"}))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := option(CanReplace)
+	if original.Attempt == changed.Attempt {
+		t.Fatal("old consent survived a concurrent edit")
+	}
+	if err := store.Settings.Replace(settings); err != nil {
+		t.Fatal(err)
+	}
+	withdrawn := option(CanOnlyAbandon)
+	state, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []InstallationAction{ResumeInstallation, RestartInstallation, ReplaceInstallation, AbandonInstallation} {
+		req := Request{URL: p.RelayURL, Installation: InstallationDecision{Action: action, Attempt: withdrawn.Attempt}}
+		_, err := req.target(state)
+		if (err == nil) != (action == AbandonInstallation) {
+			t.Fatalf("wrong import permissions for %s: %v", action, err)
+		}
+	}
+}
+
+func TestRecoverySeparatesRevocationsAndMalformedFiles(t *testing.T) {
+	p := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, p)
+	previous := *p
+	previous.OperationID, previous.EnrollmentID = "previous", "old-device"
+	previous.Credential.AccessKey = "old-manual-key"
+	previous.RelayURL = "wss://PRIVATE.example:443/"
+	queueRevocation(t, store, &previous)
+	bad := "setup/unreadable.json"
+	if err := os.WriteFile(filepath.Join(store.Settings.Path+".state", bad), []byte("broken-secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		var body map[string]string
+		if r.URL.Path != "/api/enrollments/cancel" || json.NewDecoder(r.Body).Decode(&body) != nil || body["enrollment_id"] != previous.EnrollmentID {
+			t.Fatal("contacted a different enrollment")
+		}
+		calls++
+		return response(200, struct{}{})
+	})})
+	before, err := service.Recovery()
+	if err != nil || calls != 0 || len(before.Relays) != 1 || !before.Relays[0].RevocationPending ||
+		before.Relays[0].Installation == nil || len(before.DamagedRecords) != 1 || before.DamagedRecords[0] != bad {
+		t.Fatalf("unexpected pending work: %+v %v", before, err)
+	}
+	data, err := json.Marshal(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{p.ClaimSecret, p.Credential.AccessKey, previous.Credential.AccessKey, previous.EnrollmentID, "broken-secret", p.RelayRevision.Profile} {
+		if private != "" && strings.Contains(string(data), private) {
+			t.Fatal("private setup state escaped the engine")
+		}
+	}
+	if err := service.RetryRevocations(t.Context(), before.Relays[0].RelayURL); err != nil {
+		t.Fatal(err)
+	}
+	after, err := service.Recovery()
+	if err != nil || calls != 1 || len(after.Relays) != 1 || after.Relays[0].RevocationPending || after.Relays[0].Installation == nil ||
+		*after.Relays[0].Installation != *before.Relays[0].Installation || len(after.DamagedRecords) != 1 {
+		t.Fatal("retry altered unrelated work", err)
 	}
 }

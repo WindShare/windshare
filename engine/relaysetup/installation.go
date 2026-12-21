@@ -19,120 +19,99 @@ func installationResult(saved relayconfig.Config, address, credentialID string) 
 	return result
 }
 
-func (run *workflow) install(ctx context.Context, observed Snapshot, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
-	pending := observed.PendingFor(candidate.PublicURL)
+func (run *Service) install(ctx context.Context, observed Snapshot, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
+	pending := observed.installationFor(candidate.PublicURL)
+	expected := observed.relayRevision(candidate.PublicURL)
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if current.SettingsRevision() != observed.SettingsRevision() || current.importID != observed.importID {
-			return errSettingsChangedBeforePending
-		}
-		if pending != nil {
-			if err := current.retireInvalidated(pending); err != nil {
-				return err
+		if revision := current.relayRevision(candidate.PublicURL); revision != expected {
+			if pending != nil && pending.owns(current.installations[pending.OperationID]) {
+				return pending.options(revision).replacementError(ErrSettingsChanged)
 			}
-		} else if current.PendingFor(candidate.PublicURL) != nil {
-			return ErrPendingSetup
+			return ErrSettingsChanged
 		}
-		if work, ok := current.revocationFor(candidate.PublicURL); ok && work.matchesKey(candidate.AccessKey) {
-			return errKeyAwaitingRevocation
+		if err := current.prepareReplacement(pending, candidate); err != nil {
+			return err
 		}
 		next, err := apply(current.Config, candidate)
 		if err == nil {
-			current.expireApprovals(run.dependencies.Now())
 			current.Config = next
 		}
 		return err
 	})
-	if err != nil {
+	recovering := errors.Is(err, relayconfig.ErrCommitPending)
+	if err != nil && !recovering {
+		// A rejected key or failed write can retry the same choice. A different
+		// attempt or revision must never inherit that choice.
+		if pending != nil && !errors.Is(err, relayconfig.ErrCommitUnknown) && !errors.Is(err, ErrSetupSuperseded) && !errors.Is(err, ErrSettingsChanged) {
+			err = pending.options(expected).replacementError(err)
+		}
 		return Result{}, err
 	}
 	if pending != nil {
-		run.logInvalidation(saved, pending)
+		run.dependencies.Log.Info("relay_installation_replaced", "operation_id", pending.OperationID, "generation", pending.Generation,
+			"profile_changed", expected.Profile != pending.RelayRevision.Profile, "import_changed", expected.ImportID != pending.RelayRevision.ImportID)
 	}
+	// Offline key imports commit independently of the old console.
 	result := installationResult(saved.Config, candidate.PublicURL, "")
-	_, result.RevocationPending = saved.revocationFor(candidate.PublicURL)
+	// Even if publication left a busy sidecar, the application can use the
+	// profile. A retry must reopen the receipt and pass the write transaction
+	// in revoke before it is allowed to contact the console.
+	result.Revocations = saved.revocationStatus(candidate.PublicURL)
 	return result, nil
 }
 
-func replacementSettingsChangedErr(replacement KeyReplacement) error {
-	if replacement.source == RecoveryContinue {
-		return errSettingsChangedWhilePending
-	}
-	return errSettingsChangedBeforePending
-}
-
-// Discovery can run concurrently with a second client finishing the pairing.
-// Commit the key and retire the exact checkpoint in the same local transaction.
-func (run *workflow) replacePairing(ctx context.Context, saved Snapshot, request Request) (Result, error) {
-	pending := saved.PendingFor(request.URL)
-	if !pending.matches(request) {
-		return Result{}, ErrSetupSuperseded
-	}
-	if pending.validity(saved) == invalidatedByImport {
-		return Result{}, run.retireInvalidated(ctx, pending, request)
-	}
-	expected := request.Replacement.expectedRevision(pending)
-	if saved.relayRevision(pending.RelayURL) != expected {
-		run.dependencies.Log.Info("relay_pairing_replacement_stale", "operation_id", pending.OperationID,
-			"phase", pending.phase.stage(), "source", request.Replacement.source, "stage", "preflight")
-		return Result{}, replacementSettingsChangedErr(request.Replacement)
-	}
-	profile := run.manualProfile(ctx, saved, request)
-	var abandoned *PendingSetup
-	committed, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		active := current.pairings[pending.OperationID]
-		if !active.matches(request) {
-			return ErrSetupSuperseded
-		}
-		if active.RelayRevision != pending.RelayRevision ||
-			active.validity(*current) == invalidatedByImport ||
-			current.relayRevision(active.RelayURL) != expected {
-			return replacementSettingsChangedErr(request.Replacement)
-		}
-		if active.credential().AccessKey == request.AccessKey {
-			return errReplacingWithClaimedKey
-		}
-		next, err := current.ReplaceIdentity(profile)
-		if err != nil {
+// Retirement and the new identity must be staged in the same snapshot.
+// A key queued for revocation cannot also become the replacement.
+func (current *Snapshot) prepareReplacement(pending *installationRecord, candidate relayprofile.Candidate) error {
+	if pending != nil {
+		if err := current.retire(pending); err != nil {
 			return err
 		}
-		abandoned, err = current.abandonPairing(pending)
-		if err == nil {
-			current.Config = next
+		if candidate.AccessKey == pending.Credential.AccessKey {
+			return errKeyAwaitingRevocation
 		}
-		return err
+	} else if current.HasPendingInstallation(candidate.PublicURL) {
+		return ErrSetupSuperseded
+	}
+	for _, work := range current.revocations {
+		if sameRelay(work.RelayURL, candidate.PublicURL) && work.matchesKey(candidate.AccessKey) {
+			return errKeyAwaitingRevocation
+		}
+	}
+	return nil
+}
+
+func (pending installTarget) profile(key credential) relayprofile.Candidate {
+	return relayprofile.Candidate{PublicURL: pending.RelayURL, Node: pending.Node, Role: key.Role, AccessKey: key.AccessKey, ConsoleURL: pending.ConsoleURL, ManagedTurn: pending.ManagedTurn, OfferedFrontend: pending.OfferedFrontend}
+}
+
+func (pending *installationRecord) owns(active *installationRecord) bool {
+	return active != nil && active.claimAuthority == pending.claimAuthority && active.Generation == pending.Generation
+}
+
+// Transfer ownership before sending the next acknowledgement. A late cancel
+// or response from the previous caller must not consume the new attempt.
+func (run *Service) resume(ctx context.Context, pending *installationRecord, request Request, progress func(Progress)) (Result, error) {
+	next := *pending
+	next.Generation++
+	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+		if !pending.owns(current.installations[pending.OperationID]) || next.Generation == 0 {
+			return ErrSetupSuperseded
+		}
+		// A stale resume must not invalidate another client's displayed attempt.
+		offer := pending.options(current.relayRevision(pending.RelayURL))
+		if err := offer.checkResume(request.Installation); err != nil {
+			return err
+		}
+		current.trackInstallation(&next)
+		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrSettingsChanged) {
-			run.dependencies.Log.Info("relay_pairing_replacement_stale", "operation_id", pending.OperationID,
-				"phase", pending.phase.stage(), "source", request.Replacement.source, "stage", "commit")
-		}
 		return Result{}, err
 	}
-
-	// A blocked console must not turn a committed offline import into a failure.
-	// An unconfirmed revocation remains durable for the next cleanup attempt.
-	result := installationResult(committed.Config, profile.PublicURL, "")
-	cleanup, cancel := context.WithTimeout(ctx, approvalDismissalTimeout)
-	defer cancel()
-	result.RevocationPending = run.finishCancellation(cleanup, committed, abandoned) != nil
-	run.dependencies.Log.Info("relay_pairing_replaced", "operation_id", abandoned.OperationID,
-		"phase", abandoned.phase.stage(), "revocation_pending", result.RevocationPending)
-	return result, nil
-}
-
-func pendingInstallation(current Snapshot, pending *PendingSetup) (relayconfig.Config, error) {
-	if err := ownsPending(current, pending); err != nil {
-		return relayconfig.Config{}, err
-	}
-	if current.pairings[pending.OperationID].phase.stage() != (installing{}).stage() {
-		return relayconfig.Config{}, ErrSetupSuperseded
-	}
-	if pending.validity(current) != pairingCurrent {
-		return relayconfig.Config{}, errSettingsChangedWhilePending
-	}
-	return current.ReplaceIdentity(pending.profile(pending.credential().AccessKey))
-}
-
-func (pending *PendingSetup) profile(accessKey string) relayprofile.Candidate {
-	return relayprofile.Candidate{PublicURL: pending.RelayURL, Node: pending.Node, Role: pending.credential().Role, AccessKey: accessKey, ConsoleURL: pending.ConsoleURL, ManagedTurn: pending.ManagedTurn, OfferedFrontend: pending.OfferedFrontend}
+	run.dependencies.Log.Info("relay_installation_resumed", "operation_id", next.OperationID, "generation", next.Generation)
+	cleanup := run.releaseSlots(ctx, saved, request, next.ConsoleURL)
+	result, err := run.confirm(ctx, &next, cleanup, progress)
+	result.Revocations = cleanup.finish()
+	return result, err
 }

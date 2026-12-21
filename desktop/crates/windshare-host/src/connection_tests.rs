@@ -31,6 +31,50 @@ fn pending_create() -> (Shared, BTreeMap<u64, Request>) {
 }
 
 #[test]
+fn relay_recovery_is_private_and_independent_of_foreground_setup() {
+    let (shared, mut pending) = pending_create();
+    let original = Arc::clone(&shared.model.lock().unwrap());
+    let (reply, recovery) = async_channel::bounded(1);
+    pending.insert(
+        2,
+        Request {
+            id: "2".into(),
+            command: Command::RelayRecovery { reply },
+        },
+    );
+    let (reply, retry) = async_channel::bounded(1);
+    pending.insert(
+        3,
+        Request {
+            id: "3".into(),
+            command: Command::RetryRelayRevocations {
+                relay_url: "https://relay.example".into(),
+                reply,
+            },
+        },
+    );
+    receive(
+        &shared,
+        &mut pending,
+        r#"{"version":1,"id":"3","error":{"code":"setup_revocation_pending","message":"offline"}}"#,
+    )
+    .unwrap();
+    assert!(retry.is_closed() && retry.is_empty());
+    receive(&shared, &mut pending, r#"{"version":1,"id":"2","relay_recovery":{
+        "relays":[{"relay_url":"https://relay.example","installation":{"attempt":"a","options":"replace"},"revocation_pending":true}],
+        "damaged_records":["setup/bad.json"]
+    }}"#).unwrap();
+    let view = recovery.try_recv().unwrap();
+    assert!(
+        matches!(&view.relays[0].installation, Some(crate::InstallationOffer::Replace { attempt }) if attempt == "a")
+    );
+    assert!(view.relays[0].revocation_pending);
+    assert_eq!(view.damaged_records, ["setup/bad.json"]);
+    assert!(pending.contains_key(&1));
+    assert!(Arc::ptr_eq(&original, &shared.model.lock().unwrap()));
+}
+
+#[test]
 fn empty_control_frames_never_acknowledge_unanswered_commands() {
     let (shared, mut pending) = pending_create();
     receive(&shared, &mut pending, r#"{"version":1}"#).unwrap();
@@ -157,7 +201,7 @@ fn a_rejected_settings_submission_retains_its_own_failure() {
 }
 
 #[test]
-fn cancel_setup_ignores_stale_failure_until_acknowledged() {
+fn cancel_setup_tracks_running_snapshot_until_settlement() {
     let (shared, mut pending) = pending_create();
     shared.update(|draft| {
         draft.write().setup_request = crate::SetupRequest::Pending {
@@ -175,9 +219,8 @@ fn cancel_setup_ignores_stale_failure_until_acknowledged() {
             "revision": 1,
             "shares": [],
             "setup": {
-                "state": "cancel_failed",
-                "id": "setup:1",
-                "error": { "code": "setup_cancel_failed", "message": "old failure" }
+    "state":"running",
+    "id":"setup:1", "operation_id":"share:a"
             }
         }
     });
@@ -236,10 +279,9 @@ fn cancel_setup_ignores_stale_failure_until_acknowledged() {
             "revision": 3,
             "shares": [],
             "setup": {
-                "state": "cancel_failed",
+    "state":"cancelled",
                 "id": "setup:1",
-                "operation_id": "share:a",
-                "error": { "code": "setup_cancel_failed", "message": "new failure" }
+    "operation_id":"share:a"
             }
         }
     });
@@ -247,66 +289,54 @@ fn cancel_setup_ignores_stale_failure_until_acknowledged() {
     let model = shared.model.lock().unwrap();
     assert_eq!(model.setup_request, crate::SetupRequest::Idle);
     assert!(!model.setup_pending());
-    assert!(model.setup.has_active_work());
-    assert!(!model.setup.is_settled());
-    assert_eq!(model.setup_settlement("setup:1"), None);
+    assert_eq!(
+        model.setup_settlement("setup:1"),
+        Some(crate::SetupSettlement::Cancelled)
+    );
 }
 
 #[test]
 fn terminal_failures_settle_acknowledged_cancel_without_reserving_setup() {
-    for (recovery, code, wire_problem, expected_problem, can_retry_cancel) in [
-        ("restart", "setup_damaged_record", None, None, false),
-        (
-            "revoke",
-            "setup_revocation_pending",
-            Some("proxy_auth"),
-            Some(crate::SetupConnectionProblem::ProxyAuth),
-            true,
-        ),
-    ] {
-        let (shared, mut pending) = pending_create();
-        shared.update(|draft| {
-            draft.write().setup_request = crate::SetupRequest::Pending {
-                id: "setup:1".into(),
-                operation_id: "share:a".into(),
-                kind: crate::SetupRequestKind::Cancel { acknowledged: true },
-            };
-        });
-        let mut error_json = serde_json::json!({ "code": code, "message": "cleanup failed" });
-        if let Some(problem) = wire_problem {
-            error_json["connection_problem"] = serde_json::json!(problem);
-        }
-        let settled = serde_json::json!({
-            "version": 1,
-            "snapshot": {
-                "session_id": "session",
-                "revision": 1,
-                "shares": [],
-                "setup": {
-                    "state": "failed",
-                    "id": "setup:1",
-                    "operation_id": "share:a",
-                    "recovery": recovery,
-                    "error": error_json
-                }
-            }
-        });
-        receive(&shared, &mut pending, &settled.to_string()).unwrap();
-        let model = Arc::clone(&shared.model.lock().unwrap());
-        assert!(!model.setup_pending(), "{recovery}");
-        assert!(!model.unfinished_work().has_setup(), "{recovery}");
-        assert!(model.setup.can_configure(), "{recovery}");
-        assert_eq!(
-            model.can_cancel_setup("setup:1"),
-            can_retry_cancel,
-            "{recovery}"
-        );
-        assert!(matches!(
-            model.setup_settlement("setup:1"),
-            Some(crate::SetupSettlement::Failed(error))
-                if error.code == code && error.connection_problem == expected_problem
-        ));
+    let code = "setup_revocation_pending";
+    let wire_problem = Some("proxy_auth");
+    let expected_problem = Some(crate::SetupConnectionProblem::ProxyAuth);
+    let (shared, mut pending) = pending_create();
+    shared.update(|draft| {
+        draft.write().setup_request = crate::SetupRequest::Pending {
+            id: "setup:1".into(),
+            operation_id: "share:a".into(),
+            kind: crate::SetupRequestKind::Cancel { acknowledged: true },
+        };
+    });
+    let mut error_json = serde_json::json!({ "code": code, "message": "cleanup failed" });
+    if let Some(problem) = wire_problem {
+        error_json["connection_problem"] = serde_json::json!(problem);
     }
+    let settled = serde_json::json!({
+        "version": 1,
+        "snapshot": {
+            "session_id": "session",
+            "revision": 1,
+            "shares": [],
+            "setup": {
+                "state": "failed",
+                "id": "setup:1",
+                "operation_id": "share:a",
+                "error": error_json
+            }
+        }
+    });
+    receive(&shared, &mut pending, &settled.to_string()).unwrap();
+    let model = Arc::clone(&shared.model.lock().unwrap());
+    assert!(!model.setup_pending());
+    assert!(!model.unfinished_work().has_setup());
+    assert!(!model.setup.busy());
+    assert!(!model.can_cancel_setup("setup:1"));
+    assert!(matches!(
+        model.setup_settlement("setup:1"),
+        Some(crate::SetupSettlement::Failed(error))
+            if error.code == code && error.connection_problem == expected_problem
+    ));
 }
 
 #[test]

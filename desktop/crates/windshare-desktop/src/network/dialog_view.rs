@@ -1,8 +1,9 @@
 use super::{
     SetupDialog, SetupDialogEvent, SetupPage,
-    dialog_host::{DialogFeedback, RelayAction, revocation_pending_for},
+    dialog_host::DialogFeedback,
     relay_preferences::{
-        community_toggle, relay_actions_drawer, relay_actions_toggle, relay_mode_option,
+        RelayActions, community_toggle, relay_actions_drawer, relay_actions_toggle,
+        relay_mode_option,
     },
     setup_feedback::{setup_progress_panel, setup_return_panel},
 };
@@ -66,7 +67,7 @@ impl Render for SetupDialog {
             }
             SetupPage::Relay(_) => panel.child(self.connect_relay_fields(
                 theme,
-                locked || !self.setup(cx).can_configure(),
+                locked || self.setup(cx).busy(),
                 busy,
                 close_on_back,
                 cx,
@@ -94,7 +95,6 @@ impl SetupDialog {
                 super::SetupSource::Native { host, .. } => Some(host),
                 super::SetupSource::Preview { .. } => None,
             },
-            None,
             |cx| {
                 Button::new("connect-as-guest", language(cx).text(Text::ConnectAsGuest))
                     .style(ButtonStyle::Quiet)
@@ -361,19 +361,15 @@ impl SetupDialog {
                     .child(actions),
             )
             .when(expanded, |col| {
-                let reauth_url = relay.url.clone();
-                let remove_url = relay.url.clone();
                 col.child(relay_actions_drawer(
                     theme,
                     relay,
                     index,
                     busy,
                     self.is_preview(),
-                    move |this, window, cx| {
-                        this.confirm_reauthorize_relay(reauth_url.clone(), window, cx);
-                    },
-                    move |this, window, cx| {
-                        this.confirm_remove_relay(remove_url.clone(), window, cx);
+                    &RelayActions {
+                        reauthorize: Some(Self::confirm_reauthorize_relay),
+                        remove: Self::confirm_remove_relay,
                     },
                     cx,
                 ))
@@ -398,19 +394,11 @@ impl SetupDialog {
     fn feedback_view(&self, theme: Theme, cx: &Context<Self>) -> Option<Div> {
         let locale = language(cx);
         let setup = self.setup(cx);
-        if self.shows_setup_failure(cx) {
-            return Some(self.progress_view(theme, cx));
-        }
         match &self.feedback {
-            Some(DialogFeedback::RevocationPending { setup_id })
-                if revocation_pending_for(setup, setup_id) =>
-            {
-                Some(self.progress_view(theme, cx))
-            }
             Some(DialogFeedback::Notice(label)) => Some(
                 theme
                     .caption(locale.text(*label))
-                    .text_color(Tone::Mint.text(theme)),
+                    .text_color(super::setup_notice_tone(*label).text(theme)),
             ),
             _ => self.visible_failure(cx).map(|error| {
                 theme
@@ -418,55 +406,6 @@ impl SetupDialog {
                     .text_color(Tone::Rose.text(theme))
             }),
         }
-    }
-
-    fn connect_relay_fields(
-        &self,
-        theme: Theme,
-        blocked: bool,
-        busy: bool,
-        close_on_back: bool,
-        cx: &Context<Self>,
-    ) -> Div {
-        let locale = language(cx);
-        let action = self.relay_action(cx);
-        let input_ready = self.input_submittable(cx) && action != RelayAction::CancelFirst;
-        let label = match &action {
-            RelayAction::Connect | RelayAction::CancelFirst => self.page.title(),
-            RelayAction::ReplacePairing(_) => Text::ReplacePairingWithKey,
-        };
-        column()
-            .gap(px(16.))
-            .child(
-                column()
-                    .gap(px(7.))
-                    .child(theme.caption(locale.text(Text::RelayAddress)))
-                    .child(self.relay.clone()),
-            )
-            .child(
-                column()
-                    .gap(px(7.))
-                    .child(theme.caption(locale.text(Text::ServiceKey)))
-                    .child(self.access_key.clone()),
-            )
-            .child(
-                row()
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .child(
-                        Button::new("connect-relay", locale.text(label))
-                            .icon(Icon::Link)
-                            .style(ButtonStyle::Primary)
-                            .disabled(blocked || !input_ready)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                // A delayed click may only abandon the pairing shown at render.
-                                if this.relay_action(cx) == action {
-                                    this.submit(cx);
-                                }
-                            })),
-                    )
-                    .child(Self::back_button(busy, close_on_back, cx)),
-            )
     }
 
     fn receiver_website(
@@ -555,9 +494,9 @@ impl SetupDialog {
         panel
     }
 
-    fn back_button(busy: bool, close_on_back: bool, cx: &Context<Self>) -> Button {
+    pub(super) fn back_button(busy: bool, close_on_back: bool, cx: &Context<Self>) -> Button {
         let (label, icon) = if close_on_back {
-            (Text::Cancel, Icon::Close)
+            (Text::CloseDialog, Icon::Close)
         } else {
             (Text::BackToRelays, Icon::ArrowLeft)
         };

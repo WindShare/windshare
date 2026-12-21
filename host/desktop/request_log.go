@@ -46,7 +46,7 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 		if request.Account != nil && accountHandlerFor(account.Operation(request.Account.Action)) != nil {
 			fields.Action = request.Account.Action
 		}
-	case "switch_relay":
+	case "switch_relay", "retry_relay_revocations":
 		fields.RelayOrigin = endpointOrigin(request.RelayURL)
 	case "configure":
 		if request.Setup != nil {
@@ -442,7 +442,7 @@ func (a *Application) logSetupResult(event string) {
 		"relay_origin": endpointOrigin(setup.RelayURL), "state": setup.State,
 		"last_step":      a.setupDiagnostics.lastStep,
 		"frontend_saved": setup.FrontendSaved, "relay_saved": setup.RelaySaved,
-		"relay_removed": setup.RelayRemoved, "recovery": setup.Recovery,
+		"relay_removed":      setup.RelayRemoved,
 		"revocation_pending": setup.RevocationPending,
 		"relay_operation":    setup.RelayOperation,
 	}

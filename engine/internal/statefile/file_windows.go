@@ -53,6 +53,12 @@ func createPrivateFile(path string) (*os.File, error) {
 }
 
 func replaceFile(ctx context.Context, source, destination string) error {
+	return replaceFileOnWindows(ctx, func() error {
+		return replaceFileOnce(ctx, source, destination)
+	}, waitWindowsReplace)
+}
+
+func replaceFileOnce(_ context.Context, source, destination string) error {
 	from, err := windows.UTF16PtrFromString(source)
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
@@ -61,10 +67,8 @@ func replaceFile(ctx context.Context, source, destination string) error {
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
 	}
-	err = replaceFileOnWindows(ctx, func() error {
-		return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
-	}, waitWindowsReplace)
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+	err = windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	if err != nil {
 		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
 	}
 	return err

@@ -2,7 +2,7 @@ use super::{Language, formatting::sanitize_display_text};
 use std::fmt::Write as _;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure, Setup, SetupConnectionProblem, SetupRecovery,
+    Failure, InstallationOffer, Setup, SetupConnectionProblem,
 };
 
 #[cfg(test)]
@@ -54,31 +54,51 @@ impl Language {
 
     pub fn setup_failure_message(self, setup: &Setup, failure: &Failure) -> String {
         // A rejected command can leave the previous setup in the host snapshot.
-        if let Setup::Failed {
-            recovery: Some(SetupRecovery::Revoke),
-            error,
-            ..
-        } = setup
-            && error == failure
-        {
-            return self.revocation_pending_message(failure);
-        }
         let mut message = self.failure_message(failure);
         if let Setup::Failed {
-            suggest_access_key: true,
+            revocation_pending,
+            suggest_access_key,
+            interrupted_installation,
             error,
             ..
         } = setup
             && error == failure
         {
-            match self {
-                Self::English => {
+            if matches!(
+                failure.code.as_str(),
+                "setup_settings_changed" | "setup_installation_pending"
+            ) {
+                match interrupted_installation {
+                    Some(InstallationOffer::Replace { .. }) => {
+                        self.text(super::Text::RelayProfileChanged)
+                            .clone_into(&mut message);
+                    }
+                    Some(InstallationOffer::Abandon { .. }) => {
+                        self.text(super::Text::RelayImportReplaced)
+                            .clone_into(&mut message);
+                    }
+                    _ => {}
+                }
+            }
+            if *revocation_pending && failure.code != Failure::CODE_SETUP_REVOCATION_PENDING {
+                if self == Self::English {
                     if !message.ends_with('.') {
                         message.push('.');
                     }
-                    message.push_str(" You can also add the relay with an existing access key.");
+                    message.push(' ');
                 }
-                Self::SimplifiedChinese => message.push_str("也可使用已有访问密钥添加中转。"),
+                message.push_str(self.text(super::Text::PreviousRevocationPending));
+            } else if *suggest_access_key {
+                match self {
+                    Self::English => {
+                        if !message.ends_with('.') {
+                            message.push('.');
+                        }
+                        message
+                            .push_str(" You can also add the relay with an existing access key.");
+                    }
+                    Self::SimplifiedChinese => message.push_str("也可使用已有访问密钥添加中转。"),
+                }
             }
         }
         message
@@ -87,9 +107,6 @@ impl Language {
     pub fn failure_message(self, failure: &Failure) -> String {
         if let Some(config) = failure.config_failure.as_deref() {
             return self.config_failure_error(config);
-        }
-        if failure.code == "setup_damaged_record" {
-            return self.text(super::Text::DamagedPairingRecord).into();
         }
         if failure.code == Failure::CODE_SETUP_REVOCATION_PENDING {
             return self.revocation_pending_message(failure);
@@ -107,12 +124,10 @@ impl Language {
                 "setup_credential_capacity" => return "此中转的凭据已满，请联系节点所有者或使用其他中转。".into(),
                 "setup_account_credential_capacity" => return "此中转的账号设备名额已满。请在节点所有者腾出名额后继续安装，或使用其他中转。".into(),
                 "setup_access_denied" => return "中转拒绝了访问。请在控制台确认此设备是否已获授权。".into(),
-                "setup_replace" => return "此中转有未完成的配对。清空密钥可继续配对，也可以改用此密钥。".into(),
-                "setup_replace_conflict" => return "中转配置已变更，旧配对无法继续。可直接改用此密钥，或清空密钥后再次提交以取消旧配对。".into(),
                 "setup_proxy_source" => return "此节点无法识别客户端来源地址，请检查反向代理的来源 IP 请求头配置。".into(),
-                "setup_pending" => return "此中转有未完成的配对，请先完成或取消。".into(),
-                "setup_settings_changed_pending" => return "分享设置已变更，请先取消此设置后重试。".into(),
+                "setup_cancellation_unconfirmed" => return "无法确认本地取消结果，请检查中转设置。".into(),
                 "setup_settings_changed" => return "分享设置已变更，请重试。".into(),
+                "setup_installation_pending" => return "此中转已有待保存的设备凭据。".into(),
                 "setup_superseded" => return "原配对已完成、取消或被替换，请核对当前中转设置。".into(),
                 "setup_timeout" => return "连接超时，请稍后重试。".into(),
                 "setup_dns" => return "无法解析服务地址，请检查地址和 DNS 设置。".into(),
@@ -411,6 +426,18 @@ impl Language {
                 ConfigFailureKind::NotRegularFile,
                 false,
             ) => "配置路径必须是常规文件".into(),
+            (Self::English, _, ConfigFailureKind::CommitPending, _) => {
+                "Settings saved. WindShare will finish updating local records automatically".into()
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::CommitPending, _) => {
+                "配置已保存，WindShare 将自动完成本地记录更新".into()
+            }
+            (Self::English, _, ConfigFailureKind::CommitUnknown, _) => {
+                "Could not confirm the save. Check your settings before retrying".into()
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::CommitUnknown, _) => {
+                "暂时无法确认保存结果，请检查当前配置后再重试".into()
+            }
             (Self::English, _, ConfigFailureKind::CorruptCommit, true) => {
                 format!("Pending configuration update from {CONFIG_FILE_ENV} is invalid")
             }

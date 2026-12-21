@@ -89,7 +89,9 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 		}
 		saved, err = store.Update(ctx, func(snapshot *relaysetup.Snapshot) error { return change.Apply(&snapshot.Config) })
 	}
-	if err != nil {
+	if errors.Is(err, relayconfig.ErrCommitPending) {
+		app.writeCompleteLine("%s", relayconfig.FormatSaveError(err))
+	} else if err != nil {
 		return app.writeRelayPreferenceFailure(action, err)
 	}
 	frontend, err := app.defaultFrontend()

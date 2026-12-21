@@ -1,13 +1,14 @@
 use super::{
     MAX_ACTIVE_RELAYS, SetupPage,
     relay_preferences::{
-        community_toggle, relay_actions_drawer, relay_actions_toggle, relay_mode_option,
+        RelayActions, community_toggle, relay_actions_drawer, relay_actions_toggle,
+        relay_mode_option,
     },
 };
 use crate::{
     desktop::Desktop,
     live::Runtime,
-    localization::{Language, Text, language},
+    localization::{Text, language},
     model::{Action, Overlay},
     preferences::{Persistence, ReceiveConnectivityPreference, ReceiveConnectivitySettings},
 };
@@ -15,10 +16,6 @@ use gpui::{Context, Div, ElementId, FontWeight, prelude::*, px};
 use std::collections::BTreeSet;
 use windshare_host::{PreferenceEdit, RelayMode, RelayOperation, RelayPreferences, SavedRelay};
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
-
-#[cfg(test)]
-#[path = "settings_tests.rs"]
-mod tests;
 
 const CARD_PADDING_X: f32 = 24.;
 const CARD_PADDING_Y: f32 = 20.;
@@ -63,14 +60,14 @@ impl Desktop {
     }
 
     pub(super) fn network_settings_busy(&self, cx: &gpui::App) -> bool {
-        let (pending, blocked) = match &self.runtime {
+        let busy = match &self.runtime {
             Runtime::Native(session) => {
                 let model = session.model(cx);
-                (model.setup_pending(), !model.setup.can_configure())
+                model.setup_pending() || model.setup.busy()
             }
-            Runtime::Preview(_) => (false, false),
+            Runtime::Preview(_) => false,
         };
-        pending || blocked || self.runtime.selection_disabled(cx)
+        busy || self.runtime.selection_disabled(cx)
     }
 
     pub fn network_settings_page(&self, theme: Theme, compact: bool, cx: &Context<Self>) -> Div {
@@ -303,31 +300,21 @@ impl Desktop {
         if prefs.at_capacity {
             card = card.child(theme.caption(locale.text(Text::RelaySlotsFull)));
         }
-        if let Runtime::Native(session) = &self.runtime
-            && session
-                .model(cx)
-                .setup
-                .context()
-                .is_some_and(|setup| setup.isolated_records > 0)
-        {
-            card = card.child(
-                theme
-                    .caption(locale.text(Text::DamagedPairingRecord))
-                    .text_color(Tone::Peach.text(theme)),
-            );
-        }
         if let Some(progress) = self.inline_setup_banner(theme, cx) {
             card = card.child(progress);
         }
+        card = self.append_relay_recovery(card, theme, prefs, cx);
         if prefs.relays.is_empty() {
-            card = card.child(
-                row()
-                    .px(px(14.))
-                    .py(px(14.))
-                    .rounded(px(12.))
-                    .bg(theme.inset())
-                    .child(theme.caption(locale.text(Text::NoCustomRelays))),
-            );
+            if !self.network_ui.recovery.has_pending() {
+                card = card.child(
+                    row()
+                        .px(px(14.))
+                        .py(px(14.))
+                        .rounded(px(12.))
+                        .bg(theme.inset())
+                        .child(theme.caption(locale.text(Text::NoCustomRelays))),
+                );
+            }
         } else {
             // Keep rows inside a zero-gap container so divider lines sit symmetrically
             // between items instead of adding card gap above each border.
@@ -371,7 +358,6 @@ impl Desktop {
         else {
             return None;
         };
-        // Keep paused pairings reachable while their owning share still awaits a live link.
         Some(
             theme
                 .card()
@@ -390,7 +376,10 @@ impl Desktop {
             return None;
         }
         let model = session.model(cx);
-        let banner = self.network_ui.inline_setup_banner(model)?;
+        let super::SettingsSetupBanner::InlineProgress(_) = super::settings_setup_banner(model)?
+        else {
+            return None;
+        };
         Some(
             column()
                 .min_w_0()
@@ -398,17 +387,7 @@ impl Desktop {
                 .rounded(px(12.))
                 .bg(theme.inset())
                 .gap(px(10.))
-                .when_some(banner.relay_url, |col, relay_url| {
-                    col.child(
-                        theme
-                            .label(Language::safe_display_name(relay_url), 14.)
-                            .font_family(FONT)
-                            .font_weight(FontWeight::MEDIUM)
-                            .min_w_0()
-                            .line_clamp(2),
-                    )
-                })
-                .child(self.setup_progress(theme, &model.setup, banner.can_resume, cx)),
+                .child(self.setup_progress(theme, &model.setup, cx)),
         )
     }
 
@@ -420,16 +399,13 @@ impl Desktop {
             return None;
         };
         let model = session.model(cx);
-        // Keep `inline_feedback` reporting the error for `command_feedback`
-        // refresh-notice deduplication while suppressing the duplicate bottom
-        // caption when the revocation retry banner already renders it above.
-        if self.network_ui.revocation_retry_visible(model) {
-            return None;
-        }
         let locale = language(cx);
         let feedback = self.network_ui.inline_feedback(model)?;
         let (message, tone) = match feedback {
-            Ok(label) => (locale.text(label).to_owned(), Tone::Mint),
+            Ok(label) => (
+                locale.text(label).to_owned(),
+                super::setup_notice_tone(label),
+            ),
             Err(error) => (
                 locale.setup_failure_message(&model.setup, &error),
                 Tone::Rose,
@@ -508,20 +484,24 @@ impl Desktop {
                     )
                     .child(trailing),
             )
+            .when_some(
+                self.saved_relay_recovery(&relay.url, theme, cx),
+                gpui::ParentElement::child,
+            )
             .when(expanded, |col| {
-                let reauth_url = relay.url.clone();
-                let remove_url = relay.url.clone();
+                // Only an explicit restart can request a new key while an installation is pending.
+                let installation = self.network_ui.recovery.installation(&relay.url);
                 col.child(relay_actions_drawer(
                     theme,
                     relay,
                     index,
                     busy,
                     self.runtime.is_preview(),
-                    move |this: &mut Self, window, cx| {
-                        this.confirm_reauthorize_relay(reauth_url.clone(), window, cx);
-                    },
-                    move |this: &mut Self, window, cx| {
-                        this.confirm_remove_relay(remove_url.clone(), window, cx);
+                    &RelayActions {
+                        reauthorize: installation
+                            .is_none()
+                            .then_some(Self::confirm_reauthorize_relay),
+                        remove: Self::confirm_remove_relay,
                     },
                     cx,
                 ))

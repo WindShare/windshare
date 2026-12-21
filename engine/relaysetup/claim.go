@@ -3,41 +3,64 @@ package relaysetup
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func (run *workflow) awaitCredential(ctx context.Context, pending *PendingSetup, progress func(Progress)) (*PendingSetup, error) {
-	var credential credentialResponse
-	err := run.poll(ctx, pending, progress, func(attempt context.Context) error {
-		current, err := run.currentPending(pending)
+func (run *Service) awaitCredential(ctx context.Context, pending *browserPairing, progress func(Progress)) (*installationRecord, error) {
+	var issued credentialResponse
+	approval := pending.Enrollment
+	plan := pollPlan{phase: approvalPoll, operationID: pending.OperationID, enrollmentID: approval.ID,
+		deadline: time.UnixMilli(approval.ExpiresAt), interval: time.Duration(approval.IntervalMS) * time.Millisecond}
+	err := run.poll(ctx, plan, progress, func(attempt context.Context) error {
+		current, err := run.dependencies.Store.PairingRevision(attempt, pending.RelayURL)
 		if err != nil {
 			return err
 		}
-		if pending.validity(current) != pairingCurrent {
-			run.dependencies.Log.Info("relay_setup_settings_changed", "operation_id", pending.OperationID,
-				"enrollment_id", pending.enrollment().ID)
-			return errSettingsChangedWhilePending
+		if current != pending.RelayRevision {
+			run.dependencies.Log.Info("relay_approval_invalidated", "operation_id", pending.OperationID, "enrollment_id", approval.ID,
+				"profile_changed", current.Profile != pending.RelayRevision.Profile, "import_changed", current.ImportID != pending.RelayRevision.ImportID)
+			return ErrSettingsChanged
 		}
-		return run.post(attempt, pending.claimAuthority, "/claim", claimant(pending), &credential)
+		return run.post(attempt, pending.claimAuthority, "/claim", pending.claimant(approval.ID), &issued)
 	})
 	if err != nil {
 		return nil, err
 	}
-	if credential.ID == "" || credential.AccessKey == "" {
+	if issued.ID == "" || issued.AccessKey == "" {
 		return nil, errors.New("empty enrollment credential")
 	}
-	if credential.Role == "" && pending.Node.Platform == "" {
-		credential.Role = relayprofile.Service
+	if issued.Role == "" && pending.Node.Platform == "" {
+		issued.Role = relayprofile.Service
 	}
-	switch credential.Role {
+	switch issued.Role {
 	case relayprofile.Owner, relayprofile.Service, relayprofile.Account:
 	default:
 		return nil, errors.New("invalid enrollment credential role")
 	}
-	// Retain cancellation authority even if settings changed during the
-	// HTTP call; only installation may publish the issued credential.
-	return run.checkpoint(ctx, pending, func(current *PendingSetup) setupPhase {
-		return installing{Enrollment: current.enrollment(), Credential: credentialValue(credential)}
+	// Preserve a complete claim across shutdown before any request can
+	// activate it. Only the bounded local write outlives the caller.
+	claimed := &installationRecord{installTarget: pending.installTarget, EnrollmentID: approval.ID, Credential: credential(issued)}
+	handoff, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	_, err = run.dependencies.Store.Update(handoff, func(current *Snapshot) error {
+		if errors.Is(context.Cause(ctx), errGuestSelected) {
+			return context.Canceled
+		}
+		if current.relayRevision(claimed.RelayURL) != claimed.RelayRevision {
+			return ErrSettingsChanged
+		}
+		if current.installationFor(claimed.RelayURL) != nil || current.installations[claimed.OperationID] != nil || current.revocations[claimed.OperationID].OperationID != "" {
+			return ErrSetupSuperseded
+		}
+		// Another relay may have taken the last slot during browser approval.
+		// Capacity limits activation, not the durability of a valid claim.
+		if err := claimed.validate(); err != nil {
+			return err
+		}
+		current.trackInstallation(claimed)
+		return nil
 	})
+	return claimed, err
 }

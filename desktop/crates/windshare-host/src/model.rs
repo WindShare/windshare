@@ -33,6 +33,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub setup: Setup,
     #[serde(default)]
+    pub relay_recovery_revision: u64,
+    #[serde(default)]
     pub preferences: crate::RelayPreferences,
     pub account: Option<crate::AccountView>,
     #[serde(default)]
@@ -114,16 +116,6 @@ impl Operation {
         match &self.state {
             OperationState::Submitting => false,
             OperationState::Accepted(share) => share.is_ended(),
-            OperationState::Rejected(_) => true,
-        }
-    }
-
-    /// True once the operation has either published a live share link or ended,
-    /// after which it can never return to pre-link setup or recovery.
-    pub const fn left_setup_stage(&self) -> bool {
-        match &self.state {
-            OperationState::Submitting => false,
-            OperationState::Accepted(share) => share.left_setup_stage(),
             OperationState::Rejected(_) => true,
         }
     }
@@ -223,6 +215,7 @@ pub struct Model {
     pub sender_trace: SenderTrace,
     pub sender_trace_change: SenderTraceChange,
     pub setup: Setup,
+    pub relay_recovery_revision: u64,
     pub preferences: crate::RelayPreferences,
     pub account: Option<crate::AccountView>,
     pub receive_session: Option<ReceiveSession>,
@@ -248,6 +241,7 @@ impl Default for Model {
             sender_trace: SenderTrace::Unavailable,
             sender_trace_change: SenderTraceChange::Idle,
             setup: Setup::Idle,
+            relay_recovery_revision: 0,
             preferences: crate::RelayPreferences::default(),
             account: None,
             receive_session: None,
@@ -351,9 +345,7 @@ impl Model {
             return match &self.setup {
                 Setup::Finished { .. } => Some(crate::SetupSettlement::Finished),
                 Setup::Cancelled { .. } => Some(crate::SetupSettlement::Cancelled),
-                Setup::Failed { error, .. } if self.setup.is_settled() => {
-                    Some(crate::SetupSettlement::Failed(error))
-                }
+                Setup::Failed { error, .. } => Some(crate::SetupSettlement::Failed(error)),
                 _ => None,
             };
         }
@@ -444,27 +436,8 @@ impl Model {
             || self.receives.iter().any(ReceiveTransfer::is_active)
     }
 
-    fn operation_left_setup_stage(&self, operation_id: &str) -> bool {
-        !operation_id.is_empty()
-            && self
-                .operations
-                .iter()
-                .find(|operation| operation.id == operation_id)
-                .is_some_and(|operation| {
-                    operation.left_setup_stage() || self.stopping_operations.contains(&operation.id)
-                })
-    }
-
-    /// Returns the setup context while it still warrants UI attention: active
-    /// setup/cancellation work (even after its share ends), or a paused pairing
-    /// whose owning share still awaits a live link (including global Settings setups).
     pub fn live_setup(&self) -> Option<&crate::SetupContext> {
-        let context = self.setup.context()?;
-        if self.setup.has_active_work() {
-            return Some(context);
-        }
-        (self.setup.is_paused_pairing() && !self.operation_left_setup_stage(&context.operation_id))
-            .then_some(context)
+        self.setup.context().filter(|_| self.setup.busy())
     }
 
     pub fn unfinished_work(&self) -> UnfinishedWork {
@@ -475,7 +448,7 @@ impl Model {
         if self.has_active_receives() {
             bits |= UnfinishedWork::RECEIVES;
         }
-        if self.setup_pending() || self.setup.has_active_work() {
+        if self.setup_pending() || self.setup.busy() {
             bits |= UnfinishedWork::SETUP;
         }
         if self.account_busy() {
@@ -504,7 +477,7 @@ impl Model {
         }
         if matches!(
             &self.setup,
-            Setup::Finished { context, .. } | Setup::Cancelled { context } if context.id == setup_id
+            Setup::Finished { context, .. } | Setup::Cancelled { context, .. } if context.id == setup_id
         ) {
             return false;
         }
@@ -519,10 +492,7 @@ impl Model {
                 crate::SetupRequestKind::Configure | crate::SetupRequestKind::Guest
             );
         }
-        (self.setup.has_active_work()
-            || self.setup.is_paused_pairing()
-            || self.setup.can_retry_revocation())
-            && !matches!(self.setup, Setup::Cancelling { .. })
+        matches!(self.setup, Setup::Running { .. })
             && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }
 
@@ -561,6 +531,7 @@ impl Model {
         self.session_id = Some(snapshot.session_id);
         self.revision = snapshot.revision;
         self.setup = snapshot.setup;
+        self.relay_recovery_revision = snapshot.relay_recovery_revision;
         self.preferences = snapshot.preferences;
         self.account = snapshot.account;
         self.sender_trace = snapshot.sender_trace;
@@ -688,22 +659,11 @@ impl Model {
                         }
                         false
                     }
-                    (Setup::Finished { .. } | Setup::Cancelled { .. }, _)
-                    | (
-                        Setup::Running { .. } | Setup::Failed { .. } | Setup::CancelFailed { .. },
-                        crate::SetupRequestKind::Configure,
-                    ) => true,
-                    (setup, crate::SetupRequestKind::Cancel { acknowledged: true }) => {
-                        // CancelFailed / RetryCancel must release the request so the user can retry cleanup.
-                        matches!(
-                            setup,
-                            Setup::CancelFailed { .. }
-                                | Setup::Failed {
-                                    recovery: Some(crate::SetupRecovery::RetryCancel),
-                                    ..
-                                }
-                        ) || setup.is_settled()
-                    }
+                    (
+                        Setup::Finished { .. } | Setup::Cancelled { .. } | Setup::Failed { .. },
+                        _,
+                    )
+                    | (Setup::Running { .. }, crate::SetupRequestKind::Configure) => true,
                     (setup, crate::SetupRequestKind::Guest) => !setup.offers_guest(),
                     _ => false,
                 };

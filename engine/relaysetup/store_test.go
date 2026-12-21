@@ -1,12 +1,10 @@
 package relaysetup
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +13,7 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
-func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
+func TestInstallationRecordIsIndependentAndInvalidRecordsAreIgnored(t *testing.T) {
 	settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 	initial := prior()
 	if err := settings.Replace(initial.Config); err != nil {
@@ -23,8 +21,8 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 	}
 	before, _ := os.ReadFile(settings.Path)
 	store := FileStore{Settings: settings}
-	pending := expiredPending(time.Now())
-	if _, err := store.Update(t.Context(), func(snapshot *Snapshot) error { snapshot.seedPairing(pending); return nil }); err != nil {
+	pending := pendingCredential(time.Now()).onlyInstallation()
+	if _, err := store.Update(t.Context(), func(snapshot *Snapshot) error { snapshot.seedInstallation(pending); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(settings.Path)
@@ -41,62 +39,22 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot, err := store.Load()
-	if err != nil || snapshot.onlyPairing() == nil || snapshot.onlyPairing().OperationID != pending.OperationID ||
+	if err != nil || snapshot.onlyInstallation() == nil || snapshot.onlyInstallation().OperationID != pending.OperationID ||
 		snapshot.SettingsRevision() != imported.SettingsRevision() {
 		t.Fatal("import lost operation or settings", snapshot, err)
 	}
-	if snapshot.onlyPairing().RelayRevision == snapshot.relayRevision(pending.RelayURL) {
+	if snapshot.onlyInstallation().RelayRevision == snapshot.relayRevision(pending.RelayURL) {
 		t.Fatal("settings edits were excluded from revision")
 	}
 	if err := os.WriteFile(journal, []byte("broken checkpoint"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err = store.Load()
-	if err != nil || snapshot.onlyPairing() != nil || len(snapshot.isolated) != 1 || snapshot.isolated[0].Path != journal {
-		t.Fatal("corrupt checkpoint was not isolated", err, snapshot.isolated)
+	if err != nil || snapshot.onlyInstallation() != nil {
+		t.Fatal("corrupt installation was used", err)
 	}
 	if config, err := settings.Load(); err != nil || config.SettingsRevision() != imported.SettingsRevision() {
 		t.Fatal("workflow corruption blocked sharing settings", err)
-	}
-}
-
-func TestCheckpointDecoderRejectsIllegalStagePayloads(t *testing.T) {
-	pending := expiredPending(time.Now())
-	for _, stage := range []setupPhase{
-		requesting{}, pending.phase,
-		installing{Enrollment: pending.enrollment(), Credential: credential{ID: "credential", AccessKey: "key"}},
-	} {
-		value := pending.withPhase(stage)
-		encoded, err := json.Marshal(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var restored PendingSetup
-		if err := json.Unmarshal(encoded, &restored); err != nil || !reflect.DeepEqual(restored.phase, stage) {
-			t.Fatal("checkpoint did not round-trip", err)
-		}
-	}
-	encoded, _ := json.Marshal(pending)
-	var document checkpointDocument
-	if err := json.Unmarshal(encoded, &document); err != nil {
-		t.Fatal(err)
-	}
-	for _, input := range []struct{ stage, data string }{
-		{"installing", `{"enrollment":{}}`},
-		{"requesting", `{"credential":{"id":"credential","access_key":"key"}}`},
-		{"cancelling", `{"enrollment_id":"enrollment","credential":{"id":"credential","access_key":"key"}}`},
-		{"requesting", "null"},
-		{"unknown", "{}"},
-	} {
-		document.Stage, document.Data = input.stage, json.RawMessage(input.data)
-		data, _ := json.Marshal(document)
-		var result PendingSetup
-		if err := json.Unmarshal(data, &result); err == nil {
-			t.Fatalf("accepted invalid %s checkpoint", input.stage)
-		}
-	}
-	if _, err := relayconfig.Decode(strings.NewReader(`{"profiles":[],"pending_setup":{}}`)); err == nil {
-		t.Fatal("runtime state accepted as settings")
 	}
 }
 
@@ -182,40 +140,16 @@ func TestSetupStorePreservesEnvOriginOpAndWrapsTransactionFailures(t *testing.T)
 	}
 }
 
-func TestEnrollmentAndCheckpointRejectUnsafeUserCodes(t *testing.T) {
+func TestEnrollmentRejectsUnsafeUserCodes(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	base := expiredPending(now)
-
 	for _, valid := range []string{"ABCD-EFGH", "PAIR", "1234 5678"} {
-		approval := base.enrollment()
-		approval.UserCode = valid
-		encoded, err := json.Marshal(base.withPhase(awaiting{Enrollment: approval}))
-		if err != nil {
-			t.Fatalf("valid user_code %q rejected on marshal: %v", valid, err)
-		}
-		var restored PendingSetup
-		if err := json.Unmarshal(encoded, &restored); err != nil || restored.enrollment().UserCode != valid {
-			t.Fatalf("valid user_code %q rejected on unmarshal: %v", valid, err)
+		if !validUserCode(valid) {
+			t.Fatal(valid)
 		}
 	}
-
-	if _, err := json.Marshal(base.withPhase(awaiting{Enrollment: func() enrollment {
-		approval := base.enrollment()
-		approval.UserCode = string([]byte{0xff, 'A'})
-		return approval
-	}()})); err == nil {
-		t.Fatal("checkpoint marshal accepted invalid UTF-8 user_code")
+	if validUserCode(string([]byte{0xff})) {
+		t.Fatal("invalid UTF-8 code accepted")
 	}
-
-	rawCheckpoint, err := json.Marshal(base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc checkpointDocument
-	if err := json.Unmarshal(rawCheckpoint, &doc); err != nil {
-		t.Fatal(err)
-	}
-
 	invalidCodes := []string{
 		"",
 		"   ",
@@ -233,16 +167,6 @@ func TestEnrollmentAndCheckpointRejectUnsafeUserCodes(t *testing.T) {
 	}
 
 	for _, bad := range invalidCodes {
-		approval := base.enrollment()
-		approval.UserCode = bad
-		phaseBytes, _ := json.Marshal(awaiting{Enrollment: approval})
-		doc.Data = phaseBytes
-		payload, _ := json.Marshal(doc)
-		var restored PendingSetup
-		if err := json.Unmarshal(payload, &restored); err == nil {
-			t.Fatalf("checkpoint accepted invalid user_code %q", bad)
-		}
-
 		store := &memoryStore{saved: prior()}
 		service := New(Dependencies{
 			Store: store,

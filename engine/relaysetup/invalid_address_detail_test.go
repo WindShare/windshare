@@ -118,52 +118,39 @@ func TestDiscoveryRejectsMalformedRemoteRelayURLAsServerMismatch(t *testing.T) {
 func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(100, 0)
-	for _, test := range []struct {
-		name    string
-		pending *PendingSetup
-	}{
-		{name: "active pending", pending: func() *PendingSetup {
-			p := expiredPending(now)
-			setExpiry(p, now.Add(time.Minute).UnixMilli())
-			return p
-		}()},
-		{name: "expired pending", pending: expiredPending(now)},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			saved := prior()
-			saved.seedPairing(test.pending)
-			store := &memoryStore{saved: saved}
-			service := New(Dependencies{
-				Store: store,
-				Now:   func() time.Time { return now },
-				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
-					t.Errorf("unexpected network request %s", req.URL)
-					return nil, errors.New("unexpected request")
-				}),
-			})
-			for _, tc := range []struct {
-				req  Request
-				want error
-			}{
-				{Request{URL: "127.0.0.1:8484", Operation: AddProfile}, relayconfig.ErrRelayURL},
-				{Request{URL: "https://relay.example?x=1", Operation: AddProfile, Anonymous: true}, ErrDiscoveryQuery},
-				{Request{URL: "127.0.0.1:8484", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
-				{Request{URL: "https://relay.example:", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
-				{Request{URL: "https://relay.example:65536", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
-				{Request{URL: "https://relay.example/my team", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
-				{Request{URL: "https://relay.example?share_id=1", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
-			} {
-				_, err := service.Run(t.Context(), tc.req, nil)
-				if !errors.Is(err, tc.want) || errors.Is(err, ErrPendingSetup) {
-					t.Fatalf("Run(%+v) = %v, want %v without ErrPendingSetup", tc.req, err, tc.want)
-				}
-				if store.saved.onlyPairing() == nil || store.saved.onlyPairing().OperationID != test.pending.OperationID {
-					t.Fatalf("invalid request %+v mutated pending setup: %+v", tc.req, store.saved.onlyPairing())
-				}
-			}
+	t.Run("invalid addresses leave interrupted installation intact", func(t *testing.T) {
+		saved := pendingCredential(now)
+		pending := saved.onlyInstallation()
+		store := &memoryStore{saved: saved}
+		service := New(Dependencies{
+			Store: store,
+			Now:   func() time.Time { return now },
+			Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
+				t.Errorf("unexpected network request %s", req.URL)
+				return nil, errors.New("unexpected request")
+			}),
 		})
-	}
+		for _, tc := range []struct {
+			req  Request
+			want error
+		}{
+			{Request{URL: "127.0.0.1:8484", Operation: AddProfile}, relayconfig.ErrRelayURL},
+			{Request{URL: "https://relay.example?x=1", Operation: AddProfile, Anonymous: true}, ErrDiscoveryQuery},
+			{Request{URL: "127.0.0.1:8484", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
+			{Request{URL: "https://relay.example:", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
+			{Request{URL: "https://relay.example:65536", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
+			{Request{URL: "https://relay.example/my team", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
+			{Request{URL: "https://relay.example?share_id=1", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
+		} {
+			_, err := service.Run(t.Context(), tc.req, nil)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Run(%+v) = %v, want %v", tc.req, err, tc.want)
+			}
+			if store.saved.onlyInstallation() != pending {
+				t.Fatalf("invalid request %+v mutated pending setup: %+v", tc.req, store.saved.onlyInstallation())
+			}
+		}
+	})
 
 	store := &memoryStore{saved: prior()}
 	service := New(Dependencies{
@@ -245,7 +232,7 @@ func TestDiscoveryUsesCanonicalOriginAndClassifiesRequestUsageErrors(t *testing.
 			t.Fatalf("Run(%+v) = %v, want IsUsageError", req, err)
 		}
 	}
-	if !IsUsageError(ErrInvalidDeviceName) || IsUsageError(ErrPendingSetup) {
+	if !IsUsageError(ErrInvalidDeviceName) || IsUsageError(ErrSettingsChanged) {
 		t.Fatal("IsUsageError misclassified setup sentinels")
 	}
 }

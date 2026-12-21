@@ -10,30 +10,15 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-// workflow executes against one dependency set. Service owns admission and
-// cancellation; a Run scopes transaction observation to its own workflow.
-type workflow struct {
-	dependencies Dependencies
-}
-
-func (run *workflow) logIsolated(issues []RecordIssue, operationID string) {
-	for _, issue := range issues {
-		run.dependencies.Log.Warn("relay_setup_record_isolated", "operation_id", operationID,
-			"record", issue.Path, "reason", issue.Reason)
-	}
-}
-
-func (run *workflow) emit(progress func(Progress), event Progress) {
-	var source ApprovalSource
+func (run *Service) emit(progress func(Progress), event Progress) {
 	var login LoginStatus
 	if event.Approval != nil {
-		source = event.Approval.Source
 		if event.Approval.ServiceLogin != nil {
 			login = event.Approval.ServiceLogin.Status
 		}
 	}
 	run.dependencies.Log.Info("relay_setup", "stage", event.Stage, "operation_id", event.OperationID,
-		"enrollment_id", event.EnrollmentID, "approval_source", source, "service_login", login, "retry_after", event.RetryAfter,
+		"enrollment_id", event.EnrollmentID, "service_login", login, "retry_after", event.RetryAfter,
 		"polling_change", event.PollingChange, "approval_limit_notice", event.ApprovalLimitNotice)
 	if progress != nil {
 		progress(event)
@@ -42,8 +27,6 @@ func (run *workflow) emit(progress func(Progress), event Progress) {
 
 var (
 	errKeyAwaitingRevocation   = errors.New("this access key is pending revocation, choose a different key")
-	errReplacingWithClaimedKey = errors.New("choose a different access key or finish pairing this device")
-	errMissingReplacementKey   = errors.New("replacing a relay pairing requires an access key")
 	errUnknownOperation        = errors.New("unknown relay setup operation")
 	errGuestRequiresKeylessAdd = errors.New("guest access requires adding a relay without a key")
 )
@@ -54,17 +37,13 @@ func IsUsageError(err error) bool {
 	return errors.Is(err, ErrInvalidDeviceName) ||
 		errors.Is(err, ErrDiscoveryQuery) ||
 		errors.Is(err, errUnknownOperation) ||
-		errors.Is(err, errMissingReplacementKey) ||
-		errors.Is(err, errReplacingWithClaimedKey) ||
+		errors.Is(err, errInvalidDecision) ||
 		errors.Is(err, errKeyAwaitingRevocation) ||
 		errors.Is(err, errInvalidConsoleGrant) ||
 		errors.Is(err, errGuestRequiresKeylessAdd) ||
 		relayconfig.IsUsageError(err)
 }
 
-// validateSetupRequest checks static request invariants before acquiring
-// service locks or matching saved pending checkpoints, so a malformed URL never
-// masquerades as a different relay or mutates expired pending state.
 func validateSetupRequest(request Request) error {
 	if request.Operation != AddProfile && request.Operation != AuthorizeDevice {
 		return errUnknownOperation
@@ -72,8 +51,8 @@ func validateSetupRequest(request Request) error {
 	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
 		return errGuestRequiresKeylessAdd
 	}
-	if request.Replacement.target.OperationID != "" && request.AccessKey == "" {
-		return errMissingReplacementKey
+	if err := request.Installation.ValidateInstallation(request.AccessKey != "", request.Anonymous); err != nil {
+		return err
 	}
 	if request.AccessKey != "" {
 		return relayconfig.ValidateRelayURL(request.URL)
@@ -82,7 +61,7 @@ func validateSetupRequest(request Request) error {
 	return err
 }
 
-func (run *workflow) execute(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
+func (run *Service) execute(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -90,64 +69,65 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	if err != nil {
 		return Result{}, err
 	}
-	if request.Replacement.target.OperationID != "" {
-		return run.replacePairing(ctx, saved, request)
+	pending, err := request.target(saved)
+	if err != nil {
+		return Result{}, err
 	}
-	if pending := saved.PendingFor(request.URL); pending != nil {
-		switch {
-		case pending.validity(saved) == invalidatedByImport:
-			// Only a new key can replace a retired pairing in the same commit.
-			// Replaying a browser request must not silently start a new approval.
-			if request.AccessKey == "" {
-				return Result{}, run.retireInvalidated(ctx, pending, request)
-			}
-		case !request.Anonymous && pending.matches(request):
-			return run.resumeEnrollment(ctx, pending, request, progress)
-		default:
-			saved, err = run.releaseForReplacement(ctx, saved, pending, request)
-			if err != nil {
-				return Result{}, err
-			}
+	if request.Installation.Action == AbandonInstallation {
+		local, cancel := context.WithTimeout(ctx, cleanupTimeout)
+		defer cancel()
+		cleanup := &pairingCleanup{start: request.StartRevocations}
+		if saved.revocationStatus(request.URL) != RevocationClear {
+			cleanup.status = RevocationDeferred
 		}
+		err := run.abandon(local, pending, cleanup)
+		return Result{RelayURL: request.URL, Revocations: cleanup.finish()}, err
 	}
 	if request.AccessKey != "" {
-		profile := run.manualProfile(ctx, saved, request)
-		return run.install(ctx, saved, profile, relayconfig.Config.ReplaceIdentity)
+		return run.install(ctx, saved, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)
 	}
-	if work, ok := saved.revocationFor(request.URL); ok {
-		if err := request.checkSavedConsole(work.claimAuthority); err != nil {
+	if request.Anonymous {
+		return run.installGuest(ctx, saved, request.URL)
+	}
+	if pending != nil {
+		if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
 			return Result{}, err
 		}
-		if err := run.revoke(ctx, saved, work); err != nil {
-			return Result{}, err
+		if request.Installation.Action != RestartInstallation {
+			return run.resume(ctx, pending, request, progress)
 		}
-		// A replay after cancellation must never launch a replacement approval.
-		return Result{}, ErrSetupSuperseded
 	}
 	discovery, err := run.discover(ctx, request.URL)
 	if err != nil {
 		return Result{}, err
 	}
-	if request.Anonymous && discovery.Access != "open" {
-		return Result{}, errors.New("relay does not permit guest access")
-	}
-	if discovery.needsEnrollment(request) {
+	if discovery.needsEnrollment(request) || request.Installation.Action == RestartInstallation {
 		return run.startEnrollment(ctx, saved, request, discovery, progress)
 	}
-	candidate := relayprofile.Candidate{PublicURL: discovery.RelayURL, Node: discovery.Node, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend}
-	update := relayconfig.Config.RefreshMetadata
-	if request.Anonymous {
-		update = relayconfig.Config.ReplaceIdentity
+	return run.install(ctx, saved, discovery.profile(), relayconfig.Config.RefreshMetadata)
+}
+
+func (d discovery) profile() relayprofile.Candidate {
+	return relayprofile.Candidate{PublicURL: d.RelayURL, Node: d.Node, ConsoleURL: d.ConsoleURL, ManagedTurn: d.ManagedTurn, OfferedFrontend: d.OfferedFrontend}
+}
+
+func (run *Service) installGuest(ctx context.Context, observed Snapshot, address string) (Result, error) {
+	// Public access can change while the browser is open. Refresh the relay's
+	// capabilities without adopting newer local settings as user consent.
+	discovery, err := run.discover(ctx, address)
+	if err != nil {
+		return Result{}, err
 	}
-	return run.install(ctx, saved, candidate, update)
+	if discovery.Access != "open" {
+		return Result{}, errors.New("relay does not permit guest access")
+	}
+	return run.install(ctx, observed, discovery.profile(), relayconfig.Config.ReplaceIdentity)
 }
 
 // A native owner's address-only setup must not silently become a guest
 // installation just because the advertised console was rejected.
 func (d discovery) needsEnrollment(request Request) bool {
 	switch {
-	case request.Anonymous:
-		return false
 	case request.Operation == AuthorizeDevice, request.TrustedConsoleOrigin != "", d.Access != "open":
 		return true
 	default:
@@ -155,47 +135,7 @@ func (d discovery) needsEnrollment(request Request) bool {
 	}
 }
 
-// Reap interrupted approvals when adding a relay. An installation may
-// already be active remotely, even after the original browser deadline.
-func (s *Snapshot) expireApprovals(now time.Time) {
-	for id, pending := range s.pairings {
-		if phase, ok := pending.phase.(awaiting); ok && now.UnixMilli() >= phase.Enrollment.ExpiresAt {
-			delete(s.pairings, id)
-		}
-	}
-}
-
-func (run *workflow) releaseForReplacement(ctx context.Context, saved Snapshot, pending *PendingSetup, request Request) (Snapshot, error) {
-	// Interrupted approvals can expire with no client running. Reap them
-	// before deciding whether an offline key import needs an explicit switch.
-	if approval, ok := pending.phase.(awaiting); ok && run.dependencies.Now().UnixMilli() >= approval.Enrollment.ExpiresAt {
-		saved, err := run.clearPending(ctx, pending)
-		if err == nil {
-			run.emit(nil, Progress{Stage: "expired", OperationID: pending.OperationID, EnrollmentID: approval.Enrollment.ID})
-		}
-		return saved, err
-	}
-	if request.AccessKey != "" {
-		if validity := pending.validity(saved); validity != invalidatedByImport {
-			return Snapshot{}, &SetupError{Recovery: Recovery{
-				Action:          RecoveryReplace,
-				RelayURL:        request.URL,
-				SettingsChanged: validity == profileConflict,
-				PairingReceipt:  pending.receipt(),
-				revision:        saved.relayRevision(pending.RelayURL),
-			}, cause: ErrPendingSetup}
-		}
-	}
-	if !request.Anonymous || !pending.matches(request) || !pending.GuestAvailable {
-		return Snapshot{}, ErrPendingSetup
-	}
-	if err := run.cancelPending(ctx, pending); err != nil {
-		return Snapshot{}, err
-	}
-	return run.dependencies.Store.Load()
-}
-
-func (run *workflow) manualProfile(ctx context.Context, saved Snapshot, request Request) relayprofile.Candidate {
+func (run *Service) manualProfile(ctx context.Context, saved Snapshot, request Request) relayprofile.Candidate {
 	profile := saved.CredentialProfile(request.URL, request.AccessKey)
 	// Manual credentials also work with offline relays. Discovery is public
 	// and bounded so an unavailable console cannot prevent installation.
@@ -212,7 +152,7 @@ func (run *workflow) manualProfile(ctx context.Context, saved Snapshot, request 
 	return profile
 }
 
-func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, request Request, discovery discovery, progress func(Progress)) (Result, error) {
+func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request Request, discovery discovery, progress func(Progress)) (Result, error) {
 	if discovery.consoleErr != nil {
 		return Result{}, discovery.consoleErr
 	}
@@ -233,13 +173,21 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 	if _, err := io.ReadFull(run.dependencies.Random, operation); err != nil {
 		return Result{}, err
 	}
-	pending := &PendingSetup{
-		RelayRevision: saved.relayRevision(discovery.RelayURL), OperationID: encode(operation), Node: discovery.Node, GuestAvailable: discovery.Access == "open" && request.Operation == AddProfile, PublicRelay: discovery.PublicRelay,
-		RelayConstraint: discovery.relayConstraint, RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
-		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName, ClaimSecret: encode(secret), Operation: request.Operation, phase: requesting{}}
+	pending := &browserPairing{
+		installTarget: installTarget{
+			claimAuthority: claimAuthority{
+				OperationID: encode(operation), ClaimSecret: encode(secret),
+				RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, RelayConstraint: discovery.relayConstraint,
+			},
+			RelayRevision: saved.relayRevision(discovery.RelayURL), Node: discovery.Node, PublicRelay: discovery.PublicRelay,
+			ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
+		},
+		GuestAvailable:   discovery.Access == "open" && request.Operation == AddProfile,
+		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName,
+	}
 
 	// Check capacity before asking the user to approve a new destination.
-	if _, err := saved.ReplaceIdentity(pending.profile("")); err != nil {
+	if _, err := saved.ReplaceIdentity(pending.profile(credential{})); err != nil {
 		return Result{}, err
 	}
 	// Wait outside the store transaction. The revision check below fences a
@@ -247,26 +195,52 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 	if err := run.authorizeConsole(ctx, saved, pending, request); err != nil {
 		return Result{}, err
 	}
-	// Persist the claimant before the first POST so a lost response can recover by digest.
-	_, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if current.PendingFor(pending.RelayURL) != nil {
-			return ErrPendingSetup
-		}
-		if work, exists := current.revocationFor(pending.RelayURL); exists {
-			return work.failure(ErrSetupSuperseded)
-		}
-		if _, exists := current.revocations[pending.OperationID]; exists || current.pairings[pending.OperationID] != nil {
-			return ErrSetupSuperseded
-		}
-		if current.SettingsRevision() != saved.SettingsRevision() || current.importID != saved.importID {
-			return errSettingsChangedBeforePending
-		}
-		current.expireApprovals(run.dependencies.Now())
-		current.trackPairing(pending)
-		return nil
-	})
+	current, err := run.prepareEnrollment(ctx, saved, request, pending)
 	if err != nil {
 		return Result{}, err
 	}
-	return run.enroll(ctx, pending, ApprovalNew, progress)
+	if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
+		return Result{}, ErrSettingsChanged
+	}
+	if current.HasPendingInstallation(pending.RelayURL) {
+		return Result{}, ErrSetupSuperseded
+	}
+
+	// A retired key can occupy the last device slot. Give revocation the
+	// browser approval window, without making it a prerequisite for pairing.
+	cleanup := run.releaseSlots(ctx, current, request, pending.ConsoleURL)
+	result, err := run.enroll(ctx, pending, cleanup, progress)
+	status := cleanup.finish()
+	if errors.Is(err, errGuestSelected) {
+		result, err = run.installGuest(ctx, current, pending.RelayURL)
+		run.dependencies.Log.Info("relay_guest_switch", "operation_id", pending.OperationID,
+			"enrollment_id", pending.Enrollment.ID, "settings_changed", errors.Is(err, ErrSettingsChanged), "error", err)
+	}
+	if status != RevocationClear {
+		result.Revocations = status
+	}
+	return result, err
+}
+
+func (run *Service) prepareEnrollment(ctx context.Context, saved Snapshot, request Request, pending *browserPairing) (Snapshot, error) {
+	if request.Installation.Action != RestartInstallation && saved.revocationStatus(request.URL) == RevocationClear {
+		return run.dependencies.Store.Load()
+	}
+	// An import during discovery may have adopted a retired key. Discard
+	// obsolete receipts locally even when the import supersedes this pairing.
+	return run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+		for id, work := range current.revocations {
+			if sameRelay(work.RelayURL, request.URL) && work.inUse(*current) {
+				delete(current.revocations, id)
+			}
+		}
+		if request.Installation.Action != RestartInstallation {
+			return nil
+		}
+		// Keep the installation until the replacement destination is accepted.
+		if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
+			return ErrSettingsChanged
+		}
+		return current.retire(saved.installationFor(request.URL))
+	})
 }

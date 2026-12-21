@@ -104,7 +104,7 @@ func TestRelayCommandsInstallThroughEngineWithoutAdministratorAuthority(t *testi
 
 func TestRelayHelpCompletesBeforeOperation(t *testing.T) {
 	const relayURL = "https://relay.example"
-	for _, operation := range []string{"add", "onboard", "cancel"} {
+	for _, operation := range []string{"add", "onboard", "cancel", "cleanup"} {
 		for _, help := range []string{"-h", "-help", "--help"} {
 			for _, args := range [][]string{
 				{operation, help},
@@ -199,7 +199,7 @@ func TestRelayCancelWithNothingPendingIsAUsageError(t *testing.T) {
 	}
 }
 
-func TestInterruptedRelaySetupHintMatchesWhatWasSaved(t *testing.T) {
+func TestInterruptedRelayApprovalIsDismissedWithoutSavedState(t *testing.T) {
 	const relayURL = "https://relay.example"
 	for _, scenario := range []string{"discovery", "approval"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -250,22 +250,11 @@ func TestInterruptedRelaySetupHintMatchesWhatWasSaved(t *testing.T) {
 				t.Fatal("interruption feedback reacquired configuration storage")
 			}
 			cancelCommand := "wind relay cancel " + relayURL
-			if strings.Contains(stderr.String(), cancelCommand) != (scenario == "approval") {
-				t.Fatalf("cancellation guidance does not match saved progress: %q", stderr.String())
+			if strings.Contains(stderr.String(), cancelCommand) || cancelled.Load() != (scenario == "approval") {
+				t.Fatalf("interruption %s: %s", scenario, stderr.String())
 			}
-			if scenario != "approval" {
-				return
-			}
-			// Explicit cancellation is a new operation with its own storage access.
-			app.engineConfig.RelaySetup.Store = store.Store
-			stderr.Reset()
-			if code := app.Run(t.Context(), []string{"relay", "cancel", "relay.example:443"}); code != ExitUsage ||
-				!strings.Contains(stderr.String(), relayconfig.ErrRelayURL.Error()) || cancelled.Load() {
-				t.Fatalf("invalid cancel target: exit=%d cancelled=%v stderr=%q", code, cancelled.Load(), stderr.String())
-			}
-			stderr.Reset()
-			if code := app.Run(t.Context(), []string{"relay", "cancel", relayURL}); code != ExitOK || !cancelled.Load() {
-				t.Fatalf("following the hint: exit=%d cancelled=%v stderr=%q", code, cancelled.Load(), stderr.String())
+			if saved, err := store.Store.Load(); err != nil || saved.HasPendingInstallation(relayURL) {
+				t.Fatal("saved a browser request", err)
 			}
 		})
 	}
@@ -557,7 +546,7 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 		t.Fatalf("guest switch cancellations=%d stdout=%q", cancellations.Load(), pStdout.String())
 	}
 	afterSwitch, err := (relaysetup.FileStore{Settings: pendingStore}).Load()
-	if err != nil || afterSwitch.PendingFor(relayURL) != nil || len(afterSwitch.Profiles) != 1 || afterSwitch.Profiles[0].AccessKey != "" || afterSwitch.Profiles[0].Role != "" {
+	if err != nil || afterSwitch.HasPendingInstallation(relayURL) || len(afterSwitch.Profiles) != 1 || afterSwitch.Profiles[0].AccessKey != "" || afterSwitch.Profiles[0].Role != "" {
 		t.Fatalf("state after guest switch = (%+v, %v)", afterSwitch, err)
 	}
 
@@ -854,7 +843,7 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			now := time.Unix(1_700_000_000, 0)
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx := t.Context()
 			setupServer := httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 				var resp any
 				switch request.URL.Path {
@@ -871,10 +860,7 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 				case "/api/enrollments/claim":
 					resp = map[string]any{"credential_id": "device", "access_key": "installing-key"}
 				case "/api/enrollments/installed":
-					// Only a possibly activated credential makes remote failure actionable.
-					cancel()
-					writer.WriteHeader(http.StatusServiceUnavailable)
-					return
+					resp = "lost installation response"
 				default:
 					t.Errorf("unexpected endpoint %s", request.URL.Path)
 					writer.WriteHeader(http.StatusNotFound)
@@ -905,10 +891,30 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			diagnostic := test.wantErr
 			output := stderr.String()
 			if stdout.Len() != 0 || strings.Count(output, "relay cancel: ") != 1 ||
-				!strings.Contains(output, diagnostic) || !strings.Contains(output, "wind relay cancel "+relayURL) {
+				!strings.Contains(output, diagnostic) || !strings.Contains(output, "wind relay cleanup "+relayURL) {
 				t.Fatalf("stdout=%q stderr=%q, want one failure with %q and a retry command", stdout.String(), output, diagnostic)
 			}
 		})
+	}
+}
+
+func TestRelayCleanupReportsUnreadableReceipts(t *testing.T) {
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+	dir := filepath.Join(store.Path+".state", "setup")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "damaged.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
+		Store: relaysetup.FileStore{Settings: store},
+	}}}
+	t.Cleanup(app.closeTerminalOutput)
+	code := app.runRelay(t.Context(), []string{"cleanup", "https://private.example"})
+	if code != ExitFailure || stdout.Len() != 0 || !strings.Contains(stderr.String(), relaysetup.ErrDamagedRecord.Error()) {
+		t.Fatalf("cleanup exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
 
