@@ -81,7 +81,7 @@ func TestMalformedProxyOnlyBlocksMatchingRequests(t *testing.T) {
 func TestEnvironmentProxyPrecedence(t *testing.T) {
 	env := map[string]string{
 		"HTTP_PROXY": "http://", "HTTPS_PROXY": "https://proxy.example:8443", "https_proxy": "http://",
-		"NO_PROXY": "other.example", "no_proxy": "*", "REQUEST_METHOD": "GET",
+		"ALL_PROXY": "socks5://localhost:1080", "NO_PROXY": "other.example", "no_proxy": "*", "REQUEST_METHOD": "GET",
 	}
 	network := Network{proxy: environmentProxy(func(key string) string { return env[key] })}
 	proxy, err := network.proxyFor(httptest.NewRequest(http.MethodGet, "https://relay.example", nil))

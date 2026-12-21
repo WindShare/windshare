@@ -120,7 +120,7 @@ impl Language {
         if self == Self::SimplifiedChinese {
             match failure.code.as_str() {
                 "setup_console_origin" => return "请使用公网 HTTPS 控制台，或与中转同源的局域网控制台。本机回环地址可以使用不同端口，但协议须一致。".into(),
-                "setup_console_address" => return "此控制台需要公网 HTTPS 地址。请检查网络。".into(),
+                "setup_console_address" => return "直连控制台时未解析到公网 IP。请检查 DNS 或代理设置。".into(),
                 "setup_credential_capacity" => return "此中转的凭据已满，请联系节点所有者或使用其他中转。".into(),
                 "setup_account_credential_capacity" => return "此中转的账号设备名额已满。请在节点所有者腾出名额后继续安装，或使用其他中转。".into(),
                 "setup_access_denied" => return "中转拒绝了访问。请在控制台确认此设备是否已获授权。".into(),

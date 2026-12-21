@@ -161,22 +161,23 @@ func TestSeparateConsoleFollowsProxyAfterConsent(t *testing.T) {
 func TestSeparateConsoleSwitchesBetweenDirectAndProxy(t *testing.T) {
 	const relay, console = "https://relay.example", "https://console.example"
 	now := time.Unix(100, 0)
-	proxy := &url.URL{Scheme: "http", Host: "127.0.0.1:8080"}
+	const fallback = "socks5://127.0.0.1:1080"
+	env := map[string]string{
+		"HTTP_PROXY": "http://127.0.0.1:8080", "ALL_PROXY": fallback, "NO_PROXY": "console.example",
+	}
+	getenv := func(name string) string { return env[name] }
 	store := &memoryStore{saved: prior()}
-	proxyConsole := false
 	prompts, directPosts, proxiedPosts := 0, 0, 0
 	lost := errors.New("lost response")
 	deps := Dependencies{
 		Store: store,
 		Now:   func() time.Time { return now },
 		Network: Network{
-			proxy: func(r *http.Request) (*url.URL, error) {
-				if r.URL.Host == "console.example" && !proxyConsole {
-					return nil, nil
-				}
-				return proxy, nil
-			},
+			proxy: environmentProxy(getenv),
 			client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+				if proxy, err := selectedProxy(r); err != nil || proxy == nil || proxy.String() != fallback {
+					t.Fatalf("expected ALL_PROXY for %s, got %v, %v", r.URL.Host, proxy, err)
+				}
 				if r.Method == http.MethodGet && r.URL.Host == "relay.example" {
 					return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: console})
 				}
@@ -213,7 +214,8 @@ func TestSeparateConsoleSwitchesBetweenDirectAndProxy(t *testing.T) {
 		t.Fatal("direct NO_PROXY console did not use PublicHTTP", err, prompts, directPosts, proxiedPosts)
 	}
 	// A fresh enrollment asks again before using the newly configured proxy.
-	proxyConsole = true
+	delete(env, "NO_PROXY")
+	deps.Network.proxy = environmentProxy(getenv)
 	result, err := New(deps).Run(t.Context(), req, nil)
 	if err != nil || result.CredentialID != "id" || prompts != 2 || directPosts != 1 || proxiedPosts != 3 || store.saved.onlyInstallation() != nil {
 		t.Fatal("resumed pairing did not switch to proxy", err, result.CredentialID, prompts, directPosts, proxiedPosts)

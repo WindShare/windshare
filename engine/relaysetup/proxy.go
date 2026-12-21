@@ -105,7 +105,13 @@ func environmentProxy(getenv func(string) string) func(*http.Request) (*url.URL,
 	value := func(name string) string {
 		return cmp.Or(getenv(name), getenv(strings.ToLower(name)))
 	}
-	addresses := map[string]string{"http": value("HTTP_PROXY"), "https": value("HTTPS_PROXY")}
+	// A proxy can supply DNS for hosts that only resolve to synthetic addresses
+	// locally. Apply the fallback before routing so NO_PROXY still governs each host.
+	fallback := value("ALL_PROXY")
+	addresses := map[string]string{
+		"http":  cmp.Or(value("HTTP_PROXY"), fallback),
+		"https": cmp.Or(value("HTTPS_PROXY"), fallback),
+	}
 
 	// httpproxy silently drops some malformed proxies and reparses others
 	// with a different host. Give it a fixed URL solely to match exclusions.
