@@ -368,9 +368,25 @@ func (result gatewayResult) constrainsCreation() bool {
 	return result.Outstanding != nil || result.Conflict != nil
 }
 
+// Evidence restricts when another write is safe. The operation that failed
+// determines which recovery budget to charge, even when no evidence remains.
+func (a *Authority) retainConstraints(key resourceKey, result gatewayResult, now time.Time, event *Event) bool {
+	if !result.constrainsCreation() || a.closed || key.endpoint.Generation <= a.retiredThrough {
+		return false
+	}
+	if result.Router.Server.IsValid() {
+		event.GatewayID = result.Router.Server.String()
+	}
+	event.Kind, event.CreationHold = a.holds.recordConstraints(key, result.routers(), now, a.config.LeaseTTL, result.LeaseResult)
+	return true
+}
+
 // Only terminal failures consume a candidate. A canceled read can be retried
 // by a surviving owner, but cancellation cannot resolve an uncertain write.
 func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gatewayResult, now time.Time) Event {
+	if result.oldGateway != nil {
+		return a.failRenewal(key, r, result, now)
+	}
 	candidate := result.gateway
 	constrained := result.constrainsCreation()
 	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, Error: result.Err}
@@ -378,12 +394,6 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 		event.GatewayID = candidate.router.String()
 	}
 	switch {
-	case result.oldGateway != nil:
-		event = r.failRenewal(result, now, a.config.OperationTimeout)
-		if r.gateway != nil {
-			// Retries against a live handle never spend reallocation attempts.
-			return event
-		}
 	case r.refreshPending:
 		r.creation.reset()
 		r.refreshPending = false
@@ -395,16 +405,11 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 	if result.batch.allDeferred() {
 		event.Kind = "lease-creation-deferred"
 	}
-	if constrained && !a.closed && key.endpoint.Generation > a.retiredThrough {
-		group := result.routers()
-		if result.Router.Server.IsValid() {
-			event.GatewayID = result.Router.Server.String()
-		}
-		event.Kind, event.CreationHold = a.holds.recordConstraints(key, group, now, r.request.Lifetime, result.LeaseResult)
-		budget := r.groupRecovery(group)
-		delay := budget.recordFailure(now)
+	if a.retainConstraints(key, result, now, &event) {
+		budget := r.groupRecovery(result.routers())
+		delay := budget.recordCreationFailure(now)
 		if budget.exhausted() {
-			event.Kind = "lease-mapping-recovery-exhausted"
+			event.Kind = recoveryExhaustedEvent
 		} else if event.CreationHold > 0 && delay > event.CreationHold {
 			event.RetryAfter = delay
 		}

@@ -49,19 +49,11 @@ func (t *leaseTerm) backoff(now time.Time) time.Duration {
 	return 0
 }
 
-// Count one failed term, regardless of the number of in-term retries.
 func (a *Authority) expireRenewal(key resourceKey, r *resource, now time.Time) Event {
-	event := Event{
+	return r.endFailedTerm(r.term.pending.routers, Event{
 		Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: r.lease.GatewayID,
 		CreationHold: a.preserveRenewal(key, r, now),
-	}
-	budget := r.groupRecovery(r.term.pending.routers)
-	budget.expiredTerms++
-	if budget.exhausted() {
-		event.Kind = "lease-mapping-recovery-exhausted"
-	}
-	r.forgetLease()
-	return event
+	})
 }
 
 // Caller holds a.mu. A delayed maintenance pass cannot restart the hold.
@@ -74,21 +66,29 @@ func (a *Authority) preserveRenewal(key resourceKey, r *resource, now time.Time)
 	return max(0, hold.expires.Sub(now))
 }
 
-func (r *resource) forgetLease() {
+// Retiring the handle is the single charge point, whether a renewal
+// proved loss immediately or remained unresolved through expiry.
+func (r *resource) endFailedTerm(group RouterGroup, event Event) Event {
+	budget := r.groupRecovery(group)
+	budget.failedTerms++
+	if budget.exhausted() {
+		event.Kind = recoveryExhaustedEvent
+	}
 	r.gateway = nil
 	r.lease = Lease{}
 	r.term = leaseTerm{}
 	r.creation.reset()
 	r.refreshPending = false
+	return event
 }
 
-// Caller holds a.mu. A transient failure cannot erase evidence of an
-// ambiguous reply. Only a confirmed new term resets the retry budget.
-func (r *resource) failRenewal(result gatewayResult, now time.Time, timeout time.Duration) Event {
-	event := Event{Kind: "lease-failed", Endpoint: r.request.Endpoint, Scope: r.request.Scope, GatewayID: r.lease.GatewayID, Error: result.Err}
+// A transient failure cannot erase evidence of an ambiguous reply.
+// Retries against a live handle never spend reinstallation attempts.
+func (a *Authority) failRenewal(key resourceKey, r *resource, result gatewayResult, now time.Time) Event {
+	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, GatewayID: r.lease.GatewayID, Error: result.Err}
 	if result.Status == LeaseLost {
-		r.forgetLease()
-		return event
+		a.retainConstraints(key, result, now, &event)
+		return r.endFailedTerm(result.routers(), event)
 	}
 	if evidence := result.renewalEvidence(); evidence != nil {
 		hold := evidence.hold(now, r.request.Lifetime)
@@ -103,7 +103,7 @@ func (r *resource) failRenewal(result gatewayResult, now time.Time, timeout time
 			event.Kind = "lease-renewal-backoff"
 		}
 	} else {
-		r.term.renewAt = now.Add(timeout)
+		r.term.renewAt = now.Add(a.config.OperationTimeout)
 	}
 	return event
 }

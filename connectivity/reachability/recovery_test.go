@@ -86,18 +86,18 @@ func TestRecoveryBudgetFollowsRouterAliases(t *testing.T) {
 	var active resource
 	// A DHCP response can reveal that two previously separate addresses
 	// identify the same router after one already used its retry allowance.
-	active.recoveryFor(first).recordFailure(now)
+	active.recoveryFor(first).recordCreationFailure(now)
 	for range maxMappingRetries {
-		active.recoveryFor(second).recordFailure(now)
+		active.recoveryFor(second).recordCreationFailure(now)
 	}
-	active.recoveryFor(independent).recordFailure(now)
+	active.recoveryFor(independent).recordCreationFailure(now)
 	group := RouterGroup{first, second}
-	active.groupRecovery(group).recordFailure(now)
+	active.groupRecovery(group).recordCreationFailure(now)
 	if !active.recoveryFor(first).exhausted() || !active.recoveryFor(second).exhausted() || active.recoveryFor(independent).exhausted() {
 		t.Fatal("new aliases reset recovery or affected an independent router")
 	}
 	active.restoreRecovery(group)
-	if active.recoveryFor(first).unresolvedWrites != 0 || active.recoveryFor(second).unresolvedWrites != 0 || active.recoveryFor(independent).unresolvedWrites != 1 {
+	if active.recoveryFor(first).failedCreations != 0 || active.recoveryFor(second).failedCreations != 0 || active.recoveryFor(independent).failedCreations != 1 {
 		t.Fatal("grant reset the wrong recovery budgets")
 	}
 }

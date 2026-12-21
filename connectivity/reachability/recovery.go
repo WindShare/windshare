@@ -6,9 +6,10 @@ import (
 )
 
 const (
-	maxMappingRetries     = 4
-	maxHistoryChecks      = 2
-	initialMappingBackoff = 10 * time.Second
+	recoveryExhaustedEvent = "lease-mapping-recovery-exhausted"
+	maxMappingRetries      = 4
+	maxHistoryChecks       = 2
+	initialMappingBackoff  = 10 * time.Second
 )
 
 // Recovery belongs to one resource and router. Catalog refreshes can replace
@@ -16,11 +17,11 @@ const (
 // failed write. A confirmed creation resets failed writes, but only a
 // confirmed renewal breaks a cycle of successful installs that never renew.
 type mappingRecovery struct {
-	unresolvedWrites int
-	expiredTerms     int
-	retryAt          time.Time
-	checkedMapping   bool
-	historyChecks    int
+	failedCreations int
+	failedTerms     int
+	retryAt         time.Time
+	checkedMapping  bool
+	historyChecks   int
 }
 
 func (r *resource) recoveryFor(router netip.Addr) *mappingRecovery {
@@ -39,8 +40,8 @@ func (r *resource) groupRecovery(group RouterGroup) *mappingRecovery {
 	budget := r.recoveryFor(group[0].Unmap())
 	for _, addr := range group[1:] {
 		if previous := r.recovery[addr.Unmap()]; previous != nil && previous != budget {
-			budget.unresolvedWrites = max(budget.unresolvedWrites, previous.unresolvedWrites)
-			budget.expiredTerms = max(budget.expiredTerms, previous.expiredTerms)
+			budget.failedCreations = max(budget.failedCreations, previous.failedCreations)
+			budget.failedTerms = max(budget.failedTerms, previous.failedTerms)
 			budget.historyChecks = max(budget.historyChecks, previous.historyChecks)
 			budget.checkedMapping = budget.checkedMapping || previous.checkedMapping
 		}
@@ -58,20 +59,20 @@ func (r *resource) restoreRecovery(group RouterGroup) {
 }
 
 func (r *resource) restoreCreation(group RouterGroup) {
-	var expired int
+	var failedTerms int
 	for _, addr := range group {
 		if b := r.recovery[addr.Unmap()]; b != nil {
-			expired = max(expired, b.expiredTerms)
+			failedTerms = max(failedTerms, b.failedTerms)
 		}
 	}
 	r.restoreRecovery(group)
-	if expired > 0 {
-		r.groupRecovery(group).expiredTerms = expired
+	if failedTerms > 0 {
+		r.groupRecovery(group).failedTerms = failedTerms
 	}
 }
 
 func (b *mappingRecovery) exhausted() bool {
-	return b.unresolvedWrites > maxMappingRetries || b.expiredTerms > maxMappingRetries
+	return b.failedCreations > maxMappingRetries || b.failedTerms > maxMappingRetries
 }
 
 func (b *mappingRecovery) blocked(now time.Time) bool {
@@ -81,12 +82,12 @@ func (b *mappingRecovery) blocked(now time.Time) bool {
 // The first retry can run as soon as the previous rule is gone. Spread
 // subsequent chances across a transient outage even on short-lived rules.
 // The evidence hold remains an independent lower bound on every write.
-func (b *mappingRecovery) recordFailure(now time.Time) time.Duration {
-	b.unresolvedWrites++
-	if b.unresolvedWrites == 1 || b.exhausted() {
+func (b *mappingRecovery) recordCreationFailure(now time.Time) time.Duration {
+	b.failedCreations++
+	if b.failedCreations == 1 || b.exhausted() {
 		return 0
 	}
-	delay := initialMappingBackoff << (b.unresolvedWrites - 2)
+	delay := initialMappingBackoff << (b.failedCreations - 2)
 	b.retryAt = now.Add(delay)
 	return delay
 }

@@ -317,7 +317,7 @@ func TestHistoryCheckRespectsWriteRecoveryBudget(t *testing.T) {
 			a.Reconcile(t.Context(), nil)
 			budget := a.resources[resourceKey{endpoint: d.Endpoint}].recoveryFor(g.router)
 			for range tc.failures {
-				budget.recordFailure(now)
+				budget.recordCreationFailure(now)
 			}
 			now = now.Add(DefaultHeadStart)
 			a.Reconcile(t.Context(), nil)

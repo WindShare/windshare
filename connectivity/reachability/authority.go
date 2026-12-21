@@ -353,7 +353,10 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 	result.interrupted = operation.Err() == context.Canceled
 	if result.Status == LeaseGranted && !validLease(result.Lease, a.config.LeaseTTL) {
 		a.deleteLease(operation, &resource{request: r.request, gateway: gateway, lease: result.Lease})
-		result.LeaseResult = Lost(errors.Join(ErrInvalidResponse, ErrLeaseLost))
+		// An invalid grant can still identify the server whose term failed.
+		lost := Lost(errors.Join(ErrInvalidResponse, ErrLeaseLost))
+		lost.Router = result.Router
+		result.LeaseResult = lost
 	}
 	return result
 }

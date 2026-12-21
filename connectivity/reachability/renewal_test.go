@@ -98,34 +98,56 @@ func TestUnconfirmedRenewalShortTerm(t *testing.T) {
 	}
 }
 
-func TestUnconfirmedRenewalBoundsReinstallations(t *testing.T) {
-	const lifetime = 4 * time.Second
-	for _, recoverOnce := range []bool{false, true} {
-		now := time.Unix(100, 0)
-		g := &routedGateway{router: netip.MustParseAddr("192.168.1.1")}
-		g.renew = func(_ context.Context, req Request, _ Lease) LeaseResult {
-			if recoverOnce && g.renews == maxMappingRetries+1 {
-				return Granted(testLease(req))
+func TestFailedRenewalTermsBoundReinstallations(t *testing.T) {
+	// Only one attempt fits per term, so each outcome represents a distinct lease.
+	const lifetime = 2 * initialRenewalBackoff
+	expiry := LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}
+	unresolved := UnresolvedWrite(MappingEvidence{Source: UnknownWrite}, ErrInvalidResponse)
+	absent := Lost(ErrLeaseLost)
+	for _, tc := range []struct {
+		name        string
+		failures    []LeaseResult
+		recoverOnce bool
+	}{
+		{"expired", []LeaseResult{expiry}, false},
+		{"lost with possible write", []LeaseResult{unresolved}, false},
+		{"confirmed absent", []LeaseResult{absent}, false},
+		{"alternating", []LeaseResult{unresolved, expiry, absent}, false},
+		{"renewed after expiry", []LeaseResult{expiry}, true},
+		{"renewed after mixed failures", []LeaseResult{expiry, absent, unresolved}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			g := &routedGateway{router: netip.MustParseAddr("192.168.1.1")}
+			g.renew = func(_ context.Context, req Request, _ Lease) LeaseResult {
+				if tc.recoverOnce && g.renews == maxMappingRetries+1 {
+					return Granted(testLease(req))
+				}
+				return tc.failures[(g.renews-1)%len(tc.failures)]
 			}
-			return LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}
-		}
-		a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: lifetime})
-		for range 120 {
-			if err := a.SetDemand(testDemand(now)); err != nil {
-				t.Fatal(err)
+			var exhausted int
+			a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: lifetime, Observe: func(event Event) {
+				if event.Kind == "lease-mapping-recovery-exhausted" {
+					exhausted++
+				}
+			}})
+			defer a.Close(t.Context())
+			for end := now.Add(2 * DefaultDemandTTL); now.Before(end); now = now.Add(time.Second) {
+				d := testDemand(now)
+				if err := a.SetDemand(d); err != nil {
+					t.Fatal(err)
+				}
+				a.RefreshUnavailable([]GatewayNetwork{d.Endpoint.GatewayNetwork()})
+				a.Reconcile(t.Context(), nil)
 			}
-			a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
-			a.Reconcile(t.Context(), nil)
-			now = now.Add(time.Second)
-		}
-		want := 1 + maxMappingRetries
-		if recoverOnce {
-			want += maxMappingRetries
-		}
-		if g.creates != want || g.deletes != 0 || len(a.Facts()) != 0 {
-			t.Fatalf("renewed once=%t: got %d installations, want %d, deletes=%d", recoverOnce, g.creates, want, g.deletes)
-		}
-		a.Close(t.Context())
+			want := 1 + maxMappingRetries
+			if tc.recoverOnce {
+				want += maxMappingRetries
+			}
+			if g.creates != want || exhausted != 1 || g.deletes != 0 || len(a.Facts()) != 0 {
+				t.Fatalf("got %d installations, want %d, exhausted=%d deletes=%d facts=%v", g.creates, want, exhausted, g.deletes, a.Facts())
+			}
+		})
 	}
 }
 
@@ -235,5 +257,74 @@ func TestUnconfirmedRenewalIsolatesRouterAtExpiry(t *testing.T) {
 				t.Fatal("renewal retries exhausted the router's creation budget")
 			}
 		})
+	}
+}
+
+func TestFailedTermExhaustionIsolatesRouterAndPreservesLastWrite(t *testing.T) {
+	const lifetime = 12 * time.Second
+	const finalHold = 3 * lifetime
+	now := time.Unix(1000, 0)
+	primary := &fakeGateway{}
+	server := netip.MustParseAddr("192.168.1.1")
+	alias := &routedGateway{router: netip.MustParseAddr("192.168.1.2")}
+	backup := &routedGateway{router: netip.MustParseAddr("192.168.1.254")}
+	selection := RouterSelection{Server: netip.AddrPortFrom(server, 5351), Group: RouterGroup{server, alias.router}}
+	primary.create = func(_ context.Context, req Request) LeaseResult {
+		result := Granted(testLease(req))
+		result.Router = selection
+		return result
+	}
+	primary.renew = func(context.Context, Request, Lease) LeaseResult {
+		// The retry resolves the first ambiguous write within the same term.
+		result := Lost(ErrLeaseLost)
+		if primary.renews%2 == 1 {
+			result = LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}
+		} else if primary.creates == 1 {
+			// Even a rejected grant identifies the selected router group.
+			result = Granted(Lease{})
+		} else if primary.creates == 1+maxMappingRetries {
+			result = UnresolvedWrite(MappingEvidence{Source: FailedMappingRollback, Lifetime: finalHold}, ErrInvalidResponse)
+		}
+		result.Router = selection
+		return result
+	}
+	var exhausted Event
+	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{primary, alias, backup}, LeaseTTL: lifetime, Observe: func(e Event) {
+		if e.Kind == recoveryExhaustedEvent {
+			exhausted = e
+		}
+	}})
+	defer a.Close(t.Context())
+	step := func(delta time.Duration) {
+		t.Helper()
+		now = now.Add(delta)
+		if err := a.SetDemand(testDemand(now)); err != nil {
+			t.Fatal(err)
+		}
+		a.Reconcile(t.Context(), nil)
+	}
+	step(0)
+	step(DefaultHeadStart)
+	for i := range 1 + maxMappingRetries {
+		step(lifetime / 2)
+		if primary.creates != i+1 || len(a.Facts()) != 1 || exhausted.Kind != "" {
+			t.Fatal("live renewal consumed a reinstallation", primary.creates, a.Facts(), exhausted)
+		}
+		step(initialRenewalBackoff)
+		step(0)
+	}
+	if exhausted.GatewayID != selection.Server.String() || exhausted.CreationHold != finalHold || exhausted.RetryAfter != 0 || backup.creates != 1 {
+		t.Fatal("last write lost its hold or stopped independent fallback", exhausted, backup.creates)
+	}
+	// The hold ends while the same resource is active. Losing the backup
+	// must not replenish the primary or one of its other control addresses.
+	for range 2 * finalHold / lifetime {
+		step(lifetime / 2)
+	}
+	backup.renew = func(context.Context, Request, Lease) LeaseResult { return Lost(ErrLeaseLost) }
+	step(lifetime / 2)
+	step(0)
+	if primary.creates != 1+maxMappingRetries || alias.creates != 0 || backup.creates != 2 {
+		t.Fatal("exhaustion did not follow the router", primary.creates, alias.creates, backup.creates)
 	}
 }
