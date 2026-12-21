@@ -27,7 +27,7 @@ func wireFor(protocol string) mappingWire {
 	return mappingWire{pcpResponse, 4, 4, 42}
 }
 
-func rollbackGateway(protocol string, exchange Exchange) r.Gateway {
+func datagramGateway(protocol string, exchange Exchange) r.Gateway {
 	if protocol == "NAT-PMP" {
 		return &NATPMP{Egress: request().Endpoint.Egress, Server: provisionedServer(1), Exchange: exchange}
 	}
@@ -67,7 +67,7 @@ func TestDatagramRollbackEvidence(t *testing.T) {
 					}
 					return reply, nil
 				}
-				client := rollbackGateway(protocol, exchange)
+				client := datagramGateway(protocol, exchange)
 				result := client.Create(t.Context(), request())
 				if result.Status != r.LeaseLost || result.Lease.Token != nil || !errors.Is(result.Err, r.ErrInvalidResponse) || !errors.Is(result.Err, r.ErrLeaseLost) {
 					t.Fatal("invalid grant retained authority or lost diagnostics", result)
@@ -125,7 +125,7 @@ func TestDatagramFallbackAfterRollback(t *testing.T) {
 					}
 					return reply, nil
 				}
-				primary := rollbackGateway(protocol, exchange)
+				primary := datagramGateway(protocol, exchange)
 				var backup r.Gateway = &NATPMP{Egress: request().Endpoint.Egress, Server: server, Exchange: func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
 					if len(body) > 2 {
 						fallback++

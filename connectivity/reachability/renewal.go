@@ -10,64 +10,88 @@ const (
 	maxUnconfirmedRetries = 5
 )
 
+// A term exists only while we have a handle. The publication deadline,
+// duplicate-write exclusion and retry schedule answer different questions.
 type leaseTerm struct {
-	expires  time.Time
-	renewAt  time.Time
-	backoffs int
-	// The discovery catalog can change before release. Only the original
-	// responder and its aliases identify the mapping we might leave behind.
-	routers      RouterGroup
-	mappingUntil time.Time
-	pending      *creationHold
+	gateway *gatewayCandidate
+	lease   Lease
+	expires time.Time
+	mapping mappingRecord
+	renewal renewalPlan
 }
 
-func (result gatewayResult) confirmedTerm(received time.Time) leaseTerm {
+type renewalPlan struct {
+	at       time.Time
+	backoffs int
+}
+
+func (result gatewayResult) confirmedTerm(received time.Time) *leaseTerm {
 	// The grant could have taken effect anywhere between request and reply.
-	// Publish only through the earliest expiry, avoid duplicate writes through
-	// the latest. Neither deadline moves when cleanup takes time.
+	// Publish through the earliest expiry and exclude duplicates through the latest.
 	lifetime := result.Lease.Lifetime
-	return leaseTerm{
-		expires: result.issued.Add(lifetime), renewAt: result.issued.Add(lifetime / 2),
-		routers: result.routers(), mappingUntil: received.Add(lifetime),
+	return &leaseTerm{
+		gateway: result.gateway, lease: result.Lease,
+		expires: result.issued.Add(lifetime),
+		mapping: mappingRecord{routers: result.routers(), hold: creationHold{expires: received.Add(lifetime)}},
+		renewal: renewalPlan{at: result.issued.Add(lifetime / 2)},
 	}
 }
 
-func (t leaseTerm) unconfirmedExpired(now time.Time) bool {
-	return t.pending != nil && !now.Before(t.expires)
+func (t *leaseTerm) live(now time.Time) bool {
+	return t != nil && now.Before(t.expires)
 }
 
-func (t *leaseTerm) backoff(now time.Time) time.Duration {
-	t.backoffs++
-	if t.backoffs <= maxUnconfirmedRetries {
-		delay := min(initialRenewalBackoff<<(t.backoffs-1), maxRenewalBackoff)
-		if next := now.Add(delay); next.Before(t.expires) {
-			t.renewAt = next
+func (t *leaseTerm) canRenew(now time.Time) bool {
+	return t.live(now) || t.lease.Renewal == ReapplyMapping
+}
+
+// A sibling has observed a new gateway epoch. The old grant and its
+// evidence are gone, but the protocol identity can recover the same MAP.
+func (t *leaseTerm) invalidate(now time.Time) {
+	t.expires = now
+	t.mapping.hold = creationHold{expires: now}
+	t.renewal = renewalPlan{at: now}
+}
+
+func (p *renewalPlan) backoff(now, expires time.Time) time.Duration {
+	p.backoffs++
+	if p.backoffs <= maxUnconfirmedRetries {
+		delay := min(initialRenewalBackoff<<(p.backoffs-1), maxRenewalBackoff)
+		if next := now.Add(delay); next.Before(expires) {
+			p.at = next
 			return delay
 		}
 	}
 	// Exhaustion stops writes but leaves the original lease usable until expiry.
-	t.renewAt = t.expires
+	p.at = expires
 	return 0
 }
 
-func (a *Authority) expireRenewal(key resourceKey, r *resource, now time.Time) Event {
-	return r.endFailedTerm(r.term.routers, Event{
-		Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: r.lease.GatewayID,
-		CreationHold: a.preserveMapping(key, r.term, now),
-	})
+func (a *Authority) expireRenewal(key resourceKey, r *resource, now time.Time, cause error) Event {
+	term := r.term
+	event := Event{
+		Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: term.lease.GatewayID, Error: cause,
+		CreationHold: a.preserveMapping(key, term.mapping, now),
+	}
+	// Give other routers one window at expiry. A delayed pass (e.g. after
+	// sleep) must not restart a wait that has already elapsed.
+	budget := r.groupRecovery(term.mapping.routers)
+	budget.retryAt = term.expires.Add(a.config.OperationTimeout)
+	if delay := budget.retryAt.Sub(now); delay > event.CreationHold {
+		event.RetryAfter = delay
+	}
+	return r.endFailedTerm(budget, event)
 }
 
 // Retiring the handle is the single charge point, whether a renewal
 // proved loss immediately or remained unresolved through expiry.
-func (r *resource) endFailedTerm(group RouterGroup, event Event) Event {
-	budget := r.groupRecovery(group)
+func (r *resource) endFailedTerm(budget *mappingRecovery, event Event) Event {
 	budget.failedTerms++
 	if budget.exhausted() {
 		event.Kind = recoveryExhaustedEvent
+		event.RetryAfter = 0
 	}
-	r.gateway = nil
-	r.lease = Lease{}
-	r.term = leaseTerm{}
+	r.term = nil
 	r.creation.reset()
 	r.refreshPending = false
 	return event
@@ -76,30 +100,30 @@ func (r *resource) endFailedTerm(group RouterGroup, event Event) Event {
 // A transient failure cannot erase evidence of an ambiguous reply.
 // Retries against a live handle never spend reinstallation attempts.
 func (a *Authority) failRenewal(key resourceKey, r *resource, result gatewayResult, now time.Time) Event {
-	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, GatewayID: r.lease.GatewayID, Error: result.Err}
+	term := r.term
+	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, GatewayID: term.lease.GatewayID, Error: result.Err}
 	if result.Status == LeaseLost {
 		a.retainConstraints(key, result, now, &event)
-		return r.endFailedTerm(result.routers(), event)
+		return r.endFailedTerm(r.groupRecovery(result.routers()), event)
 	}
-	if evidence := result.renewalEvidence(); evidence != nil {
-		hold := evidence.hold(now, r.request.Lifetime)
-		if len(result.Router.Group) > 0 {
-			r.term.routers = result.Router.Group
-		}
-		if r.term.pending == nil || hold.outlasts(r.term.pending.expires) {
-			r.term.pending = &hold
-		}
-		event.CreationHold = max(0, r.term.pending.expires.Sub(now))
+	if evidence := result.Outstanding; evidence != nil {
+		term.mapping.observe(result.Router.Group, evidence.hold(now, r.request.Lifetime))
+		event.CreationHold = max(0, term.mapping.hold.expires.Sub(now))
 	}
-	if result.Status == RenewalUnconfirmed {
-		event.RetryAfter = r.term.backoff(now)
+	// A MAP may reuse its stable identity once after expiry. Failure ends
+	// this term even when the reply did not settle the last write.
+	if !term.live(now) {
+		return a.expireRenewal(key, r, now, result.Err)
+	}
+	if result.Retry == RetryWithBackoff {
+		event.RetryAfter = term.renewal.backoff(now, term.expires)
 		if event.RetryAfter == 0 {
 			event.Kind = "lease-renewal-exhausted"
 		} else {
 			event.Kind = "lease-renewal-backoff"
 		}
 	} else {
-		r.term.renewAt = now.Add(a.config.OperationTimeout)
+		term.renewal.at = minTime(now.Add(a.config.OperationTimeout), term.expires)
 	}
 	return event
 }

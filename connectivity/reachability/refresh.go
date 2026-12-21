@@ -33,7 +33,7 @@ func (a *Authority) RefreshUnavailable(changed []GatewayNetwork) {
 		if !slices.Contains(changed, key.endpoint.GatewayNetwork()) {
 			continue
 		}
-		if resource.gateway != nil && !resource.term.unconfirmedExpired(now) {
+		if resource.term != nil && resource.term.canRenew(now) {
 			continue
 		}
 		if !a.needed(key, now, false) {
@@ -42,7 +42,7 @@ func (a *Authority) RefreshUnavailable(changed []GatewayNetwork) {
 		refreshed = append(refreshed, key)
 		// Wake retirement at expiry. It always reopens the plan under
 		// the last write's hold, regardless of the discovery event.
-		if resource.gateway != nil {
+		if resource.term != nil {
 			continue
 		}
 		if resource.cancel != nil {

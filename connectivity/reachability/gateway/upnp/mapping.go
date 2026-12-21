@@ -102,10 +102,10 @@ func (u *Client) failedReadback(ctx context.Context, request r.Request, lease r.
 		return r.Lost(cause), tryNextService
 	case renewing:
 		if write.err != nil || errors.Is(readErr, r.ErrInvalidResponse) {
-			return unconfirmedRenewal(cause), noInstallFallback
+			return r.UnconfirmedRenewal(cause, r.RetryWithBackoff), noInstallFallback
 		}
 		// The write was acknowledged even if the verification read never left.
-		return transientAfterWrite(cause), noInstallFallback
+		return r.UnconfirmedRenewal(cause, r.RetryNormally), noInstallFallback
 	case write.err != nil:
 		return unknownWrite(cause)
 	}
@@ -265,7 +265,7 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 		return r.Lost(cause), noInstallFallback
 	case retainPreviousLease:
 		// The old lease remains usable only until its original expiry.
-		return unconfirmedRenewal(write.err), noInstallFallback
+		return r.UnconfirmedRenewal(write.err, r.RetryWithBackoff), noInstallFallback
 	}
 	// Losing authority to publish or renew a mapping does not confer
 	// authority to remove it, even if the IGD reports a permanent lease.

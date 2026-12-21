@@ -14,7 +14,7 @@ func TestRenewalRetryBudgetFollowsConfirmedTerm(t *testing.T) {
 		failure LeaseResult
 		want    []int
 	}{
-		{"unconfirmed", LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}, []int{60, 62, 66, 126, 128, 132}},
+		{"unconfirmed", UnconfirmedRenewal(ErrInvalidResponse, RetryWithBackoff), []int{60, 62, 66, 126, 128, 132}},
 		{"timeout", Failed(context.DeadlineExceeded), []int{60, 62, 64, 124, 126, 128}},
 		{"other invalid response", Failed(ErrInvalidResponse), []int{60, 62, 64, 124, 126, 128}},
 	} {
@@ -58,7 +58,7 @@ func TestUnconfirmedRenewalShortTerm(t *testing.T) {
 		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > expires.Sub(now) {
 			t.Error("renewal retry outlives the confirmed lease")
 		}
-		return LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}
+		return UnconfirmedRenewal(ErrInvalidResponse, RetryWithBackoff)
 	}}
 	var events []Event
 	a := New(Config{
@@ -101,7 +101,7 @@ func TestUnconfirmedRenewalShortTerm(t *testing.T) {
 func TestFailedRenewalTermsBoundReinstallations(t *testing.T) {
 	// Only one attempt fits per term, so each outcome represents a distinct lease.
 	const lifetime = 2 * initialRenewalBackoff
-	expiry := LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}
+	expiry := UnconfirmedRenewal(ErrInvalidResponse, RetryWithBackoff)
 	unresolved := UnresolvedWrite(MappingEvidence{Source: UnknownWrite}, ErrInvalidResponse)
 	absent := Lost(ErrLeaseLost)
 	for _, tc := range []struct {
@@ -164,7 +164,7 @@ func TestUnconfirmedRenewalReleaseBeforeExpiry(t *testing.T) {
 			now := time.Unix(100, 0)
 			g := &fakeGateway{
 				renew: func(context.Context, Request, Lease) LeaseResult {
-					return LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}
+					return UnconfirmedRenewal(ErrInvalidResponse, RetryWithBackoff)
 				},
 				delete: func(context.Context, Request, Lease) error { return tc.revokeErr },
 			}
@@ -195,7 +195,7 @@ func TestUnconfirmedRenewalReleaseBeforeExpiry(t *testing.T) {
 }
 
 func TestUnconfirmedRenewalIsolatesRouterAtExpiry(t *testing.T) {
-	for _, mode := range []string{"no refresh", "refresh at expiry", "refresh after expiry", "new demand after grace", "router aliases"} {
+	for _, mode := range []string{"no refresh", "refresh at expiry", "refresh after expiry", "new demand after grace", "router aliases", "late maintenance"} {
 		t.Run(mode, func(t *testing.T) {
 			now := time.Unix(100, 0)
 			start := now.Add(DefaultHeadStart)
@@ -208,7 +208,9 @@ func TestUnconfirmedRenewalIsolatesRouterAtExpiry(t *testing.T) {
 				selection = RouterSelection{Server: netip.AddrPortFrom(primary.router, 5351), Group: RouterGroup{primary.router, alias.router}}
 			}
 			primary.renew = func(context.Context, Request, Lease) LeaseResult {
-				return LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse, Router: selection}
+				result := UnconfirmedRenewal(ErrInvalidResponse, RetryWithBackoff)
+				result.Router = selection
+				return result
 			}
 			backup.create = func(context.Context, Request) LeaseResult { return Failed(ErrUnavailable) }
 			a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{primary, alias, backup}})
@@ -229,6 +231,15 @@ func TestUnconfirmedRenewalIsolatesRouterAtExpiry(t *testing.T) {
 			if primary.renews != 6 || backup.creates != 0 || len(a.Facts()) != 1 {
 				t.Fatal("renewal retries displaced a live lease")
 			}
+			retryAt := 110*time.Second + DefaultLeaseTTL
+			if mode == "late maintenance" {
+				// A sleeping machine may miss both the grant and the last possible write expiring.
+				step(retryAt)
+				if primary.creates != 2 || primary.renews != 6 || backup.creates != 0 || len(a.Facts()) != 1 {
+					t.Fatal("late maintenance restarted an elapsed exclusion", primary.creates, primary.renews, backup.creates)
+				}
+				return
+			}
 			now = start.Add(DefaultLeaseTTL)
 			if mode == "refresh at expiry" {
 				a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
@@ -247,7 +258,6 @@ func TestUnconfirmedRenewalIsolatesRouterAtExpiry(t *testing.T) {
 				a.Reconcile(t.Context(), nil)
 			}
 			step(DefaultLeaseTTL + DefaultGrace)
-			retryAt := 110*time.Second + DefaultLeaseTTL
 			step(retryAt - time.Nanosecond)
 			if primary.creates != 1 || alias.creates != 0 || len(a.Facts()) != 0 {
 				t.Fatal("renewal evidence lost before its deadline")
@@ -278,7 +288,7 @@ func TestFailedTermExhaustionIsolatesRouterAndPreservesLastWrite(t *testing.T) {
 		// The retry resolves the first ambiguous write within the same term.
 		result := Lost(ErrLeaseLost)
 		if primary.renews%2 == 1 {
-			result = LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}
+			result = UnconfirmedRenewal(ErrInvalidResponse, RetryWithBackoff)
 		} else if primary.creates == 1 {
 			// Even a rejected grant identifies the selected router group.
 			result = Granted(Lease{})

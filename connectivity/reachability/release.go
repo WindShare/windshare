@@ -29,36 +29,56 @@ func RollbackInvalidGrant(ctx context.Context, gateway Gateway, request Request,
 }
 
 func (a *Authority) releaseLease(ctx context.Context, key resourceKey, r *resource) {
-	event := Event{Kind: "lease-revoked", Endpoint: key.endpoint, Scope: key.scope, GatewayID: r.lease.GatewayID}
-	if err := revoke(ctx, r.gateway, r.request, r.lease, a.config.OperationTimeout); err != nil {
-		event.Kind = "lease-revocation-unconfirmed"
-		event.Error = err
+	term := r.term
+	event := Event{Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: term.lease.GatewayID}
+	now := a.config.Now()
+	// A delayed grant or a cleanup grace period can outlive ownership.
+	// Stable MAP identity only permits recovery while demand continues.
+	if term.live(now) {
+		timeout := min(a.config.OperationTimeout, term.expires.Sub(now))
+		event.Error = revoke(ctx, term.gateway, r.request, term.lease, timeout)
+		event.Kind = "lease-revoked"
+		if event.Error != nil {
+			event.Kind = "lease-revocation-unconfirmed"
+		}
+	}
+	if !term.live(now) || event.Error != nil {
 		a.mu.Lock()
-		event.CreationHold = a.preserveMapping(key, r.term, a.config.Now())
+		event.CreationHold = a.preserveMapping(key, term.mapping, a.config.Now())
 		a.mu.Unlock()
 	}
 	a.emit(event)
 	a.signal()
 }
 
-// A permanent observation has no deadline and keeps its original vacancy check.
-func (h creationHold) outlasts(until time.Time) bool {
-	return !until.IsZero() && (h.expires.IsZero() || h.expires.After(until))
+// The discovery catalog can change before release. Keep the responder
+// and its aliases with the longest possible lifetime of the original rule.
+type mappingRecord struct {
+	routers RouterGroup
+	hold    creationHold
+}
+
+func (m *mappingRecord) observe(group RouterGroup, hold creationHold) {
+	if len(group) > 0 {
+		m.routers = group
+	}
+	// Permanent observations have no deadline and retain their vacancy check.
+	until := m.hold.expires
+	if !until.IsZero() && (hold.expires.IsZero() || hold.expires.After(until)) {
+		m.hold = hold
+	}
 }
 
 // Caller holds a.mu. Evidence survives the handle without retaining the active
 // resource or charging a new allocation attempt to a later demand.
-func (a *Authority) preserveMapping(key resourceKey, term leaseTerm, now time.Time) time.Duration {
+func (a *Authority) preserveMapping(key resourceKey, mapping mappingRecord, now time.Time) time.Duration {
 	if a.closed || key.endpoint.Generation <= a.retiredThrough {
 		return 0
 	}
-	hold := creationHold{expires: term.mappingUntil}
-	if term.pending != nil && term.pending.outlasts(term.mappingUntil) {
-		hold = *term.pending
-	}
+	hold := mapping.hold
 	if !hold.expires.IsZero() && !hold.expires.After(now) {
 		return 0
 	}
-	a.holds.put(holdKey{resourceKey: key}, term.routers, hold)
+	a.holds.put(holdKey{resourceKey: key}, mapping.routers, hold)
 	return max(0, hold.expires.Sub(now))
 }

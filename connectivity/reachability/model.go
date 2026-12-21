@@ -49,7 +49,19 @@ type Request struct {
 	Scope    Scope
 	Lifetime time.Duration
 }
+
+// RenewalMode describes the lifetime of the protocol identity. A PCP nonce
+// or NAT-PMP internal endpoint can address the same MAP after expiry. UPnP
+// port numbers and pinhole IDs alone cannot prove ownership then.
+type RenewalMode uint8
+
+const (
+	RenewWithinTerm RenewalMode = iota
+	ReapplyMapping
+)
+
 type Lease struct {
+	Renewal    RenewalMode
 	External   netip.AddrPort
 	Lifetime   time.Duration
 	GatewayID  string

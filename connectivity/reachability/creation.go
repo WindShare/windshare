@@ -262,11 +262,11 @@ func (holds creationHolds) recordConstraints(key resourceKey, group RouterGroup,
 }
 
 func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (creationTarget, []netip.Addr) {
-	if r.gateway != nil {
-		if now.Before(r.term.renewAt) {
+	if r.term != nil {
+		if now.Before(r.term.renewal.at) {
 			return creationTarget{}, nil
 		}
-		return creationTarget{gateway: r.gateway}, nil
+		return creationTarget{gateway: r.term.gateway}, nil
 	}
 	if now.Before(r.creation.startAt) {
 		return creationTarget{}, nil
@@ -384,7 +384,7 @@ func (a *Authority) retainConstraints(key resourceKey, result gatewayResult, now
 // Only terminal failures consume a candidate. A canceled read can be retried
 // by a surviving owner, but cancellation cannot resolve an uncertain write.
 func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gatewayResult, now time.Time) Event {
-	if result.oldGateway != nil {
+	if result.previous != nil {
 		return a.failRenewal(key, r, result, now)
 	}
 	candidate := result.gateway
@@ -420,7 +420,7 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 // Recheck authorization under the same lock that recorded the write. A
 // cancellation alone must not spin on a probe that made no progress.
 func (a *Authority) nextAfterFailure(key resourceKey, r *resource, result gatewayResult, now time.Time) (creationTarget, []netip.Addr) {
-	if result.oldGateway != nil || (result.interrupted && !result.constrainsCreation()) {
+	if result.previous != nil || (result.interrupted && !result.constrainsCreation()) {
 		return creationTarget{}, nil
 	}
 	if a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, false) {

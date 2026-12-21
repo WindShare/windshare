@@ -255,7 +255,7 @@ func TestUPnPUnconfirmedRenewalRequiresFreshEvidence(t *testing.T) {
 			if current == "" || current == previous || !slices.Equal(actions, want) || (err == nil) != tc.wantRenew || (renewedResult.Status == r.LeaseLost) != tc.wantLost {
 				t.Fatal(actions, renewed, err)
 			}
-			if (renewedResult.Status == r.RenewalUnconfirmed) != (!tc.wantRenew && !tc.wantLost) {
+			if (renewedResult.Retry == r.RetryWithBackoff) != (!tc.wantRenew && !tc.wantLost) {
 				t.Fatal("renewal classification ignored the readback", err)
 			}
 			if tc.wantRenew && (renewed.External != lease.External || renewed.Lifetime != 90*time.Second) {
@@ -602,7 +602,7 @@ func TestUPnPUnconfirmedRenewalWithOmittedOrRewrittenDescription(t *testing.T) {
 			if !slices.Equal(actions, []string{"AddPortMapping", "GetSpecificPortMappingEntry"}) {
 				t.Fatal("unexpected actions", actions)
 			}
-			if (renewedResult.Status == r.LeaseLost) != tc.wantLost || (renewedResult.Status == r.RenewalUnconfirmed) == tc.wantLost {
+			if (renewedResult.Status == r.LeaseLost) != tc.wantLost || (renewedResult.Retry == r.RetryWithBackoff) == tc.wantLost {
 				t.Fatalf("status=%v wantLost=%v (err=%v)", renewedResult.Status, tc.wantLost, err)
 			}
 		})

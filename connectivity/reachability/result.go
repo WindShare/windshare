@@ -13,9 +13,16 @@ const (
 	LeaseUnchanged LeaseStatus = iota
 	LeaseGranted
 	LeaseLost
-	// RenewalUnconfirmed retains the original term and backs off retries.
-	// Without a more specific observation the write may last the requested term.
-	RenewalUnconfirmed
+)
+
+// RenewalRetry controls scheduling while the original grant is live.
+// A lost reply and an inconclusive readback can leave the same evidence
+// while requiring different retry cadences.
+type RenewalRetry uint8
+
+const (
+	RetryNormally RenewalRetry = iota
+	RetryWithBackoff
 )
 
 // MappingSource describes how a remaining rule relates to the attempted write.
@@ -53,6 +60,7 @@ type RouterSelection struct {
 // allocation could duplicate a write. Err is diagnostic only.
 type LeaseResult struct {
 	Status      LeaseStatus
+	Retry       RenewalRetry
 	Lease       Lease
 	Outstanding *MappingEvidence
 	Conflict    *PortConflict
@@ -60,11 +68,12 @@ type LeaseResult struct {
 	Err         error
 }
 
-func (result LeaseResult) renewalEvidence() *MappingEvidence {
-	if result.Status == RenewalUnconfirmed && result.Outstanding == nil {
-		return &MappingEvidence{Source: UnknownWrite}
+// UnconfirmedRenewal preserves the existing grant without extending it.
+func UnconfirmedRenewal(err error, retry RenewalRetry) LeaseResult {
+	return LeaseResult{
+		Status: LeaseUnchanged, Retry: retry, Err: err,
+		Outstanding: &MappingEvidence{Source: UnknownWrite},
 	}
-	return result.Outstanding
 }
 
 func Granted(lease Lease) LeaseResult {

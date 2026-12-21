@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"time"
@@ -24,10 +25,10 @@ type pmpAddress struct {
 func (p *NATPMP) CreationRouter() netip.Addr { return p.Server.Addr() }
 
 func (p *NATPMP) Create(ctx context.Context, request r.Request) r.LeaseResult {
-	return p.mapping(ctx, request, r.Lease{}, leaseMapping)
+	return p.mapping(ctx, request, r.Lease{}, createMapping)
 }
 func (p *NATPMP) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
-	return p.mapping(ctx, request, lease, leaseMapping)
+	return p.mapping(ctx, request, lease, renewMapping)
 }
 func (p *NATPMP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
 	return p.mapping(ctx, request, lease, deleteMapping).Err
@@ -35,7 +36,7 @@ func (p *NATPMP) Delete(ctx context.Context, request r.Request, lease r.Lease) e
 
 func (p *NATPMP) exchange(ctx context.Context, local netip.Addr, body []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, errors.Join(errDatagramNotSent, err)
 	}
 	exchange := p.Exchange
 	if exchange == nil {
@@ -113,7 +114,7 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	}
 	var public pmpAddress
 	var suggested uint16
-	if op == leaseMapping {
+	if op != deleteMapping {
 		public, err = p.publicAddress(ctx, local.Addr())
 		if err != nil {
 			return r.Failed(err)
@@ -125,7 +126,7 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	}
 	mapping, err := p.mapPort(ctx, request.Endpoint, suggested, seconds)
 	if err != nil {
-		return r.Failed(err)
+		return op.failure(err)
 	}
 	if op == deleteMapping {
 		// RFC 6886 §3.4 requires both fields to be zero to confirm removal.
@@ -139,7 +140,7 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	}
 	// Revocation identifies the rule by internal endpoint, even when the
 	// external address was learned before the router reset its mapping table.
-	lease := r.Lease{Lifetime: mapping.lifetime}
+	lease := r.Lease{Renewal: r.ReapplyMapping, Lifetime: mapping.lifetime}
 	if mapping.port == 0 || mapping.lifetime > request.Lifetime {
 		return r.RollbackInvalidGrant(ctx, p, request, lease, r.DefaultOperationTimeout)
 	}

@@ -47,7 +47,7 @@ func (records routerHolds) reserve(router routerKey, target holdKey, purpose che
 }
 
 func (a *Authority) nextCheck(key resourceKey, r *resource, now time.Time, history *historyPass) mappingRead {
-	if r.gateway != nil || now.Before(r.creation.startAt) {
+	if r.term != nil || now.Before(r.creation.startAt) {
 		return mappingRead{}
 	}
 	for router, records := range a.holds {
@@ -71,7 +71,7 @@ func (a *Authority) nextCheck(key resourceKey, r *resource, now time.Time, histo
 // them together under the authority lock before any worker can send the read.
 func (a *Authority) shareConflictCheck(router routerKey, target holdKey) {
 	for key, waiting := range a.resources {
-		if router.onRoute(key) && target.blocks(key) && waiting.gateway == nil {
+		if router.onRoute(key) && target.blocks(key) && waiting.term == nil {
 			waiting.recoveryFor(router.addr).checkedMapping = true
 		}
 	}

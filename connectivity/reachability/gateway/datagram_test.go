@@ -78,7 +78,11 @@ func TestDatagramExchangeCancellation(t *testing.T) {
 				synctest.Wait()
 				start := time.Now()
 				cancel()
-				if err := <-result; !errors.Is(err, context.Canceled) || !time.Now().Equal(start) {
+				err := <-result
+				if errors.Is(err, errDatagramNotSent) != (stage == "write") {
+					t.Fatalf("wrong send evidence for %s: %v", stage, err)
+				}
+				if !errors.Is(err, context.Canceled) || !time.Now().Equal(start) {
 					t.Fatalf("cancellation took %v, err = %v", time.Since(start), err)
 				}
 			})

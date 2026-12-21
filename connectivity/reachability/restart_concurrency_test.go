@@ -15,6 +15,7 @@ func TestRestartCannotBeOverwrittenByInflightOldEpoch(t *testing.T) {
 			maintenance, fresh := false, false
 			leaseAt := func(request Request, epoch uint32) Lease {
 				lease := testLease(request)
+				lease.Renewal = ReapplyMapping
 				lease.GrantEpoch = epoch
 				return lease
 			}

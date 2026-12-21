@@ -130,7 +130,7 @@ func (s *pcpServerProbes) startNext(ctx context.Context) pcpAddressProbe {
 	work, cancel := context.WithCancel(ctx)
 	done := make(chan pcpResult, 1)
 	go func() {
-		result := client.attempt(work, s.request, s.previous)
+		result := client.attempt(work, s.request, s.previous, createMapping)
 		cancel()
 		done <- result
 	}()
@@ -192,7 +192,7 @@ func (p PCP) probeServer(ctx context.Context, request r.Request, token pcpToken,
 	previous := r.Lease{Token: token}
 	if len(addresses) == 1 || pcpTimeLeft(ctx) < pcpMinReplyTime {
 		p.Server = netip.AddrPortFrom(addresses[0], controlPort)
-		return p.attempt(ctx, request, previous)
+		return p.attempt(ctx, request, previous, createMapping)
 	}
 
 	probes := pcpServerProbes{client: p, request: request, previous: previous, addresses: addresses}

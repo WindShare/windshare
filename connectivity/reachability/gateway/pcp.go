@@ -35,7 +35,7 @@ func (p *PCP) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	}
 	ctx, cancel := pcpWindow(ctx)
 	defer cancel()
-	return p.attempt(ctx, request, r.Lease{Token: token}).finish(ctx, request)
+	return p.attempt(ctx, request, r.Lease{Token: token}, createMapping).finish(ctx, request)
 }
 
 func (p *PCP) newToken() (pcpToken, error) {
@@ -49,7 +49,7 @@ func (p *PCP) newToken() (pcpToken, error) {
 }
 
 func (p *PCP) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
-	return p.attempt(ctx, request, lease).finish(ctx, request)
+	return p.attempt(ctx, request, lease, renewMapping).finish(ctx, request)
 }
 
 func (p *PCP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
@@ -65,14 +65,15 @@ var (
 )
 
 type pcpResult struct {
+	op     mappingOperation
 	client PCP
 	lease  r.Lease
 	err    error
 }
 
-func (p PCP) attempt(ctx context.Context, request r.Request, previous r.Lease) pcpResult {
-	lease, err := p.mapping(ctx, request, previous, leaseMapping)
-	return pcpResult{client: p, lease: lease, err: err}
+func (p PCP) attempt(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) pcpResult {
+	lease, err := p.mapping(ctx, request, previous, op)
+	return pcpResult{op: op, client: p, lease: lease, err: err}
 }
 
 func (result pcpResult) finish(ctx context.Context, request r.Request) r.LeaseResult {
@@ -83,7 +84,7 @@ func (result pcpResult) finish(ctx context.Context, request r.Request) r.LeaseRe
 		return r.Lost(result.err)
 	}
 	if result.err != nil {
-		return r.Failed(result.err)
+		return result.op.failure(result.err)
 	}
 	// A confirmed grant still belongs to Authority if demand was withdrawn
 	// during I/O. It will revoke the lease instead of publishing a stale fact.
@@ -92,7 +93,7 @@ func (result pcpResult) finish(ctx context.Context, request r.Request) r.LeaseRe
 
 func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
-		return r.Lease{}, err
+		return r.Lease{}, errors.Join(errDatagramNotSent, err)
 	}
 	seconds, err := op.lifetimeSeconds(request.Lifetime)
 	if err != nil {
@@ -107,7 +108,7 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	}
 	body := encodePCPMap(request, token, previous.External, seconds)
 	var response []byte
-	if op == leaseMapping && !previous.External.IsValid() {
+	if op == createMapping {
 		response, err = p.probe(ctx, request, body)
 	} else {
 		exchange := p.Exchange
@@ -121,7 +122,7 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	}
 	lease, err := p.decodeMapping(request, token, op, response)
 	// A successful MAP after restart has already recreated this resource.
-	if err == nil && op == leaseMapping && lease.GrantEpoch < previous.ObservedEpoch() {
+	if err == nil && op == renewMapping && lease.GrantEpoch < previous.ObservedEpoch() {
 		lease.Restart = &r.ServerRestart{ObservedEpoch: lease.GrantEpoch}
 	}
 	return lease, err
@@ -198,5 +199,8 @@ func (p *PCP) decodeMapping(request r.Request, token pcpToken, op mappingOperati
 	if request.Endpoint.Local.Addr().Is6() {
 		kind = "ipv6-pinhole"
 	}
-	return r.Lease{External: external, Lifetime: lifetime, GatewayID: p.Server.String(), ResourceID: fmt.Sprintf("pcp:%x", token.Nonce), Kind: kind, Token: token, GrantEpoch: epoch}, nil
+	return r.Lease{
+		Renewal: r.ReapplyMapping, External: external, Lifetime: lifetime, GatewayID: p.Server.String(),
+		ResourceID: fmt.Sprintf("pcp:%x", token.Nonce), Kind: kind, Token: token, GrantEpoch: epoch,
+	}, nil
 }

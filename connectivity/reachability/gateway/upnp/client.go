@@ -101,23 +101,13 @@ func (s Service) supports(local netip.Addr) bool {
 	}
 }
 
-func unconfirmedRenewal(err error) r.LeaseResult {
-	result := transientAfterWrite(err)
-	result.Status = r.RenewalUnconfirmed
-	return result
-}
-
 // Transport failures keep the normal retry cadence. A missing reply
 // can still hide a write, unlike a failed dial or explicit rejection.
 func renewalWriteFailure(err error) r.LeaseResult {
 	if classifyWrite(err) == writeUncertain {
-		return transientAfterWrite(err)
+		return r.UnconfirmedRenewal(err, r.RetryNormally)
 	}
 	return r.Failed(err)
-}
-
-func transientAfterWrite(err error) r.LeaseResult {
-	return r.LeaseResult{Status: r.LeaseUnchanged, Outstanding: &r.MappingEvidence{Source: r.UnknownWrite}, Err: err}
 }
 
 func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {
@@ -136,7 +126,7 @@ func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) r.
 	case reportsMissingEntry(err):
 		return r.Lost(err)
 	case errors.Is(err, r.ErrInvalidResponse):
-		return unconfirmedRenewal(err)
+		return r.UnconfirmedRenewal(err, r.RetryWithBackoff)
 	default:
 		return renewalWriteFailure(err)
 	}

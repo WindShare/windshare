@@ -21,10 +21,10 @@ func TestReleaseUsesRemainingMappingLifetime(t *testing.T) {
 			return Granted(testLease(req))
 		}, halfway + lifetime},
 		{"unconfirmed extension", func(context.Context, Request, Lease) LeaseResult {
-			return LeaseResult{Status: RenewalUnconfirmed, Err: ErrInvalidResponse}
+			return UnconfirmedRenewal(ErrInvalidResponse, RetryWithBackoff)
 		}, halfway + lifetime},
 		{"shorter evidence cannot truncate grant", func(context.Context, Request, Lease) LeaseResult {
-			return LeaseResult{Status: RenewalUnconfirmed, Outstanding: &MappingEvidence{Source: FailedMappingRollback, Lifetime: time.Second}}
+			return LeaseResult{Status: LeaseUnchanged, Retry: RetryWithBackoff, Outstanding: &MappingEvidence{Source: FailedMappingRollback, Lifetime: time.Second}}
 		}, lifetime},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
