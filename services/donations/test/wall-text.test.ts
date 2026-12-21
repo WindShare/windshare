@@ -26,6 +26,15 @@ function classify(displayName: string | null, message: string | null) {
   })
 }
 
+function expectWallCut(shown: string, hidden: string, reviewReason: 'pii_detected' | null) {
+  const cut = shown + '│' + hidden
+  const note = shown.padStart(MAX_MESSAGE_CODEPOINTS, '谢')
+  expect(preparePublicSubmission(null, note + hidden), cut).toMatchObject({ message: note.trimEnd(), reviewReason })
+  if (shown.length > MAX_DISPLAY_NAME_CODEPOINTS) return
+  const name = shown.padStart(MAX_DISPLAY_NAME_CODEPOINTS, '谢')
+  expect(preparePublicSubmission(name + hidden, null), cut).toMatchObject({ displayName: name.trimEnd(), reviewReason })
+}
+
 describe('public wall text', () => {
   it('keeps the reviewed text and decision together through submission', () => {
     const email = 'alice@example.org'
@@ -458,15 +467,32 @@ describe('contact and link review on the public wall', () => {
     }
   })
 
-  it('keeps a visible mention independent of a wholly hidden reply or contact', () => {
+  it('preserves the distinction between replies and addresses at every display cutoff', () => {
+    for (const [context, text, reviewReason] of [
+      ['', 'Kudos @Bob. Great work!', null],
+      ['', 'Thank you so much @Bob. It works!', null],
+      ['', 'Thanks @Bob. Me too!', null],
+      ['', 'alice @example. Cloud.', 'pii_detected'],
+      ['', 'alice @example. com @Bob. Great work!', 'pii_detected'],
+      ['Email me at ', 'alice @example. live for help.', 'pii_detected'],
+    ] as const) {
+      for (let end = 1; end <= text.length; end++) {
+        expectWallCut(context + text.slice(0, end), text.slice(end), reviewReason)
+      }
+    }
+  })
+
+  it('reviews a separate contact only once it enters the displayed text', () => {
     for (const mention of ['Thanks @Bob.', 'Kudos @Bob.']) {
-      const name = mention.padStart(MAX_DISPLAY_NAME_CODEPOINTS, '谢')
-      const note = mention.padStart(MAX_MESSAGE_CODEPOINTS, '谢')
-      for (const tail of ['Great work!', 'bob@example.org', 'me @example.org', '13812345678', 'https://example.org', 't.me/group']) {
-        expect(preparePublicSubmission(name + ' ' + tail, null), tail)
-          .toMatchObject({ displayName: name, reviewReason: null })
-        expect(preparePublicSubmission(null, note + ' ' + tail), tail)
-          .toMatchObject({ message: note, reviewReason: null })
+      for (const tail of ['Great work!', 'https://example.org', 't.me/group']) {
+        expectWallCut(mention, ' ' + tail, null)
+      }
+      for (const contact of [
+        'bob@example.org', 'me @example.org', 'me @example. org', 'bob.smith+tag@example.org',
+        '13812345678', '138.1234.5678',
+      ]) {
+        expectWallCut(mention, ' ' + contact, null)
+        expectWallCut(mention + ' ' + contact[0], contact.slice(1), 'pii_detected')
       }
     }
   })

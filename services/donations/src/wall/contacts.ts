@@ -3,6 +3,7 @@ import { mailSuffixKind } from './domains'
 // Look ahead for the rest of the domain without consuming it. In
 // "Thanks @Alice. bob@example.org", bob starts the next address.
 const EMAIL_HEAD = /[a-z0-9._%+-]{1,64}\s*@\s*[a-z0-9-]{1,63}\s*[.。]\s*(?=([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*))/gi
+const NEXT_ADDRESS = new RegExp('^' + EMAIL_HEAD.source, 'i')
 const MENTION_END = /\s@[a-z0-9-]+[.。]\s+$/i
 // A mail label can introduce the address through intervening words, but
 // must not carry over from a previous sentence or another contact.
@@ -42,35 +43,49 @@ function startsReply(text: string): boolean {
   return thanks?.index === 0 || prose.includes(' ')
 }
 
-// A new address or link beyond a complete mention has its own visibility
-// boundary. Without that separation a multi-label tail can complete a domain.
-function isSeparateText(suffix: string, tail: string, thanked: boolean): boolean {
-  if (tail.trimStart().startsWith('@')) return true
-  if (mailSuffixKind(suffix) !== 'unknown') return false
-  return !suffix.includes('.') || thanked || tail.startsWith('/')
-}
+type SpacedEmail = 'address' | 'mention' | 'ambiguous'
 
-function isMention(visible: string, full: string, head: RegExpExecArray, suffix: string): boolean {
-  if (!WORD_BEFORE_HANDLE.test(head[0]) || MAIL_CONTEXT.test(visible.slice(0, head.index))) return false
+// Classify the original sentence before applying the display limit. A cut
+// through the handle or the first word of a reply cannot turn it into mail.
+function classifySpacedEmail(full: string, head: RegExpExecArray, suffix: string): SpacedEmail {
+  const kind = mailSuffixKind(suffix)
+  if (kind === 'known' || !WORD_BEFORE_HANDLE.test(head[0])) return 'address'
+  const following = full.slice(head.index + head[0].length)
+  // Numeric groups belong to phone review. Link review sees the visible URL.
+  if (!/[a-z]/i.test(suffix) || following.startsWith('://', suffix.length)) return 'mention'
 
-  const suffixStart = head.index + head[0].length
-  const suffixEnd = suffixStart + suffix.length
   const handleStart = head.index + head[0].indexOf('@')
-  const thanked = handleStart < visible.length && DIRECT_THANKS.test(visible.slice(0, handleStart).trimEnd())
-  if (suffixStart >= visible.length) {
-    const complete = visible.slice(head.index) === head[0].trimEnd()
-    return (complete || thanked) && isSeparateText(suffix, full.slice(suffixEnd), thanked)
+  const thanked = DIRECT_THANKS.test(full.slice(0, handleStart).trimEnd())
+  if (suffix.includes('.')) {
+    return thanked || following[suffix.length] === '/' ? 'ambiguous' : 'address'
   }
 
-  const kind = mailSuffixKind(suffix)
-  if (kind === 'known' || suffix.includes('.') || full.startsWith('://', suffixEnd)) return false
-  // Extending a visible ".info" to "information" outside the display
-  // limit cannot remove contact evidence already visible on the wall.
-  if (suffixEnd > visible.length && mailSuffixKind(visible.slice(suffixStart)) !== 'unknown') return false
+  const reply = startsReply(following)
+  // A dual-use suffix needs both signs of a conversation ("Thanks @Bob. Me too!").
+  if (kind === 'ambiguous') return thanked && reply ? 'mention' : 'address'
+  return thanked || reply ? 'mention' : 'ambiguous'
+}
 
-  const reply = startsReply(visible.slice(suffixStart))
-  // Dual-use suffixes need both signs of a conversation ("Thanks @Bob. Me too!").
-  return kind === 'ambiguous' ? thanked && reply : thanked || reply
+// A second mention cannot borrow the suffix of an address, as in
+// "alice @example. com @Bob. Great work!".
+function startsSeparateAddress(text: string): boolean {
+  const next = NEXT_ADDRESS.exec(text)
+  if (!next?.[1]) return false
+  return !MENTION_END.test(next[0]) || classifySpacedEmail(text, next, next[1]) !== 'mention'
+}
+
+function hasVisibleEmail(visible: string, full: string, head: RegExpExecArray, suffix: string): boolean {
+  if (MAIL_CONTEXT.test(full.slice(0, head.index))) return true
+  const kind = classifySpacedEmail(full, head, suffix)
+  const suffixStart = head.index + head[0].length
+  if (suffixStart >= visible.length) {
+    return kind === 'address' && !startsSeparateAddress(full.slice(suffixStart))
+  }
+
+  // An ambiguous suffix warrants review once visible. An extension outside
+  // the display cannot erase a recognizable suffix such as ".info".
+  if (kind !== 'mention') return true
+  return suffixStart + suffix.length > visible.length && mailSuffixKind(visible.slice(suffixStart)) !== 'unknown'
 }
 
 export function inspectEmails(visible: string, full: string) {
@@ -84,7 +99,7 @@ export function inspectEmails(visible: string, full: string) {
     const suffix = head[1]
     if (!suffix) continue
     const separated = MENTION_END.test(head[0])
-    if (separated && isMention(visible, full, head, suffix)) continue
+    if (separated && !hasVisibleEmail(visible, full, head, suffix)) continue
 
     // After a possible handle the next word can be a separate link even
     // when the address itself warrants review.
