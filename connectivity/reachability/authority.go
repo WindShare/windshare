@@ -388,7 +388,7 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 		a.invalidateRestartedLeases(key, r, lease, now)
 	}
 	if oldGateway == nil && len(r.recovery) != 0 {
-		r.restoreRecovery(gateway.router, result.CreationGroup)
+		r.restoreRecovery(result.routers())
 	}
 	r.refreshPending = false
 	r.gateway = gateway

@@ -77,3 +77,27 @@ func TestExhaustedRecoveryPreservesEvidenceAndIndependentFallback(t *testing.T) 
 		t.Fatal("later demand could not recover")
 	}
 }
+
+func TestRecoveryBudgetFollowsRouterAliases(t *testing.T) {
+	first := netip.MustParseAddr("192.168.1.1")
+	second := netip.MustParseAddr("192.168.1.2")
+	independent := netip.MustParseAddr("192.168.1.3")
+	now := time.Unix(1000, 0)
+	var active resource
+	// A DHCP response can reveal that two previously separate addresses
+	// identify the same router after one already used its retry allowance.
+	active.recoveryFor(first).recordFailure(now)
+	for range maxMappingRetries {
+		active.recoveryFor(second).recordFailure(now)
+	}
+	active.recoveryFor(independent).recordFailure(now)
+	group := RouterGroup{first, second}
+	active.groupRecovery(group).recordFailure(now)
+	if !active.recoveryFor(first).exhausted() || !active.recoveryFor(second).exhausted() || active.recoveryFor(independent).exhausted() {
+		t.Fatal("new aliases reset recovery or affected an independent router")
+	}
+	active.restoreRecovery(group)
+	if active.recoveryFor(first).unresolvedWrites != 0 || active.recoveryFor(second).unresolvedWrites != 0 || active.recoveryFor(independent).unresolvedWrites != 1 {
+		t.Fatal("grant reset the wrong recovery budgets")
+	}
+}

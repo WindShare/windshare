@@ -31,13 +31,24 @@ func (r *resource) recoveryFor(router netip.Addr) *mappingRecovery {
 	return r.recovery[router]
 }
 
+// Catalog changes can expose a previously failing router through another
+// address. All aliases share a single charge and the strictest prior budget.
+func (r *resource) groupRecovery(group RouterGroup) *mappingRecovery {
+	budget := r.recoveryFor(group[0].Unmap())
+	for _, addr := range group[1:] {
+		if previous := r.recovery[addr.Unmap()]; previous != nil && previous != budget {
+			budget.unresolvedWrites = max(budget.unresolvedWrites, previous.unresolvedWrites)
+			budget.historyChecks = max(budget.historyChecks, previous.historyChecks)
+			budget.checkedPermanent = budget.checkedPermanent || previous.checkedPermanent
+		}
+		r.recovery[addr.Unmap()] = budget
+	}
+	return budget
+}
+
 // A grant from an independent fallback cannot replenish a failing router.
 // Use the same set of aliases that identified the server during selection.
-func (r *resource) restoreRecovery(router netip.Addr, group RouterGroup) {
-	if len(group) == 0 {
-		delete(r.recovery, router)
-		return
-	}
+func (r *resource) restoreRecovery(group RouterGroup) {
 	for _, addr := range group {
 		delete(r.recovery, addr.Unmap())
 	}

@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"net/netip"
 	"slices"
 	"sync"
 
@@ -202,7 +201,7 @@ type discoveredPCP struct {
 	fallback  *PCP
 }
 type discoveredToken struct {
-	server netip.AddrPort
+	router r.RouterSelection
 	token  any
 }
 
@@ -236,11 +235,13 @@ func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Le
 		return r.Failed(r.ErrInvalid)
 	}
 	client := *p.fallback
-	client.Server = token.server
+	client.Server = token.router.Server
 	lease.Token = token.token
 	result := client.Renew(ctx, request, lease)
+	result.Router = token.router
 	if result.Status == r.LeaseGranted {
-		result.Lease.Token = discoveredToken{server: client.Server, token: result.Lease.Token}
+		token.token = result.Lease.Token
+		result.Lease.Token = token
 	}
 	return result
 }
@@ -251,7 +252,7 @@ func (p *discoveredPCP) Delete(ctx context.Context, request r.Request, lease r.L
 		return r.ErrInvalid
 	}
 	client := *p.fallback
-	client.Server = token.server
+	client.Server = token.router.Server
 	lease.Token = token.token
 	return client.Delete(ctx, request, lease)
 }

@@ -1,6 +1,9 @@
 package reachability
 
-import "time"
+import (
+	"net/netip"
+	"time"
+)
 
 // LeaseStatus describes publication authority. Only a confirmed reply can
 // extend a term. A transient failure keeps any existing term unchanged.
@@ -30,16 +33,21 @@ type MappingEvidence struct {
 	CheckAbsent MappingCheck
 }
 
+// RouterSelection pins a multi-router operation to its actual control
+// endpoint and the aliases admitted with it, even after a catalog refresh.
+type RouterSelection struct {
+	Server netip.AddrPort
+	Group  RouterGroup
+}
+
 // LeaseResult separates the right to publish from evidence that another
 // allocation could duplicate a write. Err is diagnostic only.
 type LeaseResult struct {
 	Status      LeaseStatus
 	Lease       Lease
 	Outstanding *MappingEvidence
-	// Multi-router gateways identify the logical server that granted creation.
-	// A later catalog refresh may already have changed its addresses.
-	CreationGroup RouterGroup
-	Err           error
+	Router      RouterSelection
+	Err         error
 }
 
 func Granted(lease Lease) LeaseResult {

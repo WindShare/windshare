@@ -183,23 +183,26 @@ func (m MappingEvidence) holdDuration(requested time.Duration) time.Duration {
 	}
 }
 
-func (holds creationHolds) record(key resourceKey, addr netip.Addr, now time.Time, requested time.Duration, mapping MappingEvidence) (string, time.Duration) {
-	router := key.router(addr)
-	records := holds[router]
-	if records == nil {
-		records = make(routerHolds)
-		holds[router] = records
-	}
+func (holds creationHolds) record(key resourceKey, group RouterGroup, now time.Time, requested time.Duration, mapping MappingEvidence) (string, time.Duration) {
 	duration := mapping.holdDuration(requested)
+	kind := "lease-write-unconfirmed"
+	hold := creationHold{expires: now.Add(duration)}
 	if duration == 0 {
-		records[key] = creationHold{checkAbsent: mapping.CheckAbsent, checkAfter: now.Add(requested)}
+		hold = creationHold{checkAbsent: mapping.CheckAbsent, checkAfter: now.Add(requested)}
+		kind = "lease-permanent-unconfirmed"
 		if mapping.Source == FailedMappingRollback {
-			return "lease-permanent-rollback-failed", 0
+			kind = "lease-permanent-rollback-failed"
 		}
-		return "lease-permanent-unconfirmed", 0
 	}
-	records[key] = creationHold{expires: now.Add(duration)}
-	return "lease-write-unconfirmed", duration
+	// Another protocol may expose only one address of the original server.
+	for _, addr := range group {
+		router := key.router(addr)
+		if holds[router] == nil {
+			holds[router] = make(routerHolds)
+		}
+		holds[router][key] = hold
+	}
+	return kind, duration
 }
 
 func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (creationTarget, []netip.Addr) {
@@ -242,7 +245,7 @@ func (b creationBatch) allDeferred() bool {
 func (t creationTarget) create(ctx context.Context, request Request, excluded []netip.Addr) (LeaseResult, creationBatch) {
 	var batch creationBatch
 	dynamic, ok := t.gateway.Gateway.(multiRouterGateway)
-	if !ok || (len(t.groups) == 0 && len(excluded) == 0) {
+	if !ok {
 		return t.gateway.Create(ctx, request), batch
 	}
 	groups := t.groups
@@ -252,6 +255,10 @@ func (t creationTarget) create(ctx context.Context, request Request, excluded []
 		if err != nil {
 			return Failed(err), batch
 		}
+	}
+	if len(excluded) == 0 {
+		batch.ready = groups
+		return dynamic.CreateOn(ctx, request, groups), batch
 	}
 	for _, group := range groups {
 		if group.blocked(excluded) {
@@ -264,6 +271,26 @@ func (t creationTarget) create(ctx context.Context, request Request, excluded []
 		return LeaseResult{}, batch
 	}
 	return dynamic.CreateOn(ctx, request, batch.ready), batch
+}
+
+// An unresolved write ends the batch at the responding server. Keep it
+// for recovery, plus untried servers, without replaying earlier failures.
+func (b creationBatch) remaining(responder netip.Addr) []RouterGroup {
+	for i, group := range b.ready {
+		if slices.Contains(group, responder) {
+			return append(b.deferred, b.ready[i:]...)
+		}
+	}
+	return b.deferred
+}
+
+// Static gateways describe their router up front. A discovery client can
+// identify it only after an operation has picked a server.
+func (result gatewayResult) routers() RouterGroup {
+	if len(result.Router.Group) > 0 {
+		return result.Router.Group
+	}
+	return RouterGroup{result.gateway.router}
 }
 
 // Only terminal failures consume a candidate. A canceled read can be retried
@@ -280,6 +307,8 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 	case r.refreshPending:
 		r.creation.reset()
 		r.refreshPending = false
+	case result.Outstanding != nil && len(result.Router.Group) > 0:
+		r.creation.advance(candidate, result.batch.remaining(result.Router.Server.Addr()))
 	case result.Outstanding == nil && !result.interrupted:
 		r.creation.advance(candidate, result.batch.deferred)
 	}
@@ -287,8 +316,12 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 		event.Kind = "lease-creation-deferred"
 	}
 	if result.Outstanding != nil && !a.closed && key.endpoint.Generation > a.retiredThrough {
-		event.Kind, event.CreationHold = a.holds.record(key, candidate.router, now, r.request.Lifetime, *result.Outstanding)
-		budget := r.recoveryFor(candidate.router)
+		group := result.routers()
+		if result.Router.Server.IsValid() {
+			event.GatewayID = result.Router.Server.String()
+		}
+		event.Kind, event.CreationHold = a.holds.record(key, group, now, r.request.Lifetime, *result.Outstanding)
+		budget := r.groupRecovery(group)
 		delay := budget.recordFailure(now)
 		if budget.exhausted() {
 			event.Kind = "lease-mapping-recovery-exhausted"

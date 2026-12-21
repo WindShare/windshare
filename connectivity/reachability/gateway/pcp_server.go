@@ -68,9 +68,13 @@ func (p *discoveredPCP) CreateOn(ctx context.Context, request r.Request, servers
 		result := p.fallback.probeServer(window, request, token, server)
 		outcome := result.finish(window, request)
 		stop()
-		if outcome.Status == r.LeaseGranted {
-			outcome.Lease.Token = discoveredToken{server: result.client.Server, token: outcome.Lease.Token}
-			outcome.CreationGroup = server
+		// Commit the hold before another server can succeed or cancellation
+		// can erase the failed rollback. The plan retains independent servers.
+		if outcome.Status == r.LeaseGranted || outcome.Outstanding != nil {
+			outcome.Router = r.RouterSelection{Server: result.client.Server, Group: server}
+			if outcome.Status == r.LeaseGranted {
+				outcome.Lease.Token = discoveredToken{router: outcome.Router, token: outcome.Lease.Token}
+			}
 			return outcome
 		}
 		if ctx.Err() != nil {
@@ -203,8 +207,9 @@ func (p PCP) probeServer(ctx context.Context, request r.Request, token pcpToken,
 			}
 			return result
 		}
-		// Keep one confirmed grant for cleanup if no address succeeds.
-		if !errors.Is(failure.err, errUnusablePCPMapping) {
+		// All aliases use one nonce. If none is usable, revoke once and
+		// retain the longest term that could survive a lost deletion reply.
+		if !errors.Is(failure.err, errUnusablePCPMapping) || result.lease.Lifetime > failure.lease.Lifetime {
 			failure = result
 		}
 		if ctx.Err() == nil {

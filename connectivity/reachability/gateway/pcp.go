@@ -78,7 +78,7 @@ func (p PCP) attempt(ctx context.Context, request r.Request, previous r.Lease) p
 
 func (result pcpResult) finish(ctx context.Context, request r.Request) r.LeaseResult {
 	if errors.Is(result.err, errUnusablePCPMapping) {
-		return r.Lost(revokeInvalid(ctx, &result.client, request, result.lease))
+		return revokeInvalid(ctx, &result.client, request, result.lease)
 	}
 	if errors.Is(result.err, errZeroPCPLifetime) {
 		return r.Lost(result.err)
@@ -185,7 +185,7 @@ func (p *PCP) decodeMapping(request r.Request, token pcpToken, op mappingOperati
 	// private first-hop mappings never become public candidate facts.
 	if lifetime <= 0 || lifetime > request.Lifetime || external.Port() == 0 || !r.PublicAddress(external.Addr()) {
 		if lifetime > 0 {
-			return r.Lease{External: external, Token: token}, errUnusablePCPMapping
+			return r.Lease{External: external, Lifetime: lifetime, Token: token}, errUnusablePCPMapping
 		}
 		return r.Lease{}, errZeroPCPLifetime
 	}

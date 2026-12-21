@@ -102,7 +102,7 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	external := netip.AddrPortFrom(externalIP, binary.BigEndian.Uint16(response[10:12]))
 	if external.Port() == 0 || lifetime <= 0 || lifetime > request.Lifetime {
 		if lifetime > 0 {
-			return r.Lost(revokeInvalid(ctx, p, request, r.Lease{External: external, Token: pmpToken{Epoch: epoch}}))
+			return revokeInvalid(ctx, p, request, r.Lease{External: external, Lifetime: lifetime, Token: pmpToken{Epoch: epoch}})
 		}
 		return r.Lost(fmt.Errorf("%w: %w", r.ErrLeaseLost, r.ErrInvalidResponse))
 	}
