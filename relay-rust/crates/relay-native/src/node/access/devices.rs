@@ -33,6 +33,17 @@ pub(super) struct CredentialEntry {
 }
 
 impl CredentialEntry {
+    fn new(mut value: Credential, previous: Option<&Self>) -> Self {
+        let last_use = match previous {
+            Some(previous) => {
+                value.last_used_at = value.last_used_at.max(previous.value.last_used_at);
+                Arc::clone(&previous.last_use)
+            }
+            None => Arc::new(Mutex::new(None)),
+        };
+        Self { value, last_use }
+    }
+
     pub(super) fn record_use(&self, now: u64) {
         let mut last_use = self.last_use.lock().expect("credential use");
         *last_use = (*last_use).max(Some(now));
@@ -52,8 +63,28 @@ pub(super) struct CredentialIndex {
     by_id: BTreeMap<CredentialId, usize>,
     by_digest: BTreeMap<[u8; 32], usize>,
     accounts: BTreeMap<CredentialId, BoundAccount>,
-    active_entries: Vec<usize>,
-    revoked_entries: BTreeMap<(u64, CredentialId), usize>,
+    inventory: CredentialInventory,
+}
+
+// Admission and the console share one published snapshot. Only a collision
+// needs a second entry, since the policy can mask the record consuming a slot.
+#[derive(Default)]
+struct CredentialInventory {
+    by_id: BTreeMap<CredentialId, usize>,
+    active: Vec<usize>,
+    revoked: BTreeMap<(u64, CredentialId), usize>,
+}
+
+impl CredentialInventory {
+    fn insert(&mut self, entry: usize, key: &Credential) {
+        self.by_id.insert(key.id, entry);
+        match key.state {
+            CredentialState::Active => self.active.push(entry),
+            CredentialState::Revoked { at } => {
+                self.revoked.insert((at, key.id), entry);
+            }
+        }
+    }
 }
 
 impl CredentialIndex {
@@ -62,6 +93,7 @@ impl CredentialIndex {
         for credential in configured {
             index.insert(credential.clone(), previous);
         }
+        let mut configured_only = vec![true; configured.len()];
         for device in &devices.0 {
             let key = &device.key;
             if let Some(account) = device.account {
@@ -70,8 +102,11 @@ impl CredentialIndex {
             let by_id = index.by_id.get(&key.id).copied();
             let by_digest = index.by_digest.get(&key.digest.0).copied();
             // Either the configured identifier or the key material can survive a reload.
-            if matches!(key.state, CredentialState::Revoked { .. }) {
-                for entry in by_id.into_iter().chain(by_digest) {
+            for entry in by_id.into_iter().chain(by_digest) {
+                if let Some(standalone) = configured_only.get_mut(entry) {
+                    *standalone = false;
+                }
+                if matches!(key.state, CredentialState::Revoked { .. }) {
                     index.entries[entry].value.state = key.state;
                 }
             }
@@ -79,33 +114,73 @@ impl CredentialIndex {
                 index.insert(key.clone(), previous);
             }
         }
-        for (entry, credential) in index.entries.iter().enumerate() {
-            let key = &credential.value;
-            match key.state {
-                CredentialState::Active => index.active_entries.push(entry),
-                CredentialState::Revoked { at } => {
-                    index.revoked_entries.insert((at, key.id), entry);
-                }
+        for (entry, &standalone) in configured_only.iter().enumerate() {
+            let key = &index.entries[entry].value;
+            if standalone
+                && index.by_id[&key.id] == entry
+                && index.by_digest[&key.digest.0] == entry
+            {
+                index.inventory.insert(entry, key);
             }
+        }
+        for device in &devices.0 {
+            let key = &device.key;
+            let entry = index.stored_entry(key, configured.len(), previous);
+            index.inventory.insert(entry, key);
         }
         index
     }
 
-    fn insert(&mut self, mut credential: Credential, previous: &Self) {
+    fn stored_entry(
+        &mut self,
+        key: &Credential,
+        configured_count: usize,
+        previous: &Self,
+    ) -> usize {
+        if let Some(&entry) = self.by_id.get(&key.id)
+            && entry >= configured_count
+            && self.entries[entry].value.state == key.state
+        {
+            return entry;
+        }
+
+        // A configuration override or an earlier revocation of its copy can
+        // mask an issuance that still occupies a slot. Only share use of the
+        // same key material, even when a different key reuses the identifier.
+        let usage = self.get(key.digest).or_else(|| previous.usage_for(key));
+        let entry = CredentialEntry::new(key.clone(), usage);
+        tracing::trace!(
+            event = "credential_inventory_overlap",
+            credential_id = ?key.id,
+            source = ?key.source,
+            matches_id = self.by_id.contains_key(&key.id),
+            matches_digest = self.by_digest.contains_key(&key.digest.0),
+        );
+        let slot = self.entries.len();
+        self.entries.push(entry);
+        slot
+    }
+
+    fn insert(&mut self, credential: Credential, previous: &Self) {
         let index = self.entries.len();
         self.by_id.entry(credential.id).or_insert(index);
         self.by_digest.entry(credential.digest.0).or_insert(index);
-        let last_use = match previous.by_id(credential.id) {
-            Some(previous) => {
-                credential.last_used_at = credential.last_used_at.max(previous.value.last_used_at);
-                Arc::clone(&previous.last_use)
-            }
-            None => Arc::new(Mutex::new(None)),
-        };
-        self.entries.push(CredentialEntry {
-            value: credential,
-            last_use,
-        });
+        let usage = previous.usage_for(&credential);
+        self.entries.push(CredentialEntry::new(credential, usage));
+    }
+
+    fn usage_for(&self, key: &Credential) -> Option<&CredentialEntry> {
+        self.get(key.digest).or_else(|| {
+            self.managed(key.id)
+                .filter(|entry| entry.value.digest == key.digest)
+        })
+    }
+
+    fn managed(&self, id: CredentialId) -> Option<&CredentialEntry> {
+        self.inventory
+            .by_id
+            .get(&id)
+            .map(|&entry| &self.entries[entry])
     }
 
     fn by_id(&self, id: CredentialId) -> Option<&CredentialEntry> {
@@ -128,7 +203,8 @@ impl CredentialIndex {
     }
 
     fn active_inventory(&self) -> impl Iterator<Item = &CredentialEntry> {
-        self.active_entries
+        self.inventory
+            .active
             .iter()
             .map(|&entry| &self.entries[entry])
     }
@@ -138,7 +214,8 @@ impl CredentialIndex {
         after: Option<(u64, CredentialId)>,
     ) -> impl Iterator<Item = &CredentialEntry> {
         let before = after.map_or(Bound::Unbounded, Bound::Excluded);
-        self.revoked_entries
+        self.inventory
+            .revoked
             .range((Bound::Unbounded, before))
             .rev()
             .map(|(_, &entry)| &self.entries[entry])
@@ -205,6 +282,12 @@ impl Service {
     pub(crate) fn credential_by_id(&self, id: CredentialId) -> Option<Credential> {
         self.credential_index()
             .by_id(id)
+            .map(CredentialEntry::snapshot)
+    }
+
+    pub(crate) fn managed_credential(&self, id: CredentialId) -> Option<Credential> {
+        self.credential_index()
+            .managed(id)
             .map(CredentialEntry::snapshot)
     }
 

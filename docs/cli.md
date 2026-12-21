@@ -44,7 +44,7 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 
 - Confirm a separate console before sending your device name. CLI and desktop remember the origin locally for each paired relay. Copying `config.json` alone does not transfer consent.
 - Discovery and pairing use `HTTPS_PROXY` and `NO_PROXY` from the process environment. Restart the command or app after changing them.
-- Browser approval retries until the code expires. If you quit before receiving a key, start again. Installation retries for up to 30 seconds. If confirmation is interrupted, repeat the command for the same relay.
+- Browser approval retries through outages and capacity limits until the code expires. After freeing a slot, approve the same code again. If you quit before receiving a key, start again. Installation pauses immediately if full or after up to 30 seconds offline. If confirmation is interrupted, repeat the command for the same relay.
 - A separate console requires a public HTTPS origin. For proxied requests, the proxy resolves the destination and WindShare cannot verify its final IP. Direct connections to a separate console or a relay discovered on a public IP must stay public, including on retry and cancellation. Loopback addresses may use different ports with the same scheme.
 - For browser pairing without a terminal prompt, pass `--trust-console https://console.example.com`. The origin including port must match even on retries or after prior approval. `--no-browser` leaves the approval link for you to open.
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.

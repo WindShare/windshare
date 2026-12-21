@@ -4,6 +4,7 @@ import { request, RequestError, type FaultMessage } from '../ui/request'
 
 export interface Capabilities {
   contribution?: boolean
+  owner_relay_priority?: boolean
   managed_turn?: boolean
   revocation_stops_shares?: boolean
   password_change?: boolean
@@ -39,11 +40,16 @@ export interface Enrollment {
 }
 export interface Credential {
   credential_id: string
+  source: 'node_owner' | 'owner_device' | 'service_key' | 'account_device' | 'configuration'
   name: string
   last_used_at: number | null
   revoked_at: number | null
 }
-export interface CredentialPage { credentials: Credential[]; next_cursor: string | null }
+interface CredentialCounts { issued: number; account_bound: number }
+export interface CredentialCapacity { usage: CredentialCounts; limits: CredentialCounts }
+interface ActiveCredentials extends CredentialCapacity { credentials: Credential[] }
+interface CredentialHistory { credentials: Credential[]; next_cursor: string | null }
+export type CredentialPage = ActiveCredentials | CredentialHistory
 export interface ServiceCredential { url: string; access_key: string }
 
 const MS_PER_SECOND = 1_000
@@ -111,13 +117,10 @@ export class RelayClient {
     this.call('password', { current_password: currentPassword, new_password: newPassword })
   enrollments = async (signal: AbortSignal) => (await this.call<{ enrollments: Enrollment[] }>('enrollments', undefined, signal)).enrollments
   approve = (device: Enrollment) => this.call('enrollments/approve', { enrollment_id: device.enrollment_id, user_code: device.user_code })
-  activeCredentials = async (signal: AbortSignal): Promise<CredentialPage> => ({
-    ...await this.call<{ credentials: Credential[] }>('credentials', undefined, signal),
-    next_cursor: null,
-  })
-  revokedCredentials = (signal: AbortSignal, after?: string) => this.call<CredentialPage>(
+  activeCredentials = (signal: AbortSignal) => this.call<ActiveCredentials>('credentials', undefined, signal)
+  revokedCredentials = (signal: AbortSignal, after?: string) => this.call<CredentialHistory>(
     after === undefined ? 'credentials/revoked' : 'credentials/revoked?after=' + encodeURIComponent(after), undefined, signal,
   )
   createKey = async (name: string) => (await this.call<{ configuration: ServiceCredential }>('credentials', { name })).configuration
-  revoke = (id: string, stop: boolean) => this.call('credentials/revoke', { credential_id: id, terminate_shares: stop })
+  revoke = (id: string, stop: boolean) => this.call<{ usage: CredentialCounts }>('credentials/revoke', { credential_id: id, terminate_shares: stop })
 }

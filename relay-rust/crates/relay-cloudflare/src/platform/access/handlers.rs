@@ -53,17 +53,29 @@ impl AccessObject {
                     200,
                 )
             }),
-            Claim::Poll => finish(access::claim(&mut store, body, now), |mut outcome| {
-                outcome.body["role"] = "owner".into();
-                trace(
-                    "enrollment_claimed",
-                    &json!({
-                        "enrollment_id": text_id(&outcome.enrollment_id),
-                        "credential_id": text_id(&outcome.credential_id),
-                    }),
-                );
-                reply(&outcome.body, 200)
-            }),
+            Claim::Poll => finish(
+                access::claim(&mut store, body, now),
+                |outcome| match outcome {
+                    access::ClaimOutcome::Pending { body } => {
+                        reply(&body, windshare_relay_console::http::STATUS_ACCEPTED)
+                    }
+                    access::ClaimOutcome::Issued {
+                        enrollment_id,
+                        credential_id,
+                        mut body,
+                    } => {
+                        body["role"] = "owner".into();
+                        trace(
+                            "enrollment_claimed",
+                            &json!({
+                                "enrollment_id": text_id(&enrollment_id),
+                                "credential_id": text_id(&credential_id),
+                            }),
+                        );
+                        reply(&body, 200)
+                    }
+                },
+            ),
             Claim::Install => finish(access::installed(&mut store, body, now), |outcome| {
                 if outcome.newly_installed {
                     trace(
@@ -154,7 +166,7 @@ impl AccessObject {
                         }),
                     );
                     reply(
-                        &json!({"ok": true, "termination_pending": revoked.terminate_shares}),
+                        &json!({"ok": true, "termination_pending": revoked.terminate_shares, "usage": revoked.usage.view()}),
                         200,
                     )
                 },
@@ -162,16 +174,18 @@ impl AccessObject {
             Management::Enrollments => finish(access::list_pending_enrollments(&store), |value| {
                 reply(&value, 200)
             }),
-            Management::Approve => finish(access::approve(&mut store, body, now), |outcome| {
-                trace(
-                    "enrollment_approved",
-                    &json!({
-                        "enrollment_id": text_id(&outcome.enrollment_id),
-                        "principal_id": text_id(&CloudflareAccessStore::owner_principal(db)?),
-                    }),
-                );
-                reply(&json!({"ok": true}), 200)
-            }),
+            Management::Approve => {
+                finish(access::approve_owner(&mut store, body, now), |outcome| {
+                    trace(
+                        "enrollment_approved",
+                        &json!({
+                            "enrollment_id": text_id(&outcome.enrollment_id),
+                            "principal_id": text_id(&CloudflareAccessStore::owner_principal(db)?),
+                        }),
+                    );
+                    reply(&json!({"ok": true}), 200)
+                })
+            }
         }
     }
 

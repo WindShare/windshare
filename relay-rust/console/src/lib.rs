@@ -106,6 +106,7 @@ pub fn credential_view(c: &Credential) -> Value {
     json!({
         "credential_id": text_id(&c.id),
         "principal_id": text_id(&c.principal),
+        "source": c.source,
         "name": c.name,
         "created_at": c.created_at,
         "last_used_at": c.last_used_at,

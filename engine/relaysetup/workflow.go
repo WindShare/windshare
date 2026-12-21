@@ -19,7 +19,7 @@ func (run *Service) emit(progress func(Progress), event Progress) {
 	}
 	run.dependencies.Log.Info("relay_setup", "stage", event.Stage, "operation_id", event.OperationID,
 		"enrollment_id", event.EnrollmentID, "service_login", login, "retry_after", event.RetryAfter,
-		"polling_change", event.PollingChange)
+		"polling_change", event.PollingChange, "approval_limit_notice", event.ApprovalLimitNotice)
 	if progress != nil {
 		progress(event)
 	}

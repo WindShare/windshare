@@ -81,6 +81,10 @@ impl Governor {
         }
     }
 
+    pub(super) fn governs_bandwidth(&self) -> bool {
+        self.paced.load(Ordering::Acquire)
+    }
+
     pub(super) fn publish_capacity<T>(
         &self,
         bytes_per_second: Option<u64>,
@@ -202,7 +206,7 @@ impl Governor {
         // With one local flow and no outstanding scheduled work, the socket is
         // the only bottleneck. The ordinary unpaced path takes no node-wide lock.
         if flows.len() == 1
-            && !self.paced.load(Ordering::Acquire)
+            && !self.governs_bandwidth()
             && !window.scheduled.load(Ordering::Relaxed)
         {
             let bytes = flows.next()?.1.next()?;

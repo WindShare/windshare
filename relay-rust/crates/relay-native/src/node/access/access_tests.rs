@@ -355,6 +355,7 @@ fn removing_an_issuer_disables_new_admission_and_preserves_generation_high_water
 fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
     let service = Service::default();
     let credential = Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         principal: [1; 16],
         id: [2; 16],
         name: "owner".into(),
@@ -410,6 +411,7 @@ fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
 fn owner_can_use_all_reserved_shares_beyond_per_principal_limit() {
     let service = Service::default();
     let owner_credential = Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         principal: [1; 16],
         id: [2; 16],
         name: "owner".into(),
@@ -419,6 +421,7 @@ fn owner_can_use_all_reserved_shares_beyond_per_principal_limit() {
         state: CredentialState::Active,
     };
     let guest_credential = Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         principal: [3; 16],
         id: [4; 16],
         name: "guest".into(),
@@ -574,6 +577,7 @@ fn expire_quotas_skips_write_lock_until_a_deadline_is_due() {
 fn self_hosted_contribution_opt_out_keeps_local_service_keys_and_rejects_public_callers() {
     let (service, ticket, key, generation, mut policy) = identity();
     let owner_key = Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         principal: [10; 16],
         id: [11; 16],
         name: "owner".into(),
@@ -583,6 +587,7 @@ fn self_hosted_contribution_opt_out_keeps_local_service_keys_and_rejects_public_
         state: CredentialState::Active,
     };
     let service_key = Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         principal: [20; 16],
         id: [21; 16],
         name: "automation".into(),

@@ -69,6 +69,7 @@ fn owner_node() -> windshare_relay_native::node::Settings {
     use windshare_relay_access::{Credential, Digest};
     use windshare_relay_native::node::{Ceiling, Identity, Settings};
     let owner = Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         digest: Digest::of(TEST_OWNER_TOKEN.as_bytes()),
         ..Identity::generate().unwrap().owner()
     };

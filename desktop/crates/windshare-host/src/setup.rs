@@ -47,6 +47,7 @@ pub enum SetupStep {
     Requesting,
     AwaitingApproval {
         approval: Box<DeviceApproval>,
+        last_approval_limit: Option<ApprovalLimit>,
         #[serde(default)]
         retrying: bool,
     },
@@ -55,6 +56,13 @@ pub enum SetupStep {
         retrying: bool,
     },
     Guest,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalLimit {
+    Node,
+    Account,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

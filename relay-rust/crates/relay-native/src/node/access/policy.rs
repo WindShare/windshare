@@ -30,8 +30,21 @@ pub struct Policy {
     pub shares_per_principal: usize,
     pub owner_reserved_shares: usize,
     pub trusted_issuers: Vec<TrustedIssuer>,
+    #[serde(deserialize_with = "configured_credentials")]
     pub credentials: Vec<Credential>,
     pub owner_principals: Vec<[u8; 16]>,
+}
+
+// A copied credential in node.access is a configuration entry even when
+// its original issuance record is still present in the console database.
+fn configured_credentials<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Credential>, D::Error> {
+    let mut credentials = Vec::<Credential>::deserialize(deserializer)?;
+    for credential in &mut credentials {
+        credential.source = windshare_relay_access::CredentialSource::Configuration;
+    }
+    Ok(credentials)
 }
 
 const fn unlimited_connections() -> usize {
