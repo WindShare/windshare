@@ -50,7 +50,7 @@ function RelayContent({ api, session, capabilities, page, code, token, expired, 
     return <Login area={code ? t.pairing : t.owner} initialize={!!token} expired={expired} cancelSetup={cancelSetup}
       submit={async password => { await api.signIn(password, token); resetSession() }} />
   }
-  if (code) return <Pairing api={api} code={code} />
+  if (code) return <Pairing api={api} code={code} capabilities={capabilities} />
   if (page === 'service-key') return <ServiceKey creation={keyCreation} />
   if (page === 'settings/contribution' && capabilities.contribution) return <ContributionPage api={api} />
   if (page === 'settings' && hasNodeSettings(capabilities)) {

@@ -34,15 +34,12 @@ func TestPCPDiscoveryGroupsAndPrecedence(t *testing.T) {
 	if servers[0].Addresses[0].String() != "192.168.1.3" {
 		t.Fatal("mutable config")
 	}
-	input = PCPDiscovery{Egress: "7", DefaultRouters: []netip.Addr{netip.MustParseAddr("192.168.1.1"), netip.MustParseAddr("127.0.0.1")}}
-	servers, err = DiscoverPCP(input)
-	if err != nil || len(servers) != 1 {
-		t.Fatal(servers, err)
+	catalog, err := (DHCPOptions{V4: []byte{4, 224, 0, 0, 1}}).catalog("7")
+	if err != nil || len(catalog.forRoute(netip.MustParseAddr("192.168.1.1"), "7")) != 1 {
+		t.Fatal("discard multicast then fallback", err)
 	}
-	input.DHCPv4 = []byte{4, 224, 0, 0, 1}
-	servers, err = DiscoverPCP(input)
-	if err != nil || len(servers) != 1 {
-		t.Fatal("discard multicast then fallback")
+	if len(catalog.forRoute(netip.MustParseAddr("127.0.0.1"), "7")) != 0 {
+		t.Fatal("accepted loopback router")
 	}
 	for _, bad := range []PCPDiscovery{
 		{DHCPv4: []byte{0}}, {DHCPv4: []byte{3, 1, 2, 3}}, {DHCPv4: []byte{8, 1, 2, 3, 4}}, {DHCPv6: [][]byte{{1}}},
@@ -52,6 +49,35 @@ func TestPCPDiscoveryGroupsAndPrecedence(t *testing.T) {
 		if _, err := DiscoverPCP(bad); err == nil {
 			t.Fatal(bad)
 		}
+	}
+}
+
+func TestMixedDHCPGroupsKeepTheirBoundaries(t *testing.T) {
+	first := netip.MustParseAddr("192.168.1.9")
+	second := netip.MustParseAddr("192.168.1.10")
+	third := netip.MustParseAddr("192.168.1.11")
+	native := netip.MustParseAddr("2001:4860::1")
+	option := func(addrs ...netip.Addr) []byte {
+		var data []byte
+		for _, addr := range addrs {
+			ip := addr.As16()
+			data = append(data, ip[:]...)
+		}
+		return data
+	}
+	options := DHCPOptions{V6: [][]byte{option(first, native, second), option(third)}}
+	catalog, err := options.catalog("7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(options.V6[0])
+	v4 := catalog.forRoute(netip.MustParseAddr("192.168.1.1"), "7")
+	v6 := catalog.forRoute(netip.MustParseAddr("fe80::1%7"), "7")
+	if len(v4) != 2 || !slices.Equal(v4[0].Addresses, []netip.Addr{first, second}) || !slices.Equal(v4[1].Addresses, []netip.Addr{third}) {
+		t.Fatalf("IPv4 groups = %v", v4)
+	}
+	if len(v6) != 1 || !slices.Equal(v6[0].Addresses, []netip.Addr{native}) {
+		t.Fatalf("IPv6 groups = %v", v6)
 	}
 }
 

@@ -2,7 +2,7 @@ use super::{Console, Reply, Result, database};
 use rusqlite::params;
 use serde_json::{Value, json};
 use windshare_relay_access::{
-    Enrollment, EnrollmentState, Refusal,
+    Enrollment, Refusal,
     device_login::{Approval, Invitation},
     trust::Generation,
 };
@@ -64,9 +64,30 @@ impl Console {
             issuer: grant.issuer,
             account: grant.account,
         };
-        if e.state == EnrollmentState::Pending {
-            super::devices::require_credential_capacity(db)?;
-            e.approve(e.id, now).map_err(ConsoleError::from_refusal)?;
+        if let Some(credential) = e
+            .approved_credential(now)
+            .map_err(ConsoleError::from_refusal)?
+        {
+            if credential != e.id || database::binding(db, &credential)? != Some(binding) {
+                return Err(denied().into());
+            }
+        } else {
+            let usage = database::credential_usage(db)?;
+            if let Err(limit) = usage.require_account_slot() {
+                // Keep the code usable for owner approval. No account is bound on refusal.
+                e.defer_approval(limit);
+                database::save_enrollment(db, &e)?;
+                tracing::debug!(
+                    event = "account_credential_capacity_reached",
+                    enrollment = ?e.id,
+                    ?limit,
+                    account_bound = usage.account_bound,
+                    owner_issued = usage.owner_issued
+                );
+                return Err(ConsoleError::from(limit).into());
+            }
+            e.approve_pending(e.id, now)
+                .map_err(ConsoleError::from_refusal)?;
             db.execute(
                 "INSERT INTO console_account_bindings(credential,issuer,account) VALUES(?1,?2,?3)",
                 params![
@@ -77,16 +98,6 @@ impl Console {
             )?;
             database::save_enrollment(db, &e)?;
             tracing::info!(event="service_device_bound",enrollment=?e.id,account=?grant.account);
-        } else {
-            let existing = match e.state {
-                EnrollmentState::Approved { credential }
-                | EnrollmentState::Claimed { credential }
-                | EnrollmentState::Installed { credential } => Some(credential),
-                _ => None,
-            };
-            if existing != Some(e.id) || database::binding(db, &e.id)? != Some(binding) {
-                return Err(denied().into());
-            }
         }
         self.0
             .access

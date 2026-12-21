@@ -216,7 +216,7 @@ func TestAutoApplicableDiscoveryRouteContract(t *testing.T) {
 		authority.Reconcile(t.Context(), nil)
 		time.Sleep(r.DefaultHeadStart)
 		authority.Reconcile(t.Context(), nil)
-		authority.RefreshUnavailable()
+		authority.RefreshUnavailable([]r.GatewayNetwork{v6Req.Endpoint.GatewayNetwork()})
 		authority.Reconcile(t.Context(), nil)
 		if discovers.Load() != 0 || len(auto.cache.entries) != 0 || len(events) != 0 {
 			t.Fatalf("misconfigured IPv6 Auto ran in Authority: discovers=%d cache=%d events=%+v", discovers.Load(), len(auto.cache.entries), events)

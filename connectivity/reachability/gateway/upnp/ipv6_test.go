@@ -231,7 +231,7 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 				time.Sleep(r.DefaultHeadStart)
 				a.Reconcile(t.Context(), nil)
 				// Refresh while PCP is still unavailable must not replay unsafe or denied UPnP writes.
-				a.RefreshUnavailable()
+				a.RefreshUnavailable([]r.GatewayNetwork{req.Endpoint.GatewayNetwork()})
 				a.Reconcile(t.Context(), nil)
 				if len(writes) != tc.wantWrites {
 					t.Fatalf("writes = %v (len %d), want %d", writes, len(writes), tc.wantWrites)
@@ -269,7 +269,7 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 				// after UPnP policy refusal or an unconfirmed UPnP write.
 				if tc.name != "accepted" {
 					pcp.available.Store(true)
-					a.RefreshUnavailable()
+					a.RefreshUnavailable([]r.GatewayNetwork{req.Endpoint.GatewayNetwork()})
 					a.Reconcile(t.Context(), nil)
 					if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool { return f.GatewayID == "dhcp-pcp" }) {
 						t.Fatalf("UPnP failure blocked DHCP PCP refresh: %+v", a.Facts())
@@ -528,14 +528,14 @@ func TestIPv4UPnPTerminalFailureStillAllowsDHCPPCPOnRefresh(t *testing.T) {
 		time.Sleep(r.DefaultHeadStart)
 		a.Reconcile(t.Context(), nil)
 		// Refresh while PCP is still absent must not replay the denied UPnP write.
-		a.RefreshUnavailable()
+		a.RefreshUnavailable([]r.GatewayNetwork{req.Endpoint.GatewayNetwork()})
 		a.Reconcile(t.Context(), nil)
 		if upnpWrites.Load() != 1 {
 			t.Fatalf("UPnP writes = %d, want 1", upnpWrites.Load())
 		}
 		// Once DHCP discovers a PCP server, RefreshUnavailable must still establish a lease.
 		pcp.available.Store(true)
-		a.RefreshUnavailable()
+		a.RefreshUnavailable([]r.GatewayNetwork{req.Endpoint.GatewayNetwork()})
 		a.Reconcile(t.Context(), nil)
 		if !slices.ContainsFunc(a.Facts(), func(f r.Fact) bool { return f.GatewayID == "dhcp-pcp-v4" }) {
 			t.Fatalf("IPv4 UPnP denial blocked DHCP PCP refresh: %+v", a.Facts())
@@ -616,7 +616,7 @@ func TestMultiWANProbeInterruptDoesNotPoisonSecondWAN(t *testing.T) {
 					// Let OperationTimeout expire naturally with context.DeadlineExceeded,
 					// then verify RefreshUnavailable can still succeed via wan2.
 					<-done
-					a.RefreshUnavailable()
+					a.RefreshUnavailable([]r.GatewayNetwork{req.Endpoint.GatewayNetwork()})
 				}
 				if auto.cache.isTerminal(route, req) {
 					t.Fatalf("%s multi-WAN probe poisoned route terminal set", mode)

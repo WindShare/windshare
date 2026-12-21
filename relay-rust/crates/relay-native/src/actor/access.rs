@@ -176,8 +176,8 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                     attempt = ?connection,
                     source = %port.source(),
                     ?decision,
-                    ?class,
-                    ?allowance,
+                    policy_class = ?class,
+                    authority_allowance = ?allowance,
                 );
                 decision
             }

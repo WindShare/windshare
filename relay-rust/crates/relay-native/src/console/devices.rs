@@ -5,24 +5,16 @@ use super::{
 use crate::node::access::Service;
 use anyhow::anyhow;
 use hyper::{Method, StatusCode};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use windshare_relay_access::{Credential, Digest, Enrollment};
 use windshare_relay_console::{
-    MAX_ACTIVE_CREDENTIALS,
-    access::{self, AccessError, AccessStore},
-    credentials::RevokedCredentialPosition,
+    access::{self, AccessError, AccessStore, DevicePrincipal},
+    credentials::{CredentialUsage, RevokedCredentialPosition},
     enrollment_response,
     http::ConsoleError,
     text_id,
 };
-
-pub(super) fn require_credential_capacity(db: &Connection) -> Result<()> {
-    if database::active_credentials(db)? >= MAX_ACTIVE_CREDENTIALS {
-        return Err(ConsoleError::too_many_requests("credential_capacity", 0).into());
-    }
-    Ok(())
-}
 
 fn into_anyhow<T>(result: std::result::Result<T, AccessError<anyhow::Error>>) -> Result<T> {
     match result {
@@ -98,12 +90,16 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         database::save_enrollment(&self.tx.db, enrollment)
     }
 
-    fn active_credential_count(&self) -> Result<usize> {
-        database::active_credentials(&self.tx.db)
+    fn credential_usage(&self) -> Result<CredentialUsage> {
+        database::credential_usage(&self.tx.db)
     }
 
     fn credential(&self, id: &[u8; 16]) -> Result<Option<Credential>> {
         Ok(self.access.credential_by_id(*id))
+    }
+
+    fn credential_for_revocation(&self, id: &[u8; 16]) -> Result<Option<Credential>> {
+        Ok(self.access.managed_credential(*id))
     }
 
     fn list_active_credentials(&self) -> Result<Vec<Credential>> {
@@ -121,9 +117,11 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         ))
     }
 
-    fn principal_for_installed(&mut self, credential_id: &[u8; 16]) -> Result<[u8; 16]> {
-        Ok(database::binding(&self.tx.db, credential_id)?
-            .map_or(self.owner, |binding| binding.account))
+    fn device_principal(&mut self, credential_id: &[u8; 16]) -> Result<DevicePrincipal> {
+        Ok(match database::binding(&self.tx.db, credential_id)? {
+            Some(binding) => DevicePrincipal::Account(binding.account),
+            None => DevicePrincipal::Owner(self.owner),
+        })
     }
 
     fn save_credential(&mut self, credential: &Credential) -> Result<bool> {
@@ -131,7 +129,7 @@ impl AccessStore for NativeAccessStore<'_, '_> {
     }
 
     fn cancel_installed_credential(&mut self, id: &[u8; 16], now: u64) -> Result<()> {
-        let Some(mut key) = self.access.credential_by_id(*id) else {
+        let Some(mut key) = self.credential_for_revocation(id)? else {
             return Ok(());
         };
         key.revoke(now);
@@ -186,12 +184,23 @@ impl Console {
                 }
                 response
             }
-            "/api/enrollments/claim" => {
-                let mut outcome = into_anyhow(access::claim(&mut store, body, now))?;
-                let bound = database::binding(&store.tx.db, &outcome.credential_id)?.is_some();
-                outcome.body["role"] = if bound { "account" } else { "owner" }.into();
-                outcome.body
-            }
+            "/api/enrollments/claim" => match into_anyhow(access::claim(&mut store, body, now))? {
+                access::ClaimOutcome::Pending { body } => {
+                    return Ok(Reply {
+                        status: StatusCode::ACCEPTED,
+                        ..Reply::ok(body)
+                    });
+                }
+                access::ClaimOutcome::Issued {
+                    credential_id,
+                    mut body,
+                    ..
+                } => {
+                    let bound = database::binding(&store.tx.db, &credential_id)?.is_some();
+                    body["role"] = if bound { "account" } else { "owner" }.into();
+                    body
+                }
+            },
             "/api/enrollments/installed" => {
                 let outcome = into_anyhow(access::installed(&mut store, body, now))?;
                 if outcome.newly_installed {
@@ -233,7 +242,7 @@ impl Console {
                 into_anyhow(access::list_pending_enrollments(&store))?
             }
             (&Method::POST, "/api/enrollments/approve") => {
-                let outcome = into_anyhow(access::approve(&mut store, body, now))?;
+                let outcome = into_anyhow(access::approve_owner(&mut store, body, now))?;
                 tracing::info!(
                     event = "enrollment_approved",
                     enrollment_id = %text_id(&outcome.enrollment_id)
@@ -280,7 +289,7 @@ impl Console {
                         principal_id = %text_id(&revoked.credential.principal)
                     );
                 }
-                json!({"ok": true})
+                json!({"ok": true, "usage": revoked.usage.view()})
             }
             _ => return Err(ConsoleError::not_found().into()),
         };

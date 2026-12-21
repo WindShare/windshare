@@ -136,6 +136,7 @@ impl Identity {
 
     pub fn owner(&self) -> Credential {
         Credential {
+            source: windshare_relay_access::CredentialSource::NodeOwner,
             principal: self.owner_principal,
             id: self.owner_credential,
             name: "Node owner".into(),

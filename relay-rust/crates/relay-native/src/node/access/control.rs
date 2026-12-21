@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use windshare_relay_access::{
-    Issuer,
+    AccountId, Issuer,
     blocks::Blocks,
     trust::{self, Generation, TrustStore},
     usage::{NodePolicy, Reply, SignedReply},
@@ -46,6 +46,12 @@ impl AuthorityState {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SettledAccounts<'a> {
+    pub epoch: u64,
+    pub accounts: &'a [(AccountId, u64)],
 }
 
 pub struct AccessUpdate {
@@ -127,47 +133,56 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) fn apply_access_update(&self, update: AccessUpdate, now: u64) -> Result<()> {
-        let trace_quotas = tracing::enabled!(tracing::Level::TRACE);
-        let mut traced = Vec::new();
+    pub(crate) fn apply_access_update(
+        &self,
+        mut update: AccessUpdate,
+        settled: SettledAccounts<'_>,
+        now: u64,
+    ) -> Result<()> {
         let mut state = self.write();
+        let issuer = update.authority.generation.issuer;
         let changed = state.authorities.apply(update.authority)?;
         let retired = state.quotas.retire_before(update.quota_day_floor, now);
-        let mut advanced = 0;
-        for (key, quota) in update.quotas {
-            if state.quotas.advance(key, quota, now) {
-                advanced += 1;
-                if trace_quotas {
-                    traced.push((key, quota));
-                }
+        update
+            .quotas
+            .retain(|&(key, quota)| state.quotas.advance(key, quota, now));
+        // Advance per-account settlement watermarks inside the same write lock so
+        // stopped accounts absent from Status never lose their in-flight local spend.
+        let mut settled_advanced = false;
+        if settled.epoch != 0 {
+            for &(account, day) in settled.accounts {
+                settled_advanced |=
+                    state
+                        .quotas
+                        .mark_settled((issuer, account), day, settled.epoch);
             }
         }
-        if retired != 0 || advanced != 0 {
+        if retired != 0 || !update.quotas.is_empty() || settled_advanced {
             self.bump_class_revision();
         }
         drop(state);
-        if changed || advanced != 0 {
+        if changed || !update.quotas.is_empty() {
             self.changes.send_modify(|version| *version += 1);
             tracing::debug!(
                 event = "node_access_updated",
                 issuer = ?update.authority.generation.issuer,
                 generation = update.authority.generation.number,
-                advanced,
+                advanced = update.quotas.len(),
             );
-            // Keep per-account entitlement details opt-in at TRACE and outside
-            // the state lock so 1-minute status syncs cannot flood INFO logs.
-            for ((issuer, account), quota) in traced {
-                tracing::trace!(
-                    event = "entitlement_synced",
-                    ?issuer,
-                    ?account,
-                    version = quota.version,
-                    day = quota.day,
-                    valid_until = quota.valid_until,
-                    remaining_bytes = quota.balance.map(|b| b.remaining_bytes),
-                    remaining_priority_seconds =
-                        quota.balance.map(|b| b.remaining_priority_seconds),
-                );
+            if tracing::enabled!(tracing::Level::TRACE) {
+                for ((issuer, account), quota) in update.quotas {
+                    tracing::trace!(
+                        event = "entitlement_synced",
+                        ?issuer,
+                        ?account,
+                        version = quota.version,
+                        day = quota.day,
+                        valid_until = quota.valid_until,
+                        remaining_bytes = quota.balance.map(|b| b.remaining_bytes),
+                        remaining_priority_seconds =
+                            quota.balance.map(|b| b.remaining_priority_seconds),
+                    );
+                }
             }
         }
         Ok(())

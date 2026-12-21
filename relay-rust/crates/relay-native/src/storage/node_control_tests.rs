@@ -3,7 +3,7 @@ use crate::Endpoint;
 use std::path::Path;
 use windshare_relay_access::{
     entitlement::DAY_SECONDS,
-    usage::{DayInterval, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, UsageRecord},
+    usage::{DayIntervalMs, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, UsageRecord},
 };
 
 const ISSUER_A: Issuer = [1; 32];
@@ -158,6 +158,55 @@ fn next_usage_batch_uses_queue_index_and_preserves_fifo_order_across_clock_steps
 }
 
 #[test]
+fn backlog_sample_is_bounded_per_issuer_and_ages_the_fifo_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("node.db"));
+    db.initialize_control(0).unwrap();
+    let batch = records(1, 0, 123);
+    let bytes = u64::try_from(serde_json::to_vec(&batch).unwrap().len()).unwrap();
+    db.enqueue_usage(ISSUER_B, NODE, 1, std::slice::from_ref(&batch))
+        .unwrap();
+    assert_eq!(db.usage_backlog(ISSUER_A).unwrap(), None);
+
+    db.enqueue_usage(ISSUER_A, NODE, 100, std::slice::from_ref(&batch))
+        .unwrap();
+    let limit = usize::try_from(BACKLOG_SAMPLE_LIMIT).unwrap();
+    db.enqueue_usage(ISSUER_A, NODE, 90, &vec![batch; limit])
+        .unwrap();
+    let sample = db.usage_backlog(ISSUER_A).unwrap().unwrap();
+    assert_eq!(sample.head_created_at, 100);
+    assert_eq!(sample.batches, BACKLOG_SAMPLE_LIMIT);
+    assert_eq!(sample.record_bytes, bytes * u64::from(BACKLOG_SAMPLE_LIMIT));
+    assert!(sample.truncated);
+
+    db.sync_usage_cursor(ISSUER_A, 0).unwrap();
+    let NextUsageBatch::Ready(pending) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+        panic!("expected a stamped batch");
+    };
+    assert_eq!(sample.head_slot, pending.slot);
+    db.acknowledge_usage(ISSUER_A, pending.slot, pending.seq.get())
+        .unwrap();
+    let remaining = db.usage_backlog(ISSUER_A).unwrap().unwrap();
+    assert!(!remaining.truncated);
+    assert_eq!(remaining.batches, BACKLOG_SAMPLE_LIMIT);
+    assert!(remaining.head_slot > sample.head_slot);
+    assert_eq!(remaining.head_created_at, 90);
+}
+
+#[test]
+fn enqueue_usage_rejects_empty_submission() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("node.db"));
+    db.initialize_control(0).unwrap();
+
+    let err = db
+        .enqueue_usage(ISSUER_A, NODE, DAY_SECONDS, &[])
+        .unwrap_err();
+    assert!(err.to_string().contains("empty usage submission"), "{err}");
+    assert!(!db.has_pending_usage(ISSUER_A).unwrap());
+}
+
+#[test]
 fn superseded_stamped_batches_are_quarantined_without_blocking_newer_usage() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("node.db");
@@ -308,7 +357,7 @@ fn quarantine_conflicting_usage_moves_matching_stamped_row_and_advances_cursor()
 
 fn oversized_valid_records(created_at: u64) -> Vec<UsageRecord> {
     let intervals: Vec<_> = (0..u32::try_from(MAX_RECORD_INTERVALS).unwrap())
-        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .map(|i| DayIntervalMs(2 * i, 2 * i + 1))
         .collect();
     let records: Vec<_> = (1u8..=12)
         .map(|account| UsageRecord {
@@ -439,7 +488,7 @@ fn boundary_stamped_and_non_compact_outbox_rows_within_wire_limit_are_not_quaran
     let id = [1u8; 16];
     let seq = NonZeroU64::new(1).unwrap();
     let full_intervals: Vec<_> = (0..u32::try_from(MAX_RECORD_INTERVALS).unwrap())
-        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .map(|i| DayIntervalMs(2 * i, 2 * i + 1))
         .collect();
     let day = (created_at / DAY_SECONDS).saturating_sub(1);
     let mut boundary_records: Vec<_> = (1u8..=10)

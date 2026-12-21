@@ -230,7 +230,7 @@ func TestSupersededInstallationRetainsRevocationReceipt(t *testing.T) {
 			})
 
 			_, err := installer.Run(t.Context(), Request{URL: original.RelayURL, Operation: AddProfile}, nil)
-			want := Recovery{Action: RecoveryRevoke, PairingReceipt: PairingReceipt{OperationID: original.OperationID}, RelayURL: original.RelayURL}
+			want := Recovery{Action: RecoveryRevoke, OperationID: original.OperationID, RelayURL: original.RelayURL}
 			if got := setupRecovery(t, err); got != want {
 				t.Fatalf("recovery = %+v, want %+v", got, want)
 			}

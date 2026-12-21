@@ -49,6 +49,27 @@ struct State {
     unpaced_relay_warned: bool,
 }
 
+#[must_use = "report the transition after releasing the node and governor locks"]
+enum AvailabilityChange {
+    Unchanged,
+    Available { timestamp: i64 },
+    Unavailable { reason: &'static str },
+}
+
+impl AvailabilityChange {
+    fn log(self) {
+        match self {
+            Self::Unchanged => {}
+            Self::Available { timestamp } => {
+                tracing::info!(event = "relay_service_available", timestamp);
+            }
+            Self::Unavailable { reason } => {
+                tracing::warn!(event = "relay_service_unavailable", reason);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Runtime {
     pub(crate) access: access::Service,
@@ -162,6 +183,11 @@ impl Runtime {
         !self.unavailable.load(Ordering::Acquire)
     }
 
+    pub(crate) fn has_owner_relay_priority(&self) -> bool {
+        // Both static limits and adaptive preemption give owner traffic precedence.
+        self.services().relay && self.governor.governs_bandwidth()
+    }
+
     pub(crate) fn tracks_egress_attribution(&self) -> bool {
         self.usage.is_configured() || self.has_budgets.load(Ordering::Acquire)
     }
@@ -191,15 +217,16 @@ impl Runtime {
         }
     }
 
-    fn revoke(&self, state: &mut State, reason: &str) {
-        if !state.unavailable {
-            state.unavailable = true;
-            self.unavailable.store(true, Ordering::Release);
-            self.bump_descriptor_revision();
-            self.epoch.fetch_add(1, Ordering::Release);
-            self.revocations.send_modify(|epoch| *epoch += 1);
-            tracing::warn!(event = "relay_service_unavailable", reason);
+    fn revoke(&self, state: &mut State, reason: &'static str) -> AvailabilityChange {
+        if state.unavailable {
+            return AvailabilityChange::Unchanged;
         }
+        state.unavailable = true;
+        self.unavailable.store(true, Ordering::Release);
+        self.bump_descriptor_revision();
+        self.epoch.fetch_add(1, Ordering::Release);
+        self.revocations.send_modify(|epoch| *epoch += 1);
+        AvailabilityChange::Unavailable { reason }
     }
 }
 

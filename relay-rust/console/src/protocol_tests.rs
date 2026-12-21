@@ -37,6 +37,7 @@ fn access_key_format_accepts_only_canonical_issued_keys() {
 fn manual_export_is_scoped_to_one_relay_and_public_inventory_excludes_its_secret() {
     let key = claimed_key(&[2; 32]);
     let credential = Credential {
+        source: windshare_relay_access::CredentialSource::ServiceKey,
         id: [1; 16],
         principal: [2; 16],
         name: "Build host".into(),
@@ -49,7 +50,7 @@ fn manual_export_is_scoped_to_one_relay_and_public_inventory_excludes_its_secret
         credential_view(&credential),
         json!({
             "credential_id":text_id(&credential.id),"principal_id":text_id(&credential.principal),
-            "name":"Build host","created_at":12,"last_used_at":null,"revoked_at":14,
+            "source":"service_key","name":"Build host","created_at":12,"last_used_at":null,"revoked_at":14,
         })
     );
     assert_eq!(

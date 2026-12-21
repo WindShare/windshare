@@ -186,7 +186,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let mut days = Vec::new();
         for (record, value) in self.store.scan(&prefix, None)? {
             let entry: DailyUsageRecord = serde_json::from_str(&value)?;
-            if entry.bytes > 0 || entry.priority_seconds > 0 {
+            if entry.bytes > 0 || entry.priority_ms > 0 {
                 let day = record
                     .strip_prefix(&prefix)
                     .context("invalid usage record")?
@@ -194,7 +194,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 days.push(DailyUsage {
                     day,
                     bytes: entry.bytes,
-                    priority_seconds: entry.priority_seconds,
+                    priority_seconds: entry.priority_seconds(),
                 });
             }
         }
@@ -216,6 +216,6 @@ fn account_summary_with_usage(account: Account, usage: &DailyUsageRecord) -> Acc
         email: profile.email,
         has_password: account.password.is_some(),
         today_bytes: usage.bytes,
-        today_priority_seconds: usage.priority_seconds,
+        today_priority_seconds: usage.priority_seconds(),
     }
 }

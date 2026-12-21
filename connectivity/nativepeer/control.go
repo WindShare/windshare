@@ -213,8 +213,8 @@ func (n *NativePeerConnectivity) runMaintenance(ctx context.Context, prev <-chan
 			if n.applySnapshot(snapshot) && n.refreshDemands() {
 				wakeReconcile()
 			}
-		case <-discoveryChanges:
-			n.refreshUnavailable()
+		case changed := <-discoveryChanges:
+			n.refreshUnavailable(changed)
 			syncAndSchedule()
 		case <-n.maintWake:
 			syncAndSchedule()
