@@ -88,7 +88,7 @@ func (n *NativePeerConnectivity) syncMappingReadyLocked(key pathKey, path *pathR
 	ready := (current.translated && !path.permissions.translated) || (current.host && !path.permissions.host)
 	path.permissions = current
 	if ready && path.content && !path.retired && !path.direct && path.generation == n.generation {
-		n.notifyLocked(key.session, path, Change{NetworkGenerationID: path.generation, MappingReady: true})
+		n.notifyLocked(key.session, path, Change{LocalMappingReady: true, NetworkGenerationID: path.generation})
 	}
 }
 

@@ -251,7 +251,7 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 		}{
 			{
 				name:   "network generation replaced",
-				change: nativepeer.Change{NetworkGenerationID: 2},
+				change: nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
 				want:   directReasonNetworkChanged,
 			},
 			{

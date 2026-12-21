@@ -176,7 +176,7 @@ func TestPinholeAfterTranslationWakesOnceWithoutAnotherCandidate(t *testing.T) {
 	go func() { defer close(done); h.native.Maintain(t.Context()) }()
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
+		if !change.LocalMappingReady {
 			t.Error(change)
 		}
 	case <-time.After(time.Second):
@@ -185,7 +185,7 @@ func TestPinholeAfterTranslationWakesOnceWithoutAnotherCandidate(t *testing.T) {
 	close(gateway.releaseIPv6)
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
+		if !change.LocalMappingReady {
 			t.Fatal(change)
 		}
 	case <-time.After(time.Second):
@@ -247,7 +247,7 @@ func TestTranslationAfterPinholeWakesOnce(t *testing.T) {
 	go func() { defer close(done); h.native.Maintain(t.Context()) }()
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
+		if !change.LocalMappingReady {
 			t.Fatal(change)
 		}
 	case <-time.After(time.Second):
@@ -256,7 +256,7 @@ func TestTranslationAfterPinholeWakesOnce(t *testing.T) {
 	close(releaseIPv4)
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
+		if !change.LocalMappingReady {
 			t.Fatal(change)
 		}
 	case <-time.After(time.Second):

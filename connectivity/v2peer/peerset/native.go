@@ -178,26 +178,27 @@ func (s *PeerSet) applyPeerPathControl(session protocolsession.ProtocolSessionID
 	}
 }
 func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change) {
-
 	p.mu.Lock()
 	if change.Retired {
 		p.retired = true
 		p.restartCause = errNetworkGenerationReplaced
 	}
-	if change.MappingReady {
+	if change.LocalMappingReady || change.RemoteMappingReady {
 		p.mappingPending = true
 	}
 	if change.RemoteNetworkChanged {
 		p.remoteNetworkPending = true
 	}
-	if change.NetworkGenerationID != 0 && p.networkGeneration != 0 && change.NetworkGenerationID != p.networkGeneration {
+	if change.NetworkGenerationID > p.networkGeneration {
+		if p.networkGeneration != 0 {
+			p.restartCause = errNetworkGenerationReplaced
+		}
+		p.networkGeneration = change.NetworkGenerationID
+	} else if change.LocalNetworkChanged && change.NetworkGenerationID == 0 && p.networkGeneration != 0 {
 		p.restartCause = errNetworkGenerationReplaced
 	}
-	if change.NetworkGenerationID != 0 {
-		p.networkGeneration = change.NetworkGenerationID
-	}
 	p.mu.Unlock()
-	if change.MappingReady && !change.Remote {
+	if change.LocalMappingReady && !change.Retired {
 		p.sendControl(ctx, protocolsession.PeerPathMappingReady)
 	}
 	select {

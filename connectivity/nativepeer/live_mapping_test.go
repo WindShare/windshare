@@ -137,7 +137,7 @@ func TestContentAfterBrowseTricklesBeforeSiblingLeaseCompletes(t *testing.T) {
 	}
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
+		if !change.LocalMappingReady {
 			t.Fatal(change)
 		}
 	case <-time.After(time.Second):
@@ -199,7 +199,7 @@ func TestMaintenanceAdvancesMultiGatewayFallbackWithoutTickerDelay(t *testing.T)
 	h.native.wakeMaintenance()
 	select {
 	case change := <-changes:
-		if !change.MappingReady {
+		if !change.LocalMappingReady {
 			t.Fatalf("unexpected change: %+v", change)
 		}
 	case <-time.After(MaintenanceInterval / 2):
