@@ -385,14 +385,7 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 		// Request an immediate follow-up pass whenever creation failed and
 		// another gateway remains in the plan. A catalog refresh rewinds the
 		// plan, so yield the current pass instead of re-entering step 0 inline.
-		outcome := stepDone
-		if ctx.Err() == nil && oldGateway == nil && stillNeeded && !r.plan.exhausted() && !errors.Is(err, context.Canceled) {
-			if refreshing {
-				outcome = stepYieldFallback
-			} else {
-				outcome = stepContinue
-			}
-		}
+		outcome := failureOutcome(ctx, oldGateway, stillNeeded, r.plan.exhausted(), refreshing, err)
 		a.mu.Unlock()
 		if lost {
 			a.signal()
@@ -431,6 +424,16 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 	a.emit(Event{Kind: "lease-ready", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID, ServerEpoch: lease.ServerEpoch, ServerRestarted: lease.ServerRestarted})
 	a.signal()
 	return stepDone
+}
+
+func failureOutcome(ctx context.Context, oldGateway Gateway, stillNeeded, exhausted, refreshing bool, err error) stepOutcome {
+	if ctx.Err() != nil || oldGateway != nil || !stillNeeded || exhausted || errors.Is(err, context.Canceled) {
+		return stepDone
+	}
+	if refreshing {
+		return stepYieldFallback
+	}
+	return stepContinue
 }
 
 // Caller holds a.mu so sibling replies cannot publish an obsolete server epoch.
