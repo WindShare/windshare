@@ -78,10 +78,7 @@ func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
 		t.Fatal("failed commit changed the prior configuration:", err)
 	}
-	entries, err := os.ReadDir(directory)
-	if err != nil || len(entries) != 2 || entries[1].Name() != "config.json.lock" {
-		t.Fatal("failed commit left staged credentials:", err)
-	}
+	assertNoStagedConfig(t, path)
 }
 
 func TestWindowsLoadInvalidPathDoesNotExposeLockOrCommitPath(t *testing.T) {

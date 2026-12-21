@@ -7,7 +7,7 @@ use super::{
 use crate::{
     desktop::Desktop,
     live::Runtime,
-    localization::{Language, Text, language},
+    localization::{Text, language},
     model::{Action, Overlay},
     preferences::{Persistence, ReceiveConnectivityPreference, ReceiveConnectivitySettings},
 };
@@ -15,10 +15,6 @@ use gpui::{Context, Div, ElementId, FontWeight, prelude::*, px};
 use std::collections::BTreeSet;
 use windshare_host::{PreferenceEdit, RelayMode, RelayOperation, RelayPreferences, SavedRelay};
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
-
-#[cfg(test)]
-#[path = "settings_tests.rs"]
-mod tests;
 
 const CARD_PADDING_X: f32 = 24.;
 const CARD_PADDING_Y: f32 = 20.;
@@ -63,14 +59,14 @@ impl Desktop {
     }
 
     pub(super) fn network_settings_busy(&self, cx: &gpui::App) -> bool {
-        let (pending, blocked) = match &self.runtime {
+        let busy = match &self.runtime {
             Runtime::Native(session) => {
                 let model = session.model(cx);
-                (model.setup_pending(), !model.setup.can_configure())
+                model.setup_pending() || model.setup.busy()
             }
-            Runtime::Preview(_) => (false, false),
+            Runtime::Preview(_) => false,
         };
-        pending || blocked || self.runtime.selection_disabled(cx)
+        busy || self.runtime.selection_disabled(cx)
     }
 
     pub fn network_settings_page(&self, theme: Theme, compact: bool, cx: &Context<Self>) -> Div {
@@ -303,19 +299,6 @@ impl Desktop {
         if prefs.at_capacity {
             card = card.child(theme.caption(locale.text(Text::RelaySlotsFull)));
         }
-        if let Runtime::Native(session) = &self.runtime
-            && session
-                .model(cx)
-                .setup
-                .context()
-                .is_some_and(|setup| setup.isolated_records > 0)
-        {
-            card = card.child(
-                theme
-                    .caption(locale.text(Text::DamagedPairingRecord))
-                    .text_color(Tone::Peach.text(theme)),
-            );
-        }
         if let Some(progress) = self.inline_setup_banner(theme, cx) {
             card = card.child(progress);
         }
@@ -371,7 +354,6 @@ impl Desktop {
         else {
             return None;
         };
-        // Keep paused pairings reachable while their owning share still awaits a live link.
         Some(
             theme
                 .card()
@@ -390,7 +372,10 @@ impl Desktop {
             return None;
         }
         let model = session.model(cx);
-        let banner = self.network_ui.inline_setup_banner(model)?;
+        let super::SettingsSetupBanner::InlineProgress(_) = super::settings_setup_banner(model)?
+        else {
+            return None;
+        };
         Some(
             column()
                 .min_w_0()
@@ -398,17 +383,7 @@ impl Desktop {
                 .rounded(px(12.))
                 .bg(theme.inset())
                 .gap(px(10.))
-                .when_some(banner.relay_url, |col, relay_url| {
-                    col.child(
-                        theme
-                            .label(Language::safe_display_name(relay_url), 14.)
-                            .font_family(FONT)
-                            .font_weight(FontWeight::MEDIUM)
-                            .min_w_0()
-                            .line_clamp(2),
-                    )
-                })
-                .child(self.setup_progress(theme, &model.setup, banner.can_resume, cx)),
+                .child(self.setup_progress(theme, &model.setup, cx)),
         )
     }
 
@@ -420,12 +395,6 @@ impl Desktop {
             return None;
         };
         let model = session.model(cx);
-        // Keep `inline_feedback` reporting the error for `command_feedback`
-        // refresh-notice deduplication while suppressing the duplicate bottom
-        // caption when the revocation retry banner already renders it above.
-        if self.network_ui.revocation_retry_visible(model) {
-            return None;
-        }
         let locale = language(cx);
         let feedback = self.network_ui.inline_feedback(model)?;
         let (message, tone) = match feedback {

@@ -210,34 +210,16 @@ func (failure *apiFailure) delay() time.Duration {
 	return boundedRetryDelay(failure.RetryMS)
 }
 
-func (failure *apiFailure) retryableDuring(phase setupPhase) bool {
+func (failure *apiFailure) retryableDuring(phase pollPhase) bool {
 	switch failure.ErrorCode {
 	case codeSlowDown, codeTemporarilyUnavailable:
 		return true
 	case codeAuthorizationPending:
 		// Only /claim polls for browser approval; /installed cannot advance an
 		// unclaimed enrollment, so authorization_pending there is a state mismatch.
-		_, waiting := phase.(awaiting)
-		return waiting
+		return phase == approvalPoll
 	}
 	return false
-}
-
-// Only these status/code pairs on the creation endpoint precede persistence.
-// A code alone may also appear on an unexpected response or during polling.
-func enrollmentRejectedBeforeCreation(err error) bool {
-	failure, ok := errors.AsType[*apiFailure](err)
-	if !ok {
-		return false
-	}
-	switch failure.status {
-	case http.StatusBadRequest:
-		return failure.ErrorCode == codeInvalidName || failure.ErrorCode == codeInvalidProxySource
-	case http.StatusTooManyRequests:
-		return failure.ErrorCode == codeSlowDown
-	default:
-		return false
-	}
 }
 
 // relayIdentityError records a discovery relay_url that does not match the
@@ -452,7 +434,7 @@ func (r routedRequest) exchange(out any) error {
 	}
 	return failure
 }
-func (run *workflow) discover(ctx context.Context, address string) (discovery, error) {
+func (run *Service) discover(ctx context.Context, address string) (discovery, error) {
 	var result discovery
 	parsed, err := discoveryBaseURL(address)
 	if err != nil {

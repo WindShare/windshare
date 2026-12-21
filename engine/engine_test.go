@@ -20,7 +20,6 @@ import (
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/relayprofile"
-	"github.com/windshare/windshare/engine/relaysetup"
 )
 
 func newTestEngine(t *testing.T, config Config) *Engine {
@@ -539,9 +538,7 @@ func TestReceiveFacadeSettlesInvalidRequestAndClosesAdmission(t *testing.T) {
 	if _, err := application.StartRelaySetup(context.Background(), RelaySetupRequest{}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed relay setup = %v", err)
 	}
-	if err := application.StopRelaySetupOperation(context.Background(), relaysetup.PairingReceipt{OperationID: "op-1"}, relaysetup.AbandonPairing); !errors.Is(err, ErrClosed) {
-		t.Fatalf("closed relay cancellation = %v", err)
-	}
+
 }
 
 type engineTestClock struct {

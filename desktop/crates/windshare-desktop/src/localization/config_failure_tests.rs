@@ -1,7 +1,7 @@
 use super::super::Text;
 use super::Language;
 use std::collections::HashSet;
-use windshare_host::{Failure, Setup, SetupConnectionProblem, SetupContext, SetupRecovery};
+use windshare_host::{Failure, Setup, SetupConnectionProblem, SetupContext};
 
 fn setup_context(id: &str) -> SetupContext {
     SetupContext {
@@ -12,7 +12,6 @@ fn setup_context(id: &str) -> SetupContext {
         relay_operation: None,
         relay_saved: false,
         relay_removed: false,
-        isolated_records: 0,
     }
 }
 
@@ -39,7 +38,6 @@ fn revocation_pending_preserves_primary_semantics_and_appends_proxy_guidance() {
             let error = revocation_failure(Some(problem));
             let setup = Setup::Failed {
                 context: setup_context("setup:1"),
-                recovery: Some(SetupRecovery::Revoke),
                 suggest_access_key: false,
                 error: error.clone(),
             };
@@ -84,7 +82,6 @@ fn revocation_pending_never_yields_to_timeout_or_raw_fallback() {
         let error = revocation_failure(problem);
         let setup = Setup::Failed {
             context: setup_context("setup:1"),
-            recovery: Some(SetupRecovery::Revoke),
             suggest_access_key: false,
             error: error.clone(),
         };
@@ -101,7 +98,6 @@ fn revocation_pending_never_yields_to_timeout_or_raw_fallback() {
 fn rejected_command_is_not_misformatted_as_previous_revocation_pending() {
     let previous = Setup::Failed {
         context: setup_context("setup:1"),
-        recovery: Some(SetupRecovery::Revoke),
         suggest_access_key: false,
         error: revocation_failure(Some(SetupConnectionProblem::ProxyAuth)),
     };
@@ -135,13 +131,11 @@ fn non_revocation_proxy_failure_keeps_proxy_headline_and_access_key_advice() {
         for error in [&with_problem, &code_only] {
             let setup_with_advice = Setup::Failed {
                 context: setup_context("setup:2"),
-                recovery: Some(SetupRecovery::Continue),
                 suggest_access_key: true,
                 error: error.clone(),
             };
             let setup_without_advice = Setup::Failed {
                 context: setup_context("setup:2"),
-                recovery: Some(SetupRecovery::Continue),
                 suggest_access_key: false,
                 error: error.clone(),
             };
@@ -169,21 +163,13 @@ fn non_revocation_proxy_failure_keeps_proxy_headline_and_access_key_advice() {
 }
 
 #[test]
-fn settings_changed_setup_failures_localize_in_chinese_and_stay_distinct() {
-    let pending = Failure::new(
-        "setup_settings_changed_pending",
-        "sharing settings changed during relay setup; cancel this setup and start again",
-    );
+fn settings_changed_setup_failure_localizes_in_chinese() {
     let restart = Failure::new(
         "setup_settings_changed",
-        "sharing settings changed during relay setup; start again",
+        "sharing settings changed during relay setup. Start again",
     );
 
-    let zh_pending = Language::SimplifiedChinese.failure_message(&pending);
     let zh_restart = Language::SimplifiedChinese.failure_message(&restart);
-    assert_ne!(zh_pending, pending.message);
     assert_ne!(zh_restart, restart.message);
-    assert_ne!(zh_pending, zh_restart);
-    assert_eq!(Language::English.failure_message(&pending), pending.message);
     assert_eq!(Language::English.failure_message(&restart), restart.message);
 }

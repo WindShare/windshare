@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 
 	"github.com/windshare/windshare/engine/internal/statefile"
 )
@@ -105,18 +106,15 @@ func (store FileStore) replaceEncoded(config Config, data []byte) error {
 		return err
 	}
 	err = statefile.Transact(context.Background(), path, func(tx *statefile.Transaction) error {
-		// A full import replaces the allowed set, even when the pending
-		// relay is absent from both documents. Incremental edits keep this ID.
-		operations, err := tx.Operations()
-		if err != nil {
+		if err := stageConfiguration(tx, config, data); err != nil {
 			return err
 		}
-		if len(operations) != 0 {
-			if err := tx.Put(statefile.SettingsImport, []byte(rand.Text())); err != nil {
-				return err
-			}
-		}
-		return stageConfiguration(tx, config, data)
+		// Invalidate even in-memory approvals under the same lock. The marker
+		// must precede publication, but a failed import can safely invalidate
+		// approval too. Keep single-file replacements out of the recovery log
+		// so a failed rename cannot replay an unwanted import on the next read.
+		marker := filepath.Join(statefile.StateDirectory(path), statefile.SettingsImport)
+		return statefile.Write(context.Background(), marker, []byte(rand.Text()))
 	})
 	return wrapTransactionError(path, origin, OpSave, err, false)
 }

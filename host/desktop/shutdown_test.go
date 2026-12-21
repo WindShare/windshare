@@ -3,7 +3,6 @@ package desktop
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -101,19 +100,15 @@ func TestAdmissionWithoutTaskPreservesFirstStopReason(t *testing.T) {
 	}
 }
 
-func TestCloseSeparatesEngineReleaseFromEnrollmentCleanup(t *testing.T) {
+func TestCloseReportsEngineRelease(t *testing.T) {
 	engineErr := errors.New("local resource still held")
-	const enrollmentFailure = "enrollment cancellation failed"
 	for _, tc := range []struct {
-		name             string
-		engineErr        error
-		enrollmentFailed bool
-		wantReleased     bool
+		name         string
+		engineErr    error
+		wantReleased bool
 	}{
-		{"clean", nil, false, true},
-		{"enrollment only", nil, true, true},
-		{"engine only", engineErr, false, false},
-		{"both", engineErr, true, false},
+		{"clean", nil, true},
+		{"engine only", engineErr, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newApplication("session", dependencies{
@@ -121,21 +116,15 @@ func TestCloseSeparatesEngineReleaseFromEnrollmentCleanup(t *testing.T) {
 				log:   func(string, any) {},
 			})
 			a.beginShutdown()
-			if tc.enrollmentFailed {
-				a.setup = SetupView{State: "cancel_failed", Error: &Failure{Message: enrollmentFailure}}
-			}
 			result := a.close()
 			if result.Released != tc.wantReleased {
 				t.Fatalf("close = %+v, want released %v", result, tc.wantReleased)
 			}
-			if tc.engineErr == nil && !tc.enrollmentFailed && result.Err != nil {
+			if tc.engineErr == nil && result.Err != nil {
 				t.Fatalf("clean close returned %v", result.Err)
 			}
 			if errors.Is(result.Err, engineErr) != (tc.engineErr != nil) {
 				t.Fatalf("engine error mismatch: %v", result.Err)
-			}
-			if strings.Contains(errorText(result.Err), enrollmentFailure) != tc.enrollmentFailed {
-				t.Fatalf("enrollment error mismatch: %v", result.Err)
 			}
 		})
 	}

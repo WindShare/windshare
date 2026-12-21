@@ -64,7 +64,6 @@ type dependencies struct {
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
-	stopSetup             func(context.Context, relaysetup.PairingReceipt, relaysetup.StopReason) error
 	log                   func(string, any)
 	addDropped            func(uint64)
 	senderTrace           *senderTrace
@@ -132,9 +131,7 @@ type Application struct {
 	setup                    SetupView
 	setupDiagnostics         setupDiagnostics
 	setupRequests            map[string]setupCommand
-	pairings                 map[string]sessionPairing
 	interruptSetup           context.CancelFunc
-	setupStopSource          setupStopSource
 	consoleApproval          chan struct{}
 	lifetime                 context.Context
 	cancelLifetime           context.CancelFunc
@@ -167,7 +164,6 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		subscribers:              make(map[*subscription]struct{}),
 		setup:                    SetupView{State: "idle"},
 		setupRequests:            make(map[string]setupCommand),
-		pairings:                 make(map[string]sessionPairing),
 		receiveSessions:          make(map[string]*receiveSessionRecord),
 		receives:                 make(map[string]*receiveTransferRecord),
 		receiveDownloadReceipts:  newReceiveReceipts[receiveDownloadReceipt](maximumOperations),
@@ -357,7 +353,9 @@ func (a *Application) cancel(id string) error {
 		op = &operation{id: id, createdAt: time.Now()}
 		a.operations[id] = op
 	}
-	a.cancelShareSetupsLocked(id)
+	if a.setup.OperationID == id {
+		a.stopSetupLocked()
+	}
 	if op.cancel != nil {
 		op.cancel(nil)
 	}
@@ -396,7 +394,7 @@ func (a *Application) beginShutdown() {
 		}
 	}
 	a.cancelLifetime()
-	a.stopSetupLocked(stopOnExit)
+	a.stopSetupLocked()
 	a.deps.log("host.shutdown_started", map[string]any{
 		"session_id": a.sessionID, "share_tasks": runningShares, "pending_admissions": admissions,
 	})
@@ -410,14 +408,8 @@ func (a *Application) close() CloseResult {
 	// Admission may be returning an engine handle. Join it before closing the
 	// engine so no late worker can escape the application's ownership barrier.
 	a.work.Wait()
-	a.releaseParkedSetups()
 	engineErr := a.deps.close(context.Background())
 	result := CloseResult{Released: engineErr == nil, Err: engineErr}
-	a.mu.Lock()
-	if a.setup.State == "cancel_failed" {
-		result.Err = errors.Join(engineErr, errors.New(a.setup.Error.Message))
-	}
-	a.mu.Unlock()
 	a.readers.Wait()
 	a.deps.log("host.engine_joined", map[string]any{
 		"session_id": a.sessionID, "released": result.Released, "error": errorText(result.Err),

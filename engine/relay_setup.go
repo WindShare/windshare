@@ -22,22 +22,6 @@ func (engine *Engine) StartRelaySetup(ctx context.Context, request RelaySetupReq
 	})
 }
 
-// StopRelaySetupOperation targets only the receipt returned by a joined setup.
-func (engine *Engine) StopRelaySetupOperation(ctx context.Context, receipt relaysetup.PairingReceipt, reason relaysetup.StopReason) error {
-	// Cancellation changes durable local and remote state, so shutdown must join
-	// it just as it joins enrollment instead of admitting work after Close.
-	current, err := start(engine, ctx, func(ctx context.Context, _ task.Control) task.Completion[struct{}] {
-		return task.Completion[struct{}]{Settlement: relaySetupSettlement(ctx, engine.relaySetup.StopOperation(ctx, receipt, reason))}
-	})
-	if err != nil {
-		return err
-	}
-	// The task already inherits ctx. Join it so a timeout cannot mask the
-	// distinction between a failed local write and a deferred revocation.
-	result, err := current.Wait(context.Background())
-	return errors.Join(err, result.Err)
-}
-
 // NotifyRelaySettingsChanged delivers any newly pending community eligibility
 // notice and wakes background community discovery after direct relayconfig edits.
 func (engine *Engine) NotifyRelaySettingsChanged(ctx context.Context) {

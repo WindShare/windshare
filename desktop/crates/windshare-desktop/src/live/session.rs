@@ -3,7 +3,7 @@ use crate::{
     desktop::Desktop,
     feedback::ToastAction,
     flow_state::ShareRun,
-    localization::{Text, language},
+    localization::Text,
     model::{Overlay, Page, SettingsSection, ShareSource},
 };
 use gpui::{App, AppContext, Context, Entity, Subscription, Window};
@@ -13,9 +13,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 use windshare_host::{
-    AccountProfile, AccountState, AccountStatus, AccountView, Allowance, ApprovalSource,
-    Connection, Controller, Model, Nickname, ReceiveTransitions, RelayMode, RelayPreferences,
-    SavedRelay, SetupStep, ShareState as HostShareState, StopOutcome,
+    AccountProfile, AccountState, AccountStatus, AccountView, Allowance, Connection, Controller,
+    Model, Nickname, ReceiveTransitions, RelayMode, RelayPreferences, SavedRelay, SetupStep,
+    ShareState as HostShareState, StopOutcome,
 };
 use windshare_ui::Icon;
 
@@ -188,16 +188,6 @@ impl Runtime {
         }
     }
 
-    pub fn setup_cancellation_error(&self, cx: &App) -> Option<String> {
-        if let Self::Native(session) = self
-            && let windshare_host::Setup::CancelFailed { error, .. } = &session.model(cx).setup
-        {
-            Some(language(cx).failure_message(error))
-        } else {
-            None
-        }
-    }
-
     pub fn status(&self, cx: &App) -> Text {
         let Self::Native(session) = self else {
             return Text::PreviewStatus;
@@ -301,8 +291,7 @@ impl Desktop {
             }
             _ => false,
         };
-        if approval.source == ApprovalSource::New
-            && approval.service_login.is_none()
+        if approval.service_login.is_none()
             && visible
             && window.is_visible()
             && window.is_window_active()

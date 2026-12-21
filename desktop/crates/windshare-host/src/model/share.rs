@@ -36,12 +36,6 @@ impl Share {
         )
     }
 
-    /// True once the share has published a live link or ended, after which it
-    /// can never return to pre-link setup or recovery.
-    pub const fn left_setup_stage(&self) -> bool {
-        self.is_sharing() || self.is_ended()
-    }
-
     pub const fn failure(&self) -> Option<&Failure> {
         match &self.state {
             ShareState::AwaitingConfiguration { error, .. }

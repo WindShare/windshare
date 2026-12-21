@@ -180,7 +180,7 @@ impl Desktop {
             return;
         };
         let model = session.model(cx);
-        if model.setup_pending() || !model.setup.can_configure() {
+        if model.setup_pending() || model.setup.busy() {
             return;
         }
         if let Some(Overlay::SharingSetup(_, dialog)) =
@@ -216,44 +216,6 @@ impl Desktop {
             session.controller(cx).refresh_preferences();
         }
         self.open_setup_dialog(SharingSetupTarget::Defaults, page, None, window, cx);
-    }
-
-    pub fn resume_paused_relay_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.network_settings_busy(cx) {
-            return;
-        }
-        let Runtime::Native(session) = &self.runtime else {
-            return;
-        };
-        let (setup_id, operation, relay_url) = {
-            let model = session.model(cx);
-            let Some(paused) = super::settings_paused_pairing(model) else {
-                return;
-            };
-            let Some(operation) = paused.resumable_operation else {
-                return;
-            };
-            let setup_id = model.setup.context().map_or_default(|ctx| ctx.id.clone());
-            (setup_id, operation, paused.relay_url.to_owned())
-        };
-        self.network_ui.clear_transient();
-        session.controller(cx).refresh_preferences();
-        tracing::info!(
-            event = "desktop.paused_setup_resumed",
-            session = std::process::id(),
-            setup_id = %setup_id,
-            operation = ?operation,
-        );
-        // Reopen the concrete relay form directly rather than routing through
-        // `open_sharing_setup`, so a race with settlement cannot fall back to
-        // a redundant Selection modal on top of Network Settings.
-        self.open_setup_dialog(
-            SharingSetupTarget::Defaults,
-            SetupPage::Relay(operation),
-            Some(relay_url),
-            window,
-            cx,
-        );
     }
 
     pub fn open_sharing_setup(
@@ -425,14 +387,12 @@ impl Desktop {
         let Some(setup_id) = store.model().setup.context().map(|ctx| ctx.id.clone()) else {
             return;
         };
-        let retry_revocation = store.model().setup.can_retry_revocation();
         let host = session.host.clone();
         if host.update(cx, |host, cx| host.cancel_setup(&setup_id, cx)) {
             tracing::info!(
                 event = "desktop.network_setup_cancel_requested",
                 session = std::process::id(),
                 setup_id = %setup_id,
-                retry_revocation,
             );
             self.network_ui.inline_request_id = Some(setup_id);
         }

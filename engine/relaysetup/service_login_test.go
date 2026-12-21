@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestLoopbackAccountLoginSurvivesPairingResume(t *testing.T) {
+func TestLoopbackAccountLoginOnFreshApproval(t *testing.T) {
 	const relay = "http://127.0.0.1:8484"
 	const console = "http://127.0.0.1:5174"
 	const account = "127.0.0.1:5175"
@@ -34,6 +34,8 @@ func TestLoopbackAccountLoginSurvivesPairingResume(t *testing.T) {
 			case console + "/api/enrollments":
 				return response(201, enrollmentResponse{ID: "id", VerificationURL: console + "/approve",
 					UserCode: "PAIR", IntervalMS: 1000, ExpiresAt: now.Add(time.Minute).UnixMilli(), AccountInvitation: invitation})
+			case console + "/api/enrollments/cancel":
+				return response(200, struct{}{})
 			}
 			t.Fatal("unexpected pairing request", r.URL)
 			return nil, nil
@@ -45,27 +47,25 @@ func TestLoopbackAccountLoginSurvivesPairingResume(t *testing.T) {
 	}
 	request.TrustedConsoleOrigin = console
 	want := ServiceLogin{Status: LoginAvailable, Host: account, URL: page + "#invite=" + invitation}
-	for _, source := range []ApprovalSource{ApprovalNew, ApprovalResumed} {
-		ctx, cancel := context.WithCancel(t.Context())
-		var approval *DeviceApproval
-		_, err := New(deps).Run(ctx, request, func(p Progress) {
-			if p.Approval != nil {
-				approval = p.Approval
-				cancel()
-			}
-		})
-		cancel()
-		if !errors.Is(err, context.Canceled) || approval == nil || approval.Source != source || approval.VerificationURL != console+"/approve" {
-			t.Fatalf("%s owner approval: %+v, %v", source, approval, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	var approval *DeviceApproval
+	_, err := New(deps).Run(ctx, request, func(p Progress) {
+		if p.Approval != nil {
+			approval = p.Approval
+			cancel()
 		}
-		if approval.ServiceLogin == nil || *approval.ServiceLogin != want {
-			t.Fatalf("%s login: %+v, want %+v", source, approval.ServiceLogin, want)
-		}
+	})
+	cancel()
+	if !errors.Is(err, context.Canceled) || approval == nil || approval.VerificationURL != console+"/approve" {
+		t.Fatalf("owner approval: %+v, %v", approval, err)
+	}
+	if approval.ServiceLogin == nil || *approval.ServiceLogin != want {
+		t.Fatalf("login: %+v, want %+v", approval.ServiceLogin, want)
 	}
 }
 
 func TestServiceLoginUsesOnlyTheDiscoveredDestination(t *testing.T) {
-	var pending PendingSetup
+	var pending browserPairing
 	pending.RelayURL = "https://relay.example"
 	const invite = "aW52aXRl"
 	if login, err := pending.serviceLogin(invite); err == nil || login != nil {
@@ -135,13 +135,9 @@ func TestServiceLoginDNSDuringApproval(t *testing.T) {
 func observeLoginDNS(t *testing.T, answers []loginDNSAnswer) ServiceLogin {
 	t.Helper()
 	saved := prior()
-	pending := expiredPending(time.Now())
-	saved.seedPairing(pending)
-	setExpiry(pending, time.Now().Add(time.Minute).UnixMilli())
+	pending := approvalFixture(time.Now())
 	pending.AccountLoginPage = "https://accounts.example/device"
-	enrolled := pending.enrollment()
-	enrolled.Account = &accountOffer{Invitation: "aW52aXRl"}
-	pending.phase = awaiting{Enrollment: enrolled}
+	pending.Enrollment.Account = &accountOffer{Invitation: "aW52aXRl"}
 
 	calls := 0
 	service := New(Dependencies{
@@ -170,7 +166,7 @@ func observeLoginDNS(t *testing.T, answers []loginDNSAnswer) ServiceLogin {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*loginLookupTimeout)
 	defer cancel()
 	var updates []ServiceLogin
-	_, err := service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+	_, err := service.awaitApproval(ctx, pending, func(p Progress) {
 		if p.Approval == nil || p.Approval.ServiceLogin == nil {
 			return
 		}

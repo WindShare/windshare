@@ -3,7 +3,7 @@ package relaysetup
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
+	"encoding/base64"
 	"errors"
 	"fmt"
 
@@ -11,14 +11,12 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-const revocationStage = "revoking"
-
 // A lost installation acknowledgement can leave a live credential even
 // after the approval expires. Keep only the authority to revoke that grant.
 type revocation struct {
 	claimAuthority
 	EnrollmentID string `json:"enrollment_id"`
-	KeyDigest    string `json:"key_digest,omitempty"`
+	KeyDigest    string `json:"key_digest"`
 }
 
 // The claimant can outlive the configuration that retired it. A later import
@@ -45,7 +43,9 @@ func (work revocation) inUse(saved Snapshot) bool {
 }
 
 func (work revocation) valid() bool {
-	return work.EnrollmentID != "" && work.validAuthority() &&
+	digest, err := base64.RawURLEncoding.Strict().DecodeString(work.KeyDigest)
+	return err == nil && len(digest) == sha256.Size && encode(digest) == work.KeyDigest &&
+		work.EnrollmentID != "" && work.validAuthority() &&
 		(relayprofile.Candidate{PublicURL: work.RelayURL}).Validate() == nil
 }
 
@@ -80,22 +80,12 @@ func stageRevocations(tx *statefile.Transaction, original Snapshot, after map[st
 		if before[id] == work {
 			continue
 		}
-		if original.isolatedOperation(id) {
-			return ErrDamagedSetup
-		}
 		if id != work.OperationID || !work.valid() {
 			return errors.New("invalid credential revocation record")
 		}
-		data, err := json.Marshal(work)
+		encoded, err := encodeRecord(checkpointDocument{Revocation: &work})
 		if err != nil {
 			return err
-		}
-		encoded, err := json.Marshal(checkpointDocument{Stage: revocationStage, Data: data})
-		if err != nil {
-			return err
-		}
-		if len(encoded) > maximumCheckpointBytes {
-			return errors.New("revocation record too large")
 		}
 		if err := tx.Put(recordName(id), encoded); err != nil {
 			return err
@@ -104,10 +94,10 @@ func stageRevocations(tx *statefile.Transaction, original Snapshot, after map[st
 	return nil
 }
 
-func (run *workflow) notifyCancellation(ctx context.Context, work revocation) error {
+func (run *Service) notifyCancellation(ctx context.Context, work revocation) error {
 	var response map[string]any
 	err := run.post(ctx, work.claimAuthority, "/cancel",
-		map[string]string{"enrollment_id": work.EnrollmentID, "claim_secret": work.ClaimSecret}, &response)
+		work.claimant(work.EnrollmentID), &response)
 	if err != nil {
 		logFailure(run.dependencies.Log, "relay_cancel_failed", err,
 			"operation_id", work.OperationID, "enrollment_id", work.EnrollmentID,
@@ -117,20 +107,11 @@ func (run *workflow) notifyCancellation(ctx context.Context, work revocation) er
 	return nil
 }
 
-func (work revocation) failure(err error) *SetupError {
-	// Completion may race a different active setup. Only this receipt can
-	// identify the retry, even if the final storage transaction failed.
-	return &SetupError{
-		Recovery: Recovery{Action: RecoveryRevoke, OperationID: work.OperationID, RelayURL: work.RelayURL},
-		cause:    fmt.Errorf("%w: %w", ErrRevocationPending, err),
-	}
-}
-
-func (run *workflow) revoke(ctx context.Context, saved Snapshot, work revocation) error {
+func (run *Service) revoke(ctx context.Context, saved Snapshot, work revocation) error {
 	if work.inUse(saved) {
 		run.dependencies.Log.Info("relay_revocation_skipped", "operation_id", work.OperationID, "reason", "credential_in_use")
 	} else if err := run.notifyCancellation(ctx, work); err != nil {
-		return work.failure(err)
+		return fmt.Errorf("%w: %w", ErrRevocationPending, err)
 	}
 	_, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		// A concurrent retry may already have settled this receipt and a new
@@ -141,7 +122,7 @@ func (run *workflow) revoke(ctx context.Context, saved Snapshot, work revocation
 		return nil
 	})
 	if err != nil {
-		return work.failure(err)
+		return fmt.Errorf("%w: %w", ErrRevocationPending, err)
 	}
 	run.emit(nil, Progress{Stage: "cancelled", OperationID: work.OperationID, EnrollmentID: work.EnrollmentID})
 	return nil

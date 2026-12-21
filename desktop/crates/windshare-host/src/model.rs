@@ -117,16 +117,6 @@ impl Operation {
             OperationState::Rejected(_) => true,
         }
     }
-
-    /// True once the operation has either published a live share link or ended,
-    /// after which it can never return to pre-link setup or recovery.
-    pub const fn left_setup_stage(&self) -> bool {
-        match &self.state {
-            OperationState::Submitting => false,
-            OperationState::Accepted(share) => share.left_setup_stage(),
-            OperationState::Rejected(_) => true,
-        }
-    }
 }
 
 /// Logical entry target for an in-flight single-entry receive launch
@@ -351,9 +341,7 @@ impl Model {
             return match &self.setup {
                 Setup::Finished { .. } => Some(crate::SetupSettlement::Finished),
                 Setup::Cancelled { .. } => Some(crate::SetupSettlement::Cancelled),
-                Setup::Failed { error, .. } if self.setup.is_settled() => {
-                    Some(crate::SetupSettlement::Failed(error))
-                }
+                Setup::Failed { error, .. } => Some(crate::SetupSettlement::Failed(error)),
                 _ => None,
             };
         }
@@ -444,27 +432,8 @@ impl Model {
             || self.receives.iter().any(ReceiveTransfer::is_active)
     }
 
-    fn operation_left_setup_stage(&self, operation_id: &str) -> bool {
-        !operation_id.is_empty()
-            && self
-                .operations
-                .iter()
-                .find(|operation| operation.id == operation_id)
-                .is_some_and(|operation| {
-                    operation.left_setup_stage() || self.stopping_operations.contains(&operation.id)
-                })
-    }
-
-    /// Returns the setup context while it still warrants UI attention: active
-    /// setup/cancellation work (even after its share ends), or a paused pairing
-    /// whose owning share still awaits a live link (including global Settings setups).
     pub fn live_setup(&self) -> Option<&crate::SetupContext> {
-        let context = self.setup.context()?;
-        if self.setup.has_active_work() {
-            return Some(context);
-        }
-        (self.setup.is_paused_pairing() && !self.operation_left_setup_stage(&context.operation_id))
-            .then_some(context)
+        self.setup.context().filter(|_| self.setup.busy())
     }
 
     pub fn unfinished_work(&self) -> UnfinishedWork {
@@ -475,7 +444,7 @@ impl Model {
         if self.has_active_receives() {
             bits |= UnfinishedWork::RECEIVES;
         }
-        if self.setup_pending() || self.setup.has_active_work() {
+        if self.setup_pending() || self.setup.busy() {
             bits |= UnfinishedWork::SETUP;
         }
         if self.account_busy() {
@@ -519,10 +488,7 @@ impl Model {
                 crate::SetupRequestKind::Configure | crate::SetupRequestKind::Guest
             );
         }
-        (self.setup.has_active_work()
-            || self.setup.is_paused_pairing()
-            || self.setup.can_retry_revocation())
-            && !matches!(self.setup, Setup::Cancelling { .. })
+        matches!(self.setup, Setup::Running { .. })
             && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }
 
@@ -688,22 +654,11 @@ impl Model {
                         }
                         false
                     }
-                    (Setup::Finished { .. } | Setup::Cancelled { .. }, _)
-                    | (
-                        Setup::Running { .. } | Setup::Failed { .. } | Setup::CancelFailed { .. },
-                        crate::SetupRequestKind::Configure,
-                    ) => true,
-                    (setup, crate::SetupRequestKind::Cancel { acknowledged: true }) => {
-                        // CancelFailed / RetryCancel must release the request so the user can retry cleanup.
-                        matches!(
-                            setup,
-                            Setup::CancelFailed { .. }
-                                | Setup::Failed {
-                                    recovery: Some(crate::SetupRecovery::RetryCancel),
-                                    ..
-                                }
-                        ) || setup.is_settled()
-                    }
+                    (
+                        Setup::Finished { .. } | Setup::Cancelled { .. } | Setup::Failed { .. },
+                        _,
+                    )
+                    | (Setup::Running { .. }, crate::SetupRequestKind::Configure) => true,
                     (setup, crate::SetupRequestKind::Guest) => !setup.offers_guest(),
                     _ => false,
                 };

@@ -97,10 +97,9 @@ fn unfinished_work_includes_unacknowledged_creation_and_setup_cleanup() {
         assert_eq!(model.is_operation_ended("selection"), ended, "{state}");
         assert_eq!(model.has_unfinished_work(), unfinished_work, "{state}");
     }
-    for state in ["running", "cancelling", "cancel_failed"] {
+    for state in ["running", "cancelling"] {
         model.setup = serde_json::from_value(serde_json::json!({
-            "state": state, "id": "setup:1", "frontend_saved": true,
-            "error": { "code": "setup_cancel_failed", "message": "offline" }
+            "state": state, "id": "setup:1", "frontend_saved": true
         }))
         .unwrap();
         assert!(model.has_unfinished_work(), "{state}");

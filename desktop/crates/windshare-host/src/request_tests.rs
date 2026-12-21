@@ -140,26 +140,23 @@ fn credential_commands_project_only_diagnostic_fields() {
 }
 
 #[test]
-fn replacing_a_pairing_identifies_the_previous_setup_without_logging_the_key() {
+fn manual_relay_access_sends_the_key_without_logging_it() {
     let command = Command::Configure {
         operation_id: "share".into(),
         setup: SetupInput {
             id: "new-setup".into(),
             relay_url: "https://relay.example".into(),
             relay_operation: Some(RelayOperation::AddProfile),
-            access: super::RelayAccess::ReplacePairing {
-                replace_setup_id: "original-setup".into(),
+            access: super::RelayAccess::Key {
                 access_key: "new-key-fixture".into(),
             },
             ..SetupInput::default()
         },
     };
     let fields = command.log_fields();
-    assert_eq!(fields.action, Some("replace_pairing"));
     assert!(!format!("{fields:?}").contains("new-key-fixture"));
     let wire = serde_json::to_value(&command).unwrap();
     assert_eq!(wire["setup"]["id"], "new-setup");
-    assert_eq!(wire["setup"]["replace_setup_id"], "original-setup");
     assert_eq!(wire["setup"]["access_key"], "new-key-fixture");
 }
 

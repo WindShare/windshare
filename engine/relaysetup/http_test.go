@@ -133,62 +133,37 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name      string
-		phase     setupPhase
+		phase     pollPhase
 		err       error
 		wantOK    bool
 		wantStage string
 		wantDelay time.Duration
 	}{
-		{"invalid console certificate", awaiting{}, &transportError{cause: x509.UnknownAuthorityError{}}, false, "", 0},
-		{"tls handshake error", awaiting{}, &transportError{cause: tls.AlertError(40)}, false, "", 0},
-		{"scheme mismatch", awaiting{}, &transportError{cause: http.ErrSchemeMismatch}, false, "", 0},
-		{"dns not found", awaiting{}, &transportError{cause: &net.DNSError{IsNotFound: true}}, true, codeTemporarilyUnavailable, defaultRetryDelay},
-		{"transport error", awaiting{}, &transportError{cause: errors.New("unreachable")}, true, codeTemporarilyUnavailable, defaultRetryDelay},
-		{"server 5xx default delay", awaiting{}, statusErr, true, codeTemporarilyUnavailable, defaultRetryDelay},
-		{"server 5xx honors retry_after_ms", awaiting{}, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 12_000}, true, codeTemporarilyUnavailable, 12 * time.Second},
-		{"server 5xx clamps short retry_after_ms", awaiting{}, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 250}, true, codeTemporarilyUnavailable, time.Second},
-		{"server 5xx clamps huge retry_after_ms", awaiting{}, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: math.MaxInt64}, true, codeTemporarilyUnavailable, time.Duration(math.MaxInt64).Truncate(time.Millisecond)},
-		{"server 5xx negative retry_after_ms uses default", awaiting{}, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: -1_000}, true, codeTemporarilyUnavailable, defaultRetryDelay},
-		{"api slow_down while awaiting", awaiting{}, &apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000}, true, codeSlowDown, 7 * time.Second},
-		{"api slow_down while installing", installing{}, &apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000}, true, codeSlowDown, 7 * time.Second},
-		{"api pending while awaiting", awaiting{}, &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, true, codeAuthorizationPending, 3 * time.Second},
-		{"api pending while installing is terminal", installing{}, &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, false, "", 0},
-		{"api unavailable", installing{}, &apiFailure{ErrorCode: codeTemporarilyUnavailable, RetryMS: 2_000}, true, codeTemporarilyUnavailable, 2 * time.Second},
-		{"api terminal refusal", awaiting{}, &apiFailure{ErrorCode: "invalid_request"}, false, "", 0},
-		{"api invalid proxy source", awaiting{}, &apiFailure{ErrorCode: codeInvalidProxySource}, false, "", 0},
-		{"api credential capacity", awaiting{}, &apiFailure{ErrorCode: codeCredentialCapacity}, false, "", 0},
-		{"plain error", awaiting{}, errors.New("boom"), false, "", 0},
+		{"invalid console certificate", approvalPoll, &transportError{cause: x509.UnknownAuthorityError{}}, false, "", 0},
+		{"tls handshake error", approvalPoll, &transportError{cause: tls.AlertError(40)}, false, "", 0},
+		{"scheme mismatch", approvalPoll, &transportError{cause: http.ErrSchemeMismatch}, false, "", 0},
+		{"dns not found", approvalPoll, &transportError{cause: &net.DNSError{IsNotFound: true}}, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"transport error", approvalPoll, &transportError{cause: errors.New("unreachable")}, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"server 5xx default delay", approvalPoll, statusErr, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"server 5xx honors retry_after_ms", approvalPoll, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 12_000}, true, codeTemporarilyUnavailable, 12 * time.Second},
+		{"server 5xx clamps short retry_after_ms", approvalPoll, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 250}, true, codeTemporarilyUnavailable, time.Second},
+		{"server 5xx clamps huge retry_after_ms", approvalPoll, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: math.MaxInt64}, true, codeTemporarilyUnavailable, time.Duration(math.MaxInt64).Truncate(time.Millisecond)},
+		{"server 5xx negative retry_after_ms uses default", approvalPoll, &serverStatusError{status: http.StatusServiceUnavailable, retryMS: -1_000}, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"api slow_down while awaiting", approvalPoll, &apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000}, true, codeSlowDown, 7 * time.Second},
+		{"api slow_down while installing", installationPoll, &apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000}, true, codeSlowDown, 7 * time.Second},
+		{"api pending while awaiting", approvalPoll, &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, true, codeAuthorizationPending, 3 * time.Second},
+		{"api pending while installing is terminal", installationPoll, &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, false, "", 0},
+		{"api unavailable", installationPoll, &apiFailure{ErrorCode: codeTemporarilyUnavailable, RetryMS: 2_000}, true, codeTemporarilyUnavailable, 2 * time.Second},
+		{"api terminal refusal", approvalPoll, &apiFailure{ErrorCode: "invalid_request"}, false, "", 0},
+		{"api invalid proxy source", approvalPoll, &apiFailure{ErrorCode: codeInvalidProxySource}, false, "", 0},
+		{"api credential capacity", approvalPoll, &apiFailure{ErrorCode: codeCredentialCapacity}, false, "", 0},
+		{"plain error", approvalPoll, errors.New("boom"), false, "", 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stage, delay, ok := transientFailure(test.phase, test.err)
 			if ok != test.wantOK || stage != test.wantStage || delay != test.wantDelay {
 				t.Fatalf("transientFailure(%T) = (%q, %s, %t), want (%q, %s, %t)",
 					test.phase, stage, delay, ok, test.wantStage, test.wantDelay, test.wantOK)
-			}
-		})
-	}
-}
-
-func TestEnrollmentRejectedBeforeCreationClassification(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"invalid_proxy_source", &apiFailure{status: http.StatusBadRequest, ErrorCode: codeInvalidProxySource}, true},
-		{"slow_down", &apiFailure{status: http.StatusTooManyRequests, ErrorCode: codeSlowDown, RetryMS: 5_000}, true},
-		{"invalid_name", &apiFailure{status: http.StatusBadRequest, ErrorCode: codeInvalidName}, true},
-		{"temporarily_unavailable", &apiFailure{status: http.StatusBadRequest, ErrorCode: codeTemporarilyUnavailable}, false},
-		{"uncontracted 4xx code", &apiFailure{status: http.StatusBadRequest, ErrorCode: "invalid_request"}, false},
-		{"credential_capacity", &apiFailure{status: http.StatusTooManyRequests, ErrorCode: codeCredentialCapacity}, false},
-		{"already_completed", &apiFailure{status: http.StatusConflict, ErrorCode: codeAlreadyCompleted}, false},
-		{"server 5xx", &serverStatusError{status: http.StatusServiceUnavailable}, false},
-		{"transport error", &transportError{cause: errors.New("eof"), readingBody: true}, false},
-		{"plain error", errors.New("boom"), false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if got := enrollmentRejectedBeforeCreation(test.err); got != test.want {
-				t.Fatalf("enrollmentRejectedBeforeCreation(%v) = %t, want %t", test.err, got, test.want)
 			}
 		})
 	}
@@ -279,7 +254,7 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 	t.Run("cancel 5xx failure logs http_status", func(t *testing.T) {
 		var logs bytes.Buffer
 		store := &memoryStore{saved: pendingCredential(time.Now())}
-		pending := store.saved.onlyPairing()
+		pending := store.saved.onlyInstallation()
 		service := New(Dependencies{
 			Store: store,
 			Network: fakeNetwork(func(*http.Request) (*http.Response, error) {

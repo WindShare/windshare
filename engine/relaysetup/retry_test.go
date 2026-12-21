@@ -37,11 +37,7 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
 				store := &memoryStore{saved: pendingCredential(start)}
-				pending := store.saved.onlyPairing()
-				if tc.awaitApproval {
-					pending.phase = awaiting{Enrollment: pending.enrollment()}
-					setExpiry(pending, start.Add(13*time.Second).UnixMilli())
-				}
+				pending := store.saved.onlyInstallation()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				if tc.cancel {
@@ -50,6 +46,9 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 				var requests []time.Duration
 				var changes []PollingChange
 				network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == "/api/enrollments/cancel" {
+						return response(200, struct{}{})
+					}
 					requests = append(requests, time.Since(start))
 					if !tc.stalled {
 						if len(requests) > 1 {
@@ -65,24 +64,33 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 					return nil, req.Context().Err()
 				})
 				service := New(Dependencies{Store: store, Network: network})
-				_, err := service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+				var err error
+				report := func(p Progress) {
 					if p.PollingChange != "" {
 						changes = append(changes, p.PollingChange)
 					}
-				})
+				}
+				if tc.awaitApproval {
+					store.saved = prior()
+					approval := approvalFixture(start)
+					approval.Enrollment.ExpiresAt = start.Add(13 * time.Second).UnixMilli()
+					_, err = service.finishApproval(ctx, approval, report)
+				} else {
+					_, err = service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, report)
+				}
 				if time.Since(start) != tc.wantDuration || err == nil {
 					t.Fatalf("elapsed=%v requests=%v err=%v", time.Since(start), requests, err)
 				}
 				if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
 					t.Fatal(err)
 				}
-				if tc.wantErr == ErrExpired {
-					if store.saved.onlyPairing() != nil || setupRecovery(t, err).Action != RecoveryRestart {
-						t.Fatal("expired approval still blocks new pairings")
+				if tc.wantErr == ErrExpired || tc.cancel {
+					if store.saved.onlyInstallation() != nil {
+						t.Fatal("expired or cancelled setup still blocks new installations")
 					}
 					return
 				}
-				if !unchangedAfterResume(pending, store.saved.onlyPairing()) || setupRecovery(t, err).Action != RecoveryContinue {
+				if !unchangedAfterResume(pending, store.saved.onlyInstallation()) {
 					t.Fatal("interrupting polling discarded the checkpoint")
 				}
 				if !tc.awaitApproval && !tc.stalled {
@@ -107,9 +115,8 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 func TestApprovalRespectsLongServerBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		store := &memoryStore{saved: pendingCredential(start)}
-		pending := store.saved.onlyPairing()
-		pending.phase = awaiting{Enrollment: pending.enrollment()}
+		store := &memoryStore{saved: prior()}
+		pending := approvalFixture(start)
 		var claims []time.Duration
 		network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/api/enrollments/installed" {
@@ -125,7 +132,7 @@ func TestApprovalRespectsLongServerBackoff(t *testing.T) {
 			return response(http.StatusOK, credentialResponse{ID: "credential", AccessKey: "paired"})
 		})
 		service := New(Dependencies{Store: store, Network: network})
-		_, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+		_, err := service.finishApproval(t.Context(), pending, func(p Progress) {
 			if p.PollingChange != "" {
 				t.Error("normal polling reported a network outage", p.PollingChange)
 			}
@@ -177,10 +184,9 @@ func TestApprovalCapsOversizedServerBackoff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
-				store := &memoryStore{saved: pendingCredential(start)}
-				pending := store.saved.onlyPairing()
-				pending.phase = awaiting{Enrollment: pending.enrollment()}
-				setExpiry(pending, start.Add(15*time.Minute).UnixMilli())
+				store := &memoryStore{saved: prior()}
+				pending := approvalFixture(start)
+				pending.Enrollment.ExpiresAt = start.Add(15 * time.Minute).UnixMilli()
 
 				var (
 					logs        bytes.Buffer
@@ -208,7 +214,7 @@ func TestApprovalCapsOversizedServerBackoff(t *testing.T) {
 					Network: network,
 					Log:     slog.New(slog.NewJSONHandler(&logs, nil)),
 				})
-				result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+				result, err := service.finishApproval(t.Context(), pending, func(p Progress) {
 					if p.RetryAfter > 0 {
 						retryAfters = append(retryAfters, p.RetryAfter)
 					}
@@ -241,7 +247,7 @@ func TestInstallationProtocolResponseClearsOutageWithinWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		store := &memoryStore{saved: pendingCredential(start)}
-		pending := store.saved.onlyPairing()
+		pending := store.saved.onlyInstallation()
 		var changes []PollingChange
 		network := fakeNetwork(func(*http.Request) (*http.Response, error) {
 			switch time.Since(start) {
@@ -270,7 +276,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
 			store := &memoryStore{saved: pendingCredential(start)}
-			pending := store.saved.onlyPairing()
+			pending := store.saved.onlyInstallation()
 			var attempts []time.Duration
 			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
 				attempts = append(attempts, time.Since(start))
@@ -291,7 +297,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
 			store := &memoryStore{saved: pendingCredential(start)}
-			pending := store.saved.onlyPairing()
+			pending := store.saved.onlyInstallation()
 			throttled := true
 			var attempts []time.Duration
 			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
@@ -311,11 +317,11 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 			if time.Since(start) != 20*time.Second || !slices.Equal(attempts, []time.Duration{0, 10 * time.Second, 20 * time.Second}) {
 				t.Fatalf("elapsed=%v attempts=%v", time.Since(start), attempts)
 			}
-			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+			if !unchangedAfterResume(pending, store.saved.onlyInstallation()) {
 				t.Fatalf("lost resumable pairing: %v", err)
 			}
 			throttled = false
-			if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.onlyPairing() != nil {
+			if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.onlyInstallation() != nil {
 				t.Fatalf("manual resume failed: %v", err)
 			}
 		})
@@ -325,7 +331,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
 			store := &memoryStore{saved: pendingCredential(start)}
-			pending := store.saved.onlyPairing()
+			pending := store.saved.onlyInstallation()
 			var attempts []time.Duration
 			var changes []PollingChange
 			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
@@ -352,7 +358,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 			if !slices.Equal(changes, []PollingChange{PollRetrying, PollRecovered}) {
 				t.Fatalf("changes=%v, want [retrying recovered]", changes)
 			}
-			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+			if !unchangedAfterResume(pending, store.saved.onlyInstallation()) {
 				t.Fatalf("lost resumable pairing: %v", err)
 			}
 		})
@@ -362,7 +368,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
 			store := &memoryStore{saved: pendingCredential(start)}
-			pending := store.saved.onlyPairing()
+			pending := store.saved.onlyInstallation()
 			attempts := 0
 			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
 				attempts++
@@ -374,7 +380,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 			if !ok || failure.ErrorCode != codeAuthorizationPending || attempts != 1 || time.Since(start) != 0 {
 				t.Fatalf("attempts=%d elapsed=%v err=%v", attempts, time.Since(start), err)
 			}
-			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+			if !unchangedAfterResume(pending, store.saved.onlyInstallation()) {
 				t.Fatalf("lost resumable pairing: %v", err)
 			}
 		})
@@ -384,7 +390,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
 			store := &memoryStore{saved: pendingCredential(start)}
-			pending := store.saved.onlyPairing()
+			pending := store.saved.onlyInstallation()
 			attempts := 0
 			network := fakeNetwork(func(*http.Request) (*http.Response, error) {
 				attempts++
@@ -396,7 +402,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 			if !ok || failure.ErrorCode != codeSlowDown || attempts != 1 || time.Since(start) != 0 {
 				t.Fatalf("attempts=%d elapsed=%v err=%v", attempts, time.Since(start), err)
 			}
-			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+			if !unchangedAfterResume(pending, store.saved.onlyInstallation()) {
 				t.Fatalf("lost resumable pairing: %v", err)
 			}
 		})
@@ -406,7 +412,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
 			store := &memoryStore{saved: pendingCredential(start)}
-			pending := store.saved.onlyPairing()
+			pending := store.saved.onlyInstallation()
 			attempts := 0
 			network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
 				attempts++
@@ -421,7 +427,7 @@ func TestInstallationWindowBoundsRateLimitsAndStateMismatches(t *testing.T) {
 			if attempts != 2 || time.Since(start) != installationRecoveryWindow || ConnectionProblemOf(err) != problemTimeout {
 				t.Fatalf("attempts=%d elapsed=%v problem=%q err=%v", attempts, time.Since(start), ConnectionProblemOf(err), err)
 			}
-			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+			if !unchangedAfterResume(pending, store.saved.onlyInstallation()) {
 				t.Fatalf("lost resumable pairing: %v", err)
 			}
 		})
@@ -443,9 +449,8 @@ func TestPollingRecoversFromDNSNotFound(t *testing.T) {
 		t.Run(tc.name+"/recovers across phases", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
-				store := &memoryStore{saved: pendingCredential(start)}
-				pending := store.saved.onlyPairing()
-				pending.phase = awaiting{Enrollment: pending.enrollment()}
+				store := &memoryStore{saved: prior()}
+				pending := approvalFixture(start)
 				claims, installs := 0, 0
 				network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
 					switch req.URL.Path {
@@ -470,9 +475,9 @@ func TestPollingRecoversFromDNSNotFound(t *testing.T) {
 					network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:8080"})
 				}
 				service := New(Dependencies{Store: store, Network: network})
-				result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, nil)
-				if err != nil || result.CredentialID != "credential" || store.saved.onlyPairing() != nil {
-					t.Fatalf("result=%+v err=%v pending=%+v", result, err, store.saved.onlyPairing())
+				result, err := service.finishApproval(t.Context(), pending, nil)
+				if err != nil || result.CredentialID != "credential" || store.saved.onlyInstallation() != nil {
+					t.Fatalf("result=%+v err=%v pending=%+v", result, err, store.saved.onlyInstallation())
 				}
 				if claims != 3 || installs != 3 {
 					t.Fatalf("claims=%d installs=%d, want 3 and 3", claims, installs)
@@ -484,7 +489,7 @@ func TestPollingRecoversFromDNSNotFound(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
 				store := &memoryStore{saved: pendingCredential(start)}
-				pending := store.saved.onlyPairing()
+				pending := store.saved.onlyInstallation()
 				attempts := 0
 				network := fakeNetwork(func(*http.Request) (*http.Response, error) {
 					attempts++
@@ -501,7 +506,7 @@ func TestPollingRecoversFromDNSNotFound(t *testing.T) {
 				if got := ConnectionProblemOf(err); got != tc.wantProblem {
 					t.Fatalf("problem=%q, want %q (err=%v)", got, tc.wantProblem, err)
 				}
-				if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+				if !unchangedAfterResume(pending, store.saved.onlyInstallation()) {
 					t.Fatalf("lost resumable pairing: %v", err)
 				}
 			})
@@ -542,8 +547,8 @@ func TestInitialSetupFailsImmediatelyOnDNSNotFound(t *testing.T) {
 				if time.Since(start) != 0 || attempts != wantAttempts || !errors.Is(err, dnsErr) || ConnectionProblemOf(err) != problemDNS {
 					t.Fatalf("elapsed=%v attempts=%d problem=%q err=%v", time.Since(start), attempts, ConnectionProblemOf(err), err)
 				}
-				if store.saved.onlyPairing() != nil || setupRecovery(t, err).Action != RecoveryRestart {
-					t.Fatalf("initial failure retained pending pairing: %+v %v", store.saved.onlyPairing(), err)
+				if store.saved.onlyInstallation() != nil {
+					t.Fatalf("initial failure retained pending pairing: %+v %v", store.saved.onlyInstallation(), err)
 				}
 			})
 		})

@@ -42,7 +42,7 @@ func TestNativeDiscoveryVerifiesEndpointAndUsesLocalKeyAdmission(t *testing.T) {
 				if err != nil || result.RelayURL != base {
 					t.Fatal(result, err)
 				}
-			} else if !errors.Is(err, ErrLocalCredentialRequired) || store.saved.onlyPairing() != nil {
+			} else if !errors.Is(err, ErrLocalCredentialRequired) || store.saved.onlyInstallation() != nil {
 				t.Fatal("native owner credential entered browser enrollment", err)
 			}
 			if _, err := service.Run(t.Context(), Request{URL: endpoint, Operation: AddProfile}, nil); err == nil || !strings.Contains(err.Error(), base) {
@@ -158,7 +158,7 @@ func TestNativeOwnerEnrollmentAndGuestCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := store.Load()
-	if err != nil || !cancelled || saved.onlyPairing() != nil || len(saved.OwnedNative()) != 0 || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "" || saved.Profiles[0].Role != "" {
+	if err != nil || !cancelled || saved.onlyInstallation() != nil || len(saved.OwnedNative()) != 0 || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "" || saved.Profiles[0].Role != "" {
 		t.Fatal("guest switch retained the pending enrollment or owner credentials", err)
 	}
 	role = ""
@@ -244,21 +244,16 @@ func TestOnlyInstallationCommitAppliesObservedPublicRelayToEligibility(t *testin
 	}
 	baseCfg := relayconfig.Config{Profiles: []relayprofile.Candidate{existingOwner}}
 
-	newPendingOwner := func(t *testing.T, store FileStore) *PendingSetup {
+	newPendingOwner := func(t *testing.T, store FileStore) *installationRecord {
 		t.Helper()
-		p := pendingCredential(now).onlyPairing()
+		p := pendingCredential(now).onlyInstallation()
 		p.RelayURL = pendingURL
 		p.ConsoleURL = pendingURL
 		p.Node = existingOwner.Node
 		p.PublicRelay = serviceauthority.RelayAnonymous
-		enrollment := p.enrollment()
-		enrollment.VerificationURL = pendingURL + "/approve"
-		p.phase = installing{
-			Enrollment: enrollment,
-			Credential: credential{ID: "cred-b", AccessKey: "claimed-owner-key", Role: relayprofile.Owner},
-		}
+		p.Credential = credential{ID: "cred-b", AccessKey: "claimed-owner-key", Role: relayprofile.Owner}
 		if _, err := store.Update(t.Context(), func(s *Snapshot) error {
-			s.seedPairing(p)
+			s.seedInstallation(p)
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -288,7 +283,7 @@ func TestOnlyInstallationCommitAppliesObservedPublicRelayToEligibility(t *testin
 				t.Fatal(err)
 			}
 			store := FileStore{Settings: settings}
-			pending := newPendingOwner(t, store)
+			newPendingOwner(t, store)
 			if scenario == "retire-invalidated" {
 				if err := settings.Replace(baseCfg); err != nil {
 					t.Fatal(err)
@@ -314,9 +309,7 @@ func TestOnlyInstallationCommitAppliesObservedPublicRelayToEligibility(t *testin
 
 			var req Request
 			switch scenario {
-			case "replace-pairing":
-				req = Request{URL: pendingURL, Operation: AddProfile, AccessKey: "manual-key", Replacement: ownedSwitch(pending.receipt())}
-			case "retire-invalidated":
+			case "replace-pairing", "retire-invalidated":
 				req = Request{URL: pendingURL, Operation: AddProfile, AccessKey: "manual-key"}
 			case "install-commit":
 				req = Request{URL: pendingURL, Operation: AddProfile}

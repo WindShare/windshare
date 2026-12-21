@@ -47,10 +47,7 @@ func TestSaveReplacesEntireSelectionAndRetainsAddressBoundCredentials(t *testing
 	if err != nil || loaded.FrontURL != "" || !reflect.DeepEqual(loaded.Profiles, private) {
 		t.Fatal("relay-only replacement retained an unrelated frontend:", err)
 	}
-	entries, err := os.ReadDir(filepath.Dir(path))
-	if err != nil || len(entries) != 2 || entries[0].Name() != filepath.Base(path) || entries[1].Name() != filepath.Base(path)+".lock" {
-		t.Fatal("import left a staged credential file:", err)
-	}
+	assertNoStagedConfig(t, path)
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(path)
 		if err != nil || info.Mode().Perm() != privateFileMode {
@@ -142,5 +139,18 @@ func TestSaveRefusesSymlinkDestination(t *testing.T) {
 	}
 	if after, err := os.ReadFile(target); err != nil || string(after) != "keep" {
 		t.Fatal("import modified the symbolic destination's target:", err)
+	}
+}
+
+func assertNoStagedConfig(t *testing.T, path string) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(path))
+	base := filepath.Base(path)
+	if err != nil || len(entries) != 3 || entries[0].Name() != base || entries[1].Name() != base+".lock" || entries[2].Name() != base+".state" {
+		t.Fatalf("unexpected configuration files %v: %v", entries, err)
+	}
+	sidecars, err := os.ReadDir(path + ".state")
+	if err != nil || len(sidecars) != 1 || sidecars[0].Name() != "settings-import" {
+		t.Fatalf("expected only the import marker, got %v: %v", sidecars, err)
 	}
 }

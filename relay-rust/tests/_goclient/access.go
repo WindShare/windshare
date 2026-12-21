@@ -92,7 +92,7 @@ func accessScenario(endpoint, console string) {
 	check(err)
 	saved, err := store.Load()
 	check(err)
-	require(saved.PendingFor(baseURL) == nil && len(saved.Profiles) == 1 && len(saved.ActiveRelays) == 1, "automatic setup did not commit private selection")
+	require(!saved.HasPendingInstallation(baseURL) && len(saved.Profiles) == 1 && len(saved.ActiveRelays) == 1, "automatic setup did not commit private selection")
 	require(saved.ConsoleApprovals.Allows(baseURL, console), "separate console was not remembered")
 	require(saved.Profiles[0].ManagedTurn, "automatic setup did not record advertised managed TURN capability")
 	first := managedCredential{AccessKey: saved.Profiles[0].AccessKey}

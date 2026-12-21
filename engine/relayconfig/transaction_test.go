@@ -152,7 +152,7 @@ func TestTransactionChild(t *testing.T) {
 	}
 }
 
-func TestReplaceAdvancesSettingsImportOnlyWithPendingOperationsWhileUpdatePreservesIt(t *testing.T) {
+func TestReplaceInvalidatesInMemoryApprovalWhileUpdatePreservesIt(t *testing.T) {
 	store := FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 	readImportID := func() (string, bool) {
 		t.Helper()
@@ -175,18 +175,6 @@ func TestReplaceAdvancesSettingsImportOnlyWithPendingOperationsWhileUpdatePreser
 		return id, exists
 	}
 
-	if err := store.Replace(emptyConfig()); err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := readImportID(); exists {
-		t.Fatal("Replace wrote SettingsImport without any pending setup operation")
-	}
-
-	if err := store.Transact(t.Context(), func(tx *statefile.Transaction, _ Config) error {
-		return tx.Put("setup/pending.json", []byte("{}"))
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := store.Update(t.Context(), func(c *Config) error {
 		c.FrontURL = "https://front-a.example"
 		return nil
@@ -196,13 +184,12 @@ func TestReplaceAdvancesSettingsImportOnlyWithPendingOperationsWhileUpdatePreser
 	if _, exists := readImportID(); exists {
 		t.Fatal("Update unexpectedly created SettingsImport")
 	}
-
 	if err := store.Replace(emptyConfig()); err != nil {
 		t.Fatal(err)
 	}
 	first, exists := readImportID()
 	if !exists || first == "" {
-		t.Fatalf("Replace did not record SettingsImport with pending operation: (%q, %v)", first, exists)
+		t.Fatalf("Replace did not record SettingsImport: (%q, %v)", first, exists)
 	}
 
 	if _, err := store.Update(t.Context(), func(c *Config) error {

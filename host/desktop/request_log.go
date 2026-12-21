@@ -442,9 +442,8 @@ func (a *Application) logSetupResult(event string) {
 		"relay_origin": endpointOrigin(setup.RelayURL), "state": setup.State,
 		"last_step":      a.setupDiagnostics.lastStep,
 		"frontend_saved": setup.FrontendSaved, "relay_saved": setup.RelaySaved,
-		"relay_removed": setup.RelayRemoved, "recovery": setup.Recovery,
-		"revocation_pending": setup.RevocationPending,
-		"relay_operation":    setup.RelayOperation,
+		"relay_removed":   setup.RelayRemoved,
+		"relay_operation": setup.RelayOperation,
 	}
 	if progress := a.setupDiagnostics.lastProgress; progress != "" {
 		fields["last_progress"] = progress

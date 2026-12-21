@@ -47,42 +47,34 @@ func (outage *pollOutage) observe(started, now time.Time, failure error, stage s
 	return ""
 }
 
-// Approval expires on the server's clock. A lost installation acknowledgment
-// may still be recoverable after that expiry, so only the interactive recovery
-// window limits installation polling.
-func pollDeadline(phase setupPhase, phaseStart time.Time) time.Time {
-	if approval, ok := phase.(awaiting); ok {
-		return time.UnixMilli(approval.Enrollment.ExpiresAt)
-	}
-	return phaseStart.Add(installationRecoveryWindow)
+// The console sets the approval expiry. Activation may already have
+// succeeded after that expiry, so confirmation gets its own retry window.
+type pollPhase uint8
+
+const (
+	approvalPoll pollPhase = iota
+	installationPoll
+)
+
+type pollPlan struct {
+	phase                     pollPhase
+	operationID, enrollmentID string
+	deadline                  time.Time
+	interval                  time.Duration
 }
 
-func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress func(Progress), attempt func(context.Context) error) error {
-	var (
-		deadline    time.Time
-		hasDeadline bool
-		interval    time.Duration
-	)
-	approval, waiting := pending.phase.(awaiting)
-	if waiting {
-		interval = time.Duration(approval.Enrollment.IntervalMS) * time.Millisecond
-	}
+func (run *Service) poll(ctx context.Context, plan pollPlan, progress func(Progress), attempt func(context.Context) error) error {
 	var outage pollOutage
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		started := run.dependencies.Now()
-		if !hasDeadline {
-			deadline = pollDeadline(pending.phase, started)
-			hasDeadline = true
+		if !started.Before(plan.deadline) {
+			return run.endPolling(plan, outage.failure)
 		}
-		if !started.Before(deadline) {
-			return run.endPolling(pending, outage.failure)
-		}
-		// Bound the in-flight request as well as the backoff. The parent must
-		// remain usable for the checkpoint or expiry cleanup after polling.
-		request, cancel := context.WithTimeout(ctx, deadline.Sub(started))
+		// The parent must remain usable for the local commit after polling.
+		request, cancel := context.WithTimeout(ctx, plan.deadline.Sub(started))
 		err := attempt(request)
 		timedOut := request.Err() == context.DeadlineExceeded
 		cancel()
@@ -93,23 +85,23 @@ func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress f
 			return ctx.Err()
 		}
 		if timedOut {
-			return run.endPolling(pending, outage.failure)
+			return run.endPolling(plan, outage.failure)
 		}
-		stage, delay, retry := transientFailure(pending.phase, err)
+		stage, delay, retry := transientFailure(plan.phase, err)
 		if !retry {
 			return err
 		}
 		now := run.dependencies.Now()
-		delay = max(delay, interval)
-		remaining := deadline.Sub(now)
-		if waiting {
+		delay = max(delay, plan.interval)
+		remaining := plan.deadline.Sub(now)
+		if plan.phase == approvalPoll {
 			if remaining <= 0 {
-				return run.endPolling(pending, outage.failure)
+				return run.endPolling(plan, outage.failure)
 			}
 			if delay > maximumApprovalRetryDelay && remaining > maximumApprovalRetryDelay {
 				run.dependencies.Log.Info("relay_approval_retry_clamped",
-					"operation_id", pending.OperationID,
-					"enrollment_id", pending.enrollment().ID,
+					"operation_id", plan.operationID,
+					"enrollment_id", plan.enrollmentID,
 					"stage", stage,
 					"requested_retry_after", delay,
 					"clamped_retry_after", maximumApprovalRetryDelay,
@@ -121,27 +113,27 @@ func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress f
 			// Another installation retry cannot start before the interactive
 			// window ends; surface the real failure immediately and keep the
 			// checkpoint resumable instead of sleeping without retrying.
-			return run.endPolling(pending, err, "retry_after", delay, "remaining", max(remaining, 0))
+			return run.endPolling(plan, err, "retry_after", delay, "remaining", max(remaining, 0))
 		}
 		change := outage.observe(started, now, err, stage, delay)
-		run.emit(progress, Progress{Stage: stage, OperationID: pending.OperationID,
-			EnrollmentID: pending.enrollment().ID, RetryAfter: delay, PollingChange: change})
+		run.emit(progress, Progress{Stage: stage, OperationID: plan.operationID,
+			EnrollmentID: plan.enrollmentID, RetryAfter: delay, PollingChange: change})
 		if err := run.dependencies.Wait(ctx, delay); err != nil {
 			return err
 		}
 	}
 }
 
-func (run *workflow) endPolling(pending *PendingSetup, failure error, attrs ...any) error {
-	if _, waiting := pending.phase.(awaiting); waiting {
+func (run *Service) endPolling(plan pollPlan, failure error, attrs ...any) error {
+	if plan.phase == approvalPoll {
 		return ErrExpired
 	}
 	if failure == nil {
 		failure = &transportError{method: http.MethodPost, cause: context.DeadlineExceeded}
 	}
 	base := [...]any{
-		"operation_id", pending.OperationID,
-		"enrollment_id", pending.enrollment().ID,
+		"operation_id", plan.operationID,
+		"enrollment_id", plan.enrollmentID,
 		"window", installationRecoveryWindow,
 		"problem", ConnectionProblemOf(failure),
 	}
@@ -180,7 +172,7 @@ func retryableProxyFailure(failure *proxyFailure) bool {
 // transientFailure classifies failures that a polling phase should back off
 // and retry, mapping transport outages and 5xx responses onto the same progress
 // stage while preserving distinct error types for callers and logs.
-func transientFailure(phase setupPhase, err error) (stage string, delay time.Duration, ok bool) {
+func transientFailure(phase pollPhase, err error) (stage string, delay time.Duration, ok bool) {
 	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
 		if !retryableProxyFailure(proxy) {
 			return "", 0, false

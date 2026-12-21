@@ -123,7 +123,7 @@ func (request Request) checkSavedConsole(authority claimAuthority) error {
 	return request.checkConsole(d)
 }
 
-func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pending *PendingSetup, request Request) error {
+func (run *Service) authorizeConsole(ctx context.Context, saved Snapshot, pending *browserPairing, request Request) error {
 	d, err := resolveDestination(pending.RelayURL, pending.ConsoleURL)
 	if err != nil {
 		return err

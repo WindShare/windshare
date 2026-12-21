@@ -517,9 +517,6 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Vec<gpui::Div> {
         let mut notices = self.runtime_notices(theme, rendered_config, cx);
-        if let Some(error) = self.runtime.setup_cancellation_error(cx) {
-            notices.push(self.setup_cancellation_notice(theme, &error, cx));
-        }
         if let Some(notice) = self.community_paused_notice(theme, cx) {
             notices.push(notice);
         }

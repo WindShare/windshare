@@ -1,6 +1,6 @@
 use super::{
     SetupDialog, SetupDialogEvent, SetupPage,
-    dialog_host::{DialogFeedback, RelayAction, revocation_pending_for},
+    dialog_host::DialogFeedback,
     relay_preferences::{
         community_toggle, relay_actions_drawer, relay_actions_toggle, relay_mode_option,
     },
@@ -66,7 +66,7 @@ impl Render for SetupDialog {
             }
             SetupPage::Relay(_) => panel.child(self.connect_relay_fields(
                 theme,
-                locked || !self.setup(cx).can_configure(),
+                locked || self.setup(cx).busy(),
                 busy,
                 close_on_back,
                 cx,
@@ -94,7 +94,6 @@ impl SetupDialog {
                 super::SetupSource::Native { host, .. } => Some(host),
                 super::SetupSource::Preview { .. } => None,
             },
-            None,
             |cx| {
                 Button::new("connect-as-guest", language(cx).text(Text::ConnectAsGuest))
                     .style(ButtonStyle::Quiet)
@@ -398,15 +397,7 @@ impl SetupDialog {
     fn feedback_view(&self, theme: Theme, cx: &Context<Self>) -> Option<Div> {
         let locale = language(cx);
         let setup = self.setup(cx);
-        if self.shows_setup_failure(cx) {
-            return Some(self.progress_view(theme, cx));
-        }
         match &self.feedback {
-            Some(DialogFeedback::RevocationPending { setup_id })
-                if revocation_pending_for(setup, setup_id) =>
-            {
-                Some(self.progress_view(theme, cx))
-            }
             Some(DialogFeedback::Notice(label)) => Some(
                 theme
                     .caption(locale.text(*label))
@@ -429,12 +420,8 @@ impl SetupDialog {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let action = self.relay_action(cx);
-        let input_ready = self.input_submittable(cx) && action != RelayAction::CancelFirst;
-        let label = match &action {
-            RelayAction::Connect | RelayAction::CancelFirst => self.page.title(),
-            RelayAction::ReplacePairing(_) => Text::ReplacePairingWithKey,
-        };
+        let label = self.page.title();
+        let input_ready = self.input_submittable(cx);
         column()
             .gap(px(16.))
             .child(
@@ -459,10 +446,7 @@ impl SetupDialog {
                             .style(ButtonStyle::Primary)
                             .disabled(blocked || !input_ready)
                             .on_press(cx.listener(move |this, (), _, cx| {
-                                // A delayed click may only abandon the pairing shown at render.
-                                if this.relay_action(cx) == action {
-                                    this.submit(cx);
-                                }
+                                this.submit(cx);
                             })),
                     )
                     .child(Self::back_button(busy, close_on_back, cx)),

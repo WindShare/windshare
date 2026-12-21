@@ -42,7 +42,7 @@ func TestProxyHandshakeFailuresPreservePairing(t *testing.T) {
 		{"proxy restarting", "http", "", problemProxy, lastRetryAt},
 		{"temporary outage", "http", "HTTP/1.1 503 Unavailable\r\n\r\n", problemProxy, lastRetryAt},
 	} {
-		check := func(t *testing.T, saved Snapshot) {
+		check := func(t *testing.T, saved Snapshot, waiting bool) {
 			t.Helper()
 			var dials atomic.Int32
 			transport := &http.Transport{
@@ -68,7 +68,7 @@ func TestProxyHandshakeFailuresPreservePairing(t *testing.T) {
 			}
 			now := start
 			store := &memoryStore{saved: saved}
-			initial := store.saved.onlyPairing()
+			initial := store.saved.onlyInstallation()
 			waits := 0
 			service := New(Dependencies{Store: store, Network: NewNetwork(transport),
 				Now: func() time.Time { return now },
@@ -81,27 +81,29 @@ func TestProxyHandshakeFailuresPreservePairing(t *testing.T) {
 					return nil
 				},
 			})
-			_, err := service.Run(t.Context(), Request{URL: initial.RelayURL, Operation: AddProfile}, nil)
+			var err error
+			if waiting {
+				_, err = service.awaitApproval(t.Context(), approvalFixture(start), nil)
+			} else {
+				_, err = service.Run(t.Context(), Request{URL: initial.RelayURL, Operation: AddProfile}, nil)
+			}
 			if got := ConnectionProblemOf(err); got != tc.problem || now.Sub(start) != tc.recovery || dials.Load() == 0 {
 				t.Fatalf("problem=%q attempts=%d waits=%d err=%v", got, dials.Load(), waits, err)
 			}
 			if tc.recovery == 0 && dials.Load() != 1 {
 				t.Fatalf("expected a single proxy handshake, got %d", dials.Load())
 			}
-			if setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(initial, store.saved.onlyPairing()) {
+			if !waiting && !unchangedAfterResume(initial, store.saved.onlyInstallation()) {
 				t.Fatal("stopping automatic retries displaced the existing pairing")
 			}
 		}
 		t.Run(tc.name+"/installing", func(t *testing.T) {
-			check(t, pendingCredential(start))
+			check(t, pendingCredential(start), false)
 		})
 		// Retrying an outage until approval expires would legitimately clear the pairing.
 		if tc.recovery == 0 {
 			t.Run(tc.name+"/awaiting", func(t *testing.T) {
-				saved := pendingCredential(start)
-				pending := saved.onlyPairing()
-				pending.phase = awaiting{Enrollment: pending.enrollment()}
-				check(t, saved)
+				check(t, prior(), true)
 			})
 		}
 	}
@@ -112,9 +114,8 @@ func TestProxyOutageRecoversWithinEachPhase(t *testing.T) {
 		t.Run(duration.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
-				store := &memoryStore{saved: pendingCredential(start)}
-				pending := store.saved.onlyPairing()
-				pending.phase = awaiting{Enrollment: pending.enrollment()}
+				store := &memoryStore{saved: prior()}
+				pending := approvalFixture(start)
 				var installingAt time.Time
 				var changes []PollingChange
 				refused := &net.OpError{Op: "proxyconnect", Net: "tcp", Err: syscall.ECONNREFUSED}
@@ -143,12 +144,12 @@ func TestProxyOutageRecoversWithinEachPhase(t *testing.T) {
 				})
 				network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:8080"})
 				service := New(Dependencies{Store: store, Network: network})
-				result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+				result, err := service.finishApproval(t.Context(), pending, func(p Progress) {
 					if p.PollingChange != "" {
 						changes = append(changes, p.PollingChange)
 					}
 				})
-				if err != nil || result.CredentialID != "credential" || store.saved.onlyPairing() != nil || time.Since(installingAt) != 15*time.Second {
+				if err != nil || result.CredentialID != "credential" || store.saved.onlyInstallation() != nil || time.Since(installingAt) != 15*time.Second {
 					t.Fatal("did not recover automatically", err, time.Since(start))
 				}
 				if !slices.Equal(changes, []PollingChange{PollRetrying, PollRecovered, PollRetrying}) {
@@ -163,10 +164,9 @@ func TestInstallationOutageResumesOnExplicitRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		store := &memoryStore{saved: pendingCredential(start)}
-		pending := store.saved.onlyPairing()
+		pending := store.saved.onlyInstallation()
 		// The original approval may expire after the server accepted the
 		// installation but before the acknowledgment reached this device.
-		setExpiry(pending, start.Add(10*time.Second).UnixMilli())
 		offline := true
 		attempts := 0
 		network := fakeNetwork(func(req *http.Request) (*http.Response, error) {
@@ -198,11 +198,11 @@ func TestInstallationOutageResumesOnExplicitRetry(t *testing.T) {
 		service := New(Dependencies{Store: store, Network: network})
 		request := Request{URL: pending.RelayURL, Operation: AddProfile}
 		_, err := service.Run(t.Context(), request, nil)
-		if time.Since(start) != installationRecoveryWindow-defaultRetryDelay || attempts != 6 || setupRecovery(t, err).Action != RecoveryContinue || !unchangedAfterResume(pending, store.saved.onlyPairing()) {
+		if time.Since(start) != installationRecoveryWindow-defaultRetryDelay || attempts != 6 || !unchangedAfterResume(pending, store.saved.onlyInstallation()) {
 			t.Fatal(err, time.Since(start), attempts)
 		}
 		offline = false
-		if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.onlyPairing() != nil {
+		if _, err = service.Run(t.Context(), request, nil); err != nil || store.saved.onlyInstallation() != nil {
 			t.Fatal("retry did not finish", err)
 		}
 	})

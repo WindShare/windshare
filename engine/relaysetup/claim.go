@@ -3,41 +3,48 @@ package relaysetup
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func (run *workflow) awaitCredential(ctx context.Context, pending *PendingSetup, progress func(Progress)) (*PendingSetup, error) {
-	var credential credentialResponse
-	err := run.poll(ctx, pending, progress, func(attempt context.Context) error {
-		current, err := run.currentPending(pending)
-		if err != nil {
-			return err
-		}
-		if pending.validity(current) != pairingCurrent {
-			run.dependencies.Log.Info("relay_setup_settings_changed", "operation_id", pending.OperationID,
-				"enrollment_id", pending.enrollment().ID)
-			return errSettingsChangedWhilePending
-		}
-		return run.post(attempt, pending.claimAuthority, "/claim", claimant(pending), &credential)
+func (run *Service) awaitCredential(ctx context.Context, pending *browserPairing, progress func(Progress)) (*installationRecord, error) {
+	var issued credentialResponse
+	approval := pending.Enrollment
+	plan := pollPlan{phase: approvalPoll, operationID: pending.OperationID, enrollmentID: approval.ID,
+		deadline: time.UnixMilli(approval.ExpiresAt), interval: time.Duration(approval.IntervalMS) * time.Millisecond}
+	err := run.poll(ctx, plan, progress, func(attempt context.Context) error {
+		return run.post(attempt, pending.claimAuthority, "/claim", pending.claimant(approval.ID), &issued)
 	})
 	if err != nil {
 		return nil, err
 	}
-	if credential.ID == "" || credential.AccessKey == "" {
+	if issued.ID == "" || issued.AccessKey == "" {
 		return nil, errors.New("empty enrollment credential")
 	}
-	if credential.Role == "" && pending.Node.Platform == "" {
-		credential.Role = relayprofile.Service
+	if issued.Role == "" && pending.Node.Platform == "" {
+		issued.Role = relayprofile.Service
 	}
-	switch credential.Role {
+	switch issued.Role {
 	case relayprofile.Owner, relayprofile.Service, relayprofile.Account:
 	default:
 		return nil, errors.New("invalid enrollment credential role")
 	}
-	// Retain cancellation authority even if settings changed during the
-	// HTTP call; only installation may publish the issued credential.
-	return run.checkpoint(ctx, pending, func(current *PendingSetup) setupPhase {
-		return installing{Enrollment: current.enrollment(), Credential: credentialValue(credential)}
+	// Fence concurrent edits and persist the credential before the first
+	// request that can activate it, never while the browser is still open.
+	claimed := &installationRecord{installTarget: pending.installTarget, EnrollmentID: approval.ID, Credential: credential(issued)}
+	_, err = run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+		if current.relayRevision(claimed.RelayURL) != claimed.RelayRevision {
+			return ErrSettingsChanged
+		}
+		if current.installationFor(claimed.RelayURL) != nil || current.installations[claimed.OperationID] != nil || current.revocations[claimed.OperationID].OperationID != "" {
+			return ErrSetupSuperseded
+		}
+		if _, err := current.ReplaceIdentity(claimed.profile(claimed.Credential)); err != nil {
+			return err
+		}
+		current.trackInstallation(claimed)
+		return nil
 	})
+	return claimed, err
 }

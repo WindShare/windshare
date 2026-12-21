@@ -2,7 +2,7 @@ use super::{
     SetupPage,
     dialog_host::{
         DialogFeedback, OtherRunningSetup, ShareDisplay, TrackedSetup, operation_display,
-        other_running_for_model, revocation_pending_for, setup_shows_progress,
+        other_running_for_model, setup_shows_progress,
     },
 };
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Window,
 };
-use windshare_host::{PreferenceEdit, RelayOperation, RelayPreferences, Setup, SetupContext};
+use windshare_host::{PreferenceEdit, RelayOperation, RelayPreferences, Setup};
 use windshare_ui::{Input, InputEvent};
 
 const IDLE_SETUP: Setup = Setup::Idle;
@@ -172,26 +172,11 @@ impl SetupDialog {
         self.page == SetupPage::Relay(operation) && self.relay.read(cx).value().trim() == url
     }
 
-    pub(super) fn matches_setup_relay(&self, context: &SetupContext, cx: &App) -> bool {
-        context.operation_id == self.operation_id()
-            && context
-                .relay_operation
-                .is_some_and(|operation| self.matches_relay(operation, &context.relay_url, cx))
-    }
-
-    pub(super) fn shows_setup_failure(&self, cx: &App) -> bool {
-        let setup = self.setup(cx);
-        setup.is_paused_pairing()
-            && setup
-                .context()
-                .is_some_and(|ctx| self.matches_setup_relay(ctx, cx))
-    }
-
     pub(crate) fn visible_failure<'a>(
         &'a self,
         cx: &'a App,
     ) -> Option<&'a windshare_host::Failure> {
-        if !self.form_visible(cx) || self.shows_setup_failure(cx) {
+        if !self.form_visible(cx) {
             return None;
         }
         match &self.feedback {
@@ -203,13 +188,7 @@ impl SetupDialog {
                 Some(error.as_ref())
             }
             Some(DialogFeedback::Notice(_)) => None,
-            Some(DialogFeedback::RevocationPending { setup_id })
-                if revocation_pending_for(self.setup(cx), setup_id) =>
-            {
-                None
-            }
-            Some(DialogFeedback::Failure { .. } | DialogFeedback::RevocationPending { .. })
-            | None => {
+            Some(DialogFeedback::Failure { .. }) | None => {
                 // Loading the saved relays is a dependency of the form, unlike other
                 // refreshes that can happen while the dialog is open.
                 match &self.source {
@@ -250,7 +229,7 @@ impl SetupDialog {
     pub(super) fn busy(&self, cx: &App) -> bool {
         self.pending(cx)
             || self.selection_disabled(cx)
-            || !self.setup(cx).can_configure()
+            || self.setup(cx).busy()
             || self.share_ended(cx)
     }
 
@@ -333,14 +312,14 @@ impl SetupDialog {
     }
 
     pub(super) fn set_page(&mut self, page: SetupPage, cx: &mut Context<Self>) {
-        if self.pending(cx) || !self.setup(cx).can_configure() {
+        if self.pending(cx) || self.setup(cx).busy() {
             return;
         }
         self.switch_page(page, None, cx);
     }
 
     pub fn prepare_relay_authorization(&mut self, relay_url: String, cx: &mut Context<Self>) {
-        if self.pending(cx) || !self.setup(cx).can_configure() {
+        if self.pending(cx) || self.setup(cx).busy() {
             return;
         }
         self.switch_page(

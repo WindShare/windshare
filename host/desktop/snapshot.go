@@ -30,9 +30,6 @@ func (a *Application) snapshotLocked() Snapshot {
 	for _, op := range a.operations {
 		view := a.reconcileAndProjectLocked(op)
 		a.recordOfficialAuthorizationFailureLocked(op, view)
-		if view.State.leftSetupStage() {
-			a.clearShareSetupProjectionLocked(op.id, view.State)
-		}
 		next.Shares = append(next.Shares, view)
 	}
 	next.Setup = a.setup
@@ -86,23 +83,6 @@ func (a *Application) snapshot() Snapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.snapshotLocked()
-}
-
-// Once a share publishes a live link or ends, it can never return to pre-link
-// setup. Drop any paused setup projection tied to it so Settings does not keep
-// a misleading return card or attention dot, while preserving a.pairings and
-// on-disk checkpoints for resuming by address or cleaning up on shutdown.
-func (a *Application) clearShareSetupProjectionLocked(operationID string, shareState ShareState) {
-	if a.setup.OperationID != operationID || !a.setup.pausedPairing() {
-		return
-	}
-	a.deps.log("host.setup_projection_cleared", map[string]any{
-		"setup_id":     a.setup.ID,
-		"operation_id": operationID,
-		"recovery":     string(a.setup.Recovery),
-		"share_state":  string(shareState),
-	})
-	a.setup = SetupView{State: "idle"}
 }
 
 // reconcileAndProjectLocked samples each running task snapshot once so

@@ -57,7 +57,7 @@ func TestConsoleApprovalIsScopedToRunningSetup(t *testing.T) {
 func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 	app, _, _ := fixture(t)
 	app.deps.setup = func(_ context.Context, input SetupInput, report func(relaysetup.Progress)) (SetupResult, error) {
-		approval := &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew, UserCode: "PAIR", VerificationURL: "https://console.example/approve", GuestAvailable: true}
+		approval := &relaysetup.DeviceApproval{UserCode: "PAIR", VerificationURL: "https://console.example/approve", GuestAvailable: true}
 		report(relaysetup.Progress{Approval: approval})
 		report(relaysetup.Progress{Stage: "temporarily_unavailable", PollingChange: relaysetup.PollRetrying})
 		updated := *approval
@@ -92,7 +92,7 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 // of a completed step, independently of the desktop UI.
 func TestSetupStepWireProjection(t *testing.T) {
 	prompt := relaysetup.ConsoleConfirmation{RelayBaseURL: "https://relay.example", ConsoleOrigin: "https://console.example", DeviceName: "Laptop"}
-	approval := relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew, UserCode: "PAIR", VerificationURL: "https://console.example/approve"}
+	approval := relaysetup.DeviceApproval{UserCode: "PAIR", VerificationURL: "https://console.example/approve"}
 	type wireStep struct {
 		Kind     string
 		Prompt   *relaysetup.ConsoleConfirmation

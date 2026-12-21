@@ -47,7 +47,7 @@ func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
 				started := time.Now()
 				_, err := service.Run(t.Context(), Request{URL: "https://relay.example", Operation: AddProfile}, nil)
 				var transport *transportError
-				stage, _, transient := transientFailure(installing{}, err)
+				stage, _, transient := transientFailure(installationPoll, err)
 				if !errors.As(err, &transport) || !transient || stage != codeTemporarilyUnavailable ||
 					err.Error() != "request to relay timed out" || time.Since(started) != timeout {
 					t.Fatalf("discovery error=%v stage=%q transient=%t elapsed=%s, want timeout after %s",
@@ -57,7 +57,7 @@ func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
 				if requests != 1 || !canceled {
 					t.Fatalf("discovery requests=%d canceled=%t", requests, canceled)
 				}
-				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.onlyPairing() != nil {
+				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.onlyInstallation() != nil {
 					t.Fatal("failed discovery changed saved configuration")
 				}
 			})
@@ -65,7 +65,7 @@ func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
 	}
 }
 
-func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
+func TestSetupTransportCancellationStartsFreshOnRetry(t *testing.T) {
 	for _, phase := range []string{"body", "retry wait"} {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -109,6 +109,8 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 							panic(http.ErrAbortHandler)
 						}
 						reply = credentialResponse{ID: "credential", AccessKey: "device-key"}
+					case "/api/enrollments/cancel":
+						reply = struct{}{}
 					case "/api/enrollments/installed":
 						confirmations++
 						reply = map[string]bool{"ok": true}
@@ -136,10 +138,9 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 					t.Fatalf("setup completed before cancellation: %v", runErr)
 				default:
 				}
-				if len(claims) != 1 || store.saved.onlyPairing() == nil || store.saved.onlyPairing().enrollment().ID != "enrollment" {
-					t.Fatalf("setup did not reach the pending claim: claims=%v pending=%+v", claims, store.saved.onlyPairing())
+				if len(claims) != 1 || store.saved.onlyInstallation() != nil {
+					t.Fatalf("setup did not reach the pending claim: claims=%v pending=%+v", claims, store.saved.onlyInstallation())
 				}
-				operationID := store.saved.onlyPairing().OperationID
 				canceledAt := time.Now()
 				cancel()
 				synctest.Wait()
@@ -151,9 +152,8 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 				if !errors.Is(runErr, context.Canceled) || time.Since(canceledAt) != 0 {
 					t.Fatalf("setup cancellation error=%v elapsed=%s", runErr, time.Since(canceledAt))
 				}
-				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.onlyPairing() == nil ||
-					store.saved.onlyPairing().OperationID != operationID || store.saved.onlyPairing().credential().AccessKey != "" {
-					t.Fatal("cancellation changed configuration or lost the resumable transaction")
+				if store.saved.SettingsRevision() != initial.SettingsRevision() || store.saved.onlyInstallation() != nil {
+					t.Fatal("cancellation persisted a browser request or changed configuration")
 				}
 				synctest.Sleep(pollInterval)
 				if len(claims) != 1 {
@@ -162,14 +162,14 @@ func TestSetupTransportCancellationRetainsResumableEnrollment(t *testing.T) {
 
 				result, err := service.Run(t.Context(), request, nil)
 				if err != nil || result.CredentialID != "credential" {
-					t.Fatalf("resumed setup=%+v error=%v", result, err)
+					t.Fatalf("new setup=%+v error=%v", result, err)
 				}
-				if enrollments != 1 || len(claims) != 2 || !maps.Equal(claims[0], claims[1]) || confirmations != 1 {
-					t.Fatalf("resume changed enrollment identity: enrollments=%d claims=%v confirmations=%d", enrollments, claims, confirmations)
+				if enrollments != 2 || len(claims) != 2 || maps.Equal(claims[0], claims[1]) || confirmations != 1 {
+					t.Fatal("new attempt must request a fresh enrollment")
 				}
-				if store.saved.onlyPairing() != nil || len(store.saved.Profiles) != len(initial.Profiles)+1 ||
+				if store.saved.onlyInstallation() != nil || len(store.saved.Profiles) != len(initial.Profiles)+1 ||
 					store.saved.FrontURL != initial.FrontURL || !slices.Equal(store.saved.ActiveRelays, append(slices.Clone(initial.ActiveRelays), relayURL)) {
-					t.Fatal("resumed installation did not commit the private relay selection")
+					t.Fatal("new installation did not commit the private relay selection")
 				}
 			})
 		})

@@ -15,10 +15,6 @@ use windshare_host::{
 };
 use windshare_ui::Icon;
 
-#[cfg(test)]
-#[path = "dialog_host_tests.rs"]
-mod tests;
-
 pub(super) struct RelayTarget {
     pub operation: RelayOperation,
     pub url: String,
@@ -65,29 +61,15 @@ pub(super) enum DialogFeedback {
         error: Box<Failure>,
         relay: Option<RelayTarget>,
     },
-    RevocationPending {
-        setup_id: String,
-    },
 }
 
 impl DialogFeedback {
     pub(super) fn from_failure(setup: &Setup, request: TrackedSetup, error: &Failure) -> Self {
-        // A rejected command leaves the previous setup intact. Its recovery
-        // actions apply only to the request that owns that setup.
-        if revocation_pending_for(setup, &request.id) {
-            return Self::RevocationPending {
-                setup_id: request.id,
-            };
-        }
         Self::Failure {
             error: Box::new(error.clone()),
             relay: request.failure_target(setup, error),
         }
     }
-}
-
-pub(super) fn revocation_pending_for(setup: &Setup, setup_id: &str) -> bool {
-    setup.can_retry_revocation() && setup.context().is_some_and(|ctx| ctx.id == setup_id)
 }
 
 pub struct ShareDisplay {
@@ -101,40 +83,6 @@ pub struct OtherRunningSetup {
     pub share_name: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum RelayAction {
-    Connect,
-    ReplacePairing(String),
-    CancelFirst,
-}
-
-fn relay_action_for(
-    setup: &Setup,
-    operation_id: &str,
-    page: SetupPage,
-    relay_url: &str,
-    access_key: &str,
-) -> RelayAction {
-    let matches = |ctx: &windshare_host::SetupContext| {
-        ctx.operation_id == operation_id
-            && ctx.relay_operation.is_some_and(|operation| {
-                page == SetupPage::Relay(operation) && relay_url == ctx.relay_url
-            })
-    };
-    // Submitting the same relay while it requires cancellation would overwrite
-    // RecoveryCancel with RecoveryBlocked and hide the Cancel setup action.
-    if setup.requires_cancellation() && setup.context().is_some_and(matches) {
-        return RelayAction::CancelFirst;
-    }
-    let Some(pairing) = setup.replaceable_pairing() else {
-        return RelayAction::Connect;
-    };
-    if !matches(pairing) || access_key.is_empty() {
-        return RelayAction::Connect;
-    }
-    RelayAction::ReplacePairing(pairing.id.clone())
-}
-
 fn keeps_in_flight(model: &Model, setup_id: &str) -> bool {
     if matches!(
         &model.setup_request,
@@ -142,27 +90,12 @@ fn keeps_in_flight(model: &Model, setup_id: &str) -> bool {
     ) {
         return true;
     }
-    model.setup.has_active_work() && model.setup.context().is_some_and(|ctx| ctx.id == setup_id)
+    model.setup.busy() && model.setup.context().is_some_and(|ctx| ctx.id == setup_id)
 }
 
 impl SetupDialog {
-    pub(super) fn relay_action(&self, cx: &App) -> RelayAction {
-        relay_action_for(
-            self.setup(cx),
-            self.operation_id(),
-            self.page,
-            self.relay.read(cx).value().trim(),
-            self.access_key.read(cx).value().trim(),
-        )
-    }
-
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        if !self.is_preview()
-            && (self.selection_disabled(cx)
-                || self.pending(cx)
-                || self.share_ended(cx)
-                || !self.setup(cx).can_configure())
-        {
+        if !self.is_preview() && self.busy(cx) {
             return;
         }
         match self.page {
@@ -177,14 +110,10 @@ impl SetupDialog {
                     return;
                 }
                 let access_key = self.access_key.read(cx).value().trim().to_owned();
-                let access = match self.relay_action(cx) {
-                    RelayAction::CancelFirst => return,
-                    RelayAction::ReplacePairing(replace_setup_id) => RelayAccess::ReplacePairing {
-                        replace_setup_id,
-                        access_key,
-                    },
-                    RelayAction::Connect if access_key.is_empty() => RelayAccess::Pair,
-                    RelayAction::Connect => RelayAccess::Key { access_key },
+                let access = if access_key.is_empty() {
+                    RelayAccess::Pair
+                } else {
+                    RelayAccess::Key { access_key }
                 };
                 if let SetupSource::Native { host, operation_id } = &self.source {
                     let host = host.clone();
@@ -223,11 +152,7 @@ impl SetupDialog {
             cx.emit(SetupDialogEvent::PreviewPreference(edit));
             return;
         }
-        if self.pending(cx)
-            || !self.setup(cx).can_configure()
-            || self.selection_disabled(cx)
-            || self.share_ended(cx)
-        {
+        if self.busy(cx) {
             return;
         }
         let SetupSource::Native { host, operation_id } = &self.source else {
@@ -444,7 +369,6 @@ impl SetupDialog {
                     setup_id = %tracked.id,
                     host_setup_id = model.setup.context().map(|ctx| ctx.id.as_str()),
                     error_code = %error.code,
-                    retry_revocation = revocation_pending_for(&model.setup, &tracked.id),
                 );
                 self.feedback = Some(DialogFeedback::from_failure(&model.setup, tracked, error));
                 false
@@ -458,7 +382,6 @@ impl SetupDialog {
                         session_id = ?model.session_id,
                         setup_id = %tracked.id,
                         host_setup_id = model.setup.context().map(|ctx| ctx.id.as_str()),
-                        paused = model.setup.is_paused_pairing(),
                     );
                 }
                 false
@@ -520,7 +443,7 @@ pub(super) fn dialog_close_action(
 
 pub(super) fn setup_shows_progress(setup: &Setup) -> bool {
     let connecting = setup.context().is_some_and(|ctx| !ctx.relay_url.is_empty());
-    setup.busy() && connecting || (setup.has_active_work() && setup.requires_cancellation())
+    setup.busy() && (connecting || matches!(setup, Setup::Cancelling { .. }))
 }
 
 pub(super) fn other_running_for_model(

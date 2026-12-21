@@ -189,65 +189,6 @@ func TestRelayAddQuotesOrSuppressesRemoteOfferedFrontend(t *testing.T) {
 	}
 }
 
-func TestInterruptedRelaySetupHintQuotesRelayURLWithoutGluedPunctuation(t *testing.T) {
-	actions := []relaysetup.RecoveryAction{
-		relaysetup.RecoveryContinue,
-		relaysetup.RecoveryCancel,
-		relaysetup.RecoveryRetryCancel,
-		relaysetup.RecoveryRevoke,
-		relaysetup.RecoveryBlocked,
-	}
-	cases := []struct {
-		name      string
-		relayURL  string
-		windows   bool
-		wantToken string
-	}{
-		{name: "plain posix", relayURL: "https://relay.example", wantToken: "https://relay.example"},
-		{name: "plain windows", relayURL: "https://relay.example", windows: true, wantToken: "https://relay.example"},
-		{name: "ipv6 posix", relayURL: "https://[2001:db8::1]:8443", wantToken: "'https://[2001:db8::1]:8443'"},
-		{name: "ipv6 windows", relayURL: "https://[2001:db8::1]:8443", windows: true, wantToken: `"https://[2001:db8::1]:8443"`},
-		{name: "query percent posix", relayURL: "https://relay.example?k=a%20b", wantToken: "'https://relay.example?k=a%20b'"},
-		{name: "query percent windows fallback", relayURL: "https://relay.example?k=a%20b", windows: true, wantToken: "<url>"},
-	}
-
-	for _, action := range actions {
-		for _, tc := range cases {
-			t.Run(string(action)+"/"+tc.name, func(t *testing.T) {
-				got := interruptedRelaySetupHint(relaysetup.Recovery{Action: action, RelayURL: tc.relayURL}, tc.windows)
-				wantCmd := "wind relay cancel " + tc.wantToken
-				if !strings.Contains(got, wantCmd) {
-					t.Fatalf("hint %q missing %q", got, wantCmd)
-				}
-				for _, glued := range []string{wantCmd + ".", wantCmd + ","} {
-					if strings.Contains(got, glued) {
-						t.Fatalf("hint %q glued punctuation onto command (%q)", got, glued)
-					}
-				}
-				if action == relaysetup.RecoveryBlocked {
-					wantDisplay := "Finish the pending setup for " + tc.relayURL + ","
-					if !strings.Contains(got, wantDisplay) {
-						t.Fatalf("blocked hint %q altered non-command display URL (want %q)", got, wantDisplay)
-					}
-				}
-			})
-		}
-	}
-
-	if got := interruptedRelaySetupHint(relaysetup.Recovery{Action: relaysetup.RecoveryRestart}, false); !strings.Contains(got, "start again") {
-		t.Fatalf("restart hint = %q", got)
-	}
-	if got := interruptedRelaySetupHint(relaysetup.Recovery{Action: relaysetup.RecoveryUnknown}, false); !strings.Contains(got, "could not be confirmed") {
-		t.Fatalf("unknown hint = %q", got)
-	}
-	for _, action := range []relaysetup.RecoveryAction{relaysetup.RecoveryReplace, relaysetup.RecoveryBlocked} {
-		got := interruptedRelaySetupHint(relaysetup.Recovery{Action: action, RelayURL: "https://relay.example", SettingsChanged: true}, false)
-		if !strings.Contains(got, "wind relay cancel https://relay.example") || strings.Contains(got, "Finish the pending setup") {
-			t.Fatalf("%s settings-changed hint = %q, want cancel-first guidance", action, got)
-		}
-	}
-}
-
 func TestSelectedModeNoEnabledRelayWarningQuotesWithoutGluedPunctuation(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -298,20 +239,6 @@ func TestRelayOutputBoundariesPreserveMultiLineUsageAndEscapeSingleLineFields(t 
 			if !strings.HasPrefix(stderr.String(), "Usage:\n  wind relay add ") || strings.Contains(stderr.String(), `\n`) {
 				t.Fatalf("runRelay(%v) lost multi-line formatting: %q", args, stderr.String())
 			}
-		}
-	})
-
-	t.Run("interrupted blocked hint stays one escaped line", func(t *testing.T) {
-		app, stderr := newApp()
-		app.writeRelaySetupHint(t.Context(), &relaysetup.SetupError{
-			Recovery: relaysetup.Recovery{
-				Action:   relaysetup.RecoveryBlocked,
-				RelayURL: "https://relay.example\r\nFAKE\x1b[31m\u202e",
-			},
-		})
-		want := `Finish the pending setup for https://relay.example\r\nFAKE\x1b[31m\u202e, or cancel it with: wind relay cancel <url>` + "\n"
-		if got := stderr.String(); got != want {
-			t.Fatalf("stderr=%q want=%q", got, want)
 		}
 	})
 

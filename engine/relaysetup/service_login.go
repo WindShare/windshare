@@ -32,7 +32,7 @@ const (
 
 // The browser controls its own DNS and redirects. Screen every locally
 // returned address before offering an independent sign-in site.
-func (run *workflow) lookupLoginHost(ctx context.Context, hostname string) loginLookupResult {
+func (run *Service) lookupLoginHost(ctx context.Context, hostname string) loginLookupResult {
 	addresses, err := run.dependencies.LookupIP(ctx, "ip", hostname)
 	for _, ip := range addresses {
 		if !(publicdial.Policy{}).Permits(ip) {
@@ -48,7 +48,7 @@ func (run *workflow) lookupLoginHost(ctx context.Context, hostname string) login
 	return loginHostAllowed
 }
 
-func (run *workflow) loginAvailable(ctx context.Context, operationID string, page *url.URL) bool {
+func (run *Service) loginAvailable(ctx context.Context, operationID string, page *url.URL) bool {
 	// An optional sign-in link gets one time budget, including the retry delay.
 	lookup, cancel := context.WithTimeout(ctx, loginLookupTimeout)
 	defer cancel()
@@ -97,12 +97,12 @@ type ServiceLogin struct {
 }
 
 // A missing offer means owner-only pairing. Keep a rejected offer without
-// its unusable token so that recovery never treats it as owner-only.
+// its unusable token so it never appears as owner-only.
 type accountOffer struct {
 	Invitation string `json:"invitation,omitempty"`
 }
 
-func (pending *PendingSetup) offeredLogin(offer *accountOffer) (*ServiceLogin, error) {
+func (pending *browserPairing) offeredLogin(offer *accountOffer) (*ServiceLogin, error) {
 	if offer == nil {
 		return nil, nil
 	}
@@ -112,7 +112,7 @@ func (pending *PendingSetup) offeredLogin(offer *accountOffer) (*ServiceLogin, e
 	return pending.serviceLogin(offer.Invitation)
 }
 
-func (pending *PendingSetup) serviceLogin(invitation string) (*ServiceLogin, error) {
+func (pending *browserPairing) serviceLogin(invitation string) (*ServiceLogin, error) {
 	if invitation == "" || pending.AccountLoginPage == "" || len(invitation) > maximumInvitationBytes || strings.ContainsAny(invitation, "\r\n") || !validLoginPage(pending.RelayURL, pending.AccountLoginPage) {
 		return nil, errors.New("invalid service account invitation")
 	}
@@ -134,13 +134,13 @@ func (pending *PendingSetup) serviceLogin(invitation string) (*ServiceLogin, err
 
 // Only public delegations need DNS screening. The owner can approve the
 // device immediately, even while that check is pending.
-func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (*PendingSetup, error) {
-	enrolled := pending.enrollment()
+func (run *Service) awaitApproval(ctx context.Context, pending *browserPairing, progress func(Progress)) (*installationRecord, error) {
+	enrolled := pending.Enrollment
 	approval := func(login *ServiceLogin) Progress {
 		return Progress{
 			Stage: "approval_required", OperationID: pending.OperationID, EnrollmentID: enrolled.ID,
 			Approval: &DeviceApproval{
-				Source: source, VerificationURL: enrolled.VerificationURL, UserCode: enrolled.UserCode,
+				VerificationURL: enrolled.VerificationURL, UserCode: enrolled.UserCode,
 				GuestAvailable: pending.GuestAvailable, ServiceLogin: login,
 			},
 		}

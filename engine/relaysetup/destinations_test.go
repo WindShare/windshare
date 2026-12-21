@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/netip"
 	"path/filepath"
 	"testing"
 	"time"
@@ -59,7 +58,7 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 			}),
 			public: fakeHTTP(func(r *http.Request) (*http.Response, error) {
 				posted++
-				if store.saved.onlyPairing() == nil || r.Method != http.MethodPost || r.URL.Host != "console.example" {
+				if r.Method != http.MethodPost || r.URL.Host != "console.example" {
 					t.Fatal("request without a committed destination")
 				}
 				switch r.URL.Path {
@@ -85,7 +84,7 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	checkBlocked := func() {
 		t.Helper()
 		before := posted
-		if _, err := New(deps).Run(t.Context(), request, nil); !errors.Is(err, ErrConsoleConfirmation) || posted != before || store.saved.onlyPairing() != nil {
+		if _, err := New(deps).Run(t.Context(), request, nil); !errors.Is(err, ErrConsoleConfirmation) || posted != before || store.saved.onlyInstallation() != nil {
 			t.Fatalf("unconfirmed console: %v, posts %d -> %d", err, before, posted)
 		}
 	}
@@ -93,7 +92,7 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	confirmed := request
 	confirmed.ConfirmConsole = func(ctx context.Context, prompt ConsoleConfirmation) error {
 		want := ConsoleConfirmation{RelayBaseURL: relay, ConsoleOrigin: console, DeviceName: request.DeviceName}
-		if store.saved.onlyPairing() != nil || posted != 0 || prompt != want {
+		if store.saved.onlyInstallation() != nil || posted != 0 || prompt != want {
 			t.Fatalf("incorrect or late prompt: got %+v, want %+v", prompt, want)
 		}
 		return nil
@@ -130,64 +129,10 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	checkBlocked()
 }
 
-func TestResumedApprovalNeverRequestsBrowserLaunch(t *testing.T) {
-	now := time.Unix(100, 0)
-	for _, tc := range []struct {
-		name      string
-		addresses []netip.Addr
-	}{
-		{"owner", nil},
-		{"mixed account DNS", []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("::1")}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			saved := prior()
-			pending := expiredPending(now)
-			setExpiry(pending, now.Add(time.Minute).UnixMilli())
-			if tc.addresses != nil {
-				pending.AccountLoginPage = "https://account.example/device"
-				approval := pending.enrollment()
-				approval.Account = &accountOffer{Invitation: "aW52aXRl"}
-				pending.phase = awaiting{Enrollment: approval}
-			}
-			saved.seedPairing(pending)
-			service := New(Dependencies{
-				Store: &memoryStore{saved: saved}, Now: func() time.Time { return now },
-				LookupIP: func(context.Context, string, string) ([]netip.Addr, error) { return tc.addresses, nil },
-				Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
-					if tc.addresses == nil || r.URL.Path != "/api/enrollments/claim" {
-						t.Fatal("unexpected request", r.URL)
-					}
-					<-r.Context().Done()
-					return nil, r.Context().Err()
-				}),
-			})
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			var event Progress
-			_, err := service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, func(progress Progress) {
-				event = progress
-				if event.Approval.ServiceLogin == nil || event.Approval.ServiceLogin.Status != LoginChecking {
-					cancel()
-				}
-			})
-			if !errors.Is(err, context.Canceled) || event.Approval == nil || event.Approval.Source != ApprovalResumed || event.Approval.VerificationURL == "" {
-				t.Fatal(err, event)
-			}
-			login := event.Approval.ServiceLogin
-			if tc.addresses == nil && login != nil {
-				t.Fatal("unexpected sign-in destination")
-			}
-			if tc.addresses != nil && (login == nil || login.Status != LoginUnavailable || login.URL != "") {
-				t.Fatal("blocked sign-in was not distinguished from owner-only approval")
-			}
-		})
-	}
-}
-
 func TestApprovedConsoleBoundToRecoveryAndCancellation(t *testing.T) {
 	now := time.Unix(100, 0)
 	saved := pendingCredential(now)
-	pending := saved.onlyPairing()
+	pending := saved.onlyInstallation()
 	pending.RelayURL = "https://relay.example"
 	if pending.validate() == nil {
 		t.Fatal("missing consent in checkpoint")
@@ -196,7 +141,14 @@ func TestApprovedConsoleBoundToRecoveryAndCancellation(t *testing.T) {
 	if err := pending.validate(); err != nil {
 		t.Fatal(err)
 	}
-	work := revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.enrollment().ID}
+	work := revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.EnrollmentID}
+	if work.valid() {
+		t.Fatal("revocation without a key digest could target an installed key")
+	}
+	work.KeyDigest = credentialDigest(pending.Credential.AccessKey)
+	if !work.valid() {
+		t.Fatal("valid revocation rejected")
+	}
 	work.ConsoleURL = "https://changed.example"
 	if work.valid() {
 		t.Fatal("revocation accepted a changed console")

@@ -300,12 +300,6 @@ func (s ShareState) ended() bool {
 	return s == Stopping || s == Finished
 }
 
-// leftSetupStage reports whether the share has published a live link or ended,
-// after which it can never return to pre-link setup or recovery.
-func (s ShareState) leftSetupStage() bool {
-	return s == Sharing || s.ended()
-}
-
 type Share struct {
 	OperationID   string                     `json:"operation_id"`
 	TaskID        string                     `json:"task_id,omitempty"`

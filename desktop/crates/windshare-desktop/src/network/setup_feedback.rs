@@ -31,7 +31,6 @@ pub(super) fn setup_return_panel(
             ..
         } => Text::InstallingRelay,
         Setup::Cancelling { .. } => Text::CancellingSetup,
-        Setup::Failed { .. } | Setup::CancelFailed { .. } => Text::SetupNeedsAttention,
         _ => Text::ConnectingRelay,
     };
     column()
@@ -47,7 +46,6 @@ pub(super) fn setup_progress_panel<V: 'static>(
     theme: Theme,
     setup: &Setup,
     host: Option<&Entity<HostStore>>,
-    primary_action: Option<Button>,
     guest: impl FnOnce(&Context<V>) -> Button,
     cancel_button: impl FnOnce(Text, &Context<V>) -> Button,
     cx: &Context<V>,
@@ -55,13 +53,6 @@ pub(super) fn setup_progress_panel<V: 'static>(
     let locale = language(cx);
     let mut panel = column().gap(px(12.));
     match setup {
-        Setup::Failed { error, .. } | Setup::CancelFailed { error, .. } => {
-            panel = panel.child(
-                theme
-                    .label(locale.setup_failure_message(setup, error), 15.)
-                    .text_color(Tone::Rose.text(theme)),
-            );
-        }
         Setup::Cancelling { .. } => {
             panel = panel.child(theme.caption(locale.text(Text::CancellingSetup)));
         }
@@ -172,19 +163,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
         }
         _ => return panel,
     }
-    let cancel_label = if setup.can_retry_revocation() {
-        Text::RetryRevocation
-    } else if matches!(setup, Setup::CancelFailed { .. }) {
-        Text::RetrySetupCancellation
-    } else {
-        Text::CancelSetup
-    };
-    let cancel = cancel_button(cancel_label, cx);
-    if let Some(primary) = primary_action {
-        panel.child(row().gap(px(8.)).flex_wrap().child(primary).child(cancel))
-    } else {
-        panel.child(cancel)
-    }
+    panel.child(cancel_button(Text::CancelSetup, cx))
 }
 
 impl Desktop {
@@ -257,31 +236,6 @@ impl Desktop {
         )
     }
 
-    pub fn setup_cancellation_notice(&self, theme: Theme, error: &str, cx: &Context<Self>) -> Div {
-        theme
-            .card()
-            .p(px(18.))
-            .gap(px(12.))
-            .child(
-                theme
-                    .label(error.to_owned(), 15.)
-                    .text_color(Tone::Rose.text(theme)),
-            )
-            .child(
-                Button::new(
-                    "retry-setup-cancellation",
-                    language(cx).text(Text::RetrySetupCancellation),
-                )
-                .icon(Icon::Refresh)
-                .style(ButtonStyle::Secondary)
-                .disabled(self.setup_cancel_disabled(cx))
-                .on_press(cx.listener(|this, (), _, cx| {
-                    this.cancel_sharing_setup(cx);
-                    cx.notify();
-                })),
-            )
-    }
-
     pub(crate) fn setup_return_for_context(
         &self,
         theme: Theme,
@@ -311,28 +265,9 @@ impl Desktop {
         )
     }
 
-    pub(super) fn setup_progress(
-        &self,
-        theme: Theme,
-        setup: &Setup,
-        can_resume: bool,
-        cx: &Context<Self>,
-    ) -> Div {
+    pub(super) fn setup_progress(&self, theme: Theme, setup: &Setup, cx: &Context<Self>) -> Div {
         let guest_disabled = self.setup_guest_disabled(cx);
         let cancel_disabled = self.setup_cancel_disabled(cx);
-        let primary_action = can_resume.then(|| {
-            Button::new(
-                "resume-paused-setup",
-                language(cx).text(Text::ResumePairing),
-            )
-            .icon(Icon::Arrow)
-            .style(ButtonStyle::Primary)
-            .disabled(self.network_settings_busy(cx))
-            .on_press(cx.listener(|this, (), window, cx| {
-                this.resume_paused_relay_setup(window, cx);
-                cx.notify();
-            }))
-        });
         setup_progress_panel(
             theme,
             setup,
@@ -340,7 +275,6 @@ impl Desktop {
                 Runtime::Native(session) => Some(&session.host),
                 Runtime::Preview(_) => None,
             },
-            primary_action,
             |cx| {
                 Button::new("connect-as-guest", language(cx).text(Text::ConnectAsGuest))
                     .style(ButtonStyle::Quiet)

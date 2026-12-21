@@ -12,15 +12,14 @@ const (
 	fallbackDeviceName     = "WindShare client"
 )
 
-// ErrInvalidDeviceName identifies input that cannot be preserved by enrollment
-// and checkpoint serialization.
+// ErrInvalidDeviceName rejects names the console cannot display intact.
 var ErrInvalidDeviceName = fmt.Errorf("device name must be valid UTF-8, 1 to %d bytes, not blank, and free of control characters", maximumDeviceNameBytes)
 
 // ValidateDeviceName shares the enrollment rule with callers that can reject
 // input before starting setup or contacting a relay.
 func ValidateDeviceName(name string) error {
 	// JSON replaces invalid UTF-8, which can expand an accepted name past the
-	// byte limit and make the committed checkpoint impossible to read back.
+	// byte limit or send a different label than the user approved.
 	if len(name) > maximumDeviceNameBytes || !utf8.ValidString(name) ||
 		strings.TrimSpace(name) == "" || strings.ContainsFunc(name, unicode.IsControl) {
 		return ErrInvalidDeviceName
