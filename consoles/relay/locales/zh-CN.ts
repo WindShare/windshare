@@ -64,6 +64,7 @@ export const zhCN = {
   checkAgain: '重新检查',
   differentCode: '输入其他配对码',
   matchCode: '请核对下方配对码与设备上显示的是否一致。',
+  matchCodeWithPriority: '请确认两端的配对码一致。该设备发起的分享将享有与您相同的中转优先级。',
   approving: '正在批准…',
   approveDevice: '批准为自用设备',
   credentials: '有效凭据',

@@ -62,6 +62,7 @@ export const en = {
   checkAgain: 'Check again',
   differentCode: 'Enter a different code',
   matchCode: 'Match this code with the one on your device.',
+  matchCodeWithPriority: 'Match this code with the one on your device. Shares from this device will have the same relay priority as yours.',
   approving: 'Approving…',
   approveDevice: 'Approve as an owner device',
   credentials: 'Active credentials',

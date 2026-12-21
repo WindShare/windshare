@@ -7,7 +7,7 @@ import { Icon } from '../ui/Icon'
 import { useCopy } from '../ui/use-locale'
 import { relayCopy } from './locales'
 import { RequestError } from '../ui/request'
-import type { RelayClient } from './api'
+import type { Capabilities, RelayClient } from './api'
 
 export function CodeEntry() {
   const t = useCopy(relayCopy)
@@ -23,7 +23,11 @@ export function CodeEntry() {
   </section>
 }
 
-export function Pairing({ api, code }: { api: RelayClient; code: string }) {
+export function Pairing({ api, code, capabilities }: {
+  api: RelayClient
+  code: string
+  capabilities: Capabilities
+}) {
   const t = useCopy(relayCopy)
   const requests = useResource(api.enrollments)
   const device = requests.value?.find(entry => entry.user_code === code)
@@ -54,7 +58,7 @@ export function Pairing({ api, code }: { api: RelayClient; code: string }) {
     <BackLink href="/">{t.differentCode}</BackLink>
   </FocusPage>
   return <FocusPage icon="pair" label={t.pairing} title={device.device_name}>
-    <p className="lead">{t.matchCode}</p>
+    <p className="lead">{capabilities.owner_relay_priority ? t.matchCodeWithPriority : t.matchCode}</p>
     <div className="pair-code"><span>{t.deviceCode}</span><strong>{device.user_code}</strong></div>
     <Notice feedback={action.feedback} />
     <button className="wide" disabled={action.busy} onClick={() => void action.run(async () => {

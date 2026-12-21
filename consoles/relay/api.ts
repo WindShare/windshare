@@ -4,6 +4,7 @@ import { request, RequestError, type FaultMessage } from '../ui/request'
 
 export interface Capabilities {
   contribution?: boolean
+  owner_relay_priority?: boolean
   managed_turn?: boolean
   revocation_stops_shares?: boolean
   password_change?: boolean

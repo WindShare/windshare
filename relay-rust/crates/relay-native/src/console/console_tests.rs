@@ -862,20 +862,34 @@ fn contribution_endpoints_enforce_auth_and_capability_availability() {
         .cookie
         .unwrap();
 
+    let capabilities = |runtime: &crate::node::Runtime| {
+        let reply = console
+            .dispatch(
+                &Method::GET,
+                "/api/session",
+                &json!({}),
+                client(&session),
+                10_000,
+                Some(runtime),
+            )
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.body["capabilities"].clone()
+    };
+    assert_eq!(capabilities(&node)["owner_relay_priority"], true);
+
+    // A STUN-only node can still expose contribution settings and a static ceiling.
+    let mut settings = crate::node::Settings::default();
+    settings.services.relay = false;
+    settings.ceiling.bytes_per_second = Some(4_000_000);
+    node.update(settings, crate::node::now()).unwrap();
+    let disabled = capabilities(&node);
+    assert_eq!(disabled["contribution"], true);
+    assert_eq!(disabled["owner_relay_priority"], false);
+
     // Without local contribution support, capability is false and endpoints return 404.
     let no_local_node = crate::node::Runtime::default();
-    let session_reply = console
-        .dispatch(
-            &Method::GET,
-            "/api/session",
-            &json!({}),
-            client(&session),
-            10_000,
-            Some(&no_local_node),
-        )
-        .unwrap();
-    assert_eq!(session_reply.status, StatusCode::OK);
-    assert_eq!(session_reply.body["capabilities"]["contribution"], false);
+    assert_eq!(capabilities(&no_local_node)["contribution"], false);
     for method in [Method::GET, Method::POST] {
         let missing = console
             .dispatch(

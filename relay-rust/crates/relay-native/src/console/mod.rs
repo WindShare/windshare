@@ -213,6 +213,7 @@ impl Console {
                     "revocation_stops_shares": true,
                     "password_change": true,
                     "contribution": contribution.is_some(),
+                    "owner_relay_priority": node.is_some_and(crate::node::Runtime::has_owner_relay_priority),
                 }
             })))),
             (&Method::GET, "/api/contribution") if let Some(runtime) = contribution => {
