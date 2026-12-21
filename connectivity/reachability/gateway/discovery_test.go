@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -72,7 +73,7 @@ func TestGatewayDefaultsOrderAndObserverWiring(t *testing.T) {
 		t.Fatalf("defaults[1] = %T, want *NATPMP", defaults[1])
 	}
 	auto, ok := defaults[2].(*upnp.Auto)
-	if !ok || auto.Gateway != netip.MustParseAddr("192.168.1.1") || auto.Egress != "7" || auto.ControlLocal != netip.MustParseAddr("192.168.1.2") || auto.Observe == nil {
+	if !ok || auto.Gateway != netip.MustParseAddr("192.168.1.1") || auto.Egress != "7" || auto.DiscoveryLocal != netip.MustParseAddr("192.168.1.2") || auto.Observe == nil {
 		t.Fatalf("defaults[2] = %#v", defaults[2])
 	}
 	auto.Observe(r.Event{})
@@ -81,5 +82,35 @@ func TestGatewayDefaultsOrderAndObserverWiring(t *testing.T) {
 	}
 	if _, ok := defaults[3].(*PCP); !ok {
 		t.Fatalf("defaults[3] = %T, want IPv6 *PCP", defaults[3])
+	}
+}
+
+func TestDefaultsSelectScopedDiscoveryPerEgress(t *testing.T) {
+	observer := networkstate.Observer{}
+	snapshot, _ := observer.Observe(networkstate.State{
+		Addresses: []networkstate.Address{
+			{IP: netip.MustParseAddr("192.168.1.2"), InterfaceIndex: 7},
+			{IP: netip.MustParseAddr("2001:4860::a"), InterfaceIndex: 7},
+			{IP: netip.MustParseAddr("fe80::a%7"), InterfaceIndex: 7},
+			{IP: netip.MustParseAddr("fe80::b%12"), InterfaceIndex: 12},
+		},
+		Routes: []networkstate.Route{
+			{InterfaceIndex: 7, Family: 4, Gateway: netip.MustParseAddr("192.168.1.1")},
+			{InterfaceIndex: 7, Family: 6, Gateway: netip.MustParseAddr("fe80::1%7")},
+			{InterfaceIndex: 12, Family: 6, Gateway: netip.MustParseAddr("fe80::1%12")},
+			{InterfaceIndex: 12, Family: 6, Gateway: netip.MustParseAddr("fe80::1%7")},
+			{InterfaceIndex: 7, Family: 6, Gateway: netip.MustParseAddr("2001:4860::b")},
+		},
+	}, time.Now())
+	discovery := NewDiscovery(nil)
+	defer discovery.Close()
+	var sources []string
+	for _, gw := range discovery.Gateways(snapshot, nil) {
+		if auto, ok := gw.(*upnp.Auto); ok {
+			sources = append(sources, auto.DiscoveryLocal.String())
+		}
+	}
+	if !slices.Equal(sources, []string{"192.168.1.2", "fe80::a%7", "fe80::b%12"}) {
+		t.Fatal(sources)
 	}
 }

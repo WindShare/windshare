@@ -548,7 +548,7 @@ func TestAutoUPnPServiceRejectionDiscardsCachedService(t *testing.T) {
 			var mu sync.Mutex
 			var phase int
 			var primaryPostFailure []string
-			auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+			auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{primary, backup})
 					return nil

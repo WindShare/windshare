@@ -155,7 +155,7 @@ func (n *NativePeerConnectivity) runMaintenance(ctx context.Context, prev <-chan
 		case <-prev:
 		}
 	}
-	// Gateway reconciliation performs bounded router I/O (up to OperationTimeout).
+	// Gateway reconciliation performs bounded router I/O (OperationTimeout per step).
 	// Isolate it on a single coalescing worker so network transitions, attempt
 	// cancellations, and authority retirements are never delayed behind slow gateways.
 	reconcileWake := make(chan struct{}, 1)

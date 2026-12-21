@@ -3,8 +3,10 @@ package peerset
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/nativepeer"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -67,4 +69,37 @@ func TestResourceRetryRemainsCancelable(t *testing.T) {
 	if stop := receive(t, done); stop == nil || !stop.Stopped {
 		t.Fatal(stop)
 	}
+}
+
+func TestMappingNoticeOnlyShortensConnectivityWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := newClock()
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{owner: owner, ctx: t.Context(), demand: ContentDemand, wake: make(chan struct{}, 1)}
+		done := make(chan bool, 1)
+		notice := nativepeer.Change{Remote: true, MappingReady: true}
+		go func() { done <- path.wait(RefillWindow, waitForBudget) }()
+		refill := nextTimer(t, clock, RefillWindow)
+		path.handleNativeChange(t.Context(), notice)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("mapping notice refilled a spent wave")
+		default:
+		}
+		clock.advance(RefillWindow)
+		refill.fire(clock.Now())
+		if !receive(t, done) || !path.consumeMapping() {
+			t.Fatal("budget wait swallowed mapping notice")
+		}
+		go func() { done <- path.wait(MappingOpportunityDelay, waitForConnectivity) }()
+		nextTimer(t, clock, MappingOpportunityDelay)
+		path.handleNativeChange(t.Context(), notice)
+		if !receive(t, done) || !path.consumeMapping() {
+			t.Fatal("late mapping did not wake the reserved opportunity")
+		}
+	})
 }

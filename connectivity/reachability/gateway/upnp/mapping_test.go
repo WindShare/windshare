@@ -85,7 +85,7 @@ func TestAutoUPnPUnsentCreation(t *testing.T) {
 			}
 			backup.URL = "http://192.168.1.1:8081/backup"
 			var attempts int
-			auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+			auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 					publish([]Service{service(tc.serviceType), backup})
 					return nil

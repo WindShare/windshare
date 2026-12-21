@@ -306,7 +306,17 @@ func (p *Path) signalResourceChange() {
 	default:
 	}
 }
-func (p *Path) wait(delay time.Duration) bool {
+
+type waitReason uint8
+
+const (
+	waitForBudget waitReason = iota
+	waitForConnectivity
+)
+
+// Mapping notices can accelerate a connectivity retry. They cannot renew
+// a spent wave, advance a budget refill or override resource backpressure.
+func (p *Path) wait(delay time.Duration, reason waitReason) bool {
 	timer := p.owner.config.Clock.NewTimer(delay)
 	defer timer.Stop()
 	for {
@@ -314,7 +324,7 @@ func (p *Path) wait(delay time.Duration) bool {
 		case <-p.ctx.Done():
 			return false
 		case <-p.wake:
-			if p.mappingReady() || p.consumeRestart() != nil {
+			if (reason == waitForConnectivity && p.mappingReady()) || p.consumeRestart() != nil {
 				return true
 			}
 			if p.currentDemand() == NoDemand {

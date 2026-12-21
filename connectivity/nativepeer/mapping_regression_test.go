@@ -113,3 +113,85 @@ func TestProvenTCPAllocatesMappingBeforeFreshAttemptAndRetainsOnlyExactProtocol(
 	}
 	_ = h.native.Close(context.Background())
 }
+
+type dualStackGateway struct {
+	mappedGateway
+	releaseIPv6 chan struct{}
+}
+
+func (g *dualStackGateway) Create(ctx context.Context, req reachability.Request) (reachability.Lease, error) {
+	if req.Endpoint.Local.Addr().Is4() {
+		return g.mappedGateway.Create(ctx, req)
+	}
+	select {
+	case <-ctx.Done():
+		return reachability.Lease{}, ctx.Err()
+	case <-g.releaseIPv6:
+		return (&pinholeGateway{}).Create(ctx, req)
+	}
+}
+
+func (g *dualStackGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) (reachability.Lease, error) {
+	return g.Create(ctx, req)
+}
+
+func TestPinholeAfterTranslationWakesOnceWithoutAnotherCandidate(t *testing.T) {
+	h := newHarness(t)
+	h.monitor.state.Addresses = append(h.monitor.state.Addresses, networkstate.Address{IP: netip.MustParseAddr("2001:4860::123"), InterfaceIndex: 1})
+	h.monitor.state.Routes = []networkstate.Route{{InterfaceIndex: 1, Family: 6}, {InterfaceIndex: 1, Family: 4}}
+	sockets := socketauthority.New(socketauthority.Config{
+		ListenTCP: func(string, string) (net.Listener, error) { return nil, reachability.ErrUnavailable },
+		ListenPacket: func(_, address string) (net.PacketConn, error) {
+			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			ip := netip.MustParseAddrPort(address).Addr()
+			return addressedPacket{conn, &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: conn.LocalAddr().(*net.UDPAddr).Port}}, nil
+		},
+	})
+	defer sockets.Close()
+	h.native.config.Sockets = sockets
+	defer h.native.Close(context.Background())
+	gateway := &dualStackGateway{releaseIPv6: make(chan struct{})}
+	h.native.config.Reachability = reachability.New(reachability.Config{Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{gateway}})
+	req := request(1)
+	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.native.NewPeerConnection(t.Context(), req)
+	h.native.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	done := make(chan struct{})
+	go func() { defer close(done); h.native.Maintain(t.Context()) }()
+	select {
+	case change := <-changes:
+		if !change.MappingReady {
+			t.Error(change)
+		}
+	case <-time.After(time.Second):
+		t.Error("IPv4 waited for IPv6")
+	}
+	close(gateway.releaseIPv6)
+	<-done
+	select {
+	case change := <-changes:
+		if !change.MappingReady {
+			t.Fatal(change)
+		}
+	default:
+		t.Fatal("new ingress permission was hidden by the IPv4 translation")
+	}
+	path := h.native.paths[pathKey{req.ProtocolSessionID, req.Binding.PeerPathID}]
+	if mapped := h.native.mappedLocked(path); len(mapped) != 1 || !mapped[0].Local.Addr().Is4() {
+		t.Fatal(mapped)
+	}
+	h.now = h.now.Add(time.Minute / 2)
+	h.native.Maintain(t.Context())
+	select {
+	case extra := <-changes:
+		t.Fatal("renewal retried ICE", extra)
+	default:
+	}
+}

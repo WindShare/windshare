@@ -34,7 +34,7 @@ func TestDescriptionBoundsAndTrust(t *testing.T) {
 }
 
 func TestAutomaticUPnPLifecycleAndValidation(t *testing.T) {
-	auto := &Auto{Gateway: netip.MustParseAddr("192.168.1.1"), Egress: "7", ControlLocal: netip.MustParseAddr("192.168.1.2"),
+	auto := &Auto{Gateway: netip.MustParseAddr("192.168.1.1"), Egress: "7", DiscoveryLocal: netip.MustParseAddr("192.168.1.2"),
 		discover: func(_ context.Context, route upnpRoute, publish func([]Service) bool) error {
 			if route.local.String() != "192.168.1.2" || route.egress != "7" {
 				return errors.New("egress affinity")

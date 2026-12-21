@@ -127,7 +127,7 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 		return &result
 	}
 	p.mu.Unlock()
-	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0)) {
+	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForBudget) {
 		return &Result{Stopped: true}
 	}
 	*wave = recoveryWave{started: p.owner.config.Clock.Now()}
@@ -143,7 +143,7 @@ func (p *Path) awaitMappingOpportunity(wave recoveryWave) bool {
 	}
 	delay := max(min(MappingOpportunityDelay, WaveBudget-p.minimumOpportunity())-now.Sub(wave.started), 0)
 	p.setResourceActive(true)
-	return p.wait(delay)
+	return p.wait(delay, waitForConnectivity)
 }
 func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Result) {
 	if !p.awaitMappingOpportunity(*wave) {
@@ -161,7 +161,7 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 		if p.config.StopAfterWave {
 			return nil, &Result{Cause: ErrWaveExhausted}
 		}
-		if !p.wait(delay) {
+		if !p.wait(delay, waitForBudget) {
 			return nil, &Result{Stopped: true}
 		}
 		return nil, nil
@@ -250,13 +250,13 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 	// wall-clock wave and application rate limits, but return its negotiation allowance.
 	if deferred {
 		wave.attempts--
-		if !p.wait(ResourceRetryDelay) {
+		if !p.wait(ResourceRetryDelay, waitForBudget) {
 			return &Result{Stopped: true}
 		}
 		return nil
 	}
 	delay := time.Duration(wave.attempts) * time.Second
-	if !p.wait(delay) {
+	if !p.wait(delay, waitForConnectivity) {
 		return &Result{Stopped: true}
 	}
 	return nil

@@ -168,11 +168,15 @@ type discoveredToken struct {
 	token  any
 }
 
+func (p *discoveredPCP) Preference(request r.Request) r.Preference {
+	return p.fallback.Preference(request)
+}
+
 func (p *discoveredPCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
 	}
-	if request.Endpoint.Egress != p.fallback.Egress || request.Endpoint.Local.Addr().Is4() != p.fallback.Server.Addr().Is4() {
+	if p.Preference(request) == r.Inapplicable {
 		return r.Lease{}, r.ErrUnavailable
 	}
 	options := p.discovery.lookup(p.key, p.address)

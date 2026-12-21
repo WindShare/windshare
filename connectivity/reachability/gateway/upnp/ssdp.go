@@ -6,18 +6,22 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"sync"
 	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
+	"golang.org/x/net/ipv6"
 )
 
 const (
-	ssdpAddress         = "239.255.255.250:1900"
-	ssdpSearch          = "M-SEARCH * HTTP/1.1\r\nHOST: " + ssdpAddress + "\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:"
+	ssdpIPv4            = "239.255.255.250:1900"
+	ssdpIPv6            = "[FF02::C]:1900"
+	ssdpSearch          = "M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:"
 	ssdpWindow          = time.Second
 	ssdpRetryDelay      = 250 * time.Millisecond
 	maxDiscoveryReplies = 16
@@ -36,16 +40,36 @@ func discoverUPnP(ctx context.Context, route upnpRoute, publish func([]Service) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !route.local.Is4() || !route.gateway.Is4() {
-		return r.ErrUnavailable
-	}
-	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(route.local, 0)))
+	conn, err := route.listen()
 	if err != nil {
 		return err
 	}
-	client, transport := gatewayHTTP(route.local)
+	client, transport := gatewayHTTP(route.local, route.gateway)
 	defer transport.CloseIdleConnections()
 	return searchSSDP(ctx, conn, route, client.Do, publish)
+}
+
+func (route upnpRoute) listen() (*net.UDPConn, error) {
+	addr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(route.local, 0))
+	if route.gateway.Is4() && route.local.Is4() {
+		return net.ListenUDP("udp4", addr)
+	}
+	index, err := strconv.Atoi(route.egress)
+	if err != nil || index <= 0 || !route.gateway.Is6() || !route.gateway.IsLinkLocalUnicast() ||
+		!route.local.Is6() || !route.local.IsLinkLocalUnicast() ||
+		route.local.Zone() != route.egress || route.gateway.Zone() != route.egress {
+		return nil, r.ErrUnavailable
+	}
+	conn, err := net.ListenUDP("udp6", addr)
+	if err != nil {
+		return nil, err
+	}
+	// The bind chooses the source, while IPV6_MULTICAST_IF selects the link.
+	if err = ipv6.NewPacketConn(conn).SetMulticastInterface(&net.Interface{Index: index}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 type descriptionResult struct {
@@ -126,7 +150,7 @@ func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, loc
 		if err := conn.SetDeadline(deadline); err != nil {
 			return err
 		}
-		if err := sendSSDPSearch(ctx, conn); err != nil {
+		if err := sendSSDPSearch(ctx, conn, gateway); err != nil {
 			return err
 		}
 		for time.Now().Before(deadline) && ctx.Err() == nil {
@@ -150,15 +174,21 @@ func scanLocations(ctx context.Context, conn ssdpSocket, gateway netip.Addr, loc
 	return ctx.Err()
 }
 
-func sendSSDPSearch(ctx context.Context, conn ssdpSocket) error {
-	target := netip.MustParseAddrPort(ssdpAddress)
+func sendSSDPSearch(ctx context.Context, conn ssdpSocket, gateway netip.Addr) error {
+	host := ssdpIPv4
+	if gateway.Is6() {
+		host = ssdpIPv6
+	}
+	target := netip.MustParseAddrPort(host)
+	target = netip.AddrPortFrom(target.Addr().WithZone(gateway.Zone()), target.Port())
+	search := fmt.Sprintf(ssdpSearch, host)
 	var last error
 	sent := false
 	for _, version := range []string{"1", "2"} {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := conn.WriteToUDPAddrPort([]byte(ssdpSearch+version+"\r\n\r\n"), target); err != nil {
+		if _, err := conn.WriteToUDPAddrPort([]byte(search+version+"\r\n\r\n"), target); err != nil {
 			last = err
 		} else {
 			sent = true
@@ -170,9 +200,25 @@ func sendSSDPSearch(ctx context.Context, conn ssdpSocket) error {
 	return last
 }
 
+// Go may render the received scope ID as an interface name. An unscoped
+// datagram cannot establish which link answered a multicast search.
+func sameGateway(source, gateway netip.Addr) bool {
+	if source == gateway {
+		return !gateway.Is6() || gateway.Zone() != ""
+	}
+	if !gateway.Is6() || source.Zone() == "" || source.WithZone("") != gateway.WithZone("") {
+		return false
+	}
+	if _, err := strconv.Atoi(source.Zone()); err == nil {
+		return false
+	}
+	iface, err := net.InterfaceByName(source.Zone())
+	return err == nil && strconv.Itoa(iface.Index) == gateway.Zone()
+}
+
 func readLocation(conn ssdpSocket, buffer []byte, gateway netip.Addr) (string, error) {
 	n, source, err := conn.ReadFromUDPAddrPort(buffer)
-	if err != nil || source.Addr().Unmap() != gateway.Unmap() {
+	if err != nil || !sameGateway(source.Addr().Unmap(), gateway.Unmap()) {
 		return "", err
 	}
 	response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(buffer[:n])), nil)

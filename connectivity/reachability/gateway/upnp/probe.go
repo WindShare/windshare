@@ -40,11 +40,12 @@ type upnpSelection struct {
 	auto       *Auto
 	request    r.Request
 
-	results     chan probeResult
-	inFlight    int
-	headStart   <-chan time.Time
-	cachedRead  cachedProbeState
-	probeDenial error
+	results           chan probeResult
+	inFlight          int
+	headStart         <-chan time.Time
+	cachedRead        cachedProbeState
+	probeDenial       error
+	inboundProhibited error
 }
 
 func (a *Auto) selection(ctx context.Context, it *upnpCandidates, request r.Request) *upnpSelection {
@@ -58,7 +59,7 @@ func (a *Auto) selection(ctx context.Context, it *upnpCandidates, request r.Requ
 }
 
 func (s *upnpSelection) client(service Service) *Client {
-	return &Client{Service: service, HTTP: s.auto.HTTP, Observe: s.auto.Observe}
+	return s.auto.client(service)
 }
 
 func (s *upnpSelection) start(ctx context.Context, service Service) {

@@ -22,6 +22,7 @@ const (
 	soapActionFailed                 = 501
 	soapOptionalActionNotImplemented = 602
 	soapNotAuthorized                = 606
+	soapInboundProhibited            = 703
 	soapNoPinhole                    = 704
 	soapNoMapping                    = 714
 	soapConflict                     = 718
@@ -32,7 +33,7 @@ const (
 )
 
 var errRequestNotSent = errors.New("UPnP request not sent")
-var errUnauthorized = fmt.Errorf("%w: gateway authorization denied", r.ErrUnavailable)
+var errUnauthorized = fmt.Errorf("%w: gateway authorization denied: %w", r.ErrUnavailable, r.ErrNoFallback)
 var errControlUnsupported = fmt.Errorf("%w: gateway control endpoint unsupported", r.ErrUnavailable)
 
 // SOAP codes belong to the action. A generic HTTP 500 without a valid fault
@@ -107,13 +108,42 @@ func validControlURL(raw string, gateway netip.Addr) bool {
 		return false
 	}
 	host, err := netip.ParseAddr(parsed.Hostname())
-	return err == nil && host.Unmap() == gateway.Unmap() && !host.IsUnspecified() && !host.IsMulticast()
+	if err != nil || host.IsUnspecified() || host.IsMulticast() {
+		return false
+	}
+	if gateway.Is6() && gateway.IsLinkLocalUnicast() {
+		// LOCATION and controlURL normally omit the receiver's interface.
+		// A supplied zone must never select a different egress.
+		return gateway.Zone() != "" && (host.Zone() == "" || host.Zone() == gateway.Zone()) && host.WithZone("") == gateway.WithZone("")
+	}
+	return host.Unmap() == gateway.Unmap()
 }
-func gatewayHTTP(local netip.Addr) (*http.Client, *http.Transport) {
-	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IP(local.AsSlice()), Zone: local.Zone()}, Timeout: 2 * time.Second}).DialContext, DisableKeepAlives: true}
-	client := &http.Client{Transport: transport, Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+const gatewayTimeout = 2 * time.Second
+
+func gatewayHTTP(local, gateway netip.Addr) (*http.Client, *http.Transport) {
+	dialer := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(local, 0)), Timeout: gatewayTimeout}
+	// Pin the dial to the snapshot, including its zone, without leaking a
+	// machine-local interface identifier into the HTTP Host header.
+	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(gateway.String(), port))
+	}}
+	client := &http.Client{Transport: transport, Timeout: gatewayTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return client, transport
 }
+
+func (u *Client) controlSource(endpoint r.Endpoint) netip.Addr {
+	ip := endpoint.Local.Addr()
+	if u.Service.Gateway.Is4() && ip.Is6() {
+		return u.compatIPv4
+	}
+	return ip
+}
+
 func (u *Client) call(ctx context.Context, request r.Request, action string, args map[string]string) (map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
@@ -148,11 +178,11 @@ func (u *Client) call(ctx context.Context, request r.Request, action string, arg
 	req.Header.Set("SOAPAction", "\""+u.Service.Type+"#"+action+"\"")
 	do := u.HTTP
 	if do == nil {
-		local := request.Endpoint.Local.Addr()
-		if u.Service.ControlLocal.IsValid() {
-			local = u.Service.ControlLocal
+		local := u.controlSource(request.Endpoint)
+		if !local.IsValid() || local.Is4() != u.Service.Gateway.Is4() {
+			return nil, fmt.Errorf("%w: %w", errRequestNotSent, r.ErrUnavailable)
 		}
-		client, transport := gatewayHTTP(local)
+		client, transport := gatewayHTTP(local, u.Service.Gateway)
 		defer transport.CloseIdleConnections()
 		do = client.Do
 	}

@@ -30,6 +30,7 @@ type ssdpFixture struct {
 	init     sync.Once
 	closed   chan struct{}
 	deadline time.Time
+	target   netip.AddrPort
 	searches []string
 	replies  []ssdpReply
 }
@@ -49,7 +50,13 @@ func (s *ssdpFixture) SetDeadline(end time.Time) error {
 }
 
 func (s *ssdpFixture) WriteToUDPAddrPort(packet []byte, target netip.AddrPort) (int, error) {
-	if target.String() != ssdpAddress || !strings.HasPrefix(string(packet), "M-SEARCH * HTTP/1.1\r\n") {
+	want := s.target
+	if !want.IsValid() {
+		want = netip.MustParseAddrPort(ssdpIPv4)
+	}
+	host := strings.ToUpper(netip.AddrPortFrom(want.Addr().WithZone(""), want.Port()).String())
+	if target != want || !strings.HasPrefix(string(packet), "M-SEARCH * HTTP/1.1\r\n") ||
+		!strings.Contains(string(packet), "\r\nHOST: "+host+"\r\n") {
 		return 0, errors.New("invalid multicast search")
 	}
 	_, version, _ := strings.Cut(string(packet), "\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:")

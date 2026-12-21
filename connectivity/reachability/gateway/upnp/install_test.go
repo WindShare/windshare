@@ -37,7 +37,7 @@ func TestAutoUPnPPinholeFallbackPreservesCachedService(t *testing.T) {
 				backup.URL = "http://192.168.1.1/backup"
 				var writes []string
 				var scans atomic.Int32
-				auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						scans.Add(1)
 						publish([]Service{primary, backup})

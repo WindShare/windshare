@@ -220,7 +220,6 @@ func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, 
 		}
 		before := len(search.services)
 		for _, svc := range services {
-			svc.ControlLocal = route.local
 			if !slices.Contains(search.services, svc) {
 				search.services = append(search.services, svc)
 			}

@@ -46,7 +46,7 @@ func (r *resource) forgetLease() {
 	r.gateway = nil
 	r.lease = Lease{}
 	r.term = leaseTerm{}
-	r.nextGateway = 0
+	r.plan.next = 0
 	r.refreshPending = false
 }
 
@@ -59,7 +59,6 @@ func (a *Authority) failResource(r *resource, stillNeeded bool, err error, now t
 		r.failCreation(stillNeeded, err)
 	case errors.Is(err, ErrLeaseLost):
 		r.forgetLease()
-		r.attempted = false
 	case errors.Is(err, ErrRenewalUnconfirmed):
 		event.RetryAfter = r.term.backoff(now)
 		if event.RetryAfter == 0 {

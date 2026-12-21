@@ -1,5 +1,5 @@
 import type { PeerAttemptBudget } from './budget'
-import type { PeerRecoveryExhaustion, PeerRecoveryPolicy } from './contract'
+import type { PeerRecoveryClock, PeerRecoveryExhaustion, PeerRecoveryPolicy } from './contract'
 
 export const PEER_DELAYED_OPPORTUNITY_MILLISECONDS = 10_000
 export type PeerPathNotice = 'mapping-ready' | 'network-changed'
@@ -8,6 +8,7 @@ export type PeerPathNotice = 'mapping-ready' | 'network-changed'
 export class PeerRecoveryWave {
   attempts = 0
   #notice: PeerPathNotice | undefined
+  #waitingForMapping: AbortController | undefined
   readonly #reservation: ReturnType<PeerAttemptBudget['reserveElapsed']>
 
   readonly ordinal: number
@@ -24,7 +25,33 @@ export class PeerRecoveryWave {
     this.#reservation = budget.reserveElapsed(startedAt, policy.waveElapsedBudgetMilliseconds)
   }
 
-  notice(notice: PeerPathNotice): void { this.#notice ??= notice }
+  notice(notice: PeerPathNotice): void {
+    this.#notice ??= notice
+    this.#waitingForMapping?.abort()
+  }
+
+  // A hint releases only the extra hold for a late mapping. Local jitter and
+  // authenticated RetryAfter must still elapse, even on repeated notices.
+  async waitForRetry(clock: PeerRecoveryClock, signal: AbortSignal, delay: number, minimum: number): Promise<void> {
+    if (minimum >= delay) return clock.sleep(delay, signal)
+    const deadline = clock.now() + delay
+    await clock.sleep(minimum, signal)
+    const remaining = deadline - clock.now()
+    if (this.#notice !== undefined || remaining <= 0) return
+    signal.throwIfAborted()
+    const pending = new AbortController()
+    const cancel = () => pending.abort()
+    this.#waitingForMapping = pending
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      await clock.sleep(remaining, pending.signal)
+    } catch (error) {
+      if (signal.aborted || !pending.signal.aborted) throw error
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      this.#waitingForMapping = undefined
+    }
+  }
 
   delayedOpportunity(now: number): number {
     if (this.#notice !== undefined || this.attempts !== this.policy.waveMaxAttempts - 1) return 0

@@ -19,20 +19,29 @@ const (
 )
 
 type Service struct {
-	URL          string
-	Type         string
-	Gateway      netip.Addr
-	Egress       string
-	ControlLocal netip.Addr
+	URL     string
+	Type    string
+	Gateway netip.Addr
+	Egress  string
 }
 type Client struct {
-	Service Service
-	HTTP    HTTPDo
+	// Only legacy IPv4 control of an IPv6 firewall needs a different source.
+	compatIPv4 netip.Addr
+	Service    Service
+	HTTP       HTTPDo
 	// Observe must be concurrency-safe and non-blocking when the same Client
 	// or shared callback is used across concurrent resource operations.
 	Observe func(r.Event)
 }
-type pinholeToken struct{ PinholeID string }
+type pinholeToken struct {
+	PinholeID string
+	endpoint  r.Endpoint
+	scope     r.Scope
+}
+
+func (t pinholeToken) owns(req r.Request) bool {
+	return t.PinholeID != "" && t.endpoint == req.Endpoint && t.scope == req.Scope
+}
 
 func (u *Client) trace(req r.Request, kind string, cause error) {
 	if u.Observe != nil {
@@ -61,7 +70,12 @@ func (u *Client) probe(ctx context.Context, request r.Request) (netip.Addr, erro
 		if err != nil {
 			return netip.Addr{}, err
 		}
-		if status["FirewallEnabled"] != "1" || status["InboundPinholeAllowed"] != "1" {
+		allowed := status["InboundPinholeAllowed"]
+		if allowed == "0" || allowed == "false" {
+			return netip.Addr{}, errUnauthorized
+		}
+		enabled := status["FirewallEnabled"]
+		if (enabled != "1" && enabled != "true") || (allowed != "1" && allowed != "true") {
 			return netip.Addr{}, r.ErrUnavailable
 		}
 		return local, nil
@@ -102,7 +116,7 @@ func (s Service) supports(local netip.Addr) bool {
 
 func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
 	var err error
-	if token, ok := lease.Token.(pinholeToken); ok && token.PinholeID != "" {
+	if token, ok := lease.Token.(pinholeToken); ok && token.owns(request) {
 		_, err = u.call(ctx, request, "UpdatePinhole", map[string]string{"UniqueID": token.PinholeID, "NewLeaseTime": seconds(request.Lifetime)})
 		lease.Lifetime = request.Lifetime
 	} else if ownsMapping(request, lease) {
@@ -122,7 +136,7 @@ func (u *Client) Renew(ctx context.Context, request r.Request, lease r.Lease) (r
 }
 
 func (u *Client) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
-	if token, ok := lease.Token.(pinholeToken); ok && token.PinholeID != "" {
+	if token, ok := lease.Token.(pinholeToken); ok && token.owns(request) {
 		_, err := u.call(ctx, request, "DeletePinhole", map[string]string{"UniqueID": token.PinholeID})
 		return err
 	}
@@ -147,7 +161,7 @@ func (u *Client) createPinhole(ctx context.Context, request r.Request) (r.Lease,
 	if _, err = strconv.ParseUint(id, 10, 16); err != nil {
 		return r.Lease{}, r.ErrInvalidResponse
 	}
-	return r.Lease{External: request.Endpoint.Local, Lifetime: request.Lifetime, GatewayID: u.Service.Gateway.String(), ResourceID: "pinhole:" + id, Kind: "ipv6-pinhole", Token: pinholeToken{PinholeID: id}}, nil
+	return r.Lease{External: request.Endpoint.Local, Lifetime: request.Lifetime, GatewayID: u.Service.Gateway.String(), ResourceID: "pinhole:" + id, Kind: "ipv6-pinhole", Token: pinholeToken{PinholeID: id, endpoint: request.Endpoint, scope: request.Scope}}, nil
 }
 func seconds(lifetime time.Duration) string {
 	return strconv.FormatInt(int64(lifetime/time.Second), 10)

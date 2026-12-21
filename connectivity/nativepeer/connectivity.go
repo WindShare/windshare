@@ -80,7 +80,7 @@ type pathResources struct {
 	lease                         *socketauthority.Lease
 	generation                    uint64
 	content, direct               bool
-	mapped                        bool
+	permissions                   map[reachability.Endpoint]netip.AddrPort
 	mappedLocal                   netip.AddrPort
 	mappedProtocol                reachability.Protocol
 	changes                       chan Change
@@ -433,7 +433,7 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *p
 
 func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) {
 	// A lease can be advertised before the whole gateway pass settles.
-	if !n.closed && (path.mapped || n.hasMappingLocked(path)) {
+	if !n.closed && (len(path.permissions) > 0 || n.hasMappingLocked(path)) {
 		n.scheduleCleanupLocked(n.config.Reachability, false)
 	}
 	if path.lease != nil {

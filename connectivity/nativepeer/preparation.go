@@ -233,7 +233,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		if generationChanged {
 			n.observeLifecycleLocked(p.key, path, NetworkChanged, previous)
 		}
-		path.mapped = false
+		path.permissions = nil
 		path.mappedLocal = netip.AddrPort{}
 		path.mappedProtocol = 0
 	} else {

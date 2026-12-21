@@ -194,7 +194,7 @@ func TestAutoUPnPColdProbeScheduling(t *testing.T) {
 					second.URL += "/backup"
 				}
 				var calls, stopped atomic.Int32
-				auto := Auto{Gateway: route.gateway, Egress: route.egress, ControlLocal: route.local,
+				auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
 					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
 						publish([]Service{first, first, second})
 						return nil
