@@ -58,14 +58,20 @@ func TestDiscoveryCompletingDuringProbeIsNotLost(t *testing.T) {
 	}
 	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
+	var res ReconcileResult
 	done := make(chan struct{})
-	go func() { defer close(done); a.Reconcile(context.Background(), nil) }()
+	go func() { defer close(done); res = a.Reconcile(context.Background(), nil) }()
 	<-started
 	a.RefreshUnavailable([]GatewayNetwork{testDemand(now).Endpoint.GatewayNetwork()})
 	close(release)
 	<-done
+	if !res.FallbackPending || g.creates != 1 {
+		t.Fatalf("inflight discovery wake did not yield with FallbackPending: res=%+v creates=%d", res, g.creates)
+	}
 	g.create = nil
-	a.Reconcile(context.Background(), nil)
+	if a.Reconcile(context.Background(), nil).FallbackPending {
+		t.Fatal("settled recovery pass left FallbackPending")
+	}
 	if g.creates != 2 || len(a.Facts()) != 1 {
 		t.Fatal("inflight discovery wake lost")
 	}
