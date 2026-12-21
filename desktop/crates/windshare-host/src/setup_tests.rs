@@ -1,4 +1,4 @@
-use super::{RelayOperation, Setup, SetupContext, SetupRecovery, SetupStep};
+use super::{ApprovalLimit, RelayOperation, Setup, SetupContext, SetupRecovery, SetupStep};
 use crate::{
     Completion, Failure, Model, Operation, OperationState, Outcome, Share, ShareState, StopReason,
 };
@@ -14,6 +14,29 @@ fn pairing(owner: &str) -> SetupContext {
         relay_removed: false,
         isolated_records: 0,
     }
+}
+
+#[test]
+fn account_limit_keeps_the_same_pairing_awaiting_approval() {
+    let step: SetupStep = serde_json::from_value(serde_json::json!({
+        "kind": "awaiting_approval",
+        "last_approval_limit": "account",
+        "approval": {
+            "source": "resumed",
+            "verification_url": "https://console.example/approve",
+            "user_code": "PAIR",
+            "guest_available": false
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        step,
+        SetupStep::AwaitingApproval {
+            approval,
+            last_approval_limit: Some(ApprovalLimit::Account),
+            retrying: false,
+        } if approval.user_code == "PAIR"
+    ));
 }
 
 #[test]

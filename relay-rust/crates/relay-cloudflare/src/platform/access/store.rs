@@ -3,8 +3,8 @@ use crate::attempt_limit::RateLimitOutcome;
 use serde_json::json;
 use windshare_relay_access::{Credential, Digest, Enrollment, EnrollmentState};
 use windshare_relay_console::{
-    access::{AccessError, AccessStore},
-    credentials::RevokedCredentialPosition,
+    access::{AccessError, AccessStore, DevicePrincipal},
+    credentials::{CredentialUsage, RevokedCredentialPosition},
     http::ConsoleError,
     text_id,
 };
@@ -103,8 +103,11 @@ impl AccessStore for CloudflareAccessStore<'_> {
         )
     }
 
-    fn active_credential_count(&self) -> Result<usize> {
-        self.db.active_credentials()
+    fn credential_usage(&self) -> Result<CredentialUsage> {
+        Ok(CredentialUsage {
+            owner_issued: self.db.active_credentials()?,
+            account_bound: 0,
+        })
     }
 
     fn credential(&self, id: &[u8; 16]) -> Result<Option<Credential>> {
@@ -123,8 +126,8 @@ impl AccessStore for CloudflareAccessStore<'_> {
         self.db.revoked_credentials(after, limit)
     }
 
-    fn principal_for_installed(&mut self, _credential_id: &[u8; 16]) -> Result<[u8; 16]> {
-        Self::owner_principal(self.db)
+    fn device_principal(&mut self, _credential_id: &[u8; 16]) -> Result<DevicePrincipal> {
+        Self::owner_principal(self.db).map(DevicePrincipal::Owner)
     }
 
     fn save_credential(&mut self, credential: &Credential) -> Result<bool> {

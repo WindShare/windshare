@@ -494,6 +494,7 @@ fn disabling_contribution_clears_community_caps_when_no_static_ceiling_is_config
     let node = Runtime::default();
     node.configure(Settings::default(), store).unwrap();
     assert!(node.access.public_connections() < usize::MAX);
+    assert!(node.has_owner_relay_priority());
     node.set_contribution(
         Policy {
             enabled: false,
@@ -506,6 +507,7 @@ fn disabling_contribution_clears_community_caps_when_no_static_ceiling_is_config
     )
     .unwrap();
     assert_eq!(node.access.public_connections(), usize::MAX);
+    assert!(!node.has_owner_relay_priority());
     let state = node.state.lock().unwrap();
     assert_eq!(state.settings.contribution.daily_bytes, None);
     assert_eq!(state.settings.contribution.bytes_per_second, None);
@@ -695,6 +697,7 @@ fn capped_authority_and_non_contributing_nodes_keep_preemption_disabled() {
             .unwrap();
     });
     assert_eq!(self_hosted.governor.preemption_mode(), "disabled");
+    assert!(self_hosted.has_owner_relay_priority());
     assert_eq!(self_hosted.governor.capacity(), Some(5_000_000));
     let policy_event = events
         .iter()
@@ -753,5 +756,6 @@ fn capped_authority_and_non_contributing_nodes_keep_preemption_disabled() {
         )
         .unwrap();
     assert_eq!(authority_node.governor.preemption_mode(), "disabled");
+    assert!(authority_node.has_owner_relay_priority());
     assert_eq!(authority_node.governor.capacity(), Some(10_000_000));
 }

@@ -128,6 +128,7 @@ fn network(rate: u64) -> (tempfile::TempDir, Runtime, [Attribution; 2]) {
             }],
             owner_principals: vec![[7; 16]],
             credentials: vec![Credential {
+                source: windshare_relay_access::CredentialSource::Configuration,
                 principal: [7; 16],
                 id: [7; 16],
                 name: "owner".into(),

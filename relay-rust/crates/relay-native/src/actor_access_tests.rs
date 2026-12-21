@@ -106,6 +106,7 @@ impl Sender {
 
 fn local_credential(secret: &str, id: u8) -> Credential {
     Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         principal: [id; 16],
         id: [id; 16],
         name: secret.to_owned(),

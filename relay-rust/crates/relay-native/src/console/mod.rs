@@ -213,6 +213,7 @@ impl Console {
                     "revocation_stops_shares": true,
                     "password_change": true,
                     "contribution": contribution.is_some(),
+                    "owner_relay_priority": node.is_some_and(crate::node::Runtime::has_owner_relay_priority),
                 }
             })))),
             (&Method::GET, "/api/contribution") if let Some(runtime) = contribution => {
@@ -265,6 +266,7 @@ impl Console {
             event = "node_console_request",
             path,
             status = reply.status.as_u16(),
+            error = reply.body.get("error").and_then(serde_json::Value::as_str),
             credential_id = ?body.get("credential_id"),
             enrollment_id = ?body.get("enrollment_id")
         );

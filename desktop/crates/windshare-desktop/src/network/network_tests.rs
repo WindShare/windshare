@@ -756,6 +756,7 @@ fn settings_setup_banner_routes_share_scoped_live_setups_and_ignores_ended_pause
         context: share_ctx.clone(),
         step: windshare_host::SetupStep::AwaitingApproval {
             retrying: false,
+            last_approval_limit: None,
             approval: Box::new(windshare_host::DeviceApproval {
                 source: windshare_host::ApprovalSource::New,
                 verification_url: "https://relay.example/approve".into(),

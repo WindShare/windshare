@@ -85,6 +85,7 @@ fn public_and_owner_node(
     let endpoint = crate::Endpoint::parse("wss://node.example/v2/ws").unwrap();
     let store = Database::open(&directory.path().join("node.sqlite"), endpoint.identity).unwrap();
     let owner = Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         principal: [5; 16],
         id: [6; 16],
         name: "owner".into(),

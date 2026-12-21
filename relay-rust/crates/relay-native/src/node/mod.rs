@@ -183,6 +183,11 @@ impl Runtime {
         !self.unavailable.load(Ordering::Acquire)
     }
 
+    pub(crate) fn has_owner_relay_priority(&self) -> bool {
+        // Both static limits and adaptive preemption give owner traffic precedence.
+        self.services().relay && self.governor.governs_bandwidth()
+    }
+
     pub(crate) fn tracks_egress_attribution(&self) -> bool {
         self.usage.is_configured() || self.has_budgets.load(Ordering::Acquire)
     }

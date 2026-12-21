@@ -7,11 +7,11 @@ use worker::{Result, SqlStorage, SqlStorageValue, State};
 const CREDENTIAL_ROWS: &str = "key GLOB 'credential:*'";
 const ENROLLMENT_ROWS: &str = "key GLOB 'enrollment:*'";
 const ACTIVE_CREDENTIALS: &str = "json_extract(value, '$.state') = 'Active'";
-const PENDING_ENROLLMENTS: &str = "json_extract(value, '$.state') = 'Pending'";
+const PENDING_ENROLLMENTS: &str = "json_type(value, '$.state.Pending') = 'object'";
 const REVOKED_AT: &str = "json_extract(value, '$.state.Revoked.at')";
 const ENTRY_EXPIRY_INDEX: &str = "access_entry_expiry";
 const ACTIVE_CREDENTIALS_INDEX: &str = "access_active_credentials";
-const PENDING_ENROLLMENTS_INDEX: &str = "access_pending_enrollments";
+const PENDING_ENROLLMENTS_INDEX: &str = "access_pending_approvals";
 const REVOKED_CREDENTIALS_INDEX: &str = "access_revoked_credentials";
 const TERMINATION_BATCH_SIZE: i64 = 32;
 pub const TERMINATION_RETRY_MS: u64 = 5_000;
@@ -64,6 +64,10 @@ impl Database {
             ),
             None,
         )?;
+        self.0
+            .exec("DROP INDEX IF EXISTS access_pending_enrollments", None)?;
+        self.0
+            .exec("DROP INDEX IF EXISTS access_awaiting_approval", None)?;
         let pending = pending_enrollment_predicate();
         self.0.exec(
             &format!(

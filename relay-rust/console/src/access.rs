@@ -4,13 +4,17 @@
 //! account-authority bindings, and transport framing—stay in each host adapter.
 use crate::{
     MAX_ACTIVE_CREDENTIALS, MAX_RECORDS, claimed_key, credential_view,
-    credentials::{CREDENTIAL_HISTORY_PAGE_SIZE, RevokedCredentialPosition, credential_history},
-    http::{ConsoleError, optional_bool, required_id, required_str},
+    credentials::{
+        CREDENTIAL_HISTORY_PAGE_SIZE, CredentialUsage, MAX_ACCOUNT_CREDENTIALS,
+        RevokedCredentialPosition, credential_history,
+    },
+    http::{ConsoleError, STATUS_CONFLICT, optional_bool, required_id, required_str},
     new_access_key, pending_enrollment_view, service_configuration, text_id, user_code,
 };
 use serde_json::{Value, json};
 use windshare_relay_access::{
-    Credential, CredentialState, Digest, Enrollment, EnrollmentState, Poll, Refusal, validate_name,
+    Credential, CredentialLimit, CredentialSource, CredentialState, Digest, Enrollment,
+    EnrollmentState, Poll, Refusal, validate_name,
 };
 
 const ENROLLMENT_CAPACITY_RETRY_MS: u64 = 60_000;
@@ -27,10 +31,22 @@ impl<E> From<ConsoleError> for AccessError<E> {
     }
 }
 
+impl<E> From<CredentialLimit> for AccessError<E> {
+    fn from(limit: CredentialLimit) -> Self {
+        Self::Rejected(limit.into())
+    }
+}
+
 impl<E> From<Refusal> for AccessError<E> {
     fn from(error: Refusal) -> Self {
         Self::Rejected(ConsoleError::from_refusal(error))
     }
+}
+
+/// Ownership comes from the durable approval, never from a client-supplied role.
+pub enum DevicePrincipal {
+    Owner([u8; 16]),
+    Account([u8; 16]),
 }
 
 /// Persistence and entropy port implemented by each relay host.
@@ -83,13 +99,22 @@ pub trait AccessStore {
     ///
     /// # Errors
     /// Propagates host storage errors.
-    fn active_credential_count(&self) -> Result<usize, Self::Error>;
+    fn credential_usage(&self) -> Result<CredentialUsage, Self::Error>;
 
-    /// Loads a credential by identifier.
+    /// Resolves the effective credential for claim and installation retries.
     ///
     /// # Errors
     /// Propagates host storage errors.
     fn credential(&self, id: &[u8; 16]) -> Result<Option<Credential>, Self::Error>;
+
+    /// Resolves the inventory record that owns the identifier. A host with
+    /// static policy overrides may admit a different record for the same key.
+    ///
+    /// # Errors
+    /// Propagates host storage errors.
+    fn credential_for_revocation(&self, id: &[u8; 16]) -> Result<Option<Credential>, Self::Error> {
+        self.credential(id)
+    }
 
     /// Lists active credentials for the console inventory.
     ///
@@ -107,14 +132,14 @@ pub trait AccessStore {
         limit: usize,
     ) -> Result<Vec<Credential>, Self::Error>;
 
-    /// Resolves the principal that owns a newly installed enrollment credential.
+    /// Resolves the binding fixed at approval, before or after installation.
     ///
     /// # Errors
     /// Propagates host storage errors.
-    fn principal_for_installed(
+    fn device_principal(
         &mut self,
         credential_id: &[u8; 16],
-    ) -> Result<[u8; 16], Self::Error>;
+    ) -> Result<DevicePrincipal, Self::Error>;
 
     /// Persists a created or revoked credential. Returns `true` when durable state changed.
     ///
@@ -134,10 +159,15 @@ pub struct EnrollOutcome {
     pub created: bool,
 }
 
-pub struct ClaimOutcome {
-    pub enrollment_id: [u8; 16],
-    pub credential_id: [u8; 16],
-    pub body: Value,
+pub enum ClaimOutcome {
+    Pending {
+        body: Value,
+    },
+    Issued {
+        enrollment_id: [u8; 16],
+        credential_id: [u8; 16],
+        body: Value,
+    },
 }
 
 pub struct InstallOutcome {
@@ -165,6 +195,7 @@ pub struct RevokedCredential {
     pub credential: Credential,
     pub changed: bool,
     pub terminate_shares: bool,
+    pub usage: CredentialUsage,
 }
 
 pub struct RevokedHistory {
@@ -177,17 +208,6 @@ fn random_array<const N: usize, S: AccessStore>(store: &mut S) -> Result<[u8; N]
     let mut bytes = [0_u8; N];
     store.fill_random(&mut bytes)?;
     Ok(bytes)
-}
-
-fn require_credential_capacity<S: AccessStore>(store: &S) -> Result<(), AccessError<S::Error>> {
-    if store
-        .active_credential_count()
-        .map_err(AccessError::Store)?
-        >= MAX_ACTIVE_CREDENTIALS
-    {
-        return Err(ConsoleError::too_many_requests("credential_capacity", 0).into());
-    }
-    Ok(())
 }
 
 /// Starts or idempotently recovers a device enrollment request.
@@ -244,7 +264,7 @@ pub fn enroll<S: AccessStore>(
 /// Activation waits for [`installed`] so abandoned claims never materialize live keys.
 ///
 /// # Errors
-/// Returns [`AccessError::Rejected`] for invalid input, expired/pending/denied states,
+/// Returns [`AccessError::Rejected`] for invalid input, expired/denied states,
 /// or rate-limited polling, and [`AccessError::Store`] on persistence failure.
 pub fn claim<S: AccessStore>(
     store: &mut S,
@@ -264,7 +284,15 @@ pub fn claim<S: AccessStore>(
         .save_enrollment(&enrollment)
         .map_err(AccessError::Store)?;
     match result {
-        Poll::Pending => Err(Refusal::Pending.into()),
+        Poll::Pending {
+            last_approval_limit,
+        } => {
+            let mut body = ConsoleError::from_refusal(Refusal::Pending).body();
+            if let Some(limit) = last_approval_limit {
+                body["last_approval_limit"] = json!(limit);
+            }
+            Ok(ClaimOutcome::Pending { body })
+        }
         Poll::Approved { credential } | Poll::Installed { credential } => {
             let saved = store.credential(&credential).map_err(AccessError::Store)?;
             if saved
@@ -275,7 +303,7 @@ pub fn claim<S: AccessStore>(
                 return Err(Refusal::AccessDenied.into());
             }
             let access_key = claimed_key(&secret);
-            Ok(ClaimOutcome {
+            Ok(ClaimOutcome::Issued {
                 enrollment_id: enrollment.id,
                 credential_id: credential,
                 body: json!({
@@ -325,14 +353,27 @@ pub fn installed<S: AccessStore>(
             newly_installed: false,
         });
     }
-    require_credential_capacity(store)?;
+    // Approval does not reserve a slot. Check again in the activation transaction,
+    // after the idempotent receipt path, so retries work even when the node is full.
+    let usage = store.credential_usage().map_err(AccessError::Store)?;
+    let (principal, source) = match store
+        .device_principal(&credential)
+        .map_err(AccessError::Store)?
+    {
+        DevicePrincipal::Owner(id) => {
+            usage.require_node_slot()?;
+            (id, CredentialSource::OwnerDevice)
+        }
+        DevicePrincipal::Account(id) => {
+            usage.require_account_slot()?;
+            (id, CredentialSource::AccountDevice)
+        }
+    };
     let access_key = claimed_key(&secret);
-    let principal = store
-        .principal_for_installed(&credential)
-        .map_err(AccessError::Store)?;
     store
         .save_credential(&Credential {
             id: credential,
+            source,
             principal,
             name: enrollment.device_name.clone(),
             digest: Digest::of(access_key.as_bytes()),
@@ -403,12 +444,12 @@ pub fn list_pending_enrollments<S: AccessStore>(store: &S) -> Result<Value, Acce
     Ok(json!({"enrollments": enrollments}))
 }
 
-/// Approves a pending enrollment after confirming the device-displayed user code.
+/// Approves a device for the node owner after confirming its user code.
 ///
 /// # Errors
-/// Returns [`AccessError::Rejected`] for invalid input, wrong user code, expiry, or
-/// credential capacity limits, and [`AccessError::Store`] on persistence failure.
-pub fn approve<S: AccessStore>(
+/// Rejects invalid codes, expired or completed requests, prior account approvals
+/// and capacity limits. Storage failures propagate as [`AccessError::Store`].
+pub fn approve_owner<S: AccessStore>(
     store: &mut S,
     body: &Value,
     now: u64,
@@ -424,9 +465,33 @@ pub fn approve<S: AccessStore>(
     if supplied_code != enrollment.user_code {
         return Err(Refusal::AccessDenied.into());
     }
-    require_credential_capacity(store)?;
+    if let Some(credential) = enrollment.approved_credential(now)? {
+        // A stale owner page can outlive account approval and even installation.
+        // Resolve ownership exactly as installation does, before considering capacity.
+        let principal = store
+            .device_principal(&credential)
+            .map_err(AccessError::Store)?;
+        if matches!(principal, DevicePrincipal::Account(_)) {
+            return Err(ConsoleError::new(STATUS_CONFLICT, "already_approved_by_account").into());
+        }
+        if matches!(enrollment.state, EnrollmentState::Installed { .. }) {
+            return Err(Refusal::AlreadyCompleted.into());
+        }
+        return Ok(ApproveOutcome { enrollment_id });
+    }
+    if let Err(limit) = store
+        .credential_usage()
+        .map_err(AccessError::Store)?
+        .require_node_slot()
+    {
+        enrollment.defer_approval(limit);
+        store
+            .save_enrollment(&enrollment)
+            .map_err(AccessError::Store)?;
+        return Err(limit.into());
+    }
     let credential_id = random_array(store).map_err(AccessError::Store)?;
-    enrollment.approve(credential_id, now)?;
+    enrollment.approve_pending(credential_id, now)?;
     store
         .save_enrollment(&enrollment)
         .map_err(AccessError::Store)?;
@@ -444,7 +509,13 @@ pub fn list_active_credentials<S: AccessStore>(store: &S) -> Result<Value, Acces
         .iter()
         .map(credential_view)
         .collect();
-    Ok(json!({"credentials": credentials}))
+    // The inventory also includes credentials that consume no issuance slots.
+    let usage = store.credential_usage().map_err(AccessError::Store)?;
+    Ok(json!({
+        "credentials": credentials,
+        "usage": usage.view(),
+        "limits": {"issued": MAX_ACTIVE_CREDENTIALS, "account_bound": MAX_ACCOUNT_CREDENTIALS},
+    }))
 }
 
 /// Lists one page of revoked credentials after an optional keyset cursor.
@@ -486,9 +557,13 @@ pub fn create_service_key<S: AccessStore>(
 ) -> Result<CreatedCredential, AccessError<S::Error>> {
     let name = required_str(body, "name")?;
     validate_name(name)?;
-    require_credential_capacity(store)?;
+    store
+        .credential_usage()
+        .map_err(AccessError::Store)?
+        .require_node_slot()?;
     let access_key = new_access_key(random_array(store).map_err(AccessError::Store)?);
     let credential = Credential {
+        source: CredentialSource::ServiceKey,
         id: random_array(store).map_err(AccessError::Store)?,
         principal: random_array(store).map_err(AccessError::Store)?,
         name: name.to_owned(),
@@ -523,7 +598,7 @@ pub fn revoke_credential<S: AccessStore>(
     let credential_id = required_id(body, "credential_id")?;
     let terminate_shares = optional_bool(body, "terminate_shares")?;
     let Some(mut credential) = store
-        .credential(&credential_id)
+        .credential_for_revocation(&credential_id)
         .map_err(AccessError::Store)?
     else {
         return Err(ConsoleError::not_found().into());
@@ -533,6 +608,7 @@ pub fn revoke_credential<S: AccessStore>(
         .save_credential(&credential)
         .map_err(AccessError::Store)?;
     Ok(RevokedCredential {
+        usage: store.credential_usage().map_err(AccessError::Store)?,
         credential,
         changed,
         terminate_shares,
