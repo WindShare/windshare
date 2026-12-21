@@ -18,6 +18,21 @@ import (
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
+func pendingHints(p *Path) (mapping, remoteNetwork bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mappingPending, p.remoteNetworkPending
+}
+
+func takePendingHints(p *Path) (mapping, remoteNetwork bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	mapping, remoteNetwork = p.mappingPending, p.remoteNetworkPending
+	p.mappingPending = false
+	p.remoteNetworkPending = false
+	return mapping, remoteNetwork
+}
+
 type fakeNetwork struct{}
 
 func (fakeNetwork) Snapshot(context.Context) (networkstate.State, error) {
@@ -140,11 +155,11 @@ func TestAuthenticatedPathControlsWakeOnlyTheExistingOwnerAndRevokeRetires(t *te
 		receive(t, path.wake)
 		switch kind {
 		case protocolsession.PeerPathMappingReady:
-			if !path.consumeMapping() || path.remoteNetworkReady() {
+			if mapping, remoteNetwork := takePendingHints(path); !mapping || remoteNetwork {
 				t.Fatal("missing mapping-ready signal or leaked remote-network flag")
 			}
 		case protocolsession.PeerPathNetworkChanged:
-			if !path.consumeRemoteNetwork() || path.mappingReady() {
+			if mapping, remoteNetwork := takePendingHints(path); !remoteNetwork || mapping {
 				t.Fatal("missing remote-network-changed signal or leaked mapping flag")
 			}
 		case protocolsession.PeerPathRevoke:

@@ -88,29 +88,6 @@ func (p *Path) consumeRestart() error {
 	p.restartCause = nil
 	return requested
 }
-func (p *Path) consumeMapping() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	ready := p.mappingPending
-	p.mappingPending = false
-	return ready
-}
-
-func (p *Path) mappingReady() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.mappingPending }
-
-func (p *Path) consumeRemoteNetwork() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	changed := p.remoteNetworkPending
-	p.remoteNetworkPending = false
-	return changed
-}
-
-func (p *Path) remoteNetworkReady() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.remoteNetworkPending
-}
 
 func (p *Path) hasConnectivityHint() bool {
 	p.mu.Lock()
