@@ -49,15 +49,24 @@ func discoverUPnP(ctx context.Context, route upnpRoute, publish func([]Service) 
 	return searchSSDP(ctx, conn, route, client.Do, publish)
 }
 
+func ipv6DiscoveryInterface(egress string, local, gateway netip.Addr) (int, bool) {
+	index, err := strconv.Atoi(egress)
+	if err != nil || index <= 0 || strconv.Itoa(index) != egress ||
+		!gateway.Is6() || !gateway.IsLinkLocalUnicast() ||
+		!local.Is6() || !local.IsLinkLocalUnicast() ||
+		local.Zone() != egress || gateway.Zone() != egress {
+		return 0, false
+	}
+	return index, true
+}
+
 func (route upnpRoute) listen() (*net.UDPConn, error) {
 	addr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(route.local, 0))
 	if route.gateway.Is4() && route.local.Is4() {
 		return net.ListenUDP("udp4", addr)
 	}
-	index, err := strconv.Atoi(route.egress)
-	if err != nil || index <= 0 || !route.gateway.Is6() || !route.gateway.IsLinkLocalUnicast() ||
-		!route.local.Is6() || !route.local.IsLinkLocalUnicast() ||
-		route.local.Zone() != route.egress || route.gateway.Zone() != route.egress {
+	index, ok := ipv6DiscoveryInterface(route.egress, route.local, route.gateway)
+	if !ok {
 		return nil, r.ErrUnavailable
 	}
 	conn, err := net.ListenUDP("udp6", addr)

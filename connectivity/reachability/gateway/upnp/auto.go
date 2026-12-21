@@ -15,11 +15,12 @@ type Auto struct {
 	Gateway netip.Addr
 	Egress  string
 	// DiscoveryLocal sets the local source address for SSDP discovery and
-	// description fetches. When unset, it falls back to the request endpoint's
-	// local address (valid only for IPv4, since IPv6 requests carry a GUA).
-	// For IPv6 gateways, both Gateway and DiscoveryLocal must be link-local
-	// unicast addresses whose zone matches the positive interface index in
-	// Egress; otherwise IPv6 discovery returns reachability.ErrUnavailable.
+	// description fetches. When set, it must match the gateway family; when
+	// unset, it falls back to the request endpoint's local address (valid only
+	// for IPv4, since IPv6 requests carry a GUA). For IPv6 gateways, both
+	// Gateway and DiscoveryLocal must be link-local unicast addresses whose
+	// zone matches the positive interface index in Egress; otherwise Auto is
+	// inapplicable and Create returns reachability.ErrUnavailable.
 	DiscoveryLocal netip.Addr
 	HTTP           HTTPDo
 	// Observe may be invoked concurrently across independent resources and
@@ -54,9 +55,13 @@ func (a *Auto) Applicable(request r.Request) bool {
 	}
 	ip := request.Endpoint.Local.Addr()
 	if ip.Is4() {
-		return a.Gateway.Is4() && !request.Scope.Remote.IsValid()
+		return a.Gateway.Is4() && (!a.DiscoveryLocal.IsValid() || a.DiscoveryLocal.Is4()) && !request.Scope.Remote.IsValid()
 	}
-	return ip.Is6() && a.Gateway.Is6() && r.PublicAddress(ip)
+	if !ip.Is6() || !r.PublicAddress(ip) {
+		return false
+	}
+	_, ok := ipv6DiscoveryInterface(a.Egress, a.DiscoveryLocal, a.Gateway)
+	return ok
 }
 
 func (a *Auto) routeFor(request r.Request) upnpRoute {
