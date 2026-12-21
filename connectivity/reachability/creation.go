@@ -258,7 +258,7 @@ func (holds creationHolds) recordConstraints(key resourceKey, group RouterGroup,
 		kind, delay = holds.record(key, group, now, requested, *result.Outstanding)
 	}
 	if conflict := result.DisputedPort; conflict != nil {
-		target := holdKey{resourceKey: key, ServicePort: ServicePort{ExternalPort: conflict.ExternalPort}}
+		target := holdKey{resourceKey: key, ExternalPort: conflict.ExternalPort}
 		holds.put(target, group, creationHold{checkAfter: now.Add(requested), checkAbsent: conflict.CheckAbsent})
 		return "lease-port-conflict", max(delay, requested)
 	}

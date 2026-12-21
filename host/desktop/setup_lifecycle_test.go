@@ -170,7 +170,7 @@ func TestDesktopAbandonmentNeverReportsASavedRelay(t *testing.T) {
 		return SetupResult{RelayURL: input.RelayURL}, nil
 	}
 	submitPairing(t, app, SetupInput{ID: "discard", RelayURL: "https://private.example", RelayOperation: relaysetup.AddProfile,
-		InstallationDecision: relaysetup.InstallationDecision{Action: relaysetup.AbandonInstallation, Attempt: "attempt"}})
+		Action: relaysetup.AbandonInstallation, Attempt: "attempt"})
 	if view := app.snapshot().Setup; view.State != "cancelling" || view.Step.Kind() != "" {
 		t.Errorf("discard offered another action: %+v", view)
 	}

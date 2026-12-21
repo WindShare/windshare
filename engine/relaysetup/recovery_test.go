@@ -17,11 +17,9 @@ import (
 
 func approvalFixture(now time.Time) *browserPairing {
 	return &browserPairing{
-		installTarget: installTarget{
-			claimAuthority: claimAuthority{OperationID: "operation", RelayURL: "https://private.example", ConsoleURL: "https://private.example", ClaimSecret: encode(make([]byte, claimSecretBytes))},
-			RelayRevision:  prior().relayRevision("https://private.example"),
-		},
-		DeviceName: "Laptop", Enrollment: enrollment{ID: "enrollment", UserCode: "ABCD-EFGH", VerificationURL: "https://private.example/", IntervalMS: 5000, ExpiresAt: now.Add(time.Minute).UnixMilli()},
+		OperationID: "operation", RelayURL: "https://private.example", ConsoleURL: "https://private.example", ClaimSecret: encode(make([]byte, claimSecretBytes)),
+		RelayRevision: prior().relayRevision("https://private.example"),
+		DeviceName:    "Laptop", Enrollment: enrollment{ID: "enrollment", UserCode: "ABCD-EFGH", VerificationURL: "https://private.example/", IntervalMS: 5000, ExpiresAt: now.Add(time.Minute).UnixMilli()},
 	}
 }
 

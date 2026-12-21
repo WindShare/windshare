@@ -1,3 +1,4 @@
 [
-  { "name": "race", "tags": ["race"] }
+  { "name": "race", "tags": ["race"] },
+  { "name": "ipv6lab", "tags": ["ipv6lab"] }
 ]

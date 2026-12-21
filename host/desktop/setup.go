@@ -311,8 +311,8 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		a.deps.log("host.setup_abandon_interrupted", map[string]any{"setup_id": input.ID, "relay_origin": endpointOrigin(input.RelayURL)})
 		input = SetupInput{
 			ID: input.ID, RelayURL: input.RelayURL, RelayOperation: input.RelayOperation,
-			InstallationDecision: relaysetup.InstallationDecision{Action: relaysetup.AbandonInstallation, Attempt: result.uncommittedAttempt},
-			startRevocations:     input.startRevocations,
+			Action: relaysetup.AbandonInstallation, Attempt: result.uncommittedAttempt,
+			startRevocations: input.startRevocations,
 		}
 		result, err = a.deps.setup(context.WithoutCancel(ctx), input, nil)
 		a.mu.Lock()

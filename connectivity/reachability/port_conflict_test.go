@@ -150,8 +150,9 @@ func TestSharedRejectionClearsOnlyTheOriginatingCandidate(t *testing.T) {
 		}
 		result := Failed(ErrUnavailable)
 		result.RejectedPorts = []PortRejection{{
-			ServicePort: ServicePort{ServiceID: "wan", ExternalPort: 4000},
-			CheckAbsent: func(context.Context) (bool, error) { checks.Add(1); return true, nil },
+			ServiceID:    "wan",
+			ExternalPort: 4000,
+			CheckAbsent:  func(context.Context) (bool, error) { checks.Add(1); return true, nil },
 		}}
 		return result
 	}

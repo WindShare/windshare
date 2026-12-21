@@ -174,14 +174,10 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 		return Result{}, err
 	}
 	pending := &browserPairing{
-		installTarget: installTarget{
-			claimAuthority: claimAuthority{
-				OperationID: encode(operation), ClaimSecret: encode(secret),
-				RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, RelayConstraint: discovery.relayConstraint,
-			},
-			RelayRevision: saved.relayRevision(discovery.RelayURL), Node: discovery.Node, PublicRelay: discovery.PublicRelay,
-			ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
-		},
+		OperationID: encode(operation), ClaimSecret: encode(secret),
+		RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, RelayConstraint: discovery.relayConstraint,
+		RelayRevision: saved.relayRevision(discovery.RelayURL), Node: discovery.Node, PublicRelay: discovery.PublicRelay,
+		ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
 		GuestAvailable:   discovery.Access == "open" && request.Operation == AddProfile,
 		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName,
 	}

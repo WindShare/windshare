@@ -145,8 +145,9 @@ var errPortExcluded = fmt.Errorf("%w: UPnP external port previously rejected", r
 
 func (u *Client) rejectedPort(request r.Request, port uint16) r.PortRejection {
 	return r.PortRejection{
-		ServicePort: r.ServicePort{ServiceID: u.Service.URL, ExternalPort: port},
-		CheckAbsent: u.checkVacancy(request, port),
+		ServiceID:    u.Service.URL,
+		ExternalPort: port,
+		CheckAbsent:  u.checkVacancy(request, port),
 	}
 }
 

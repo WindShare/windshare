@@ -105,7 +105,7 @@ func TestFailedRenewalTermsBoundReinstallations(t *testing.T) {
 	unresolved := UnresolvedWrite(MappingEvidence{Source: UnknownWrite}, ErrInvalidResponse)
 	absent := Lost(ErrLeaseLost)
 	conflict := Lost(ErrLeaseLost)
-	conflict.RejectedPorts = []PortRejection{{ServicePort: ServicePort{ServiceID: "wan", ExternalPort: testLease(Request{}).External.Port()}}}
+	conflict.RejectedPorts = []PortRejection{{ServiceID: "wan", ExternalPort: testLease(Request{}).External.Port()}}
 	for _, tc := range []struct {
 		name        string
 		failures    []LeaseResult
