@@ -37,7 +37,7 @@ func (d Doctor) Run(ctx context.Context, active bool) Report {
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
 	report := Report{Active: active, Addresses: []Address{}}
-	var sockets socketauthority.AddressPlan
+	var sockets socketPlan
 	snapshot, _, err := networkstate.NewMonitor(d.source, 0).Poll(ctx, time.Now())
 	if err == nil {
 		report.Addresses, sockets = addresses(snapshot)
@@ -55,7 +55,43 @@ func (d Doctor) Run(ctx context.Context, active bool) Report {
 	return report
 }
 
-func addresses(snapshot networkstate.Snapshot) ([]Address, socketauthority.AddressPlan) {
+type socketPlan struct {
+	bind    socketauthority.AddressPlan
+	primary map[netip.Addr]probeSource
+}
+
+type probeSource struct {
+	index int
+	route defaultRoute
+}
+
+type defaultRoute uint8
+
+const (
+	noDefault defaultRoute = iota
+	tcpOnlyDefault
+	udpEligibleDefault
+)
+
+// A main-table default remains independent of any TCP policy sample.
+// Missing policy evidence alone cannot rule out UDP.
+func routeFor(candidate hostaddress.Candidate, routes []networkstate.Route) defaultRoute {
+	evidence := noDefault
+	for _, route := range routes {
+		if !route.AppliesTo(candidate.InterfaceIndex, candidate.IP) {
+			continue
+		}
+		switch route.Origin {
+		case networkstate.RouteMain, networkstate.RoutePolicyUDP:
+			return udpEligibleDefault
+		case networkstate.RoutePolicyTCP:
+			evidence = tcpOnlyDefault
+		}
+	}
+	return evidence
+}
+
+func addresses(snapshot networkstate.Snapshot) ([]Address, socketPlan) {
 	all, routes := snapshot.Addresses(), snapshot.Routes()
 	selected := hostaddress.Candidates(all, routes)
 	candidates := selected.Primary
@@ -63,21 +99,21 @@ func addresses(snapshot networkstate.Snapshot) ([]Address, socketauthority.Addre
 		candidates = append(candidates, selected.HostOnly)
 	}
 	result := make([]Address, 0, len(candidates))
-	for _, candidate := range candidates {
-		item := Address{IP: candidate.IP, Index: candidate.InterfaceIndex}
+	plan := socketPlan{bind: selected.SocketPlan(), primary: make(map[netip.Addr]probeSource, len(selected.Primary))}
+	for i, candidate := range candidates {
+		route := routeFor(candidate, routes)
+		item := Address{IP: candidate.IP, Index: candidate.InterfaceIndex, DefaultRoute: route != noDefault}
+		// The socket authority binds a repeated IP only once, in ICE order.
+		if _, exists := plan.primary[item.IP]; !exists && i < len(selected.Primary) {
+			plan.primary[item.IP] = probeSource{index: item.Index, route: route}
+		}
 		for _, addr := range all {
 			if addr.InterfaceIndex == item.Index && addr.IP == item.IP {
 				item.Interface = addr.InterfaceName
 				break
 			}
 		}
-		for _, route := range routes {
-			if route.AppliesTo(item.Index, item.IP) {
-				item.DefaultRoute = true
-				break
-			}
-		}
 		result = append(result, item)
 	}
-	return result, selected.SocketPlan()
+	return result, plan
 }

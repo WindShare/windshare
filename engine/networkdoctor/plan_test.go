@@ -77,7 +77,7 @@ func TestSelectedModeKeepsLocalSTUNWhenNoRelayEnabled(t *testing.T) {
 		t.Fatal(plan)
 	}
 	local := netip.MustParseAddrPort("192.0.2.3:1234")
-	checks := probeSTUN(t.Context(), testBinding{}, []netip.AddrPort{local}, plan.pool)
+	checks := probeSTUN(t.Context(), testBinding{}, [2]netip.AddrPort{local}, plan.pool)
 	if len(checks) != icepolicy.EndpointsPerProfile {
 		t.Fatal(checks)
 	}
@@ -117,7 +117,7 @@ func TestDirectorySTUNSkipsUnrepresentedFamily(t *testing.T) {
 	}
 	v4 := netip.MustParseAddrPort("192.0.2.3:1234")
 	v6 := netip.MustParseAddrPort("[2001:db8::3]:1234")
-	checks := probeSTUN(t.Context(), testBinding{}, []netip.AddrPort{v4, v6}, icepolicy.DirectoryPool(directory))
+	checks := probeSTUN(t.Context(), testBinding{}, [2]netip.AddrPort{v4, v6}, icepolicy.DirectoryPool(directory))
 	want := skipped(STUN, NoSTUN)
 	want.Local = v6.Addr().String()
 	if len(checks) != icepolicy.EndpointsPerProfile+1 || checks[len(checks)-1] != want {

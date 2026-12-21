@@ -68,10 +68,11 @@ func TestDoctorProbeIsExplicitAndNeverConfiguresTheHost(t *testing.T) {
 
 func TestDoctorRedactionPreservesEvidenceWithoutHostIdentifiers(t *testing.T) {
 	ip := netip.MustParseAddr("2001:db8::37")
+	const stunLocal = "2001:db8::38"
 	const private = "identifying-detail"
 	network := networkdoctor.Report{Active: true, RelayScope: networkdoctor.SavedAndInitialOfficial,
 		Addresses: []networkdoctor.Address{{Index: 4444, IP: ip, Interface: private, DefaultRoute: true}},
-		Checks: []networkdoctor.Check{{Kind: networkdoctor.STUN, Local: ip.String(), Target: private, Status: networkdoctor.Passed, DurationMS: 14},
+		Checks: []networkdoctor.Check{{Kind: networkdoctor.STUN, Local: stunLocal, Target: private, Status: networkdoctor.Passed, DurationMS: 14},
 			{Kind: networkdoctor.Relay, Source: networkdoctor.SavedRelay, ProfileNumber: 2, Target: private, Status: networkdoctor.Failed, Reason: networkdoctor.TimedOut}}}
 	rules := &platformsetup.Report{Executable: private, Preference: platformsetup.Preference{Executable: private},
 		InspectionError: private, PreferenceError: private, Findings: []platformsetup.Finding{{
@@ -91,7 +92,7 @@ func TestDoctorRedactionPreservesEvidenceWithoutHostIdentifiers(t *testing.T) {
 			t.Fatalf("lost Windows inspection failure: %v", code)
 		}
 		all := output.String() + strings.Join(human, "\n")
-		if all == "" || strings.Contains(all, private) || strings.Contains(all, ip.String()) || strings.Contains(all, "4444") {
+		if all == "" || strings.Contains(all, private) || strings.Contains(all, ip.String()) || strings.Contains(all, stunLocal) || strings.Contains(all, "4444") {
 			t.Fatalf("empty report or exposed host identifiers (json=%v)", asJSON)
 		}
 		if asJSON {

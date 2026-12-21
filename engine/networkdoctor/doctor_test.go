@@ -67,7 +67,8 @@ func TestInvalidSettingsDoNotFallBackToPublicServices(t *testing.T) {
 	if strings.Contains(string(data), "secret") {
 		t.Fatal("unsafe settings detail")
 	}
-	checks := d.plan(t.Context()).probeSockets(t.Context(), socketauthority.AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}, socketauthority.Config{})
+	sockets := socketPlan{bind: socketauthority.AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}
+	checks := d.plan(t.Context()).probeSockets(t.Context(), sockets, socketauthority.Config{})
 	if checks[0].Status != Passed || checks[1].Status != Passed || checks[2] != skipped(STUN, SettingsUnavailable) {
 		t.Fatal("settings failure must preserve local socket evidence", checks)
 	}
@@ -140,7 +141,7 @@ func TestRelayFailureDoesNotFollowRedirect(t *testing.T) {
 }
 
 func TestSocketLifetimeAndOptionalTCPFailure(t *testing.T) {
-	addresses := socketauthority.AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}
+	addresses := socketPlan{bind: socketauthority.AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}
 	plan := probePlan{}
 	var udp net.Addr
 	result := plan.probeSockets(t.Context(), addresses, socketauthority.Config{
@@ -170,10 +171,12 @@ func TestSocketLifetimeAndOptionalTCPFailure(t *testing.T) {
 	}
 }
 
-type testBinding struct{}
+type testBinding struct {
+	reachableIPv4 netip.Addr
+}
 
-func (testBinding) DiscoverXORMappedAddr(_ context.Context, local netip.AddrPort, _ *net.UDPAddr, _ time.Duration) (netip.AddrPort, error) {
-	if local.Addr().Is4() {
+func (b testBinding) DiscoverXORMappedAddr(_ context.Context, local netip.AddrPort, _ *net.UDPAddr, _ time.Duration) (netip.AddrPort, error) {
+	if local.Addr().Is4() && local.Addr() != b.reachableIPv4 {
 		return netip.AddrPort{}, context.DeadlineExceeded
 	}
 	return local, nil
@@ -197,7 +200,7 @@ func TestSTUNIndependentFamilyEvidence(t *testing.T) {
 		{global, ula},
 	} {
 		endpoints := []netip.AddrPort{v4a, v4b, v6.first, v6.second}
-		checks := probeSTUN(t.Context(), testBinding{}, endpoints, pool)
+		checks := probeSTUN(t.Context(), testBinding{}, socketPlan{}.stunSamples(endpoints), pool)
 		if len(checks) != 2 || checks[0].Reason != TimedOut || checks[1].Status != Passed ||
 			checks[0].Local != v4a.Addr().String() || checks[1].Local != v6.first.Addr().String() {
 			t.Fatalf("expected first socket per family from %v, got %+v", endpoints, checks)

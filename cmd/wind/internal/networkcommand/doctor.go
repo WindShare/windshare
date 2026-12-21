@@ -97,12 +97,12 @@ func (runner Runner) displayNetwork(report networkView) {
 	}) {
 		runner.writeLine("  No eligible direct connection addresses.")
 	}
-	seen := map[string]bool{}
+	preferred := map[string]netip.Addr{}
 	for _, a := range report.Addresses {
-		if seen[a.Family] {
+		if _, shown := preferred[a.Family]; shown {
 			continue
 		}
-		seen[a.Family] = true
+		preferred[a.Family] = a.IP
 		state := ""
 		if a.DefaultRoute {
 			state = ", default route"
@@ -117,7 +117,7 @@ func (runner Runner) displayNetwork(report networkView) {
 		}
 		runner.writeLine("  %-18s %s (%s%s)", a.Family, a.IP, name, state)
 	}
-	if extra := len(report.Addresses) - len(seen); extra > 0 {
+	if extra := len(report.Addresses) - len(preferred); extra > 0 {
 		runner.writeLine("  %d additional candidate address(es) in --json.", extra)
 	}
 	if len(report.Checks) == 0 {
@@ -136,6 +136,9 @@ func (runner Runner) displayNetwork(report networkView) {
 	for _, check := range report.Checks {
 		probedRelay = probedRelay || check.Kind == networkdoctor.Relay && check.Source != ""
 		label, info := formatCheck(check)
+		if check.Kind == networkdoctor.STUN && check.Local != "" && check.Local != preferred[check.Family].String() {
+			info += "  from " + safeLabel(check.Local)
+		}
 		runner.writeLine("  %-18s %s", label, info)
 	}
 	if probedRelay {

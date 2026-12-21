@@ -3,6 +3,7 @@ package networkdoctor
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -18,7 +19,7 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-func (p probePlan) run(ctx context.Context, plan socketauthority.AddressPlan, snapshotErr error) []Check {
+func (p probePlan) run(ctx context.Context, plan socketPlan, snapshotErr error) []Check {
 	ctx, cancel := context.WithTimeout(ctx, hoststun.Timeout+time.Second)
 	defer cancel()
 	// Keep output stable regardless of which service replies first.
@@ -38,11 +39,11 @@ func (p probePlan) run(ctx context.Context, plan socketauthority.AddressPlan, sn
 	return append(results, relays...)
 }
 
-func (p probePlan) probeSockets(ctx context.Context, plan socketauthority.AddressPlan, config socketauthority.Config) []Check {
+func (p probePlan) probeSockets(ctx context.Context, plan socketPlan, config socketauthority.Config) []Check {
 	if err := ctx.Err(); err != nil {
 		return skippedSockets(failure(err))
 	}
-	if len(plan.Primary) == 0 && !plan.HostOnly.IsValid() {
+	if len(plan.bind.Primary) == 0 && !plan.bind.HostOnly.IsValid() {
 		return skippedSockets(NoCandidate)
 	}
 	// A private authority cannot consume real transfer reservations or retain a
@@ -50,7 +51,7 @@ func (p probePlan) probeSockets(ctx context.Context, plan socketauthority.Addres
 	authority := socketauthority.New(config)
 	defer authority.Close()
 	const localID = 1
-	lease, err := authority.AcquirePlan([16]byte{localID}, localID, [16]byte{localID}, plan)
+	lease, err := authority.AcquirePlan([16]byte{localID}, localID, [16]byte{localID}, plan.bind)
 	if err != nil {
 		checks := skippedSockets(UDPUnavailable)
 		checks[0] = result(UDP, err)
@@ -70,25 +71,40 @@ func (p probePlan) probeSockets(ctx context.Context, plan socketauthority.Addres
 	if len(endpoints) == 0 {
 		return append(checks, skipped(STUN, NoCandidate))
 	}
-	return append(checks, probeSTUN(ctx, mux, endpoints, p.pool)...)
+	return append(checks, probeSTUN(ctx, mux, plan.stunSamples(endpoints), p.pool)...)
 }
 
 func skippedSockets(reason Reason) []Check {
 	return []Check{skipped(UDP, reason), skipped(TCP, reason), skipped(STUN, reason)}
 }
 
-func probeSTUN(ctx context.Context, mux hoststun.Binding, endpoints []netip.AddrPort, pool icepolicy.ICEEndpointPool) []Check {
-	// Keep the first primary socket per family so probes match the reported
-	// interface preference. Both families share one STUN server budget.
+// The preferred interface can have different policy routes for TCP and UDP.
+// Stay on that interface even if a VPN offers a more attractive UDP route.
+func (p socketPlan) stunSamples(endpoints []netip.AddrPort) [2]netip.AddrPort {
 	var locals [2]netip.AddrPort
-	var ips []netip.Addr
-	for _, local := range endpoints {
+	for i, local := range endpoints {
 		slot := 0
 		if local.Addr().Is6() {
 			slot = 1
 		}
 		if !locals[slot].IsValid() {
 			locals[slot] = local
+			continue
+		}
+		current, next := p.primary[locals[slot].Addr()], p.primary[local.Addr()]
+		if current.route == tcpOnlyDefault && current.index == next.index && next.route == udpEligibleDefault {
+			slog.Debug("network_doctor_stun_source_changed", "operation", "doctor_network", "family", hoststun.Family(local.Addr()), "reason", "tcp_policy_only", "primary_position", i+1)
+			locals[slot] = local
+		}
+	}
+	return locals
+}
+
+func probeSTUN(ctx context.Context, mux hoststun.Binding, locals [2]netip.AddrPort, pool icepolicy.ICEEndpointPool) []Check {
+	// Both families share one STUN server budget.
+	var ips []netip.Addr
+	for _, local := range locals {
+		if local.IsValid() {
 			ips = append(ips, local.Addr())
 		}
 	}
