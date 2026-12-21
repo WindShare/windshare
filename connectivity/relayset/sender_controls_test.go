@@ -1,8 +1,11 @@
 package relayset
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -65,6 +68,57 @@ func TestStopsBorrowIdleCapacityAndRespectRelayIdentity(t *testing.T) {
 		}
 		if len(controls.windows) != 0 {
 			t.Fatal("canceled waiter retained a control window")
+		}
+	})
+}
+
+func TestQueuedStopTimeoutIdentifiesWithdrawalAndReleasesPriority(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		defer slog.SetDefault(previous)
+
+		cfg := newSenderRelayTestConfig(t, &senderRelayTestEndpoint{}, nil, nil)
+		cfg.Controls = &SenderControls{}
+		sender, err := NewSenderLifecycle(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held := occupyResumes(t, sender)
+		stop, err := sender.acquireStop(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stop()
+		const budget = 15 * time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		if err := sender.Cleanup(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued STOP: %v", err)
+		}
+		held[0]()
+		release, _ := cfg.Controls.tryResume(sender.relay)
+		if release == nil {
+			t.Fatal("expired STOP blocked a subsequent resume")
+		}
+		release()
+		for _, release := range held[1:] {
+			release()
+		}
+		var event struct {
+			Name  string           `json:"msg"`
+			Stop  v2.StopID        `json:"stop_id"`
+			Share v2.ShareInstance `json:"share_instance_id"`
+			Relay v2.RelayIdentity `json:"relay"`
+			Wait  time.Duration    `json:"wait"`
+		}
+		if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Name != "relay_stop_queue_timeout" || event.Stop != sender.stopID ||
+			event.Share != cfg.Fresh.ShareInstance || event.Relay != sender.relay || event.Wait != budget {
+			t.Fatalf("unexpected timeout record: %+v", event)
 		}
 	})
 }

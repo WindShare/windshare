@@ -55,6 +55,58 @@ func (s *observedReadSocket) Read(ctx context.Context) (websocket.MessageType, [
 	return kind, frame, err
 }
 
+type stopSocket struct {
+	*scriptedSocket
+	immediate, graceful int
+}
+
+func (s *stopSocket) CloseNow() error {
+	s.immediate++
+	return s.scriptedSocket.Close(websocket.StatusNormalClosure, "")
+}
+
+func (s *stopSocket) Close(code websocket.StatusCode, reason string) error {
+	s.graceful++
+	return s.scriptedSocket.Close(code, reason)
+}
+
+func TestStopReleasesSocketImmediatelyOnlyForMatchingReceipt(t *testing.T) {
+	fixture := newClientFixture(t)
+	stopID := v2.StopID{1}
+	for _, tc := range []struct {
+		name    string
+		receipt v2.StopID
+	}{
+		{"confirmed", stopID},
+		{"unrelated", v2.StopID{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket := &stopSocket{scriptedSocket: newScriptedSocket()}
+			socket.respond(challengeFrame(t, v2.ChallengeStop))
+			frame, err := (v2.Stopped{StopID: tc.receipt}).MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			socket.respond(frame)
+			result, err := Stop(t.Context(), StopConfig{
+				RelayBaseURL: "https://relay.example", ShareID: fixture.fresh.ShareID,
+				ShareInstance: fixture.fresh.ShareInstance, PKHash: fixture.fresh.PKHash,
+				StopID: stopID, SenderPrivateKey: fixture.privateKey,
+				Dial: DialOptions{SocketDialer: func(context.Context, string, http.Header) (BinarySocket, error) {
+					return socket, nil
+				}},
+			})
+			if tc.receipt == stopID {
+				if result != StopRevoked || err != nil || socket.immediate != 1 || socket.graceful != 0 {
+					t.Fatalf("confirmed STOP = %v, %v, immediate=%d graceful=%d", result, err, socket.immediate, socket.graceful)
+				}
+			} else if result != 0 || !errors.Is(err, ErrProtocol) || socket.immediate != 0 || socket.graceful != 1 {
+				t.Fatalf("unrelated receipt = %v, %v, immediate=%d graceful=%d", result, err, socket.immediate, socket.graceful)
+			}
+		})
+	}
+}
+
 func TestRelaySocketReadContract(t *testing.T) {
 	t.Run("buffered", func(t *testing.T) {
 		checkRelaySocketReads(t, DialOptions{})

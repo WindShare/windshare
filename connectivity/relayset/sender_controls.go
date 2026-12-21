@@ -2,6 +2,7 @@ package relayset
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -141,6 +142,11 @@ func (lifecycle *SenderLifecycle) acquireStop(ctx context.Context) (func(), erro
 	if err := ctx.Err(); err != nil {
 		controls.notifyLocked(lifecycle.relay, window)
 		controls.mu.Unlock()
+		if !queued.IsZero() && errors.Is(err, context.DeadlineExceeded) {
+			slog.DebugContext(ctx, "relay_stop_queue_timeout",
+				"share_instance_id", lifecycle.config.Fresh.ShareInstance, "stop_id", lifecycle.stopID,
+				"relay", lifecycle.relay, "wait", lifecycle.config.Clock.Now().Sub(queued))
+		}
 		return nil, err
 	}
 	window.active++
