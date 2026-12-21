@@ -81,17 +81,6 @@ func (current *Snapshot) prepareReplacement(pending *installationRecord, candida
 	return nil
 }
 
-func pendingInstallation(current Snapshot, pending *installationRecord) (relayconfig.Config, error) {
-	active := current.installations[pending.OperationID]
-	if !pending.owns(active) {
-		return relayconfig.Config{}, ErrSetupSuperseded
-	}
-	if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
-		return relayconfig.Config{}, ErrSettingsChanged
-	}
-	return current.ReplaceIdentity(pending.profile(pending.Credential))
-}
-
 func (pending installTarget) profile(key credential) relayprofile.Candidate {
 	return relayprofile.Candidate{PublicURL: pending.RelayURL, Node: pending.Node, Role: key.Role, AccessKey: key.AccessKey, ConsoleURL: pending.ConsoleURL, ManagedTurn: pending.ManagedTurn, OfferedFrontend: pending.OfferedFrontend}
 }
@@ -109,8 +98,7 @@ func (run *Service) resume(ctx context.Context, pending *installationRecord, req
 		if !pending.owns(current.installations[pending.OperationID]) || next.Generation == 0 {
 			return ErrSetupSuperseded
 		}
-		// A conflict already present at takeover must never reach activation
-		// cleanup, which can revoke a key after a lost acknowledgement.
+		// A stale resume must not invalidate another client's displayed attempt.
 		offer := pending.options(current.relayRevision(pending.RelayURL))
 		if err := offer.checkResume(request.Installation); err != nil {
 			return err

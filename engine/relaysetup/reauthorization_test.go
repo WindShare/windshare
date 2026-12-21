@@ -1,7 +1,6 @@
 package relaysetup
 
 import (
-	"errors"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -42,9 +41,6 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 				confirmations := 0
 				service := New(Dependencies{Store: store, Now: func() time.Time { return now },
 					Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
-						if req.URL.Path == "/api/enrollments/cancel" {
-							return response(200, struct{}{})
-						}
 						if req.URL.Path != "/api/enrollments/installed" {
 							t.Fatalf("unexpected request: %s", req.URL)
 						}
@@ -69,10 +65,10 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 					t.Fatal("reauthorization changed relay selection or skipped confirmation")
 				}
 				if scenario == "concurrent-credential-import" {
-					if !errors.Is(runErr, ErrSettingsChanged) || current.Profiles[0].AccessKey != importedKey ||
-						current.onlyInstallation() != nil {
-						t.Fatalf("concurrent import did not retire the old installation: %v", runErr)
+					if current.Profiles[0].AccessKey != importedKey {
+						t.Fatal("reauthorization overwrote the imported credential")
 					}
+					checkInstallationConflict(t, current, pending, runErr, CanOnlyAbandon)
 					return
 				}
 				if runErr != nil || result.CredentialID != pending.Credential.ID || current.onlyInstallation() != nil ||

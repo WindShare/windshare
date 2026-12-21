@@ -214,22 +214,48 @@ func TestAnotherServiceCancelsWhileAcknowledgementIsInFlight(t *testing.T) {
 	}
 }
 
-func TestSettingsChangedDuringAcknowledgementCannotPublishOldIntent(t *testing.T) {
-	store := &memoryStore{saved: pendingCredential(time.Unix(100, 0))}
-	imported := prior()
-	imported.Profiles = append(imported.Profiles, store.saved.onlyInstallation().profile(credential{AccessKey: "new-key", Role: store.saved.onlyInstallation().Credential.Role}))
-	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Path == "/api/enrollments/installed" {
-			store.saved.Profiles = imported.Profiles
-		}
-		return response(200, map[string]bool{"ok": true})
-	})})
-	_, err := service.Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile}, nil)
-	if !errors.Is(err, ErrSettingsChanged) || store.saved.SettingsRevision() != imported.SettingsRevision() {
-		t.Fatalf("acknowledgement bypassed the settings conflict: %v", err)
+func TestResumePreservesClaimAcrossProfileConflicts(t *testing.T) {
+	for _, when := range []string{"before activation", "during acknowledgement"} {
+		t.Run(when, func(t *testing.T) {
+			store := &memoryStore{saved: prior()}
+			pending := pendingCredential(time.Now()).onlyInstallation()
+			store.saved.Profiles = append(store.saved.Profiles, pending.profile(credential{AccessKey: "original"}))
+			store.saved.seedInstallation(pending)
+			input := Request{URL: pending.RelayURL, Operation: AddProfile,
+				Installation: InstallationDecision{Action: ResumeInstallation, Attempt: pending.attempt()}}
+			edited := prior()
+			if when == "during acknowledgement" {
+				edited.Profiles = append(edited.Profiles, pending.profile(credential{AccessKey: "new-key"}))
+			}
+			service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
+				if when != "during acknowledgement" || req.URL.Path != "/api/enrollments/installed" {
+					t.Fatalf("unexpected request: %s", req.URL)
+				}
+				store.saved.Profiles = edited.Profiles
+				return response(http.StatusOK, struct{}{})
+			})})
+			_, err := service.Run(t.Context(), input, func(progress Progress) {
+				if when == "before activation" && progress.Stage == StageInstalling {
+					store.saved.Profiles = edited.Profiles
+				}
+			})
+			if store.saved.SettingsRevision() != edited.SettingsRevision() {
+				t.Fatal("stale activation overwrote the edited profile")
+			}
+			checkInstallationConflict(t, store.saved, pending, err, CanReplace)
+		})
 	}
-	if store.saved.onlyInstallation() != nil {
-		t.Fatal("obsolete installation remained eligible")
+}
+
+func checkInstallationConflict(t *testing.T, saved Snapshot, pending *installationRecord, err error, want InstallationOptions) {
+	t.Helper()
+	current := saved.installationFor(pending.RelayURL)
+	if current == nil || current.Credential != pending.Credential || current.RelayRevision != pending.RelayRevision || len(saved.revocations) != 0 {
+		t.Fatal("conflict discarded or rebased the claimed credential")
+	}
+	offer, ok := errors.AsType[*InterruptedInstallation](err)
+	if !errors.Is(err, ErrSettingsChanged) || !ok || offer.Options != want || offer.Attempt != current.attemptAt(saved.relayRevision(pending.RelayURL)) {
+		t.Fatalf("expected current %q option after conflict: %v", want, err)
 	}
 }
 

@@ -57,21 +57,34 @@ func (run *Service) finishApproval(ctx context.Context, pending *browserPairing,
 }
 
 func (run *Service) confirm(ctx context.Context, pending *installationRecord, slots *slotRelease, progress func(Progress)) (result Result, resultErr error) {
-	// After a lost reply the remote key may be live. Retry the idempotent
-	// acknowledgement on the next add, unless this intent was withdrawn.
+	// Derive recovery options from the snapshot that blocked activation or
+	// commit. A later read could describe a different edit or a new pairing.
+	observed := pending.RelayRevision
+	prepare := func(current Snapshot) (relayconfig.Config, error) {
+		if !pending.owns(current.installations[pending.OperationID]) {
+			return relayconfig.Config{}, ErrSetupSuperseded
+		}
+		observed = current.relayRevision(pending.RelayURL)
+		if observed != pending.RelayRevision {
+			return relayconfig.Config{}, ErrSettingsChanged
+		}
+		return current.ReplaceIdentity(pending.profile(pending.Credential))
+	}
+
+	// A lost reply may leave a live key. A configuration conflict blocks
+	// publication without withdrawing the user's approval.
 	defer func() {
 		if resultErr == nil {
 			return
 		}
-		offer := pending.options(pending.RelayRevision)
-		result.activationAttempt = offer.Attempt
+		result.activationAttempt = pending.attempt()
 		if errors.Is(resultErr, relayconfig.ErrCommitUnknown) {
 			return
 		}
 		// A share can stop while its relay is being configured. Only a
 		// cancellation directed at pairing withdraws the user's approval.
 		cause := context.Cause(ctx)
-		invalid := errors.Is(resultErr, ErrSettingsChanged) || errors.Is(resultErr, ErrExpired) || errors.Is(resultErr, ErrDenied)
+		invalid := errors.Is(resultErr, ErrExpired) || errors.Is(resultErr, ErrDenied)
 		if invalid || errors.Is(cause, task.ErrUserCancelled) {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 			defer cancel()
@@ -82,7 +95,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, sl
 		}
 		if !errors.Is(resultErr, ErrSetupSuperseded) {
 			run.dependencies.Log.Info("relay_installation_interrupted", "operation_id", pending.OperationID, "generation", pending.Generation, "cause", cause, "reason", resultErr)
-			resultErr = offer.interrupted(resultErr)
+			resultErr = pending.options(observed).interrupted(resultErr)
 		}
 	}()
 
@@ -95,7 +108,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, sl
 		if err != nil {
 			return err
 		}
-		if _, err := pendingInstallation(current, pending); err != nil {
+		if _, err := prepare(current); err != nil {
 			run.dependencies.Log.Info("relay_installation_preflight_failed", "operation_id", pending.OperationID,
 				"enrollment_id", pending.EnrollmentID, "reason", err)
 			return err
@@ -114,7 +127,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, sl
 		return Result{}, err
 	}
 	committed, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		next, err := pendingInstallation(*current, pending)
+		next, err := prepare(*current)
 		if err != nil {
 			return err
 		}
