@@ -211,7 +211,7 @@ func TestHostOnlyLeaseRetainsPrimaryAndAccountsActualBinds(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				lease, err := res.Activate()
+				lease, err := res.Activate(plan.HostOnly)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -238,7 +238,8 @@ func TestHostOnlyDoesNotSpendEssentialReserve(t *testing.T) {
 	ip := netip.MustParseAddr("127.0.0.1")
 	a := New(Config{UDPCapacity: 2, TCPCapacity: 2})
 	defer a.Close()
-	req, err := a.Request([16]byte{1}, 1, [16]byte{2}, AddressPlan{Primary: []netip.Addr{ip}, HostOnly: netip.MustParseAddr("127.0.0.2")})
+	plan := AddressPlan{Primary: []netip.Addr{ip}, HostOnly: netip.MustParseAddr("127.0.0.2")}
+	req, err := a.Request([16]byte{1}, 1, [16]byte{2}, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +247,7 @@ func TestHostOnlyDoesNotSpendEssentialReserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	optional, err := reserved.Activate()
+	optional, err := reserved.Activate(plan.HostOnly)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -91,7 +91,7 @@ func (l *Lease) PrepareTCP() error {
 	if l.entry.tcp != nil {
 		return nil
 	}
-	plan := l.entry.plan
+	plan := l.entry.bound
 	free := a.config.TCPCapacity - a.tcpCount
 	if l.entry.optional {
 		free -= max(plan.required(), a.essentialReserveLocked())
@@ -104,7 +104,7 @@ func (l *Lease) PrepareTCP() error {
 	// TCP must stay within the published UDP address set. Retain healthy
 	// listeners when the extra host candidate cannot bind.
 	allocated := &TCPMux{}
-	for i, address := range plan.within(min(free, len(l.entry.mux.endpoints))) {
+	for i, address := range plan.within(free) {
 		network := "tcp4"
 		if address.Is6() {
 			network = "tcp6"

@@ -1,30 +1,69 @@
 package hostaddress
 
 import (
+	"net/netip"
 	"slices"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
 )
 
-// Plan freezes the selection and the network facts that can invalidate it.
+// Plan keeps the preferred candidates for new allocations separate from
+// the network evidence needed to validate already bound sockets.
 type Plan struct {
 	Selection
-	facts networkstate.State
+	required networkstate.State
+	standbys map[netip.Addr][]networkstate.Address
 }
 
 func PlanFor(snapshot networkstate.Snapshot) Plan {
 	facts := snapshot.State()
 	selection, routes := selectCandidates(facts.Addresses, facts.Routes)
-	// Only surplus host-only addresses are disposable. Even addresses outside
-	// ICE (such as IPv6 link-local) can still be needed for gateway discovery.
+	plan := Plan{Selection: selection}
 	facts.Addresses = slices.DeleteFunc(facts.Addresses, func(a networkstate.Address) bool {
 		c := Candidate{IP: a.IP, InterfaceIndex: a.InterfaceIndex}
-		return c != selection.HostOnly && routes.hostOnly(c)
+		// Non-ICE addresses such as link-local IPv6 can supply gateway discovery.
+		if !routes.hostOnly(c) {
+			return false
+		}
+		if len(selection.Primary) == 0 {
+			// A host-only LAN has no primary socket to fall back to.
+			return c != selection.HostOnly
+		}
+		// A better-ranked address can appear while an older one is bound.
+		// Preserve adapter identity even when sockets collapse duplicate IPs.
+		if plan.standbys == nil {
+			plan.standbys = make(map[netip.Addr][]networkstate.Address)
+		}
+		plan.standbys[a.IP] = append(plan.standbys[a.IP], a)
+		return true
 	})
-	return Plan{Selection: selection, facts: facts}
+	plan.required = facts
+	return plan
 }
 
+func (p Plan) sameRequired(other Plan) bool {
+	return slices.Equal(p.Primary, other.Primary) && p.required.Equivalent(other.required)
+}
+
+func (p Plan) sameStandby(other Plan, ip netip.Addr) bool {
+	return slices.EqualFunc(p.standbys[ip], other.standbys[ip], networkstate.Address.Equivalent)
+}
+
+// Equivalent compares the choice and evidence for a fresh allocation.
 func (p Plan) Equivalent(other Plan) bool {
-	return p.HostOnly == other.HostOnly && slices.Equal(p.Primary, other.Primary) &&
-		p.facts.Equivalent(other.facts)
+	return p.HostOnly == other.HostOnly && p.sameRequired(other) && p.sameStandby(other, p.HostOnly.IP)
+}
+
+// Preserves checks the dependencies of the live generation. A preferred
+// standby that never bound cannot invalidate any of its sockets.
+func (p Plan) Preserves(previous Plan, boundHostOnly []netip.Addr) bool {
+	if !p.sameRequired(previous) {
+		return false
+	}
+	for _, ip := range boundHostOnly {
+		if !p.sameStandby(previous, ip) {
+			return false
+		}
+	}
+	return true
 }

@@ -1,6 +1,9 @@
 package socketauthority
 
-import "fmt"
+import (
+	"fmt"
+	"net/netip"
+)
 
 // CapacityError preserves the accounting decision across admission and tracing.
 type CapacityError struct {
@@ -52,7 +55,7 @@ func (a *Authority) essentialReserveLocked() int {
 	reserve := 0
 	for path := range a.entries {
 		if path.optional {
-			reserve = max(reserve, path.plan.required())
+			reserve = max(reserve, path.bound.required())
 		}
 	}
 	for _, reservation := range a.reservations {
@@ -76,7 +79,7 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 		if entry.closing != nil {
 			return nil, a.udpCapacityLocked(r.plan.required())
 		}
-		if !entry.plan.equal(r.plan) {
+		if !entry.bound.sameRequired(r.plan) {
 			return nil, ErrInvalid
 		}
 		// Reuse the warm local endpoints across serialized retries once the
@@ -109,7 +112,14 @@ type Reservation struct {
 	settled  bool
 }
 
-func (r *Reservation) Activate() (*Lease, error) {
+// Activate accepts the current host-only candidate because admission can
+// outlive its address. The mandatory endpoints and cost stay frozen.
+func (r *Reservation) Activate(hostOnly netip.Addr) (*Lease, error) {
+	plan, err := r.request.plan.withHostOnly(hostOnly)
+	if err != nil || !plan.sameRequired(r.request.plan) {
+		r.Close()
+		return nil, ErrInvalid
+	}
 	a := r.request.authority
 	a.mu.Lock()
 	if r.settled {
@@ -128,7 +138,7 @@ func (r *Reservation) Activate() (*Lease, error) {
 	}
 	delete(a.reservations, r.request.key)
 	a.udpReserved -= r.request.plan.required()
-	lease, err := a.acquireLocked(r.request.key, r.request.plan, r.optional)
+	lease, err := a.acquireLocked(r.request.key, plan, r.optional)
 	a.notifyLocked()
 	a.mu.Unlock()
 	return lease, err

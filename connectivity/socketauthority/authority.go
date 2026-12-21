@@ -53,7 +53,7 @@ type pathKey struct {
 type pathSockets struct {
 	optional bool
 	key      pathKey
-	plan     AddressPlan
+	bound    AddressPlan
 	mux      *Mux
 	tcp      *TCPMux
 	refs     int
@@ -102,8 +102,8 @@ func New(config Config) *Authority {
 	}
 }
 
-// Acquire freezes addresses for this generation/path. Callers must allocate a
-// newer generation for address/route changes; an existing snapshot is never edited.
+// Existing allocations keep their endpoints across retries. The network
+// owner retires the generation when required facts or a bound address change.
 func (a *Authority) Acquire(session [16]byte, generation uint64, path [16]byte, addresses []netip.Addr) (*Lease, error) {
 	return a.AcquirePlan(session, generation, path, AddressPlan{Primary: addresses})
 }
@@ -155,7 +155,7 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) 
 			a.mu.Lock()
 			continue
 		}
-		if !entry.plan.equal(plan) {
+		if !entry.bound.sameRequired(plan) {
 			return nil, ErrInvalid
 		}
 		if entry.owner == iceActive {
@@ -201,11 +201,28 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) 
 			XORMappedAddrCacheTTL: -time.Nanosecond,
 		}))
 	}
-	entry := &pathSockets{optional: optional, key: key, plan: plan, mux: mux, refs: 1}
+	if len(mux.endpoints) == len(plan.Primary) {
+		plan.HostOnly = netip.Addr{}
+	}
+	entry := &pathSockets{optional: optional, key: key, bound: plan, mux: mux, refs: 1}
 	a.entries[entry] = struct{}{}
 	a.paths[key] = entry
 	a.udpCount += len(mux.endpoints)
 	return &Lease{authority: a, entry: entry}, nil
+}
+
+// BoundHostOnly includes superseded allocations still held by active ICE owners.
+// A reservation alone owns no endpoints and can use the latest standby.
+func (a *Authority) BoundHostOnly(generation uint64) []netip.Addr {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var bound []netip.Addr
+	for entry := range a.entries {
+		if entry.key.generation == generation && entry.closing == nil && entry.bound.HostOnly.IsValid() {
+			bound = append(bound, entry.bound.HostOnly)
+		}
+	}
+	return bound
 }
 
 // Retire prevents new demand but lets existing admitted lanes release normally.
@@ -250,17 +267,12 @@ func (l *Lease) SameAllocation(other *Lease) bool {
 }
 
 // HostOnly identifies the socket excluded from STUN and gateway discovery.
-func (l *Lease) HostOnly() netip.Addr {
-	if len(l.entry.mux.endpoints) == len(l.entry.plan.Primary) {
-		return netip.Addr{}
-	}
-	return l.entry.plan.HostOnly
-}
+func (l *Lease) HostOnly() netip.Addr { return l.entry.bound.HostOnly }
 
 // PrimaryEndpoints excludes the spare tail on either transport. TCP can
 // be entirely unavailable even when all primary UDP sockets are healthy.
 func (l *Lease) PrimaryEndpoints() (udp, tcp []netip.AddrPort) {
-	n := len(l.entry.plan.Primary)
+	n := len(l.entry.bound.Primary)
 	udp, tcp = l.Endpoints(), l.TCPEndpoints()
 	return udp[:n], tcp[:min(n, len(tcp))]
 }

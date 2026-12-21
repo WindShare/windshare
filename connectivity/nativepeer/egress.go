@@ -10,12 +10,27 @@ import (
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
-// One generation owns both projections. Socket allocation can collapse
-// duplicate IPs, but only selected primaries may own mapping demands.
+// Socket allocation can collapse duplicate IPs, but only selected
+// primaries may own mapping demands.
 type localAddressPlan struct {
 	inputs          hostaddress.Plan
 	sockets         socketauthority.AddressPlan
 	primaryEgresses map[netip.Addr][]string
+}
+
+func (n *NativePeerConnectivity) retainNetworkLocked(plan hostaddress.Plan) bool {
+	current := n.addresses.inputs
+	bound := n.config.Sockets.BoundHostOnly(n.generation)
+	if !plan.Preserves(current, bound) {
+		return false
+	}
+	// New allocations follow the latest preference. Warm sockets, ICE
+	// facts and gateway ownership still belong to the live generation.
+	n.addresses.inputs = plan
+	n.addresses.sockets.HostOnly = plan.HostOnly.IP
+	slog.Debug("direct_network_retained", "observation", n.lastObservation, "generation", n.generation,
+		"standby_changed", current.HostOnly != plan.HostOnly, "bound_host_sockets", len(bound))
+	return true
 }
 
 func planLocalAddresses(generation uint64, selected hostaddress.Plan) localAddressPlan {

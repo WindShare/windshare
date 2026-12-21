@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/netip"
 	"sync"
 	"time"
@@ -275,8 +274,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	// when that notification left the socket and gateway generation intact.
 	n.lastObservation = snapshot.GenerationID()
 	plan := hostaddress.PlanFor(snapshot)
-	if n.generation != 0 && n.addresses.inputs.Equivalent(plan) {
-		slog.Debug("direct_network_retained", "observation", n.lastObservation, "generation", n.generation)
+	if n.generation != 0 && n.retainNetworkLocked(plan) {
 		return false
 	}
 

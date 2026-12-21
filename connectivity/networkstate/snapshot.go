@@ -109,20 +109,14 @@ func normalize(state State, now time.Time) State {
 // Equivalent compares normalized states. Lifetime countdowns are irrelevant
 // until an address loses suitability and disappears during normalization.
 func (a State) Equivalent(b State) bool {
-	if a.ResumeSequence != b.ResumeSequence || !slices.Equal(a.Routes, b.Routes) || len(a.Addresses) != len(b.Addresses) {
-		return false
-	}
-	for i, x := range a.Addresses {
-		y := b.Addresses[i]
-		x.PreferredUntil = time.Time{}
-		x.ValidUntil = time.Time{}
-		y.PreferredUntil = time.Time{}
-		y.ValidUntil = time.Time{}
-		if x != y {
-			return false
-		}
-	}
-	return true
+	return a.ResumeSequence == b.ResumeSequence && slices.Equal(a.Routes, b.Routes) &&
+		slices.EqualFunc(a.Addresses, b.Addresses, Address.Equivalent)
+}
+
+func (a Address) Equivalent(b Address) bool {
+	a.PreferredUntil, a.ValidUntil = time.Time{}, time.Time{}
+	b.PreferredUntil, b.ValidUntil = time.Time{}, time.Time{}
+	return a == b
 }
 
 type Observer struct {

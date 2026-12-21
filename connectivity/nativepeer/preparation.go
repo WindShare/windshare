@@ -208,7 +208,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		n.mu.Unlock()
 		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
 	}
-	lease, err := p.permit.sockets.Activate()
+	lease, err := p.permit.sockets.Activate(n.addresses.sockets.HostOnly)
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err

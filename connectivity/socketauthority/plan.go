@@ -5,9 +5,8 @@ import (
 	"slices"
 )
 
-// AddressPlan separates the admitted path from a single opportunistic
-// host candidate. Keeping the plan separate from the bound endpoints lets
-// retries reuse their lease even after a failed or capacity-limited bind.
+// AddressPlan separates primary sockets from a single host-only candidate.
+// With no primary, that candidate is the required socket for a host-only LAN.
 type AddressPlan struct {
 	Primary  []netip.Addr
 	HostOnly netip.Addr
@@ -25,22 +24,31 @@ func (p AddressPlan) freeze() (AddressPlan, error) {
 			seen[ip] = true
 		}
 	}
-	count := len(plan.Primary)
-	if ip := p.HostOnly; ip.IsValid() && !seen[ip] {
+	return plan.withHostOnly(p.HostOnly)
+}
+
+func (p AddressPlan) withHostOnly(ip netip.Addr) (AddressPlan, error) {
+	if slices.Contains(p.Primary, ip) {
+		ip = netip.Addr{}
+	}
+	count := len(p.Primary)
+	if ip.IsValid() {
 		if ip.IsUnspecified() || ip.IsMulticast() {
 			return AddressPlan{}, ErrInvalid
 		}
-		plan.HostOnly = ip
 		count++
 	}
 	if count == 0 || count > MaxAddressesPerPath {
 		return AddressPlan{}, ErrInvalid
 	}
-	return plan, nil
+	p.HostOnly = ip
+	return p, nil
 }
 
-func (p AddressPlan) equal(other AddressPlan) bool {
-	return p.HostOnly == other.HostOnly && slices.Equal(p.Primary, other.Primary)
+// Standby preference guides fresh binds. It cannot change an existing
+// allocation whose endpoints have already been validated by the network owner.
+func (p AddressPlan) sameRequired(other AddressPlan) bool {
+	return slices.Equal(p.Primary, other.Primary) && (len(p.Primary) > 0 || p.HostOnly == other.HostOnly)
 }
 
 // A host-only LAN still needs one socket when it is the only option.
