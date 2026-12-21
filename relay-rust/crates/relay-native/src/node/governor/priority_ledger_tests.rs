@@ -1,6 +1,9 @@
 use super::*;
-use crate::node::access::{Quota, QuotaBalance};
-use windshare_relay_access::entitlement::Class;
+use crate::node::access::{Quota, QuotaBalance, Service};
+use windshare_relay_access::{
+    Attribution,
+    entitlement::{Class, Entitlement},
+};
 
 const ISSUER: Issuer = [7; 32];
 const ACCOUNT: AccountId = [1; 16];
@@ -333,4 +336,102 @@ fn limit_increase_day_rollover_and_authority_precedence() {
         ledger.classify(policy(1, 1, 1), 0, DAY_SECONDS).class(),
         Class::Priority
     );
+}
+
+fn seed_from_access(
+    ledger: &mut PriorityLedger,
+    access: &Service,
+    start_ms: u64,
+    end_ms: u64,
+) -> Vec<(u64, u64, bool)> {
+    let mut output = Vec::new();
+    let mut observed = Vec::new();
+    ledger.debit(
+        PrioritySpan {
+            account: ACCOUNT,
+            start_ms,
+            end_ms,
+        },
+        &mut output,
+        |issuer, account, day, now| {
+            let seeded = access
+                .priority_baseline(issuer, account, day, now)
+                .map(|(version, seconds)| AuthorityBaseline::from_seconds(version, seconds));
+            observed.push((day, now, seeded.is_some()));
+            seeded
+        },
+    );
+    observed
+}
+
+fn access_with_day0_quota(valid_until: u64, refreshed_at: u64) -> Service {
+    let access = Service::default();
+    assert!(access.refresh(
+        ISSUER,
+        ACCOUNT,
+        Entitlement {
+            day: 0,
+            version: 1,
+            valid_until,
+            remaining_bytes: 1_000_000,
+            remaining_priority_seconds: 1,
+        },
+        refreshed_at,
+    ));
+    access
+}
+
+#[test]
+fn cold_start_seed_respects_half_open_second_and_midnight_boundaries() {
+    // A span crossing UTC midnight yields `[DAY_MILLIS - 1_000, DAY_MILLIS)` on day 0.
+    // Its last included millisecond belongs to `DAY_SECONDS - 1`, so day 0 seeds cleanly.
+    let midnight_access = access_with_day0_quota(DAY_SECONDS, DAY_SECONDS - 10);
+    let mut midnight_ledger = PriorityLedger::default();
+    midnight_ledger.bind(ISSUER);
+    midnight_ledger.take_change();
+    assert_eq!(
+        seed_from_access(
+            &mut midnight_ledger,
+            &midnight_access,
+            DAY_MILLIS - 1_000,
+            DAY_MILLIS + 150,
+        ),
+        vec![(0, DAY_SECONDS - 1, true), (1, DAY_SECONDS, false)]
+    );
+    assert!(midnight_ledger.take_change());
+    assert_eq!(midnight_ledger.take_exhaustions().len(), 1);
+    assert_eq!(
+        midnight_ledger.classify_at(
+            midnight_access.classifier()(Attribution::Account {
+                issuer: ISSUER,
+                account: ACCOUNT,
+                credential: ACCOUNT,
+            }),
+            Duration::from_secs(DAY_SECONDS - 1),
+        ),
+        SchedulingDecision::LocalPriorityExhausted
+    );
+
+    // An interval ending exactly at `valid_until * 1000` is wholly inside the valid window,
+    // while extending 1 ms past `valid_until` must treat the snapshot as stale.
+    let intraday_access = access_with_day0_quota(200, 100);
+    let mut exact_end = PriorityLedger::default();
+    exact_end.bind(ISSUER);
+    exact_end.take_change();
+    assert_eq!(
+        seed_from_access(&mut exact_end, &intraday_access, 199_000, 200_000),
+        vec![(0, 199, true)]
+    );
+    assert!(exact_end.take_change());
+    assert_eq!(exact_end.take_exhaustions().len(), 1);
+
+    let mut past_end = PriorityLedger::default();
+    past_end.bind(ISSUER);
+    past_end.take_change();
+    assert_eq!(
+        seed_from_access(&mut past_end, &intraday_access, 199_850, 200_001),
+        vec![(0, 200, false)]
+    );
+    assert!(past_end.take_change());
+    assert!(past_end.take_exhaustions().is_empty());
 }

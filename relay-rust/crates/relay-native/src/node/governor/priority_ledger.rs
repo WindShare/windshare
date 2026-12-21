@@ -246,9 +246,11 @@ impl PriorityLedger {
             let key = (account, day);
             let mut needs_seed_refresh = false;
             let estimate = self.accounts.entry(key).or_insert_with(|| {
+                // `interval` is half-open `[start, end)`; use its last included millisecond so
+                // whole-second boundaries (`DAY_MILLIS` or `valid_until`) stay inside the window.
                 let at_sec = day
                     .saturating_mul(DAY_SECONDS)
-                    .saturating_add(u64::from(interval.1) / MILLIS_PER_SECOND);
+                    .saturating_add(u64::from(interval.1 - 1) / MILLIS_PER_SECOND);
                 let baseline = seed(issuer, account, day, at_sec);
                 needs_seed_refresh = baseline.is_none();
                 Estimate {
