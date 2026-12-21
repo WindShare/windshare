@@ -164,10 +164,17 @@ impl HostStore {
         access: windshare_host::RelayAccess,
         cx: &mut Context<Self>,
     ) -> String {
+        let allow_browser = matches!(
+            access,
+            windshare_host::RelayAccess::Pair
+                | windshare_host::RelayAccess::Installation(
+                    windshare_host::InstallationDecision::Restart { .. }
+                )
+        );
         let id = self
             .controller
             .setup_relay(operation_id, relay_operation, relay_url, access);
-        self.browser_setup = Some(id.clone());
+        self.browser_setup = allow_browser.then(|| id.clone());
         self.refresh(cx);
         id
     }

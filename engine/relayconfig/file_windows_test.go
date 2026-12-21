@@ -52,6 +52,14 @@ func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "config.json")
 	t.Setenv(ConfigFileEnvironment, path)
+	if err := Replace(emptyConfig()); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(path+".state", "settings-import")
+	previousID, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
 	before := []byte("previous bytes")
 	if err := os.WriteFile(path, before, privateFileMode); err != nil {
 		t.Fatal(err)
@@ -77,6 +85,9 @@ func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
 		t.Fatal("failed commit changed the prior configuration:", err)
+	}
+	if id, err := os.ReadFile(marker); err != nil || string(id) != string(previousID) {
+		t.Fatal("failed import invalidated pending installation", err)
 	}
 	assertNoStagedConfig(t, path)
 }

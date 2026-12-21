@@ -56,20 +56,32 @@ impl Language {
         // A rejected command can leave the previous setup in the host snapshot.
         let mut message = self.failure_message(failure);
         if let Setup::Failed {
-            suggest_access_key: true,
+            revocation_pending,
+            suggest_access_key,
             error,
             ..
         } = setup
             && error == failure
         {
-            match self {
-                Self::English => {
+            if *revocation_pending && failure.code != Failure::CODE_SETUP_REVOCATION_PENDING {
+                if self == Self::English {
                     if !message.ends_with('.') {
                         message.push('.');
                     }
-                    message.push_str(" You can also add the relay with an existing access key.");
+                    message.push(' ');
                 }
-                Self::SimplifiedChinese => message.push_str("也可使用已有访问密钥添加中转。"),
+                message.push_str(self.text(super::Text::PreviousRevocationPending));
+            } else if *suggest_access_key {
+                match self {
+                    Self::English => {
+                        if !message.ends_with('.') {
+                            message.push('.');
+                        }
+                        message
+                            .push_str(" You can also add the relay with an existing access key.");
+                    }
+                    Self::SimplifiedChinese => message.push_str("也可使用已有访问密钥添加中转。"),
+                }
             }
         }
         message
@@ -98,6 +110,7 @@ impl Language {
                 "setup_proxy_source" => return "此节点无法识别客户端来源地址，请检查反向代理的来源 IP 请求头配置。".into(),
                 "setup_cancellation_unconfirmed" => return "无法确认本地取消结果，请检查中转设置。".into(),
                 "setup_settings_changed" => return "分享设置已变更，请重试。".into(),
+                "setup_installation_pending" => return "此中转已有待保存的设备凭据。".into(),
                 "setup_superseded" => return "原配对已完成、取消或被替换，请核对当前中转设置。".into(),
                 "setup_timeout" => return "连接超时，请稍后重试。".into(),
                 "setup_dns" => return "无法解析服务地址，请检查地址和 DNS 设置。".into(),

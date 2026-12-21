@@ -70,8 +70,7 @@ func (pending installTarget) profile(key credential) relayprofile.Candidate {
 	return relayprofile.Candidate{PublicURL: pending.RelayURL, Node: pending.Node, Role: key.Role, AccessKey: key.AccessKey, ConsoleURL: pending.ConsoleURL, ManagedTurn: pending.ManagedTurn, OfferedFrontend: pending.OfferedFrontend}
 }
 
-// InterruptedInstallation lets the caller offer a fresh approval without
-// granting permission to discard a later attempt for the same address.
+// InterruptedInstallation identifies the only attempt a recovery action may target.
 type InterruptedInstallation struct {
 	Attempt string
 	err     error
@@ -107,6 +106,8 @@ func (run *Service) resume(ctx context.Context, pending *installationRecord, req
 	result, err := run.confirm(ctx, &next, progress)
 	if err == nil {
 		result.RevocationPending = run.retryRevocations(ctx, saved, request) != nil
+	} else {
+		result.RevocationPending = saved.hasRevocation(request.URL)
 	}
 	return result, err
 }

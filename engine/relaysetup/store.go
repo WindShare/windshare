@@ -17,6 +17,7 @@ type Snapshot struct {
 	relayconfig.Config
 	ConsoleApprovals relayconfig.ConsoleApprovals
 	importID         string
+	invalidRecords   int
 	installations    map[string]*installationRecord
 	revocations      map[string]revocation
 	// observedPublicRelays carries transaction-scoped observations from an
@@ -88,6 +89,30 @@ func (store FileStore) Load() (Snapshot, error) {
 	return result, err
 }
 
+func readImportID(tx *statefile.Transaction) (string, error) {
+	data, err := tx.Read(statefile.SettingsImport)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return string(data), err
+}
+
+// Browser polling needs only the import marker, not every installation and
+// outstanding revocation in the settings directory.
+func (store FileStore) ImportID(ctx context.Context) (string, error) {
+	path, err := store.Settings.Location()
+	if err != nil {
+		return "", err
+	}
+	var id string
+	err = statefile.Read(ctx, path, func(tx *statefile.Transaction) error {
+		var err error
+		id, err = readImportID(tx)
+		return err
+	})
+	return id, err
+}
+
 func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snapshot, error) {
 	names, err := tx.Operations()
 	if err != nil {
@@ -97,11 +122,11 @@ func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snaps
 	if err != nil {
 		return Snapshot{}, err
 	}
-	importID, err := tx.Read(statefile.SettingsImport)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	importID, err := readImportID(tx)
+	if err != nil {
 		return Snapshot{}, err
 	}
-	snapshot := Snapshot{Config: settings, ConsoleApprovals: approvals, importID: string(importID)}
+	snapshot := Snapshot{Config: settings, ConsoleApprovals: approvals, importID: importID}
 	for _, name := range names {
 		if err := snapshot.loadRecord(tx, name); err != nil {
 			return Snapshot{}, err
@@ -142,6 +167,7 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 			}
 		}
 	}
+	snapshot.invalidRecords++
 	slog.Warn("relay_installation_record_invalid", "record", name)
 	return nil
 }

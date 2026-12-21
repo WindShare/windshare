@@ -27,6 +27,8 @@ var (
 	ErrExpired                 = errors.New("relay enrollment expired; start setup again")
 	ErrCancellationUnconfirmed = errors.New("could not confirm local cancellation. Check relay settings before retrying")
 	ErrRevocationPending       = errors.New("remote credential revocation could not be confirmed")
+	ErrDamagedRecord           = errors.New("some relay records are unreadable. Check your relay consoles for unused device credentials")
+	ErrInstallationPending     = errors.New("a device key is awaiting installation for this relay")
 	ErrNoPendingSetup          = errors.New("no interrupted relay installation to cancel")
 	ErrSetupRunning            = errors.New("relay setup is already running; finish or cancel it first")
 	ErrSettingsChanged         = errors.New("sharing settings changed during relay setup. Start again")
@@ -35,6 +37,7 @@ var (
 
 type Store interface {
 	Load() (Snapshot, error)
+	ImportID(context.Context) (string, error)
 	WithRevocation(context.Context, string, func() error) error
 	Update(context.Context, func(*Snapshot) error) (Snapshot, error)
 }
@@ -51,8 +54,7 @@ type Dependencies struct {
 }
 
 type Request struct {
-	// RestartInstallation identifies the exact failed attempt the user chose to discard.
-	RestartInstallation  string
+	Installation         InstallationDecision
 	TrustedConsoleOrigin string
 	ConfirmConsole       ConfirmConsole
 	Anonymous            bool
@@ -148,7 +150,7 @@ func wait(ctx context.Context, duration time.Duration) error {
 func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (result Result, resultErr error) {
 	if request.TrustedConsoleOrigin != "" {
 		origin, err := ParseConsoleOrigin(request.TrustedConsoleOrigin)
-		if err != nil || request.Anonymous || request.AccessKey != "" {
+		if err != nil || request.Anonymous || request.AccessKey != "" || request.Installation.Action == AbandonInstallation {
 			return Result{}, errInvalidConsoleGrant
 		}
 		request.TrustedConsoleOrigin = origin

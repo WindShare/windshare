@@ -2,13 +2,11 @@ package relayconfig
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 
 	"github.com/windshare/windshare/engine/internal/statefile"
 )
@@ -109,12 +107,8 @@ func (store FileStore) replaceEncoded(config Config, data []byte) error {
 		if err := stageConfiguration(tx, config, data); err != nil {
 			return err
 		}
-		// Invalidate even in-memory approvals under the same lock. The marker
-		// must precede publication, but a failed import can safely invalidate
-		// approval too. Keep single-file replacements out of the recovery log
-		// so a failed rename cannot replay an unwanted import on the next read.
-		marker := filepath.Join(statefile.StateDirectory(path), statefile.SettingsImport)
-		return statefile.Write(context.Background(), marker, []byte(rand.Text()))
+		// Even an identical import supersedes a browser approval in another process.
+		return tx.MarkSettingsImport()
 	})
 	return wrapTransactionError(path, origin, OpSave, err, false)
 }

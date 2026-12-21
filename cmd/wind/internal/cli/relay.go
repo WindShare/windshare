@@ -201,6 +201,9 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 	}
 	if setupErr != nil {
 		code := app.writeRelaySetupFailure(setupErr)
+		if receipt.RevocationPending && !errors.Is(setupErr, relaysetup.ErrRevocationPending) {
+			app.writeCleanupHint(setup.request.URL)
+		}
 		// A concrete input error takes precedence over cancellation: retrying
 		// the unchanged command would fail again.
 		if code != ExitUsage {
@@ -425,6 +428,11 @@ func (app *App) writeCleanupHint(address string) {
 }
 
 func (app *App) writeRelaySetupHint(ctx context.Context, address string, err error) {
+	if errors.Is(err, relaysetup.ErrInstallationPending) {
+		arg := relayURLCommandArg(address, hostShellIsWindows())
+		app.writeCompleteLine("Resume with %s, or run %s to abandon this installation before switching access.", relayActionCommand("add", arg), relayActionCommand("cancel", arg))
+		return
+	}
 	if _, ok := errors.AsType[*relaysetup.InterruptedInstallation](err); ok && ctx.Err() == nil {
 		app.writeCompleteLine("Repeat the command to resume. To abandon this installation, run %s", relayActionCommand("cancel", relayURLCommandArg(address, hostShellIsWindows())))
 		return

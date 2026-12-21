@@ -50,49 +50,17 @@ func Publish(ctx context.Context, path string, data []byte) (Publication, error)
 func publish(ctx context.Context, path string, data []byte,
 	replace func(context.Context, string, string) error, syncParent func(string) error,
 ) (outcome Publication, err error) {
-	if path == "" {
-		return NotReplaced, os.ErrInvalid
-	}
-	if err := ctx.Err(); err != nil {
-		return NotReplaced, err
-	}
-	if info, failure := os.Lstat(path); failure == nil && !info.Mode().IsRegular() {
-		return NotReplaced, &fs.PathError{Op: "write", Path: path, Err: ErrNotRegularFile}
-	} else if failure != nil && !errors.Is(failure, os.ErrNotExist) {
-		if parentNotDirectory(path) {
-			return NotReplaced, &fs.PathError{Op: "write", Path: path, Err: ErrParentNotDirectory}
-		}
-		return NotReplaced, failure
-	}
-	if err := ensureDirectory(filepath.Dir(path)); err != nil {
-		if errors.Is(err, ErrParentNotDirectory) {
-			return NotReplaced, &fs.PathError{Op: "write", Path: path, Err: err}
-		}
-		return NotReplaced, err
-	}
 	staging := filepath.Join(filepath.Dir(path), stagingPrefix+rand.Text())
-	file, err := createPrivateFile(staging)
-	if err != nil {
+	if err := prepare(ctx, path, staging, data); err != nil {
 		return NotReplaced, err
 	}
 	defer func() {
-		if outcome == Replaced || outcome == DurabilityUncertain {
-			return
-		}
-		_ = file.Close()
-		if failure := os.Remove(staging); failure != nil && !errors.Is(failure, os.ErrNotExist) {
-			err = errors.Join(err, failure)
+		if outcome != Replaced && outcome != DurabilityUncertain {
+			if failure := removeStaging(staging); failure != nil {
+				err = errors.Join(err, failure)
+			}
 		}
 	}()
-	if _, err = file.Write(data); err != nil {
-		return NotReplaced, err
-	}
-	if err = file.Sync(); err != nil {
-		return NotReplaced, err
-	}
-	if err = file.Close(); err != nil {
-		return NotReplaced, err
-	}
 	// A replacement call can lose its acknowledgement. Only a successful
 	// rename establishes visibility independently of the directory sync.
 	if err := replace(ctx, staging, path); err != nil {
@@ -105,6 +73,56 @@ func publish(ctx context.Context, path string, data []byte,
 		return DurabilityUncertain, err
 	}
 	return Replaced, nil
+}
+
+func removeStaging(path string) error {
+	if err := os.Remove(path); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func prepare(ctx context.Context, path, staging string, data []byte) (err error) {
+	if path == "" {
+		return os.ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if info, failure := os.Lstat(path); failure == nil && !info.Mode().IsRegular() {
+		return &fs.PathError{Op: "write", Path: path, Err: ErrNotRegularFile}
+	} else if failure != nil && !errors.Is(failure, os.ErrNotExist) {
+		if parentNotDirectory(path) {
+			return &fs.PathError{Op: "write", Path: path, Err: ErrParentNotDirectory}
+		}
+		return failure
+	}
+	if err := ensureDirectory(filepath.Dir(path)); err != nil {
+		if errors.Is(err, ErrParentNotDirectory) {
+			return &fs.PathError{Op: "write", Path: path, Err: err}
+		}
+		return err
+	}
+	file, err := createPrivateFile(staging)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		_ = file.Close()
+		if failure := removeStaging(staging); failure != nil {
+			err = errors.Join(err, failure)
+		}
+	}()
+	if _, err = file.Write(data); err != nil {
+		return err
+	}
+	if err = file.Sync(); err != nil {
+		return err
+	}
+	return file.Close()
 }
 
 func Remove(path string) error {

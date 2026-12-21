@@ -1,6 +1,7 @@
 mod dialog;
 mod dialog_host;
 mod dialog_view;
+mod relay_form;
 mod relay_preferences;
 mod settings;
 mod setup;
@@ -42,8 +43,22 @@ impl SetupPage {
 
 const fn setup_notice_tone(label: Text) -> Tone {
     match label {
-        Text::RelaySavedCleanupPending => Tone::Peach,
+        Text::RelaySavedCleanupPending | Text::RevocationPending => Tone::Peach,
         _ => Tone::Mint,
+    }
+}
+
+const fn setup_cancelled_feedback(model: &Model) -> Text {
+    if matches!(
+        &model.setup,
+        Setup::Cancelled {
+            revocation_pending: true,
+            ..
+        }
+    ) {
+        Text::RevocationPending
+    } else {
+        Text::SetupCancelled
     }
 }
 
@@ -186,7 +201,7 @@ impl NetworkSettingsState {
         let tracked = self.inline_request_id.as_deref()?;
         match model.setup_settlement(tracked)? {
             SetupSettlement::Finished => setup_finished_feedback(model).map(Ok),
-            SetupSettlement::Cancelled => Some(Ok(Text::SetupCancelled)),
+            SetupSettlement::Cancelled => Some(Ok(setup_cancelled_feedback(model))),
             SetupSettlement::Failed(error) => Some(Err(Box::new(error.clone()))),
         }
     }

@@ -249,6 +249,9 @@ func (tx *Transaction) commit(ctx context.Context) error {
 	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Name < changes[j].Name })
 	if len(changes) == 1 {
+		if changes[0].Name == SettingsImport {
+			return ErrCorruptCommit
+		}
 		return tx.apply(ctx, changes)
 	}
 	data, err := json.Marshal(changes)
@@ -257,6 +260,9 @@ func (tx *Transaction) commit(ctx context.Context) error {
 	}
 	if len(data) > maximumCommitBytes {
 		return errors.New("local commit is too large")
+	}
+	if marker, importing := tx.changes[SettingsImport]; importing {
+		return tx.commitImport(ctx, marker, data)
 	}
 	// Publishing this intent commits the whole operation. Every subsequent reader
 	// or importer finishes it before seeing or replacing the settings.
@@ -314,6 +320,9 @@ func (tx *Transaction) recoverWith(ctx context.Context, open func(string) (*os.F
 			return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: invalid mutation", ErrCorruptCommit)}
 		}
 		seen[change.Name] = true
+	}
+	if seen[SettingsImport] {
+		return tx.recoverImport(ctx, changes)
 	}
 	if err := tx.apply(ctx, changes); err != nil {
 		return fmt.Errorf("local commit awaiting recovery: %w", err)

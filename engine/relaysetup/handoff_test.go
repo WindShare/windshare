@@ -117,11 +117,11 @@ func TestRestartRequiresTheDisplayedAttemptAndRediscoversConsole(t *testing.T) {
 	}
 	previous := failed()
 	current := failed()
-	input.RestartInstallation = previous
+	input.Installation = InstallationDecision{Action: RestartInstallation, Attempt: previous}
 	if _, err := New(deps).Run(t.Context(), input, nil); !errors.Is(err, ErrSetupSuperseded) || cancels != 0 || discoveries != 0 {
 		t.Fatalf("stale restart affected a newer attempt: %v", err)
 	}
-	input.RestartInstallation = current
+	input.Installation.Attempt = current
 	result, err := New(deps).Run(t.Context(), input, nil)
 	if err != nil || result.CredentialID != "replacement" || cancels != 1 || discoveries != 1 || claims != 1 {
 		t.Fatalf("restart failed: discoveries=%d cancellations=%d claims=%d err=%v", discoveries, cancels, claims, err)
@@ -131,7 +131,7 @@ func TestRestartRequiresTheDisplayedAttemptAndRediscoversConsole(t *testing.T) {
 func TestRestartPreservesInstallationUntilConsentAndRevisionMatch(t *testing.T) {
 	p := pendingCredential(time.Now()).onlyInstallation()
 	store := setupFile(t, p)
-	input := Request{URL: p.RelayURL, Operation: AddProfile, DeviceName: "Laptop", RestartInstallation: p.attempt()}
+	input := Request{URL: p.RelayURL, Operation: AddProfile, DeviceName: "Laptop", Installation: InstallationDecision{Action: RestartInstallation, Attempt: p.attempt()}}
 	service := New(Dependencies{Store: store, Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {
 		if req.Method != http.MethodGet {
 			t.Fatalf("premature console request: %s", req.URL)

@@ -148,12 +148,19 @@ pub enum Command {
 pub enum RelayAccess {
     #[default]
     Pair,
-    Restart {
-        restart_installation: String,
-    },
+    Installation(InstallationDecision),
     Key {
         access_key: String,
     },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "installation_action", rename_all = "snake_case")]
+pub enum InstallationDecision {
+    Resume { attempt: String },
+    Restart { attempt: String },
+    Replace { attempt: String, access_key: String },
+    Abandon { attempt: String },
 }
 
 #[derive(Default, Serialize)]

@@ -64,6 +64,9 @@ func clone(config Snapshot) Snapshot {
 func (store *memoryStore) WithRevocation(_ context.Context, _ string, action func() error) error {
 	return action()
 }
+func (store *memoryStore) ImportID(ctx context.Context) (string, error) {
+	return store.saved.importID, ctx.Err()
+}
 func (store *memoryStore) Load() (Snapshot, error) { return clone(store.saved), nil }
 func (store *memoryStore) Save(config Snapshot) error {
 	if store.failInstall && len(config.installations) == 0 && len(config.revocations) == 0 {

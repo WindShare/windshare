@@ -898,6 +898,26 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 	}
 }
 
+func TestRelayCleanupReportsUnreadableReceipts(t *testing.T) {
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+	dir := filepath.Join(store.Path+".state", "setup")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "damaged.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
+		Store: relaysetup.FileStore{Settings: store},
+	}}}
+	t.Cleanup(app.closeTerminalOutput)
+	code := app.runRelay(t.Context(), []string{"cleanup", "https://private.example"})
+	if code != ExitFailure || stdout.Len() != 0 || !strings.Contains(stderr.String(), relaysetup.ErrDamagedRecord.Error()) {
+		t.Fatalf("cleanup exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestRelayPreferenceFailuresNameTheAction(t *testing.T) {
 	t.Run("validation failures", func(t *testing.T) {
 		for _, tc := range []struct {

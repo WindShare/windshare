@@ -14,15 +14,15 @@ import (
 )
 
 type SetupInput struct {
-	confirmConsole      relaysetup.ConfirmConsole
-	Anonymous           bool                        `json:"anonymous,omitempty"`
-	ID                  string                      `json:"id"`
-	RelayURL            string                      `json:"relay_url"`
-	FrontURL            string                      `json:"front_url"`
-	RestartInstallation string                      `json:"restart_installation,omitempty"`
-	AccessKey           string                      `json:"access_key,omitempty"`
-	RelayOperation      relaysetup.Operation        `json:"relay_operation,omitempty"`
-	Preference          *relayconfig.PreferenceEdit `json:"preference,omitempty"`
+	confirmConsole relaysetup.ConfirmConsole
+	Anonymous      bool   `json:"anonymous,omitempty"`
+	ID             string `json:"id"`
+	RelayURL       string `json:"relay_url"`
+	FrontURL       string `json:"front_url"`
+	relaysetup.InstallationDecision
+	AccessKey      string                      `json:"access_key,omitempty"`
+	RelayOperation relaysetup.Operation        `json:"relay_operation,omitempty"`
+	Preference     *relayconfig.PreferenceEdit `json:"preference,omitempty"`
 }
 
 type SetupResult struct {
@@ -180,8 +180,11 @@ func (a *Application) configure(request Request) error {
 }
 
 func (input SetupInput) validate() error {
-	if input.RestartInstallation != "" && (input.RelayURL == "" || input.Anonymous || input.AccessKey != "") {
-		return errors.New("restarting requires browser pairing")
+	if err := input.ValidateInstallation(input.AccessKey != "", input.Anonymous); err != nil {
+		return err
+	}
+	if input.Action != "" && (input.RelayURL == "" || input.FrontURL != "") {
+		return errors.New("installation decision requires a relay only")
 	}
 	if input.Preference != nil && (input.RelayURL != "" || input.FrontURL != "" || input.Anonymous) {
 		return errors.New("invalid sharing settings request")
@@ -208,7 +211,16 @@ func (input SetupInput) validate() error {
 func (a *Application) startSetupAttemptLocked(input SetupInput, step setupStatus) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	a.interruptSetup = cancel
-	a.setup.State, a.setup.Step = "running", SetupStep{state: step}
+	switch input.Action {
+	case relaysetup.AbandonInstallation:
+		// An explicit discard is already a cancellation. A second Cancel
+		// must not interrupt the local retirement or its bounded cleanup.
+		a.setup.State, a.setup.Step = "cancelling", SetupStep{}
+	case relaysetup.ResumeInstallation:
+		a.setup.State, a.setup.Step = "running", SetupStep{state: stepInstalling}
+	default:
+		a.setup.State, a.setup.Step = "running", SetupStep{state: step}
+	}
 	// A guest retry shares the setup ID but has its own progress.
 	a.setupDiagnostics = setupDiagnostics{}
 	a.work.Go(func() { a.runSetup(ctx, input) })
@@ -265,8 +277,9 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		a.deps.log("host.setup_guest_superseded", map[string]any{"setup_id": a.setup.ID, "operation_id": a.setup.OperationID, "relay_origin": endpointOrigin(result.RelayURL)})
 	}
 	if guestRequested && !ownerCommitted && !a.closing && !errors.Is(err, relaysetup.ErrCancellationUnconfirmed) {
+		a.setup.RevocationPending = result.RevocationPending || errors.Is(err, relaysetup.ErrRevocationPending)
 		input.Anonymous = true
-		input.RestartInstallation = ""
+		input.InstallationDecision = relaysetup.InstallationDecision{}
 		input.FrontURL = ""
 		a.startSetupAttemptLocked(input, stepGuest)
 		a.mu.Unlock()
@@ -277,8 +290,14 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	}
 	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.RelayRemoved = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.RelayRemoved
 	a.setup.RelayURL = result.RelayURL
+	// A failed guest fallback may not have reached the previous cleanup.
+	a.setup.RevocationPending = result.RevocationPending || (err != nil && a.setup.RevocationPending)
 	// A late cancellation cannot roll back a committed local change.
 	cancelled := a.setup.State == "cancelling" || a.closing
+	if input.Action == relaysetup.AbandonInstallation {
+		// A stale attempt must report its own failure, never a successful discard.
+		cancelled = err == nil
+	}
 	a.interruptSetup(nil)
 	a.interruptSetup = nil
 	a.clearSetupStepLocked()
@@ -298,7 +317,6 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		a.setup.Error = setupFailure(err)
 	} else {
 		a.setup.State = "finished"
-		a.setup.RevocationPending = result.RevocationPending
 	}
 	a.logSetupResult("host.setup_completed")
 	if err == nil && !cancelled {
@@ -324,6 +342,8 @@ func setupFailure(err error) *Failure {
 	switch {
 	case errors.Is(err, relaysetup.ErrCancellationUnconfirmed):
 		return failure("setup_cancellation_unconfirmed", relaysetup.ErrCancellationUnconfirmed)
+	case errors.Is(err, relaysetup.ErrInstallationPending):
+		return failure("setup_installation_pending", err)
 	case errors.Is(err, relaysetup.ErrSettingsChanged):
 		return failure("setup_settings_changed", err)
 	case errors.Is(err, relaysetup.ErrSetupSuperseded):

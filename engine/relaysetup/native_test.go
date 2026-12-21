@@ -311,6 +311,14 @@ func TestOnlyInstallationCommitAppliesObservedPublicRelayToEligibility(t *testin
 			switch scenario {
 			case "replace-pairing", "retire-invalidated":
 				req = Request{URL: pendingURL, Operation: AddProfile, AccessKey: "manual-key"}
+				if scenario == "replace-pairing" {
+					_, err := service.Run(t.Context(), req, nil)
+					pending, ok := errors.AsType[*InterruptedInstallation](err)
+					if !ok || !errors.Is(err, ErrInstallationPending) {
+						t.Fatal("expected an explicit key replacement", err)
+					}
+					req.Installation = InstallationDecision{Action: ReplaceInstallation, Attempt: pending.Attempt}
+				}
 			case "install-commit":
 				req = Request{URL: pendingURL, Operation: AddProfile}
 			}

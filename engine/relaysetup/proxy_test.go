@@ -95,6 +95,14 @@ func TestProxyAuthStopsPairingAndAllowsKeyImport(t *testing.T) {
 				t.Fatal("only a claimed credential may persist")
 			}
 			_, err = service.Run(t.Context(), key, nil)
+			if stage == "installing" {
+				conflict, ok := errors.AsType[*InterruptedInstallation](err)
+				if !ok || !errors.Is(err, ErrInstallationPending) || attempts.Load() != 1 {
+					t.Fatal("key import contacted the console before confirmation", err)
+				}
+				key.Installation = InstallationDecision{Action: ReplaceInstallation, Attempt: conflict.Attempt}
+				_, err = service.Run(t.Context(), key, nil)
+			}
 			if err != nil || store.saved.onlyInstallation() != nil || len(store.saved.Profiles) != 2 || store.saved.Profiles[1].AccessKey != key.AccessKey {
 				t.Fatal("manual installation failed", err)
 			}

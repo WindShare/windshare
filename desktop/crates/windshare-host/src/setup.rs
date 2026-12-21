@@ -22,6 +22,8 @@ pub enum Setup {
         context: SetupContext,
     },
     Failed {
+        #[serde(default)]
+        revocation_pending: bool,
         #[serde(flatten)]
         context: SetupContext,
         #[serde(default)]
@@ -34,6 +36,8 @@ pub enum Setup {
         context: SetupContext,
     },
     Cancelled {
+        #[serde(default)]
+        revocation_pending: bool,
         #[serde(flatten)]
         context: SetupContext,
     },
@@ -140,7 +144,7 @@ impl Setup {
             | Self::Finished { context, .. }
             | Self::Failed { context, .. }
             | Self::Cancelling { context }
-            | Self::Cancelled { context } => Some(context),
+            | Self::Cancelled { context, .. } => Some(context),
         }
     }
 

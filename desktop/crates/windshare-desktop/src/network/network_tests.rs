@@ -45,6 +45,7 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
 
     let failed = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context: global_context("setup:1"),
             suggest_access_key: false,
             interrupted_installation: None,
@@ -166,6 +167,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     // settings must report cancellation instead of a stale failure.
     let cancelled_share = Model {
         setup: Setup::Cancelled {
+            revocation_pending: false,
             context: share_context,
         },
         ..Model::default()
@@ -178,6 +180,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     // Already-settled setups must not resurface stale errors on navigation.
     let settled_failure = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context: global_context("setup:6"),
             suggest_access_key: false,
             interrupted_installation: None,
@@ -263,6 +266,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     failed_ctx.relay_removed = false;
     let failed = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context: failed_ctx,
             suggest_access_key: false,
             interrupted_installation: None,
@@ -413,6 +417,7 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
     let setup_cancelled_share_blocked = Model {
         operations: vec![operation_with_state("op:1", blocked_state())],
         setup: Setup::Cancelled {
+            revocation_pending: false,
             context: cancelled_ctx,
         },
         ..Model::default()
@@ -621,6 +626,7 @@ fn config_failure_settles_without_relay_scope_or_cancel_action() {
     context.relay_url = relay_url.into();
     let model = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context,
             suggest_access_key: false,
             interrupted_installation: None,
@@ -652,6 +658,7 @@ fn config_failure_settles_without_relay_scope_or_cancel_action() {
     generic_ctx.relay_url = relay_url.into();
     let generic_model = Model {
         setup: Setup::Failed {
+            revocation_pending: false,
             context: generic_ctx,
             suggest_access_key: false,
             interrupted_installation: None,

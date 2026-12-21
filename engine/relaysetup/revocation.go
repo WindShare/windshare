@@ -40,6 +40,15 @@ func (work revocation) valid() bool {
 		(relayprofile.Candidate{PublicURL: work.RelayURL}).Validate() == nil
 }
 
+func (snapshot Snapshot) hasRevocation(address string) bool {
+	for _, work := range snapshot.revocations {
+		if sameRelay(work.RelayURL, address) {
+			return true
+		}
+	}
+	return false
+}
+
 func (snapshot *Snapshot) trackRevocation(work revocation) {
 	if snapshot.revocations == nil {
 		snapshot.revocations = make(map[string]revocation)

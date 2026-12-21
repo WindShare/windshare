@@ -37,6 +37,7 @@ fn revocation_pending_preserves_primary_semantics_and_appends_proxy_guidance() {
         for problem in problems {
             let error = revocation_failure(Some(problem));
             let setup = Setup::Failed {
+                revocation_pending: false,
                 interrupted_installation: None,
                 context: setup_context("setup:1"),
                 suggest_access_key: false,
@@ -82,6 +83,7 @@ fn revocation_pending_never_yields_to_timeout_or_raw_fallback() {
     ] {
         let error = revocation_failure(problem);
         let setup = Setup::Failed {
+            revocation_pending: false,
             interrupted_installation: None,
             context: setup_context("setup:1"),
             suggest_access_key: false,
@@ -99,6 +101,7 @@ fn revocation_pending_never_yields_to_timeout_or_raw_fallback() {
 #[test]
 fn rejected_command_is_not_misformatted_as_previous_revocation_pending() {
     let previous = Setup::Failed {
+        revocation_pending: false,
         interrupted_installation: None,
         context: setup_context("setup:1"),
         suggest_access_key: false,
@@ -133,12 +136,14 @@ fn non_revocation_proxy_failure_keeps_proxy_headline_and_access_key_advice() {
 
         for error in [&with_problem, &code_only] {
             let setup_with_advice = Setup::Failed {
+                revocation_pending: false,
                 interrupted_installation: None,
                 context: setup_context("setup:2"),
                 suggest_access_key: true,
                 error: error.clone(),
             };
             let setup_without_advice = Setup::Failed {
+                revocation_pending: false,
                 interrupted_installation: None,
                 context: setup_context("setup:2"),
                 suggest_access_key: false,

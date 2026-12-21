@@ -27,7 +27,6 @@ func (run *Service) emit(progress func(Progress), event Progress) {
 
 var (
 	errKeyAwaitingRevocation   = errors.New("this access key is pending revocation, choose a different key")
-	errRestartRequiresPairing  = errors.New("restarting an installation requires browser pairing")
 	errUnknownOperation        = errors.New("unknown relay setup operation")
 	errGuestRequiresKeylessAdd = errors.New("guest access requires adding a relay without a key")
 )
@@ -38,7 +37,7 @@ func IsUsageError(err error) bool {
 	return errors.Is(err, ErrInvalidDeviceName) ||
 		errors.Is(err, ErrDiscoveryQuery) ||
 		errors.Is(err, errUnknownOperation) ||
-		errors.Is(err, errRestartRequiresPairing) ||
+		errors.Is(err, errInvalidDecision) ||
 		errors.Is(err, errKeyAwaitingRevocation) ||
 		errors.Is(err, errInvalidConsoleGrant) ||
 		errors.Is(err, errGuestRequiresKeylessAdd) ||
@@ -52,8 +51,8 @@ func validateSetupRequest(request Request) error {
 	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
 		return errGuestRequiresKeylessAdd
 	}
-	if request.RestartInstallation != "" && (request.AccessKey != "" || request.Anonymous) {
-		return errRestartRequiresPairing
+	if err := request.Installation.ValidateInstallation(request.AccessKey != "", request.Anonymous); err != nil {
+		return err
 	}
 	if request.AccessKey != "" {
 		return relayconfig.ValidateRelayURL(request.URL)
@@ -70,18 +69,23 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 	if err != nil {
 		return Result{}, err
 	}
+	pending, err := request.target(saved)
+	if err != nil {
+		return Result{}, err
+	}
+	if request.Installation.Action == AbandonInstallation {
+		cleanup, cancel := context.WithTimeout(ctx, cleanupTimeout)
+		defer cancel()
+		return Result{RelayURL: request.URL, RevocationPending: saved.hasRevocation(request.URL)}, run.abandon(cleanup, pending)
+	}
 	if request.AccessKey != "" {
 		return run.install(ctx, saved, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)
-	}
-	pending := saved.installationFor(request.URL)
-	if request.RestartInstallation != "" && (pending == nil || pending.attempt() != request.RestartInstallation) {
-		return Result{}, ErrSetupSuperseded
 	}
 	if pending != nil && !request.Anonymous {
 		if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
 			return Result{}, err
 		}
-		if request.RestartInstallation == "" {
+		if request.Installation.Action != RestartInstallation {
 			return run.resume(ctx, pending, request, progress)
 		}
 	}
@@ -92,7 +96,7 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 	if request.Anonymous && discovery.Access != "open" {
 		return Result{}, errors.New("relay does not permit guest access")
 	}
-	if discovery.needsEnrollment(request) || request.RestartInstallation != "" {
+	if discovery.needsEnrollment(request) || request.Installation.Action == RestartInstallation {
 		return run.startEnrollment(ctx, saved, request, discovery, progress)
 	}
 	candidate := relayprofile.Candidate{PublicURL: discovery.RelayURL, Node: discovery.Node, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend}
@@ -178,7 +182,7 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	}
 	// Keep the interrupted installation until the replacement destination
 	// is accepted. Never adopt a concurrent import as the new baseline.
-	if request.RestartInstallation != "" {
+	if request.Installation.Action == RestartInstallation {
 		previous := saved.installationFor(request.URL)
 		updated, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 			if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
@@ -191,7 +195,13 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 		}
 		saved = updated
 	}
-	cleanupErr := run.retryRevocations(ctx, saved, request)
+	revocationPending := run.retryRevocations(ctx, saved, request) != nil
+	result, err := run.enrollIfCurrent(ctx, pending, progress)
+	result.RevocationPending = revocationPending
+	return result, err
+}
+
+func (run *Service) enrollIfCurrent(ctx context.Context, pending *browserPairing, progress func(Progress)) (Result, error) {
 	current, err := run.dependencies.Store.Load()
 	if err != nil {
 		return Result{}, err
@@ -199,7 +209,8 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	if pending.RelayRevision != current.relayRevision(pending.RelayURL) {
 		return Result{}, ErrSettingsChanged
 	}
-	result, err := run.enroll(ctx, pending, progress)
-	result.RevocationPending = cleanupErr != nil
-	return result, err
+	if current.HasPendingInstallation(pending.RelayURL) {
+		return Result{}, ErrSetupSuperseded
+	}
+	return run.enroll(ctx, pending, progress)
 }

@@ -42,6 +42,7 @@ func (run *Service) abandon(ctx context.Context, pending *installationRecord) er
 		}
 		return errors.Join(ErrCancellationUnconfirmed, err)
 	}
+	run.dependencies.Log.Info("relay_installation_abandoned", "operation_id", pending.OperationID, "generation", pending.Generation)
 	if work, ok := saved.revocations[pending.OperationID]; ok {
 		return run.revoke(ctx, work)
 	}
@@ -94,6 +95,9 @@ func (service *Service) Cancel(ctx context.Context, address string) error {
 	if pending := saved.installationFor(address); pending != nil {
 		return service.abandon(ctx, pending)
 	}
+	if saved.invalidRecords != 0 {
+		return ErrDamagedRecord
+	}
 	return ErrNoPendingSetup
 }
 
@@ -103,5 +107,11 @@ func (service *Service) Cleanup(ctx context.Context, address string) error {
 	if err != nil {
 		return err
 	}
-	return service.cleanup(ctx, saved, Request{URL: address})
+	err = service.cleanup(ctx, saved, Request{URL: address})
+	// A damaged file cannot safely identify its relay. Still process every
+	// valid receipt, but an explicit audit cannot certify a clean result.
+	if saved.invalidRecords != 0 {
+		return errors.Join(err, ErrDamagedRecord)
+	}
+	return err
 }

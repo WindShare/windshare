@@ -46,7 +46,7 @@ func (run *Service) finishApproval(ctx context.Context, pending *browserPairing,
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
 			run.emit(progress, Progress{Stage: "expired", OperationID: pending.OperationID, EnrollmentID: pending.Enrollment.ID})
-		} else if ctx.Err() != nil {
+		} else if ctx.Err() != nil || errors.Is(err, ErrSettingsChanged) {
 			run.dismiss(pending)
 		}
 		return Result{}, err

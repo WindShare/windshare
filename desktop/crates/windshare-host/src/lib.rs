@@ -24,7 +24,7 @@ mod preview;
 mod receive;
 pub use receive::ReceiveOpenRequest;
 mod request;
-pub use request::{ConflictPageRequest, RelayAccess};
+pub use request::{ConflictPageRequest, InstallationDecision, RelayAccess};
 mod setup;
 mod supershare;
 pub use config_failure::{

@@ -473,7 +473,7 @@ impl Model {
         }
         if matches!(
             &self.setup,
-            Setup::Finished { context, .. } | Setup::Cancelled { context } if context.id == setup_id
+            Setup::Finished { context, .. } | Setup::Cancelled { context, .. } if context.id == setup_id
         ) {
             return false;
         }

@@ -411,64 +411,6 @@ impl SetupDialog {
         }
     }
 
-    fn connect_relay_fields(
-        &self,
-        theme: Theme,
-        blocked: bool,
-        busy: bool,
-        close_on_back: bool,
-        cx: &Context<Self>,
-    ) -> Div {
-        let locale = language(cx);
-        let interrupted = self.interrupted_installation(cx);
-        let label = if interrupted.is_some() {
-            Text::RetrySave
-        } else {
-            self.page.title()
-        };
-        let input_ready = self.input_submittable(cx);
-        column()
-            .gap(px(16.))
-            .child(
-                column()
-                    .gap(px(7.))
-                    .child(theme.caption(locale.text(Text::RelayAddress)))
-                    .child(self.relay.clone()),
-            )
-            .child(
-                column()
-                    .gap(px(7.))
-                    .child(theme.caption(locale.text(Text::ServiceKey)))
-                    .child(self.access_key.clone()),
-            )
-            .child(
-                row()
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .child(
-                        Button::new("connect-relay", locale.text(label))
-                            .icon(Icon::Link)
-                            .style(ButtonStyle::Primary)
-                            .disabled(blocked || !input_ready)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.submit(cx);
-                            })),
-                    )
-                    .when_some(interrupted, |actions, attempt| {
-                        let attempt = attempt.to_owned();
-                        actions.child(
-                            Button::new("restart-relay-pairing", locale.text(Text::RestartPairing))
-                                .style(ButtonStyle::Secondary)
-                                .disabled(blocked)
-                                .on_press(cx.listener(move |this, (), _, cx| {
-                                    this.restart_pairing(&attempt, cx);
-                                })),
-                        )
-                    })
-                    .child(Self::back_button(busy, close_on_back, cx)),
-            )
-    }
-
     fn receiver_website(
         &self,
         theme: Theme,
@@ -555,9 +497,9 @@ impl SetupDialog {
         panel
     }
 
-    fn back_button(busy: bool, close_on_back: bool, cx: &Context<Self>) -> Button {
+    pub(super) fn back_button(busy: bool, close_on_back: bool, cx: &Context<Self>) -> Button {
         let (label, icon) = if close_on_back {
-            (Text::Cancel, Icon::Close)
+            (Text::CloseDialog, Icon::Close)
         } else {
             (Text::BackToRelays, Icon::ArrowLeft)
         };
