@@ -12,8 +12,14 @@ import (
 // Auto discovers and caches UPnP IGD services for one default gateway while
 // supporting concurrent Create/Renew/Delete calls across independent resources.
 type Auto struct {
-	Gateway        netip.Addr
-	Egress         string
+	Gateway netip.Addr
+	Egress  string
+	// DiscoveryLocal sets the local source address for SSDP discovery and
+	// description fetches. When unset, it falls back to the request endpoint's
+	// local address (valid only for IPv4, since IPv6 requests carry a GUA).
+	// For IPv6 gateways, both Gateway and DiscoveryLocal must be link-local
+	// unicast addresses whose zone matches the positive interface index in
+	// Egress; otherwise IPv6 discovery returns reachability.ErrUnavailable.
 	DiscoveryLocal netip.Addr
 	HTTP           HTTPDo
 	// Observe may be invoked concurrently across independent resources and
