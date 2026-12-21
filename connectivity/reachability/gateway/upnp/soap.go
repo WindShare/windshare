@@ -22,6 +22,8 @@ const (
 	soapActionFailed                 = 501
 	soapOptionalActionNotImplemented = 602
 	soapNotAuthorized                = 606
+	soapFirewallDisabled             = 702
+	soapInboundPinholeNotAllowed     = 703
 	soapNoPinhole                    = 704
 	soapNoMapping                    = 714
 	soapConflict                     = 718
@@ -95,6 +97,16 @@ func (f *SOAPFault) Unwrap() error {
 	}
 	if f.reportsMissingEntry() {
 		return r.ErrLeaseLost
+	}
+	// Align AddPinhole 702/703 with GetFirewallStatus policy sentinels so
+	// cooldown errors carry the same cause classification without losing *SOAPFault.
+	if f.StatusCode == http.StatusInternalServerError && f.Action == "AddPinhole" {
+		switch f.Code {
+		case soapFirewallDisabled:
+			return errFirewallDisabled
+		case soapInboundPinholeNotAllowed:
+			return errInboundPinholeProhibited
+		}
 	}
 	return r.ErrUnavailable
 }

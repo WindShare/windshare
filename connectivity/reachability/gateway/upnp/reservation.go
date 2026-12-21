@@ -16,6 +16,7 @@ type installFallback uint8
 const (
 	stopUnsafe installFallback = iota
 	stopOperation
+	stopCooldown
 	tryNextService
 	skipConflictingService
 	skipUnreachableService
@@ -65,6 +66,8 @@ func fallbackForCreation(err error) installFallback {
 		}
 	case "AddPinhole":
 		switch f.Code {
+		case soapFirewallDisabled, soapInboundPinholeNotAllowed:
+			return stopCooldown
 		case soapInvalidAction, soapOptionalActionNotImplemented:
 			return discardService
 		default:

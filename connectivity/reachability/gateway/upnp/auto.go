@@ -140,11 +140,8 @@ func (s *upnpSelection) create(operation context.Context) (r.Lease, createOutcom
 		client := result.client
 		lease, fallback, err := client.install(operation, request, result.external)
 		if err != nil {
-			if terminal, stop := s.rejectInstall(operation, client, fallback, err); stop != nil {
-				if terminal {
-					return r.Lease{}, createOutcomeTerminal, stop
-				}
-				return r.Lease{}, createOutcomeNone, stop
+			if outcome, stop := s.rejectInstall(operation, client, fallback, err); stop != nil {
+				return r.Lease{}, outcome, stop
 			}
 			last = err
 			continue
@@ -156,12 +153,12 @@ func (s *upnpSelection) create(operation context.Context) (r.Lease, createOutcom
 }
 
 // A nil stop error allows another distinct service within this discovery.
-func (s *upnpSelection) rejectInstall(operation context.Context, client *Client, fallback installFallback, err error) (terminal bool, stop error) {
+func (s *upnpSelection) rejectInstall(operation context.Context, client *Client, fallback installFallback, err error) (createOutcome, error) {
 	request := s.request
 	switch fallback {
 	case skipUnreachableService:
 		if operation.Err() != nil {
-			return false, operation.Err()
+			return createOutcomeNone, operation.Err()
 		}
 		// A failed dial after a successful probe does not invalidate
 		// the confirmed service for other endpoints.
@@ -173,21 +170,30 @@ func (s *upnpSelection) rejectInstall(operation context.Context, client *Client,
 		// A completed rollback can outlive the original operation.
 		// Keep its failure diagnostic without starting another search.
 		if operation.Err() != nil {
-			return false, err
+			return createOutcomeNone, err
 		}
 		client.trace(request, "upnp-install-fallback", err)
 	case skipConflictingService:
 		// A port conflict leaves the service usable by other endpoints.
 		client.trace(request, "upnp-mapping-conflict", err)
 	case stopOperation:
-		return false, err
+		return createOutcomeNone, err
+	case stopCooldown:
+		// Align AddPinhole 702/703 with GetFirewallStatus policy stops: abort
+		// remaining discovery and cool down the route instead of marking terminal.
+		if errors.Is(err, errFirewallDisabled) {
+			client.trace(request, "upnp-firewall-disabled", err)
+		} else {
+			client.trace(request, "upnp-pinhole-prohibited", err)
+		}
+		return createOutcomeCooldown, err
 	default:
 		// Preserve an unsafe or unauthorized installation decision across
 		// catalog refreshes for this router.
 		client.trace(request, "upnp-fallback-stopped", err)
-		return true, err
+		return createOutcomeTerminal, err
 	}
-	return false, nil
+	return createOutcomeNone, nil
 }
 
 func (a *Auto) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {

@@ -160,7 +160,8 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 		{"firewall disabled", false, 0, true, "upnp-firewall-disabled", errFirewallDisabled},
 		{"policy", false, 0, true, "upnp-pinhole-prohibited", errInboundPinholeProhibited},
 		{"text policy", false, 0, true, "upnp-pinhole-prohibited", errInboundPinholeProhibited},
-		{"prohibited", false, 2, false, "", nil},
+		{"disabled write", false, 1, true, "upnp-firewall-disabled", errFirewallDisabled},
+		{"prohibited", false, 1, true, "upnp-pinhole-prohibited", errInboundPinholeProhibited},
 		{"denied", true, 1, false, "", nil},
 		{"lost response", true, 1, false, "", nil},
 		{"missing handle", true, 1, false, "", nil},
@@ -191,6 +192,8 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 						switch tc.name {
 						case "denied":
 							return soapFailure("606"), nil
+						case "disabled write":
+							return soapFailure("702"), nil
 						case "prohibited":
 							return soapFailure("703"), nil
 						case "lost response":
@@ -268,20 +271,24 @@ func TestNativeFirewallTerminalDecisionsAndDHCPPCPFallback(t *testing.T) {
 
 func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		reply     string
-		wantTrace string
-		wantErr   error
+		name           string
+		probeReply     string
+		addPinholeCode string
+		wantFaultCode  uint16
+		wantTrace      string
+		wantErr        error
 	}{
-		{"firewall disabled", "<FirewallEnabled>0</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>", "upnp-firewall-disabled", errFirewallDisabled},
-		{"inbound prohibited", "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>", "upnp-pinhole-prohibited", errInboundPinholeProhibited},
+		{"firewall disabled", "<FirewallEnabled>0</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>", "", 0, "upnp-firewall-disabled", errFirewallDisabled},
+		{"inbound prohibited", "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>", "", 0, "upnp-pinhole-prohibited", errInboundPinholeProhibited},
+		{"add pinhole firewall disabled", "", "702", soapFirewallDisabled, "upnp-firewall-disabled", errFirewallDisabled},
+		{"add pinhole inbound prohibited", "", "703", soapInboundPinholeNotAllowed, "upnp-pinhole-prohibited", errInboundPinholeProhibited},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				route := firewallRoute()
 				wan1 := Service{URL: "http://[fe80::1]/wan1", Type: WANIPv6Firewall, Gateway: route.gateway, Egress: route.egress}
 				wan2 := Service{URL: "http://[fe80::1]/wan2", Type: WANIPv6Firewall, Gateway: route.gateway, Egress: route.egress}
-				var scans, wan1Probes, wan2Probes atomic.Int32
+				var scans, wan1Probes, wan2Probes, wan1Writes atomic.Int32
 				var allowPinhole atomic.Bool
 				stopped := make(chan struct{})
 				var stopOnce sync.Once
@@ -301,14 +308,21 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 						return nil
 					},
 					HTTP: func(req *http.Request) (*http.Response, error) {
-						if strings.Contains(req.Header.Get("SOAPAction"), "GetFirewallStatus") {
+						action := req.Header.Get("SOAPAction")
+						if strings.Contains(action, "GetFirewallStatus") {
 							if req.URL.String() == wan1.URL {
 								wan1Probes.Add(1)
-								if !allowPinhole.Load() {
-									return soapReply(req, tc.reply), nil
+								if tc.probeReply != "" && !allowPinhole.Load() {
+									return soapReply(req, tc.probeReply), nil
 								}
 							} else if req.URL.String() == wan2.URL {
 								wan2Probes.Add(1)
+							}
+						}
+						if strings.Contains(action, "AddPinhole") && req.URL.String() == wan1.URL {
+							wan1Writes.Add(1)
+							if tc.addPinholeCode != "" && !allowPinhole.Load() {
+								return soapFailure(tc.addPinholeCode), nil
 							}
 						}
 						return successfulMapping(req), nil
@@ -323,29 +337,43 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 				if !errors.Is(err, tc.wantErr) || !errors.Is(err, r.ErrUnavailable) {
 					t.Fatalf("first Create err = %v, want %v", err, tc.wantErr)
 				}
+				if tc.wantFaultCode != 0 && !isSOAPFault(err, tc.wantFaultCode) {
+					t.Fatalf("first Create err = %v, want SOAP fault %d", err, tc.wantFaultCode)
+				}
 				if elapsed := time.Since(start); elapsed != 0 {
 					t.Fatalf("policy stop waited %v instead of aborting immediately", elapsed)
 				}
 				if wan1Probes.Load() != 1 || wan2Probes.Load() != 0 {
 					t.Fatalf("probes wan1=%d wan2=%d, want 1/0", wan1Probes.Load(), wan2Probes.Load())
 				}
-				if !slices.ContainsFunc(events, func(e r.Event) bool { return e.Kind == tc.wantTrace }) {
+				if auto.cache.isTerminal(route, req) {
+					t.Fatalf("policy stop marked route terminal instead of cooldown")
+				}
+				if !slices.ContainsFunc(events, func(e r.Event) bool {
+					return e.Kind == tc.wantTrace && (tc.wantFaultCode == 0 || isSOAPFault(e.Error, tc.wantFaultCode))
+				}) {
 					t.Fatalf("missing %s trace: %+v", tc.wantTrace, events)
 				}
-				if slices.ContainsFunc(events, func(e r.Event) bool { return e.Kind == "upnp-probe-rejected" }) {
-					t.Fatalf("unexpected upnp-probe-rejected trace: %+v", events)
+				for _, forbidden := range []string{"upnp-probe-rejected", "upnp-install-fallback", "upnp-fallback-stopped"} {
+					if slices.ContainsFunc(events, func(e r.Event) bool { return e.Kind == forbidden }) {
+						t.Fatalf("unexpected %s trace: %+v", forbidden, events)
+					}
 				}
 
 				// Within upnpServiceTTL, a sibling endpoint on the same route skips SSDP/SOAP in 0ms.
 				tcpReq := req
 				tcpReq.Endpoint.Protocol = r.TCP
+				writesBeforeCooldown := wan1Writes.Load()
 				start = time.Now()
 				_, err = auto.Create(t.Context(), tcpReq)
 				if !errors.Is(err, errRouteCooldown) || !errors.Is(err, tc.wantErr) || !errors.Is(err, r.ErrUnavailable) {
 					t.Fatalf("cooldown Create err = %v, want errRouteCooldown+%v", err, tc.wantErr)
 				}
-				if elapsed := time.Since(start); elapsed != 0 || scans.Load() != 1 || wan1Probes.Load() != 1 {
-					t.Fatalf("cooldown did not skip scan: elapsed=%v scans=%d probes=%d", elapsed, scans.Load(), wan1Probes.Load())
+				if tc.wantFaultCode != 0 && !isSOAPFault(err, tc.wantFaultCode) {
+					t.Fatalf("cooldown Create err = %v, want SOAP fault %d", err, tc.wantFaultCode)
+				}
+				if elapsed := time.Since(start); elapsed != 0 || scans.Load() != 1 || wan1Probes.Load() != 1 || wan1Writes.Load() != writesBeforeCooldown {
+					t.Fatalf("cooldown did not skip scan: elapsed=%v scans=%d probes=%d writes=%d", elapsed, scans.Load(), wan1Probes.Load(), wan1Writes.Load())
 				}
 				if !slices.ContainsFunc(events, func(e r.Event) bool {
 					return e.Kind == "upnp-route-cooldown-skipped" && errors.Is(e.Error, tc.wantErr)
@@ -365,17 +393,22 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 				// Create stops without rediscovery, clears the cached service, and enters cooldown.
 				allowPinhole.Store(false)
 				probesBeforeFlip := wan1Probes.Load()
+				writesBeforeFlip := wan1Writes.Load()
 				if _, err = auto.Create(t.Context(), req); !errors.Is(err, tc.wantErr) {
 					t.Fatalf("warm flip err = %v, want %v", err, tc.wantErr)
 				}
-				if scans.Load() != 2 || wan1Probes.Load() != probesBeforeFlip+1 {
-					t.Fatalf("warm flip triggered rediscovery: scans=%d probes=%d", scans.Load(), wan1Probes.Load())
+				wantWritesAfterFlip := writesBeforeFlip
+				if tc.addPinholeCode != "" {
+					wantWritesAfterFlip++
+				}
+				if scans.Load() != 2 || wan1Probes.Load() != probesBeforeFlip+1 || wan1Writes.Load() != wantWritesAfterFlip {
+					t.Fatalf("warm flip triggered rediscovery: scans=%d probes=%d writes=%d", scans.Load(), wan1Probes.Load(), wan1Writes.Load())
 				}
 				if _, err = auto.Create(t.Context(), tcpReq); !errors.Is(err, errRouteCooldown) || !errors.Is(err, tc.wantErr) {
 					t.Fatalf("post-flip cooldown err = %v, want errRouteCooldown+%v", err, tc.wantErr)
 				}
-				if scans.Load() != 2 || wan1Probes.Load() != probesBeforeFlip+1 {
-					t.Fatalf("post-flip cooldown did not skip SOAP: scans=%d probes=%d", scans.Load(), wan1Probes.Load())
+				if scans.Load() != 2 || wan1Probes.Load() != probesBeforeFlip+1 || wan1Writes.Load() != wantWritesAfterFlip {
+					t.Fatalf("post-flip cooldown did not skip SOAP: scans=%d probes=%d writes=%d", scans.Load(), wan1Probes.Load(), wan1Writes.Load())
 				}
 
 				// A network generation switch invalidates the cooldown immediately without waiting 60s.
