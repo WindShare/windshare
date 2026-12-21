@@ -25,10 +25,10 @@ const MAIL_SUFFIXES = new Set([
 // of the handle can disambiguate them. They don't establish a bare link.
 const AMBIGUOUS_MAIL_SUFFIXES = new Set(['art', 'live', 'me', 'us'])
 
-// Words like "wow" and "it" are also top-level domains. Only use this
-// weaker evidence for complete suffixes in a possible address.
+// Words like "wow" and "it" are also top-level domains.
 const ROOT_LABELS = new Set(tlds)
-export type MailSuffix = 'known' | 'ambiguous' | 'otherTld' | 'unknown'
+const COUNTRY_CODE = /^[a-z]{2}$/i
+type MailSuffix = 'known' | 'ambiguous' | 'otherTld' | 'unknown'
 
 export function mailSuffixKind(label: string): MailSuffix {
   const suffix = label.toLowerCase()
@@ -36,4 +36,13 @@ export function mailSuffixKind(label: string): MailSuffix {
   if (AMBIGUOUS_MAIL_SUFFIXES.has(suffix)) return 'ambiguous'
   const rootLabel = suffix.slice(suffix.lastIndexOf('.') + 1)
   return ROOT_LABELS.has(rootLabel) ? 'otherTld' : 'unknown'
+}
+
+// A hidden extension can change ".design" to ".designer". Preserve the
+// visible domain, but require a complete word for weak country-code matches
+// such as "Gr" in "Great" or "Su" in "Super".
+export function isVisibleMailSuffix(fragment: string): boolean {
+  const kind = mailSuffixKind(fragment)
+  if (kind === 'otherTld') return !COUNTRY_CODE.test(fragment)
+  return kind !== 'unknown'
 }

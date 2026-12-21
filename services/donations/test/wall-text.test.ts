@@ -116,6 +116,8 @@ describe('public wall text', () => {
     const donations = [
       ['Alice.Dev', 'ASP.NET/C#12', 'published'],
       ['Kudos @WindShare. Wow!', 'Thank you so much @WindShare. Awesome!', 'published'],
+      ['Danke @Max. Super!', 'Gracias @Ana. Genial!', 'published'],
+      ['Bob', 'Thanks for your help — my email is alice @example. design for details.', 'pending_review'],
       ['Bob', 'You can email alice @example. live for help.', 'pending_review'],
       ['My email address alice @example. live for help.', 'Thanks', 'pending_review'],
       ['example.net/qr.png', 'Thanks', 'pending_review'],
@@ -132,6 +134,7 @@ describe('public wall text', () => {
     const visible = [
       { displayName: 'Alice.Dev', message: 'ASP.NET/C#12' },
       { displayName: 'Kudos @WindShare. Wow!', message: 'Thank you so much @WindShare. Awesome!' },
+      { displayName: 'Danke @Max. Super!', message: 'Gracias @Ana. Genial!' },
     ]
     for (const entries of [wall.entries, wall.topSupporters]) {
       expect(entries.map(({ displayName, message }) => ({ displayName, message })))
@@ -237,9 +240,12 @@ describe('contact and link review on the public wall', () => {
       'alice @Example. Museum 谢谢！', 'alice @Example. Museum Thanks!', 'alice @EXAMPLE. FR merci!',
       'thanks @example. net for help.', 'Email: thanks @example. me too!',
       'thanks @example. info', 'Alice @example. Net works!', 'alice @example. edu thanks!',
-      'alice @example. FR!', 'alice @example. Fr.', 'alice @example. ru thanks!', 'alice @example. unusual!',
+      'alice @example. FR!', 'alice @example. Fr.', 'alice @example. ru thanks!',
+      'alice@example.unusual!', 'alice @ example. unusual!', 'Email: alice @example. unusual!',
       'alice @example. us', 'alice @example. us!', 'alice @example. live ❤️', 'alice @example. art',
       'alice @example. us thanks!', 'alice @example. me!', 'alice @example. me for help.',
+      'Thanks, alice @example. live', 'Thanks, alice @example. design',
+      'Thanks — alice @example. us', 'Thanks — alice @example. museum',
     ]) {
       expect(preparePublicSubmission(text, null), text).toMatchObject({ displayName: text, reviewReason: 'pii_detected' })
       expect(preparePublicSubmission(null, text), text).toMatchObject({ message: text, reviewReason: 'pii_detected' })
@@ -263,6 +269,11 @@ describe('contact and link review on the public wall', () => {
       'Thanks for the update, email alex @studio. design for details!',
       'Please email, alice @example. design for details!', 'Email me, use alex @studio. design for details.',
       'Thanks please email alex @studio. design for details.',
+      'Thanks — my email is alice @example. design for details.',
+      'Thanks — email me, use alex @studio. design for details.',
+      'Please email me, use alex @studio. design for details.',
+      'Reach me at alice @example. design for details.',
+      'Thanks — my email is alice @example. unusual for details.',
       'Thanks my email alice @example. museum for inquiries.',
       'Use the email alice @example. photography to reach me.',
       'Thanks for your help my email alice @example. live for help.',
@@ -308,6 +319,8 @@ describe('contact and link review on the public wall', () => {
       'Thank you so much @WindShare. Awesome!', 'Thanks @Bob. Live long and prosper!',
       'Nice work @Contributors. Fantastic!', 'Love the email feature @Team. Great work.',
       'Gracias @Contributors. Buen trabajo', 'Danke @Bob. Sehr hilfreich.',
+      'Gracias @Ana. Genial!', 'Danke @Max. Super!', 'Awesome @Bob. Thanks!',
+      'I love your email feature @Bob. Great work!', 'alice @example. unusual!',
       'Thanks for email support, nice work @Team. It works!', 'Thank you so much @WindShare. Wow!',
     ]) {
       for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
@@ -320,9 +333,14 @@ describe('contact and link review on the public wall', () => {
   it('treats a reaction after a mention consistently across punctuation and handle length', () => {
     for (const handle of ['Jo', 'Alicia', 'WindShare']) {
       for (const ending of ['', '.', '!', ' ❤️']) {
-        const text = `Nice work @${handle}. Great${ending}`
-        expect(classify(null, text), text).toEqual({ kind: 'published' })
-        expect(classify(text, null), text).toEqual({ kind: 'published' })
+        for (const text of [
+          `Nice work @${handle}. Great${ending}`,
+          `Danke @${handle}. Super${ending}`,
+          `Thank you so much @${handle}. It works great${ending}`,
+        ]) {
+          expect(classify(null, text), text).toEqual({ kind: 'published' })
+          expect(classify(text, null), text).toEqual({ kind: 'published' })
+        }
       }
     }
   })
@@ -540,6 +558,17 @@ describe('contact review at the public display limit', () => {
     }
   })
 
+  it('never uses hidden punctuation, prose or a longer word to dismiss a visible mailbox', () => {
+    for (const shown of [
+      'alice @example. design', 'You can email a @b. design',
+      '。Thanks my email a @b. design', '。Thanks for your help — my email is alice @example. design',
+    ]) {
+      for (const hidden of ['', '!', ' for details.', 'er for details.']) {
+        expectWallCut(shown, hidden, 'pii_detected')
+      }
+    }
+  })
+
   it('preserves the distinction between replies and addresses at every display cutoff', () => {
     for (const [context, text, reviewReason] of [
       ['', 'Kudos @Bob. Great work!', null],
@@ -552,8 +581,13 @@ describe('contact review at the public display limit', () => {
       ['', 'alice @example. live', 'pii_detected'],
       ['', 'alice @example. live for help!', 'pii_detected'],
       ['', 'alice @example. design for details.', 'pii_detected'],
+      ['Thanks for your help, ', 'alice @example. live for help.', 'pii_detected'],
+      ['Thanks for your help — ', 'alice @example. design for details.', 'pii_detected'],
       ['Thanks please email ', 'alice @example. museum for details.', 'pii_detected'],
       ['', 'Nice work @WindShare. Great.', null],
+      ['', 'Danke @Max. Super!', null],
+      ['', 'Love the email feature @Team. Great work.', null],
+      ['Thanks for your help — email me, use ', 'alex @studio. design for details.', 'pii_detected'],
       ['', 'alice @example. Cloud.', 'pii_detected'],
       ['', 'alice @example. com @Bob. Great work!', 'pii_detected'],
       ['Email me at ', 'alice @example. live for help.', 'pii_detected'],
