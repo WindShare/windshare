@@ -4,6 +4,7 @@ import {
   MAX_MESSAGE_CODEPOINTS,
   MIN_PUBLIC_USD_MINOR,
   defaultDonationConfig,
+  type PublicWallResponse,
   type WallSubmission,
 } from '../src/model'
 import { sanitizeAndTruncatePlainText } from '../src/sanitize'
@@ -65,7 +66,9 @@ describe('public wall text', () => {
   it('publishes ambiguous names and paths without inferring intent from software conventions', () => {
     for (const text of [
       'Node.js / Vue.js', 'John.Doe', 'WindShare v1.0', 'README.md', 'Alice.Dev', 'Artist.me',
-      'ASP.NET/React+C#12', 'Socket.IO/Node.js', 'WindShare.app？Mac 也能用吗',
+      'ASP.NET/C#12', 'ASP.NET/React+C#12', 'Socket.IO/Node.js', 'WindShare.app？Mac 也能用吗',
+      'Node.js/logo.png', '/Apps/WindShare.app/icon.png', 'example.net/qr.png.txt',
+      'example.net/login#invited', 'example.net/post#intro', 'Alice.Dev #invite',
       '/Applications/WindShare.app/Contents/MacOS', 'example.net', 'example.app/download',
       'example.net/api#12', 'example.dev/theme/app.css', 'example.io/report.pdfx',
       'example.net/docs/Node.js', 'Socket.IO/HTML', 'example.dev/index.htmlx',
@@ -81,6 +84,9 @@ describe('public wall text', () => {
       'promo.example.dev', 'example.io:8080', 'Alice.Dev?ref=test', 'Ａｌｉｃｅ．Ｄｅｖ？ref=wall',
       'example.io/report.pdf', 'example.net/install.zip', 'Alice.Dev/files/Win.ZIP#v2',
       'example.io/index.html', 'example.dev/invite.html', 'example.app/page.HTM#news',
+      'example.net/qr.png', 'example.io/pic.JPG', 'example.app/a/logo.svg', 'example.dev/home.php',
+      '扫码：ｅｘａｍｐｌｅ．ｎｅｔ／ｑｒ．ｐｎｇ。', 'example.me/promo.webp?v2',
+      'example.net/login#invite', 'example.io#INVITE', 'example.dev/chat#invite/code',
       '下载 example.app/bin/tool.dmg。', 'example.me/更新/说明.pdf', 'example.ai/install.zip',
       'ASP.NET/React+C#12?ref=wall', 'ASP.NET/C# 和 example.com', 'Socket.IO/React t.me/channel',
     ]) {
@@ -93,6 +99,27 @@ describe('public wall text', () => {
     expect(classify(null, 'ASP.NET/C# 13812345678')).toEqual(contact)
     const prefix = 'ASP.NET/C#'.padEnd(MAX_MESSAGE_CODEPOINTS - 5, '谢')
     expect(classify(null, prefix + 'bob@example.org')).toEqual(contact)
+  })
+
+  it('keeps image and invitation links out of recent donations and top supporters after settlement', () => {
+    const { store, db } = createInMemoryWallStoreWithDb()
+    const now = 1_760_000_000
+    const donations = [
+      ['Alice.Dev', 'ASP.NET/C#12', 'published'],
+      ['example.net/qr.png', 'Thanks', 'pending_review'],
+      ['Bob', 'example.net/login#invite', 'pending_review'],
+    ] as const
+    for (const [index, [name, remark, visibility]] of donations.entries()) {
+      const input = toAfdianCommitInput({
+        outTradeNo: String(index), userId: 'donor', status: 2, totalAmount: '10.00', remark, donatedAt: now,
+      }, { amountMinor: 1000, currency: 'CNY', minorDigits: 2, knownCurrency: true }, name)
+      expect(store.commitDonation(input, now).record.visibility.kind).toBe(visibility)
+    }
+    const wall = JSON.parse(createWallStoreFromDb(db).getPublicWallSnapshot().json) as PublicWallResponse
+    db.close()
+    const visible = [{ displayName: 'Alice.Dev', message: 'ASP.NET/C#12' }]
+    expect(wall.entries).toMatchObject(visible)
+    expect(wall.topSupporters).toMatchObject(visible)
   })
 
   it('preserves phone boundaries before compatibility normalization and detects full-width contacts', () => {
