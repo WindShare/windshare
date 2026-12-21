@@ -3,8 +3,10 @@ package gateway
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
@@ -26,10 +28,11 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
+	option := []byte{4, 192, 168, 1, 9}
 	discovery := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
 		once.Do(func() { close(started) })
 		<-release
-		return DHCPOptions{V4: []byte{4, 192, 168, 1, 9}}, nil
+		return DHCPOptions{V4: option}, nil
 	}})
 	defer discovery.Close()
 	observer := networkstate.Observer{}
@@ -78,10 +81,9 @@ func TestDiscoveryAsyncCacheAndMappedAuthority(t *testing.T) {
 	if err = client.Delete(context.Background(), request(), r.Lease{}); err == nil {
 		t.Fatal("bad token")
 	}
-	cached := discovery.lookup(client.key, client.address)
-	cached.V4[0] = 0
-	if discovery.lookup(client.key, client.address).V4[0] != 4 {
-		t.Fatal("mutable cache")
+	option[0] = 0
+	if _, err := client.Create(t.Context(), request()); err != nil || used[4].String() != "192.168.1.9" {
+		t.Fatal("platform buffer mutated cached servers", used, err)
 	}
 }
 func TestDiscoveryRetirementAndWorkerBound(t *testing.T) {
@@ -126,32 +128,27 @@ func TestDiscoveryRetirementAndWorkerBound(t *testing.T) {
 		t.Fatal("stale generation published DHCP")
 	default:
 	}
-	if options := discovery.lookup(first.key, first.address); len(options.V4) != 0 {
+	if options := discovery.lookup(first.key, first.address); len(options.v4) != 0 {
 		t.Fatal("closed discovery")
 	}
 }
-func TestDiscoveryUnavailableDoesNotNotifyAndIPv6Grouping(t *testing.T) {
-	done := make(chan struct{})
-	discovery := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
-		defer close(done)
-		return DHCPOptions{}, r.ErrUnavailable
-	}})
-	observer := networkstate.Observer{}
-	client := discovery.Gateways(discoverySnapshot(&observer, 0), nil)[0].(*discoveredPCP)
-	_ = discovery.lookup(client.key, client.address)
-	<-done
-	discovery.Close()
-	select {
-	case <-discovery.Changes():
-		t.Fatal("unavailable created catalog change")
-	default:
-	}
+func TestDiscoveryUnavailableDoesNotNotify(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
+			return DHCPOptions{}, r.ErrUnavailable
+		}})
+		defer d.Close()
+		client := d.Gateways(discoverySnapshot(&networkstate.Observer{}, 0), nil)[0].(*discoveredPCP)
+		d.lookup(client.key, client.address)
+		synctest.Wait()
+		select {
+		case <-d.Changes():
+			t.Fatal("unavailable created catalog change")
+		default:
+		}
+	})
 	if NewDiscovery(nil) == nil {
 		t.Fatal("default source")
-	}
-	copied := cloneDHCP(DHCPOptions{V6: [][]byte{{1, 2}}})
-	if len(copied.V6) != 1 {
-		t.Fatal("copy")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -174,156 +171,173 @@ func dualStackDiscoverySnapshot(observer *networkstate.Observer) networkstate.Sn
 	return snapshot
 }
 
+func TestDiscoveryCoalescesOnlyChangedNetworks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		observer := networkstate.Observer{}
+		var state networkstate.State
+		for _, index := range []int{7, 8, 9} {
+			ip := netip.AddrFrom4([4]byte{10, 0, byte(index), 1})
+			state.Addresses = append(state.Addresses, networkstate.Address{IP: ip.Next(), InterfaceIndex: index})
+			state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: index, Family: 4, Gateway: ip})
+		}
+		snapshot, _ := observer.Observe(state, time.Now())
+		d := NewDiscovery(fakeDHCPSource{acquire: func(_ context.Context, address networkstate.Address) (DHCPOptions, error) {
+			// The third interface re-advertises its existing default router.
+			return DHCPOptions{V4: []byte{4, 10, 0, 9, 1}}, nil
+		}})
+		defer d.Close()
+		for _, gw := range d.Gateways(snapshot, nil) {
+			if p, ok := gw.(*discoveredPCP); ok {
+				d.lookup(p.key, p.address)
+				synctest.Wait()
+			}
+		}
+		var want []r.GatewayNetwork
+		for _, route := range state.Routes[:2] {
+			want = append(want, r.NewGatewayNetwork(snapshot.GenerationID(), EgressID(route.InterfaceIndex), route.Gateway))
+		}
+		select {
+		case got := <-d.Changes():
+			if !slices.Equal(got, want) {
+				t.Fatalf("networks = %v, want %v", got, want)
+			}
+		default:
+			t.Fatal("lost discovery changes")
+		}
+		// A queued update must be retired even when the interface is reused.
+		state.ResumeSequence++
+		next, _ := observer.Observe(state, time.Now())
+		client := d.Gateways(next, nil)[0].(*discoveredPCP)
+		d.lookup(client.key, client.address)
+		synctest.Wait()
+		state.ResumeSequence++
+		next, _ = observer.Observe(state, time.Now())
+		d.Gateways(next, nil)
+		select {
+		case <-d.Changes():
+			t.Fatal("retired catalog change survived a network switch")
+		default:
+		}
+	})
+}
+
 func TestDiscoveryCrossFamilyDHCPFallback(t *testing.T) {
-	v6Server := netip.MustParseAddr("2001:4860::1").As16()
-	mappedV4Server := netip.MustParseAddr("192.168.1.9").As16()
-
-	v4Req := request()
-	v6Req := request()
-	v6Req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
-
-	t.Run("ipv4_falls_back_when_dhcpv6_has_only_ipv6_servers", func(t *testing.T) {
-		discovery := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
-			return DHCPOptions{V6: [][]byte{v6Server[:]}}, nil
-		}})
-		defer discovery.Close()
-
-		observer := networkstate.Observer{}
-		gateways := discovery.Gateways(dualStackDiscoverySnapshot(&observer), nil)
-		var v4Client, v6Client *discoveredPCP
-		for _, gw := range gateways {
-			client, ok := gw.(*discoveredPCP)
-			if !ok {
-				continue
+	v6 := netip.MustParseAddr("2001:4860::1").As16()
+	mapped := netip.MustParseAddr("192.168.1.9").As16()
+	for _, tc := range []struct {
+		name           string
+		options        DHCPOptions
+		wantV4, wantV6 string
+		failV4         bool
+	}{
+		{"native IPv6", DHCPOptions{V6: [][]byte{v6[:]}}, "192.168.1.1", "2001:4860::1", false},
+		{"mapped IPv4", DHCPOptions{V6: [][]byte{mapped[:]}}, "192.168.1.9", "fe80::1%7", false},
+		{"same-family failure", DHCPOptions{V4: []byte{4, 192, 168, 1, 9}}, "192.168.1.9", "fe80::1%7", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, clients := dualStackGateways(t, tc.options)
+			v4 := clients[0].(*discoveredPCP)
+			v6 := clients[3].(*discoveredPCP)
+			d.lookup(v4.key, v4.address)
+			select {
+			case <-d.Changes():
+			case <-time.After(time.Second):
+				t.Fatal("cache completion not observed")
 			}
-			if client.fallback.Server.Addr().Is4() {
-				v4Client = client
-			} else {
-				v6Client = client
-			}
-		}
-		if v4Client == nil || v6Client == nil {
-			t.Fatalf("missing dual-stack PCP clients: v4=%v v6=%v", v4Client, v6Client)
-		}
+			checkPCPServer(t, v4, request(), tc.wantV4, tc.failV4)
+			req := request()
+			req.Endpoint.Local = netip.MustParseAddrPort("[2606:4700::1]:4000")
+			checkPCPServer(t, v6, req, tc.wantV6, false)
+		})
+	}
+}
 
-		// Prime the async DHCP cache and wait for it to populate.
-		_ = discovery.lookup(v4Client.key, v4Client.address)
-		select {
-		case <-discovery.Changes():
-		case <-time.After(time.Second):
-			t.Fatal("cache completion not observed")
-		}
+func dualStackGateways(t *testing.T, options DHCPOptions) (*Discovery, []r.Gateway) {
+	t.Helper()
+	d := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
+		return options, nil
+	}})
+	t.Cleanup(d.Close)
+	return d, d.Gateways(dualStackDiscoverySnapshot(&networkstate.Observer{}), nil)
+}
 
-		var v4Used []netip.Addr
-		v4Client.fallback.Exchange = func(_ context.Context, _ netip.Addr, server netip.AddrPort, body []byte) ([]byte, error) {
-			v4Used = append(v4Used, server.Addr())
-			return pcpResponse(body), nil
-		}
-		if _, err := v4Client.Create(context.Background(), v4Req); err != nil {
-			t.Fatalf("IPv4 Create failed when DHCPv6 had only IPv6 servers: %v", err)
-		}
-		if len(v4Used) != 1 || v4Used[0].String() != "192.168.1.1" {
-			t.Fatalf("IPv4 servers tried = %v, want [192.168.1.1]", v4Used)
-		}
-
-		var v6Used []netip.Addr
-		v6Client.fallback.Exchange = func(_ context.Context, _ netip.Addr, server netip.AddrPort, body []byte) ([]byte, error) {
-			v6Used = append(v6Used, server.Addr())
-			response := pcpResponse(body)
-			ip := v6Req.Endpoint.Local.Addr().As16()
-			copy(response[44:60], ip[:])
-			return response, nil
-		}
-		if _, err := v6Client.Create(context.Background(), v6Req); err != nil {
-			t.Fatalf("IPv6 Create failed: %v", err)
-		}
-		if len(v6Used) != 1 || v6Used[0].String() != "2001:4860::1" {
-			t.Fatalf("IPv6 servers tried = %v, want [2001:4860::1]", v6Used)
-		}
-	})
-
-	t.Run("ipv6_falls_back_when_dhcpv6_has_only_ipv4_mapped_servers", func(t *testing.T) {
-		discovery := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
-			return DHCPOptions{V6: [][]byte{mappedV4Server[:]}}, nil
-		}})
-		defer discovery.Close()
-
-		observer := networkstate.Observer{}
-		gateways := discovery.Gateways(dualStackDiscoverySnapshot(&observer), nil)
-		var v4Client, v6Client *discoveredPCP
-		for _, gw := range gateways {
-			client, ok := gw.(*discoveredPCP)
-			if !ok {
-				continue
-			}
-			if client.fallback.Server.Addr().Is4() {
-				v4Client = client
-			} else {
-				v6Client = client
-			}
-		}
-
-		_ = discovery.lookup(v4Client.key, v4Client.address)
-		select {
-		case <-discovery.Changes():
-		case <-time.After(time.Second):
-			t.Fatal("cache completion not observed")
-		}
-
-		var v6Used []netip.Addr
-		v6Client.fallback.Exchange = func(_ context.Context, _ netip.Addr, server netip.AddrPort, body []byte) ([]byte, error) {
-			v6Used = append(v6Used, server.Addr())
-			response := pcpResponse(body)
-			ip := v6Req.Endpoint.Local.Addr().As16()
-			copy(response[44:60], ip[:])
-			return response, nil
-		}
-		if _, err := v6Client.Create(context.Background(), v6Req); err != nil {
-			t.Fatalf("IPv6 Create failed when DHCPv6 had only IPv4-mapped servers: %v", err)
-		}
-		if len(v6Used) != 1 || v6Used[0].String() != "fe80::1%7" {
-			t.Fatalf("IPv6 servers tried = %v, want [fe80::1%%7]", v6Used)
-		}
-
-		// IPv4 still honors the unmapped IPv4-mapped DHCPv6 server over default router.
-		var v4Used []netip.Addr
-		v4Client.fallback.Exchange = func(_ context.Context, _ netip.Addr, server netip.AddrPort, body []byte) ([]byte, error) {
-			v4Used = append(v4Used, server.Addr())
-			return pcpResponse(body), nil
-		}
-		if _, err := v4Client.Create(context.Background(), v4Req); err != nil {
-			t.Fatalf("IPv4 Create failed: %v", err)
-		}
-		if len(v4Used) != 1 || v4Used[0].String() != "192.168.1.9" {
-			t.Fatalf("IPv4 servers tried = %v, want [192.168.1.9]", v4Used)
-		}
-	})
-
-	t.Run("same_family_dhcp_failure_does_not_fall_back_to_default_router", func(t *testing.T) {
-		discovery := NewDiscovery(fakeDHCPSource{acquire: func(context.Context, networkstate.Address) (DHCPOptions, error) {
-			return DHCPOptions{V4: []byte{4, 192, 168, 1, 9}}, nil
-		}})
-		defer discovery.Close()
-
-		observer := networkstate.Observer{}
-		client := discovery.Gateways(dualStackDiscoverySnapshot(&observer), nil)[0].(*discoveredPCP)
-		_ = discovery.lookup(client.key, client.address)
-		select {
-		case <-discovery.Changes():
-		case <-time.After(time.Second):
-			t.Fatal("cache completion not observed")
-		}
-
-		var used []netip.Addr
-		client.fallback.Exchange = func(_ context.Context, _ netip.Addr, server netip.AddrPort, _ []byte) ([]byte, error) {
-			used = append(used, server.Addr())
+func checkPCPServer(t *testing.T, client *discoveredPCP, req r.Request, want string, fail bool) {
+	t.Helper()
+	var used []netip.Addr
+	client.fallback.Exchange = func(_ context.Context, local netip.Addr, server netip.AddrPort, body []byte) ([]byte, error) {
+		used = append(used, server.Addr())
+		if fail {
 			return nil, r.ErrUnavailable
 		}
-		if _, err := client.Create(context.Background(), v4Req); err == nil {
-			t.Fatal("expected failure when DHCP-provided same-family server is unavailable")
+		response := pcpResponse(body)
+		if local.Is6() {
+			ip := local.As16()
+			copy(response[44:60], ip[:])
 		}
-		if len(used) != 1 || used[0].String() != "192.168.1.9" {
-			t.Fatalf("servers tried = %v, want [192.168.1.9]", used)
-		}
-	})
+		return response, nil
+	}
+	_, err := client.Create(t.Context(), req)
+	if (err != nil) != fail || !slices.Equal(used, []netip.Addr{netip.MustParseAddr(want)}) {
+		t.Fatalf("servers = %v, err = %v, want only %s, failure = %t", used, err, want, fail)
+	}
+}
+
+func TestDiscoveryChangeDuringDefaultRouterProbe(t *testing.T) {
+	v6 := netip.MustParseAddr("2001:4860::1").As16()
+	mapped := netip.MustParseAddr("192.168.1.9").As16()
+	for _, tc := range []struct {
+		name   string
+		option []byte
+		want   []string
+	}{
+		{"other family keeps fallback progress", v6[:], []string{"192.168.1.1", "NAT-PMP"}},
+		{"new IPv4 server gets a chance", mapped[:], []string{"192.168.1.1", "192.168.1.9", "NAT-PMP"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d, gateways := dualStackGateways(t, DHCPOptions{V6: [][]byte{tc.option}})
+				a := r.New(r.Config{Gateways: gateways[:2]})
+				defer a.Close(t.Context())
+				var attempts []string
+				gateways[0].(*discoveredPCP).fallback.Exchange = func(ctx context.Context, _ netip.Addr, server netip.AddrPort, _ []byte) ([]byte, error) {
+					attempts = append(attempts, server.Addr().String())
+					if len(attempts) == 1 {
+						// Deliver the catalog change while the first attempt is still live.
+						select {
+						case changed := <-d.Changes():
+							a.RefreshUnavailable(changed)
+						case <-ctx.Done():
+							t.Error("missing discovery change")
+						}
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				gateways[1].(*NATPMP).Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+					if len(body) == 2 {
+						attempts = append(attempts, "NAT-PMP")
+					}
+					return pmpResponse(body), nil
+				}
+				if err := a.SetDemand(r.Demand{ID: "download", Endpoint: request().Endpoint, Content: true, Until: time.Now().Add(r.DefaultDemandTTL)}); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+				time.Sleep(r.DefaultHeadStart)
+				start := time.Now()
+				for range len(tc.want) {
+					if !a.Reconcile(t.Context(), nil).FallbackPending {
+						break
+					}
+				}
+				if !slices.Equal(attempts, tc.want) || len(a.Facts()) != 1 {
+					t.Fatalf("attempts = %v, want %v and a usable lease", attempts, tc.want)
+				}
+				wantDelay := time.Duration(len(tc.want)-1) * r.DefaultOperationTimeout
+				if elapsed := time.Since(start); elapsed != wantDelay {
+					t.Fatalf("NAT-PMP fallback after %s, want %s", elapsed, wantDelay)
+				}
+			})
+		})
+	}
 }

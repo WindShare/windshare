@@ -291,15 +291,10 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 func (n *NativePeerConnectivity) Maintain(ctx context.Context) {
 	_, _ = n.snapshot(ctx)
 	n.refreshDemands()
-	n.mu.Lock()
-	authority := n.config.Reachability
-	n.mu.Unlock()
-	if authority != nil {
-		select {
-		case <-n.config.Discovery.Changes():
-			authority.RefreshUnavailable()
-		default:
-		}
+	select {
+	case changed := <-n.config.Discovery.Changes():
+		n.refreshUnavailable(changed)
+	default:
 	}
 	n.reconcileReachability(ctx)
 }
@@ -324,12 +319,12 @@ func (n *NativePeerConnectivity) refreshDemands() bool {
 	return active
 }
 
-func (n *NativePeerConnectivity) refreshUnavailable() {
+func (n *NativePeerConnectivity) refreshUnavailable(changed []reachability.GatewayNetwork) {
 	n.mu.Lock()
 	authority := n.config.Reachability
 	n.mu.Unlock()
 	if authority != nil {
-		authority.RefreshUnavailable()
+		authority.RefreshUnavailable(changed)
 	}
 }
 

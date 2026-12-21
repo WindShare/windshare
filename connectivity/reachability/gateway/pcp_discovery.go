@@ -17,11 +17,10 @@ type PCPServer struct {
 	Addresses []netip.Addr
 }
 type PCPDiscovery struct {
-	Configured     []PCPServer
-	DHCPv4         []byte
-	DHCPv6         [][]byte
-	DefaultRouters []netip.Addr
-	Egress         string
+	Configured []PCPServer
+	DHCPv4     []byte
+	DHCPv6     [][]byte
+	Egress     string
 }
 
 func DiscoverPCP(input PCPDiscovery) ([]PCPServer, error) {
@@ -50,18 +49,80 @@ func DiscoverPCP(input PCPDiscovery) ([]PCPServer, error) {
 			result = append(result, group)
 		}
 	}
-	if len(result) == 0 {
-		for _, router := range input.DefaultRouters {
-			if validServer(router) {
-				result = append(result, PCPServer{Egress: input.Egress, Addresses: []netip.Addr{router}})
-			}
-		}
-	}
 	if len(result) > MaxPCPServers {
 		return nil, r.ErrCapacity
 	}
 	return result, nil
 }
+
+// A DHCPv6 option can include IPv4-mapped addresses alongside native IPv6.
+// Partition after validation and unmapping so limits apply to the original
+// logical servers, and each family keeps the order and boundaries of its groups.
+type pcpCatalog struct {
+	v4, v6 []PCPServer
+}
+
+func (options DHCPOptions) catalog(egress string) (pcpCatalog, error) {
+	servers, err := DiscoverPCP(PCPDiscovery{Egress: egress, DHCPv4: options.V4, DHCPv6: options.V6})
+	if err != nil {
+		return pcpCatalog{}, err
+	}
+	var catalog pcpCatalog
+	for _, server := range servers {
+		catalog.add(server)
+	}
+	return catalog, nil
+}
+
+func (c *pcpCatalog) add(server PCPServer) {
+	v4 := PCPServer{Egress: server.Egress}
+	v6 := PCPServer{Egress: server.Egress}
+	for _, address := range server.Addresses {
+		if address.Is4() {
+			v4.Addresses = append(v4.Addresses, address)
+		} else {
+			v6.Addresses = append(v6.Addresses, address)
+		}
+	}
+	if len(v4.Addresses) > 0 {
+		c.v4 = append(c.v4, v4)
+	}
+	if len(v6.Addresses) > 0 {
+		c.v6 = append(c.v6, v6)
+	}
+}
+
+func (c pcpCatalog) forFamily(address netip.Addr) []PCPServer {
+	if address.Is4() {
+		return c.v4
+	}
+	return c.v6
+}
+
+func (c pcpCatalog) replaces(router netip.Addr) bool {
+	if !router.IsValid() || router.IsUnspecified() {
+		return false
+	}
+	for _, server := range c.forFamily(router) {
+		for _, address := range server.Addresses {
+			if address != router {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c pcpCatalog) forRoute(router netip.Addr, egress string) []PCPServer {
+	servers := c.forFamily(router)
+	// Only absence authorizes fallback. Failure of a provisioned server
+	// must not silently switch to a router outside that configuration.
+	if len(servers) > 0 || !validServer(router) {
+		return servers
+	}
+	return []PCPServer{{Egress: egress, Addresses: []netip.Addr{router}}}
+}
+
 func validServer(address netip.Addr) bool {
 	return address.IsValid() && !address.IsUnspecified() && !address.IsMulticast() && !address.IsLoopback()
 }
