@@ -4,6 +4,7 @@ import { unstable_readConfig } from 'wrangler'
 import { BURST_SECONDS } from '../src/edge-admission'
 import type { DonationsEnv, FetchLike } from '../src/env'
 import { handleWorkerFetch } from '../src/router'
+import { computeNowPaymentsSignature } from '../src/verify'
 import {
   createInMemoryWallStoreWithDb,
   createUnreachableSuperShareNamespace,
@@ -30,7 +31,7 @@ function setup(overrides?: Partial<DonationsEnv>) {
   }
   const fetchFn = vi.fn<FetchLike>()
   const deps = { fetchFn, nowSec: () => NOW }
-  const submit = (sourceIp = '203.0.113.10') => handleWorkerFetch(
+  const submit = (sourceIp = '203.0.113.10', message = 'A private note') => handleWorkerFetch(
     new Request(API + '/v1/donations/crypto-intents', {
       method: 'POST',
       headers: {
@@ -38,12 +39,12 @@ function setup(overrides?: Partial<DonationsEnv>) {
         'Content-Type': 'application/json',
         'CF-Connecting-IP': sourceIp,
       },
-      body: JSON.stringify({ amountUsd: '25', displayName: 'Donor Name', message: 'A private note' }),
+      body: JSON.stringify({ amountUsd: '25', displayName: 'Donor Name', message }),
     }),
     env,
     deps,
   )
-  return { fetchFn, submit, db, store, onCall }
+  return { fetchFn, submit, db, store, onCall, env, deps }
 }
 
 afterEach(() => vi.restoreAllMocks())
@@ -69,6 +70,40 @@ describe('hosted crypto checkout admission and observability', () => {
       { event: 'donation.crypto_invoice_created', intent_id: body.intentId },
     ])
     expect(JSON.stringify(events)).not.toMatch(/Donor Name|A private note|mock-api-secret|mock-ipn-secret/)
+    db.close()
+  })
+
+  it.each([
+    { type: 'phone', raw: '13812345678\u200B9', stored: '138123456789' },
+    { type: 'email', raw: 'Email me directly at alice @example. live for help.' },
+    { type: 'email with an unlisted suffix', raw: 'You can email alice @example. unusual!' },
+    { type: 'email after thanks', raw: 'Thanks for your help please email alex @studio. design for details.' },
+    { type: 'email after a comma', raw: 'Thanks for your help — email me, use alex @studio. design for details.' },
+  ])('retains $type evidence through invoice settlement without storing discarded controls', async ({ raw, stored = raw }) => {
+    const { fetchFn, submit, env, deps, db, store } = setup()
+    const before = store.getPublicWallSnapshot()
+    fetchFn.mockResolvedValueOnce(Response.json({ invoice_url: 'https://nowpayments.io/payment/?iid=test' }))
+    const checkout = await submit('203.0.113.10', raw)
+    expect(checkout.status).toBe(201)
+    const { intentId } = await checkout.json() as { intentId: string }
+    expect(db.prepare('SELECT message FROM crypto_intents WHERE intent_id = ?').get(intentId)?.message)
+      .toBe(stored)
+    expect(store.getCryptoIntent(intentId, NOW)?.reviewReason).toBe('pii_detected')
+
+    const payment = { payment_id: 555004, payment_status: 'finished', order_id: intentId, price_amount: 25, price_currency: 'usd' }
+    const settlement = await handleWorkerFetch(new Request(API + '/v1/donations/webhooks/nowpayments', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-nowpayments-sig': computeNowPaymentsSignature(payment, 'mock-ipn-secret'),
+      },
+      body: JSON.stringify(payment),
+    }), env, deps)
+    expect(settlement.status).toBe(200)
+    expect(store.listAdminDonations(null).items).toMatchObject([{
+      displayName: 'Donor Name', message: stored, visibility: { kind: 'pending_review', reason: 'pii_detected' },
+    }])
+    expect(store.getPublicWallSnapshot()).toEqual(before)
     db.close()
   })
 

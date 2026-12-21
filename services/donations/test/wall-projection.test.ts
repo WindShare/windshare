@@ -150,12 +150,14 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     expect(updatedWall.topSupporters.some(e => e.id === whale.record.id)).toBe(false)
   })
 
-  // Each old rule merged a pair of names. The missing winner must come from the donation history.
+  // A newly eligible winner can only be recovered from the full donation history.
   it.each([
-    { first: '👩‍💻', second: '👩💻', fingerprint: 'proj-v1-3935bd84521ceecd' }, // v2
-    { first: '阿明²', second: '阿明2', fingerprint: 'proj-v1-a3ed7815b2cb454b' }, // v3
-    { first: '葛\u{E0100}野', second: '葛\u{E0101}野', fingerprint: 'proj-v1-172d6a5fb9e88a6d' }, // v4
-  ])('keeps $first and $second distinct on writes and rebuilds', ({ first, second, fingerprint }) => {
+    { change: 'split', first: '👩‍💻', second: '👩💻', fingerprint: 'proj-v1-3935bd84521ceecd' }, // v2
+    { change: 'split', first: '阿明²', second: '阿明2', fingerprint: 'proj-v1-a3ed7815b2cb454b' }, // v3
+    { change: 'merge', first: '葛\u{E0100}野', second: '葛\u{E0101}野', fingerprint: 'proj-v1-217173510d636dac' }, // v5
+    { change: 'merge', first: '阿明', second: '阿明\u{E01EF}', fingerprint: 'proj-v1-51e5a0ba5a2fa23d' }, // v6
+  ])('applies the $change of $first and $second on writes and rebuilds', ({ change, first, second, fingerprint }) => {
+    const [previousThird, expectedThird] = change === 'split' ? ['Carol', second] : [second, 'Carol']
     const { store, db } = createInMemoryWallStoreWithDb()
     const donations = [
       ['Alice', '第一次支持 👩‍💻'],
@@ -180,10 +182,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     const incremental = store.getPublicWallSnapshot()
     const wall = JSON.parse(incremental.json) as PublicWallResponse
     expect(wall.entries.map(({ displayName, message }) => [displayName, message])).toEqual(donations.toReversed())
-    expect(wall.topSupporters.map(entry => entry.displayName)).toEqual(['Alice', first, second])
+    expect(wall.topSupporters.map(entry => entry.displayName)).toEqual(['Alice', first, expectedThird])
 
     const previousWinners = wall.entries.toReversed().filter(entry =>
-      entry.displayName === 'Alice' || entry.displayName === first || entry.displayName === 'Carol',
+      entry.displayName === 'Alice' || entry.displayName === first || entry.displayName === previousThird,
     )
     const previousJson = JSON.stringify({ ...wall, topSupporters: previousWinners })
     const previousEtag = computePublicWallEtag(wall.version, previousJson)

@@ -23,10 +23,11 @@ import {
   logRequestSourceRejected,
   summarizeStorageError,
 } from '../log'
-import { MAX_DISPLAY_NAME_CODEPOINTS, MAX_MESSAGE_CODEPOINTS, type CryptoCheckoutIntent } from '../model'
+import type { CryptoCheckoutIntent } from '../model'
 import { createNowPaymentsInvoice } from '../providers'
-import { formatUsdMinorForInvoice, parseCryptoUsdAmount, parseOptionalBoundedText } from '../sanitize'
+import { formatUsdMinorForInvoice, parseCryptoUsdAmount } from '../sanitize'
 import { requestSource } from '../source'
+import { prepareCheckoutSubmission } from '../wall/review'
 import type { CreateIntentResult } from '../wall-store'
 
 const PREFLIGHT_MAX_AGE_SECONDS = '600'
@@ -79,15 +80,9 @@ async function readCheckout(request: Request, cors: Record<string, string>) {
     return jsonResponse({ error: 'invalid_amount' }, 400, cors)
   }
 
-  // Before checkout the donor can still correct the text. Never persist a clipped
-  // contact that would lose its review signal by the time payment is confirmed.
-  const displayName = parseOptionalBoundedText(parsed.displayName, MAX_DISPLAY_NAME_CODEPOINTS)
-  const message = parseOptionalBoundedText(parsed.message, MAX_MESSAGE_CODEPOINTS)
-  if (!displayName.ok || !message.ok) {
-    return jsonResponse({ error: 'invalid_wall_text' }, 400, cors)
-  }
-
-  return { requestedUsdMinor, displayName: displayName.value, message: message.value }
+  const submission = prepareCheckoutSubmission(parsed.displayName, parsed.message)
+  if (submission === null) return jsonResponse({ error: 'invalid_wall_text' }, 400, cors)
+  return { requestedUsdMinor, submission }
 }
 
 export function handleCryptoIntentPreflight(request: Request, env: DonationsEnv): Response {
@@ -144,8 +139,7 @@ export async function handleCreateCryptoIntent(
   try {
     created = await getDonationWallStub(env).createCryptoIntent({
       source: source.key,
-      displayName: form.displayName,
-      message: form.message,
+      submission: form.submission,
       requestedUsdMinor: form.requestedUsdMinor,
       returnOrigin: origin,
       nowSec,

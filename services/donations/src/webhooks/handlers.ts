@@ -27,7 +27,7 @@ import {
   queryAfdianOrders,
 } from '../providers'
 import { parseFixedPointAmount, type ParsedMoney } from '../sanitize'
-import { preparePublicSubmission } from '../wall/review'
+import { preparePublicSubmission, restoreCheckoutSubmission } from '../wall/review'
 import {
   constantTimeEqual,
   isSupportedKofiType,
@@ -425,7 +425,7 @@ export async function handleNowPaymentsWebhook(
     {
       provider: 'nowpayments',
       externalId: ipn.paymentId,
-      submission: preparePublicSubmission(intent?.displayName ?? null, intent?.message ?? null),
+      submission: restoreCheckoutSubmission(intent),
       amountMinor: money.amountMinor,
       currency: money.currency,
       minorDigits: money.minorDigits,

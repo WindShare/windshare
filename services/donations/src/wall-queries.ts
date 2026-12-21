@@ -49,6 +49,7 @@ export const WALL_SCHEMA_STATEMENTS: readonly string[] = [
     intent_id TEXT PRIMARY KEY,
     display_name TEXT,
     message TEXT,
+    review_reason TEXT,
     requested_usd_minor INTEGER NOT NULL,
     return_origin TEXT NOT NULL,
     created_at INTEGER NOT NULL,
@@ -169,10 +170,15 @@ export const INSERT_MANUAL_IDEMPOTENCY_SQL = `INSERT INTO manual_donation_idempo
 ) VALUES (?, ?, ?, ?)`
 
 export function rowToCryptoIntent(row: Record<string, unknown>): CryptoCheckoutIntent {
+  const reviewReason = row.review_reason
+  if (reviewReason !== null && reviewReason !== 'pii_detected' && reviewReason !== 'url_detected') {
+    throw new Error('Invalid checkout review reason')
+  }
   return {
     intentId: String(row.intent_id),
     displayName: row.display_name === null ? null : String(row.display_name),
     message: row.message === null ? null : String(row.message),
+    reviewReason,
     requestedUsdMinor: Number(row.requested_usd_minor),
     returnOrigin: String(row.return_origin),
     createdAt: Number(row.created_at),

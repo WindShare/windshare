@@ -680,8 +680,7 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
 
     const createdIntent = store.createCryptoIntent({
       source: 'client-crypto',
-      displayName: 'Crypto Donor',
-      message: 'Go!',
+      submission: preparePublicSubmission('Crypto Donor', 'Go!'),
       requestedUsdMinor: 1000,
       returnOrigin: 'https://windshare.cc',
       nowSec: now,

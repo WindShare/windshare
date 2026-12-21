@@ -8,10 +8,12 @@ import {
 const MAX_INFERRED_MINOR_DIGITS = 4
 const ISO_CURRENCY_PATTERN = /^[A-Z]{3}$/
 const DECIMAL_AMOUNT_PATTERN = /^(\d+)(?:\.(\d+))?$/
-// Keep join controls for scripts and emoji while preventing overrides of visual reading order.
-const DISPLAY_CONTROL_PATTERN = /[\p{Bidi_Control}\u00AD\u200B\u2060\uFEFF]/gu
+// A run of discarded controls must not join unrelated digits for review.
+// One zero-width space records the boundary without retaining overrides or NULs.
+const CONTROL_RUN = /[\p{Cc}\p{Bidi_Control}\u00AD\u200B\u2060\uFEFF\u2028\u2029]+/gu
+const LINE_SPACE = /[\r\n\t\u2028\u2029]/u
+const REMOVED_BOUNDARY = '\u200B'
 const VISIBLE_CONTENT_PATTERN = /[^\s\p{Default_Ignorable_Code_Point}]/u
-const COLLAPSIBLE_WHITESPACE_PATTERN = /[\r\n\t\u2028\u2029]+/g
 
 export interface ParsedMoney {
   readonly amountMinor: number
@@ -20,29 +22,18 @@ export interface ParsedMoney {
   readonly knownCurrency: boolean
 }
 
-function isDisallowedControlCode(codePoint: number): boolean {
-  if (codePoint === 0x09 || codePoint === 0x0a || codePoint === 0x0d) return false
-  return (codePoint >= 0x00 && codePoint <= 0x1f) || (codePoint >= 0x7f && codePoint <= 0x9f)
-}
-
-function stripControlChars(value: string): string {
-  let result = ''
-  for (const ch of value) {
-    const codePoint = ch.codePointAt(0)
-    if (codePoint !== undefined && !isDisallowedControlCode(codePoint)) {
-      result += ch
-    }
-  }
-  return result
+function cleanPlainText(raw: string | null | undefined) {
+  if (raw === null || raw === undefined) return null
+  // A line break still separates words when discarded controls surround it.
+  const source = raw.replace(CONTROL_RUN, run => LINE_SPACE.test(run) ? ' ' : REMOVED_BOUNDARY).trim()
+  const unmarked = source.replaceAll(REMOVED_BOUNDARY, '')
+  const full = unmarked.trim()
+  if (!VISIBLE_CONTENT_PATTERN.test(full)) return null
+  return { full, source, leading: unmarked.length - unmarked.trimStart().length }
 }
 
 export function sanitizePlainText(raw: string | null | undefined): string | null {
-  if (raw === null || raw === undefined) return null
-  const sanitized = stripControlChars(raw)
-    .replace(DISPLAY_CONTROL_PATTERN, '')
-    .replace(COLLAPSIBLE_WHITESPACE_PATTERN, ' ')
-    .trim()
-  return VISIBLE_CONTENT_PATTERN.test(sanitized) ? sanitized : null
+  return cleanPlainText(raw)?.full ?? null
 }
 
 // String slicing and Intl.Segmenter use UTF-16 offsets, but the field limits count code points.
@@ -91,6 +82,28 @@ export function truncateForDisplay(sanitized: string | null, maxCodePoints: numb
     excluded = segments.containing(prefix.length)
   }
   return null
+}
+
+// Grapheme clipping applies to the cleaned display. Restore discarded boundaries
+// inside that prefix without charging them against the display budget.
+function sourcePrefix(source: string, end: number): string {
+  for (let i = 0; i < end; i++) {
+    if (source[i] === REMOVED_BOUNDARY) end++
+  }
+  return source.slice(0, end)
+}
+
+export function prepareDisplayField(raw: string | null, maxCodePoints: number) {
+  const cleaned = cleanPlainText(raw)
+  if (cleaned === null) return null
+  const { full, source, leading } = cleaned
+  const visible = truncateForDisplay(full, maxCodePoints)
+  if (visible === null) return { full, visible }
+  let prefix = visible
+  if (source !== full) {
+    prefix = visible === full ? source : sourcePrefix(source, leading + visible.length)
+  }
+  return { full, visible, source, prefix }
 }
 
 export type BoundedTextParseResult =
