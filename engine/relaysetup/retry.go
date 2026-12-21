@@ -127,7 +127,7 @@ func (run *workflow) poll(ctx context.Context, pending *PendingSetup, progress f
 		run.emit(progress, Progress{
 			Stage: stage, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID,
 			RetryAfter: delay, PollingChange: outage.observe(started, now, err, stage, delay),
-			LastApprovalLimit: notices.observe(err),
+			ApprovalLimitNotice: notices.observe(err),
 		})
 		if err := run.dependencies.Wait(ctx, delay); err != nil {
 			return err

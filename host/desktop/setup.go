@@ -307,12 +307,12 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 		a.setup.Step.state = deviceApprovalStep(*progress.Approval)
 	case progress.Stage == relaysetup.StageInstalling:
 		a.setup.Step = SetupStep{state: stepInstalling}
-	case progress.PollingChange != "" || progress.LastApprovalLimit != "":
+	case progress.PollingChange != "" || progress.ApprovalLimitNotice != "":
 		if progress.PollingChange != "" {
 			a.setup.Step.retrying = progress.PollingChange == relaysetup.PollRetrying
 		}
-		if progress.LastApprovalLimit != "" && a.setup.Step.Approval() != nil {
-			a.setup.Step.lastApprovalLimit = progress.LastApprovalLimit
+		if progress.ApprovalLimitNotice != "" && a.setup.Step.Approval() != nil {
+			a.setup.Step.lastApprovalLimit = progress.ApprovalLimitNotice
 		}
 	case progress.Stage != "frontend_saved":
 		return

@@ -60,7 +60,7 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 		approval := &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew, UserCode: "PAIR", VerificationURL: "https://console.example/approve", GuestAvailable: true}
 		report(relaysetup.Progress{Approval: approval})
 		report(relaysetup.Progress{Stage: "temporarily_unavailable", PollingChange: relaysetup.PollRetrying})
-		report(relaysetup.Progress{Stage: "authorization_pending", LastApprovalLimit: relaysetup.ApprovalAccountFull, PollingChange: relaysetup.PollRecovered})
+		report(relaysetup.Progress{Stage: "authorization_pending", ApprovalLimitNotice: relaysetup.ApprovalAccountFull, PollingChange: relaysetup.PollRecovered})
 		if step := app.snapshot().Setup.Step; step.retrying || step.lastApprovalLimit != relaysetup.ApprovalAccountFull {
 			t.Error("approval limit and connection recovery must be visible together", step)
 		}
@@ -72,8 +72,12 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 			t.Error("account lookup lost retry state or approval", step)
 		}
 		report(relaysetup.Progress{Stage: "authorization_pending", PollingChange: relaysetup.PollRecovered})
-		if step := app.snapshot().Setup.Step; step.retrying || step.Kind() != "awaiting_approval" || step.Approval() == nil || *step.Approval() != updated {
-			t.Error("polling replaced a pending user decision", step)
+		recovered := app.snapshot().Setup.Step
+		if recovered.lastApprovalLimit != relaysetup.ApprovalAccountFull {
+			t.Error("connection recovery cleared the last approval limit without a new notice", recovered)
+		}
+		if recovered.retrying || recovered.Kind() != "awaiting_approval" || recovered.Approval() == nil || *recovered.Approval() != updated {
+			t.Error("polling replaced a pending user decision", recovered)
 		}
 		report(relaysetup.Progress{Stage: relaysetup.StageInstalling})
 		report(relaysetup.Progress{Stage: "temporarily_unavailable", PollingChange: relaysetup.PollRetrying})

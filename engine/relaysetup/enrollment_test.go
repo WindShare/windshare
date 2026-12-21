@@ -51,11 +51,11 @@ func TestApprovalLimitKeepsPollingTheSamePairing(t *testing.T) {
 			}
 		})})
 	result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, func(event Progress) {
-		if event.LastApprovalLimit != "" {
+		if event.ApprovalLimitNotice != "" {
 			if event.EnrollmentID != pending.enrollment().ID {
 				t.Fatal("pairing changed while awaiting approval")
 			}
-			notices = append(notices, event.LastApprovalLimit)
+			notices = append(notices, event.ApprovalLimitNotice)
 		}
 	})
 	if err != nil || result.CredentialID != "issued" || waits != len(limits) || !slices.Equal(notices, []ApprovalLimit{ApprovalAccountFull, ApprovalNodeFull}) {

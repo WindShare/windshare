@@ -100,7 +100,9 @@ const (
 )
 
 type Progress struct {
-	LastApprovalLimit                ApprovalLimit
+	// ApprovalLimitNotice reports the first limit in each polling run and any
+	// changes. An empty value means no update, so keep the last limit while waiting.
+	ApprovalLimitNotice              ApprovalLimit
 	PollingChange                    PollingChange
 	Stage, OperationID, EnrollmentID string
 	Approval                         *DeviceApproval

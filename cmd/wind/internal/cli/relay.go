@@ -283,7 +283,7 @@ func (presenter *relaySetupPresenter) presentPollingTransition(event engine.Rela
 		presenter.retrying = false
 		presenter.app.writeCompleteLine("Relay console connection restored.")
 	}
-	switch event.LastApprovalLimit {
+	switch event.ApprovalLimitNotice {
 	case relaysetup.ApprovalNodeFull:
 		presenter.app.writeCompleteLine("The relay was full. Free a credential slot and approve this code again. Still waiting for approval…")
 	case relaysetup.ApprovalAccountFull:
