@@ -61,6 +61,14 @@ func (a *Auto) routeFor(request r.Request) upnpRoute {
 	return upnpRoute{generation: request.Endpoint.Generation, local: source, gateway: a.Gateway, egress: a.Egress}
 }
 
+type createOutcome uint8
+
+const (
+	createOutcomeNone createOutcome = iota
+	createOutcomeTerminal
+	createOutcomeCooldown
+)
+
 func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
@@ -76,8 +84,8 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	}
 	candidates, err := a.cache.open(route, local, request.Endpoint.Protocol)
 	if err != nil {
-		if errors.Is(err, errFirewallAbsentCached) {
-			a.trace(request, "upnp-firewall-absent-cached", err)
+		if errors.Is(err, errRouteCooldown) {
+			a.trace(request, "upnp-route-cooldown-skipped", err)
 		}
 		return r.Lease{}, err
 	}
@@ -85,24 +93,35 @@ func (a *Auto) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	operation, cancel := context.WithTimeout(ctx, r.DefaultOperationTimeout)
 	defer cancel()
 	selection := a.selection(operation, candidates, request)
-	lease, terminal, err := selection.create(operation)
-	if err != nil && terminal {
-		a.cache.markTerminal(route, request)
+	lease, outcome, err := selection.create(operation)
+	if err != nil {
+		switch outcome {
+		case createOutcomeTerminal:
+			a.cache.markTerminal(route, request)
+		case createOutcomeCooldown:
+			a.cache.markCooldown(route, err)
+		}
 	}
 	return lease, err
 }
 
-func (s *upnpSelection) create(operation context.Context) (r.Lease, bool, error) {
+func (s *upnpSelection) create(operation context.Context) (r.Lease, createOutcome, error) {
 	request, candidates := s.request, s.candidates
 	var last error
 	for {
 		result, err := s.next(operation)
 		if err != nil {
-			return r.Lease{}, false, cmp.Or(operation.Err(), last, err)
+			return r.Lease{}, createOutcomeNone, cmp.Or(operation.Err(), last, err)
 		}
 		if result.err != nil {
 			if err := operation.Err(); err != nil {
-				return r.Lease{}, false, err
+				return r.Lease{}, createOutcomeNone, err
+			}
+			if isFirewallPolicyStop(result.err) {
+				// Deterministic router policy replies (FirewallEnabled=0 or
+				// InboundPinholeAllowed=0) settle this route without waiting
+				// out the rest of ssdpWindow or probing other WAN services.
+				return r.Lease{}, createOutcomeCooldown, result.err
 			}
 			last = s.rejectProbe(result)
 			continue
@@ -111,14 +130,17 @@ func (s *upnpSelection) create(operation context.Context) (r.Lease, bool, error)
 		lease, fallback, err := client.install(operation, request, result.external)
 		if err != nil {
 			if terminal, stop := s.rejectInstall(operation, client, fallback, err); stop != nil {
-				return r.Lease{}, terminal, stop
+				if terminal {
+					return r.Lease{}, createOutcomeTerminal, stop
+				}
+				return r.Lease{}, createOutcomeNone, stop
 			}
 			last = err
 			continue
 		}
 		candidates.confirm(client.Service)
 		lease.Token = autoToken{service: client.Service, token: lease.Token}
-		return lease, false, nil
+		return lease, createOutcomeNone, nil
 	}
 }
 

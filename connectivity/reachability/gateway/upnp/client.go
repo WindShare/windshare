@@ -82,9 +82,13 @@ func (u *Client) probe(ctx context.Context, request r.Request) (netip.Addr, erro
 }
 
 var (
-	errFirewallDisabled        = fmt.Errorf("%w: IPv6 firewall disabled", r.ErrUnavailable)
+	errFirewallDisabled         = fmt.Errorf("%w: IPv6 firewall disabled", r.ErrUnavailable)
 	errInboundPinholeProhibited = fmt.Errorf("%w: inbound IPv6 pinholes prohibited by firewall policy", r.ErrUnavailable)
 )
+
+func isFirewallPolicyStop(err error) bool {
+	return errors.Is(err, errFirewallDisabled) || errors.Is(err, errInboundPinholeProhibited)
+}
 
 func (u *Client) probeFirewall(ctx context.Context, request r.Request, local netip.Addr) (netip.Addr, error) {
 	status, err := u.call(ctx, request, "GetFirewallStatus", nil)
@@ -104,6 +108,7 @@ func (u *Client) probeFirewall(ctx context.Context, request r.Request, local net
 		return netip.Addr{}, r.ErrUnavailable
 	}
 	if !allowed {
+		u.trace(request, "upnp-pinhole-prohibited", nil)
 		return netip.Addr{}, errInboundPinholeProhibited
 	}
 	return local, nil

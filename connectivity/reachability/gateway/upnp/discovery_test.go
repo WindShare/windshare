@@ -349,3 +349,84 @@ func TestUPnPCacheEvictsIdleExpiredAndOldestSameGenerationEntries(t *testing.T) 
 		}
 	})
 }
+
+func TestUPnPCacheCooldownClearsServicesExpiresAndSupersedesOnConfirm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var cache upnpCache
+		route := firewallRoute()
+		v6 := netip.MustParseAddr("2001:4860::1")
+
+		// Confirm both UDP and TCP slots, then markCooldown must clear both and block open.
+		udp, err := cache.open(route, v6, r.UDP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tcp, err := cache.open(route, v6, r.TCP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fw := ipv6Service(WANIPv6Firewall)
+		udp.confirm(fw)
+		tcp.confirm(fw)
+		udp.close()
+
+		cache.markCooldown(route, errInboundPinholeProhibited)
+		if _, err := cache.open(route, v6, r.UDP); !errors.Is(err, errRouteCooldown) || !errors.Is(err, errInboundPinholeProhibited) || !errors.Is(err, r.ErrUnavailable) {
+			t.Fatalf("open during cooldown = %v, want errRouteCooldown+errInboundPinholeProhibited", err)
+		}
+
+		// A concurrent winner confirming a service must clear the route cooldown.
+		tcp.confirm(fw)
+		tcp.close()
+		if cache.entries[route].cooldown.active(time.Now()) {
+			t.Fatal("confirm did not clear route cooldown")
+		}
+		reopened, err := cache.open(route, v6, r.UDP)
+		if err != nil || reopened.cached.service != fw {
+			t.Fatalf("confirm did not supersede cooldown: reopened=%+v err=%v", reopened, err)
+		}
+		reopened.close()
+
+		// Cooldown expires after upnpServiceTTL and is preserved over expired entries during eviction.
+		cache.markCooldown(route, errFirewallDisabled)
+		routeFor := func(octet byte) upnpRoute {
+			return upnpRoute{
+				generation: 1,
+				egress:     "7",
+				gateway:    netip.MustParseAddr("192.168.1.1"),
+				local:      netip.AddrFrom4([4]byte{192, 168, 1, octet}),
+			}
+		}
+		for i := range maxRouteCacheEntries - 1 {
+			other := routeFor(byte(10 + i))
+			if i == 0 {
+				req := request()
+				req.Endpoint.Local = netip.AddrPortFrom(other.local, 4000)
+				cache.markTerminal(other, req)
+				continue
+			}
+			it, err := cache.open(other, other.local, r.UDP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			it.confirm(service(WANIPv1))
+			it.close()
+		}
+		overflow := routeFor(200)
+		it, err := cache.open(overflow, overflow.local, r.UDP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		it.close()
+		if _, err := cache.open(route, v6, r.UDP); !errors.Is(err, errRouteCooldown) || !errors.Is(err, errFirewallDisabled) {
+			t.Fatalf("active cooldown evicted before expired terminal entry: %v", err)
+		}
+
+		time.Sleep(upnpServiceTTL)
+		afterTTL, err := cache.open(route, v6, r.UDP)
+		if err != nil || afterTTL.cached.valid(time.Now()) {
+			t.Fatalf("post-TTL open = %+v err=%v, want uncached candidates", afterTTL, err)
+		}
+		afterTTL.close()
+	})
+}

@@ -3,6 +3,7 @@ package upnp
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -18,7 +19,16 @@ const (
 	maxTerminalEntries   = r.DefaultCapacity
 )
 
-var errFirewallAbsentCached = fmt.Errorf("%w: cached IGD has no IPv6 firewall service", r.ErrUnavailable)
+var errRouteCooldown = errors.New("UPnP route cooldown active")
+
+type routeCooldown struct {
+	until time.Time
+	cause error
+}
+
+func (c routeCooldown) active(now time.Time) bool {
+	return c.cause != nil && now.Before(c.until)
+}
 
 type upnpRoute struct {
 	generation     uint64
@@ -83,12 +93,12 @@ type upnpCache struct {
 }
 
 type upnpEntry struct {
-	services        protocolServices
-	noFirewallUntil time.Time
-	terminal        terminalSet
-	active          *upnpSearch
-	users           int
-	lastUsed        uint64
+	services protocolServices
+	cooldown routeCooldown
+	terminal terminalSet
+	active   *upnpSearch
+	users    int
+	lastUsed uint64
 }
 
 // Discovery is shared, but one WAN may accept only one transport protocol.
@@ -155,7 +165,7 @@ func (c *upnpCache) entryLocked(route upnpRoute, now time.Time) (*upnpEntry, err
 			continue
 		}
 		if key.generation < route.generation ||
-			(!stale.services.valid(now) && !now.Before(stale.noFirewallUntil) && stale.terminal.len() == 0) {
+			(!stale.services.valid(now) && !stale.cooldown.active(now) && stale.terminal.len() == 0) {
 			delete(c.entries, key)
 		}
 	}
@@ -167,7 +177,7 @@ func (c *upnpCache) entryLocked(route upnpRoute, now time.Time) (*upnpEntry, err
 			if candidate.users != 0 {
 				continue
 			}
-			expired := !candidate.services.valid(now) && !now.Before(candidate.noFirewallUntil)
+			expired := !candidate.services.valid(now) && !candidate.cooldown.active(now)
 			if !victimFound ||
 				(expired && !victimExpired) ||
 				(expired == victimExpired && candidate.lastUsed < victimUsed) {
@@ -211,6 +221,24 @@ func (c *upnpCache) markTerminal(route upnpRoute, req r.Request) {
 	entry.terminal.add(terminalKey{req.Endpoint, req.Scope})
 }
 
+// markCooldown records a route-level cooldown after a deterministic router
+// policy reply (such as FirewallEnabled=0 or InboundPinholeAllowed=0),
+// clearing any previously cached service on that route.
+func (c *upnpCache) markCooldown(route upnpRoute, cause error) {
+	if cause == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	entry, err := c.entryLocked(route, now)
+	if err != nil {
+		return
+	}
+	entry.services = protocolServices{}
+	entry.cooldown = routeCooldown{until: now.Add(upnpServiceTTL), cause: cause}
+}
+
 func (c *upnpCache) open(route upnpRoute, local netip.Addr, protocol r.Protocol) (*upnpCandidates, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -219,8 +247,8 @@ func (c *upnpCache) open(route upnpRoute, local netip.Addr, protocol r.Protocol)
 	if err != nil {
 		return nil, err
 	}
-	if local.Is6() && !entry.services.valid(now) && now.Before(entry.noFirewallUntil) {
-		return nil, errFirewallAbsentCached
+	if !entry.services.valid(now) && entry.cooldown.active(now) {
+		return nil, fmt.Errorf("%w: %w", errRouteCooldown, entry.cooldown.cause)
 	}
 	entry.users++
 	it := &upnpCandidates{cache: c, route: route, entry: entry, local: local}
@@ -297,6 +325,8 @@ func (it *upnpCandidates) confirm(service Service) {
 	it.cache.mu.Lock()
 	defer it.cache.mu.Unlock()
 	now := time.Now()
+	// A fresh confirmed installation supersedes any earlier route cooldown.
+	it.entry.cooldown = routeCooldown{}
 	// Preserve a concurrent winner. Borrowing a hit must not let UDP and
 	// TCP keep an old description alive by extending each other's expiry.
 	if it.preferred.valid(now) && (*it.preferred != it.cached || service == it.cached.service) {
@@ -346,16 +376,6 @@ func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, 
 	defer c.mu.Unlock()
 	if entry.active != search {
 		return
-	}
-	// A full scan that received valid IGD descriptions without an IPv6
-	// firewall service proves this router has none; skip repeated IPv6
-	// firewall scans for upnpServiceTTL without caching missed discovery.
-	if route.gateway.Is6() && ctx.Err() == nil && len(search.services) > 0 {
-		if slices.ContainsFunc(search.services, func(s Service) bool { return s.Type == WANIPv6Firewall }) {
-			entry.noFirewallUntil = time.Time{}
-		} else {
-			entry.noFirewallUntil = time.Now().Add(upnpServiceTTL)
-		}
 	}
 	entry.active = nil
 	search.err = cmp.Or(ctx.Err(), err, r.ErrUnavailable)
