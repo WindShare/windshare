@@ -76,6 +76,7 @@ describe('hosted crypto checkout admission and observability', () => {
   it.each([
     { type: 'phone', raw: '13812345678\u200B9', stored: '138123456789' },
     { type: 'email', raw: 'Email me directly at alice @example. live for help.' },
+    { type: 'email with an unlisted suffix', raw: 'You can email alice @example. unusual!' },
     { type: 'email after thanks', raw: 'Thanks for your help please email alex @studio. design for details.' },
     { type: 'email after a comma', raw: 'Thanks for your help — email me, use alex @studio. design for details.' },
   ])('retains $type evidence through invoice settlement without storing discarded controls', async ({ raw, stored = raw }) => {

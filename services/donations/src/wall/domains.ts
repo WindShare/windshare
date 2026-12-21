@@ -23,19 +23,20 @@ const MAIL_SUFFIXES = new Set([
 
 // These suffixes can also open a reply. Only a conversation on both sides
 // of the handle can disambiguate them. They don't establish a bare link.
-const AMBIGUOUS_MAIL_SUFFIXES = new Set(['art', 'live', 'me', 'us'])
+const AMBIGUOUS_MAIL_SUFFIXES = new Set(['art', 'live'])
 
 // Words like "wow" and "it" are also top-level domains.
 const ROOT_LABELS = new Set(tlds)
 const COUNTRY_CODE = /^[a-z]{2}$/i
-type MailSuffix = 'known' | 'ambiguous' | 'otherTld' | 'unknown'
+export type MailSuffix = 'known' | 'ambiguous' | 'country' | 'otherTld' | 'unknown'
 
 export function mailSuffixKind(label: string): MailSuffix {
   const suffix = label.toLowerCase()
   if (BARE_SUFFIXES.has(suffix) || MAIL_SUFFIXES.has(suffix)) return 'known'
   if (AMBIGUOUS_MAIL_SUFFIXES.has(suffix)) return 'ambiguous'
   const rootLabel = suffix.slice(suffix.lastIndexOf('.') + 1)
-  return ROOT_LABELS.has(rootLabel) ? 'otherTld' : 'unknown'
+  if (!ROOT_LABELS.has(rootLabel)) return 'unknown'
+  return COUNTRY_CODE.test(rootLabel) ? 'country' : 'otherTld'
 }
 
 // A hidden extension can change ".design" to ".designer". Preserve the
@@ -43,6 +44,5 @@ export function mailSuffixKind(label: string): MailSuffix {
 // such as "Gr" in "Great" or "Su" in "Super".
 export function isVisibleMailSuffix(fragment: string): boolean {
   const kind = mailSuffixKind(fragment)
-  if (kind === 'otherTld') return !COUNTRY_CODE.test(fragment)
-  return kind !== 'unknown'
+  return kind !== 'country' && kind !== 'unknown'
 }

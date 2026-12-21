@@ -117,6 +117,7 @@ describe('public wall text', () => {
       ['Alice.Dev', 'ASP.NET/C#12', 'published'],
       ['Kudos @WindShare. Wow!', 'Thank you so much @WindShare. Awesome!', 'published'],
       ['Danke @Max. Super!', 'Gracias @Ana. Genial!', 'published'],
+      ['Bob', 'You can email alice @example. unusual!', 'pending_review'],
       ['Bob', 'Thanks for your help — my email is alice @example. design for details.', 'pending_review'],
       ['Bob', 'You can email alice @example. live for help.', 'pending_review'],
       ['My email address alice @example. live for help.', 'Thanks', 'pending_review'],
@@ -263,6 +264,8 @@ describe('contact and link review on the public wall', () => {
     for (const text of [
       'Email me at alice @example. live for help.',
       'You can email alice @example. live for help.',
+      'You can email alice @example. unusual!', 'Please email a @b. unlisted!',
+      'My email address alice @example. unusual!', 'E-mail: alice @studio. unusual for help.',
       'My email address alice @example. live for help.',
       'Email me directly at alice @example. live for help.',
       'Please email alex @studio. design for details.',
@@ -326,6 +329,16 @@ describe('contact and link review on the public wall', () => {
       for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
         expect(classify(null, variant), variant).toEqual({ kind: 'published' })
         expect(classify(variant, null), variant).toEqual({ kind: 'published' })
+      }
+    }
+  })
+
+  it('applies the same reply rules without recognizing the language of the greeting', () => {
+    for (const greeting of ['Danke', 'Kudos', 'Grazie', 'Bravo', 'Merci', 'Cheers', 'ObriGaDo']) {
+      for (const reply of ['Wow!', 'Cool ❤️', 'Great work!', 'Me too!']) {
+        const text = `${greeting} @Max. ${reply}`
+        expect(classify(null, text), text).toEqual({ kind: 'published' })
+        expect(classify(text, null), text).toEqual({ kind: 'published' })
       }
     }
   })
@@ -569,15 +582,24 @@ describe('contact review at the public display limit', () => {
     }
   })
 
+  it('keeps a complete visible domain in review when its reaction is clipped', () => {
+    for (const mention of ['Kudos @WindShare.', 'Bravo @Mira.', 'Danke @Max.']) {
+      const text = mention + ' Wow!'
+      for (let end = 1; end <= text.length; end++) {
+        const shown = text.slice(0, end)
+        const hidden = text.slice(end)
+        expectWallCut(shown, hidden, hidden === '!' ? 'pii_detected' : null)
+      }
+    }
+  })
+
   it('preserves the distinction between replies and addresses at every display cutoff', () => {
     for (const [context, text, reviewReason] of [
       ['', 'Kudos @Bob. Great work!', null],
-      ['', 'Kudos @WindShare. Wow!', null],
       ['', 'Thank you so much @WindShare. Awesome!', null],
       ['', 'Thank you so much @Bob. It works!', null],
       ['', 'Thanks @Bob. Me too!', null],
       ['', 'Kudos @Bob. Me too!', null],
-      ['', 'Bravo @Mira. Wow!', null],
       ['', 'alice @example. live', 'pii_detected'],
       ['', 'alice @example. live for help!', 'pii_detected'],
       ['', 'alice @example. design for details.', 'pii_detected'],
@@ -592,6 +614,7 @@ describe('contact review at the public display limit', () => {
       ['', 'alice @example. com @Bob. Great work!', 'pii_detected'],
       ['Email me at ', 'alice @example. live for help.', 'pii_detected'],
       ['You can email ', 'alice @example. live for help.', 'pii_detected'],
+      ['You can email ', 'alice @example. unusual!', 'pii_detected'],
       ['My email address ', 'alice @example. live for help.', 'pii_detected'],
       ['Email me directly at ', 'alice @example. live for help.', 'pii_detected'],
       ['You can email ', 'alice @example. design for details.', 'pii_detected'],

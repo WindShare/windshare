@@ -1,18 +1,18 @@
-import { isVisibleMailSuffix, mailSuffixKind } from './domains'
+import { isVisibleMailSuffix, mailSuffixKind, type MailSuffix } from './domains'
 
 // Look ahead for the rest of the domain without consuming it. In
 // "Thanks @Alice. bob@example.org", bob starts the next address.
 const EMAIL_HEAD = /[a-z0-9._%+-]{1,64}\s*@\s*[a-z0-9-]{1,63}\s*[.。]\s*(?=([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*))/gi
 const NEXT_ADDRESS = new RegExp('^' + EMAIL_HEAD.source, 'i')
 const MENTION_END = /\s@[a-z0-9-]+[.。]\s+$/i
-const PLAIN_MENTION = /^([a-z]+)\s+@/i
-const CLAUSE_BOUNDARY = /[\p{Sentence_Terminal}@;]|\s\p{Dash}\s/u
-const CONTACT_FIELD = /邮箱|\b(?:contact|my\s+e-?mail|e-?mail\s+(?:address|me))\b/iu
-const EMAIL_LABEL = /\be-?mail\b/gi
-const LABEL_SEPARATOR = /[:,\p{Dash}\p{Close_Punctuation}]$/u
-const ACKNOWLEDGMENT = /\b(?:thank(?:s|\s+you)|kudos|cheers|bravo|merci)\b/gi
-const REACTION = /^[^\p{Sentence_Terminal}]*[!?\p{Extended_Pictographic}]/u
-const HAS_CONTINUATION = /^\s+\p{L}/u
+const PLAIN_MENTION = /^[a-z]+\s+@/i
+const CLAUSE_BOUNDARY = /[\p{Sentence_Terminal}@;]/u
+const CONTACT_LABEL = /邮箱|\b(?:e-?mail|contact)\b/giu
+const FIELD_SEPARATOR = /[:,\p{Dash}\p{Close_Punctuation}]$/u
+const DIRECT_THANKS = /(?<![a-z0-9._%+-])thank(?:s|\s+you)$/i
+const REACTION = /^\s*[!?\p{Extended_Pictographic}]/u
+const CONTINUATION = /^[\s’']+\p{Script=Latin}/u
+const SENTENCE_END = /\p{Sentence_Terminal}/u
 
 // A formatting mark can separate a phone from another digit or occur inside it.
 // Consume marks only between digits so the outer guards still reject continuous order IDs.
@@ -34,60 +34,41 @@ export function containsMobile(visible: string, full: string): boolean {
   return start >= 0 && start < visible.length
 }
 
-// A field label stands on its own. An embedded reference to email may
-// describe a feature, so require a domain in the same phrase as well.
-function introducesAddress(clause: string, suffix: string): boolean {
-  if (CONTACT_FIELD.test(clause)) return true
-  const label = [...clause.matchAll(EMAIL_LABEL)].at(-1)
+// An unlisted suffix does not cancel a contact prompt. An embedded
+// mention of email can describe a feature when a separate reply follows.
+function introducesAddress(clause: string, suffix: string, tail: string): boolean {
+  const label = [...clause.matchAll(CONTACT_LABEL)].at(-1)
   if (!label) return false
-  if (label.index === 0 || LABEL_SEPARATOR.test(clause)) return true
+  if (label.index === 0 || !/mail$/i.test(label[0]) || FIELD_SEPARATOR.test(clause)) return true
+  if (!CONTINUATION.test(tail) || /\s\p{Dash}\s/u.test(clause)) return true
   return !clause.includes(',', label.index) && mailSuffixKind(suffix) !== 'unknown'
-}
-
-// An acknowledgment can address the handle directly, or introduce a
-// longer message. A separator before the mailbox ends that context.
-type Acknowledgment = 'direct' | 'samePhrase' | 'earlierPhrase' | 'none'
-
-function acknowledgment(clause: string, local: string): Acknowledgment {
-  const lead = clause + ' ' + local
-  const match = [...lead.matchAll(ACKNOWLEDGMENT)].at(-1)
-  if (!match) return 'none'
-  if (match.index + match[0].length === lead.length) return 'direct'
-  if (LABEL_SEPARATOR.test(clause)) return 'none'
-  return clause.includes(',', match.index) ? 'earlierPhrase' : 'samePhrase'
-}
-
-// Some registered domains also start ordinary sentences ("It", "Wow").
-// A standalone mailbox must remain private regardless of trailing prose.
-function isReply(
-  kind: 'ambiguous' | 'otherTld',
-  thanks: Acknowledgment,
-  continuation: string,
-): boolean {
-  if (thanks === 'none') return false
-  if (kind === 'ambiguous') return thanks === 'direct' && HAS_CONTINUATION.test(continuation)
-  if (thanks === 'earlierPhrase') return HAS_CONTINUATION.test(continuation) && REACTION.test(continuation)
-  return true
 }
 
 type SpacedEmail = 'address' | 'mention' | 'possibleLink'
 
-// Only "word @handle. word" needs disambiguation. Without a contact cue
-// or a domain, the second word can be a reply in any language.
-function classifySpacedEmail(clause: string, head: string, suffix: string, following: string): SpacedEmail {
+// A country code can start a sentence but punctuation alone cannot turn
+// it into a reply. Trailing acknowledgments can also follow a mailbox.
+function isReply(kind: Exclude<MailSuffix, 'known' | 'unknown'>, clause: string, head: string, tail: string): boolean {
+  if (kind === 'otherTld' && REACTION.test(tail)) return true
+  if (!CONTINUATION.test(tail)) return false
+  const [opening = ''] = tail.split(SENTENCE_END, 1)
+  if (DIRECT_THANKS.test(opening)) return false
+  const local = head.slice(0, head.indexOf('@')).trimEnd()
+  if (DIRECT_THANKS.test(clause + ' ' + local)) return true
+  if (kind === 'country') return tail[opening.length] !== '.' || /\p{Script=Latin}/u.test(clause)
+  return kind === 'otherTld' && /\p{Extended_Pictographic}/u.test(opening)
+}
+
+// Only a plain word before a handle can be part of a social mention.
+// A Latin word may continue beyond the ASCII domain match.
+function classifySpacedEmail(clause: string, head: string, suffix: string, tail: string): SpacedEmail {
   const kind = mailSuffixKind(suffix)
-  const local = PLAIN_MENTION.exec(head)?.[1]
-  if (!local || kind === 'known') return 'address'
-  if (!/[a-z]/i.test(suffix) || following.startsWith('://', suffix.length)) return 'mention'
-
-  if (suffix.includes('.')) {
-    const direct = acknowledgment(clause, local) === 'direct'
-    return direct || following[suffix.length] === '/' ? 'possibleLink' : 'address'
-  }
-  if (kind === 'unknown') return 'mention'
-
-  const thanks = acknowledgment(clause, local)
-  return isReply(kind, thanks, following.slice(suffix.length)) ? 'mention' : 'address'
+  if (!PLAIN_MENTION.test(head) || kind === 'known') return 'address'
+  if (!/[a-z]/i.test(suffix) || tail.startsWith('://')) return 'mention'
+  if (suffix.includes('.')) return tail.startsWith('/') ? 'possibleLink' : 'address'
+  if (kind === 'unknown' || /^\p{Script=Latin}/u.test(tail)) return 'mention'
+  if (FIELD_SEPARATOR.test(clause)) return 'address'
+  return isReply(kind, clause, head, tail) ? 'mention' : 'address'
 }
 
 // A second mention cannot borrow the suffix of an address, as in
@@ -96,20 +77,23 @@ function startsSeparateAddress(text: string): boolean {
   const next = NEXT_ADDRESS.exec(text)
   if (!next?.[1]) return false
   if (!MENTION_END.test(next[0])) return true
-  return classifySpacedEmail('', next[0], next[1], text.slice(next[0].length)) !== 'mention'
+  return classifySpacedEmail('', next[0], next[1], text.slice(next[0].length + next[1].length)) !== 'mention'
 }
 
 function hasVisibleEmail(visible: string, full: string, head: RegExpExecArray, suffix: string): boolean {
   const clause = full.slice(0, head.index).trimEnd().split(CLAUSE_BOUNDARY).at(-1)?.trimStart() ?? ''
   const suffixStart = head.index + head[0].length
   const suffixEnd = suffixStart + suffix.length
-  if (introducesAddress(clause, suffix)) return true
+  const tail = full.slice(suffixEnd)
+  if (introducesAddress(clause, suffix, tail)) return true
 
   const clipped = suffixStart < visible.length && visible.length < suffixEnd
   if (clipped && isVisibleMailSuffix(visible.slice(suffixStart))) return true
 
+  // A reaction entirely outside the display cannot clear a visible domain.
+  if (visible.length === suffixEnd && REACTION.test(tail) && isVisibleMailSuffix(suffix)) return true
   const following = full.slice(suffixStart)
-  const kind = classifySpacedEmail(clause, head[0], suffix, following)
+  const kind = classifySpacedEmail(clause, head[0], suffix, tail)
   if (suffixStart >= visible.length) {
     return kind === 'address' && !startsSeparateAddress(following)
   }
