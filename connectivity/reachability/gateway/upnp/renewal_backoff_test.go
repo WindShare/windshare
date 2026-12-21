@@ -78,7 +78,7 @@ func TestUPnPUnconfirmedPinholeExpiry(t *testing.T) {
 			}
 			// A real catalog change can authorize fresh discovery. Repeated
 			// demand heartbeats and a retained direct path cannot.
-			a.RefreshUnavailable()
+			a.RefreshUnavailable([]r.GatewayNetwork{d.Endpoint.GatewayNetwork()})
 			got := reconcile()
 			a.Close(t.Context())
 			if d.Direct {

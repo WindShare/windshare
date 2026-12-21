@@ -536,7 +536,7 @@ func TestAutoUPnPEmptyScanCooldownLifecycle(t *testing.T) {
 
 				// Within 60s, RefreshUnavailable skips in 0ms with cooldown trace.
 				start = time.Now()
-				authority.RefreshUnavailable()
+				authority.RefreshUnavailable([]r.GatewayNetwork{req.Endpoint.GatewayNetwork()})
 				authority.Reconcile(t.Context(), nil)
 				if elapsed := time.Since(start); elapsed != 0 || scans.Load() != 1 {
 					t.Fatalf("RefreshUnavailable during cooldown elapsed=%v scans=%d, want 0/1", elapsed, scans.Load())

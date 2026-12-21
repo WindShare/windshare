@@ -106,6 +106,7 @@ impl Sender {
 
 fn local_credential(secret: &str, id: u8) -> Credential {
     Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         principal: [id; 16],
         id: [id; 16],
         name: secret.to_owned(),
@@ -793,7 +794,7 @@ async fn public_daily_budget_exhaustion_refuses_resume_and_join_with_retry_after
 }
 
 #[tokio::test]
-async fn registration_authorized_traces_record_class_and_specific_refusal_reasons() {
+async fn registration_traces_record_policy_class_and_specific_refusal_reasons() {
     use crate::node::{Ceiling, Settings};
     use crate::test_support::capture_events_async;
 
@@ -822,14 +823,17 @@ async fn registration_authorized_traces_record_class_and_specific_refusal_reason
 
     let granted = capture_registration(&node, &fixture, Some(&account_bearer)).await;
     assert_eq!(granted.len(), 1);
-    assert_eq!(granted[0]["fields"]["class"], "Priority");
-    assert_eq!(granted[0]["fields"]["allowance"], "Some(Available)");
+    assert_eq!(granted[0]["fields"]["policy_class"], "Priority");
+    assert_eq!(
+        granted[0]["fields"]["authority_allowance"],
+        "Some(Available)"
+    );
     assert!(granted[0]["fields"].get("reason").is_none());
 
     let refused = capture_registration(&node, &fixture, None).await;
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0]["fields"]["reason"], "anonymous_disabled");
-    assert!(refused[0]["fields"].get("class").is_none());
+    assert!(refused[0]["fields"].get("policy_class").is_none());
 
     let dir = tempfile::tempdir().unwrap();
     let store =

@@ -28,7 +28,7 @@ func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway
 		}
 		egress := EgressID(route.InterfaceIndex)
 		server := netip.AddrPortFrom(route.Gateway, controlPort)
-		gateways = append(gateways, &PCP{Server: server, Egress: egress})
+		gateways = append(gateways, &PCP{Server: server, Egress: egress, Observe: observe})
 		if route.Gateway.Is4() {
 			gateways = append(gateways, &NATPMP{Server: server, Egress: egress})
 		}

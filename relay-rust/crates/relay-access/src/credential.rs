@@ -21,6 +21,8 @@ pub enum CredentialState {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Credential {
+    #[serde(default)]
+    pub source: CredentialSource,
     pub principal: [u8; 16],
     pub id: [u8; 16],
     pub name: String,
@@ -28,6 +30,19 @@ pub struct Credential {
     pub created_at: u64,
     pub last_used_at: Option<u64>,
     pub state: CredentialState,
+}
+
+/// Provenance survives revocation and policy reloads. Admission and quota checks
+/// use the durable principal and account binding, never this display metadata.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSource {
+    NodeOwner,
+    OwnerDevice,
+    ServiceKey,
+    AccountDevice,
+    #[default]
+    Configuration,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

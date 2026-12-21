@@ -172,6 +172,17 @@ const (
 	fastFallbackDivisor = 4
 )
 
+type stepOutcome uint8
+
+const (
+	stepDone stepOutcome = iota
+	// stepContinue permits another fast fallback step within the same pass.
+	stepContinue
+	// stepYieldFallback reports FallbackPending so a rewound plan runs on the
+	// next pass rather than looping again inside the current pass.
+	stepYieldFallback
+)
+
 // Reconcile runs independent resources concurrently. Each step rechecks
 // demand and deadlines. Serialized passes preserve single-flight.
 //
@@ -214,8 +225,13 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 					fallbackPending.Store(true)
 					return
 				}
-				if !a.reconcileResource(ctx, key, onLeaseReady) {
+				switch a.reconcileResource(ctx, key, onLeaseReady) {
+				case stepDone:
 					return
+				case stepYieldFallback:
+					fallbackPending.Store(true)
+					return
+				case stepContinue:
 				}
 			}
 			fallbackPending.Store(true)
@@ -224,7 +240,7 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) Reco
 	workers.Wait()
 	return ReconcileResult{FallbackPending: fallbackPending.Load()}
 }
-func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLeaseReady func(Fact)) bool {
+func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLeaseReady func(Fact)) stepOutcome {
 	a.mu.Lock()
 	r := a.resources[key]
 	now := a.config.Now()
@@ -250,23 +266,23 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		}
 		if now.Before(r.graceUntil) && !a.closed && key.endpoint.Generation > a.retiredThrough {
 			a.mu.Unlock()
-			return false
+			return stepDone
 		}
 		delete(a.resources, key)
 		a.mu.Unlock()
 		if r.gateway != nil {
 			a.deleteLease(ctx, r)
 		}
-		return false
+		return stepDone
 	}
 	r.graceUntil = time.Time{}
 	if r.gateway != nil && now.Before(r.term.renewAt) {
 		a.mu.Unlock()
-		return false
+		return stepDone
 	}
 	if ctx.Err() != nil || (r.gateway == nil && (r.plan.exhausted() || now.Sub(r.started) < a.config.HeadStart)) {
 		a.mu.Unlock()
-		return false
+		return stepDone
 	}
 	r.operationUntil = minTime(a.demandUntil(key, now, r.gateway != nil), now.Add(a.config.OperationTimeout))
 	if r.term.unconfirmed > 0 {
@@ -341,7 +357,7 @@ type gatewayResult struct {
 	err        error
 }
 
-func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *resource, result gatewayResult, onLeaseReady func(Fact)) bool {
+func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *resource, result gatewayResult, onLeaseReady func(Fact)) stepOutcome {
 	gateway, oldGateway, oldLease := result.gateway, result.oldGateway, result.oldLease
 	lease, issued, err := result.lease, result.issued, result.err
 	a.mu.Lock()
@@ -358,7 +374,7 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 		a.mu.Unlock()
 		a.signal()
 		a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID})
-		return false
+		return stepDone
 	}
 	r.restarts = nil
 	stillNeeded := !a.closed && a.needed(key, now, oldGateway != nil) && key.endpoint.Generation > a.retiredThrough
@@ -366,16 +382,24 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 		refreshing := r.refreshPending
 		failure := a.failResource(r, stillNeeded, err, now)
 		lost := oldGateway != nil && r.gateway == nil
-		// Only request an immediate follow-up pass when a gateway attempt
-		// strictly advanced the plan and another fallback gateway remains.
-		fallbackPending := !refreshing && ctx.Err() == nil && oldGateway == nil && stillNeeded && !r.plan.exhausted() && !errors.Is(err, context.Canceled)
+		// Request an immediate follow-up pass whenever creation failed and
+		// another gateway remains in the plan. A catalog refresh rewinds the
+		// plan, so yield the current pass instead of re-entering step 0 inline.
+		outcome := stepDone
+		if ctx.Err() == nil && oldGateway == nil && stillNeeded && !r.plan.exhausted() && !errors.Is(err, context.Canceled) {
+			if refreshing {
+				outcome = stepYieldFallback
+			} else {
+				outcome = stepContinue
+			}
+		}
 		a.mu.Unlock()
 		if lost {
 			a.signal()
 			a.emit(Event{Kind: "lease-lost", Endpoint: key.endpoint, Scope: key.scope, GatewayID: oldLease.GatewayID, Error: err})
 		}
 		a.emit(failure)
-		return fallbackPending
+		return outcome
 	}
 	if lease.ServerRestarted {
 		a.invalidateRestartedLeases(key, r, lease, now)
@@ -399,14 +423,14 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 	a.mu.Unlock()
 	if !stillNeeded {
 		a.deleteLease(ctx, r)
-		return false
+		return stepDone
 	}
 	if onLeaseReady != nil && (oldGateway == nil || lease.External != oldLease.External) {
 		onLeaseReady(fact)
 	}
 	a.emit(Event{Kind: "lease-ready", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID, ServerEpoch: lease.ServerEpoch, ServerRestarted: lease.ServerRestarted})
 	a.signal()
-	return false
+	return stepDone
 }
 
 // Caller holds a.mu so sibling replies cannot publish an obsolete server epoch.

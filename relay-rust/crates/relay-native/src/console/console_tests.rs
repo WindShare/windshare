@@ -1,7 +1,7 @@
 use super::*;
 use crate::node::access::{Authorization, Bearer, Policy};
 use std::path::Path;
-use windshare_relay_access::{Credential, CredentialState};
+use windshare_relay_access::{Credential, CredentialSource, CredentialState};
 use windshare_relay_console::{
     ADMIN_SESSION_LIFETIME_MS, MAX_ACTIVE_CREDENTIALS, credentials::CREDENTIAL_HISTORY_PAGE_SIZE,
     text_id,
@@ -54,13 +54,13 @@ pub(super) fn open(path: &Path, identity: &Identity, policy: &Policy) -> Console
         .unwrap()
 }
 
-fn get(console: &Console, path: &str, session: &str) -> Reply {
+pub(super) fn get(console: &Console, path: &str, session: &str) -> Reply {
     console
         .dispatch(&Method::GET, path, &json!({}), client(session), 100, None)
         .unwrap()
 }
 
-fn post(console: &Console, path: &str, body: &Value, session: &str) -> Reply {
+pub(super) fn post(console: &Console, path: &str, body: &Value, session: &str) -> Reply {
     console
         .dispatch(&Method::POST, path, body, client(session), 100, None)
         .unwrap()
@@ -76,7 +76,7 @@ fn revoke(console: &Console, session: &str, id: [u8; 16]) -> StatusCode {
     .status
 }
 
-fn pair(console: &Console, session: &str, secret: [u8; 32]) -> String {
+pub(super) fn pair(console: &Console, session: &str, secret: [u8; 32]) -> String {
     let req = post(
         console,
         "/api/enrollments",
@@ -112,6 +112,49 @@ fn admitted(console: &Console, secret: &str) -> bool {
     )
 }
 
+fn check_full_inventory(console: &Console, session: &str, identity: &Identity) {
+    let read = |path: &str| get(console, path, session);
+    let active = read("/api/credentials");
+    assert_eq!(active.body["usage"]["issued"], MAX_ACTIVE_CREDENTIALS);
+    assert_eq!(active.body["usage"]["account_bound"], 0);
+    let active = active.body["credentials"].as_array().unwrap();
+    assert_eq!(active.len(), MAX_ACTIVE_CREDENTIALS);
+    assert!(active.iter().all(|entry| entry["revoked_at"].is_null()));
+    // A configuration copy must leave the issued key identifiable in the console.
+    // The built-in owner credential uses no slot.
+    let copied = console
+        .0
+        .access
+        .credential_by_id(2u128.to_le_bytes())
+        .unwrap();
+    let mut policy: Policy = serde_json::from_value(json!({"credentials": [copied]})).unwrap();
+    policy.credentials.push(identity.owner());
+    console.0.access.configure(policy).unwrap();
+    let merged = read("/api/credentials");
+    assert_eq!(merged.body["usage"]["issued"], MAX_ACTIVE_CREDENTIALS);
+    let rows = merged.body["credentials"].as_array().unwrap();
+    assert_eq!(rows.len(), MAX_ACTIVE_CREDENTIALS + 1);
+    assert!(rows.iter().any(|row| row["source"] == "node_owner"));
+    assert!(rows.iter().any(|row| {
+        row["credential_id"] == text_id(&copied.id) && row["source"] == "service_key"
+    }));
+    let page = read("/api/credentials/revoked");
+    assert_eq!(page.status, StatusCode::OK);
+    let history = page.body["credentials"].as_array().unwrap();
+    assert_eq!(history.len(), CREDENTIAL_HISTORY_PAGE_SIZE);
+    assert!(history.iter().all(|entry| entry["revoked_at"] == 2));
+    let cursor = page.body["next_cursor"].as_str().unwrap();
+    let next = read(&format!("/api/credentials/revoked?after={cursor}"));
+    let older = next.body["credentials"].as_array().unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0]["revoked_at"], 1);
+    assert!(next.body["next_cursor"].is_null());
+    assert_eq!(
+        read("/api/credentials/revoked?after=invalid").status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 #[test]
 fn revoking_a_credential_makes_room_for_a_new_device() {
     let directory = tempfile::tempdir().unwrap();
@@ -134,6 +177,7 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
             database::save_key(
                 &tx,
                 &Credential {
+                    source: CredentialSource::ServiceKey,
                     id: (i as u128).to_le_bytes(),
                     principal: [4; 16],
                     name: "Existing key".into(),
@@ -150,27 +194,7 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
         drop(db);
         console.0.access.restore_devices(keys);
     }
-    let read = |path: &str| get(&console, path, &session);
-    let active = read("/api/credentials");
-    let active = active.body["credentials"].as_array().unwrap();
-    assert_eq!(active.len(), MAX_ACTIVE_CREDENTIALS);
-    assert!(active.iter().all(|entry| entry["revoked_at"].is_null()));
-    let page = read("/api/credentials/revoked");
-    assert_eq!(page.status, StatusCode::OK);
-    let history = page.body["credentials"].as_array().unwrap();
-    assert_eq!(history.len(), CREDENTIAL_HISTORY_PAGE_SIZE);
-    assert!(history.iter().all(|entry| entry["revoked_at"] == 2));
-    let cursor = page.body["next_cursor"].as_str().unwrap();
-    let next = read(&format!("/api/credentials/revoked?after={cursor}"));
-    let older = next.body["credentials"].as_array().unwrap();
-    assert_eq!(older.len(), 1);
-    assert_eq!(older[0]["revoked_at"], 1);
-    assert!(next.body["next_cursor"].is_null());
-    assert_eq!(
-        read("/api/credentials/revoked?after=invalid").status,
-        StatusCode::BAD_REQUEST
-    );
-
+    check_full_inventory(&console, &session, &identity);
     let create = |name| {
         post(
             &console,
@@ -183,13 +207,35 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
         create("Over capacity").status,
         StatusCode::TOO_MANY_REQUESTS
     );
-    let id = 1u128.to_le_bytes();
-    assert!(admitted(&console, "1"));
+    let secret = [27; 32];
+    let req = post(
+        &console,
+        "/api/enrollments",
+        &json!({"device_name": "Tablet", "claim_digest": text_id(&Digest::of(&secret).0)}),
+        "",
+    );
+    let claim =
+        json!({"enrollment_id": req.body["enrollment_id"], "claim_secret": text_id(&secret)});
+    let denied = post(&console, "/api/enrollments/approve", &req.body, &session);
+    assert_eq!(denied.body["error"], "credential_capacity");
+    let waiting = post(&console, "/api/enrollments/claim", &claim, "");
+    assert_eq!(waiting.status, StatusCode::ACCEPTED);
+    assert_eq!(waiting.body["error"], "authorization_pending");
+    assert_eq!(waiting.body["last_approval_limit"], "node");
+
+    let id = 2u128.to_le_bytes();
+    assert!(admitted(&console, "2"));
     assert_eq!(revoke(&console, &session, id), StatusCode::OK);
-    assert!(!admitted(&console, "1"));
+    assert!(!admitted(&console, "2"));
+    let history = get(&console, "/api/credentials/revoked", &session);
+    assert_eq!(history.body["credentials"][0]["source"], "service_key");
     let changes = console.0.access.changes();
     assert_eq!(revoke(&console, &session, id), StatusCode::OK);
     assert!(!changes.has_changed().unwrap());
+    assert_eq!(
+        post(&console, "/api/enrollments/approve", &req.body, &session).status,
+        StatusCode::OK
+    );
     pair(&console, &session, [25; 32]);
     assert_eq!(
         create("Over capacity again").status,
@@ -203,6 +249,7 @@ fn revocation_survives_reload_and_restart_without_affecting_other_owner_devices(
     let db = dir.path().join("node.sqlite");
     let identity = Identity::generate().unwrap();
     let configured = Credential {
+        source: CredentialSource::Configuration,
         id: [3; 16],
         principal: [4; 16],
         name: "Configured".into(),
@@ -229,12 +276,19 @@ fn revocation_survives_reload_and_restart_without_affecting_other_owner_devices(
     let first = pair(&console, &session, [1; 32]);
     let second = pair(&console, &session, [2; 32]);
     let inventory = console.0.access.active_credentials();
+    assert!(
+        inventory
+            .iter()
+            .any(|entry| entry.id == configured.id
+                && entry.source == CredentialSource::Configuration)
+    );
     let device = |key: &str| {
         inventory
             .iter()
             .find(|c| c.digest == Digest::of(key.as_bytes()))
             .unwrap()
     };
+    assert_eq!(device(&first).source, CredentialSource::OwnerDevice);
     assert_eq!(device(&first).principal, identity.owner().principal);
     assert_eq!(device(&second).principal, device(&first).principal);
     assert_ne!(device(&second).id, device(&first).id);
@@ -808,20 +862,34 @@ fn contribution_endpoints_enforce_auth_and_capability_availability() {
         .cookie
         .unwrap();
 
+    let capabilities = |runtime: &crate::node::Runtime| {
+        let reply = console
+            .dispatch(
+                &Method::GET,
+                "/api/session",
+                &json!({}),
+                client(&session),
+                10_000,
+                Some(runtime),
+            )
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.body["capabilities"].clone()
+    };
+    assert_eq!(capabilities(&node)["owner_relay_priority"], true);
+
+    // A STUN-only node can still expose contribution settings and a static ceiling.
+    let mut settings = crate::node::Settings::default();
+    settings.services.relay = false;
+    settings.ceiling.bytes_per_second = Some(4_000_000);
+    node.update(settings, crate::node::now()).unwrap();
+    let disabled = capabilities(&node);
+    assert_eq!(disabled["contribution"], true);
+    assert_eq!(disabled["owner_relay_priority"], false);
+
     // Without local contribution support, capability is false and endpoints return 404.
     let no_local_node = crate::node::Runtime::default();
-    let session_reply = console
-        .dispatch(
-            &Method::GET,
-            "/api/session",
-            &json!({}),
-            client(&session),
-            10_000,
-            Some(&no_local_node),
-        )
-        .unwrap();
-    assert_eq!(session_reply.status, StatusCode::OK);
-    assert_eq!(session_reply.body["capabilities"]["contribution"], false);
+    assert_eq!(capabilities(&no_local_node)["contribution"], false);
     for method in [Method::GET, Method::POST] {
         let missing = console
             .dispatch(

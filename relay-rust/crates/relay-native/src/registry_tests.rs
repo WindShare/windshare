@@ -532,6 +532,7 @@ fn registry_with_single_share_quota(path: &Path) -> (Registry, &'static str) {
             anonymous: false,
             shares_per_principal: 1,
             credentials: vec![Credential {
+                source: windshare_relay_access::CredentialSource::Configuration,
                 principal: [7; 16],
                 id: [7; 16],
                 name: "guest".to_owned(),

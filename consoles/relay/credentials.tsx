@@ -7,12 +7,30 @@ import { relayCopy } from './locales'
 import { Confirm } from '../ui/forms'
 import { Badge, DateStamp, EmptyState, Notice, ReadError } from '../ui/layout'
 import { Icon } from '../ui/Icon'
-import type { Capabilities, Credential, CredentialPage, RelayClient } from './api'
+import type { Capabilities, Credential, CredentialCapacity, CredentialPage, RelayClient } from './api'
 import { ServiceKeyEntry } from './service-key'
 import type { ServiceKeyPhase } from './use-service-key-creation'
 
-function withoutCredential(page: CredentialPage, id: string): CredentialPage {
-  return { ...page, credentials: page.credentials.filter(item => item.credential_id !== id) }
+const CAPACITY_WARNING_RATIO = 0.9
+
+function withoutCredential(page: CredentialPage, id: string, usage: CredentialCapacity['usage']): CredentialPage {
+  if (!('usage' in page)) return page
+  return { ...page, usage, credentials: page.credentials.filter(item => item.credential_id !== id) }
+}
+
+function CapacityNotice({ usage, limits }: CredentialCapacity) {
+  const t = useCopy(relayCopy)
+  const { issued, account_bound: accounts } = usage
+  if (issued < limits.issued * CAPACITY_WARNING_RATIO && accounts < limits.account_bound * CAPACITY_WARNING_RATIO) return null
+  const nodeFull = issued >= limits.issued
+  const accountFull = accounts >= limits.account_bound
+  return <div className="notice warning credential-capacity" role="status">
+    <Icon name="alert" />
+    <div><span>{t.issuedCount(issued, limits.issued)}</span>
+      {accounts > 0 && <span>{t.accountDeviceCount(accounts, limits.account_bound)}</span>}
+      {nodeFull && <div>{t.freeNodeSlot}</div>}
+      {accountFull && <div>{t.freeAccountSlot}</div>}</div>
+  </div>
 }
 
 interface InventoryProps {
@@ -33,7 +51,7 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
 }) {
   const t = useCopy(relayCopy)
   const shared = useCopy(sharedCopy)
-  const list = useResource(history ? api.revokedCredentials : api.activeCredentials)
+  const list = useResource<CredentialPage>(history ? api.revokedCredentials : api.activeCredentials)
   const { reload } = list
   const keyWasReady = useRef(keyPhase === 'ready')
   useEffect(() => {
@@ -43,7 +61,7 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
     keyWasReady.current = keyReady
   }, [history, keyPhase, reload])
   const page = list.value
-  const cursor = page?.next_cursor
+  const cursor = page && 'next_cursor' in page ? page.next_cursor : null
   const action = useAction()
   const [selected, setSelected] = useState<Credential | null>(null)
   const [stop, setStop] = useState(false)
@@ -54,8 +72,8 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
     setSelected(null)
     void action.run(async () => {
       const alreadyRevoked = target.revoked_at != null
-      await api.revoke(target.credential_id, forced || alreadyRevoked || stop)
-      if (!alreadyRevoked) list.update(current => withoutCredential(current, target.credential_id))
+      const { usage } = await api.revoke(target.credential_id, forced || alreadyRevoked || stop)
+      if (!alreadyRevoked) list.update(current => withoutCredential(current, target.credential_id, usage))
       return message(relayCopy, alreadyRevoked ? 'stoppingShares' : 'credentialRevoked')
     })
   }
@@ -67,6 +85,7 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
           disabled={list.busy || action.busy} onClick={list.reload}><Icon name={list.busy ? 'loader' : 'refresh'} size={17} /></button>
         {(!history || keyPhase !== 'idle') && <ServiceKeyEntry phase={keyPhase} />}</div></div>
     <Notice feedback={keyFeedback} /><Notice feedback={action.feedback} /><ReadError error={list.error} retry={list.retry} />
+    {page && 'limits' in page && <CapacityNotice usage={page.usage} limits={page.limits} />}
     {!page && list.busy && <p className="pending" role="status"><Icon name="loader" />{t.loadingCredentials}</p>}
     {page?.credentials.length === 0 && <EmptyState icon="key" title={history ? t.noRevokedCredentials : t.noCredentials}>
       {!history && <p>{t.grantAccess}</p>}</EmptyState>}
@@ -74,8 +93,9 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
       <thead><tr><th scope="col">{t.credentialName}</th><th scope="col">{t.lastUsed}</th>
         <th scope="col">{history ? t.revokedAt : t.status}</th><th scope="col"><span className="sr-only">{t.actions}</span></th></tr></thead>
       <tbody>{page.credentials.map(item => <tr key={item.credential_id}>
-        <th scope="row"><div className="credential-name"><span className="row-icon"><Icon name="key" size={19} /></span>{item.name}</div></th>
-        <td className="credential-used">{item.last_used_at == null ? t.neverUsed : <>
+        <th scope="row"><div className="credential-name"><span className="row-icon"><Icon name="key" size={19} /></span>
+          <div><bdi>{item.name}</bdi><small>{t.credentialSources[item.source]}</small></div></div></th>
+        <td className="credential-used">{item.last_used_at == null ? t.noUsageRecorded : <>
           <span className="mobile-label">{t.lastUsed} </span><DateStamp millis={item.last_used_at} /></>}</td>
         <td className="credential-status">{item.revoked_at == null ? <Badge tone="good">{t.active}</Badge> : <>
           <span className="mobile-label">{t.revokedAt} </span><DateStamp millis={item.revoked_at} /></>}</td>
@@ -90,6 +110,7 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
       }))}>{list.busy ? shared.loadingMore : shared.loadMore}</button></div>}
     {selected && <Confirm title={stopping ? t.confirmStop : t.confirmRevoke(selected.name)} confirm={confirm}
       onCancel={() => setSelected(null)} onConfirm={() => revokeSelected(selected)}>
+      <p>{t.credentialSources[selected.source]}</p>
       {forced || stopping
         ? <p>{t.directContinues}</p>
         : <><p>{t.revokeConsequences}</p>

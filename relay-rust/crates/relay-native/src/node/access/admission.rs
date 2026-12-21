@@ -275,7 +275,7 @@ impl Service {
                 }
             }
         }
-        let (class, allowance) = state.class(attribution, now);
+        let (class, allowance) = state.scheduling_policy(attribution).class(now);
         drop(state);
         Authorization::Granted {
             attribution,

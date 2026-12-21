@@ -5,7 +5,7 @@ mod devices;
 mod policy;
 mod quota;
 pub(crate) use admission::{Authorization, Bearer, Refusal, RefusalReason};
-pub(crate) use control::{AccessSnapshot, AccessUpdate, AuthorityState};
+pub(crate) use control::{AccessSnapshot, AccessUpdate, AuthorityState, SettledAccounts};
 use devices::CredentialIndex;
 pub(crate) use devices::{BoundAccount, DeviceCredential, DeviceKeys};
 pub(super) use policy::PreparedPolicy;
@@ -49,6 +49,29 @@ pub(super) enum NodeAdmission {
     Draining,
     AuthorityDisabled,
     ContributionDisabled,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SchedulingPolicy {
+    Fixed(Class),
+    Account {
+        issuer: Issuer,
+        account: AccountId,
+        quota: Option<Quota>,
+        settled_epoch: u64,
+    },
+}
+
+impl SchedulingPolicy {
+    pub(super) fn class(self, now: u64) -> (Class, Option<Allowance>) {
+        match self {
+            Self::Fixed(class) => (class, None),
+            Self::Account { quota, .. } => {
+                let allowance = quota.map_or(Allowance::Stale, |snapshot| snapshot.allowance(now));
+                (Entitlement::class(allowance), Some(allowance))
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -98,6 +121,24 @@ impl Default for Service {
             revocation_writer: Arc::default(),
             changes: watch::channel(0).0,
             class_revision: Arc::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct QuotaPruning {
+    day: u64,
+    pruned: usize,
+}
+
+impl QuotaPruning {
+    pub(super) fn log(self) {
+        if self.pruned != 0 {
+            tracing::debug!(
+                event = "runtime_quotas_pruned",
+                day = self.day,
+                pruned = self.pruned
+            );
         }
     }
 }
@@ -213,17 +254,32 @@ impl Service {
         self.read().owner(attribution)
     }
 
-    pub(super) fn classifier(&self, now: u64) -> impl Fn(Attribution) -> Class + '_ {
+    pub(super) fn classifier(&self) -> impl Fn(Attribution) -> SchedulingPolicy + '_ {
         let state = self.read();
-        move |attribution| state.class(attribution, now).0
+        move |attribution| state.scheduling_policy(attribution)
     }
 
+    #[cfg(test)]
     pub fn class(&self, attribution: Attribution, now: u64) -> (Class, Option<Allowance>) {
-        self.read().class(attribution, now)
+        self.classifier()(attribution).class(now)
     }
 
     pub(crate) fn allowance(&self, issuer: Issuer, account: AccountId, now: u64) -> Allowance {
         self.read().quotas.allowance((issuer, account), now)
+    }
+
+    pub(super) fn priority_baseline(
+        &self,
+        issuer: Issuer,
+        account: AccountId,
+        day: u64,
+        now: u64,
+    ) -> Option<(u64, u64)> {
+        let snapshot = self.read().quotas.snapshot((issuer, account))?;
+        (snapshot.day == day && snapshot.allowance(now) != Allowance::Stale)
+            .then_some(snapshot.balance)
+            .flatten()
+            .map(|balance| (snapshot.version, balance.remaining_priority_seconds))
     }
 
     pub fn refresh(&self, issuer: Issuer, account: AccountId, next: Entitlement, now: u64) -> bool {
@@ -251,15 +307,15 @@ impl Service {
         changed
     }
 
-    pub(super) fn expire_quotas(&self, now: u64) {
+    pub(super) fn expire_quotas(&self, now: u64) -> QuotaPruning {
         let day = now / DAY_SECONDS;
         // Skip the exclusive lock on the 1s scheduler tick when no quota deadline is due.
         if !self.read().quotas.needs_retire(day, now) {
-            return;
+            return QuotaPruning::default();
         }
-        let pruned = self.write().quotas.retire_before(day, now);
-        if pruned != 0 {
-            tracing::debug!(event = "runtime_quotas_pruned", day, pruned);
+        QuotaPruning {
+            day,
+            pruned: self.write().quotas.retire_before(day, now),
         }
     }
 
@@ -333,16 +389,23 @@ impl State {
                 .map_or(self.policy.anonymous, |p| p.anonymous)
     }
 
-    pub(super) fn class(&self, attribution: Attribution, now: u64) -> (Class, Option<Allowance>) {
+    fn scheduling_policy(&self, attribution: Attribution) -> SchedulingPolicy {
         match attribution {
-            Attribution::Credential { .. } if self.owner(attribution) => (Class::Owner, None),
-            Attribution::Credential { .. } => (Class::Priority, None),
-            Attribution::Anonymous => (Class::Lowest, None),
+            Attribution::Credential { .. } if self.owner(attribution) => {
+                SchedulingPolicy::Fixed(Class::Owner)
+            }
+            Attribution::Credential { .. } => SchedulingPolicy::Fixed(Class::Priority),
+            Attribution::Anonymous => SchedulingPolicy::Fixed(Class::Lowest),
             Attribution::Account {
                 issuer, account, ..
             } => {
-                let allowance = self.quotas.allowance((issuer, account), now);
-                (Entitlement::class(allowance), Some(allowance))
+                let (quota, settled_epoch) = self.quotas.scheduling_state((issuer, account));
+                SchedulingPolicy::Account {
+                    issuer,
+                    account,
+                    quota,
+                    settled_epoch,
+                }
             }
         }
     }

@@ -1,15 +1,21 @@
 //! Node-wide pacing, with one fair scheduling identity for both session directions.
+mod classification;
 mod contention;
 mod handoff;
 mod pacing;
 mod preemption;
+mod priority_ledger;
 mod scheduling;
 
 use crate::connection::{WritePermit, WriteWindow};
+use classification::{ClassChanges, Reclassification, SchedulingDecision};
 use handoff::WriterId;
 use scheduling::State;
 
-use super::{access::Service, usage::Collector};
+use super::{
+    access::Service,
+    usage::{Collector, PrioritySpan},
+};
 use contention::Sample;
 use pacing::Bandwidth;
 use std::{
@@ -20,7 +26,9 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
-use windshare_relay_access::{AccountId, Attribution, Principal, entitlement::Class};
+#[cfg(test)]
+use windshare_relay_access::entitlement::Class;
+use windshare_relay_access::{Attribution, Principal};
 use windshare_relay_core::{flow::FlowKey, sessions::SessionKey};
 
 const TICK: Duration = Duration::from_millis(5);
@@ -60,17 +68,10 @@ pub struct LaneLease {
     governor: Governor,
 }
 
-#[must_use]
-#[derive(Default)]
-struct ScheduleEffects {
-    emitted: Vec<(AccountId, u64)>,
-    reclassified: Vec<(Principal, Class, Class)>,
-}
-
 impl Governor {
     pub fn new(access: Service, usage: Collector) -> Self {
         Self {
-            state: Arc::new(Mutex::new(State::new())),
+            state: Arc::new(Mutex::new(State::with_access(access.clone()))),
             access,
             usage,
             wake: Arc::default(),
@@ -78,6 +79,10 @@ impl Governor {
             preempting: Arc::default(),
             egress: Arc::default(),
         }
+    }
+
+    pub(super) fn governs_bandwidth(&self) -> bool {
+        self.paced.load(Ordering::Acquire)
     }
 
     pub(super) fn publish_capacity<T>(
@@ -103,16 +108,11 @@ impl Governor {
             let effects = if change.governed {
                 self.schedule_locked(&mut state, None, Sample::now(now), |_| {})
             } else {
-                let emitted = if self.usage.is_configured() {
-                    state.close_contention(Sample::now(now))
-                } else {
-                    Vec::new()
-                };
-                state.reset();
-                ScheduleEffects {
-                    emitted,
-                    reclassified: Vec::new(),
+                if self.usage.is_configured() {
+                    state.close_contention(Sample::now(now));
                 }
+                state.reset();
+                ClassChanges::default()
             };
             self.paced.store(change.governed, Ordering::Release);
             self.preempting.store(change.preempting, Ordering::Release);
@@ -121,10 +121,11 @@ impl Governor {
             }
             effects
         } else {
-            ScheduleEffects::default()
+            ClassChanges::default()
         };
+        let exhausted = state.ledger.take_exhaustions();
         drop(state);
-        self.finish_schedule(effects);
+        log_effects(effects, exhausted);
         if change.changed {
             tracing::info!(
                 event = "governor_capacity_changed",
@@ -142,10 +143,7 @@ impl Governor {
         let mut state = self.state.lock().unwrap();
         let initial = state.pacing.replenish(Instant::now());
         let mut remaining = initial;
-        assert!(remaining.reserve(
-            windshare_relay_access::entitlement::Class::Lowest,
-            MAX_FRAME
-        ));
+        assert!(remaining.reserve(Class::Lowest, MAX_FRAME));
         state.pacing.charge(&initial, &remaining);
     }
 
@@ -173,12 +171,21 @@ impl Governor {
         window: Arc<WriteWindow>,
     ) -> Option<LaneLease> {
         let mut state = self.state.lock().expect("governor");
-        let class = self
-            .access
-            .class(attribution, super::now().unsigned_abs())
-            .0;
-        let id = state.register(Key::from(flow.session()), attribution, class, wake, window)?;
+        let policy = self.access.classifier()(attribution);
+        let utc = Sample::now(Instant::now()).utc;
+        let decision = state.ledger.classify_at(policy, utc);
+        let key = Key::from(flow.session());
+        let id = state.register(key, attribution, decision.class(), wake, window)?;
         drop(state);
+        if let Principal::Account { issuer, account } = attribution.principal(key.0) {
+            tracing::debug!(
+                event = "governor_lane_registered",
+                ?issuer, ?account, lane = id, applied_at = utc.as_secs(),
+                authority_allowance = ?decision.authority_allowance(),
+                effective_class = ?decision.class(),
+                reason = decision.reason(),
+            );
+        }
         Some(LaneLease {
             id,
             governor: self.clone(),
@@ -199,7 +206,7 @@ impl Governor {
         // With one local flow and no outstanding scheduled work, the socket is
         // the only bottleneck. The ordinary unpaced path takes no node-wide lock.
         if flows.len() == 1
-            && !self.paced.load(Ordering::Acquire)
+            && !self.governs_bandwidth()
             && !window.scheduled.load(Ordering::Relaxed)
         {
             let bytes = flows.next()?.1.next()?;
@@ -227,8 +234,9 @@ impl Governor {
         if !was_waiting && state.waiting() {
             self.wake.notify_one();
         }
+        let exhausted = state.ledger.take_exhaustions();
         drop(state);
-        self.finish_schedule(effects);
+        log_effects(effects, exhausted);
         log_preemption(preemption);
         grant
     }
@@ -241,29 +249,33 @@ impl Governor {
         caller: Option<WriterId>,
         sample: Sample,
         before_grant: impl FnOnce(&mut State),
-    ) -> ScheduleEffects {
-        let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
+    ) -> ClassChanges {
+        let meter = self.usage.reporting_issuer().map(|issuer| {
+            state.ledger.bind(issuer);
+            (issuer, sample)
+        });
+        let changes = state.refresh_classes_at(&self.access, sample.utc);
         before_grant(state);
-        let emitted = state.grant_pending(caller, sample.monotonic, self.meter(sample));
-        ScheduleEffects {
-            emitted,
-            reclassified,
+        state.grant_pending(caller, sample.monotonic, meter);
+        changes
+    }
+
+    pub(super) fn checkpoint_priority(&self) -> u64 {
+        // Transfer ownership at the same lock boundary as each scheduling decision.
+        // Publishing after unlocking on every grant lets a report overtake its tail.
+        let (spans, epoch) = {
+            let mut state = self.state.lock().expect("governor");
+            let spans = state.checkpoint_priority(Sample::now(Instant::now()));
+            let epoch = state.ledger.advance_epoch();
+            let exhausted = state.ledger.take_exhaustions();
+            drop(state);
+            log_effects(ClassChanges::default(), exhausted);
+            (spans, epoch)
+        };
+        if !spans.is_empty() {
+            self.usage.record_priority(&spans);
         }
-    }
-
-    fn finish_schedule(&self, effects: ScheduleEffects) {
-        self.collect(&effects.emitted);
-        log_reclassifications(effects.reclassified);
-    }
-
-    fn meter(&self, sample: Sample) -> Option<(windshare_relay_access::Issuer, Sample)> {
-        self.usage.reporting_issuer().map(|issuer| (issuer, sample))
-    }
-
-    fn collect(&self, emitted: &[(AccountId, u64)]) {
-        if !emitted.is_empty() {
-            self.usage.record_priority(emitted);
-        }
+        epoch
     }
 
     pub async fn run(&self) {
@@ -285,8 +297,9 @@ impl Governor {
         let preemption = state.pacing.observe_wire(&self.egress, sample.monotonic);
         let effects = self.schedule_locked(&mut state, None, sample, |_| {});
         let waiting = state.waiting();
+        let exhausted = state.ledger.take_exhaustions();
         drop(state);
-        self.finish_schedule(effects);
+        log_effects(effects, exhausted);
         log_preemption(preemption);
         waiting
     }
@@ -307,14 +320,13 @@ fn log_preemption(transition: Option<preemption::Transition>) {
     }
 }
 
-fn log_reclassifications(reclassified: Vec<(Principal, Class, Class)>) {
-    for (principal, from, to) in reclassified {
-        tracing::info!(
-            event = "governor_principal_reclassified",
-            ?principal,
-            ?from,
-            ?to,
-        );
+fn log_effects(effects: ClassChanges, exhausted: Vec<priority_ledger::Exhaustion>) {
+    effects.pruning.log();
+    for effect in effects.reclassified {
+        effect.log();
+    }
+    for event in exhausted {
+        event.log();
     }
 }
 
@@ -329,10 +341,11 @@ impl Drop for LaneLease {
             self.governor
                 .schedule_locked(&mut state, None, Sample::now(Instant::now()), |_| {})
         } else {
-            ScheduleEffects::default()
+            ClassChanges::default()
         };
+        let exhausted = state.ledger.take_exhaustions();
         drop(state);
-        self.governor.finish_schedule(effects);
+        log_effects(effects, exhausted);
     }
 }
 
@@ -343,3 +356,7 @@ mod saturation_tests;
 #[cfg(test)]
 #[path = "governor/governor_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "governor/service_tests.rs"]
+mod service_tests;

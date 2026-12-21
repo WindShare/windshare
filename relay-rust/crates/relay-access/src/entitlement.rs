@@ -34,6 +34,16 @@ pub enum Allowance {
     Stale,
 }
 
+pub const fn expires_at(issued_at: u64) -> u64 {
+    let lifetime = issued_at.saturating_add(ENTITLEMENT_LIFETIME);
+    let midnight = (issued_at / DAY_SECONDS + 1).saturating_mul(DAY_SECONDS);
+    if lifetime < midnight {
+        lifetime
+    } else {
+        midnight
+    }
+}
+
 impl Entitlement {
     pub const fn allowance(self, now: u64) -> Allowance {
         if self.day != now / DAY_SECONDS || now >= self.valid_until {
@@ -60,8 +70,7 @@ impl Entitlement {
             && self.remaining_priority_seconds <= DAY_SECONDS
             && self.day == issued_at / DAY_SECONDS
             && self.valid_until > issued_at
-            && self.valid_until <= issued_at.saturating_add(ENTITLEMENT_LIFETIME)
-            && self.valid_until <= (self.day + 1).saturating_mul(DAY_SECONDS)
+            && self.valid_until <= expires_at(issued_at)
     }
 
     pub const fn supersedes(self, previous: Self) -> bool {

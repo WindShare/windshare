@@ -220,30 +220,41 @@ fn priority_records_require_canonical_bounded_intervals_in_the_reported_day() {
         priority_intervals: intervals,
     };
     let created = DAY_SECONDS + 4;
-    assert!(record(vec![DayInterval(0, 1), DayInterval(2, 4)]).valid(created));
+    assert!(record(vec![DayIntervalMs(0, 1), DayIntervalMs(2, 4)]).valid(created));
+    let mut wire = serde_json::to_value(record(vec![DayIntervalMs(0, 150)])).unwrap();
+    let intervals = wire
+        .as_object_mut()
+        .unwrap()
+        .remove("priority_intervals_ms")
+        .unwrap();
+    wire["priority_intervals"] = intervals;
+    assert!(serde_json::from_value::<UsageRecord>(wire).is_err());
     for intervals in [
-        vec![DayInterval(3, 3)],
-        vec![DayInterval(3, 2)],
-        vec![DayInterval(0, 86_401)],
-        vec![DayInterval(0, 2), DayInterval(2, 4)],
-        vec![DayInterval(3, 4), DayInterval(1, 2)],
-        vec![DayInterval(0, 3), DayInterval(2, 4)],
+        vec![DayIntervalMs(3, 3)],
+        vec![DayIntervalMs(3, 2)],
+        vec![DayIntervalMs(0, 86_400_001)],
+        vec![DayIntervalMs(0, 2), DayIntervalMs(2, 4)],
+        vec![DayIntervalMs(3, 4), DayIntervalMs(1, 2)],
+        vec![DayIntervalMs(0, 3), DayIntervalMs(2, 4)],
     ] {
         assert!(!record(intervals).valid(created));
     }
-    let skew_end = u32::try_from(4 + CLOCK_SKEW).unwrap();
-    assert!(record(vec![DayInterval(0, skew_end)]).valid(created));
-    assert!(!record(vec![DayInterval(0, skew_end + 1)]).valid(created));
+    let skew_end = u32::try_from((4 + CLOCK_SKEW) * MILLIS_PER_SECOND).unwrap();
+    assert!(record(vec![DayIntervalMs(0, skew_end)]).valid(created));
+    assert!(!record(vec![DayIntervalMs(0, skew_end + 1)]).valid(created));
     let late = UsageRecord {
         day: u64::MAX / DAY_SECONDS,
-        ..record(vec![DayInterval(0, 86_400)])
+        ..record(vec![DayIntervalMs(0, 86_400_000)])
     };
     assert!(!late.valid(u64::MAX));
     let many = (0..=u32::try_from(MAX_RECORD_INTERVALS).unwrap())
-        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .map(|i| DayIntervalMs(2 * i, 2 * i + 1))
         .collect();
     assert!(!record(many).valid(2 * DAY_SECONDS));
-    assert_eq!(serde_json::to_string(&DayInterval(0, 1)).unwrap(), "[0,1]");
+    assert_eq!(
+        serde_json::to_string(&DayIntervalMs(0, 1)).unwrap(),
+        "[0,1]"
+    );
 }
 
 #[test]

@@ -7,7 +7,7 @@ import { Icon } from '../ui/Icon'
 import { useCopy } from '../ui/use-locale'
 import { relayCopy } from './locales'
 import { RequestError } from '../ui/request'
-import type { RelayClient } from './api'
+import type { Capabilities, RelayClient } from './api'
 
 export function CodeEntry() {
   const t = useCopy(relayCopy)
@@ -23,23 +23,30 @@ export function CodeEntry() {
   </section>
 }
 
-export function Pairing({ api, code }: { api: RelayClient; code: string }) {
+export function Pairing({ api, code, capabilities }: {
+  api: RelayClient
+  code: string
+  capabilities: Capabilities
+}) {
   const t = useCopy(relayCopy)
   const requests = useResource(api.enrollments)
   const device = requests.value?.find(entry => entry.user_code === code)
-  const [approved, setApproved] = useState(false)
-  const [expired, setExpired] = useState(false)
+  const [outcome, setOutcome] = useState<'owner' | 'account' | 'expired'>()
   const action = useAction()
   useEffect(() => {
     if (!device) return
-    const timer = window.setTimeout(() => setExpired(true), Math.max(0, device.expires_at - Date.now()))
+    const timer = window.setTimeout(() => setOutcome(result => result ?? 'expired'), Math.max(0, device.expires_at - Date.now()))
     return () => window.clearTimeout(timer)
   }, [device])
-  if (approved) return <FocusPage icon="check" label={t.pairing} title={t.approved}>
+  if (outcome === 'account') return <FocusPage icon="alert" label={t.pairing} title={t.accountApproved}>
+    <p className="lead" role="status">{t.accountApprovedHint}</p>
+    <BackLink href="/">{t.backToAccess}</BackLink>
+  </FocusPage>
+  if (outcome === 'owner') return <FocusPage icon="check" label={t.pairing} title={t.approved}>
     <p className="lead" role="status">{t.approvedHint}</p>
     <BackLink href="/">{t.backToAccess}</BackLink>
   </FocusPage>
-  if (expired && !action.busy) return <FocusPage icon="clock" label={t.pairing} title={t.pairingExpired}>
+  if (outcome === 'expired' && !action.busy) return <FocusPage icon="clock" label={t.pairing} title={t.pairingExpired}>
     <p className="lead">{t.restartPairing}</p><BackLink href="/">{t.backToAccess}</BackLink>
   </FocusPage>
   if (!device && requests.error) return <FocusPage icon="alert" label={t.pairing} title={t.lookupFailed}>
@@ -51,15 +58,17 @@ export function Pairing({ api, code }: { api: RelayClient; code: string }) {
     <BackLink href="/">{t.differentCode}</BackLink>
   </FocusPage>
   return <FocusPage icon="pair" label={t.pairing} title={device.device_name}>
-    <p className="lead">{t.matchCode}</p>
+    <p className="lead">{capabilities.owner_relay_priority ? t.matchCodeWithPriority : t.matchCode}</p>
     <div className="pair-code"><span>{t.deviceCode}</span><strong>{device.user_code}</strong></div>
     <Notice feedback={action.feedback} />
     <button className="wide" disabled={action.busy} onClick={() => void action.run(async () => {
       try {
         await api.approve(device)
-        setApproved(true)
+        setOutcome('owner')
       } catch (error) {
-        if (error instanceof RequestError && error.code === 'expired_token') setExpired(true)
+        if (!(error instanceof RequestError)) throw error
+        if (error.code === 'already_approved_by_account') setOutcome('account')
+        else if (error.code === 'expired_token') setOutcome('expired')
         else throw error
       }
     })}><Icon name={action.busy ? 'loader' : 'check'} size={17} />{action.busy ? t.approving : t.approveDevice}</button>

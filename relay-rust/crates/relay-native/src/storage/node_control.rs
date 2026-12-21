@@ -16,6 +16,50 @@ const NEXT_USAGE_BATCH_SQL: &str = "SELECT slot,node,created_at,records,seq,batc
 pub const OVERSIZED_USAGE_BATCH_REASON: &str = "oversized_usage_batch";
 pub const USAGE_SEQUENCE_CONFLICT_REASON: &str = "usage_sequence_conflict";
 
+// A long outage must not turn a diagnostic snapshot into an unbounded
+// scan under the SQLite lock shared with relay control.
+const BACKLOG_SAMPLE_LIMIT: u32 = 64;
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct UsageBacklog {
+    pub head_slot: i64,
+    pub head_created_at: u64,
+    pub batches: u32,
+    pub record_bytes: u64,
+    pub truncated: bool,
+}
+
+impl UsageBacklog {
+    fn read(connection: &Connection, issuer: Issuer) -> Result<Option<Self>> {
+        // SQLite knows BLOB lengths without reading the payload. Slot order
+        // identifies the next delivery even after a backward clock adjustment.
+        let mut statement = connection.prepare(
+            "SELECT slot, created_at, length(records) FROM usage_outbox
+             WHERE issuer=?1 ORDER BY slot LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![issuer, BACKLOG_SAMPLE_LIMIT + 1])?;
+        let Some(head) = rows.next()? else {
+            return Ok(None);
+        };
+        let mut backlog = Self {
+            head_slot: head.get(0)?,
+            head_created_at: u64::try_from(head.get::<_, i64>(1)?)?,
+            batches: 1,
+            record_bytes: u64::from(head.get::<_, u32>(2)?),
+            truncated: false,
+        };
+        while let Some(row) = rows.next()? {
+            if backlog.batches == BACKLOG_SAMPLE_LIMIT {
+                backlog.truncated = true;
+                break;
+            }
+            backlog.batches += 1;
+            backlog.record_bytes += u64::from(row.get::<_, u32>(2)?);
+        }
+        Ok(Some(backlog))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingUsageBatch {
     pub slot: i64,
@@ -125,6 +169,17 @@ impl Database {
         Ok(needed)
     }
 
+    pub(crate) fn usage_backlog(&self, issuer: Issuer) -> Result<Option<UsageBacklog>> {
+        let connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow!("database lock"))?;
+        let backlog = UsageBacklog::read(&connection, issuer);
+        drop(connection);
+        backlog
+    }
+
     #[cfg(test)]
     pub(crate) fn has_usage_cursor(&self, issuer: Issuer) -> Result<bool> {
         let connection = self
@@ -168,6 +223,7 @@ impl Database {
         batches: &[Vec<UsageRecord>],
     ) -> Result<()> {
         ensure!(issuer != [0; 32] && node != [0; 32], "invalid usage batch");
+        ensure!(!batches.is_empty(), "empty usage submission");
         let created_at_sql = i64::try_from(created_at)?;
         let budget = super::usage_batch::Budget::new(issuer, node, created_at)?;
         let mut encoded = Vec::with_capacity(batches.len());

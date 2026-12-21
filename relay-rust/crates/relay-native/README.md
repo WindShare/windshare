@@ -55,6 +55,9 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
   Owner traffic bypasses public pacing and the public daily budget.
 - `node.access`: local credentials/owner principals, trusted issuer certificates,
   `shares_per_principal` and `owner_reserved_shares`.
+- The console allows 1,000 active credentials. Account-approved devices can occupy
+  up to 990. Owner-approved devices and service keys can use all available slots.
+  At the account limit, revoke an account device to make room for another.
 - `node.authority`: official usage endpoint and issuer; see
   [Authority setup](../network-authority/README.md). Local owners require no authority.
 
@@ -71,11 +74,28 @@ Owners preempt public traffic. During congestion the governor shares public band
 between Priority, Standard and Lowest at a 30:5:1 ratio, then fairly across principals
 and sessions. Local service keys receive Priority. Idle capacity is shared.
 
-Official accounts spend priority time only when competing with another principal for
-saturated bandwidth. The authority unions usage intervals across nodes by UTC day.
-Spending the daily priority time moves an account to Standard. Spending its relay data,
-or waiting for a fresh allowance, moves it to Lowest. Completed socket writes count
-toward daily relay data. Admin blocks and credential revocations independently control access.
+Official accounts spend priority time only during saturated competition with another
+principal. Metering starts once an account actually claims a send permit, stays
+continuous across normal rotation and bounded writer handoffs, and stops immediately
+on pauses, blocked writers or scheduler stalls. Queueing and unclaimed reservations
+are free. After 150 ms of service the entire burst counts; a quiet second separates
+bursts.
+
+The governor tracks a lightweight per-account estimate of unreflected local
+priority spend alongside the latest authority balance. Authority balance drops
+offset local spend first (so concurrent transfers across multiple relays do not
+double-count), and any residual in-flight estimate self-heals once the outbox
+drains and a fresh authority snapshot is applied. Local or confirmed priority
+exhaustion gives Standard. Exhausted data or a stale allowance gives Lowest.
+Registration logs show `policy_class`. Governor logs show `effective_class`,
+`authority_allowance` and `reason`.
+Completed socket writes count toward daily data. Blocks and revocations
+govern access.
+
+The reporter flushes due usage every minute. With a backlog it waits five seconds
+after each successful reply. Failures back off independently. The `usage_backlog`
+event reports head age, batch count and stored record bytes. With `truncated=true`,
+counts and bytes cover only the first 64 queued batches.
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP intent survives restart through cleanup.
 The relay retains the final receipt for 24 hours and reclaims expired rows in batches.
