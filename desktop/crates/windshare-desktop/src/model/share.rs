@@ -64,6 +64,8 @@ const fn classify_configuration_recovery(
                 // filesystem is fixed outside WindShare.
                 ConfigFailureKind::NotRegularFile
                 | ConfigFailureKind::ParentNotDirectory
+                | ConfigFailureKind::CommitPending
+                | ConfigFailureKind::CommitUnknown
                 | ConfigFailureKind::CorruptCommit => {
                     ConfigurationRecovery::RetryAfterFilesystemRepair
                 }

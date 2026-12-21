@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/engine/relayconfig"
 )
 
 func replacementOffer(t *testing.T, service *Service, input Request) InstallationDecision {
@@ -139,4 +140,12 @@ func TestRejectedKeyReplacementRetainsClaim(t *testing.T) {
 	failure := errors.New("disk unavailable")
 	deps.Store = unwritableSetupStore{memoryStore: store, failure: failure}
 	reject("manual", failure)
+
+	// If the replacement might already be active, only a fresh read can
+	// establish whether the original installation is still available.
+	deps.Store = unwritableSetupStore{memoryStore: store, failure: relayconfig.ErrCommitUnknown}
+	_, err := New(deps).Run(t.Context(), input, nil)
+	if _, offered := errors.AsType[*InterruptedInstallation](err); offered || !errors.Is(err, relayconfig.ErrCommitUnknown) {
+		t.Fatal("offered an unverified installation after an uncertain commit", err)
+	}
 }

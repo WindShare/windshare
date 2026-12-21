@@ -23,6 +23,11 @@ const (
 var (
 	maxConfigSizeDetail = fmt.Sprintf("exceeds maximum size of %d KiB", maxConfigKiB)
 
+	// ErrCommitPending means the requested settings are durable and readable.
+	// ErrCommitUnknown requires checking the current state before another edit.
+	ErrCommitPending = statefile.ErrSettingsPending
+	ErrCommitUnknown = statefile.ErrSettingsUnknown
+
 	// ErrEmptyConfigFileEnv reports that WINDSHARE_CONFIG_FILE is set to an empty
 	// string, which cannot name a configuration file.
 	ErrEmptyConfigFileEnv = errors.New(
@@ -77,6 +82,8 @@ const (
 	FailureNotDirectory   FailureKind = "parent_not_directory"
 	FailureNotRegularFile FailureKind = "not_regular_file"
 	FailureCorruptCommit  FailureKind = "corrupt_commit"
+	FailureCommitPending  FailureKind = "commit_pending"
+	FailureCommitUnknown  FailureKind = "commit_unknown"
 	FailureStorageIO      FailureKind = "storage_io"
 	FailureOversized      FailureKind = "oversized"
 	FailureRepeatedMember FailureKind = "repeated_member"
@@ -373,6 +380,9 @@ func wrapTransactionError(path string, origin PathOrigin, op AccessOp, err error
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, ErrCommitPending) || errors.Is(err, ErrCommitUnknown) {
+		return wrapConfigError(path, origin, op, err)
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
@@ -514,6 +524,10 @@ func classifyCause(err error) FailureKind {
 
 func classifyStateError(err error) (FailureKind, bool) {
 	switch {
+	case errors.Is(err, ErrCommitPending):
+		return FailureCommitPending, true
+	case errors.Is(err, ErrCommitUnknown):
+		return FailureCommitUnknown, true
 	case errors.Is(err, statefile.ErrParentNotDirectory):
 		return FailureNotDirectory, true
 	case errors.Is(err, statefile.ErrNotRegularFile):

@@ -258,7 +258,7 @@ func TestCommunityReadsStayLockFreeAndPlanHonorsCancelOnPendingRecovery(t *testi
 	_ = r.ICEPool()
 
 	// When commit.json recovery is pending under lock contention, Plan honors caller ctx cancellation.
-	commitPayload := `[{"name":"settings","data":"eyJwcm9maWxlcyI6W119"},{"name":"community-eligibility.json","data":"e30="}]`
+	commitPayload := `[{"name":"settings","stage_id":"COMMUNITY","data":"eyJwcm9maWxlcyI6W119"},{"name":"community-eligibility.json","data":"e30="}]`
 	if err := statefile.Write(t.Context(), filepath.Join(statefile.StateDirectory(p), "commit.json"), []byte(commitPayload)); err != nil {
 		close(release)
 		t.Fatal(err)

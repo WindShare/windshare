@@ -102,7 +102,20 @@ func (runner Runner) runImport(ctx context.Context, args []string) command.ExitC
 		return command.ExitFailure
 	}
 	if err := runner.Save(config); err != nil {
-		return runner.reportSaveError(log, err)
+		switch {
+		case errors.Is(err, relayconfig.ErrCommitPending):
+			// Re-importing creates a new approval revision. Scripts must not retry
+			// a configuration that is already active.
+			log.Warn("committed", "recovery_pending", true, "candidate_count", len(config.Profiles))
+			runner.writeLine("%s", relayconfig.FormatSaveError(err))
+			return command.ExitOK
+		case errors.Is(err, relayconfig.ErrCommitUnknown):
+			log.Warn("commit_unknown", "stage", "save")
+			runner.writeLine("config import: %s", relayconfig.FormatSaveError(err))
+			return command.ExitFailure
+		default:
+			return runner.reportSaveError(log, err)
+		}
 	}
 	log.Info("committed", "candidate_count", len(config.Profiles), "frontend_configured", config.FrontURL != "")
 	runner.writeLine("Saved sharing configuration with %d relay candidate(s).", len(config.Profiles))
@@ -170,6 +183,7 @@ func (runner Runner) reportSaveError(log *slog.Logger, err error) command.ExitCo
 	if usage {
 		return command.ExitUsage
 	}
+	runner.writeLine("This import did not change your sharing configuration.")
 	return command.ExitFailure
 }
 

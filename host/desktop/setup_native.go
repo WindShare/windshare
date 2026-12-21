@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"os"
 
 	"github.com/windshare/windshare/engine"
@@ -32,19 +33,27 @@ func (setup nativeSetup) defaultDeviceName() string {
 	return relaysetup.DefaultDeviceName(host)
 }
 
+func (setup nativeSetup) savePreference(ctx context.Context, change func(*relayconfig.Config) error) error {
+	_, err := setup.settings.Update(ctx, change)
+	if err != nil && !errors.Is(err, relayconfig.ErrCommitPending) {
+		return err
+	}
+	// Admission and the running network must use the published policy even
+	// while local bookkeeping is waiting for the next read.
+	setup.engine.NotifyRelaySettingsChanged(ctx)
+	return nil
+}
+
 func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
 	var result SetupResult
 	if input.Preference != nil {
-		_, err := setup.settings.Update(ctx, input.Preference.Apply)
-		if err == nil {
-			setup.engine.NotifyRelaySettingsChanged(ctx)
-		}
+		err := setup.savePreference(ctx, input.Preference.Apply)
 		result.FrontendSaved = err == nil && input.Preference.Action == "frontend"
 		result.RelayRemoved = err == nil && input.Preference.Action == "remove"
 		return result, err
 	}
 	if input.FrontURL != "" {
-		if _, err := setup.settings.Update(ctx, func(config *relayconfig.Config) error {
+		if err := setup.savePreference(ctx, func(config *relayconfig.Config) error {
 			config.FrontURL = input.FrontURL
 			return nil
 		}); err != nil {
@@ -53,7 +62,6 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 		// The explicit frontend edit has its own commit point. Relay failure or
 		// cancellation cannot roll it back over a later CLI or GUI edit.
 		result.FrontendSaved = true
-		setup.engine.NotifyRelaySettingsChanged(ctx)
 		if progress != nil {
 			progress(relaysetup.Progress{Stage: "frontend_saved"})
 		}

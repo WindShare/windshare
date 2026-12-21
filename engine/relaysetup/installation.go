@@ -29,20 +29,8 @@ func (run *Service) install(ctx context.Context, observed Snapshot, candidate re
 			}
 			return ErrSettingsChanged
 		}
-		if pending != nil {
-			if err := current.retire(pending); err != nil {
-				return err
-			}
-			if candidate.AccessKey == pending.Credential.AccessKey {
-				return errKeyAwaitingRevocation
-			}
-		} else if current.HasPendingInstallation(candidate.PublicURL) {
-			return ErrSetupSuperseded
-		}
-		for _, work := range current.revocations {
-			if sameRelay(work.RelayURL, candidate.PublicURL) && work.matchesKey(candidate.AccessKey) {
-				return errKeyAwaitingRevocation
-			}
+		if err := current.prepareReplacement(pending, candidate); err != nil {
+			return err
 		}
 		next, err := apply(current.Config, candidate)
 		if err == nil {
@@ -50,10 +38,11 @@ func (run *Service) install(ctx context.Context, observed Snapshot, candidate re
 		}
 		return err
 	})
-	if err != nil {
+	recovering := errors.Is(err, relayconfig.ErrCommitPending)
+	if err != nil && !recovering {
 		// A rejected key or failed write can retry the same choice. A different
 		// attempt or revision must never inherit that choice.
-		if pending != nil && !errors.Is(err, ErrSetupSuperseded) && !errors.Is(err, ErrSettingsChanged) {
+		if pending != nil && !errors.Is(err, relayconfig.ErrCommitUnknown) && !errors.Is(err, ErrSetupSuperseded) && !errors.Is(err, ErrSettingsChanged) {
 			err = pending.offer(expected, err)
 		}
 		return Result{}, err
@@ -64,8 +53,34 @@ func (run *Service) install(ctx context.Context, observed Snapshot, candidate re
 	}
 	// Offline key imports commit independently of the old console.
 	result := installationResult(saved.Config, candidate.PublicURL, "")
-	result.RevocationPending = run.retryRevocations(ctx, saved, Request{URL: candidate.PublicURL}) != nil
+	if recovering {
+		// The new key is active. Defer network cleanup until the receipt is on disk.
+		result.RevocationPending = saved.hasRevocation(candidate.PublicURL)
+	} else {
+		result.RevocationPending = run.retryRevocations(ctx, saved, Request{URL: candidate.PublicURL}) != nil
+	}
 	return result, nil
+}
+
+// Retirement and the new identity must be staged in the same snapshot.
+// A key queued for revocation cannot also become the replacement.
+func (current *Snapshot) prepareReplacement(pending *installationRecord, candidate relayprofile.Candidate) error {
+	if pending != nil {
+		if err := current.retire(pending); err != nil {
+			return err
+		}
+		if candidate.AccessKey == pending.Credential.AccessKey {
+			return errKeyAwaitingRevocation
+		}
+	} else if current.HasPendingInstallation(candidate.PublicURL) {
+		return ErrSetupSuperseded
+	}
+	for _, work := range current.revocations {
+		if sameRelay(work.RelayURL, candidate.PublicURL) && work.matchesKey(candidate.AccessKey) {
+			return errKeyAwaitingRevocation
+		}
+	}
+	return nil
 }
 
 func pendingInstallation(current Snapshot, pending *installationRecord) (relayconfig.Config, error) {

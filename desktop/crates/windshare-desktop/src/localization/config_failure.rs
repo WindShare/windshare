@@ -409,6 +409,18 @@ impl Language {
                 ConfigFailureKind::NotRegularFile,
                 false,
             ) => "配置路径必须是常规文件".into(),
+            (Self::English, _, ConfigFailureKind::CommitPending, _) => {
+                "Settings saved. WindShare will finish updating local records automatically".into()
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::CommitPending, _) => {
+                "配置已保存，WindShare 将自动完成本地记录更新".into()
+            }
+            (Self::English, _, ConfigFailureKind::CommitUnknown, _) => {
+                "Could not confirm the save. Check your settings before retrying".into()
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::CommitUnknown, _) => {
+                "暂时无法确认保存结果，请检查当前配置后再重试".into()
+            }
             (Self::English, _, ConfigFailureKind::CorruptCommit, true) => {
                 format!("Pending configuration update from {CONFIG_FILE_ENV} is invalid")
             }

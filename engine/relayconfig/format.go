@@ -78,6 +78,10 @@ func formatBoundaryError(err error, fallbackOp AccessOp) string {
 
 func formatAccessError(desc ConfigError) string {
 	switch desc.Kind {
+	case FailureCommitPending:
+		return "Sharing configuration saved. WindShare will finish updating local records automatically."
+	case FailureCommitUnknown:
+		return "Could not confirm the save. Check the sharing configuration before retrying."
 	case FailureEmptyEnvPath:
 		return ErrEmptyConfigFileEnv.Error()
 	case FailureOversized, FailureRepeatedMember, FailureInvalidRelay, FailureInvalidFront, FailureInvalidContent:

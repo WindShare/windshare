@@ -43,6 +43,11 @@ func Write(ctx context.Context, path string, data []byte) error {
 	return err
 }
 
+func writeOnce(ctx context.Context, path string, data []byte) error {
+	_, err := publish(ctx, path, data, replaceFileOnce, syncDirectory)
+	return err
+}
+
 func Publish(ctx context.Context, path string, data []byte) (Publication, error) {
 	return publish(ctx, path, data, replaceFile, syncDirectory)
 }

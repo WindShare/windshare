@@ -60,7 +60,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, pr
 	// After a lost reply the remote key may be live. Retry the idempotent
 	// acknowledgement on the next add, unless this intent was withdrawn.
 	defer func() {
-		if resultErr == nil {
+		if resultErr == nil || errors.Is(resultErr, relayconfig.ErrCommitUnknown) {
 			return
 		}
 		// A share can stop while its relay is being configured. Only a
@@ -113,7 +113,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, pr
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, relayconfig.ErrCommitPending) {
 		run.dependencies.Log.Info("relay_installation_commit_failed", "operation_id", pending.OperationID,
 			"enrollment_id", pending.EnrollmentID, "credential_id", pending.Credential.ID, "reason", err)
 		return Result{}, err

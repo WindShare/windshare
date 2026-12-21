@@ -1,6 +1,7 @@
 package statefile
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -14,21 +15,19 @@ func TestImportRecoveryFollowsRenameEvenForIdenticalSettings(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.json")
 		tx := &Transaction{path: path}
 		marker := mutation{Name: SettingsImport, Data: []byte(rand.Text())}
-		changes := []mutation{{Name: Settings, Data: []byte("same")}, marker, {Name: ConsoleApprovals, Delete: true}}
-		source, err := tx.importSource(marker)
-		if err != nil {
-			t.Fatal(err)
-		}
+		settings := mutation{Name: Settings, Data: []byte("same"), StageID: rand.Text()}
+		changes := []mutation{marker, {Name: ConsoleApprovals, Delete: true}, settings}
+		source := tx.stagingPath(settings)
 		journal, err := json.Marshal(changes)
 		if err != nil {
 			t.Fatal(err)
 		}
 		dir := StateDirectory(path)
 		for name, data := range map[string][]byte{
-			path:                                 changes[0].Data,
+			path:                                 settings.Data,
 			filepath.Join(dir, SettingsImport):   []byte("prior"),
 			filepath.Join(dir, ConsoleApprovals): []byte("approved"),
-			source:                               changes[0].Data,
+			source:                               settings.Data,
 			filepath.Join(dir, commitName):       journal,
 		} {
 			if err := Write(t.Context(), name, data); err != nil {
@@ -65,8 +64,9 @@ func TestImportRecoveryCannotApplyUnrelatedSidecars(t *testing.T) {
 	if err := Write(t.Context(), path, []byte("original")); err != nil {
 		t.Fatal(err)
 	}
-	changes := []mutation{{Name: Settings, Data: []byte("replacement")}, {Name: SettingsImport, Data: []byte(rand.Text())}}
-	if err := tx.recoverImport(t.Context(), changes); !errors.Is(err, ErrCorruptCommit) {
+	settings := mutation{Name: Settings, Data: []byte("replacement"), StageID: rand.Text()}
+	sidecars := []mutation{{Name: SettingsImport, Data: []byte(rand.Text())}}
+	if err := tx.recoverSettings(t.Context(), settings, sidecars); !errors.Is(err, ErrCorruptCommit) {
 		t.Fatal("accepted a missing stage with unrelated settings", err)
 	}
 	if _, err := tx.Read(SettingsImport); !errors.Is(err, os.ErrNotExist) {
@@ -82,5 +82,115 @@ func TestImportMarkerRequiresASettingsReplacement(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(StateDirectory(path), SettingsImport)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
+	}
+}
+
+func TestSettingsRenameAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		move func(context.Context, string, string) error
+		want error
+	}{
+		{"confirmed after lost acknowledgement", replaceFile, nil},
+		{"cannot confirm publication", func(_ context.Context, source, _ string) error { return os.Remove(source) }, ErrSettingsUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := Write(t.Context(), path, []byte("old")); err != nil {
+				t.Fatal(err)
+			}
+			tx := &Transaction{path: path, changes: make(map[string]mutation)}
+			settings := mutation{Name: Settings, Data: []byte("new"), StageID: rand.Text()}
+			marker := mutation{Name: SettingsImport, Data: []byte(rand.Text())}
+			lost := errors.New("lost rename acknowledgement")
+			err := tx.commitSettings(t.Context(), settings, []mutation{marker}, func(ctx context.Context, from, to string) error {
+				if err := tc.move(ctx, from, to); err != nil {
+					t.Fatal(err)
+				}
+				return lost
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("unexpected publication result: %v", err)
+			}
+			id, readErr := tx.Read(SettingsImport)
+			if tc.want == nil {
+				if readErr != nil || string(id) != string(marker.Data) {
+					t.Fatal("missing approval revision", readErr)
+				}
+			} else {
+				if !errors.Is(err, lost) || !errors.Is(readErr, os.ErrNotExist) {
+					t.Fatal("unconfirmed import invalidated approval", err, readErr)
+				}
+				if _, err := ReadSettings(t.Context(), path); !errors.Is(err, ErrCorruptCommit) {
+					t.Fatalf("unrelated settings were trusted or overwritten: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCommittedViewWhileRecoveryIsBlocked(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	dir := StateDirectory(path)
+	const oldRecord, newRecord = "setup/old.json", "setup/new.json"
+	if err := Write(t.Context(), filepath.Join(dir, oldRecord), []byte("claimed")); err != nil {
+		t.Fatal(err)
+	}
+	// The first sidecar blocks both later receipts. Readers still need to
+	// see the removal and addition together with the committed settings.
+	barrier := filepath.Join(dir, ConsoleApprovals)
+	if err := os.Mkdir(barrier, privateDirectoryMode); err != nil {
+		t.Fatal(err)
+	}
+	err := Transact(t.Context(), path, func(tx *Transaction) error {
+		if err := tx.Put(Settings, []byte("active")); err != nil {
+			return err
+		}
+		if err := tx.Put(ConsoleApprovals, []byte("approved")); err != nil {
+			return err
+		}
+		if err := tx.Delete(oldRecord); err != nil {
+			return err
+		}
+		return tx.Put(newRecord, []byte("revoking"))
+	})
+	if !errors.Is(err, ErrSettingsPending) {
+		t.Fatal(err)
+	}
+	if err := Transact(t.Context(), path, func(*Transaction) error {
+		t.Fatal("second writer overtook recovery")
+		return nil
+	}); err == nil || errors.Is(err, ErrSettingsPending) || errors.Is(err, ErrSettingsUnknown) {
+		t.Fatal("old journal attributed to new writer", err)
+	}
+	check := func(tx *Transaction) error {
+		names, err := tx.Operations()
+		if err != nil || len(names) != 1 || names[0] != newRecord {
+			t.Fatal("wrong receipt inventory", names, err)
+		}
+		if _, err := tx.Read(oldRecord); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("retired installation visible", err)
+		}
+		for name, want := range map[string]string{Settings: "active", ConsoleApprovals: "approved", newRecord: "revoking"} {
+			if got, err := tx.Read(name); err != nil || string(got) != want {
+				t.Fatal("mixed revisions", name, err)
+			}
+		}
+		if err := tx.Put(Settings, []byte("oops")); err == nil {
+			t.Fatal("mutable recovery snapshot")
+		}
+		return nil
+	}
+	if err := Read(t.Context(), path, check); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(barrier); err != nil {
+		t.Fatal(err)
+	}
+	if err := Read(t.Context(), path, check); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, commitName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("journal remains", err)
 	}
 }
