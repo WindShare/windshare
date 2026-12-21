@@ -6,8 +6,8 @@ const EMAIL_HEAD = /[a-z0-9._%+-]{1,64}\s*@\s*[a-z0-9-]{1,63}\s*[.。]\s*(?=([a-
 const MENTION_END = /\s@[a-z0-9-]+[.。]\s+$/i
 const MAIL_LABEL = /(?:邮箱|e-?mail)\s*:?$/iu
 const DIRECT_THANKS = /(?<![a-z0-9._%+-])thank(?:s|\s+you)$/i
-const NAMED_MENTION = /^[a-zA-Z]+\s+@[A-Z]/
-const REPLY = /^\p{L}+(?:['’]\p{L}|\s+[\p{L}\p{Extended_Pictographic}]|[!?])/u
+const WORD_BEFORE_HANDLE = /^[a-z]+\s+@/i
+const REPLY_SENTENCE = /^(\p{Script=Latin}+(?:(?:['’]|\s+)\p{Script=Latin}+)*)(?:[.!?。]|$)/u
 
 // A formatting mark can separate a phone from another digit or occur inside it.
 // Consume marks only between digits so the outer guards still reject continuous order IDs.
@@ -36,6 +36,16 @@ function followsThanks(visible: string, head: RegExpExecArray): boolean {
   return handleStart < visible.length && DIRECT_THANKS.test(visible.slice(0, handleStart).trimEnd())
 }
 
+// The candidate suffix starts in Latin script. A switch to another script
+// or a separate thank-you can follow an address without being part of it.
+function hasVisibleReply(head: string, following: string): boolean {
+  if (!WORD_BEFORE_HANDLE.test(head)) return false
+  const reply = REPLY_SENTENCE.exec(following)?.[1]
+  if (!reply) return false
+  const thanks = DIRECT_THANKS.exec(reply)
+  return thanks ? thanks.index === 0 : /\s/.test(reply)
+}
+
 // A clipped domain can itself end in a recognizable suffix. Extending the
 // word outside the display limit must not erase that evidence.
 function hasMailSuffix(visible: string, start: number, suffix: string): boolean {
@@ -62,10 +72,7 @@ function classifyEmail(visible: string, full: string, head: RegExpExecArray, suf
 
   if (hasMailSuffix(visible, suffixStart, suffix)) return 'address'
 
-  // Only visible prose can support reading an ambiguous address as a mention.
-  if (thanked) return 'mention'
-  if (NAMED_MENTION.test(head[0]) && REPLY.test(visible.slice(suffixStart))) return 'mention'
-  return 'ambiguous'
+  return thanked || hasVisibleReply(head[0], visible.slice(suffixStart)) ? 'mention' : 'ambiguous'
 }
 
 export function inspectEmails(visible: string, full: string) {

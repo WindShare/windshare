@@ -14,7 +14,7 @@ export function hostSuffixKind(label: string): 'bare' | 'ambiguous' | 'unknown' 
 }
 
 // A spaced address can warrant review without making every matching nickname a link.
-const MAIL_SUFFIXES = new Set(['ai', 'de', 'edu', 'education', 'gov', 'jp', 'tech'])
+const MAIL_SUFFIXES = new Set(['ai', 'cloud', 'de', 'edu', 'education', 'fr', 'gov', 'jp', 'ru', 'tech'])
 
 export function isKnownMailSuffix(label: string): boolean {
   return hostSuffixKind(label) !== 'unknown' || MAIL_SUFFIXES.has(label.toLowerCase())

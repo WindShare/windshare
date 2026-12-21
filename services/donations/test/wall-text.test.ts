@@ -216,6 +216,7 @@ describe('contact and link review on the public wall', () => {
       '邮箱：alice @example. Info.', '邮箱：alice @example. Info！', 'alice @example. Online Thanks!',
       '邮箱：alice @example. Cloud.', '邮箱：alice @example. Live 谢谢', 'Email: Alice @Example. Work!',
       'alice @example. Cloud 谢谢', 'alice+news @example. Cloud.', 'Thanks @Bob. Wow! a@example.org',
+      'alice @Example. Museum 谢谢！', 'alice @Example. Museum Thanks!', 'alice @EXAMPLE. FR merci!',
       'thanks @example. info', 'Alice @example. Net works!', 'alice @example. edu thanks!',
       'alice @example. FR!', 'alice @example. Fr.', 'alice @example. ru thanks!', 'alice @example. unusual!',
     ]) {
@@ -229,6 +230,29 @@ describe('contact and link review on the public wall', () => {
     const visible = 'alice @ example. com'
     expect(preparePublicSubmission(raw, null)).toMatchObject({ displayName: visible, reviewReason: 'pii_detected' })
     expect(preparePublicSubmission(null, raw)).toMatchObject({ message: visible, reviewReason: 'pii_detected' })
+  })
+
+  it('publishes ordinary replies regardless of how the handle is capitalized', () => {
+    for (const text of [
+      'Kudos @bob. Great work!', 'Kudos @Bob. Great work', 'Cheers @alice. Thanks!',
+      'Bravo @sam. It’s great!', 'Merci @luna. Très bien!',
+    ]) {
+      for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
+        expect(classify(null, variant), variant).toEqual({ kind: 'published' })
+        expect(classify(variant, null), variant).toEqual({ kind: 'published' })
+      }
+    }
+  })
+
+  it('keeps spaced addresses in review across changes to domain case and trailing prose', () => {
+    for (const host of ['example', 'Example', 'EXAMPLE']) {
+      for (const tail of ['', ' 谢谢', ' 谢谢！', ' Thanks!']) {
+        const text = `alice @${host}. Cloud${tail}`
+        const pending = { kind: 'pending_review', reason: 'pii_detected' }
+        expect(classify(null, text), text).toEqual(pending)
+        expect(classify(text, null), text).toEqual(pending)
+      }
+    }
   })
 
   it('keeps a sentence following a mention separate from an email domain', () => {
