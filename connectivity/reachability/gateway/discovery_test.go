@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"strings"
 	"testing"
 	"time"
 
@@ -326,12 +326,11 @@ func TestDiscoverUPnPAndAutoUPnPPreserveCancellation(t *testing.T) {
 	lo := netip.MustParseAddr("127.0.0.1")
 
 	// 1. Cancellation while waiting for SSDP replies.
-	target := startTestSSDPResponder(t, func(*net.UDPConn, *net.UDPAddr, string) {})
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(25 * time.Millisecond)
-		cancel()
-	}()
+	var cancelOnce sync.Once
+	target := startTestSSDPResponder(t, func(*net.UDPConn, *net.UDPAddr, string) {
+		cancelOnce.Do(cancel)
+	})
 	if _, err := discoverUPnP(ctx, lo, lo, "7", target, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled from SSDP wait, got %v", err)
 	}

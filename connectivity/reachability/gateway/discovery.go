@@ -2,8 +2,8 @@ package gateway
 
 import (
 	"bufio"
-	"cmp"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -201,19 +201,17 @@ func readSSDPServices(ctx context.Context, conn *net.UDPConn, gateway netip.Addr
 		if _, duplicate := seenLocations[location]; duplicate {
 			continue
 		}
-		if len(seenLocations) >= maxDescriptionFetches {
-			break
-		}
 		seenLocations[location] = struct{}{}
 		services, err := fetchDescription(ctx, do, location, gateway, egress)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			continue
-		}
-		if len(services) > 0 {
+		} else if len(services) > 0 {
 			return services, nil
+		}
+		if len(seenLocations) >= maxDescriptionFetches {
+			break
 		}
 	}
 	return nil, cmp.Or(ctx.Err(), r.ErrUnavailable)
