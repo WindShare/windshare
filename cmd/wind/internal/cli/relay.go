@@ -283,6 +283,12 @@ func (presenter *relaySetupPresenter) presentPollingTransition(event engine.Rela
 		presenter.retrying = false
 		presenter.app.writeCompleteLine("Relay console connection restored.")
 	}
+	switch event.LastApprovalLimit {
+	case relaysetup.ApprovalNodeFull:
+		presenter.app.writeCompleteLine("The relay was full. Free a credential slot and approve this code again. Still waiting for approval…")
+	case relaysetup.ApprovalAccountFull:
+		presenter.app.writeCompleteLine("Account device slots were full. Retry after a slot is freed or ask the node owner to approve this code. Still waiting for approval…")
+	}
 }
 
 func (app *App) writeIsolatedPairingRecords(issues []relaysetup.RecordIssue) {

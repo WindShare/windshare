@@ -19,54 +19,81 @@ func enrollmentReply(relay string, now time.Time) (*http.Response, error) {
 	})
 }
 
-func TestCapacityRefusalPausesOnlyTheCurrentPairingStep(t *testing.T) {
-	const relay = "https://relay.example"
+func TestApprovalLimitKeepsPollingTheSamePairing(t *testing.T) {
+	now := time.Unix(100, 0)
+	store := &memoryStore{saved: pendingCredential(now)}
+	pending := store.saved.onlyPairing()
+	pending.phase = awaiting{Enrollment: pending.enrollment()}
+	limits := []ApprovalLimit{ApprovalAccountFull, ApprovalAccountFull, ApprovalNodeFull}
+	var notices []ApprovalLimit
+	var waits, claims int
+	service := New(Dependencies{Store: store, Now: func() time.Time { return now },
+		Wait: func(_ context.Context, delay time.Duration) error {
+			waits++
+			now = now.Add(delay)
+			return nil
+		},
+		Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/enrollments/claim":
+				claims++
+				if claims <= len(limits) {
+					return response(http.StatusAccepted, map[string]any{
+						"error": codeAuthorizationPending, "last_approval_limit": limits[claims-1], "retry_after_ms": 5000,
+					})
+				}
+				return response(http.StatusOK, credentialResponse{ID: "issued", AccessKey: "key", Role: "owner"})
+			case "/api/enrollments/installed":
+				return response(http.StatusOK, struct{}{})
+			default:
+				t.Fatal(r.URL.Path)
+				return nil, nil
+			}
+		})})
+	result, err := service.Run(t.Context(), Request{URL: pending.RelayURL, Operation: AddProfile}, func(event Progress) {
+		if event.LastApprovalLimit != "" {
+			if event.EnrollmentID != pending.enrollment().ID {
+				t.Fatal("pairing changed while awaiting approval")
+			}
+			notices = append(notices, event.LastApprovalLimit)
+		}
+	})
+	if err != nil || result.CredentialID != "issued" || waits != len(limits) || !slices.Equal(notices, []ApprovalLimit{ApprovalAccountFull, ApprovalNodeFull}) {
+		t.Fatalf("credential=%q notices=%v waits=%d err=%v", result.CredentialID, notices, waits, err)
+	}
+}
+
+func TestInstallationCapacityPausesAndResumesWithoutAnotherClaim(t *testing.T) {
 	for _, tc := range []struct {
-		step, code string
-		cause      error
+		code  string
+		cause error
 	}{
-		{"claim", codeAccountCredentialCapacity, ErrAccountCredentialCapacity},
-		{"installed", codeAccountCredentialCapacity, ErrAccountCredentialCapacity},
-		{"claim", codeCredentialCapacity, ErrCredentialCapacity},
-		{"installed", codeCredentialCapacity, ErrCredentialCapacity},
+		{codeAccountCredentialCapacity, ErrAccountCredentialCapacity},
+		{codeCredentialCapacity, ErrCredentialCapacity},
 	} {
-		t.Run(tc.step+"/"+tc.code, func(t *testing.T) {
+		t.Run(tc.code, func(t *testing.T) {
 			now := time.Unix(100, 0)
-			store := &memoryStore{}
-			req := Request{URL: relay, Operation: AddProfile, DeviceName: "Desktop"}
-			var attempts []string
-			refused := false
+			store := &memoryStore{saved: pendingCredential(now)}
+			req := Request{URL: store.saved.onlyPairing().RelayURL, Operation: AddProfile}
+			attempts := 0
 			service := New(Dependencies{Store: store, Now: func() time.Time { return now },
-				Wait: func(context.Context, time.Duration) error { t.Fatal("capacity must not back off"); return nil },
+				Wait: func(context.Context, time.Duration) error { t.Fatal("installation must pause"); return nil },
 				Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
-					path := r.URL.Path
-					attempts = append(attempts, path)
-					if !refused && path == "/api/enrollments/"+tc.step {
-						refused = true
-						return response(http.StatusTooManyRequests, map[string]string{"error": tc.code})
+					if r.URL.Path != "/api/enrollments/installed" {
+						t.Fatal(r.URL.Path)
 					}
-					switch path {
-					case "/.well-known/windshare":
-						return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: relay})
-					case "/api/enrollments":
-						return enrollmentReply(relay, now)
-					case "/api/enrollments/claim":
-						return response(http.StatusOK, credentialResponse{ID: "credential", AccessKey: "key"})
-					case "/api/enrollments/installed":
-						return response(http.StatusOK, struct{}{})
-					default:
-						t.Fatal(path)
-						return nil, nil
+					attempts++
+					if attempts == 1 {
+						return response(http.StatusTooManyRequests, apiFailure{ErrorCode: tc.code})
 					}
+					return response(http.StatusOK, struct{}{})
 				})})
 			_, err := service.Run(t.Context(), req, nil)
-			failure, ok := errors.AsType[*SetupError](err)
-			if !ok || !errors.Is(err, tc.cause) || failure.Recovery.Action != RecoveryContinue || len(store.saved.Profiles) != 0 {
-				t.Fatalf("expected a resumable capacity refusal, got %v", err)
+			if !errors.Is(err, tc.cause) || setupRecovery(t, err).Action != RecoveryContinue || store.saved.onlyPairing() == nil {
+				t.Fatalf("expected a resumable installation, got %v", err)
 			}
-			attempts = nil
-			if _, err := service.Run(t.Context(), req, nil); err != nil || len(attempts) == 0 || attempts[0] != "/api/enrollments/"+tc.step || len(store.saved.Profiles) != 1 {
-				t.Fatalf("resume made %v, err=%v", attempts, err)
+			if result, err := service.Run(t.Context(), req, nil); err != nil || attempts != 2 || result.CredentialID != "credential" {
+				t.Fatalf("resume attempts=%d err=%v", attempts, err)
 			}
 		})
 	}

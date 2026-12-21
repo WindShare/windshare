@@ -10,6 +10,7 @@ fn ticket_inventory_excludes_bound_devices_and_notifications_only_reach_affected
     };
     service.apply_device(DeviceCredential {
         key: Credential {
+            source: windshare_relay_access::CredentialSource::AccountDevice,
             principal: [1; 16],
             id: local.credential,
             name: "local".into(),

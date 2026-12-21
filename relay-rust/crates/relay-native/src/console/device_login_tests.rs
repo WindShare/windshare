@@ -202,6 +202,7 @@ fn seed_account_devices(console: &Console, generation: Generation, count: usize)
         database::save_key(
             &tx,
             &Credential {
+                source: windshare_relay_access::CredentialSource::AccountDevice,
                 id,
                 principal: ACCOUNT,
                 name: "Existing device".into(),
@@ -288,7 +289,10 @@ fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
         pending.body["enrollments"][0]["enrollment_id"],
         text_id(&blocked.id)
     );
-    at_capacity(post(&console, "/api/enrollments/claim", &blocked.claim, ""));
+    let waiting = post(&console, "/api/enrollments/claim", &blocked.claim, "");
+    assert_eq!(waiting.status, StatusCode::ACCEPTED);
+    assert_eq!(waiting.body["error"], "authorization_pending");
+    assert_eq!(waiting.body["last_approval_limit"], "account");
     at_capacity(approve(&blocked));
     assert_eq!(
         post(
@@ -314,23 +318,7 @@ fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
 
     pair(&console, &admin, [4; 32]);
     assert_eq!(issue_key().status, StatusCode::CREATED);
-    let inventory = get(&console, "/api/credentials", &admin);
-    assert_eq!(inventory.body["limits"]["account"], MAX_ACCOUNT_CREDENTIALS);
-    let entries = inventory.body["credentials"].as_array().unwrap();
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|row| row["source"] == "account")
-            .count(),
-        MAX_ACCOUNT_CREDENTIALS
-    );
-    assert_eq!(
-        entries
-            .iter()
-            .filter(|row| row["source"] == "owner")
-            .count(),
-        3
-    );
+    check_reserved_inventory(&console, &admin);
     let revoked = post(
         &console,
         "/api/credentials/revoke",
@@ -338,7 +326,33 @@ fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
         &admin,
     );
     assert_eq!(revoked.status, StatusCode::OK);
+    assert_eq!(
+        revoked.body["usage"]["account_bound"],
+        MAX_ACCOUNT_CREDENTIALS - 1
+    );
+    assert_eq!(revoked.body["usage"]["issued"], MAX_ACCOUNT_CREDENTIALS + 2);
     let history = get(&console, "/api/credentials/revoked", &admin);
-    assert_eq!(history.body["credentials"][0]["source"], "account");
+    assert_eq!(history.body["credentials"][0]["source"], "account_device");
     assert_eq!(install(&second).status, StatusCode::OK);
+}
+
+fn check_reserved_inventory(console: &Console, admin: &str) {
+    let inventory = get(console, "/api/credentials", admin);
+    let entries = inventory.body["credentials"].as_array().unwrap();
+    let count = |source: &str| entries.iter().filter(|row| row["source"] == source).count();
+    assert_eq!(
+        inventory.body["limits"]["account_bound"],
+        MAX_ACCOUNT_CREDENTIALS
+    );
+    assert_eq!(
+        inventory.body["usage"]["account_bound"],
+        MAX_ACCOUNT_CREDENTIALS
+    );
+    assert_eq!(
+        inventory.body["usage"]["issued"],
+        MAX_ACCOUNT_CREDENTIALS + 3
+    );
+    assert_eq!(count("account_device"), MAX_ACCOUNT_CREDENTIALS);
+    assert_eq!(count("owner_device"), 1);
+    assert_eq!(count("service_key"), 2);
 }

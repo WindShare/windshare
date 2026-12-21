@@ -9,8 +9,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 use windshare_relay_access::{
-    AccountId, Credential, CredentialId, CredentialSource, CredentialState, Digest,
-    InventoryCredential, Issuer, trust::Generation,
+    AccountId, Credential, CredentialId, CredentialState, Digest, Issuer, trust::Generation,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,7 +28,6 @@ pub struct DeviceKeys(pub Vec<DeviceCredential>);
 
 pub(super) struct CredentialEntry {
     pub value: Credential,
-    source: CredentialSource,
     // Both indexes observe registrations made while a replacement index is built.
     last_use: Arc<Mutex<Option<u64>>>,
 }
@@ -38,13 +36,6 @@ impl CredentialEntry {
     pub(super) fn record_use(&self, now: u64) {
         let mut last_use = self.last_use.lock().expect("credential use");
         *last_use = (*last_use).max(Some(now));
-    }
-
-    fn inventory(&self) -> InventoryCredential {
-        InventoryCredential {
-            credential: self.snapshot(),
-            source: self.source,
-        }
     }
 
     fn snapshot(&self) -> Credential {
@@ -69,11 +60,7 @@ impl CredentialIndex {
     pub(super) fn build(configured: &[Credential], devices: &DeviceKeys, previous: &Self) -> Self {
         let mut index = Self::default();
         for credential in configured {
-            index.insert(
-                credential.clone(),
-                CredentialSource::Configuration,
-                previous,
-            );
+            index.insert(credential.clone(), previous);
         }
         for device in &devices.0 {
             let key = &device.key;
@@ -89,12 +76,7 @@ impl CredentialIndex {
                 }
             }
             if by_id.is_none() && by_digest.is_none() {
-                let source = if device.account.is_some() {
-                    CredentialSource::Account
-                } else {
-                    CredentialSource::Owner
-                };
-                index.insert(key.clone(), source, previous);
+                index.insert(key.clone(), previous);
             }
         }
         for (entry, credential) in index.entries.iter().enumerate() {
@@ -109,7 +91,7 @@ impl CredentialIndex {
         index
     }
 
-    fn insert(&mut self, mut credential: Credential, source: CredentialSource, previous: &Self) {
+    fn insert(&mut self, mut credential: Credential, previous: &Self) {
         let index = self.entries.len();
         self.by_id.entry(credential.id).or_insert(index);
         self.by_digest.entry(credential.digest.0).or_insert(index);
@@ -122,7 +104,6 @@ impl CredentialIndex {
         };
         self.entries.push(CredentialEntry {
             value: credential,
-            source,
             last_use,
         });
     }
@@ -227,10 +208,10 @@ impl Service {
             .map(CredentialEntry::snapshot)
     }
 
-    pub(crate) fn active_credentials(&self) -> Vec<InventoryCredential> {
+    pub(crate) fn active_credentials(&self) -> Vec<Credential> {
         self.credential_index()
             .active_inventory()
-            .map(CredentialEntry::inventory)
+            .map(CredentialEntry::snapshot)
             .collect()
     }
 
@@ -238,11 +219,11 @@ impl Service {
         &self,
         after: Option<(u64, CredentialId)>,
         limit: usize,
-    ) -> Vec<InventoryCredential> {
+    ) -> Vec<Credential> {
         self.credential_index()
             .revoked_before(after)
             .take(limit)
-            .map(CredentialEntry::inventory)
+            .map(CredentialEntry::snapshot)
             .collect()
     }
 

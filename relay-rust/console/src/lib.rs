@@ -2,9 +2,7 @@
 //! synchronous enrollment/credential orchestration.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use windshare_relay_access::{
-    Credential, CredentialSource, CredentialState, Digest, Enrollment, POLL_INTERVAL_MS,
-};
+use windshare_relay_access::{Credential, CredentialState, Digest, Enrollment, POLL_INTERVAL_MS};
 
 pub mod access;
 pub mod credentials;
@@ -100,7 +98,7 @@ pub fn pending_enrollment_view(e: &Enrollment) -> Value {
     })
 }
 
-pub fn credential_view(c: &Credential, source: CredentialSource) -> Value {
+pub fn credential_view(c: &Credential) -> Value {
     let revoked_at = match c.state {
         CredentialState::Active => None,
         CredentialState::Revoked { at } => Some(at),
@@ -108,7 +106,7 @@ pub fn credential_view(c: &Credential, source: CredentialSource) -> Value {
     json!({
         "credential_id": text_id(&c.id),
         "principal_id": text_id(&c.principal),
-        "source": source,
+        "source": c.source,
         "name": c.name,
         "created_at": c.created_at,
         "last_used_at": c.last_used_at,

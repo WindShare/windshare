@@ -76,13 +76,12 @@ impl AccessStore for MemoryStore {
         Ok(self.credentials.get(id).cloned())
     }
 
-    fn list_active_credentials(&self) -> Result<Vec<InventoryCredential>, Self::Error> {
+    fn list_active_credentials(&self) -> Result<Vec<Credential>, Self::Error> {
         Ok(self
             .credentials
             .values()
             .filter(|c| c.state == CredentialState::Active)
             .cloned()
-            .map(InventoryCredential::owner_issued)
             .collect())
     }
 
@@ -90,7 +89,7 @@ impl AccessStore for MemoryStore {
         &self,
         after: Option<&RevokedCredentialPosition>,
         limit: usize,
-    ) -> Result<Vec<InventoryCredential>, Self::Error> {
+    ) -> Result<Vec<Credential>, Self::Error> {
         let mut revoked: Vec<_> = self
             .credentials
             .values()
@@ -105,10 +104,7 @@ impl AccessStore for MemoryStore {
             .collect();
         revoked.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
         revoked.truncate(limit);
-        Ok(revoked
-            .into_iter()
-            .map(|(_, _, c)| InventoryCredential::owner_issued(c))
-            .collect())
+        Ok(revoked.into_iter().map(|(_, _, c)| c).collect())
     }
 
     fn device_principal(
@@ -199,10 +195,10 @@ fn enrollment_activates_only_on_install_and_supports_recovery_and_cancel() {
         "enrollment_id": text_id(&first.enrollment.id),
         "claim_secret": text_id(&secret),
     });
-    assert_eq!(
-        rejected(claim(&mut store, &claim_body, 102)),
-        ConsoleError::from_refusal(Refusal::Pending)
-    );
+    let ClaimOutcome::Pending { body } = claim(&mut store, &claim_body, 102).unwrap() else {
+        panic!("approval is still pending")
+    };
+    assert_eq!(body, ConsoleError::from_refusal(Refusal::Pending).body());
     assert_eq!(
         rejected(approve(
             &mut store,
@@ -225,8 +221,15 @@ fn enrollment_activates_only_on_install_and_supports_recovery_and_cancel() {
         json!({"enrollments": []})
     );
 
-    let claimed = claim(&mut store, &claim_body, 102 + 5_000).unwrap();
-    assert_eq!(claimed.body["expires_at"], first.enrollment.expires_at);
+    let ClaimOutcome::Issued {
+        body,
+        credential_id,
+        ..
+    } = claim(&mut store, &claim_body, 102 + 5_000).unwrap()
+    else {
+        panic!("approved device must receive its credential")
+    };
+    assert_eq!(body["expires_at"], first.enrollment.expires_at);
     assert_eq!(store.credential_usage().unwrap().owner_issued, 0);
 
     let install_first = installed(&mut store, &claim_body, 5_200).unwrap();
@@ -237,8 +240,8 @@ fn enrollment_activates_only_on_install_and_supports_recovery_and_cancel() {
 
     let cancelled = cancel(&mut store, &claim_body, 5_400).unwrap();
     assert!(cancelled.found);
-    assert_eq!(cancelled.cancelled_credential, Some(claimed.credential_id));
-    assert_eq!(store.cancelled, vec![claimed.credential_id]);
+    assert_eq!(cancelled.cancelled_credential, Some(credential_id));
+    assert_eq!(store.cancelled, vec![credential_id]);
     assert_eq!(
         rejected(installed(&mut store, &claim_body, 5_500)),
         ConsoleError::from_refusal(Refusal::Cancelled)
@@ -265,6 +268,7 @@ fn service_keys_validate_names_and_paginate_revoked_history() {
     )
     .unwrap();
     assert_eq!(created.body["role"], "service");
+    assert_eq!(created.body["credential"]["source"], "service_key");
     assert_eq!(
         created.body["configuration"]["url"],
         "https://relay.example"

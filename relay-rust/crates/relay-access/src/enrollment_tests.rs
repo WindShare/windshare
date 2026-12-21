@@ -18,7 +18,12 @@ fn approval_claim_retry_and_install_keep_one_credential() {
         enrollment.poll(Digest::of(b"other"), 0),
         Err(Refusal::AccessDenied)
     );
-    assert_eq!(enrollment.poll(Digest::of(b"claim"), 0), Ok(Poll::Pending));
+    assert_eq!(
+        enrollment.poll(Digest::of(b"claim"), 0),
+        Ok(Poll::Pending {
+            last_approval_limit: None
+        })
+    );
     enrollment.approve([2; 16], 1).unwrap();
     enrollment.approve([3; 16], 2).unwrap();
     assert!(matches!(
@@ -56,7 +61,7 @@ fn approval_claim_retry_and_install_keep_one_credential() {
 }
 
 #[test]
-fn capacity_refusal_reaches_the_claimant_once_and_preserves_approval() {
+fn capacity_notice_survives_repeated_polls_until_approval() {
     let mut enrollment = request();
     let claimant = Digest::of(b"claim");
     enrollment.defer_approval(CredentialLimit::Account);
@@ -64,14 +69,15 @@ fn capacity_refusal_reaches_the_claimant_once_and_preserves_approval() {
         enrollment.poll(Digest::of(b"other"), 0),
         Err(Refusal::AccessDenied)
     );
-    assert_eq!(
-        enrollment.poll(claimant, 0),
-        Ok(Poll::CapacityRefused(CredentialLimit::Account))
-    );
-    assert_eq!(
-        enrollment.poll(claimant, POLL_INTERVAL_MS),
-        Ok(Poll::Pending)
-    );
+    for now in [0, POLL_INTERVAL_MS] {
+        assert_eq!(
+            enrollment.poll(claimant, now),
+            Ok(Poll::Pending {
+                last_approval_limit: Some(CredentialLimit::Account)
+            })
+        );
+        assert!(enrollment.awaiting_approval());
+    }
     enrollment.approve([3; 16], POLL_INTERVAL_MS).unwrap();
     enrollment.defer_approval(CredentialLimit::Node);
     assert_eq!(
@@ -104,6 +110,7 @@ fn uninstalled_cancellation_and_expiry_materialize_no_credential() {
 fn revoked_credentials_cannot_authorize_new_registrations() {
     use crate::{Attribution, Credential, CredentialState};
     let mut credential = Credential {
+        source: crate::CredentialSource::OwnerDevice,
         principal: [1; 16],
         id: [2; 16],
         name: "Laptop".to_string(),

@@ -53,17 +53,29 @@ impl AccessObject {
                     200,
                 )
             }),
-            Claim::Poll => finish(access::claim(&mut store, body, now), |mut outcome| {
-                outcome.body["role"] = "owner".into();
-                trace(
-                    "enrollment_claimed",
-                    &json!({
-                        "enrollment_id": text_id(&outcome.enrollment_id),
-                        "credential_id": text_id(&outcome.credential_id),
-                    }),
-                );
-                reply(&outcome.body, 200)
-            }),
+            Claim::Poll => finish(
+                access::claim(&mut store, body, now),
+                |outcome| match outcome {
+                    access::ClaimOutcome::Pending { body } => {
+                        reply(&body, windshare_relay_console::http::STATUS_ACCEPTED)
+                    }
+                    access::ClaimOutcome::Issued {
+                        enrollment_id,
+                        credential_id,
+                        mut body,
+                    } => {
+                        body["role"] = "owner".into();
+                        trace(
+                            "enrollment_claimed",
+                            &json!({
+                                "enrollment_id": text_id(&enrollment_id),
+                                "credential_id": text_id(&credential_id),
+                            }),
+                        );
+                        reply(&body, 200)
+                    }
+                },
+            ),
             Claim::Install => finish(access::installed(&mut store, body, now), |outcome| {
                 if outcome.newly_installed {
                     trace(
@@ -154,7 +166,7 @@ impl AccessObject {
                         }),
                     );
                     reply(
-                        &json!({"ok": true, "termination_pending": revoked.terminate_shares}),
+                        &json!({"ok": true, "termination_pending": revoked.terminate_shares, "usage": revoked.usage.view()}),
                         200,
                     )
                 },

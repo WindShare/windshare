@@ -71,8 +71,9 @@ func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
 // Only the wire projection has optional fields. A live decision carries its
 // own tag, so polling cannot pair a new step with an old prompt.
 type SetupStep struct {
-	state    setupStepState
-	retrying bool
+	state             setupStepState
+	retrying          bool
+	lastApprovalLimit relaysetup.ApprovalLimit
 }
 
 type setupStepState interface{ kind() string }
@@ -114,11 +115,12 @@ func (step SetupStep) Approval() *relaysetup.DeviceApproval {
 
 func (step SetupStep) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
-		Kind     string                          `json:"kind"`
-		Prompt   *relaysetup.ConsoleConfirmation `json:"prompt,omitempty"`
-		Approval *relaysetup.DeviceApproval      `json:"approval,omitempty"`
-		Retrying bool                            `json:"retrying,omitempty"`
-	}{step.Kind(), step.Prompt(), step.Approval(), step.retrying})
+		Kind              string                          `json:"kind"`
+		Prompt            *relaysetup.ConsoleConfirmation `json:"prompt,omitempty"`
+		Approval          *relaysetup.DeviceApproval      `json:"approval,omitempty"`
+		Retrying          bool                            `json:"retrying,omitempty"`
+		LastApprovalLimit relaysetup.ApprovalLimit        `json:"last_approval_limit,omitempty"`
+	}{step.Kind(), step.Prompt(), step.Approval(), step.retrying, step.lastApprovalLimit})
 }
 
 type SetupView struct {
@@ -305,8 +307,13 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 		a.setup.Step.state = deviceApprovalStep(*progress.Approval)
 	case progress.Stage == relaysetup.StageInstalling:
 		a.setup.Step = SetupStep{state: stepInstalling}
-	case progress.PollingChange != "":
-		a.setup.Step.retrying = progress.PollingChange == relaysetup.PollRetrying
+	case progress.PollingChange != "" || progress.LastApprovalLimit != "":
+		if progress.PollingChange != "" {
+			a.setup.Step.retrying = progress.PollingChange == relaysetup.PollRetrying
+		}
+		if progress.LastApprovalLimit != "" && a.setup.Step.Approval() != nil {
+			a.setup.Step.lastApprovalLimit = progress.LastApprovalLimit
+		}
 	case progress.Stage != "frontend_saved":
 		return
 	}

@@ -226,7 +226,8 @@ test('SQLite access authority survives restart, approval retry, cancellation and
     await request('enrollments/cancel', { ...claim, claim_secret: claimant().claim_secret }, 403);
 
     await authorize(credential.access_key, 200);
-    await request('credentials/revoke', { credential_id: credential.credential_id, terminate_shares: false }, 200, true);
+    const { data: removal } = await request('credentials/revoke', { credential_id: credential.credential_id, terminate_shares: false }, 200, true);
+    assert.deepEqual(removal.usage, { issued: 0, account_bound: 0 });
     await authorize(credential.access_key, 403);
     await request('enrollments/installed', claim, 403);
 
@@ -267,10 +268,14 @@ test('SQLite access authority survives restart, approval retry, cancellation and
       new Set([retained.credential_id, manual.credential.credential_id]),
     );
     assert(list.credentials.every(item => item.revoked_at === null));
+    assert.deepEqual(list.usage, { issued: 2, account_bound: 0 });
+    assert.equal(list.credentials.find(item => item.credential_id === retained.credential_id).source, 'owner_device');
+    assert.equal(list.credentials.find(item => item.credential_id === manual.credential.credential_id).source, 'service_key');
     const { data: history } = await request('credentials/revoked', undefined, 200, true);
     assert.equal(history.next_cursor, null);
     const [revoked] = history.credentials;
     assert.equal(revoked.credential_id, credential.credential_id);
+    assert.equal(revoked.source, 'owner_device');
     assert(Number.isSafeInteger(revoked.revoked_at));
     const { data: after } = await request(
       `credentials/revoked?after=${revoked.revoked_at}.${revoked.credential_id}`, undefined, 200, true);
@@ -307,7 +312,7 @@ test('credential history pages across timestamp ties without loading revoked row
     const bytes = Buffer.alloc(16, offset);
     return {
       key: 'credential:' + encode(bytes),
-      value: { id: [...bytes], principal: [...bytes], name: 'Revoked', digest: Array(32).fill(0),
+      value: { id: [...bytes], principal: [...bytes], name: 'Revoked', source: 'service_key', digest: Array(32).fill(0),
         created_at: 1, last_used_at: null, state: { Revoked: { at: offset === 0 ? 2 : 3 } } },
     };
   });
@@ -358,7 +363,7 @@ test('pending enrollments remain discoverable past 1001 installed receipts', asy
   });
   assert.equal(seeded.status, 200);
   const expired = { ...installedReceipts[0], key: 'enrollment:expired', expires: 2,
-    value: { ...installedReceipts[0].value, state: 'Pending' } };
+    value: { ...installedReceipts[0].value, state: { Pending: { last_approval_limit: null } } } };
   await authority.fetch('https://internal/__test/access-entries', {
     method: 'POST', body: JSON.stringify([expired]),
   });
@@ -780,8 +785,8 @@ test('AccessObject provisions partial indexes once per instance and runs zero DD
   const audit = async () => (await authority.fetch('https://internal/__test/schema-audit')).json();
   const expectedIndexes = [
     'access_active_credentials',
-    'access_awaiting_approval',
     'access_entry_expiry',
+    'access_pending_approvals',
     'access_revoked_credentials',
   ];
 

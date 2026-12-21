@@ -14,7 +14,7 @@ use crate::{
 use serde_json::{Value, json};
 use windshare_relay_access::{
     Credential, CredentialLimit, CredentialSource, CredentialState, Digest, Enrollment,
-    EnrollmentState, InventoryCredential, Poll, Refusal, validate_name,
+    EnrollmentState, Poll, Refusal, validate_name,
 };
 
 const ENROLLMENT_CAPACITY_RETRY_MS: u64 = 60_000;
@@ -111,7 +111,7 @@ pub trait AccessStore {
     ///
     /// # Errors
     /// Propagates host storage errors.
-    fn list_active_credentials(&self) -> Result<Vec<InventoryCredential>, Self::Error>;
+    fn list_active_credentials(&self) -> Result<Vec<Credential>, Self::Error>;
 
     /// Lists at most `limit` revoked credentials strictly after `after` in reverse revocation order.
     ///
@@ -121,7 +121,7 @@ pub trait AccessStore {
         &self,
         after: Option<&RevokedCredentialPosition>,
         limit: usize,
-    ) -> Result<Vec<InventoryCredential>, Self::Error>;
+    ) -> Result<Vec<Credential>, Self::Error>;
 
     /// Resolves the principal that owns a newly installed enrollment credential.
     ///
@@ -150,10 +150,15 @@ pub struct EnrollOutcome {
     pub created: bool,
 }
 
-pub struct ClaimOutcome {
-    pub enrollment_id: [u8; 16],
-    pub credential_id: [u8; 16],
-    pub body: Value,
+pub enum ClaimOutcome {
+    Pending {
+        body: Value,
+    },
+    Issued {
+        enrollment_id: [u8; 16],
+        credential_id: [u8; 16],
+        body: Value,
+    },
 }
 
 pub struct InstallOutcome {
@@ -181,6 +186,7 @@ pub struct RevokedCredential {
     pub credential: Credential,
     pub changed: bool,
     pub terminate_shares: bool,
+    pub usage: CredentialUsage,
 }
 
 pub struct RevokedHistory {
@@ -249,7 +255,7 @@ pub fn enroll<S: AccessStore>(
 /// Activation waits for [`installed`] so abandoned claims never materialize live keys.
 ///
 /// # Errors
-/// Returns [`AccessError::Rejected`] for invalid input, expired/pending/denied states,
+/// Returns [`AccessError::Rejected`] for invalid input, expired/denied states,
 /// or rate-limited polling, and [`AccessError::Store`] on persistence failure.
 pub fn claim<S: AccessStore>(
     store: &mut S,
@@ -269,8 +275,15 @@ pub fn claim<S: AccessStore>(
         .save_enrollment(&enrollment)
         .map_err(AccessError::Store)?;
     match result {
-        Poll::Pending => Err(Refusal::Pending.into()),
-        Poll::CapacityRefused(limit) => Err(limit.into()),
+        Poll::Pending {
+            last_approval_limit,
+        } => {
+            let mut body = ConsoleError::from_refusal(Refusal::Pending).body();
+            if let Some(limit) = last_approval_limit {
+                body["last_approval_limit"] = json!(limit);
+            }
+            Ok(ClaimOutcome::Pending { body })
+        }
         Poll::Approved { credential } | Poll::Installed { credential } => {
             let saved = store.credential(&credential).map_err(AccessError::Store)?;
             if saved
@@ -281,7 +294,7 @@ pub fn claim<S: AccessStore>(
                 return Err(Refusal::AccessDenied.into());
             }
             let access_key = claimed_key(&secret);
-            Ok(ClaimOutcome {
+            Ok(ClaimOutcome::Issued {
                 enrollment_id: enrollment.id,
                 credential_id: credential,
                 body: json!({
@@ -334,23 +347,24 @@ pub fn installed<S: AccessStore>(
     // Approval does not reserve a slot. Check again in the activation transaction,
     // after the idempotent receipt path, so retries work even when the node is full.
     let usage = store.credential_usage().map_err(AccessError::Store)?;
-    let principal = match store
+    let (principal, source) = match store
         .device_principal(&credential)
         .map_err(AccessError::Store)?
     {
         DevicePrincipal::Owner(id) => {
             usage.require_node_slot()?;
-            id
+            (id, CredentialSource::OwnerDevice)
         }
         DevicePrincipal::Account(id) => {
             usage.require_account_slot()?;
-            id
+            (id, CredentialSource::AccountDevice)
         }
     };
     let access_key = claimed_key(&secret);
     store
         .save_credential(&Credential {
             id: credential,
+            source,
             principal,
             name: enrollment.device_name.clone(),
             digest: Digest::of(access_key.as_bytes()),
@@ -471,11 +485,15 @@ pub fn list_active_credentials<S: AccessStore>(store: &S) -> Result<Value, Acces
         .list_active_credentials()
         .map_err(AccessError::Store)?
         .iter()
-        .map(|item| credential_view(&item.credential, item.source))
+        .map(credential_view)
         .collect();
+    // The runtime inventory merges configured and issued credentials by id or
+    // digest. Only the issuance store knows the number of occupied slots.
+    let usage = store.credential_usage().map_err(AccessError::Store)?;
     Ok(json!({
         "credentials": credentials,
-        "limits": {"node": MAX_ACTIVE_CREDENTIALS, "account": MAX_ACCOUNT_CREDENTIALS},
+        "usage": usage.view(),
+        "limits": {"issued": MAX_ACTIVE_CREDENTIALS, "account_bound": MAX_ACCOUNT_CREDENTIALS},
     }))
 }
 
@@ -524,6 +542,7 @@ pub fn create_service_key<S: AccessStore>(
         .require_node_slot()?;
     let access_key = new_access_key(random_array(store).map_err(AccessError::Store)?);
     let credential = Credential {
+        source: CredentialSource::ServiceKey,
         id: random_array(store).map_err(AccessError::Store)?,
         principal: random_array(store).map_err(AccessError::Store)?,
         name: name.to_owned(),
@@ -537,7 +556,7 @@ pub fn create_service_key<S: AccessStore>(
         .map_err(AccessError::Store)?;
     let configuration = service_configuration(relay_url, &access_key);
     let body = json!({
-        "credential": credential_view(&credential, CredentialSource::Owner),
+        "credential": credential_view(&credential),
         "role": "service",
         "access_key": access_key,
         "configuration": configuration,
@@ -568,6 +587,7 @@ pub fn revoke_credential<S: AccessStore>(
         .save_credential(&credential)
         .map_err(AccessError::Store)?;
     Ok(RevokedCredential {
+        usage: store.credential_usage().map_err(AccessError::Store)?,
         credential,
         changed,
         terminate_shares,

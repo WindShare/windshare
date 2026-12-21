@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn replacement_index_observes_uses_after_preparation() {
     let key = Credential {
+        source: windshare_relay_access::CredentialSource::Configuration,
         principal: [1; 16],
         id: [2; 16],
         name: "device".into(),

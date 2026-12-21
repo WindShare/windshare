@@ -167,9 +167,10 @@ func (failure *serverStatusError) delay() time.Duration {
 }
 
 type apiFailure struct {
-	status    int
-	ErrorCode string `json:"error"`
-	RetryMS   int64  `json:"retry_after_ms"`
+	LastApprovalLimit ApprovalLimit `json:"last_approval_limit,omitempty"`
+	status            int
+	ErrorCode         string `json:"error"`
+	RetryMS           int64  `json:"retry_after_ms"`
 }
 
 // Error returns a user-facing message without an operation prefix: callers own

@@ -1,7 +1,7 @@
 use super::*;
 use crate::node::access::{Authorization, Bearer, Policy};
 use std::path::Path;
-use windshare_relay_access::{Credential, CredentialState};
+use windshare_relay_access::{Credential, CredentialSource, CredentialState};
 use windshare_relay_console::{
     ADMIN_SESSION_LIFETIME_MS, MAX_ACTIVE_CREDENTIALS, credentials::CREDENTIAL_HISTORY_PAGE_SIZE,
     text_id,
@@ -112,6 +112,47 @@ fn admitted(console: &Console, secret: &str) -> bool {
     )
 }
 
+fn check_full_inventory(console: &Console, session: &str, identity: &Identity) {
+    let read = |path: &str| get(console, path, session);
+    let active = read("/api/credentials");
+    assert_eq!(active.body["usage"]["issued"], MAX_ACTIVE_CREDENTIALS);
+    assert_eq!(active.body["usage"]["account_bound"], 0);
+    let active = active.body["credentials"].as_array().unwrap();
+    assert_eq!(active.len(), MAX_ACTIVE_CREDENTIALS);
+    assert!(active.iter().all(|entry| entry["revoked_at"].is_null()));
+    // A configured copy shadows one row in the effective inventory without
+    // freeing its durable slot. The built-in owner credential uses no slot.
+    let copied = console
+        .0
+        .access
+        .credential_by_id(2u128.to_le_bytes())
+        .unwrap();
+    let mut policy: Policy = serde_json::from_value(json!({"credentials": [copied]})).unwrap();
+    policy.credentials.push(identity.owner());
+    console.0.access.configure(policy).unwrap();
+    let merged = read("/api/credentials");
+    assert_eq!(merged.body["usage"]["issued"], MAX_ACTIVE_CREDENTIALS);
+    let rows = merged.body["credentials"].as_array().unwrap();
+    assert_eq!(rows.len(), MAX_ACTIVE_CREDENTIALS + 1);
+    assert!(rows.iter().any(|row| row["source"] == "node_owner"));
+    assert!(rows.iter().any(|row| row["source"] == "configuration"));
+    let page = read("/api/credentials/revoked");
+    assert_eq!(page.status, StatusCode::OK);
+    let history = page.body["credentials"].as_array().unwrap();
+    assert_eq!(history.len(), CREDENTIAL_HISTORY_PAGE_SIZE);
+    assert!(history.iter().all(|entry| entry["revoked_at"] == 2));
+    let cursor = page.body["next_cursor"].as_str().unwrap();
+    let next = read(&format!("/api/credentials/revoked?after={cursor}"));
+    let older = next.body["credentials"].as_array().unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0]["revoked_at"], 1);
+    assert!(next.body["next_cursor"].is_null());
+    assert_eq!(
+        read("/api/credentials/revoked?after=invalid").status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 #[test]
 fn revoking_a_credential_makes_room_for_a_new_device() {
     let directory = tempfile::tempdir().unwrap();
@@ -134,6 +175,7 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
             database::save_key(
                 &tx,
                 &Credential {
+                    source: CredentialSource::ServiceKey,
                     id: (i as u128).to_le_bytes(),
                     principal: [4; 16],
                     name: "Existing key".into(),
@@ -150,27 +192,7 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
         drop(db);
         console.0.access.restore_devices(keys);
     }
-    let read = |path: &str| get(&console, path, &session);
-    let active = read("/api/credentials");
-    let active = active.body["credentials"].as_array().unwrap();
-    assert_eq!(active.len(), MAX_ACTIVE_CREDENTIALS);
-    assert!(active.iter().all(|entry| entry["revoked_at"].is_null()));
-    let page = read("/api/credentials/revoked");
-    assert_eq!(page.status, StatusCode::OK);
-    let history = page.body["credentials"].as_array().unwrap();
-    assert_eq!(history.len(), CREDENTIAL_HISTORY_PAGE_SIZE);
-    assert!(history.iter().all(|entry| entry["revoked_at"] == 2));
-    let cursor = page.body["next_cursor"].as_str().unwrap();
-    let next = read(&format!("/api/credentials/revoked?after={cursor}"));
-    let older = next.body["credentials"].as_array().unwrap();
-    assert_eq!(older.len(), 1);
-    assert_eq!(older[0]["revoked_at"], 1);
-    assert!(next.body["next_cursor"].is_null());
-    assert_eq!(
-        read("/api/credentials/revoked?after=invalid").status,
-        StatusCode::BAD_REQUEST
-    );
-
+    check_full_inventory(&console, &session, &identity);
     let create = |name| {
         post(
             &console,
@@ -194,10 +216,10 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
         json!({"enrollment_id": req.body["enrollment_id"], "claim_secret": text_id(&secret)});
     let denied = post(&console, "/api/enrollments/approve", &req.body, &session);
     assert_eq!(denied.body["error"], "credential_capacity");
-    assert_eq!(
-        post(&console, "/api/enrollments/claim", &claim, "").body["error"],
-        "credential_capacity"
-    );
+    let waiting = post(&console, "/api/enrollments/claim", &claim, "");
+    assert_eq!(waiting.status, StatusCode::ACCEPTED);
+    assert_eq!(waiting.body["error"], "authorization_pending");
+    assert_eq!(waiting.body["last_approval_limit"], "node");
 
     let id = 1u128.to_le_bytes();
     assert!(admitted(&console, "1"));
@@ -223,6 +245,7 @@ fn revocation_survives_reload_and_restart_without_affecting_other_owner_devices(
     let db = dir.path().join("node.sqlite");
     let identity = Identity::generate().unwrap();
     let configured = Credential {
+        source: CredentialSource::Configuration,
         id: [3; 16],
         principal: [4; 16],
         name: "Configured".into(),
@@ -252,16 +275,16 @@ fn revocation_survives_reload_and_restart_without_affecting_other_owner_devices(
     assert!(
         inventory
             .iter()
-            .any(|entry| entry.credential.id == configured.id
-                && entry.source == windshare_relay_access::CredentialSource::Configuration)
+            .any(|entry| entry.id == configured.id
+                && entry.source == CredentialSource::Configuration)
     );
     let device = |key: &str| {
         inventory
             .iter()
-            .map(|item| &item.credential)
             .find(|c| c.digest == Digest::of(key.as_bytes()))
             .unwrap()
     };
+    assert_eq!(device(&first).source, CredentialSource::OwnerDevice);
     assert_eq!(device(&first).principal, identity.owner().principal);
     assert_eq!(device(&second).principal, device(&first).principal);
     assert_ne!(device(&second).id, device(&first).id);

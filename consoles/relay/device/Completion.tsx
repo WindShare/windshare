@@ -1,21 +1,15 @@
 import { FocusPage } from '../../ui/FocusPage'
 import { Frame, ReadError, SessionWait } from '../../ui/layout'
-import { message } from '../../ui/locale'
-import { relayCopy } from '../locales'
 import { useResource } from '../../ui/activity'
 import { useCopy } from '../../ui/use-locale'
 import { request } from '../../ui/request'
-import { deviceCopy, deviceErrors } from '../../ui/locales/device'
+import { deviceCopy } from '../../ui/locales/device'
+import { completionErrors } from './messages'
 import { takeFragment } from '../../ui/location'
 
 const approval = takeFragment('approval') ?? ''
-const messages = {
-  ...deviceErrors,
-  account_credential_capacity: message(relayCopy, 'accountDeviceLimit'),
-  credential_capacity: message(relayCopy, 'nodeDeviceLimit'),
-}
 const redeem = (signal: AbortSignal) => request<{ ok: true }>('/api/enrollments/account', {
-  signal, credentials: 'omit', data: { approval }, messages,
+  signal, credentials: 'omit', data: { approval }, messages: completionErrors,
 })
 export function CompletionPage() {
   const t = useCopy(deviceCopy)

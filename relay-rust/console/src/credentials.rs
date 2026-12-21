@@ -1,7 +1,7 @@
 use crate::{MAX_ACTIVE_CREDENTIALS, credential_view, http::ConsoleError, text_id};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use windshare_relay_access::{Credential, CredentialLimit, CredentialState, InventoryCredential};
+use windshare_relay_access::{Credential, CredentialLimit, CredentialState};
 
 pub const CREDENTIAL_HISTORY_PAGE_SIZE: usize = 50;
 
@@ -27,10 +27,18 @@ pub struct CredentialUsage {
 }
 
 impl CredentialUsage {
+    pub fn view(self) -> Value {
+        json!({"issued": self.issued(), "account_bound": self.account_bound})
+    }
+
+    pub const fn issued(self) -> usize {
+        self.owner_issued.saturating_add(self.account_bound)
+    }
+
     /// # Errors
     /// All new credentials, including owner-issued keys, must fit the node limit.
     pub const fn require_node_slot(self) -> Result<(), CredentialLimit> {
-        if self.owner_issued.saturating_add(self.account_bound) >= MAX_ACTIVE_CREDENTIALS {
+        if self.issued() >= MAX_ACTIVE_CREDENTIALS {
             return Err(CredentialLimit::Node);
         }
         Ok(())
@@ -90,17 +98,14 @@ impl RevokedCredentialPosition {
     }
 }
 
-pub fn credential_history(mut credentials: Vec<InventoryCredential>) -> Value {
+pub fn credential_history(mut credentials: Vec<Credential>) -> Value {
     let has_more = credentials.len() > CREDENTIAL_HISTORY_PAGE_SIZE;
     credentials.truncate(CREDENTIAL_HISTORY_PAGE_SIZE);
     let next = credentials
         .last()
         .filter(|_| has_more)
-        .and_then(|entry| RevokedCredentialPosition::from_credential(&entry.credential))
+        .and_then(RevokedCredentialPosition::from_credential)
         .map(|position| position.cursor());
-    let credentials: Vec<_> = credentials
-        .iter()
-        .map(|item| credential_view(&item.credential, item.source))
-        .collect();
+    let credentials: Vec<_> = credentials.iter().map(credential_view).collect();
     json!({"credentials": credentials, "next_cursor": next})
 }

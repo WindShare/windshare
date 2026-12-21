@@ -4,7 +4,7 @@ use crate::{
     localization::{Language, Text, language},
 };
 use gpui::{App, Context, Div, Entity, prelude::*, px};
-use windshare_host::{ServiceLogin, Setup, SetupStep};
+use windshare_host::{ApprovalLimit, ServiceLogin, Setup, SetupStep};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
 
 pub(super) fn setup_return_panel(
@@ -103,7 +103,12 @@ pub(super) fn setup_progress_panel<V: 'static>(
                 );
         }
         Setup::Running {
-            step: SetupStep::AwaitingApproval { approval, retrying },
+            step:
+                SetupStep::AwaitingApproval {
+                    approval,
+                    retrying,
+                    last_approval_limit,
+                },
             ..
         } => {
             let url = approval.verification_url.clone();
@@ -149,6 +154,13 @@ pub(super) fn setup_progress_panel<V: 'static>(
                 );
             }
 
+            if let Some(limit) = last_approval_limit {
+                let guidance = match limit {
+                    ApprovalLimit::Account => Text::ApprovalAccountFull,
+                    ApprovalLimit::Node => Text::ApprovalNodeFull,
+                };
+                panel = panel.child(theme.caption(locale.text(guidance)));
+            }
             if *retrying {
                 panel = panel.child(theme.caption(locale.text(Text::RetryingRelayConsole)));
             }

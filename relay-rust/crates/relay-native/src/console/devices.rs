@@ -7,7 +7,7 @@ use anyhow::anyhow;
 use hyper::{Method, StatusCode};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
-use windshare_relay_access::{Credential, Digest, Enrollment, InventoryCredential};
+use windshare_relay_access::{Credential, Digest, Enrollment};
 use windshare_relay_console::{
     access::{self, AccessError, AccessStore, DevicePrincipal},
     credentials::{CredentialUsage, RevokedCredentialPosition},
@@ -98,7 +98,7 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         Ok(self.access.credential_by_id(*id))
     }
 
-    fn list_active_credentials(&self) -> Result<Vec<InventoryCredential>> {
+    fn list_active_credentials(&self) -> Result<Vec<Credential>> {
         Ok(self.access.active_credentials())
     }
 
@@ -106,7 +106,7 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         &self,
         after: Option<&RevokedCredentialPosition>,
         limit: usize,
-    ) -> Result<Vec<InventoryCredential>> {
+    ) -> Result<Vec<Credential>> {
         Ok(self.access.revoked_credentials(
             after.map(|position| (position.revoked_at(), position.credential_id())),
             limit,
@@ -180,12 +180,23 @@ impl Console {
                 }
                 response
             }
-            "/api/enrollments/claim" => {
-                let mut outcome = into_anyhow(access::claim(&mut store, body, now))?;
-                let bound = database::binding(&store.tx.db, &outcome.credential_id)?.is_some();
-                outcome.body["role"] = if bound { "account" } else { "owner" }.into();
-                outcome.body
-            }
+            "/api/enrollments/claim" => match into_anyhow(access::claim(&mut store, body, now))? {
+                access::ClaimOutcome::Pending { body } => {
+                    return Ok(Reply {
+                        status: StatusCode::ACCEPTED,
+                        ..Reply::ok(body)
+                    });
+                }
+                access::ClaimOutcome::Issued {
+                    credential_id,
+                    mut body,
+                    ..
+                } => {
+                    let bound = database::binding(&store.tx.db, &credential_id)?.is_some();
+                    body["role"] = if bound { "account" } else { "owner" }.into();
+                    body
+                }
+            },
             "/api/enrollments/installed" => {
                 let outcome = into_anyhow(access::installed(&mut store, body, now))?;
                 if outcome.newly_installed {
@@ -274,7 +285,7 @@ impl Console {
                         principal_id = %text_id(&revoked.credential.principal)
                     );
                 }
-                json!({"ok": true})
+                json!({"ok": true, "usage": revoked.usage.view()})
             }
             _ => return Err(ConsoleError::not_found().into()),
         };

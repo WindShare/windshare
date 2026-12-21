@@ -90,7 +90,17 @@ const (
 	PollRecovered PollingChange = "recovered"
 )
 
+// ApprovalLimit describes the last failed browser approval. The same code
+// remains valid, including when the node owner can still approve it directly.
+type ApprovalLimit string
+
+const (
+	ApprovalNodeFull    ApprovalLimit = "node"
+	ApprovalAccountFull ApprovalLimit = "account"
+)
+
 type Progress struct {
+	LastApprovalLimit                ApprovalLimit
 	PollingChange                    PollingChange
 	Stage, OperationID, EnrollmentID string
 	Approval                         *DeviceApproval
