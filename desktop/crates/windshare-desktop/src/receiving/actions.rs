@@ -6,25 +6,31 @@ use super::{
     state::{PendingResumeTarget, SelectionAction},
 };
 use crate::{
-    desktop::Desktop, feedback::ErrorScope, live::Runtime, localization::Text, model::Page,
+    desktop::Desktop,
+    feedback::ErrorScope,
+    flow_state::{LinkFeedback, ReceiveFlow},
+    live::Runtime,
+    localization::Text,
+    model::{Action, Page},
     preferences::ReceiveConnectivitySettings,
 };
-use gpui::{Context, Focusable, Window};
+use gpui::{Context, Entity, Focusable, Window};
 use std::{sync::Arc, time::Instant};
 use windshare_host::{
     Model, ReceiveBrowseInput, ReceiveOpenInput, ReceivePreviewMode, ReceiveSession,
     ReceiveSessionState,
 };
+use windshare_ui::{Input, InputEvent};
 
 impl Desktop {
     pub fn open_native_receive_link(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.link_input.read(cx).value().trim().to_owned();
+        let url = self.link_input.read(cx).value().to_owned();
         if url.is_empty() {
             let focus = self.link_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             return;
         }
-        let key_value = self.receive_ui.key_input.read(cx).value().trim().to_owned();
+        let key_value = self.receive_ui.key_input.read(cx).value().to_owned();
         let separate_key = (!key_value.is_empty()).then_some(key_value);
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         let Runtime::Native(session) = &self.runtime else {
@@ -58,13 +64,43 @@ impl Desktop {
         self.clear_error_for(ErrorScope::ClipboardPaste, "receive_link_entry_exited", cx);
     }
 
-    pub fn on_receive_link_edited(&self, cx: &mut Context<Self>) {
-        self.clear_native_receive_open_error(cx);
-        if !self.receive_ui.key_input.read(cx).value().is_empty() {
-            self.receive_ui
-                .key_input
-                .update(cx, |input, cx| input.set_value("", cx));
+    pub(crate) fn on_receive_input(
+        &mut self,
+        field: &Entity<Input>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Submit => self.dispatch(Action::OpenPreview, window, cx),
+            InputEvent::Pasted => {
+                self.clear_error_for(ErrorScope::ClipboardPaste, "clipboard_pasted", cx);
+            }
+            InputEvent::DraftChanged => {}
+            InputEvent::ValueChanged => {
+                self.clear_error_for(ErrorScope::ClipboardPaste, "receive_input_edited", cx);
+                self.clear_native_receive_open_error(cx);
+                if field == &self.link_input {
+                    self.on_receive_link_edited(cx);
+                }
+                cx.notify();
+            }
         }
+    }
+
+    fn on_receive_link_edited(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.receive_flow,
+            ReceiveFlow::Link {
+                feedback: LinkFeedback::Invalid
+            }
+        ) {
+            self.receive_flow = ReceiveFlow::default();
+        }
+        // An empty committed key may still have an in-progress draft for the old link.
+        self.receive_ui
+            .key_input
+            .update(cx, |input, cx| input.set_value("", cx));
         if let Runtime::Native(session) = &self.runtime
             && session
                 .model(cx)
@@ -120,7 +156,7 @@ impl Desktop {
         true
     }
 
-    pub fn clear_native_receive_open_error(&self, cx: &mut Context<Self>) {
+    fn clear_native_receive_open_error(&self, cx: &mut Context<Self>) {
         if let Runtime::Native(session) = &self.runtime
             && session.model(cx).receive_open_request.error().is_some()
         {

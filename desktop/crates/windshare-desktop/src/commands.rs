@@ -397,7 +397,7 @@ impl Desktop {
         if !matches!(self.receive_flow, ReceiveFlow::Link { .. }) {
             return;
         }
-        let link = self.link_input.read(cx).value().trim();
+        let link = self.link_input.read(cx).value();
         if link.is_empty() {
             return;
         }

@@ -1,4 +1,7 @@
+mod buffer;
+mod commands;
 mod editing;
+mod navigation;
 mod paint;
 mod purpose;
 
@@ -6,44 +9,36 @@ mod purpose;
 #[path = "input_tests.rs"]
 mod tests;
 
-fn sanitize_single_line(raw: String) -> String {
-    if raw.contains(['\r', '\n']) {
-        raw.replace(['\r', '\n'], " ")
-    } else {
-        raw
-    }
-}
-
 use crate::{INPUT_FONT_SIZE, INPUT_LINE_HEIGHT, Theme, Tone};
+use buffer::{DisplayChange, Edit, EditEffect, TextBuffer, ValuePolicy};
 use gpui::{
-    App, Bounds, ClipboardItem, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, Role, ShapedLine, SharedString, TextAlign, TextRun, UTF16Selection, Window, canvas, div,
-    fill, point, prelude::*, px, size,
+    App, Context, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent, Pixels, Role,
+    SharedString, Window, div, prelude::*, px,
 };
+use paint::{ScrollRequest, Viewport};
 use std::ops::Range;
-use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Clone, Copy)]
 pub enum InputEvent {
-    Changed,
+    /// The committed value changed, including when the IME accepts the displayed draft.
+    ValueChanged,
+    /// Only the editable text changed. Live search can follow it without submitting it.
+    DraftChanged,
+    /// Plain text was accepted, even if it replaced an identical selection.
+    Pasted,
     Submit,
 }
 
 #[must_use]
 pub struct Input {
     focus: FocusHandle,
-    value: String,
+    buffer: TextBuffer,
     purpose: purpose::Purpose,
     label: SharedString,
     placeholder: SharedString,
     accent: Option<Tone>,
-    anchor: usize,
-    cursor: usize,
-    marked: Option<Range<usize>>,
-    layout: Option<ShapedLine>,
-    bounds: Option<Bounds<Pixels>>,
+    viewport: Option<Viewport>,
     scroll: Pixels,
+    scroll_request: ScrollRequest,
     selecting: bool,
     disabled: bool,
 }
@@ -58,19 +53,18 @@ impl Focusable for Input {
 impl Input {
     pub fn new(label: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus: cx.focus_handle(),
-            value: String::new(),
+            // GPUI ignores `.tab_index`/`.tab_stop` on divs that track an explicit FocusHandle,
+            // so tab-order participation must be configured directly on the handle.
+            focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            buffer: TextBuffer::default(),
             purpose: purpose::Purpose::Text,
             // The accessible name remains available when the field needs no hint.
             label: label.into(),
             placeholder: SharedString::default(),
             accent: None,
-            anchor: 0,
-            cursor: 0,
-            marked: None,
-            layout: None,
-            bounds: None,
+            viewport: None,
             scroll: px(0.),
+            scroll_request: ScrollRequest::Minimal,
             selecting: false,
             disabled: false,
         }
@@ -93,19 +87,33 @@ impl Input {
             |tone| tone.accent(theme).opacity(0.35),
         )
     }
+    /// Ignore outer whitespace when reading and comparing committed values.
+    pub const fn trimmed(mut self) -> Self {
+        self.buffer.policy = ValuePolicy::Trimmed;
+        self
+    }
+
+    /// The text as displayed, including any unconfirmed IME candidate.
+    pub fn editing_text(&self) -> &str {
+        self.buffer.text()
+    }
+
+    /// Form value after applying the field's whitespace policy, excluding IME drafts.
     pub fn value(&self) -> &str {
-        &self.value
+        self.buffer.value()
     }
-    pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
-        // Single-line inputs must never retain CR/LF control characters regardless of
-        // whether text arrived via keyboard paste (`replace`) or programmatic set.
-        self.value = sanitize_single_line(value.into());
-        self.cursor = self.value.len();
-        self.anchor = self.cursor;
-        self.marked = None;
-        cx.emit(InputEvent::Changed);
-        cx.notify();
+
+    pub fn set_value(&mut self, value: impl AsRef<str>, cx: &mut Context<Self>) {
+        self.selecting = false;
+        let effect =
+            self.buffer
+                .replace(0..self.editing_text().len(), value.as_ref(), Edit::Commit);
+        if effect.display != DisplayChange::None {
+            self.scroll = px(0.);
+        }
+        self.publish(effect, cx);
     }
+
     pub fn set_labels(
         &mut self,
         label: impl Into<SharedString>,
@@ -125,11 +133,14 @@ impl Input {
             return;
         }
         self.disabled = disabled;
+        self.focus = self.focus.clone().tab_stop(!disabled);
         if disabled {
             // Drop transient drag and IME composition state so locking never leaves dangling edits.
             self.selecting = false;
-            self.marked = None;
-            self.anchor = self.cursor;
+            if let Some(effect) = self.buffer.cancel_composition() {
+                self.publish(effect, cx);
+            }
+            self.buffer.move_cursor(self.buffer.cursor(), false);
         }
         cx.notify();
     }
@@ -138,28 +149,34 @@ impl Input {
             window.focus(&self.focus, cx);
         }
     }
-    fn selection(&self) -> Range<usize> {
-        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
-    }
-    fn to_utf16(&self, offset: usize) -> usize {
-        self.value[..offset].encode_utf16().count()
-    }
-    fn byte_offset(&self, offset: usize) -> usize {
-        let mut units = 0;
-        for (index, ch) in self.value.char_indices() {
-            if units + ch.len_utf16() > offset {
-                return index;
-            }
-            units += ch.len_utf16();
+    fn publish(&mut self, effect: EditEffect, cx: &mut Context<Self>) {
+        if effect.display == DisplayChange::Text
+            && let Some(viewport) = &mut self.viewport
+        {
+            viewport.invalidate_text();
         }
-        self.value.len()
+        if effect.value_changed {
+            cx.emit(InputEvent::ValueChanged);
+        } else if effect.display == DisplayChange::Text {
+            cx.emit(InputEvent::DraftChanged);
+        }
+        if effect.display != DisplayChange::None {
+            self.scroll_request = ScrollRequest::RevealContext;
+            cx.notify();
+        }
     }
-    fn utf16_range(&self, range: Range<usize>) -> Range<usize> {
-        self.to_utf16(range.start)..self.to_utf16(range.end)
+
+    fn edited(&mut self, effect: EditEffect, window: &Window, cx: &mut Context<Self>) {
+        self.publish(effect, cx);
+        match effect.display {
+            DisplayChange::Text | DisplayChange::Mark => {
+                window.notify_text_input_changed(&self.focus);
+            }
+            DisplayChange::Selection => window.notify_text_selection_changed(&self.focus),
+            DisplayChange::None => {}
+        }
     }
-    fn byte_range(&self, range: Range<usize>) -> Range<usize> {
-        self.byte_offset(range.start)..self.byte_offset(range.end)
-    }
+
     fn replace(
         &mut self,
         range: Range<usize>,
@@ -167,102 +184,57 @@ impl Input {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let text = text.replace(['\r', '\n'], " ");
-        self.value.replace_range(range.clone(), &text);
-        self.cursor = range.start + text.len();
-        self.anchor = self.cursor;
-        self.marked = None;
-        window.notify_text_input_changed(&self.focus);
-        cx.emit(InputEvent::Changed);
-        cx.notify();
+        let effect = self.buffer.replace(range, text, Edit::Commit);
+        self.edited(effect, window, cx);
     }
-    fn previous(&self) -> usize {
-        self.value[..self.cursor]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(i, _)| i)
-    }
-    fn next(&self) -> usize {
-        self.value[self.cursor..]
-            .grapheme_indices(true)
-            .nth(1)
-            .map_or(self.value.len(), |(i, _)| self.cursor + i)
-    }
-    fn index_at(&self, position: Point<Pixels>) -> usize {
-        match (&self.layout, self.bounds) {
-            (Some(line), Some(bounds)) if !self.value.is_empty() => self
-                .value_offset(line.closest_index_for_x(position.x - bounds.left() + self.scroll)),
-            _ => 0,
+
+    fn finish_composition(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(effect) = self.buffer.unmark() {
+            self.edited(effect, window, cx);
         }
     }
-    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.disabled {
-            return;
-        }
-        let key = &event.keystroke;
-        let command = key.modifiers.control || key.modifiers.platform;
-        let range = self.selection();
-        if command {
-            match key.key.as_str() {
-                "a" => {
-                    self.anchor = 0;
-                    self.cursor = self.value.len();
-                }
-                "c" | "x" => {
-                    if !range.is_empty() && self.purpose == purpose::Purpose::Text {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.value[range.clone()].into(),
-                        ));
-                        if key.key == "x" {
-                            self.replace(range, "", window, cx);
-                        }
-                    }
-                }
-                "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.replace(range, &text, window, cx);
-                    }
-                }
-                _ => return,
-            }
-        } else {
-            match key.key.as_str() {
-                "left" | "right" | "home" | "end" => {
-                    self.cursor = match key.key.as_str() {
-                        "left" if !key.modifiers.shift && !range.is_empty() => range.start,
-                        "right" if !key.modifiers.shift && !range.is_empty() => range.end,
-                        "left" => self.previous(),
-                        "right" => self.next(),
-                        "home" => 0,
-                        _ => self.value.len(),
-                    };
-                    if !key.modifiers.shift {
-                        self.anchor = self.cursor;
-                    }
-                }
-                "backspace" => {
-                    let range = if range.is_empty() {
-                        self.previous()..self.cursor
-                    } else {
-                        range
-                    };
-                    self.replace(range, "", window, cx);
-                }
-                "delete" => {
-                    let range = if range.is_empty() {
-                        self.cursor..self.next()
-                    } else {
-                        range
-                    };
-                    self.replace(range, "", window, cx);
-                }
-                "enter" => cx.emit(InputEvent::Submit),
-                _ => return,
-            }
-        }
-        cx.stop_propagation();
+
+    fn selection_changed(
+        &mut self,
+        request: ScrollRequest,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_request = request;
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        self.finish_composition(window, cx);
+        if event.click_count >= 2 {
+            self.buffer.select_all();
+            // Do not start a drag selection after select-all, or slight pointer
+            // jitter before mouse-up would immediately collapse the selection.
+            self.selecting = false;
+        } else {
+            let index = self.index_at(event.position, window, paint::HitTest::WithinBounds);
+            self.buffer.move_cursor(index, event.modifiers.shift);
+            self.selecting = true;
+        }
+        self.selection_changed(ScrollRequest::Minimal, window, cx);
+    }
+    fn extend_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || !self.focus.is_focused(window) || !window.is_window_active() {
+            return;
+        }
+        let next = self.index_at(window.mouse_position(), window, paint::HitTest::Drag);
+        if next == self.buffer.cursor() {
+            return;
+        }
+        self.buffer.move_cursor(next, true);
+        self.selection_changed(ScrollRequest::Minimal, window, cx);
     }
 }
 
@@ -300,40 +272,21 @@ impl Render for Input {
             .when(self.disabled, |el| el.opacity(0.7).cursor_not_allowed())
             .when(!self.disabled, |el| {
                 el.track_focus(&self.focus)
-                    .tab_index(0)
                     .cursor_text()
                     .focus(|s| s.border_color(focus_color))
                     .on_key_down(cx.listener(Self::key))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            window.focus(&this.focus, cx);
-                            let index = this.index_at(event.position);
-                            this.cursor = index;
-                            if !event.modifiers.shift {
-                                this.anchor = index;
-                            }
-                            if event.click_count >= 2 {
-                                this.anchor = 0;
-                                this.cursor = this.value.len();
-                            }
-                            this.selecting = true;
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                        if this.selecting {
-                            this.cursor = this.index_at(event.position);
-                            cx.notify();
-                        }
-                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, _| this.selecting = false),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.selecting = false),
+                        cx.listener(|this, _, window, cx| {
+                            // A fast drag can finish before GPUI paints the pressed state.
+                            this.extend_drag(window, cx);
+                            this.selecting = false;
+                        }),
                     )
             })
             .child(paint::text_canvas(cx.entity()))

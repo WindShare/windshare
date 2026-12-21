@@ -97,7 +97,7 @@ impl SuperShare {
                 InputEvent::Submit if this.redemption.can_edit(this.state) => {
                     this.dispatch(Action::SubmitCode, window, cx);
                 }
-                InputEvent::Changed if this.redemption.can_edit(this.state) => {
+                InputEvent::ValueChanged if this.redemption.can_edit(this.state) => {
                     this.redemption.changed(this.state);
                     this.sync_rate_limit_timer(cx);
                     cx.notify();

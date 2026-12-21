@@ -56,7 +56,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let link_empty = self.link_input.read(cx).value().trim().is_empty();
+        let link_empty = self.link_input.read(cx).value().is_empty();
         column()
             .w_full()
             .items_center()

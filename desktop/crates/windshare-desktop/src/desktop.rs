@@ -1,7 +1,7 @@
 use crate::localization::{LanguageSettings, Text, language};
 use crate::{
-    feedback::{ErrorScope, ShellFeedback, ToastAnchor},
-    flow_state::{CopyFeedback, LinkFeedback, ReceiveFlow, ShareFlow},
+    feedback::{ShellFeedback, ToastAnchor},
+    flow_state::{CopyFeedback, ReceiveFlow, ShareFlow},
     layout::{FlowLayout, MAX_PAGE_WIDTH, page_gutter},
     live::Runtime,
     model::{Action, Filter, Page, SettingsSection, Share, Transfer, demo_shares, demo_transfers},
@@ -67,6 +67,7 @@ impl Desktop {
         });
         let link_input = cx.new(|cx| {
             Input::new(locale.text(Text::ShareLink), cx)
+                .trimmed()
                 .placeholder(locale.text(Text::ShareLinkPlaceholder))
                 .accent(Tone::Lavender)
         });
@@ -102,37 +103,15 @@ impl Desktop {
                 this.receive_ui.update_labels(locale, cx);
                 cx.notify();
             }),
-            cx.subscribe(&search, |this, _, _, cx| {
-                if this.page == Page::Shares {
+            cx.subscribe(&search, |this, _, event, cx| {
+                if this.page == Page::Shares
+                    && matches!(event, InputEvent::ValueChanged | InputEvent::DraftChanged)
+                {
                     cx.notify();
                 }
             }),
-            cx.subscribe_in(&link_input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.dispatch(Action::OpenPreview, window, cx);
-                } else {
-                    if matches!(
-                        this.receive_flow,
-                        ReceiveFlow::Link {
-                            feedback: LinkFeedback::Invalid
-                        }
-                    ) {
-                        this.receive_flow = ReceiveFlow::default();
-                    }
-                    this.clear_error_for(ErrorScope::ClipboardPaste, "receive_link_edited", cx);
-                    this.on_receive_link_edited(cx);
-                    cx.notify();
-                }
-            }),
-            cx.subscribe_in(&key_input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::Submit) {
-                    this.dispatch(Action::OpenPreview, window, cx);
-                } else {
-                    this.clear_error_for(ErrorScope::ClipboardPaste, "receive_key_edited", cx);
-                    this.clear_native_receive_open_error(cx);
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(&link_input, window, Self::on_receive_input),
+            cx.subscribe_in(&key_input, window, Self::on_receive_input),
         ];
         subscriptions.extend(windshare_ui::observe_theme(window, cx));
         let focus = cx.focus_handle();

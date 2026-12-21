@@ -101,6 +101,7 @@ impl ReceiveUiState {
     pub fn new(locale: Language, cx: &mut Context<crate::desktop::Desktop>) -> Self {
         let key_input = cx.new(|cx| {
             Input::new(locale.text(Text::DecryptionKey), cx)
+                .trimmed()
                 .placeholder(locale.text(Text::DecryptionKeyPlaceholder))
                 .accent(Tone::Lavender)
                 .password()
