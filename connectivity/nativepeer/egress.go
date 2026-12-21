@@ -5,7 +5,6 @@ import (
 	"net/netip"
 
 	"github.com/windshare/windshare/connectivity/hostaddress"
-	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/reachability/gateway"
 	"github.com/windshare/windshare/connectivity/socketauthority"
@@ -14,21 +13,21 @@ import (
 // One generation owns both projections. Socket allocation can collapse
 // duplicate IPs, but only selected primaries may own mapping demands.
 type localAddressPlan struct {
+	inputs          hostaddress.Plan
 	sockets         socketauthority.AddressPlan
 	primaryEgresses map[netip.Addr][]string
 }
 
-func planLocalAddresses(snapshot networkstate.Snapshot) localAddressPlan {
-	selected := hostaddress.Candidates(snapshot.Addresses(), snapshot.Routes())
+func planLocalAddresses(generation uint64, selected hostaddress.Plan) localAddressPlan {
 	egresses := make(map[netip.Addr][]string, len(selected.Primary))
 	for _, candidate := range selected.Primary {
 		ip := candidate.IP
 		egresses[ip] = append(egresses[ip], gateway.EgressID(candidate.InterfaceIndex))
 	}
 	if owners := egresses[selected.HostOnly.IP]; len(owners) > 0 {
-		slog.Debug("host_only_address_shared", "generation", snapshot.GenerationID(), "host_interface", selected.HostOnly.InterfaceIndex, "primary_egresses", owners)
+		slog.Debug("host_only_address_shared", "generation", generation, "host_interface", selected.HostOnly.InterfaceIndex, "primary_egresses", owners)
 	}
-	return localAddressPlan{sockets: selected.SocketPlan(), primaryEgresses: egresses}
+	return localAddressPlan{inputs: selected, sockets: selected.SocketPlan(), primaryEgresses: egresses}
 }
 
 func (n *NativePeerConnectivity) pathEndpointsLocked(path *pathResources) []reachability.Endpoint {

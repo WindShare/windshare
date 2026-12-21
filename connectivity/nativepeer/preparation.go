@@ -65,7 +65,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	if queueWait > 0 {
 		stopQueue := n.config.Admission.clock.AfterFunc(min(queueWait, QueueBudget), func() { cancelWait(context.DeadlineExceeded) })
 		defer stopQueue()
-		_, err := n.snapshot(wait)
+		err := n.refreshNetwork(wait)
 		if cause := context.Cause(wait); cause != nil {
 			return nil, cause
 		}
@@ -75,8 +75,8 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	}
 	n.mu.Lock()
 	// A network change can supersede a poll before this lock is acquired.
-	// Selecting from the latest generation also lets an immediate retry reuse
-	// its sampled network without waiting for a cold OS lookup.
+	// Retries use the generation of the frozen plan, which may predate the
+	// most recent observation of unused addresses.
 	generation := n.generation
 	if generation == 0 {
 		n.mu.Unlock()

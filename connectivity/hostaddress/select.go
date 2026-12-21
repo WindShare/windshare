@@ -91,6 +91,11 @@ func (s Selection) SocketPlan() socketauthority.AddressPlan {
 }
 
 func Candidates(addresses []networkstate.Address, routes []networkstate.Route) Selection {
+	selection, _ := selectCandidates(addresses, routes)
+	return selection
+}
+
+func selectCandidates(addresses []networkstate.Address, routes []networkstate.Route) (Selection, routePreferenceIndex) {
 	eligible := filterEligibleAddresses(addresses)
 	groups, bucketClass := groupAddressBuckets(eligible)
 	preferences := indexDefaultRoutes(routes, groups)
@@ -114,7 +119,7 @@ func Candidates(addresses []networkstate.Address, routes []networkstate.Route) S
 		budget = limit - 1
 	}
 	result = appendInterleavedBuckets(result, ordered.fallback, groups, budget)
-	return Selection{Primary: result, HostOnly: standby}
+	return Selection{Primary: result, HostOnly: standby}, preferences
 }
 
 func Select(addresses []networkstate.Address, routes []networkstate.Route) []netip.Addr {

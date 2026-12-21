@@ -104,11 +104,10 @@ func TestSharedIPOwnersFollowLeaseGenerationAndLateTCP(t *testing.T) {
 		Addresses: []networkstate.Address{{InterfaceIndex: 1, IP: ip}, {InterfaceIndex: 2, IP: ip}},
 		Routes:    []networkstate.Route{{InterfaceIndex: 2, Family: 4}},
 	}
-	snapshot, err := h.native.snapshot(t.Context())
-	if err != nil {
+	if err := h.native.refreshNetwork(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	lease, err := h.native.config.Sockets.AcquirePlan([16]byte{1}, snapshot.GenerationID(), [16]byte{2}, h.native.addresses.sockets)
+	lease, err := h.native.config.Sockets.AcquirePlan([16]byte{1}, h.native.NetworkGeneration(), [16]byte{2}, h.native.addresses.sockets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +130,7 @@ func TestSharedIPOwnersFollowLeaseGenerationAndLateTCP(t *testing.T) {
 		t.Fatal(got)
 	}
 	h.monitor.state.Routes[0].InterfaceIndex = 1
-	if _, err := h.native.snapshot(t.Context()); err != nil {
+	if err := h.native.refreshNetwork(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := endpoints(); len(got) != 0 {

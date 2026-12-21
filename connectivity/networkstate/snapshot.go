@@ -41,6 +41,13 @@ type Snapshot struct {
 func (s Snapshot) GenerationID() uint64 { return s.generation }
 func (s Snapshot) Addresses() []Address { return slices.Clone(s.state.Addresses) }
 func (s Snapshot) Routes() []Route      { return slices.Clone(s.state.Routes) }
+
+// State gives consumers an independent copy for deriving narrower views of
+// a settled observation without changing what other subscribers see.
+func (s Snapshot) State() State {
+	return State{Addresses: s.Addresses(), Routes: s.Routes(), ResumeSequence: s.state.ResumeSequence}
+}
+
 func (s Snapshot) LocalAddresses() []netip.Addr {
 	out := make([]netip.Addr, 0, len(s.state.Addresses))
 	for _, a := range s.state.Addresses {
@@ -70,9 +77,9 @@ func normalize(state State, now time.Time) State {
 	return result
 }
 
-// Lifetimes count down in OS snapshots; only suitability transitions invalidate
-// a generation, otherwise every poll would interrupt an unchanged connection.
-func equivalent(a, b State) bool {
+// Equivalent compares normalized states. Lifetime countdowns are irrelevant
+// until an address loses suitability and disappears during normalization.
+func (a State) Equivalent(b State) bool {
 	if a.ResumeSequence != b.ResumeSequence || !slices.Equal(a.Routes, b.Routes) || len(a.Addresses) != len(b.Addresses) {
 		return false
 	}
@@ -103,11 +110,11 @@ func (o *Observer) Observe(state State, now time.Time) (Snapshot, bool) {
 		o.current = Snapshot{generation: 1, state: state}
 		return o.current, true
 	}
-	if equivalent(o.current.state, state) {
+	if o.current.state.Equivalent(state) {
 		o.pendingSet = false
 		return o.current, false
 	}
-	if !o.pendingSet || !equivalent(o.pending, state) {
+	if !o.pendingSet || !o.pending.Equivalent(state) {
 		o.pending = state
 		o.pendingSince = now
 		o.pendingSet = true

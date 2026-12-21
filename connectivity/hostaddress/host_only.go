@@ -6,6 +6,11 @@ import (
 	"slices"
 )
 
+func (routes routePreferenceIndex) hostOnly(c Candidate) bool {
+	_, routed := routes.byAddress[c]
+	return c.IP.Is6() && c.IP.IsGlobalUnicast() && !c.IP.IsPrivate() && !routed
+}
+
 // A global IPv6 address can reach an on-link peer even if no sampled
 // Internet route uses it. One spare socket per path preserves this chance
 // without multiplying work for rotating addresses or container networks.
@@ -25,7 +30,7 @@ func takeHostOnly(
 		tier := bucketTier(classes[key], false, routed4 || routed6)
 		kept := slices.DeleteFunc(ips, func(ip netip.Addr) bool {
 			c := Candidate{IP: ip, InterfaceIndex: key.index}
-			if _, ok := routes.byAddress[c]; ok || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+			if !routes.hostOnly(c) {
 				return false
 			}
 			if !best.IP.IsValid() || cmp.Or(cmp.Compare(tier, bestTier), cmp.Compare(key.index, best.InterfaceIndex), ip.Compare(best.IP)) < 0 {

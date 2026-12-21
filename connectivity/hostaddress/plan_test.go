@@ -1,0 +1,76 @@
+package hostaddress
+
+import (
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/socketauthority"
+)
+
+func TestPlanKeepsRouteAndAdapterEvidenceAcrossStandbyRotation(t *testing.T) {
+	now := time.Unix(100, 0)
+	routed := netip.MustParseAddr("2001:db8::10")
+	spare := netip.MustParseAddr("2001:db8::1")
+	state := networkstate.State{
+		Addresses: []networkstate.Address{
+			{InterfaceIndex: 1, IP: routed, PreferredUntil: now.Add(time.Hour)},
+			{InterfaceIndex: 1, IP: spare},
+			{InterfaceIndex: 1, IP: netip.MustParseAddr("2001:db8::2")},
+			{InterfaceIndex: 1, IP: netip.MustParseAddr("fe80::1%1")},
+		},
+		Routes: []networkstate.Route{{InterfaceIndex: 1, Family: 6, Source: netip.PrefixFrom(routed, 128), Origin: networkstate.RoutePolicyUDP}},
+	}
+	observer := networkstate.Observer{}
+	original, _ := observer.Observe(state, now)
+	baseline := PlanFor(original)
+	if len(baseline.Primary) != 1 || baseline.Primary[0].IP != routed || baseline.HostOnly.IP != spare {
+		t.Fatalf("baseline: %+v", baseline.Selection)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*networkstate.State)
+		same   bool
+	}{
+		{"rotation plus lifetime countdown", func(*networkstate.State) {}, true},
+		{"unused removed", func(s *networkstate.State) { s.Addresses[2].Deprecated = true }, true},
+		{"higher ranked standby", func(s *networkstate.State) { s.Addresses[2].IP = netip.MustParseAddr("2001:db8::") }, false},
+		{"primary lost", func(s *networkstate.State) { s.Addresses[0].Deprecated = true }, false},
+		{"adapter replaced", func(s *networkstate.State) { s.Addresses[0].AdapterID = "replacement" }, false},
+		{"standby moved", func(s *networkstate.State) { s.Addresses[1].InterfaceIndex = 2 }, false},
+		{"gateway discovery source lost", func(s *networkstate.State) { s.Addresses[3].Deprecated = true }, false},
+		{"same candidates new gateway", func(s *networkstate.State) { s.Routes[0].Gateway = netip.MustParseAddr("fe80::2%1") }, false},
+		{"resume", func(s *networkstate.State) { s.ResumeSequence++ }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := state
+			next.Addresses = slices.Clone(state.Addresses)
+			next.Routes = slices.Clone(state.Routes)
+			next.Addresses[0].PreferredUntil = now.Add(59 * time.Minute)
+			next.Addresses[2].IP = netip.MustParseAddr("2001:db8::3")
+			tc.change(&next)
+			snapshot, _ := observer.Observe(next, now.Add(time.Second))
+			plan := PlanFor(snapshot)
+			if plan.Equivalent(baseline) != tc.same {
+				t.Fatalf("unexpected equivalence for %+v", plan)
+			}
+		})
+	}
+}
+
+func TestPlanIgnoresStandbyWhenPrimaryAddressesFillBudget(t *testing.T) {
+	state := networkstate.State{Routes: []networkstate.Route{{InterfaceIndex: 1, Family: 4}}}
+	for i := range socketauthority.MaxAddressesPerPath {
+		state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: 1, IP: netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})})
+	}
+	observer := networkstate.Observer{}
+	now := time.Unix(100, 0)
+	original, _ := observer.Observe(state, now)
+	state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: 1, IP: netip.MustParseAddr("2001:db8::1")})
+	extra, _ := observer.Observe(state, now)
+	if !PlanFor(original).Equivalent(PlanFor(extra)) {
+		t.Fatal("unused standby displaced a full primary plan")
+	}
+}
