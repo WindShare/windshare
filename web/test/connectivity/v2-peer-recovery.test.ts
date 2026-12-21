@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { PeerSlotPool } from '../../src/session/peer-slots/slots'
 import { PeerAttemptBudget } from '../../src/connectivity/peer-set/budget'
+import { PeerRecoveryWave } from '../../src/connectivity/peer-set/wave'
 import { PeerSet } from '../../src/connectivity/peer-set/peer-set'
 import { defaultICEEndpointPool } from '../../src/connectivity/ice-policy/defaults'
 import { ICE_PREPARATION_BUDGET_MS } from '../../src/connectivity/peer-set/profile-planner'
@@ -275,6 +276,61 @@ describe('wave notice and terminal authority', () => {
     expect(attempts.contexts).toHaveLength(3)
     activation.close()
     await supervisor.close()
+  })
+
+  it('rejects waitForRetry when aborted as minimum or delayed sleep finishes', async () => {
+    const noticeClock = new ManualClock()
+    const noticeWave = new PeerRecoveryWave(1, 0, DEFAULT_PEER_RECOVERY_POLICY, new PeerAttemptBudget(8, 360_000, 600_000))
+    const noticeAbort = new AbortController()
+    const noticeWait = noticeWave.waitForRetry(noticeClock, noticeAbort.signal, 10_000, 1_000)
+    noticeWave.notice('mapping-ready')
+    const noticeAdvance = noticeClock.advance(1_000)
+    noticeAbort.abort('last-activation')
+    await expect(noticeWait).rejects.toBe('last-activation')
+    await noticeAdvance
+    noticeWave.release(1_000)
+
+    const delayedClock = new ManualClock()
+    const delayedWave = new PeerRecoveryWave(2, 0, DEFAULT_PEER_RECOVERY_POLICY, new PeerAttemptBudget(8, 360_000, 600_000))
+    const delayedAbort = new AbortController()
+    const delayedWait = delayedWave.waitForRetry(delayedClock, delayedAbort.signal, 10_000, 1_000)
+    await delayedClock.advance(1_000)
+    const delayedAdvance = delayedClock.advance(9_000)
+    delayedAbort.abort('runtime-stop')
+    await expect(delayedWait).rejects.toBe('runtime-stop')
+    await delayedAdvance
+    delayedWave.release(10_000)
+  })
+
+  it('settles owner cancellation instead of quiescing when cancellation races retry completion', async () => {
+    for (const scenario of ['noticed-delayed', 'single-phase'] as const) {
+      let unavailable = 0
+      const script: AttemptScript[] = scenario === 'noticed-delayed'
+        ? [TRANSIENT, TRANSIENT, 'pending']
+        : [TRANSIENT, 'pending']
+      const { supervisor, attempts, clock, events } = fixture(script, {
+        onUnavailable: () => { unavailable += 1 },
+        policy: createPeerRecoveryPolicy({ waveElapsedBudgetMilliseconds: 15_000 }),
+      })
+      const activation = supervisor.activate()
+      await turn()
+      if (scenario === 'noticed-delayed') {
+        await clock.advance(500)
+        await clock.advance(500)
+        supervisor.pathChanged('mapping-ready')
+      }
+      expect(supervisor.state.kind).toBe('waiting-retry')
+      const advancing = clock.advance(15_000)
+      activation.close()
+      await advancing
+      await supervisor.join()
+
+      expect(supervisor.state.kind).toBe('idle')
+      expect(unavailable).toBe(0)
+      expect(events.some(event => event.stage === 'wave-quiesced')).toBe(false)
+      expect(attempts.contexts).toHaveLength(scenario === 'noticed-delayed' ? 2 : 1)
+      await supervisor.close()
+    }
   })
 
   it('keeps active ICE and the same wave after repeated authenticated and local network notices', async () => {

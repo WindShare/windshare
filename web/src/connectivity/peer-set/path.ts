@@ -629,6 +629,10 @@ export class PeerRecoverySupervisor {
       }
       return false
     }
+    if (signal.aborted) {
+      this.#settleOwnerCancellation()
+      return false
+    }
     const exhaustion = wave.exhaustion(this.#activity.now())
     if (exhaustion !== undefined) {
       this.#exhaust(exhaustion, wave.ordinal)

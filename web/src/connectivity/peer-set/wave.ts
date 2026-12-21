@@ -33,12 +33,16 @@ export class PeerRecoveryWave {
   // A hint releases only the extra hold for a late mapping. Local jitter and
   // authenticated RetryAfter must still elapse, even on repeated notices.
   async waitForRetry(clock: PeerRecoveryClock, signal: AbortSignal, delay: number, minimum: number): Promise<void> {
-    if (minimum >= delay) return clock.sleep(delay, signal)
+    if (minimum >= delay) {
+      await clock.sleep(delay, signal)
+      signal.throwIfAborted()
+      return
+    }
     const deadline = clock.now() + delay
     await clock.sleep(minimum, signal)
+    signal.throwIfAborted()
     const remaining = deadline - clock.now()
     if (this.#notice !== undefined || remaining <= 0) return
-    signal.throwIfAborted()
     const pending = new AbortController()
     const cancel = () => pending.abort()
     this.#waitingForMapping = pending
@@ -51,6 +55,7 @@ export class PeerRecoveryWave {
       signal.removeEventListener('abort', cancel)
       this.#waitingForMapping = undefined
     }
+    signal.throwIfAborted()
   }
 
   delayedOpportunity(now: number): number {
