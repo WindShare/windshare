@@ -194,64 +194,18 @@ func (app *App) parseRelayURL(flags *command.FlagSet, synopsis string, args []st
 
 func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int {
 	setup.request.ConfirmConsole = app.confirmRelayConsole
-	browserCtx, cancelBrowser := context.WithCancel(ctx)
-	var browserWG sync.WaitGroup
-	defer func() {
-		cancelBrowser()
-		browserWG.Wait()
-	}()
-	var shownEnrollment string
-	retrying := false
-	handleProgress := func(event engine.RelaySetupProgress) {
-		switch {
-		case event.PollingChange == relaysetup.PollRetrying:
-			retrying = true
-			app.writeCompleteLine("Relay console temporarily unavailable. Retrying automatically…")
-		case retrying && event.Stage == relaysetup.StageInstalling:
-			retrying = false
-			app.writeCompleteLine("Device approved. Saving relay access…")
-		case event.PollingChange == relaysetup.PollRecovered:
-			retrying = false
-			app.writeCompleteLine("Relay console connection restored.")
-		}
-		if event.Approval == nil {
-			return
-		}
-		// The account lookup can finish after the owner code was printed.
-		if shownEnrollment == event.EnrollmentID {
-			app.presentServiceLogin(event.Approval.ServiceLogin)
-			return
-		}
-		app.presentRelayApproval(*event.Approval)
-		shownEnrollment = event.EnrollmentID
-		if !setup.noBrowser && event.Approval.Source == relaysetup.ApprovalNew && event.Approval.ServiceLogin == nil && app.openBrowser != nil {
-			target := event.Approval.VerificationURL
-			// Launch the OS browser asynchronously so a blocking launcher (such as
-			// xdg-open waiting on a newly spawned browser or a hung D-Bus call)
-			// never delays /api/enrollments/claim polling.
-			browserWG.Go(func() {
-				if err := app.openBrowser(browserCtx, target); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-					app.writeCompleteLine("Open the approval URL on another device and confirm the code.")
-				}
-			})
-		}
-	}
+	presenter := app.newRelaySetupPresenter(ctx, setup.noBrowser)
+	defer presenter.stop()
 	// Standalone relay add/onboard runs relaysetup directly without starting a
 	// transfer Engine or unsolicited built-in directory/community/frontend loops.
-	receipt, setupErr := relaysetup.New(app.engineConfig.RelaySetup).Run(ctx, setup.request, handleProgress)
+	receipt, setupErr := relaysetup.New(app.engineConfig.RelaySetup).Run(ctx, setup.request, presenter.handle)
 	// Stop any still-blocked browser launcher and join its goroutine before
 	// emitting community notices or final results so stderr writes stay ordered.
-	cancelBrowser()
-	browserWG.Wait()
+	presenter.stop()
 	if setupErr == nil {
 		app.deliverRelaySetupCommunityNotice(ctx)
 	}
-	if issues := receipt.IsolatedRecords; len(issues) != 0 {
-		for _, issue := range issues {
-			app.writeCompleteLine("Skipped pairing record %s (%s).", issue.Path, issue.Reason)
-		}
-		app.writeCompleteLine("Check your relay consoles and revoke unused device credentials. After review, move the listed files to a private backup outside the setup directory.")
-	}
+	app.writeIsolatedPairingRecords(receipt.IsolatedRecords)
 	if setupErr != nil {
 		code := app.writeRelaySetupFailure(setupErr)
 		// A concrete input error takes precedence over cancellation: retrying
@@ -261,6 +215,87 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 		}
 		return code
 	}
+	return app.writeRelaySetupReceipt(receipt)
+}
+
+type relaySetupPresenter struct {
+	app             *App
+	noBrowser       bool
+	shownEnrollment string
+	retrying        bool
+	launchBrowser   func(target string)
+	stopBrowser     func()
+}
+
+func (app *App) newRelaySetupPresenter(ctx context.Context, noBrowser bool) *relaySetupPresenter {
+	browserCtx, cancelBrowser := context.WithCancel(ctx)
+	var browserWG sync.WaitGroup
+	return &relaySetupPresenter{
+		app:       app,
+		noBrowser: noBrowser,
+		launchBrowser: func(target string) {
+			// Launch the OS browser asynchronously so a blocking launcher (such as
+			// xdg-open waiting on a newly spawned browser or a hung D-Bus call)
+			// never delays /api/enrollments/claim polling.
+			browserWG.Go(func() {
+				if err := app.openBrowser(browserCtx, target); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+					app.writeCompleteLine("Open the approval URL on another device and confirm the code.")
+				}
+			})
+		},
+		stopBrowser: func() {
+			cancelBrowser()
+			browserWG.Wait()
+		},
+	}
+}
+
+func (presenter *relaySetupPresenter) stop() {
+	presenter.stopBrowser()
+}
+
+func (presenter *relaySetupPresenter) handle(event engine.RelaySetupProgress) {
+	presenter.presentPollingTransition(event)
+	if event.Approval == nil {
+		return
+	}
+	// The account lookup can finish after the owner code was printed.
+	if presenter.shownEnrollment == event.EnrollmentID {
+		presenter.app.presentServiceLogin(event.Approval.ServiceLogin)
+		return
+	}
+	presenter.app.presentRelayApproval(*event.Approval)
+	presenter.shownEnrollment = event.EnrollmentID
+	if !presenter.noBrowser && event.Approval.Source == relaysetup.ApprovalNew && event.Approval.ServiceLogin == nil && presenter.app.openBrowser != nil {
+		presenter.launchBrowser(event.Approval.VerificationURL)
+	}
+}
+
+func (presenter *relaySetupPresenter) presentPollingTransition(event engine.RelaySetupProgress) {
+	switch {
+	case event.PollingChange == relaysetup.PollRetrying:
+		presenter.retrying = true
+		presenter.app.writeCompleteLine("Relay console temporarily unavailable. Retrying automatically…")
+	case presenter.retrying && event.Stage == relaysetup.StageInstalling:
+		presenter.retrying = false
+		presenter.app.writeCompleteLine("Device approved. Saving relay access…")
+	case event.PollingChange == relaysetup.PollRecovered:
+		presenter.retrying = false
+		presenter.app.writeCompleteLine("Relay console connection restored.")
+	}
+}
+
+func (app *App) writeIsolatedPairingRecords(issues []relaysetup.RecordIssue) {
+	if len(issues) == 0 {
+		return
+	}
+	for _, issue := range issues {
+		app.writeCompleteLine("Skipped pairing record %s (%s).", issue.Path, issue.Reason)
+	}
+	app.writeCompleteLine("Check your relay consoles and revoke unused device credentials. After review, move the listed files to a private backup outside the setup directory.")
+}
+
+func (app *App) writeRelaySetupReceipt(receipt relaysetup.Result) int {
 	mode := relayconfig.Automatic
 	if receipt.ConfiguredOnly {
 		mode = relayconfig.Selected
