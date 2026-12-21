@@ -316,10 +316,53 @@ const (
 	waitForConnectivity
 )
 
+type waitDisposition uint8
+
+const (
+	waitSleep waitDisposition = iota
+	waitWake
+	waitStop
+)
+
+func (p *Path) canWakeWaitLocked(reason waitReason) bool {
+	switch reason {
+	case waitForConnectivity:
+		return p.mappingPending || p.remoteNetworkPending
+	case waitForNextWave:
+		return p.remoteNetworkPending
+	default:
+		return false
+	}
+}
+
+func (p *Path) pollWait(reason waitReason) waitDisposition {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx.Err() != nil || p.demand == NoDemand {
+		return waitStop
+	}
+	if p.restartCause != nil {
+		p.restartCause = nil
+		return waitWake
+	}
+	if p.canWakeWaitLocked(reason) {
+		return waitWake
+	}
+	return waitSleep
+}
+
 // Mapping notices only accelerate retries within the active wave.
 // Remote network changes may also wake a spent wave's inter-wave sleep,
 // while never advancing token-bucket refills or overriding backpressure.
+// Entry polling keeps wait level-triggered even when an earlier phase
+// (such as awaitAttemptAdmission) already drained p.wake.
 func (p *Path) wait(delay time.Duration, reason waitReason) bool {
+	switch p.pollWait(reason) {
+	case waitStop:
+		return false
+	case waitWake:
+		return true
+	}
 	timer := p.owner.config.Clock.NewTimer(delay)
 	defer timer.Stop()
 	for {
@@ -327,10 +370,10 @@ func (p *Path) wait(delay time.Duration, reason waitReason) bool {
 		case <-p.ctx.Done():
 			return false
 		case <-p.wake:
-			if p.ctx.Err() != nil || p.currentDemand() == NoDemand {
+			switch p.pollWait(reason) {
+			case waitStop:
 				return false
-			}
-			if p.consumeRestart() != nil || p.canWakeWait(reason) {
+			case waitWake:
 				return true
 			}
 		case <-timer.C():

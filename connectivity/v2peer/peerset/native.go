@@ -127,18 +127,6 @@ func (p *Path) consumeConnectivityHint() bool {
 	return ready
 }
 
-func (p *Path) canWakeWait(reason waitReason) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	switch reason {
-	case waitForConnectivity:
-		return p.mappingPending || p.remoteNetworkPending
-	case waitForNextWave:
-		return p.remoteNetworkPending
-	default:
-		return false
-	}
-}
 func (p *Path) mappingDemand() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

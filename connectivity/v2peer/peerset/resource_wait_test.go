@@ -467,3 +467,145 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 		}
 	})
 }
+
+func TestInFlightConnectivityHintWakesAfterAttemptWithoutBackoff(t *testing.T) {
+	t.Run("mapping ready during attempt skips afterAttempt backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, 4)
+			path, err := owner.Open(t.Context(), PathConfig{
+				Demand:  ContentDemand,
+				Content: newTestLaneOwner(),
+				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+					a := newAttempt()
+					attempts <- a
+					return a, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			first := receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			synctest.Wait()
+
+			// Deliver RemoteMappingReady while attempt 1 is inside awaitAttemptAdmission
+			// so p.wake is drained before attempt 1 settles.
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
+			synctest.Wait()
+			if len(path.wake) != 0 {
+				t.Fatal("expected awaitAttemptAdmission to drain p.wake")
+			}
+			select {
+			case <-attempts:
+				t.Fatal("mapping ready interrupted active attempt")
+			default:
+			}
+
+			_ = first.Close()
+			second := receive(t, attempts)
+			// The next timer must be attempt 2's cap, not afterAttempt's 1s backoff.
+			nextTimer(t, clock, DefaultAttemptBudget)
+			synctest.Wait()
+			if path.hasConnectivityHint() {
+				t.Fatal("attempt 2 did not consume pending mapping hint")
+			}
+
+			// Without another hint, attempt 2 failure still honors its 2s backoff.
+			_ = second.Close()
+			nextTimer(t, clock, 2*time.Second)
+		})
+	})
+
+	t.Run("remote network change during final wave attempt skips backoff and nextWave sleep", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, 6)
+			path, err := owner.Open(t.Context(), PathConfig{
+				Demand:  ContentDemand,
+				Content: newTestLaneOwner(),
+				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+					a := newAttempt()
+					attempts <- a
+					return a, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			for i := 1; i < AttemptsPerWave; i++ {
+				attempt := receive(t, attempts)
+				nextTimer(t, clock, DefaultAttemptBudget)
+				_ = attempt.Close()
+				backoff := time.Duration(i) * time.Second
+				timer := nextTimer(t, clock, backoff)
+				clock.advance(backoff)
+				timer.fire(clock.Now())
+			}
+
+			finalAttempt := receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			synctest.Wait()
+
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteNetworkChanged: true})
+			synctest.Wait()
+			if len(path.wake) != 0 {
+				t.Fatal("expected awaitAttemptAdmission to drain p.wake")
+			}
+
+			_ = finalAttempt.Close()
+			// Must skip both the 3s afterAttempt backoff and the 600s RefillWindow sleep.
+			receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			if path.hasConnectivityHint() {
+				t.Fatal("fresh wave leaked stale remote network hint")
+			}
+		})
+	})
+
+	t.Run("pre-pending hints do not bypass waitForBudget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := &Path{
+				owner:           owner,
+				ctx:             t.Context(),
+				demand:          ContentDemand,
+				wake:            make(chan struct{}, 1),
+				resourceChanges: make(chan struct{}, 1),
+			}
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true, RemoteNetworkChanged: true})
+			<-path.wake
+
+			waitDone := make(chan bool, 1)
+			go func() { waitDone <- path.wait(RefillWindow, waitForBudget) }()
+			budgetTimer := nextTimer(t, clock, RefillWindow)
+			synctest.Wait()
+			select {
+			case <-waitDone:
+				t.Fatal("pre-pending connectivity hints bypassed waitForBudget")
+			default:
+			}
+			clock.advance(RefillWindow)
+			budgetTimer.fire(clock.Now())
+			if !receive(t, waitDone) || !path.mappingReady() || !path.remoteNetworkReady() {
+				t.Fatal("waitForBudget lost pre-pending connectivity hints")
+			}
+		})
+	})
+}

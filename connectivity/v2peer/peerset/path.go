@@ -126,18 +126,8 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 		p.mu.Unlock()
 		return &result
 	}
-	if p.ctx.Err() != nil || p.demand == NoDemand {
-		p.mu.Unlock()
-		return &Result{Stopped: true}
-	}
-	// A remote network change or local restart that arrived during the wave's
-	// final attempt or backoff already drained p.wake; consume it atomically
-	// before sleeping so the fresh wave does not stall for RefillWindow.
-	wakeImmediately := p.remoteNetworkPending || p.restartCause != nil
-	p.remoteNetworkPending = false
-	p.restartCause = nil
 	p.mu.Unlock()
-	if !wakeImmediately && !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForNextWave) {
+	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForNextWave) {
 		return &Result{Stopped: true}
 	}
 	// Discard stale mapping and remote-network hints from the spent wave so
