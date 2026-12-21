@@ -6,9 +6,16 @@ pub const ENROLLMENT_LIFETIME_MS: u64 = 15 * 60 * 1_000;
 pub const POLL_INTERVAL_MS: u64 = 5_000;
 const MAX_NAME_BYTES: usize = 128;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CredentialLimit {
+    Account,
+    Node,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum EnrollmentState {
     Pending,
+    CapacityRefused(CredentialLimit),
     Approved { credential: [u8; 16] },
     Claimed { credential: [u8; 16] },
     Installed { credential: [u8; 16] },
@@ -30,6 +37,7 @@ pub struct Enrollment {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Poll {
     Pending,
+    CapacityRefused(CredentialLimit),
     Approved { credential: [u8; 16] },
     Installed { credential: [u8; 16] },
 }
@@ -68,12 +76,28 @@ impl Enrollment {
         })
     }
 
+    pub const fn awaiting_approval(&self) -> bool {
+        matches!(
+            self.state,
+            EnrollmentState::Pending | EnrollmentState::CapacityRefused(_)
+        )
+    }
+
+    /// A late refusal must never displace a successful approval or its install receipt.
+    pub const fn defer_approval(&mut self, limit: CredentialLimit) {
+        if self.awaiting_approval() {
+            self.state = EnrollmentState::CapacityRefused(limit);
+        }
+    }
+
     /// # Errors
     /// Approval cannot revive cancelled, expired or completed requests.
     pub fn approve(&mut self, credential: [u8; 16], now: u64) -> Result<(), Refusal> {
         self.live(now)?;
         match self.state {
-            EnrollmentState::Pending => self.state = EnrollmentState::Approved { credential },
+            EnrollmentState::Pending | EnrollmentState::CapacityRefused(_) => {
+                self.state = EnrollmentState::Approved { credential }
+            }
             EnrollmentState::Approved { .. } | EnrollmentState::Claimed { .. } => {}
             EnrollmentState::Installed { .. } => return Err(Refusal::AlreadyCompleted),
             EnrollmentState::Cancelled => return Err(Refusal::Cancelled),
@@ -94,6 +118,12 @@ impl Enrollment {
         self.next_poll_at = now.saturating_add(POLL_INTERVAL_MS);
         match self.state {
             EnrollmentState::Pending => Ok(Poll::Pending),
+            EnrollmentState::CapacityRefused(limit) => {
+                // The browser and claimant are independent. Report the failed attempt once
+                // so resuming can wait for a new approval with the same device code.
+                self.state = EnrollmentState::Pending;
+                Ok(Poll::CapacityRefused(limit))
+            }
             EnrollmentState::Approved { credential } | EnrollmentState::Claimed { credential } => {
                 self.state = EnrollmentState::Claimed { credential };
                 Ok(Poll::Approved { credential })
@@ -116,7 +146,9 @@ impl Enrollment {
                 self.state = EnrollmentState::Installed { credential }
             }
             EnrollmentState::Cancelled => return Err(Refusal::Cancelled),
-            EnrollmentState::Pending | EnrollmentState::Approved { .. } => {
+            EnrollmentState::Pending
+            | EnrollmentState::CapacityRefused(_)
+            | EnrollmentState::Approved { .. } => {
                 return Err(Refusal::Pending);
             }
         }

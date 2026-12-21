@@ -1,5 +1,5 @@
 use super::{
-    tests::{client, pair, post},
+    tests::{client, get, pair, post},
     *,
 };
 use crate::node::access::{
@@ -263,7 +263,7 @@ fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
     };
     let at_capacity = |reply: Reply| {
         assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(reply.body["error"], "credential_capacity");
+        assert_eq!(reply.body["error"], "account_credential_capacity");
     };
 
     // A manual key must leave the last account slot available.
@@ -281,10 +281,56 @@ fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
     assert_eq!(approve(&first).status, StatusCode::OK);
     assert_eq!(install(&first).status, StatusCode::OK);
     at_capacity(install(&second));
-    at_capacity(approve(&request(3)));
+    let blocked = request(3);
+    at_capacity(approve(&blocked));
+    let pending = get(&console, "/api/enrollments", &admin);
+    assert_eq!(
+        pending.body["enrollments"][0]["enrollment_id"],
+        text_id(&blocked.id)
+    );
+    at_capacity(post(&console, "/api/enrollments/claim", &blocked.claim, ""));
+    at_capacity(approve(&blocked));
+    assert_eq!(
+        post(
+            &console,
+            "/api/enrollments/approve",
+            &pending.body["enrollments"][0],
+            &admin
+        )
+        .status,
+        StatusCode::OK
+    );
+    let claimed = console
+        .dispatch(
+            &Method::POST,
+            "/api/enrollments/claim",
+            &blocked.claim,
+            client(""),
+            100 + windshare_relay_access::POLL_INTERVAL_MS,
+            None,
+        )
+        .unwrap();
+    assert_eq!(claimed.body["role"], "owner");
 
     pair(&console, &admin, [4; 32]);
     assert_eq!(issue_key().status, StatusCode::CREATED);
+    let inventory = get(&console, "/api/credentials", &admin);
+    assert_eq!(inventory.body["limits"]["account"], MAX_ACCOUNT_CREDENTIALS);
+    let entries = inventory.body["credentials"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|row| row["source"] == "account")
+            .count(),
+        MAX_ACCOUNT_CREDENTIALS
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|row| row["source"] == "owner")
+            .count(),
+        3
+    );
     let revoked = post(
         &console,
         "/api/credentials/revoke",
@@ -292,5 +338,7 @@ fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
         &admin,
     );
     assert_eq!(revoked.status, StatusCode::OK);
+    let history = get(&console, "/api/credentials/revoked", &admin);
+    assert_eq!(history.body["credentials"][0]["source"], "account");
     assert_eq!(install(&second).status, StatusCode::OK);
 }

@@ -30,6 +30,29 @@ pub struct Credential {
     pub state: CredentialState,
 }
 
+/// Issuance source is independent of the principal's traffic priority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSource {
+    Account,
+    Owner,
+    Configuration,
+}
+
+pub struct InventoryCredential {
+    pub credential: Credential,
+    pub source: CredentialSource,
+}
+
+impl InventoryCredential {
+    pub const fn owner_issued(credential: Credential) -> Self {
+        Self {
+            credential,
+            source: CredentialSource::Owner,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     AccessDenied,

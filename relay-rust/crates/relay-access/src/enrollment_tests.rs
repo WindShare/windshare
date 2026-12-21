@@ -56,6 +56,33 @@ fn approval_claim_retry_and_install_keep_one_credential() {
 }
 
 #[test]
+fn capacity_refusal_reaches_the_claimant_once_and_preserves_approval() {
+    let mut enrollment = request();
+    let claimant = Digest::of(b"claim");
+    enrollment.defer_approval(CredentialLimit::Account);
+    assert_eq!(
+        enrollment.poll(Digest::of(b"other"), 0),
+        Err(Refusal::AccessDenied)
+    );
+    assert_eq!(
+        enrollment.poll(claimant, 0),
+        Ok(Poll::CapacityRefused(CredentialLimit::Account))
+    );
+    assert_eq!(
+        enrollment.poll(claimant, POLL_INTERVAL_MS),
+        Ok(Poll::Pending)
+    );
+    enrollment.approve([3; 16], POLL_INTERVAL_MS).unwrap();
+    enrollment.defer_approval(CredentialLimit::Node);
+    assert_eq!(
+        enrollment.poll(claimant, POLL_INTERVAL_MS * 2),
+        Ok(Poll::Approved {
+            credential: [3; 16]
+        })
+    );
+}
+
+#[test]
 fn uninstalled_cancellation_and_expiry_materialize_no_credential() {
     let mut enrollment = request();
     enrollment.approve([2; 16], 0).unwrap();

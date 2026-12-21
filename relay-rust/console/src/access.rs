@@ -3,17 +3,18 @@
 //! Host-specific concerns—admin authentication, session persistence, rate-limit policy,
 //! account-authority bindings, and transport framing—stay in each host adapter.
 use crate::{
-    MAX_RECORDS, claimed_key, credential_view,
+    MAX_ACTIVE_CREDENTIALS, MAX_RECORDS, claimed_key, credential_view,
     credentials::{
-        CREDENTIAL_HISTORY_PAGE_SIZE, CredentialUsage, RevokedCredentialPosition,
-        credential_history,
+        CREDENTIAL_HISTORY_PAGE_SIZE, CredentialUsage, MAX_ACCOUNT_CREDENTIALS,
+        RevokedCredentialPosition, credential_history,
     },
     http::{ConsoleError, optional_bool, required_id, required_str},
     new_access_key, pending_enrollment_view, service_configuration, text_id, user_code,
 };
 use serde_json::{Value, json};
 use windshare_relay_access::{
-    Credential, CredentialState, Digest, Enrollment, EnrollmentState, Poll, Refusal, validate_name,
+    Credential, CredentialLimit, CredentialSource, CredentialState, Digest, Enrollment,
+    EnrollmentState, InventoryCredential, Poll, Refusal, validate_name,
 };
 
 const ENROLLMENT_CAPACITY_RETRY_MS: u64 = 60_000;
@@ -27,6 +28,12 @@ pub enum AccessError<E> {
 impl<E> From<ConsoleError> for AccessError<E> {
     fn from(error: ConsoleError) -> Self {
         Self::Rejected(error)
+    }
+}
+
+impl<E> From<CredentialLimit> for AccessError<E> {
+    fn from(limit: CredentialLimit) -> Self {
+        Self::Rejected(limit.into())
     }
 }
 
@@ -104,7 +111,7 @@ pub trait AccessStore {
     ///
     /// # Errors
     /// Propagates host storage errors.
-    fn list_active_credentials(&self) -> Result<Vec<Credential>, Self::Error>;
+    fn list_active_credentials(&self) -> Result<Vec<InventoryCredential>, Self::Error>;
 
     /// Lists at most `limit` revoked credentials strictly after `after` in reverse revocation order.
     ///
@@ -114,7 +121,7 @@ pub trait AccessStore {
         &self,
         after: Option<&RevokedCredentialPosition>,
         limit: usize,
-    ) -> Result<Vec<Credential>, Self::Error>;
+    ) -> Result<Vec<InventoryCredential>, Self::Error>;
 
     /// Resolves the principal that owns a newly installed enrollment credential.
     ///
@@ -263,6 +270,7 @@ pub fn claim<S: AccessStore>(
         .map_err(AccessError::Store)?;
     match result {
         Poll::Pending => Err(Refusal::Pending.into()),
+        Poll::CapacityRefused(limit) => Err(limit.into()),
         Poll::Approved { credential } | Poll::Installed { credential } => {
             let saved = store.credential(&credential).map_err(AccessError::Store)?;
             if saved
@@ -434,10 +442,18 @@ pub fn approve<S: AccessStore>(
     if supplied_code != enrollment.user_code {
         return Err(Refusal::AccessDenied.into());
     }
-    store
-        .credential_usage()
-        .map_err(AccessError::Store)?
-        .require_node_slot()?;
+    if enrollment.awaiting_approval()
+        && let Err(limit) = store
+            .credential_usage()
+            .map_err(AccessError::Store)?
+            .require_node_slot()
+    {
+        enrollment.defer_approval(limit);
+        store
+            .save_enrollment(&enrollment)
+            .map_err(AccessError::Store)?;
+        return Err(limit.into());
+    }
     let credential_id = random_array(store).map_err(AccessError::Store)?;
     enrollment.approve(credential_id, now)?;
     store
@@ -455,9 +471,12 @@ pub fn list_active_credentials<S: AccessStore>(store: &S) -> Result<Value, Acces
         .list_active_credentials()
         .map_err(AccessError::Store)?
         .iter()
-        .map(credential_view)
+        .map(|item| credential_view(&item.credential, item.source))
         .collect();
-    Ok(json!({"credentials": credentials}))
+    Ok(json!({
+        "credentials": credentials,
+        "limits": {"node": MAX_ACTIVE_CREDENTIALS, "account": MAX_ACCOUNT_CREDENTIALS},
+    }))
 }
 
 /// Lists one page of revoked credentials after an optional keyset cursor.
@@ -518,7 +537,7 @@ pub fn create_service_key<S: AccessStore>(
         .map_err(AccessError::Store)?;
     let configuration = service_configuration(relay_url, &access_key);
     let body = json!({
-        "credential": credential_view(&credential),
+        "credential": credential_view(&credential, CredentialSource::Owner),
         "role": "service",
         "access_key": access_key,
         "configuration": configuration,

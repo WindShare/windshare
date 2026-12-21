@@ -46,10 +46,10 @@ fn manual_export_is_scoped_to_one_relay_and_public_inventory_excludes_its_secret
         state: CredentialState::Revoked { at: 14 },
     };
     assert_eq!(
-        credential_view(&credential),
+        credential_view(&credential, CredentialSource::Owner),
         json!({
             "credential_id":text_id(&credential.id),"principal_id":text_id(&credential.principal),
-            "name":"Build host","created_at":12,"last_used_at":null,"revoked_at":14,
+            "source":"owner","name":"Build host","created_at":12,"last_used_at":null,"revoked_at":14,
         })
     );
     assert_eq!(

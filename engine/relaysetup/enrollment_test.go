@@ -2,6 +2,7 @@ package relaysetup
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -16,6 +17,59 @@ func enrollmentReply(relay string, now time.Time) (*http.Response, error) {
 		ID: "enrollment", UserCode: "ABCD-EFGH", VerificationURL: relay + "/?code=ABCD-EFGH",
 		ExpiresAt: now.Add(time.Minute).UnixMilli(), IntervalMS: minimumPollIntervalMS,
 	})
+}
+
+func TestCapacityRefusalPausesOnlyTheCurrentPairingStep(t *testing.T) {
+	const relay = "https://relay.example"
+	for _, tc := range []struct {
+		step, code string
+		cause      error
+	}{
+		{"claim", codeAccountCredentialCapacity, ErrAccountCredentialCapacity},
+		{"installed", codeAccountCredentialCapacity, ErrAccountCredentialCapacity},
+		{"claim", codeCredentialCapacity, ErrCredentialCapacity},
+		{"installed", codeCredentialCapacity, ErrCredentialCapacity},
+	} {
+		t.Run(tc.step+"/"+tc.code, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			store := &memoryStore{}
+			req := Request{URL: relay, Operation: AddProfile, DeviceName: "Desktop"}
+			var attempts []string
+			refused := false
+			service := New(Dependencies{Store: store, Now: func() time.Time { return now },
+				Wait: func(context.Context, time.Duration) error { t.Fatal("capacity must not back off"); return nil },
+				Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+					path := r.URL.Path
+					attempts = append(attempts, path)
+					if !refused && path == "/api/enrollments/"+tc.step {
+						refused = true
+						return response(http.StatusTooManyRequests, map[string]string{"error": tc.code})
+					}
+					switch path {
+					case "/.well-known/windshare":
+						return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: relay})
+					case "/api/enrollments":
+						return enrollmentReply(relay, now)
+					case "/api/enrollments/claim":
+						return response(http.StatusOK, credentialResponse{ID: "credential", AccessKey: "key"})
+					case "/api/enrollments/installed":
+						return response(http.StatusOK, struct{}{})
+					default:
+						t.Fatal(path)
+						return nil, nil
+					}
+				})})
+			_, err := service.Run(t.Context(), req, nil)
+			failure, ok := errors.AsType[*SetupError](err)
+			if !ok || !errors.Is(err, tc.cause) || failure.Recovery.Action != RecoveryContinue || len(store.saved.Profiles) != 0 {
+				t.Fatalf("expected a resumable capacity refusal, got %v", err)
+			}
+			attempts = nil
+			if _, err := service.Run(t.Context(), req, nil); err != nil || len(attempts) == 0 || attempts[0] != "/api/enrollments/"+tc.step || len(store.saved.Profiles) != 1 {
+				t.Fatalf("resume made %v, err=%v", attempts, err)
+			}
+		})
+	}
 }
 
 func TestOverlappingEnrollmentRequests(t *testing.T) {

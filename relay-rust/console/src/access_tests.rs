@@ -51,7 +51,7 @@ impl AccessStore for MemoryStore {
         Ok(self
             .enrollments
             .values()
-            .filter(|e| e.state == EnrollmentState::Pending)
+            .filter(|e| e.awaiting_approval())
             .cloned()
             .collect())
     }
@@ -76,12 +76,13 @@ impl AccessStore for MemoryStore {
         Ok(self.credentials.get(id).cloned())
     }
 
-    fn list_active_credentials(&self) -> Result<Vec<Credential>, Self::Error> {
+    fn list_active_credentials(&self) -> Result<Vec<InventoryCredential>, Self::Error> {
         Ok(self
             .credentials
             .values()
             .filter(|c| c.state == CredentialState::Active)
             .cloned()
+            .map(InventoryCredential::owner_issued)
             .collect())
     }
 
@@ -89,7 +90,7 @@ impl AccessStore for MemoryStore {
         &self,
         after: Option<&RevokedCredentialPosition>,
         limit: usize,
-    ) -> Result<Vec<Credential>, Self::Error> {
+    ) -> Result<Vec<InventoryCredential>, Self::Error> {
         let mut revoked: Vec<_> = self
             .credentials
             .values()
@@ -104,7 +105,10 @@ impl AccessStore for MemoryStore {
             .collect();
         revoked.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
         revoked.truncate(limit);
-        Ok(revoked.into_iter().map(|(_, _, c)| c).collect())
+        Ok(revoked
+            .into_iter()
+            .map(|(_, _, c)| InventoryCredential::owner_issued(c))
+            .collect())
     }
 
     fn device_principal(
@@ -144,9 +148,15 @@ fn credential_limits_enforce_the_total_and_account_ceilings_independently() {
         owner_issued: MAX_ACTIVE_CREDENTIALS - MAX_ACCOUNT_CREDENTIALS + 1,
         account_bound: MAX_ACCOUNT_CREDENTIALS - 1,
     };
-    let capacity = ConsoleError::too_many_requests("credential_capacity", 0);
-    assert_eq!(full.require_node_slot(), Err(capacity));
-    assert_eq!(full.require_account_slot(), Err(capacity));
+    assert_eq!(full.require_node_slot(), Err(CredentialLimit::Node));
+    assert_eq!(full.require_account_slot(), Err(CredentialLimit::Node));
+
+    let both = CredentialUsage {
+        owner_issued: MAX_ACTIVE_CREDENTIALS - MAX_ACCOUNT_CREDENTIALS,
+        account_bound: MAX_ACCOUNT_CREDENTIALS,
+    };
+    assert_eq!(both.require_node_slot(), Err(CredentialLimit::Node));
+    assert_eq!(both.require_account_slot(), Err(CredentialLimit::Account));
 
     let one_left = CredentialUsage {
         owner_issued: full.owner_issued - 1,
@@ -159,7 +169,10 @@ fn credential_limits_enforce_the_total_and_account_ceilings_independently() {
         owner_issued: 0,
         account_bound: MAX_ACCOUNT_CREDENTIALS + 1,
     };
-    assert_eq!(over_limit.require_account_slot(), Err(capacity));
+    assert_eq!(
+        over_limit.require_account_slot(),
+        Err(CredentialLimit::Account)
+    );
     assert!(over_limit.require_node_slot().is_ok());
 }
 

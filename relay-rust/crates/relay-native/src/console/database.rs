@@ -6,7 +6,7 @@ use windshare_relay_access::{Credential, Enrollment, EnrollmentState};
 use windshare_relay_console::credentials::CredentialUsage;
 
 const ACTIVE_CREDENTIALS: &str = "json_extract(body, '$.state') = 'Active'";
-const PENDING_ENROLLMENTS: &str = "json_extract(body, '$.state') = 'Pending'";
+const PENDING_ENROLLMENTS: &str = "(json_extract(body, '$.state') = 'Pending' OR json_extract(body, '$.state.CapacityRefused') IS NOT NULL)";
 
 pub(super) struct Management<'db> {
     pub db: Transaction<'db>,
@@ -58,7 +58,8 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS console_active_credentials
          ON console_credentials(id) WHERE {ACTIVE_CREDENTIALS};
-         CREATE INDEX IF NOT EXISTS console_pending_enrollments
+         DROP INDEX IF EXISTS console_pending_enrollments;
+         CREATE INDEX IF NOT EXISTS console_awaiting_approval
          ON console_enrollments(id) WHERE expires IS NOT NULL AND {PENDING_ENROLLMENTS};"
     ))?;
     Ok(())
@@ -105,7 +106,7 @@ pub(super) fn enrollment(db: &Connection, id: &[u8; 16]) -> Result<Option<Enroll
 
 pub(super) fn list_pending_enrollments(db: &Connection) -> Result<Vec<Enrollment>> {
     let mut statement = db.prepare(&format!(
-        "SELECT body FROM console_enrollments INDEXED BY console_pending_enrollments
+        "SELECT body FROM console_enrollments INDEXED BY console_awaiting_approval
          WHERE expires IS NOT NULL AND {PENDING_ENROLLMENTS} ORDER BY rowid"
     ))?;
     let mut enrollments = Vec::new();

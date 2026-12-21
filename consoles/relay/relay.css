@@ -17,6 +17,9 @@
 .credential-table thead th { background: var(--surface-hover); color: var(--muted); font-size: .79rem; font-weight: 550; }
 .credential-table tr + tr > * { border-top: 1px solid var(--line); }
 .credential-name { gap: .8rem; max-width: 25rem; overflow-wrap: anywhere; font-size: .97rem; font-weight: 610; }
+.credential-name small { display: block; margin-top: .15rem; font-size: .79rem; font-weight: 450; color: var(--muted); }
+.credential-capacity span { display: inline-block; margin-inline-end: 1.25rem; font-variant-numeric: tabular-nums; font-weight: 560; }
+.credential-capacity div > div { margin-top: .25rem; }
 .credential-name .row-icon { background: var(--lilac); color: var(--lilac-ink); }
 .credential-used, .credential-status time { color: var(--muted); font-size: .87rem; }
 .credential-pagination { display: flex; justify-content: center; padding: 1rem; border-top: 1px solid var(--line); }

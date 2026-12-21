@@ -1,7 +1,9 @@
 use super::{AccessObject, Database, failure, key, random, trace};
 use crate::attempt_limit::RateLimitOutcome;
 use serde_json::json;
-use windshare_relay_access::{Credential, Digest, Enrollment, EnrollmentState};
+use windshare_relay_access::{
+    Credential, Digest, Enrollment, EnrollmentState, InventoryCredential,
+};
 use windshare_relay_console::{
     access::{AccessError, AccessStore, DevicePrincipal},
     credentials::{CredentialUsage, RevokedCredentialPosition},
@@ -114,16 +116,26 @@ impl AccessStore for CloudflareAccessStore<'_> {
         self.db.get(&key("credential", id))
     }
 
-    fn list_active_credentials(&self) -> Result<Vec<Credential>> {
-        self.db.list_active_credentials()
+    fn list_active_credentials(&self) -> Result<Vec<InventoryCredential>> {
+        Ok(self
+            .db
+            .list_active_credentials()?
+            .into_iter()
+            .map(InventoryCredential::owner_issued)
+            .collect())
     }
 
     fn list_revoked_credentials(
         &self,
         after: Option<&RevokedCredentialPosition>,
         limit: usize,
-    ) -> Result<Vec<Credential>> {
-        self.db.revoked_credentials(after, limit)
+    ) -> Result<Vec<InventoryCredential>> {
+        Ok(self
+            .db
+            .revoked_credentials(after, limit)?
+            .into_iter()
+            .map(InventoryCredential::owner_issued)
+            .collect())
     }
 
     fn device_principal(&mut self, _credential_id: &[u8; 16]) -> Result<DevicePrincipal> {

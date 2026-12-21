@@ -20,9 +20,12 @@ pub mod usage;
 pub use attribution::{AccountId, Attribution, CredentialId, Issuer, Principal};
 mod enrollment;
 
-pub use credential::{Credential, CredentialState, Digest, Refusal};
+pub use credential::{
+    Credential, CredentialSource, CredentialState, Digest, InventoryCredential, Refusal,
+};
 pub use enrollment::{
-    ENROLLMENT_LIFETIME_MS, Enrollment, EnrollmentState, POLL_INTERVAL_MS, Poll, validate_name,
+    CredentialLimit, ENROLLMENT_LIFETIME_MS, Enrollment, EnrollmentState, POLL_INTERVAL_MS, Poll,
+    validate_name,
 };
 
 pub const PRIVATE_PRINCIPAL: &str = "owner";

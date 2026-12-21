@@ -1,13 +1,23 @@
 use crate::{MAX_ACTIVE_CREDENTIALS, credential_view, http::ConsoleError, text_id};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use windshare_relay_access::{Credential, CredentialState};
+use windshare_relay_access::{Credential, CredentialLimit, CredentialState, InventoryCredential};
 
 pub const CREDENTIAL_HISTORY_PAGE_SIZE: usize = 50;
 
-const CAPACITY_REACHED: ConsoleError = ConsoleError::too_many_requests("credential_capacity", 0);
-const OWNER_RESERVED_CREDENTIALS: usize = 50;
+// Leave room for personal devices and service key rotation on small self-hosted nodes.
+const OWNER_RESERVED_CREDENTIALS: usize = 10;
 pub const MAX_ACCOUNT_CREDENTIALS: usize = MAX_ACTIVE_CREDENTIALS - OWNER_RESERVED_CREDENTIALS;
+
+impl From<CredentialLimit> for ConsoleError {
+    fn from(limit: CredentialLimit) -> Self {
+        let code = match limit {
+            CredentialLimit::Account => "account_credential_capacity",
+            CredentialLimit::Node => "credential_capacity",
+        };
+        Self::too_many_requests(code, 0)
+    }
+}
 
 /// A service key has its own principal but still belongs to the owner's issuance budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,19 +29,19 @@ pub struct CredentialUsage {
 impl CredentialUsage {
     /// # Errors
     /// All new credentials, including owner-issued keys, must fit the node limit.
-    pub const fn require_node_slot(self) -> Result<(), ConsoleError> {
+    pub const fn require_node_slot(self) -> Result<(), CredentialLimit> {
         if self.owner_issued.saturating_add(self.account_bound) >= MAX_ACTIVE_CREDENTIALS {
-            return Err(CAPACITY_REACHED);
+            return Err(CredentialLimit::Node);
         }
         Ok(())
     }
 
     /// # Errors
     /// Rejects account devices at either the account ceiling or the node limit.
-    pub const fn require_account_slot(self) -> Result<(), ConsoleError> {
-        // Charging owner-issued keys against this ceiling would reserve their slots twice.
+    pub const fn require_account_slot(self) -> Result<(), CredentialLimit> {
+        // When both limits apply, only revoking an account credential helps this caller.
         if self.account_bound >= MAX_ACCOUNT_CREDENTIALS {
-            return Err(CAPACITY_REACHED);
+            return Err(CredentialLimit::Account);
         }
         self.require_node_slot()
     }
@@ -80,14 +90,17 @@ impl RevokedCredentialPosition {
     }
 }
 
-pub fn credential_history(mut credentials: Vec<Credential>) -> Value {
+pub fn credential_history(mut credentials: Vec<InventoryCredential>) -> Value {
     let has_more = credentials.len() > CREDENTIAL_HISTORY_PAGE_SIZE;
     credentials.truncate(CREDENTIAL_HISTORY_PAGE_SIZE);
     let next = credentials
         .last()
         .filter(|_| has_more)
-        .and_then(RevokedCredentialPosition::from_credential)
+        .and_then(|entry| RevokedCredentialPosition::from_credential(&entry.credential))
         .map(|position| position.cursor());
-    let credentials: Vec<_> = credentials.iter().map(credential_view).collect();
+    let credentials: Vec<_> = credentials
+        .iter()
+        .map(|item| credential_view(&item.credential, item.source))
+        .collect();
     json!({"credentials": credentials, "next_cursor": next})
 }

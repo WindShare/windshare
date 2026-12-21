@@ -39,11 +39,13 @@ export interface Enrollment {
 }
 export interface Credential {
   credential_id: string
+  source: 'owner' | 'account' | 'configuration'
   name: string
   last_used_at: number | null
   revoked_at: number | null
 }
-export interface CredentialPage { credentials: Credential[]; next_cursor: string | null }
+export interface CredentialLimits { node: number; account: number }
+export interface CredentialPage { credentials: Credential[]; next_cursor: string | null; limits?: CredentialLimits }
 export interface ServiceCredential { url: string; access_key: string }
 
 const MS_PER_SECOND = 1_000
@@ -112,7 +114,7 @@ export class RelayClient {
   enrollments = async (signal: AbortSignal) => (await this.call<{ enrollments: Enrollment[] }>('enrollments', undefined, signal)).enrollments
   approve = (device: Enrollment) => this.call('enrollments/approve', { enrollment_id: device.enrollment_id, user_code: device.user_code })
   activeCredentials = async (signal: AbortSignal): Promise<CredentialPage> => ({
-    ...await this.call<{ credentials: Credential[] }>('credentials', undefined, signal),
+    ...await this.call<{ credentials: Credential[]; limits: CredentialLimits }>('credentials', undefined, signal),
     next_cursor: null,
   })
   revokedCredentials = (signal: AbortSignal, after?: string) => this.call<CredentialPage>(

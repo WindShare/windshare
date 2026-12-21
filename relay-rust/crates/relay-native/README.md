@@ -56,8 +56,8 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
 - `node.access`: local credentials/owner principals, trusted issuer certificates,
   `shares_per_principal` and `owner_reserved_shares`.
 - The console allows 1,000 active credentials. Account-approved devices can occupy
-  up to 950. Owner-approved devices and service keys can use all available slots.
-  Revoking a credential frees its slot.
+  up to 990. Owner-approved devices and service keys can use all available slots.
+  At the account limit, revoke an account device to make room for another.
 - `node.authority`: official usage endpoint and issuer; see
   [Authority setup](../network-authority/README.md). Local owners require no authority.
 

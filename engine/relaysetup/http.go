@@ -38,15 +38,16 @@ const (
 	relayIdentityMismatchMessage = "relay discovery returned a different relay identity"
 	webSocketEndpointMessage     = "this is the WebSocket endpoint"
 
-	codeAccessDenied           = "access_denied"
-	codeExpiredToken           = "expired_token"
-	codeTemporarilyUnavailable = "temporarily_unavailable"
-	codeAuthorizationPending   = "authorization_pending"
-	codeSlowDown               = "slow_down"
-	codeCredentialCapacity     = "credential_capacity"
-	codeAlreadyCompleted       = "already_completed"
-	codeInvalidName            = "invalid_name"
-	codeInvalidProxySource     = "invalid_proxy_source"
+	codeAccessDenied              = "access_denied"
+	codeExpiredToken              = "expired_token"
+	codeTemporarilyUnavailable    = "temporarily_unavailable"
+	codeAuthorizationPending      = "authorization_pending"
+	codeSlowDown                  = "slow_down"
+	codeCredentialCapacity        = "credential_capacity"
+	codeAccountCredentialCapacity = "account_credential_capacity"
+	codeAlreadyCompleted          = "already_completed"
+	codeInvalidName               = "invalid_name"
+	codeInvalidProxySource        = "invalid_proxy_source"
 
 	// WSAECONNREFUSED from Winsock; stdlib syscall.ECONNREFUSED on Windows is a
 	// synthetic placeholder that does not match real connectex errors.
@@ -62,6 +63,13 @@ var ErrDiscoveryQuery = errors.New("relay discovery does not accept query parame
 // ErrInvalidProxySource reports that the relay rejected a source-limited request
 // because its trusted proxy did not forward one valid client IP header.
 var ErrInvalidProxySource = errors.New("relay could not verify client address; check its proxy source-IP header configuration")
+
+// A node slot can be freed by any console credential. An account slot requires
+// an account device to be revoked, even if the node still has room for owners.
+var (
+	ErrCredentialCapacity        = errors.New("relay has reached its device credential limit")
+	ErrAccountCredentialCapacity = errors.New("this relay has no room for more account devices. Contact the node owner or choose another relay")
+)
 
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
@@ -170,6 +178,9 @@ type apiFailure struct {
 // words; unknown codes are sanitized and kept visible so relay-specific reasons
 // remain diagnosable.
 func (failure *apiFailure) Error() string {
+	if cause := failure.Unwrap(); cause != nil {
+		return cause.Error()
+	}
 	switch failure.ErrorCode {
 	case codeTemporarilyUnavailable:
 		return "relay is temporarily unavailable"
@@ -177,14 +188,10 @@ func (failure *apiFailure) Error() string {
 		return "relay device approval is still pending"
 	case codeSlowDown:
 		return "relay is rate-limiting setup requests; try again later"
-	case codeCredentialCapacity:
-		return "relay has reached its device credential limit"
 	case codeAlreadyCompleted:
 		return "relay enrollment was already completed"
 	case codeInvalidName:
 		return "relay rejected the device name"
-	case codeInvalidProxySource:
-		return ErrInvalidProxySource.Error()
 	}
 	code := sanitizeRemoteCode(failure.ErrorCode)
 	if code == "" {
@@ -193,8 +200,16 @@ func (failure *apiFailure) Error() string {
 	return "relay reported " + code
 }
 
-func (failure *apiFailure) Is(target error) bool {
-	return target == ErrInvalidProxySource && failure.ErrorCode == codeInvalidProxySource
+func (failure *apiFailure) Unwrap() error {
+	switch failure.ErrorCode {
+	case codeInvalidProxySource:
+		return ErrInvalidProxySource
+	case codeCredentialCapacity:
+		return ErrCredentialCapacity
+	case codeAccountCredentialCapacity:
+		return ErrAccountCredentialCapacity
+	}
+	return nil
 }
 
 func boundedRetryDelay(retryMS int64) time.Duration {

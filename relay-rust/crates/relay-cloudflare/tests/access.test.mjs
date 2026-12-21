@@ -780,8 +780,8 @@ test('AccessObject provisions partial indexes once per instance and runs zero DD
   const audit = async () => (await authority.fetch('https://internal/__test/schema-audit')).json();
   const expectedIndexes = [
     'access_active_credentials',
+    'access_awaiting_approval',
     'access_entry_expiry',
-    'access_pending_enrollments',
     'access_revoked_credentials',
   ];
 

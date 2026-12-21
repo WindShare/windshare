@@ -54,7 +54,7 @@ pub(super) fn open(path: &Path, identity: &Identity, policy: &Policy) -> Console
         .unwrap()
 }
 
-fn get(console: &Console, path: &str, session: &str) -> Reply {
+pub(super) fn get(console: &Console, path: &str, session: &str) -> Reply {
     console
         .dispatch(&Method::GET, path, &json!({}), client(session), 100, None)
         .unwrap()
@@ -183,6 +183,22 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
         create("Over capacity").status,
         StatusCode::TOO_MANY_REQUESTS
     );
+    let secret = [27; 32];
+    let req = post(
+        &console,
+        "/api/enrollments",
+        &json!({"device_name": "Tablet", "claim_digest": text_id(&Digest::of(&secret).0)}),
+        "",
+    );
+    let claim =
+        json!({"enrollment_id": req.body["enrollment_id"], "claim_secret": text_id(&secret)});
+    let denied = post(&console, "/api/enrollments/approve", &req.body, &session);
+    assert_eq!(denied.body["error"], "credential_capacity");
+    assert_eq!(
+        post(&console, "/api/enrollments/claim", &claim, "").body["error"],
+        "credential_capacity"
+    );
+
     let id = 1u128.to_le_bytes();
     assert!(admitted(&console, "1"));
     assert_eq!(revoke(&console, &session, id), StatusCode::OK);
@@ -190,6 +206,10 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
     let changes = console.0.access.changes();
     assert_eq!(revoke(&console, &session, id), StatusCode::OK);
     assert!(!changes.has_changed().unwrap());
+    assert_eq!(
+        post(&console, "/api/enrollments/approve", &req.body, &session).status,
+        StatusCode::OK
+    );
     pair(&console, &session, [25; 32]);
     assert_eq!(
         create("Over capacity again").status,
@@ -229,9 +249,16 @@ fn revocation_survives_reload_and_restart_without_affecting_other_owner_devices(
     let first = pair(&console, &session, [1; 32]);
     let second = pair(&console, &session, [2; 32]);
     let inventory = console.0.access.active_credentials();
+    assert!(
+        inventory
+            .iter()
+            .any(|entry| entry.credential.id == configured.id
+                && entry.source == windshare_relay_access::CredentialSource::Configuration)
+    );
     let device = |key: &str| {
         inventory
             .iter()
+            .map(|item| &item.credential)
             .find(|c| c.digest == Digest::of(key.as_bytes()))
             .unwrap()
     };

@@ -7,7 +7,7 @@ use anyhow::anyhow;
 use hyper::{Method, StatusCode};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
-use windshare_relay_access::{Credential, Digest, Enrollment};
+use windshare_relay_access::{Credential, Digest, Enrollment, InventoryCredential};
 use windshare_relay_console::{
     access::{self, AccessError, AccessStore, DevicePrincipal},
     credentials::{CredentialUsage, RevokedCredentialPosition},
@@ -98,7 +98,7 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         Ok(self.access.credential_by_id(*id))
     }
 
-    fn list_active_credentials(&self) -> Result<Vec<Credential>> {
+    fn list_active_credentials(&self) -> Result<Vec<InventoryCredential>> {
         Ok(self.access.active_credentials())
     }
 
@@ -106,7 +106,7 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         &self,
         after: Option<&RevokedCredentialPosition>,
         limit: usize,
-    ) -> Result<Vec<Credential>> {
+    ) -> Result<Vec<InventoryCredential>> {
         Ok(self.access.revoked_credentials(
             after.map(|position| (position.revoked_at(), position.credential_id())),
             limit,

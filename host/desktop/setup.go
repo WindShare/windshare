@@ -428,6 +428,10 @@ func setupFailure(err error) *Failure {
 		return failure("setup_console_origin", err)
 	case errors.Is(err, relaysetup.ErrPublicAddress):
 		return failure("setup_console_address", err)
+	case errors.Is(err, relaysetup.ErrCredentialCapacity):
+		return failure("setup_credential_capacity", err)
+	case errors.Is(err, relaysetup.ErrAccountCredentialCapacity):
+		return failure("setup_account_credential_capacity", err)
 	case errors.Is(err, relaysetup.ErrDenied):
 		return failure("setup_access_denied", err)
 	case errors.Is(err, relaysetup.ErrInvalidProxySource):

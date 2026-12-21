@@ -7,12 +7,31 @@ import { relayCopy } from './locales'
 import { Confirm } from '../ui/forms'
 import { Badge, DateStamp, EmptyState, Notice, ReadError } from '../ui/layout'
 import { Icon } from '../ui/Icon'
-import type { Capabilities, Credential, CredentialPage, RelayClient } from './api'
+import type { Capabilities, Credential, CredentialLimits, CredentialPage, RelayClient } from './api'
 import { ServiceKeyEntry } from './service-key'
 import type { ServiceKeyPhase } from './use-service-key-creation'
 
 function withoutCredential(page: CredentialPage, id: string): CredentialPage {
   return { ...page, credentials: page.credentials.filter(item => item.credential_id !== id) }
+}
+
+const CAPACITY_WARNING_RATIO = 0.9
+
+function CapacityNotice({ credentials, limits }: { credentials: Credential[]; limits: CredentialLimits }) {
+  const t = useCopy(relayCopy)
+  // Derive usage from the active list so revocations update both counts immediately.
+  const issued = credentials.filter(item => item.source !== 'configuration').length
+  const accounts = credentials.filter(item => item.source === 'account').length
+  if (issued < limits.node * CAPACITY_WARNING_RATIO && accounts < limits.account * CAPACITY_WARNING_RATIO) return null
+  let guidance
+  if (accounts >= limits.account) guidance = t.freeAccountSlot
+  else if (issued >= limits.node) guidance = t.freeNodeSlot
+  return <div className="notice warning credential-capacity" role="status">
+    <Icon name="alert" />
+    <div><span>{t.issuedCount(issued, limits.node)}</span>
+      {accounts > 0 && <span>{t.accountDeviceCount(accounts, limits.account)}</span>}
+      {guidance && <div>{guidance}</div>}</div>
+  </div>
 }
 
 interface InventoryProps {
@@ -67,6 +86,7 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
           disabled={list.busy || action.busy} onClick={list.reload}><Icon name={list.busy ? 'loader' : 'refresh'} size={17} /></button>
         {(!history || keyPhase !== 'idle') && <ServiceKeyEntry phase={keyPhase} />}</div></div>
     <Notice feedback={keyFeedback} /><Notice feedback={action.feedback} /><ReadError error={list.error} retry={list.retry} />
+    {page?.limits && <CapacityNotice credentials={page.credentials} limits={page.limits} />}
     {!page && list.busy && <p className="pending" role="status"><Icon name="loader" />{t.loadingCredentials}</p>}
     {page?.credentials.length === 0 && <EmptyState icon="key" title={history ? t.noRevokedCredentials : t.noCredentials}>
       {!history && <p>{t.grantAccess}</p>}</EmptyState>}
@@ -74,7 +94,8 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
       <thead><tr><th scope="col">{t.credentialName}</th><th scope="col">{t.lastUsed}</th>
         <th scope="col">{history ? t.revokedAt : t.status}</th><th scope="col"><span className="sr-only">{t.actions}</span></th></tr></thead>
       <tbody>{page.credentials.map(item => <tr key={item.credential_id}>
-        <th scope="row"><div className="credential-name"><span className="row-icon"><Icon name="key" size={19} /></span>{item.name}</div></th>
+        <th scope="row"><div className="credential-name"><span className="row-icon"><Icon name="key" size={19} /></span>
+          <div><bdi>{item.name}</bdi><small>{t.credentialSources[item.source]}</small></div></div></th>
         <td className="credential-used">{item.last_used_at == null ? t.neverUsed : <>
           <span className="mobile-label">{t.lastUsed} </span><DateStamp millis={item.last_used_at} /></>}</td>
         <td className="credential-status">{item.revoked_at == null ? <Badge tone="good">{t.active}</Badge> : <>
@@ -90,6 +111,7 @@ function CredentialInventory({ api, capabilities, keyPhase, keyFeedback, history
       }))}>{list.busy ? shared.loadingMore : shared.loadMore}</button></div>}
     {selected && <Confirm title={stopping ? t.confirmStop : t.confirmRevoke(selected.name)} confirm={confirm}
       onCancel={() => setSelected(null)} onConfirm={() => revokeSelected(selected)}>
+      <p>{t.credentialSources[selected.source]}</p>
       {forced || stopping
         ? <p>{t.directContinues}</p>
         : <><p>{t.revokeConsequences}</p>
