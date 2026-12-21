@@ -1,3 +1,5 @@
+import tlds from 'tlds'
+
 // Software identifiers often end in .NET or .IO. A host needs more evidence
 // in that case, while the same suffix after an @ already suggests an address.
 const BARE_SUFFIXES = new Set([
@@ -23,8 +25,15 @@ const MAIL_SUFFIXES = new Set([
 // of the handle can disambiguate them. They don't establish a bare link.
 const AMBIGUOUS_MAIL_SUFFIXES = new Set(['art', 'live', 'me', 'us'])
 
-export function mailSuffixKind(label: string): 'known' | 'ambiguous' | 'unknown' {
+// Words like "wow" and "it" are also top-level domains. Only use this
+// weaker evidence for complete suffixes in a possible address.
+const ROOT_LABELS = new Set(tlds)
+export type MailSuffix = 'known' | 'ambiguous' | 'otherTld' | 'unknown'
+
+export function mailSuffixKind(label: string): MailSuffix {
   const suffix = label.toLowerCase()
   if (BARE_SUFFIXES.has(suffix) || MAIL_SUFFIXES.has(suffix)) return 'known'
-  return AMBIGUOUS_MAIL_SUFFIXES.has(suffix) ? 'ambiguous' : 'unknown'
+  if (AMBIGUOUS_MAIL_SUFFIXES.has(suffix)) return 'ambiguous'
+  const rootLabel = suffix.slice(suffix.lastIndexOf('.') + 1)
+  return ROOT_LABELS.has(rootLabel) ? 'otherTld' : 'unknown'
 }

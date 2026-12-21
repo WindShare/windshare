@@ -76,6 +76,7 @@ describe('hosted crypto checkout admission and observability', () => {
   it.each([
     { type: 'phone', raw: '13812345678\u200B9', stored: '138123456789' },
     { type: 'email', raw: 'Email me directly at alice @example. live for help.' },
+    { type: 'email after thanks', raw: 'Thanks for your help please email alex @studio. design for details.' },
   ])('retains $type evidence through invoice settlement without storing discarded controls', async ({ raw, stored = raw }) => {
     const { fetchFn, submit, env, deps, db, store } = setup()
     const before = store.getPublicWallSnapshot()

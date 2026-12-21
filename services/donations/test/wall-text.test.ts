@@ -261,6 +261,11 @@ describe('contact and link review on the public wall', () => {
       'Email me directly at alice @example. live for help.',
       'Please email alex @studio. design for details.',
       'Thanks for the update, email alex @studio. design for details!',
+      'Please email, alice @example. design for details!', 'Email me, use alex @studio. design for details.',
+      'Thanks please email alex @studio. design for details.',
+      'Thanks my email alice @example. museum for inquiries.',
+      'Use the email alice @example. photography to reach me.',
+      'Thanks for your help my email alice @example. live for help.',
       'You can contact alex @studio. music to follow up.',
       'My email is alice @example. us if you need help.',
       'Email (work): alice @example. live, happy to help.',
@@ -303,10 +308,21 @@ describe('contact and link review on the public wall', () => {
       'Thank you so much @WindShare. Awesome!', 'Thanks @Bob. Live long and prosper!',
       'Nice work @Contributors. Fantastic!', 'Love the email feature @Team. Great work.',
       'Gracias @Contributors. Buen trabajo', 'Danke @Bob. Sehr hilfreich.',
+      'Thanks for email support, nice work @Team. It works!', 'Thank you so much @WindShare. Wow!',
     ]) {
       for (const variant of [text, text.toLowerCase(), text.toUpperCase()]) {
         expect(classify(null, variant), variant).toEqual({ kind: 'published' })
         expect(classify(variant, null), variant).toEqual({ kind: 'published' })
+      }
+    }
+  })
+
+  it('treats a reaction after a mention consistently across punctuation and handle length', () => {
+    for (const handle of ['Jo', 'Alicia', 'WindShare']) {
+      for (const ending of ['', '.', '!', ' ❤️']) {
+        const text = `Nice work @${handle}. Great${ending}`
+        expect(classify(null, text), text).toEqual({ kind: 'published' })
+        expect(classify(text, null), text).toEqual({ kind: 'published' })
       }
     }
   })
@@ -429,6 +445,21 @@ describe('contact and link review on the public wall', () => {
     expect(preparePublicSubmission(invisible + 'A', null).displayName).toBeNull()
   })
 
+  it('keeps automatic checks active with either manual review setting across storage restarts', () => {
+    const { store, db } = createInMemoryWallStoreWithDb()
+    expect(store.getConfig()).toEqual(defaultDonationConfig())
+    store.patchConfig({ requireManualReview: true })
+    const restarted = createWallStoreFromDb(db)
+    const config = restarted.getConfig()
+    expect(config.requireManualReview).toBe(true)
+    const input = { ...publicDonation, config, submission: preparePublicSubmission('李明', 'Thank you!') }
+    expect(determineInitialVisibility(input)).toEqual({ kind: 'pending_review', reason: 'moderation_mode' })
+    expect(determineInitialVisibility({ ...input, submission: preparePublicSubmission('李明', 'example.com') }))
+      .toEqual({ kind: 'pending_review', reason: 'url_detected' })
+  })
+})
+
+describe('contact review at the public display limit', () => {
   it('reviews contacts only if part of them survives grapheme truncation', () => {
     const prefix = '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 2)
     for (const [contact, shown] of [['13\u200D812345678', '1'], ['ba\u200D@example.org', 'b']] as const) {
@@ -520,6 +551,9 @@ describe('contact and link review on the public wall', () => {
       ['', 'Bravo @Mira. Wow!', null],
       ['', 'alice @example. live', 'pii_detected'],
       ['', 'alice @example. live for help!', 'pii_detected'],
+      ['', 'alice @example. design for details.', 'pii_detected'],
+      ['Thanks please email ', 'alice @example. museum for details.', 'pii_detected'],
+      ['', 'Nice work @WindShare. Great.', null],
       ['', 'alice @example. Cloud.', 'pii_detected'],
       ['', 'alice @example. com @Bob. Great work!', 'pii_detected'],
       ['Email me at ', 'alice @example. live for help.', 'pii_detected'],
@@ -534,6 +568,15 @@ describe('contact and link review on the public wall', () => {
         expectWallCut(context + text.slice(0, end), text.slice(end), reviewReason)
       }
     }
+  })
+
+  it('applies a contact prompt only once the address enters the visible field', () => {
+    const prompt = 'Thanks for the help please email '
+    const address = 'alex @studio. design for details.'
+    expectWallCut(prompt, address, null)
+    expectWallCut(prompt + 'a', address.slice(1), 'pii_detected')
+    expectWallCut('Thanks please email ', address, null)
+    expectWallCut('Thanks please email a', address.slice(1), 'pii_detected')
   })
 
   it('reviews a separate contact only once it enters the displayed text', () => {
@@ -568,18 +611,5 @@ describe('contact and link review on the public wall', () => {
     ]) {
       expect(preparePublicSubmission(null, visible + tail)).toMatchObject({ message: visible, reviewReason: null })
     }
-  })
-
-  it('keeps automatic checks active with either manual review setting across storage restarts', () => {
-    const { store, db } = createInMemoryWallStoreWithDb()
-    expect(store.getConfig()).toEqual(defaultDonationConfig())
-    store.patchConfig({ requireManualReview: true })
-    const restarted = createWallStoreFromDb(db)
-    const config = restarted.getConfig()
-    expect(config.requireManualReview).toBe(true)
-    const input = { ...publicDonation, config, submission: preparePublicSubmission('李明', 'Thank you!') }
-    expect(determineInitialVisibility(input)).toEqual({ kind: 'pending_review', reason: 'moderation_mode' })
-    expect(determineInitialVisibility({ ...input, submission: preparePublicSubmission('李明', 'example.com') }))
-      .toEqual({ kind: 'pending_review', reason: 'url_detected' })
   })
 })
