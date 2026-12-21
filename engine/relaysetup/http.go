@@ -68,7 +68,7 @@ var ErrInvalidProxySource = errors.New("relay could not verify client address; c
 // an account device to be revoked, even if the node still has room for owners.
 var (
 	ErrCredentialCapacity        = errors.New("relay has reached its device credential limit")
-	ErrAccountCredentialCapacity = errors.New("this relay has no room for more account devices. Contact the node owner or choose another relay")
+	ErrAccountCredentialCapacity = errors.New("this relay has no free account device slots. Resume installation once the node owner frees one, or choose another relay")
 )
 
 // transportError preserves local network/TLS/body I/O causes for logs and

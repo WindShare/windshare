@@ -111,6 +111,8 @@ func TestSetupStepWireProjection(t *testing.T) {
 	}{
 		{SetupStep{state: confirmConsoleStep(prompt)}, &wireStep{Kind: "confirm_console", Prompt: &prompt}},
 		{SetupStep{state: deviceApprovalStep(approval)}, &wireStep{Kind: "awaiting_approval", Approval: &approval}},
+		{SetupStep{state: deviceApprovalStep(approval), lastApprovalLimit: relaysetup.ApprovalAccountFull},
+			&wireStep{Kind: "awaiting_approval", Approval: &approval, LastApprovalLimit: relaysetup.ApprovalAccountFull}},
 		{SetupStep{state: deviceApprovalStep(approval), lastApprovalLimit: relaysetup.ApprovalNodeFull},
 			&wireStep{Kind: "awaiting_approval", Approval: &approval, LastApprovalLimit: relaysetup.ApprovalNodeFull}},
 		{SetupStep{state: stepInstalling, retrying: true}, &wireStep{Kind: "installing", Retrying: true}},

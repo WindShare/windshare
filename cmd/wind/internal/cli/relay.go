@@ -287,7 +287,7 @@ func (presenter *relaySetupPresenter) presentPollingTransition(event engine.Rela
 	case relaysetup.ApprovalNodeFull:
 		presenter.app.writeCompleteLine("The relay was full. Free a credential slot and approve this code again. Still waiting for approval…")
 	case relaysetup.ApprovalAccountFull:
-		presenter.app.writeCompleteLine("Account device slots were full. Retry after a slot is freed or ask the node owner to approve this code. Still waiting for approval…")
+		presenter.app.writeCompleteLine("This relay had no free account device slots. Ask the node owner to free one, then retry in your browser, or choose another relay. Still waiting for approval…")
 	}
 }
 
@@ -377,9 +377,9 @@ func (app *App) presentServiceLogin(login *relaysetup.ServiceLogin) {
 	}
 	switch login.Status {
 	case relaysetup.LoginChecking:
-		app.writeCompleteLine("Checking account sign-in. The node owner can already approve this code.")
+		app.writeCompleteLine("Checking account sign-in. If you own this node, you can pair your device now.")
 	case relaysetup.LoginUnavailable:
-		app.writeCompleteLine("Account sign-in is unavailable. You can still approve as the node owner.")
+		app.writeCompleteLine("Account sign-in is unavailable. If you own this node, you can still pair your device.")
 	case relaysetup.LoginAvailable:
 		app.writeCompleteLine("Sign in with %s: %s", login.Host, login.URL)
 	}
