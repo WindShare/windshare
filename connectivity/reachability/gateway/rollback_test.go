@@ -295,15 +295,14 @@ func TestPCPRepeatedRollbackKeepsCutoffUntilRecovery(t *testing.T) {
 		a.Reconcile(t.Context(), nil)
 		time.Sleep(r.DefaultHeadStart)
 		start := time.Now()
-		// Later maintenance passes can have a longer parent deadline. The
-		// pauses between them must also come out of the original window.
+		// Both rollbacks and the silent third server must fit the caller's
+		// shorter deadline, even though each server gets a fresh nonce.
 		first, cancel := context.WithTimeout(t.Context(), window)
-		a.Reconcile(first, nil)
+		pending := a.Reconcile(first, nil).FallbackPending
 		cancel()
-		time.Sleep(pause)
-		a.Reconcile(t.Context(), nil)
-		time.Sleep(pause)
-		a.Reconcile(t.Context(), nil)
+		if pending {
+			t.Fatal("probe outlived its original window")
+		}
 		if elapsed := time.Since(start); elapsed != window || !slices.Equal(servers, []byte{1, 2, 3}) {
 			t.Fatalf("probe window %v, servers %v", elapsed, servers)
 		}
@@ -378,13 +377,16 @@ func TestPCPRollbackIsolatesLogicalServer(t *testing.T) {
 					fail = true
 					time.Sleep(r.DefaultLeaseTTL / 2)
 					step()
-				} else if !pending {
-					t.Fatal("no independent fallback scheduled", probes)
+					if len(a.Facts()) != 0 {
+						t.Fatal("failed renewal still published")
+					}
+					step()
+				} else if pending {
+					t.Fatal("independent server still pending after the probe", probes)
 				}
-				if held.GatewayID != provisionedServer(3).String() || held.CreationHold != 10*time.Minute || deletes != 1 || len(a.Facts()) != 0 {
+				if held.GatewayID != provisionedServer(3).String() || held.CreationHold != 10*time.Minute || deletes != 1 {
 					t.Fatal("lost server evidence", held, probes, deletes)
 				}
-				step()
 				want := []byte{1, 2, 3, 4}
 				if renew {
 					want = []byte{1, 2, 3, 3, 1, 4}

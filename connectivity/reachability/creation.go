@@ -55,8 +55,9 @@ func gatewayCandidates(gateways []Gateway) []gatewayCandidate {
 	return candidates
 }
 
-// Untried servers share the original window across maintenance passes.
-// Deferred groups can start a new window once their holds lift.
+// A continuation belongs to the current operation, even if cancellation
+// hands the remaining time to a surviving owner. Deferred groups can
+// start a new window once their holds lift.
 type creationTarget struct {
 	gateway      *gatewayCandidate
 	deferred     []RouterGroup
@@ -337,9 +338,9 @@ func (t creationTarget) create(ctx context.Context, request Request, excluded []
 	return dynamic.CreateOn(ctx, request, batch.RouterBatch), batch
 }
 
-// Recording a possible write yields to the authority. Only the responder
-// waits for recovery. Later independent servers keep the original cutoff.
-func (p *creationPlan) suspend(result gatewayResult, until time.Time) {
+// Only the responder waits for recovery. The untried suffix keeps the
+// original cutoff and must pass admission again under the new hold.
+func (p *creationPlan) deferResponder(result gatewayResult, until time.Time) {
 	b := result.batch
 	for i, group := range b.Groups {
 		if slices.Contains(group, result.Router.Server.Addr()) {
@@ -363,11 +364,15 @@ func (result gatewayResult) routers() RouterGroup {
 	return RouterGroup{result.gateway.router}
 }
 
+func (result gatewayResult) constrainsCreation() bool {
+	return result.Outstanding != nil || result.Conflict != nil
+}
+
 // Only terminal failures consume a candidate. A canceled read can be retried
 // by a surviving owner, but cancellation cannot resolve an uncertain write.
-func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gatewayResult, now time.Time) (Event, bool) {
+func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gatewayResult, now time.Time) Event {
 	candidate := result.gateway
-	constrained := result.Outstanding != nil || result.Conflict != nil
+	constrained := result.constrainsCreation()
 	event := Event{Kind: "lease-failed", Endpoint: key.endpoint, Scope: key.scope, Error: result.Err}
 	if candidate.router.IsValid() {
 		event.GatewayID = candidate.router.String()
@@ -377,13 +382,13 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 		event = r.failRenewal(result, now, a.config.OperationTimeout)
 		if r.gateway != nil {
 			// Retries against a live handle never spend reallocation attempts.
-			return event, false
+			return event
 		}
 	case r.refreshPending:
 		r.creation.reset()
 		r.refreshPending = false
 	case constrained && len(result.Router.Group) > 0:
-		r.creation.suspend(result, r.operationUntil)
+		r.creation.deferResponder(result, r.operationUntil)
 	case !constrained && !result.interrupted:
 		r.creation.advance(candidate, result.batch.deferred)
 	}
@@ -404,11 +409,17 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 			event.RetryAfter = delay
 		}
 	}
-	// Do not spin on a canceled probe. The maintenance tick will pick it
-	// up if demand survives. An independent fallback need not wait for it.
-	if result.oldGateway != nil || (result.interrupted && !constrained) {
-		return event, false
+	return event
+}
+
+// Recheck authorization under the same lock that recorded the write. A
+// cancellation alone must not spin on a probe that made no progress.
+func (a *Authority) nextAfterFailure(key resourceKey, r *resource, result gatewayResult, now time.Time) (creationTarget, []netip.Addr) {
+	if result.oldGateway != nil || (result.interrupted && !result.constrainsCreation()) {
+		return creationTarget{}, nil
 	}
-	next, _ := a.operationDue(key, r, now)
-	return event, next.gateway != nil
+	if a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, false) {
+		return creationTarget{}, nil
+	}
+	return a.operationDue(key, r, now)
 }

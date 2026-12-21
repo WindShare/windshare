@@ -171,10 +171,9 @@ func (a *Authority) Facts() []Fact {
 }
 
 // Reconcile is invoked by the connectivity owner's background maintenance
-// worker. Each pass services at most one gateway step per resource,
-// concurrently: a slow discovery must not hold unrelated renewal or revocation
-// deadlines. Capacity bounds the number of workers; serialized passes preserve
-// single-flight.
+// worker. Each resource owns one gateway window per pass, including the
+// independent servers remaining after a failed rollback. Joining workers
+// between windows keeps capacity bounded and operations single-flight.
 //
 // When onLeaseReady is non-nil, it is invoked outside the state lock as soon as
 // a lease is created or changes its external endpoint, without waiting for
@@ -257,9 +256,8 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		return false
 	}
 	target, excluded := a.operationDue(key, r, now)
-	gateway := target.gateway
 	var check mappingRead
-	if gateway == nil {
+	if target.gateway == nil {
 		// A readback must never displace a renewal or an independent fallback.
 		check = a.nextCheck(key, r, now, history)
 		if check.read == nil {
@@ -285,18 +283,61 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	budget := r.operationUntil.Sub(now)
 	operation, cancel := context.WithTimeout(ctx, budget)
 	r.cancel = cancel
-	result := gatewayResult{gateway: gateway, oldGateway: r.gateway, oldLease: r.lease}
 	a.mu.Unlock()
+	defer cancel()
 	if check.read != nil {
 		if check.purpose == checkCapacity {
 			a.emit(Event{Kind: "lease-capacity-check", Endpoint: key.endpoint, Scope: key.scope, GatewayID: check.router.addr.String()})
 		}
 		absent, err := check.read(operation)
-		cancel()
 		return a.finishMappingCheck(key, r, check, absent, err)
 	}
 
-	result.issued = a.config.Now()
+	return a.runGatewayWindow(operation, key, r, target, excluded, onLeaseReady) && ctx.Err() == nil
+}
+
+func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *resource, target creationTarget, excluded []netip.Addr, onLeaseReady func(Fact)) bool {
+	for {
+		result := a.tryGateway(ctx, r, target, excluded)
+		if result.Status == LeaseGranted {
+			a.finishGrant(ctx, key, r, result, onLeaseReady)
+			return false
+		}
+
+		a.mu.Lock()
+		now := a.config.Now()
+		event := a.finishWithoutLease(key, r, result, now)
+		lost := result.oldGateway != nil && r.gateway == nil
+		target, excluded = a.nextAfterFailure(key, r, result, now)
+		// Only the untried tail of this window can run inline. A new gateway
+		// or a recovered group gets a separate budget on the next pass.
+		resume := target.gateway == result.gateway && target.continuation != nil && ctx.Err() == nil
+		r.restarts = nil
+		if !resume {
+			r.cancel = nil
+		}
+		a.mu.Unlock()
+
+		if !resume && result.oldGateway == nil && !result.batch.allDeferred() {
+			a.emit(Event{Kind: "gateway-unavailable", Endpoint: key.endpoint, Scope: key.scope, Error: result.Err})
+		}
+		if lost {
+			a.signal()
+			a.emit(Event{Kind: "lease-lost", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.oldLease.GatewayID, Error: result.Err})
+		}
+		a.emit(event)
+		if !resume {
+			return target.gateway != nil
+		}
+	}
+}
+
+func (a *Authority) tryGateway(operation context.Context, r *resource, target creationTarget, excluded []netip.Addr) gatewayResult {
+	gateway := target.gateway
+	result := gatewayResult{gateway: gateway, oldGateway: r.gateway, oldLease: r.lease, issued: a.config.Now()}
+	// If dispatch misses the deadline, only the untried suffix expires.
+	// Groups already deferred by an earlier write keep their recovery slot.
+	result.batch.deferred = target.deferred
 	switch {
 	case operation.Err() != nil:
 		result.LeaseResult = Failed(operation.Err())
@@ -307,18 +348,14 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	default:
 		result.LeaseResult, result.batch = target.create(operation, r.request, excluded)
 	}
-	// Sample cancellation before releasing our own context. A diagnostic from a
-	// nested operation cannot cancel this attempt or erase evidence of a write.
+	// A diagnostic from a nested operation cannot cancel this attempt or
+	// erase evidence of a write.
 	result.interrupted = operation.Err() == context.Canceled
 	if result.Status == LeaseGranted && !validLease(result.Lease, a.config.LeaseTTL) {
 		a.deleteLease(operation, &resource{request: r.request, gateway: gateway, lease: result.Lease})
 		result.LeaseResult = Lost(errors.Join(ErrInvalidResponse, ErrLeaseLost))
 	}
-	cancel()
-	if result.oldGateway == nil && result.Status != LeaseGranted && !result.batch.allDeferred() {
-		a.emit(Event{Kind: "gateway-unavailable", Endpoint: key.endpoint, Scope: key.scope, Error: result.Err})
-	}
-	return a.finishResource(ctx, key, r, result, onLeaseReady)
+	return result
 }
 
 func minTime(first, second time.Time) time.Time {
@@ -365,35 +402,24 @@ type gatewayResult struct {
 	issued      time.Time
 }
 
-func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *resource, result gatewayResult, onLeaseReady func(Fact)) bool {
+func (a *Authority) finishGrant(ctx context.Context, key resourceKey, r *resource, result gatewayResult, onLeaseReady func(Fact)) {
 	gateway, oldGateway, oldLease := result.gateway, result.oldGateway, result.oldLease
-	lease, issued, err := result.Lease, result.issued, result.Err
+	lease, issued := result.Lease, result.issued
 	a.mu.Lock()
 	r.cancel = nil
 	now := a.config.Now()
 	// A reply already in flight at a sibling's restart must not resurrect the
 	// old server epoch after that sibling invalidated published authority.
-	if epoch, restarted := r.restarts[lease.GatewayID]; restarted && result.Status == LeaseGranted && lease.ServerEpoch > epoch && !lease.ServerRestarted {
+	if epoch, restarted := r.restarts[lease.GatewayID]; restarted && lease.ServerEpoch > epoch && !lease.ServerRestarted {
 		r.restarts = nil
 		r.term.renewAt = now
 		a.mu.Unlock()
 		a.signal()
 		a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID})
-		return false
+		return
 	}
 	r.restarts = nil
 	stillNeeded := !a.closed && a.needed(key, now, oldGateway != nil) && key.endpoint.Generation > a.retiredThrough
-	if result.Status != LeaseGranted {
-		event, fallback := a.finishWithoutLease(key, r, result, now)
-		lost := oldGateway != nil && r.gateway == nil
-		a.mu.Unlock()
-		if lost {
-			a.signal()
-			a.emit(Event{Kind: "lease-lost", Endpoint: key.endpoint, Scope: key.scope, GatewayID: oldLease.GatewayID, Error: err})
-		}
-		a.emit(event)
-		return fallback && stillNeeded && ctx.Err() == nil
-	}
 	if lease.ServerRestarted {
 		a.invalidateRestartedLeases(key, r, lease, now)
 	}
@@ -423,14 +449,13 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 	a.mu.Unlock()
 	if !stillNeeded {
 		a.deleteLease(ctx, r)
-		return false
+		return
 	}
 	if onLeaseReady != nil && (oldGateway == nil || lease.External != oldLease.External) {
 		onLeaseReady(fact)
 	}
 	a.emit(Event{Kind: "lease-ready", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID, ServerEpoch: lease.ServerEpoch, ServerRestarted: lease.ServerRestarted})
 	a.signal()
-	return false
 }
 
 // Caller holds a.mu so sibling replies cannot publish an obsolete server epoch.
