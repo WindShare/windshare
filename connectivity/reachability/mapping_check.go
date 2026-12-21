@@ -25,39 +25,39 @@ func (holds creationHolds) nextCheck(key resourceKey, r *resource, now time.Time
 	}
 	for router, records := range holds {
 		hold := records[key]
-		if hold.checkAbsent == nil || now.Before(hold.checkAfter) || r.checkedRouters[router] {
+		if hold.checkAbsent == nil || now.Before(hold.checkAfter) || r.checkedRouters[router.addr] {
 			continue
 		}
 		if r.checkedRouters == nil {
 			r.checkedRouters = make(map[netip.Addr]bool)
 		}
-		r.checkedRouters[router] = true
+		r.checkedRouters[router.addr] = true
 		check := hold.checkAbsent
 		hold.checks++
 		if hold.checks == maxChecksPerMapping {
 			hold.checkAbsent = nil
 		}
 		records[key] = hold
-		return router, check
+		return router.addr, check
 	}
 	return netip.Addr{}, nil
 }
 
 // Like a gateway step, a readback runs outside the authority lock under
 // the demand's cancellation and timeout. Only the next pass can write.
-func (a *Authority) finishMappingCheck(key resourceKey, r *resource, router netip.Addr, absent bool, err error) bool {
+func (a *Authority) finishMappingCheck(key resourceKey, r *resource, addr netip.Addr, absent bool, err error) bool {
 	a.mu.Lock()
 	r.cancel = nil
 	if r.refreshPending {
 		r.creation.reset()
 		r.refreshPending = false
 	}
-	event := Event{Kind: "lease-mapping-present", Endpoint: key.endpoint, Scope: key.scope, GatewayID: router.String(), Error: err}
+	event := Event{Kind: "lease-mapping-present", Endpoint: key.endpoint, Scope: key.scope, GatewayID: addr.String(), Error: err}
 	switch {
 	case err != nil:
 		event.Kind = "lease-mapping-check-failed"
 	case absent:
-		delete(a.holds[router], key)
+		delete(a.holds[key.router(addr)], key)
 		event.Kind = "lease-mapping-absent"
 	}
 	now := a.config.Now()

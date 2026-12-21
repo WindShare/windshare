@@ -120,6 +120,51 @@ func TestCreationHoldSkipsOnlyConflictingRouters(t *testing.T) {
 	}
 }
 
+func TestCreationHoldCapacityIsolatedByRoute(t *testing.T) {
+	start := time.Unix(1000, 0)
+	router := netip.MustParseAddr("192.168.1.1")
+	other := netip.MustParseAddr("192.168.1.254")
+	source := testDemand(start).Endpoint
+	for _, tc := range []struct {
+		name                    string
+		held                    int
+		generation              uint64
+		egress                  string
+		wantPrimary, wantBackup int
+	}{
+		{"one slot left", DefaultCapacity - 1, source.Generation, source.Egress, 1, 0},
+		{"saturated route uses independent gateway", DefaultCapacity, source.Generation, source.Egress, 0, 1},
+		{"same IP on another interface", DefaultCapacity, source.Generation, "8", 1, 0},
+		{"interface reused on another network", DefaultCapacity, source.Generation + 1, source.Egress, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := start
+			primary := &routedGateway{router: router}
+			backup := &routedGateway{router: other}
+			a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{primary, backup}})
+			defer a.Close(t.Context())
+
+			// Withdrawn sockets leave evidence without consuming active demand slots.
+			for i := 1; i <= tc.held; i++ {
+				endpoint := source
+				endpoint.Local = netip.AddrPortFrom(source.Local.Addr(), source.Local.Port()+uint16(i))
+				a.holds.record(resourceKey{endpoint: endpoint}, router, now, DefaultLeaseTTL, ErrCreationUnconfirmed)
+			}
+			d := testDemand(now)
+			d.Endpoint.Generation, d.Endpoint.Egress = tc.generation, tc.egress
+			if err := a.SetDemand(d); err != nil {
+				t.Fatal(err)
+			}
+			a.Reconcile(t.Context(), nil)
+			now = now.Add(DefaultHeadStart)
+			a.Reconcile(t.Context(), nil)
+			if primary.creates != tc.wantPrimary || backup.creates != tc.wantBackup || len(a.Facts()) != 1 {
+				t.Fatalf("primary writes %d, backup writes %d, facts %v", primary.creates, backup.creates, a.Facts())
+			}
+		})
+	}
+}
+
 func TestCreationHoldOutlivesGraceWithoutOccupyingCapacity(t *testing.T) {
 	const lifetime = 20 * time.Second
 	now := time.Unix(1000, 0)

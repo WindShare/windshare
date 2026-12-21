@@ -99,14 +99,31 @@ func (t creationTarget) eligible(excluded []netip.Addr) bool {
 	return router.IsValid() && !slices.Contains(excluded, router)
 }
 
+// Different uplinks can reuse a gateway address, and interface indices can
+// be recycled after a network change. Control protocols on one route may
+// write the same rule, so they share a single limit.
+type routerKey struct {
+	generation uint64
+	egress     string
+	addr       netip.Addr
+}
+
+func (key resourceKey) router(addr netip.Addr) routerKey {
+	return routerKey{generation: key.endpoint.Generation, egress: key.endpoint.Egress, addr: addr.Unmap()}
+}
+
 // A write may outlive all demand for the socket. Keep only the exclusion,
 // never a lease, a worker, or an entry in the active resource budget.
-type creationHolds map[netip.Addr]map[resourceKey]creationHold
+type creationHolds map[routerKey]map[resourceKey]creationHold
 
 func (holds creationHolds) prune(now time.Time, retiredThrough uint64) {
 	for router, records := range holds {
+		if router.generation <= retiredThrough {
+			delete(holds, router)
+			continue
+		}
 		for key, hold := range records {
-			if key.endpoint.Generation <= retiredThrough || (!hold.expires.IsZero() && !now.Before(hold.expires)) {
+			if !hold.expires.IsZero() && !now.Before(hold.expires) {
 				delete(records, key)
 			}
 		}
@@ -118,24 +135,30 @@ func (holds creationHolds) prune(now time.Time, retiredThrough uint64) {
 
 func (holds creationHolds) excluded(key resourceKey) []netip.Addr {
 	var excluded []netip.Addr
-	for target, records := range holds {
+	for router, records := range holds {
+		if router.generation != key.endpoint.Generation || router.egress != key.endpoint.Egress {
+			continue
+		}
 		// Fail closed for a saturated router instead of evicting evidence.
 		// At most one already admitted pass (Capacity workers) can overshoot.
 		if _, held := records[key]; held || len(records) >= DefaultCapacity {
-			excluded = append(excluded, target)
+			excluded = append(excluded, router.addr)
 		}
 	}
 	return excluded
 }
 
-func (holds creationHolds) record(key resourceKey, router netip.Addr, now time.Time, requested time.Duration, failure error) (string, time.Duration) {
-	if holds[router] == nil {
-		holds[router] = make(map[resourceKey]creationHold)
+func (holds creationHolds) record(key resourceKey, addr netip.Addr, now time.Time, requested time.Duration, failure error) (string, time.Duration) {
+	router := key.router(addr)
+	records := holds[router]
+	if records == nil {
+		records = make(map[resourceKey]creationHold)
+		holds[router] = records
 	}
 	duration := requested
 	if mapping, ok := errors.AsType[*UnconfirmedMapping](failure); ok {
 		if mapping.Lifetime == 0 {
-			holds[router][key] = creationHold{checkAbsent: mapping.CheckAbsent, checkAfter: now.Add(requested)}
+			records[key] = creationHold{checkAbsent: mapping.CheckAbsent, checkAfter: now.Add(requested)}
 			if mapping.Evidence == FailedMappingRollback {
 				return "lease-permanent-rollback-failed", 0
 			}
@@ -148,7 +171,7 @@ func (holds creationHolds) record(key resourceKey, router netip.Addr, now time.T
 			duration = max(requested, duration)
 		}
 	}
-	holds[router][key] = creationHold{expires: now.Add(duration)}
+	records[key] = creationHold{expires: now.Add(duration)}
 	return "lease-creation-unconfirmed", duration
 }
 
