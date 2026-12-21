@@ -15,30 +15,39 @@ function foldAroundMarkers(text: string): string {
   return text.replace(BETWEEN_MARKERS, run => run.normalize('NFKC'))
 }
 
-function reviewText(visible: string, full: string): TextReviewReason | null {
-  const { hasEmail, outsideEmails } = inspectEmails(visible, full)
-  if (containsLink(outsideEmails)) return 'url_detected'
-  return hasEmail || containsMobile(visible, full) ? 'pii_detected' : null
+function reviewForms(visible: string, full: string) {
+  // Compatibility folding can expand or shrink text. Compare offsets only
+  // between a prefix and a full field normalized the same way.
+  const foldedVisible = visible.normalize('NFKC')
+  const foldedFull = visible === full ? foldedVisible : full.normalize('NFKC')
+  const forms = [{ visible: foldedVisible, full: foldedFull }]
+
+  // NFKC can join a marker to a phone or host (①t.me becomes 1t.me).
+  if (foldedFull === full) return forms
+  const withMarkers = foldAroundMarkers(full)
+  if (withMarkers !== foldedFull) {
+    const prefix = visible === full ? withMarkers : foldAroundMarkers(visible)
+    forms.push({ visible: prefix, full: withMarkers })
+  }
+  return forms
 }
 
 function reviewField(full: string | null, display: string | null): TextReviewReason | null {
   if (full === null || display === null) return null
   const visible = display.replace(IGNORABLES, '')
   const text = full === display ? visible : full.replace(IGNORABLES, '')
+  const addressForms = reviewForms(visible, text)
+  let hasEmail = false
+  for (const form of addressForms) {
+    const email = inspectEmails(form.visible, form.full)
+    if (containsLink(email.outsideEmails)) return 'url_detected'
+    hasEmail ||= email.hasEmail
+  }
+  if (hasEmail) return 'pii_detected'
 
-  // Compatibility folding can expand or shrink text. Compare offsets only
-  // between a prefix and a full field normalized the same way.
-  const foldedVisible = visible.normalize('NFKC')
-  const foldedText = text === visible ? foldedVisible : text.normalize('NFKC')
-  const reason = reviewText(foldedVisible, foldedText)
-
-  // NFKC can join a marker to a phone or host (①t.me becomes 1t.me).
-  // Retain those boundaries while still folding full-width text on either side.
-  if (reason === 'url_detected' || foldedText === text) return reason
-  const withMarkers = foldAroundMarkers(text)
-  if (withMarkers === foldedText) return reason
-  const prefix = visible === text ? withMarkers : foldAroundMarkers(visible)
-  return reviewText(prefix, withMarkers) ?? reason
+  // Only phones need boundaries that removing formatting marks would erase.
+  const mobileForms = text === full ? addressForms : reviewForms(display, full)
+  return mobileForms.some(form => containsMobile(form.visible, form.full)) ? 'pii_detected' : null
 }
 
 export function preparePublicSubmission(

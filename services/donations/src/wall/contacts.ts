@@ -10,10 +10,16 @@ const SENTENCE_END = /^\p{L}+(?:\s+\p{L}+)+[.!?]/u
 const LONG_WORD = /^[a-z]{4,}$/i
 const SINGLE_SENTENCE = /^\p{Lu}\p{Ll}+[.!?]/u
 
-// Only allow separators at group boundaries to avoid joining unrelated digits.
-const MOBILE_SEPARATOR = String.raw`\s*(?:[.\p{Dash}]\s*)?`
+// A formatting mark can separate a phone from another digit or occur inside it.
+// Consume marks only between digits so the outer guards still reject continuous order IDs.
+const DIGIT_GAP = String.raw`\p{Default_Ignorable_Code_Point}*`
+const GROUP_SPACE = String.raw`[\s\p{Default_Ignorable_Code_Point}]*`
+const MOBILE_SEPARATOR = String.raw`${GROUP_SPACE}(?:[.\p{Dash}]${GROUP_SPACE})?`
+const COUNTRY_CODE = String.raw`\+${DIGIT_GAP}8${DIGIT_GAP}6`
+const MOBILE_PREFIX = String.raw`1${DIGIT_GAP}[3-9]${DIGIT_GAP}\d`
+const FOUR_DIGITS = String.raw`\d(?:${DIGIT_GAP}\d){3}`
 const MAINLAND_MOBILE = new RegExp(
-  String.raw`(?<!\d)(?:\+86${MOBILE_SEPARATOR})?1[3-9]\d(?:${MOBILE_SEPARATOR}\d{4}){2}(?!\d)`,
+  String.raw`(?<!\d)(?:${COUNTRY_CODE}${MOBILE_SEPARATOR})?${MOBILE_PREFIX}(?:${MOBILE_SEPARATOR}${FOUR_DIGITS}){2}(?!\d)`,
   'u',
 )
 

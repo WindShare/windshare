@@ -111,6 +111,21 @@ describe('public wall text', () => {
     expect(classify(null, '订单号 20261121138123456789')).toEqual({ kind: 'published' })
   })
 
+  it('keeps invisible phone boundaries without treating continuous order numbers as contacts', () => {
+    for (const text of [
+      '9\u200D13812345678', '13812345678\u200C7', '9\u2063１３８１２３４５６７８',
+      '9\uFE0F13\u200D8-1234-5678\u034F7', '①13812345678\u200D9',
+    ]) {
+      expect(preparePublicSubmission(text, null), text).toMatchObject({ displayName: text, reviewReason: 'pii_detected' })
+      expect(preparePublicSubmission(null, text), text).toMatchObject({ message: text, reviewReason: 'pii_detected' })
+    }
+    for (const text of [
+      '订单号 913812345678', '订单号 138123456789', '订单号 9138\u200D12345678', '👩‍💻 订单号 ９13812345678',
+    ]) {
+      expect(classify(null, text), text).toEqual({ kind: 'published' })
+    }
+  })
+
   it('reviews contact separators in either field without rewriting the displayed text', () => {
     for (const text of [
       '138  1234  5678', '138\u00A0\u00A01234\u3000 5678', '+86  138 ‑ 1234 – 5678',
@@ -272,6 +287,7 @@ describe('public wall text', () => {
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 11), contact: '138‑1234‑5678', shown: '138‑1234‑56' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 13), contact: 'alice@example。com', shown: 'alice@example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 11), contact: '138.1234.5678', shown: '138.1234.56' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 6) + '9\u200D', contact: '13812345678', shown: '1381' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 15), contact: 'alice\n@ example . com', shown: 'alice @ example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 14), contact: 'alice @example. edu', shown: 'alice @example' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 14), contact: 'alice @example. Info!', shown: 'alice @example' },
@@ -302,6 +318,8 @@ describe('public wall text', () => {
     const name = '👩‍💻' + '赞'.repeat(19) + '13812345678'
     expect(classify(name, '谢谢')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
     expect(classify(name, 'example.com')).toEqual({ kind: 'pending_review', reason: 'url_detected' })
+    const boundary = '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 2) + '9\u200D'
+    expect(preparePublicSubmission(null, boundary + '13812345678')).toMatchObject({ message: boundary, reviewReason: null })
     const visible = '𝐀' + '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 1)
     for (const tail of [
       '13812345678', '138  1234‑5678', '138.1234.5678', 'bob@example.cn', 'bob@example。cn',
