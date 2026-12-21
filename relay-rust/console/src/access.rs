@@ -101,11 +101,20 @@ pub trait AccessStore {
     /// Propagates host storage errors.
     fn credential_usage(&self) -> Result<CredentialUsage, Self::Error>;
 
-    /// Loads a credential by identifier.
+    /// Resolves the effective credential for claim and installation retries.
     ///
     /// # Errors
     /// Propagates host storage errors.
     fn credential(&self, id: &[u8; 16]) -> Result<Option<Credential>, Self::Error>;
+
+    /// Resolves the inventory record that owns the identifier. A host with
+    /// static policy overrides may admit a different record for the same key.
+    ///
+    /// # Errors
+    /// Propagates host storage errors.
+    fn credential_for_revocation(&self, id: &[u8; 16]) -> Result<Option<Credential>, Self::Error> {
+        self.credential(id)
+    }
 
     /// Lists active credentials for the console inventory.
     ///
@@ -500,8 +509,7 @@ pub fn list_active_credentials<S: AccessStore>(store: &S) -> Result<Value, Acces
         .iter()
         .map(credential_view)
         .collect();
-    // The runtime inventory merges configured and issued credentials by id or
-    // digest. Only the issuance store knows the number of occupied slots.
+    // The inventory also includes credentials that consume no issuance slots.
     let usage = store.credential_usage().map_err(AccessError::Store)?;
     Ok(json!({
         "credentials": credentials,
@@ -590,7 +598,7 @@ pub fn revoke_credential<S: AccessStore>(
     let credential_id = required_id(body, "credential_id")?;
     let terminate_shares = optional_bool(body, "terminate_shares")?;
     let Some(mut credential) = store
-        .credential(&credential_id)
+        .credential_for_revocation(&credential_id)
         .map_err(AccessError::Store)?
     else {
         return Err(ConsoleError::not_found().into());

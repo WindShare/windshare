@@ -384,6 +384,73 @@ fn account_devices_leave_room_for_owner_pairing_and_service_keys() {
     assert_eq!(install(&second).status, StatusCode::OK);
 }
 
+#[test]
+fn account_slot_can_be_released_through_a_configured_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::parse("wss://relay.example/v2/ws").unwrap();
+    let db = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
+    let (signing, root, generation) = authority();
+    let identity = Identity::generate().unwrap();
+    let open = || open_console(&endpoint, &db, &identity, generation, &root);
+    let console = open();
+    seed_account_devices(&console, generation, MAX_ACCOUNT_CREDENTIALS);
+    let admin = sessions::sign_in(&console.lock_db().unwrap(), 100)
+        .unwrap()
+        .cookie
+        .unwrap();
+    let original = 1u128.to_le_bytes();
+    let mut copy = console.0.access.credential_by_id(original).unwrap();
+    copy.id = [91; 16];
+    copy.name = "Configuration copy".into();
+    let policy: Policy = serde_json::from_value(json!({
+        "trusted_issuers": [{
+            "root": text_id(&generation.issuer),
+            "certificate": text_id(&generation.certify(&root).unwrap()),
+        }],
+        "credentials": [copy],
+    }))
+    .unwrap();
+    console.0.access.configure(policy.clone()).unwrap();
+    let pending = request_account_device(&console, &signing, generation, [2; 32]);
+    let approve = || post(&console, "/api/enrollments/account", &pending.approval, "");
+    assert_eq!(approve().body["error"], "account_credential_capacity");
+
+    let list = get(&console, "/api/credentials", &admin);
+    let entries = list.body["credentials"].as_array().unwrap();
+    assert_eq!(entries.len(), MAX_ACCOUNT_CREDENTIALS);
+    let row = entries
+        .iter()
+        .find(|row| row["credential_id"] == text_id(&original))
+        .unwrap();
+    assert_eq!(row["source"], "account_device");
+    assert_eq!(row["name"], "Existing device");
+    let reply = post(
+        &console,
+        "/api/credentials/revoke",
+        &json!({"credential_id":row["credential_id"]}),
+        &admin,
+    );
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.body["usage"]["account_bound"],
+        MAX_ACCOUNT_CREDENTIALS - 1
+    );
+    assert_eq!(approve().status, StatusCode::OK);
+    drop(console);
+
+    let restored = open();
+    restored.0.access.configure(policy).unwrap();
+    let history = get(&restored, "/api/credentials/revoked", &admin);
+    let rows = history.body["credentials"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["credential_id"], text_id(&original));
+    assert_eq!(rows[0]["source"], "account_device");
+    assert!(matches!(
+        restored.0.access.credential_by_id(copy.id).unwrap().state,
+        CredentialState::Revoked { .. }
+    ));
+}
+
 fn check_reserved_inventory(console: &Console, admin: &str) {
     let inventory = get(console, "/api/credentials", admin);
     let entries = inventory.body["credentials"].as_array().unwrap();

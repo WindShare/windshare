@@ -98,6 +98,10 @@ impl AccessStore for NativeAccessStore<'_, '_> {
         Ok(self.access.credential_by_id(*id))
     }
 
+    fn credential_for_revocation(&self, id: &[u8; 16]) -> Result<Option<Credential>> {
+        Ok(self.access.managed_credential(*id))
+    }
+
     fn list_active_credentials(&self) -> Result<Vec<Credential>> {
         Ok(self.access.active_credentials())
     }
@@ -125,7 +129,7 @@ impl AccessStore for NativeAccessStore<'_, '_> {
     }
 
     fn cancel_installed_credential(&mut self, id: &[u8; 16], now: u64) -> Result<()> {
-        let Some(mut key) = self.access.credential_by_id(*id) else {
+        let Some(mut key) = self.credential_for_revocation(id)? else {
             return Ok(());
         };
         key.revoke(now);

@@ -120,8 +120,8 @@ fn check_full_inventory(console: &Console, session: &str, identity: &Identity) {
     let active = active.body["credentials"].as_array().unwrap();
     assert_eq!(active.len(), MAX_ACTIVE_CREDENTIALS);
     assert!(active.iter().all(|entry| entry["revoked_at"].is_null()));
-    // A configured copy shadows one row in the effective inventory without
-    // freeing its durable slot. The built-in owner credential uses no slot.
+    // A configuration copy must leave the issued key identifiable in the console.
+    // The built-in owner credential uses no slot.
     let copied = console
         .0
         .access
@@ -135,7 +135,9 @@ fn check_full_inventory(console: &Console, session: &str, identity: &Identity) {
     let rows = merged.body["credentials"].as_array().unwrap();
     assert_eq!(rows.len(), MAX_ACTIVE_CREDENTIALS + 1);
     assert!(rows.iter().any(|row| row["source"] == "node_owner"));
-    assert!(rows.iter().any(|row| row["source"] == "configuration"));
+    assert!(rows.iter().any(|row| {
+        row["credential_id"] == text_id(&copied.id) && row["source"] == "service_key"
+    }));
     let page = read("/api/credentials/revoked");
     assert_eq!(page.status, StatusCode::OK);
     let history = page.body["credentials"].as_array().unwrap();
@@ -221,10 +223,12 @@ fn revoking_a_credential_makes_room_for_a_new_device() {
     assert_eq!(waiting.body["error"], "authorization_pending");
     assert_eq!(waiting.body["last_approval_limit"], "node");
 
-    let id = 1u128.to_le_bytes();
-    assert!(admitted(&console, "1"));
+    let id = 2u128.to_le_bytes();
+    assert!(admitted(&console, "2"));
     assert_eq!(revoke(&console, &session, id), StatusCode::OK);
-    assert!(!admitted(&console, "1"));
+    assert!(!admitted(&console, "2"));
+    let history = get(&console, "/api/credentials/revoked", &session);
+    assert_eq!(history.body["credentials"][0]["source"], "service_key");
     let changes = console.0.access.changes();
     assert_eq!(revoke(&console, &session, id), StatusCode::OK);
     assert!(!changes.has_changed().unwrap());
