@@ -210,26 +210,26 @@ impl RequestService<'_> {
                 return route::unavailable("relay attribution unavailable\n");
             }
         }
+        let now = self.ingress.environment.now();
+        let tier = self
+            .ingress
+            .node
+            .access
+            .control_tier(share, bearer.as_mut(), now.0 / 1000);
+        let uncredentialed = bearer.is_none();
         self.ingress
             .capacity
-            .accept(
-                source,
-                share,
-                self.connection,
-                self.ingress.environment.now(),
-                self.ingress.node.access.control_tier(
-                    share,
-                    bearer.as_mut(),
-                    self.ingress.environment.now().0 / 1000,
-                ),
-            )
+            .accept(source, share, self.connection, now, tier)
             .map_or_else(
                 |_| {
                     self.ingress.node.metrics.admission_refused();
-                    reply(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "relay connection capacity exceeded\n",
-                    )
+                    let reserve = uncredentialed
+                        && self.ingress.capacity.owner_reserve_available(source, now);
+                    if reserve {
+                        tracing::debug!(event = "owner_reserve_offered", ?share,
+                            connection = ?self.connection, %source, ?tier);
+                    }
+                    route::capacity_refusal(reserve)
                 },
                 |admission| {
                     if let Some(bearer) = bearer {

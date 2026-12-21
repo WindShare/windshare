@@ -110,6 +110,11 @@ fn anonymous_attempt_churn_preserves_standard_then_owner_upgrade_rate() {
         );
     }
 
+    // Reading the retry hint must neither manufacture nor consume a token.
+    let source = "192.0.2.1".parse().unwrap();
+    assert!(!capacity.owner_reserve_available(source, UnixMillis(0)));
+    assert!(capacity.owner_reserve_available(source, UnixMillis(100)));
+
     // Under sustained anonymous pressure, single refills stay exclusively with Owner.
     assert_eq!(
         churn(CapacityTier::Anonymous, UnixMillis(100)),

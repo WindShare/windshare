@@ -97,7 +97,7 @@ impl MonthlyBudget {
 pub struct PoolLoad {
     pub in_use: u64,
     pub limit: u64,
-    pub authenticated_limit: u64,
+    pub standard_limit: u64,
     pub anonymous_limit: u64,
     pub refusals: u64,
 }

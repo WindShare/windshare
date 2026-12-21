@@ -20,9 +20,10 @@ const (
 )
 
 type DialOptions struct {
-	HTTPClient *http.Client
-	Header     http.Header
-	Heartbeat  HeartbeatConfig
+	ownerReserveKey string
+	HTTPClient      *http.Client
+	Header          http.Header
+	Heartbeat       HeartbeatConfig
 	// ReceiveCapacity is shared by every session on this physical connection.
 	// Zero selects the native default; partial declarations are invalid.
 	ReceiveCapacity v2.ReceiveCapacity
@@ -57,9 +58,17 @@ func (options DialOptions) dial(ctx context.Context, target, relayBaseURL string
 func (options DialOptions) upgrade(ctx context.Context, target, relayBaseURL string) (*websocket.Conn, error) {
 	// coder/websocket owns the handshake response body on every outcome, so
 	// closing it here would violate the dialer's transport ownership contract.
-	socket, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{ //nolint:bodyclose
-		HTTPClient: options.HTTPClient, HTTPHeader: options.Header,
-	})
+	dial := func(opts DialOptions) (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(ctx, target, &websocket.DialOptions{
+			HTTPClient: opts.HTTPClient, HTTPHeader: opts.Header,
+		})
+	}
+	socket, response, err := dial(options) //nolint:bodyclose
+	if err != nil && options.ownerReserveKey != "" && offersOwnerReserve(response) {
+		// The second upgrade shares the original deadline. No protocol frame
+		// has been sent yet, so the share proof still runs exactly once.
+		socket, response, err = dial(options.WithBearer(options.ownerReserveKey)) //nolint:bodyclose
+	}
 	if err != nil {
 		return nil, dialFailure(relayBaseURL, response, err)
 	}

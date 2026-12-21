@@ -94,12 +94,21 @@ func (candidate Candidate) reserveAuthorization(recovering bool) Authorization {
 	return candidate.Authorization.ReserveRegistrationAuthorization()
 }
 
-func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context, resume bool, attempt uint32) (AttemptPermit, Authorization, error) {
+type dialAdmission struct {
+	permit         AttemptPermit
+	authorization  Authorization
+	releaseControl func()
+}
+
+func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context, resume bool, attempt uint32) (dialAdmission, error) {
+	if resume {
+		return lifecycle.acquireResume(ctx)
+	}
 	var announced AuthorizationState
 	for {
 		permit, err := lifecycle.beginAttempt(ctx)
-		if err != nil || resume {
-			return permit, Authorization{}, err
+		if err != nil {
+			return dialAdmission{}, err
 		}
 		// A candidate can wait for a slot longer than a ticket is valid.
 		authorization := lifecycle.config.Candidate.reserveAuthorization(lifecycle.generation > 0)
@@ -107,14 +116,14 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 			if announced != 0 {
 				lifecycle.showAuthorizationWait(RegistrationPending)
 			}
-			return permit, authorization, nil
+			return dialAdmission{permit: permit, authorization: authorization}, nil
 		}
 		if permit != nil {
 			permit.Release()
 		}
 		if authorization.State == AuthorizationReady {
 			authorization.Reservation.Finish(serviceauthority.RegistrationNotSent)
-			return nil, Authorization{}, ErrCandidate
+			return dialAdmission{}, ErrCandidate
 		}
 		if announced != authorization.State {
 			lifecycle.observeAuthorizationWait(attempt, authorization)
@@ -122,7 +131,7 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 		}
 		// Allow another route to dial while account or attribution state changes.
 		if err := lifecycle.waitAuthorization(ctx, authorization); err != nil {
-			return nil, Authorization{}, err
+			return dialAdmission{}, err
 		}
 	}
 }

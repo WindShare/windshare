@@ -209,7 +209,7 @@ export const zhCN = {
   appliedPolicy: '策略（已应用 / 已保存）', residentShares: '驻留分享数',
   senderConnections: '发送端连接', receiverConnections: '接收端连接', controlConnections: '控制连接',
   anonymousLimit: (limit: number) => `匿名接入阈值 ${number.format(limit)}`,
-  authenticatedLimit: (limit: number) => `认证接入阈值 ${number.format(limit)}`,
+  standardLimit: (limit: number) => `标准接入阈值 ${number.format(limit)}`,
   totalRefusals: (count: number) => `累计拒绝接入 ${number.format(count)} 次`,
   attemptRateRefusals: (count: number) => `限速累计拒绝 ${number.format(count)} 次`,
   publicConnectionCeiling: '公共连接上限',

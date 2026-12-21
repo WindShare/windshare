@@ -176,8 +176,7 @@ impl Capacity {
             PoolLoad {
                 in_use: state.total[pool] as u64,
                 limit: limit as u64,
-                // The load report describes the threshold available to authenticated callers.
-                authenticated_limit: admission_limit(limit, CapacityTier::Standard) as u64,
+                standard_limit: admission_limit(limit, CapacityTier::Standard) as u64,
                 anonymous_limit: admission_limit(limit, CapacityTier::Anonymous) as u64,
                 refusals: state.refusals.for_pool(pool),
             }
@@ -196,6 +195,17 @@ impl Capacity {
             attempt_rate_refusals: state.refusals.attempt_rate,
             public,
         }
+    }
+
+    /// A capacity hint never spends a slot or an attempt. The retry must still
+    /// qualify as an owner and pass the live capacity checks at upgrade.
+    pub(crate) fn owner_reserve_available(&self, source: IpAddr, now: UnixMillis) -> bool {
+        let state = self.state.lock().expect("admission lock");
+        let mut attempts = state.attempts;
+        state
+            .check_control_slots(self.limits, source.to_canonical(), CapacityTier::Owner)
+            .is_ok()
+            && attempts.attempt(now)
     }
 
     pub fn accept(
@@ -246,11 +256,10 @@ impl Capacity {
 }
 
 impl State {
-    fn accept(
-        &mut self,
+    fn check_control_slots(
+        &self,
         limits: ConnectionLimits,
         source: IpAddr,
-        now: UnixMillis,
         tier: CapacityTier,
     ) -> Result<(), Refusal> {
         if self.total.controls >= admission_limit(limits.controls, tier) {
@@ -266,6 +275,17 @@ impl State {
         {
             return Err(Refusal::Source(Pool::Control));
         }
+        Ok(())
+    }
+
+    fn accept(
+        &mut self,
+        limits: ConnectionLimits,
+        source: IpAddr,
+        now: UnixMillis,
+        tier: CapacityTier,
+    ) -> Result<(), Refusal> {
+        self.check_control_slots(limits, source, tier)?;
         let reserve = attempt_reserve(self.attempts.burst(), tier);
         if !self.attempts.attempt_with_reserve(now, reserve) {
             return Err(Refusal::AttemptRate);

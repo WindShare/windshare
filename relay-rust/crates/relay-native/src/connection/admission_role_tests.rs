@@ -181,8 +181,8 @@ fn public_ceiling_reserves_joins_without_distorting_pool_thresholds() {
     let snapshot = cap.snapshot();
     // Pool thresholds reflect static node pool capacity even when owner traffic
     // and a public contribution ceiling are both active.
-    assert_eq!(snapshot.senders.authenticated_limit, 448);
-    assert_eq!(snapshot.receivers.authenticated_limit, 224);
+    assert_eq!(snapshot.senders.standard_limit, 448);
+    assert_eq!(snapshot.receivers.standard_limit, 224);
     assert_eq!(snapshot.senders.refusals, 0);
     assert_eq!(snapshot.receivers.refusals, 0);
     let public = snapshot.public.expect("configured public ceiling");
@@ -592,9 +592,9 @@ fn metrics_observe_listener_lifetime_and_priority_reserves() {
     let snapshot = metrics.snapshot().connections.unwrap();
     assert_eq!(
         (
-            snapshot.senders.authenticated_limit,
-            snapshot.receivers.authenticated_limit,
-            snapshot.controls.authenticated_limit
+            snapshot.senders.standard_limit,
+            snapshot.receivers.standard_limit,
+            snapshot.controls.standard_limit
         ),
         (448, 224, 28)
     );

@@ -17,7 +17,7 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-func TestSenderControlsIsolateRelaysAndOperations(t *testing.T) {
+func TestStopsBorrowIdleCapacityAndRespectRelayIdentity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var controls SenderControls
 		newShare := func(url string) *SenderLifecycle {
@@ -34,16 +34,16 @@ func TestSenderControlsIsolateRelaysAndOperations(t *testing.T) {
 		first := newShare("https://relay.example")
 		alias := newShare("wss://RELAY.example:443/?region=one")
 		other := newShare("https://other.example")
-		take := func(s *SenderLifecycle, op controlOperation) func() {
-			release, err := s.acquireControl(t.Context(), op)
+		take := func(s *SenderLifecycle) func() {
+			release, err := s.acquireStop(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
 			return release
 		}
-		held := make([]func(), concurrentControlsPerOperation)
+		held := make([]func(), controlCapacity)
 		for i := range held {
-			held[i] = take(first, stopControl)
+			held[i] = take(first)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
@@ -52,8 +52,10 @@ func TestSenderControlsIsolateRelaysAndOperations(t *testing.T) {
 		if len(done) != 0 {
 			t.Fatal("alias escaped the relay's STOP window")
 		}
-		take(other, stopControl)()
-		take(alias, resumeControl)()
+		take(other)()
+		if _, changed := controls.tryResume(alias.relay); changed == nil {
+			t.Fatal("a reconnect escaped the shared budget")
+		}
 		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancel queued cleanup: %v", err)
@@ -63,6 +65,210 @@ func TestSenderControlsIsolateRelaysAndOperations(t *testing.T) {
 		}
 		if len(controls.windows) != 0 {
 			t.Fatal("canceled waiter retained a control window")
+		}
+	})
+}
+
+func TestSlowWithdrawalsFitTerminalDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			shares    = 7
+			handshake = 5300 * time.Millisecond
+			budget    = 15 * time.Second
+		)
+		cfg := newSenderRelayTestConfig(t, nil, nil, nil)
+		cfg.Controls = &SenderControls{}
+		s, err := NewSenderLifecycle(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.StopRecovery()
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		start := time.Now()
+		done := make(chan error, shares)
+		for range shares {
+			go func() {
+				release, err := s.acquireStop(ctx)
+				if err == nil {
+					err = s.config.Clock.Wait(ctx, handshake, nil)
+					release()
+				}
+				done <- err
+			}()
+		}
+		for range shares {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if elapsed := time.Since(start); elapsed != 2*handshake {
+			t.Fatalf("seven withdrawals took %s", elapsed)
+		}
+	})
+}
+
+func occupyResumes(t *testing.T, sender *SenderLifecycle) []func() {
+	t.Helper()
+	held := make([]func(), resumeCapacity)
+	for i := range held {
+		release, changed := sender.config.Controls.tryResume(sender.relay)
+		if changed != nil {
+			t.Fatal("unused resume capacity")
+		}
+		held[i] = release
+	}
+	return held
+}
+
+func TestQueuedStopPrecedesReconnectingShare(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := newSenderRelayTestConfig(t, nil, nil, nil)
+		config.Controls = &SenderControls{}
+		s, err := NewSenderLifecycle(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.StopRecovery()
+		held := occupyResumes(t, s)
+		stop, err := s.acquireStop(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending := make(chan dialAdmission, 1)
+		go func() { lease, _ := s.acquireResume(t.Context()); pending <- lease }()
+		synctest.Wait()
+		nextStop := make(chan func(), 1)
+		go func() { release, _ := s.acquireStop(t.Context()); nextStop <- release }()
+		synctest.Wait()
+		held[0]()
+		synctest.Wait()
+		if len(nextStop) != 1 || len(pending) != 0 {
+			t.Fatal("a reconnect overtook a queued withdrawal")
+		}
+		stop()
+		lease := <-pending
+		lease.releaseControl()
+		(<-nextStop)()
+		for _, release := range held[1:] {
+			release()
+		}
+		if len(config.Controls.windows) != 0 {
+			t.Fatal("stale control window")
+		}
+	})
+}
+
+func TestResumeQueueRechecksSharedCooldownWithoutHoldingPermits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := admissionFixture()
+		var retryAt time.Time
+		a := NewNetworkAdmissions(plan, nil, func(string) time.Time { return retryAt })
+		dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+			return blockingTestConnection(), nil
+		}}
+		cfg := newSenderRelayTestConfig(t, &senderRelayTestEndpoint{}, dialer, nil)
+		cfg.Candidate.PublicURL = plan.Network[0].URL
+		cfg.Controls = &SenderControls{}
+		cfg.Attempts = a.Control(plan.Network[0].URL)
+		started := make(chan time.Time, 2)
+		cfg.ObserveAttempt = func(event Attempt) {
+			if event.State == AttemptStarted {
+				started <- time.Now()
+			}
+		}
+		s, err := NewSenderLifecycle(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.StopRecovery()
+		held := occupyResumes(t, s)
+		done := make(chan error, 1)
+		go func() { done <- s.recover(t.Context()) }()
+		synctest.Wait()
+		networkOccupied := func() bool {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return a.inflight != 0 || a.states[0].eligible
+		}
+		if networkOccupied() || len(started) > 0 {
+			t.Fatal("queued resume occupied network admission or reported a dial")
+		}
+		retryAt = time.Now().Add(30 * time.Second)
+		time.Sleep(time.Second)
+		for _, release := range held {
+			release()
+		}
+		synctest.Wait()
+		cfg.Controls.mu.Lock()
+		occupied := len(cfg.Controls.windows) != 0
+		cfg.Controls.mu.Unlock()
+		if occupied || len(started) > 0 || networkOccupied() {
+			t.Fatal("cooldown consumed a control slot or dialed early")
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if len(started) != 1 {
+			t.Fatalf("got %d dial starts", len(started))
+		}
+		if at := <-started; !at.Equal(retryAt) {
+			t.Fatalf("attempt start %v, want %v", at, retryAt)
+		}
+	})
+}
+
+func TestResumePublishesCooldownBeforeWakingQueuedShares(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const retry = 30 * time.Second
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+			return SenderConnection{}, &relayv2.RegistrationNotSentError{
+				Cause: &relayv2.WebSocketDialError{StatusCode: http.StatusServiceUnavailable, RetryAfter: retry},
+			}
+		}}
+		cfg := newSenderRelayTestConfig(t, &senderRelayTestEndpoint{}, dialer, nil)
+		cfg.Controls = &SenderControls{}
+		var waiter <-chan struct{}
+		var s *SenderLifecycle
+		cfg.ObserveAttempt = func(a Attempt) {
+			switch a.State {
+			case AttemptStarted:
+				_, waiter = cfg.Controls.tryResume(s.relay)
+				if waiter == nil {
+					t.Fatal("missing queued sibling")
+				}
+			case AttemptFailed:
+				if time.Until(a.ServerRetryAt) != retry {
+					t.Fatal("missing resume cooldown")
+				}
+				select {
+				case <-waiter:
+					t.Fatal("sibling woke before cooldown publication")
+				default:
+				}
+				cancel()
+			}
+		}
+		var err error
+		s, err = NewSenderLifecycle(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.StopRecovery()
+		held := occupyResumes(t, s)
+		held[0]()
+		if err := s.recover(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		select {
+		case <-waiter:
+		default:
+			t.Fatal("retry sleep retained the control slot")
+		}
+		for _, release := range held[1:] {
+			release()
 		}
 	})
 }
@@ -79,13 +285,7 @@ func TestResumeWaitsForSharedCapacityBeforeDial(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer sender.StopRecovery()
-		held := make([]func(), concurrentControlsPerOperation)
-		for i := range held {
-			held[i], err = sender.acquireControl(t.Context(), resumeControl)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
+		held := occupyResumes(t, sender)
 		done := make(chan error, 1)
 		go func() { done <- sender.recover(t.Context()) }()
 		synctest.Wait()

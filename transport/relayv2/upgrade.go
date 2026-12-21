@@ -13,6 +13,48 @@ import (
 	"github.com/windshare/windshare/core/networkendpoint"
 )
 
+const (
+	admissionHeader = "WindShare-Admission"
+	ownerReserve    = "owner-reserve"
+)
+
+// WithOwnerReserve lets a sender answer a native relay's capacity hint. The
+// normal upgrade carries no deployment credential, even on a reconnect.
+func (options DialOptions) WithOwnerReserve(localKey string) DialOptions {
+	options.ownerReserveKey = localKey
+	return options
+}
+
+// WithBearer binds the credential to the configured deployment. Even a
+// same-host redirect can select a different relay.
+func (options DialOptions) WithBearer(token string) DialOptions {
+	if token == "" {
+		return options
+	}
+	options.ownerReserveKey = ""
+	options.Header = options.Header.Clone()
+	if options.Header == nil {
+		options.Header = make(http.Header)
+	}
+	options.Header.Set("Authorization", "Bearer "+token)
+	client := &http.Client{}
+	if options.HTTPClient != nil {
+		*client = *options.HTTPClient
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	options.HTTPClient = client
+	return options
+}
+
+func offersOwnerReserve(response *http.Response) bool {
+	return response != nil && response.StatusCode == http.StatusServiceUnavailable &&
+		response.Request != nil && response.Request.Response == nil &&
+		response.Header.Get("Retry-After") == "" &&
+		response.Header.Get(admissionHeader) == ownerReserve
+}
+
 // WebSocketRouteError identifies an observed missing route for a candidate that
 // could have been copied from the full WebSocket endpoint.
 type WebSocketRouteError struct {

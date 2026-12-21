@@ -75,8 +75,7 @@ func PublicURLs(candidates []Candidate) ([]string, error) {
 	return urls, nil
 }
 
-// RESUME and STOP prove ownership with the share's own authority.
-func (lifecycle *SenderLifecycle) controlDialOptions() relayv2.DialOptions {
+func (lifecycle *SenderLifecycle) dialOptions() relayv2.DialOptions {
 	options := relayv2.DialOptions{
 		HTTPClient:                   lifecycle.config.HTTPClient,
 		LifecycleObservationCapacity: lifecycle.config.LifecycleObservationCapacity,
@@ -87,23 +86,13 @@ func (lifecycle *SenderLifecycle) controlDialOptions() relayv2.DialOptions {
 	return options
 }
 
+// Account tickets and anonymous attribution reservations belong to fresh
+// registration. Only a configured local key can qualify for owner headroom.
+func (lifecycle *SenderLifecycle) controlDialOptions() relayv2.DialOptions {
+	key, _ := lifecycle.config.Candidate.Authorization.(StaticKey)
+	return lifecycle.dialOptions().WithOwnerReserve(string(key))
+}
+
 func (lifecycle *SenderLifecycle) registrationDialOptions(authorization Authorization) relayv2.DialOptions {
-	options := lifecycle.controlDialOptions()
-	if authorization.Bearer != "" {
-		if options.Header == nil {
-			options.Header = make(http.Header)
-		}
-		options.Header.Set("Authorization", "Bearer "+authorization.Bearer)
-		// Even same-host redirects can target another relay deployment. Credentials
-		// authorize the configured candidate, never a redirect-selected endpoint.
-		client := &http.Client{}
-		if options.HTTPClient != nil {
-			*client = *options.HTTPClient
-		}
-		client.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
-		options.HTTPClient = client
-	}
-	return options
+	return lifecycle.dialOptions().WithBearer(authorization.Bearer)
 }

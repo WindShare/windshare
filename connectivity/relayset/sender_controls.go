@@ -2,42 +2,118 @@ package relayset
 
 import (
 	"context"
+	"log/slog"
 	"sync"
+	"time"
 
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
-// STOP and RESUME share the relay's control pool with visitors. Separate
-// windows keep a stalled reconnect wave from blocking withdrawal. Together
-// they fit the default six anonymous handshakes per source, even without a
-// resident share. Smaller relays can still ask clients to back off.
-const concurrentControlsPerOperation = 3
-
-type controlOperation uint8
-
+// Fit the native relay's default per-source anonymous budget even after a
+// restart loses residency. Leave room to withdraw while reconnects stall.
 const (
-	stopControl controlOperation = iota
-	resumeControl
+	controlCapacity = 6
+	resumeCapacity  = controlCapacity - 1
 )
 
-type controlKey struct {
-	relay     v2.RelayIdentity
-	operation controlOperation
+// SenderControls coordinates the live handshakes of all shares in one engine.
+// The zero value is ready to use. Distinct relay identities never wait on one another.
+type SenderControls struct {
+	mu      sync.Mutex
+	windows map[v2.RelayIdentity]*controlWindow
 }
 
 type controlWindow struct {
-	slots chan struct{}
-	users int
+	active       int
+	resuming     int
+	waitingStops int
+	changed      chan struct{}
 }
 
-// SenderControls bounds bursts across shares of one engine. Its zero value
-// is ready to use. Only in-flight handshakes and their waiters retain a relay.
-type SenderControls struct {
-	mu      sync.Mutex
-	windows map[controlKey]*controlWindow
+func (controls *SenderControls) windowLocked(relay v2.RelayIdentity) *controlWindow {
+	if controls.windows == nil {
+		controls.windows = make(map[v2.RelayIdentity]*controlWindow)
+	}
+	window := controls.windows[relay]
+	if window == nil {
+		window = &controlWindow{}
+		controls.windows[relay] = window
+	}
+	return window
 }
 
-func (lifecycle *SenderLifecycle) acquireControl(ctx context.Context, op controlOperation) (func(), error) {
+func (window *controlWindow) waitLocked() <-chan struct{} {
+	if window.changed == nil {
+		window.changed = make(chan struct{})
+	}
+	return window.changed
+}
+
+func (controls *SenderControls) notifyLocked(relay v2.RelayIdentity, window *controlWindow) {
+	if window.changed != nil {
+		close(window.changed)
+		window.changed = nil
+	}
+	if window.active == 0 && window.waitingStops == 0 {
+		delete(controls.windows, relay)
+	}
+}
+
+// A resume waiter owns neither a relay slot nor a network permit. It competes
+// again after a wake, so the window can disappear while it is asleep.
+func (controls *SenderControls) tryResume(relay v2.RelayIdentity) (func(), <-chan struct{}) {
+	controls.mu.Lock()
+	defer controls.mu.Unlock()
+	window := controls.windowLocked(relay)
+	if window.waitingStops > 0 || window.resuming >= resumeCapacity || window.active >= controlCapacity {
+		return nil, window.waitLocked()
+	}
+	window.active++
+	window.resuming++
+	return func() {
+		controls.mu.Lock()
+		window.resuming--
+		window.active--
+		controls.notifyLocked(relay, window)
+		controls.mu.Unlock()
+	}, nil
+}
+
+// Neither gate may sleep holding the other. Begin rechecks route eligibility
+// and any shared Retry-After whenever the control window changes.
+func (lifecycle *SenderLifecycle) acquireResume(ctx context.Context) (dialAdmission, error) {
+	var queued time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return dialAdmission{}, err
+		}
+		permit, err := lifecycle.beginAttempt(ctx)
+		if err != nil {
+			return dialAdmission{}, err
+		}
+		if lifecycle.config.Controls == nil {
+			return dialAdmission{permit: permit}, nil
+		}
+		release, changed := lifecycle.config.Controls.tryResume(lifecycle.relay)
+		if changed == nil {
+			lifecycle.traceControlWait(ctx, "resume", queued)
+			return dialAdmission{permit: permit, releaseControl: release}, nil
+		}
+		if permit != nil {
+			permit.Release()
+		}
+		if queued.IsZero() {
+			queued = lifecycle.config.Clock.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return dialAdmission{}, ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
+func (lifecycle *SenderLifecycle) acquireStop(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -45,42 +121,47 @@ func (lifecycle *SenderLifecycle) acquireControl(ctx context.Context, op control
 	if controls == nil {
 		return func() {}, nil
 	}
-	key := controlKey{relay: lifecycle.relay, operation: op}
 	controls.mu.Lock()
-	if controls.windows == nil {
-		controls.windows = make(map[controlKey]*controlWindow)
-	}
-	window := controls.windows[key]
-	if window == nil {
-		window = &controlWindow{slots: make(chan struct{}, concurrentControlsPerOperation)}
-		controls.windows[key] = window
-	}
-	window.users++
-	controls.mu.Unlock()
-
-	// Count waiters too so a release racing a queued dial cannot create
-	// two independent windows for the same relay.
-	forget := func() {
-		controls.mu.Lock()
-		window.users--
-		if window.users == 0 {
-			delete(controls.windows, key)
-		}
+	window := controls.windowLocked(lifecycle.relay)
+	window.waitingStops++
+	var queued time.Time
+	for window.active >= controlCapacity && ctx.Err() == nil {
+		changed := window.waitLocked()
 		controls.mu.Unlock()
+		if queued.IsZero() {
+			queued = lifecycle.config.Clock.Now()
+		}
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		controls.mu.Lock()
 	}
-	select {
-	case window.slots <- struct{}{}:
-		release := func() {
-			<-window.slots
-			forget()
-		}
-		if err := ctx.Err(); err != nil {
-			release()
-			return nil, err
-		}
-		return release, nil
-	case <-ctx.Done():
-		forget()
-		return nil, ctx.Err()
+	window.waitingStops--
+	if err := ctx.Err(); err != nil {
+		controls.notifyLocked(lifecycle.relay, window)
+		controls.mu.Unlock()
+		return nil, err
+	}
+	window.active++
+	// Several releases can coalesce before the last queued STOP runs.
+	// Wake any resumes that yielded to it while other slots became free.
+	if window.waitingStops == 0 && window.active < controlCapacity {
+		controls.notifyLocked(lifecycle.relay, window)
+	}
+	controls.mu.Unlock()
+	lifecycle.traceControlWait(ctx, "stop", queued)
+	return func() {
+		controls.mu.Lock()
+		window.active--
+		controls.notifyLocked(lifecycle.relay, window)
+		controls.mu.Unlock()
+	}, nil
+}
+
+func (lifecycle *SenderLifecycle) traceControlWait(ctx context.Context, operation string, queued time.Time) {
+	if !queued.IsZero() {
+		slog.DebugContext(ctx, "relay_control_dequeued", "share_instance_id", lifecycle.config.Fresh.ShareInstance,
+			"relay", lifecycle.relay, "operation", operation, "wait", lifecycle.config.Clock.Now().Sub(queued))
 	}
 }

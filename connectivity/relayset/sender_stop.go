@@ -28,7 +28,7 @@ func (lifecycle *SenderLifecycle) stopRoute(ctx context.Context) error {
 		SenderPrivateKey: lifecycle.config.PrivateKey,
 	}
 	for attempt := 1; ; attempt++ {
-		release, err := lifecycle.acquireControl(ctx, stopControl)
+		release, err := lifecycle.acquireStop(ctx)
 		if err != nil {
 			return err
 		}

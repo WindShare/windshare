@@ -31,10 +31,10 @@ function ConnectionPool({ label, pool, anonymous, pressured, extra }: {
 }) {
   const t = useCopy(networkCopy)
   const usage = `${pool.in_use} / ${pool.limit}`
-  const showAnonymous = anonymous && pool.anonymous_limit < pool.authenticated_limit
+  const showAnonymous = anonymous && pool.anonymous_limit < pool.standard_limit
   const thresholds = showAnonymous
-    ? `${t.anonymousLimit(pool.anonymous_limit)} · ${t.authenticatedLimit(pool.authenticated_limit)}`
-    : t.authenticatedLimit(pool.authenticated_limit)
+    ? `${t.anonymousLimit(pool.anonymous_limit)} · ${t.standardLimit(pool.standard_limit)}`
+    : t.standardLimit(pool.standard_limit)
   // Expand global thresholds only under live pool pressure: cumulative or
   // per-source refusals can appear at low occupancy, while hover still exposes them.
   return <><dt>{label}</dt><dd title={thresholds}>

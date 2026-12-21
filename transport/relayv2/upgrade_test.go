@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,50 @@ import (
 	"github.com/coder/websocket"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
+
+func TestOwnerReserveIsScopedToOneDirectUpgrade(t *testing.T) {
+	const localKey = "configured-local-key"
+	for _, tc := range []struct {
+		name                                    string
+		firstStatus                             int
+		hint, cooldown, redirect, retryRedirect bool
+		want                                    []string
+	}{
+		{name: "capacity", firstStatus: 503, hint: true, want: []string{"", "Bearer " + localKey}},
+		{name: "redirect on retry", firstStatus: 503, hint: true, retryRedirect: true, want: []string{"", "Bearer " + localKey}},
+		{name: "proxy outage", firstStatus: 503, want: []string{""}},
+		{name: "explicit cooldown", firstStatus: 503, hint: true, cooldown: true, want: []string{""}},
+		{name: "rate limit", firstStatus: 429, hint: true, want: []string{""}},
+		{name: "redirected hint", firstStatus: 503, redirect: true, hint: true, want: []string{"", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen []string
+			base := &http.Client{Transport: relayUpgradeRoundTripper(func(r *http.Request) (*http.Response, error) {
+				seen = append(seen, r.Header.Get("Authorization"))
+				if r.Header.Get("Origin") != "https://share.example" {
+					t.Fatal("origin changed")
+				}
+				resp := &http.Response{Request: r, StatusCode: tc.firstStatus, Header: make(http.Header), Body: http.NoBody}
+				switch {
+				case tc.redirect && len(seen) == 1, tc.retryRedirect && len(seen) == 2:
+					resp.StatusCode = http.StatusTemporaryRedirect
+					resp.Header.Set("Location", "/elsewhere")
+				case tc.hint:
+					resp.Header.Set(admissionHeader, ownerReserve)
+				}
+				if tc.cooldown {
+					resp.Header.Set("Retry-After", "30")
+				}
+				return resp, nil
+			})}
+			opts := DialOptions{HTTPClient: base, Header: http.Header{"Origin": {"https://share.example"}}}.WithOwnerReserve(localKey)
+			_, err := opts.dial(t.Context(), "wss://relay.example/v2/ws", "https://relay.example")
+			if err == nil || !slices.Equal(seen, tc.want) || base.CheckRedirect != nil || opts.Header.Get("Authorization") != "" {
+				t.Fatalf("incorrect reserve retry or mutated defaults: requests=%d err=%v", len(seen), err)
+			}
+		})
+	}
+}
 
 func TestDialWrapsHTTPUpgradeRejection(t *testing.T) {
 	fixture := newClientFixture(t)

@@ -15,7 +15,7 @@ function node({
   }
 }
 
-const pool = { in_use: 1, limit: 20, authenticated_limit: 18, anonymous_limit: 16, refusals: 100 }
+const pool = { in_use: 1, limit: 20, standard_limit: 18, anonymous_limit: 16, refusals: 100 }
 const connections = { senders: pool, receivers: pool, controls: pool, attempt_rate_refusals: 50 }
 
 test('only fresh relays contribute load, including draining and dual-role nodes', () => {

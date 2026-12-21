@@ -370,6 +370,7 @@ async fn health_survives_full_business_and_control_budgets_and_upgrade_owns_its_
     assert!(response.starts_with("HTTP/1.1 503 "));
     assert!(refused.unwrap().is_none());
     assert!(!response.contains("retry-after:"));
+    assert!(!response.contains("windshare-admission:"));
     drop(upgraded);
     assert!(admission(&ingress).is_ok());
     drop(business);
@@ -554,6 +555,7 @@ async fn exhausted_public_budget_refuses_unowned_upgrades() {
     let (response, unknown) = exchange(&ingress, &format!("{UPGRADE_REQUEST}\r\n")).await;
     assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
     assert!(response.contains("retry-after: 30\r\n"), "{response}");
+    assert!(!response.contains("windshare-admission:"));
     assert!(unknown.unwrap().is_none());
 }
 
