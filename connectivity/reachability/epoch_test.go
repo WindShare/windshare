@@ -11,12 +11,14 @@ func TestRestartInvalidatesOlderGatewayFacts(t *testing.T) {
 	now := time.Unix(1000, 0)
 	g := &fakeGateway{create: func(_ context.Context, request Request) LeaseResult {
 		lease := testLease(request)
-		lease.ServerEpoch = 100
+		lease.GrantEpoch = 100
 		return Granted(lease)
 	}, renew: func(_ context.Context, request Request, old Lease) LeaseResult {
 		lease := testLease(request)
-		lease.ServerEpoch = 1
-		lease.ServerRestarted = old.ServerEpoch > 1
+		lease.GrantEpoch = 1
+		if old.GrantEpoch > lease.GrantEpoch {
+			lease.Restart = &ServerRestart{ObservedEpoch: lease.GrantEpoch}
+		}
 		return Granted(lease)
 	}}
 	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: 20 * time.Second})

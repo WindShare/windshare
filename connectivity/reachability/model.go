@@ -50,14 +50,29 @@ type Request struct {
 	Lifetime time.Duration
 }
 type Lease struct {
-	External        netip.AddrPort
-	Lifetime        time.Duration
-	GatewayID       string
-	ResourceID      string
-	Kind            string
-	Token           any
-	ServerEpoch     uint32
-	ServerRestarted bool
+	External   netip.AddrPort
+	Lifetime   time.Duration
+	GatewayID  string
+	ResourceID string
+	Kind       string
+	Token      any
+	// The grant is dated by the mapping reply, even when the gateway's
+	// clock advances before the external address can be confirmed.
+	GrantEpoch uint32
+	Restart    *ServerRestart
+}
+
+// A zero reading is valid immediately after a reset. Only a nil Restart
+// means the operation observed no loss of gateway state.
+type ServerRestart struct {
+	ObservedEpoch uint32
+}
+
+func (l Lease) ObservedEpoch() uint32 {
+	if l.Restart != nil {
+		return l.Restart.ObservedEpoch
+	}
+	return l.GrantEpoch
 }
 
 // MappingCheck can only query the original mapping. Only (true, nil)

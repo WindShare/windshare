@@ -22,7 +22,7 @@ func TestInvalidLeaseNeverIssuesDeletion(t *testing.T) {
 		token   any
 	}{
 		{&PCP{Egress: "7", Server: server, Exchange: unexpected}, pcpToken{}},
-		{&NATPMP{Egress: "7", Server: server, Exchange: unexpected}, pmpToken{}},
+		{&NATPMP{Egress: "7", Server: server, Exchange: unexpected}, nil},
 	} {
 		gateway := tc.gateway
 		req := request()

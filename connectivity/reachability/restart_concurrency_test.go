@@ -15,7 +15,7 @@ func TestRestartCannotBeOverwrittenByInflightOldEpoch(t *testing.T) {
 			maintenance, fresh := false, false
 			leaseAt := func(request Request, epoch uint32) Lease {
 				lease := testLease(request)
-				lease.ServerEpoch = epoch
+				lease.GrantEpoch = epoch
 				return lease
 			}
 			wait := func(milestone <-chan struct{}) {
@@ -49,7 +49,7 @@ func TestRestartCannotBeOverwrittenByInflightOldEpoch(t *testing.T) {
 					}
 					wait(oldStarted)
 					lease := leaseAt(request, 1)
-					lease.ServerRestarted = true
+					lease.Restart = &ServerRestart{ObservedEpoch: lease.GrantEpoch}
 					return Granted(lease)
 				},
 			}

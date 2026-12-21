@@ -18,7 +18,7 @@ type resource struct {
 	recovery       map[netip.Addr]*mappingRecovery
 	graceUntil     time.Time
 	refreshPending bool
-	restarts       map[string]uint32
+	restarts       map[string]ServerRestart
 	gateway        *gatewayCandidate
 	lease          Lease
 	term           leaseTerm
@@ -396,7 +396,7 @@ func (a *Authority) finishGrant(ctx context.Context, key resourceKey, r *resourc
 	now := a.config.Now()
 	// A reply already in flight at a sibling's restart must not resurrect the
 	// old server epoch after that sibling invalidated published authority.
-	if epoch, restarted := r.restarts[lease.GatewayID]; restarted && lease.ServerEpoch > epoch && !lease.ServerRestarted {
+	if restart, ok := r.restarts[lease.GatewayID]; ok && lease.Restart == nil && restart.supersedes(lease.GrantEpoch) {
 		r.restarts = nil
 		r.term.renewAt = now
 		a.mu.Unlock()
@@ -406,8 +406,8 @@ func (a *Authority) finishGrant(ctx context.Context, key resourceKey, r *resourc
 	}
 	r.restarts = nil
 	stillNeeded := !a.closed && a.needed(key, now, oldGateway != nil) && key.endpoint.Generation > a.retiredThrough
-	if lease.ServerRestarted {
-		a.invalidateRestartedLeases(key, r, lease, now)
+	if lease.Restart != nil {
+		a.invalidateRestartedLeases(key, r, lease.GatewayID, *lease.Restart, now)
 	}
 	r.term = result.confirmedTerm(now)
 	if len(r.recovery) != 0 {
@@ -440,23 +440,29 @@ func (a *Authority) finishGrant(ctx context.Context, key resourceKey, r *resourc
 	if onLeaseReady != nil && (oldGateway == nil || lease.External != oldLease.External) {
 		onLeaseReady(fact)
 	}
-	a.emit(Event{Kind: "lease-ready", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID, ServerEpoch: lease.ServerEpoch, ServerRestarted: lease.ServerRestarted})
+	a.emit(Event{Kind: "lease-ready", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID, ServerEpoch: lease.GrantEpoch, ServerRestarted: lease.Restart != nil})
 	a.signal()
 }
 
+// Grants through the last confirmed reading can belong to the new epoch,
+// including those installed while a sibling was confirming its address.
+func (restart ServerRestart) supersedes(grantEpoch uint32) bool {
+	return grantEpoch > restart.ObservedEpoch
+}
+
 // Caller holds a.mu so sibling replies cannot publish an obsolete server epoch.
-func (a *Authority) invalidateRestartedLeases(key resourceKey, r *resource, lease Lease, now time.Time) {
+func (a *Authority) invalidateRestartedLeases(key resourceKey, r *resource, gatewayID string, restart ServerRestart, now time.Time) {
 	for otherKey, other := range a.resources {
 		if other == r || otherKey.endpoint.Egress != key.endpoint.Egress {
 			continue
 		}
 		if other.cancel != nil {
 			if other.restarts == nil {
-				other.restarts = make(map[string]uint32)
+				other.restarts = make(map[string]ServerRestart)
 			}
-			other.restarts[lease.GatewayID] = lease.ServerEpoch
+			other.restarts[gatewayID] = restart
 		}
-		if other.lease.GatewayID == lease.GatewayID && other.lease.ServerEpoch > lease.ServerEpoch {
+		if other.lease.GatewayID == gatewayID && restart.supersedes(other.lease.GrantEpoch) {
 			// A new epoch cancels the old grant, but a retry still addresses
 			// the same server and can leave a new unconfirmed mapping.
 			other.term = leaseTerm{expires: now, renewAt: now, routers: other.term.routers, mappingUntil: now}

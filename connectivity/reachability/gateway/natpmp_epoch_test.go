@@ -70,6 +70,128 @@ func TestNATPMPRechecksOnlyAddressAcrossRestart(t *testing.T) {
 	})
 }
 
+func TestNATPMPAddressRecheckOrdersSiblingGrants(t *testing.T) {
+	const (
+		oldEpoch       = 100
+		grantEpoch     = 0
+		confirmedEpoch = 1
+	)
+	for _, tc := range []struct {
+		name     string
+		tcpEpoch uint32
+		first    r.Protocol
+	}{
+		{"new TCP published", confirmedEpoch, r.TCP},
+		{"new TCP in flight", confirmedEpoch, r.UDP},
+		{"old TCP published", oldEpoch, r.TCP},
+		{"old TCP in flight", oldEpoch, r.UDP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				udp := request().Endpoint
+				tcp := udp
+				tcp.Protocol = r.TCP
+				// Public address queries carry no protocol. Two local addresses
+				// distinguish the callers while keeping the same gateway and egress.
+				tcp.Local = netip.MustParseAddrPort("192.168.1.3:4000")
+				reset, tcpReply, published := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var udpCalls, tcpCalls int
+				p := &NATPMP{Egress: udp.Egress, Server: provisionedServer(1)}
+				p.Exchange = func(_ context.Context, local netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+					reply := pmpResponse(body)
+					if len(body) != 2 && binary.BigEndian.Uint32(body[8:]) == 0 {
+						return reply, nil
+					}
+					epoch := uint32(oldEpoch)
+					if local == tcp.Local.Addr() {
+						tcpCalls++
+						epoch = tc.tcpEpoch
+						if tcpCalls == 1 && epoch == confirmedEpoch {
+							<-reset
+						}
+						if tcpCalls == 2 {
+							close(tcpReply)
+							if tc.first == r.UDP {
+								<-published
+							}
+						}
+					} else {
+						udpCalls++
+						switch udpCalls {
+						case 2:
+							epoch = grantEpoch
+							close(reset)
+						case 3:
+							<-tcpReply
+							if tc.first == r.TCP {
+								<-published
+							}
+							epoch = confirmedEpoch
+						}
+					}
+					binary.BigEndian.PutUint32(reply[4:8], epoch)
+					return reply, nil
+				}
+				a := r.New(r.Config{Gateways: []r.Gateway{p}})
+				defer a.Close(t.Context())
+				for id, endpoint := range map[string]r.Endpoint{"udp": udp, "tcp": tcp} {
+					if err := a.SetDemand(r.Demand{ID: id, Endpoint: endpoint, Content: true, Until: time.Now().Add(r.DefaultDemandTTL)}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				a.Reconcile(t.Context(), nil)
+				time.Sleep(r.DefaultHeadStart)
+				a.Reconcile(t.Context(), func(fact r.Fact) {
+					if fact.Endpoint.Protocol == tc.first {
+						close(published)
+					}
+				})
+				facts := a.Facts()
+				if tc.tcpEpoch == oldEpoch {
+					if len(facts) != 1 || facts[0].Endpoint != udp {
+						t.Fatal("pre-restart TCP grant survived", facts)
+					}
+					return
+				}
+				if len(facts) != 2 {
+					t.Fatal("lost post-restart grant", facts)
+				}
+				a.Reconcile(t.Context(), nil)
+				if udpCalls != 3 || tcpCalls != 2 {
+					t.Fatal("unexpected recheck or reinstallation", udpCalls, tcpCalls)
+				}
+			})
+		})
+	}
+}
+
+func TestNATPMPRenewalDetectsResetSinceAddressConfirmation(t *testing.T) {
+	// Both grants are dated at zero. Only the intervening address confirmation
+	// reveals that the next renewal belongs to a different gateway epoch.
+	epochs := []uint32{
+		100, 0, 1, // initial address, grant, confirmed address
+		0, 0, // renewal address and grant
+	}
+	p := &NATPMP{Egress: request().Endpoint.Egress, Server: provisionedServer(1)}
+	p.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+		if len(epochs) == 0 {
+			t.Fatal("unexpected gateway request")
+		}
+		reply := pmpResponse(body)
+		binary.BigEndian.PutUint32(reply[4:8], epochs[0])
+		epochs = epochs[1:]
+		return reply, nil
+	}
+	first := p.Create(t.Context(), request())
+	if first.Err != nil || first.Lease.GrantEpoch != 0 || first.Lease.ObservedEpoch() != 1 {
+		t.Fatal("lost confirmation", first)
+	}
+	next := p.Renew(t.Context(), request(), first.Lease)
+	if next.Err != nil || next.Lease.Restart == nil || next.Lease.ObservedEpoch() != 0 || len(epochs) != 0 {
+		t.Fatal("missed second reset", next)
+	}
+}
+
 func TestNATPMPRestartRequiresConfirmedAddressOrRemoval(t *testing.T) {
 	const grantEpoch = 3
 	const lifetime = 7 * time.Second

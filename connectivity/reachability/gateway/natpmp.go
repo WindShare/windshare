@@ -16,8 +16,6 @@ type NATPMP struct {
 	Exchange Exchange
 }
 
-type pmpToken struct{ Epoch uint32 }
-
 type pmpAddress struct {
 	ip    netip.Addr
 	epoch uint32
@@ -146,8 +144,7 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 		return r.RollbackInvalidGrant(ctx, p, request, lease, r.DefaultOperationTimeout)
 	}
 
-	restarted := mapping.epoch < public.epoch
-	if restarted {
+	if mapping.epoch < public.epoch {
 		// The write succeeded in the new epoch. Only the address needs
 		// confirmation, once and within the original operation deadline.
 		fresh, err := p.publicAddress(ctx, local.Addr())
@@ -161,16 +158,16 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 			return result
 		}
 		public = fresh
+		lease.Restart = &r.ServerRestart{ObservedEpoch: fresh.epoch}
+	} else if mapping.epoch < previous.ObservedEpoch() {
+		lease.Restart = &r.ServerRestart{ObservedEpoch: mapping.epoch}
 	}
 
-	previousToken, _ := previous.Token.(pmpToken)
 	lease.External = netip.AddrPortFrom(public.ip, mapping.port)
 	lease.GatewayID = p.Server.String()
 	lease.ResourceID = fmt.Sprintf("pmp:%d:%d", request.Endpoint.Protocol, local.Port())
 	lease.Kind = "ipv4-mapping"
-	lease.Token = pmpToken{Epoch: mapping.epoch}
-	lease.ServerEpoch = mapping.epoch
-	lease.ServerRestarted = restarted || mapping.epoch < previousToken.Epoch
+	lease.GrantEpoch = mapping.epoch
 	return r.Granted(lease)
 }
 

@@ -24,7 +24,6 @@ type PCP struct {
 }
 type pcpToken struct {
 	Nonce [12]byte
-	Epoch uint32
 }
 
 func (p *PCP) CreationRouter() netip.Addr { return p.Server.Addr() }
@@ -120,7 +119,12 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	if err != nil {
 		return r.Lease{}, err
 	}
-	return p.decodeMapping(request, token, op, response)
+	lease, err := p.decodeMapping(request, token, op, response)
+	// A successful MAP after restart has already recreated this resource.
+	if err == nil && op == leaseMapping && lease.GrantEpoch < previous.ObservedEpoch() {
+		lease.Restart = &r.ServerRestart{ObservedEpoch: lease.GrantEpoch}
+	}
+	return lease, err
 }
 
 func encodePCPMap(request r.Request, token pcpToken, suggested netip.AddrPort, seconds uint32) []byte {
@@ -190,13 +194,9 @@ func (p *PCP) decodeMapping(request r.Request, token pcpToken, op mappingOperati
 		return r.Lease{}, errZeroPCPLifetime
 	}
 	epoch := binary.BigEndian.Uint32(response[8:12])
-	// A successful MAP after restart has already recreated this resource. Keep
-	// its new authority instead of rejecting every renewal until the old epoch.
-	restarted := token.Epoch > 0 && epoch < token.Epoch
-	token.Epoch = epoch
 	kind := "ipv4-mapping"
 	if request.Endpoint.Local.Addr().Is6() {
 		kind = "ipv6-pinhole"
 	}
-	return r.Lease{External: external, Lifetime: lifetime, GatewayID: p.Server.String(), ResourceID: fmt.Sprintf("pcp:%x", token.Nonce), Kind: kind, Token: token, ServerEpoch: epoch, ServerRestarted: restarted}, nil
+	return r.Lease{External: external, Lifetime: lifetime, GatewayID: p.Server.String(), ResourceID: fmt.Sprintf("pcp:%x", token.Nonce), Kind: kind, Token: token, GrantEpoch: epoch}, nil
 }
