@@ -108,6 +108,7 @@ func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
 		renewal        bool
 	}{
 		{"permanent", "0", 0, false},
+		{"short disabled lease", "5", 5 * time.Second, false},
 		{"longer than requested", "180", 180 * time.Second, false},
 		{"renewed as permanent", "0", 0, true},
 		{"unreadable renewal duration", "", r.DefaultLeaseTTL, true},
@@ -123,6 +124,9 @@ func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
 					writes++
 				case "GetSpecificPortMappingEntry":
 					if invalid {
+						if tc.duration == "5" {
+							return soapReply(req, "<NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>0</NewEnabled><NewLeaseDuration>5</NewLeaseDuration>"), nil
+						}
 						return installedMapping(tc.duration), nil
 					}
 				case "DeletePortMapping":
@@ -170,7 +174,11 @@ func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
 			a.Reconcile(t.Context(), nil)
 			step(0)
 			a.RefreshUnavailable()
-			step(r.DefaultLeaseTTL - r.DefaultGrace - time.Nanosecond)
+			boundary := r.DefaultLeaseTTL
+			if tc.hold > 0 {
+				boundary = min(boundary, tc.hold)
+			}
+			step(boundary - r.DefaultGrace - time.Nanosecond)
 			if writes != initialWrites || len(a.Facts()) != 0 {
 				t.Fatal("requested term overrode actual term")
 			}
@@ -184,7 +192,7 @@ func TestFailedRollbackUsesReportedMappingLifetime(t *testing.T) {
 				step(0)
 				step(r.DefaultHeadStart)
 			} else {
-				step(tc.hold - r.DefaultLeaseTTL + time.Nanosecond)
+				step(tc.hold - boundary + time.Nanosecond)
 			}
 			if writes != initialWrites+1 || len(a.Facts()) != 1 {
 				t.Fatal("mapping did not recover", writes, a.Facts())

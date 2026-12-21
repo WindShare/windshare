@@ -101,12 +101,12 @@ func (t creationTarget) eligible(excluded []netip.Addr) bool {
 
 // A write may outlive all demand for the socket. Keep only the exclusion,
 // never a lease, a worker, or an entry in the active resource budget.
-type creationHolds map[netip.Addr]map[resourceKey]time.Time
+type creationHolds map[netip.Addr]map[resourceKey]creationHold
 
 func (holds creationHolds) prune(now time.Time, retiredThrough uint64) {
 	for router, records := range holds {
-		for key, until := range records {
-			if key.endpoint.Generation <= retiredThrough || (!until.IsZero() && !now.Before(until)) {
+		for key, hold := range records {
+			if key.endpoint.Generation <= retiredThrough || (!hold.expires.IsZero() && !now.Before(hold.expires)) {
 				delete(records, key)
 			}
 		}
@@ -128,15 +128,28 @@ func (holds creationHolds) excluded(key resourceKey) []netip.Addr {
 	return excluded
 }
 
-func (holds creationHolds) record(key resourceKey, router netip.Addr, now time.Time, duration time.Duration) {
+func (holds creationHolds) record(key resourceKey, router netip.Addr, now time.Time, requested time.Duration, failure error) (string, time.Duration) {
 	if holds[router] == nil {
-		holds[router] = make(map[resourceKey]time.Time)
+		holds[router] = make(map[resourceKey]creationHold)
 	}
-	var until time.Time
-	if duration > 0 {
-		until = now.Add(duration)
+	duration := requested
+	if mapping, ok := errors.AsType[*UnconfirmedMapping](failure); ok {
+		if mapping.Lifetime == 0 {
+			holds[router][key] = creationHold{checkAbsent: mapping.CheckAbsent, checkAfter: now.Add(requested)}
+			if mapping.Evidence == FailedMappingRollback {
+				return "lease-permanent-rollback-failed", 0
+			}
+			return "lease-permanent-unconfirmed", 0
+		}
+		duration = mapping.Lifetime
+		// A matching entry may predate an unacknowledged write. Only a
+		// positively attributed rule can establish a shorter actual term.
+		if mapping.Evidence == UnattributedEntry {
+			duration = max(requested, duration)
+		}
 	}
-	holds[router][key] = until
+	holds[router][key] = creationHold{expires: now.Add(duration)}
+	return "lease-creation-unconfirmed", duration
 }
 
 func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (creationTarget, []netip.Addr) {
@@ -223,16 +236,7 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 		event.Kind = "lease-creation-deferred"
 	}
 	if uncertain && !a.closed && key.endpoint.Generation > a.retiredThrough {
-		duration := r.request.Lifetime
-		if mapping, ok := errors.AsType[*UnconfirmedMapping](err); ok {
-			duration = mapping.Lifetime
-		}
-		a.holds.record(key, candidate.router, now, duration)
-		event.Kind = "lease-creation-unconfirmed"
-		event.CreationHold = duration
-		if duration == 0 {
-			event.Kind = "lease-permanent-rollback-failed"
-		}
+		event.Kind, event.CreationHold = a.holds.record(key, candidate.router, now, r.request.Lifetime, err)
 	}
 	// Do not spin on a canceled probe. The maintenance tick will pick it
 	// up if demand survives. An independent fallback need not wait for it.

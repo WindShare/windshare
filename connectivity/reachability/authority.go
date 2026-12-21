@@ -3,6 +3,7 @@ package reachability
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -254,11 +255,21 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		return false
 	}
 	r.graceUntil = time.Time{}
-	target, excluded := a.operationDue(key, r, now)
-	gateway := target.gateway
-	if ctx.Err() != nil || gateway == nil {
+	if ctx.Err() != nil {
 		a.mu.Unlock()
 		return false
+	}
+	target, excluded := a.operationDue(key, r, now)
+	gateway := target.gateway
+	var check MappingCheck
+	var router netip.Addr
+	if gateway == nil {
+		// A readback must never displace a renewal or an independent fallback.
+		router, check = a.holds.nextCheck(key, r, now)
+		if check == nil {
+			a.mu.Unlock()
+			return false
+		}
 	}
 	r.operationUntil = minTime(a.demandUntil(key, now, r.gateway != nil), now.Add(a.config.OperationTimeout))
 	if r.term.unconfirmed > 0 {
@@ -272,6 +283,11 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	r.cancel = cancel
 	result := gatewayResult{gateway: gateway, oldGateway: r.gateway, oldLease: r.lease}
 	a.mu.Unlock()
+	if check != nil {
+		absent, err := check(operation)
+		cancel()
+		return a.finishMappingCheck(key, r, router, absent, err)
+	}
 
 	result.issued = a.config.Now()
 	switch {

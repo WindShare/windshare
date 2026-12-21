@@ -207,8 +207,8 @@ func TestDeferredGroupsResumeOnSeparateExpirations(t *testing.T) {
 	a.Reconcile(t.Context(), nil)
 	now = now.Add(DefaultHeadStart)
 	key := resourceKey{endpoint: d.Endpoint, scope: d.Scope}
-	a.holds.record(key, first, now, time.Second)
-	a.holds.record(key, second, now, 2*time.Second)
+	a.holds.record(key, first, now, time.Second, ErrCreationUnconfirmed)
+	a.holds.record(key, second, now, 2*time.Second, ErrCreationUnconfirmed)
 	step := func(want ...netip.Addr) {
 		t.Helper()
 		if a.Reconcile(t.Context(), nil).FallbackPending || g.creates != 0 || !slices.Equal(g.probed, want) {

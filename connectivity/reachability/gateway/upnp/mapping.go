@@ -22,10 +22,13 @@ func unconfirmedCreation(cause error) (r.Lease, installFallback, error) {
 }
 
 // Cleanup must outlive the demand that authorized creation.
-func (u *Client) deleteInvalidLease(ctx context.Context, request r.Request, lease r.Lease) error {
+func (u *Client) deleteInvalidLease(ctx context.Context, request r.Request, lease r.Lease) (absent bool, err error) {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.DefaultOperationTimeout)
 	defer cancel()
-	return u.Delete(cleanup, request, lease)
+	// The rule can disappear before rollback. Preserve the SOAP fault for
+	// diagnostics even when it proves that cleanup has already succeeded.
+	err = u.Delete(cleanup, request, lease)
+	return err == nil || confirmsNoMapping("DeletePortMapping", err), err
 }
 
 func (u *Client) install(ctx context.Context, request r.Request, external netip.Addr) (r.Lease, installFallback, error) {
@@ -106,24 +109,29 @@ func compareMappingTarget(local netip.AddrPort, entry map[string]string) mapping
 	return targetMatch
 }
 
-type mappingDuration uint8
+type lifetimeKind uint8
 
 const (
-	durationUnknown mappingDuration = iota
-	durationAllowed
-	durationOutOfBounds
+	lifetimeUnknown lifetimeKind = iota
+	lifetimeFinite
+	lifetimePermanent
 )
 
-func classifyMappingDuration(raw string, limit time.Duration) (time.Duration, mappingDuration) {
+type mappingLifetime struct {
+	kind     lifetimeKind
+	duration time.Duration
+}
+
+func readMappingLifetime(raw string) mappingLifetime {
 	seconds, err := strconv.ParseUint(raw, 10, 32)
-	if err != nil {
-		return 0, durationUnknown
+	switch {
+	case err != nil:
+		return mappingLifetime{}
+	case seconds == 0:
+		return mappingLifetime{kind: lifetimePermanent}
+	default:
+		return mappingLifetime{kind: lifetimeFinite, duration: time.Duration(seconds) * time.Second}
 	}
-	lifetime := time.Duration(seconds) * time.Second
-	if lifetime == 0 || lifetime > limit {
-		return lifetime, durationOutOfBounds
-	}
-	return lifetime, durationAllowed
 }
 
 type mappingDecision uint8
@@ -137,48 +145,42 @@ const (
 
 type mappingAssessment struct {
 	decision            mappingDecision
-	lifetime            time.Duration
-	durationKnown       bool
+	lifetime            mappingLifetime
 	observedDescription string
 }
 
 func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Duration, entry map[string]string) mappingAssessment {
 	target := compareMappingTarget(w.endpoint.Local, entry)
-	if target == targetConflict {
-		return mappingAssessment{decision: rejectMapping}
-	}
 	description := entry["NewPortMappingDescription"]
 	currentMarker := description != "" && description == w.issuedMarker
-	confirmedTarget := w.err == nil && target == targetMatch
-	lifetime, duration := classifyMappingDuration(entry["NewLeaseDuration"], limit)
-	if target == targetMatch && entry["NewEnabled"] == "1" && duration == durationAllowed {
-		// Omitted or rewritten descriptions allow an acknowledged lease, but
-		// cannot reconcile an unacknowledged create or renewal.
-		if confirmedTarget || currentMarker {
-			return mappingAssessment{
-				decision:            publishMapping,
-				lifetime:            lifetime,
-				durationKnown:       true,
-				observedDescription: description,
-			}
-		}
-		// Retaining an unchanged gateway description (including omitted or
-		// rewritten ones) avoids revoking an active lease when only the
-		// renewal acknowledgement is ambiguous.
-		if renewing && (description == previous.observedDescription || (description != "" && description == previous.issuedMarker)) {
-			return mappingAssessment{decision: retainPreviousLease}
-		}
+	// Another listener's lifetime cannot establish how long our write may survive.
+	// Incomplete targets need the fresh marker to link the observation to this write.
+	if target == targetConflict || (target == targetIncomplete && !currentMarker) {
 		return mappingAssessment{decision: rejectMapping}
 	}
 
-	// DeletePortMapping cannot check a marker. An unacknowledged write or
-	// incomplete target requires the current marker; an acknowledged write
-	// matching our exclusive local endpoint also revokes omitted descriptions
-	// or out-of-bounds durations (such as permanent leases) to protect crash TTL.
-	if currentMarker || (confirmedTarget && (description == "" || duration == durationOutOfBounds)) {
-		return mappingAssessment{decision: revokeInvalidMapping, lifetime: lifetime, durationKnown: duration != durationUnknown}
+	lifetime := readMappingLifetime(entry["NewLeaseDuration"])
+	result := mappingAssessment{decision: rejectMapping, lifetime: lifetime}
+	confirmedTarget := w.err == nil && target == targetMatch
+	if target == targetMatch && entry["NewEnabled"] == "1" && lifetime.kind == lifetimeFinite && lifetime.duration <= limit {
+		switch {
+		case confirmedTarget || currentMarker:
+			result.decision = publishMapping
+			result.observedDescription = description
+		case renewing && (description == previous.observedDescription || (description != "" && description == previous.issuedMarker)):
+			// An unchanged echo can preserve the previous term, never extend it.
+			result.decision = retainPreviousLease
+		}
+		return result
 	}
-	return mappingAssessment{decision: rejectMapping}
+
+	// DeletePortMapping cannot check a marker. An acknowledged write to our
+	// exclusive listener can also revoke an overlong lease to protect crash TTL.
+	outOfBounds := lifetime.kind == lifetimePermanent || lifetime.duration > limit
+	if currentMarker || (confirmedTarget && (description == "" || outOfBounds)) {
+		result.decision = revokeInvalidMapping
+	}
+	return result
 }
 
 func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.Lease, write mappingWrite) (r.Lease, installFallback, error) {
@@ -200,33 +202,30 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 		// An unreadable entry permits rollback of an acknowledged create.
 		// Only a confirmed deletion makes a later retry safe.
 		lease.Token = write.mappingToken
-		if deleteErr := u.deleteInvalidLease(ctx, request, lease); deleteErr != nil {
-			return unconfirmedCreation(errors.Join(err, errInvalidLease, deleteErr))
+		absent, deleteErr := u.deleteInvalidLease(ctx, request, lease)
+		cause := errors.Join(err, errInvalidLease, deleteErr)
+		if !absent {
+			return unconfirmedCreation(cause)
 		}
-		return r.Lease{}, noInstallFallback, errors.Join(err, errInvalidLease)
+		return r.Lease{}, noInstallFallback, cause
 	}
 	result := write.assess(previous, renewing, request.Lifetime, entry)
 	switch result.decision {
 	case publishMapping:
 		write.observedDescription = result.observedDescription
 		lease.Token = write.mappingToken
-		lease.Lifetime = result.lifetime
+		lease.Lifetime = result.lifetime.duration
 		return lease, noInstallFallback, nil
 	case revokeInvalidMapping:
 		lease.Token = write.mappingToken
 		u.trace(request, "upnp-invalid-mapping-rollback", r.ErrInvalidResponse)
-		deleteErr := u.deleteInvalidLease(ctx, request, lease)
-		if acknowledgedCreate && deleteErr == nil {
-			return r.Lease{}, tryNextService, errInvalidLease
-		}
+		absent, deleteErr := u.deleteInvalidLease(ctx, request, lease)
 		cause := errors.Join(write.err, errInvalidLease, deleteErr)
-		if deleteErr != nil && result.durationKnown {
-			// A router that ignored the requested lifetime may even have
-			// installed a permanent rule. A failed delete cannot shorten it.
-			return r.Lease{}, noInstallFallback, &r.UnconfirmedMapping{Lifetime: result.lifetime, Cause: cause}
+		if !absent {
+			return u.unresolvedMapping(request, write.port, result, cause)
 		}
-		if deleteErr != nil {
-			return unconfirmedCreation(cause)
+		if acknowledgedCreate {
+			return r.Lease{}, tryNextService, cause
 		}
 		return r.Lease{}, noInstallFallback, cause
 	case retainPreviousLease:
@@ -241,7 +240,33 @@ func (u *Client) confirmMapping(ctx context.Context, request r.Request, lease r.
 	}
 	u.trace(request, "upnp-mapping-ownership-unconfirmed", err)
 	if renewing {
-		return r.Lease{}, noInstallFallback, errors.Join(err, r.ErrLeaseLost)
+		err = errors.Join(err, r.ErrLeaseLost)
 	}
-	return unconfirmedCreation(err)
+	return u.unresolvedMapping(request, write.port, result, err)
+}
+
+// A rejected claim and a failed rollback both leave a possible rule behind.
+// Neither grants a lease or permission to delete on a later pass.
+func (u *Client) unresolvedMapping(request r.Request, port uint16, result mappingAssessment, cause error) (r.Lease, installFallback, error) {
+	lifetime := result.lifetime
+	if lifetime.kind == lifetimeUnknown {
+		return unconfirmedCreation(cause)
+	}
+	evidence := &r.UnconfirmedMapping{Lifetime: lifetime.duration, Cause: cause}
+	if result.decision == revokeInvalidMapping {
+		evidence.Evidence = r.FailedMappingRollback
+	}
+	if lifetime.kind == lifetimePermanent {
+		// Snapshot the selected WAN service and actual external port, even if
+		// discovery later prefers a sibling or the original demand ends.
+		client := Client{Service: u.Service, HTTP: u.HTTP}
+		evidence.CheckAbsent = func(ctx context.Context) (bool, error) {
+			_, err := client.call(ctx, request, "GetSpecificPortMappingEntry", portArgs(request, port))
+			if confirmsMappingAbsent(err) {
+				return true, nil
+			}
+			return false, err
+		}
+	}
+	return r.Lease{}, noInstallFallback, evidence
 }

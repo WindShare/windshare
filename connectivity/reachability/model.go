@@ -69,12 +69,27 @@ type Lease struct {
 	ServerRestarted bool
 }
 
-// UnconfirmedMapping preserves a gateway-reported duration when cleanup
-// failed. Zero denotes an explicitly permanent mapping. A lost reply without
-// duration evidence uses ErrCreationUnconfirmed alone.
+// MappingCheck can only query the original mapping. Only (true, nil)
+// proves absence. An unreadable entry never permits another write.
+type MappingCheck func(context.Context) (absent bool, err error)
+
+// MappingEvidence distinguishes a matching entry that might predate our
+// write from a rule linked to the write by an acknowledgement or fresh marker.
+type MappingEvidence uint8
+
+const (
+	UnattributedEntry MappingEvidence = iota
+	FailedMappingRollback
+)
+
+// UnconfirmedMapping records a related rule after a rejected claim or a
+// failed rollback. Zero denotes an explicitly permanent rule. Unknown
+// lifetimes use ErrCreationUnconfirmed alone.
 type UnconfirmedMapping struct {
-	Lifetime time.Duration
-	Cause    error
+	Evidence    MappingEvidence
+	Lifetime    time.Duration
+	CheckAbsent MappingCheck
+	Cause       error
 }
 
 func (e *UnconfirmedMapping) Error() string {
