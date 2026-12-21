@@ -6,6 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -98,6 +101,82 @@ func TestUPnPCreationCancellationWithSurvivingDemand(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestUnconfirmedUPnPWritesSaturateOnlyTheirOwnEgress(t *testing.T) {
+	var firstWrites, secondWrites atomic.Int32
+	first := &Client{Service: service(WANIPv2), HTTP: func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.Header.Get("SOAPAction"), "AddAnyPortMapping") {
+			firstWrites.Add(1)
+			return nil, io.ErrUnexpectedEOF
+		}
+		return successfulMapping(req), nil
+	}}
+	second := &Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.Header.Get("SOAPAction"), "AddPortMapping") {
+			secondWrites.Add(1)
+		}
+		return successfulMapping(req), nil
+	}}
+	second.Service.Egress = "8"
+
+	now := time.Unix(1000, 0)
+	gateways := []r.Gateway{first, second}
+	a := r.New(r.Config{Gateways: gateways, Now: func() time.Time { return now }})
+	defer a.Close(t.Context())
+	demand := func(id string, endpoint r.Endpoint) {
+		t.Helper()
+		if err := a.SetDemand(r.Demand{ID: id, Endpoint: endpoint, Content: true, Until: now.Add(r.DefaultDemandTTL)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step := func(delta time.Duration) {
+		t.Helper()
+		now = now.Add(delta)
+		for range gateways {
+			if !a.Reconcile(t.Context(), nil).FallbackPending {
+				return
+			}
+		}
+		t.Fatal("fallback still pending after both gateways")
+	}
+
+	// Releasing each batch frees active sockets while their uncertain writes
+	// still count against the router. Reserve the base port for a fresh demand.
+	const batchSize = 8
+	primary := request().Endpoint
+	primary.Local = netip.MustParseAddrPort("192.168.1.5:4000")
+	for start := 0; start < r.DefaultCapacity; start += batchSize {
+		size := min(batchSize, r.DefaultCapacity-start)
+		for i := range size {
+			ep := primary
+			ep.Local = netip.AddrPortFrom(primary.Local.Addr(), primary.Local.Port()+uint16(start+i+1))
+			demand(strconv.Itoa(i), ep)
+		}
+		step(0)
+		step(r.DefaultHeadStart)
+		if got := int(firstWrites.Load()); got != start+size {
+			t.Fatalf("unconfirmed writes = %d, want %d", got, start+size)
+		}
+		for i := range size {
+			a.Withdraw(strconv.Itoa(i))
+		}
+		step(0)
+		step(r.DefaultGrace)
+	}
+
+	// A fresh port must still be blocked on the saturated route, even as the
+	// other interface reaches its own gateway at the same address.
+	other := request().Endpoint
+	other.Egress = second.Service.Egress
+	demand("saturated", primary)
+	demand("independent", other)
+	step(0)
+	step(r.DefaultHeadStart)
+	facts := a.Facts()
+	if firstWrites.Load() != r.DefaultCapacity || secondWrites.Load() != 1 || len(facts) != 1 || facts[0].Endpoint != other {
+		t.Fatalf("first writes=%d second writes=%d facts=%v", firstWrites.Load(), secondWrites.Load(), facts)
 	}
 }
 
