@@ -86,7 +86,7 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 	if err == nil {
 		err = settled.Err
 	}
-	result.RevocationPending = settled.Value.RevocationPending
+	result.Revocations = settled.Value.Revocations
 	if err == nil {
 		result.RelayURL, result.RelaySaved = settled.Value.RelayURL, input.Action != relaysetup.AbandonInstallation
 		return result, nil

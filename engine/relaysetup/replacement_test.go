@@ -62,7 +62,7 @@ func TestKeyReplacementUsesDisplayedRelayAfterRemoval(t *testing.T) {
 	}
 	input.Installation = after
 	result, err := service.Run(t.Context(), input, nil)
-	if err != nil || result.RevocationPending || probes != 1 || cancels != 1 || len(store.saved.Profiles) != 1 || len(store.saved.revocations) != 0 {
+	if err != nil || result.Revocations != RevocationClear || probes != 1 || cancels != 1 || len(store.saved.Profiles) != 1 || len(store.saved.revocations) != 0 {
 		t.Fatalf("replacement after removal: probes=%d cancels=%d err=%v", probes, cancels, err)
 	}
 }

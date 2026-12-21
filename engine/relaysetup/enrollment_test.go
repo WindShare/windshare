@@ -48,7 +48,7 @@ func TestApprovalLimitKeepsPollingTheSamePairing(t *testing.T) {
 				return nil, nil
 			}
 		})})
-	result, err := service.finishApproval(t.Context(), pending, func(event Progress) {
+	result, err := service.finishApproval(t.Context(), pending, nil, func(event Progress) {
 		if event.ApprovalLimitNotice != "" {
 			if event.EnrollmentID != pending.Enrollment.ID {
 				t.Fatal("pairing changed while awaiting approval")

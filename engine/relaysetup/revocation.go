@@ -40,13 +40,13 @@ func (work revocation) valid() bool {
 		(relayprofile.Candidate{PublicURL: work.RelayURL}).Validate() == nil
 }
 
-func (snapshot Snapshot) hasRevocation(address string) bool {
+func (snapshot Snapshot) revocationStatus(address string) RevocationStatus {
 	for _, work := range snapshot.revocations {
 		if sameRelay(work.RelayURL, address) {
-			return true
+			return RevocationDue
 		}
 	}
-	return false
+	return RevocationClear
 }
 
 func (snapshot *Snapshot) trackRevocation(work revocation) {
@@ -98,7 +98,9 @@ func (run *Service) notifyCancellation(ctx context.Context, work revocation) err
 	return nil
 }
 
-func (run *Service) revoke(ctx context.Context, work revocation) error {
+type cancellationSender func(context.Context, revocation) error
+
+func (run *Service) revoke(ctx context.Context, work revocation, notify cancellationSender) error {
 	store := run.dependencies.Store
 	err := store.WithRevocation(ctx, work.KeyDigest, func() error {
 		// Discovery and earlier cleanups may have raced a full import. Check
@@ -119,7 +121,7 @@ func (run *Service) revoke(ctx context.Context, work revocation) error {
 		if err != nil || !send {
 			return err
 		}
-		if err := run.notifyCancellation(ctx, work); err != nil {
+		if err := notify(ctx, work); err != nil {
 			return err
 		}
 		_, err = store.Update(ctx, func(current *Snapshot) error {
@@ -137,4 +139,103 @@ func (run *Service) revoke(ctx context.Context, work revocation) error {
 		return fmt.Errorf("%w: %w", ErrRevocationPending, err)
 	}
 	return nil
+}
+
+// An installed credential can still occupy the last device slot after the
+// client lost its acknowledgement. Only the issuing console can release it.
+type slotRelease struct {
+	cancel      context.CancelFunc
+	dispatching <-chan struct{}
+	available   <-chan bool
+	done        <-chan RevocationStatus
+}
+
+func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Request, console string) *slotRelease {
+	var current, previous []revocation
+	for _, work := range saved.revocations {
+		if !sameRelay(request.URL, work.RelayURL) {
+			continue
+		}
+		if sameRelay(console, work.ConsoleURL) {
+			current = append(current, work)
+		} else {
+			previous = append(previous, work)
+		}
+	}
+	if len(current)+len(previous) == 0 {
+		return nil
+	}
+
+	cleanup, cancel := context.WithTimeout(ctx, cleanupTimeout)
+	dispatching := make(chan struct{})
+	available := make(chan bool, 1)
+	done := make(chan RevocationStatus, 1)
+	go func() {
+		defer cancel()
+		status := RevocationClear
+		var started bool
+		notify := func(ctx context.Context, work revocation) error {
+			if !started {
+				close(dispatching)
+				started = true
+			}
+			return run.notifyCancellation(ctx, work)
+		}
+		retry := func(work revocation) bool {
+			if cleanup.Err() != nil || run.retryReceipt(cleanup, request, work, notify) != nil {
+				status = RevocationDeferred
+				return false
+			}
+			return true
+		}
+		// Give the active console first use of the shared time budget.
+		// A stale destination must never delay a capacity decision.
+		var notified bool
+		for _, work := range current {
+			if retry(work) && !notified {
+				available <- true
+				notified = true
+			}
+		}
+		close(available)
+		for _, work := range previous {
+			retry(work)
+		}
+		done <- status
+	}()
+	return &slotRelease{cancel: cancel, dispatching: dispatching, available: available, done: done}
+}
+
+// Approval reserves no device slot. Only the console can decide whether a
+// successful revocation satisfies the node or account limit. Retry at most once.
+func (release *slotRelease) retryActivation(ctx context.Context, err error) bool {
+	if release == nil || release.available == nil {
+		return false
+	}
+	if !errors.Is(err, ErrCredentialCapacity) && !errors.Is(err, ErrAccountCredentialCapacity) {
+		return false
+	}
+	select {
+	case freed := <-release.available:
+		release.available = nil
+		return freed && ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// Join even on cancellation so a superseded setup cannot outlive its owner.
+func (release *slotRelease) stop() RevocationStatus {
+	if release == nil {
+		return RevocationClear
+	}
+	// A fast approval can finish while the worker is still reserving
+	// the old key locally. Let it reach dispatch, never wait for a reply.
+	select {
+	case status := <-release.done:
+		return status
+	case <-release.dispatching:
+		release.cancel()
+		return <-release.done
+	}
 }

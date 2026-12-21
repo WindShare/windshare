@@ -66,7 +66,7 @@ func TestWindowsManualReplacementFollowsSettingsPublication(t *testing.T) {
 				}
 				return
 			}
-			if saveErr != nil || !result.RevocationPending || loaded.HasPendingInstallation(input.URL) || !revoking {
+			if saveErr != nil || result.Revocations != RevocationDeferred || loaded.HasPendingInstallation(input.URL) || !revoking {
 				t.Fatalf("published replacement must not offer the old claim: %v", saveErr)
 			}
 			for _, profile := range loaded.Profiles {

@@ -197,7 +197,11 @@ func TestSavingRelayDoesNotWaitForOldRevocations(t *testing.T) {
 		}
 	}
 	app.deps.setup = func(_ context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
-		return SetupResult{RelayURL: input.RelayURL, RelaySaved: true, RevocationPending: input.ID == "first"}, nil
+		result := SetupResult{RelayURL: input.RelayURL, RelaySaved: true}
+		if input.ID == "first" {
+			result.Revocations = relaysetup.RevocationDue
+		}
+		return result, nil
 	}
 	submitPairing(t, app, SetupInput{ID: "first", RelayURL: "https://first.example", RelayOperation: relaysetup.AddProfile})
 	select {

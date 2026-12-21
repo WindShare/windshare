@@ -277,7 +277,7 @@ func TestOwnerClaimAndLoginLookupAreIndependent(t *testing.T) {
 					}
 					return response(200, credentialResponse{ID: "id", AccessKey: "owner", Role: relayprofile.Owner})
 				})})
-			result, err := service.finishApproval(ctx, pending, func(p Progress) {
+			result, err := service.finishApproval(ctx, pending, nil, func(p Progress) {
 				if p.Approval == nil {
 					return
 				}

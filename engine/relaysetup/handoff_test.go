@@ -102,7 +102,7 @@ func TestInterruptionDuringClaimHandoff(t *testing.T) {
 					return nil, nil
 				}
 			})})
-			_, err := service.finishApproval(ctx, pending, func(p Progress) {
+			_, err := service.finishApproval(ctx, pending, nil, func(p Progress) {
 				if p.Approval != nil {
 					guest = p.Approval.ConnectAsGuest
 				}

@@ -201,7 +201,7 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 	}
 	if setupErr != nil {
 		code := app.writeRelaySetupFailure(setupErr)
-		if receipt.RevocationPending && !errors.Is(setupErr, relaysetup.ErrRevocationPending) {
+		if receipt.Revocations != relaysetup.RevocationClear && !errors.Is(setupErr, relaysetup.ErrRevocationPending) {
 			app.writeCleanupHint(setup.request.URL)
 		}
 		// A concrete input error takes precedence over cancellation: retrying
@@ -293,7 +293,7 @@ func (app *App) writeRelaySetupReceipt(receipt relaysetup.Result) int {
 		mode = relayconfig.Selected
 	}
 	app.writeCompleteLine("Relay saved: %s (%s)", receipt.RelayURL, relayEnabledLabel(receipt.Enabled))
-	if receipt.RevocationPending {
+	if receipt.Revocations != relaysetup.RevocationClear {
 		app.writeCleanupHint(receipt.RelayURL)
 	}
 	front := receipt.FrontURL

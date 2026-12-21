@@ -26,11 +26,11 @@ type SetupInput struct {
 }
 
 type SetupResult struct {
-	RevocationPending bool
-	FrontendSaved     bool
-	RelayURL          string
-	RelaySaved        bool
-	RelayRemoved      bool
+	Revocations   relaysetup.RevocationStatus
+	FrontendSaved bool
+	RelayURL      string
+	RelaySaved    bool
+	RelayRemoved  bool
 }
 
 func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
@@ -291,7 +291,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	}
 	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.RelayRemoved = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.RelayRemoved
 	a.setup.RelayURL = result.RelayURL
-	a.setup.RevocationPending = result.RevocationPending
+	a.setup.RevocationPending = result.Revocations != relaysetup.RevocationClear
 	// A late cancellation cannot roll back a committed local change.
 	committed := err == nil && result.RelaySaved
 	cancelled := a.setup.State == "cancelling" || a.closing
@@ -319,7 +319,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		a.setup.State = "finished"
 	}
 	a.logSetupResult("host.setup_completed")
-	if committed && result.RevocationPending && !a.closing {
+	if committed && result.Revocations == relaysetup.RevocationDue && !a.closing {
 		// The local profile is usable now. A one-shot retry belongs to the
 		// application lifetime and must never occupy the next setup slot.
 		a.work.Go(func() { a.finishRelayRevocations(input.ID, result.RelayURL) })

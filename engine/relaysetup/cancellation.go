@@ -44,7 +44,7 @@ func (run *Service) abandon(ctx context.Context, pending *installationRecord) er
 	}
 	run.dependencies.Log.Info("relay_installation_abandoned", "operation_id", pending.OperationID, "generation", pending.Generation)
 	if work, ok := saved.revocations[pending.OperationID]; ok {
-		return run.revoke(ctx, work)
+		return run.revoke(ctx, work, run.notifyCancellation)
 	}
 	return nil
 }
@@ -63,16 +63,22 @@ func (run *Service) cleanup(ctx context.Context, saved Snapshot, request Request
 		if !sameRelay(request.URL, work.RelayURL) {
 			continue
 		}
-		if err := request.checkSavedConsole(work.claimAuthority); err != nil {
-			failures = append(failures, errors.Join(ErrRevocationPending, err))
-			continue
-		}
-		if err := run.revoke(ctx, work); err != nil {
-			run.dependencies.Log.Warn("relay_cleanup_deferred", "operation_id", work.OperationID, "reason", err)
+		if err := run.retryReceipt(ctx, request, work, run.notifyCancellation); err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func (run *Service) retryReceipt(ctx context.Context, request Request, work revocation, notify cancellationSender) error {
+	if err := request.checkSavedConsole(work.claimAuthority); err != nil {
+		return errors.Join(ErrRevocationPending, err)
+	}
+	err := run.revoke(ctx, work, notify)
+	if err != nil {
+		run.dependencies.Log.Warn("relay_cleanup_deferred", "operation_id", work.OperationID, "reason", err)
+	}
+	return err
 }
 
 func (service *Service) records(address string) (Snapshot, error) {

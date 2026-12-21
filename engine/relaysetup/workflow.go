@@ -76,7 +76,11 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 	if request.Installation.Action == AbandonInstallation {
 		cleanup, cancel := context.WithTimeout(ctx, cleanupTimeout)
 		defer cancel()
-		return Result{RelayURL: request.URL, RevocationPending: saved.hasRevocation(request.URL)}, run.abandon(cleanup, pending)
+		result := Result{RelayURL: request.URL}
+		if saved.revocationStatus(request.URL) != RevocationClear {
+			result.Revocations = RevocationDeferred
+		}
+		return result, run.abandon(cleanup, pending)
 	}
 	if request.AccessKey != "" {
 		return run.install(ctx, saved, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)
@@ -190,45 +194,52 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	if err := run.authorizeConsole(ctx, saved, pending, request); err != nil {
 		return Result{}, err
 	}
-	// Keep the interrupted installation until the replacement destination
-	// is accepted. Never adopt a concurrent import as the new baseline.
-	if request.Installation.Action == RestartInstallation {
-		previous := saved.installationFor(request.URL)
-		updated, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-			if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
-				return ErrSettingsChanged
-			}
-			return current.retire(previous)
-		})
-		if err != nil {
-			return Result{}, err
-		}
-		saved = updated
-	}
-	revocationPending := run.retryRevocations(ctx, saved, request) != nil
-	result, err := run.enrollIfCurrent(ctx, pending, progress)
-	if errors.Is(err, errGuestSelected) {
-		result, err = run.installGuest(ctx, saved, pending.RelayURL)
-		run.dependencies.Log.Info("relay_guest_switch", "operation_id", pending.OperationID,
-			"enrollment_id", pending.Enrollment.ID, "settings_changed", errors.Is(err, ErrSettingsChanged), "error", err)
-		if err == nil {
-			return result, nil
-		}
-	}
-	result.RevocationPending = revocationPending
-	return result, err
-}
-
-func (run *Service) enrollIfCurrent(ctx context.Context, pending *browserPairing, progress func(Progress)) (Result, error) {
-	current, err := run.dependencies.Store.Load()
+	current, err := run.prepareEnrollment(ctx, saved, request, pending)
 	if err != nil {
 		return Result{}, err
 	}
-	if pending.RelayRevision != current.relayRevision(pending.RelayURL) {
+	if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
 		return Result{}, ErrSettingsChanged
 	}
 	if current.HasPendingInstallation(pending.RelayURL) {
 		return Result{}, ErrSetupSuperseded
 	}
-	return run.enroll(ctx, pending, progress)
+
+	// A retired key can occupy the last device slot. Give revocation the
+	// browser approval window, without making it a prerequisite for pairing.
+	cleanup := run.releaseSlots(ctx, current, request, pending.ConsoleURL)
+	result, err := run.enroll(ctx, pending, cleanup, progress)
+	status := cleanup.stop()
+	if errors.Is(err, errGuestSelected) {
+		result, err = run.installGuest(ctx, current, pending.RelayURL)
+		run.dependencies.Log.Info("relay_guest_switch", "operation_id", pending.OperationID,
+			"enrollment_id", pending.Enrollment.ID, "settings_changed", errors.Is(err, ErrSettingsChanged), "error", err)
+	}
+	if status == RevocationDeferred {
+		result.Revocations = status
+	}
+	return result, err
+}
+
+func (run *Service) prepareEnrollment(ctx context.Context, saved Snapshot, request Request, pending *browserPairing) (Snapshot, error) {
+	if request.Installation.Action != RestartInstallation && saved.revocationStatus(request.URL) == RevocationClear {
+		return run.dependencies.Store.Load()
+	}
+	// An import during discovery may have adopted a retired key. Discard
+	// obsolete receipts locally even when the import supersedes this pairing.
+	return run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+		for id, work := range current.revocations {
+			if sameRelay(work.RelayURL, request.URL) && work.inUse(*current) {
+				delete(current.revocations, id)
+			}
+		}
+		if request.Installation.Action != RestartInstallation {
+			return nil
+		}
+		// Keep the installation until the replacement destination is accepted.
+		if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
+			return ErrSettingsChanged
+		}
+		return current.retire(saved.installationFor(request.URL))
+	})
 }

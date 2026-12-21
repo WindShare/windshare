@@ -144,7 +144,7 @@ func TestProxyOutageRecoversWithinEachPhase(t *testing.T) {
 				})
 				network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:8080"})
 				service := New(Dependencies{Store: store, Network: network})
-				result, err := service.finishApproval(t.Context(), pending, func(p Progress) {
+				result, err := service.finishApproval(t.Context(), pending, nil, func(p Progress) {
 					if p.PollingChange != "" {
 						changes = append(changes, p.PollingChange)
 					}

@@ -63,10 +63,20 @@ type Request struct {
 	Operation            Operation
 }
 
+// A completed cleanup attempt should leave a retry for the user, not
+// start another timeout in the caller that just completed the pairing.
+type RevocationStatus uint8
+
+const (
+	RevocationClear RevocationStatus = iota
+	RevocationDue
+	RevocationDeferred
+)
+
 type Result struct {
 	RelayURL, CredentialID, FrontURL string
 	ActiveRelays                     []string
-	RevocationPending                bool
+	Revocations                      RevocationStatus
 	Enabled, ConfiguredOnly          bool
 	ConsoleURL, OfferedFrontend      string
 }
@@ -153,9 +163,12 @@ func wait(ctx context.Context, duration time.Duration) error {
 // revocations before it exits. A live host can publish Commit immediately.
 func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
 	result, err := service.Commit(ctx, request, progress)
-	if err == nil && result.RevocationPending && request.Installation.Action != AbandonInstallation {
+	if err == nil && result.Revocations == RevocationDue {
 		saved, loadErr := service.records(request.URL)
-		result.RevocationPending = loadErr != nil || service.retryRevocations(ctx, saved, request) != nil
+		result.Revocations = RevocationClear
+		if loadErr != nil || service.retryRevocations(ctx, saved, request) != nil {
+			result.Revocations = RevocationDeferred
+		}
 	}
 	return result, err
 }

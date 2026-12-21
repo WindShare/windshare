@@ -74,7 +74,7 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 					store.saved = prior()
 					approval := approvalFixture(start)
 					approval.Enrollment.ExpiresAt = start.Add(13 * time.Second).UnixMilli()
-					_, err = service.finishApproval(ctx, approval, report)
+					_, err = service.finishApproval(ctx, approval, nil, report)
 				} else {
 					_, err = service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, report)
 				}
@@ -132,7 +132,7 @@ func TestApprovalRespectsLongServerBackoff(t *testing.T) {
 			return response(http.StatusOK, credentialResponse{ID: "credential", AccessKey: "paired"})
 		})
 		service := New(Dependencies{Store: store, Network: network})
-		_, err := service.finishApproval(t.Context(), pending, func(p Progress) {
+		_, err := service.finishApproval(t.Context(), pending, nil, func(p Progress) {
 			if p.PollingChange != "" {
 				t.Error("normal polling reported a network outage", p.PollingChange)
 			}
@@ -214,7 +214,7 @@ func TestApprovalCapsOversizedServerBackoff(t *testing.T) {
 					Network: network,
 					Log:     slog.New(slog.NewJSONHandler(&logs, nil)),
 				})
-				result, err := service.finishApproval(t.Context(), pending, func(p Progress) {
+				result, err := service.finishApproval(t.Context(), pending, nil, func(p Progress) {
 					if p.RetryAfter > 0 {
 						retryAfters = append(retryAfters, p.RetryAfter)
 					}
@@ -475,7 +475,7 @@ func TestPollingRecoversFromDNSNotFound(t *testing.T) {
 					network.proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:8080"})
 				}
 				service := New(Dependencies{Store: store, Network: network})
-				result, err := service.finishApproval(t.Context(), pending, nil)
+				result, err := service.finishApproval(t.Context(), pending, nil, nil)
 				if err != nil || result.CredentialID != "credential" || store.saved.onlyInstallation() != nil {
 					t.Fatalf("result=%+v err=%v pending=%+v", result, err, store.saved.onlyInstallation())
 				}

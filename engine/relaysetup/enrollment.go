@@ -36,14 +36,14 @@ var errGuestSelected = errors.New("guest access selected during approval")
 
 // Only /installed can activate a key. Losing an earlier step costs at most
 // another approval, so no browser codes or invitations need to survive exit.
-func (run *Service) enroll(ctx context.Context, pending *browserPairing, progress func(Progress)) (Result, error) {
+func (run *Service) enroll(ctx context.Context, pending *browserPairing, slots *slotRelease, progress func(Progress)) (Result, error) {
 	if err := run.requestEnrollment(ctx, pending); err != nil {
 		return Result{}, err
 	}
-	return run.finishApproval(ctx, pending, progress)
+	return run.finishApproval(ctx, pending, slots, progress)
 }
 
-func (run *Service) finishApproval(ctx context.Context, pending *browserPairing, progress func(Progress)) (Result, error) {
+func (run *Service) finishApproval(ctx context.Context, pending *browserPairing, slots *slotRelease, progress func(Progress)) (Result, error) {
 	claimed, err := run.awaitApproval(ctx, pending, progress)
 	if err != nil {
 		if errors.Is(err, ErrExpired) {
@@ -53,10 +53,10 @@ func (run *Service) finishApproval(ctx context.Context, pending *browserPairing,
 		}
 		return Result{}, err
 	}
-	return run.confirm(ctx, claimed, progress)
+	return run.confirm(ctx, claimed, slots, progress)
 }
 
-func (run *Service) confirm(ctx context.Context, pending *installationRecord, progress func(Progress)) (result Result, resultErr error) {
+func (run *Service) confirm(ctx context.Context, pending *installationRecord, slots *slotRelease, progress func(Progress)) (result Result, resultErr error) {
 	// After a lost reply the remote key may be live. Retry the idempotent
 	// acknowledgement on the next add, unless this intent was withdrawn.
 	defer func() {
@@ -85,7 +85,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, pr
 	var response struct{}
 	plan := pollPlan{phase: installationPoll, operationID: pending.OperationID, enrollmentID: pending.EnrollmentID,
 		deadline: run.dependencies.Now().Add(installationRecoveryWindow)}
-	err := run.poll(ctx, plan, progress, func(attempt context.Context) error {
+	activate := func(attempt context.Context) error {
 		current, err := run.dependencies.Store.Load()
 		if err != nil {
 			return err
@@ -96,6 +96,14 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, pr
 			return err
 		}
 		return run.post(attempt, pending.claimAuthority, "/installed", pending.claimant(pending.EnrollmentID), &response)
+	}
+	err := run.poll(ctx, plan, progress, func(attempt context.Context) error {
+		err := activate(attempt)
+		if !slots.retryActivation(attempt, err) {
+			return err
+		}
+		run.dependencies.Log.Info("relay_installation_retry_after_revocation", "operation_id", pending.OperationID, "reason", err)
+		return activate(attempt)
 	})
 	if err != nil {
 		return Result{}, err
