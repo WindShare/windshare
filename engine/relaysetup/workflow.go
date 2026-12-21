@@ -209,13 +209,13 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	// browser approval window, without making it a prerequisite for pairing.
 	cleanup := run.releaseSlots(ctx, current, request, pending.ConsoleURL)
 	result, err := run.enroll(ctx, pending, cleanup, progress)
-	status := cleanup.stop()
+	status := cleanup.finish()
 	if errors.Is(err, errGuestSelected) {
 		result, err = run.installGuest(ctx, current, pending.RelayURL)
 		run.dependencies.Log.Info("relay_guest_switch", "operation_id", pending.OperationID,
 			"enrollment_id", pending.Enrollment.ID, "settings_changed", errors.Is(err, ErrSettingsChanged), "error", err)
 	}
-	if status == RevocationDeferred {
+	if status != RevocationClear {
 		result.Revocations = status
 	}
 	return result, err

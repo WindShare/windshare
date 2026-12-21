@@ -136,7 +136,7 @@ func TestDesktopKeepsRevocationWarningAlongsideInterruptedReplacement(t *testing
 	app.work.Wait()
 	replacement := app.snapshot().Setup
 	if replacement.State != "failed" || replacement.Error == nil || replacement.Error.Code == "setup_revocation_pending" || !replacement.RevocationPending || replacement.InterruptedInstallation.Attempt == "" || replacement.InterruptedInstallation.Attempt == original || cancellations.Load() != 1 {
-		t.Fatalf("lost primary failure or previous cancellation: %+v", replacement)
+		t.Fatalf("lost primary failure or previous cancellation: state=%s error=%v pending=%t received=%d", replacement.State, replacement.Error, replacement.RevocationPending, cancellations.Load())
 	}
 
 	input.ID, input.Action = "stale", relaysetup.AbandonInstallation

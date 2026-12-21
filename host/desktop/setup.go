@@ -14,11 +14,12 @@ import (
 )
 
 type SetupInput struct {
-	confirmConsole relaysetup.ConfirmConsole
-	Anonymous      bool   `json:"anonymous,omitempty"`
-	ID             string `json:"id"`
-	RelayURL       string `json:"relay_url"`
-	FrontURL       string `json:"front_url"`
+	startRevocations func(relaysetup.RevocationWork)
+	confirmConsole   relaysetup.ConfirmConsole
+	Anonymous        bool   `json:"anonymous,omitempty"`
+	ID               string `json:"id"`
+	RelayURL         string `json:"relay_url"`
+	FrontURL         string `json:"front_url"`
 	relaysetup.InstallationDecision
 	AccessKey      string                      `json:"access_key,omitempty"`
 	RelayOperation relaysetup.Operation        `json:"relay_operation,omitempty"`
@@ -282,7 +283,28 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 
 func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	input.confirmConsole = a.requestConsoleConfirmation
+	var revocations <-chan relaysetup.RevocationStatus
+	input.startRevocations = func(work relaysetup.RevocationWork) {
+		done := make(chan relaysetup.RevocationStatus, 1)
+		revocations = done
+		a.work.Go(func() { done <- work(a.lifetime) })
+	}
 	result, err := a.deps.setup(ctx, input, a.reportSetupProgress)
+	// A browser approval may take longer than cleanup. Avoid flashing a
+	// pending warning when the retired credential has already been revoked.
+	select {
+	case result.Revocations = <-revocations:
+		revocations = nil
+	default:
+	}
+	a.publishSetupResult(input, result, err)
+	if revocations != nil {
+		// The next pairing can start while this receipt is still in flight.
+		a.settleRelayRevocations(input.ID, <-revocations == relaysetup.RevocationClear)
+	}
+}
+
+func (a *Application) publishSetupResult(input SetupInput, result SetupResult, err error) {
 	preferences, preferencesErr := a.deps.load()
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -336,10 +358,14 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 
 func (a *Application) finishRelayRevocations(id, address string) {
 	err := a.deps.retryRelayRevocations(a.lifetime, address)
+	a.settleRelayRevocations(id, err == nil)
+}
+
+func (a *Application) settleRelayRevocations(id string, cleared bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.deps.log("host.relay_revocations_settled", map[string]any{"setup_id": id, "pending": err != nil, "current": a.setup.ID == id})
-	if err == nil && a.setup.ID == id && !a.closing {
+	a.deps.log("host.relay_revocations_settled", map[string]any{"setup_id": id, "pending": !cleared, "current": a.setup.ID == id})
+	if cleared && a.setup.ID == id && !a.closing {
 		a.setup.RevocationPending = false
 		a.snapshotLocked()
 	}

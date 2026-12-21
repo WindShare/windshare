@@ -53,7 +53,14 @@ type Dependencies struct {
 	Diagnostics diagnostics.Sink
 }
 
+// RevocationWork is a single batch of already retired credentials. A live
+// application can own it through shutdown independently of the pairing task.
+type RevocationWork func(context.Context) RevocationStatus
+
 type Request struct {
+	// When provided, start the batch once on the application's lifetime
+	// and join it on shutdown. Standalone callers own only their setup task.
+	StartRevocations     func(RevocationWork)
 	Installation         InstallationDecision
 	TrustedConsoleOrigin string
 	ConfirmConsole       ConfirmConsole
@@ -63,13 +70,14 @@ type Request struct {
 	Operation            Operation
 }
 
-// A completed cleanup attempt should leave a retry for the user, not
-// start another timeout in the caller that just completed the pairing.
+// RevocationStatus distinguishes an unstarted retry from a batch already
+// owned by the application or deferred for an explicit user retry.
 type RevocationStatus uint8
 
 const (
 	RevocationClear RevocationStatus = iota
 	RevocationDue
+	RevocationRunning
 	RevocationDeferred
 )
 

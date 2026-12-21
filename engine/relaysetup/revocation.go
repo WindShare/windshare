@@ -144,10 +144,8 @@ func (run *Service) revoke(ctx context.Context, work revocation, notify cancella
 // An installed credential can still occupy the last device slot after the
 // client lost its acknowledgement. Only the issuing console can release it.
 type slotRelease struct {
-	cancel      context.CancelFunc
-	dispatching <-chan struct{}
-	available   <-chan bool
-	done        <-chan RevocationStatus
+	available <-chan bool
+	join      func() RevocationStatus
 }
 
 func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Request, console string) *slotRelease {
@@ -166,21 +164,11 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 		return nil
 	}
 
-	cleanup, cancel := context.WithTimeout(ctx, cleanupTimeout)
-	dispatching := make(chan struct{})
 	available := make(chan bool, 1)
-	done := make(chan RevocationStatus, 1)
-	go func() {
+	batch := func(parent context.Context, notify cancellationSender) RevocationStatus {
+		cleanup, cancel := context.WithTimeout(parent, cleanupTimeout)
 		defer cancel()
 		status := RevocationClear
-		var started bool
-		notify := func(ctx context.Context, work revocation) error {
-			if !started {
-				close(dispatching)
-				started = true
-			}
-			return run.notifyCancellation(ctx, work)
-		}
 		retry := func(work revocation) bool {
 			if cleanup.Err() != nil || run.retryReceipt(cleanup, request, work, notify) != nil {
 				status = RevocationDeferred
@@ -201,9 +189,42 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 		for _, work := range previous {
 			retry(work)
 		}
-		done <- status
+		return status
+	}
+	if request.StartRevocations != nil {
+		request.StartRevocations(func(lifetime context.Context) RevocationStatus {
+			return batch(lifetime, run.notifyCancellation)
+		})
+		return &slotRelease{available: available}
+	}
+
+	// A standalone command cannot leave a worker behind. Allow the local
+	// reservation to finish, then interrupt any network wait on exit. Only a
+	// confirmed response and receipt removal count as a successful revocation.
+	foreground, cancel := context.WithCancel(ctx)
+	reserved := make(chan struct{})
+	done := make(chan RevocationStatus, 1)
+	go func() {
+		defer cancel()
+		var started bool
+		done <- batch(foreground, func(ctx context.Context, work revocation) error {
+			if !started {
+				close(reserved)
+				started = true
+			}
+			return run.notifyCancellation(ctx, work)
+		})
 	}()
-	return &slotRelease{cancel: cancel, dispatching: dispatching, available: available, done: done}
+	join := func() RevocationStatus {
+		select {
+		case status := <-done:
+			return status
+		case <-reserved:
+			cancel()
+			return <-done
+		}
+	}
+	return &slotRelease{available: available, join: join}
 }
 
 // Approval reserves no device slot. Only the console can decide whether a
@@ -224,18 +245,12 @@ func (release *slotRelease) retryActivation(ctx context.Context, err error) bool
 	}
 }
 
-// Join even on cancellation so a superseded setup cannot outlive its owner.
-func (release *slotRelease) stop() RevocationStatus {
+func (release *slotRelease) finish() RevocationStatus {
 	if release == nil {
 		return RevocationClear
 	}
-	// A fast approval can finish while the worker is still reserving
-	// the old key locally. Let it reach dispatch, never wait for a reply.
-	select {
-	case status := <-release.done:
-		return status
-	case <-release.dispatching:
-		release.cancel()
-		return <-release.done
+	if release.join == nil {
+		return RevocationRunning
 	}
+	return release.join()
 }
