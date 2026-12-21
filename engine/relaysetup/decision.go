@@ -66,14 +66,14 @@ func (pending *installationRecord) attempt() string {
 
 // The profile revision fingerprints a saved key. Scope it to this claim so the
 // desktop never sees a reusable fingerprint or the settings import marker.
-func (pending *installationRecord) attemptAt(observed pairingRevision) string {
+func (pending *installationRecord) attemptAt(observed PairingRevision) string {
 	id := pending.attemptID()
 	tag := hmac.New(sha256.New, []byte(pending.ClaimSecret))
 	tag.Write([]byte(id + "\x00" + observed.ImportID + "\x00" + observed.Profile))
 	return id + revisionSeparator + encode(tag.Sum(nil))
 }
 
-func (pending *installationRecord) offer(observed pairingRevision, cause error) error {
+func (pending *installationRecord) offer(observed PairingRevision, cause error) error {
 	// A full import withdraws the original grant even for an identical profile.
 	if observed.ImportID != pending.RelayRevision.ImportID {
 		return cause

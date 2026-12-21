@@ -37,7 +37,7 @@ var (
 
 type Store interface {
 	Load() (Snapshot, error)
-	ImportID(context.Context) (string, error)
+	PairingRevision(context.Context, string) (PairingRevision, error)
 	WithRevocation(context.Context, string, func() error) error
 	Update(context.Context, func(*Snapshot) error) (Snapshot, error)
 }

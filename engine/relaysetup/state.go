@@ -34,8 +34,9 @@ type claimAuthority struct {
 	ClaimSecret           string            `json:"claim_secret"`
 }
 
-// Full imports replace the allowed set even when this profile is identical.
-type pairingRevision struct {
+// PairingRevision binds approval to one saved profile. A full import replaces
+// the allowed set even when that profile is identical.
+type PairingRevision struct {
 	ImportID string `json:"import_id,omitempty"`
 	Profile  string `json:"profile"`
 }
@@ -45,7 +46,7 @@ type installTarget struct {
 	Node            relayprofile.NodeIdentity    `json:"node,omitzero"`
 	PublicRelay     serviceauthority.PublicRelay `json:"public_relay,omitempty"`
 	ManagedTurn     bool                         `json:"managed_turn,omitempty"`
-	RelayRevision   pairingRevision              `json:"relay_revision"`
+	RelayRevision   PairingRevision              `json:"relay_revision"`
 	OfferedFrontend string                       `json:"offered_frontend,omitempty"`
 }
 

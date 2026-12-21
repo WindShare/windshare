@@ -51,8 +51,8 @@ func (snapshot Snapshot) installationFor(address string) *installationRecord {
 	return nil
 }
 
-func (snapshot Snapshot) relayRevision(address string) pairingRevision {
-	return pairingRevision{ImportID: snapshot.importID, Profile: snapshot.RelayRevision(address)}
+func (snapshot Snapshot) relayRevision(address string) PairingRevision {
+	return PairingRevision{ImportID: snapshot.importID, Profile: snapshot.RelayRevision(address)}
 }
 
 func (snapshot *Snapshot) trackInstallation(pending *installationRecord) {
@@ -97,20 +97,19 @@ func readImportID(tx *statefile.Transaction) (string, error) {
 	return string(data), err
 }
 
-// Browser polling needs only the import marker, not every installation and
-// outstanding revocation in the settings directory.
-func (store FileStore) ImportID(ctx context.Context) (string, error) {
-	path, err := store.Settings.Location()
-	if err != nil {
-		return "", err
-	}
-	var id string
-	err = statefile.Read(ctx, path, func(tx *statefile.Transaction) error {
-		var err error
-		id, err = readImportID(tx)
-		return err
+// Browser polling must stay independent of the number of interrupted
+// installations and revocations in the settings directory.
+func (store FileStore) PairingRevision(ctx context.Context, address string) (PairingRevision, error) {
+	var revision PairingRevision
+	err := store.Settings.Read(ctx, func(tx *statefile.Transaction, settings relayconfig.Config) error {
+		id, err := readImportID(tx)
+		if err != nil {
+			return err
+		}
+		revision = Snapshot{Config: settings, importID: id}.relayRevision(address)
+		return nil
 	})
-	return id, err
+	return revision, err
 }
 
 func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snapshot, error) {

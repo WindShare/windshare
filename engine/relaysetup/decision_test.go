@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 func TestInstallationDecisionsCannotTargetAnotherAttempt(t *testing.T) {
@@ -94,34 +95,79 @@ func TestDisplayedInstallationCanResumeOrBeAbandoned(t *testing.T) {
 	}
 }
 
-func TestFullImportDismissesBrowserBeforeAnotherPoll(t *testing.T) {
-	store := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}}
+func TestApprovalPollingUsesPairingRevision(t *testing.T) {
 	const relay = "https://private.example"
-	claims, cancels := 0, 0
-	service := New(Dependencies{Store: store, Wait: func(_ context.Context, _ time.Duration) error {
-		return store.Settings.Replace(prior().Config)
-	}, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
-		switch r.URL.Path {
-		case "/.well-known/windshare":
-			return response(200, discovery{Version: 1, RelayURL: relay, ConsoleURL: relay, Access: "restricted"})
-		case "/api/enrollments":
-			return enrollmentReply(relay, time.Now())
-		case "/api/enrollments/claim":
-			claims++
-			if claims > 1 {
-				t.Fatal("kept polling after import")
+	const other = "https://other.example"
+	const frontend = "https://new-front.example"
+	initial := relayconfig.Config{
+		Profiles:     []relayprofile.Candidate{{PublicURL: relay, AccessKey: "old-key"}, {PublicURL: other}},
+		ActiveRelays: []string{relay, other},
+	}
+	for _, scenario := range []string{"remove", "replace-key", "identical-import", "unrelated-edits"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}}
+			if err := store.Settings.Replace(initial); err != nil {
+				t.Fatal(err)
 			}
-			return response(http.StatusAccepted, map[string]any{"error": codeAuthorizationPending, "retry_after_ms": 5000})
-		case "/api/enrollments/cancel":
-			cancels++
-			return response(200, struct{}{})
-		}
-		t.Fatal(r.URL)
-		return nil, nil
-	})})
-	_, err := service.Run(t.Context(), Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop"}, nil)
-	if !errors.Is(err, ErrSettingsChanged) || claims != 1 || cancels != 1 {
-		t.Fatalf("claims=%d dismissals=%d err=%v", claims, cancels, err)
+
+			// A second client edits shared settings while the browser is waiting.
+			editor := relayconfig.FileStore{Path: store.Settings.Path}
+			edit := func(ctx context.Context, _ time.Duration) error {
+				if scenario == "identical-import" {
+					return editor.Replace(initial)
+				}
+				_, err := editor.Update(ctx, func(config *relayconfig.Config) error {
+					switch scenario {
+					case "remove":
+						return config.RemoveRelay(relay)
+					case "replace-key":
+						config.Profiles[0].AccessKey = "new-key"
+					case "unrelated-edits":
+						if err := config.RemoveRelay(other); err != nil {
+							return err
+						}
+						config.FrontURL = frontend
+						return config.SetEnabled(relay, false)
+					}
+					return nil
+				})
+				return err
+			}
+
+			var claims, cancels int
+			service := New(Dependencies{Store: store, Wait: edit, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/.well-known/windshare":
+					return response(200, discovery{Version: 1, RelayURL: relay, ConsoleURL: relay, Access: "restricted"})
+				case "/api/enrollments":
+					return enrollmentReply(relay, time.Now())
+				case "/api/enrollments/claim":
+					claims++
+					if claims == 1 {
+						return response(http.StatusAccepted, map[string]any{"error": codeAuthorizationPending, "retry_after_ms": 5000})
+					}
+					return response(200, credentialResponse{ID: "issued", AccessKey: "approved-key"})
+				case "/api/enrollments/cancel":
+					cancels++
+					return response(200, struct{}{})
+				case "/api/enrollments/installed":
+					return response(200, struct{}{})
+				}
+				t.Fatal(r.URL)
+				return nil, nil
+			})})
+			result, err := service.Run(t.Context(), Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop"}, nil)
+			if scenario == "unrelated-edits" {
+				if err != nil || claims != 2 || cancels != 0 || result.CredentialID != "issued" ||
+					result.FrontURL != frontend || len(result.ActiveRelays) != 0 {
+					t.Fatalf("approval lost concurrent edits: result=%+v claims=%d dismissals=%d err=%v", result, claims, cancels, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrSettingsChanged) || claims != 1 || cancels != 1 {
+				t.Fatalf("claims=%d dismissals=%d err=%v", claims, cancels, err)
+			}
+		})
 	}
 }
 

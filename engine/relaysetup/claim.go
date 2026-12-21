@@ -14,12 +14,13 @@ func (run *Service) awaitCredential(ctx context.Context, pending *browserPairing
 	plan := pollPlan{phase: approvalPoll, operationID: pending.OperationID, enrollmentID: approval.ID,
 		deadline: time.UnixMilli(approval.ExpiresAt), interval: time.Duration(approval.IntervalMS) * time.Millisecond}
 	err := run.poll(ctx, plan, progress, func(attempt context.Context) error {
-		id, err := run.dependencies.Store.ImportID(attempt)
+		current, err := run.dependencies.Store.PairingRevision(attempt, pending.RelayURL)
 		if err != nil {
 			return err
 		}
-		if id != pending.RelayRevision.ImportID {
-			run.dependencies.Log.Info("relay_approval_invalidated", "operation_id", pending.OperationID, "enrollment_id", approval.ID)
+		if current != pending.RelayRevision {
+			run.dependencies.Log.Info("relay_approval_invalidated", "operation_id", pending.OperationID, "enrollment_id", approval.ID,
+				"profile_changed", current.Profile != pending.RelayRevision.Profile, "import_changed", current.ImportID != pending.RelayRevision.ImportID)
 			return ErrSettingsChanged
 		}
 		return run.post(attempt, pending.claimAuthority, "/claim", pending.claimant(approval.ID), &issued)
