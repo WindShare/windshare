@@ -7,6 +7,7 @@ import {
 } from '../src/env'
 import { normalizeClientIp, requestSource } from '../src/source'
 import { handleWorkerFetch } from '../src/router'
+import { preparePublicSubmission } from '../src/wall/review'
 import {
   createInMemoryWallStoreWithDb,
   createUnreachableSuperShareNamespace,
@@ -235,8 +236,7 @@ describe('admin login per-IP isolation and high-entropy secret enforcement', () 
       expect(store.consumeRateLimit('admin_login', ipv4, NOW_SEC).allowed).toBe(true)
       expect(store.createCryptoIntent({
         source: ipv6Bucket,
-        displayName: 'Donor',
-        message: null,
+        submission: preparePublicSubmission('Donor', null),
         requestedUsdMinor: 500,
         returnOrigin: 'https://windshare.cc',
         nowSec: NOW_SEC,

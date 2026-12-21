@@ -109,6 +109,12 @@ export class WallStore {
       for (const statement of WALL_SCHEMA_STATEMENTS) {
         this.sql.exec(statement)
       }
+      // Pending invoices can settle after a deployment. Keep them and review their
+      // stored text at settlement if no earlier decision was recorded.
+      const reasonColumn = firstRow(this.sql.exec(
+        "SELECT name FROM pragma_table_info('crypto_intents') WHERE name = 'review_reason'",
+      ))
+      if (!reasonColumn) this.sql.exec('ALTER TABLE crypto_intents ADD COLUMN review_reason TEXT')
       const defaults = defaultDonationConfig()
       this.sql.exec(
         `INSERT OR IGNORE INTO donation_config (
@@ -212,8 +218,9 @@ export class WallStore {
 
       const intent: CryptoCheckoutIntent = {
         intentId: generateUrlSafeId(16),
-        displayName: input.displayName,
-        message: input.message,
+        displayName: input.submission.displayName,
+        message: input.submission.message,
+        reviewReason: input.submission.reviewReason,
         requestedUsdMinor: input.requestedUsdMinor,
         returnOrigin: input.returnOrigin,
         createdAt: input.nowSec,
@@ -221,12 +228,13 @@ export class WallStore {
       }
       this.sql.exec(
         `INSERT INTO crypto_intents (
-          intent_id, display_name, message, requested_usd_minor,
+          intent_id, display_name, message, review_reason, requested_usd_minor,
           return_origin, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         intent.intentId,
         intent.displayName,
         intent.message,
+        intent.reviewReason,
         intent.requestedUsdMinor,
         intent.returnOrigin,
         intent.createdAt,
@@ -238,7 +246,7 @@ export class WallStore {
 
   getCryptoIntent(intentId: string, nowSec: number): CryptoCheckoutIntent | null {
     const row = firstRow(this.sql.exec(
-      `SELECT intent_id, display_name, message, requested_usd_minor,
+      `SELECT intent_id, display_name, message, review_reason, requested_usd_minor,
               return_origin, created_at, expires_at
        FROM crypto_intents
        WHERE intent_id = ? AND expires_at > ?`,

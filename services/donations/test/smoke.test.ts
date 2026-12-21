@@ -232,6 +232,7 @@ describe('donations worker scaffold', () => {
                 intentId: 'intent-ready-1',
                 displayName: 'Crypto Fan',
                 message: 'Thanks!',
+                reviewReason: null,
                 requestedUsdMinor: 1000,
                 returnOrigin: allowedOrigin,
                 createdAt: 1_700_000_000,

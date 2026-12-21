@@ -1,10 +1,11 @@
 import {
   MAX_DISPLAY_NAME_CODEPOINTS,
   MAX_MESSAGE_CODEPOINTS,
+  type CryptoCheckoutIntent,
   type PublicWallSubmission,
   type TextReviewReason,
 } from '../model'
-import { sanitizePlainText, truncateForDisplay } from '../sanitize'
+import { prepareDisplayField } from '../sanitize'
 import { containsMobile, inspectEmails } from './contacts'
 import { containsLink } from './links'
 
@@ -32,8 +33,11 @@ function reviewForms(visible: string, full: string) {
   return forms
 }
 
-function reviewField(full: string | null, display: string | null): TextReviewReason | null {
-  if (full === null || display === null) return null
+type DisplayField = ReturnType<typeof prepareDisplayField>
+
+function reviewField(field: DisplayField): TextReviewReason | null {
+  if (field === null || field.visible === null) return null
+  const { full, visible: display, source, prefix } = field
   const visible = display.replace(IGNORABLES, '')
   const text = full === display ? visible : full.replace(IGNORABLES, '')
   const addressForms = reviewForms(visible, text)
@@ -46,25 +50,48 @@ function reviewField(full: string | null, display: string | null): TextReviewRea
   if (hasEmail) return 'pii_detected'
 
   // Only phones need boundaries that removing formatting marks would erase.
-  const mobileForms = text === full ? addressForms : reviewForms(display, full)
+  const mobileForms = text === source ? addressForms : reviewForms(prefix, source)
   return mobileForms.some(form => containsMobile(form.visible, form.full)) ? 'pii_detected' : null
+}
+
+function reviewedText(
+  displayName: string | null,
+  message: string | null,
+  reviewReason: TextReviewReason | null,
+): PublicWallSubmission {
+  return Object.freeze({ kind: 'public', displayName, message, reviewReason }) as PublicWallSubmission
+}
+
+function reviewSubmission(name: DisplayField, note: DisplayField): PublicWallSubmission {
+  const nameReason = reviewField(name)
+  const reason = nameReason === 'url_detected' ? nameReason : reviewField(note) ?? nameReason
+  return reviewedText(name?.visible ?? null, note?.visible ?? null, reason)
+}
+
+// Recheck against the current rules without losing evidence that display cleanup erased.
+export function restoreCheckoutSubmission(intent: CryptoCheckoutIntent | null): PublicWallSubmission {
+  const current = preparePublicSubmission(intent?.displayName ?? null, intent?.message ?? null)
+  if (!intent?.reviewReason || current.reviewReason !== null) return current
+  return reviewedText(current.displayName, current.message, intent.reviewReason)
+}
+
+// Checkout can reject overlong text before payment. Provider callbacks must instead
+// keep the paid donation and review any evidence left in its visible prefix.
+export function prepareCheckoutSubmission(rawName: unknown = null, rawMessage: unknown = null): PublicWallSubmission | null {
+  if (rawName !== null && typeof rawName !== 'string') return null
+  if (rawMessage !== null && typeof rawMessage !== 'string') return null
+  const name = prepareDisplayField(rawName, MAX_DISPLAY_NAME_CODEPOINTS)
+  const note = prepareDisplayField(rawMessage, MAX_MESSAGE_CODEPOINTS)
+  if (name?.full !== name?.visible || note?.full !== note?.visible) return null
+  return reviewSubmission(name, note)
 }
 
 export function preparePublicSubmission(
   rawDisplayName: string | null,
   rawMessage: string | null,
 ): PublicWallSubmission {
-  const name = sanitizePlainText(rawDisplayName)
-  const note = sanitizePlainText(rawMessage)
-  const displayName = truncateForDisplay(name, MAX_DISPLAY_NAME_CODEPOINTS)
-  const message = truncateForDisplay(note, MAX_MESSAGE_CODEPOINTS)
-  const nameReason = reviewField(name, displayName)
-  // The visible prefix alone cannot reproduce a review that used the clipped suffix.
-  const submission: Readonly<PublicWallSubmission> = {
-    kind: 'public',
-    displayName,
-    message,
-    reviewReason: nameReason === 'url_detected' ? nameReason : reviewField(note, message) ?? nameReason,
-  }
-  return Object.freeze(submission) as PublicWallSubmission
+  return reviewSubmission(
+    prepareDisplayField(rawDisplayName, MAX_DISPLAY_NAME_CODEPOINTS),
+    prepareDisplayField(rawMessage, MAX_MESSAGE_CODEPOINTS),
+  )
 }

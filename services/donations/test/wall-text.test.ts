@@ -110,7 +110,9 @@ describe('public wall text', () => {
     }
     expect(classify(null, '订单号 20261121138123456789')).toEqual({ kind: 'published' })
   })
+})
 
+describe('mobile number boundaries on the public wall', () => {
   it('keeps invisible phone boundaries without treating continuous order numbers as contacts', () => {
     for (const text of [
       '9\u200D13812345678', '13812345678\u200C7', '9\u2063１３８１２３４５６７８',
@@ -126,6 +128,50 @@ describe('public wall text', () => {
     }
   })
 
+  it('keeps the review decision when display cleanup joins a phone to another digit', () => {
+    const { store, db } = createInMemoryWallStoreWithDb()
+    const before = store.getPublicWallSnapshot()
+    const now = 1_760_000_000
+    for (const [raw, shown] of [
+      ['9\u200B13812345678', '913812345678'],
+      ['13812345678\u200B9', '138123456789'],
+    ] as const) {
+      for (const field of ['displayName', 'message'] as const) {
+        const name = field === 'displayName' ? raw : 'Alice'
+        const remark = field === 'message' ? raw : '谢谢'
+        const input = toAfdianCommitInput({
+          outTradeNo: field + shown, userId: 'donor', status: 2, totalAmount: '10.00', remark, donatedAt: now,
+        }, { amountMinor: 1000, currency: 'CNY', minorDigits: 2, knownCurrency: true }, name)
+        const { record } = store.commitDonation(input, now)
+        expect(record[field]).toBe(shown)
+        expect(record.visibility).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
+        expect(classify(record.displayName, record.message)).toEqual({ kind: 'published' })
+      }
+    }
+    expect(createWallStoreFromDb(db).getPublicWallSnapshot()).toEqual(before)
+    db.close()
+  })
+
+  it('uses the cleaned grapheme cutoff for mobile evidence in either field', () => {
+    for (const mark of ['\u200B', '\u2060', '\uFEFF', '\u00AD', '\u202E', '\u0000']) {
+      const raw = ' \t👩‍💻\n' + mark + '\r\n9' + mark + '１３８\u200D１２３４５６７８'
+      const shown = '👩‍💻 9１３８\u200D１２３４５６７８'
+      expect(preparePublicSubmission(null, raw)).toMatchObject({ message: shown, reviewReason: 'pii_detected' })
+    }
+    for (const [field, limit] of [['displayName', MAX_DISPLAY_NAME_CODEPOINTS], ['message', MAX_MESSAGE_CODEPOINTS]] as const) {
+      const submit = (value: string) => field === 'displayName'
+        ? preparePublicSubmission(value, null)
+        : preparePublicSubmission(null, value)
+      const prefix = '👩‍💻' + '谢'.repeat(limit - 5)
+      const boundary = ' \u200B' + prefix + '9\u200B'
+      expect(submit(boundary + '13812345678')).toMatchObject({ [field]: prefix + '91', reviewReason: 'pii_detected' })
+      expect(submit(boundary + '1\u200D3812345678')).toMatchObject({ [field]: prefix + '9', reviewReason: null })
+      expect(submit(prefix + '谢9\u200B13812345678')).toMatchObject({ [field]: prefix + '谢9', reviewReason: null })
+    }
+  })
+})
+
+describe('contact and link review on the public wall', () => {
   it('reviews contact separators in either field without rewriting the displayed text', () => {
     for (const text of [
       '138  1234  5678', '138\u00A0\u00A01234\u3000 5678', '+86  138 ‑ 1234 – 5678',

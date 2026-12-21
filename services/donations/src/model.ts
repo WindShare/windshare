@@ -90,6 +90,7 @@ export interface CryptoCheckoutIntent {
   readonly intentId: string
   readonly displayName: string | null
   readonly message: string | null
+  readonly reviewReason: TextReviewReason | null
   readonly requestedUsdMinor: number
   readonly returnOrigin: string
   readonly createdAt: number
@@ -132,8 +133,7 @@ export type PublicWallReadResult =
 
 export interface CreateCryptoIntentInput {
   readonly source: string
-  readonly displayName: string | null
-  readonly message: string | null
+  readonly submission: PublicWallSubmission
   readonly requestedUsdMinor: number
   readonly returnOrigin: string
   readonly nowSec: number
