@@ -333,11 +333,11 @@ func (a *Application) publishSetupResult(ctx context.Context, input SetupInput, 
 	a.setup.RevocationPending = result.Revocations != relaysetup.RevocationClear
 	// A late cancellation cannot roll back a committed local change.
 	committed := err == nil && result.RelaySaved
-	cancelled := cause != nil || discard || a.closing
+	cancelRequested := cause != nil || discard || a.closing
 	a.interruptSetup(nil)
 	a.interruptSetup = nil
 	a.clearSetupStepLocked()
-	if cancelled && !committed && cancellationConfirmed(discard, err) {
+	if cancelRequested && !committed && cancellationConfirmed(discard, err) {
 		a.setup.State = "cancelled"
 		a.logSetupResult("host.setup_cancelled")
 		a.snapshotLocked()
@@ -359,7 +359,9 @@ func (a *Application) publishSetupResult(ctx context.Context, input SetupInput, 
 		// application lifetime and must never occupy the next setup slot.
 		a.work.Go(func() { a.finishRelayRevocations(input.ID, result.RelayURL) })
 	}
-	if err == nil && !cancelled {
+	// Once setup succeeds, each share's current phase determines whether it
+	// still needs the settings. A late cancellation may concern only one share.
+	if err == nil && !a.closing {
 		for _, pending := range a.operations {
 			if setupResumesPhase(pending.phase) && result.affectsAdmission(pending.explicitRelays) {
 				a.admit(pending)

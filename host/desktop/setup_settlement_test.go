@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -16,8 +17,8 @@ import (
 // client can still see and cancel the running setup.
 func cancelBeforePublication(t *testing.T, app *Application, input SetupInput, beforeCancel func()) SetupView {
 	t.Helper()
-	load := app.deps.load
-	app.deps.load = func() (relayconfig.Config, error) {
+	// A resumed share reloads settings too. Only interrupt publication.
+	cancel := sync.OnceFunc(func() {
 		if beforeCancel != nil {
 			beforeCancel()
 		}
@@ -25,6 +26,10 @@ func cancelBeforePublication(t *testing.T, app *Application, input SetupInput, b
 		if reply.Error != nil || reply.Snapshot.Setup.State != "cancelling" {
 			t.Errorf("cancel was not accepted before publication: %v", reply.Error)
 		}
+	})
+	load := app.deps.load
+	app.deps.load = func() (relayconfig.Config, error) {
+		cancel()
 		return load()
 	}
 	submitPairing(t, app, input)
@@ -66,6 +71,7 @@ func TestLateAbandonmentTargetsOnlyTheInterruptedActivation(t *testing.T) {
 					input.AccessKey, preserved = "manual-key", first.Attempt
 				}
 			}
+			createShareAwaitingNetwork(t, app, createRequest())
 			view := cancelBeforePublication(t, app, input, func() {
 				if scenario != "takeover" {
 					return
@@ -81,6 +87,9 @@ func TestLateAbandonmentTargetsOnlyTheInterruptedActivation(t *testing.T) {
 			recovery, err := app.deps.relayRecovery()
 			if err != nil {
 				t.Fatal(err)
+			}
+			if resumed := app.snapshot().Shares[0].TaskID != ""; resumed != (scenario == "committed") {
+				t.Fatalf("share resumed = %t after late cancellation, setup = %s", resumed, view.State)
 			}
 			switch scenario {
 			case "committed":

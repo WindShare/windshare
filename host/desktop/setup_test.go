@@ -16,6 +16,19 @@ func setupRequest() Request {
 	return Request{Command: "configure", OperationID: "operation", Setup: &SetupInput{ID: "setup:1", RelayURL: "https://chosen.example", RelayOperation: relaysetup.AddProfile, FrontURL: "https://front.example"}}
 }
 
+func createShareAwaitingNetwork(t *testing.T, app *Application, request Request) {
+	t.Helper()
+	start := app.deps.start
+	app.deps.start = func(context.Context, engine.ShareRequest) (shareTask, error) {
+		return nil, engine.ErrNetworkUnavailable
+	}
+	if reply := app.execute(request); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	awaitShare(t, app, request.OperationID, func(s Share) bool { return s.State == AwaitingNetwork })
+	app.deps.start = start
+}
+
 func TestSetupResumesOnlyWaitingIntentAndPreservesExplicitChoice(t *testing.T) {
 	const explicitRelay = "https://chosen.example?route=one"
 	for _, test := range []struct {
@@ -48,9 +61,6 @@ func TestSetupResumesOnlyWaitingIntentAndPreservesExplicitChoice(t *testing.T) {
 			}
 			start := a.deps.start
 			a.deps.start = func(ctx context.Context, request engine.ShareRequest) (shareTask, error) {
-				if !saved.Load() {
-					return nil, engine.ErrNetworkUnavailable
-				}
 				if candidates := request.RelayIntent.Candidates(); len(candidates) != 1 || candidates[0].PublicURL != explicitRelay {
 					t.Error("explicit relay lost")
 				}
@@ -58,8 +68,12 @@ func TestSetupResumesOnlyWaitingIntentAndPreservesExplicitChoice(t *testing.T) {
 			}
 			create := createRequest()
 			create.Relays = []string{explicitRelay}
-			a.execute(create)
-			awaitShare(t, a, "operation", func(s Share) bool { return s.State == AwaitingNetwork })
+			createShareAwaitingNetwork(t, a, create)
+			if test.cancelled {
+				other := create
+				other.OperationID = "other"
+				createShareAwaitingNetwork(t, a, other)
+			}
 			setup := setupRequest()
 			setup.Setup.RelayURL = test.setupRelay
 			if reply := a.execute(setup); reply.Error != nil {
@@ -77,11 +91,15 @@ func TestSetupResumesOnlyWaitingIntentAndPreservesExplicitChoice(t *testing.T) {
 			if !saved.Load() {
 				t.Fatal("share cancellation discarded saved settings")
 			}
-			view := a.snapshot().Shares[0]
+			shares := a.snapshot().Shares
+			view := shares[0]
 			switch {
 			case test.cancelled:
-				if starts.Load() != 0 || view.Result == nil || view.Result.Outcome != OutcomeCancelled {
+				if view.OperationID != create.OperationID || view.Result == nil || view.Result.Outcome != OutcomeCancelled {
 					t.Fatal("late setup resurrected share")
+				}
+				if starts.Load() != 1 || len(shares) != 2 || shares[1].TaskID == "" {
+					t.Fatal("cancelling one share prevented another from using the saved relay")
 				}
 			case test.wantAdmission:
 				if starts.Load() != 1 || view.OperationID != create.OperationID || view.TaskID == "" {
@@ -180,18 +198,14 @@ func TestShutdownWithdrawsLiveSharesBeforeRevokingEnrollment(t *testing.T) {
 func TestShutdownCancelsAndJoinsSetupWithoutLateAdmission(t *testing.T) {
 	a, _, starts := fixture(t)
 	a.deps.load = func() (relayconfig.Config, error) { return relayconfig.Config{}, nil }
-	a.deps.start = func(context.Context, engine.ShareRequest) (shareTask, error) {
-		return nil, engine.ErrNetworkUnavailable
-	}
 	entered, joined := make(chan struct{}), make(chan struct{})
-	a.deps.setup = func(ctx context.Context, _ SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
+	a.deps.setup = func(ctx context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
 		close(entered)
 		<-ctx.Done()
 		close(joined)
-		return SetupResult{}, nil // A provider can finish successfully concurrently with cancellation.
+		return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
 	}
-	a.execute(createRequest())
-	awaitShare(t, a, "operation", func(s Share) bool { return s.State == AwaitingNetwork })
+	createShareAwaitingNetwork(t, a, createRequest())
 	a.execute(setupRequest())
 	<-entered
 	if err := a.close().Err; err != nil {

@@ -159,7 +159,8 @@ func TestDesktopKeepsRevocationWarningAlongsideInterruptedReplacement(t *testing
 }
 
 func TestDesktopAbandonmentNeverReportsASavedRelay(t *testing.T) {
-	app, _, _ := fixture(t)
+	app, _, starts := fixture(t)
+	createShareAwaitingNetwork(t, app, createRequest())
 	release := make(chan struct{})
 	app.deps.setup = func(ctx context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
 		<-release
@@ -180,6 +181,9 @@ func TestDesktopAbandonmentNeverReportsASavedRelay(t *testing.T) {
 	app.work.Wait()
 	if view := app.snapshot().Setup; view.State != "cancelled" || view.RelaySaved || view.Error != nil {
 		t.Fatalf("unexpected discard result: %+v", view)
+	}
+	if starts.Load() != 0 {
+		t.Fatal("discarding an uninstalled credential resumed a waiting share")
 	}
 }
 
