@@ -32,6 +32,11 @@ impl RecoveryState {
         matches!(self.view, Some(Ok(ref view)) if !view.relays.is_empty())
     }
 
+    pub(super) fn installation(&self, url: &str) -> Option<&InstallationOffer> {
+        let (_, relay) = self.find(url)?;
+        relay.installation.as_ref()
+    }
+
     fn find(&self, url: &str) -> Option<(usize, &PendingRelay)> {
         let view = self.view.as_ref()?.as_ref().ok()?;
         view.relays
@@ -125,12 +130,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if self.network_settings_busy(cx)
-            || self
-                .network_ui
-                .recovery
-                .find(url)
-                .and_then(|(_, item)| item.installation.as_ref())
-                != Some(offer)
+            || self.network_ui.recovery.installation(url) != Some(offer)
         {
             return;
         }

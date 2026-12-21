@@ -2,7 +2,8 @@ use super::{
     SetupDialog, SetupDialogEvent, SetupPage,
     dialog_host::DialogFeedback,
     relay_preferences::{
-        community_toggle, relay_actions_drawer, relay_actions_toggle, relay_mode_option,
+        RelayActions, community_toggle, relay_actions_drawer, relay_actions_toggle,
+        relay_mode_option,
     },
     setup_feedback::{setup_progress_panel, setup_return_panel},
 };
@@ -360,19 +361,15 @@ impl SetupDialog {
                     .child(actions),
             )
             .when(expanded, |col| {
-                let reauth_url = relay.url.clone();
-                let remove_url = relay.url.clone();
                 col.child(relay_actions_drawer(
                     theme,
                     relay,
                     index,
                     busy,
                     self.is_preview(),
-                    move |this, window, cx| {
-                        this.confirm_reauthorize_relay(reauth_url.clone(), window, cx);
-                    },
-                    move |this, window, cx| {
-                        this.confirm_remove_relay(remove_url.clone(), window, cx);
+                    &RelayActions {
+                        reauthorize: Some(Self::confirm_reauthorize_relay),
+                        remove: Self::confirm_remove_relay,
                     },
                     cx,
                 ))

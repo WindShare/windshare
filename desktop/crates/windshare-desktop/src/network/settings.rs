@@ -1,7 +1,8 @@
 use super::{
     MAX_ACTIVE_RELAYS, SetupPage,
     relay_preferences::{
-        community_toggle, relay_actions_drawer, relay_actions_toggle, relay_mode_option,
+        RelayActions, community_toggle, relay_actions_drawer, relay_actions_toggle,
+        relay_mode_option,
     },
 };
 use crate::{
@@ -488,19 +489,19 @@ impl Desktop {
                 gpui::ParentElement::child,
             )
             .when(expanded, |col| {
-                let reauth_url = relay.url.clone();
-                let remove_url = relay.url.clone();
+                // Only an explicit restart can request a new key while an installation is pending.
+                let installation = self.network_ui.recovery.installation(&relay.url);
                 col.child(relay_actions_drawer(
                     theme,
                     relay,
                     index,
                     busy,
                     self.runtime.is_preview(),
-                    move |this: &mut Self, window, cx| {
-                        this.confirm_reauthorize_relay(reauth_url.clone(), window, cx);
-                    },
-                    move |this: &mut Self, window, cx| {
-                        this.confirm_remove_relay(remove_url.clone(), window, cx);
+                    &RelayActions {
+                        reauthorize: installation
+                            .is_none()
+                            .then_some(Self::confirm_reauthorize_relay),
+                        remove: Self::confirm_remove_relay,
                     },
                     cx,
                 ))

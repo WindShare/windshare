@@ -107,29 +107,38 @@ pub(super) fn relay_actions_toggle<V: 'static>(
         .on_press(cx.listener(move |this, (), _, cx| on_toggle(this, cx)))
 }
 
-#[allow(clippy::too_many_arguments)]
+type RelayPrompt<V> = fn(&V, String, &mut Window, &mut Context<V>);
+
+pub(super) struct RelayActions<V: 'static> {
+    pub reauthorize: Option<RelayPrompt<V>>,
+    pub remove: RelayPrompt<V>,
+}
+
 pub(super) fn relay_actions_drawer<V: 'static>(
     theme: Theme,
     relay: &SavedRelay,
     index: usize,
     busy: bool,
     is_preview: bool,
-    on_reauthorize: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
-    on_remove: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    prompts: &RelayActions<V>,
     cx: &Context<V>,
 ) -> Div {
     let locale = language(cx);
+    let on_press = |prompt: RelayPrompt<V>| {
+        let url = relay.url.clone();
+        cx.listener(move |view, (), window, cx| prompt(view, url.clone(), window, cx))
+    };
     let mut actions = row().gap(px(8.)).flex_wrap().justify_end();
     if let Some(console_url) = relay.console_url.clone() {
-        actions = actions
-            .child(
-                Button::new(("relay-console", index), locale.text(Text::ManageRelay))
-                    .icon(Icon::External)
-                    .compact()
-                    .style(ButtonStyle::Secondary)
-                    .on_press(move |(), _, cx| cx.open_url(&console_url)),
-            )
-            .child(
+        actions = actions.child(
+            Button::new(("relay-console", index), locale.text(Text::ManageRelay))
+                .icon(Icon::External)
+                .compact()
+                .style(ButtonStyle::Secondary)
+                .on_press(move |(), _, cx| cx.open_url(&console_url)),
+        );
+        if let Some(reauthorize) = prompts.reauthorize {
+            actions = actions.child(
                 Button::new(
                     ("reauthorize-relay", index),
                     locale.text(Text::ReauthorizeDevice),
@@ -138,10 +147,9 @@ pub(super) fn relay_actions_drawer<V: 'static>(
                 .compact()
                 .style(ButtonStyle::Secondary)
                 .disabled(busy || is_preview)
-                .on_press(cx.listener(move |this, (), window, cx| {
-                    on_reauthorize(this, window, cx);
-                })),
+                .on_press(on_press(reauthorize)),
             );
+        }
     }
     actions
         .child(
@@ -150,9 +158,7 @@ pub(super) fn relay_actions_drawer<V: 'static>(
                 .compact()
                 .style(ButtonStyle::Tinted(Tone::Rose))
                 .disabled(busy)
-                .on_press(cx.listener(move |this, (), window, cx| {
-                    on_remove(this, window, cx);
-                })),
+                .on_press(on_press(prompts.remove)),
         )
         .px(px(12.))
         .py(px(8.))
@@ -369,6 +375,7 @@ impl Desktop {
             let _ = view.update_in(cx, |this, window, cx| {
                 if this.interaction_epoch() != epoch
                     || this.network_settings_busy(cx)
+                    || this.network_ui.recovery.installation(&relay_url).is_some()
                     || !this
                         .relay_preferences_view(cx)
                         .relays
