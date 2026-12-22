@@ -782,4 +782,136 @@ func TestSetResourceActiveDeduplicatesRedundantDemandWhileResettingAdmittedDirec
 			}
 		})
 	})
+
+	t.Run("content-to-browse downgrade clears resourceActive before waveBrowseDormant", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			native := newTestNative(t, nativepeer.Config{
+				Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+				Now:          time.Now,
+				Reachability: reachability.New(reachability.Config{Now: time.Now}),
+			})
+			defer native.Close(context.Background())
+
+			controls := &fakePathControls{sent: make(chan []byte, 64)}
+			owner, err := newTestPeerSet(t, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, 4)
+			path, err := owner.Open(t.Context(), PathConfig{
+				SessionID:  protocolsession.ProtocolSessionID{44},
+				PeerPathID: v2signal.PeerPathID{44},
+				Demand:     ContentDemand,
+				WavePolicy: WaveRetryContinuous,
+				Native:     native,
+				Controls:   controls,
+				Content:    newTestLaneOwner(),
+				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+					a := newAttempt()
+					attempts <- a
+					return a, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			drainDemands := func() []protocolsession.PeerPathControl {
+				t.Helper()
+				var demands []protocolsession.PeerPathControl
+				for len(controls.sent) > 0 {
+					control, err := protocolsession.DecodePeerPathControl(<-controls.sent)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if control.Kind == protocolsession.PeerPathDemand {
+						demands = append(demands, control)
+					}
+				}
+				return demands
+			}
+
+			// Attempt 1 runs under ContentDemand while the wave holds w.deferred != nil.
+			synctest.Wait()
+			first := receive(t, attempts)
+			for {
+				control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if control.Kind == protocolsession.PeerPathDemand && control.HoldFor > 0 {
+					break
+				}
+			}
+			drainDemands()
+
+			// Downgrade to BrowseDemand mid-attempt, then let the attempt end so the wave
+			// releases w.deferred and parks in awaitContentDemand().
+			if err := path.SetDemand(BrowseDemand); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			_ = first.Close()
+			synctest.Wait()
+
+			path.mu.Lock()
+			activeWhileDormant := path.resourceActive
+			path.mu.Unlock()
+			if activeWhileDormant {
+				t.Fatal("path.resourceActive = true while dormant in waveBrowseDormant")
+			}
+
+			// Exhaust the remaining shared attempt budget while dormant (confirming
+			// defer w.releaseDeferred() refunded the wave's deferred reservation),
+			// then wake with ContentDemand: no premature active PeerPathDemand
+			// should flicker before budget refills.
+			drained := 0
+			for {
+				refund, _ := owner.config.Budget.reserve(time.Now(), DefaultAttemptBudget)
+				if refund == nil {
+					break
+				}
+				refund(0)
+				drained++
+			}
+			if drained != AttemptsPerWindow-1 {
+				t.Fatalf("remaining attempt budget after browse dormancy = %d, want %d", drained, AttemptsPerWindow-1)
+			}
+			drainDemands()
+
+			if err := path.SetDemand(ContentDemand); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if len(attempts) != 0 {
+				t.Fatalf("unexpected attempt started while budget exhausted: %d", len(attempts))
+			}
+			if path.mappingDemand() {
+				t.Fatal("mappingDemand() = true while waking into exhausted budget")
+			}
+			for _, control := range drainDemands() {
+				if control.HoldFor != 0 {
+					t.Fatalf("unexpected active PeerPathDemand while waking into exhausted budget: %+v", control)
+				}
+			}
+
+			// Once one attempt refills, the fresh wave starts and restores HoldFor=ControlLifetime.
+			time.Sleep(RefillWindow / AttemptsPerWindow)
+			synctest.Wait()
+			_ = receive(t, attempts)
+			if !path.mappingDemand() {
+				t.Fatal("mappingDemand() = false after budget refilled and wave resumed")
+			}
+			sawActive := false
+			for _, control := range drainDemands() {
+				if control.HoldFor == nativepeer.ControlLifetime {
+					sawActive = true
+				}
+			}
+			if !sawActive {
+				t.Fatal("expected active PeerPathDemand after wave resumed")
+			}
+		})
+	})
 }

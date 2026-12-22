@@ -263,7 +263,7 @@ func (w *peerWave) afterAttempt(attempt attemptExecution) *waveOutcome {
 		return &waveOutcome{kind: waveStopped, result: result}
 	}
 	if p.shouldAwaitBrowseContent(result) {
-		p.setResourceActive(w.deferred != nil)
+		p.setResourceActive(false)
 		return &waveOutcome{kind: waveBrowseDormant}
 	}
 	if result.Stopped || result.Scope == protocolsession.PeerFailureSessionTerminal || result.Scope == protocolsession.PeerFailurePathTerminal {
