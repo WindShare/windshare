@@ -776,7 +776,7 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 		}
 	})
 
-	t.Run("rotated wave preserves remote hints until Start without spending deferred on Attempt 1", func(t *testing.T) {
+	t.Run("rotated wave clears prior-wave hints uniformly with freshWave and protects deferred on Attempt 1", func(t *testing.T) {
 		clock := newClock()
 		owner, err := newTestPeerSet(t, Config{Clock: clock})
 		if err != nil {
@@ -808,12 +808,14 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 		if wave.replacedWatermark != 2 || wave.attempts != 0 || wave.opportunities != 0 || wave.startedAttempts != 0 {
 			t.Fatalf("rotateLocalWave wave = %+v, want watermark=2 attempts=0 opportunities=0 startedAttempts=0", wave)
 		}
-		if hints := pendingHints(path); hints.localNetwork || !hints.remoteMapping || !hints.remoteNetwork {
-			t.Fatalf("rotateLocalWave hint state = %+v, want localNetwork settled and remote hints preserved", hints)
+		if hints := pendingHints(path); hints.any() {
+			t.Fatalf("rotateLocalWave hint state = %+v, want all prior-wave hints cleared", hints)
 		}
 
-		// Even with RemoteMappingReady already pending on Attempt 1, ordinary budget
-		// funds Attempt 1 and leaves p.deferred intact for the new router's mapping window.
+		// Even if a fresh RemoteMappingReady arrives right after rotation before
+		// Attempt 1 launches, ordinary budget funds Attempt 1 and leaves p.deferred
+		// intact for the new router's mapping window.
+		path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
 		path.reserveMappingOpportunity(clock.Now())
 		refund, delay := path.reserveAttemptBudget(clock.Now(), wave, DefaultAttemptBudget)
 		if refund == nil || delay != 0 {
@@ -865,16 +867,18 @@ func TestConnectivityHintsSupersessionAndSettlement(t *testing.T) {
 		}
 	})
 
-	t.Run("settleLocalNetwork consumes current generation while newer generation wakes again", func(t *testing.T) {
+	t.Run("clear consumes current generation while newer generation wakes again", func(t *testing.T) {
 		var h connectivityHints
 		h.recordLocalNetwork(2)
-		h.settleLocalNetwork(2)
-		if flags := hintFlagsOf(h); flags.localNetwork {
-			t.Fatalf("settled gen 2 remained pending: %+v", flags)
+		h.recordRemoteMapping()
+		h.recordRemoteNetwork()
+		h.clear()
+		if flags := hintFlagsOf(h); flags.any() {
+			t.Fatalf("cleared gen 2 hints remained pending: %+v", flags)
 		}
 		h.recordLocalNetwork(3)
 		if flags := hintFlagsOf(h); !flags.localNetwork {
-			t.Fatalf("gen 3 after settled gen 2 was not pending: %+v", flags)
+			t.Fatalf("gen 3 after cleared gen 2 was not pending: %+v", flags)
 		}
 	})
 }

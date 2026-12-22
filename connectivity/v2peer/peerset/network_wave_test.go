@@ -22,6 +22,7 @@ import (
 	diag "github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
+	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
 func assertNoZeroHoldDemand(t *testing.T, sent <-chan []byte) {
@@ -38,7 +39,7 @@ func assertNoZeroHoldDemand(t *testing.T, sent <-chan []byte) {
 }
 
 func TestLocalWaveRotationRegressions(t *testing.T) {
-	t.Run("Prepare ErrWaveExhausted during local switch rotates without demand drop or hint wipe", func(t *testing.T) {
+	t.Run("Prepare ErrWaveExhausted during local switch rotates without demand drop and clears prior hints", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			sessionID := protocolsession.ProtocolSessionID{61}
@@ -128,7 +129,7 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 
 			// Switch local networks with an orthogonal remote hint while Attempt 3's
 			// Prepare exhausts the old wave; Prepare failure must rotate directly
-			// without dropping demand or wiping hints before Wave 2 starts.
+			// without dropping demand and clear prior-wave hints uniformly with nextWave.
 			path.handleNativeChange(t.Context(), nativepeer.Change{
 				LocalNetworkChanged:  true,
 				NetworkGenerationID:  2,
@@ -138,8 +139,8 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 			synctest.Wait()
 
 			wave2 := receive(t, attempts)
-			if hintsBeforeWave2Start.localNetwork || !hintsBeforeWave2Start.remoteNetwork {
-				t.Fatalf("Wave 2 pre-start hints = %+v, want localNetwork consumed and remoteNetwork preserved", hintsBeforeWave2Start)
+			if hintsBeforeWave2Start.any() {
+				t.Fatalf("Wave 2 pre-start hints = %+v, want all prior-wave hints cleared on rotation", hintsBeforeWave2Start)
 			}
 			if hints := pendingHints(path); hints.any() {
 				t.Fatalf("wave 2 attempt left unsettled hints: %+v", hints)
@@ -150,9 +151,10 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 			assertNoZeroHoldDemand(t, controls.sent)
 			records := collectWaveRestartRecords(stream)
 			if len(records) != 1 ||
+				records[0].Payload().Get("reason").Text() != directReasonNetworkChanged ||
 				records[0].Payload().Get("network_generation_id").Uint() != 2 ||
-				records[0].Payload().Get("attempts").Uint() != 0 {
-				t.Fatalf("wave restart records = %+v, want 1 record (gen=2, attempts=0)", records)
+				records[0].Payload().Get("attempts").Present() {
+				t.Fatalf("wave restart records = %+v, want 1 record (gen=2, no attempts field)", records)
 			}
 		})
 	})
@@ -218,22 +220,184 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 			}
 
 			path.handleNativeChange(t.Context(), nativepeer.Change{
+				RemoteMappingReady:   true,
+				RemoteNetworkChanged: true,
+			})
+			path.handleNativeChange(t.Context(), nativepeer.Change{
 				LocalNetworkChanged: true,
 				NetworkGenerationID: 2,
 			})
 			synctest.Wait()
 
 			_ = receive(t, attempts)
+			if hints := pendingHints(path); hints.any() {
+				t.Fatalf("admitted switch retained stale lane hints: %+v", hints)
+			}
 			_ = path.Close()
 
 			assertNoZeroHoldDemand(t, controls.sent)
 			records := collectWaveRestartRecords(stream)
 			if len(records) != 1 ||
+				records[0].Payload().Get("reason").Text() != directReasonNetworkChanged ||
 				records[0].Payload().Get("network_generation_id").Uint() != 2 ||
-				records[0].Payload().Get("attempts").Uint() != 0 {
-				t.Fatalf("admitted switch wave restart records = %+v", records)
+				records[0].Payload().Get("attempts").Present() {
+				t.Fatalf("admitted switch wave restart records = %+v, want 1 record (gen=2, no attempts field)", records)
 			}
 		})
+	})
+
+	t.Run("admitted lane on replacement generation exits for lane_lost or content_stalled without bogus network_changed restart", func(t *testing.T) {
+		admittedOutcome := runStubReceiverAttemptOutcome(t, false)
+		for _, tc := range []struct {
+			name           string
+			admitOnAttempt int
+			closeReason    string
+		}{
+			{name: "Attempt 2 Prepare switch then lane_lost", admitOnAttempt: 2, closeReason: directReasonLaneLost},
+			{name: "Attempt 1 Prepare switch then content_stalled", admitOnAttempt: 1, closeReason: directReasonContentStalled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					sessionID := protocolsession.ProtocolSessionID{65, byte(tc.admitOnAttempt)}
+					pathID := v2signal.PeerPathID{65, byte(tc.admitOnAttempt)}
+					lanes := newSupervisionLaneOwner(t, sessionID)
+					stream, err := diag.NewStream(16, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					native := newTestNative(t, nativepeer.Config{
+						Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+						Now:          time.Now,
+						Reachability: reachability.New(reachability.Config{Now: time.Now}),
+					})
+					defer native.Close(context.Background())
+					owner, err := newTestPeerSet(t, Config{})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					prepareEntered := make(chan struct{})
+					releasePrepare := make(chan struct{})
+					firstAttempt := make(chan *fakeAttempt, 1)
+					recoveryAttempts := make(chan *fakeAttempt, 2)
+					recoveryHints := make(chan hintFlags, 1)
+					lane := session.LaneIdentity{ID: 81 + uint32(tc.admitOnAttempt), Epoch: 1}
+					prepareCalls := 0
+					var path *Path
+					path, err = owner.Open(t.Context(), PathConfig{
+						Trace:      stream.Sink(),
+						SessionID:  sessionID,
+						PeerPathID: pathID,
+						Demand:     ContentDemand,
+						Native:     native,
+						Content:    lanes,
+						Prepare: func(context.Context, v2signal.Binding, time.Duration) (PreparedStarter, error) {
+							prepareCalls++
+							call := prepareCalls
+							if call == tc.admitOnAttempt {
+								close(prepareEntered)
+								<-releasePrepare
+								return PreparedStarter{
+									Close:               func() {},
+									NetworkGenerationID: 2,
+									Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+										lanes.attach(lane)
+										a := newSelfExitingAttempt(lane, admittedOutcome)
+										_ = a.Close()
+										return a, nil
+									},
+								}, nil
+							}
+							if call > tc.admitOnAttempt {
+								recoveryHints <- pendingHints(path)
+								return PreparedStarter{
+									Close:               func() {},
+									NetworkGenerationID: 2,
+									Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+										a := newAttempt()
+										recoveryAttempts <- a
+										return a, nil
+									},
+								}, nil
+							}
+							return PreparedStarter{
+								Close:               func() {},
+								NetworkGenerationID: 1,
+								Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+									a := newAttempt()
+									firstAttempt <- a
+									return a, nil
+								},
+							}, nil
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					if tc.admitOnAttempt == 2 {
+						a1 := receive(t, firstAttempt)
+						_ = a1.Close()
+						time.Sleep(time.Second)
+						synctest.Wait()
+					}
+
+					// Switch to gen 2 while the eventually admitted attempt is in Prepare,
+					// so the lane runs on gen 2 while wave.replacedWatermark is still 0.
+					<-prepareEntered
+					path.mu.Lock()
+					path.networkGeneration = 1
+					path.mu.Unlock()
+					path.handleNativeChange(t.Context(), nativepeer.Change{
+						LocalNetworkChanged: true,
+						NetworkGenerationID: 2,
+					})
+					close(releasePrepare)
+
+					<-path.Ready()
+					synctest.Wait()
+
+					// Accumulate remote hints while the gen-2 lane is stably admitted.
+					time.Sleep(30 * time.Minute)
+					path.handleNativeChange(t.Context(), nativepeer.Change{
+						RemoteMappingReady:   true,
+						RemoteNetworkChanged: true,
+					})
+					synctest.Wait()
+
+					if tc.closeReason == directReasonLaneLost {
+						lanes.lose(lane)
+					} else if !path.recoverContentGeneration(transferlanes.Identity(lane)) {
+						t.Fatal("recoverContentGeneration did not trigger content_stalled recovery")
+					}
+					synctest.Wait()
+
+					if hints := receive(t, recoveryHints); hints.any() {
+						t.Fatalf("afterAdmittedAttempt(%s) leaked hints from admitted lane: %+v", tc.closeReason, hints)
+					}
+					_ = receive(t, recoveryAttempts)
+					_ = path.Close()
+
+					stream.Close()
+					var closedReasons []string
+					var restarts []diag.Record
+					for record := range stream.Records() {
+						switch record.Name() {
+						case directEventClosed:
+							closedReasons = append(closedReasons, record.Payload().Get("reason").Text())
+						case directEventWaveRestarted:
+							restarts = append(restarts, record)
+						}
+					}
+					if len(restarts) != 0 {
+						t.Fatalf("non-network exit (%s) emitted bogus direct_wave_restarted: %+v", tc.closeReason, restarts)
+					}
+					if !slices.Contains(closedReasons, tc.closeReason) {
+						t.Fatalf("direct_path_closed reasons = %v, want %q", closedReasons, tc.closeReason)
+					}
+				})
+			})
+		}
 	})
 
 	t.Run("Prepare failure on Attempt 1 with RemoteMappingReady preserves deferred mapping window", func(t *testing.T) {

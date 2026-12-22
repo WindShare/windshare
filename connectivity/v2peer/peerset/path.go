@@ -184,7 +184,7 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 	// keeps its deferred late-mapping opportunity intact.
 	*wave = p.freshWave()
 	if wave.replacedWatermark > prevWatermark {
-		p.traceDirectWaveRestarted(wave.replacedWatermark, 0)
+		p.traceDirectWaveRestarted(wave.replacedWatermark)
 	}
 	return nil
 }
@@ -331,7 +331,7 @@ func (p *Path) afterAttempt(wave *recoveryWave, attempt attemptExecution) *Resul
 		return &result
 	}
 	if progress == attemptAdmitted {
-		return p.afterAdmittedAttempt(wave)
+		return p.afterAdmittedAttempt(wave, attempt)
 	}
 	if stop, handled := p.settlePendingLocalWave(wave, attempt, deferred); handled {
 		return stop

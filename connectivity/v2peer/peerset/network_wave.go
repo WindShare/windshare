@@ -47,10 +47,9 @@ func (p *Path) hasPendingLocalWave(wave recoveryWave) bool {
 
 // rotateLocalWave starts a fresh wave before wave-exhaustion or reservation
 // checks when a local network switch supersedes the current wave. Rotating
-// atomically consumes the local-network wake watermark for that generation
-// while leaving p.replacedGeneration intact for stale-attempt interruption,
-// so consecutive Prepare failures during an offline/DHCP transition obey
-// normal backoff instead of exhausting the wave in 0ms.
+// atomically clears prior-wave hints just like freshWave/nextWave while
+// leaving p.replacedGeneration intact for stale-attempt interruption, since
+// Attempt 1 of the new wave launches immediately without waiting.
 func (p *Path) rotateLocalWave(wave *recoveryWave) {
 	if !p.allowsLocalWaveRestart() || p.ctx.Err() != nil {
 		return
@@ -58,7 +57,7 @@ func (p *Path) rotateLocalWave(wave *recoveryWave) {
 	p.mu.Lock()
 	generation, ok := p.pendingLocalWaveGenerationLocked(*wave)
 	if ok {
-		p.hints.settleLocalNetwork(generation)
+		p.hints.clear()
 	}
 	p.mu.Unlock()
 	if !ok {
@@ -67,7 +66,7 @@ func (p *Path) rotateLocalWave(wave *recoveryWave) {
 	hadWave := wave.opportunities > 0 || wave.replacedWatermark > 0
 	*wave = recoveryWave{started: p.owner.config.Clock.Now(), replacedWatermark: generation}
 	if hadWave {
-		p.traceDirectWaveRestarted(generation, 0)
+		p.traceDirectWaveRestarted(generation)
 	}
 }
 
@@ -92,7 +91,7 @@ func (p *Path) adoptReplacementWave(wave *recoveryWave, started time.Time, attem
 		wave.startedAttempts = 1
 		p.reserveMappingOpportunity(now)
 		if priorWatermark > 0 {
-			p.traceDirectWaveRestarted(generation, wave.attempts)
+			p.traceDirectWaveRestarted(generation)
 		}
 		return true
 	}
@@ -107,7 +106,7 @@ func (p *Path) adoptReplacementWave(wave *recoveryWave, started time.Time, attem
 	if p.config.Native != nil {
 		p.config.Native.BeginWave([16]byte(p.key.session), p.key.path)
 	}
-	p.traceDirectWaveRestarted(generation, wave.attempts)
+	p.traceDirectWaveRestarted(generation)
 	return true
 }
 
@@ -124,7 +123,8 @@ func (p *Path) rollbackStaleWaveSlot(wave *recoveryWave, attemptGen uint64) {
 
 // settlePendingLocalWave handles post-attempt settlement when a local network
 // switch has superseded the current wave, avoiding zero-hold PeerPathDemand
-// withdrawals and premature hint clearing across immediate rotations.
+// withdrawals across immediate rotations and adopting attempts that already
+// ran on the replacement generation.
 func (p *Path) settlePendingLocalWave(
 	wave *recoveryWave,
 	attempt attemptExecution,
@@ -151,10 +151,10 @@ func (p *Path) settlePendingLocalWave(
 	return nil, true
 }
 
-func (p *Path) afterAdmittedAttempt(wave *recoveryWave) *Result {
-	if p.hasPendingLocalWave(*wave) {
-		// Keep mapping demand active and preserve hints across a local network
-		// switch so Path.run rotates cleanly without a zero-hold withdrawal.
+func (p *Path) afterAdmittedAttempt(wave *recoveryWave, attempt attemptExecution) *Result {
+	if p.hasPendingLocalWave(*wave) && errors.Is(attempt.result.Cause, errNetworkGenerationReplaced) {
+		// Keep mapping demand active across a local network switch so Path.run
+		// rotates cleanly without a zero-hold PeerPathDemand withdrawal.
 		p.setResourceActive(true)
 		return nil
 	}

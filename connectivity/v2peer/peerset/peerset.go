@@ -271,10 +271,6 @@ func (h *connectivityHints) recordLocalNetwork(generation uint64) {
 	h.localMapping.clear()
 }
 
-func (h *connectivityHints) settleLocalNetwork(generation uint64) {
-	h.localNetwork.settleUpTo(generation)
-}
-
 func (h *connectivityHints) recordLocalMapping() {
 	h.localMapping.mark()
 }

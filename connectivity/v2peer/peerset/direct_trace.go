@@ -20,14 +20,13 @@ const (
 	directReasonPrewarmExpired = "prewarm_expired"
 )
 
-func (p *Path) traceDirectWaveRestarted(generation uint64, attempts int) {
+func (p *Path) traceDirectWaveRestarted(generation uint64) {
 	if !p.config.Trace.Enabled() {
 		return
 	}
 	fields := diag.Fields{
 		"reason":                diag.Text(directReasonNetworkChanged),
 		"network_generation_id": diag.Uint(generation),
-		"attempts":              diag.Uint(uint64(max(attempts, 0))),
 	}
 	correlation := diag.Fields{}
 	if p.key.session != (protocolsession.ProtocolSessionID{}) {
