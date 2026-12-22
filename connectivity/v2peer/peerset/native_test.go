@@ -358,3 +358,95 @@ func TestReceiverSessionBindsPeerPathControlOnceAcrossParallelPaths(t *testing.T
 		t.Fatalf("after close: binds=%d detaches=%d attached=%v", binds, detaches, attached)
 	}
 }
+
+func TestHandleNativeChangeTreatsRetirementAsAbsorbing(t *testing.T) {
+	clock := newClock()
+	native := newTestNative(t, nativepeer.Config{
+		Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+		Now:          clock.Now,
+		Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+	})
+	defer native.Close(t.Context())
+	owner, err := newTestPeerSet(t, Config{Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controls := &fakePathControls{sent: make(chan []byte, 4)}
+	path := &Path{
+		owner:             owner,
+		config:            PathConfig{Native: native, Controls: controls},
+		key:               pathKey{session: protocolsession.ProtocolSessionID{3}, path: v2signal.PeerPathID{4}},
+		ctx:               t.Context(),
+		demand:            ContentDemand,
+		resourceActive:    true,
+		networkGeneration: 1,
+		wake:              make(chan struct{}, 1),
+		resourceChanges:   make(chan struct{}, 1),
+	}
+
+	// Baseline: an active path sends PeerPathMappingReady on current-generation local mapping.
+	path.handleNativeChange(t.Context(), nativepeer.Change{
+		LocalMappingReady:   true,
+		NetworkGenerationID: 1,
+	})
+	receive(t, path.wake)
+	gotControl, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+	if err != nil || gotControl.Kind != protocolsession.PeerPathMappingReady {
+		t.Fatalf("baseline control = (%+v, %v), want PeerPathMappingReady", gotControl, err)
+	}
+	path.clearConnectivityHints()
+
+	// Both the retiring event itself and any subsequent event after retirement
+	// must wake the path without mutating hints/generations or emitting controls.
+	for _, tc := range []struct {
+		name   string
+		change nativepeer.Change
+	}{
+		{
+			name: "retiring event with coalesced fields",
+			change: nativepeer.Change{
+				Retired:              true,
+				LocalNetworkChanged:  true,
+				LocalMappingReady:    true,
+				RemoteNetworkChanged: true,
+				RemoteMappingReady:   true,
+				NetworkGenerationID:  2,
+			},
+		},
+		{
+			name: "subsequent event after retirement",
+			change: nativepeer.Change{
+				LocalNetworkChanged:  true,
+				LocalMappingReady:    true,
+				RemoteNetworkChanged: true,
+				RemoteMappingReady:   true,
+				NetworkGenerationID:  3,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path.handleNativeChange(t.Context(), tc.change)
+			receive(t, path.wake)
+			select {
+			case body := <-controls.sent:
+				t.Fatalf("retired path emitted control: %x", body)
+			default:
+			}
+			path.mu.Lock()
+			retired := path.retired
+			hints := path.hints
+			netGen := path.networkGeneration
+			replacedGen := path.replacedGeneration
+			path.mu.Unlock()
+			if !retired {
+				t.Fatal("path.retired = false, want true")
+			}
+			if hints.any() {
+				t.Fatalf("retired path mutated hints: %+v", hints)
+			}
+			if netGen != 1 || replacedGen != 0 {
+				t.Fatalf("retired path mutated generations: network=%d replaced=%d, want 1/0", netGen, replacedGen)
+			}
+		})
+	}
+}

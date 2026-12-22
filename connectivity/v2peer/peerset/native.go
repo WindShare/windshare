@@ -151,6 +151,14 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 	if change.Retired {
 		p.retired = true
 	}
+	if p.retired {
+		// Retirement is absorbing (matching nativepeer.mergeChange): once a path
+		// is retired, ignore subsequent hints, generation updates, and outgoing
+		// mapping notices while still waking the path loop to terminate.
+		p.mu.Unlock()
+		p.signalWake()
+		return
+	}
 	if change.LocalNetworkChanged && change.NetworkGenerationID > p.networkGeneration {
 		p.hints.localNetwork = true
 		// A local network switch retires prior-generation sockets and gateway
@@ -175,13 +183,9 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 	if change.RemoteMappingReady {
 		p.hints.remoteMapping = true
 	}
-	sendLocalMapping := localMappingCurrent && !change.Retired
 	p.mu.Unlock()
-	if sendLocalMapping {
+	if localMappingCurrent {
 		p.sendControl(ctx, protocolsession.PeerPathMappingReady)
 	}
-	select {
-	case p.wake <- struct{}{}:
-	default:
-	}
+	p.signalWake()
 }
