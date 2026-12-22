@@ -389,7 +389,7 @@ export class ReceiverConnectivity {
       ...(this.#peerRecoveryOptions.random === undefined
         ? {}
         : { random: this.#peerRecoveryOptions.random }),
-      rearmSource: this.#peerRecoveryOptions.rearmSource ?? new BrowserPeerRecoveryRearmSource(),
+      rearmSource: this.#peerRecoveryOptions.rearmSource ?? new BrowserPeerRecoveryRearmSource({ clock }),
       ...(this.#connectivityTrace === undefined ? {} : { trace: this.#connectivityTrace }),
     }
   }

@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import { PeerSlotPool } from '../../src/session/peer-slots/slots'
 import { PeerAttemptBudget } from '../../src/connectivity/peer-set/budget'
+import { PeerNetworkGeneration } from '../../src/connectivity/peer-set/network-generation'
+import { PeerPathControl } from '../../src/connectivity/peer-set/path-control'
 import {
-  LOCAL_NETWORK_CHANGE_COALESCE_MILLISECONDS,
+  BROWSER_REARM_DEBOUNCE_MILLISECONDS,
+  BrowserPeerRecoveryRearmSource,
   MINIMUM_REARM_DELAY_MILLISECONDS,
+  type BrowserNetworkConnection,
 } from '../../src/connectivity/peer-set/rearm'
+import { encodePeerPathControl, PEER_PATH_CONTROL_KIND } from '../../src/protocol/peer-path-control'
+import type { ReceiverSessionRuntime } from '../../src/session/runtime'
 import type { PeerRecoveryTraceEvent } from '../../src/connectivity/diagnostics'
 import {
   createPeerAttemptIdentity,
@@ -19,6 +25,7 @@ import {
   type PeerAttemptHandle,
   type PeerRecoveryAttemptFactory,
   type PeerRecoveryClock,
+  type PeerRecoveryState,
   type PeerRecoverySupervisorOptions,
 } from '../../src/connectivity/peer-set/path'
 
@@ -98,6 +105,56 @@ class ManualClock implements PeerRecoveryClock {
   }
 }
 
+class FakeEventTarget implements Pick<EventTarget, 'addEventListener' | 'removeEventListener'> {
+  readonly #listeners = new Map<string, Set<EventListenerOrEventListenerObject>>()
+
+  addEventListener(type: string, listener: EventListenerOrEventListenerObject | null): void {
+    if (listener === null) return
+    let set = this.#listeners.get(type)
+    if (set === undefined) {
+      set = new Set()
+      this.#listeners.set(type, set)
+    }
+    set.add(listener)
+  }
+
+  removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null): void {
+    if (listener === null) return
+    this.#listeners.get(type)?.delete(listener)
+  }
+
+  emit(type: string): void {
+    for (const listener of [...(this.#listeners.get(type) ?? [])]) {
+      if (typeof listener === 'function') listener(new Event(type))
+      else listener.handleEvent(new Event(type))
+    }
+  }
+
+  listenerCount(type: string): number {
+    return this.#listeners.get(type)?.size ?? 0
+  }
+}
+
+class FakeNetworkConnection extends FakeEventTarget implements BrowserNetworkConnection {
+  type?: string
+  effectiveType?: string
+  rtt?: number
+  downlink?: number
+
+  constructor(initial: {
+    readonly type?: string
+    readonly effectiveType?: string
+    readonly rtt?: number
+    readonly downlink?: number
+  } = {}) {
+    super()
+    if (initial.type !== undefined) this.type = initial.type
+    if (initial.effectiveType !== undefined) this.effectiveType = initial.effectiveType
+    if (initial.rtt !== undefined) this.rtt = initial.rtt
+    if (initial.downlink !== undefined) this.downlink = initial.downlink
+  }
+}
+
 type AttemptScript = PeerAttemptResult | 'pending'
 
 class ScriptedAttempts implements PeerRecoveryAttemptFactory {
@@ -141,7 +198,7 @@ function fixture(
   overrides: Partial<PeerRecoverySupervisorOptions> = {},
 ) {
   const attempts = new ScriptedAttempts(script)
-  const clock = new ManualClock()
+  const clock = overrides.clock instanceof ManualClock ? overrides.clock : new ManualClock()
   const events: PeerRecoveryTraceEvent[] = []
   return {
     attempts,
@@ -192,6 +249,58 @@ describe('network-change wave rearm', () => {
     }))
     expect(supervisor.state.kind).toBe('admitted')
     activation.close()
+    await supervisor.close()
+  })
+
+  it('delivers authenticated PeerPathControl network-changed notices to rearm a quiescent supervisor', async () => {
+    let receive: ((body: Uint8Array<ArrayBuffer>) => void) | undefined
+    const session = {
+      subscribePeerPathControls(listener: typeof receive) {
+        receive = listener
+        return () => { receive = undefined }
+      },
+      async sendPeerPathControl() { return undefined },
+    } as unknown as ReceiverSessionRuntime
+    const network = new PeerNetworkGeneration()
+    const policy = createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 3 })
+    const { supervisor, attempts, clock } = fixture([TRANSIENT, admitted()], { policy, network })
+    const control = new PeerPathControl(
+      session,
+      PEER_PATH_ID.copyBytes(),
+      network,
+      clock,
+      (notice) => supervisor.pathChanged(notice),
+    )
+
+    control.activate()
+    const activation = supervisor.activate()
+    await supervisor.join()
+    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-attempt-budget' })
+
+    const sendRemote = (sequence: bigint, kind: number) => receive?.(encodePeerPathControl({
+      peerPathId: PEER_PATH_ID.copyBytes(),
+      networkGenerationId: network.copyBytes(),
+      controlSequence: sequence,
+      kind,
+      validForMilliseconds: 10_000,
+      holdForMilliseconds: 0,
+    }))
+
+    sendRemote(1n, PEER_PATH_CONTROL_KIND.mappingReady)
+    await turn()
+    expect(attempts.contexts).toHaveLength(1)
+
+    // Same-tick authenticated networkChanged wakes the quiescent supervisor via PeerPathControl.
+    sendRemote(2n, PEER_PATH_CONTROL_KIND.networkChanged)
+    await turn()
+    await supervisor.join()
+    expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[1, 1], [2, 1]])
+    expect(supervisor.state.kind).toBe('admitted')
+
+    control.deactivate()
+    activation.close()
+    await control.close()
     await supervisor.close()
   })
 
@@ -343,49 +452,85 @@ describe('network-change wave rearm', () => {
     await supervisor.close()
   })
 
-  it('coalesces companion local network events while keeping remote and local sources independent', async () => {
-    const { supervisor, attempts, clock } = fixture(['pending', 'pending', 'pending', admitted()])
+  it('rearms symmetrically when a wave exits session-exhausted but shared budget is available at completion', async () => {
+    // 200s elapsed capacity; a sibling holds 110s so Wave 1 can reserve only 90s (< 120s wave).
+    // When Wave 1's attempt fails at 88s with a 5s retry delay, delay > remaining.session (2s)
+    // exits with session-exhausted. Meanwhile the sibling releases its 110s reservation, so at
+    // waveFinished the shared budget has > 85s available and the pending network rearm must run.
+    const budget = new PeerAttemptBudget(8, 200_000, 600_000)
+    const siblingReservation = budget.reserveElapsed(0, 110_000)
+    const policy = createPeerRecoveryPolicy({
+      waveMaxAttempts: 3,
+      waveElapsedBudgetMilliseconds: 120_000,
+      sessionActiveElapsedBudgetMilliseconds: 200_000,
+      retryInitialBackoffMilliseconds: 5_000,
+      retryBackoffMaximumMilliseconds: 5_000,
+      retryJitterMinimumFactor: 1,
+      retryJitterMaximumFactor: 1,
+    })
+    const { supervisor, attempts, clock } = fixture(['pending', admitted()], { budget, policy })
     const activation = supervisor.activate()
     await turn()
 
-    // Under default budgets (120s wave, 85s opportunity), a 40s ICE timeout ends Wave 1.
-    await clock.advance(40_000)
-    attempts.settle(0, TRANSIENT)
-    await supervisor.join()
-    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-elapsed-budget' })
+    await clock.advance(10_000)
+    siblingReservation.release(0, clock.now())
+    supervisor.pathChanged('network-changed')
 
-    // Simulate browser `online` followed 1ms later by `navigator.connection` `change`.
-    await clock.advance(5_000)
-    supervisor.networkChanged()
-    await clock.advance(1)
-    supervisor.networkChanged()
+    await clock.advance(78_000)
+    attempts.settle(0, TRANSIENT)
     await turn()
+    await supervisor.join()
+
     expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
       .toEqual([[1, 1], [2, 1]])
+    expect(supervisor.state.kind).toBe('admitted')
+    activation.close()
+    await supervisor.close()
+  })
+})
 
-    // Wave 2 fails after 40s and must enter quiescent instead of immediately chaining Wave 3.
-    await clock.advance(40_000)
-    attempts.settle(1, TRANSIENT)
+describe('detachment and admission lifecycle races', () => {
+  it('retires the previous exhausted-wave cooldown anchor once a direct lane is admitted', async () => {
+    const budget = new PeerAttemptBudget(2, 360_000, 20_000)
+    const policy = createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 2 })
+    const { supervisor, attempts, clock } = fixture([TRANSIENT, admitted(7, 1), admitted(9, 2)], {
+      budget,
+      policy,
+    })
+    const activation = supervisor.activate()
+    await clock.advance(5_000)
     await supervisor.join()
-    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-elapsed-budget' })
-    expect(attempts.contexts).toHaveLength(2)
+    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-attempt-budget' })
 
-    // Remote network-changed starts Wave 3; once Attempt 3 is in flight, a same-tick
-    // local networkChanged is an independent source and still arms Wave 4 on failure.
-    await clock.advance(LOCAL_NETWORK_CHANGE_COALESCE_MILLISECONDS)
+    // Wave 2 is rearmed by a network change and succeeds at T=6_000.
+    await clock.advance(1_000)
     supervisor.pathChanged('network-changed')
     await turn()
-    expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
-      .toEqual([[1, 1], [2, 1], [3, 1]])
-    supervisor.networkChanged()
+    await supervisor.join()
+    expect(supervisor.state).toEqual({ kind: 'admitted', lane: { laneId: 7, laneEpoch: 1 } })
 
-    await clock.advance(40_000)
-    attempts.settle(2, TRANSIENT)
+    // Spend the remaining attempt token so detachment at T=10_000 needs 4s of refill (T=14_000).
+    // Because Wave 2 succeeded, Wave 1's old T=5_000 anchor must not push recovery to T=35_000.
+    await clock.advance(4_000)
+    expect(budget.takeAttempt(clock.now())).toBe(true)
+    const expectedRefillDelay = budget.nextAttemptDelay(clock.now(), 85_000)
+    expect(expectedRefillDelay).toBeGreaterThan(0)
+    expect(expectedRefillDelay).toBeLessThan(MINIMUM_REARM_DELAY_MILLISECONDS)
+
+    expect(supervisor.peerDetached({
+      protocolSessionId: SESSION_ID,
+      peerPathId: PEER_PATH_ID,
+      laneId: 7,
+      laneEpoch: 1,
+    })).toBe(true)
+    expect(supervisor.state).toEqual({ kind: 'session-exhausted', reason: 'session-attempt-budget' })
+
+    await clock.advance(expectedRefillDelay)
     await turn()
     await supervisor.join()
     expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
-      .toEqual([[1, 1], [2, 1], [3, 1], [4, 1]])
-    expect(supervisor.state.kind).toBe('admitted')
+      .toEqual([[1, 1], [2, 1], [3, 1]])
+    expect(supervisor.state).toEqual({ kind: 'admitted', lane: { laneId: 9, laneEpoch: 2 } })
     activation.close()
     await supervisor.close()
   })
@@ -436,6 +581,72 @@ describe('network-change wave rearm', () => {
     }
   })
 
+  it('avoids spurious idle transitions on live detachment and avoids phantom pending waves on concurrent activate', async () => {
+    const policy = createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 4 })
+    const states: PeerRecoveryState['kind'][] = []
+    const { supervisor, attempts } = fixture([admitted(7, 1), TRANSIENT, admitted(9, 2)], {
+      policy,
+      observeState: (state) => states.push(state.kind),
+    })
+
+    // Duplicate synchronous activations must not enqueue a second wave behind Wave 1.
+    const first = supervisor.activate()
+    const second = supervisor.activate()
+    expect(supervisor.state.kind).toBe('attempting')
+    await supervisor.join()
+    expect(supervisor.state).toEqual({ kind: 'admitted', lane: { laneId: 7, laneEpoch: 1 } })
+
+    states.length = 0
+    expect(supervisor.peerDetached({
+      protocolSessionId: SESSION_ID,
+      peerPathId: PEER_PATH_ID,
+      laneId: 7,
+      laneEpoch: 1,
+    })).toBe(true)
+    const third = supervisor.activate()
+    await supervisor.join()
+
+    // Live detachment goes directly admitted -> attempting (no spurious 'idle'), and the
+    // same-tick activation does not chain an extra Wave 3 after Wave 2 quiesces.
+    expect(states).toEqual(['attempting', 'quiescent'])
+    expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[1, 1], [2, 1]])
+
+    first.close()
+    second.close()
+    third.close()
+    await supervisor.close()
+  })
+
+  it('keeps remote and local network notices independent without suppressing later local transitions', async () => {
+    const policy = createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 4 })
+    const { supervisor, attempts, clock } = fixture(['pending', 'pending', admitted()], { policy })
+    const activation = supervisor.activate()
+    await turn()
+
+    await clock.advance(40_000)
+    attempts.settle(0, TRANSIENT)
+    await supervisor.join()
+    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-attempt-budget' })
+
+    // Remote network-changed starts Wave 2; a same-tick local networkChanged is an
+    // independent source and still arms Wave 3 when Wave 2 fails.
+    supervisor.pathChanged('network-changed')
+    await turn()
+    expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[1, 1], [2, 1]])
+    supervisor.networkChanged()
+
+    attempts.settle(1, TRANSIENT)
+    await turn()
+    await supervisor.join()
+    expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[1, 1], [2, 1], [3, 1]])
+    expect(supervisor.state.kind).toBe('admitted')
+    activation.close()
+    await supervisor.close()
+  })
+
   it('never rearms a single-shot throughput path and preserves one-wave p2p-only termination', async () => {
     const throughput = fixture([TRANSIENT, admitted()], { purpose: 'throughput' })
     const throughputActivation = throughput.supervisor.activate()
@@ -465,5 +676,125 @@ describe('network-change wave rearm', () => {
     expect(p2pOnly.attempts.contexts).toHaveLength(1)
     expect(p2pOnly.clock.activeTimers).toBe(0)
     await p2pOnly.supervisor.close()
+  })
+})
+
+describe('BrowserPeerRecoveryRearmSource', () => {
+  it('trailing-debounces companion online and connection.change events so one switch runs one wave and one generation rotation', async () => {
+    const clock = new ManualClock()
+    const windowTarget = new FakeEventTarget()
+    const connection = new FakeNetworkConnection({ type: 'wifi', rtt: 50, downlink: 10 })
+    let online = true
+    const network = new PeerNetworkGeneration()
+    const rearmSource = new BrowserPeerRecoveryRearmSource({
+      clock,
+      windowTarget,
+      connectionTarget: connection,
+      isOnline: () => online,
+    })
+    const { supervisor, attempts } = fixture(['pending', 'pending', admitted()], {
+      clock,
+      network,
+      rearmSource,
+    })
+    const activation = supervisor.activate()
+    await turn()
+
+    await clock.advance(40_000)
+    attempts.settle(0, TRANSIENT)
+    await supervisor.join()
+    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-elapsed-budget' })
+    const initialGeneration = network.id
+
+    // Simulate offline drop -> reconnect 500ms later with companion `online` + `connection.change` 1ms apart.
+    online = false
+    connection.type = 'none'
+    windowTarget.emit('offline')
+    connection.emit('change')
+    await clock.advance(500)
+    expect(attempts.contexts).toHaveLength(1)
+    expect(network.id).toBe(initialGeneration)
+
+    online = true
+    connection.type = 'cellular'
+    windowTarget.emit('online')
+    await clock.advance(1)
+    connection.emit('change')
+    await clock.advance(BROWSER_REARM_DEBOUNCE_MILLISECONDS)
+
+    expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[1, 1], [2, 1]])
+    const rearmedGeneration = network.id
+    expect(rearmedGeneration).not.toBe(initialGeneration)
+
+    // Wave 2 fails after 40s and stays quiescent instead of chaining Wave 3 from the companion event.
+    await clock.advance(40_000)
+    attempts.settle(1, TRANSIENT)
+    await supervisor.join()
+    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-elapsed-budget' })
+    expect(attempts.contexts).toHaveLength(2)
+    expect(network.id).toBe(rearmedGeneration)
+
+    activation.close()
+    await supervisor.close()
+    expect(windowTarget.listenerCount('online')).toBe(0)
+    expect(windowTarget.listenerCount('offline')).toBe(0)
+    expect(connection.listenerCount('change')).toBe(0)
+  })
+
+  it('ignores Chromium RTT/downlink jitter during relay fallback and reacts to actual bearer switches', async () => {
+    const clock = new ManualClock()
+    const windowTarget = new FakeEventTarget()
+    const desktopConnection = new FakeNetworkConnection({ effectiveType: '4g', rtt: 50, downlink: 10 })
+    const desktopSource = new BrowserPeerRecoveryRearmSource({
+      clock,
+      windowTarget,
+      connectionTarget: desktopConnection,
+      isOnline: () => true,
+    })
+    let desktopNotifications = 0
+    const unsubDesktop = desktopSource.subscribe(() => { desktopNotifications += 1 })
+
+    // Routine RTT/downlink fluctuations on desktop Chrome (type === undefined) must not trigger rearms.
+    for (const [rtt, downlink] of [[100, 8.5], [150, 6.2], [50, 10]] as const) {
+      desktopConnection.rtt = rtt
+      desktopConnection.downlink = downlink
+      desktopConnection.emit('change')
+      await clock.advance(2_000)
+    }
+    expect(desktopNotifications).toBe(0)
+    unsubDesktop()
+
+    // On mobile browsers where bearer type is exposed, same-bearer jitter is ignored while
+    // wifi -> cellular triggers one debounced notification.
+    const mobileConnection = new FakeNetworkConnection({ type: 'wifi', rtt: 50, downlink: 10 })
+    const mobileSource = new BrowserPeerRecoveryRearmSource({
+      clock,
+      windowTarget,
+      connectionTarget: mobileConnection,
+      isOnline: () => true,
+    })
+    let mobileNotifications = 0
+    const unsubMobile = mobileSource.subscribe(() => { mobileNotifications += 1 })
+
+    mobileConnection.rtt = 150
+    mobileConnection.emit('change')
+    await clock.advance(BROWSER_REARM_DEBOUNCE_MILLISECONDS)
+    expect(mobileNotifications).toBe(0)
+
+    mobileConnection.type = 'cellular'
+    mobileConnection.emit('change')
+    await clock.advance(BROWSER_REARM_DEBOUNCE_MILLISECONDS)
+    expect(mobileNotifications).toBe(1)
+
+    // Brief online -> offline flap cancels the pending debounce before notifying.
+    windowTarget.emit('online')
+    await clock.advance(50)
+    windowTarget.emit('offline')
+    await clock.advance(BROWSER_REARM_DEBOUNCE_MILLISECONDS)
+    expect(mobileNotifications).toBe(1)
+
+    unsubMobile()
+    expect(clock.activeTimers).toBe(0)
   })
 })

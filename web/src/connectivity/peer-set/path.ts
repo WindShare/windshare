@@ -1,24 +1,46 @@
-import { racePeerAttempt, cancelPeerAttempt } from './attempt-race'
-import type { PeerSlotLease } from '../../session/peer-slots/slots'
-import { PeerRecoveryTrace } from './trace'
-import { PeerActivityClock, PeerAttemptBudget } from './budget'
+import { cancelPeerAttempt } from './attempt-race'
 import { PeerRetryBackoff } from './backoff'
-import { PeerProfilePlanner } from './profile-planner'
-import { PeerRecoveryWave as WaveBudget, type PeerPathNotice, type PeerWaveRetryEnvironment, type PeerWaveRetryOutcome } from './wave'
-import { PeerRecoveryRearmer, type PeerRearmNoticeSource } from './rearm'
-import type { PeerProviderFact } from './provider-facts'
-import { createPeerPathIdentityValue, createProtocolSessionIdentity, equalDiagnosticIdentities, type PeerAttemptIdentity, type PeerPathIdentity, type ProtocolSessionIdentity } from '../../session/identities'
-import type { PeerRecoveryWaveTrigger } from '../diagnostics'
-import { isAttemptHandle } from './attempt-result'
-import { classifyPeerAttemptFailure, type PeerAdmittedLane, type PeerAttemptCancellationOwner, type PeerAttemptPhase, type PeerAttemptResult, type PeerFailureDecision, type ProtocolSessionTerminalSnapshot } from '../peer-failure'
+import { PeerActivityClock, PeerAttemptBudget } from './budget'
 import {
-  browserPeerRecoveryClock, createPeerRecoveryPolicy, PEER_BUDGET_REFILL_MILLISECONDS,
-  PEER_BROWSE_RETENTION_MILLISECONDS, requirePeerRecoveryCorrelation, type PeerAttemptContext,
-  type PeerAttemptHandle, type PeerLaneDetachment, type PeerRecoveryActivation,
-  type PeerRecoveryAttemptFactory, type PeerRecoveryAttemptRace as AttemptRace, type PeerRecoveryClock,
-  type PeerRecoveryExhaustion as RecoveryExhaustion, type PeerRecoveryPendingWave as PendingWave,
-  type PeerRecoveryPolicy, type PeerRecoveryState, type PeerRecoverySupervisorOptions,
+  browserPeerRecoveryClock,
+  createPeerRecoveryPolicy,
+  PEER_BROWSE_RETENTION_MILLISECONDS,
+  PEER_BUDGET_REFILL_MILLISECONDS,
+  requirePeerRecoveryCorrelation,
+  type PeerAttemptHandle,
+  type PeerLaneDetachment,
+  type PeerRecoveryActivation,
+  type PeerRecoveryAttemptFactory,
+  type PeerRecoveryClock,
+  type PeerRecoveryExhaustion as RecoveryExhaustion,
+  type PeerRecoveryPendingWave as PendingWave,
+  type PeerRecoveryPolicy,
+  type PeerRecoveryState,
+  type PeerRecoverySupervisorOptions,
 } from './contract'
+import { PeerProfilePlanner } from './profile-planner'
+import { PeerRecoveryRearmer, type PeerRearmNoticeSource } from './rearm'
+import { PeerRecoveryTrace } from './trace'
+import { PeerRecoveryWave, type PeerPathNotice } from './wave'
+import { runPeerRecoveryWave, type PeerWaveActiveState, type PeerWaveOutcome } from './wave-runner'
+import type { PeerRecoveryWaveTrigger } from '../diagnostics'
+import {
+  classifyPeerAttemptFailure,
+  type PeerAdmittedLane,
+  type PeerAttemptCancellationOwner,
+  type PeerFailureDecision,
+  type ProtocolSessionTerminalSnapshot,
+} from '../peer-failure'
+import type { ConnectionPurpose } from '../signaling-codec'
+import {
+  createPeerPathIdentityValue,
+  createProtocolSessionIdentity,
+  equalDiagnosticIdentities,
+  type PeerAttemptIdentity,
+  type PeerPathIdentity,
+  type ProtocolSessionIdentity,
+} from '../../session/identities'
+import type { PeerSlotLease } from '../../session/peer-slots/slots'
 
 export * from './contract'
 export { BrowserPeerRecoveryRearmSource } from './rearm'
@@ -26,7 +48,7 @@ export { BrowserPeerRecoveryRearmSource } from './rearm'
 export class PeerRecoverySupervisor {
   readonly #protocolSessionId: ProtocolSessionIdentity
   readonly #peerPathId: PeerPathIdentity
-  readonly #purpose: import('../signaling-codec').ConnectionPurpose
+  readonly #purpose: ConnectionPurpose
   readonly #attempts: PeerRecoveryAttemptFactory
   readonly #slot: PeerSlotLease
   readonly #policy: PeerRecoveryPolicy
@@ -39,7 +61,8 @@ export class PeerRecoverySupervisor {
   readonly #observeState: ((state: PeerRecoveryState) => void) | undefined
   readonly #rearm = new PeerRecoveryRearmer()
   readonly #releaseLane: ((lane: PeerAdmittedLane) => void) | undefined
-  #activeWave: WaveBudget | undefined
+  readonly #activity: PeerActivityClock
+  #activeWave: PeerRecoveryWave | undefined
   #browseCount = 0
   #prewarmed = false
   #idleTimer: AbortController | undefined
@@ -51,7 +74,6 @@ export class PeerRecoverySupervisor {
   #detachedAdmission: (PeerLaneDetachment & { readonly attemptId: PeerAttemptIdentity }) | undefined
   #activationCount = 0
   #sessionAttempts = 0
-  readonly #activity: PeerActivityClock
   #waveOrdinal = 0
   #terminal: ProtocolSessionTerminalSnapshot | undefined
   #pendingWave: PendingWave | undefined
@@ -72,8 +94,11 @@ export class PeerRecoverySupervisor {
     this.#profiles = new PeerProfilePlanner(options.endpoints, options.network)
     this.#onUnavailable = options.onUnavailable ?? (() => undefined)
     this.#observeState = options.observeState
-    this.#budget = (this.#purpose === 'throughput' ? undefined : options.budget) ?? new PeerAttemptBudget(this.#policy.sessionMaxAttempts,
-      this.#policy.sessionActiveElapsedBudgetMilliseconds, PEER_BUDGET_REFILL_MILLISECONDS)
+    this.#budget = (this.#purpose === 'throughput' ? undefined : options.budget) ?? new PeerAttemptBudget(
+      this.#policy.sessionMaxAttempts,
+      this.#policy.sessionActiveElapsedBudgetMilliseconds,
+      PEER_BUDGET_REFILL_MILLISECONDS,
+    )
     this.#releaseLane = options.releaseLane
     this.#rearm.attachSource(options.rearmSource, () => this.networkChanged())
   }
@@ -84,11 +109,6 @@ export class PeerRecoverySupervisor {
 
   get pending(): boolean {
     return this.#state.kind === 'preparing-ice' || this.#state.kind === 'attempting' || this.#state.kind === 'waiting-retry'
-  }
-
-  #setState(state: PeerRecoveryState): void {
-    this.#state = Object.freeze(state)
-    try { this.#observeState?.(this.#state) } catch { /* Presentation cannot own recovery. */ }
   }
 
   get sessionAttemptCount(): number {
@@ -106,7 +126,7 @@ export class PeerRecoverySupervisor {
     if (this.#terminal !== undefined || this.#state.kind === 'path-stopped' ||
       this.#state.kind === 'session-stopped') this.#onUnavailable()
     const shouldRearm = this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted'
-    if (this.#state.kind === 'idle' || shouldRearm) {
+    if ((this.#state.kind === 'idle' && !this.#hasActiveWave()) || shouldRearm) {
       this.#scheduleWave('activation', shouldRearm)
     } else if (
       wasInactive && this.#task !== undefined &&
@@ -139,40 +159,25 @@ export class PeerRecoverySupervisor {
     )
   }
 
-  #handlePathNotice(source: PeerRearmNoticeSource, now: number): void {
-    if (this.#activationCount === 0 || this.#terminal !== undefined ||
-      this.#state.kind === 'admitted' || this.#state.kind === 'path-stopped' ||
-      this.#state.kind === 'session-stopped') return
-    const canRearmNow = (this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted') &&
-      this.#hasSessionBudget(now)
-    const directive = this.#rearm.onNotice({
-      source,
-      now,
-      waveActive: this.#task !== undefined,
-      canRearmNow,
-      allowNetworkRearm: this.#purpose !== 'throughput',
-    })
-    if (directive.kind === 'notify-wave') this.#activeWave?.notice(directive.notice)
-    else if (directive.kind === 'rearm-now') this.#scheduleWave('network-change', true)
-  }
-
   /** Browsing owns one bounded opportunity, and content takes over that same attempt. */
   browse(): PeerRecoveryActivation {
     this.#browseCount += 1
-    if (!this.#prewarmed && this.#state.kind === 'idle') {
+    if (!this.#prewarmed && this.#state.kind === 'idle' && !this.#hasActiveWave()) {
       this.#prewarmed = true
       this.#scheduleWave('activation', false)
     }
     let closed = false
-    return Object.freeze({ close: () => {
-      if (closed) return
-      closed = true
-      this.#browseCount -= 1
-      if (this.#browseCount === 0 && this.#activationCount === 0) {
-        this.#cancelWave('last-activation')
-        this.#releaseIdleLane()
-      }
-    } })
+    return Object.freeze({
+      close: () => {
+        if (closed) return
+        closed = true
+        this.#browseCount -= 1
+        if (this.#browseCount === 0 && this.#activationCount === 0) {
+          this.#cancelWave('last-activation')
+          this.#releaseIdleLane()
+        }
+      },
+    })
   }
 
   peerDetached(detachment: PeerLaneDetachment): boolean {
@@ -189,15 +194,15 @@ export class PeerRecoverySupervisor {
     if (this.#state.kind !== 'admitted' || !this.#matchesCurrentLane(detachment)) return false
     this.#currentLane = undefined
     this.#idleTimer?.abort()
-    // Leave 'admitted' immediately so a detachment racing the previous wave's
-    // final microtasks never leaves #state claiming a lane that no longer exists.
-    this.#setState({ kind: 'idle' })
     this.#trace.emit(
       () => Object.freeze({ stage: 'peer-detached' }),
       undefined,
       detachment,
     )
     if (this.#activationCount > 0) this.#scheduleWave('detachment', false)
+    // Never keep claiming a detached lane when recovery is idle, deferred behind
+    // the previous wave's final microtasks, or suppressed.
+    if (this.#state.kind === 'admitted') this.#setState({ kind: 'idle' })
     return true
   }
 
@@ -232,6 +237,42 @@ export class PeerRecoverySupervisor {
     return this.#task ?? Promise.resolve()
   }
 
+  #setState(state: PeerRecoveryState): void {
+    this.#state = Object.freeze(state)
+    try { this.#observeState?.(this.#state) } catch { /* Presentation cannot own recovery. */ }
+  }
+
+  #setActiveState(state: PeerWaveActiveState): void {
+    if (this.#terminal !== undefined || this.#state.kind === 'path-stopped' ||
+      this.#state.kind === 'session-stopped') return
+    this.#setState(state)
+  }
+
+  #hasActiveWave(): boolean {
+    return this.#task !== undefined || this.#activeWave !== undefined
+  }
+
+  #hasSessionBudget(now: number): boolean {
+    return PeerRecoveryWave.sessionExhaustion(this.#budget, this.#policy, now) === undefined
+  }
+
+  #handlePathNotice(source: PeerRearmNoticeSource, now: number): void {
+    if (this.#activationCount === 0 || this.#terminal !== undefined ||
+      this.#state.kind === 'admitted' || this.#state.kind === 'path-stopped' ||
+      this.#state.kind === 'session-stopped') return
+    const canRearmNow = (this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted') &&
+      this.#hasSessionBudget(now)
+    const directive = this.#rearm.onNotice({
+      source,
+      now,
+      waveActive: this.#hasActiveWave(),
+      canRearmNow,
+      allowNetworkRearm: this.#purpose !== 'throughput',
+    })
+    if (directive.kind === 'notify-wave') this.#activeWave?.notice(directive.notice)
+    else if (directive.kind === 'rearm-now') this.#scheduleWave('network-change', true)
+  }
+
   #activationClosed(): void {
     if (this.#activationCount === 0) return
     this.#activationCount -= 1
@@ -255,11 +296,11 @@ export class PeerRecoverySupervisor {
       this.#exhaust('wave-attempt-budget')
       return
     }
-    if (this.#task !== undefined) {
+    if (this.#hasActiveWave()) {
       this.#pendingWave ??= Object.freeze({ trigger, rearmed })
       return
     }
-    const sessionExhaustion = WaveBudget.sessionExhaustion(this.#budget, this.#policy, this.#activity.now())
+    const sessionExhaustion = PeerRecoveryWave.sessionExhaustion(this.#budget, this.#policy, this.#activity.now())
     if (sessionExhaustion !== undefined) {
       this.#exhaust(sessionExhaustion)
       return
@@ -279,7 +320,7 @@ export class PeerRecoverySupervisor {
     const exhausted = this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted'
     if (exhausted) this.#rearm.recordExhaustedWaveEnd(now)
     const rearmForNetwork = this.#rearm.consumePendingNetworkRearm(
-      this.#state.kind === 'quiescent' && this.#hasSessionBudget(now),
+      exhausted && this.#hasSessionBudget(now),
     )
     if (
       this.#terminal !== undefined || this.#activationCount === 0 ||
@@ -295,14 +336,10 @@ export class PeerRecoverySupervisor {
     }
   }
 
-  #hasSessionBudget(now: number): boolean {
-    return WaveBudget.sessionExhaustion(this.#budget, this.#policy, now) === undefined
-  }
-
   async #runWave(trigger: PeerRecoveryWaveTrigger, rearmed: boolean): Promise<void> {
     const controller = new AbortController()
     this.#waveController = controller
-    const wave = new WaveBudget(++this.#waveOrdinal, this.#activity.now(), this.#policy, this.#budget)
+    const wave = new PeerRecoveryWave(++this.#waveOrdinal, this.#activity.now(), this.#policy, this.#budget)
     this.#activeWave = wave
     this.#activity.begin(wave.startedAt)
     this.#trace.emit(() => Object.freeze({ stage: 'wave-started', waveOrdinal: wave.ordinal, trigger }))
@@ -312,13 +349,35 @@ export class PeerRecoverySupervisor {
 
     const { signal } = controller
     try {
-      if (this.#sessionAttempts === 0 && this.#profiles.needsPreparation && !signal.aborted) {
-        this.#setState({ kind: 'preparing-ice' })
-        const outcome = await this.#profiles.prepare(this.#clock, signal, wave.waitBudget(this.#activity.now()))
-        if (signal.aborted) return this.#settleOwnerCancellation()
-        this.#trace.emit(() => ({ stage: 'ice-preparation', waveOrdinal: wave.ordinal, outcome }))
-      }
-      await this.#attemptWave(wave, signal)
+      const outcome = await runPeerRecoveryWave({
+        protocolSessionId: this.#protocolSessionId,
+        peerPathId: this.#peerPathId,
+        purpose: this.#purpose,
+        wave,
+        signal,
+        attempts: this.#attempts,
+        slot: this.#slot,
+        policy: this.#policy,
+        clock: this.#clock,
+        activity: this.#activity,
+        backoff: this.#backoff,
+        trace: this.#trace,
+        budget: this.#budget,
+        profiles: this.#profiles,
+        hasTerminal: () => this.#terminal !== undefined,
+        hasContentDemand: () => this.#activationCount > 0,
+        hasAttemptDemand: (waveAttempts) => this.#activationCount > 0 || (this.#browseCount > 0 && waveAttempts === 0),
+        currentSessionAttempts: () => this.#sessionAttempts,
+        nextSessionAttemptOrdinal: () => ++this.#sessionAttempts,
+        onActiveState: (state) => this.#setActiveState(state),
+        onAttemptReserved: () => {
+          this.#detachedAdmission = undefined
+          this.#rearm.onAttemptReserved()
+        },
+        onAttemptStarted: (attempt) => { this.#currentAttempt = attempt },
+        onAttemptSettled: () => { this.#currentAttempt = undefined },
+      })
+      this.#settleWaveOutcome(outcome, signal)
     } catch {
       this.#stopPath('local-contract')
     } finally {
@@ -330,239 +389,51 @@ export class PeerRecoverySupervisor {
     }
   }
 
-  async #attemptWave(wave: WaveBudget, signal: AbortSignal): Promise<void> {
-    let retryOrdinal = 0
-    let previousAttemptId: PeerAttemptIdentity | undefined
-    const retained = await wave.waitForRetainedBackoff(this.#retryEnvironment(), signal)
-    if (!this.#applyRetryOutcome(retained, wave.ordinal)) return
-
-    while (!signal.aborted && this.#terminal === undefined && this.#hasAttemptDemand(wave)) {
-      const exhaustion = wave.exhaustion(this.#activity.now(), true)
-      if (exhaustion !== undefined) {
-        this.#exhaust(exhaustion, wave.ordinal)
-        return
-      }
-
-      const attempt = this.#reserveAttempt(wave)
-      if (attempt === undefined) {
-        this.#stopPath('local-contract')
-        return
-      }
-      if (previousAttemptId !== undefined) {
-        const replacedAttemptId = previousAttemptId
-        this.#trace.emit(
-          () => Object.freeze({
-            stage: 'attempt-replaced',
-            waveOrdinal: wave.ordinal,
-            previousAttemptId: replacedAttemptId,
-          }),
-          attempt.attemptId,
-        )
-      }
-      previousAttemptId = attempt.attemptId
-
-      const raced = await this.#raceAttempt(attempt, wave, signal)
-      if (raced.type === 'owner-cancelled') {
-        this.#settleOwnerCancellation()
-        return
-      }
-      if (raced.type === 'budget-expired') {
-        this.#exhaust(raced.exhaustion, wave.ordinal)
-        return
-      }
-      const continueWave = await this.#settleAttemptResult(
-        raced.result,
-        attempt.attemptId,
-        wave,
-        retryOrdinal,
-        signal,
-      )
-      if (!continueWave) return
-      retryOrdinal += 1
-    }
-
-    this.#settleOwnerCancellation()
-  }
-
-  #hasAttemptDemand(wave: WaveBudget): boolean {
-    return this.#activationCount > 0 || (this.#browseCount > 0 && wave.attempts === 0)
-  }
-
-  #reserveAttempt(wave: WaveBudget): PeerAttemptHandle | undefined {
-    if (!this.#budget.takeAttempt(this.#activity.now())) return undefined
-    this.#detachedAdmission = undefined
-    this.#rearm.onAttemptReserved()
-    wave.attempts += 1
-    this.#sessionAttempts += 1
-    const waveAttemptOrdinal = wave.attempts
-    const sessionAttemptOrdinal = this.#sessionAttempts
-    const startedAt = this.#activity.now()
-    const iceProfile = this.#profiles.select(wave.ordinal, sessionAttemptOrdinal, startedAt)
-    const context: PeerAttemptContext = Object.freeze({
-      ...this.#slot.next(),
-      purpose: this.#purpose === 'initial' && sessionAttemptOrdinal > 1 ? 'recovery' : this.#purpose,
-      admissionWaitBudgetMilliseconds: wave.waitBudget(this.#activity.now()),
-      iceProfile,
-      observeICEFact: (fact: PeerProviderFact) => this.#profiles.observe(iceProfile, fact, this.#activity.now()),
-      protocolSessionId: this.#protocolSessionId,
-      peerPathId: this.#peerPathId,
-      waveOrdinal: wave.ordinal,
-      waveAttemptOrdinal,
-      sessionAttemptOrdinal,
-      negotiationBudgetMilliseconds: this.#policy.negotiationBudgetMilliseconds,
-      admissionBudgetMilliseconds: this.#policy.admissionBudgetMilliseconds,
-      phaseChanged: (phase: PeerAttemptPhase) => this.#attemptPhaseChanged(
-        wave.ordinal,
-        waveAttemptOrdinal,
-        sessionAttemptOrdinal,
-        phase,
-      ),
-    })
-    this.#setState({
-      kind: 'attempting',
-      phase: 'negotiation',
-      waveOrdinal: wave.ordinal,
-      waveAttemptOrdinal,
-      sessionAttemptOrdinal,
-    })
-
-    try {
-      const attempt = this.#attempts.createAttempt(context)
-      if (!isAttemptHandle(attempt)) return undefined
-      this.#currentAttempt = attempt
-      return attempt
-    } catch {
-      return undefined
-    }
-  }
-
-  #attemptPhaseChanged(
-    waveOrdinal: number,
-    waveAttemptOrdinal: number,
-    sessionAttemptOrdinal: number,
-    phase: PeerAttemptPhase,
-  ): void {
-    if (phase !== 'negotiation' && phase !== 'admission') return
-    if (
-      this.#state.kind !== 'attempting' ||
-      this.#state.waveOrdinal !== waveOrdinal ||
-      this.#state.waveAttemptOrdinal !== waveAttemptOrdinal ||
-      this.#state.sessionAttemptOrdinal !== sessionAttemptOrdinal
-    ) return
-    this.#setState({ ...this.#state, phase })
-  }
-
-  #raceAttempt(attempt: PeerAttemptHandle, wave: WaveBudget, signal: AbortSignal): Promise<AttemptRace> {
-    return racePeerAttempt(attempt, this.#clock, wave.remaining(this.#activity.now()), signal,
-      (candidate, owner) => cancelPeerAttempt(candidate, owner))
-  }
-
-  async #settleAttemptResult(
-    result: PeerAttemptResult,
-    attemptId: PeerAttemptIdentity,
-    wave: WaveBudget,
-    retryOrdinal: number,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    this.#currentAttempt = undefined
-    if (result.type === 'admitted') return this.#settleAdmission(result.lane, attemptId, signal)
-    if (result.type === 'lifecycle-cancelled') {
-      this.#settleLifecycleCancellation(result.owner)
-      return false
-    }
-
-    const decision = classifyPeerAttemptFailure(result.failure)
-    this.#trace.emit(
-      () => Object.freeze({
-        stage: 'retry-decided',
-        waveOrdinal: wave.ordinal,
-        decision: decision.type,
-        reason: decision.reason,
-        authenticatedRetryAfterMilliseconds: decision.type === 'retry-attempt' &&
-            decision.reason === 'admission-limited'
-          ? decision.authenticatedRetryAfterMilliseconds
-          : 0,
-      }),
-      attemptId,
-    )
-    switch (decision.type) {
-      case 'stop-path':
-        this.#stopPath(decision.reason)
-        return false
-      case 'stop-session':
-        this.#terminal = decision.terminal
-        this.#stopSession(decision.terminal)
-        return false
-    }
-    if (this.#purpose === 'throughput') {
-      this.#exhaust('wave-attempt-budget', wave.ordinal)
-      return false
-    }
-    if (decision.reason === 'resource-deferred') {
-      // The sender's bounded resource wait is not a failed negotiation. Elapsed
-      // wave/session budgets and the tab's actual-start limits still apply.
-      wave.attempts -= 1
-      this.#budget.refundUnstartedAttempt()
-    }
-    if (this.#activationCount === 0) {
-      this.#setState({ kind: 'idle' })
-      return false
-    }
-    const outcome = await wave.scheduleAndWaitForRetry(
-      this.#retryEnvironment(),
-      decision,
-      result.failure,
-      attemptId,
-      retryOrdinal,
-      signal,
-    )
-    return this.#applyRetryOutcome(outcome, wave.ordinal)
-  }
-
-  #retryEnvironment(): PeerWaveRetryEnvironment {
-    return {
-      clock: this.#clock,
-      activity: this.#activity,
-      backoff: this.#backoff,
-      trace: this.#trace,
-      onWaitingRetry: (state) => this.#setState(state),
-    }
-  }
-
-  #applyRetryOutcome(outcome: PeerWaveRetryOutcome, waveOrdinal: number): boolean {
+  #settleWaveOutcome(outcome: PeerWaveOutcome, signal: AbortSignal): void {
     switch (outcome.kind) {
-      case 'ready':
-        return true
-      case 'cancelled':
-        this.#settleOwnerCancellation()
-        return false
-      case 'contract-error':
-        this.#stopPath('local-contract')
-        return false
+      case 'admitted':
+        this.#settleAdmission(outcome.lane, outcome.attemptId, signal)
+        return
       case 'exhausted':
-        this.#exhaust(outcome.exhaustion, waveOrdinal)
-        return false
+        this.#exhaust(outcome.exhaustion, outcome.waveOrdinal)
+        return
+      case 'browse-ended':
+        this.#setState({ kind: 'idle' })
+        return
+      case 'owner-cancelled':
+        this.#settleOwnerCancellation()
+        return
+      case 'lifecycle-cancelled':
+        this.#settleLifecycleCancellation(outcome.owner)
+        return
+      case 'stop-path':
+        this.#stopPath(outcome.reason)
+        return
+      case 'stop-session':
+        this.#terminal = outcome.terminal
+        this.#stopSession(outcome.terminal)
+        return
     }
   }
 
-  #settleAdmission(lane: PeerAdmittedLane, attemptId: PeerAttemptIdentity, signal: AbortSignal): false {
-      if (this.#admissionObsolete(signal)) {
-        this.#releaseLane?.(lane)
-        this.#settleOwnerCancellation()
-        return false
-      }
-      const detached = this.#detachedAdmission
-      if (detached !== undefined && equalDiagnosticIdentities(detached.attemptId, attemptId) &&
-        detached.laneId === lane.laneId && detached.laneEpoch === lane.laneEpoch) {
-        this.#setState({ kind: 'idle' })
-        this.#trace.emit(() => Object.freeze({ stage: 'peer-detached' }), attemptId, detached)
-        if (this.#activationCount > 0) this.#scheduleWave('detachment', false)
-        return false
-      }
-      this.#currentLane = Object.freeze({ ...lane })
-      this.#setState({ kind: 'admitted', lane: this.#currentLane })
-      if (this.#activationCount === 0) this.#retainIdleLane()
-      return false
+  #settleAdmission(lane: PeerAdmittedLane, attemptId: PeerAttemptIdentity, signal: AbortSignal): void {
+    if (this.#admissionObsolete(signal)) {
+      this.#releaseLane?.(lane)
+      this.#settleOwnerCancellation()
+      return
+    }
+    const detached = this.#detachedAdmission
+    if (detached !== undefined && equalDiagnosticIdentities(detached.attemptId, attemptId) &&
+      detached.laneId === lane.laneId && detached.laneEpoch === lane.laneEpoch) {
+      this.#setState({ kind: 'idle' })
+      this.#trace.emit(() => Object.freeze({ stage: 'peer-detached' }), attemptId, detached)
+      if (this.#activationCount > 0) this.#scheduleWave('detachment', false)
+      return
+    }
+    this.#currentLane = Object.freeze({ ...lane })
+    this.#rearm.onAdmitted()
+    this.#setState({ kind: 'admitted', lane: this.#currentLane })
+    if (this.#activationCount === 0 && this.#currentLane !== undefined) this.#retainIdleLane()
   }
 
   #admissionObsolete(signal: AbortSignal): boolean {
@@ -620,7 +491,7 @@ export class PeerRecoverySupervisor {
   #rearmWhenAvailable(): void {
     if (this.#purpose === 'throughput' || this.#activationCount === 0 || this.#terminal !== undefined) return
     const now = this.#activity.now()
-    const delay = this.#budget.nextAttemptDelay(now, WaveBudget.opportunityMilliseconds(this.#policy))
+    const delay = this.#budget.nextAttemptDelay(now, PeerRecoveryWave.opportunityMilliseconds(this.#policy))
     this.#rearm.scheduleWait(this.#clock, now, delay, () => {
       if (this.#activationCount > 0 && (this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted')) {
         this.#scheduleWave('activation', true)
@@ -680,5 +551,4 @@ export class PeerRecoverySupervisor {
       detachment.laneId === this.#currentLane?.laneId &&
       detachment.laneEpoch === this.#currentLane.laneEpoch
   }
-
 }

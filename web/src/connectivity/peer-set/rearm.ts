@@ -1,11 +1,31 @@
-import type { PeerRecoveryClock, PeerRecoveryRearmSource } from './contract'
+import {
+  browserPeerRecoveryClock,
+  type PeerRecoveryClock,
+  type PeerRecoveryRearmSource,
+} from './contract'
 import type { PeerPathNotice } from './wave'
 
 export const MINIMUM_REARM_DELAY_MILLISECONDS = 30_000
 // Browser network transitions commonly fire `online` and `navigator.connection`
-// `change` milliseconds apart. Coalescing a short local burst prevents a single
-// switch from chaining two back-to-back waves when direct P2P is unreachable.
-export const LOCAL_NETWORK_CHANGE_COALESCE_MILLISECONDS = 1_000
+// `change` milliseconds apart, or briefly flap offline before settling.
+// Trailing-edge debouncing at the browser adapter emits one change after the
+// interface settles without hiding subsequent real transitions in recovery policy.
+export const BROWSER_REARM_DEBOUNCE_MILLISECONDS = 150
+
+export interface BrowserNetworkConnection extends Pick<EventTarget, 'addEventListener' | 'removeEventListener'> {
+  readonly type?: string
+  readonly effectiveType?: string
+  readonly rtt?: number
+  readonly downlink?: number
+}
+
+export interface BrowserPeerRecoveryRearmSourceOptions {
+  readonly clock?: PeerRecoveryClock
+  readonly debounceMilliseconds?: number
+  readonly windowTarget?: Pick<EventTarget, 'addEventListener' | 'removeEventListener'>
+  readonly connectionTarget?: BrowserNetworkConnection
+  readonly isOnline?: () => boolean
+}
 
 export type PeerRearmNoticeSource =
   | 'mapping-ready'
@@ -30,27 +50,119 @@ const NOTIFY_MAPPING: PeerNoticeDirective = Object.freeze({ kind: 'notify-wave',
 const NOTIFY_NETWORK_CHANGED: PeerNoticeDirective = Object.freeze({ kind: 'notify-wave', notice: 'network-changed' })
 const REARM_NOW: PeerNoticeDirective = Object.freeze({ kind: 'rearm-now' })
 
+/**
+ * Translates browser connectivity events into settled local network-change
+ * notices: ignores offline states and Chromium RTT/downlink jitter, and
+ * trailing-debounces companion `online` + `navigator.connection` `change` bursts.
+ */
 export class BrowserPeerRecoveryRearmSource implements PeerRecoveryRearmSource {
+  readonly #clock: PeerRecoveryClock
+  readonly #debounceMilliseconds: number
+  readonly #windowTarget: Pick<EventTarget, 'addEventListener' | 'removeEventListener'> | undefined
+  readonly #connectionTarget: BrowserNetworkConnection | undefined
+  readonly #isOnline: (() => boolean) | undefined
+
+  constructor(options: BrowserPeerRecoveryRearmSourceOptions = {}) {
+    const debounce = options.debounceMilliseconds ?? BROWSER_REARM_DEBOUNCE_MILLISECONDS
+    if (!Number.isSafeInteger(debounce) || debounce < 0) {
+      throw new RangeError('Browser rearm debounce must be a non-negative safe integer')
+    }
+    this.#clock = options.clock ?? browserPeerRecoveryClock
+    this.#debounceMilliseconds = debounce
+    this.#windowTarget = options.windowTarget
+    this.#connectionTarget = options.connectionTarget
+    this.#isOnline = options.isOnline
+  }
+
   subscribe(listener: () => void): () => void {
-    const notify = () => {
+    const windowTarget = this.#windowTarget ?? defaultWindowTarget()
+    const connection = this.#connectionTarget ?? browserNetworkConnection()
+    const isOnline = this.#isOnline ?? defaultIsOnline
+    let pending: AbortController | undefined
+    let closed = false
+
+    const isOffline = (): boolean => !isOnline() || connection?.type === 'none'
+    let wasOffline = isOffline()
+    let lastBearerType = connection?.type
+
+    const cancelPending = (): void => {
+      pending?.abort()
+      pending = undefined
+    }
+
+    const emit = (): void => {
+      if (closed || isOffline()) return
       try {
         listener()
       } catch {
         // Browser event delivery must remain outside recovery policy authority.
       }
     }
-    window.addEventListener('online', notify)
-    const connection = browserNetworkConnection()
-    connection?.addEventListener('change', notify)
+
+    const scheduleEmit = (): void => {
+      if (closed) return
+      if (this.#debounceMilliseconds === 0) {
+        emit()
+        return
+      }
+      cancelPending()
+      const timer = new AbortController()
+      pending = timer
+      this.#clock.sleep(this.#debounceMilliseconds, timer.signal).then(() => {
+        if (pending === timer) pending = undefined
+        if (!timer.signal.aborted) emit()
+      }).catch(() => undefined)
+    }
+
+    const onOffline = (): void => {
+      wasOffline = true
+      if (connection !== undefined) lastBearerType = connection.type
+      cancelPending()
+    }
+
+    const onOnline = (): void => {
+      if (isOffline()) {
+        onOffline()
+        return
+      }
+      wasOffline = false
+      if (connection !== undefined) lastBearerType = connection.type
+      scheduleEmit()
+    }
+
+    const onConnectionChange = (): void => {
+      if (isOffline()) {
+        onOffline()
+        return
+      }
+      const nextBearerType = connection?.type
+      const recoveredFromOffline = wasOffline
+      const bearerSwitched = nextBearerType !== undefined &&
+        lastBearerType !== undefined &&
+        nextBearerType !== lastBearerType
+      wasOffline = false
+      lastBearerType = nextBearerType
+      // Chromium fires `navigator.connection` `change` on routine RTT/downlink
+      // estimator fluctuations during relay downloads. Only treat offline
+      // recovery or an actual bearer transition as a local network change.
+      if (recoveredFromOffline || bearerSwitched) scheduleEmit()
+    }
+
+    windowTarget?.addEventListener('online', onOnline)
+    windowTarget?.addEventListener('offline', onOffline)
+    connection?.addEventListener('change', onConnectionChange)
     return () => {
-      window.removeEventListener('online', notify)
-      connection?.removeEventListener('change', notify)
+      closed = true
+      cancelPending()
+      windowTarget?.removeEventListener('online', onOnline)
+      windowTarget?.removeEventListener('offline', onOffline)
+      connection?.removeEventListener('change', onConnectionChange)
     }
   }
 }
 
 /**
- * Owns recovery rearm scheduling across waves: per-source notice coalescing,
+ * Owns recovery rearm scheduling across waves: per-source notice deduplication,
  * deferred mid-wave network-change rearms, platform rearm-source subscription,
  * and the anchored inter-wave cooldown / budget-refill timer.
  */
@@ -79,7 +191,7 @@ export class PeerRecoveryRearmer {
       this.#lastMappingNoticeAt = input.now
       return input.waveActive ? NOTIFY_MAPPING : IGNORE
     }
-    if (!this.#acceptNetworkNotice(input.source, input.now)) return IGNORE
+    if (this.#isDuplicateNetworkNotice(input.source, input.now)) return IGNORE
     if (input.waveActive) {
       this.#recordNetworkNotice(input.source, input.now)
       if (input.allowNetworkRearm) this.#pendingNetworkRearm = true
@@ -96,6 +208,14 @@ export class PeerRecoveryRearmer {
 
   onAttemptReserved(): void {
     this.#pendingNetworkRearm = false
+  }
+
+  onAdmitted(): void {
+    // A healthy direct admission retires any cooldown anchor from an earlier
+    // exhausted wave so a later detachment waits only for actual token refill.
+    this.#lastExhaustedWaveEndedAt = Number.NEGATIVE_INFINITY
+    this.#pendingNetworkRearm = false
+    this.#clearTimer()
   }
 
   recordExhaustedWaveEnd(now: number): void {
@@ -149,11 +269,10 @@ export class PeerRecoveryRearmer {
     this.#unsubscribeSource = undefined
   }
 
-  #acceptNetworkNotice(source: 'remote-network-changed' | 'local-network-changed', now: number): boolean {
-    if (source === 'local-network-changed') {
-      return now - this.#lastLocalNetworkChangeAt >= LOCAL_NETWORK_CHANGE_COALESCE_MILLISECONDS
-    }
-    return now !== this.#lastRemoteNetworkChangeAt
+  #isDuplicateNetworkNotice(source: 'remote-network-changed' | 'local-network-changed', now: number): boolean {
+    return source === 'local-network-changed'
+      ? now === this.#lastLocalNetworkChangeAt
+      : now === this.#lastRemoteNetworkChangeAt
   }
 
   #recordNetworkNotice(source: 'remote-network-changed' | 'local-network-changed', now: number): void {
@@ -168,6 +287,15 @@ export class PeerRecoveryRearmer {
   }
 }
 
-function browserNetworkConnection(): EventTarget | undefined {
-  return (navigator as Navigator & { readonly connection?: EventTarget }).connection
+function defaultWindowTarget(): Pick<EventTarget, 'addEventListener' | 'removeEventListener'> | undefined {
+  return typeof window !== 'undefined' && typeof window.addEventListener === 'function' ? window : undefined
+}
+
+function browserNetworkConnection(): BrowserNetworkConnection | undefined {
+  if (typeof navigator === 'undefined') return undefined
+  return (navigator as Navigator & { readonly connection?: BrowserNetworkConnection }).connection
+}
+
+function defaultIsOnline(): boolean {
+  return typeof navigator === 'undefined' || navigator.onLine !== false
 }
