@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$RulesScript,
-    [scriptblock]$StartWriter = { param($Info) [Diagnostics.Process]::Start($Info) }
+    [scriptblock]$StartWriter = { param($Info) [Diagnostics.Process]::Start($Info) },
+    [int]$WriterTimeoutMilliseconds = 30000
 )
 
 Set-StrictMode -Version Latest
@@ -10,7 +11,6 @@ $pipe = $null
 $process = $null
 $connection = $null
 $exited = $null
-$writerTimeoutMilliseconds = 30000
 $resultTimeoutMilliseconds = 5000
 $pipeBufferBytes = 4096
 try {
@@ -43,7 +43,7 @@ try {
     # retains ownership, and prefer a delivered result when both are signalled.
     $exited = [Threading.ManualResetEvent]::new($false)
     $exited.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($process.Handle, $false)
-    $ready = [Threading.WaitHandle]::WaitAny(@($connection.AsyncWaitHandle, $exited), $writerTimeoutMilliseconds)
+    $ready = [Threading.WaitHandle]::WaitAny(@($connection.AsyncWaitHandle, $exited), $WriterTimeoutMilliseconds)
     if ($ready -eq [Threading.WaitHandle]::WaitTimeout) { throw 'Timed out waiting for the firewall rule writer.' }
     if ($ready -eq 1 -and -not $connection.IsCompleted) {
         throw "Firewall rule writer exited before reporting a result (exit $($process.ExitCode))."
@@ -55,15 +55,22 @@ try {
         if (-not $read.Wait($resultTimeoutMilliseconds)) { throw 'Timed out reading the firewall rule result.' }
         $result = $read.Result | ConvertFrom-Json
         if (-not $process.WaitForExit($resultTimeoutMilliseconds)) { throw 'The firewall rule writer did not exit.' }
-        if ($null -eq $result -or $result.Code -ne $process.ExitCode) { throw 'The firewall rule writer returned an inconsistent result.' }
+        if ($result.Code -isnot [int] -or $result.Changed -isnot [bool] -or $result.Code -ne $process.ExitCode) {
+            throw 'The firewall rule writer returned an inconsistent result.'
+        }
         $result | ConvertTo-Json -Compress
     } finally { $reader.Dispose() }
 } catch {
-    $code = 1
-    $exception = $_.Exception
-    while ($null -ne $exception) {
-        if ($exception -is [ComponentModel.Win32Exception]) { $code = $exception.NativeErrorCode; break }
-        $exception = $exception.InnerException
+    # After launch the writer may commit even after the pipe closes. Only
+    # startup errors can speak for the writer without a verified reply.
+    $code = $null
+    if ($null -eq $process) {
+        $code = 1
+        $exception = $_.Exception
+        while ($null -ne $exception) {
+            if ($exception -is [ComponentModel.Win32Exception]) { $code = $exception.NativeErrorCode; break }
+            $exception = $exception.InnerException
+        }
     }
     @{ Code = $code; Detail = $_.Exception.Message } | ConvertTo-Json -Compress
 } finally {

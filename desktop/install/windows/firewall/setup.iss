@@ -1,16 +1,29 @@
 const
   FirewallTask = 'firewall';
   UacCancelled = 1223;
-  // Inno replaces its uninstall key on upgrade. The receipt only decides
-  // whether to offer removal. The writer verifies ownership independently.
-  FirewallKey = 'Software\' + IdentityName + '.Firewall';
-  FirewallLauncher = 'Launcher';
 
 type
-  TFirewallOutcome = (foSkipped, foApplied, foUnchanged, foPreserved, foDeclined, foPartial, foFailed);
+  TFirewallOutcome = (foSkipped, foApplied, foUnchanged, foPreserved, foDeclined, foPartial, foFailed, foUnknown);
 
 var
   FirewallOutcome: TFirewallOutcome;
+
+function FirewallWarning(Outcome: TFirewallOutcome): Boolean;
+begin
+  Result := Outcome in [foPartial, foFailed, foUnknown];
+end;
+
+function ExecuteFirewall(const Command: String; var Failure: TFailureDetail): Boolean;
+begin
+  try
+    Result := RunChecked('firewall', ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + Command,
+      ExtractFileDir(LauncherPath), Failure);
+  except
+    Failure := FailureAt('firewall');
+    Result := False;
+  end;
+end;
 
 function RunFirewall(const Command, Intent, Recovery: String): TFirewallOutcome;
 var
@@ -20,25 +33,20 @@ begin
   Trace('firewall_requested', 'intent=' + Intent);
   Result := foFailed;
   Outcome := 'failed';
-  try
-    if RunChecked('firewall', ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + Command,
-      ExtractFileDir(LauncherPath), Failure) then
-    begin
-      Result := foApplied;
-      Outcome := 'applied';
-    end
-    else if Failure.Source = csChildExit then
-      case Failure.Code of
-        FirewallUnchangedExit: begin Result := foUnchanged; Outcome := 'unchanged'; end;
-        FirewallPreservedExit: begin Result := foPreserved; Outcome := 'preserved_external'; end;
-        UacCancelled: begin Result := foDeclined; Outcome := 'declined'; end;
-        FirewallPartialExit: begin Result := foPartial; Outcome := 'partial'; end;
-      end;
-  except
-    Failure := FailureAt('firewall');
-  end;
-  if Result in [foPartial, foFailed] then
+  if ExecuteFirewall(Command, Failure) then
+  begin
+    Result := foApplied;
+    Outcome := 'applied';
+  end
+  else if Failure.Source = csChildExit then
+    case Failure.Code of
+      FirewallUnchangedExit: begin Result := foUnchanged; Outcome := 'unchanged'; end;
+      FirewallPreservedExit: begin Result := foPreserved; Outcome := 'preserved_external'; end;
+      UacCancelled: begin Result := foDeclined; Outcome := 'declined'; end;
+      FirewallPartialExit: begin Result := foPartial; Outcome := 'partial'; end;
+      FirewallUnknownExit: begin Result := foUnknown; Outcome := 'unknown'; end;
+    end;
+  if FirewallWarning(Result) then
     ReportProblem('firewall_warning', 'firewall', Intent + '_' + Outcome + FailureFields(Failure, ''), Recovery);
   Trace('firewall_result', 'intent=' + Intent + ' outcome=' + Outcome + FailureFields(Failure, ''));
 end;
@@ -53,12 +61,24 @@ begin
   else if not Selected then
     Trace('firewall_result', 'outcome=skipped reason=unselected')
   else
-  begin
     Result := RunFirewall(FirewallAddCommand, 'add_missing', 'retry_setup');
-    // Existing third-party policy alone gives this install nothing to remove.
-    if Result in [foApplied, foUnchanged, foPartial] then
-      if not RegWriteStringValue(HKCU, FirewallKey, FirewallLauncher, LauncherPath) then
-        Trace('firewall_receipt_failed', 'recovery=remove_manually');
+end;
+
+function HasOwnedFirewallRules: Boolean;
+var
+  Failure: TFailureDetail;
+begin
+  // A writer can finish after Setup stops waiting. A same-path reinstall
+  // must find those rules even when the user skipped configuration.
+  Result := ExecuteFirewall(FirewallInspectCommand, Failure);
+  if Result then
+    Trace('firewall_result', 'intent=inspect outcome=present')
+  else if (Failure.Source = csChildExit) and (Failure.Code = FirewallAbsentExit) then
+    Trace('firewall_result', 'intent=inspect outcome=absent')
+  else
+  begin
+    Trace('firewall_result', 'intent=inspect outcome=unknown' + FailureFields(Failure, ''));
+    ReportProblem('firewall_warning', 'firewall', 'inspect_unknown' + FailureFields(Failure, ''), 'remove_manually');
   end;
 end;
 
@@ -70,24 +90,21 @@ end;
 
 procedure OfferFirewallRemoval(Silent: Boolean);
 var
-  Recorded: String;
   Outcome: TFirewallOutcome;
 begin
-  if not RegQueryStringValue(HKCU, FirewallKey, FirewallLauncher, Recorded) then
-    Exit;
-  // Never use the receipt itself as a command target, even after relocation.
   if Silent then
-    Trace('firewall_result', 'intent=remove outcome=skipped reason=silent')
-  else if CompareText(Recorded, LauncherPath) <> 0 then
-    Trace('firewall_result', 'intent=remove outcome=skipped reason=path_changed')
-  else if not ({#FirewallConfirmRemoval}) then
+  begin
+    Trace('firewall_result', 'intent=remove outcome=skipped reason=silent');
+    Exit;
+  end;
+  if not HasOwnedFirewallRules then
+    Exit;
+  if not ({#FirewallConfirmRemoval}) then
     Trace('firewall_result', 'intent=remove outcome=skipped reason=unselected')
   else
   begin
     Outcome := RunFirewall(FirewallRemoveCommand, 'remove', 'remove_manually');
-    if Outcome in [foPartial, foFailed] then
+    if FirewallWarning(Outcome) then
       SuppressibleMsgBox(CustomMessage('FirewallRemovalWarning'), mbInformation, MB_OK, IDOK);
   end;
-  RegDeleteValue(HKCU, FirewallKey, FirewallLauncher);
-  RegDeleteKeyIfEmpty(HKCU, FirewallKey);
 end;

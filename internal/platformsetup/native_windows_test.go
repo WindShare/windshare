@@ -34,10 +34,11 @@ func TestWindowsAdapterSeparatesElevationAndRuleOutcomes(t *testing.T) {
 		{"remove", true, false, RemoveRules, `{"Code":0,"Changed":true}`, nil, RulesRemoved},
 		{"no changes", true, false, AddMissingRules, `{"Code":0,"Changed":false}`, nil, RulesUnchanged},
 		{"partial", true, false, RestoreRules, `{"Code":1,"Changed":true,"Detail":"write failed"}`, errors.New("exit 1"), RulesPartial},
-		{"missing change result", true, false, RestoreRules, `{"Code":0}`, nil, OperationFailed},
-		{"bad response", true, false, RestoreRules, `bad json`, nil, OperationFailed},
-		{"missing result", true, false, RestoreRules, `{}`, nil, OperationFailed},
-		{"failed process with success output", true, false, RestoreRules, `{"Code":0,"Changed":true}`, errors.New("process failure"), OperationFailed},
+		{"missing change result", true, false, RestoreRules, `{"Code":0}`, nil, OperationUnknown},
+		{"bad response", true, false, RestoreRules, `bad json`, nil, OperationUnknown},
+		{"missing result", true, false, RestoreRules, `{}`, nil, OperationUnknown},
+		{"lost reply", false, true, RemoveRules, `{"Code":null,"Detail":"lost connection"}`, nil, OperationUnknown},
+		{"failed process with success output", true, false, RestoreRules, `{"Code":0,"Changed":true}`, errors.New("process failure"), OperationUnknown},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			runs := 0
@@ -145,7 +146,7 @@ function New-NetFirewallRule { throw 'Injected rule write failure.' }
 }
 
 func TestElevationReportsEarlyWriterExit(t *testing.T) {
-	// A lost result must fail even if the writer happened to exit successfully.
+	// A successful exit alone says nothing about the changes made.
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	const launch = ` -StartWriter {
@@ -155,10 +156,10 @@ func TestElevationReportsEarlyWriterExit(t *testing.T) {
 }`
 	output, err := runPowerShell(ctx, elevatedRuleScript("exit 0")+launch)
 	var result struct {
-		Code   int
+		Code   *int
 		Detail string
 	}
-	if err != nil || json.Unmarshal(output, &result) != nil || result.Code == 0 || !strings.Contains(result.Detail, "exit 0") {
+	if err != nil || json.Unmarshal(output, &result) != nil || result.Code != nil || !strings.Contains(result.Detail, "exit 0") {
 		t.Fatal(string(output), err)
 	}
 }

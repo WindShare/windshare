@@ -82,7 +82,7 @@ func TestDoctorAlwaysInspectsDespiteInstallationHistory(t *testing.T) {
 }
 
 func TestSetupPersistsOnlyCompletedOperationsAndAlwaysRechecks(t *testing.T) {
-	for _, state := range []OperationState{RulesApplied, RulesUnchanged, RulesPartial, AuthorizationDeclined, PermissionRequired, OperationFailed} {
+	for _, state := range []OperationState{RulesApplied, RulesUnchanged, RulesPartial, OperationUnknown, AuthorizationDeclined, PermissionRequired, OperationFailed} {
 		t.Run(string(state), func(t *testing.T) {
 			store := FilePreferences{Path: filepath.Join(t.TempDir(), PreferenceFileName)}
 			if err := store.Save(Preference{Choice: Skip}); err != nil {
@@ -114,7 +114,7 @@ func TestSetupPersistsOnlyCompletedOperationsAndAlwaysRechecks(t *testing.T) {
 }
 
 func TestRemoveForgetsOnlyMatchingInstallation(t *testing.T) {
-	for _, state := range []OperationState{RulesRemoved, RulesUnchanged, RulesPartial} {
+	for _, state := range []OperationState{RulesRemoved, RulesUnchanged, RulesPartial, OperationUnknown} {
 		t.Run(string(state), func(t *testing.T) { checkRemovalPreference(t, state) })
 	}
 }
@@ -132,7 +132,7 @@ func checkRemovalPreference(t *testing.T, state OperationState) {
 		}}
 		_, report := service.Setup(t.Context(), RemoveRules, false)
 		want := preference
-		if preference.Executable == "WIND.exe" && state != RulesPartial {
+		if preference.Executable == "WIND.exe" && (state == RulesRemoved || state == RulesUnchanged) {
 			want = Preference{}
 		}
 		if report.Preference != want {

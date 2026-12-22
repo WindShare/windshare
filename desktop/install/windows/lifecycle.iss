@@ -204,7 +204,7 @@ begin
   end;
   NotifyPreservedGenerations(WizardSilent());
   FirewallOutcome := ConfigureFirewall({#FirewallSilent}, WizardIsTaskSelected(FirewallTask));
-  if GenerationsPreserved or not Recorded or not ShortcutsOK or (FirewallOutcome in [foPartial, foFailed]) or
+  if GenerationsPreserved or not Recorded or not ShortcutsOK or FirewallWarning(FirewallOutcome) or
     (IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed]) then
     Outcome := 'partial'
   else

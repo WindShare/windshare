@@ -219,10 +219,13 @@ ${runEntries.join('\n')}
 const
   DesktopAppId = '{#DesktopId}';
   FirewallAddCommand = '${assertInnoSafe(environment.firewall.add, 'add firewall rules')}';
+  FirewallInspectCommand = '${assertInnoSafe(environment.firewall.inspect, 'inspect firewall rules')}';
   FirewallRemoveCommand = '${assertInnoSafe(environment.firewall.remove, 'remove firewall rules')}';
   FirewallUnchangedExit = ${firewallExit.unchanged};
   FirewallPreservedExit = ${firewallExit.preserved};
   FirewallPartialExit = ${firewallExit.partial};
+  FirewallUnknownExit = ${firewallExit.unknown};
+  FirewallAbsentExit = ${firewallExit.absent};
   PackageVersion = '{#InstallerVersion}';
   PackageMode = '{#InstallerMode}';
   PackageDigest = '${payloadDigest(payload, readPayload)}';

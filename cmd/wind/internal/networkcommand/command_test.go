@@ -78,7 +78,7 @@ func TestCommandsKeepReadingPreferenceAndMutationIndependent(t *testing.T) {
 }
 
 func TestCommandFailuresRemainSeparateFromPolicyVerdicts(t *testing.T) {
-	for _, state := range []platformsetup.OperationState{platformsetup.AuthorizationDeclined, platformsetup.PermissionRequired, platformsetup.OperationFailed, platformsetup.RulesPartial, platformsetup.OperationUnsupported} {
+	for _, state := range []platformsetup.OperationState{platformsetup.AuthorizationDeclined, platformsetup.PermissionRequired, platformsetup.OperationFailed, platformsetup.RulesPartial, platformsetup.OperationUnknown, platformsetup.OperationUnsupported} {
 		service := &fakeService{supportsSetup: state != platformsetup.OperationUnsupported, operation: platformsetup.Operation{State: state, Detail: "failure"}}
 		runner := Runner{Setup: service, InspectRules: service.InspectRules, Output: &recordedLines{}}
 		if code := runner.Run(t.Context(), "setup", []string{"network"}); code != command.ExitFailure || service.elevation {

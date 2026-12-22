@@ -25,6 +25,7 @@ const (
 	RulesRemoved          OperationState = "removed"
 	RulesUnchanged        OperationState = "unchanged"
 	RulesPartial          OperationState = "partial"
+	OperationUnknown      OperationState = "unknown"
 	AuthorizationDeclined OperationState = "authorization-declined"
 	PermissionRequired    OperationState = "permission-required"
 	OperationFailed       OperationState = "failed"

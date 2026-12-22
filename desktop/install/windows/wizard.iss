@@ -88,12 +88,14 @@ begin
   if WizardSilent() then
     Exit;
   Notice := IntegrationNotice;
-  if FirewallOutcome in [foPartial, foFailed] then
+  if FirewallWarning(FirewallOutcome) then
   begin
     if Notice <> '' then
       Notice := Notice + #13#10#13#10;
     if FirewallOutcome = foPartial then
       Notice := Notice + CustomMessage('FirewallPartial')
+    else if FirewallOutcome = foUnknown then
+      Notice := Notice + CustomMessage('FirewallUnknown')
     else
       Notice := Notice + CustomMessage('FirewallWarning');
   end;

@@ -123,7 +123,7 @@ export function fixture(t, {
     // Only fixture executables have a headless interactive mode. Production
     // always consults WizardSilent() and has no command-line override.
     firewall: {
-      ...(firewall ?? { add: disabled, remove: disabled }),
+      ...(firewall ?? { add: disabled, inspect: disabled, remove: disabled }),
       silent: "WizardSilent() and (ExpandConstant('{param:PROBEINTERACTIVE|0}') <> '1')",
       uninstallSilent: "UninstallSilent() and (ExpandConstant('{param:PROBEINTERACTIVE|0}') <> '1')",
       confirmRemoval: "ExpandConstant('{param:PROBEREMOVE|0}') = '1'",
@@ -131,7 +131,6 @@ export function fixture(t, {
   };
   const registry = 'HKCU\\' + environment.classesKey;
   const shortcutKey = registry + '.Shortcuts';
-  const firewallKey = registry + '.Firewall';
   const attemptKey = registry + '.Setup';
   const uninstallKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + identity + '}_is1';
   const serverKey = registry + '\\CLSID\\{' + clsid + '}\\InprocServer32';
@@ -194,7 +193,7 @@ export function fixture(t, {
       assertMenuUnregistered();
       assert.equal(spawnSync('reg.exe', ['query', shortcutKey, '/reg:64'], quiet).status, 1);
     } finally {
-      for (const key of [registry, shortcutKey, firewallKey, attemptKey, uninstallKey]) {
+      for (const key of [registry, shortcutKey, attemptKey, uninstallKey]) {
         spawnSync('reg.exe', ['delete', key, '/f', '/reg:64'], quiet);
       }
       // The uninstaller's temporary child finishes deleting its own log after the parent exits.
@@ -239,7 +238,7 @@ export function fixture(t, {
 
   return {
     root, app, build, dir, problem, identity, name, install, log, pending, selector, serverKey, state, uninstall,
-    attemptKey, uninstallKey, firewallKey, assertDesktopTask,
+    attemptKey, uninstallKey, assertDesktopTask,
     startShortcut, desktopShortcut, assertMenuRegistered, assertMenuUnregistered, verbKey,
     verifyLinks: (...paths) => assertLaunchers(app, name, paths),
   };

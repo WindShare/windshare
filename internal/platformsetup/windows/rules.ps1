@@ -7,7 +7,7 @@ $changed = $false
 $owned = @{}
 $detail = ''
 try {
-    if ($RuleAction -notin 'add-missing', 'restore', 'remove') { throw 'Unknown firewall operation.' }
+    if ($RuleAction -notin 'inspect', 'add-missing', 'restore', 'remove') { throw 'Unknown firewall operation.' }
     $path = [IO.Path]::GetFullPath($Executable)
     $hasher = [Security.Cryptography.SHA256]::Create()
     try { $digest = $hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($path.ToLowerInvariant())) }
@@ -36,6 +36,8 @@ try {
         }
         $owned.Add($rule.Name, $rule)
     }
+    # Repeat this same ownership check after consent, before removing anything.
+    if ($RuleAction -eq 'inspect') { return ($owned.Count -gt 0) }
     # Even a narrow allow or block is a deliberate policy for its protocol.
     # Finish all reads before writing so a failed lookup cannot widen access.
     $preserved = @()
@@ -57,6 +59,7 @@ try {
         }
     }
 } catch {
+    if ($RuleAction -eq 'inspect') { throw }
     if ($resultCode -eq 0) {
         $resultCode = if ($_.Exception -is [UnauthorizedAccessException]) { 5 } else { 1 }
     }
