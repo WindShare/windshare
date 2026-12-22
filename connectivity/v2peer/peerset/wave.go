@@ -38,11 +38,7 @@ type peerWave struct {
 	deferred      *reservedAttempt
 }
 
-func (p *Path) beginWave(emitRestart bool) *peerWave {
-	p.mu.Lock()
-	p.hints.clear()
-	generation := p.replacedGeneration
-	p.mu.Unlock()
+func (p *Path) newWave(generation uint64, emitRestart bool) *peerWave {
 	if emitRestart && generation > 0 {
 		p.traceDirectWaveRestarted(generation)
 	}
@@ -53,8 +49,21 @@ func (p *Path) beginWave(emitRestart bool) *peerWave {
 	}
 }
 
+func (p *Path) beginWave(emitRestart bool) *peerWave {
+	p.mu.Lock()
+	p.hints.clear()
+	generation := p.replacedGeneration
+	p.mu.Unlock()
+	return p.newWave(generation, emitRestart)
+}
+
 func (p *Path) allowsLocalWaveRestart() bool {
 	return p.config.Purpose != v2signal.ThroughputExploration
+}
+
+func (p *Path) hasPendingLocalWaveLocked(waveGeneration uint64) bool {
+	return p.allowsLocalWaveRestart() && p.ctx.Err() == nil &&
+		p.replacedGeneration > waveGeneration && p.demand == ContentDemand && !p.retired && !p.closing
 }
 
 func (p *Path) hasPendingLocalWave(waveGeneration uint64) bool {
@@ -62,7 +71,7 @@ func (p *Path) hasPendingLocalWave(waveGeneration uint64) bool {
 		return false
 	}
 	p.mu.Lock()
-	ok := p.replacedGeneration > waveGeneration && p.demand == ContentDemand && !p.retired && !p.closing
+	ok := p.hasPendingLocalWaveLocked(waveGeneration)
 	p.mu.Unlock()
 	return ok
 }
@@ -105,6 +114,15 @@ func (p *Path) waitNextWave(w *peerWave) (*peerWave, *Result) {
 	if stop := p.finishStopLocked(nativeRetired); stop != nil {
 		p.mu.Unlock()
 		return nil, stop
+	}
+	// Re-check local network replacement under the terminal commit lock so a
+	// switch arriving during setResourceActive/nativeRetired starts the new
+	// network's wave instead of terminating WaveSinglePerNetwork prematurely.
+	if p.hasPendingLocalWaveLocked(prevGeneration) {
+		p.hints.clear()
+		generation := p.replacedGeneration
+		p.mu.Unlock()
+		return p.newWave(generation, true), nil
 	}
 	if p.stopsAfterWave() || p.demand == BrowseDemand {
 		result := Result{Cause: ErrWaveExhausted}
