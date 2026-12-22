@@ -85,7 +85,7 @@ end;
 function ConfirmFirewallRemoval: Boolean;
 begin
   Result := SuppressibleMsgBox(CustomMessage('RemoveFirewallRules'), mbConfirmation,
-    MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+    MB_YESNO or MB_DEFBUTTON1, IDNO) = IDYES;
 end;
 
 procedure OfferFirewallRemoval(Silent: Boolean);
