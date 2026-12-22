@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/socketauthority"
@@ -24,7 +25,11 @@ func TestAddressSelectionInterleavesInterfacesBeforeExtraAddresses(t *testing.T)
 		netip.MustParseAddr("192.168.1.1"), netip.MustParseAddr("2001:db8:2::1"),
 		netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("2001:db8:1::2"),
 	}
-	if got := Select(inputs, nil); !slices.Equal(got, want) {
+	routes := []networkstate.Route{
+		{InterfaceIndex: 1, Family: 4}, {InterfaceIndex: 1, Family: 6},
+		{InterfaceIndex: 2, Family: 4}, {InterfaceIndex: 2, Family: 6},
+	}
+	if got := Select(inputs, routes); !slices.Equal(got, want) {
 		t.Fatalf("interface opportunity=%v, want %v", got, want)
 	}
 }
@@ -114,8 +119,8 @@ func TestAddressSelectionNormalizesMappedIPv4AndIgnoresInvalidRouteIndex(t *test
 	got := Select(inputs, routes)
 	want := []netip.Addr{
 		netip.MustParseAddr("192.168.1.10"),
-		netip.MustParseAddr("240e:390::6"),
 		netip.MustParseAddr("10.0.0.5"),
+		netip.MustParseAddr("240e:390::6"),
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("Select = %v, want %v", got, want)
@@ -378,4 +383,145 @@ func TestAddressSelectionScopesFakeIPFilterToVPNAndRanksRFC2544AsNonGlobal(t *te
 			t.Fatalf("Select = %v, want %v", got, want)
 		}
 	})
+}
+
+func TestBoundSourceKeepsItsSlotWithoutDisplacingGeneralDefaults(t *testing.T) {
+	primary := netip.MustParseAddr("2001:db8::1")
+	bound := netip.MustParseAddr("192.168.1.200")
+	lan := netip.MustParseAddr("192.168.1.2")
+	inputs := []networkstate.Address{
+		{InterfaceIndex: 1, IP: lan},
+		{InterfaceIndex: 1, IP: bound},
+		{InterfaceIndex: 2, IP: primary},
+	}
+	routes := []networkstate.Route{
+		{InterfaceIndex: 1, Family: 4, Origin: networkstate.RoutePolicyUDP, Source: netip.PrefixFrom(bound, bound.BitLen())},
+		{InterfaceIndex: 2, Family: 6, Metric: ^uint32(0)},
+	}
+	if got := Select(inputs, routes); !slices.Equal(got, []netip.Addr{primary, bound, lan}) {
+		t.Fatalf("mixed defaults = %v", got)
+	}
+	// Routers for an excluded source must not promote unrelated addresses.
+	inputs = append(inputs[:1], networkstate.Address{InterfaceIndex: 3, IP: netip.MustParseAddr("192.168.2.1"), Class: networkstate.ClassWiFi})
+	if got := Candidates(inputs, routes).Primary; len(got) != 2 || got[0].InterfaceIndex != 3 {
+		t.Fatalf("orphaned source: %v", got)
+	}
+}
+
+func TestPolicyOnlyIPv6SurvivesSnapshotAndSocketSelection(t *testing.T) {
+	source := netip.MustParseAddr("2001:db8:1::7")
+	observer := networkstate.Observer{}
+	snap, _ := observer.Observe(networkstate.State{
+		Addresses: []networkstate.Address{{InterfaceIndex: 4, IP: source}, {InterfaceIndex: 4, IP: netip.MustParseAddr("2001:db8:2::7")}},
+		Routes:    []networkstate.Route{{InterfaceIndex: 4, Family: 6, Origin: networkstate.RoutePolicyUDP, Source: netip.PrefixFrom(source, source.BitLen())}},
+	}, time.Now())
+	plan := Candidates(snap.Addresses(), snap.Routes()).SocketPlan()
+	if !slices.Equal(plan.Primary, []netip.Addr{source}) || plan.HostOnly != netip.MustParseAddr("2001:db8:2::7") {
+		t.Fatalf("IPv6 socket plan = %v", plan)
+	}
+	authority := socketauthority.New(socketauthority.Config{})
+	if _, err := authority.Request([16]byte{1}, snap.GenerationID(), [16]byte{2}, plan); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPolicyUplinkProtectsSiblingLANFromVirtualBridges(t *testing.T) {
+	const uplink = 40
+	v6 := netip.MustParseAddr("2001:db8:1::5")
+	lan := netip.MustParseAddr("192.168.10.5")
+	addresses := []networkstate.Address{
+		{InterfaceIndex: uplink, Class: networkstate.ClassVirtual, IP: v6},
+		{InterfaceIndex: uplink, Class: networkstate.ClassVirtual, IP: lan},
+	}
+	for i := 1; i <= socketauthority.MaxAddressesPerPath; i++ {
+		addresses = append(addresses, networkstate.Address{InterfaceIndex: i, Class: networkstate.ClassVirtual,
+			IP: netip.AddrFrom4([4]byte{172, 16, byte(i), 1})})
+	}
+	route := networkstate.Route{InterfaceIndex: uplink, Family: 6, Origin: networkstate.RoutePolicyUDP, Source: netip.PrefixFrom(v6, v6.BitLen())}
+	got := Select(addresses, []networkstate.Route{route})
+	if len(got) != socketauthority.MaxAddressesPerPath || got[0] != v6 || got[1] != lan || route.AppliesTo(uplink, lan) {
+		t.Fatalf("routed bridge lost its LAN or granted it a default: %v", got)
+	}
+	if got := Select(addresses[1:], []networkstate.Route{route}); slices.Contains(got, lan) {
+		t.Fatalf("absent policy source promoted the bridge: %v", got)
+	}
+}
+
+func TestPublicPolicyIPv6LeadsULAAndKeepsAFamilySlot(t *testing.T) {
+	public := netip.MustParseAddr("2001:db8:1::5")
+	ula := netip.MustParseAddr("fd00::5")
+	const nic = 42
+	addresses := []networkstate.Address{{InterfaceIndex: nic, IP: ula}, {InterfaceIndex: nic, IP: public}}
+	routes := []networkstate.Route{
+		{InterfaceIndex: nic, Family: 6, Source: netip.MustParsePrefix("fd00::/64")},
+		{InterfaceIndex: nic, Family: 6, Source: netip.PrefixFrom(public, 128), Origin: networkstate.RoutePolicyUDP, Metric: 100},
+	}
+	if got := Select(addresses, routes); !slices.Equal(got, []netip.Addr{public, ula}) {
+		t.Fatal(got)
+	}
+	for i := 1; i <= socketauthority.MaxAddressesPerPath; i++ {
+		addresses = append(addresses, networkstate.Address{InterfaceIndex: i, IP: netip.AddrFrom4([4]byte{10, 0, byte(i), 2})})
+		routes = append(routes, networkstate.Route{InterfaceIndex: i, Family: 4})
+	}
+	for _, input := range [][]networkstate.Address{addresses, addresses[1:]} {
+		if got := Select(input, routes); len(got) != socketauthority.MaxAddressesPerPath || got[1] != public {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestUnconfirmedIPv6UsesOnlyOneSpareSlot(t *testing.T) {
+	a := netip.MustParseAddr("2001:db8:1::5")
+	b := netip.MustParseAddr("2001:db8:2::5")
+	v4 := netip.MustParseAddr("192.168.1.5")
+	input := []networkstate.Address{{InterfaceIndex: 7, IP: v4}, {InterfaceIndex: 7, IP: b}, {InterfaceIndex: 7, IP: a}}
+	routes := []networkstate.Route{{InterfaceIndex: 7, Family: 4}}
+	got := Candidates(input, routes)
+	if len(got.Primary) != 1 || got.Primary[0].IP != v4 || got.HostOnly.IP != a {
+		t.Fatalf("unexpected plan %+v", got)
+	}
+	slices.Reverse(input)
+	if again := Candidates(input, routes); again.HostOnly != got.HostOnly {
+		t.Fatal(again)
+	}
+	for i := 1; i < socketauthority.MaxAddressesPerPath; i++ {
+		input = append(input, networkstate.Address{InterfaceIndex: 7, IP: netip.AddrFrom4([4]byte{192, 168, 2, byte(i)})})
+	}
+	got = Candidates(input, routes)
+	if len(got.Primary) != socketauthority.MaxAddressesPerPath || got.HostOnly.IP.IsValid() {
+		t.Fatalf("standby displaced primary: %v", got)
+	}
+}
+
+func TestUnroutedVirtualIPv6UsesOnlySpareLANCapacity(t *testing.T) {
+	const limit = socketauthority.MaxAddressesPerPath
+	bridge := networkstate.Address{InterfaceIndex: 2, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("2001:db8::2")}
+	addresses := []networkstate.Address{bridge}
+	for i := 1; i <= limit; i++ {
+		addresses = append(addresses, networkstate.Address{
+			InterfaceIndex: 1, Class: networkstate.ClassEthernet, IP: netip.AddrFrom4([4]byte{192, 168, 1, byte(i)}),
+		})
+	}
+
+	full := Candidates(addresses, nil)
+	if len(full.Primary) != limit || full.HostOnly.IP.IsValid() {
+		t.Fatalf("unrouted bridge displaced a LAN address: %+v", full)
+	}
+	spare := Candidates(addresses[:limit], nil)
+	if len(spare.Primary) != limit-1 || spare.HostOnly.IP != bridge.IP {
+		t.Fatalf("unused slot should allow a host-only bridge address: %+v", spare)
+	}
+}
+
+func TestPolicyTransportDoesNotChooseBetweenInterfaces(t *testing.T) {
+	a := netip.MustParseAddr("192.168.1.2")
+	b := netip.MustParseAddr("192.168.2.2")
+	addresses := []networkstate.Address{{IP: a, InterfaceIndex: 1}, {IP: b, InterfaceIndex: 2}}
+	routes := []networkstate.Route{
+		{Family: 4, InterfaceIndex: 1, Origin: networkstate.RoutePolicyUDP, Source: netip.PrefixFrom(a, 32), Metric: 100},
+		{Family: 4, InterfaceIndex: 2, Origin: networkstate.RoutePolicyTCP, Source: netip.PrefixFrom(b, 32), Metric: 5},
+	}
+	if got := Select(addresses, routes); !slices.Equal(got, []netip.Addr{b, a}) {
+		t.Fatal(got)
+	}
 }

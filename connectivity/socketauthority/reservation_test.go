@@ -10,7 +10,7 @@ import (
 
 func socketRequest(t *testing.T, a *Authority, path byte) *Request {
 	t.Helper()
-	r, err := a.Request([16]byte{1}, 1, [16]byte{path}, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
+	r, err := a.Request([16]byte{1}, 1, [16]byte{path}, AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestOptionalTCPPoolIsIsolatedFromMandatoryUDP(t *testing.T) {
 	if capacity.Error() == "" || !errors.Is(err, ErrCapacity) {
 		t.Fatal(err)
 	}
-	lease, err := first.Activate()
+	lease, err := first.Activate(netip.Addr{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestOptionalTCPPoolIsIsolatedFromMandatoryUDP(t *testing.T) {
 	if err != nil {
 		t.Fatal("TCP listener starved mandatory UDP reservation", err)
 	}
-	thirdLease, err := third.Activate()
+	thirdLease, err := third.Activate(netip.Addr{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestOptionalTCPPoolIsIsolatedFromMandatoryUDP(t *testing.T) {
 	if !ok || !errors.Is(err, ErrCapacity) || tcpCap.Protocol != "tcp" || tcpCap.Used != 1 || tcpCap.Requested != 1 || tcpCap.Limit != 1 {
 		t.Fatalf("expected isolated TCP capacity error, got %v", err)
 	}
-	if _, err := first.Activate(); !errors.Is(err, ErrInvalid) {
+	if _, err := first.Activate(netip.Addr{}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("reservation activated twice", err)
 	}
 	first.Close()
@@ -132,7 +132,7 @@ func TestMultiHomedOptionalPathsAndEssentialReserveFitDefaultBudgets(t *testing.
 			}
 			openPath := func(path byte, optional bool) *Lease {
 				t.Helper()
-				req, err := a.Request([16]byte{1}, 1, [16]byte{path}, addresses)
+				req, err := a.Request([16]byte{1}, 1, [16]byte{path}, AddressPlan{Primary: addresses})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -145,7 +145,7 @@ func TestMultiHomedOptionalPathsAndEssentialReserveFitDefaultBudgets(t *testing.
 				if err != nil {
 					t.Fatalf("path %d (optional=%v) reserve failed: %v", path, optional, err)
 				}
-				lease, err := res.Activate()
+				lease, err := res.Activate(netip.Addr{})
 				if err != nil {
 					t.Fatalf("path %d activate failed: %v", path, err)
 				}
@@ -167,7 +167,7 @@ func TestMultiHomedOptionalPathsAndEssentialReserveFitDefaultBudgets(t *testing.
 			openPath(2, true)
 			openPath(3, true)
 			if addressCount == MaxAddressesPerPath {
-				req, err := a.Request([16]byte{1}, 1, [16]byte{4}, addresses)
+				req, err := a.Request([16]byte{1}, 1, [16]byte{4}, AddressPlan{Primary: addresses})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -187,7 +187,7 @@ func TestOptionalTCPRespectsEssentialTCPReserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := firstRes.Activate()
+	first, err := firstRes.Activate(netip.Addr{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestOptionalTCPRespectsEssentialTCPReserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opt, err := optRes.Activate()
+	opt, err := optRes.Activate(netip.Addr{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestOptionalTCPRespectsEssentialTCPReserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	essential, err := essentialRes.Activate()
+	essential, err := essentialRes.Activate(netip.Addr{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestReservationRetainsExistingPathAndRejectsRetirement(t *testing.T) {
 			defer a.Close()
 			r := socketRequest(t, a, 1)
 			initial, _ := r.Reserve()
-			lease, err := initial.Activate()
+			lease, err := initial.Activate(netip.Addr{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -245,7 +245,7 @@ func TestReservationRetainsExistingPathAndRejectsRetirement(t *testing.T) {
 			case "authority":
 				_ = a.Close()
 			}
-			reused, err := retained.Activate()
+			reused, err := retained.Activate(netip.Addr{})
 			if retirement == "none" {
 				if err != nil {
 					t.Fatal(err)
@@ -274,7 +274,7 @@ func TestReservationAbandonmentAndFailedActivationReturnCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.Activate(); err == nil {
+	if _, err := second.Activate(netip.Addr{}); err == nil {
 		t.Fatal("bind failure lost")
 	}
 	third, err := r.Reserve()
@@ -282,7 +282,7 @@ func TestReservationAbandonmentAndFailedActivationReturnCapacity(t *testing.T) {
 		t.Fatal("failed bind leaked capacity", err)
 	}
 	a.Retire(1)
-	if _, err := third.Activate(); !errors.Is(err, ErrRetired) {
+	if _, err := third.Activate(netip.Addr{}); !errors.Is(err, ErrRetired) {
 		t.Fatal(err)
 	}
 	if _, err := r.Reserve(); !errors.Is(err, ErrRetired) {
@@ -294,8 +294,34 @@ func TestReservationAbandonmentAndFailedActivationReturnCapacity(t *testing.T) {
 	}
 	var absent *Reservation
 	absent.Close()
-	if _, err := a.Request([16]byte{1}, 1, [16]byte{1}, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}); !errors.Is(err, ErrInvalid) {
+	if _, err := a.Request([16]byte{1}, 1, [16]byte{1}, AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("impossible request should not queue", err)
+	}
+}
+
+func TestActivationCannotChangeRequiredAddressOrSpendInvalidReservation(t *testing.T) {
+	ip := netip.MustParseAddr("127.0.0.1")
+	a := New(Config{UDPCapacity: 1})
+	defer a.Close()
+	for _, tc := range []struct {
+		plan AddressPlan
+		host netip.Addr
+	}{
+		{AddressPlan{HostOnly: ip}, netip.MustParseAddr("127.0.0.2")},
+		{AddressPlan{HostOnly: ip}, netip.Addr{}},
+		{AddressPlan{Primary: []netip.Addr{ip}}, netip.IPv6Unspecified()},
+	} {
+		req, err := a.Request([16]byte{1}, 1, [16]byte{1}, tc.plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := req.Reserve()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := res.Activate(tc.host); !errors.Is(err, ErrInvalid) || a.udpReserved != 0 || a.udpCount != 0 {
+			t.Fatalf("invalid activation: err=%v reserved=%d used=%d", err, a.udpReserved, a.udpCount)
+		}
 	}
 }
 
@@ -308,7 +334,7 @@ func TestActiveLeaseReplacementAllocatesIsolatedSocketsAndPreservesUnclaimedReus
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease1, err := res1.Activate()
+	lease1, err := res1.Activate(netip.Addr{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +353,7 @@ func TestActiveLeaseReplacementAllocatesIsolatedSocketsAndPreservesUnclaimedReus
 	if err != nil {
 		t.Fatalf("reserve replacement while active: %v", err)
 	}
-	lease2, err := res2.Activate()
+	lease2, err := res2.Activate(netip.Addr{})
 	if err != nil {
 		t.Fatalf("activate replacement while active: %v", err)
 	}
@@ -367,7 +393,7 @@ func TestActiveLeaseReplacementAllocatesIsolatedSocketsAndPreservesUnclaimedReus
 	if err != nil {
 		t.Fatalf("reserve serialized retry: %v", err)
 	}
-	lease3, err := res3.Activate()
+	lease3, err := res3.Activate(netip.Addr{})
 	if err != nil {
 		t.Fatalf("activate serialized retry: %v", err)
 	}
@@ -395,7 +421,7 @@ func TestClaimReleaseNotifiesTightCapacityWaiterAndAuthorityCloseCleansSupersede
 		if err != nil {
 			t.Fatal(err)
 		}
-		lease1, err := res1.Activate()
+		lease1, err := res1.Activate(netip.Addr{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -420,7 +446,7 @@ func TestClaimReleaseNotifiesTightCapacityWaiterAndAuthorityCloseCleansSupersede
 		if err != nil {
 			t.Fatalf("reserve after Claim release: %v", err)
 		}
-		lease2, err := res2.Activate()
+		lease2, err := res2.Activate(netip.Addr{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -433,7 +459,7 @@ func TestClaimReleaseNotifiesTightCapacityWaiterAndAuthorityCloseCleansSupersede
 	t.Run("authority close closes both superseded and current allocations", func(t *testing.T) {
 		a := New(Config{UDPCapacity: 2})
 		r := socketRequest(t, a, 1)
-		lease1, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.addresses)
+		lease1, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.plan.Primary)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -442,7 +468,7 @@ func TestClaimReleaseNotifiesTightCapacityWaiterAndAuthorityCloseCleansSupersede
 			t.Fatal(err)
 		}
 		defer release1()
-		lease2, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.addresses)
+		lease2, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.plan.Primary)
 		if err != nil {
 			t.Fatal(err)
 		}

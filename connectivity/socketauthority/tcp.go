@@ -2,6 +2,7 @@ package socketauthority
 
 import (
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 
@@ -69,7 +70,7 @@ func (entry *pathSockets) tcpCount() int {
 }
 func (entry *pathSockets) close() error { return errors.Join(entry.mux.Close(), entry.tcp.Close()) }
 
-// PrepareTCP allocates optional passive TCP listeners for all lease addresses.
+// PrepareTCP allocates passive listeners within the active UDP address set.
 // Listeners draw from an independent TCP capacity pool so they can never starve
 // mandatory UDP paths; optional paths additionally leave room for one essential
 // path's TCP listeners.
@@ -86,28 +87,34 @@ func (l *Lease) PrepareTCP() error {
 	if l.entry.owner != iceUnclaimed {
 		return ErrActive
 	}
-	// Lease addresses are immutable and PrepareTCP allocates atomically for the
-	// full set, so an existing TCPMux already covers every address regardless of
-	// OS-rewritten IPv6 zone representations (numeric index vs interface name).
+	// Reuse the listeners actually bound on the first attempt.
 	if l.entry.tcp != nil {
 		return nil
 	}
-	addresses := l.entry.addresses
-	reserve := 0
+	plan := l.entry.bound
+	free := a.config.TCPCapacity - a.tcpCount
 	if l.entry.optional {
-		reserve = max(len(addresses), a.essentialReserveLocked())
+		free -= max(plan.required(), a.essentialReserveLocked())
+	} else if plan.HostOnly.IsValid() && free > plan.required() {
+		free = max(plan.required(), free-a.essentialReserveLocked())
 	}
-	if a.tcpCount+len(addresses)+reserve > a.config.TCPCapacity {
-		return a.tcpCapacityLocked(len(addresses))
+	if free < plan.required() {
+		return a.tcpCapacityLocked(plan.required())
 	}
+	// TCP must stay within the published UDP address set. Retain healthy
+	// listeners when the extra host candidate cannot bind.
 	allocated := &TCPMux{}
-	for _, address := range addresses {
+	for i, address := range plan.within(free) {
 		network := "tcp4"
 		if address.Is6() {
 			network = "tcp6"
 		}
 		listener, err := a.config.ListenTCP(network, net.JoinHostPort(address.String(), "0"))
 		if err != nil {
+			if i >= plan.required() {
+				slog.Debug("host_only_bind_skipped", "generation", l.GenerationID(), "path", l.PathID(), "network", network, "error", err)
+				continue
+			}
 			_ = allocated.Close()
 			return err
 		}
@@ -126,7 +133,7 @@ func (l *Lease) PrepareTCP() error {
 		allocated.endpoints = append(allocated.endpoints, tcpEndpoint{address: tcpAddr.AddrPort(), mux: mux})
 	}
 	l.entry.tcp = allocated
-	a.tcpCount += len(addresses)
+	a.tcpCount += len(allocated.endpoints)
 	return nil
 }
 func (l *Lease) TCPEndpoints() []netip.AddrPort {

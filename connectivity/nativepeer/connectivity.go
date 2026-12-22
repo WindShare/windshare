@@ -12,6 +12,7 @@ import (
 	"time"
 
 	pion "github.com/pion/webrtc/v4"
+	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
@@ -126,9 +127,10 @@ type NativePeerConnectivity struct {
 	config                Config
 	paths                 map[pathKey]*pathResources
 	facts                 *icepolicy.FactStore
+	lastObservation       uint64
 	generation            uint64
 	automaticReachability bool
-	snapshotState         networkstate.Snapshot
+	addresses             localAddressPlan
 }
 
 var ErrCapacityRequired = errors.New("native connectivity requires admission")
@@ -224,8 +226,8 @@ func (n *NativePeerConnectivity) Generation(session [16]byte, path v2signal.Peer
 	return 0
 }
 
-// NetworkGeneration includes snapshots without a live path, so exhausted
-// recovery budgets can be reconsidered after the network changes.
+// NetworkGeneration identifies the observation that established the active
+// direct plan, including when no path is live and recovery is waiting.
 func (n *NativePeerConnectivity) NetworkGeneration() uint64 {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -239,7 +241,7 @@ func (n *NativePeerConnectivity) NewPeerConnection(ctx context.Context, request 
 	defer prepared.Close()
 	return prepared.Start(ctx)
 }
-func (n *NativePeerConnectivity) snapshot(ctx context.Context) (networkstate.Snapshot, error) {
+func (n *NativePeerConnectivity) refreshNetwork(ctx context.Context) error {
 	var (
 		snapshot networkstate.Snapshot
 		err      error
@@ -253,29 +255,33 @@ func (n *NativePeerConnectivity) snapshot(ctx context.Context) (networkstate.Sna
 		snapshot, _, err = n.config.Monitor.Poll(ctx, n.config.Now())
 	}
 	if err != nil {
-		return snapshot, err
+		return err
 	}
 	n.applySnapshot(snapshot)
-	return snapshot, nil
+	return nil
 }
 
 // applySnapshot advances local network generation monotonically. It returns
 // true only when an established generation transitions to a newer one so
 // maintenance callers reconcile active paths without duplicating baseline setup.
 func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) bool {
-	if snapshot.GenerationID() == 0 {
-		return false
-	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed || snapshot.GenerationID() <= n.generation {
+	if n.closed || snapshot.GenerationID() <= n.lastObservation {
+		return false
+	}
+	// A delayed poll must not supersede a newer watcher notification, even
+	// when that notification left the socket and gateway generation intact.
+	n.lastObservation = snapshot.GenerationID()
+	plan := hostaddress.PlanFor(snapshot)
+	if n.generation != 0 && n.retainNetworkLocked(plan) {
 		return false
 	}
 
 	previous := n.generation
 	n.generation = snapshot.GenerationID()
 	n.facts = icepolicy.NewFactStore(fmt.Sprint(n.generation))
-	n.snapshotState = snapshot
+	n.addresses = planLocalAddresses(n.generation, plan)
 	if n.automaticReachability {
 		previousAuthority := n.config.Reachability
 		gateways := n.config.Discovery.Gateways(snapshot, n.observeReachability)
@@ -292,7 +298,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 		}
 		for key, path := range n.paths {
 			for attempt := range path.attempts {
-				if attempt.snapshot.GenerationID() != n.generation {
+				if attempt.generation != n.generation {
 					attempt.cancel()
 				}
 			}
@@ -306,7 +312,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 // Maintain is called by the demand owner. It never creates a PeerConnection or
 // renews the application's demand lifetime.
 func (n *NativePeerConnectivity) Maintain(ctx context.Context) {
-	_, _ = n.snapshot(ctx)
+	_ = n.refreshNetwork(ctx)
 	n.refreshDemands()
 	select {
 	case changed := <-n.config.Discovery.Changes():
@@ -446,15 +452,6 @@ func (n *NativePeerConnectivity) CloseSession(session [16]byte) {
 	for _, path := range paths {
 		n.ClosePath(session, path)
 	}
-}
-
-func (n *NativePeerConnectivity) egressLocked(address netip.Addr) string {
-	for _, entry := range n.snapshotState.Addresses() {
-		if entry.IP == address {
-			return gateway.EgressID(entry.InterfaceIndex)
-		}
-	}
-	return ""
 }
 
 func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *pathResources) {

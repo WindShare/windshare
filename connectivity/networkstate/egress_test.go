@@ -1,0 +1,85 @@
+package networkstate
+
+import (
+	"net/netip"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestEgressUsesDefaultsForTheSpecificIPv6Source(t *testing.T) {
+	now := time.Unix(1000, 0)
+	routed := address("2001:db8::1", 1)
+	extra := address("2001:db8::2", 1)
+	rotated := address("2001:db8::3", 1)
+	for _, origin := range []RouteOrigin{RouteMain, RoutePolicyUDP, RoutePolicyTCP} {
+		state := State{
+			Addresses: []Address{routed, extra},
+			Routes: []Route{
+				{Family: 6, InterfaceIndex: 1, Origin: origin, Source: netip.PrefixFrom(routed.IP, routed.IP.BitLen())},
+				{Family: 6, InterfaceIndex: 2},
+			},
+		}
+		var observer Observer
+		first, _ := observer.Observe(state, now)
+		state.Addresses[1] = rotated
+		next, changed := observer.Observe(state, now)
+		if !changed || next.EgressGenerationID() != first.EgressGenerationID() ||
+			!slices.Contains(first.LocalAddresses(), extra.IP) || !slices.Contains(next.LocalAddresses(), rotated.IP) {
+			t.Fatalf("origin %d: unrelated default made rotation affect egress: %+v", origin, next)
+		}
+		state.Addresses[0].Deprecated = true
+		last, _ := observer.Observe(state, now)
+		if last.EgressGenerationID() != last.GenerationID() || last.EgressGenerationID() == next.EgressGenerationID() {
+			t.Fatalf("origin %d: lost routed source did not change egress: %+v", origin, last)
+		}
+	}
+}
+
+func TestEgressSubscriptionSkipsOnlyUnroutedGlobalIPv6(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := &fakeSource{state: State{Addresses: []Address{address("2001:db8::1", 1)}}}
+		watcher := NewWatcher(WatcherConfig{Source: source, Interval: time.Hour})
+		defer watcher.Close()
+		host, unsubscribe := watcher.Subscribe()
+		defer unsubscribe()
+		var wakes int
+		go watcher.WatchEgress(t.Context(), func() { wakes++ })
+		synctest.Wait()
+		if snapshot := watcher.Current(); snapshot.EgressGenerationID() != 1 || wakes != 0 {
+			t.Fatalf("unexpected baseline: %+v, wakes=%d", snapshot, wakes)
+		}
+
+		settle := func(wantWakes int) {
+			t.Helper()
+			for range 2 {
+				time.Sleep(DefaultPollInterval)
+				if _, _, err := watcher.Step(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			synctest.Wait()
+			select {
+			case <-host:
+			default:
+				t.Fatal("host missed settled change")
+			}
+			if wakes != wantWakes {
+				t.Fatalf("snapshot %+v: wakes=%d, want %d", watcher.Current(), wakes, wantWakes)
+			}
+		}
+		source.state.Addresses[0] = address("2001:db8::2", 1)
+		settle(0)
+		source.state.Addresses = append(source.state.Addresses, address("fd00::1", 1))
+		settle(1)
+		source.state.ResumeSequence++
+		settle(2)
+		source.state.Routes = []Route{{InterfaceIndex: 1, Family: 6}}
+		settle(3)
+		source.state.Addresses[0] = address("2001:db8::3", 1)
+		settle(4)
+		source.state.Routes[0].Gateway = netip.MustParseAddr("fe80::1")
+		settle(5)
+	})
+}

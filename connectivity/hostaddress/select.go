@@ -24,15 +24,24 @@ const (
 	interfaceClassUnknown  = 1
 	interfaceClassVirtual  = 2
 	interfaceClassVPN      = 3
+)
 
-	bucketTierRoutedNonVPN            = 0
-	bucketTierCrossFamilyRoutedNonVPN = 1
-	bucketTierRoutedVPN               = 2
-	bucketTierUnroutedOther           = 3
-	bucketTierUnroutedVPN             = 4
-	bucketTierUnroutedVirtual         = 5
-	bucketTierCount                   = 6
+type addressTier int
 
+const (
+	bucketTierRoutedNonVPN addressTier = iota
+	bucketTierCrossFamilyRoutedNonVPN
+	bucketTierRoutedVPN
+	bucketTierUnroutedOther
+	bucketTierUnroutedVPN
+	bucketTierUnroutedVirtual
+	bucketTierCount
+)
+
+// An unrouted bridge must wait for spare capacity even if it offers the only IPv6 address.
+func (t addressTier) fallbackOnly() bool { return t == bucketTierUnroutedVirtual }
+
+const (
 	addressScopeGlobal    = 0
 	addressScopePrivate   = 1
 	addressScopeLinkLocal = 2
@@ -45,13 +54,13 @@ type addressBucketKey struct {
 
 type addressBucketInfo struct {
 	key       addressBucketKey
-	metric    uint32
+	route     networkstate.Route
 	classRank int
 }
 
-type routeMetricIndex struct {
-	byFamily    map[[2]int]uint32
-	byInterface map[int]uint32
+type routePreferenceIndex struct {
+	byAddress map[Candidate]networkstate.Route
+	byFamily  map[addressBucketKey]networkstate.Route
 }
 
 type orderedAddressBuckets struct {
@@ -66,27 +75,59 @@ type Candidate struct {
 	InterfaceIndex int
 }
 
-func Candidates(addresses []networkstate.Address, routes []networkstate.Route) []Candidate {
-	return selectValues(addresses, routes, func(ip netip.Addr, index int) Candidate {
-		return Candidate{IP: ip, InterfaceIndex: index}
-	})
+// A host-only candidate is a last opportunity for direct checks. It never
+// establishes a new family for public discovery or authorizes a mapping.
+type Selection struct {
+	Primary  []Candidate
+	HostOnly Candidate
+}
+
+func (s Selection) SocketPlan() socketauthority.AddressPlan {
+	plan := socketauthority.AddressPlan{Primary: make([]netip.Addr, 0, len(s.Primary)), HostOnly: s.HostOnly.IP}
+	for _, c := range s.Primary {
+		plan.Primary = append(plan.Primary, c.IP)
+	}
+	return plan
+}
+
+func Candidates(addresses []networkstate.Address, routes []networkstate.Route) Selection {
+	selection, _ := selectCandidates(addresses, routes)
+	return selection
+}
+
+func selectCandidates(addresses []networkstate.Address, routes []networkstate.Route) (Selection, routePreferenceIndex) {
+	eligible := filterEligibleAddresses(addresses)
+	groups, bucketClass := groupAddressBuckets(eligible)
+	preferences := indexDefaultRoutes(routes, groups)
+	standby, standbyTier := takeHostOnly(groups, bucketClass, preferences)
+	ordered := orderAddressBuckets(groups, bucketClass, preferences)
+	const limit = socketauthority.MaxAddressesPerPath
+	result := make([]Candidate, 0, min(len(eligible), limit))
+	// With no known routes keep family diversity ahead of duplicate LAN
+	// aliases, but never displace a primary interface's first opportunity.
+	budget := limit
+	canReserve := standby.IP.IsValid() && !standbyTier.fallbackOnly()
+	if canReserve && len(preferences.byAddress) == 0 && len(ordered.primary) < limit &&
+		!slices.ContainsFunc(ordered.primary, func(k addressBucketKey) bool { return k.v6 }) {
+		budget--
+	}
+	result = appendInterleavedBuckets(result, ordered.primary, groups, budget)
+	if len(result) == limit {
+		standby = Candidate{}
+	}
+	if standby.IP.IsValid() {
+		budget = limit - 1
+	}
+	result = appendInterleavedBuckets(result, ordered.fallback, groups, budget)
+	return Selection{Primary: result, HostOnly: standby}, preferences
 }
 
 func Select(addresses []networkstate.Address, routes []networkstate.Route) []netip.Addr {
-	return selectValues(addresses, routes, func(ip netip.Addr, _ int) netip.Addr { return ip })
-}
-
-// Allocation is bounded before opening sockets. Routed, LAN, and VPN buckets
-// interleave across interface/family so one multi-IP NIC cannot starve IPv6 or
-// overlays; unrouted host-local virtual switches only consume leftover slots.
-func selectValues[T any](addresses []networkstate.Address, routes []networkstate.Route, project func(netip.Addr, int) T) []T {
-	eligible := filterEligibleAddresses(addresses)
-	routeMetrics := indexDefaultRoutes(routes)
-	groups, bucketClass := groupAddressBuckets(eligible)
-	ordered := orderAddressBuckets(groups, bucketClass, routeMetrics)
-	result := make([]T, 0, min(len(eligible), socketauthority.MaxAddressesPerPath))
-	result = appendInterleavedBuckets(result, ordered.primary, groups, project)
-	return appendInterleavedBuckets(result, ordered.fallback, groups, project)
+	plan := Candidates(addresses, routes).SocketPlan()
+	if plan.HostOnly.IsValid() {
+		return append(plan.Primary, plan.HostOnly)
+	}
+	return plan.Primary
 }
 
 func filterEligibleAddresses(addresses []networkstate.Address) []networkstate.Address {
@@ -102,7 +143,7 @@ func filterEligibleAddresses(addresses []networkstate.Address) []networkstate.Ad
 	filtered := make([]networkstate.Address, 0, len(addresses))
 	for _, a := range addresses {
 		ip := a.IP.Unmap()
-		if !ip.IsValid() ||
+		if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() ||
 			ip.IsLoopback() ||
 			(ip.Is6() && ip.IsLinkLocalUnicast()) ||
 			isFakeIPTunnelAddress(a.Class, ip) {
@@ -121,21 +162,31 @@ func isFakeIPTunnelAddress(class string, ip netip.Addr) bool {
 	return class == networkstate.ClassVPN && benchmarkAddressPrefix.Contains(ip.Unmap())
 }
 
-func indexDefaultRoutes(routes []networkstate.Route) routeMetricIndex {
-	index := routeMetricIndex{
-		byFamily:    make(map[[2]int]uint32, len(routes)),
-		byInterface: make(map[int]uint32, len(routes)),
+func indexDefaultRoutes(routes []networkstate.Route, groups map[addressBucketKey][]netip.Addr) routePreferenceIndex {
+	index := routePreferenceIndex{
+		byAddress: make(map[Candidate]networkstate.Route, len(groups)),
+		byFamily:  make(map[addressBucketKey]networkstate.Route, len(routes)),
 	}
 	for _, route := range routes {
 		if route.InterfaceIndex <= 0 || (route.Family != 4 && route.Family != 6) {
 			continue
 		}
-		fk := [2]int{route.InterfaceIndex, route.Family}
-		if current, exists := index.byFamily[fk]; !exists || route.Metric < current {
-			index.byFamily[fk] = route.Metric
+		key := addressBucketKey{index: route.InterfaceIndex, v6: route.Family == 6}
+		// An eligible routed address identifies a real uplink for the
+		// sibling family, without giving its neighbours a default route.
+		uplink := !route.Source.IsValid()
+		for _, ip := range groups[key] {
+			if !route.AppliesTo(key.index, ip) {
+				continue
+			}
+			uplink = true
+			candidate := Candidate{IP: ip, InterfaceIndex: key.index}
+			if best, ok := index.byAddress[candidate]; !ok || compareRoutes(route, best) < 0 {
+				index.byAddress[candidate] = route
+			}
 		}
-		if current, exists := index.byInterface[route.InterfaceIndex]; !exists || route.Metric < current {
-			index.byInterface[route.InterfaceIndex] = route.Metric
+		if best, ok := index.byFamily[key]; uplink && (!ok || compareRoutes(route, best) < 0) {
+			index.byFamily[key] = route
 		}
 	}
 	return index
@@ -154,12 +205,6 @@ func groupAddressBuckets(
 		}
 		groups[k] = append(groups[k], address.IP)
 	}
-	// Within a single interface/family bucket, emit global unicast addresses
-	// before ULA/RFC 1918/CGNAT/RFC 2544 and IPv4 link-local addresses.
-	for k, ips := range groups {
-		slices.SortFunc(ips, compareBucketIPs)
-		groups[k] = ips
-	}
 	return groups, bucketClass
 }
 
@@ -170,19 +215,37 @@ func groupAddressBuckets(
 func orderAddressBuckets(
 	groups map[addressBucketKey][]netip.Addr,
 	bucketClass map[addressBucketKey]int,
-	routes routeMetricIndex,
+	routes routePreferenceIndex,
 ) orderedAddressBuckets {
 	var tierFamilies [bucketTierCount][2][]addressBucketInfo
-	for k := range groups {
-		family, familySlot := 4, 0
+	for k, ips := range groups {
+		familySlot := 0
 		if k.v6 {
-			family, familySlot = 6, 1
+			familySlot = 1
 		}
 		classRank := bucketClass[k]
-		tier, metric := classifyBucket(k.index, family, classRank, routes)
+		// The address budget can be exhausted during the first round.
+		slices.SortFunc(ips, func(a, b netip.Addr) int {
+			ra, okA := routes.byAddress[Candidate{IP: a, InterfaceIndex: k.index}]
+			rb, okB := routes.byAddress[Candidate{IP: b, InterfaceIndex: k.index}]
+			if okA != okB {
+				if okA {
+					return -1
+				}
+				return 1
+			}
+			// Public IPv6 can be the only path beyond the LAN even when a
+			// private address has a cheaper main-table route.
+			scope := cmp.Compare(addressScopeRank(a), addressScopeRank(b))
+			if k.v6 && scope != 0 {
+				return scope
+			}
+			return cmp.Or(compareRoutes(ra, rb), scope, a.Compare(b))
+		})
+		tier, route := classifyBucket(k, ips[0], classRank, routes)
 		tierFamilies[tier][familySlot] = append(tierFamilies[tier][familySlot], addressBucketInfo{
 			key:       k,
-			metric:    metric,
+			route:     route,
 			classRank: classRank,
 		})
 	}
@@ -192,11 +255,16 @@ func orderAddressBuckets(
 			slices.SortFunc(tierFamilies[tier][familySlot], compareBucketInfo)
 		}
 		target := &ordered.primary
-		if tier == bucketTierUnroutedVirtual {
+		if tier.fallbackOnly() {
 			target = &ordered.fallback
 		}
 		v4 := tierFamilies[tier][0]
 		v6 := tierFamilies[tier][1]
+		// Policy and main defaults share the same family rotation. Keep a
+		// main-table first choice without starving the other family.
+		if len(v4) > 0 && len(v6) > 0 && v4[0].route.Origin != networkstate.RouteMain && v6[0].route.Origin == networkstate.RouteMain {
+			v4, v6 = v6, v4
+		}
 		for i := 0; i < max(len(v4), len(v6)); i++ {
 			if i < len(v4) {
 				*target = append(*target, v4[i].key)
@@ -209,8 +277,17 @@ func orderAddressBuckets(
 	return ordered
 }
 
+// Policy metrics come from independent tables. An arbitrarily low metric
+// there must not push ordinary main-table addresses behind policy sources.
+func compareRoutes(a, b networkstate.Route) int {
+	if (a.Origin == networkstate.RouteMain) != (b.Origin == networkstate.RouteMain) {
+		return cmp.Compare(a.Origin, b.Origin)
+	}
+	return cmp.Compare(a.Metric, b.Metric)
+}
+
 func compareBucketInfo(a, b addressBucketInfo) int {
-	if n := cmp.Compare(a.metric, b.metric); n != 0 {
+	if n := compareRoutes(a.route, b.route); n != 0 {
 		return n
 	}
 	if n := cmp.Compare(a.classRank, b.classRank); n != 0 {
@@ -219,13 +296,12 @@ func compareBucketInfo(a, b addressBucketInfo) int {
 	return cmp.Compare(a.key.index, b.key.index)
 }
 
-func appendInterleavedBuckets[T any](
-	result []T,
+func appendInterleavedBuckets(
+	result []Candidate,
 	buckets []addressBucketKey,
 	groups map[addressBucketKey][]netip.Addr,
-	project func(netip.Addr, int) T,
-) []T {
-	const limit = socketauthority.MaxAddressesPerPath
+	limit int,
+) []Candidate {
 	if len(buckets) == 0 || len(result) >= limit {
 		return result
 	}
@@ -233,7 +309,7 @@ func appendInterleavedBuckets[T any](
 		added := false
 		for _, key := range buckets {
 			if round < len(groups[key]) {
-				result = append(result, project(groups[key][round], key.index))
+				result = append(result, Candidate{IP: groups[key][round], InterfaceIndex: key.index})
 				added = true
 			}
 			if len(result) == limit {
@@ -261,39 +337,33 @@ func interfaceClassRank(class string) int {
 }
 
 func classifyBucket(
-	index int,
-	family int,
+	key addressBucketKey, first netip.Addr,
 	classRank int,
-	routes routeMetricIndex,
-) (int, uint32) {
-	fMetric, hasFamilyRoute := routes.byFamily[[2]int{index, family}]
-	anyMetric, hasAnyRoute := routes.byInterface[index]
-	if classRank == interfaceClassVPN {
-		if hasFamilyRoute {
-			return bucketTierRoutedVPN, fMetric
-		}
-		if hasAnyRoute {
-			return bucketTierRoutedVPN, anyMetric
-		}
-		return bucketTierUnroutedVPN, 0
+	routes routePreferenceIndex,
+) (addressTier, networkstate.Route) {
+	route, direct := routes.byAddress[Candidate{IP: first, InterfaceIndex: key.index}]
+	if !direct {
+		route = routes.byFamily[addressBucketKey{index: key.index, v6: !key.v6}]
 	}
-	if hasFamilyRoute {
-		return bucketTierRoutedNonVPN, fMetric
-	}
-	if hasAnyRoute {
-		return bucketTierCrossFamilyRoutedNonVPN, anyMetric
-	}
-	if classRank == interfaceClassVirtual {
-		return bucketTierUnroutedVirtual, 0
-	}
-	return bucketTierUnroutedOther, 0
+	return bucketTier(classRank, direct, route.InterfaceIndex > 0), route
 }
 
-func compareBucketIPs(a, b netip.Addr) int {
-	if n := cmp.Compare(addressScopeRank(a), addressScopeRank(b)); n != 0 {
-		return n
+func bucketTier(classRank int, direct, uplink bool) addressTier {
+	switch {
+	case classRank == interfaceClassVPN:
+		if uplink {
+			return bucketTierRoutedVPN
+		}
+		return bucketTierUnroutedVPN
+	case direct:
+		return bucketTierRoutedNonVPN
+	case uplink:
+		return bucketTierCrossFamilyRoutedNonVPN
+	case classRank == interfaceClassVirtual:
+		return bucketTierUnroutedVirtual
+	default:
+		return bucketTierUnroutedOther
 	}
-	return a.Compare(b)
 }
 
 func addressScopeRank(ip netip.Addr) int {

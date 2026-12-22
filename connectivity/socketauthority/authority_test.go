@@ -168,3 +168,99 @@ func TestClosedPipeMuxWriteDowngradedToTrace(t *testing.T) {
 		t.Fatalf("traces=%q errors=%q", base.traces, base.errors)
 	}
 }
+
+func TestHostOnlyLeaseRetainsPrimaryAndAccountsActualBinds(t *testing.T) {
+	primary := netip.MustParseAddr("127.0.0.1")
+	spare := netip.MustParseAddr("127.0.0.2")
+	for _, tc := range []struct {
+		name             string
+		capacity         int
+		failUDP, failTCP bool
+		wantUDP, wantTCP int
+	}{
+		{"no spare capacity", 1, false, false, 1, 1},
+		{"failed extra UDP", 2, true, false, 1, 1},
+		{"failed extra TCP", 2, false, true, 2, 1},
+		{"both bound", 2, false, false, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binds := 0
+			a := New(Config{UDPCapacity: tc.capacity, TCPCapacity: tc.capacity,
+				ListenPacket: func(network, address string) (net.PacketConn, error) {
+					binds++
+					if tc.failUDP && address == "127.0.0.2:0" {
+						return nil, errors.New("expired address")
+					}
+					return net.ListenPacket(network, "127.0.0.1:0")
+				},
+				ListenTCP: func(network, address string) (net.Listener, error) {
+					if tc.failTCP && address == "127.0.0.2:0" {
+						return nil, errors.New("expired address")
+					}
+					return net.Listen(network, "127.0.0.1:0")
+				},
+			})
+			defer a.Close()
+			plan := AddressPlan{Primary: []netip.Addr{primary}, HostOnly: spare}
+			req, err := a.Request([16]byte{1}, 1, [16]byte{2}, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			acquire := func() *Lease {
+				res, err := req.Reserve()
+				if err != nil {
+					t.Fatal(err)
+				}
+				lease, err := res.Activate(plan.HostOnly)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return lease
+			}
+			lease := acquire()
+			if err := lease.PrepareTCP(); err != nil {
+				t.Fatal(err)
+			}
+			retry := acquire()
+			if !retry.SameAllocation(lease) || binds != tc.capacity || len(lease.Endpoints()) != tc.wantUDP || len(lease.TCPEndpoints()) != tc.wantTCP || a.udpCount != tc.wantUDP || a.tcpCount != tc.wantTCP {
+				t.Fatalf("binds=%d udp=%d tcp=%d", binds, a.udpCount, a.tcpCount)
+			}
+			_ = retry.Close()
+			_ = lease.Close()
+			if a.udpReserved != 0 || a.udpCount != 0 || a.tcpCount != 0 {
+				t.Fatal("capacity leaked")
+			}
+		})
+	}
+}
+
+func TestHostOnlyDoesNotSpendEssentialReserve(t *testing.T) {
+	ip := netip.MustParseAddr("127.0.0.1")
+	a := New(Config{UDPCapacity: 2, TCPCapacity: 2})
+	defer a.Close()
+	plan := AddressPlan{Primary: []netip.Addr{ip}, HostOnly: netip.MustParseAddr("127.0.0.2")}
+	req, err := a.Request([16]byte{1}, 1, [16]byte{2}, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved, err := req.ReserveOptional()
+	if err != nil {
+		t.Fatal(err)
+	}
+	optional, err := reserved.Activate(plan.HostOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer optional.Close()
+	if err := optional.PrepareTCP(); err != nil {
+		t.Fatal(err)
+	}
+	only, err := a.AcquirePlan([16]byte{2}, 1, [16]byte{2}, AddressPlan{HostOnly: ip})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer only.Close()
+	if err := only.PrepareTCP(); err != nil || len(only.Endpoints()) != 1 || only.HostOnly() != ip {
+		t.Fatal(err, only.Endpoints())
+	}
+}

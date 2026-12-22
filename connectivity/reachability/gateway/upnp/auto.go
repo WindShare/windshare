@@ -12,6 +12,7 @@ import (
 // Auto discovers and caches UPnP IGD services for one default gateway while
 // supporting concurrent Create/Renew/Delete calls across independent resources.
 type Auto struct {
+	Sources r.GatewaySources
 	Gateway netip.Addr
 	Egress  string
 	// DiscoveryLocal sets the local source address for SSDP discovery and
@@ -62,7 +63,7 @@ type autoToken struct {
 func (a *Auto) CreationRouter() netip.Addr { return a.Gateway }
 
 func (a *Auto) Applicable(request r.Request) bool {
-	if request.Endpoint.Egress != a.Egress {
+	if request.Endpoint.Egress != a.Egress || !a.Sources.AllowsEndpoint(request.Endpoint) {
 		return false
 	}
 	ip := request.Endpoint.Local.Addr()

@@ -7,10 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/icepolicy"
-	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
@@ -22,7 +20,7 @@ import (
 type PreparedAttempt struct {
 	native                *NativePeerConnectivity
 	request               AttemptRequest
-	snapshot              networkstate.Snapshot
+	generation            uint64
 	profile               icepolicy.AttemptICEProfile
 	key                   pathKey
 	path                  *pathResources
@@ -67,7 +65,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	if queueWait > 0 {
 		stopQueue := n.config.Admission.clock.AfterFunc(min(queueWait, QueueBudget), func() { cancelWait(context.DeadlineExceeded) })
 		defer stopQueue()
-		_, err := n.snapshot(wait)
+		err := n.refreshNetwork(wait)
 		if cause := context.Cause(wait); cause != nil {
 			return nil, cause
 		}
@@ -77,10 +75,10 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	}
 	n.mu.Lock()
 	// A network change can supersede a poll before this lock is acquired.
-	// Selecting from the latest generation also lets an immediate retry reuse
-	// its sampled network without waiting for a cold OS lookup.
-	snapshot := n.snapshotState
-	if snapshot.GenerationID() == 0 {
+	// Retries use the generation of the frozen plan, which may predate the
+	// most recent observation of unused addresses.
+	generation := n.generation
+	if generation == 0 {
 		n.mu.Unlock()
 		return nil, ErrAdmission
 	}
@@ -92,13 +90,14 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	}
 	// Selection needs only local facts. No sockets, mappings, DNS or STUN traffic
 	// are created until the exact immutable endpoint cost has been admitted.
-	profile := n.selectProfileLocked(snapshot, path, request.Binding.AttemptSequence, n.config.Now())
-	sockets, err := n.config.Sockets.Request(key.session, snapshot.GenerationID(), [16]byte(key.path), hostaddress.Select(snapshot.Addresses(), snapshot.Routes()))
+	plan := n.addresses.sockets
+	profile := n.selectProfileLocked(path, request.Binding.AttemptSequence, n.config.Now())
+	sockets, err := n.config.Sockets.Request(key.session, generation, [16]byte(key.path), plan)
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err
 	}
-	if path.lease != nil && path.lease.GenerationID() != snapshot.GenerationID() {
+	if path.lease != nil && path.lease.GenerationID() != generation {
 		// Retired providers retain their own references until teardown. The path
 		// must drop its obsolete demand before waiting for replacement capacity.
 		n.withdrawReachabilityLocked(key, path)
@@ -106,7 +105,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 		path.lease = nil
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	prepared := &PreparedAttempt{native: n, request: request, snapshot: snapshot, profile: profile, key: key, path: path, ctx: lifetime, cancel: cancel, done: make(chan struct{})}
+	prepared := &PreparedAttempt{native: n, request: request, generation: generation, profile: profile, key: key, path: path, ctx: lifetime, cancel: cancel, done: make(chan struct{})}
 	if path.attempts == nil {
 		path.attempts = make(map[*PreparedAttempt]struct{})
 	}
@@ -118,7 +117,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	n.mu.Unlock()
 	stop := context.AfterFunc(lifetime, func() { cancelWait(context.Canceled) })
 	defer stop()
-	subject := Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), AttemptID: [16]byte(request.Binding.AttemptID), AttemptSequence: request.Binding.AttemptSequence, NetworkGenerationID: snapshot.GenerationID(), ICEProfileID: profile.ID(), Side: n.config.Side}
+	subject := Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), AttemptID: [16]byte(request.Binding.AttemptID), AttemptSequence: request.Binding.AttemptSequence, NetworkGenerationID: generation, ICEProfileID: profile.ID(), Side: n.config.Side}
 	permit, err := n.config.Admission.acquirePurpose(wait, n, len(profile.URLs()), sockets, func(facts AdmissionFacts) { n.producer.TryPublish(Observation{Subject: subject, Admission: &facts}) }, request.Binding.Purpose, queueWait)
 	if err != nil {
 		prepared.Close()
@@ -205,11 +204,11 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	n := p.native
 	n.mu.Lock()
 	path := p.path
-	if ctx.Err() != nil || p.ctx.Err() != nil || n.paths[p.key] != path || path.retired || n.generation != p.snapshot.GenerationID() {
+	if ctx.Err() != nil || p.ctx.Err() != nil || n.paths[p.key] != path || path.retired || n.generation != p.generation {
 		n.mu.Unlock()
 		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
 	}
-	lease, err := p.permit.sockets.Activate()
+	lease, err := p.permit.sockets.Activate(n.addresses.sockets.HostOnly)
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err
@@ -217,7 +216,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	leaseInstalled := false
 	var staleLease *socketauthority.Lease
 	if !path.lease.SameAllocation(lease) {
-		generationChanged := path.lease == nil || path.lease.GenerationID() != p.snapshot.GenerationID()
+		generationChanged := path.lease == nil || path.lease.GenerationID() != p.generation
 		if path.lease != nil {
 			n.withdrawReachabilityLocked(p.key, path)
 			staleLease = path.lease
@@ -229,7 +228,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		path.lease = lease
 		leaseInstalled = true
 		previous := path.generation
-		path.generation = p.snapshot.GenerationID()
+		path.generation = p.generation
 		if generationChanged {
 			n.observeLifecycleLocked(p.key, path, NetworkChanged, previous)
 		}

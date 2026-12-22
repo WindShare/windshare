@@ -544,7 +544,7 @@ func TestDarwinAddressesAndNormalization(t *testing.T) {
 		// Routed Thunderbolt/Ethernet bridge (bridge0) keeps IPv4 and routed public IPv6.
 		addrMsg(7, &route.Inet4Addr{IP: [4]byte{10, 10, 0, 5}}),
 		addrMsg(7, &route.Inet6Addr{IP: routedBridgeGUA.As16()}),
-		// Unrouted Docker/VM bridge (bridge100) keeps IPv4 as ClassVirtual; unrouted GUA is dropped.
+		// Peers on bridge100 can still use both addresses without a default route.
 		addrMsg(8, &route.Inet4Addr{IP: [4]byte{192, 168, 64, 1}}),
 		addrMsg(8, &route.Inet6Addr{IP: unroutedBridgeGUA.As16()}),
 	}
@@ -636,6 +636,7 @@ func TestDarwinAddressesAndNormalization(t *testing.T) {
 		netip.MustParseAddr("10.10.0.5"),
 		routedBridgeGUA,
 		netip.MustParseAddr("192.168.64.1"),
+		unroutedBridgeGUA,
 	}
 	if !slices.Equal(gotIPs, wantIPs) {
 		t.Fatalf("normalized IPs = %v, want %v", gotIPs, wantIPs)

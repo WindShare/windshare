@@ -65,7 +65,7 @@ func TestIPv6SuitabilityAndLifetimes(t *testing.T) {
 	state := State{Addresses: []Address{good, deprecated, tentative, expired, unrouted, address("127.0.0.1", 1), address("::1", 1), address("fd00::1", 3), address("fe80::1%2", 2), address("::", 2), address("ff02::1", 2)}, Routes: []Route{{InterfaceIndex: 2, Family: 6}}}
 	observer := Observer{}
 	first, _ := observer.Observe(state, now)
-	if len(first.Addresses()) != 3 {
+	if len(first.Addresses()) != 4 || !slices.Contains(first.LocalAddresses(), unrouted.IP) {
 		t.Fatalf("%+v", first.Addresses())
 	}
 	state.Addresses[0].PreferredUntil = now.Add(59 * time.Second)
@@ -73,7 +73,7 @@ func TestIPv6SuitabilityAndLifetimes(t *testing.T) {
 		t.Fatal("countdown caused generation churn")
 	}
 	second, changed := observer.Observe(state, now.Add(time.Minute))
-	if !changed || len(second.Addresses()) != 2 {
+	if !changed || len(second.Addresses()) != 3 || slices.Contains(second.LocalAddresses(), good.IP) {
 		t.Fatal("expired IPv6 remained")
 	}
 }
@@ -167,5 +167,63 @@ func TestSystemSourceReadOnly(t *testing.T) {
 		if ip.IsLoopback() {
 			t.Fatalf("normalized snapshot leaked loopback address: %s", ip)
 		}
+	}
+}
+
+func TestScopedDefaultsExpireWithSourceAndIgnoreDumpOrder(t *testing.T) {
+	now := time.Unix(1000, 0)
+	a, b := address("2001:db8::2", 3), address("2001:db8::3", 3)
+	a.PreferredUntil = now.Add(time.Minute)
+	state := State{
+		Addresses: []Address{a, b},
+		Routes: []Route{
+			{InterfaceIndex: 3, Family: 6, Origin: RoutePolicyUDP, Source: netip.PrefixFrom(a.IP, a.IP.BitLen())},
+			{InterfaceIndex: 3, Family: 6, Origin: RoutePolicyUDP, Source: netip.PrefixFrom(b.IP, b.IP.BitLen())},
+		},
+	}
+	observer := Observer{}
+	observer.Observe(state, now)
+	slices.Reverse(state.Routes)
+	if _, changed := observer.Observe(state, now); changed {
+		t.Fatal("route dump order changed generation")
+	}
+	snap, changed := observer.Observe(state, now.Add(time.Minute))
+	if !changed || !slices.Equal(snap.LocalAddresses(), []netip.Addr{b.IP}) || len(snap.Routes()) != 1 || snap.Routes()[0].Source.Addr() != b.IP {
+		t.Fatalf("expired source retained: %+v", snap)
+	}
+}
+
+func TestPolicyEvidencePreservesMostSpecificMainDefaults(t *testing.T) {
+	a, b, c := address("2001:db8:1::2", 7), address("2001:db8:1::3", 7), address("2001:db8:2::2", 7)
+	host := netip.PrefixFrom(a.IP, a.IP.BitLen())
+	subnet := netip.MustParsePrefix("2001:db8:1::/64")
+	routes := []Route{
+		{InterfaceIndex: 7, Family: 6, Source: host, Metric: 1},
+		{InterfaceIndex: 7, Family: 6, Source: subnet, Metric: 20},
+		{InterfaceIndex: 7, Family: 6, Metric: 10},
+		{InterfaceIndex: 7, Family: 6, Source: host, Origin: RoutePolicyUDP, Metric: 40},
+		{InterfaceIndex: 7, Family: 6, Source: subnet, Metric: 30},
+	}
+	observer := Observer{}
+	state := State{Addresses: []Address{a, b, c}, Routes: routes}
+	now := time.Unix(1000, 0)
+	snap, _ := observer.Observe(state, now)
+	for _, tc := range []struct {
+		ip      netip.Addr
+		metrics []uint32
+	}{{a.IP, []uint32{1, 40}}, {b.IP, []uint32{20, 30}}, {c.IP, []uint32{10}}} {
+		var got []uint32
+		for _, r := range snap.Routes() {
+			if r.AppliesTo(7, tc.ip) {
+				got = append(got, r.Metric)
+			}
+		}
+		if !slices.Equal(got, tc.metrics) {
+			t.Fatalf("%v routes %v, want %v", tc.ip, got, tc.metrics)
+		}
+	}
+	slices.Reverse(routes)
+	if _, changed := observer.Observe(state, now); changed {
+		t.Fatal("dump order changed route ownership")
 	}
 }

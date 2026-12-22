@@ -19,7 +19,7 @@ func TestReceiverFairnessCannotPromoteExplorationPastEssentialWork(t *testing.T)
 	var granted []v2signal.ConnectionPurpose
 	var waiters []*admissionWaiter
 	for i, purpose := range []v2signal.ConnectionPurpose{v2signal.InitialConnectivity, v2signal.Recovery, v2signal.ThroughputExploration} {
-		request, err := pool.Request([16]byte{1}, 1, [16]byte{byte(i + 1)}, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
+		request, err := pool.Request([16]byte{1}, 1, [16]byte{byte(i + 1)}, socketauthority.AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}})
 		if err != nil {
 			t.Fatal(err)
 		}

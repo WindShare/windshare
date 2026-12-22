@@ -67,7 +67,8 @@ func TestInvalidSettingsDoNotFallBackToPublicServices(t *testing.T) {
 	if strings.Contains(string(data), "secret") {
 		t.Fatal("unsafe settings detail")
 	}
-	checks := d.plan(t.Context()).probeSockets(t.Context(), []Address{{IP: netip.MustParseAddr("127.0.0.1")}}, socketauthority.Config{})
+	sockets := socketPlan{bind: socketauthority.AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}
+	checks := d.plan(t.Context()).probeSockets(t.Context(), sockets, socketauthority.Config{})
 	if checks[0].Status != Passed || checks[1].Status != Passed || checks[2] != skipped(STUN, SettingsUnavailable) {
 		t.Fatal("settings failure must preserve local socket evidence", checks)
 	}
@@ -140,7 +141,7 @@ func TestRelayFailureDoesNotFollowRedirect(t *testing.T) {
 }
 
 func TestSocketLifetimeAndOptionalTCPFailure(t *testing.T) {
-	addresses := []Address{{IP: netip.MustParseAddr("127.0.0.1")}}
+	addresses := socketPlan{bind: socketauthority.AddressPlan{Primary: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}
 	plan := probePlan{}
 	var udp net.Addr
 	result := plan.probeSockets(t.Context(), addresses, socketauthority.Config{
@@ -170,10 +171,12 @@ func TestSocketLifetimeAndOptionalTCPFailure(t *testing.T) {
 	}
 }
 
-type testBinding struct{}
+type testBinding struct {
+	reachableIPv4 netip.Addr
+}
 
-func (testBinding) DiscoverXORMappedAddr(_ context.Context, local netip.AddrPort, _ *net.UDPAddr, _ time.Duration) (netip.AddrPort, error) {
-	if local.Addr().Is4() {
+func (b testBinding) DiscoverXORMappedAddr(_ context.Context, local netip.AddrPort, _ *net.UDPAddr, _ time.Duration) (netip.AddrPort, error) {
+	if local.Addr().Is4() && local.Addr() != b.reachableIPv4 {
 		return netip.AddrPort{}, context.DeadlineExceeded
 	}
 	return local, nil
@@ -187,10 +190,21 @@ func TestSTUNIndependentFamilyEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoints := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:1"), netip.MustParseAddrPort("192.0.2.3:1"), netip.MustParseAddrPort("[2001:db8::2]:1")}
-	checks := probeSTUN(t.Context(), testBinding{}, endpoints, pool)
-	if len(checks) != 2 || checks[0].Reason != "timeout" || checks[0].Local != "192.0.2.2" || checks[1].Status != Passed {
-		t.Fatal(checks)
+	v4a := netip.MustParseAddrPort("192.0.2.2:1")
+	v4b := netip.MustParseAddrPort("192.0.2.3:1")
+	ula := netip.MustParseAddrPort("[fd00::2]:1")
+	global := netip.MustParseAddrPort("[2001:db8::2]:1")
+	// A ULA on the preferred interface can outrank a global address on a VPN.
+	for _, v6 := range []struct{ first, second netip.AddrPort }{
+		{ula, global},
+		{global, ula},
+	} {
+		endpoints := []netip.AddrPort{v4a, v4b, v6.first, v6.second}
+		checks := probeSTUN(t.Context(), testBinding{}, socketPlan{}.stunSamples(endpoints), pool)
+		if len(checks) != 2 || checks[0].Reason != TimedOut || checks[1].Status != Passed ||
+			checks[0].Local != v4a.Addr().String() || checks[1].Local != v6.first.Addr().String() {
+			t.Fatalf("expected first socket per family from %v, got %+v", endpoints, checks)
+		}
 	}
 }
 
@@ -203,5 +217,18 @@ func TestAddressOnMultipleInterfacesKeepsRouteOwnership(t *testing.T) {
 	r := d.Run(t.Context(), false)
 	if len(r.Addresses) != 2 || r.Addresses[0].Interface != "wifi" || !r.Addresses[0].DefaultRoute || r.Addresses[1].Interface != "virtual" || r.Addresses[1].DefaultRoute {
 		t.Fatal(r)
+	}
+}
+
+func TestDefaultRouteScopedToLocalSource(t *testing.T) {
+	bound := netip.MustParseAddr("192.0.2.21")
+	lan := netip.MustParseAddr("192.0.2.20")
+	d := Doctor{source: state{
+		Addresses: []networkstate.Address{{InterfaceIndex: 1, IP: lan}, {InterfaceIndex: 1, IP: bound}},
+		Routes:    []networkstate.Route{{InterfaceIndex: 1, Family: 4, Origin: networkstate.RoutePolicyUDP, Source: netip.PrefixFrom(bound, bound.BitLen())}},
+	}}
+	got := d.Run(t.Context(), false).Addresses
+	if len(got) != 2 || got[0].IP != bound || !got[0].DefaultRoute || got[1].IP != lan || got[1].DefaultRoute {
+		t.Fatalf("diagnosed addresses = %v", got)
 	}
 }

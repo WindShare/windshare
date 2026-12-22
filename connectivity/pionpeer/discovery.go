@@ -67,7 +67,10 @@ func (s *candidateSubscription) gather(candidate *pion.ICECandidate) {
 	}
 	local := netip.AddrPortFrom(ip.Unmap(), host.Port)
 	s.connection.recordSupplementalHost(host)
-	if host.Protocol == pion.ICEProtocolUDP && s.connection.mux != nil {
+	// A host-only address participates in peer checks without multiplying
+	// public discovery requests or holding up the end of trickle.
+	if host.Protocol == pion.ICEProtocolUDP && s.connection.mux != nil &&
+		(s.connection.lease == nil || local.Addr() != s.connection.lease.HostOnly()) {
 		s.startProbes(local, &host)
 	}
 	s.emit(candidate)

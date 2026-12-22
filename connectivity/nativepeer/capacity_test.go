@@ -22,7 +22,13 @@ func (l addressedListener) Addr() net.Addr { return l.address }
 // without depending on host NIC configuration.
 func testSocketAuthority(t *testing.T, capacity int) *socketauthority.Authority {
 	t.Helper()
-	authority := socketauthority.New(socketauthority.Config{
+	authority := socketauthority.New(testSocketConfig(capacity))
+	t.Cleanup(func() { _ = authority.Close() })
+	return authority
+}
+
+func testSocketConfig(capacity int) socketauthority.Config {
+	return socketauthority.Config{
 		UDPCapacity: capacity,
 		ListenPacket: func(_, address string) (net.PacketConn, error) {
 			requested, err := netip.ParseAddrPort(address)
@@ -48,9 +54,7 @@ func testSocketAuthority(t *testing.T, capacity int) *socketauthority.Authority 
 			port := listener.Addr().(*net.TCPAddr).AddrPort().Port()
 			return addressedListener{Listener: listener, address: net.TCPAddrFromAddrPort(netip.AddrPortFrom(requested.Addr().Unmap(), port))}, nil
 		},
-	})
-	t.Cleanup(func() { _ = authority.Close() })
-	return authority
+	}
 }
 
 func newTestConnectivity(t *testing.T, config Config) *NativePeerConnectivity {

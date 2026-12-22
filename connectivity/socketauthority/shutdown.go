@@ -29,7 +29,7 @@ func (a *Authority) startCloseLocked(entry *pathSockets) *socketClosure {
 			delete(a.paths, entry.key)
 		}
 		delete(a.entries, entry)
-		a.udpCount -= len(entry.addresses)
+		a.udpCount -= len(entry.mux.endpoints)
 		a.tcpCount -= entry.tcpCount()
 		a.notifyLocked()
 		closing.err = err

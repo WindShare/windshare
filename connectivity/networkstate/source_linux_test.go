@@ -9,13 +9,28 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
+type testRouteOpts struct {
+	table byte
+	tos   byte
+	flags uint32
+}
+
 func testNetlinkRouteMessage(family byte, attrs ...[]byte) syscall.NetlinkMessage {
+	return testNetlinkRouteMessageWithOpts(family, testRouteOpts{table: unix.RT_TABLE_MAIN}, attrs...)
+}
+
+func testNetlinkRouteMessageWithOpts(family byte, opts testRouteOpts, attrs ...[]byte) syscall.NetlinkMessage {
 	data := make([]byte, syscall.SizeofRtMsg)
 	data[0] = family
 	data[1] = 0 // default route (Dst_len == 0)
+	data[3] = opts.tos
+	data[4] = opts.table
 	data[7] = syscall.RTN_UNICAST
+	binary.NativeEndian.PutUint32(data[8:12], opts.flags)
 	for _, attr := range attrs {
 		data = append(data, attr...)
 	}
@@ -47,6 +62,11 @@ func testNetlinkAttrBytes(attrType uint16, value []byte) []byte {
 }
 
 func TestLinuxRoutesSkipsMissingOIFAndUnsupportedFamilies(t *testing.T) {
+	up := net.FlagUp | net.FlagRunning | net.FlagBroadcast | net.FlagMulticast
+	interfaces := []net.Interface{
+		{Index: 2, Name: "eth0", Flags: up},
+		{Index: 3, Name: "eth1", Flags: up},
+	}
 	messages := []syscall.NetlinkMessage{
 		// ECMP / nexthop-group default route without top-level RTA_OIF.
 		testNetlinkRouteMessage(syscall.AF_INET, testNetlinkAttrUint32(syscall.RTA_PRIORITY, 10)),
@@ -63,7 +83,8 @@ func TestLinuxRoutesSkipsMissingOIFAndUnsupportedFamilies(t *testing.T) {
 		),
 	}
 
-	got, err := linuxRoutes(messages)
+	state, err := linuxNetworkState(t.Context(), messages, linuxActiveInterfaces(interfaces), nil, nil)
+	got := state.Routes
 	if err != nil {
 		t.Fatalf("linuxRoutes error: %v", err)
 	}
@@ -75,6 +96,59 @@ func TestLinuxRoutesSkipsMissingOIFAndUnsupportedFamilies(t *testing.T) {
 	}}
 	if len(got) != len(want) || got[0] != want[0] {
 		t.Fatalf("linuxRoutes = %+v, want %+v", got, want)
+	}
+}
+
+func TestLinuxRouteEligibility(t *testing.T) {
+	active := linuxActiveInterfaces([]net.Interface{
+		{Index: 1, Flags: net.FlagUp | net.FlagLoopback},
+		{Index: 2, Flags: net.FlagUp},
+		{Index: 3},
+	})
+	main := testRouteOpts{table: unix.RT_TABLE_MAIN}
+	flags := func(flags uint32) testRouteOpts { return testRouteOpts{table: unix.RT_TABLE_MAIN, flags: flags} }
+	gateway := func(ip string) []byte {
+		return testNetlinkAttrBytes(syscall.RTA_GATEWAY, netip.MustParseAddr(ip).AsSlice())
+	}
+	table := func(n uint32) []byte { return testNetlinkAttrUint32(unix.RTA_TABLE, n) }
+	for _, tc := range []struct {
+		name  string
+		opts  testRouteOpts
+		index uint32
+		extra []byte
+		want  bool
+	}{
+		{"no gateway", main, 2, nil, true},
+		{"onlink", flags(unix.RTNH_F_ONLINK), 2, nil, true},
+		{"table override to main", testRouteOpts{table: unix.RT_TABLE_UNSPEC}, 2, table(unix.RT_TABLE_MAIN), true},
+		{"unreferenced table", testRouteOpts{table: 100}, 2, nil, false},
+		{"extended table", testRouteOpts{table: unix.RT_TABLE_COMPAT}, 2, table(51820), false},
+		{"override from main", main, 2, table(100), false},
+		{"TOS", testRouteOpts{table: unix.RT_TABLE_MAIN, tos: 0x10}, 2, nil, false},
+		{"cloned", flags(unix.RTM_F_CLONED), 2, nil, false},
+		{"dead", flags(unix.RTNH_F_DEAD), 2, nil, false},
+		{"onlink without carrier", flags(unix.RTNH_F_LINKDOWN | unix.RTNH_F_ONLINK), 2, nil, false},
+		{"loopback interface", main, 1, nil, false},
+		{"down", main, 3, nil, false},
+		{"unknown interface", main, 99, nil, false},
+		{"loopback router", main, 2, gateway("127.0.0.1"), false},
+		{"multicast router", main, 2, gateway("224.0.0.1"), false},
+		{"short table attribute", main, 2, testNetlinkAttrBytes(unix.RTA_TABLE, []byte{1}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message := testNetlinkRouteMessageWithOpts(syscall.AF_INET, tc.opts, testNetlinkAttrUint32(syscall.RTA_OIF, tc.index), tc.extra)
+			addresses := []Address{address("192.0.2.10", 2)}
+			calls := 0
+			lookup := func(netip.Addr, netip.Addr, byte) (linuxDefaultRoute, error) {
+				calls++
+				return linuxDefaultRoute{}, nil
+			}
+			state, err := linuxNetworkState(t.Context(), []syscall.NetlinkMessage{message}, active, addresses, lookup)
+			got := state.Routes
+			if err != nil || (len(got) == 1) != tc.want || (tc.want && calls != 0) {
+				t.Fatalf("routes=%v err=%v lookups=%d", got, err, calls)
+			}
+		})
 	}
 }
 
@@ -201,7 +275,7 @@ func TestLinuxAddressesClassifiesVirtualBridgesAndOverlays(t *testing.T) {
 		testNetlinkAddrMessage(3, []byte{172, 18, 0, 1}),
 		testNetlinkAddrMessage(4, []byte{100, 80, 102, 46}),
 	}
-	got, err := linuxAddresses(messages, interfaces, linkKinds, time.Unix(1000, 0))
+	got, err := linuxAddresses(messages, linuxActiveInterfaces(interfaces), linkKinds, time.Unix(1000, 0))
 	if err != nil {
 		t.Fatalf("linuxAddresses error: %v", err)
 	}

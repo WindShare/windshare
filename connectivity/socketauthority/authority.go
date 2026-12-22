@@ -7,9 +7,9 @@ package socketauthority
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
-	"slices"
 	"sync"
 	"time"
 
@@ -51,14 +51,14 @@ type pathKey struct {
 }
 
 type pathSockets struct {
-	optional  bool
-	key       pathKey
-	addresses []netip.Addr
-	mux       *Mux
-	tcp       *TCPMux
-	refs      int
-	owner     iceOwnership
-	closing   *socketClosure
+	optional bool
+	key      pathKey
+	bound    AddressPlan
+	mux      *Mux
+	tcp      *TCPMux
+	refs     int
+	owner    iceOwnership
+	closing  *socketClosure
 }
 
 // Authority owns physical sockets; leases own only demand references.
@@ -102,47 +102,41 @@ func New(config Config) *Authority {
 	}
 }
 
-// Acquire freezes addresses for this generation/path. Callers must allocate a
-// newer generation for address/route changes; an existing snapshot is never edited.
+// Existing allocations keep their endpoints across retries. The network
+// owner retires the generation when required facts or a bound address change.
 func (a *Authority) Acquire(session [16]byte, generation uint64, path [16]byte, addresses []netip.Addr) (*Lease, error) {
-	request, err := a.Request(session, generation, path, addresses)
+	return a.AcquirePlan(session, generation, path, AddressPlan{Primary: addresses})
+}
+
+func (a *Authority) AcquirePlan(session [16]byte, generation uint64, path [16]byte, plan AddressPlan) (*Lease, error) {
+	request, err := a.Request(session, generation, path, plan)
 	if err != nil {
 		return nil, err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.acquireLocked(request.key, request.addresses, false)
+	return a.acquireLocked(request.key, request.plan, false)
 }
 
 // Request freezes the exact mandatory UDP cost without opening endpoints.
-func (a *Authority) Request(session [16]byte, generation uint64, path [16]byte, addresses []netip.Addr) (*Request, error) {
-	addresses = slices.Clone(addresses)
-	// Preserve the caller's interface/family opportunity order through socket
-	// allocation and provider priority. Equal IPs need only one physical socket.
-	seen := make(map[netip.Addr]bool)
-	addresses = slices.DeleteFunc(addresses, func(address netip.Addr) bool {
-		duplicate := seen[address]
-		seen[address] = true
-		return duplicate
-	})
-	if session == ([16]byte{}) || generation == 0 || path == ([16]byte{}) || len(addresses) == 0 || len(addresses) > MaxAddressesPerPath {
+func (a *Authority) Request(session [16]byte, generation uint64, path [16]byte, plan AddressPlan) (*Request, error) {
+	if session == ([16]byte{}) || generation == 0 || path == ([16]byte{}) {
 		return nil, ErrInvalid
 	}
-	for _, address := range addresses {
-		if !address.IsValid() || address.IsUnspecified() || address.IsMulticast() {
-			return nil, ErrInvalid
-		}
+	plan, err := plan.freeze()
+	if err != nil {
+		return nil, err
 	}
 	// PeerPathID is session-scoped; equal values in independent authenticated
 	// sessions must never share socket or exclusive ICE ownership.
 	key := pathKey{session, generation, path}
-	if len(addresses) > a.config.UDPCapacity {
+	if plan.required() > a.config.UDPCapacity {
 		return nil, fmt.Errorf("%w: socket request exceeds total capacity", ErrInvalid)
 	}
-	return &Request{authority: a, key: key, addresses: addresses}, nil
+	return &Request{authority: a, key: key, plan: plan}, nil
 }
 
-func (a *Authority) acquireLocked(key pathKey, addresses []netip.Addr, optional bool) (*Lease, error) {
+func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) (*Lease, error) {
 	for {
 		if a.closing != nil {
 			return nil, ErrClosed
@@ -161,7 +155,7 @@ func (a *Authority) acquireLocked(key pathKey, addresses []netip.Addr, optional 
 			a.mu.Lock()
 			continue
 		}
-		if !slices.Equal(addresses, entry.addresses) {
+		if !entry.bound.sameRequired(plan) {
 			return nil, ErrInvalid
 		}
 		if entry.owner == iceActive {
@@ -173,17 +167,30 @@ func (a *Authority) acquireLocked(key pathKey, addresses []netip.Addr, optional 
 		entry.refs++
 		return &Lease{authority: a, entry: entry}, nil
 	}
-	if a.reservations[key] != nil || a.udpCount+a.udpReserved+len(addresses) > a.config.UDPCapacity {
-		return nil, a.udpCapacityLocked(len(addresses))
+	free := a.config.UDPCapacity - a.udpCount - a.udpReserved
+	if a.reservations[key] != nil || free < plan.required() {
+		return nil, a.udpCapacityLocked(plan.required())
+	}
+	// A spare host socket must never spend the reserve for a new receiver.
+	reserve := 0
+	if plan.HostOnly.IsValid() {
+		reserve = a.essentialReserveLocked()
+		if optional {
+			reserve = max(reserve, plan.required())
+		}
 	}
 	mux := &Mux{}
-	for _, address := range addresses {
+	for i, address := range plan.within(max(plan.required(), free-reserve)) {
 		network := "udp6"
 		if address.Is4() {
 			network = "udp4"
 		}
 		conn, err := a.config.ListenPacket(network, net.JoinHostPort(address.String(), "0"))
 		if err != nil {
+			if i >= plan.required() {
+				slog.Debug("host_only_bind_skipped", "generation", key.generation, "path", key.path, "network", network, "error", err)
+				continue
+			}
 			_ = mux.Close()
 			return nil, fmt.Errorf("allocate %s endpoint: %w", network, err)
 		}
@@ -194,11 +201,28 @@ func (a *Authority) acquireLocked(key pathKey, addresses []netip.Addr, optional 
 			XORMappedAddrCacheTTL: -time.Nanosecond,
 		}))
 	}
-	entry := &pathSockets{optional: optional, key: key, addresses: addresses, mux: mux, refs: 1}
+	if len(mux.endpoints) == len(plan.Primary) {
+		plan.HostOnly = netip.Addr{}
+	}
+	entry := &pathSockets{optional: optional, key: key, bound: plan, mux: mux, refs: 1}
 	a.entries[entry] = struct{}{}
 	a.paths[key] = entry
-	a.udpCount += len(addresses)
+	a.udpCount += len(mux.endpoints)
 	return &Lease{authority: a, entry: entry}, nil
+}
+
+// BoundHostOnly includes superseded allocations still held by active ICE owners.
+// A reservation alone owns no endpoints and can use the latest standby.
+func (a *Authority) BoundHostOnly(generation uint64) []netip.Addr {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var bound []netip.Addr
+	for entry := range a.entries {
+		if entry.key.generation == generation && entry.closing == nil && entry.bound.HostOnly.IsValid() {
+			bound = append(bound, entry.bound.HostOnly)
+		}
+	}
+	return bound
 }
 
 // Retire prevents new demand but lets existing admitted lanes release normally.
@@ -241,6 +265,18 @@ func (l *Lease) PathID() [16]byte     { return l.entry.key.path }
 func (l *Lease) SameAllocation(other *Lease) bool {
 	return l != nil && other != nil && l.authority == other.authority && l.entry == other.entry
 }
+
+// HostOnly identifies the socket excluded from STUN and gateway discovery.
+func (l *Lease) HostOnly() netip.Addr { return l.entry.bound.HostOnly }
+
+// PrimaryEndpoints excludes the spare tail on either transport. TCP can
+// be entirely unavailable even when all primary UDP sockets are healthy.
+func (l *Lease) PrimaryEndpoints() (udp, tcp []netip.AddrPort) {
+	n := len(l.entry.bound.Primary)
+	udp, tcp = l.Endpoints(), l.TCPEndpoints()
+	return udp[:n], tcp[:min(n, len(tcp))]
+}
+
 func (l *Lease) Endpoints() []netip.AddrPort {
 	addresses := l.entry.mux.GetListenAddresses()
 	result := make([]netip.AddrPort, 0, len(addresses))

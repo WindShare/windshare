@@ -39,12 +39,13 @@ func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
+	active := linuxActiveInterfaces(interfaces)
 	now := time.Now()
 	messages, err := linuxNetlinkMessages(syscall.RTM_GETADDR)
 	if err != nil {
 		return State{}, err
 	}
-	addresses, err := linuxAddresses(messages, interfaces, linkKinds, now)
+	addresses, err := linuxAddresses(messages, active, linkKinds, now)
 	if err != nil {
 		return State{}, err
 	}
@@ -52,11 +53,7 @@ func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	routes, err := linuxRoutes(messages)
-	if err != nil {
-		return State{}, err
-	}
-	return State{Addresses: addresses, Routes: routes}, ctx.Err()
+	return linuxNetworkState(ctx, messages, active, addresses, linuxFIBMatch)
 }
 
 func linuxNetlinkMessages(kind int) ([]syscall.NetlinkMessage, error) {
@@ -136,19 +133,25 @@ func linuxInterfaceClass(flags net.Flags, linkKind string) string {
 	}
 }
 
-func linuxAddresses(messages []syscall.NetlinkMessage, interfaces []net.Interface, linkKinds map[int]string, now time.Time) ([]Address, error) {
-	byIndex := make(map[int]net.Interface, len(interfaces))
+func linuxActiveInterfaces(interfaces []net.Interface) map[int]net.Interface {
+	active := make(map[int]net.Interface, len(interfaces))
 	for _, iface := range interfaces {
-		byIndex[iface.Index] = iface
+		if iface.Index > 0 && iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagLoopback == 0 {
+			active[iface.Index] = iface
+		}
 	}
+	return active
+}
+
+func linuxAddresses(messages []syscall.NetlinkMessage, active map[int]net.Interface, linkKinds map[int]string, now time.Time) ([]Address, error) {
 	var addresses []Address
 	for _, message := range messages {
 		if message.Header.Type != syscall.RTM_NEWADDR || len(message.Data) < syscall.SizeofIfAddrmsg {
 			continue
 		}
 		index := int(binary.NativeEndian.Uint32(message.Data[4:8]))
-		iface, ok := byIndex[index]
-		if !ok || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		iface, ok := active[index]
+		if !ok {
 			continue
 		}
 		attrs, err := syscall.ParseNetlinkRouteAttr(&message)
@@ -189,54 +192,6 @@ func linuxAddress(iface net.Interface, linkKind string, flags uint32, attrs []sy
 	address.Deprecated = flags&syscall.IFA_F_DEPRECATED != 0
 	address.IP = linuxAddressZone(address.IP.Unmap(), iface.Index)
 	return address
-}
-
-func linuxRoutes(messages []syscall.NetlinkMessage) ([]Route, error) {
-	var routes []Route
-	for _, message := range messages {
-		if message.Header.Type != syscall.RTM_NEWROUTE || len(message.Data) < syscall.SizeofRtMsg || message.Data[1] != 0 || message.Data[7] != syscall.RTN_UNICAST {
-			continue
-		}
-		family := message.Data[0]
-		if family != syscall.AF_INET && family != syscall.AF_INET6 {
-			continue
-		}
-		attrs, err := syscall.ParseNetlinkRouteAttr(&message)
-		if err != nil {
-			return nil, err
-		}
-		route := linuxRoute(family, attrs)
-		// ECMP (RTA_MULTIPATH) and nexthop-group (RTA_NH_ID) routes omit top-level
-		// RTA_OIF; drop routes without a valid egress interface index.
-		if route.InterfaceIndex <= 0 {
-			continue
-		}
-		routes = append(routes, route)
-	}
-	return routes, nil
-}
-
-func linuxRoute(family byte, attrs []syscall.NetlinkRouteAttr) Route {
-	route := Route{Family: 6}
-	if family == syscall.AF_INET {
-		route.Family = 4
-	}
-	for _, attr := range attrs {
-		switch attr.Attr.Type {
-		case syscall.RTA_GATEWAY:
-			route.Gateway, _ = netip.AddrFromSlice(attr.Value)
-		case syscall.RTA_OIF:
-			if len(attr.Value) >= 4 {
-				route.InterfaceIndex = int(binary.NativeEndian.Uint32(attr.Value[:4]))
-			}
-		case syscall.RTA_PRIORITY:
-			if len(attr.Value) >= 4 {
-				route.Metric = binary.NativeEndian.Uint32(attr.Value[:4])
-			}
-		}
-	}
-	route.Gateway = linuxAddressZone(route.Gateway, route.InterfaceIndex)
-	return route
 }
 
 func linuxAddressZone(ip netip.Addr, index int) netip.Addr {

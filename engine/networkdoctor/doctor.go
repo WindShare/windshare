@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/hoststun"
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -36,16 +37,17 @@ func (d Doctor) Run(ctx context.Context, active bool) Report {
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
 	report := Report{Active: active, Addresses: []Address{}}
+	var sockets socketPlan
 	snapshot, _, err := networkstate.NewMonitor(d.source, 0).Poll(ctx, time.Now())
 	if err == nil {
-		report.Addresses = addresses(snapshot)
+		report.Addresses, sockets = addresses(snapshot)
 	} else if ctx.Err() == nil {
 		report.Checks = append(report.Checks, inspectionError(Interfaces, SnapshotUnavailable))
 	}
 	if active && ctx.Err() == nil {
 		plan := d.plan(ctx)
 		report.RelayScope = plan.scope
-		report.Checks = append(report.Checks, plan.run(ctx, report.Addresses, err)...)
+		report.Checks = append(report.Checks, plan.run(ctx, sockets, err)...)
 	}
 	if err := ctx.Err(); err != nil {
 		report.Checks = append(report.Checks, inspectionError(Inspection, failure(err)))
@@ -53,25 +55,65 @@ func (d Doctor) Run(ctx context.Context, active bool) Report {
 	return report
 }
 
-func addresses(snapshot networkstate.Snapshot) []Address {
+type socketPlan struct {
+	bind    socketauthority.AddressPlan
+	primary map[netip.Addr]probeSource
+}
+
+type probeSource struct {
+	index int
+	route defaultRoute
+}
+
+type defaultRoute uint8
+
+const (
+	noDefault defaultRoute = iota
+	tcpOnlyDefault
+	udpEligibleDefault
+)
+
+// A main-table default remains independent of any TCP policy sample.
+// Missing policy evidence alone cannot rule out UDP.
+func routeFor(candidate hostaddress.Candidate, routes []networkstate.Route) defaultRoute {
+	evidence := noDefault
+	for _, route := range routes {
+		if !route.AppliesTo(candidate.InterfaceIndex, candidate.IP) {
+			continue
+		}
+		switch route.Origin {
+		case networkstate.RouteMain, networkstate.RoutePolicyUDP:
+			return udpEligibleDefault
+		case networkstate.RoutePolicyTCP:
+			evidence = tcpOnlyDefault
+		}
+	}
+	return evidence
+}
+
+func addresses(snapshot networkstate.Snapshot) ([]Address, socketPlan) {
 	all, routes := snapshot.Addresses(), snapshot.Routes()
 	selected := hostaddress.Candidates(all, routes)
-	result := make([]Address, 0, len(selected))
-	for _, candidate := range selected {
-		item := Address{IP: candidate.IP, Index: candidate.InterfaceIndex}
+	candidates := selected.Primary
+	if selected.HostOnly.IP.IsValid() {
+		candidates = append(candidates, selected.HostOnly)
+	}
+	result := make([]Address, 0, len(candidates))
+	plan := socketPlan{bind: selected.SocketPlan(), primary: make(map[netip.Addr]probeSource, len(selected.Primary))}
+	for i, candidate := range candidates {
+		route := routeFor(candidate, routes)
+		item := Address{IP: candidate.IP, Index: candidate.InterfaceIndex, DefaultRoute: route != noDefault}
+		// The socket authority binds a repeated IP only once, in ICE order.
+		if _, exists := plan.primary[item.IP]; !exists && i < len(selected.Primary) {
+			plan.primary[item.IP] = probeSource{index: item.Index, route: route}
+		}
 		for _, addr := range all {
 			if addr.InterfaceIndex == item.Index && addr.IP == item.IP {
 				item.Interface = addr.InterfaceName
 				break
 			}
 		}
-		for _, route := range routes {
-			if route.InterfaceIndex == item.Index && ((route.Family == 4 && item.IP.Is4()) || (route.Family == 6 && item.IP.Is6())) {
-				item.DefaultRoute = true
-				break
-			}
-		}
 		result = append(result, item)
 	}
-	return result
+	return result, plan
 }

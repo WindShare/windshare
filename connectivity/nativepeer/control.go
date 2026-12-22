@@ -192,7 +192,7 @@ func (n *NativePeerConnectivity) runMaintenance(ctx context.Context, prev <-chan
 		if subscriber != nil {
 			n.applySnapshot(subscriber.Current())
 		} else {
-			_, _ = n.snapshot(ctx)
+			_ = n.refreshNetwork(ctx)
 		}
 		if n.refreshDemands() {
 			wakeReconcile()

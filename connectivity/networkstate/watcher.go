@@ -34,6 +34,8 @@ type pollFlight struct {
 	resetGap  bool
 }
 
+type generationKey func(Snapshot) uint64
+
 // Watcher owns one host-wide polling cadence and fans out immutable generation
 // transitions to all subscribers. Polling runs only while at least one
 // subscriber is active; Snapshot and Poll reuse recent observations so
@@ -50,8 +52,7 @@ type Watcher struct {
 	lastErr     error
 	failedPolls int
 	current     Snapshot
-	subscribers map[uint64]chan Snapshot
-	nextID      uint64
+	subscribers map[chan Snapshot]generationKey
 	loopActive  bool
 	loopCancel  context.CancelFunc
 	loopDone    chan struct{}
@@ -73,7 +74,7 @@ func NewWatcher(config WatcherConfig) *Watcher {
 		monitor:     NewMonitor(config.Source, config.Debounce),
 		interval:    interval,
 		now:         now,
-		subscribers: make(map[uint64]chan Snapshot),
+		subscribers: make(map[chan Snapshot]generationKey),
 	}
 }
 
@@ -146,10 +147,17 @@ func (w *Watcher) Step(ctx context.Context) (Snapshot, bool, error) {
 	return w.executePoll(ctx, w.now(), flight)
 }
 
-// Subscribe registers for true network generation changes (never the initial
-// 0 -> 1 baseline). The shared polling loop starts on the first subscriber and
-// stops once the last subscriber cancels.
+// Subscribe reports all settled host changes after the initial baseline.
 func (w *Watcher) Subscribe() (<-chan Snapshot, func()) {
+	return w.subscribe(Snapshot.GenerationID)
+}
+
+// SubscribeEgress reports only changes that advance EgressGenerationID.
+func (w *Watcher) SubscribeEgress() (<-chan Snapshot, func()) {
+	return w.subscribe(Snapshot.EgressGenerationID)
+}
+
+func (w *Watcher) subscribe(key generationKey) (<-chan Snapshot, func()) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -157,10 +165,8 @@ func (w *Watcher) Subscribe() (<-chan Snapshot, func()) {
 		close(closed)
 		return closed, func() {}
 	}
-	w.nextID++
-	id := w.nextID
 	ch := make(chan Snapshot, 1)
-	w.subscribers[id] = ch
+	w.subscribers[ch] = key
 	if !w.loopActive {
 		loopCtx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -173,27 +179,26 @@ func (w *Watcher) Subscribe() (<-chan Snapshot, func()) {
 		w.wg.Go(func() { w.run(loopCtx, prev, done, initialPoll) })
 	}
 	w.mu.Unlock()
-	return ch, sync.OnceFunc(func() { w.unsubscribe(id) })
+	return ch, sync.OnceFunc(func() { w.unsubscribe(ch) })
 }
 
-// Watch subscribes until ctx is canceled, invoking onChange for each subsequent
-// network generation transition.
-func (w *Watcher) Watch(ctx context.Context, onChange func(Snapshot)) {
-	if w == nil || onChange == nil {
+// WatchEgress wakes outbound retries on a change of network or resume.
+func (w *Watcher) WatchEgress(ctx context.Context, wake func()) {
+	if w == nil || wake == nil {
 		<-ctx.Done()
 		return
 	}
-	changes, unsubscribe := w.Subscribe()
+	changes, unsubscribe := w.SubscribeEgress()
 	defer unsubscribe()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case snapshot, ok := <-changes:
+		case _, ok := <-changes:
 			if !ok {
 				return
 			}
-			onChange(snapshot)
+			wake()
 		}
 	}
 }
@@ -212,9 +217,9 @@ func (w *Watcher) Close() {
 		w.loopDone = nil
 		w.resetPollGapLocked()
 	}
-	for id, ch := range w.subscribers {
+	for ch := range w.subscribers {
 		close(ch)
-		delete(w.subscribers, id)
+		delete(w.subscribers, ch)
 	}
 	w.mu.Unlock()
 	if cancel != nil {
@@ -223,9 +228,9 @@ func (w *Watcher) Close() {
 	w.wg.Wait()
 }
 
-func (w *Watcher) unsubscribe(id uint64) {
+func (w *Watcher) unsubscribe(ch chan Snapshot) {
 	w.mu.Lock()
-	delete(w.subscribers, id)
+	delete(w.subscribers, ch)
 	var cancel context.CancelFunc
 	var done chan struct{}
 	if len(w.subscribers) == 0 && w.loopActive {
@@ -342,7 +347,7 @@ func (w *Watcher) executePoll(ctx context.Context, now time.Time, flight *pollFl
 		return current, false, err
 	}
 	w.mu.Lock()
-	previous := w.current.GenerationID()
+	previous := w.current
 	w.current = snapshot
 	w.polledAt = now
 	w.attemptedAt = now
@@ -351,9 +356,13 @@ func (w *Watcher) executePoll(ctx context.Context, now time.Time, flight *pollFl
 	flight.snapshot = snapshot
 	flight.polledAt = now
 	flight.succeeded = true
-	if changed && previous != 0 && snapshot.GenerationID() != previous {
-		for _, ch := range w.subscribers {
-			deliverSnapshot(ch, snapshot)
+	if changed && previous.GenerationID() != 0 {
+		// Filter before coalescing so a host-only change cannot replace a
+		// pending egress notification or wake a new egress subscriber.
+		for ch, key := range w.subscribers {
+			if key(snapshot) != key(previous) {
+				deliverSnapshot(ch, snapshot)
+			}
 		}
 	}
 	w.mu.Unlock()

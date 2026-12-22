@@ -13,6 +13,7 @@ import (
 	pion "github.com/pion/webrtc/v4"
 	"github.com/windshare/windshare/connectivity/hoststun"
 	"github.com/windshare/windshare/connectivity/iceconfig"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
 type lifecycleProbe func(context.Context, netip.AddrPort) (netip.AddrPort, error)
@@ -358,4 +359,35 @@ func TestLateActiveTCPCandidateObservedAfterEndOfTrickle(t *testing.T) {
 			t.Fatal("idle candidate stream retained work")
 		}
 	})
+}
+
+func TestHostOnlyCandidateTricklesWithoutSTUN(t *testing.T) {
+	authority := socketauthority.New(socketauthority.Config{})
+	t.Cleanup(func() { _ = authority.Close() })
+	plan := socketauthority.AddressPlan{HostOnly: netip.MustParseAddr("127.0.0.1")}
+	lease, err := authority.AcquirePlan([16]byte{1}, 1, [16]byte{2}, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := lifecyclePeer(t, lifecycleProbe(func(context.Context, netip.AddrPort) (netip.AddrPort, error) {
+		t.Error("unexpected STUN on host-only socket")
+		return netip.AddrPort{}, context.Canceled
+	}))
+	peer.lease = lease
+	events := make(chan *pion.ICECandidate, 3)
+	peer.OnICECandidate(func(c *pion.ICECandidate) { events <- c })
+	host := lifecycleHost(lease.Endpoints()[0].Port())
+	host.Address = lease.HostOnly().String()
+	peer.candidates.receive(host)
+	peer.candidates.receive(nil)
+	for _, want := range []*pion.ICECandidate{host, nil} {
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("host-only gathering stalled")
+		}
+	}
 }
