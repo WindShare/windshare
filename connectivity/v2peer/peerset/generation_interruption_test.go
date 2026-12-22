@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pion "github.com/pion/webrtc/v4"
@@ -587,9 +588,205 @@ func TestRecoverContentGenerationGuards(t *testing.T) {
 		t.Fatalf("suppressed recoverContentGeneration emitted observation: %+v", unexpected)
 	default:
 	}
+	retiredPath.advanceNetworkGeneration(2)
+	if retiredPath.networkGeneration != 1 {
+		t.Fatalf("retired path advanced networkGeneration to %d, want 1", retiredPath.networkGeneration)
+	}
 	result, reason, _, interrupted = retiredPath.activeInterruption()
 	if !interrupted || result.Scope != protocolsession.PeerFailurePathTerminal || !errors.Is(result.Cause, ErrPathTerminal) || reason != directReasonPathRetired {
 		t.Fatalf("activeInterruption = (%+v, %q, %v), want PathTerminal/ErrPathTerminal/%q",
 			result, reason, interrupted, directReasonPathRetired)
 	}
+}
+
+func TestSyncStartFailureGenerationAlignment(t *testing.T) {
+	openPrepared := func(t *testing.T, genFor func(call int) uint64, failCall int) (*Path, *diag.Stream, <-chan *fakeAttempt) {
+		t.Helper()
+		stream, err := diag.NewStream(8, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := newTestPeerSet(t, Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts := make(chan *fakeAttempt, 4)
+		prepareCalls := 0
+		path, err := owner.Open(t.Context(), PathConfig{
+			Trace:   stream.Sink(),
+			Demand:  ContentDemand,
+			Content: newTestLaneOwner(),
+			Prepare: func(context.Context, v2signal.Binding, time.Duration) (PreparedStarter, error) {
+				prepareCalls++
+				call := prepareCalls
+				return PreparedStarter{
+					Close:               func() {},
+					NetworkGenerationID: genFor(call),
+					Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+						if call == failCall {
+							return nil, errors.New("transient bind failed")
+						}
+						a := newAttempt()
+						attempts <- a
+						return a, nil
+					},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path, stream, attempts
+	}
+
+	t.Run("brand-new wave Attempt 1 sync Start failure aligns networkGeneration and preserves 1s backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			path, stream, attempts := openPrepared(t, func(int) uint64 { return 2 }, 1)
+
+			// Attempt 1 binds the brand-new wave and Path to gen 2 and enters 1s backoff.
+			synctest.Wait()
+			if len(attempts) != 0 {
+				t.Fatalf("unexpected start before 1s backoff elapsed: %d", len(attempts))
+			}
+
+			// Delayed same-generation LocalNetworkChanged must neither record an
+			// unsettled localNetwork hint nor bypass Attempt 1's 1s backoff.
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				LocalNetworkChanged: true,
+				NetworkGenerationID: 2,
+			})
+			synctest.Wait()
+			if hints := pendingHints(path); hints.any() {
+				t.Fatalf("delayed same-gen notice recorded pending hints: %+v", hints)
+			}
+			time.Sleep(time.Second - time.Nanosecond)
+			synctest.Wait()
+			if len(attempts) != 0 {
+				t.Fatalf("delayed same-gen notice bypassed Attempt 1 1s backoff: starts=%d", len(attempts))
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			select {
+			case a := <-attempts:
+				_ = a.Close()
+			default:
+				t.Fatal("Attempt 2 did not launch after 1s backoff")
+			}
+			_ = path.Close()
+
+			if records := collectWaveRestartRecords(stream); len(records) != 0 {
+				t.Fatalf("Attempt 1 sync Start failure emitted bogus wave restart: %+v", records)
+			}
+		})
+	})
+
+	t.Run("cold-start Attempt 1 gen-1 sync Start failure lets Attempt 2 gen-2 replacement rotate cleanly", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			path, stream, attempts := openPrepared(t, func(call int) uint64 {
+				if call == 1 {
+					return 1
+				}
+				return 2
+			}, 1)
+
+			// Attempt 1 fails synchronously on gen 1 and aligns networkGeneration=1.
+			synctest.Wait()
+			time.Sleep(time.Second)
+			synctest.Wait()
+
+			// Attempt 2 runs on gen 2 before LocalNetworkChanged(gen=2) arrives;
+			// failing Attempt 2 must rotate immediately to a fresh Wave 2 on gen 2.
+			_ = receive(t, attempts).Close()
+			synctest.Wait()
+
+			var wave2First *fakeAttempt
+			select {
+			case wave2First = <-attempts:
+			default:
+				t.Fatal("Attempt 2 replacement gen-2 failure did not rotate immediately to Wave 2")
+			}
+			_ = wave2First.Close()
+			synctest.Wait()
+
+			// Delayed gen-2 notice must not bypass Wave 2's fresh 1s Attempt 1 backoff.
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				LocalNetworkChanged: true,
+				NetworkGenerationID: 2,
+			})
+			synctest.Wait()
+			if hints := pendingHints(path); hints.any() {
+				t.Fatalf("delayed gen-2 notice left pending hints on Wave 2: %+v", hints)
+			}
+			time.Sleep(time.Second - time.Nanosecond)
+			synctest.Wait()
+			if len(attempts) != 0 {
+				t.Fatal("Wave 2 Attempt 1 backoff was bypassed")
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			select {
+			case a := <-attempts:
+				_ = a.Close()
+			default:
+				t.Fatal("Wave 2 Attempt 2 did not launch after fresh 1s backoff")
+			}
+			_ = path.Close()
+
+			records := collectWaveRestartRecords(stream)
+			if len(records) != 1 || records[0].Payload().Get("network_generation_id").Uint() != 2 {
+				t.Fatalf("wave restart records = %+v, want single gen-2 restart", records)
+			}
+		})
+	})
+
+	t.Run("mid-wave Attempt 2 sync Start failure on prepared gen 2 does not swallow delayed LocalNetworkChanged", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			path, stream, attempts := openPrepared(t, func(call int) uint64 {
+				if call == 1 {
+					return 1
+				}
+				return 2
+			}, 2)
+
+			// Attempt 1 runs on gen 1 and fails; Attempt 2 prepares gen 2 and fails synchronously.
+			_ = receive(t, attempts).Close()
+			synctest.Wait()
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if len(attempts) != 0 {
+				t.Fatalf("unexpected start during Attempt 2 failure backoff: %d", len(attempts))
+			}
+
+			// Delayed LocalNetworkChanged(gen=2) must NOT be swallowed by Attempt 2's
+			// failed Start and must immediately rotate to a fresh gen-2 wave.
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				LocalNetworkChanged: true,
+				NetworkGenerationID: 2,
+			})
+			synctest.Wait()
+
+			var wave2First *fakeAttempt
+			select {
+			case wave2First = <-attempts:
+			default:
+				t.Fatal("delayed LocalNetworkChanged(gen=2) was swallowed after mid-wave sync Start failure")
+			}
+			_ = wave2First.Close()
+			synctest.Wait()
+			time.Sleep(time.Second)
+			synctest.Wait()
+			select {
+			case a := <-attempts:
+				_ = a.Close()
+			default:
+				t.Fatal("Wave 2 Attempt 2 did not launch after fresh 1s backoff")
+			}
+			_ = path.Close()
+
+			records := collectWaveRestartRecords(stream)
+			if len(records) != 1 || records[0].Payload().Get("network_generation_id").Uint() != 2 {
+				t.Fatalf("wave restart records = %+v, want single gen-2 restart", records)
+			}
+		})
+	})
 }

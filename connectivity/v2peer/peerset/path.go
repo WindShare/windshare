@@ -333,11 +333,7 @@ func (p *Path) activeStartGeneration(preparedGeneration, startGeneration uint64)
 		return leaseGeneration
 	}
 	if preparedGeneration > 0 {
-		p.mu.Lock()
-		if preparedGeneration > p.networkGeneration {
-			p.networkGeneration = preparedGeneration
-		}
-		p.mu.Unlock()
+		p.advanceNetworkGeneration(preparedGeneration)
 		return preparedGeneration
 	}
 	return startGeneration

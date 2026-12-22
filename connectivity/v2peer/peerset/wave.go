@@ -284,9 +284,12 @@ func (w *peerWave) afterAttempt(attempt attemptExecution) *waveOutcome {
 		// Bind a brand-new wave to its first launched attempt's factual
 		// generation when no prior-generation attempt ever ran on this wave,
 		// preventing a Prepare-phase switch on Attempt 1 from emitting a bogus
-		// restart trace or resetting STUN profile rotation.
+		// restart trace or resetting STUN profile rotation. Align Path's
+		// observed generation as well so a delayed same-generation notice
+		// cannot bypass Attempt 1's backoff or hide a subsequent switch.
 		if w.opportunities == 1 && w.generation == 0 && attempt.generation > 0 && !deferred {
 			w.generation = attempt.generation
+			p.advanceNetworkGeneration(attempt.generation)
 		}
 	}
 	if w.superseded() {

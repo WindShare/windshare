@@ -63,6 +63,14 @@ func (p *Path) sendControl(ctx context.Context, kind protocolsession.PeerPathCon
 		_ = p.config.Controls.SendPeerPathControl(ctx, body)
 	}
 }
+func (p *Path) advanceNetworkGeneration(generation uint64) {
+	p.mu.Lock()
+	if !p.retired && generation > p.networkGeneration {
+		p.networkGeneration = generation
+	}
+	p.mu.Unlock()
+}
+
 func (p *Path) observeLeaseGeneration() uint64 {
 	if p.config.Native == nil {
 		return 0
@@ -72,11 +80,7 @@ func (p *Path) observeLeaseGeneration() uint64 {
 	// the next attempt activates a new lease; keep networkGeneration monotonic.
 	generation := p.config.Native.Generation([16]byte(p.key.session), p.key.path)
 	if generation > 0 {
-		p.mu.Lock()
-		if generation > p.networkGeneration {
-			p.networkGeneration = generation
-		}
-		p.mu.Unlock()
+		p.advanceNetworkGeneration(generation)
 	}
 	return generation
 }
