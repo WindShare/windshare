@@ -35,7 +35,7 @@ func nextPathTimer(t *testing.T, c *testClock, want time.Duration, ignore ...tim
 	}
 }
 
-func openNetworkWavePath(t *testing.T, stopAfterWave bool) (*Path, <-chan *fakeAttempt) {
+func openNetworkWavePath(t *testing.T, policy WavePolicy) (*Path, <-chan *fakeAttempt) {
 	t.Helper()
 	owner, err := newTestPeerSet(t, Config{})
 	if err != nil {
@@ -48,7 +48,7 @@ func openNetworkWavePath(t *testing.T, stopAfterWave bool) (*Path, <-chan *fakeA
 	attempts := make(chan *fakeAttempt, AttemptsPerWindow+1)
 	path, err := owner.Open(t.Context(), PathConfig{
 		Demand: ContentDemand, Native: native, Content: newTestLaneOwner(),
-		StopAfterWave: stopAfterWave,
+		WavePolicy: policy,
 		Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 			a := newAttempt()
 			attempts <- a
@@ -64,7 +64,7 @@ func openNetworkWavePath(t *testing.T, stopAfterWave bool) (*Path, <-chan *fakeA
 
 func TestLocalNetworkChangesShareAttemptBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		path, attempts := openNetworkWavePath(t, false)
+		path, attempts := openNetworkWavePath(t, WaveRetryContinuous)
 
 		for i := range AttemptsPerWindow + 2 {
 			synctest.Wait()
@@ -233,18 +233,20 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		switchAt      int
 		duringMapping bool
 		remoteMapping bool
-		stopAfterWave bool
+		policy        WavePolicy
 	}{
 		{name: "first attempt", switchAt: 1},
 		{name: "second attempt", switchAt: 2},
 		{name: "second attempt with remote mapping", switchAt: 2, remoteMapping: true},
 		{name: "mapping wait", switchAt: 3, duringMapping: true},
 		{name: "final attempt", switchAt: 3},
-		{name: "P2P only keeps the last attempt", switchAt: 2, stopAfterWave: true},
+		{name: "P2P only restarts on new network then stops", switchAt: 2, policy: WaveSinglePerNetwork},
+		{name: "P2P only final attempt restarts on new network then stops", switchAt: 3, policy: WaveSinglePerNetwork},
+		{name: "strict single wave keeps the last attempt", switchAt: 2, policy: WaveSingleStrict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				path, attempts := openNetworkWavePath(t, tc.stopAfterWave)
+				path, attempts := openNetworkWavePath(t, tc.policy)
 
 				next := func(delay time.Duration) *fakeAttempt {
 					t.Helper()
@@ -280,12 +282,12 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 				fresh := next(0)
 				path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
 				_ = fresh.Close()
-				if tc.stopAfterWave {
+				if tc.policy == WaveSingleStrict {
 					synctest.Wait()
 					time.Sleep(3 * time.Second)
 					synctest.Wait()
 					if !signalled(path.Done()) || !errors.Is(path.Err(), ErrWaveExhausted) {
-						t.Fatalf("single-wave path restarted after switch: %+v", path.Result())
+						t.Fatalf("strict single-wave path restarted after switch: %+v", path.Result())
 					}
 					return
 				}
@@ -304,6 +306,12 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 				synctest.Wait()
 				time.Sleep(3 * time.Second)
 				synctest.Wait()
+				if tc.policy == WaveSinglePerNetwork {
+					if !signalled(path.Done()) || !errors.Is(path.Err(), ErrWaveExhausted) {
+						t.Fatalf("per-network single-wave path did not stop after new wave exhausted: %+v", path.Result())
+					}
+					return
+				}
 				if path.mappingDemand() || len(attempts) != 0 {
 					t.Fatal("new wave did not stop after three attempts")
 				}
@@ -366,7 +374,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			// A retained localNetwork hint after waitForBudget must not consume
 			// p.deferred when reserving ordinary Attempt 1 budget.
 			path.deferred = path.budget().reserveDeferred(clock.Now(), DefaultAttemptBudget)
-			refund, delay := path.reserveAttemptBudget(clock.Now(), 0, DefaultAttemptBudget)
+			refund, delay := path.reserveAttemptBudget(clock.Now(), recoveryWave{}, DefaultAttemptBudget)
 			if refund == nil || delay != 0 {
 				t.Fatalf("reserveAttemptBudget = (%v, %s), want immediate ordinary reservation", refund != nil, delay)
 			}

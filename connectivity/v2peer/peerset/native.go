@@ -60,6 +60,24 @@ func (p *Path) sendControl(ctx context.Context, kind protocolsession.PeerPathCon
 		_ = p.config.Controls.SendPeerPathControl(ctx, body)
 	}
 }
+func (p *Path) observeLeaseGeneration() uint64 {
+	if p.config.Native == nil {
+		return 0
+	}
+	// Native.Generation reports the currently installed lease generation, which
+	// lags behind Native.NetworkGeneration after a local network switch until
+	// the next attempt activates a new lease; keep networkGeneration monotonic.
+	generation := p.config.Native.Generation([16]byte(p.key.session), p.key.path)
+	if generation > 0 {
+		p.mu.Lock()
+		if generation > p.networkGeneration {
+			p.networkGeneration = generation
+		}
+		p.mu.Unlock()
+	}
+	return generation
+}
+
 func (p *Path) resourceDemand(direct bool) uint64 {
 	if p.config.Native == nil {
 		return 0
@@ -74,18 +92,7 @@ func (p *Path) resourceDemand(direct bool) uint64 {
 		p.config.Native.SetAdmitted([16]byte(p.key.session), p.key.path, true)
 	}
 	_, _ = p.config.Native.SetDemand([16]byte(p.key.session), p.key.path, mapping, admitted)
-	// Native.Generation reports the currently installed lease generation, which
-	// lags behind Native.NetworkGeneration after a local network switch until
-	// the next attempt activates a new lease; keep networkGeneration monotonic.
-	generation := p.config.Native.Generation([16]byte(p.key.session), p.key.path)
-	if generation > 0 {
-		p.mu.Lock()
-		if generation > p.networkGeneration {
-			p.networkGeneration = generation
-		}
-		p.mu.Unlock()
-	}
-	return generation
+	return p.observeLeaseGeneration()
 }
 
 var errNetworkGenerationReplaced = errors.New("network generation replaced")
@@ -117,20 +124,19 @@ func (p *Path) recordStartedReplacementLocked(startGeneration, activeGen uint64)
 }
 
 // observeFailedStartReplacement records a local network switch when a failed
-// Start still installed a newer lease before LocalNetworkChanged arrived.
-func (p *Path) observeFailedStartReplacement(startGeneration uint64) {
-	if startGeneration == 0 {
-		return
-	}
-	leaseGen := p.resourceDemand(false)
-	if leaseGen <= startGeneration {
-		return
+// Start still installed a newer lease before LocalNetworkChanged arrived,
+// returning the observed lease generation without mutating native demand.
+func (p *Path) observeFailedStartReplacement(startGeneration uint64) uint64 {
+	leaseGen := p.observeLeaseGeneration()
+	if startGeneration == 0 || leaseGen <= startGeneration {
+		return leaseGen
 	}
 	p.mu.Lock()
 	if !p.retired && leaseGen > p.replacedGeneration {
 		p.recordReplacementLocked(leaseGen)
 	}
 	p.mu.Unlock()
+	return leaseGen
 }
 
 func (p *Path) mappingDemand() bool {

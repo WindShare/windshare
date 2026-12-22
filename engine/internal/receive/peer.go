@@ -320,10 +320,10 @@ type receiverPeerOptions struct {
 }
 
 type receiverPeerFactoryAdapter struct {
-	trace         diagnostics.Sink
-	options       receiverPeerOptions
-	factory       *v2peer.ReceiverFactory
-	stopAfterWave bool
+	trace      diagnostics.Sink
+	options    receiverPeerOptions
+	factory    *v2peer.ReceiverFactory
+	wavePolicy peerset.WavePolicy
 }
 
 func (adapter receiverPeerFactoryAdapter) Start(
@@ -453,7 +453,11 @@ func (a *runner) startReceiverPeer(
 	requirement receiverPeerRequirement,
 	options ...receiverPeerOptions,
 ) *activeReceiverPeer {
-	starter, err := a.newReceiverPeerStarter(observation, localStop, requirement == receiverPeerRequired, options...)
+	wavePolicy := peerset.WaveRetryContinuous
+	if requirement == receiverPeerRequired {
+		wavePolicy = peerset.WaveSinglePerNetwork
+	}
+	starter, err := a.newReceiverPeerStarter(observation, localStop, wavePolicy, options...)
 	if adapter, ok := starter.(receiverPeerFactoryAdapter); ok && len(options) > 0 {
 		adapter.options = options[0]
 		starter = adapter
@@ -633,7 +637,7 @@ func (adapter receiverPeerFactoryAdapter) startPeerSet(ctx context.Context, sign
 	if demand == peerset.NoDemand {
 		demand = peerset.ContentDemand
 	}
-	path, err := peerset.OpenReceiverSession(ctx, peerset.Config{Budget: adapter.options.budget}, peerset.ReceiverConfig{Trace: adapter.trace, Factory: adapter.factory, Signaling: signaling, Lanes: lanes, Demand: demand, StopAfterWave: adapter.stopAfterWave})
+	path, err := peerset.OpenReceiverSession(ctx, peerset.Config{Budget: adapter.options.budget}, peerset.ReceiverConfig{Trace: adapter.trace, Factory: adapter.factory, Signaling: signaling, Lanes: lanes, Demand: demand, WavePolicy: adapter.wavePolicy})
 	if err != nil {
 		return nil, err
 	}

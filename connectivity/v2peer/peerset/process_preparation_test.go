@@ -42,7 +42,7 @@ func TestNativeMappingOpportunityAtWaveBoundary(t *testing.T) {
 			lanes := &fakeReceiverLanes{sessionID: [16]byte{9}}
 			receiver := ReceiverConfig{Factory: factory, Lanes: lanes, Signaling: blockingReceiverSignaling{}}
 			p := &Path{owner: owner, ctx: t.Context(), slot: testPeerSlot(t), key: pathKey{lanes.sessionID, v2signal.PeerPathID{1}},
-				demand: ContentDemand, config: PathConfig{Native: native, StopAfterWave: true},
+				demand: ContentDemand, config: PathConfig{Native: native, WavePolicy: WaveSinglePerNetwork},
 			}
 			wait := make(chan time.Duration, 1)
 			p.config.Prepare = func(ctx context.Context, binding v2signal.Binding, queueWait time.Duration) (PreparedStarter, error) {

@@ -574,20 +574,21 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 				t.Fatalf("SetDemand(ContentDemand) after awaitContentDemand exit = %v, want ErrPathTerminal", err)
 			}
 
-			// 4. nextWave() must honor the same precedence atomically before StopAfterWave,
+			// 4. nextWave() must honor the same precedence atomically before WavePolicy,
 			// BrowseDemand, or RefillWindow sleep.
 			for _, mode := range []struct {
-				name          string
-				demand        Demand
-				stopAfterWave bool
+				name       string
+				demand     Demand
+				wavePolicy WavePolicy
 			}{
-				{name: "nextWave(StopAfterWave)", demand: ContentDemand, stopAfterWave: true},
+				{name: "nextWave(WaveSinglePerNetwork)", demand: ContentDemand, wavePolicy: WaveSinglePerNetwork},
+				{name: "nextWave(WaveSingleStrict)", demand: ContentDemand, wavePolicy: WaveSingleStrict},
 				{name: "nextWave(BrowseDemand)", demand: BrowseDemand},
 				{name: "nextWave(ContentDemand)", demand: ContentDemand},
 			} {
 				wavePath, waveCancel := newPath(mode.demand)
 				defer waveCancel()
-				wavePath.config.StopAfterWave = mode.stopAfterWave
+				wavePath.config.WavePolicy = mode.wavePolicy
 				tc.setup(wavePath.ctx, waveCancel, wavePath)
 				wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
 				waveStop := wavePath.nextWave(&wave)
@@ -693,7 +694,7 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 		}
 	})
 
-	t.Run("StopAfterWave Prepare wave exhaustion honors PeerPathRevoke in Path.run", func(t *testing.T) {
+	t.Run("WaveSinglePerNetwork Prepare wave exhaustion honors PeerPathRevoke in Path.run", func(t *testing.T) {
 		clock := newClock()
 		native := newTestNative(t, nativepeer.Config{
 			Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
@@ -722,12 +723,12 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 		}
 
 		path, err := owner.Open(t.Context(), PathConfig{
-			SessionID:     sessionID,
-			PeerPathID:    pathID,
-			Demand:        ContentDemand,
-			Native:        native,
-			StopAfterWave: true,
-			Content:       newTestLaneOwner(),
+			SessionID:  sessionID,
+			PeerPathID: pathID,
+			Demand:     ContentDemand,
+			Native:     native,
+			WavePolicy: WaveSinglePerNetwork,
+			Content:    newTestLaneOwner(),
 			Prepare: func(_ context.Context, _ v2signal.Binding, _ time.Duration) (PreparedStarter, error) {
 				// Simulate PeerPathRevoke landing while Prepare exhausts the remaining wave budget.
 				if _, ok := native.ApplyControl([16]byte(sessionID), revokeBody); !ok {

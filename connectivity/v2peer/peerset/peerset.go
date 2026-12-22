@@ -43,8 +43,9 @@ type Attempt interface {
 }
 type Starter func(context.Context, v2signal.Binding) (Attempt, error)
 type PreparedStarter struct {
-	Start Starter
-	Close func()
+	Start               Starter
+	Close               func()
+	NetworkGenerationID uint64
 }
 
 // A zero queue allowance requires a synchronous capacity decision.
@@ -56,6 +57,31 @@ const (
 	BrowseDemand
 	ContentDemand
 )
+
+// WavePolicy controls how a direct path behaves when a recovery wave exhausts
+// or is superseded by a local network change.
+type WavePolicy uint8
+
+const (
+	// WaveRetryContinuous waits RefillWindow after an exhausted wave and
+	// restarts a fresh wave immediately on local network changes.
+	WaveRetryContinuous WavePolicy = iota
+	// WaveSinglePerNetwork stops with ErrWaveExhausted when a network's wave
+	// exhausts or budget is depleted, while still giving each replacement local
+	// network its own bounded wave (P2P-only mode).
+	WaveSinglePerNetwork
+	// WaveSingleStrict stops after one wave even across local network switches
+	// (optional ThroughputExploration probes or strict single-wave callers).
+	WaveSingleStrict
+)
+
+func (policy WavePolicy) stopsAfterWave() bool {
+	return policy == WaveSinglePerNetwork || policy == WaveSingleStrict
+}
+
+func (policy WavePolicy) allowsLocalWaveRestart() bool {
+	return policy != WaveSingleStrict
+}
 
 type Result struct {
 	Scope      protocolsession.PeerFailureRecoveryScope
@@ -107,7 +133,7 @@ type PathConfig struct {
 	Start         Starter
 	Prepare       Preparer
 	Demand        Demand
-	StopAfterWave bool
+	WavePolicy    WavePolicy
 	Content       ContentLaneOwner
 }
 
@@ -155,7 +181,7 @@ func New(config Config) (*PeerSet, error) {
 	return &PeerSet{config: config, paths: make(map[pathKey]*Path), prewarmed: make(map[protocolsession.ProtocolSessionID]bool), slots: make(map[protocolsession.ProtocolSessionID]*peerslot.Pool)}, nil
 }
 func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
-	if ctx == nil || (config.Start == nil && config.Prepare == nil) || config.Content == nil || config.Demand > ContentDemand || config.Purpose > v2signal.ThroughputExploration {
+	if ctx == nil || (config.Start == nil && config.Prepare == nil) || config.Content == nil || config.Demand > ContentDemand || config.Purpose > v2signal.ThroughputExploration || config.WavePolicy > WaveSingleStrict {
 		return nil, ErrConfig
 	}
 	s.mu.Lock()
@@ -186,7 +212,7 @@ func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
 	child, cancel := context.WithCancel(ctx)
 	if config.Purpose == v2signal.ThroughputExploration {
 		config.Budget = NewBudget(s.config.Clock.Now())
-		config.StopAfterWave = true
+		config.WavePolicy = WaveSingleStrict
 	}
 	var supply *transferlanes.RouteSupply
 	if laneSet := config.Content.LaneSet(); laneSet != nil {

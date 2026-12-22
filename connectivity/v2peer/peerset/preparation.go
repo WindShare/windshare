@@ -38,6 +38,7 @@ func (p *Path) prepareProvider(wave *recoveryWave, binding v2signal.Binding, lim
 	}
 	opportunity.start = prepared.Start
 	opportunity.close = prepared.Close
+	opportunity.networkGeneration = prepared.NetworkGenerationID
 	opportunity.budget = min(limit, remaining)
 	return opportunity, nil
 }
@@ -46,5 +47,11 @@ func (p *Path) executePrepared(opportunity *attemptOpportunity) attemptExecution
 	if opportunity.close != nil {
 		defer opportunity.close()
 	}
-	return p.executeStart(opportunity.start, opportunity.binding, opportunity.budget, opportunity.refund)
+	return p.executeStartWithGeneration(
+		opportunity.start,
+		opportunity.binding,
+		opportunity.networkGeneration,
+		opportunity.budget,
+		opportunity.refund,
+	)
 }

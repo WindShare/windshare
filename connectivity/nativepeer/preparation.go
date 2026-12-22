@@ -40,6 +40,16 @@ func (p *PreparedAttempt) Matches(session [16]byte, binding v2signal.Binding) bo
 	return p != nil && p.request.ProtocolSessionID == session && p.request.Binding == binding
 }
 
+// NetworkGenerationID reports the immutable local network generation bound when
+// this attempt was prepared, letting callers distinguish replacement leases
+// without re-querying or mutating native demand state.
+func (p *PreparedAttempt) NetworkGenerationID() uint64 {
+	if p == nil {
+		return 0
+	}
+	return p.generation
+}
+
 func (n *NativePeerConnectivity) PrepareAttempt(ctx context.Context, request AttemptRequest) (*PreparedAttempt, error) {
 	return n.PrepareAttemptWithin(ctx, request, QueueBudget)
 }

@@ -792,8 +792,8 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 			RemoteNetworkChanged: true,
 		})
 		path.rotateLocalWave(&wave)
-		if wave.generation != 2 || wave.attempts != 0 || wave.opportunities != 0 {
-			t.Fatalf("rotateLocalWave wave = %+v, want gen=2 attempts=0 opportunities=0", wave)
+		if wave.replacedWatermark != 2 || wave.attempts != 0 || wave.opportunities != 0 || wave.startedAttempts != 0 {
+			t.Fatalf("rotateLocalWave wave = %+v, want watermark=2 attempts=0 opportunities=0 startedAttempts=0", wave)
 		}
 		if hints := pendingHints(path); !hints.localNetwork || !hints.remoteMapping || !hints.remoteNetwork {
 			t.Fatalf("rotateLocalWave wiped pre-start hints: %+v", hints)
@@ -802,7 +802,7 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 		// Even with RemoteMappingReady already pending on Attempt 1, ordinary budget
 		// funds Attempt 1 and leaves p.deferred intact for the new router's mapping window.
 		path.reserveMappingOpportunity(clock.Now())
-		refund, delay := path.reserveAttemptBudget(clock.Now(), 0, DefaultAttemptBudget)
+		refund, delay := path.reserveAttemptBudget(clock.Now(), wave, DefaultAttemptBudget)
 		if refund == nil || delay != 0 {
 			t.Fatalf("reserveAttemptBudget(attempt 0) = (%v, %s), want immediate ordinary reservation", refund != nil, delay)
 		}
