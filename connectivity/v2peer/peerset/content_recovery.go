@@ -33,12 +33,13 @@ func (s *ReceiverSession) recoverContentDemand(lanes *transferlanes.Set) []trans
 
 func (p *Path) recoverContentGeneration(identity transferlanes.Identity) bool {
 	p.mu.Lock()
-	if p.ctx.Err() != nil || p.demand != ContentDemand || p.laneDone == nil ||
-		p.lane.ID != identity.ID || p.lane.Epoch != identity.Epoch || p.restartCause != nil {
+	if p.ctx.Err() != nil || p.demand != ContentDemand || p.retired || p.laneDone == nil ||
+		p.lane.ID != identity.ID || p.lane.Epoch != identity.Epoch ||
+		p.contentRestartLane == p.lane || p.replacedGeneration > p.activeGeneration {
 		p.mu.Unlock()
 		return false
 	}
-	p.restartCause = errContentRouteExhausted
+	p.contentRestartLane = p.lane
 	binding, generation := p.binding, p.networkGeneration
 	p.mu.Unlock()
 	p.config.Native.ObserveContentRecovery(nativepeer.Subject{

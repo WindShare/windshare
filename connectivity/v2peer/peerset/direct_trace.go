@@ -1,8 +1,6 @@
 package peerset
 
 import (
-	"errors"
-
 	"github.com/windshare/windshare/connectivity/v2signal"
 	diag "github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session"
@@ -13,13 +11,12 @@ const (
 	directEventAdmitted = "direct_path_admitted"
 	directEventClosed   = "direct_path_closed"
 
-	directReasonContentStalled   = "content_stalled"
-	directReasonLaneLost         = "lane_lost"
-	directReasonNetworkChanged   = "network_changed"
-	directReasonOwnerClosed      = "owner_closed"
-	directReasonPathRetired      = "path_retired"
-	directReasonPrewarmExpired   = "prewarm_expired"
-	directReasonRestartRequested = "restart_requested"
+	directReasonContentStalled = "content_stalled"
+	directReasonLaneLost       = "lane_lost"
+	directReasonNetworkChanged = "network_changed"
+	directReasonOwnerClosed    = "owner_closed"
+	directReasonPathRetired    = "path_retired"
+	directReasonPrewarmExpired = "prewarm_expired"
 )
 
 // traceDirectPath links direct path recovery identities with session lane
@@ -55,21 +52,4 @@ func (p *Path) traceDirectPath(event string, binding v2signal.Binding, lane sess
 		record = record.Correlate(correlation)
 	}
 	p.config.Trace.Emit(record)
-}
-
-func (p *Path) directRestartReason(cause error) string {
-	switch {
-	case errors.Is(cause, errContentRouteExhausted):
-		return directReasonContentStalled
-	case errors.Is(cause, errNetworkGenerationReplaced):
-		p.mu.Lock()
-		retired := p.retired
-		p.mu.Unlock()
-		if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
-			return directReasonPathRetired
-		}
-		return directReasonNetworkChanged
-	default:
-		return directReasonRestartRequested
-	}
 }

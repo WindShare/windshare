@@ -60,9 +60,9 @@ func (p *Path) sendControl(ctx context.Context, kind protocolsession.PeerPathCon
 		_ = p.config.Controls.SendPeerPathControl(ctx, body)
 	}
 }
-func (p *Path) resourceDemand(direct bool) {
+func (p *Path) resourceDemand(direct bool) uint64 {
 	if p.config.Native == nil {
-		return
+		return 0
 	}
 	p.nativeMu.Lock()
 	defer p.nativeMu.Unlock()
@@ -74,34 +74,38 @@ func (p *Path) resourceDemand(direct bool) {
 		p.config.Native.SetAdmitted([16]byte(p.key.session), p.key.path, true)
 	}
 	_, _ = p.config.Native.SetDemand([16]byte(p.key.session), p.key.path, mapping, admitted)
-	p.mu.Lock()
-	p.networkGeneration = p.config.Native.Generation([16]byte(p.key.session), p.key.path)
-	p.mu.Unlock()
+	// Native.Generation reports the currently installed lease generation, which
+	// lags behind Native.NetworkGeneration after a local network switch until
+	// the next attempt activates a new lease; keep networkGeneration monotonic.
+	generation := p.config.Native.Generation([16]byte(p.key.session), p.key.path)
+	if generation > 0 {
+		p.mu.Lock()
+		if generation > p.networkGeneration {
+			p.networkGeneration = generation
+		}
+		p.mu.Unlock()
+	}
+	return generation
 }
 
 var errNetworkGenerationReplaced = errors.New("network generation replaced")
 
-func (p *Path) consumeRestart() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	requested := p.restartCause
-	p.restartCause = nil
-	return requested
-}
-
 func (p *Path) hasConnectivityHint() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.mappingPending || p.remoteNetworkPending
+	return p.hints.any()
 }
 
-func (p *Path) consumeConnectivityHint() bool {
+func (p *Path) hasMappingHint() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ready := p.mappingPending || p.remoteNetworkPending
-	p.mappingPending = false
-	p.remoteNetworkPending = false
-	return ready
+	return p.hints.mappingReady()
+}
+
+func (p *Path) clearConnectivityHints() {
+	p.mu.Lock()
+	p.hints.clear()
+	p.mu.Unlock()
 }
 
 func (p *Path) mappingDemand() bool {
@@ -146,28 +150,36 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 	p.mu.Lock()
 	if change.Retired {
 		p.retired = true
-		p.restartCause = errNetworkGenerationReplaced
 	}
-	if change.LocalMappingReady || change.RemoteMappingReady {
-		p.mappingPending = true
+	if p.retired {
+		// Retirement is absorbing (matching nativepeer.mergeChange): once a path
+		// is retired, ignore subsequent hints, generation updates, and outgoing
+		// mapping notices while still waking the path loop to terminate.
+		p.mu.Unlock()
+		p.signalWake()
+		return
 	}
-	if change.RemoteNetworkChanged {
-		p.remoteNetworkPending = true
+	if change.LocalNetworkChanged && change.NetworkGenerationID > p.networkGeneration {
+		p.hints.recordLocalNetwork()
+		p.replacedGeneration = change.NetworkGenerationID
 	}
 	if change.NetworkGenerationID > p.networkGeneration {
-		if p.networkGeneration != 0 {
-			p.restartCause = errNetworkGenerationReplaced
-		}
 		p.networkGeneration = change.NetworkGenerationID
-	} else if change.LocalNetworkChanged && change.NetworkGenerationID == 0 && p.networkGeneration != 0 {
-		p.restartCause = errNetworkGenerationReplaced
+	}
+	localMappingCurrent := change.LocalMappingReady &&
+		(change.NetworkGenerationID == 0 || change.NetworkGenerationID >= p.networkGeneration)
+	if localMappingCurrent {
+		p.hints.recordLocalMapping()
+	}
+	if change.RemoteNetworkChanged {
+		p.hints.recordRemoteNetwork()
+	}
+	if change.RemoteMappingReady {
+		p.hints.recordRemoteMapping()
 	}
 	p.mu.Unlock()
-	if change.LocalMappingReady && !change.Retired {
+	if localMappingCurrent {
 		p.sendControl(ctx, protocolsession.PeerPathMappingReady)
 	}
-	select {
-	case p.wake <- struct{}{}:
-	default:
-	}
+	p.signalWake()
 }

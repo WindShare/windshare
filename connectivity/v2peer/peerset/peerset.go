@@ -205,34 +205,135 @@ func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
 	return path, nil
 }
 
+type hintWatermark struct {
+	seen    uint64
+	settled uint64
+}
+
+func (w *hintWatermark) mark()  { w.seen++ }
+func (w *hintWatermark) clear() { w.settled = w.seen }
+func (w *hintWatermark) settleUpTo(version uint64) {
+	if version > w.settled {
+		w.settled = min(version, w.seen)
+	}
+}
+func (w hintWatermark) pending() bool { return w.seen > w.settled }
+
+type hintSnapshot struct {
+	localMapping  uint64
+	remoteMapping uint64
+	remoteNetwork uint64
+}
+
+// connectivityHints tracks unread connectivity notices with monotonic
+// watermarks so pre-start hints settle once a current-generation attempt
+// starts, while hints arriving during start() remain pending for retry.
+type connectivityHints struct {
+	localNetwork  bool
+	localMapping  hintWatermark
+	remoteMapping hintWatermark
+	remoteNetwork hintWatermark
+}
+
+func (h *connectivityHints) recordLocalNetwork() {
+	h.localNetwork = true
+	// A local network switch retires prior-generation sockets and gateway
+	// leases, so any unread local mapping from the previous generation is obsolete.
+	h.localMapping.clear()
+}
+
+func (h *connectivityHints) recordLocalMapping() {
+	h.localMapping.mark()
+}
+
+func (h *connectivityHints) recordRemoteNetwork() {
+	h.remoteNetwork.mark()
+	// Match nativepeer.mergeChange: a remote network switch supersedes any
+	// unread mapping notice from the remote's previous network.
+	h.remoteMapping.clear()
+}
+
+func (h *connectivityHints) recordRemoteMapping() {
+	h.remoteMapping.mark()
+}
+
+func (h *connectivityHints) clear() {
+	h.localNetwork = false
+	h.localMapping.clear()
+	h.remoteMapping.clear()
+	h.remoteNetwork.clear()
+}
+
+func (h connectivityHints) snapshot() hintSnapshot {
+	return hintSnapshot{
+		localMapping:  h.localMapping.seen,
+		remoteMapping: h.remoteMapping.seen,
+		remoteNetwork: h.remoteNetwork.seen,
+	}
+}
+
+// settleStarted clears hints already covered by a newly started attempt.
+// A stale-generation attempt is immediately interrupted at admission entry,
+// so it settles neither localNetwork nor pre-start remote/mapping hints.
+func (h *connectivityHints) settleStarted(preStart hintSnapshot, activeGen, replacedGen uint64) {
+	if activeGen < replacedGen {
+		return
+	}
+	h.localNetwork = false
+	h.localMapping.settleUpTo(preStart.localMapping)
+	h.remoteMapping.settleUpTo(preStart.remoteMapping)
+	h.remoteNetwork.settleUpTo(preStart.remoteNetwork)
+}
+
+func (h connectivityHints) mappingReady() bool {
+	return h.localMapping.pending() || h.remoteMapping.pending()
+}
+
+func (h connectivityHints) networkChanged() bool {
+	return h.localNetwork || h.remoteNetwork.pending()
+}
+
+func (h connectivityHints) any() bool {
+	return h.mappingReady() || h.networkChanged()
+}
+
 type Path struct {
-	sequence             uint64
-	networkGeneration    uint64
-	restartCause         error
-	mappingPending       bool
-	remoteNetworkPending bool
-	supply               *transferlanes.RouteSupply
-	resourceActive       bool
-	retired              bool
-	closing              bool
-	resourceChanges      chan struct{}
-	deferred             *reservedAttempt
-	owner                *PeerSet
-	config               PathConfig
-	key                  pathKey
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	nativeMu             sync.Mutex
-	mu                   sync.Mutex
-	demand               Demand
-	slot                 *peerslot.Lease
-	binding              v2signal.Binding
-	lane                 session.LaneIdentity
-	laneDone             <-chan struct{}
-	result               Result
-	wake                 chan struct{}
-	done, ready          chan struct{}
-	readyOnce            sync.Once
+	sequence uint64
+	// networkGeneration tracks the highest observed local network generation
+	// monotonically (including installed leases and mapping notices).
+	networkGeneration uint64
+	// replacedGeneration advances only on LocalNetworkChanged so mapping
+	// notices can never trigger an active attempt or lane interruption.
+	replacedGeneration uint64
+	// activeGeneration binds the currently executing attempt/lane to its
+	// baseline local network generation for factual interruption checks.
+	activeGeneration uint64
+	// contentRestartLane scopes content-stall recovery to one admitted lane
+	// and is cleared with p.lane when supervision ends.
+	contentRestartLane session.LaneIdentity
+	hints              connectivityHints
+	supply             *transferlanes.RouteSupply
+	resourceActive     bool
+	retired            bool
+	closing            bool
+	resourceChanges    chan struct{}
+	deferred           *reservedAttempt
+	owner              *PeerSet
+	config             PathConfig
+	key                pathKey
+	ctx                context.Context
+	cancel             context.CancelFunc
+	nativeMu           sync.Mutex
+	mu                 sync.Mutex
+	demand             Demand
+	slot               *peerslot.Lease
+	binding            v2signal.Binding
+	lane               session.LaneIdentity
+	laneDone           <-chan struct{}
+	result             Result
+	wake               chan struct{}
+	done, ready        chan struct{}
+	readyOnce          sync.Once
 }
 
 func (p *Path) SetDemand(demand Demand) error {
@@ -327,9 +428,9 @@ const (
 func (p *Path) canWakeWaitLocked(reason waitReason) bool {
 	switch reason {
 	case waitForConnectivity:
-		return p.mappingPending || p.remoteNetworkPending
+		return p.hints.any()
 	case waitForNextWave:
-		return p.remoteNetworkPending
+		return p.hints.networkChanged()
 	default:
 		return false
 	}
@@ -341,18 +442,14 @@ func (p *Path) pollWait(reason waitReason) waitDisposition {
 	if p.ctx.Err() != nil || p.demand == NoDemand {
 		return waitStop
 	}
-	if p.restartCause != nil {
-		p.restartCause = nil
-		return waitWake
-	}
-	if p.canWakeWaitLocked(reason) {
+	if p.retired || p.canWakeWaitLocked(reason) {
 		return waitWake
 	}
 	return waitSleep
 }
 
 // Mapping notices only accelerate retries within the active wave.
-// Remote network changes may also wake a spent wave's inter-wave sleep,
+// Local and remote network changes may also wake a spent wave's inter-wave sleep,
 // while never advancing token-bucket refills or overriding backpressure.
 // Entry polling keeps wait level-triggered even when an earlier phase
 // (such as awaitAttemptAdmission) already drained p.wake.

@@ -18,19 +18,38 @@ import (
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
-func pendingHints(p *Path) (mapping, remoteNetwork bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.mappingPending, p.remoteNetworkPending
+type hintFlags struct {
+	localMapping  bool
+	remoteMapping bool
+	localNetwork  bool
+	remoteNetwork bool
 }
 
-func takePendingHints(p *Path) (mapping, remoteNetwork bool) {
+func (h hintFlags) mappingReady() bool   { return h.localMapping || h.remoteMapping }
+func (h hintFlags) networkChanged() bool { return h.localNetwork || h.remoteNetwork }
+func (h hintFlags) any() bool            { return h.mappingReady() || h.networkChanged() }
+
+func hintFlagsOf(h connectivityHints) hintFlags {
+	return hintFlags{
+		localMapping:  h.localMapping.pending(),
+		remoteMapping: h.remoteMapping.pending(),
+		localNetwork:  h.localNetwork,
+		remoteNetwork: h.remoteNetwork.pending(),
+	}
+}
+
+func pendingHints(p *Path) hintFlags {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	mapping, remoteNetwork = p.mappingPending, p.remoteNetworkPending
-	p.mappingPending = false
-	p.remoteNetworkPending = false
-	return mapping, remoteNetwork
+	return hintFlagsOf(p.hints)
+}
+
+func takePendingHints(p *Path) hintFlags {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	flags := hintFlagsOf(p.hints)
+	p.hints.clear()
+	return flags
 }
 
 type fakeNetwork struct{}
@@ -155,16 +174,23 @@ func TestAuthenticatedPathControlsWakeOnlyTheExistingOwnerAndRevokeRetires(t *te
 		receive(t, path.wake)
 		switch kind {
 		case protocolsession.PeerPathMappingReady:
-			if mapping, remoteNetwork := takePendingHints(path); !mapping || remoteNetwork {
-				t.Fatal("missing mapping-ready signal or leaked remote-network flag")
+			if hints := takePendingHints(path); !hints.mappingReady() || hints.networkChanged() {
+				t.Fatalf("unexpected mapping-ready hints: %+v", hints)
 			}
 		case protocolsession.PeerPathNetworkChanged:
-			if mapping, remoteNetwork := takePendingHints(path); !remoteNetwork || mapping {
-				t.Fatal("missing remote-network-changed signal or leaked mapping flag")
+			if hints := takePendingHints(path); !hints.remoteNetwork || hints.mappingReady() || hints.localNetwork {
+				t.Fatalf("unexpected remote-network-changed hints: %+v", hints)
 			}
 		case protocolsession.PeerPathRevoke:
-			if path.consumeRestart() == nil {
-				t.Fatal("missing generation retirement")
+			path.mu.Lock()
+			retired := path.retired
+			replacedGen := path.replacedGeneration
+			path.mu.Unlock()
+			if !retired {
+				t.Fatal("authenticated revoke lost")
+			}
+			if replacedGen != 0 {
+				t.Fatalf("authenticated revoke mutated replacedGeneration: %d", replacedGen)
 			}
 		}
 	}
@@ -204,7 +230,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	}
 	first := receive(t, attempts)
 	path.mu.Lock()
-	path.mappingPending = true
+	path.hints.recordLocalMapping()
 	path.mu.Unlock()
 	first.Close()
 	// Mapping readiness wakes the existing path without waiting out the retry
@@ -230,7 +256,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	second.admit()
 	receive(t, path.Ready())
 	path.mu.Lock()
-	path.mappingPending = true
+	path.hints.recordLocalMapping()
 	path.mu.Unlock()
 	if err := path.SetDemand(NoDemand); err != nil {
 		t.Fatal(err)
@@ -350,5 +376,97 @@ func TestReceiverSessionBindsPeerPathControlOnceAcrossParallelPaths(t *testing.T
 
 	if binds, detaches, attached := controls.counts(); binds != 1 || detaches != 1 || attached {
 		t.Fatalf("after close: binds=%d detaches=%d attached=%v", binds, detaches, attached)
+	}
+}
+
+func TestHandleNativeChangeTreatsRetirementAsAbsorbing(t *testing.T) {
+	clock := newClock()
+	native := newTestNative(t, nativepeer.Config{
+		Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+		Now:          clock.Now,
+		Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+	})
+	defer native.Close(t.Context())
+	owner, err := newTestPeerSet(t, Config{Clock: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controls := &fakePathControls{sent: make(chan []byte, 4)}
+	path := &Path{
+		owner:             owner,
+		config:            PathConfig{Native: native, Controls: controls},
+		key:               pathKey{session: protocolsession.ProtocolSessionID{3}, path: v2signal.PeerPathID{4}},
+		ctx:               t.Context(),
+		demand:            ContentDemand,
+		resourceActive:    true,
+		networkGeneration: 1,
+		wake:              make(chan struct{}, 1),
+		resourceChanges:   make(chan struct{}, 1),
+	}
+
+	// Baseline: an active path sends PeerPathMappingReady on current-generation local mapping.
+	path.handleNativeChange(t.Context(), nativepeer.Change{
+		LocalMappingReady:   true,
+		NetworkGenerationID: 1,
+	})
+	receive(t, path.wake)
+	gotControl, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+	if err != nil || gotControl.Kind != protocolsession.PeerPathMappingReady {
+		t.Fatalf("baseline control = (%+v, %v), want PeerPathMappingReady", gotControl, err)
+	}
+	path.clearConnectivityHints()
+
+	// Both the retiring event itself and any subsequent event after retirement
+	// must wake the path without mutating hints/generations or emitting controls.
+	for _, tc := range []struct {
+		name   string
+		change nativepeer.Change
+	}{
+		{
+			name: "retiring event with coalesced fields",
+			change: nativepeer.Change{
+				Retired:              true,
+				LocalNetworkChanged:  true,
+				LocalMappingReady:    true,
+				RemoteNetworkChanged: true,
+				RemoteMappingReady:   true,
+				NetworkGenerationID:  2,
+			},
+		},
+		{
+			name: "subsequent event after retirement",
+			change: nativepeer.Change{
+				LocalNetworkChanged:  true,
+				LocalMappingReady:    true,
+				RemoteNetworkChanged: true,
+				RemoteMappingReady:   true,
+				NetworkGenerationID:  3,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path.handleNativeChange(t.Context(), tc.change)
+			receive(t, path.wake)
+			select {
+			case body := <-controls.sent:
+				t.Fatalf("retired path emitted control: %x", body)
+			default:
+			}
+			path.mu.Lock()
+			retired := path.retired
+			hints := path.hints
+			netGen := path.networkGeneration
+			replacedGen := path.replacedGeneration
+			path.mu.Unlock()
+			if !retired {
+				t.Fatal("path.retired = false, want true")
+			}
+			if hints.any() {
+				t.Fatalf("retired path mutated hints: %+v", hints)
+			}
+			if netGen != 1 || replacedGen != 0 {
+				t.Fatalf("retired path mutated generations: network=%d replaced=%d, want 1/0", netGen, replacedGen)
+			}
+		})
 	}
 }
