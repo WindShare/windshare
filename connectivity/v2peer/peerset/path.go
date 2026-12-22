@@ -378,17 +378,22 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	attempt, err := start(child, binding)
 	stopStartWatchdog()
 	if child.Err() != nil {
+		if p.ctx.Err() == nil {
+			// The attempt spent its opportunity in start() (or returned right as
+			// the deadline watchdog fired); settle pre-start hints for a current
+			// generation so stale notices cannot bypass post-timeout retry waits.
+			activeGen := p.activeStartGeneration(startGeneration)
+			p.mu.Lock()
+			p.hints.settleStarted(preStartHints, activeGen, p.replacedGeneration)
+			p.mu.Unlock()
+		}
 		p.closeAttempt(attempt)
 		return Result{Cause: context.DeadlineExceeded, Stopped: p.ctx.Err() != nil}, attemptStarted
 	}
 	if err != nil || attempt == nil {
 		return Result{Cause: err}, attemptStarted
 	}
-	leaseGeneration := p.resourceDemand(false)
-	activeGen := startGeneration
-	if leaseGeneration > 0 {
-		activeGen = leaseGeneration
-	}
+	activeGen := p.activeStartGeneration(startGeneration)
 	p.mu.Lock()
 	p.binding = binding
 	p.activeGeneration = activeGen
@@ -440,6 +445,13 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	admittedLane = lane
 	result, closeReason = p.superviseAdmittedLane(binding, admittedLane)
 	return result, attemptAdmitted
+}
+
+func (p *Path) activeStartGeneration(startGeneration uint64) uint64 {
+	if leaseGeneration := p.resourceDemand(false); leaseGeneration > 0 {
+		return leaseGeneration
+	}
+	return startGeneration
 }
 
 func (p *Path) awaitAttemptAdmission(

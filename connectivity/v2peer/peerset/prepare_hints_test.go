@@ -301,6 +301,206 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 		}
 	})
 
+	t.Run("start timeout settles pre-start hints on current generation while preserving start-window hints", func(t *testing.T) {
+		for _, returnAttempt := range []bool{false, true} {
+			name := "nil attempt"
+			if returnAttempt {
+				name = "returned attempt raced with watchdog"
+			}
+			t.Run(name, func(t *testing.T) {
+				clock := newClock()
+				owner, err := newTestPeerSet(t, Config{Clock: clock})
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := &Path{
+					owner:             owner,
+					ctx:               t.Context(),
+					demand:            ContentDemand,
+					networkGeneration: 1,
+					config:            PathConfig{Demand: ContentDemand, Content: newTestLaneOwner()},
+					wake:              make(chan struct{}, 1),
+					resourceChanges:   make(chan struct{}, 1),
+				}
+				path.handleNativeChange(t.Context(), nativepeer.Change{
+					LocalNetworkChanged:  true,
+					NetworkGenerationID:  2,
+					RemoteNetworkChanged: true,
+					RemoteMappingReady:   true,
+					LocalMappingReady:    true,
+				})
+
+				var returned *fakeAttempt
+				result, progress := path.executeStart(
+					func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
+						cap := nextTimer(t, clock, DefaultAttemptBudget)
+						clock.advance(DefaultAttemptBudget)
+						cap.fire(clock.Now())
+						<-ctx.Done()
+						if returnAttempt {
+							returned = newAttempt()
+							return returned, nil
+						}
+						return nil, ctx.Err()
+					},
+					v2signal.Binding{PeerPathID: v2signal.PeerPathID{1}, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
+					DefaultAttemptBudget,
+					func(time.Duration) {},
+				)
+				if progress != attemptStarted || !errors.Is(result.Cause, context.DeadlineExceeded) || result.Stopped {
+					t.Fatalf("timed-out start = (%+v, %v), want (DeadlineExceeded, attemptStarted)", result, progress)
+				}
+				if returned != nil && !signalled(returned.Done()) {
+					t.Fatal("timed-out start did not close returned attempt")
+				}
+				if hints := pendingHints(path); hints.any() {
+					t.Fatalf("timed-out current-generation start retained pre-start hints: %+v", hints)
+				}
+
+				// Newer remote/mapping hints arriving while start() blocks until
+				// timeout must remain pending even as pre-start hints settle.
+				path.handleNativeChange(t.Context(), nativepeer.Change{
+					RemoteMappingReady: true,
+					LocalMappingReady:  true,
+				})
+				_, _ = path.executeStart(
+					func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
+						path.handleNativeChange(t.Context(), nativepeer.Change{RemoteNetworkChanged: true})
+						cap := nextTimer(t, clock, DefaultAttemptBudget)
+						clock.advance(DefaultAttemptBudget)
+						cap.fire(clock.Now())
+						<-ctx.Done()
+						return nil, ctx.Err()
+					},
+					v2signal.Binding{PeerPathID: v2signal.PeerPathID{1}, AttemptID: v2signal.AttemptID{2}, AttemptSequence: 2},
+					DefaultAttemptBudget,
+					func(time.Duration) {},
+				)
+				if hints := pendingHints(path); !hints.remoteNetwork || hints.remoteMapping || hints.localMapping {
+					t.Fatalf("start-window hint state after timeout = %+v, want remoteNetwork only", hints)
+				}
+			})
+		}
+	})
+
+	t.Run("start timeout preserves hints when local generation is stale or replaced mid-start", func(t *testing.T) {
+		t.Run("mid-start local network switch", func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := &Path{
+				owner:             owner,
+				ctx:               t.Context(),
+				demand:            ContentDemand,
+				networkGeneration: 1,
+				config:            PathConfig{Demand: ContentDemand, Content: newTestLaneOwner()},
+				wake:              make(chan struct{}, 1),
+				resourceChanges:   make(chan struct{}, 1),
+			}
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
+
+			result, progress := path.executeStart(
+				func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
+					path.handleNativeChange(t.Context(), nativepeer.Change{
+						LocalNetworkChanged: true,
+						NetworkGenerationID: 2,
+					})
+					cap := nextTimer(t, clock, DefaultAttemptBudget)
+					clock.advance(DefaultAttemptBudget)
+					cap.fire(clock.Now())
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+				v2signal.Binding{PeerPathID: v2signal.PeerPathID{1}, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
+				DefaultAttemptBudget,
+				func(time.Duration) {},
+			)
+			if progress != attemptStarted || !errors.Is(result.Cause, context.DeadlineExceeded) || result.Stopped {
+				t.Fatalf("timed-out start = (%+v, %v), want (DeadlineExceeded, attemptStarted)", result, progress)
+			}
+			if hints := pendingHints(path); !hints.localNetwork || !hints.remoteMapping {
+				t.Fatalf("mid-start local switch hints were cleared on timeout: %+v", hints)
+			}
+		})
+
+		t.Run("stale native lease generation", func(t *testing.T) {
+			clock := newClock()
+			source := &mutableNetworkSource{
+				state: networkstate.State{
+					Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.0.2.1"), InterfaceIndex: 1}},
+				},
+			}
+			native := newTestNative(t, nativepeer.Config{
+				Monitor:      networkstate.NewMonitor(source, time.Nanosecond),
+				Now:          clock.Now,
+				Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+				Connect: func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
+					return nil, errors.New("capture")
+				},
+			})
+			defer native.Close(t.Context())
+
+			sessionID := protocolsession.ProtocolSessionID{97}
+			pathID := v2signal.PeerPathID{97}
+			if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = native.NewPeerConnection(t.Context(), nativepeer.AttemptRequest{
+				ProtocolSessionID: [16]byte(sessionID),
+				Binding:           v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
+			})
+			source.mu.Lock()
+			source.state.ResumeSequence++
+			source.mu.Unlock()
+			native.Maintain(t.Context())
+			clock.advance(time.Millisecond)
+			native.Maintain(t.Context())
+
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := &Path{
+				owner:             owner,
+				key:               pathKey{session: sessionID, path: pathID},
+				ctx:               t.Context(),
+				demand:            ContentDemand,
+				resourceActive:    true,
+				networkGeneration: 1,
+				config:            PathConfig{Demand: ContentDemand, Native: native, Content: newTestLaneOwner()},
+				wake:              make(chan struct{}, 1),
+				resourceChanges:   make(chan struct{}, 1),
+			}
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				LocalNetworkChanged:  true,
+				NetworkGenerationID:  2,
+				RemoteNetworkChanged: true,
+				RemoteMappingReady:   true,
+			})
+
+			result, progress := path.executeStart(
+				func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
+					cap := nextTimer(t, clock, DefaultAttemptBudget)
+					clock.advance(DefaultAttemptBudget)
+					cap.fire(clock.Now())
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+				v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{2}, AttemptSequence: 2},
+				DefaultAttemptBudget,
+				func(time.Duration) {},
+			)
+			if progress != attemptStarted || !errors.Is(result.Cause, context.DeadlineExceeded) || result.Stopped {
+				t.Fatalf("stale timed-out start = (%+v, %v), want (DeadlineExceeded, attemptStarted)", result, progress)
+			}
+			if hints := pendingHints(path); !hints.localNetwork || !hints.remoteNetwork || !hints.remoteMapping {
+				t.Fatalf("stale-generation start timeout cleared hints: %+v", hints)
+			}
+		})
+	})
+
 	t.Run("stale-generation start preserves prepare-phase remote and mapping hints until replacement generation starts", func(t *testing.T) {
 		clock := newClock()
 		source := &mutableNetworkSource{
