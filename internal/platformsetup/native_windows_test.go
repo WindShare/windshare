@@ -24,23 +24,28 @@ func TestWindowsAdapterSeparatesElevationAndRuleOutcomes(t *testing.T) {
 		runErr         error
 		want           OperationState
 	}{
-		{"unattended standard user", false, false, EnsureRules, "", nil, PermissionRequired},
-		{"unattended administrator", true, false, EnsureRules, `{"Code":0}`, nil, RulesApplied},
-		{"interactive standard user", false, true, EnsureRules, `{"Code":0}`, nil, RulesApplied},
-		{"UAC cancel", false, true, EnsureRules, `{"Code":1223}`, nil, AuthorizationDeclined},
-		{"access denied", true, false, EnsureRules, `{"Code":5}`, errors.New("exit 5"), PermissionRequired},
-		{"ownership conflict", true, false, EnsureRules, `{"Code":10}`, errors.New("exit 10"), OperationFailed},
-		{"writer failure", true, false, EnsureRules, `{"Code":1,"Detail":"policy denied"}`, errors.New("exit 1"), OperationFailed},
-		{"remove", true, false, RemoveRules, `{"Code":0}`, nil, RulesRemoved},
-		{"bad response", true, false, EnsureRules, `bad json`, nil, OperationFailed},
-		{"missing result", true, false, EnsureRules, `{}`, nil, OperationFailed},
-		{"failed process with success output", true, false, EnsureRules, `{"Code":0}`, errors.New("process failure"), OperationFailed},
+		{"unattended standard user", false, false, RestoreRules, "", nil, PermissionRequired},
+		{"unattended administrator", true, false, RestoreRules, `{"Code":0,"Changed":true}`, nil, RulesApplied},
+		{"interactive standard user", false, true, RestoreRules, `{"Code":0,"Changed":true}`, nil, RulesApplied},
+		{"UAC cancel", false, true, RestoreRules, `{"Code":1223}`, nil, AuthorizationDeclined},
+		{"access denied", true, false, RestoreRules, `{"Code":5}`, errors.New("exit 5"), PermissionRequired},
+		{"ownership conflict", true, false, RestoreRules, `{"Code":10}`, errors.New("exit 10"), OperationFailed},
+		{"writer failure", true, false, RestoreRules, `{"Code":1,"Detail":"policy denied"}`, errors.New("exit 1"), OperationFailed},
+		{"remove", true, false, RemoveRules, `{"Code":0,"Changed":true}`, nil, RulesRemoved},
+		{"already removed", true, false, RemoveRules, `{"Code":0,"Changed":false}`, nil, RulesUnchanged},
+		{"elevated remove", false, true, RemoveRules, `{"Code":0,"Changed":true}`, nil, RulesRemoved},
+		{"partial", true, false, RestoreRules, `{"Code":1,"Changed":true,"Detail":"write failed"}`, errors.New("exit 1"), RulesPartial},
+		{"missing change result", true, false, RestoreRules, `{"Code":0}`, nil, OperationUnknown},
+		{"bad response", true, false, RestoreRules, `bad json`, nil, OperationUnknown},
+		{"missing result", true, false, RestoreRules, `{}`, nil, OperationUnknown},
+		{"lost reply", false, true, RemoveRules, `{"Code":null,"Detail":"lost connection"}`, nil, OperationUnknown},
+		{"failed process with success output", true, false, RestoreRules, `{"Code":0,"Changed":true}`, errors.New("process failure"), OperationUnknown},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			runs := 0
 			platform := windowsPlatform{isElevated: func() bool { return test.admin }, run: func(_ context.Context, script string) ([]byte, error) {
 				runs++
-				elevated := strings.Contains(script, "$RulesScript = ")
+				elevated := strings.Contains(script, elevateScript)
 				if elevated != (!test.admin && test.consent) {
 					t.Fatal("unexpected elevation")
 				}
@@ -58,13 +63,13 @@ func TestWindowsAdapterSeparatesElevationAndRuleOutcomes(t *testing.T) {
 	platform := nativePlatform()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if got := platform.Apply(ctx, executable, EnsureRules, true); got.State != OperationFailed {
+	if got := platform.Apply(ctx, executable, RestoreRules, true); got.State != OperationFailed {
 		t.Fatal(got)
 	}
 	if got := platform.Apply(t.Context(), executable, RuleAction(255), false); got.State != OperationFailed {
 		t.Fatal(got)
 	}
-	if got := platform.Apply(t.Context(), "missing.exe", EnsureRules, false); got.State != OperationFailed {
+	if got := platform.Apply(t.Context(), "missing.exe", RestoreRules, false); got.State != OperationFailed {
 		t.Fatal(got)
 	}
 }
@@ -92,13 +97,19 @@ func TestWindowsAdapterRejectsUnreadablePolicy(t *testing.T) {
 
 func TestElevationWrapperPropagatesCancellation(t *testing.T) {
 	for _, test := range []struct {
-		prefix string
-		code   int
+		start string
+		code  int
 	}{
-		{`function Start-Process { throw [ComponentModel.Win32Exception]::new(1223) }`, 1223},
-		{`function Start-Process { throw 'start failed' }`, 1},
+		{`{ throw [Reflection.TargetInvocationException]::new([ComponentModel.Win32Exception]::new(1223)) }`, 1223},
+		{`{ throw 'start failed' }`, 1},
+		// Exercise the real .NET exception chain without opening an elevation prompt.
+		{`{ param($Info)
+    $Info.Verb = 'open'
+    $Info.FileName = Join-Path $PSHOME 'windshare-missing-test-writer.exe'
+    [Diagnostics.Process]::Start($Info)
+}`, 2},
 	} {
-		output, err := runPowerShell(t.Context(), test.prefix+"\n$RulesScript = 'test-rules'\n"+elevateScript)
+		output, err := runPowerShell(t.Context(), elevatedRuleScript("exit 1")+" -StartWriter "+test.start)
 		var result struct{ Code int }
 		if err != nil || json.Unmarshal(output, &result) != nil || result.Code != test.code {
 			t.Fatal(string(output), err)
@@ -109,21 +120,47 @@ func TestElevationWrapperPropagatesCancellation(t *testing.T) {
 func TestElevatedResultPipePreservesRuleFailureDetails(t *testing.T) {
 	// The real parent/child pipe is exercised, but this launcher strips RunAs and
 	// every child firewall cmdlet is replaced with the fake rule implementation.
-	const launcher = `function Start-Process {
-    param($FilePath, $Verb, $WindowStyle, [switch]$PassThru, $ArgumentList)
-    if ($Verb -ne 'RunAs' -or $WindowStyle -ne 'Hidden') { throw 'Bad elevation scope.' }
-    Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -WindowStyle Hidden -PassThru -ArgumentList $ArgumentList
+	const launcher = ` -StartWriter {
+    param($Info)
+    if ($Info.Verb -ne 'runas' -or $Info.WindowStyle -ne 'Hidden' -or -not $Info.UseShellExecute) { throw 'Bad elevation scope.' }
+    $Info.Verb = 'open'
+    [Diagnostics.Process]::Start($Info)
 }`
-	log := filepath.Join(t.TempDir(), "calls.jsonl")
-	child := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = 'failure'\n" + fakeRuleCommands + ruleScript(`C:\wind.exe`, EnsureRules)
+	const failWrite = `
+Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility -ErrorAction Stop
+$PSModuleAutoLoadingPreference = 'None'
+function Get-NetFirewallRule {}
+function Get-NetFirewallApplicationFilter {}
+function New-NetFirewallRule { throw 'Injected rule write failure.' }
+`
+	child := failWrite + desktopAddMissingScript(testRuleExecutable(t))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	output, err := runPowerShell(ctx, launcher+"\n$RulesScript = "+quotePowerShell(child)+"\n"+elevateScript)
+	output, err := runPowerShell(ctx, elevatedRuleScript(child)+launcher)
 	var result struct {
 		Code   int
 		Detail string
 	}
 	if err != nil || json.Unmarshal(output, &result) != nil || result.Code != 1 || result.Detail != "Injected rule write failure." {
+		t.Fatal(string(output), err)
+	}
+}
+
+func TestElevationReportsEarlyWriterExit(t *testing.T) {
+	// A successful exit alone says nothing about the changes made.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const launch = ` -StartWriter {
+    param($Info)
+    $Info.Verb = 'open'
+    [Diagnostics.Process]::Start($Info)
+}`
+	output, err := runPowerShell(ctx, elevatedRuleScript("exit 0")+launch)
+	var result struct {
+		Code   *int
+		Detail string
+	}
+	if err != nil || json.Unmarshal(output, &result) != nil || result.Code != nil || !strings.Contains(result.Detail, "exit 0") {
 		t.Fatal(string(output), err)
 	}
 }

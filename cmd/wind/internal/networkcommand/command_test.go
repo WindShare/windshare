@@ -52,9 +52,9 @@ func TestCommandsKeepReadingPreferenceAndMutationIndependent(t *testing.T) {
 	}{
 		{"doctor", []string{"network"}, 1, 0, 0, false, 0, command.ExitOK},
 		{"doctor", []string{"network", "--json"}, 1, 0, 0, false, 0, command.ExitOK},
-		{"setup", []string{"network"}, 0, 1, 0, true, platformsetup.EnsureRules, command.ExitOK},
-		{"setup", []string{"network", "--non-interactive"}, 0, 1, 0, false, platformsetup.EnsureRules, command.ExitOK},
-		{"setup", []string{"network", "--json"}, 0, 1, 0, false, platformsetup.EnsureRules, command.ExitOK},
+		{"setup", []string{"network"}, 0, 1, 0, true, platformsetup.RestoreRules, command.ExitOK},
+		{"setup", []string{"network", "--non-interactive"}, 0, 1, 0, false, platformsetup.RestoreRules, command.ExitOK},
+		{"setup", []string{"network", "--json"}, 0, 1, 0, false, platformsetup.RestoreRules, command.ExitOK},
 		{"setup", []string{"network", "--remove"}, 0, 1, 0, true, platformsetup.RemoveRules, command.ExitOK},
 		{"setup", []string{"network", "--skip"}, 0, 0, 1, false, 0, command.ExitOK},
 		{"setup", []string{"network", "--skip", "--json"}, 0, 0, 1, false, 0, command.ExitOK},
@@ -78,7 +78,7 @@ func TestCommandsKeepReadingPreferenceAndMutationIndependent(t *testing.T) {
 }
 
 func TestCommandFailuresRemainSeparateFromPolicyVerdicts(t *testing.T) {
-	for _, state := range []platformsetup.OperationState{platformsetup.AuthorizationDeclined, platformsetup.PermissionRequired, platformsetup.OperationFailed, platformsetup.OperationUnsupported} {
+	for _, state := range []platformsetup.OperationState{platformsetup.AuthorizationDeclined, platformsetup.PermissionRequired, platformsetup.OperationFailed, platformsetup.RulesPartial, platformsetup.OperationUnknown, platformsetup.OperationUnsupported} {
 		service := &fakeService{supportsSetup: state != platformsetup.OperationUnsupported, operation: platformsetup.Operation{State: state, Detail: "failure"}}
 		runner := Runner{Setup: service, InspectRules: service.InspectRules, Output: &recordedLines{}}
 		if code := runner.Run(t.Context(), "setup", []string{"network"}); code != command.ExitFailure || service.elevation {

@@ -5,12 +5,26 @@ chinesesimplified.WizardSelectTasks=安装 {#DesktopName}
 chinesesimplified.SelectTasksDesc=安装选项
 
 [CustomMessages]
-english.ExplorerMenu=Add “Share with WindShare{#ExplorerSuffix}” to the File Explorer context menu
-chinesesimplified.ExplorerMenu=在资源管理器右键菜单中添加“用 WindShare 分享{#ExplorerSuffix}”
+english.AddFirewallRules=Add missing firewall rules for WindShare{#ChannelSuffix} direct connections (all networks, admin required)
+chinesesimplified.AddFirewallRules=添加缺失的防火墙规则，帮助 WindShare{#ChannelSuffix} 直连（所有网络，需管理员权限）
+english.FirewallPreservedBlock=Setup kept existing Windows Firewall rules that block inbound traffic for WindShare{#ChannelSuffix}. Some direct connections may be limited.
+chinesesimplified.FirewallPreservedBlock=已保留 Windows 防火墙中针对 WindShare{#ChannelSuffix} 的入站阻止规则，部分直连可能受限。
+english.FirewallWarning=Windows Firewall setup failed. You can still use WindShare. To retry, run Setup again and select the firewall option.
+chinesesimplified.FirewallWarning=防火墙设置失败，仍可使用 WindShare。若要重试，请重新运行安装程序并勾选防火墙选项。
+english.FirewallUnknown=Setup couldn't confirm which rules were added. You can still use WindShare. Check Windows Firewall or run Setup again to add missing rules.
+chinesesimplified.FirewallUnknown=无法确认已添加哪些防火墙规则，仍可使用 WindShare。可在 Windows 防火墙中查看，或重新运行安装程序并勾选防火墙选项。
+english.FirewallPartial=Only some firewall rules were added. You can still use WindShare. To retry, run Setup again and select the firewall option.
+chinesesimplified.FirewallPartial=仅添加了部分防火墙规则，仍可使用 WindShare。若要重试，请重新运行安装程序并勾选防火墙选项。
+english.RemoveFirewallRules=Remove the firewall rules for this installation of {#DesktopName}? This requires administrator permission.
+chinesesimplified.RemoveFirewallRules=同时移除为当前安装的 {#DesktopName} 添加的防火墙规则吗？此操作需要管理员权限。
+english.FirewallRemovalWarning=Some firewall rules may remain. You can remove them in Windows Firewall. Uninstallation will continue.
+chinesesimplified.FirewallRemovalWarning=部分规则可能仍然保留，可在 Windows 防火墙中手动移除。卸载将继续。
+english.ExplorerMenu=Add “Share with WindShare{#ChannelSuffix}” to the File Explorer context menu
+chinesesimplified.ExplorerMenu=在资源管理器右键菜单中添加“用 WindShare 分享{#ChannelSuffix}”
 english.ExplorerAndShare=Add {#DesktopName} to the File Explorer context menu and Windows Share
 chinesesimplified.ExplorerAndShare=将 {#DesktopName} 添加到资源管理器右键菜单和 Windows 共享面板
-english.ClassicHint=On Windows 11, right-click a file or folder and select “Show more options” → “Share with WindShare{#ExplorerSuffix}”.
-chinesesimplified.ClassicHint=在 Windows 11 中，右键点击文件或文件夹，选择“显示更多选项” → “用 WindShare 分享{#ExplorerSuffix}”。
+english.ClassicHint=On Windows 11, right-click a file or folder and select “Show more options” → “Share with WindShare{#ChannelSuffix}”.
+chinesesimplified.ClassicHint=在 Windows 11 中，右键点击文件或文件夹，选择“显示更多选项” → “用 WindShare 分享{#ChannelSuffix}”。
 #ifdef SparsePackage
 english.IntegrationUnavailable=Adding File Explorer and Windows Share commands requires Windows 11. You can drag files into {#DesktopName} to share them.
 chinesesimplified.IntegrationUnavailable=添加右键分享和 Windows 共享入口需要 Windows 11。可将文件拖入 {#DesktopName} 分享。

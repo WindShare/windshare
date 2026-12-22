@@ -149,7 +149,7 @@ func (runner Runner) runSkip(cmd string, jsonOutput bool) command.ExitCode {
 }
 
 func (runner Runner) runSetup(ctx context.Context, cmd string, options networkOptions) command.ExitCode {
-	action := platformsetup.EnsureRules
+	action := platformsetup.RestoreRules
 	if options.remove {
 		action = platformsetup.RemoveRules
 	}
@@ -161,6 +161,7 @@ func (runner Runner) runSetup(ctx context.Context, cmd string, options networkOp
 		if options.remove {
 			runner.writeLine("Remove this executable's WindShare firewall rules.")
 		} else {
+			runner.writeLine("Restore this executable's WindShare rules, replacing any custom restrictions.")
 			runner.writeLine("Allow inbound UDP/TCP for this executable on domain, private, and public networks (all ports and remote addresses).")
 		}
 	}

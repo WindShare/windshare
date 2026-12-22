@@ -20,22 +20,6 @@ var
   DesktopDefault: TDesktopDefault;
   ShortcutIdentity: TShortcutIdentity;
 
-function DesktopTaskSpecified: Boolean;
-var
-  Merged, Inf: String;
-begin
-  // A full task list also expresses an opt-out by omission. Let Inno apply
-  // explicit choices, including unattended installs and saved answer files.
-  Inf := ExpandConstant('{param:LOADINF|}');
-  Merged := ',' + Lowercase(ExpandConstant('{param:MERGETASKS|}')) + ',';
-  StringChangeEx(Merged, ' ', '', True);
-  Result := (ExpandConstant('{param:TASKS|$}') <> '$') or
-    ((Inf <> '') and IniKeyExists('Setup', 'Tasks', ExpandFileName(Inf))) or
-    (Pos(',' + DesktopTask + ',', Merged) > 0) or
-    (Pos(',!' + DesktopTask + ',', Merged) > 0) or
-    (Pos(',*' + DesktopTask + ',', Merged) > 0);
-end;
-
 function TargetsLauncher(const Path: String): Boolean;
 var
   Shell, Link: Variant;
@@ -127,12 +111,9 @@ begin
   end;
 end;
 
-procedure InitializeDesktopTask;
+procedure InitializeDesktopTask(ExplicitChoice: Boolean);
 begin
-  // Returning from the location picker must not reset a choice already made.
-  if DesktopDefault <> ddPending then
-    Exit;
-  if DesktopTaskSpecified then
+  if ExplicitChoice then
     DesktopDefault := ddExplicit
   else if ShouldSelectDesktopTask then
   begin

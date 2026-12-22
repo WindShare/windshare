@@ -203,7 +203,8 @@ begin
       ForEachOtherGeneration(Candidate, Provider.Generation, @Retire);
   end;
   NotifyPreservedGenerations(WizardSilent());
-  if GenerationsPreserved or not Recorded or not ShortcutsOK or
+  FirewallSetup := ConfigureFirewall({#FirewallSilent}, WizardIsTaskSelected(FirewallTask));
+  if GenerationsPreserved or not Recorded or not ShortcutsOK or FirewallWarning(FirewallSetup.Outcome) or
     (IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed]) then
     Outcome := 'partial'
   else
@@ -382,6 +383,7 @@ begin
     // A blocked retirement must leave a retryable installation. With a damaged
     // desktop.id, only the selected generation can corroborate ownership.
     ForEachOtherGeneration(Previous, '', @Retire);
+    OfferFirewallRemoval({#FirewallUninstallSilent});
     RemoveRecords(EntryPoints);
     if Previous <> '' then
       Retire(Previous);

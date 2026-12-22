@@ -14,7 +14,7 @@ function Invoke-WindShareNetworkSetup {
         [Parameter(Mandatory)][ValidateSet('Ask', 'Configure', 'Skip', 'Remove')][string]$Choice,
         [bool]$Interactive = (Test-WindShareInteractive),
         [scriptblock]$Run = { param($program, $arguments) & $program @arguments; if ($LASTEXITCODE -ne 0) { throw "Network setup exited with code $LASTEXITCODE." } },
-        [scriptblock]$Prompt = { Read-Host 'Allow WindShare through the firewall (inbound UDP/TCP, domain/private/public networks)? [y/N]' }
+        [scriptblock]$Prompt = { Read-Host 'Restore WindShare firewall rules (replace custom restrictions, allow inbound UDP/TCP on all networks)? [y/N]' }
     )
     $preferencePath = Join-Path ([IO.Path]::GetFullPath($StateDirectory)) 'network-preference.json'
     if ($Choice -eq 'Ask') {

@@ -1,23 +1,27 @@
 package platformsetup
 
 import (
+	"bytes"
+	"compress/gzip"
 	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
-	"strings"
 	"unicode/utf16"
 )
 
+//go:embed windows/inbound.ps1
+var inboundScript string
+
 //go:embed windows/inspect.ps1
-var inspectScript string
+var inspectPolicyScript string
+
+var inspectScript = inboundScript + "\n" + inspectPolicyScript
 
 //go:embed windows/rules.ps1
 var rulesScript string
 
 //go:embed windows/elevate.ps1
 var elevateScript string
-
-func quotePowerShell(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
 
 func encodePowerShell(script string) string {
 	units := utf16.Encode([]rune(script))
@@ -28,7 +32,31 @@ func encodePowerShell(script string) string {
 	return base64.StdEncoding.EncodeToString(buffer)
 }
 
+func elevatedRuleScript(script string) string {
+	// The wrapper and writer share one Windows command line, as in desktop Setup.
+	var packed bytes.Buffer
+	writer := gzip.NewWriter(&packed)
+	_, _ = writer.Write([]byte(script))
+	_ = writer.Close()
+	return "& {\n" + elevateScript + "\n} -PackedWriter '" + base64.StdEncoding.EncodeToString(packed.Bytes()) + "'"
+}
+
 func ruleScript(executable string, action RuleAction) string {
-	return "$Executable = " + quotePowerShell(executable) + "\n$Remove = " +
-		map[bool]string{true: "$true", false: "$false"}[action == RemoveRules] + "\n" + rulesScript
+	var operation string
+	switch action {
+	case RestoreRules:
+		operation = "restore"
+	case RemoveRules:
+		operation = "remove"
+	default:
+		return ""
+	}
+	return executableBinding(executable) + "$RuleAction = '" + operation + "'\n" + rulesScript
+}
+
+// A path can contain typographic quotes that PowerShell parses as delimiters.
+// Inspection and mutation must both use the exact same path.
+func executableBinding(executable string) string {
+	return "$Executable = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" +
+		encodePowerShell(executable) + "'))\n"
 }

@@ -100,7 +100,10 @@ function stageProbe(staging, identity, clsid) {
     ['/nologo', '/target:winexe', '/out:' + join(staging, 'windshare.exe'), probe], quiet);
 }
 
-export function fixture(t, { nativeArchitecture = process.arch } = {}) {
+export function fixture(t, {
+  nativeArchitecture = process.arch,
+  firewall,
+} = {}) {
   const compiler = findInnoCompiler();
   assert.ok(compiler);
   const root = mkdtempSync(join(process.env.LOCALAPPDATA, 'Temp', 'windshare-test-'));
@@ -110,12 +113,21 @@ export function fixture(t, { nativeArchitecture = process.arch } = {}) {
   const clsid = randomUUID();
   // Setup runs on the test machine. The simulated native processor and packaged
   // DLL architecture still drive the real Explorer eligibility and recovery logic.
+  const disabled = Buffer.from('exit 1', 'utf16le').toString('base64');
   const environment = {
     setupArchitecture: process.arch,
     nativeArchitecture,
     classesKey: 'Software\\' + name,
     programs: join(root, 'Start Menu'),
     desktop: join(root, 'Desktop'),
+    // Only fixture executables have a headless interactive mode. Production
+    // always consults WizardSilent() and has no command-line override.
+    firewall: {
+      ...(firewall ?? { add: disabled, inspect: disabled, remove: disabled }),
+      silent: "WizardSilent() and (ExpandConstant('{param:PROBEINTERACTIVE|0}') <> '1')",
+      uninstallSilent: "UninstallSilent() and (ExpandConstant('{param:PROBEINTERACTIVE|0}') <> '1')",
+      confirmRemoval: "ExpandConstant('{param:PROBEREMOVE|0}') = '1'",
+    },
   };
   const registry = 'HKCU\\' + environment.classesKey;
   const shortcutKey = registry + '.Shortcuts';

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { payloadBinaries } from './build/payload.mjs';
+import { firewallCommands, firewallExit, preservedBlockFlag } from './firewall/command.mjs';
 import { packagedAppUserModelId } from './metadata.mjs';
 
 const installerSources = fileURLToPath(new URL('.', import.meta.url));
@@ -43,6 +44,10 @@ function windowsEnvironment(architecture) {
     classesKey: 'Software\\Classes',
     programs: '{autoprograms}',
     desktop: '{autodesktop}',
+    firewall: {
+      ...firewallCommands(), silent: 'WizardSilent()', uninstallSilent: 'UninstallSilent()',
+      confirmRemoval: 'ConfirmFirewallRemoval()',
+    },
   };
 }
 
@@ -179,12 +184,13 @@ UsePreviousLanguage=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimplified"; MessagesFile: "${chineseMessages}"
 #define DesktopName "${displayName}"
-#define ExplorerSuffix "${config.channel === 'development' ? ' (Dev)' : ''}"
+#define ChannelSuffix "${config.channel === 'development' ? ' (Dev)' : ''}"
 ${isSparseMsix ? '#define SparsePackage' : ''}
 #include "${installerSources}messages.iss"
 
 [Tasks]
 Name: "contextmenu"; Description: "{cm:${contextMenuMessage}}"; Check: CanOfferContextMenu
+Name: "firewall"; Description: "{cm:AddFirewallRules}"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
@@ -206,9 +212,21 @@ ${runEntries.join('\n')}
 #define PackageName "${packageName}"
 #define InstallerVersion "${config.version}"
 #define InstallerMode "${config.payloadKind}"
+#define FirewallSilent "${assertInnoSafe(environment.firewall.silent, 'firewall interaction')}"
+#define FirewallUninstallSilent "${assertInnoSafe(environment.firewall.uninstallSilent, 'firewall uninstall interaction')}"
+#define FirewallConfirmRemoval "${assertInnoSafe(environment.firewall.confirmRemoval, 'firewall removal consent')}"
 #define InstallChannel "${config.channel}"
 const
   DesktopAppId = '{#DesktopId}';
+  FirewallAddCommand = '${assertInnoSafe(environment.firewall.add, 'add firewall rules')}';
+  FirewallInspectCommand = '${assertInnoSafe(environment.firewall.inspect, 'inspect firewall rules')}';
+  FirewallRemoveCommand = '${assertInnoSafe(environment.firewall.remove, 'remove firewall rules')}';
+  FirewallUnchangedExit = ${firewallExit.unchanged};
+  FirewallPreservedExit = ${firewallExit.preserved};
+  FirewallPreservedBlockFlag = ${preservedBlockFlag};
+  FirewallPartialExit = ${firewallExit.partial};
+  FirewallUnknownExit = ${firewallExit.unknown};
+  FirewallAbsentExit = ${firewallExit.absent};
   PackageVersion = '{#InstallerVersion}';
   PackageMode = '{#InstallerMode}';
   PackageDigest = '${payloadDigest(payload, readPayload)}';
@@ -236,6 +254,7 @@ const
 #include "${installerSources}activation.iss"
 #include "${installerSources}integration.iss"
 #include "${installerSources}shortcuts.iss"
+#include "${installerSources}firewall/setup.iss"
 #include "${installerSources}lifecycle.iss"
 #include "${installerSources}wizard.iss"
 `;

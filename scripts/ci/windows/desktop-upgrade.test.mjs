@@ -17,6 +17,7 @@ import { resolveWindowsPackagingPlan } from '../../../desktop/install/windows/pl
 import {
   assertLaunchers, fixture, operation, preflightRejected, quiet, run, setupFailed, uninstallAborted,
 } from './desktop/installer-fixture.mjs';
+import { verifyFirewall, verifyFirewallDiscovery, verifyFirewallExpiry, verifyFirewallRecovery } from './desktop/firewall.mjs';
 import { verifyInterruptedLauncher, verifyLauncherRepairs, verifySelectorRecovery } from './desktop/launcher-recovery.mjs';
 import { verifyMaintenance } from './desktop/maintenance.mjs';
 import { verifyInterruptedRebuild, verifyRebuildRelocation } from './desktop/rebuild-recovery.mjs';
@@ -49,6 +50,22 @@ end;
   execFileSync(findInnoCompiler(), ['/Q', source], quiet);
   run(join(root, 'generations.exe'), [], join(root, 'contract.log'));
 });
+
+test('firewall setup follows interactive choices only after publication and never blocks activation', {
+  skip: process.platform !== 'win32',
+}, verifyFirewall);
+
+test('an expired firewall writer cannot add rules after uninstall and an opted-out reinstall', {
+  skip: process.platform !== 'win32',
+}, verifyFirewallExpiry);
+
+test('firewall removal finds late writes after cancelled authorization and a same-path reinstall', {
+  skip: process.platform !== 'win32',
+}, verifyFirewallRecovery);
+
+test('firewall discovery distinguishes absent rules from failed or stalled queries', {
+  skip: process.platform !== 'win32',
+}, verifyFirewallDiscovery);
 
 test('Arm64 Windows keeps Classic registration native and remembers explicit choices across emulated installs', {
   skip: process.platform !== 'win32',

@@ -32,7 +32,7 @@ func (platform windowsPlatform) Inspect(ctx context.Context, executable string) 
 	if err != nil {
 		return Snapshot{}, err
 	}
-	output, err := platform.run(ctx, "$Executable = "+quotePowerShell(executable)+"\n"+inspectScript)
+	output, err := platform.run(ctx, executableBinding(executable)+inspectScript)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -50,40 +50,54 @@ func (platform windowsPlatform) Apply(ctx context.Context, executable string, ac
 	if err := ctx.Err(); err != nil {
 		return Operation{State: OperationFailed, Detail: err.Error()}
 	}
-	if action != EnsureRules && action != RemoveRules {
-		return Operation{State: OperationFailed, Detail: "invalid rule operation"}
-	}
 	executable, err := longInstallationPath(executable)
 	if err != nil {
 		return Operation{State: OperationFailed, Detail: err.Error()}
 	}
 	script := ruleScript(executable, action)
+	if script == "" {
+		return Operation{State: OperationFailed, Detail: "invalid rule operation"}
+	}
 	if !platform.isElevated() {
 		if !allowElevation {
 			return Operation{State: PermissionRequired, Detail: "run wind setup network from an administrator terminal"}
 		}
 		// Only the bounded rule writer acquires administrator authority. It neither
 		// starts a transfer engine nor reads or writes the user's preferences.
-		script = "$RulesScript = " + quotePowerShell(script) + "\n" + elevateScript
+		script = elevatedRuleScript(script)
 	}
 	output, err := platform.run(ctx, script)
 	var result struct {
-		Code   *int
-		Detail string
+		Code    *int
+		Changed *bool
+		Detail  string
 	}
 	if decodeErr := json.Unmarshal(output, &result); decodeErr != nil || result.Code == nil {
-		if err == nil {
-			err = decodeErr
+		// A lost reply doesn't undo a write. The CLI still inspects live policy
+		// but must leave the user's previous setup choice intact.
+		switch {
+		case err != nil:
+			return Operation{State: OperationUnknown, Detail: err.Error()}
+		case decodeErr != nil:
+			return Operation{State: OperationUnknown, Detail: decodeErr.Error()}
+		case result.Detail == "":
+			result.Detail = "missing firewall rule operation result"
 		}
-		if err == nil {
-			err = errors.New("missing firewall rule operation result")
-		}
-		return Operation{State: OperationFailed, Detail: err.Error()}
+		return Operation{State: OperationUnknown, Detail: result.Detail}
+	}
+	if *result.Code != 0 && result.Changed != nil && *result.Changed {
+		return Operation{State: RulesPartial, Detail: result.Detail}
 	}
 	switch *result.Code {
 	case 0:
 		if err != nil {
-			return Operation{State: OperationFailed, Detail: err.Error()}
+			return Operation{State: OperationUnknown, Detail: err.Error()}
+		}
+		if result.Changed == nil {
+			return Operation{State: OperationUnknown, Detail: "missing firewall change result"}
+		}
+		if !*result.Changed {
+			return Operation{State: RulesUnchanged}
 		}
 		state := RulesApplied
 		if action == RemoveRules {

@@ -41,41 +41,18 @@ $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop 
         DefaultInbound = Convert-Action $_.DefaultInboundAction;
         DisabledInterfaces = @($_.DisabledInterfaceAliases | Where-Object { $_ }) }
 })
-# Query the executable in the provider, not an all-program rule inventory. A
-# missing application filter is ordinary first setup; all other read errors fail.
-$queryErrors = @()
-$applications = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program ([WildcardPattern]::Escape($Executable)) -ErrorAction SilentlyContinue -ErrorVariable queryErrors)
-foreach ($failure in $queryErrors) {
-    if ($failure.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound*') { throw $failure }
-}
-$applications = @($applications | Where-Object {
-    [string]$_.Program -ieq $Executable -and
-        ([string]::IsNullOrEmpty([string]$_.Package) -or $_.Package -eq 'Any')
-})
-$candidates = @()
-if ($applications.Count -gt 0) {
-    $candidates = @($applications | Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop | Where-Object {
-        [string]$_.Enabled -eq 'True' -and [string]$_.Direction -eq 'Inbound' -and
-            (-not $_.PSObject.Properties['PackageFamilyName'] -or [string]::IsNullOrEmpty([string]$_.PackageFamilyName))
-    })
-}
+$inbound = @(Get-ExecutableInboundRule $Executable)
 $rules = @()
-if ($candidates.Count -gt 0) {
-    $services = Index-Filters @($candidates | Get-NetFirewallServiceFilter -ErrorAction Stop)
-    $candidates = @($candidates | Where-Object { Test-Any (Require-Filter $services $_).Service })
-}
-if ($candidates.Count -gt 0) {
-    $ports = Index-Filters @($candidates | Get-NetFirewallPortFilter -ErrorAction Stop)
+if ($inbound.Count -gt 0) {
+    $candidates = $inbound.Rule
     $addresses = Index-Filters @($candidates | Get-NetFirewallAddressFilter -ErrorAction Stop)
     $interfaces = Index-Filters @($candidates | Get-NetFirewallInterfaceFilter -ErrorAction Stop)
     $types = Index-Filters @($candidates | Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop)
     $security = Index-Filters @($candidates | Get-NetFirewallSecurityFilter -ErrorAction Stop)
-    $rules = @(foreach ($rule in $candidates) {
-        $port = Require-Filter $ports $rule
-        $protocol = switch ([string]$port.Protocol) {
-            'UDP' { 1 }; '17' { 1 }; 'TCP' { 2 }; '6' { 2 }; 'Any' { 0 }; '256' { 0 }; default { -1 }
-        }
-        if ($protocol -lt 0) { continue }
+    $rules = @(foreach ($entry in $inbound) {
+        $rule = $entry.Rule
+        $port = $entry.Port
+        $protocol = switch ($entry.Protocol) { 'UDP' { 1 }; 'TCP' { 2 }; 'Any' { 0 } }
         $address = Require-Filter $addresses $rule
         $interface = Require-Filter $interfaces $rule
         $type = Require-Filter $types $rule
