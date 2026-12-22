@@ -35,6 +35,60 @@ func nextPathTimer(t *testing.T, c *testClock, want time.Duration, ignore ...tim
 	}
 }
 
+func openNetworkWavePath(t *testing.T, stopAfterWave bool) (*Path, <-chan *fakeAttempt) {
+	t.Helper()
+	owner, err := newTestPeerSet(t, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := newTestNative(t, nativepeer.Config{
+		Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+		Reachability: reachability.New(reachability.Config{Now: time.Now}),
+	})
+	attempts := make(chan *fakeAttempt, AttemptsPerWindow+1)
+	path, err := owner.Open(t.Context(), PathConfig{
+		Demand: ContentDemand, Native: native, Content: newTestLaneOwner(),
+		StopAfterWave: stopAfterWave,
+		Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+			a := newAttempt()
+			attempts <- a
+			return a, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = path.Close() })
+	return path, attempts
+}
+
+func TestLocalNetworkChangesShareAttemptBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path, attempts := openNetworkWavePath(t, false)
+
+		for i := range AttemptsPerWindow + 2 {
+			synctest.Wait()
+			if want := min(i+1, AttemptsPerWindow); len(attempts) != want {
+				t.Fatalf("after %d switches: %d starts, want %d", i, len(attempts), want)
+			}
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				LocalNetworkChanged: true, NetworkGenerationID: uint64(i + 2),
+			})
+		}
+		synctest.Wait()
+		time.Sleep(RefillWindow/AttemptsPerWindow - time.Nanosecond)
+		synctest.Wait()
+		if len(attempts) != AttemptsPerWindow {
+			t.Fatalf("switch bypassed the shared budget: %d starts", len(attempts))
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if len(attempts) != AttemptsPerWindow+1 || path.hasConnectivityHint() {
+			t.Fatalf("refill did not resume on the latest network: starts=%d hints=%+v", len(attempts), pendingHints(path))
+		}
+	})
+}
+
 func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 	t.Run("during final wave attempt skips backoff and nextWave sleep", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -174,92 +228,88 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		})
 	})
 
-	t.Run("during earlier attempt skips backoff while preserving deferred mapping opportunity", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			clock := newClock()
-			owner, err := newTestPeerSet(t, Config{Clock: clock})
-			if err != nil {
-				t.Fatal(err)
-			}
-			native := newTestNative(t, nativepeer.Config{
-				Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
-				Now:          clock.Now,
-				Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+	for _, tc := range []struct {
+		name          string
+		switchAt      int
+		duringMapping bool
+		remoteMapping bool
+		stopAfterWave bool
+	}{
+		{name: "first attempt", switchAt: 1},
+		{name: "second attempt", switchAt: 2},
+		{name: "second attempt with remote mapping", switchAt: 2, remoteMapping: true},
+		{name: "mapping wait", switchAt: 3, duringMapping: true},
+		{name: "final attempt", switchAt: 3},
+		{name: "P2P only keeps the last attempt", switchAt: 2, stopAfterWave: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				path, attempts := openNetworkWavePath(t, tc.stopAfterWave)
+
+				next := func(delay time.Duration) *fakeAttempt {
+					t.Helper()
+					synctest.Wait()
+					time.Sleep(delay)
+					synctest.Wait()
+					select {
+					case a := <-attempts:
+						return a
+					default:
+						t.Fatalf("no attempt after %s", delay)
+						return nil
+					}
+				}
+				first := next(0)
+				if tc.switchAt > 1 {
+					_ = first.Close()
+					second := next(time.Second)
+					if tc.switchAt == 3 {
+						_ = second.Close()
+						synctest.Wait()
+						time.Sleep(2 * time.Second)
+						synctest.Wait()
+						if !tc.duringMapping {
+							next(MappingOpportunityDelay - 3*time.Second)
+						}
+					}
+				}
+
+				path.handleNativeChange(t.Context(), nativepeer.Change{
+					LocalNetworkChanged: true, NetworkGenerationID: 2, RemoteMappingReady: tc.remoteMapping,
+				})
+				fresh := next(0)
+				path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
+				_ = fresh.Close()
+				if tc.stopAfterWave {
+					synctest.Wait()
+					time.Sleep(3 * time.Second)
+					synctest.Wait()
+					if !signalled(path.Done()) || !errors.Is(path.Err(), ErrWaveExhausted) {
+						t.Fatalf("single-wave path restarted after switch: %+v", path.Result())
+					}
+					return
+				}
+
+				_ = next(time.Second).Close()
+				synctest.Wait()
+				time.Sleep(MappingOpportunityDelay - time.Second - time.Nanosecond)
+				synctest.Wait()
+				if !path.mappingDemand() || len(attempts) != 0 {
+					t.Fatal("new network lost the late mapping window")
+				}
+				path.handleNativeChange(t.Context(), nativepeer.Change{
+					LocalMappingReady: true, NetworkGenerationID: 2,
+				})
+				_ = next(0).Close()
+				synctest.Wait()
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				if path.mappingDemand() || len(attempts) != 0 {
+					t.Fatal("new wave did not stop after three attempts")
+				}
 			})
-			defer native.Close(t.Context())
-			attempts := make(chan *fakeAttempt, 6)
-			path, err := owner.Open(t.Context(), PathConfig{
-				Demand:  ContentDemand,
-				Native:  native,
-				Content: newTestLaneOwner(),
-				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
-					a := newAttempt()
-					attempts <- a
-					return a, nil
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer path.Close()
-
-			receive(t, attempts)
-			nextPathTimer(t, clock, DefaultAttemptBudget)
-			synctest.Wait()
-
-			path.mu.Lock()
-			path.networkGeneration = 1
-			path.mu.Unlock()
-
-			// Switch local networks during Attempt 1: Attempt 2 must start without
-			// waiting out Attempt 1's 1s backoff, while keeping p.deferred and
-			// mapping demand intact for the new network's late mapping window.
-			path.handleNativeChange(t.Context(), nativepeer.Change{
-				LocalNetworkChanged: true,
-				NetworkGenerationID: 2,
-			})
-			synctest.Wait()
-
-			second := receive(t, attempts)
-			nextPathTimer(t, clock, DefaultAttemptBudget)
-			synctest.Wait()
-			if path.deferred == nil {
-				t.Fatal("mid-wave local network switch prematurely consumed deferred mapping reservation on Attempt 2")
-			}
-			if path.hasConnectivityHint() {
-				t.Fatalf("Attempt 2 left stale hints: %+v", pendingHints(path))
-			}
-
-			// When Attempt 2 fails before the new router's mapping completes,
-			// mapping demand must stay active across backoff and Attempt 3 must
-			// wait for MappingOpportunityDelay until LocalMappingReady arrives.
-			_ = second.Close()
-			backoff := nextPathTimer(t, clock, 2*time.Second)
-			synctest.Wait()
-			if !path.mappingDemand() {
-				t.Fatal("mapping demand withdrawn between Attempt 2 and Attempt 3 after local network switch")
-			}
-			clock.advance(2 * time.Second)
-			backoff.fire(clock.Now())
-			synctest.Wait()
-
-			nextPathTimer(t, clock, MappingOpportunityDelay-2*time.Second, nativepeer.ControlRefresh-2*time.Second)
-			select {
-			case <-attempts:
-				t.Fatal("Attempt 3 skipped MappingOpportunityDelay after mid-wave local network switch")
-			default:
-			}
-
-			path.handleNativeChange(t.Context(), nativepeer.Change{
-				LocalMappingReady:   true,
-				NetworkGenerationID: 2,
-			})
-			synctest.Wait()
-
-			receive(t, attempts)
-			nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-2*time.Second)
 		})
-	})
+	}
 
 	t.Run("does not bypass waitForBudget or steal deferred mapping while retirement wakes it", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -539,7 +589,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		// gen-1 LocalMappingReady is ignored and a gen-2 LocalMappingReady never
 		// interrupts an active gen-2 attempt.
 		receive(t, controls.sent)
-		path.clearConnectivityHints()
+		takePendingHints(path)
 
 		path.handleNativeChange(t.Context(), nativepeer.Change{
 			LocalMappingReady:   true,
@@ -678,7 +728,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		})
 	})
 
-	t.Run("prepare-phase local network change satisfied by final wave attempt does not skip nextWave on failure", func(t *testing.T) {
+	t.Run("switch during final preparation counts the fresh attempt once in the new wave", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			owner, err := newTestPeerSet(t, Config{Clock: clock})
@@ -734,19 +784,19 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			})
 			close(releasePrepare)
 
-			finalAttempt := receive(t, attempts)
-			nextTimer(t, clock, DefaultAttemptBudget)
-			synctest.Wait()
-			if hints := pendingHints(path); hints.localNetwork {
-				t.Fatalf("fresh attempt on gen 2 retained stale localNetwork hint: %+v", hints)
+			for i := 1; i <= AttemptsPerWave; i++ {
+				attempt := receive(t, attempts)
+				nextTimer(t, clock, DefaultAttemptBudget)
+				synctest.Wait()
+				if hints := pendingHints(path); hints.localNetwork {
+					t.Fatalf("fresh attempt on gen 2 retained stale localNetwork hint: %+v", hints)
+				}
+				_ = attempt.Close()
+				delay := time.Duration(i) * time.Second
+				backoff := nextTimer(t, clock, delay)
+				clock.advance(delay)
+				backoff.fire(clock.Now())
 			}
-
-			// Failing the fresh gen-2 attempt without another network switch must
-			// still honor both the 3s afterAttempt backoff and RefillWindow sleep.
-			_ = finalAttempt.Close()
-			backoff := nextTimer(t, clock, time.Duration(AttemptsPerWave)*time.Second)
-			clock.advance(time.Duration(AttemptsPerWave) * time.Second)
-			backoff.fire(clock.Now())
 			synctest.Wait()
 
 			nextTimer(t, clock, RefillWindow-6*time.Second)

@@ -81,6 +81,12 @@ func (p *Path) resourceDemand(direct bool) uint64 {
 	if generation > 0 {
 		p.mu.Lock()
 		if generation > p.networkGeneration {
+			// A successful Start can install the replacement lease before the
+			// maintenance goroutine drains LocalNetworkChanged. Otherwise the
+			// monotonic check there would discard the only proof of a switch.
+			if p.networkGeneration != 0 && !p.retired {
+				p.recordReplacementLocked(generation)
+			}
 			p.networkGeneration = generation
 		}
 		p.mu.Unlock()
@@ -102,10 +108,9 @@ func (p *Path) hasMappingHint() bool {
 	return p.hints.mappingReady()
 }
 
-func (p *Path) clearConnectivityHints() {
-	p.mu.Lock()
-	p.hints.clear()
-	p.mu.Unlock()
+func (p *Path) recordReplacementLocked(generation uint64) {
+	p.hints.recordLocalNetwork()
+	p.replacedGeneration = generation
 }
 
 func (p *Path) mappingDemand() bool {
@@ -160,8 +165,7 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 		return
 	}
 	if change.LocalNetworkChanged && change.NetworkGenerationID > p.networkGeneration {
-		p.hints.recordLocalNetwork()
-		p.replacedGeneration = change.NetworkGenerationID
+		p.recordReplacementLocked(change.NetworkGenerationID)
 	}
 	if change.NetworkGenerationID > p.networkGeneration {
 		p.networkGeneration = change.NetworkGenerationID

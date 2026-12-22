@@ -67,6 +67,50 @@ func TestStartWindowLocalNetworkChange(t *testing.T) {
 		return native
 	}
 
+	t.Run("replacement lease before notification counts as the first attempt on the new network", func(t *testing.T) {
+		clock := newClock()
+		sessionID := protocolsession.ProtocolSessionID{93}
+		pathID := v2signal.PeerPathID{93}
+		native := setupGenTwoNative(t, clock, sessionID, pathID)
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts := make(chan *fakeAttempt, AttemptsPerWave)
+		path, err := owner.Open(t.Context(), PathConfig{
+			SessionID: sessionID, PeerPathID: pathID,
+			Native: native, Demand: ContentDemand, Content: newTestLaneOwner(),
+			Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
+				if binding.AttemptSequence == 2 {
+					_, _ = native.NewPeerConnection(ctx, nativepeer.AttemptRequest{
+						ProtocolSessionID: [16]byte(sessionID), Binding: binding,
+					})
+				}
+				a := newAttempt()
+				attempts <- a
+				return a, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer path.Close()
+
+		_ = receive(t, attempts).Close()
+		nextPathTimer(t, clock, DefaultAttemptBudget)
+		backoff := nextPathTimer(t, clock, time.Second)
+		clock.advance(time.Second)
+		backoff.fire(clock.Now())
+		_ = receive(t, attempts).Close()
+		nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second)
+		// A 2s wait would charge the first network's failure to the second.
+		nextPathTimer(t, clock, time.Second, nativepeer.ControlRefresh-time.Second)
+		path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
+		if path.hasConnectivityHint() {
+			t.Fatal("delayed notification rearmed the same lease twice")
+		}
+	})
+
 	t.Run("same-generation notice during start does not abort fresh attempt", func(t *testing.T) {
 		clock := newClock()
 		sessionID := protocolsession.ProtocolSessionID{91}

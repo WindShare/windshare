@@ -302,8 +302,8 @@ type Path struct {
 	// networkGeneration tracks the highest observed local network generation
 	// monotonically (including installed leases and mapping notices).
 	networkGeneration uint64
-	// replacedGeneration advances only on LocalNetworkChanged so mapping
-	// notices can never trigger an active attempt or lane interruption.
+	// Only a local network change or a replacement lease proves a switch.
+	// Mapping notices alone cannot interrupt an attempt or rearm its wave.
 	replacedGeneration uint64
 	// activeGeneration binds the currently executing attempt/lane to its
 	// baseline local network generation for factual interruption checks.

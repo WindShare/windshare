@@ -414,7 +414,7 @@ func TestHandleNativeChangeTreatsRetirementAsAbsorbing(t *testing.T) {
 	if err != nil || gotControl.Kind != protocolsession.PeerPathMappingReady {
 		t.Fatalf("baseline control = (%+v, %v), want PeerPathMappingReady", gotControl, err)
 	}
-	path.clearConnectivityHints()
+	takePendingHints(path)
 
 	// Both the retiring event itself and any subsequent event after retirement
 	// must wake the path without mutating hints/generations or emitting controls.

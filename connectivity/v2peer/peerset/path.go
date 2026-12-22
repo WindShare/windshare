@@ -16,6 +16,7 @@ import (
 
 type recoveryWave struct {
 	started       time.Time
+	generation    uint64
 	attempts      int
 	opportunities int
 }
@@ -73,7 +74,11 @@ func (p *Path) run() {
 		wave.attempts++
 		wave.opportunities++
 		p.setResourceActive(true)
+		started := p.owner.config.Clock.Now()
 		result, progress := p.executePrepared(opportunity)
+		if progress == attemptStarted {
+			p.rearmLocalWave(&wave, started, attemptStarted)
+		}
 		if stop := p.afterAttempt(&wave, result, progress); stop != nil {
 			p.finish(*stop)
 			return
@@ -164,18 +169,19 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 	}
 	// Discard stale connectivity hints from the spent wave so the fresh wave
 	// keeps its deferred late-mapping opportunity intact.
-	p.clearConnectivityHints()
-	*wave = recoveryWave{started: p.owner.config.Clock.Now()}
+	*wave = p.freshWave()
 	return nil
 }
-func (p *Path) awaitMappingOpportunity(wave recoveryWave) bool {
-	now := p.owner.config.Clock.Now()
-	if p.config.Purpose != v2signal.ThroughputExploration && wave.attempts == 0 && p.deferred == nil && p.config.Native != nil && p.currentDemand() == ContentDemand {
+func (p *Path) reserveMappingOpportunity(now time.Time) {
+	if p.config.Purpose != v2signal.ThroughputExploration && p.deferred == nil && p.config.Native != nil && p.currentDemand() == ContentDemand {
 		p.deferred = p.budget().reserveDeferred(now, p.attemptBudget())
 	}
+}
+func (p *Path) awaitMappingOpportunity(wave recoveryWave) bool {
 	if p.deferred == nil || wave.attempts != AttemptsPerWave-1 || p.hasConnectivityHint() {
 		return true
 	}
+	now := p.owner.config.Clock.Now()
 	delay := max(min(MappingOpportunityDelay, WaveBudget-p.minimumOpportunity())-now.Sub(wave.started), 0)
 	p.setResourceActive(true)
 	return p.wait(delay, waitForConnectivity)
@@ -188,6 +194,12 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 		return nil, stop
 	}
 	now := p.owner.config.Clock.Now()
+	// A switch can also wake the old router's mapping wait. Reconcile before
+	// taking its last reservation or applying its remaining time limit.
+	p.rearmLocalWave(wave, now, attemptUnstarted)
+	if wave.attempts == 0 {
+		p.reserveMappingOpportunity(now)
+	}
 	if wave.opportunities == 0 {
 		wave.started = now
 	} else if wave.exhausted(now, p.minimumOpportunity()) {
@@ -224,11 +236,8 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 }
 
 func (p *Path) reserveAttemptBudget(now time.Time, attempts int, limit time.Duration) (func(time.Duration), time.Duration) {
-	// Only a ready port mapping justifies claiming the wave's deferred mapping
-	// reservation early; a network switch retires prior mappings instead of
-	// making one available, so mid-wave retries keep p.deferred intact for the
-	// new network's late mapping window. Hints settle in executeStart once a
-	// current-generation attempt actually starts.
+	// A mapping notice can spend the late reservation early. A network
+	// switch alone says nothing about the new router's mapping readiness.
 	if p.deferred != nil && (p.hasMappingHint() || attempts == AttemptsPerWave-1) {
 		return p.takeDeferred(), 0
 	}
@@ -275,16 +284,14 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 		if stop := p.awaitContentDemand(); stop != nil {
 			return stop
 		}
-		p.clearConnectivityHints()
-		*wave = recoveryWave{started: p.owner.config.Clock.Now()}
+		*wave = p.freshWave()
 		return nil
 	}
 	if result.Stopped || result.Scope == protocolsession.PeerFailureSessionTerminal || result.Scope == protocolsession.PeerFailurePathTerminal {
 		return &result
 	}
 	if progress == attemptAdmitted {
-		p.clearConnectivityHints()
-		*wave = recoveryWave{started: p.owner.config.Clock.Now()}
+		*wave = p.freshWave()
 		return nil
 	}
 	if errors.Is(result.Cause, ErrWaveExhausted) {
@@ -297,6 +304,12 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 		if !p.wait(ResourceRetryDelay, waitForBudget) {
 			return &Result{Stopped: true}
 		}
+		return nil
+	}
+	if !p.config.StopAfterWave && errors.Is(result.Cause, errNetworkGenerationReplaced) {
+		// A stale lease can race a reservation made for the new network.
+		// It spent session budget but never tried that network.
+		wave.attempts--
 		return nil
 	}
 	delay := time.Duration(wave.attempts) * time.Second

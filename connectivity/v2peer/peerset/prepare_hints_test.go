@@ -595,7 +595,7 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 		}
 	})
 
-	t.Run("main loop preserves pre-reserve localNetwork hint across final-attempt Prepare failure and wakes nextWave", func(t *testing.T) {
+	t.Run("switch during backoff rearms once even if the first new preparation fails", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			owner, err := newTestPeerSet(t, Config{Clock: clock})
@@ -643,31 +643,28 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 			nextTimer(t, clock, 2*time.Second)
 			synctest.Wait()
 
-			// Switch networks before Attempt 3 enters reserveAttemptBudget; Attempt 3's
-			// Prepare fails with ErrAdmission, so the unsettled localNetwork hint must
-			// carry through to wake nextWave immediately for Wave 2.
+			// The switch skips the old backoff. A failed preparation on the new
+			// network cannot reuse that same switch to skip its own backoff.
 			path.handleNativeChange(t.Context(), nativepeer.Change{
 				LocalNetworkChanged: true,
 				NetworkGenerationID: 2,
 			})
 			synctest.Wait()
 
-			var wave2 *fakeAttempt
-			select {
-			case wave2 = <-attempts:
-			default:
-				t.Fatal("pre-reserve localNetwork hint was cleared before Prepare failure and did not wake nextWave")
-			}
+			retry := nextTimer(t, clock, time.Second)
+			clock.advance(time.Second)
+			retry.fire(clock.Now())
+			wave2 := receive(t, attempts)
 			nextTimer(t, clock, DefaultAttemptBudget)
 			if hints := pendingHints(path); hints.any() {
 				t.Fatalf("wave 2 attempt retained stale hints: %+v", hints)
 			}
 			_ = wave2.Close()
-			nextTimer(t, clock, time.Second)
+			nextTimer(t, clock, 2*time.Second)
 		})
 	})
 
-	t.Run("main loop preserves pre-reserve localNetwork hint across stale-generation start and settles on gen-2 replacement", func(t *testing.T) {
+	t.Run("a stale lease cannot spend the first attempt of the replacement wave", func(t *testing.T) {
 		clock := newClock()
 		source := &mutableNetworkSource{
 			state: networkstate.State{
@@ -736,10 +733,8 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 		_ = second.Close()
 		nextPathTimer(t, clock, 2*time.Second, nativepeer.ControlRefresh-time.Second)
 
-		// Switch networks while sleeping in Attempt 2's backoff (before Attempt 3's
-		// reserveAttemptBudget). Attempt 3 starts on the stale gen-1 lease and is
-		// interrupted immediately; the unsettled localNetwork hint must skip both
-		// Attempt 3's 3s backoff and RefillWindow to launch Wave 2 on gen 2.
+		// A stale gen-1 lease can still be installed after the change notice.
+		// Its interruption must leave the first gen-2 attempt available immediately.
 		source.mu.Lock()
 		source.state.ResumeSequence++
 		source.mu.Unlock()
