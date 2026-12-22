@@ -15,9 +15,12 @@ impl Console {
         (service.issuer().ok()? == issuer).then_some(&service.url)
     }
     fn login_generation(&self, now: u64) -> Option<Generation> {
-        let generation = self.0.access.public_access(now)?.login?;
-        self.login_url(generation.issuer)?;
-        Some(generation)
+        let issuer = self.0.account_service.as_ref()?.issuer().ok()?;
+        self.0
+            .access
+            .public_access(now)?
+            .login
+            .filter(|generation| generation.issuer == issuer)
     }
     pub(crate) fn login_page(&self, access: &PublicAccess) -> Option<String> {
         self.login_url(access.login?.issuer)

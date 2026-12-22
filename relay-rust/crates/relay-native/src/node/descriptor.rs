@@ -313,9 +313,15 @@ impl Runtime {
         endpoint: &crate::Endpoint,
         timestamp: i64,
     ) -> Result<GossipDescriptor> {
+        // Only Gossip readers share this lock, coalescing refreshes without
+        // holding the egress ledger across signing.
+        let mut cache = self
+            .gossip_cache
+            .lock()
+            .map_err(|_| anyhow!("gossip descriptor cache"))?;
         let now = timestamp.unsigned_abs();
         let revision = self.descriptor_revision.load(Ordering::Acquire);
-        if let Some(cached) = self.gossip_cache.lock().expect("gossip cache").as_ref()
+        if let Some(cached) = cache.as_ref()
             && cached.revision == revision
             && cached.endpoint == endpoint.as_str()
             && now < cached.valid_until
@@ -343,12 +349,13 @@ impl Runtime {
         let rollover = u64::try_from(self.next_rollover.load(Ordering::Acquire)).unwrap_or(0);
         let valid_until = now.saturating_add(GOSSIP_CACHE_TTL).min(rollover);
         if self.descriptor_revision.load(Ordering::Acquire) == revision && now < valid_until {
-            *self.gossip_cache.lock().expect("gossip cache") = Some(CachedGossip {
+            *cache = Some(CachedGossip {
                 endpoint: endpoint.as_str().to_owned(),
                 revision,
                 valid_until,
                 descriptor: descriptor.clone(),
             });
+            drop(cache);
             tracing::debug!(
                 event = "discovery_gossip_descriptor_cached",
                 revision,
