@@ -19,47 +19,53 @@ func testRuleExecutable(t *testing.T) string {
 	return path
 }
 
+// Desktop Setup owns add-missing. Exercise its shared scripts here without
+// treating a preserved external rule as a completed CLI setup.
+func desktopAddMissingScript(executable string) string {
+	return executableBinding(executable) + "$RuleAction = 'add-missing'\n" + inboundScript + "\n" + rulesScript
+}
+
 // These subprocess tests shadow every firewall command. They exercise the shipped
 // scripts and PowerShell's actual quoting/JSON behavior without changing host policy.
 func TestWindowsOwnedRuleWriter(t *testing.T) {
 	installed := testRuleExecutable(t)
+	missing := installed + ".missing"
+	addMissing := desktopAddMissingScript(installed)
+	restore := ruleScript(installed, RestoreRules)
+	remove := ruleScript(missing, RemoveRules)
 	for _, test := range []struct {
 		scenario    string
-		action      RuleAction
+		script      string
 		code        int
 		mutations   string
 		ownedBefore int
 	}{
-		{"new", AddMissingRules, 0, "+UDP +TCP", 0},
-		{"uninstalled", AddMissingRules, 2, "", 0},
-		{"expired-after-udp", AddMissingRules, 1460, "+UDP", 0},
-		{"existing", AddMissingRules, 0, "", 2},
-		{"missing-tcp", AddMissingRules, 0, "+TCP", 1},
-		{"external-udp", AddMissingRules, 0, "+TCP", 0},
-		{"external-tcp-block", AddMissingRules, 0, "+UDP", 0},
-		{"external-any", AddMissingRules, 0, "", 0},
-		{"owned-udp-external-tcp", AddMissingRules, 0, "", 1},
-		{"external-unrelated", AddMissingRules, 0, "+UDP +TCP", 0},
-		{"external-read-error", AddMissingRules, 1, "", 0},
-		{"external-missing-port", AddMissingRules, 1, "", 0},
-		{"restore", RestoreRules, 0, "-UDP +UDP -TCP +TCP", 2},
-		{"expired-during-restore", RestoreRules, 1460, "-UDP +UDP", 2},
-		{"remove", RemoveRules, 0, "-UDP -TCP", 2},
-		{"expired-during-remove", RemoveRules, 1460, "-UDP", 2},
-		{"conflict", RestoreRules, 10, "", 1},
-		{"failure", AddMissingRules, 1, "", 1},
-		{"partial", AddMissingRules, 1, "+UDP", 0},
-		{"read-error", AddMissingRules, 1, "", 0},
+		{"new", addMissing, 0, "+UDP +TCP", 0},
+		{"uninstalled", desktopAddMissingScript(missing), 2, "", 0},
+		{"expired-after-udp", addMissing, 1460, "+UDP", 0},
+		{"existing", addMissing, 0, "", 2},
+		{"missing-tcp", addMissing, 0, "+TCP", 1},
+		{"external-udp", addMissing, 0, "+TCP", 0},
+		{"external-tcp-block", addMissing, 0, "+UDP", 0},
+		{"external-any", addMissing, 0, "", 0},
+		{"owned-udp-external-tcp", addMissing, 0, "", 1},
+		{"external-unrelated", addMissing, 0, "+UDP +TCP", 0},
+		{"external-read-error", addMissing, 1, "", 0},
+		{"external-missing-port", addMissing, 1, "", 0},
+		{"restore", restore, 0, "-UDP +UDP -TCP +TCP", 2},
+		{"expired-during-restore", restore, 1460, "-UDP +UDP", 2},
+		{"remove", remove, 0, "-UDP -TCP", 2},
+		{"expired-during-remove", remove, 1460, "-UDP", 2},
+		{"conflict", restore, 10, "", 1},
+		{"failure", addMissing, 1, "", 1},
+		{"partial", addMissing, 1, "+UDP", 0},
+		{"read-error", addMissing, 1, "", 0},
 	} {
 		t.Run(test.scenario, func(t *testing.T) {
 			t.Parallel()
-			executable := installed
-			if test.scenario == "uninstalled" || test.action == RemoveRules {
-				executable += ".missing"
-			}
 			log := filepath.Join(t.TempDir(), "calls.jsonl")
 			prefix := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = " + quotePowerShell(test.scenario) + "\n" + fakeRuleCommands
-			output, runErr := runPowerShell(t.Context(), prefix+ruleScript(executable, test.action))
+			output, runErr := runPowerShell(t.Context(), prefix+test.script)
 			var result struct {
 				Code        int
 				Changed     *bool
@@ -72,7 +78,7 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 			if result.Code != test.code || (runErr != nil) != (test.code != 0) || (test.code != 0 && result.Detail == "") {
 				t.Fatal(result, runErr)
 			}
-			got := recordedMutations(t, log, executable)
+			got := recordedMutations(t, log, installed)
 			if got != test.mutations || result.Changed == nil || *result.Changed != (got != "") {
 				t.Fatalf("mutations %q, want %q, receipt %s", got, test.mutations, output)
 			}

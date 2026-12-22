@@ -32,8 +32,8 @@ func TestWindowsAdapterSeparatesElevationAndRuleOutcomes(t *testing.T) {
 		{"ownership conflict", true, false, RestoreRules, `{"Code":10}`, errors.New("exit 10"), OperationFailed},
 		{"writer failure", true, false, RestoreRules, `{"Code":1,"Detail":"policy denied"}`, errors.New("exit 1"), OperationFailed},
 		{"remove", true, false, RemoveRules, `{"Code":0,"Changed":true}`, nil, RulesRemoved},
-		{"no changes", true, false, AddMissingRules, `{"Code":0,"Changed":false}`, nil, RulesUnchanged},
-		{"elevated add", false, true, AddMissingRules, `{"Code":0,"Changed":true}`, nil, RulesApplied},
+		{"already removed", true, false, RemoveRules, `{"Code":0,"Changed":false}`, nil, RulesUnchanged},
+		{"elevated remove", false, true, RemoveRules, `{"Code":0,"Changed":true}`, nil, RulesRemoved},
 		{"partial", true, false, RestoreRules, `{"Code":1,"Changed":true,"Detail":"write failed"}`, errors.New("exit 1"), RulesPartial},
 		{"missing change result", true, false, RestoreRules, `{"Code":0}`, nil, OperationUnknown},
 		{"bad response", true, false, RestoreRules, `bad json`, nil, OperationUnknown},
@@ -133,7 +133,7 @@ function Get-NetFirewallRule {}
 function Get-NetFirewallApplicationFilter {}
 function New-NetFirewallRule { throw 'Injected rule write failure.' }
 `
-	child := failWrite + ruleScript(testRuleExecutable(t), AddMissingRules)
+	child := failWrite + desktopAddMissingScript(testRuleExecutable(t))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	output, err := runPowerShell(ctx, elevatedRuleScript(child)+launcher)

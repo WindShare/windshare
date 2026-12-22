@@ -13,8 +13,7 @@ var ErrUnsupported = errors.New("network setup is unsupported on this platform")
 type RuleAction uint8
 
 const (
-	AddMissingRules RuleAction = iota + 1
-	RestoreRules
+	RestoreRules RuleAction = iota + 1
 	RemoveRules
 )
 
@@ -153,7 +152,7 @@ func (service *Service) Setup(ctx context.Context, action RuleAction, allowEleva
 		// Idempotent removal also clears a stale receipt. A partial write
 		// must never replace the previous choice.
 		switch action {
-		case AddMissingRules, RestoreRules:
+		case RestoreRules:
 			preferenceErr = service.Preferences.Save(Preference{Choice: Configure, Executable: executable})
 		case RemoveRules:
 			preferenceErr = service.forgetInstallation(executable)

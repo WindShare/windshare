@@ -43,11 +43,7 @@ func elevatedRuleScript(script string) string {
 
 func ruleScript(executable string, action RuleAction) string {
 	var operation string
-	script := rulesScript
 	switch action {
-	case AddMissingRules:
-		operation = "add-missing"
-		script = inboundScript + "\n" + script
 	case RestoreRules:
 		operation = "restore"
 	case RemoveRules:
@@ -55,7 +51,7 @@ func ruleScript(executable string, action RuleAction) string {
 	default:
 		return ""
 	}
-	return executableBinding(executable) + "$RuleAction = '" + operation + "'\n" + script
+	return executableBinding(executable) + "$RuleAction = '" + operation + "'\n" + rulesScript
 }
 
 // A path can contain typographic quotes that PowerShell parses as delimiters.
