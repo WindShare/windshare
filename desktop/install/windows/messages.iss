@@ -5,12 +5,16 @@ chinesesimplified.WizardSelectTasks=安装 {#DesktopName}
 chinesesimplified.SelectTasksDesc=安装选项
 
 [CustomMessages]
-english.ExplorerMenu=Add “Share with WindShare{#ExplorerSuffix}” to the File Explorer context menu
-chinesesimplified.ExplorerMenu=在资源管理器右键菜单中添加“用 WindShare 分享{#ExplorerSuffix}”
+english.AllowFirewall=Allow WindShare{#ChannelSuffix} through Windows Firewall (all networks, admin required)
+chinesesimplified.AllowFirewall=允许 WindShare{#ChannelSuffix} 通过 Windows 防火墙（所有网络，需管理员权限）
+english.FirewallWarning=Windows Firewall setup failed. Run Setup again and select the firewall option to retry.
+chinesesimplified.FirewallWarning=未能配置 Windows 防火墙。可重新运行安装程序并勾选防火墙选项重试。
+english.ExplorerMenu=Add “Share with WindShare{#ChannelSuffix}” to the File Explorer context menu
+chinesesimplified.ExplorerMenu=在资源管理器右键菜单中添加“用 WindShare 分享{#ChannelSuffix}”
 english.ExplorerAndShare=Add {#DesktopName} to the File Explorer context menu and Windows Share
 chinesesimplified.ExplorerAndShare=将 {#DesktopName} 添加到资源管理器右键菜单和 Windows 共享面板
-english.ClassicHint=On Windows 11, right-click a file or folder and select “Show more options” → “Share with WindShare{#ExplorerSuffix}”.
-chinesesimplified.ClassicHint=在 Windows 11 中，右键点击文件或文件夹，选择“显示更多选项” → “用 WindShare 分享{#ExplorerSuffix}”。
+english.ClassicHint=On Windows 11, right-click a file or folder and select “Show more options” → “Share with WindShare{#ChannelSuffix}”.
+chinesesimplified.ClassicHint=在 Windows 11 中，右键点击文件或文件夹，选择“显示更多选项” → “用 WindShare 分享{#ChannelSuffix}”。
 #ifdef SparsePackage
 english.IntegrationUnavailable=Adding File Explorer and Windows Share commands requires Windows 11. You can drag files into {#DesktopName} to share them.
 chinesesimplified.IntegrationUnavailable=添加右键分享和 Windows 共享入口需要 Windows 11。可将文件拖入 {#DesktopName} 分享。

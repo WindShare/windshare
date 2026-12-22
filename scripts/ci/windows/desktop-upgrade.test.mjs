@@ -17,6 +17,7 @@ import { resolveWindowsPackagingPlan } from '../../../desktop/install/windows/pl
 import {
   assertLaunchers, fixture, operation, preflightRejected, quiet, run, setupFailed, uninstallAborted,
 } from './desktop/installer-fixture.mjs';
+import { verifyFirewall } from './desktop/firewall.mjs';
 import { verifyInterruptedLauncher, verifyLauncherRepairs, verifySelectorRecovery } from './desktop/launcher-recovery.mjs';
 import { verifyMaintenance } from './desktop/maintenance.mjs';
 import { verifyInterruptedRebuild, verifyRebuildRelocation } from './desktop/rebuild-recovery.mjs';
@@ -49,6 +50,10 @@ end;
   execFileSync(findInnoCompiler(), ['/Q', source], quiet);
   run(join(root, 'generations.exe'), [], join(root, 'contract.log'));
 });
+
+test('firewall setup follows interactive choices only after publication and never blocks activation', {
+  skip: process.platform !== 'win32',
+}, verifyFirewall);
 
 test('Arm64 Windows keeps Classic registration native and remembers explicit choices across emulated installs', {
   skip: process.platform !== 'win32',

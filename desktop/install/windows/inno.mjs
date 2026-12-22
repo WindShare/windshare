@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { payloadBinaries } from './build/payload.mjs';
+import { firewallCommand } from './firewall/command.mjs';
 import { packagedAppUserModelId } from './metadata.mjs';
 
 const installerSources = fileURLToPath(new URL('.', import.meta.url));
@@ -43,6 +44,7 @@ function windowsEnvironment(architecture) {
     classesKey: 'Software\\Classes',
     programs: '{autoprograms}',
     desktop: '{autodesktop}',
+    firewall: firewallCommand(),
   };
 }
 
@@ -179,12 +181,13 @@ UsePreviousLanguage=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimplified"; MessagesFile: "${chineseMessages}"
 #define DesktopName "${displayName}"
-#define ExplorerSuffix "${config.channel === 'development' ? ' (Dev)' : ''}"
+#define ChannelSuffix "${config.channel === 'development' ? ' (Dev)' : ''}"
 ${isSparseMsix ? '#define SparsePackage' : ''}
 #include "${installerSources}messages.iss"
 
 [Tasks]
 Name: "contextmenu"; Description: "{cm:${contextMenuMessage}}"; Check: CanOfferContextMenu
+Name: "firewall"; Description: "{cm:AllowFirewall}"; Flags: checkedonce
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
@@ -209,6 +212,7 @@ ${runEntries.join('\n')}
 #define InstallChannel "${config.channel}"
 const
   DesktopAppId = '{#DesktopId}';
+  FirewallCommand = '${assertInnoSafe(environment.firewall, 'firewall command')}';
   PackageVersion = '{#InstallerVersion}';
   PackageMode = '{#InstallerMode}';
   PackageDigest = '${payloadDigest(payload, readPayload)}';
@@ -236,6 +240,7 @@ const
 #include "${installerSources}activation.iss"
 #include "${installerSources}integration.iss"
 #include "${installerSources}shortcuts.iss"
+#include "${installerSources}firewall/setup.iss"
 #include "${installerSources}lifecycle.iss"
 #include "${installerSources}wizard.iss"
 `;

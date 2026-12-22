@@ -1,0 +1,20 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# Setup passes the published directory as the process working directory. A path
+# can contain PowerShell metacharacters and smart quotes, even inside literals.
+$launcher = [IO.Path]::Combine([Environment]::CurrentDirectory, 'windshare.exe')
+if (-not [IO.File]::Exists($launcher)) { exit 2 }
+Set-Location -LiteralPath $PSHOME
+[Environment]::CurrentDirectory = $PSHOME
+$encodedPath = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launcher))
+$RulesScript = @"
+`$Executable = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$encodedPath'))
+`$Remove = `$false
+${function:Write-WindShareRules}
+"@
+
+# The CLI consumes JSON. Setup needs the writer's exit code, including UAC cancellation.
+$result = Invoke-WindShareElevation | ConvertFrom-Json
+if ($null -eq $result.Code) { exit 1 }
+exit $result.Code

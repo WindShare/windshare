@@ -203,7 +203,8 @@ begin
       ForEachOtherGeneration(Candidate, Provider.Generation, @Retire);
   end;
   NotifyPreservedGenerations(WizardSilent());
-  if GenerationsPreserved or not Recorded or not ShortcutsOK or
+  FirewallOutcome := ConfigureFirewall(WizardSilent(), WizardIsTaskSelected('firewall'));
+  if GenerationsPreserved or not Recorded or not ShortcutsOK or (FirewallOutcome = foFailed) or
     (IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed]) then
     Outcome := 'partial'
   else

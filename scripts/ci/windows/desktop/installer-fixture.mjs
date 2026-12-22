@@ -100,7 +100,10 @@ function stageProbe(staging, identity, clsid) {
     ['/nologo', '/target:winexe', '/out:' + join(staging, 'windshare.exe'), probe], quiet);
 }
 
-export function fixture(t, { nativeArchitecture = process.arch } = {}) {
+export function fixture(t, {
+  nativeArchitecture = process.arch,
+  firewall = Buffer.from('exit 1', 'utf16le').toString('base64'),
+} = {}) {
   const compiler = findInnoCompiler();
   assert.ok(compiler);
   const root = mkdtempSync(join(process.env.LOCALAPPDATA, 'Temp', 'windshare-test-'));
@@ -116,6 +119,7 @@ export function fixture(t, { nativeArchitecture = process.arch } = {}) {
     classesKey: 'Software\\' + name,
     programs: join(root, 'Start Menu'),
     desktop: join(root, 'Desktop'),
+    firewall,
   };
   const registry = 'HKCU\\' + environment.classesKey;
   const shortcutKey = registry + '.Shortcuts';

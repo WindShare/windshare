@@ -48,7 +48,7 @@ begin
   end;
 end;
 
-procedure ShowIntegrationNotice;
+procedure ShowCompletionNotice;
 var
   Caption, ClickFinish, Notice: String;
   Delta: Integer;
@@ -56,6 +56,12 @@ begin
   if WizardSilent() then
     Exit;
   Notice := IntegrationNotice;
+  if FirewallOutcome = foFailed then
+  begin
+    if Notice <> '' then
+      Notice := Notice + #13#10#13#10;
+    Notice := Notice + CustomMessage('FirewallWarning');
+  end;
   Caption := WizardForm.FinishedLabel.Caption;
   if (Notice = '') or (Pos(Notice, Caption) > 0) then
     Exit;
@@ -73,7 +79,7 @@ begin
     if WizardForm.RunList.Height > Delta then
       WizardForm.RunList.Height := WizardForm.RunList.Height - Delta;
   end;
-  Trace('integration_notice', 'shown=1');
+  Trace('completion_notice', 'shown=1');
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -98,5 +104,5 @@ begin
   if CurPageID = wpSelectTasks then
     ShowInstallOptions;
   if CurPageID = wpFinished then
-    ShowIntegrationNotice;
+    ShowCompletionNotice;
 end;
