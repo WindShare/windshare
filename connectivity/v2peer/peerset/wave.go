@@ -217,6 +217,11 @@ func (w *peerWave) prepareOpportunity() (*attemptOpportunity, *waveOutcome) {
 		if p.stopsAfterWave() {
 			return nil, &waveOutcome{kind: waveStopped, result: Result{Cause: ErrWaveExhausted}}
 		}
+		// Local-network rotations keep mapping demand active assuming the fresh
+		// wave launches immediately; once it instead sleeps on an exhausted
+		// shared budget (where w.deferred is guaranteed nil), drop demand so
+		// the peer stops renewing router port mappings during waitForBudget.
+		p.setResourceActive(false)
 		if !p.wait(delay, waitForBudget) {
 			return nil, &waveOutcome{kind: waveStopped, result: Result{Stopped: true}}
 		}

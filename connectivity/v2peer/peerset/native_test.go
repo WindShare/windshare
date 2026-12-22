@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/nativepeer"
@@ -646,5 +647,139 @@ func TestSetResourceActiveDeduplicatesRedundantDemandWhileResettingAdmittedDirec
 		if err != nil || control.Kind != protocolsession.PeerPathDemand || control.HoldFor == 0 {
 			t.Fatalf("post-admitted-switch control = (%+v, %v), want active PeerPathDemand", control, err)
 		}
+	})
+
+	t.Run("network rotation hitting exhausted budget drops PeerPathDemand during waitForBudget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			native := newTestNative(t, nativepeer.Config{
+				Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+				Now:          time.Now,
+				Reachability: reachability.New(reachability.Config{Now: time.Now}),
+			})
+			defer native.Close(context.Background())
+
+			controls := &fakePathControls{sent: make(chan []byte, 64)}
+			owner, err := newTestPeerSet(t, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, AttemptsPerWindow+2)
+			path, err := owner.Open(t.Context(), PathConfig{
+				SessionID:  protocolsession.ProtocolSessionID{43},
+				PeerPathID: v2signal.PeerPathID{43},
+				Demand:     ContentDemand,
+				WavePolicy: WaveRetryContinuous,
+				Native:     native,
+				Controls:   controls,
+				Content:    newTestLaneOwner(),
+				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+					a := newAttempt()
+					attempts <- a
+					return a, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			drainDemands := func() []protocolsession.PeerPathControl {
+				t.Helper()
+				var demands []protocolsession.PeerPathControl
+				for len(controls.sent) > 0 {
+					control, err := protocolsession.DecodePeerPathControl(<-controls.sent)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if control.Kind == protocolsession.PeerPathDemand {
+						demands = append(demands, control)
+					}
+				}
+				return demands
+			}
+
+			// Wait for Attempt 1 and startup PeerPathDemand(HoldFor>0).
+			synctest.Wait()
+			_ = receive(t, attempts)
+			for {
+				control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if control.Kind == protocolsession.PeerPathDemand && control.HoldFor > 0 {
+					break
+				}
+			}
+			drainDemands()
+
+			// Spend the remaining shared budget via immediate local network switches;
+			// while budget remains, rotations must not emit zero-hold flicker.
+			for i := 1; i < AttemptsPerWindow; i++ {
+				path.handleNativeChange(t.Context(), nativepeer.Change{
+					LocalNetworkChanged: true,
+					NetworkGenerationID: uint64(i + 1),
+				})
+				synctest.Wait()
+				_ = receive(t, attempts)
+			}
+			assertNoZeroHoldDemand(t, controls.sent)
+
+			// One more local switch rotates into a fresh wave with an exhausted budget,
+			// which must withdraw mapping demand before sleeping in waitForBudget.
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				LocalNetworkChanged: true,
+				NetworkGenerationID: uint64(AttemptsPerWindow + 1),
+			})
+			synctest.Wait()
+			if path.mappingDemand() {
+				t.Fatal("mappingDemand() = true during waitForBudget after network rotation")
+			}
+			entryDemands := drainDemands()
+			if len(entryDemands) == 0 {
+				t.Fatal("expected zero-hold PeerPathDemand before waitForBudget sleep")
+			}
+			for _, control := range entryDemands {
+				if control.HoldFor != 0 {
+					t.Fatalf("unexpected active PeerPathDemand entering waitForBudget: %+v", control)
+				}
+			}
+
+			// Across the full ~75s refill wait (spanning two 30s ControlRefresh ticks),
+			// no attempt starts and no active PeerPathDemand renewal is sent.
+			time.Sleep(RefillWindow/AttemptsPerWindow - time.Nanosecond)
+			synctest.Wait()
+			if len(attempts) != 0 {
+				t.Fatalf("unexpected attempt started before budget refill: %d", len(attempts))
+			}
+			if path.mappingDemand() {
+				t.Fatal("mappingDemand() became true before waitForBudget completed")
+			}
+			refreshDemands := drainDemands()
+			if len(refreshDemands) == 0 {
+				t.Fatal("expected ControlRefresh zero-hold PeerPathDemand frames during waitForBudget")
+			}
+			for _, control := range refreshDemands {
+				if control.HoldFor != 0 {
+					t.Fatalf("unexpected active PeerPathDemand during waitForBudget: %+v", control)
+				}
+			}
+
+			// Once one attempt refills, recovery resumes and restores HoldFor=ControlLifetime.
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			_ = receive(t, attempts)
+			if !path.mappingDemand() {
+				t.Fatal("mappingDemand() = false after waitForBudget resumed attempt")
+			}
+			sawActive := false
+			for _, control := range drainDemands() {
+				if control.HoldFor == nativepeer.ControlLifetime {
+					sawActive = true
+				}
+			}
+			if !sawActive {
+				t.Fatal("expected active PeerPathDemand after waitForBudget resumed attempt")
+			}
+		})
 	})
 }
