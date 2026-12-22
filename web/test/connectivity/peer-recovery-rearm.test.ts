@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { defaultICEEndpointPool } from '../../src/connectivity/ice-policy/defaults'
+import { LANE_REJECT } from '../../src/session/lane-codec'
 import { PeerSlotPool } from '../../src/session/peer-slots/slots'
 import { PeerAttemptBudget } from '../../src/connectivity/peer-set/budget'
 import { PeerNetworkGeneration } from '../../src/connectivity/peer-set/network-generation'
@@ -51,6 +53,19 @@ function admitted(laneId = 7, laneEpoch = 1): PeerAttemptResult {
   return Object.freeze({
     type: 'admitted',
     lane: Object.freeze({ laneId, laneEpoch }),
+  })
+}
+
+function admissionLimited(retryAfterMilliseconds: number): PeerAttemptResult {
+  return Object.freeze({
+    type: 'failed',
+    failure: Object.freeze({
+      kind: 'authenticated-lane-rejection',
+      rejection: Object.freeze({
+        code: LANE_REJECT.admissionLimited,
+        retryAfterMilliseconds,
+      }),
+    }),
   })
 }
 
@@ -831,6 +846,150 @@ describe('detachment and admission lifecycle races', () => {
     expect(reenter.supervisor.state).toEqual({ kind: 'admitted', lane: { laneId: 9, laneEpoch: 2 } })
     reenterHolder.second?.close()
     await reenter.supervisor.close()
+  })
+})
+
+describe('PeerWaveRunner explicit synchronous startup', () => {
+  it('settles synchronous startup exhaustion and terminal detachment explicitly without spurious idle states', async () => {
+    const policy = createPeerRecoveryPolicy({
+      negotiationBudgetMilliseconds: 40,
+      admissionBudgetMilliseconds: 10,
+      waveMaxAttempts: 1,
+      waveElapsedBudgetMilliseconds: 100,
+      sessionMaxAttempts: 4,
+      sessionActiveElapsedBudgetMilliseconds: 150,
+    })
+    const budget = new PeerAttemptBudget(4, 150, 600_000)
+    const states: PeerRecoveryState['kind'][] = []
+    const { supervisor, clock } = fixture([admissionLimited(80), admitted()], {
+      policy,
+      budget,
+      observeState: (state) => states.push(state.kind),
+    })
+
+    const first = supervisor.activate()
+    await supervisor.join()
+    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-attempt-budget' })
+
+    // Reserve enough elapsed session budget from another path so Wave 2 starts (60ms >= 50ms
+    // opportunity) but immediately exhausts synchronously because retainedDelay (80ms) > 60ms.
+    const otherReservation = budget.reserveElapsed(clock.now(), 90)
+    states.length = 0
+    const second = supervisor.activate()
+    expect(supervisor.state).toEqual({ kind: 'session-exhausted', reason: 'session-elapsed-budget' })
+    expect(states).toEqual(['session-exhausted'])
+    otherReservation.release(0, clock.now())
+    first.close()
+    second.close()
+    await supervisor.close()
+
+    // peerDetached racing sessionTerminated before its join microtask resolves settles directly
+    // into session-stopped instead of leaving 'admitted' stale or flashing 'idle'.
+    const detachStates: PeerRecoveryState['kind'][] = []
+    const live = fixture([admitted(7, 1)], {
+      observeState: (state) => detachStates.push(state.kind),
+    })
+    const liveActivation = live.supervisor.activate()
+    await live.supervisor.join()
+    detachStates.length = 0
+    const termination = live.supervisor.sessionTerminated(Object.freeze({
+      authority: 'protocol-session-terminal',
+      code: 'generation-retired',
+    }))
+    expect(live.supervisor.peerDetached({
+      protocolSessionId: SESSION_ID,
+      peerPathId: PEER_PATH_ID,
+      laneId: 7,
+      laneEpoch: 1,
+    })).toBe(true)
+    expect(live.supervisor.state).toEqual({ kind: 'session-stopped', reason: 'generation-retired' })
+    expect(detachStates).toEqual(['session-stopped'])
+    await termination
+    liveActivation.close()
+    await live.supervisor.close()
+  })
+
+  it('handles synchronous cancellation inside preparing-ice, waiting-retry, and throwing createAttempt cleanly', async () => {
+    // 1. Synchronous close + re-activate during preparing-ice queues the replacement wave cleanly.
+    let releaseICE!: () => void
+    const localVerification = new Promise<void>((resolve) => { releaseICE = resolve })
+    const iceBudget = new PeerAttemptBudget(2, 360_000, 600_000)
+    expect(iceBudget.takeAttempt(0)).toBe(true)
+    expect(iceBudget.takeAttempt(0)).toBe(true)
+    const iceHolder: {
+      supervisor: PeerRecoverySupervisor | undefined
+      first: { close(): void } | undefined
+      second: { close(): void } | undefined
+      reentered: boolean
+    } = { supervisor: undefined, first: undefined, second: undefined, reentered: false }
+    const ice = fixture([admitted(9, 2)], {
+      budget: iceBudget,
+      endpoints: { localVerification, current: defaultICEEndpointPool },
+      observeState: (state) => {
+        if (state.kind === 'preparing-ice' && !iceHolder.reentered) {
+          iceHolder.reentered = true
+          iceHolder.first?.close()
+          iceHolder.second = iceHolder.supervisor?.activate()
+        }
+      },
+    })
+    iceHolder.supervisor = ice.supervisor
+    iceHolder.first = ice.supervisor.activate()
+    expect(ice.supervisor.state).toEqual({ kind: 'session-exhausted', reason: 'session-attempt-budget' })
+    await ice.clock.advance(300_000)
+    expect(ice.supervisor.state.kind).toBe('preparing-ice')
+    releaseICE()
+    await turn()
+    await ice.supervisor.join()
+    expect(ice.attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[2, 1]])
+    expect(ice.supervisor.state).toEqual({ kind: 'admitted', lane: { laneId: 9, laneEpoch: 2 } })
+    iceHolder.second?.close()
+    await ice.supervisor.close()
+
+    // 2. Synchronous cancellation inside retained-backoff waiting-retry settles immediately with no leaked timer.
+    const backoffHolder: { activation: { close(): void } | undefined } = { activation: undefined }
+    const backoff = fixture([admissionLimited(30), admitted()], {
+      policy: createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 3 }),
+      observeState: (state) => {
+        if (state.kind === 'waiting-retry' && state.reason === 'retained-backoff') {
+          backoffHolder.activation?.close()
+        }
+      },
+    })
+    backoffHolder.activation = backoff.supervisor.activate()
+    await backoff.supervisor.join()
+    expect(backoff.supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-attempt-budget' })
+    backoff.supervisor.networkChanged()
+    expect(backoff.supervisor.state).toEqual({ kind: 'idle' })
+    expect(backoff.clock.activeTimers).toBe(0)
+    await backoff.supervisor.close()
+
+    // 3. sessionTerminated invoked inside a throwing createAttempt settles directly to session-stopped.
+    const termStates: PeerRecoveryState['kind'][] = []
+    const termHolder: {
+      supervisor: PeerRecoverySupervisor | undefined
+      termination: Promise<void> | undefined
+    } = { supervisor: undefined, termination: undefined }
+    const term = fixture([], {
+      attempts: {
+        createAttempt: () => {
+          termHolder.termination = termHolder.supervisor?.sessionTerminated(Object.freeze({
+            authority: 'protocol-session-terminal',
+            code: 'protocol-failure',
+          }))
+          throw new Error('aborted factory')
+        },
+      },
+      observeState: (state) => termStates.push(state.kind),
+    })
+    termHolder.supervisor = term.supervisor
+    const termActivation = term.supervisor.activate()
+    await termHolder.termination
+    expect(term.supervisor.state).toEqual({ kind: 'session-stopped', reason: 'protocol-failure' })
+    expect(termStates).not.toContain('path-stopped')
+    termActivation.close()
+    await term.supervisor.close()
   })
 })
 

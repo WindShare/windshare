@@ -15,8 +15,8 @@ import type {
 import type { PeerProfilePlanner } from './profile-planner'
 import type { PeerProviderFact } from './provider-facts'
 import type { PeerRecoveryTrace } from './trace'
-import type { PeerRecoveryWave } from './wave'
-import type { ConnectionPurpose } from '../signaling-codec'
+import { PeerRecoveryWave, type PeerPathNotice } from './wave'
+import type { PeerRecoveryWaveTrigger } from '../diagnostics'
 import {
   classifyPeerAttemptFailure,
   type PeerAdmittedLane,
@@ -26,12 +26,16 @@ import {
   type PeerFailureDecision,
   type ProtocolSessionTerminalSnapshot,
 } from '../peer-failure'
-import type {
-  PeerAttemptIdentity,
-  PeerPathIdentity,
-  ProtocolSessionIdentity,
+import type { ConnectionPurpose } from '../signaling-codec'
+import {
+  equalDiagnosticIdentities,
+  type PeerAttemptIdentity,
+  type PeerPathIdentity,
+  type ProtocolSessionIdentity,
 } from '../../session/identities'
 import type { PeerSlotLease } from '../../session/peer-slots/slots'
+
+export type PeerWaveDemand = 'content' | 'browse' | 'none'
 
 export type PeerWaveActiveState = Extract<
   PeerRecoveryState,
@@ -47,12 +51,14 @@ export type PeerWaveOutcome =
   | { readonly kind: 'stop-path'; readonly reason: Extract<PeerFailureDecision, { readonly type: 'stop-path' }>['reason'] }
   | { readonly kind: 'stop-session'; readonly terminal: ProtocolSessionTerminalSnapshot }
 
-export interface PeerWaveExecution {
+export type PeerWaveStartResult =
+  | { readonly kind: 'settled'; readonly outcome: PeerWaveOutcome }
+  | { readonly kind: 'running'; readonly outcome: Promise<PeerWaveOutcome> }
+
+export interface PeerWaveRunnerDependencies {
   readonly protocolSessionId: ProtocolSessionIdentity
   readonly peerPathId: PeerPathIdentity
   readonly purpose: ConnectionPurpose
-  readonly wave: PeerRecoveryWave
-  readonly signal: AbortSignal
   readonly attempts: PeerRecoveryAttemptFactory
   readonly slot: PeerSlotLease
   readonly policy: PeerRecoveryPolicy
@@ -62,198 +68,9 @@ export interface PeerWaveExecution {
   readonly trace: PeerRecoveryTrace
   readonly budget: PeerAttemptBudget
   readonly profiles: PeerProfilePlanner
-  readonly hasTerminal: () => boolean
-  readonly hasContentDemand: () => boolean
-  readonly hasAttemptDemand: (waveAttempts: number) => boolean
-  readonly currentSessionAttempts: () => number
-  readonly nextSessionAttemptOrdinal: () => number
+  readonly demand: () => PeerWaveDemand
   readonly onActiveState: (state: PeerWaveActiveState) => void
   readonly onAttemptReserved: () => void
-  readonly onAttemptStarted: (attempt: PeerAttemptHandle) => void
-  readonly onAttemptSettled: () => void
-}
-
-const OWNER_CANCELLED: PeerWaveOutcome = Object.freeze({ kind: 'owner-cancelled' })
-const BROWSE_ENDED: PeerWaveOutcome = Object.freeze({ kind: 'browse-ended' })
-const STOP_LOCAL_CONTRACT: PeerWaveOutcome = Object.freeze({ kind: 'stop-path', reason: 'local-contract' })
-
-/**
- * Executes a single bounded recovery wave and returns its sealed terminal
- * outcome so all supervisor state transitions stay owned by PeerRecoverySupervisor.
- */
-export function runPeerRecoveryWave(execution: PeerWaveExecution): Promise<PeerWaveOutcome> {
-  if (!needsWaveICEPreparation(execution) && execution.backoff.retainedDelay(execution.activity.now()) === 0) {
-    // Skip extra async wrapper hops on the hot path so an ordinary wave leaves
-    // 'idle' synchronously and settles failures without extra microtask latency.
-    return runWaveAttemptLoop(execution)
-  }
-  return runPreparedPeerRecoveryWave(execution)
-}
-
-async function runPreparedPeerRecoveryWave(execution: PeerWaveExecution): Promise<PeerWaveOutcome> {
-  if (needsWaveICEPreparation(execution)) {
-    const prepared = await prepareWaveICE(execution)
-    if (prepared !== undefined) return prepared
-  }
-
-  const retainedDelay = execution.backoff.retainedDelay(execution.activity.now())
-  if (retainedDelay > 0) {
-    const retained = await waitForRetryWithBudget(
-      execution,
-      retainedDelay,
-      'retained-backoff',
-      0,
-      execution.signal,
-    )
-    if (retained !== undefined) return retained
-  }
-
-  return runWaveAttemptLoop(execution)
-}
-
-function needsWaveICEPreparation(execution: PeerWaveExecution): boolean {
-  return execution.currentSessionAttempts() === 0 &&
-    execution.profiles.needsPreparation &&
-    !execution.signal.aborted
-}
-
-async function prepareWaveICE(execution: PeerWaveExecution): Promise<PeerWaveOutcome | undefined> {
-  const { wave, signal } = execution
-  execution.onActiveState({ kind: 'preparing-ice' })
-  const outcome = await execution.profiles.prepare(
-    execution.clock,
-    signal,
-    wave.waitBudget(execution.activity.now()),
-  )
-  if (signal.aborted) return OWNER_CANCELLED
-  execution.trace.emit(() => ({ stage: 'ice-preparation', waveOrdinal: wave.ordinal, outcome }))
-  return undefined
-}
-
-async function runWaveAttemptLoop(execution: PeerWaveExecution): Promise<PeerWaveOutcome> {
-  const { wave, signal } = execution
-  let retryOrdinal = 0
-  let previousAttemptId: PeerAttemptIdentity | undefined
-  let activeAttemptToken = 0
-
-  while (!signal.aborted && !execution.hasTerminal() && execution.hasAttemptDemand(wave.attempts)) {
-    const exhaustion = wave.exhaustion(execution.activity.now(), true)
-    if (exhaustion !== undefined) {
-      return { kind: 'exhausted', exhaustion, waveOrdinal: wave.ordinal }
-    }
-
-    const attemptToken = ++activeAttemptToken
-    const attempt = reserveAttempt(
-      execution,
-      () => activeAttemptToken === attemptToken && !signal.aborted,
-    )
-    if (attempt === undefined) {
-      activeAttemptToken += 1
-      return STOP_LOCAL_CONTRACT
-    }
-    emitAttemptReplaced(execution, previousAttemptId, attempt.attemptId)
-    previousAttemptId = attempt.attemptId
-
-    const raced = await racePeerAttempt(
-      attempt,
-      execution.clock,
-      wave.remaining(execution.activity.now()),
-      signal,
-      (candidate, owner) => cancelPeerAttempt(candidate, owner),
-    )
-    activeAttemptToken += 1
-    execution.onAttemptSettled()
-
-    if (raced.type === 'owner-cancelled') return OWNER_CANCELLED
-    if (raced.type === 'budget-expired') {
-      return { kind: 'exhausted', exhaustion: raced.exhaustion, waveOrdinal: wave.ordinal }
-    }
-    const next = evaluateAttemptResult(execution, raced.result, attempt.attemptId, retryOrdinal)
-    if (next.kind !== 'wait-retry') return next
-    const waited = await waitForRetryWithBudget(
-      execution,
-      next.delay,
-      next.reason,
-      retryOrdinal,
-      signal,
-      next.minimum,
-    )
-    if (waited !== undefined) return waited
-    retryOrdinal += 1
-  }
-
-  return OWNER_CANCELLED
-}
-
-function emitAttemptReplaced(
-  execution: PeerWaveExecution,
-  previousAttemptId: PeerAttemptIdentity | undefined,
-  currentAttemptId: PeerAttemptIdentity,
-): void {
-  if (previousAttemptId === undefined) return
-  execution.trace.emit(
-    () => Object.freeze({
-      stage: 'attempt-replaced',
-      waveOrdinal: execution.wave.ordinal,
-      previousAttemptId,
-    }),
-    currentAttemptId,
-  )
-}
-
-function reserveAttempt(
-  execution: PeerWaveExecution,
-  isCurrentAttempt: () => boolean,
-): PeerAttemptHandle | undefined {
-  const { wave } = execution
-  if (!execution.budget.takeAttempt(execution.activity.now())) return undefined
-  execution.onAttemptReserved()
-  wave.attempts += 1
-  const waveAttemptOrdinal = wave.attempts
-  const sessionAttemptOrdinal = execution.nextSessionAttemptOrdinal()
-  const startedAt = execution.activity.now()
-  const iceProfile = execution.profiles.select(wave.ordinal, sessionAttemptOrdinal, startedAt)
-  const context: PeerAttemptContext = Object.freeze({
-    ...execution.slot.next(),
-    purpose: execution.purpose === 'initial' && sessionAttemptOrdinal > 1 ? 'recovery' : execution.purpose,
-    admissionWaitBudgetMilliseconds: wave.waitBudget(execution.activity.now()),
-    iceProfile,
-    observeICEFact: (fact: PeerProviderFact) => execution.profiles.observe(iceProfile, fact, execution.activity.now()),
-    protocolSessionId: execution.protocolSessionId,
-    peerPathId: execution.peerPathId,
-    waveOrdinal: wave.ordinal,
-    waveAttemptOrdinal,
-    sessionAttemptOrdinal,
-    negotiationBudgetMilliseconds: execution.policy.negotiationBudgetMilliseconds,
-    admissionBudgetMilliseconds: execution.policy.admissionBudgetMilliseconds,
-    phaseChanged: (phase: PeerAttemptPhase) => {
-      if (phase !== 'negotiation' && phase !== 'admission') return
-      if (!isCurrentAttempt()) return
-      execution.onActiveState({
-        kind: 'attempting',
-        phase,
-        waveOrdinal: wave.ordinal,
-        waveAttemptOrdinal,
-        sessionAttemptOrdinal,
-      })
-    },
-  })
-  execution.onActiveState({
-    kind: 'attempting',
-    phase: 'negotiation',
-    waveOrdinal: wave.ordinal,
-    waveAttemptOrdinal,
-    sessionAttemptOrdinal,
-  })
-
-  try {
-    const attempt = execution.attempts.createAttempt(context)
-    if (!isAttemptHandle(attempt)) return undefined
-    execution.onAttemptStarted(attempt)
-    return attempt
-  } catch {
-    return undefined
-  }
 }
 
 type AttemptEvaluation =
@@ -265,117 +82,444 @@ type AttemptEvaluation =
       readonly reason: PeerRetryReason
     }
 
-function evaluateAttemptResult(
-  execution: PeerWaveExecution,
-  result: PeerAttemptResult,
-  attemptId: PeerAttemptIdentity,
-  retryOrdinal: number,
-): AttemptEvaluation {
-  const { wave } = execution
-  if (result.type === 'admitted') {
-    return { kind: 'admitted', lane: result.lane, attemptId }
-  }
-  if (result.type === 'lifecycle-cancelled') {
-    return { kind: 'lifecycle-cancelled', owner: result.owner }
+type AttemptStart =
+  | { readonly kind: 'settled'; readonly outcome: PeerWaveOutcome }
+  | { readonly kind: 'started'; readonly attempt: PeerAttemptHandle }
+
+type RetryWaitStart =
+  | { readonly kind: 'settled'; readonly outcome: PeerWaveOutcome }
+  | { readonly kind: 'waiting'; readonly done: Promise<PeerWaveOutcome | undefined> }
+
+const OWNER_CANCELLED: PeerWaveOutcome = Object.freeze({ kind: 'owner-cancelled' })
+const BROWSE_ENDED: PeerWaveOutcome = Object.freeze({ kind: 'browse-ended' })
+const STOP_LOCAL_CONTRACT: PeerWaveOutcome = Object.freeze({ kind: 'stop-path', reason: 'local-contract' })
+
+/**
+ * Owns supervisor-scoped wave numbering, session attempt counting, and immutable
+ * execution dependencies so each bounded wave runs through a self-contained handle.
+ */
+export class PeerWaveRunner {
+  readonly #deps: PeerWaveRunnerDependencies
+  #waveOrdinal = 0
+  #sessionAttempts = 0
+
+  constructor(deps: PeerWaveRunnerDependencies) {
+    this.#deps = deps
   }
 
-  const decision = classifyPeerAttemptFailure(result.failure)
-  execution.trace.emit(
-    () => Object.freeze({
-      stage: 'retry-decided',
-      waveOrdinal: wave.ordinal,
-      decision: decision.type,
-      reason: decision.reason,
-      authenticatedRetryAfterMilliseconds: decision.type === 'retry-attempt' &&
-          decision.reason === 'admission-limited'
-        ? decision.authenticatedRetryAfterMilliseconds
-        : 0,
-    }),
-    attemptId,
-  )
-  switch (decision.type) {
-    case 'stop-path':
-      return { kind: 'stop-path', reason: decision.reason }
-    case 'stop-session':
-      return { kind: 'stop-session', terminal: decision.terminal }
-  }
-  if (execution.purpose === 'throughput') {
-    return { kind: 'exhausted', exhaustion: 'wave-attempt-budget', waveOrdinal: wave.ordinal }
-  }
-  if (decision.reason === 'resource-deferred') {
-    // The sender's bounded resource wait is not a failed negotiation. Elapsed
-    // wave/session budgets and the tab's actual-start limits still apply.
-    wave.attempts -= 1
-    execution.budget.refundUnstartedAttempt()
-  }
-  if (!execution.hasContentDemand()) return BROWSE_ENDED
-
-  const now = execution.activity.now()
-  execution.backoff.retain(decision, now)
-  const exhaustion = wave.exhaustion(now, true)
-  if (exhaustion !== undefined) {
-    return { kind: 'exhausted', exhaustion, waveOrdinal: wave.ordinal }
+  get sessionAttemptCount(): number {
+    return this.#sessionAttempts
   }
 
-  let backoff: PeerRetryDelay
-  try {
-    backoff = execution.backoff.schedule(now, retryOrdinal, wave.delayedOpportunity(now))
-  } catch {
-    return STOP_LOCAL_CONTRACT
+  get lastWaveOrdinal(): number {
+    return this.#waveOrdinal
   }
-  execution.trace.emit(
-    () => Object.freeze({
-      stage: 'backoff-scheduled',
-      waveOrdinal: wave.ordinal,
-      retryOrdinal,
-      ...backoff,
-    }),
-    attemptId,
-  )
-  const reason = result.failure.kind === 'local-transient' ? result.failure.reason : decision.reason
-  const minimum = Math.max(backoff.localDelayMilliseconds, backoff.authenticatedRetryAfterMilliseconds)
-  return {
-    kind: 'wait-retry',
-    delay: backoff.effectiveDelayMilliseconds,
-    minimum,
-    reason,
+
+  createWave(trigger: PeerRecoveryWaveTrigger, rearmed: boolean): ActivePeerWave {
+    const wave = new PeerRecoveryWave(
+      ++this.#waveOrdinal,
+      this.#deps.activity.now(),
+      this.#deps.policy,
+      this.#deps.budget,
+    )
+    return new ActivePeerWave(
+      this.#deps,
+      wave,
+      trigger,
+      rearmed,
+      () => this.#sessionAttempts,
+      () => ++this.#sessionAttempts,
+    )
   }
 }
 
-async function waitForRetryWithBudget(
-  execution: PeerWaveExecution,
-  delay: number,
-  reason: PeerRetryReason,
-  retryOrdinal: number,
-  signal: AbortSignal,
-  minimum = delay,
-): Promise<PeerWaveOutcome | undefined> {
-  const { wave } = execution
-  const remaining = wave.remaining(execution.activity.now())
-  if (delay > remaining.wave || delay > remaining.session) {
-    return {
-      kind: 'exhausted',
-      exhaustion: remaining.session <= remaining.wave
-        ? 'session-elapsed-budget'
-        : 'wave-elapsed-budget',
-      waveOrdinal: wave.ordinal,
+/**
+ * Encapsulates a single running recovery wave's internal execution state,
+ * cancellation ownership, and attempt tracking. Starting a wave is explicitly
+ * synchronous up to the first active state transition or immediate settlement.
+ */
+export class ActivePeerWave {
+  readonly #deps: PeerWaveRunnerDependencies
+  readonly #wave: PeerRecoveryWave
+  readonly #controller = new AbortController()
+  readonly #trigger: PeerRecoveryWaveTrigger
+  readonly #rearmed: boolean
+  readonly #currentSessionAttempts: () => number
+  readonly #nextSessionAttempt: () => number
+  #currentAttempt: PeerAttemptHandle | undefined
+  #previousAttemptId: PeerAttemptIdentity | undefined
+  #activeAttemptToken = 0
+  #released = false
+
+  constructor(
+    deps: PeerWaveRunnerDependencies,
+    wave: PeerRecoveryWave,
+    trigger: PeerRecoveryWaveTrigger,
+    rearmed: boolean,
+    currentSessionAttempts: () => number,
+    nextSessionAttempt: () => number,
+  ) {
+    this.#deps = deps
+    this.#wave = wave
+    this.#trigger = trigger
+    this.#rearmed = rearmed
+    this.#currentSessionAttempts = currentSessionAttempts
+    this.#nextSessionAttempt = nextSessionAttempt
+  }
+
+  get cancelled(): boolean {
+    return this.#controller.signal.aborted
+  }
+
+  notice(notice: PeerPathNotice): void {
+    this.#wave.notice(notice)
+  }
+
+  cancel(owner: PeerAttemptCancellationOwner): void {
+    cancelPeerAttempt(this.#currentAttempt, owner)
+    this.#controller.abort(owner)
+  }
+
+  matchesCurrentAttempt(attemptId: PeerAttemptIdentity): boolean {
+    return this.#currentAttempt !== undefined &&
+      equalDiagnosticIdentities(attemptId, this.#currentAttempt.attemptId)
+  }
+
+  release(now: number): void {
+    if (this.#released) return
+    this.#released = true
+    this.#currentAttempt = undefined
+    this.#wave.release(now)
+  }
+
+  /**
+   * Synchronously enters the wave's initial phase ('preparing-ice', 'waiting-retry',
+   * or 'attempting') or returns an immediate sealed outcome so callers never rely
+   * on implicit microtask timing to observe wave startup.
+   */
+  start(): PeerWaveStartResult {
+    const { activity, trace } = this.#deps
+    const trigger = this.#trigger
+    activity.begin(this.#wave.startedAt)
+    trace.emit(() => Object.freeze({
+      stage: 'wave-started',
+      waveOrdinal: this.#wave.ordinal,
+      trigger,
+    }))
+    if (this.#rearmed && trigger !== 'detachment') {
+      trace.emit(() => Object.freeze({
+        stage: 'wave-rearmed',
+        waveOrdinal: this.#wave.ordinal,
+        trigger,
+      }))
+    }
+
+    if (this.#needsICEPreparation()) {
+      this.#deps.onActiveState({ kind: 'preparing-ice' })
+      if (this.#signal.aborted) return { kind: 'settled', outcome: OWNER_CANCELLED }
+      return { kind: 'running', outcome: this.#continueAfterICEPreparation() }
+    }
+    const retainedDelay = this.#deps.backoff.retainedDelay(activity.now())
+    if (retainedDelay > 0) {
+      const wait = this.#beginRetryWait(retainedDelay, 'retained-backoff', 0)
+      if (wait.kind === 'settled') return wait
+      return { kind: 'running', outcome: this.#continueAfterWait(wait.done) }
+    }
+    return this.#startAttemptLoop()
+  }
+
+  get #signal(): AbortSignal {
+    return this.#controller.signal
+  }
+
+  #needsICEPreparation(): boolean {
+    return this.#currentSessionAttempts() === 0 &&
+      this.#deps.profiles.needsPreparation &&
+      !this.#signal.aborted
+  }
+
+  #hasAttemptDemand(): boolean {
+    const demand = this.#deps.demand()
+    return demand === 'content' || (demand === 'browse' && this.#wave.attempts === 0)
+  }
+
+  async #continueAfterICEPreparation(): Promise<PeerWaveOutcome> {
+    const outcome = await this.#deps.profiles.prepare(
+      this.#deps.clock,
+      this.#signal,
+      this.#wave.waitBudget(this.#deps.activity.now()),
+    )
+    if (this.#signal.aborted) return OWNER_CANCELLED
+    this.#deps.trace.emit(() => ({
+      stage: 'ice-preparation',
+      waveOrdinal: this.#wave.ordinal,
+      outcome,
+    }))
+
+    const retainedDelay = this.#deps.backoff.retainedDelay(this.#deps.activity.now())
+    if (retainedDelay > 0) {
+      const wait = this.#beginRetryWait(retainedDelay, 'retained-backoff', 0)
+      if (wait.kind === 'settled') return wait.outcome
+      return this.#continueAfterWait(wait.done)
+    }
+    const started = this.#startAttemptLoop()
+    return started.outcome
+  }
+
+  async #continueAfterWait(wait: Promise<PeerWaveOutcome | undefined>): Promise<PeerWaveOutcome> {
+    const waited = await wait
+    if (waited !== undefined) return waited
+    const started = this.#startAttemptLoop()
+    return started.outcome
+  }
+
+  #startAttemptLoop(): PeerWaveStartResult {
+    const first = this.#beginNextAttempt()
+    if (first.kind === 'settled') return first
+    return { kind: 'running', outcome: this.#continueAttemptLoop(first.attempt) }
+  }
+
+  async #continueAttemptLoop(initialAttempt: PeerAttemptHandle): Promise<PeerWaveOutcome> {
+    let attempt = initialAttempt
+    let retryOrdinal = 0
+
+    while (true) {
+      const raced = await racePeerAttempt(
+        attempt,
+        this.#deps.clock,
+        this.#wave.remaining(this.#deps.activity.now()),
+        this.#signal,
+        (candidate, owner) => cancelPeerAttempt(candidate, owner),
+      )
+      this.#activeAttemptToken += 1
+      this.#currentAttempt = undefined
+
+      if (raced.type === 'owner-cancelled') return OWNER_CANCELLED
+      if (raced.type === 'budget-expired') {
+        return { kind: 'exhausted', exhaustion: raced.exhaustion, waveOrdinal: this.#wave.ordinal }
+      }
+      const next = this.#evaluateAttemptResult(raced.result, attempt.attemptId, retryOrdinal)
+      if (next.kind !== 'wait-retry') return next
+      const wait = this.#beginRetryWait(next.delay, next.reason, retryOrdinal, next.minimum)
+      if (wait.kind === 'settled') return wait.outcome
+      const waited = await wait.done
+      if (waited !== undefined) return waited
+      retryOrdinal += 1
+
+      const subsequent = this.#beginNextAttempt()
+      if (subsequent.kind === 'settled') return subsequent.outcome
+      attempt = subsequent.attempt
     }
   }
-  execution.onActiveState({
-    kind: 'waiting-retry',
-    waveOrdinal: wave.ordinal,
-    retryOrdinal,
-    delayMilliseconds: delay,
-    reason,
-  })
-  try {
-    await wave.waitForRetry(execution.clock, signal, delay, minimum)
-  } catch {
-    return signal.aborted ? OWNER_CANCELLED : STOP_LOCAL_CONTRACT
+
+  #beginNextAttempt(): AttemptStart {
+    if (this.#signal.aborted || !this.#hasAttemptDemand()) {
+      return { kind: 'settled', outcome: OWNER_CANCELLED }
+    }
+    const exhaustion = this.#wave.exhaustion(this.#deps.activity.now(), true)
+    if (exhaustion !== undefined) {
+      return {
+        kind: 'settled',
+        outcome: { kind: 'exhausted', exhaustion, waveOrdinal: this.#wave.ordinal },
+      }
+    }
+
+    const attemptToken = ++this.#activeAttemptToken
+    const attempt = this.#reserveAttempt(
+      () => this.#activeAttemptToken === attemptToken && !this.#signal.aborted,
+    )
+    if (attempt === undefined) {
+      this.#activeAttemptToken += 1
+      return {
+        kind: 'settled',
+        outcome: this.#signal.aborted ? OWNER_CANCELLED : STOP_LOCAL_CONTRACT,
+      }
+    }
+    this.#emitAttemptReplaced(attempt.attemptId)
+    this.#previousAttemptId = attempt.attemptId
+    return { kind: 'started', attempt }
   }
-  if (signal.aborted) return OWNER_CANCELLED
-  const exhaustion = wave.exhaustion(execution.activity.now())
-  return exhaustion === undefined
-    ? undefined
-    : { kind: 'exhausted', exhaustion, waveOrdinal: wave.ordinal }
+
+  #emitAttemptReplaced(currentAttemptId: PeerAttemptIdentity): void {
+    const previousAttemptId = this.#previousAttemptId
+    if (previousAttemptId === undefined) return
+    this.#deps.trace.emit(
+      () => Object.freeze({
+        stage: 'attempt-replaced',
+        waveOrdinal: this.#wave.ordinal,
+        previousAttemptId,
+      }),
+      currentAttemptId,
+    )
+  }
+
+  #reserveAttempt(isCurrentAttempt: () => boolean): PeerAttemptHandle | undefined {
+    const { activity, attempts, budget, policy, profiles, slot } = this.#deps
+    if (!budget.takeAttempt(activity.now())) return undefined
+    this.#deps.onAttemptReserved()
+    this.#wave.attempts += 1
+    const waveAttemptOrdinal = this.#wave.attempts
+    const sessionAttemptOrdinal = this.#nextSessionAttempt()
+    const startedAt = activity.now()
+    const iceProfile = profiles.select(this.#wave.ordinal, sessionAttemptOrdinal, startedAt)
+    const context: PeerAttemptContext = Object.freeze({
+      ...slot.next(),
+      purpose: this.#deps.purpose === 'initial' && sessionAttemptOrdinal > 1 ? 'recovery' : this.#deps.purpose,
+      admissionWaitBudgetMilliseconds: this.#wave.waitBudget(activity.now()),
+      iceProfile,
+      observeICEFact: (fact: PeerProviderFact) => profiles.observe(iceProfile, fact, activity.now()),
+      protocolSessionId: this.#deps.protocolSessionId,
+      peerPathId: this.#deps.peerPathId,
+      waveOrdinal: this.#wave.ordinal,
+      waveAttemptOrdinal,
+      sessionAttemptOrdinal,
+      negotiationBudgetMilliseconds: policy.negotiationBudgetMilliseconds,
+      admissionBudgetMilliseconds: policy.admissionBudgetMilliseconds,
+      phaseChanged: (phase: PeerAttemptPhase) => {
+        if (phase !== 'negotiation' && phase !== 'admission') return
+        if (!isCurrentAttempt()) return
+        this.#deps.onActiveState({
+          kind: 'attempting',
+          phase,
+          waveOrdinal: this.#wave.ordinal,
+          waveAttemptOrdinal,
+          sessionAttemptOrdinal,
+        })
+      },
+    })
+    this.#deps.onActiveState({
+      kind: 'attempting',
+      phase: 'negotiation',
+      waveOrdinal: this.#wave.ordinal,
+      waveAttemptOrdinal,
+      sessionAttemptOrdinal,
+    })
+
+    try {
+      const attempt = attempts.createAttempt(context)
+      if (!isAttemptHandle(attempt)) return undefined
+      this.#currentAttempt = attempt
+      return attempt
+    } catch {
+      return undefined
+    }
+  }
+
+  #evaluateAttemptResult(
+    result: PeerAttemptResult,
+    attemptId: PeerAttemptIdentity,
+    retryOrdinal: number,
+  ): AttemptEvaluation {
+    if (result.type === 'admitted') {
+      return { kind: 'admitted', lane: result.lane, attemptId }
+    }
+    if (result.type === 'lifecycle-cancelled') {
+      return { kind: 'lifecycle-cancelled', owner: result.owner }
+    }
+
+    const decision = classifyPeerAttemptFailure(result.failure)
+    this.#deps.trace.emit(
+      () => Object.freeze({
+        stage: 'retry-decided',
+        waveOrdinal: this.#wave.ordinal,
+        decision: decision.type,
+        reason: decision.reason,
+        authenticatedRetryAfterMilliseconds: decision.type === 'retry-attempt' &&
+            decision.reason === 'admission-limited'
+          ? decision.authenticatedRetryAfterMilliseconds
+          : 0,
+      }),
+      attemptId,
+    )
+    switch (decision.type) {
+      case 'stop-path':
+        return { kind: 'stop-path', reason: decision.reason }
+      case 'stop-session':
+        return { kind: 'stop-session', terminal: decision.terminal }
+    }
+    if (this.#deps.purpose === 'throughput') {
+      return { kind: 'exhausted', exhaustion: 'wave-attempt-budget', waveOrdinal: this.#wave.ordinal }
+    }
+    if (decision.reason === 'resource-deferred') {
+      // The sender's bounded resource wait is not a failed negotiation. Elapsed
+      // wave/session budgets and the tab's actual-start limits still apply.
+      this.#wave.attempts -= 1
+      this.#deps.budget.refundUnstartedAttempt()
+    }
+    if (this.#deps.demand() !== 'content') return BROWSE_ENDED
+
+    const now = this.#deps.activity.now()
+    this.#deps.backoff.retain(decision, now)
+    const exhaustion = this.#wave.exhaustion(now, true)
+    if (exhaustion !== undefined) {
+      return { kind: 'exhausted', exhaustion, waveOrdinal: this.#wave.ordinal }
+    }
+
+    let backoff: PeerRetryDelay
+    try {
+      backoff = this.#deps.backoff.schedule(now, retryOrdinal, this.#wave.delayedOpportunity(now))
+    } catch {
+      return STOP_LOCAL_CONTRACT
+    }
+    this.#deps.trace.emit(
+      () => Object.freeze({
+        stage: 'backoff-scheduled',
+        waveOrdinal: this.#wave.ordinal,
+        retryOrdinal,
+        ...backoff,
+      }),
+      attemptId,
+    )
+    const reason = result.failure.kind === 'local-transient' ? result.failure.reason : decision.reason
+    const minimum = Math.max(backoff.localDelayMilliseconds, backoff.authenticatedRetryAfterMilliseconds)
+    return {
+      kind: 'wait-retry',
+      delay: backoff.effectiveDelayMilliseconds,
+      minimum,
+      reason,
+    }
+  }
+
+  #beginRetryWait(
+    delay: number,
+    reason: PeerRetryReason,
+    retryOrdinal: number,
+    minimum = delay,
+  ): RetryWaitStart {
+    const remaining = this.#wave.remaining(this.#deps.activity.now())
+    if (delay > remaining.wave || delay > remaining.session) {
+      return {
+        kind: 'settled',
+        outcome: {
+          kind: 'exhausted',
+          exhaustion: remaining.session <= remaining.wave
+            ? 'session-elapsed-budget'
+            : 'wave-elapsed-budget',
+          waveOrdinal: this.#wave.ordinal,
+        },
+      }
+    }
+    this.#deps.onActiveState({
+      kind: 'waiting-retry',
+      waveOrdinal: this.#wave.ordinal,
+      retryOrdinal,
+      delayMilliseconds: delay,
+      reason,
+    })
+    if (this.#signal.aborted) return { kind: 'settled', outcome: OWNER_CANCELLED }
+    return { kind: 'waiting', done: this.#awaitRetryWait(delay, minimum) }
+  }
+
+  async #awaitRetryWait(delay: number, minimum: number): Promise<PeerWaveOutcome | undefined> {
+    try {
+      await this.#wave.waitForRetry(this.#deps.clock, this.#signal, delay, minimum)
+    } catch {
+      return this.#signal.aborted ? OWNER_CANCELLED : STOP_LOCAL_CONTRACT
+    }
+    if (this.#signal.aborted) return OWNER_CANCELLED
+    const exhaustion = this.#wave.exhaustion(this.#deps.activity.now())
+    return exhaustion === undefined
+      ? undefined
+      : { kind: 'exhausted', exhaustion, waveOrdinal: this.#wave.ordinal }
+  }
 }

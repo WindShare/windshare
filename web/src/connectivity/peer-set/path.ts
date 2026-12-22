@@ -1,4 +1,3 @@
-import { cancelPeerAttempt } from './attempt-race'
 import { PeerRetryBackoff } from './backoff'
 import { PeerActivityClock, PeerAttemptBudget } from './budget'
 import {
@@ -7,10 +6,8 @@ import {
   PEER_BROWSE_RETENTION_MILLISECONDS,
   PEER_BUDGET_REFILL_MILLISECONDS,
   requirePeerRecoveryCorrelation,
-  type PeerAttemptHandle,
   type PeerLaneDetachment,
   type PeerRecoveryActivation,
-  type PeerRecoveryAttemptFactory,
   type PeerRecoveryClock,
   type PeerRecoveryExhaustion as RecoveryExhaustion,
   type PeerRecoveryPendingWave as PendingWave,
@@ -22,7 +19,14 @@ import { PeerProfilePlanner } from './profile-planner'
 import { PeerRecoveryRearmer, type PeerRearmNoticeSource } from './rearm'
 import { PeerRecoveryTrace } from './trace'
 import { PeerRecoveryWave, type PeerPathNotice } from './wave'
-import { runPeerRecoveryWave, type PeerWaveActiveState, type PeerWaveOutcome } from './wave-runner'
+import {
+  PeerWaveRunner,
+  type ActivePeerWave,
+  type PeerWaveActiveState,
+  type PeerWaveDemand,
+  type PeerWaveOutcome,
+  type PeerWaveStartResult,
+} from './wave-runner'
 import type { PeerRecoveryWaveTrigger } from '../diagnostics'
 import {
   classifyPeerAttemptFailure,
@@ -49,11 +53,9 @@ export class PeerRecoverySupervisor {
   readonly #protocolSessionId: ProtocolSessionIdentity
   readonly #peerPathId: PeerPathIdentity
   readonly #purpose: ConnectionPurpose
-  readonly #attempts: PeerRecoveryAttemptFactory
   readonly #slot: PeerSlotLease
   readonly #policy: PeerRecoveryPolicy
   readonly #clock: PeerRecoveryClock
-  readonly #backoff: PeerRetryBackoff
   readonly #trace: PeerRecoveryTrace
   readonly #budget: PeerAttemptBudget
   readonly #profiles: PeerProfilePlanner
@@ -62,19 +64,16 @@ export class PeerRecoverySupervisor {
   readonly #rearm = new PeerRecoveryRearmer()
   readonly #releaseLane: ((lane: PeerAdmittedLane) => void) | undefined
   readonly #activity: PeerActivityClock
-  #activeWave: PeerRecoveryWave | undefined
+  readonly #waves: PeerWaveRunner
+  #activeWave: ActivePeerWave | undefined
   #browseCount = 0
   #prewarmed = false
   #idleTimer: AbortController | undefined
   #state: PeerRecoveryState = Object.freeze({ kind: 'idle' })
   #task: Promise<void> | undefined
-  #waveController: AbortController | undefined
-  #currentAttempt: PeerAttemptHandle | undefined
   #currentLane: PeerAdmittedLane | undefined
   #detachedAdmission: (PeerLaneDetachment & { readonly attemptId: PeerAttemptIdentity }) | undefined
   #activationCount = 0
-  #sessionAttempts = 0
-  #waveOrdinal = 0
   #terminal: ProtocolSessionTerminalSnapshot | undefined
   #pendingWave: PendingWave | undefined
 
@@ -83,13 +82,12 @@ export class PeerRecoverySupervisor {
     this.#protocolSessionId = createProtocolSessionIdentity(options.protocolSessionId.copyBytes())
     this.#peerPathId = createPeerPathIdentityValue(options.peerPathId.copyBytes())
     this.#purpose = options.purpose ?? 'initial'
-    this.#attempts = options.attempts
     this.#slot = options.slot
     this.#policy = createPeerRecoveryPolicy(this.#purpose === 'throughput'
       ? { ...options.policy, waveMaxAttempts: 1 } : options.policy)
     this.#clock = options.clock ?? browserPeerRecoveryClock
     this.#activity = new PeerActivityClock(() => this.#clock.now())
-    this.#backoff = new PeerRetryBackoff(this.#policy, options.random ?? Math.random)
+    const backoff = new PeerRetryBackoff(this.#policy, options.random ?? Math.random)
     this.#trace = new PeerRecoveryTrace(this.#protocolSessionId, this.#peerPathId, options.trace)
     this.#profiles = new PeerProfilePlanner(options.endpoints, options.network)
     this.#onUnavailable = options.onUnavailable ?? (() => undefined)
@@ -100,6 +98,26 @@ export class PeerRecoverySupervisor {
       PEER_BUDGET_REFILL_MILLISECONDS,
     )
     this.#releaseLane = options.releaseLane
+    this.#waves = new PeerWaveRunner({
+      protocolSessionId: this.#protocolSessionId,
+      peerPathId: this.#peerPathId,
+      purpose: this.#purpose,
+      attempts: options.attempts,
+      slot: this.#slot,
+      policy: this.#policy,
+      clock: this.#clock,
+      activity: this.#activity,
+      backoff,
+      trace: this.#trace,
+      budget: this.#budget,
+      profiles: this.#profiles,
+      demand: () => this.#demand(),
+      onActiveState: (state) => this.#setActiveState(state),
+      onAttemptReserved: () => {
+        this.#detachedAdmission = undefined
+        this.#rearm.onAttemptReserved()
+      },
+    })
     if (this.#purpose !== 'throughput') {
       this.#rearm.attachSource(options.rearmSource, () => this.networkChanged())
     }
@@ -114,7 +132,7 @@ export class PeerRecoverySupervisor {
   }
 
   get sessionAttemptCount(): number {
-    return this.#sessionAttempts
+    return this.#waves.sessionAttemptCount
   }
 
   get sessionActiveElapsedMilliseconds(): number {
@@ -131,10 +149,10 @@ export class PeerRecoverySupervisor {
     if ((this.#state.kind === 'idle' && !this.#hasActiveWave()) || shouldRearm) {
       this.#scheduleWave('activation', shouldRearm)
     } else if (
-      wasInactive && this.#hasActiveWave() &&
+      wasInactive && this.#activeWave !== undefined &&
       this.#terminal === undefined &&
       (this.pending || this.#state.kind === 'idle') &&
-      this.#waveController?.signal.aborted
+      this.#activeWave.cancelled
     ) {
       // A new click arriving while the last-click cancellation joins owns the next wave.
       this.#pendingWave = Object.freeze({ trigger: 'activation', rearmed: false })
@@ -188,10 +206,9 @@ export class PeerRecoverySupervisor {
 
   peerDetached(detachment: PeerLaneDetachment): boolean {
     if (this.#state.kind === 'attempting' && detachment.attemptId !== undefined &&
-      this.#currentAttempt !== undefined &&
       equalDiagnosticIdentities(detachment.protocolSessionId, this.#protocolSessionId) &&
       equalDiagnosticIdentities(detachment.peerPathId, this.#peerPathId) &&
-      equalDiagnosticIdentities(detachment.attemptId, this.#currentAttempt.attemptId)) {
+      this.#activeWave?.matchesCurrentAttempt(detachment.attemptId)) {
       // Publication can synchronously retire a lane before its attempt promise settles.
       // Keep that exact admission's terminal fact until the owner consumes the result.
       this.#detachedAdmission ??= { ...detachment, attemptId: detachment.attemptId }
@@ -205,10 +222,15 @@ export class PeerRecoverySupervisor {
       undefined,
       detachment,
     )
-    if (this.#activationCount > 0) this.#scheduleWave('detachment', false)
-    // Never keep claiming a detached lane when recovery is idle, deferred behind
-    // the previous wave's final microtasks, or suppressed.
-    if (this.#state.kind === 'admitted') this.#setState({ kind: 'idle' })
+    if (this.#terminal !== undefined) {
+      this.#stopSession(this.#terminal)
+    } else if (this.#activationCount > 0) {
+      // #scheduleWave synchronously transitions into the next wave's initial active
+      // state or settles immediately, so live detachment never leaves 'admitted' stale.
+      this.#scheduleWave('detachment', false)
+    } else if (this.#state.kind === 'admitted') {
+      this.#setState({ kind: 'idle' })
+    }
     return true
   }
 
@@ -241,6 +263,11 @@ export class PeerRecoverySupervisor {
 
   join(): Promise<void> {
     return this.#task ?? Promise.resolve()
+  }
+
+  #demand(): PeerWaveDemand {
+    if (this.#activationCount > 0) return 'content'
+    return this.#browseCount > 0 ? 'browse' : 'none'
   }
 
   #setState(state: PeerRecoveryState): void {
@@ -299,7 +326,7 @@ export class PeerRecoverySupervisor {
   #scheduleWave(trigger: PeerRecoveryWaveTrigger, rearmed: boolean): void {
     if (this.#terminal !== undefined || this.#state.kind === 'path-stopped' ||
       this.#state.kind === 'session-stopped') return
-    if (this.#purpose === 'throughput' && this.#sessionAttempts > 0) {
+    if (this.#purpose === 'throughput' && this.#waves.sessionAttemptCount > 0) {
       this.#exhaust('wave-attempt-budget', false)
       return
     }
@@ -313,99 +340,73 @@ export class PeerRecoverySupervisor {
       return
     }
     this.#rearm.onWaveStarted()
-    // Bind #task before #runWave runs any synchronous observer or attempt-factory
-    // hook so re-entrant join() calls await this wave instead of resolving early.
+    // Bind #task and #activeWave before wave startup invokes any synchronous
+    // observer or attempt-factory hook so re-entrant join()/cancel() stay consistent.
     let finishTask!: () => void
     const task = new Promise<void>((resolve) => { finishTask = resolve })
+    const activeWave = this.#waves.createWave(trigger, rearmed)
     this.#task = task
-    void this.#runWave(trigger, rearmed, task, finishTask)
+    this.#activeWave = activeWave
+    this.#runWave(activeWave, task, finishTask)
   }
 
-  async #runWave(
-    trigger: PeerRecoveryWaveTrigger,
-    rearmed: boolean,
+  #runWave(
+    activeWave: ActivePeerWave,
     task: Promise<void>,
     finishTask: () => void,
-  ): Promise<void> {
-    const controller = new AbortController()
-    let wave: PeerRecoveryWave | undefined
+  ): void {
+    let started: PeerWaveStartResult
     try {
-      this.#waveController = controller
-      const activeWave = new PeerRecoveryWave(++this.#waveOrdinal, this.#activity.now(), this.#policy, this.#budget)
-      wave = activeWave
-      this.#activeWave = activeWave
-      this.#activity.begin(activeWave.startedAt)
-      this.#trace.emit(() => Object.freeze({ stage: 'wave-started', waveOrdinal: activeWave.ordinal, trigger }))
-      if (rearmed && trigger !== 'detachment') {
-        this.#trace.emit(() => Object.freeze({ stage: 'wave-rearmed', waveOrdinal: activeWave.ordinal, trigger }))
-      }
+      started = activeWave.start()
+    } catch {
+      this.#finishWave(activeWave, task, finishTask, { kind: 'stop-path', reason: 'local-contract' })
+      return
+    }
+    if (started.kind === 'settled') {
+      this.#finishWave(activeWave, task, finishTask, started.outcome)
+      return
+    }
+    void started.outcome.then(
+      (outcome) => this.#finishWave(activeWave, task, finishTask, outcome),
+      () => this.#finishWave(activeWave, task, finishTask, { kind: 'stop-path', reason: 'local-contract' }),
+    )
+  }
 
-      const { signal } = controller
-      let outcome: PeerWaveOutcome
-      try {
-        outcome = await runPeerRecoveryWave({
-          protocolSessionId: this.#protocolSessionId,
-          peerPathId: this.#peerPathId,
-          purpose: this.#purpose,
-          wave: activeWave,
-          signal,
-          attempts: this.#attempts,
-          slot: this.#slot,
-          policy: this.#policy,
-          clock: this.#clock,
-          activity: this.#activity,
-          backoff: this.#backoff,
-          trace: this.#trace,
-          budget: this.#budget,
-          profiles: this.#profiles,
-          hasTerminal: () => this.#terminal !== undefined,
-          hasContentDemand: () => this.#activationCount > 0,
-          hasAttemptDemand: (waveAttempts) => this.#activationCount > 0 || (this.#browseCount > 0 && waveAttempts === 0),
-          currentSessionAttempts: () => this.#sessionAttempts,
-          nextSessionAttemptOrdinal: () => ++this.#sessionAttempts,
-          onActiveState: (state) => this.#setActiveState(state),
-          onAttemptReserved: () => {
-            this.#detachedAdmission = undefined
-            this.#rearm.onAttemptReserved()
-          },
-          onAttemptStarted: (attempt) => { this.#currentAttempt = attempt },
-          onAttemptSettled: () => { this.#currentAttempt = undefined },
-        })
-      } catch {
-        outcome = { kind: 'stop-path', reason: 'local-contract' }
-      }
-
-      const finishedAt = this.#activity.now()
+  #finishWave(
+    activeWave: ActivePeerWave,
+    task: Promise<void>,
+    finishTask: () => void,
+    outcome: PeerWaveOutcome,
+  ): void {
+    const finishedAt = this.#activity.now()
+    try {
       // Release wave ownership and #task atomically before publishing the outcome
       // so observers and same-turn microtasks never see a torn post-wave state.
-      this.#releaseWave(activeWave, controller, task, finishedAt)
-      this.#completeWave(outcome, signal, finishedAt)
+      this.#releaseWave(activeWave, task, finishedAt)
+      this.#completeWave(outcome, activeWave.cancelled, finishedAt)
     } catch {
-      this.#releaseWave(wave, controller, task, this.#activity.now())
+      this.#releaseWave(activeWave, task, this.#activity.now())
       this.#stopPath('local-contract')
     } finally {
-      this.#releaseWave(wave, controller, task, this.#activity.now())
+      this.#releaseWave(activeWave, task, this.#activity.now())
       finishTask()
     }
   }
 
   #releaseWave(
-    wave: PeerRecoveryWave | undefined,
-    controller: AbortController,
+    activeWave: ActivePeerWave,
     task: Promise<void>,
     now: number,
   ): void {
-    if (wave !== undefined && this.#activeWave === wave) {
-      wave.release(now)
+    if (this.#activeWave === activeWave) {
+      activeWave.release(now)
       this.#activeWave = undefined
       this.#activity.pause()
-      this.#currentAttempt = undefined
     }
-    if (this.#waveController === controller) this.#waveController = undefined
     if (this.#task === task) this.#task = undefined
   }
 
-  #completeWave(outcome: PeerWaveOutcome, signal: AbortSignal, finishedAt: number): void {
+  #completeWave(outcome: PeerWaveOutcome, cancelled: boolean, finishedAt: number): void {
     const pending = this.#pendingWave
     this.#pendingWave = undefined
     const exhausted = outcome.kind === 'exhausted'
@@ -414,7 +415,7 @@ export class PeerRecoverySupervisor {
       exhausted && this.#hasSessionBudget(finishedAt),
     )
 
-    this.#settleWaveOutcome(outcome, signal)
+    this.#settleWaveOutcome(outcome, cancelled)
 
     // Re-entrant observers inside #settleWaveOutcome may have already started the
     // next wave or stopped the path/session; never layer another wave on top.
@@ -434,10 +435,10 @@ export class PeerRecoverySupervisor {
     }
   }
 
-  #settleWaveOutcome(outcome: PeerWaveOutcome, signal: AbortSignal): void {
+  #settleWaveOutcome(outcome: PeerWaveOutcome, cancelled: boolean): void {
     switch (outcome.kind) {
       case 'admitted':
-        this.#settleAdmission(outcome.lane, outcome.attemptId, signal)
+        this.#settleAdmission(outcome.lane, outcome.attemptId, cancelled)
         return
       case 'exhausted':
         this.#exhaust(outcome.exhaustion, false, outcome.waveOrdinal)
@@ -461,8 +462,8 @@ export class PeerRecoverySupervisor {
     }
   }
 
-  #settleAdmission(lane: PeerAdmittedLane, attemptId: PeerAttemptIdentity, signal: AbortSignal): void {
-    if (this.#admissionObsolete(signal)) {
+  #settleAdmission(lane: PeerAdmittedLane, attemptId: PeerAttemptIdentity, cancelled: boolean): void {
+    if (this.#admissionObsolete(cancelled)) {
       this.#releaseLane?.(lane)
       this.#settleOwnerCancellation()
       return
@@ -482,8 +483,8 @@ export class PeerRecoverySupervisor {
     if (this.#activationCount === 0 && this.#currentLane !== undefined) this.#retainIdleLane()
   }
 
-  #admissionObsolete(signal: AbortSignal): boolean {
-    return this.#terminal !== undefined || this.#state.kind === 'path-stopped' || signal.aborted
+  #admissionObsolete(cancelled: boolean): boolean {
+    return this.#terminal !== undefined || this.#state.kind === 'path-stopped' || cancelled
   }
 
   #settleLifecycleCancellation(owner: PeerAttemptCancellationOwner): void {
@@ -528,7 +529,7 @@ export class PeerRecoverySupervisor {
     this.#onUnavailable()
     this.#trace.emit(() => Object.freeze({
       stage: 'wave-quiesced',
-      waveOrdinal: waveOrdinal ?? this.#waveOrdinal,
+      waveOrdinal: waveOrdinal ?? this.#waves.lastWaveOrdinal,
       reason,
     }))
     if (scheduleRearm && !this.#hasActiveWave()) this.#rearmWhenAvailable()
@@ -574,8 +575,7 @@ export class PeerRecoverySupervisor {
     this.#setState({ kind: 'path-stopped', reason })
     this.#onUnavailable()
     this.#trace.emit(() => Object.freeze({ stage: 'path-stopped', reason }))
-    cancelPeerAttempt(this.#currentAttempt, 'runtime-stop')
-    this.#waveController?.abort('runtime-stop')
+    this.#cancelWave('runtime-stop')
   }
 
   #stopSession(terminal: ProtocolSessionTerminalSnapshot): void {
@@ -587,8 +587,7 @@ export class PeerRecoverySupervisor {
   }
 
   #cancelWave(owner: PeerAttemptCancellationOwner): void {
-    cancelPeerAttempt(this.#currentAttempt, owner)
-    this.#waveController?.abort(owner)
+    this.#activeWave?.cancel(owner)
   }
 
   #matchesCurrentLane(detachment: PeerLaneDetachment): boolean {
