@@ -111,6 +111,8 @@ type pathResources struct {
 type NativePeerConnectivity struct {
 	mu                    sync.Mutex
 	cleanup               sync.WaitGroup
+	graceCtx              context.Context
+	graceCancel           context.CancelFunc
 	operations            sync.WaitGroup
 	maintWG               sync.WaitGroup
 	maintainers           int
@@ -286,6 +288,10 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 		previousAuthority := n.config.Reachability
 		gateways := n.config.Discovery.Gateways(snapshot, n.observeReachability)
 		n.config.Reachability = reachability.New(reachability.Config{Now: n.config.Now, Gateways: gateways, Observe: n.observeReachability})
+		if n.graceCancel != nil {
+			n.graceCancel()
+			n.graceCtx, n.graceCancel = nil, nil
+		}
 		if previousAuthority != nil {
 			previousAuthority.Retire(previous)
 			n.scheduleCleanupLocked(previousAuthority, true)

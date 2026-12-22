@@ -40,13 +40,21 @@ func (n *NativePeerConnectivity) SetAdmitted(session [16]byte, pathID v2signal.P
 }
 
 // Cleanup owns no socket reference and runs for at most the mapping grace plus
-// one bounded gateway pass. Intent Close joins it before returning.
+// one bounded gateway pass. Grace-period timers are canceled once their
+// authority is retired or Intent Close takes over direct revocation.
 func (n *NativePeerConnectivity) scheduleCleanupLocked(authority *reachability.Authority, retired bool) {
 	if authority == nil {
 		return
 	}
+	parent := context.Background()
+	if !retired {
+		if n.graceCtx == nil {
+			n.graceCtx, n.graceCancel = context.WithCancel(context.Background())
+		}
+		parent = n.graceCtx
+	}
 	n.cleanup.Go(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), reachability.DefaultGrace+reachability.DefaultOperationTimeout)
+		ctx, cancel := context.WithTimeout(parent, reachability.DefaultGrace+reachability.DefaultOperationTimeout)
 		defer cancel()
 		if retired {
 			authority.Close(ctx)
@@ -77,6 +85,8 @@ func (n *NativePeerConnectivity) Close(ctx context.Context) error {
 	cancelMaint := n.maintCancel
 	n.maintCancel = nil
 	n.maintDone = nil
+	graceCancel := n.graceCancel
+	n.graceCtx, n.graceCancel = nil, nil
 	var paths []pathKey
 	for key := range n.paths {
 		paths = append(paths, key)
@@ -85,6 +95,9 @@ func (n *NativePeerConnectivity) Close(ctx context.Context) error {
 	n.mu.Unlock()
 	if cancelMaint != nil {
 		cancelMaint()
+	}
+	if graceCancel != nil {
+		graceCancel()
 	}
 	n.maintWG.Wait()
 	for _, key := range paths {
