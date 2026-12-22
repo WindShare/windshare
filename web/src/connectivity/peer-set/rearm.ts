@@ -11,12 +11,12 @@ export const MINIMUM_REARM_DELAY_MILLISECONDS = 30_000
 // Trailing-edge debouncing at the browser adapter emits one change after the
 // interface settles without hiding subsequent real transitions in recovery policy.
 export const BROWSER_REARM_DEBOUNCE_MILLISECONDS = 150
+// Ignore sub-millisecond clock rounding when checking whether an active timer
+// already targets the same deadline so repeated checks avoid timer churn.
+const REARM_TIMER_DEADLINE_TOLERANCE_MILLISECONDS = 1
 
 export interface BrowserNetworkConnection extends Pick<EventTarget, 'addEventListener' | 'removeEventListener'> {
   readonly type?: string
-  readonly effectiveType?: string
-  readonly rtt?: number
-  readonly downlink?: number
 }
 
 export interface BrowserPeerRecoveryRearmSourceOptions {
@@ -52,8 +52,10 @@ const REARM_NOW: PeerNoticeDirective = Object.freeze({ kind: 'rearm-now' })
 
 /**
  * Translates browser connectivity events into settled local network-change
- * notices: ignores offline states and Chromium RTT/downlink jitter, and
- * trailing-debounces companion `online` + `navigator.connection` `change` bursts.
+ * notices: emits on `offline -> online` recovery and `navigator.connection.type`
+ * bearer switches, ignoring offline states and untyped/same-bearer
+ * `navigator.connection` `change` events (such as Chromium NQE updates during
+ * relay downloads), while trailing-debouncing companion `online` + `change` bursts.
  */
 export class BrowserPeerRecoveryRearmSource implements PeerRecoveryRearmSource {
   readonly #clock: PeerRecoveryClock
@@ -143,8 +145,9 @@ export class BrowserPeerRecoveryRearmSource implements PeerRecoveryRearmSource {
       wasOffline = false
       lastBearerType = nextBearerType
       // Chromium fires `navigator.connection` `change` on routine RTT/downlink
-      // estimator fluctuations during relay downloads. Only treat offline
-      // recovery or an actual bearer transition as a local network change.
+      // estimator updates during relay downloads and omits `connection.type` on
+      // desktop. Require offline recovery or an explicit bearer switch so relay
+      // downloads never churn recovery budgets or ICE facts.
       if (recoveredFromOffline || bearerSwitched) scheduleEmit()
     }
 
@@ -240,7 +243,7 @@ export class PeerRecoveryRearmer {
     const delay = Math.max(1, targetDeadline - now)
     const deadline = now + delay
     if (this.#timer !== undefined && this.#timerDeadline !== undefined &&
-      Math.abs(this.#timerDeadline - deadline) <= 1) {
+      Math.abs(this.#timerDeadline - deadline) <= REARM_TIMER_DEADLINE_TOLERANCE_MILLISECONDS) {
       return
     }
     this.#clearTimer()

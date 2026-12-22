@@ -152,21 +152,10 @@ class FakeEventTarget implements Pick<EventTarget, 'addEventListener' | 'removeE
 
 class FakeNetworkConnection extends FakeEventTarget implements BrowserNetworkConnection {
   type?: string
-  effectiveType?: string
-  rtt?: number
-  downlink?: number
 
-  constructor(initial: {
-    readonly type?: string
-    readonly effectiveType?: string
-    readonly rtt?: number
-    readonly downlink?: number
-  } = {}) {
+  constructor(initial: { readonly type?: string } = {}) {
     super()
     if (initial.type !== undefined) this.type = initial.type
-    if (initial.effectiveType !== undefined) this.effectiveType = initial.effectiveType
-    if (initial.rtt !== undefined) this.rtt = initial.rtt
-    if (initial.downlink !== undefined) this.downlink = initial.downlink
   }
 }
 
@@ -995,7 +984,7 @@ describe('PeerWaveRunner explicit synchronous startup', () => {
   it('disposes rearm listeners on path-stopped, keeps shared network intact, and settles join on broken finish clock', async () => {
     const clock = new ManualClock()
     const windowTarget = new FakeEventTarget()
-    const connection = new FakeNetworkConnection({ type: 'wifi', rtt: 50, downlink: 10 })
+    const connection = new FakeNetworkConnection({ type: 'wifi' })
     const sharedNetwork = new PeerNetworkGeneration()
     const initialGeneration = sharedNetwork.id
     const pathPolicyFailure: PeerAttemptResult = Object.freeze({
@@ -1031,13 +1020,18 @@ describe('PeerWaveRunner explicit synchronous startup', () => {
       now: () => (breakClock ? Number.NaN : innerClock.now()),
       sleep: (ms, signal) => innerClock.sleep(ms, signal),
     }
-    const broken = fixture(['pending'], { clock: flakyClock })
+    const releasedLanes: { readonly laneId: number; readonly laneEpoch: number }[] = []
+    const broken = fixture(['pending'], {
+      clock: flakyClock,
+      releaseLane: (lane) => { releasedLanes.push(lane) },
+    })
     const brokenActivation = broken.supervisor.activate()
     await turn()
     breakClock = true
     broken.attempts.settle(0, admitted(7, 1))
     await broken.supervisor.join()
     expect(broken.supervisor.state).toEqual({ kind: 'path-stopped', reason: 'local-contract' })
+    expect(releasedLanes).toEqual([{ laneId: 7, laneEpoch: 1 }])
     brokenActivation.close()
     await broken.supervisor.close()
   })
@@ -1100,7 +1094,7 @@ describe('BrowserPeerRecoveryRearmSource', () => {
   it('trailing-debounces companion online and connection.change events so one switch runs one wave and one generation rotation', async () => {
     const clock = new ManualClock()
     const windowTarget = new FakeEventTarget()
-    const connection = new FakeNetworkConnection({ type: 'wifi', rtt: 50, downlink: 10 })
+    const connection = new FakeNetworkConnection({ type: 'wifi' })
     let online = true
     const network = new PeerNetworkGeneration()
     const rearmSource = new BrowserPeerRecoveryRearmSource({
@@ -1159,10 +1153,10 @@ describe('BrowserPeerRecoveryRearmSource', () => {
     expect(connection.listenerCount('change')).toBe(0)
   })
 
-  it('ignores Chromium RTT/downlink jitter during relay fallback and reacts to actual bearer switches', async () => {
+  it('ignores untyped and same-bearer connection.change events and reacts to actual bearer switches', async () => {
     const clock = new ManualClock()
     const windowTarget = new FakeEventTarget()
-    const desktopConnection = new FakeNetworkConnection({ effectiveType: '4g', rtt: 50, downlink: 10 })
+    const desktopConnection = new FakeNetworkConnection()
     const desktopSource = new BrowserPeerRecoveryRearmSource({
       clock,
       windowTarget,
@@ -1172,19 +1166,18 @@ describe('BrowserPeerRecoveryRearmSource', () => {
     let desktopNotifications = 0
     const unsubDesktop = desktopSource.subscribe(() => { desktopNotifications += 1 })
 
-    // Routine RTT/downlink fluctuations on desktop Chrome (type === undefined) must not trigger rearms.
-    for (const [rtt, downlink] of [[100, 8.5], [150, 6.2], [50, 10]] as const) {
-      desktopConnection.rtt = rtt
-      desktopConnection.downlink = downlink
+    // Desktop Chromium omits `connection.type` and fires `change` on routine NQE updates;
+    // untyped online `change` events must not trigger rearms.
+    for (let i = 0; i < 3; i += 1) {
       desktopConnection.emit('change')
       await clock.advance(2_000)
     }
     expect(desktopNotifications).toBe(0)
     unsubDesktop()
 
-    // On mobile browsers where bearer type is exposed, same-bearer jitter is ignored while
-    // wifi -> cellular triggers one debounced notification.
-    const mobileConnection = new FakeNetworkConnection({ type: 'wifi', rtt: 50, downlink: 10 })
+    // On mobile browsers where bearer type is exposed, same-bearer `change` events are ignored
+    // while wifi -> cellular triggers one debounced notification.
+    const mobileConnection = new FakeNetworkConnection({ type: 'wifi' })
     const mobileSource = new BrowserPeerRecoveryRearmSource({
       clock,
       windowTarget,
@@ -1194,7 +1187,6 @@ describe('BrowserPeerRecoveryRearmSource', () => {
     let mobileNotifications = 0
     const unsubMobile = mobileSource.subscribe(() => { mobileNotifications += 1 })
 
-    mobileConnection.rtt = 150
     mobileConnection.emit('change')
     await clock.advance(BROWSER_REARM_DEBOUNCE_MILLISECONDS)
     expect(mobileNotifications).toBe(0)

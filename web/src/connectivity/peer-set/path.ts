@@ -383,14 +383,23 @@ export class PeerRecoverySupervisor {
     finishTask: () => void,
     outcome: PeerWaveOutcome,
   ): void {
+    let outcomeHandedOff = false
     try {
       const finishedAt = this.#activity.now()
       // Release wave ownership and #task atomically before publishing the outcome
       // so observers and same-turn microtasks never see a torn post-wave state.
       this.#releaseWave(activeWave, task, finishedAt)
+      outcomeHandedOff = true
       this.#completeWave(outcome, activeWave.cancelled, finishedAt)
     } catch {
       this.#releaseWaveSafely(activeWave, task)
+      if (!outcomeHandedOff && outcome.kind === 'admitted') {
+        try {
+          this.#releaseLane?.(outcome.lane)
+        } catch {
+          // Best-effort lane cleanup cannot block terminal path teardown or join().
+        }
+      }
       this.#stopPath('local-contract')
     } finally {
       this.#releaseWaveSafely(activeWave, task)
