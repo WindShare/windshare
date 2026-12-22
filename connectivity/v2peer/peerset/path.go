@@ -93,18 +93,42 @@ func (p *Path) closeResources() {
 	p.slot.Close()
 	p.owner.mu.Unlock()
 }
+func (p *Path) nativeRetired() bool {
+	return p.config.Native != nil &&
+		p.config.Native.Retired([16]byte(p.key.session), p.key.path)
+}
+
 func (p *Path) stopReason() *Result {
 	p.mu.Lock()
+	demand := p.demand
 	retired := p.retired
 	p.mu.Unlock()
-	if p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path) {
-		retired = true
+	return p.stopReasonFor(demand, retired)
+}
+
+func (p *Path) stopReasonFor(demand Demand, retired bool) *Result {
+	if p.ctx.Err() != nil || demand == NoDemand {
+		return &Result{Stopped: true}
 	}
-	if retired {
+	// Check Native.Retired outside p.mu to keep lock ordering consistent across all stop gates.
+	if retired || p.nativeRetired() {
 		return &Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}
 	}
-	if p.ctx.Err() != nil || p.currentDemand() == NoDemand {
-		return &Result{Stopped: true}
+	return nil
+}
+
+// finishStopLocked enforces stop precedence atomically under p.mu against
+// concurrent SetDemand; callers must read nativeRetired outside p.mu first.
+func (p *Path) finishStopLocked(nativeRetired bool) *Result {
+	if p.ctx.Err() != nil || (p.demand != BrowseDemand && p.demand != ContentDemand) {
+		result := Result{Stopped: true}
+		p.finishLocked(result)
+		return &result
+	}
+	if p.retired || nativeRetired {
+		result := Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}
+		p.finishLocked(result)
+		return &result
 	}
 	return nil
 }
@@ -119,7 +143,12 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 	p.deferred.settle(false, 0)
 	p.deferred = nil
 	p.setResourceActive(false)
+	nativeRetired := p.ctx.Err() == nil && p.nativeRetired()
 	p.mu.Lock()
+	if stop := p.finishStopLocked(nativeRetired); stop != nil {
+		p.mu.Unlock()
+		return stop
+	}
 	if p.config.StopAfterWave || p.demand == BrowseDemand {
 		result := Result{Cause: ErrWaveExhausted}
 		p.finishLocked(result)
@@ -130,9 +159,12 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForNextWave) {
 		return &Result{Stopped: true}
 	}
-	// Discard stale mapping and remote-network hints from the spent wave so
-	// the fresh wave keeps its deferred late-mapping opportunity intact.
-	p.consumeConnectivityHint()
+	if stop := p.stopReason(); stop != nil {
+		return stop
+	}
+	// Discard stale connectivity hints from the spent wave so the fresh wave
+	// keeps its deferred late-mapping opportunity intact.
+	p.clearConnectivityHints()
 	*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 	return nil
 }
@@ -151,6 +183,9 @@ func (p *Path) awaitMappingOpportunity(wave recoveryWave) bool {
 func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Result) {
 	if !p.awaitMappingOpportunity(*wave) {
 		return nil, &Result{Stopped: true}
+	}
+	if stop := p.stopReason(); stop != nil {
+		return nil, stop
 	}
 	now := p.owner.config.Clock.Now()
 	if wave.opportunities == 0 {
@@ -189,8 +224,12 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 }
 
 func (p *Path) reserveAttemptBudget(now time.Time, attempts int, limit time.Duration) (func(time.Duration), time.Duration) {
-	ready := p.consumeConnectivityHint()
-	if p.deferred != nil && (ready || attempts == AttemptsPerWave-1) {
+	// Only a ready port mapping justifies claiming the wave's deferred mapping
+	// reservation early; a network switch retires prior mappings instead of
+	// making one available, so mid-wave retries keep p.deferred intact for the
+	// new network's late mapping window. Hints settle in executeStart once a
+	// current-generation attempt actually starts.
+	if p.deferred != nil && (p.hasMappingHint() || attempts == AttemptsPerWave-1) {
 		return p.takeDeferred(), 0
 	}
 	refund, delay := p.budget().reserve(now, limit)
@@ -236,6 +275,7 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 		if stop := p.awaitContentDemand(); stop != nil {
 			return stop
 		}
+		p.clearConnectivityHints()
 		*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 		return nil
 	}
@@ -243,6 +283,7 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 		return &result
 	}
 	if progress == attemptAdmitted {
+		p.clearConnectivityHints()
 		*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 		return nil
 	}
@@ -270,20 +311,13 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 // catalog browse permanently disable later direct recovery.
 func (p *Path) awaitContentDemand() *Result {
 	for {
+		nativeRetired := p.ctx.Err() == nil && p.nativeRetired()
 		p.mu.Lock()
-		if p.retired {
-			result := Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}
-			p.finishLocked(result)
+		if stop := p.finishStopLocked(nativeRetired); stop != nil {
 			p.mu.Unlock()
-			return &result
+			return stop
 		}
-		if p.demand != BrowseDemand {
-			if p.ctx.Err() != nil || p.demand != ContentDemand {
-				result := Result{Stopped: true}
-				p.finishLocked(result)
-				p.mu.Unlock()
-				return &result
-			}
+		if p.demand == ContentDemand {
 			p.mu.Unlock()
 			return nil
 		}
@@ -300,10 +334,6 @@ func (p *Path) awaitContentDemand() *Result {
 
 func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity time.Duration, refund func(time.Duration)) (result Result, progress attemptProgress) {
 	started := p.owner.config.Clock.Now()
-	child, cancel := context.WithCancel(p.ctx)
-	defer cancel()
-	timer := p.owner.config.Clock.NewTimer(opportunity)
-	defer timer.Stop()
 	charged := false
 	settle := func() {
 		if !charged {
@@ -312,6 +342,19 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		}
 	}
 	defer settle()
+	p.mu.Lock()
+	demand := p.demand
+	retired := p.retired
+	startGeneration := p.networkGeneration
+	preStartHints := p.hints.snapshot()
+	p.mu.Unlock()
+	if stop := p.stopReasonFor(demand, retired); stop != nil {
+		return *stop, attemptUnstarted
+	}
+	child, cancel := context.WithCancel(p.ctx)
+	defer cancel()
+	timer := p.owner.config.Clock.NewTimer(opportunity)
+	defer timer.Stop()
 	deadline := timer.C()
 	// Guard only the synchronous start call with a background watchdog. Once
 	// start returns, awaitAttemptAdmission arbitrates deadline vs Done directly
@@ -335,16 +378,32 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	attempt, err := start(child, binding)
 	stopStartWatchdog()
 	if child.Err() != nil {
+		if p.ctx.Err() == nil {
+			// The attempt spent its opportunity in start() (or returned right as
+			// the deadline watchdog fired); settle pre-start hints for a current
+			// generation so stale notices cannot bypass post-timeout retry waits.
+			activeGen := p.activeStartGeneration(startGeneration)
+			p.mu.Lock()
+			p.hints.settleStarted(preStartHints, activeGen, p.replacedGeneration)
+			p.mu.Unlock()
+		}
 		p.closeAttempt(attempt)
 		return Result{Cause: context.DeadlineExceeded, Stopped: p.ctx.Err() != nil}, attemptStarted
 	}
 	if err != nil || attempt == nil {
 		return Result{Cause: err}, attemptStarted
 	}
+	activeGen := p.activeStartGeneration(startGeneration)
 	p.mu.Lock()
 	p.binding = binding
+	p.activeGeneration = activeGen
+	// Settle hints already covered by this started attempt (same-generation
+	// localNetwork, plus pre-start remote/mapping hints captured before
+	// start()) so a subsequent failure does not skip backoff, mapping waits,
+	// or RefillWindow. Stale-generation attempts leave hints pending because
+	// admission entry interrupts them immediately.
+	p.hints.settleStarted(preStartHints, activeGen, p.replacedGeneration)
 	p.mu.Unlock()
-	p.resourceDemand(false)
 	var admittedLane session.LaneIdentity
 	var closeReason string
 	defer func() {
@@ -354,7 +413,8 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		p.binding = v2signal.Binding{}
 		p.lane = session.LaneIdentity{}
 		p.laneDone = nil
-		p.restartCause = nil
+		p.activeGeneration = 0
+		p.contentRestartLane = session.LaneIdentity{}
 		p.mu.Unlock()
 		if attempt != nil {
 			p.closeAttempt(attempt)
@@ -387,6 +447,13 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	return result, attemptAdmitted
 }
 
+func (p *Path) activeStartGeneration(startGeneration uint64) uint64 {
+	if leaseGeneration := p.resourceDemand(false); leaseGeneration > 0 {
+		return leaseGeneration
+	}
+	return startGeneration
+}
+
 func (p *Path) awaitAttemptAdmission(
 	attempt Attempt,
 	cancel context.CancelFunc,
@@ -394,13 +461,19 @@ func (p *Path) awaitAttemptAdmission(
 	stopTimer func(),
 	settle func(),
 ) (session.LaneIdentity, Result, bool) {
+	// Check before entering select so a newer generation or retirement that
+	// arrived before or during start() still interrupts even when p.wake was
+	// already drained.
+	if interrupted, _, _, ok := p.activeInterruption(); ok {
+		return session.LaneIdentity{}, interrupted, false
+	}
 	done := attempt.Done()
 	for {
 		select {
 		case <-p.ctx.Done():
 			return session.LaneIdentity{}, Result{Stopped: true}, false
 		case <-p.wake:
-			if interrupted, ok := p.consumeAdmissionInterruption(); ok {
+			if interrupted, _, _, ok := p.activeInterruption(); ok {
 				return session.LaneIdentity{}, interrupted, false
 			}
 		case <-deadline:
@@ -413,7 +486,7 @@ func (p *Path) awaitAttemptAdmission(
 				// Re-check path liveness when <-done wins a select race against
 				// owner shutdown, retirement, or network replacement so executeStart's
 				// defer detaches the lane without publishing Ready or direct_path_admitted.
-				if interrupted, ok := p.consumeAdmissionInterruption(); ok {
+				if interrupted, _, _, ok := p.activeInterruption(); ok {
 					return session.LaneIdentity{}, interrupted, false
 				}
 				stopTimer()
@@ -425,24 +498,27 @@ func (p *Path) awaitAttemptAdmission(
 	}
 }
 
-func (p *Path) consumeAdmissionInterruption() (Result, bool) {
+func (p *Path) activeInterruption() (Result, string, Demand, bool) {
 	p.mu.Lock()
 	demand := p.demand
 	retired := p.retired
-	cause := p.restartCause
-	p.restartCause = nil
+	networkReplaced := p.replacedGeneration > p.activeGeneration
+	contentStalled := p.lane.ID != 0 && p.contentRestartLane == p.lane
 	p.mu.Unlock()
 	if p.ctx.Err() != nil || demand == NoDemand {
-		return Result{Stopped: true}, true
+		return Result{Stopped: true}, directReasonOwnerClosed, demand, true
 	}
 	// Check Native.Retired outside p.mu to match stopReason's lock ordering.
-	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
-		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, true
+	if retired || p.nativeRetired() {
+		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, directReasonPathRetired, demand, true
 	}
-	if cause != nil {
-		return Result{Cause: cause}, true
+	if networkReplaced {
+		return Result{Cause: errNetworkGenerationReplaced}, directReasonNetworkChanged, demand, true
 	}
-	return Result{}, false
+	if contentStalled {
+		return Result{Cause: errContentRouteExhausted}, directReasonContentStalled, demand, true
+	}
+	return Result{}, "", demand, false
 }
 
 func (p *Path) superviseAdmittedLane(
@@ -512,17 +588,13 @@ func (p *Path) beginLaneSupervision(
 }
 
 func (p *Path) handleSupervisionWake(retention *Timer, retainUntil *<-chan time.Time) (Result, string, bool) {
-	if cause := p.consumeRestart(); cause != nil {
-		return Result{Cause: cause}, p.directRestartReason(cause), true
+	result, closeReason, demand, interrupted := p.activeInterruption()
+	if interrupted {
+		return result, closeReason, true
 	}
-	switch p.currentDemand() {
-	case NoDemand:
-		return Result{Stopped: true}, directReasonOwnerClosed, true
-	case ContentDemand:
-		if *retention != nil {
-			(*retention).Stop()
-			*retainUntil = nil
-		}
+	if demand == ContentDemand && *retention != nil {
+		(*retention).Stop()
+		*retainUntil = nil
 	}
 	return Result{}, "", false
 }

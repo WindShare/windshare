@@ -131,7 +131,7 @@ func TestProcessQueueUsesWaveTimeAndPreservesCompleteNativeCheckingOpportunity(t
 	}
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	ctx := t.Context()
-	path := &Path{owner: owner, ctx: ctx}
+	path := &Path{owner: owner, ctx: ctx, demand: ContentDemand}
 	var activeUsed time.Duration
 	started := make(chan struct{})
 	path.config.Prepare = func(ctx context.Context, binding v2signal.Binding, queueWait time.Duration) (PreparedStarter, error) {

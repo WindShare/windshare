@@ -245,19 +245,24 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 
 	t.Run("network changed and path retired", func(t *testing.T) {
 		for _, tc := range []struct {
-			name   string
-			change nativepeer.Change
-			want   string
+			name      string
+			change    nativepeer.Change
+			want      string
+			wantScope protocolsession.PeerFailureRecoveryScope
+			wantCause error
 		}{
 			{
-				name:   "network generation replaced",
-				change: nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
-				want:   directReasonNetworkChanged,
+				name:      "network generation replaced",
+				change:    nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+				want:      directReasonNetworkChanged,
+				wantCause: errNetworkGenerationReplaced,
 			},
 			{
-				name:   "path retired",
-				change: nativepeer.Change{Retired: true},
-				want:   directReasonPathRetired,
+				name:      "path retired",
+				change:    nativepeer.Change{Retired: true},
+				want:      directReasonPathRetired,
+				wantScope: protocolsession.PeerFailurePathTerminal,
+				wantCause: ErrPathTerminal,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -296,6 +301,10 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 					path.handleNativeChange(t.Context(), tc.change)
 					<-path.Done()
 
+					result := path.Result()
+					if result.Stopped || result.Scope != tc.wantScope || !errors.Is(result.Cause, tc.wantCause) {
+						t.Fatalf("%s result = %+v, want stopped=false scope=%q cause=%v", tc.name, result, tc.wantScope, tc.wantCause)
+					}
 					records := collectDirectTraceRecords(stream)
 					if len(records) != 2 ||
 						records[1].Name() != directEventClosed ||
@@ -303,6 +312,45 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 						t.Fatalf("%s traces = %+v, want close reason %q", tc.name, records, tc.want)
 					}
 				})
+			})
+		}
+	})
+
+	t.Run("owner demand clear takes precedence over supervision restart and retirement", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			change nativepeer.Change
+		}{
+			{
+				name:   "network generation replaced",
+				change: nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+			},
+			{
+				name:   "path retired",
+				change: nativepeer.Change{Retired: true},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				path := &Path{
+					ctx:               ctx,
+					cancel:            cancel,
+					demand:            ContentDemand,
+					networkGeneration: 1,
+					wake:              make(chan struct{}, 1),
+				}
+				path.handleNativeChange(ctx, tc.change)
+				if err := path.SetDemand(NoDemand); err != nil {
+					t.Fatal(err)
+				}
+				var retention Timer
+				var retainUntil <-chan time.Time
+				result, reason, done := path.handleSupervisionWake(&retention, &retainUntil)
+				if !done || !result.Stopped || result.Scope != "" || result.Cause != nil || reason != directReasonOwnerClosed {
+					t.Fatalf("handleSupervisionWake = (%+v, %q, %v), want (Stopped, %q, true)",
+						result, reason, done, directReasonOwnerClosed)
+				}
 			})
 		}
 	})
