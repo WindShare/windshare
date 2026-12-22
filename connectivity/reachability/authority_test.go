@@ -371,3 +371,99 @@ func TestReconcileReportsLeaseReadyFactsIncrementally(t *testing.T) {
 	default:
 	}
 }
+
+func TestWithdrawStartsGraceWindowImmediately(t *testing.T) {
+	t.Run("single reconcile after grace revokes without pre-grace pass", func(t *testing.T) {
+		now := time.Unix(1000, 0)
+		g := &fakeGateway{}
+		a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}})
+		defer a.Close(t.Context())
+
+		d := testDemand(now)
+		if err := a.SetDemand(d); err != nil {
+			t.Fatal(err)
+		}
+		a.Reconcile(t.Context(), nil)
+		now = now.Add(DefaultHeadStart)
+		a.Reconcile(t.Context(), nil)
+		if g.creates != 1 || len(a.Facts()) != 1 {
+			t.Fatalf("expected active lease before withdraw: creates=%d facts=%v", g.creates, a.Facts())
+		}
+
+		a.Withdraw(d.ID)
+		now = now.Add(DefaultGrace - time.Nanosecond)
+		a.Reconcile(t.Context(), nil)
+		if g.deletes != 0 {
+			t.Fatalf("lease revoked before grace elapsed: deletes=%d", g.deletes)
+		}
+
+		now = now.Add(time.Nanosecond)
+		a.Reconcile(t.Context(), nil)
+		if g.deletes != 1 {
+			t.Fatalf("lease not revoked at grace deadline: deletes=%d", g.deletes)
+		}
+	})
+
+	t.Run("resumed demand resets grace window without intervening reconcile", func(t *testing.T) {
+		now := time.Unix(1000, 0)
+		g := &fakeGateway{}
+		a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}})
+		defer a.Close(t.Context())
+
+		d := testDemand(now)
+		if err := a.SetDemand(d); err != nil {
+			t.Fatal(err)
+		}
+		a.Reconcile(t.Context(), nil)
+		now = now.Add(DefaultHeadStart)
+		a.Reconcile(t.Context(), nil)
+
+		a.Withdraw(d.ID)
+		now = now.Add(DefaultGrace - time.Second)
+		d.Until = now.Add(time.Minute)
+		if err := a.SetDemand(d); err != nil {
+			t.Fatal(err)
+		}
+		// Second withdrawal must start a fresh full grace period rather than
+		// inheriting the stale deadline from the first withdrawal.
+		a.Withdraw(d.ID)
+		now = now.Add(DefaultGrace - time.Nanosecond)
+		a.Reconcile(t.Context(), nil)
+		if g.deletes != 0 {
+			t.Fatalf("lease revoked using stale grace deadline: deletes=%d", g.deletes)
+		}
+
+		now = now.Add(time.Nanosecond)
+		a.Reconcile(t.Context(), nil)
+		if g.deletes != 1 {
+			t.Fatalf("lease not revoked at refreshed grace deadline: deletes=%d", g.deletes)
+		}
+	})
+
+	t.Run("unretained direct admission starts grace window immediately", func(t *testing.T) {
+		now := time.Unix(1000, 0)
+		g := &fakeGateway{}
+		a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}})
+		defer a.Close(t.Context())
+
+		d := testDemand(now)
+		if err := a.SetDemand(d); err != nil {
+			t.Fatal(err)
+		}
+		a.Reconcile(t.Context(), nil)
+		now = now.Add(DefaultHeadStart)
+		a.Reconcile(t.Context(), nil)
+
+		d.Direct = true
+		d.RetainLease = false
+		d.Until = now.Add(time.Minute)
+		if err := a.SetDemand(d); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(DefaultGrace)
+		a.Reconcile(t.Context(), nil)
+		if g.deletes != 1 {
+			t.Fatalf("unretained direct lease not revoked at grace deadline: deletes=%d", g.deletes)
+		}
+	})
+}

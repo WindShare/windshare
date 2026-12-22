@@ -111,6 +111,7 @@ type pathResources struct {
 type NativePeerConnectivity struct {
 	mu                    sync.Mutex
 	cleanup               sync.WaitGroup
+	graceCleanup          graceCleanupScope
 	operations            sync.WaitGroup
 	maintWG               sync.WaitGroup
 	maintainers           int
@@ -265,6 +266,12 @@ func (n *NativePeerConnectivity) refreshNetwork(ctx context.Context) error {
 // true only when an established generation transitions to a newer one so
 // maintenance callers reconcile active paths without duplicating baseline setup.
 func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) bool {
+	var cancelGrace context.CancelFunc
+	defer func() {
+		if cancelGrace != nil {
+			cancelGrace()
+		}
+	}()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed || snapshot.GenerationID() <= n.lastObservation {
@@ -286,9 +293,10 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 		previousAuthority := n.config.Reachability
 		gateways := n.config.Discovery.Gateways(snapshot, n.observeReachability)
 		n.config.Reachability = reachability.New(reachability.Config{Now: n.config.Now, Gateways: gateways, Observe: n.observeReachability})
+		cancelGrace = n.graceCleanup.takeCancel()
 		if previousAuthority != nil {
 			previousAuthority.Retire(previous)
-			n.scheduleCleanupLocked(previousAuthority, true)
+			n.scheduleRetiredAuthorityCloseLocked(previousAuthority)
 		}
 	}
 	if previous != 0 {
@@ -464,13 +472,17 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *p
 }
 
 func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) {
-	// A lease can be advertised before the whole gateway pass settles.
-	if !n.closed && (path.permissions.any() || n.hasMappingLocked(path)) {
-		n.scheduleCleanupLocked(n.config.Reachability, false)
-	}
+	// A lease can be advertised before the whole gateway pass settles. Check
+	// mapping presence before withdrawing demand (Facts filters by live demand),
+	// then withdraw before arming the grace timer so the timer cannot fire ahead
+	// of the authority's recorded grace deadline.
+	scheduleGrace := !n.closed && (path.permissions.any() || n.hasMappingLocked(path))
 	if path.lease != nil {
 		n.withdrawReachabilityLocked(key, path)
 		_ = path.lease.Close()
 	}
 	path.lease = nil
+	if scheduleGrace {
+		n.scheduleGraceReconcileLocked()
+	}
 }

@@ -39,29 +39,75 @@ func (n *NativePeerConnectivity) SetAdmitted(session [16]byte, pathID v2signal.P
 	n.refreshDemandLocked(key, path)
 }
 
-// Cleanup owns no socket reference and runs for at most the mapping grace plus
-// one bounded gateway pass. Intent Close joins it before returning.
-func (n *NativePeerConnectivity) scheduleCleanupLocked(authority *reachability.Authority, retired bool) {
+// graceCleanupScope owns the cancellation scope for delayed grace-period
+// reconciliation timers belonging to the active reachability.Authority.
+// Reset via takeCancel whenever n.config.Reachability is replaced in
+// applySnapshot or closed in Close. Methods require NativePeerConnectivity.mu;
+// returned CancelFuncs must be invoked after releasing the lock.
+type graceCleanupScope struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (s *graceCleanupScope) context() context.Context {
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+	}
+	return s.ctx
+}
+
+func (s *graceCleanupScope) takeCancel() context.CancelFunc {
+	cancel := s.cancel
+	s.ctx = nil
+	s.cancel = nil
+	return cancel
+}
+
+// scheduleGraceReconcileLocked schedules one delayed reconciliation pass for
+// the current authority after its grace window so a closed path's lease remains
+// briefly reusable and is still revoked if maintenance stops. The timer is
+// canceled once its authority is retired or Close takes over direct revocation.
+func (n *NativePeerConnectivity) scheduleGraceReconcileLocked() {
+	authority := n.config.Reachability
 	if authority == nil {
 		return
 	}
+	parent := n.graceCleanup.context()
+	grace := authority.Grace()
+	timeout := grace + authority.OperationTimeout()
 	n.cleanup.Go(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), reachability.DefaultGrace+reachability.DefaultOperationTimeout)
-		defer cancel()
-		if retired {
-			authority.Close(ctx)
+		if parent.Err() != nil {
 			return
 		}
-		timer := time.NewTimer(reachability.DefaultGrace)
+		ctx, cancel := context.WithTimeout(parent, timeout)
+		defer cancel()
+		timer := time.NewTimer(grace)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
 			if authority.Reconcile(ctx, n.mappingAvailable).FallbackPending && ctx.Err() == nil {
 				n.wakeMaintenance()
 			}
 		}
+	})
+}
+
+// scheduleRetiredAuthorityCloseLocked revokes leases owned by a superseded
+// authority in one bounded pass without waiting for any mapping grace period.
+func (n *NativePeerConnectivity) scheduleRetiredAuthorityCloseLocked(authority *reachability.Authority) {
+	if authority == nil {
+		return
+	}
+	timeout := authority.OperationTimeout()
+	n.cleanup.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		authority.Close(ctx)
 	})
 }
 func (n *NativePeerConnectivity) Close(ctx context.Context) error {
@@ -77,6 +123,7 @@ func (n *NativePeerConnectivity) Close(ctx context.Context) error {
 	cancelMaint := n.maintCancel
 	n.maintCancel = nil
 	n.maintDone = nil
+	cancelGrace := n.graceCleanup.takeCancel()
 	var paths []pathKey
 	for key := range n.paths {
 		paths = append(paths, key)
@@ -85,6 +132,9 @@ func (n *NativePeerConnectivity) Close(ctx context.Context) error {
 	n.mu.Unlock()
 	if cancelMaint != nil {
 		cancelMaint()
+	}
+	if cancelGrace != nil {
+		cancelGrace()
 	}
 	n.maintWG.Wait()
 	for _, key := range paths {

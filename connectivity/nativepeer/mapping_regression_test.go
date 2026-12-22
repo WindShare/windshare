@@ -4,7 +4,10 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
@@ -316,4 +319,206 @@ func (g *staggeredDualStackGateway) Create(ctx context.Context, req reachability
 
 func (g *staggeredDualStackGateway) Renew(ctx context.Context, req reachability.Request, _ reachability.Lease) reachability.LeaseResult {
 	return g.Create(ctx, req)
+}
+
+// synctestPacketConn and synctestListener block durably on closed channels so
+// pion UDPMuxDefault and passiveTCPMux workers participate in synctest bubbles
+// without OS netpoll I/O stalling fake-clock advancement.
+type synctestPacketConn struct {
+	addr   *net.UDPAddr
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *synctestPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.closed
+	return 0, nil, net.ErrClosed
+}
+func (c *synctestPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c *synctestPacketConn) Close() error                              { c.once.Do(func() { close(c.closed) }); return nil }
+func (c *synctestPacketConn) LocalAddr() net.Addr                       { return c.addr }
+func (c *synctestPacketConn) SetDeadline(time.Time) error               { return nil }
+func (c *synctestPacketConn) SetReadDeadline(time.Time) error           { return nil }
+func (c *synctestPacketConn) SetWriteDeadline(time.Time) error          { return nil }
+
+type synctestListener struct {
+	addr   *net.TCPAddr
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *synctestListener) Accept() (net.Conn, error) {
+	<-l.closed
+	return nil, net.ErrClosed
+}
+func (l *synctestListener) Close() error   { l.once.Do(func() { close(l.closed) }); return nil }
+func (l *synctestListener) Addr() net.Addr { return l.addr }
+
+func synctestSocketAuthority(t *testing.T) *socketauthority.Authority {
+	t.Helper()
+	var nextPort atomic.Uint32
+	nextPort.Store(40000)
+	sockets := socketauthority.New(socketauthority.Config{
+		ListenPacket: func(_, address string) (net.PacketConn, error) {
+			requested, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return nil, err
+			}
+			port := uint16(nextPort.Add(1))
+			return &synctestPacketConn{
+				addr:   net.UDPAddrFromAddrPort(netip.AddrPortFrom(requested.Addr().Unmap(), port)),
+				closed: make(chan struct{}),
+			}, nil
+		},
+		ListenTCP: func(_, address string) (net.Listener, error) {
+			requested, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return nil, err
+			}
+			port := uint16(nextPort.Add(1))
+			return &synctestListener{
+				addr:   net.TCPAddrFromAddrPort(netip.AddrPortFrom(requested.Addr().Unmap(), port)),
+				closed: make(chan struct{}),
+			}, nil
+		},
+	})
+	t.Cleanup(func() { _ = sockets.Close() })
+	return sockets
+}
+
+func setupMappedPathForCloseTest(t *testing.T, gw reachability.Gateway, grace time.Duration) (*harness, AttemptRequest) {
+	t.Helper()
+	h := newHarness(t)
+	h.native.config.Sockets = synctestSocketAuthority(t)
+	h.native.config.Now = time.Now
+	h.native.config.Reachability = reachability.New(reachability.Config{
+		Now:      time.Now,
+		Grace:    grace,
+		Gateways: []reachability.Gateway{gw},
+	})
+	req := request(1)
+	if _, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.native.NewPeerConnection(context.Background(), req)
+	h.native.Maintain(context.Background())
+	time.Sleep(reachability.DefaultHeadStart + time.Second)
+	h.native.Maintain(context.Background())
+	if got := len(h.native.config.Reachability.Facts()); got != 2 {
+		t.Fatalf("active mapping facts = %d, want 2 (UDP+TCP)", got)
+	}
+	return h, req
+}
+
+func TestCloseCancelsGraceCleanupAfterMappedPathClose(t *testing.T) {
+	const wantDeletes = 2
+
+	t.Run("ClosePath then Close(Background)", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			gw := &mappedGateway{}
+			h, req := setupMappedPathForCloseTest(t, gw, reachability.DefaultGrace)
+			h.native.ClosePath(req.ProtocolSessionID, req.Binding.PeerPathID)
+
+			start := time.Now()
+			err := h.native.Close(context.Background())
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+			if got := gw.deletes.Load(); got != wantDeletes {
+				t.Fatalf("Close deletes = %d, want %d", got, wantDeletes)
+			}
+			if elapsed != 0 {
+				t.Fatalf("Close blocked for %v waiting on obsolete grace-period cleanup timer", elapsed)
+			}
+		})
+	})
+
+	t.Run("ClosePath then Close(Canceled)", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			gw := &mappedGateway{}
+			h, req := setupMappedPathForCloseTest(t, gw, reachability.DefaultGrace)
+			h.native.ClosePath(req.ProtocolSessionID, req.Binding.PeerPathID)
+
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			start := time.Now()
+			err := h.native.Close(canceled)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("Close(canceled) returned error: %v", err)
+			}
+			if got := gw.deletes.Load(); got != wantDeletes {
+				t.Fatalf("Close(canceled) deletes = %d, want %d", got, wantDeletes)
+			}
+			if elapsed != 0 {
+				t.Fatalf("Close(canceled) blocked for %v waiting on obsolete grace-period cleanup timer", elapsed)
+			}
+		})
+	})
+
+	t.Run("ClosePath then RetireAuthority then Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			gw := &mappedGateway{}
+			h, req := setupMappedPathForCloseTest(t, gw, reachability.DefaultGrace)
+			h.native.automaticReachability = true
+			h.native.ClosePath(req.ProtocolSessionID, req.Binding.PeerPathID)
+
+			// Advance network generation so applySnapshot retires the previous authority.
+			start := time.Now()
+			h.monitor.state.ResumeSequence++
+			h.native.Maintain(context.Background())
+			// Join cleanup before Close so this verifies applySnapshot itself
+			// canceled the obsolete grace timer and revoked the retired authority.
+			h.native.cleanup.Wait()
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("retiring authority blocked cleanup for %v waiting on obsolete grace timer", elapsed)
+			}
+			if got := gw.deletes.Load(); got != wantDeletes {
+				t.Fatalf("retired authority deletes = %d, want %d", got, wantDeletes)
+			}
+
+			closeStart := time.Now()
+			if err := h.native.Close(context.Background()); err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+			if elapsed := time.Since(closeStart); elapsed != 0 {
+				t.Fatalf("Close blocked for %v after retired authority cleanup", elapsed)
+			}
+			if got := gw.deletes.Load(); got != wantDeletes {
+				t.Fatalf("Close double-revoked retired authority leases: deletes = %d, want %d", got, wantDeletes)
+			}
+		})
+	})
+
+	t.Run("ClosePath without Close revokes after configured grace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const customGrace = reachability.DefaultGrace + 2*time.Second
+			gw := &mappedGateway{}
+			h, req := setupMappedPathForCloseTest(t, gw, customGrace)
+			h.native.ClosePath(req.ProtocolSessionID, req.Binding.PeerPathID)
+			synctest.Wait()
+			if got := gw.deletes.Load(); got != 0 {
+				t.Fatalf("mapping revoked immediately on ClosePath: deletes=%d", got)
+			}
+
+			time.Sleep(customGrace - time.Nanosecond)
+			synctest.Wait()
+			if got := gw.deletes.Load(); got != 0 {
+				t.Fatalf("mapping revoked before configured grace elapsed: deletes=%d", got)
+			}
+
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if got := gw.deletes.Load(); got != wantDeletes {
+				t.Fatalf("grace-period cleanup deletes = %d, want %d", got, wantDeletes)
+			}
+			if err := h.native.Close(context.Background()); err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+			if got := gw.deletes.Load(); got != wantDeletes {
+				t.Fatalf("Close double-revoked already cleaned leases: deletes=%d, want %d", got, wantDeletes)
+			}
+		})
+	})
 }
