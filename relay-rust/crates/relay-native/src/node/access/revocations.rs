@@ -38,7 +38,11 @@ impl State {
     fn resident_tickets(&self, durable: Inventory) -> impl Iterator<Item = Key> + '_ {
         durable
             .into_values()
-            .chain(self.residents.values().map(|resident| resident.attribution))
+            .chain(
+                self.residents
+                    .values()
+                    .map(super::residency::Resident::attribution),
+            )
             .filter_map(|attribution| self.ticket_key(attribution))
     }
 }
@@ -81,7 +85,7 @@ impl Service {
         let affected = !page.credentials.is_empty()
             && state.residents.values().any(|resident| {
                 state
-                    .ticket_key(resident.attribution)
+                    .ticket_key(resident.attribution())
                     .is_some_and(|(actual, id)| {
                         actual == issuer && page.credentials.contains_key(&id)
                     })

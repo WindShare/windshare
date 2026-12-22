@@ -380,6 +380,16 @@ async fn with_access_actor_seeds(
 
 impl AccessHarness {
     async fn connect(&self, id: u64, bearer: Option<&str>, fixture: &Fixture) -> Writer {
+        self.connect_from(id, LOCAL_SOURCE, bearer, fixture).await
+    }
+
+    async fn connect_from(
+        &self,
+        id: u64,
+        source: std::net::IpAddr,
+        bearer: Option<&str>,
+        fixture: &Fixture,
+    ) -> Writer {
         let now = UnixMillis(self.now.load(std::sync::atomic::Ordering::Acquire));
         let share = fixture.identity().share;
         let mut bearer = bearer.map(Bearer::new);
@@ -389,7 +399,7 @@ impl AccessHarness {
             .control_tier(share, bearer.as_mut(), now.0 / 1000);
         let admission = self
             .capacity
-            .accept(LOCAL_SOURCE, share, reference(id), now, tier)
+            .accept(source, share, reference(id), now, tier)
             .unwrap();
         if let Some(bearer) = bearer {
             admission.set_bearer(bearer);
@@ -421,9 +431,20 @@ impl AccessHarness {
     }
 
     async fn start_resume(&self, id: u64, bearer: Option<&str>, fixture: &Fixture) -> Writer {
+        self.start_resume_from(id, LOCAL_SOURCE, bearer, fixture)
+            .await
+    }
+
+    async fn start_resume_from(
+        &self,
+        id: u64,
+        source: std::net::IpAddr,
+        bearer: Option<&str>,
+        fixture: &Fixture,
+    ) -> Writer {
         self.now
             .store(resume_now(fixture), std::sync::atomic::Ordering::Release);
-        let writer = self.connect(id, bearer, fixture).await;
+        let writer = self.connect_from(id, source, bearer, fixture).await;
         self.send(id, fixture.bytes("resumeInitB64")).await;
         self.send(id, fixture.bytes("resumeCredentialB64")).await;
         writer

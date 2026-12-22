@@ -1,27 +1,51 @@
 //! Canonical IP source bucketing (IPv6 `/64` folding) and keyed HMAC-SHA256 digests.
 
-use alloc::{
-    format,
-    string::{String, ToString},
+use alloc::string::{String, ToString};
+use core::{
+    fmt,
+    net::{IpAddr, Ipv4Addr},
 };
-use core::net::IpAddr;
 use sha2::{Digest, Sha256};
 
 const HMAC_BLOCK_BYTES: usize = 64;
 
-/// Canonicalizes a client address into its rate-limit source bucket.
+/// Canonical rate-limit source bucket (exact IPv4 address or IPv6 `/64` prefix).
 ///
 /// IPv4-mapped IPv6 addresses are unwrapped to IPv4 so they never collapse into `::/64`.
 /// Native IPv6 addresses are folded to their `/64` network prefix so rotating host bits
 /// within a residential allocation shares one rate-limit bucket.
-pub fn bucket_ip(ip: IpAddr) -> String {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => {
-            let [a, b, c, d, ..] = v6.segments();
-            format!("{a:04x}:{b:04x}:{c:04x}:{d:04x}::/64")
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SourceBucket {
+    V4(Ipv4Addr),
+    V6Prefix([u16; 4]),
+}
+
+impl SourceBucket {
+    pub const fn from_ip(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => Self::V4(v4),
+            IpAddr::V6(v6) => {
+                let [a, b, c, d, ..] = v6.segments();
+                Self::V6Prefix([a, b, c, d])
+            }
         }
     }
+}
+
+impl fmt::Display for SourceBucket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::V4(v4) => fmt::Display::fmt(&v4, formatter),
+            Self::V6Prefix([a, b, c, d]) => {
+                write!(formatter, "{a:04x}:{b:04x}:{c:04x}:{d:04x}::/64")
+            }
+        }
+    }
+}
+
+/// Canonicalizes a client address into its rate-limit source bucket string.
+pub fn bucket_ip(ip: IpAddr) -> String {
+    SourceBucket::from_ip(ip).to_string()
 }
 
 /// Parses an edge source IP header (e.g. `CF-Connecting-IP`) into a canonical source bucket.

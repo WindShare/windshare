@@ -295,7 +295,7 @@ impl State {
     fn resident_attribution(&self, share: ShareId) -> Option<Attribution> {
         self.residents
             .get(&share)
-            .map(|resident| resident.attribution)
+            .map(super::residency::Resident::attribution)
     }
 
     fn known_control_tier(&self, share: ShareId, bearer: Option<&Bearer>) -> Option<CapacityTier> {

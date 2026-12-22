@@ -171,7 +171,9 @@ impl Service {
     ) -> ReportedStatus {
         let state = self.read();
         for (&share, resident) in &state.residents {
-            durable.entry(share).or_insert(resident.attribution);
+            durable
+                .entry(share)
+                .or_insert_with(|| resident.attribution());
         }
         let applied_policy_version = state
             .authorities

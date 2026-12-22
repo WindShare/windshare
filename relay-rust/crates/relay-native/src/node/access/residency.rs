@@ -1,17 +1,64 @@
 use super::{Attribution, Refusal, RefusalReason, Service, ShareId, State};
 use crate::connection::CapacityTier;
-use std::net::IpAddr;
-use windshare_relay_access::source::bucket_ip;
+use std::{
+    net::IpAddr,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use windshare_relay_access::source::SourceBucket;
 use windshare_relay_core::access::RegistrationDecision;
 
 // Leave room for other networks while accommodating many senders behind one NAT.
 const ANONYMOUS_SOURCE_DIVISOR: usize = 4;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResidentOwner {
+    Attributed(Attribution),
+    // The original sender's bucket outlives its socket but never goes to disk;
+    // restored anonymous shares remain unbound until a proven sender resume.
+    Anonymous(Option<SourceBucket>),
+}
+
+impl ResidentOwner {
+    const fn attribution(self) -> Attribution {
+        match self {
+            Self::Attributed(attribution) => attribution,
+            Self::Anonymous(_) => Attribution::Anonymous,
+        }
+    }
+
+    const fn from_restored(attribution: Attribution) -> Self {
+        match attribution {
+            Attribution::Anonymous => Self::Anonymous(None),
+            other => Self::Attributed(other),
+        }
+    }
+
+    const fn anonymous_bucket(self) -> Option<SourceBucket> {
+        match self {
+            Self::Anonymous(bucket) => bucket,
+            Self::Attributed(_) => None,
+        }
+    }
+
+    const fn source_bound(self) -> bool {
+        !matches!(self, Self::Anonymous(None))
+    }
+}
+
 pub(super) struct Resident {
-    pub(super) attribution: Attribution,
+    owner: ResidentOwner,
     references: usize,
-    // The original sender's bucket outlives its socket but never goes to disk.
-    anonymous_source: Option<String>,
+}
+
+impl Resident {
+    pub(super) const fn attribution(&self) -> Attribution {
+        self.owner.attribution()
+    }
+}
+
+struct AdmitFailure {
+    refusal: Refusal,
+    source_limit: Option<(SourceBucket, usize)>,
 }
 
 /// A resident share owns its slot across receiver joins and sender reconnects.
@@ -19,6 +66,8 @@ pub struct Residency {
     access: Service,
     share: ShareId,
     attribution: Attribution,
+    // Fresh reserves and attributed shares need no write-lock update on REGISTERED.
+    source_bound: AtomicBool,
 }
 
 impl Residency {
@@ -31,18 +80,34 @@ impl Residency {
     }
 
     pub(crate) fn sender_registered(&self, source: IpAddr) {
-        if self.attribution != Attribution::Anonymous {
+        if self.source_bound.load(Ordering::Acquire) {
             return;
         }
         // A restored share has no source until a sender proves ownership. Never
         // refuse its resume or move a live charge when the sender changes networks.
-        self.access
-            .write()
+        let bucket = SourceBucket::from_ip(source);
+        let mut state = self.access.write();
+        let bound_now = if let ResidentOwner::Anonymous(slot @ None) = &mut state
             .residents
             .get_mut(&self.share)
             .expect("resident lease")
-            .anonymous_source
-            .get_or_insert_with(|| bucket_ip(source));
+            .owner
+        {
+            *slot = Some(bucket);
+            true
+        } else {
+            false
+        };
+        drop(state);
+        self.source_bound.store(true, Ordering::Release);
+        if bound_now {
+            tracing::debug!(
+                event = "restored_anonymous_share_source_bound",
+                share = ?self.share,
+                %source,
+                %bucket,
+            );
+        }
     }
 }
 
@@ -65,20 +130,21 @@ impl Service {
         attribution: Attribution,
     ) -> Result<Residency, RegistrationDecision> {
         let mut state = self.write();
-        let entry = state.residents.entry(share).or_insert(Resident {
-            attribution,
+        let entry = state.residents.entry(share).or_insert_with(|| Resident {
+            owner: ResidentOwner::from_restored(attribution),
             references: 0,
-            anonymous_source: None,
         });
-        if entry.attribution != attribution {
+        if entry.attribution() != attribution {
             return Err(RegistrationDecision::Denied);
         }
         entry.references += 1;
+        let source_bound = entry.owner.source_bound();
         drop(state);
         Ok(Residency {
             access: self.clone(),
             share,
             attribution,
+            source_bound: AtomicBool::new(source_bound),
         })
     }
 
@@ -95,20 +161,40 @@ impl Service {
         if let Some(reason) = state.denial_reason(share, attribution) {
             return Err(Refusal::denied(reason));
         }
-        if let Some(existing) = state.residents.get_mut(&share) {
-            if existing.attribution != attribution {
+        let source_bound = if let Some(existing) = state.residents.get_mut(&share) {
+            if existing.attribution() != attribution {
                 return Err(Refusal::denied(RefusalReason::AttributionMismatch));
             }
             existing.references += 1;
+            existing.owner.source_bound()
         } else {
-            let resident = state.admit_new_resident(share, attribution, source)?;
-            state.residents.insert(share, resident);
-        }
+            match state.admit_new_resident(share, attribution, source) {
+                Ok(resident) => {
+                    let bound = resident.owner.source_bound();
+                    state.residents.insert(share, resident);
+                    bound
+                }
+                Err(failure) => {
+                    drop(state);
+                    if let Some((bucket, limit)) = failure.source_limit {
+                        tracing::debug!(
+                            event = "anonymous_source_share_limit_reached",
+                            ?share,
+                            %source,
+                            %bucket,
+                            limit,
+                        );
+                    }
+                    return Err(failure.refusal);
+                }
+            }
+        };
         drop(state);
         Ok(Residency {
             access: self.clone(),
             share,
             attribution,
+            source_bound: AtomicBool::new(source_bound),
         })
     }
 }
@@ -136,38 +222,44 @@ impl State {
         share: ShareId,
         attribution: Attribution,
         source: IpAddr,
-    ) -> Result<Resident, Refusal> {
+    ) -> Result<Resident, AdmitFailure> {
         let tier = self.tier_for(attribution);
         if tier == CapacityTier::Standard {
             let principal = attribution.principal(*share.as_bytes());
             if self.at_resident_limit(self.policy.shares_per_principal, |id, resident| {
-                resident.attribution.principal(*id.as_bytes()) == principal
+                resident.attribution().principal(*id.as_bytes()) == principal
             }) {
-                return Err(Refusal::unavailable(RefusalReason::PrincipalShareLimit));
+                return Err(AdmitFailure {
+                    refusal: Refusal::unavailable(RefusalReason::PrincipalShareLimit),
+                    source_limit: None,
+                });
             }
         }
         let capacity = self.share_limit(tier);
         if self.residents.len() >= capacity {
-            return Err(Refusal::unavailable(RefusalReason::ResidentShareCapacity));
+            return Err(AdmitFailure {
+                refusal: Refusal::unavailable(RefusalReason::ResidentShareCapacity),
+                source_limit: None,
+            });
         }
-        let anonymous_source = if tier == CapacityTier::Anonymous {
-            let bucket = bucket_ip(source);
+        let owner = if attribution == Attribution::Anonymous {
+            let bucket = SourceBucket::from_ip(source);
             let limit = capacity.div_ceil(ANONYMOUS_SOURCE_DIVISOR);
             if self.at_resident_limit(limit, |_, resident| {
-                resident.anonymous_source.as_ref() == Some(&bucket)
+                resident.owner.anonymous_bucket() == Some(bucket)
             }) {
-                return Err(Refusal::unavailable(
-                    RefusalReason::AnonymousSourceShareLimit,
-                ));
+                return Err(AdmitFailure {
+                    refusal: Refusal::unavailable(RefusalReason::AnonymousSourceShareLimit),
+                    source_limit: Some((bucket, limit)),
+                });
             }
-            Some(bucket)
+            ResidentOwner::Anonymous(Some(bucket))
         } else {
-            None
+            ResidentOwner::Attributed(attribution)
         };
         Ok(Resident {
-            attribution,
+            owner,
             references: 1,
-            anonymous_source,
         })
     }
 }
