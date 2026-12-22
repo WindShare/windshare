@@ -459,9 +459,6 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 			time.Sleep(time.Second)
 			synctest.Wait()
 			firstGen2 := receive(t, attempts)
-			if path.deferred == nil {
-				t.Fatal("first real Start after Attempt 1 Prepare failure stole p.deferred")
-			}
 			_ = firstGen2.Close()
 
 			// The final attempt of gen 2 must still wait MappingOpportunityDelay from
@@ -494,8 +491,8 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Sub-check A: rotateLocalWave before any wave opportunity ran binds
-		// replacedWatermark silently without emitting direct_wave_restarted.
+		// Sub-check A: a brand-new wave superseded before any attempt launches
+		// rotates silently to gen 2 without emitting direct_wave_restarted.
 		ownerA, err := newTestPeerSet(t, Config{Clock: clock})
 		if err != nil {
 			t.Fatal(err)
@@ -509,14 +506,17 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 			wake:            make(chan struct{}, 1),
 			resourceChanges: make(chan struct{}, 1),
 		}
-		preWave := recoveryWave{started: clock.Now()}
+		preWave := prePath.beginWave(false)
 		prePath.handleNativeChange(t.Context(), nativepeer.Change{
 			LocalNetworkChanged: true,
 			NetworkGenerationID: 2,
 		})
-		prePath.rotateLocalWave(&preWave)
-		if preWave.replacedWatermark != 2 {
-			t.Fatalf("pre-wave replacedWatermark = %d, want 2", preWave.replacedWatermark)
+		if outcome := prePath.runWave(preWave); outcome.kind != waveNetworkChanged || outcome.emitRestart {
+			t.Fatalf("pre-wave runWave outcome = %+v, want waveNetworkChanged without restart trace", outcome)
+		}
+		nextPreWave := prePath.beginWave(false)
+		if nextPreWave.generation != 2 {
+			t.Fatalf("pre-wave replacement generation = %d, want 2", nextPreWave.generation)
 		}
 
 		// Sub-check B: Attempt 1 switching to gen 2 during Prepare must neither
@@ -673,67 +673,78 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("synchronous Start failure records attemptStartFailed with factual lease generation", func(t *testing.T) {
-		clock := newClock()
-		sessionID := protocolsession.ProtocolSessionID{64}
-		pathID := v2signal.PeerPathID{64}
-		source := &mutableNetworkSource{
-			state: networkstate.State{
-				Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.0.2.1"), InterfaceIndex: 1}},
-			},
-		}
-		native := newTestNative(t, nativepeer.Config{
-			Monitor:      networkstate.NewMonitor(source, time.Nanosecond),
-			Now:          clock.Now,
-			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
-			Connect: func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
-				return nil, errors.New("capture")
-			},
-		})
-		defer native.Close(context.Background())
+	t.Run("Attempt 1 Prepare failure during switch emits no bogus restart and stale-gen Start failure rotates immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stream, err := diag.NewStream(8, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, err := newTestPeerSet(t, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepareBlocked := make(chan struct{})
+			releasePrepare := make(chan struct{})
+			attempts := make(chan *fakeAttempt, 4)
+			calls := 0
+			var path *Path
+			path, err = owner.Open(t.Context(), PathConfig{
+				Trace:   stream.Sink(),
+				Demand:  ContentDemand,
+				Content: newTestLaneOwner(),
+				Prepare: func(context.Context, v2signal.Binding, time.Duration) (PreparedStarter, error) {
+					calls++
+					if calls == 1 {
+						close(prepareBlocked)
+						<-releasePrepare
+						return PreparedStarter{}, nativepeer.ErrAdmission
+					}
+					if calls == 2 {
+						// Gen 3 arrives right after gen-2 Prepare completes and before
+						// executeStart samples networkGeneration; Start rejects stale gen 2.
+						path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 3})
+						return PreparedStarter{
+							Close:               func() {},
+							NetworkGenerationID: 2,
+							Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+								return nil, nativepeer.ErrAdmission
+							},
+						}, nil
+					}
+					return PreparedStarter{
+						Close:               func() {},
+						NetworkGenerationID: 3,
+						Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+							a := newAttempt()
+							attempts <- a
+							return a, nil
+						},
+					}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 
-		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
-			t.Fatal(err)
-		}
-		_, _ = native.NewPeerConnection(t.Context(), nativepeer.AttemptRequest{
-			ProtocolSessionID: [16]byte(sessionID),
-			Binding:           v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
-		})
-		source.mu.Lock()
-		source.state.ResumeSequence++
-		source.mu.Unlock()
-		native.Maintain(t.Context())
-		clock.advance(time.Millisecond)
-		native.Maintain(t.Context())
+			<-prepareBlocked
+			path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
+			close(releasePrepare)
+			synctest.Wait()
 
-		owner, err := newTestPeerSet(t, Config{Clock: clock})
-		if err != nil {
-			t.Fatal(err)
-		}
-		path := &Path{
-			owner:             owner,
-			key:               pathKey{session: sessionID, path: pathID},
-			ctx:               t.Context(),
-			demand:            ContentDemand,
-			networkGeneration: 1,
-			config:            PathConfig{Demand: ContentDemand, Native: native, Content: newTestLaneOwner()},
-			wake:              make(chan struct{}, 1),
-			resourceChanges:   make(chan struct{}, 1),
-		}
-		exec := path.executeStart(
-			func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
-				_, _ = native.NewPeerConnection(ctx, nativepeer.AttemptRequest{
-					ProtocolSessionID: [16]byte(sessionID), Binding: binding,
-				})
-				return nil, errors.New("connect failed")
-			},
-			v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{2}, AttemptSequence: 2},
-			DefaultAttemptBudget,
-			func(time.Duration) {},
-		)
-		if exec.progress != attemptStartFailed || exec.generation != 2 {
-			t.Fatalf("executeStart = (progress=%v, generation=%d), want (attemptStartFailed, 2)", exec.progress, exec.generation)
-		}
+			select {
+			case a := <-attempts:
+				_ = a.Close()
+			default:
+				t.Fatal("gen-3 switch before stale-gen Start failure did not launch immediately")
+			}
+			_ = path.Close()
+
+			// Only gen 3 (not gen 2, where Attempt 1 never launched ICE) should emit restart.
+			records := collectWaveRestartRecords(stream)
+			if len(records) != 1 || records[0].Payload().Get("network_generation_id").Uint() != 3 {
+				t.Fatalf("wave restart records = %+v, want single gen-3 restart", records)
+			}
+		})
 	})
 }
 

@@ -698,18 +698,18 @@ func TestDirectWaveRestartedTrace(t *testing.T) {
 				resourceChanges: make(chan struct{}, 1),
 			}
 
-			// RemoteNetworkChanged wakes nextWave without emitting a local wave restart.
-			wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+			// RemoteNetworkChanged wakes waitNextWave without emitting a local wave restart.
+			wave := &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
 			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteNetworkChanged: true})
-			if stop := path.nextWave(&wave); stop != nil {
-				t.Fatalf("remote nextWave stop = %+v", stop)
+			if _, stop := path.waitNextWave(wave); stop != nil {
+				t.Fatalf("remote waitNextWave stop = %+v", stop)
 			}
 
-			// LocalNetworkChanged wakes nextWave and emits direct_wave_restarted(gen=2).
-			wave = recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+			// LocalNetworkChanged wakes waitNextWave and emits direct_wave_restarted(gen=2).
+			wave = &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
 			path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
-			if stop := path.nextWave(&wave); stop != nil {
-				t.Fatalf("local nextWave stop = %+v", stop)
+			if _, stop := path.waitNextWave(wave); stop != nil {
+				t.Fatalf("local waitNextWave stop = %+v", stop)
 			}
 
 			records := collectWaveRestartRecords(stream)
@@ -803,7 +803,7 @@ func TestDirectWaveRestartedTrace(t *testing.T) {
 		}
 	})
 
-	t.Run("adopted replacement lease emits wave restart", func(t *testing.T) {
+	t.Run("replacement lease before notification rotates to a fresh wave and emits wave restart", func(t *testing.T) {
 		clock := newClock()
 		sessionID := protocolsession.ProtocolSessionID{54}
 		pathID := v2signal.PeerPathID{54}
@@ -867,9 +867,11 @@ func TestDirectWaveRestartedTrace(t *testing.T) {
 		clock.advance(time.Second)
 		b1.fire(clock.Now())
 
-		// Sequence 2 installs gen-2 lease and fails; adoptReplacementWave emits wave restart.
+		// Sequence 2 installs gen-2 lease and fails; Wave 1 rotates cleanly to a fresh gen-2 wave.
 		_ = receive(t, attempts).Close()
 		nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second)
+		_ = receive(t, attempts).Close()
+		nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second, nativepeer.ControlRefresh-time.Second-time.Millisecond)
 		nextPathTimer(t, clock, time.Second, nativepeer.ControlRefresh-time.Second, nativepeer.ControlRefresh-time.Second-time.Millisecond)
 		_ = path.Close()
 
@@ -878,7 +880,7 @@ func TestDirectWaveRestartedTrace(t *testing.T) {
 			records[0].Payload().Get("reason").Text() != directReasonNetworkChanged ||
 			records[0].Payload().Get("network_generation_id").Uint() != 2 ||
 			records[0].Payload().Get("attempts").Present() {
-			t.Fatalf("adopted wave restart records = %+v", records)
+			t.Fatalf("replacement wave restart records = %+v", records)
 		}
 	})
 

@@ -7,7 +7,7 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
 
-func (p *Path) prepareProvider(wave *recoveryWave, binding v2signal.Binding, limit time.Duration, refund func(time.Duration)) (*attemptOpportunity, error) {
+func (p *Path) prepareProvider(wave *peerWave, binding v2signal.Binding, limit time.Duration, refund func(time.Duration)) (*attemptOpportunity, error) {
 	remaining := wave.remaining(p.owner.config.Clock.Now())
 	minimum := p.minimumOpportunity()
 	if remaining < minimum {
@@ -43,7 +43,7 @@ func (p *Path) prepareProvider(wave *recoveryWave, binding v2signal.Binding, lim
 	return opportunity, nil
 }
 
-func (p *Path) executePrepared(opportunity *attemptOpportunity) attemptExecution {
+func (p *Path) executePrepared(opportunity *attemptOpportunity, onAdmitted func()) attemptExecution {
 	if opportunity.close != nil {
 		defer opportunity.close()
 	}
@@ -53,5 +53,6 @@ func (p *Path) executePrepared(opportunity *attemptOpportunity) attemptExecution
 		opportunity.networkGeneration,
 		opportunity.budget,
 		opportunity.refund,
+		onAdmitted,
 	)
 }

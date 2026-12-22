@@ -49,8 +49,13 @@ func TestNativeMappingOpportunityAtWaveBoundary(t *testing.T) {
 				wait <- queueWait
 				return receiver.prepare(ctx, binding, queueWait)
 			}
-			wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave - 1, opportunities: AttemptsPerWave - 1}
-			p.deferred = p.budget().reserveDeferred(clock.Now(), DefaultAttemptBudget)
+			wave := &peerWave{
+				path:          p,
+				started:       clock.Now(),
+				attempts:      AttemptsPerWave - 1,
+				opportunities: AttemptsPerWave - 1,
+				deferred:      p.budget().reserveDeferred(clock.Now(), DefaultAttemptBudget),
+			}
 			for range wave.attempts {
 				binding, err := p.freshBinding()
 				if err != nil {
@@ -74,7 +79,7 @@ func TestNativeMappingOpportunityAtWaveBoundary(t *testing.T) {
 			}
 			clock.advance(WaveBudget - tc.left)
 			p.handleNativeChange(p.ctx, nativepeer.Change{RemoteMappingReady: true})
-			opportunity, stop := p.prepareOpportunity(&wave)
+			opportunity, outcome := wave.prepareOpportunity()
 			if tc.left >= MinimumAttemptOpportunity {
 				if got := receive(t, wait); got != tc.left-MinimumAttemptOpportunity {
 					t.Fatalf("queue allowance %s", got)
@@ -83,17 +88,20 @@ func TestNativeMappingOpportunityAtWaveBoundary(t *testing.T) {
 				t.Fatal("started preparation after the checking opportunity elapsed")
 			}
 			if tc.busy || tc.left < MinimumAttemptOpportunity {
-				if stop == nil {
-					stop = p.nextWave(&wave)
+				var stop *Result
+				if outcome != nil && outcome.kind == waveStopped {
+					stop = &outcome.result
+				} else {
+					_, stop = p.waitNextWave(wave)
 				}
-				if opportunity != nil || !errors.Is(stop.Cause, ErrWaveExhausted) ||
+				if opportunity != nil || stop == nil || !errors.Is(stop.Cause, ErrWaveExhausted) ||
 					p.budget().active != float64(ActiveTimePerWindow) || p.budget().attempts != AttemptsPerWindow {
 					t.Fatalf("unstarted mapping retry consumed its reservation: %+v, %+v", opportunity, stop)
 				}
 				return
 			}
-			if stop != nil || opportunity == nil || opportunity.budget != tc.left || opportunity.binding.Purpose != v2signal.Recovery {
-				t.Fatalf("expected mapped retry capped at %s, got %+v, %+v", tc.left, opportunity, stop)
+			if outcome != nil || opportunity == nil || opportunity.budget != tc.left || opportunity.binding.Purpose != v2signal.Recovery {
+				t.Fatalf("expected mapped retry capped at %s, got %+v, %+v", tc.left, opportunity, outcome)
 			}
 			defer opportunity.close()
 			attempt, err := opportunity.start(p.ctx, opportunity.binding)
@@ -150,7 +158,7 @@ func TestProcessQueueUsesWaveTimeAndPreservesCompleteNativeCheckingOpportunity(t
 			return a, nil
 		}}, nil
 	}
-	wave := &recoveryWave{started: clock.Now()}
+	wave := &peerWave{path: path, started: clock.Now()}
 	opportunities := make(chan *attemptOpportunity, 1)
 	go func() {
 		opportunity, err := path.prepareProvider(wave, binding, DefaultAttemptBudget, func(used time.Duration) { activeUsed = used })
@@ -175,7 +183,7 @@ func TestProcessQueueUsesWaveTimeAndPreservesCompleteNativeCheckingOpportunity(t
 		t.Fatal("queue reset wave", opportunity.budget)
 	}
 	results := make(chan Result, 1)
-	go func() { results <- path.executePrepared(opportunity).result }()
+	go func() { results <- path.executePrepared(opportunity, nil).result }()
 	receive(t, started)
 	actual := receive(t, captured)
 	if actual.SocketLease.Endpoints()[0].Addr() != netip.MustParseAddr("192.0.2.1") {

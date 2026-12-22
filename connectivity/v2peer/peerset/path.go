@@ -14,18 +14,6 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
-type recoveryWave struct {
-	started time.Time
-	// replacedWatermark records the replacedGeneration baseline this wave belongs
-	// to (0 on the initial wave until a local network switch occurs).
-	replacedWatermark uint64
-	attempts          int
-	opportunities     int
-	// startedAttempts counts attempts in this wave that actually reached Start
-	// and settled pre-start hints, excluding Prepare and synchronous Start errors.
-	startedAttempts int
-}
-
 const MappingOpportunityDelay = 10 * time.Second
 
 // errLaneLost records peerset-level lane loss without coupling transport
@@ -37,7 +25,6 @@ type attemptProgress uint8
 
 const (
 	attemptUnstarted attemptProgress = iota
-	attemptStartFailed
 	attemptStarted
 	attemptAdmitted
 )
@@ -45,7 +32,6 @@ const (
 type attemptExecution struct {
 	result     Result
 	progress   attemptProgress
-	started    time.Time
 	generation uint64
 	preHints   hintSnapshot
 }
@@ -66,39 +52,35 @@ func (p *Path) run() {
 	done := make(chan struct{})
 	go p.maintainResources(maintenance, done)
 	defer func() { cancel(); <-done; p.closeResources() }()
-	wave := recoveryWave{started: p.owner.config.Clock.Now()}
+
+	wave := p.beginWave(false)
 	for {
-		if stop := p.stopReason(); stop != nil {
-			p.finish(*stop)
+		outcome := p.runWave(wave)
+		switch outcome.kind {
+		case waveStopped:
+			p.finish(outcome.result)
 			return
-		}
-		p.rotateLocalWave(&wave)
-		if wave.exhausted(p.owner.config.Clock.Now(), p.minimumOpportunity()) {
-			if stop := p.nextWave(&wave); stop != nil {
+		case waveNetworkChanged:
+			wave = p.beginWave(outcome.emitRestart)
+		case waveAdmittedEnded:
+			wave = p.beginWave(false)
+		case waveBrowseDormant:
+			if stop := p.awaitContentDemand(); stop != nil {
 				p.finish(*stop)
 				return
 			}
-		}
-		opportunity, stop := p.prepareOpportunity(&wave)
-		if stop != nil {
-			p.finish(*stop)
-			return
-		}
-		if opportunity == nil {
-			continue
-		}
-		wave.attempts++
-		wave.opportunities++
-		p.setResourceActive(true)
-		attempt := p.executePrepared(opportunity)
-		if stop := p.afterAttempt(&wave, attempt); stop != nil {
-			p.finish(*stop)
-			return
+			wave = p.beginWave(false)
+		case waveExhausted:
+			next, stop := p.waitNextWave(wave)
+			if stop != nil {
+				p.finish(*stop)
+				return
+			}
+			wave = next
 		}
 	}
 }
 func (p *Path) closeResources() {
-	p.deferred.settle(false, 0)
 	revoke, cancel := context.WithTimeout(context.WithoutCancel(p.ctx), 2*time.Second)
 	p.sendControl(revoke, protocolsession.PeerPathRevoke)
 	cancel()
@@ -149,136 +131,6 @@ func (p *Path) finishStopLocked(nativeRetired bool) *Result {
 	}
 	return nil
 }
-func (w recoveryWave) remaining(now time.Time) time.Duration {
-	return WaveBudget - now.Sub(w.started)
-}
-
-func (w recoveryWave) exhausted(now time.Time, minimum time.Duration) bool {
-	return w.attempts >= AttemptsPerWave || ((w.opportunities > 0 || w.attempts > 0) && w.remaining(now) < minimum)
-}
-func (p *Path) nextWave(wave *recoveryWave) *Result {
-	prevWatermark := wave.replacedWatermark
-	p.deferred.settle(false, 0)
-	p.deferred = nil
-	p.setResourceActive(false)
-	nativeRetired := p.ctx.Err() == nil && p.nativeRetired()
-	p.mu.Lock()
-	if stop := p.finishStopLocked(nativeRetired); stop != nil {
-		p.mu.Unlock()
-		return stop
-	}
-	if p.stopsAfterWave() || p.demand == BrowseDemand {
-		result := Result{Cause: ErrWaveExhausted}
-		p.finishLocked(result)
-		p.mu.Unlock()
-		return &result
-	}
-	p.mu.Unlock()
-	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForNextWave) {
-		return &Result{Stopped: true}
-	}
-	if stop := p.stopReason(); stop != nil {
-		return stop
-	}
-	// Discard stale connectivity hints from the spent wave so the fresh wave
-	// keeps its deferred late-mapping opportunity intact.
-	*wave = p.freshWave()
-	if wave.replacedWatermark > prevWatermark {
-		p.traceDirectWaveRestarted(wave.replacedWatermark)
-	}
-	return nil
-}
-func (p *Path) reserveMappingOpportunity(now time.Time) {
-	if p.config.Purpose != v2signal.ThroughputExploration && p.deferred == nil && p.config.Native != nil && p.currentDemand() == ContentDemand {
-		p.deferred = p.budget().reserveDeferred(now, p.attemptBudget())
-	}
-}
-func (p *Path) awaitMappingOpportunity(wave recoveryWave) bool {
-	if p.deferred == nil || wave.attempts != AttemptsPerWave-1 || p.hasConnectivityHint() {
-		return true
-	}
-	now := p.owner.config.Clock.Now()
-	delay := max(min(MappingOpportunityDelay, WaveBudget-p.minimumOpportunity())-now.Sub(wave.started), 0)
-	p.setResourceActive(true)
-	return p.wait(delay, waitForConnectivity)
-}
-func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Result) {
-	if !p.awaitMappingOpportunity(*wave) {
-		return nil, &Result{Stopped: true}
-	}
-	if stop := p.stopReason(); stop != nil {
-		return nil, stop
-	}
-	if p.hasPendingLocalWave(*wave) {
-		// Re-enter Path.run so the single rotation gate starts a fresh wave
-		// before reserving or spending the superseded wave's final slot.
-		return nil, nil
-	}
-	now := p.owner.config.Clock.Now()
-	if wave.attempts == 0 {
-		p.reserveMappingOpportunity(now)
-	}
-	if wave.opportunities == 0 {
-		wave.started = now
-	} else if wave.exhausted(now, p.minimumOpportunity()) {
-		return nil, nil
-	}
-	limit := min(p.attemptBudget(), wave.remaining(now))
-	refund, delay := p.reserveAttemptBudget(now, *wave, limit)
-	if refund == nil {
-		if p.stopsAfterWave() {
-			return nil, &Result{Cause: ErrWaveExhausted}
-		}
-		if !p.wait(delay, waitForBudget) {
-			return nil, &Result{Stopped: true}
-		}
-		return nil, nil
-	}
-	if wave.opportunities == 0 && p.config.Native != nil {
-		p.config.Native.BeginWave([16]byte(p.key.session), p.key.path)
-	}
-	binding, err := p.freshBinding()
-	if err != nil {
-		refund(0)
-		p.budget().refundUnstartedAttempt()
-		return nil, &Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: err}
-	}
-	prePrepareHints := p.snapshotHints()
-	opportunity, err := p.prepareProvider(wave, binding, limit, refund)
-	if err == nil {
-		return opportunity, nil
-	}
-	refund(0)
-	wave.attempts++
-	wave.opportunities++
-	return nil, p.afterAttempt(wave, attemptExecution{
-		result:     Result{Cause: err, Stopped: p.ctx.Err() != nil},
-		progress:   attemptUnstarted,
-		generation: wave.replacedWatermark,
-		preHints:   prePrepareHints,
-	})
-}
-
-func (p *Path) reserveAttemptBudget(now time.Time, wave recoveryWave, limit time.Duration) (func(time.Duration), time.Duration) {
-	// Keep the wave's deferred mapping reservation intact until at least one
-	// attempt on this wave has actually launched (and settled pre-start hints),
-	// or until the wave reaches its final attempt. Otherwise a coalesced remote
-	// mapping notice paired with a transient Prepare/Start error would spend the
-	// new local router's late-mapping window before any ICE attempt ran.
-	if p.deferred != nil && ((wave.startedAttempts > 0 && p.hasMappingHint()) || wave.attempts == AttemptsPerWave-1) {
-		return p.takeDeferred(), 0
-	}
-	refund, delay := p.budget().reserve(now, limit)
-	if refund == nil && p.deferred != nil {
-		return p.takeDeferred(), 0
-	}
-	return refund, delay
-}
-func (p *Path) takeDeferred() func(time.Duration) {
-	reserved := p.deferred
-	p.deferred = nil
-	return func(used time.Duration) { reserved.settle(true, used) }
-}
 func (p *Path) freshBinding() (v2signal.Binding, error) {
 	ordinal, err := p.slot.Next()
 	if err != nil {
@@ -310,73 +162,6 @@ func (p *Path) shouldAwaitBrowseContent(result Result) bool {
 		result.Scope != protocolsession.PeerFailurePathTerminal
 }
 
-func (p *Path) afterAttempt(wave *recoveryWave, attempt attemptExecution) *Result {
-	result, progress := attempt.result, attempt.progress
-	deferred := isAttemptDeferred(result, progress)
-	if progress == attemptUnstarted || (deferred && progress != attemptAdmitted) {
-		p.budget().refundUnstartedAttempt()
-	}
-	if p.config.Purpose == v2signal.ThroughputExploration {
-		return &result
-	}
-	if p.shouldAwaitBrowseContent(result) {
-		p.setResourceActive(p.deferred != nil)
-		if stop := p.awaitContentDemand(); stop != nil {
-			return stop
-		}
-		*wave = p.freshWave()
-		return nil
-	}
-	if result.Stopped || result.Scope == protocolsession.PeerFailureSessionTerminal || result.Scope == protocolsession.PeerFailurePathTerminal {
-		return &result
-	}
-	if progress == attemptAdmitted {
-		return p.afterAdmittedAttempt(wave, attempt)
-	}
-	if stop, handled := p.settlePendingLocalWave(wave, attempt, deferred); handled {
-		return stop
-	}
-	if errors.Is(result.Cause, ErrWaveExhausted) {
-		p.setResourceActive(false)
-		return p.nextWave(wave)
-	}
-	// Capacity deferral proves the remote did not start ICE. Preserve the finite
-	// wall-clock wave and application rate limits, but return its negotiation allowance.
-	if deferred {
-		wave.attempts--
-		p.setResourceActive(p.deferred != nil)
-		return p.waitBudgetRetry()
-	}
-	if p.allowsLocalWaveRestart() && errors.Is(result.Cause, errNetworkGenerationReplaced) {
-		staleSlot := attempt.generation < wave.replacedWatermark
-		p.rollbackStaleWaveSlot(wave, attempt.generation)
-		p.setResourceActive(p.deferred != nil || staleSlot)
-		return nil
-	}
-	if progress == attemptStarted {
-		wave.startedAttempts++
-	} else {
-		p.settleFailedAttemptHints(attempt.preHints, attempt.generation)
-	}
-	p.setResourceActive(p.deferred != nil)
-	return p.waitRetry(wave.attempts)
-}
-
-func (p *Path) waitBudgetRetry() *Result {
-	if !p.wait(ResourceRetryDelay, waitForBudget) {
-		return &Result{Stopped: true}
-	}
-	return nil
-}
-
-func (p *Path) waitRetry(attempts int) *Result {
-	delay := time.Duration(attempts) * time.Second
-	if !p.wait(delay, waitForConnectivity) {
-		return &Result{Stopped: true}
-	}
-	return nil
-}
-
 // Finished prewarm work stays dormant until the same intent acquires content
 // demand. This preserves the one speculative attempt without making a slow
 // catalog browse permanently disable later direct recovery.
@@ -404,12 +189,11 @@ func (p *Path) awaitContentDemand() *Result {
 }
 
 func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity time.Duration, refund func(time.Duration)) attemptExecution {
-	return p.executeStartWithGeneration(start, binding, 0, opportunity, refund)
+	return p.executeStartWithGeneration(start, binding, 0, opportunity, refund, nil)
 }
 
-func (p *Path) executeStartWithGeneration(start Starter, binding v2signal.Binding, preparedGeneration uint64, opportunity time.Duration, refund func(time.Duration)) (exec attemptExecution) {
+func (p *Path) executeStartWithGeneration(start Starter, binding v2signal.Binding, preparedGeneration uint64, opportunity time.Duration, refund func(time.Duration), onAdmitted func()) (exec attemptExecution) {
 	started := p.owner.config.Clock.Now()
-	exec.started = started
 	charged := false
 	settle := func() {
 		if !charged {
@@ -468,8 +252,12 @@ func (p *Path) executeStartWithGeneration(start Starter, binding v2signal.Bindin
 		return exec
 	}
 	if err != nil || attempt == nil {
-		exec.generation = p.failedStartGeneration(preparedGeneration, startGeneration)
-		exec.result, exec.progress = Result{Cause: err}, attemptStartFailed
+		if preparedGeneration > 0 {
+			exec.generation = preparedGeneration
+		} else {
+			exec.generation = startGeneration
+		}
+		exec.result, exec.progress = Result{Cause: err}, attemptStarted
 		return exec
 	}
 	exec.generation = p.settleStartedGeneration(binding, preparedGeneration, startGeneration, preStartHints, true)
@@ -489,7 +277,7 @@ func (p *Path) executeStartWithGeneration(start Starter, binding v2signal.Bindin
 	// drop it before long-lived lane supervision so ReceiverAttempt can be reclaimed.
 	attempt = nil
 	admittedLane = lane
-	exec.result, closeReason = p.superviseAdmittedLane(binding, admittedLane)
+	exec.result, closeReason = p.superviseAdmittedLane(binding, admittedLane, onAdmitted)
 	exec.progress = attemptAdmitted
 	return exec
 }
@@ -538,14 +326,6 @@ func (p *Path) teardownStartedAttempt(binding v2signal.Binding, attempt Attempt,
 	if closeReason != "" {
 		p.traceDirectPath(directEventClosed, binding, admittedLane, closeReason)
 	}
-}
-
-func (p *Path) failedStartGeneration(preparedGeneration, startGeneration uint64) uint64 {
-	leaseGeneration := p.observeFailedStartReplacement(startGeneration)
-	if generation := max(leaseGeneration, preparedGeneration); generation > 0 {
-		return generation
-	}
-	return startGeneration
 }
 
 func (p *Path) activeStartGeneration(preparedGeneration, startGeneration uint64) uint64 {
@@ -633,8 +413,9 @@ func (p *Path) activeInterruption() (Result, string, Demand, bool) {
 func (p *Path) superviseAdmittedLane(
 	binding v2signal.Binding,
 	lane session.LaneIdentity,
+	onAdmitted func(),
 ) (Result, string) {
-	laneDone, early, reason, ok := p.beginLaneSupervision(binding, lane)
+	laneDone, early, reason, ok := p.beginLaneSupervision(binding, lane, onAdmitted)
 	if !ok {
 		return early, reason
 	}
@@ -671,9 +452,11 @@ func (p *Path) superviseAdmittedLane(
 func (p *Path) beginLaneSupervision(
 	binding v2signal.Binding,
 	lane session.LaneIdentity,
+	onAdmitted func(),
 ) (<-chan struct{}, Result, string, bool) {
-	p.deferred.settle(false, 0)
-	p.deferred = nil
+	if onAdmitted != nil {
+		onAdmitted()
+	}
 	// Admitted negotiation attempts retire before Done(); lane liveness
 	// comes exclusively from the session lane owner.
 	if p.config.Content == nil {
@@ -690,6 +473,7 @@ func (p *Path) beginLaneSupervision(
 	p.mu.Lock()
 	p.lane = lane
 	p.laneDone = laneDone
+	p.resourceDirect = true
 	p.mu.Unlock()
 	p.readyOnce.Do(func() { close(p.ready) })
 	p.resourceDemand(true)

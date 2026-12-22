@@ -19,7 +19,7 @@ func TestRepeatedMappingAndRemoteNetworkNoticesSpendOnlyCurrentWave(t *testing.T
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	path := &Path{owner: owner, slot: testPeerSlot(t), config: PathConfig{Native: native, WavePolicy: WaveSinglePerNetwork}, key: pathKey{path: v2signal.PeerPathID{3}}, ctx: ctx, cancel: cancel, demand: ContentDemand, wake: make(chan struct{}, 1), resourceChanges: make(chan struct{}, 1)}
-	wave := recoveryWave{started: clock.Now()}
+	wave := &peerWave{path: path, started: clock.Now()}
 	started := wave.started
 	for attempt := range AttemptsPerWave {
 		if attempt > 0 {
@@ -30,12 +30,13 @@ func TestRepeatedMappingAndRemoteNetworkNoticesSpendOnlyCurrentWave(t *testing.T
 				t.Fatalf("remote notice interrupted live ICE: %+v", result)
 			}
 		}
-		opportunity, stop := path.prepareOpportunity(&wave)
-		if stop != nil || opportunity == nil {
-			t.Fatal(opportunity, stop)
+		opportunity, outcome := wave.prepareOpportunity()
+		if outcome != nil || opportunity == nil {
+			t.Fatal(opportunity, outcome)
 		}
 		wave.attempts++
 		wave.opportunities++
+		wave.hasStarted = true
 		opportunity.refund(0)
 		if wave.started != started {
 			t.Fatal("control reset original wave")
@@ -45,7 +46,7 @@ func TestRepeatedMappingAndRemoteNetworkNoticesSpendOnlyCurrentWave(t *testing.T
 	if !wave.exhausted(clock.Now(), path.minimumOpportunity()) {
 		t.Fatal("notices enlarged attempt allowance")
 	}
-	if stop := path.nextWave(&wave); stop == nil || stop.Cause != ErrWaveExhausted {
+	if _, stop := path.waitNextWave(wave); stop == nil || stop.Cause != ErrWaveExhausted {
 		t.Fatal("p2p-only control created a second wave", stop)
 	}
 	owner.config.Budget.mu.Lock()

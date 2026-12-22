@@ -592,8 +592,8 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 				wavePath.config.Purpose = mode.purpose
 				wavePath.config.WavePolicy = mode.wavePolicy
 				tc.setup(wavePath.ctx, waveCancel, wavePath)
-				wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
-				waveStop := wavePath.nextWave(&wave)
+				wave := &peerWave{path: wavePath, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+				_, waveStop := wavePath.waitNextWave(wave)
 				if waveStop == nil {
 					t.Fatalf("%s = nil, want terminal result", mode.name)
 				}
@@ -673,7 +673,7 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 		}
 		cancel()
 
-		wave := recoveryWave{started: clock.Now(), attempts: 1, opportunities: 1}
+		wave := &peerWave{path: path, started: clock.Now(), attempts: 1, opportunities: 1}
 		exec := path.executeStart(
 			func(context.Context, v2signal.Binding) (Attempt, error) {
 				t.Fatal("starter invoked after cancel")
@@ -683,9 +683,9 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			DefaultAttemptBudget,
 			refund,
 		)
-		stop := path.afterAttempt(&wave, exec)
-		if stop == nil || !stop.Stopped || stop.Scope != "" || stop.Cause != nil {
-			t.Fatalf("afterAttempt = %+v, want clean Stopped", stop)
+		outcome := wave.afterAttempt(exec)
+		if outcome == nil || outcome.kind != waveStopped || !outcome.result.Stopped || outcome.result.Scope != "" || outcome.result.Cause != nil {
+			t.Fatalf("afterAttempt = %+v, want clean Stopped", outcome)
 		}
 		path.budget().mu.Lock()
 		attempts, active := path.budget().attempts, path.budget().active
@@ -764,10 +764,11 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 				wake:            make(chan struct{}, 1),
 				resourceChanges: make(chan struct{}, 1),
 			}
-			wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+			wave := &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
 			done := make(chan *Result, 1)
 			go func() {
-				done <- path.nextWave(&wave)
+				_, stop := path.waitNextWave(wave)
+				done <- stop
 			}()
 			nextTimer(t, clock, RefillWindow)
 			synctest.Wait()

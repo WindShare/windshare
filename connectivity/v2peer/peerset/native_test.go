@@ -470,3 +470,181 @@ func TestHandleNativeChangeTreatsRetirementAsAbsorbing(t *testing.T) {
 		})
 	}
 }
+
+func TestSetResourceActiveDeduplicatesRedundantDemandWhileResettingAdmittedDirect(t *testing.T) {
+	t.Run("steady wave avoids redundant PeerPathDemand frames while active", func(t *testing.T) {
+		clock := newClock()
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+		})
+		defer native.Close(context.Background())
+
+		controls := &fakePathControls{sent: make(chan []byte, 32)}
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts := make(chan *fakeAttempt, 4)
+		path, err := owner.Open(t.Context(), PathConfig{
+			SessionID:  protocolsession.ProtocolSessionID{41},
+			PeerPathID: v2signal.PeerPathID{41},
+			Demand:     ContentDemand,
+			Native:     native,
+			Controls:   controls,
+			Content:    newTestLaneOwner(),
+			Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+				a := newAttempt()
+				attempts <- a
+				return a, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer path.Close()
+
+		// Run Attempt 1, drain startup controls, then complete Attempt 2 + mapping wait.
+		first := receive(t, attempts)
+		nextPathTimer(t, clock, DefaultAttemptBudget)
+		// Ensure maintainResources has emitted startup PeerPathDemand(HoldFor>0).
+		for {
+			control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if control.Kind == protocolsession.PeerPathDemand && control.HoldFor > 0 {
+				break
+			}
+		}
+		for len(controls.sent) > 0 {
+			<-controls.sent
+		}
+
+		_ = first.Close()
+		b1 := nextPathTimer(t, clock, time.Second)
+		clock.advance(time.Second)
+		b1.fire(clock.Now())
+
+		second := receive(t, attempts)
+		nextPathTimer(t, clock, DefaultAttemptBudget)
+		_ = second.Close()
+		b2 := nextPathTimer(t, clock, 2*time.Second)
+		clock.advance(2 * time.Second)
+		b2.fire(clock.Now())
+
+		mappingWait := nextPathTimer(t, clock, MappingOpportunityDelay-3*time.Second)
+		clock.advance(MappingOpportunityDelay - 3*time.Second)
+		mappingWait.fire(clock.Now())
+
+		third := receive(t, attempts)
+		nextPathTimer(t, clock, DefaultAttemptBudget)
+
+		// No redundant PeerPathDemand should have been sent while resourceActive stayed true.
+		select {
+		case body := <-controls.sent:
+			control, _ := protocolsession.DecodePeerPathControl(body)
+			t.Fatalf("unexpected redundant control during active wave: %+v", control)
+		default:
+		}
+
+		// Exhausting the wave flips resourceActive true -> false and emits one zero-hold demand.
+		_ = third.Close()
+		b3 := nextPathTimer(t, clock, 3*time.Second)
+		clock.advance(3 * time.Second)
+		b3.fire(clock.Now())
+
+		control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+		if err != nil || control.Kind != protocolsession.PeerPathDemand || control.HoldFor != 0 {
+			t.Fatalf("post-wave control = (%+v, %v), want zero-hold PeerPathDemand", control, err)
+		}
+	})
+
+	t.Run("exiting admitted direct lane via local switch resets native direct=false without zero-hold demand", func(t *testing.T) {
+		admittedOutcome := runStubReceiverAttemptOutcome(t, false)
+		clock := newClock()
+		sessionID := protocolsession.ProtocolSessionID{42}
+		pathID := v2signal.PeerPathID{42}
+		lanes := newSupervisionLaneOwner(t, sessionID)
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:             networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+			Now:                 clock.Now,
+			Reachability:        reachability.New(reachability.Config{Now: clock.Now}),
+			ObservationCapacity: 32,
+		})
+		defer native.Close(context.Background())
+
+		controls := &fakePathControls{sent: make(chan []byte, 32)}
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts := make(chan *fakeAttempt, 4)
+		starts := 0
+		lane := session.LaneIdentity{ID: 82, Epoch: 1}
+		path, err := owner.Open(t.Context(), PathConfig{
+			SessionID:  sessionID,
+			PeerPathID: pathID,
+			Demand:     ContentDemand,
+			Native:     native,
+			Controls:   controls,
+			Content:    lanes,
+			Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+				starts++
+				if starts == 1 {
+					lanes.attach(lane)
+					a := newSelfExitingAttempt(lane, admittedOutcome)
+					_ = a.Close()
+					return a, nil
+				}
+				a := newAttempt()
+				attempts <- a
+				return a, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer path.Close()
+
+		<-path.Ready()
+		path.mu.Lock()
+		path.networkGeneration = 1
+		path.mu.Unlock()
+		for len(controls.sent) > 0 {
+			<-controls.sent
+		}
+		// Drain DemandChanged observations up through direct=true admission.
+		drainDemandChanged := func() int {
+			count := 0
+			for {
+				select {
+				case obs := <-native.Observations():
+					if obs.Lifecycle != nil && obs.Lifecycle.Kind == nativepeer.DemandChanged {
+						count++
+					}
+				default:
+					return count
+				}
+			}
+		}
+		drainDemandChanged()
+
+		path.handleNativeChange(t.Context(), nativepeer.Change{
+			LocalNetworkChanged: true,
+			NetworkGenerationID: 2,
+		})
+		receive(t, attempts)
+
+		// Leaving admitted supervision must have flipped native direct=false (causing a
+		// DemandChanged lifecycle event) and emitted a non-zero-hold PeerPathDemand refresh.
+		if got := drainDemandChanged(); got == 0 {
+			t.Fatal("admitted-lane local network switch did not reset native direct=false demand")
+		}
+		control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+		if err != nil || control.Kind != protocolsession.PeerPathDemand || control.HoldFor == 0 {
+			t.Fatalf("post-admitted-switch control = (%+v, %v), want active PeerPathDemand", control, err)
+		}
+	})
+}

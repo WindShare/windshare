@@ -20,6 +20,9 @@ func (p *Path) maintainResources(ctx context.Context, done chan<- struct{}) {
 	p.mu.Lock()
 	admitted := p.lane.ID != 0
 	mapping := p.demand == ContentDemand && p.resourceActive
+	if admitted {
+		p.resourceDirect = true
+	}
 	p.mu.Unlock()
 	changes, err := native.SetDemand([16]byte(p.key.session), p.key.path, mapping, admitted)
 	p.nativeMu.Unlock()
@@ -78,21 +81,23 @@ func (p *Path) observeLeaseGeneration() uint64 {
 	return generation
 }
 
-func (p *Path) resourceDemand(direct bool) uint64 {
+func (p *Path) resourceDemand(direct bool) {
 	if p.config.Native == nil {
-		return 0
+		return
 	}
 	p.nativeMu.Lock()
 	defer p.nativeMu.Unlock()
 	p.mu.Lock()
 	admitted := direct || p.lane.ID != 0
 	mapping := p.demand == ContentDemand && p.resourceActive
+	if admitted {
+		p.resourceDirect = true
+	}
 	p.mu.Unlock()
 	if admitted {
 		p.config.Native.SetAdmitted([16]byte(p.key.session), p.key.path, true)
 	}
 	_, _ = p.config.Native.SetDemand([16]byte(p.key.session), p.key.path, mapping, admitted)
-	return p.observeLeaseGeneration()
 }
 
 var errNetworkGenerationReplaced = errors.New("network generation replaced")
@@ -139,31 +144,24 @@ func (p *Path) recordStartedReplacementLocked(startGeneration, activeGen uint64)
 	}
 }
 
-// observeFailedStartReplacement records a local network switch when a failed
-// Start still installed a newer lease before LocalNetworkChanged arrived,
-// returning the observed lease generation without mutating native demand.
-func (p *Path) observeFailedStartReplacement(startGeneration uint64) uint64 {
-	leaseGen := p.observeLeaseGeneration()
-	if startGeneration == 0 || leaseGen <= startGeneration {
-		return leaseGen
-	}
-	p.mu.Lock()
-	if !p.retired && leaseGen > p.replacedGeneration {
-		p.recordReplacementLocked(leaseGen)
-	}
-	p.mu.Unlock()
-	return leaseGen
-}
-
 func (p *Path) mappingDemand() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.demand == ContentDemand && p.resourceActive
 }
+
+// setResourceActive reconciles native demand and relay PeerPathDemand controls
+// only when active mapping demand changes or when leaving an admitted direct
+// lane (which must flip native direct=false even while mapping stays active).
 func (p *Path) setResourceActive(active bool) {
 	p.mu.Lock()
+	changed := p.resourceActive != active || p.resourceDirect
 	p.resourceActive = active
+	p.resourceDirect = false
 	p.mu.Unlock()
+	if !changed {
+		return
+	}
 	p.resourceDemand(false)
 	p.signalResourceChange()
 }
