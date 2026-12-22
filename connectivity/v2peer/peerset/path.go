@@ -201,18 +201,14 @@ func (p *Path) reserveAttemptBudget(now time.Time, attempts int, limit time.Dura
 	// Only a ready port mapping justifies claiming the wave's deferred mapping
 	// reservation early; a network switch retires prior mappings instead of
 	// making one available, so mid-wave retries keep p.deferred intact for the
-	// new network's late mapping window.
+	// new network's late mapping window. Hints settle in executeStart once a
+	// current-generation attempt actually starts.
 	if p.deferred != nil && (p.hasMappingHint() || attempts == AttemptsPerWave-1) {
-		p.clearConnectivityHints()
 		return p.takeDeferred(), 0
 	}
 	refund, delay := p.budget().reserve(now, limit)
 	if refund == nil && p.deferred != nil {
-		p.clearConnectivityHints()
 		return p.takeDeferred(), 0
-	}
-	if refund != nil {
-		p.clearConnectivityHints()
 	}
 	return refund, delay
 }
@@ -382,7 +378,7 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	p.binding = binding
 	p.activeGeneration = activeGen
 	// Settle hints already covered by this started attempt (same-generation
-	// localNetwork, plus Prepare-phase remote/mapping hints captured before
+	// localNetwork, plus pre-start remote/mapping hints captured before
 	// start()) so a subsequent failure does not skip backoff, mapping waits,
 	// or RefillWindow. Stale-generation attempts leave hints pending because
 	// admission entry interrupts them immediately.

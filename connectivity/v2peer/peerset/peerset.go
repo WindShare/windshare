@@ -226,7 +226,7 @@ type hintSnapshot struct {
 }
 
 // connectivityHints tracks unread connectivity notices with monotonic
-// watermarks so Prepare-phase hints settle once a current-generation attempt
+// watermarks so pre-start hints settle once a current-generation attempt
 // starts, while hints arriving during start() remain pending for retry.
 type connectivityHints struct {
 	localNetwork  bool

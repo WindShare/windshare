@@ -394,6 +394,175 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 			t.Fatalf("gen-2 replacement retained settled pre-start hints: %+v", hints)
 		}
 	})
+
+	t.Run("main loop preserves pre-reserve localNetwork hint across final-attempt Prepare failure and wakes nextWave", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, 6)
+			prepareCalls := 0
+			path, err := owner.Open(t.Context(), PathConfig{
+				Demand:  ContentDemand,
+				Content: newTestLaneOwner(),
+				Prepare: func(context.Context, v2signal.Binding, time.Duration) (PreparedStarter, error) {
+					prepareCalls++
+					if prepareCalls == AttemptsPerWave {
+						return PreparedStarter{}, nativepeer.ErrAdmission
+					}
+					return PreparedStarter{
+						Close: func() {},
+						Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+							a := newAttempt()
+							attempts <- a
+							return a, nil
+						},
+					}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			first := receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			path.mu.Lock()
+			path.networkGeneration = 1
+			path.mu.Unlock()
+			_ = first.Close()
+			backoff1 := nextTimer(t, clock, time.Second)
+			clock.advance(time.Second)
+			backoff1.fire(clock.Now())
+
+			second := receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			_ = second.Close()
+			nextTimer(t, clock, 2*time.Second)
+			synctest.Wait()
+
+			// Switch networks before Attempt 3 enters reserveAttemptBudget; Attempt 3's
+			// Prepare fails with ErrAdmission, so the unsettled localNetwork hint must
+			// carry through to wake nextWave immediately for Wave 2.
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				LocalNetworkChanged: true,
+				NetworkGenerationID: 2,
+			})
+			synctest.Wait()
+
+			var wave2 *fakeAttempt
+			select {
+			case wave2 = <-attempts:
+			default:
+				t.Fatal("pre-reserve localNetwork hint was cleared before Prepare failure and did not wake nextWave")
+			}
+			nextTimer(t, clock, DefaultAttemptBudget)
+			if hints := pendingHints(path); hints.any() {
+				t.Fatalf("wave 2 attempt retained stale hints: %+v", hints)
+			}
+			_ = wave2.Close()
+			nextTimer(t, clock, time.Second)
+		})
+	})
+
+	t.Run("main loop preserves pre-reserve localNetwork hint across stale-generation start and settles on gen-2 replacement", func(t *testing.T) {
+		clock := newClock()
+		source := &mutableNetworkSource{
+			state: networkstate.State{
+				Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.0.2.1"), InterfaceIndex: 1}},
+			},
+		}
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(source, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+			Connect: func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
+				return nil, errors.New("capture")
+			},
+		})
+		defer native.Close(t.Context())
+
+		sessionID := protocolsession.ProtocolSessionID{96}
+		pathID := v2signal.PeerPathID{96}
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts := make(chan *fakeAttempt, 6)
+		staleStarted := make(chan struct{}, 1)
+		startCalls := 0
+		path, err := owner.Open(t.Context(), PathConfig{
+			SessionID:  sessionID,
+			PeerPathID: pathID,
+			Demand:     ContentDemand,
+			Native:     native,
+			Content:    newTestLaneOwner(),
+			Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
+				startCalls++
+				switch startCalls {
+				case 1, AttemptsPerWave + 1:
+					_, _ = native.NewPeerConnection(ctx, nativepeer.AttemptRequest{
+						ProtocolSessionID: [16]byte(sessionID),
+						Binding:           binding,
+					})
+				case AttemptsPerWave:
+					// Leave native on the gen-1 lease so executeStart detects a stale generation.
+					staleStarted <- struct{}{}
+				}
+				a := newAttempt()
+				attempts <- a
+				return a, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer path.Close()
+
+		first := receive(t, attempts)
+		nextPathTimer(t, clock, DefaultAttemptBudget)
+		if got := native.Generation([16]byte(sessionID), pathID); got != 1 {
+			t.Fatalf("native.Generation after attempt 1 = %d, want 1", got)
+		}
+		_ = first.Close()
+		backoff1 := nextPathTimer(t, clock, time.Second)
+		clock.advance(time.Second)
+		backoff1.fire(clock.Now())
+
+		second := receive(t, attempts)
+		nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second)
+		_ = second.Close()
+		nextPathTimer(t, clock, 2*time.Second, nativepeer.ControlRefresh-time.Second)
+
+		// Switch networks while sleeping in Attempt 2's backoff (before Attempt 3's
+		// reserveAttemptBudget). Attempt 3 starts on the stale gen-1 lease and is
+		// interrupted immediately; the unsettled localNetwork hint must skip both
+		// Attempt 3's 3s backoff and RefillWindow to launch Wave 2 on gen 2.
+		source.mu.Lock()
+		source.state.ResumeSequence++
+		source.mu.Unlock()
+		native.Maintain(t.Context())
+		clock.advance(time.Millisecond)
+		native.Maintain(t.Context())
+
+		receive(t, staleStarted)
+		_ = receive(t, attempts) // stale Attempt 3
+		wave2 := receive(t, attempts)
+
+		refreshAfterSwitch := nativepeer.ControlRefresh - time.Second - time.Millisecond
+		nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second, refreshAfterSwitch)
+		nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second, refreshAfterSwitch)
+		if got := native.Generation([16]byte(sessionID), pathID); got != 2 {
+			t.Fatalf("native.Generation after wave 2 start = %d, want 2", got)
+		}
+		_ = wave2.Close()
+		nextPathTimer(t, clock, time.Second, nativepeer.ControlRefresh-time.Second, refreshAfterSwitch)
+		if hints := pendingHints(path); hints.any() {
+			t.Fatalf("gen-2 wave 2 attempt retained stale hints: %+v", hints)
+		}
+	})
 }
 
 func TestConnectivityHintsSupersessionAndSettlement(t *testing.T) {
