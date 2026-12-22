@@ -74,9 +74,16 @@ func (p *Path) resourceDemand(direct bool) {
 		p.config.Native.SetAdmitted([16]byte(p.key.session), p.key.path, true)
 	}
 	_, _ = p.config.Native.SetDemand([16]byte(p.key.session), p.key.path, mapping, admitted)
-	p.mu.Lock()
-	p.networkGeneration = p.config.Native.Generation([16]byte(p.key.session), p.key.path)
-	p.mu.Unlock()
+	// Native.Generation reports the currently installed lease generation, which
+	// lags behind Native.NetworkGeneration after a local network switch until
+	// the next attempt activates a new lease; keep networkGeneration monotonic.
+	if generation := p.config.Native.Generation([16]byte(p.key.session), p.key.path); generation > 0 {
+		p.mu.Lock()
+		if generation > p.networkGeneration {
+			p.networkGeneration = generation
+		}
+		p.mu.Unlock()
+	}
 }
 
 var errNetworkGenerationReplaced = errors.New("network generation replaced")
@@ -89,20 +96,30 @@ func (p *Path) consumeRestart() error {
 	return requested
 }
 
+func (p *Path) clearPendingRestart() {
+	p.mu.Lock()
+	if !p.retired {
+		p.restartCause = nil
+	}
+	p.mu.Unlock()
+}
+
 func (p *Path) hasConnectivityHint() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.mappingPending || p.localNetworkPending || p.remoteNetworkPending
+	return p.hints.any()
 }
 
-func (p *Path) consumeConnectivityHint() bool {
+func (p *Path) hasMappingHint() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ready := p.mappingPending || p.localNetworkPending || p.remoteNetworkPending
-	p.mappingPending = false
-	p.localNetworkPending = false
-	p.remoteNetworkPending = false
-	return ready
+	return p.hints.mappingReady()
+}
+
+func (p *Path) clearConnectivityHints() {
+	p.mu.Lock()
+	p.hints = connectivityHints{}
+	p.mu.Unlock()
 }
 
 func (p *Path) mappingDemand() bool {
@@ -149,24 +166,33 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 		p.retired = true
 		p.restartCause = errNetworkGenerationReplaced
 	}
-	if change.LocalMappingReady || change.RemoteMappingReady {
-		p.mappingPending = true
-	}
-	if change.RemoteNetworkChanged {
-		p.remoteNetworkPending = true
+	if change.LocalNetworkChanged && (change.NetworkGenerationID == 0 || change.NetworkGenerationID > p.networkGeneration) {
+		p.hints.localNetwork = true
+		// A local network switch retires prior-generation sockets and gateway
+		// leases, so any unread local mapping from the previous generation is obsolete.
+		p.hints.localMapping = false
+		p.restartCause = errNetworkGenerationReplaced
 	}
 	if change.NetworkGenerationID > p.networkGeneration {
-		if p.networkGeneration != 0 {
-			p.restartCause = errNetworkGenerationReplaced
-			p.localNetworkPending = true
-		}
 		p.networkGeneration = change.NetworkGenerationID
-	} else if change.LocalNetworkChanged && change.NetworkGenerationID == 0 && p.networkGeneration != 0 {
-		p.restartCause = errNetworkGenerationReplaced
-		p.localNetworkPending = true
 	}
+	localMappingCurrent := change.LocalMappingReady &&
+		(change.NetworkGenerationID == 0 || change.NetworkGenerationID >= p.networkGeneration)
+	if localMappingCurrent {
+		p.hints.localMapping = true
+	}
+	if change.RemoteNetworkChanged {
+		p.hints.remoteNetwork = true
+		// Match nativepeer.mergeChange: a remote network switch supersedes any
+		// unread mapping notice from the remote's previous network.
+		p.hints.remoteMapping = false
+	}
+	if change.RemoteMappingReady {
+		p.hints.remoteMapping = true
+	}
+	sendLocalMapping := localMappingCurrent && !change.Retired
 	p.mu.Unlock()
-	if change.LocalMappingReady && !change.Retired {
+	if sendLocalMapping {
 		p.sendControl(ctx, protocolsession.PeerPathMappingReady)
 	}
 	select {

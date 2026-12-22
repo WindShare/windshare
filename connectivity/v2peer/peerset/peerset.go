@@ -205,35 +205,44 @@ func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
 	return path, nil
 }
 
+type connectivityHints struct {
+	localMapping  bool
+	remoteMapping bool
+	localNetwork  bool
+	remoteNetwork bool
+}
+
+func (h connectivityHints) mappingReady() bool   { return h.localMapping || h.remoteMapping }
+func (h connectivityHints) networkChanged() bool { return h.localNetwork || h.remoteNetwork }
+func (h connectivityHints) any() bool            { return h.mappingReady() || h.networkChanged() }
+
 type Path struct {
-	sequence             uint64
-	networkGeneration    uint64
-	restartCause         error
-	mappingPending       bool
-	localNetworkPending  bool
-	remoteNetworkPending bool
-	supply               *transferlanes.RouteSupply
-	resourceActive       bool
-	retired              bool
-	closing              bool
-	resourceChanges      chan struct{}
-	deferred             *reservedAttempt
-	owner                *PeerSet
-	config               PathConfig
-	key                  pathKey
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	nativeMu             sync.Mutex
-	mu                   sync.Mutex
-	demand               Demand
-	slot                 *peerslot.Lease
-	binding              v2signal.Binding
-	lane                 session.LaneIdentity
-	laneDone             <-chan struct{}
-	result               Result
-	wake                 chan struct{}
-	done, ready          chan struct{}
-	readyOnce            sync.Once
+	sequence          uint64
+	networkGeneration uint64
+	restartCause      error
+	hints             connectivityHints
+	supply            *transferlanes.RouteSupply
+	resourceActive    bool
+	retired           bool
+	closing           bool
+	resourceChanges   chan struct{}
+	deferred          *reservedAttempt
+	owner             *PeerSet
+	config            PathConfig
+	key               pathKey
+	ctx               context.Context
+	cancel            context.CancelFunc
+	nativeMu          sync.Mutex
+	mu                sync.Mutex
+	demand            Demand
+	slot              *peerslot.Lease
+	binding           v2signal.Binding
+	lane              session.LaneIdentity
+	laneDone          <-chan struct{}
+	result            Result
+	wake              chan struct{}
+	done, ready       chan struct{}
+	readyOnce         sync.Once
 }
 
 func (p *Path) SetDemand(demand Demand) error {
@@ -328,9 +337,9 @@ const (
 func (p *Path) canWakeWaitLocked(reason waitReason) bool {
 	switch reason {
 	case waitForConnectivity:
-		return p.mappingPending || p.localNetworkPending || p.remoteNetworkPending
+		return p.hints.any()
 	case waitForNextWave:
-		return p.localNetworkPending || p.remoteNetworkPending
+		return p.hints.networkChanged()
 	default:
 		return false
 	}
@@ -346,17 +355,10 @@ func (p *Path) pollWait(reason waitReason) waitDisposition {
 		p.restartCause = nil
 		return waitWake
 	}
-	if reason == waitForBudget {
-		// No attempt or admitted lane is active during budget/backpressure waits;
-		// drop restartCause so it cannot abort the next attempt while keeping
-		// pending network hints for later connectivity or inter-wave waits.
-		p.restartCause = nil
-		return waitSleep
-	}
-	if p.restartCause != nil {
-		p.restartCause = nil
-		return waitWake
-	}
+	// No attempt or admitted lane is active during Path.wait; drop any
+	// interruption cause so waits are governed solely by waitReason and
+	// cannot leak a stale restart into the next attempt.
+	p.restartCause = nil
 	if p.canWakeWaitLocked(reason) {
 		return waitWake
 	}
@@ -389,6 +391,7 @@ func (p *Path) wait(delay time.Duration, reason waitReason) bool {
 				return true
 			}
 		case <-timer.C():
+			p.clearPendingRestart()
 			return true
 		}
 	}

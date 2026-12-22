@@ -102,8 +102,8 @@ func TestMappingNoticeOnlyShortensConnectivityWait(t *testing.T) {
 		if !receive(t, done) {
 			t.Fatal("budget wait did not complete")
 		}
-		if mapping, remoteNetwork := takePendingHints(path); !mapping || remoteNetwork {
-			t.Fatalf("budget wait hint state = (mapping=%v, remoteNetwork=%v), want (true, false)", mapping, remoteNetwork)
+		if hints := takePendingHints(path); !hints.mappingReady() || hints.networkChanged() {
+			t.Fatalf("budget wait hint state = %+v, want mapping only", hints)
 		}
 		go func() { done <- path.wait(MappingOpportunityDelay, waitForConnectivity) }()
 		nextTimer(t, clock, MappingOpportunityDelay)
@@ -111,8 +111,8 @@ func TestMappingNoticeOnlyShortensConnectivityWait(t *testing.T) {
 		if !receive(t, done) {
 			t.Fatal("late mapping did not wake the reserved opportunity")
 		}
-		if mapping, remoteNetwork := takePendingHints(path); !mapping || remoteNetwork {
-			t.Fatalf("connectivity wait hint state = (mapping=%v, remoteNetwork=%v), want (true, false)", mapping, remoteNetwork)
+		if hints := takePendingHints(path); !hints.mappingReady() || hints.networkChanged() {
+			t.Fatalf("connectivity wait hint state = %+v, want mapping only", hints)
 		}
 	})
 }
@@ -136,8 +136,8 @@ func TestNextWaveDiscardsStaleMappingNotice(t *testing.T) {
 		if stop := receive(t, done); stop != nil {
 			t.Fatalf("nextWave stopped unexpectedly: %+v", stop)
 		}
-		if mapping, remoteNetwork := pendingHints(path); mapping || remoteNetwork {
-			t.Fatalf("stale hints survived RefillWindow into fresh wave: mapping=%v remoteNetwork=%v", mapping, remoteNetwork)
+		if hints := pendingHints(path); hints.any() {
+			t.Fatalf("stale hints survived RefillWindow into fresh wave: %+v", hints)
 		}
 	})
 }
@@ -174,8 +174,8 @@ func TestRemoteNetworkChangeWakesNextWaveWithoutBypassingBudget(t *testing.T) {
 		if !receive(t, waitDone) {
 			t.Fatal("budget wait did not complete")
 		}
-		if mapping, remoteNetwork := takePendingHints(path); mapping || !remoteNetwork {
-			t.Fatalf("budget wait hint state = (mapping=%v, remoteNetwork=%v), want (false, true)", mapping, remoteNetwork)
+		if hints := takePendingHints(path); !hints.remoteNetwork || hints.mappingReady() || hints.localNetwork {
+			t.Fatalf("budget wait hint state = %+v, want remoteNetwork only", hints)
 		}
 
 		// MappingReady still cannot break nextWave, while RemoteNetworkChanged wakes it
@@ -226,7 +226,7 @@ func TestRemoteNetworkChangeWakesNextWaveWithoutBypassingBudget(t *testing.T) {
 		go func() { waitDone <- path.wait(MappingOpportunityDelay, waitForConnectivity) }()
 		nextTimer(t, clock, MappingOpportunityDelay)
 		path.handleNativeChange(t.Context(), remoteChange)
-		if !receive(t, waitDone) || !path.consumeConnectivityHint() {
+		if !receive(t, waitDone) || !takePendingHints(path).remoteNetwork {
 			t.Fatal("remote network change did not wake connectivity wait")
 		}
 	})
@@ -615,8 +615,8 @@ func TestInFlightConnectivityHintWakesAfterAttemptWithoutBackoff(t *testing.T) {
 			if !receive(t, waitDone) {
 				t.Fatal("budget wait did not complete")
 			}
-			if mapping, remoteNetwork := pendingHints(path); !mapping || !remoteNetwork {
-				t.Fatalf("waitForBudget lost pre-pending connectivity hints: mapping=%v remoteNetwork=%v", mapping, remoteNetwork)
+			if hints := pendingHints(path); !hints.remoteMapping || !hints.remoteNetwork || hints.localNetwork {
+				t.Fatalf("waitForBudget lost pre-pending connectivity hints: %+v", hints)
 			}
 		})
 	})

@@ -130,9 +130,12 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 	if !p.wait(max(RefillWindow-p.owner.config.Clock.Now().Sub(wave.started), 0), waitForNextWave) {
 		return &Result{Stopped: true}
 	}
-	// Discard stale mapping and remote-network hints from the spent wave so
-	// the fresh wave keeps its deferred late-mapping opportunity intact.
-	p.consumeConnectivityHint()
+	if stop := p.stopReason(); stop != nil {
+		return stop
+	}
+	// Discard stale connectivity hints from the spent wave so the fresh wave
+	// keeps its deferred late-mapping opportunity intact.
+	p.clearConnectivityHints()
 	*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 	return nil
 }
@@ -189,13 +192,21 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 }
 
 func (p *Path) reserveAttemptBudget(now time.Time, attempts int, limit time.Duration) (func(time.Duration), time.Duration) {
-	ready := p.consumeConnectivityHint()
-	if p.deferred != nil && (ready || attempts == AttemptsPerWave-1) {
+	// Only a ready port mapping justifies claiming the wave's deferred mapping
+	// reservation early; a network switch retires prior mappings instead of
+	// making one available, so mid-wave retries keep p.deferred intact for the
+	// new network's late mapping window.
+	if p.deferred != nil && (p.hasMappingHint() || attempts == AttemptsPerWave-1) {
+		p.clearConnectivityHints()
 		return p.takeDeferred(), 0
 	}
 	refund, delay := p.budget().reserve(now, limit)
 	if refund == nil && p.deferred != nil {
+		p.clearConnectivityHints()
 		return p.takeDeferred(), 0
+	}
+	if refund != nil {
+		p.clearConnectivityHints()
 	}
 	return refund, delay
 }
@@ -236,7 +247,7 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 		if stop := p.awaitContentDemand(); stop != nil {
 			return stop
 		}
-		p.consumeConnectivityHint()
+		p.clearConnectivityHints()
 		*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 		return nil
 	}
@@ -244,7 +255,7 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 		return &result
 	}
 	if progress == attemptAdmitted {
-		p.consumeConnectivityHint()
+		p.clearConnectivityHints()
 		*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 		return nil
 	}
@@ -302,10 +313,6 @@ func (p *Path) awaitContentDemand() *Result {
 
 func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity time.Duration, refund func(time.Duration)) (result Result, progress attemptProgress) {
 	started := p.owner.config.Clock.Now()
-	child, cancel := context.WithCancel(p.ctx)
-	defer cancel()
-	timer := p.owner.config.Clock.NewTimer(opportunity)
-	defer timer.Stop()
 	charged := false
 	settle := func() {
 		if !charged {
@@ -314,6 +321,22 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		}
 	}
 	defer settle()
+	p.mu.Lock()
+	retired := p.retired
+	if !retired {
+		// Any restart cause latched while no attempt or lane was active
+		// (e.g. during BrowseDemand dormancy, prepare queuing, or a timer race)
+		// belongs to an earlier phase and must not abort this fresh attempt.
+		p.restartCause = nil
+	}
+	p.mu.Unlock()
+	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
+		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, attemptUnstarted
+	}
+	child, cancel := context.WithCancel(p.ctx)
+	defer cancel()
+	timer := p.owner.config.Clock.NewTimer(opportunity)
+	defer timer.Stop()
 	deadline := timer.C()
 	// Guard only the synchronous start call with a background watchdog. Once
 	// start returns, awaitAttemptAdmission arbitrates deadline vs Done directly
@@ -516,6 +539,12 @@ func (p *Path) beginLaneSupervision(
 func (p *Path) handleSupervisionWake(retention *Timer, retainUntil *<-chan time.Time) (Result, string, bool) {
 	if cause := p.consumeRestart(); cause != nil {
 		return Result{Cause: cause}, p.directRestartReason(cause), true
+	}
+	p.mu.Lock()
+	retired := p.retired
+	p.mu.Unlock()
+	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
+		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, directReasonPathRetired, true
 	}
 	switch p.currentDemand() {
 	case NoDemand:

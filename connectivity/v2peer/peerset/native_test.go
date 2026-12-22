@@ -18,19 +18,18 @@ import (
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
-func pendingHints(p *Path) (mapping, remoteNetwork bool) {
+func pendingHints(p *Path) connectivityHints {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.mappingPending, p.remoteNetworkPending
+	return p.hints
 }
 
-func takePendingHints(p *Path) (mapping, remoteNetwork bool) {
+func takePendingHints(p *Path) connectivityHints {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	mapping, remoteNetwork = p.mappingPending, p.remoteNetworkPending
-	p.mappingPending = false
-	p.remoteNetworkPending = false
-	return mapping, remoteNetwork
+	hints := p.hints
+	p.hints = connectivityHints{}
+	return hints
 }
 
 type fakeNetwork struct{}
@@ -155,12 +154,12 @@ func TestAuthenticatedPathControlsWakeOnlyTheExistingOwnerAndRevokeRetires(t *te
 		receive(t, path.wake)
 		switch kind {
 		case protocolsession.PeerPathMappingReady:
-			if mapping, remoteNetwork := takePendingHints(path); !mapping || remoteNetwork {
-				t.Fatal("missing mapping-ready signal or leaked remote-network flag")
+			if hints := takePendingHints(path); !hints.mappingReady() || hints.networkChanged() {
+				t.Fatalf("unexpected mapping-ready hints: %+v", hints)
 			}
 		case protocolsession.PeerPathNetworkChanged:
-			if mapping, remoteNetwork := takePendingHints(path); !remoteNetwork || mapping {
-				t.Fatal("missing remote-network-changed signal or leaked mapping flag")
+			if hints := takePendingHints(path); !hints.remoteNetwork || hints.mappingReady() || hints.localNetwork {
+				t.Fatalf("unexpected remote-network-changed hints: %+v", hints)
 			}
 		case protocolsession.PeerPathRevoke:
 			if path.consumeRestart() == nil {
@@ -204,7 +203,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	}
 	first := receive(t, attempts)
 	path.mu.Lock()
-	path.mappingPending = true
+	path.hints.localMapping = true
 	path.mu.Unlock()
 	first.Close()
 	// Mapping readiness wakes the existing path without waiting out the retry
@@ -230,7 +229,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	second.admit()
 	receive(t, path.Ready())
 	path.mu.Lock()
-	path.mappingPending = true
+	path.hints.localMapping = true
 	path.mu.Unlock()
 	if err := path.SetDemand(NoDemand); err != nil {
 		t.Fatal(err)
