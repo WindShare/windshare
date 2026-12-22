@@ -41,3 +41,26 @@ it('cools attributable failures without converting profile exhaustion into perma
   expect(planner.select(1, 3, 31_000).urls).toEqual(first.urls)
   expect(new PeerProfilePlanner(new ICEEndpointPool()).select(1, 1, 0).urls).toEqual([])
 })
+
+it('resyncs ICEFactStore when the shared PeerNetworkGeneration rotates externally', () => {
+  const pool = new ICEEndpointPool(defaultICEEndpointPool().endpoints.slice(0, 1))
+  const network = new PeerNetworkGeneration()
+  const planner = new PeerProfilePlanner(pool, network)
+  const first = planner.select(1, 1, 0)
+  planner.observe(first, { kind: 'ice-error', endpoint: first.urls[0]!, code: 701 }, 1)
+  expect(planner.select(1, 2, 500).urls).toEqual([])
+
+  // External generation rotation must clear old-generation cooldowns and keep recording new-generation failures.
+  network.changed(1_000)
+  const second = planner.select(2, 3, 1_000)
+  expect(second.networkGenerationID).toBe(network.id)
+  expect(second.urls).toEqual(first.urls)
+
+  planner.observe(second, { kind: 'ice-error', endpoint: second.urls[0]!, code: 701 }, 1_001)
+  expect(planner.select(2, 4, 2_000).urls).toEqual([])
+
+  // Stale failures from an older generation must not cool down the active generation.
+  network.changed(3_000)
+  planner.observe(first, { kind: 'ice-error', endpoint: first.urls[0]!, code: 701 }, 3_001)
+  expect(planner.select(3, 5, 3_002).urls).toEqual(first.urls)
+})
