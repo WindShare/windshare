@@ -217,32 +217,42 @@ func (h connectivityHints) networkChanged() bool { return h.localNetwork || h.re
 func (h connectivityHints) any() bool            { return h.mappingReady() || h.networkChanged() }
 
 type Path struct {
-	sequence          uint64
+	sequence uint64
+	// networkGeneration tracks the highest observed local network generation
+	// monotonically (including installed leases and mapping notices).
 	networkGeneration uint64
-	restartCause      error
-	hints             connectivityHints
-	supply            *transferlanes.RouteSupply
-	resourceActive    bool
-	retired           bool
-	closing           bool
-	resourceChanges   chan struct{}
-	deferred          *reservedAttempt
-	owner             *PeerSet
-	config            PathConfig
-	key               pathKey
-	ctx               context.Context
-	cancel            context.CancelFunc
-	nativeMu          sync.Mutex
-	mu                sync.Mutex
-	demand            Demand
-	slot              *peerslot.Lease
-	binding           v2signal.Binding
-	lane              session.LaneIdentity
-	laneDone          <-chan struct{}
-	result            Result
-	wake              chan struct{}
-	done, ready       chan struct{}
-	readyOnce         sync.Once
+	// replacedGeneration advances only on LocalNetworkChanged so mapping
+	// notices can never trigger an active attempt or lane interruption.
+	replacedGeneration uint64
+	// activeGeneration binds the currently executing attempt/lane to its
+	// baseline local network generation for factual interruption checks.
+	activeGeneration uint64
+	// contentRestartLane scopes content-stall recovery to one admitted lane
+	// and is cleared with p.lane when supervision ends.
+	contentRestartLane session.LaneIdentity
+	hints              connectivityHints
+	supply             *transferlanes.RouteSupply
+	resourceActive     bool
+	retired            bool
+	closing            bool
+	resourceChanges    chan struct{}
+	deferred           *reservedAttempt
+	owner              *PeerSet
+	config             PathConfig
+	key                pathKey
+	ctx                context.Context
+	cancel             context.CancelFunc
+	nativeMu           sync.Mutex
+	mu                 sync.Mutex
+	demand             Demand
+	slot               *peerslot.Lease
+	binding            v2signal.Binding
+	lane               session.LaneIdentity
+	laneDone           <-chan struct{}
+	result             Result
+	wake               chan struct{}
+	done, ready        chan struct{}
+	readyOnce          sync.Once
 }
 
 func (p *Path) SetDemand(demand Demand) error {
@@ -351,10 +361,6 @@ func (p *Path) pollWait(reason waitReason) waitDisposition {
 	if p.ctx.Err() != nil || p.demand == NoDemand {
 		return waitStop
 	}
-	// No attempt or admitted lane is active during Path.wait; drop any
-	// interruption cause so waits are governed solely by waitReason and
-	// cannot leak a stale restart into the next attempt.
-	p.restartCause = nil
 	if p.retired || p.canWakeWaitLocked(reason) {
 		return waitWake
 	}
@@ -387,7 +393,6 @@ func (p *Path) wait(delay time.Duration, reason waitReason) bool {
 				return true
 			}
 		case <-timer.C():
-			p.clearPendingRestart()
 			return true
 		}
 	}

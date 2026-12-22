@@ -196,8 +196,11 @@ func TestRemoteNetworkChangeWakesNextWaveWithoutBypassingBudget(t *testing.T) {
 		if stop := receive(t, nextDone); stop != nil {
 			t.Fatalf("nextWave stopped unexpectedly: %+v", stop)
 		}
-		if path.hasConnectivityHint() || takePendingRestart(path) != nil {
-			t.Fatal("nextWave wake leaked stale connectivity hint or restart cause")
+		if path.hasConnectivityHint() {
+			t.Fatal("nextWave wake leaked stale connectivity hint")
+		}
+		if result, _, _, interrupted := path.activeInterruption(); interrupted {
+			t.Fatalf("nextWave wake left unexpected active interruption: %+v", result)
 		}
 		if wave.attempts != 0 || wave.started != clock.Now() {
 			t.Fatalf("nextWave did not start a fresh wave: %+v", wave)
@@ -373,6 +376,7 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 			demand:            ContentDemand,
 			resourceActive:    true,
 			networkGeneration: 1,
+			activeGeneration:  1,
 			config:            PathConfig{Native: native, Controls: controls},
 			wake:              make(chan struct{}, 1),
 			resourceChanges:   make(chan struct{}, 1),
@@ -440,6 +444,7 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 			demand:            ContentDemand,
 			resourceActive:    true,
 			networkGeneration: 1,
+			activeGeneration:  1,
 			config:            PathConfig{Native: native, Controls: controls},
 			wake:              make(chan struct{}, 1),
 			resourceChanges:   make(chan struct{}, 1),
@@ -460,8 +465,10 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 		}
 
 		path.handleNativeChange(t.Context(), <-changes)
-		if cause := takePendingRestart(path); !errors.Is(cause, errNetworkGenerationReplaced) {
-			t.Fatalf("restart cause = %v, want errNetworkGenerationReplaced", cause)
+		result, reason, _, interrupted := path.activeInterruption()
+		if !interrupted || !errors.Is(result.Cause, errNetworkGenerationReplaced) || reason != directReasonNetworkChanged {
+			t.Fatalf("activeInterruption = (%+v, %q, %v), want errNetworkGenerationReplaced/%q",
+				result, reason, interrupted, directReasonNetworkChanged)
 		}
 		path.mu.Lock()
 		gotGen := path.networkGeneration

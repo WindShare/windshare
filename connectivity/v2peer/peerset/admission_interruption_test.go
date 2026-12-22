@@ -82,17 +82,25 @@ func TestAwaitAttemptAdmissionRejectsNativeInterruptionsWhenDoneWins(t *testing.
 					tc.interrupt(ctx, cancel, path)
 
 					_, result, admitted := path.awaitAttemptAdmission(attempt, func() {}, nil, func() {}, func() {})
-					cancel()
 					if admitted {
+						cancel()
 						t.Fatalf("iter %d: awaitAttemptAdmission admitted interrupted path: result=%+v", iter, result)
 					}
 					if result.Stopped != tc.wantStopped || result.Scope != tc.wantScope || !errors.Is(result.Cause, tc.wantCause) {
+						cancel()
 						t.Fatalf("iter %d: result = %+v, want stopped=%v scope=%v cause=%v",
 							iter, result, tc.wantStopped, tc.wantScope, tc.wantCause)
 					}
-					if !tc.wantStopped && takePendingRestart(path) != nil {
-						t.Fatalf("iter %d: interruption left stale restartCause behind", iter)
+					if !tc.wantStopped && tc.wantScope == "" {
+						path.mu.Lock()
+						path.activeGeneration = path.networkGeneration
+						path.mu.Unlock()
+						if next, _, _, interrupted := path.activeInterruption(); interrupted {
+							cancel()
+							t.Fatalf("iter %d: replacement generation remained interrupted: %+v", iter, next)
+						}
 					}
+					cancel()
 					path.closeAttempt(attempt)
 					if _, usable := lanes.UsableLaneDone(lane); usable {
 						t.Fatalf("iter %d: closeAttempt left admitted lane attached", iter)

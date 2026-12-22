@@ -96,8 +96,11 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 				}
 			}
 			nextTimer(t, clock, DefaultAttemptBudget)
-			if path.hasConnectivityHint() || takePendingRestart(path) != nil {
-				t.Fatal("fresh wave leaked stale connectivity hint or restart cause")
+			if path.hasConnectivityHint() {
+				t.Fatal("fresh wave leaked stale connectivity hint")
+			}
+			if result, _, _, interrupted := path.activeInterruption(); interrupted {
+				t.Fatalf("fresh wave remained interrupted after advancing to gen 2: %+v", result)
 			}
 		})
 	})
@@ -162,8 +165,11 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 				}
 			}
 			nextTimer(t, clock, DefaultAttemptBudget)
-			if path.hasConnectivityHint() || takePendingRestart(path) != nil {
-				t.Fatal("fresh wave leaked stale connectivity hint or restart cause")
+			if path.hasConnectivityHint() {
+				t.Fatal("fresh wave leaked stale connectivity hint")
+			}
+			if result, _, _, interrupted := path.activeInterruption(); interrupted {
+				t.Fatalf("fresh wave remained interrupted after advancing to gen 2: %+v", result)
 			}
 		})
 	})
@@ -299,8 +305,12 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			if hints := pendingHints(path); !hints.localNetwork || hints.mappingReady() {
 				t.Fatalf("waitForBudget hint state = %+v, want localNetwork only", hints)
 			}
-			if cause := takePendingRestart(path); cause != nil {
-				t.Fatalf("waitForBudget left stale restartCause: %v", cause)
+			path.mu.Lock()
+			gotReplaced := path.replacedGeneration
+			gotContentLane := path.contentRestartLane
+			path.mu.Unlock()
+			if gotReplaced != 2 || gotContentLane != (session.LaneIdentity{}) {
+				t.Fatalf("waitForBudget state = (replacedGen=%d, contentLane=%+v), want (2, zero)", gotReplaced, gotContentLane)
 			}
 
 			// A retained localNetwork hint after waitForBudget must not consume
@@ -436,7 +446,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			synctest.Wait()
 
 			// Activating ContentDemand must admit the fresh generation cleanly
-			// without leaking restartCause or prematurely consuming p.deferred.
+			// without leaking an old-generation interruption or consuming p.deferred.
 			if err := path.SetDemand(ContentDemand); err != nil {
 				t.Fatal(err)
 			}
@@ -451,7 +461,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			}
 			select {
 			case extra := <-starts:
-				t.Fatalf("stale restartCause aborted healthy ContentDemand attempt and started attempt %d", extra)
+				t.Fatalf("prior local network switch aborted healthy ContentDemand attempt and started attempt %d", extra)
 			default:
 			}
 		})
@@ -516,10 +526,10 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		if hints := pendingHints(path); hints.localMapping || !hints.remoteMapping || !hints.localNetwork {
 			t.Fatalf("local switch did not supersede gen-1 local mapping cleanly: %+v", hints)
 		}
-		path.clearPendingRestart()
 		path.resourceDemand(false)
 		path.mu.Lock()
 		gotGen := path.networkGeneration
+		path.activeGeneration = gotGen
 		path.mu.Unlock()
 		if gotGen != 2 {
 			t.Fatalf("resourceDemand rewound path.networkGeneration to %d, want 2", gotGen)
@@ -527,7 +537,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 
 		// Drain the gen-1 PeerPathMappingReady sent earlier, then verify a stale
 		// gen-1 LocalMappingReady is ignored and a gen-2 LocalMappingReady never
-		// fabricates a restartCause.
+		// interrupts an active gen-2 attempt.
 		receive(t, controls.sent)
 		path.clearConnectivityHints()
 
@@ -551,8 +561,8 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		if hints := pendingHints(path); !hints.localMapping || hints.localNetwork {
 			t.Fatalf("gen-2 LocalMappingReady hints = %+v, want localMapping only", hints)
 		}
-		if cause := takePendingRestart(path); cause != nil {
-			t.Fatalf("gen-2 LocalMappingReady fabricated restartCause: %v", cause)
+		if result, _, _, interrupted := path.activeInterruption(); interrupted {
+			t.Fatalf("gen-2 LocalMappingReady interrupted active attempt: %+v", result)
 		}
 	})
 
@@ -821,6 +831,28 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		)
 		if hints := pendingHints(path); !hints.localNetwork {
 			t.Fatalf("failed stale-generation start cleared localNetwork hint: %+v", hints)
+		}
+
+		// Even if Start returns a live attempt while Native still holds the gen-1
+		// lease (and p.wake was already drained), executeStart must interrupt it
+		// immediately and keep localNetwork pending for the gen-2 replacement.
+		select {
+		case <-path.wake:
+		default:
+		}
+		staleResult, staleProgress := path.executeStart(
+			func(context.Context, v2signal.Binding) (Attempt, error) {
+				return newAttempt(), nil
+			},
+			v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{2, 1}, AttemptSequence: 2},
+			DefaultAttemptBudget,
+			func(time.Duration) {},
+		)
+		if staleProgress != attemptStarted || !errors.Is(staleResult.Cause, errNetworkGenerationReplaced) {
+			t.Fatalf("stale-generation live attempt = (%+v, %v), want (errNetworkGenerationReplaced, attemptStarted)", staleResult, staleProgress)
+		}
+		if hints := pendingHints(path); !hints.localNetwork {
+			t.Fatalf("stale-generation live attempt cleared localNetwork hint: %+v", hints)
 		}
 
 		// Once Start installs gen-2 lease and returns a live attempt, localNetwork clears.

@@ -90,12 +90,6 @@ func (p *Path) resourceDemand(direct bool) uint64 {
 
 var errNetworkGenerationReplaced = errors.New("network generation replaced")
 
-func (p *Path) clearPendingRestart() {
-	p.mu.Lock()
-	p.restartCause = nil
-	p.mu.Unlock()
-}
-
 func (p *Path) hasConnectivityHint() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -157,12 +151,12 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 	if change.Retired {
 		p.retired = true
 	}
-	if change.LocalNetworkChanged && (change.NetworkGenerationID == 0 || change.NetworkGenerationID > p.networkGeneration) {
+	if change.LocalNetworkChanged && change.NetworkGenerationID > p.networkGeneration {
 		p.hints.localNetwork = true
 		// A local network switch retires prior-generation sockets and gateway
 		// leases, so any unread local mapping from the previous generation is obsolete.
 		p.hints.localMapping = false
-		p.restartCause = errNetworkGenerationReplaced
+		p.replacedGeneration = change.NetworkGenerationID
 	}
 	if change.NetworkGenerationID > p.networkGeneration {
 		p.networkGeneration = change.NetworkGenerationID

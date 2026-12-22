@@ -335,10 +335,6 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	demand := p.demand
 	retired := p.retired
 	startGeneration := p.networkGeneration
-	// Any restart cause latched while no attempt or lane was active
-	// (e.g. during BrowseDemand dormancy, prepare queuing, or a timer race)
-	// belongs to an earlier phase and must not abort this fresh attempt.
-	p.restartCause = nil
 	p.mu.Unlock()
 	if stop := p.stopReasonFor(demand, retired); stop != nil {
 		return *stop, attemptUnstarted
@@ -377,14 +373,18 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		return Result{Cause: err}, attemptStarted
 	}
 	leaseGeneration := p.resourceDemand(false)
+	activeGen := startGeneration
+	if leaseGeneration > 0 {
+		activeGen = leaseGeneration
+	}
 	p.mu.Lock()
 	p.binding = binding
-	// Once this fresh attempt has started on the latest local generation,
-	// any localNetwork hint latched during Prepare is already satisfied and
-	// must not skip backoff or RefillWindow if this attempt later fails.
-	if p.restartCause == nil &&
-		((leaseGeneration > 0 && leaseGeneration >= p.networkGeneration) ||
-			(leaseGeneration == 0 && p.networkGeneration == startGeneration)) {
+	p.activeGeneration = activeGen
+	// Once this attempt covers the latest local network replacement generation
+	// (including a same-generation LocalNetworkChanged delivered while start()
+	// was running), settle localNetwork so a subsequent failure does not skip
+	// backoff or RefillWindow.
+	if activeGen >= p.replacedGeneration {
 		p.hints.localNetwork = false
 	}
 	p.mu.Unlock()
@@ -397,7 +397,8 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		p.binding = v2signal.Binding{}
 		p.lane = session.LaneIdentity{}
 		p.laneDone = nil
-		p.restartCause = nil
+		p.activeGeneration = 0
+		p.contentRestartLane = session.LaneIdentity{}
 		p.mu.Unlock()
 		if attempt != nil {
 			p.closeAttempt(attempt)
@@ -437,13 +438,19 @@ func (p *Path) awaitAttemptAdmission(
 	stopTimer func(),
 	settle func(),
 ) (session.LaneIdentity, Result, bool) {
+	// Check before entering select so a newer generation or retirement that
+	// arrived before or during start() still interrupts even when p.wake was
+	// already drained.
+	if interrupted, _, _, ok := p.activeInterruption(); ok {
+		return session.LaneIdentity{}, interrupted, false
+	}
 	done := attempt.Done()
 	for {
 		select {
 		case <-p.ctx.Done():
 			return session.LaneIdentity{}, Result{Stopped: true}, false
 		case <-p.wake:
-			if interrupted, _, _, ok := p.consumeActiveInterruption(); ok {
+			if interrupted, _, _, ok := p.activeInterruption(); ok {
 				return session.LaneIdentity{}, interrupted, false
 			}
 		case <-deadline:
@@ -456,7 +463,7 @@ func (p *Path) awaitAttemptAdmission(
 				// Re-check path liveness when <-done wins a select race against
 				// owner shutdown, retirement, or network replacement so executeStart's
 				// defer detaches the lane without publishing Ready or direct_path_admitted.
-				if interrupted, _, _, ok := p.consumeActiveInterruption(); ok {
+				if interrupted, _, _, ok := p.activeInterruption(); ok {
 					return session.LaneIdentity{}, interrupted, false
 				}
 				stopTimer()
@@ -468,12 +475,12 @@ func (p *Path) awaitAttemptAdmission(
 	}
 }
 
-func (p *Path) consumeActiveInterruption() (Result, string, Demand, bool) {
+func (p *Path) activeInterruption() (Result, string, Demand, bool) {
 	p.mu.Lock()
 	demand := p.demand
 	retired := p.retired
-	cause := p.restartCause
-	p.restartCause = nil
+	networkReplaced := p.replacedGeneration > p.activeGeneration
+	contentStalled := p.lane.ID != 0 && p.contentRestartLane == p.lane
 	p.mu.Unlock()
 	if p.ctx.Err() != nil || demand == NoDemand {
 		return Result{Stopped: true}, directReasonOwnerClosed, demand, true
@@ -482,8 +489,11 @@ func (p *Path) consumeActiveInterruption() (Result, string, Demand, bool) {
 	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
 		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, directReasonPathRetired, demand, true
 	}
-	if cause != nil {
-		return Result{Cause: cause}, directRestartReason(cause), demand, true
+	if networkReplaced {
+		return Result{Cause: errNetworkGenerationReplaced}, directReasonNetworkChanged, demand, true
+	}
+	if contentStalled {
+		return Result{Cause: errContentRouteExhausted}, directReasonContentStalled, demand, true
 	}
 	return Result{}, "", demand, false
 }
@@ -555,7 +565,7 @@ func (p *Path) beginLaneSupervision(
 }
 
 func (p *Path) handleSupervisionWake(retention *Timer, retainUntil *<-chan time.Time) (Result, string, bool) {
-	result, closeReason, demand, interrupted := p.consumeActiveInterruption()
+	result, closeReason, demand, interrupted := p.activeInterruption()
 	if interrupted {
 		return result, closeReason, true
 	}
