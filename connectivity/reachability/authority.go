@@ -70,7 +70,9 @@ func New(config Config) *Authority {
 		changes: make(chan struct{}, 1),
 	}
 }
-func (a *Authority) Changes() <-chan struct{} { return a.changes }
+func (a *Authority) Changes() <-chan struct{}        { return a.changes }
+func (a *Authority) Grace() time.Duration            { return a.config.Grace }
+func (a *Authority) OperationTimeout() time.Duration { return a.config.OperationTimeout }
 func (a *Authority) signal() {
 	select {
 	case a.changes <- struct{}{}:
@@ -100,10 +102,19 @@ func (a *Authority) SetDemand(d Demand) error {
 	if d.Endpoint.Generation <= a.retiredThrough {
 		return ErrInvalid
 	}
-	if _, exists := a.demands[d.ID]; !exists && len(a.demands) >= a.config.Capacity {
+	prev, hadPrev := a.demands[d.ID]
+	if !hadPrev && len(a.demands) >= a.config.Capacity {
 		return ErrCapacity
 	}
 	a.demands[d.ID] = d
+	nextKey := resourceKey{d.Endpoint, d.Scope}
+	a.syncResourceGraceLocked(nextKey, now)
+	if hadPrev {
+		prevKey := resourceKey{prev.Endpoint, prev.Scope}
+		if prevKey != nextKey {
+			a.syncResourceGraceLocked(prevKey, now)
+		}
+	}
 	a.cancelUnneeded(now)
 	a.signal()
 	return nil
@@ -111,8 +122,12 @@ func (a *Authority) SetDemand(d Demand) error {
 func (a *Authority) Withdraw(id string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.demands, id)
-	a.cancelUnneeded(a.config.Now())
+	now := a.config.Now()
+	if prev, exists := a.demands[id]; exists {
+		delete(a.demands, id)
+		a.syncResourceGraceLocked(resourceKey{prev.Endpoint, prev.Scope}, now)
+	}
+	a.cancelUnneeded(now)
 	a.signal()
 }
 func (a *Authority) Retire(generation uint64) {
@@ -140,6 +155,23 @@ func (a *Authority) demandUntil(key resourceKey, now time.Time, existing bool) t
 		}
 	}
 	return until
+}
+
+// Start the grace window as soon as a resource loses its last active demand
+// and clear it if demand returns, so a single delayed cleanup pass after Grace
+// revokes unneeded leases without requiring an intervening Reconcile pass.
+func (a *Authority) syncResourceGraceLocked(key resourceKey, now time.Time) {
+	r := a.resources[key]
+	if r == nil {
+		return
+	}
+	if a.needed(key, now, r.term != nil) {
+		r.graceUntil = time.Time{}
+		return
+	}
+	if !a.closed && key.endpoint.Generation > a.retiredThrough && r.graceUntil.IsZero() {
+		r.graceUntil = now.Add(a.config.Grace)
+	}
 }
 func (a *Authority) cancelUnneeded(now time.Time) {
 	for key, r := range a.resources {
