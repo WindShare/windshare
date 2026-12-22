@@ -656,6 +656,12 @@ fn vacant_join_bypasses_role_gate_and_host_refusal_cancels_fresh_reservation() {
     );
     let reg_init = fixture.frame("registerInitB64");
     let request = crate::access::RegistrationRequest::from_frame(fresh, &reg_init).unwrap();
+    assert_eq!(
+        relay
+            .handle(Input::Authorizing(&request), fixture.at)
+            .refusal,
+        None
+    );
     let auth = request.resolve(
         crate::access::RegistrationDecision::Granted(crate::access::Attribution::Anonymous),
         fixture.at,

@@ -98,14 +98,27 @@ impl Fixture {
         at: UnixMillis,
     ) -> RelayStep {
         let frame = self.frame(field);
-        let input = match crate::ingress::Control::inspect(connection, &frame) {
-            crate::ingress::Control::Authorize(request) => Input::Register(request.resolve(
-                crate::access::RegistrationDecision::Granted(crate::access::Attribution::Anonymous),
-                at,
-            )),
-            crate::ingress::Control::Ready(input) => input,
-        };
-        relay.handle(input, at)
+        match crate::ingress::Control::inspect(connection, &frame) {
+            crate::ingress::Control::Authorize(request) => {
+                let mut begin = relay.handle(Input::Authorizing(&request), at);
+                if begin.refusal.is_some() {
+                    return begin;
+                }
+                let mut step = relay.handle(
+                    Input::Register(request.resolve(
+                        crate::access::RegistrationDecision::Granted(
+                            crate::access::Attribution::Anonymous,
+                        ),
+                        at,
+                    )),
+                    at,
+                );
+                begin.outputs.append(&mut step.outputs);
+                step.outputs = begin.outputs;
+                step
+            }
+            crate::ingress::Control::Ready(input) => relay.handle(input, at),
+        }
     }
     fn begin_registration(&self, relay: &mut Relay) -> Work {
         work(&self.upload(relay))

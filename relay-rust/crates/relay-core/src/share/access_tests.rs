@@ -11,6 +11,10 @@ fn attributed(f: &Fixture, relay: &mut Relay) -> Record {
     let sender = connection(1);
     let _ = relay.handle(Input::Connected(sender), f.at);
     let request = RegistrationRequest::from_frame(sender, &f.frame("registerInitB64")).unwrap();
+    assert_eq!(
+        relay.handle(Input::Authorizing(&request), f.at).refusal,
+        None
+    );
     let step = relay.handle(
         Input::Register(request.resolve(RegistrationDecision::Granted(OWNER), f.at)),
         f.at,
@@ -89,13 +93,35 @@ fn grant_expires_and_cannot_authorize_another_connection_lifetime() {
     let _ = relay.handle(Input::Connected(sender), f.at);
     let request =
         |target| RegistrationRequest::from_frame(target, &f.frame("registerInitB64")).unwrap();
+    let expired_request = request(sender);
+    assert_eq!(
+        relay
+            .handle(Input::Authorizing(&expired_request), f.at)
+            .refusal,
+        None
+    );
     let expired = relay.handle(
         Input::Register(
-            request(sender).resolve(RegistrationDecision::Granted(OWNER), UnixMillis(0)),
+            expired_request.resolve(RegistrationDecision::Granted(OWNER), UnixMillis(0)),
         ),
         f.at,
     );
-    assert!(expired.refusal.is_some());
+    assert_eq!(expired.refusal, Some(Error::Unavailable));
+    assert!(expired.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            connection: target,
+            control: Control::Error(ErrorFrame::AccessDenied),
+        } if *target == sender
+    )));
+    assert!(relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::RegistrationRefused(ErrorFrame::AccessDenied),
+            ..
+        } if *target == sender
+    )));
     let wrong = relay.handle(
         Input::Register(request(connection(2)).resolve(RegistrationDecision::Granted(OWNER), f.at)),
         f.at,
@@ -344,6 +370,37 @@ fn register_checks_connection_state_and_bound_init_before_emitting_errors() {
         output,
         Output::Close(target) if *target == established
     )));
+
+    // 4) Skipping Input::Authorizing on a fresh AwaitingFirstFrame socket fails
+    //    closed without advancing admission or emitting policy error frames.
+    for (id, decision) in [
+        (12, RegistrationDecision::Granted(OWNER)),
+        (13, RegistrationDecision::Denied),
+    ] {
+        let direct = connection(id);
+        assert_eq!(relay.handle(Input::Connected(direct), f.at).refusal, None);
+        let req = RegistrationRequest::from_frame(direct, &f.frame("registerInitB64")).unwrap();
+        let step = relay.handle(Input::Register(req.resolve(decision, f.at)), f.at);
+        assert_eq!(step.refusal, Some(Error::Unavailable));
+        assert!(
+            !step
+                .outputs
+                .iter()
+                .any(|output| matches!(output, Output::Send { .. } | Output::ChallengeNeeded(_)))
+        );
+        assert!(step.outputs.iter().any(|output| matches!(
+            output,
+            Output::Close(target) if *target == direct
+        )));
+        assert!(relay.observer().0.iter().any(|obs| matches!(
+            obs,
+            Observation::Relay {
+                connection: Some(target),
+                decision: RelayDecision::HandshakeClosed(crate::handshake::CloseReason::UnexpectedFrame),
+                ..
+            } if *target == direct
+        )));
+    }
 }
 
 #[test]

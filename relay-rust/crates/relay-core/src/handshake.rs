@@ -75,7 +75,7 @@ impl Initiation {
 pub enum Phase {
     /// The connection has not yet named its role.
     AwaitingFirstFrame,
-    /// A fresh registration waits on asynchronous host policy resolution.
+    /// A fresh registration waits on host policy resolution.
     AwaitingAuthorization,
     /// A resume waits for the token its registration committed.
     AwaitingResumeCredential,
@@ -332,20 +332,19 @@ impl ControlHandshake {
         Ok(())
     }
 
-    /// Advances a validated fresh registration once host policy has resolved,
-    /// accepting either synchronous first-frame admission or the matching
-    /// in-flight authorization.
+    /// Advances a validated fresh registration after [`Self::begin_authorization`]
+    /// once host policy has resolved for that exact initiation.
     pub fn receive_registration(&mut self, init: RegisterInit, now: UnixMillis) -> Step<'static> {
         let (awaiting, _) = match self.take_pending(now, CloseReason::UnexpectedFrame) {
             Ok(pending) => pending,
             Err(reason) => return Step::Close(reason),
         };
-        if init.mode() != RegistrationMode::Fresh {
-            return Step::Close(CloseReason::UnexpectedFrame);
-        }
         match awaiting {
-            Awaiting::FirstFrame => self.registration(init, now),
-            Awaiting::Authorization(expected) if expected == init => self.registration(init, now),
+            Awaiting::Authorization(expected)
+                if init.mode() == RegistrationMode::Fresh && expected == init =>
+            {
+                self.registration(init, now)
+            }
             _ => Step::Close(CloseReason::UnexpectedFrame),
         }
     }

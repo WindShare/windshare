@@ -144,14 +144,17 @@ impl Fixture {
                 frame: &init,
             }
         } else {
-            Input::Register(
+            let request =
                 windshare_relay_core::access::RegistrationRequest::from_frame(connection, &init)
-                    .unwrap()
-                    .resolve(
-                        windshare_relay_core::access::RegistrationDecision::Granted(attribution),
-                        now,
-                    ),
-            )
+                    .unwrap();
+            assert_eq!(
+                relay.handle(Input::Authorizing(&request), now).refusal,
+                None
+            );
+            Input::Register(request.resolve(
+                windshare_relay_core::access::RegistrationDecision::Granted(attribution),
+                now,
+            ))
         };
         let outcome = relay.handle(input, now);
         let request = outcome

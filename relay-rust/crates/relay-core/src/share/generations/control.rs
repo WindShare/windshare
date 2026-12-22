@@ -186,11 +186,7 @@ impl Generations {
         let Role::Handshake { handshake, .. } = &socket.role else {
             return Err(Error::Unavailable);
         };
-        if matches!(
-            handshake.phase(),
-            crate::handshake::Phase::AwaitingFirstFrame
-                | crate::handshake::Phase::AwaitingAuthorization
-        ) {
+        if handshake.phase() == crate::handshake::Phase::AwaitingAuthorization {
             Ok(Ok(()))
         } else {
             Ok(Err(CloseReason::UnexpectedFrame))

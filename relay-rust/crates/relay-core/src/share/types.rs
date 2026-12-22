@@ -57,8 +57,8 @@ pub enum Input<'a> {
     /// The host allocates a never-reused lifetime before accepting this socket.
     /// Hibernating hosts must persist their generation allocator independently.
     Connected(ConnectionRef),
-    /// Records that a validated fresh registration is waiting on asynchronous
-    /// host policy, rejecting concurrent frames on the same socket while
+    /// Records that a validated fresh registration is waiting on host policy
+    /// resolution, rejecting concurrent frames on the same socket while
     /// keeping its original first-frame deadline.
     Authorizing(&'a crate::access::RegistrationRequest),
     /// Current host authorization bound to this exact fresh registration.

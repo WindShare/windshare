@@ -505,6 +505,13 @@ fn authorization_preserves_deadline_rejects_concurrent_frames_and_accepts_resolv
     );
     assert_eq!(non_fresh.phase(), Phase::Finished);
 
+    let mut unbegun = vector.open();
+    assert_eq!(
+        unbegun.receive_registration(init, OPENED_AT),
+        Step::Close(CloseReason::UnexpectedFrame)
+    );
+    assert_eq!(unbegun.phase(), Phase::Finished);
+
     let mut concurrent = vector.open();
     let deadline = concurrent.deadline().unwrap();
     assert_eq!(concurrent.begin_authorization(init, OPENED_AT), Ok(()));
