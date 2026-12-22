@@ -304,18 +304,6 @@ func (w *peerWave) afterAttempt(attempt attemptExecution) *waveOutcome {
 		}
 		return nil
 	}
-	if p.allowsLocalWaveRestart() && errors.Is(result.Cause, errNetworkGenerationReplaced) {
-		// Restore the wave slot spent by a stale-generation lease after the
-		// wave already rotated to a newer generation while keeping the shared
-		// receive budget charged.
-		staleSlot := attempt.generation < w.generation
-		if staleSlot {
-			w.attempts = max(w.attempts-1, 0)
-			w.opportunities = max(w.opportunities-1, 0)
-		}
-		p.setResourceActive(w.deferred != nil || staleSlot)
-		return nil
-	}
 	p.settleFailedAttemptHints(attempt.preHints, attempt.generation)
 	p.setResourceActive(w.deferred != nil)
 	if !p.wait(time.Duration(w.attempts)*time.Second, waitForConnectivity) {
