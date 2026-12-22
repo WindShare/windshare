@@ -53,12 +53,11 @@ fn open_console(
     let console = Console::open(endpoint, db, access.clone(), identity, Some(service))
         .unwrap()
         .unwrap();
-    assert!(console.login_page(10).is_none());
+    let page = |now| console.login_page(&access.public_access(now).unwrap());
+    assert!(page(10).is_none());
     access.observe_device_login(generation.issuer, true);
-    assert_eq!(
-        console.login_page(10).as_deref(),
-        Some("https://service.example/device")
-    );
+    assert_eq!(page(10).as_deref(), Some("https://service.example/device"));
+    assert!(page(generation.expires_at).is_none());
     console
 }
 

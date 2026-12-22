@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 use windshare_relay_access::{
-    AccountId, Credential, CredentialId, CredentialState, Digest, Issuer, trust::Generation,
+    AccountId, Credential, CredentialId, CredentialState, Digest, Issuer,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,26 +228,6 @@ impl Service {
         if state.controller == Some(issuer) {
             state.login_issuer = supported.then_some(issuer);
         }
-    }
-
-    pub(crate) fn login_generation(&self, issuer: Issuer, now: u64) -> Option<Generation> {
-        let state = self.read();
-        if state.login_issuer != Some(issuer)
-            || state.controller != Some(issuer)
-            || !state.active_issuers.contains(&issuer)
-            || !state
-                .authorities
-                .policies
-                .get(&issuer)
-                .is_some_and(|policy| policy.admission == super::Admission::Accepting)
-        {
-            return None;
-        }
-        state
-            .authorities
-            .trusted
-            .generation(issuer)
-            .filter(|generation| generation.usable(now))
     }
 
     pub(crate) fn restore_devices(&self, restored: DeviceKeys) {

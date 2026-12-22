@@ -26,7 +26,7 @@ const OPTIONAL_ATTRIBUTE: u16 = 0x8000;
 const IPV4_FAMILY: u8 = 1;
 const IPV6_FAMILY: u8 = 2;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Invalid {
     Size,
     Header,
@@ -34,56 +34,66 @@ pub(super) enum Invalid {
     Fingerprint,
 }
 
-/// Stateless UDP Binding profile: no credentials, transaction cache, or redirects.
-/// Unsupported required extensions receive 420 instead of silently succeeding.
-pub(super) fn binding_response(data: &[u8], remote: SocketAddr) -> Result<Vec<u8>, Invalid> {
-    if !(HEADER_BYTES..=MAX_DATAGRAM_BYTES).contains(&data.len()) {
-        return Err(Invalid::Size);
+/// Only fixed-cost framing belongs before admission. Attribute work, including
+/// fingerprint verification and 420 responses, must stay within the budget.
+pub(super) struct BindingFrame<'a>(&'a [u8]);
+
+impl<'a> BindingFrame<'a> {
+    pub(super) fn parse(data: &'a [u8]) -> Result<Self, Invalid> {
+        if !(HEADER_BYTES..=MAX_DATAGRAM_BYTES).contains(&data.len()) {
+            return Err(Invalid::Size);
+        }
+        if read_u16(data) != BINDING_REQUEST
+            || data[4..8] != MAGIC_COOKIE
+            || usize::from(read_u16(&data[2..])) + HEADER_BYTES != data.len()
+            || !data.len().is_multiple_of(ALIGNMENT)
+        {
+            return Err(Invalid::Header);
+        }
+        Ok(Self(data))
     }
-    if read_u16(data) != BINDING_REQUEST
-        || data[4..8] != MAGIC_COOKIE
-        || usize::from(read_u16(&data[2..])) + HEADER_BYTES != data.len()
-        || !data.len().is_multiple_of(ALIGNMENT)
-    {
-        return Err(Invalid::Header);
+
+    pub(super) fn response(self, remote: SocketAddr) -> Result<Vec<u8>, Invalid> {
+        let data = self.0;
+        let unknown = attributes(data)?;
+        let mut response = data[..HEADER_BYTES].to_vec();
+        if unknown.is_empty() {
+            response[..2].copy_from_slice(&BINDING_SUCCESS.to_be_bytes());
+            let mut address = vec![
+                0,
+                if remote.ip().to_canonical().is_ipv4() {
+                    IPV4_FAMILY
+                } else {
+                    IPV6_FAMILY
+                },
+            ];
+            address.extend_from_slice(&(remote.port() ^ PORT_MASK).to_be_bytes());
+            let octets = match remote.ip().to_canonical() {
+                std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
+                std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
+            };
+            address.extend(
+                octets
+                    .iter()
+                    .zip(&data[4..HEADER_BYTES])
+                    .map(|(byte, mask)| byte ^ mask),
+            );
+            append_attribute(&mut response, XOR_MAPPED_ADDRESS, &address);
+        } else {
+            response[..2].copy_from_slice(&BINDING_ERROR.to_be_bytes());
+            // An empty reason phrase keeps the unauthenticated error reply small.
+            append_attribute(&mut response, ERROR_CODE, &[0, 0, 4, 20]);
+            let unknown: Vec<u8> = unknown.iter().flat_map(|kind| kind.to_be_bytes()).collect();
+            append_attribute(&mut response, UNKNOWN_ATTRIBUTES, &unknown);
+        }
+        let length =
+            u16::try_from(response.len() + ATTRIBUTE_HEADER_BYTES + ALIGNMENT - HEADER_BYTES)
+                .expect("bounded STUN response");
+        response[2..4].copy_from_slice(&length.to_be_bytes());
+        let fingerprint = fingerprint(&response).to_be_bytes();
+        append_attribute(&mut response, FINGERPRINT, &fingerprint);
+        Ok(response)
     }
-    let unknown = attributes(data)?;
-    let mut response = data[..HEADER_BYTES].to_vec();
-    if unknown.is_empty() {
-        response[..2].copy_from_slice(&BINDING_SUCCESS.to_be_bytes());
-        let mut address = vec![
-            0,
-            if remote.ip().to_canonical().is_ipv4() {
-                IPV4_FAMILY
-            } else {
-                IPV6_FAMILY
-            },
-        ];
-        address.extend_from_slice(&(remote.port() ^ PORT_MASK).to_be_bytes());
-        let octets = match remote.ip().to_canonical() {
-            std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
-            std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
-        };
-        address.extend(
-            octets
-                .iter()
-                .zip(&data[4..HEADER_BYTES])
-                .map(|(byte, mask)| byte ^ mask),
-        );
-        append_attribute(&mut response, XOR_MAPPED_ADDRESS, &address);
-    } else {
-        response[..2].copy_from_slice(&BINDING_ERROR.to_be_bytes());
-        // An empty reason phrase keeps the unauthenticated error reply small.
-        append_attribute(&mut response, ERROR_CODE, &[0, 0, 4, 20]);
-        let unknown: Vec<u8> = unknown.iter().flat_map(|kind| kind.to_be_bytes()).collect();
-        append_attribute(&mut response, UNKNOWN_ATTRIBUTES, &unknown);
-    }
-    let length = u16::try_from(response.len() + ATTRIBUTE_HEADER_BYTES + ALIGNMENT - HEADER_BYTES)
-        .expect("bounded STUN response");
-    response[2..4].copy_from_slice(&length.to_be_bytes());
-    let fingerprint = fingerprint(&response).to_be_bytes();
-    append_attribute(&mut response, FINGERPRINT, &fingerprint);
-    Ok(response)
 }
 
 fn attributes(data: &[u8]) -> Result<Vec<u16>, Invalid> {

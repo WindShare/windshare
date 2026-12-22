@@ -2,7 +2,7 @@ use super::{
     config::Limits,
     limits::Limiter,
     metrics::{ListenerStatus, Serving},
-    protocol::binding_response,
+    protocol::{BindingFrame, Invalid},
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
@@ -87,6 +87,11 @@ pub(super) fn bind(address: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
+fn record_invalid(status: &ListenerStatus, remote: SocketAddr, length: usize, reason: Invalid) {
+    status.metrics.invalid.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(event = "stun_invalid", listener_id = status.id, %remote, length, ?reason);
+}
+
 pub(super) async fn serve(
     mut socket: impl Datagram,
     limits: Limits,
@@ -116,16 +121,22 @@ pub(super) async fn serve(
             }
         };
         status.metrics.received.fetch_add(1, Ordering::Relaxed);
+        let frame = match BindingFrame::parse(&buffer[..length]) {
+            Ok(frame) => frame,
+            Err(reason) => {
+                record_invalid(&status, remote, length, reason);
+                continue;
+            }
+        };
         if let Err(reason) = limiter.admit(remote.ip(), Instant::now()) {
             status.metrics.limited.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(event = "stun_limited", listener_id = status.id, %remote, ?reason);
             continue;
         }
-        let response = match binding_response(&buffer[..length], remote) {
+        let response = match frame.response(remote) {
             Ok(response) => response,
             Err(reason) => {
-                status.metrics.invalid.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(event = "stun_invalid", listener_id = status.id, %remote, length, ?reason);
+                record_invalid(&status, remote, length, reason);
                 continue;
             }
         };

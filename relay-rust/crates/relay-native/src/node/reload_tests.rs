@@ -37,7 +37,8 @@ fn configured_node() -> (TempDir, Endpoint, Runtime, Settings) {
 }
 
 fn describe(node: &Runtime, endpoint: &Endpoint) -> serde_json::Value {
-    let body = node.descriptor(endpoint).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_slice(&node.descriptor(endpoint).unwrap()).unwrap();
     let payload = URL_SAFE_NO_PAD
         .decode(body["descriptor"].as_str().unwrap())
         .unwrap();
@@ -46,7 +47,13 @@ fn describe(node: &Runtime, endpoint: &Endpoint) -> serde_json::Value {
 
 fn assert_public_settings(node: &Runtime, endpoint: &Endpoint, capacity: u64, anonymous: bool) {
     assert_eq!(node.governor.capacity(), Some(capacity));
-    assert_eq!(node.access.anonymous(), anonymous);
+    assert_eq!(
+        node.access
+            .public_access(now().unsigned_abs())
+            .unwrap()
+            .anonymous,
+        anonymous
+    );
     let descriptor = describe(node, endpoint);
     assert_eq!(descriptor["public_capacity_bytes_per_second"], capacity);
     if node.available() {

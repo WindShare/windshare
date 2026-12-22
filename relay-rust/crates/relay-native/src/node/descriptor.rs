@@ -1,13 +1,14 @@
-use super::{Identity, Runtime, Services, usage::Reporter};
+use super::{Identity, Runtime, Services, access::PublicAccess, usage::Reporter};
 use anyhow::{Result, anyhow};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
+use hyper::body::Bytes;
 use std::sync::atomic::Ordering;
 use windshare_relay_access::{Credential, trust};
 
-pub use windshare_relay_access::descriptor::Envelope as GossipEnvelope;
 use windshare_relay_access::descriptor::{
-    DESCRIPTOR_VERSION, NODE_PLATFORM_NATIVE, PublicRelay, Purpose, offers_community_service,
+    DESCRIPTOR_VERSION, Envelope, NODE_PLATFORM_NATIVE, PublicRelay, Purpose,
+    offers_community_service,
 };
 
 // Re-sign self gossip envelopes at a cadence shorter than Discovery's 10m
@@ -23,7 +24,7 @@ pub enum GossipDescriptor {
     /// (for example an official seed or temporarily exhausted relay without STUN).
     ObserverOnly,
     /// Signed gossip descriptor for a contributing community node.
-    Advertise(GossipEnvelope),
+    Advertise(Envelope),
 }
 
 pub(super) struct CachedGossip {
@@ -31,6 +32,14 @@ pub(super) struct CachedGossip {
     revision: u64,
     valid_until: u64,
     descriptor: GossipDescriptor,
+}
+
+pub(super) struct CachedLive {
+    endpoint: String,
+    revision: u64,
+    issued_at: u64,
+    access: Option<PublicAccess>,
+    body: Bytes,
 }
 
 /// Immutable node identity installed once at startup with pre-derived key material
@@ -79,6 +88,7 @@ impl InstalledIdentity {
 
 struct DescriptorSnapshot {
     services: Services,
+    access: Option<PublicAccess>,
     stun_urls: Vec<String>,
     zone: String,
     region: String,
@@ -209,8 +219,24 @@ impl Runtime {
                     .collect()
             };
         services.stun = !stun_urls.is_empty();
+        let access = self.access.public_access(timestamp.unsigned_abs());
+        let public_relay = match access {
+            _ if !state.settings.access.contributing => PublicRelay::Disabled,
+            None => PublicRelay::Unavailable,
+            _ if state.storage_failed || !services.relay => PublicRelay::Unavailable,
+            _ if state.budgets.public_exhausted(&state.settings, timestamp)
+                || state.budgets.node_remaining(&state.settings) == 0 =>
+            {
+                PublicRelay::BudgetExhausted
+            }
+            _ if state.unavailable => PublicRelay::Unavailable,
+            Some(access) => PublicRelay::Enabled {
+                anonymous: access.anonymous,
+            },
+        };
         Ok(DescriptorSnapshot {
             services,
+            access,
             stun_urls,
             zone: state.settings.zone.clone(),
             region: state.settings.region.clone(),
@@ -222,29 +248,60 @@ impl Runtime {
             operator: state.settings.operator.clone(),
             provider: state.settings.provider.clone(),
             authority: state.settings.authority.clone(),
-            public_relay: if !state.settings.access.contributing {
-                PublicRelay::Disabled
-            } else if state.storage_failed
-                || !state.settings.services.relay
-                || !self.access.public_enabled()
-            {
-                PublicRelay::Unavailable
-            } else if state.budgets.public_exhausted(&state.settings, timestamp)
-                || state.budgets.node_remaining(&state.settings) == 0
-            {
-                PublicRelay::BudgetExhausted
-            } else if state.unavailable {
-                PublicRelay::Unavailable
-            } else {
-                PublicRelay::Enabled {
-                    anonymous: self.access.anonymous(),
-                }
-            },
+            public_relay,
         })
     }
 
-    pub(crate) fn descriptor(&self, endpoint: &crate::Endpoint) -> Result<serde_json::Value> {
-        self.sign_descriptor(endpoint, Purpose::Live)
+    pub(crate) fn descriptor(&self, endpoint: &crate::Endpoint) -> Result<Bytes> {
+        self.live_descriptor(endpoint, super::now)
+    }
+
+    fn live_descriptor(
+        &self,
+        endpoint: &crate::Endpoint,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<Bytes> {
+        // Only Live readers share this lock. A burst at a second boundary should
+        // perform one signature without keeping the egress ledger locked.
+        let mut cache = self
+            .live_cache
+            .lock()
+            .map_err(|_| anyhow!("live descriptor cache"))?;
+        let timestamp = clock();
+        let now = timestamp.unsigned_abs();
+        let revision = self.descriptor_revision.load(Ordering::Acquire);
+        if let Some(cached) = cache.as_ref()
+            && cached.issued_at == now
+            && cached.revision == revision
+            && cached.endpoint == endpoint.as_str()
+            && cached.access == self.access.public_access(now)
+        {
+            return Ok(cached.body.clone());
+        }
+        let snapshot = self.descriptor_snapshot(timestamp, endpoint)?;
+        let envelope = self.sign_envelope(endpoint, Purpose::Live, now, &snapshot)?;
+        let body = Bytes::from(serde_json::to_vec(&serde_json::json!({
+            "version": envelope.version,
+            "relay_url": endpoint.relay_url(),
+            "descriptor": envelope.descriptor,
+            "signature": envelope.signature,
+        }))?);
+        if self.descriptor_revision.load(Ordering::Acquire) == revision {
+            *cache = Some(CachedLive {
+                endpoint: endpoint.as_str().to_owned(),
+                revision,
+                issued_at: now,
+                access: snapshot.access,
+                body: body.clone(),
+            });
+            drop(cache);
+            tracing::trace!(
+                event = "discovery_live_descriptor_cached",
+                revision,
+                issued_at = now
+            );
+        }
+        Ok(body)
     }
 
     pub(crate) fn gossip_descriptor(&self, endpoint: &crate::Endpoint) -> Result<GossipDescriptor> {
@@ -302,22 +359,15 @@ impl Runtime {
         Ok(descriptor)
     }
 
+    #[cfg(test)]
     pub(crate) fn sign_descriptor(
         &self,
         endpoint: &crate::Endpoint,
         purpose: Purpose,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<Envelope> {
         let timestamp = super::now();
-        let now = timestamp.unsigned_abs();
-        // Snapshot settings together so signing and access checks can run outside the state lock.
         let snapshot = self.descriptor_snapshot(timestamp, endpoint)?;
-        let envelope = self.sign_envelope(endpoint, purpose, now, &snapshot)?;
-        Ok(serde_json::json!({
-            "version": envelope.version,
-            "relay_url": endpoint.relay_url(),
-            "descriptor": envelope.descriptor,
-            "signature": envelope.signature,
-        }))
+        self.sign_envelope(endpoint, purpose, timestamp.unsigned_abs(), &snapshot)
     }
 
     fn sign_envelope(
@@ -326,17 +376,16 @@ impl Runtime {
         purpose: Purpose,
         now: u64,
         snapshot: &DescriptorSnapshot,
-    ) -> Result<GossipEnvelope> {
+    ) -> Result<Envelope> {
         let identity = self
             .identity
             .get()
             .ok_or_else(|| anyhow!("missing node identity"))?;
-        let accepting = self.access.public_enabled();
-        let login_page = self
-            .console
-            .get()
-            .filter(|_| snapshot.services.relay && accepting)
-            .and_then(|console| console.login_page(now));
+        let login_page = snapshot
+            .access
+            .as_ref()
+            .filter(|_| snapshot.services.relay)
+            .and_then(|access| self.console.get()?.login_page(access));
         let descriptor = serde_json::json!({
             "version": DESCRIPTOR_VERSION,
             "node_id": identity.id(),
@@ -360,7 +409,7 @@ impl Runtime {
         });
         let payload = serde_json::to_vec(&descriptor)?;
         let signed = trust::sign(purpose.domain(), &payload, identity.signing_key());
-        Ok(GossipEnvelope {
+        Ok(Envelope {
             version: DESCRIPTOR_VERSION,
             descriptor: URL_SAFE_NO_PAD.encode(&payload),
             signature: URL_SAFE_NO_PAD.encode(&signed[payload.len()..]),
