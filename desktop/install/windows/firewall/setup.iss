@@ -1,4 +1,5 @@
 const
+  FirewallTask = 'firewall';
   UacCancelled = 1223;
 
 type

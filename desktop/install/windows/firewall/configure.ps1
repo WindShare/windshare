@@ -15,6 +15,6 @@ ${function:Write-WindShareRules}
 "@
 
 # The CLI consumes JSON. Setup needs the writer's exit code, including UAC cancellation.
-$result = Invoke-WindShareElevation | ConvertFrom-Json
+$result = Invoke-WindShareElevation -RulesScript $RulesScript | ConvertFrom-Json
 if ($null -eq $result.Code) { exit 1 }
 exit $result.Code

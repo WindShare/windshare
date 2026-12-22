@@ -11,7 +11,7 @@ import (
 // These subprocess tests shadow every firewall command. They exercise the shipped
 // scripts and PowerShell's actual quoting/JSON behavior without changing host policy.
 func TestWindowsOwnedRuleWriter(t *testing.T) {
-	for _, scenario := range []string{"new", "repair", "remove", "conflict", "failure"} {
+	for _, scenario := range []string{"new", "existing", "missing-tcp", "remove", "conflict", "failure", "read-error"} {
 		t.Run(scenario, func(t *testing.T) {
 			log := filepath.Join(t.TempDir(), "calls.jsonl")
 			prefix := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = " + quotePowerShell(scenario) + "\n" + fakeRuleCommands
@@ -37,9 +37,9 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 				}
 				return
 			}
-			if scenario == "failure" {
-				if result.Code == 0 || result.Detail == "" {
-					t.Fatal(result)
+			if scenario == "failure" || scenario == "read-error" {
+				if result.Code == 0 || result.Detail == "" || len(calls) != 0 {
+					t.Fatal(result, string(calls))
 				}
 				return
 			}
@@ -48,6 +48,9 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 			}
 			created, removed := 0, 0
 			for line := range strings.SplitSeq(strings.TrimSpace(string(calls)), "\n") {
+				if line == "" {
+					continue
+				}
 				var call struct{ Action, Name, Program, Protocol, Profile, Group, Direction, Enabled, Operation string }
 				if err := json.Unmarshal([]byte(line), &call); err != nil {
 					t.Fatal(err)
@@ -56,18 +59,23 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 					removed++
 					continue
 				}
+				if scenario == "missing-tcp" && call.Protocol != "TCP" {
+					t.Fatal(call)
+				}
 				created++
 				if call.Program != `C:\Wind's $app\wind.exe` || call.Action != "Allow" || call.Profile != "Any" || call.Group != "WindShare installation" || call.Direction != "Inbound" || call.Enabled != "True" ||
 					(call.Protocol != "UDP" && call.Protocol != "TCP") {
 					t.Fatal(call)
 				}
 			}
-			wantCreated, wantRemoved := 2, 0
-			if scenario == "repair" || scenario == "remove" {
+			wantCreated, wantRemoved := 0, 0
+			switch scenario {
+			case "new":
+				wantCreated = 2
+			case "missing-tcp":
+				wantCreated = 1
+			case "remove":
 				wantRemoved = 2
-			}
-			if scenario == "remove" {
-				wantCreated = 0
 			}
 			if created != wantCreated || removed != wantRemoved {
 				t.Fatal(created, removed, string(calls))
@@ -77,12 +85,18 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 }
 
 const fakeRuleCommands = `
+# Loading NetSecurity for one missing mock would replace the other fake commands.
+Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility -ErrorAction Stop
+$PSModuleAutoLoadingPreference = 'None'
 function Get-NetFirewallRule {
-    [CmdletBinding()] param($PolicyStore)
-    if ($PolicyStore -ne 'PersistentStore') { throw 'Unexpected rule store.' }
+    [CmdletBinding()] param($PolicyStore, [string[]]$Name)
+    if ($PolicyStore -ne 'PersistentStore' -or $Name.Count -ne 2) { throw 'Unexpected rule store.' }
+    if ($Scenario -eq 'read-error') { Write-Error 'Policy unavailable.'; return }
     if ($Scenario -eq 'new') { return }
     foreach ($plan in $plans) {
-        [pscustomobject]@{ Name = $plan.Name; Group = $(if ($Scenario -eq 'conflict') { 'other owner' } else { $ownedGroup }) }
+        if ($plan.Name -notin $Name) { throw 'Missing rule identity.' }
+        if ($Scenario -in 'missing-tcp','failure' -and $plan.Protocol -eq 'TCP') { continue }
+        [pscustomobject]@{ Name = $plan.Name; Profile = 'Private'; Group = $(if ($Scenario -eq 'conflict') { 'other owner' } else { $ownedGroup }) }
     }
 }
 function Get-NetFirewallApplicationFilter {

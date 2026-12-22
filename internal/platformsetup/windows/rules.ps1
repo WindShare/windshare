@@ -15,7 +15,13 @@ try {
             Group = $ownedGroup; Program = $path; Direction = 'Inbound'; Action = 'Allow';
             Protocol = $_; Profile = 'Any'; Enabled = 'True'; PolicyStore = 'PersistentStore' }
     }
-    $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop)
+    # A missing name is expected on first install. Treat every other query
+    # failure as inconclusive before changing either protocol.
+    $queryErrors = @()
+    $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore -Name $plans.Name -ErrorAction SilentlyContinue -ErrorVariable queryErrors)
+    foreach ($failure in $queryErrors) {
+        if ($failure.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound*') { throw $failure }
+    }
     # Validate both owners before changing either rule. Similar display names are
     # not authority to edit another application's or an administrator's policy.
     foreach ($plan in $plans) {
@@ -29,10 +35,13 @@ try {
     }
     foreach ($plan in $plans) {
         $owned = @($existing | Where-Object { $_.Name -ieq $plan.Name })
-        if ($owned.Count -gt 0) { $owned | Remove-NetFirewallRule -ErrorAction Stop }
-        # Replacing the owned definition also removes stale port, address, service,
-        # and security restrictions that Set-NetFirewallRule would otherwise retain.
-        if (-not $Remove) { New-NetFirewallRule @plan -ErrorAction Stop | Out-Null }
+        # An existing rule can include deliberate restrictions. Only an explicit
+        # removal may delete it, even when adding the other protocol fails.
+        if ($Remove) {
+            if ($owned.Count -gt 0) { $owned | Remove-NetFirewallRule -ErrorAction Stop }
+        } elseif ($owned.Count -eq 0) {
+            New-NetFirewallRule @plan -ErrorAction Stop | Out-Null
+        }
     }
 } catch {
     if ($resultCode -eq 0) {
@@ -44,7 +53,7 @@ $result = @{ Code = $resultCode; Detail = $detail } | ConvertTo-Json -Compress
 # The elevated writer reports through a parent-owned pipe, never a privileged
 # write to a caller-controlled file path. Preferences stay in the ordinary process.
 if (Test-Path variable:ResultPipe) {
-	$resultConnectTimeoutMilliseconds = 5000
+    $resultConnectTimeoutMilliseconds = 5000
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $ResultPipe, [IO.Pipes.PipeDirection]::Out)
     try {
         $pipe.Connect($resultConnectTimeoutMilliseconds)

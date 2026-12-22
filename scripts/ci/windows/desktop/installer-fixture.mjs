@@ -119,7 +119,9 @@ export function fixture(t, {
     classesKey: 'Software\\' + name,
     programs: join(root, 'Start Menu'),
     desktop: join(root, 'Desktop'),
-    firewall,
+    // Only fixture executables have a headless interactive mode. Production
+    // always consults WizardSilent() and has no command-line override.
+    firewall: { command: firewall, silent: "WizardSilent() and (ExpandConstant('{param:PROBEINTERACTIVE|0}') <> '1')" },
   };
   const registry = 'HKCU\\' + environment.classesKey;
   const shortcutKey = registry + '.Shortcuts';

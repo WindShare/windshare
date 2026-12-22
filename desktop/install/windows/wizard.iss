@@ -1,3 +1,22 @@
+var
+  TaskDefaultsApplied: Boolean;
+
+function TaskSpecified(const TaskName: String): Boolean;
+var
+  Merged, Inf: String;
+begin
+  // A full task list also expresses an opt-out by omission. Let Inno apply
+  // explicit choices, including unattended installs and saved answer files.
+  Inf := ExpandConstant('{param:LOADINF|}');
+  Merged := ',' + Lowercase(ExpandConstant('{param:MERGETASKS|}')) + ',';
+  StringChangeEx(Merged, ' ', '', True);
+  Result := (ExpandConstant('{param:TASKS|$}') <> '$') or
+    ((Inf <> '') and IniKeyExists('Setup', 'Tasks', ExpandFileName(Inf))) or
+    (Pos(',' + TaskName + ',', Merged) > 0) or
+    (Pos(',!' + TaskName + ',', Merged) > 0) or
+    (Pos(',*' + TaskName + ',', Merged) > 0);
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   Problem: String;
@@ -17,9 +36,24 @@ end;
 
 procedure ShowInstallOptions;
 var
+  Directory: TDirectoryRecord;
   Delta: Integer;
 begin
-  InitializeDesktopTask;
+  // Returning from the location picker must preserve both choices. Inno can
+  // restore a previous task even when it is unchecked in a fresh installer.
+  if not TaskDefaultsApplied then
+  begin
+    TaskDefaultsApplied := True;
+    InitializeDesktopTask(TaskSpecified(DesktopTask));
+    if not TaskSpecified(FirewallTask) then
+    begin
+      Directory := InspectDirectory;
+      if Directory.Ownership = owUnregistered then
+        WizardSelectTasks(FirewallTask)
+      else
+        WizardSelectTasks('!' + FirewallTask);
+    end;
+  end;
   WizardForm.BackButton.Caption := CustomMessage('ChangeFolder');
   WizardForm.SelectTasksLabel.ShowAccelChar := False;
   WizardForm.SelectTasksLabel.Caption := CustomMessage('Location') + #13#10 + WizardDirValue;

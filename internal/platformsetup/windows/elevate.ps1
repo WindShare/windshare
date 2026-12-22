@@ -1,3 +1,8 @@
+param(
+    [Parameter(Mandatory)][string]$RulesScript,
+    [scriptblock]$StartWriter = { param($Info) [Diagnostics.Process]::Start($Info) }
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -23,8 +28,16 @@ try {
     $connection = $pipe.BeginWaitForConnection($null, $null)
     $childScript = '$ResultPipe = ''' + $pipeName + "'`n" + $RulesScript
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript))
-    $process = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList @(
-        '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
+    # Windows PowerShell's Start-Process discards the native error on ShellExecute
+    # failure. Process.Start preserves ERROR_CANCELLED even on localized systems.
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'powershell.exe'))
+    $info.UseShellExecute = $true
+    $info.Verb = 'runas'
+    $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    $info.WorkingDirectory = $PSHOME
+    $info.Arguments = "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded"
+    $process = & $StartWriter $info
+    if ($null -eq $process) { throw 'The firewall rule writer did not start.' }
     if (-not $connection.AsyncWaitHandle.WaitOne($writerTimeoutMilliseconds)) { throw 'Timed out waiting for the firewall rule writer.' }
     $pipe.EndWaitForConnection($connection)
     $reader = [IO.StreamReader]::new($pipe, [Text.UTF8Encoding]::new($false))

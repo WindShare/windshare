@@ -44,7 +44,7 @@ function windowsEnvironment(architecture) {
     classesKey: 'Software\\Classes',
     programs: '{autoprograms}',
     desktop: '{autodesktop}',
-    firewall: firewallCommand(),
+    firewall: { command: firewallCommand(), silent: 'WizardSilent()' },
   };
 }
 
@@ -187,7 +187,7 @@ ${isSparseMsix ? '#define SparsePackage' : ''}
 
 [Tasks]
 Name: "contextmenu"; Description: "{cm:${contextMenuMessage}}"; Check: CanOfferContextMenu
-Name: "firewall"; Description: "{cm:AllowFirewall}"; Flags: checkedonce
+Name: "firewall"; Description: "{cm:AddFirewallRules}"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
@@ -209,10 +209,11 @@ ${runEntries.join('\n')}
 #define PackageName "${packageName}"
 #define InstallerVersion "${config.version}"
 #define InstallerMode "${config.payloadKind}"
+#define FirewallSilent "${assertInnoSafe(environment.firewall.silent, 'firewall interaction')}"
 #define InstallChannel "${config.channel}"
 const
   DesktopAppId = '{#DesktopId}';
-  FirewallCommand = '${assertInnoSafe(environment.firewall, 'firewall command')}';
+  FirewallCommand = '${assertInnoSafe(environment.firewall.command, 'firewall command')}';
   PackageVersion = '{#InstallerVersion}';
   PackageMode = '{#InstallerMode}';
   PackageDigest = '${payloadDigest(payload, readPayload)}';

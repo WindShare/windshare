@@ -28,6 +28,10 @@ func encodePowerShell(script string) string {
 	return base64.StdEncoding.EncodeToString(buffer)
 }
 
+func elevatedRuleScript(script string) string {
+	return "& {\n" + elevateScript + "\n} -RulesScript " + quotePowerShell(script)
+}
+
 func ruleScript(executable string, action RuleAction) string {
 	return "$Executable = " + quotePowerShell(executable) + "\n$Remove = " +
 		map[bool]string{true: "$true", false: "$false"}[action == RemoveRules] + "\n" + rulesScript

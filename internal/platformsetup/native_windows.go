@@ -64,7 +64,7 @@ func (platform windowsPlatform) Apply(ctx context.Context, executable string, ac
 		}
 		// Only the bounded rule writer acquires administrator authority. It neither
 		// starts a transfer engine nor reads or writes the user's preferences.
-		script = "$RulesScript = " + quotePowerShell(script) + "\n" + elevateScript
+		script = elevatedRuleScript(script)
 	}
 	output, err := platform.run(ctx, script)
 	var result struct {

@@ -5,10 +5,10 @@ chinesesimplified.WizardSelectTasks=安装 {#DesktopName}
 chinesesimplified.SelectTasksDesc=安装选项
 
 [CustomMessages]
-english.AllowFirewall=Allow WindShare{#ChannelSuffix} through Windows Firewall (all networks, admin required)
-chinesesimplified.AllowFirewall=允许 WindShare{#ChannelSuffix} 通过 Windows 防火墙（所有网络，需管理员权限）
-english.FirewallWarning=Windows Firewall setup failed. Run Setup again and select the firewall option to retry.
-chinesesimplified.FirewallWarning=未能配置 Windows 防火墙。可重新运行安装程序并勾选防火墙选项重试。
+english.AddFirewallRules=Add firewall rules for WindShare{#ChannelSuffix} direct connections (all networks, admin required)
+chinesesimplified.AddFirewallRules=为 WindShare{#ChannelSuffix} 直连添加防火墙规则（所有网络，需管理员权限）
+english.FirewallWarning=Windows Firewall setup failed. You can still use WindShare. To retry, run Setup again and select the firewall option.
+chinesesimplified.FirewallWarning=防火墙设置失败，仍可使用 WindShare。若要重试，请重新运行安装程序并勾选防火墙选项。
 english.ExplorerMenu=Add “Share with WindShare{#ChannelSuffix}” to the File Explorer context menu
 chinesesimplified.ExplorerMenu=在资源管理器右键菜单中添加“用 WindShare 分享{#ChannelSuffix}”
 english.ExplorerAndShare=Add {#DesktopName} to the File Explorer context menu and Windows Share
