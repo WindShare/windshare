@@ -1,13 +1,29 @@
 use super::*;
+use std::{cell::RefCell, rc::Rc};
 use windshare_relay_core::access::{Attribution, RegistrationDecision, RegistrationRequest};
 use windshare_relay_core::error_frame::{ErrorFrame, RetryAfter};
+use windshare_relay_core::observation::{Observation, Observer, RelayDecision};
+
+#[derive(Clone, Default)]
+struct TraceLog(Rc<RefCell<Vec<Observation>>>);
+
+impl Observer for TraceLog {
+    fn observe(&mut self, observation: Observation) {
+        self.0.borrow_mut().push(observation);
+    }
+}
 
 #[test]
 fn registration_waiting_on_access_keeps_its_original_deadline_and_blocks_reentry() {
     let f = Fixture::new();
     let mut host = Memory::new(&f);
-    let mut runtime = host.restore(1).unwrap();
-    host.open(&mut runtime, 1);
+    let trace = TraceLog::default();
+    let mut runtime =
+        Runtime::restore(&mut host, f.identity(1), Recovery::New, trace.clone()).unwrap();
+    host.live.insert(connection(1));
+    runtime
+        .event(&mut host, Input::Connected(connection(1)))
+        .unwrap();
     let deadline = runtime.live_deadline().unwrap();
     let request =
         RegistrationRequest::from_frame(connection(1), &f.frame("registerInitB64")).unwrap();
@@ -16,14 +32,41 @@ fn registration_waiting_on_access_keeps_its_original_deadline_and_blocks_reentry
     assert_eq!(runtime.live_deadline(), Some(deadline));
 
     // A second REGISTER_INIT while policy I/O is in flight closes the socket
-    // instead of allowing concurrent authorization work.
+    // once without redundant Disconnect traces or concurrent authorization work.
     let duplicate =
         RegistrationRequest::from_frame(connection(1), &f.frame("registerInitB64")).unwrap();
     assert!(!runtime.begin_registration(&mut host, &duplicate).unwrap());
     assert!(!host.live.contains(&connection(1)));
+    let disconnects = trace
+        .0
+        .borrow()
+        .iter()
+        .filter(|obs| {
+            matches!(
+                obs,
+                Observation::Relay {
+                    connection: Some(target),
+                    decision: RelayDecision::Disconnected,
+                    ..
+                } if *target == connection(1)
+            )
+        })
+        .count();
+    assert_eq!(disconnects, 1);
+
+    // Late resolution of the superseded authorization does not attempt to send
+    // an error frame to the already-closed socket.
+    let stale_refusal = request.resolve(RegistrationDecision::SERVICE_UNAVAILABLE, host.time);
+    runtime
+        .event(&mut host, Input::Register(stale_refusal))
+        .unwrap();
+    assert!(!host.sent.iter().any(|(target, _)| *target == connection(1)));
 
     // A fresh connection keeps its original deadline until authorization resolves.
-    host.open(&mut runtime, 2);
+    host.live.insert(connection(2));
+    runtime
+        .event(&mut host, Input::Connected(connection(2)))
+        .unwrap();
     let second_deadline = runtime.live_deadline().unwrap();
     let second =
         RegistrationRequest::from_frame(connection(2), &f.frame("registerInitB64")).unwrap();

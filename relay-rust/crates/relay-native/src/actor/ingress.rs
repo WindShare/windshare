@@ -95,6 +95,12 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 }
                 let input = match Control::inspect(connection, &frame) {
                     Control::Authorize(request) => {
+                        let mut begin = self.relay.handle(Input::Authorizing(&request), now);
+                        if begin.refusal.is_some() {
+                            self.disconnect_refused(connection, &mut begin);
+                            return self.outputs(begin);
+                        }
+                        self.outputs(begin)?;
                         let decision = self.authorize(&request, now);
                         Input::Register(request.resolve(decision, now))
                     }

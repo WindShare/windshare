@@ -194,12 +194,21 @@ fn authorizing_closes_invalid_reentry_and_respects_reload_fence() {
         None
     );
 
-    // A second REGISTER_INIT while policy I/O is pending fails closed directly in relay-core.
+    // A second REGISTER_INIT while policy I/O is pending fails closed directly in relay-core
+    // and preserves the HandshakeClosed(UnexpectedFrame) trace.
     let duplicate = relay.handle(Input::Authorizing(&request), f.at);
     assert_eq!(duplicate.refusal, Some(Error::Unavailable));
     assert!(duplicate.outputs.iter().any(|output| matches!(
         output,
         Output::Close(target) if *target == first
+    )));
+    assert!(relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::HandshakeClosed(crate::handshake::CloseReason::UnexpectedFrame),
+            ..
+        } if *target == first
     )));
     assert_eq!(relay.connection_usage().controls, 0);
 
@@ -242,4 +251,97 @@ fn authorizing_closes_invalid_reentry_and_respects_reload_fence() {
             .refusal,
         Some(Error::Unavailable)
     );
+}
+
+#[test]
+fn register_checks_connection_state_and_bound_init_before_emitting_errors() {
+    let f = Fixture::new();
+    let mut relay = f.relay();
+
+    // 1) A stale refusal for an already-retired socket does not send an error frame.
+    let retired = connection(10);
+    assert_eq!(relay.handle(Input::Connected(retired), f.at).refusal, None);
+    let stale_req = RegistrationRequest::from_frame(retired, &f.frame("registerInitB64")).unwrap();
+    assert_eq!(
+        relay.handle(Input::Authorizing(&stale_req), f.at).refusal,
+        None
+    );
+    let _ = f.control(&mut relay, retired, "joinB64", f.at);
+    assert_eq!(relay.connection_usage().controls, 0);
+    let stale = relay.handle(
+        Input::Register(stale_req.resolve(RegistrationDecision::SERVICE_UNAVAILABLE, f.at)),
+        f.at,
+    );
+    assert_eq!(stale.refusal, Some(Error::UnknownConnection));
+    assert!(stale.outputs.is_empty());
+    assert!(!relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::RegistrationRefused(_),
+            ..
+        } if *target == retired
+    )));
+
+    // 2) A mismatched RegisterInit after Authorizing fails closed without RegistrationAuthorized.
+    let mismatched = connection(11);
+    assert_eq!(
+        relay.handle(Input::Connected(mismatched), f.at).refusal,
+        None
+    );
+    let first_req =
+        RegistrationRequest::from_frame(mismatched, &f.frame("registerInitB64")).unwrap();
+    assert_eq!(
+        relay.handle(Input::Authorizing(&first_req), f.at).refusal,
+        None
+    );
+    let mut other_frame = f.frame("registerInitB64");
+    other_frame[52] ^= 0xff;
+    let other_req = RegistrationRequest::from_frame(mismatched, &other_frame).unwrap();
+    let mismatch = relay.handle(
+        Input::Register(other_req.resolve(RegistrationDecision::Granted(OWNER), f.at)),
+        f.at,
+    );
+    assert_eq!(mismatch.refusal, Some(Error::Unavailable));
+    assert!(mismatch.outputs.iter().any(|output| matches!(
+        output,
+        Output::Close(target) if *target == mismatched
+    )));
+    assert!(relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::HandshakeClosed(crate::handshake::CloseReason::UnexpectedFrame),
+            ..
+        } if *target == mismatched
+    )));
+    assert!(!relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::RegistrationAuthorized(_),
+            ..
+        } if *target == mismatched
+    )));
+
+    // 3) Non-first-frame sockets (e.g. established sender) receiving a refused Register
+    //    disconnect without emitting AccessDenied as a policy oracle.
+    let _ = attributed(&f, &mut relay);
+    let established = connection(1);
+    let bogus = RegistrationRequest::from_frame(established, &f.frame("registerInitB64")).unwrap();
+    let refused = relay.handle(
+        Input::Register(bogus.resolve(RegistrationDecision::Denied, f.at)),
+        f.at,
+    );
+    assert_eq!(refused.refusal, Some(Error::Unavailable));
+    assert!(
+        !refused
+            .outputs
+            .iter()
+            .any(|output| matches!(output, Output::Send { .. }))
+    );
+    assert!(refused.outputs.iter().any(|output| matches!(
+        output,
+        Output::Close(target) if *target == established
+    )));
 }

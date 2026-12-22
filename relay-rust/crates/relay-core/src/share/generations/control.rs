@@ -5,7 +5,7 @@ use crate::{
     access::Attribution,
     challenge::ChallengeSeed,
     clock::UnixMillis,
-    handshake::{Admission, ChallengeStep, ControlHandshake, Outcome, Step},
+    handshake::{Admission, ChallengeStep, CloseReason, ControlHandshake, Outcome, Step},
     heartbeat::{ConnectionProbe, Liveness},
     identifiers::RelayIdentity,
     lifecycle::{ConnectionRef, OperationId},
@@ -144,8 +144,9 @@ impl Generations {
     pub(in crate::share) fn begin_authorization(
         &mut self,
         connection: ConnectionRef,
+        init: RegisterInit,
         now: UnixMillis,
-    ) -> Result<(), Error> {
+    ) -> Result<Result<(), CloseReason>, Error> {
         let socket = self
             .entries
             .get_mut(&connection)
@@ -154,9 +155,32 @@ impl Generations {
         let Role::Handshake { handshake, .. } = &mut socket.role else {
             return Err(Error::Unavailable);
         };
-        let result = handshake.begin_authorization(now);
+        let result = handshake.begin_authorization(init, now);
         socket.synchronize_deadlines(connection, &mut self.deadlines);
-        result.map_err(|_| Error::Unavailable)
+        Ok(result)
+    }
+
+    pub(in crate::share) fn check_registration_ready(
+        &self,
+        connection: ConnectionRef,
+    ) -> Result<Result<(), CloseReason>, Error> {
+        let socket = self
+            .entries
+            .get(&connection)
+            .and_then(Generation::socket)
+            .ok_or(Error::UnknownConnection)?;
+        let Role::Handshake { handshake, .. } = &socket.role else {
+            return Err(Error::Unavailable);
+        };
+        if matches!(
+            handshake.phase(),
+            crate::handshake::Phase::AwaitingFirstFrame
+                | crate::handshake::Phase::AwaitingAuthorization
+        ) {
+            Ok(Ok(()))
+        } else {
+            Ok(Err(CloseReason::UnexpectedFrame))
+        }
     }
 
     pub(in crate::share) fn receive_registration(
@@ -178,15 +202,10 @@ impl Generations {
         else {
             return Err(Error::Unavailable);
         };
-        if !matches!(
-            handshake.phase(),
-            crate::handshake::Phase::AwaitingFirstFrame
-                | crate::handshake::Phase::AwaitingAuthorization
-        ) {
-            return Err(Error::Unavailable);
-        }
-        *fresh_attribution = Some(attribution);
         let step = handshake.receive_registration(init, now);
+        if !matches!(step, Step::Close(_)) {
+            *fresh_attribution = Some(attribution);
+        }
         socket.synchronize_deadlines(connection, &mut self.deadlines);
         Ok(step)
     }

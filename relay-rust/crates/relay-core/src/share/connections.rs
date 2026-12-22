@@ -73,8 +73,15 @@ impl<O: Observer> ShareRelay<O> {
             return Err(Error::Unavailable);
         }
         let connection = request.connection();
-        match self.generations.begin_authorization(connection, now) {
-            Ok(()) => Ok(()),
+        match self
+            .generations
+            .begin_authorization(connection, request.init(), now)
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => {
+                self.close_handshake(connection, reason, now, step);
+                Err(Error::Unavailable)
+            }
             Err(error) => {
                 self.disconnect(connection, now, step);
                 Err(error)
@@ -93,6 +100,20 @@ impl<O: Observer> ShareRelay<O> {
             return Err(Error::Unavailable);
         }
         let connection = authorization.connection();
+        // Verify connection existence and handshake phase before consuming policy
+        // so retired sockets never emit error frames and non-first-frame protocol
+        // violations do not become policy refusal oracles.
+        match self.generations.check_registration_ready(connection) {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => {
+                self.close_handshake(connection, reason, now, step);
+                return Err(Error::Unavailable);
+            }
+            Err(error) => {
+                self.disconnect(connection, now, step);
+                return Err(error);
+            }
+        }
         let (init, attribution) = match authorization.consume(now) {
             Ok(authorized) => authorized,
             Err(refusal) => {
@@ -111,6 +132,10 @@ impl<O: Observer> ShareRelay<O> {
                 .generations
                 .receive_registration(connection, init, attribution, now)
             {
+                Ok(HandshakeStep::Close(reason)) => {
+                    self.close_handshake(connection, reason, now, step);
+                    return Err(Error::Unavailable);
+                }
                 Ok(handshake) => handshake,
                 Err(error) => {
                     self.disconnect(connection, now, step);

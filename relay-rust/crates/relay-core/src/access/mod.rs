@@ -45,6 +45,10 @@ impl RegistrationRequest {
         self.init.registration()
     }
 
+    pub(crate) const fn init(&self) -> RegisterInit {
+        self.init
+    }
+
     /// Resolve after policy I/O and revocation checks, using the decision's time.
     pub fn resolve(
         self,

@@ -10,7 +10,7 @@ use windshare_relay_core::{
     clock::UnixMillis,
     lifecycle::ConnectionRef,
     observation::Observer,
-    share::{ConnectionSnapshot, Hibernated, Identity, Input, ShareRelay, Storage},
+    share::{ConnectionSnapshot, Hibernated, Identity, Input, Output, ShareRelay, Storage},
 };
 
 /// Synchronous operations stay in one DO event, behind Cloudflare's output gate.
@@ -126,8 +126,16 @@ impl<O: Observer> Runtime<O> {
         };
         let step = self.relay.handle(input, host.now());
         let refused = step.refusal.is_some();
+        let closed = connection.is_some_and(|target| {
+            step.outputs
+                .iter()
+                .any(|output| matches!(output, Output::Close(closed) if *closed == target))
+        });
         self.outputs(host, step)?;
-        if refused && let Some(connection) = connection {
+        if refused
+            && !closed
+            && let Some(connection) = connection
+        {
             self.disconnect(host, connection)?;
         }
         self.flush(host)?;

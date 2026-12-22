@@ -28,6 +28,7 @@ use windshare_relay_core::{
 };
 
 const TEST_BUDGET: Duration = Duration::from_secs(3);
+const FIRST_FRAME_TIMEOUT_MS: u64 = 10_000;
 const RESUME_HANDSHAKE_BUDGET_MS: u64 = 5_000;
 const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
@@ -285,7 +286,7 @@ async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
     let stop_at = fixture.now(true);
     // Open the full control burst one first-frame timeout before `stop_at` so
     // expiry happens deterministically without evicting live waiters early.
-    let at = UnixMillis(stop_at.0 - 10_000);
+    let at = UnixMillis(stop_at.0 - FIRST_FRAME_TIMEOUT_MS);
     // Keep host and source limits out of the way so only this share can refuse.
     let limits = ConnectionLimits::default();
     let capacity = Capacity::new(
@@ -563,4 +564,44 @@ fn host_role_gate_rejects_missing_port_missing_residency_and_share_mismatch() {
             .iter()
             .any(|entry| entry["fields"]["event"] == "connection_role_invariant_failed")
     );
+}
+
+#[tokio::test]
+async fn non_first_frame_register_init_closes_without_policy_error() {
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let at = fixture.now(true);
+    let capacity = unit_capacity(at);
+
+    // Even when anonymous registrations are denied by policy, a socket already
+    // past its first frame (e.g. awaiting STOP proof) must fail closed on
+    // REGISTER_INIT before reaching host policy and without sending AccessDenied.
+    let node = Runtime::default();
+    node.access
+        .configure(Policy {
+            anonymous: false,
+            ..Policy::default()
+        })
+        .unwrap();
+    with_role_actor(
+        node,
+        &fixture,
+        at,
+        vec![fixture.seed(true)],
+        async |harness| {
+            let (stop, mut stop_writer, _) = harness
+                .connect(&capacity, 1, share, CapacityTier::Standard, at)
+                .await;
+            harness.send(1, fixture.bytes("stopInitB64")).await;
+            assert_eq!(
+                read(&mut stop_writer).await,
+                fixture.bytes("stopChallengeB64")
+            );
+
+            harness.send(1, fixture.bytes("registerInitB64")).await;
+            assert_closed(&mut stop_writer).await;
+            drop(stop);
+        },
+    )
+    .await;
 }
