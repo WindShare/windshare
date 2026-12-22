@@ -176,6 +176,7 @@ pub enum Action {
     ToggleGrid,
     Close,
     Help,
+    SetAutomaticChecks(crate::release::Automatic),
     SetNotifications(crate::preferences::NotificationsPreference),
     TogglePreviewTransferDetails,
     SetLanguage(LanguageChoice),

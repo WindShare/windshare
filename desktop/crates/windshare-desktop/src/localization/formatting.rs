@@ -18,6 +18,13 @@ const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 
 impl Language {
+    pub fn update_available(self, version: impl std::fmt::Display) -> String {
+        match self {
+            Self::English => format!("{version} available"),
+            Self::SimplifiedChinese => format!("发现新版本 {version}"),
+        }
+    }
+
     pub fn share_error(self, error: &ShareError) -> String {
         match error {
             ShareError::CloudPlaceholder { path } => self.cloud_placeholder_error(path.as_deref()),

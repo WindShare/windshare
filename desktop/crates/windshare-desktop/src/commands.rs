@@ -166,6 +166,7 @@ impl Desktop {
             Action::ResumeShare(id) => self.resume_native_share(id, cx),
             Action::UseSavedSettings(id) => self.use_saved_settings(id, cx),
             Action::ToggleTransfer(index) => self.toggle_preview_transfer(index),
+            Action::SetAutomaticChecks(choice) => self.updates.set_automatic(choice, cx),
             Action::SetNotifications(choice) => {
                 crate::preferences::select_notifications(choice, cx);
             }

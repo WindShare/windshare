@@ -59,7 +59,10 @@ gpui_platform.workspace = true
 windshare-ui.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+blocking = "1.7"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 anyhow = { workspace = true, optional = true }

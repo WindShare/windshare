@@ -1,5 +1,7 @@
 # Install WindShare
 
+Official desktop builds check GitHub for updates once a day. Open **About WindShare** to check manually, turn off automatic checks, or open [GitHub Releases](https://github.com/WindShare/windshare/releases) to download a new version. Installation is manual.
+
 ## Windows desktop installer
 
 Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.

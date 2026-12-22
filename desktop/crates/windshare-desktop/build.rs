@@ -1,5 +1,8 @@
 #[cfg(target_os = "windows")]
 mod build_windows;
+#[cfg(target_os = "windows")]
+#[path = "src/release/version.rs"]
+mod release;
 
 #[cfg(target_os = "windows")]
 mod windows_resources {

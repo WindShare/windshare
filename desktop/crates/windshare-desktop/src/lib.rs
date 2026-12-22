@@ -18,6 +18,7 @@ mod private_fs;
 #[cfg(feature = "motion-profile")]
 mod profiling;
 mod receiving;
+mod release;
 mod share_views;
 mod sharing;
 mod shell;

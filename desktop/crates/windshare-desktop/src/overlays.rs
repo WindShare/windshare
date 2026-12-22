@@ -2,7 +2,7 @@ use crate::localization::{Text, language};
 use crate::{
     desktop::Desktop,
     model::{Action, Overlay},
-    motion::{SpiritMood, spirit_scene},
+    motion::{SpiritMood, scaled_spirit},
     receiving::{LONG_TITLE_TOOLTIP_COLUMNS, display_width_columns},
     sharing::{detail_width, enlarged_qr_side},
 };
@@ -330,12 +330,13 @@ impl Desktop {
     fn about_dialog(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         column()
-            .gap(px(20.))
+            .gap(px(12.))
             .items_center()
-            .child(spirit_scene(
+            .child(scaled_spirit(
                 "about-spirit",
                 SpiritMood::Happy,
                 Tone::Mint,
+                0.5,
                 cx.reduce_motion(),
             ))
             .child(theme.heading(locale.text(Text::AboutTagline), 24.))
@@ -354,14 +355,8 @@ impl Desktop {
                         .line_height(px(24.)),
                 )
             })
-            .child(Self::button(
-                "about-done",
-                locale.text(Text::GotIt),
-                Icon::Check,
-                ButtonStyle::Primary,
-                Action::Close,
-                cx,
-            ))
+            .child(theme.separator())
+            .child(self.updates.about_section(theme, cx))
     }
 }
 

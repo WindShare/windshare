@@ -85,7 +85,6 @@ impl Desktop {
     }
 
     fn sidebar_content(&self, theme: Theme, compact: bool, cx: &Context<Self>) -> Div {
-        let locale = language(cx);
         let mark_size = if compact {
             COMPACT_BRAND_MARK_SIZE
         } else {
@@ -143,22 +142,45 @@ impl Desktop {
             )
             .child(div().flex_1().min_h(px(40.)))
             .child(self.navigation(Page::Settings, Icon::Settings, cx))
+            .child(self.about_navigation(theme, compact, cx))
+    }
+
+    fn about_navigation(&self, theme: Theme, compact: bool, cx: &Context<Self>) -> Div {
+        let locale = language(cx);
+        let available = self.updates.available();
+        let label = if compact || available.is_some() {
+            Text::AboutShort
+        } else {
+            Text::About
+        };
+        div()
+            .relative()
+            .w_full()
             .child(
                 Self::button(
                     "about-nav",
-                    if compact {
-                        locale.text(Text::AboutShort)
-                    } else {
-                        locale.text(Text::About)
-                    },
+                    locale.text(label),
                     Icon::Help,
                     ButtonStyle::Navigation,
                     Action::Help,
                     cx,
                 )
                 .full_width()
-                .align_start(),
+                .align_start()
+                .when_some(available, |button, version| {
+                    button.tooltip(locale.update_available(version))
+                }),
             )
+            .when(available.is_some(), |el| {
+                el.child(
+                    row()
+                        .absolute()
+                        .right(px(12.))
+                        .top_0()
+                        .bottom_0()
+                        .child(theme.badge(locale.text(Text::UpdateBadge), Tone::Mint)),
+                )
+            })
     }
 
     fn transfers_navigation(&self, theme: Theme, cx: &Context<Self>) -> Div {

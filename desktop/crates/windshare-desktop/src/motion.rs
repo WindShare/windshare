@@ -112,15 +112,6 @@ pub fn frame_ticker() -> Canvas<()> {
     .size_0()
 }
 
-pub fn spirit_scene(
-    id: impl Into<ElementId>,
-    mood: SpiritMood,
-    tone: Tone,
-    reduced_motion: bool,
-) -> SpiritScene {
-    scaled_spirit(id, mood, tone, 1., reduced_motion)
-}
-
 pub fn scaled_spirit(
     id: impl Into<ElementId>,
     mood: SpiritMood,

@@ -107,21 +107,16 @@ fn parse_four_part_version(raw: &str) -> Result<WindowsVersion, String> {
 }
 
 fn parse_release_version(raw: &str) -> Result<WindowsVersion, String> {
-    let Some(stripped) = raw.strip_prefix('v') else {
-        return Err(format!(
-            "WINDSHARE_RELEASE_VERSION must start with 'v' (got {raw:?})"
-        ));
+    let tag = crate::release::ReleaseVersion::parse(raw)
+        .ok_or_else(|| format!("WINDSHARE_RELEASE_VERSION must have form vX.Y.Z (got {raw:?})"))?;
+    let component = |value| {
+        u16::try_from(value)
+            .map_err(|_| format!("WINDSHARE_RELEASE_VERSION component {value} exceeds 65535"))
     };
-    let parts: Vec<&str> = stripped.split('.').collect();
-    if parts.len() != 3 {
-        return Err(format!(
-            "WINDSHARE_RELEASE_VERSION must have form vX.Y.Z (got {raw:?})"
-        ));
-    }
     Ok(WindowsVersion {
-        major: parse_u16_component(parts[0], "WINDSHARE_RELEASE_VERSION")?,
-        minor: parse_u16_component(parts[1], "WINDSHARE_RELEASE_VERSION")?,
-        patch: parse_u16_component(parts[2], "WINDSHARE_RELEASE_VERSION")?,
+        major: component(tag.major)?,
+        minor: component(tag.minor)?,
+        patch: component(tag.patch)?,
         build: 0,
     })
 }
