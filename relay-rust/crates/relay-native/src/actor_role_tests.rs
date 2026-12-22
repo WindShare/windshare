@@ -32,6 +32,7 @@ const RESUME_HANDSHAKE_BUDGET_MS: u64 = 5_000;
 const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
 struct RoleHarness {
+    now: Arc<AtomicU64>,
     tx: mpsc::Sender<Event>,
     node: Runtime,
 }
@@ -116,6 +117,7 @@ async fn with_role_actor(
         now: Arc::new(AtomicU64::new(at.0)),
         seeds: Arc::new(Mutex::new(VecDeque::from(seeds))),
     };
+    let now = Arc::clone(&environment.now);
     let (tx, inbox) = mpsc::channel(16);
     let actor = tokio::spawn(generation.track(Actor::start(
         store.clone(),
@@ -126,7 +128,7 @@ async fn with_role_actor(
         Recovery::vacant(&store),
         node.clone(),
     )));
-    let harness = RoleHarness { tx, node };
+    let harness = RoleHarness { now, tx, node };
     exercise(&harness).await;
     drop(harness);
     timeout(TEST_BUDGET, actor).await.unwrap().unwrap().unwrap();
@@ -280,7 +282,8 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
 async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
     let fixture = Fixture::new();
     let share = fixture.identity().share;
-    let at = fixture.now(true);
+    let stop_at = fixture.now(true);
+    let at = UnixMillis(stop_at.0 - 1_000);
     // Keep host and source limits out of the way so only this share can refuse.
     let limits = ConnectionLimits::default();
     let capacity = Capacity::new(
@@ -319,6 +322,29 @@ async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
             assert_eq!(*closure.borrow(), Closure::Refuse);
             assert_eq!(harness.node.snapshot().admission_refusals, 1);
 
+            // Advance only after the refusal proves the entire burst reached the actor.
+            harness
+                .now
+                .store(stop_at.0, std::sync::atomic::Ordering::SeqCst);
+            let retry = refused + 1;
+            let (_, mut retry_writer, retry_closure) = harness
+                .connect(&capacity, retry, share, CapacityTier::Owner, stop_at)
+                .await;
+            let (_, first_writer, first_closure) = &mut visitors[0];
+            assert_refused(
+                first_writer,
+                ErrorFrame::Admission(crate::config::ADMISSION_RETRY),
+            )
+            .await;
+            assert_eq!(*first_closure.borrow(), Closure::Refuse);
+            assert_eq!(*retry_closure.borrow(), Closure::Open);
+            assert_eq!(harness.node.snapshot().admission_refusals, 2);
+            harness.send(retry, fixture.bytes("stopInitB64")).await;
+            assert_eq!(
+                read(&mut retry_writer).await,
+                fixture.bytes("stopChallengeB64")
+            );
+
             drop(visitors.pop());
             harness
                 .tx
@@ -328,12 +354,13 @@ async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
                 ))
                 .await
                 .unwrap();
-            let retry = refused + 1;
+            let later = retry + 1;
             let (_, mut writer, _) = harness
-                .connect(&capacity, retry, share, CapacityTier::Owner, at)
+                .connect(&capacity, later, share, CapacityTier::Standard, stop_at)
                 .await;
-            harness.send(retry, fixture.bytes("stopInitB64")).await;
-            assert_eq!(read(&mut writer).await, fixture.bytes("stopChallengeB64"));
+            harness.send(later, fixture.bytes("joinB64")).await;
+            assert_refused(&mut writer, ErrorFrame::NotFound).await;
+            assert_eq!(harness.node.snapshot().admission_refusals, 2);
         },
     )
     .await;

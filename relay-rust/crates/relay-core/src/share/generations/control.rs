@@ -7,7 +7,6 @@ use crate::{
     clock::UnixMillis,
     handshake::{Admission, ChallengeStep, ControlHandshake, Outcome, Step},
     heartbeat::{ConnectionProbe, Liveness},
-    identifiers::RelayIdentity,
     lifecycle::{ConnectionRef, OperationId},
     share::{
         Error,
@@ -28,6 +27,12 @@ pub(in crate::share) enum Phase {
 
 #[derive(Debug)]
 enum Role {
+    AwaitingFirstFrame {
+        opened: UnixMillis,
+    },
+    Authorizing {
+        opened: UnixMillis,
+    },
     Handshake {
         handshake: Box<ControlHandshake>,
         fresh_attribution: Option<Attribution>,
@@ -48,12 +53,9 @@ pub(in crate::share) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn open(relay: RelayIdentity, connection: ConnectionRef, now: UnixMillis) -> Self {
+    pub(super) const fn open(now: UnixMillis) -> Self {
         Self {
-            role: Role::Handshake {
-                handshake: Box::new(ControlHandshake::open(relay, connection, now)),
-                fresh_attribution: None,
-            },
+            role: Role::AwaitingFirstFrame { opened: now },
             reservation: None,
         }
     }
@@ -66,14 +68,17 @@ impl Connection {
         }
     }
 
-    pub fn phase(&self) -> Phase {
+    pub(super) const fn silent_since(&self) -> Option<UnixMillis> {
+        match self.role {
+            Role::AwaitingFirstFrame { opened } => Some(opened),
+            _ => None,
+        }
+    }
+
+    pub const fn phase(&self) -> Phase {
         match &self.role {
-            Role::Handshake { handshake, .. }
-                if handshake.phase() == crate::handshake::Phase::AwaitingFirstFrame =>
-            {
-                Phase::AwaitingFirstFrame
-            }
-            Role::Handshake { .. } => Phase::Handshaking,
+            Role::AwaitingFirstFrame { .. } => Phase::AwaitingFirstFrame,
+            Role::Authorizing { .. } | Role::Handshake { .. } => Phase::Handshaking,
             Role::Admitting { .. } => Phase::Admitting,
             Role::Established(_) => Phase::Established,
             Role::Stopping => Phase::Stopping,
@@ -99,6 +104,9 @@ impl Connection {
 
     pub fn handshake_deadline(&self) -> Option<UnixMillis> {
         match &self.role {
+            Role::AwaitingFirstFrame { opened } | Role::Authorizing { opened } => {
+                Some(opened.saturating_add(crate::handshake::FIRST_FRAME_TIMEOUT))
+            }
             Role::Handshake { handshake, .. } | Role::Admitting { handshake, .. } => {
                 handshake.deadline()
             }
@@ -140,6 +148,20 @@ impl Connection {
 }
 
 impl Generations {
+    pub(in crate::share) fn authorizing(&mut self, connection: ConnectionRef) -> Result<(), Error> {
+        let socket = self
+            .entries
+            .get_mut(&connection)
+            .and_then(Generation::socket_mut)
+            .ok_or(Error::UnknownConnection)?;
+        let Role::AwaitingFirstFrame { opened } = socket.role else {
+            return Err(Error::Unavailable);
+        };
+        // Host policy I/O is already first-frame progress. It inherits the original deadline.
+        socket.role = Role::Authorizing { opened };
+        Ok(())
+    }
+
     pub(in crate::share) fn bind_registration(
         &mut self,
         connection: ConnectionRef,
@@ -150,16 +172,18 @@ impl Generations {
             .get_mut(&connection)
             .and_then(Generation::socket_mut)
             .ok_or(Error::UnknownConnection)?;
-        if socket.phase() != Phase::AwaitingFirstFrame {
-            return Err(Error::Unavailable);
-        }
-        let Role::Handshake {
-            fresh_attribution, ..
-        } = &mut socket.role
+        let (Role::AwaitingFirstFrame { opened } | Role::Authorizing { opened }) = socket.role
         else {
-            unreachable!("first frame requires a handshake");
+            return Err(Error::Unavailable);
         };
-        *fresh_attribution = Some(attribution);
+        socket.role = Role::Handshake {
+            handshake: Box::new(ControlHandshake::open(
+                self.identity.relay,
+                connection,
+                opened,
+            )),
+            fresh_attribution: Some(attribution),
+        };
         Ok(())
     }
 
@@ -174,6 +198,16 @@ impl Generations {
             .get_mut(&connection)
             .and_then(Generation::socket_mut)
             .ok_or(Error::UnknownConnection)?;
+        if let Role::AwaitingFirstFrame { opened } = socket.role {
+            socket.role = Role::Handshake {
+                handshake: Box::new(ControlHandshake::open(
+                    self.identity.relay,
+                    connection,
+                    opened,
+                )),
+                fresh_attribution: None,
+            };
+        }
         let Role::Handshake { handshake, .. } = &mut socket.role else {
             return Err(Error::Unavailable);
         };

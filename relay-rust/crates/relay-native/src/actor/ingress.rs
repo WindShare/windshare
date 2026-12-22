@@ -7,7 +7,7 @@ use windshare_relay_core::{
     ingress::{Control, FrameKind},
     lifecycle::ConnectionRef,
     sessions::OpaqueHeader,
-    share::{Error, Input, Output, RelayStep, RoleDecision, RoleGate, RoleRequest},
+    share::{Input, Output, RelayStep, RoleDecision, RoleGate, RoleRequest},
 };
 
 pub(super) struct HostRoleGate<'a> {
@@ -86,8 +86,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 writer.set_wake(std::sync::Arc::clone(&self.scheduling));
                 self.ports.insert(connection, *writer);
                 let step = self.relay.handle(Input::Connected(connection), now);
-                let refusal_close = (step.refusal == Some(Error::Capacity)).then_some(connection);
-                return self.outputs_with_close(step, refusal_close);
+                return self.control_outputs(step);
             }
             Event::Control(connection, frame) => {
                 if !self.ports.contains_key(&connection) {
@@ -120,9 +119,8 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                         ports: &self.ports,
                     },
                 );
-                let refusal_close = (step.refusal == Some(Error::Capacity)).then_some(connection);
                 self.disconnect_refused(connection, &mut step);
-                return self.outputs_with_close(step, refusal_close);
+                return self.control_outputs(step);
             }
             Event::Frame(connection, bytes) => return self.receive(connection, bytes),
             Event::Unsupported(connection) => {

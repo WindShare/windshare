@@ -37,7 +37,24 @@ impl<O: Observer> ShareRelay<O> {
             RuntimeStatus::ReloadRequired => Err(Error::Unavailable),
         };
         let decision = match result {
-            Ok(()) => Some(RelayDecision::Connected),
+            Ok(displaced) => {
+                if let Some(previous) = displaced {
+                    Self::send(
+                        step,
+                        previous,
+                        Control::Error(ErrorFrame::Admission(ADMISSION_RETRY)),
+                    );
+                    step.outputs.push(Output::Close(previous));
+                    self.trace(
+                        Some(previous),
+                        RelayDecision::SilentControlReplaced {
+                            replacement: connection,
+                        },
+                        now,
+                    );
+                }
+                Some(RelayDecision::Connected)
+            }
             Err(Error::Capacity) => {
                 // The first frame (including STOP) hasn't arrived yet. A bare close
                 // would hide a retryable refusal behind an ambiguous transport error.
@@ -60,7 +77,7 @@ impl<O: Observer> ShareRelay<O> {
         if result.is_err() && self.generations.connection(&connection).is_none() {
             step.outputs.push(Output::Close(connection));
         }
-        result
+        result.map(|_| ())
     }
 
     pub(super) fn register(

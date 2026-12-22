@@ -205,7 +205,12 @@ fn control(
         Control::inspect(connection, bytes)
     };
     let input = match control {
-        Control::Authorize(request) => Input::Register(request.resolve(decision, host.now())),
+        Control::Authorize(request) => {
+            if !runtime.begin_registration(host, &request)? {
+                return Ok(());
+            }
+            Input::Register(request.resolve(decision, host.now()))
+        }
         Control::Ready(input) => input,
     };
     runtime.event(host, input)

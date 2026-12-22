@@ -5,6 +5,9 @@ use crate::share::{
 };
 use std::collections::VecDeque;
 
+#[path = "control_pressure_tests.rs"]
+mod pressure;
+
 fn bounded(fixture: &Fixture, senders: usize, receivers: usize, controls: usize) -> Relay {
     let limits = Limits {
         senders,

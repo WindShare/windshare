@@ -10,35 +10,49 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 
 impl Generations {
-    pub(in crate::share) fn check_control_admission(
-        &self,
-        connection: ConnectionRef,
-    ) -> Result<(), Error> {
-        if self.contains(&connection) {
-            return Err(Error::UnknownConnection);
-        }
-        if self.usage().controls >= self.limits.handshakes.concurrent {
-            return Err(Error::Capacity);
-        }
-        Ok(())
+    fn oldest_silent_control(&self, now: UnixMillis) -> Option<ConnectionRef> {
+        self.entries
+            .iter()
+            .filter_map(|(&id, entry)| {
+                let Generation::Control { socket } = entry else {
+                    return None;
+                };
+                let opened = socket.silent_since()?;
+                (opened.saturating_add(crate::share::admission::FIRST_FRAME_GRACE) <= now)
+                    .then_some((opened, id))
+            })
+            .min()
+            .map(|(_, id)| id)
     }
 
     pub(in crate::share) fn connect(
         &mut self,
         connection: ConnectionRef,
         now: UnixMillis,
-    ) -> Result<(), Error> {
-        self.check_control_admission(connection)?;
+    ) -> Result<Option<ConnectionRef>, Error> {
+        if self.contains(&connection) {
+            return Err(Error::UnknownConnection);
+        }
+        let displaced = if self.usage().controls >= self.limits.handshakes.concurrent {
+            Some(self.oldest_silent_control(now).ok_or(Error::Capacity)?)
+        } else {
+            None
+        };
         if !self.attempts.attempt(now) {
             return Err(Error::HandshakeRate);
         }
-        let socket = Connection::open(self.identity.relay, connection, now);
+        // Only a first-frame waiter has no lifecycle or delivery obligations.
+        // Commit after charging the newcomer, before accepting its first frame.
+        if let Some(previous) = displaced {
+            self.detach(previous);
+        }
+        let socket = Connection::open(now);
         socket.synchronize_deadlines(connection, &mut self.deadlines);
         let deadline = now.saturating_add(crate::share::admission::CONTROL_LIFETIME);
         self.deadlines.set(Key::Control(connection), Some(deadline));
         self.entries
             .insert(connection, Generation::Control { socket });
-        Ok(())
+        Ok(displaced)
     }
 
     pub(in crate::share) fn prepare_role(

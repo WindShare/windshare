@@ -57,6 +57,8 @@ pub enum Input<'a> {
     /// The host allocates a never-reused lifetime before accepting this socket.
     /// Hibernating hosts must persist their generation allocator independently.
     Connected(ConnectionRef),
+    /// A validated first frame is waiting on asynchronous host policy.
+    Authorizing(&'a crate::access::RegistrationRequest),
     /// Current host authorization bound to this exact fresh registration.
     Register(crate::access::RegistrationAuthorization),
     /// A wire header outside the supported inbound protocol vocabulary.

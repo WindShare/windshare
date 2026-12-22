@@ -106,7 +106,20 @@ impl<O: Observer> Runtime<O> {
     /// # Errors
     /// I/O uncertainty requires authoritative recovery before another input is accepted.
     pub fn event(&mut self, host: &mut impl Host, input: Input<'_>) -> Result<()> {
+        self.apply_event(host, input).map(|_| ())
+    }
+
+    pub fn begin_registration(
+        &mut self,
+        host: &mut impl Host,
+        request: &windshare_relay_core::access::RegistrationRequest,
+    ) -> Result<bool> {
+        self.apply_event(host, Input::Authorizing(request))
+    }
+
+    fn apply_event(&mut self, host: &mut impl Host, input: Input<'_>) -> Result<bool> {
         let connection = match &input {
+            Input::Authorizing(request) => Some(request.connection()),
             Input::Control { connection, .. } | Input::Unsupported(connection) => Some(*connection),
             Input::Register(grant) => Some(grant.connection()),
             _ => None,
@@ -117,7 +130,8 @@ impl<O: Observer> Runtime<O> {
         if refused && let Some(connection) = connection {
             self.disconnect(host, connection)?;
         }
-        self.flush(host)
+        self.flush(host)?;
+        Ok(!refused)
     }
 
     pub fn registration_credential(&self, now: UnixMillis) -> Option<[u8; 16]> {

@@ -9,6 +9,9 @@ use crate::{
 use core::{num::NonZeroU64, time::Duration};
 
 pub const CONTROL_LIFETIME: Duration = Duration::from_secs(30);
+// Only when full, allow an idle slot to turn over within a sender's bounded STOP
+// retries. A simultaneous burst still gets time for the first WebSocket round trip.
+pub(super) const FIRST_FRAME_GRACE: Duration = Duration::from_millis(750);
 // Short client retry floor for transient per-share capacity refusals, matching
 // lifecycle and host admission pacing without assuming platform quota policies.
 pub(super) const ADMISSION_RETRY: RetryAfter = match RetryAfter::from_millis(250) {

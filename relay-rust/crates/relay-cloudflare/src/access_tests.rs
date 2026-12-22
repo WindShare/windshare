@@ -1,6 +1,37 @@
 use super::*;
-use windshare_relay_core::access::{Attribution, RegistrationDecision};
+use windshare_relay_core::access::{Attribution, RegistrationDecision, RegistrationRequest};
 use windshare_relay_core::error_frame::{ErrorFrame, RetryAfter};
+
+#[test]
+fn registration_waiting_on_access_keeps_its_original_deadline_under_pressure() {
+    let f = Fixture::new();
+    let mut host = Memory::new(&f);
+    let mut runtime = host.restore(1).unwrap();
+    host.open(&mut runtime, 1);
+    let deadline = runtime.live_deadline().unwrap();
+    let request =
+        RegistrationRequest::from_frame(connection(1), &f.frame("registerInitB64")).unwrap();
+    host.time.0 += 1;
+    assert!(runtime.begin_registration(&mut host, &request).unwrap());
+    assert_eq!(runtime.live_deadline(), Some(deadline));
+
+    let limit = u64::try_from(config::limits().handshakes.concurrent).unwrap();
+    for id in 2..=limit {
+        host.open(&mut runtime, id);
+    }
+    host.time = UnixMillis(deadline.0 - 1);
+    host.open(&mut runtime, limit + 1);
+    assert_eq!(host.live.len(), usize::try_from(limit).unwrap());
+    assert!(host.live.contains(&connection(1)));
+    assert!(host.live.contains(&connection(limit + 1)));
+    assert_eq!(runtime.live_deadline(), Some(deadline));
+
+    let decision = RegistrationDecision::Granted(Attribution::Anonymous);
+    let granted = request.resolve(decision, host.time);
+    runtime.event(&mut host, Input::Register(granted)).unwrap();
+    assert!(host.seed.is_none());
+    assert!(host.live.contains(&connection(1)));
+}
 
 #[test]
 fn credential_follows_reservation_and_recovered_grace_until_lapse() {

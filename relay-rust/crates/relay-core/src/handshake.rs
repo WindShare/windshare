@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// How long a new connection may stay silent before naming its role.
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a registration may take from `REGISTER_INIT` until it can be
 /// published. Short because an admitted registration reserves its route,

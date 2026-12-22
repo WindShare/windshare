@@ -57,6 +57,9 @@ pub enum RelayDecision {
     ControlCapacity {
         usage: crate::share::ConnectionUsage,
     },
+    SilentControlReplaced {
+        replacement: lifecycle::ConnectionRef,
+    },
     HandshakeRateLimited,
     RegistrationAuthorized(crate::access::Attribution),
     RegistrationRefused(crate::error_frame::ErrorFrame),
@@ -104,6 +107,7 @@ impl RelayDecision {
     pub const fn is_admission_refusal(self) -> bool {
         match self {
             Self::ControlCapacity { .. }
+            | Self::SilentControlReplaced { .. }
             | Self::HandshakeRateLimited
             | Self::RegistrationRefused(_)
             | Self::RoleCapacity { .. }
