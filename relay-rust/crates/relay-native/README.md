@@ -62,6 +62,10 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
   Owner traffic bypasses public pacing and the public daily budget.
 - `node.access`: local credentials/owner principals, trusted issuer certificates,
   `shares_per_principal` and `owner_reserved_shares`.
+  New anonymous shares from one IPv4 address or IPv6 `/64` can use up to a
+  quarter of the anonymous admission limit (rounded up, 217 by default).
+  The original source keeps the charge through reconnects and the 60-second
+  grace period. After a restart, the first successful sender resume restores it.
 - The console allows 1,000 active credentials. Account-approved devices can occupy
   up to 990. Owner-approved devices and service keys can use all available slots.
   At the account limit, revoke an account device to make room for another.

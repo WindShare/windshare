@@ -11,6 +11,21 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn source_bucket_folds_mapped_ipv4_and_ipv6_64_as_copy_values() {
+    let v4 = SourceBucket::from_ip("192.0.2.128".parse().unwrap());
+    let mapped = SourceBucket::from_ip("::ffff:192.0.2.128".parse().unwrap());
+    assert_eq!(v4, mapped);
+    assert_eq!(v4.to_string(), "192.0.2.128");
+
+    let v6_a = SourceBucket::from_ip("2001:db8:1:2::1".parse().unwrap());
+    let v6_b = SourceBucket::from_ip("2001:0DB8:0001:0002:abcd:ef01:2345:6789".parse().unwrap());
+    let v6_other = SourceBucket::from_ip("2001:db8:1:3::1".parse().unwrap());
+    assert_eq!(v6_a, v6_b);
+    assert_ne!(v6_a, v6_other);
+    assert_eq!(v6_a.to_string(), "2001:0db8:0001:0002::/64");
+}
+
+#[test]
 fn bucket_ip_preserves_ipv4_unwraps_mapped_ipv6_and_folds_ipv6_to_64() {
     assert_eq!(bucket_ip("203.0.113.42".parse().unwrap()), "203.0.113.42");
     assert_eq!(

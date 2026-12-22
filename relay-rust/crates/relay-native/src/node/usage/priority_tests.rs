@@ -30,7 +30,11 @@ async fn status_clears_local_service_only_after_the_local_outbox_drains() {
     let _resident = reporter
         .node
         .access
-        .reserve(ShareId::new([7; 12]).unwrap(), attribution)
+        .reserve(
+            ShareId::new([7; 12]).unwrap(),
+            attribution,
+            crate::test_support::LOCAL_SOURCE,
+        )
         .unwrap();
     let governor = &reporter.node.governor;
     let day = now / DAY_SECONDS;
@@ -392,7 +396,11 @@ async fn stale_admission_wakes_the_sleeping_reporter_without_a_status_write() {
     let resident = reporter
         .node
         .access
-        .reserve(ShareId::new([7; 12]).unwrap(), attribution)
+        .reserve(
+            ShareId::new([7; 12]).unwrap(),
+            attribution,
+            crate::test_support::LOCAL_SOURCE,
+        )
         .unwrap();
     assert_eq!(
         reporter.node.access.class(attribution, now).1,

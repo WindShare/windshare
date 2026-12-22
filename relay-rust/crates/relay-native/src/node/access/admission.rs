@@ -86,6 +86,7 @@ pub enum RefusalReason {
     PublicDailyBudgetExhausted,
     AttributionMismatch,
     PrincipalShareLimit,
+    AnonymousSourceShareLimit,
     ResidentShareCapacity,
 }
 
@@ -110,6 +111,7 @@ impl RefusalReason {
             Self::PublicDailyBudgetExhausted => "public_daily_budget_exhausted",
             Self::AttributionMismatch => "attribution_mismatch",
             Self::PrincipalShareLimit => "principal_share_limit",
+            Self::AnonymousSourceShareLimit => "anonymous_source_share_limit",
             Self::ResidentShareCapacity => "resident_share_capacity",
         }
     }
@@ -293,7 +295,7 @@ impl State {
     fn resident_attribution(&self, share: ShareId) -> Option<Attribution> {
         self.residents
             .get(&share)
-            .map(|&(attribution, _)| attribution)
+            .map(super::residency::Resident::attribution)
     }
 
     fn known_control_tier(&self, share: ShareId, bearer: Option<&Bearer>) -> Option<CapacityTier> {

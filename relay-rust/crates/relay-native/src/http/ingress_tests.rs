@@ -410,11 +410,13 @@ async fn owner_reserve_hint_tracks_resident_ownership_under_control_pressure() {
     };
 
     check_hint(true).await;
-    let anonymous = access.reserve(share, Attribution::Anonymous).unwrap();
+    let anonymous = access
+        .reserve(share, Attribution::Anonymous, peer().ip())
+        .unwrap();
     check_hint(false).await;
     drop(anonymous);
 
-    let _resident = access.reserve(share, local).unwrap();
+    let _resident = access.reserve(share, local, peer().ip()).unwrap();
     check_hint(false).await;
     // Both requests use Standard capacity. Only the share's ownership changes.
     policy.owner_principals.push(principal);

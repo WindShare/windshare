@@ -130,7 +130,11 @@ async fn public_exhaustion_spares_owner_registration_and_its_uncredentialed_rece
     let (_dir, node, public, owner) = public_and_owner_node(12, 4);
     let _guest = node
         .access
-        .reserve(public.share, Attribution::Anonymous)
+        .reserve(
+            public.share,
+            Attribution::Anonymous,
+            crate::test_support::LOCAL_SOURCE,
+        )
         .unwrap();
     let epoch = node.epoch();
     let write = |origin| Metered::new(tokio::io::sink(), node.clone(), epoch, origin);
@@ -165,7 +169,10 @@ async fn public_exhaustion_spares_owner_registration_and_its_uncredentialed_rece
         principal: [5; 16],
         credential: [6; 16],
     };
-    let _residency = node.access.reserve(owner.share, attribution).unwrap();
+    let _residency = node
+        .access
+        .reserve(owner.share, attribution, crate::test_support::LOCAL_SOURCE)
+        .unwrap();
     assert!(!node.public_budget_refuses(owner.share, None).await.unwrap());
     let mut receiver = write(WriteOrigin {
         bearer: None,

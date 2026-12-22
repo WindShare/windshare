@@ -3,7 +3,7 @@ use crate::{
     connection::{self, Capacity, CapacityTier, ConnectionLimits, Writer},
     node::access::{AuthorityState, Bearer, Policy, TrustedIssuer},
     storage::{Database, Persistence},
-    test_support::{Fixture, connection as reference, socket_admission},
+    test_support::{Fixture, LOCAL_SOURCE, connection as reference, socket_admission},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
@@ -27,6 +27,9 @@ use windshare_relay_access::{
 use windshare_relay_core::{
     challenge::ChallengeSeed, clock::UnixMillis, error_frame::ErrorFrame, share::RoleRequest,
 };
+
+#[path = "actor_residency_tests.rs"]
+mod residency;
 
 const OWNER_KEY: &str = "test-owner-key";
 const SERVICE_KEY: &str = "test-local-service-key";
@@ -329,15 +332,23 @@ async fn with_access_actor(
     fixture: &Fixture,
     exercise: impl AsyncFnOnce(&AccessHarness),
 ) {
+    let seeds = VecDeque::from([fixture.seed(false), resume_seed(fixture)]);
+    with_access_actor_seeds(node, store, fixture, seeds, exercise).await;
+}
+
+async fn with_access_actor_seeds(
+    node: Runtime,
+    store: Database,
+    fixture: &Fixture,
+    seeds: VecDeque<ChallengeSeed>,
+    exercise: impl AsyncFnOnce(&AccessHarness),
+) {
     let identity = fixture.identity();
     let generation = Generation::new(identity, store.clone());
     let now = Arc::new(AtomicU64::new(fixture.now(false).0));
     let environment = Frozen {
         now: Arc::clone(&now),
-        seeds: Arc::new(Mutex::new(VecDeque::from([
-            fixture.seed(false),
-            resume_seed(fixture),
-        ]))),
+        seeds: Arc::new(Mutex::new(seeds)),
     };
     let (tx, inbox) = mpsc::channel(16);
     let actor = tokio::spawn(generation.track(Actor::start(
@@ -369,6 +380,16 @@ async fn with_access_actor(
 
 impl AccessHarness {
     async fn connect(&self, id: u64, bearer: Option<&str>, fixture: &Fixture) -> Writer {
+        self.connect_from(id, LOCAL_SOURCE, bearer, fixture).await
+    }
+
+    async fn connect_from(
+        &self,
+        id: u64,
+        source: std::net::IpAddr,
+        bearer: Option<&str>,
+        fixture: &Fixture,
+    ) -> Writer {
         let now = UnixMillis(self.now.load(std::sync::atomic::Ordering::Acquire));
         let share = fixture.identity().share;
         let mut bearer = bearer.map(Bearer::new);
@@ -378,13 +399,7 @@ impl AccessHarness {
             .control_tier(share, bearer.as_mut(), now.0 / 1000);
         let admission = self
             .capacity
-            .accept(
-                std::net::Ipv4Addr::LOCALHOST.into(),
-                share,
-                reference(id),
-                now,
-                tier,
-            )
+            .accept(source, share, reference(id), now, tier)
             .unwrap();
         if let Some(bearer) = bearer {
             admission.set_bearer(bearer);
@@ -416,9 +431,20 @@ impl AccessHarness {
     }
 
     async fn start_resume(&self, id: u64, bearer: Option<&str>, fixture: &Fixture) -> Writer {
+        self.start_resume_from(id, LOCAL_SOURCE, bearer, fixture)
+            .await
+    }
+
+    async fn start_resume_from(
+        &self,
+        id: u64,
+        source: std::net::IpAddr,
+        bearer: Option<&str>,
+        fixture: &Fixture,
+    ) -> Writer {
         self.now
             .store(resume_now(fixture), std::sync::atomic::Ordering::Release);
-        let writer = self.connect(id, bearer, fixture).await;
+        let writer = self.connect_from(id, source, bearer, fixture).await;
         self.send(id, fixture.bytes("resumeInitB64")).await;
         self.send(id, fixture.bytes("resumeCredentialB64")).await;
         writer
@@ -703,7 +729,7 @@ async fn draining_preserves_join_and_resume_for_an_existing_owner_share() {
             let guest = harness
                 .capacity
                 .accept(
-                    std::net::Ipv4Addr::LOCALHOST.into(),
+                    LOCAL_SOURCE,
                     windshare_relay_core::identifiers::ShareId::new([7; 12]).unwrap(),
                     reference(id),
                     fixture.now(false),
@@ -1014,7 +1040,7 @@ async fn expired_receipt_requires_quota_and_a_new_reservation_keeps_its_slot() {
         credential: [6; 16],
     };
     let other = ShareId::new([1; 12]).unwrap();
-    let occupied = node.access.reserve(other, principal).unwrap();
+    let occupied = node.access.reserve(other, principal, LOCAL_SOURCE).unwrap();
 
     with_access_actor(node.clone(), store, &fixture, async |harness| {
         let mut retained = harness.connect(1, Some(SERVICE_KEY), &fixture).await;
@@ -1040,8 +1066,8 @@ async fn expired_receipt_requires_quota_and_a_new_reservation_keeps_its_slot() {
         assert_eq!(&read(&mut admitted).await[..4], b"WS2Q");
         let mut joined = harness.send_join(4, &fixture).await;
         assert_eq!(&read(&mut joined).await[..4], b"WS2E");
-        assert!(node.access.reserve(other, principal).is_err());
+        assert!(node.access.reserve(other, principal, LOCAL_SOURCE).is_err());
     })
     .await;
-    assert!(node.access.reserve(other, principal).is_ok());
+    assert!(node.access.reserve(other, principal, LOCAL_SOURCE).is_ok());
 }

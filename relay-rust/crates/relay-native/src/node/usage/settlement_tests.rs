@@ -212,7 +212,11 @@ impl Settlement {
         self.reporter
             .node
             .access
-            .reserve(ShareId::new([id; 12]).unwrap(), self.attribution)
+            .reserve(
+                ShareId::new([id; 12]).unwrap(),
+                self.attribution,
+                crate::test_support::LOCAL_SOURCE,
+            )
             .unwrap()
     }
 

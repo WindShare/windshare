@@ -143,7 +143,11 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                             allowance,
                         }
                     } else {
-                        match self.node.access.reserve(self.identity.share, attribution) {
+                        match self.node.access.reserve(
+                            self.identity.share,
+                            attribution,
+                            port.source(),
+                        ) {
                             Ok(residency) => {
                                 self.residency = Some(residency);
                                 Authorization::Granted {

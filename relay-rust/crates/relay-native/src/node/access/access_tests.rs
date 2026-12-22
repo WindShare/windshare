@@ -1,5 +1,5 @@
 use super::*;
-use crate::connection::CapacityTier;
+use crate::{connection::CapacityTier, test_support::LOCAL_SOURCE};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use windshare_relay_access::{
@@ -43,6 +43,8 @@ fn newer_policy_revokes_forwarding_and_older_reports_cannot_restore_it() {
     assert!(service.allowed(share(1), ticket.attribution()));
 }
 
+#[path = "residency_tests.rs"]
+mod residency;
 #[path = "revocations_tests.rs"]
 mod revocations;
 
@@ -107,24 +109,28 @@ fn offline_tickets_share_a_resident_limit_and_reconnect_reuses_it() {
         (class, allowance),
         (Class::Priority, Some(Allowance::Available))
     );
-    let first = service.reserve(share(1), attribution).unwrap();
-    let resumed = service.reserve(share(1), attribution).unwrap();
+    let first = service
+        .reserve(share(1), attribution, LOCAL_SOURCE)
+        .unwrap();
+    let resumed = service
+        .reserve(share(1), attribution, LOCAL_SOURCE)
+        .unwrap();
     let sibling = Ticket {
         credential: [5; 16],
         ..ticket
     }
     .attribution();
     assert!(matches!(
-        service.reserve(share(2), sibling),
+        service.reserve(share(2), sibling, LOCAL_SOURCE),
         Err(Refusal {
             decision: RegistrationDecision::Unavailable(_),
             reason: RefusalReason::PrincipalShareLimit,
         })
     ));
     drop(first);
-    assert!(service.reserve(share(2), sibling).is_err());
+    assert!(service.reserve(share(2), sibling, LOCAL_SOURCE).is_err());
     drop(resumed);
-    assert!(service.reserve(share(2), sibling).is_ok());
+    assert!(service.reserve(share(2), sibling, LOCAL_SOURCE).is_ok());
 }
 
 #[test]
@@ -386,7 +392,7 @@ fn owner_control_reserve_requires_an_active_owner_credential() {
     policy.credentials = vec![owner, guest_key()];
     service.configure(policy.clone()).unwrap();
     let target = share(1);
-    let resident = service.reserve(target, attribution).unwrap();
+    let resident = service.reserve(target, attribution, LOCAL_SOURCE).unwrap();
     let tier =
         |token: Option<&str>| service.control_tier(target, token.map(Bearer::new).as_mut(), NOW);
     let account = URL_SAFE_NO_PAD.encode(ticket.issue(generation, &key).unwrap());
@@ -418,9 +424,11 @@ fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
             ..Policy::default()
         })
         .unwrap();
-    let public = service.reserve(share(1), Attribution::Anonymous).unwrap();
+    let public = service
+        .reserve(share(1), Attribution::Anonymous, LOCAL_SOURCE)
+        .unwrap();
     assert!(matches!(
-        service.reserve(share(2), Attribution::Anonymous),
+        service.reserve(share(2), Attribution::Anonymous, LOCAL_SOURCE),
         Err(Refusal {
             decision: RegistrationDecision::Unavailable(_),
             reason: RefusalReason::ResidentShareCapacity,
@@ -443,7 +451,7 @@ fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
     else {
         panic!("owner refused");
     };
-    let _owner = service.reserve(share(2), owner).unwrap();
+    let _owner = service.reserve(share(2), owner, LOCAL_SOURCE).unwrap();
     assert_eq!(
         service.credential_by_id([2; 16]).unwrap().last_used_at,
         Some(NOW * 1000)
@@ -480,14 +488,18 @@ fn owner_can_use_all_reserved_shares_beyond_per_principal_limit() {
     };
     let mut owner_shares = Vec::with_capacity(owner_reserve);
     for index in 1..=u8::try_from(owner_reserve).unwrap() {
-        owner_shares.push(service.reserve(share(index), owner).unwrap());
+        owner_shares.push(service.reserve(share(index), owner, LOCAL_SOURCE).unwrap());
     }
     let mut guest_shares = Vec::with_capacity(per_principal);
     for index in 1..=u8::try_from(per_principal).unwrap() {
-        guest_shares.push(service.reserve(share(100 + index), guest).unwrap());
+        guest_shares.push(
+            service
+                .reserve(share(100 + index), guest, LOCAL_SOURCE)
+                .unwrap(),
+        );
     }
     assert!(matches!(
-        service.reserve(share(200), guest),
+        service.reserve(share(200), guest, LOCAL_SOURCE),
         Err(Refusal {
             decision: RegistrationDecision::Unavailable(_),
             reason: RefusalReason::PrincipalShareLimit,
