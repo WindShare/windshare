@@ -25,7 +25,7 @@ func TestLinuxPolicyRoutesFollowBoundSources(t *testing.T) {
 		testNetlinkAttrUint32(unix.RTA_OIF, 3),
 		testNetlinkAttrBytes(unix.RTA_GATEWAY, netip.MustParseAddr("fe80::1").AsSlice()))
 	main := testNetlinkRouteMessage(unix.AF_INET6, testNetlinkAttrUint32(unix.RTA_OIF, 2), testNetlinkAttrUint32(unix.RTA_PRIORITY, 100))
-	selected := linuxDefaultRoute{table: 51820, Route: Route{InterfaceIndex: 3, Family: 6, Gateway: netip.MustParseAddr("fe80::1%3")}}
+	selected := linuxDefaultRoute{table: 51820, InterfaceIndex: 3, Family: 6, Gateway: netip.MustParseAddr("fe80::1%3")}
 	observer := Observer{}
 	observe := func(messages ...syscall.NetlinkMessage) Snapshot {
 		t.Helper()
@@ -81,7 +81,7 @@ func TestLinuxPolicyGatewayChangesAdvanceGeneration(t *testing.T) {
 		router := netip.MustParseAddr(gw)
 		msg := testNetlinkRouteMessageWithOpts(unix.AF_INET, testRouteOpts{table: 100},
 			testNetlinkAttrUint32(unix.RTA_OIF, 2), testNetlinkAttrBytes(unix.RTA_GATEWAY, router.AsSlice()))
-		selected := linuxDefaultRoute{table: 100, Route: Route{InterfaceIndex: 2, Gateway: router, Family: 4}}
+		selected := linuxDefaultRoute{table: 100, InterfaceIndex: 2, Gateway: router, Family: 4}
 		state, err := linuxNetworkState(t.Context(), []syscall.NetlinkMessage{msg}, active, []Address{local}, func(_, _ netip.Addr, protocol byte) (linuxDefaultRoute, error) {
 			if protocol == unix.IPPROTO_TCP {
 				return linuxDefaultRoute{}, nil
@@ -144,8 +144,8 @@ func TestLinuxPolicyRequiresMatchingEvidence(t *testing.T) {
 	local := address("2001:db8:1::5", 2)
 	candidate := testNetlinkRouteMessageWithOpts(unix.AF_INET6, testRouteOpts{table: 100},
 		testNetlinkAttrUint32(unix.RTA_OIF, 2))
-	selected := linuxDefaultRoute{table: 100, Route: Route{Family: 6, InterfaceIndex: 2}}
-	other := linuxDefaultRoute{table: unix.RT_TABLE_MAIN, Route: Route{Family: 6, InterfaceIndex: 3}}
+	selected := linuxDefaultRoute{table: 100, Family: 6, InterfaceIndex: 2}
+	other := linuxDefaultRoute{table: unix.RT_TABLE_MAIN, Family: 6, InterfaceIndex: 3}
 	for _, tc := range []struct {
 		name          string
 		first, second linuxDefaultRoute
