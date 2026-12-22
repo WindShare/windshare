@@ -497,10 +497,16 @@ impl<O: Observer> ShareRelay<O> {
         now: UnixMillis,
         step: &mut RelayStep,
     ) {
+        // Record Disconnected only when an attached socket transitions out of
+        // Generations, so idempotent or late host disconnects do not emit
+        // phantom duplicate traces.
+        let attached = self.generations.connection(&connection).is_some();
         self.disconnect(connection, now, step);
         self.generations.detach(connection);
         self.progress_retirements(now);
-        self.trace(Some(connection), RelayDecision::Disconnected, now);
+        if attached {
+            self.trace(Some(connection), RelayDecision::Disconnected, now);
+        }
     }
 
     pub(super) fn collect_ledger(&mut self, connection: ConnectionRef, now: UnixMillis) {

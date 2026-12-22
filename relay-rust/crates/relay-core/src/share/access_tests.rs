@@ -345,3 +345,65 @@ fn register_checks_connection_state_and_bound_init_before_emitting_errors() {
         Output::Close(target) if *target == established
     )));
 }
+
+#[test]
+fn repeated_disconnect_and_unknown_unsupported_do_not_emit_phantom_traces_or_frames() {
+    let f = Fixture::new();
+    let mut relay = f.relay();
+
+    // Unknown or already-retired sockets never get UnsupportedMode error frames.
+    let unknown = relay.handle(Input::Unsupported(connection(9)), f.at);
+    assert_eq!(unknown.refusal, Some(Error::UnknownConnection));
+    assert!(unknown.outputs.is_empty());
+
+    // A control socket retired by kernel close does not emit phantom Disconnected traces
+    // on subsequent Input::Disconnected calls.
+    let control = connection(10);
+    assert_eq!(relay.handle(Input::Connected(control), f.at).refusal, None);
+    let unsupported = relay.handle(Input::Unsupported(control), f.at);
+    assert!(unsupported.outputs.iter().any(|output| matches!(
+        output,
+        Output::Close(target) if *target == control
+    )));
+    let _ = relay.handle(Input::Disconnected(control), f.at);
+    let _ = relay.handle(Input::Disconnected(control), f.at);
+    let control_disconnects = relay
+        .observer()
+        .0
+        .iter()
+        .filter(|obs| {
+            matches!(
+                obs,
+                Observation::Relay {
+                    connection: Some(target),
+                    decision: RelayDecision::Disconnected,
+                    ..
+                } if *target == control
+            )
+        })
+        .count();
+    assert_eq!(control_disconnects, 0);
+
+    // An established socket emits Disconnected once across repeated Disconnected and Closed.
+    let _ = attributed(&f, &mut relay);
+    let owner = connection(1);
+    let _ = relay.handle(Input::Disconnected(owner), f.at);
+    let _ = relay.handle(Input::Disconnected(owner), f.at);
+    let _ = relay.handle(Input::Closed(owner), f.at);
+    let owner_disconnects = relay
+        .observer()
+        .0
+        .iter()
+        .filter(|obs| {
+            matches!(
+                obs,
+                Observation::Relay {
+                    connection: Some(target),
+                    decision: RelayDecision::Disconnected,
+                    ..
+                } if *target == owner
+            )
+        })
+        .count();
+    assert_eq!(owner_disconnects, 1);
+}

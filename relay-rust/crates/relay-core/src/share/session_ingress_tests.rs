@@ -135,18 +135,14 @@ fn foreign_participants_and_unissued_session_ids_remain_refused() {
     let mut relay = fixture.relay();
     fixture.register(&mut relay);
     let (key, _) = fixture.join(&mut relay, 2);
-    let foreign = connection(3);
-    let _ = relay.handle(Input::Connected(foreign), fixture.at);
-    for retired in [false, true] {
+    let admitted = admission(key.wire_id());
+    for (index, retired) in [false, true].into_iter().enumerate() {
         if retired {
             let _ = relay.handle(Input::Disconnected(key.receiver()), fixture.at);
         }
-        let admitted = admission(key.wire_id());
+        let foreign = connection(3 + index as u64);
+        let _ = relay.handle(Input::Connected(foreign), fixture.at);
         for input in [
-            Input::Frame {
-                source: foreign,
-                header: header(key.wire_id()),
-            },
             Input::Admitted {
                 sender: foreign,
                 frame: SessionAdmitted::decode(&admitted).unwrap(),
@@ -163,25 +159,60 @@ fn foreign_participants_and_unissued_session_ids_remain_refused() {
             );
             assert!(step.outputs.is_empty());
         }
+        let frame_step = relay.handle(
+            Input::Frame {
+                source: foreign,
+                header: header(key.wire_id()),
+            },
+            fixture.at,
+        );
+        assert_eq!(
+            frame_step.refusal,
+            Some(Error::Session(crate::sessions::Refusal::WrongParticipant))
+        );
+        assert!(matches!(
+            frame_step.outputs.as_slice(),
+            [Output::Close(target)] if *target == foreign
+        ));
     }
+
     let unissued = RelaySessionId::new(u64::MAX.to_be_bytes()).unwrap();
     let admitted = admission(unissued);
-    for input in [
-        Input::Frame {
-            source: key.sender(),
-            header: header(unissued),
-        },
-        Input::Control {
-            connection: key.sender(),
-            frame: &admitted,
-        },
+    let cancel_step = relay.handle(
         Input::Cancel {
             participant: key.sender(),
             session: unissued,
         },
-    ] {
-        let step = relay.handle(input, fixture.at);
+        fixture.at,
+    );
+    assert_eq!(cancel_step.refusal, Some(Error::UnknownSession));
+    assert!(cancel_step.outputs.is_empty());
+
+    for wire_frame in [true, false] {
+        let mut isolated = fixture.relay();
+        fixture.register(&mut isolated);
+        let (session_key, _) = fixture.join(&mut isolated, 2);
+        let input = if wire_frame {
+            Input::Frame {
+                source: session_key.sender(),
+                header: header(unissued),
+            }
+        } else {
+            Input::Control {
+                connection: session_key.sender(),
+                frame: &admitted,
+            }
+        };
+        let step = isolated.handle(input, fixture.at);
         assert_eq!(step.refusal, Some(Error::UnknownSession));
-        assert!(step.outputs.is_empty());
+        assert!(step.outputs.iter().any(
+            |output| matches!(output, Output::Close(target) if *target == session_key.sender())
+        ));
+        assert!(
+            !step
+                .outputs
+                .iter()
+                .any(|output| matches!(output, Output::Received(_) | Output::Send { .. }))
+        );
     }
 }

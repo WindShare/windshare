@@ -102,6 +102,7 @@ struct Memory {
     last_session: u64,
     attachments: BTreeMap<ConnectionRef, Vec<u8>>,
     live: BTreeSet<ConnectionRef>,
+    closes: Vec<ConnectionRef>,
     sent: Vec<(ConnectionRef, Vec<u8>)>,
     writes: usize,
     fail_write: Option<(usize, bool)>,
@@ -120,6 +121,7 @@ impl Memory {
             last_session: 0,
             attachments: BTreeMap::new(),
             live: BTreeSet::new(),
+            closes: Vec::new(),
             sent: Vec::new(),
             writes: 0,
             fail_write: None,
@@ -259,6 +261,7 @@ impl Host for Memory {
         Ok(())
     }
     fn close(&mut self, connection: ConnectionRef) -> Result<()> {
+        self.closes.push(connection);
         self.live.remove(&connection);
         self.attachments.remove(&connection);
         Ok(())

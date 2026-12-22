@@ -54,16 +54,21 @@ fn discard(relay: &mut Relay, flows: &[FlowKey; 2], at: UnixMillis) -> Vec<Settl
 #[test]
 fn feedback_wakes_only_its_destination_after_a_real_release() {
     let fixture = Fixture::new();
-    let mut relay = fixture.relay();
-    fixture.register(&mut relay);
-    let (key, _) = fixture.join(&mut relay, 2);
-    let _ = fixture.join(&mut relay, 3);
-    submit_one(&mut relay, key, fixture.at);
+    let mut rejected_relay = fixture.relay();
+    fixture.register(&mut rejected_relay);
+    let (rejected_key, _) = fixture.join(&mut rejected_relay, 2);
+    let _ = fixture.join(&mut rejected_relay, 3);
+    submit_one(&mut rejected_relay, rejected_key, fixture.at);
 
-    let invalid = DeliveryConsumed::new(key.wire_id(), TWO_FRAMES)
+    let invalid = DeliveryConsumed::new(rejected_key.wire_id(), TWO_FRAMES)
         .unwrap()
         .encode();
-    let refused = wire(&mut relay, key.sender(), &invalid, fixture.at);
+    let refused = wire(
+        &mut rejected_relay,
+        rejected_key.sender(),
+        &invalid,
+        fixture.at,
+    );
     assert_eq!(
         refused.refusal,
         Some(Error::Flow(Refusal::InvalidConsumption))
@@ -74,6 +79,17 @@ fn feedback_wakes_only_its_destination_after_a_real_release() {
             .iter()
             .any(|output| matches!(output, Output::DeliveryReady(_)))
     );
+    assert!(
+        refused.outputs.iter().any(
+            |output| matches!(output, Output::Close(target) if *target == rejected_key.sender())
+        )
+    );
+
+    let mut relay = fixture.relay();
+    fixture.register(&mut relay);
+    let (key, _) = fixture.join(&mut relay, 2);
+    let _ = fixture.join(&mut relay, 3);
+    submit_one(&mut relay, key, fixture.at);
 
     let consumed = DeliveryConsumed::new(key.wire_id(), ONE_FRAME)
         .unwrap()
@@ -89,9 +105,7 @@ fn feedback_wakes_only_its_destination_after_a_real_release() {
     assert!(duplicate.outputs.is_empty());
 }
 
-#[test]
-fn wire_ack_requires_retirement_discard_and_exact_frozen_totals() {
-    let fixture = Fixture::new();
+fn setup_two_submitted_frames(fixture: &Fixture) -> (Relay, SessionKey, [FlowKey; 2], FlowKey) {
     let mut relay = fixture.relay();
     fixture.register(&mut relay);
     let (key, flows) = fixture.join(&mut relay, 2);
@@ -109,13 +123,13 @@ fn wire_ack_requires_retirement_discard_and_exact_frozen_totals() {
         None
     );
     submit_one(&mut relay, key, fixture.at);
-    let ack = SettlementAck::new(key.wire_id(), TWO_FRAMES)
-        .unwrap()
-        .encode();
-    assert_eq!(
-        wire(&mut relay, key.sender(), &ack, fixture.at).refusal,
-        Some(Error::Flow(Refusal::NotRetired))
-    );
+    (relay, key, flows, flow)
+}
+
+fn setup_discarded_two_frames(
+    fixture: &Fixture,
+) -> (Relay, SessionKey, FlowKey, Vec<SettlementNotice>) {
+    let (mut relay, key, flows, flow) = setup_two_submitted_frames(fixture);
     let consumed = DeliveryConsumed::new(key.wire_id(), ONE_FRAME)
         .unwrap()
         .encode();
@@ -124,11 +138,60 @@ fn wire_ack_requires_retirement_discard_and_exact_frozen_totals() {
         None
     );
     cancel(&mut relay, key, fixture.at);
-    assert_eq!(
-        wire(&mut relay, key.sender(), &ack, fixture.at).refusal,
-        Some(Error::Flow(Refusal::CleanupPending))
-    );
     let notices = discard(&mut relay, &flows, fixture.at);
+    (relay, key, flow, notices)
+}
+
+fn assert_closes(step: &RelayStep, connection: ConnectionRef) {
+    assert!(
+        step.outputs
+            .iter()
+            .any(|output| matches!(output, Output::Close(target) if *target == connection))
+    );
+}
+
+#[test]
+fn wire_ack_requires_retirement_discard_and_exact_frozen_totals() {
+    let fixture = Fixture::new();
+
+    // Early wire ack before retirement is refused and closes the offending peer.
+    let (mut early_relay, early_key, _, _) = setup_two_submitted_frames(&fixture);
+    let early_ack = SettlementAck::new(early_key.wire_id(), TWO_FRAMES)
+        .unwrap()
+        .encode();
+    let early = wire(&mut early_relay, early_key.sender(), &early_ack, fixture.at);
+    assert_eq!(early.refusal, Some(Error::Flow(Refusal::NotRetired)));
+    assert_closes(&early, early_key.sender());
+
+    // Wire ack after cancel but before queue discard is refused and closes the peer.
+    let (mut pending_relay, pending_key, _, _) = setup_two_submitted_frames(&fixture);
+    let pending_consumed = DeliveryConsumed::new(pending_key.wire_id(), ONE_FRAME)
+        .unwrap()
+        .encode();
+    assert_eq!(
+        wire(
+            &mut pending_relay,
+            pending_key.sender(),
+            &pending_consumed,
+            fixture.at
+        )
+        .refusal,
+        None
+    );
+    cancel(&mut pending_relay, pending_key, fixture.at);
+    let pending_ack = SettlementAck::new(pending_key.wire_id(), TWO_FRAMES)
+        .unwrap()
+        .encode();
+    let pending = wire(
+        &mut pending_relay,
+        pending_key.sender(),
+        &pending_ack,
+        fixture.at,
+    );
+    assert_eq!(pending.refusal, Some(Error::Flow(Refusal::CleanupPending)));
+    assert_closes(&pending, pending_key.sender());
+
+    let (mut relay, key, flow, notices) = setup_discarded_two_frames(&fixture);
     assert_eq!(notices.len(), 2);
     assert!(
         notices
@@ -145,26 +208,51 @@ fn wire_ack_requires_retirement_discard_and_exact_frozen_totals() {
         Counts::new(2, 43),
         Counts::new(3, 63),
     ] {
-        let wrong = SettlementAck::new(key.wire_id(), total).unwrap().encode();
+        let (mut bad_relay, bad_key, bad_flow, _) = setup_discarded_two_frames(&fixture);
+        let wrong = SettlementAck::new(bad_key.wire_id(), total)
+            .unwrap()
+            .encode();
+        let refused = wire(&mut bad_relay, bad_key.sender(), &wrong, fixture.at);
         assert_eq!(
-            wire(&mut relay, key.sender(), &wrong, fixture.at).refusal,
+            refused.refusal,
             Some(Error::Flow(Refusal::InvalidSettlement))
         );
-        assert_eq!(ledger_of(&relay, key.sender()).snapshot(flow), Some(before));
+        assert_closes(&refused, bad_key.sender());
+        assert_eq!(
+            ledger_of(&bad_relay, bad_key.sender()).snapshot(bad_flow),
+            Some(before)
+        );
     }
-    assert!(matches!(
-        wire(&mut relay, key.sender(), &ack[..ack.len() - 1], fixture.at).refusal,
-        Some(Error::Frame(_))
-    ));
+
+    let (mut trunc_relay, trunc_key, _, _) = setup_discarded_two_frames(&fixture);
+    let trunc_ack = SettlementAck::new(trunc_key.wire_id(), TWO_FRAMES)
+        .unwrap()
+        .encode();
+    let truncated = wire(
+        &mut trunc_relay,
+        trunc_key.sender(),
+        &trunc_ack[..trunc_ack.len() - 1],
+        fixture.at,
+    );
+    assert!(matches!(truncated.refusal, Some(Error::Frame(_))));
+    assert_closes(&truncated, trunc_key.sender());
+
+    let ack = SettlementAck::new(key.wire_id(), TWO_FRAMES)
+        .unwrap()
+        .encode();
     let wrong_generation = ConnectionRef {
         generation: NonZeroU64::new(2).unwrap(),
         ..key.sender()
     };
-    assert_eq!(
-        wire(&mut relay, wrong_generation, &ack, fixture.at).refusal,
-        Some(Error::UnknownConnection)
-    );
+    let unknown = wire(&mut relay, wrong_generation, &ack, fixture.at);
+    assert_eq!(unknown.refusal, Some(Error::UnknownConnection));
+    assert!(unknown.outputs.is_empty());
     assert_eq!(ledger_of(&relay, key.sender()).snapshot(flow), Some(before));
+
+    assert_eq!(
+        relay.generations.connection(&key.sender()).unwrap().phase(),
+        ConnectionPhase::Established
+    );
     let settled = wire(&mut relay, key.sender(), &ack, fixture.at);
     assert_eq!(settled.refusal, None);
     assert!(
@@ -177,6 +265,10 @@ fn wire_ack_requires_retirement_discard_and_exact_frozen_totals() {
             .outputs
             .iter()
             .any(|output| matches!(output, Output::Close(target) if *target == key.sender()))
+    );
+    assert_eq!(
+        relay.generations.connection(&key.sender()).unwrap().phase(),
+        ConnectionPhase::Established
     );
     assert!(ledger_of(&relay, key.sender()).snapshot(flow).is_none());
 }

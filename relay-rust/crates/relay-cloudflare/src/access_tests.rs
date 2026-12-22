@@ -13,6 +13,25 @@ impl Observer for TraceLog {
     }
 }
 
+impl TraceLog {
+    fn count(&self, target: ConnectionRef, decision: RelayDecision) -> usize {
+        self.0
+            .borrow()
+            .iter()
+            .filter(|obs| {
+                matches!(
+                    obs,
+                    Observation::Relay {
+                        connection: Some(conn),
+                        decision: observed,
+                        ..
+                    } if *conn == target && *observed == decision
+                )
+            })
+            .count()
+    }
+}
+
 #[test]
 fn registration_waiting_on_access_keeps_its_original_deadline_and_blocks_reentry() {
     let f = Fixture::new();
@@ -37,30 +56,23 @@ fn registration_waiting_on_access_keeps_its_original_deadline_and_blocks_reentry
         RegistrationRequest::from_frame(connection(1), &f.frame("registerInitB64")).unwrap();
     assert!(!runtime.begin_registration(&mut host, &duplicate).unwrap());
     assert!(!host.live.contains(&connection(1)));
-    let disconnects = trace
-        .0
-        .borrow()
-        .iter()
-        .filter(|obs| {
-            matches!(
-                obs,
-                Observation::Relay {
-                    connection: Some(target),
-                    decision: RelayDecision::Disconnected,
-                    ..
-                } if *target == connection(1)
-            )
-        })
-        .count();
-    assert_eq!(disconnects, 1);
 
-    // Late resolution of the superseded authorization does not attempt to send
-    // an error frame to the already-closed socket.
+    // Late resolution of the superseded authorization and a racing websocket_close
+    // do not re-close the socket, emit error frames, or log phantom disconnects.
     let stale_refusal = request.resolve(RegistrationDecision::SERVICE_UNAVAILABLE, host.time);
     runtime
         .event(&mut host, Input::Register(stale_refusal))
         .unwrap();
+    runtime
+        .event(&mut host, Input::Disconnected(connection(1)))
+        .unwrap();
     assert!(!host.sent.iter().any(|(target, _)| *target == connection(1)));
+    assert_eq!(
+        host.closes.iter().filter(|&&c| c == connection(1)).count(),
+        1
+    );
+    assert_eq!(trace.count(connection(1), RelayDecision::Closing), 1);
+    assert_eq!(trace.count(connection(1), RelayDecision::Disconnected), 0);
 
     // A fresh connection keeps its original deadline until authorization resolves.
     host.live.insert(connection(2));
@@ -79,6 +91,125 @@ fn registration_waiting_on_access_keeps_its_original_deadline_and_blocks_reentry
     runtime.event(&mut host, Input::Register(granted)).unwrap();
     assert!(host.seed.is_none());
     assert!(host.live.contains(&connection(2)));
+}
+
+#[test]
+fn late_register_after_peer_disconnect_or_timeout_emits_no_extra_close_or_disconnect() {
+    let f = Fixture::new();
+
+    // 1) Peer disconnects while registration policy is in flight.
+    let mut host = Memory::new(&f);
+    let trace = TraceLog::default();
+    let mut runtime =
+        Runtime::restore(&mut host, f.identity(1), Recovery::New, trace.clone()).unwrap();
+    host.live.insert(connection(1));
+    runtime
+        .event(&mut host, Input::Connected(connection(1)))
+        .unwrap();
+    let request =
+        RegistrationRequest::from_frame(connection(1), &f.frame("registerInitB64")).unwrap();
+    assert!(runtime.begin_registration(&mut host, &request).unwrap());
+    runtime
+        .event(&mut host, Input::Disconnected(connection(1)))
+        .unwrap();
+    let stale_refusal = request.resolve(RegistrationDecision::SERVICE_UNAVAILABLE, host.time);
+    runtime
+        .event(&mut host, Input::Register(stale_refusal))
+        .unwrap();
+    assert!(!host.live.contains(&connection(1)));
+    assert!(!host.sent.iter().any(|(target, _)| *target == connection(1)));
+    assert_eq!(
+        host.closes.iter().filter(|&&c| c == connection(1)).count(),
+        1
+    );
+    assert_eq!(trace.count(connection(1), RelayDecision::Closing), 1);
+    assert_eq!(trace.count(connection(1), RelayDecision::Disconnected), 1);
+
+    // 2) First-frame deadline expires while registration policy is in flight.
+    let mut host = Memory::new(&f);
+    let trace = TraceLog::default();
+    let mut runtime =
+        Runtime::restore(&mut host, f.identity(1), Recovery::New, trace.clone()).unwrap();
+    host.live.insert(connection(1));
+    runtime
+        .event(&mut host, Input::Connected(connection(1)))
+        .unwrap();
+    let deadline = runtime.live_deadline().unwrap();
+    let request =
+        RegistrationRequest::from_frame(connection(1), &f.frame("registerInitB64")).unwrap();
+    assert!(runtime.begin_registration(&mut host, &request).unwrap());
+    host.time = deadline;
+    runtime.event(&mut host, Input::Tick).unwrap();
+    let stale_grant = request.resolve(
+        RegistrationDecision::Granted(Attribution::Anonymous),
+        host.time,
+    );
+    runtime
+        .event(&mut host, Input::Register(stale_grant))
+        .unwrap();
+    assert!(!host.live.contains(&connection(1)));
+    assert!(!host.sent.iter().any(|(target, _)| *target == connection(1)));
+    assert_eq!(
+        host.closes.iter().filter(|&&c| c == connection(1)).count(),
+        1
+    );
+    assert_eq!(trace.count(connection(1), RelayDecision::Closing), 1);
+    assert_eq!(trace.count(connection(1), RelayDecision::Disconnected), 0);
+}
+
+#[test]
+fn established_control_violation_closes_once_without_duplicate_disconnect_traces() {
+    let f = Fixture::new();
+    let mut host = Memory::new(&f);
+    let trace = TraceLog::default();
+    let mut runtime =
+        Runtime::restore(&mut host, f.identity(1), Recovery::New, trace.clone()).unwrap();
+    host.live.insert(connection(1));
+    runtime
+        .event(&mut host, Input::Connected(connection(1)))
+        .unwrap();
+    let request =
+        RegistrationRequest::from_frame(connection(1), &f.frame("registerInitB64")).unwrap();
+    assert!(runtime.begin_registration(&mut host, &request).unwrap());
+    let grant = request.resolve(
+        RegistrationDecision::Granted(Attribution::Anonymous),
+        host.time,
+    );
+    runtime.event(&mut host, Input::Register(grant)).unwrap();
+    for key in ["registerProofB64", "descriptorUploadB64"] {
+        runtime
+            .event(
+                &mut host,
+                Input::Control {
+                    connection: connection(1),
+                    frame: &f.frame(key),
+                },
+            )
+            .unwrap();
+    }
+    assert!(host.live.contains(&connection(1)));
+
+    // Truncated DeliveryConsumed frame fails closed via kernel Output::Close.
+    runtime
+        .event(
+            &mut host,
+            Input::Control {
+                connection: connection(1),
+                frame: b"WS2B",
+            },
+        )
+        .unwrap();
+    // A subsequent websocket_close callback must remain idempotent.
+    runtime
+        .event(&mut host, Input::Disconnected(connection(1)))
+        .unwrap();
+    assert!(!host.live.contains(&connection(1)));
+    assert_eq!(
+        host.closes.iter().filter(|&&c| c == connection(1)).count(),
+        1
+    );
+    assert_eq!(trace.count(connection(1), RelayDecision::Closing), 1);
+    assert_eq!(trace.count(connection(1), RelayDecision::Disconnected), 1);
 }
 
 #[test]

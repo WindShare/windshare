@@ -126,12 +126,20 @@ impl<O: Observer> ShareRelay<O> {
             Input::Authorizing(request) => self.authorizing(request, now, step),
             Input::Register(authorization) => self.register(authorization, now, step, gate),
             Input::Unsupported(connection) => {
-                Self::send(
-                    step,
-                    connection,
-                    Control::Error(crate::error_frame::ErrorFrame::UnsupportedMode),
-                );
-                self.disconnect(connection, now, step);
+                if self.runtime == RuntimeStatus::ReloadRequired {
+                    return Err(Error::Unavailable);
+                }
+                let Some(entry) = self.generations.connection(&connection) else {
+                    return Err(Error::UnknownConnection);
+                };
+                if entry.phase() != ConnectionPhase::Closing {
+                    Self::send(
+                        step,
+                        connection,
+                        Control::Error(crate::error_frame::ErrorFrame::UnsupportedMode),
+                    );
+                    self.disconnect(connection, now, step);
+                }
                 Err(Error::Frame(crate::wire::FrameError::Header))
             }
             Input::Terminate {

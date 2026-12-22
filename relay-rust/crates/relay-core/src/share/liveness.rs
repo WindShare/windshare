@@ -17,41 +17,39 @@ impl<O: Observer> ShareRelay<O> {
         step: &mut RelayStep,
     ) -> Result<(), Error> {
         // Authority comes from this socket generation, never from payload fields.
-        match FrameKind::classify(frame) {
-            FrameKind::SessionAdmitted => {
-                let admitted = SessionAdmitted::decode(frame).map_err(Error::Frame)?;
-                self.admit_session(connection, admitted, now, step)
-            }
-            FrameKind::ConnectionProbe => {
-                let result = ConnectionProbe::decode(frame)
-                    .map_err(Error::Frame)
-                    .and_then(|probe| self.probe(connection, probe, now, step));
-                if let Err(error) = result {
-                    self.trace(Some(connection), RelayDecision::Rejected(error), now);
-                    self.disconnect(connection, now, step);
-                }
-                result
-            }
-            FrameKind::DeliveryConsumed => {
-                let feedback = DeliveryConsumed::decode(frame).map_err(Error::Frame)?;
-                self.feedback(
-                    connection,
-                    feedback.session(),
-                    feedback.total(),
-                    false,
-                    now,
-                    step,
-                )
-            }
-            FrameKind::SettlementAck => {
-                let ack = SettlementAck::decode(frame).map_err(Error::Frame)?;
-                self.feedback(connection, ack.session(), ack.total(), true, now, step)
-            }
-            _ => {
-                self.disconnect(connection, now, step);
-                Err(Error::Unavailable)
-            }
+        let result = match FrameKind::classify(frame) {
+            FrameKind::SessionAdmitted => SessionAdmitted::decode(frame)
+                .map_err(Error::Frame)
+                .and_then(|admitted| self.admit_session(connection, admitted, now, step)),
+            FrameKind::ConnectionProbe => ConnectionProbe::decode(frame)
+                .map_err(Error::Frame)
+                .and_then(|probe| self.probe(connection, probe, now, step)),
+            FrameKind::DeliveryConsumed => DeliveryConsumed::decode(frame)
+                .map_err(Error::Frame)
+                .and_then(|feedback| {
+                    self.feedback(
+                        connection,
+                        feedback.session(),
+                        feedback.total(),
+                        false,
+                        now,
+                        step,
+                    )
+                }),
+            FrameKind::SettlementAck => SettlementAck::decode(frame)
+                .map_err(Error::Frame)
+                .and_then(|ack| {
+                    self.feedback(connection, ack.session(), ack.total(), true, now, step)
+                }),
+            _ => Err(Error::Unavailable),
+        };
+        if let Err(error) = result {
+            // Peer-sent control violations fail closed in the kernel so hosts
+            // only execute Output::Close instead of inferring close policy from refusals.
+            self.trace(Some(connection), RelayDecision::Rejected(error), now);
+            self.disconnect(connection, now, step);
         }
+        result
     }
 
     fn probe(

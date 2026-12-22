@@ -95,9 +95,9 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 }
                 let input = match Control::inspect(connection, &frame) {
                     Control::Authorize(request) => {
-                        let mut begin = self.relay.handle(Input::Authorizing(&request), now);
-                        if begin.refusal.is_some() {
-                            self.disconnect_refused(connection, &mut begin);
+                        let begin = self.relay.handle(Input::Authorizing(&request), now);
+                        if let Some(error) = begin.refusal {
+                            tracing::debug!(event = "ingress_refused", share = ?self.identity.share, ?connection, ?error);
                             return self.outputs(begin);
                         }
                         self.outputs(begin)?;
@@ -117,7 +117,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                         input
                     }
                 };
-                let mut step = self.relay.handle_with(
+                let step = self.relay.handle_with(
                     input,
                     now,
                     &mut HostRoleGate {
@@ -127,7 +127,9 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                     },
                 );
                 let refusal_close = (step.refusal == Some(Error::Capacity)).then_some(connection);
-                self.disconnect_refused(connection, &mut step);
+                if let Some(error) = step.refusal {
+                    tracing::debug!(event = "ingress_refused", share = ?self.identity.share, ?connection, ?error);
+                }
                 return self.outputs_with_close(step, refusal_close);
             }
             Event::Frame(connection, bytes) => return self.receive(connection, bytes),
@@ -170,7 +172,9 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             }
         };
         let mut step = self.relay.handle(Input::Frame { source, header }, now);
-        self.disconnect_refused(source, &mut step);
+        if let Some(error) = step.refusal {
+            tracing::debug!(event = "ingress_refused", share = ?self.identity.share, connection = ?source, ?error);
+        }
         let receipt = step
             .outputs
             .iter()
@@ -207,17 +211,6 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             self.pump(destination)?;
         }
         Ok(())
-    }
-
-    fn disconnect_refused(&mut self, connection: ConnectionRef, step: &mut RelayStep) {
-        if let Some(error) = step.refusal {
-            tracing::debug!(event = "ingress_refused", share = ?self.identity.share, ?connection, ?error);
-            step.outputs.extend(
-                self.relay
-                    .handle(Input::Disconnected(connection), self.environment.now())
-                    .outputs,
-            );
-        }
     }
 
     fn refuse_join_on_owner_control_backpressure(
