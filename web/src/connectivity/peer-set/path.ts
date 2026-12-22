@@ -5,6 +5,7 @@ import { PeerActivityClock, PeerAttemptBudget } from './budget'
 import { PeerRetryBackoff, type PeerRetryDelay } from './backoff'
 import { PeerProfilePlanner } from './profile-planner'
 import { PeerRecoveryWave as WaveBudget, type PeerPathNotice } from './wave'
+import { PeerRearmState } from './rearm-state'
 import type { PeerProviderFact } from './provider-facts'
 import {
   createPeerPathIdentityValue,
@@ -71,13 +72,12 @@ export class PeerRecoverySupervisor {
   readonly #profiles: PeerProfilePlanner
   readonly #onUnavailable: () => void
   readonly #observeState: ((state: PeerRecoveryState) => void) | undefined
-  #lastNetworkHintAt = Number.NEGATIVE_INFINITY
+  readonly #rearm = new PeerRearmState()
   readonly #releaseLane: ((lane: PeerAdmittedLane) => void) | undefined
   #activeWave: WaveBudget | undefined
   #browseCount = 0
   #prewarmed = false
   #idleTimer: AbortController | undefined
-  #rearmTimer: AbortController | undefined
   #state: PeerRecoveryState = Object.freeze({ kind: 'idle' })
   #task: Promise<void> | undefined
   #waveController: AbortController | undefined
@@ -164,20 +164,20 @@ export class PeerRecoverySupervisor {
 
   networkChanged(): void {
     this.#profiles.networkChanged(this.#activity.now())
-    if (this.#task !== undefined) this.pathChanged('network-changed')
-    else if (this.#activationCount > 0 && this.#terminal === undefined &&
-      (this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted')) {
-      this.#scheduleWave('network-change', true)
-    }
+    this.pathChanged('network-changed')
   }
 
   pathChanged(notice: PeerPathNotice = 'mapping-ready'): void {
-    const now = this.#activity.now()
-    if (now === this.#lastNetworkHintAt || this.#activationCount === 0 ||
-      this.#terminal !== undefined || this.#state.kind === 'admitted' ||
-      this.#state.kind === 'path-stopped') return
-    this.#lastNetworkHintAt = now
+    if (this.#activationCount === 0 || this.#terminal !== undefined ||
+      this.#state.kind === 'admitted' || this.#state.kind === 'path-stopped' ||
+      this.#state.kind === 'session-stopped') return
+    if (!this.#rearm.acceptNotice(notice, this.#activity.now())) return
     this.#activeWave?.notice(notice)
+    if (notice !== 'network-changed' || this.#purpose === 'throughput') return
+    if (this.#task !== undefined) this.#rearm.markPendingNetworkRearm()
+    else if (this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted') {
+      this.#scheduleWave('network-change', true)
+    }
   }
 
   /** Browsing owns one bounded opportunity, and content takes over that same attempt. */
@@ -239,7 +239,7 @@ export class PeerRecoverySupervisor {
     this.#terminal = decision.terminal
     this.#pendingWave = undefined
     this.#idleTimer?.abort()
-    this.#rearmTimer?.abort()
+    this.#rearm.reset()
     this.#unsubscribeRearm?.()
     this.#unsubscribeRearm = undefined
     this.#cancelWave('runtime-stop')
@@ -271,6 +271,7 @@ export class PeerRecoverySupervisor {
     if (this.#activationCount === 0) return
     this.#activationCount -= 1
     if (this.#activationCount > 0) return
+    this.#rearm.reset()
     if (this.#state.kind === 'admitted') {
       this.#retainIdleLane()
       return
@@ -298,6 +299,7 @@ export class PeerRecoverySupervisor {
       this.#exhaust(sessionExhaustion)
       return
     }
+    this.#rearm.clearTimer()
     const task = this.#runWave(trigger, rearmed)
     this.#task = task
     task.then(() => this.#waveFinished(task), () => this.#waveFinished(task))
@@ -307,14 +309,15 @@ export class PeerRecoverySupervisor {
     if (this.#task !== task) return
     this.#task = undefined
     const pending = this.#pendingWave
+    const rearmForNetwork = this.#rearm.consumePendingNetworkRearm()
     this.#pendingWave = undefined
     if (
-      pending === undefined || this.#terminal !== undefined ||
-      this.#activationCount === 0 ||
-      this.#state.kind === 'path-stopped' ||
+      this.#terminal !== undefined || this.#activationCount === 0 ||
+      this.#state.kind === 'admitted' || this.#state.kind === 'path-stopped' ||
       this.#state.kind === 'session-stopped'
     ) return
-    this.#scheduleWave(pending.trigger, pending.rearmed)
+    if (pending !== undefined) this.#scheduleWave(pending.trigger, pending.rearmed)
+    else if (rearmForNetwork && this.#state.kind === 'quiescent') this.#scheduleWave('network-change', true)
   }
 
   async #runWave(trigger: PeerRecoveryWaveTrigger, rearmed: boolean): Promise<void> {
@@ -408,6 +411,7 @@ export class PeerRecoverySupervisor {
   #reserveAttempt(wave: WaveBudget): PeerAttemptHandle | undefined {
     if (!this.#budget.takeAttempt(this.#activity.now())) return undefined
     this.#detachedAdmission = undefined
+    this.#rearm.clearPendingNetworkRearm()
     wave.attempts += 1
     this.#sessionAttempts += 1
     const waveAttemptOrdinal = wave.attempts
@@ -691,18 +695,12 @@ export class PeerRecoverySupervisor {
 
   #rearmWhenAvailable(): void {
     if (this.#purpose === 'throughput' || this.#activationCount === 0 || this.#terminal !== undefined) return
-    this.#rearmTimer?.abort()
-    const timer = new AbortController()
-    this.#rearmTimer = timer
-    // A new wave is intentionally infrequent; a network change remains an immediate hint.
-    const delay = Math.max(30_000, this.#budget.nextAttemptDelay(this.#activity.now(),
-      WaveBudget.opportunityMilliseconds(this.#policy)))
-    this.#clock.sleep(delay, timer.signal).then(() => {
-      if (!timer.signal.aborted && this.#activationCount > 0 &&
-        (this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted')) {
+    const delay = this.#budget.nextAttemptDelay(this.#activity.now(), WaveBudget.opportunityMilliseconds(this.#policy))
+    this.#rearm.scheduleTimer(this.#clock, delay, () => {
+      if (this.#activationCount > 0 && (this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted')) {
         this.#scheduleWave('activation', true)
       }
-    }).catch(() => undefined)
+    })
   }
 
   #retainIdleLane(): void {
@@ -730,6 +728,7 @@ export class PeerRecoverySupervisor {
   >['reason']): void {
     if (this.#state.kind === 'path-stopped' && this.#state.reason === reason) return
     this.#pendingWave = undefined
+    this.#rearm.reset()
     this.#setState({ kind: 'path-stopped', reason })
     this.#onUnavailable()
     this.#trace.emit(() => Object.freeze({ stage: 'path-stopped', reason }))
@@ -742,6 +741,7 @@ export class PeerRecoverySupervisor {
     this.#unsubscribeRearm?.()
     this.#unsubscribeRearm = undefined
     this.#pendingWave = undefined
+    this.#rearm.reset()
     this.#setState({ kind: 'session-stopped', reason: terminal.code })
     this.#trace.emit(() => Object.freeze({ stage: 'session-stopped', reason: terminal.code }))
   }

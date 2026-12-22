@@ -968,6 +968,118 @@ describe('v2 peer recovery supervisor', () => {
   })
 })
 
+describe('network-change wave rearm', () => {
+  it('rearms a quiescent wave on remote network-changed without letting late mapping-ready renew it', async () => {
+    const policy = createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 3 })
+    const { supervisor, attempts, events } = fixture([TRANSIENT, admitted()], { policy })
+    const activation = supervisor.activate()
+    await supervisor.join()
+    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-attempt-budget' })
+
+    supervisor.pathChanged('mapping-ready')
+    await turn()
+    expect(attempts.contexts).toHaveLength(1)
+    expect(supervisor.state.kind).toBe('quiescent')
+
+    // A same-millisecond network-changed notice is not suppressed by the preceding mapping-ready.
+    supervisor.pathChanged('network-changed')
+    await turn()
+    await supervisor.join()
+    expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[1, 1], [2, 1]])
+    expect(events).toContainEqual(expect.objectContaining({
+      stage: 'wave-rearmed',
+      waveOrdinal: 2,
+      trigger: 'network-change',
+    }))
+    expect(supervisor.state.kind).toBe('admitted')
+    activation.close()
+    await supervisor.close()
+  })
+
+  it('rearms after the final attempt fails when a remote or local network change arrived mid-attempt', async () => {
+    for (const source of ['remote', 'local'] as const) {
+      const policy = createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 3 })
+      const { supervisor, attempts, events } = fixture(['pending', admitted()], { policy })
+      const activation = supervisor.activate()
+      await turn()
+      expect(attempts.contexts).toHaveLength(1)
+
+      if (source === 'remote') supervisor.pathChanged('network-changed')
+      else supervisor.networkChanged()
+      expect(attempts.cancellations).toEqual([])
+
+      attempts.settle(0, TRANSIENT)
+      await turn()
+      await supervisor.join()
+
+      expect(attempts.cancellations).toEqual([])
+      expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+        .toEqual([[1, 1], [2, 1]])
+      expect(events).toContainEqual(expect.objectContaining({
+        stage: 'wave-rearmed',
+        waveOrdinal: 2,
+        trigger: 'network-change',
+      }))
+      expect(supervisor.state.kind).toBe('admitted')
+      activation.close()
+      await supervisor.close()
+    }
+  })
+
+  it('consumes a mid-wave network change when a subsequent attempt in the same wave already runs', async () => {
+    const policy = createPeerRecoveryPolicy({
+      waveMaxAttempts: 2,
+      sessionMaxAttempts: 4,
+      retryInitialBackoffMilliseconds: 10,
+      retryBackoffMaximumMilliseconds: 10,
+      retryJitterMinimumFactor: 1,
+      retryJitterMaximumFactor: 1,
+    })
+    const { supervisor, attempts, clock } = fixture(['pending', TRANSIENT, admitted()], { policy })
+    const activation = supervisor.activate()
+    await turn()
+
+    supervisor.pathChanged('network-changed')
+    attempts.settle(0, TRANSIENT)
+    await turn()
+    await clock.advance(10)
+    await supervisor.join()
+
+    expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[1, 1], [1, 2]])
+    expect(supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-attempt-budget' })
+    activation.close()
+    await supervisor.close()
+  })
+
+  it('aborts the quiescent rearm timer once a network change starts a new wave', async () => {
+    let activeTimers = 0
+    const inner = new ManualClock()
+    const trackedClock: PeerRecoveryClock = {
+      now: () => inner.now(),
+      sleep: (ms, signal) => {
+        activeTimers += 1
+        return inner.sleep(ms, signal).finally(() => { activeTimers -= 1 })
+      },
+    }
+    const policy = createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 3 })
+    const { supervisor } = fixture([TRANSIENT, admitted()], { policy, clock: trackedClock })
+    const activation = supervisor.activate()
+    await supervisor.join()
+    expect(supervisor.state.kind).toBe('quiescent')
+    expect(activeTimers).toBe(1)
+
+    supervisor.pathChanged('network-changed')
+    await turn()
+    await supervisor.join()
+    expect(supervisor.state.kind).toBe('admitted')
+    expect(activeTimers).toBe(0)
+    activation.close()
+    await supervisor.close()
+  })
+})
+
 it('authenticated path notices cannot reset the current wave attempt count', async () => {
   const { supervisor, attempts, clock } = fixture(['pending'])
   const activation = supervisor.activate()
