@@ -43,10 +43,9 @@ impl<O: Observer> ShareRelay<O> {
                 }),
             _ => Err(Error::Unavailable),
         };
-        if let Err(error) = result {
+        if result.is_err() {
             // Peer-sent control violations fail closed in the kernel so hosts
             // only execute Output::Close instead of inferring close policy from refusals.
-            self.trace(Some(connection), RelayDecision::Rejected(error), now);
             self.disconnect(connection, now, step);
         }
         result

@@ -127,6 +127,28 @@ pub enum Input<'a> {
     Tick,
 }
 
+impl Input<'_> {
+    pub(super) const fn connection(&self) -> Option<ConnectionRef> {
+        match self {
+            Self::Connected(connection)
+            | Self::Unsupported(connection)
+            | Self::Control { connection, .. }
+            | Self::Consumed { connection, .. }
+            | Self::Settled { connection, .. }
+            | Self::Disconnected(connection)
+            | Self::Closed(connection) => Some(*connection),
+            Self::Authorizing(request) => Some(request.connection()),
+            Self::Register(authorization) => Some(authorization.connection()),
+            Self::Challenge { request, .. } => Some(request.connection),
+            Self::Frame { source, .. } => Some(*source),
+            Self::Admitted { sender, .. } => Some(*sender),
+            Self::Cancel { participant, .. } => Some(*participant),
+            Self::Grant { flow, .. } | Self::Discarded(flow) => Some(flow.destination()),
+            Self::Terminate { .. } | Self::Completed { .. } | Self::Retry(_) | Self::Tick => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChallengeRequest {
     pub connection: ConnectionRef,

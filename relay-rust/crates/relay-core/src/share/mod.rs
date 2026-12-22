@@ -87,6 +87,7 @@ impl<O: Observer> ShareRelay<O> {
         gate: &mut impl RoleGate,
     ) -> RelayStep {
         let mut step = RelayStep::default();
+        let connection = input.connection();
         // A termination must reach the lifecycle before a synthetic timer event.
         // Only an admitted handshake can produce that event and it checks its own expiry.
         let result = if self
@@ -109,7 +110,7 @@ impl<O: Observer> ShareRelay<O> {
         // Effects discovered by expiration must never disappear behind a refused input.
         if let Err(error) = result {
             step.refusal = Some(error);
-            self.trace(None, RelayDecision::Rejected(error), now);
+            self.trace(connection, RelayDecision::Rejected(error), now);
         }
         step
     }

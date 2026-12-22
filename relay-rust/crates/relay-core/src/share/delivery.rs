@@ -81,10 +81,9 @@ impl<O: Observer> ShareRelay<O> {
             return Err(Error::Unavailable);
         }
         let result = self.receive_frame(source, header, now, step);
-        if let Err(error) = result {
+        if result.is_err() {
             // Peer-sent opaque frame violations fail closed on the source
             // generation here, keeping host ingress free of refusal fallbacks.
-            self.trace(Some(source), RelayDecision::Rejected(error), now);
             self.disconnect(source, now, step);
         }
         result
