@@ -4,7 +4,6 @@ use anyhow::{Result, anyhow, bail, ensure};
 use std::collections::VecDeque;
 use tokio::time::Instant;
 use windshare_relay_core::{
-    error_frame::ErrorFrame,
     flow::Counts,
     lifecycle::ConnectionRef,
     sessions::encode_descriptor,
@@ -30,20 +29,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         self.outputs_with_close(step, None)
     }
 
-    pub(super) fn control_outputs(&mut self, step: RelayStep) -> Result<()> {
-        // A successful admission may have displaced an idle socket. Only the
-        // recipient of the retry notice should use the short refusal drain.
-        let refusal_close = step.outputs.iter().find_map(|output| match output {
-            Output::Send {
-                connection,
-                control: Control::Error(ErrorFrame::Admission(_)),
-            } => Some(*connection),
-            _ => None,
-        });
-        self.outputs_with_close(step, refusal_close)
-    }
-
-    fn outputs_with_close(
+    pub(super) fn outputs_with_close(
         &mut self,
         step: RelayStep,
         refusal_close: Option<ConnectionRef>,

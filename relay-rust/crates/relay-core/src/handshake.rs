@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// How long a new connection may stay silent before naming its role.
-pub(crate) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a registration may take from `REGISTER_INIT` until it can be
 /// published. Short because an admitted registration reserves its route,
@@ -75,6 +75,8 @@ impl Initiation {
 pub enum Phase {
     /// The connection has not yet named its role.
     AwaitingFirstFrame,
+    /// A fresh registration waits on asynchronous host policy resolution.
+    AwaitingAuthorization,
     /// A resume waits for the token its registration committed.
     AwaitingResumeCredential,
     /// The host's share lifecycle decides whether to spend a challenge.
@@ -224,6 +226,7 @@ enum Progress {
 #[derive(Debug)]
 enum Awaiting {
     FirstFrame,
+    Authorization,
     ResumeCredential(RegisterInit),
     Admission(AdmissionRequest),
     RegistrationProof {
@@ -275,6 +278,7 @@ impl ControlHandshake {
         };
         match awaiting {
             Awaiting::FirstFrame => Phase::AwaitingFirstFrame,
+            Awaiting::Authorization => Phase::AwaitingAuthorization,
             Awaiting::ResumeCredential(_) => Phase::AwaitingResumeCredential,
             Awaiting::Admission(_) => Phase::AwaitingAdmission,
             Awaiting::RegistrationProof { .. } => Phase::AwaitingRegistrationProof,
@@ -308,6 +312,38 @@ impl ControlHandshake {
         }
     }
 
+    /// Records that a validated fresh registration frame is waiting on host
+    /// policy resolution while keeping the original first-frame deadline.
+    ///
+    /// # Errors
+    /// Returns [`CloseReason::Expired`] once the first-frame deadline has
+    /// passed, or [`CloseReason::UnexpectedFrame`] if the handshake is no
+    /// longer waiting for its first frame.
+    pub fn begin_authorization(&mut self, now: UnixMillis) -> Result<(), CloseReason> {
+        let (awaiting, deadline) = self.take_pending(now, CloseReason::UnexpectedFrame)?;
+        if !matches!(awaiting, Awaiting::FirstFrame) {
+            return Err(CloseReason::UnexpectedFrame);
+        }
+        self.continue_with(Awaiting::Authorization, deadline);
+        Ok(())
+    }
+
+    /// Advances a validated fresh registration once host policy has resolved,
+    /// accepting either synchronous first-frame admission or an in-flight
+    /// authorization.
+    pub fn receive_registration(&mut self, init: RegisterInit, now: UnixMillis) -> Step<'static> {
+        let (awaiting, _) = match self.take_pending(now, CloseReason::UnexpectedFrame) {
+            Ok(pending) => pending,
+            Err(reason) => return Step::Close(reason),
+        };
+        if !matches!(awaiting, Awaiting::FirstFrame | Awaiting::Authorization)
+            || init.mode() != RegistrationMode::Fresh
+        {
+            return Step::Close(CloseReason::UnexpectedFrame);
+        }
+        self.registration(init, now)
+    }
+
     /// Consumes one frame the peer sent, observed at `now`.
     ///
     /// Any frame other than the one the current phase expects ends the
@@ -319,8 +355,8 @@ impl ControlHandshake {
         };
         let step = match awaiting {
             Awaiting::FirstFrame => self.first_frame(frame, now),
+            Awaiting::Authorization | Awaiting::Admission(_) => Err(CloseReason::UnexpectedFrame),
             Awaiting::ResumeCredential(init) => self.resume_credential(init, frame, deadline),
-            Awaiting::Admission(_) => Err(CloseReason::UnexpectedFrame),
             Awaiting::RegistrationProof {
                 admission,
                 challenge,

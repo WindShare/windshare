@@ -123,7 +123,7 @@ impl<O: Observer> ShareRelay<O> {
     ) -> Result<(), Error> {
         match input {
             Input::Connected(connection) => self.connect(connection, now, step),
-            Input::Authorizing(request) => self.generations.authorizing(request.connection()),
+            Input::Authorizing(request) => self.authorizing(request, now, step),
             Input::Register(authorization) => self.register(authorization, now, step, gate),
             Input::Unsupported(connection) => {
                 Self::send(

@@ -283,7 +283,9 @@ async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
     let fixture = Fixture::new();
     let share = fixture.identity().share;
     let stop_at = fixture.now(true);
-    let at = UnixMillis(stop_at.0 - 1_000);
+    // Open the full control burst one first-frame timeout before `stop_at` so
+    // expiry happens deterministically without evicting live waiters early.
+    let at = UnixMillis(stop_at.0 - 10_000);
     // Keep host and source limits out of the way so only this share can refuse.
     let limits = ConnectionLimits::default();
     let capacity = Capacity::new(
@@ -322,7 +324,8 @@ async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
             assert_eq!(*closure.borrow(), Closure::Refuse);
             assert_eq!(harness.node.snapshot().admission_refusals, 1);
 
-            // Advance only after the refusal proves the entire burst reached the actor.
+            // Live waiters remain open until their normal first-frame timeout,
+            // then release their control slots on close before async disconnects.
             harness
                 .now
                 .store(stop_at.0, std::sync::atomic::Ordering::SeqCst);
@@ -330,37 +333,25 @@ async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
             let (_, mut retry_writer, retry_closure) = harness
                 .connect(&capacity, retry, share, CapacityTier::Owner, stop_at)
                 .await;
-            let (_, first_writer, first_closure) = &mut visitors[0];
-            assert_refused(
-                first_writer,
-                ErrorFrame::Admission(crate::config::ADMISSION_RETRY),
-            )
-            .await;
-            assert_eq!(*first_closure.borrow(), Closure::Refuse);
+            for (_, visitor_writer, visitor_closure) in &mut visitors {
+                assert_closed(visitor_writer).await;
+                assert_eq!(*visitor_closure.borrow(), Closure::Drain);
+            }
             assert_eq!(*retry_closure.borrow(), Closure::Open);
-            assert_eq!(harness.node.snapshot().admission_refusals, 2);
+            assert_eq!(harness.node.snapshot().admission_refusals, 1);
             harness.send(retry, fixture.bytes("stopInitB64")).await;
             assert_eq!(
                 read(&mut retry_writer).await,
                 fixture.bytes("stopChallengeB64")
             );
 
-            drop(visitors.pop());
-            harness
-                .tx
-                .send(Event::Closed(
-                    reference(slots),
-                    tokio::sync::oneshot::channel().0,
-                ))
-                .await
-                .unwrap();
             let later = retry + 1;
             let (_, mut writer, _) = harness
                 .connect(&capacity, later, share, CapacityTier::Standard, stop_at)
                 .await;
             harness.send(later, fixture.bytes("joinB64")).await;
             assert_refused(&mut writer, ErrorFrame::NotFound).await;
-            assert_eq!(harness.node.snapshot().admission_refusals, 2);
+            assert_eq!(harness.node.snapshot().admission_refusals, 1);
         },
     )
     .await;

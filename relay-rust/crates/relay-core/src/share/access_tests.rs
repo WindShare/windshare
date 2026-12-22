@@ -181,3 +181,65 @@ fn termination_at_grace_expiry_only_deletes_the_exact_detached_route() {
     assert!(done.outputs.is_empty());
     assert!(relay.stored.is_none());
 }
+
+#[test]
+fn authorizing_closes_invalid_reentry_and_respects_reload_fence() {
+    let f = Fixture::new();
+    let mut relay = f.relay();
+    let first = connection(1);
+    assert_eq!(relay.handle(Input::Connected(first), f.at).refusal, None);
+    let request = RegistrationRequest::from_frame(first, &f.frame("registerInitB64")).unwrap();
+    assert_eq!(
+        relay.handle(Input::Authorizing(&request), f.at).refusal,
+        None
+    );
+
+    // A second REGISTER_INIT while policy I/O is pending fails closed directly in relay-core.
+    let duplicate = relay.handle(Input::Authorizing(&request), f.at);
+    assert_eq!(duplicate.refusal, Some(Error::Unavailable));
+    assert!(duplicate.outputs.iter().any(|output| matches!(
+        output,
+        Output::Close(target) if *target == first
+    )));
+    assert_eq!(relay.connection_usage().controls, 0);
+
+    // Concurrent wire frames during authorization also close and retire the control socket.
+    let second = connection(2);
+    assert_eq!(relay.handle(Input::Connected(second), f.at).refusal, None);
+    let second_request =
+        RegistrationRequest::from_frame(second, &f.frame("registerInitB64")).unwrap();
+    assert_eq!(
+        relay
+            .handle(Input::Authorizing(&second_request), f.at)
+            .refusal,
+        None
+    );
+    let intruded = f.control(&mut relay, second, "joinB64", f.at);
+    assert!(intruded.outputs.iter().any(|output| matches!(
+        output,
+        Output::Close(target) if *target == second
+    )));
+    assert_eq!(relay.connection_usage().controls, 0);
+
+    // ReloadRequired fences both Authorizing and Register without advancing state.
+    let third = connection(3);
+    assert_eq!(relay.handle(Input::Connected(third), f.at).refusal, None);
+    let third_request =
+        RegistrationRequest::from_frame(third, &f.frame("registerInitB64")).unwrap();
+    relay.runtime = RuntimeStatus::ReloadRequired;
+    assert_eq!(
+        relay
+            .handle(Input::Authorizing(&third_request), f.at)
+            .refusal,
+        Some(Error::Unavailable)
+    );
+    assert_eq!(
+        relay
+            .handle(
+                Input::Register(third_request.resolve(RegistrationDecision::Granted(OWNER), f.at)),
+                f.at
+            )
+            .refusal,
+        Some(Error::Unavailable)
+    );
+}

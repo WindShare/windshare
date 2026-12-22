@@ -37,24 +37,7 @@ impl<O: Observer> ShareRelay<O> {
             RuntimeStatus::ReloadRequired => Err(Error::Unavailable),
         };
         let decision = match result {
-            Ok(displaced) => {
-                if let Some(previous) = displaced {
-                    Self::send(
-                        step,
-                        previous,
-                        Control::Error(ErrorFrame::Admission(ADMISSION_RETRY)),
-                    );
-                    step.outputs.push(Output::Close(previous));
-                    self.trace(
-                        Some(previous),
-                        RelayDecision::SilentControlReplaced {
-                            replacement: connection,
-                        },
-                        now,
-                    );
-                }
-                Some(RelayDecision::Connected)
-            }
+            Ok(()) => Some(RelayDecision::Connected),
             Err(Error::Capacity) => {
                 // The first frame (including STOP) hasn't arrived yet. A bare close
                 // would hide a retryable refusal behind an ambiguous transport error.
@@ -77,7 +60,26 @@ impl<O: Observer> ShareRelay<O> {
         if result.is_err() && self.generations.connection(&connection).is_none() {
             step.outputs.push(Output::Close(connection));
         }
-        result.map(|_| ())
+        result
+    }
+
+    pub(super) fn authorizing(
+        &mut self,
+        request: &crate::access::RegistrationRequest,
+        now: UnixMillis,
+        step: &mut RelayStep,
+    ) -> Result<(), Error> {
+        if self.runtime == RuntimeStatus::ReloadRequired {
+            return Err(Error::Unavailable);
+        }
+        let connection = request.connection();
+        match self.generations.begin_authorization(connection, now) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.disconnect(connection, now, step);
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn register(
@@ -87,6 +89,9 @@ impl<O: Observer> ShareRelay<O> {
         step: &mut RelayStep,
         gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
+        if self.runtime == RuntimeStatus::ReloadRequired {
+            return Err(Error::Unavailable);
+        }
         let connection = authorization.connection();
         let (init, attribution) = match authorization.consume(now) {
             Ok(authorized) => authorized,
@@ -101,14 +106,23 @@ impl<O: Observer> ShareRelay<O> {
                 return Err(Error::Unavailable);
             }
         };
-        self.generations
-            .bind_registration(connection, attribution)?;
+        let handshake =
+            match self
+                .generations
+                .receive_registration(connection, init, attribution, now)
+            {
+                Ok(handshake) => handshake,
+                Err(error) => {
+                    self.disconnect(connection, now, step);
+                    return Err(error);
+                }
+            };
         self.trace(
             Some(connection),
             RelayDecision::RegistrationAuthorized(attribution),
             now,
         );
-        self.control(connection, &init.encode(), now, step, gate)
+        self.handshake_step(connection, handshake, now, step, gate)
     }
 
     pub(super) fn control(

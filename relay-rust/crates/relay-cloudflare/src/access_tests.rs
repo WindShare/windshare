@@ -3,7 +3,7 @@ use windshare_relay_core::access::{Attribution, RegistrationDecision, Registrati
 use windshare_relay_core::error_frame::{ErrorFrame, RetryAfter};
 
 #[test]
-fn registration_waiting_on_access_keeps_its_original_deadline_under_pressure() {
+fn registration_waiting_on_access_keeps_its_original_deadline_and_blocks_reentry() {
     let f = Fixture::new();
     let mut host = Memory::new(&f);
     let mut runtime = host.restore(1).unwrap();
@@ -15,22 +15,40 @@ fn registration_waiting_on_access_keeps_its_original_deadline_under_pressure() {
     assert!(runtime.begin_registration(&mut host, &request).unwrap());
     assert_eq!(runtime.live_deadline(), Some(deadline));
 
-    let limit = u64::try_from(config::limits().handshakes.concurrent).unwrap();
-    for id in 2..=limit {
-        host.open(&mut runtime, id);
-    }
-    host.time = UnixMillis(deadline.0 - 1);
-    host.open(&mut runtime, limit + 1);
-    assert_eq!(host.live.len(), usize::try_from(limit).unwrap());
-    assert!(host.live.contains(&connection(1)));
-    assert!(host.live.contains(&connection(limit + 1)));
-    assert_eq!(runtime.live_deadline(), Some(deadline));
+    // A second REGISTER_INIT while policy I/O is in flight closes the socket
+    // instead of allowing concurrent authorization work.
+    let duplicate =
+        RegistrationRequest::from_frame(connection(1), &f.frame("registerInitB64")).unwrap();
+    assert!(!runtime.begin_registration(&mut host, &duplicate).unwrap());
+    assert!(!host.live.contains(&connection(1)));
 
+    // A fresh connection keeps its original deadline until authorization resolves.
+    host.open(&mut runtime, 2);
+    let second_deadline = runtime.live_deadline().unwrap();
+    let second =
+        RegistrationRequest::from_frame(connection(2), &f.frame("registerInitB64")).unwrap();
+    assert!(runtime.begin_registration(&mut host, &second).unwrap());
+    assert_eq!(runtime.live_deadline(), Some(second_deadline));
+
+    host.time = UnixMillis(second_deadline.0 - 1);
     let decision = RegistrationDecision::Granted(Attribution::Anonymous);
-    let granted = request.resolve(decision, host.time);
+    let granted = second.resolve(decision, host.time);
     runtime.event(&mut host, Input::Register(granted)).unwrap();
     assert!(host.seed.is_none());
-    assert!(host.live.contains(&connection(1)));
+    assert!(host.live.contains(&connection(2)));
+}
+
+#[test]
+fn established_connection_cannot_begin_registration() {
+    let f = Fixture::new();
+    let mut host = Memory::new(&f);
+    let mut runtime = host.restore(1).unwrap();
+    host.registered(&mut runtime, &f);
+
+    let duplicate =
+        RegistrationRequest::from_frame(connection(1), &f.frame("registerInitB64")).unwrap();
+    assert!(!runtime.begin_registration(&mut host, &duplicate).unwrap());
+    assert!(!host.live.contains(&connection(1)));
 }
 
 #[test]
