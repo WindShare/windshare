@@ -90,7 +90,7 @@ func TestAwaitAttemptAdmissionRejectsNativeInterruptionsWhenDoneWins(t *testing.
 						t.Fatalf("iter %d: result = %+v, want stopped=%v scope=%v cause=%v",
 							iter, result, tc.wantStopped, tc.wantScope, tc.wantCause)
 					}
-					if !tc.wantStopped && path.consumeRestart() != nil {
+					if !tc.wantStopped && takePendingRestart(path) != nil {
 						t.Fatalf("iter %d: interruption left stale restartCause behind", iter)
 					}
 					path.closeAttempt(attempt)

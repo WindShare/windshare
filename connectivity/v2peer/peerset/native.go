@@ -60,9 +60,9 @@ func (p *Path) sendControl(ctx context.Context, kind protocolsession.PeerPathCon
 		_ = p.config.Controls.SendPeerPathControl(ctx, body)
 	}
 }
-func (p *Path) resourceDemand(direct bool) {
+func (p *Path) resourceDemand(direct bool) uint64 {
 	if p.config.Native == nil {
-		return
+		return 0
 	}
 	p.nativeMu.Lock()
 	defer p.nativeMu.Unlock()
@@ -77,30 +77,22 @@ func (p *Path) resourceDemand(direct bool) {
 	// Native.Generation reports the currently installed lease generation, which
 	// lags behind Native.NetworkGeneration after a local network switch until
 	// the next attempt activates a new lease; keep networkGeneration monotonic.
-	if generation := p.config.Native.Generation([16]byte(p.key.session), p.key.path); generation > 0 {
+	generation := p.config.Native.Generation([16]byte(p.key.session), p.key.path)
+	if generation > 0 {
 		p.mu.Lock()
 		if generation > p.networkGeneration {
 			p.networkGeneration = generation
 		}
 		p.mu.Unlock()
 	}
+	return generation
 }
 
 var errNetworkGenerationReplaced = errors.New("network generation replaced")
 
-func (p *Path) consumeRestart() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	requested := p.restartCause
-	p.restartCause = nil
-	return requested
-}
-
 func (p *Path) clearPendingRestart() {
 	p.mu.Lock()
-	if !p.retired {
-		p.restartCause = nil
-	}
+	p.restartCause = nil
 	p.mu.Unlock()
 }
 
@@ -164,7 +156,6 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 	p.mu.Lock()
 	if change.Retired {
 		p.retired = true
-		p.restartCause = errNetworkGenerationReplaced
 	}
 	if change.LocalNetworkChanged && (change.NetworkGenerationID == 0 || change.NetworkGenerationID > p.networkGeneration) {
 		p.hints.localNetwork = true

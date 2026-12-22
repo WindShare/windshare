@@ -196,7 +196,7 @@ func TestRemoteNetworkChangeWakesNextWaveWithoutBypassingBudget(t *testing.T) {
 		if stop := receive(t, nextDone); stop != nil {
 			t.Fatalf("nextWave stopped unexpectedly: %+v", stop)
 		}
-		if path.hasConnectivityHint() || path.consumeRestart() != nil {
+		if path.hasConnectivityHint() || takePendingRestart(path) != nil {
 			t.Fatal("nextWave wake leaked stale connectivity hint or restart cause")
 		}
 		if wave.attempts != 0 || wave.started != clock.Now() {
@@ -460,7 +460,7 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 		}
 
 		path.handleNativeChange(t.Context(), <-changes)
-		if cause := path.consumeRestart(); !errors.Is(cause, errNetworkGenerationReplaced) {
+		if cause := takePendingRestart(path); !errors.Is(cause, errNetworkGenerationReplaced) {
 			t.Fatalf("restart cause = %v, want errNetworkGenerationReplaced", cause)
 		}
 		path.mu.Lock()

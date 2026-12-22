@@ -26,7 +26,7 @@ func TestRepeatedMappingAndRemoteNetworkNoticesSpendOnlyCurrentWave(t *testing.T
 			for range 12 {
 				path.handleNativeChange(ctx, nativepeer.Change{RemoteMappingReady: true, RemoteNetworkChanged: true})
 			}
-			if path.consumeRestart() != nil {
+			if takePendingRestart(path) != nil {
 				t.Fatal("remote notice interrupted live ICE")
 			}
 		}

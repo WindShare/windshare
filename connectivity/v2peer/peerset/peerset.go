@@ -351,15 +351,11 @@ func (p *Path) pollWait(reason waitReason) waitDisposition {
 	if p.ctx.Err() != nil || p.demand == NoDemand {
 		return waitStop
 	}
-	if p.retired {
-		p.restartCause = nil
-		return waitWake
-	}
 	// No attempt or admitted lane is active during Path.wait; drop any
 	// interruption cause so waits are governed solely by waitReason and
 	// cannot leak a stale restart into the next attempt.
 	p.restartCause = nil
-	if p.canWakeWaitLocked(reason) {
+	if p.retired || p.canWakeWaitLocked(reason) {
 		return waitWake
 	}
 	return waitSleep

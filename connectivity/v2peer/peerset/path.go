@@ -155,6 +155,9 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 	if !p.awaitMappingOpportunity(*wave) {
 		return nil, &Result{Stopped: true}
 	}
+	if stop := p.stopReason(); stop != nil {
+		return nil, stop
+	}
 	now := p.owner.config.Clock.Now()
 	if wave.opportunities == 0 {
 		wave.started = now
@@ -323,12 +326,11 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	defer settle()
 	p.mu.Lock()
 	retired := p.retired
-	if !retired {
-		// Any restart cause latched while no attempt or lane was active
-		// (e.g. during BrowseDemand dormancy, prepare queuing, or a timer race)
-		// belongs to an earlier phase and must not abort this fresh attempt.
-		p.restartCause = nil
-	}
+	startGeneration := p.networkGeneration
+	// Any restart cause latched while no attempt or lane was active
+	// (e.g. during BrowseDemand dormancy, prepare queuing, or a timer race)
+	// belongs to an earlier phase and must not abort this fresh attempt.
+	p.restartCause = nil
 	p.mu.Unlock()
 	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
 		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, attemptUnstarted
@@ -366,10 +368,18 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	if err != nil || attempt == nil {
 		return Result{Cause: err}, attemptStarted
 	}
+	leaseGeneration := p.resourceDemand(false)
 	p.mu.Lock()
 	p.binding = binding
+	// Once this fresh attempt has started on the latest local generation,
+	// any localNetwork hint latched during Prepare is already satisfied and
+	// must not skip backoff or RefillWindow if this attempt later fails.
+	if p.restartCause == nil &&
+		((leaseGeneration > 0 && leaseGeneration >= p.networkGeneration) ||
+			(leaseGeneration == 0 && p.networkGeneration == startGeneration)) {
+		p.hints.localNetwork = false
+	}
 	p.mu.Unlock()
-	p.resourceDemand(false)
 	var admittedLane session.LaneIdentity
 	var closeReason string
 	defer func() {
@@ -425,7 +435,7 @@ func (p *Path) awaitAttemptAdmission(
 		case <-p.ctx.Done():
 			return session.LaneIdentity{}, Result{Stopped: true}, false
 		case <-p.wake:
-			if interrupted, ok := p.consumeAdmissionInterruption(); ok {
+			if interrupted, _, _, ok := p.consumeActiveInterruption(); ok {
 				return session.LaneIdentity{}, interrupted, false
 			}
 		case <-deadline:
@@ -438,7 +448,7 @@ func (p *Path) awaitAttemptAdmission(
 				// Re-check path liveness when <-done wins a select race against
 				// owner shutdown, retirement, or network replacement so executeStart's
 				// defer detaches the lane without publishing Ready or direct_path_admitted.
-				if interrupted, ok := p.consumeAdmissionInterruption(); ok {
+				if interrupted, _, _, ok := p.consumeActiveInterruption(); ok {
 					return session.LaneIdentity{}, interrupted, false
 				}
 				stopTimer()
@@ -450,7 +460,7 @@ func (p *Path) awaitAttemptAdmission(
 	}
 }
 
-func (p *Path) consumeAdmissionInterruption() (Result, bool) {
+func (p *Path) consumeActiveInterruption() (Result, string, Demand, bool) {
 	p.mu.Lock()
 	demand := p.demand
 	retired := p.retired
@@ -458,16 +468,16 @@ func (p *Path) consumeAdmissionInterruption() (Result, bool) {
 	p.restartCause = nil
 	p.mu.Unlock()
 	if p.ctx.Err() != nil || demand == NoDemand {
-		return Result{Stopped: true}, true
+		return Result{Stopped: true}, directReasonOwnerClosed, demand, true
 	}
 	// Check Native.Retired outside p.mu to match stopReason's lock ordering.
 	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
-		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, true
+		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, directReasonPathRetired, demand, true
 	}
 	if cause != nil {
-		return Result{Cause: cause}, true
+		return Result{Cause: cause}, directRestartReason(cause), demand, true
 	}
-	return Result{}, false
+	return Result{}, "", demand, false
 }
 
 func (p *Path) superviseAdmittedLane(
@@ -537,23 +547,13 @@ func (p *Path) beginLaneSupervision(
 }
 
 func (p *Path) handleSupervisionWake(retention *Timer, retainUntil *<-chan time.Time) (Result, string, bool) {
-	if cause := p.consumeRestart(); cause != nil {
-		return Result{Cause: cause}, p.directRestartReason(cause), true
+	result, closeReason, demand, interrupted := p.consumeActiveInterruption()
+	if interrupted {
+		return result, closeReason, true
 	}
-	p.mu.Lock()
-	retired := p.retired
-	p.mu.Unlock()
-	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
-		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, directReasonPathRetired, true
-	}
-	switch p.currentDemand() {
-	case NoDemand:
-		return Result{Stopped: true}, directReasonOwnerClosed, true
-	case ContentDemand:
-		if *retention != nil {
-			(*retention).Stop()
-			*retainUntil = nil
-		}
+	if demand == ContentDemand && *retention != nil {
+		(*retention).Stop()
+		*retainUntil = nil
 	}
 	return Result{}, "", false
 }

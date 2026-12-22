@@ -32,6 +32,14 @@ func takePendingHints(p *Path) connectivityHints {
 	return hints
 }
 
+func takePendingRestart(p *Path) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	requested := p.restartCause
+	p.restartCause = nil
+	return requested
+}
+
 type fakeNetwork struct{}
 
 func (fakeNetwork) Snapshot(context.Context) (networkstate.State, error) {
@@ -162,8 +170,14 @@ func TestAuthenticatedPathControlsWakeOnlyTheExistingOwnerAndRevokeRetires(t *te
 				t.Fatalf("unexpected remote-network-changed hints: %+v", hints)
 			}
 		case protocolsession.PeerPathRevoke:
-			if path.consumeRestart() == nil {
-				t.Fatal("missing generation retirement")
+			path.mu.Lock()
+			retired := path.retired
+			path.mu.Unlock()
+			if !retired {
+				t.Fatal("authenticated revoke lost")
+			}
+			if cause := takePendingRestart(path); cause != nil {
+				t.Fatalf("authenticated revoke overloaded restartCause: %v", cause)
 			}
 		}
 	}

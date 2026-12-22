@@ -57,17 +57,11 @@ func (p *Path) traceDirectPath(event string, binding v2signal.Binding, lane sess
 	p.config.Trace.Emit(record)
 }
 
-func (p *Path) directRestartReason(cause error) string {
+func directRestartReason(cause error) string {
 	switch {
 	case errors.Is(cause, errContentRouteExhausted):
 		return directReasonContentStalled
 	case errors.Is(cause, errNetworkGenerationReplaced):
-		p.mu.Lock()
-		retired := p.retired
-		p.mu.Unlock()
-		if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
-			return directReasonPathRetired
-		}
 		return directReasonNetworkChanged
 	default:
 		return directReasonRestartRequested
