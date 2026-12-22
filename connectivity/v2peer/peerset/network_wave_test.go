@@ -103,7 +103,7 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Spend Attempts 1 and 2 so Attempt 3 consumes p.deferred before Prepare blocks.
+			// Spend Attempts 1 and 2 so Attempt 3 consumes wave.deferred before Prepare blocks.
 			_ = receive(t, attempts).Close()
 			nextPathTimer(t, clock, DefaultAttemptBudget)
 			b1 := nextPathTimer(t, clock, time.Second)
@@ -129,7 +129,7 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 
 			// Switch local networks with an orthogonal remote hint while Attempt 3's
 			// Prepare exhausts the old wave; Prepare failure must rotate directly
-			// without dropping demand and clear prior-wave hints uniformly with nextWave.
+			// without dropping demand and clear prior-wave hints uniformly with waitNextWave.
 			path.handleNativeChange(t.Context(), nativepeer.Change{
 				LocalNetworkChanged:  true,
 				NetworkGenerationID:  2,
@@ -343,7 +343,7 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 					}
 
 					// Switch to gen 2 while the eventually admitted attempt is in Prepare,
-					// so the lane runs on gen 2 while wave.replacedWatermark is still 0.
+					// so the lane runs on gen 2 while wave.generation is still 0.
 					<-prepareEntered
 					path.mu.Lock()
 					path.networkGeneration = 1
@@ -373,7 +373,7 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 					synctest.Wait()
 
 					if hints := receive(t, recoveryHints); hints.any() {
-						t.Fatalf("afterAdmittedAttempt(%s) leaked hints from admitted lane: %+v", tc.closeReason, hints)
+						t.Fatalf("admitted exit (%s) leaked hints from admitted lane: %+v", tc.closeReason, hints)
 					}
 					_ = receive(t, recoveryAttempts)
 					_ = path.Close()
@@ -444,7 +444,7 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 
 			// Coalesce RemoteMappingReady with LocalNetworkChanged; Attempt 1 of gen 2
 			// fails Prepare, settling pre-Prepare hints so Attempt 2 obeys the 1s
-			// backoff and still leaves p.deferred intact for the local router's window.
+			// backoff and still leaves wave.deferred intact for the local router's window.
 			path.handleNativeChange(t.Context(), nativepeer.Change{
 				LocalNetworkChanged: true,
 				NetworkGenerationID: 2,
@@ -482,7 +482,7 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 		})
 	})
 
-	t.Run("pre-wave and Attempt 1 Prepare switches emit no bogus restart and preserve STUN rotation", func(t *testing.T) {
+	t.Run("Attempt 1 Prepare switch emits no bogus restart and preserves STUN rotation", func(t *testing.T) {
 		clock := newClock()
 		sessionID := protocolsession.ProtocolSessionID{63}
 		pathID := v2signal.PeerPathID{63}
@@ -491,36 +491,8 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Sub-check A: a brand-new wave superseded before any attempt launches
-		// rotates silently to gen 2 without emitting direct_wave_restarted.
-		ownerA, err := newTestPeerSet(t, Config{Clock: clock})
-		if err != nil {
-			t.Fatal(err)
-		}
-		prePath := &Path{
-			owner:           ownerA,
-			key:             pathKey{session: sessionID, path: pathID},
-			ctx:             t.Context(),
-			demand:          ContentDemand,
-			config:          PathConfig{Trace: stream.Sink(), Demand: ContentDemand},
-			wake:            make(chan struct{}, 1),
-			resourceChanges: make(chan struct{}, 1),
-		}
-		preWave := prePath.beginWave(false)
-		prePath.handleNativeChange(t.Context(), nativepeer.Change{
-			LocalNetworkChanged: true,
-			NetworkGenerationID: 2,
-		})
-		if outcome := prePath.runWave(preWave); outcome.kind != waveNetworkChanged || outcome.emitRestart {
-			t.Fatalf("pre-wave runWave outcome = %+v, want waveNetworkChanged without restart trace", outcome)
-		}
-		nextPreWave := prePath.beginWave(false)
-		if nextPreWave.generation != 2 {
-			t.Fatalf("pre-wave replacement generation = %d, want 2", nextPreWave.generation)
-		}
-
-		// Sub-check B: Attempt 1 switching to gen 2 during Prepare must neither
-		// emit direct_wave_restarted nor reset BeginWave back to Primary STUN.
+		// Attempt 1 switching to gen 2 during Prepare must neither emit
+		// direct_wave_restarted nor reset BeginWave back to Primary STUN.
 		var endpoints []icepolicy.Endpoint
 		for i := range 4 {
 			id := fmt.Sprint(i)
@@ -627,7 +599,7 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 			t.Fatalf("Attempt 1 Prepare switch reset BeginWave and repeated Primary STUN: attempt1=%v attempt2=%v", got[0], got[1])
 		}
 		if records := collectWaveRestartRecords(stream); len(records) != 0 {
-			t.Fatalf("pre-wave and Attempt 1 Prepare switches emitted bogus wave restart traces: %+v", records)
+			t.Fatalf("Attempt 1 Prepare switch emitted bogus wave restart traces: %+v", records)
 		}
 	})
 

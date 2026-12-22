@@ -621,7 +621,7 @@ func TestDirectWaveRestartedTrace(t *testing.T) {
 			clock.advance(MappingOpportunityDelay - 3*time.Second)
 			mappingWait.fire(clock.Now())
 
-			_ = receive(t, attempts) // Attempt 3 (consumes p.deferred)
+			_ = receive(t, attempts) // Attempt 3 (consumes wave.deferred)
 			nextPathTimer(t, clock, DefaultAttemptBudget,
 				nativepeer.ControlRefresh-time.Second, nativepeer.ControlRefresh-3*time.Second,
 				nativepeer.ControlRefresh-MappingOpportunityDelay)
@@ -677,7 +677,7 @@ func TestDirectWaveRestartedTrace(t *testing.T) {
 		})
 	})
 
-	t.Run("inter-wave nextWave wakeup emits only for local network changes", func(t *testing.T) {
+	t.Run("inter-wave waitNextWave wakeup emits only for local network changes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			stream, err := diag.NewStream(8, nil)
@@ -800,87 +800,6 @@ func TestDirectWaveRestartedTrace(t *testing.T) {
 		}
 		if records := collectWaveRestartRecords(stream); len(records) != 0 {
 			t.Fatalf("session-terminal replacement emitted wave restart traces: %+v", records)
-		}
-	})
-
-	t.Run("replacement lease before notification rotates to a fresh wave and emits wave restart", func(t *testing.T) {
-		clock := newClock()
-		sessionID := protocolsession.ProtocolSessionID{54}
-		pathID := v2signal.PeerPathID{54}
-		source := &mutableNetworkSource{
-			state: networkstate.State{
-				Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.0.2.1"), InterfaceIndex: 1}},
-			},
-		}
-		native := newTestNative(t, nativepeer.Config{
-			Monitor:      networkstate.NewMonitor(source, time.Nanosecond),
-			Now:          clock.Now,
-			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
-			Connect: func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
-				return nil, errors.New("capture")
-			},
-		})
-		defer native.Close(context.Background())
-
-		stream, err := diag.NewStream(8, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		owner, err := newTestPeerSet(t, Config{Clock: clock})
-		if err != nil {
-			t.Fatal(err)
-		}
-		attempts := make(chan *fakeAttempt, 4)
-		path, err := owner.Open(t.Context(), PathConfig{
-			Trace:      stream.Sink(),
-			SessionID:  sessionID,
-			PeerPathID: pathID,
-			Demand:     ContentDemand,
-			Native:     native,
-			Content:    newTestLaneOwner(),
-			Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
-				if binding.AttemptSequence == 2 {
-					source.mu.Lock()
-					source.state.ResumeSequence++
-					source.mu.Unlock()
-					native.Maintain(ctx)
-					clock.advance(time.Millisecond)
-				}
-				_, _ = native.NewPeerConnection(ctx, nativepeer.AttemptRequest{
-					ProtocolSessionID: [16]byte(sessionID), Binding: binding,
-				})
-				if binding.AttemptSequence == 2 && native.Generation([16]byte(sessionID), pathID) != 2 {
-					t.Errorf("sequence 2 generation = %d, want 2", native.Generation([16]byte(sessionID), pathID))
-				}
-				a := newAttempt()
-				attempts <- a
-				return a, nil
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		_ = receive(t, attempts).Close()
-		nextPathTimer(t, clock, DefaultAttemptBudget)
-		b1 := nextPathTimer(t, clock, time.Second)
-		clock.advance(time.Second)
-		b1.fire(clock.Now())
-
-		// Sequence 2 installs gen-2 lease and fails; Wave 1 rotates cleanly to a fresh gen-2 wave.
-		_ = receive(t, attempts).Close()
-		nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second)
-		_ = receive(t, attempts).Close()
-		nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second, nativepeer.ControlRefresh-time.Second-time.Millisecond)
-		nextPathTimer(t, clock, time.Second, nativepeer.ControlRefresh-time.Second, nativepeer.ControlRefresh-time.Second-time.Millisecond)
-		_ = path.Close()
-
-		records := collectWaveRestartRecords(stream)
-		if len(records) != 1 ||
-			records[0].Payload().Get("reason").Text() != directReasonNetworkChanged ||
-			records[0].Payload().Get("network_generation_id").Uint() != 2 ||
-			records[0].Payload().Get("attempts").Present() {
-			t.Fatalf("replacement wave restart records = %+v", records)
 		}
 	})
 

@@ -90,7 +90,7 @@ func TestLocalNetworkChangesShareAttemptBudget(t *testing.T) {
 }
 
 func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
-	t.Run("during final wave attempt skips backoff and nextWave sleep", func(t *testing.T) {
+	t.Run("during final wave attempt skips backoff and waitNextWave sleep", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			owner, err := newTestPeerSet(t, Config{Clock: clock})
@@ -138,7 +138,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			synctest.Wait()
 
 			// Must immediately start Wave 2 without arming the 3s afterAttempt
-			// backoff or the 600s RefillWindow nextWave timer.
+			// backoff or the 600s RefillWindow waitNextWave timer.
 			select {
 			case <-attempts:
 			default:
@@ -159,7 +159,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		})
 	})
 
-	t.Run("during post-final-attempt backoff wakes nextWave", func(t *testing.T) {
+	t.Run("during post-final-attempt backoff wakes waitNextWave", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			owner, err := newTestPeerSet(t, Config{Clock: clock})
@@ -213,9 +213,9 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			default:
 				select {
 				case timer := <-clock.timers:
-					t.Fatalf("local network change during final backoff armed %s timer instead of waking nextWave", timer.duration)
+					t.Fatalf("local network change during final backoff armed %s timer instead of waking waitNextWave", timer.duration)
 				default:
-					t.Fatal("local network change during final backoff did not wake nextWave")
+					t.Fatal("local network change during final backoff did not wake waitNextWave")
 				}
 			}
 			nextTimer(t, clock, DefaultAttemptBudget)
@@ -309,24 +309,18 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		})
 	}
 
-	t.Run("does not bypass waitForBudget or steal deferred mapping while retirement wakes it", func(t *testing.T) {
+	t.Run("does not bypass waitForBudget while retirement wakes it", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			owner, err := newTestPeerSet(t, Config{Clock: clock})
 			if err != nil {
 				t.Fatal(err)
 			}
-			native := newTestNative(t, nativepeer.Config{
-				Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
-				Now:          clock.Now,
-				Reachability: reachability.New(reachability.Config{Now: clock.Now}),
-			})
-			defer native.Close(t.Context())
 			path := &Path{
 				owner:             owner,
 				ctx:               t.Context(),
 				demand:            ContentDemand,
-				config:            PathConfig{Demand: ContentDemand, Native: native},
+				config:            PathConfig{Demand: ContentDemand},
 				networkGeneration: 1,
 				wake:              make(chan struct{}, 1),
 				resourceChanges:   make(chan struct{}, 1),
@@ -353,30 +347,6 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			if hints := pendingHints(path); !hints.localNetwork || hints.mappingReady() {
 				t.Fatalf("waitForBudget hint state = %+v, want localNetwork only", hints)
 			}
-			path.mu.Lock()
-			gotReplaced := path.replacedGeneration
-			gotContentLane := path.contentRestartLane
-			path.mu.Unlock()
-			if gotReplaced != 2 || gotContentLane != (session.LaneIdentity{}) {
-				t.Fatalf("waitForBudget state = (replacedGen=%d, contentLane=%+v), want (2, zero)", gotReplaced, gotContentLane)
-			}
-
-			// A retained localNetwork hint after waitForBudget must not consume
-			// wave.deferred when reserving ordinary Attempt 1 budget.
-			wave := &peerWave{
-				path:     path,
-				started:  clock.Now(),
-				deferred: path.budget().reserveDeferred(clock.Now(), DefaultAttemptBudget),
-			}
-			refund, delay := wave.reserveAttemptBudget(clock.Now(), DefaultAttemptBudget)
-			if refund == nil || delay != 0 {
-				t.Fatalf("reserveAttemptBudget = (%v, %s), want immediate ordinary reservation", refund != nil, delay)
-			}
-			if wave.deferred == nil {
-				t.Fatal("retained localNetwork hint after waitForBudget stole deferred mapping reservation")
-			}
-			refund(0)
-			wave.releaseDeferred()
 
 			// Retirement must still wake waitForBudget promptly.
 			go func() { waitDone <- path.wait(RefillWindow, waitForBudget) }()
@@ -388,7 +358,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		})
 	})
 
-	t.Run("offline pre-lease failure wakes nextWave when local network returns", func(t *testing.T) {
+	t.Run("offline pre-lease failure wakes waitNextWave when local network returns", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			owner, err := newTestPeerSet(t, Config{Clock: clock})
@@ -430,7 +400,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			select {
 			case <-attempts:
 			default:
-				t.Fatal("local network recovery with networkGeneration=0 did not wake nextWave")
+				t.Fatal("local network recovery with networkGeneration=0 did not wake waitNextWave")
 			}
 			nextTimer(t, clock, DefaultAttemptBudget)
 		})
@@ -497,7 +467,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			synctest.Wait()
 
 			// Activating ContentDemand must admit the fresh generation cleanly
-			// without leaking an old-generation interruption or consuming p.deferred.
+			// without leaking an old-generation interruption or consuming wave.deferred.
 			if err := path.SetDemand(ContentDemand); err != nil {
 				t.Fatal(err)
 			}
@@ -830,7 +800,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			nextTimer(t, clock, RefillWindow-6*time.Second)
 			select {
 			case <-attempts:
-				t.Fatal("stale prepare-phase localNetwork hint bypassed nextWave after fresh attempt failed")
+				t.Fatal("stale prepare-phase localNetwork hint bypassed waitNextWave after fresh attempt failed")
 			default:
 			}
 		})

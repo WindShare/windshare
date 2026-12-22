@@ -19,6 +19,7 @@ import (
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	diag "github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
@@ -72,10 +73,14 @@ func TestStartWindowLocalNetworkChange(t *testing.T) {
 		return native
 	}
 
-	t.Run("replacement lease before notification rotates to a fresh wave without double rearm", func(t *testing.T) {
+	t.Run("replacement lease before notification rotates to a fresh wave, emits restart once, and ignores delayed notice", func(t *testing.T) {
 		clock := newClock()
 		sessionID := protocolsession.ProtocolSessionID{93}
 		pathID := v2signal.PeerPathID{93}
+		stream, err := diag.NewStream(8, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		native := setupGenTwoNative(t, clock, sessionID, pathID)
 		owner, err := newTestPeerSet(t, Config{Clock: clock})
 		if err != nil {
@@ -83,7 +88,7 @@ func TestStartWindowLocalNetworkChange(t *testing.T) {
 		}
 		attempts := make(chan *fakeAttempt, AttemptsPerWave+1)
 		path, err := owner.Open(t.Context(), PathConfig{
-			SessionID: sessionID, PeerPathID: pathID,
+			Trace: stream.Sink(), SessionID: sessionID, PeerPathID: pathID,
 			Native: native, Demand: ContentDemand, Content: newTestLaneOwner(),
 			Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
 				if binding.AttemptSequence == 2 {
@@ -99,7 +104,6 @@ func TestStartWindowLocalNetworkChange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer path.Close()
 
 		_ = receive(t, attempts).Close()
 		nextPathTimer(t, clock, DefaultAttemptBudget)
@@ -117,6 +121,15 @@ func TestStartWindowLocalNetworkChange(t *testing.T) {
 		path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
 		if path.hasConnectivityHint() {
 			t.Fatal("delayed notification rearmed the same lease twice")
+		}
+		_ = path.Close()
+
+		records := collectWaveRestartRecords(stream)
+		if len(records) != 1 ||
+			records[0].Payload().Get("reason").Text() != directReasonNetworkChanged ||
+			records[0].Payload().Get("network_generation_id").Uint() != 2 ||
+			records[0].Payload().Get("attempts").Present() {
+			t.Fatalf("replacement wave restart records = %+v, want single gen-2 restart without attempts", records)
 		}
 	})
 

@@ -574,7 +574,7 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 				t.Fatalf("SetDemand(ContentDemand) after awaitContentDemand exit = %v, want ErrPathTerminal", err)
 			}
 
-			// 4. nextWave() must honor the same precedence atomically before WavePolicy,
+			// 4. waitNextWave() must honor the same precedence atomically before WavePolicy,
 			// BrowseDemand, or RefillWindow sleep.
 			for _, mode := range []struct {
 				name       string
@@ -582,10 +582,10 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 				purpose    v2signal.ConnectionPurpose
 				wavePolicy WavePolicy
 			}{
-				{name: "nextWave(WaveSinglePerNetwork)", demand: ContentDemand, wavePolicy: WaveSinglePerNetwork},
-				{name: "nextWave(ThroughputExploration)", demand: ContentDemand, purpose: v2signal.ThroughputExploration},
-				{name: "nextWave(BrowseDemand)", demand: BrowseDemand},
-				{name: "nextWave(ContentDemand)", demand: ContentDemand},
+				{name: "waitNextWave(WaveSinglePerNetwork)", demand: ContentDemand, wavePolicy: WaveSinglePerNetwork},
+				{name: "waitNextWave(ThroughputExploration)", demand: ContentDemand, purpose: v2signal.ThroughputExploration},
+				{name: "waitNextWave(BrowseDemand)", demand: BrowseDemand},
+				{name: "waitNextWave(ContentDemand)", demand: ContentDemand},
 			} {
 				wavePath, waveCancel := newPath(mode.demand)
 				defer waveCancel()
@@ -744,10 +744,10 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			t.Fatal(err)
 		}
 		receive(t, path.Done())
-		assertResult(t, "Path.run(StopAfterWave Prepare+Revoke)", path.Result(), false, protocolsession.PeerFailurePathTerminal, ErrPathTerminal)
+		assertResult(t, "Path.run(WaveSinglePerNetwork Prepare+Revoke)", path.Result(), false, protocolsession.PeerFailurePathTerminal, ErrPathTerminal)
 	})
 
-	t.Run("nextWave inter-wave sleep still terminates when retired mid-wait", func(t *testing.T) {
+	t.Run("waitNextWave inter-wave sleep still terminates when retired mid-wait", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			owner, err := newTestPeerSet(t, Config{Clock: clock})
@@ -776,9 +776,9 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			path.handleNativeChange(ctx, nativepeer.Change{Retired: true})
 			got := receive(t, done)
 			if got == nil {
-				t.Fatal("nextWave = nil after mid-wait retirement, want PathTerminal")
+				t.Fatal("waitNextWave = nil after mid-wait retirement, want PathTerminal")
 			}
-			assertResult(t, "nextWave(mid-wait retired)", *got, false, protocolsession.PeerFailurePathTerminal, ErrPathTerminal)
+			assertResult(t, "waitNextWave(mid-wait retired)", *got, false, protocolsession.PeerFailurePathTerminal, ErrPathTerminal)
 		})
 	})
 }

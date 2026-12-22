@@ -18,7 +18,7 @@ import (
 )
 
 func TestPreparePhaseHintSettlement(t *testing.T) {
-	t.Run("prepare-phase remote network change satisfied by final wave attempt does not skip nextWave on failure", func(t *testing.T) {
+	t.Run("prepare-phase remote network change satisfied by final wave attempt does not skip waitNextWave on failure", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			owner, err := newTestPeerSet(t, Config{Clock: clock})
@@ -83,7 +83,7 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 			nextTimer(t, clock, RefillWindow-6*time.Second)
 			select {
 			case <-attempts:
-				t.Fatal("stale prepare-phase remoteNetwork hint bypassed nextWave after fresh attempt failed")
+				t.Fatal("stale prepare-phase remoteNetwork hint bypassed waitNextWave after fresh attempt failed")
 			default:
 			}
 		})
@@ -133,7 +133,7 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 			defer path.Close()
 
 			// Attempt 1 receives RemoteMappingReady during Prepare; starting Attempt 1
-			// settles it so failing Attempt 1 keeps 1s backoff and does not burn p.deferred.
+			// settles it so failing Attempt 1 keeps 1s backoff and does not burn wave.deferred.
 			if got := receive(t, prepareEntered); got != 1 {
 				t.Fatalf("first prepare attempt = %d, want 1", got)
 			}
@@ -773,7 +773,7 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 		}
 	})
 
-	t.Run("fresh wave clears prior-wave hints uniformly and protects deferred on Attempt 1", func(t *testing.T) {
+	t.Run("Attempt 1 mapping hint preserves deferred reservation for late router window", func(t *testing.T) {
 		clock := newClock()
 		owner, err := newTestPeerSet(t, Config{Clock: clock})
 		if err != nil {
@@ -786,35 +786,18 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 		})
 		defer native.Close(t.Context())
 		path := &Path{
-			owner:             owner,
-			ctx:               t.Context(),
-			demand:            ContentDemand,
-			config:            PathConfig{Demand: ContentDemand, Native: native},
-			networkGeneration: 1,
-			wake:              make(chan struct{}, 1),
-			resourceChanges:   make(chan struct{}, 1),
-		}
-		prior := &peerWave{path: path, started: clock.Now(), attempts: 1, opportunities: 1, hasStarted: true}
-		path.handleNativeChange(t.Context(), nativepeer.Change{
-			LocalNetworkChanged:  true,
-			NetworkGenerationID:  2,
-			RemoteMappingReady:   true,
-			RemoteNetworkChanged: true,
-		})
-		if !prior.superseded() {
-			t.Fatal("prior wave was not superseded by gen-2 local network switch")
+			owner:           owner,
+			ctx:             t.Context(),
+			demand:          ContentDemand,
+			config:          PathConfig{Demand: ContentDemand, Native: native},
+			wake:            make(chan struct{}, 1),
+			resourceChanges: make(chan struct{}, 1),
 		}
 		wave := path.beginWave(false)
-		if wave.generation != 2 || wave.attempts != 0 || wave.opportunities != 0 || wave.hasStarted {
-			t.Fatalf("beginWave = %+v, want generation=2 attempts=0 opportunities=0 hasStarted=false", wave)
-		}
-		if hints := pendingHints(path); hints.any() {
-			t.Fatalf("beginWave hint state = %+v, want all prior-wave hints cleared", hints)
-		}
 
-		// Even if a fresh RemoteMappingReady arrives right after rotation before
-		// Attempt 1 launches, ordinary budget funds Attempt 1 and leaves wave.deferred
-		// intact for the new router's mapping window.
+		// Even if a fresh RemoteMappingReady arrives before Attempt 1 launches,
+		// ordinary budget funds Attempt 1 and leaves wave.deferred intact for the
+		// local router's mapping window.
 		path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
 		wave.reserveMappingOpportunity(clock.Now())
 		refund, delay := wave.reserveAttemptBudget(clock.Now(), DefaultAttemptBudget)
