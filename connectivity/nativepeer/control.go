@@ -27,12 +27,6 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 	if err != nil {
 		return control, false
 	}
-	var cancelStale context.CancelFunc
-	defer func() {
-		if cancelStale != nil {
-			cancelStale()
-		}
-	}()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	key := pathKey{session, v2signal.PeerPathID(control.PeerPathID)}
@@ -76,7 +70,7 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 			attempt.cancel()
 		}
 		n.observeLifecycleLocked(key, path, PathClosed, 0)
-		cancelStale = n.releaseLeaseLocked(key, path)
+		n.releaseLeaseLocked(key, path)
 		notify(path, Change{Retired: true})
 	case protocolsession.PeerPathMappingReady:
 		notify(path, Change{RemoteMappingReady: true})

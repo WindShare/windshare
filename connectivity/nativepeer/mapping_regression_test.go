@@ -465,20 +465,28 @@ func TestCloseCancelsGraceCleanupAfterMappedPathClose(t *testing.T) {
 			h.native.ClosePath(req.ProtocolSessionID, req.Binding.PeerPathID)
 
 			// Advance network generation so applySnapshot retires the previous authority.
+			start := time.Now()
 			h.monitor.state.ResumeSequence++
 			h.native.Maintain(context.Background())
-
-			start := time.Now()
-			err := h.native.Close(context.Background())
-			elapsed := time.Since(start)
-			if err != nil {
-				t.Fatalf("Close returned error: %v", err)
+			// Join cleanup before Close so this verifies applySnapshot itself
+			// canceled the obsolete grace timer and revoked the retired authority.
+			h.native.cleanup.Wait()
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("retiring authority blocked cleanup for %v waiting on obsolete grace timer", elapsed)
 			}
 			if got := gw.deletes.Load(); got != wantDeletes {
 				t.Fatalf("retired authority deletes = %d, want %d", got, wantDeletes)
 			}
-			if elapsed != 0 {
-				t.Fatalf("Close blocked for %v waiting on retired authority grace timer", elapsed)
+
+			closeStart := time.Now()
+			if err := h.native.Close(context.Background()); err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+			if elapsed := time.Since(closeStart); elapsed != 0 {
+				t.Fatalf("Close blocked for %v after retired authority cleanup", elapsed)
+			}
+			if got := gw.deletes.Load(); got != wantDeletes {
+				t.Fatalf("Close double-revoked retired authority leases: deletes = %d, want %d", got, wantDeletes)
 			}
 		})
 	})

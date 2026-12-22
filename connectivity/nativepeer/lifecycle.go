@@ -40,30 +40,24 @@ func (n *NativePeerConnectivity) SetAdmitted(session [16]byte, pathID v2signal.P
 }
 
 // graceCleanupScope owns the cancellation scope for delayed grace-period
-// reconciliation timers belonging to one active reachability.Authority.
-// Methods require NativePeerConnectivity.mu; returned CancelFuncs must be
-// invoked after releasing the lock.
+// reconciliation timers belonging to the active reachability.Authority.
+// Reset via takeCancel whenever n.config.Reachability is replaced in
+// applySnapshot or closed in Close. Methods require NativePeerConnectivity.mu;
+// returned CancelFuncs must be invoked after releasing the lock.
 type graceCleanupScope struct {
-	authority *reachability.Authority
-	ctx       context.Context
-	cancel    context.CancelFunc
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
-func (s *graceCleanupScope) context(authority *reachability.Authority) (context.Context, context.CancelFunc) {
-	var stale context.CancelFunc
-	if s.ctx != nil && s.authority != authority {
-		stale = s.takeCancel()
-	}
+func (s *graceCleanupScope) context() context.Context {
 	if s.ctx == nil {
-		s.authority = authority
 		s.ctx, s.cancel = context.WithCancel(context.Background())
 	}
-	return s.ctx, stale
+	return s.ctx
 }
 
 func (s *graceCleanupScope) takeCancel() context.CancelFunc {
 	cancel := s.cancel
-	s.authority = nil
 	s.ctx = nil
 	s.cancel = nil
 	return cancel
@@ -73,15 +67,18 @@ func (s *graceCleanupScope) takeCancel() context.CancelFunc {
 // the current authority after its grace window so a closed path's lease remains
 // briefly reusable and is still revoked if maintenance stops. The timer is
 // canceled once its authority is retired or Close takes over direct revocation.
-func (n *NativePeerConnectivity) scheduleGraceReconcileLocked() context.CancelFunc {
+func (n *NativePeerConnectivity) scheduleGraceReconcileLocked() {
 	authority := n.config.Reachability
 	if authority == nil {
-		return nil
+		return
 	}
-	parent, stale := n.graceCleanup.context(authority)
+	parent := n.graceCleanup.context()
 	grace := authority.Grace()
 	timeout := grace + authority.OperationTimeout()
 	n.cleanup.Go(func() {
+		if parent.Err() != nil {
+			return
+		}
 		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
 		timer := time.NewTimer(grace)
@@ -90,12 +87,14 @@ func (n *NativePeerConnectivity) scheduleGraceReconcileLocked() context.CancelFu
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
 			if authority.Reconcile(ctx, n.mappingAvailable).FallbackPending && ctx.Err() == nil {
 				n.wakeMaintenance()
 			}
 		}
 	})
-	return stale
 }
 
 // scheduleRetiredAuthorityCloseLocked revokes leases owned by a superseded

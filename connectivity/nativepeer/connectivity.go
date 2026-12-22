@@ -438,11 +438,8 @@ func (n *NativePeerConnectivity) ClosePath(session [16]byte, path v2signal.PeerP
 		attempts = append(attempts, attempt)
 	}
 	n.observeLifecycleLocked(key, resource, PathClosed, 0)
-	cancelStale := n.releaseLeaseLocked(key, resource)
+	n.releaseLeaseLocked(key, resource)
 	n.mu.Unlock()
-	if cancelStale != nil {
-		cancelStale()
-	}
 	for _, attempt := range attempts {
 		attempt.abort()
 	}
@@ -474,7 +471,7 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *p
 	}
 }
 
-func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) context.CancelFunc {
+func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) {
 	// A lease can be advertised before the whole gateway pass settles. Check
 	// mapping presence before withdrawing demand (Facts filters by live demand),
 	// then withdraw before arming the grace timer so the timer cannot fire ahead
@@ -486,7 +483,6 @@ func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResou
 	}
 	path.lease = nil
 	if scheduleGrace {
-		return n.scheduleGraceReconcileLocked()
+		n.scheduleGraceReconcileLocked()
 	}
-	return nil
 }
