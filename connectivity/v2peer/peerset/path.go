@@ -95,16 +95,19 @@ func (p *Path) closeResources() {
 }
 func (p *Path) stopReason() *Result {
 	p.mu.Lock()
+	demand := p.demand
 	retired := p.retired
 	p.mu.Unlock()
-	if p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path) {
-		retired = true
-	}
-	if retired {
-		return &Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}
-	}
-	if p.ctx.Err() != nil || p.currentDemand() == NoDemand {
+	return p.stopReasonFor(demand, retired)
+}
+
+func (p *Path) stopReasonFor(demand Demand, retired bool) *Result {
+	if p.ctx.Err() != nil || demand == NoDemand {
 		return &Result{Stopped: true}
+	}
+	// Check Native.Retired outside p.mu to keep lock ordering consistent across all stop gates.
+	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
+		return &Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}
 	}
 	return nil
 }
@@ -286,20 +289,24 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 // catalog browse permanently disable later direct recovery.
 func (p *Path) awaitContentDemand() *Result {
 	for {
+		// Check Native.Retired outside p.mu so lock ordering matches stopReason,
+		// while still settling p.finishLocked atomically under p.mu against SetDemand.
+		nativeRetired := p.ctx.Err() == nil && p.config.Native != nil &&
+			p.config.Native.Retired([16]byte(p.key.session), p.key.path)
 		p.mu.Lock()
-		if p.retired {
+		if p.ctx.Err() != nil || (p.demand != BrowseDemand && p.demand != ContentDemand) {
+			result := Result{Stopped: true}
+			p.finishLocked(result)
+			p.mu.Unlock()
+			return &result
+		}
+		if p.retired || nativeRetired {
 			result := Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}
 			p.finishLocked(result)
 			p.mu.Unlock()
 			return &result
 		}
-		if p.demand != BrowseDemand {
-			if p.ctx.Err() != nil || p.demand != ContentDemand {
-				result := Result{Stopped: true}
-				p.finishLocked(result)
-				p.mu.Unlock()
-				return &result
-			}
+		if p.demand == ContentDemand {
 			p.mu.Unlock()
 			return nil
 		}
@@ -325,6 +332,7 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	}
 	defer settle()
 	p.mu.Lock()
+	demand := p.demand
 	retired := p.retired
 	startGeneration := p.networkGeneration
 	// Any restart cause latched while no attempt or lane was active
@@ -332,8 +340,8 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	// belongs to an earlier phase and must not abort this fresh attempt.
 	p.restartCause = nil
 	p.mu.Unlock()
-	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
-		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, attemptUnstarted
+	if stop := p.stopReasonFor(demand, retired); stop != nil {
+		return *stop, attemptUnstarted
 	}
 	child, cancel := context.WithCancel(p.ctx)
 	defer cancel()

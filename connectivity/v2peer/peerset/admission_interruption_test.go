@@ -367,3 +367,290 @@ func TestPathRunSuppressesReadyAndTraceOnAdmissionInterruptions(t *testing.T) {
 		})
 	})
 }
+
+func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.T) {
+	newNativeRetired := func(t *testing.T, clock *testClock, sessionID protocolsession.ProtocolSessionID, pathID v2signal.PeerPathID) *nativepeer.NativePeerConnectivity {
+		t.Helper()
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+		})
+		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+			t.Fatal(err)
+		}
+		revokeBody, err := protocolsession.EncodePeerPathControl(protocolsession.PeerPathControl{
+			PeerPathID:          [16]byte(pathID),
+			NetworkGenerationID: [16]byte{1},
+			ControlSequence:     1,
+			Kind:                protocolsession.PeerPathRevoke,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := native.ApplyControl([16]byte(sessionID), revokeBody); !ok {
+			t.Fatal("ApplyControl(PeerPathRevoke) was rejected")
+		}
+		return native
+	}
+
+	cases := []struct {
+		name        string
+		withNative  bool
+		setup       func(ctx context.Context, cancel context.CancelFunc, path *Path)
+		wantStopped bool
+		wantScope   protocolsession.PeerFailureRecoveryScope
+		wantCause   error
+	}{
+		{
+			name: "retired then demand clear returns Stopped",
+			setup: func(ctx context.Context, _ context.CancelFunc, path *Path) {
+				path.handleNativeChange(ctx, nativepeer.Change{Retired: true})
+				if err := path.SetDemand(NoDemand); err != nil {
+					t.Fatalf("SetDemand(NoDemand) err = %v", err)
+				}
+			},
+			wantStopped: true,
+		},
+		{
+			name: "retired then context cancel returns Stopped",
+			setup: func(ctx context.Context, cancel context.CancelFunc, path *Path) {
+				path.handleNativeChange(ctx, nativepeer.Change{Retired: true})
+				cancel()
+			},
+			wantStopped: true,
+		},
+		{
+			name:       "native retired then demand clear returns Stopped",
+			withNative: true,
+			setup: func(_ context.Context, _ context.CancelFunc, path *Path) {
+				if err := path.SetDemand(NoDemand); err != nil {
+					t.Fatalf("SetDemand(NoDemand) err = %v", err)
+				}
+			},
+			wantStopped: true,
+		},
+		{
+			name:       "native retired then context cancel returns Stopped",
+			withNative: true,
+			setup: func(_ context.Context, cancel context.CancelFunc, _ *Path) {
+				cancel()
+			},
+			wantStopped: true,
+		},
+		{
+			name: "non-retired demand clear returns clean Stopped",
+			setup: func(_ context.Context, _ context.CancelFunc, path *Path) {
+				if err := path.SetDemand(NoDemand); err != nil {
+					t.Fatalf("SetDemand(NoDemand) err = %v", err)
+				}
+			},
+			wantStopped: true,
+		},
+		{
+			name: "non-retired context cancel returns clean Stopped",
+			setup: func(_ context.Context, cancel context.CancelFunc, _ *Path) {
+				cancel()
+			},
+			wantStopped: true,
+		},
+		{
+			name: "retired alone returns PathTerminal",
+			setup: func(ctx context.Context, _ context.CancelFunc, path *Path) {
+				path.handleNativeChange(ctx, nativepeer.Change{Retired: true})
+			},
+			wantScope: protocolsession.PeerFailurePathTerminal,
+			wantCause: ErrPathTerminal,
+		},
+		{
+			name:       "native retired alone returns PathTerminal",
+			withNative: true,
+			setup:      func(context.Context, context.CancelFunc, *Path) {},
+			wantScope:  protocolsession.PeerFailurePathTerminal,
+			wantCause:  ErrPathTerminal,
+		},
+	}
+
+	assertResult := func(t *testing.T, gate string, got Result, wantStopped bool, wantScope protocolsession.PeerFailureRecoveryScope, wantCause error) {
+		t.Helper()
+		if got.Stopped != wantStopped || got.Scope != wantScope || !errors.Is(got.Cause, wantCause) {
+			t.Fatalf("%s result = %+v, want stopped=%v scope=%q cause=%v", gate, got, wantStopped, wantScope, wantCause)
+		}
+		if wantCause == nil && got.Cause != nil {
+			t.Fatalf("%s result.Cause = %v, want nil", gate, got.Cause)
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessionID := protocolsession.ProtocolSessionID{91}
+			pathID := v2signal.PeerPathID{91}
+			var native *nativepeer.NativePeerConnectivity
+			if tc.withNative {
+				native = newNativeRetired(t, clock, sessionID, pathID)
+				defer native.Close(context.Background())
+			}
+
+			newPath := func(demand Demand) (*Path, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(t.Context())
+				return &Path{
+					owner:           owner,
+					key:             pathKey{session: sessionID, path: pathID},
+					ctx:             ctx,
+					cancel:          cancel,
+					demand:          demand,
+					config:          PathConfig{Demand: demand, Native: native, Content: newTestLaneOwner()},
+					wake:            make(chan struct{}, 1),
+					resourceChanges: make(chan struct{}, 1),
+					done:            make(chan struct{}),
+					ready:           make(chan struct{}),
+				}, cancel
+			}
+
+			// 1. stopReason()
+			stopPath, stopCancel := newPath(ContentDemand)
+			defer stopCancel()
+			tc.setup(stopPath.ctx, stopCancel, stopPath)
+			stop := stopPath.stopReason()
+			if stop == nil {
+				t.Fatal("stopReason() = nil, want terminal result")
+			}
+			assertResult(t, "stopReason", *stop, tc.wantStopped, tc.wantScope, tc.wantCause)
+
+			// 2. executeStart() must return early as attemptUnstarted without invoking start.
+			startPath, startCancel := newPath(ContentDemand)
+			defer startCancel()
+			tc.setup(startPath.ctx, startCancel, startPath)
+			startCalled := false
+			refunded := false
+			gotStart, progress := startPath.executeStart(
+				func(context.Context, v2signal.Binding) (Attempt, error) {
+					startCalled = true
+					return newAttempt(), nil
+				},
+				v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
+				DefaultAttemptBudget,
+				func(used time.Duration) {
+					refunded = true
+					if used != 0 {
+						t.Errorf("executeStart early stop charged %v, want 0", used)
+					}
+				},
+			)
+			if startCalled {
+				t.Fatal("executeStart invoked starter despite terminal stop condition")
+			}
+			if !refunded {
+				t.Fatal("executeStart did not settle attempt budget on early stop")
+			}
+			if progress != attemptUnstarted {
+				t.Fatalf("executeStart progress = %v, want attemptUnstarted", progress)
+			}
+			assertResult(t, "executeStart", gotStart, tc.wantStopped, tc.wantScope, tc.wantCause)
+
+			// 3. awaitContentDemand() must honor the same precedence while preserving closing atomicity.
+			awaitPath, awaitCancel := newPath(BrowseDemand)
+			defer awaitCancel()
+			tc.setup(awaitPath.ctx, awaitCancel, awaitPath)
+			awaitStop := awaitPath.awaitContentDemand()
+			if awaitStop == nil {
+				t.Fatal("awaitContentDemand() = nil, want terminal result")
+			}
+			assertResult(t, "awaitContentDemand", *awaitStop, tc.wantStopped, tc.wantScope, tc.wantCause)
+			if err := awaitPath.SetDemand(ContentDemand); !errors.Is(err, ErrPathTerminal) {
+				t.Fatalf("SetDemand(ContentDemand) after awaitContentDemand exit = %v, want ErrPathTerminal", err)
+			}
+		})
+	}
+
+	t.Run("dormant awaitContentDemand prefers owner shutdown over concurrent retirement", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			for _, stopByDemand := range []bool{true, false} {
+				for iter := range 32 {
+					ctx, cancel := context.WithCancel(t.Context())
+					path := &Path{
+						ctx:    ctx,
+						cancel: cancel,
+						demand: BrowseDemand,
+						wake:   make(chan struct{}, 1),
+					}
+					done := make(chan *Result, 1)
+					go func() {
+						done <- path.awaitContentDemand()
+					}()
+					synctest.Wait()
+
+					path.mu.Lock()
+					path.retired = true
+					path.signalWake()
+					if stopByDemand {
+						path.demand = NoDemand
+						path.closing = true
+						path.mu.Unlock()
+						cancel()
+					} else {
+						cancel()
+						path.mu.Unlock()
+					}
+
+					got := receive(t, done)
+					cancel()
+					if got == nil || !got.Stopped || got.Scope != "" || got.Cause != nil {
+						t.Fatalf("stopByDemand=%v iter %d: awaitContentDemand = %+v, want Stopped", stopByDemand, iter, got)
+					}
+				}
+			}
+		})
+	})
+
+	t.Run("executeStart early stop refunds unstarted attempt budget", func(t *testing.T) {
+		clock := newClock()
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		path := &Path{
+			owner:           owner,
+			key:             pathKey{session: protocolsession.ProtocolSessionID{92}, path: v2signal.PeerPathID{92}},
+			ctx:             ctx,
+			cancel:          cancel,
+			demand:          ContentDemand,
+			config:          PathConfig{Demand: ContentDemand, Content: newTestLaneOwner()},
+			wake:            make(chan struct{}, 1),
+			resourceChanges: make(chan struct{}, 1),
+		}
+		refund, delay := path.budget().reserve(clock.Now(), DefaultAttemptBudget)
+		if refund == nil || delay != 0 {
+			t.Fatalf("budget reserve = (%v, %v), want permit", refund != nil, delay)
+		}
+		cancel()
+
+		wave := recoveryWave{started: clock.Now(), attempts: 1, opportunities: 1}
+		result, progress := path.executeStart(
+			func(context.Context, v2signal.Binding) (Attempt, error) {
+				t.Fatal("starter invoked after cancel")
+				return nil, nil
+			},
+			v2signal.Binding{PeerPathID: path.key.path, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
+			DefaultAttemptBudget,
+			refund,
+		)
+		stop := path.afterAttempt(&wave, result, progress)
+		if stop == nil || !stop.Stopped || stop.Scope != "" || stop.Cause != nil {
+			t.Fatalf("afterAttempt = %+v, want clean Stopped", stop)
+		}
+		path.budget().mu.Lock()
+		attempts, active := path.budget().attempts, path.budget().active
+		path.budget().mu.Unlock()
+		if attempts != AttemptsPerWindow || active != float64(ActiveTimePerWindow) {
+			t.Fatalf("budget after early-stopped executeStart = (attempts=%v, active=%v), want full (%d, %v)",
+				attempts, active, AttemptsPerWindow, float64(ActiveTimePerWindow))
+		}
+	})
+}
