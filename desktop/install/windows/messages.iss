@@ -5,8 +5,8 @@ chinesesimplified.WizardSelectTasks=安装 {#DesktopName}
 chinesesimplified.SelectTasksDesc=安装选项
 
 [CustomMessages]
-english.AddFirewallRules=Allow WindShare{#ChannelSuffix} direct connections on all networks (requires administrator permission)
-chinesesimplified.AddFirewallRules=允许 WindShare{#ChannelSuffix} 在所有网络上直接连接（需管理员权限）
+english.AddFirewallRules=Add missing firewall rules for WindShare{#ChannelSuffix} direct connections (all networks, admin required)
+chinesesimplified.AddFirewallRules=添加缺失的防火墙规则，帮助 WindShare{#ChannelSuffix} 直连（所有网络，需管理员权限）
 english.FirewallWarning=Windows Firewall setup failed. You can still use WindShare. To retry, run Setup again and select the firewall option.
 chinesesimplified.FirewallWarning=防火墙设置失败，仍可使用 WindShare。若要重试，请重新运行安装程序并勾选防火墙选项。
 english.FirewallUnknown=Setup couldn't confirm which rules were added. You can still use WindShare. Check Windows Firewall or run Setup again to add missing rules.
