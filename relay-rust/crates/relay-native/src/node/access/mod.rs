@@ -99,7 +99,7 @@ struct State {
     quotas: Quotas,
     blocks: BTreeMap<Issuer, Blocks>,
     revocations: BTreeMap<Issuer, RevocationState>,
-    residents: BTreeMap<ShareId, (Attribution, usize)>,
+    residents: BTreeMap<ShareId, residency::Resident>,
 }
 
 impl Default for Service {
@@ -170,8 +170,8 @@ impl Service {
         mut durable: BTreeMap<ShareId, Attribution>,
     ) -> ReportedStatus {
         let state = self.read();
-        for (&share, &(attribution, _)) in &state.residents {
-            durable.entry(share).or_insert(attribution);
+        for (&share, resident) in &state.residents {
+            durable.entry(share).or_insert(resident.attribution);
         }
         let applied_policy_version = state
             .authorities

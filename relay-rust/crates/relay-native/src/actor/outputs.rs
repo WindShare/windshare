@@ -113,7 +113,15 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             Output::Send {
                 connection,
                 control,
-            } => self.send(connection, control, ControlBudget::Protocol)?,
+            } => {
+                if matches!(control, Control::Registered(_))
+                    && let Some(residency) = &self.residency
+                    && let Some(port) = self.ports.get(&connection)
+                {
+                    residency.sender_registered(port.source());
+                }
+                self.send(connection, control, ControlBudget::Protocol)?
+            }
             Output::Close(connection) => {
                 // Only an explicit kernel close drains ordered replies. Failure,
                 // overflow and actor teardown abort instead of retaining writers.

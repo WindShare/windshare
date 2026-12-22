@@ -697,7 +697,11 @@ async fn report_cycle_submits_usage_before_refreshing_entitlements() {
     let _resident = reporter
         .node
         .access
-        .reserve(ShareId::new([7; 12]).unwrap(), attribution)
+        .reserve(
+            ShareId::new([7; 12]).unwrap(),
+            attribution,
+            crate::test_support::LOCAL_SOURCE,
+        )
         .unwrap();
     reporter.node.usage.record(
         attribution,
@@ -764,7 +768,11 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
     let _resident = reporter
         .node
         .access
-        .reserve(ShareId::new([8; 12]).unwrap(), attribution)
+        .reserve(
+            ShareId::new([8; 12]).unwrap(),
+            attribution,
+            crate::test_support::LOCAL_SOURCE,
+        )
         .unwrap();
     reporter.node.usage.record(
         attribution,
@@ -812,7 +820,11 @@ async fn fresh_database_bootstraps_cursor_from_status_before_stamping_usage() {
     let _resident = reporter
         .node
         .access
-        .reserve(ShareId::new([11; 12]).unwrap(), attribution)
+        .reserve(
+            ShareId::new([11; 12]).unwrap(),
+            attribution,
+            crate::test_support::LOCAL_SOURCE,
+        )
         .unwrap();
     reporter.node.usage.record(
         attribution,

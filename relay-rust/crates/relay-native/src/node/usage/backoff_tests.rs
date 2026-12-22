@@ -601,7 +601,11 @@ async fn usage_only_failures_back_off_independently_then_resume_healthy_draining
         .reporter
         .node
         .access
-        .reserve(ShareId::new([1; 12]).unwrap(), harness.attribution)
+        .reserve(
+            ShareId::new([1; 12]).unwrap(),
+            harness.attribution,
+            crate::test_support::LOCAL_SOURCE,
+        )
         .unwrap();
     harness.record_due(0);
 

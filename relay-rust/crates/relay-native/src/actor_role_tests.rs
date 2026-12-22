@@ -483,7 +483,11 @@ fn host_role_gate_rejects_missing_port_missing_residency_and_share_mismatch() {
 
     let residency = Runtime::default()
         .access
-        .reserve(share, windshare_relay_access::Attribution::Anonymous)
+        .reserve(
+            share,
+            windshare_relay_access::Attribution::Anonymous,
+            SOURCE,
+        )
         .unwrap();
     let mut ports = BTreeMap::new();
     let mut gate = HostRoleGate {

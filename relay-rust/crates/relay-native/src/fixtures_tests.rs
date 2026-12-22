@@ -190,6 +190,8 @@ pub fn connection(id: u64) -> ConnectionRef {
     }
 }
 
+pub const LOCAL_SOURCE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
 pub fn socket_admission() -> std::sync::Arc<crate::connection::Admission> {
     socket_admission_for(Fixture::new().identity().share)
 }
@@ -204,7 +206,7 @@ pub fn socket_admission_for(
     )
     .unwrap()
     .accept(
-        "127.0.0.1".parse().unwrap(),
+        LOCAL_SOURCE,
         share,
         connection(1),
         windshare_relay_core::clock::UnixMillis(0),
