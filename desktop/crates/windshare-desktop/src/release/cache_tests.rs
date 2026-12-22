@@ -1,35 +1,35 @@
-use super::{CHECK_INTERVAL, RETRY_INTERVAL, Record, ReleaseVersion};
-use std::time::Duration;
+use super::{History, ReleaseVersion, read, write};
+use crate::release::history::Status;
+use std::{fs, time::Duration};
 
 #[test]
-fn restart_uses_only_fresh_results_and_ignores_clock_rollback() {
-    let record = Record {
-        attempted_at: 10,
-        latest: Some("v0.3.0".into()),
-    };
-    let recent = record.recent(15).unwrap();
-    assert_eq!(recent.latest, ReleaseVersion::parse("v0.3.0"));
+fn restart_after_failed_refresh_recovers_both_the_update_and_the_retry_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release.json");
+    let current = ReleaseVersion::parse("v0.1.9").unwrap();
+    let latest = ReleaseVersion::parse("v0.2.0").unwrap();
+    let found = History::Empty.recorded(Some(latest), 10);
+    write(&path, found).unwrap();
+    let offline = read(&path).unwrap().recorded(None, 15);
+    write(&path, offline).unwrap();
+    let restored = read(&path).unwrap();
+    assert_eq!(restored, offline);
+    let review = restored.review(current, 25);
+    assert_eq!(review.status, Status::Available(latest));
     assert_eq!(
-        recent.remaining,
-        CHECK_INTERVAL.checked_sub(Duration::from_secs(5)).unwrap()
+        review.check_in,
+        Duration::from_hours(1)
+            .checked_sub(Duration::from_secs(10))
+            .unwrap()
     );
-    assert!(record.recent(9).is_none());
-    assert!(record.recent(10 + CHECK_INTERVAL.as_secs()).is_none());
-    let corrupt = Record {
-        attempted_at: 10,
-        latest: Some("invalid".into()),
-    };
-    assert!(corrupt.recent(11).is_none());
 }
 
 #[test]
-fn failure_has_a_shorter_cooldown_and_no_version() {
-    let record = Record {
-        attempted_at: 100,
-        latest: None,
-    };
-    let recent = record.recent(100).unwrap();
-    assert_eq!(recent.latest, None);
-    assert_eq!(recent.remaining, RETRY_INTERVAL);
-    assert!(record.recent(100 + RETRY_INTERVAL.as_secs()).is_none());
+fn reject_noncanonical_cached_versions_and_truncated_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release.json");
+    for record in [r#"{"Success":{"checked_at":100,"latest":"v0.02.0"}}"#, "{"] {
+        fs::write(&path, record).unwrap();
+        assert!(read(&path).is_err());
+    }
 }

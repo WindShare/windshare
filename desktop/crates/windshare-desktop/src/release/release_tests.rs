@@ -1,4 +1,4 @@
-use super::{Activity, DesktopBuild, History, InstallChannel, ReleaseVersion, cache};
+use super::{Activity, DesktopBuild, InstallChannel, ReleaseVersion, Trigger};
 
 fn version(tag: &str) -> ReleaseVersion {
     ReleaseVersion::parse(tag).unwrap()
@@ -50,22 +50,33 @@ fn version_tags_are_canonical_and_ordered_numerically() {
 }
 
 #[test]
-fn checks_coalesce_and_failed_refresh_keeps_the_known_update() {
-    let mut checks = History::default();
-    let current = version("v0.1.9");
-    let next = version("v0.2.0");
-    assert!(checks.begin());
-    assert!(!checks.begin());
-    assert_eq!(checks.finish(Some(next)), cache::CHECK_INTERVAL);
-    assert_eq!(checks.available(current), Some(next));
-    assert_eq!(checks.available(next), None);
-    assert_eq!(checks.available(version("v0.3.0")), None);
-    assert!(checks.begin());
-    assert_eq!(checks.finish(None), cache::RETRY_INTERVAL);
-    assert_eq!(checks.activity, Activity::Failed);
-    assert_eq!(checks.available(current), Some(next));
-    assert!(checks.begin());
-    checks.finish(Some(current));
-    assert_eq!(checks.activity, Activity::Idle);
-    assert_eq!(checks.available(current), None);
+fn a_manual_check_waits_for_restore_and_coalesces_repeated_requests() {
+    let mut activity = Activity::Restoring;
+    assert!(!activity.begin(Trigger::Manual));
+    assert_eq!(activity, Activity::ManualQueued);
+    assert!(!activity.begin(Trigger::Manual));
+    assert!(activity.checking());
+    let queued = activity.restored().unwrap();
+    assert_eq!(queued, Trigger::Manual);
+    assert!(activity.begin(queued));
+    assert!(!activity.begin(Trigger::Manual));
+    assert!(!activity.begin(Trigger::Automatic));
+    assert!(activity.checking());
+    let mut untouched = Activity::Restoring;
+    assert_eq!(untouched.restored(), None);
+    assert_eq!(untouched, Activity::Idle);
+}
+
+#[test]
+fn only_a_failed_manual_check_requests_retry_feedback() {
+    assert_eq!(
+        Activity::finished(Trigger::Automatic, false),
+        Activity::Idle
+    );
+    let mut failed = Activity::finished(Trigger::Manual, false);
+    assert_eq!(failed, Activity::ManualFailure);
+    assert!(failed.begin(Trigger::Manual));
+    for trigger in [Trigger::Automatic, Trigger::Manual] {
+        assert_eq!(Activity::finished(trigger, true), Activity::Idle);
+    }
 }

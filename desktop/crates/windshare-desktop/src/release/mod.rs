@@ -1,14 +1,17 @@
 mod cache;
 mod github;
+mod history;
 mod version;
 mod view;
 
 use crate::{
     desktop::Desktop,
+    model::Overlay,
     preferences::{Persistence, Preference, PreferenceChoice},
 };
 use gpui::{Context, Task};
-use std::time::Duration;
+use history::{History, Status, Wake};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub use version::ReleaseVersion;
 use windshare_activation::InstallChannel;
 
@@ -66,49 +69,54 @@ impl PreferenceChoice for Automatic {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trigger {
     Automatic,
     Manual,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Activity {
-    #[default]
+    Restoring,
+    ManualQueued,
     Idle,
     Checking,
-    Failed,
+    ManualFailure,
 }
 
-#[derive(Default)]
-struct History {
-    latest: Option<ReleaseVersion>,
-    activity: Activity,
-}
-
-impl History {
-    fn begin(&mut self) -> bool {
-        if self.activity == Activity::Checking {
-            return false;
-        }
-        self.activity = Activity::Checking;
-        true
+impl Activity {
+    const fn checking(self) -> bool {
+        matches!(self, Self::ManualQueued | Self::Checking)
     }
 
-    const fn finish(&mut self, latest: Option<ReleaseVersion>) -> Duration {
-        if let Some(version) = latest {
-            self.latest = Some(version);
-            self.activity = Activity::Idle;
-            cache::CHECK_INTERVAL
-        } else {
-            // An offline retry should not take away the link to an already discovered update.
-            self.activity = Activity::Failed;
-            cache::RETRY_INTERVAL
+    const fn begin(&mut self, trigger: Trigger) -> bool {
+        match *self {
+            Self::Restoring => {
+                // A fast click must not discard the last success while disk I/O is pending.
+                if matches!(trigger, Trigger::Manual) {
+                    *self = Self::ManualQueued;
+                }
+                false
+            }
+            Self::Checking | Self::ManualQueued => false,
+            Self::Idle | Self::ManualFailure => {
+                *self = Self::Checking;
+                true
+            }
         }
     }
 
-    fn available(&self, current: ReleaseVersion) -> Option<ReleaseVersion> {
-        self.latest.filter(|latest| *latest > current)
+    const fn restored(&mut self) -> Option<Trigger> {
+        let queued = matches!(self, Self::ManualQueued);
+        *self = Self::Idle;
+        if queued { Some(Trigger::Manual) } else { None }
+    }
+
+    const fn finished(trigger: Trigger, success: bool) -> Self {
+        match (trigger, success) {
+            (Trigger::Manual, false) => Self::ManualFailure,
+            _ => Self::Idle,
+        }
     }
 }
 
@@ -121,6 +129,8 @@ pub struct Monitor {
     current: ReleaseVersion,
     automatic: Preference<Automatic>,
     history: History,
+    status: Status,
+    activity: Activity,
     wakeup: Option<Task<()>>,
 }
 
@@ -138,115 +148,153 @@ impl Updates {
             // Do not override an unreadable opt-out with the default.
             automatic.choice = Automatic::Disabled;
         }
-        let mut monitor = Monitor {
+        // The preference controls network requests, not local knowledge from a manual check.
+        cx.spawn(async move |view, cx| {
+            let history = blocking::unblock(cache::load).await;
+            let _ = view.update(cx, |desktop, cx| desktop.restore_updates(history, cx));
+        })
+        .detach();
+        Self::Active(Monitor {
             current,
             automatic,
-            history: History::default(),
+            history: History::Empty,
+            status: Status::Unknown,
+            activity: Activity::Restoring,
             wakeup: None,
-        };
-        if monitor.automatic.choice == Automatic::Enabled {
-            monitor.restore(cx);
-        }
-        Self::Active(monitor)
+        })
     }
 
-    pub fn available(&self) -> Option<ReleaseVersion> {
+    pub const fn available(&self) -> Option<ReleaseVersion> {
         match self {
             Self::Inactive(_) => None,
-            Self::Active(monitor) => monitor.history.available(monitor.current),
+            Self::Active(monitor) => monitor.status.available(),
         }
     }
 
     pub fn set_automatic(&mut self, choice: Automatic, cx: &Context<Desktop>) {
         let Self::Active(monitor) = self else { return };
         monitor.automatic.select(choice);
-        monitor.wakeup = None;
-        if choice == Automatic::Enabled && monitor.history.activity != Activity::Checking {
-            monitor.restore(cx);
+        if matches!(monitor.activity, Activity::Idle | Activity::ManualFailure) {
+            monitor.schedule(STARTUP_DELAY, cx);
         }
     }
 }
 
-impl Monitor {
-    fn restore(&mut self, cx: &Context<Desktop>) {
-        self.wakeup = Some(cx.spawn(async move |view, cx| {
-            let recent = blocking::unblock(cache::load).await;
-            let _ = view.update(cx, |desktop, cx| {
-                let Updates::Active(monitor) = &mut desktop.updates else {
-                    return;
-                };
-                let mut delay = STARTUP_DELAY;
-                if let Some(recent) = recent {
-                    delay = delay.max(recent.remaining);
-                    if let Some(latest) = recent.latest {
-                        monitor.history.latest = Some(latest);
-                        cx.notify();
-                    }
-                    tracing::debug!(
-                        event = "desktop.update_cache_used",
-                        session = std::process::id(),
-                        latest = ?recent.latest,
-                        next_check_seconds = delay.as_secs(),
-                    );
-                }
-                monitor.schedule(delay, cx);
-            });
-        }));
-    }
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
-    fn schedule(&mut self, delay: Duration, cx: &Context<Desktop>) {
-        if self.automatic.choice == Automatic::Disabled {
-            return;
-        }
-        self.wakeup = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(delay).await;
-            let _ = view.update(cx, |desktop, cx| {
-                desktop.check_updates(Trigger::Automatic, cx);
-            });
-        }));
+impl Monitor {
+    fn schedule(&mut self, minimum_delay: Duration, cx: &Context<Desktop>) {
+        let review = self.history.review(self.current, now());
+        self.status = review.status;
+        let next = review.next_wake(self.automatic.choice, minimum_delay);
+        tracing::debug!(
+            event = "desktop.update_scheduled",
+            session = std::process::id(),
+            status = ?self.status,
+            ?next
+        );
+        self.wakeup = next.map(|(delay, wake)| {
+            cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = view.update(cx, |desktop, cx| match wake {
+                    Wake::Check => desktop.check_updates(Trigger::Automatic, cx),
+                    Wake::Expire => {
+                        let Updates::Active(monitor) = &mut desktop.updates else {
+                            return;
+                        };
+                        let previous = monitor.status.available();
+                        monitor.schedule(minimum_delay.saturating_sub(delay), cx);
+                        desktop.notify_update_change(previous, cx);
+                    }
+                });
+            })
+        });
     }
 }
 
 impl Desktop {
+    fn notify_update_change(&self, previous: Option<ReleaseVersion>, cx: &mut Context<Self>) {
+        if self.updates.available() != previous
+            || self
+                .overlays
+                .iter()
+                .any(|frame| matches!(frame.content, Overlay::Help))
+        {
+            cx.notify();
+        }
+    }
+
+    fn restore_updates(&mut self, history: History, cx: &mut Context<Self>) {
+        let Updates::Active(monitor) = &mut self.updates else {
+            return;
+        };
+        monitor.history = history;
+        tracing::debug!(
+            event = "desktop.update_cache_restored",
+            session = std::process::id(),
+            ?history,
+            automatic = ?monitor.automatic.choice,
+            manual_queued = monitor.activity == Activity::ManualQueued,
+        );
+        if let Some(trigger) = monitor.activity.restored() {
+            self.check_updates(trigger, cx);
+            return;
+        }
+        monitor.schedule(STARTUP_DELAY, cx);
+        self.notify_update_change(None, cx);
+    }
+
     fn check_updates(&mut self, trigger: Trigger, cx: &mut Context<Self>) {
         let Updates::Active(monitor) = &mut self.updates else {
             return;
         };
-        if !monitor.history.begin() {
+        if !monitor.activity.begin(trigger) {
+            if monitor.activity == Activity::ManualQueued {
+                cx.notify();
+            }
             return;
         }
-        // A manual check supersedes a pending cache restore or automatic timer.
         monitor.wakeup = None;
         let current = monitor.current;
+        let history = monitor.history;
+        let previous = monitor.status.available();
+        monitor.status = history.review(current, now()).status;
         let operation = self.next_operation();
         tracing::info!(
             event = "desktop.update_check_started",
             session = std::process::id(),
             operation, ?trigger, %current
         );
-        cx.notify();
+        self.notify_update_change(previous, cx);
         cx.spawn(async move |view, cx| {
-            let result = blocking::unblock(|| {
+            let (result, history) = blocking::unblock(move || {
                 let result = github::latest();
-                cache::save(result.as_ref().ok().copied());
-                result
+                let history = history.recorded(result.as_ref().ok().copied(), now());
+                cache::save(history);
+                (result, history)
             })
             .await;
             let _ = view.update(cx, |desktop, cx| {
                 let Updates::Active(monitor) = &mut desktop.updates else {
                     return;
                 };
-                let delay = monitor.history.finish(result.as_ref().ok().copied());
+                let previous = monitor.status.available();
+                monitor.history = history;
+                monitor.activity = Activity::finished(trigger, result.is_ok());
+                monitor.schedule(Duration::ZERO, cx);
                 tracing::info!(
                     event = "desktop.update_check_finished",
                     session = std::process::id(),
                     operation, ?trigger, %current, ?result,
-                    available = monitor.history.available(current).is_some(),
+                    status = ?monitor.status,
                     automatic = ?monitor.automatic.choice,
-                    delay_seconds = delay.as_secs(),
                 );
-                monitor.schedule(delay, cx);
-                cx.notify();
+                desktop.notify_update_change(previous, cx);
             });
         })
         .detach();

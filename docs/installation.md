@@ -1,6 +1,6 @@
 # Install WindShare
 
-Official desktop builds check GitHub for updates once a day. Open **About WindShare** to check manually, turn off automatic checks, or open [GitHub Releases](https://github.com/WindShare/windshare/releases) to download a new version. Installation is manual.
+Official desktop builds check GitHub daily and retry after an hour if a check fails. Open **About WindShare** to check manually, disable automatic checks, or visit [GitHub Releases](https://github.com/WindShare/windshare/releases) to download and install an update yourself.
 
 ## Windows desktop installer
 

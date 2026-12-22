@@ -1,4 +1,4 @@
-use super::{Activity, Automatic, DesktopBuild, Monitor, Trigger, Updates, github};
+use super::{Activity, Automatic, DesktopBuild, Monitor, Status, Trigger, Updates, github};
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
@@ -9,6 +9,7 @@ use gpui::{Context, Div, prelude::*, px};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
 
 const STATUS_HEIGHT: f32 = 50.;
+const CHECK_BUTTON_WIDTH: f32 = 168.;
 const RELEASES_BUTTON_WIDTH: f32 = 172.;
 
 impl Updates {
@@ -37,11 +38,12 @@ impl Updates {
 impl Monitor {
     fn controls(&self, theme: Theme, cx: &Context<Desktop>) -> Div {
         let locale = language(cx);
-        let available = self.history.available(self.current);
-        let check_label = match self.history.activity {
-            Activity::Checking => Text::CheckingUpdates,
-            Activity::Failed => Text::Retry,
-            Activity::Idle => Text::CheckForUpdates,
+        let available = self.status.available();
+        let check_label = match self.activity {
+            Activity::ManualQueued | Activity::Checking => Text::CheckingUpdates,
+            Activity::ManualFailure if available.is_some() => Text::RetryUpdateCheck,
+            Activity::ManualFailure => Text::Retry,
+            Activity::Restoring | Activity::Idle => Text::CheckForUpdates,
         };
         let check = Button::new("check-updates", locale.text(check_label))
             .style(if available.is_some() {
@@ -50,7 +52,8 @@ impl Monitor {
                 ButtonStyle::Secondary
             })
             .compact()
-            .disabled(self.history.activity == Activity::Checking)
+            .min_width(px(CHECK_BUTTON_WIDTH))
+            .disabled(self.activity.checking())
             .on_press(cx.listener(|desktop, (), _, cx| desktop.check_updates(Trigger::Manual, cx)));
 
         // Keep the external link in its own slot even when the request finishes
@@ -72,21 +75,18 @@ impl Monitor {
 
     fn version_status(&self, theme: Theme, locale: Language) -> Div {
         let title = format!("{} {}", locale.text(Text::CurrentVersion), self.current);
-        let available = self.history.available(self.current);
-        let caption = match (self.history.activity, available) {
-            (Activity::Failed, _) => Some(
-                theme
-                    .caption(locale.text(Text::UpdateCheckFailed))
-                    .text_color(Tone::Rose.text(theme)),
-            ),
-            (_, Some(version)) => Some(
+        let caption = match (self.status, self.activity) {
+            (Status::Available(version), _) => Some(
                 theme
                     .caption(locale.update_available(version))
                     .text_color(Tone::Mint.text(theme)),
             ),
-            (Activity::Idle, None) if self.history.latest.is_some() => {
-                Some(theme.caption(locale.text(Text::UpToDate)))
-            }
+            (_, Activity::ManualFailure) => Some(
+                theme
+                    .caption(locale.text(Text::UpdateCheckFailed))
+                    .text_color(Tone::Rose.text(theme)),
+            ),
+            (Status::UpToDate, Activity::Idle) => Some(theme.caption(locale.text(Text::UpToDate))),
             _ => None,
         };
         column()

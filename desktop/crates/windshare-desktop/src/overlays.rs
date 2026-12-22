@@ -20,6 +20,7 @@ mod tests;
 pub const OVERLAY_MARGIN: f32 = 40.;
 pub const OVERLAY_PADDING: f32 = 30.;
 const DEFAULT_OVERLAY_WIDTH: f32 = 540.;
+const ABOUT_OVERLAY_WIDTH: f32 = 580.;
 
 pub struct OverlayFrame {
     pub content: Overlay,
@@ -228,7 +229,7 @@ impl Desktop {
             ),
             Overlay::Help => (
                 locale.text(Text::About).into(),
-                DEFAULT_OVERLAY_WIDTH,
+                ABOUT_OVERLAY_WIDTH,
                 self.about_dialog(theme, cx).into_any_element(),
             ),
             Overlay::ReceivePreview => (
