@@ -4,12 +4,17 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	pion "github.com/pion/webrtc/v4"
 	"github.com/windshare/windshare/connectivity/nativepeer"
+	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/pionpeer"
+	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	diag "github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session"
@@ -539,6 +544,279 @@ func TestOpenReceiverSessionForwardsTraceToDirectPath(t *testing.T) {
 		}
 		if got := records[0].Correlation().Get("lane_id").Text(); got != "31" {
 			t.Fatalf("direct_path_admitted lane_id = %q, want 31", got)
+		}
+	})
+}
+
+func collectWaveRestartRecords(stream *diag.Stream) []diag.Record {
+	stream.Close()
+	var records []diag.Record
+	for record := range stream.Records() {
+		if record.Name() == directEventWaveRestarted {
+			records = append(records, record)
+		}
+	}
+	return records
+}
+
+func TestDirectWaveRestartedTrace(t *testing.T) {
+	unsafeOutcome := runStubReceiverAttemptOutcome(t, true)
+
+	t.Run("mid-wave switch after low remaining wave budget rotates without demand drop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			sessionID := protocolsession.ProtocolSessionID{51}
+			pathID := v2signal.PeerPathID{51}
+			stream, err := diag.NewStream(16, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			native := newTestNative(t, nativepeer.Config{
+				Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+				Now:          clock.Now,
+				Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+			})
+			defer native.Close(context.Background())
+			controls := &fakePathControls{sent: make(chan []byte, 32)}
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, 6)
+			path, err := owner.Open(t.Context(), PathConfig{
+				Trace:      stream.Sink(),
+				SessionID:  sessionID,
+				PeerPathID: pathID,
+				Demand:     ContentDemand,
+				Native:     native,
+				Controls:   controls,
+				Content:    newTestLaneOwner(),
+				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+					a := newAttempt()
+					attempts <- a
+					return a, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Reach Attempt 3 with < MinimumAttemptOpportunity left in WaveBudget.
+			first := receive(t, attempts)
+			nextPathTimer(t, clock, DefaultAttemptBudget)
+			_ = first.Close()
+			b1 := nextPathTimer(t, clock, time.Second)
+			clock.advance(time.Second)
+			b1.fire(clock.Now())
+
+			second := receive(t, attempts)
+			nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second)
+			_ = second.Close()
+			b2 := nextPathTimer(t, clock, 2*time.Second, nativepeer.ControlRefresh-time.Second)
+			clock.advance(2 * time.Second)
+			b2.fire(clock.Now())
+
+			mappingWait := nextPathTimer(t, clock, MappingOpportunityDelay-3*time.Second,
+				nativepeer.ControlRefresh-time.Second, nativepeer.ControlRefresh-3*time.Second)
+			clock.advance(MappingOpportunityDelay - 3*time.Second)
+			mappingWait.fire(clock.Now())
+
+			_ = receive(t, attempts) // Attempt 3 (consumes wave.deferred)
+			nextPathTimer(t, clock, DefaultAttemptBudget,
+				nativepeer.ControlRefresh-time.Second, nativepeer.ControlRefresh-3*time.Second,
+				nativepeer.ControlRefresh-MappingOpportunityDelay)
+			// Push elapsed time past WaveBudget - MinimumAttemptOpportunity, then
+			// drain pre-switch startup controls so we only inspect post-switch traffic.
+			clock.advance(WaveBudget - MinimumAttemptOpportunity)
+			synctest.Wait()
+			for len(controls.sent) > 0 {
+				<-controls.sent
+			}
+
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				LocalNetworkChanged: true,
+				NetworkGenerationID: 2,
+			})
+			synctest.Wait()
+
+			select {
+			case <-attempts:
+			default:
+				t.Fatal("switch with low remaining wave budget did not launch replacement wave immediately")
+			}
+			_ = path.Close()
+
+			// No PeerPathDemand(HoldFor=0) should be emitted across the mid-wave switch.
+			for len(controls.sent) > 0 {
+				body := <-controls.sent
+				control, err := protocolsession.DecodePeerPathControl(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if control.Kind == protocolsession.PeerPathDemand && control.HoldFor == 0 {
+					t.Fatalf("mid-wave local switch sent spurious zero-hold demand: %+v", control)
+				}
+			}
+
+			records := collectWaveRestartRecords(stream)
+			if len(records) != 1 {
+				t.Fatalf("wave restart trace count = %d, want 1 (%+v)", len(records), records)
+			}
+			rec := records[0]
+			if rec.Payload().Get("reason").Text() != directReasonNetworkChanged ||
+				rec.Payload().Get("network_generation_id").Uint() != 2 ||
+				rec.Payload().Get("attempts").Present() {
+				t.Fatalf("wave restart payload = %+v", rec.Payload())
+			}
+			wantSession := base64.RawURLEncoding.EncodeToString(sessionID[:])
+			wantPath := base64.RawURLEncoding.EncodeToString(pathID[:])
+			if rec.Correlation().Get("protocol_session_id").Text() != wantSession ||
+				rec.Correlation().Get("peer_path_id").Text() != wantPath {
+				t.Fatalf("wave restart correlation = %+v", rec.Correlation())
+			}
+		})
+	})
+
+	t.Run("inter-wave waitNextWave wakeup emits only for local network changes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			stream, err := diag.NewStream(8, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := &Path{
+				owner:           owner,
+				key:             pathKey{session: protocolsession.ProtocolSessionID{52}, path: v2signal.PeerPathID{52}},
+				ctx:             t.Context(),
+				demand:          ContentDemand,
+				config:          PathConfig{Trace: stream.Sink(), Demand: ContentDemand},
+				wake:            make(chan struct{}, 1),
+				resourceChanges: make(chan struct{}, 1),
+			}
+
+			// RemoteNetworkChanged wakes waitNextWave without emitting a local wave restart.
+			wave := &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteNetworkChanged: true})
+			if _, stop := path.waitNextWave(wave); stop != nil {
+				t.Fatalf("remote waitNextWave stop = %+v", stop)
+			}
+
+			// LocalNetworkChanged wakes waitNextWave and emits direct_wave_restarted(gen=2).
+			wave = &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+			path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
+			if _, stop := path.waitNextWave(wave); stop != nil {
+				t.Fatalf("local waitNextWave stop = %+v", stop)
+			}
+
+			records := collectWaveRestartRecords(stream)
+			if len(records) != 1 ||
+				records[0].Payload().Get("reason").Text() != directReasonNetworkChanged ||
+				records[0].Payload().Get("network_generation_id").Uint() != 2 ||
+				records[0].Payload().Get("attempts").Present() {
+				t.Fatalf("inter-wave restart records = %+v", records)
+			}
+		})
+	})
+
+	t.Run("session-terminal attempt on replacement lease emits no wave restart", func(t *testing.T) {
+		clock := newClock()
+		sessionID := protocolsession.ProtocolSessionID{53}
+		pathID := v2signal.PeerPathID{53}
+		source := &mutableNetworkSource{
+			state: networkstate.State{
+				Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.0.2.1"), InterfaceIndex: 1}},
+			},
+		}
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(source, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+			Connect: func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
+				return nil, errors.New("capture")
+			},
+		})
+		defer native.Close(context.Background())
+
+		stream, err := diag.NewStream(8, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts := make(chan *fakeAttempt, 2)
+		path, err := owner.Open(t.Context(), PathConfig{
+			Trace:      stream.Sink(),
+			SessionID:  sessionID,
+			PeerPathID: pathID,
+			Demand:     ContentDemand,
+			Native:     native,
+			Content:    newTestLaneOwner(),
+			Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
+				if binding.AttemptSequence == 2 {
+					// Advance generation inside Start so sequence 2 installs the gen-2
+					// lease directly and immediately settles SessionTerminal.
+					source.mu.Lock()
+					source.state.ResumeSequence++
+					source.mu.Unlock()
+					native.Maintain(ctx)
+					clock.advance(time.Millisecond)
+				}
+				_, _ = native.NewPeerConnection(ctx, nativepeer.AttemptRequest{
+					ProtocolSessionID: [16]byte(sessionID), Binding: binding,
+				})
+				if binding.AttemptSequence == 2 && native.Generation([16]byte(sessionID), pathID) != 2 {
+					t.Errorf("sequence 2 generation = %d, want 2", native.Generation([16]byte(sessionID), pathID))
+				}
+				if binding.AttemptSequence == 2 {
+					a := newSelfExitingAttempt(session.LaneIdentity{}, unsafeOutcome)
+					_ = a.Close()
+					return a, nil
+				}
+				a := newAttempt()
+				attempts <- a
+				return a, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		first := receive(t, attempts)
+		nextPathTimer(t, clock, DefaultAttemptBudget)
+		_ = first.Close()
+		b1 := nextPathTimer(t, clock, time.Second)
+		clock.advance(time.Second)
+		b1.fire(clock.Now())
+
+		<-path.Done()
+		if path.Result().Scope != protocolsession.PeerFailureSessionTerminal {
+			t.Fatalf("path result = %+v, want SessionTerminal", path.Result())
+		}
+		if records := collectWaveRestartRecords(stream); len(records) != 0 {
+			t.Fatalf("session-terminal replacement emitted wave restart traces: %+v", records)
+		}
+	})
+
+	t.Run("zero session and path identities are omitted from correlation", func(t *testing.T) {
+		stream, err := diag.NewStream(4, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{config: PathConfig{Trace: stream.Sink()}}
+		path.traceDirectWaveRestarted(3)
+		records := collectWaveRestartRecords(stream)
+		if len(records) != 1 {
+			t.Fatalf("record count = %d, want 1", len(records))
+		}
+		if records[0].Correlation().Get("protocol_session_id").Present() ||
+			records[0].Correlation().Get("peer_path_id").Present() {
+			t.Fatalf("zero identities leaked into correlation: %+v", records[0].Correlation())
 		}
 	})
 }

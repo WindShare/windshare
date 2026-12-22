@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/nativepeer"
@@ -33,7 +34,7 @@ func hintFlagsOf(h connectivityHints) hintFlags {
 	return hintFlags{
 		localMapping:  h.localMapping.pending(),
 		remoteMapping: h.remoteMapping.pending(),
-		localNetwork:  h.localNetwork,
+		localNetwork:  h.localNetwork.pending(),
 		remoteNetwork: h.remoteNetwork.pending(),
 	}
 }
@@ -220,7 +221,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	native := newTestNative(t, nativepeer.Config{Monitor: networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond), Now: clock.Now, Reachability: reachability.New(reachability.Config{Now: clock.Now})})
 	defer native.Close(context.Background())
 	attempts := make(chan *fakeAttempt, 4)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, Native: native, StopAfterWave: true, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, Native: native, WavePolicy: WaveSinglePerNetwork, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 		a := newAttempt()
 		attempts <- a
 		return a, nil
@@ -414,7 +415,7 @@ func TestHandleNativeChangeTreatsRetirementAsAbsorbing(t *testing.T) {
 	if err != nil || gotControl.Kind != protocolsession.PeerPathMappingReady {
 		t.Fatalf("baseline control = (%+v, %v), want PeerPathMappingReady", gotControl, err)
 	}
-	path.clearConnectivityHints()
+	takePendingHints(path)
 
 	// Both the retiring event itself and any subsequent event after retirement
 	// must wake the path without mutating hints/generations or emitting controls.
@@ -469,4 +470,538 @@ func TestHandleNativeChangeTreatsRetirementAsAbsorbing(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetResourceActiveDeduplicatesRedundantDemandWhileResettingAdmittedDirect(t *testing.T) {
+	t.Run("steady wave avoids redundant PeerPathDemand frames while active", func(t *testing.T) {
+		clock := newClock()
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+		})
+		defer native.Close(context.Background())
+
+		controls := &fakePathControls{sent: make(chan []byte, 32)}
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts := make(chan *fakeAttempt, 4)
+		path, err := owner.Open(t.Context(), PathConfig{
+			SessionID:  protocolsession.ProtocolSessionID{41},
+			PeerPathID: v2signal.PeerPathID{41},
+			Demand:     ContentDemand,
+			Native:     native,
+			Controls:   controls,
+			Content:    newTestLaneOwner(),
+			Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+				a := newAttempt()
+				attempts <- a
+				return a, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer path.Close()
+
+		// Run Attempt 1, drain startup controls, then complete Attempt 2 + mapping wait.
+		first := receive(t, attempts)
+		nextPathTimer(t, clock, DefaultAttemptBudget)
+		// Ensure maintainResources has emitted startup PeerPathDemand(HoldFor>0).
+		for {
+			control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if control.Kind == protocolsession.PeerPathDemand && control.HoldFor > 0 {
+				break
+			}
+		}
+		for len(controls.sent) > 0 {
+			<-controls.sent
+		}
+
+		_ = first.Close()
+		b1 := nextPathTimer(t, clock, time.Second)
+		clock.advance(time.Second)
+		b1.fire(clock.Now())
+
+		second := receive(t, attempts)
+		nextPathTimer(t, clock, DefaultAttemptBudget)
+		_ = second.Close()
+		b2 := nextPathTimer(t, clock, 2*time.Second)
+		clock.advance(2 * time.Second)
+		b2.fire(clock.Now())
+
+		mappingWait := nextPathTimer(t, clock, MappingOpportunityDelay-3*time.Second)
+		clock.advance(MappingOpportunityDelay - 3*time.Second)
+		mappingWait.fire(clock.Now())
+
+		third := receive(t, attempts)
+		nextPathTimer(t, clock, DefaultAttemptBudget)
+
+		// No redundant PeerPathDemand should have been sent while resourceActive stayed true.
+		select {
+		case body := <-controls.sent:
+			control, _ := protocolsession.DecodePeerPathControl(body)
+			t.Fatalf("unexpected redundant control during active wave: %+v", control)
+		default:
+		}
+
+		// Exhausting the wave flips resourceActive true -> false and emits one zero-hold demand.
+		_ = third.Close()
+		b3 := nextPathTimer(t, clock, 3*time.Second)
+		clock.advance(3 * time.Second)
+		b3.fire(clock.Now())
+
+		control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+		if err != nil || control.Kind != protocolsession.PeerPathDemand || control.HoldFor != 0 {
+			t.Fatalf("post-wave control = (%+v, %v), want zero-hold PeerPathDemand", control, err)
+		}
+	})
+
+	t.Run("exiting admitted direct lane resets native direct=false without zero-hold demand", func(t *testing.T) {
+		admittedOutcome := runStubReceiverAttemptOutcome(t, false)
+		for idx, tc := range []struct {
+			name    string
+			trigger func(*testing.T, *Path, *supervisionLaneOwner, session.LaneIdentity)
+		}{
+			{
+				name: "local switch",
+				trigger: func(t *testing.T, path *Path, _ *supervisionLaneOwner, _ session.LaneIdentity) {
+					path.handleNativeChange(t.Context(), nativepeer.Change{
+						LocalNetworkChanged: true,
+						NetworkGenerationID: 2,
+					})
+				},
+			},
+			{
+				name: "lane lost",
+				trigger: func(_ *testing.T, _ *Path, lanes *supervisionLaneOwner, lane session.LaneIdentity) {
+					lanes.lose(lane)
+				},
+			},
+			{
+				name: "content stalled",
+				trigger: func(t *testing.T, path *Path, _ *supervisionLaneOwner, lane session.LaneIdentity) {
+					if !path.recoverContentGeneration(transferlanes.Identity(lane)) {
+						t.Fatal("recoverContentGeneration did not trigger content_stalled recovery")
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					sessionID := protocolsession.ProtocolSessionID{42, byte(idx)}
+					pathID := v2signal.PeerPathID{42, byte(idx)}
+					lanes := newSupervisionLaneOwner(t, sessionID)
+					native := newTestNative(t, nativepeer.Config{
+						Monitor:             networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+						Now:                 time.Now,
+						Reachability:        reachability.New(reachability.Config{Now: time.Now}),
+						ObservationCapacity: 32,
+					})
+					defer native.Close(context.Background())
+
+					controls := &fakePathControls{sent: make(chan []byte, 32)}
+					owner, err := newTestPeerSet(t, Config{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					attempts := make(chan *fakeAttempt, 4)
+					prepareEntered := make(chan struct{})
+					releasePrepare := make(chan struct{})
+					unblockPrepare := sync.OnceFunc(func() { close(releasePrepare) })
+					defer unblockPrepare()
+
+					prepareCalls := 0
+					lane := session.LaneIdentity{ID: 82 + uint32(idx), Epoch: 1}
+					path, err := owner.Open(t.Context(), PathConfig{
+						SessionID:  sessionID,
+						PeerPathID: pathID,
+						Demand:     ContentDemand,
+						Native:     native,
+						Controls:   controls,
+						Content:    lanes,
+						Prepare: func(ctx context.Context, _ v2signal.Binding, _ time.Duration) (PreparedStarter, error) {
+							prepareCalls++
+							if prepareCalls == 1 {
+								return PreparedStarter{
+									Close: func() {},
+									Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+										lanes.attach(lane)
+										a := newSelfExitingAttempt(lane, admittedOutcome)
+										_ = a.Close()
+										return a, nil
+									},
+								}, nil
+							}
+							if prepareCalls == 2 {
+								close(prepareEntered)
+								select {
+								case <-releasePrepare:
+								case <-ctx.Done():
+									return PreparedStarter{}, ctx.Err()
+								}
+							}
+							return PreparedStarter{
+								Close: func() {},
+								Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+									a := newAttempt()
+									attempts <- a
+									return a, nil
+								},
+							}, nil
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer path.Close()
+
+					<-path.Ready()
+					synctest.Wait()
+					path.mu.Lock()
+					path.networkGeneration = 1
+					path.mu.Unlock()
+					for len(controls.sent) > 0 {
+						<-controls.sent
+					}
+					drainDemandChanged := func() []nativepeer.LifecycleFacts {
+						var events []nativepeer.LifecycleFacts
+						for {
+							select {
+							case obs := <-native.Observations():
+								if obs.Lifecycle != nil && obs.Lifecycle.Kind == nativepeer.DemandChanged {
+									events = append(events, *obs.Lifecycle)
+								}
+							default:
+								return events
+							}
+						}
+					}
+					drainDemandChanged()
+
+					tc.trigger(t, path, lanes, lane)
+					<-prepareEntered
+					synctest.Wait()
+
+					// Before the recovery attempt reaches runWave's setResourceActive(true),
+					// exiting admitted supervision must already have flipped native direct=false
+					// while keeping mapping demand active (no Content=false or HoldFor=0 flicker).
+					if !path.mappingDemand() {
+						t.Fatal("mappingDemand() = false while recovery wave is preparing")
+					}
+					events := drainDemandChanged()
+					if len(events) != 1 || !events[0].Content || events[0].Direct {
+						t.Fatalf("DemandChanged after admitted exit = %+v, want 1 event (Content=true, Direct=false)", events)
+					}
+					sawActive := false
+					for len(controls.sent) > 0 {
+						control, err := protocolsession.DecodePeerPathControl(<-controls.sent)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if control.Kind != protocolsession.PeerPathDemand {
+							continue
+						}
+						if control.HoldFor == 0 {
+							t.Fatalf("unexpected zero-hold PeerPathDemand on admitted exit: %+v", control)
+						}
+						if control.HoldFor == nativepeer.ControlLifetime {
+							sawActive = true
+						}
+					}
+					if !sawActive {
+						t.Fatal("expected active PeerPathDemand refresh on admitted exit")
+					}
+
+					// Launching the recovery attempt must not emit a duplicate DemandChanged or PeerPathDemand.
+					unblockPrepare()
+					receive(t, attempts)
+					synctest.Wait()
+					if extra := drainDemandChanged(); len(extra) != 0 {
+						t.Fatalf("unexpected duplicate DemandChanged on recovery start: %+v", extra)
+					}
+					for len(controls.sent) > 0 {
+						control, err := protocolsession.DecodePeerPathControl(<-controls.sent)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if control.Kind == protocolsession.PeerPathDemand {
+							t.Fatalf("unexpected duplicate PeerPathDemand on recovery start: %+v", control)
+						}
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("network rotation hitting exhausted budget drops PeerPathDemand during waitForBudget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			native := newTestNative(t, nativepeer.Config{
+				Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+				Now:          time.Now,
+				Reachability: reachability.New(reachability.Config{Now: time.Now}),
+			})
+			defer native.Close(context.Background())
+
+			controls := &fakePathControls{sent: make(chan []byte, 64)}
+			owner, err := newTestPeerSet(t, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, AttemptsPerWindow+2)
+			path, err := owner.Open(t.Context(), PathConfig{
+				SessionID:  protocolsession.ProtocolSessionID{43},
+				PeerPathID: v2signal.PeerPathID{43},
+				Demand:     ContentDemand,
+				WavePolicy: WaveRetryContinuous,
+				Native:     native,
+				Controls:   controls,
+				Content:    newTestLaneOwner(),
+				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+					a := newAttempt()
+					attempts <- a
+					return a, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			drainDemands := func() []protocolsession.PeerPathControl {
+				t.Helper()
+				var demands []protocolsession.PeerPathControl
+				for len(controls.sent) > 0 {
+					control, err := protocolsession.DecodePeerPathControl(<-controls.sent)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if control.Kind == protocolsession.PeerPathDemand {
+						demands = append(demands, control)
+					}
+				}
+				return demands
+			}
+
+			// Wait for Attempt 1 and startup PeerPathDemand(HoldFor>0).
+			synctest.Wait()
+			_ = receive(t, attempts)
+			for {
+				control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if control.Kind == protocolsession.PeerPathDemand && control.HoldFor > 0 {
+					break
+				}
+			}
+			drainDemands()
+
+			// Spend the remaining shared budget via immediate local network switches;
+			// while budget remains, rotations must not emit zero-hold flicker.
+			for i := 1; i < AttemptsPerWindow; i++ {
+				path.handleNativeChange(t.Context(), nativepeer.Change{
+					LocalNetworkChanged: true,
+					NetworkGenerationID: uint64(i + 1),
+				})
+				synctest.Wait()
+				_ = receive(t, attempts)
+			}
+			assertNoZeroHoldDemand(t, controls.sent)
+
+			// One more local switch rotates into a fresh wave with an exhausted budget,
+			// which must withdraw mapping demand before sleeping in waitForBudget.
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				LocalNetworkChanged: true,
+				NetworkGenerationID: uint64(AttemptsPerWindow + 1),
+			})
+			synctest.Wait()
+			if path.mappingDemand() {
+				t.Fatal("mappingDemand() = true during waitForBudget after network rotation")
+			}
+			entryDemands := drainDemands()
+			if len(entryDemands) == 0 {
+				t.Fatal("expected zero-hold PeerPathDemand before waitForBudget sleep")
+			}
+			for _, control := range entryDemands {
+				if control.HoldFor != 0 {
+					t.Fatalf("unexpected active PeerPathDemand entering waitForBudget: %+v", control)
+				}
+			}
+
+			// Across the full ~75s refill wait (spanning two 30s ControlRefresh ticks),
+			// no attempt starts and no active PeerPathDemand renewal is sent.
+			time.Sleep(RefillWindow/AttemptsPerWindow - time.Nanosecond)
+			synctest.Wait()
+			if len(attempts) != 0 {
+				t.Fatalf("unexpected attempt started before budget refill: %d", len(attempts))
+			}
+			if path.mappingDemand() {
+				t.Fatal("mappingDemand() became true before waitForBudget completed")
+			}
+			refreshDemands := drainDemands()
+			if len(refreshDemands) == 0 {
+				t.Fatal("expected ControlRefresh zero-hold PeerPathDemand frames during waitForBudget")
+			}
+			for _, control := range refreshDemands {
+				if control.HoldFor != 0 {
+					t.Fatalf("unexpected active PeerPathDemand during waitForBudget: %+v", control)
+				}
+			}
+
+			// Once one attempt refills, recovery resumes and restores HoldFor=ControlLifetime.
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			_ = receive(t, attempts)
+			if !path.mappingDemand() {
+				t.Fatal("mappingDemand() = false after waitForBudget resumed attempt")
+			}
+			sawActive := false
+			for _, control := range drainDemands() {
+				if control.HoldFor == nativepeer.ControlLifetime {
+					sawActive = true
+				}
+			}
+			if !sawActive {
+				t.Fatal("expected active PeerPathDemand after waitForBudget resumed attempt")
+			}
+		})
+	})
+
+	t.Run("content-to-browse downgrade clears resourceActive before waveBrowseDormant", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			native := newTestNative(t, nativepeer.Config{
+				Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+				Now:          time.Now,
+				Reachability: reachability.New(reachability.Config{Now: time.Now}),
+			})
+			defer native.Close(context.Background())
+
+			controls := &fakePathControls{sent: make(chan []byte, 64)}
+			owner, err := newTestPeerSet(t, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := make(chan *fakeAttempt, 4)
+			path, err := owner.Open(t.Context(), PathConfig{
+				SessionID:  protocolsession.ProtocolSessionID{44},
+				PeerPathID: v2signal.PeerPathID{44},
+				Demand:     ContentDemand,
+				WavePolicy: WaveRetryContinuous,
+				Native:     native,
+				Controls:   controls,
+				Content:    newTestLaneOwner(),
+				Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+					a := newAttempt()
+					attempts <- a
+					return a, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			drainDemands := func() []protocolsession.PeerPathControl {
+				t.Helper()
+				var demands []protocolsession.PeerPathControl
+				for len(controls.sent) > 0 {
+					control, err := protocolsession.DecodePeerPathControl(<-controls.sent)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if control.Kind == protocolsession.PeerPathDemand {
+						demands = append(demands, control)
+					}
+				}
+				return demands
+			}
+
+			// Attempt 1 runs under ContentDemand while the wave holds w.deferred != nil.
+			synctest.Wait()
+			first := receive(t, attempts)
+			for {
+				control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if control.Kind == protocolsession.PeerPathDemand && control.HoldFor > 0 {
+					break
+				}
+			}
+			drainDemands()
+
+			// Downgrade to BrowseDemand mid-attempt, then let the attempt end so the wave
+			// releases w.deferred and parks in awaitContentDemand().
+			if err := path.SetDemand(BrowseDemand); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			_ = first.Close()
+			synctest.Wait()
+
+			path.mu.Lock()
+			activeWhileDormant := path.resourceActive
+			path.mu.Unlock()
+			if activeWhileDormant {
+				t.Fatal("path.resourceActive = true while dormant in waveBrowseDormant")
+			}
+
+			// Exhaust the remaining shared attempt budget while dormant (confirming
+			// defer w.releaseDeferred() refunded the wave's deferred reservation),
+			// then wake with ContentDemand: no premature active PeerPathDemand
+			// should flicker before budget refills.
+			drained := 0
+			for {
+				refund, _ := owner.config.Budget.reserve(time.Now(), DefaultAttemptBudget)
+				if refund == nil {
+					break
+				}
+				refund(0)
+				drained++
+			}
+			if drained != AttemptsPerWindow-1 {
+				t.Fatalf("remaining attempt budget after browse dormancy = %d, want %d", drained, AttemptsPerWindow-1)
+			}
+			drainDemands()
+
+			if err := path.SetDemand(ContentDemand); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if len(attempts) != 0 {
+				t.Fatalf("unexpected attempt started while budget exhausted: %d", len(attempts))
+			}
+			if path.mappingDemand() {
+				t.Fatal("mappingDemand() = true while waking into exhausted budget")
+			}
+			for _, control := range drainDemands() {
+				if control.HoldFor != 0 {
+					t.Fatalf("unexpected active PeerPathDemand while waking into exhausted budget: %+v", control)
+				}
+			}
+
+			// Once one attempt refills, the fresh wave starts and restores HoldFor=ControlLifetime.
+			time.Sleep(RefillWindow / AttemptsPerWindow)
+			synctest.Wait()
+			_ = receive(t, attempts)
+			if !path.mappingDemand() {
+				t.Fatal("mappingDemand() = false after budget refilled and wave resumed")
+			}
+			sawActive := false
+			for _, control := range drainDemands() {
+				if control.HoldFor == nativepeer.ControlLifetime {
+					sawActive = true
+				}
+			}
+			if !sawActive {
+				t.Fatal("expected active PeerPathDemand after wave resumed")
+			}
+		})
+	})
 }

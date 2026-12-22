@@ -7,6 +7,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/windshare/windshare/connectivity/nativepeer"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -195,5 +196,53 @@ func TestExplorationAdmittedExitDistinguishesLaneLossFromLocalStop(t *testing.T)
 				t.Fatalf("locally stopped exploration result = %+v (Err=%v), want Stopped=true Scope=\"\" Cause=nil", result, path.Err())
 			}
 		})
+	})
+}
+
+func TestExplorationDoesNotRestartOnLocalNetworkChangeUnderContinuousPolicy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		owner, err := newTestPeerSet(t, Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := owner.config.Budget.attempts
+		var starts atomic.Int32
+		started := make(chan struct{}, 1)
+		path, err := owner.Open(t.Context(), PathConfig{
+			Demand:     ContentDemand,
+			Purpose:    v2signal.ThroughputExploration,
+			WavePolicy: WaveRetryContinuous,
+			Content:    newTestLaneOwner(),
+			Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
+				starts.Add(1)
+				attempt := newAttempt()
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				return attempt, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-started
+		synctest.Wait()
+
+		path.handleNativeChange(t.Context(), nativepeer.Change{
+			LocalNetworkChanged: true,
+			NetworkGenerationID: 2,
+		})
+		<-path.Done()
+
+		if got := starts.Load(); got != 1 {
+			t.Fatalf("exploration starts after local network switch = %d, want 1", got)
+		}
+		if owner.config.Budget.attempts != before {
+			t.Fatalf("exploration modified shared budget: got %v, want %v", owner.config.Budget.attempts, before)
+		}
+		if !errors.Is(path.Err(), errNetworkGenerationReplaced) {
+			t.Fatalf("exploration err = %v, want %v", path.Err(), errNetworkGenerationReplaced)
+		}
 	})
 }

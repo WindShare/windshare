@@ -374,7 +374,7 @@ func TestRetryAdvancesIdentityAndWaveCannotTruncateICEOpportunity(t *testing.T) 
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	bindings := make(chan v2signal.Binding, 4)
 	attempts := make(chan *fakeAttempt, 4)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, StopAfterWave: true, Content: newTestLaneOwner(), Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, WavePolicy: WaveSinglePerNetwork, Content: newTestLaneOwner(), Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
 		bindings <- binding
 		a := newAttempt()
 		attempts <- a

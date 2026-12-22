@@ -43,8 +43,9 @@ type Attempt interface {
 }
 type Starter func(context.Context, v2signal.Binding) (Attempt, error)
 type PreparedStarter struct {
-	Start Starter
-	Close func()
+	Start               Starter
+	Close               func()
+	NetworkGenerationID uint64
 }
 
 // A zero queue allowance requires a synchronous capacity decision.
@@ -56,6 +57,25 @@ const (
 	BrowseDemand
 	ContentDemand
 )
+
+// WavePolicy controls how a primary direct recovery path behaves when a
+// network's recovery wave or shared budget exhausts. Optional
+// ThroughputExploration probes are governed solely by ConnectionPurpose.
+type WavePolicy uint8
+
+const (
+	// WaveRetryContinuous waits RefillWindow after an exhausted wave and
+	// restarts a fresh wave immediately on local network changes.
+	WaveRetryContinuous WavePolicy = iota
+	// WaveSinglePerNetwork stops with ErrWaveExhausted when a network's wave
+	// exhausts or budget is depleted, while still giving each replacement local
+	// network its own bounded wave (P2P-only mode).
+	WaveSinglePerNetwork
+)
+
+func (p *Path) stopsAfterWave() bool {
+	return p.config.Purpose == v2signal.ThroughputExploration || p.config.WavePolicy == WaveSinglePerNetwork
+}
 
 type Result struct {
 	Scope      protocolsession.PeerFailureRecoveryScope
@@ -107,7 +127,7 @@ type PathConfig struct {
 	Start         Starter
 	Prepare       Preparer
 	Demand        Demand
-	StopAfterWave bool
+	WavePolicy    WavePolicy
 	Content       ContentLaneOwner
 }
 
@@ -155,7 +175,7 @@ func New(config Config) (*PeerSet, error) {
 	return &PeerSet{config: config, paths: make(map[pathKey]*Path), prewarmed: make(map[protocolsession.ProtocolSessionID]bool), slots: make(map[protocolsession.ProtocolSessionID]*peerslot.Pool)}, nil
 }
 func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
-	if ctx == nil || (config.Start == nil && config.Prepare == nil) || config.Content == nil || config.Demand > ContentDemand || config.Purpose > v2signal.ThroughputExploration {
+	if ctx == nil || (config.Start == nil && config.Prepare == nil) || config.Content == nil || config.Demand > ContentDemand || config.Purpose > v2signal.ThroughputExploration || config.WavePolicy > WaveSinglePerNetwork {
 		return nil, ErrConfig
 	}
 	s.mu.Lock()
@@ -185,8 +205,9 @@ func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
 	}
 	child, cancel := context.WithCancel(ctx)
 	if config.Purpose == v2signal.ThroughputExploration {
+		// Isolate optional throughput probes from the shared recovery budget;
+		// single-attempt exit and non-restart behavior are governed by Purpose.
 		config.Budget = NewBudget(s.config.Clock.Now())
-		config.StopAfterWave = true
 	}
 	var supply *transferlanes.RouteSupply
 	if laneSet := config.Content.LaneSet(); laneSet != nil {
@@ -210,7 +231,12 @@ type hintWatermark struct {
 	settled uint64
 }
 
-func (w *hintWatermark) mark()  { w.seen++ }
+func (w *hintWatermark) mark() { w.seen++ }
+func (w *hintWatermark) markAtLeast(version uint64) {
+	if version > w.seen {
+		w.seen = version
+	}
+}
 func (w *hintWatermark) clear() { w.settled = w.seen }
 func (w *hintWatermark) settleUpTo(version uint64) {
 	if version > w.settled {
@@ -220,23 +246,26 @@ func (w *hintWatermark) settleUpTo(version uint64) {
 func (w hintWatermark) pending() bool { return w.seen > w.settled }
 
 type hintSnapshot struct {
+	localNetwork  uint64
 	localMapping  uint64
 	remoteMapping uint64
 	remoteNetwork uint64
 }
 
 // connectivityHints tracks unread connectivity notices with monotonic
-// watermarks so pre-start hints settle once a current-generation attempt
-// starts, while hints arriving during start() remain pending for retry.
+// watermarks so each notice can wake recovery once without letting stale hints
+// bypass retry backoff, MappingOpportunityDelay, or RefillWindow across
+// consecutive Prepare/Start failures. localNetwork tracks NetworkGenerationID;
+// the other watermarks track monotonic observation counts.
 type connectivityHints struct {
-	localNetwork  bool
+	localNetwork  hintWatermark
 	localMapping  hintWatermark
 	remoteMapping hintWatermark
 	remoteNetwork hintWatermark
 }
 
-func (h *connectivityHints) recordLocalNetwork() {
-	h.localNetwork = true
+func (h *connectivityHints) recordLocalNetwork(generation uint64) {
+	h.localNetwork.markAtLeast(generation)
 	// A local network switch retires prior-generation sockets and gateway
 	// leases, so any unread local mapping from the previous generation is obsolete.
 	h.localMapping.clear()
@@ -258,7 +287,7 @@ func (h *connectivityHints) recordRemoteMapping() {
 }
 
 func (h *connectivityHints) clear() {
-	h.localNetwork = false
+	h.localNetwork.clear()
 	h.localMapping.clear()
 	h.remoteMapping.clear()
 	h.remoteNetwork.clear()
@@ -266,10 +295,20 @@ func (h *connectivityHints) clear() {
 
 func (h connectivityHints) snapshot() hintSnapshot {
 	return hintSnapshot{
+		localNetwork:  h.localNetwork.seen,
 		localMapping:  h.localMapping.seen,
 		remoteMapping: h.remoteMapping.seen,
 		remoteNetwork: h.remoteNetwork.seen,
 	}
+}
+
+// settleUpTo consumes hints already observed before a failed Prepare or Start
+// attempt began, leaving newer notices arriving during the attempt pending.
+func (h *connectivityHints) settleUpTo(snapshot hintSnapshot) {
+	h.localNetwork.settleUpTo(snapshot.localNetwork)
+	h.localMapping.settleUpTo(snapshot.localMapping)
+	h.remoteMapping.settleUpTo(snapshot.remoteMapping)
+	h.remoteNetwork.settleUpTo(snapshot.remoteNetwork)
 }
 
 // settleStarted clears hints already covered by a newly started attempt.
@@ -279,7 +318,7 @@ func (h *connectivityHints) settleStarted(preStart hintSnapshot, activeGen, repl
 	if activeGen < replacedGen {
 		return
 	}
-	h.localNetwork = false
+	h.localNetwork.settleUpTo(max(activeGen, preStart.localNetwork))
 	h.localMapping.settleUpTo(preStart.localMapping)
 	h.remoteMapping.settleUpTo(preStart.remoteMapping)
 	h.remoteNetwork.settleUpTo(preStart.remoteNetwork)
@@ -290,7 +329,7 @@ func (h connectivityHints) mappingReady() bool {
 }
 
 func (h connectivityHints) networkChanged() bool {
-	return h.localNetwork || h.remoteNetwork.pending()
+	return h.localNetwork.pending() || h.remoteNetwork.pending()
 }
 
 func (h connectivityHints) any() bool {
@@ -302,8 +341,9 @@ type Path struct {
 	// networkGeneration tracks the highest observed local network generation
 	// monotonically (including installed leases and mapping notices).
 	networkGeneration uint64
-	// replacedGeneration advances only on LocalNetworkChanged so mapping
-	// notices can never trigger an active attempt or lane interruption.
+	// replacedGeneration advances only on LocalNetworkChanged or a replacement
+	// lease installed by Start; mapping notices alone cannot interrupt an
+	// attempt or rotate its wave.
 	replacedGeneration uint64
 	// activeGeneration binds the currently executing attempt/lane to its
 	// baseline local network generation for factual interruption checks.
@@ -314,10 +354,10 @@ type Path struct {
 	hints              connectivityHints
 	supply             *transferlanes.RouteSupply
 	resourceActive     bool
+	resourceDirect     bool
 	retired            bool
 	closing            bool
 	resourceChanges    chan struct{}
-	deferred           *reservedAttempt
 	owner              *PeerSet
 	config             PathConfig
 	key                pathKey

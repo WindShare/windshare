@@ -20,13 +20,13 @@ type ReceiverLaneSession interface {
 }
 
 type ReceiverConfig struct {
-	Trace         diagnostics.Sink
-	Purpose       v2signal.ConnectionPurpose
-	Factory       *v2peer.ReceiverFactory
-	Signaling     v2peer.ReceiverSignaling
-	Lanes         ReceiverLaneSession
-	Demand        Demand
-	StopAfterWave bool
+	Trace      diagnostics.Sink
+	Purpose    v2signal.ConnectionPurpose
+	Factory    *v2peer.ReceiverFactory
+	Signaling  v2peer.ReceiverSignaling
+	Lanes      ReceiverLaneSession
+	Demand     Demand
+	WavePolicy WavePolicy
 }
 
 func receiverSessionID(lanes v2peer.ReceiverLaneSession) protocolsession.ProtocolSessionID {
@@ -47,16 +47,12 @@ func (owner *PeerSet) openDirect(ctx context.Context, receiver ReceiverConfig) (
 	if session, ok := receiver.Lanes.(PeerPathControlSender); ok {
 		controls = session
 	}
-	pathConfig := PathConfig{Trace: receiver.Trace, Purpose: receiver.Purpose, SessionID: sessionID, Demand: receiver.Demand, StopAfterWave: receiver.StopAfterWave,
+	pathConfig := PathConfig{Trace: receiver.Trace, Purpose: receiver.Purpose, SessionID: sessionID, Demand: receiver.Demand, WavePolicy: receiver.WavePolicy,
 		Native: receiver.Factory.NativeConnectivity(), Controls: controls, Content: receiver.Lanes,
 		attemptBudget: receiver.Factory.AttemptBudget(nativepeer.PermitLifetime),
 		Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
 			return receiver.Factory.StartBinding(ctx, receiver.Signaling, receiver.Lanes, binding)
 		},
-	}
-	if receiver.Purpose == v2signal.ThroughputExploration {
-		pathConfig.Budget = NewBudget(owner.config.Clock.Now())
-		pathConfig.StopAfterWave = true
 	}
 	if receiver.Factory.NativeConnectivity() != nil {
 		pathConfig.Prepare = receiver.prepare
@@ -69,7 +65,11 @@ func (receiver ReceiverConfig) prepare(ctx context.Context, binding v2signal.Bin
 	if err != nil {
 		return PreparedStarter{}, err
 	}
-	return PreparedStarter{Close: prepared.Close, Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
-		return receiver.Factory.StartPreparedBinding(ctx, receiver.Signaling, receiver.Lanes, binding, prepared)
-	}}, nil
+	return PreparedStarter{
+		Close:               prepared.Close,
+		NetworkGenerationID: prepared.NetworkGenerationID(),
+		Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
+			return receiver.Factory.StartPreparedBinding(ctx, receiver.Signaling, receiver.Lanes, binding, prepared)
+		},
+	}, nil
 }

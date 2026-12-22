@@ -20,6 +20,9 @@ func (p *Path) maintainResources(ctx context.Context, done chan<- struct{}) {
 	p.mu.Lock()
 	admitted := p.lane.ID != 0
 	mapping := p.demand == ContentDemand && p.resourceActive
+	if admitted {
+		p.resourceDirect = true
+	}
 	p.mu.Unlock()
 	changes, err := native.SetDemand([16]byte(p.key.session), p.key.path, mapping, admitted)
 	p.nativeMu.Unlock()
@@ -60,32 +63,45 @@ func (p *Path) sendControl(ctx context.Context, kind protocolsession.PeerPathCon
 		_ = p.config.Controls.SendPeerPathControl(ctx, body)
 	}
 }
-func (p *Path) resourceDemand(direct bool) uint64 {
+func (p *Path) advanceNetworkGeneration(generation uint64) {
+	p.mu.Lock()
+	if !p.retired && generation > p.networkGeneration {
+		p.networkGeneration = generation
+	}
+	p.mu.Unlock()
+}
+
+func (p *Path) observeLeaseGeneration() uint64 {
 	if p.config.Native == nil {
 		return 0
+	}
+	// Native.Generation reports the currently installed lease generation, which
+	// lags behind Native.NetworkGeneration after a local network switch until
+	// the next attempt activates a new lease; keep networkGeneration monotonic.
+	generation := p.config.Native.Generation([16]byte(p.key.session), p.key.path)
+	if generation > 0 {
+		p.advanceNetworkGeneration(generation)
+	}
+	return generation
+}
+
+func (p *Path) resourceDemand(direct bool) {
+	if p.config.Native == nil {
+		return
 	}
 	p.nativeMu.Lock()
 	defer p.nativeMu.Unlock()
 	p.mu.Lock()
 	admitted := direct || p.lane.ID != 0
 	mapping := p.demand == ContentDemand && p.resourceActive
+	if admitted {
+		p.resourceDirect = true
+	}
 	p.mu.Unlock()
 	if admitted {
 		p.config.Native.SetAdmitted([16]byte(p.key.session), p.key.path, true)
 	}
 	_, _ = p.config.Native.SetDemand([16]byte(p.key.session), p.key.path, mapping, admitted)
-	// Native.Generation reports the currently installed lease generation, which
-	// lags behind Native.NetworkGeneration after a local network switch until
-	// the next attempt activates a new lease; keep networkGeneration monotonic.
-	generation := p.config.Native.Generation([16]byte(p.key.session), p.key.path)
-	if generation > 0 {
-		p.mu.Lock()
-		if generation > p.networkGeneration {
-			p.networkGeneration = generation
-		}
-		p.mu.Unlock()
-	}
-	return generation
 }
 
 var errNetworkGenerationReplaced = errors.New("network generation replaced")
@@ -102,10 +118,34 @@ func (p *Path) hasMappingHint() bool {
 	return p.hints.mappingReady()
 }
 
-func (p *Path) clearConnectivityHints() {
+func (p *Path) snapshotHints() hintSnapshot {
 	p.mu.Lock()
-	p.hints.clear()
+	defer p.mu.Unlock()
+	return p.hints.snapshot()
+}
+
+func (p *Path) settleFailedAttemptHints(preHints hintSnapshot, attemptGen uint64) {
+	p.mu.Lock()
+	// Never settle hints if a newer local network generation superseded this
+	// attempt; that newer generation has not had its own attempt yet.
+	if attemptGen >= p.replacedGeneration {
+		p.hints.settleUpTo(preHints)
+	}
 	p.mu.Unlock()
+}
+
+func (p *Path) recordReplacementLocked(generation uint64) {
+	p.hints.recordLocalNetwork(generation)
+	p.replacedGeneration = generation
+}
+
+// recordStartedReplacementLocked advances replacedGeneration when Start
+// installs a newer local lease before LocalNetworkChanged arrives, without
+// synthesizing an unsettled localNetwork hint for an attempt already on it.
+func (p *Path) recordStartedReplacementLocked(startGeneration, activeGen uint64) {
+	if startGeneration != 0 && activeGen > startGeneration && activeGen > p.replacedGeneration && !p.retired {
+		p.replacedGeneration = activeGen
+	}
 }
 
 func (p *Path) mappingDemand() bool {
@@ -113,10 +153,19 @@ func (p *Path) mappingDemand() bool {
 	defer p.mu.Unlock()
 	return p.demand == ContentDemand && p.resourceActive
 }
+
+// setResourceActive reconciles native demand and relay PeerPathDemand controls
+// only when active mapping demand changes or when leaving an admitted direct
+// lane (which must flip native direct=false even while mapping stays active).
 func (p *Path) setResourceActive(active bool) {
 	p.mu.Lock()
+	changed := p.resourceActive != active || p.resourceDirect
 	p.resourceActive = active
+	p.resourceDirect = false
 	p.mu.Unlock()
+	if !changed {
+		return
+	}
 	p.resourceDemand(false)
 	p.signalResourceChange()
 }
@@ -160,8 +209,7 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 		return
 	}
 	if change.LocalNetworkChanged && change.NetworkGenerationID > p.networkGeneration {
-		p.hints.recordLocalNetwork()
-		p.replacedGeneration = change.NetworkGenerationID
+		p.recordReplacementLocked(change.NetworkGenerationID)
 	}
 	if change.NetworkGenerationID > p.networkGeneration {
 		p.networkGeneration = change.NetworkGenerationID

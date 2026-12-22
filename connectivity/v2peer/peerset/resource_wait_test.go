@@ -15,32 +15,36 @@ import (
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	diag "github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
 func TestResourceDeferralsPreserveNegotiationAllowanceButNotWaveDeadline(t *testing.T) {
 	clock := newClock()
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
-	path := &Path{owner: owner, slot: testPeerSlot(t), ctx: t.Context(), key: pathKey{path: v2signal.PeerPathID{1}}, config: PathConfig{StopAfterWave: true}, demand: ContentDemand, wake: make(chan struct{}, 1), resourceChanges: make(chan struct{}, 1)}
-	wave := recoveryWave{started: clock.Now()}
+	path := &Path{owner: owner, slot: testPeerSlot(t), ctx: t.Context(), key: pathKey{path: v2signal.PeerPathID{1}}, config: PathConfig{WavePolicy: WaveSinglePerNetwork}, demand: ContentDemand, wake: make(chan struct{}, 1), resourceChanges: make(chan struct{}, 1)}
+	wave := &peerWave{path: path, started: clock.Now()}
 	started := wave.started
 	for range AttemptsPerWave + 1 {
-		opportunity, stop := path.prepareOpportunity(&wave)
-		if stop != nil || opportunity == nil {
-			t.Fatal("busy peer exhausted negotiation allowance", stop)
+		opportunity, outcome := wave.prepareOpportunity()
+		if outcome != nil || opportunity == nil {
+			t.Fatal("busy peer exhausted negotiation allowance", outcome)
 		}
 		wave.attempts++
 		wave.opportunities++
 		opportunity.refund(0)
-		settled := make(chan *Result, 1)
+		settled := make(chan *waveOutcome, 1)
 		go func() {
-			settled <- path.afterAttempt(&wave, Result{Scope: protocolsession.PeerFailureResourceDeferred}, attemptStarted)
+			settled <- wave.afterAttempt(attemptExecution{
+				result:   Result{Scope: protocolsession.PeerFailureResourceDeferred},
+				progress: attemptStarted,
+			})
 		}()
 		timer := nextTimer(t, clock, ResourceRetryDelay)
 		clock.advance(ResourceRetryDelay)
 		timer.fire(clock.Now())
-		if stop := receive(t, settled); stop != nil {
-			t.Fatal(stop)
+		if outcome := receive(t, settled); outcome != nil {
+			t.Fatal(outcome)
 		}
 		if wave.attempts != 0 || wave.started != started {
 			t.Fatal("deferral reset wave or spent ICE", wave)
@@ -56,7 +60,7 @@ func TestResourceDeferralsPreserveNegotiationAllowanceButNotWaveDeadline(t *test
 	if !wave.exhausted(clock.Now(), path.minimumOpportunity()) {
 		t.Fatal("busy peer removed deadline")
 	}
-	if stop := path.nextWave(&wave); stop == nil || stop.Cause != ErrWaveExhausted {
+	if _, stop := path.waitNextWave(wave); stop == nil || stop.Cause != ErrWaveExhausted {
 		t.Fatal(stop)
 	}
 }
@@ -66,15 +70,18 @@ func TestResourceRetryRemainsCancelable(t *testing.T) {
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	ctx, cancel := context.WithCancel(t.Context())
 	path := &Path{owner: owner, slot: testPeerSlot(t), ctx: ctx, demand: ContentDemand, wake: make(chan struct{}, 1), resourceChanges: make(chan struct{}, 1)}
-	wave := recoveryWave{started: clock.Now(), attempts: 1, opportunities: 1}
-	done := make(chan *Result, 1)
+	wave := &peerWave{path: path, started: clock.Now(), attempts: 1, opportunities: 1}
+	done := make(chan *waveOutcome, 1)
 	go func() {
-		done <- path.afterAttempt(&wave, Result{Scope: protocolsession.PeerFailureResourceDeferred}, attemptStarted)
+		done <- wave.afterAttempt(attemptExecution{
+			result:   Result{Scope: protocolsession.PeerFailureResourceDeferred},
+			progress: attemptStarted,
+		})
 	}()
 	nextTimer(t, clock, time.Second)
 	cancel()
-	if stop := receive(t, done); stop == nil || !stop.Stopped {
-		t.Fatal(stop)
+	if outcome := receive(t, done); outcome == nil || outcome.kind != waveStopped || !outcome.result.Stopped {
+		t.Fatal(outcome)
 	}
 }
 
@@ -125,16 +132,19 @@ func TestNextWaveDiscardsStaleMappingNotice(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := &Path{owner: owner, ctx: t.Context(), demand: ContentDemand, wake: make(chan struct{}, 1), resourceChanges: make(chan struct{}, 1)}
-		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		wave := &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
 		done := make(chan *Result, 1)
-		go func() { done <- path.nextWave(&wave) }()
+		go func() {
+			_, stop := path.waitNextWave(wave)
+			done <- stop
+		}()
 		refill := nextTimer(t, clock, RefillWindow)
 		path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
 		synctest.Wait()
 		clock.advance(RefillWindow)
 		refill.fire(clock.Now())
 		if stop := receive(t, done); stop != nil {
-			t.Fatalf("nextWave stopped unexpectedly: %+v", stop)
+			t.Fatalf("waitNextWave stopped unexpectedly: %+v", stop)
 		}
 		if hints := pendingHints(path); hints.any() {
 			t.Fatalf("stale hints survived RefillWindow into fresh wave: %+v", hints)
@@ -178,51 +188,59 @@ func TestRemoteNetworkChangeWakesNextWaveWithoutBypassingBudget(t *testing.T) {
 			t.Fatalf("budget wait hint state = %+v, want remoteNetwork only", hints)
 		}
 
-		// MappingReady still cannot break nextWave, while RemoteNetworkChanged wakes it
+		// MappingReady still cannot break waitNextWave, while RemoteNetworkChanged wakes it
 		// and clears both pending hints before the fresh wave starts.
-		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
-		nextDone := make(chan *Result, 1)
-		go func() { nextDone <- path.nextWave(&wave) }()
+		wave := &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		type nextResult struct {
+			wave *peerWave
+			stop *Result
+		}
+		nextDone := make(chan nextResult, 1)
+		go func() {
+			next, stop := path.waitNextWave(wave)
+			nextDone <- nextResult{wave: next, stop: stop}
+		}()
 		nextTimer(t, clock, RefillWindow)
 		path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
 		synctest.Wait()
 		select {
-		case stop := <-nextDone:
-			t.Fatalf("mapping notice broke nextWave sleep: %+v", stop)
+		case got := <-nextDone:
+			t.Fatalf("mapping notice broke waitNextWave sleep: %+v", got.stop)
 		default:
 		}
 		clock.advance(5 * time.Second)
 		path.handleNativeChange(t.Context(), remoteChange)
-		if stop := receive(t, nextDone); stop != nil {
-			t.Fatalf("nextWave stopped unexpectedly: %+v", stop)
+		gotNext := receive(t, nextDone)
+		if gotNext.stop != nil {
+			t.Fatalf("waitNextWave stopped unexpectedly: %+v", gotNext.stop)
 		}
 		if path.hasConnectivityHint() {
-			t.Fatal("nextWave wake leaked stale connectivity hint")
+			t.Fatal("waitNextWave wake leaked stale connectivity hint")
 		}
 		if result, _, _, interrupted := path.activeInterruption(); interrupted {
-			t.Fatalf("nextWave wake left unexpected active interruption: %+v", result)
+			t.Fatalf("waitNextWave wake left unexpected active interruption: %+v", result)
 		}
-		if wave.attempts != 0 || wave.started != clock.Now() {
-			t.Fatalf("nextWave did not start a fresh wave: %+v", wave)
+		if gotNext.wave == nil || gotNext.wave.attempts != 0 || gotNext.wave.started != clock.Now() {
+			t.Fatalf("waitNextWave did not start a fresh wave: %+v", gotNext.wave)
 		}
 
 		// A RemoteNetworkChanged received during the final attempt or backoff drains
-		// p.wake before nextWave; entering nextWave must consume it instead of sleeping RefillWindow.
+		// p.wake before waitNextWave; entering waitNextWave must consume it instead of sleeping RefillWindow.
 		path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
 		path.handleNativeChange(t.Context(), remoteChange)
 		<-path.wake
-		wave = recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		wave = &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
 		clock.advance(time.Second)
-		if stop := path.nextWave(&wave); stop != nil {
-			t.Fatalf("pre-pending remote network change did not wake nextWave: %+v", stop)
+		if _, stop := path.waitNextWave(wave); stop != nil {
+			t.Fatalf("pre-pending remote network change did not wake waitNextWave: %+v", stop)
 		}
 		select {
 		case timer := <-clock.timers:
-			t.Fatalf("nextWave armed %s timer despite pending remote network change", timer.duration)
+			t.Fatalf("waitNextWave armed %s timer despite pending remote network change", timer.duration)
 		default:
 		}
 		if path.hasConnectivityHint() {
-			t.Fatal("nextWave leaked stale hints after immediate remote-network wake")
+			t.Fatal("waitNextWave leaked stale hints after immediate remote-network wake")
 		}
 
 		// Within a wave, RemoteNetworkChanged still shortens connectivity waits.
@@ -324,14 +342,14 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 		path.handleNativeChange(t.Context(), <-changes)
 		<-path.wake
 
-		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		wave := &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
 		clock.advance(time.Second)
-		if stop := path.nextWave(&wave); stop != nil {
-			t.Fatalf("coalesced remote network change did not wake nextWave: %+v", stop)
+		if _, stop := path.waitNextWave(wave); stop != nil {
+			t.Fatalf("coalesced remote network change did not wake waitNextWave: %+v", stop)
 		}
 		select {
 		case timer := <-clock.timers:
-			t.Fatalf("nextWave armed %s timer after coalesced remote network change", timer.duration)
+			t.Fatalf("waitNextWave armed %s timer after coalesced remote network change", timer.duration)
 		default:
 		}
 		select {
@@ -391,14 +409,14 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 		path.handleNativeChange(t.Context(), <-changes)
 		<-path.wake
 
-		wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+		wave := &peerWave{path: path, started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
 		clock.advance(time.Second)
-		if stop := path.nextWave(&wave); stop != nil {
-			t.Fatalf("coalesced remote network change + local mapping did not wake nextWave: %+v", stop)
+		if _, stop := path.waitNextWave(wave); stop != nil {
+			t.Fatalf("coalesced remote network change + local mapping did not wake waitNextWave: %+v", stop)
 		}
 		select {
 		case timer := <-clock.timers:
-			t.Fatalf("nextWave armed %s timer despite pending remote network change", timer.duration)
+			t.Fatalf("waitNextWave armed %s timer despite pending remote network change", timer.duration)
 		default:
 		}
 		control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
@@ -539,7 +557,7 @@ func TestInFlightConnectivityHintWakesAfterAttemptWithoutBackoff(t *testing.T) {
 		})
 	})
 
-	t.Run("remote network change during final wave attempt skips backoff and nextWave sleep", func(t *testing.T) {
+	t.Run("remote network change during final wave attempt skips backoff and waitNextWave sleep", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clock := newClock()
 			owner, err := newTestPeerSet(t, Config{Clock: clock})
@@ -627,4 +645,130 @@ func TestInFlightConnectivityHintWakesAfterAttemptWithoutBackoff(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestWaitNextWaveLocalNetworkCommitPoint(t *testing.T) {
+	t.Run("WaveSinglePerNetwork restarts on local network change arriving before commit lock", func(t *testing.T) {
+		clock := newClock()
+		stream, err := diag.NewStream(8, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{
+			owner:             owner,
+			key:               pathKey{session: protocolsession.ProtocolSessionID{91}, path: v2signal.PeerPathID{91}},
+			ctx:               t.Context(),
+			demand:            ContentDemand,
+			networkGeneration: 1,
+			config: PathConfig{
+				Trace:      stream.Sink(),
+				Demand:     ContentDemand,
+				WavePolicy: WaveSinglePerNetwork,
+			},
+			wake:            make(chan struct{}, 1),
+			resourceChanges: make(chan struct{}, 1),
+		}
+		wave := &peerWave{path: path, started: clock.Now(), generation: 1, attempts: AttemptsPerWave, opportunities: AttemptsPerWave, hasStarted: true}
+		path.handleNativeChange(t.Context(), nativepeer.Change{
+			LocalNetworkChanged: true,
+			NetworkGenerationID: 2,
+			RemoteMappingReady:  true,
+		})
+
+		next, stop := path.waitNextWave(wave)
+		if stop != nil || next == nil {
+			t.Fatalf("waitNextWave = (%+v, %+v), want fresh wave without stop", next, stop)
+		}
+		if next.generation != 2 || next.attempts != 0 || next.opportunities != 0 {
+			t.Fatalf("next wave = %+v, want fresh gen-2 wave", next)
+		}
+		if hints := pendingHints(path); hints.any() {
+			t.Fatalf("fresh wave retained prior-wave hints: %+v", hints)
+		}
+		records := collectWaveRestartRecords(stream)
+		if len(records) != 1 || records[0].Payload().Get("network_generation_id").Uint() != 2 {
+			t.Fatalf("wave restart records = %+v, want single gen-2 restart", records)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		demand    Demand
+		purpose   v2signal.ConnectionPurpose
+		policy    WavePolicy
+		changes   []nativepeer.Change
+		wantScope protocolsession.PeerFailureRecoveryScope
+		wantCause error
+	}{
+		{
+			name:      "WaveSinglePerNetwork still stops on RemoteNetworkChanged only",
+			demand:    ContentDemand,
+			policy:    WaveSinglePerNetwork,
+			changes:   []nativepeer.Change{{RemoteNetworkChanged: true}},
+			wantCause: ErrWaveExhausted,
+		},
+		{
+			name:      "BrowseDemand never restarts on LocalNetworkChanged",
+			demand:    BrowseDemand,
+			policy:    WaveRetryContinuous,
+			changes:   []nativepeer.Change{{LocalNetworkChanged: true, NetworkGenerationID: 2}},
+			wantCause: ErrWaveExhausted,
+		},
+		{
+			name:      "ThroughputExploration never restarts on LocalNetworkChanged",
+			demand:    ContentDemand,
+			purpose:   v2signal.ThroughputExploration,
+			policy:    WaveRetryContinuous,
+			changes:   []nativepeer.Change{{LocalNetworkChanged: true, NetworkGenerationID: 2}},
+			wantCause: ErrWaveExhausted,
+		},
+		{
+			name:   "Retired outranks prior LocalNetworkChanged",
+			demand: ContentDemand,
+			policy: WaveSinglePerNetwork,
+			changes: []nativepeer.Change{
+				{LocalNetworkChanged: true, NetworkGenerationID: 2},
+				{Retired: true},
+			},
+			wantScope: protocolsession.PeerFailurePathTerminal,
+			wantCause: ErrPathTerminal,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := &Path{
+				owner:             owner,
+				ctx:               t.Context(),
+				demand:            tc.demand,
+				networkGeneration: 1,
+				config: PathConfig{
+					Demand:     tc.demand,
+					Purpose:    tc.purpose,
+					WavePolicy: tc.policy,
+				},
+				wake:            make(chan struct{}, 1),
+				resourceChanges: make(chan struct{}, 1),
+			}
+			wave := &peerWave{path: path, started: clock.Now(), generation: 1, attempts: AttemptsPerWave, opportunities: AttemptsPerWave, hasStarted: true}
+			for _, change := range tc.changes {
+				path.handleNativeChange(t.Context(), change)
+			}
+
+			next, stop := path.waitNextWave(wave)
+			if next != nil || stop == nil {
+				t.Fatalf("waitNextWave = (%+v, %+v), want stop", next, stop)
+			}
+			if stop.Stopped || stop.Scope != tc.wantScope || !errors.Is(stop.Cause, tc.wantCause) {
+				t.Fatalf("stop = %+v, want {Stopped:false Scope:%v Cause:%v}", *stop, tc.wantScope, tc.wantCause)
+			}
+		})
+	}
 }

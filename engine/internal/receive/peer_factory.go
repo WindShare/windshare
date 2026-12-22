@@ -2,10 +2,11 @@ package receive
 
 import (
 	"github.com/windshare/windshare/connectivity/nativepeer"
+	"github.com/windshare/windshare/connectivity/v2peer/peerset"
 	"github.com/windshare/windshare/engine/internal/nativeconnectivity"
 )
 
-func (a *runner) newReceiverPeerStarter(observation getObservation, localStop *receiverLocalStop, stopAfterWave bool, options ...receiverPeerOptions) (receiverPeerStarter, error) {
+func (a *runner) newReceiverPeerStarter(observation getObservation, localStop *receiverLocalStop, wavePolicy peerset.WavePolicy, options ...receiverPeerOptions) (receiverPeerStarter, error) {
 	if a.receiverPeerFactory != nil {
 		starter, err := a.receiverPeerFactory()
 		if err == nil {
@@ -23,7 +24,7 @@ func (a *runner) newReceiverPeerStarter(observation getObservation, localStop *r
 	if err != nil {
 		return nil, err
 	}
-	adapter := receiverPeerFactoryAdapter{trace: a.control.Diagnostics, factory: factory, stopAfterWave: stopAfterWave}
+	adapter := receiverPeerFactoryAdapter{trace: a.control.Diagnostics, factory: factory, wavePolicy: wavePolicy}
 	observation.registerReceiverFactory(adapter, localStop)
 	return adapter, nil
 }

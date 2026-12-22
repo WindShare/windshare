@@ -743,10 +743,10 @@ func TestPathAdmissionDoesNotCancelAttemptContextWhenDeadlineRacesDone(t *testin
 			var attemptCtx context.Context
 			var attempt *selfExitingAttempt
 			path, err := owner.Open(t.Context(), PathConfig{
-				SessionID:     sessionID,
-				Demand:        ContentDemand,
-				StopAfterWave: true,
-				Content:       lanes,
+				SessionID:  sessionID,
+				Demand:     ContentDemand,
+				WavePolicy: WaveSinglePerNetwork,
+				Content:    lanes,
 				Start: func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
 					attemptCtx = ctx
 					lanes.attach(lane)
