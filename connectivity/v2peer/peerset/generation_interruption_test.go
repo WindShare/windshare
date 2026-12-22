@@ -221,6 +221,7 @@ func TestStartWindowLocalNetworkChange(t *testing.T) {
 func TestRecoverContentGenerationGuards(t *testing.T) {
 	lane := session.LaneIdentity{ID: 71, Epoch: 1}
 	laneDone := make(chan struct{})
+	native := newTestNative(t, nativepeer.Config{ObservationCapacity: 8})
 	path := &Path{
 		ctx:               t.Context(),
 		demand:            ContentDemand,
@@ -228,10 +229,15 @@ func TestRecoverContentGenerationGuards(t *testing.T) {
 		activeGeneration:  1,
 		lane:              lane,
 		laneDone:          laneDone,
+		config:            PathConfig{Native: native},
 		wake:              make(chan struct{}, 1),
 	}
 	if !path.recoverContentGeneration(transferlanes.Identity(lane)) {
 		t.Fatal("first recoverContentGeneration did not trigger recovery")
+	}
+	event := receive(t, native.Observations())
+	if event.Lifecycle == nil || event.Lifecycle.Kind != nativepeer.ContentRecoveryRequested {
+		t.Fatalf("first recoverContentGeneration observation = %+v, want %q", event.Lifecycle, nativepeer.ContentRecoveryRequested)
 	}
 	if path.recoverContentGeneration(transferlanes.Identity(lane)) {
 		t.Fatal("duplicate recoverContentGeneration triggered twice for the same lane")
@@ -256,5 +262,35 @@ func TestRecoverContentGenerationGuards(t *testing.T) {
 	if !interrupted || !errors.Is(result.Cause, errNetworkGenerationReplaced) || reason != directReasonNetworkChanged {
 		t.Fatalf("activeInterruption = (%+v, %q, %v), want errNetworkGenerationReplaced/%q",
 			result, reason, interrupted, directReasonNetworkChanged)
+	}
+
+	// Path retirement is absorbing and must suppress content-stall recovery and
+	// its observation even before supervision clears laneDone.
+	retiredPath := &Path{
+		ctx:               t.Context(),
+		demand:            ContentDemand,
+		networkGeneration: 1,
+		activeGeneration:  1,
+		lane:              lane,
+		laneDone:          laneDone,
+		config:            PathConfig{Native: native},
+		wake:              make(chan struct{}, 1),
+	}
+	retiredPath.handleNativeChange(t.Context(), nativepeer.Change{Retired: true})
+	if retiredPath.recoverContentGeneration(transferlanes.Identity(lane)) {
+		t.Fatal("recoverContentGeneration accepted retired path")
+	}
+	if retiredPath.contentRestartLane != (session.LaneIdentity{}) {
+		t.Fatalf("retired path recorded contentRestartLane = %+v, want zero", retiredPath.contentRestartLane)
+	}
+	select {
+	case unexpected := <-native.Observations():
+		t.Fatalf("suppressed recoverContentGeneration emitted observation: %+v", unexpected)
+	default:
+	}
+	result, reason, _, interrupted = retiredPath.activeInterruption()
+	if !interrupted || result.Scope != protocolsession.PeerFailurePathTerminal || !errors.Is(result.Cause, ErrPathTerminal) || reason != directReasonPathRetired {
+		t.Fatalf("activeInterruption = (%+v, %q, %v), want PathTerminal/ErrPathTerminal/%q",
+			result, reason, interrupted, directReasonPathRetired)
 	}
 }
