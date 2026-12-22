@@ -175,9 +175,9 @@ export class PeerRecoverySupervisor {
     this.#activeWave?.notice(notice)
     if (notice !== 'network-changed' || this.#purpose === 'throughput') return
     if (this.#task !== undefined) this.#rearm.markPendingNetworkRearm()
-    else if (this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted') {
-      this.#scheduleWave('network-change', true)
-    }
+    else if (this.#state.kind === 'quiescent' || (this.#state.kind === 'session-exhausted' &&
+      WaveBudget.sessionExhaustion(this.#budget, this.#policy, this.#activity.now()) === undefined)
+    ) this.#scheduleWave('network-change', true)
   }
 
   /** Browsing owns one bounded opportunity, and content takes over that same attempt. */

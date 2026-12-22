@@ -1078,6 +1078,40 @@ describe('network-change wave rearm', () => {
     activation.close()
     await supervisor.close()
   })
+
+  it('keeps the session-exhausted refill timer intact on network-changed when budget is still exhausted', async () => {
+    let unavailable = 0
+    const budget = new PeerAttemptBudget(1, 360_000, 60_000)
+    expect(budget.takeAttempt(0)).toBe(true)
+    const clock = new ManualClock()
+    const { supervisor, attempts, events } = fixture([admitted()], {
+      budget,
+      clock,
+      onUnavailable: () => { unavailable += 1 },
+    })
+    const activation = supervisor.activate()
+    expect(supervisor.state).toEqual({ kind: 'session-exhausted', reason: 'session-attempt-budget' })
+    expect(unavailable).toBe(1)
+    expect(events.filter((event) => event.stage === 'session-budget-exhausted')).toHaveLength(1)
+
+    // Advance to 10s before refill (< 30s minimum rearm delay); network-changed must not postpone it.
+    await clock.advance(50_000)
+    supervisor.pathChanged('network-changed')
+    await turn()
+    expect(supervisor.state).toEqual({ kind: 'session-exhausted', reason: 'session-attempt-budget' })
+    expect(attempts.contexts).toHaveLength(0)
+    expect(unavailable).toBe(1)
+    expect(events.filter((event) => event.stage === 'session-budget-exhausted')).toHaveLength(1)
+
+    // Original 60s refill timer fires on schedule at t = 60_000ms.
+    await clock.advance(10_000)
+    await turn()
+    await supervisor.join()
+    expect(attempts.contexts).toHaveLength(1)
+    expect(supervisor.state.kind).toBe('admitted')
+    activation.close()
+    await supervisor.close()
+  })
 })
 
 it('authenticated path notices cannot reset the current wave attempt count', async () => {
