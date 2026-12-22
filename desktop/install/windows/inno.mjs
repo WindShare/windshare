@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { payloadBinaries } from './build/payload.mjs';
-import { firewallCommand } from './firewall/command.mjs';
+import { firewallCommands, firewallExit } from './firewall/command.mjs';
 import { packagedAppUserModelId } from './metadata.mjs';
 
 const installerSources = fileURLToPath(new URL('.', import.meta.url));
@@ -44,7 +44,10 @@ function windowsEnvironment(architecture) {
     classesKey: 'Software\\Classes',
     programs: '{autoprograms}',
     desktop: '{autodesktop}',
-    firewall: { command: firewallCommand(), silent: 'WizardSilent()' },
+    firewall: {
+      ...firewallCommands(), silent: 'WizardSilent()', uninstallSilent: 'UninstallSilent()',
+      confirmRemoval: 'ConfirmFirewallRemoval()',
+    },
   };
 }
 
@@ -210,10 +213,15 @@ ${runEntries.join('\n')}
 #define InstallerVersion "${config.version}"
 #define InstallerMode "${config.payloadKind}"
 #define FirewallSilent "${assertInnoSafe(environment.firewall.silent, 'firewall interaction')}"
+#define FirewallUninstallSilent "${assertInnoSafe(environment.firewall.uninstallSilent, 'firewall uninstall interaction')}"
+#define FirewallConfirmRemoval "${assertInnoSafe(environment.firewall.confirmRemoval, 'firewall removal consent')}"
 #define InstallChannel "${config.channel}"
 const
   DesktopAppId = '{#DesktopId}';
-  FirewallCommand = '${assertInnoSafe(environment.firewall.command, 'firewall command')}';
+  FirewallAddCommand = '${assertInnoSafe(environment.firewall.add, 'add firewall rules')}';
+  FirewallRemoveCommand = '${assertInnoSafe(environment.firewall.remove, 'remove firewall rules')}';
+  FirewallUnchangedExit = ${firewallExit.unchanged};
+  FirewallPartialExit = ${firewallExit.partial};
   PackageVersion = '{#InstallerVersion}';
   PackageMode = '{#InstallerMode}';
   PackageDigest = '${payloadDigest(payload, readPayload)}';

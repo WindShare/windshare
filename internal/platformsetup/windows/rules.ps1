@@ -3,8 +3,10 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ownedGroup = 'WindShare installation'
 $resultCode = 0
+$changed = $false
 $detail = ''
 try {
+    if ($RuleAction -notin 'add-missing', 'restore', 'remove') { throw 'Unknown firewall operation.' }
     $path = [IO.Path]::GetFullPath($Executable)
     $hasher = [Security.Cryptography.SHA256]::Create()
     try { $digest = $hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($path.ToLowerInvariant())) }
@@ -35,12 +37,16 @@ try {
     }
     foreach ($plan in $plans) {
         $owned = @($existing | Where-Object { $_.Name -ieq $plan.Name })
-        # An existing rule can include deliberate restrictions. Only an explicit
-        # removal may delete it, even when adding the other protocol fails.
-        if ($Remove) {
-            if ($owned.Count -gt 0) { $owned | Remove-NetFirewallRule -ErrorAction Stop }
-        } elseif ($owned.Count -eq 0) {
+        # Desktop preserves local edits. Explicit repair recreates the definition
+        # because updating a rule in place can retain stale port and address filters.
+        if ($owned.Count -gt 0) {
+            if ($RuleAction -eq 'add-missing') { continue }
+            $owned | Remove-NetFirewallRule -ErrorAction Stop
+            $changed = $true
+        }
+        if ($RuleAction -ne 'remove') {
             New-NetFirewallRule @plan -ErrorAction Stop | Out-Null
+            $changed = $true
         }
     }
 } catch {
@@ -49,7 +55,7 @@ try {
     }
     $detail = $_.Exception.Message
 }
-$result = @{ Code = $resultCode; Detail = $detail } | ConvertTo-Json -Compress
+$result = @{ Code = $resultCode; Changed = $changed; Detail = $detail } | ConvertTo-Json -Compress
 # The elevated writer reports through a parent-owned pipe, never a privileged
 # write to a caller-controlled file path. Preferences stay in the ordinary process.
 if (Test-Path variable:ResultPipe) {

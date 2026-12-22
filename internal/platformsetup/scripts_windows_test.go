@@ -11,77 +11,72 @@ import (
 // These subprocess tests shadow every firewall command. They exercise the shipped
 // scripts and PowerShell's actual quoting/JSON behavior without changing host policy.
 func TestWindowsOwnedRuleWriter(t *testing.T) {
-	for _, scenario := range []string{"new", "existing", "missing-tcp", "remove", "conflict", "failure", "read-error"} {
-		t.Run(scenario, func(t *testing.T) {
+	const executable = `C:\Wind's ‘$app’\wind.exe`
+	for _, test := range []struct {
+		scenario  string
+		action    RuleAction
+		code      int
+		mutations string
+	}{
+		{"new", AddMissingRules, 0, "+UDP +TCP"},
+		{"existing", AddMissingRules, 0, ""},
+		{"missing-tcp", AddMissingRules, 0, "+TCP"},
+		{"restore", RestoreRules, 0, "-UDP +UDP -TCP +TCP"},
+		{"remove", RemoveRules, 0, "-UDP -TCP"},
+		{"conflict", RestoreRules, 10, ""},
+		{"failure", AddMissingRules, 1, ""},
+		{"partial", AddMissingRules, 1, "+UDP"},
+		{"read-error", AddMissingRules, 1, ""},
+	} {
+		t.Run(test.scenario, func(t *testing.T) {
 			log := filepath.Join(t.TempDir(), "calls.jsonl")
-			prefix := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = " + quotePowerShell(scenario) + "\n" + fakeRuleCommands
-			action := EnsureRules
-			if scenario == "remove" {
-				action = RemoveRules
-			}
-			output, runErr := runPowerShell(t.Context(), prefix+ruleScript(`C:\Wind's $app\wind.exe`, action))
+			prefix := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = " + quotePowerShell(test.scenario) + "\n" + fakeRuleCommands
+			output, runErr := runPowerShell(t.Context(), prefix+ruleScript(executable, test.action))
 			var result struct {
-				Code   int
-				Detail string
+				Code    int
+				Changed *bool
+				Detail  string
 			}
 			if err := json.Unmarshal(output, &result); err != nil {
 				t.Fatal(string(output), err, runErr)
 			}
-			calls, err := os.ReadFile(log)
-			if err != nil && !os.IsNotExist(err) {
-				t.Fatal(err)
-			}
-			if scenario == "conflict" {
-				if result.Code != 10 || len(calls) != 0 {
-					t.Fatal(result, string(calls))
-				}
-				return
-			}
-			if scenario == "failure" || scenario == "read-error" {
-				if result.Code == 0 || result.Detail == "" || len(calls) != 0 {
-					t.Fatal(result, string(calls))
-				}
-				return
-			}
-			if runErr != nil || result.Code != 0 {
+			if result.Code != test.code || (runErr != nil) != (test.code != 0) || (test.code != 0 && result.Detail == "") {
 				t.Fatal(result, runErr)
 			}
-			created, removed := 0, 0
-			for line := range strings.SplitSeq(strings.TrimSpace(string(calls)), "\n") {
-				if line == "" {
-					continue
-				}
-				var call struct{ Action, Name, Program, Protocol, Profile, Group, Direction, Enabled, Operation string }
-				if err := json.Unmarshal([]byte(line), &call); err != nil {
-					t.Fatal(err)
-				}
-				if call.Operation == "remove" {
-					removed++
-					continue
-				}
-				if scenario == "missing-tcp" && call.Protocol != "TCP" {
-					t.Fatal(call)
-				}
-				created++
-				if call.Program != `C:\Wind's $app\wind.exe` || call.Action != "Allow" || call.Profile != "Any" || call.Group != "WindShare installation" || call.Direction != "Inbound" || call.Enabled != "True" ||
-					(call.Protocol != "UDP" && call.Protocol != "TCP") {
-					t.Fatal(call)
-				}
-			}
-			wantCreated, wantRemoved := 0, 0
-			switch scenario {
-			case "new":
-				wantCreated = 2
-			case "missing-tcp":
-				wantCreated = 1
-			case "remove":
-				wantRemoved = 2
-			}
-			if created != wantCreated || removed != wantRemoved {
-				t.Fatal(created, removed, string(calls))
+			got := recordedMutations(t, log, executable)
+			if got != test.mutations || result.Changed == nil || *result.Changed != (got != "") {
+				t.Fatalf("mutations %q, want %q, receipt %s", got, test.mutations, output)
 			}
 		})
 	}
+}
+
+func recordedMutations(t *testing.T, log, executable string) string {
+	t.Helper()
+	calls, err := os.ReadFile(log)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	var mutations []string
+	for line := range strings.SplitSeq(strings.TrimPrefix(string(calls), "\ufeff"), "\n") {
+		if line == "" {
+			continue
+		}
+		var call struct{ Action, Name, Program, Protocol, Profile, Group, Direction, Enabled, Operation string }
+		if err := json.Unmarshal([]byte(line), &call); err != nil {
+			t.Fatal(err)
+		}
+		if call.Operation == "remove" {
+			mutations = append(mutations, "-"+call.Protocol)
+			continue
+		}
+		if call.Program != executable || call.Action != "Allow" || call.Profile != "Any" ||
+			call.Group != "WindShare installation" || call.Direction != "Inbound" || call.Enabled != "True" {
+			t.Fatal(call)
+		}
+		mutations = append(mutations, "+"+call.Protocol)
+	}
+	return strings.Join(mutations, " ")
 }
 
 const fakeRuleCommands = `
@@ -92,11 +87,11 @@ function Get-NetFirewallRule {
     [CmdletBinding()] param($PolicyStore, [string[]]$Name)
     if ($PolicyStore -ne 'PersistentStore' -or $Name.Count -ne 2) { throw 'Unexpected rule store.' }
     if ($Scenario -eq 'read-error') { Write-Error 'Policy unavailable.'; return }
-    if ($Scenario -eq 'new') { return }
+    if ($Scenario -in 'new','partial') { return }
     foreach ($plan in $plans) {
         if ($plan.Name -notin $Name) { throw 'Missing rule identity.' }
         if ($Scenario -in 'missing-tcp','failure' -and $plan.Protocol -eq 'TCP') { continue }
-        [pscustomobject]@{ Name = $plan.Name; Profile = 'Private'; Group = $(if ($Scenario -eq 'conflict') { 'other owner' } else { $ownedGroup }) }
+        [pscustomobject]@{ Name = $plan.Name; Protocol = $plan.Protocol; Enabled = 'False'; Profile = 'Private'; Group = $(if ($Scenario -eq 'conflict' -and $plan.Protocol -eq 'TCP') { 'other owner' } else { $ownedGroup }) }
     }
 }
 function Get-NetFirewallApplicationFilter {
@@ -105,14 +100,14 @@ function Get-NetFirewallApplicationFilter {
 }
 function Remove-NetFirewallRule {
     [CmdletBinding()] param([Parameter(ValueFromPipeline)]$Rule)
-    process { @{ Operation = 'remove'; Name = $Rule.Name } | ConvertTo-Json -Compress | Add-Content -LiteralPath $CallLog }
+    process { @{ Operation = 'remove'; Protocol = $Rule.Protocol } | ConvertTo-Json -Compress | Add-Content -Encoding UTF8 -LiteralPath $CallLog }
 }
 function New-NetFirewallRule {
     [CmdletBinding()] param($Name, $DisplayName, $Group, $Program, $Direction, $Action, $Protocol, $Profile, $Enabled, $PolicyStore)
-    if ($Scenario -eq 'failure') { throw 'Injected rule write failure.' }
+    if ($Scenario -in 'failure','partial' -and $Protocol -eq 'TCP') { throw 'Injected rule write failure.' }
     @{ Operation = 'create'; Name = $Name; Group = $Group; Program = $Program; Direction = $Direction;
         Action = $Action; Protocol = $Protocol; Profile = $Profile; Enabled = $Enabled } |
-        ConvertTo-Json -Compress | Add-Content -LiteralPath $CallLog
+        ConvertTo-Json -Compress | Add-Content -Encoding UTF8 -LiteralPath $CallLog
 }
 `
 

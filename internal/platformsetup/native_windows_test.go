@@ -24,17 +24,20 @@ func TestWindowsAdapterSeparatesElevationAndRuleOutcomes(t *testing.T) {
 		runErr         error
 		want           OperationState
 	}{
-		{"unattended standard user", false, false, EnsureRules, "", nil, PermissionRequired},
-		{"unattended administrator", true, false, EnsureRules, `{"Code":0}`, nil, RulesApplied},
-		{"interactive standard user", false, true, EnsureRules, `{"Code":0}`, nil, RulesApplied},
-		{"UAC cancel", false, true, EnsureRules, `{"Code":1223}`, nil, AuthorizationDeclined},
-		{"access denied", true, false, EnsureRules, `{"Code":5}`, errors.New("exit 5"), PermissionRequired},
-		{"ownership conflict", true, false, EnsureRules, `{"Code":10}`, errors.New("exit 10"), OperationFailed},
-		{"writer failure", true, false, EnsureRules, `{"Code":1,"Detail":"policy denied"}`, errors.New("exit 1"), OperationFailed},
-		{"remove", true, false, RemoveRules, `{"Code":0}`, nil, RulesRemoved},
-		{"bad response", true, false, EnsureRules, `bad json`, nil, OperationFailed},
-		{"missing result", true, false, EnsureRules, `{}`, nil, OperationFailed},
-		{"failed process with success output", true, false, EnsureRules, `{"Code":0}`, errors.New("process failure"), OperationFailed},
+		{"unattended standard user", false, false, RestoreRules, "", nil, PermissionRequired},
+		{"unattended administrator", true, false, RestoreRules, `{"Code":0,"Changed":true}`, nil, RulesApplied},
+		{"interactive standard user", false, true, RestoreRules, `{"Code":0,"Changed":true}`, nil, RulesApplied},
+		{"UAC cancel", false, true, RestoreRules, `{"Code":1223}`, nil, AuthorizationDeclined},
+		{"access denied", true, false, RestoreRules, `{"Code":5}`, errors.New("exit 5"), PermissionRequired},
+		{"ownership conflict", true, false, RestoreRules, `{"Code":10}`, errors.New("exit 10"), OperationFailed},
+		{"writer failure", true, false, RestoreRules, `{"Code":1,"Detail":"policy denied"}`, errors.New("exit 1"), OperationFailed},
+		{"remove", true, false, RemoveRules, `{"Code":0,"Changed":true}`, nil, RulesRemoved},
+		{"no changes", true, false, AddMissingRules, `{"Code":0,"Changed":false}`, nil, RulesUnchanged},
+		{"partial", true, false, RestoreRules, `{"Code":1,"Changed":true,"Detail":"write failed"}`, errors.New("exit 1"), RulesPartial},
+		{"missing change result", true, false, RestoreRules, `{"Code":0}`, nil, OperationFailed},
+		{"bad response", true, false, RestoreRules, `bad json`, nil, OperationFailed},
+		{"missing result", true, false, RestoreRules, `{}`, nil, OperationFailed},
+		{"failed process with success output", true, false, RestoreRules, `{"Code":0,"Changed":true}`, errors.New("process failure"), OperationFailed},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			runs := 0
@@ -58,13 +61,13 @@ func TestWindowsAdapterSeparatesElevationAndRuleOutcomes(t *testing.T) {
 	platform := nativePlatform()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if got := platform.Apply(ctx, executable, EnsureRules, true); got.State != OperationFailed {
+	if got := platform.Apply(ctx, executable, RestoreRules, true); got.State != OperationFailed {
 		t.Fatal(got)
 	}
 	if got := platform.Apply(t.Context(), executable, RuleAction(255), false); got.State != OperationFailed {
 		t.Fatal(got)
 	}
-	if got := platform.Apply(t.Context(), "missing.exe", EnsureRules, false); got.State != OperationFailed {
+	if got := platform.Apply(t.Context(), "missing.exe", RestoreRules, false); got.State != OperationFailed {
 		t.Fatal(got)
 	}
 }
@@ -122,7 +125,7 @@ func TestElevatedResultPipePreservesRuleFailureDetails(t *testing.T) {
     [Diagnostics.Process]::Start($Info)
 }`
 	log := filepath.Join(t.TempDir(), "calls.jsonl")
-	child := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = 'failure'\n" + fakeRuleCommands + ruleScript(`C:\wind.exe`, EnsureRules)
+	child := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = 'failure'\n" + fakeRuleCommands + ruleScript(`C:\wind.exe`, AddMissingRules)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	output, err := runPowerShell(ctx, elevatedRuleScript(child)+launcher)
@@ -131,6 +134,25 @@ func TestElevatedResultPipePreservesRuleFailureDetails(t *testing.T) {
 		Detail string
 	}
 	if err != nil || json.Unmarshal(output, &result) != nil || result.Code != 1 || result.Detail != "Injected rule write failure." {
+		t.Fatal(string(output), err)
+	}
+}
+
+func TestElevationReportsEarlyWriterExit(t *testing.T) {
+	// A lost result must fail even if the writer happened to exit successfully.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const launch = ` -StartWriter {
+    param($Info)
+    $Info.Verb = 'open'
+    [Diagnostics.Process]::Start($Info)
+}`
+	output, err := runPowerShell(ctx, elevatedRuleScript("exit 0")+launch)
+	var result struct {
+		Code   int
+		Detail string
+	}
+	if err != nil || json.Unmarshal(output, &result) != nil || result.Code == 0 || !strings.Contains(result.Detail, "exit 0") {
 		t.Fatal(string(output), err)
 	}
 }

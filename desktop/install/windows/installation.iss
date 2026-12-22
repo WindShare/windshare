@@ -34,6 +34,19 @@ begin
   end;
 end;
 
+function NeverPublished(const Directory: TDirectoryRecord): Boolean;
+var
+  History: String;
+begin
+  // A failed first activation leaves an uninstall entry solely for cleanup.
+  // A missing selector alone cannot erase a previous successful publication.
+  Result := (Directory.Ownership = owUnregistered) or
+    ((Directory.Root <> '') and RegQueryStringValue(HKCU, UninstallKey, PublishedValue, History) and
+    (History = NoPublication) and
+    (GetFileAttributesW(AddBackslash(Directory.Root) + 'windshare-active') = INVALID_ATTRIBUTES) and
+    MissingPath(DLLGetLastError));
+end;
+
 procedure InspectPublication;
 var
   Selected: String;
@@ -46,7 +59,7 @@ begin
   PublicationHistory := NoPublication;
   Publication := pubNever;
   InstalledVersion := 'none';
-  if Existing.Ownership = owUnregistered then
+  if NeverPublished(Existing) then
     Exit;
   RegQueryStringValue(HKCU, UninstallKey, 'DisplayVersion', PreviousDisplayVersion);
   // Only the live selector can authorize launching or rolling back to code.
@@ -80,9 +93,6 @@ begin
       InstalledVersion := GenerationVersion(PublicationHistory);
       Exit;
     end;
-    if (PublicationHistory = NoPublication) and (GetFileAttributesW(ActiveFile) = INVALID_ATTRIBUTES) and
-      MissingPath(DLLGetLastError) then
-      Exit;
   end;
   Publication := pubUnknown;
   PublicationHistory := 'unknown';

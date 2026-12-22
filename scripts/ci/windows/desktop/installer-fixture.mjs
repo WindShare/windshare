@@ -102,7 +102,7 @@ function stageProbe(staging, identity, clsid) {
 
 export function fixture(t, {
   nativeArchitecture = process.arch,
-  firewall = Buffer.from('exit 1', 'utf16le').toString('base64'),
+  firewall,
 } = {}) {
   const compiler = findInnoCompiler();
   assert.ok(compiler);
@@ -113,6 +113,7 @@ export function fixture(t, {
   const clsid = randomUUID();
   // Setup runs on the test machine. The simulated native processor and packaged
   // DLL architecture still drive the real Explorer eligibility and recovery logic.
+  const disabled = Buffer.from('exit 1', 'utf16le').toString('base64');
   const environment = {
     setupArchitecture: process.arch,
     nativeArchitecture,
@@ -121,10 +122,16 @@ export function fixture(t, {
     desktop: join(root, 'Desktop'),
     // Only fixture executables have a headless interactive mode. Production
     // always consults WizardSilent() and has no command-line override.
-    firewall: { command: firewall, silent: "WizardSilent() and (ExpandConstant('{param:PROBEINTERACTIVE|0}') <> '1')" },
+    firewall: {
+      ...(firewall ?? { add: disabled, remove: disabled }),
+      silent: "WizardSilent() and (ExpandConstant('{param:PROBEINTERACTIVE|0}') <> '1')",
+      uninstallSilent: "UninstallSilent() and (ExpandConstant('{param:PROBEINTERACTIVE|0}') <> '1')",
+      confirmRemoval: "ExpandConstant('{param:PROBEREMOVE|0}') = '1'",
+    },
   };
   const registry = 'HKCU\\' + environment.classesKey;
   const shortcutKey = registry + '.Shortcuts';
+  const firewallKey = registry + '.Firewall';
   const attemptKey = registry + '.Setup';
   const uninstallKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + identity + '}_is1';
   const serverKey = registry + '\\CLSID\\{' + clsid + '}\\InprocServer32';
@@ -187,7 +194,7 @@ export function fixture(t, {
       assertMenuUnregistered();
       assert.equal(spawnSync('reg.exe', ['query', shortcutKey, '/reg:64'], quiet).status, 1);
     } finally {
-      for (const key of [registry, shortcutKey, attemptKey, uninstallKey]) {
+      for (const key of [registry, shortcutKey, firewallKey, attemptKey, uninstallKey]) {
         spawnSync('reg.exe', ['delete', key, '/f', '/reg:64'], quiet);
       }
       // The uninstaller's temporary child finishes deleting its own log after the parent exits.
@@ -232,7 +239,7 @@ export function fixture(t, {
 
   return {
     root, app, build, dir, problem, identity, name, install, log, pending, selector, serverKey, state, uninstall,
-    attemptKey, uninstallKey, assertDesktopTask,
+    attemptKey, uninstallKey, firewallKey, assertDesktopTask,
     startShortcut, desktopShortcut, assertMenuRegistered, assertMenuUnregistered, verbKey,
     verifyLinks: (...paths) => assertLaunchers(app, name, paths),
   };

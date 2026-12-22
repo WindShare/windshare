@@ -36,7 +36,6 @@ end;
 
 procedure ShowInstallOptions;
 var
-  Directory: TDirectoryRecord;
   Delta: Integer;
 begin
   // Returning from the location picker must preserve both choices. Inno can
@@ -47,8 +46,7 @@ begin
     InitializeDesktopTask(TaskSpecified(DesktopTask));
     if not TaskSpecified(FirewallTask) then
     begin
-      Directory := InspectDirectory;
-      if Directory.Ownership = owUnregistered then
+      if NeverPublished(InspectDirectory) then
         WizardSelectTasks(FirewallTask)
       else
         WizardSelectTasks('!' + FirewallTask);
@@ -90,11 +88,14 @@ begin
   if WizardSilent() then
     Exit;
   Notice := IntegrationNotice;
-  if FirewallOutcome = foFailed then
+  if FirewallOutcome in [foPartial, foFailed] then
   begin
     if Notice <> '' then
       Notice := Notice + #13#10#13#10;
-    Notice := Notice + CustomMessage('FirewallWarning');
+    if FirewallOutcome = foPartial then
+      Notice := Notice + CustomMessage('FirewallPartial')
+    else
+      Notice := Notice + CustomMessage('FirewallWarning');
   end;
   Caption := WizardForm.FinishedLabel.Caption;
   if (Notice = '') or (Pos(Notice, Caption) > 0) then

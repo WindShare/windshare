@@ -16,9 +16,9 @@ func TestSetupClassifiesUnsupportedExecutable(t *testing.T) {
 		want   OperationState
 		action RuleAction
 	}{
-		{"ensure unsupported", ErrUnsupported, OperationUnsupported, EnsureRules},
+		{"restore unsupported", ErrUnsupported, OperationUnsupported, RestoreRules},
 		{"remove unsupported", ErrUnsupported, OperationUnsupported, RemoveRules},
-		{"ensure other failure", errors.New("path vanished"), OperationFailed, EnsureRules},
+		{"restore other failure", errors.New("path vanished"), OperationFailed, RestoreRules},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -57,7 +57,7 @@ func TestSetupOnUnsupportedPlatformMatchesCheckVocabulary(t *testing.T) {
 	service := New()
 	// A saved skip choice legitimately takes precedence over platform support at startup.
 	service.Preferences = FilePreferences{Path: filepath.Join(t.TempDir(), PreferenceFileName)}
-	operation, report := service.Setup(t.Context(), EnsureRules, true)
+	operation, report := service.Setup(t.Context(), RestoreRules, true)
 	if operation.State != OperationUnsupported {
 		t.Fatalf("New().Setup state=%q detail=%q, want unsupported", operation.State, operation.Detail)
 	}

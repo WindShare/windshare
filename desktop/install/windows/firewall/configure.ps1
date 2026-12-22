@@ -4,17 +4,24 @@ $ErrorActionPreference = 'Stop'
 # Setup passes the published directory as the process working directory. A path
 # can contain PowerShell metacharacters and smart quotes, even inside literals.
 $launcher = [IO.Path]::Combine([Environment]::CurrentDirectory, 'windshare.exe')
-if (-not [IO.File]::Exists($launcher)) { exit 2 }
+if ($RuleAction -eq 'add-missing' -and -not [IO.File]::Exists($launcher)) { exit 2 }
 Set-Location -LiteralPath $PSHOME
 [Environment]::CurrentDirectory = $PSHOME
 $encodedPath = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launcher))
 $RulesScript = @"
 `$Executable = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$encodedPath'))
-`$Remove = `$false
+`$RuleAction = '$RuleAction'
 ${function:Write-WindShareRules}
 "@
 
 # The CLI consumes JSON. Setup needs the writer's exit code, including UAC cancellation.
 $result = Invoke-WindShareElevation -RulesScript $RulesScript | ConvertFrom-Json
 if ($null -eq $result.Code) { exit 1 }
+# Inno receives a single exit status. Preserve the difference between a no-op,
+# an ordinary failure, and a failure after a persistent change.
+if ($result.Code -eq 0) {
+    if ($result.Changed) { exit 0 }
+    exit $unchangedExit
+}
+if ($result.PSObject.Properties['Changed'] -and $result.Changed) { exit $partialExit }
 exit $result.Code

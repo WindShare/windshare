@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Stop'
 $pipe = $null
 $process = $null
 $connection = $null
+$exited = $null
 $writerTimeoutMilliseconds = 30000
 $resultTimeoutMilliseconds = 5000
 $pipeBufferBytes = 4096
@@ -38,7 +39,15 @@ try {
     $info.Arguments = "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded"
     $process = & $StartWriter $info
     if ($null -eq $process) { throw 'The firewall rule writer did not start.' }
-    if (-not $connection.AsyncWaitHandle.WaitOne($writerTimeoutMilliseconds)) { throw 'Timed out waiting for the firewall rule writer.' }
+    # A child can fail before it opens the pipe. Borrow its handle so Process
+    # retains ownership, and prefer a delivered result when both are signalled.
+    $exited = [Threading.ManualResetEvent]::new($false)
+    $exited.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($process.Handle, $false)
+    $ready = [Threading.WaitHandle]::WaitAny(@($connection.AsyncWaitHandle, $exited), $writerTimeoutMilliseconds)
+    if ($ready -eq [Threading.WaitHandle]::WaitTimeout) { throw 'Timed out waiting for the firewall rule writer.' }
+    if ($ready -eq 1 -and -not $connection.IsCompleted) {
+        throw "Firewall rule writer exited before reporting a result (exit $($process.ExitCode))."
+    }
     $pipe.EndWaitForConnection($connection)
     $reader = [IO.StreamReader]::new($pipe, [Text.UTF8Encoding]::new($false))
     try {
@@ -58,6 +67,7 @@ try {
     }
     @{ Code = $code; Detail = $_.Exception.Message } | ConvertTo-Json -Compress
 } finally {
+    if ($null -ne $exited) { $exited.Dispose() }
     if ($null -ne $process) { $process.Dispose() }
     if ($null -ne $pipe) { $pipe.Dispose() }
     if ($null -ne $connection) { $connection.AsyncWaitHandle.Dispose() }

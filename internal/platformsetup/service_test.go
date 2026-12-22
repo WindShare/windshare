@@ -81,8 +81,8 @@ func TestDoctorAlwaysInspectsDespiteInstallationHistory(t *testing.T) {
 	}
 }
 
-func TestSetupPersistsOnlySuccessfulWritesAndAlwaysRechecks(t *testing.T) {
-	for _, state := range []OperationState{RulesApplied, AuthorizationDeclined, PermissionRequired, OperationFailed, RulesRemoved} {
+func TestSetupPersistsOnlyCompletedOperationsAndAlwaysRechecks(t *testing.T) {
+	for _, state := range []OperationState{RulesApplied, RulesUnchanged, RulesPartial, AuthorizationDeclined, PermissionRequired, OperationFailed} {
 		t.Run(string(state), func(t *testing.T) {
 			store := FilePreferences{Path: filepath.Join(t.TempDir(), PreferenceFileName)}
 			if err := store.Save(Preference{Choice: Skip}); err != nil {
@@ -91,19 +91,19 @@ func TestSetupPersistsOnlySuccessfulWritesAndAlwaysRechecks(t *testing.T) {
 			reads := 0
 			service := Service{Preferences: store, Executable: func() (string, error) { return "wind.exe", nil }, Platform: fakePlatform{
 				apply: func(_ context.Context, path string, action RuleAction, elevation bool) Operation {
-					if path != "wind.exe" || action != EnsureRules || !elevation {
+					if path != "wind.exe" || action != RestoreRules || !elevation {
 						t.Fatal("incorrect write scope")
 					}
 					return Operation{State: state}
 				},
 				inspect: func(context.Context, string) (Snapshot, error) { reads++; return defaultSnapshot(), nil },
 			}}
-			operation, report := service.Setup(t.Context(), EnsureRules, true)
+			operation, report := service.Setup(t.Context(), RestoreRules, true)
 			if operation.State != state || reads != 1 || !report.SuggestSetup() {
 				t.Fatal(operation, report, reads)
 			}
 			want := Preference{Choice: Skip}
-			if state == RulesApplied {
+			if state == RulesApplied || state == RulesUnchanged {
 				want = Preference{Choice: Configure, Executable: "wind.exe"}
 			}
 			if report.Preference != want {
@@ -114,18 +114,25 @@ func TestSetupPersistsOnlySuccessfulWritesAndAlwaysRechecks(t *testing.T) {
 }
 
 func TestRemoveForgetsOnlyMatchingInstallation(t *testing.T) {
+	for _, state := range []OperationState{RulesRemoved, RulesUnchanged, RulesPartial} {
+		t.Run(string(state), func(t *testing.T) { checkRemovalPreference(t, state) })
+	}
+}
+
+func checkRemovalPreference(t *testing.T, state OperationState) {
+	t.Helper()
 	for _, preference := range []Preference{{Choice: Configure, Executable: "WIND.exe"}, {Choice: Configure, Executable: "other.exe"}, {Choice: Skip}} {
 		store := FilePreferences{Path: filepath.Join(t.TempDir(), PreferenceFileName)}
 		if err := store.Save(preference); err != nil {
 			t.Fatal(err)
 		}
 		service := Service{Preferences: store, Executable: func() (string, error) { return "wind.exe", nil }, Platform: fakePlatform{
-			apply:   func(context.Context, string, RuleAction, bool) Operation { return Operation{State: RulesRemoved} },
+			apply:   func(context.Context, string, RuleAction, bool) Operation { return Operation{State: state} },
 			inspect: func(context.Context, string) (Snapshot, error) { return defaultSnapshot(), nil },
 		}}
 		_, report := service.Setup(t.Context(), RemoveRules, false)
 		want := preference
-		if preference.Executable == "WIND.exe" {
+		if preference.Executable == "WIND.exe" && state != RulesPartial {
 			want = Preference{}
 		}
 		if report.Preference != want {

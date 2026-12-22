@@ -33,6 +33,23 @@ func elevatedRuleScript(script string) string {
 }
 
 func ruleScript(executable string, action RuleAction) string {
-	return "$Executable = " + quotePowerShell(executable) + "\n$Remove = " +
-		map[bool]string{true: "$true", false: "$false"}[action == RemoveRules] + "\n" + rulesScript
+	var operation string
+	switch action {
+	case AddMissingRules:
+		operation = "add-missing"
+	case RestoreRules:
+		operation = "restore"
+	case RemoveRules:
+		operation = "remove"
+	default:
+		return ""
+	}
+	return executableBinding(executable) + "$RuleAction = '" + operation + "'\n" + rulesScript
+}
+
+// A path can contain typographic quotes that PowerShell parses as delimiters.
+// Inspection and mutation must both use the exact same path.
+func executableBinding(executable string) string {
+	return "$Executable = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" +
+		encodePowerShell(executable) + "'))\n"
 }

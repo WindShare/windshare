@@ -13,7 +13,8 @@ var ErrUnsupported = errors.New("network setup is unsupported on this platform")
 type RuleAction uint8
 
 const (
-	EnsureRules RuleAction = iota
+	AddMissingRules RuleAction = iota + 1
+	RestoreRules
 	RemoveRules
 )
 
@@ -22,6 +23,8 @@ type OperationState string
 const (
 	RulesApplied          OperationState = "applied"
 	RulesRemoved          OperationState = "removed"
+	RulesUnchanged        OperationState = "unchanged"
+	RulesPartial          OperationState = "partial"
 	AuthorizationDeclined OperationState = "authorization-declined"
 	PermissionRequired    OperationState = "permission-required"
 	OperationFailed       OperationState = "failed"
@@ -34,7 +37,7 @@ type Operation struct {
 }
 
 func (operation Operation) Succeeded() bool {
-	return operation.State == RulesApplied || operation.State == RulesRemoved
+	return operation.State == RulesApplied || operation.State == RulesRemoved || operation.State == RulesUnchanged
 }
 
 type Platform interface {
@@ -145,11 +148,15 @@ func (service *Service) Setup(ctx context.Context, action RuleAction, allowEleva
 	}
 	operation := service.Platform.Apply(ctx, executable, action, allowElevation)
 	var preferenceErr error
-	switch operation.State {
-	case RulesApplied:
-		preferenceErr = service.Preferences.Save(Preference{Choice: Configure, Executable: executable})
-	case RulesRemoved:
-		preferenceErr = service.forgetInstallation(executable)
+	if operation.Succeeded() {
+		// Idempotent removal also clears a stale receipt. A partial write
+		// must never replace the previous choice.
+		switch action {
+		case AddMissingRules, RestoreRules:
+			preferenceErr = service.Preferences.Save(Preference{Choice: Configure, Executable: executable})
+		case RemoveRules:
+			preferenceErr = service.forgetInstallation(executable)
+		}
 	}
 	report := service.Check(ctx)
 	if preferenceErr != nil {

@@ -5,9 +5,9 @@
 Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.
 
 - Installs under `%LOCALAPPDATA%\Programs\WindShare Desktop` for the current user. Use **Location** to choose an empty folder on another drive. Updates reuse your folder.
-- Only the firewall option requests administrator permission. It adds missing inbound TCP and UDP rules for `windshare.exe` on all networks. You can decline and still install Desktop.
-- Setup preselects this option only on first install. Updates and repairs let you add missing rules without resetting existing ones. Silent installs and uninstalls leave all rules unchanged.
-- To remove Desktop’s rules, open [Windows Firewall](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/tools) (`wf.msc`) → **Inbound Rules**. Delete only the **WindShare direct connections** entries for this installation’s `windshare.exe` path.
+- Setup preselects firewall access on first install. It adds missing inbound TCP and UDP rules for `windshare.exe` on all networks and keeps existing restrictions. You can decline administrator permission and still install Desktop.
+- Updates and repairs leave the option unchecked. When uninstalling, you can remove this installation’s rules with administrator permission. Silent installs and uninstalls leave rules unchanged.
+- For manual cleanup, open [Windows Firewall](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/tools) (`wf.msc`) → **Inbound Rules**. Delete only **WindShare direct connections** entries for this installation’s `windshare.exe` path.
 - Install the [CLI](#release-archives) separately. Both apps share account and relay settings by default. Updating or uninstalling Desktop leaves the CLI and PATH intact.
 - On x64 Windows, Classic enables **Share with WindShare** for files, folders, and mixed selections by default. Find it in the right-click menu on Windows 10 or under **Show more options** on Windows 11.
 - On Windows 11 Arm64, the x64 installer keeps an existing native menu but can't add one. You can always drag files or folders into WindShare.
@@ -136,16 +136,16 @@ Output errors, `network.checks[].status` of `error` and top-level Windows
 
 ```powershell
 wind doctor network            # Includes this executable's inbound rules
-wind setup network             # Add missing UDP/TCP rules for this executable
+wind setup network             # Restore this executable's default UDP/TCP rules
 wind setup network --skip      # Stop reminders and leave firewall rules unchanged
 wind setup network --remove    # Remove this executable's WindShare rules
 ```
 
-Setup preserves existing rules. New rules cover all ports and remote addresses
-on domain, private, and public networks. Only the rule writer requests administrator
-permission. Transfers keep their original privilege level. Diagnostics inspect
-executable-specific rules and active profiles, excluding global rules. A rule
-alone cannot prove effective permission or a direct connection.
+CLI setup replaces custom restrictions on this executable’s WindShare rules.
+The defaults allow all ports and remote addresses on domain, private, and public
+networks. Only the rule writer requests administrator permission. Diagnostics
+inspect executable-specific rules and active profiles, excluding global rules.
+A successful write cannot guarantee a direct connection.
 
 The Windows CLI installer defaults to `%LOCALAPPDATA%\Programs\WindShare`.
 Add that directory to your user PATH to run `wind` from any terminal.

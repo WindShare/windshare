@@ -5,10 +5,16 @@ chinesesimplified.WizardSelectTasks=安装 {#DesktopName}
 chinesesimplified.SelectTasksDesc=安装选项
 
 [CustomMessages]
-english.AddFirewallRules=Add firewall rules for WindShare{#ChannelSuffix} direct connections (all networks, admin required)
-chinesesimplified.AddFirewallRules=为 WindShare{#ChannelSuffix} 直连添加防火墙规则（所有网络，需管理员权限）
+english.AddFirewallRules=Allow WindShare{#ChannelSuffix} direct connections on all networks (requires administrator permission)
+chinesesimplified.AddFirewallRules=允许 WindShare{#ChannelSuffix} 在所有网络上直接连接（需管理员权限）
 english.FirewallWarning=Windows Firewall setup failed. You can still use WindShare. To retry, run Setup again and select the firewall option.
 chinesesimplified.FirewallWarning=防火墙设置失败，仍可使用 WindShare。若要重试，请重新运行安装程序并勾选防火墙选项。
+english.FirewallPartial=Only some firewall rules were added. You can still use WindShare. To retry, run Setup again and select the firewall option.
+chinesesimplified.FirewallPartial=仅添加了部分防火墙规则，仍可使用 WindShare。若要重试，请重新运行安装程序并勾选防火墙选项。
+english.RemoveFirewallRules=Remove the firewall rules for this installation of {#DesktopName}? This requires administrator permission.
+chinesesimplified.RemoveFirewallRules=同时移除为当前安装的 {#DesktopName} 添加的防火墙规则吗？此操作需要管理员权限。
+english.FirewallRemovalWarning=Some firewall rules may remain. You can remove them in Windows Firewall. Uninstallation will continue.
+chinesesimplified.FirewallRemovalWarning=部分规则可能仍然保留，可在 Windows 防火墙中手动移除。卸载将继续。
 english.ExplorerMenu=Add “Share with WindShare{#ChannelSuffix}” to the File Explorer context menu
 chinesesimplified.ExplorerMenu=在资源管理器右键菜单中添加“用 WindShare 分享{#ChannelSuffix}”
 english.ExplorerAndShare=Add {#DesktopName} to the File Explorer context menu and Windows Share
