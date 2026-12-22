@@ -210,6 +210,7 @@ type Path struct {
 	networkGeneration    uint64
 	restartCause         error
 	mappingPending       bool
+	localNetworkPending  bool
 	remoteNetworkPending bool
 	supply               *transferlanes.RouteSupply
 	resourceActive       bool
@@ -327,9 +328,9 @@ const (
 func (p *Path) canWakeWaitLocked(reason waitReason) bool {
 	switch reason {
 	case waitForConnectivity:
-		return p.mappingPending || p.remoteNetworkPending
+		return p.mappingPending || p.localNetworkPending || p.remoteNetworkPending
 	case waitForNextWave:
-		return p.remoteNetworkPending
+		return p.localNetworkPending || p.remoteNetworkPending
 	default:
 		return false
 	}
@@ -340,6 +341,17 @@ func (p *Path) pollWait(reason waitReason) waitDisposition {
 	defer p.mu.Unlock()
 	if p.ctx.Err() != nil || p.demand == NoDemand {
 		return waitStop
+	}
+	if p.retired {
+		p.restartCause = nil
+		return waitWake
+	}
+	if reason == waitForBudget {
+		// No attempt or admitted lane is active during budget/backpressure waits;
+		// drop restartCause so it cannot abort the next attempt while keeping
+		// pending network hints for later connectivity or inter-wave waits.
+		p.restartCause = nil
+		return waitSleep
 	}
 	if p.restartCause != nil {
 		p.restartCause = nil
@@ -352,7 +364,7 @@ func (p *Path) pollWait(reason waitReason) waitDisposition {
 }
 
 // Mapping notices only accelerate retries within the active wave.
-// Remote network changes may also wake a spent wave's inter-wave sleep,
+// Local and remote network changes may also wake a spent wave's inter-wave sleep,
 // while never advancing token-bucket refills or overriding backpressure.
 // Entry polling keeps wait level-triggered even when an earlier phase
 // (such as awaitAttemptAdmission) already drained p.wake.

@@ -236,6 +236,7 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 		if stop := p.awaitContentDemand(); stop != nil {
 			return stop
 		}
+		p.consumeConnectivityHint()
 		*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 		return nil
 	}
@@ -243,6 +244,7 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 		return &result
 	}
 	if progress == attemptAdmitted {
+		p.consumeConnectivityHint()
 		*wave = recoveryWave{started: p.owner.config.Clock.Now()}
 		return nil
 	}

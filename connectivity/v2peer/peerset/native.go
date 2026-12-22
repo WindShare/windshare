@@ -92,14 +92,15 @@ func (p *Path) consumeRestart() error {
 func (p *Path) hasConnectivityHint() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.mappingPending || p.remoteNetworkPending
+	return p.mappingPending || p.localNetworkPending || p.remoteNetworkPending
 }
 
 func (p *Path) consumeConnectivityHint() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ready := p.mappingPending || p.remoteNetworkPending
+	ready := p.mappingPending || p.localNetworkPending || p.remoteNetworkPending
 	p.mappingPending = false
+	p.localNetworkPending = false
 	p.remoteNetworkPending = false
 	return ready
 }
@@ -157,10 +158,12 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 	if change.NetworkGenerationID > p.networkGeneration {
 		if p.networkGeneration != 0 {
 			p.restartCause = errNetworkGenerationReplaced
+			p.localNetworkPending = true
 		}
 		p.networkGeneration = change.NetworkGenerationID
 	} else if change.LocalNetworkChanged && change.NetworkGenerationID == 0 && p.networkGeneration != 0 {
 		p.restartCause = errNetworkGenerationReplaced
+		p.localNetworkPending = true
 	}
 	p.mu.Unlock()
 	if change.LocalMappingReady && !change.Retired {
