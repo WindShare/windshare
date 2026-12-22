@@ -33,7 +33,7 @@ func hintFlagsOf(h connectivityHints) hintFlags {
 	return hintFlags{
 		localMapping:  h.localMapping.pending(),
 		remoteMapping: h.remoteMapping.pending(),
-		localNetwork:  h.localNetwork,
+		localNetwork:  h.localNetwork.pending(),
 		remoteNetwork: h.remoteNetwork.pending(),
 	}
 }

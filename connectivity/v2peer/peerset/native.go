@@ -109,8 +109,24 @@ func (p *Path) hasMappingHint() bool {
 	return p.hints.mappingReady()
 }
 
+func (p *Path) snapshotHints() hintSnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hints.snapshot()
+}
+
+func (p *Path) settleFailedAttemptHints(preHints hintSnapshot, attemptGen uint64) {
+	p.mu.Lock()
+	// Never settle hints if a newer local network generation superseded this
+	// attempt; that newer generation has not had its own attempt yet.
+	if attemptGen >= p.replacedGeneration {
+		p.hints.settleUpTo(preHints)
+	}
+	p.mu.Unlock()
+}
+
 func (p *Path) recordReplacementLocked(generation uint64) {
-	p.hints.recordLocalNetwork()
+	p.hints.recordLocalNetwork(generation)
 	p.replacedGeneration = generation
 }
 

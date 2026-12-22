@@ -231,7 +231,12 @@ type hintWatermark struct {
 	settled uint64
 }
 
-func (w *hintWatermark) mark()  { w.seen++ }
+func (w *hintWatermark) mark() { w.seen++ }
+func (w *hintWatermark) markAtLeast(version uint64) {
+	if version > w.seen {
+		w.seen = version
+	}
+}
 func (w *hintWatermark) clear() { w.settled = w.seen }
 func (w *hintWatermark) settleUpTo(version uint64) {
 	if version > w.settled {
@@ -241,26 +246,33 @@ func (w *hintWatermark) settleUpTo(version uint64) {
 func (w hintWatermark) pending() bool { return w.seen > w.settled }
 
 type hintSnapshot struct {
+	localNetwork  uint64
 	localMapping  uint64
 	remoteMapping uint64
 	remoteNetwork uint64
 }
 
 // connectivityHints tracks unread connectivity notices with monotonic
-// watermarks so pre-start hints settle once a current-generation attempt
-// starts, while hints arriving during start() remain pending for retry.
+// watermarks so each notice can wake recovery once without letting stale hints
+// bypass retry backoff, MappingOpportunityDelay, or RefillWindow across
+// consecutive Prepare/Start failures. localNetwork tracks NetworkGenerationID;
+// the other watermarks track monotonic observation counts.
 type connectivityHints struct {
-	localNetwork  bool
+	localNetwork  hintWatermark
 	localMapping  hintWatermark
 	remoteMapping hintWatermark
 	remoteNetwork hintWatermark
 }
 
-func (h *connectivityHints) recordLocalNetwork() {
-	h.localNetwork = true
+func (h *connectivityHints) recordLocalNetwork(generation uint64) {
+	h.localNetwork.markAtLeast(generation)
 	// A local network switch retires prior-generation sockets and gateway
 	// leases, so any unread local mapping from the previous generation is obsolete.
 	h.localMapping.clear()
+}
+
+func (h *connectivityHints) settleLocalNetwork(generation uint64) {
+	h.localNetwork.settleUpTo(generation)
 }
 
 func (h *connectivityHints) recordLocalMapping() {
@@ -279,7 +291,7 @@ func (h *connectivityHints) recordRemoteMapping() {
 }
 
 func (h *connectivityHints) clear() {
-	h.localNetwork = false
+	h.localNetwork.clear()
 	h.localMapping.clear()
 	h.remoteMapping.clear()
 	h.remoteNetwork.clear()
@@ -287,10 +299,20 @@ func (h *connectivityHints) clear() {
 
 func (h connectivityHints) snapshot() hintSnapshot {
 	return hintSnapshot{
+		localNetwork:  h.localNetwork.seen,
 		localMapping:  h.localMapping.seen,
 		remoteMapping: h.remoteMapping.seen,
 		remoteNetwork: h.remoteNetwork.seen,
 	}
+}
+
+// settleUpTo consumes hints already observed before a failed Prepare or Start
+// attempt began, leaving newer notices arriving during the attempt pending.
+func (h *connectivityHints) settleUpTo(snapshot hintSnapshot) {
+	h.localNetwork.settleUpTo(snapshot.localNetwork)
+	h.localMapping.settleUpTo(snapshot.localMapping)
+	h.remoteMapping.settleUpTo(snapshot.remoteMapping)
+	h.remoteNetwork.settleUpTo(snapshot.remoteNetwork)
 }
 
 // settleStarted clears hints already covered by a newly started attempt.
@@ -300,7 +322,7 @@ func (h *connectivityHints) settleStarted(preStart hintSnapshot, activeGen, repl
 	if activeGen < replacedGen {
 		return
 	}
-	h.localNetwork = false
+	h.localNetwork.settleUpTo(max(activeGen, preStart.localNetwork))
 	h.localMapping.settleUpTo(preStart.localMapping)
 	h.remoteMapping.settleUpTo(preStart.remoteMapping)
 	h.remoteNetwork.settleUpTo(preStart.remoteNetwork)
@@ -311,7 +333,7 @@ func (h connectivityHints) mappingReady() bool {
 }
 
 func (h connectivityHints) networkChanged() bool {
-	return h.localNetwork || h.remoteNetwork.pending()
+	return h.localNetwork.pending() || h.remoteNetwork.pending()
 }
 
 func (h connectivityHints) any() bool {

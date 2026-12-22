@@ -19,6 +19,14 @@ func (p *Path) allowsLocalWaveRestart() bool {
 	return p.config.Purpose != v2signal.ThroughputExploration
 }
 
+func (p *Path) pendingLocalWaveGenerationLocked(wave recoveryWave) (uint64, bool) {
+	generation := p.replacedGeneration
+	if generation > wave.replacedWatermark && p.demand == ContentDemand && !p.retired && !p.closing {
+		return generation, true
+	}
+	return 0, false
+}
+
 // The receiver budget spans networks; only a path's recovery wave (including
 // its ICE profile footprint and late-mapping window) belongs to one local
 // network generation.
@@ -27,13 +35,9 @@ func (p *Path) pendingLocalWaveGeneration(wave recoveryWave) (uint64, bool) {
 		return 0, false
 	}
 	p.mu.Lock()
-	generation := p.replacedGeneration
-	ok := generation > wave.replacedWatermark && p.demand == ContentDemand && !p.retired && !p.closing
+	generation, ok := p.pendingLocalWaveGenerationLocked(wave)
 	p.mu.Unlock()
-	if !ok {
-		return 0, false
-	}
-	return generation, true
+	return generation, ok
 }
 
 func (p *Path) hasPendingLocalWave(wave recoveryWave) bool {
@@ -42,11 +46,21 @@ func (p *Path) hasPendingLocalWave(wave recoveryWave) bool {
 }
 
 // rotateLocalWave starts a fresh wave before wave-exhaustion or reservation
-// checks when a local network switch supersedes the current wave. Pending
-// connectivity hints remain untouched so executeStart stays the sole
-// settlement point once a current-generation attempt actually launches.
+// checks when a local network switch supersedes the current wave. Rotating
+// atomically consumes the local-network wake watermark for that generation
+// while leaving p.replacedGeneration intact for stale-attempt interruption,
+// so consecutive Prepare failures during an offline/DHCP transition obey
+// normal backoff instead of exhausting the wave in 0ms.
 func (p *Path) rotateLocalWave(wave *recoveryWave) {
-	generation, ok := p.pendingLocalWaveGeneration(*wave)
+	if !p.allowsLocalWaveRestart() || p.ctx.Err() != nil {
+		return
+	}
+	p.mu.Lock()
+	generation, ok := p.pendingLocalWaveGenerationLocked(*wave)
+	if ok {
+		p.hints.settleLocalNetwork(generation)
+	}
+	p.mu.Unlock()
 	if !ok {
 		return
 	}

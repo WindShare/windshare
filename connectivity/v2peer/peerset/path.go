@@ -47,6 +47,7 @@ type attemptExecution struct {
 	progress   attemptProgress
 	started    time.Time
 	generation uint64
+	preHints   hintSnapshot
 }
 
 type attemptOpportunity struct {
@@ -242,6 +243,7 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 		p.budget().refundUnstartedAttempt()
 		return nil, &Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: err}
 	}
+	prePrepareHints := p.snapshotHints()
 	opportunity, err := p.prepareProvider(wave, binding, limit, refund)
 	if err == nil {
 		return opportunity, nil
@@ -250,8 +252,10 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 	wave.attempts++
 	wave.opportunities++
 	return nil, p.afterAttempt(wave, attemptExecution{
-		result:   Result{Cause: err, Stopped: p.ctx.Err() != nil},
-		progress: attemptUnstarted,
+		result:     Result{Cause: err, Stopped: p.ctx.Err() != nil},
+		progress:   attemptUnstarted,
+		generation: wave.replacedWatermark,
+		preHints:   prePrepareHints,
 	})
 }
 
@@ -351,6 +355,8 @@ func (p *Path) afterAttempt(wave *recoveryWave, attempt attemptExecution) *Resul
 	}
 	if progress == attemptStarted {
 		wave.startedAttempts++
+	} else {
+		p.settleFailedAttemptHints(attempt.preHints, attempt.generation)
 	}
 	p.setResourceActive(p.deferred != nil)
 	return p.waitRetry(wave.attempts)
@@ -418,6 +424,7 @@ func (p *Path) executeStartWithGeneration(start Starter, binding v2signal.Bindin
 	startGeneration := p.networkGeneration
 	preStartHints := p.hints.snapshot()
 	p.mu.Unlock()
+	exec.preHints = preStartHints
 	if stop := p.stopReasonFor(demand, retired); stop != nil {
 		exec.result, exec.progress = *stop, attemptUnstarted
 		return exec
@@ -461,7 +468,7 @@ func (p *Path) executeStartWithGeneration(start Starter, binding v2signal.Bindin
 		return exec
 	}
 	if err != nil || attempt == nil {
-		exec.generation = p.observeFailedStartReplacement(startGeneration)
+		exec.generation = p.failedStartGeneration(preparedGeneration, startGeneration)
 		exec.result, exec.progress = Result{Cause: err}, attemptStartFailed
 		return exec
 	}
@@ -531,6 +538,14 @@ func (p *Path) teardownStartedAttempt(binding v2signal.Binding, attempt Attempt,
 	if closeReason != "" {
 		p.traceDirectPath(directEventClosed, binding, admittedLane, closeReason)
 	}
+}
+
+func (p *Path) failedStartGeneration(preparedGeneration, startGeneration uint64) uint64 {
+	leaseGeneration := p.observeFailedStartReplacement(startGeneration)
+	if generation := max(leaseGeneration, preparedGeneration); generation > 0 {
+		return generation
+	}
+	return startGeneration
 }
 
 func (p *Path) activeStartGeneration(preparedGeneration, startGeneration uint64) uint64 {
