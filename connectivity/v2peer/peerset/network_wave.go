@@ -16,8 +16,7 @@ func (p *Path) freshWave() recoveryWave {
 }
 
 func (p *Path) allowsLocalWaveRestart() bool {
-	return p.config.Purpose != v2signal.ThroughputExploration &&
-		p.config.WavePolicy.allowsLocalWaveRestart()
+	return p.config.Purpose != v2signal.ThroughputExploration
 }
 
 // The receiver budget spans networks; only a path's recovery wave (including

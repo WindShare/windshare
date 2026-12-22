@@ -579,15 +579,17 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			for _, mode := range []struct {
 				name       string
 				demand     Demand
+				purpose    v2signal.ConnectionPurpose
 				wavePolicy WavePolicy
 			}{
 				{name: "nextWave(WaveSinglePerNetwork)", demand: ContentDemand, wavePolicy: WaveSinglePerNetwork},
-				{name: "nextWave(WaveSingleStrict)", demand: ContentDemand, wavePolicy: WaveSingleStrict},
+				{name: "nextWave(ThroughputExploration)", demand: ContentDemand, purpose: v2signal.ThroughputExploration},
 				{name: "nextWave(BrowseDemand)", demand: BrowseDemand},
 				{name: "nextWave(ContentDemand)", demand: ContentDemand},
 			} {
 				wavePath, waveCancel := newPath(mode.demand)
 				defer waveCancel()
+				wavePath.config.Purpose = mode.purpose
 				wavePath.config.WavePolicy = mode.wavePolicy
 				tc.setup(wavePath.ctx, waveCancel, wavePath)
 				wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}

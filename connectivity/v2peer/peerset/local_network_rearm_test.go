@@ -242,7 +242,6 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		{name: "final attempt", switchAt: 3},
 		{name: "P2P only restarts on new network then stops", switchAt: 2, policy: WaveSinglePerNetwork},
 		{name: "P2P only final attempt restarts on new network then stops", switchAt: 3, policy: WaveSinglePerNetwork},
-		{name: "strict single wave keeps the last attempt", switchAt: 2, policy: WaveSingleStrict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -282,15 +281,6 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 				fresh := next(0)
 				path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
 				_ = fresh.Close()
-				if tc.policy == WaveSingleStrict {
-					synctest.Wait()
-					time.Sleep(3 * time.Second)
-					synctest.Wait()
-					if !signalled(path.Done()) || !errors.Is(path.Err(), ErrWaveExhausted) {
-						t.Fatalf("strict single-wave path restarted after switch: %+v", path.Result())
-					}
-					return
-				}
 
 				_ = next(time.Second).Close()
 				synctest.Wait()

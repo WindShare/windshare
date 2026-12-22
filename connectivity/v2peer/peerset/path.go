@@ -166,7 +166,7 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 		p.mu.Unlock()
 		return stop
 	}
-	if p.config.WavePolicy.stopsAfterWave() || p.demand == BrowseDemand {
+	if p.stopsAfterWave() || p.demand == BrowseDemand {
 		result := Result{Cause: ErrWaveExhausted}
 		p.finishLocked(result)
 		p.mu.Unlock()
@@ -225,7 +225,7 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 	limit := min(p.attemptBudget(), wave.remaining(now))
 	refund, delay := p.reserveAttemptBudget(now, *wave, limit)
 	if refund == nil {
-		if p.config.WavePolicy.stopsAfterWave() {
+		if p.stopsAfterWave() {
 			return nil, &Result{Cause: ErrWaveExhausted}
 		}
 		if !p.wait(delay, waitForBudget) {

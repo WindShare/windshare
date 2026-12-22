@@ -58,8 +58,9 @@ const (
 	ContentDemand
 )
 
-// WavePolicy controls how a direct path behaves when a recovery wave exhausts
-// or is superseded by a local network change.
+// WavePolicy controls how a primary direct recovery path behaves when a
+// network's recovery wave or shared budget exhausts. Optional
+// ThroughputExploration probes are governed solely by ConnectionPurpose.
 type WavePolicy uint8
 
 const (
@@ -70,17 +71,10 @@ const (
 	// exhausts or budget is depleted, while still giving each replacement local
 	// network its own bounded wave (P2P-only mode).
 	WaveSinglePerNetwork
-	// WaveSingleStrict stops after one wave even across local network switches
-	// (optional ThroughputExploration probes or strict single-wave callers).
-	WaveSingleStrict
 )
 
-func (policy WavePolicy) stopsAfterWave() bool {
-	return policy == WaveSinglePerNetwork || policy == WaveSingleStrict
-}
-
-func (policy WavePolicy) allowsLocalWaveRestart() bool {
-	return policy != WaveSingleStrict
+func (p *Path) stopsAfterWave() bool {
+	return p.config.Purpose == v2signal.ThroughputExploration || p.config.WavePolicy == WaveSinglePerNetwork
 }
 
 type Result struct {
@@ -181,7 +175,7 @@ func New(config Config) (*PeerSet, error) {
 	return &PeerSet{config: config, paths: make(map[pathKey]*Path), prewarmed: make(map[protocolsession.ProtocolSessionID]bool), slots: make(map[protocolsession.ProtocolSessionID]*peerslot.Pool)}, nil
 }
 func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
-	if ctx == nil || (config.Start == nil && config.Prepare == nil) || config.Content == nil || config.Demand > ContentDemand || config.Purpose > v2signal.ThroughputExploration || config.WavePolicy > WaveSingleStrict {
+	if ctx == nil || (config.Start == nil && config.Prepare == nil) || config.Content == nil || config.Demand > ContentDemand || config.Purpose > v2signal.ThroughputExploration || config.WavePolicy > WaveSinglePerNetwork {
 		return nil, ErrConfig
 	}
 	s.mu.Lock()
@@ -211,8 +205,9 @@ func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
 	}
 	child, cancel := context.WithCancel(ctx)
 	if config.Purpose == v2signal.ThroughputExploration {
+		// Isolate optional throughput probes from the shared recovery budget;
+		// single-attempt exit and non-restart behavior are governed by Purpose.
 		config.Budget = NewBudget(s.config.Clock.Now())
-		config.WavePolicy = WaveSingleStrict
 	}
 	var supply *transferlanes.RouteSupply
 	if laneSet := config.Content.LaneSet(); laneSet != nil {

@@ -490,7 +490,7 @@ func TestLocalWaveRotationRegressions(t *testing.T) {
 		}
 		_, err = owner.Open(t.Context(), PathConfig{
 			Demand:     ContentDemand,
-			WavePolicy: WaveSingleStrict + 1,
+			WavePolicy: WaveSinglePerNetwork + 1,
 			Content:    newTestLaneOwner(),
 			Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 				return newAttempt(), nil

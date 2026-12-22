@@ -54,10 +54,6 @@ func (owner *PeerSet) openDirect(ctx context.Context, receiver ReceiverConfig) (
 			return receiver.Factory.StartBinding(ctx, receiver.Signaling, receiver.Lanes, binding)
 		},
 	}
-	if receiver.Purpose == v2signal.ThroughputExploration {
-		pathConfig.Budget = NewBudget(owner.config.Clock.Now())
-		pathConfig.WavePolicy = WaveSingleStrict
-	}
 	if receiver.Factory.NativeConnectivity() != nil {
 		pathConfig.Prepare = receiver.prepare
 	}
