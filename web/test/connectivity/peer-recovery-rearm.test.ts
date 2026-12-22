@@ -677,6 +677,147 @@ describe('detachment and admission lifecycle races', () => {
     expect(p2pOnly.clock.activeTimers).toBe(0)
     await p2pOnly.supervisor.close()
   })
+
+  it('starts the next wave when activate runs in observeState or same-turn microtasks after returning to idle', async () => {
+    for (const scenario of ['browse-ended', 'owner-cancelled', 'browse-detached', 'browse-sync-detached'] as const) {
+      for (const mode of ['sync-observer', 'queued-microtask'] as const) {
+        let contentActivation: { close(): void } | undefined
+        const holder: { supervisor?: PeerRecoverySupervisor } = {}
+        let sawIdle = false
+        let triggered = false
+        const { supervisor, attempts } = fixture(['pending', admitted(9, 2)], {
+          observeState: (state) => {
+            if (scenario === 'browse-detached' && state.kind === 'admitted' && state.lane.laneId === 7) {
+              holder.supervisor?.peerDetached({
+                protocolSessionId: SESSION_ID,
+                peerPathId: PEER_PATH_ID,
+                laneId: 7,
+                laneEpoch: 1,
+              })
+              return
+            }
+            if (state.kind === 'idle' && !triggered) {
+              sawIdle = true
+              if (mode === 'sync-observer') {
+                triggered = true
+                contentActivation = holder.supervisor?.activate()
+              }
+            }
+          },
+        })
+        holder.supervisor = supervisor
+
+        const initial = scenario === 'owner-cancelled' ? supervisor.activate() : supervisor.browse()
+        await turn()
+
+        if (scenario === 'browse-ended') {
+          attempts.settle(0, TRANSIENT)
+        } else if (scenario === 'owner-cancelled') {
+          initial.close()
+        } else if (scenario === 'browse-detached') {
+          attempts.settle(0, admitted(7, 1))
+        } else {
+          // Simulate synchronous lane detachment during publication before attempt.result resolves.
+          expect(supervisor.peerDetached({
+            attemptId: createPeerAttemptIdentity(identity(3)),
+            protocolSessionId: SESSION_ID,
+            peerPathId: PEER_PATH_ID,
+            laneId: 7,
+            laneEpoch: 1,
+          })).toBe(true)
+          attempts.settle(0, admitted(7, 1))
+        }
+
+        if (mode === 'queued-microtask') {
+          for (let hop = 0; hop < 20 && !sawIdle; hop += 1) await Promise.resolve()
+          expect(sawIdle).toBe(true)
+          triggered = true
+          contentActivation = supervisor.activate()
+        }
+
+        await turn()
+        await supervisor.join()
+        expect(sawIdle).toBe(true)
+        expect(attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+          .toEqual([[1, 1], [2, 1]])
+        expect(supervisor.state).toEqual({ kind: 'admitted', lane: { laneId: 9, laneEpoch: 2 } })
+        contentActivation?.close()
+        initial.close()
+        await supervisor.close()
+      }
+    }
+  })
+
+  it('binds #task before synchronous startup hooks so re-entrant join() and cancel-reactivate stay consistent', async () => {
+    const holder: { supervisor?: PeerRecoverySupervisor } = {}
+    let observerJoined = false
+    let factoryJoined = false
+    const innerAttempts = new ScriptedAttempts(['pending'])
+    const attempts: PeerRecoveryAttemptFactory = {
+      createAttempt: (context) => {
+        void holder.supervisor?.join().then(() => { factoryJoined = true })
+        return innerAttempts.createAttempt(context)
+      },
+    }
+    const { supervisor } = fixture([], {
+      attempts,
+      observeState: (state) => {
+        if (state.kind === 'attempting') {
+          void holder.supervisor?.join().then(() => { observerJoined = true })
+        }
+      },
+    })
+    holder.supervisor = supervisor
+
+    const activation = supervisor.activate()
+    await turn()
+    expect(observerJoined).toBe(false)
+    expect(factoryJoined).toBe(false)
+
+    innerAttempts.settle(0, admitted(7, 1))
+    await supervisor.join()
+    await turn()
+    expect(observerJoined).toBe(true)
+    expect(factoryJoined).toBe(true)
+    activation.close()
+    await supervisor.close()
+
+    // Synchronous close + re-activate from inside createAttempt during a network-rearmed
+    // wave must still observe an active #task and queue the replacement wave.
+    const reenterHolder: {
+      supervisor: PeerRecoverySupervisor | undefined
+      first: { close(): void } | undefined
+      second: { close(): void } | undefined
+    } = { supervisor: undefined, first: undefined, second: undefined }
+    const innerReenter = new ScriptedAttempts([TRANSIENT, 'pending', admitted(9, 2)])
+    const reenterAttempts: PeerRecoveryAttemptFactory = {
+      createAttempt: (context) => {
+        const handle = innerReenter.createAttempt(context)
+        if (context.waveOrdinal === 2) {
+          reenterHolder.first?.close()
+          reenterHolder.second = reenterHolder.supervisor?.activate()
+        }
+        return handle
+      },
+    }
+    const reenter = fixture([], {
+      policy: createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 4 }),
+      attempts: reenterAttempts,
+    })
+    reenterHolder.supervisor = reenter.supervisor
+    reenterHolder.first = reenter.supervisor.activate()
+    await reenter.supervisor.join()
+    expect(reenter.supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-attempt-budget' })
+
+    reenter.supervisor.networkChanged()
+    await turn()
+    await reenter.supervisor.join()
+    expect(innerReenter.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[1, 1], [2, 1], [3, 1]])
+    expect(reenter.supervisor.state).toEqual({ kind: 'admitted', lane: { laneId: 9, laneEpoch: 2 } })
+    reenterHolder.second?.close()
+    await reenter.supervisor.close()
+  })
 })
 
 describe('BrowserPeerRecoveryRearmSource', () => {
