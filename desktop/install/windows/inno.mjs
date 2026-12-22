@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { payloadBinaries } from './build/payload.mjs';
-import { firewallCommands, firewallExit } from './firewall/command.mjs';
+import { firewallCommands, firewallExit, preservedBlockFlag } from './firewall/command.mjs';
 import { packagedAppUserModelId } from './metadata.mjs';
 
 const installerSources = fileURLToPath(new URL('.', import.meta.url));
@@ -223,6 +223,7 @@ const
   FirewallRemoveCommand = '${assertInnoSafe(environment.firewall.remove, 'remove firewall rules')}';
   FirewallUnchangedExit = ${firewallExit.unchanged};
   FirewallPreservedExit = ${firewallExit.preserved};
+  FirewallPreservedBlockFlag = ${preservedBlockFlag};
   FirewallPartialExit = ${firewallExit.partial};
   FirewallUnknownExit = ${firewallExit.unknown};
   FirewallAbsentExit = ${firewallExit.absent};

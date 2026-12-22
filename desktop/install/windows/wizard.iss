@@ -80,24 +80,33 @@ begin
   end;
 end;
 
+function FirewallNotice: String;
+begin
+  Result := '';
+  case FirewallSetup.Outcome of
+    foPartial: Result := CustomMessage('FirewallPartial');
+    foUnknown: Result := CustomMessage('FirewallUnknown');
+    foFailed: Result := CustomMessage('FirewallWarning');
+  else
+    if FirewallSetup.PreservedBlock then
+      Result := CustomMessage('FirewallPreservedBlock');
+  end;
+end;
+
 procedure ShowCompletionNotice;
 var
-  Caption, ClickFinish, Notice: String;
+  Caption, ClickFinish, Notice, Firewall: String;
   Delta: Integer;
 begin
   if WizardSilent() then
     Exit;
   Notice := IntegrationNotice;
-  if FirewallWarning(FirewallOutcome) then
+  Firewall := FirewallNotice;
+  if Firewall <> '' then
   begin
     if Notice <> '' then
       Notice := Notice + #13#10#13#10;
-    if FirewallOutcome = foPartial then
-      Notice := Notice + CustomMessage('FirewallPartial')
-    else if FirewallOutcome = foUnknown then
-      Notice := Notice + CustomMessage('FirewallUnknown')
-    else
-      Notice := Notice + CustomMessage('FirewallWarning');
+    Notice := Notice + Firewall;
   end;
   Caption := WizardForm.FinishedLabel.Caption;
   if (Notice = '') or (Pos(Notice, Caption) > 0) then

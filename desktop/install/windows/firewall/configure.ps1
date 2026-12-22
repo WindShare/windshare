@@ -22,12 +22,13 @@ try {
     $result = Invoke-WindShareElevation -RulesScript $RulesScript | ConvertFrom-Json
     if ($null -eq $result.Code) { exit $unknownExit }
 } catch { exit $unknownExit }
-# Inno receives a single exit status. Preserve the difference between a no-op,
-# an ordinary failure, and a failure after a persistent change.
+# Only confirmed successes carry policy evidence. Leave native errors intact.
 if ($result.Code -eq 0) {
-    if ($result.Changed) { exit 0 }
-    if ($RuleAction -eq 'add-missing' -and $result.OwnedBefore -eq 0) { exit $preservedExit }
-    exit $unchangedExit
+    $status = if ($result.Changed) { 0 }
+        elseif ($RuleAction -eq 'add-missing' -and $result.OwnedBefore -eq 0) { $preservedExit }
+        else { $unchangedExit }
+    if ($result.PreservedBlock) { $status = $status -bor $preservedBlockFlag }
+    exit $status
 }
 if ($result.PSObject.Properties['Changed'] -and $result.Changed) { exit $partialExit }
 exit $result.Code

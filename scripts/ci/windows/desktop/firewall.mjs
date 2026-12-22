@@ -29,7 +29,11 @@ ${readFileSync(new URL('elevate.ps1', platform), 'utf8')}
 
 const inbound = `
 function Get-ExecutableInboundRule($Path) {
-    if ([IO.File]::Exists("$Path.external")) { [pscustomobject]@{ Protocol = 'Any' } }
+    if (![IO.File]::Exists("$Path.external")) { return }
+    foreach ($line in [IO.File]::ReadAllLines("$Path.external")) {
+        $protocol, $action = $line -split ' '
+        [pscustomobject]@{ Protocol = $protocol; Rule = @{ Action = $action } }
+    }
 }
 `;
 
@@ -79,10 +83,28 @@ export function verifyFirewall(t) {
   // A failed activation leaves a registered uninstaller, but there has never
   // been a published app for which the user could have approved rules.
   assert.doesNotMatch(interactive(invalid, setupFailed), /event=desktop_firewall_/u);
-  writeFileSync(launcher + '.external', '');
-  assert.match(interactive(setup), /event=desktop_firewall_result\b.*outcome=preserved_external\b/u);
+  const external = launcher + '.external';
+  writeFileSync(external, 'Any Allow');
+  const allowed = interactive(setup);
+  assert.match(allowed, /event=desktop_firewall_result\b.*outcome=preserved_external\b/u);
+  assert.doesNotMatch(allowed, /preserved_block=1/u);
   assert.ok(!existsSync(policy));
-  unlinkSync(launcher + '.external');
+
+  function checkPreservedBlock(outcome) {
+    const trace = interactive(setup, 0, selected);
+    assert.match(trace, new RegExp('event=desktop_firewall_result\\b.*outcome=' + outcome + ' preserved_block=1\\b', 'u'));
+    assert.doesNotMatch(trace, /event=desktop_firewall_warning/u);
+    assert.match(trace, /event=desktop_completed\b.*outcome=success exit=0/u);
+  }
+  writeFileSync(external, 'UDP Block\nTCP Block');
+  checkPreservedBlock('preserved_external');
+  assert.ok(!existsSync(policy));
+  writeFileSync(external, 'UDP Block\nUDP Allow');
+  checkPreservedBlock('applied');
+  checkPreservedBlock('unchanged');
+  assert.equal(readFileSync(policy, 'utf8').trim(), 'TCP Inbound Allow Any ' + launcher);
+  unlinkSync(external);
+  unlinkSync(policy);
 
   const first = interactive(setup, 0, selected);
   assert.match(first, /event=desktop_firewall_result\b.*outcome=applied\b/u);

@@ -8,6 +8,10 @@ export const firewallExit = {
   timeout: 1460, // Windows ERROR_TIMEOUT
 };
 
+// Setup receives one integer. Keep policy evidence independent of the low-word
+// operation status, including when a different protocol was successfully added.
+export const preservedBlockFlag = 1 << 16;
+
 function encodeCommand(script) {
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   if (encoded.length > 32_000) throw new Error(`Firewall command exceeds Windows command line budget (${encoded.length})`);
@@ -42,6 +46,7 @@ $packedWriter = '${gzipSync(writer).toString('base64')}'
 $unchangedExit = ${firewallExit.unchanged}
 $partialExit = ${firewallExit.partial}
 $preservedExit = ${firewallExit.preserved}
+$preservedBlockFlag = ${preservedBlockFlag}
 $unknownExit = ${firewallExit.unknown}
 function Invoke-WindShareElevation {
 ${elevate}

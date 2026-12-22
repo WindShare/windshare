@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ownedGroup = 'WindShare installation'
 $resultCode = 0
 $changed = $false
+$preservedBlock = $false
 $owned = @{}
 $detail = ''
 try {
@@ -40,14 +41,19 @@ try {
     if ($RuleAction -eq 'inspect') { return ($owned.Count -gt 0) }
     # Even a narrow allow or block is a deliberate policy for its protocol.
     # Finish all reads before writing so a failed lookup cannot widen access.
-    $preserved = @()
+    $coveredProtocols = @{}
     if ($RuleAction -eq 'add-missing' -and $owned.Count -lt $plans.Count) {
-        $preserved = @(Get-ExecutableInboundRule $path | ForEach-Object { $_.Protocol })
+        foreach ($entry in (Get-ExecutableInboundRule $path)) {
+            $coveredProtocols[$entry.Protocol] = $true
+            # A block may be limited to a profile or port. Report its presence
+            # without inferring whether a particular connection will fail.
+            if ([string]$entry.Rule.Action -eq 'Block') { $preservedBlock = $true }
+        }
     }
     foreach ($plan in $plans) {
         $rule = $owned[$plan.Name]
         if ($RuleAction -eq 'add-missing') {
-            if ($rule -or 'Any' -in $preserved -or $plan.Protocol -in $preserved) { continue }
+            if ($rule -or $coveredProtocols['Any'] -or $coveredProtocols[$plan.Protocol]) { continue }
         } elseif ($rule) {
             # Explicit repair recreates the definition to clear stale filters.
             $rule | Remove-NetFirewallRule -ErrorAction Stop
@@ -65,7 +71,10 @@ try {
     }
     $detail = $_.Exception.Message
 }
-$result = @{ Code = $resultCode; Changed = $changed; OwnedBefore = $owned.Count; Detail = $detail } | ConvertTo-Json -Compress
+$result = @{
+    Code = $resultCode; Changed = $changed; OwnedBefore = $owned.Count
+    PreservedBlock = $preservedBlock; Detail = $detail
+} | ConvertTo-Json -Compress
 # The elevated writer reports through a parent-owned pipe, never a privileged
 # write to a caller-controlled file path. Preferences stay in the ordinary process.
 if (Test-Path variable:ResultPipe) {

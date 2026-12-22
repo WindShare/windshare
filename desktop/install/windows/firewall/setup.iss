@@ -4,9 +4,13 @@ const
 
 type
   TFirewallOutcome = (foSkipped, foApplied, foUnchanged, foPreserved, foDeclined, foPartial, foFailed, foUnknown);
+  TFirewallResult = record
+    Outcome: TFirewallOutcome;
+    PreservedBlock: Boolean;
+  end;
 
 var
-  FirewallOutcome: TFirewallOutcome;
+  FirewallSetup: TFirewallResult;
 
 function FirewallWarning(Outcome: TFirewallOutcome): Boolean;
 begin
@@ -25,35 +29,65 @@ begin
   end;
 end;
 
-function RunFirewall(const Command, Intent, Recovery: String): TFirewallOutcome;
-var
-  Failure: TFailureDetail;
-  Outcome: String;
+function FirewallResultFromExit(Code: Integer): TFirewallResult;
 begin
-  Trace('firewall_requested', 'intent=' + Intent);
-  Result := foFailed;
-  Outcome := 'failed';
-  if ExecuteFirewall(Command, Failure) then
-  begin
-    Result := foApplied;
-    Outcome := 'applied';
-  end
-  else if Failure.Source = csChildExit then
-    case Failure.Code of
-      FirewallUnchangedExit: begin Result := foUnchanged; Outcome := 'unchanged'; end;
-      FirewallPreservedExit: begin Result := foPreserved; Outcome := 'preserved_external'; end;
-      UacCancelled: begin Result := foDeclined; Outcome := 'declined'; end;
-      FirewallPartialExit: begin Result := foPartial; Outcome := 'partial'; end;
-      FirewallUnknownExit: begin Result := foUnknown; Outcome := 'unknown'; end;
+  Result.PreservedBlock := (Code and FirewallPreservedBlockFlag) <> 0;
+  case Code and (not FirewallPreservedBlockFlag) of
+    0: Result.Outcome := foApplied;
+    FirewallUnchangedExit: Result.Outcome := foUnchanged;
+    FirewallPreservedExit: Result.Outcome := foPreserved;
+  else
+    begin
+      // Errors carry the full native code, with no policy observation.
+      Result.PreservedBlock := False;
+      case Code of
+        UacCancelled: Result.Outcome := foDeclined;
+        FirewallPartialExit: Result.Outcome := foPartial;
+        FirewallUnknownExit: Result.Outcome := foUnknown;
+      else
+        Result.Outcome := foFailed;
+      end;
     end;
-  if FirewallWarning(Result) then
-    ReportProblem('firewall_warning', 'firewall', Intent + '_' + Outcome + FailureFields(Failure, ''), Recovery);
-  Trace('firewall_result', 'intent=' + Intent + ' outcome=' + Outcome + FailureFields(Failure, ''));
+  end;
 end;
 
-function ConfigureFirewall(Silent, Selected: Boolean): TFirewallOutcome;
+function RunFirewall(const Command, Intent, Recovery: String): TFirewallResult;
+var
+  Failure: TFailureDetail;
+  Outcome, Fields: String;
 begin
-  Result := foSkipped;
+  Trace('firewall_requested', 'intent=' + Intent);
+  if ExecuteFirewall(Command, Failure) then
+    Result := FirewallResultFromExit(0)
+  else if Failure.Source = csChildExit then
+    Result := FirewallResultFromExit(Failure.Code)
+  else
+  begin
+    Result.Outcome := foFailed;
+    Result.PreservedBlock := False;
+  end;
+  case Result.Outcome of
+    foApplied: Outcome := 'applied';
+    foUnchanged: Outcome := 'unchanged';
+    foPreserved: Outcome := 'preserved_external';
+    foDeclined: Outcome := 'declined';
+    foPartial: Outcome := 'partial';
+    foUnknown: Outcome := 'unknown';
+  else
+    Outcome := 'failed';
+  end;
+  if FirewallWarning(Result.Outcome) then
+    ReportProblem('firewall_warning', 'firewall', Intent + '_' + Outcome + FailureFields(Failure, ''), Recovery);
+  Fields := 'intent=' + Intent + ' outcome=' + Outcome;
+  if Result.PreservedBlock then
+    Fields := Fields + ' preserved_block=1';
+  Trace('firewall_result', Fields + FailureFields(Failure, ''));
+end;
+
+function ConfigureFirewall(Silent, Selected: Boolean): TFirewallResult;
+begin
+  Result.Outcome := foSkipped;
+  Result.PreservedBlock := False;
   // Even an answer file from an interactive install must never trigger UAC
   // when replayed by unattended software distribution.
   if Silent then
@@ -90,7 +124,7 @@ end;
 
 procedure OfferFirewallRemoval(Silent: Boolean);
 var
-  Outcome: TFirewallOutcome;
+  Removal: TFirewallResult;
 begin
   if Silent then
   begin
@@ -103,8 +137,8 @@ begin
     Trace('firewall_result', 'intent=remove outcome=skipped reason=unselected')
   else
   begin
-    Outcome := RunFirewall(FirewallRemoveCommand, 'remove', 'remove_manually');
-    if FirewallWarning(Outcome) then
+    Removal := RunFirewall(FirewallRemoveCommand, 'remove', 'remove_manually');
+    if FirewallWarning(Removal.Outcome) then
       SuppressibleMsgBox(CustomMessage('FirewallRemovalWarning'), mbInformation, MB_OK, IDOK);
   end;
 end;

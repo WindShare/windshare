@@ -7,6 +7,8 @@ chinesesimplified.SelectTasksDesc=安装选项
 [CustomMessages]
 english.AddFirewallRules=Add missing firewall rules for WindShare{#ChannelSuffix} direct connections (all networks, admin required)
 chinesesimplified.AddFirewallRules=添加缺失的防火墙规则，帮助 WindShare{#ChannelSuffix} 直连（所有网络，需管理员权限）
+english.FirewallPreservedBlock=Setup kept existing Windows Firewall rules that block inbound traffic for WindShare{#ChannelSuffix}. Some direct connections may be limited.
+chinesesimplified.FirewallPreservedBlock=已保留 Windows 防火墙中针对 WindShare{#ChannelSuffix} 的入站阻止规则，部分直连可能受限。
 english.FirewallWarning=Windows Firewall setup failed. You can still use WindShare. To retry, run Setup again and select the firewall option.
 chinesesimplified.FirewallWarning=防火墙设置失败，仍可使用 WindShare。若要重试，请重新运行安装程序并勾选防火墙选项。
 english.FirewallUnknown=Setup couldn't confirm which rules were added. You can still use WindShare. Check Windows Firewall or run Setup again to add missing rules.
