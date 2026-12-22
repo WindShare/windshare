@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { firewallCommands, firewallExit } from '../../../../desktop/install/windows/firewall/command.mjs';
@@ -11,12 +11,12 @@ const platform = new URL('../../../../internal/platformsetup/windows/', import.m
 // Exercise the shared pipe and rule planner without requesting admin rights or
 // touching firewall policy. A real writer would never see these fixture files.
 const elevate = `
-param([string]$RulesScript)
+param([string]$PackedWriter, [string]$WriterBindings)
 $options = @{}
 if ([IO.File]::Exists("$env:TEMP/policy.wait")) { $options.WriterTimeoutMilliseconds = 1 }
 & {
 ${readFileSync(new URL('elevate.ps1', platform), 'utf8')}
-} -RulesScript $RulesScript @options -StartWriter {
+} -PackedWriter $PackedWriter -WriterBindings $WriterBindings @options -StartWriter {
     param($Info)
     if ($Info.Verb -ne 'runas' -or $Info.WindowStyle -ne 'Hidden' -or -not $Info.UseShellExecute) { throw 'Unexpected elevation scope' }
     if ([IO.File]::Exists("$env:TEMP/policy.decline")) {
@@ -64,7 +64,13 @@ function Remove-NetFirewallRule {
 function New-NetFirewallRule {
     [CmdletBinding()] param($Name, $DisplayName, $Group, $Program, $Direction, $Action, $Protocol, $Profile, $Enabled, $PolicyStore)
     if ([IO.File]::Exists("$Program.fail") -and [IO.File]::ReadAllText("$Program.fail") -eq $Protocol) { throw 'Write failed' }
-    [IO.File]::AppendAllText($store, "$Protocol $Direction $Action $Profile $Program" + [Environment]::NewLine)
+    $entry = "$Protocol $Direction $Action $Profile $Program" + [Environment]::NewLine
+    if ([IO.File]::Exists("$env:TEMP/policy.defer")) {
+        # The provider accepted the request, but the writer lost its reply.
+        [IO.File]::WriteAllText("$store.submitted", $entry)
+        exit 1
+    }
+    [IO.File]::AppendAllText($store, $entry)
 }
 $store = "$env:TEMP/policy.rules"
 ` + planner;
@@ -162,29 +168,60 @@ async function waitUntil(done, message) {
   }
 }
 
-export async function verifyFirewallRecovery(t) {
-  // Hold the real child until Setup returns. The fixture's private TEMP keeps
-  // the simulated persistent store alive independently of the app directory.
+export async function verifyFirewallExpiry(t) {
+  // Only the old add is stalled. Uninstall must be able to inspect the empty
+  // store, and the new launcher at the same path must not revive the old request.
   const gated = `
-while ([IO.File]::Exists("$env:TEMP/policy.wait")) { Start-Sleep -Milliseconds 25 }
-` + rules;
+try {
+    if ($RuleAction -eq 'add-missing') {
+        while ([IO.File]::Exists("$env:TEMP/policy.wait")) { Start-Sleep -Milliseconds 25 }
+    }
+${rules}
+} finally {
+    if ($RuleAction -eq 'add-missing') { [IO.File]::WriteAllText("$env:TEMP/policy.done", [string]$resultCode) }
+}
+`;
   const { app, root, build, install, problem, uninstall, log } =
     fixture(t, { firewall: firewallCommands({ elevate, rules: gated, inbound }) });
+  const setup = build('1.0.0.0', 'valid');
+  const launcher = join(app, 'windshare.exe');
+  const policy = join(root, 'policy.rules');
+  const interactive = '/PROBEINTERACTIVE=1';
+  const gate = join(root, 'policy.wait');
+  writeFileSync(gate, '');
+  try {
+    const late = install(setup, 0, interactive);
+    assert.equal(problem(late).reason, 'add_missing_unknown');
+    assert.match(late, /event=desktop_completed\b.*outcome=partial exit=0/u);
+    assert.match(run(uninstall, [interactive, '/PROBEREMOVE=1'], log), /intent=inspect outcome=absent\b/u);
+    assert.ok(!existsSync(launcher) && !existsSync(policy));
+    await waitUntil(() => !existsSync(app) || !readdirSync(app).length, 'uninstaller still running');
+    assert.match(install(setup, 0, interactive, '/MERGETASKS=!firewall'), /outcome=skipped reason=unselected/u);
+    assert.ok(existsSync(launcher));
+  } finally {
+    unlinkSync(gate);
+  }
+  const done = join(root, 'policy.done');
+  await waitUntil(() => existsSync(done) && readFileSync(done, 'utf8').length > 0, 'old writer did not finish');
+  assert.equal(readFileSync(done, 'utf8'), String(firewallExit.timeout));
+  assert.ok(!existsSync(policy));
+}
+
+export async function verifyFirewallRecovery(t) {
+  const { app, root, build, install, uninstall, log } =
+    fixture(t, { firewall: firewallCommands({ elevate, rules, inbound }) });
   const setup = build('1.0.0.0', 'valid');
   const launcher = join(app, 'windshare.exe');
   const policy = join(root, 'policy.rules');
   const removed = join(root, 'policy.removed');
   const interactive = '/PROBEINTERACTIVE=1';
   const remove = [interactive, '/PROBEREMOVE=1'];
-  const gate = join(root, 'policy.wait');
-  writeFileSync(gate, '');
+  writeFileSync(join(root, 'policy.defer'), '');
   const late = install(setup, 0, interactive);
-  assert.equal(problem(late).reason, 'add_missing_unknown');
   assert.match(late, /intent=add_missing outcome=unknown\b/u);
-  assert.match(late, /event=desktop_completed\b.*outcome=partial exit=0/u);
   assert.ok(!existsSync(policy));
-  unlinkSync(gate);
-  await waitUntil(() => existsSync(policy) && readFileSync(policy, 'utf8').includes('TCP Inbound'), 'late write lost');
+  // Commit only the request submitted before the reply was lost.
+  renameSync(policy + '.submitted', policy);
 
   writeFileSync(join(root, 'policy.decline'), '');
   const declined = run(uninstall, remove, log);
@@ -196,7 +233,7 @@ while ([IO.File]::Exists("$env:TEMP/policy.wait")) { Start-Sleep -Milliseconds 2
   const reinstall = install(setup, 0, interactive, '/MERGETASKS=!firewall');
   assert.match(reinstall, /outcome=skipped reason=unselected/u);
   assert.match(run(uninstall, remove, log), /intent=remove outcome=applied\b/u);
-  assert.deepEqual(readFileSync(removed, 'utf8').trim().split(/\r?\n/u).sort(), ['TCP', 'UDP']);
+  assert.equal(readFileSync(removed, 'utf8').trim(), 'UDP');
   assert.equal(readFileSync(policy, 'utf8'), '');
 }
 

@@ -8,18 +8,14 @@ if ($RuleAction -eq 'add-missing' -and -not [IO.File]::Exists($launcher)) { exit
 Set-Location -LiteralPath $PSHOME
 [Environment]::CurrentDirectory = $PSHOME
 $encodedPath = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launcher))
-$compressed = [IO.MemoryStream]::new([Convert]::FromBase64String($packedWriter))
-$reader = [IO.StreamReader]::new([IO.Compression.GZipStream]::new($compressed, [IO.Compression.CompressionMode]::Decompress))
-try { $writer = $reader.ReadToEnd() } finally { $reader.Dispose() }
-$RulesScript = @"
+$writerBindings = @"
 `$Executable = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$encodedPath'))
 `$RuleAction = '$RuleAction'
-$writer
 "@
 
 # The CLI consumes JSON. Setup needs the writer's exit code, including UAC cancellation.
 try {
-    $result = Invoke-WindShareElevation -RulesScript $RulesScript | ConvertFrom-Json
+    $result = Invoke-WindShareElevation -PackedWriter $packedWriter -WriterBindings $writerBindings | ConvertFrom-Json
     if ($null -eq $result.Code) { exit $unknownExit }
 } catch { exit $unknownExit }
 # Only confirmed successes carry policy evidence. Leave native errors intact.

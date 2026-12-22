@@ -1,5 +1,6 @@
 param(
-    [Parameter(Mandatory)][string]$RulesScript,
+    [Parameter(Mandatory)][string]$PackedWriter,
+    [string]$WriterBindings,
     [scriptblock]$StartWriter = { param($Info) [Diagnostics.Process]::Start($Info) },
     [int]$WriterTimeoutMilliseconds = 30000
 )
@@ -14,6 +15,10 @@ $exited = $null
 $resultTimeoutMilliseconds = 5000
 $pipeBufferBytes = 4096
 try {
+    # Both callers embed the writer to avoid loading code from a writable directory.
+    $compressed = [IO.MemoryStream]::new([Convert]::FromBase64String($PackedWriter))
+    $reader = [IO.StreamReader]::new([IO.Compression.GZipStream]::new($compressed, [IO.Compression.CompressionMode]::Decompress))
+    try { $rulesScript = $reader.ReadToEnd() } finally { $reader.Dispose() }
     $pipeName = 'windshare-network-' + [Guid]::NewGuid().ToString('N')
     $security = [IO.Pipes.PipeSecurity]::new()
     $security.SetAccessRuleProtection($true, $false)
@@ -27,7 +32,14 @@ try {
     $pipe = [IO.Pipes.NamedPipeServerStream]::new($pipeName, [IO.Pipes.PipeDirection]::In, 1,
         [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous, $pipeBufferBytes, $pipeBufferBytes, $security)
     $connection = $pipe.BeginWaitForConnection($null, $null)
-    $childScript = '$ResultPipe = ''' + $pipeName + "'`n" + $RulesScript
+    # Process creation excludes UAC consent but counts a stalled PowerShell startup.
+    $childScript = @"
+`$ErrorActionPreference = 'Stop'
+`$ResultPipe = '$pipeName'
+`$WriterDeadline = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().AddMilliseconds($WriterTimeoutMilliseconds)
+$WriterBindings
+$rulesScript
+"@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript))
     # Windows PowerShell's Start-Process discards the native error on ShellExecute
     # failure. Process.Start preserves ERROR_CANCELLED even on localized systems.
@@ -61,8 +73,7 @@ try {
         $result | ConvertTo-Json -Compress
     } finally { $reader.Dispose() }
 } catch {
-    # After launch the writer may commit even after the pipe closes. Only
-    # startup errors can speak for the writer without a verified reply.
+    # An already submitted change can commit after the pipe closes.
     $code = $null
     if ($null -eq $process) {
         $code = 1

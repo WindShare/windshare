@@ -8,10 +8,21 @@ import (
 	"testing"
 )
 
+func quotePowerShell(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
+
+func testRuleExecutable(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "Wind's ‘$app’ [preview].exe")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // These subprocess tests shadow every firewall command. They exercise the shipped
 // scripts and PowerShell's actual quoting/JSON behavior without changing host policy.
 func TestWindowsOwnedRuleWriter(t *testing.T) {
-	const executable = `C:\Wind's ‘$app’ [preview]\wind.exe`
+	installed := testRuleExecutable(t)
 	for _, test := range []struct {
 		scenario    string
 		action      RuleAction
@@ -20,6 +31,8 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 		ownedBefore int
 	}{
 		{"new", AddMissingRules, 0, "+UDP +TCP", 0},
+		{"uninstalled", AddMissingRules, 2, "", 0},
+		{"expired-after-udp", AddMissingRules, 1460, "+UDP", 0},
 		{"existing", AddMissingRules, 0, "", 2},
 		{"missing-tcp", AddMissingRules, 0, "+TCP", 1},
 		{"external-udp", AddMissingRules, 0, "+TCP", 0},
@@ -30,7 +43,9 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 		{"external-read-error", AddMissingRules, 1, "", 0},
 		{"external-missing-port", AddMissingRules, 1, "", 0},
 		{"restore", RestoreRules, 0, "-UDP +UDP -TCP +TCP", 2},
+		{"expired-during-restore", RestoreRules, 1460, "-UDP +UDP", 2},
 		{"remove", RemoveRules, 0, "-UDP -TCP", 2},
+		{"expired-during-remove", RemoveRules, 1460, "-UDP", 2},
 		{"conflict", RestoreRules, 10, "", 1},
 		{"failure", AddMissingRules, 1, "", 1},
 		{"partial", AddMissingRules, 1, "+UDP", 0},
@@ -38,6 +53,10 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 	} {
 		t.Run(test.scenario, func(t *testing.T) {
 			t.Parallel()
+			executable := installed
+			if test.scenario == "uninstalled" || test.action == RemoveRules {
+				executable += ".missing"
+			}
 			log := filepath.Join(t.TempDir(), "calls.jsonl")
 			prefix := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = " + quotePowerShell(test.scenario) + "\n" + fakeRuleCommands
 			output, runErr := runPowerShell(t.Context(), prefix+ruleScript(executable, test.action))
@@ -104,7 +123,7 @@ function Get-NetFirewallRule {
     }
     if ($PolicyStore -ne 'PersistentStore' -or $Name.Count -ne 2) { throw 'Unexpected rule store.' }
     if ($Scenario -eq 'read-error') { Write-Error 'Policy unavailable.'; return }
-    if ($Scenario -in 'new','partial' -or $Scenario -like 'external-*') { return }
+    if ($Scenario -in 'new','partial','uninstalled','expired-after-udp' -or $Scenario -like 'external-*') { return }
     foreach ($plan in $plans) {
         if ($plan.Name -notin $Name) { throw 'Missing rule identity.' }
         if ($Scenario -in 'missing-tcp','failure','owned-udp-external-tcp' -and $plan.Protocol -eq 'TCP') { continue }
@@ -149,11 +168,15 @@ function Get-NetFirewallPortFilter {
 }
 function Remove-NetFirewallRule {
     [CmdletBinding()] param([Parameter(ValueFromPipeline)]$Rule)
-    process { @{ Operation = 'remove'; Protocol = $Rule.Protocol } | ConvertTo-Json -Compress | Add-Content -Encoding UTF8 -LiteralPath $CallLog }
+    process {
+        if ($Scenario -like 'expired-during-*') { $script:WriterDeadline = [DateTime]::MinValue }
+        @{ Operation = 'remove'; Protocol = $Rule.Protocol } | ConvertTo-Json -Compress | Add-Content -Encoding UTF8 -LiteralPath $CallLog
+    }
 }
 function New-NetFirewallRule {
     [CmdletBinding()] param($Name, $DisplayName, $Group, $Program, $Direction, $Action, $Protocol, $Profile, $Enabled, $PolicyStore)
     if ($Scenario -in 'failure','partial' -and $Protocol -eq 'TCP') { throw 'Injected rule write failure.' }
+    if ($Scenario -eq 'expired-after-udp') { $script:WriterDeadline = [DateTime]::MinValue }
     @{ Operation = 'create'; Name = $Name; Group = $Group; Program = $Program; Direction = $Direction;
         Action = $Action; Protocol = $Protocol; Profile = $Profile; Enabled = $Enabled } |
         ConvertTo-Json -Compress | Add-Content -Encoding UTF8 -LiteralPath $CallLog

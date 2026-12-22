@@ -1,10 +1,11 @@
 package platformsetup
 
 import (
+	"bytes"
+	"compress/gzip"
 	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
-	"strings"
 	"unicode/utf16"
 )
 
@@ -22,8 +23,6 @@ var rulesScript string
 //go:embed windows/elevate.ps1
 var elevateScript string
 
-func quotePowerShell(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
-
 func encodePowerShell(script string) string {
 	units := utf16.Encode([]rune(script))
 	buffer := make([]byte, 2*len(units))
@@ -34,7 +33,12 @@ func encodePowerShell(script string) string {
 }
 
 func elevatedRuleScript(script string) string {
-	return "& {\n" + elevateScript + "\n} -RulesScript " + quotePowerShell(script)
+	// The wrapper and writer share one Windows command line, as in desktop Setup.
+	var packed bytes.Buffer
+	writer := gzip.NewWriter(&packed)
+	_, _ = writer.Write([]byte(script))
+	_ = writer.Close()
+	return "& {\n" + elevateScript + "\n} -PackedWriter '" + base64.StdEncoding.EncodeToString(packed.Bytes()) + "'"
 }
 
 func ruleScript(executable string, action RuleAction) string {

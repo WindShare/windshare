@@ -2,6 +2,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ownedGroup = 'WindShare installation'
+$fileNotFound = 2
+$operationTimeout = 1460
 $resultCode = 0
 $changed = $false
 $preservedBlock = $false
@@ -54,8 +56,18 @@ try {
         $rule = $owned[$plan.Name]
         if ($RuleAction -eq 'add-missing') {
             if ($rule -or $coveredProtocols['Any'] -or $coveredProtocols[$plan.Protocol]) { continue }
-        } elseif ($rule) {
-            # Explicit repair recreates the definition to clear stale filters.
+            if (-not [IO.File]::Exists($path)) {
+                $resultCode = $fileNotFound
+                throw 'The target executable is no longer available.'
+            }
+        } elseif ($RuleAction -eq 'remove' -and -not $rule) { continue }
+        # A slow lookup or the previous protocol may outlive the caller. Keep
+        # explicit repair's remove/recreate pair together once it has started.
+        if ((Test-Path variable:WriterDeadline) -and [DateTime]::UtcNow -ge $WriterDeadline) {
+            $resultCode = $operationTimeout
+            throw 'The firewall rule operation expired.'
+        }
+        if ($rule) {
             $rule | Remove-NetFirewallRule -ErrorAction Stop
             $changed = $true
         }
@@ -78,7 +90,9 @@ $result = @{
 # The elevated writer reports through a parent-owned pipe, never a privileged
 # write to a caller-controlled file path. Preferences stay in the ordinary process.
 if (Test-Path variable:ResultPipe) {
-    $resultConnectTimeoutMilliseconds = 5000
+    # The parent starts listening before launch. Once expired, only try an
+    # immediate delivery in case it is still waiting for the result.
+    $resultConnectTimeoutMilliseconds = if ([DateTime]::UtcNow -ge $WriterDeadline) { 0 } else { 5000 }
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $ResultPipe, [IO.Pipes.PipeDirection]::Out)
     try {
         $pipe.Connect($resultConnectTimeoutMilliseconds)
