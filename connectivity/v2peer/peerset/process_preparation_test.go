@@ -175,7 +175,7 @@ func TestProcessQueueUsesWaveTimeAndPreservesCompleteNativeCheckingOpportunity(t
 		t.Fatal("queue reset wave", opportunity.budget)
 	}
 	results := make(chan Result, 1)
-	go func() { result, _ := path.executePrepared(opportunity); results <- result }()
+	go func() { results <- path.executePrepared(opportunity).result }()
 	receive(t, started)
 	actual := receive(t, captured)
 	if actual.SocketLease.Endpoints()[0].Addr() != netip.MustParseAddr("192.0.2.1") {

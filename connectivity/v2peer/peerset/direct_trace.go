@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	directEventAdmitted = "direct_path_admitted"
-	directEventClosed   = "direct_path_closed"
+	directEventAdmitted      = "direct_path_admitted"
+	directEventClosed        = "direct_path_closed"
+	directEventWaveRestarted = "direct_wave_restarted"
 
 	directReasonContentStalled = "content_stalled"
 	directReasonLaneLost       = "lane_lost"
@@ -18,6 +19,29 @@ const (
 	directReasonPathRetired    = "path_retired"
 	directReasonPrewarmExpired = "prewarm_expired"
 )
+
+func (p *Path) traceDirectWaveRestarted(generation uint64, attempts int) {
+	if !p.config.Trace.Enabled() {
+		return
+	}
+	fields := diag.Fields{
+		"reason":                diag.Text(directReasonNetworkChanged),
+		"network_generation_id": diag.Uint(generation),
+		"attempts":              diag.Uint(uint64(max(attempts, 0))),
+	}
+	correlation := diag.Fields{}
+	if p.key.session != (protocolsession.ProtocolSessionID{}) {
+		correlation["protocol_session_id"] = diag.Identity(p.key.session[:])
+	}
+	if p.key.path != (v2signal.PeerPathID{}) {
+		correlation["peer_path_id"] = diag.Identity(p.key.path[:])
+	}
+	record := diag.New(directEventWaveRestarted, fields)
+	if len(correlation) > 0 {
+		record = record.Correlate(correlation)
+	}
+	p.config.Trace.Emit(record)
+}
 
 // traceDirectPath links direct path recovery identities with session lane
 // ownership so -trace correlates native_connectivity and lane_settlement

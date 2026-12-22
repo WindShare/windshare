@@ -536,7 +536,7 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			tc.setup(startPath.ctx, startCancel, startPath)
 			startCalled := false
 			refunded := false
-			gotStart, progress := startPath.executeStart(
+			gotStart := startPath.executeStart(
 				func(context.Context, v2signal.Binding) (Attempt, error) {
 					startCalled = true
 					return newAttempt(), nil
@@ -556,10 +556,10 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			if !refunded {
 				t.Fatal("executeStart did not settle attempt budget on early stop")
 			}
-			if progress != attemptUnstarted {
-				t.Fatalf("executeStart progress = %v, want attemptUnstarted", progress)
+			if gotStart.progress != attemptUnstarted {
+				t.Fatalf("executeStart progress = %v, want attemptUnstarted", gotStart.progress)
 			}
-			assertResult(t, "executeStart", gotStart, tc.wantStopped, tc.wantScope, tc.wantCause)
+			assertResult(t, "executeStart", gotStart.result, tc.wantStopped, tc.wantScope, tc.wantCause)
 
 			// 3. awaitContentDemand() must honor the same precedence while preserving closing atomicity.
 			awaitPath, awaitCancel := newPath(BrowseDemand)
@@ -671,7 +671,7 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 		cancel()
 
 		wave := recoveryWave{started: clock.Now(), attempts: 1, opportunities: 1}
-		result, progress := path.executeStart(
+		exec := path.executeStart(
 			func(context.Context, v2signal.Binding) (Attempt, error) {
 				t.Fatal("starter invoked after cancel")
 				return nil, nil
@@ -680,7 +680,7 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			DefaultAttemptBudget,
 			refund,
 		)
-		stop := path.afterAttempt(&wave, result, progress)
+		stop := path.afterAttempt(&wave, exec)
 		if stop == nil || !stop.Stopped || stop.Scope != "" || stop.Cause != nil {
 			t.Fatalf("afterAttempt = %+v, want clean Stopped", stop)
 		}

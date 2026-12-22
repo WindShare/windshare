@@ -36,6 +36,13 @@ const (
 	attemptAdmitted
 )
 
+type attemptExecution struct {
+	result     Result
+	progress   attemptProgress
+	started    time.Time
+	generation uint64
+}
+
 type attemptOpportunity struct {
 	binding v2signal.Binding
 	start   Starter
@@ -57,6 +64,7 @@ func (p *Path) run() {
 			p.finish(*stop)
 			return
 		}
+		p.rotateLocalWave(&wave)
 		if wave.exhausted(p.owner.config.Clock.Now(), p.minimumOpportunity()) {
 			if stop := p.nextWave(&wave); stop != nil {
 				p.finish(*stop)
@@ -74,12 +82,8 @@ func (p *Path) run() {
 		wave.attempts++
 		wave.opportunities++
 		p.setResourceActive(true)
-		started := p.owner.config.Clock.Now()
-		result, progress := p.executePrepared(opportunity)
-		if progress == attemptStarted {
-			p.rearmLocalWave(&wave, started, attemptStarted)
-		}
-		if stop := p.afterAttempt(&wave, result, progress); stop != nil {
+		attempt := p.executePrepared(opportunity)
+		if stop := p.afterAttempt(&wave, attempt); stop != nil {
 			p.finish(*stop)
 			return
 		}
@@ -145,6 +149,7 @@ func (w recoveryWave) exhausted(now time.Time, minimum time.Duration) bool {
 	return w.attempts >= AttemptsPerWave || ((w.opportunities > 0 || w.attempts > 0) && w.remaining(now) < minimum)
 }
 func (p *Path) nextWave(wave *recoveryWave) *Result {
+	prevGeneration := wave.generation
 	p.deferred.settle(false, 0)
 	p.deferred = nil
 	p.setResourceActive(false)
@@ -170,6 +175,9 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 	// Discard stale connectivity hints from the spent wave so the fresh wave
 	// keeps its deferred late-mapping opportunity intact.
 	*wave = p.freshWave()
+	if wave.generation > prevGeneration {
+		p.traceDirectWaveRestarted(wave.generation, 0)
+	}
 	return nil
 }
 func (p *Path) reserveMappingOpportunity(now time.Time) {
@@ -193,10 +201,12 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 	if stop := p.stopReason(); stop != nil {
 		return nil, stop
 	}
+	if p.hasPendingLocalWave(*wave) {
+		// Re-enter Path.run so the single rotation gate starts a fresh wave
+		// before reserving or spending the superseded wave's final slot.
+		return nil, nil
+	}
 	now := p.owner.config.Clock.Now()
-	// A switch can also wake the old router's mapping wait. Reconcile before
-	// taking its last reservation or applying its remaining time limit.
-	p.rearmLocalWave(wave, now, attemptUnstarted)
 	if wave.attempts == 0 {
 		p.reserveMappingOpportunity(now)
 	}
@@ -232,13 +242,17 @@ func (p *Path) prepareOpportunity(wave *recoveryWave) (*attemptOpportunity, *Res
 	refund(0)
 	wave.attempts++
 	wave.opportunities++
-	return nil, p.afterAttempt(wave, Result{Cause: err, Stopped: p.ctx.Err() != nil}, attemptUnstarted)
+	return nil, p.afterAttempt(wave, attemptExecution{
+		result:   Result{Cause: err, Stopped: p.ctx.Err() != nil},
+		progress: attemptUnstarted,
+	})
 }
 
 func (p *Path) reserveAttemptBudget(now time.Time, attempts int, limit time.Duration) (func(time.Duration), time.Duration) {
-	// A mapping notice can spend the late reservation early. A network
-	// switch alone says nothing about the new router's mapping readiness.
-	if p.deferred != nil && (p.hasMappingHint() || attempts == AttemptsPerWave-1) {
+	// Attempt 1 uses ordinary budget when available so a pre-existing or
+	// coalesced mapping notice cannot consume the new wave's late-mapping
+	// reservation before the local router has had a chance to map.
+	if p.deferred != nil && ((attempts > 0 && p.hasMappingHint()) || attempts == AttemptsPerWave-1) {
 		return p.takeDeferred(), 0
 	}
 	refund, delay := p.budget().reserve(now, limit)
@@ -270,13 +284,14 @@ func (p *Path) freshBinding() (v2signal.Binding, error) {
 	}
 	return binding, nil
 }
-func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptProgress) *Result {
+func (p *Path) afterAttempt(wave *recoveryWave, attempt attemptExecution) *Result {
+	result, progress := attempt.result, attempt.progress
 	deferred := result.Scope == protocolsession.PeerFailureResourceDeferred || errors.Is(result.Cause, socketauthority.ErrCapacity) ||
 		(progress == attemptUnstarted && errors.Is(result.Cause, context.DeadlineExceeded))
 	if progress == attemptUnstarted || (deferred && progress == attemptStarted) {
 		p.budget().refundUnstartedAttempt()
 	}
-	p.setResourceActive(p.deferred != nil)
+	p.setResourceActive(p.deferred != nil || p.keepResourceForLocalWave(*wave, attempt))
 	if p.config.Purpose == v2signal.ThroughputExploration {
 		return &result
 	}
@@ -307,10 +322,11 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 		return nil
 	}
 	if !p.config.StopAfterWave && errors.Is(result.Cause, errNetworkGenerationReplaced) {
-		// A stale lease can race a reservation made for the new network.
-		// It spent session budget but never tried that network.
-		wave.attempts--
+		p.rollbackStaleWaveSlot(wave, attempt.generation)
 		return nil
+	}
+	if progress == attemptStarted {
+		p.adoptReplacementWave(wave, attempt.started, attempt.generation)
 	}
 	delay := time.Duration(wave.attempts) * time.Second
 	if !p.wait(delay, waitForConnectivity) {
@@ -345,8 +361,9 @@ func (p *Path) awaitContentDemand() *Result {
 	}
 }
 
-func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity time.Duration, refund func(time.Duration)) (result Result, progress attemptProgress) {
+func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity time.Duration, refund func(time.Duration)) (exec attemptExecution) {
 	started := p.owner.config.Clock.Now()
+	exec.started = started
 	charged := false
 	settle := func() {
 		if !charged {
@@ -362,7 +379,8 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	preStartHints := p.hints.snapshot()
 	p.mu.Unlock()
 	if stop := p.stopReasonFor(demand, retired); stop != nil {
-		return *stop, attemptUnstarted
+		exec.result, exec.progress = *stop, attemptUnstarted
+		return exec
 	}
 	child, cancel := context.WithCancel(p.ctx)
 	defer cancel()
@@ -395,21 +413,48 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 			// The attempt spent its opportunity in start() (or returned right as
 			// the deadline watchdog fired); settle pre-start hints for a current
 			// generation so stale notices cannot bypass post-timeout retry waits.
-			activeGen := p.activeStartGeneration(startGeneration)
-			p.mu.Lock()
-			p.hints.settleStarted(preStartHints, activeGen, p.replacedGeneration)
-			p.mu.Unlock()
+			exec.generation = p.settleStartedGeneration(binding, startGeneration, preStartHints, false)
 		}
 		p.closeAttempt(attempt)
-		return Result{Cause: context.DeadlineExceeded, Stopped: p.ctx.Err() != nil}, attemptStarted
+		exec.result = Result{Cause: context.DeadlineExceeded, Stopped: p.ctx.Err() != nil}
+		exec.progress = attemptStarted
+		return exec
 	}
 	if err != nil || attempt == nil {
-		return Result{Cause: err}, attemptStarted
+		p.observeFailedStartReplacement(startGeneration)
+		exec.result, exec.progress = Result{Cause: err}, attemptStarted
+		return exec
 	}
+	exec.generation = p.settleStartedGeneration(binding, startGeneration, preStartHints, true)
+	var admittedLane session.LaneIdentity
+	var closeReason string
+	defer func() {
+		p.teardownStartedAttempt(binding, attempt, admittedLane, closeReason, &exec.result)
+	}()
+	lane, terminal, admitted := p.awaitAttemptAdmission(
+		attempt, cancel, deadline, timer.Stop, settle,
+	)
+	if !admitted {
+		exec.result, exec.progress = terminal, attemptStarted
+		return exec
+	}
+	// The attempt has already retired signaling and confirmed an admitted outcome;
+	// drop it before long-lived lane supervision so ReceiverAttempt can be reclaimed.
+	attempt = nil
+	admittedLane = lane
+	exec.result, closeReason = p.superviseAdmittedLane(binding, admittedLane)
+	exec.progress = attemptAdmitted
+	return exec
+}
+
+func (p *Path) settleStartedGeneration(binding v2signal.Binding, startGeneration uint64, preStartHints hintSnapshot, activate bool) uint64 {
 	activeGen := p.activeStartGeneration(startGeneration)
 	p.mu.Lock()
-	p.binding = binding
-	p.activeGeneration = activeGen
+	if activate {
+		p.binding = binding
+		p.activeGeneration = activeGen
+	}
+	p.recordStartedReplacementLocked(startGeneration, activeGen)
 	// Settle hints already covered by this started attempt (same-generation
 	// localNetwork, plus pre-start remote/mapping hints captured before
 	// start()) so a subsequent failure does not skip backoff, mapping waits,
@@ -417,47 +462,35 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	// admission entry interrupts them immediately.
 	p.hints.settleStarted(preStartHints, activeGen, p.replacedGeneration)
 	p.mu.Unlock()
-	var admittedLane session.LaneIdentity
-	var closeReason string
-	defer func() {
-		p.mu.Lock()
-		// Revoke recovery authority before joining the old provider. A late
-		// observation during Close must not restart the next generation.
-		p.binding = v2signal.Binding{}
-		p.lane = session.LaneIdentity{}
-		p.laneDone = nil
-		p.activeGeneration = 0
-		p.contentRestartLane = session.LaneIdentity{}
-		p.mu.Unlock()
-		if attempt != nil {
-			p.closeAttempt(attempt)
-			// Joining attempt.Close() can surface a raced session-terminal outcome
-			// that lost a select race against deadline, wake, or owner cancellation.
-			if result.Scope != protocolsession.PeerFailureSessionTerminal {
-				outcome := attempt.Outcome()
-				if outcome.RequiresSessionClose() || (!result.Stopped && isSessionTerminalOutcome(outcome)) {
-					result = resultFromAttemptOutcome(outcome, p.ctx.Err() != nil)
-				}
+	return activeGen
+}
+
+func (p *Path) teardownStartedAttempt(binding v2signal.Binding, attempt Attempt, admittedLane session.LaneIdentity, closeReason string, result *Result) {
+	p.mu.Lock()
+	// Revoke recovery authority before joining the old provider. A late
+	// observation during Close must not restart the next generation.
+	p.binding = v2signal.Binding{}
+	p.lane = session.LaneIdentity{}
+	p.laneDone = nil
+	p.activeGeneration = 0
+	p.contentRestartLane = session.LaneIdentity{}
+	p.mu.Unlock()
+	if attempt != nil {
+		p.closeAttempt(attempt)
+		// Joining attempt.Close() can surface a raced session-terminal outcome
+		// that lost a select race against deadline, wake, or owner cancellation.
+		if result.Scope != protocolsession.PeerFailureSessionTerminal {
+			outcome := attempt.Outcome()
+			if outcome.RequiresSessionClose() || (!result.Stopped && isSessionTerminalOutcome(outcome)) {
+				*result = resultFromAttemptOutcome(outcome, p.ctx.Err() != nil)
 			}
-		} else if admittedLane.ID != 0 && p.config.Content != nil {
-			p.config.Content.DetachLane(admittedLane)
 		}
-		if closeReason != "" {
-			p.traceDirectPath(directEventClosed, binding, admittedLane, closeReason)
-		}
-	}()
-	lane, terminal, admitted := p.awaitAttemptAdmission(
-		attempt, cancel, deadline, timer.Stop, settle,
-	)
-	if !admitted {
-		return terminal, attemptStarted
+	} else if admittedLane.ID != 0 && p.config.Content != nil {
+		p.config.Content.DetachLane(admittedLane)
 	}
-	// The attempt has already retired signaling and confirmed an admitted outcome;
-	// drop it before long-lived lane supervision so ReceiverAttempt can be reclaimed.
-	attempt = nil
-	admittedLane = lane
-	result, closeReason = p.superviseAdmittedLane(binding, admittedLane)
-	return result, attemptAdmitted
+	if closeReason != "" {
+		p.traceDirectPath(directEventClosed, binding, admittedLane, closeReason)
+	}
 }
 
 func (p *Path) activeStartGeneration(startGeneration uint64) uint64 {

@@ -81,12 +81,6 @@ func (p *Path) resourceDemand(direct bool) uint64 {
 	if generation > 0 {
 		p.mu.Lock()
 		if generation > p.networkGeneration {
-			// A successful Start can install the replacement lease before the
-			// maintenance goroutine drains LocalNetworkChanged. Otherwise the
-			// monotonic check there would discard the only proof of a switch.
-			if p.networkGeneration != 0 && !p.retired {
-				p.recordReplacementLocked(generation)
-			}
 			p.networkGeneration = generation
 		}
 		p.mu.Unlock()
@@ -111,6 +105,32 @@ func (p *Path) hasMappingHint() bool {
 func (p *Path) recordReplacementLocked(generation uint64) {
 	p.hints.recordLocalNetwork()
 	p.replacedGeneration = generation
+}
+
+// recordStartedReplacementLocked advances replacedGeneration when Start
+// installs a newer local lease before LocalNetworkChanged arrives, without
+// synthesizing an unsettled localNetwork hint for an attempt already on it.
+func (p *Path) recordStartedReplacementLocked(startGeneration, activeGen uint64) {
+	if startGeneration != 0 && activeGen > startGeneration && activeGen > p.replacedGeneration && !p.retired {
+		p.replacedGeneration = activeGen
+	}
+}
+
+// observeFailedStartReplacement records a local network switch when a failed
+// Start still installed a newer lease before LocalNetworkChanged arrived.
+func (p *Path) observeFailedStartReplacement(startGeneration uint64) {
+	if startGeneration == 0 {
+		return
+	}
+	leaseGen := p.resourceDemand(false)
+	if leaseGen <= startGeneration {
+		return
+	}
+	p.mu.Lock()
+	if !p.retired && leaseGen > p.replacedGeneration {
+		p.recordReplacementLocked(leaseGen)
+	}
+	p.mu.Unlock()
 }
 
 func (p *Path) mappingDemand() bool {

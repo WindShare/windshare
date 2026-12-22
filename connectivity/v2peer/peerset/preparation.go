@@ -42,7 +42,7 @@ func (p *Path) prepareProvider(wave *recoveryWave, binding v2signal.Binding, lim
 	return opportunity, nil
 }
 
-func (p *Path) executePrepared(opportunity *attemptOpportunity) (Result, attemptProgress) {
+func (p *Path) executePrepared(opportunity *attemptOpportunity) attemptExecution {
 	if opportunity.close != nil {
 		defer opportunity.close()
 	}

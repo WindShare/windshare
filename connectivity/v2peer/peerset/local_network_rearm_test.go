@@ -871,7 +871,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		})
 
 		// If Start fails before installing gen-2 lease, localNetwork must stay pending.
-		_, _ = path.executeStart(
+		_ = path.executeStart(
 			func(context.Context, v2signal.Binding) (Attempt, error) {
 				return nil, nativepeer.ErrAdmission
 			},
@@ -890,7 +890,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		case <-path.wake:
 		default:
 		}
-		staleResult, staleProgress := path.executeStart(
+		stale := path.executeStart(
 			func(context.Context, v2signal.Binding) (Attempt, error) {
 				return newAttempt(), nil
 			},
@@ -898,15 +898,15 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			DefaultAttemptBudget,
 			func(time.Duration) {},
 		)
-		if staleProgress != attemptStarted || !errors.Is(staleResult.Cause, errNetworkGenerationReplaced) {
-			t.Fatalf("stale-generation live attempt = (%+v, %v), want (errNetworkGenerationReplaced, attemptStarted)", staleResult, staleProgress)
+		if stale.progress != attemptStarted || !errors.Is(stale.result.Cause, errNetworkGenerationReplaced) {
+			t.Fatalf("stale-generation live attempt = (%+v, %v), want (errNetworkGenerationReplaced, attemptStarted)", stale.result, stale.progress)
 		}
 		if hints := pendingHints(path); !hints.localNetwork {
 			t.Fatalf("stale-generation live attempt cleared localNetwork hint: %+v", hints)
 		}
 
 		// Once Start installs gen-2 lease and returns a live attempt, localNetwork clears.
-		_, _ = path.executeStart(
+		_ = path.executeStart(
 			func(context.Context, v2signal.Binding) (Attempt, error) {
 				_, _ = native.NewPeerConnection(t.Context(), nativepeer.AttemptRequest{
 					ProtocolSessionID: [16]byte(sessionID),

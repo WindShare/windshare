@@ -34,7 +34,10 @@ func TestResourceDeferralsPreserveNegotiationAllowanceButNotWaveDeadline(t *test
 		opportunity.refund(0)
 		settled := make(chan *Result, 1)
 		go func() {
-			settled <- path.afterAttempt(&wave, Result{Scope: protocolsession.PeerFailureResourceDeferred}, attemptStarted)
+			settled <- path.afterAttempt(&wave, attemptExecution{
+				result:   Result{Scope: protocolsession.PeerFailureResourceDeferred},
+				progress: attemptStarted,
+			})
 		}()
 		timer := nextTimer(t, clock, ResourceRetryDelay)
 		clock.advance(ResourceRetryDelay)
@@ -69,7 +72,10 @@ func TestResourceRetryRemainsCancelable(t *testing.T) {
 	wave := recoveryWave{started: clock.Now(), attempts: 1, opportunities: 1}
 	done := make(chan *Result, 1)
 	go func() {
-		done <- path.afterAttempt(&wave, Result{Scope: protocolsession.PeerFailureResourceDeferred}, attemptStarted)
+		done <- path.afterAttempt(&wave, attemptExecution{
+			result:   Result{Scope: protocolsession.PeerFailureResourceDeferred},
+			progress: attemptStarted,
+		})
 	}()
 	nextTimer(t, clock, time.Second)
 	cancel()
