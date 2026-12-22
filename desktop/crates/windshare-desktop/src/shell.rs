@@ -162,7 +162,7 @@ impl Desktop {
                     locale.text(label),
                     Icon::Help,
                     ButtonStyle::Navigation,
-                    Action::Help,
+                    Action::About,
                     cx,
                 )
                 .full_width()

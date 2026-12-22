@@ -140,7 +140,7 @@ impl Desktop {
             Action::ClearCompletedTransfers => self.clear_completed_native_receives(cx),
             Action::ToggleGrid => self.grid = !self.grid,
             Action::Detail(id) => self.open_overlay(Overlay::Detail(id), window, cx),
-            Action::Help => self.open_overlay(Overlay::Help, window, cx),
+            Action::About => self.open_overlay(Overlay::About, window, cx),
             Action::Close => self.close_overlay(window, cx),
             Action::CopyLink(id, kind) => self.copy_link(id, kind, cx),
             Action::ToggleLink(id) => self.toggle_link(id),

@@ -23,10 +23,6 @@ use windshare_ui::{Icon, Input, Tone};
 #[path = "state_tests.rs"]
 mod tests;
 
-/// Latin-column display width threshold above which truncated item names show a full-name tooltip.
-pub const LONG_NAME_TOOLTIP_COLUMNS: usize = 20;
-/// Latin-column display width threshold above which truncated headings/dialog titles show a tooltip.
-pub const LONG_TITLE_TOOLTIP_COLUMNS: usize = 24;
 /// Grace delay before revealing in-place browse loading chrome so fast LAN transitions never flash.
 pub const BROWSE_LOADING_REVEAL_DELAY: Duration = Duration::from_millis(220);
 
@@ -361,14 +357,6 @@ impl ReceiveUiState {
         };
         Some((selection, origin))
     }
-}
-
-/// Estimates display width in Latin-column units (non-ASCII counts as 2) to decide
-/// whether a truncated filename or folder heading benefits from a full-name tooltip.
-pub fn display_width_columns(text: &str) -> usize {
-    text.chars()
-        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-        .sum()
 }
 
 pub fn file_icon_for_name(name: &str) -> (Icon, Tone) {

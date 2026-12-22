@@ -2,10 +2,7 @@ use super::{
     browser::ExplorerScope,
     browser_table as table,
     preview_model::can_preview_entry,
-    state::{
-        EntrySelectionState, EntryTransferBadge, LONG_NAME_TOOLTIP_COLUMNS, SelectionAction,
-        display_width_columns, file_icon_for_name,
-    },
+    state::{EntrySelectionState, EntryTransferBadge, SelectionAction, file_icon_for_name},
 };
 use crate::{
     desktop::Desktop,
@@ -19,8 +16,8 @@ use windshare_host::{
     ReceiveTransferKind,
 };
 use windshare_ui::{
-    Button, ButtonStyle, Icon, StatefulHover, Theme, Tone, column, icon, row, tabular_figures,
-    text_tooltip,
+    Button, ButtonStyle, Icon, StatefulHover, Theme, Tone, column, icon, needs_filename_tooltip,
+    row, tabular_figures, text_tooltip,
 };
 
 #[cfg(test)]
@@ -335,7 +332,7 @@ impl Desktop {
         } else {
             file_icon_for_name(&entry.name)
         };
-        let long = display_width_columns(&display_name) > LONG_NAME_TOOLTIP_COLUMNS;
+        let long = needs_filename_tooltip(&display_name);
         let previewable = action == Some(OpenEntryAction::Preview);
         let label: SharedString = if previewable {
             format!("{} · {display_name}", language(cx).text(Text::Preview)).into()

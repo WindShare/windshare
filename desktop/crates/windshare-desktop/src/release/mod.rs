@@ -223,7 +223,7 @@ impl Desktop {
             || self
                 .overlays
                 .iter()
-                .any(|frame| matches!(frame.content, Overlay::Help))
+                .any(|frame| matches!(frame.content, Overlay::About))
         {
             cx.notify();
         }

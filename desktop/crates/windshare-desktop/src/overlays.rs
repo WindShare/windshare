@@ -1,17 +1,16 @@
-use crate::localization::{Text, language};
 use crate::{
     desktop::Desktop,
+    localization::{Text, language},
     model::{Action, Overlay},
     motion::{SpiritMood, scaled_spirit},
-    receiving::{LONG_TITLE_TOOLTIP_COLUMNS, display_width_columns},
     sharing::{detail_width, enlarged_qr_side},
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, Div, FocusHandle, MouseButton, Role, Subscription, Window,
-    ease_out_quint, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Div, FocusHandle, MouseButton, Role, SharedString,
+    Subscription, Window, div, ease_out_quint, prelude::*, px,
 };
 use std::time::Duration;
-use windshare_ui::{ButtonStyle, Icon, MOTION_MS, Theme, Tone, column, row, text_tooltip};
+use windshare_ui::{ButtonStyle, FONT, Icon, MOTION_MS, Theme, Tone, column, row};
 
 #[cfg(test)]
 #[path = "overlays_tests.rs"]
@@ -20,7 +19,8 @@ mod tests;
 pub const OVERLAY_MARGIN: f32 = 40.;
 pub const OVERLAY_PADDING: f32 = 30.;
 const DEFAULT_OVERLAY_WIDTH: f32 = 540.;
-const ABOUT_OVERLAY_WIDTH: f32 = 580.;
+const ABOUT_OVERLAY_WIDTH: f32 = 480.;
+const ABOUT_SPIRIT_SCALE: f32 = 0.4;
 
 pub struct OverlayFrame {
     pub content: Overlay,
@@ -191,7 +191,7 @@ impl Desktop {
     ) -> impl IntoElement {
         let locale = language(cx);
         let theme = Theme::current(window, cx);
-        let (title, width, content): (gpui::SharedString, f32, AnyElement) = match &frame.content {
+        let (title, width, content): (SharedString, f32, AnyElement) = match &frame.content {
             Overlay::Detail(id) => {
                 let share = self.shares.iter().find(|share| share.id == *id);
                 (
@@ -227,10 +227,10 @@ impl Desktop {
                 DEFAULT_OVERLAY_WIDTH,
                 dialog.clone().into_any_element(),
             ),
-            Overlay::Help => (
+            Overlay::About => (
                 locale.text(Text::About).into(),
                 ABOUT_OVERLAY_WIDTH,
-                self.about_dialog(theme, cx).into_any_element(),
+                self.updates.about_section(theme, cx).into_any_element(),
             ),
             Overlay::ReceivePreview => (
                 self.receive_preview_overlay_title(cx).into(),
@@ -240,11 +240,6 @@ impl Desktop {
             ),
         };
         let is_preview_lightbox = matches!(frame.content, Overlay::ReceivePreview);
-        let subtitle = if is_preview_lightbox {
-            self.receive_preview_overlay_subtitle()
-        } else {
-            None
-        };
         let modal = theme
             .card()
             .id(("dialog", frame.sequence))
@@ -263,43 +258,7 @@ impl Desktop {
             .track_focus(&frame.scope)
             .tab_group()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                row()
-                    .justify_between()
-                    .items_start()
-                    .gap(px(20.))
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(4.))
-                            .child({
-                                let long_title =
-                                    display_width_columns(&title) > LONG_TITLE_TOOLTIP_COLUMNS;
-                                theme
-                                    .heading(
-                                        title.clone(),
-                                        if is_preview_lightbox { 20. } else { 26. },
-                                    )
-                                    .id(("dialog-title", frame.sequence))
-                                    .min_w_0()
-                                    .truncate()
-                                    .when(long_title, |node| node.tooltip(text_tooltip(title)))
-                            })
-                            .when_some(subtitle, |col, meta| col.child(theme.caption(meta))),
-                    )
-                    .child(
-                        Self::button(
-                            "dialog-close",
-                            "",
-                            Icon::Close,
-                            ButtonStyle::Ghost,
-                            Action::Close,
-                            cx,
-                        )
-                        .tooltip(locale.text(Text::CloseDialog)),
-                    ),
-            )
+            .child(self.overlay_header(frame, title, theme, cx))
             .child(content);
         row()
             .id(("overlay", frame.sequence))
@@ -328,36 +287,83 @@ impl Desktop {
             )
     }
 
-    fn about_dialog(&self, theme: Theme, cx: &Context<Self>) -> Div {
+    fn overlay_header(
+        &self,
+        frame: &OverlayFrame,
+        title: SharedString,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let close = Self::button(
+            "dialog-close",
+            "",
+            Icon::Close,
+            ButtonStyle::Ghost,
+            Action::Close,
+            cx,
+        )
+        .tooltip(language(cx).text(Text::CloseDialog));
+        let (size, subtitle) = match frame.content {
+            Overlay::About => {
+                // The wordmark replaces the visible title. Keep the localized dialog
+                // name on the frame and the close target independent of the artwork.
+                return self.about_header(theme, cx).child(
+                    div()
+                        .absolute()
+                        .top(px(-OVERLAY_PADDING / 2.))
+                        .right(px(-OVERLAY_PADDING / 2.))
+                        .child(close.compact()),
+                );
+            }
+            Overlay::ReceivePreview => (20., self.receive_preview_overlay_subtitle()),
+            _ => (26., None),
+        };
+        row()
+            .justify_between()
+            .items_start()
+            .gap(px(20.))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(theme.truncated_heading(("dialog-title", frame.sequence), title, size))
+                    .when_some(subtitle, |col, meta| col.child(theme.caption(meta))),
+            )
+            .child(close)
+    }
+
+    fn about_header(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);
+        let caption = if self.runtime.is_preview() {
+            Text::AboutPreview
+        } else {
+            Text::AboutTagline
+        };
         column()
-            .gap(px(12.))
+            .relative()
+            .gap(px(4.))
             .items_center()
             .child(scaled_spirit(
                 "about-spirit",
                 SpiritMood::Happy,
                 Tone::Mint,
-                0.5,
+                ABOUT_SPIRIT_SCALE,
                 cx.reduce_motion(),
             ))
-            .child(theme.heading(locale.text(Text::AboutTagline), 24.))
             .child(
                 theme
-                    .label(locale.text(Text::AboutDescription), 16.)
-                    .text_color(theme.muted_text())
-                    .line_height(px(28.))
+                    .heading(locale.text(Text::WindowTitle), 26.)
+                    .font_family(FONT)
+                    .line_height(px(34.))
+                    .text_color(theme.accent_text()),
+            )
+            .child(
+                theme
+                    .caption(locale.text(caption))
+                    .line_height(px(22.))
                     .text_center(),
             )
-            .when(self.runtime.is_preview(), |col| {
-                col.child(theme.separator()).child(
-                    theme
-                        .caption(locale.text(Text::AboutPreview))
-                        .text_center()
-                        .line_height(px(24.)),
-                )
-            })
-            .child(theme.separator())
-            .child(self.updates.about_section(theme, cx))
     }
 }
 

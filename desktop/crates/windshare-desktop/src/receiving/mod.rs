@@ -22,8 +22,7 @@ mod transfer_dock;
 mod stage_tests;
 
 pub use state::{
-    LONG_NAME_TOOLTIP_COLUMNS, LONG_TITLE_TOOLTIP_COLUMNS, PendingResumeTarget, ReceiveUiState,
-    content_path_text, display_width_columns, file_icon_for_name, short_folder_name,
+    PendingResumeTarget, ReceiveUiState, content_path_text, file_icon_for_name, short_folder_name,
 };
 
 use crate::{

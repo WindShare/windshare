@@ -1,10 +1,7 @@
 use super::{
     browser_table as table,
     presentation::ExplorerFooterMode,
-    state::{
-        EntryTransferBadge, LONG_TITLE_TOOLTIP_COLUMNS, PageSelectionView, SelectionSummary,
-        content_path_text, display_width_columns,
-    },
+    state::{EntryTransferBadge, PageSelectionView, SelectionSummary, content_path_text},
     transfer_dock::{
         CompletedScopeMatch, EXPLORER_FOOTER_HEIGHT, completed_scope_match,
         matching_resumable_transfers,
@@ -22,9 +19,7 @@ use windshare_host::{
     BrowseLoading, Model, ReceiveConnectivity, ReceiveEntry, ReceivePageError, ReceiveSession,
     ReceiveSessionState,
 };
-use windshare_ui::{
-    Button, ButtonStyle, COMPACT_WIDTH, Icon, Theme, Tone, column, icon, row, text_tooltip,
-};
+use windshare_ui::{Button, ButtonStyle, COMPACT_WIDTH, Icon, Theme, Tone, column, icon, row};
 
 #[cfg(test)]
 #[path = "browser_tests.rs"]
@@ -360,15 +355,7 @@ impl Desktop {
                     .min_w_0()
                     .gap(px(10.))
                     .when_some(title, |el, heading| {
-                        let long = display_width_columns(&heading) > LONG_TITLE_TOOLTIP_COLUMNS;
-                        el.child(
-                            theme
-                                .heading(heading.clone(), 20.)
-                                .id("rx-session-title")
-                                .min_w_0()
-                                .truncate()
-                                .when(long, |node| node.tooltip(text_tooltip(heading))),
-                        )
+                        el.child(theme.truncated_heading("rx-session-title", heading, 20.))
                     })
                     .child(theme.badge(locale.text(status_text), status_tone))
                     .when_some(policy_or_route, |el, (label, tone)| {

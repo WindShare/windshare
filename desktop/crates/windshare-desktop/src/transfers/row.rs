@@ -3,10 +3,7 @@ use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
     model::{Action, Transfer, TransferState},
-    receiving::{
-        LONG_NAME_TOOLTIP_COLUMNS, PendingResumeTarget, display_width_columns, file_icon_for_name,
-        short_folder_name,
-    },
+    receiving::{PendingResumeTarget, file_icon_for_name, short_folder_name},
 };
 use gpui::{Div, div, prelude::*, px};
 use std::time::Instant;
@@ -15,7 +12,8 @@ use windshare_host::{
     TransferLaunch,
 };
 use windshare_ui::{
-    Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row, tabular_figures, text_tooltip,
+    Button, ButtonStyle, FONT, Icon, Theme, Tone, column, needs_filename_tooltip, row,
+    tabular_figures, text_tooltip,
 };
 
 impl Desktop {
@@ -65,8 +63,7 @@ impl Desktop {
                             .justify_between()
                             .gap(px(12.))
                             .child({
-                                let long_name = display_width_columns(&display_name)
-                                    > LONG_NAME_TOOLTIP_COLUMNS;
+                                let long_name = needs_filename_tooltip(&display_name);
                                 theme
                                     .heading(display_name.clone(), 16.)
                                     .id(("rx-transfer-name", index))

@@ -98,7 +98,7 @@ pub struct Transfer {
 pub enum Overlay {
     Detail(usize),
     ShareQr(usize),
-    Help,
+    About,
     SharingSetup(
         SharingSetupTarget,
         gpui::Entity<crate::network::SetupDialog>,
@@ -112,7 +112,7 @@ impl std::fmt::Debug for Overlay {
         match self {
             Self::Detail(id) => formatter.debug_tuple("Detail").field(id).finish(),
             Self::ShareQr(id) => formatter.debug_tuple("ShareQr").field(id).finish(),
-            Self::Help => formatter.write_str("Help"),
+            Self::About => formatter.write_str("About"),
             Self::SharingSetup(target, _) => {
                 formatter.debug_tuple("SharingSetup").field(target).finish()
             }
@@ -175,7 +175,7 @@ pub enum Action {
     ToggleTransfer(usize),
     ToggleGrid,
     Close,
-    Help,
+    About,
     SetAutomaticChecks(crate::release::Automatic),
     SetNotifications(crate::preferences::NotificationsPreference),
     TogglePreviewTransferDetails,

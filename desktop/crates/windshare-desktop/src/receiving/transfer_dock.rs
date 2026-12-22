@@ -1,8 +1,4 @@
-use super::{
-    browser::FooterScope,
-    browser_table as table,
-    state::{LONG_NAME_TOOLTIP_COLUMNS, display_width_columns, file_icon_for_name},
-};
+use super::{browser::FooterScope, browser_table as table, state::file_icon_for_name};
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
@@ -19,8 +15,8 @@ use windshare_host::{
     ReceiveTransferState,
 };
 use windshare_ui::{
-    Button, ButtonStyle, FONT, Icon, LARGE_BUTTON_HEIGHT, Theme, Tone, column, row,
-    tabular_figures, text_tooltip,
+    Button, ButtonStyle, FONT, Icon, LARGE_BUTTON_HEIGHT, Theme, Tone, column,
+    needs_filename_tooltip, row, tabular_figures, text_tooltip,
 };
 
 #[cfg(test)]
@@ -260,8 +256,7 @@ impl Desktop {
                     .min_w_0()
                     .gap(px(2.))
                     .child({
-                        let long_name =
-                            display_width_columns(&display_name) > LONG_NAME_TOOLTIP_COLUMNS;
+                        let long_name = needs_filename_tooltip(&display_name);
                         theme
                             .label(display_name.clone(), 15.)
                             .id("dock-transfer-name")

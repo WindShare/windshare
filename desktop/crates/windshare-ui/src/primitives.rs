@@ -1,9 +1,23 @@
-use crate::{Icon, RADIUS, Theme, Tone, icon, typography::ControlText};
+use crate::{Icon, RADIUS, Theme, Tone, icon, text_tooltip, typography::ControlText};
 use gpui::{
     Div, ElementId, FontWeight, Pixels, Point, Role, SharedString, Size, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, Svg, Toggled, Transformation, Window, div,
     prelude::*, px, size, svg,
 };
+
+const LONG_TITLE_TOOLTIP_COLUMNS: usize = 24;
+const LONG_NAME_TOOLTIP_COLUMNS: usize = 20;
+
+// Approximate Latin columns so short labels don't repeat themselves on hover.
+fn display_width_columns(text: &str) -> usize {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+pub fn needs_filename_tooltip(name: &str) -> bool {
+    display_width_columns(name) > LONG_NAME_TOOLTIP_COLUMNS
+}
 
 pub fn vector_sprite(
     path: impl Into<SharedString>,
@@ -70,6 +84,20 @@ impl Theme {
     }
     pub fn heading(self, text: impl Into<SharedString>, size: f32) -> Div {
         self.label(text, size).font_weight(FontWeight::BOLD)
+    }
+    pub fn truncated_heading(
+        self,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        size: f32,
+    ) -> Stateful<Div> {
+        let text = text.into();
+        let long = display_width_columns(&text) > LONG_TITLE_TOOLTIP_COLUMNS;
+        self.heading(text.clone(), size)
+            .id(id)
+            .min_w_0()
+            .truncate()
+            .when(long, |node| node.tooltip(text_tooltip(text)))
     }
     pub fn card(self) -> Div {
         column()

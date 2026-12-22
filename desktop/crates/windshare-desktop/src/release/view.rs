@@ -5,98 +5,145 @@ use crate::{
     model::Action,
     preferences::Persistence,
 };
-use gpui::{Context, Div, prelude::*, px};
-use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
+use gpui::{Context, Div, Role, SharedString, prelude::*, px};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
 const STATUS_HEIGHT: f32 = 50.;
-const CHECK_BUTTON_WIDTH: f32 = 168.;
-const RELEASES_BUTTON_WIDTH: f32 = 172.;
+const CHECK_MIN_WIDTH: f32 = 112.;
+const SECTION_GAP: f32 = 18.;
 
 impl Updates {
     pub fn about_section(&self, theme: Theme, cx: &Context<Desktop>) -> Div {
         let locale = language(cx);
+        let section = column()
+            .w_full()
+            .border_t_1()
+            .border_color(theme.border())
+            .pt(px(SECTION_GAP))
+            .gap(px(SECTION_GAP));
         match self {
-            Self::Active(monitor) => monitor.controls(theme, cx),
+            Self::Active(monitor) => section
+                .child(monitor.version_row(theme, cx))
+                .child(monitor.automatic_setting(theme, cx))
+                .child(theme.separator())
+                .child(monitor.release_row(theme, locale)),
             Self::Inactive(build) => {
-                let label = match build {
-                    DesktopBuild::Development => locale.text(Text::DevelopmentBuild).to_owned(),
-                    DesktopBuild::UnstampedRelease => {
-                        locale.text(Text::UnstampedRelease).to_owned()
-                    }
-                    DesktopBuild::Release(version) => version.to_string(),
+                let label: SharedString = match build {
+                    DesktopBuild::Development => locale.text(Text::DevelopmentBuild).into(),
+                    DesktopBuild::UnstampedRelease => locale.text(Text::UnstampedRelease).into(),
+                    DesktopBuild::Release(version) => version.to_string().into(),
                 };
-                row()
-                    .w_full()
-                    .justify_between()
-                    .child(theme.caption(label))
-                    .child(releases_link(locale, false))
+                section.child(
+                    row()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            theme
+                                .caption(label.clone())
+                                .id("desktop-build")
+                                .role(Role::Label)
+                                .aria_value(label)
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .child(releases_link(locale, false)),
+                )
             }
         }
     }
 }
 
 impl Monitor {
-    fn controls(&self, theme: Theme, cx: &Context<Desktop>) -> Div {
+    fn version_row(&self, theme: Theme, cx: &Context<Desktop>) -> Div {
         let locale = language(cx);
-        let available = self.status.available();
-        let check_label = match self.activity {
-            Activity::ManualQueued | Activity::Checking => Text::CheckingUpdates,
-            Activity::ManualFailure if available.is_some() => Text::RetryUpdateCheck,
-            Activity::ManualFailure => Text::Retry,
-            Activity::Restoring | Activity::Idle => Text::CheckForUpdates,
+        let check_label = if self.activity == Activity::ManualFailure {
+            Text::RetryUpdateCheck
+        } else {
+            Text::CheckForUpdates
         };
         let check = Button::new("check-updates", locale.text(check_label))
-            .style(if available.is_some() {
-                ButtonStyle::Ghost
-            } else {
+            .style(if self.status.available().is_some() {
                 ButtonStyle::Secondary
+            } else {
+                ButtonStyle::Primary
             })
             .compact()
-            .min_width(px(CHECK_BUTTON_WIDTH))
+            .min_width(px(CHECK_MIN_WIDTH))
             .disabled(self.activity.checking())
             .on_press(cx.listener(|desktop, (), _, cx| desktop.check_updates(Trigger::Manual, cx)));
 
-        // Keep the external link in its own slot even when the request finishes
-        // between two clicks on Check. The second click must not launch a browser.
-        column()
-            .w_full()
+        // Reserve both lines so a result can't move a different target under a second click.
+        row()
+            .min_h(px(STATUS_HEIGHT))
             .gap(px(12.))
-            .child(
-                row()
-                    .w_full()
-                    .min_h(px(STATUS_HEIGHT))
-                    .gap(px(8.))
-                    .child(self.version_status(theme, locale))
-                    .child(check)
-                    .child(releases_link(locale, available.is_some())),
-            )
-            .child(self.automatic_setting(theme, cx))
+            .child(self.version_status(theme, locale))
+            .child(check)
     }
 
     fn version_status(&self, theme: Theme, locale: Language) -> Div {
-        let title = format!("{} {}", locale.text(Text::CurrentVersion), self.current);
-        let caption = match (self.status, self.activity) {
-            (Status::Available(version), _) => Some(
-                theme
-                    .caption(locale.update_available(version))
-                    .text_color(Tone::Mint.text(theme)),
-            ),
-            (_, Activity::ManualFailure) => Some(
-                theme
-                    .caption(locale.text(Text::UpdateCheckFailed))
-                    .text_color(Tone::Rose.text(theme)),
-            ),
-            (Status::UpToDate, Activity::Idle) => Some(theme.caption(locale.text(Text::UpToDate))),
+        let title: SharedString =
+            format!("{} {}", locale.text(Text::CurrentVersion), self.current).into();
+        let result = match (self.status, self.activity) {
+            (_, Activity::ManualQueued | Activity::Checking) => Some((
+                Text::CheckingUpdates,
+                Icon::Refresh,
+                Tone::Neutral,
+                Role::Status,
+            )),
+            (_, Activity::ManualFailure) => Some((
+                Text::UpdateCheckFailed,
+                Icon::Alert,
+                Tone::Rose,
+                Role::Alert,
+            )),
+            (Status::UpToDate, Activity::Idle) => {
+                Some((Text::UpToDate, Icon::Check, Tone::Mint, Role::Status))
+            }
             _ => None,
         };
         column()
             .flex_1()
             .min_w_0()
             .gap(px(4.))
-            .child(theme.heading(title, 16.).line_height(px(24.)))
-            .when_some(caption, |el, caption| {
-                el.child(caption.line_height(px(22.)))
+            .child(
+                theme
+                    .truncated_heading("installed-version", title.clone(), 16.)
+                    .role(Role::Label)
+                    .aria_value(title)
+                    .line_height(px(24.)),
+            )
+            .when_some(result, |el, (text, symbol, tone, role)| {
+                let label = locale.text(text);
+                let color = tone.text(theme);
+                el.child(
+                    row()
+                        .id("update-result")
+                        .role(role)
+                        .aria_label(label)
+                        .gap(px(6.))
+                        .child(icon(symbol, 16.).text_color(color))
+                        .child(theme.caption(label).line_height(px(22.)).text_color(color)),
+                )
             })
+    }
+
+    // A known upgrade stays actionable even when the latest manual check failed.
+    fn release_row(&self, theme: Theme, locale: Language) -> Div {
+        let available = self.status.available();
+        row()
+            .justify_center()
+            .gap(px(12.))
+            .when_some(available, |el, version| {
+                let label: SharedString = locale.update_available(version).into();
+                el.justify_between().child(
+                    theme
+                        .truncated_heading("available-version", label.clone(), 15.)
+                        .role(Role::Status)
+                        .aria_label(label)
+                        .text_color(Tone::Mint.text(theme)),
+                )
+            })
+            .child(releases_link(locale, available.is_some()))
     }
 
     fn automatic_setting(&self, theme: Theme, cx: &Context<Desktop>) -> Div {
@@ -133,9 +180,14 @@ impl Monitor {
                 el.child(
                     row()
                         .justify_between()
+                        .gap(px(12.))
                         .child(
                             theme
                                 .caption(locale.text(message))
+                                .id("update-preference-warning")
+                                .role(Role::Alert)
+                                .aria_label(locale.text(message))
+                                .min_w_0()
                                 .text_color(Tone::Rose.text(theme)),
                         )
                         .child(
@@ -162,7 +214,6 @@ fn releases_link(locale: Language, download: bool) -> Button {
     };
     Button::new("github-releases", locale.text(label))
         .style(style)
-        .min_width(px(RELEASES_BUTTON_WIDTH))
         .tooltip(github::RELEASES_URL)
         .compact()
         .trailing_icon(Icon::ArrowUpRight)
