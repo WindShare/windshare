@@ -63,6 +63,32 @@ impl<O: Observer> ShareRelay<O> {
         result
     }
 
+    pub(super) fn authorizing(
+        &mut self,
+        request: &crate::access::RegistrationRequest,
+        now: UnixMillis,
+        step: &mut RelayStep,
+    ) -> Result<(), Error> {
+        if self.runtime == RuntimeStatus::ReloadRequired {
+            return Err(Error::Unavailable);
+        }
+        let connection = request.connection();
+        match self
+            .generations
+            .begin_authorization(connection, request.init(), now)
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => {
+                self.close_handshake(connection, reason, now, step);
+                Err(Error::Unavailable)
+            }
+            Err(error) => {
+                self.disconnect(connection, now, step);
+                Err(error)
+            }
+        }
+    }
+
     pub(super) fn register(
         &mut self,
         authorization: crate::access::RegistrationAuthorization,
@@ -70,7 +96,24 @@ impl<O: Observer> ShareRelay<O> {
         step: &mut RelayStep,
         gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
+        if self.runtime == RuntimeStatus::ReloadRequired {
+            return Err(Error::Unavailable);
+        }
         let connection = authorization.connection();
+        // Verify connection existence and handshake phase before consuming policy
+        // so retired sockets never emit error frames and non-first-frame protocol
+        // violations do not become policy refusal oracles.
+        match self.generations.check_registration_ready(connection) {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => {
+                self.close_handshake(connection, reason, now, step);
+                return Err(Error::Unavailable);
+            }
+            Err(error) => {
+                self.disconnect(connection, now, step);
+                return Err(error);
+            }
+        }
         let (init, attribution) = match authorization.consume(now) {
             Ok(authorized) => authorized,
             Err(refusal) => {
@@ -84,14 +127,27 @@ impl<O: Observer> ShareRelay<O> {
                 return Err(Error::Unavailable);
             }
         };
-        self.generations
-            .bind_registration(connection, attribution)?;
+        let handshake =
+            match self
+                .generations
+                .receive_registration(connection, init, attribution, now)
+            {
+                Ok(HandshakeStep::Close(reason)) => {
+                    self.close_handshake(connection, reason, now, step);
+                    return Err(Error::Unavailable);
+                }
+                Ok(handshake) => handshake,
+                Err(error) => {
+                    self.disconnect(connection, now, step);
+                    return Err(error);
+                }
+            };
         self.trace(
             Some(connection),
             RelayDecision::RegistrationAuthorized(attribution),
             now,
         );
-        self.control(connection, &init.encode(), now, step, gate)
+        self.handshake_step(connection, handshake, now, step, gate)
     }
 
     pub(super) fn control(
@@ -382,7 +438,24 @@ impl<O: Observer> ShareRelay<O> {
     }
 
     pub(super) fn close(&mut self, connection: ConnectionRef, step: &mut RelayStep) {
-        if self.generations.close(connection) {
+        self.close_with(connection, super::CloseMode::Immediate, step);
+    }
+
+    pub(super) fn close_after_settlement(
+        &mut self,
+        connection: ConnectionRef,
+        step: &mut RelayStep,
+    ) {
+        self.close_with(connection, super::CloseMode::AfterSettlement, step);
+    }
+
+    fn close_with(
+        &mut self,
+        connection: ConnectionRef,
+        mode: super::CloseMode,
+        step: &mut RelayStep,
+    ) {
+        if self.generations.close(connection, mode) {
             step.outputs.push(Output::Close(connection));
         }
     }
@@ -441,10 +514,16 @@ impl<O: Observer> ShareRelay<O> {
         now: UnixMillis,
         step: &mut RelayStep,
     ) {
+        // Record Disconnected only when an attached socket transitions out of
+        // Generations, so idempotent or late host disconnects do not emit
+        // phantom duplicate traces.
+        let attached = self.generations.connection(&connection).is_some();
         self.disconnect(connection, now, step);
         self.generations.detach(connection);
         self.progress_retirements(now);
-        self.trace(Some(connection), RelayDecision::Disconnected, now);
+        if attached {
+            self.trace(Some(connection), RelayDecision::Disconnected, now);
+        }
     }
 
     pub(super) fn collect_ledger(&mut self, connection: ConnectionRef, now: UnixMillis) {

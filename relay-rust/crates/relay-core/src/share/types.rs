@@ -57,7 +57,16 @@ pub enum Input<'a> {
     /// The host allocates a never-reused lifetime before accepting this socket.
     /// Hibernating hosts must persist their generation allocator independently.
     Connected(ConnectionRef),
+    /// Records that a validated fresh registration is waiting on host policy
+    /// resolution, rejecting concurrent frames on the same socket while
+    /// keeping its original first-frame deadline.
+    Authorizing(&'a crate::access::RegistrationRequest),
     /// Current host authorization bound to this exact fresh registration.
+    /// Requires a prior successful [`Input::Authorizing`] for the same
+    /// connection and [`RegistrationRequest`](crate::access::RegistrationRequest);
+    /// otherwise a live connection is closed without an error frame with
+    /// [`Error::Unavailable`] (or refused with [`Error::UnknownConnection`]
+    /// if absent or expired).
     Register(crate::access::RegistrationAuthorization),
     /// A wire header outside the supported inbound protocol vocabulary.
     Unsupported(ConnectionRef),
@@ -116,6 +125,28 @@ pub enum Input<'a> {
     },
     Retry(WorkId),
     Tick,
+}
+
+impl Input<'_> {
+    pub(super) const fn connection(&self) -> Option<ConnectionRef> {
+        match self {
+            Self::Connected(connection)
+            | Self::Unsupported(connection)
+            | Self::Control { connection, .. }
+            | Self::Consumed { connection, .. }
+            | Self::Settled { connection, .. }
+            | Self::Disconnected(connection)
+            | Self::Closed(connection) => Some(*connection),
+            Self::Authorizing(request) => Some(request.connection()),
+            Self::Register(authorization) => Some(authorization.connection()),
+            Self::Challenge { request, .. } => Some(request.connection),
+            Self::Frame { source, .. } => Some(*source),
+            Self::Admitted { sender, .. } => Some(*sender),
+            Self::Cancel { participant, .. } => Some(*participant),
+            Self::Grant { flow, .. } | Self::Discarded(flow) => Some(flow.destination()),
+            Self::Terminate { .. } | Self::Completed { .. } | Self::Retry(_) | Self::Tick => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

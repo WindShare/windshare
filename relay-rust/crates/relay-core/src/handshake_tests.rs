@@ -489,6 +489,77 @@ fn frames_and_admissions_out_of_turn_close_the_handshake() {
 }
 
 #[test]
+fn authorization_preserves_deadline_rejects_concurrent_frames_and_accepts_resolved_init() {
+    let vector = HandshakeVector::load();
+    let init = RegisterInit::decode(&bytes(&vector.register_init_b64)).unwrap();
+    let resume_init = RegisterInit::decode(&bytes(&vector.resume_init_b64)).unwrap();
+    let mut different_bytes = bytes(&vector.register_init_b64);
+    different_bytes[52] ^= 0xff;
+    let different_init = RegisterInit::decode(&different_bytes).unwrap();
+    assert_ne!(different_init, init);
+
+    let mut non_fresh = vector.open();
+    assert_eq!(
+        non_fresh.begin_authorization(resume_init, OPENED_AT),
+        Err(CloseReason::UnexpectedFrame)
+    );
+    assert_eq!(non_fresh.phase(), Phase::Finished);
+
+    let mut unbegun = vector.open();
+    assert_eq!(
+        unbegun.receive_registration(init, OPENED_AT),
+        Step::Close(CloseReason::UnexpectedFrame)
+    );
+    assert_eq!(unbegun.phase(), Phase::Finished);
+
+    let mut concurrent = vector.open();
+    let deadline = concurrent.deadline().unwrap();
+    assert_eq!(concurrent.begin_authorization(init, OPENED_AT), Ok(()));
+    assert_eq!(concurrent.phase(), Phase::AwaitingAuthorization);
+    assert_eq!(concurrent.deadline(), Some(deadline));
+    assert_eq!(
+        concurrent.begin_authorization(init, OPENED_AT),
+        Err(CloseReason::UnexpectedFrame)
+    );
+    assert_eq!(concurrent.phase(), Phase::Finished);
+
+    let mut intruded = vector.open();
+    assert_eq!(intruded.begin_authorization(init, OPENED_AT), Ok(()));
+    assert_eq!(
+        intruded.receive(&bytes(&vector.join_b64), OPENED_AT),
+        Step::Close(CloseReason::UnexpectedFrame)
+    );
+    assert_eq!(intruded.phase(), Phase::Finished);
+
+    let mut mismatched = vector.open();
+    assert_eq!(mismatched.begin_authorization(init, OPENED_AT), Ok(()));
+    assert_eq!(
+        mismatched.receive_registration(different_init, OPENED_AT),
+        Step::Close(CloseReason::UnexpectedFrame)
+    );
+    assert_eq!(mismatched.phase(), Phase::Finished);
+
+    let mut resolved = vector.open();
+    assert_eq!(resolved.begin_authorization(init, OPENED_AT), Ok(()));
+    let last_instant = UnixMillis(deadline.0 - 1);
+    assert_eq!(
+        resolved.receive_registration(init, last_instant),
+        Step::RequestAdmission(AdmissionRequest::Registration(init))
+    );
+    assert_eq!(
+        resolved.deadline(),
+        Some(last_instant.saturating_add(REGISTRATION_TIMEOUT))
+    );
+
+    let mut expired = vector.open();
+    assert_eq!(expired.begin_authorization(init, OPENED_AT), Ok(()));
+    assert_eq!(
+        expired.receive_registration(init, deadline),
+        Step::Close(CloseReason::Expired)
+    );
+}
+
+#[test]
 fn seeds_reject_the_reserved_zero_values() {
     assert!(ChallengeSeed::new([0; 16], [1; 32]).is_none());
     assert!(ChallengeSeed::new([1; 16], [0; 32]).is_none());

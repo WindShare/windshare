@@ -45,7 +45,13 @@ impl RegistrationRequest {
         self.init.registration()
     }
 
+    pub(crate) const fn init(&self) -> RegisterInit {
+        self.init
+    }
+
     /// Resolve after policy I/O and revocation checks, using the decision's time.
+    /// Register this request as awaiting authorization with the protocol engine
+    /// before delivering the resolved authorization.
     pub fn resolve(
         self,
         decision: RegistrationDecision,

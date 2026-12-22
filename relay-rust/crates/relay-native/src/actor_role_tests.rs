@@ -28,10 +28,12 @@ use windshare_relay_core::{
 };
 
 const TEST_BUDGET: Duration = Duration::from_secs(3);
+const FIRST_FRAME_TIMEOUT_MS: u64 = 10_000;
 const RESUME_HANDSHAKE_BUDGET_MS: u64 = 5_000;
 const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
 struct RoleHarness {
+    now: Arc<AtomicU64>,
     tx: mpsc::Sender<Event>,
     node: Runtime,
 }
@@ -116,6 +118,7 @@ async fn with_role_actor(
         now: Arc::new(AtomicU64::new(at.0)),
         seeds: Arc::new(Mutex::new(VecDeque::from(seeds))),
     };
+    let now = Arc::clone(&environment.now);
     let (tx, inbox) = mpsc::channel(16);
     let actor = tokio::spawn(generation.track(Actor::start(
         store.clone(),
@@ -126,7 +129,7 @@ async fn with_role_actor(
         Recovery::vacant(&store),
         node.clone(),
     )));
-    let harness = RoleHarness { tx, node };
+    let harness = RoleHarness { now, tx, node };
     exercise(&harness).await;
     drop(harness);
     timeout(TEST_BUDGET, actor).await.unwrap().unwrap().unwrap();
@@ -280,7 +283,10 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
 async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
     let fixture = Fixture::new();
     let share = fixture.identity().share;
-    let at = fixture.now(true);
+    let stop_at = fixture.now(true);
+    // Open the full control burst one first-frame timeout before `stop_at` so
+    // expiry happens deterministically without evicting live waiters early.
+    let at = UnixMillis(stop_at.0 - FIRST_FRAME_TIMEOUT_MS);
     // Keep host and source limits out of the way so only this share can refuse.
     let limits = ConnectionLimits::default();
     let capacity = Capacity::new(
@@ -319,21 +325,34 @@ async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
             assert_eq!(*closure.borrow(), Closure::Refuse);
             assert_eq!(harness.node.snapshot().admission_refusals, 1);
 
-            drop(visitors.pop());
+            // Live waiters remain open until their normal first-frame timeout,
+            // then release their control slots on close before async disconnects.
             harness
-                .tx
-                .send(Event::Closed(
-                    reference(slots),
-                    tokio::sync::oneshot::channel().0,
-                ))
-                .await
-                .unwrap();
+                .now
+                .store(stop_at.0, std::sync::atomic::Ordering::SeqCst);
             let retry = refused + 1;
-            let (_, mut writer, _) = harness
-                .connect(&capacity, retry, share, CapacityTier::Owner, at)
+            let (_, mut retry_writer, retry_closure) = harness
+                .connect(&capacity, retry, share, CapacityTier::Owner, stop_at)
                 .await;
+            for (_, visitor_writer, visitor_closure) in &mut visitors {
+                assert_closed(visitor_writer).await;
+                assert_eq!(*visitor_closure.borrow(), Closure::Drain);
+            }
+            assert_eq!(*retry_closure.borrow(), Closure::Open);
+            assert_eq!(harness.node.snapshot().admission_refusals, 1);
             harness.send(retry, fixture.bytes("stopInitB64")).await;
-            assert_eq!(read(&mut writer).await, fixture.bytes("stopChallengeB64"));
+            assert_eq!(
+                read(&mut retry_writer).await,
+                fixture.bytes("stopChallengeB64")
+            );
+
+            let later = retry + 1;
+            let (_, mut writer, _) = harness
+                .connect(&capacity, later, share, CapacityTier::Standard, stop_at)
+                .await;
+            harness.send(later, fixture.bytes("joinB64")).await;
+            assert_refused(&mut writer, ErrorFrame::NotFound).await;
+            assert_eq!(harness.node.snapshot().admission_refusals, 1);
         },
     )
     .await;
@@ -545,4 +564,44 @@ fn host_role_gate_rejects_missing_port_missing_residency_and_share_mismatch() {
             .iter()
             .any(|entry| entry["fields"]["event"] == "connection_role_invariant_failed")
     );
+}
+
+#[tokio::test]
+async fn non_first_frame_register_init_closes_without_policy_error() {
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let at = fixture.now(true);
+    let capacity = unit_capacity(at);
+
+    // Even when anonymous registrations are denied by policy, a socket already
+    // past its first frame (e.g. awaiting STOP proof) must fail closed on
+    // REGISTER_INIT before reaching host policy and without sending AccessDenied.
+    let node = Runtime::default();
+    node.access
+        .configure(Policy {
+            anonymous: false,
+            ..Policy::default()
+        })
+        .unwrap();
+    with_role_actor(
+        node,
+        &fixture,
+        at,
+        vec![fixture.seed(true)],
+        async |harness| {
+            let (stop, mut stop_writer, _) = harness
+                .connect(&capacity, 1, share, CapacityTier::Standard, at)
+                .await;
+            harness.send(1, fixture.bytes("stopInitB64")).await;
+            assert_eq!(
+                read(&mut stop_writer).await,
+                fixture.bytes("stopChallengeB64")
+            );
+
+            harness.send(1, fixture.bytes("registerInitB64")).await;
+            assert_closed(&mut stop_writer).await;
+            drop(stop);
+        },
+    )
+    .await;
 }

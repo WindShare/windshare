@@ -45,6 +45,9 @@ impl ShareRelayObject {
         ws: &WebSocket,
         request: RegistrationRequest,
     ) -> HostResult<()> {
+        if !self.with_runtime(|runtime, host| runtime.begin_registration(host, &request))? {
+            return Ok(());
+        }
         let _pending = self.registrations.authorizations.begin();
         let decision = self.registration_access(ws, &request).await;
         self.with_runtime(|runtime, host| {

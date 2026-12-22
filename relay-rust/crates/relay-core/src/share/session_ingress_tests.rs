@@ -135,18 +135,14 @@ fn foreign_participants_and_unissued_session_ids_remain_refused() {
     let mut relay = fixture.relay();
     fixture.register(&mut relay);
     let (key, _) = fixture.join(&mut relay, 2);
-    let foreign = connection(3);
-    let _ = relay.handle(Input::Connected(foreign), fixture.at);
-    for retired in [false, true] {
+    let admitted = admission(key.wire_id());
+    for (index, retired) in [false, true].into_iter().enumerate() {
         if retired {
             let _ = relay.handle(Input::Disconnected(key.receiver()), fixture.at);
         }
-        let admitted = admission(key.wire_id());
+        let foreign = connection(3 + index as u64);
+        let _ = relay.handle(Input::Connected(foreign), fixture.at);
         for input in [
-            Input::Frame {
-                source: foreign,
-                header: header(key.wire_id()),
-            },
             Input::Admitted {
                 sender: foreign,
                 frame: SessionAdmitted::decode(&admitted).unwrap(),
@@ -163,25 +159,150 @@ fn foreign_participants_and_unissued_session_ids_remain_refused() {
             );
             assert!(step.outputs.is_empty());
         }
+        let frame_step = relay.handle(
+            Input::Frame {
+                source: foreign,
+                header: header(key.wire_id()),
+            },
+            fixture.at,
+        );
+        assert_eq!(
+            frame_step.refusal,
+            Some(Error::Session(crate::sessions::Refusal::WrongParticipant))
+        );
+        assert!(matches!(
+            frame_step.outputs.as_slice(),
+            [Output::Close(target)] if *target == foreign
+        ));
     }
+
     let unissued = RelaySessionId::new(u64::MAX.to_be_bytes()).unwrap();
     let admitted = admission(unissued);
-    for input in [
-        Input::Frame {
-            source: key.sender(),
-            header: header(unissued),
-        },
-        Input::Control {
-            connection: key.sender(),
-            frame: &admitted,
-        },
+    let cancel_step = relay.handle(
         Input::Cancel {
             participant: key.sender(),
             session: unissued,
         },
-    ] {
-        let step = relay.handle(input, fixture.at);
+        fixture.at,
+    );
+    assert_eq!(cancel_step.refusal, Some(Error::UnknownSession));
+    assert!(cancel_step.outputs.is_empty());
+
+    for wire_frame in [true, false] {
+        let mut isolated = fixture.relay();
+        fixture.register(&mut isolated);
+        let (session_key, _) = fixture.join(&mut isolated, 2);
+        let input = if wire_frame {
+            Input::Frame {
+                source: session_key.sender(),
+                header: header(unissued),
+            }
+        } else {
+            Input::Control {
+                connection: session_key.sender(),
+                frame: &admitted,
+            }
+        };
+        let step = isolated.handle(input, fixture.at);
         assert_eq!(step.refusal, Some(Error::UnknownSession));
-        assert!(step.outputs.is_empty());
+        assert!(step.outputs.iter().any(
+            |output| matches!(output, Output::Close(target) if *target == session_key.sender())
+        ));
+        assert!(
+            !step
+                .outputs
+                .iter()
+                .any(|output| matches!(output, Output::Received(_) | Output::Send { .. }))
+        );
     }
+}
+
+fn rejected_traces(relay: &Relay) -> Vec<(Option<ConnectionRef>, Error)> {
+    relay
+        .observer()
+        .0
+        .iter()
+        .filter_map(|observation| match observation {
+            Observation::Relay {
+                connection,
+                decision: RelayDecision::Rejected(error),
+                ..
+            } => Some((*connection, *error)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn peer_frame_and_input_refusals_emit_single_attributed_rejected_trace() {
+    let fixture = Fixture::new();
+
+    // Established control violation emits one Rejected trace attributed to its connection.
+    let mut control_relay = fixture.relay();
+    fixture.register(&mut control_relay);
+    let (control_key, _) = fixture.join(&mut control_relay, 2);
+    let control_step = control_relay.handle(
+        Input::Control {
+            connection: control_key.receiver(),
+            frame: b"WS2B",
+        },
+        fixture.at,
+    );
+    let control_error = control_step
+        .refusal
+        .expect("truncated control frame must refuse");
+    assert_eq!(
+        rejected_traces(&control_relay),
+        [(Some(control_key.receiver()), control_error)]
+    );
+
+    // Opaque frame violation emits one Rejected trace attributed to its source.
+    let unissued = RelaySessionId::new(u64::MAX.to_be_bytes()).unwrap();
+    let mut frame_relay = fixture.relay();
+    fixture.register(&mut frame_relay);
+    let (frame_key, _) = fixture.join(&mut frame_relay, 2);
+    let frame_step = frame_relay.handle(
+        Input::Frame {
+            source: frame_key.sender(),
+            header: header(unissued),
+        },
+        fixture.at,
+    );
+    assert_eq!(frame_step.refusal, Some(Error::UnknownSession));
+    assert_eq!(
+        rejected_traces(&frame_relay),
+        [(Some(frame_key.sender()), Error::UnknownSession)]
+    );
+
+    // Other refused inputs (connection-scoped and flow-scoped) attribute to their connection.
+    let mut input_relay = fixture.relay();
+    fixture.register(&mut input_relay);
+    let (key, flows) = fixture.join(&mut input_relay, 2);
+    let unsupported_peer = connection(9);
+    let _ = input_relay.handle(Input::Connected(unsupported_peer), fixture.at);
+    let unsupported = input_relay.handle(Input::Unsupported(unsupported_peer), fixture.at);
+    let unsupported_error = unsupported.refusal.expect("unsupported frame must refuse");
+    assert_eq!(
+        rejected_traces(&input_relay),
+        [(Some(unsupported_peer), unsupported_error)]
+    );
+
+    let _ = input_relay.handle(Input::Disconnected(key.receiver()), fixture.at);
+    let refused_grant = input_relay.handle(
+        Input::Grant {
+            flow: flows[0],
+            credit: Counts::new(1, 21),
+        },
+        fixture.at,
+    );
+    let grant_error = refused_grant
+        .refusal
+        .expect("retired flow grant must refuse");
+    assert_eq!(
+        rejected_traces(&input_relay),
+        [
+            (Some(unsupported_peer), unsupported_error),
+            (Some(flows[0].destination()), grant_error),
+        ]
+    );
 }

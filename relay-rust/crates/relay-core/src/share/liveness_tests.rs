@@ -402,7 +402,24 @@ fn ignored_feedback_host_callbacks_and_rejected_frames_do_not_refresh_liveness()
         at,
     );
     assert!(invalid.refusal.is_some());
-    assert_eq!(deadline(&relay, key.sender()), original);
+    assert!(
+        invalid
+            .outputs
+            .iter()
+            .any(|output| matches!(output, Output::Close(target) if *target == key.sender()))
+    );
+    assert_eq!(
+        relay.generations.connection(&key.sender()).unwrap().phase(),
+        ConnectionPhase::Closing
+    );
+    assert!(
+        relay
+            .generations
+            .connection(&key.sender())
+            .unwrap()
+            .liveness()
+            .is_none()
+    );
 }
 
 #[test]

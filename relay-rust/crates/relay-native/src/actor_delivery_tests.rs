@@ -907,3 +907,61 @@ async fn owner_control_backpressure_defers_newcomer_join_without_disconnecting_s
     );
     drop(share);
 }
+
+#[tokio::test]
+async fn active_protocol_violation_closes_without_control_writer_unavailable_warning() {
+    use crate::test_support::capture_events_async;
+
+    // 1) Active receiver violation: closes receiver cleanly and settles healthy sender
+    //    without trying to emit WS2N to the already-closed receiver port.
+    let receiver_events = capture_events_async(async {
+        let mut host = published().await;
+        let (mut receiver, session) = joined(&mut host, 3).await;
+        let frame = opaque(session);
+        host.tx
+            .send(Event::Frame(connection(3), frame.clone()))
+            .await
+            .unwrap();
+        assert_eq!(read(&mut host.sender).await, frame);
+        host.tx
+            .send(Event::Control(connection(3), b"WS2B".to_vec()))
+            .await
+            .unwrap();
+        assert!(receiver.recv().await.is_none());
+        let notice = SettlementNotice::decode(&read(&mut host.sender).await).unwrap();
+        assert_eq!(notice.session(), session);
+        assert_eq!(notice.total(), Counts::new(1, 21));
+        drop(host);
+    })
+    .await;
+    assert!(
+        !receiver_events
+            .iter()
+            .any(|entry| entry["fields"]["event"] == "control_writer_unavailable"),
+        "unexpected control_writer_unavailable warning: {receiver_events:?}"
+    );
+
+    // 2) Active sender violation: closes sender cleanly and settles live receiver
+    //    without trying to emit WS2N to the already-closed sender port.
+    let sender_events = capture_events_async(async {
+        let mut host = published().await;
+        let (mut receiver, session) = joined(&mut host, 3).await;
+        host.tx
+            .send(Event::Control(connection(1), b"WS2B".to_vec()))
+            .await
+            .unwrap();
+        assert!(host.sender.recv().await.is_none());
+        let notice = SettlementNotice::decode(&read(&mut receiver).await).unwrap();
+        assert_eq!(notice.session(), session);
+        assert_eq!(notice.total(), Counts::ZERO);
+        assert!(receiver.recv().await.is_none());
+        drop(host);
+    })
+    .await;
+    assert!(
+        !sender_events
+            .iter()
+            .any(|entry| entry["fields"]["event"] == "control_writer_unavailable"),
+        "unexpected control_writer_unavailable warning: {sender_events:?}"
+    );
+}

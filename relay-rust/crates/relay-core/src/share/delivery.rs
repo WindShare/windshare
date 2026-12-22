@@ -80,6 +80,22 @@ impl<O: Observer> ShareRelay<O> {
         if self.runtime == RuntimeStatus::ReloadRequired {
             return Err(Error::Unavailable);
         }
+        let result = self.receive_frame(source, header, now, step);
+        if result.is_err() {
+            // Peer-sent opaque frame violations fail closed on the source
+            // generation here, keeping host ingress free of refusal fallbacks.
+            self.disconnect(source, now, step);
+        }
+        result
+    }
+
+    fn receive_frame(
+        &mut self,
+        source: ConnectionRef,
+        header: OpaqueHeader,
+        now: UnixMillis,
+        step: &mut RelayStep,
+    ) -> Result<(), Error> {
         let id = header.session();
         let action = self.session_event(id, SessionEvent::Frame { source, header }, now, step);
         let permit = match action {
@@ -249,7 +265,10 @@ impl<O: Observer> ShareRelay<O> {
         let result = result.map_err(Error::Flow);
         self.apply_delivery_close(flow.destination(), now, step);
         if let Some(notice) = result?
-            && self.generations.connection(&flow.destination()).is_some()
+            && self
+                .generations
+                .connection(&flow.destination())
+                .is_some_and(super::generations::Connection::accepts_settlement)
         {
             Self::send(
                 step,

@@ -224,7 +224,7 @@ impl<O: Observer> ShareRelay<O> {
                 connections.sort_unstable();
                 connections.dedup();
                 for &connection in &connections {
-                    self.close(connection, step);
+                    self.close_after_settlement(connection, step);
                 }
                 // The serialized storage queue confirmed every earlier ownership
                 // write before persisting STOP. Only queue discard remains here.

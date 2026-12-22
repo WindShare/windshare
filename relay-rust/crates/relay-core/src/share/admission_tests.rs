@@ -148,14 +148,8 @@ fn full_role_budgets_allow_authenticated_stop_without_refunding_delivery() {
     );
     assert_eq!(relay.connection_usage().senders, 1);
     assert_eq!(relay.connection_usage().receivers, 1);
-    assert!(matches!(
-        relay
-            .generations
-            .connection(&connection(99))
-            .unwrap()
-            .phase(),
-        ConnectionPhase::Closing
-    ));
+    assert!(relay.generations.connection(&connection(99)).is_none());
+    assert_eq!(relay.connection_usage().controls, 0);
     let _ = relay.handle(Input::Closed(connection(99)), fixture.at);
     assert_eq!(relay.connection_usage().controls, 0);
 }
@@ -662,6 +656,12 @@ fn vacant_join_bypasses_role_gate_and_host_refusal_cancels_fresh_reservation() {
     );
     let reg_init = fixture.frame("registerInitB64");
     let request = crate::access::RegistrationRequest::from_frame(fresh, &reg_init).unwrap();
+    assert_eq!(
+        relay
+            .handle(Input::Authorizing(&request), fixture.at)
+            .refusal,
+        None
+    );
     let auth = request.resolve(
         crate::access::RegistrationDecision::Granted(crate::access::Attribution::Anonymous),
         fixture.at,
@@ -907,4 +907,54 @@ fn non_capacity_role_preparation_error_does_not_emit_admission_frame() {
     assert_eq!(result, Err(Error::UnknownConnection));
     assert_eq!(gate.0, 0);
     assert!(step.outputs.is_empty());
+}
+
+#[test]
+fn expired_and_refused_control_sockets_free_slots_before_disconnect_returns() {
+    let fixture = Fixture::new();
+    let mut relay = bounded(&fixture, 1, 1, 1);
+    let first = relay.handle(Input::Connected(connection(1)), fixture.at);
+    assert_eq!(first.refusal, None);
+    let deadline = first.deadline.unwrap();
+
+    // While the first waiter is still within its first-frame budget, a second socket is refused.
+    let refused = relay.handle(Input::Connected(connection(2)), UnixMillis(deadline.0 - 1));
+    assert_eq!(refused.refusal, Some(Error::Capacity));
+    assert_eq!(relay.connection_usage().controls, 1);
+
+    // At expiry, closing the timed-out control socket retires its slot in the
+    // same step so the newcomer is admitted without waiting for Input::Disconnected.
+    let admitted = relay.handle(Input::Connected(connection(3)), deadline);
+    assert_eq!(admitted.refusal, None);
+    assert!(admitted.outputs.iter().any(|output| matches!(
+        output,
+        Output::Close(target) if *target == connection(1)
+    )));
+    assert!(relay.generations.connection(&connection(1)).is_none());
+    assert_eq!(relay.connection_usage().controls, 1);
+
+    // A refused JOIN on a vacant share also releases its control slot on close.
+    let join = fixture.control(&mut relay, connection(3), "joinB64", deadline);
+    assert!(join.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            connection: target,
+            control: Control::Error(crate::error_frame::ErrorFrame::NotFound),
+        } if *target == connection(3)
+    )));
+    assert!(join.outputs.iter().any(|output| matches!(
+        output,
+        Output::Close(target) if *target == connection(3)
+    )));
+    assert_eq!(relay.connection_usage().controls, 0);
+    assert_eq!(
+        relay
+            .handle(Input::Connected(connection(4)), deadline)
+            .refusal,
+        None
+    );
+    // Late disconnect/close callbacks from already-retired control sockets stay idempotent.
+    let _ = relay.handle(Input::Disconnected(connection(1)), deadline);
+    let _ = relay.handle(Input::Closed(connection(3)), deadline);
+    assert_eq!(relay.connection_usage().controls, 1);
 }

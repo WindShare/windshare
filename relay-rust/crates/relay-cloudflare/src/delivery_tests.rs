@@ -509,6 +509,7 @@ impl SignedShare {
             last_session: 0,
             attachments: BTreeMap::new(),
             live: BTreeSet::new(),
+            closes: Vec::new(),
             sent: Vec::new(),
             writes: 0,
             fail_write: None,

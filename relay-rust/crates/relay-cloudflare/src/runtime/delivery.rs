@@ -22,7 +22,6 @@ impl<O: Observer> Runtime<O> {
         let mut step = self
             .relay
             .handle(Input::Frame { source, header }, host.now());
-        let refused = step.refusal.is_some();
         let receipt = step
             .outputs
             .iter()
@@ -43,9 +42,6 @@ impl<O: Observer> Runtime<O> {
         // Destroy the event-owned buffer before acknowledging any queue discard.
         drop(bytes);
         self.outputs(host, step)?;
-        if refused {
-            self.disconnect(host, source)?;
-        }
         self.flush(host)
     }
 }

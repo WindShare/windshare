@@ -20,7 +20,7 @@ mod lifecycle;
 mod liveness;
 mod restoration;
 mod retirement;
-use generations::{ConnectionPhase, Generations};
+use generations::{CloseMode, ConnectionPhase, Generations};
 pub use generations::{ConnectionUsage, RetirementPolicy};
 mod session_workflow;
 mod sessions;
@@ -87,6 +87,7 @@ impl<O: Observer> ShareRelay<O> {
         gate: &mut impl RoleGate,
     ) -> RelayStep {
         let mut step = RelayStep::default();
+        let connection = input.connection();
         // A termination must reach the lifecycle before a synthetic timer event.
         // Only an admitted handshake can produce that event and it checks its own expiry.
         let result = if self
@@ -109,7 +110,7 @@ impl<O: Observer> ShareRelay<O> {
         // Effects discovered by expiration must never disappear behind a refused input.
         if let Err(error) = result {
             step.refusal = Some(error);
-            self.trace(None, RelayDecision::Rejected(error), now);
+            self.trace(connection, RelayDecision::Rejected(error), now);
         }
         step
     }
@@ -123,14 +124,23 @@ impl<O: Observer> ShareRelay<O> {
     ) -> Result<(), Error> {
         match input {
             Input::Connected(connection) => self.connect(connection, now, step),
+            Input::Authorizing(request) => self.authorizing(request, now, step),
             Input::Register(authorization) => self.register(authorization, now, step, gate),
             Input::Unsupported(connection) => {
-                Self::send(
-                    step,
-                    connection,
-                    Control::Error(crate::error_frame::ErrorFrame::UnsupportedMode),
-                );
-                self.disconnect(connection, now, step);
+                if self.runtime == RuntimeStatus::ReloadRequired {
+                    return Err(Error::Unavailable);
+                }
+                let Some(entry) = self.generations.connection(&connection) else {
+                    return Err(Error::UnknownConnection);
+                };
+                if entry.phase() != ConnectionPhase::Closing {
+                    Self::send(
+                        step,
+                        connection,
+                        Control::Error(crate::error_frame::ErrorFrame::UnsupportedMode),
+                    );
+                    self.disconnect(connection, now, step);
+                }
                 Err(Error::Frame(crate::wire::FrameError::Header))
             }
             Input::Terminate {
