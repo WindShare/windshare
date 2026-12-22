@@ -62,6 +62,11 @@ pub enum Input<'a> {
     /// keeping its original first-frame deadline.
     Authorizing(&'a crate::access::RegistrationRequest),
     /// Current host authorization bound to this exact fresh registration.
+    /// Requires a prior successful [`Input::Authorizing`] for the same
+    /// connection and [`RegistrationRequest`](crate::access::RegistrationRequest);
+    /// otherwise a live connection is closed without an error frame with
+    /// [`Error::Unavailable`] (or refused with [`Error::UnknownConnection`]
+    /// if absent or expired).
     Register(crate::access::RegistrationAuthorization),
     /// A wire header outside the supported inbound protocol vocabulary.
     Unsupported(ConnectionRef),

@@ -54,6 +54,8 @@ impl FrameKind {
 /// Malformed known frames still reach the engine's phase-specific validation.
 #[derive(Debug)]
 pub enum Control<'a> {
+    /// Submit [`Input::Authorizing`] for this request before resolving host
+    /// policy and feeding [`Input::Register`] to the engine.
     Authorize(RegistrationRequest),
     Ready(Input<'a>),
 }
