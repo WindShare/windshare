@@ -562,90 +562,180 @@ func TestSetResourceActiveDeduplicatesRedundantDemandWhileResettingAdmittedDirec
 		}
 	})
 
-	t.Run("exiting admitted direct lane via local switch resets native direct=false without zero-hold demand", func(t *testing.T) {
+	t.Run("exiting admitted direct lane resets native direct=false without zero-hold demand", func(t *testing.T) {
 		admittedOutcome := runStubReceiverAttemptOutcome(t, false)
-		clock := newClock()
-		sessionID := protocolsession.ProtocolSessionID{42}
-		pathID := v2signal.PeerPathID{42}
-		lanes := newSupervisionLaneOwner(t, sessionID)
-		native := newTestNative(t, nativepeer.Config{
-			Monitor:             networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
-			Now:                 clock.Now,
-			Reachability:        reachability.New(reachability.Config{Now: clock.Now}),
-			ObservationCapacity: 32,
-		})
-		defer native.Close(context.Background())
-
-		controls := &fakePathControls{sent: make(chan []byte, 32)}
-		owner, err := newTestPeerSet(t, Config{Clock: clock})
-		if err != nil {
-			t.Fatal(err)
-		}
-		attempts := make(chan *fakeAttempt, 4)
-		starts := 0
-		lane := session.LaneIdentity{ID: 82, Epoch: 1}
-		path, err := owner.Open(t.Context(), PathConfig{
-			SessionID:  sessionID,
-			PeerPathID: pathID,
-			Demand:     ContentDemand,
-			Native:     native,
-			Controls:   controls,
-			Content:    lanes,
-			Start: func(context.Context, v2signal.Binding) (Attempt, error) {
-				starts++
-				if starts == 1 {
-					lanes.attach(lane)
-					a := newSelfExitingAttempt(lane, admittedOutcome)
-					_ = a.Close()
-					return a, nil
-				}
-				a := newAttempt()
-				attempts <- a
-				return a, nil
+		for idx, tc := range []struct {
+			name    string
+			trigger func(*testing.T, *Path, *supervisionLaneOwner, session.LaneIdentity)
+		}{
+			{
+				name: "local switch",
+				trigger: func(t *testing.T, path *Path, _ *supervisionLaneOwner, _ session.LaneIdentity) {
+					path.handleNativeChange(t.Context(), nativepeer.Change{
+						LocalNetworkChanged: true,
+						NetworkGenerationID: 2,
+					})
+				},
 			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer path.Close()
-
-		<-path.Ready()
-		path.mu.Lock()
-		path.networkGeneration = 1
-		path.mu.Unlock()
-		for len(controls.sent) > 0 {
-			<-controls.sent
-		}
-		// Drain DemandChanged observations up through direct=true admission.
-		drainDemandChanged := func() int {
-			count := 0
-			for {
-				select {
-				case obs := <-native.Observations():
-					if obs.Lifecycle != nil && obs.Lifecycle.Kind == nativepeer.DemandChanged {
-						count++
+			{
+				name: "lane lost",
+				trigger: func(_ *testing.T, _ *Path, lanes *supervisionLaneOwner, lane session.LaneIdentity) {
+					lanes.lose(lane)
+				},
+			},
+			{
+				name: "content stalled",
+				trigger: func(t *testing.T, path *Path, _ *supervisionLaneOwner, lane session.LaneIdentity) {
+					if !path.recoverContentGeneration(transferlanes.Identity(lane)) {
+						t.Fatal("recoverContentGeneration did not trigger content_stalled recovery")
 					}
-				default:
-					return count
-				}
-			}
-		}
-		drainDemandChanged()
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					sessionID := protocolsession.ProtocolSessionID{42, byte(idx)}
+					pathID := v2signal.PeerPathID{42, byte(idx)}
+					lanes := newSupervisionLaneOwner(t, sessionID)
+					native := newTestNative(t, nativepeer.Config{
+						Monitor:             networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+						Now:                 time.Now,
+						Reachability:        reachability.New(reachability.Config{Now: time.Now}),
+						ObservationCapacity: 32,
+					})
+					defer native.Close(context.Background())
 
-		path.handleNativeChange(t.Context(), nativepeer.Change{
-			LocalNetworkChanged: true,
-			NetworkGenerationID: 2,
-		})
-		receive(t, attempts)
+					controls := &fakePathControls{sent: make(chan []byte, 32)}
+					owner, err := newTestPeerSet(t, Config{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					attempts := make(chan *fakeAttempt, 4)
+					prepareEntered := make(chan struct{})
+					releasePrepare := make(chan struct{})
+					unblockPrepare := sync.OnceFunc(func() { close(releasePrepare) })
+					defer unblockPrepare()
 
-		// Leaving admitted supervision must have flipped native direct=false (causing a
-		// DemandChanged lifecycle event) and emitted a non-zero-hold PeerPathDemand refresh.
-		if got := drainDemandChanged(); got == 0 {
-			t.Fatal("admitted-lane local network switch did not reset native direct=false demand")
-		}
-		control, err := protocolsession.DecodePeerPathControl(receive(t, controls.sent))
-		if err != nil || control.Kind != protocolsession.PeerPathDemand || control.HoldFor == 0 {
-			t.Fatalf("post-admitted-switch control = (%+v, %v), want active PeerPathDemand", control, err)
+					prepareCalls := 0
+					lane := session.LaneIdentity{ID: 82 + uint32(idx), Epoch: 1}
+					path, err := owner.Open(t.Context(), PathConfig{
+						SessionID:  sessionID,
+						PeerPathID: pathID,
+						Demand:     ContentDemand,
+						Native:     native,
+						Controls:   controls,
+						Content:    lanes,
+						Prepare: func(ctx context.Context, _ v2signal.Binding, _ time.Duration) (PreparedStarter, error) {
+							prepareCalls++
+							if prepareCalls == 1 {
+								return PreparedStarter{
+									Close: func() {},
+									Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+										lanes.attach(lane)
+										a := newSelfExitingAttempt(lane, admittedOutcome)
+										_ = a.Close()
+										return a, nil
+									},
+								}, nil
+							}
+							if prepareCalls == 2 {
+								close(prepareEntered)
+								select {
+								case <-releasePrepare:
+								case <-ctx.Done():
+									return PreparedStarter{}, ctx.Err()
+								}
+							}
+							return PreparedStarter{
+								Close: func() {},
+								Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+									a := newAttempt()
+									attempts <- a
+									return a, nil
+								},
+							}, nil
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer path.Close()
+
+					<-path.Ready()
+					synctest.Wait()
+					path.mu.Lock()
+					path.networkGeneration = 1
+					path.mu.Unlock()
+					for len(controls.sent) > 0 {
+						<-controls.sent
+					}
+					drainDemandChanged := func() []nativepeer.LifecycleFacts {
+						var events []nativepeer.LifecycleFacts
+						for {
+							select {
+							case obs := <-native.Observations():
+								if obs.Lifecycle != nil && obs.Lifecycle.Kind == nativepeer.DemandChanged {
+									events = append(events, *obs.Lifecycle)
+								}
+							default:
+								return events
+							}
+						}
+					}
+					drainDemandChanged()
+
+					tc.trigger(t, path, lanes, lane)
+					<-prepareEntered
+					synctest.Wait()
+
+					// Before the recovery attempt reaches runWave's setResourceActive(true),
+					// exiting admitted supervision must already have flipped native direct=false
+					// while keeping mapping demand active (no Content=false or HoldFor=0 flicker).
+					if !path.mappingDemand() {
+						t.Fatal("mappingDemand() = false while recovery wave is preparing")
+					}
+					events := drainDemandChanged()
+					if len(events) != 1 || !events[0].Content || events[0].Direct {
+						t.Fatalf("DemandChanged after admitted exit = %+v, want 1 event (Content=true, Direct=false)", events)
+					}
+					sawActive := false
+					for len(controls.sent) > 0 {
+						control, err := protocolsession.DecodePeerPathControl(<-controls.sent)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if control.Kind != protocolsession.PeerPathDemand {
+							continue
+						}
+						if control.HoldFor == 0 {
+							t.Fatalf("unexpected zero-hold PeerPathDemand on admitted exit: %+v", control)
+						}
+						if control.HoldFor == nativepeer.ControlLifetime {
+							sawActive = true
+						}
+					}
+					if !sawActive {
+						t.Fatal("expected active PeerPathDemand refresh on admitted exit")
+					}
+
+					// Launching the recovery attempt must not emit a duplicate DemandChanged or PeerPathDemand.
+					unblockPrepare()
+					receive(t, attempts)
+					synctest.Wait()
+					if extra := drainDemandChanged(); len(extra) != 0 {
+						t.Fatalf("unexpected duplicate DemandChanged on recovery start: %+v", extra)
+					}
+					for len(controls.sent) > 0 {
+						control, err := protocolsession.DecodePeerPathControl(<-controls.sent)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if control.Kind == protocolsession.PeerPathDemand {
+							t.Fatalf("unexpected duplicate PeerPathDemand on recovery start: %+v", control)
+						}
+					}
+				})
+			})
 		}
 	})
 

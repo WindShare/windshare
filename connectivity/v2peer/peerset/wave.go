@@ -235,7 +235,7 @@ func (w *peerWave) prepareOpportunity() (*attemptOpportunity, *waveOutcome) {
 		if p.stopsAfterWave() {
 			return nil, &waveOutcome{kind: waveStopped, result: Result{Cause: ErrWaveExhausted}}
 		}
-		// Local-network rotations keep mapping demand active assuming the fresh
+		// Immediate wave restarts keep mapping demand active assuming the fresh
 		// wave launches immediately; once it instead sleeps on an exhausted
 		// shared budget (where w.deferred is guaranteed nil), drop demand so
 		// the peer stops renewing router port mappings during waitForBudget.
@@ -288,13 +288,12 @@ func (w *peerWave) afterAttempt(attempt attemptExecution) *waveOutcome {
 		return &waveOutcome{kind: waveStopped, result: result}
 	}
 	if progress == attemptAdmitted {
+		// Keep mapping demand active while resetting native direct=false so
+		// the next recovery wave starts immediately without a zero-hold withdrawal.
+		p.setResourceActive(true)
 		if w.superseded() && errors.Is(result.Cause, errNetworkGenerationReplaced) {
-			// Keep mapping demand active while resetting native direct=false so
-			// the next wave starts immediately without a zero-hold withdrawal.
-			p.setResourceActive(true)
 			return &waveOutcome{kind: waveNetworkChanged, emitRestart: true}
 		}
-		p.setResourceActive(false)
 		return &waveOutcome{kind: waveAdmittedEnded}
 	}
 	if progress == attemptStarted {
