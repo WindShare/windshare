@@ -95,6 +95,10 @@ make ci-parallel  # Full local CI gate suite
 - [Threat Model (中文)](docs/威胁模型.md) — Trust boundaries and security guarantees
 - [Validation & CI](docs/validation.md) — Local gates and CI workflows
 
+## Community
+
+Join the Telegram group: [t.me/windshare_official](https://t.me/windshare_official)
+
 ## License
 
 Licensed under [AGPL-3.0-or-later](LICENSE). See [NOTICE](NOTICE) for details.

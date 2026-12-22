@@ -100,6 +100,10 @@ make ci-parallel  # 在本地运行完整的 CI 检查
 - [威胁模型](docs/威胁模型.md)说明信任边界和安全保障。
 - [验证与 CI](docs/validation.md)列出本地检查和持续集成工作流。
 
+## 社区
+
+QQ 群：`1134937689`
+
 ## 许可证
 
 WindShare 采用 [AGPL-3.0-or-later](LICENSE) 许可证。详情见 [NOTICE](NOTICE)。
