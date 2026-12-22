@@ -423,3 +423,45 @@ fn owner_control_obligation_tracks_unsettled_sender_flows_for_new_joiners() {
         Some((key.sender(), 0))
     );
 }
+
+#[test]
+fn immediate_close_skips_settlement_for_closing_peer_while_settling_healthy_sibling() {
+    let fixture = Fixture::new();
+    let mut relay = fixture.relay();
+    fixture.register(&mut relay);
+    let (key, flows) = fixture.join(&mut relay, 2);
+    submit_one(&mut relay, key, fixture.at);
+
+    // Receiver control violation closes the receiver immediately before its
+    // flows are discarded (native hosts drop the port on Output::Close while
+    // keeping the kernel entry in Closing until Event::Disconnected).
+    let refused = wire(&mut relay, key.receiver(), b"WS2B", fixture.at);
+    assert!(refused.refusal.is_some());
+    let close_index = refused
+        .outputs
+        .iter()
+        .position(|output| matches!(output, Output::Close(target) if *target == key.receiver()))
+        .expect("offending receiver must close");
+    let first_discard = refused
+        .outputs
+        .iter()
+        .position(|output| matches!(output, Output::Discard(_)))
+        .expect("receiver session flows must discard");
+    assert!(close_index < first_discard);
+
+    let mut settled_targets = Vec::new();
+    for flow in flows {
+        let step = relay.handle(Input::Discarded(flow), fixture.at);
+        assert_eq!(step.refusal, None);
+        for output in step.outputs {
+            if let Output::Send {
+                connection,
+                control: Control::Settlement(_),
+            } = output
+            {
+                settled_targets.push(connection);
+            }
+        }
+    }
+    assert_eq!(settled_targets, [key.sender()]);
+}

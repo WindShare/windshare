@@ -12,7 +12,7 @@ use crate::{
 use alloc::{boxed::Box, collections::BTreeMap};
 
 mod control;
-pub(in crate::share) use control::{Connection, Phase as ConnectionPhase};
+pub(in crate::share) use control::{CloseMode, Connection, Phase as ConnectionPhase};
 mod transitions;
 
 /// How a detached sender or receiver generation frees its admission slot after queue cleanup.

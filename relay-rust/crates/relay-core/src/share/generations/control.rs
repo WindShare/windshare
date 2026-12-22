@@ -27,6 +27,16 @@ pub(in crate::share) enum Phase {
     Closing,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::share) enum CloseMode {
+    /// `Output::Close` precedes any remaining queue discard; the host may drop
+    /// its writer immediately, so skip `Control::Settlement`.
+    Immediate,
+    /// Ordered STOP retirement emits `Output::Discard` ahead of `Output::Close`
+    /// so `Control::Settlement` flushes before the host closes the writer.
+    AfterSettlement,
+}
+
 #[derive(Debug)]
 enum Role {
     Handshake {
@@ -39,7 +49,7 @@ enum Role {
     },
     Established(Liveness),
     Stopping,
-    Closing,
+    Closing(CloseMode),
 }
 
 #[derive(Debug)]
@@ -78,8 +88,12 @@ impl Connection {
             Role::Admitting { .. } => Phase::Admitting,
             Role::Established(_) => Phase::Established,
             Role::Stopping => Phase::Stopping,
-            Role::Closing => Phase::Closing,
+            Role::Closing(_) => Phase::Closing,
         }
+    }
+
+    pub const fn accepts_settlement(&self) -> bool {
+        !matches!(self.role, Role::Closing(CloseMode::Immediate))
     }
 
     pub fn awaiting_stop_proof(&self) -> bool {
@@ -244,7 +258,7 @@ impl Generations {
         else {
             return false;
         };
-        let role = core::mem::replace(&mut socket.role, Role::Closing);
+        let role = core::mem::replace(&mut socket.role, Role::Closing(CloseMode::Immediate));
         let Role::Handshake { handshake, .. } = role else {
             socket.role = role;
             return false;
@@ -271,7 +285,7 @@ impl Generations {
             .get_mut(&connection)
             .and_then(Generation::socket_mut)
             .ok_or(Error::UnknownConnection)?;
-        let role = core::mem::replace(&mut socket.role, Role::Closing);
+        let role = core::mem::replace(&mut socket.role, Role::Closing(CloseMode::Immediate));
         let Role::Admitting {
             mut handshake,
             admission,
@@ -341,7 +355,7 @@ impl Generations {
         }
     }
 
-    pub(in crate::share) fn close(&mut self, connection: ConnectionRef) -> bool {
+    pub(in crate::share) fn close(&mut self, connection: ConnectionRef, mode: CloseMode) -> bool {
         match self.entries.get_mut(&connection) {
             Some(Generation::Control { .. }) => {
                 // Control sockets own no delivery ledger or post-close settlement
@@ -355,7 +369,7 @@ impl Generations {
                 if socket.phase() == Phase::Closing {
                     return false;
                 }
-                socket.role = Role::Closing;
+                socket.role = Role::Closing(mode);
                 socket.synchronize_deadlines(connection, &mut self.deadlines);
                 true
             }

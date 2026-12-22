@@ -438,7 +438,24 @@ impl<O: Observer> ShareRelay<O> {
     }
 
     pub(super) fn close(&mut self, connection: ConnectionRef, step: &mut RelayStep) {
-        if self.generations.close(connection) {
+        self.close_with(connection, super::CloseMode::Immediate, step);
+    }
+
+    pub(super) fn close_after_settlement(
+        &mut self,
+        connection: ConnectionRef,
+        step: &mut RelayStep,
+    ) {
+        self.close_with(connection, super::CloseMode::AfterSettlement, step);
+    }
+
+    fn close_with(
+        &mut self,
+        connection: ConnectionRef,
+        mode: super::CloseMode,
+        step: &mut RelayStep,
+    ) {
+        if self.generations.close(connection, mode) {
             step.outputs.push(Output::Close(connection));
         }
     }

@@ -266,7 +266,10 @@ impl<O: Observer> ShareRelay<O> {
         let result = result.map_err(Error::Flow);
         self.apply_delivery_close(flow.destination(), now, step);
         if let Some(notice) = result?
-            && self.generations.connection(&flow.destination()).is_some()
+            && self
+                .generations
+                .connection(&flow.destination())
+                .is_some_and(super::generations::Connection::accepts_settlement)
         {
             Self::send(
                 step,

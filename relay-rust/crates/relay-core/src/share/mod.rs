@@ -20,7 +20,7 @@ mod lifecycle;
 mod liveness;
 mod restoration;
 mod retirement;
-use generations::{ConnectionPhase, Generations};
+use generations::{CloseMode, ConnectionPhase, Generations};
 pub use generations::{ConnectionUsage, RetirementPolicy};
 mod session_workflow;
 mod sessions;
