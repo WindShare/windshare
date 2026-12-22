@@ -104,7 +104,7 @@ func (p *Path) hasMappingHint() bool {
 
 func (p *Path) clearConnectivityHints() {
 	p.mu.Lock()
-	p.hints = connectivityHints{}
+	p.hints.clear()
 	p.mu.Unlock()
 }
 
@@ -160,10 +160,7 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 		return
 	}
 	if change.LocalNetworkChanged && change.NetworkGenerationID > p.networkGeneration {
-		p.hints.localNetwork = true
-		// A local network switch retires prior-generation sockets and gateway
-		// leases, so any unread local mapping from the previous generation is obsolete.
-		p.hints.localMapping = false
+		p.hints.recordLocalNetwork()
 		p.replacedGeneration = change.NetworkGenerationID
 	}
 	if change.NetworkGenerationID > p.networkGeneration {
@@ -172,16 +169,13 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 	localMappingCurrent := change.LocalMappingReady &&
 		(change.NetworkGenerationID == 0 || change.NetworkGenerationID >= p.networkGeneration)
 	if localMappingCurrent {
-		p.hints.localMapping = true
+		p.hints.recordLocalMapping()
 	}
 	if change.RemoteNetworkChanged {
-		p.hints.remoteNetwork = true
-		// Match nativepeer.mergeChange: a remote network switch supersedes any
-		// unread mapping notice from the remote's previous network.
-		p.hints.remoteMapping = false
+		p.hints.recordRemoteNetwork()
 	}
 	if change.RemoteMappingReady {
-		p.hints.remoteMapping = true
+		p.hints.recordRemoteMapping()
 	}
 	p.mu.Unlock()
 	if localMappingCurrent {

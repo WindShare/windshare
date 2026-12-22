@@ -18,18 +18,38 @@ import (
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
-func pendingHints(p *Path) connectivityHints {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.hints
+type hintFlags struct {
+	localMapping  bool
+	remoteMapping bool
+	localNetwork  bool
+	remoteNetwork bool
 }
 
-func takePendingHints(p *Path) connectivityHints {
+func (h hintFlags) mappingReady() bool   { return h.localMapping || h.remoteMapping }
+func (h hintFlags) networkChanged() bool { return h.localNetwork || h.remoteNetwork }
+func (h hintFlags) any() bool            { return h.mappingReady() || h.networkChanged() }
+
+func hintFlagsOf(h connectivityHints) hintFlags {
+	return hintFlags{
+		localMapping:  h.localMapping.pending(),
+		remoteMapping: h.remoteMapping.pending(),
+		localNetwork:  h.localNetwork,
+		remoteNetwork: h.remoteNetwork.pending(),
+	}
+}
+
+func pendingHints(p *Path) hintFlags {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	hints := p.hints
-	p.hints = connectivityHints{}
-	return hints
+	return hintFlagsOf(p.hints)
+}
+
+func takePendingHints(p *Path) hintFlags {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	flags := hintFlagsOf(p.hints)
+	p.hints.clear()
+	return flags
 }
 
 type fakeNetwork struct{}
@@ -210,7 +230,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	}
 	first := receive(t, attempts)
 	path.mu.Lock()
-	path.hints.localMapping = true
+	path.hints.recordLocalMapping()
 	path.mu.Unlock()
 	first.Close()
 	// Mapping readiness wakes the existing path without waiting out the retry
@@ -236,7 +256,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	second.admit()
 	receive(t, path.Ready())
 	path.mu.Lock()
-	path.hints.localMapping = true
+	path.hints.recordLocalMapping()
 	path.mu.Unlock()
 	if err := path.SetDemand(NoDemand); err != nil {
 		t.Fatal(err)

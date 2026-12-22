@@ -1,0 +1,435 @@
+package peerset
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	pion "github.com/pion/webrtc/v4"
+	"github.com/windshare/windshare/connectivity/nativepeer"
+	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/pionpeer"
+	"github.com/windshare/windshare/connectivity/reachability"
+	"github.com/windshare/windshare/connectivity/v2signal"
+	"github.com/windshare/windshare/core/session/protocolsession"
+)
+
+func TestPreparePhaseHintSettlement(t *testing.T) {
+	t.Run("prepare-phase remote network change satisfied by final wave attempt does not skip nextWave on failure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepareEntered := make(chan struct{})
+			releasePrepare := make(chan struct{})
+			attempts := make(chan *fakeAttempt, 6)
+			attemptNum := 0
+			path, err := owner.Open(t.Context(), PathConfig{
+				Demand:  ContentDemand,
+				Content: newTestLaneOwner(),
+				Prepare: func(context.Context, v2signal.Binding, time.Duration) (PreparedStarter, error) {
+					attemptNum++
+					if attemptNum == AttemptsPerWave {
+						close(prepareEntered)
+						<-releasePrepare
+					}
+					return PreparedStarter{
+						Close: func() {},
+						Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+							a := newAttempt()
+							attempts <- a
+							return a, nil
+						},
+					}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			for i := 1; i < AttemptsPerWave; i++ {
+				attempt := receive(t, attempts)
+				nextTimer(t, clock, DefaultAttemptBudget)
+				_ = attempt.Close()
+				backoff := time.Duration(i) * time.Second
+				timer := nextTimer(t, clock, backoff)
+				clock.advance(backoff)
+				timer.fire(clock.Now())
+			}
+
+			receive(t, prepareEntered)
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteNetworkChanged: true})
+			close(releasePrepare)
+
+			finalAttempt := receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			synctest.Wait()
+			if hints := pendingHints(path); hints.remoteNetwork {
+				t.Fatalf("started attempt retained prepare-phase remoteNetwork hint: %+v", hints)
+			}
+
+			_ = finalAttempt.Close()
+			backoff := nextTimer(t, clock, time.Duration(AttemptsPerWave)*time.Second)
+			clock.advance(time.Duration(AttemptsPerWave) * time.Second)
+			backoff.fire(clock.Now())
+			synctest.Wait()
+
+			nextTimer(t, clock, RefillWindow-6*time.Second)
+			select {
+			case <-attempts:
+				t.Fatal("stale prepare-phase remoteNetwork hint bypassed nextWave after fresh attempt failed")
+			default:
+			}
+		})
+	})
+
+	t.Run("prepare-phase mapping notices settle on start and preserve deferred opportunity and mapping delay", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			native := newTestNative(t, nativepeer.Config{
+				Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+				Now:          clock.Now,
+				Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+			})
+			defer native.Close(t.Context())
+
+			prepareEntered := make(chan int, AttemptsPerWave)
+			releasePrepare := make(chan struct{})
+			attempts := make(chan *fakeAttempt, 6)
+			attemptNum := 0
+			path, err := owner.Open(t.Context(), PathConfig{
+				Demand:  ContentDemand,
+				Native:  native,
+				Content: newTestLaneOwner(),
+				Prepare: func(context.Context, v2signal.Binding, time.Duration) (PreparedStarter, error) {
+					attemptNum++
+					if attemptNum <= 2 {
+						prepareEntered <- attemptNum
+						<-releasePrepare
+					}
+					return PreparedStarter{
+						Close: func() {},
+						Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+							a := newAttempt()
+							attempts <- a
+							return a, nil
+						},
+					}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			// Attempt 1 receives RemoteMappingReady during Prepare; starting Attempt 1
+			// settles it so failing Attempt 1 keeps 1s backoff and does not burn p.deferred.
+			if got := receive(t, prepareEntered); got != 1 {
+				t.Fatalf("first prepare attempt = %d, want 1", got)
+			}
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteMappingReady: true})
+			releasePrepare <- struct{}{}
+
+			first := receive(t, attempts)
+			nextPathTimer(t, clock, DefaultAttemptBudget)
+			synctest.Wait()
+			if hints := pendingHints(path); hints.remoteMapping {
+				t.Fatalf("started attempt 1 retained prepare-phase remoteMapping hint: %+v", hints)
+			}
+			_ = first.Close()
+			backoff1 := nextPathTimer(t, clock, time.Second)
+			clock.advance(time.Second)
+			backoff1.fire(clock.Now())
+
+			// Attempt 2 starts without consuming p.deferred and receives LocalMappingReady
+			// during Prepare; starting Attempt 2 settles it so Attempt 3 still waits MappingOpportunityDelay.
+			if got := receive(t, prepareEntered); got != 2 {
+				t.Fatalf("second prepare attempt = %d, want 2", got)
+			}
+			if path.deferred == nil {
+				t.Fatal("settled prepare-phase remoteMapping caused attempt 2 to consume deferred reservation")
+			}
+			path.handleNativeChange(t.Context(), nativepeer.Change{LocalMappingReady: true})
+			releasePrepare <- struct{}{}
+
+			second := receive(t, attempts)
+			nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second)
+			synctest.Wait()
+			if hints := pendingHints(path); hints.localMapping {
+				t.Fatalf("started attempt 2 retained prepare-phase localMapping hint: %+v", hints)
+			}
+			_ = second.Close()
+			backoff2 := nextPathTimer(t, clock, 2*time.Second, nativepeer.ControlRefresh-time.Second)
+			clock.advance(2 * time.Second)
+			backoff2.fire(clock.Now())
+
+			// Wave elapsed time is 3s; MappingOpportunityDelay wait is 7s.
+			mappingWait := nextPathTimer(t, clock, MappingOpportunityDelay-3*time.Second, nativepeer.ControlRefresh-time.Second, nativepeer.ControlRefresh-3*time.Second)
+			select {
+			case <-attempts:
+				t.Fatal("settled prepare-phase localMapping bypassed MappingOpportunityDelay before attempt 3")
+			default:
+			}
+			clock.advance(MappingOpportunityDelay - 3*time.Second)
+			mappingWait.fire(clock.Now())
+			receive(t, attempts)
+		})
+	})
+
+	t.Run("start-window remote and mapping hints remain pending when newer than pre-start snapshot", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepareEntered := make(chan struct{})
+			releasePrepare := make(chan struct{})
+			startEntered := make(chan struct{})
+			releaseStart := make(chan struct{})
+			attempts := make(chan *fakeAttempt, 6)
+			attemptNum := 0
+			path, err := owner.Open(t.Context(), PathConfig{
+				Demand:  ContentDemand,
+				Content: newTestLaneOwner(),
+				Prepare: func(context.Context, v2signal.Binding, time.Duration) (PreparedStarter, error) {
+					attemptNum++
+					current := attemptNum
+					if current == AttemptsPerWave {
+						close(prepareEntered)
+						<-releasePrepare
+					}
+					return PreparedStarter{
+						Close: func() {},
+						Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+							if current == AttemptsPerWave {
+								close(startEntered)
+								<-releaseStart
+							}
+							a := newAttempt()
+							attempts <- a
+							return a, nil
+						},
+					}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			for i := 1; i < AttemptsPerWave; i++ {
+				attempt := receive(t, attempts)
+				nextTimer(t, clock, DefaultAttemptBudget)
+				_ = attempt.Close()
+				backoff := time.Duration(i) * time.Second
+				timer := nextTimer(t, clock, backoff)
+				clock.advance(backoff)
+				timer.fire(clock.Now())
+			}
+
+			// First RemoteNetworkChanged arrives during Prepare (will be covered by snapshot).
+			receive(t, prepareEntered)
+			path.handleNativeChange(t.Context(), nativepeer.Change{RemoteNetworkChanged: true})
+			close(releasePrepare)
+
+			// A newer RemoteNetworkChanged plus mapping hints arrive while start() is running.
+			receive(t, startEntered)
+			path.handleNativeChange(t.Context(), nativepeer.Change{
+				RemoteNetworkChanged: true,
+				RemoteMappingReady:   true,
+				LocalMappingReady:    true,
+			})
+			close(releaseStart)
+
+			finalAttempt := receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			synctest.Wait()
+			if hints := pendingHints(path); !hints.remoteNetwork || !hints.remoteMapping || !hints.localMapping {
+				t.Fatalf("start-window hints were cleared: %+v", hints)
+			}
+
+			// Failing the final attempt must skip backoff and RefillWindow to start Wave 2 immediately.
+			_ = finalAttempt.Close()
+			receive(t, attempts)
+			nextTimer(t, clock, DefaultAttemptBudget)
+			if path.hasConnectivityHint() {
+				t.Fatalf("fresh wave leaked hints after immediate wake: %+v", pendingHints(path))
+			}
+		})
+	})
+
+	t.Run("failed start preserves prepare-phase remote and mapping hints", func(t *testing.T) {
+		clock := newClock()
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{
+			owner:           owner,
+			ctx:             t.Context(),
+			demand:          ContentDemand,
+			config:          PathConfig{Demand: ContentDemand, Content: newTestLaneOwner()},
+			wake:            make(chan struct{}, 1),
+			resourceChanges: make(chan struct{}, 1),
+		}
+		path.handleNativeChange(t.Context(), nativepeer.Change{
+			RemoteNetworkChanged: true,
+			RemoteMappingReady:   true,
+			LocalMappingReady:    true,
+		})
+		_, _ = path.executeStart(
+			func(context.Context, v2signal.Binding) (Attempt, error) {
+				return nil, errors.New("start failed")
+			},
+			v2signal.Binding{PeerPathID: v2signal.PeerPathID{1}, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
+			DefaultAttemptBudget,
+			func(time.Duration) {},
+		)
+		if hints := pendingHints(path); !hints.remoteNetwork || !hints.remoteMapping || !hints.localMapping {
+			t.Fatalf("failed start cleared prepare-phase hints: %+v", hints)
+		}
+	})
+
+	t.Run("stale-generation start preserves prepare-phase remote and mapping hints until replacement generation starts", func(t *testing.T) {
+		clock := newClock()
+		source := &mutableNetworkSource{
+			state: networkstate.State{
+				Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.0.2.1"), InterfaceIndex: 1}},
+			},
+		}
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(source, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+			Connect: func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
+				return nil, errors.New("capture")
+			},
+		})
+		defer native.Close(t.Context())
+
+		sessionID := protocolsession.ProtocolSessionID{95}
+		pathID := v2signal.PeerPathID{95}
+		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = native.NewPeerConnection(t.Context(), nativepeer.AttemptRequest{
+			ProtocolSessionID: [16]byte(sessionID),
+			Binding:           v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
+		})
+		source.mu.Lock()
+		source.state.ResumeSequence++
+		source.mu.Unlock()
+		native.Maintain(t.Context())
+		clock.advance(time.Millisecond)
+		native.Maintain(t.Context())
+
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := &Path{
+			owner:             owner,
+			key:               pathKey{session: sessionID, path: pathID},
+			ctx:               t.Context(),
+			demand:            ContentDemand,
+			resourceActive:    true,
+			networkGeneration: 1,
+			config:            PathConfig{Demand: ContentDemand, Native: native, Content: newTestLaneOwner()},
+			wake:              make(chan struct{}, 1),
+			resourceChanges:   make(chan struct{}, 1),
+		}
+		path.handleNativeChange(t.Context(), nativepeer.Change{
+			LocalNetworkChanged:  true,
+			NetworkGenerationID:  2,
+			RemoteNetworkChanged: true,
+			RemoteMappingReady:   true,
+		})
+		select {
+		case <-path.wake:
+		default:
+		}
+
+		staleResult, staleProgress := path.executeStart(
+			func(context.Context, v2signal.Binding) (Attempt, error) {
+				return newAttempt(), nil
+			},
+			v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{2}, AttemptSequence: 2},
+			DefaultAttemptBudget,
+			func(time.Duration) {},
+		)
+		if staleProgress != attemptStarted || !errors.Is(staleResult.Cause, errNetworkGenerationReplaced) {
+			t.Fatalf("stale-generation start = (%+v, %v), want (errNetworkGenerationReplaced, attemptStarted)", staleResult, staleProgress)
+		}
+		if hints := pendingHints(path); !hints.localNetwork || !hints.remoteNetwork || !hints.remoteMapping {
+			t.Fatalf("stale-generation start swallowed hints: %+v", hints)
+		}
+
+		// Once replacement starts on gen 2, all pre-start hints settle together.
+		_, _ = path.executeStart(
+			func(context.Context, v2signal.Binding) (Attempt, error) {
+				_, _ = native.NewPeerConnection(t.Context(), nativepeer.AttemptRequest{
+					ProtocolSessionID: [16]byte(sessionID),
+					Binding:           v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{3}, AttemptSequence: 3},
+				})
+				a := newAttempt()
+				_ = a.Close()
+				return a, nil
+			},
+			v2signal.Binding{PeerPathID: pathID, AttemptID: v2signal.AttemptID{3}, AttemptSequence: 3},
+			DefaultAttemptBudget,
+			func(time.Duration) {},
+		)
+		if hints := pendingHints(path); hints.any() {
+			t.Fatalf("gen-2 replacement retained settled pre-start hints: %+v", hints)
+		}
+	})
+}
+
+func TestConnectivityHintsSupersessionAndSettlement(t *testing.T) {
+	t.Run("remote network switch during start supersedes pre-start remote mapping and preserves newer remote mapping", func(t *testing.T) {
+		var h connectivityHints
+		h.recordRemoteMapping()
+		preStart := h.snapshot()
+
+		h.recordRemoteNetwork()
+		h.settleStarted(preStart, 1, 1)
+		if flags := hintFlagsOf(h); !flags.remoteNetwork || flags.remoteMapping {
+			t.Fatalf("after start-window remote switch = %+v, want remoteNetwork only", flags)
+		}
+
+		// A fresh remote mapping on the new remote network arrives during a later start.
+		h.clear()
+		h.recordRemoteMapping()
+		preStart = h.snapshot()
+		h.recordRemoteNetwork()
+		h.recordRemoteMapping()
+		h.settleStarted(preStart, 1, 1)
+		if flags := hintFlagsOf(h); !flags.remoteNetwork || !flags.remoteMapping {
+			t.Fatalf("after start-window remote switch + mapping = %+v, want both pending", flags)
+		}
+	})
+
+	t.Run("same-generation local switch during start settles localNetwork while preserving newer local mapping", func(t *testing.T) {
+		var h connectivityHints
+		h.recordLocalMapping()
+		preStart := h.snapshot()
+
+		h.recordLocalNetwork()
+		h.recordLocalMapping()
+		h.settleStarted(preStart, 2, 2)
+		if flags := hintFlagsOf(h); flags.localNetwork || !flags.localMapping {
+			t.Fatalf("after same-gen switch + new local mapping = %+v, want localMapping only", flags)
+		}
+	})
+}

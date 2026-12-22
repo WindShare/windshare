@@ -335,6 +335,7 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	demand := p.demand
 	retired := p.retired
 	startGeneration := p.networkGeneration
+	preStartHints := p.hints.snapshot()
 	p.mu.Unlock()
 	if stop := p.stopReasonFor(demand, retired); stop != nil {
 		return *stop, attemptUnstarted
@@ -380,13 +381,12 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	p.mu.Lock()
 	p.binding = binding
 	p.activeGeneration = activeGen
-	// Once this attempt covers the latest local network replacement generation
-	// (including a same-generation LocalNetworkChanged delivered while start()
-	// was running), settle localNetwork so a subsequent failure does not skip
-	// backoff or RefillWindow.
-	if activeGen >= p.replacedGeneration {
-		p.hints.localNetwork = false
-	}
+	// Settle hints already covered by this started attempt (same-generation
+	// localNetwork, plus Prepare-phase remote/mapping hints captured before
+	// start()) so a subsequent failure does not skip backoff, mapping waits,
+	// or RefillWindow. Stale-generation attempts leave hints pending because
+	// admission entry interrupts them immediately.
+	p.hints.settleStarted(preStartHints, activeGen, p.replacedGeneration)
 	p.mu.Unlock()
 	var admittedLane session.LaneIdentity
 	var closeReason string
