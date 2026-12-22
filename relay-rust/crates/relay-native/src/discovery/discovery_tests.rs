@@ -11,7 +11,7 @@ fn signed(label: u8, purpose: Purpose) -> Envelope {
     let node = Runtime::default();
     node.identify(Identity::generate().unwrap()).unwrap();
     let ep = Endpoint::parse(&format!("wss://p{label}.example/v2/ws")).unwrap();
-    serde_json::from_value(node.sign_descriptor(&ep, purpose).unwrap()).unwrap()
+    node.sign_descriptor(&ep, purpose).unwrap()
 }
 
 fn custom_envelope(
@@ -582,7 +582,7 @@ fn signed_endpoint(raw: &str, purpose: Purpose) -> Envelope {
     let node = Runtime::default();
     node.identify(Identity::generate().unwrap()).unwrap();
     let ep = Endpoint::parse(raw).unwrap();
-    serde_json::from_value(node.sign_descriptor(&ep, purpose).unwrap()).unwrap()
+    node.sign_descriptor(&ep, purpose).unwrap()
 }
 
 #[test]

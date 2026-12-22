@@ -43,8 +43,9 @@ isolated from relay traffic; invalid configuration fails startup.
 Each listener allows 1,000 requests/second, 20/source IP/second and 4,096 tracked
 IPs per one-second window. Override `stun.limits.requests_per_second`,
 `source_requests_per_second` and `max_sources`; values must be positive.
-Malformed datagrams spend the same budget. Source ports do not create new quotas,
-and a full source table refuses new IPs until the next window.
+Only datagrams with valid Binding framing spend quota, even if their attributes
+later fail validation. Source ports share the IP quota. A full source table
+refuses new IPs until the next window.
 
 The UDP profile follows [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489.html)
 Binding framing, XOR-MAPPED-ADDRESS and fingerprint rules: requests may omit the

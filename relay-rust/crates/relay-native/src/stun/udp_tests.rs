@@ -117,12 +117,42 @@ async fn packet_errors_write_failures_and_timeouts_do_not_retire_the_listener() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn malformed_packets_spend_budget_and_source_ports_cannot_bypass_it() {
-    let a = "127.0.0.1:1".parse().unwrap();
-    let b = "127.0.0.1:2".parse().unwrap();
+async fn rejected_framing_preserves_listener_and_source_budgets() {
+    let remote = "127.0.0.1:1".parse().unwrap();
+    let other = "127.0.0.2:2".parse().unwrap();
+    let mut bad_cookie = binding();
+    bad_cookie[4] ^= 1;
     let socket = scripted(
         vec![
-            Packet::Data(vec![0], a),
+            Packet::Data(vec![0], other),
+            Packet::Data(bad_cookie, remote),
+            Packet::Data(binding(), remote),
+            Packet::Error(io::ErrorKind::BrokenPipe),
+        ],
+        vec![WriteResult::Success],
+    );
+    let status = Arc::new(ListenerStatus::new(0));
+    let limits = Limits {
+        requests_per_second: 1.try_into().unwrap(),
+        source_requests_per_second: 1.try_into().unwrap(),
+        max_sources: 1.try_into().unwrap(),
+    };
+    assert!(serve(socket, limits, Arc::clone(&status)).await.is_err());
+    assert_eq!(status.metrics.invalid.load(Ordering::Relaxed), 2);
+    assert_eq!(status.metrics.limited.load(Ordering::Relaxed), 0);
+    assert_eq!(status.metrics.responded.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_attributes_spend_budget_across_source_ports() {
+    let a = "127.0.0.1:1".parse().unwrap();
+    let b = "127.0.0.1:2".parse().unwrap();
+    let mut truncated_attribute = binding();
+    truncated_attribute[3] = 4;
+    truncated_attribute.extend_from_slice(&[0, 1, 0, 4]);
+    let socket = scripted(
+        vec![
+            Packet::Data(truncated_attribute, a),
             Packet::Data(binding(), b),
             Packet::Error(io::ErrorKind::BrokenPipe),
         ],

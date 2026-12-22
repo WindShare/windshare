@@ -33,6 +33,7 @@ use windshare_relay_access::{
     AccountId, Attribution, Issuer,
     blocks::Blocks,
     entitlement::{Allowance, Class, DAY_SECONDS, Entitlement},
+    trust::Generation,
 };
 use windshare_relay_core::identifiers::ShareId;
 
@@ -49,6 +50,12 @@ pub(super) enum NodeAdmission {
     Draining,
     AuthorityDisabled,
     ContributionDisabled,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct PublicAccess {
+    pub anonymous: bool,
+    pub login: Option<Generation>,
 }
 
 #[derive(Clone, Copy)]
@@ -157,8 +164,22 @@ impl Service {
         self.write().controller = issuer;
     }
 
-    pub fn public_enabled(&self) -> bool {
-        self.read().admission() == NodeAdmission::Accepting
+    /// Authority updates and device-login capabilities can change independently
+    /// of node configuration. Publish them from the same policy observation.
+    pub(crate) fn public_access(&self, now: u64) -> Option<PublicAccess> {
+        let state = self.read();
+        if state.admission() != NodeAdmission::Accepting {
+            return None;
+        }
+        let login = state
+            .controller
+            .filter(|issuer| state.login_issuer == Some(*issuer))
+            .and_then(|issuer| state.authorities.trusted.generation(issuer))
+            .filter(|generation| generation.usable(now));
+        Some(PublicAccess {
+            anonymous: state.policy_allows_anonymous(),
+            login,
+        })
     }
 
     // Derive `resident_shares` and `resident_accounts` from one merged durable +
@@ -207,10 +228,6 @@ impl Service {
             resident_shares,
             resident_accounts,
         }
-    }
-
-    pub fn anonymous(&self) -> bool {
-        self.read().anonymous()
     }
 
     pub(crate) fn public_connections(&self) -> usize {
@@ -383,10 +400,12 @@ impl State {
     }
 
     fn anonymous(&self) -> bool {
-        self.admission() == NodeAdmission::Accepting
-            && self
-                .controller_policy()
-                .map_or(self.policy.anonymous, |p| p.anonymous)
+        self.admission() == NodeAdmission::Accepting && self.policy_allows_anonymous()
+    }
+
+    fn policy_allows_anonymous(&self) -> bool {
+        self.controller_policy()
+            .map_or(self.policy.anonymous, |p| p.anonymous)
     }
 
     fn scheduling_policy(&self, attribution: Attribution) -> SchedulingPolicy {

@@ -26,15 +26,14 @@ fn newer_policy_revokes_forwarding_and_older_reports_cannot_restore_it() {
         .apply_authority(policy(1, Admission::Accepting))
         .unwrap();
     assert!(service.allowed(share(1), ticket.attribution()));
-    assert!(service.anonymous());
+    assert!(service.public_access(NOW).unwrap().anonymous);
     service
         .apply_authority(policy(2, Admission::Disabled))
         .unwrap();
     service
         .apply_authority(policy(1, Admission::Accepting))
         .unwrap();
-    assert!(!service.public_enabled());
-    assert!(!service.anonymous());
+    assert!(service.public_access(NOW).is_none());
     assert!(!service.allowed(share(1), ticket.attribution()));
     assert!(!service.allowed(share(1), Attribution::Anonymous));
     service
@@ -642,8 +641,7 @@ fn self_hosted_contribution_opt_out_keeps_local_service_keys_and_rejects_public_
     policy.credentials = vec![owner_key, service_key];
     service.configure(policy.clone()).unwrap();
 
-    assert!(!service.public_enabled());
-    assert!(!service.anonymous());
+    assert!(service.public_access(NOW).is_none());
 
     let mut owner_bearer = Bearer::new("owner-secret");
     assert_eq!(

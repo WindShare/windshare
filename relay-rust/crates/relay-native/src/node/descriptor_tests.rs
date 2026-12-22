@@ -6,7 +6,8 @@ use crate::{
 use windshare_relay_access::Attribution;
 use windshare_relay_core::identifiers::ShareId;
 
-fn verify_envelope(body: &serde_json::Value, identity: &Identity) -> serde_json::Value {
+fn verify_envelope(bytes: &[u8], identity: &Identity) -> serde_json::Value {
+    let body: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let payload = URL_SAFE_NO_PAD
         .decode(body["descriptor"].as_str().unwrap())
         .unwrap();
@@ -115,6 +116,111 @@ async fn discovery_derives_stun_from_bound_ports_and_omits_absent_listeners() {
 }
 
 #[test]
+fn live_reuses_one_response_per_second_only_for_the_current_endpoint_and_revision() {
+    use std::{sync::mpsc, time::Duration};
+    let node = Runtime::default();
+    let identity = Identity::generate().unwrap();
+    node.identify(identity.clone()).unwrap();
+    let ep = Endpoint::parse("wss://first.example/v2/ws").unwrap();
+    let other = Endpoint::parse("wss://other.example/v2/ws").unwrap();
+    let issued = now();
+    let first = node.live_descriptor(&ep, || issued).unwrap();
+    std::thread::scope(|scope| {
+        // Release the ledger even on regression so a lock dependency fails the test promptly.
+        let state = node.state.lock().unwrap();
+        let (send, receive) = mpsc::channel();
+        let reader = node.clone();
+        let endpoint = &ep;
+        scope.spawn(move || {
+            let _ = send.send(reader.live_descriptor(endpoint, || issued));
+        });
+        let hit = receive.recv_timeout(Duration::from_secs(2));
+        drop(state);
+        let cached = hit.unwrap().unwrap();
+        assert_eq!(cached.as_ptr(), first.as_ptr());
+    });
+
+    node.report_stun_ports(std::iter::once(3478)).unwrap();
+    let read = |endpoint, time| {
+        verify_envelope(&node.live_descriptor(endpoint, || time).unwrap(), &identity)
+    };
+    assert_eq!(read(&ep, issued)["stun"][0], "stun:first.example:3478");
+    assert_eq!(read(&other, issued)["relay_endpoint"], other.as_str());
+    assert_eq!(read(&other, issued + 1)["issued_at"], issued + 1);
+}
+
+#[test]
+fn live_observes_authority_and_login_changes_within_the_same_second() {
+    use crate::node::{
+        access::{AuthorityState, TrustedIssuer},
+        usage::Authority,
+    };
+    use windshare_relay_access::{
+        trust::Generation,
+        usage::{Admission, NodePolicy},
+    };
+
+    let root = SigningKey::from_bytes(&[41; 32]);
+    let generation = Generation {
+        issuer: root.verifying_key().to_bytes(),
+        key: SigningKey::from_bytes(&[42; 32]).verifying_key().to_bytes(),
+        number: 1,
+        not_before: 1,
+        expires_at: 3600,
+    };
+    let issuer = URL_SAFE_NO_PAD.encode(generation.issuer);
+    let mut settings = Settings {
+        authority: Some(Authority {
+            url: "https://service.example".into(),
+            issuer: issuer.clone(),
+        }),
+        ..Settings::default()
+    };
+    settings.access.trusted_issuers.push(TrustedIssuer {
+        root: issuer,
+        certificate: URL_SAFE_NO_PAD.encode(generation.certify(&root).unwrap()),
+    });
+    let ep = Endpoint::parse("wss://node.example/v2/ws").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::Database::open(&dir.path().join("node.sqlite"), ep.identity).unwrap();
+    let node = Runtime::default();
+    let identity = Identity::generate().unwrap();
+    node.identify(identity.clone()).unwrap();
+    node.configure(settings, store.clone()).unwrap();
+    node.open_console(&ep, &store).unwrap();
+
+    let publish = |version, admission, anonymous| {
+        node.access
+            .apply_authority(AuthorityState {
+                generation,
+                policy: Some(NodePolicy {
+                    version,
+                    admission,
+                    anonymous,
+                }),
+            })
+            .unwrap();
+    };
+    let read = || verify_envelope(&node.live_descriptor(&ep, || 10).unwrap(), &identity);
+    assert_eq!(read()["public_relay"]["state"], "unavailable");
+    publish(1, Admission::Accepting, true);
+    assert_eq!(read()["public_relay"]["anonymous"], true);
+    publish(2, Admission::Accepting, false);
+    let account_only = read();
+    assert_eq!(account_only["public_relay"]["anonymous"], false);
+    assert!(account_only["account_login_page"].is_null());
+    node.access.observe_device_login(generation.issuer, true);
+    assert_eq!(
+        read()["account_login_page"],
+        "https://service.example/device"
+    );
+    node.access.observe_device_login(generation.issuer, false);
+    assert!(read()["account_login_page"].is_null());
+    publish(3, Admission::Draining, false);
+    assert_eq!(read()["public_relay"]["state"], "unavailable");
+}
+
+#[test]
 fn gossip_descriptor_caches_without_locking_state_and_invalidates_immediately() {
     use crate::Database;
     use crate::node::contribution::Policy;
@@ -190,7 +296,7 @@ fn gossip_descriptor_caches_without_locking_state_and_invalidates_immediately() 
 }
 
 #[test]
-fn gossip_descriptor_cache_invalidates_on_budget_exhaustion_and_rollover_boundary() {
+fn descriptor_caches_invalidate_on_budget_exhaustion_and_rollover_boundary() {
     use crate::Database;
     use crate::node::{WriteOrigin, budget::WriteAttempt};
     use std::task::Poll;
@@ -199,7 +305,8 @@ fn gossip_descriptor_cache_invalidates_on_budget_exhaustion_and_rollover_boundar
     let endpoint = Endpoint::parse("wss://budget.example/v2/ws").unwrap();
     let store = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
     let node = Runtime::default();
-    node.identify(Identity::generate().unwrap()).unwrap();
+    let identity = Identity::generate().unwrap();
+    node.identify(identity.clone()).unwrap();
     let settings = Settings {
         services: Services {
             relay: true,
@@ -219,7 +326,13 @@ fn gossip_descriptor_cache_invalidates_on_budget_exhaustion_and_rollover_boundar
     )
     .unwrap();
 
-    // Warm the cache while budget remains.
+    let live = |time| {
+        verify_envelope(
+            &node.live_descriptor(&endpoint, || time).unwrap(),
+            &identity,
+        )
+    };
+    assert_eq!(live(t0)["public_relay"]["state"], "enabled");
     assert!(matches!(
         node.gossip_descriptor_at(&endpoint, t0).unwrap(),
         GossipDescriptor::Advertise(_)
@@ -234,6 +347,7 @@ fn gossip_descriptor_cache_invalidates_on_budget_exhaustion_and_rollover_boundar
     else {
         panic!("expected 64-byte write");
     };
+    assert_eq!(live(t0)["public_relay"]["state"], "budget_exhausted");
     assert!(matches!(
         node.gossip_descriptor_at(&endpoint, t0 + 1).unwrap(),
         GossipDescriptor::ObserverOnly
@@ -241,6 +355,7 @@ fn gossip_descriptor_cache_invalidates_on_budget_exhaustion_and_rollover_boundar
 
     // Crossing the UTC rollover boundary must not serve the stale exhausted ObserverOnly state.
     let next_day = node.next_rollover.load(Ordering::Acquire);
+    assert_eq!(live(next_day)["public_relay"]["state"], "enabled");
     assert!(matches!(
         node.gossip_descriptor_at(&endpoint, next_day).unwrap(),
         GossipDescriptor::Advertise(_)

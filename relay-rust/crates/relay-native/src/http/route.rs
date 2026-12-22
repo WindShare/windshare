@@ -66,7 +66,7 @@ impl Ingress {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::CACHE_CONTROL, "no-store")
                     .header(header::CONNECTION, "close")
-                    .body(Full::new(Bytes::from(body.to_string())))
+                    .body(Full::new(body))
                     .expect("static discovery headers"),
             );
         }

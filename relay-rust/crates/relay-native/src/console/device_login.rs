@@ -1,32 +1,37 @@
 use super::{Console, Reply, Result, database};
+use crate::node::access::PublicAccess;
 use rusqlite::params;
 use serde_json::{Value, json};
 use windshare_relay_access::{
-    Enrollment, Refusal,
+    Enrollment, Issuer, Refusal,
     device_login::{Approval, Invitation},
     trust::Generation,
 };
 use windshare_relay_console::http::{ConsoleError, required_str};
 
 impl Console {
-    fn login_authority(&self, now: u64) -> Option<(&str, Generation)> {
+    fn login_url(&self, issuer: Issuer) -> Option<&str> {
         let service = self.0.account_service.as_ref()?;
-        let generation = self
-            .0
-            .access
-            .login_generation(service.issuer().ok()?, now)?;
-        Some((&service.url, generation))
+        (service.issuer().ok()? == issuer).then_some(&service.url)
     }
-    pub(crate) fn login_page(&self, now: u64) -> Option<String> {
-        self.login_authority(now)
-            .map(|(url, _)| format!("{}/device", url.trim_end_matches('/')))
+    fn login_generation(&self, now: u64) -> Option<Generation> {
+        let issuer = self.0.account_service.as_ref()?.issuer().ok()?;
+        self.0
+            .access
+            .public_access(now)?
+            .login
+            .filter(|generation| generation.issuer == issuer)
+    }
+    pub(crate) fn login_page(&self, access: &PublicAccess) -> Option<String> {
+        self.login_url(access.login?.issuer)
+            .map(|url| format!("{}/device", url.trim_end_matches('/')))
     }
     pub(super) fn account_invitation(
         &self,
         enrollment: &Enrollment,
         now_ms: u64,
     ) -> Result<Option<String>> {
-        let Some((_, generation)) = self.login_authority(now_ms / 1000) else {
+        let Some(generation) = self.login_generation(now_ms / 1000) else {
             return Ok(None);
         };
         let invite = Invitation {
@@ -50,7 +55,7 @@ impl Console {
         let db = &tx.db;
         let now = tx.now();
         let denied = || ConsoleError::from_refusal(Refusal::AccessDenied);
-        let (_, generation) = self.login_authority(now / 1000).ok_or_else(denied)?;
+        let generation = self.login_generation(now / 1000).ok_or_else(denied)?;
         let grant = Approval::verify(
             required_str(body, "approval")?,
             generation,

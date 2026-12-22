@@ -1,5 +1,9 @@
 use super::*;
 
+fn binding_response(data: &[u8], remote: SocketAddr) -> Result<Vec<u8>, Invalid> {
+    BindingFrame::parse(data)?.response(remote)
+}
+
 fn hex(value: &str) -> Vec<u8> {
     value
         .split_whitespace()
