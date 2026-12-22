@@ -12,6 +12,21 @@ $detail = ''
 try {
     if ($RuleAction -notin 'inspect', 'add-missing', 'restore', 'remove') { throw 'Unknown firewall operation.' }
     $path = [IO.Path]::GetFullPath($Executable)
+    # .NET Framework skips expanding an 8.3 parent when the leaf is absent.
+    if (-not [IO.File]::Exists($path) -and $path.Contains('~')) {
+        $tail = @()
+        $dir = $path
+        while ($dir -and -not [IO.Directory]::Exists($dir)) {
+            $parent = [IO.Path]::GetDirectoryName($dir)
+            if (-not $parent -or $parent -eq $dir) { break }
+            $tail = @([IO.Path]::GetFileName($dir)) + $tail
+            $dir = $parent
+        }
+        if ($dir -and [IO.Directory]::Exists($dir) -and $tail.Count -gt 0) {
+            $path = [IO.Path]::GetFullPath($dir)
+            foreach ($part in $tail) { $path = [IO.Path]::Combine($path, $part) }
+        }
+    }
     $hasher = [Security.Cryptography.SHA256]::Create()
     try { $digest = $hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($path.ToLowerInvariant())) }
     finally { $hasher.Dispose() }

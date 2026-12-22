@@ -46,14 +46,18 @@ const planner = readFileSync(new URL('rules.ps1', platform), 'utf8');
 const rules = isolated + `
 function Get-NetFirewallRule {
     if (![IO.File]::Exists($store)) { return }
+    $entries = [IO.File]::ReadAllLines($store)
     foreach ($plan in $plans) {
-        if ([IO.File]::ReadAllText($store).Contains($plan.Protocol + ' Inbound')) {
-            [pscustomobject]@{ Name = $plan.Name; Group = $ownedGroup; Protocol = $plan.Protocol }
+        foreach ($entry in $entries) {
+            if ($entry.StartsWith($plan.Protocol + ' Inbound ')) {
+                [pscustomobject]@{ Name = $plan.Name; Group = $ownedGroup; Protocol = $plan.Protocol; Program = ($entry -split ' ', 5)[4] }
+                break
+            }
         }
     }
 }
 function Get-NetFirewallApplicationFilter {
-    process { [pscustomobject]@{ Program = $Executable } }
+    process { [pscustomobject]@{ Program = $_.Program } }
 }
 function Remove-NetFirewallRule {
     process {

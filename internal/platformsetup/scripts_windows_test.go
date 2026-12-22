@@ -1,14 +1,37 @@
 package platformsetup
 
 import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func quotePowerShell(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
+
+// Production packs combined writer scripts before passing them over a Windows
+// command line. Mirror that here so test mocks stay well under CreateProcess's
+// 32 KiB limit regardless of TEMP path length.
+func runPackedPowerShell(ctx context.Context, script string) ([]byte, error) {
+	var packed bytes.Buffer
+	writer := gzip.NewWriter(&packed)
+	_, _ = writer.Write([]byte(script))
+	_ = writer.Close()
+	bootstrap := "$s=[IO.StreamReader]::new([IO.Compression.GZipStream]::new(" +
+		"[IO.MemoryStream]::new([Convert]::FromBase64String('" +
+		base64.StdEncoding.EncodeToString(packed.Bytes()) +
+		"')),[IO.Compression.CompressionMode]::Decompress));try{$c=$s.ReadToEnd()}finally{$s.Dispose()};&([scriptblock]::Create($c))"
+	return runPowerShell(ctx, bootstrap)
+}
 
 func testRuleExecutable(t *testing.T) string {
 	t.Helper()
@@ -16,7 +39,37 @@ func testRuleExecutable(t *testing.T) string {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return path
+	// Production callers always pass the canonical long path; Windows runners
+	// may point TEMP at an 8.3 parent component such as RUNNER~1.
+	canonical, err := longInstallationPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return canonical
+}
+
+func shortPathName(t *testing.T, path string) string {
+	t.Helper()
+	input, err := windows.UTF16FromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]uint16, len(input))
+	for {
+		size, err := windows.GetShortPathName(&input[0], &buffer[0], uint32(len(buffer)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size < uint32(len(buffer)) {
+			return windows.UTF16ToString(buffer[:size])
+		}
+		buffer = make([]uint16, size)
+	}
+}
+
+func ruleIdentity(path string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(path)))
+	return hex.EncodeToString(sum[:8])
 }
 
 // Desktop Setup owns add-missing. Exercise its shared scripts here without
@@ -39,33 +92,34 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 		code        int
 		mutations   string
 		ownedBefore int
+		detail      string
 	}{
-		{"new", addMissing, 0, "+UDP +TCP", 0},
-		{"uninstalled", desktopAddMissingScript(missing), 2, "", 0},
-		{"expired-after-udp", addMissing, 1460, "+UDP", 0},
-		{"existing", addMissing, 0, "", 2},
-		{"missing-tcp", addMissing, 0, "+TCP", 1},
-		{"external-udp", addMissing, 0, "+TCP", 0},
-		{"external-tcp-block", addMissing, 0, "+UDP", 0},
-		{"external-any", addMissing, 0, "", 0},
-		{"owned-udp-external-tcp", addMissing, 0, "", 1},
-		{"external-unrelated", addMissing, 0, "+UDP +TCP", 0},
-		{"external-read-error", addMissing, 1, "", 0},
-		{"external-missing-port", addMissing, 1, "", 0},
-		{"restore", restore, 0, "-UDP +UDP -TCP +TCP", 2},
-		{"expired-during-restore", restore, 1460, "-UDP +UDP", 2},
-		{"remove", remove, 0, "-UDP -TCP", 2},
-		{"expired-during-remove", remove, 1460, "-UDP", 2},
-		{"conflict", restore, 10, "", 1},
-		{"failure", addMissing, 1, "", 1},
-		{"partial", addMissing, 1, "+UDP", 0},
-		{"read-error", addMissing, 1, "", 0},
+		{"new", addMissing, 0, "+UDP +TCP", 0, ""},
+		{"uninstalled", desktopAddMissingScript(missing), 2, "", 0, "no longer available"},
+		{"expired-after-udp", addMissing, 1460, "+UDP", 0, "operation expired"},
+		{"existing", addMissing, 0, "", 2, ""},
+		{"missing-tcp", addMissing, 0, "+TCP", 1, ""},
+		{"external-udp", addMissing, 0, "+TCP", 0, ""},
+		{"external-tcp-block", addMissing, 0, "+UDP", 0, ""},
+		{"external-any", addMissing, 0, "", 0, ""},
+		{"owned-udp-external-tcp", addMissing, 0, "", 1, ""},
+		{"external-unrelated", addMissing, 0, "+UDP +TCP", 0, ""},
+		{"external-read-error", addMissing, 1, "", 0, "Cannot read application policy."},
+		{"external-missing-port", addMissing, 1, "", 0, "Missing or ambiguous protocol filter."},
+		{"restore", restore, 0, "-UDP +UDP -TCP +TCP", 2, ""},
+		{"expired-during-restore", restore, 1460, "-UDP +UDP", 2, "operation expired"},
+		{"remove", remove, 0, "-UDP -TCP", 2, ""},
+		{"expired-during-remove", remove, 1460, "-UDP", 2, "operation expired"},
+		{"conflict", restore, 10, "", 1, "Firewall rule ownership conflict."},
+		{"failure", addMissing, 1, "", 1, "Injected rule write failure."},
+		{"partial", addMissing, 1, "+UDP", 0, "Injected rule write failure."},
+		{"read-error", addMissing, 1, "", 0, "Policy unavailable."},
 	} {
 		t.Run(test.scenario, func(t *testing.T) {
 			t.Parallel()
 			log := filepath.Join(t.TempDir(), "calls.jsonl")
 			prefix := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = " + quotePowerShell(test.scenario) + "\n" + fakeRuleCommands
-			output, runErr := runPowerShell(t.Context(), prefix+test.script)
+			output, runErr := runPackedPowerShell(t.Context(), prefix+test.script)
 			var result struct {
 				Code        int
 				Changed     *bool
@@ -75,18 +129,108 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 			if err := json.Unmarshal(output, &result); err != nil {
 				t.Fatal(string(output), err, runErr)
 			}
-			if result.Code != test.code || (runErr != nil) != (test.code != 0) || (test.code != 0 && result.Detail == "") {
+			if result.Code != test.code || (runErr != nil) != (test.code != 0) {
 				t.Fatal(result, runErr)
+			}
+			if test.code == 0 {
+				if result.Detail != "" {
+					t.Fatalf("unexpected detail on success: %s", output)
+				}
+			} else if test.detail == "" || !strings.Contains(result.Detail, test.detail) {
+				t.Fatalf("detail %q does not contain %q (receipt %s)", result.Detail, test.detail, output)
 			}
 			got := recordedMutations(t, log, installed)
 			if got != test.mutations || result.Changed == nil || *result.Changed != (got != "") {
 				t.Fatalf("mutations %q, want %q, receipt %s", got, test.mutations, output)
 			}
-			if test.code == 0 && result.OwnedBefore != test.ownedBefore {
+			if result.OwnedBefore != test.ownedBefore {
 				t.Fatalf("expected %d owned rules before setup, got %s", test.ownedBefore, output)
 			}
 		})
 	}
+}
+
+// Desktop Setup invokes rules.ps1 directly from the installation directory.
+// Verify 8.3 short paths resolve to the canonical long identity regardless of
+// host TEMP, including inspect/remove when the executable is already absent.
+func TestWindowsOwnedRuleWriterCanonicalizesShortPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "WindShare Desktop")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "Wind's ‘$app’ [preview].exe")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := longInstallationPath(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortFile := shortPathName(t, canonical)
+	shortDir := shortPathName(t, filepath.Dir(canonical))
+	if strings.EqualFold(shortFile, canonical) || strings.EqualFold(shortDir, filepath.Dir(canonical)) {
+		t.Skip("volume does not assign 8.3 short names")
+	}
+	canonicalMissing := canonical + ".missing"
+	shortMissing := filepath.Join(shortDir, filepath.Base(canonicalMissing))
+
+	expectedBinding := func(program string) string {
+		return "$ExpectedProgram = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('" +
+			encodePowerShell(program) + "'))\n$ExpectedIdentity = " + quotePowerShell(ruleIdentity(program)) + "\n"
+	}
+
+	for _, test := range []struct {
+		name        string
+		scenario    string
+		script      string
+		expected    string
+		mutations   string
+		ownedBefore int
+	}{
+		{"add-missing-short-path", "external-udp", desktopAddMissingScript(shortFile), canonical, "+TCP", 0},
+		{"restore-short-path", "restore", ruleScript(shortFile, RestoreRules), canonical, "-UDP +UDP -TCP +TCP", 2},
+		{"remove-absent-under-short-dir", "remove", ruleScript(shortMissing, RemoveRules), canonicalMissing, "-UDP -TCP", 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			log := filepath.Join(t.TempDir(), "calls.jsonl")
+			prefix := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = " + quotePowerShell(test.scenario) + "\n" +
+				expectedBinding(test.expected) + fakeRuleCommands
+			output, runErr := runPackedPowerShell(t.Context(), prefix+test.script)
+			if runErr != nil {
+				t.Fatal(string(output), runErr)
+			}
+			var result struct {
+				Code        int
+				Changed     *bool
+				OwnedBefore int
+				Detail      string
+			}
+			if err := json.Unmarshal(output, &result); err != nil {
+				t.Fatal(string(output), err)
+			}
+			if result.Code != 0 || result.Detail != "" || result.OwnedBefore != test.ownedBefore {
+				t.Fatalf("unexpected receipt: %s", output)
+			}
+			got := recordedMutations(t, log, test.expected)
+			if got != test.mutations || result.Changed == nil || !*result.Changed {
+				t.Fatalf("mutations %q, want %q, receipt %s", got, test.mutations, output)
+			}
+		})
+	}
+
+	t.Run("inspect-absent-under-short-dir", func(t *testing.T) {
+		t.Parallel()
+		prefix := "$Scenario = 'existing'\n" + expectedBinding(canonicalMissing) + fakeRuleCommands
+		script := executableBinding(shortMissing) + "$RuleAction = 'inspect'\n" + rulesScript
+		output, err := runPackedPowerShell(t.Context(), prefix+script)
+		if err != nil {
+			t.Fatal(string(output), err)
+		}
+		if strings.TrimSpace(string(output)) != "True" {
+			t.Fatalf("expected owned rules to match canonical long path, got %q", string(output))
+		}
+	})
 }
 
 func recordedMutations(t *testing.T, log, executable string) string {
@@ -108,7 +252,8 @@ func recordedMutations(t *testing.T, log, executable string) string {
 			mutations = append(mutations, "-"+call.Protocol)
 			continue
 		}
-		if call.Program != executable || call.Action != "Allow" || call.Profile != "Any" ||
+		expectedName := "WindShare-" + ruleIdentity(executable) + "-" + call.Protocol
+		if call.Name != expectedName || call.Program != executable || call.Action != "Allow" || call.Profile != "Any" ||
 			call.Group != "WindShare installation" || call.Direction != "Inbound" || call.Enabled != "True" {
 			t.Fatal(call)
 		}
@@ -121,13 +266,23 @@ const fakeRuleCommands = `
 # Loading NetSecurity for one missing mock would replace the other fake commands.
 Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility -ErrorAction Stop
 $PSModuleAutoLoadingPreference = 'None'
+function Get-ExpectedProgram {
+    if (Test-Path variable:ExpectedProgram) { return $ExpectedProgram }
+    return $Executable
+}
 function Get-NetFirewallRule {
     [CmdletBinding()] param($PolicyStore, [string[]]$Name, [Parameter(ValueFromPipeline)]$Application)
+    $expectedProgram = Get-ExpectedProgram
     if ($PolicyStore -eq 'ActiveStore') {
-        if ($Application.Program -ine $Executable) { throw 'Unexpected application.' }
+        if ($Application.Program -ine $expectedProgram) { throw 'Unexpected application.' }
         return $Application
     }
     if ($PolicyStore -ne 'PersistentStore' -or $Name.Count -ne 2) { throw 'Unexpected rule store.' }
+    if (Test-Path variable:ExpectedIdentity) {
+        foreach ($protocol in @('UDP', 'TCP')) {
+            if ("WindShare-$ExpectedIdentity-$protocol" -notin $Name) { throw 'Unexpected rule identity.' }
+        }
+    }
     if ($Scenario -eq 'read-error') { Write-Error 'Policy unavailable.'; return }
     if ($Scenario -in 'new','partial','uninstalled','expired-after-udp' -or $Scenario -like 'external-*') { return }
     foreach ($plan in $plans) {
@@ -136,14 +291,15 @@ function Get-NetFirewallRule {
         [pscustomobject]@{ Name = $plan.Name; Protocol = $plan.Protocol; Enabled = 'False'; Profile = 'Private'; Group = $(if ($Scenario -eq 'conflict' -and $plan.Protocol -eq 'TCP') { 'other owner' } else { $ownedGroup }) }
     }
 }
-function New-TestApplication($Protocol, $Action='Allow', $Direction='Inbound', $Service='Any', $Program=$Executable, $Package=$null) {
+function New-TestApplication($Protocol, $Action='Allow', $Direction='Inbound', $Service='Any', $Program=(Get-ExpectedProgram), $Package=$null) {
     [pscustomobject]@{ Name = 'Admin'; Profile = 'Private'; Action = $Action; Program = $Program; Package = $Package;
         Direction = $Direction; Enabled = 'True'; Service = $Service; Protocol = $Protocol }
 }
 function Get-NetFirewallApplicationFilter {
     [CmdletBinding()] param($PolicyStore, $Program, [Parameter(ValueFromPipeline)]$Rule)
-    if ($Rule) { return [pscustomobject]@{ Program = $Executable } }
-    if ($PolicyStore -ne 'ActiveStore' -or $Program -cne [WildcardPattern]::Escape($Executable)) { throw 'Unscoped lookup.' }
+    $expectedProgram = Get-ExpectedProgram
+    if ($Rule) { return [pscustomobject]@{ Program = $expectedProgram } }
+    if ($PolicyStore -ne 'ActiveStore' -or $Program -cne [WildcardPattern]::Escape($expectedProgram)) { throw 'Unscoped lookup.' }
     switch ($Scenario) {
         'external-udp' { New-TestApplication 17 }
         'external-tcp-block' { New-TestApplication 6 Block }
