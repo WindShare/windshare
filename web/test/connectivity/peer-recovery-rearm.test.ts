@@ -991,6 +991,109 @@ describe('PeerWaveRunner explicit synchronous startup', () => {
     termActivation.close()
     await term.supervisor.close()
   })
+
+  it('disposes rearm listeners on path-stopped, keeps shared network intact, and settles join on broken finish clock', async () => {
+    const clock = new ManualClock()
+    const windowTarget = new FakeEventTarget()
+    const connection = new FakeNetworkConnection({ type: 'wifi', rtt: 50, downlink: 10 })
+    const sharedNetwork = new PeerNetworkGeneration()
+    const initialGeneration = sharedNetwork.id
+    const pathPolicyFailure: PeerAttemptResult = Object.freeze({
+      type: 'failed',
+      failure: Object.freeze({ kind: 'local-policy', code: 'candidate-limit' }),
+    })
+    const stopped = fixture([pathPolicyFailure], {
+      clock,
+      network: sharedNetwork,
+      rearmSource: new BrowserPeerRecoveryRearmSource({
+        clock,
+        windowTarget,
+        connectionTarget: connection,
+        isOnline: () => true,
+      }),
+    })
+    const activation = stopped.supervisor.activate()
+    await stopped.supervisor.join()
+    expect(stopped.supervisor.state).toEqual({ kind: 'path-stopped', reason: 'local-policy' })
+    expect(windowTarget.listenerCount('online')).toBe(0)
+    expect(windowTarget.listenerCount('offline')).toBe(0)
+    expect(connection.listenerCount('change')).toBe(0)
+    stopped.supervisor.networkChanged()
+    expect(sharedNetwork.id).toBe(initialGeneration)
+    activation.close()
+    await stopped.supervisor.close()
+    stopped.supervisor.networkChanged()
+    expect(sharedNetwork.id).toBe(initialGeneration)
+
+    let breakClock = false
+    const innerClock = new ManualClock()
+    const flakyClock: PeerRecoveryClock = {
+      now: () => (breakClock ? Number.NaN : innerClock.now()),
+      sleep: (ms, signal) => innerClock.sleep(ms, signal),
+    }
+    const broken = fixture(['pending'], { clock: flakyClock })
+    const brokenActivation = broken.supervisor.activate()
+    await turn()
+    breakClock = true
+    broken.attempts.settle(0, admitted(7, 1))
+    await broken.supervisor.join()
+    expect(broken.supervisor.state).toEqual({ kind: 'path-stopped', reason: 'local-contract' })
+    brokenActivation.close()
+    await broken.supervisor.close()
+  })
+
+  it('skips createAttempt on synchronous attempting cancel and ignores non-authoritative results after cancellation', async () => {
+    let created = 0
+    const innerSyncCancel = new ScriptedAttempts([TRANSIENT])
+    const syncCancelHolder: { activation: { close(): void } | undefined } = { activation: undefined }
+    const syncCancel = fixture([], {
+      policy: createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 4 }),
+      attempts: {
+        createAttempt: (context) => {
+          created += 1
+          return innerSyncCancel.createAttempt(context)
+        },
+      },
+      observeState: (state) => {
+        if (state.kind === 'attempting' && state.waveOrdinal === 2) {
+          syncCancelHolder.activation?.close()
+        }
+      },
+    })
+    syncCancelHolder.activation = syncCancel.supervisor.activate()
+    await syncCancel.supervisor.join()
+    expect(syncCancel.supervisor.state).toEqual({ kind: 'quiescent', reason: 'wave-attempt-budget' })
+    syncCancel.supervisor.networkChanged()
+    await syncCancel.supervisor.join()
+    expect(created).toBe(1)
+    expect(syncCancel.supervisor.state).toEqual({ kind: 'idle' })
+    await syncCancel.supervisor.close()
+
+    let unavailable = 0
+    const racedHolder: { second?: { close(): void } } = {}
+    const raced = fixture(['pending', admitted(9, 2)], {
+      policy: createPeerRecoveryPolicy({ waveMaxAttempts: 1, sessionMaxAttempts: 4 }),
+      onUnavailable: () => {
+        unavailable += 1
+        racedHolder.second?.close()
+      },
+    })
+    const first = raced.supervisor.activate()
+    await turn()
+    // Settle a non-authoritative failure and cancel-reactivate in the same turn so
+    // Promise.race resolves with the attempt result while the wave signal is aborted.
+    raced.attempts.settle(0, TRANSIENT)
+    first.close()
+    racedHolder.second = raced.supervisor.activate()
+    await turn()
+    await raced.supervisor.join()
+    expect(unavailable).toBe(0)
+    expect(raced.attempts.contexts.map((context) => [context.waveOrdinal, context.waveAttemptOrdinal]))
+      .toEqual([[1, 1], [2, 1]])
+    expect(raced.supervisor.state).toEqual({ kind: 'admitted', lane: { laneId: 9, laneEpoch: 2 } })
+    racedHolder.second.close()
+    await raced.supervisor.close()
+  })
 })
 
 describe('BrowserPeerRecoveryRearmSource', () => {

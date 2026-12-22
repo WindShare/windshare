@@ -1,11 +1,12 @@
 import { cancelPeerAttempt, racePeerAttempt } from './attempt-race'
-import { isAttemptHandle } from './attempt-result'
+import { authoritativeAfterCancellation, isAttemptHandle } from './attempt-result'
 import type { PeerRetryBackoff, PeerRetryDelay } from './backoff'
 import type { PeerActivityClock, PeerAttemptBudget } from './budget'
 import type {
   PeerAttemptContext,
   PeerAttemptHandle,
   PeerRecoveryAttemptFactory,
+  PeerRecoveryAttemptRace,
   PeerRecoveryClock,
   PeerRecoveryExhaustion,
   PeerRecoveryPolicy,
@@ -219,13 +220,7 @@ export class ActivePeerWave {
       if (this.#signal.aborted) return { kind: 'settled', outcome: OWNER_CANCELLED }
       return { kind: 'running', outcome: this.#continueAfterICEPreparation() }
     }
-    const retainedDelay = this.#deps.backoff.retainedDelay(activity.now())
-    if (retainedDelay > 0) {
-      const wait = this.#beginRetryWait(retainedDelay, 'retained-backoff', 0)
-      if (wait.kind === 'settled') return wait
-      return { kind: 'running', outcome: this.#continueAfterWait(wait.done) }
-    }
-    return this.#startAttemptLoop()
+    return this.#startAfterPreparation()
   }
 
   get #signal(): AbortSignal {
@@ -243,6 +238,16 @@ export class ActivePeerWave {
     return demand === 'content' || (demand === 'browse' && this.#wave.attempts === 0)
   }
 
+  #startAfterPreparation(): PeerWaveStartResult {
+    const retainedDelay = this.#deps.backoff.retainedDelay(this.#deps.activity.now())
+    if (retainedDelay > 0) {
+      const wait = this.#beginRetryWait(retainedDelay, 'retained-backoff', 0)
+      if (wait.kind === 'settled') return wait
+      return { kind: 'running', outcome: this.#continueAfterWait(wait.done) }
+    }
+    return this.#startAttemptLoop()
+  }
+
   async #continueAfterICEPreparation(): Promise<PeerWaveOutcome> {
     const outcome = await this.#deps.profiles.prepare(
       this.#deps.clock,
@@ -256,14 +261,7 @@ export class ActivePeerWave {
       outcome,
     }))
 
-    const retainedDelay = this.#deps.backoff.retainedDelay(this.#deps.activity.now())
-    if (retainedDelay > 0) {
-      const wait = this.#beginRetryWait(retainedDelay, 'retained-backoff', 0)
-      if (wait.kind === 'settled') return wait.outcome
-      return this.#continueAfterWait(wait.done)
-    }
-    const started = this.#startAttemptLoop()
-    return started.outcome
+    return this.#startAfterPreparation().outcome
   }
 
   async #continueAfterWait(wait: Promise<PeerWaveOutcome | undefined>): Promise<PeerWaveOutcome> {
@@ -294,11 +292,7 @@ export class ActivePeerWave {
       this.#activeAttemptToken += 1
       this.#currentAttempt = undefined
 
-      if (raced.type === 'owner-cancelled') return OWNER_CANCELLED
-      if (raced.type === 'budget-expired') {
-        return { kind: 'exhausted', exhaustion: raced.exhaustion, waveOrdinal: this.#wave.ordinal }
-      }
-      const next = this.#evaluateAttemptResult(raced.result, attempt.attemptId, retryOrdinal)
+      const next = this.#evaluateRacedAttempt(raced, attempt.attemptId, retryOrdinal)
       if (next.kind !== 'wait-retry') return next
       const wait = this.#beginRetryWait(next.delay, next.reason, retryOrdinal, next.minimum)
       if (wait.kind === 'settled') return wait.outcome
@@ -310,6 +304,21 @@ export class ActivePeerWave {
       if (subsequent.kind === 'settled') return subsequent.outcome
       attempt = subsequent.attempt
     }
+  }
+
+  #evaluateRacedAttempt(
+    raced: PeerRecoveryAttemptRace,
+    attemptId: PeerAttemptIdentity,
+    retryOrdinal: number,
+  ): AttemptEvaluation {
+    if (raced.type === 'owner-cancelled') return OWNER_CANCELLED
+    if (raced.type === 'budget-expired') {
+      return { kind: 'exhausted', exhaustion: raced.exhaustion, waveOrdinal: this.#wave.ordinal }
+    }
+    if (this.#signal.aborted && !authoritativeAfterCancellation(raced.result)) {
+      return OWNER_CANCELLED
+    }
+    return this.#evaluateAttemptResult(raced.result, attemptId, retryOrdinal)
   }
 
   #beginNextAttempt(): AttemptStart {
@@ -394,6 +403,7 @@ export class ActivePeerWave {
       waveAttemptOrdinal,
       sessionAttemptOrdinal,
     })
+    if (this.#signal.aborted) return undefined
 
     try {
       const attempt = attempts.createAttempt(context)

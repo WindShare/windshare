@@ -151,7 +151,7 @@ export class PeerRecoverySupervisor {
     } else if (
       wasInactive && this.#activeWave !== undefined &&
       this.#terminal === undefined &&
-      (this.pending || this.#state.kind === 'idle') &&
+      this.pending &&
       this.#activeWave.cancelled
     ) {
       // A new click arriving while the last-click cancellation joins owns the next wave.
@@ -168,9 +168,14 @@ export class PeerRecoverySupervisor {
   }
 
   networkChanged(): void {
-    // Single-shot throughput paths never rearm; ignoring local notices keeps
-    // them from rotating a shared PeerNetworkGeneration.
-    if (this.#purpose === 'throughput') return
+    // Single-shot throughput paths and terminal supervisors never rearm;
+    // ignoring local notices keeps them from rotating a shared PeerNetworkGeneration.
+    if (
+      this.#purpose === 'throughput' ||
+      this.#terminal !== undefined ||
+      this.#state.kind === 'path-stopped' ||
+      this.#state.kind === 'session-stopped'
+    ) return
     const now = this.#activity.now()
     this.#profiles.networkChanged(now)
     this.#handlePathNotice('local-network-changed', now)
@@ -378,17 +383,17 @@ export class PeerRecoverySupervisor {
     finishTask: () => void,
     outcome: PeerWaveOutcome,
   ): void {
-    const finishedAt = this.#activity.now()
     try {
+      const finishedAt = this.#activity.now()
       // Release wave ownership and #task atomically before publishing the outcome
       // so observers and same-turn microtasks never see a torn post-wave state.
       this.#releaseWave(activeWave, task, finishedAt)
       this.#completeWave(outcome, activeWave.cancelled, finishedAt)
     } catch {
-      this.#releaseWave(activeWave, task, this.#activity.now())
+      this.#releaseWaveSafely(activeWave, task)
       this.#stopPath('local-contract')
     } finally {
-      this.#releaseWave(activeWave, task, this.#activity.now())
+      this.#releaseWaveSafely(activeWave, task)
       finishTask()
     }
   }
@@ -398,12 +403,32 @@ export class PeerRecoverySupervisor {
     task: Promise<void>,
     now: number,
   ): void {
-    if (this.#activeWave === activeWave) {
+    const ownsWave = this.#activeWave === activeWave
+    if (ownsWave) this.#activeWave = undefined
+    if (this.#task === task) this.#task = undefined
+    if (!ownsWave) return
+    try {
       activeWave.release(now)
-      this.#activeWave = undefined
+    } finally {
       this.#activity.pause()
     }
+  }
+
+  #releaseWaveSafely(activeWave: ActivePeerWave, task: Promise<void>): void {
+    const ownsWave = this.#activeWave === activeWave
+    if (ownsWave) this.#activeWave = undefined
     if (this.#task === task) this.#task = undefined
+    if (!ownsWave) return
+    try {
+      activeWave.release(this.#activity.now())
+    } catch {
+      // A broken clock cannot leave #activeWave, #task, or join() permanently stuck.
+    }
+    try {
+      this.#activity.pause()
+    } catch {
+      // Path teardown still completes even if the injected clock is non-monotonic.
+    }
   }
 
   #completeWave(outcome: PeerWaveOutcome, cancelled: boolean, finishedAt: number): void {
@@ -571,7 +596,7 @@ export class PeerRecoverySupervisor {
   >['reason']): void {
     if (this.#state.kind === 'path-stopped' && this.#state.reason === reason) return
     this.#pendingWave = undefined
-    this.#rearm.reset()
+    this.#rearm.dispose()
     this.#setState({ kind: 'path-stopped', reason })
     this.#onUnavailable()
     this.#trace.emit(() => Object.freeze({ stage: 'path-stopped', reason }))
