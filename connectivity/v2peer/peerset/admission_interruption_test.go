@@ -573,6 +573,37 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			if err := awaitPath.SetDemand(ContentDemand); !errors.Is(err, ErrPathTerminal) {
 				t.Fatalf("SetDemand(ContentDemand) after awaitContentDemand exit = %v, want ErrPathTerminal", err)
 			}
+
+			// 4. nextWave() must honor the same precedence atomically before StopAfterWave,
+			// BrowseDemand, or RefillWindow sleep.
+			for _, mode := range []struct {
+				name          string
+				demand        Demand
+				stopAfterWave bool
+			}{
+				{name: "nextWave(StopAfterWave)", demand: ContentDemand, stopAfterWave: true},
+				{name: "nextWave(BrowseDemand)", demand: BrowseDemand},
+				{name: "nextWave(ContentDemand)", demand: ContentDemand},
+			} {
+				wavePath, waveCancel := newPath(mode.demand)
+				defer waveCancel()
+				wavePath.config.StopAfterWave = mode.stopAfterWave
+				tc.setup(wavePath.ctx, waveCancel, wavePath)
+				wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+				waveStop := wavePath.nextWave(&wave)
+				if waveStop == nil {
+					t.Fatalf("%s = nil, want terminal result", mode.name)
+				}
+				assertResult(t, mode.name, *waveStop, tc.wantStopped, tc.wantScope, tc.wantCause)
+				select {
+				case timer := <-clock.timers:
+					t.Fatalf("%s armed %v timer instead of terminating immediately", mode.name, timer.duration)
+				default:
+				}
+				if err := wavePath.SetDemand(ContentDemand); !errors.Is(err, ErrPathTerminal) {
+					t.Fatalf("SetDemand(ContentDemand) after %s exit = %v, want ErrPathTerminal", mode.name, err)
+				}
+			}
 		})
 	}
 
@@ -660,5 +691,90 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			t.Fatalf("budget after early-stopped executeStart = (attempts=%v, active=%v), want full (%d, %v)",
 				attempts, active, AttemptsPerWindow, float64(ActiveTimePerWindow))
 		}
+	})
+
+	t.Run("StopAfterWave Prepare wave exhaustion honors PeerPathRevoke in Path.run", func(t *testing.T) {
+		clock := newClock()
+		native := newTestNative(t, nativepeer.Config{
+			Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+			Now:          clock.Now,
+			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+		})
+		defer native.Close(context.Background())
+
+		owner, err := newTestPeerSet(t, Config{Clock: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessionID := protocolsession.ProtocolSessionID{93}
+		pathID := v2signal.PeerPathID{93}
+		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+			t.Fatal(err)
+		}
+		revokeBody, err := protocolsession.EncodePeerPathControl(protocolsession.PeerPathControl{
+			PeerPathID:          [16]byte(pathID),
+			NetworkGenerationID: [16]byte{1},
+			ControlSequence:     1,
+			Kind:                protocolsession.PeerPathRevoke,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		path, err := owner.Open(t.Context(), PathConfig{
+			SessionID:     sessionID,
+			PeerPathID:    pathID,
+			Demand:        ContentDemand,
+			Native:        native,
+			StopAfterWave: true,
+			Content:       newTestLaneOwner(),
+			Prepare: func(_ context.Context, _ v2signal.Binding, _ time.Duration) (PreparedStarter, error) {
+				// Simulate PeerPathRevoke landing while Prepare exhausts the remaining wave budget.
+				if _, ok := native.ApplyControl([16]byte(sessionID), revokeBody); !ok {
+					t.Errorf("ApplyControl(PeerPathRevoke) was rejected")
+				}
+				clock.advance(WaveBudget)
+				return PreparedStarter{}, errors.New("preparation timed out")
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receive(t, path.Done())
+		assertResult(t, "Path.run(StopAfterWave Prepare+Revoke)", path.Result(), false, protocolsession.PeerFailurePathTerminal, ErrPathTerminal)
+	})
+
+	t.Run("nextWave inter-wave sleep still terminates when retired mid-wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clock := newClock()
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			path := &Path{
+				owner:           owner,
+				ctx:             ctx,
+				cancel:          cancel,
+				demand:          ContentDemand,
+				wake:            make(chan struct{}, 1),
+				resourceChanges: make(chan struct{}, 1),
+			}
+			wave := recoveryWave{started: clock.Now(), attempts: AttemptsPerWave, opportunities: AttemptsPerWave}
+			done := make(chan *Result, 1)
+			go func() {
+				done <- path.nextWave(&wave)
+			}()
+			nextTimer(t, clock, RefillWindow)
+			synctest.Wait()
+
+			path.handleNativeChange(ctx, nativepeer.Change{Retired: true})
+			got := receive(t, done)
+			if got == nil {
+				t.Fatal("nextWave = nil after mid-wait retirement, want PathTerminal")
+			}
+			assertResult(t, "nextWave(mid-wait retired)", *got, false, protocolsession.PeerFailurePathTerminal, ErrPathTerminal)
+		})
 	})
 }

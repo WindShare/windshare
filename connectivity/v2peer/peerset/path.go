@@ -93,6 +93,11 @@ func (p *Path) closeResources() {
 	p.slot.Close()
 	p.owner.mu.Unlock()
 }
+func (p *Path) nativeRetired() bool {
+	return p.config.Native != nil &&
+		p.config.Native.Retired([16]byte(p.key.session), p.key.path)
+}
+
 func (p *Path) stopReason() *Result {
 	p.mu.Lock()
 	demand := p.demand
@@ -106,8 +111,24 @@ func (p *Path) stopReasonFor(demand Demand, retired bool) *Result {
 		return &Result{Stopped: true}
 	}
 	// Check Native.Retired outside p.mu to keep lock ordering consistent across all stop gates.
-	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
+	if retired || p.nativeRetired() {
 		return &Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}
+	}
+	return nil
+}
+
+// finishStopLocked enforces stop precedence atomically under p.mu against
+// concurrent SetDemand; callers must read nativeRetired outside p.mu first.
+func (p *Path) finishStopLocked(nativeRetired bool) *Result {
+	if p.ctx.Err() != nil || (p.demand != BrowseDemand && p.demand != ContentDemand) {
+		result := Result{Stopped: true}
+		p.finishLocked(result)
+		return &result
+	}
+	if p.retired || nativeRetired {
+		result := Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}
+		p.finishLocked(result)
+		return &result
 	}
 	return nil
 }
@@ -122,7 +143,12 @@ func (p *Path) nextWave(wave *recoveryWave) *Result {
 	p.deferred.settle(false, 0)
 	p.deferred = nil
 	p.setResourceActive(false)
+	nativeRetired := p.ctx.Err() == nil && p.nativeRetired()
 	p.mu.Lock()
+	if stop := p.finishStopLocked(nativeRetired); stop != nil {
+		p.mu.Unlock()
+		return stop
+	}
 	if p.config.StopAfterWave || p.demand == BrowseDemand {
 		result := Result{Cause: ErrWaveExhausted}
 		p.finishLocked(result)
@@ -285,22 +311,11 @@ func (p *Path) afterAttempt(wave *recoveryWave, result Result, progress attemptP
 // catalog browse permanently disable later direct recovery.
 func (p *Path) awaitContentDemand() *Result {
 	for {
-		// Check Native.Retired outside p.mu so lock ordering matches stopReason,
-		// while still settling p.finishLocked atomically under p.mu against SetDemand.
-		nativeRetired := p.ctx.Err() == nil && p.config.Native != nil &&
-			p.config.Native.Retired([16]byte(p.key.session), p.key.path)
+		nativeRetired := p.ctx.Err() == nil && p.nativeRetired()
 		p.mu.Lock()
-		if p.ctx.Err() != nil || (p.demand != BrowseDemand && p.demand != ContentDemand) {
-			result := Result{Stopped: true}
-			p.finishLocked(result)
+		if stop := p.finishStopLocked(nativeRetired); stop != nil {
 			p.mu.Unlock()
-			return &result
-		}
-		if p.retired || nativeRetired {
-			result := Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}
-			p.finishLocked(result)
-			p.mu.Unlock()
-			return &result
+			return stop
 		}
 		if p.demand == ContentDemand {
 			p.mu.Unlock()
@@ -482,7 +497,7 @@ func (p *Path) activeInterruption() (Result, string, Demand, bool) {
 		return Result{Stopped: true}, directReasonOwnerClosed, demand, true
 	}
 	// Check Native.Retired outside p.mu to match stopReason's lock ordering.
-	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
+	if retired || p.nativeRetired() {
 		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, directReasonPathRetired, demand, true
 	}
 	if networkReplaced {
