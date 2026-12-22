@@ -100,7 +100,9 @@ export class PeerRecoverySupervisor {
       PEER_BUDGET_REFILL_MILLISECONDS,
     )
     this.#releaseLane = options.releaseLane
-    this.#rearm.attachSource(options.rearmSource, () => this.networkChanged())
+    if (this.#purpose !== 'throughput') {
+      this.#rearm.attachSource(options.rearmSource, () => this.networkChanged())
+    }
   }
 
   get state(): PeerRecoveryState {
@@ -148,6 +150,9 @@ export class PeerRecoverySupervisor {
   }
 
   networkChanged(): void {
+    // Single-shot throughput paths never rearm; ignoring local notices keeps
+    // them from rotating a shared PeerNetworkGeneration.
+    if (this.#purpose === 'throughput') return
     const now = this.#activity.now()
     this.#profiles.networkChanged(now)
     this.#handlePathNotice('local-network-changed', now)

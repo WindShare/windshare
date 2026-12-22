@@ -648,12 +648,26 @@ describe('detachment and admission lifecycle races', () => {
   })
 
   it('never rearms a single-shot throughput path and preserves one-wave p2p-only termination', async () => {
-    const throughput = fixture([TRANSIENT, admitted()], { purpose: 'throughput' })
+    const sharedNetwork = new PeerNetworkGeneration()
+    const initialGeneration = sharedNetwork.id
+    let rearmSubscriptions = 0
+    const throughput = fixture([TRANSIENT, admitted()], {
+      purpose: 'throughput',
+      network: sharedNetwork,
+      rearmSource: {
+        subscribe: () => {
+          rearmSubscriptions += 1
+          return () => undefined
+        },
+      },
+    })
     const throughputActivation = throughput.supervisor.activate()
     await throughput.supervisor.join()
     throughput.supervisor.pathChanged('network-changed')
     throughput.supervisor.networkChanged()
     await turn()
+    expect(rearmSubscriptions).toBe(0)
+    expect(sharedNetwork.id).toBe(initialGeneration)
     expect(throughput.attempts.contexts).toHaveLength(1)
     expect(throughput.supervisor.state.kind).toBe('quiescent')
     expect(throughput.clock.activeTimers).toBe(0)

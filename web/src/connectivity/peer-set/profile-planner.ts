@@ -54,6 +54,8 @@ export class PeerProfilePlanner {
   }
 
   select(wave: number, sequence: number, nowMs: number): AttemptICEProfile {
+    const networkGenerationID = this.#network.id
+    this.#facts.setGeneration(networkGenerationID)
     if (this.#wave !== wave) {
       this.#wave = wave
       this.#usedEndpointIDs = []
@@ -63,36 +65,38 @@ export class PeerProfilePlanner {
     }
     const pool = 'current' in this.#source ? this.#source.current() : this.#source
     if (this.#selected !== undefined && this.#rotationConsidered) {
-      return this.#reuse(pool, wave, sequence, nowMs)
+      return this.#reuse(pool, networkGenerationID, wave, sequence, nowMs)
     }
     this.#rotationConsidered = this.#selected !== undefined
     const profile = selectAttemptProfile(pool, {
-      networkGenerationID: this.#network.id, waveID: String(wave),
+      networkGenerationID, waveID: String(wave),
       sequence, nowMs, usedEndpointIDs: this.#usedEndpointIDs,
       usedFailureDomains: this.#usedFailureDomains, ipv4: true, ipv6: true,
     }, this.#facts.snapshot())
     this.#usedEndpointIDs.push(...profile.endpointIDs)
     this.#usedFailureDomains.push(...profile.failureDomains)
     if (this.#selected === undefined || profile.endpointIDs.length > 0) this.#selected = profile
-    return this.#reuse(pool, wave, sequence, nowMs)
+    return this.#reuse(pool, networkGenerationID, wave, sequence, nowMs)
   }
 
-  #reuse(source: ICEEndpointPool, wave: number, sequence: number, nowMs: number): AttemptICEProfile {
+  #reuse(source: ICEEndpointPool, networkGenerationID: string, wave: number, sequence: number, nowMs: number): AttemptICEProfile {
     // Footprint limits govern discovery of alternatives, never permission to reuse
     // the chosen profile. Only attributable failures can cool an endpoint down.
     const pool = new ICEEndpointPool(source.endpoints.filter((endpoint) =>
       this.#selected!.endpointIDs.includes(endpoint.id)))
-    return selectAttemptProfile(pool, { networkGenerationID: this.#network.id,
+    return selectAttemptProfile(pool, { networkGenerationID,
       waveID: String(wave), sequence, nowMs, usedEndpointIDs: [], ipv4: true, ipv6: true },
     this.#facts.snapshot())
   }
 
   observe(profile: AttemptICEProfile, fact: PeerProviderFact, nowMs: number): void {
     if (fact.kind === 'ice-error') {
+      this.#facts.setGeneration(this.#network.id)
       const index = profile.urls.indexOf(fact.endpoint)
       const endpointID = profile.endpointIDs[index]
       if (endpointID !== undefined) this.#facts.recordEndpointFailure(profile, endpointID, nowMs)
     } else if (fact.kind === 'candidate' && fact.candidateType === 'srflx' && fact.disposition === 'accepted') {
+      this.#facts.setGeneration(this.#network.id)
       this.#facts.recordProfile(profile, true, nowMs)
     }
   }

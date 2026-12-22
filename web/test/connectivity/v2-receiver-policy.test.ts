@@ -13,7 +13,11 @@ import type {
   ContentLaneAdmissionObservation,
   ContentLaneDetachmentObservation,
 } from '../../src/connectivity/receiver-policy'
-import { createPeerRecoveryPolicy } from '../../src/connectivity/peer-set/contract'
+import {
+  BrowserPeerRecoveryRearmSource,
+  createPeerRecoveryPolicy,
+} from '../../src/connectivity/peer-set/path'
+import { PeerNetworkGeneration } from '../../src/connectivity/peer-set/network-generation'
 import {
   authenticatedPeerFailure,
   CANDIDATE_COUNTS,
@@ -81,6 +85,76 @@ describe('content path policy authority', () => {
     expect(offers.calls).toBe(2)
     expect(session.sendTURNControl).not.toHaveBeenCalled()
     await connectivity.close()
+  })
+
+  it('does not subscribe optional throughput paths to rearmSource or double-rotate shared PeerNetworkGeneration', async () => {
+    const clock = new ManualRecoveryClock()
+    const offers = new SuccessfulOffers()
+    const network = new PeerNetworkGeneration()
+    const listeners: (() => void)[] = []
+    let subscribeCalls = 0
+    const { connectivity, lanes } = fixture(offers, undefined, {
+      policy: 'p2p-only',
+      peerRecovery: {
+        clock,
+        network,
+        rearmSource: {
+          subscribe: (listener) => {
+            subscribeCalls += 1
+            listeners.push(listener)
+            return () => undefined
+          },
+        },
+      },
+    })
+    mockNetworkDemand(lanes, clock)
+    const activation = connectivity.begin('download')
+    await waitForMicrotaskCondition('initial path', () => lanes.eligibleSize(activation.routes) === 1)
+    await turn()
+    for (let second = 0; second < 4; second++) await clock.advance(1000)
+    await waitForMicrotaskCondition('optional throughput path', () => lanes.eligibleSize(activation.routes) === 2)
+
+    expect(subscribeCalls).toBe(1)
+    expect(listeners).toHaveLength(1)
+
+    const rotations: string[] = []
+    const changed = vi.spyOn(network, 'changed')
+    const initialGeneration = network.id
+    for (const listener of listeners) {
+      await clock.advance(1)
+      listener()
+      rotations.push(network.id)
+    }
+    expect(changed).toHaveBeenCalledTimes(1)
+    expect(rotations).toHaveLength(1)
+    expect(network.id).not.toBe(initialGeneration)
+
+    activation.close()
+    await connectivity.close()
+  })
+
+  it('constructs BrowserPeerRecoveryRearmSource only for the primary path, not optional throughput paths', async () => {
+    const clock = new ManualRecoveryClock()
+    const offers = new SuccessfulOffers()
+    const subscribeSpy = vi.spyOn(BrowserPeerRecoveryRearmSource.prototype, 'subscribe')
+    const { connectivity, lanes } = fixture(offers, undefined, {
+      policy: 'p2p-only',
+      peerRecovery: { clock },
+    })
+    try {
+      mockNetworkDemand(lanes, clock)
+      const activation = connectivity.begin('download')
+      await waitForMicrotaskCondition('initial path', () => lanes.eligibleSize(activation.routes) === 1)
+      await turn()
+      for (let second = 0; second < 4; second++) await clock.advance(1000)
+      await waitForMicrotaskCondition('optional throughput path', () => lanes.eligibleSize(activation.routes) === 2)
+
+      expect(subscribeSpy).toHaveBeenCalledTimes(1)
+      activation.close()
+    } finally {
+      subscribeSpy.mockRestore()
+      await connectivity.close()
+    }
   })
 
   it('contains an optional connection failure while the essential path remains usable', async () => {
