@@ -21,6 +21,7 @@ if ($null -eq $result.Code) { exit 1 }
 # an ordinary failure, and a failure after a persistent change.
 if ($result.Code -eq 0) {
     if ($result.Changed) { exit 0 }
+    if ($RuleAction -eq 'add-missing' -and $result.OwnedBefore -eq 0) { exit $preservedExit }
     exit $unchangedExit
 }
 if ($result.PSObject.Properties['Changed'] -and $result.Changed) { exit $partialExit }

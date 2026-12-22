@@ -8,8 +8,13 @@ import (
 	"unicode/utf16"
 )
 
+//go:embed windows/inbound.ps1
+var inboundScript string
+
 //go:embed windows/inspect.ps1
-var inspectScript string
+var inspectPolicyScript string
+
+var inspectScript = inboundScript + "\n" + inspectPolicyScript
 
 //go:embed windows/rules.ps1
 var rulesScript string
@@ -34,9 +39,11 @@ func elevatedRuleScript(script string) string {
 
 func ruleScript(executable string, action RuleAction) string {
 	var operation string
+	script := rulesScript
 	switch action {
 	case AddMissingRules:
 		operation = "add-missing"
+		script = inboundScript + "\n" + script
 	case RestoreRules:
 		operation = "restore"
 	case RemoveRules:
@@ -44,7 +51,7 @@ func ruleScript(executable string, action RuleAction) string {
 	default:
 		return ""
 	}
-	return executableBinding(executable) + "$RuleAction = '" + operation + "'\n" + rulesScript
+	return executableBinding(executable) + "$RuleAction = '" + operation + "'\n" + script
 }
 
 // A path can contain typographic quotes that PowerShell parses as delimiters.

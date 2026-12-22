@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $ownedGroup = 'WindShare installation'
 $resultCode = 0
 $changed = $false
+$owned = @{}
 $detail = ''
 try {
     if ($RuleAction -notin 'add-missing', 'restore', 'remove') { throw 'Unknown firewall operation.' }
@@ -26,22 +27,28 @@ try {
     }
     # Validate both owners before changing either rule. Similar display names are
     # not authority to edit another application's or an administrator's policy.
-    foreach ($plan in $plans) {
-        foreach ($rule in @($existing | Where-Object { $_.Name -ieq $plan.Name })) {
-            $application = @($rule | Get-NetFirewallApplicationFilter -ErrorAction Stop)
-            if ($rule.Group -cne $ownedGroup -or $application.Count -ne 1 -or $application[0].Program -ine $path) {
-                $resultCode = 10
-                throw 'Firewall rule ownership conflict.'
-            }
+    foreach ($rule in $existing) {
+        if ($rule.Name -notin $plans.Name) { continue }
+        $application = @($rule | Get-NetFirewallApplicationFilter -ErrorAction Stop)
+        if ($rule.Group -cne $ownedGroup -or $application.Count -ne 1 -or $application[0].Program -ine $path) {
+            $resultCode = 10
+            throw 'Firewall rule ownership conflict.'
         }
+        $owned.Add($rule.Name, $rule)
+    }
+    # Even a narrow allow or block is a deliberate policy for its protocol.
+    # Finish all reads before writing so a failed lookup cannot widen access.
+    $preserved = @()
+    if ($RuleAction -eq 'add-missing' -and $owned.Count -lt $plans.Count) {
+        $preserved = @(Get-ExecutableInboundRule $path | ForEach-Object { $_.Protocol })
     }
     foreach ($plan in $plans) {
-        $owned = @($existing | Where-Object { $_.Name -ieq $plan.Name })
-        # Desktop preserves local edits. Explicit repair recreates the definition
-        # because updating a rule in place can retain stale port and address filters.
-        if ($owned.Count -gt 0) {
-            if ($RuleAction -eq 'add-missing') { continue }
-            $owned | Remove-NetFirewallRule -ErrorAction Stop
+        $rule = $owned[$plan.Name]
+        if ($RuleAction -eq 'add-missing') {
+            if ($rule -or 'Any' -in $preserved -or $plan.Protocol -in $preserved) { continue }
+        } elseif ($rule) {
+            # Explicit repair recreates the definition to clear stale filters.
+            $rule | Remove-NetFirewallRule -ErrorAction Stop
             $changed = $true
         }
         if ($RuleAction -ne 'remove') {
@@ -55,7 +62,7 @@ try {
     }
     $detail = $_.Exception.Message
 }
-$result = @{ Code = $resultCode; Changed = $changed; Detail = $detail } | ConvertTo-Json -Compress
+$result = @{ Code = $resultCode; Changed = $changed; OwnedBefore = $owned.Count; Detail = $detail } | ConvertTo-Json -Compress
 # The elevated writer reports through a parent-owned pipe, never a privileged
 # write to a caller-controlled file path. Preferences stay in the ordinary process.
 if (Test-Path variable:ResultPipe) {

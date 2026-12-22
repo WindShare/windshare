@@ -124,8 +124,14 @@ func TestElevatedResultPipePreservesRuleFailureDetails(t *testing.T) {
     $Info.Verb = 'open'
     [Diagnostics.Process]::Start($Info)
 }`
-	log := filepath.Join(t.TempDir(), "calls.jsonl")
-	child := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = 'failure'\n" + fakeRuleCommands + ruleScript(`C:\wind.exe`, AddMissingRules)
+	const failWrite = `
+Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility -ErrorAction Stop
+$PSModuleAutoLoadingPreference = 'None'
+function Get-NetFirewallRule {}
+function Get-NetFirewallApplicationFilter {}
+function New-NetFirewallRule { throw 'Injected rule write failure.' }
+`
+	child := failWrite + ruleScript(`C:\wind.exe`, AddMissingRules)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	output, err := runPowerShell(ctx, elevatedRuleScript(child)+launcher)

@@ -11,31 +11,41 @@ import (
 // These subprocess tests shadow every firewall command. They exercise the shipped
 // scripts and PowerShell's actual quoting/JSON behavior without changing host policy.
 func TestWindowsOwnedRuleWriter(t *testing.T) {
-	const executable = `C:\Wind's ‘$app’\wind.exe`
+	const executable = `C:\Wind's ‘$app’ [preview]\wind.exe`
 	for _, test := range []struct {
-		scenario  string
-		action    RuleAction
-		code      int
-		mutations string
+		scenario    string
+		action      RuleAction
+		code        int
+		mutations   string
+		ownedBefore int
 	}{
-		{"new", AddMissingRules, 0, "+UDP +TCP"},
-		{"existing", AddMissingRules, 0, ""},
-		{"missing-tcp", AddMissingRules, 0, "+TCP"},
-		{"restore", RestoreRules, 0, "-UDP +UDP -TCP +TCP"},
-		{"remove", RemoveRules, 0, "-UDP -TCP"},
-		{"conflict", RestoreRules, 10, ""},
-		{"failure", AddMissingRules, 1, ""},
-		{"partial", AddMissingRules, 1, "+UDP"},
-		{"read-error", AddMissingRules, 1, ""},
+		{"new", AddMissingRules, 0, "+UDP +TCP", 0},
+		{"existing", AddMissingRules, 0, "", 2},
+		{"missing-tcp", AddMissingRules, 0, "+TCP", 1},
+		{"external-udp", AddMissingRules, 0, "+TCP", 0},
+		{"external-tcp-block", AddMissingRules, 0, "+UDP", 0},
+		{"external-any", AddMissingRules, 0, "", 0},
+		{"owned-udp-external-tcp", AddMissingRules, 0, "", 1},
+		{"external-unrelated", AddMissingRules, 0, "+UDP +TCP", 0},
+		{"external-read-error", AddMissingRules, 1, "", 0},
+		{"external-missing-port", AddMissingRules, 1, "", 0},
+		{"restore", RestoreRules, 0, "-UDP +UDP -TCP +TCP", 2},
+		{"remove", RemoveRules, 0, "-UDP -TCP", 2},
+		{"conflict", RestoreRules, 10, "", 1},
+		{"failure", AddMissingRules, 1, "", 1},
+		{"partial", AddMissingRules, 1, "+UDP", 0},
+		{"read-error", AddMissingRules, 1, "", 0},
 	} {
 		t.Run(test.scenario, func(t *testing.T) {
+			t.Parallel()
 			log := filepath.Join(t.TempDir(), "calls.jsonl")
 			prefix := "$CallLog = " + quotePowerShell(log) + "\n$Scenario = " + quotePowerShell(test.scenario) + "\n" + fakeRuleCommands
 			output, runErr := runPowerShell(t.Context(), prefix+ruleScript(executable, test.action))
 			var result struct {
-				Code    int
-				Changed *bool
-				Detail  string
+				Code        int
+				Changed     *bool
+				OwnedBefore int
+				Detail      string
 			}
 			if err := json.Unmarshal(output, &result); err != nil {
 				t.Fatal(string(output), err, runErr)
@@ -46,6 +56,9 @@ func TestWindowsOwnedRuleWriter(t *testing.T) {
 			got := recordedMutations(t, log, executable)
 			if got != test.mutations || result.Changed == nil || *result.Changed != (got != "") {
 				t.Fatalf("mutations %q, want %q, receipt %s", got, test.mutations, output)
+			}
+			if test.code == 0 && result.OwnedBefore != test.ownedBefore {
+				t.Fatalf("expected %d owned rules before setup, got %s", test.ownedBefore, output)
 			}
 		})
 	}
@@ -84,19 +97,55 @@ const fakeRuleCommands = `
 Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility -ErrorAction Stop
 $PSModuleAutoLoadingPreference = 'None'
 function Get-NetFirewallRule {
-    [CmdletBinding()] param($PolicyStore, [string[]]$Name)
+    [CmdletBinding()] param($PolicyStore, [string[]]$Name, [Parameter(ValueFromPipeline)]$Application)
+    if ($PolicyStore -eq 'ActiveStore') {
+        if ($Application.Program -ine $Executable) { throw 'Unexpected application.' }
+        return $Application
+    }
     if ($PolicyStore -ne 'PersistentStore' -or $Name.Count -ne 2) { throw 'Unexpected rule store.' }
     if ($Scenario -eq 'read-error') { Write-Error 'Policy unavailable.'; return }
-    if ($Scenario -in 'new','partial') { return }
+    if ($Scenario -in 'new','partial' -or $Scenario -like 'external-*') { return }
     foreach ($plan in $plans) {
         if ($plan.Name -notin $Name) { throw 'Missing rule identity.' }
-        if ($Scenario -in 'missing-tcp','failure' -and $plan.Protocol -eq 'TCP') { continue }
+        if ($Scenario -in 'missing-tcp','failure','owned-udp-external-tcp' -and $plan.Protocol -eq 'TCP') { continue }
         [pscustomobject]@{ Name = $plan.Name; Protocol = $plan.Protocol; Enabled = 'False'; Profile = 'Private'; Group = $(if ($Scenario -eq 'conflict' -and $plan.Protocol -eq 'TCP') { 'other owner' } else { $ownedGroup }) }
     }
 }
+function New-TestApplication($Protocol, $Action='Allow', $Direction='Inbound', $Service='Any', $Program=$Executable, $Package=$null) {
+    [pscustomobject]@{ Name = 'Admin'; Profile = 'Private'; Action = $Action; Program = $Program; Package = $Package;
+        Direction = $Direction; Enabled = 'True'; Service = $Service; Protocol = $Protocol }
+}
 function Get-NetFirewallApplicationFilter {
-    [CmdletBinding()] param([Parameter(ValueFromPipeline)]$Rule)
-    process { [pscustomobject]@{ Program = $Executable } }
+    [CmdletBinding()] param($PolicyStore, $Program, [Parameter(ValueFromPipeline)]$Rule)
+    if ($Rule) { return [pscustomobject]@{ Program = $Executable } }
+    if ($PolicyStore -ne 'ActiveStore' -or $Program -cne [WildcardPattern]::Escape($Executable)) { throw 'Unscoped lookup.' }
+    switch ($Scenario) {
+        'external-udp' { New-TestApplication 17 }
+        'external-tcp-block' { New-TestApplication 6 Block }
+        'external-any' { New-TestApplication 256 }
+        'owned-udp-external-tcp' { New-TestApplication TCP }
+        'external-unrelated' {
+            New-TestApplication Any -Program 'C:\other\wind.exe'
+            New-TestApplication Any -Program 'Any'
+            New-TestApplication Any -Package 'Store.App'
+            New-TestApplication Any -Direction Outbound
+            New-TestApplication Any -Service 'other'
+            New-TestApplication ICMPv4
+        }
+        'external-read-error' { Write-Error 'Cannot read application policy.' -ErrorId AccessDenied }
+        'external-missing-port' { New-TestApplication UDP; New-TestApplication TCP }
+        { $_ -in 'existing','restore','remove' } { throw 'Unnecessary application lookup.' }
+        default { Write-Error 'No matching application.' -ErrorId CmdletizationQuery_NotFound_Program }
+    }
+}
+function Get-NetFirewallServiceFilter {
+    process { [pscustomobject]@{ Service = $_.Service } }
+}
+function Get-NetFirewallPortFilter {
+    process {
+        if ($Scenario -eq 'external-missing-port' -and $_.Protocol -eq 'TCP') { return }
+        [pscustomobject]@{ Protocol = $_.Protocol; LocalPort = '4000' }
+    }
 }
 function Remove-NetFirewallRule {
     [CmdletBinding()] param([Parameter(ValueFromPipeline)]$Rule)

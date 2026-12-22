@@ -221,6 +221,7 @@ const
   FirewallAddCommand = '${assertInnoSafe(environment.firewall.add, 'add firewall rules')}';
   FirewallRemoveCommand = '${assertInnoSafe(environment.firewall.remove, 'remove firewall rules')}';
   FirewallUnchangedExit = ${firewallExit.unchanged};
+  FirewallPreservedExit = ${firewallExit.preserved};
   FirewallPartialExit = ${firewallExit.partial};
   PackageVersion = '{#InstallerVersion}';
   PackageMode = '{#InstallerMode}';

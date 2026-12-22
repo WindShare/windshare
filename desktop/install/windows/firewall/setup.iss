@@ -7,7 +7,7 @@ const
   FirewallLauncher = 'Launcher';
 
 type
-  TFirewallOutcome = (foSkipped, foApplied, foUnchanged, foDeclined, foPartial, foFailed);
+  TFirewallOutcome = (foSkipped, foApplied, foUnchanged, foPreserved, foDeclined, foPartial, foFailed);
 
 var
   FirewallOutcome: TFirewallOutcome;
@@ -31,6 +31,7 @@ begin
     else if Failure.Source = csChildExit then
       case Failure.Code of
         FirewallUnchangedExit: begin Result := foUnchanged; Outcome := 'unchanged'; end;
+        FirewallPreservedExit: begin Result := foPreserved; Outcome := 'preserved_external'; end;
         UacCancelled: begin Result := foDeclined; Outcome := 'declined'; end;
         FirewallPartialExit: begin Result := foPartial; Outcome := 'partial'; end;
       end;
@@ -54,6 +55,7 @@ begin
   else
   begin
     Result := RunFirewall(FirewallAddCommand, 'add_missing', 'retry_setup');
+    // Existing third-party policy alone gives this install nothing to remove.
     if Result in [foApplied, foUnchanged, foPartial] then
       if not RegWriteStringValue(HKCU, FirewallKey, FirewallLauncher, LauncherPath) then
         Trace('firewall_receipt_failed', 'recovery=remove_manually');

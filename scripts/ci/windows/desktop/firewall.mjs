@@ -24,6 +24,12 @@ ${readFileSync(new URL('elevate.ps1', platform), 'utf8')}
 }
 `;
 
+const inbound = `
+function Get-ExecutableInboundRule($Path) {
+    if ([IO.File]::Exists("$Path.external")) { [pscustomobject]@{ Protocol = 'Any' } }
+}
+`;
+
 const rules = `
 # Loading NetSecurity for one missing mock would replace the other fake commands.
 Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility -ErrorAction Stop
@@ -52,7 +58,7 @@ function New-NetFirewallRule {
 
 export function verifyFirewall(t) {
   const { app, build, install, problem, dir, uninstallKey, firewallKey, uninstall, log } =
-    fixture(t, { firewall: firewallCommands({ elevate, rules }) });
+    fixture(t, { firewall: firewallCommands({ elevate, rules, inbound }) });
   const launcher = join(app, 'windshare.exe');
   const selected = '/MERGETASKS=firewall';
   const setup = build('1.0.0.0', 'valid');
@@ -62,7 +68,13 @@ export function verifyFirewall(t) {
   // A failed activation leaves a registered uninstaller, but there has never
   // been a published app for which the user could have approved rules.
   assert.doesNotMatch(interactive(invalid, setupFailed), /event=desktop_firewall_/u);
-  const first = interactive(setup);
+  writeFileSync(launcher + '.external', '');
+  assert.match(interactive(setup), /event=desktop_firewall_result\b.*outcome=preserved_external\b/u);
+  assert.ok(!existsSync(launcher + '.rules'));
+  assert.equal(spawnSync('reg.exe', ['query', firewallKey, '/reg:64'], quiet).status, 1);
+  unlinkSync(launcher + '.external');
+
+  const first = interactive(setup, 0, selected);
   assert.match(first, /event=desktop_firewall_result\b.*outcome=applied\b/u);
   assert.deepEqual(readFileSync(launcher + '.rules', 'utf8').trim().split(/\r?\n/u).sort(),
     ['TCP', 'UDP'].map(protocol => protocol + ' Inbound Allow Any ' + launcher));
