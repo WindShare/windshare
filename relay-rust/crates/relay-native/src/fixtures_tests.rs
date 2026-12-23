@@ -6,6 +6,7 @@ use windshare_relay_core::{
     clock::UnixMillis,
     identifiers::RelayIdentity,
     lifecycle::{ConnectionRef, Incarnation},
+    observation::Observer,
     registration::RegisterInit,
     share::{Identity, Input, Output, RelayStep, ShareRelay, Storage, Work, WorkResult},
 };
@@ -117,7 +118,7 @@ impl Fixture {
         ))
         .operation
     }
-    pub fn begin(&self, relay: &mut ShareRelay<Trace>, stop: bool) {
+    pub fn begin(&self, relay: &mut ShareRelay<impl Observer>, stop: bool) {
         self.begin_with(
             relay,
             stop,
@@ -126,7 +127,7 @@ impl Fixture {
     }
     fn begin_with(
         &self,
-        relay: &mut ShareRelay<Trace>,
+        relay: &mut ShareRelay<impl Observer>,
         stop: bool,
         attribution: windshare_relay_core::access::Attribution,
     ) {

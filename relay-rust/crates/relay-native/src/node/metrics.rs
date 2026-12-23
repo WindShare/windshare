@@ -97,6 +97,7 @@ struct SessionsState {
 struct Inner {
     capacity: OnceLock<Weak<crate::connection::Capacity>>,
     sessions: RwLock<SessionsState>,
+    registrations: super::idle::Registrations,
     forwarded_bytes: AtomicU64,
     wire_bytes: AtomicU64,
     forwarding_nanoseconds: AtomicU64,
@@ -144,6 +145,10 @@ impl ForwardingRecorder {
 }
 
 impl Metrics {
+    pub(super) fn registrations(&self) -> &super::idle::Registrations {
+        &self.0.registrations
+    }
+
     pub(crate) fn observe_capacity(&self, capacity: &Arc<crate::connection::Capacity>) {
         let _ = self.0.capacity.set(Arc::downgrade(capacity));
     }

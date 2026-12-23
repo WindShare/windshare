@@ -2,15 +2,27 @@ use super::*;
 use crate::{
     config::limits,
     environment::Trace,
+    node::{NodeTrace, idle::Thresholds},
     test_support::{Fixture, connection, work},
 };
-use windshare_relay_core::share::{Control, Input, Output, ShareRelay, WorkResult};
+use tokio::time::advance;
+use windshare_relay_core::{
+    observation::Observer,
+    sessions::{OpaqueHeader, SessionAdmitted},
+    share::{Control, Input, Output, ShareRelay, WorkResult},
+};
 
 fn session_keys<const N: usize>() -> [SessionKey; N] {
-    let fixture = Fixture::new();
+    joined_sessions(&Fixture::new(), Trace).1
+}
+
+fn joined_sessions<O: Observer, const N: usize>(
+    fixture: &Fixture,
+    observer: O,
+) -> (ShareRelay<O>, [SessionKey; N]) {
     let at = fixture.now(false);
     let (mut relay, _) =
-        ShareRelay::restore(fixture.identity(), limits(), None, Trace, at).unwrap();
+        ShareRelay::restore(fixture.identity(), limits(), None, observer, at).unwrap();
     fixture.begin(&mut relay, false);
     let _ = relay.handle(
         Input::Control {
@@ -34,7 +46,7 @@ fn session_keys<const N: usize>() -> [SessionKey; N] {
         at,
     );
     let join = fixture.bytes("joinB64");
-    std::array::from_fn(|index| {
+    let keys = std::array::from_fn(|index| {
         let receiver = connection(index as u64 + 2);
         let _ = relay.handle(Input::Connected(receiver), at);
         let step = relay.handle(
@@ -54,7 +66,73 @@ fn session_keys<const N: usize>() -> [SessionKey; N] {
                 _ => None,
             })
             .expect("admitted session key")
-    })
+    });
+    (relay, keys)
+}
+
+fn activate(fixture: &Fixture, relay: &mut ShareRelay<NodeTrace>, key: SessionKey) {
+    let at = fixture.now(false);
+    let mut frame = fixture.bytes("opaqueRouteB64");
+    let mut confirmation = fixture.bytes("sessionAdmittedB64");
+    for message in [&mut frame, &mut confirmation] {
+        message[8..16].copy_from_slice(key.wire_id().as_bytes());
+    }
+    for input in [
+        Input::Frame {
+            source: key.receiver(),
+            header: OpaqueHeader::decode(&frame).unwrap(),
+        },
+        Input::Admitted {
+            sender: key.sender(),
+            frame: SessionAdmitted::decode(&confirmation).unwrap(),
+        },
+    ] {
+        assert_eq!(relay.handle(input, at).refusal, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_intervals_end_on_confirmation_and_restart_only_after_the_last_session() {
+    let fixture = Fixture::new();
+    let metrics = Metrics::default();
+    let (mut relay, [abandoned, first, sibling, returning]) =
+        joined_sessions(&fixture, NodeTrace::new(metrics.clone()));
+    let summary = || metrics.registrations().summary();
+    let at = fixture.now(false);
+    assert_eq!(summary().published, 1);
+    advance(Duration::from_hours(1)).await;
+    let _ = relay.handle(Input::Disconnected(abandoned.receiver()), at);
+    assert_eq!(summary().idle.h1, 1);
+    assert_eq!(summary().first_activations, Thresholds::default());
+
+    advance(Duration::from_hours(5)).await;
+    let six_hours = Thresholds {
+        h1: 1,
+        h6: 1,
+        ..Thresholds::default()
+    };
+    assert_eq!(summary().idle, six_hours);
+    activate(&fixture, &mut relay, first);
+    activate(&fixture, &mut relay, sibling);
+    assert_eq!(summary().first_activations, six_hours);
+    let _ = relay.handle(Input::Disconnected(first.receiver()), at);
+    advance(Duration::from_hours(72)).await;
+    assert_eq!(summary().idle, Thresholds::default());
+    let _ = relay.handle(Input::Disconnected(sibling.receiver()), at);
+    assert_eq!(summary().idle, Thresholds::default());
+
+    advance(Duration::from_hours(24)).await;
+    let one_day = Thresholds {
+        h24: 1,
+        ..six_hours
+    };
+    assert_eq!(summary().idle, one_day);
+    activate(&fixture, &mut relay, returning);
+    drop(relay);
+    assert_eq!(metrics.snapshot().active_sessions, 0);
+    assert_eq!(summary().published, 0);
+    assert_eq!(summary().first_activations, six_hours);
+    assert_eq!(summary().repeat_activations, one_day);
 }
 
 #[test]

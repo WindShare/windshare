@@ -15,6 +15,47 @@ const OLD_CAPACITY: u64 = 10_000_000;
 const NEW_CAPACITY: u64 = 2_000_000;
 const QUOTA: usize = 128;
 
+#[tokio::test(start_paused = true)]
+async fn load_log_distinguishes_live_idle_counts_from_cumulative_confirmations() {
+    use tokio::time::advance;
+    use windshare_relay_core::identifiers::ShareId;
+
+    let node = Runtime::default();
+    let registrations = node.metrics.registrations();
+    let new = ShareId::new([1; 12]).unwrap();
+    let returning = ShareId::new([2; 12]).unwrap();
+    registrations.publish(new);
+    registrations.publish(returning);
+    registrations.activate(returning);
+    registrations.last_session_ended(returning);
+
+    let report = || {
+        let events = capture_events(|| node.log_load_summary());
+        let fields = &events[0]["fields"];
+        assert_eq!(fields["event"], "node_load_summary");
+        fields.clone()
+    };
+    advance(Duration::from_hours(72)).await;
+    let weekend = report();
+    assert_eq!(weekend["published_registrations"], 2);
+    assert_eq!(weekend["idle_registrations_ge_72h"], 2);
+    assert_eq!(weekend["idle_registrations_ge_96h"], 0);
+    registrations.activate(returning);
+    advance(Duration::from_hours(24)).await;
+    assert_eq!(report()["idle_registrations_ge_96h"], 1);
+    registrations.activate(new);
+    registrations.remove(new);
+    registrations.remove(returning);
+    for _ in 0..2 {
+        let after = report();
+        assert_eq!(after["published_registrations"], 0);
+        assert_eq!(after["idle_registrations_ge_1h"], 0);
+        assert_eq!(after["first_activations_after_96h_total"], 1);
+        assert_eq!(after["repeat_activations_after_72h_total"], 1);
+        assert_eq!(after["repeat_activations_after_96h_total"], 0);
+    }
+}
+
 fn configured_node() -> (TempDir, Endpoint, Runtime, Settings) {
     let directory = tempfile::tempdir().unwrap();
     let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();

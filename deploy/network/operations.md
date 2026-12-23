@@ -53,6 +53,13 @@ records. Private keys and API credentials stay outside the checkout.
 
 For subsequent binary changes use the [host installer](#official-node-upgrades).
 
+Each minute, `node_load_summary` counts published registrations and those without an
+active receiver for at least 1, 6, 24, 72 or 96 hours. Thresholds overlap. First and
+repeat activation totals count transitions from zero to one confirmed receiver since
+process start. A resume preserves history through grace, when the route is excluded
+from online counts. A fresh registration starts over. These are node-local signals.
+Another route may be serving the same link.
+
 For the independent donations Worker, provision `donate.ourworld.top` as a SaaS custom
 hostname with the same fallback. Issue and register its DNS-01 certificate on `cn1` as below,
 then import [the donations ingress](../../services/donations/ingress.Caddyfile). From
