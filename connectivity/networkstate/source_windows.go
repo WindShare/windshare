@@ -99,41 +99,65 @@ func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 		}
 		break
 	}
-	state := State{}
-	now := time.Now()
-	metrics := make(map[[2]int]uint32)
+	addresses, metrics := collectWindowsAdapters(adapters, time.Now())
+	routes, err := defaultRoutes(metrics)
+	if err != nil {
+		return State{}, err
+	}
+	return State{Addresses: addresses, Routes: routes}, ctx.Err()
+}
+
+func collectWindowsAdapters(adapters *windows.IpAdapterAddresses, now time.Time) ([]Address, map[windowsAdapterMetricKey]uint32) {
+	var addresses []Address
+	metrics := make(map[windowsAdapterMetricKey]uint32)
 	for adapter := adapters; adapter != nil; adapter = adapter.Next {
 		if adapter.OperStatus != windows.IfOperStatusUp || adapter.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK {
 			continue
 		}
 		class := classifyWindowsAdapter(adapter)
-		metrics[[2]int{int(adapter.IfIndex), 4}] = adapter.Ipv4Metric
-		metrics[[2]int{int(adapter.Ipv6IfIndex), 6}] = adapter.Ipv6Metric
-		for unicast := adapter.FirstUnicastAddress; unicast != nil; unicast = unicast.Next {
-			ip, ok := netip.AddrFromSlice(unicast.Address.IP())
-			if !ok {
-				continue
-			}
-			ip = ip.Unmap()
-			if ip.IsLoopback() {
-				continue
-			}
-			index := int(adapter.IfIndex)
-			if ip.Is6() {
-				index = int(adapter.Ipv6IfIndex)
-			}
-			if ip.IsLinkLocalUnicast() && ip.Is6() {
-				ip = ip.WithZone(strconv.Itoa(index))
-			}
-			state.Addresses = append(state.Addresses, Address{IP: ip, InterfaceIndex: index, InterfaceName: windows.UTF16PtrToString(adapter.FriendlyName), AdapterID: windows.BytePtrToString(adapter.AdapterName), Class: class, Tentative: unicast.DadState < windows.IpDadStateDeprecated, Deprecated: unicast.DadState == windows.IpDadStateDeprecated, PreferredUntil: lifetimeUntil(now, unicast.PreferredLifetime), ValidUntil: lifetimeUntil(now, unicast.ValidLifetime)})
+		if adapter.IfIndex != 0 {
+			metrics[windowsAdapterMetricKey{index: int(adapter.IfIndex), family: 4}] = adapter.Ipv4Metric
 		}
+		if adapter.Ipv6IfIndex != 0 {
+			metrics[windowsAdapterMetricKey{index: int(adapter.Ipv6IfIndex), family: 6}] = adapter.Ipv6Metric
+		}
+		addresses = appendWindowsAdapterAddresses(addresses, adapter, class, now)
 	}
-	routes, err := defaultRoutes(metrics)
-	if err != nil {
-		return State{}, err
+	return addresses, metrics
+}
+
+func appendWindowsAdapterAddresses(addresses []Address, adapter *windows.IpAdapterAddresses, class string, now time.Time) []Address {
+	friendlyName := windows.UTF16PtrToString(adapter.FriendlyName)
+	adapterID := windows.BytePtrToString(adapter.AdapterName)
+	for unicast := adapter.FirstUnicastAddress; unicast != nil; unicast = unicast.Next {
+		ip, ok := netip.AddrFromSlice(unicast.Address.IP())
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.IsLoopback() {
+			continue
+		}
+		index := int(adapter.IfIndex)
+		if ip.Is6() {
+			index = int(adapter.Ipv6IfIndex)
+		}
+		if ip.IsLinkLocalUnicast() && ip.Is6() {
+			ip = ip.WithZone(strconv.Itoa(index))
+		}
+		addresses = append(addresses, Address{
+			IP:             ip,
+			InterfaceIndex: index,
+			InterfaceName:  friendlyName,
+			AdapterID:      adapterID,
+			Class:          class,
+			Tentative:      unicast.DadState < windows.IpDadStateDeprecated,
+			Deprecated:     unicast.DadState == windows.IpDadStateDeprecated,
+			PreferredUntil: lifetimeUntil(now, unicast.PreferredLifetime),
+			ValidUntil:     lifetimeUntil(now, unicast.ValidLifetime),
+		})
 	}
-	state.Routes = routes
-	return state, ctx.Err()
+	return addresses
 }
 func routeAddress(raw *windows.RawSockaddrInet) netip.Addr {
 	if raw.Family == windows.AF_INET {
@@ -214,27 +238,36 @@ func adapterClass(kind uint32, hardware bool) string {
 	}
 }
 
-func defaultRoutes(metrics map[[2]int]uint32) ([]Route, error) {
-	var routes []Route
+func defaultRoutes(metrics map[windowsAdapterMetricKey]uint32) ([]Route, error) {
 	var table *windows.MibIpForwardTable2
 	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &table); err != nil {
 		return nil, err
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
-	for _, row := range table.Rows() {
+	rawRows := table.Rows()
+	var routes []Route
+	for i := range rawRows {
+		row := &rawRows[i]
+		// Pre-filter before decoding raw sockaddrs so large VPN/split-tunnel
+		// routing tables do not decode every non-default prefix.
 		if row.DestinationPrefix.PrefixLength != 0 || row.ValidLifetime == 0 || row.Loopback != 0 {
 			continue
 		}
-		gateway := routeAddress(&row.NextHop)
-		family := 6
-		if gateway.Is4() {
-			family = 4
+		if route, ok := windowsDefaultRoute(decodeWindowsForwardRow(row), metrics); ok {
+			routes = append(routes, route)
 		}
-		index := int(row.InterfaceIndex)
-		if gateway.Is6() && gateway.IsLinkLocalUnicast() {
-			gateway = gateway.WithZone(strconv.Itoa(index))
-		}
-		routes = append(routes, Route{InterfaceIndex: index, Gateway: gateway, Family: family, Metric: row.Metric + metrics[[2]int{index, family}]})
 	}
 	return routes, nil
+}
+
+func decodeWindowsForwardRow(row *windows.MibIpForwardRow2) windowsForwardRow {
+	return windowsForwardRow{
+		InterfaceIndex: row.InterfaceIndex,
+		Destination:    routeAddress(&row.DestinationPrefix.Prefix),
+		PrefixLength:   row.DestinationPrefix.PrefixLength,
+		NextHop:        routeAddress(&row.NextHop),
+		ValidLifetime:  row.ValidLifetime,
+		Metric:         row.Metric,
+		Loopback:       row.Loopback,
+	}
 }
