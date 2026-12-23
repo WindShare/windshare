@@ -52,20 +52,20 @@ func TestNetworkActivitySpansPlanningAndConcurrentWorkflows(t *testing.T) {
 				t.Fatalf("activity transitions = %v, want %v", got, want)
 			}
 		}
-		startTask := func() func() {
+		startTask := func() *Task[int] {
 			t.Helper()
-			done := make(chan struct{})
 			current, err := start(app, t.Context(), func(ctx context.Context, _ task.Control) task.Completion[int] {
-				select {
-				case <-ctx.Done():
-				case <-done:
-				}
-				return task.Completion[int]{Outcome: task.OutcomeSuccess}
+				<-ctx.Done()
+				return task.Completion[int]{Outcome: task.OutcomeCancelled}
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			return func() { close(done); <-current.Done() }
+			return current
+		}
+		finish := func(current *Task[int]) {
+			current.Cancel()
+			<-current.Done()
 		}
 
 		planned := make(chan error, 1)
@@ -74,17 +74,27 @@ func TestNetworkActivitySpansPlanningAndConcurrentWorkflows(t *testing.T) {
 			planned <- err
 		}()
 		checkTransitions(true)
-		finishDuringPlanning := startTask()
-		finishDuringPlanning()
+		finish(startTask())
 		checkTransitions()
-		finishFirst, finishSecond := startTask(), startTask()
+		first, second := startTask(), startTask()
 		close(release)
 		if err := <-planned; err == nil {
 			t.Fatal("offline planning unexpectedly succeeded")
 		}
-		finishFirst()
+		app.setTaskRefreshDemand(first.ID(), false)
+		app.setTaskRefreshDemand(first.ID(), false)
 		checkTransitions()
-		finishSecond()
+		finish(second)
+		checkTransitions(false)
+		app.setTaskRefreshDemand(second.ID(), true)
+		checkTransitions()
+		app.setTaskRefreshDemand(first.ID(), true)
+		checkTransitions(true)
+		other := startTask()
+		app.setTaskRefreshDemand(first.ID(), false)
+		finish(first)
+		checkTransitions()
+		finish(other)
 		checkTransitions(false)
 	})
 }

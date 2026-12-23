@@ -190,6 +190,11 @@ type managedTask interface {
 	Done() <-chan struct{}
 }
 
+type taskRegistration struct {
+	task                 managedTask
+	needsFrequentRefresh bool
+}
+
 // Engine owns aggregate capacity across its native operations, independently of
 // other Engines in the process. Once Close begins,
 // task admission stays closed even if a caller stops waiting for shutdown.
@@ -209,8 +214,8 @@ type Engine struct {
 	receiveCapacity *liveshare.ReceiveCapacity
 	senderControls  relayset.SenderControls
 	connectivity    *nativeconnectivity.Capacity
-	tasks           map[task.ID]managedTask
-	planningShares  int
+	tasks           map[task.ID]taskRegistration
+	refreshUsers    int
 	closing         bool
 	closed          chan struct{}
 	closeErr        error
@@ -289,16 +294,40 @@ func New(config Config) (*Engine, error) {
 		config:       config, random: random, identity: engineID,
 		revisions: revisions, catalog: catalogBudget, cache: cacheBudget, connectivity: connectivity,
 		receiveCapacity: receiveCapacity,
-		tasks:           make(map[task.ID]managedTask), closed: make(chan struct{}),
+		tasks:           make(map[task.ID]taskRegistration), closed: make(chan struct{}),
 	}, nil
 }
 
-func (engine *Engine) updateNetworkActivityLocked() {
-	activity := networkruntime.Idle
-	if len(engine.tasks) != 0 || engine.planningShares != 0 {
-		activity = networkruntime.Active
+// Planning and running tasks overlap. Only the first and last users change
+// the cadence of optional discovery. Idle shares still belong to shutdown.
+func (engine *Engine) acquireRefreshDemandLocked() {
+	engine.refreshUsers++
+	if engine.refreshUsers == 1 {
+		engine.network.SetActivity(networkruntime.Active)
 	}
-	engine.network.SetActivity(activity)
+}
+
+func (engine *Engine) releaseRefreshDemandLocked() {
+	engine.refreshUsers--
+	if engine.refreshUsers == 0 {
+		engine.network.SetActivity(networkruntime.Idle)
+	}
+}
+
+func (engine *Engine) setTaskRefreshDemand(id task.ID, active bool) {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	entry, ok := engine.tasks[id]
+	if !ok || entry.needsFrequentRefresh == active {
+		return
+	}
+	entry.needsFrequentRefresh = active
+	engine.tasks[id] = entry
+	if active {
+		engine.acquireRefreshDemandLocked()
+	} else {
+		engine.releaseRefreshDemandLocked()
+	}
 }
 
 func start[T any](engine *Engine, ctx context.Context, run func(context.Context, task.Control) task.Completion[T]) (*Task[T], error) {
@@ -337,8 +366,10 @@ func startWorkflow[T any](engine *Engine, ctx context.Context, workflow string, 
 		},
 		Completed: func(localCleanupErr error) {
 			engine.mu.Lock()
+			if engine.tasks[id].needsFrequentRefresh {
+				engine.releaseRefreshDemandLocked()
+			}
 			delete(engine.tasks, id)
-			engine.updateNetworkActivityLocked()
 			if localCleanupErr != nil {
 				engine.cleanupErrors = append(engine.cleanupErrors, &TaskCleanupError{TaskID: id, Err: localCleanupErr})
 			}
@@ -348,8 +379,8 @@ func startWorkflow[T any](engine *Engine, ctx context.Context, workflow string, 
 	if err != nil {
 		return nil, err
 	}
-	engine.tasks[id] = current
-	engine.updateNetworkActivityLocked()
+	engine.tasks[id] = taskRegistration{task: current, needsFrequentRefresh: true}
+	engine.acquireRefreshDemandLocked()
 	return &Task[T]{current: current}, nil
 }
 
@@ -358,8 +389,8 @@ func (engine *Engine) Close(ctx context.Context) error {
 	if !engine.closing {
 		engine.closing = true
 		active := make([]managedTask, 0, len(engine.tasks))
-		for _, current := range engine.tasks {
-			active = append(active, current)
+		for _, entry := range engine.tasks {
+			active = append(active, entry.task)
 		}
 		go engine.shutdown(active)
 	}

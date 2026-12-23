@@ -62,12 +62,10 @@ func (engine *Engine) beginSharePlan(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	engine.planningShares++
-	engine.updateNetworkActivityLocked()
+	engine.acquireRefreshDemandLocked()
 	return func() {
 		engine.mu.Lock()
-		engine.planningShares--
-		engine.updateNetworkActivityLocked()
+		engine.releaseRefreshDemandLocked()
 		engine.mu.Unlock()
 	}, nil
 }
