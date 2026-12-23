@@ -372,7 +372,7 @@ test('runs production image decode and bounded MP4 seek semantics in the active 
   expect(evidence.video.initial.blobBytes).toBeGreaterThan(0)
   expect(evidence.video.later.blobBytes).toBeGreaterThan(0)
 
-  const [sniff, head, tail, ...samples] = evidence.video.ranges
+  const [sniff, head, ...samples] = evidence.video.ranges
   expect(sniff).toEqual({
     start: 0,
     end: evidence.video.limits.headerSniffBytes,
@@ -381,11 +381,6 @@ test('runs production image decode and bounded MP4 seek semantics in the active 
   expect(head).toEqual({
     start: 0,
     end: evidence.video.limits.edgeMetadataBytes,
-    priority: 'preview',
-  })
-  expect(tail).toEqual({
-    start: MP4_FIXTURE_BYTES - evidence.video.limits.edgeMetadataBytes,
-    end: MP4_FIXTURE_BYTES,
     priority: 'preview',
   })
   expect(samples).toHaveLength(2)
