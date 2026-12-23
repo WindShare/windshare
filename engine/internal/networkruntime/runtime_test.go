@@ -233,11 +233,20 @@ func TestPlanningPreservesExplicitIntentAndFrontendAuthority(t *testing.T) {
 	if selected, err := r.Plan(context.Background(), relayprofile.Plan(nil), ""); err != nil || selected.Frontend != r.config.LinkHost || selected.AlternateFrontend != r.config.BackupEntry {
 		t.Fatalf("default built-in frontend = (%q, %q), err = %v", selected.Frontend, selected.AlternateFrontend, err)
 	}
-	r.linkUnreachable = true
+	backupReady := false
+	r.httpTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		status := http.StatusServiceUnavailable
+		if req.URL.String() == r.config.BackupEntry && backupReady {
+			status = http.StatusOK
+		}
+		return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+	})
+	r.checkFrontends()
 	if got := r.frontend(""); got.primary != r.config.LinkHost || got.alternate != r.config.BackupEntry {
 		t.Fatal("unverified backup selected", got)
 	}
-	r.backupReachable = true
+	backupReady = true
+	r.checkFrontends()
 	if got := r.frontend(""); got.primary != r.config.BackupEntry || got.alternate != r.config.LinkHost {
 		t.Fatal(got)
 	}
@@ -245,7 +254,8 @@ func TestPlanningPreservesExplicitIntentAndFrontendAuthority(t *testing.T) {
 		t.Fatalf("fallback built-in frontend = (%q, %q), err = %v", selected.Frontend, selected.AlternateFrontend, err)
 	}
 	r.config.BackupEntry = "https://FRONT.example/"
-	r.linkUnreachable, r.backupReachable = false, false
+	backupReady = false
+	r.checkFrontends()
 	if got := r.frontend(""); got.primary != r.config.LinkHost || got.alternate != "" {
 		t.Fatalf("equivalent backup host exposed duplicate alternate: %+v", got)
 	}

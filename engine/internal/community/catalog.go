@@ -33,7 +33,7 @@ const (
 	maxTierAttempts       = 4
 	maxSeedAttempts       = 8
 	defaultSeedPullBudget = 6 * time.Second
-	RefreshInterval       = 2 * time.Minute
+	minWarmValidity       = 2 * time.Minute
 	requestTimeout        = 4 * time.Second
 	exchangePath          = "/discovery/v1/peers"
 )

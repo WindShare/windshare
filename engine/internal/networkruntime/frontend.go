@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/urlhost"
 )
@@ -32,7 +31,9 @@ func (r *Runtime) frontend(explicit string) frontendChoice {
 }
 
 func (r *Runtime) builtinFrontendLocked() frontendChoice {
-	if r.config.LinkHost != "" && (!r.linkUnreachable || !r.backupReachable) {
+	// A share may plan against the new egress before the watcher notification
+	// runs. Only a probe from that same network can override the primary.
+	if r.config.LinkHost != "" && r.backupGeneration != r.generation() {
 		return frontendChoice{
 			primary:   r.config.LinkHost,
 			alternate: alternateFrontend(r.config.LinkHost, r.config.BackupEntry),
@@ -68,37 +69,11 @@ func sameFrontendBase(left, right string) bool {
 		strings.TrimSuffix(first.Path, "/") == strings.TrimSuffix(second.Path, "/")
 }
 
-func (r *Runtime) run(changes <-chan networkstate.Snapshot, unsubscribe func()) {
-	defer close(r.done)
-	defer unsubscribe()
-	_, _ = r.watcher.Snapshot(r.ctx)
-	r.checkFrontends()
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		case _, ok := <-changes:
-			if !ok {
-				return
-			}
-			r.handleNetworkChange()
-		}
-	}
-}
-
-func (r *Runtime) handleNetworkChange() {
-	r.kickCommunity()
-	r.kickOwnerObserve()
-	if r.directory != nil {
-		r.directory.NetworkChanged()
-	}
-	r.checkFrontends()
-}
-
 func (r *Runtime) checkFrontends() {
 	if r.config.SkipFrontendProbes || r.config.LinkHost == "" {
 		return
 	}
+	generation := r.generation()
 	ctx, cancel := context.WithTimeout(r.ctx, frontendTimeout)
 	defer cancel()
 	check := func(address string) bool {
@@ -121,19 +96,26 @@ func (r *Runtime) checkFrontends() {
 	go func() { backup <- check(r.config.BackupEntry) }()
 	linkReady, backupReady := check(r.config.LinkHost), <-backup
 	r.mu.Lock()
+	if r.ctx.Err() != nil || generation != r.generation() {
+		r.mu.Unlock()
+		return
+	}
 	before := frontendOrigin(r.builtinFrontendLocked().primary)
-	r.linkUnreachable, r.backupReachable = !linkReady, backupReady
+	r.backupGeneration = 0
+	if !linkReady && backupReady {
+		r.backupGeneration = generation
+	}
 	after := frontendOrigin(r.builtinFrontendLocked().primary)
 	// Re-warm immediately when built-in failover changes the active origin; keep
 	// normal startup/network changes free of duplicate probes when unchanged.
 	kick := before != after && r.communityOrigin == ""
 	r.mu.Unlock()
 	if kick {
-		r.kickCommunity()
+		wake(r.communityKick)
 	}
 	if r.diagnostics.Enabled() {
 		fields := diagnostics.Fields{
-			"network_generation": diagnostics.Uint(r.generation()),
+			"network_generation": diagnostics.Uint(generation),
 			"link_host":          diagnostics.Text(r.config.LinkHost),
 			"reachable":          diagnostics.Bool(linkReady),
 			"backup_reachable":   diagnostics.Bool(backupReady),

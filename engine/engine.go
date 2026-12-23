@@ -210,6 +210,7 @@ type Engine struct {
 	senderControls  relayset.SenderControls
 	connectivity    *nativeconnectivity.Capacity
 	tasks           map[task.ID]managedTask
+	planningShares  int
 	closing         bool
 	closed          chan struct{}
 	closeErr        error
@@ -292,6 +293,14 @@ func New(config Config) (*Engine, error) {
 	}, nil
 }
 
+func (engine *Engine) updateNetworkActivityLocked() {
+	activity := networkruntime.Idle
+	if len(engine.tasks) != 0 || engine.planningShares != 0 {
+		activity = networkruntime.Active
+	}
+	engine.network.SetActivity(activity)
+}
+
 func start[T any](engine *Engine, ctx context.Context, run func(context.Context, task.Control) task.Completion[T]) (*Task[T], error) {
 	return startWorkflow(engine, ctx, "", diagnostics.Sink{}, run)
 }
@@ -329,6 +338,7 @@ func startWorkflow[T any](engine *Engine, ctx context.Context, workflow string, 
 		Completed: func(localCleanupErr error) {
 			engine.mu.Lock()
 			delete(engine.tasks, id)
+			engine.updateNetworkActivityLocked()
 			if localCleanupErr != nil {
 				engine.cleanupErrors = append(engine.cleanupErrors, &TaskCleanupError{TaskID: id, Err: localCleanupErr})
 			}
@@ -339,6 +349,7 @@ func startWorkflow[T any](engine *Engine, ctx context.Context, workflow string, 
 		return nil, err
 	}
 	engine.tasks[id] = current
+	engine.updateNetworkActivityLocked()
 	return &Task[T]{current: current}, nil
 }
 

@@ -156,7 +156,7 @@ func (p *Pool) runRefresh(cycle *refreshCycle, cursor int, seeds Seeds) {
 	}
 	// A coalesced caller may arrive mid-cycle with a newer frontend origin or
 	// network generation. Re-warm once for that latest scope so callers do not
-	// sleep for RefreshInterval with observations bound only to the old scope.
+	// wait until the next scheduled refresh with only old observations.
 	p.mu.Lock()
 	latestScope := cycle.scope
 	p.mu.Unlock()
@@ -343,7 +343,7 @@ func (p *Pool) warm(ctx context.Context, scope Scope, cursor, limit int, exclude
 	for _, entry := range selected {
 		attempted = append(attempted, entry.d.RelayEndpoint)
 		workers.Go(func() {
-			_ = p.check(ctx, scope, entry.d.RelayEndpoint, RefreshInterval, probeLaneBackground)
+			_ = p.check(ctx, scope, entry.d.RelayEndpoint, minWarmValidity, probeLaneBackground)
 		})
 	}
 	workers.Wait()

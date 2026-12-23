@@ -29,7 +29,11 @@ type Runtime struct {
 	communityKick     chan struct{}
 	ownerKick         chan struct{}
 	communityOrigin   string // Explicit per-share origin override; empty follows settings or built-in frontend.
-	communityWorkers  sync.WaitGroup
+	workers           sync.WaitGroup
+	activityChanged   chan struct{}
+	activity          Activity
+	lastRelayRefresh  time.Time
+	relayGeneration   uint64
 	accounts          *account.Service
 	config            networkconfig.Config
 	directory         *networkdirectory.Directory
@@ -45,11 +49,9 @@ type Runtime struct {
 	eligibilityKnown  bool
 	eligibilityPaused bool
 	communityStateErr string
-	linkUnreachable   bool
-	backupReachable   bool
+	backupGeneration  uint64
 	ctx               context.Context
 	cancel            context.CancelFunc
-	done              chan struct{}
 }
 
 func New(config *networkconfig.Config, now func() time.Time, selectionSeed string, sink diagnostics.Sink, watcher *networkstate.Watcher) (*Runtime, error) {
@@ -58,9 +60,8 @@ func New(config *networkconfig.Config, now func() time.Time, selectionSeed strin
 	if watcher == nil {
 		watcher = networkstate.NewWatcher(networkstate.WatcherConfig{Now: now})
 	}
-	r := &Runtime{diagnostics: sink, now: now, selectionSeed: selectionSeed, watcher: watcher, ownWatcher: ownWatcher, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	r := &Runtime{diagnostics: sink, now: now, selectionSeed: selectionSeed, watcher: watcher, ownWatcher: ownWatcher, ctx: ctx, cancel: cancel}
 	if config == nil {
-		close(r.done)
 		return r, nil
 	}
 	r.config = *config
@@ -101,15 +102,13 @@ func New(config *networkconfig.Config, now func() time.Time, selectionSeed strin
 			return nil, err
 		}
 	}
-	r.startCommunity()
-	changes, unsubscribe := r.watcher.SubscribeEgress()
-	go r.run(changes, unsubscribe)
+	r.startMaintenance()
 	return r, nil
 }
 
 func (r *Runtime) Close() {
 	r.cancel()
-	r.communityWorkers.Wait()
+	r.workers.Wait()
 	if r.community != nil {
 		r.community.Close()
 	}
@@ -117,7 +116,6 @@ func (r *Runtime) Close() {
 	if r.directory != nil {
 		r.directory.Close()
 	}
-	<-r.done
 	if r.ownWatcher {
 		r.watcher.Close()
 	}

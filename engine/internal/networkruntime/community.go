@@ -45,41 +45,13 @@ func (r *Runtime) startCommunity() {
 	if r.config.CommunitySettingsPath != "" {
 		_, _ = r.communitySettings(r.ctx)
 	}
-	r.communityKick = make(chan struct{}, 1)
-	r.communityWorkers.Go(func() {
-		tick := time.NewTicker(community.RefreshInterval)
-		defer tick.Stop()
-		for {
-			r.refreshCommunity()
-			select {
-			case <-r.ctx.Done():
-				return
-			case <-r.communityKick:
-			case <-tick.C:
-			}
-		}
-	})
-	if r.config.CommunitySettingsPath == "" {
-		return
-	}
-	// Run owned-relay eligibility observation on an independent loop so offline
-	// or blackholed owned relays (e.g. a home LAN node while away) cannot delay
-	// community pool refresh or warming when persisted eligibility already allows it.
-	r.ownerKick = make(chan struct{}, 1)
-	r.communityWorkers.Go(func() {
-		tick := time.NewTicker(community.RefreshInterval)
-		defer tick.Stop()
+	r.communityKick = r.startWorker(r.refreshCommunity)
+	if r.config.CommunitySettingsPath != "" {
+		// A blackholed home node must not delay discovery on another network.
 		cursor := 0
-		for {
-			r.observeOwnedRelays(&cursor)
-			select {
-			case <-r.ctx.Done():
-				return
-			case <-r.ownerKick:
-			case <-tick.C:
-			}
-		}
-	})
+		r.ownerKick = r.startWorker(func() { r.observeOwnedRelays(&cursor) })
+	}
+	r.refreshRelays()
 }
 
 func (r *Runtime) refreshCommunity() {
@@ -110,7 +82,7 @@ func (r *Runtime) observeOwnedRelays(cursor *int) {
 	resumed := r.updateEligibility(observed)
 	r.deliverCommunityNotice(r.ctx)
 	if resumed {
-		r.kickCommunity()
+		wake(r.communityKick)
 	}
 }
 
@@ -148,20 +120,6 @@ func (r *Runtime) observeOwnerBatch(owned []relayprofile.Candidate, cursor *int)
 	return observed
 }
 
-func (r *Runtime) kickCommunity() {
-	select {
-	case r.communityKick <- struct{}{}:
-	default:
-	}
-}
-
-func (r *Runtime) kickOwnerObserve() {
-	select {
-	case r.ownerKick <- struct{}{}:
-	default:
-	}
-}
-
 // observeShareOrigin keeps background warming aligned with explicit per-share
 // frontend overrides while letting default shares continue tracking saved
 // settings and built-in LinkHost/BackupEntry failover dynamically.
@@ -179,7 +137,7 @@ func (r *Runtime) noteOrigin(origin string) {
 	r.communityOrigin = origin
 	r.mu.Unlock()
 	if changed {
-		r.kickCommunity()
+		wake(r.communityKick)
 	}
 }
 
@@ -189,7 +147,7 @@ func (r *Runtime) clearExplicitOrigin(currentOrigin string) {
 	r.communityOrigin = ""
 	r.mu.Unlock()
 	if previous != "" && previous != currentOrigin {
-		r.kickCommunity()
+		wake(r.communityKick)
 	}
 }
 
@@ -217,8 +175,7 @@ func (r *Runtime) RelaySettingsChanged(ctx context.Context) {
 	r.mu.Unlock()
 	_, _ = r.communitySettings(ctx)
 	r.deliverCommunityNotice(ctx)
-	r.kickCommunity()
-	r.kickOwnerObserve()
+	r.refreshRelays()
 }
 
 func (r *Runtime) communitySettings(ctx context.Context) (relayconfig.Config, bool) {

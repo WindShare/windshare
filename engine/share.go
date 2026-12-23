@@ -51,16 +51,36 @@ type ShareTask struct {
 	selection  networkruntime.Selection
 }
 
+// Planning can bootstrap a network before a task exists. Overlap its activity
+// with task admission so a concurrent completion cannot put discovery to sleep.
+func (engine *Engine) beginSharePlan(ctx context.Context) (func(), error) {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if engine.closing {
+		return nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	engine.planningShares++
+	engine.updateNetworkActivityLocked()
+	return func() {
+		engine.mu.Lock()
+		engine.planningShares--
+		engine.updateNetworkActivityLocked()
+		engine.mu.Unlock()
+	}, nil
+}
+
 func (engine *Engine) StartShare(ctx context.Context, request ShareRequest) (*ShareTask, error) {
 	if ctx == nil {
 		return nil, share.ErrConfiguration
 	}
-	engine.mu.Lock()
-	closed := engine.closing
-	engine.mu.Unlock()
-	if closed {
-		return nil, ErrClosed
+	finishPlan, err := engine.beginSharePlan(ctx)
+	if err != nil {
+		return nil, err
 	}
+	defer finishPlan()
 	selection, err := engine.network.Plan(ctx, request.RelayIntent, request.Frontend)
 	if err != nil {
 		return nil, err
