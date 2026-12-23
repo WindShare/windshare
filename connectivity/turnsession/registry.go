@@ -72,7 +72,7 @@ func recheckDelay(deadline, now time.Time) uint64 {
 	return uint64(max(1, (deadline.Sub(now) + time.Millisecond - 1).Milliseconds()))
 }
 
-func (s *grantRegistry) publish(d p.TURNDemand, prior map[string]p.TURNGrantID, result turngrant.IssueResult) p.TURNGrants {
+func (s *grantRegistry) publish(d p.TURNDemand, batch *issueBatch, result turngrant.IssueResult) p.TURNGrants {
 	reply := p.TURNGrants{RequestID: d.RequestID}
 	reply.Status, reply.HasFallback = result.Status, result.HasFallback
 	s.mu.Lock()
@@ -87,7 +87,7 @@ func (s *grantRegistry) publish(d p.TURNDemand, prior map[string]p.TURNGrantID, 
 		id := d.ServiceIDs[0]
 		state := s.services[id]
 		for _, deadline := range []time.Time{result.Recheck.Parallel, result.Recheck.Fallback} {
-			if !deadline.IsZero() && state.latest == prior[id] && deadline.Before(state.refresh) {
+			if !deadline.IsZero() && state.latest == batch.prior[id] && deadline.Before(state.refresh) {
 				state.refresh = deadline
 			}
 		}
@@ -96,7 +96,7 @@ func (s *grantRegistry) publish(d p.TURNDemand, prior map[string]p.TURNGrantID, 
 		id := s.service(service).latest
 		grant, ok := s.reusable(id)
 		// A live predecessor on the same path requires a distinct grant.
-		if ok && len(d.ServiceIDs) != 0 && id == prior[service] {
+		if ok && len(d.ServiceIDs) != 0 && id == batch.prior[service] {
 			grant, ok = s.authorize(s.issued[id])
 		}
 		if ok {
@@ -104,8 +104,16 @@ func (s *grantRegistry) publish(d p.TURNDemand, prior map[string]p.TURNGrantID, 
 		}
 	}
 	for _, credential := range result.Credentials {
-		if grant, ok := s.install(credential, prior[credential.ServiceID]); ok {
+		if grant, ok := s.install(credential, batch); ok {
 			reply.Grants = append(reply.Grants, grant)
+		}
+	}
+	// Retire any pending call this batch started that was not consumed by install
+	// (e.g. a provider omitted it from result.Credentials or returned an invalid
+	// ServiceID) so later acquisitions never replay a stale completed call.
+	for service, call := range batch.owned {
+		if state := s.services[service]; state != nil && state.pending == call {
+			state.pending = nil
 		}
 	}
 	if len(reply.Grants) < len(result.Retained)+len(result.Credentials) {
@@ -114,7 +122,7 @@ func (s *grantRegistry) publish(d p.TURNDemand, prior map[string]p.TURNGrantID, 
 	return reply
 }
 
-func (s *grantRegistry) prepareIssue(d p.TURNDemand) (turngrant.IssueRequest, map[string]p.TURNGrantID, bool) {
+func (s *grantRegistry) prepareIssue(d p.TURNDemand) (turngrant.IssueRequest, *issueBatch, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	request := turngrant.IssueRequest{Trace: s.trace, Mode: d.Mode, ServiceIDs: d.ServiceIDs}
@@ -131,26 +139,38 @@ func (s *grantRegistry) prepareIssue(d p.TURNDemand) (turngrant.IssueRequest, ma
 			s.services[id].refresh = now.Add(refreshInterval)
 		}
 	}
-	prior := make(map[string]p.TURNGrantID, len(s.services))
-	batch := issueBatch{registry: s, reusable: make(map[string]bool, len(s.services))}
+	batch := &issueBatch{
+		registry: s,
+		reusable: make(map[string]bool, len(s.services)),
+		prior:    make(map[string]p.TURNGrantID, len(s.services)),
+		calls:    make(map[string]*credentialCall),
+		owned:    make(map[string]*credentialCall),
+	}
 	for service, state := range s.services {
-		prior[service] = state.latest
+		batch.prior[service] = state.latest
 		if _, ok := s.reusable(state.latest); ok {
 			batch.reusable[service] = true
 		}
 	}
 	request.Session = batch
-	return request, prior, true
+	return request, batch, true
 }
 
-func (s *grantRegistry) install(c turngrant.Credential, prior p.TURNGrantID) (p.TURNGrant, bool) {
+func (s *grantRegistry) install(c turngrant.Credential, batch *issueBatch) (p.TURNGrant, bool) {
 	// An overlapping renewal may already have installed the shared credential.
 	// Preserve the winner and its predecessor for offers still negotiating.
 	state := s.service(c.ServiceID)
+	call := batch.calls[c.ServiceID]
+	prior := batch.prior[c.ServiceID]
+	if call != nil {
+		prior = call.prior
+		if state.pending == call {
+			state.pending = nil
+		}
+	}
 	if current := state.latest; current != prior {
 		return s.reusable(current)
 	}
-	state.pending = nil
 	c.URLs = slices.Clone(c.URLs)
 	return s.authorize(OfferGrant{credential: c})
 }

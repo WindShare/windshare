@@ -128,3 +128,252 @@ func TestSenderLifetimeConversionKeepsOnlyExplicitStaticCredentials(t *testing.T
 		t.Fatal("explicit static credential expired")
 	}
 }
+
+func TestAcquireAfterConcurrentRotationInstallsFreshCredentialAndClearsPending(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		invalidateG1 func(s *Sender, g1 p.TURNGrant, advance func(time.Duration))
+	}{
+		{
+			name: "renewal window",
+			invalidateG1: func(_ *Sender, _ p.TURNGrant, advance func(time.Duration)) {
+				advance(45 * time.Second)
+			},
+		},
+		{
+			name: "negotiation replacement",
+			invalidateG1: func(s *Sender, g1 p.TURNGrant, advance func(time.Duration)) {
+				s.RecordNegotiation(g1.GrantID, false)
+				advance(refreshInterval)
+				rebound := s.resolve(t.Context(), p.TURNDemand{RequestID: 10, Mode: p.TURNParallel, ServiceIDs: []string{"home"}}).Grants[0]
+				s.RecordNegotiation(rebound.GrantID, false)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clockMu := make(chan struct{}, 1)
+			now := time.Unix(100, 0)
+			getNow := func() time.Time {
+				clockMu <- struct{}{}
+				v := now
+				<-clockMu
+				return v
+			}
+			advance := func(d time.Duration) {
+				clockMu <- struct{}{}
+				now = now.Add(d)
+				<-clockMu
+			}
+
+			demandBStarted := make(chan struct{})
+			resumeDemandB := make(chan struct{})
+			fetches := 0
+			provider := issueFunc(func(ctx context.Context, r turngrant.IssueRequest) turngrant.IssueResult {
+				if r.Mode == p.TURNAll && len(r.ServiceIDs) == 0 && fetches == 0 {
+					close(demandBStarted)
+					<-resumeDemandB
+				}
+				if r.CanReuse("home") {
+					return turngrant.IssueResult{Status: p.TURNOK, Retained: []string{"home"}}
+				}
+				cred, err := r.Session.Acquire(ctx, "home", func() (turngrant.Credential, error) {
+					fetches++
+					c := testCredential("home", getNow().Add(time.Minute))
+					c.Password = "p" + string(rune('0'+fetches))
+					return c, nil
+				})
+				if err != nil {
+					return turngrant.IssueResult{Status: p.TURNRetryLater}
+				}
+				return turngrant.IssueResult{Status: p.TURNOK, Credentials: []turngrant.Credential{cred}}
+			})
+
+			sender := NewSender(turngrant.Trace{}, provider, getNow)
+			defer sender.Close()
+
+			demandBResult := make(chan p.TURNGrants, 1)
+			go func() {
+				demandBResult <- sender.resolve(t.Context(), p.TURNDemand{RequestID: 2, Mode: p.TURNAll})
+			}()
+			<-demandBStarted
+
+			// Demand A rotates state.latest from zero -> G1 while Demand B is in flight with prior=zero.
+			demandA := sender.resolve(t.Context(), p.TURNDemand{RequestID: 1, Mode: p.TURNParallel})
+			if demandA.Status != p.TURNOK || len(demandA.Grants) != 1 {
+				t.Fatalf("demand A failed: %+v", demandA)
+			}
+			tc.invalidateG1(sender, demandA.Grants[0], advance)
+
+			// Demand B now calls Acquire, fetches a brand-new credential C2, and publishes.
+			close(resumeDemandB)
+			demandB := <-demandBResult
+			if demandB.Status != p.TURNOK || len(demandB.Grants) != 1 || demandB.Grants[0].Password != "p2" {
+				t.Fatalf("demand B dropped freshly acquired credential: status=%v grants=%+v", demandB.Status, demandB.Grants)
+			}
+			if fetches != 2 {
+				t.Fatalf("fetches = %d, want 2", fetches)
+			}
+			sender.grants.mu.Lock()
+			leakedPending := sender.grants.services["home"].pending != nil
+			sender.grants.mu.Unlock()
+			if leakedPending {
+				t.Fatal("pending call leaked after installing fresh credential")
+			}
+
+			// After C2 expires, a subsequent demand must fetch C3 instead of replaying a leaked pending call.
+			advance(2 * time.Minute)
+			demandC := sender.resolve(t.Context(), p.TURNDemand{RequestID: 3, Mode: p.TURNAll})
+			if demandC.Status != p.TURNOK || len(demandC.Grants) != 1 || demandC.Grants[0].Password != "p3" {
+				t.Fatalf("demand C failed after expiry (leaked pending call?): status=%v grants=%+v", demandC.Status, demandC.Grants)
+			}
+			if fetches != 3 {
+				t.Fatalf("fetches = %d, want 3", fetches)
+			}
+		})
+	}
+}
+
+func TestUnpublishedAcquiredCredentialDoesNotLeakPending(t *testing.T) {
+	now := time.Unix(100, 0)
+	fetches := 0
+	omitFirst := true
+	provider := issueFunc(func(ctx context.Context, r turngrant.IssueRequest) turngrant.IssueResult {
+		cred, err := r.Session.Acquire(ctx, "home", func() (turngrant.Credential, error) {
+			fetches++
+			c := testCredential("home", now.Add(time.Minute))
+			c.Password = "p" + string(rune('0'+fetches))
+			return c, nil
+		})
+		if err != nil {
+			return turngrant.IssueResult{Status: p.TURNRetryLater}
+		}
+		if omitFirst {
+			omitFirst = false
+			return turngrant.IssueResult{Status: p.TURNRetryLater}
+		}
+		return turngrant.IssueResult{Status: p.TURNOK, Credentials: []turngrant.Credential{cred}}
+	})
+	sender := NewSender(turngrant.Trace{}, provider, func() time.Time { return now })
+	defer sender.Close()
+
+	first := sender.resolve(t.Context(), p.TURNDemand{RequestID: 1, Mode: p.TURNAll})
+	if first.Status != p.TURNRetryLater {
+		t.Fatalf("first status = %v, want TURNRetryLater", first.Status)
+	}
+	sender.grants.mu.Lock()
+	leakedPending := sender.grants.services["home"].pending != nil
+	sender.grants.mu.Unlock()
+	if leakedPending {
+		t.Fatal("pending call leaked when provider omitted acquired credential")
+	}
+
+	now = now.Add(2 * time.Minute)
+	second := sender.resolve(t.Context(), p.TURNDemand{RequestID: 2, Mode: p.TURNAll})
+	if second.Status != p.TURNOK || len(second.Grants) != 1 || second.Grants[0].Password != "p2" {
+		t.Fatalf("second demand reused leaked expired pending call: status=%v grants=%+v fetches=%d", second.Status, second.Grants, fetches)
+	}
+}
+
+func TestDelayedPublishOfSharedCallDoesNotClobberNewerPendingCall(t *testing.T) {
+	clockMu := make(chan struct{}, 1)
+	now := time.Unix(100, 0)
+	getNow := func() time.Time {
+		clockMu <- struct{}{}
+		v := now
+		<-clockMu
+		return v
+	}
+	advance := func(d time.Duration) {
+		clockMu <- struct{}{}
+		now = now.Add(d)
+		<-clockMu
+	}
+
+	firstFetchDone := make(chan struct{})
+	releaseFirstPublish := make(chan struct{})
+	thirdFetchStarted := make(chan struct{})
+	releaseThirdFetch := make(chan struct{})
+
+	fetches := 0
+	provider := issueFunc(func(ctx context.Context, r turngrant.IssueRequest) turngrant.IssueResult {
+		cred, err := r.Session.Acquire(ctx, "home", func() (turngrant.Credential, error) {
+			fetches++
+			if fetches == 1 {
+				c := testCredential("home", getNow().Add(time.Minute))
+				c.Password = "p1"
+				return c, nil
+			}
+			close(thirdFetchStarted)
+			<-releaseThirdFetch
+			c := testCredential("home", getNow().Add(time.Minute))
+			c.Password = "p2"
+			return c, nil
+		})
+		if err != nil {
+			return turngrant.IssueResult{Status: p.TURNRetryLater}
+		}
+		if r.Mode == p.TURNParallel && len(r.ServiceIDs) == 0 {
+			// Demand A owns call1; wait so Demand B joins call1 and publishes first,
+			// and Demand C starts call2 before Demand A publishes.
+			close(firstFetchDone)
+			<-releaseFirstPublish
+		}
+		return turngrant.IssueResult{Status: p.TURNOK, Credentials: []turngrant.Credential{cred}}
+	})
+
+	sender := NewSender(turngrant.Trace{}, provider, getNow)
+	defer sender.Close()
+
+	demandAResult := make(chan p.TURNGrants, 1)
+	go func() {
+		demandAResult <- sender.resolve(t.Context(), p.TURNDemand{RequestID: 1, Mode: p.TURNParallel})
+	}()
+	<-firstFetchDone
+
+	// Demand B joins call1 and installs G1 (clearing state.pending for call1).
+	demandB := sender.resolve(t.Context(), p.TURNDemand{RequestID: 2, Mode: p.TURNAll})
+	if demandB.Status != p.TURNOK || len(demandB.Grants) != 1 || demandB.Grants[0].Password != "p1" {
+		t.Fatalf("demand B failed: %+v", demandB)
+	}
+
+	// G1 enters its renewal window; Demand C starts a brand-new call2.
+	advance(45 * time.Second)
+	demandCResult := make(chan p.TURNGrants, 1)
+	go func() {
+		demandCResult <- sender.resolve(t.Context(), p.TURNDemand{RequestID: 3, Mode: p.TURNAll})
+	}()
+	<-thirdFetchStarted
+
+	sender.grants.mu.Lock()
+	call2 := sender.grants.services["home"].pending
+	sender.grants.mu.Unlock()
+	if call2 == nil {
+		t.Fatal("expected call2 to be pending")
+	}
+
+	// Demand A now finishes publish for the older call1; it must not clobber call2.
+	close(releaseFirstPublish)
+	<-demandAResult
+
+	sender.grants.mu.Lock()
+	stillCall2 := sender.grants.services["home"].pending == call2
+	sender.grants.mu.Unlock()
+	if !stillCall2 {
+		t.Fatal("delayed publish of call1 clobbered newer in-flight call2")
+	}
+
+	close(releaseThirdFetch)
+	demandC := <-demandCResult
+	if demandC.Status != p.TURNOK || len(demandC.Grants) != 1 || demandC.Grants[0].Password != "p2" {
+		t.Fatalf("demand C failed: %+v", demandC)
+	}
+	if fetches != 2 {
+		t.Fatalf("fetches = %d, want 2", fetches)
+	}
+	sender.grants.mu.Lock()
+	pendingAfter := sender.grants.services["home"].pending
+	sender.grants.mu.Unlock()
+	if pendingAfter != nil {
+		t.Fatal("pending call2 not cleared after publish")
+	}
+}
