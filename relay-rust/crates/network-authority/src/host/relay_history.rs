@@ -1,5 +1,5 @@
 use super::{Minute, WINDOW_SECONDS};
-use crate::{LoadInterval, RelaySample, fleet::topology::MAX_NODES};
+use crate::{RelaySample, fleet::topology::MAX_NODES};
 use hashlink::LruCache;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -22,7 +22,14 @@ struct Point {
     created_at: u64,
     reported_at: u64,
     sessions: u64,
-    interval: Option<LoadInterval>,
+    interval: Option<Traffic>,
+}
+
+// The rolling fleet chart needs only the totals. Keep per-node diagnostics
+// out of the history, which can hold one point per node per second.
+struct Traffic {
+    average_egress_bps: u64,
+    admission_refusals: u64,
 }
 
 // Keep receipt times until a read anchors the rolling minutes. Fixed wall-clock
@@ -40,7 +47,10 @@ impl RelayHistory {
             created_at: sample.created_at,
             reported_at: sample.reported_at,
             sessions: sample.active_sessions,
-            interval: sample.interval,
+            interval: sample.interval.map(|i| Traffic {
+                average_egress_bps: i.average_egress_bps,
+                admission_refusals: i.admission_refusals,
+            }),
         };
         let Some(points) = self.0.get_mut(&sample.node) else {
             self.0.insert(sample.node, VecDeque::from([point]));
@@ -61,7 +71,7 @@ impl RelayHistory {
             }
             // A late retry can replace the stored baseline. Never count a
             // subsequent delta that overlaps an already observed interval.
-            if point
+            if sample
                 .interval
                 .is_some_and(|i| point.created_at - last.created_at < i.seconds)
             {
@@ -93,7 +103,7 @@ impl RelayHistory {
                     // Gauges contribute once per relay. Each valid refusal
                     // delta belongs only to the minute in which it arrived.
                     sessions = Some(point.sessions);
-                    if let Some(interval) = point.interval {
+                    if let Some(interval) = &point.interval {
                         egress = Some(interval.average_egress_bps);
                         refusals = refusals.saturating_add(interval.admission_refusals);
                     }

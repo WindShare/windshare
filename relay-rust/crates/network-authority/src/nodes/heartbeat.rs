@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use windshare_relay_access::{
     build::NodeBuild,
-    usage::{Admission, Load, REPORT_INTERVAL_SECONDS},
+    usage::{Admission, ConnectionLoad, Load, REPORT_INTERVAL_SECONDS},
 };
 
 pub(super) const REPORT_STALE_SECONDS: u64 = 3 * REPORT_INTERVAL_SECONDS;
@@ -60,12 +60,70 @@ impl From<StoredReport> for NodeLoadReport {
     }
 }
 
-// A missing interval means there is no trustworthy baseline for either metric.
+// Listener counters share one lifetime, but the listener may start after
+// reporting and its public ceiling can be enabled or removed at runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ConnectionRefusals {
+    pub senders: u64,
+    pub receivers: u64,
+    pub controls: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_rate: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public: Option<u64>,
+}
+
+impl ConnectionRefusals {
+    fn between(previous: &ConnectionLoad, current: &ConnectionLoad) -> Option<Self> {
+        Some(Self {
+            senders: current
+                .senders
+                .refusals
+                .checked_sub(previous.senders.refusals)?,
+            receivers: current
+                .receivers
+                .refusals
+                .checked_sub(previous.receivers.refusals)?,
+            controls: current
+                .controls
+                .refusals
+                .checked_sub(previous.controls.refusals)?,
+            attempt_rate: match previous
+                .attempt_rate_refusals
+                .zip(current.attempt_rate_refusals)
+            {
+                Some((before, after)) => Some(after.checked_sub(before)?),
+                None => None,
+            },
+            public: match previous.public.zip(current.public) {
+                Some((before, after)) => Some(after.refusals.checked_sub(before.refusals)?),
+                None => None,
+            },
+        })
+    }
+
+    fn consistent_with(self, current: &ConnectionLoad) -> bool {
+        // These counters and the broader admission total are sampled separately.
+        // Only the matching cumulative counter bounds each delta.
+        self.senders <= current.senders.refusals
+            && self.receivers <= current.receivers.refusals
+            && self.controls <= current.controls.refusals
+            && self
+                .attempt_rate
+                .is_none_or(|n| current.attempt_rate_refusals.is_some_and(|v| n <= v))
+            && self
+                .public
+                .is_none_or(|n| current.public.is_some_and(|p| n <= p.refusals))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LoadInterval {
     pub seconds: u64,
     pub average_egress_bps: u64,
     pub admission_refusals: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_refusals: Option<ConnectionRefusals>,
 }
 
 impl LoadInterval {
@@ -74,6 +132,11 @@ impl LoadInterval {
         (MIN_SAMPLE_SECONDS..=REPORT_STALE_SECONDS).contains(&self.seconds)
             && self.admission_refusals <= load.admission_refusals
             && u128::from(self.average_egress_bps) <= average_bps(load.wire_bytes, self.seconds)
+            && self.connection_refusals.is_none_or(|counts| {
+                load.connections
+                    .as_deref()
+                    .is_some_and(|pools| counts.consistent_with(pools))
+            })
     }
 }
 
@@ -96,8 +159,8 @@ impl NodeHeartbeat {
             return None;
         }
 
-        // All three counters share the process lifetime. A reset in any of
-        // them can reveal a restart even if wire traffic already caught up.
+        // A reset in any comparable counter can reveal a restart even if
+        // wire traffic and the aggregate refusal counter already caught up.
         if next.build != self.build || next.load.forwarded_bytes < self.load.forwarded_bytes {
             return None;
         }
@@ -109,6 +172,15 @@ impl NodeHeartbeat {
                 .load
                 .admission_refusals
                 .checked_sub(self.load.admission_refusals)?,
+            connection_refusals: match self
+                .load
+                .connections
+                .as_deref()
+                .zip(next.load.connections.as_deref())
+            {
+                Some((previous, current)) => Some(ConnectionRefusals::between(previous, current)?),
+                None => None,
+            },
         })
     }
 
@@ -202,6 +274,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             interval_seconds = next.interval.map(|s| s.seconds),
             average_egress_bps = next.interval.map(|s| s.average_egress_bps),
             interval_refusals = next.interval.map(|s| s.admission_refusals),
+            connection_refusals = ?next.interval.and_then(|s| s.connection_refusals),
             build = next.heartbeat.build.as_ref().map(ToString::to_string)
         );
         Ok(next)

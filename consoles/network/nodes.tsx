@@ -8,7 +8,7 @@ import type { Fleet } from './fleet/use-fleet'
 import type { NodeView } from './fleet/use-node'
 import { FleetControls } from './fleet/operations'
 import { DirectoryBadges } from './fleet/service'
-import { MissingMetric, NodeEgress, SenderUsage } from './fleet/metrics'
+import { MissingMetric, NodeEgress, RefusalBreakdown, SenderUsage } from './fleet/metrics'
 import { useAction } from '../ui/activity'
 import { message } from '../ui/locale'
 import { useCopy } from '../ui/use-locale'
@@ -124,7 +124,7 @@ function NodeTable({ rows, directoryFor }: { rows: FleetSummary['rows']; directo
   return <div className="table-wrap panel" role="region" aria-labelledby="node-heading" tabIndex={0}>
     <table className="nodes-table"><caption className="sr-only">{t.nodeTable}</caption>
       <thead><tr>{columns.map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
-      <tbody>{rows.map(({ node, listed, currentReport, senderPool, limitedPools, egress, issues }) => {
+      <tbody>{rows.map(({ node, listed, currentReport, senderPool, limitedPools, egress, issues, connectionRefusals }) => {
         const id = node.spec.node_key
         return <tr key={id}>
           <th scope="row"><a className="node-link" href={'#node/' + id}>
@@ -137,9 +137,13 @@ function NodeTable({ rows, directoryFor }: { rows: FleetSummary['rows']; directo
               .map(limit => <small key={limit}>{limit}</small>)}
           </div></td>
           <td data-label={t.averageEgress}><NodeEgress egress={egress} /></td>
-          <td data-label={t.lastReport}><div><Latest report={node.report} issues={issues}>
-            {currentReport && servesRelay(node) && <small>{t.sessions(currentReport.load.active_sessions)} · {t.relayed} <Bytes value={currentReport.load.forwarded_bytes} /></small>}
-          </Latest></div></td>
+          <td data-label={t.lastReport}><div>
+            <Latest report={node.report} issues={issues}>
+              {currentReport && servesRelay(node) && <small>{t.sessions(currentReport.load.active_sessions)} · {t.relayed} <Bytes value={currentReport.load.forwarded_bytes} /></small>}
+            </Latest>
+            {connectionRefusals && connectionRefusals.active.length > 0 &&
+              <small><RefusalBreakdown counts={connectionRefusals.active} compact /></small>}
+          </div></td>
           <td data-label={t.directory}><div><DirectoryStatus directory={directoryFor(id)} listed={listed} state={node.state} /></div></td>
           <td data-label={t.version}><div><NodeVersionCell build={node.report?.build} /></div></td>
         </tr>
@@ -226,7 +230,7 @@ function NodeDetail({ node, directory, api, policySaved, managed }: NodeDetailPr
   const action = useAction()
   const id = spec.node_key
   const hasRelay = servesRelay(node)
-  const { issues, limitedPools, egress, interval } = nodeHealth(node)
+  const { issues, limitedPools, egress, interval, connectionRefusals } = nodeHealth(node)
   const relayPolicy = relayPolicyStatus(node, t)
   function change(change: PolicyChange) {
     void action.run(async () => {
@@ -246,6 +250,7 @@ function NodeDetail({ node, directory, api, policySaved, managed }: NodeDetailPr
           <dt>{t.recentRefusals}</dt><dd>{interval
             ? t.intervalRefusals(interval.admission_refusals, interval.seconds)
             : <MissingMetric label={t.noInterval} />}</dd>
+          <dt>{t.connectionRefusals}</dt><dd><RefusalBreakdown counts={connectionRefusals?.all} /></dd>
         </>}
         {report && <><dt>{t.runningVersion}</dt><dd><NodeVersionDetail build={report.build} /></dd>
           {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}

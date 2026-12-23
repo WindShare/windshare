@@ -192,7 +192,7 @@ impl Capacity {
             senders: load(Pool::Sender),
             receivers: load(Pool::Receiver),
             controls: load(Pool::Control),
-            attempt_rate_refusals: state.refusals.attempt_rate,
+            attempt_rate_refusals: Some(state.refusals.attempt_rate),
             public,
         }
     }

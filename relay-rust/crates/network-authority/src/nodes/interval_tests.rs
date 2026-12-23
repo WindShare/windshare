@@ -64,6 +64,105 @@ fn corrupt_interval() -> Value {
 }
 
 #[test]
+fn connection_deltas_survive_storage_independently_of_the_admission_total() {
+    let (mut auth, admin, node) = draining_relay();
+    let id = node.verifying_key().to_bytes();
+    let record = key("node-load", &id);
+    let first = auth.node_by_key(&admin, &id).unwrap().report.unwrap();
+    assert_eq!(first.interval, None);
+    auth.environment.now += REPORT_INTERVAL_SECONDS;
+    let mut load = first.heartbeat.load;
+    let pools = load.connections.as_mut().unwrap();
+    pools.senders.refusals += 5;
+    pools.receivers.refusals += 4;
+    pools.controls.refusals += 3;
+    *pools.attempt_rate_refusals.as_mut().unwrap() += 2;
+    pools.public.as_mut().unwrap().refusals += 1;
+    let signed = sign_load(&auth, &node, 2, auth.environment.now, load, None);
+    auth.store.reset_reads();
+    let writes = auth.store.put_count;
+    let _ = status(&mut auth, &signed);
+    assert_eq!(auth.store.key_reads(&record), 1);
+    assert_eq!(auth.store.put_count, writes + 1);
+
+    let detail = auth.node_by_key(&admin, &id).unwrap().report.unwrap();
+    let page = auth.nodes(&admin, None).unwrap();
+    assert_eq!(page.entries[0].report.as_ref(), Some(&detail));
+    assert_eq!(
+        json!(detail.interval),
+        json!({
+            "seconds": REPORT_INTERVAL_SECONDS,
+            "average_egress_bps": 0,
+            "admission_refusals": 0,
+            "connection_refusals": {
+                "senders": 5, "receivers": 4, "controls": 3, "attempt_rate": 2, "public": 1,
+            },
+        }),
+    );
+}
+
+fn adjacent(
+    previous: Option<ConnectionLoad>,
+    current: Option<ConnectionLoad>,
+) -> Option<LoadInterval> {
+    let heartbeat = |time, pools: Option<ConnectionLoad>| NodeHeartbeat {
+        created_at: time,
+        reported_at: time,
+        build: None,
+        load: Load {
+            connections: pools.map(Box::new),
+            wire_bytes: time,
+            admission_refusals: time,
+            ..status_load(2, 0)
+        },
+    };
+    heartbeat(0, previous).interval_until(&heartbeat(REPORT_INTERVAL_SECONDS, current))
+}
+
+#[test]
+fn missing_snapshots_and_optional_counters_never_supply_zero_baselines() {
+    let full = pool_snapshot();
+    let partial = ConnectionLoad {
+        public: None,
+        attempt_rate_refusals: None,
+        ..full
+    };
+    for (before, after) in [(None, Some(full)), (Some(full), None), (None, None)] {
+        let interval = adjacent(before, after).unwrap();
+        assert_eq!(interval.admission_refusals, REPORT_INTERVAL_SECONDS);
+        assert_eq!(interval.average_egress_bps, 8);
+        assert_eq!(interval.connection_refusals, None);
+    }
+    for (before, after) in [(partial, full), (full, partial), (partial, partial)] {
+        let interval = adjacent(Some(before), Some(after)).unwrap();
+        assert_eq!(
+            json!(interval.connection_refusals),
+            json!({ "senders": 0, "receivers": 0, "controls": 0 })
+        );
+    }
+}
+
+#[test]
+fn a_single_listener_reset_reveals_a_restart_even_if_totals_grew() {
+    let full = pool_snapshot();
+    let mut resets = [full; 5];
+    resets[0].senders.refusals = 0;
+    resets[1].receivers.refusals = 0;
+    resets[2].controls.refusals = 0;
+    resets[3].public.as_mut().unwrap().refusals = 0;
+    resets[4].attempt_rate_refusals = Some(0);
+    for reset in resets {
+        assert_eq!(adjacent(Some(full), Some(reset)), None, "{reset:?}");
+        assert_eq!(
+            adjacent(Some(reset), Some(reset))
+                .unwrap()
+                .connection_refusals,
+            Some(UNCHANGED_REFUSALS),
+        );
+    }
+}
+
+#[test]
 fn damaged_interval_is_local_to_one_node_and_never_written_back_by_console_reads() {
     let (mut auth, admin, node) = draining_relay();
     let id = node.verifying_key().to_bytes();
@@ -177,6 +276,7 @@ fn signed_status_replaces_a_broken_interval_from_raw_counters_with_one_read_and_
             seconds: REPORT_INTERVAL_SECONDS,
             average_egress_bps: 800,
             admission_refusals: 2,
+            connection_refusals: Some(UNCHANGED_REFUSALS),
         })
     );
 }
@@ -196,6 +296,19 @@ fn impossible_intervals_do_not_create_false_traffic_or_refusal_alerts() {
         save(&mut auth.store, &record, &row).unwrap();
         let detail = auth.node_by_key(&admin, &id).unwrap();
         assert_eq!(detail.report.unwrap().interval, None);
+    }
+    let valid = adjacent(Some(pool_snapshot()), Some(pool_snapshot())).unwrap();
+    row["interval"] = json!(LoadInterval {
+        average_egress_bps: 0,
+        admission_refusals: 0,
+        ..valid
+    });
+    for kind in ["senders", "receivers", "controls", "public", "attempt_rate"] {
+        let mut invalid = row.clone();
+        invalid["interval"]["connection_refusals"][kind] = json!(u64::MAX);
+        save(&mut auth.store, &record, &invalid).unwrap();
+        let detail = auth.node_by_key(&admin, &id).unwrap();
+        assert_eq!(detail.report.unwrap().interval, None, "{kind}");
     }
 }
 

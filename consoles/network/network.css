@@ -98,6 +98,8 @@
 .node-egress svg { width: 4.5rem; height: .34rem; border-radius: 1rem; background: var(--line); fill: var(--accent); }
 .node-issues { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; }
 .node-issues:not(:first-child) { margin-top: .35rem; }
+.refusal-breakdown { display: flex; flex-wrap: wrap; gap: .15rem .65rem; font-variant-numeric: tabular-nums; }
+.refusal-breakdown > span { white-space: nowrap; }
 .node-filters { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; margin-bottom: .75rem; }
 .node-filters button {
   min-height: 2.25rem; padding: .35rem .7rem; font-size: .84rem; font-weight: 540;

@@ -155,6 +155,7 @@ fn relay(node: u8, at: u64, sessions: u64, rates: Option<(u64, u64)>) -> RelaySa
             seconds: 30,
             average_egress_bps: bps,
             admission_refusals: refusals,
+            connection_refusals: None,
         }),
     }
 }

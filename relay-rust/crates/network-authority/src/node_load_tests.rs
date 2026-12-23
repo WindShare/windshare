@@ -10,6 +10,14 @@ use windshare_relay_access::usage::{
 #[path = "nodes/interval_tests.rs"]
 mod interval;
 
+const UNCHANGED_REFUSALS: ConnectionRefusals = ConnectionRefusals {
+    senders: 0,
+    receivers: 0,
+    controls: 0,
+    attempt_rate: Some(0),
+    public: Some(0),
+};
+
 fn pool_snapshot() -> ConnectionLoad {
     let pool = |limit, in_use| PoolLoad {
         in_use,
@@ -22,7 +30,7 @@ fn pool_snapshot() -> ConnectionLoad {
         senders: pool(512, 448),
         receivers: pool(256, 17),
         controls: pool(32, 1),
-        attempt_rate_refusals: 2,
+        attempt_rate_refusals: Some(2),
         public: Some(PublicConnectionLoad {
             senders: 48,
             receivers: 16,
@@ -393,6 +401,7 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
                 seconds: REPORT_INTERVAL_SECONDS,
                 average_egress_bps: 0,
                 admission_refusals: 0,
+                connection_refusals: Some(UNCHANGED_REFUSALS),
             })
         );
         assert_eq!(
@@ -465,6 +474,7 @@ fn status_interval_uses_adjacent_counters_and_node_sample_times() {
                 seconds: 60,
                 average_egress_bps,
                 admission_refusals: 7,
+                connection_refusals: Some(UNCHANGED_REFUSALS),
             }),
             "heartbeat {id}"
         );
@@ -500,6 +510,7 @@ fn interval_handles_wide_deltas_and_restarts_that_already_recovered_wire_bytes()
             seconds: 64,
             average_egress_bps: 1 << 61,
             admission_refusals: u64::MAX - 1,
+            connection_refusals: Some(UNCHANGED_REFUSALS),
         })
     );
     next.load.forwarded_bytes = 0;

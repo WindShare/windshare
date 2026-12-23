@@ -45,10 +45,19 @@ export interface ConnectionLoad {
   public?: PublicConnectionLoad
 }
 
+export interface ConnectionRefusals {
+  senders: number
+  receivers: number
+  controls: number
+  public?: number
+  attempt_rate?: number
+}
+
 export interface LoadInterval {
   seconds: number
   average_egress_bps: number
   admission_refusals: number
+  connection_refusals?: ConnectionRefusals
 }
 
 export interface LoadReport {

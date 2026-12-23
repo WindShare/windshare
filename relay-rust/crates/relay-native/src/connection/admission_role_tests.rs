@@ -575,7 +575,7 @@ fn attempt_rate_refusals_do_not_increment_control_pool_refusals() {
     );
     let snapshot = cap.snapshot();
     assert_eq!(snapshot.controls.refusals, 0);
-    assert_eq!(snapshot.attempt_rate_refusals, 1);
+    assert_eq!(snapshot.attempt_rate_refusals, Some(1));
     drop(first);
 }
 
@@ -606,7 +606,7 @@ fn metrics_observe_listener_lifetime_and_priority_reserves() {
         ),
         (384, 192, 24)
     );
-    assert_eq!(snapshot.attempt_rate_refusals, 0);
+    assert_eq!(snapshot.attempt_rate_refusals, Some(0));
     assert!(snapshot.public.is_none());
     drop(cap);
     assert!(metrics.snapshot().connections.is_none());

@@ -332,11 +332,22 @@ fn connection_load_round_trips_with_optional_public_ceiling_and_rate_refusals() 
         senders: pool(512, 10),
         receivers: pool(256, 4),
         controls: pool(32, 0),
-        attempt_rate_refusals: 2,
+        attempt_rate_refusals: Some(2),
         public: None,
     };
     let encoded = serde_json::to_string(&uncapped).unwrap();
     assert!(!encoded.contains("\"public\""));
+    let mut missing = serde_json::to_value(uncapped).unwrap();
+    assert_eq!(missing["attempt_rate_refusals"], 2);
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("attempt_rate_refusals");
+    let observed: ConnectionLoad = serde_json::from_value(missing.clone()).unwrap();
+    assert_eq!(observed.attempt_rate_refusals, None);
+    assert_eq!(serde_json::to_value(observed).unwrap(), missing);
+    missing["attempt_rate_refusals"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<ConnectionLoad>(missing).is_err());
     assert_eq!(
         serde_json::from_str::<ConnectionLoad>(&encoded).unwrap(),
         uncapped

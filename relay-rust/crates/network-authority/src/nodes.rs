@@ -1,7 +1,7 @@
 mod heartbeat;
 
 use heartbeat::REPORT_STALE_SECONDS;
-pub use heartbeat::{LoadInterval, NodeHeartbeat, NodeLoadReport};
+pub use heartbeat::{ConnectionRefusals, LoadInterval, NodeHeartbeat, NodeLoadReport};
 
 use crate::{
     Authority, Environment, Fault, Store,

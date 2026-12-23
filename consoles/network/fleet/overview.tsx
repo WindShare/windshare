@@ -22,9 +22,11 @@ const issueTones = {
 export function NodeIssues({ issues, interval }: { issues: NodeIssue[]; interval?: LoadInterval }) {
   const t = useCopy(networkCopy)
   if (!issues.length) return null
+  const refusals = interval && (interval.admission_refusals > 0
+    ? t.intervalRefusals(interval.admission_refusals, interval.seconds)
+    : t.connectionRefusalsIn(interval.seconds))
   return <span className="node-issues">{issues.map(issue =>
-    <Badge key={issue} tone={issueTones[issue]}>{issue === 'recentRefusals' && interval
-      ? t.intervalRefusals(interval.admission_refusals, interval.seconds) : t[issue]}</Badge>)}</span>
+    <Badge key={issue} tone={issueTones[issue]}>{issue === 'recentRefusals' && refusals ? refusals : t[issue]}</Badge>)}</span>
 }
 
 export function NodeFilters({ summary, selected, select }: {

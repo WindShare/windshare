@@ -1,4 +1,6 @@
-import type { ConnectionLoad, LoadInterval, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode, Zone } from '../model'
+import type {
+  ConnectionLoad, ConnectionRefusals, LoadInterval, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode, Zone,
+} from '../model'
 
 export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
   return node.spec.roles.includes('relay')
@@ -18,6 +20,18 @@ function publicPoolUnderPressure(pool: PublicConnectionLoad): boolean {
 const pools = ['senders', 'receivers', 'controls'] as const
 type Pool = typeof pools[number] | 'public'
 
+const refusalKinds = [...pools, 'public', 'attempt_rate'] as const
+export type RefusalCount = { kind: keyof ConnectionRefusals; count: number | null }
+
+// A stable tie order keeps the leading categories consistent across refreshes.
+function rankedRefusals(counts: ConnectionRefusals, connections: ConnectionLoad) {
+  const all = refusalKinds
+    .filter(kind => kind !== 'public' || connections.public)
+    .map(kind => ({ kind, count: counts[kind] ?? null }))
+    .sort((a, b) => (b.count ?? -1) - (a.count ?? -1))
+  return { all, active: all.filter(r => r.count !== null && r.count > 0) }
+}
+
 function findLimitedPools(connections: ConnectionLoad, anonymous: boolean): Pool[] {
   const limitedPools: Pool[] = pools.filter(pool => poolUnderPressure(connections[pool], anonymous))
   if (connections.public && publicPoolUnderPressure(connections.public)) limitedPools.push('public')
@@ -32,6 +46,7 @@ type Health = {
   policySynced: boolean
   senderPool: PoolLoad | null
   interval: LoadInterval | null
+  connectionRefusals: ReturnType<typeof rankedRefusals> | null
   egress: RelayEgress | null
   issues: NodeIssue[]
   limitedPools: Pool[]
@@ -56,7 +71,9 @@ export function policyConfirmed(node: NodeDetails): boolean {
 
 export function nodeHealth(node: NodeDetails): Health {
   // Only the authority can judge heartbeat freshness on its receipt clock.
-  const inactive = { currentReport: null, policySynced: false, senderPool: null, interval: null, egress: null, limitedPools: [] }
+  const inactive = {
+    currentReport: null, policySynced: false, senderPool: null, interval: null, connectionRefusals: null, egress: null, limitedPools: [],
+  }
   if (node.state === 'disabled') return { ...inactive, issues: [] }
   if (!node.report) return { ...inactive, issues: ['awaitingReport'] }
   if (node.report_stale) return { ...inactive, issues: ['heartbeatOverdue'] }
@@ -66,14 +83,18 @@ export function nodeHealth(node: NodeDetails): Health {
   const interval = relay ? node.report.interval ?? null : null
   const egress = interval && relayEgress(node, interval.average_egress_bps)
   const connections = relay ? load.connections : undefined
+  const connectionRefusals = connections && interval?.connection_refusals
+    ? rankedRefusals(interval.connection_refusals, connections) : null
   const senderPool = connections?.senders ?? null
   const limitedPools = connections ? findLimitedPools(connections, node.anonymous) : []
   const issues: NodeIssue[] = []
   if (limitedPools.length) issues.push('connectionPressure')
-  if (interval && interval.admission_refusals > 0) issues.push('recentRefusals')
+  // Either snapshot can see a refusal first. Only the independent admission
+  // counter contributes to the fleet total.
+  if (interval && (interval.admission_refusals > 0 || connectionRefusals?.active.length)) issues.push('recentRefusals')
   const policySynced = policyConfirmed(node)
   if (!policySynced) issues.push('policySyncPending')
-  return { currentReport: node.report, policySynced, senderPool, interval, egress, issues, limitedPools }
+  return { currentReport: node.report, policySynced, senderPool, interval, connectionRefusals, egress, issues, limitedPools }
 }
 
 function runningVersionKey(build: NodeBuild): string {

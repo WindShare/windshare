@@ -121,10 +121,20 @@ pub struct ConnectionLoad {
     pub senders: PoolLoad,
     pub receivers: PoolLoad,
     pub controls: PoolLoad,
-    #[serde(default)]
-    pub attempt_rate_refusals: u64,
+    // A listener that omitted this counter cannot establish a rate-limit baseline.
+    #[serde(
+        default,
+        deserialize_with = "reported_count",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attempt_rate_refusals: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<PublicConnectionLoad>,
+}
+
+// Absence is allowed on the wire, but a present value must still be an integer.
+fn reported_count<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(decoder).map(Some)
 }
 
 /// Lightweight node-health counters piggybacked on authority usage reports.

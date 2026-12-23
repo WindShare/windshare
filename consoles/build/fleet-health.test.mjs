@@ -4,12 +4,14 @@ import { nodeHealth, policyConfirmed, reportedPolicyVersion, summarizeNodes } fr
 
 function node({
   key = 'relay', zone = 'global', state = 'active', admission = 'accepting', roles = ['relay'],
-  stale = false, anonymous = true, load = {}, build, bps, refusals = 0, capacity = 200,
+  stale = false, anonymous = true, load = {}, build, bps, refusals = 0, breakdown, capacity = 200,
 } = {}) {
   return {
     spec: { node_key: key, zone, roles, capacity_mbps: capacity }, state, admission, anonymous, policy_version: 3, report_stale: stale,
     report: load === null ? null : {
-      build, interval: bps === undefined ? undefined : { average_egress_bps: bps, seconds: 60, admission_refusals: refusals },
+      build, interval: bps === undefined ? undefined : {
+        average_egress_bps: bps, seconds: 60, admission_refusals: refusals, connection_refusals: breakdown,
+      },
       load: { applied_policy_version: 3, active_sessions: 2, resident_shares: 4, ...load },
     },
   }
@@ -197,6 +199,40 @@ test('only positive deltas from fresh relay intervals count as recent refusals, 
   assert.deepEqual(summary.rows[0].issues, ['recentRefusals'])
   assert.deepEqual(summary.rows[1].issues, ['connectionPressure', 'recentRefusals'])
   assert.deepEqual(summary.rows.map(row => row.interval?.admission_refusals ?? null), [7, 7, 0, null, null, null, null])
+})
+
+test('connection categories can lead the total without inflating traffic or implying pressure', () => {
+  const breakdown = { receivers: 2, controls: 0, attempt_rate: 9, senders: 2, public: 1 }
+  const load = { connections: { ...connections, public: { senders: 0, receivers: 0, limit: 8, sender_limit: 6 } } }
+  const observed = { load, breakdown, bps: 0 }
+  const summary = summarizeNodes([
+    node(observed), node({ ...observed, stale: true }), node({ ...observed, roles: ['stun'] }),
+    node({ ...observed, state: 'disabled' }), node({ load, breakdown }), node({ load, bps: 0, refusals: 3 }),
+  ], [])
+  const [row, ...others] = summary.rows
+  assert.deepEqual(row.connectionRefusals.active, [
+    { kind: 'attempt_rate', count: 9 }, { kind: 'senders', count: 2 },
+    { kind: 'receivers', count: 2 }, { kind: 'public', count: 1 },
+  ])
+  assert.deepEqual(row.issues, ['recentRefusals'])
+  assert.ok(others.every(r => r.connectionRefusals === null))
+  assert.equal(summary.counts.recentRefusals, 2)
+  assert.equal(summary.intervals.refusals, 3)
+  assert.equal(summary.zones[1].intervals.refusals, 3)
+})
+
+test('unobserved categories stay distinct from zero and an inapplicable public ceiling', () => {
+  const sample = { bps: 0, breakdown: { senders: 0, receivers: 0, controls: 0 } }
+  const uncapped = nodeHealth(node({ ...sample, load: { connections } }))
+  assert.deepEqual(uncapped.issues, [])
+  assert.deepEqual(uncapped.connectionRefusals.active, [])
+  assert.deepEqual(uncapped.connectionRefusals.all, [
+    { kind: 'senders', count: 0 }, { kind: 'receivers', count: 0 }, { kind: 'controls', count: 0 },
+    { kind: 'attempt_rate', count: null },
+  ])
+  const capped = { ...connections, public: { senders: 0, receivers: 0, limit: 8, sender_limit: 6 } }
+  const health = nodeHealth(node({ ...sample, load: { connections: capped } }))
+  assert.deepEqual(health.connectionRefusals.all.find(r => r.kind === 'public'), { kind: 'public', count: null })
 })
 
 test('pool pressure follows applicable admission thresholds, independent of past refusals', () => {
