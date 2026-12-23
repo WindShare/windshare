@@ -15,6 +15,8 @@ const TOP_LEVEL_BOX_LIMIT = 64
 const MP4_HEADER_BYTES = 16
 const EMPTY_EDIT_MEDIA_TIME = -1
 const SUPPORTED_VIDEO_CODEC = /^(?:avc1|avc3|hvc1|hev1|vp09|av01)\./u
+const METADATA_RANGE_LABEL = 'MP4 metadata range'
+const SAMPLE_RANGE_LABEL = 'Video sample range'
 
 export interface PreviewRangeSource {
   readonly exactSize: bigint
@@ -121,13 +123,13 @@ export class Mp4RangePreview {
       throw new VideoPreviewError('MP4 initialization segment exceeds the preview limit')
     }
     const keyframeSeconds = keyframe.ticks / this.#timescale
-    const sampleData = await this.#source.read(
-      byteRange(BigInt(sample.offset), BigInt(sample.offset + sample.size)),
+    const sampleData = await readExact(
+      this.#source,
+      sample.offset,
+      sample.offset + sample.size,
       signal,
+      SAMPLE_RANGE_LABEL,
     )
-    if (sampleData.byteLength !== sample.size) {
-      throw new VideoPreviewError('Video sample range was not read exactly')
-    }
     const segmentController = new AbortController()
     const unlink = forwardAbort(signal, segmentController)
     const segmentPromise = nextSegment(file, track.id, segmentController.signal)
@@ -177,28 +179,24 @@ async function parseMetadata(
 ): Promise<ParsedMetadata> {
   const size = bigintToSafeNumber(source.exactSize, 'video file size')
   const headEnd = Math.min(size, VIDEO_EDGE_METADATA_BYTES)
-  const tailStart = Math.max(0, size - VIDEO_EDGE_METADATA_BYTES)
-  const head = await source.read(byteRange(0n, BigInt(headEnd)), signal)
-  const tail = tailStart === 0
-    ? head
-    : await source.read(byteRange(BigInt(tailStart), BigInt(size)), signal)
-  const windows = [
-    { start: 0, data: head },
-    ...(tailStart === 0 ? [] : [{ start: tailStart, data: tail }]),
-  ]
-  const moov = await locateMoov(source, windows, signal)
+  // Keep head and tail disjoint so medium files (256..512 KiB) never reread overlapping bytes.
+  const tailStart = Math.max(headEnd, size - VIDEO_EDGE_METADATA_BYTES)
+  const head = await readExact(source, 0, headEnd, signal)
+  const windows: MetadataPart[] = [{ start: 0, data: head }]
+  const loadTail = async (): Promise<void> => {
+    if (tailStart >= size || windows.length > 1) return
+    windows.push({ start: tailStart, data: await readExact(source, tailStart, size, signal) })
+  }
+  const moov = await locateMoov(source, windows, tailStart, loadTail, signal)
   if (moov.end - moov.start > VIDEO_METADATA_BYTES) {
     throw new VideoPreviewError('MP4 metadata exceeds the preview limit')
   }
-  const moovData = contains(windows[0]!, moov)
-    ? windows[0]!.data.slice(moov.start, moov.end)
-    : await source.read(byteRange(BigInt(moov.start), BigInt(moov.end)), signal)
   const prefixEnd = Math.min(head.byteLength, moov.start)
   const parts: MetadataPart[] = contains(windows[0]!, moov)
     ? [{ start: 0, data: head }]
     : [
         ...(prefixEnd === 0 ? [] : [{ start: 0, data: head.slice(0, prefixEnd) }]),
-        { start: moov.start, data: moovData },
+        { start: moov.start, data: await bytesAt(source, windows, moov.start, moov.end, signal) },
       ]
   const file = await metadataFile(parts)
   const info = requireMovie(file)
@@ -227,13 +225,19 @@ async function parseMetadata(
 async function locateMoov(
   source: PreviewRangeSource,
   windows: readonly MetadataPart[],
+  tailStart: number,
+  loadTail: () => Promise<void>,
   signal: AbortSignal,
 ): Promise<BoxLocation> {
   const size = bigintToSafeNumber(source.exactSize, 'video file size')
   let offset = 0
   let sawFtyp = false
   for (let count = 0; count < TOP_LEVEL_BOX_LIMIT && offset < size; count += 1) {
-    const header = await bytesAt(source, windows, offset, Math.min(size, offset + MP4_HEADER_BYTES), signal)
+    const headerEnd = Math.min(size, offset + MP4_HEADER_BYTES)
+    // Defer the tail probe until the box walk actually reaches the tail edge so
+    // faststart MP4s and still-image containers never fetch the end of the file.
+    if (headerEnd > tailStart) await loadTail()
+    const header = await bytesAt(source, windows, offset, headerEnd, signal)
     const box = decodeTopLevelBox(header, offset, size)
     if (count === 0 && (box.type !== 'ftyp' || box.end - box.start < 16)) {
       throw new VideoPreviewError('MP4 does not begin with a valid file type box')
@@ -428,9 +432,42 @@ async function bytesAt(
   signal: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const wanted = { start, end }
-  const window = windows.find((candidate) => contains(candidate, wanted))
-  if (window !== undefined) return window.data.slice(start - window.start, end - window.start)
-  return source.read(byteRange(BigInt(start), BigInt(end)), signal)
+  const full = windows.find((candidate) => contains(candidate, wanted))
+  if (full !== undefined) return full.data.slice(start - full.start, end - full.start)
+  const overlapping = windows
+    .filter((part) => part.start < end && part.start + part.data.byteLength > start)
+    .sort((left, right) => left.start - right.start)
+  if (overlapping.length === 0) return readExact(source, start, end, signal)
+  // Reuse any overlapping edge windows so already-downloaded metadata bytes are not reread.
+  const output = new Uint8Array(end - start)
+  let cursor = start
+  for (const part of overlapping) {
+    const partEnd = part.start + part.data.byteLength
+    if (partEnd <= cursor) continue
+    if (part.start > cursor) {
+      output.set(await readExact(source, cursor, part.start, signal), cursor - start)
+      cursor = part.start
+    }
+    const copyEnd = Math.min(end, partEnd)
+    output.set(part.data.subarray(cursor - part.start, copyEnd - part.start), cursor - start)
+    cursor = copyEnd
+  }
+  if (cursor < end) output.set(await readExact(source, cursor, end, signal), cursor - start)
+  return output
+}
+
+async function readExact(
+  source: PreviewRangeSource,
+  start: number,
+  end: number,
+  signal: AbortSignal,
+  label = METADATA_RANGE_LABEL,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const data = await source.read(byteRange(BigInt(start), BigInt(end)), signal)
+  if (data.byteLength !== end - start) {
+    throw new VideoPreviewError(`${label} was not read exactly`)
+  }
+  return data
 }
 
 function contains(part: MetadataPart, range: BoxLocation): boolean {

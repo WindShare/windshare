@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { createFile, type MP4BoxBuffer, type Sample } from 'mp4box'
 
-import { Mp4RangePreview, VideoPreviewError, type PreviewRangeSource } from '../../src/preview/mp4-range'
+import {
+  Mp4RangePreview,
+  VIDEO_EDGE_METADATA_BYTES,
+  VideoPreviewError,
+  type PreviewRangeSource,
+} from '../../src/preview/mp4-range'
 import type { ByteRange } from '../../src/content/geometry'
 
 function box(bytes: Uint8Array, offset: number, size: number, type: string): void {
@@ -58,11 +63,13 @@ describe('v2 MP4 bounded range parser', () => {
 
     await expect(Mp4RangePreview.open(source, new AbortController().signal))
       .rejects.toBeInstanceOf(VideoPreviewError)
-    expect(source.ranges[0]).toEqual({ start: 0n, end: 256n * 1024n })
-    expect(source.ranges[1]).toEqual({
-      start: BigInt(bytes.byteLength - 256 * 1024),
-      end: BigInt(bytes.byteLength),
-    })
+    expect(source.ranges).toEqual([
+      { start: 0n, end: 256n * 1024n },
+      {
+        start: BigInt(bytes.byteLength - 256 * 1024),
+        end: BigInt(bytes.byteLength),
+      },
+    ])
     expect(source.ranges.every((range) => range.end - range.start <= 256n * 1024n)).toBe(true)
     expect(source.ranges.some((range) => range.start === 0n && range.end === BigInt(bytes.byteLength)))
       .toBe(false)
@@ -264,5 +271,203 @@ describe('v2 MP4 edit-list presentation time', () => {
       expect(samples).toMatchObject([{ is_sync: true, dts: 0, cts: 0 }])
     }
     expect((await preview.segmentAt(1.1, signal)).keyframeSeconds).toBe(0)
+  })
+})
+
+describe('v2 MP4 edge metadata window reuse', () => {
+  const base = new Uint8Array(
+    readFileSync(new URL('../fixtures/preview/h264-no-edit-list.mp4', import.meta.url)),
+  )
+  const topLevelBoxes = new Map<string, { readonly start: number; readonly end: number }>()
+  const baseView = new DataView(base.buffer, base.byteOffset, base.byteLength)
+  for (let offset = 0; offset < base.byteLength;) {
+    const boxSize = baseView.getUint32(offset, false)
+    const type = String.fromCharCode(...base.subarray(offset + 4, offset + 8))
+    topLevelBoxes.set(type, { start: offset, end: offset + boxSize })
+    offset += boxSize
+  }
+  const ftypEnd = topLevelBoxes.get('ftyp')!.end
+  const { start: mdatOffset, end: mdatEnd } = topLevelBoxes.get('mdat')!
+  const { start: moovOffset, end: moovEnd } = topLevelBoxes.get('moov')!
+  const moovSize = moovEnd - moovOffset
+
+  function makeTailMoovMp4(targetSize: number, extraMoovPadding = 0): Uint8Array<ArrayBuffer> {
+    const newMoovSize = moovSize + extraMoovPadding
+    const mdatPad = targetSize - base.byteLength - extraMoovPadding
+    const out = new Uint8Array(targetSize)
+    const view = new DataView(out.buffer)
+    out.set(base.subarray(0, mdatEnd), 0)
+    view.setUint32(mdatOffset, mdatEnd - mdatOffset + mdatPad, false)
+    const newMoovOffset = mdatEnd + mdatPad
+    out.set(base.subarray(moovOffset), newMoovOffset)
+    if (extraMoovPadding > 0) {
+      view.setUint32(newMoovOffset, newMoovSize, false)
+      box(out, newMoovOffset + moovSize, extraMoovPadding, 'free')
+    }
+    return out
+  }
+
+  function makeHeadMoovMp4(targetSize: number, extraMoovPadding = 0): Uint8Array<ArrayBuffer> {
+    const newMoovSize = moovSize + extraMoovPadding
+    const moovCopy = new Uint8Array(newMoovSize)
+    const moovView = new DataView(moovCopy.buffer)
+    moovCopy.set(base.subarray(moovOffset), 0)
+    moovView.setUint32(0, newMoovSize, false)
+    if (extraMoovPadding > 0) box(moovCopy, moovSize, extraMoovPadding, 'free')
+    const newMdatOffset = ftypEnd + newMoovSize
+    const delta = newMdatOffset - mdatOffset
+    const stco = findBox(moovCopy, 'stco')
+    const count = moovView.getUint32(stco + 12, false)
+    for (let index = 0; index < count; index += 1) {
+      const entryOffset = stco + 16 + index * 4
+      moovView.setUint32(entryOffset, moovView.getUint32(entryOffset, false) + delta, false)
+    }
+    const out = new Uint8Array(targetSize)
+    const view = new DataView(out.buffer)
+    out.set(base.subarray(0, ftypEnd), 0)
+    out.set(moovCopy, ftypEnd)
+    out.set(base.subarray(mdatOffset, mdatEnd), newMdatOffset)
+    view.setUint32(newMdatOffset, targetSize - newMdatOffset, false)
+    return out
+  }
+
+  it('skips the tail probe when a faststart moov fits inside the head window', async () => {
+    const bytes = makeHeadMoovMp4(1 << 20)
+    const source = new RecordedSource(bytes)
+    const signal = new AbortController().signal
+    const preview = await Mp4RangePreview.open(source, signal)
+
+    expect(source.ranges).toEqual([
+      { start: 0n, end: BigInt(VIDEO_EDGE_METADATA_BYTES) },
+    ])
+    expect((await preview.segmentAt(0, signal)).keyframeSeconds).toBe(0)
+  })
+
+  it('fetches only the uncovered suffix without probing tail when faststart moov exceeds head', async () => {
+    const moovTarget = 300 * 1024
+    const bytes = makeHeadMoovMp4(1 << 20, moovTarget - moovSize)
+    const source = new RecordedSource(bytes)
+    const signal = new AbortController().signal
+    const preview = await Mp4RangePreview.open(source, signal)
+
+    expect(source.ranges).toEqual([
+      { start: 0n, end: BigInt(VIDEO_EDGE_METADATA_BYTES) },
+      { start: BigInt(VIDEO_EDGE_METADATA_BYTES), end: BigInt(ftypEnd + moovTarget) },
+    ])
+    expect((await preview.segmentAt(0, signal)).keyframeSeconds).toBe(0)
+  })
+
+  it.each([
+    ['compact tail moov', 0],
+    ['128 KiB tail moov', 128 * 1024 - moovSize],
+  ] as const)('lazily probes and reuses the tail window for %s without a duplicate read', async (_label, pad) => {
+    const bytes = makeTailMoovMp4(1 << 20, pad)
+    const source = new RecordedSource(bytes)
+    const signal = new AbortController().signal
+    const preview = await Mp4RangePreview.open(source, signal)
+
+    expect(source.ranges).toEqual([
+      { start: 0n, end: BigInt(VIDEO_EDGE_METADATA_BYTES) },
+      { start: BigInt(bytes.byteLength - VIDEO_EDGE_METADATA_BYTES), end: BigInt(bytes.byteLength) },
+    ])
+    const segment = await preview.segmentAt(0, signal)
+    expect(segment.keyframeSeconds).toBe(0)
+    expect(segment.bytes.size).toBeGreaterThan(0)
+  })
+
+  it('reads an oversized tail moov in one contiguous range instead of probing tail first', async () => {
+    const moovTarget = 300 * 1024
+    const bytes = makeTailMoovMp4(1 << 20, moovTarget - moovSize)
+    const source = new RecordedSource(bytes)
+    const signal = new AbortController().signal
+    const preview = await Mp4RangePreview.open(source, signal)
+
+    const moovStart = BigInt(bytes.byteLength - moovTarget)
+    expect(source.ranges).toEqual([
+      { start: 0n, end: BigInt(VIDEO_EDGE_METADATA_BYTES) },
+      { start: moovStart, end: moovStart + 16n },
+      { start: moovStart, end: BigInt(bytes.byteLength) },
+    ])
+    expect((await preview.segmentAt(0, signal)).keyframeSeconds).toBe(0)
+  })
+
+  it('keeps head and tail disjoint on medium files (256..512 KiB)', async () => {
+    const size = 400 * 1024
+    const signal = new AbortController().signal
+
+    const headMoov = makeHeadMoovMp4(size, 290 * 1024 - moovSize)
+    const headSource = new RecordedSource(headMoov)
+    const headPreview = await Mp4RangePreview.open(headSource, signal)
+    expect(headSource.ranges).toEqual([
+      { start: 0n, end: BigInt(VIDEO_EDGE_METADATA_BYTES) },
+      { start: BigInt(VIDEO_EDGE_METADATA_BYTES), end: BigInt(ftypEnd + 290 * 1024) },
+    ])
+    expect((await headPreview.segmentAt(0, signal)).keyframeSeconds).toBe(0)
+
+    const tailMoov = makeTailMoovMp4(size, 100 * 1024 - moovSize)
+    const tailSource = new RecordedSource(tailMoov)
+    const tailPreview = await Mp4RangePreview.open(tailSource, signal)
+    expect(tailSource.ranges).toEqual([
+      { start: 0n, end: BigInt(VIDEO_EDGE_METADATA_BYTES) },
+      { start: BigInt(VIDEO_EDGE_METADATA_BYTES), end: BigInt(size) },
+    ])
+    expect((await tailPreview.segmentAt(0, signal)).keyframeSeconds).toBe(0)
+  })
+
+  it('splices head, an uncovered middle gap, and tail when moov straddles both edge windows', async () => {
+    const gap = 8
+    const size = 2 * VIDEO_EDGE_METADATA_BYTES + gap
+    const headOverlap = 4
+    const moovTarget = VIDEO_EDGE_METADATA_BYTES + gap + headOverlap
+    const bytes = makeTailMoovMp4(size, moovTarget - moovSize)
+    const source = new RecordedSource(bytes)
+    const signal = new AbortController().signal
+    const preview = await Mp4RangePreview.open(source, signal)
+
+    const headEnd = BigInt(VIDEO_EDGE_METADATA_BYTES)
+    const tailStart = BigInt(VIDEO_EDGE_METADATA_BYTES + gap)
+    expect(source.ranges).toEqual([
+      { start: 0n, end: headEnd },
+      { start: tailStart, end: BigInt(size) },
+      { start: headEnd, end: tailStart },
+      { start: headEnd, end: tailStart },
+    ])
+    expect((await preview.segmentAt(0, signal)).keyframeSeconds).toBe(0)
+  })
+
+  it('skips the tail probe when a box jumps straight to EOF without a moov box', async () => {
+    const bytes = new Uint8Array(1 << 20)
+    box(bytes, 0, 24, 'ftyp')
+    box(bytes, 24, bytes.byteLength - 24, 'mdat')
+    const source = new RecordedSource(bytes)
+
+    const error = await Mp4RangePreview.open(source, new AbortController().signal)
+      .catch((caught: unknown) => caught)
+    expect(error).toMatchObject({ name: 'VideoPreviewError', failure: 'no-movie-box' })
+    expect(source.ranges).toEqual([
+      { start: 0n, end: BigInt(VIDEO_EDGE_METADATA_BYTES) },
+    ])
+  })
+
+  it.each([
+    ['short head read', base, 0, -1],
+    ['over-long head read', base, 0, 1],
+    ['short gap read', makeHeadMoovMp4(1 << 20, 300 * 1024 - moovSize), 1, -1],
+  ] as const)('rejects %s instead of zero-filling or overflowing', async (_label, bytes, corruptCall, delta) => {
+    let calls = 0
+    const faultySource: PreviewRangeSource = {
+      exactSize: BigInt(bytes.byteLength),
+      async read(range) {
+        const current = calls++
+        const slice = bytes.slice(Number(range.start), Number(range.end))
+        if (current !== corruptCall) return slice
+        if (delta < 0) return slice.slice(0, Math.max(0, slice.byteLength + delta))
+        const extended = new Uint8Array(slice.byteLength + delta)
+        extended.set(slice)
+        return extended
+      },
+    }
+    await expect(Mp4RangePreview.open(faultySource, new AbortController().signal))
+      .rejects.toThrow(new VideoPreviewError('MP4 metadata range was not read exactly'))
   })
 })
