@@ -107,8 +107,12 @@ func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 			continue
 		}
 		class := classifyWindowsAdapter(adapter)
-		metrics[[2]int{int(adapter.IfIndex), 4}] = adapter.Ipv4Metric
-		metrics[[2]int{int(adapter.Ipv6IfIndex), 6}] = adapter.Ipv6Metric
+		if adapter.IfIndex != 0 {
+			metrics[[2]int{int(adapter.IfIndex), 4}] = adapter.Ipv4Metric
+		}
+		if adapter.Ipv6IfIndex != 0 {
+			metrics[[2]int{int(adapter.Ipv6IfIndex), 6}] = adapter.Ipv6Metric
+		}
 		for unicast := adapter.FirstUnicastAddress; unicast != nil; unicast = unicast.Next {
 			ip, ok := netip.AddrFromSlice(unicast.Address.IP())
 			if !ok {
@@ -215,26 +219,31 @@ func adapterClass(kind uint32, hardware bool) string {
 }
 
 func defaultRoutes(metrics map[[2]int]uint32) ([]Route, error) {
-	var routes []Route
 	var table *windows.MibIpForwardTable2
 	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &table); err != nil {
 		return nil, err
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
-	for _, row := range table.Rows() {
+	rawRows := table.Rows()
+	var rows []windowsForwardRow
+	for i := range rawRows {
+		row := &rawRows[i]
 		if row.DestinationPrefix.PrefixLength != 0 || row.ValidLifetime == 0 || row.Loopback != 0 {
 			continue
 		}
-		gateway := routeAddress(&row.NextHop)
-		family := 6
-		if gateway.Is4() {
-			family = 4
-		}
-		index := int(row.InterfaceIndex)
-		if gateway.Is6() && gateway.IsLinkLocalUnicast() {
-			gateway = gateway.WithZone(strconv.Itoa(index))
-		}
-		routes = append(routes, Route{InterfaceIndex: index, Gateway: gateway, Family: family, Metric: row.Metric + metrics[[2]int{index, family}]})
+		rows = append(rows, decodeWindowsForwardRow(row))
 	}
-	return routes, nil
+	return windowsDefaultRoutes(rows, metrics), nil
+}
+
+func decodeWindowsForwardRow(row *windows.MibIpForwardRow2) windowsForwardRow {
+	return windowsForwardRow{
+		InterfaceIndex: row.InterfaceIndex,
+		Destination:    routeAddress(&row.DestinationPrefix.Prefix),
+		PrefixLength:   row.DestinationPrefix.PrefixLength,
+		NextHop:        routeAddress(&row.NextHop),
+		ValidLifetime:  row.ValidLifetime,
+		Metric:         row.Metric,
+		Loopback:       row.Loopback,
+	}
 }

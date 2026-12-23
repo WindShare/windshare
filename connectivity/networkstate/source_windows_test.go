@@ -3,6 +3,7 @@
 package networkstate
 
 import (
+	"net/netip"
 	"testing"
 	"unsafe"
 
@@ -79,5 +80,24 @@ func TestMIBIfRow2Layout(t *testing.T) {
 	}
 	if got := unsafe.Offsetof(row.TransmitLinkSpeed); got != 1192 {
 		t.Fatalf("offsetof(TransmitLinkSpeed) = %d, want 1192", got)
+	}
+}
+
+func TestDecodeWindowsForwardRow(t *testing.T) {
+	var row windows.MibIpForwardRow2
+	row.InterfaceIndex = 7
+	row.DestinationPrefix.Prefix.Family = windows.AF_INET
+	row.DestinationPrefix.PrefixLength = 0
+	row.NextHop.Family = windows.AF_UNSPEC
+	row.ValidLifetime = 3600
+	row.Metric = 10
+
+	decoded := decodeWindowsForwardRow(&row)
+	if decoded.InterfaceIndex != 7 || decoded.Destination != netip.MustParseAddr("0.0.0.0") || decoded.NextHop.IsValid() {
+		t.Fatalf("unexpected decoded row: %+v", decoded)
+	}
+	got := windowsDefaultRoutes([]windowsForwardRow{decoded}, map[[2]int]uint32{{7, 4}: 5})
+	if len(got) != 1 || got[0].Family != 4 || got[0].Gateway.IsValid() || got[0].Metric != 15 {
+		t.Fatalf("unexpected route: %+v", got)
 	}
 }
