@@ -19,7 +19,7 @@ const NoRelayCandidates networkdirectory.BlockingReason = "no_relay_candidates"
 // started; all timing and coalescing still belong to the directory.
 func (r *Runtime) Unavailability() *networkdirectory.UnavailableError {
 	if r.community != nil {
-		if plan, err := r.buildPlan(nil, false); err == nil && len(plan.Network) > 0 {
+		if plan, err := r.defaultPlan(); err == nil && len(plan.Network) > 0 {
 			return nil
 		}
 	}
@@ -29,7 +29,7 @@ func (r *Runtime) Unavailability() *networkdirectory.UnavailableError {
 	if failure := r.directory.Unavailability(); failure != nil {
 		return failure
 	}
-	plan, err := r.buildPlan(nil, false)
+	plan, err := r.defaultPlan()
 	if err != nil || len(plan.Network) == 0 {
 		failure := unavailable(err, NoRelayCandidates)
 		failure.RetryAt = r.directory.RetryAt()

@@ -44,6 +44,7 @@ func (s Selection) DiagnosticRecord() diagnostics.Record {
 		standby = append(standby, diagnostics.Object(standbyCandidateFields(candidate)))
 	}
 	return diagnostics.New("share_network_plan", diagnostics.Fields{"generation": diagnostics.Uint(s.Decision.DirectoryGeneration), "serial": diagnostics.Uint(s.Decision.DirectorySerial),
+		"share_sequence":     diagnostics.Uint(s.Plan.Decision.ShareSequence),
 		"network_generation": diagnostics.Text(s.Decision.NetworkGeneration), "configured_only": diagnostics.Bool(s.Decision.ConfiguredOnly),
 		"cooldown_fallback": diagnostics.Bool(s.Decision.CooldownFallback), "initial_candidates": diagnostics.Array(candidates...), "standby_relays": diagnostics.Array(standby...), "filters": diagnostics.Array(filters...), "frontend": diagnostics.Text(s.Frontend),
 		"alternate_frontend": diagnostics.Text(s.AlternateFrontend), "frontend_reason": diagnostics.Text(s.Decision.FrontendReason)})
@@ -71,6 +72,7 @@ func applyPlannedCandidateFields(fields diagnostics.Fields, planned relayplan.Ca
 	}
 	switch planned.Source {
 	case relayplan.Official:
+		fields["capacity_mbps"] = diagnostics.Uint(uint64(planned.CapacityMbps))
 		if planned.Zone != "" {
 			fields["zone"] = diagnostics.Text(planned.Zone)
 		}

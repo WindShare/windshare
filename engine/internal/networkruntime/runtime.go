@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
@@ -45,6 +46,7 @@ type Runtime struct {
 	ownWatcher        bool
 	health            nodeHealth
 	selectionSeed     string
+	shareSequence     atomic.Uint64
 	mu                sync.Mutex
 	eligibilityKnown  bool
 	eligibilityPaused bool
@@ -161,11 +163,17 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 			return Selection{}, err
 		}
 	}
+	// Bootstrap can rebuild the same share several times. Allocate its
+	// sequence once, independently of the clock and readiness checks.
+	input := relayplan.Input{Configured: urls, Policy: relayplan.Policy{ConfiguredOnly: only}}
+	if !only {
+		input.ShareSequence = r.shareSequence.Add(1)
+	}
 	build := func() (relayplan.Plan, error) {
 		// Bootstrap may cross a network change. Freeze community verification,
 		// relay health and subsequent registration checks to the same observation.
 		scope.Generation = r.generation()
-		return r.planFor(urls, only, scope, allowed)
+		return r.planFor(input, scope, allowed)
 	}
 	plan, err := build()
 	if allowed {
@@ -212,26 +220,27 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	return result, nil
 }
 
-func (r *Runtime) buildPlan(configured []string, only bool) (relayplan.Plan, error) {
+func (r *Runtime) defaultPlan() (relayplan.Plan, error) {
 	settings, allowed := r.communitySettings(r.ctx)
 	front := r.frontend(settings.FrontURL).primary
-	return r.planFor(configured, only, r.scope(front), allowed)
+	return r.planFor(relayplan.Input{}, r.scope(front), allowed)
 }
 
-func (r *Runtime) planFor(configured []string, only bool, scope community.Scope, allowed bool) (relayplan.Plan, error) {
-	var peers []relayplan.Candidate
-	if allowed && !only && scope.Origin != "" {
-		peers = r.community.Candidates(scope)
+func (r *Runtime) planFor(input relayplan.Input, scope community.Scope, allowed bool) (relayplan.Plan, error) {
+	if allowed && !input.Policy.ConfiguredOnly && scope.Origin != "" {
+		input.Community = r.community.Candidates(scope)
 	}
-	var payload nodedirectory.Payload
-	if !only && r.directory != nil {
+	if !input.Policy.ConfiguredOnly && r.directory != nil {
 		if snapshot, usable := r.directory.Snapshot(); usable {
-			payload = snapshot.Payload()
+			input.Directory = snapshot.Payload()
 		}
 	}
-	generation, now := scope.Generation, r.now()
-	return relayplan.Build(relayplan.Input{Community: peers, Configured: configured, Directory: payload, NetworkGeneration: strconv.FormatUint(generation, 10), Now: now,
-		SelectionSeed: r.selectionSeed, Observations: r.health.Snapshot(generation, now), Policy: relayplan.Policy{ConfiguredOnly: only, GlobalPairCoversMainland: r.config.GlobalPairCoversMainland}})
+	input.Now = r.now()
+	input.NetworkGeneration = strconv.FormatUint(scope.Generation, 10)
+	input.SelectionSeed = r.selectionSeed
+	input.Observations = r.health.Snapshot(scope.Generation, input.Now)
+	input.Policy.GlobalPairCoversMainland = r.config.GlobalPairCoversMainland
+	return relayplan.Build(input)
 }
 
 func (r *Runtime) Accounts() *account.Service { return r.accounts }

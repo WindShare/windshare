@@ -43,14 +43,17 @@ const (
 )
 
 type Candidate struct {
-	URL              string
-	Identity         string
-	Alias            string
-	Zone             string
-	Region           string
-	Provider         string
-	Operator         string
-	history          registrationHistory
+	URL      string
+	Identity string
+	Alias    string
+	Zone     string
+	Region   string
+	Provider string
+	Operator string
+	history  registrationHistory
+	// The actual primary may differ after racing. Retain the original order
+	// across startup waves for otherwise equivalent backup candidates.
+	planRank         int
 	ObservedDuration time.Duration
 	// Signed directory sustainable capacity for official candidates; unused for community peers.
 	CapacityMbps uint32
@@ -184,10 +187,13 @@ type Policy struct {
 }
 
 type Input struct {
-	Configured        []string
-	Community         []Candidate
-	Directory         nodedirectory.Payload
-	SelectionSeed     string
+	Configured    []string
+	Community     []Candidate
+	Directory     nodedirectory.Payload
+	SelectionSeed string
+	// ShareSequence spreads cold official registrations without rotating
+	// known-good routes or the community pool on successive shares.
+	ShareSequence     uint64
 	Observations      []Observation
 	NetworkGeneration string
 	Now               time.Time
@@ -199,6 +205,7 @@ type Decision struct {
 	DirectoryGeneration uint64
 	DirectorySerial     uint64
 	NetworkGeneration   string
+	ShareSequence       uint64
 	ConfiguredOnly      bool
 	Candidates          []string
 	Filters             []Filter
@@ -223,7 +230,7 @@ func (p Plan) NetworkCandidates() []Candidate { return slices.Concat(p.Network, 
 
 func Build(input Input) (Plan, error) {
 	plan := Plan{Policy: input.Policy, Decision: Decision{DirectoryGeneration: input.Directory.Generation,
-		DirectorySerial: input.Directory.Serial, NetworkGeneration: input.NetworkGeneration, ConfiguredOnly: input.Policy.ConfiguredOnly}}
+		DirectorySerial: input.Directory.Serial, NetworkGeneration: input.NetworkGeneration, ShareSequence: input.ShareSequence, ConfiguredOnly: input.Policy.ConfiguredOnly}}
 	if len(input.Configured) > MaximumEndpoints {
 		return Plan{}, ErrConfiguration
 	}
@@ -331,7 +338,7 @@ func backupIndex(primary Candidate, candidates []Candidate, policy Policy, eligi
 		if candidate.Operator != "" && candidate.Operator != primary.Operator {
 			value += otherOperator
 		}
-		if value > score {
+		if value > score || (value == score && candidate.planRank < candidates[best].planRank) {
 			best, score = index, value
 		}
 	}

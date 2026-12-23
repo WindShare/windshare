@@ -4,6 +4,7 @@ import (
 	"hash/fnv"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 )
 
@@ -15,6 +16,7 @@ const (
 type selectionOrder struct {
 	facts      map[string]Observation
 	seedPrefix string
+	coldPrefix string
 	now        time.Time
 }
 
@@ -22,6 +24,7 @@ func newSelectionOrder(input Input) selectionOrder {
 	order := selectionOrder{facts: make(map[string]Observation), now: input.Now}
 	if input.SelectionSeed != "" {
 		order.seedPrefix = input.SelectionSeed + "|" + input.NetworkGeneration + "|"
+		order.coldPrefix = order.seedPrefix + strconv.FormatUint(input.ShareSequence, 10) + "|"
 	}
 	for _, fact := range input.Observations {
 		if fact.NetworkGeneration != input.NetworkGeneration || fact.At.After(input.Now) || input.Now.Sub(fact.At) > ObservationAge {
@@ -108,12 +111,19 @@ func (o selectionOrder) retryPriority(a, b Candidate) int {
 
 func (o selectionOrder) selectNetwork(plan *Plan, available int, ready, cooled []Candidate) {
 	sort.Slice(ready, func(i, j int) bool { return o.less(ready[i], ready[j]) })
+	o.spreadColdStarts(ready)
 	sort.Slice(cooled, func(i, j int) bool {
 		if cmp := o.retryPriority(cooled[i], cooled[j]); cmp != 0 {
 			return cmp < 0
 		}
 		return o.less(cooled[i], cooled[j])
 	})
+	for i := range ready {
+		ready[i].planRank = i
+	}
+	for i := range cooled {
+		cooled[i].planRank = len(ready) + i
+	}
 	target := min(TargetNetworkRegistrations, available)
 	var active, canaries []Candidate
 	for _, candidate := range ready {
