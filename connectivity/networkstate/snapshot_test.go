@@ -158,6 +158,19 @@ func TestSystemSourceReadOnly(t *testing.T) {
 			t.Fatalf("system snapshot leaked loopback address: %+v", entry)
 		}
 	}
+	for _, r := range state.Routes {
+		if r.InterfaceIndex <= 0 || (r.Family != 4 && r.Family != 6) {
+			t.Fatalf("system snapshot emitted invalid route: %+v", r)
+		}
+		if r.Gateway.IsValid() {
+			if r.Gateway.IsUnspecified() || r.Gateway.IsLoopback() || r.Gateway.IsMulticast() || r.Gateway.Is4In6() || r.Gateway.Is4() != (r.Family == 4) {
+				t.Fatalf("system snapshot emitted invalid route gateway: %+v", r)
+			}
+			if r.Gateway.Is6() && r.Gateway.IsLinkLocalUnicast() && r.Gateway.Zone() == "" {
+				t.Fatalf("system snapshot emitted unzoned link-local IPv6 gateway: %+v", r)
+			}
+		}
+	}
 	observer := Observer{}
 	snapshot, _ := observer.Observe(state, time.Now())
 	if snapshot.GenerationID() != 1 {

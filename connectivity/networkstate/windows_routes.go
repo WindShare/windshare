@@ -28,7 +28,7 @@ type windowsForwardRow struct {
 }
 
 func windowsDefaultRoute(row windowsForwardRow, metrics map[windowsAdapterMetricKey]uint32) (Route, bool) {
-	if row.PrefixLength != 0 || row.ValidLifetime == 0 || row.Loopback != 0 {
+	if row.InterfaceIndex == 0 || row.PrefixLength != 0 || row.ValidLifetime == 0 || row.Loopback != 0 {
 		return Route{}, false
 	}
 	dest := row.Destination

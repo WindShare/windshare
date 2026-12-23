@@ -275,10 +275,19 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 }
 
 func TestWindowsDefaultRoutesEdgeCases(t *testing.T) {
-	// Active adapter with metric 0 must be kept, while non-default, expired,
-	// and loopback-flagged rows are dropped.
-	metrics := map[windowsAdapterMetricKey]uint32{{index: 3, family: 4}: 0}
+	// Active adapter with metric 0 must be kept, while zero-index, non-default,
+	// expired, and loopback-flagged rows are dropped.
+	metrics := map[windowsAdapterMetricKey]uint32{
+		{index: 0, family: 4}: 0,
+		{index: 3, family: 4}: 0,
+	}
 	rows := []windowsForwardRow{
+		{
+			InterfaceIndex: 0,
+			Destination:    netip.MustParseAddr("0.0.0.0"),
+			NextHop:        netip.MustParseAddr("192.168.1.1"),
+			ValidLifetime:  3600,
+		},
 		{
 			InterfaceIndex: 3,
 			Destination:    netip.MustParseAddr("0.0.0.0"),
