@@ -140,7 +140,7 @@ func (s *Sender) resolve(ctx context.Context, d p.TURNDemand) p.TURNGrants {
 	if s.provider == nil {
 		return reply
 	}
-	request, prior, admitted := s.grants.prepareIssue(d)
+	request, batch, admitted := s.grants.prepareIssue(d)
 	if !admitted {
 		reply.Status = p.TURNRetryLater
 		return reply
@@ -149,7 +149,7 @@ func (s *Sender) resolve(ctx context.Context, d p.TURNDemand) p.TURNGrants {
 		request.Retries = &s.retries
 	}
 	result := s.provider.Issue(ctx, request)
-	return s.grants.publish(d, prior, result)
+	return s.grants.publish(d, batch, result)
 }
 
 var ErrUnknownGrant = errors.New("TURN grant is missing or expired")
