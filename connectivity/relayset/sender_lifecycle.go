@@ -23,6 +23,20 @@ func (senderRelayRecoveryStoppedError) Error() string { return "sender relay rec
 
 var ErrStopped = senderRelayRecoveryStoppedError{}
 
+// RouteStopError identifies a failed revocation even when its underlying cause
+// (for example a deadline) is also possible during local shutdown.
+type RouteStopError struct{ Cause error }
+
+func (e *RouteStopError) Error() string { return "stop relay route: " + e.Cause.Error() }
+func (e *RouteStopError) Unwrap() error { return e.Cause }
+
+// ConnectionCloseError belongs to the local transport owner, independently of
+// whether the relay acknowledged revocation.
+type ConnectionCloseError struct{ Cause error }
+
+func (e *ConnectionCloseError) Error() string { return "close relay connection: " + e.Cause.Error() }
+func (e *ConnectionCloseError) Unwrap() error { return e.Cause }
+
 type SenderLifecycleConfig struct {
 	HTTPClient                   *http.Client
 	Origin                       string
@@ -122,6 +136,7 @@ type SenderLifecycle struct {
 	stopping            bool
 	cleanupOnce         sync.Once
 	cleanupErr          error
+	closeErr            error // owned by recoveryMu, including rejected late dials
 	retiredCompletion   relayv2.LifecycleObservationCompletion
 	serverRetryAt       time.Time // owned by recoveryMu across callers
 	resumeNext          bool
@@ -383,14 +398,16 @@ func (lifecycle *SenderLifecycle) Cleanup(ctx context.Context) error {
 		defer lifecycle.recoveryMu.Unlock()
 		var stopErr error
 		if lifecycle.mayHaveRegistered {
-			stopErr = lifecycle.stopRoute(ctx)
+			if err := lifecycle.stopRoute(ctx); err != nil {
+				stopErr = &RouteStopError{Cause: err}
+			}
 		}
 		lifecycle.mu.Lock()
 		connection := lifecycle.connection
 		lifecycle.connection = SenderConnection{}
 		lifecycle.mu.Unlock()
-		closeErr := lifecycle.retireConnection(connection)
-		lifecycle.cleanupErr = errors.Join(stopErr, closeErr)
+		lifecycle.retireConnection(connection)
+		lifecycle.cleanupErr = errors.Join(stopErr, lifecycle.closeErr)
 	})
 	return lifecycle.cleanupErr
 }
@@ -402,8 +419,12 @@ func (lifecycle *SenderLifecycle) trackObservationConnection(connection SenderCo
 	return connection
 }
 
-func (lifecycle *SenderLifecycle) retireConnection(connection SenderConnection) error {
-	closeErr := connection.Close()
+func (lifecycle *SenderLifecycle) retireConnection(connection SenderConnection) {
+	// Recovery can retire arbitrarily many generations. Retain the first local
+	// failure without growing an unbounded chain or aborting a usable route.
+	if err := connection.Close(); err != nil && lifecycle.closeErr == nil {
+		lifecycle.closeErr = &ConnectionCloseError{Cause: err}
+	}
 	// Close can encounter a transport already retiring on another goroutine.
 	// Its Done follows the terminal observation, so never cut diagnostics early.
 	if terminal, ok := connection.endpoint.(interface{ Done() <-chan struct{} }); ok {
@@ -416,7 +437,6 @@ func (lifecycle *SenderLifecycle) retireConnection(connection SenderConnection) 
 	lifecycle.mu.Lock()
 	mergeRelayCompletion(&lifecycle.retiredCompletion, completion)
 	lifecycle.mu.Unlock()
-	return closeErr
 }
 
 func (lifecycle *SenderLifecycle) CompleteObservations() relayv2.LifecycleObservationCompletion {

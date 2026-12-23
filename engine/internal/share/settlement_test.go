@@ -7,105 +7,109 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/session/sendersession"
+	"github.com/windshare/windshare/engine/internal/task"
 )
 
-func TestShareLifecycleSettlementAcceptsOnlyBenignComponents(t *testing.T) {
-	settlement := settleShareLifecycle(
-		shareShutdownCallerInterrupted,
-		context.Canceled,
-		errors.Join(
-			fmt.Errorf("accept interrupted: %w", context.Canceled),
-			fmt.Errorf("relay lifecycle interrupted: %w", relayset.ErrStopped),
-		),
-		nil,
-	)
-	if err := settlement.Err(); err != nil {
-		t.Fatalf("benign settlement error=%v", err)
+func TestShareInterruptionRequiresEveryCauseToBeBenign(t *testing.T) {
+	ctx, stop := context.WithCancelCause(t.Context())
+	stop(task.ErrShareStopped)
+	failure := errors.New("accept failed")
+	for _, tc := range []struct {
+		name            string
+		run, late, want error
+	}{
+		{"interrupted", errors.Join(task.ErrShareStopped, fmt.Errorf("wait: %w", context.Canceled)), nil, nil},
+		{"already ended", task.ErrShareStopped, nil, nil},
+		{"stopped during join", task.ErrShareStopped, errors.Join(
+			fmt.Errorf("accept: %w", context.Canceled), fmt.Errorf("route: %w", relayset.ErrStopped)), nil},
+		{"runtime failure", failure, nil, failure},
+		{"late runtime failure", task.ErrShareStopped, failure, failure},
+		{"mixed runtime", errors.Join(context.Canceled, failure), nil, failure},
+		{"mixed during join", task.ErrShareStopped, errors.Join(relayset.ErrStopped, failure), failure},
+		{"advertised cancellation", advertisedShareCancellation{}, nil, advertisedShareCancellation{}},
+		{"advertised during join", task.ErrShareStopped, advertisedShareCancellation{}, advertisedShareCancellation{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := settleShareLifecycle(ctx, task.FailureNetwork, tc.run, shutdownResult{lateServeErr: tc.late})
+			if !got.Valid() || got.CleanupError != nil {
+				t.Fatalf("runtime fault leaked into cleanup: %+v", got)
+			}
+			if tc.want == nil {
+				if got.Outcome != task.OutcomeStopped {
+					t.Fatalf("interruption = %+v", got)
+				}
+			} else if got.Outcome != task.OutcomeFailed || got.FailureClass != task.FailureNetwork || !errors.Is(got.Err, tc.want) {
+				t.Fatalf("runtime failure lost: %+v", got)
+			}
+		})
 	}
-	if settlement.serve.outcome != shareComponentInterrupted ||
-		settlement.stop.outcome != shareComponentCompleted ||
-		settlement.decision != shareSettlementClean {
-		t.Fatalf("benign settlement=%+v", settlement)
-	}
-}
-
-func TestShareLifecycleSettlementPreservesMixedJoinedStopFailure(t *testing.T) {
-	stopFailure := errors.New("accepted terminal transport failed")
-	settlement := settleShareLifecycle(
-		shareShutdownCallerInterrupted,
-		context.Canceled,
-		context.Canceled,
-		errors.Join(context.Canceled, stopFailure),
-	)
-	if settlement.stop.outcome != shareComponentFailed || settlement.decision != shareSettlementFailed {
-		t.Fatalf("mixed stop settlement=%+v", settlement)
-	}
-	if err := settlement.Err(); !errors.Is(err, context.Canceled) || !errors.Is(err, stopFailure) {
-		t.Fatalf("mixed stop failure=%v", err)
-	}
-}
-
-func TestShareLifecycleSettlementPreservesDurableStopCancellation(t *testing.T) {
-	settlement := settleShareLifecycle(
-		shareShutdownCallerInterrupted,
-		context.Canceled,
-		context.Canceled,
-		context.Canceled,
-	)
-	if settlement.stop.outcome != shareComponentFailed || settlement.decision != shareSettlementFailed {
-		t.Fatalf("durable stop cancellation settlement=%+v", settlement)
-	}
-	if err := settlement.Err(); !errors.Is(err, context.Canceled) {
-		t.Fatalf("durable stop cancellation=%v", err)
+	for _, err := range []error{context.Canceled, relayset.ErrStopped} {
+		got := settleShareLifecycle(t.Context(), task.FailureNetwork, err, shutdownResult{})
+		if got.Outcome != task.OutcomeFailed || !errors.Is(got.Err, err) {
+			t.Fatalf("spontaneous interruption treated as caller stop: %+v", got)
+		}
 	}
 }
 
-func TestShareLifecycleSettlementKeepsAlreadyEndedRuntimeBenign(t *testing.T) {
-	settlement := settleShareLifecycle(
-		shareShutdownCallerInterrupted,
-		context.Canceled,
-		context.Canceled,
-		nil,
-	)
-	if err := settlement.Err(); err != nil {
-		t.Fatalf("already-ended runtime settlement error=%v", err)
-	}
-	if settlement.stop.outcome != shareComponentCompleted || settlement.decision != shareSettlementClean {
-		t.Fatalf("already-ended runtime settlement=%+v", settlement)
+func TestShareShutdownDistinguishesRevocationFromOtherTerminalFailures(t *testing.T) {
+	remote := &relayset.RouteStopError{Cause: context.Canceled}
+	closeErr := &relayset.ConnectionCloseError{Cause: context.Canceled}
+	other := errors.New("terminal transport failed")
+	for _, tc := range []struct {
+		name            string
+		terminal, local error
+		class           task.FailureClass
+		onlyStops       bool
+	}{
+		{"multiple routes", errors.Join(remote, fmt.Errorf("backup: %w", &relayset.RouteStopError{Cause: other})), nil, task.FailureNetwork, true},
+		{"wait timeout", context.DeadlineExceeded, nil, task.FailureNetwork, false},
+		{"durable cancellation", context.Canceled, nil, task.FailureNetwork, false},
+		{"unknown terminal", errors.Join(remote, other), nil, task.FailureNetwork, false},
+		{"connection close", closeErr, nil, task.FailureLocal, false},
+		{"local close wraps a stop", &relayset.ConnectionCloseError{Cause: remote}, nil, task.FailureLocal, false},
+		{"mixed endpoints", errors.Join(remote, fmt.Errorf("backup: %w", closeErr)), nil, task.FailureLocal, false},
+		{"session cleanup", errors.Join(sendersession.ErrSessionCleanup, remote), nil, task.FailureLocal, false},
+		{"source close", remote, other, task.FailureLocal, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shutdown := shutdownResult{terminalErr: tc.terminal, localErr: tc.local}
+			if shutdown.onlyRouteStopsFailed() != tc.onlyStops {
+				t.Fatalf("wrong revocation classification for %+v", shutdown)
+			}
+			for _, cause := range []error{task.ErrShareStopped, task.ErrCancelled, task.ErrApplicationClosed} {
+				ctx, stop := context.WithCancelCause(t.Context())
+				stop(cause)
+				got := settleShareLifecycle(ctx, task.FailureNone, cause, shutdown)
+				if !got.Valid() || got.Outcome != task.OutcomeFailed || got.Err != nil ||
+					got.FailureClass != tc.class || got.CleanupClass != tc.class ||
+					!errors.Is(got.CleanupError, tc.terminal) || (tc.local != nil && !errors.Is(got.CleanupError, tc.local)) {
+					t.Fatalf("stop cause %v, settlement %+v", cause, got)
+				}
+			}
+		})
 	}
 }
 
-func TestInterruptedShareSettlementRetainsServeDoneFailure(t *testing.T) {
-	serveFailure := errors.New("relay accept lifecycle failed")
-	serveErr := serveFailure
-	settlement := settleShareLifecycle(
-		shareShutdownCallerInterrupted,
-		context.Canceled,
-		serveErr,
-		nil,
-	)
-	if settlement.serve.outcome != shareComponentFailed || settlement.decision != shareSettlementFailed {
-		t.Fatalf("serve failure settlement=%+v", settlement)
+func TestShareJoinedCallerCauseCannotHideRuntimeFailure(t *testing.T) {
+	failure := errors.New("registration failed")
+	cause := errors.Join(context.Canceled, failure)
+	for _, err := range []error{cause, fmt.Errorf("wait: %w", cause)} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(err)
+		got := settleShareLifecycle(ctx, task.FailureNetwork, err, shutdownResult{})
+		if !got.Valid() || got.Outcome != task.OutcomeFailed || !errors.Is(got.Err, failure) {
+			t.Fatalf("joined caller cause hid the failure: %+v", got)
+		}
 	}
-	if err := settlement.Err(); !errors.Is(err, serveFailure) {
-		t.Fatalf("serve failure=%v", err)
-	}
-	if trigger := shareTriggerAfterServe(context.Canceled, serveFailure); trigger != shareShutdownServeEnded {
-		t.Fatalf("non-cancellation serve trigger=%s", trigger)
-	}
-	if trigger := shareTriggerAfterServe(context.Canceled, context.Canceled); trigger != shareShutdownCallerInterrupted {
-		t.Fatalf("cancellation serve trigger=%s", trigger)
-	}
-	advertised := settleShareLifecycle(
-		shareShutdownCallerInterrupted,
-		context.Canceled,
-		advertisedShareCancellation{},
-		nil,
-	)
-	if advertised.serve.outcome != shareComponentFailed || !errors.Is(advertised.Err(), context.Canceled) {
-		t.Fatalf("advertised cancellation settlement=%+v error=%v", advertised, advertised.Err())
-	}
+}
 
+func TestTerminalJoinPreservesIndependentWaitWithSameCause(t *testing.T) {
+	remote := &relayset.RouteStopError{Cause: context.DeadlineExceeded}
+	joined := joinTerminalResult(remote, context.DeadlineExceeded)
+	if !errors.Is(joined, remote) || (shutdownResult{terminalErr: joined}).onlyRouteStopsFailed() {
+		t.Fatalf("shared deadline hid an independent wait failure: %v", joined)
+	}
 }
 
 type advertisedShareCancellation struct{}

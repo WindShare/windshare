@@ -270,6 +270,7 @@ func TestSenderRelayStopWinsDialSuccessAndClosesLateConnection(t *testing.T) {
 		},
 	}
 	late := &senderRelayTestEndpoint{
+		closeErr: errors.New("late transport release failed"),
 		accept: func(context.Context) (*relayv2.Channel, error) {
 			return nil, errors.New("late relay connection was installed")
 		},
@@ -314,6 +315,12 @@ func TestSenderRelayStopWinsDialSuccessAndClosesLateConnection(t *testing.T) {
 	if installed {
 		t.Fatal("late relay connection was installed after explicit stop")
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cleanupErr := lifecycle.Cleanup(ctx)
+	if release, ok := errors.AsType[*ConnectionCloseError](cleanupErr); !ok || !errors.Is(release, late.closeErr) {
+		t.Fatalf("cleanup lost the late connection failure: %v", cleanupErr)
+	}
 }
 
 func TestSenderRelayDefaultRecoveryDependenciesHonorContext(t *testing.T) {
@@ -355,8 +362,11 @@ func TestSenderRelayCleanupKeepsDefaultDependenciesAndClosesOnce(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	firstErr := lifecycle.Cleanup(canceled)
-	if !errors.Is(firstErr, context.Canceled) {
+	if stop, ok := errors.AsType[*RouteStopError](firstErr); !ok || !errors.Is(stop.Cause, context.Canceled) {
 		t.Fatalf("Cleanup error = %v, want canceled STOP", firstErr)
+	}
+	if _, ok := errors.AsType[*ConnectionCloseError](firstErr); ok {
+		t.Fatalf("remote failure attributed to connection close: %v", firstErr)
 	}
 	secondErr := lifecycle.Cleanup(context.Background())
 	if !errors.Is(secondErr, context.Canceled) {
@@ -374,10 +384,32 @@ func TestSenderRelayCleanupKeepsDefaultDependenciesAndClosesOnce(t *testing.T) {
 	}
 }
 
+func TestSenderCleanupPreservesBothRouteStopAndTransportClose(t *testing.T) {
+	closeFailure := errors.New("transport release failed")
+	initial := &senderRelayTestEndpoint{closeErr: closeFailure}
+	lifecycle := newSenderRelayTestLifecycle(t, initial, nil, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, wait := range []context.Context{ctx, t.Context()} {
+		err := lifecycle.Cleanup(wait)
+		stop, stopped := errors.AsType[*RouteStopError](err)
+		release, closed := errors.AsType[*ConnectionCloseError](err)
+		if !stopped || !closed || !errors.Is(stop, context.Canceled) || errors.Is(stop, closeFailure) ||
+			!errors.Is(release, closeFailure) || errors.Is(release, context.Canceled) ||
+			!errors.Is(err, closeFailure) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("cleanup lost failure provenance: %v", err)
+		}
+	}
+	if initial.closeCalls.Load() != 1 {
+		t.Fatal("repeated cleanup closed the transport again")
+	}
+}
+
 type senderRelayTestEndpoint struct {
 	accept      func(context.Context) (*relayv2.Channel, error)
 	acceptCalls atomic.Int32
 	closeCalls  atomic.Int32
+	closeErr    error
 }
 
 func (endpoint *senderRelayTestEndpoint) Accept(ctx context.Context) (*relayv2.Channel, error) {
@@ -387,7 +419,7 @@ func (endpoint *senderRelayTestEndpoint) Accept(ctx context.Context) (*relayv2.C
 
 func (endpoint *senderRelayTestEndpoint) Close() error {
 	endpoint.closeCalls.Add(1)
-	return nil
+	return endpoint.closeErr
 }
 
 type senderRelayTestDialer struct {

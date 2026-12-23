@@ -39,38 +39,20 @@ func Run(ctx context.Context, request Request, dependencies Dependencies) task.C
 	resourceContext, cancelResources := context.WithCancel(context.WithoutCancel(ctx))
 	active := &activeShare{dependencies: d, observations: o, cancelResources: cancelResources}
 	class, operationErr := active.run(ctx, resourceContext, request)
-	cleanupClass, cleanupErr := active.close()
-	settlement := settleShareLifecycle(shareTriggerAfterServe(context.Cause(ctx), operationErr), context.Cause(ctx), operationErr, cleanupErr)
-	runErr := settlement.serve.failure
-	cleanupErr = settlement.stop.failure
-	if cleanupErr == nil {
-		cleanupClass = task.FailureNone
-	}
-	if runErr == nil && cleanupErr != nil {
-		class = cleanupClass
-	}
-	outcome := task.OutcomeStopped
-	if runErr != nil || cleanupErr != nil {
-		outcome = task.OutcomeFailed
-	} else {
-		class = task.FailureNone
-		if task.Reason(ctx) == task.Cancelled || task.Reason(ctx) == task.ApplicationClosed {
-			outcome = task.OutcomeCancelled
-		}
-	}
+	shutdown := active.close()
+	settlement := settleShareLifecycle(ctx, class, operationErr, shutdown)
+	o.stopped(settlement, shutdown)
+	o.complete()
 	result := Result{Elapsed: max(d.Control.Now().Sub(started), 0), Ready: active.ready}
-	finishErr := runErr
-	if finishErr == nil && !active.ready {
+	finishErr := settlement.PrimaryOrCleanupError()
+	if !active.ready && settlement.Err == nil && ctx.Err() != nil {
+		// A withdrawn startup resolves Ready with the caller's reason. Wait
+		// still reports any independent teardown failure.
 		finishErr = context.Cause(ctx)
-	}
-	if finishErr == nil {
-		finishErr = cleanupErr
 	}
 	d.Controller.finish(finishErr)
 	d.Control.NotifyStateChanged()
-	return task.Completion[Result]{Value: result,
-		Outcome: outcome, FailureClass: class, Err: runErr,
-		CleanupError: cleanupErr, CleanupClass: cleanupClass}
+	return task.Completion[Result]{Value: result, Settlement: settlement}
 }
 
 type publicationAvailabilityGate struct {
@@ -277,7 +259,7 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 		return task.FailureLocal, ErrConfiguration
 	}
 	if err := ctx.Err(); err != nil {
-		return task.FailureNone, context.Cause(ctx)
+		return task.FailureNone, nil
 	}
 	// Admission belongs to the share lifetime, so callers need no presentation
 	// acknowledgement to make a returned capability usable.
@@ -291,7 +273,7 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 		})
 	}
 	if !d.Controller.publish(Ready{Capability: s.prepared.Capability(), SelectedRootSummary: s.prepared.SelectedRootSummary(), RelayEndpoint: endpoint, Registrations: registrations}) {
-		return task.FailureNone, context.Cause(ctx)
+		return task.FailureNone, nil
 	}
 	s.ready = true
 	var idleCheck <-chan time.Time
@@ -309,9 +291,8 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 	for {
 		select {
 		case <-ctx.Done():
-			return task.FailureNone, context.Cause(ctx)
+			return task.FailureNone, nil
 		case err := <-s.server.done:
-			s.server.result, s.server.received = err, true
 			return task.FailureNetwork, err
 		case <-idleCheck:
 			activity.checkIdle()
@@ -382,23 +363,18 @@ func emitRetiredRoutesDiagnostic(sink diagnostics.Sink, event string, retired []
 	}))
 }
 
-func (s *activeShare) close() (task.FailureClass, error) {
+func (s *activeShare) close() shutdownResult {
 	d, o := s.dependencies, s.observations
-	var networkError, localError error
+	var result shutdownResult
 	o.emit(Observation{Milestone: ShareStopping})
 	if s.factory != nil {
 		cleanup, cancel := d.Control.CleanupContext()
-		stopErr := stopFactoryWithin(cleanup, s.factory, stoppedMessage)
+		result.terminalErr = stopFactoryWithin(cleanup, s.factory, stoppedMessage)
 		cancel()
-		if errors.Is(stopErr, sendersession.ErrSessionCleanup) {
-			localError = errors.Join(localError, stopErr)
-		} else {
-			networkError = stopErr
-		}
 	} else if s.relays != nil {
 		s.relays.StopRecovery()
 		cleanup, cancel := d.Control.CleanupContext()
-		networkError = s.relays.Cleanup(cleanup)
+		result.terminalErr = s.relays.Cleanup(cleanup)
 		cancel()
 	}
 	if s.relays != nil {
@@ -406,38 +382,28 @@ func (s *activeShare) close() (task.FailureClass, error) {
 		// therefore does not prove the relay set's terminal worker has joined.
 		// That worker already owns a bounded cleanup context; retain its result
 		// and join its actual ownership before releasing source/key authority.
-		networkError = errors.Join(networkError, s.relays.Cleanup(context.Background()))
+		result.terminalErr = joinTerminalResult(result.terminalErr, s.relays.Cleanup(context.Background()))
 	}
 	s.cancelResources()
 	if s.networkDone != nil {
 		<-s.networkDone
 	}
 	if s.server != nil {
-		if !s.server.received {
-			s.server.result = <-s.server.done
-			settled := settleShareServe(shareShutdownCallerInterrupted, context.Canceled, s.server.result)
-			networkError = errors.Join(networkError, settled.failure)
-		}
+		// Only one of serve and shutdown consumes the accept result. A closed,
+		// drained channel means serve already owns the primary failure.
+		result.lateServeErr = <-s.server.done
 		s.server.workers.Wait()
 	}
 	s.sleep.close()
 	if s.peers != nil {
 		cleanup, cancel := d.Control.CleanupContext()
-		localError = errors.Join(localError, s.peers.Close(cleanup))
+		result.localErr = s.peers.Close(cleanup)
 		cancel()
 	}
 	if s.prepared != nil {
-		localError = errors.Join(localError, s.prepared.Close())
+		result.localErr = errors.Join(result.localErr, s.prepared.Close())
 	}
-	o.emit(Observation{Milestone: ShareStopped, Failure: errors.Join(networkError, localError)})
-	o.complete()
-	if localError != nil {
-		return task.FailureLocal, errors.Join(localError, networkError)
-	}
-	if networkError != nil {
-		return task.FailureNetwork, networkError
-	}
-	return task.FailureNone, nil
+	return result
 }
 
 func stopFactoryWithin(ctx context.Context, factory SessionFactory, message string) error {
@@ -445,21 +411,20 @@ func stopFactoryWithin(ctx context.Context, factory SessionFactory, message stri
 	if ctx.Err() != nil {
 		// Stop already force-cancels work under its own independent timeout.
 		// Joining that same worker is necessary before releasing shared keys.
-		err = errors.Join(err, factory.Stop(context.Background(), message))
+		err = joinTerminalResult(err, factory.Stop(context.Background(), message))
 	}
 	return err
 }
 
 type sessionServer struct {
-	done     chan error
-	workers  sync.WaitGroup
-	result   error
-	received bool
+	done    chan error
+	workers sync.WaitGroup
 }
 
 func startSessionServer(ctx context.Context, factory SessionFactory, relays Relays, o *observations) *sessionServer {
 	server := &sessionServer{done: make(chan error, 1)}
 	go func() {
+		defer close(server.done)
 		for {
 			channel, err := relays.Accept(ctx)
 			if err != nil {

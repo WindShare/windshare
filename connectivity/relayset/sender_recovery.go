@@ -67,7 +67,7 @@ func (lifecycle *SenderLifecycle) recoverOwned(callerContext context.Context) er
 	if err != nil {
 		return err
 	}
-	_ = lifecycle.retireConnection(old)
+	lifecycle.retireConnection(old)
 	recoveryContext, cancel := context.WithCancel(lifecycle.recoveryContext)
 	stopCallerCancellation := context.AfterFunc(callerContext, cancel)
 	defer func() { stopCallerCancellation(); cancel() }()
@@ -331,7 +331,7 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		}
 	}
 	if err != nil {
-		_ = lifecycle.retireConnection(connection)
+		lifecycle.retireConnection(connection)
 	}
 	return err
 }

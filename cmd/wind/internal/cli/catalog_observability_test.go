@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/adapters/filesystem"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayprofile"
+	"github.com/windshare/windshare/internal/diaglog"
 )
 
 func TestPrepareShareSenderEmitsSourceMilestonesWithoutSlogOrTempCatalog(t *testing.T) {
@@ -89,12 +91,8 @@ func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&slogOutput, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-	probed := make(chan struct{}, 2)
+	healthRecorded := make(chan struct{}, 1)
 	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		select {
-		case probed <- struct{}{}:
-		default:
-		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer frontend.Close()
@@ -108,6 +106,13 @@ func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
 	app := &App{
 		Stdout: &bytes.Buffer{},
 		Stderr: &bytes.Buffer{},
+		openUserTrace: func(target diaglog.Target, command string, opts diaglog.RunOptions) (runTraceRecorder, error) {
+			recorder, err := openNativeUserTrace(target, command, opts)
+			if err != nil {
+				return nil, err
+			}
+			return frontendHealthTrace{recorder, healthRecorded}, nil
+		},
 		engineConfig: engine.Config{
 			Network: &networkconfig.Config{
 				Directory: networkdirectory.Config{Network: "test", Cache: &failingDirectoryCache{err: errors.New("corrupt cache")}},
@@ -115,7 +120,13 @@ func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
 			},
 			Share: engine.ShareDependencies{
 				Relays: func(context.Context, []relayprofile.Registration) (engine.ShareRelays, error) {
-					<-probed
+					// Receiving the HEAD request does not guarantee the engine
+					// consumed its response before command shutdown cancels probes.
+					select {
+					case <-healthRecorded:
+					case <-time.After(cliShareCancellationTimeout):
+						t.Error("timed out waiting for frontend health diagnostics")
+					}
 					return nil, errors.New("stop after startup probe")
 				},
 			},
@@ -134,8 +145,11 @@ func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
 			continue
 		}
 		var rec struct {
-			Event string            `json:"event"`
-			Scope diagnostics.Scope `json:"scope"`
+			Event   string            `json:"event"`
+			Scope   diagnostics.Scope `json:"scope"`
+			Payload struct {
+				Reachable bool `json:"reachable"`
+			} `json:"payload"`
 		}
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			t.Fatal(err)
@@ -146,7 +160,7 @@ func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
 				sawDirInit = true
 			}
 		case "network_frontend_health":
-			if rec.Scope.EngineID != "" && rec.Scope.TaskID == "" {
+			if rec.Scope.EngineID != "" && rec.Scope.TaskID == "" && rec.Payload.Reachable {
 				sawFrontend = true
 			}
 		case "share_network_plan":
@@ -161,6 +175,22 @@ func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
 	if slogOutput.Len() != 0 {
 		t.Fatalf("CLI share bypassed diagnostics sink via slog: %s", slogOutput.String())
 	}
+}
+
+type frontendHealthTrace struct {
+	runTraceRecorder
+	recorded chan<- struct{}
+}
+
+func (trace frontendHealthTrace) RecordRun(record diaglog.RunRecord) bool {
+	accepted := trace.runTraceRecorder.RecordRun(record)
+	if accepted && record.Event == "network_frontend_health" {
+		select {
+		case trace.recorded <- struct{}{}:
+		default:
+		}
+	}
+	return accepted
 }
 
 type failingDirectoryCache struct {
