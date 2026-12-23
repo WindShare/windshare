@@ -138,6 +138,11 @@ func (engine *Engine) StartShare(ctx context.Context, request ShareRequest) (*Sh
 			dependencies.Relays = share.PlannedRelays(selection.Plan, observeFallback)
 		}
 		dependencies.Control = control
+		if engine.config.Network != nil {
+			dependencies.SetRefreshDemand = func(active bool) {
+				engine.setTaskRefreshDemand(control.ID, active)
+			}
+		}
 		execution.Diagnostics = control.Diagnostics
 		return share.Run(ctx, execution, dependencies)
 	})

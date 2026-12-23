@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/windshare/windshare/engine/relayprofile"
 
@@ -262,7 +263,13 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 		return task.FailureLocal, ErrConfiguration
 	}
 	s.sleep = newSleepGuard(d.SleepInhibitor, d.Control.Diagnostics)
-	s.factory, err = s.prepared.NewRuntimeFactory(o.runtimeConfig(s.relays, s.peers, s.sleep))
+	config := o.runtimeConfig(s.relays, s.peers, s.sleep)
+	var activity *shareActivity
+	if d.SetRefreshDemand != nil {
+		activity = &shareActivity{now: d.Control.Now, setDemand: d.SetRefreshDemand, diagnostics: d.Control.Diagnostics}
+		config.AccessActivity = activity
+	}
+	s.factory, err = s.prepared.NewRuntimeFactory(config)
 	if err != nil {
 		return task.FailureLocal, err
 	}
@@ -287,6 +294,11 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 		return task.FailureNone, context.Cause(ctx)
 	}
 	s.ready = true
+	var idleCheck <-chan time.Time
+	if activity != nil {
+		idleCheck = activity.published()
+		defer activity.stop()
+	}
 	o.emit(Observation{Milestone: ShareReady})
 	d.Control.NotifyStateChanged()
 	// Optional warming follows readiness and retains its own bounded background
@@ -294,12 +306,16 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 	if ctx.Err() == nil {
 		s.prepared.StartRootPrefetch()
 	}
-	select {
-	case <-ctx.Done():
-		return task.FailureNone, context.Cause(ctx)
-	case err := <-s.server.done:
-		s.server.result, s.server.received = err, true
-		return task.FailureNetwork, err
+	for {
+		select {
+		case <-ctx.Done():
+			return task.FailureNone, context.Cause(ctx)
+		case err := <-s.server.done:
+			s.server.result, s.server.received = err, true
+			return task.FailureNetwork, err
+		case <-idleCheck:
+			activity.checkIdle()
+		}
 	}
 }
 

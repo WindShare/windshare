@@ -109,6 +109,7 @@ type Dependencies struct {
 	Connectivity     *nativeconnectivity.Capacity
 	ICEPool          func() icepolicy.ICEEndpointPool
 	SleepInhibitor   SleepInhibitor
+	SetRefreshDemand func(active bool)
 	Prepare          func(context.Context, liveshare.SenderConfig) (Prepared, error)
 	Relays           func(context.Context, []string, relayset.SenderFactory) (Relays, error)
 	Relay            func(relayset.SenderLifecycleConfig) (Relay, error)
