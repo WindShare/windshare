@@ -2,12 +2,30 @@ package turnsession
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	p "github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/turngrant"
 )
+
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
 
 func testCredential(id string, expiresAt time.Time) turngrant.Credential {
 	return turngrant.Credential{ServiceID: id, URLs: []string{"turn:local"}, Username: "u", Password: "p", ExpiresAt: expiresAt}
@@ -151,19 +169,7 @@ func TestAcquireAfterConcurrentRotationInstallsFreshCredentialAndClearsPending(t
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			clockMu := make(chan struct{}, 1)
-			now := time.Unix(100, 0)
-			getNow := func() time.Time {
-				clockMu <- struct{}{}
-				v := now
-				<-clockMu
-				return v
-			}
-			advance := func(d time.Duration) {
-				clockMu <- struct{}{}
-				now = now.Add(d)
-				<-clockMu
-			}
+			clock := &testClock{now: time.Unix(100, 0)}
 
 			demandBStarted := make(chan struct{})
 			resumeDemandB := make(chan struct{})
@@ -178,7 +184,7 @@ func TestAcquireAfterConcurrentRotationInstallsFreshCredentialAndClearsPending(t
 				}
 				cred, err := r.Session.Acquire(ctx, "home", func() (turngrant.Credential, error) {
 					fetches++
-					c := testCredential("home", getNow().Add(time.Minute))
+					c := testCredential("home", clock.Now().Add(time.Minute))
 					c.Password = "p" + string(rune('0'+fetches))
 					return c, nil
 				})
@@ -188,7 +194,7 @@ func TestAcquireAfterConcurrentRotationInstallsFreshCredentialAndClearsPending(t
 				return turngrant.IssueResult{Status: p.TURNOK, Credentials: []turngrant.Credential{cred}}
 			})
 
-			sender := NewSender(turngrant.Trace{}, provider, getNow)
+			sender := NewSender(turngrant.Trace{}, provider, clock.Now)
 			defer sender.Close()
 
 			demandBResult := make(chan p.TURNGrants, 1)
@@ -202,7 +208,7 @@ func TestAcquireAfterConcurrentRotationInstallsFreshCredentialAndClearsPending(t
 			if demandA.Status != p.TURNOK || len(demandA.Grants) != 1 {
 				t.Fatalf("demand A failed: %+v", demandA)
 			}
-			tc.invalidateG1(sender, demandA.Grants[0], advance)
+			tc.invalidateG1(sender, demandA.Grants[0], clock.Advance)
 
 			// Demand B now calls Acquire, fetches a brand-new credential C2, and publishes.
 			close(resumeDemandB)
@@ -221,7 +227,7 @@ func TestAcquireAfterConcurrentRotationInstallsFreshCredentialAndClearsPending(t
 			}
 
 			// After C2 expires, a subsequent demand must fetch C3 instead of replaying a leaked pending call.
-			advance(2 * time.Minute)
+			clock.Advance(2 * time.Minute)
 			demandC := sender.resolve(t.Context(), p.TURNDemand{RequestID: 3, Mode: p.TURNAll})
 			if demandC.Status != p.TURNOK || len(demandC.Grants) != 1 || demandC.Grants[0].Password != "p3" {
 				t.Fatalf("demand C failed after expiry (leaked pending call?): status=%v grants=%+v", demandC.Status, demandC.Grants)
@@ -275,19 +281,7 @@ func TestUnpublishedAcquiredCredentialDoesNotLeakPending(t *testing.T) {
 }
 
 func TestDelayedPublishOfSharedCallDoesNotClobberNewerPendingCall(t *testing.T) {
-	clockMu := make(chan struct{}, 1)
-	now := time.Unix(100, 0)
-	getNow := func() time.Time {
-		clockMu <- struct{}{}
-		v := now
-		<-clockMu
-		return v
-	}
-	advance := func(d time.Duration) {
-		clockMu <- struct{}{}
-		now = now.Add(d)
-		<-clockMu
-	}
+	clock := &testClock{now: time.Unix(100, 0)}
 
 	firstFetchDone := make(chan struct{})
 	releaseFirstPublish := make(chan struct{})
@@ -299,13 +293,13 @@ func TestDelayedPublishOfSharedCallDoesNotClobberNewerPendingCall(t *testing.T) 
 		cred, err := r.Session.Acquire(ctx, "home", func() (turngrant.Credential, error) {
 			fetches++
 			if fetches == 1 {
-				c := testCredential("home", getNow().Add(time.Minute))
+				c := testCredential("home", clock.Now().Add(time.Minute))
 				c.Password = "p1"
 				return c, nil
 			}
 			close(thirdFetchStarted)
 			<-releaseThirdFetch
-			c := testCredential("home", getNow().Add(time.Minute))
+			c := testCredential("home", clock.Now().Add(time.Minute))
 			c.Password = "p2"
 			return c, nil
 		})
@@ -321,7 +315,7 @@ func TestDelayedPublishOfSharedCallDoesNotClobberNewerPendingCall(t *testing.T) 
 		return turngrant.IssueResult{Status: p.TURNOK, Credentials: []turngrant.Credential{cred}}
 	})
 
-	sender := NewSender(turngrant.Trace{}, provider, getNow)
+	sender := NewSender(turngrant.Trace{}, provider, clock.Now)
 	defer sender.Close()
 
 	demandAResult := make(chan p.TURNGrants, 1)
@@ -337,7 +331,7 @@ func TestDelayedPublishOfSharedCallDoesNotClobberNewerPendingCall(t *testing.T) 
 	}
 
 	// G1 enters its renewal window; Demand C starts a brand-new call2.
-	advance(45 * time.Second)
+	clock.Advance(45 * time.Second)
 	demandCResult := make(chan p.TURNGrants, 1)
 	go func() {
 		demandCResult <- sender.resolve(t.Context(), p.TURNDemand{RequestID: 3, Mode: p.TURNAll})
@@ -375,5 +369,76 @@ func TestDelayedPublishOfSharedCallDoesNotClobberNewerPendingCall(t *testing.T) 
 	sender.grants.mu.Unlock()
 	if pendingAfter != nil {
 		t.Fatal("pending call2 not cleared after publish")
+	}
+}
+
+func TestCanceledJoinerFallbackDoesNotClearInFlightPendingCall(t *testing.T) {
+	now := time.Unix(100, 0)
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	fetches := 0
+
+	provider := issueFunc(func(ctx context.Context, r turngrant.IssueRequest) turngrant.IssueResult {
+		cred, err := r.Session.Acquire(ctx, "home", func() (turngrant.Credential, error) {
+			fetches++
+			close(fetchStarted)
+			<-releaseFetch
+			c := testCredential("home", now.Add(time.Minute))
+			c.Password = "p1"
+			return c, nil
+		})
+		if err != nil {
+			// Simulate a provider returning a fallback credential after a canceled join.
+			return turngrant.IssueResult{
+				Status:      p.TURNOK,
+				Credentials: []turngrant.Credential{testCredential("home", now.Add(-time.Second))},
+			}
+		}
+		return turngrant.IssueResult{Status: p.TURNOK, Credentials: []turngrant.Credential{cred}}
+	})
+
+	sender := NewSender(turngrant.Trace{}, provider, func() time.Time { return now })
+	defer sender.Close()
+
+	demandAResult := make(chan p.TURNGrants, 1)
+	go func() {
+		demandAResult <- sender.resolve(t.Context(), p.TURNDemand{RequestID: 1, Mode: p.TURNParallel})
+	}()
+	<-fetchStarted
+
+	sender.grants.mu.Lock()
+	inFlight := sender.grants.services["home"].pending
+	sender.grants.mu.Unlock()
+	if inFlight == nil {
+		t.Fatal("expected in-flight pending call")
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	demandB := sender.resolve(canceledCtx, p.TURNDemand{RequestID: 2, Mode: p.TURNAll})
+	if demandB.Status != p.TURNRetryLater {
+		t.Fatalf("demand B status = %v, want TURNRetryLater", demandB.Status)
+	}
+
+	sender.grants.mu.Lock()
+	stillInFlight := sender.grants.services["home"].pending == inFlight
+	sender.grants.mu.Unlock()
+	if !stillInFlight {
+		t.Fatal("canceled joiner fallback cleared owner's in-flight pending call")
+	}
+
+	close(releaseFetch)
+	demandA := <-demandAResult
+	if demandA.Status != p.TURNOK || len(demandA.Grants) != 1 || demandA.Grants[0].Password != "p1" {
+		t.Fatalf("demand A failed: %+v", demandA)
+	}
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1", fetches)
+	}
+	sender.grants.mu.Lock()
+	pendingAfter := sender.grants.services["home"].pending
+	sender.grants.mu.Unlock()
+	if pendingAfter != nil {
+		t.Fatal("pending call not cleared after owner published")
 	}
 }

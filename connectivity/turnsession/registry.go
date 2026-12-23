@@ -111,7 +111,10 @@ func (s *grantRegistry) publish(d p.TURNDemand, batch *issueBatch, result turngr
 	// Retire any pending call this batch started that was not consumed by install
 	// (e.g. a provider omitted it from result.Credentials or returned an invalid
 	// ServiceID) so later acquisitions never replay a stale completed call.
-	for service, call := range batch.owned {
+	for service, call := range batch.calls {
+		if call.owner != batch {
+			continue
+		}
 		if state := s.services[service]; state != nil && state.pending == call {
 			state.pending = nil
 		}
@@ -143,8 +146,6 @@ func (s *grantRegistry) prepareIssue(d p.TURNDemand) (turngrant.IssueRequest, *i
 		registry: s,
 		reusable: make(map[string]bool, len(s.services)),
 		prior:    make(map[string]p.TURNGrantID, len(s.services)),
-		calls:    make(map[string]*credentialCall),
-		owned:    make(map[string]*credentialCall),
 	}
 	for service, state := range s.services {
 		batch.prior[service] = state.latest

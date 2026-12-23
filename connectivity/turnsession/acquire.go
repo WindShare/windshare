@@ -14,17 +14,23 @@ type issueBatch struct {
 	registry *grantRegistry
 	reusable map[string]bool
 	prior    map[string]p.TURNGrantID
-	// Guarded by registry.mu: calls records any in-flight call started or joined
-	// by this batch; owned records calls started by this batch so publish can
-	// clear unconsumed pending entries without clobbering a newer call.
+	// Guarded by registry.mu: records each completed, successful call that
+	// supplied a credential to this batch. Allocated lazily on acquisition.
 	calls map[string]*credentialCall
-	owned map[string]*credentialCall
 }
 
 func (b *issueBatch) CanReuse(service string) bool { return b.reusable[service] }
 
+func (b *issueBatch) recordCall(service string, call *credentialCall) {
+	if b.calls == nil {
+		b.calls = make(map[string]*credentialCall)
+	}
+	b.calls[service] = call
+}
+
 type credentialCall struct {
 	done       chan struct{}
+	owner      *issueBatch
 	prior      p.TURNGrantID
 	credential turngrant.Credential
 	err        error
@@ -42,19 +48,21 @@ func (b *issueBatch) Acquire(ctx context.Context, service string, fetch turngran
 		return credential, nil
 	}
 	if call := state.pending; call != nil {
-		b.calls[service] = call
 		s.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return turngrant.Credential{}, ctx.Err()
 		case <-call.done:
+			if call.err == nil {
+				s.mu.Lock()
+				b.recordCall(service, call)
+				s.mu.Unlock()
+			}
 			return call.credential, call.err
 		}
 	}
-	call := &credentialCall{done: make(chan struct{}), prior: state.latest}
+	call := &credentialCall{done: make(chan struct{}), owner: b, prior: state.latest}
 	state.pending = call
-	b.calls[service] = call
-	b.owned[service] = call
 	s.mu.Unlock()
 
 	call.credential, call.err = fetch()
@@ -68,6 +76,8 @@ func (b *issueBatch) Acquire(ctx context.Context, service string, fetch turngran
 		if _, denied := errors.AsType[*turngrant.QuotaDenied](call.err); !denied {
 			state.negotiation.clearSuspicion()
 		}
+	} else {
+		b.recordCall(service, call)
 	}
 	close(call.done)
 	s.mu.Unlock()
