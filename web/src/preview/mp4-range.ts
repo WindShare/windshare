@@ -178,10 +178,10 @@ async function parseMetadata(
   const size = bigintToSafeNumber(source.exactSize, 'video file size')
   const headEnd = Math.min(size, VIDEO_EDGE_METADATA_BYTES)
   const tailStart = Math.max(0, size - VIDEO_EDGE_METADATA_BYTES)
-  const head = await source.read(byteRange(0n, BigInt(headEnd)), signal)
+  const head = await readExact(source, 0, headEnd, signal)
   const tail = tailStart === 0
     ? head
-    : await source.read(byteRange(BigInt(tailStart), BigInt(size)), signal)
+    : await readExact(source, tailStart, size, signal)
   const windows = [
     { start: 0, data: head },
     ...(tailStart === 0 ? [] : [{ start: tailStart, data: tail }]),
@@ -190,9 +190,7 @@ async function parseMetadata(
   if (moov.end - moov.start > VIDEO_METADATA_BYTES) {
     throw new VideoPreviewError('MP4 metadata exceeds the preview limit')
   }
-  const moovData = contains(windows[0]!, moov)
-    ? windows[0]!.data.slice(moov.start, moov.end)
-    : await source.read(byteRange(BigInt(moov.start), BigInt(moov.end)), signal)
+  const moovData = await bytesAt(source, windows, moov.start, moov.end, signal)
   const prefixEnd = Math.min(head.byteLength, moov.start)
   const parts: MetadataPart[] = contains(windows[0]!, moov)
     ? [{ start: 0, data: head }]
@@ -428,9 +426,39 @@ async function bytesAt(
   signal: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const wanted = { start, end }
-  const window = windows.find((candidate) => contains(candidate, wanted))
-  if (window !== undefined) return window.data.slice(start - window.start, end - window.start)
-  return source.read(byteRange(BigInt(start), BigInt(end)), signal)
+  const full = windows.find((candidate) => contains(candidate, wanted))
+  if (full !== undefined) return full.data.slice(start - full.start, end - full.start)
+  const overlapping = windows.filter((part) => part.start < end && part.start + part.data.byteLength > start)
+  if (overlapping.length === 0) return readExact(source, start, end, signal)
+  // Reuse any overlapping edge windows so already-downloaded metadata bytes are not reread.
+  const output = new Uint8Array(end - start)
+  let cursor = start
+  for (const part of overlapping) {
+    const partEnd = part.start + part.data.byteLength
+    if (partEnd <= cursor) continue
+    if (part.start > cursor) {
+      output.set(await readExact(source, cursor, part.start, signal), cursor - start)
+      cursor = part.start
+    }
+    const copyEnd = Math.min(end, partEnd)
+    output.set(part.data.subarray(cursor - part.start, copyEnd - part.start), cursor - start)
+    cursor = copyEnd
+  }
+  if (cursor < end) output.set(await readExact(source, cursor, end, signal), cursor - start)
+  return output
+}
+
+async function readExact(
+  source: PreviewRangeSource,
+  start: number,
+  end: number,
+  signal: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const data = await source.read(byteRange(BigInt(start), BigInt(end)), signal)
+  if (data.byteLength !== end - start) {
+    throw new VideoPreviewError('MP4 metadata range was not read exactly')
+  }
+  return data
 }
 
 function contains(part: MetadataPart, range: BoxLocation): boolean {
