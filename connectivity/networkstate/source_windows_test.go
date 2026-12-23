@@ -84,20 +84,60 @@ func TestMIBIfRow2Layout(t *testing.T) {
 }
 
 func TestDecodeWindowsForwardRow(t *testing.T) {
-	var row windows.MibIpForwardRow2
-	row.InterfaceIndex = 7
-	row.DestinationPrefix.Prefix.Family = windows.AF_INET
-	row.DestinationPrefix.PrefixLength = 0
-	row.NextHop.Family = windows.AF_UNSPEC
-	row.ValidLifetime = 3600
-	row.Metric = 10
+	t.Run("on-link IPv4 default with AF_UNSPEC next hop", func(t *testing.T) {
+		var row windows.MibIpForwardRow2
+		row.InterfaceIndex = 7
+		row.DestinationPrefix.Prefix.Family = windows.AF_INET
+		row.DestinationPrefix.PrefixLength = 0
+		row.NextHop.Family = windows.AF_UNSPEC
+		row.ValidLifetime = 3600
+		row.Metric = 10
 
-	decoded := decodeWindowsForwardRow(&row)
-	if decoded.InterfaceIndex != 7 || decoded.Destination != netip.MustParseAddr("0.0.0.0") || decoded.NextHop.IsValid() {
-		t.Fatalf("unexpected decoded row: %+v", decoded)
-	}
-	got := windowsDefaultRoutes([]windowsForwardRow{decoded}, map[[2]int]uint32{{7, 4}: 5})
-	if len(got) != 1 || got[0].Family != 4 || got[0].Gateway.IsValid() || got[0].Metric != 15 {
-		t.Fatalf("unexpected route: %+v", got)
-	}
+		decoded := decodeWindowsForwardRow(&row)
+		if decoded.InterfaceIndex != 7 || decoded.Destination != netip.MustParseAddr("0.0.0.0") || decoded.NextHop.IsValid() {
+			t.Fatalf("unexpected decoded row: %+v", decoded)
+		}
+		got, ok := windowsDefaultRoute(decoded, map[windowsAdapterMetricKey]uint32{{index: 7, family: 4}: 5})
+		if !ok || got.Family != 4 || got.Gateway.IsValid() || got.Metric != 15 {
+			t.Fatalf("unexpected route: %+v (ok=%v)", got, ok)
+		}
+	})
+
+	t.Run("IPv4 default with unicast gateway", func(t *testing.T) {
+		var row windows.MibIpForwardRow2
+		row.InterfaceIndex = 5
+		row.DestinationPrefix.Prefix.Family = windows.AF_INET
+		row.NextHop.Family = windows.AF_INET
+		(*windows.RawSockaddrInet4)(unsafe.Pointer(&row.NextHop)).Addr = [4]byte{192, 168, 1, 1}
+		row.ValidLifetime = 3600
+		row.Metric = 10
+
+		decoded := decodeWindowsForwardRow(&row)
+		if decoded.Destination != netip.MustParseAddr("0.0.0.0") || decoded.NextHop != netip.MustParseAddr("192.168.1.1") {
+			t.Fatalf("unexpected decoded row: %+v", decoded)
+		}
+		got, ok := windowsDefaultRoute(decoded, map[windowsAdapterMetricKey]uint32{{index: 5, family: 4}: 30})
+		if !ok || got.Family != 4 || got.Gateway != netip.MustParseAddr("192.168.1.1") || got.Metric != 40 {
+			t.Fatalf("unexpected route: %+v (ok=%v)", got, ok)
+		}
+	})
+
+	t.Run("IPv6 default with link-local gateway", func(t *testing.T) {
+		var row windows.MibIpForwardRow2
+		row.InterfaceIndex = 9
+		row.DestinationPrefix.Prefix.Family = windows.AF_INET6
+		row.NextHop.Family = windows.AF_INET6
+		(*windows.RawSockaddrInet6)(unsafe.Pointer(&row.NextHop)).Addr = netip.MustParseAddr("fe80::1").As16()
+		row.ValidLifetime = 3600
+		row.Metric = 256
+
+		decoded := decodeWindowsForwardRow(&row)
+		if decoded.Destination != netip.MustParseAddr("::") || decoded.NextHop != netip.MustParseAddr("fe80::1") {
+			t.Fatalf("unexpected decoded row: %+v", decoded)
+		}
+		got, ok := windowsDefaultRoute(decoded, map[windowsAdapterMetricKey]uint32{{index: 9, family: 6}: 30})
+		if !ok || got.Family != 6 || got.Gateway != netip.MustParseAddr("fe80::1%9") || got.Metric != 286 {
+			t.Fatalf("unexpected route: %+v (ok=%v)", got, ok)
+		}
+	})
 }

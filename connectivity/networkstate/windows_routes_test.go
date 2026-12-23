@@ -8,9 +8,19 @@ import (
 	"time"
 )
 
+func collectWindowsDefaultRoutes(rows []windowsForwardRow, metrics map[windowsAdapterMetricKey]uint32) []Route {
+	var routes []Route
+	for _, row := range rows {
+		if route, ok := windowsDefaultRoute(row, metrics); ok {
+			routes = append(routes, route)
+		}
+	}
+	return routes
+}
+
 func TestWindowsDefaultRoutes(t *testing.T) {
 	t.Run("on-link IPv4 default with AF_UNSPEC next hop keeps IPv4 family", func(t *testing.T) {
-		metrics := map[[2]int]uint32{{7, 4}: 5}
+		metrics := map[windowsAdapterMetricKey]uint32{{index: 7, family: 4}: 5}
 		rows := []windowsForwardRow{
 			{
 				InterfaceIndex: 7,
@@ -21,7 +31,7 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 				Metric:         0,
 			},
 		}
-		got := windowsDefaultRoutes(rows, metrics)
+		got := collectWindowsDefaultRoutes(rows, metrics)
 		want := []Route{{InterfaceIndex: 7, Family: 4, Metric: 5}}
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
@@ -29,7 +39,10 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 	})
 
 	t.Run("on-link unspecified gateways normalize to invalid addr", func(t *testing.T) {
-		metrics := map[[2]int]uint32{{7, 4}: 5, {7, 6}: 10}
+		metrics := map[windowsAdapterMetricKey]uint32{
+			{index: 7, family: 4}: 5,
+			{index: 7, family: 6}: 10,
+		}
 		rows := []windowsForwardRow{
 			{
 				InterfaceIndex: 7,
@@ -46,7 +59,7 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 				Metric:         2,
 			},
 		}
-		got := windowsDefaultRoutes(rows, metrics)
+		got := collectWindowsDefaultRoutes(rows, metrics)
 		want := []Route{
 			{InterfaceIndex: 7, Family: 4, Metric: 6},
 			{InterfaceIndex: 7, Family: 6, Metric: 12},
@@ -58,7 +71,7 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 
 	t.Run("inactive or loopback adapters are filtered out", func(t *testing.T) {
 		// Only Wi-Fi (index 5) is active; disconnected Ethernet (index 2) and loopback (index 1) are absent.
-		metrics := map[[2]int]uint32{{5, 4}: 35}
+		metrics := map[windowsAdapterMetricKey]uint32{{index: 5, family: 4}: 35}
 		rows := []windowsForwardRow{
 			{
 				InterfaceIndex: 2,
@@ -75,7 +88,7 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 				Metric:         10,
 			},
 		}
-		got := windowsDefaultRoutes(rows, metrics)
+		got := collectWindowsDefaultRoutes(rows, metrics)
 		want := []Route{{
 			InterfaceIndex: 5,
 			Gateway:        netip.MustParseAddr("192.168.1.1"),
@@ -88,7 +101,10 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 	})
 
 	t.Run("loopback multicast and mismatched-family gateways are rejected", func(t *testing.T) {
-		metrics := map[[2]int]uint32{{5, 4}: 20, {5, 6}: 20}
+		metrics := map[windowsAdapterMetricKey]uint32{
+			{index: 5, family: 4}: 20,
+			{index: 5, family: 6}: 20,
+		}
 		rows := []windowsForwardRow{
 			{
 				InterfaceIndex: 5,
@@ -122,6 +138,12 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 			},
 			{
 				InterfaceIndex: 5,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				NextHop:        netip.MustParseAddr("::ffff:192.0.2.1"),
+				ValidLifetime:  3600,
+			},
+			{
+				InterfaceIndex: 5,
 				Destination:    netip.MustParseAddr("::"),
 				NextHop:        netip.MustParseAddr("::ffff:192.0.2.1"),
 				ValidLifetime:  3600,
@@ -139,13 +161,13 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 				ValidLifetime:  3600,
 			},
 		}
-		if got := windowsDefaultRoutes(rows, metrics); len(got) != 0 {
+		if got := collectWindowsDefaultRoutes(rows, metrics); len(got) != 0 {
 			t.Fatalf("got %+v, want empty", got)
 		}
 	})
 
 	t.Run("link-local IPv6 gateway zone and saturating metric addition", func(t *testing.T) {
-		metrics := map[[2]int]uint32{{9, 6}: 50}
+		metrics := map[windowsAdapterMetricKey]uint32{{index: 9, family: 6}: 50}
 		rows := []windowsForwardRow{
 			{
 				InterfaceIndex: 9,
@@ -155,7 +177,7 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 				Metric:         math.MaxUint32 - 5,
 			},
 		}
-		got := windowsDefaultRoutes(rows, metrics)
+		got := collectWindowsDefaultRoutes(rows, metrics)
 		want := []Route{{
 			InterfaceIndex: 9,
 			Gateway:        netip.MustParseAddr("fe80::1%9"),
@@ -167,9 +189,35 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 		}
 	})
 
+	t.Run("IPv4 link-local gateway is preserved", func(t *testing.T) {
+		metrics := map[windowsAdapterMetricKey]uint32{{index: 8, family: 4}: 10}
+		rows := []windowsForwardRow{
+			{
+				InterfaceIndex: 8,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				NextHop:        netip.MustParseAddr("169.254.1.1"),
+				ValidLifetime:  3600,
+				Metric:         5,
+			},
+		}
+		got := collectWindowsDefaultRoutes(rows, metrics)
+		want := []Route{{
+			InterfaceIndex: 8,
+			Gateway:        netip.MustParseAddr("169.254.1.1"),
+			Family:         4,
+			Metric:         15,
+		}}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
 	t.Run("observer snapshot and egress view reflect filtered Windows routes", func(t *testing.T) {
 		now := time.Unix(1_700_000_000, 0)
-		metrics := map[[2]int]uint32{{5, 4}: 35, {7, 4}: 5}
+		metrics := map[windowsAdapterMetricKey]uint32{
+			{index: 5, family: 4}: 35,
+			{index: 7, family: 4}: 5,
+		}
 		rows := []windowsForwardRow{
 			// Disconnected Ethernet (index 2) not in active metrics.
 			{
@@ -204,7 +252,7 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 				// Global IPv6 on index 7 with NO IPv6 default route.
 				{IP: netip.MustParseAddr("2001:db8::7"), InterfaceIndex: 7, InterfaceName: "WireGuard", Class: ClassVPN},
 			},
-			Routes: windowsDefaultRoutes(rows, metrics),
+			Routes: collectWindowsDefaultRoutes(rows, metrics),
 		}, now)
 		if !changed {
 			t.Fatal("expected initial snapshot")
@@ -229,7 +277,7 @@ func TestWindowsDefaultRoutes(t *testing.T) {
 func TestWindowsDefaultRoutesEdgeCases(t *testing.T) {
 	// Active adapter with metric 0 must be kept, while non-default, expired,
 	// and loopback-flagged rows are dropped.
-	metrics := map[[2]int]uint32{{3, 4}: 0}
+	metrics := map[windowsAdapterMetricKey]uint32{{index: 3, family: 4}: 0}
 	rows := []windowsForwardRow{
 		{
 			InterfaceIndex: 3,
@@ -259,7 +307,7 @@ func TestWindowsDefaultRoutesEdgeCases(t *testing.T) {
 			Metric:         12,
 		},
 	}
-	got := windowsDefaultRoutes(rows, metrics)
+	got := collectWindowsDefaultRoutes(rows, metrics)
 	want := []Route{{
 		InterfaceIndex: 3,
 		Gateway:        netip.MustParseAddr("192.168.1.1"),
