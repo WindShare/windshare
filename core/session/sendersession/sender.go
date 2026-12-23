@@ -102,11 +102,19 @@ func (function InitialLaneIDSourceFunc) NextInitialLaneID() (uint32, error) {
 	return function()
 }
 
+// AccessActivity includes the first directory view served entirely by the
+// handshake. An omitted or undelivered preload does not constitute a read.
+type AccessActivity interface {
+	contentflow.RequestActivity
+	RootPreloaded()
+}
+
 type FactoryConfig struct {
 	ShareInstance           catalog.ShareInstance
 	SessionAuthKey          []byte
 	SenderPrivateKey        ed25519.PrivateKey
 	RootCatalogPreload      RootCatalogPreloadState
+	AccessActivity          AccessActivity
 	Catalog                 CatalogFactory
 	Content                 ContentFactory
 	Peers                   PeerHandlerFactory
@@ -128,6 +136,7 @@ type Factory struct {
 	authKey              []byte
 	privateKey           ed25519.PrivateKey
 	rootCatalogPreload   RootCatalogPreloadState
+	accessActivity       AccessActivity
 	catalog              CatalogFactory
 	content              ContentFactory
 	peers                PeerHandlerFactory
@@ -187,6 +196,7 @@ func NewFactory(config FactoryConfig) (*Factory, error) {
 		share: config.ShareInstance, authKey: append([]byte(nil), config.SessionAuthKey...),
 		privateKey:         append(ed25519.PrivateKey(nil), config.SenderPrivateKey...),
 		rootCatalogPreload: config.RootCatalogPreload,
+		accessActivity:     config.AccessActivity,
 		catalog:            config.Catalog, content: config.Content, peers: config.Peers, replay: config.ReplayGuard,
 		random: sessioncore.NewLockedReader(config.Random), laneIDs: config.InitialLaneIDs,
 		operationLimits: config.OperationLimits, routerLimits: config.RouterLimits, now: config.Now,
@@ -346,7 +356,7 @@ func (factory *Factory) acceptClient(
 		}
 	}()
 	contentHandler, err := contentflow.NewSenderHandler(contentflow.SenderHandlerConfig{
-		Service: contentService, Outbound: outbound,
+		Service: contentService, Outbound: outbound, RequestActivity: factory.accessActivity,
 		DecisionTracer: contentflow.SenderDecisionTraceFunc(func(decision contentflow.SenderDecisionTrace) {
 			if wire.TracingEnabled() {
 				wire.Observe(sessionobs.NewSenderContentDecision(wire.ObservationContext(decision.OperationID, decision.RequestKind), decision, session.LaneIdentity{}, false))
@@ -356,7 +366,7 @@ func (factory *Factory) acceptClient(
 	if err != nil {
 		return nil, err
 	}
-	catalogHandler := newCatalogHandler(catalogService, outbound)
+	catalogHandler := newCatalogHandler(catalogService, outbound, factory.accessActivity)
 	laneHandler := newLaneGrantHandler(laneRegistry, outbound, factory.random)
 	sender := &Runtime{
 		core: wire, lifecycle: wire, outbound: outbound, lanesRegistry: laneRegistry,
@@ -449,6 +459,9 @@ func (factory *Factory) completeSenderHandshake(
 	if err := channel.Send(ctx, framechannel.Frame(server.Encoded())); err != nil {
 		keys.Destroy()
 		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)
+	}
+	if server.RootPreloadCiphertextLen() > 0 && factory.accessActivity != nil {
+		factory.accessActivity.RootPreloaded()
 	}
 	factory.observeHandshakeRootPreload(
 		keys.ProtocolSessionID(),

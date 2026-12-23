@@ -15,6 +15,7 @@ import (
 type catalogHandler struct {
 	service  *catalogflow.AddressedSenderService
 	outbound *sessioncore.Responses
+	activity contentflow.RequestActivity
 	queue    chan catalogOperation
 	workers  chan struct{}
 
@@ -29,9 +30,9 @@ type catalogOperation struct {
 	message protocolsession.Message
 }
 
-func newCatalogHandler(service *catalogflow.AddressedSenderService, outbound *sessioncore.Responses) *catalogHandler {
+func newCatalogHandler(service *catalogflow.AddressedSenderService, outbound *sessioncore.Responses, activity contentflow.RequestActivity) *catalogHandler {
 	return &catalogHandler{
-		service: service, outbound: outbound, queue: make(chan catalogOperation, 256),
+		service: service, outbound: outbound, activity: activity, queue: make(chan catalogOperation, 256),
 		workers: make(chan struct{}, catalogflow.MaxConcurrentDirectoryLoads),
 		active:  make(map[protocolsession.OperationID]context.CancelFunc),
 	}
@@ -157,6 +158,13 @@ func (handler *catalogHandler) serve(
 	request, err := catalogflow.DecodeListRequest(body)
 	if err != nil {
 		return err
+	}
+	if ctx.Err() != nil || !op.IsActive() {
+		return context.Canceled
+	}
+	if handler.activity != nil {
+		handler.activity.BeginRequest()
+		defer handler.activity.EndRequest()
 	}
 	payload, err := handler.service.Serve(ctx, request, handler.progressObserver(op))
 	if err != nil {

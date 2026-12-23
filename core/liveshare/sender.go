@@ -58,6 +58,7 @@ type RuntimeFactoryConfig struct {
 	TerminalConnectivity    sendersession.TerminalConnectivity
 	PeerHandlers            sendersession.PeerHandlerFactory
 	TransferActivity        contentflow.TransferActivity
+	AccessActivity          sendersession.AccessActivity
 	TerminalSendObserver    sessionobs.SenderTerminalSendObserver
 	SessionTerminalObserver sessionobs.SenderSessionTerminalObserver
 	ProtocolObservations    observationstream.Producer[sessionobs.ProtocolObservation]
@@ -533,6 +534,7 @@ func (sender *PreparedSender) NewRuntimeFactory(config RuntimeFactoryConfig) (*s
 		ShareInstance: sender.descriptor.ShareInstance(), SessionAuthKey: sender.sessionAuthKey,
 		SenderPrivateKey: sender.privateKey, RootCatalogPreload: sender.rootCatalogPreload,
 		Catalog: sender.catalogAccess, Content: contentFactory,
+		AccessActivity:          config.AccessActivity,
 		Peers:                   config.PeerHandlers,
 		TerminalSendObserver:    config.TerminalSendObserver,
 		SessionTerminalObserver: config.SessionTerminalObserver,

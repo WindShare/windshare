@@ -52,7 +52,7 @@ func TestCatalogHandlerCancelsOperationContextOnNormalCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := newCatalogHandler(service, &sessioncore.Responses{})
+	handler := newCatalogHandler(service, &sessioncore.Responses{}, nil)
 	runCtx, stopRun := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- handler.Run(runCtx) }()
@@ -203,7 +203,7 @@ func TestSenderQueuesSuppressCanceledGenerationBeforeWorkPublication(t *testing.
 	catalogRequest := operationMessageForTest(
 		t, protocolsession.MessageListChildren, operationID, []byte{1},
 	)
-	catalogHandler := newCatalogHandler(nil, &sessioncore.Responses{})
+	catalogHandler := newCatalogHandler(nil, &sessioncore.Responses{}, nil)
 	if err := catalogHandler.HandleMessage(context.Background(), canceledSenderOperation(t, catalogRequest), catalogRequest); err != nil {
 		t.Fatalf("catalog stale request: %v", err)
 	}

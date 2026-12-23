@@ -19,7 +19,7 @@ import (
 
 func TestRuntimeCleanCloseDrainsFullServiceQueue(t *testing.T) {
 	runtime, _ := newUnstartedRuntime(t, protocolsession.RoleSender)
-	handler := newCatalogHandler(nil, &sessioncore.Responses{})
+	handler := newCatalogHandler(nil, &sessioncore.Responses{}, nil)
 	for range cap(handler.queue) {
 		// Zero generations model work already invalidated by the same terminal
 		// transition; Run must suppress it without touching the closed service.
@@ -61,7 +61,7 @@ func TestServiceHandlersEnforceBoundedQueuesAndSharedDirectoryFailureSchema(t *t
 	laneBody, _ := protocolsession.EncodeLaneAttachRequest(0)
 	laneRequest, _ := protocolsession.NewMessage(protocolsession.MessageLaneAttach, &operationID, laneBody)
 
-	catalogHandler := newCatalogHandler(nil, &sessioncore.Responses{})
+	catalogHandler := newCatalogHandler(nil, &sessioncore.Responses{}, nil)
 	if err := catalogHandler.HandleMessage(context.Background(), protocolsession.Operation{}, terminal); !errors.Is(err, contentflow.ErrUnexpectedMessage) {
 		t.Fatalf("catalog wrong-kind error = %v", err)
 	}

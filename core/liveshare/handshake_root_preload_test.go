@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -18,6 +19,12 @@ import (
 	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
+
+type preloadCounter struct{ sent atomic.Int32 }
+
+func (*preloadCounter) BeginRequest()    {}
+func (*preloadCounter) EndRequest()      {}
+func (p *preloadCounter) RootPreloaded() { p.sent.Add(1) }
 
 func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(t *testing.T) {
 	t.Run("single_folder_preloads_synthetic_root", func(t *testing.T) {
@@ -52,7 +59,10 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		}
 		t.Cleanup(receiver.Close)
 
-		senderFactory, err := sender.NewRuntimeFactory(testRuntimeFactoryConfig(&testTerminalConnectivity{}))
+		access := &preloadCounter{}
+		rtConfig := testRuntimeFactoryConfig(&testTerminalConnectivity{})
+		rtConfig.AccessActivity = access
+		senderFactory, err := sender.NewRuntimeFactory(rtConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,6 +91,9 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		page, ok := receiverRT.PreloadedRootPage()
 		if !ok {
 			t.Fatal("single-folder share did not preload synthetic root in ServerHello")
+		}
+		if access.sent.Load() != 1 {
+			t.Fatal("delivered root preload did not count as a single visit")
 		}
 		entries := page.Entries()
 		if len(entries) != 1 || entries[0].Name() != "photos" {
@@ -127,6 +140,8 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 			t.Fatal(err)
 		}
 		rtConfig := testRuntimeFactoryConfig(&testTerminalConnectivity{})
+		access := &preloadCounter{}
+		rtConfig.AccessActivity = access
 		rtConfig.ProtocolObservations = senderProd
 		senderFactory, err := sender.NewRuntimeFactory(rtConfig)
 		if err != nil {
@@ -156,6 +171,9 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 
 		if _, ok := receiverRT.PreloadedRootPage(); ok {
 			t.Fatal("multi-page synthetic root unexpectedly attached a handshake preload")
+		}
+		if access.sent.Load() != 0 {
+			t.Fatal("omitted root preload counted as a visit")
 		}
 		_ = senderProd.Complete()
 		var observedMultiPage bool

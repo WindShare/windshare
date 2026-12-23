@@ -28,12 +28,20 @@ type SemanticOutbound interface {
 	SendOperationError(ctx context.Context, op protocolsession.Operation, failure OperationFailure) error
 }
 
+// RequestActivity brackets decoded receiver reads, including response delivery.
+// Implementations are shared across concurrent sessions and must not wait on I/O.
+type RequestActivity interface {
+	BeginRequest()
+	EndRequest()
+}
+
 type SenderHandlerConfig struct {
-	Service        *SenderService
-	Outbound       SemanticOutbound
-	QueueDepth     int
-	Workers        int
-	DecisionTracer SenderDecisionTracer
+	Service         *SenderService
+	Outbound        SemanticOutbound
+	RequestActivity RequestActivity
+	QueueDepth      int
+	Workers         int
+	DecisionTracer  SenderDecisionTracer
 }
 
 type queuedOperation struct {
@@ -44,6 +52,7 @@ type queuedOperation struct {
 type SenderHandler struct {
 	service        *SenderService
 	outbound       SemanticOutbound
+	activity       RequestActivity
 	queue          chan queuedOperation
 	workers        chan struct{}
 	decisionTracer SenderDecisionTracer
@@ -81,7 +90,7 @@ func NewSenderHandler(config SenderHandlerConfig) (*SenderHandler, error) {
 		return nil, errors.New("content sender handler capacities must be positive")
 	}
 	return &SenderHandler{
-		service: config.Service, outbound: config.Outbound,
+		service: config.Service, outbound: config.Outbound, activity: config.RequestActivity,
 		queue: make(chan queuedOperation, config.QueueDepth), workers: make(chan struct{}, config.Workers),
 		decisionTracer: config.DecisionTracer,
 		active:         make(map[protocolsession.OperationID]context.CancelFunc),
@@ -228,6 +237,13 @@ func (h *SenderHandler) processOpen(ctx context.Context, op protocolsession.Oper
 	if err != nil {
 		return err
 	}
+	if ctx.Err() != nil || !op.IsActive() {
+		return context.Canceled
+	}
+	if h.activity != nil {
+		h.activity.BeginRequest()
+		defer h.activity.EndRequest()
+	}
 	results, err := h.service.Open(ctx, request)
 	if err != nil {
 		return wrapServiceError("open revisions", err)
@@ -289,6 +305,13 @@ func (h *SenderHandler) processBlocks(ctx context.Context, op protocolsession.Op
 	request, err := DecodeBlockRequest(body)
 	if err != nil {
 		return err
+	}
+	if ctx.Err() != nil || !op.IsActive() {
+		return context.Canceled
+	}
+	if h.activity != nil {
+		h.activity.BeginRequest()
+		defer h.activity.EndRequest()
 	}
 	count, err := h.service.ServeBlocks(ctx, operationID, request, func(sendContext context.Context, message protocolsession.Message) error {
 		if sendErr := h.outbound.SendFragment(sendContext, op, message); sendErr != nil {
