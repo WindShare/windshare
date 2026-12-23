@@ -30,6 +30,7 @@ const (
 	Cancelled
 	ShareStopped
 	ApplicationClosed
+	ShareIdleExpired
 )
 
 var (
@@ -37,6 +38,7 @@ var (
 	ErrUserCancelled     = fmt.Errorf("%w by user", context.Canceled)
 	ErrShareStopped      = errors.New("share explicitly stopped")
 	ErrApplicationClosed = errors.New("application closed")
+	ErrShareIdleExpired  = errors.New("share expired after inactivity")
 )
 
 func (reason StopReason) cause() error {
@@ -45,6 +47,8 @@ func (reason StopReason) cause() error {
 		return ErrCancelled
 	case ShareStopped:
 		return ErrShareStopped
+	case ShareIdleExpired:
+		return ErrShareIdleExpired
 	case ApplicationClosed:
 		return ErrApplicationClosed
 	default:
@@ -56,6 +60,8 @@ func Reason(ctx context.Context) StopReason {
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, ErrShareStopped):
 		return ShareStopped
+	case errors.Is(cause, ErrShareIdleExpired):
+		return ShareIdleExpired
 	case errors.Is(cause, ErrApplicationClosed):
 		return ApplicationClosed
 	case cause != nil:
@@ -152,6 +158,9 @@ type Control struct {
 	CleanupContext func() (context.Context, context.CancelFunc)
 	Emit           func(Event) bool
 	StateChanged   func()
+	// Runner-initiated stops compete with caller cancellation and shutdown
+	// for the same first accepted reason.
+	Stop func(StopReason)
 }
 
 // NotifyStateChanged follows publication of queryable workflow state. It is

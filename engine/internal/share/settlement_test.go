@@ -62,8 +62,10 @@ func TestShareShutdownDistinguishesRevocationFromOtherTerminalFailures(t *testin
 		class           task.FailureClass
 		onlyStops       bool
 	}{
+		{"one route", remote, nil, task.FailureNetwork, true},
 		{"multiple routes", errors.Join(remote, fmt.Errorf("backup: %w", &relayset.RouteStopError{Cause: other})), nil, task.FailureNetwork, true},
 		{"wait timeout", context.DeadlineExceeded, nil, task.FailureNetwork, false},
+		{"wait and route", errors.Join(context.DeadlineExceeded, remote), nil, task.FailureNetwork, false},
 		{"durable cancellation", context.Canceled, nil, task.FailureNetwork, false},
 		{"unknown terminal", errors.Join(remote, other), nil, task.FailureNetwork, false},
 		{"connection close", closeErr, nil, task.FailureLocal, false},
@@ -77,17 +79,39 @@ func TestShareShutdownDistinguishesRevocationFromOtherTerminalFailures(t *testin
 			if shutdown.onlyRouteStopsFailed() != tc.onlyStops {
 				t.Fatalf("wrong revocation classification for %+v", shutdown)
 			}
-			for _, cause := range []error{task.ErrShareStopped, task.ErrCancelled, task.ErrApplicationClosed} {
+			for _, cause := range []error{task.ErrShareStopped, task.ErrCancelled, task.ErrApplicationClosed, task.ErrShareIdleExpired} {
 				ctx, stop := context.WithCancelCause(t.Context())
 				stop(cause)
 				got := settleShareLifecycle(ctx, task.FailureNone, cause, shutdown)
-				if !got.Valid() || got.Outcome != task.OutcomeFailed || got.Err != nil ||
-					got.FailureClass != tc.class || got.CleanupClass != tc.class ||
+				wantOutcome, wantClass := task.OutcomeFailed, tc.class
+				if errors.Is(cause, task.ErrShareIdleExpired) && tc.onlyStops {
+					wantOutcome, wantClass = task.OutcomeStopped, task.FailureNone
+				}
+				if !got.Valid() || got.Outcome != wantOutcome || got.Err != nil ||
+					got.FailureClass != wantClass || got.CleanupClass != tc.class ||
 					!errors.Is(got.CleanupError, tc.terminal) || (tc.local != nil && !errors.Is(got.CleanupError, tc.local)) {
 					t.Fatalf("stop cause %v, settlement %+v", cause, got)
 				}
 			}
 		})
+	}
+}
+
+func TestIdleExpirationPreservesRuntimeFailureAlongsideRouteStop(t *testing.T) {
+	ctx, stop := context.WithCancelCause(t.Context())
+	stop(task.ErrShareIdleExpired)
+	remote := &relayset.RouteStopError{Cause: context.DeadlineExceeded}
+	fault := errors.New("accept failed")
+	for _, late := range []bool{false, true} {
+		runErr, shutdown := fault, shutdownResult{terminalErr: remote}
+		if late {
+			runErr, shutdown.lateServeErr = context.Canceled, fault
+		}
+		got := settleShareLifecycle(ctx, task.FailureNetwork, runErr, shutdown)
+		if !got.Valid() || got.Outcome != task.OutcomeFailed || got.FailureClass != task.FailureNetwork ||
+			!errors.Is(got.Err, fault) || !errors.Is(got.CleanupError, remote) {
+			t.Fatalf("runtime failure lost (late=%v): %+v", late, got)
+		}
 	}
 }
 

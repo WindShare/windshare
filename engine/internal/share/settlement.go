@@ -41,6 +41,10 @@ func settleShareLifecycle(ctx context.Context, class task.FailureClass, runErr e
 	switch {
 	case runErr != nil:
 		result.Outcome, result.FailureClass = task.OutcomeFailed, class
+	case reason == task.ShareIdleExpired && shutdown.onlyRouteStopsFailed():
+		// Expiration ends local service even if a relay cannot confirm STOP.
+		// Keep that failure for diagnostics without asking the user to retry.
+		result.Outcome = task.OutcomeStopped
 	case result.CleanupError != nil:
 		result.Outcome, result.FailureClass = task.OutcomeFailed, result.CleanupClass
 	case reason == task.Cancelled || reason == task.ApplicationClosed:

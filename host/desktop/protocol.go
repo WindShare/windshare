@@ -349,6 +349,7 @@ const (
 	NoStopReason      StopReason = "none"
 	Cancelled         StopReason = "cancelled"
 	ShareStopped      StopReason = "share_stopped"
+	ShareIdleExpired  StopReason = "share_idle_expired"
 	ApplicationClosed StopReason = "application_closed"
 )
 

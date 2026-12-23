@@ -1,7 +1,24 @@
 use super::{
-    CollisionMembers, Share, SiblingConflictKind, SourceOmission, SourceOmissionCause,
-    SourceOmissionReason as Reason, SourceOmissions,
+    CollisionMembers, Outcome, Share, ShareState, SiblingConflictKind, SourceOmission,
+    SourceOmissionCause, SourceOmissionReason as Reason, SourceOmissions, StopReason,
 };
+
+#[test]
+fn idle_expiration_ends_the_share_without_a_failure() {
+    let share: Share = serde_json::from_value(serde_json::json!({
+        "operation_id": "expired",
+        "state": "finished",
+        "result": { "outcome": "stopped", "stop_reason": "share_idle_expired" }
+    }))
+    .unwrap();
+    assert!(share.is_ended());
+    assert!(share.error().is_none());
+    let ShareState::Finished { result, .. } = share.state else {
+        panic!("expected a finished share");
+    };
+    assert_eq!(result.outcome, Outcome::Stopped);
+    assert_eq!(result.stop_reason, StopReason::ShareIdleExpired);
+}
 
 #[test]
 fn omission_counts_include_unlisted_entries_and_both_collision_members() {

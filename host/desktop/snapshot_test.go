@@ -123,6 +123,28 @@ func TestProjectTaskPublishesAndClearsBackupURL(t *testing.T) {
 	}
 }
 
+func TestIdleExpirationProjectsReasonWithoutPromotingCleanupToFailure(t *testing.T) {
+	remote := errors.New("relay did not confirm stop")
+	result := &engine.TaskResult[engine.ShareResult]{
+		Outcome: engine.OutcomeStopped, StopReason: engine.ShareIdleExpired,
+		CleanupClass: engine.FailureNetwork, CleanupError: remote,
+	}
+	var view Share
+	projectTaskCompletion(&view, running{}, engine.ShareSnapshot{}, result)
+	if view.State != Finished || view.Error != nil || view.Result == nil ||
+		*view.Result != (Completion{Outcome: OutcomeStopped, StopReason: "share_idle_expired"}) {
+		t.Fatalf("idle stop = %+v, result = %+v", view, view.Result)
+	}
+
+	result.Outcome, result.FailureClass = engine.OutcomeFailed, engine.FailureLocal
+	result.Err = errors.New("runtime failed")
+	projectTaskCompletion(&view, running{}, engine.ShareSnapshot{}, result)
+	if view.Error == nil || view.Result.Outcome != OutcomeFailed || view.Result.StopReason != ShareIdleExpired ||
+		view.Result.Error != result.Err.Error() || view.Result.CleanupError != remote.Error() {
+		t.Fatalf("failed idle stop = %+v, result = %+v", view, view.Result)
+	}
+}
+
 func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmissions(t *testing.T) {
 	// 1. Startup cloud placeholder error preserves Failure.Code and exposes EngineCode + SourcePath.
 	cloudErr := &catalog.SelectionError{

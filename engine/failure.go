@@ -370,7 +370,8 @@ func classifyNetworkStdlibError(cause error) (Failure, bool) {
 func classifySentinelError(cause error) (Failure, bool) {
 	switch {
 	case errors.Is(cause, context.Canceled), errors.Is(cause, task.ErrCancelled),
-		errors.Is(cause, task.ErrApplicationClosed), errors.Is(cause, task.ErrShareStopped):
+		errors.Is(cause, task.ErrApplicationClosed), errors.Is(cause, task.ErrShareStopped),
+		errors.Is(cause, task.ErrShareIdleExpired):
 		return Failure{Code: FailureCanceled}, true
 	case errors.Is(cause, context.DeadlineExceeded):
 		return Failure{Code: FailureDeadline}, true

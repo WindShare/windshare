@@ -304,6 +304,8 @@ func reasonName(value engine.StopReason) StopReason {
 		return Cancelled
 	case engine.ShareStopped:
 		return ShareStopped
+	case engine.ShareIdleExpired:
+		return ShareIdleExpired
 	case engine.ApplicationClosed:
 		return ApplicationClosed
 	default:

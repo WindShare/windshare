@@ -72,7 +72,7 @@ func Start[T any](parent context.Context, config Config[T]) (*Task[T], error) {
 	})
 	control := Control{
 		ID: config.ID, Now: config.Now, Random: config.Random, Emit: current.emit, Diagnostics: config.Diagnostics,
-		StateChanged: current.notifyChanged,
+		StateChanged: current.notifyChanged, Stop: current.Stop,
 		CleanupContext: func() (context.Context, context.CancelFunc) {
 			// Cleanup keeps caller values for tracing but cannot inherit a deadline
 			// or cancellation that caused the task to stop.

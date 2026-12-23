@@ -468,6 +468,8 @@ func stopReasonName(reason task.StopReason) string {
 		return "cancelled"
 	case task.ShareStopped:
 		return "share_stopped"
+	case task.ShareIdleExpired:
+		return "share_idle_expired"
 	case task.ApplicationClosed:
 		return "application_closed"
 	default:

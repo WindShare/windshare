@@ -27,8 +27,7 @@ impl Share {
         matches!(self.state, ShareState::Sharing { .. })
     }
 
-    /// True once the user's stop or cancel has taken effect (either tearing down
-    /// remote relays in the background or fully settled).
+    /// A share ends when shutdown starts, even while relay cleanup is pending.
     pub const fn is_ended(&self) -> bool {
         matches!(
             self.state,
@@ -201,6 +200,7 @@ pub enum StopReason {
     None,
     Cancelled,
     ShareStopped,
+    ShareIdleExpired,
     ApplicationClosed,
 }
 

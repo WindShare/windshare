@@ -60,7 +60,7 @@ func TestWaitAndObservationDetachmentDoNotCancelExecution(t *testing.T) {
 }
 
 func TestStopCausesAndCleanupAreIndependent(t *testing.T) {
-	for _, reason := range []StopReason{Cancelled, ShareStopped, ApplicationClosed} {
+	for _, reason := range []StopReason{Cancelled, ShareStopped, ShareIdleExpired, ApplicationClosed} {
 		t.Run(reason.cause().Error(), func(t *testing.T) {
 			observed := make(chan StopReason, 1)
 			cleaning := make(chan bool, 1)
@@ -68,6 +68,7 @@ func TestStopCausesAndCleanupAreIndependent(t *testing.T) {
 			cleanupErr := errors.New("cleanup failed")
 			current, err := Start(context.Background(), testConfig(func(ctx context.Context, control Control) Completion[int] {
 				<-ctx.Done()
+				control.Stop(ShareIdleExpired)
 				observed <- Reason(ctx)
 				cleanup, cancel := control.CleanupContext()
 				defer cancel()

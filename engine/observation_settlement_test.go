@@ -61,6 +61,45 @@ func TestDiagnosticFailuresPreserveSuccessfulApplicationSettlement(t *testing.T)
 	}
 }
 
+func TestWorkflowIdleStopPreservesReasonThroughShutdownAndDiagnostics(t *testing.T) {
+	application := newTestEngine(t, Config{ObservationCapacity: 4})
+	stopped, release := make(chan struct{}), make(chan struct{})
+	current, err := startWorkflow(application, t.Context(), "share", diagnostics.Sink{},
+		func(ctx context.Context, control task.Control) task.Completion[ShareResult] {
+			control.Stop(task.ShareIdleExpired)
+			close(stopped)
+			<-release
+			if task.Reason(ctx) != task.ShareIdleExpired || !errors.Is(context.Cause(ctx), task.ErrShareIdleExpired) {
+				t.Errorf("runner stop cause = %v", context.Cause(ctx))
+			}
+			return task.Completion[ShareResult]{Outcome: task.OutcomeStopped}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-stopped
+	share := &ShareTask{Task: current}
+	share.StopShare()
+	share.StopForShutdown()
+	close(release)
+	result, err := current.Wait(t.Context())
+	if err != nil || result.StopReason != ShareIdleExpired || result.Outcome != OutcomeStopped {
+		t.Fatalf("result = %+v, err = %v", result, err)
+	}
+	if f, ok := DescribeFailure(task.ErrShareIdleExpired); !ok || f.Code != FailureCanceled {
+		t.Fatalf("stop cause classified as %+v", f)
+	}
+	for _, stage := range []string{"task_started", "task_stopping", "task_settled"} {
+		event, ok := (<-current.Observations()).Event.(TaskLifecycle)
+		if !ok || event.Stage != stage || event.Failure != nil {
+			t.Fatalf("expected %s, got %+v", stage, event)
+		}
+		if stage != "task_started" && event.DiagnosticRecord().Payload().Get("stop_reason").Text() != "share_idle_expired" {
+			t.Fatalf("missing idle stop reason: %+v", event)
+		}
+	}
+}
+
 func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) {
 	localCleanup := context.DeadlineExceeded
 	networkErr := receive.ErrSessionUnavailable

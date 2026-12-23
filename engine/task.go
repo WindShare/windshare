@@ -37,6 +37,7 @@ const (
 	NoStop            = task.NoStop
 	Cancelled         = task.Cancelled
 	ShareStopped      = task.ShareStopped
+	ShareIdleExpired  = task.ShareIdleExpired
 	ApplicationClosed = task.ApplicationClosed
 
 	OutcomeSuccess   = task.OutcomeSuccess
