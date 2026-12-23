@@ -5,7 +5,7 @@ import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { DirectoryRevision, LoadInterval, FleetSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
-import { FleetEgress, MissingMetric } from './metrics'
+import { FleetEgress, MissingMetric, SenderUsage } from './metrics'
 import { RelayUsage } from './relay-usage'
 import { RelayActivity } from './relay-activity'
 import { DirectoryBadges, DirectoryExpiry, ServiceActivity } from './service'
@@ -51,14 +51,15 @@ export function FleetOverview({ summary, snapshot, head }: {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { directory, activity, account_count, node_page } = snapshot
-  const { enabled, fresh, load, intervals, versionCount, relays } = summary
+  const { enabled, fresh, load, senderSlots, intervals, versionCount, relays } = summary
   const reportingRelays = load?.reportingRelays ?? 0
   const complete = node_page.next_cursor === null
   const expiry = directory.expiring_certificates
   const missing = <MissingMetric label={t.noRelayData} />
   const metrics: { icon: IconName; label: string; title?: string; value: ReactNode }[] = [
     { icon: 'server', label: t.healthyHeartbeats, title: t.heartbeatScope,
-      value: enabled ? <>{fresh.toLocaleString(locale)} <span className="heartbeat-total">/ {enabled.toLocaleString(locale)}</span></> : '—' },
+      value: enabled ? <>{fresh.toLocaleString(locale)} <span className="metric-total">/ {enabled.toLocaleString(locale)}</span></> : '—' },
+    { icon: 'access', label: t.senderSlots, title: t.senderScope, value: <SenderUsage slots={senderSlots} /> },
     { icon: 'network', label: t.activeRelaySessions, value: load ? load.sessions.toLocaleString(locale) : missing },
     { icon: 'globe', label: t.relayEgress, title: t.egressScope, value: <FleetEgress bps={intervals?.bps} /> },
     { icon: 'book', label: t.residentRecords, title: t.residentScope, value: load ? load.residentShares.toLocaleString(locale) : missing },
@@ -75,6 +76,7 @@ export function FleetOverview({ summary, snapshot, head }: {
       {!complete && <Badge tone="info">{t.loadedOnly}</Badge>}
       {complete && node_page.entries.length > 0 && !relays && <Badge>{t.noRelays}</Badge>}
       {reportingRelays < relays && <Badge>{t.relayCoverage(reportingRelays, relays)}</Badge>}
+      {senderSlots && senderSlots.reportingRelays < reportingRelays && <Badge>{t.senderCoverage(senderSlots.reportingRelays, relays)}</Badge>}
       {intervals && intervals.sampledRelays < reportingRelays && <Badge>{t.egressCoverage(intervals.sampledRelays, relays)}</Badge>}
       {versionCount > 1 && <Badge tone="info">{complete ? t.multipleVersions(versionCount) : t.multipleLoadedVersions(versionCount)}</Badge>}
       <DirectoryExpiry directory={directory} />

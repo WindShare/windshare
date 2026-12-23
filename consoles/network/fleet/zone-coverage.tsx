@@ -2,7 +2,7 @@ import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { AdmissionCounts, FleetSummary } from './health'
-import { FleetEgress, MissingMetric } from './metrics'
+import { FleetEgress, MissingMetric, SenderUsage } from './metrics'
 
 function AdmissionRatio({ counts }: { counts: AdmissionCounts }) {
   const { locale } = useLocale()
@@ -22,7 +22,7 @@ export function ZoneCoverage({ zones, complete }: { zones: FleetSummary['zones']
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const rows = zones.filter(zone => zone.relays > 0)
-  const columns = [t.zone, t.activeAdmissions, t.canaryAdmissions, t.zoneSessions, t.zoneEgress, t.zoneRefusals]
+  const columns = [t.zone, t.activeAdmissions, t.canaryAdmissions, t.senderSlots, t.zoneSessions, t.zoneEgress, t.zoneRefusals]
   return <details className="fleet-breakdown zone-coverage">
     <summary>
       <span className="breakdown-title"><strong>{t.primaryAdmissions}</strong></span>
@@ -39,11 +39,15 @@ export function ZoneCoverage({ zones, complete }: { zones: FleetSummary['zones']
     <div className="breakdown-body">
       <table className="breakdown-table zone-table" aria-label={t.primaryAdmissions}>
         <thead><tr>{columns.map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
-        <tbody>{rows.map(({ zone, primary, canary, relays, load, intervals }) =>
+        <tbody>{rows.map(({ zone, primary, canary, relays, load, senderSlots, intervals }) =>
           <tr key={zone}>
             <th scope="row">{t.zones[zone]}</th>
             <td><AdmissionRatio counts={primary} /></td>
             <td><AdmissionRatio counts={canary} /></td>
+            <td>
+              <SenderUsage slots={senderSlots} />
+              <SampleCoverage count={senderSlots?.reportingRelays} total={relays} />
+            </td>
             <td>
               {load ? load.sessions.toLocaleString(locale) : <MissingMetric label={t.noRelayData} />}
               <SampleCoverage count={load?.reportingRelays} total={relays} />

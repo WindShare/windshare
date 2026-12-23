@@ -8,7 +8,7 @@ import type { Fleet } from './fleet/use-fleet'
 import type { NodeView } from './fleet/use-node'
 import { FleetControls } from './fleet/operations'
 import { DirectoryBadges } from './fleet/service'
-import { MissingMetric, NodeEgress } from './fleet/metrics'
+import { MissingMetric, NodeEgress, SenderUsage } from './fleet/metrics'
 import { useAction } from '../ui/activity'
 import { message } from '../ui/locale'
 import { useCopy } from '../ui/use-locale'
@@ -26,15 +26,18 @@ type BadgeTone = 'neutral' | 'good' | 'warning' | 'info'
 const SHORT_COMMIT_LENGTH = 8
 const STATE_TONES = { canary: 'info', active: 'good', draining: 'warning', disabled: 'neutral' } as const
 
+function poolLimits(pool: PoolLoad, anonymous: boolean, t: typeof networkCopy.en) {
+  const limits = [t.standardLimit(pool.standard_limit)]
+  if (anonymous && pool.anonymous_limit < pool.standard_limit) limits.push(t.anonymousLimit(pool.anonymous_limit))
+  return limits
+}
+
 function ConnectionPool({ label, pool, anonymous, pressured, extra }: {
   label: string; pool: PoolLoad; anonymous: boolean; pressured: boolean; extra?: string
 }) {
   const t = useCopy(networkCopy)
   const usage = `${pool.in_use} / ${pool.limit}`
-  const showAnonymous = anonymous && pool.anonymous_limit < pool.standard_limit
-  const thresholds = showAnonymous
-    ? `${t.anonymousLimit(pool.anonymous_limit)} · ${t.standardLimit(pool.standard_limit)}`
-    : t.standardLimit(pool.standard_limit)
+  const thresholds = poolLimits(pool, anonymous, t).join(' · ')
   // Expand global thresholds only under live pool pressure: cumulative or
   // per-source refusals can appear at low occupancy, while hover still exposes them.
   return <><dt>{label}</dt><dd title={thresholds}>
@@ -117,16 +120,22 @@ function Latest({ report, issues, children }: { report: LoadReport | null; issue
 
 function NodeTable({ rows, directoryFor }: { rows: FleetSummary['rows']; directoryFor: (id: string) => DirectoryRevision }) {
   const t = useCopy(networkCopy)
+  const columns = [t.nodeDetails, t.savedRelayPolicy, t.senderSlots, t.averageEgress, t.lastReport, t.directory, t.version]
   return <div className="table-wrap panel" role="region" aria-labelledby="node-heading" tabIndex={0}>
     <table className="nodes-table"><caption className="sr-only">{t.nodeTable}</caption>
-      <thead><tr>{[t.nodeDetails, t.savedRelayPolicy, t.averageEgress, t.lastReport, t.directory, t.version].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
-      <tbody>{rows.map(({ node, listed, currentReport, egress, issues }) => {
+      <thead><tr>{columns.map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
+      <tbody>{rows.map(({ node, listed, currentReport, senderPool, limitedPools, egress, issues }) => {
         const id = node.spec.node_key
         return <tr key={id}>
           <th scope="row"><a className="node-link" href={'#node/' + id}>
             <span className="row-icon"><Icon name="server" size={19} /></span>
             <span>{node.spec.alias}<small>{t.zones[node.spec.zone]} · <code>{id.slice(0, 8)}</code></small></span></a></th>
           <td data-label={t.savedRelayPolicy}><div><RelayPolicyCell node={node} /></div></td>
+          <td data-label={t.senderSlots}><div>
+            <SenderUsage slots={senderPool} />
+            {senderPool && poolLimits(senderPool, node.anonymous && limitedPools.includes('senders'), t)
+              .map(limit => <small key={limit}>{limit}</small>)}
+          </div></td>
           <td data-label={t.averageEgress}><NodeEgress egress={egress} /></td>
           <td data-label={t.lastReport}><div><Latest report={node.report} issues={issues}>
             {currentReport && servesRelay(node) && <small>{t.sessions(currentReport.load.active_sessions)} · {t.relayed} <Bytes value={currentReport.load.forwarded_bytes} /></small>}

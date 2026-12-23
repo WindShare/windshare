@@ -56,6 +56,39 @@ test('unknown relay load is distinct from a reported zero', () => {
   assert.deepEqual(summarizeNodes([idle], []).load, { reportingRelays: 1, sessions: 0, residentShares: 0 })
 })
 
+test('sender slots distinguish missing pools from idle listeners and need no interval', () => {
+  const load = { connections: { ...connections, senders: { ...pool, in_use: 0 } } }
+  const summary = summarizeNodes([
+    node({ zone: 'cn', bps: 0 }),
+    node({ load }),
+    node({ load, stale: true }),
+    node({ load, state: 'disabled' }),
+    node({ load, roles: ['stun'] }),
+    node({ load: null }),
+  ], [])
+  assert.equal(summarizeNodes([node()], []).senderSlots, null)
+  assert.equal(summary.load.reportingRelays, 2)
+  assert.deepEqual(summary.rows.map(row => row.senderPool), [null, load.connections.senders, null, null, null, null])
+  assert.deepEqual(summary.senderSlots, { reportingRelays: 1, in_use: 0, limit: 20 })
+  assert.equal(summary.zones[0].senderSlots, null)
+  assert.deepEqual(summary.zones[1].senderSlots, summary.senderSlots)
+})
+
+test('sender totals include reserves and existing connections across zones without pooling admission thresholds', () => {
+  const busy = { ...pool, in_use: 400, limit: 512, standard_limit: 448, anonymous_limit: 384 }
+  const load = { connections: { ...connections, senders: busy } }
+  const summary = summarizeNodes([
+    node({ zone: 'cn', anonymous: false, load }),
+    node({ state: 'draining', load: { connections } }),
+    node({ state: 'canary', roles: ['relay', 'stun'], load }),
+  ], [])
+  assert.deepEqual(summary.rows[0].issues, [])
+  assert.deepEqual(summary.rows[2].limitedPools, ['senders'])
+  assert.deepEqual(summary.zones[0].senderSlots, { reportingRelays: 1, in_use: 400, limit: 512 })
+  assert.deepEqual(summary.zones[1].senderSlots, { reportingRelays: 2, in_use: 401, limit: 532 })
+  assert.deepEqual(summary.senderSlots, { reportingRelays: 3, in_use: 801, limit: 1044 })
+})
+
 test('bandwidth has its own coverage and only includes fresh relay samples', () => {
   const summary = summarizeNodes([
     node({ bps: 186_000_000, roles: ['relay', 'stun'] }),

@@ -1,10 +1,19 @@
 import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import { BITS_PER_MEGABIT, type RelayEgress } from './health'
+import { BITS_PER_MEGABIT, type RelayEgress, type SenderSlots } from './health'
 import { fleetRate, formatRate } from './egress'
 
 export function MissingMetric({ label }: { label: string }) {
   return <span title={label}><span aria-hidden="true">—</span><span className="sr-only">{label}</span></span>
+}
+
+export function SenderUsage({ slots }: { slots: SenderSlots | null }) {
+  const { locale } = useLocale()
+  const t = networkCopy[locale]
+  if (!slots) return <MissingMetric label={t.noSenderData} />
+  return <span className="sender-usage" title={t.senderScope}>
+    {slots.in_use.toLocaleString(locale)} <span className="metric-total">/ {slots.limit.toLocaleString(locale)}</span>
+  </span>
 }
 
 export function FleetEgress({ bps }: { bps?: number }) {

@@ -30,6 +30,7 @@ export type RelayEgress = { bps: number; capacityMbps: number; utilization: numb
 type Health = {
   currentReport: LoadReport | null
   policySynced: boolean
+  senderPool: PoolLoad | null
   interval: LoadInterval | null
   egress: RelayEgress | null
   issues: NodeIssue[]
@@ -55,7 +56,7 @@ export function policyConfirmed(node: NodeDetails): boolean {
 
 export function nodeHealth(node: NodeDetails): Health {
   // Only the authority can judge heartbeat freshness on its receipt clock.
-  const inactive = { currentReport: null, policySynced: false, interval: null, egress: null, limitedPools: [] }
+  const inactive = { currentReport: null, policySynced: false, senderPool: null, interval: null, egress: null, limitedPools: [] }
   if (node.state === 'disabled') return { ...inactive, issues: [] }
   if (!node.report) return { ...inactive, issues: ['awaitingReport'] }
   if (node.report_stale) return { ...inactive, issues: ['heartbeatOverdue'] }
@@ -64,13 +65,15 @@ export function nodeHealth(node: NodeDetails): Health {
   const relay = servesRelay(node)
   const interval = relay ? node.report.interval ?? null : null
   const egress = interval && relayEgress(node, interval.average_egress_bps)
-  const limitedPools = relay && load.connections ? findLimitedPools(load.connections, node.anonymous) : []
+  const connections = relay ? load.connections : undefined
+  const senderPool = connections?.senders ?? null
+  const limitedPools = connections ? findLimitedPools(connections, node.anonymous) : []
   const issues: NodeIssue[] = []
   if (limitedPools.length) issues.push('connectionPressure')
   if (interval && interval.admission_refusals > 0) issues.push('recentRefusals')
   const policySynced = policyConfirmed(node)
   if (!policySynced) issues.push('policySyncPending')
-  return { currentReport: node.report, policySynced, interval, egress, issues, limitedPools }
+  return { currentReport: node.report, policySynced, senderPool, interval, egress, issues, limitedPools }
 }
 
 function runningVersionKey(build: NodeBuild): string {
@@ -78,24 +81,36 @@ function runningVersionKey(build: NodeBuild): string {
   return `${build.commit}:${build.dirty ? 'dirty' : 'clean'}`
 }
 
+export type SenderSlots = Pick<PoolLoad, 'in_use' | 'limit'>
+
 type RelayTotals = {
   relays: number
   load: { reportingRelays: number; sessions: number; residentShares: number } | null
+  senderSlots: (SenderSlots & { reportingRelays: number }) | null
   intervals: { sampledRelays: number; bps: number; refusals: number } | null
 }
 
 function relayTotals(): RelayTotals {
-  return { relays: 0, load: null, intervals: null }
+  return { relays: 0, load: null, senderSlots: null, intervals: null }
 }
 
 // Existing sessions can outlive both a drain and a directory change.
-function addTraffic(totals: RelayTotals, { currentReport, interval }: Health) {
+function addTraffic(totals: RelayTotals, { currentReport, senderPool, interval }: Health) {
   totals.relays++
   if (!currentReport) return
   const load = totals.load ??= { reportingRelays: 0, sessions: 0, residentShares: 0 }
   load.reportingRelays++
   load.sessions += currentReport.load.active_sessions
   load.residentShares += currentReport.load.resident_shares
+
+  // The listener may start after the first heartbeat. Only observed pools
+  // contribute capacity, and admission thresholds apply to individual nodes.
+  if (senderPool) {
+    const slots = totals.senderSlots ??= { reportingRelays: 0, in_use: 0, limit: 0 }
+    slots.reportingRelays++
+    slots.in_use += senderPool.in_use
+    slots.limit += senderPool.limit
+  }
 
   // A first heartbeat has current sessions but no baseline for either delta.
   if (!interval) return

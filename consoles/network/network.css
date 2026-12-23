@@ -18,10 +18,15 @@
 .node-overview dd small { display: block; margin-top: .5rem; font-size: .84rem; font-weight: 500; }
 .fleet-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: .22rem 1rem; }
 .view > .fleet-meta { margin-top: .7rem; }
-.fleet-overview { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-.fleet-overview > div { align-content: end; padding-inline: clamp(.8rem, 1.4vw, 1.25rem); }
-.fleet-overview dd { overflow-wrap: anywhere; }
-.heartbeat-total { font-size: .7em; color: var(--muted); }
+.fleet-overview { grid-template-columns: 1fr 1.25fr repeat(4, 1fr); row-gap: 1rem; }
+.fleet-overview > div {
+  grid-row: span 2; grid-template-rows: subgrid; row-gap: 0;
+  min-width: 0; padding-inline: clamp(.8rem, 1.2vw, 1rem);
+}
+.fleet-overview dd { overflow-wrap: anywhere; padding: 0; margin-top: .25rem; font-size: 1.75rem; }
+.metric-total { display: inline-block; max-width: 100%; color: var(--muted); }
+.fleet-overview .metric-total { font-size: .7em; }
+.sender-usage { font-variant-numeric: tabular-nums; }
 .fleet-breakdown {
   --inset: clamp(.8rem, 1.6vw, 1.25rem);
   font-size: .84rem; font-variant-numeric: tabular-nums;
@@ -74,8 +79,8 @@
   .activity-table td:nth-child(2) { text-align: end; }
   .activity-table td[data-empty="true"] { display: none; }
   .activity-table td::before { content: attr(data-label); margin-inline-end: .35rem; color: var(--muted); font-weight: 400; }
-  /* Transpose the zone heading and five metrics so narrow screens can share the labels. */
-  .zone-table { display: grid; grid-auto-flow: column; grid-template-rows: repeat(6, auto); grid-auto-columns: minmax(0, 1fr); }
+  /* Transpose the zone metrics so narrow screens can share the labels. */
+  .zone-table { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, auto); grid-auto-columns: minmax(0, 1fr); }
   .zone-table :is(thead, tbody, tr) { display: contents; }
   .zone-table :is(th, td) { padding: .3rem .2rem; font-size: .79rem; border: 0; text-align: end; }
   .zone-table thead th { position: static; background: none; text-align: start; font-weight: 450; }
@@ -109,6 +114,8 @@
 table { width: 100%; border-spacing: 0; text-align: start; font-size: .9rem; }
 th, td { padding: 1.08rem 1.25rem; text-align: start; vertical-align: middle; }
 .nodes-table th, .nodes-table td { padding: 1rem clamp(.55rem, 1.2cqw, .95rem); }
+.nodes-table :is(small, .version-inline) code { white-space: nowrap; }
+.nodes-table .node-egress > span { display: inline-block; }
 thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-muted); color: var(--muted); font-size: .79rem; font-weight: 580; }
 tbody tr + tr > * { border-top: 1px solid var(--line); }
 tbody th { max-width: 18rem; font-weight: 610; overflow-wrap: anywhere; }
@@ -155,6 +162,13 @@ fieldset legend { font-size: 1.15rem; font-weight: 610; margin-bottom: 1rem; pad
 .identity-list code { overflow-wrap: anywhere; }
 .identity-list button { font-size: .83rem; }
 .usage-days { max-height: 17rem; overflow: auto; border-top: 1px solid var(--line); font-size: .87rem; }
+@container (52rem < width <= 66rem) {
+  .nodes-table :is(th, td) { padding-inline: .45rem; }
+  .node-link .row-icon { display: none; }
+  .nodes-table .badge { padding-inline: .4rem; gap: .25rem; }
+  .nodes-table .node-egress svg { width: 3.5rem; }
+  .nodes-table .node-egress { min-width: 7.25rem; }
+}
 @container (max-width: 52rem) {
   .nodes-table, .nodes-table tbody, .nodes-table tbody tr, .nodes-table tbody th { display: block; }
   .nodes-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -177,15 +191,14 @@ fieldset legend { font-size: 1.15rem; font-weight: 610; margin-bottom: 1rem; pad
 }
 @media (max-width: 73rem) {
   .fleet-overview .metric-icon { display: none; }
-  .fleet-overview dd { padding: 0; margin-top: .25rem; font-size: 1.75rem; }
+}
+@media (48rem < width <= 64rem) {
+  .fleet-overview { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .fleet-overview > :nth-child(3n+1) { border-inline-start: 0; }
 }
 @media (max-width: 48rem) {
-  .fleet-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 1rem; }
-  .fleet-overview > :nth-child(3), .fleet-overview > :nth-child(4) { border-inline-start: 0; }
-  .fleet-overview > :nth-child(3) {
-    grid-column: 1/-1; order: 1; display: flex; gap: .8rem; align-items: baseline;
-    border-top: 1px solid var(--line); padding-top: .55rem;
-  }
+  .fleet-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fleet-overview > :nth-child(odd) { border-inline-start: 0; }
   .node-filters:lang(en) { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); }
   .node-filters button { min-height: 2.75rem; font-size: .8rem; padding-inline: .45rem; gap: .35rem; text-align: start; }
 }
