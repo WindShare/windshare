@@ -110,7 +110,9 @@ export class ReceiverController {
       },
       onCatalogScanProgress: (joined, progress) => this.#browse.catalogScanProgress(joined, progress),
       onProtocolGeneration: joined => {
-        if (!this.#joins.isJoining) this.#beginSelectionProjection(joined)
+        if (!this.#joins.isJoining && joined === this.#joined && this.#draftScope.directory !== undefined) {
+          this.#receive.retryFailedOffers()
+        }
       },
     })
     this.#snapshot = this.#applyReceiveSnapshot(initialReceiverSnapshot())

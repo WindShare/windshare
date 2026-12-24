@@ -129,7 +129,7 @@ export class ReceiveCoordinator {
       ...(options.outputTrace === undefined ? {} : { outputTrace: options.outputTrace }),
       isDisposed: () => this.#disposed,
       onStateChange: () => this.#publishWithCurrentOffers(),
-      onRecovered: () => this.#handleCapabilitiesRecovered(),
+      onRecovered: () => this.retryFailedOffers(),
     })
     this.#inventory = new RetainedTaskInventory({
       storage: this.#storage,
@@ -305,6 +305,12 @@ export class ReceiveCoordinator {
     this.#publish()
 
     void this.#computeOffers(joined, frozen, key, epoch, abort.signal)
+  }
+
+  // A new transport generation preserves both the selection and pending catalog
+  // reads. Re-inspecting a settled selection would count as another user visit.
+  retryFailedOffers(): void {
+    if (this.#offers?.kind === 'retry-required') this.retryOffers()
   }
 
   retryOffers(): void {
@@ -566,12 +572,6 @@ export class ReceiveCoordinator {
       this.#publish()
       if (!isAbortError(error)) this.#reportError(error)
     }
-  }
-
-  #handleCapabilitiesRecovered(): void {
-    if (this.#disposed || this.#offers?.kind !== 'retry-required') return
-    const joined = this.#options.currentJoinedShare()
-    if (joined !== undefined) this.refreshOffers(joined)
   }
 
   #publishWithCurrentOffers(): void {

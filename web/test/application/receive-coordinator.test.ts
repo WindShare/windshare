@@ -76,6 +76,30 @@ function createSingleFileShare(name = 'report.pdf'): JoinedBrowserShare {
   } as unknown as JoinedBrowserShare
 }
 
+describe('receive offer recovery', () => {
+  it('retries failed inspections on recovery without restarting pending or settled work', async () => {
+    const joined = createSingleFileShare()
+    const inspect = vi.spyOn(joined, 'inspectSelection').mockRejectedValueOnce(new Error('disconnected'))
+    const { windowPort } = createMockDownloadWindow()
+    const coordinator = new ReceiveCoordinator({ windowPort, currentJoinedShare: () => joined })
+
+    coordinator.refreshOffers(joined)
+    await waitForSnapshot(coordinator, s => s.offers?.kind === 'retry-required')
+    coordinator.retryFailedOffers()
+    const pending = coordinator.getSnapshot().offers
+    expect(pending?.kind).toBe('confirming')
+    coordinator.retryFailedOffers()
+    expect(coordinator.getSnapshot().offers).toBe(pending)
+
+    await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+    const ready = coordinator.getSnapshot().offers
+    coordinator.retryFailedOffers()
+    expect(coordinator.getSnapshot().offers).toBe(ready)
+    expect(inspect).toHaveBeenCalledTimes(2)
+    await coordinator.dispose()
+  })
+})
+
 describe('receive admission and coordinator', () => {
   it('computes accurate actions and readiness across backends and share contexts', () => {
     const base = initialReceiveState('t1')
