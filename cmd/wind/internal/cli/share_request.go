@@ -6,15 +6,18 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 type shareRequest struct {
+	idlePolicy   engine.ShareIdlePolicy
 	paths        []string
 	relayIntent  relayprofile.Intent
 	turnServices []relayconfig.TURNService
@@ -26,6 +29,7 @@ type shareRequest struct {
 const shareHelpSynopsis = "share <path...> [options]"
 
 type shareFlagValues struct {
+	idleTimeout    *time.Duration
 	relayURLs      []string
 	blockSize      uint32
 	splitKey       bool
@@ -53,6 +57,17 @@ func newShareFlagSet() (*command.FlagSet, *shareFlagValues, error) {
 			return command.OptionError(relayconfig.ErrTooManyRelays.Error())
 		}
 		values.relayURLs = append(values.relayURLs, value)
+		return nil
+	})
+	flags.Func(command.Option{
+		Name: "idle-timeout", Placeholder: "duration",
+		Usage: "stop after inactivity (e.g. 30m or 24h). Public limits apply up to 72h. Configured relays alone default to 0 (unlimited)",
+	}, func(value string) error {
+		timeout, err := time.ParseDuration(value)
+		if err != nil || timeout < 0 {
+			return command.OptionError("--idle-timeout needs a nonnegative duration such as 30m or 6h")
+		}
+		values.idleTimeout = &timeout
 		return nil
 	})
 	flags.Func(command.Option{
@@ -133,8 +148,17 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		a.writeCompleteLine("share: %s", shareRelaySelectionFailure(err, saved, values.configuredOnly))
 		return shareRequest{}, requestParseUsageFailure
 	}
+	var idlePolicy engine.ShareIdlePolicy
+	if values.idleTimeout != nil {
+		idlePolicy, err = engine.RequestedShareIdlePolicy(*values.idleTimeout, intent)
+		if err != nil {
+			a.writeCompleteLine("share: --idle-timeout must be greater than 0 and at most 72h when public relays are enabled")
+			return shareRequest{}, requestParseUsageFailure
+		}
+	}
 	return shareRequest{
-		paths: paths, relayIntent: intent, turnServices: saved.TURNServices,
+		idlePolicy: idlePolicy,
+		paths:      paths, relayIntent: intent, turnServices: saved.TURNServices,
 		link:      shareLinkPresentation{frontURL: frontend, splitKey: values.splitKey, browserTrace: values.browserTrace},
 		chunkSize: values.blockSize, observation: values.observation,
 	}, requestParseReady

@@ -38,6 +38,7 @@ type TransferResult struct {
 }
 
 type ShareResult struct {
+	StopReason     engine.StopReason
 	Published      bool
 	StoppedCleanly bool
 	Elapsed        time.Duration
@@ -277,6 +278,9 @@ func formatShareResult(result ShareResult, symbols Symbols) []terminalcanvas.Lin
 			return []terminalcanvas.Line{
 				statusLine(symbols.Success, "Sharing canceled; no link was published", terminalcanvas.StyleSuccess),
 			}
+		}
+		if result.StopReason == engine.ShareIdleExpired {
+			return []terminalcanvas.Line{statusLine(symbols.Success, "Sharing stopped after inactivity. Share again to create a new link.", terminalcanvas.StyleSuccess)}
 		}
 		// No sender traffic total exists with stable multi-receiver semantics yet.
 		return []terminalcanvas.Line{

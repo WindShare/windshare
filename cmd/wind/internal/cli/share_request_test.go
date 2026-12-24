@@ -24,6 +24,29 @@ func TestShareRequestOwnsVerboseAndTraceOptionsAcrossInterleavedArguments(t *tes
 	}
 }
 
+func TestShareIdleTimeoutValidationFollowsRelayIntent(t *testing.T) {
+	app := &App{Stderr: io.Discard}
+	t.Cleanup(app.closeTerminalOutput)
+	for _, tc := range []struct {
+		value    string
+		explicit bool
+		want     requestParseOutcome
+	}{
+		{"0", false, requestParseUsageFailure}, {"0", true, requestParseReady},
+		{"-1h", true, requestParseUsageFailure}, {"24", false, requestParseUsageFailure},
+		{"72h", false, requestParseReady}, {"73h", false, requestParseUsageFailure},
+		{"96h", true, requestParseReady}, {"30m", false, requestParseReady},
+	} {
+		args := []string{"selected", "--idle-timeout=" + tc.value}
+		if tc.explicit {
+			args = append(args, "--relay", "https://relay.example")
+		}
+		if _, got := app.parseShareRequest(args); got != tc.want {
+			t.Errorf("%v = %v, want %v", args, got, tc.want)
+		}
+	}
+}
+
 func TestShareRequestRejectsTraceOnCapabilityStream(t *testing.T) {
 	app := &App{Stderr: io.Discard}
 	t.Cleanup(app.closeTerminalOutput)

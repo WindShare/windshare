@@ -2,7 +2,9 @@ package humanoutput
 
 import (
 	"errors"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/catalog"
@@ -110,6 +112,24 @@ func (renderer *Renderer) RenderSharingSubject(subject SharingSubject) {
 		return
 	}
 	renderer.insert(formatSharingSubject(subject, SelectSymbols(caps.Unicode)))
+}
+
+func (renderer *Renderer) RenderIdleTimeout(timeout time.Duration) {
+	if renderer == nil || timeout <= 0 {
+		return
+	}
+	renderer.mu.Lock()
+	defer renderer.mu.Unlock()
+	if !renderer.mainVisible(renderer.capabilities.Snapshot()) {
+		return
+	}
+	label := timeout.String()
+	if timeout%time.Hour == 0 {
+		label = strings.TrimSuffix(label, "0m0s")
+	} else if timeout%time.Minute == 0 {
+		label = strings.TrimSuffix(label, "0s")
+	}
+	renderer.insert(statusLine("", "Sharing stops after "+label+" without access", terminalcanvas.StyleMuted))
 }
 
 func (renderer *Renderer) RenderGroupedChildren(count uint64) {

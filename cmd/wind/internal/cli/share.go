@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/cmd/wind/internal/accountcommand"
@@ -64,6 +65,8 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 			// Service readiness precedes presentation. Even a partial output failure
 			// must stop the share and join its work before this command returns.
 			current.StopShare()
+		} else {
+			observeIdleTimeout(current, runtime.human)
 		}
 	}
 	result, waitErr := current.Wait(context.Background())
@@ -101,6 +104,24 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	// failures align across exit code, trace, and human summary while
 	// diagnostics remain open.
 	return reportShareResult(runtime, result, publicationErr, closeEngine(), startupDetail)
+}
+
+// Attribution may settle after a different route has already published the link.
+// Subscribe before reading so an immediate correction cannot be lost.
+func observeIdleTimeout(current *engine.ShareTask, renderer *humanoutput.Renderer) {
+	var last time.Duration
+	for {
+		changed := current.Changes()
+		if timeout := current.IdleStatus().Timeout; timeout != last {
+			renderer.RenderIdleTimeout(timeout)
+			last = timeout
+		}
+		select {
+		case <-changed:
+		case <-current.Done():
+			return
+		}
+	}
 }
 
 func (a *App) startupAuthorizationDetail(authorization *engine.ShareAuthorization, failure engine.Failure) string {
@@ -211,6 +232,7 @@ func awaitShareStartup(current *engine.ShareTask) (engine.ShareReady, error, boo
 
 func (a *App) engineShareRequest(request shareRequest, runtime *commandRuntime) engine.ShareRequest {
 	return engine.ShareRequest{
+		IdlePolicy:  request.idlePolicy,
 		Source:      filesystem.ShareSource(request.paths),
 		RelayIntent: request.relayIntent, TURNServices: request.turnServices,
 		Frontend:    request.link.frontURL,
@@ -277,6 +299,7 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	runtime.StageShareResult(code, humanoutput.ShareResult{
 		Published:      result.Value.Ready,
 		StoppedCleanly: stoppedCleanly,
+		StopReason:     result.StopReason,
 		Elapsed:        result.Value.Elapsed,
 		Failure:        failure,
 		CleanupFailure: cleanupFailure,
