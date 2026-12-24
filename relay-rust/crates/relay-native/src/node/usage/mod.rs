@@ -17,7 +17,7 @@ use std::{
 };
 use windshare_relay_access::{
     AccountId, Attribution, Issuer,
-    entitlement::DAY_SECONDS,
+    entitlement::{Allowance, DAY_SECONDS},
     usage::{
         DAY_MILLIS, DayIntervalMs, MILLIS_PER_SECOND, REPORT_INTERVAL_SECONDS, canonicalize, union,
     },
@@ -181,13 +181,20 @@ impl Collector {
         self.lookups.take()
     }
 
-    pub(crate) fn request_entitlement(&self, attribution: Attribution) {
+    // Defer any quota read until the account matches this node's reporter.
+    pub(crate) fn request_refresh_if_stale(
+        &self,
+        attribution: Attribution,
+        allowance: impl FnOnce(Issuer, AccountId) -> Allowance,
+    ) {
         if let Attribution::Account {
             issuer, account, ..
         } = attribution
             && self.issuer.get() == Some(&issuer)
+            && allowance(issuer, account) == Allowance::Stale
+            && self.lookups.enqueue([account])
         {
-            self.lookups.request(account);
+            tracing::debug!(event = "stale_entitlement_queued", ?issuer, ?account);
         }
     }
 

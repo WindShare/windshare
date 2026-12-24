@@ -18,6 +18,51 @@ mod priority;
 #[path = "settlement_tests.rs"]
 mod settlement;
 
+impl Collector {
+    fn request_entitlement(&self, attribution: Attribution) {
+        self.request_refresh_if_stale(attribution, |_, _| Allowance::Stale);
+    }
+}
+
+#[test]
+fn only_reporting_accounts_need_a_quota_read_and_only_stale_ones_enqueue() {
+    let collector = Collector::default();
+    let issuer = [1; 32];
+    let account = Attribution::Account {
+        issuer,
+        account: [2; 16],
+        credential: [3; 16],
+    };
+    let unexpected = |_, _| panic!("ineligible account read the quota cache");
+    collector.request_refresh_if_stale(account, unexpected);
+    collector.configure(issuer);
+    for attribution in [
+        Attribution::Anonymous,
+        Attribution::Credential {
+            principal: [4; 16],
+            credential: [5; 16],
+        },
+        Attribution::Account {
+            issuer: [6; 32],
+            account: [2; 16],
+            credential: [3; 16],
+        },
+    ] {
+        collector.request_refresh_if_stale(attribution, unexpected);
+    }
+    for allowance in [
+        Allowance::Available,
+        Allowance::PrioritySpent,
+        Allowance::Spent,
+    ] {
+        collector.request_refresh_if_stale(account, |_, _| allowance);
+    }
+    assert!(!collector.lookups.has_pending());
+    collector.request_entitlement(account);
+    collector.request_entitlement(account);
+    assert_eq!(collector.take_entitlement_requests(), [[2; 16]]);
+}
+
 fn usage_store(path: &Path) -> Database {
     let relay = Endpoint::parse("ws://localhost:8787/v2/ws")
         .unwrap()

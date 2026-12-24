@@ -442,7 +442,7 @@ impl Reporter {
                 %error,
             );
             if !schedule.lookup.is_disabled() {
-                self.node.usage.lookups.restore(accounts);
+                self.node.usage.lookups.enqueue(accounts);
             }
         }
         // Re-arm immediately when a retry was restored or new requests arrived in flight.

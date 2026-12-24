@@ -1,6 +1,7 @@
 use super::{Actor, Environment, Persistence};
 use crate::node::access::{Authorization, Refusal, RefusalReason};
 use anyhow::{Result, anyhow};
+use windshare_relay_access::usage::MILLIS_PER_SECOND;
 use windshare_relay_core::{
     access::{Attribution, RegistrationDecision, RegistrationRequest},
     clock::UnixMillis,
@@ -45,6 +46,19 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         self.residency
             .as_ref()
             .map(crate::node::access::Residency::attribution)
+    }
+
+    pub(super) fn request_resident_refresh(&self) {
+        // JOIN and RESUME need no bearer. The resident owns the bandwidth,
+        // even if the connecting socket presented another credential.
+        if let Some(attribution) = self.attribution() {
+            self.node
+                .usage
+                .request_refresh_if_stale(attribution, |issuer, account| {
+                    let now = self.environment.now().0 / MILLIS_PER_SECOND;
+                    self.node.access.allowance(issuer, account, now)
+                });
+        }
     }
 
     pub(super) fn restore_residency(&mut self) -> Result<()> {
@@ -104,11 +118,12 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             );
             return RegistrationDecision::Denied;
         };
+        let now_seconds = now.0 / MILLIS_PER_SECOND;
         let outcome =
             match self
                 .node
                 .access
-                .authorize(self.identity.share, port.bearer(), now.0 / 1000)
+                .authorize(self.identity.share, port.bearer(), now_seconds)
             {
                 Authorization::Granted {
                     attribution,
@@ -168,11 +183,6 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 class,
                 allowance,
             } => {
-                if allowance == Some(windshare_relay_access::entitlement::Allowance::Stale)
-                    && !fenced
-                {
-                    self.node.usage.request_entitlement(attribution);
-                }
                 let decision = RegistrationDecision::Granted(attribution);
                 tracing::info!(
                     event = "registration_authorized",

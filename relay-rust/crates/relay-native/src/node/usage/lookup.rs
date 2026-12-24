@@ -27,15 +27,7 @@ pub(super) struct Requests {
 }
 
 impl Requests {
-    pub(super) fn request(&self, account: AccountId) {
-        let mut accounts = self.accounts.lock().expect("entitlement requests");
-        let idle = accounts.is_empty();
-        if accounts.len() < STATUS_BATCH_ENTRIES && accounts.insert(account) && idle {
-            self.wake.notify_one();
-        }
-    }
-
-    pub(super) fn restore(&self, pending: impl IntoIterator<Item = AccountId>) {
+    pub(super) fn enqueue(&self, pending: impl IntoIterator<Item = AccountId>) -> bool {
         let mut accounts = self.accounts.lock().expect("entitlement requests");
         let idle = accounts.is_empty();
         let mut inserted = false;
@@ -49,6 +41,7 @@ impl Requests {
         if idle && inserted {
             self.wake.notify_one();
         }
+        inserted
     }
 
     pub(super) fn has_pending(&self) -> bool {

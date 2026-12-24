@@ -177,6 +177,12 @@ impl Governor {
         let key = Key::from(flow.session());
         let id = state.register(key, attribution, decision.class(), wake, window)?;
         drop(state);
+        // A session may start forwarding long after JOIN. Reuse the classification
+        // snapshot and keep the lookup queue outside the scheduler lock.
+        if let Some(allowance) = decision.authority_allowance() {
+            self.usage
+                .request_refresh_if_stale(attribution, |_, _| allowance);
+        }
         if let Principal::Account { issuer, account } = attribution.principal(key.0) {
             tracing::debug!(
                 event = "governor_lane_registered",

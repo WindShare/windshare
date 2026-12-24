@@ -28,6 +28,8 @@ use windshare_relay_core::{
     challenge::ChallengeSeed, clock::UnixMillis, error_frame::ErrorFrame, share::RoleRequest,
 };
 
+#[path = "actor_entitlement_tests.rs"]
+mod entitlement;
 #[path = "actor_residency_tests.rs"]
 mod residency;
 
@@ -986,35 +988,6 @@ async fn disabling_self_hosted_contribution_keeps_local_service_keys_and_drops_p
         })
         .await;
     }
-}
-
-#[tokio::test]
-async fn stale_lookup_only_follows_successful_live_admission_to_the_reporting_node() {
-    let fixture = Fixture::new();
-    let now = fixture.now(false).0 / 1000;
-    let (generation, ticket, policy) = access_fixture(now - ENTITLEMENT_LIFETIME);
-    let node = Runtime::default();
-    node.access.configure(policy).unwrap();
-    node.usage.configure(generation.issuer);
-    set_admission(&node, generation, 1, Admission::Accepting);
-    assert!(
-        with_sender(&node, &fixture, Some(&ticket), async |sender| {
-            sender.finish_registration(&fixture).await;
-        })
-        .await
-    );
-    assert_eq!(node.usage.take_entitlement_requests(), [[3; 16]]);
-    set_admission(&node, generation, 2, Admission::Disabled);
-    assert!(
-        !with_sender(&node, &fixture, Some(&ticket), async |sender| {
-            assert_refused(&mut sender.writer, ErrorFrame::AccessDenied).await;
-        })
-        .await
-    );
-    assert_eq!(
-        node.usage.take_entitlement_requests(),
-        Vec::<[u8; 16]>::new()
-    );
 }
 
 #[tokio::test]

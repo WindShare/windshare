@@ -172,6 +172,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
     ) -> Result<Option<RelayStep>> {
         let kind = control_kind(&control);
         let probe = matches!(control, Control::ProbeAck(_));
+        let admission = matches!(control, Control::Registered(_) | Control::Descriptor { .. });
         let flow = if let Control::Grant(grant) = &control {
             if self
                 .relay
@@ -197,6 +198,10 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             Ok(()) => {
                 if let Some(flow) = flow {
                     self.windows.track(flow);
+                } else if admission {
+                    // REGISTER and RESUME share the same acknowledgement. Wait for
+                    // it or the JOIN descriptor to enter the writer before queuing work.
+                    self.request_resident_refresh();
                 }
                 Ok(None)
             }

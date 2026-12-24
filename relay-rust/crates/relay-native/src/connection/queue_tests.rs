@@ -177,6 +177,31 @@ impl Scenario {
 }
 
 #[test]
+fn a_stale_account_requests_refresh_on_lane_creation_only() {
+    let node = Runtime::default();
+    let issuer = [7; 32];
+    let account = [8; 16];
+    let owner = Attribution::Account {
+        issuer,
+        account,
+        credential: [9; 16],
+    };
+    node.usage.configure(issuer);
+    let mut scenario = Scenario::new();
+    scenario.grant(1);
+    let (mut outbox, _writer, _) = test_channel(connection(3), node.clone());
+    let (receipt, bytes) = scenario.receive(1);
+    outbox.queue(receipt, bytes, owner).unwrap();
+    assert_eq!(node.usage.take_entitlement_requests(), [account]);
+    let (receipt, bytes) = scenario.receive(1);
+    outbox.queue(receipt, bytes, owner).unwrap();
+    assert_eq!(
+        node.usage.take_entitlement_requests(),
+        Vec::<[u8; 16]>::new()
+    );
+}
+
+#[test]
 fn synchronous_bandwidth_grant_does_not_wake_the_share() {
     let mut scenario = Scenario::new();
     let (mut outbox, _writer, _) = test_channel(connection(3), Runtime::default());
