@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,8 +14,82 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
+
+func TestAnonymousOnlyShareSettlesAcrossOfficialRoutes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	accountOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveTestAccountRegistration(t, ctx, w, r, "required")
+	}))
+	t.Cleanup(accountOnly.Close)
+	share := NewAnonymousShareAuthorization()
+	defer share.Close()
+	first, backup := share.Source(accountOnly.URL), share.Source("backup")
+	pending, changed := share.Attribution()
+	if pending != serviceauthority.ShareAttributionPending || changed == nil {
+		t.Fatal("directory selection alone must not commit anonymous attribution")
+	}
+	accepted := reserveBearer(t, backup, "")
+	if !accepted.Anonymous {
+		t.Fatal("official routes require explicit anonymous admission")
+	}
+	config := testRegistrationConfig(t)
+	config.Candidate = relayset.Candidate{PublicURL: accountOnly.URL, Authorization: first}
+	var refusal relayset.Attempt
+	config.ObserveAttempt = func(attempt relayset.Attempt) {
+		if attempt.State == relayset.AttemptAuthorization && attempt.Terminal {
+			refusal = attempt
+		}
+	}
+	route, err := relayset.NewSenderLifecycle(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer route.StopRecovery()
+	if err := route.WaitReady(ctx); err == nil || refusal.Number != 1 || !refusal.AfterDial || refusal.Authorization != relayset.AuthorizationAnonymousDisallowed {
+		t.Fatalf("expected exclusion on the refused dial, got %+v, %v", refusal, err)
+	}
+	if first.EligibleForShare() || first.ReserveRegistrationAuthorization().State != serviceauthority.AdmissionAnonymousDisallowed {
+		t.Fatal("rejected relay remained eligible for another anonymous dial")
+	}
+	if got, next := share.Attribution(); got != pending || next != changed || !backup.EligibleForShare() {
+		t.Fatal("one refusal changed the remaining route's attribution")
+	}
+	accepted.Reservation.Finish(serviceauthority.RegistrationMayHaveBeenSent)
+	select {
+	case <-changed:
+	default:
+		t.Fatal("anonymous delivery did not wake the published share")
+	}
+	if got, next := share.Attribution(); got != serviceauthority.ShareAttributionAnonymous || next != nil {
+		t.Fatalf("settled attribution = %v, signal = %v", got, next)
+	}
+	if recovery := backup.ReserveRecoveryAuthorization(); !recovery.Anonymous || recovery.State != serviceauthority.AdmissionReady || recovery.Reservation != nil {
+		t.Fatal("recovery did not retain anonymous admission")
+	}
+}
+
+func TestAnonymousOnlyShareCloseWinsOverLateDelivery(t *testing.T) {
+	share := NewAnonymousShareAuthorization()
+	source := share.Source("official")
+	attempt := reserveBearer(t, source, "")
+	_, changed := share.Attribution()
+	share.Close()
+	select {
+	case <-changed:
+	default:
+		t.Fatal("close stranded a pending attribution reader")
+	}
+	if got := attempt.Reservation.Finish(serviceauthority.RegistrationMayHaveBeenSent); got != serviceauthority.ShareAttributionClosed {
+		t.Fatalf("late registration changed closed attribution to %v", got)
+	}
+	if source.EligibleForShare() || source.ReserveRegistrationAuthorization().State != serviceauthority.AdmissionDenied {
+		t.Fatal("closed share reopened")
+	}
+}
 
 func TestShareBindsLoginFromSharedStoreBeforeDesktopRefresh(t *testing.T) {
 	config, first := accountFixture(t)

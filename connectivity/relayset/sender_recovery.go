@@ -3,10 +3,10 @@ package relayset
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"net/http"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -306,7 +306,7 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		}
 		attempt.ServerRetryAt = lifecycle.serverRetryAt
 	}
-	attribution := lifecycle.recordDialDelivery(recovery, resume, attempt, authorization, isAnonymousAttempt, err)
+	attribution := lifecycle.recordDialDelivery(resume, attempt, authorization, isAnonymousAttempt, err)
 	if err == nil {
 		err = dialContext.Err()
 	}
@@ -319,8 +319,7 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		// to anonymous attribution. Re-enter authorization with the evicted cache
 		// instead of retiring a relay that can still serve account registration.
 		lifecycle.startupAnonymous = false
-		slog.DebugContext(recovery, "relay_anonymous_refused_reauthorizing",
-			"share_instance_id", attempt.ShareInstance, "attempt", attempt.Number, "attribution", attribution.Name())
+		lifecycle.traceAttribution("relay_anonymous_refused_reauthorizing", attempt, isAnonymousAttempt, attribution)
 		err = errReauthorize
 	}
 	if err == nil && !connection.valid() {
@@ -350,7 +349,6 @@ func (lifecycle *SenderLifecycle) allowRecovery() bool {
 }
 
 func (lifecycle *SenderLifecycle) recordDialDelivery(
-	recovery context.Context,
 	resume bool,
 	attempt *Attempt,
 	authorization Authorization,
@@ -376,11 +374,20 @@ func (lifecycle *SenderLifecycle) recordDialDelivery(
 	}
 	attribution := authorization.Reservation.Finish(delivery)
 	if authorization.Reservation != nil && delivery == serviceauthority.RegistrationNotSent {
-		slog.DebugContext(recovery, "share_attribution_attempt_unsent",
-			"share_instance_id", attempt.ShareInstance, "attempt", attempt.Number,
-			"anonymous", authorization.Anonymous, "attribution", attribution.Name())
+		lifecycle.traceAttribution("share_attribution_attempt_unsent", attempt, isAnonymous, attribution)
 	}
 	return attribution
+}
+
+func (lifecycle *SenderLifecycle) traceAttribution(name string, attempt *Attempt, anonymous bool, attribution serviceauthority.ShareAttribution) {
+	if sink := lifecycle.config.Diagnostics; sink.Enabled() {
+		sink.Emit(diagnostics.New(name, diagnostics.Fields{
+			"endpoint":    diagnostics.Text(lifecycle.config.Candidate.PublicURL),
+			"attempt":     diagnostics.Uint(uint64(attempt.Number)),
+			"anonymous":   diagnostics.Bool(anonymous),
+			"attribution": diagnostics.Text(attribution.Name()),
+		}).Correlate(diagnostics.Fields{"share_instance_id": diagnostics.Identity(attempt.ShareInstance[:])}))
+	}
 }
 
 func (lifecycle *SenderLifecycle) shouldReauthorizeAnonymousRefusal(
@@ -389,8 +396,11 @@ func (lifecycle *SenderLifecycle) shouldReauthorizeAnonymousRefusal(
 	err error,
 	attribution serviceauthority.ShareAttribution,
 ) bool {
+	// A pending share can still be anonymous-only. Preserve the live refusal
+	// when this route has no other identity to try after invalidation.
 	return lifecycle.generation == 0 && !resume && isAnonymous && isRelayAccessDenied(err) &&
-		attribution != 0 && attribution != serviceauthority.ShareAttributionAnonymous
+		(attribution == serviceauthority.ShareAttributionPending || attribution == serviceauthority.ShareAttributionAccount) &&
+		lifecycle.config.Candidate.Authorization.EligibleForShare()
 }
 
 func (lifecycle *SenderLifecycle) anonymousAccessDenied(event *Attempt, authorization Authorization, dialErr error) error {

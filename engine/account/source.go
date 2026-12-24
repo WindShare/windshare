@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
@@ -38,9 +39,10 @@ type attributionReservation struct {
 }
 
 // ShareAuthorization owns the identity shared by all official relay registrations
-// in one share. Its state and credential references are guarded by Service.mu.
+// in one share. Account selection and attribution must commit under the same lock.
 type ShareAuthorization struct {
 	service           *Service
+	anonymousMu       sync.Mutex
 	attribution       shareAttribution
 	attributed        chan struct{}
 	reservation       *attributionReservation
@@ -51,12 +53,22 @@ type ShareAuthorization struct {
 	loading           chan struct{}
 }
 
+// NewAnonymousShareAuthorization lets directory-only networks register without a
+// ticket. An official route might never dial, so attribution still starts pending.
+func NewAnonymousShareAuthorization() *ShareAuthorization {
+	return &ShareAuthorization{}
+}
+
+func (share *ShareAuthorization) mutex() *sync.Mutex {
+	if share.service != nil {
+		return &share.service.mu
+	}
+	return &share.anonymousMu
+}
+
 // NewShareAuthorization binds the selected local credential before any official
 // relay attempts registration. Setup and ticket renewal can finish in the background.
 func (service *Service) NewShareAuthorization(ctx context.Context) *ShareAuthorization {
-	if service == nil {
-		return nil
-	}
 	share := &ShareAuthorization{service: service}
 	share.loadSelection(ctx)
 	return share
@@ -65,9 +77,6 @@ func (service *Service) NewShareAuthorization(ctx context.Context) *ShareAuthori
 // PrepareShareAuthorization lets independent routes register while the local
 // account store resolves. Every official route waits on the same selection.
 func (service *Service) PrepareShareAuthorization(ctx context.Context) *ShareAuthorization {
-	if service == nil {
-		return nil
-	}
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	// Check service lifetime and register the worker under mu so Close cannot
@@ -134,10 +143,11 @@ func (share *ShareAuthorization) bindSelectionLocked(record Record) {
 // refreshes out of the share's lifetime and avoids callbacks under Service.mu.
 func (share *ShareAuthorization) Attribution() (serviceauthority.ShareAttribution, <-chan struct{}) {
 	if share == nil {
-		return serviceauthority.ShareAttributionClosed, nil
+		return 0, nil
 	}
-	share.service.mu.Lock()
-	defer share.service.mu.Unlock()
+	mu := share.mutex()
+	mu.Lock()
+	defer mu.Unlock()
 	if share.attribution == attributionPending && share.attributed == nil {
 		share.attributed = make(chan struct{})
 	}
@@ -156,9 +166,9 @@ func (share *ShareAuthorization) Close() {
 	if share == nil {
 		return
 	}
-	service := share.service
-	service.mu.Lock()
-	defer service.mu.Unlock()
+	mu := share.mutex()
+	mu.Lock()
+	defer mu.Unlock()
 	share.closeLocked()
 }
 
@@ -166,13 +176,16 @@ func (share *ShareAuthorization) closeLocked() {
 	if share.attribution == attributionClosed {
 		return
 	}
-	service := share.service
 	share.settleAttributionLocked(attributionClosed)
 	share.reservation = nil
+	clear(share.anonymousRejected)
+	service := share.service
+	if service == nil {
+		return
+	}
 	delete(service.unconfirmedShares, share)
 	delete(service.officialShares, share)
 	share.releaseNodesLocked()
-	clear(share.anonymousRejected)
 	share.releaseCredentialLocked()
 	service.refreshDemandChangedLocked()
 }
@@ -186,10 +199,9 @@ type Source struct {
 }
 
 func (share *ShareAuthorization) Source(address string) *Source {
-	if share == nil {
-		return nil
+	if share.service != nil {
+		share.beginOfficialUse()
 	}
-	share.beginOfficialUse()
 	return &Source{share: share, address: address, discover: true}
 }
 
@@ -255,20 +267,19 @@ func (source *Source) ReserveRecoveryAuthorization() serviceauthority.Registrati
 // relay rejects anonymous admission during startup and marks this relay
 // ineligible for anonymous admission for the remainder of this share.
 func (source *Source) InvalidateAnonymous() {
-	if source == nil || source.share == nil || source.share.service == nil {
-		return
-	}
 	share := source.share
-	service := share.service
-	service.mu.Lock()
+	mu := share.mutex()
+	mu.Lock()
+	defer mu.Unlock()
 	if share.attribution != attributionClosed {
 		if share.anonymousRejected == nil {
 			share.anonymousRejected = make(map[string]struct{})
 		}
 		share.anonymousRejected[source.address] = struct{}{}
 	}
-	service.nodes.invalidateAnonymous(source.address)
-	service.mu.Unlock()
+	if share.service != nil {
+		share.service.nodes.invalidateAnonymous(source.address)
+	}
 }
 
 func (share *ShareAuthorization) rejectedAnonymousLocked(address string) bool {
@@ -276,26 +287,44 @@ func (share *ShareAuthorization) rejectedAnonymousLocked(address string) bool {
 	return rejected
 }
 
+// A directory-only share has no account alternative even before its first
+// registration. In-flight anonymous attempts with an account can still roll back.
+func (share *ShareAuthorization) anonymousOnlyLocked() bool {
+	return share.service == nil || share.attribution == attributionAnonymous
+}
+
+func (source *Source) resolveNode() (Node, bool) {
+	if source.share.service == nil {
+		// Directory-only routes have no ticket or cached node policy to verify.
+		return Node{}, true
+	}
+	return source.share.service.resolveOfficialNode(source.address)
+}
+
 func (source *Source) reserveRegistrationAuthorization(recovering bool) serviceauthority.RegistrationAuthorization {
-	if source == nil {
-		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady}
-	}
-	share := source.share
-	service := share.service
-	if service.config.ResolveNode == nil {
-		return deniedAuthorization("official node resolver missing")
-	}
-	node, official := service.config.ResolveNode(source.address)
+	node, official := source.resolveNode()
 	if !official {
 		return deniedAuthorization("relay is no longer a current official node")
 	}
-	service.mu.Lock()
-	defer service.mu.Unlock()
-	switch share.attribution {
-	case attributionClosed:
+	share := source.share
+	mu := share.mutex()
+	mu.Lock()
+	defer mu.Unlock()
+	authorization := source.authorizationLocked(node, recovering)
+	if authorization.State == serviceauthority.AdmissionReady && share.attribution == attributionPending {
+		authorization.Reservation = share.reserveAttributionLocked(authorization.Anonymous)
+	}
+	return authorization
+}
+
+func (source *Source) authorizationLocked(node Node, recovering bool) serviceauthority.RegistrationAuthorization {
+	share := source.share
+	service := share.service
+	if share.attribution == attributionClosed {
 		return deniedAuthorization("share authorization is closed")
-	case attributionAnonymous:
-		if !recovering && (share.rejectedAnonymousLocked(source.address) || service.nodes.policy(source.address, node) == nodeAnonymousDisallowed) {
+	}
+	if share.anonymousOnlyLocked() {
+		if !recovering && source.anonymousDisallowedLocked(node) {
 			return serviceauthority.RegistrationAuthorization{
 				State: serviceauthority.AdmissionAnonymousDisallowed,
 				Cause: errors.New("relay does not allow anonymous shares"),
@@ -321,11 +350,7 @@ func (source *Source) reserveRegistrationAuthorization(recovering bool) servicea
 			State: state, Changed: service.changed, Cause: share.selectionErr,
 		}
 	}
-	authorization := source.selectAuthorizationLocked(node)
-	if authorization.State == serviceauthority.AdmissionReady && share.attribution == attributionPending {
-		authorization.Reservation = share.reserveAttributionLocked(authorization.Anonymous)
-	}
-	return authorization
+	return source.selectAuthorizationLocked(node)
 }
 
 func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) serviceauthority.RegistrationReservation {
@@ -343,7 +368,7 @@ func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) servic
 			identity:           identity,
 			retainedCredential: retainedCredential,
 		}
-		if identity == attributionAnonymous {
+		if identity == attributionAnonymous && service != nil {
 			service.notifyLocked()
 		}
 	}
@@ -351,8 +376,9 @@ func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) servic
 	reservation.inFlight++
 	finished := false
 	return func(delivery serviceauthority.RegistrationDelivery) serviceauthority.ShareAttribution {
-		service.mu.Lock()
-		defer service.mu.Unlock()
+		mu := share.mutex()
+		mu.Lock()
+		defer mu.Unlock()
 		if finished || share.reservation != reservation {
 			return share.attribution.public()
 		}
@@ -364,7 +390,7 @@ func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) servic
 				if reservation.retainedCredential {
 					share.releaseCredentialLocked()
 					service.refreshDemandChangedLocked()
-				} else {
+				} else if service != nil {
 					service.notifyLocked()
 				}
 			}
@@ -375,16 +401,21 @@ func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) servic
 		// on the same attribution as any registration the relay could retain.
 		share.settleAttributionLocked(reservation.identity)
 		share.reservation = nil
-		// Anonymous policy is only consulted while attribution is pending; once
-		// a share commits to account or anonymous admission, stop polling nodes.
-		share.releaseNodesLocked()
-		if share.attribution == attributionAnonymous {
-			fallback := share.fallbackCredentialLocked()
-			share.releaseCredentialLocked()
-			service.refreshDemandChangedLocked()
-			service.emitAnonymousFallback(fallback, service.state)
+		if service != nil {
+			share.finishSelectionLocked()
 		}
 		return share.attribution.public()
+	}
+}
+
+func (share *ShareAuthorization) finishSelectionLocked() {
+	// Settled shares no longer need discovery or credentials for a fallback.
+	share.releaseNodesLocked()
+	if share.attribution == attributionAnonymous {
+		fallback := share.fallbackCredentialLocked()
+		share.releaseCredentialLocked()
+		share.service.refreshDemandChangedLocked()
+		share.service.emitAnonymousFallback(fallback, share.service.state)
 	}
 }
 
@@ -476,28 +507,24 @@ func (share *ShareAuthorization) allowsAnonymousFallbackLocked(record Record) bo
 // EligibleForShare reports whether this relay remains compatible with the
 // share's committed attribution when freezing published link candidates.
 func (source *Source) EligibleForShare() bool {
-	if source == nil {
-		return true
-	}
-	share := source.share
-	service := share.service
-	if service.config.ResolveNode == nil {
-		return false
-	}
-	node, official := service.config.ResolveNode(source.address)
+	node, official := source.resolveNode()
 	if !official {
 		return false
 	}
-	service.mu.Lock()
-	defer service.mu.Unlock()
+	share := source.share
+	mu := share.mutex()
+	mu.Lock()
+	defer mu.Unlock()
 	if share.attribution == attributionClosed {
 		return false
 	}
-	if share.attribution == attributionAnonymous &&
-		(share.rejectedAnonymousLocked(source.address) || service.nodes.policy(source.address, node) == nodeAnonymousDisallowed) {
-		return false
-	}
-	return true
+	return !share.anonymousOnlyLocked() || !source.anonymousDisallowedLocked(node)
+}
+
+func (source *Source) anonymousDisallowedLocked(node Node) bool {
+	share := source.share
+	return share.rejectedAnonymousLocked(source.address) ||
+		(share.service != nil && share.service.nodes.policy(source.address, node) == nodeAnonymousDisallowed)
 }
 
 func (source *Source) anonymousPolicyLocked(node Node) nodeAnonymousPolicy {

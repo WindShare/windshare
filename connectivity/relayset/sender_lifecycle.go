@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -54,6 +55,7 @@ type SenderLifecycleConfig struct {
 	LifecycleObservationCapacity int
 	ObserveConnection            func(SenderConnection) func()
 	ObserveAttempt               func(Attempt)
+	Diagnostics                  diagnostics.Sink
 	Attempts                     AttemptControl
 	// Shared by all shares of an engine. Standalone lifecycles may omit it.
 	Controls *SenderControls

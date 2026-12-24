@@ -54,6 +54,7 @@ func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Depe
 		PrivateKey: material.SenderPrivateKey, Descriptor: material.Descriptor,
 		LifecycleObservationCapacity: capacity,
 		ObserveConnection:            o.attachRelay,
+		Diagnostics:                  d.Control.Diagnostics,
 		Attempts:                     attempts,
 		Controls:                     d.RelayControls,
 		Clock:                        d.Clock,

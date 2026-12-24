@@ -215,9 +215,14 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		result.Decision.Candidates = append(result.Decision.Candidates, decisionCandidate(candidate))
 	}
 	if len(plan.DirectoryCandidates()) != 0 {
-		if len(configured) > 0 || slices.ContainsFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool { return c.Source == relayplan.Community }) {
+		switch {
+		case r.accounts == nil:
+			result.authorization = account.NewAnonymousShareAuthorization()
+		case len(configured) > 0 || slices.ContainsFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool {
+			return c.Source == relayplan.Community
+		}):
 			result.authorization = r.accounts.PrepareShareAuthorization(ctx)
-		} else {
+		default:
 			result.authorization = r.accounts.NewShareAuthorization(ctx)
 		}
 	}

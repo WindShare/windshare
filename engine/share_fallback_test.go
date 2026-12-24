@@ -128,8 +128,14 @@ func TestShareEmitsCanaryFallbackDiagnosticWithoutSlog(t *testing.T) {
 		}
 		stream.Close()
 
-		var sawFallback bool
+		var sawFallback, sawPending bool
 		for record := range stream.Records() {
+			if record.Name() == "share_attribution_attempt_unsent" {
+				if record.Scope().TaskID == "" || !record.Payload().Get("anonymous").Bool() || record.Payload().Get("attribution").Text() != "pending" {
+					t.Fatal("unsent official registration lost its share scope or pending attribution")
+				}
+				sawPending = true
+			}
 			if record.Name() != "network_relay_fallback" {
 				continue
 			}
@@ -163,6 +169,9 @@ func TestShareEmitsCanaryFallbackDiagnosticWithoutSlog(t *testing.T) {
 		}
 		if !sawFallback {
 			t.Fatal("missing network_relay_fallback diagnostic record")
+		}
+		if !sawPending {
+			t.Fatal("missing unsent official registration diagnostic")
 		}
 		if slogOutput.Len() != 0 {
 			t.Fatalf("share canary fallback bypassed diagnostics sink via slog: %s", slogOutput.String())
