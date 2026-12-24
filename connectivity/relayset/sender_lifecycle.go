@@ -38,6 +38,9 @@ func (e *ConnectionCloseError) Error() string { return "close relay connection: 
 func (e *ConnectionCloseError) Unwrap() error { return e.Cause }
 
 type SenderLifecycleConfig struct {
+	// Checked outside lifecycle locks before dialing and accepting a late
+	// success, since the owner can retire a route while the host is asleep.
+	AllowRecovery                func() bool
 	HTTPClient                   *http.Client
 	Origin                       string
 	Candidate                    Candidate
@@ -330,6 +333,9 @@ func (lifecycle *SenderLifecycle) installRecovered(
 	callerContext context.Context,
 	recoveryContext context.Context,
 ) error {
+	if !lifecycle.allowRecovery() {
+		return ErrStopped
+	}
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if err := lifecycle.installCauseLocked(callerContext, recoveryContext); err != nil {

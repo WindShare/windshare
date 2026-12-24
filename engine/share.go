@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/core/session/turngrant"
 
@@ -23,7 +24,17 @@ import (
 
 var ErrInvalidShareChunkSize = share.ErrInvalidChunkSize
 
+type ShareIdlePolicy = share.IdlePolicy
+type ShareIdleStatus = share.IdleStatus
+
+func DesktopShareIdlePolicy() ShareIdlePolicy { return share.DesktopIdlePolicy() }
+
+func RequestedShareIdlePolicy(timeout time.Duration, intent relayprofile.Intent) (ShareIdlePolicy, error) {
+	return share.RequestedIdlePolicy(timeout, intent.Mode() == relayprofile.Planned)
+}
+
 type ShareRequest struct {
+	IdlePolicy   ShareIdlePolicy
 	TURNServices []relayconfig.TURNService
 	Source       liveshare.FileSourceFactory
 	RelayIntent  relayprofile.Intent
@@ -89,7 +100,8 @@ func (engine *Engine) StartShare(ctx context.Context, request ShareRequest) (*Sh
 		return nil, err
 	}
 	controller := share.NewController()
-	execution := share.Request{Source: request.Source, Relays: selection.Relays, Standby: selection.Standby, ChunkSize: request.ChunkSize, Diagnostics: request.Diagnostics}
+	execution := share.Request{IdlePolicy: request.IdlePolicy, Network: selection.Plan.NetworkCandidates(), Attribution: selection.Attribution,
+		Source: request.Source, Relays: selection.Relays, Standby: selection.Standby, ChunkSize: request.ChunkSize, Diagnostics: request.Diagnostics}
 	admissions := relayset.NewNetworkAdmissions(selection.Plan, engine.config.Clock, engine.network.ServerRetryAt)
 	injected := engine.config.Share
 	pollNetwork := injected.PollNetwork
@@ -178,6 +190,14 @@ func (current *ShareTask) Ready(ctx context.Context) (ShareReady, error) {
 // link is ready, only the ordinary share stop operation can withdraw it.
 func (current *ShareTask) CancelBeforeReady() bool {
 	return current.controller.CancelBeforeReady(current.Cancel)
+}
+
+func (current *ShareTask) IdleStatus() ShareIdleStatus {
+	return current.controller.IdleStatus()
+}
+
+func (current *ShareTask) ExtendIdleTimeout(timeout time.Duration) error {
+	return current.controller.ExtendIdleTimeout(timeout)
 }
 
 func (current *ShareTask) StopShare() { current.current.Stop(task.ShareStopped) }

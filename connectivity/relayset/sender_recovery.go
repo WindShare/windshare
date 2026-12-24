@@ -287,6 +287,11 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		lifecycle.startupAnonymous = lifecycle.generation == 0 && authorization.Anonymous
 	}
 	isAnonymousAttempt := authorization.Anonymous || (resume && lifecycle.startupAnonymous)
+	if !lifecycle.allowRecovery() {
+		cancel()
+		authorization.Reservation.Finish(serviceauthority.RegistrationNotSent)
+		return ErrStopped
+	}
 	started := lifecycle.config.Clock.Now()
 	connection, err := lifecycle.config.Dialer.Dial(dialContext, relayv2.SenderConfig{
 		RelayBaseURL: lifecycle.config.Candidate.PublicURL, Init: init, SenderPrivateKey: lifecycle.config.PrivateKey,
@@ -334,6 +339,14 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		lifecycle.retireConnection(connection)
 	}
 	return err
+}
+
+func (lifecycle *SenderLifecycle) allowRecovery() bool {
+	if allow := lifecycle.config.AllowRecovery; allow != nil && !allow() {
+		lifecycle.StopRecovery()
+		return false
+	}
+	return true
 }
 
 func (lifecycle *SenderLifecycle) recordDialDelivery(

@@ -66,6 +66,9 @@ func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Depe
 			}
 		},
 	}
+	if d.Controller != nil {
+		config.AllowRecovery = d.Controller.activity.allowRecovery
+	}
 	if route := candidate.Community; route != nil {
 		config.HTTPClient, config.Origin = route.Client, route.Origin
 	}

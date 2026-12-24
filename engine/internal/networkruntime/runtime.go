@@ -134,6 +134,10 @@ type Selection struct {
 	Decision          networkconfig.Decision
 }
 
+func (selection Selection) Attribution() (serviceauthority.ShareAttribution, <-chan struct{}) {
+	return selection.authorization.Attribution()
+}
+
 func (selection Selection) ReleaseAuthorization() { selection.authorization.Close() }
 
 func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend string) (Selection, error) {

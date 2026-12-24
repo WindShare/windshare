@@ -52,10 +52,14 @@ func TestShareRefreshDemandTracksPublishedAccessAcrossSessions(t *testing.T) {
 		default:
 		}
 
-		access.RootPreloaded()
+		if access.BeginRequest() {
+			access.EndRootPreload(true)
+		}
 		check(true)
 		time.Sleep(2 * time.Hour)
-		access.RootPreloaded()
+		if access.BeginRequest() {
+			access.EndRootPreload(true)
+		}
 		time.Sleep(time.Hour)
 		check()
 		access.BeginRequest()
@@ -79,7 +83,9 @@ func TestShareRefreshDemandTracksPublishedAccessAcrossSessions(t *testing.T) {
 		if result.Outcome != task.OutcomeStopped || !result.Value.Ready {
 			t.Fatalf("manual stop after idle = %+v", result)
 		}
-		access.RootPreloaded()
+		if access.BeginRequest() {
+			access.EndRootPreload(true)
+		}
 		check()
 	})
 }
@@ -88,27 +94,26 @@ func TestShareActivityRechecksWallTimeAfterSleepAndRollback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var offset time.Duration
 		var changes []bool
-		a := &shareActivity{
-			now:       func() time.Time { return time.Now().Add(offset) },
-			setDemand: func(active bool) { changes = append(changes, active) },
-		}
-		tick := a.published()
+		a := &shareActivity{}
+		a.publish(t.Context(), Dependencies{
+			Control:          task.Control{Now: func() time.Time { return time.Now().Add(offset) }},
+			SetRefreshDemand: func(active bool) { changes = append(changes, active) },
+		}, Request{}, nil)
+		tick := func() { time.Sleep(maxIdleCheckDelay); a.nextCheck() }
 		defer a.stop()
 		offset = -24 * time.Hour
-		<-tick
-		a.checkIdle()
+		tick()
 		offset += shareIdleThreshold - maxIdleCheckDelay - time.Second
-		<-tick
-		a.checkIdle()
+		tick()
 		if len(changes) != 0 {
 			t.Fatal("rollback shortened the idle window")
 		}
-		<-tick
-		a.checkIdle()
-		a.RootPreloaded()
+		tick()
+		if a.BeginRequest() {
+			a.EndRootPreload(true)
+		}
 		offset += 6 * time.Hour
-		<-tick
-		a.checkIdle()
+		tick()
 		if !slices.Equal(changes, []bool{false, true, false}) {
 			t.Fatalf("wall clock transitions = %v", changes)
 		}

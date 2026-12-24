@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 
 	"github.com/windshare/windshare/connectivity/icepolicy"
+	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/core/catalog"
@@ -34,6 +35,9 @@ var ErrConfiguration = errors.New("invalid share workflow configuration")
 var ErrInvalidChunkSize = errors.New("invalid share block size")
 
 type Request struct {
+	IdlePolicy  IdlePolicy
+	Network     []relayplan.Candidate
+	Attribution attributionReader
 	Source      liveshare.FileSourceFactory
 	Relays      []relayprofile.Registration
 	Standby     []relayprofile.Registration

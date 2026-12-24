@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/windshare/windshare/engine/relayprofile"
 
@@ -216,15 +215,19 @@ func (s *activeShare) run(ctx, resourceContext context.Context, request Request)
 	s.networkDone = make(chan struct{})
 	go func() {
 		defer close(s.networkDone)
-		d.PollNetwork(resourceContext, s.relays.Wake)
+		d.PollNetwork(resourceContext, func() {
+			if d.Controller.activity.allowRecovery() {
+				s.relays.Wake()
+			}
+		})
 	}()
 	if err := s.relays.WaitReady(ctx); err != nil {
 		return task.FailureNetwork, err
 	}
-	return s.serve(ctx, resourceContext, urls, candidates)
+	return s.serve(ctx, resourceContext, request, urls, candidates)
 }
 
-func (s *activeShare) serve(ctx, resourceContext context.Context, initial []string, candidates map[string]relayprofile.Registration) (task.FailureClass, error) {
+func (s *activeShare) serve(ctx, resourceContext context.Context, request Request, initial []string, candidates map[string]relayprofile.Registration) (task.FailureClass, error) {
 	d, o := s.dependencies, s.observations
 	endpoint, err := v2.NormalizeRelayEndpoint(s.relays.ReadyRelayURL())
 	if err != nil {
@@ -246,11 +249,8 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 	}
 	s.sleep = newSleepGuard(d.SleepInhibitor, d.Control.Diagnostics)
 	config := o.runtimeConfig(s.relays, s.peers, s.sleep)
-	var activity *shareActivity
-	if d.SetRefreshDemand != nil {
-		activity = &shareActivity{now: d.Control.Now, setDemand: d.SetRefreshDemand, diagnostics: d.Control.Diagnostics}
-		config.AccessActivity = activity
-	}
+	activity := &d.Controller.activity
+	config.AccessActivity = activity
 	s.factory, err = s.prepared.NewRuntimeFactory(config)
 	if err != nil {
 		return task.FailureLocal, err
@@ -263,8 +263,10 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 	}
 	// Admission belongs to the share lifetime, so callers need no presentation
 	// acknowledgement to make a returned capability usable.
-	s.server = startSessionServer(resourceContext, s.factory, s.relays, o)
 	registrations := s.freezePublishedRegistrations(initial, candidates)
+	attributed := activity.publish(ctx, d, request, registrations.Candidates)
+	defer activity.stop()
+	s.server = startSessionServer(resourceContext, s.factory, s.relays, o)
 	if status, ok := s.relays.(interface{ Status() relayset.SenderStatus }); ok {
 		seqBefore := s.availability.sequence()
 		current := status.Status().Availability
@@ -276,11 +278,13 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 		return task.FailureNone, nil
 	}
 	s.ready = true
-	var idleCheck <-chan time.Time
-	if activity != nil {
-		idleCheck = activity.published()
-		defer activity.stop()
-	}
+	watchCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		activity.watch(watchCtx, d.Clock)
+	}()
+	defer func() { cancel(); <-done }()
 	o.emit(Observation{Milestone: ShareReady})
 	d.Control.NotifyStateChanged()
 	// Optional warming follows readiness and retains its own bounded background
@@ -294,8 +298,9 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 			return task.FailureNone, nil
 		case err := <-s.server.done:
 			return task.FailureNetwork, err
-		case <-idleCheck:
-			activity.checkIdle()
+		case <-attributed:
+			attributed = nil
+			activity.allowRecovery()
 		}
 	}
 }

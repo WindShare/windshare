@@ -15,6 +15,28 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
+func TestSenderLifecycleChecksOwnerBeforeDialAndLateInstall(t *testing.T) {
+	for _, allowDial := range []bool{false, true} {
+		recovered := &senderRelayTestEndpoint{}
+		dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+			return NewSenderConnection(recovered), nil
+		}}
+		config := newSenderRelayTestConfig(t, nil, dialer, newSenderRelayTestClock())
+		config.AllowRecovery = func() bool { calls, _ := dialer.Snapshot(); return allowDial && len(calls) == 0 }
+		lifecycle, err := NewSenderLifecycle(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lifecycle.recover(t.Context()); !errors.Is(err, ErrStopped) {
+			t.Fatalf("recovery = %v", err)
+		}
+		calls, _ := dialer.Snapshot()
+		if (len(calls) == 1) != allowDial || int(recovered.closeCalls.Load()) != len(calls) || lifecycle.generation != 0 {
+			t.Fatalf("allow dial %v, dials %d, closed %d, generation %d", allowDial, len(calls), recovered.closeCalls.Load(), lifecycle.generation)
+		}
+	}
+}
+
 func TestSenderRelayRecoveryRetriesUnexpectedDisconnectWithBackoff(t *testing.T) {
 	disconnect := errors.New("unexpected relay disconnect")
 	transient := errors.New("relay temporarily unavailable")

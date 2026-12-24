@@ -71,7 +71,9 @@ func TestIdleSharesRetainTaskOwnershipWithoutRefreshDemand(t *testing.T) {
 		first.StopShare()
 		<-first.Done()
 		checkDemand(0)
-		b.RootPreloaded()
+		if b.BeginRequest() {
+			b.EndRootPreload(true)
+		}
 		checkDemand(1)
 		time.Sleep(3 * time.Hour)
 		checkDemand(0)

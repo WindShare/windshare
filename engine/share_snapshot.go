@@ -22,6 +22,7 @@ type ShareSourceIssue = share.SourceIssue
 // ShareSnapshot separates retained startup from lifecycle and current relay
 // admission. Existing P2P transfers do not depend on relay availability.
 type ShareSnapshot struct {
+	Idle              ShareIdleStatus
 	State             TaskState
 	Startup           ShareStartupState
 	Ready             ShareReady
@@ -77,6 +78,7 @@ func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 			if projectionErr == nil {
 				snapshot.Startup = ShareReadyReached
 				snapshot.Ready = ready
+				snapshot.Idle = current.controller.IdleStatus()
 			}
 		}
 	} else if status.AuthorizationRequired {

@@ -40,6 +40,10 @@ func TestAnonymousAttributionWaitsForEveryRegistrationOutcome(t *testing.T) {
 			service := testService(t, config)
 			share := service.NewShareAuthorization(t.Context())
 			defer share.Close()
+			pending, resolved := share.Attribution()
+			if pending != serviceauthority.ShareAttributionPending || resolved == nil {
+				t.Fatal("missing pending attribution")
+			}
 			for _, address := range []string{"primary", "secondary"} {
 				service.nodes.put(address, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 			}
@@ -74,6 +78,19 @@ func TestAnonymousAttributionWaitsForEveryRegistrationOutcome(t *testing.T) {
 				wantBearer = ticket.Ticket
 			}
 			requireBearer(t, backup, wantBearer)
+			select {
+			case <-resolved:
+			default:
+				t.Fatal("missing attribution notification")
+			}
+			identity, changed := share.Attribution()
+			want := serviceauthority.ShareAttributionAnonymous
+			if test.wantAccount {
+				want = serviceauthority.ShareAttributionAccount
+			}
+			if changed != nil || identity != want {
+				t.Fatalf("final attribution = %v, want %v", identity, want)
+			}
 		})
 	}
 }

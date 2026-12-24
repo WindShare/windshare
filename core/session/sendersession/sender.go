@@ -106,7 +106,7 @@ func (function InitialLaneIDSourceFunc) NextInitialLaneID() (uint32, error) {
 // handshake. An omitted or undelivered preload does not constitute a read.
 type AccessActivity interface {
 	contentflow.RequestActivity
-	RootPreloaded()
+	EndRootPreload(delivered bool)
 }
 
 type FactoryConfig struct {
@@ -456,12 +456,18 @@ func (factory *Factory) completeSenderHandshake(
 	if err != nil {
 		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)
 	}
-	if err := channel.Send(ctx, framechannel.Frame(server.Encoded())); err != nil {
+	preloading := server.RootPreloadCiphertextLen() > 0 && factory.accessActivity != nil
+	if preloading && !factory.accessActivity.BeginRequest() {
+		keys.Destroy()
+		return protocolsession.SessionKeys{}, 0, context.Canceled
+	}
+	err = channel.Send(ctx, framechannel.Frame(server.Encoded()))
+	if preloading {
+		factory.accessActivity.EndRootPreload(err == nil)
+	}
+	if err != nil {
 		keys.Destroy()
 		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)
-	}
-	if server.RootPreloadCiphertextLen() > 0 && factory.accessActivity != nil {
-		factory.accessActivity.RootPreloaded()
 	}
 	factory.observeHandshakeRootPreload(
 		keys.ProtocolSessionID(),

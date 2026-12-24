@@ -12,6 +12,7 @@ import (
 // Controller retains the first service-ready result independently of diagnostic
 // delivery and caller presentation. Closing readyDone publishes immutable state.
 type Controller struct {
+	activity         shareActivity
 	mu               sync.Mutex
 	relayStatus      func() relayset.SenderStatus
 	finalRelayStatus relayset.SenderStatus

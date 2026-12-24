@@ -31,7 +31,7 @@ type SemanticOutbound interface {
 // RequestActivity brackets decoded receiver reads, including response delivery.
 // Implementations are shared across concurrent sessions and must not wait on I/O.
 type RequestActivity interface {
-	BeginRequest()
+	BeginRequest() bool
 	EndRequest()
 }
 
@@ -241,7 +241,9 @@ func (h *SenderHandler) processOpen(ctx context.Context, op protocolsession.Oper
 		return context.Canceled
 	}
 	if h.activity != nil {
-		h.activity.BeginRequest()
+		if !h.activity.BeginRequest() {
+			return context.Canceled
+		}
 		defer h.activity.EndRequest()
 	}
 	results, err := h.service.Open(ctx, request)
@@ -310,7 +312,9 @@ func (h *SenderHandler) processBlocks(ctx context.Context, op protocolsession.Op
 		return context.Canceled
 	}
 	if h.activity != nil {
-		h.activity.BeginRequest()
+		if !h.activity.BeginRequest() {
+			return context.Canceled
+		}
 		defer h.activity.EndRequest()
 	}
 	count, err := h.service.ServeBlocks(ctx, operationID, request, func(sendContext context.Context, message protocolsession.Message) error {

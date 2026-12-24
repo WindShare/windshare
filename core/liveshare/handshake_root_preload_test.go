@@ -22,9 +22,13 @@ import (
 
 type preloadCounter struct{ sent atomic.Int32 }
 
-func (*preloadCounter) BeginRequest()    {}
-func (*preloadCounter) EndRequest()      {}
-func (p *preloadCounter) RootPreloaded() { p.sent.Add(1) }
+func (*preloadCounter) BeginRequest() bool { return true }
+func (*preloadCounter) EndRequest()        {}
+func (p *preloadCounter) EndRootPreload(delivered bool) {
+	if delivered {
+		p.sent.Add(1)
+	}
+}
 
 func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(t *testing.T) {
 	t.Run("single_folder_preloads_synthetic_root", func(t *testing.T) {

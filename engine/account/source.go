@@ -42,6 +42,7 @@ type attributionReservation struct {
 type ShareAuthorization struct {
 	service           *Service
 	attribution       shareAttribution
+	attributed        chan struct{}
 	reservation       *attributionReservation
 	credential        *credentialSession
 	nodes             map[string]struct{}
@@ -129,6 +130,28 @@ func (share *ShareAuthorization) bindSelectionLocked(record Record) {
 	share.selectionErr = nil
 }
 
+// Attribution only settles once. A dedicated signal keeps unrelated credential
+// refreshes out of the share's lifetime and avoids callbacks under Service.mu.
+func (share *ShareAuthorization) Attribution() (serviceauthority.ShareAttribution, <-chan struct{}) {
+	if share == nil {
+		return serviceauthority.ShareAttributionClosed, nil
+	}
+	share.service.mu.Lock()
+	defer share.service.mu.Unlock()
+	if share.attribution == attributionPending && share.attributed == nil {
+		share.attributed = make(chan struct{})
+	}
+	return share.attribution.public(), share.attributed
+}
+
+func (share *ShareAuthorization) settleAttributionLocked(identity shareAttribution) {
+	share.attribution = identity
+	if share.attributed != nil {
+		close(share.attributed)
+		share.attributed = nil
+	}
+}
+
 func (share *ShareAuthorization) Close() {
 	if share == nil {
 		return
@@ -144,7 +167,7 @@ func (share *ShareAuthorization) closeLocked() {
 		return
 	}
 	service := share.service
-	share.attribution = attributionClosed
+	share.settleAttributionLocked(attributionClosed)
 	share.reservation = nil
 	delete(service.unconfirmedShares, share)
 	delete(service.officialShares, share)
@@ -350,7 +373,7 @@ func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) servic
 
 		// An acknowledgement can be lost after admission. Keep later attempts
 		// on the same attribution as any registration the relay could retain.
-		share.attribution = reservation.identity
+		share.settleAttributionLocked(reservation.identity)
 		share.reservation = nil
 		// Anonymous policy is only consulted while attribution is pending; once
 		// a share commits to account or anonymous admission, stop polling nodes.

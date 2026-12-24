@@ -163,7 +163,9 @@ func (handler *catalogHandler) serve(
 		return context.Canceled
 	}
 	if handler.activity != nil {
-		handler.activity.BeginRequest()
+		if !handler.activity.BeginRequest() {
+			return context.Canceled
+		}
 		defer handler.activity.EndRequest()
 	}
 	payload, err := handler.service.Serve(ctx, request, handler.progressObserver(op))

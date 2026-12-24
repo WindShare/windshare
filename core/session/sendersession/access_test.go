@@ -18,9 +18,14 @@ type accessCounts struct {
 	started, ended, preloads atomic.Int32
 }
 
-func (c *accessCounts) BeginRequest()  { c.started.Add(1) }
-func (c *accessCounts) EndRequest()    { c.ended.Add(1) }
-func (c *accessCounts) RootPreloaded() { c.preloads.Add(1) }
+func (c *accessCounts) BeginRequest() bool { c.started.Add(1); return true }
+func (c *accessCounts) EndRequest()        { c.ended.Add(1) }
+func (c *accessCounts) EndRootPreload(delivered bool) {
+	c.ended.Add(1)
+	if delivered {
+		c.preloads.Add(1)
+	}
+}
 
 func TestSenderAccessFollowsReadsAcrossCatalogAndContent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
