@@ -48,6 +48,9 @@ echo "-- Official wsrelay upgrade helper"
 bash scripts/deploy/network/install-wsrelay.tests.sh
 
 # Disable bytecode writes so local hygiene runs leave the working tree clean.
+echo "-- Native relay load analysis"
+python3 -B -m unittest scripts/deploy/network/analyze_relay_load_test.py
+
 echo "-- Official web release installer"
 python3 -B -m unittest scripts/deploy/network/install_web_test.py
 

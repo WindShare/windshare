@@ -53,10 +53,27 @@ records. Private keys and API credentials stay outside the checkout.
 
 For subsequent binary changes use the [host installer](#official-node-upgrades).
 
-Each minute, `node_load_summary` samples capacity and activity. Compare changes in
-`*_refusals_total` within one process. Each refusal records the deciding limit.
-Retries are separate attempts. Successful handovers do not count. The broader
-`admission_refusals_total` overlaps these counters and must not be added to them.
+### Relay capacity
+
+Run the [offline analyzer](../../scripts/deploy/network/analyze-relay-load.py) with Python 3.10+
+on the node, or pass a chronological wsrelay JSONL file as its argument.
+
+```sh
+journalctl -u windshare-network --since '24 hours ago' --all -o json --grep 'node_started|node_load_summary' |
+  python3 scripts/deploy/network/analyze-relay-load.py
+```
+
+The report groups minute samples by `node_id`. Use `--high-watermark 80` to change
+the default 85% threshold and `--json` for coverage and per-tier idle counts.
+P95 uses nearest rank. High time spans adjacent high samples under the same
+configured limit. One isolated peak adds no time. A zero public threshold is
+reported separately. Keep `node_started` in raw logs. Restarts, counter decreases
+and gaps over 90 seconds break runs and exclude that interval from deltas.
+
+Compare sustained pressure with refusals between high samples. Tier rows share
+pool refusal counters and can overlap. The separate totals count each denied
+attempt (including retries) once at its deciding gate across usable intervals.
+Successful handovers are excluded. Never add `admission_refusals_total` to these counts.
 
 - `resident_shares` counts each share once, including reservations, Grace and recovery.
   Compare this total to `resident_limit`, `resident_standard_limit` or
@@ -77,20 +94,17 @@ Retries are separate attempts. Successful handovers do not count. The broader
   their reserve. Check for sustained sender or resident pressure before considering
   idle eviction. HTTP, control, rate or single-source spikes alone cannot justify it.
 
-Idle counts cover published registrations with no confirmed receiver.
-First and repeat activations count transitions from
-zero to one confirmed receiver since process start. Current idle times and waits
-before activation use overlapping thresholds of ≥6m, ≥10m, ≥1h, ≥6h, ≥24h, ≥72h and ≥96h.
-To measure late first visits, divide the increase in `first_activations_after_6m_total`
-by the increase in `first_activations_total` over the same interval within one process.
-Grace hides a route from published and idle counts but preserves history on resume. A fresh
-registration starts over. Other relays and direct transfers are invisible here.
+Activation means going from zero to one confirmed receiver. First and repeat
+waits use overlapping cutoffs and matched counter intervals. Grace hides a route
+but preserves its history on resume. Fresh registration starts over.
 
-To estimate public routes past the proposed local cutoffs, add
-`idle_anonymous_ge_6m` and `idle_standard_ge_10m` (accounts and non-owner credentials).
-`idle_anonymous_ge_10m` is a subset of the first count. Exclude `idle_owner_ge_10m`.
-Tiers use the current owner policy. Routes missing from the separate resident
-sample count only toward overall idle totals. These counts do not trigger eviction.
+Idle candidates sum `idle_anonymous_ge_6m` and `idle_standard_ge_10m` (accounts and
+non-owner credentials) per high sample. Only published routes with no confirmed
+receiver and a known current tier qualify. A route can recur across samples.
+Direct transfers and other relays are invisible here. Late visits cannot establish
+an eviction error rate. Analysis never triggers eviction.
+
+### Donations Worker
 
 For the independent donations Worker, provision `donate.ourworld.top` as a SaaS custom
 hostname with the same fallback. Issue and register its DNS-01 certificate on `cn1` as below,
