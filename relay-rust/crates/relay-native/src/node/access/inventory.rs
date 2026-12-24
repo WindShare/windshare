@@ -49,7 +49,7 @@ impl State {
     fn resident_attributions(
         &self,
         durable: Inventory,
-    ) -> impl Iterator<Item = Attribution> + use<> {
+    ) -> impl Iterator<Item = (ShareId, Attribution)> + use<> {
         let mut committed = durable.keys();
         let mut next = committed.next();
         let mut pending = Vec::new();
@@ -58,10 +58,10 @@ impl State {
                 next = committed.next();
             }
             if next != Some(share) {
-                pending.push(resident.attribution());
+                pending.push((*share, resident.attribution()));
             }
         }
-        durable.into_values().chain(pending)
+        durable.into_iter().chain(pending)
     }
 }
 
@@ -82,7 +82,7 @@ impl Service {
 
         let mut resident_shares = 0;
         let mut resident_accounts = BTreeSet::new();
-        for attribution in residents {
+        for (_, attribution) in residents {
             resident_shares += 1;
             if let Attribution::Account {
                 issuer: actual,
@@ -102,7 +102,11 @@ impl Service {
         }
     }
 
-    pub(in crate::node) fn resident_load(&self, durable: Inventory) -> ResidentLoad {
+    pub(in crate::node) fn resident_load(
+        &self,
+        durable: Inventory,
+        mut observe_tier: impl FnMut(ShareId, CapacityTier),
+    ) -> ResidentLoad {
         let state = self.read();
         let residents = state.resident_attributions(durable);
         let policy = Arc::clone(&state.policy);
@@ -118,9 +122,12 @@ impl Service {
         };
         drop(state);
 
-        for attribution in residents {
+        // Use one policy revision for both views even if the owner list changes mid-scan.
+        for (share, attribution) in residents {
+            let tier = policy.tier_for(attribution);
+            observe_tier(share, tier);
             match attribution {
-                Attribution::Credential { .. } if policy.owner(attribution) => load.owner += 1,
+                Attribution::Credential { .. } if tier == CapacityTier::Owner => load.owner += 1,
                 Attribution::Credential { .. } => load.credential += 1,
                 Attribution::Account { .. } => load.account += 1,
                 Attribution::Anonymous => load.anonymous += 1,

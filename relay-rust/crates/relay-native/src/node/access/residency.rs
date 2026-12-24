@@ -87,7 +87,7 @@ impl Residency {
     }
 
     pub(crate) fn role_tier(&self) -> CapacityTier {
-        self.access.read().tier_for(self.attribution)
+        self.access.read().policy.tier_for(self.attribution)
     }
 
     pub(crate) fn sender_registered(&self, source: IpAddr) {
@@ -234,7 +234,7 @@ impl State {
         attribution: Attribution,
         source: IpAddr,
     ) -> Result<Resident, AdmitFailure> {
-        let tier = self.tier_for(attribution);
+        let tier = self.policy.tier_for(attribution);
         if tier == CapacityTier::Standard {
             let principal = attribution.principal(*share.as_bytes());
             if self.at_resident_limit(self.policy.shares_per_principal, |id, resident| {

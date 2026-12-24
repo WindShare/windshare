@@ -1,5 +1,5 @@
 //! Node-local observations stay independent of the signed authority report.
-use super::Runtime;
+use super::{Runtime, idle::IdleByTier};
 use crate::{
     connection::load::{PoolSnapshot, PublicSnapshot},
     storage::Database,
@@ -21,14 +21,17 @@ impl Runtime {
     fn log_load_summary(&self) {
         let store = self.state.lock().expect("node state").control.clone();
         let durable = store.as_ref().map_or_default(Database::resident_inventory);
-        let residents = self.access.resident_load(durable);
+        let registrations = self.metrics.registrations().summary();
+        let mut by_tier = IdleByTier::default();
+        let residents = self.access.resident_load(durable, |share, tier| {
+            by_tier.observe(&registrations, share, tier);
+        });
         let summary = self.snapshot();
         let connections = summary.connections.as_ref();
         let senders = connections.map(|c| &c.senders);
         let receivers = connections.map(|c| &c.receivers);
         let controls = connections.map(|c| &c.controls);
         let public = connections.and_then(|c| c.public.as_ref());
-        let registrations = self.metrics.registrations().summary();
         let idle = registrations.idle;
         let first = registrations.first_activations;
         let repeat = registrations.repeat_activations;
@@ -104,6 +107,10 @@ impl Runtime {
             idle_registrations = idle.total,
             idle_registrations_ge_6m = idle.m6,
             idle_registrations_ge_10m = idle.m10,
+            idle_anonymous_ge_6m = by_tier.anonymous_m6,
+            idle_anonymous_ge_10m = by_tier.anonymous_m10,
+            idle_standard_ge_10m = by_tier.standard_m10,
+            idle_owner_ge_10m = by_tier.owner_m10,
             idle_registrations_ge_1h = idle.h1,
             idle_registrations_ge_6h = idle.h6,
             idle_registrations_ge_24h = idle.h24,

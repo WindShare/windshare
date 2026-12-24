@@ -161,8 +161,8 @@ fn resident_quotas_are_distinct_from_exhausting_the_node() {
     assert_eq!(full["share_actor_refusals_total"], 0);
 }
 
-#[test]
-fn resident_slot_survives_grace_and_actor_replacement_until_stop() {
+#[tokio::test(start_paused = true)]
+async fn resident_slot_survives_grace_and_actor_replacement_until_stop() {
     let fixture = Fixture::new();
     let identity = fixture.identity();
     let share = identity.share;
@@ -181,11 +181,19 @@ fn resident_slot_survives_grace_and_actor_replacement_until_stop() {
     store.execute(share, &work[0]).unwrap();
     let routes = node.metrics.registrations();
     routes.publish(share);
-    assert_eq!(load_fields(&node)["resident_shares"], 1);
+    let disconnect = Duration::from_secs(1);
+    advance(Duration::from_mins(10).checked_sub(disconnect).unwrap()).await;
+    let published = load_fields(&node);
+    assert_eq!(published["resident_shares"], 1);
+    assert_eq!(published["idle_anonymous_ge_6m"], 1);
+    assert_eq!(published["idle_anonymous_ge_10m"], 0);
     routes.suspend(share);
+    advance(disconnect).await;
     let grace = load_fields(&node);
     assert_eq!(grace["published_registrations"], 0);
     assert_eq!(grace["idle_registrations"], 0);
+    assert_eq!(grace["idle_anonymous_ge_6m"], 0);
+    assert_eq!(grace["idle_anonymous_ge_10m"], 0);
     assert_eq!(grace["resident_anonymous"], 1);
     drop(pending);
     assert_eq!(load_fields(&node)["resident_shares"], 1);
@@ -195,16 +203,19 @@ fn resident_slot_survives_grace_and_actor_replacement_until_stop() {
     let resumed = load_fields(&node);
     assert_eq!(resumed["published_registrations"], 1);
     assert_eq!(resumed["resident_shares"], 1);
+    assert_eq!(resumed["idle_anonymous_ge_10m"], 1);
     for operation in &work[1..] {
         store.execute(share, operation).unwrap();
     }
     routes.remove(share);
     drop(restored);
-    assert_eq!(load_fields(&node)["resident_shares"], 0);
+    let stopped = load_fields(&node);
+    assert_eq!(stopped["resident_shares"], 0);
+    assert_eq!(stopped["idle_anonymous_ge_6m"], 0);
 }
 
-#[test]
-fn resident_counts_follow_current_owner_policy_and_count_shares_across_issuers() {
+#[tokio::test(start_paused = true)]
+async fn resident_and_idle_counts_follow_current_owner_policy_across_issuers() {
     let node = Runtime::default();
     let mut policy = Policy {
         max_resident_shares: 18,
@@ -213,11 +224,8 @@ fn resident_counts_follow_current_owner_policy_and_count_shares_across_issuers()
         ..Policy::default()
     };
     node.access.configure(policy.clone()).unwrap();
-    let restore = |id, attribution| {
-        node.access
-            .restore(ShareId::new([id; 12]).unwrap(), attribution)
-            .unwrap()
-    };
+    let share = |id| ShareId::new([id; 12]).unwrap();
+    let restore = |id, attribution| node.access.restore(share(id), attribution).unwrap();
     let credential = |id| Attribution::Credential {
         principal: [id; 16],
         credential: [id; 16],
@@ -237,6 +245,21 @@ fn resident_counts_follow_current_owner_policy_and_count_shares_across_issuers()
         restore(7, Attribution::Anonymous),
         restore(7, Attribution::Anonymous),
     ];
+    let routes = node.metrics.registrations();
+    // One active account, one unpublished lease, and one route missing from
+    // the independent inventory sample must not inflate any tier.
+    for id in [1, 2, 3, 4, 5, 7, 8] {
+        routes.publish(share(id));
+    }
+    routes.activate(share(5));
+    let tick = Duration::from_millis(1);
+    advance(Duration::from_mins(10).checked_sub(tick).unwrap()).await;
+    let before = load_fields(&node);
+    assert_eq!(before["idle_anonymous_ge_6m"], 1);
+    assert_eq!(before["idle_anonymous_ge_10m"], 0);
+    assert_eq!(before["idle_standard_ge_10m"], 0);
+    assert_eq!(before["idle_owner_ge_10m"], 0);
+    advance(tick).await;
     let fields = load_fields(&node);
     assert_eq!(fields["resident_limit"], 18);
     assert_eq!(fields["resident_standard_limit"], 16);
@@ -247,6 +270,10 @@ fn resident_counts_follow_current_owner_policy_and_count_shares_across_issuers()
     assert_eq!(fields["resident_account"], 3);
     assert_eq!(fields["resident_anonymous"], 1);
     assert_eq!(fields["resident_public"], 6);
+    assert_eq!(fields["idle_registrations_ge_10m"], 6);
+    assert_eq!(fields["idle_anonymous_ge_10m"], 1);
+    assert_eq!(fields["idle_standard_ge_10m"], 3);
+    assert_eq!(fields["idle_owner_ge_10m"], 1);
 
     policy.max_resident_shares = 5;
     policy.owner_principals = vec![[2; 16]];
@@ -257,6 +284,9 @@ fn resident_counts_follow_current_owner_policy_and_count_shares_across_issuers()
     assert_eq!(reduced["resident_owner"], 2);
     assert_eq!(reduced["resident_credential"], 1);
     assert_eq!(reduced["resident_public"], 5);
+    assert_eq!(reduced["idle_standard_ge_10m"], 2);
+    assert_eq!(reduced["idle_owner_ge_10m"], 2);
+    assert_eq!(reduced["idle_anonymous_ge_10m"], 1);
 }
 
 #[test]
@@ -334,18 +364,23 @@ async fn load_log_includes_exact_minute_cutoffs_for_first_and_repeat_visits() {
     let node = Runtime::default();
     let registrations = node.metrics.registrations();
     let share = ShareId::new([1; 12]).unwrap();
+    let _lease = node.access.restore(share, Attribution::Anonymous).unwrap();
     let tick = Duration::from_millis(1);
     registrations.publish(share);
     advance(Duration::from_mins(6).checked_sub(tick).unwrap()).await;
     let early = load_fields(&node);
     assert_eq!(early["idle_registrations"], 1);
     assert_eq!(early["idle_registrations_ge_6m"], 0);
+    assert_eq!(early["idle_anonymous_ge_6m"], 0);
     advance(tick).await;
     let six = load_fields(&node);
     assert_eq!(six["idle_registrations_ge_6m"], 1);
     assert_eq!(six["idle_registrations_ge_10m"], 0);
+    assert_eq!(six["idle_anonymous_ge_6m"], 1);
+    assert_eq!(six["idle_anonymous_ge_10m"], 0);
     registrations.activate(share);
     registrations.last_session_ended(share);
+    assert_eq!(load_fields(&node)["idle_anonymous_ge_6m"], 0);
 
     advance(Duration::from_mins(10).checked_sub(tick).unwrap()).await;
     assert_eq!(load_fields(&node)["idle_registrations_ge_10m"], 0);
@@ -354,6 +389,8 @@ async fn load_log_includes_exact_minute_cutoffs_for_first_and_repeat_visits() {
     assert_eq!(ten["idle_registrations_ge_6m"], 1);
     assert_eq!(ten["idle_registrations_ge_10m"], 1);
     assert_eq!(ten["idle_registrations_ge_1h"], 0);
+    assert_eq!(ten["idle_anonymous_ge_6m"], 1);
+    assert_eq!(ten["idle_anonymous_ge_10m"], 1);
     registrations.activate(share);
 
     // Distinct counts make a swapped or duplicated log field observable.
@@ -364,6 +401,8 @@ async fn load_log_includes_exact_minute_cutoffs_for_first_and_repeat_visits() {
     registrations.activate(share);
     let active = load_fields(&node);
     assert_eq!(active["idle_registrations"], 0);
+    assert_eq!(active["idle_anonymous_ge_6m"], 0);
+    assert_eq!(active["idle_anonymous_ge_10m"], 0);
     assert_eq!(active["first_activations_total"], 1);
     assert_eq!(active["first_activations_after_6m_total"], 1);
     assert_eq!(active["first_activations_after_10m_total"], 0);

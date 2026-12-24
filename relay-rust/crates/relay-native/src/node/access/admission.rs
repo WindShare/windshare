@@ -199,7 +199,7 @@ impl Service {
                 state
                     .authorized_identity(share, Some(bearer), Some(Ok(proof.as_ref())), now)
                     .map_or(CapacityTier::Anonymous, |identity| {
-                        state.tier_for(identity.attribution())
+                        state.policy.tier_for(identity.attribution())
                     })
             });
         drop(state);
@@ -304,7 +304,7 @@ impl State {
             .and_then(|entry| self.local_attribution(entry))
             .filter(|value| !self.denied(share, *value))
         {
-            return Some(self.tier_for(attribution));
+            return Some(self.policy.tier_for(attribution));
         }
 
         // JOIN, RESUME and STOP normally arrive without a node credential. A

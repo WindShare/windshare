@@ -448,15 +448,4 @@ impl State {
     fn denied(&self, share: ShareId, attribution: Attribution) -> bool {
         self.denial_reason(share, attribution).is_some()
     }
-
-    fn tier_for(&self, attribution: Attribution) -> crate::connection::CapacityTier {
-        use crate::connection::CapacityTier;
-        if self.policy.owner(attribution) {
-            CapacityTier::Owner
-        } else if matches!(attribution, Attribution::Anonymous) {
-            CapacityTier::Anonymous
-        } else {
-            CapacityTier::Standard
-        }
-    }
 }

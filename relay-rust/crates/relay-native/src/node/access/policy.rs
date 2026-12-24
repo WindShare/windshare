@@ -1,4 +1,5 @@
 use super::{AuthorityState, CredentialIndex, DeviceKeys, Service, control::Authorities};
+use crate::connection::CapacityTier;
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -73,11 +74,7 @@ impl Default for Policy {
 }
 
 impl Policy {
-    pub(in crate::node) const fn share_limit(
-        &self,
-        tier: crate::connection::CapacityTier,
-    ) -> usize {
-        use crate::connection::CapacityTier;
+    pub(in crate::node) const fn share_limit(&self, tier: CapacityTier) -> usize {
         let public = self.max_resident_shares - self.owner_reserved_shares;
         match tier {
             CapacityTier::Owner => self.max_resident_shares,
@@ -88,6 +85,14 @@ impl Policy {
 
     pub(super) fn owner(&self, attribution: Attribution) -> bool {
         matches!(attribution, Attribution::Credential { principal, .. } if self.owner_principals.contains(&principal))
+    }
+
+    pub(super) fn tier_for(&self, attribution: Attribution) -> CapacityTier {
+        match attribution {
+            Attribution::Anonymous => CapacityTier::Anonymous,
+            Attribution::Credential { .. } if self.owner(attribution) => CapacityTier::Owner,
+            Attribution::Account { .. } | Attribution::Credential { .. } => CapacityTier::Standard,
+        }
     }
 
     pub(in crate::node) fn generations(&self) -> Result<Vec<Generation>> {

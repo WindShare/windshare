@@ -1,5 +1,6 @@
 //! Local receiver activity cannot establish whether a link is idle on other routes.
 
+use crate::connection::CapacityTier;
 use std::{
     collections::BTreeMap,
     sync::{Mutex, MutexGuard},
@@ -7,6 +8,9 @@ use std::{
 };
 use tokio::time::Instant;
 use windshare_relay_core::identifiers::ShareId;
+
+const SIX_MINUTES: Duration = Duration::from_mins(6);
+const TEN_MINUTES: Duration = Duration::from_mins(10);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Thresholds {
@@ -24,8 +28,8 @@ impl Thresholds {
     fn count(&mut self, elapsed: Duration) {
         // Include short waits in the denominator. Each cutoff overlaps all longer waits.
         self.total += 1;
-        self.m6 += u64::from(elapsed >= Duration::from_mins(6));
-        self.m10 += u64::from(elapsed >= Duration::from_mins(10));
+        self.m6 += u64::from(elapsed >= SIX_MINUTES);
+        self.m10 += u64::from(elapsed >= TEN_MINUTES);
         self.h1 += u64::from(elapsed >= Duration::from_hours(1));
         self.h6 += u64::from(elapsed >= Duration::from_hours(6));
         self.h24 += u64::from(elapsed >= Duration::from_hours(24));
@@ -34,12 +38,50 @@ impl Thresholds {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct Summary {
     pub published: u64,
     pub idle: Thresholds,
     pub first_activations: Thresholds,
     pub repeat_activations: Thresholds,
+    idle_routes: Vec<(ShareId, Duration)>,
+}
+
+impl Summary {
+    // The registration scan preserves ShareId order. Lookups run after both
+    // locks are released and need no second index or per-route identity cache.
+    fn idle_duration(&self, share: ShareId) -> Option<Duration> {
+        let index = self
+            .idle_routes
+            .binary_search_by_key(&share, |&(id, _)| id)
+            .ok()?;
+        Some(self.idle_routes[index].1)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct IdleByTier {
+    pub anonymous_m6: u64,
+    pub anonymous_m10: u64,
+    pub standard_m10: u64,
+    pub owner_m10: u64,
+}
+
+impl IdleByTier {
+    pub fn observe(&mut self, summary: &Summary, share: ShareId, tier: CapacityTier) {
+        let Some(elapsed) = summary.idle_duration(share) else {
+            return;
+        };
+        let m10 = u64::from(elapsed >= TEN_MINUTES);
+        match tier {
+            CapacityTier::Anonymous => {
+                self.anonymous_m6 += u64::from(elapsed >= SIX_MINUTES);
+                self.anonymous_m10 += m10;
+            }
+            CapacityTier::Standard => self.standard_m10 += m10,
+            CapacityTier::Owner => self.owner_m10 += m10,
+        }
+    }
 }
 
 enum Activity {
@@ -119,17 +161,21 @@ impl Registrations {
         let mut summary = Summary {
             first_activations: state.first_activations,
             repeat_activations: state.repeat_activations,
+            idle_routes: Vec::with_capacity(state.routes.len()),
             ..Summary::default()
         };
-        for route in state.routes.values().filter(|route| route.published) {
+        for (&share, route) in state.routes.iter().filter(|(_, route)| route.published) {
             summary.published += 1;
             if let Activity::AwaitingFirst(since) | Activity::BetweenSessions(since) =
                 route.activity
             {
-                summary.idle.count(now.duration_since(since));
+                summary.idle_routes.push((share, now.duration_since(since)));
             }
         }
         drop(state);
+        for &(_, elapsed) in &summary.idle_routes {
+            summary.idle.count(elapsed);
+        }
         summary
     }
 }

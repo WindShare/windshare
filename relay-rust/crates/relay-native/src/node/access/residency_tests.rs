@@ -19,10 +19,20 @@ fn both_resident_views_prefer_committed_shares_between_pending_leases() {
             },
         )
     });
-    let local = service.resident_load(BTreeMap::from(committed));
+    let mut tiers = BTreeMap::new();
+    let local = service.resident_load(BTreeMap::from(committed), |id, tier| {
+        assert_eq!(tiers.insert(id, tier), None);
+    });
     let status = service.resident_snapshot(issuer, BTreeMap::from(committed));
     assert_eq!(local.account, 4);
     assert_eq!(local.anonymous, 3);
+    assert_eq!(tiers.len(), local.total());
+    for id in [2, 3, 5, 6] {
+        assert_eq!(tiers[&share(id)], CapacityTier::Standard);
+    }
+    for id in [1, 4, 7] {
+        assert_eq!(tiers[&share(id)], CapacityTier::Anonymous);
+    }
     assert_eq!(local.total() as u64, status.resident_shares);
     assert_eq!(status.resident_accounts.len(), 4);
 }

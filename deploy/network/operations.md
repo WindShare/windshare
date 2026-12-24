@@ -86,6 +86,12 @@ by the increase in `first_activations_total` over the same interval within one p
 Grace hides a route from published and idle counts but preserves history on resume. A fresh
 registration starts over. Other relays and direct transfers are invisible here.
 
+To estimate public routes past the proposed local cutoffs, add
+`idle_anonymous_ge_6m` and `idle_standard_ge_10m` (accounts and non-owner credentials).
+`idle_anonymous_ge_10m` is a subset of the first count. Exclude `idle_owner_ge_10m`.
+Tiers use the current owner policy. Routes missing from the separate resident
+sample count only toward overall idle totals. These counts do not trigger eviction.
+
 For the independent donations Worker, provision `donate.ourworld.top` as a SaaS custom
 hostname with the same fallback. Issue and register its DNS-01 certificate on `cn1` as below,
 then import [the donations ingress](../../services/donations/ingress.Caddyfile). From
