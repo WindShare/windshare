@@ -145,6 +145,70 @@ func pendingStartupRegistration() *waitingRegistration {
 	return &waitingRegistration{endpoint: newEndpoint(), ready: make(chan struct{}), observed: make(chan struct{})}
 }
 
+func TestFullNetworkPreservesLoginAfterCommunityAttempt(t *testing.T) {
+	for _, outcome := range []string{"unverified", "deferred", "refused", "retrying"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				peer := relayplan.Candidate{URL: "peer", Source: relayplan.Community, Verified: outcome != "unverified"}
+				if outcome == "deferred" {
+					peer.ServerRetryAt = time.Now().Add(time.Minute)
+				}
+				plan := relayplan.Plan{
+					Network: []relayplan.Candidate{{URL: "a", Source: relayplan.Official}, {URL: "b", Source: relayplan.Official}},
+					Standby: []relayplan.Candidate{peer},
+				}
+				for i := range MaximumEndpoints - len(plan.Network) {
+					plan.Configured = append(plan.Configured, relayplan.Candidate{URL: fmt.Sprintf("own-%d", i), Source: relayplan.Configured})
+				}
+				a, b, community := pendingStartupRegistration(), pendingStartupRegistration(), pendingStartupRegistration()
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					switch url {
+					case "a":
+						return a, nil
+					case "b":
+						return b, nil
+					case "peer":
+						if outcome == "refused" {
+							return nil, errors.New("registration refused")
+						}
+						return community, nil
+					default:
+						return nil, errors.New("configured relay unavailable")
+					}
+				}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
+				synctest.Wait()
+				a.publish(RegistrationNeedsUserAuthorization)
+				b.publish(RegistrationNeedsUserAuthorization)
+				synctest.Wait()
+				if outcome == "retrying" {
+					if set.Status().AuthorizationRequired || !slices.Contains(set.Registrations().Candidates, "peer") {
+						t.Fatalf("login requested before community attempt: %+v", set.Registrations())
+					}
+					community.publish(RegistrationRetrying)
+					synctest.Wait()
+				}
+				want := []string{"a"}
+				if outcome == "unverified" || outcome == "deferred" {
+					want = append(want, "b")
+				}
+				if !set.Status().AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, want) {
+					t.Fatalf("status=%+v registrations=%+v", set.Status(), set.Registrations())
+				}
+				a.publish(RegistrationAvailable)
+				close(a.ready)
+				synctest.Wait()
+				if set.ReadyRelayURL() != "a" || set.Status().AuthorizationRequired {
+					t.Fatalf("original route did not resume after login: %+v", set.Status())
+				}
+			})
+		})
+	}
+}
+
 type rejectingRegistration struct{ *waitingRegistration }
 
 func (e rejectingRegistration) WaitReady(ctx context.Context) error {

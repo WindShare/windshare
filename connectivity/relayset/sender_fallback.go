@@ -35,6 +35,10 @@ type startupFallback struct {
 	dial                   SenderFactory
 	observe                func(Fallback)
 	discover               func(context.Context) (relayplan.Candidate, bool)
+
+	// A verified peer borrowing a login-blocked slot gets a first attempt
+	// before prompting. Its backoff must not hide the user's way forward.
+	authorizationProbe string
 }
 
 type SenderStartup struct {
@@ -100,21 +104,28 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 
 func (s *Sender) advanceStartupLocked(url string, registration routeRegistration, allowZoneSubstitute bool) func() {
 	f := s.startup
-	if f == nil || s.everReady || s.firstReady != "" || s.stopping || s.ctx.Err() != nil {
+	if f == nil || s.frozen || s.everReady || s.firstReady != "" || s.stopping || s.ctx.Err() != nil {
 		return nil
 	}
+	defer s.releaseIdleStartupLocked()
 	if registration.failed() {
 		if notify, advanced := s.fallbackAfterFailureLocked(url, allowZoneSubstitute); advanced {
 			return notify
 		}
-		// A route failure can leave every remaining official route blocked on shared
-		// authorization, or exhaust an active community probe while official routes wait.
-		return s.communityDuringAuthorizationLocked()
+	} else if !registration.waitingAuthorization() {
+		return nil
 	}
-	if registration.waitingAuthorization() {
-		return s.communityDuringAuthorizationLocked()
+	return s.communityDuringAuthorizationLocked(f)
+}
+
+func (s *Sender) releaseIdleStartupLocked() {
+	if f := s.startup; f != nil && !f.hasPendingWork() && s.cancelDiscovery == nil {
+		s.startup = nil
 	}
-	return nil
+}
+
+func (f *startupFallback) hasPendingWork() bool {
+	return len(f.standbyWaves) > 0 || f.authorizationProbe != ""
 }
 
 func (s *Sender) fallbackAfterFailureLocked(url string, allowZoneSubstitute bool) (func(), bool) {
@@ -132,9 +143,6 @@ func (s *Sender) fallbackAfterFailureLocked(url string, allowZoneSubstitute bool
 		}
 	}
 	added := f.takeNextWave(url, s.routes)
-	if len(f.standbyWaves) == 0 && s.cancelDiscovery == nil {
-		s.startup = nil
-	}
 	if len(added) == 0 {
 		return nil, false
 	}
@@ -205,7 +213,7 @@ func (s *Sender) startWaveLocked(f *startupFallback, added []string) {
 	for _, standby := range added {
 		s.startLocked(standby, f.dial)
 	}
-	if len(f.standbyWaves) > 0 || s.cancelDiscovery != nil {
+	if f.hasPendingWork() || s.cancelDiscovery != nil {
 		var retained []string
 		for _, url := range f.active {
 			if _, ok := s.routes[url]; ok {
@@ -249,16 +257,10 @@ func (f *startupFallback) takeStandby(match func(relayplan.Candidate) bool) stri
 	return ""
 }
 
-// Waiting on the shared official account cannot prevent a separately authorized
-// community route from publishing. Keep waiting official routes alive for
-// recovery while rotating through community standbys whenever a community probe
-// fails and every active official route is already blocked or failed.
-func (s *Sender) communityDuringAuthorizationLocked() func() {
-	f := s.startup
-	if f == nil {
-		return nil
-	}
-	var hasOfficialAuthWait bool
+// Discovery and registration changes can arrive in either order. Resolve the
+// same standby choice before publishing any user-action status to the CLI.
+func (s *Sender) communityDuringAuthorizationLocked(f *startupFallback) func() {
+	var waiting, needsUser int
 	var replace string
 	for _, url := range f.active {
 		route := s.routes[url]
@@ -273,15 +275,26 @@ func (s *Sender) communityDuringAuthorizationLocked() func() {
 			continue
 		}
 		if route.waitingAuthorization() {
-			hasOfficialAuthWait = true
+			waiting++
+			if route.state == RegistrationNeedsUserAuthorization {
+				needsUser++
+			}
 			continue
 		}
 		if !route.failed() {
 			return nil
 		}
 	}
-	if !hasOfficialAuthWait {
+	if waiting == 0 {
 		return nil
+	}
+	if needsUser == f.limit && needsUser > 1 {
+		// All slots are blocked on the same user action. Preserve the
+		// highest-ranked paths so login can still resume this share.
+		return s.probeBeforeLoginLocked(f, f.active[len(f.active)-1])
+	}
+	if replace != "" && replace == f.authorizationProbe && needsUser == waiting {
+		return s.probeBeforeLoginLocked(f, replace)
 	}
 	if replace == "" && len(f.active) >= f.limit {
 		replace = s.failedOfficialToRetireLocked(f)
@@ -293,6 +306,28 @@ func (s *Sender) communityDuringAuthorizationLocked() func() {
 	if next == "" {
 		return nil
 	}
+	return s.startAlternativeLocked(f, replace, next, FallbackReasonOfficialAuthWait)
+}
+
+func (s *Sender) probeBeforeLoginLocked(f *startupFallback, replace string) func() {
+	next := f.takeStandby(func(c relayplan.Candidate) bool {
+		return c.Source == relayplan.Community && c.Verified && c.ServerRetryAt.IsZero()
+	})
+	if next != "" {
+		f.authorizationProbe = next
+		return s.startAlternativeLocked(f, replace, next, FallbackReasonOfficialAuthWait)
+	}
+	if replace == f.authorizationProbe {
+		f.authorizationProbe = ""
+		if s.routes[replace].state == RegistrationRetrying {
+			s.retireRouteLocked(replace)
+			f.dropActive(replace)
+		}
+	}
+	return nil
+}
+
+func (s *Sender) startAlternativeLocked(f *startupFallback, replace, next string, reason FallbackReason) func() {
 	before := slices.Clone(f.active)
 	if replace != "" {
 		s.replaceActiveLocked(f, replace, next)
@@ -301,7 +336,7 @@ func (s *Sender) communityDuringAuthorizationLocked() func() {
 		f.pendingInitialAttempts[next] = struct{}{}
 		s.startLocked(next, f.dial)
 	}
-	return f.notification(FallbackReasonOfficialAuthWait, before, []string{next})
+	return f.notification(reason, before, []string{next})
 }
 
 func (s *Sender) failedOfficialToRetireLocked(f *startupFallback) string {
@@ -334,6 +369,9 @@ func (f *startupFallback) dropActive(url string) {
 }
 
 func (s *Sender) retireRouteLocked(url string) {
+	if f := s.startup; f != nil && f.authorizationProbe == url {
+		f.authorizationProbe = ""
+	}
 	delete(s.routes, url)
 	if cancel := s.cancelRoute[url]; cancel != nil {
 		cancel()

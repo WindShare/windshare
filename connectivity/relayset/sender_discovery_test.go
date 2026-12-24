@@ -82,6 +82,75 @@ func TestDiscoverySettlesBeforeRequestingUserAuthorization(t *testing.T) {
 	})
 }
 
+func TestFullOfficialWaveYieldsToVerifiedDiscoveryBeforeRequestingLogin(t *testing.T) {
+	for _, order := range []string{"discovery first", "authorization first"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				plan := relayplan.Plan{Decision: relayplan.Decision{CooldownFallback: true}}
+				routes := map[string]*waitingRegistration{}
+				for _, url := range []string{"primary", "backup", "third", "last"} {
+					plan.Network = append(plan.Network, relayplan.Candidate{
+						URL: url, Source: relayplan.Official, CooldownUntil: time.Now().Add(time.Minute),
+					})
+					routes[url] = pendingStartupRegistration()
+				}
+				release := make(chan struct{})
+				events := make(chan Fallback, 1)
+				startup := &SenderStartup{
+					DiscoverCommunity: func(ctx context.Context) (relayplan.Candidate, bool) {
+						select {
+						case <-release:
+							return relayplan.Candidate{URL: "peer", Source: relayplan.Community, Verified: true}, true
+						case <-ctx.Done():
+							return relayplan.Candidate{}, false
+						}
+					},
+					ObserveFallback: func(event Fallback) { events <- event },
+				}
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					if url == "peer" {
+						return newEndpoint(), nil
+					}
+					return routes[url], nil
+				}, startup)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
+				set.ObserveStatus(func(status SenderStatus) {
+					if status.AuthorizationRequired || status.Availability.Total > relayplan.MaximumNetworkCandidates {
+						t.Errorf("unexpected intermediate status: %+v", status)
+					}
+				})
+				if order == "discovery first" {
+					close(release)
+				}
+				synctest.Wait()
+				routes["primary"].publish(RegistrationWaitingAuthorization)
+				for _, url := range []string{"backup", "third", "last"} {
+					routes[url].publish(RegistrationNeedsUserAuthorization)
+				}
+				synctest.Wait()
+				if !slices.Contains(set.Registrations().Candidates, "last") {
+					t.Fatal("retired a route during automatic account setup")
+				}
+				routes["primary"].publish(RegistrationNeedsUserAuthorization)
+				if order == "authorization first" {
+					close(release)
+				}
+				synctest.Wait()
+				got := set.FreezeRegistrations(nil)
+				if set.ReadyRelayURL() != "peer" || !slices.Equal(got.Candidates, []string{"backup", "peer", "primary", "third"}) {
+					t.Fatalf("ready=%q frozen=%+v", set.ReadyRelayURL(), got)
+				}
+				if event := waitValue(t, events); event.Reason != FallbackReasonOfficialAuthWait || !slices.Equal(event.Next, []string{"peer"}) {
+					t.Fatalf("unexpected promotion: %+v", event)
+				}
+			})
+		})
+	}
+}
+
 func TestDiscoveryUsesLastSlotWithoutDisplacingConfiguredRoutes(t *testing.T) {
 	for _, deferred := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
@@ -120,6 +189,11 @@ func TestDiscoveryUsesLastSlotWithoutDisplacingConfiguredRoutes(t *testing.T) {
 			if !deferred {
 				if set.ReadyRelayURL() != "" {
 					t.Fatal("displaced a pending official handshake")
+				}
+				route.publish(RegistrationNeedsUserAuthorization)
+				synctest.Wait()
+				if !slices.Contains(set.Registrations().Candidates, "official") {
+					t.Fatal("displaced the only official route that could resume after login")
 				}
 				route.publish(RegistrationRetrying)
 			}

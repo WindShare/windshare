@@ -37,9 +37,7 @@ func (s *Sender) startDiscoveryLocked(f *startupFallback, deferred string) {
 		if ctx.Err() == nil && !s.stopping && !s.frozen && s.firstReady == "" && !s.everReady {
 			notify = s.finishDiscoveryLocked(f, deferred, c, ok)
 		}
-		if len(f.standbyWaves) == 0 {
-			s.startup = nil
-		}
+		s.releaseIdleStartupLocked()
 		s.finishPendingLocked()
 		s.notifyObserverLocked()
 		s.mu.Unlock()
@@ -63,16 +61,13 @@ func (s *Sender) finishDiscoveryLocked(f *startupFallback, deferred string, c re
 	if next == "" {
 		return nil
 	}
-	before := slices.Clone(f.active)
-	if len(f.active) < f.limit {
-		f.active = append(f.active, next)
-		f.pendingInitialAttempts[next] = struct{}{}
-		s.startLocked(next, f.dial)
-	} else if replace := s.failedOfficialToRetireLocked(f); replace != "" {
-		s.replaceActiveLocked(f, replace, next)
-	} else {
-		f.standbyWaves = append(f.standbyWaves, []string{next})
-		return nil
+	var replace string
+	if len(f.active) >= f.limit {
+		replace = s.failedOfficialToRetireLocked(f)
+		if replace == "" {
+			f.standbyWaves = append(f.standbyWaves, []string{next})
+			return s.communityDuringAuthorizationLocked(f)
+		}
 	}
-	return f.notification(FallbackReasonDiscovery, before, []string{next})
+	return s.startAlternativeLocked(f, replace, next, FallbackReasonDiscovery)
 }
