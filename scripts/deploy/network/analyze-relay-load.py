@@ -31,31 +31,34 @@ REFUSALS = (
 @dataclass(frozen=True)
 class Gate:
     used: str
-    limit: str
-    refusal: str
+    limits: dict[str, str]
     configured_limits: tuple[str, ...] = ()
 
     def configuration(self, fields):
-        return tuple(fields.get(key) for key in self.configured_limits or (self.limit,))
+        return tuple(fields.get(key) for key in self.configured_limits or self.limits.values())
 
 
 # An incoming tier competes with the entire pool, including owners. Public
 # contribution has a separate, receiver-dependent ceiling.
 GATES = {
-    "sender": Gate("sender_connections", "sender_limit", "sender_global"),
-    "sender_standard": Gate("sender_connections", "sender_standard_limit", "sender_global"),
-    "sender_anonymous": Gate("sender_connections", "sender_anonymous_limit", "sender_global"),
-    "public_sender": Gate("public_senders", "public_sender_threshold", "public_sender",
+    "sender_global": Gate("sender_connections", {
+        "sender": "sender_limit",
+        "sender_standard": "sender_standard_limit",
+        "sender_anonymous": "sender_anonymous_limit",
+    }),
+    "public_sender": Gate("public_senders", {"public_sender": "public_sender_threshold"},
                           ("public_connection_limit", "public_sender_limit")),
-    "resident": Gate("resident_shares", "resident_limit", "resident_global"),
-    "resident_standard": Gate("resident_shares", "resident_standard_limit", "resident_global"),
-    "resident_anonymous": Gate("resident_shares", "resident_anonymous_limit", "resident_global"),
+    "resident_global": Gate("resident_shares", {
+        "resident": "resident_limit",
+        "resident_standard": "resident_standard_limit",
+        "resident_anonymous": "resident_anonymous_limit",
+    }),
 }
 IDLE_ANONYMOUS = "idle_anonymous_ge_6m"
 IDLE_STANDARD = "idle_standard_ge_10m"
 PROCESS_COUNTERS = {"completed_sessions", "wire_bytes", "forwarded_bytes"}
 GAUGES = {IDLE_ANONYMOUS, IDLE_STANDARD} | {
-    key for gate in GATES.values() for key in (gate.used, gate.limit, *gate.configured_limits)
+    key for gate in GATES.values() for key in (gate.used, *gate.limits.values(), *gate.configured_limits)
 }
 
 
@@ -64,86 +67,149 @@ def percentile(values, percent):
     return ordered[math.ceil(len(ordered) * percent / 100) - 1]
 
 
+def percentage(count, total):
+    return round(100 * count / total, 2) if total else None
+
+
+def local_idle(fields):
+    anonymous, standard = fields.get(IDLE_ANONYMOUS), fields.get(IDLE_STANDARD)
+    if anonymous is None or standard is None:
+        return None
+    return anonymous, standard
+
+
+def idle_summary(samples):
+    if not samples:
+        return None
+    # Routes recur across snapshots. Even adding independent tier peaks can
+    # overstate the number that were idle at the same instant.
+    combined = [a + s for a, s in samples]
+    return {
+        "samples": len(samples),
+        "anonymous_ge_6m_peak": max(a for a, _ in samples),
+        "standard_ge_10m_peak": max(s for _, s in samples),
+        "combined_p50": percentile(combined, 50),
+        "combined_p95": percentile(combined, 95),
+        "combined_peak": max(combined),
+    }
+
+
 @dataclass
 class Pressure:
-    gate: Gate
     levels: list[float] = field(default_factory=list)
-    configuration: tuple[int | None, ...] = ()
-    limit_changes: int = 0
     zero_capacity: int = 0
     high_samples: int = 0
     high_seconds: float = 0
     longest_seconds: float = 0
     streak: float | None = None
     idle: list[tuple[int, int]] = field(default_factory=list)
-    refusal_intervals: int = 0
-    refusals: int = 0
 
-    def observe(self, fields, high_percent, seconds, refusals):
-        used, limit = fields.get(self.gate.used), fields.get(self.gate.limit)
-        # Hot reload preserves process counters. Split a run on a capacity
-        # change, but keep measuring when receivers use more public slots.
-        configuration = self.gate.configuration(fields)
-        if seconds and self.configuration != configuration:
-            if None not in configuration and None not in self.configuration:
-                self.limit_changes += 1
-            self.streak = None
-        self.configuration = configuration
+    def observe(self, used, limit, high_percent, seconds, idle) -> bool:
+        """Return whether this same watermark was high at both ends of a usable interval."""
         if used is None or not limit:
             # Receivers can leave no public capacity, even with zero senders.
             self.zero_capacity += limit == 0
             self.streak = None
-            return
+            return False
         self.levels.append(100 * used / limit)
         if 100 * used < high_percent * limit:
             self.streak = None
-            return
+            return False
 
         self.high_samples += 1
-        anonymous = fields.get(IDLE_ANONYMOUS)
-        standard = fields.get(IDLE_STANDARD)
-        if anonymous is not None and standard is not None:
-            self.idle.append((anonymous, standard))
+        if idle is not None:
+            self.idle.append(idle)
 
         if self.streak is None or not seconds:
             self.streak = 0
-            return
+            return False
         self.streak += seconds
         self.high_seconds += seconds
         self.longest_seconds = max(self.longest_seconds, self.streak)
-        # A delta spans both endpoints. A single high sample cannot establish
-        # that the gate was under pressure during the preceding minute.
-        if self.gate.refusal in refusals:
-            self.refusal_intervals += 1
-            self.refusals += refusals[self.gate.refusal]
+        return True
 
-    def report(self):
-        idle = None
-        if self.idle:
-            # The same routes can recur in every snapshot. Even a sum of
-            # independent tier peaks can exceed the real simultaneous peak.
-            combined = [a + s for a, s in self.idle]
-            idle = {
-                "samples": len(combined),
-                "anonymous_ge_6m_peak": max(a for a, _ in self.idle),
-                "standard_ge_10m_peak": max(s for _, s in self.idle),
-                "combined_p50": percentile(combined, 50),
-                "combined_p95": percentile(combined, 95),
-                "combined_peak": max(combined),
-            }
+    def report(self, limit_changes):
         return {
             "samples": len(self.levels),
-            "limit_changes": self.limit_changes,
+            "limit_changes": limit_changes,
             "zero_capacity_samples": self.zero_capacity,
             "p95_pct": round(percentile(self.levels, 95), 2) if self.levels else None,
             "peak_pct": round(max(self.levels), 2) if self.levels else None,
             "high_samples": self.high_samples,
             "high_seconds": round(self.high_seconds, 3) if self.levels else None,
             "longest_high_seconds": round(self.longest_seconds, 3) if self.levels else None,
-            "gate_refusal_intervals_at_high": self.refusal_intervals,
-            "gate_refusals_at_high": self.refusals if self.refusal_intervals else None,
-            "local_idle_at_high": idle,
+            "local_idle_at_high": idle_summary(self.idle),
         }
+
+
+@dataclass
+class HighRefusals:
+    high_intervals: int = 0
+    counter_intervals: int = 0
+    refusals: int = 0
+    refused_intervals: int = 0
+    prior_idle: list[tuple[int, int]] = field(default_factory=list)
+
+    def observe(self, delta, previous):
+        self.high_intervals += 1
+        if delta is None:
+            return
+        self.counter_intervals += 1
+        if not delta:
+            return
+        self.refusals += delta
+        self.refused_intervals += 1
+        # A route first seen idle at the end may have become idle after the
+        # refusal. Repeated attempts in one interval share one prior snapshot.
+        idle = local_idle(previous.fields)
+        if idle is not None:
+            self.prior_idle.append(idle)
+
+    def report(self):
+        observed = len(self.prior_idle)
+        with_candidates = sum(a + s > 0 for a, s in self.prior_idle)
+        return {
+            "high_intervals": self.high_intervals,
+            "counter_intervals": self.counter_intervals,
+            "counter_coverage_pct": percentage(self.counter_intervals, self.high_intervals),
+            "refusals": self.refusals if self.counter_intervals else None,
+            "refused_intervals": self.refused_intervals if self.counter_intervals else None,
+            "intervals_with_idle_data": observed,
+            "idle_coverage_pct": percentage(observed, self.refused_intervals),
+            "intervals_with_candidates": with_candidates if observed else None,
+            "with_candidates_pct": percentage(with_candidates, observed),
+            "local_idle_before_refusal": idle_summary(self.prior_idle),
+        }
+
+
+class GateLoad:
+    def __init__(self, gate):
+        self.gate = gate
+        self.rows = {name: Pressure() for name in gate.limits}
+        self.limit_changes = 0
+        self.refusals = HighRefusals()
+
+    def observe(self, sample, previous, high_percent, seconds, delta):
+        # A reserve change affects the shared counter even if the overall
+        # ceiling is unchanged. Receiver traffic only moves the public threshold.
+        if seconds:
+            before = self.gate.configuration(previous.fields)
+            after = self.gate.configuration(sample.fields)
+            if before != after:
+                seconds = 0
+                if any(a != b and a is not None and b is not None for a, b in zip(before, after)):
+                    self.limit_changes += 1
+
+        # The relay records a deciding gate, never the rejected tier. Take
+        # the union of qualifying intervals, not the union of high endpoints.
+        used = sample.fields.get(self.gate.used)
+        idle = local_idle(sample.fields)
+        high = False
+        for name, limit in self.gate.limits.items():
+            if self.rows[name].observe(used, sample.fields.get(limit), high_percent, seconds, idle):
+                high = True
+        if high:
+            self.refusals.observe(delta, previous)
 
 
 @dataclass
@@ -180,7 +246,7 @@ class ActivationWaits:
                 wait: {
                     "count": self.late[wait],
                     "observed": total,
-                    "pct": round(100 * self.late[wait] / total, 2) if total else None,
+                    "pct": percentage(self.late[wait], total),
                 }
                 for wait, total in self.observed.items()
             },
@@ -209,7 +275,7 @@ class NodeLoad:
         self.samples = 0
         self.intervals = 0
         self.breaks = Counter()
-        self.pressure = {name: Pressure(gate) for name, gate in GATES.items()}
+        self.gates = {name: GateLoad(gate) for name, gate in GATES.items()}
         self.refusals = Counter()
         self.refusal_intervals = Counter()
         self.activations = {kind: ActivationWaits() for kind in ACTIVATIONS}
@@ -245,8 +311,8 @@ class NodeLoad:
         for kind, waits in self.activations.items():
             waits.observe(kind, deltas)
 
-        for series in self.pressure.values():
-            series.observe(sample.fields, high_percent, seconds, refusals)
+        for name, gate in self.gates.items():
+            gate.observe(sample, self.previous, high_percent, seconds, refusals.get(name))
         self.start = self.start or sample.time
         self.previous = sample
         self.started = False
@@ -259,7 +325,9 @@ class NodeLoad:
             "samples": self.samples,
             "intervals": self.intervals,
             "breaks": dict(self.breaks),
-            "pressure": {name: series.report() for name, series in self.pressure.items()},
+            "pressure": {name: row.report(gate.limit_changes) for gate in self.gates.values()
+                         for name, row in gate.rows.items()},
+            "refusals_at_high": {name: gate.refusals.report() for name, gate in self.gates.items()},
             "refusals": {
                 key: {"count": self.refusals[key], "intervals": self.refusal_intervals[key]}
                 for key in REFUSALS if self.refusal_intervals[key]
@@ -325,6 +393,31 @@ def analyze(lines, high_percent=DEFAULT_HIGH_PERCENT):
     return {"high_watermark_pct": high_percent, "max_interval_seconds": MAX_INTERVAL_SECONDS, "nodes": reports}
 
 
+def idle_p50_max(idle):
+    return f"{idle['combined_p50']}/{idle['combined_peak']}" if idle else "-"
+
+
+def print_high_refusals(gates):
+    if not any(row["high_intervals"] for row in gates.values()):
+        print("No usable high intervals.")
+        return
+    print(f"{'Gate at high':<20} {'counter data':>12} {'refusals':>10} {'idle data':>12} "
+          f"{'with idle %':>12} {'prior p50/max':>14}")
+    for gate, row in gates.items():
+        if not row["high_intervals"]:
+            continue
+        counters = f"{row['counter_intervals']}/{row['high_intervals']}"
+        refusals = row["refusals"]
+        refused = row["refused_intervals"]
+        coverage = f"{row['intervals_with_idle_data']}/{refused}" if refused else "-"
+        share = row["with_candidates_pct"]
+        percent = f"{share:.2f}" if share is not None else "-"
+        print(f"{gate:<20} {counters:>12} {refusals if refusals is not None else '-':>10} "
+              f"{coverage:>12} {percent:>12} {idle_p50_max(row['local_idle_before_refusal']):>14}")
+    print("Counter data covers high intervals once per gate. Idle data covers intervals with refusals.")
+    print("With idle % uses only intervals with both local counts at the start.")
+
+
 def print_report(report):
     print(f"High water >= {report['high_watermark_pct']}%   "
           f"Max sample gap {report['max_interval_seconds']}s   - = unavailable")
@@ -333,20 +426,16 @@ def print_report(report):
         breaks = "  ".join(f"{key}={count}" for key, count in data["breaks"].items())
         print(f"{data['samples']} samples   {data['intervals']} usable intervals   {breaks}".rstrip())
         print(f"{'Pool / tier':<20} {'high/n':>12} {'P95%':>8} {'peak%':>8} {'high s':>9} "
-              f"{'longest s':>10} {'refused':>8} {'idle p50/max':>13}")
+              f"{'longest s':>10} {'idle p50/max':>13}")
         for name, row in data["pressure"].items():
             if row["samples"]:
-                idle = row["local_idle_at_high"]
-                candidates = f"{idle['combined_p50']}/{idle['combined_peak']}" if idle else "-"
-                denied = row["gate_refusals_at_high"]
                 samples = f"{row['high_samples']}/{row['samples']}"
                 print(f"{name:<20} {samples:>12} {row['p95_pct']:>8.2f} {row['peak_pct']:>8.2f} "
                       f"{row['high_seconds']:>9.1f} {row['longest_high_seconds']:>10.1f} "
-                      f"{denied if denied is not None else '-':>8} {candidates:>13}")
+                      f"{idle_p50_max(row['local_idle_at_high']):>13}")
             if row["zero_capacity_samples"]:
                 print(f"{name} had zero capacity in {row['zero_capacity_samples']} samples")
-        print("Refused = pool refusals between high samples, shared across tiers. "
-              "Idle = local candidates at high samples only.")
+        print_high_refusals(data["refusals_at_high"])
         refusals = data["refusals"]
         counts = [f"{gate}={v['count']}" for gate, v in refusals.items() if v["count"]]
         print(f"Refusals ({len(refusals)}/{len(REFUSALS)} gates observed)  "

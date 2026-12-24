@@ -45,7 +45,11 @@ class PressureTests(unittest.TestCase):
         self.assertEqual(row["limit_changes"], 0)
         self.assertEqual(row["peak_pct"], 97.14)
         self.assertEqual(row["longest_high_seconds"], 121.5)
-        self.assertEqual(row["gate_refusals_at_high"], 2)
+        high = data["refusals_at_high"]["public_sender"]
+        self.assertEqual(high["high_intervals"], 2)
+        self.assertEqual(high["refusals"], 2)
+        self.assertEqual(high["refused_intervals"], 1)
+        self.assertEqual(high["local_idle_before_refusal"]["combined_peak"], 10)
         self.assertEqual(data["refusals"]["public_sender"]["count"], 7)
         self.assertEqual(row["local_idle_at_high"], {
             "samples": 3, "anonymous_ge_6m_peak": 8, "standard_ge_10m_peak": 7,
@@ -65,7 +69,7 @@ class PressureTests(unittest.TestCase):
         self.assertEqual(rows["resident"]["longest_high_seconds"], 61)
         self.assertEqual(rows["resident"]["limit_changes"], 1)
         self.assertEqual(rows["resident"]["peak_pct"], 113.75)
-        self.assertEqual(rows["resident"]["gate_refusals_at_high"], 3)
+        self.assertEqual(data["refusals_at_high"]["resident_global"]["refusals"], 3)
         self.assertEqual(data["refusals"]["resident_global"]["count"], 5)
         self.assertEqual(rows["resident_standard"]["peak_pct"], 130)
         self.assertEqual(rows["sender"]["high_samples"], 0)
@@ -93,6 +97,97 @@ class PressureTests(unittest.TestCase):
         self.assertEqual(row["high_seconds"], 0)
 
 
+class HighRefusalTests(unittest.TestCase):
+    def test_later_idle_peak_does_not_explain_prior_refusals_or_multiply_them_by_tier(self):
+        def sample(time, used, idle, refused):
+            return event(time, sender_connections=used, sender_limit=400,
+                         sender_standard_limit=350, sender_anonymous_limit=300,
+                         sender_global_refusals_total=refused, idle_anonymous_ge_6m=idle,
+                         idle_standard_ge_10m=0, idle_owner_ge_10m=20)
+
+        data = report(sample(0, 400, 0, 0), sample(60, 400, 0, 3),
+                      sample(120, 100, 0, 3), sample(180, 400, 80, 3))
+        self.assertEqual(data["pressure"]["sender"]["local_idle_at_high"]["combined_peak"], 80)
+        high = data["refusals_at_high"]["sender_global"]
+        self.assertEqual(high["high_intervals"], 1)
+        self.assertEqual(high["refusals"], 3)
+        self.assertEqual(high["refused_intervals"], 1)
+        self.assertEqual(high["idle_coverage_pct"], 100)
+        self.assertEqual(high["with_candidates_pct"], 0)
+        self.assertEqual(high["local_idle_before_refusal"]["combined_peak"], 0)
+
+    def test_partial_counters_and_idle_use_separate_interval_denominators(self):
+        def sample(time, count, anonymous, standard):
+            return event(time, sender_connections=70, sender_limit=100, sender_anonymous_limit=75,
+                         sender_global_refusals_total=count, idle_anonymous_ge_6m=anonymous,
+                         idle_standard_ge_10m=standard)
+
+        high = report(
+            sample(0, 0, 0, 0), sample(60, 7, 4, 2), sample(120, 8, None, 9),
+            sample(180, 9, 40, 2), sample(240, 9, 30, 9), sample(300, None, 1, 1),
+        )["refusals_at_high"]["sender_global"]
+        self.assertEqual(high["high_intervals"], 5)
+        self.assertEqual(high["counter_intervals"], 4)
+        self.assertEqual(high["counter_coverage_pct"], 80)
+        self.assertEqual(high["refusals"], 9)
+        self.assertEqual(high["refused_intervals"], 3)
+        self.assertEqual(high["intervals_with_idle_data"], 2)
+        self.assertEqual(high["idle_coverage_pct"], 66.67)
+        self.assertEqual(high["intervals_with_candidates"], 1)
+        self.assertEqual(high["with_candidates_pct"], 50)
+        self.assertEqual(high["local_idle_before_refusal"], {
+            "samples": 2, "anonymous_ge_6m_peak": 4, "standard_ge_10m_peak": 2,
+            "combined_p50": 0, "combined_p95": 6, "combined_peak": 6,
+        })
+
+    def test_absent_counters_no_refusals_and_missing_prior_idle_are_distinct(self):
+        def sample(time, count):
+            return event(time, resident_shares=90, resident_limit=100,
+                         resident_global_refusals_total=count, resident_principal_refusals_total=time,
+                         idle_anonymous_ge_6m=3, idle_standard_ge_10m=2 if time else None)
+
+        for count, coverage in ((None, None), (0, None), (1, 0)):
+            with self.subTest(count=count):
+                high = report(sample(0, 0), sample(60, count))["refusals_at_high"]["resident_global"]
+                self.assertEqual(high["refusals"], count)
+                self.assertEqual(high["counter_coverage_pct"], 0 if count is None else 100)
+                self.assertEqual(high["idle_coverage_pct"], coverage)
+                self.assertIsNone(high["with_candidates_pct"])
+                self.assertIsNone(high["local_idle_before_refusal"])
+
+    def test_reserve_reload_splits_shared_gate_even_when_total_limit_stays_high(self):
+        def sample(time, standard, count, idle):
+            return event(time, resident_shares=98, resident_limit=100, resident_standard_limit=standard,
+                         resident_global_refusals_total=count, idle_anonymous_ge_6m=idle,
+                         idle_standard_ge_10m=0)
+
+        data = report(sample(0, 90, 0, 10), sample(60, 80, 7, 2), sample(120, 80, 8, 0))
+        self.assertEqual(data["refusals"]["resident_global"]["count"], 8)
+        high = data["refusals_at_high"]["resident_global"]
+        self.assertEqual(high["high_intervals"], 1)
+        self.assertEqual(high["refusals"], 1)
+        self.assertEqual(high["local_idle_before_refusal"]["combined_peak"], 2)
+
+    def test_each_gate_requires_its_own_high_interval_and_refusal_delta(self):
+        def sample(time, senders, n):
+            return event(time, sender_connections=senders, sender_limit=100,
+                         sender_global_refusals_total=3 * n, sender_source_refusals_total=5 * n,
+                         public_senders=40, public_sender_threshold=40, public_sender_limit=45,
+                         public_connection_limit=60, public_sender_refusals_total=2 * n,
+                         resident_shares=90, resident_limit=100, resident_global_refusals_total=0,
+                         resident_principal_refusals_total=n, idle_anonymous_ge_6m=4, idle_standard_ge_10m=3)
+
+        data = report(sample(0, 84, 0), sample(60, 85, 1))
+        high = data["refusals_at_high"]
+        self.assertEqual(data["refusals"]["sender_global"]["count"], 3)
+        self.assertEqual(high["sender_global"]["high_intervals"], 0)
+        self.assertIsNone(high["sender_global"]["refusals"])
+        self.assertEqual(high["public_sender"]["refusals"], 2)
+        self.assertEqual(high["public_sender"]["with_candidates_pct"], 100)
+        self.assertEqual(high["resident_global"]["refusals"], 0)
+        self.assertIsNone(high["resident_global"]["with_candidates_pct"])
+
+
 class CounterTests(unittest.TestCase):
     def test_high_runs_and_counters_do_not_cross_restarts_gaps_or_resets(self):
         def sample(time, count, sessions):
@@ -107,6 +202,9 @@ class CounterTests(unittest.TestCase):
         )
         self.assertEqual(data["breaks"], {"restart": 1, "gap": 1, "counter_reset": 1})
         self.assertEqual(data["refusals"]["sender_global"], {"count": 10, "intervals": 4})
+        high = data["refusals_at_high"]["sender_global"]
+        self.assertEqual(high["high_intervals"], 4)
+        self.assertEqual(high["refusals"], 10)
         self.assertEqual(data["pressure"]["sender"]["high_seconds"], 241)
         self.assertEqual(data["pressure"]["sender"]["longest_high_seconds"], 61)
 

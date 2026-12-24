@@ -70,10 +70,15 @@ configured limit. One isolated peak adds no time. A zero public threshold is
 reported separately. Keep `node_started` in raw logs. Restarts, counter decreases
 and gaps over 90 seconds break runs and exclude that interval from deltas.
 
-Compare sustained pressure with refusals between high samples. Tier rows share
-pool refusal counters and can overlap. The separate totals count each denied
-attempt (including retries) once at its deciding gate across usable intervals.
-Successful handovers are excluded. Never add `admission_refusals_total` to these counts.
+`refusals_at_high` counts each interval once per gate when the same pool or tier
+is high at both ends under unchanged settings. The rejected tier is unknown.
+Counter coverage uses all high intervals. Idle coverage uses intervals with at
+least one refusal. Of those with both idle counts at the start, `with_candidates_pct`
+gives the percentage with at least one candidate. Each interval has equal weight.
+
+The separate `refusals` totals count denied attempts including retries across all
+usable intervals, even across limit changes. Successful handovers are excluded.
+Never add `admission_refusals_total` to these counts.
 
 - `resident_shares` counts each share once, including reservations, Grace and recovery.
   Compare this total to `resident_limit`, `resident_standard_limit` or
@@ -99,10 +104,10 @@ waits use overlapping cutoffs and matched counter intervals. Grace hides a route
 but preserves its history on resume. Fresh registration starts over.
 
 Idle candidates sum `idle_anonymous_ge_6m` and `idle_standard_ge_10m` (accounts and
-non-owner credentials) per high sample. Only published routes with no confirmed
+non-owner credentials) per sample. Only published routes with no confirmed
 receiver and a known current tier qualify. A route can recur across samples.
-Direct transfers and other relays are invisible here. Late visits cannot establish
-an eviction error rate. Analysis never triggers eviction.
+Direct transfers and other relays are invisible here. Prior counts cannot predict
+avoided refusals or eviction errors. Analysis never triggers eviction.
 
 ### Donations Worker
 
