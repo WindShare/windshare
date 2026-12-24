@@ -16,6 +16,29 @@ DEFAULT_HIGH_PERCENT = 85
 MAX_INTERVAL_SECONDS = 90
 WAITS = ("6m", "10m", "1h", "6h", "24h", "72h", "96h")
 ACTIVATIONS = ("first", "repeat")
+CONNECTION_POOLS = ("sender", "receiver", "control")
+
+
+def tier_limits(scope):
+    return {name: f"{name}_limit" for name in (scope, f"{scope}_standard", f"{scope}_anonymous")}
+
+
+def connection_fields():
+    for role in CONNECTION_POOLS:
+        yield f"{role}_connections"
+        yield from tier_limits(role).values()
+        yield from tier_limits(f"{role}_source").values()
+
+
+# Keep the relay's field names so operators can compare a report with the
+# original event. Source, HTTP and control limits do not measure idle pressure.
+CAPACITY_FIELDS = (
+    *connection_fields(),
+    "resident_shares", *tier_limits("resident").values(),
+    "resident_anonymous_source_limit", "resident_principal_limit",
+    "public_senders", "public_receivers", "public_connection_limit", "public_sender_limit", "public_sender_threshold",
+    "http_requests", "http_request_limit",
+)
 
 
 @dataclass(frozen=True)
@@ -31,26 +54,18 @@ class Pool:
 
 # An incoming tier competes with the entire pool, including owners. Public
 # contribution has a separate, receiver-dependent ceiling.
-POOLS = {
-    "sender": Pool("sender_connections", {
-        "sender": "sender_limit",
-        "sender_standard": "sender_standard_limit",
-        "sender_anonymous": "sender_anonymous_limit",
-    }, gates=("sender_global",)),
+PRESSURE_POOLS = {
+    "sender": Pool("sender_connections", tier_limits("sender"), gates=("sender_global",)),
     "public_sender": Pool("public_senders", {"public_sender": "public_sender_threshold"},
                           gates=("public_sender",),
                           configured_limits=("public_connection_limit", "public_sender_limit")),
     # Actor attachment precedes registration and uses the same tier limits.
     # Transient actors can fill the table even when resident usage is lower.
-    "resident": Pool("resident_shares", {
-        "resident": "resident_limit",
-        "resident_standard": "resident_standard_limit",
-        "resident_anonymous": "resident_anonymous_limit",
-    }, gates=("resident_global", "share_actor")),
+    "resident": Pool("resident_shares", tier_limits("resident"), gates=("resident_global", "share_actor")),
 }
 # Only the deciding gate counts. The aggregate pool and admission counters
 # overlap these, and must never contribute to a second refusal.
-REFUSALS = tuple(gate for pool in POOLS.values() for gate in pool.gates) + (
+REFUSALS = tuple(gate for pool in PRESSURE_POOLS.values() for gate in pool.gates) + (
     "receiver_global", "public_receiver", "control_global",
     "sender_source", "receiver_source", "control_source",
     "resident_anonymous_source", "resident_principal",
@@ -59,9 +74,7 @@ REFUSALS = tuple(gate for pool in POOLS.values() for gate in pool.gates) + (
 IDLE_ANONYMOUS = "idle_anonymous_ge_6m"
 IDLE_STANDARD = "idle_standard_ge_10m"
 PROCESS_COUNTERS = {"completed_sessions", "wire_bytes", "forwarded_bytes"}
-GAUGES = {IDLE_ANONYMOUS, IDLE_STANDARD} | {
-    key for pool in POOLS.values() for key in (pool.used, *pool.limits.values(), *pool.configured_limits)
-}
+GAUGES = {IDLE_ANONYMOUS, IDLE_STANDARD, *CAPACITY_FIELDS}
 
 
 def percentile(values, percent):
@@ -263,6 +276,11 @@ class Sample:
     invocation: str | None
     fields: dict[str, int]
 
+    def capacity(self):
+        # Backfilling individual gauges could combine different policies or
+        # resurrect a finite public limit that is no longer reported.
+        return {"observed_at": self.time.isoformat(), **{key: self.fields.get(key) for key in CAPACITY_FIELDS}}
+
     def changes_since(self, old):
         return {
             key: value - old.fields[key]
@@ -275,11 +293,11 @@ class NodeLoad:
     def __init__(self):
         self.start = None
         self.previous = None
-        self.started = False
+        self.awaiting_summary = False
         self.samples = 0
         self.intervals = 0
         self.breaks = Counter()
-        self.pools = {name: PoolLoad(pool) for name, pool in POOLS.items()}
+        self.pools = {name: PoolLoad(pool) for name, pool in PRESSURE_POOLS.items()}
         self.refusals = Counter()
         self.refusal_intervals = Counter()
         self.activations = {kind: ActivationWaits() for kind in ACTIVATIONS}
@@ -291,7 +309,7 @@ class NodeLoad:
         seconds = (sample.time - old.time).total_seconds()
         if seconds <= 0:
             raise ValueError("expected strictly chronological summaries per node")
-        if self.started or sample.invocation != old.invocation:
+        if self.awaiting_summary or sample.invocation != old.invocation:
             self.breaks["restart"] += 1
             return 0, {}
         if seconds > MAX_INTERVAL_SECONDS:
@@ -319,7 +337,7 @@ class NodeLoad:
             pool.observe(sample, self.previous, high_percent, seconds, refusals)
         self.start = self.start or sample.time
         self.previous = sample
-        self.started = False
+        self.awaiting_summary = False
         self.samples += 1
 
     def report(self):
@@ -329,6 +347,7 @@ class NodeLoad:
             "samples": self.samples,
             "intervals": self.intervals,
             "breaks": dict(self.breaks),
+            "latest_capacity": None if self.awaiting_summary else self.previous.capacity(),
             "pressure": {name: row.report(pool.limit_changes) for pool in self.pools.values()
                          for name, row in pool.rows.items()},
             "refusals_at_high": {gate: counts.report(name) for name, pool in self.pools.items()
@@ -387,7 +406,7 @@ def analyze(lines, high_percent=DEFAULT_HIGH_PERCENT):
             if node not in nodes:
                 nodes[node] = NodeLoad()
             if sample is None:
-                nodes[node].started = True
+                nodes[node].awaiting_summary = True
             else:
                 nodes[node].observe(sample, high_percent)
         except ValueError as error:
@@ -400,6 +419,28 @@ def analyze(lines, high_percent=DEFAULT_HIGH_PERCENT):
 
 def idle_p50_max(idle):
     return f"{idle['combined_p50']}/{idle['combined_peak']}" if idle else "-"
+
+
+def print_capacity(snapshot):
+    if snapshot is None:
+        print("Latest capacity unavailable after restart. No new summary yet.")
+        return
+    values = {key: str(value) if value is not None else "-" for key, value in snapshot.items()}
+
+    def limits(scope):
+        return "/".join(values[key] for key in tier_limits(scope).values())
+
+    print(f"Latest capacity at {values['observed_at']}")
+    print(f"{'Pool':<12} {'used':>7} {'global (owner/std/anon)':>26} {'per IP (owner/std/anon)':>26}")
+    for role in CONNECTION_POOLS:
+        print(f"{role:<12} {values[role + '_connections']:>7} {limits(role):>26} {limits(role + '_source'):>26}")
+    print(f"{'resident':<12} {values['resident_shares']:>7} {limits('resident'):>26}")
+    print(f"Resident limits   per principal={values['resident_principal_limit']}   "
+          f"per anonymous source={values['resident_anonymous_source_limit']}")
+    print(f"Public   senders={values['public_senders']}   receivers={values['public_receivers']}   "
+          f"connection limit={values['public_connection_limit']}")
+    print(f"         sender limit={values['public_sender_limit']}   sender threshold={values['public_sender_threshold']}")
+    print(f"HTTP requests   used={values['http_requests']}   limit={values['http_request_limit']}")
 
 
 def print_high_refusals(gates):
@@ -432,6 +473,8 @@ def print_report(report):
         print(f"\n{node}   {data['from']} to {data['to']}")
         breaks = "  ".join(f"{key}={count}" for key, count in data["breaks"].items())
         print(f"{data['samples']} samples   {data['intervals']} usable intervals   {breaks}".rstrip())
+        print_capacity(data["latest_capacity"])
+        print()
         print(f"{'Pool / tier':<20} {'high/n':>12} {'P95%':>8} {'peak%':>8} {'high s':>9} "
               f"{'longest s':>10} {'idle p50/max':>13}")
         for name, row in data["pressure"].items():

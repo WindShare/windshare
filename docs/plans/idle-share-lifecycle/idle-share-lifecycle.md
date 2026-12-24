@@ -56,7 +56,7 @@
 ### P2 · 基于真实水位数据，按需启用高水位回收
 
 - [升级预检](../../../deploy/network/operations.md#official-node-upgrades)已接入原生安装器与社区 Compose 安装脚本。旧库升级至 v9 需停机备份、重建并恢复贡献上限。先在社区节点验证 `node_load_summary` 和实际限额，再逐步采集各节点水位。旧版活跃转发量无法推算发送槽位占用。
-- [离线分析](../../../deploy/network/operations.md#relay-capacity)按档位看水位，重叠区间按拒绝原因去重。常驻高水位期间分别统计角色确定前的 `share_actor` 和注册时的 `resident_global` 拒绝。临时连接也占用处理器，前者不能单独证明常驻名额耗尽。
+- [离线分析](../../../deploy/network/operations.md#relay-capacity)用各节点最新一份采样核对生效限额（`latest_capacity`），按档位统计历史水位，重叠区间按拒绝原因去重。常驻高水位期间分别统计角色确定前的 `share_actor` 和注册时的 `resident_global` 拒绝。临时连接也占用处理器，前者不能单独证明常驻名额耗尽。
 - 用拒绝区间起点的匿名闲置 ≥6 分钟与普通档闲置 ≥10 分钟之和估算本地候选，单列观测覆盖率。节点看不到直连和其他中继的活动，不能据此推算能避免多少次拒绝。
 - 先基于各节点 `node_load_summary` 观测真实连接水位与亚小时闲置分布；仅在确认存在持续槽位压力后再落地单向容量回收帧：`relay-core` 增加专用 `Published -> Vacant` 驱逐迁移（不留 60s `Grace`、不写 24h `Stopped` 回执），短期 `(ShareId, ShareInstance)` 防复活表置于 `Registry.actors` 之外；协议能力协商走可选 HTTP Upgrade 请求头（不改 `/v2/ws` query 与 `WS2R` 保留字节，保持 `relay-cloudflare` 兼容且不向旧客户端或接收端发送新错误码）；客户端发送侧区分 P2P 与中继 lane 活动以实现 P2P 在途/近期读取保护。先记录模拟回收日志确认无误伤，再开启自动回收。
 - 用虚拟时间验证休眠、重连、延长、服务端驱逐不回填及 P2P 保护等竞态。继续观测端到端首链、首次加入、重试恢复与 SQLite 写入延迟。暂缓连接复用、闲置缩减冗余和实时自动调容。

@@ -65,6 +65,11 @@ journalctl -u windshare-network --since '24 hours ago' --all -o json --grep 'nod
 
 The report groups minute samples by `node_id`. Use `--high-watermark 80` to change
 the default 85% threshold and `--json` for coverage and per-tier idle counts.
+For upgrade checks, set `--since` to the upgrade time. Check `latest_capacity.observed_at`
+and compare the effective pool, source and public limits with the expected settings.
+The snapshot uses only the last summary. Missing fields appear as `-` (JSON
+`null`). A trailing `node_started` clears the snapshot until the next summary.
+
 P95 uses nearest rank. High time spans adjacent high samples under the same
 configured limit. One isolated peak adds no time. A zero public threshold is
 reported separately. Keep `node_started` in raw logs. Restarts, counter decreases
@@ -95,8 +100,9 @@ Never add `admission_refusals_total` to these counts.
   Each pool total sums `*_global_refusals_total` and `*_source_refusals_total`.
   `http_request_refusals_total` measures HTTP concurrency rejections before upgrade.
   `attempt_rate_refusals_total` tracks bursts. Missing pool fields mean no listener observation.
-- With a finite public ceiling, `public_sender_refusals_total` and
-  `public_receiver_refusals_total` count refusals before the role pool checks.
+- Public metrics are emitted only with a finite public ceiling.
+  `public_sender_refusals_total` and `public_receiver_refusals_total` count
+  refusals before the role pool checks.
   `public_sender_threshold` falls below `public_sender_limit` as receivers exceed
   their reserve. Check for sustained sender or resident pressure before considering
   idle eviction. HTTP, control, rate or single-source spikes alone cannot justify it.

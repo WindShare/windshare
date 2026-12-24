@@ -24,6 +24,67 @@ def report(*lines, high=85):
     return LOAD.analyze(lines, high)["nodes"]["a"]
 
 
+class CapacityTests(unittest.TestCase):
+    def test_idle_nodes_with_identical_pressure_keep_their_effective_limits(self):
+        def idle(node, limit):
+            return event(0, node=node, public_senders=0, public_receivers=0,
+                         public_connection_limit=limit, public_sender_limit=limit * 3 // 4,
+                         public_sender_threshold=limit * 3 // 4)
+
+        nodes = LOAD.analyze([idle("small", 64), idle("large", 4096)])["nodes"]
+        self.assertEqual(nodes["small"]["pressure"], nodes["large"]["pressure"])
+        for node, limit in (("small", 64), ("large", 4096)):
+            capacity = nodes[node]["latest_capacity"]
+            self.assertEqual(capacity["public_connection_limit"], limit)
+            self.assertEqual(capacity["public_senders"], 0)
+
+    def test_latest_summary_preserves_distinct_scopes_and_dynamic_threshold(self):
+        fields = dict(
+            sender_connections=37, sender_limit=512, sender_standard_limit=448,
+            sender_anonymous_limit=384, sender_source_limit=17,
+            sender_source_standard_limit=15, sender_source_anonymous_limit=13,
+            receiver_connections=60, receiver_limit=256, receiver_standard_limit=224,
+            receiver_anonymous_limit=192, receiver_source_limit=24,
+            receiver_source_standard_limit=21, receiver_source_anonymous_limit=18,
+            control_connections=2, control_limit=32, control_standard_limit=28,
+            control_anonymous_limit=24, control_source_limit=8,
+            control_source_standard_limit=7, control_source_anonymous_limit=6,
+            resident_shares=51, resident_limit=100, resident_standard_limit=90,
+            resident_anonymous_limit=80, resident_principal_limit=30,
+            resident_anonymous_source_limit=5, http_requests=1, http_request_limit=64,
+            public_senders=34, public_receivers=60, public_connection_limit=100,
+            public_sender_limit=75, public_sender_threshold=40,
+        )
+        data = report(event(0, public_sender_threshold=75, sender_limit=256),
+                      event(60, **fields, sender_global_refusals_total=7, idle_standard_ge_10m=5))
+        self.assertEqual(data["latest_capacity"], {"observed_at": "2026-01-01T00:01:00+00:00", **fields})
+
+    def test_no_backfill_after_partial_sample_or_restart(self):
+        old = event(0, public_sender_threshold=48, sender_limit=512, receiver_source_limit=24)
+        partial = event(60, public_sender_threshold=0, sender_limit=None, receiver_connections=0)
+        started = event(61, event="node_started")
+        capacity = report(old, partial)["latest_capacity"]
+        self.assertIsNone(capacity["sender_limit"])
+        self.assertIsNone(capacity["receiver_source_limit"])
+        self.assertEqual(capacity["public_sender_threshold"], 0)
+        self.assertEqual(capacity["receiver_connections"], 0)
+        self.assertIsNone(report(old, partial, started)["latest_capacity"])
+        fresh = report(old, partial, started, event(120, resident_shares=2))["latest_capacity"]
+        self.assertEqual(fresh["resident_shares"], 2)
+        self.assertIsNone(fresh["public_sender_threshold"])
+
+    def test_snapshot_only_gauges_are_validated_but_do_not_break_pressure_intervals(self):
+        def sample(time, source):
+            return event(time, sender_connections=90, sender_limit=100, sender_source_limit=source)
+
+        data = report(sample(0, 17), sample(60, 10))
+        self.assertEqual(data["pressure"]["sender"]["high_seconds"], 60)
+        self.assertEqual(data["latest_capacity"]["sender_source_limit"], 10)
+        for invalid in (-1, True, 1.5, "17"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "sender_source_limit"):
+                report(sample(0, invalid))
+
+
 class PressureTests(unittest.TestCase):
     def test_dynamic_public_capacity_and_simultaneous_candidates(self):
         def sample(time, threshold, anonymous, standard, refused):
