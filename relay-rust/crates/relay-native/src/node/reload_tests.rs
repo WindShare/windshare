@@ -9,17 +9,67 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use rusqlite::Connection;
 use tempfile::TempDir;
+use tokio::time::advance;
 use windshare_relay_access::trust::Generation;
+use windshare_relay_core::identifiers::ShareId;
 
 const OLD_CAPACITY: u64 = 10_000_000;
 const NEW_CAPACITY: u64 = 2_000_000;
 const QUOTA: usize = 128;
 
+fn load_fields(node: &Runtime) -> serde_json::Value {
+    let events = capture_events(|| node.log_load_summary());
+    let fields = &events[0]["fields"];
+    assert_eq!(fields["event"], "node_load_summary");
+    fields.clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn load_log_includes_exact_minute_cutoffs_for_first_and_repeat_visits() {
+    let node = Runtime::default();
+    let registrations = node.metrics.registrations();
+    let share = ShareId::new([1; 12]).unwrap();
+    let tick = Duration::from_millis(1);
+    registrations.publish(share);
+    advance(Duration::from_mins(6).checked_sub(tick).unwrap()).await;
+    let early = load_fields(&node);
+    assert_eq!(early["idle_registrations"], 1);
+    assert_eq!(early["idle_registrations_ge_6m"], 0);
+    advance(tick).await;
+    let six = load_fields(&node);
+    assert_eq!(six["idle_registrations_ge_6m"], 1);
+    assert_eq!(six["idle_registrations_ge_10m"], 0);
+    registrations.activate(share);
+    registrations.last_session_ended(share);
+
+    advance(Duration::from_mins(10).checked_sub(tick).unwrap()).await;
+    assert_eq!(load_fields(&node)["idle_registrations_ge_10m"], 0);
+    advance(tick).await;
+    let ten = load_fields(&node);
+    assert_eq!(ten["idle_registrations_ge_6m"], 1);
+    assert_eq!(ten["idle_registrations_ge_10m"], 1);
+    assert_eq!(ten["idle_registrations_ge_1h"], 0);
+    registrations.activate(share);
+
+    // Distinct counts make a swapped or duplicated log field observable.
+    registrations.last_session_ended(share);
+    advance(Duration::from_mins(6)).await;
+    registrations.activate(share);
+    registrations.last_session_ended(share);
+    registrations.activate(share);
+    let active = load_fields(&node);
+    assert_eq!(active["idle_registrations"], 0);
+    assert_eq!(active["first_activations_total"], 1);
+    assert_eq!(active["first_activations_after_6m_total"], 1);
+    assert_eq!(active["first_activations_after_10m_total"], 0);
+    assert_eq!(active["repeat_activations_total"], 3);
+    assert_eq!(active["repeat_activations_after_6m_total"], 2);
+    assert_eq!(active["repeat_activations_after_10m_total"], 1);
+    assert_eq!(active["repeat_activations_after_1h_total"], 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn load_log_distinguishes_live_idle_counts_from_cumulative_confirmations() {
-    use tokio::time::advance;
-    use windshare_relay_core::identifiers::ShareId;
-
     let node = Runtime::default();
     let registrations = node.metrics.registrations();
     let new = ShareId::new([1; 12]).unwrap();
@@ -29,28 +79,26 @@ async fn load_log_distinguishes_live_idle_counts_from_cumulative_confirmations()
     registrations.activate(returning);
     registrations.last_session_ended(returning);
 
-    let report = || {
-        let events = capture_events(|| node.log_load_summary());
-        let fields = &events[0]["fields"];
-        assert_eq!(fields["event"], "node_load_summary");
-        fields.clone()
-    };
     advance(Duration::from_hours(72)).await;
-    let weekend = report();
+    let weekend = load_fields(&node);
     assert_eq!(weekend["published_registrations"], 2);
     assert_eq!(weekend["idle_registrations_ge_72h"], 2);
     assert_eq!(weekend["idle_registrations_ge_96h"], 0);
     registrations.activate(returning);
     advance(Duration::from_hours(24)).await;
-    assert_eq!(report()["idle_registrations_ge_96h"], 1);
+    assert_eq!(load_fields(&node)["idle_registrations_ge_96h"], 1);
     registrations.activate(new);
     registrations.remove(new);
     registrations.remove(returning);
     for _ in 0..2 {
-        let after = report();
+        let after = load_fields(&node);
         assert_eq!(after["published_registrations"], 0);
         assert_eq!(after["idle_registrations_ge_1h"], 0);
+        assert_eq!(after["first_activations_total"], 2);
+        assert_eq!(after["first_activations_after_6m_total"], 1);
+        assert_eq!(after["first_activations_after_10m_total"], 1);
         assert_eq!(after["first_activations_after_96h_total"], 1);
+        assert_eq!(after["repeat_activations_total"], 1);
         assert_eq!(after["repeat_activations_after_72h_total"], 1);
         assert_eq!(after["repeat_activations_after_96h_total"], 0);
     }

@@ -14,7 +14,16 @@ async fn resume_keeps_history_but_grace_expiry_and_stop_retire_it() {
     assert_eq!(registrations.summary().published, 0);
     trace.phase_changed(share, Phase::Published);
     assert_eq!(registrations.summary().idle.h1, 0);
+    assert_eq!(registrations.summary().idle.m6, 0);
+    advance(Duration::from_mins(6)).await;
+    trace.phase_changed(share, Phase::Grace);
+    assert_eq!(registrations.summary().idle.m6, 0);
+    trace.phase_changed(share, Phase::Activating);
+    trace.phase_changed(share, Phase::Published);
+    assert_eq!(registrations.summary().idle.m6, 1);
     registrations.activate(share);
+    assert_eq!(registrations.summary().first_activations.m6, 1);
+    assert_eq!(registrations.summary().first_activations.m10, 0);
     registrations.last_session_ended(share);
     advance(Duration::from_hours(1)).await;
     trace.phase_changed(share, Phase::Grace);
@@ -30,8 +39,11 @@ async fn resume_keeps_history_but_grace_expiry_and_stop_retire_it() {
     trace.phase_changed(share, Phase::Vacant);
 
     trace.phase_changed(share, Phase::Published);
+    assert_eq!(registrations.summary().idle.m6, 0);
     advance(Duration::from_hours(1)).await;
     registrations.activate(share);
+    assert_eq!(registrations.summary().first_activations.m6, 2);
+    assert_eq!(registrations.summary().first_activations.m10, 1);
     assert_eq!(registrations.summary().first_activations.h1, 1);
     trace.phase_changed(share, Phase::Stopping);
     assert_eq!(registrations.summary().published, 0);

@@ -53,12 +53,14 @@ records. Private keys and API credentials stay outside the checkout.
 
 For subsequent binary changes use the [host installer](#official-node-upgrades).
 
-Each minute, `node_load_summary` counts published registrations and those without an
-active receiver for at least 1, 6, 24, 72 or 96 hours. Thresholds overlap. First and
-repeat activation totals count transitions from zero to one confirmed receiver since
-process start. A resume preserves history through grace, when the route is excluded
-from online counts. A fresh registration starts over. These are node-local signals.
-Another route may be serving the same link.
+Each minute, `node_load_summary` counts published registrations and the idle subset
+with no confirmed receiver. First and repeat activations count transitions from
+zero to one confirmed receiver since process start. Current idle times and waits
+before activation use overlapping thresholds of ≥6m, ≥10m, ≥1h, ≥6h, ≥24h, ≥72h and ≥96h.
+To measure late first visits, divide the increase in `first_activations_after_6m_total`
+by the increase in `first_activations_total` over the same interval within one process.
+Grace hides a route from live counts but preserves history on resume. A fresh
+registration starts over. Other relays and direct transfers are invisible here.
 
 For the independent donations Worker, provision `donate.ourworld.top` as a SaaS custom
 hostname with the same fallback. Issue and register its DNS-01 certificate on `cn1` as below,

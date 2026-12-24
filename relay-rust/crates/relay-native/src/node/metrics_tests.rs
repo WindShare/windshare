@@ -107,6 +107,9 @@ async fn idle_intervals_end_on_confirmation_and_restart_only_after_the_last_sess
 
     advance(Duration::from_hours(5)).await;
     let six_hours = Thresholds {
+        total: 1,
+        m6: 1,
+        m10: 1,
         h1: 1,
         h6: 1,
         ..Thresholds::default()
@@ -119,7 +122,13 @@ async fn idle_intervals_end_on_confirmation_and_restart_only_after_the_last_sess
     advance(Duration::from_hours(72)).await;
     assert_eq!(summary().idle, Thresholds::default());
     let _ = relay.handle(Input::Disconnected(sibling.receiver()), at);
-    assert_eq!(summary().idle, Thresholds::default());
+    assert_eq!(
+        summary().idle,
+        Thresholds {
+            total: 1,
+            ..Thresholds::default()
+        }
+    );
 
     advance(Duration::from_hours(24)).await;
     let one_day = Thresholds {

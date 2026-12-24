@@ -10,6 +10,9 @@ use windshare_relay_core::identifiers::ShareId;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Thresholds {
+    pub total: u64,
+    pub m6: u64,
+    pub m10: u64,
     pub h1: u64,
     pub h6: u64,
     pub h24: u64,
@@ -19,7 +22,10 @@ pub(super) struct Thresholds {
 
 impl Thresholds {
     fn count(&mut self, elapsed: Duration) {
-        // The thresholds overlap so each one answers a potential cutoff independently.
+        // Include short waits in the denominator. Each cutoff overlaps all longer waits.
+        self.total += 1;
+        self.m6 += u64::from(elapsed >= Duration::from_mins(6));
+        self.m10 += u64::from(elapsed >= Duration::from_mins(10));
         self.h1 += u64::from(elapsed >= Duration::from_hours(1));
         self.h6 += u64::from(elapsed >= Duration::from_hours(6));
         self.h24 += u64::from(elapsed >= Duration::from_hours(24));
