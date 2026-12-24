@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 use windshare_relay_core::{
     challenge::ChallengeSeed,
     clock::UnixMillis,

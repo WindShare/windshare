@@ -90,9 +90,12 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 for port in self.ports.values() {
                     port.retain_share_attribution(attribution);
                 }
+                // STOP fences new traffic immediately, but a crash before its
+                // first commit can still leave a recoverable publisher.
+                self.generation.hold_residency(residency);
             }
             tracing::debug!(
-                event = "share_residency_released",
+                event = "share_route_detached",
                 share = ?self.identity.share,
                 ?attribution,
                 stopped,

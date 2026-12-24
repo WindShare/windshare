@@ -28,7 +28,7 @@ fn open(path: &Path, endpoint: Endpoint) -> ServerSetup {
     .unwrap()
 }
 
-async fn stop_and_drain(registry: &Registry, share: &SignedShare, id: u64) {
+async fn stop_and_drain(registry: &Arc<Registry>, share: &SignedShare, id: u64) {
     let (handle, _writer) = stop_share(registry, share, id, [9; 16]).await;
     let generation = handle.generation.clone();
     let (receipt, applied) = oneshot::channel();
@@ -91,14 +91,169 @@ async fn downsized_restart_preserves_existing_shares_until_they_drain() {
         .await
         .unwrap();
     drop(failed);
-    // An unrelated lookup consumes the release receipt. Committed ownership
-    // must still let the original share rebuild above the new limit.
+    // Recovery keeps the original slot above the new limit, even if another
+    // share arrives before the sender reconnects.
     assert!(registry.attach(next.share_id, Standard).is_err());
     stop_and_drain(&registry, &first, 3).await;
     assert!(registry.attach(first.share_id, Standard).is_err());
     assert!(registry.attach(next.share_id, Standard).is_err());
     stop_and_drain(&registry, &second, 4).await;
     let _published = publish_share(&registry, &next, 5, GUEST_SECRET).await;
+    registry.shutdown().await.unwrap();
+    drop(registry);
+}
+
+#[tokio::test]
+async fn failed_publisher_keeps_its_slot_until_grace_expires_without_ingress() {
+    use windshare_relay_core::lifecycle::SENDER_GRACE;
+
+    for initial in [1, 2] {
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::parse("ws://localhost:8787/v2/ws").unwrap();
+        let [first, next] = [11, 22].map(|seed| SignedShare::new(seed, endpoint.identity));
+        let registry = open(&directory.path().join("failed.sqlite"), endpoint)
+            .configure(settings(initial), None)
+            .unwrap()
+            .registry;
+        let (failed, _writer) = publish_share(&registry, &first, 1, GUEST_SECRET).await;
+        if initial > 1 {
+            registry
+                .node
+                .update(settings(1), crate::node::now())
+                .unwrap();
+        }
+        failed.task.abort();
+        timeout(TEST_BUDGET, failed.generation.wait_released())
+            .await
+            .unwrap();
+        assert!(registry.attach(next.share_id, Standard).is_err());
+        let replacement = registry.actors.lock().unwrap()[&first.share_id]
+            .generation
+            .clone();
+        assert_ne!(replacement.identity(), failed.generation.identity());
+        timeout(TEST_BUDGET, async {
+            while !matches!(
+                registry
+                    .store
+                    .load(first.share_id)
+                    .unwrap()
+                    .unwrap()
+                    .record(),
+                Record::Grace(_)
+            ) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Leave the failed handle alive: stale attachments cannot extend a lease.
+        tokio::time::pause();
+        tokio::time::advance(SENDER_GRACE).await;
+        tokio::time::resume();
+        timeout(TEST_BUDGET, replacement.wait_released())
+            .await
+            .unwrap();
+        assert!(registry.store.load(first.share_id).unwrap().is_none());
+        let _published = publish_share(&registry, &next, 2, GUEST_SECRET).await;
+        registry.shutdown().await.unwrap();
+        drop(registry);
+    }
+}
+
+#[tokio::test]
+async fn principal_charge_survives_cleanup_and_rebuild_with_an_already_queued_share() {
+    use windshare_relay_core::{access::RegistrationDecision, error_frame::ErrorFrame};
+
+    let RegistrationDecision::Unavailable(retry) = RegistrationDecision::SERVICE_UNAVAILABLE else {
+        unreachable!()
+    };
+    let refusal = ErrorFrame::AccessUnavailable(retry).encode();
+    let directory = tempfile::tempdir().unwrap();
+    let (registry, secret) =
+        registry_with_single_share_quota(&directory.path().join("quota.sqlite"));
+    let [first, next] = [11, 22].map(|seed| SignedShare::new(seed, registry.endpoint.identity));
+    let (failed, _sender) = publish_share(&registry, &first, 1, secret).await;
+    let (queued, mut writer) = connect_share(&registry, next.share_id, 2, Some(secret)).await;
+    let (release, pending) = oneshot::channel::<()>();
+    let child = tokio::spawn(failed.generation.track(pending));
+    failed.task.abort();
+    timeout(TEST_BUDGET, failed.generation.cancelled())
+        .await
+        .unwrap();
+    queued
+        .tx
+        .send(Event::Control(reference(2), next.register_init()))
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut writer).await, refusal);
+    release.send(()).unwrap();
+    child.await.unwrap().unwrap();
+    timeout(TEST_BUDGET, failed.generation.wait_released())
+        .await
+        .unwrap();
+    assert_eq!(
+        registry.node.access.control_tier(first.share_id, None, 0),
+        Standard
+    );
+    let (again, mut writer) = connect_share(&registry, next.share_id, 3, Some(secret)).await;
+    again
+        .tx
+        .send(Event::Control(reference(3), next.register_init()))
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut writer).await, refusal);
+    stop_and_drain(&registry, &first, 4).await;
+    let _published = publish_share(&registry, &next, 5, secret).await;
+    registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn anonymous_source_survives_a_local_rebuild_but_not_an_abandoned_reservation() {
+    use crate::{node::access::RefusalReason, test_support::LOCAL_SOURCE};
+    use windshare_relay_core::access::Attribution;
+
+    let directory = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::parse("ws://localhost:8787/v2/ws").unwrap();
+    let [share, next] = [11, 22].map(|seed| SignedShare::new(seed, endpoint.identity));
+    let mut config = settings(4);
+    config.access.anonymous = true;
+    let registry = open(&directory.path().join("authority.sqlite"), endpoint)
+        .configure(config, None)
+        .unwrap()
+        .registry;
+    let probe = || {
+        registry
+            .node
+            .access
+            .reserve(next.share_id, Attribution::Anonymous, LOCAL_SOURCE)
+            .map_err(|refusal| refusal.reason)
+    };
+
+    let (pending, mut writer) = connect_share(&registry, share.share_id, 1, None).await;
+    pending
+        .tx
+        .send(Event::Control(reference(1), share.register_init()))
+        .await
+        .unwrap();
+    assert_eq!(&read_frame(&mut writer).await[..4], b"WS2Q");
+    pending.task.abort();
+    timeout(TEST_BUDGET, pending.generation.wait_released())
+        .await
+        .unwrap();
+    drop(probe().unwrap());
+
+    let (published, _writer) = publish_share(&registry, &share, 2, None).await;
+    published.task.abort();
+    timeout(TEST_BUDGET, published.generation.wait_released())
+        .await
+        .unwrap();
+    assert!(matches!(
+        probe(),
+        Err(RefusalReason::AnonymousSourceShareLimit)
+    ));
+    stop_and_drain(&registry, &share, 3).await;
+    drop(probe().unwrap());
     registry.shutdown().await.unwrap();
     drop(registry);
 }

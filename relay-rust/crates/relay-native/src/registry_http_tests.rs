@@ -17,7 +17,6 @@ async fn socket_pair() -> (TcpStream, TcpStream) {
 #[tokio::test]
 async fn http_slots_end_at_upgrade_and_non_upgrades_never_create_share_actors() {
     let (_directory, registry, _fixture) = registry();
-    let registry = Arc::new(registry);
     let capacity = Capacity::new(
         ConnectionLimits {
             senders: 1,

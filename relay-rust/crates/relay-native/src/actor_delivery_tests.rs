@@ -592,7 +592,7 @@ impl DefaultCapacityShare {
                 .load(),
             ),
         );
-        let task = generation.supervise(task, crate::generation::Releases::default());
+        let task = generation.supervise(task, |_| async {});
 
         let (sender_port, mut sender, _) = crate::connection::test_channel_for(
             connection(1),

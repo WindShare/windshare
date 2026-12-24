@@ -84,6 +84,8 @@ impl Persistence for Controlled {
 }
 
 struct Harness {
+    node: Runtime,
+    recovery: oneshot::Receiver<Recovery>,
     tx: mpsc::Sender<Event>,
     sender: crate::connection::Writer,
     stopper: crate::connection::Writer,
@@ -121,6 +123,14 @@ impl Harness {
         };
         let (tx, inbox) = mpsc::channel(32);
         let generation = Generation::new(identity, store.clone());
+        let node = Runtime::default();
+        node.access
+            .configure(crate::node::access::Policy {
+                max_resident_shares: 1,
+                owner_reserved_shares: 0,
+                ..Default::default()
+            })
+            .unwrap();
         let task = tokio::spawn(
             generation.track(
                 ActorStartup {
@@ -130,12 +140,17 @@ impl Harness {
                     attachments: Arc::new(Attachments::with_first_socket()),
                     generation: generation.clone(),
                     recovery: Recovery::vacant(&store),
-                    node: Runtime::default(),
+                    node: node.clone(),
                 }
                 .load(),
             ),
         );
-        let task = generation.supervise(task, crate::generation::Releases::default());
+        let (report, recovery) = oneshot::channel();
+        let task = generation.supervise(task, move |exit| async move {
+            if let crate::generation::Exit::Failed(proof) = exit {
+                let _ = report.send(proof);
+            }
+        });
         let (stop_tx, mut stopper, _stop_closure) =
             crate::connection::test_channel(connection(2), crate::node::Runtime::default());
         tx.send(Event::Connected(connection(2), Box::new(stop_tx)))
@@ -173,6 +188,8 @@ impl Harness {
         .await
         .unwrap();
         Self {
+            node,
+            recovery,
             tx,
             sender,
             stopper,
@@ -189,6 +206,23 @@ impl Harness {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    fn has_free_slot(&self) -> bool {
+        use crate::node::access::RefusalReason;
+        use windshare_relay_core::{access::Attribution, identifiers::ShareId};
+
+        match self.node.access.reserve(
+            ShareId::new([1; 12]).unwrap(),
+            Attribution::Anonymous,
+            crate::test_support::LOCAL_SOURCE,
+        ) {
+            Ok(_) => true,
+            Err(refusal) => {
+                assert_eq!(refusal.reason, RefusalReason::ResidentShareCapacity);
+                false
+            }
+        }
     }
     async fn stop(&self) {
         self.tx
@@ -372,12 +406,12 @@ async fn failed_actor_closes_mailbox_but_storage_still_fences_recovery() {
             .is_none()
     );
     host.tx.closed().await;
-    assert!(host.generation.recovery().is_err());
+    assert!(host.recovery.try_recv().is_err());
     publication.release.send(Receipt::Commit).unwrap();
     timeout(Duration::from_secs(3), host.generation.wait_released())
         .await
         .unwrap();
-    assert!(host.generation.recovery().is_ok());
+    assert!(host.recovery.try_recv().is_ok());
     assert!(matches!(
         host.store
             .load(host.fixture.identity().share)
@@ -394,7 +428,8 @@ async fn cancelled_actor_cannot_lose_a_blocking_commit() {
     let publication = host.attempt().await;
     host.task.abort();
     host.tx.closed().await;
-    assert!(host.generation.recovery().is_err());
+    assert!(host.recovery.try_recv().is_err());
+    assert!(!host.has_free_slot());
     publication.release.send(Receipt::LostAfterCommit).unwrap();
     timeout(Duration::from_secs(3), host.generation.wait_released())
         .await
@@ -416,13 +451,13 @@ async fn cancelled_actor_cannot_lose_a_blocking_commit() {
                 inbox,
                 attachments: Arc::new(Attachments::with_first_socket()),
                 generation: generation.clone(),
-                recovery: host.generation.recovery().unwrap(),
+                recovery: host.recovery.try_recv().unwrap(),
                 node: Runtime::default(),
             }
             .load(),
         ),
     );
-    let abort = generation.supervise(task, crate::generation::Releases::default());
+    let abort = generation.supervise(task, |_| async {});
     timeout(Duration::from_secs(3), async {
         while !matches!(
             host.store
@@ -467,8 +502,12 @@ async fn stop_supersedes_an_ownership_write_already_in_flight() {
             .is_none()
     );
     ownership.release.send(Receipt::Commit).unwrap();
-    host.attempt().await.release.send(Receipt::Commit).unwrap();
-    host.attempt().await.release.send(Receipt::Commit).unwrap();
+    let stopping = host.attempt().await;
+    assert!(!host.has_free_slot());
+    stopping.release.send(Receipt::Commit).unwrap();
+    let stopped = host.attempt().await;
+    assert!(host.has_free_slot());
+    stopped.release.send(Receipt::Commit).unwrap();
     assert_eq!(&read(&mut host.stopper).await[..4], b"WS2Y");
     assert!(matches!(
         host.store

@@ -20,7 +20,7 @@ use tokio::{
 };
 use windshare_relay_core::{
     authority::StoredAuthority,
-    lifecycle::ConnectionRef,
+    lifecycle::{ConnectionRef, Record},
     share::{Identity, Input, RelayStep, ShareRelay, WorkId, WorkResult},
 };
 
@@ -114,6 +114,16 @@ struct Actor<S, E> {
     access_changes: watch::Receiver<u64>,
     residency: Option<Residency>,
     scheduling: Arc<tokio::sync::Notify>,
+}
+
+impl<S, E> Drop for Actor<S, E> {
+    fn drop(&mut self) {
+        // A cancelled actor can no longer observe an in-flight commit. Keep its
+        // original charge (including the anonymous source) until reconciliation.
+        if let Some(residency) = self.residency.take() {
+            self.generation.hold_residency(residency);
+        }
+    }
 }
 
 impl<S: Persistence, E: Environment> ActorStartup<S, E> {
@@ -256,6 +266,14 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         let (id, result) = committed;
         let outcome = match result {
             Ok(authority) => {
+                if authority
+                    .as_ref()
+                    .is_some_and(|row| matches!(row.record(), Record::Stopping(_)))
+                {
+                    // No later recovery can re-adopt this route. Free quota
+                    // before STOP cleanup drains sockets and emits its receipt.
+                    self.generation.release_residency();
+                }
                 // A JOIN can use descriptor bytes only from a confirmed
                 // transaction, including after a lost receipt is retried.
                 self.authority = authority;

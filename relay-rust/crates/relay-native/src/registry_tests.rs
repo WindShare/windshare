@@ -116,7 +116,7 @@ async fn held_socket() -> HeldSocket {
     }
 }
 
-fn registry() -> (tempfile::TempDir, Registry, Fixture) {
+fn registry() -> (tempfile::TempDir, Arc<Registry>, Fixture) {
     let fixture = Fixture::new();
     let directory = tempfile::tempdir().unwrap();
     let mut endpoint = Endpoint::parse("ws://localhost:8787/v2/ws").unwrap();
@@ -129,12 +129,11 @@ fn registry() -> (tempfile::TempDir, Registry, Fixture) {
     let registry = Registry {
         node: crate::node::Runtime::default(),
         actors: Mutex::new(BTreeMap::new()),
-        releases: Releases::default(),
         store,
         endpoint,
         environment: NativeEnvironment::new().unwrap(),
     };
-    (directory, registry, fixture)
+    (directory, Arc::new(registry), fixture)
 }
 
 #[tokio::test]
@@ -548,7 +547,7 @@ fn guest_policy() -> crate::node::access::Policy {
     }
 }
 
-fn registry_with_single_share_quota(path: &Path) -> (Registry, &'static str) {
+fn registry_with_single_share_quota(path: &Path) -> (Arc<Registry>, &'static str) {
     let endpoint = Endpoint::parse("ws://localhost:8787/v2/ws").unwrap();
     let store = Database::open(path, endpoint.identity).unwrap();
     let node = crate::node::Runtime::default();
@@ -556,16 +555,15 @@ fn registry_with_single_share_quota(path: &Path) -> (Registry, &'static str) {
     let registry = Registry {
         node,
         actors: Mutex::new(BTreeMap::new()),
-        releases: Releases::default(),
         store,
         endpoint,
         environment: NativeEnvironment::new().unwrap(),
     };
-    (registry, GUEST_SECRET)
+    (Arc::new(registry), GUEST_SECRET)
 }
 
 async fn connect_share(
-    registry: &Registry,
+    registry: &Arc<Registry>,
     share: ShareId,
     conn_id: u64,
     secret: Option<&str>,
@@ -598,13 +596,14 @@ async fn read_frame(writer: &mut connection::Writer) -> Vec<u8> {
         .expect("expected relay control frame")
 }
 
-async fn publish_share(
-    registry: &Registry,
+async fn publish_share<'a>(
+    registry: &Arc<Registry>,
     share: &SignedShare,
     conn_id: u64,
-    secret: &str,
+    secret: impl Into<Option<&'a str>>,
 ) -> (Attachment, connection::Writer) {
-    let (handle, mut writer) = connect_share(registry, share.share_id, conn_id, Some(secret)).await;
+    let (handle, mut writer) =
+        connect_share(registry, share.share_id, conn_id, secret.into()).await;
     handle
         .tx
         .send(Event::Control(reference(conn_id), share.register_init()))
@@ -634,7 +633,7 @@ async fn publish_share(
 }
 
 async fn stop_share(
-    registry: &Registry,
+    registry: &Arc<Registry>,
     share: &SignedShare,
     conn_id: u64,
     stop_id: [u8; 16],
@@ -689,14 +688,17 @@ async fn stop_releases_principal_residency_for_queued_share_without_unrelated_ev
         .encode()
     );
     drop(queued_b);
-    drop(handle_b);
 
     // Stopping share A must release its residency before STOPPED even while its actor stays resident.
     let (stop_handle, _stopper) = stop_share(&registry, &share_a, 3, [9; 16]).await;
     assert_eq!(registry.actors.lock().unwrap().len(), 2);
 
     // Retrying share B hits the existing-actor fast path in `Registry::attach` without evicting A.
-    let (_published_b, _sender_b) = publish_share(&registry, &share_b, 4, secret).await;
+    let (published_b, _sender_b) = publish_share(&registry, &share_b, 4, secret).await;
+    assert_eq!(
+        published_b.generation.identity(),
+        handle_b.generation.identity()
+    );
     assert_eq!(registry.actors.lock().unwrap().len(), 2);
 
     // A stale REGISTER on stopped share A must return Stopped instead of reserving a slot.

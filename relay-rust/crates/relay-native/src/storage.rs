@@ -104,14 +104,6 @@ impl Database {
         self.0.residents.lock().expect("resident inventory").clone()
     }
 
-    pub(crate) fn has_resident(&self, share: ShareId) -> bool {
-        self.0
-            .residents
-            .lock()
-            .expect("resident inventory")
-            .contains_key(&share)
-    }
-
     pub(crate) fn generation(&self) -> NonZeroU64 {
         self.0.generation
     }

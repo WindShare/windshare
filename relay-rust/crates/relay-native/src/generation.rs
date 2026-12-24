@@ -1,4 +1,4 @@
-use crate::{actor::Event, storage::Database};
+use crate::{actor::Event, config::STORAGE_RETRY, node::access::Residency, storage::Database};
 use anyhow::{Result, ensure};
 use std::{
     future::Future,
@@ -26,6 +26,7 @@ struct State {
     tasks: TaskTracker,
     phase: watch::Sender<Phase>,
     stopping: CancellationToken,
+    handoff: Mutex<Option<Residency>>,
     // A new host cannot acquire the authority lease while an orphaned task still
     // owns native resources, even if its actor, registry or server was dropped.
     _store: Database,
@@ -34,28 +35,16 @@ struct State {
 #[derive(Clone)]
 pub struct Generation(Arc<State>);
 
-// One receipt per registry slot. The next admission consumes only completed
-// generations, independent of the number of shares still online.
-#[derive(Clone, Default)]
-pub struct Releases(Arc<Mutex<Vec<Identity>>>);
-
-impl Releases {
-    pub fn take(&self) -> Vec<Identity> {
-        std::mem::take(&mut *self.0.lock().expect("released generations"))
-    }
-
-    fn publish(&self, generation: &Generation) {
-        let mut releases = self.0.lock().expect("released generations");
-        // A rebuild that observes Released must also see this receipt before
-        // it counts occupied slots. Never expose a receipt before cleanup.
-        generation.0.phase.send_replace(Phase::Released);
-        releases.push(generation.identity());
-    }
+pub enum Exit {
+    Idle,
+    Failed(Recovery),
 }
 
 /// Evidence is issued by the host's empty inventory or a completed cleanup barrier.
+#[derive(Clone, Copy)]
 pub struct Recovery(Evidence);
 
+#[derive(Clone, Copy)]
 enum Evidence {
     Vacant { host_generation: NonZeroU64 },
     Drained { predecessor: Identity },
@@ -108,6 +97,7 @@ impl Generation {
             tasks: TaskTracker::new(),
             phase: watch::channel(Phase::Running).0,
             stopping: CancellationToken::new(),
+            handoff: Mutex::default(),
             _store: store,
         }))
     }
@@ -173,18 +163,13 @@ impl Generation {
         }
     }
 
-    pub fn released(&self) -> bool {
-        *self.0.phase.borrow() == Phase::Released
+    pub fn hold_residency(&self, residency: Residency) {
+        *self.0.handoff.lock().expect("residency handoff") = Some(residency);
     }
 
-    pub fn recovery(&self) -> Result<Recovery> {
-        ensure!(
-            self.released(),
-            "previous share generation is still releasing resources"
-        );
-        Ok(Recovery(Evidence::Drained {
-            predecessor: self.0.identity,
-        }))
+    pub fn release_residency(&self) {
+        let lease = self.0.handoff.lock().expect("residency handoff").take();
+        drop(lease);
     }
 
     pub async fn wait_released(&self) {
@@ -196,23 +181,44 @@ impl Generation {
             .await;
     }
 
-    pub fn supervise(&self, actor: JoinHandle<Result<()>>, releases: Releases) -> AbortHandle {
+    pub fn supervise<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        actor: JoinHandle<Result<()>>,
+        finish: impl FnOnce(Exit) -> F + Send + 'static,
+    ) -> AbortHandle {
         let abort = actor.abort_handle();
         let generation = self.clone();
         // This monitor is independent of the actor and the server's connection
         // JoinSet. Actor panic/cancellation cannot cancel its cleanup obligation.
         tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
             let result = actor.await;
             generation.retire();
-            match result {
-                Ok(Ok(())) => {}
-                Err(error) if error.is_cancelled() => {}
-                result => tracing::error!(event = "share_host_failed",
+            let cancelled = matches!(&result, Err(error) if error.is_cancelled());
+            let failed = !matches!(result, Ok(Ok(())));
+            if failed && !cancelled {
+                tracing::error!(event = "share_host_failed",
                     share = ?generation.0.identity.share,
-                    incarnation = ?generation.0.identity.incarnation, ?result),
+                    incarnation = ?generation.0.identity.incarnation, ?result);
             }
             generation.0.tasks.wait().await;
-            releases.publish(&generation);
+            let exit = if failed {
+                // A deterministic startup failure must not spin through new
+                // incarnations. Long-lived actors and shutdown incur no delay.
+                if !cancelled && started.elapsed() < STORAGE_RETRY {
+                    tokio::time::sleep_until(started + STORAGE_RETRY).await;
+                }
+                Exit::Failed(Recovery(Evidence::Drained {
+                    predecessor: generation.identity(),
+                }))
+            } else {
+                Exit::Idle
+            };
+            // The replacement must have acquired its reference before this one
+            // goes away. Old socket handles can outlive both generations.
+            finish(exit).await;
+            generation.release_residency();
+            generation.0.phase.send_replace(Phase::Released);
             tracing::debug!(event = "share_cleanup_released", share = ?generation.0.identity.share,
                 incarnation = ?generation.0.identity.incarnation);
         });
