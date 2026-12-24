@@ -56,6 +56,7 @@ fn share_wire_contract_enforces_state_specific_payloads() {
             task_id: "engine:1".into(),
             url: "https://ws.example/id#key".into(),
             backup_url: Some("https://backup.example/id#key".into()),
+            idle: None,
             relay: Some(RelayAvailability {
                 available: 1,
                 total: 2,
@@ -120,6 +121,7 @@ fn sharing(id: &str) -> ShareState {
         task_id: format!("engine:{id}"),
         url: "https://example.test/share#key".into(),
         backup_url: None,
+        idle: None,
         relay: None,
     }
 }

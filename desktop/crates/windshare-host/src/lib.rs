@@ -73,9 +73,9 @@ pub use model::{
     ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent, ReceiveReviewTarget,
     ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState, RecoveryAction, RelayAvailability, RelayStatus, SelectedRoot, Selection,
-    SelectionCollision, SenderTrace, SenderTraceChange, SetupConnectionProblem, Share, ShareState,
-    SiblingConflictKind, Snapshot, SourceInvalidName, SourceOmission, SourceOmissionCause,
-    SourceOmissionReason, SourceOmissions, StopReason, UnfinishedWork,
+    SelectionCollision, SenderTrace, SenderTraceChange, SetupConnectionProblem, Share, ShareIdle,
+    ShareState, SiblingConflictKind, Snapshot, SourceInvalidName, SourceOmission,
+    SourceOmissionCause, SourceOmissionReason, SourceOmissions, StopReason, UnfinishedWork,
 };
 pub use preview::{
     PreviewCancelToken, ReceivePreviewData, ReceivePreviewError, ReceivePreviewImageFormat,
@@ -486,6 +486,40 @@ impl Controller {
             let _ = self.shared.wake.notify();
         }
         outcome
+    }
+
+    pub fn extend_idle_timeout(&self, operation_id: &str, idle_hours: u8) {
+        let mut queued = false;
+        self.shared.update(|draft| {
+            let model = draft.read();
+            if model.is_operation_ended(operation_id) {
+                return;
+            }
+            let Some(ShareState::Sharing {
+                task_id,
+                idle: Some(idle),
+                ..
+            }) = model
+                .operations
+                .iter()
+                .find(|op| op.id == operation_id)
+                .and_then(Operation::share)
+                .map(|share| &share.state)
+            else {
+                return;
+            };
+            if idle.can_extend && idle_hours > idle.hours {
+                let command = Command::ExtendIdleTimeout {
+                    operation_id: operation_id.into(),
+                    task_id: task_id.clone(),
+                    idle_hours,
+                };
+                queued = self.enqueue_tracked(draft, command).is_ok();
+            }
+        });
+        if queued {
+            let _ = self.shared.wake.notify();
+        }
     }
 
     pub fn refresh_preferences(&self) {

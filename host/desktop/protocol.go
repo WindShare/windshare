@@ -27,6 +27,7 @@ type DiscardPrompt struct {
 }
 
 type Request struct {
+	IdleHours          uint8                   `json:"idle_hours,omitempty"`
 	ConflictPage       *filereview.PageRequest `json:"conflict_page,omitempty"`
 	RestartCheckpoint  string                  `json:"restart_checkpoint,omitempty"`
 	Discard            *DiscardIntent          `json:"discard,omitempty"`
@@ -301,7 +302,13 @@ func (s ShareState) ended() bool {
 	return s == Stopping || s == Finished
 }
 
+type ShareIdle struct {
+	Hours     uint8 `json:"hours"`
+	CanExtend bool  `json:"can_extend"`
+}
+
 type Share struct {
+	Idle          *ShareIdle                 `json:"idle,omitempty"`
 	OperationID   string                     `json:"operation_id"`
 	TaskID        string                     `json:"task_id,omitempty"`
 	CreatedAt     int64                      `json:"created_at_ms"`

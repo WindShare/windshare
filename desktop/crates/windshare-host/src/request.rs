@@ -57,6 +57,12 @@ pub enum Command {
     Cancel {
         operation_id: String,
     },
+    ExtendIdleTimeout {
+        #[serde(skip_serializing)]
+        operation_id: String,
+        task_id: String,
+        idle_hours: u8,
+    },
     Stop {
         /// Retained locally to release the stop fence and correlate logs
         /// without altering the host's task-scoped wire contract.
@@ -276,6 +282,15 @@ impl Command {
             Self::Cancel { operation_id } => {
                 fields.operation_id = Some(operation_id);
                 "cancel"
+            }
+            Self::ExtendIdleTimeout {
+                operation_id,
+                task_id,
+                ..
+            } => {
+                fields.operation_id = Some(operation_id);
+                fields.task_id = Some(task_id);
+                "extend_idle_timeout"
             }
             Self::Stop {
                 operation_id,

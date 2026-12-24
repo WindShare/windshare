@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/engine"
@@ -193,6 +194,9 @@ func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapsho
 		view.URL = ""
 		view.BackupURL = ""
 		view.Authorization = nil
+	}
+	if state.Result == nil && view.State == Sharing && state.Idle.Timeout > 0 {
+		view.Idle = &ShareIdle{Hours: uint8(state.Idle.Timeout / time.Hour), CanExtend: state.Idle.CanExtend}
 	}
 	if state.Result == nil && view.State == Sharing && state.RelayAvailability != nil {
 		view.Relay = &RelayAvailability{

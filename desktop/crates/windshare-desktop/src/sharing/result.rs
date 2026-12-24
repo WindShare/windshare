@@ -112,13 +112,7 @@ impl Desktop {
                             .child(Self::share_qr(theme, share.id, slot, traced, cx)),
                     ),
             )
-            .child(Self::result_footer(
-                theme,
-                share,
-                revealed,
-                link.is_some(),
-                cx,
-            ));
+            .child(self.result_footer(theme, share, revealed, link.is_some(), cx));
         // The result's natural height owns scrolling, including expanded links
         // and the stacked QR layout in a narrow window.
         column()
@@ -230,6 +224,7 @@ impl Desktop {
     }
 
     fn result_footer(
+        &self,
         theme: Theme,
         share: &Share,
         revealed: bool,
@@ -244,14 +239,7 @@ impl Desktop {
             .pt(px(16.))
             .border_t_1()
             .border_color(theme.border())
-            .child(
-                row()
-                    .min_h(px(COMPACT_BUTTON_HEIGHT))
-                    .gap(px(7.))
-                    .opacity(if ready { 1. } else { 0. })
-                    .child(icon(Icon::Monitor, 16.).text_color(theme.muted_text()))
-                    .child(theme.caption(locale.text(Text::KeepOpenToReceive))),
-            )
+            .child(self.share_lifetime(theme, share, ready, cx))
             .when(revealed, |el| {
                 el.child(
                     row()

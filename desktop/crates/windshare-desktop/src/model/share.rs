@@ -224,6 +224,7 @@ pub enum ShareState {
     },
     Live {
         publication: SharePublication,
+        idle: Option<windshare_host::ShareIdle>,
         relay_status: Option<windshare_host::RelayStatus>,
     },
     /// Stop or cancel has been requested and local serving is closed while
@@ -232,6 +233,7 @@ pub enum ShareState {
         cancelled: bool,
     },
     Stopped {
+        reason: windshare_host::StopReason,
         error: Option<ShareError>,
     },
     Cancelled {
@@ -277,7 +279,7 @@ impl Share {
             ShareState::AwaitingConfiguration { error, .. }
             | ShareState::AwaitingNetwork { error, .. }
             | ShareState::Preparing { error }
-            | ShareState::Stopped { error }
+            | ShareState::Stopped { error, .. }
             | ShareState::Cancelled { error }
             | ShareState::Failed { error, .. } => error.as_ref(),
             ShareState::AwaitingAuthorization(_)
@@ -384,6 +386,10 @@ impl Share {
             ShareState::AwaitingNetwork { .. } => (Text::NetworkUnavailable, Tone::Peach),
             ShareState::Preparing { .. } => (Text::PreparingLink, Tone::Peach),
             ShareState::Live { .. } => (Text::Sharing, Tone::Mint),
+            ShareState::Stopped {
+                reason: windshare_host::StopReason::ShareIdleExpired,
+                ..
+            } => (Text::ShareIdleExpired, Tone::Neutral),
             ShareState::Stopping { cancelled: false } | ShareState::Stopped { .. } => {
                 (Text::ShareStopped, Tone::Neutral)
             }

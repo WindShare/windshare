@@ -18,6 +18,20 @@ const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 
 impl Language {
+    pub fn share_idle(self, hours: u8) -> String {
+        match self {
+            Self::English => format!("Stops after {hours} hours without access"),
+            Self::SimplifiedChinese => format!("连续 {hours} 小时无人访问自动停止"),
+        }
+    }
+
+    pub fn idle_choice(self, hours: u8) -> String {
+        match self {
+            Self::English => format!("{hours} hours"),
+            Self::SimplifiedChinese => format!("{hours} 小时"),
+        }
+    }
+
     pub fn update_available(self, version: impl std::fmt::Display) -> String {
         match self {
             Self::English => format!("{version} available"),

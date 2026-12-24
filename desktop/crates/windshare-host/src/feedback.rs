@@ -56,6 +56,7 @@ impl TransferLaunch {
 pub enum HostAction {
     RetryAccountSelection,
     Stop(String),
+    ExtendIdleTimeout(String),
     Cancel(String),
     ResumeShare(String),
     UseSavedSettings(String),
@@ -298,6 +299,9 @@ impl Command {
             },
             Self::SetAccountView { .. } => Refresh(RefreshSource::AccountView),
             Self::ReceiveRefreshRetained { .. } => Refresh(RefreshSource::RetainedRequest),
+            Self::ExtendIdleTimeout { operation_id, .. } => {
+                Action(HostAction::ExtendIdleTimeout(operation_id.clone()))
+            }
             Self::Stop { operation_id, .. } => Action(HostAction::Stop(operation_id.clone())),
             Self::Cancel { operation_id } => Action(HostAction::Cancel(operation_id.clone())),
             Self::Resume { operation_id } => Action(HostAction::ResumeShare(operation_id.clone())),

@@ -87,6 +87,12 @@ pub struct RelayAvailability {
     pub terminal: u32,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct ShareIdle {
+    pub hours: u8,
+    pub can_extend: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayStatus {
     Available,
@@ -131,6 +137,7 @@ pub enum ShareState {
         #[serde(default)]
         backup_url: Option<String>,
         relay: Option<RelayAvailability>,
+        idle: Option<ShareIdle>,
     },
     Stopping {
         #[serde(default)]

@@ -44,6 +44,14 @@ func (f *fakeShare) CancelBeforeReady() bool {
 	f.signal()
 	return true
 }
+func (f *fakeShare) ExtendIdleTimeout(timeout time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.state.Idle.Timeout = timeout
+	f.signal()
+	return nil
+}
+
 func (f *fakeShare) StopShare()       { f.stop(engine.ShareStopped) }
 func (f *fakeShare) StopForShutdown() { f.stop(engine.ApplicationClosed) }
 func (f *fakeShare) signal()          { close(f.changed); f.changed = make(chan struct{}) }
@@ -82,7 +90,7 @@ func (f *fakeShare) finish() {
 	}
 	f.state.State = engine.TaskFinished
 	outcome := engine.OutcomeCancelled
-	if f.reason == engine.ShareStopped {
+	if f.reason == engine.ShareStopped || f.reason == engine.ShareIdleExpired {
 		outcome = engine.OutcomeStopped
 	}
 	f.state.Result = &engine.TaskResult[engine.ShareResult]{
@@ -214,6 +222,33 @@ func TestJoinedCompletionAndReadinessNotifyWithoutObservations(t *testing.T) {
 		t.Fatalf("%+v", view)
 	}
 }
+
+func TestIdleExtensionKeepsThePublishedLinkUntilExpiry(t *testing.T) {
+	a, task, starts := fixture(t)
+	task.state.Idle = engine.ShareIdleStatus{Timeout: 6 * time.Hour, CanExtend: true}
+	a.execute(createRequest())
+	admitted(t, a)
+	task.ready()
+	live := awaitShare(t, a, "operation", func(s Share) bool { return s.State == Sharing })
+	if live.Idle == nil || live.Idle.Hours != 6 || !live.Idle.CanExtend || live.URL == "" {
+		t.Fatalf("initial policy = %+v", live.Idle)
+	}
+	reply := a.execute(Request{Command: "extend_idle_timeout", TaskID: live.TaskID, IdleHours: 24})
+	if reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	extended := awaitShare(t, a, "operation", func(s Share) bool { return s.Idle != nil && s.Idle.Hours == 24 })
+	if extended.URL != live.URL || starts.Load() != 1 || task.Snapshot().Idle.Timeout != 24*time.Hour {
+		t.Fatal("extension changed the publication or used the wrong duration")
+	}
+	task.stop(engine.ShareIdleExpired)
+	task.finish()
+	ended := awaitShare(t, a, "operation", func(s Share) bool { return s.Result != nil })
+	if ended.Result.StopReason != ShareIdleExpired || ended.Result.Outcome != "stopped" || ended.URL != "" || ended.Idle != nil {
+		t.Fatalf("unexpected final state for idle task %s", ended.TaskID)
+	}
+}
+
 func TestConfigurationWaitsAndTerminalFailureIsRetained(t *testing.T) {
 	for _, configuration := range []bool{true, false} {
 		t.Run(map[bool]string{true: "configuration", false: "admission"}[configuration], func(t *testing.T) {

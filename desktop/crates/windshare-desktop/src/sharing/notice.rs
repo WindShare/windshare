@@ -8,6 +8,8 @@ use windshare_ui::{Theme, Tone, column, row, text_tooltip};
 pub(super) fn status_notice(theme: Theme, share: &Share, locale: Language) -> Option<Div> {
     let text = if let Some(error) = share.error_message(locale) {
         theme.label(error, 15.).text_color(Tone::Rose.text(theme))
+    } else if matches!(share.state, crate::model::ShareState::Stopped { .. }) {
+        theme.caption(locale.text(crate::localization::Text::ShareAgainNewLink))
     } else {
         theme
             .caption(locale.text(share.relay_notice()?))

@@ -29,6 +29,7 @@ type shareTask interface {
 	Cancel()
 	CancelBeforeReady() bool
 	StopShare()
+	ExtendIdleTimeout(time.Duration) error
 	StopForShutdown()
 }
 
@@ -277,8 +278,8 @@ func (a *Application) execute(request Request) Message {
 		err = a.switchRelay(request.OperationID, request.RelayURL, loadedPreferences, loadErr)
 	case "cancel":
 		err = a.cancel(request.OperationID)
-	case "stop":
-		err = a.stop(request.TaskID)
+	case "stop", "extend_idle_timeout":
+		err = a.controlShare(request)
 	case "list":
 	case "query":
 		if _, ok := a.operations[request.OperationID]; !ok {
@@ -331,12 +332,17 @@ func (a *Application) watchCommunityNotices(notices <-chan struct{}) {
 
 func validOperation(id string) bool { return len(id) > 0 && len(id) <= maximumOperationIDBytes }
 
-func (a *Application) stop(id string) error {
+func (a *Application) controlShare(request Request) error {
 	for _, op := range a.operations {
-		if current, ok := op.phase.(running); ok && string(current.task.ID()) == id {
-			current.task.StopShare()
-			return nil
+		current, ok := op.phase.(running)
+		if !ok || string(current.task.ID()) != request.TaskID {
+			continue
 		}
+		if request.Command == "extend_idle_timeout" {
+			return current.task.ExtendIdleTimeout(time.Duration(request.IdleHours) * time.Hour)
+		}
+		current.task.StopShare()
+		return nil
 	}
 	return errors.New("share task not found")
 }

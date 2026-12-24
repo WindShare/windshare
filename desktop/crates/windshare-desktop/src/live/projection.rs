@@ -137,6 +137,7 @@ pub fn update_share(
                 HostState::Sharing {
                     url,
                     backup_url,
+                    idle,
                     relay,
                     ..
                 } => {
@@ -148,16 +149,19 @@ pub fn update_share(
                     if let ShareState::Live {
                         publication,
                         relay_status: current,
+                        idle: current_idle,
                     } = &mut share.state
                         && publication.matches(url, backup_url.as_deref())
                     {
                         *current = relay_status;
+                        *current_idle = *idle;
                     } else {
                         share.state = ShareState::Live {
                             publication: SharePublication::new(
                                 url.clone(),
                                 backup_url.clone().map(Into::into),
                             ),
+                            idle: *idle,
                             relay_status,
                         };
                     }
@@ -173,7 +177,10 @@ pub fn update_share(
                     ..
                 } => {
                     share.state = match result.outcome {
-                        Outcome::Stopped => ShareState::Stopped { error },
+                        Outcome::Stopped => ShareState::Stopped {
+                            error,
+                            reason: result.stop_reason,
+                        },
                         Outcome::Cancelled => ShareState::Cancelled { error },
                         Outcome::Failed => ShareState::Failed {
                             error,

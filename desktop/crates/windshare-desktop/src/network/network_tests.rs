@@ -367,6 +367,7 @@ fn operation_display_reflects_ended_and_live_states_consistently() {
                     task_id: "task:1".into(),
                     url: "https://example.test/s/1#key".into(),
                     backup_url: None,
+                    idle: None,
                     relay: None,
                 },
             ),

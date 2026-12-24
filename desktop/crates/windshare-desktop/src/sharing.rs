@@ -1,4 +1,6 @@
 mod detail;
+mod idle;
+pub use idle::PREVIEW_IDLE;
 mod intro;
 mod link;
 mod link_views;

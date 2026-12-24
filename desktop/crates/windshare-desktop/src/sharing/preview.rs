@@ -56,6 +56,7 @@ impl Desktop {
                 share.state = ShareState::Live {
                     publication: SharePublication::preview(operation),
                     relay_status: None,
+                    idle: Some(crate::sharing::PREVIEW_IDLE),
                 };
                 tracing::info!(event = "share.ready", operation, preview = true);
                 cx.notify();

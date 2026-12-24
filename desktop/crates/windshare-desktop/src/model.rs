@@ -163,6 +163,8 @@ pub enum Action {
     OpenLogs,
     EnlargeQr(usize),
     StopShare(usize),
+    ToggleIdleChoices(usize),
+    ExtendIdle(usize, u8),
     ShareAgain(usize),
     ConfigureShare(usize),
     ChooseShareRelays(usize),
@@ -204,6 +206,7 @@ pub fn demo_shares() -> Vec<Share> {
             state: ShareState::Live {
                 publication: SharePublication::preview(1),
                 relay_status: None,
+                idle: Some(crate::sharing::PREVIEW_IDLE),
             },
         },
         Share {
@@ -219,6 +222,7 @@ pub fn demo_shares() -> Vec<Share> {
             state: ShareState::Live {
                 publication: SharePublication::preview(2),
                 relay_status: None,
+                idle: Some(crate::sharing::PREVIEW_IDLE),
             },
         },
         Share {
@@ -231,7 +235,10 @@ pub fn demo_shares() -> Vec<Share> {
             tone: Tone::Blue,
             symbol: Icon::Music,
             omissions: None,
-            state: ShareState::Stopped { error: None },
+            state: ShareState::Stopped {
+                error: None,
+                reason: windshare_host::StopReason::ShareStopped,
+            },
         },
     ]
 }

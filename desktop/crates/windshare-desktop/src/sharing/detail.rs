@@ -137,13 +137,7 @@ impl Desktop {
                     .pt(px(16.))
                     .border_t_1()
                     .border_color(theme.border())
-                    .child(
-                        row()
-                            .gap(px(7.))
-                            .opacity(if share.live() { 1. } else { 0. })
-                            .child(icon(Icon::Monitor, 16.).text_color(theme.muted_text()))
-                            .child(theme.caption(locale.text(Text::KeepOpenToReceive))),
-                    )
+                    .child(self.share_lifetime(theme, share, share.live(), cx))
                     .child(
                         Self::button(
                             "detail-toggle",

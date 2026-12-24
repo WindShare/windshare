@@ -73,7 +73,12 @@ impl Desktop {
 
     pub fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         tracing::info!(operation = "desktop.action", session = std::process::id(), action = ?action, preview = self.runtime.is_preview());
+        let idle_choices = self.idle_choices_for.take();
         match action {
+            Action::ToggleIdleChoices(id) => {
+                self.idle_choices_for = (idle_choices != Some(id)).then_some(id);
+            }
+            Action::ExtendIdle(id, hours) => self.extend_idle(id, hours, cx),
             Action::Navigate(page) => self.navigate(page, window, cx),
             Action::NewShare => {
                 self.share_reveal_wakeup = None;
@@ -222,7 +227,10 @@ impl Desktop {
             };
             if let Some(share) = self.shares.iter_mut().find(|share| share.id == id) {
                 share.state = match kind {
-                    StopKind::Stop => ShareState::Stopped { error: None },
+                    StopKind::Stop => ShareState::Stopped {
+                        error: None,
+                        reason: windshare_host::StopReason::ShareStopped,
+                    },
                     StopKind::Cancel => ShareState::Cancelled { error: None },
                 };
             }
@@ -304,6 +312,7 @@ impl Desktop {
                 share.state = ShareState::Live {
                     publication: SharePublication::preview(id),
                     relay_status: None,
+                    idle: Some(crate::sharing::PREVIEW_IDLE),
                 };
                 let run = self.share_run(id, cx);
                 self.link_disclosure = LinkDisclosure::Summary;
