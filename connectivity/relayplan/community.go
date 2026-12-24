@@ -33,6 +33,11 @@ func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, 
 	named, literal, cooled := classifyCommunity(peers, seen, order)
 	if len(named)+len(literal) == 0 {
 		p.addCooledCommunityFallback(cooled, limit, order)
+		// A last-resort retry can race an independent lookup, but an empty
+		// registration plan still needs bootstrap before the sender can run.
+		if len(p.Configured)+len(p.Network) != 0 {
+			p.addDiscoverySeeds(order.communitySeeds, seen)
+		}
 		return
 	}
 	p.filterCooledCommunity(cooled)
@@ -57,6 +62,28 @@ func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, 
 	p.Standby = append(p.Standby, deferred...)
 }
 
+func (p *Plan) addDiscoverySeeds(seeds []string, seen map[string]bool) {
+	for _, seed := range seeds {
+		ep, err := networkendpoint.NormalizeRelay(seed)
+		if err == nil && !seen[ep.IdentityURL] {
+			seen[ep.IdentityURL] = true
+			p.DiscoverySeeds = append(p.DiscoverySeeds, seed)
+		}
+	}
+}
+
+// UncooledCommunityCandidates includes standby peers awaiting verification.
+// A last-resort retry must never win discovery just because it was verified earlier.
+func (p Plan) UncooledCommunityCandidates() []Candidate {
+	return slices.DeleteFunc(p.NetworkCandidates(), func(c Candidate) bool {
+		return c.Source != Community || c.cooling()
+	})
+}
+
+func (c Candidate) cooling() bool {
+	return !c.CooldownUntil.IsZero() || !c.ServerRetryAt.IsZero()
+}
+
 func classifyCommunity(peers []Candidate, seen map[string]bool, order selectionOrder) (named, literal, cooled []Candidate) {
 	for _, c := range peers {
 		ep, err := networkendpoint.NormalizeRelay(c.URL)
@@ -66,7 +93,7 @@ func classifyCommunity(peers []Candidate, seen map[string]bool, order selectionO
 		seen[ep.IdentityURL] = true
 		c.Identity = ep.IdentityURL
 		c = normalizeCommunityCandidate(c, ep.IdentityURL, order)
-		if !c.CooldownUntil.IsZero() || !c.ServerRetryAt.IsZero() {
+		if c.cooling() {
 			cooled = append(cooled, c)
 			continue
 		}

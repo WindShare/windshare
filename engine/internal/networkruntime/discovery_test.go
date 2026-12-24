@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -34,6 +35,74 @@ func (startupEndpoint) Accept(ctx context.Context) (*relayv2.Channel, error) {
 func (startupEndpoint) Wake()                         {}
 func (startupEndpoint) StopRecovery()                 {}
 func (startupEndpoint) Cleanup(context.Context) error { return nil }
+
+func TestCommunityDiscoveryAfterCachedRelayRefusesRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name, directory string
+		intent          relayprofile.Intent
+		lastResort      bool
+	}{
+		{"official", "valid", relayprofile.Plan(nil), false},
+		{"configured", "draining", relayprofile.Plan([]relayprofile.Candidate{{PublicURL: "https://own.example"}}), false},
+		{"community only", "draining", relayprofile.Plan(nil), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			r := fixtureRuntimeWithDirectory(t, fixtureDirectoryEntry(t, tc.directory))
+			other, _ := coldCommunityRelay(t, r)
+			srv, _ := communityRelayServer(t, r.now(), 93)
+			cached := communityTestOrigin(srv)
+			r.config.BootstrapNodes = []string{cached, other}
+			r.community.Refresh(ctx, r.scope(r.config.LinkHost), community.Seeds{Configured: []string{cached}})
+
+			first, err := r.Plan(ctx, tc.intent, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.ReleaseAuthorization()
+			if first.Discovery != nil || !first.communityVerified(cached) {
+				t.Fatalf("healthy cached relay should supersede discovery: %+v", first.Plan)
+			}
+			observe := r.Observer(first, diagnostics.Sink{})
+			observe(cached, relayset.Attempt{State: relayset.AttemptStarted})
+			observe(cached, relayset.Attempt{State: relayset.AttemptFailed,
+				Failure: &relayv2.WebSocketDialError{StatusCode: http.StatusServiceUnavailable}})
+
+			next, err := r.Plan(ctx, tc.intent, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer next.ReleaseAuthorization()
+			if next.Discovery == nil || !slices.Equal(next.Plan.DiscoverySeeds, []string{other}) {
+				t.Fatalf("cooled relay blocked independent discovery: %+v", next.Plan)
+			}
+			if slices.Contains(next.Plan.Decision.Candidates, cached) != tc.lastResort {
+				t.Fatalf("cooled relay should remain only as a last resort: %+v", next.Plan)
+			}
+			if tc.lastResort {
+				// A concurrent registration can clear the soft cooldown after
+				// planning. Discovery must still find a different relay.
+				observe(cached, relayset.Attempt{State: relayset.AttemptStarted})
+				observe(cached, relayset.Attempt{State: relayset.AttemptSucceeded})
+			}
+			admissions := relayset.NewNetworkAdmissions(next.Plan, nil, r.ServerRetryAt)
+			set, err := relayset.NewPlannedSender(ctx, next.Plan, func(_ context.Context, url string) (relayset.SenderEndpoint, error) {
+				if url != other {
+					return nil, errors.New("known route unavailable")
+				}
+				return startupEndpoint{relayset.RegistrationAvailable}, nil
+			}, next.SenderStartup(admissions, diagnostics.Sink{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer set.Cleanup(t.Context())
+			if err := set.WaitReady(ctx); err != nil || set.ReadyRelayURL() != other {
+				t.Fatalf("new relay did not take over: ready=%q err=%v", set.ReadyRelayURL(), err)
+			}
+		})
+	}
+}
 
 func TestFirstShareRegistersReferredCommunityRelayDuringKnownRouteFailure(t *testing.T) {
 	for _, name := range []string{"official retry", "official refused", "configured retry"} {

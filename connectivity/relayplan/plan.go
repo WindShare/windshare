@@ -289,16 +289,6 @@ func Build(input Input) (Plan, error) {
 	}
 	order.selectNetwork(&plan, available, ready, cooled)
 	plan.addCommunity(input.Community, available, seen, order)
-	if len(input.Community) == 0 && len(plan.Configured)+len(plan.Network) != 0 {
-		// A lookup cannot make an otherwise empty registration plan usable.
-		for _, seed := range input.CommunitySeeds {
-			ep, err := networkendpoint.NormalizeRelay(seed)
-			if err == nil && !seen[ep.IdentityURL] {
-				seen[ep.IdentityURL] = true
-				plan.DiscoverySeeds = append(plan.DiscoverySeeds, seed)
-			}
-		}
-	}
 	return finish(plan), nil
 }
 

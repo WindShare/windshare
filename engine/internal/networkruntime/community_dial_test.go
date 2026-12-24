@@ -29,9 +29,8 @@ func communityTestOrigin(srv *httptest.Server) string {
 	return "https://example.com:" + port
 }
 
-func coldCommunityRelay(t *testing.T, r *Runtime) (string, json.RawMessage) {
+func communityRelayServer(t *testing.T, now time.Time, keySeed byte) (*httptest.Server, json.RawMessage) {
 	t.Helper()
-	now := r.now()
 	var gossip, live json.RawMessage
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
@@ -51,15 +50,21 @@ func coldCommunityRelay(t *testing.T, r *Runtime) (string, json.RawMessage) {
 	t.Cleanup(srv.Close)
 	seed := communityTestOrigin(srv)
 	identity := "wss://" + strings.TrimPrefix(seed, "https://") + "/v2/ws"
-	gossip = makeCommunityPeerEnvelope(t, 92, identity, "example.com", serviceauthority.GossipDomain, now, 24*time.Hour, false)
-	live = makeCommunityPeerEnvelope(t, 92, identity, "example.com", serviceauthority.DescriptorDomain, now, 5*time.Minute, false)
+	gossip = makeCommunityPeerEnvelope(t, keySeed, identity, "example.com", serviceauthority.GossipDomain, now, 24*time.Hour, false)
+	live = makeCommunityPeerEnvelope(t, keySeed, identity, "example.com", serviceauthority.DescriptorDomain, now, 5*time.Minute, false)
+	return srv, gossip
+}
+
+func coldCommunityRelay(t *testing.T, r *Runtime) (string, json.RawMessage) {
+	t.Helper()
+	srv, gossip := communityRelayServer(t, r.now(), 92)
 	local := netip.MustParseAddr("127.0.0.1")
 	r.community = community.New("", publicdial.Policy{
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
 	}, r.now, diagnostics.Sink{})
-	return seed, gossip
+	return communityTestOrigin(srv), gossip
 }
 
 func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing.T) {

@@ -32,16 +32,23 @@ func (s Selection) SenderStartup(admissions *relayset.NetworkAdmissions, sink di
 	return startup
 }
 
-func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope, seeds []string) *community.Startup {
+func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope, initial relayplan.Plan) *community.Startup {
+	seeds := initial.DiscoverySeeds
 	if len(seeds) == 0 {
 		return nil
+	}
+	// A scheduled retry still owns its identity if cooldown expires mid-lookup.
+	// Exclude it before ranking so it cannot crowd out a new referral.
+	scheduled := initial.NetworkCandidates()
+	alreadyScheduled := func(peer relayplan.Candidate) bool {
+		return slices.ContainsFunc(scheduled, func(c relayplan.Candidate) bool { return c.Identity == peer.Identity })
 	}
 	// Keep the original directory (including disabled identities), configured
 	// routes and sequence. Only community facts can change during this race.
 	input.CommunitySeeds = seeds
 	eligible := func() []relayplan.Candidate {
 		facts := input
-		facts.Community = r.community.Candidates(scope)
+		facts.Community = slices.DeleteFunc(r.community.Candidates(scope), alreadyScheduled)
 		if len(facts.Community) == 0 {
 			return nil
 		}
@@ -51,9 +58,7 @@ func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope,
 		if err != nil {
 			return nil
 		}
-		return slices.DeleteFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool {
-			return c.Source != relayplan.Community
-		})
+		return plan.UncooledCommunityCandidates()
 	}
 	return &community.Startup{Lookup: func(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
 		c, ok := r.community.Discover(ctx, scope, seeds, eligible)

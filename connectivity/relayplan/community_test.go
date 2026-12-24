@@ -34,6 +34,45 @@ func TestCommunitySeedsOnlySupplementSelectedRegistrations(t *testing.T) {
 	}
 }
 
+func TestCommunityDiscoveryFollowsEligibilityAcrossStartupWaves(t *testing.T) {
+	const seed = "https://seed.example"
+	node := planNode(0, "global")
+	cached := Candidate{Source: Community, URL: "https://cached.example", Verified: true}
+	in := Input{
+		Now: time.Now(), NetworkGeneration: "wifi",
+		Directory:      nodedirectory.Payload{Nodes: []nodedirectory.Node{node}},
+		Community:      []Candidate{cached},
+		CommunitySeeds: []string{cached.URL, node.Relay, seed},
+	}
+	backoff := communityObservation(t, in, cached.URL)
+	backoff.ServerRetryAt = in.Now.Add(time.Minute)
+	in.Observations = []Observation{backoff}
+	if p := selected(t, in); !slices.Equal(p.DiscoverySeeds, []string{seed}) {
+		t.Fatalf("server backoff should allow only independent seeds: %+v", p)
+	}
+	communityOnly := in
+	communityOnly.Directory = nodedirectory.Payload{}
+	communityOnly.CommunitySeeds = []string{cached.URL, seed}
+	p := selected(t, communityOnly)
+	if len(p.Network) != 1 || !p.Network[0].ServerRetryAt.Equal(backoff.ServerRetryAt) ||
+		len(p.UncooledCommunityCandidates()) != 0 || !slices.Equal(p.DiscoverySeeds, []string{seed}) {
+		t.Fatalf("deferred retry must neither block nor win discovery: %+v", p)
+	}
+
+	// An unverified IP relay can still run in a later wave.
+	standby := Candidate{Source: Community, URL: "https://1.1.1.1"}
+	in.Community = append(in.Community, standby)
+	if p := selected(t, in); len(p.DiscoverySeeds) != 0 || len(p.Standby) != 1 || p.Standby[0].URL != standby.URL {
+		t.Fatalf("standby relay should supersede discovery: %+v", p)
+	}
+
+	in.Community = []Candidate{{Source: Community, URL: node.Relay}}
+	in.CommunitySeeds = []string{node.Relay, seed}
+	if p := selected(t, in); !slices.Equal(p.DiscoverySeeds, []string{seed}) {
+		t.Fatalf("duplicate directory identity blocked discovery: %+v", p)
+	}
+}
+
 func TestColdReferralSampleKeepsDirectSeedWithinVerificationBudget(t *testing.T) {
 	const seed = "https://z.example"
 	in := Input{CommunitySeeds: []string{seed}}

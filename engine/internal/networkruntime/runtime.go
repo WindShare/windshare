@@ -209,7 +209,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		r.directory.TriggerRefresh()
 	}
 	result := Selection{Plan: plan, Relays: relayprofile.Registrations(configured)}
-	result.Discovery = r.startupDiscovery(facts, scope, plan.DiscoverySeeds)
+	result.Discovery = r.startupDiscovery(facts, scope, plan)
 	result.Decision = networkconfig.Decision{DirectoryGeneration: plan.Decision.DirectoryGeneration, DirectorySerial: plan.Decision.DirectorySerial,
 		NetworkGeneration: plan.Decision.NetworkGeneration, ConfiguredOnly: only, CooldownFallback: plan.Decision.CooldownFallback}
 	result.Frontend, result.AlternateFrontend, result.Decision.FrontendReason = front.primary, front.alternate, front.reason
@@ -265,7 +265,7 @@ func (r *Runtime) planInput(input relayplan.Input, scope community.Scope, allowe
 		input.Community = r.community.Candidates(scope)
 		// Only a new share may race discovery alongside registration.
 		// Status queries must never advertise provisional seed addresses.
-		if input.ShareSequence != 0 && len(input.Community) == 0 {
+		if input.ShareSequence != 0 {
 			input.CommunitySeeds = r.community.UnknownSeeds(slices.Concat(seeds, r.config.BootstrapNodes))
 		}
 	}
