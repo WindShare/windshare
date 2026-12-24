@@ -25,7 +25,7 @@ func TestCommunitySupplementAndFallback(t *testing.T) {
 	}
 	in.Community = []Candidate{cold, ip}
 	p = selected(t, in)
-	if len(p.Network) != 2 {
+	if len(p.Network) != 3 || p.Network[2].URL != cold.URL || p.Network[2].Verified {
 		t.Fatal(p.Network)
 	}
 	in.Directory = nodedirectory.Payload{}

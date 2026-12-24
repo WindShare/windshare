@@ -173,7 +173,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		// Bootstrap may cross a network change. Freeze community verification,
 		// relay health and subsequent registration checks to the same observation.
 		scope.Generation = r.generation()
-		return r.planFor(input, scope, allowed)
+		return r.planFor(input, scope, allowed, settings.BootstrapNodes)
 	}
 	plan, err := build()
 	if allowed {
@@ -223,16 +223,21 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 func (r *Runtime) defaultPlan() (relayplan.Plan, error) {
 	settings, allowed := r.communitySettings(r.ctx)
 	front := r.frontend(settings.FrontURL).primary
-	return r.planFor(relayplan.Input{}, r.scope(front), allowed)
+	return r.planFor(relayplan.Input{}, r.scope(front), allowed, nil)
 }
 
-func (r *Runtime) planFor(input relayplan.Input, scope community.Scope, allowed bool) (relayplan.Plan, error) {
-	if allowed && !input.Policy.ConfiguredOnly && scope.Origin != "" {
-		input.Community = r.community.Candidates(scope)
-	}
+func (r *Runtime) planFor(input relayplan.Input, scope community.Scope, allowed bool, seeds []string) (relayplan.Plan, error) {
 	if !input.Policy.ConfiguredOnly && r.directory != nil {
 		if snapshot, usable := r.directory.Snapshot(); usable {
 			input.Directory = snapshot.Payload()
+		}
+	}
+	if allowed && !input.Policy.ConfiguredOnly && scope.Origin != "" {
+		input.Community = r.community.Candidates(scope)
+		// A valid directory can still have no reachable official route. Race
+		// discovery inside the sender, keeping unverified seeds out of status.
+		if input.ShareSequence != 0 && len(input.Directory.Nodes) > 0 && len(input.Community) == 0 {
+			input.Community = r.community.ColdCandidates(slices.Concat(seeds, r.config.BootstrapNodes))
 		}
 	}
 	input.Now = r.now()

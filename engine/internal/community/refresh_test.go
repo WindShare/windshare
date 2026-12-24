@@ -828,9 +828,12 @@ func TestRefreshSeedTierOrderDeduplicationAndBoundedAdvancement(t *testing.T) {
 	bhSeed := "https://blackhole.example:" + bhPort
 	budgetPool := New("", insecureLocalPolicy(blackhole), func() time.Time { return now }, diagnostics.Sink{})
 	defer budgetPool.Close()
-	budgetPool.seedPullBudget = 60 * time.Millisecond
+	budgetPool.seedPullBudget = 300 * time.Millisecond
 	started := time.Now()
-	budgetPool.Refresh(t.Context(), scope, Seeds{Active: []string{bhSeed}})
+	budgetPool.Refresh(t.Context(), scope, Seeds{Active: []string{bhSeed}, Fallback: []string{fallback.base}})
+	if peers := budgetPool.Candidates(scope); len(peers) != 1 || !peers[0].Verified || peers[0].URL != fallback.base {
+		t.Fatalf("blocked active tier exhausted the fallback budget: %+v", peers)
+	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("blackholed seed pull ignored seedPullBudget: elapsed=%v", elapsed)
 	}

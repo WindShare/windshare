@@ -16,12 +16,74 @@ import (
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/transport/relayv2"
 )
+
+func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing.T) {
+	r := fixtureRuntime(t)
+	now := r.now()
+	var gossip, live json.RawMessage
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/discovery/v1/peers":
+			_ = json.NewEncoder(w).Encode([]json.RawMessage{gossip})
+		case "/.well-known/windshare":
+			_, _ = w.Write(live)
+		case "/v2/ws":
+			ws, err := websocket.Accept(w, req, &websocket.AcceptOptions{OriginPatterns: []string{"front.example"}})
+			if err == nil {
+				_ = ws.CloseNow()
+			}
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+	seed := "https://example.com:" + port
+	identity := "wss://example.com:" + port + "/v2/ws"
+	gossip = makeCommunityPeerEnvelope(t, 92, identity, "example.com", serviceauthority.GossipDomain, now, 24*time.Hour, false)
+	live = makeCommunityPeerEnvelope(t, 92, identity, "example.com", serviceauthority.DescriptorDomain, now, 5*time.Minute, false)
+	local := netip.MustParseAddr("127.0.0.1")
+	r.community = community.New("", publicdial.Policy{
+		Permit:          func(a netip.Addr) bool { return a == local },
+		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
+		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
+	}, r.now, diagnostics.Sink{})
+	r.config.BootstrapNodes = []string{"https://jp1.example", seed}
+	optedOut, err := r.Plan(t.Context(), relayprofile.Plan(nil).WithoutCommunity(), "")
+	if err != nil || len(optedOut.Relays) != 1 || optedOut.Relays[0].Community != nil {
+		t.Fatalf("opt out = %+v, %v", optedOut.Plan, err)
+	}
+	defer optedOut.ReleaseAuthorization()
+	selection, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+	if err != nil || len(selection.Relays) != 2 {
+		t.Fatalf("startup plan = %+v, %v", selection.Plan, err)
+	}
+	defer selection.ReleaseAuthorization()
+	route := selection.Relays[1]
+	if route.PublicURL != seed || route.Authorization != nil || route.Community == nil || route.Community.Ready.Load() {
+		t.Fatal("bootstrap was trusted before verification")
+	}
+	var capability link.Link
+	selection.PublishRelayHints(&capability, []string{seed})
+	if len(capability.Relays) != 0 {
+		t.Fatal("unverified seed in link")
+	}
+	if err := route.Community.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	route.Community.Ready.Store(true)
+	selection.PublishRelayHints(&capability, []string{seed})
+	if len(capability.Relays) != 1 || capability.Relays[0] != seed {
+		t.Fatalf("community-only hints = %v", capability.Relays)
+	}
+}
 
 func TestObserverRecordsCommunityDialOriginForbiddenWithoutPoisoningHealthOrOtherOrigins(t *testing.T) {
 	r := fixtureRuntime(t)

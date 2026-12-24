@@ -440,7 +440,7 @@ func (r *Runtime) registration(c relayplan.Candidate, s Selection, scope communi
 	switch c.Source {
 	case relayplan.Community:
 		reg.Community = &relayprofile.CommunityRoute{Client: r.community.Transport(), Origin: scope.Origin,
-			Check: func(ctx context.Context) error { return r.community.Verify(ctx, scope, c.Identity) }}
+			Check: func(ctx context.Context) error { return r.community.VerifyCandidate(ctx, scope, c) }}
 		reg.Community.Ready.Store(c.Verified)
 	case relayplan.Official:
 		reg.Authorization = s.authorization.Source(c.URL)

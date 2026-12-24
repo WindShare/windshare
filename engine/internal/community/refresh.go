@@ -182,8 +182,8 @@ func (p *Pool) pull(cursor int, cached []string, seeds Seeds) bool {
 // unreachable seeds within per-tier, total-attempt, and wall-clock caps so a
 // dead tier or offline network cannot stall recovery indefinitely.
 func (p *Pool) pullSeeds(cursor int, seeds Seeds, tried map[string]struct{}) bool {
-	tiers := [][]string{seeds.Configured, seeds.Active, seeds.Fallback}
-	if !slices.ContainsFunc(tiers, func(t []string) bool { return len(t) > 0 }) {
+	tiers := slices.DeleteFunc([][]string{seeds.Configured, seeds.Active, seeds.Fallback}, func(t []string) bool { return len(t) == 0 })
+	if len(tiers) == 0 {
 		return false
 	}
 	budget := p.seedPullBudget
@@ -193,20 +193,27 @@ func (p *Pool) pullSeeds(cursor int, seeds Seeds, tried map[string]struct{}) boo
 	seedCtx, cancel := context.WithTimeout(p.ctx, budget)
 	defer cancel()
 	attempts := 0
-	for _, tier := range tiers {
-		tierAttempts := 0
-		for len(tier) > 0 && attempts < maxSeedAttempts && tierAttempts < maxTierAttempts && seedCtx.Err() == nil {
-			limit := min(fanout, maxSeedAttempts-attempts, maxTierAttempts-tierAttempts)
+	deadline, _ := seedCtx.Deadline()
+	for i, tier := range tiers {
+		// Reserve time and at least one attempt for every remaining tier.
+		// Fast failures leave their unused time available to later origins.
+		remaining := len(tiers) - i
+		tierCtx, endTier := context.WithTimeout(seedCtx, time.Until(deadline)/time.Duration(remaining))
+		available := min(maxTierAttempts, maxSeedAttempts-attempts-(remaining-1))
+		for available > 0 && tierCtx.Err() == nil {
+			limit := min(fanout, available)
 			batch := p.nextTargets(tier, cursor, limit, tried)
 			if len(batch) == 0 {
 				break
 			}
 			attempts += len(batch)
-			tierAttempts += len(batch)
-			if p.pullBatch(seedCtx, batch) {
+			available -= len(batch)
+			if p.pullBatch(tierCtx, batch) {
+				endTier()
 				return true
 			}
 		}
+		endTier()
 	}
 	return false
 }

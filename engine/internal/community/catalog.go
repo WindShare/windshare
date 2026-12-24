@@ -90,6 +90,7 @@ type Pool struct {
 	warmProbes   chan struct{}
 	verifyProbes chan struct{}
 	inflight     map[probeKey]*probe
+	seedChecks   map[string]*probe
 }
 
 func New(path string, policy publicdial.Policy, now func() time.Time, sink diagnostics.Sink) *Pool {
@@ -106,6 +107,7 @@ func New(path string, policy publicdial.Policy, now func() time.Time, sink diagn
 		warmProbes:     make(chan struct{}, fanout),
 		verifyProbes:   make(chan struct{}, fanout),
 		inflight:       make(map[probeKey]*probe),
+		seedChecks:     make(map[string]*probe),
 	}
 	if path != "" {
 		p.path = filepath.Join(statefile.StateDirectory(path), "community-peers.json")

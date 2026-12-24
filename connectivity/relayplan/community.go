@@ -27,7 +27,7 @@ func activeAlternates(all, selected []Candidate, limit int) []Candidate {
 	return append(alternatives, rest[:min(len(rest), limit-len(alternatives))]...)
 }
 
-// Starting a known-good community route alongside the official pair must not
+// Starting a community check alongside the official pair must not
 // let self-reported zone, provider or capacity influence selection of that pair.
 func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, order selectionOrder) {
 	named, literal, cooled := classifyCommunity(peers, seen, order)
@@ -49,7 +49,7 @@ func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, 
 		}
 	}
 	p.Network = dialable
-	if len(p.Network) > 0 && len(named) > 0 && named[0].Verified && len(p.Network) < limit {
+	if len(p.Network) > 0 && len(named) > 0 && (named[0].Verified || !named[0].ProbeFailed) && len(p.Network) < limit {
 		p.Network = append(p.Network, named[0])
 		named = named[1:]
 	}
