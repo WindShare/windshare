@@ -80,8 +80,18 @@ async fn overlapping_service_does_not_leave_a_phantom_debit() {
     fixture.spend_ms(22_000..FIRST_MS);
     fixture.flush_first_batch().await;
     fixture.acknowledge().await;
+    let pending = || {
+        fixture
+            .reporter
+            .status_demand(fixture.issuer, fixture.now)
+            .pending
+            .contains(&fixture.account)
+    };
+    assert!(pending());
     fixture.reporter.refresh().await.unwrap();
+    assert!(!pending());
     fixture.spend_ms(FIRST_MS..LIMIT_MS - 1);
+    assert!(pending());
     fixture.assert_last_millisecond();
 }
 

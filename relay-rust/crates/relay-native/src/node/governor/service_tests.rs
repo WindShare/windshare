@@ -7,6 +7,25 @@ const ISSUER: [u8; 32] = [7; 32];
 const START_MS: u64 = 100_900;
 
 impl Governor {
+    pub(in crate::node) fn test_lane(&self, id: u8, attribution: Attribution) -> LaneLease {
+        let id = self
+            .state
+            .lock()
+            .unwrap()
+            .register(
+                Key([id; 12], [id; 16], 1),
+                attribution,
+                Class::Priority,
+                Arc::default(),
+                Arc::default(),
+            )
+            .unwrap();
+        LaneLease {
+            id,
+            governor: self.clone(),
+        }
+    }
+
     pub(in crate::node) fn test_class(&self, attribution: Attribution, now: u64) -> Class {
         let mut state = self.state.lock().unwrap();
         state.ledger.bind(self.usage.reporting_issuer().unwrap());

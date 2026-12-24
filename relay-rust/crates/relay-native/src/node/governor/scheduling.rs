@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
-    Attribution, Issuer,
+    AccountId, Attribution, Issuer,
     entitlement::Class,
     governor::{Demand, Scheduler},
 };
@@ -80,6 +80,22 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn forwarding_accounts(&self, issuer: Issuer) -> Vec<AccountId> {
+        // A long transfer can drain its queue between two writes without
+        // releasing its lane. Sampling only pending heads would miss it.
+        self.lanes
+            .values()
+            .filter_map(|lane| match lane.attribution {
+                Attribution::Account {
+                    issuer: owner,
+                    account,
+                    ..
+                } if owner == issuer => Some(account),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(super) fn with_access(access: Service) -> Self {
         Self::build(Some(access))
     }

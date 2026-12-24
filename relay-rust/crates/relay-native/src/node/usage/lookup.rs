@@ -82,6 +82,14 @@ impl Requests {
         self.pending_len() != 0
     }
 
+    pub(super) fn outstanding(&self) -> HashSet<AccountId> {
+        self.queue
+            .lock()
+            .expect("entitlement requests")
+            .outstanding
+            .clone()
+    }
+
     pub(super) fn pending_len(&self) -> usize {
         self.queue
             .lock()

@@ -158,6 +158,26 @@ impl Default for PriorityLedger {
 }
 
 impl PriorityLedger {
+    pub(super) fn pending_debits(&self, issuer: Issuer, day: u64) -> Vec<(AccountId, u64)> {
+        if self.issuer != Some(issuer) {
+            return Vec::new();
+        }
+        self.accounts
+            .iter()
+            .filter_map(|(&(account, date), estimate)| {
+                if date != day || estimate.unreflected_ms() == 0 {
+                    return None;
+                }
+                let latest = if estimate.current_ms > 0 {
+                    estimate.current_epoch
+                } else {
+                    estimate.in_flight_epoch
+                };
+                Some((account, latest))
+            })
+            .collect()
+    }
+
     pub(super) fn take_exhaustions(&mut self) -> Vec<Exhaustion> {
         std::mem::take(&mut self.exhausted)
     }

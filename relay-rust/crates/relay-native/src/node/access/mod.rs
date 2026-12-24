@@ -277,6 +277,23 @@ impl Service {
         self.read().quotas.allowance((issuer, account), now)
     }
 
+    pub(super) fn unsettled_accounts(
+        &self,
+        issuer: Issuer,
+        day: u64,
+        debits: Vec<(AccountId, u64)>,
+    ) -> Vec<AccountId> {
+        let state = self.read();
+        debits
+            .into_iter()
+            .filter_map(|(account, epoch)| {
+                let (quota, settled) = state.quotas.scheduling_state((issuer, account));
+                let covered = quota.is_some_and(|q| q.day == day) && epoch <= settled;
+                (!covered).then_some(account)
+            })
+            .collect()
+    }
+
     pub(super) fn priority_baseline(
         &self,
         issuer: Issuer,

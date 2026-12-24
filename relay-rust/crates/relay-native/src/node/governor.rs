@@ -28,7 +28,7 @@ use std::{
 use tokio::{sync::Notify, time::Instant};
 #[cfg(test)]
 use windshare_relay_access::entitlement::Class;
-use windshare_relay_access::{Attribution, Principal};
+use windshare_relay_access::{AccountId, Attribution, Issuer, Principal, entitlement::DAY_SECONDS};
 use windshare_relay_core::{flow::FlowKey, sessions::SessionKey};
 
 const TICK: Duration = Duration::from_millis(5);
@@ -68,7 +68,26 @@ pub struct LaneLease {
     governor: Governor,
 }
 
+pub(super) struct ForwardingDemand {
+    pub forwarding: Vec<AccountId>,
+    pub unsettled: Vec<AccountId>,
+}
+
 impl Governor {
+    pub(super) fn forwarding_demand(&self, issuer: Issuer, now: u64) -> ForwardingDemand {
+        let day = now / DAY_SECONDS;
+        let state = self.state.lock().expect("governor");
+        let forwarding = state.forwarding_accounts(issuer);
+        let debits = state.ledger.pending_debits(issuer, day);
+        drop(state);
+        // Closed lanes no longer run classification. Check the latest settled
+        // epochs outside the scheduler lock so their old estimates age out.
+        ForwardingDemand {
+            forwarding,
+            unsettled: self.access.unsettled_accounts(issuer, day, debits),
+        }
+    }
+
     pub fn new(access: Service, usage: Collector) -> Self {
         Self {
             state: Arc::new(Mutex::new(State::with_access(access.clone()))),

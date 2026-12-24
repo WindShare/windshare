@@ -40,7 +40,9 @@ impl Reporter {
             .access
             .resident_snapshot(issuer, self.store.resident_inventory());
         let total = status.resident_accounts.len();
-        let resident_accounts = rotation.select(status.resident_accounts);
+        let resident_accounts = rotation.select(status.resident_accounts, || {
+            self.status_demand(issuer, created_at)
+        });
         let id = super::super::identity::random()?;
         if resident_accounts.len() < total {
             tracing::debug!(
