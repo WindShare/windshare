@@ -214,7 +214,7 @@ impl Service {
         let state = self.read();
         state
             .resident_attribution(share)
-            .is_none_or(|attribution| state.owner(attribution))
+            .is_none_or(|attribution| state.policy.owner(attribution))
     }
 
     pub(crate) fn egress_owner(
@@ -237,7 +237,7 @@ impl Service {
                     .filter(|value| !state.denied(share, *value))
             });
         let owner = attribution
-            .map(|value| state.owner(value))
+            .map(|value| state.policy.owner(value))
             .or_else(|| bearer.map(|_| false));
         drop(state);
         owner

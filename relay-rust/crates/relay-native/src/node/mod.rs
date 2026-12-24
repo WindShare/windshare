@@ -4,6 +4,7 @@ mod budget;
 pub(crate) mod governor;
 mod identity;
 mod idle;
+mod load;
 mod metered;
 mod metrics;
 pub(crate) mod usage;

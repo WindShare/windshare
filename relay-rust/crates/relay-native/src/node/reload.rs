@@ -402,42 +402,6 @@ impl Runtime {
         result
     }
 
-    fn log_load_summary(&self) {
-        let registrations = self.metrics.registrations().summary();
-        let idle = registrations.idle;
-        let first = registrations.first_activations;
-        let repeat = registrations.repeat_activations;
-        tracing::info!(
-            event = "node_load_summary",
-            summary = ?self.snapshot(),
-            published_registrations = registrations.published,
-            idle_registrations = idle.total,
-            idle_registrations_ge_6m = idle.m6,
-            idle_registrations_ge_10m = idle.m10,
-            idle_registrations_ge_1h = idle.h1,
-            idle_registrations_ge_6h = idle.h6,
-            idle_registrations_ge_24h = idle.h24,
-            idle_registrations_ge_72h = idle.h72,
-            idle_registrations_ge_96h = idle.h96,
-            first_activations_total = first.total,
-            first_activations_after_6m_total = first.m6,
-            first_activations_after_10m_total = first.m10,
-            first_activations_after_1h_total = first.h1,
-            first_activations_after_6h_total = first.h6,
-            first_activations_after_24h_total = first.h24,
-            first_activations_after_72h_total = first.h72,
-            first_activations_after_96h_total = first.h96,
-            repeat_activations_total = repeat.total,
-            repeat_activations_after_6m_total = repeat.m6,
-            repeat_activations_after_10m_total = repeat.m10,
-            repeat_activations_after_1h_total = repeat.h1,
-            repeat_activations_after_6h_total = repeat.h6,
-            repeat_activations_after_24h_total = repeat.h24,
-            repeat_activations_after_72h_total = repeat.h72,
-            repeat_activations_after_96h_total = repeat.h96,
-        );
-    }
-
     pub(crate) async fn maintain(&self, path: Option<PathBuf>) {
         let mut tick = tokio::time::interval(SETTINGS_INTERVAL);
         let mut summary = Instant::now();
@@ -447,7 +411,7 @@ impl Runtime {
             if summary.elapsed() >= SUMMARY_INTERVAL {
                 // Prune expired quota entries periodically even while the governor sleeps idle.
                 self.access.expire_quotas(timestamp.unsigned_abs()).log();
-                self.log_load_summary();
+                self.report_load().await;
                 summary = Instant::now();
             }
             if path.is_none() && timestamp < self.next_rollover.load(Ordering::Acquire) {

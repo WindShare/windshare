@@ -6,7 +6,7 @@ use std::{
     collections::BTreeSet,
     sync::{Arc, MutexGuard},
 };
-use windshare_relay_access::{Credential, Issuer, trust::Generation};
+use windshare_relay_access::{Attribution, Credential, Issuer, trust::Generation};
 
 const DEFAULT_RESIDENT_SHARES: usize = 1_024;
 const DEFAULT_PRINCIPAL_SHARES: usize = 16;
@@ -73,6 +73,10 @@ impl Default for Policy {
 }
 
 impl Policy {
+    pub(super) fn owner(&self, attribution: Attribution) -> bool {
+        matches!(attribution, Attribution::Credential { principal, .. } if self.owner_principals.contains(&principal))
+    }
+
     pub(in crate::node) fn generations(&self) -> Result<Vec<Generation>> {
         ensure!(
             self.max_resident_shares > self.owner_reserved_shares,

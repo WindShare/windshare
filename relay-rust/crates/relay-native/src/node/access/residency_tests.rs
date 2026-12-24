@@ -3,6 +3,30 @@ use std::net::{IpAddr, Ipv4Addr};
 
 const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
 
+#[test]
+fn both_resident_views_prefer_committed_shares_between_pending_leases() {
+    let service = Service::default();
+    let _leases =
+        [1, 3, 4, 6, 7].map(|id| service.restore(share(id), Attribution::Anonymous).unwrap());
+    let issuer = [1; 32];
+    let committed = [2, 3, 5, 6].map(|id| {
+        (
+            share(id),
+            Attribution::Account {
+                issuer,
+                account: [id; 16],
+                credential: [id; 16],
+            },
+        )
+    });
+    let local = service.resident_load(BTreeMap::from(committed));
+    let status = service.resident_snapshot(issuer, BTreeMap::from(committed));
+    assert_eq!(local.account, 4);
+    assert_eq!(local.anonymous, 3);
+    assert_eq!(local.total() as u64, status.resident_shares);
+    assert_eq!(status.resident_accounts.len(), 4);
+}
+
 fn assert_source_limit(result: Result<Residency, Refusal>) {
     let refusal = result.err().expect("source at capacity");
     assert_eq!(refusal.reason, RefusalReason::AnonymousSourceShareLimit);

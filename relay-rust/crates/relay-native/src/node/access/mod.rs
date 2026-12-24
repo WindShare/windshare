@@ -2,6 +2,7 @@
 mod admission;
 mod control;
 mod devices;
+mod inventory;
 mod policy;
 mod quota;
 pub(crate) use admission::{Authorization, Bearer, Refusal, RefusalReason};
@@ -36,13 +37,6 @@ use windshare_relay_access::{
     trust::Generation,
 };
 use windshare_relay_core::identifiers::ShareId;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ResidentSnapshot {
-    pub applied_policy_version: u64,
-    pub resident_shares: u64,
-    pub resident_accounts: BTreeSet<AccountId>,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum NodeAdmission {
@@ -101,7 +95,7 @@ struct State {
     authorities: control::Authorities,
     controller: Option<Issuer>,
     login_issuer: Option<Issuer>,
-    active_issuers: std::collections::BTreeSet<Issuer>,
+    active_issuers: BTreeSet<Issuer>,
     credentials: Arc<CredentialIndex>,
     quotas: Quotas,
     blocks: BTreeMap<Issuer, Blocks>,
@@ -117,7 +111,7 @@ impl Default for Service {
                 authorities: control::Authorities::default(),
                 controller: None,
                 login_issuer: None,
-                active_issuers: std::collections::BTreeSet::new(),
+                active_issuers: BTreeSet::new(),
                 credentials: Arc::default(),
                 quotas: Quotas::default(),
                 blocks: BTreeMap::new(),
@@ -182,44 +176,6 @@ impl Service {
         })
     }
 
-    // Committed shares survive actor rebuilds and reservations precede commit.
-    // Merge by share so the two views cannot double count.
-    pub(super) fn resident_snapshot(
-        &self,
-        issuer: Issuer,
-        mut durable: BTreeMap<ShareId, Attribution>,
-    ) -> ResidentSnapshot {
-        let state = self.read();
-        for (&share, resident) in &state.residents {
-            durable
-                .entry(share)
-                .or_insert_with(|| resident.attribution());
-        }
-        let applied_policy_version = state
-            .authorities
-            .policies
-            .get(&issuer)
-            .map_or(0, |p| p.version);
-        drop(state);
-        let resident_shares = durable.len() as u64;
-        let resident_accounts = durable
-            .into_values()
-            .filter_map(|attribution| match attribution {
-                Attribution::Account {
-                    issuer: account_issuer,
-                    account,
-                    ..
-                } if account_issuer == issuer && account != [0; 16] => Some(account),
-                _ => None,
-            })
-            .collect();
-        ResidentSnapshot {
-            applied_policy_version,
-            resident_shares,
-            resident_accounts,
-        }
-    }
-
     pub(crate) fn public_connections(&self) -> usize {
         self.read().policy.public_connections
     }
@@ -260,7 +216,7 @@ impl Service {
     }
 
     pub(crate) fn is_owner(&self, attribution: Attribution) -> bool {
-        self.read().owner(attribution)
+        self.read().policy.owner(attribution)
     }
 
     pub(super) fn classifier(&self) -> impl Fn(Attribution) -> SchedulingPolicy + '_ {
@@ -417,7 +373,7 @@ impl State {
 
     fn scheduling_policy(&self, attribution: Attribution) -> SchedulingPolicy {
         match attribution {
-            Attribution::Credential { .. } if self.owner(attribution) => {
+            Attribution::Credential { .. } if self.policy.owner(attribution) => {
                 SchedulingPolicy::Fixed(Class::Owner)
             }
             Attribution::Credential { .. } => SchedulingPolicy::Fixed(Class::Priority),
@@ -497,13 +453,9 @@ impl State {
         self.denial_reason(share, attribution).is_some()
     }
 
-    fn owner(&self, attribution: Attribution) -> bool {
-        matches!(attribution, Attribution::Credential { principal, .. } if self.policy.owner_principals.contains(&principal))
-    }
-
     fn tier_for(&self, attribution: Attribution) -> crate::connection::CapacityTier {
         use crate::connection::CapacityTier;
-        if self.owner(attribution) {
+        if self.policy.owner(attribution) {
             CapacityTier::Owner
         } else if matches!(attribution, Attribution::Anonymous) {
             CapacityTier::Anonymous

@@ -53,13 +53,26 @@ records. Private keys and API credentials stay outside the checkout.
 
 For subsequent binary changes use the [host installer](#official-node-upgrades).
 
-Each minute, `node_load_summary` counts published registrations and the idle subset
-with no confirmed receiver. First and repeat activations count transitions from
+Each minute, `node_load_summary` samples capacity and activity separately.
+
+- `resident_shares` counts each share once, including reservations, Grace and recovery.
+  Compare this total to `resident_limit`, `resident_standard_limit` or
+  `resident_anonymous_limit` for the incoming tier. Existing shares can exceed a reduced limit.
+  `resident_public` sums account, anonymous and non-owner credential shares.
+  Adding `resident_owner` gives the total under current policy.
+- Compare sender, receiver and control connections to their tier limits.
+  Pool refusal counters include per-source refusals. With a public ceiling,
+  compare `public_senders` to `public_sender_threshold`, which falls below
+  `public_sender_limit` when public receivers exceed their reserve.
+  Missing pool fields mean no listener observation. Public fields require a finite ceiling.
+
+Idle counts cover published registrations with no confirmed receiver.
+First and repeat activations count transitions from
 zero to one confirmed receiver since process start. Current idle times and waits
 before activation use overlapping thresholds of ≥6m, ≥10m, ≥1h, ≥6h, ≥24h, ≥72h and ≥96h.
 To measure late first visits, divide the increase in `first_activations_after_6m_total`
 by the increase in `first_activations_total` over the same interval within one process.
-Grace hides a route from live counts but preserves history on resume. A fresh
+Grace hides a route from published and idle counts but preserves history on resume. A fresh
 registration starts over. Other relays and direct transfers are invisible here.
 
 For the independent donations Worker, provision `donate.ourworld.top` as a SaaS custom
