@@ -13,6 +13,8 @@ use windshare_relay_access::{
 
 #[path = "clock_tests.rs"]
 mod clock;
+#[path = "lookup_reporting_tests.rs"]
+mod lookup_reporting;
 #[path = "priority_tests.rs"]
 mod priority;
 #[path = "settlement_tests.rs"]

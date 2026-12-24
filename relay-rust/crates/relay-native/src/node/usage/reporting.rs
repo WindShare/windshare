@@ -414,45 +414,24 @@ impl Reporter {
         {
             return;
         }
-        let issuer = self
-            .node
-            .usage
-            .reporting_issuer()
-            .expect("configured reporter");
-        let mut accounts = self.node.usage.take_entitlement_requests();
-        // Sample wall time after draining the queue so accounts marked Stale by
-        // actor admission during earlier awaits are never dropped by an older timestamp.
-        let wall_now = clock.wall_secs();
-        accounts.retain(|&account| {
-            self.node.access.allowance(issuer, account, wall_now)
-                == windshare_relay_access::entitlement::Allowance::Stale
-        });
-        if accounts.is_empty() {
-            return;
-        }
-        let result = self.lookup(&accounts).await;
-        let finished_at = clock.instant();
-        schedule.lookup.finish(finished_at, &result);
-        if let Err(error) = result {
-            tracing::warn!(
-                event = "entitlement_lookup_failed",
-                node = ?self.signing_key.verifying_key().to_bytes(),
-                accounts = accounts.len(),
-                failure_class = error.class.as_str(),
-                %error,
-            );
-            if !schedule.lookup.is_disabled() {
-                self.node.usage.lookups.enqueue(accounts);
-            }
-        }
-        // Re-arm immediately when a retry was restored or new requests arrived in flight.
+        self.dispatch_lookup(&mut schedule.lookup, clock).await;
+        // Even a wholly cached batch can leave waiters without a new enqueue notification.
+        let waiting = self.node.usage.lookups.pending_len();
         let follow_up = schedule.lookup.poll(
-            finished_at,
+            clock.instant(),
             schedule.next_status,
             backed_off,
-            self.node.usage.lookups.has_pending(),
+            waiting != 0,
         );
         debug_assert_eq!(follow_up, LookupAction::Wait);
+        if waiting != 0 {
+            tracing::debug!(
+                event = "entitlement_lookup_backlog",
+                node = ?self.signing_key.verifying_key().to_bytes(),
+                waiting, disabled = schedule.lookup.is_disabled(),
+                next_lookup = ?schedule.lookup.due(),
+            );
+        }
     }
 
     async fn flush_due_into_schedule(

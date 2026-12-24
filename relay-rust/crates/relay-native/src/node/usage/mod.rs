@@ -177,10 +177,6 @@ impl Collector {
         self.restore(records);
     }
 
-    pub(crate) fn take_entitlement_requests(&self) -> Vec<AccountId> {
-        self.lookups.take()
-    }
-
     // Defer any quota read until the account matches this node's reporter.
     pub(crate) fn request_refresh_if_stale(
         &self,
@@ -192,9 +188,8 @@ impl Collector {
         } = attribution
             && self.issuer.get() == Some(&issuer)
             && allowance(issuer, account) == Allowance::Stale
-            && self.lookups.enqueue([account])
         {
-            tracing::debug!(event = "stale_entitlement_queued", ?issuer, ?account);
+            self.lookups.enqueue(issuer, account);
         }
     }
 

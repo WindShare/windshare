@@ -1,61 +1,147 @@
 use super::{
     Reporter,
     backoff::{AuthorityError, Backoff, BackoffPolicy, FailureClass},
+    reporting::ReportClock,
 };
 use crate::storage::AccessReport;
 use anyhow::ensure;
 use std::{
-    collections::BTreeSet,
+    collections::{HashSet, VecDeque},
     sync::{Mutex, atomic::Ordering},
     time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
-    AccountId,
+    AccountId, Issuer,
+    entitlement::Allowance,
     trust::CLOCK_SKEW,
     usage::{AccountEntitlement, Batch, ReportBody, ReportResult, STATUS_BATCH_ENTRIES},
 };
 
+#[cfg(test)]
+#[path = "lookup_tests.rs"]
+mod tests;
+
 const DEBOUNCE: Duration = Duration::from_millis(150);
 const COOLDOWN: Duration = Duration::from_secs(6);
 const STATUS_LEAD: Duration = Duration::from_secs(5);
+// Absorb roughly one healthy heartbeat of churn at the current lookup cadence.
+// This bounds node memory even when the authority is offline.
+const MAX_OUTSTANDING_ACCOUNTS: usize = 8_192;
+
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<AccountId>,
+    // A checkout moves IDs out of the FIFO but retains their slots through persistence.
+    outstanding: HashSet<AccountId>,
+    saturation_reported: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Requests {
-    accounts: Mutex<BTreeSet<AccountId>>,
+    queue: Mutex<Queue>,
     pub(super) wake: Notify,
 }
 
 impl Requests {
-    pub(super) fn enqueue(&self, pending: impl IntoIterator<Item = AccountId>) -> bool {
-        let mut accounts = self.accounts.lock().expect("entitlement requests");
-        let idle = accounts.is_empty();
-        let mut inserted = false;
-        for account in pending {
-            if accounts.len() >= STATUS_BATCH_ENTRIES {
-                break;
+    pub(super) fn enqueue(&self, issuer: Issuer, account: AccountId) {
+        let mut queue = self.queue.lock().expect("entitlement requests");
+        if queue.outstanding.len() == MAX_OUTSTANDING_ACCOUNTS {
+            if !queue.saturation_reported && !queue.outstanding.contains(&account) {
+                queue.saturation_reported = true;
+                let waiting = queue.waiting.len();
+                drop(queue);
+                tracing::warn!(
+                    event = "entitlement_lookup_queue_full",
+                    ?issuer,
+                    waiting,
+                    in_flight = MAX_OUTSTANDING_ACCOUNTS - waiting,
+                    capacity = MAX_OUTSTANDING_ACCOUNTS,
+                );
             }
-            inserted |= accounts.insert(account);
+            return;
         }
-        drop(accounts);
-        if idle && inserted {
+        if !queue.outstanding.insert(account) {
+            return;
+        }
+        queue.waiting.push_back(account);
+        let waiting = queue.waiting.len();
+        drop(queue);
+        if waiting == 1 {
             self.wake.notify_one();
         }
-        inserted
+        tracing::debug!(
+            event = "stale_entitlement_queued",
+            ?issuer,
+            ?account,
+            waiting
+        );
     }
 
     pub(super) fn has_pending(&self) -> bool {
-        !self
-            .accounts
-            .lock()
-            .expect("entitlement requests")
-            .is_empty()
+        self.pending_len() != 0
     }
 
-    pub(super) fn take(&self) -> Vec<AccountId> {
-        std::mem::take(&mut *self.accounts.lock().expect("entitlement requests"))
-            .into_iter()
-            .collect()
+    pub(super) fn pending_len(&self) -> usize {
+        self.queue
+            .lock()
+            .expect("entitlement requests")
+            .waiting
+            .len()
+    }
+
+    fn checkout(&self) -> LookupBatch<'_> {
+        let mut queue = self.queue.lock().expect("entitlement requests");
+        let count = queue.waiting.len().min(STATUS_BATCH_ENTRIES);
+        let accounts = queue.waiting.drain(..count).collect();
+        drop(queue);
+        LookupBatch {
+            requests: self,
+            accounts,
+        }
+    }
+
+    fn release(&self, accounts: &[AccountId]) {
+        if accounts.is_empty() {
+            return;
+        }
+        let mut queue = self.queue.lock().expect("entitlement requests");
+        for account in accounts {
+            queue.outstanding.remove(account);
+        }
+        queue.saturation_reported = false;
+    }
+}
+
+#[must_use = "dropping an unfinished batch requeues its accounts"]
+struct LookupBatch<'a> {
+    requests: &'a Requests,
+    accounts: Vec<AccountId>,
+}
+
+impl LookupBatch<'_> {
+    fn retain_stale(&mut self, stale: impl Fn(AccountId) -> bool) {
+        // A cached entitlement can expire during the HTTP request for other accounts.
+        // Release its slot before awaiting so a later admission can request it again.
+        let cached: Vec<_> = self.accounts.extract_if(.., |id| !stale(*id)).collect();
+        self.requests.release(&cached);
+    }
+
+    fn complete(mut self) {
+        self.requests.release(&self.accounts);
+        self.accounts.clear();
+    }
+}
+
+impl Drop for LookupBatch<'_> {
+    fn drop(&mut self) {
+        if self.accounts.is_empty() {
+            return;
+        }
+        // Failure or cancellation keeps the reservation. Rotate behind other
+        // waiters so a repeatedly failing batch cannot monopolize the reporter.
+        let mut queue = self.requests.queue.lock().expect("entitlement requests");
+        queue.waiting.extend(self.accounts.drain(..));
     }
 }
 
@@ -169,18 +255,59 @@ pub(super) fn valid_entitlements(
 }
 
 impl Reporter {
+    pub(super) async fn dispatch_lookup(
+        &self,
+        schedule: &mut LookupSchedule,
+        clock: &impl ReportClock,
+    ) {
+        let issuer = self
+            .node
+            .usage
+            .reporting_issuer()
+            .expect("configured reporter");
+        let mut batch = self.node.usage.lookups.checkout();
+        // Admission can observe expiry during earlier awaits in this reporting cycle.
+        let now = clock.wall_secs();
+        batch.retain_stale(|account| {
+            self.node.access.allowance(issuer, account, now) == Allowance::Stale
+        });
+        if batch.accounts.is_empty() {
+            return;
+        }
+        let result = self.lookup(&batch.accounts).await;
+        schedule.finish(clock.instant(), &result);
+        if let Err(error) = result {
+            tracing::warn!(
+                event = "entitlement_lookup_failed",
+                node = ?self.signing_key.verifying_key().to_bytes(),
+                accounts = batch.accounts.len(),
+                failure_class = error.class.as_str(),
+                retry = !schedule.is_disabled(),
+                %error,
+            );
+            if !schedule.is_disabled() {
+                return;
+            }
+        }
+        batch.complete();
+    }
+
     pub(super) async fn lookup(&self, accounts: &[AccountId]) -> Result<(), AuthorityError> {
         let acked_before = self.acked_epoch.load(Ordering::Acquire);
+        // Only the wire representation is canonicalized. Retries keep arrival order.
+        let mut sorted = accounts.to_vec();
+        sorted.sort_unstable();
         let batch = Batch {
             id: super::super::identity::random()?,
             node: self.signing_key.verifying_key().to_bytes(),
             issuer: self.authority.issuer()?,
             created_at: super::super::now().unsigned_abs(),
-            body: ReportBody::EntitlementLookup {
-                accounts: accounts.to_vec(),
-            },
+            body: ReportBody::EntitlementLookup { accounts: sorted },
         };
         let (generation, reply, _) = self.report(&batch).await?;
+        let ReportBody::EntitlementLookup { accounts } = &batch.body else {
+            unreachable!("lookup always builds ReportBody::EntitlementLookup");
+        };
         let ReportResult::Entitlements { entitlements } = reply.result else {
             return Err(AuthorityError::transient(anyhow::anyhow!(
                 "expected entitlement lookup"
