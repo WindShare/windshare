@@ -218,7 +218,9 @@ Replace explicit `connections.business` and `business_per_source` settings with
 [role limits](../../relay-rust/crates/relay-native/README.md#configuration) before upgrading.
 On Nginx hosts, merge [worker limits](nginx-workers.conf.template) into the main Nginx config before upgrading. Budget two Nginx connections per proxied WebSocket plus upgrade and reconnect headroom. Check the active pools in `node_settings_changed`.
 
-Keep node state in `/var/lib/windshare-network`. For **node schema v9**, back up the old database and start with a fresh relay SQLite database. Keep the identity file and separate `.console.sqlite`. This resets self-hosted `contribution` policy and `relay_budgets`.
+Keep node state in `/var/lib/windshare-network`. The candidate's `wsrelay --check-upgrade /etc/windshare-network/node.json` checks configuration and SQLite compatibility while the current node serves traffic. Run it as `windshare-network`. Update the installed helper below before deploying.
+
+Moving from an older schema to **v9** requires a planned rebuild. Drain first, check remaining published shares and pending usage, and record contribution limits. Stop the service and set aside a consistent backup of the relay database with its WAL before starting fresh. Keep the identity file and separate `.console.sqlite`. Reapply contribution limits and verify relay budgets before reopening. A binary rollback across schemas also needs the matching database backup.
 
 Upgrade the authority first. Do not roll it back after it stores `standard_limit`, even if nodes still send `authenticated_limit`. Keep matching builds for signed status v4 and block snapshots. When migrating authority keys from `restriction/*` to `block/*`, recreate the authority Durable Object or re-apply active blocks in place. Install the helper as root on each node and stream a trusted binary with its expected SHA-256.
 
@@ -231,7 +233,7 @@ ssh "$SSH_ALIAS" sudo -n /usr/local/sbin/windshare-install-wsrelay \
 
 For a planned relay restart, choose **Drain**. Wait for a fresh report with `applied_policy_version == node.policy_version` and use `active_sessions == 0` to choose a quiet moment. Existing shares still accept joins. For urgent repairs, restart directly.
 
-The installer verifies the checksum and runs `--check-config` as the service user before switching `current`, and advances `last-healthy` only after confirming the systemd unit is running the target release and passes the loopback health check. If restart or health verification fails—including on retry after an interrupted switch—it restores and verifies `last-healthy` and exits with an error. A failed first install has no `last-healthy` release. After a healthy restart, the host keeps three releases.
+The installer verifies the checksum and runs `--check-upgrade` as the service user. Failure leaves the unit and both release links untouched. After switching `current`, the installer advances `last-healthy` only when systemd runs the target release and loopback health passes. Restart or health failure triggers a verified rollback to `last-healthy` if available, including after an interrupted switch. A healthy install retains three releases.
 
 Before accepting new shares, verify public ingress from outside the host (`curl -fsS https://<node>/.well-known/windshare`), check `journalctl -u windshare-network` for startup or STUN warnings, and confirm a fresh heartbeat in the authority console, then choose **Activate**. When an upgrade changes relay protocol, transport, or STUN behavior, follow up with the external relay or UDP Binding check in [Test a new node](#test-a-new-node).
 

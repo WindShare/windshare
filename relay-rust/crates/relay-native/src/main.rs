@@ -21,7 +21,7 @@ use windshare_relay_native::{
     stun,
 };
 
-const USAGE: &str = "WindShare native relay\nUsage: wsrelay --config <node.json> | --check-config <node.json> | --version";
+const USAGE: &str = "WindShare native relay\nUsage: wsrelay --config <node.json> | --check-config <node.json> | --check-upgrade <node.json> | --version";
 
 fn info_flag_output(
     args: &[String],
@@ -123,16 +123,21 @@ async fn main() -> Result<()> {
     let [flag, path] = args.as_slice() else {
         bail!("{USAGE}")
     };
-    if flag == "--check-config" {
-        Configuration::read(path.as_ref())?;
-        return Ok(());
-    }
-    if flag != "--config" {
-        bail!("{USAGE}");
-    }
     let path = PathBuf::from(path);
-    let config = Configuration::read(&path)?;
-    run(config, path, shutdown_signal()?, &node_id_json).await
+    match flag.as_str() {
+        "--check-config" => Configuration::read(&path).map(drop),
+        "--check-upgrade" => Configuration::read(&path)?.check_upgrade(),
+        "--config" => {
+            run(
+                Configuration::read(&path)?,
+                path,
+                shutdown_signal()?,
+                &node_id_json,
+            )
+            .await
+        }
+        _ => bail!("{USAGE}"),
+    }
 }
 
 fn shutdown_signal() -> Result<impl Future<Output = ()>> {
@@ -166,10 +171,7 @@ async fn run(
 ) -> Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     let address = listener.local_addr()?;
-    let endpoint = config.endpoint.as_ref().map_or_else(
-        || Endpoint::parse(&format!("ws://{address}/v2/ws")),
-        |endpoint| Endpoint::parse(endpoint),
-    )?;
+    let endpoint = config.public_endpoint(address)?;
     let server = Server::open(
         endpoint.clone(),
         config.origin_policy()?,

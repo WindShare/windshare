@@ -156,7 +156,10 @@ compose() { docker compose --env-file "$instance/.env" -f "$bundle/compose.yaml"
     export WINDSHARE_BUILD_RELEASE="$build_release"
     export WINDSHARE_BUILD_COMMIT="$build_commit"
     export WINDSHARE_BUILD_DIRTY="$build_dirty"
-    compose up --build -d
+    # Validate the candidate against the mounted state before replacing a live relay.
+    compose build relay
+    compose run --rm --no-deps -T relay --check-upgrade /config/node.json
+    compose up --no-build -d
 )
 python3 -I - "$instance/node.json" "$instance/.env" "$bundle/compose.yaml" <<'PY'
 import http.client

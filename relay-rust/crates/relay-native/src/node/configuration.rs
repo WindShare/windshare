@@ -3,7 +3,7 @@
 mod tests;
 
 use super::Settings;
-use crate::{ConnectionLimits, Endpoint, OriginPolicy, SourcePolicy, stun};
+use crate::{ConnectionLimits, Endpoint, OriginPolicy, SourcePolicy, storage, stun};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -80,6 +80,28 @@ impl Configuration {
     /// Rejects ambiguous endpoints, origins and authority configuration before binding.
     pub fn read(path: &Path) -> Result<Self> {
         Self::read_bytes(path, &std::fs::read(path)?)
+    }
+
+    /// # Errors
+    /// Rejects an invalid public endpoint or a noncanonical listener address.
+    pub fn public_endpoint(&self, address: SocketAddr) -> Result<Endpoint> {
+        self.endpoint.as_deref().map_or_else(
+            || Endpoint::parse(&format!("ws://{address}/v2/ws")),
+            Endpoint::parse,
+        )
+    }
+
+    /// # Errors
+    /// Rejects an unreadable or incompatible relay ledger before a release switch.
+    pub fn check_upgrade(&self) -> Result<()> {
+        // The OS only chooses a dynamic port at bind time. Fresh storage needs
+        // no previous identity, but a restart must prove an endpoint match.
+        let relay = if self.endpoint.is_none() && self.listen.port() == 0 {
+            None
+        } else {
+            Some(self.public_endpoint(self.listen)?.identity)
+        };
+        storage::check_upgrade(&self.database, relay)
     }
 
     pub(super) fn read_bytes(path: &Path, bytes: &[u8]) -> Result<Self> {

@@ -123,8 +123,11 @@ counts and bytes cover only the first 64 queued batches.
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP intent survives restart through cleanup.
 The relay retains the final receipt for 24 hours and reclaims expired rows in batches.
-Schema v9 requires a fresh node database (which resets local contribution policy and
-relay budgets while keeping the identity file and `.console.sqlite`). Deploy matching
+Run the candidate's `wsrelay --check-upgrade node.json` as the service user before restarting.
+It checks configuration, SQLite schema, endpoint and generation without reserving the host lease.
+`--check-config` checks configuration alone. Moving from an older schema to v9 requires a
+[planned rebuild](../../../deploy/network/operations.md#official-node-upgrades), resetting
+local contribution policy and relay budgets. Keep the identity file and `.console.sqlite`. Deploy matching
 authority and node builds for signed status v4, block snapshots and incremental credential revocations.
 Unsubmitted frames are discarded on closure;
 already submitted bytes may still arrive. Slow socket writes cannot block share actors.

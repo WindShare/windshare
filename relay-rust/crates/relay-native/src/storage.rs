@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::BTreeMap,
@@ -23,6 +23,8 @@ mod contribution;
 mod discovery;
 pub mod node_control;
 mod retention;
+mod schema;
+pub use schema::check_upgrade;
 mod transactions;
 pub mod usage_batch;
 use transactions::read;
@@ -56,17 +58,12 @@ impl Database {
     /// # Errors
     /// Refuses a second host, mismatched relay identity, unknown schema or corrupt authority.
     pub fn open(path: &Path, relay: RelayIdentity) -> Result<Self> {
-        ensure!(
-            path != Path::new(":memory:"),
-            "native authority requires a durable database"
-        );
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        let path = path.canonicalize()?;
+        let path = if let Some(existing) = schema::existing_path(path)? {
+            existing
+        } else {
+            File::create_new(path)?;
+            path.canonicalize()?
+        };
         let mut lease_path = path.as_os_str().to_os_string();
         lease_path.push(".lock");
         let lease = OpenOptions::new()
@@ -78,11 +75,11 @@ impl Database {
         lease
             .try_lock()
             .context("another native host owns this database")?;
-        drop(file);
-        let mut connection = Connection::open(&path)?;
+        let mut connection =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-        let generation = initialize(&mut connection, relay)?;
+        let generation = schema::initialize(&mut connection, relay)?;
         Ok(Self(Arc::new(State {
             connection: Mutex::new(connection),
             residents: Mutex::default(),
@@ -208,66 +205,6 @@ pub fn recovery_filter() -> String {
     format!(
         "descriptor IS NOT NULL OR length(record) != {length} OR substr(record,1,2) != x'{format:02X}{kind:02X}'"
     )
-}
-
-fn initialize(connection: &mut Connection, relay: RelayIdentity) -> Result<NonZeroU64> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute_batch(
-        "CREATE TABLE IF NOT EXISTS host (
-            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-            format INTEGER NOT NULL,
-            relay BLOB NOT NULL CHECK(length(relay) = 32),
-            generation INTEGER NOT NULL CHECK(generation > 0)
-         ) STRICT;
-         CREATE TABLE IF NOT EXISTS discovery_cache(singleton INTEGER PRIMARY KEY CHECK(singleton=1),records BLOB NOT NULL) STRICT;
-         CREATE TABLE IF NOT EXISTS contribution(singleton INTEGER PRIMARY KEY CHECK(singleton=1),policy TEXT NOT NULL) STRICT;
-         CREATE TABLE IF NOT EXISTS shares (
-            share BLOB PRIMARY KEY CHECK(length(share) = 12),
-            record BLOB NOT NULL,
-            descriptor BLOB,
-            stopped_expires_at INTEGER CHECK(stopped_expires_at IS NULL OR descriptor IS NULL)
-         ) STRICT;",
-    )?;
-    transaction.execute_batch(&format!(
-        "CREATE INDEX IF NOT EXISTS shares_needing_recovery ON shares(share) WHERE {}",
-        recovery_filter()
-    ))?;
-    let existing: Option<(i64, Vec<u8>, i64)> = transaction
-        .query_row(
-            "SELECT format, relay, generation FROM host WHERE singleton = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let generation = if let Some((format, stored_relay, previous)) = existing {
-        ensure!(
-            format == SCHEMA_VERSION,
-            "unsupported native authority schema; rebuild the pre-release database"
-        );
-        ensure!(
-            stored_relay == relay.as_bytes(),
-            "database belongs to a different public endpoint"
-        );
-        previous
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("connection generation exhausted"))?
-    } else {
-        let count: i64 =
-            transaction.query_row("SELECT count(*) FROM shares", [], |row| row.get(0))?;
-        ensure!(count == 0, "missing host identity for existing shares");
-        1
-    };
-    transaction.execute_batch(
-        "CREATE INDEX IF NOT EXISTS shares_stop_expiry ON shares(stopped_expires_at)
-         WHERE stopped_expires_at IS NOT NULL",
-    )?;
-    transaction.execute(
-        "INSERT INTO host VALUES (1, ?1, ?2, ?3)
-         ON CONFLICT(singleton) DO UPDATE SET format=excluded.format,generation=excluded.generation",
-        params![SCHEMA_VERSION, relay.as_bytes(), generation],
-    )?;
-    transaction.commit()?;
-    NonZeroU64::new(u64::try_from(generation)?).ok_or_else(|| anyhow!("invalid generation"))
 }
 
 #[cfg(test)]

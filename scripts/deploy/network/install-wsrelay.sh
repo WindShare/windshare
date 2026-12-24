@@ -115,8 +115,12 @@ cat > "$stage/wsrelay"
 verify() { printf '%s  %s\n' "$digest" "$1" | sha256sum --check --status; }
 verify "$stage/wsrelay" || die "SHA-256 mismatch"
 chmod 0755 "$stage" "$stage/wsrelay"
-# The service account exercises its actual config and filesystem permissions.
-runuser -u "$account" -- "$stage/wsrelay" --check-config "$config" 9>&-
+# Only the candidate knows which ledger it can reopen. Keep the running unit
+# and both release links intact until the service account has checked it.
+if ! runuser -u "$account" -- "$stage/wsrelay" --check-upgrade "$config" 9>&-; then
+    log preflight_failed
+    exit 1
+fi
 new_release=false
 if [[ -e $release || -L $release ]]; then
     [[ -d $release && ! -L $release && -f $release/wsrelay && ! -L $release/wsrelay ]] && verify "$release/wsrelay" || die "revision already contains another binary"

@@ -63,6 +63,49 @@ fn stopped(database: &Path) {
     assert!(records[0].1);
 }
 
+#[test]
+fn upgrade_command_blocks_the_legacy_schema_before_host_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("node.json");
+    std::fs::write(
+        &config,
+        include_str!("../../../../deploy/wsrelay/node.example.json"),
+    )
+    .unwrap();
+    let run = |flag: &str| {
+        Command::new(env!("CARGO_BIN_EXE_relay-native"))
+            .env("RUST_LOG", "info")
+            .arg(flag)
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    success(&run("--check-upgrade"));
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+
+    let path = directory.path().join("relay.sqlite");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy.execute_batch(
+        "CREATE TABLE host(singleton INTEGER PRIMARY KEY, format INTEGER, relay BLOB, generation INTEGER);
+         INSERT INTO host VALUES(1, 7, zeroblob(32), 12);"
+    ).unwrap();
+    success(&run("--check-config"));
+    let result = run("--check-upgrade");
+    assert!(!result.status.success());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        stderr.contains("current=7") && stderr.contains("rebuild"),
+        "{stderr}"
+    );
+    assert!(!directory.path().join("relay.sqlite.lock").exists());
+    let row: (i64, i64) = legacy
+        .query_row("SELECT format, generation FROM host", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(row, (7, 12));
+}
+
 const TEST_OWNER_TOKEN: &str = "native-interop-owner";
 
 fn owner_node() -> windshare_relay_native::node::Settings {

@@ -147,7 +147,8 @@ exec "$real_rmdir" "\$@"
 SH
 cat > "$work/wsrelay" <<'SH'
 #!/usr/bin/env bash
-[[ $# == 2 && $1 == --check-config && $2 == "$WS_TEST_CONFIG" && -f $2 && -z ${FAIL_CONFIG:-} ]]
+[[ $# == 2 && $1 == --check-upgrade && $2 == "$WS_TEST_CONFIG" && -f $2 && -z ${FAIL_CONFIG:-} ]] || exit 1
+[[ -z ${FAIL_STORAGE:-} ]]
 SH
 chmod +x "$work"/bin/*
 digest=$(sha256sum "$work/wsrelay" | cut -d' ' -f1)
@@ -169,6 +170,10 @@ install_node 2
 [[ $(selected) == "$(revision 2)" && $(last_healthy) == "$(revision 2)" ]]
 fails install_node 3 "$(printf '%064d' 0)"
 FAIL_CONFIG=1 fails install_node 3
+: > "$WS_TEST_UNIT_LOG"
+stderr=$(FAIL_STORAGE=1 fails install_node 3 2>&1)
+[[ $stderr == *"event=wsrelay_install revision=$(revision 3) result=preflight_failed"* ]]
+[[ ! -s $WS_TEST_UNIT_LOG ]]
 [[ $(selected) == "$(revision 2)" && $(last_healthy) == "$(revision 2)" && ! -d $WS_TEST_ROOT/releases/$(revision 3) ]]
 for failure in FAIL_RESTART FAIL_HEALTH; do
     export "$failure=$(revision 3)"

@@ -18,6 +18,23 @@ fn fixture() -> serde_json::Value {
         "node":{"services":{"relay":true,"stun":false}}})
 }
 
+#[test]
+fn upgrade_uses_the_same_config_relative_ledger_and_public_endpoint_as_startup() {
+    let (_directory, result) = read(&fixture());
+    let mut config = result.unwrap();
+    config.check_upgrade().unwrap();
+    let address = "127.0.0.1:8484".parse().unwrap();
+    let endpoint = config.public_endpoint(address).unwrap();
+    let _host = crate::Database::open(&config.database, endpoint.identity).unwrap();
+    assert!(config.check_upgrade().is_err());
+    config.listen = address;
+    config.check_upgrade().unwrap();
+    config.listen.set_port(8485);
+    assert!(config.check_upgrade().is_err());
+    config.endpoint = Some(endpoint.as_str().to_owned());
+    config.check_upgrade().unwrap();
+}
+
 fn sized(value: &serde_json::Value, public_connections: usize) -> Result<Configuration> {
     Configuration::decode(Path::new("node.json"), &serde_json::to_vec(value)?, || {
         CapacityDefaults { public_connections }
