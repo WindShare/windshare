@@ -379,6 +379,7 @@ struct FakeAuthority {
     lose_receipt: bool,
     priority_seconds: u64,
     fail_status: Option<hyper::StatusCode>,
+    omit_from_status: Option<AccountId>,
     fail_lookup: Option<hyper::StatusCode>,
     block_version: u64,
     used_bytes: u64,
@@ -422,6 +423,7 @@ impl FakeAuthority {
             lose_receipt: false,
             priority_seconds: 600,
             fail_status: None,
+            omit_from_status: None,
             fail_lookup: None,
             block_version: 3,
             used_bytes: 0,
@@ -506,7 +508,8 @@ impl FakeAuthority {
                     return FakeResponse::Status(status);
                 }
                 self.last_status = Some(batch.clone());
-                let entitlements = self.entitlements(resident_accounts, now);
+                let mut entitlements = self.entitlements(resident_accounts, now);
+                entitlements.retain(|entry| Some(entry.account) != self.omit_from_status);
                 ReportResult::Status {
                     entitlements,
                     sync: Some(windshare_relay_access::usage::SyncWatermarks {

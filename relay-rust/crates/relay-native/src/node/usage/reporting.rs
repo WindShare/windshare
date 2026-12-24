@@ -556,8 +556,8 @@ impl Reporter {
         housekeeping_due: bool,
         clock: &impl ReportClock,
     ) -> bool {
-        self.node.usage.take_entitlement_requests();
-        schedule.lookup.clear_due();
+        // Even a valid Status reply can omit residents. Only attempt_lookup
+        // consumes demand, after the persisted quotas are visible to it.
         match self.refresh().await {
             Ok(refreshed) => {
                 let finished_at = clock.instant();
@@ -592,6 +592,8 @@ impl Reporter {
                 let delay = schedule
                     .status_backoff
                     .record_failure(error.class, error.retry_after);
+                // A failed cursor bootstrap returns before the usual lookup poll.
+                schedule.lookup.clear_due();
                 schedule.next_status = finished_at + delay;
                 tracing::warn!(
                     event = "authority_status_retry",

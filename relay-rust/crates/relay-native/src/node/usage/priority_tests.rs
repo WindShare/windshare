@@ -677,9 +677,21 @@ async fn lookup_transient_failure_retries_and_unauthorized_disables_without_requ
             &FixedClock::new(ms(60_000), now + 60),
         )
         .await;
-    assert!(!reporter.node.usage.lookups.has_pending());
+    // Re-enrollment releases the request made during disablement, without
+    // retrying the previously forbidden batch or waiting for its 403 backoff.
+    assert_eq!(schedule.next_lookup(), Some(ms(60_150)));
+    reporter
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(60_150), now + 60),
+        )
+        .await;
+    assert_eq!(
+        state.lock().unwrap().lookup_batches.last(),
+        Some(&vec![[23; 16]])
+    );
 
-    // Re-enrollment at 60s clears the 403 backoff (which would have held until 80.15s).
     reporter.node.usage.request_entitlement(account_d);
     reporter
         .step_reports(
@@ -688,18 +700,97 @@ async fn lookup_transient_failure_retries_and_unauthorized_disables_without_requ
             &FixedClock::new(ms(65_000), now + 65),
         )
         .await;
-    assert_eq!(schedule.next_lookup(), Some(ms(65_150)));
+    assert_eq!(schedule.next_lookup(), Some(ms(66_150)));
     reporter
         .step_reports(
             &mut schedule,
             &signals,
-            &FixedClock::new(ms(65_150), now + 65),
+            &FixedClock::new(ms(66_150), now + 66),
         )
         .await;
     assert_eq!(
-        reporter.node.access.class(account_d, now + 65).1,
+        reporter.node.access.class(account_d, now + 66).1,
         Some(Allowance::Available)
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn failed_status_keeps_lookup_demand_until_recovery() {
+    let now = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(now, 1024, false)));
+    state.lock().unwrap().fail_status = Some(hyper::StatusCode::BAD_GATEWAY);
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, _, account) = cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let signals = sync::SyncSignals::default();
+    let start = Instant::now();
+    let mut schedule = no_jitter_schedule(start);
+    reporter.node.usage.request_entitlement(account);
+    reporter
+        .step_reports(&mut schedule, &signals, &FixedClock::new(start, now))
+        .await;
+    assert!(reporter.node.usage.lookups.has_pending());
+    assert_eq!(schedule.next_lookup(), None);
+    assert!(schedule.next_deadline() > start);
+
+    state.lock().unwrap().fail_status = None;
+    let retry = schedule.next_status();
+    reporter
+        .step_reports(&mut schedule, &signals, &FixedClock::new(retry, now))
+        .await;
+    let due = schedule.next_lookup().unwrap();
+    reporter
+        .step_reports(&mut schedule, &signals, &FixedClock::new(due, now))
+        .await;
+    assert_eq!(state.lock().unwrap().order, ["status", "status", "lookup"]);
+    assert_eq!(state.lock().unwrap().lookup_batches, [vec![[9; 16]]]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn partial_status_preserves_omitted_and_concurrently_requested_accounts() {
+    use windshare_relay_core::identifiers::ShareId;
+    let now = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(now, 1024, false)));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, _) = cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
+    let _residents = [1, 2].map(|id| {
+        let account = account_attribution(issuer, id);
+        reporter.node.usage.request_entitlement(account);
+        reporter
+            .node
+            .access
+            .restore(ShareId::new([id; 12]).unwrap(), account)
+            .unwrap()
+    });
+    let node = reporter.node.clone();
+    state.lock().unwrap().omit_from_status = Some([2; 16]);
+    state.lock().unwrap().on_request = Some(Box::new(move |kind| {
+        if kind == "status" {
+            node.usage
+                .request_entitlement(account_attribution(issuer, 3));
+        }
+    }));
+    let signals = sync::SyncSignals::default();
+    let start = Instant::now();
+    let mut schedule = no_jitter_schedule(start);
+    reporter
+        .step_reports(&mut schedule, &signals, &FixedClock::new(start, now))
+        .await;
+    let due = schedule.next_lookup().unwrap();
+    reporter
+        .step_reports(&mut schedule, &signals, &FixedClock::new(due, now))
+        .await;
+    assert_eq!(
+        state.lock().unwrap().lookup_batches,
+        [vec![[2; 16], [3; 16]]]
+    );
+    assert!(!reporter.node.usage.lookups.has_pending());
+    assert_eq!(schedule.next_lookup(), None);
     server.abort();
 }
 
