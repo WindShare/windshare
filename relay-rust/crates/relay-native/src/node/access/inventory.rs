@@ -1,4 +1,7 @@
-use super::{Service, State};
+use super::{
+    Service, State,
+    residency::{ResidentRefusals, anonymous_source_limit},
+};
 use crate::connection::CapacityTier;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,6 +23,9 @@ pub(in crate::node) struct ResidentLoad {
     pub limit: usize,
     pub standard_limit: usize,
     pub anonymous_limit: usize,
+    pub anonymous_source_limit: usize,
+    pub principal_limit: usize,
+    pub refusals: ResidentRefusals,
     pub owner: usize,
     pub credential: usize,
     pub account: usize,
@@ -100,10 +106,14 @@ impl Service {
         let state = self.read();
         let residents = state.resident_attributions(durable);
         let policy = Arc::clone(&state.policy);
+        let anonymous_limit = state.share_limit(CapacityTier::Anonymous);
         let mut load = ResidentLoad {
             limit: state.share_limit(CapacityTier::Owner),
             standard_limit: state.share_limit(CapacityTier::Standard),
-            anonymous_limit: state.share_limit(CapacityTier::Anonymous),
+            anonymous_limit,
+            anonymous_source_limit: anonymous_source_limit(anonymous_limit),
+            principal_limit: policy.shares_per_principal,
+            refusals: state.resident_refusals,
             ..ResidentLoad::default()
         };
         drop(state);

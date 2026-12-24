@@ -130,6 +130,15 @@ fn offline_tickets_share_a_resident_limit_and_reconnect_reuses_it() {
     assert!(service.reserve(share(2), sibling, LOCAL_SOURCE).is_err());
     drop(resumed);
     assert!(service.reserve(share(2), sibling, LOCAL_SOURCE).is_ok());
+    let refusals = service.resident_load(BTreeMap::new()).refusals;
+    assert_eq!(
+        (
+            refusals.principal,
+            refusals.global,
+            refusals.anonymous_source
+        ),
+        (2, 0, 0)
+    );
 }
 
 #[test]

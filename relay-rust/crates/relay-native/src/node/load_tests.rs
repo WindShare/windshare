@@ -1,16 +1,17 @@
 use super::*;
 use crate::{
-    config::CONNECTION_ATTEMPTS,
+    config::{CONNECTION_ATTEMPTS, MAX_HTTP_REQUESTS},
     connection::{Capacity, CapacityTier, ConnectionLimits, Refusal},
     node::{Settings, access::Policy},
     storage::Persistence,
     test_support::{Fixture, LOCAL_SOURCE, capture_events, connection},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::time::advance;
 use windshare_relay_access::Attribution;
 use windshare_relay_core::{
     clock::UnixMillis,
+    handshake::ConnectionRole,
     identifiers::ShareId,
     registration::{RegisterInit, RegistrationMode},
     share::RoleRequest,
@@ -21,6 +22,143 @@ fn load_fields(node: &Runtime) -> serde_json::Value {
     let fields = &events[0]["fields"];
     assert_eq!(fields["event"], "node_load_summary");
     fields.clone()
+}
+
+fn observe_listener(node: &Runtime, limits: ConnectionLimits) -> Arc<Capacity> {
+    let capacity = Capacity::new(limits, CONNECTION_ATTEMPTS, UnixMillis(0)).unwrap();
+    assert!(capacity.access.set(node.access.clone()).is_ok());
+    node.metrics.observe_capacity(&capacity);
+    capacity
+}
+
+#[test]
+fn source_limits_follow_the_effective_pool_configuration() {
+    let node = Runtime::default();
+    let _listener = observe_listener(
+        &node,
+        ConnectionLimits {
+            senders_per_source: 17,
+            receivers_per_source: 24,
+            ..ConnectionLimits::default()
+        },
+    );
+    let fields = load_fields(&node);
+    assert_eq!(fields["sender_source_limit"], 17);
+    assert_eq!(fields["sender_source_standard_limit"], 15);
+    assert_eq!(fields["sender_source_anonymous_limit"], 13);
+    assert_eq!(fields["receiver_source_limit"], 24);
+    assert_eq!(fields["receiver_source_standard_limit"], 21);
+    assert_eq!(fields["receiver_source_anonymous_limit"], 18);
+}
+
+#[test]
+fn single_source_pressure_precedes_global_control_saturation() {
+    let node = Runtime::default();
+    let capacity = observe_listener(&node, ConnectionLimits::default());
+    let share = ShareId::new([1; 12]).unwrap();
+    let accept = |source, id| {
+        capacity.accept(
+            [192, 0, 2, source].into(),
+            share,
+            connection(id),
+            UnixMillis(0),
+            CapacityTier::Anonymous,
+        )
+    };
+    let mut held: Vec<_> = (1..=6).map(|id| accept(1, id).unwrap()).collect();
+    assert!(accept(1, 7).is_err());
+    assert!(accept(1, 8).is_err());
+    let local = load_fields(&node);
+    assert_eq!(local["control_connections"], 6);
+    assert_eq!(local["control_anonymous_limit"], 24);
+    assert_eq!(local["control_source_limit"], 8);
+    assert_eq!(local["control_source_standard_limit"], 7);
+    assert_eq!(local["control_source_anonymous_limit"], 6);
+    assert_eq!(local["control_source_refusals_total"], 2);
+    assert_eq!(local["control_global_refusals_total"], 0);
+    assert_eq!(local["control_refusals_total"], 2);
+
+    held.extend((2..=4).flat_map(|source| {
+        (1..=6).map(move |id| accept(source, u64::from(source) * 10 + id).unwrap())
+    }));
+    // Both limits now apply to source 1. Only the deciding gate may count.
+    assert!(accept(1, 50).is_err());
+    let full = load_fields(&node);
+    assert_eq!(full["control_connections"], 24);
+    assert_eq!(full["control_global_refusals_total"], 1);
+    assert_eq!(full["control_source_refusals_total"], 2);
+    assert_eq!(full["control_refusals_total"], 3);
+    assert_eq!(full["attempt_rate_refusals_total"], 0);
+    let report = windshare_relay_access::usage::ConnectionLoad::from(capacity.snapshot());
+    assert_eq!(report.controls.refusals, 3);
+    assert_eq!(report.controls.anonymous_limit, 24);
+    assert_eq!(report.attempt_rate_refusals, Some(0));
+    drop(held);
+    assert_eq!(load_fields(&node)["control_refusals_total"], 3);
+}
+
+#[test]
+fn http_saturation_counts_only_failed_permits_and_ends_with_listener() {
+    let node = Runtime::default();
+    let capacity = observe_listener(&node, ConnectionLimits::default());
+    let mut held: Vec<_> = (0..MAX_HTTP_REQUESTS)
+        .map(|_| capacity.try_http().unwrap())
+        .collect();
+    assert!(capacity.try_http().is_err());
+    let full = load_fields(&node);
+    assert_eq!(full["http_requests"], MAX_HTTP_REQUESTS);
+    assert_eq!(full["http_request_limit"], MAX_HTTP_REQUESTS);
+    assert_eq!(full["http_request_refusals_total"], 1);
+    assert_eq!(full["control_refusals_total"], 0);
+    assert_eq!(full["attempt_rate_refusals_total"], 0);
+    assert_eq!(full["admission_refusals_total"], 0);
+    drop(held.pop());
+    assert!(capacity.try_http().is_ok());
+    drop(held);
+    let released = load_fields(&node);
+    assert_eq!(released["http_requests"], 0);
+    assert_eq!(released["http_request_refusals_total"], 1);
+    drop(capacity);
+    assert!(
+        load_fields(&node)
+            .get("http_request_refusals_total")
+            .is_none()
+    );
+}
+
+#[test]
+fn resident_quotas_are_distinct_from_exhausting_the_node() {
+    let node = Runtime::default();
+    node.access
+        .configure(Policy {
+            max_resident_shares: 2,
+            owner_reserved_shares: 0,
+            shares_per_principal: 1,
+            ..Policy::default()
+        })
+        .unwrap();
+    let reserve = |id, source| {
+        node.access.reserve(
+            ShareId::new([id; 12]).unwrap(),
+            Attribution::Anonymous,
+            [192, 0, 2, source].into(),
+        )
+    };
+    let _first = reserve(1, 1).unwrap();
+    let _resumed = reserve(1, 1).unwrap();
+    assert!(reserve(2, 1).is_err());
+    let limited = load_fields(&node);
+    assert_eq!(limited["resident_anonymous_source_limit"], 1);
+    assert_eq!(limited["resident_anonymous_source_refusals_total"], 1);
+    assert_eq!(limited["resident_global_refusals_total"], 0);
+    assert_eq!(limited["resident_principal_limit"], 1);
+    assert_eq!(limited["resident_principal_refusals_total"], 0);
+    let _second = reserve(2, 2).unwrap();
+    assert!(reserve(3, 3).is_err());
+    let full = load_fields(&node);
+    assert_eq!(full["resident_global_refusals_total"], 1);
+    assert_eq!(full["resident_anonymous_source_refusals_total"], 1);
+    assert_eq!(full["share_actor_refusals_total"], 0);
 }
 
 #[test]
@@ -125,14 +263,7 @@ fn resident_counts_follow_current_owner_policy_and_count_shares_across_issuers()
 fn pool_observations_distinguish_missing_capacity_from_receiver_pressure() {
     let node = Runtime::default();
     assert!(load_fields(&node).get("sender_connections").is_none());
-    let capacity = Capacity::new(
-        ConnectionLimits::default(),
-        CONNECTION_ATTEMPTS,
-        UnixMillis(0),
-    )
-    .unwrap();
-    assert!(capacity.access.set(node.access.clone()).is_ok());
-    node.metrics.observe_capacity(&capacity);
+    let capacity = observe_listener(&node, ConnectionLimits::default());
     let unlimited = load_fields(&node);
     assert_eq!(unlimited["sender_connections"], 0);
     assert!(unlimited.get("public_connection_limit").is_none());
@@ -177,7 +308,7 @@ fn pool_observations_distinguish_missing_capacity_from_receiver_pressure() {
     let control = accept(5);
     assert_eq!(
         control.promote_role(RoleRequest::Receiver, tier),
-        Err(Refusal::PublicCeiling)
+        Err(Refusal::PublicCeiling(ConnectionRole::Receiver))
     );
     let fields = load_fields(&node);
     assert_eq!(fields["sender_connections"], 1);
@@ -192,6 +323,8 @@ fn pool_observations_distinguish_missing_capacity_from_receiver_pressure() {
     assert_eq!(fields["public_senders"], 1);
     assert_eq!(fields["public_receivers"], 3);
     assert_eq!(fields["public_connection_refusals_total"], 1);
+    assert_eq!(fields["public_sender_refusals_total"], 0);
+    assert_eq!(fields["public_receiver_refusals_total"], 1);
     assert_eq!(fields["receiver_refusals_total"], 0);
     assert_eq!(fields["attempt_rate_refusals_total"], 0);
 }

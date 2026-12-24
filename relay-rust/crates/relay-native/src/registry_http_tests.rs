@@ -2,6 +2,7 @@ use super::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::Semaphore,
 };
 
 async fn socket_pair() -> (TcpStream, TcpStream) {

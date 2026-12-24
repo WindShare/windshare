@@ -25,6 +25,7 @@ use windshare_relay_core::{
 mod admission;
 mod handover;
 mod limits;
+pub mod load;
 mod pools;
 pub use admission::{Admission, Capacity, CapacityTier, Refusal};
 pub use limits::ConnectionLimits;

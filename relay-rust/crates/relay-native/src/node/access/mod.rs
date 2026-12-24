@@ -101,6 +101,7 @@ struct State {
     blocks: BTreeMap<Issuer, Blocks>,
     revocations: BTreeMap<Issuer, RevocationState>,
     residents: BTreeMap<ShareId, residency::Resident>,
+    resident_refusals: residency::ResidentRefusals,
 }
 
 impl Default for Service {
@@ -117,6 +118,7 @@ impl Default for Service {
                 blocks: BTreeMap::new(),
                 revocations: BTreeMap::new(),
                 residents: BTreeMap::new(),
+                resident_refusals: residency::ResidentRefusals::default(),
             })),
             devices: Arc::default(),
             revocation_writer: Arc::default(),

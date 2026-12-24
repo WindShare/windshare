@@ -10,6 +10,17 @@ use windshare_relay_core::access::RegistrationDecision;
 // Leave room for other networks while accommodating many senders behind one NAT.
 const ANONYMOUS_SOURCE_DIVISOR: usize = 4;
 
+pub(super) const fn anonymous_source_limit(capacity: usize) -> usize {
+    capacity.div_ceil(ANONYMOUS_SOURCE_DIVISOR)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::node) struct ResidentRefusals {
+    pub global: u64,
+    pub principal: u64,
+    pub anonymous_source: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResidentOwner {
     Attributed(Attribution),
@@ -218,7 +229,7 @@ impl State {
     }
 
     fn admit_new_resident(
-        &self,
+        &mut self,
         share: ShareId,
         attribution: Attribution,
         source: IpAddr,
@@ -229,6 +240,7 @@ impl State {
             if self.at_resident_limit(self.policy.shares_per_principal, |id, resident| {
                 resident.attribution().principal(*id.as_bytes()) == principal
             }) {
+                self.resident_refusals.principal += 1;
                 return Err(AdmitFailure {
                     refusal: Refusal::unavailable(RefusalReason::PrincipalShareLimit),
                     source_limit: None,
@@ -237,6 +249,7 @@ impl State {
         }
         let capacity = self.share_limit(tier);
         if self.residents.len() >= capacity {
+            self.resident_refusals.global += 1;
             return Err(AdmitFailure {
                 refusal: Refusal::unavailable(RefusalReason::ResidentShareCapacity),
                 source_limit: None,
@@ -244,10 +257,11 @@ impl State {
         }
         let owner = if attribution == Attribution::Anonymous {
             let bucket = SourceBucket::from_ip(source);
-            let limit = capacity.div_ceil(ANONYMOUS_SOURCE_DIVISOR);
+            let limit = anonymous_source_limit(capacity);
             if self.at_resident_limit(limit, |_, resident| {
                 resident.owner.anonymous_bucket() == Some(bucket)
             }) {
+                self.resident_refusals.anonymous_source += 1;
                 return Err(AdmitFailure {
                     refusal: Refusal::unavailable(RefusalReason::AnonymousSourceShareLimit),
                     source_limit: Some((bucket, limit)),

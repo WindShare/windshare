@@ -41,11 +41,13 @@ pub(super) struct Slot {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Usage {
-    pub(super) senders: usize,
-    pub(super) receivers: usize,
-    pub(super) controls: usize,
+pub(super) struct Pools<T> {
+    pub(super) senders: T,
+    pub(super) receivers: T,
+    pub(super) controls: T,
 }
+
+pub(super) type Usage = Pools<usize>;
 
 impl Usage {
     pub(super) fn threshold(self, pool: Pool, ceiling: usize) -> usize {
@@ -62,8 +64,8 @@ impl Usage {
     }
 }
 
-impl Index<Pool> for Usage {
-    type Output = usize;
+impl<T> Index<Pool> for Pools<T> {
+    type Output = T;
     fn index(&self, pool: Pool) -> &Self::Output {
         match pool {
             Pool::Control => &self.controls,
@@ -73,7 +75,7 @@ impl Index<Pool> for Usage {
     }
 }
 
-impl IndexMut<Pool> for Usage {
+impl<T> IndexMut<Pool> for Pools<T> {
     fn index_mut(&mut self, pool: Pool) -> &mut Self::Output {
         match pool {
             Pool::Control => &mut self.controls,

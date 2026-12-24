@@ -23,7 +23,8 @@ pub struct Snapshot {
     pub forwarding_nanoseconds: u64,
     pub completed_sessions: u64,
     pub admission_refusals: u64,
-    pub connections: Option<windshare_relay_access::usage::ConnectionLoad>,
+    pub connections: Option<crate::connection::load::ConnectionSnapshot>,
+    pub share_actor_refusals: u64,
     pub queue_refusals: u64,
     pub throughput_bytes_per_second_bounds: [u64; 6],
     pub throughput_sessions: [u64; 6],
@@ -102,6 +103,7 @@ struct Inner {
     wire_bytes: AtomicU64,
     forwarding_nanoseconds: AtomicU64,
     admission_refusals: AtomicU64,
+    share_actor_refusals: AtomicU64,
     queue_refusals: AtomicU64,
 }
 
@@ -240,6 +242,10 @@ impl Metrics {
         self.0.admission_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn share_actor_refused(&self) {
+        self.0.share_actor_refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn queue_refused(&self) {
         self.0.queue_refusals.fetch_add(1, Ordering::Relaxed);
     }
@@ -260,6 +266,7 @@ impl Metrics {
             forwarding_nanoseconds: self.0.forwarding_nanoseconds.load(Ordering::Relaxed),
             completed_sessions: state.completed_sessions,
             admission_refusals: self.0.admission_refusals.load(Ordering::Relaxed),
+            share_actor_refusals: self.0.share_actor_refusals.load(Ordering::Relaxed),
             queue_refusals: self.0.queue_refusals.load(Ordering::Relaxed),
             throughput_bytes_per_second_bounds: THROUGHPUT_BOUNDS,
             throughput_sessions: state.throughput_sessions,

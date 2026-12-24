@@ -1,6 +1,6 @@
 use crate::{
     actor::{ActorStartup, Attachments, Event},
-    config::{CONNECTION_ATTEMPTS, Endpoint, MAILBOX_CAPACITY, MAX_HTTP_REQUESTS},
+    config::{CONNECTION_ATTEMPTS, Endpoint, MAILBOX_CAPACITY},
     connection::{Capacity, CapacityTier, ConnectionLimits},
     environment::{Environment, NativeEnvironment, incarnation},
     generation::{Generation, Recovery, Releases},
@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, mpsc, watch},
+    sync::{mpsc, watch},
     task::{AbortHandle, JoinSet},
 };
 use windshare_relay_core::{identifiers::ShareId, lifecycle::ConnectionRef, share::Identity};
@@ -127,6 +127,7 @@ impl Registry {
         // must still process RESUME and STOP after a shrink. A retained STOP
         // receipt alone cannot grant this exception.
         if actors.len() >= limit && !self.store.has_resident(share) {
+            self.node.metrics.share_actor_refused();
             tracing::debug!(
                 event = "share_actor_capacity_reached",
                 ?share,
@@ -293,7 +294,7 @@ impl Server {
             self.registry.endpoint.clone(),
             self.origins,
             self.sources,
-            slots,
+            Arc::clone(&slots),
             self.registry.environment.clone(),
         )
         .with_node(node.clone());
@@ -306,7 +307,6 @@ impl Server {
             &self.registry.store,
         );
         tokio::pin!(gossip);
-        let http_requests = Arc::new(Semaphore::new(MAX_HTTP_REQUESTS));
         let mut tasks = JoinSet::new();
         let (stop_connections, stopping) = watch::channel(false);
         let retention = self
@@ -344,7 +344,7 @@ impl Server {
                 }
                 accepted = listener.accept() => {
                     let (stream, peer) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
-                    let http_permit = match Arc::clone(&http_requests).try_acquire_owned() {
+                    let http_permit = match slots.try_http() {
                         Ok(permit) => permit,
                         Err(error) => {
                             tracing::warn!(event = "http_connection_refused", %peer, %error);

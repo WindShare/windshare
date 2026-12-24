@@ -1,10 +1,44 @@
 use super::{Key, PendingUsage, Reporter, backoff::AuthorityError, status::Rotation};
-use crate::storage::node_control::{NextUsageBatch, USAGE_SEQUENCE_CONFLICT_REASON};
+use crate::{
+    connection::load::{ConnectionSnapshot, PoolSnapshot},
+    storage::node_control::{NextUsageBatch, USAGE_SEQUENCE_CONFLICT_REASON},
+};
 use anyhow::Result;
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 use windshare_relay_access::usage::{
-    Batch, Load, ReportBody, ReportResult, SyncWatermarks, UsageRecord,
+    Batch, ConnectionLoad, Load, PoolLoad, PublicConnectionLoad, ReportBody, ReportResult,
+    SyncWatermarks, UsageRecord,
 };
+
+impl From<PoolSnapshot> for PoolLoad {
+    fn from(pool: PoolSnapshot) -> Self {
+        Self {
+            in_use: pool.in_use,
+            limit: pool.global.limit,
+            standard_limit: pool.global.standard_limit,
+            anonymous_limit: pool.global.anonymous_limit,
+            refusals: pool.refusals(),
+        }
+    }
+}
+
+impl From<ConnectionSnapshot> for ConnectionLoad {
+    fn from(snapshot: ConnectionSnapshot) -> Self {
+        Self {
+            senders: snapshot.senders.into(),
+            receivers: snapshot.receivers.into(),
+            controls: snapshot.controls.into(),
+            attempt_rate_refusals: Some(snapshot.attempt_rate_refusals),
+            public: snapshot.public.map(|public| PublicConnectionLoad {
+                senders: public.senders,
+                receivers: public.receivers,
+                limit: public.limit,
+                sender_limit: public.sender_limit,
+                refusals: public.refusals(),
+            }),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FlushMode {
@@ -76,7 +110,7 @@ impl Reporter {
                     wire_bytes: load.wire_bytes,
                     forwarded_bytes: load.forwarded_bytes,
                     admission_refusals: load.admission_refusals,
-                    connections: load.connections.map(Box::new),
+                    connections: load.connections.map(|snapshot| Box::new(snapshot.into())),
                 },
             },
         })

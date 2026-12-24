@@ -119,7 +119,11 @@ fn saturation_is_independent_in_both_directions_and_per_source() {
         ),
         (2, 2, 1)
     );
-    assert_eq!((usage.senders.refusals, usage.receivers.refusals), (2, 2));
+    for pool in [usage.senders, usage.receivers] {
+        assert_eq!((pool.global.refusals, pool.source.refusals), (1, 1));
+    }
+    let report = windshare_relay_access::usage::ConnectionLoad::from(usage);
+    assert_eq!((report.senders.refusals, report.receivers.refusals), (2, 2));
     assert!(usage.public.is_none());
     drop(sender);
     let replacement = open(&cap, LOCAL, share, 10, Some(fresh(&reg))).unwrap();
@@ -157,14 +161,14 @@ fn public_ceiling_reserves_joins_without_distorting_pool_thresholds() {
         .collect();
     assert!(matches!(
         open(&cap, LOCAL, share, 49, Some(fresh(&reg))),
-        Err(Refusal::PublicCeiling)
+        Err(Refusal::PublicCeiling(ConnectionRole::Sender))
     ));
     held.extend(
         (50..66).map(|id| open(&cap, LOCAL, share, id, Some(RoleRequest::Receiver)).unwrap()),
     );
     assert!(matches!(
         open(&cap, LOCAL, share, 66, Some(RoleRequest::Receiver)),
-        Err(Refusal::PublicCeiling)
+        Err(Refusal::PublicCeiling(ConnectionRole::Receiver))
     ));
     let owner = cap
         .accept(
@@ -181,18 +185,21 @@ fn public_ceiling_reserves_joins_without_distorting_pool_thresholds() {
     let snapshot = cap.snapshot();
     // Pool thresholds reflect static node pool capacity even when owner traffic
     // and a public contribution ceiling are both active.
-    assert_eq!(snapshot.senders.standard_limit, 448);
-    assert_eq!(snapshot.receivers.standard_limit, 224);
-    assert_eq!(snapshot.senders.refusals, 0);
-    assert_eq!(snapshot.receivers.refusals, 0);
+    assert_eq!(snapshot.senders.global.standard_limit, 448);
+    assert_eq!(snapshot.receivers.global.standard_limit, 224);
+    assert_eq!(snapshot.senders.refusals(), 0);
+    assert_eq!(snapshot.receivers.refusals(), 0);
     let public = snapshot.public.expect("configured public ceiling");
+    assert_eq!((public.sender_refusals, public.receiver_refusals), (1, 1));
+    let report = windshare_relay_access::usage::ConnectionLoad::from(snapshot);
+    assert_eq!(report.public.unwrap().refusals, 2);
     assert_eq!(
         (
             public.senders,
             public.receivers,
             public.limit,
             public.sender_limit,
-            public.refusals
+            public.refusals()
         ),
         (48, 16, 64, 48, 2)
     );
@@ -362,23 +369,24 @@ fn public_ceiling_handover_preserves_reserved_receiver_slots_and_bounds_overlaps
         })
         .collect();
     assert_eq!(cap.snapshot().public.unwrap().senders, 48);
+    assert_eq!(cap.snapshot().public.unwrap().refusals(), 0);
     assert_eq!(cap.state.lock().unwrap().senders.public_overlaps(), 6);
     let (seventh_share, seventh_reg) = variants[6];
     assert!(matches!(
         open(&cap, OTHER, seventh_share, 107, Some(resume(&seventh_reg))),
-        Err(Refusal::PublicCeiling)
+        Err(Refusal::PublicCeiling(ConnectionRole::Sender))
     ));
     let (extra_share, extra_reg) = registration_variant(&base, 99);
     assert!(matches!(
         open(&cap, LOCAL, extra_share, 108, Some(fresh(&extra_reg))),
-        Err(Refusal::PublicCeiling)
+        Err(Refusal::PublicCeiling(ConnectionRole::Sender))
     ));
     let receivers: Vec<_> = (200..216)
         .map(|id| open(&cap, LOCAL, variants[0].0, id, Some(RoleRequest::Receiver)).unwrap())
         .collect();
     assert!(matches!(
         open(&cap, LOCAL, variants[0].0, 216, Some(RoleRequest::Receiver)),
-        Err(Refusal::PublicCeiling)
+        Err(Refusal::PublicCeiling(ConnectionRole::Receiver))
     ));
     assert_eq!(
         (originals.len(), overlaps.len(), receivers.len()),
@@ -511,7 +519,7 @@ fn mismatched_route_share_and_unrelated_registrations_cannot_poison_handover() {
         Err(Refusal::ShareMismatch)
     );
     assert_eq!(cap.snapshot().senders.in_use, 1);
-    assert_eq!(cap.snapshot().senders.refusals, 0);
+    assert_eq!(cap.snapshot().senders.refusals(), 0);
     assert_eq!(cap.snapshot().controls.in_use, 1);
     drop(misrouted);
 
@@ -574,8 +582,10 @@ fn attempt_rate_refusals_do_not_increment_control_pool_refusals() {
         Some(Refusal::AttemptRate)
     );
     let snapshot = cap.snapshot();
-    assert_eq!(snapshot.controls.refusals, 0);
-    assert_eq!(snapshot.attempt_rate_refusals, Some(1));
+    assert_eq!(snapshot.controls.refusals(), 0);
+    assert_eq!(snapshot.attempt_rate_refusals, 1);
+    let report = windshare_relay_access::usage::ConnectionLoad::from(snapshot);
+    assert_eq!(report.attempt_rate_refusals, Some(1));
     drop(first);
 }
 
@@ -592,53 +602,22 @@ fn metrics_observe_listener_lifetime_and_priority_reserves() {
     let snapshot = metrics.snapshot().connections.unwrap();
     assert_eq!(
         (
-            snapshot.senders.standard_limit,
-            snapshot.receivers.standard_limit,
-            snapshot.controls.standard_limit
+            snapshot.senders.global.standard_limit,
+            snapshot.receivers.global.standard_limit,
+            snapshot.controls.global.standard_limit
         ),
         (448, 224, 28)
     );
     assert_eq!(
         (
-            snapshot.senders.anonymous_limit,
-            snapshot.receivers.anonymous_limit,
-            snapshot.controls.anonymous_limit
+            snapshot.senders.global.anonymous_limit,
+            snapshot.receivers.global.anonymous_limit,
+            snapshot.controls.global.anonymous_limit
         ),
         (384, 192, 24)
     );
-    assert_eq!(snapshot.attempt_rate_refusals, Some(0));
+    assert_eq!(snapshot.attempt_rate_refusals, 0);
     assert!(snapshot.public.is_none());
     drop(cap);
     assert!(metrics.snapshot().connections.is_none());
-}
-
-#[test]
-fn refusal_counts_classify_every_refusal_variant_independently() {
-    let mut counts = RefusalCounts::default();
-    for reason in [
-        Refusal::Global(Pool::Sender),
-        Refusal::Source(Pool::Sender),
-        Refusal::Global(Pool::Receiver),
-        Refusal::Source(Pool::Receiver),
-        Refusal::Global(Pool::Control),
-        Refusal::Source(Pool::Control),
-        Refusal::AttemptRate,
-        Refusal::PublicCeiling,
-        Refusal::ShareMismatch,
-    ] {
-        counts.record(reason);
-    }
-    assert_eq!(
-        counts,
-        RefusalCounts {
-            senders: 2,
-            receivers: 2,
-            controls: 2,
-            attempt_rate: 1,
-            public: 1,
-        }
-    );
-    assert_eq!(counts.for_pool(Pool::Sender), 2);
-    assert_eq!(counts.for_pool(Pool::Receiver), 2);
-    assert_eq!(counts.for_pool(Pool::Control), 2);
 }

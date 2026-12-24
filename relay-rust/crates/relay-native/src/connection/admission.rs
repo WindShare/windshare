@@ -2,19 +2,24 @@
 use super::{
     ConnectionLimits,
     handover::{HandoverBudget, HandoverScope, SenderLease, Senders},
-    pools::{Pool, Slot, Usage, public_sender_limit},
+    load::{ConnectionSnapshot, HttpSnapshot, RefusalCounts},
+    pools::{Pool, Slot, Usage},
 };
-use crate::node::access::Bearer;
+use crate::{config::MAX_HTTP_REQUESTS, node::access::Bearer};
 use anyhow::{Result, anyhow};
 use std::{
     collections::BTreeMap,
     fmt,
     net::IpAddr,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use windshare_relay_access::usage::{ConnectionLoad, PoolLoad, PublicConnectionLoad};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use windshare_relay_core::{
     clock::UnixMillis,
+    handshake::ConnectionRole,
     identifiers::ShareId,
     lifecycle::ConnectionRef,
     registration::RegistrationMode,
@@ -55,6 +60,8 @@ const fn attempt_reserve(burst: u32, tier: CapacityTier) -> u32 {
 
 pub struct Capacity {
     limits: ConnectionLimits,
+    http: Arc<Semaphore>,
+    http_refusals: AtomicU64,
     pub(crate) access: OnceLock<crate::node::access::Service>,
     state: Mutex<State>,
 }
@@ -68,44 +75,11 @@ struct State {
     attempts: AttemptLimiter,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RefusalCounts {
-    senders: u64,
-    receivers: u64,
-    controls: u64,
-    attempt_rate: u64,
-    public: u64,
-}
-
-impl RefusalCounts {
-    const fn record(&mut self, reason: Refusal) {
-        match reason {
-            Refusal::Global(Pool::Sender) | Refusal::Source(Pool::Sender) => self.senders += 1,
-            Refusal::Global(Pool::Receiver) | Refusal::Source(Pool::Receiver) => {
-                self.receivers += 1;
-            }
-            Refusal::Global(Pool::Control) | Refusal::Source(Pool::Control) => self.controls += 1,
-            Refusal::AttemptRate => self.attempt_rate += 1,
-            Refusal::PublicCeiling => self.public += 1,
-            // ShareMismatch is a defensive wiring invariant failure, not a capacity refusal.
-            Refusal::ShareMismatch => {}
-        }
-    }
-
-    const fn for_pool(self, pool: Pool) -> u64 {
-        match pool {
-            Pool::Control => self.controls,
-            Pool::Sender => self.senders,
-            Pool::Receiver => self.receivers,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     Global(Pool),
     Source(Pool),
-    PublicCeiling,
+    PublicCeiling(ConnectionRole),
     AttemptRate,
     ShareMismatch,
 }
@@ -119,7 +93,7 @@ impl fmt::Display for Refusal {
             Self::Source(Pool::Sender) => "source_sender_capacity",
             Self::Global(Pool::Receiver) => "global_receiver_capacity",
             Self::Source(Pool::Receiver) => "source_receiver_capacity",
-            Self::PublicCeiling => "public_connection_limit",
+            Self::PublicCeiling(_) => "public_connection_limit",
             Self::AttemptRate => "connection_attempt_rate",
             Self::ShareMismatch => "share_mismatch",
         })
@@ -148,6 +122,8 @@ impl Capacity {
         limits.validate()?;
         Ok(Arc::new(Self {
             limits,
+            http: Arc::new(Semaphore::new(MAX_HTTP_REQUESTS)),
+            http_refusals: AtomicU64::new(0),
             access: OnceLock::new(),
             state: Mutex::new(State {
                 public: Usage::default(),
@@ -167,34 +143,29 @@ impl Capacity {
             .map_or(usize::MAX, crate::node::access::Service::public_connections)
     }
 
-    pub(crate) fn snapshot(&self) -> ConnectionLoad {
+    pub(crate) fn try_http(&self) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        Arc::clone(&self.http)
+            .try_acquire_owned()
+            .inspect_err(|error| {
+                if matches!(error, TryAcquireError::NoPermits) {
+                    self.http_refusals.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+    }
+
+    pub(crate) fn snapshot(&self) -> ConnectionSnapshot {
         // Read the node policy ceiling before locking state to avoid nesting RwLock inside Mutex.
         let public_limit = self.public_limit();
-        let state = self.state.lock().expect("admission lock");
-        let load = |pool: Pool| {
-            let (limit, _) = pool.limits(self.limits);
-            PoolLoad {
-                in_use: state.total[pool] as u64,
-                limit: limit as u64,
-                standard_limit: admission_limit(limit, CapacityTier::Standard) as u64,
-                anonymous_limit: admission_limit(limit, CapacityTier::Anonymous) as u64,
-                refusals: state.refusals.for_pool(pool),
-            }
+        let (total, public, refusals) = {
+            let state = self.state.lock().expect("admission lock");
+            (state.total, state.public, state.refusals)
         };
-        let public = (public_limit < usize::MAX).then(|| PublicConnectionLoad {
-            senders: state.public.senders as u64,
-            receivers: state.public.receivers as u64,
-            limit: public_limit as u64,
-            sender_limit: public_sender_limit(public_limit) as u64,
-            refusals: state.refusals.public,
-        });
-        ConnectionLoad {
-            senders: load(Pool::Sender),
-            receivers: load(Pool::Receiver),
-            controls: load(Pool::Control),
-            attempt_rate_refusals: Some(state.refusals.attempt_rate),
-            public,
-        }
+        let http = HttpSnapshot {
+            in_use: MAX_HTTP_REQUESTS - self.http.available_permits(),
+            limit: MAX_HTTP_REQUESTS,
+            refusals: self.http_refusals.load(Ordering::Relaxed),
+        };
+        ConnectionSnapshot::new(http, self.limits, total, public_limit, public, refusals)
     }
 
     /// A capacity hint never spends a slot or an attempt. The retry must still
@@ -319,7 +290,7 @@ impl State {
         let check = if tier != CapacityTier::Owner
             && self.public[pool] >= self.public.threshold(pool, public_limit)
         {
-            Err(Refusal::PublicCeiling)
+            Err(Refusal::PublicCeiling(request.role()))
         } else if self.total[pool] >= admission_limit(global_limit, tier) {
             Err(Refusal::Global(pool))
         } else if local[pool] >= source_cap {

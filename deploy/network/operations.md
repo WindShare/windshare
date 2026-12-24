@@ -53,18 +53,29 @@ records. Private keys and API credentials stay outside the checkout.
 
 For subsequent binary changes use the [host installer](#official-node-upgrades).
 
-Each minute, `node_load_summary` samples capacity and activity separately.
+Each minute, `node_load_summary` samples capacity and activity. Compare changes in
+`*_refusals_total` within one process. Each refusal records the deciding limit.
+Retries are separate attempts. Successful handovers do not count. The broader
+`admission_refusals_total` overlaps these counters and must not be added to them.
 
 - `resident_shares` counts each share once, including reservations, Grace and recovery.
   Compare this total to `resident_limit`, `resident_standard_limit` or
   `resident_anonymous_limit` for the incoming tier. Existing shares can exceed a reduced limit.
   `resident_public` sums account, anonymous and non-owner credential shares.
-  Adding `resident_owner` gives the total under current policy.
-- Compare sender, receiver and control connections to their tier limits.
-  Pool refusal counters include per-source refusals. With a public ceiling,
-  compare `public_senders` to `public_sender_threshold`, which falls below
-  `public_sender_limit` when public receivers exceed their reserve.
-  Missing pool fields mean no listener observation. Public fields require a finite ceiling.
+  `share_actor_refusals_total` counts denials when the actor table reaches its tier
+  limit, even if some actors are transient. Registration separates
+  `resident_global_refusals_total` from principal and anonymous source quotas
+  (IPv4 address or IPv6 /64).
+- Sender, receiver and control pools each report a global and a per-IP tier limit.
+  For example, compare `control_anonymous_limit` with `control_source_anonymous_limit`.
+  Each pool total sums `*_global_refusals_total` and `*_source_refusals_total`.
+  `http_request_refusals_total` measures HTTP concurrency rejections before upgrade.
+  `attempt_rate_refusals_total` tracks bursts. Missing pool fields mean no listener observation.
+- With a finite public ceiling, `public_sender_refusals_total` and
+  `public_receiver_refusals_total` count refusals before the role pool checks.
+  `public_sender_threshold` falls below `public_sender_limit` as receivers exceed
+  their reserve. Check for sustained sender or resident pressure before considering
+  idle eviction. HTTP, control, rate or single-source spikes alone cannot justify it.
 
 Idle counts cover published registrations with no confirmed receiver.
 First and repeat activations count transitions from

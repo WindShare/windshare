@@ -125,11 +125,13 @@ async fn reload_changes_new_admission_without_evicting_existing_sockets() {
         repeated.generation.identity()
     );
     assert!(registry.attach(other, Standard).is_err());
+    assert_eq!(registry.node.snapshot().share_actor_refusals, 1);
     registry
         .node
         .update(settings(2), crate::node::now())
         .unwrap();
     let _new = registry.attach(other, Standard).unwrap();
+    assert_eq!(registry.node.snapshot().share_actor_refusals, 1);
     registry.shutdown().await.unwrap();
     drop(registry);
 }

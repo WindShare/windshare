@@ -147,6 +147,8 @@ fn global_handover_overlaps_preserve_priority_reserves_and_tier_overlap_caps() {
         assert_eq!(cap.snapshot().senders.in_use, formal_total);
         assert_eq!(cap.state.lock().unwrap().senders.overlaps(), overlap_total);
     }
+    let senders = cap.snapshot().senders;
+    assert_eq!((senders.global.refusals, senders.source.refusals), (6, 0));
 
     drop(held);
     assert_clean(&cap);
@@ -193,6 +195,8 @@ fn per_source_handover_overlaps_preserve_priority_reserves_and_tier_caps() {
         assert_eq!(state.sources[&LOCAL].senders, expected_source);
         assert_eq!(state.senders.source_overlaps(LOCAL), expected_overlaps);
     }
+    let senders = cap.snapshot().senders;
+    assert_eq!((senders.global.refusals, senders.source.refusals), (0, 6));
 
     drop(held);
     assert_clean(&cap);
@@ -256,7 +260,7 @@ fn handover_allows_anonymous_to_standard_upgrade_and_blocks_subsequent_downgrade
                     resume(&reg_a),
                 )
                 .err(),
-                Some(Refusal::PublicCeiling)
+                Some(Refusal::PublicCeiling(ConnectionRole::Sender))
             );
         }
         drop((last, receiver));
@@ -297,7 +301,7 @@ fn handover_allows_owner_upgrade_and_rejects_owner_downgrade_across_public_ceili
         for downgrade in [CapacityTier::Anonymous, CapacityTier::Standard] {
             assert_eq!(
                 open(&cap, THIRD, share_b, 12, downgrade, resume(&reg_b)).err(),
-                Some(Refusal::PublicCeiling)
+                Some(Refusal::PublicCeiling(ConnectionRole::Sender))
             );
         }
         // Anonymous -> Owner upgrade succeeds with zero public_overlaps (only `original` is public).

@@ -184,13 +184,13 @@ fn lowering_public_ceiling_preserves_existing_and_owner_connections() {
     first.promote_role(fresh, CapacityTier::Anonymous).unwrap();
     assert!(matches!(
         open(3, CapacityTier::Anonymous),
-        Err(Refusal::PublicCeiling)
+        Err(Refusal::PublicCeiling(ConnectionRole::Sender))
     ));
     let owner = open(4, CapacityTier::Owner).unwrap();
     drop(first);
     assert!(matches!(
         open(5, CapacityTier::Anonymous),
-        Err(Refusal::PublicCeiling)
+        Err(Refusal::PublicCeiling(ConnectionRole::Sender))
     ));
     drop(second);
     assert!(open(6, CapacityTier::Anonymous).is_ok());

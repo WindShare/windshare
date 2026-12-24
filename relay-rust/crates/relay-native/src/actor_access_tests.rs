@@ -768,7 +768,7 @@ async fn draining_preserves_join_and_resume_for_an_existing_owner_share() {
         assert_eq!(load.receivers.in_use, 1);
         let public = load.public.unwrap();
         assert_eq!(
-            (public.senders, public.receivers, public.refusals),
+            (public.senders, public.receivers, public.refusals()),
             (0, 0, 0)
         );
     })

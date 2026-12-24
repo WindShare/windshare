@@ -218,7 +218,10 @@ async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
                 drop(lease);
             }
             let after = capacity.snapshot();
-            assert_eq!((after.senders.refusals, after.receivers.refusals), (0, 0));
+            assert_eq!(
+                (after.senders.refusals(), after.receivers.refusals()),
+                (0, 0)
+            );
             drop((held_sender, held_receiver));
         },
     )
@@ -264,7 +267,7 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
             .await;
             assert_eq!(*closure.borrow(), Closure::Refuse);
             assert_eq!(harness.node.snapshot().admission_refusals, 1);
-            assert_eq!(capacity.snapshot().senders.refusals, 1);
+            assert_eq!(capacity.snapshot().senders.refusals(), 1);
             drop(refused);
 
             let (stop, mut stop_writer, _) = harness
@@ -274,7 +277,7 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
             let _stop_challenge = read(&mut stop_writer).await;
             harness.send(21, fixture.bytes("joinB64")).await;
             assert_closed(&mut stop_writer).await;
-            assert_eq!(capacity.snapshot().receivers.refusals, 0);
+            assert_eq!(capacity.snapshot().receivers.refusals(), 0);
             drop((stop, held_sender));
         },
     )
@@ -463,9 +466,9 @@ async fn misbound_connection_share_aborts_at_ingress_without_admission_refusal()
                 assert_eq!(cap_snap.controls.in_use, 0);
                 assert_eq!(
                     (
-                        cap_snap.senders.refusals,
-                        cap_snap.receivers.refusals,
-                        cap_snap.controls.refusals
+                        cap_snap.senders.refusals(),
+                        cap_snap.receivers.refusals(),
+                        cap_snap.controls.refusals()
                     ),
                     (0, 0, 0)
                 );
