@@ -127,20 +127,16 @@ func deadlineField(fields diagnostics.Fields, key string, deadline time.Time) {
 }
 
 func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(string, relayset.Attempt) {
-	candidates := selection.Plan.NetworkCandidates()
-	identities := make(map[string]relayplan.Candidate, len(candidates))
-	for _, candidate := range candidates {
-		identities[candidate.URL] = candidate
-	}
+	lookup := selection.networkLookup()
 	origin := frontendOrigin(selection.Frontend)
 	var mu sync.Mutex
-	generations := make(map[string]uint64, len(identities))
+	generations := make(map[string]uint64)
 	return func(url string, attempt relayset.Attempt) {
 		var started uint64
 		var entry healthEntry
 		var change relayplan.CooldownReason
 		now := r.now()
-		if candidate, tracked := identities[url]; tracked {
+		if candidate, tracked := lookup(url); tracked {
 			identity := candidate.Identity
 			mu.Lock()
 			if attempt.State == relayset.AttemptStarted {

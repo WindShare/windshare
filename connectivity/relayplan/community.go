@@ -159,6 +159,14 @@ func (order selectionOrder) communityLess(a, b Candidate) bool {
 			return l < r
 		}
 	}
+	// A direct seed can also advertise many unmeasured peers. Preserve its
+	// chance to verify within the bounded probe budget, never its authority.
+	if !a.Verified && a.history == unmeasured {
+		left, right := slices.Contains(order.communitySeeds, a.URL), slices.Contains(order.communitySeeds, b.URL)
+		if left != right {
+			return left
+		}
+	}
 	return order.tieBreak(a, b)
 }
 

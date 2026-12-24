@@ -43,14 +43,14 @@ func TestCanaryStartsAfterEveryActiveFailsAndKeepsPendingRoutes(t *testing.T) {
 			close(standby)
 			return newEndpoint(), nil
 		}
-	}, func(event Fallback) {
+	}, &SenderStartup{ObserveFallback: func(event Fallback) {
 		// Reentering Sender proves s.mu was released before notifying observers.
 		if current := owner.Load(); current != nil {
 			_ = current.Status()
 			_ = current.Registrations()
 		}
 		fallbacks <- event
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,9 +88,9 @@ func TestCanaryCannotStartAfterPublication(t *testing.T) {
 			t.Errorf("dialed dormant relay %s", url)
 		}
 		return active, nil
-	}, func(event Fallback) {
+	}, &SenderStartup{ObserveFallback: func(event Fallback) {
 		t.Errorf("unexpected fallback after publication: %+v", event)
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +329,7 @@ func TestSubstituteUsesActiveAlternateAndNeverPromotesCanaryOrDeferred(t *testin
 		default:
 			return nil, fmt.Errorf("unexpected relay %s", url)
 		}
-	}, func(event Fallback) { fallbacks <- event })
+	}, &SenderStartup{ObserveFallback: func(event Fallback) { fallbacks <- event }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,9 +398,9 @@ func TestAuthorizationWaitPreservesActiveOfficialRoutesWithoutChurn(t *testing.T
 			t.Errorf("unexpected standby dial during authorization wait: %s", url)
 			return nil, fmt.Errorf("unexpected standby %s", url)
 		}
-	}, func(event Fallback) {
+	}, &SenderStartup{ObserveFallback: func(event Fallback) {
 		t.Errorf("unexpected fallback during authorization wait: %+v", event)
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestCooledCommunityStandbySplitsDialableFromServerRetryWave(t *testing.T) {
 		default:
 			return nil, fmt.Errorf("unexpected relay %s", url)
 		}
-	}, func(event Fallback) { fallbacks <- event })
+	}, &SenderStartup{ObserveFallback: func(event Fallback) { fallbacks <- event }})
 	if err != nil {
 		t.Fatal(err)
 	}

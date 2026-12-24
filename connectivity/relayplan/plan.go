@@ -189,8 +189,7 @@ type Policy struct {
 type Input struct {
 	Configured []string
 	Community  []Candidate
-	// Discovery origins can supplement a registration plan but may only
-	// advertise other relays. They cannot satisfy an empty-plan bootstrap.
+	// Discovery origins can advertise other relays without providing one.
 	CommunitySeeds []string
 	Directory      nodedirectory.Payload
 	SelectionSeed  string
@@ -216,11 +215,12 @@ type Decision struct {
 }
 
 type Plan struct {
-	Configured []Candidate
-	Network    []Candidate
-	Standby    []Candidate
-	Policy     Policy
-	Decision   Decision
+	Configured     []Candidate
+	Network        []Candidate
+	Standby        []Candidate
+	DiscoverySeeds []string
+	Policy         Policy
+	Decision       Decision
 }
 
 // DirectoryCandidates returns every directory-sourced candidate in startup wave
@@ -288,13 +288,17 @@ func Build(input Input) (Plan, error) {
 		}
 	}
 	order.selectNetwork(&plan, available, ready, cooled)
-	if len(input.Community) == 0 && (len(plan.Configured) > 0 || len(plan.Network) > 0) {
-		input.Community = make([]Candidate, len(input.CommunitySeeds))
-		for i, seed := range input.CommunitySeeds {
-			input.Community[i] = Candidate{Source: Community, URL: seed}
+	plan.addCommunity(input.Community, available, seen, order)
+	if len(input.Community) == 0 && len(plan.Configured)+len(plan.Network) != 0 {
+		// A lookup cannot make an otherwise empty registration plan usable.
+		for _, seed := range input.CommunitySeeds {
+			ep, err := networkendpoint.NormalizeRelay(seed)
+			if err == nil && !seen[ep.IdentityURL] {
+				seen[ep.IdentityURL] = true
+				plan.DiscoverySeeds = append(plan.DiscoverySeeds, seed)
+			}
 		}
 	}
-	plan.addCommunity(input.Community, available, seen, order)
 	return finish(plan), nil
 }
 

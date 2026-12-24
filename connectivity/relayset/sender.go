@@ -50,6 +50,7 @@ type Sender struct {
 	registrationErrors    []*RegistrationFailure
 	routes                map[string]routeRegistration
 	startup               *startupFallback
+	cancelDiscovery       context.CancelFunc
 	cancelRoute           map[string]context.CancelFunc
 	stopping              bool
 	frozen                bool
@@ -91,8 +92,17 @@ func newSender(parent context.Context, urls []string, fallback *startupFallback,
 		incoming: make(chan *relayv2.Channel, MaximumEndpoints), cleanupDone: make(chan struct{}),
 		routes: make(map[string]routeRegistration), cancelRoute: make(map[string]context.CancelFunc)}
 	set.mu.Lock()
+	var deferred string
+	if fallback != nil && fallback.discover != nil {
+		deferred = fallback.reserveDiscoverySlot()
+	}
 	for _, url := range urls {
-		set.startLocked(url, dial)
+		if url != deferred {
+			set.startLocked(url, dial)
+		}
+	}
+	if fallback != nil && fallback.discover != nil {
+		set.startDiscoveryLocked(fallback, deferred)
 	}
 	set.mu.Unlock()
 	return set, nil
@@ -159,6 +169,9 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 	if selected && err == nil {
 		if s.firstReady == "" {
 			s.firstReady = url
+			if s.cancelDiscovery != nil {
+				s.cancelDiscovery()
+			}
 		}
 	} else if selected {
 		notifyFallback = s.recordRegistrationFailureLocked(url, err)
@@ -236,6 +249,9 @@ func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.frozen = true
+	if s.cancelDiscovery != nil {
+		s.cancelDiscovery()
+	}
 	var retired bool
 	if keep != nil {
 		for url, registration := range s.routes {

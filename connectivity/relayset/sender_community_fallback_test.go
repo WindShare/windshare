@@ -109,7 +109,7 @@ func TestOfficialFallbackPreservesCommunityAndRetriesAcrossPartialWaves(t *testi
 			default:
 				return nil, errors.New("unavailable")
 			}
-		}, func(event Fallback) { events <- event })
+		}, &SenderStartup{ObserveFallback: func(event Fallback) { events <- event }})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -50,7 +50,7 @@ func (s *Sender) statusLocked() SenderStatus {
 	// A pending alternative can still publish without user action. Once a route
 	// admitted the share, its outages belong to recovery rather than startup.
 	return SenderStatus{Availability: availability, AuthorizationRequired: !availability.EverReady &&
-		blocked > 0 && blocked+availability.Terminal == availability.Total}
+		s.cancelDiscovery == nil && blocked > 0 && blocked+availability.Terminal == availability.Total}
 }
 
 func (s *Sender) setRegistration(url string, registration routeRegistration) {

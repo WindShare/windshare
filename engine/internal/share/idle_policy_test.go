@@ -51,8 +51,10 @@ func TestIdleExpiryIndependentOfDiscoveryAndBlockedByActiveReads(t *testing.T) {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Hour - time.Second)
-		if !access.BeginRequest() || !access.BeginRequest() {
-			t.Fatal("early expiry")
+		for range 2 {
+			if !access.BeginRequest() {
+				t.Fatal("early expiry")
+			}
 		}
 		access.EndRequest()
 		time.Sleep(4 * time.Hour)

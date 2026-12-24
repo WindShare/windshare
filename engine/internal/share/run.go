@@ -143,9 +143,9 @@ func (s *activeShare) run(ctx, resourceContext context.Context, request Request)
 		return task.FailureUsage, errors.Join(ErrConfiguration, err)
 	}
 	urls = urls[:len(request.Relays)]
-	candidates := make(map[string]relayprofile.Registration, len(all))
+	candidates := startupRegistrations{planned: make(map[string]relayprofile.Registration, len(all)), discovery: request.Discovery}
 	for _, candidate := range all {
-		candidates[candidate.PublicURL] = candidate
+		candidates.planned[candidate.PublicURL] = candidate
 	}
 	config := liveshare.SenderConfig{
 		Source: o.sourceFactory(request.Source), Relays: urls, ChunkSize: request.ChunkSize,
@@ -168,7 +168,7 @@ func (s *activeShare) run(ctx, resourceContext context.Context, request Request)
 		return task.FailureLocal, err
 	}
 	s.relays, err = d.Relays(resourceContext, urls, func(ctx context.Context, url string) (relayset.SenderEndpoint, error) {
-		candidate, ok := candidates[url]
+		candidate, ok := candidates.lookup(url)
 		if !ok {
 			return nil, ErrConfiguration
 		}
@@ -227,7 +227,7 @@ func (s *activeShare) run(ctx, resourceContext context.Context, request Request)
 	return s.serve(ctx, resourceContext, request, urls, candidates)
 }
 
-func (s *activeShare) serve(ctx, resourceContext context.Context, request Request, initial []string, candidates map[string]relayprofile.Registration) (task.FailureClass, error) {
+func (s *activeShare) serve(ctx, resourceContext context.Context, request Request, initial []string, candidates startupRegistrations) (task.FailureClass, error) {
 	d, o := s.dependencies, s.observations
 	endpoint, err := v2.NormalizeRelayEndpoint(s.relays.ReadyRelayURL())
 	if err != nil {
@@ -318,16 +318,16 @@ func ineligibleShareRoutes(candidates map[string]relayprofile.Registration) map[
 	return ineligible
 }
 
-func (s *activeShare) freezePublishedRegistrations(initial []string, candidates map[string]relayprofile.Registration) relayset.SenderRegistrations {
+func (s *activeShare) freezePublishedRegistrations(initial []string, candidates startupRegistrations) relayset.SenderRegistrations {
 	if source, ok := s.relays.(interface {
 		FreezeRegistrations(keep func(string) bool) relayset.SenderRegistrations
 	}); ok {
 		// Evaluate account/directory eligibility outside Sender.mu so the keep
 		// predicate stays strictly leaf-level and non-blocking under Sender.mu.
-		ineligible := ineligibleShareRoutes(candidates)
+		ineligible := ineligibleShareRoutes(candidates.planned)
 		var retiredUnverified, retiredIneligible []string
 		registrations := source.FreezeRegistrations(func(url string) bool {
-			candidate, ok := candidates[url]
+			candidate, ok := candidates.lookup(url)
 			if !ok {
 				retiredUnverified = append(retiredUnverified, url)
 				return false

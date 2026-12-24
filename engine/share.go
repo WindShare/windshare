@@ -100,7 +100,7 @@ func (engine *Engine) StartShare(ctx context.Context, request ShareRequest) (*Sh
 		return nil, err
 	}
 	controller := share.NewController()
-	execution := share.Request{IdlePolicy: request.IdlePolicy, Network: selection.Plan.NetworkCandidates(), Attribution: selection.Attribution,
+	execution := share.Request{IdlePolicy: request.IdlePolicy, Network: selection.Plan.NetworkCandidates(), Discovery: selection.Discovery, Attribution: selection.Attribution,
 		Source: request.Source, Relays: selection.Relays, Standby: selection.Standby, ChunkSize: request.ChunkSize, Diagnostics: request.Diagnostics}
 	admissions := relayset.NewNetworkAdmissions(selection.Plan, engine.config.Clock, engine.network.ServerRetryAt)
 	injected := engine.config.Share
@@ -139,15 +139,7 @@ func (engine *Engine) StartShare(ctx context.Context, request ShareRequest) (*Sh
 			})
 		}
 		if injected.Relays == nil {
-			var observeFallback func(relayset.Fallback)
-			if control.Diagnostics.Enabled() {
-				observeFallback = func(value relayset.Fallback) {
-					if control.Diagnostics.Enabled() {
-						control.Diagnostics.Emit(networkruntime.FallbackRecord(value))
-					}
-				}
-			}
-			dependencies.Relays = share.PlannedRelays(selection.Plan, observeFallback)
+			dependencies.Relays = share.PlannedRelays(selection.Plan, selection.SenderStartup(admissions, control.Diagnostics))
 		}
 		dependencies.Control = control
 		if engine.config.Network != nil {

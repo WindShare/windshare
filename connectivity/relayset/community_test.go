@@ -352,7 +352,7 @@ func TestCommunityAuthBypassRotatesAcrossFailedStandbys(t *testing.T) {
 		default:
 			return nil, fmt.Errorf("unexpected relay %s", url)
 		}
-	}, func(event Fallback) { fallbacks <- event })
+	}, &SenderStartup{ObserveFallback: func(event Fallback) { fallbacks <- event }})
 	if err != nil {
 		t.Fatal(err)
 	}

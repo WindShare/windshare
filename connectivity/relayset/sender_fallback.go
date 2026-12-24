@@ -13,6 +13,7 @@ const (
 	FallbackReasonZoneSubstitute   FallbackReason = "zone_substitute"
 	FallbackReasonWaveFallback     FallbackReason = "wave_fallback"
 	FallbackReasonOfficialAuthWait FallbackReason = "official_auth_wait"
+	FallbackReasonDiscovery        FallbackReason = "community_discovery"
 )
 
 // Fallback records a pre-publication transition to the next eligible routes.
@@ -33,9 +34,18 @@ type startupFallback struct {
 	limit                  int
 	dial                   SenderFactory
 	observe                func(Fallback)
+	discover               func(context.Context) (relayplan.Candidate, bool)
 }
 
-func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFactory, observeFallback func(Fallback)) (*Sender, error) {
+type SenderStartup struct {
+	DiscoverCommunity func(context.Context) (relayplan.Candidate, bool)
+	ObserveFallback   func(Fallback)
+}
+
+func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFactory, startup *SenderStartup) (*Sender, error) {
+	if startup == nil {
+		startup = &SenderStartup{}
+	}
 	urls := make([]string, 0, len(plan.Configured)+len(plan.Network))
 	for _, c := range plan.Configured {
 		urls = append(urls, c.URL)
@@ -45,11 +55,11 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 		active = append(active, c.URL)
 	}
 	urls = append(urls, active...)
-	if len(plan.Standby) == 0 {
+	if len(plan.Standby) == 0 && startup.DiscoverCommunity == nil {
 		return NewSender(ctx, urls, dial)
 	}
 	limit := min(relayplan.MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured))
-	if len(active) == 0 || len(active) > limit {
+	if limit == 0 || len(active) == 0 && len(plan.Standby) != 0 || len(active) > limit {
 		return nil, ErrConfig
 	}
 	fallback := &startupFallback{
@@ -58,7 +68,8 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 		pendingInitialAttempts: make(map[string]struct{}, len(active)),
 		routes:                 make(map[string]relayplan.Candidate),
 		dial:                   dial,
-		observe:                observeFallback,
+		observe:                startup.ObserveFallback,
+		discover:               startup.DiscoverCommunity,
 	}
 	for _, c := range plan.NetworkCandidates() {
 		fallback.routes[c.URL] = c
@@ -76,7 +87,9 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 		wave = append(wave, c.URL)
 		previous = c
 	}
-	fallback.standbyWaves = append(fallback.standbyWaves, wave)
+	if len(wave) > 0 {
+		fallback.standbyWaves = append(fallback.standbyWaves, wave)
+	}
 	for _, group := range fallback.standbyWaves {
 		if len(group) > limit {
 			return nil, ErrConfig
@@ -119,7 +132,7 @@ func (s *Sender) fallbackAfterFailureLocked(url string, allowZoneSubstitute bool
 		}
 	}
 	added := f.takeNextWave(url, s.routes)
-	if len(f.standbyWaves) == 0 {
+	if len(f.standbyWaves) == 0 && s.cancelDiscovery == nil {
 		s.startup = nil
 	}
 	if len(added) == 0 {
@@ -192,7 +205,7 @@ func (s *Sender) startWaveLocked(f *startupFallback, added []string) {
 	for _, standby := range added {
 		s.startLocked(standby, f.dial)
 	}
-	if len(f.standbyWaves) > 0 {
+	if len(f.standbyWaves) > 0 || s.cancelDiscovery != nil {
 		var retained []string
 		for _, url := range f.active {
 			if _, ok := s.routes[url]; ok {

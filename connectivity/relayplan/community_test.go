@@ -15,22 +15,37 @@ func TestCommunitySeedsOnlySupplementSelectedRegistrations(t *testing.T) {
 	node := planNode(0, "global")
 	in := Input{Directory: nodedirectory.Payload{Nodes: []nodedirectory.Node{node}}, CommunitySeeds: []string{node.Relay, seed}}
 	in.Policy.Admit = func(nodedirectory.Node) bool { return false }
-	if p := selected(t, in); len(p.NetworkCandidates()) != 0 {
+	if p := selected(t, in); len(p.NetworkCandidates()) != 0 || len(p.DiscoverySeeds) != 0 {
 		t.Fatalf("filtered directory must still bootstrap: %+v", p)
 	}
 	in.Configured = []string{"https://own.example"}
-	if p := selected(t, in); len(p.Network) != 1 || p.Network[0].URL != seed || p.Network[0].Verified {
-		t.Fatalf("expected only a provisional supplement alongside configured registration: %+v", p)
+	if p := selected(t, in); len(p.Network) != 0 || !slices.Equal(p.DiscoverySeeds, []string{seed}) {
+		t.Fatalf("only independent discovery origins may supplement configured registration: %+v", p)
 	}
 	in.Policy.ConfiguredOnly = true
-	if p := selected(t, in); len(p.NetworkCandidates()) != 0 {
+	if p := selected(t, in); len(p.NetworkCandidates()) != 0 || len(p.DiscoverySeeds) != 0 {
 		t.Fatalf("configured-only plan included discovery: %+v", p)
 	}
 	in.Policy = Policy{}
 	in.Configured = nil
 	in.Community = []Candidate{{Source: Community, URL: "https://peer.example"}}
-	if p := selected(t, in); len(p.NetworkCandidates()) != 2 || p.Network[1].URL != in.Community[0].URL {
+	if p := selected(t, in); len(p.DiscoverySeeds) != 0 || len(p.NetworkCandidates()) != 2 || p.Network[1].URL != in.Community[0].URL {
 		t.Fatalf("known peers should supersede seeds: %+v", p)
+	}
+}
+
+func TestColdReferralSampleKeepsDirectSeedWithinVerificationBudget(t *testing.T) {
+	const seed = "https://z.example"
+	in := Input{CommunitySeeds: []string{seed}}
+	for _, url := range []string{"https://a.example", "https://b.example", "https://c.example", seed} {
+		in.Community = append(in.Community, Candidate{Source: Community, URL: url})
+	}
+	if plan := selected(t, in); plan.Network[0].URL != seed || plan.Network[0].Verified {
+		t.Fatalf("direct relay excluded or trusted before verification: %+v", plan)
+	}
+	in.Community[0].Verified = true
+	if plan := selected(t, in); !plan.Network[0].Verified {
+		t.Fatalf("direct seed outranked an already verified peer: %+v", plan)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -138,6 +139,61 @@ func (e *deferredRelayEndpoint) admit() {
 
 func (*deferredRelayEndpoint) CompleteObservations() relayv2.LifecycleObservationCompletion {
 	return relayv2.LifecycleObservationCompletion{}
+}
+
+func TestColdDiscoveryUsesActualPublishedRouteForIdlePolicy(t *testing.T) {
+	const own, peer = "https://own.example", "https://peer.example"
+	for _, winner := range []string{own, peer} {
+		t.Run(winner, func(t *testing.T) {
+			started := make(chan struct{})
+			route := &relayprofile.CommunityRoute{Client: &http.Client{}, Origin: "https://front.example", Check: func(context.Context) error { return nil }}
+			route.Ready.Store(true)
+			discovery := &community.Startup{Lookup: func(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
+				close(started)
+				if winner == own {
+					<-ctx.Done()
+				}
+				return relayplan.Candidate{URL: peer, Source: relayplan.Community, Verified: true}, relayprofile.Registration{PublicURL: peer, Community: route}
+			}}
+			d := nativeDependencies(t)
+			d.PollNetwork = func(ctx context.Context, _ func()) { <-ctx.Done() }
+			plan := relayplan.Plan{Configured: []relayplan.Candidate{{URL: own, Source: relayplan.Configured}}}
+			d.Relays = PlannedRelays(plan, &relayset.SenderStartup{DiscoverCommunity: discovery.Resolve})
+			d.Relay = func(cfg relayset.SenderLifecycleConfig) (Relay, error) {
+				<-started
+				if cfg.Candidate.PublicURL != winner {
+					return nil, errors.New("unavailable")
+				}
+				if winner == peer && (cfg.HTTPClient != route.Client || cfg.Origin != route.Origin || cfg.Candidate.Authorization != nil) {
+					t.Error("community registration lost its dial policy")
+				}
+				return &readyEndpoint{testRelays: &testRelays{step: func(string) {}, stopped: make(chan struct{})}}, nil
+			}
+			ctx, stop := context.WithCancelCause(t.Context())
+			defer stop(task.ErrShareStopped)
+			request := Request{Source: nativeSource([]string{t.TempDir()}), IdlePolicy: DesktopIdlePolicy(),
+				Relays: []relayprofile.Registration{{PublicURL: own}}, Discovery: discovery}
+			done := make(chan task.Completion[Result], 1)
+			go func() { done <- Run(ctx, request, d) }()
+			wait, cancel := context.WithTimeout(ctx, testWaitTimeout)
+			defer cancel()
+			ready, err := d.Controller.Ready(wait)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := desktopConfiguredTimeout
+			if winner == peer {
+				want = publicTimeout
+			}
+			if got := d.Controller.IdleStatus(); got.Timeout != want || !slices.Contains(ready.Registrations.Admitted, winner) {
+				t.Fatalf("idle=%+v registrations=%+v", got, ready.Registrations)
+			}
+			stop(task.ErrShareStopped)
+			if result := awaitResult(t, done); result.Err != nil {
+				t.Fatal(result.Err)
+			}
+		})
+	}
 }
 
 func TestSharePublicationRetiresUnverifiedCommunityRouteBeforeRegistration(t *testing.T) {

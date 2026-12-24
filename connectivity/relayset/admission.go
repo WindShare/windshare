@@ -143,6 +143,8 @@ func NewNetworkAdmissions(plan relayplan.Plan, clock Clock, serverRetryAt func(s
 }
 
 func (a *NetworkAdmissions) Control(url string) AttemptControl {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	for i, candidate := range a.candidates {
 		if candidate.URL == url {
 			return admissionControl{owner: a, index: i}
@@ -151,11 +153,21 @@ func (a *NetworkAdmissions) Control(url string) AttemptControl {
 	return nil
 }
 
+// BindCommunity gives the single cold-start winner the same permits and
+// server backoff checks as a peer that was known when the share was planned.
+func (a *NetworkAdmissions) BindCommunity(c relayplan.Candidate) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.candidates = append(a.candidates, c)
+	a.states = append(a.states, admissionState{notBefore: c.ServerRetryAt})
+}
+
 func (c admissionControl) Begin(ctx context.Context) (AttemptPermit, error) {
 	a := c.owner
 	a.mu.Lock()
-	state := &a.states[c.index]
 	for {
+		// Discovery can extend the state slice while this attempt sleeps.
+		state := &a.states[c.index]
 		if err := ctx.Err(); err != nil {
 			a.states[c.index].eligible = false
 			a.notify()
@@ -193,7 +205,7 @@ func (c admissionControl) Begin(ctx context.Context) (AttemptPermit, error) {
 		}
 		a.mu.Lock()
 		if err != nil {
-			state.eligible = false
+			a.states[c.index].eligible = false
 			a.notify()
 			a.mu.Unlock()
 			return nil, err

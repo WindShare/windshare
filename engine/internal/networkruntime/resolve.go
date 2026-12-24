@@ -15,12 +15,31 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
+func (s Selection) networkLookup() func(string) (relayplan.Candidate, bool) {
+	candidates := s.Plan.NetworkCandidates()
+	known := make(map[string]relayplan.Candidate, len(candidates))
+	for _, c := range candidates {
+		known[c.URL] = c
+	}
+	return func(url string) (relayplan.Candidate, bool) {
+		if relay := s.Discovery.Resolved(); relay != nil && relay.Candidate.URL == url {
+			return relay.Candidate, true
+		}
+		c, ok := known[url]
+		return c, ok
+	}
+}
+
 // PublishRelayHints retains pending registrations so a healthy relay can publish
 // immediately. An initial registration that has already ended cannot serve this share.
 func (selection Selection) PublishRelayHints(capability *link.Link, selected []string) []networkconfig.Candidate {
 	capability.Relays, capability.NodeAliases = nil, nil
 	var published []networkconfig.Candidate
-	for _, group := range [][]relayplan.Candidate{selection.Plan.Configured, selection.Plan.NetworkCandidates()} {
+	network := selection.Plan.NetworkCandidates()
+	if relay := selection.Discovery.Resolved(); relay != nil {
+		network = append(network, relay.Candidate)
+	}
+	for _, group := range [][]relayplan.Candidate{selection.Plan.Configured, network} {
 		for _, candidate := range group {
 			if !slices.Contains(selected, candidate.URL) {
 				continue

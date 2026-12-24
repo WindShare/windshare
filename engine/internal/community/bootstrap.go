@@ -2,10 +2,10 @@ package community
 
 import (
 	"context"
+	"sync"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/networkendpoint"
-	"github.com/windshare/windshare/core/serviceauthority"
 )
 
 // RelayVerified wakes bootstrap waiters without making them wait for unrelated
@@ -19,7 +19,7 @@ func (p *Pool) RelayVerified() <-chan struct{} {
 	return p.relayVerified
 }
 
-// UnknownSeeds are provisional probe targets. The planner deduplicates
+// UnknownSeeds are discovery origins. The planner deduplicates
 // official and configured identities before a target can start any I/O.
 func (p *Pool) UnknownSeeds(origins []string) []string {
 	var seeds []string
@@ -49,19 +49,56 @@ func (p *Pool) known(identity string) bool {
 	return ok
 }
 
-// No seed is trusted as a relay. Only a signed record for the exact planned
-// endpoint can reach live verification, which also checks anonymous access
-// and the receiver frontend's Origin before the route can enter the link.
-func (p *Pool) VerifyCandidate(ctx context.Context, scope Scope, candidate relayplan.Candidate) error {
-	if !p.known(candidate.Identity) {
-		if err := p.discoverSeed(ctx, candidate); err != nil {
-			return err
+// Discover races a bounded foreground sample with the shared background
+// refresh. Only the planner's eligible peers may consume verification slots.
+// The first verified route can register without waiting for sibling requests.
+func (p *Pool) Discover(ctx context.Context, scope Scope, seeds []string, eligible func() []relayplan.Candidate) (relayplan.Candidate, bool) {
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer cancel()
+	seeds = seeds[:min(len(seeds), fanout)]
+	done := make(chan struct{}, len(seeds)+fanout)
+	pending := len(seeds)
+	for _, seed := range seeds {
+		workers.Go(func() {
+			if err := p.discoverSeed(ctx, seed); err != nil && ctx.Err() == nil {
+				p.trace("community_pull_failed", seed, err.Error())
+			}
+			done <- struct{}{}
+		})
+	}
+	attempted := make(map[string]bool, fanout)
+	for ctx.Err() == nil {
+		verified := p.RelayVerified()
+		for _, c := range eligible() {
+			if c.Verified {
+				return c, true
+			}
+			if attempted[c.Identity] || len(attempted) >= fanout {
+				continue
+			}
+			attempted[c.Identity] = true
+			pending++
+			workers.Go(func() {
+				_ = p.Verify(ctx, scope, c.Identity)
+				done <- struct{}{}
+			})
+		}
+		if pending == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-verified:
+		case <-done:
+			pending--
 		}
 	}
-	return p.Verify(ctx, scope, candidate.Identity)
+	return relayplan.Candidate{}, false
 }
 
-func (p *Pool) discoverSeed(ctx context.Context, candidate relayplan.Candidate) error {
+func (p *Pool) discoverSeed(ctx context.Context, seed string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -70,27 +107,17 @@ func (p *Pool) discoverSeed(ctx context.Context, candidate relayplan.Candidate) 
 		p.mu.Unlock()
 		return context.Canceled
 	}
-	identity := candidate.Identity
-	if _, ok := p.peers[identity]; ok {
-		p.mu.Unlock()
-		return nil
-	}
-	job := p.seedChecks[identity]
+	job := p.seedChecks[seed]
 	if job == nil {
 		job = &probe{done: make(chan struct{})}
-		p.seedChecks[identity] = job
-		p.workers.Add(1)
-		go func() {
-			defer p.workers.Done()
-			job.err = p.sample(p.ctx, candidate.URL)
+		p.seedChecks[seed] = job
+		p.workers.Go(func() {
+			job.err = p.sample(p.ctx, seed)
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			if _, ok := p.peers[identity]; !ok && job.err == nil {
-				job.err = serviceauthority.ErrExpired
-			}
-			delete(p.seedChecks, identity)
+			delete(p.seedChecks, seed)
 			close(job.done)
-		}()
+		})
 	}
 	p.mu.Unlock()
 	select {

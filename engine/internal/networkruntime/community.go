@@ -464,11 +464,16 @@ func (r *Runtime) registration(c relayplan.Candidate, s Selection, scope communi
 	reg := relayprofile.Registration{PublicURL: c.URL}
 	switch c.Source {
 	case relayplan.Community:
-		reg.Community = &relayprofile.CommunityRoute{Client: r.community.Transport(), Origin: scope.Origin,
-			Check: func(ctx context.Context) error { return r.community.VerifyCandidate(ctx, scope, c) }}
-		reg.Community.Ready.Store(c.Verified)
+		return r.communityRegistration(c, scope)
 	case relayplan.Official:
 		reg.Authorization = s.authorization.Source(c.URL)
 	}
 	return reg
+}
+
+func (r *Runtime) communityRegistration(c relayplan.Candidate, scope community.Scope) relayprofile.Registration {
+	route := &relayprofile.CommunityRoute{Client: r.community.Transport(), Origin: scope.Origin,
+		Check: func(ctx context.Context) error { return r.community.Verify(ctx, scope, c.Identity) }}
+	route.Ready.Store(c.Verified)
+	return relayprofile.Registration{PublicURL: c.URL, Community: route}
 }

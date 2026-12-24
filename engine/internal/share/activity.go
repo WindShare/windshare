@@ -43,6 +43,9 @@ func (a *shareActivity) publish(ctx context.Context, d Dependencies, request Req
 	defer a.mu.Unlock()
 	a.ctx, a.control, a.setDemand = ctx, d.Control, d.SetRefreshDemand
 	a.policy, a.attribution = request.IdlePolicy, request.Attribution
+	if relay := request.Discovery.Resolved(); relay != nil {
+		request.Network = append(request.Network, relay.Candidate)
+	}
 	a.status, a.changed = a.policy.freeze(request.Network, frozen, a.attribution)
 	a.lastAccess = a.control.Now().Round(0)
 	a.wake = make(chan struct{}, 1)

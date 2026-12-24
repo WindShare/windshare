@@ -8,19 +8,33 @@ import (
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/relayprofile"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-func PlannedRelays(plan relayplan.Plan, observeFallback func(relayset.Fallback)) func(context.Context, []string, relayset.SenderFactory) (Relays, error) {
+func PlannedRelays(plan relayplan.Plan, startup *relayset.SenderStartup) func(context.Context, []string, relayset.SenderFactory) (Relays, error) {
 	return func(ctx context.Context, _ []string, create relayset.SenderFactory) (Relays, error) {
-		value, err := relayset.NewPlannedSender(ctx, plan, create, observeFallback)
+		value, err := relayset.NewPlannedSender(ctx, plan, create, startup)
 		if err != nil {
 			return nil, err
 		}
 		return nativeRelays{value}, nil
 	}
+}
+
+type startupRegistrations struct {
+	planned   map[string]relayprofile.Registration
+	discovery *community.Startup
+}
+
+func (r startupRegistrations) lookup(url string) (relayprofile.Registration, bool) {
+	if relay := r.discovery.Resolved(); relay != nil && relay.Candidate.URL == url {
+		return relay.Registration, true
+	}
+	candidate, ok := r.planned[url]
+	return candidate, ok
 }
 
 func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Dependencies, o *observations) (Relay, error) {

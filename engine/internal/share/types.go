@@ -24,6 +24,7 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 
 	sendersession "github.com/windshare/windshare/core/session/sendersession"
+	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/internal/nativeconnectivity"
 	"github.com/windshare/windshare/engine/internal/task"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
@@ -37,6 +38,7 @@ var ErrInvalidChunkSize = errors.New("invalid share block size")
 type Request struct {
 	IdlePolicy  IdlePolicy
 	Network     []relayplan.Candidate
+	Discovery   *community.Startup
 	Attribution attributionReader
 	Source      liveshare.FileSourceFactory
 	Relays      []relayprofile.Registration

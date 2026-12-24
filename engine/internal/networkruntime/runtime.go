@@ -126,6 +126,7 @@ func (r *Runtime) Close() {
 type Selection struct {
 	Relays            []relayprofile.Registration
 	Standby           []relayprofile.Registration
+	Discovery         *community.Startup
 	authorization     *account.ShareAuthorization
 	Plan              relayplan.Plan
 	Frontend          string
@@ -173,11 +174,13 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	if !only {
 		input.ShareSequence = r.shareSequence.Add(1)
 	}
+	var facts relayplan.Input
 	build := func() (relayplan.Plan, error) {
 		// Bootstrap may cross a network change. Freeze community verification,
 		// relay health and subsequent registration checks to the same observation.
 		scope.Generation = r.generation()
-		return r.planFor(input, scope, allowed, settings.BootstrapNodes)
+		facts = r.planInput(input, scope, allowed, settings.BootstrapNodes)
+		return relayplan.Build(facts)
 	}
 	plan, err := build()
 	if allowed {
@@ -206,6 +209,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		r.directory.TriggerRefresh()
 	}
 	result := Selection{Plan: plan, Relays: relayprofile.Registrations(configured)}
+	result.Discovery = r.startupDiscovery(facts, scope, plan.DiscoverySeeds)
 	result.Decision = networkconfig.Decision{DirectoryGeneration: plan.Decision.DirectoryGeneration, DirectorySerial: plan.Decision.DirectorySerial,
 		NetworkGeneration: plan.Decision.NetworkGeneration, ConfiguredOnly: only, CooldownFallback: plan.Decision.CooldownFallback}
 	result.Frontend, result.AlternateFrontend, result.Decision.FrontendReason = front.primary, front.alternate, front.reason
@@ -214,18 +218,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	for _, candidate := range plan.Configured {
 		result.Decision.Candidates = append(result.Decision.Candidates, decisionCandidate(candidate))
 	}
-	if len(plan.DirectoryCandidates()) != 0 {
-		switch {
-		case r.accounts == nil:
-			result.authorization = account.NewAnonymousShareAuthorization()
-		case len(configured) > 0 || slices.ContainsFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool {
-			return c.Source == relayplan.Community
-		}):
-			result.authorization = r.accounts.PrepareShareAuthorization(ctx)
-		default:
-			result.authorization = r.accounts.NewShareAuthorization(ctx)
-		}
-	}
+	result.authorization = r.shareAuthorization(ctx, result)
 	for _, candidate := range plan.Network {
 		result.Relays = append(result.Relays, r.registration(candidate, result, scope))
 		result.Decision.Candidates = append(result.Decision.Candidates, decisionCandidate(candidate))
@@ -239,13 +232,30 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	return result, nil
 }
 
+func (r *Runtime) shareAuthorization(ctx context.Context, selection Selection) *account.ShareAuthorization {
+	plan := selection.Plan
+	switch {
+	case len(plan.DirectoryCandidates()) == 0:
+		return nil
+	case r.accounts == nil:
+		return account.NewAnonymousShareAuthorization()
+	case len(plan.Configured) > 0 || selection.Discovery != nil || slices.ContainsFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool {
+		return c.Source == relayplan.Community
+	}):
+		// Local account selection must not block independent routes.
+		return r.accounts.PrepareShareAuthorization(ctx)
+	default:
+		return r.accounts.NewShareAuthorization(ctx)
+	}
+}
+
 func (r *Runtime) defaultPlan() (relayplan.Plan, error) {
 	settings, allowed := r.communitySettings(r.ctx)
 	front := r.frontend(settings.FrontURL).primary
-	return r.planFor(relayplan.Input{}, r.scope(front), allowed, nil)
+	return relayplan.Build(r.planInput(relayplan.Input{}, r.scope(front), allowed, nil))
 }
 
-func (r *Runtime) planFor(input relayplan.Input, scope community.Scope, allowed bool, seeds []string) (relayplan.Plan, error) {
+func (r *Runtime) planInput(input relayplan.Input, scope community.Scope, allowed bool, seeds []string) relayplan.Input {
 	if !input.Policy.ConfiguredOnly && r.directory != nil {
 		if snapshot, usable := r.directory.Snapshot(); usable {
 			input.Directory = snapshot.Payload()
@@ -264,7 +274,7 @@ func (r *Runtime) planFor(input relayplan.Input, scope community.Scope, allowed 
 	input.SelectionSeed = r.selectionSeed
 	input.Observations = r.health.Snapshot(scope.Generation, input.Now)
 	input.Policy.GlobalPairCoversMainland = r.config.GlobalPairCoversMainland
-	return relayplan.Build(input)
+	return input
 }
 
 func (r *Runtime) Accounts() *account.Service { return r.accounts }

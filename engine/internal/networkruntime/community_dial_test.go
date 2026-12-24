@@ -67,28 +67,25 @@ func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing
 	seed, _ := coldCommunityRelay(t, r)
 	r.config.BootstrapNodes = []string{"https://jp1.example", seed}
 	optedOut, err := r.Plan(t.Context(), relayprofile.Plan(nil).WithoutCommunity(), "")
-	if err != nil || len(optedOut.Relays) != 1 || optedOut.Relays[0].Community != nil {
+	if err != nil || len(optedOut.Relays) != 1 || optedOut.Relays[0].Community != nil || optedOut.Discovery != nil {
 		t.Fatalf("opt out = %+v, %v", optedOut.Plan, err)
 	}
 	defer optedOut.ReleaseAuthorization()
 	selection, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
-	if err != nil || len(selection.Relays) != 2 {
+	if err != nil || len(selection.Relays) != 1 || selection.Discovery == nil {
 		t.Fatalf("startup plan = %+v, %v", selection.Plan, err)
 	}
 	defer selection.ReleaseAuthorization()
-	route := selection.Relays[1]
-	if route.PublicURL != seed || route.Authorization != nil || route.Community == nil || route.Community.Ready.Load() {
-		t.Fatal("bootstrap was trusted before verification")
-	}
 	var capability link.Link
 	selection.PublishRelayHints(&capability, []string{seed})
 	if len(capability.Relays) != 0 {
 		t.Fatal("unverified seed in link")
 	}
-	if err := route.Community.Check(t.Context()); err != nil {
-		t.Fatal(err)
+	c, verified := selection.Discovery.Resolve(t.Context())
+	relay := selection.Discovery.Resolved()
+	if !verified || c.URL != seed || relay == nil || relay.Registration.Authorization != nil || !relay.Registration.Community.Ready.Load() {
+		t.Fatalf("cold seed did not independently qualify as a relay: %+v", c)
 	}
-	route.Community.Ready.Store(true)
 	selection.PublishRelayHints(&capability, []string{seed})
 	if len(capability.Relays) != 1 || capability.Relays[0] != seed {
 		t.Fatalf("community-only hints = %v", capability.Relays)
@@ -152,15 +149,11 @@ func TestConfiguredRelayKeepsColdCommunityFallbackWithDrainingDirectory(t *testi
 		t.Fatal(err)
 	}
 	defer selection.ReleaseAuthorization()
-	if len(selection.Relays) != 2 || selection.Relays[0].PublicURL != own[0].PublicURL || selection.Relays[1].PublicURL != seed {
+	if len(selection.Relays) != 1 || selection.Relays[0].PublicURL != own[0].PublicURL || selection.Discovery == nil {
 		t.Fatalf("configured relay lost its community fallback: %+v", selection.Plan)
 	}
-	route := selection.Relays[1].Community
-	if route == nil || route.Ready.Load() {
-		t.Fatal("cold fallback must be checked alongside configured registration")
-	}
-	if err := route.Check(t.Context()); err != nil {
-		t.Fatal(err)
+	if c, ok := selection.Discovery.Resolve(t.Context()); !ok || c.URL != seed {
+		t.Fatalf("cold fallback did not resolve alongside configured registration: %+v", c)
 	}
 }
 

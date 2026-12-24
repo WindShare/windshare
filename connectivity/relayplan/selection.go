@@ -14,14 +14,15 @@ const (
 )
 
 type selectionOrder struct {
-	facts      map[string]Observation
-	seedPrefix string
-	coldPrefix string
-	now        time.Time
+	facts          map[string]Observation
+	communitySeeds []string
+	seedPrefix     string
+	coldPrefix     string
+	now            time.Time
 }
 
 func newSelectionOrder(input Input) selectionOrder {
-	order := selectionOrder{facts: make(map[string]Observation), now: input.Now}
+	order := selectionOrder{facts: make(map[string]Observation), now: input.Now, communitySeeds: input.CommunitySeeds}
 	if input.SelectionSeed != "" {
 		order.seedPrefix = input.SelectionSeed + "|" + input.NetworkGeneration + "|"
 		order.coldPrefix = order.seedPrefix + strconv.FormatUint(input.ShareSequence, 10) + "|"
