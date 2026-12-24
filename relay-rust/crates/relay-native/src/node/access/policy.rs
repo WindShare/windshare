@@ -73,6 +73,19 @@ impl Default for Policy {
 }
 
 impl Policy {
+    pub(in crate::node) const fn share_limit(
+        &self,
+        tier: crate::connection::CapacityTier,
+    ) -> usize {
+        use crate::connection::CapacityTier;
+        let public = self.max_resident_shares - self.owner_reserved_shares;
+        match tier {
+            CapacityTier::Owner => self.max_resident_shares,
+            CapacityTier::Standard => public,
+            CapacityTier::Anonymous => public - public / STANDARD_CAPACITY_DIVISOR,
+        }
+    }
+
     pub(super) fn owner(&self, attribution: Attribution) -> bool {
         matches!(attribution, Attribution::Credential { principal, .. } if self.owner_principals.contains(&principal))
     }

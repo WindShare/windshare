@@ -23,13 +23,14 @@ export interface ContributionPolicy {
   enabled: boolean
   daily_bytes: number | null
   bytes_per_second: number | null
-  connections: number
+  connections: number | null
   host_uplink: number | null
 }
 export type ContributionPolicyChanges = Partial<ContributionPolicy>
 export interface ContributionSettings {
   policy: ContributionPolicy
-  defaults: { daily_bytes: number }
+  defaults: { daily_bytes: number; connections: number }
+  capacity: { senders: number; receivers: number; receiver_reserve_divisor: number }
   ceiling: { daily_bytes?: number | null; bytes_per_second?: number | null; connections?: number | null }
 }
 export interface Enrollment {
@@ -107,8 +108,8 @@ export class RelayClient {
     return this.call(token ? 'initialize' : 'login', token ? { password, token } : { password })
   }
   contribution = (signal: AbortSignal) => this.call<ContributionSettings>('contribution', undefined, signal)
-  updateContribution = async (changes: ContributionPolicyChanges) =>
-    (await this.call<{ policy: ContributionPolicy }>('contribution', changes)).policy
+  updateContribution = (changes: ContributionPolicyChanges) =>
+    this.call<ContributionSettings>('contribution', changes)
   turnStatus = (signal: AbortSignal) => this.call<TURNStatus>('turn/status', undefined, signal)
   toggleTURN = (enabled: boolean) => this.call<TURNStatus>('turn/toggle', { enabled })
   updateTURNLimits = (limits: Partial<TURNLimits>) => this.call<TURNStatus>('turn/limits', limits)

@@ -1,4 +1,77 @@
 use super::*;
+use crate::node::Ceiling;
+use crate::{
+    Database, Endpoint,
+    node::{Runtime, now},
+};
+
+#[test]
+fn contribution_overrides_survive_restarts_and_only_successful_changes_reach_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node.sqlite");
+    let endpoint = Endpoint::parse("wss://community.example/v2/ws").unwrap();
+    let open = || {
+        let node = Runtime::with_connection_limits(ConnectionLimits {
+            senders: 160,
+            receivers: 128,
+            ..ConnectionLimits::default()
+        });
+        node.configure(
+            Settings::default(),
+            Database::open(&path, endpoint.identity).unwrap(),
+        )
+        .unwrap();
+        node
+    };
+    let update = |node: &Runtime, value| {
+        node.update_contribution(serde_json::from_value(value).unwrap(), now())
+    };
+
+    let node = open();
+    let view = update(&node, serde_json::json!({"connections": 64})).unwrap();
+    assert_eq!(view["capacity"]["senders"], 140);
+    assert_eq!(view["capacity"]["receivers"], 112);
+    drop(node);
+
+    let node = open();
+    let mut settings = Settings::default();
+    settings.ceiling.connections = Some(12);
+    settings.access.max_resident_shares = settings.access.owner_reserved_shares + 5;
+    node.update(settings, now()).unwrap();
+    let capped = update(&node, serde_json::json!({"daily_bytes": 100})).unwrap();
+    assert_eq!(capped["policy"]["connections"], 64);
+    assert_eq!(capped["capacity"]["senders"], 5);
+    assert_eq!(node.access.public_connections(), 12);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_policy BEFORE UPDATE ON contribution
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+    assert!(update(&node, serde_json::json!({"connections": 2})).is_err());
+    assert_eq!(node.contribution_view().unwrap(), capped);
+    assert_eq!(node.access.public_connections(), 12);
+    db.execute_batch("DROP TRIGGER reject_policy;").unwrap();
+    drop(db);
+    let cleared = update(&node, serde_json::json!({"connections": null})).unwrap();
+    assert_eq!(node.access.public_connections(), 12);
+    node.update(Settings::default(), now()).unwrap();
+    assert_eq!(
+        cleared["defaults"]["connections"],
+        node.access.public_connections()
+    );
+    drop(node);
+
+    let node = open();
+    let restored = node.contribution_view().unwrap();
+    assert_eq!(restored["policy"]["daily_bytes"], 100);
+    assert_eq!(restored["policy"]["connections"], serde_json::Value::Null);
+    assert_eq!(
+        restored["defaults"]["connections"],
+        node.access.public_connections()
+    );
+}
 
 #[test]
 fn default_daily_budget_derives_from_monthly_budget_or_falls_back_to_20_gib() {
@@ -25,7 +98,7 @@ fn default_policy_is_enabled_with_automatic_daily_budget_and_unlimited_bandwidth
     assert!(policy.enabled);
     assert_eq!(policy.daily_bytes, None);
     assert_eq!(policy.bytes_per_second, None);
-    assert_eq!(policy.connections, DEFAULT_PUBLIC_CONNECTIONS);
+    assert_eq!(policy.connections, None);
     assert_eq!(policy.host_uplink, None);
     policy.validate().unwrap();
 
@@ -81,14 +154,14 @@ fn policy_validation_accepts_optional_limits_and_rejects_zero_rates_or_overflows
         Policy {
             daily_bytes: Some(0),
             bytes_per_second: None,
-            connections: MIN_PUBLIC_CONNECTIONS,
+            connections: Some(MIN_PUBLIC_CONNECTIONS),
             host_uplink: None,
             ..Policy::default()
         },
         Policy {
             daily_bytes: Some(i64::MAX as u64),
             bytes_per_second: Some(1),
-            connections: 64,
+            connections: Some(64),
             host_uplink: Some(1),
             ..Policy::default()
         },
@@ -106,11 +179,11 @@ fn policy_validation_accepts_optional_limits_and_rejects_zero_rates_or_overflows
             ..Policy::default()
         },
         Policy {
-            connections: 0,
+            connections: Some(0),
             ..Policy::default()
         },
         Policy {
-            connections: 1,
+            connections: Some(1),
             ..Policy::default()
         },
         Policy {
@@ -128,7 +201,7 @@ fn policy_changes_merge_omitted_fields_clear_nulls_and_reject_invalid_patches() 
         enabled: true,
         daily_bytes: Some(i64::MAX as u64),
         bytes_per_second: Some(u64::MAX),
-        connections: 32,
+        connections: Some(32),
         host_uplink: Some(25_000_000),
     };
 
@@ -147,6 +220,7 @@ fn policy_changes_merge_omitted_fields_clear_nulls_and_reject_invalid_patches() 
 
     let clear_optional: PolicyChanges = serde_json::from_value(serde_json::json!({
         "daily_bytes": null,
+        "connections": null,
         "bytes_per_second": null,
         "host_uplink": null,
     }))
@@ -156,6 +230,7 @@ fn policy_changes_merge_omitted_fields_clear_nulls_and_reject_invalid_patches() 
         clear_optional.apply_to(base),
         Policy {
             daily_bytes: None,
+            connections: None,
             bytes_per_second: None,
             host_uplink: None,
             ..base
@@ -164,7 +239,7 @@ fn policy_changes_merge_omitted_fields_clear_nulls_and_reject_invalid_patches() 
 
     for malformed in [
         serde_json::json!({"enabled": null}),
-        serde_json::json!({"connections": null}),
+        serde_json::json!({"connections": 1.5}),
         serde_json::json!({"extra": 1}),
     ] {
         assert!(

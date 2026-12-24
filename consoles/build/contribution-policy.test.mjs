@@ -18,20 +18,20 @@ test('contribution policy draft round-trips defaults, unlimited rate, zero daily
     enabled: true,
     daily_bytes: null,
     bytes_per_second: null,
-    connections: 64,
+    connections: null,
     host_uplink: null,
   }
   const defaultDraft = draftFromPolicy(defaults)
   assert.deepEqual(defaultDraft, {
     daily_bytes: '',
     bytes_per_second: '',
-    connections: '64',
+    connections: '',
     host_uplink: '',
   })
   assert.deepEqual(parseContributionChanges(defaultDraft), {
     daily_bytes: null,
     bytes_per_second: null,
-    connections: 64,
+    connections: null,
     host_uplink: null,
   })
 
@@ -84,6 +84,7 @@ test('contribution policy draft round-trips defaults, unlimited rate, zero daily
 test('parseContributionChanges emits only edited limit fields and omits untouched fields', () => {
   assert.deepEqual(parseContributionChanges({}), {})
   assert.deepEqual(parseContributionChanges({ connections: '32' }), { connections: 32 })
+  assert.deepEqual(parseContributionChanges({ connections: '  ' }), { connections: null })
   assert.deepEqual(parseContributionChanges({ daily_bytes: '' }), { daily_bytes: null })
   assert.deepEqual(parseContributionChanges({ host_uplink: '100' }), {
     host_uplink: 100 * BYTES_PER_MEGABIT,
@@ -110,7 +111,6 @@ test('contribution policy parser enforces safe integer bounds and rejects invali
     { bytes_per_second: '0' },
     { bytes_per_second: '0.000003' },
     { bytes_per_second: String(MAX_RATE_MBPS + 1) },
-    { connections: '' },
     { connections: '0' },
     { connections: '1' },
     { connections: '1.5' },
@@ -138,14 +138,18 @@ test('formatLimit rounds fractional values with optional units and preserves non
   assert.equal(formatLimit(1024, 1, undefined, 'en'), '1,024')
 })
 
-test('publicConnectionSplit reserves a quarter for receivers, respects ceiling, and rejects ceilings below two', () => {
-  assert.equal(publicConnectionSplit(0), null)
-  assert.equal(publicConnectionSplit(1), null)
-  assert.equal(publicConnectionSplit(2.5), null)
-  assert.equal(publicConnectionSplit(64.5, 32), null)
-  assert.deepEqual(publicConnectionSplit(2), { maxSenders: 1, reservedReceivers: 1 })
-  assert.deepEqual(publicConnectionSplit(4), { maxSenders: 3, reservedReceivers: 1 })
-  assert.deepEqual(publicConnectionSplit(64), { maxSenders: 48, reservedReceivers: 16 })
-  assert.deepEqual(publicConnectionSplit(64, 32), { maxSenders: 24, reservedReceivers: 8 })
-  assert.deepEqual(publicConnectionSplit(16, 32), { maxSenders: 12, reservedReceivers: 4 })
+test('publicConnectionSplit previews automatic and explicit caps within the node pools', () => {
+  const split = (draft, connections) => publicConnectionSplit(draft, {
+    defaults: { connections: 64 },
+    ceiling: { connections },
+    capacity: { senders: 80, receivers: 20, receiver_reserve_divisor: 4 },
+  })
+  for (const invalid of ['0', '1', '2.5', '64.5']) assert.equal(split(invalid, 32), null)
+  assert.deepEqual(split('2'), { maxSenders: 1, reservedReceivers: 1 })
+  assert.deepEqual(split('5'), { maxSenders: 3, reservedReceivers: 2 })
+  assert.deepEqual(split(''), { maxSenders: 48, reservedReceivers: 16 })
+  assert.deepEqual(split('', 32), { maxSenders: 24, reservedReceivers: 8 })
+  assert.deepEqual(split('64', 32), { maxSenders: 24, reservedReceivers: 8 })
+  assert.deepEqual(split('16', 32), { maxSenders: 12, reservedReceivers: 4 })
+  assert.deepEqual(split('128'), { maxSenders: 80, reservedReceivers: 20 })
 })

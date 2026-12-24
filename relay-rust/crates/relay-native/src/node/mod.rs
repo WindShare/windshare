@@ -44,6 +44,7 @@ pub(crate) const SERVICE_RETRY_AFTER: windshare_relay_core::error_frame::RetryAf
 struct State {
     bound_stun_ports: Option<Vec<u16>>,
     settings: Settings,
+    local_contribution: Option<contribution::Policy>,
     control: Option<Database>,
     budgets: budget::Budgets,
     unavailable: bool,
@@ -80,7 +81,7 @@ pub struct Runtime {
     identity: Arc<OnceLock<descriptor::InstalledIdentity>>,
     build: Arc<OnceLock<windshare_relay_access::build::NodeBuild>>,
     state: Arc<Mutex<State>>,
-    pub(crate) local_contribution: Arc<OnceLock<contribution::Control>>,
+    connection_limits: crate::ConnectionLimits,
     control_writer: Arc<Mutex<()>>,
     reporting_authority: Arc<OnceLock<Option<usage::Authority>>>,
     bootstrap_nodes: watch::Sender<Arc<[String]>>,
@@ -112,13 +113,14 @@ impl Default for Runtime {
             state: Arc::new(Mutex::new(State {
                 bound_stun_ports: None,
                 settings: Settings::default(),
+                local_contribution: None,
                 control: None,
                 budgets: budget::Budgets::default(),
                 unavailable: false,
                 storage_failed: false,
                 unpaced_relay_warned: false,
             })),
-            local_contribution: Arc::default(),
+            connection_limits: crate::ConnectionLimits::default(),
             control_writer: Arc::default(),
             reporting_authority: Arc::default(),
             bootstrap_nodes: watch::channel(Arc::from([])).0,
@@ -139,22 +141,38 @@ impl Default for Runtime {
 }
 
 impl Runtime {
+    pub(crate) fn with_connection_limits(connection_limits: crate::ConnectionLimits) -> Self {
+        Self {
+            connection_limits,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new(settings: Settings, store: Database) -> Result<Self> {
         let runtime = Self::default();
-        runtime.install_settings(settings, store)?;
+        runtime.install_settings(settings, store, None)?;
         Ok(runtime)
     }
 
     pub(crate) fn configure(&self, settings: Settings, store: Database) -> Result<()> {
-        if settings.authority.is_none() {
-            self.local_contribution
-                .get_or_init(|| contribution::Control::new(store.clone()));
-        }
-        self.install_settings(settings, store)
+        let policy = settings
+            .authority
+            .is_none()
+            .then(|| store.contribution_policy())
+            .transpose()?;
+        self.install_settings(settings, store, policy)
     }
 
-    fn install_settings(&self, settings: Settings, store: Database) -> Result<()> {
+    fn install_settings(
+        &self,
+        settings: Settings,
+        store: Database,
+        policy: Option<contribution::Policy>,
+    ) -> Result<()> {
+        if let Some(policy) = policy {
+            policy.validate()?;
+        }
         let generations = settings.validate()?;
         let writer = self.lock_control()?;
         let timestamp = now();
@@ -164,6 +182,7 @@ impl Runtime {
         let budgets = budget::Budgets::restore(store.load_budgets()?);
         let mut state = self.state.lock().map_err(|_| anyhow!("node state"))?;
         state.control = Some(store);
+        state.local_contribution = policy;
         state.budgets = budgets;
         drop(state);
         let result = self.apply_settings(settings, &generations, timestamp);

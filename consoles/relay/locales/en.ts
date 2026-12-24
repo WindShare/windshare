@@ -11,6 +11,8 @@ export const en = {
   dailyBudget: 'Daily public traffic (GiB)',
   publicRate: 'Public bandwidth (Mbps)',
   publicConnections: 'Public connections',
+  automaticConnections: (value: string) => `Auto (${value})`,
+  clearForAutomatic: (value: string) => `Clear to use ${value}`,
   publicConnectionSplit: (senders: number, receivers: number) => `Up to ${senders.toLocaleString('en')} senders · ${receivers.toLocaleString('en')} reserved for receivers`,
   hostUplink: 'Host uplink (Mbps, optional)',
   saveChanges: 'Save changes',

@@ -5,7 +5,7 @@ import { BackLink, Notice, ReadError } from '../ui/layout'
 import { message, MessageError } from '../ui/locale'
 import { useCopy, useLocale } from '../ui/use-locale'
 import { ValidatedForm } from '../ui/ValidatedForm'
-import type { ContributionPolicy, ContributionSettings, RelayClient } from './api'
+import type { ContributionSettings, RelayClient } from './api'
 import {
   BYTES_PER_MEGABIT,
   GIB,
@@ -83,7 +83,7 @@ function DisableContributionDialog({ onCancel, onConfirm }: {
 function ContributionEditor({ api, settings, onPolicySaved }: {
   api: RelayClient
   settings: ContributionSettings
-  onPolicySaved: (policy: ContributionPolicy) => void
+  onPolicySaved: (settings: ContributionSettings) => void
 }) {
   const { locale } = useLocale()
   const t = relayCopy[locale]
@@ -107,10 +107,11 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
   }
 
   const defaultDaily = t.defaultLimit(formatLimit(settings.defaults.daily_bytes, GIB, undefined, locale))
+  const automatic = t.automaticConnections(settings.defaults.connections.toLocaleString(locale))
   const limits = [
-    { key: 'daily_bytes', label: t.dailyBudget, unit: GIB, unitLabel: 'GiB', min: 0, max: MAX_DAILY_GIB, required: false, placeholder: defaultDaily },
-    { key: 'bytes_per_second', label: t.publicRate, unit: BYTES_PER_MEGABIT, unitLabel: 'Mbps', min: 1 / BYTES_PER_MEGABIT, max: MAX_RATE_MBPS, required: false, placeholder: t.unlimited },
-    { key: 'connections', label: t.publicConnections, unit: 1, unitLabel: undefined, min: MIN_CONNECTIONS, max: MAX_CONNECTIONS, required: true, placeholder: undefined },
+    { key: 'daily_bytes', label: t.dailyBudget, unit: GIB, unitLabel: 'GiB', min: 0, max: MAX_DAILY_GIB, placeholder: defaultDaily },
+    { key: 'bytes_per_second', label: t.publicRate, unit: BYTES_PER_MEGABIT, unitLabel: 'Mbps', min: 1 / BYTES_PER_MEGABIT, max: MAX_RATE_MBPS, placeholder: t.unlimited },
+    { key: 'connections', label: t.publicConnections, unit: 1, unitLabel: undefined, min: MIN_CONNECTIONS, max: MAX_CONNECTIONS, placeholder: automatic },
   ] as const
 
   function handleToggle(nextEnabled: boolean) {
@@ -165,15 +166,18 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
         <fieldset disabled={!policy.enabled || busy} className="contribution-limits">
           <legend>{t.contributionLimits}</legend>
           <div className="limits-grid">
-            {limits.map(({ key, label, unit, unitLabel, min, max, required, placeholder }) => {
+            {limits.map(({ key, label, unit, unitLabel, min, max, placeholder }) => {
               const ceiling = settings.ceiling[key]
-              const split = key === 'connections'
-                ? publicConnectionSplit(Number(draft.connections.trim()), ceiling)
+              const split = key === 'connections' && policy.enabled
+                ? publicConnectionSplit(draft.connections, settings)
                 : null
               return <label className="field" key={key}>{label}
-                <input type="number" required={required} min={min} max={max} step={unit === 1 ? 1 : 'any'}
+                <input type="number" min={min} max={max} step={unit === 1 ? 1 : 'any'}
                   placeholder={placeholder} value={draft[key]}
                   onChange={event => editLimit(key, event.target.value)} />
+                {key === 'connections' && draft.connections && policy.enabled && (
+                  <small>{t.clearForAutomatic(automatic)}</small>
+                )}
                 {split && (
                   <small>{t.publicConnectionSplit(split.maxSenders, split.reservedReceivers)}</small>
                 )}
@@ -237,7 +241,7 @@ export function ContributionPage({ api }: { api: RelayClient }) {
         <ContributionEditor
           api={api}
           settings={resource.value}
-          onPolicySaved={policy => resource.update(current => ({ ...current, policy }))}
+          onPolicySaved={settings => resource.update(() => settings)}
         />
       )}
     </div>

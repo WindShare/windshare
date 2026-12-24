@@ -333,13 +333,7 @@ impl State {
     }
 
     fn share_limit(&self, tier: crate::connection::CapacityTier) -> usize {
-        use crate::connection::CapacityTier;
-        let public = self.policy.max_resident_shares - self.policy.owner_reserved_shares;
-        match tier {
-            CapacityTier::Owner => self.policy.max_resident_shares,
-            CapacityTier::Standard => public,
-            CapacityTier::Anonymous => public - public / policy::STANDARD_CAPACITY_DIVISOR,
-        }
+        self.policy.share_limit(tier)
     }
 
     fn controller_policy(&self) -> Option<&NodePolicy> {

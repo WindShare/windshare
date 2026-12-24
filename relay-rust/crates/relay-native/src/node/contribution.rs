@@ -1,8 +1,7 @@
-use super::{ContributionLimits, MonthlyBudget, Settings, settings::Ceiling};
-use crate::Database;
+use super::{ContributionLimits, MonthlyBudget, Settings};
+use crate::{ConnectionLimits, connection::CapacityTier};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::sync::{Arc, RwLock};
 
 const DEFAULT_DAILY_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 // Reserve half of a node's average daily monthly allowance for its owner.
@@ -26,7 +25,7 @@ pub struct Policy {
     pub enabled: bool,
     pub daily_bytes: Option<u64>,
     pub bytes_per_second: Option<u64>,
-    pub connections: usize,
+    pub connections: Option<usize>,
     pub host_uplink: Option<u64>,
 }
 impl Default for Policy {
@@ -35,7 +34,7 @@ impl Default for Policy {
             enabled: true,
             daily_bytes: None,
             bytes_per_second: None,
-            connections: DEFAULT_PUBLIC_CONNECTIONS,
+            connections: None,
             host_uplink: None,
         }
     }
@@ -45,7 +44,7 @@ impl Policy {
         ensure!(
             self.daily_bytes.is_none_or(|n| i64::try_from(n).is_ok())
                 && self.bytes_per_second != Some(0)
-                && self.connections >= MIN_PUBLIC_CONNECTIONS
+                && self.connections.is_none_or(|n| n >= MIN_PUBLIC_CONNECTIONS)
                 && self.host_uplink != Some(0),
             "invalid contribution limits"
         );
@@ -68,10 +67,10 @@ impl Policy {
                 bytes_per_second: rate,
             };
             settings.host_uplink = self.host_uplink;
-            settings.access.public_connections = limit
+            settings.access.public_connections = self
                 .connections
-                .unwrap_or(usize::MAX)
-                .min(self.connections);
+                .unwrap_or(DEFAULT_PUBLIC_CONNECTIONS)
+                .min(limit.connections.unwrap_or(usize::MAX));
         } else {
             // Community caps stop applying once contribution is disabled so local
             // service keys follow only any explicit static ceiling in node.json.
@@ -86,22 +85,22 @@ impl Policy {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum LimitChange {
+pub enum LimitChange<T> {
     #[default]
     Unchanged,
     Clear,
-    Set(u64),
+    Set(T),
 }
 
-impl LimitChange {
-    const fn from_option(value: Option<u64>) -> Self {
+impl<T: Copy> LimitChange<T> {
+    const fn from_option(value: Option<T>) -> Self {
         match value {
             Some(limit) => Self::Set(limit),
             None => Self::Clear,
         }
     }
 
-    const fn apply(self, current: Option<u64>) -> Option<u64> {
+    const fn apply(self, current: Option<T>) -> Option<T> {
         match self {
             Self::Unchanged => current,
             Self::Clear => None,
@@ -110,9 +109,9 @@ impl LimitChange {
     }
 }
 
-impl<'de> Deserialize<'de> for LimitChange {
+impl<'de, T: Deserialize<'de> + Copy> Deserialize<'de> for LimitChange<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        Option::<u64>::deserialize(deserializer).map(Self::from_option)
+        Option::<T>::deserialize(deserializer).map(Self::from_option)
     }
 }
 
@@ -121,11 +120,10 @@ impl<'de> Deserialize<'de> for LimitChange {
 pub struct PolicyChanges {
     #[serde(deserialize_with = "specified")]
     pub enabled: Option<bool>,
-    pub daily_bytes: LimitChange,
-    pub bytes_per_second: LimitChange,
-    #[serde(deserialize_with = "specified")]
-    pub connections: Option<usize>,
-    pub host_uplink: LimitChange,
+    pub daily_bytes: LimitChange<u64>,
+    pub bytes_per_second: LimitChange<u64>,
+    pub connections: LimitChange<usize>,
+    pub host_uplink: LimitChange<u64>,
 }
 
 // Required fields reject `null` rather than clearing to a default.
@@ -141,7 +139,7 @@ impl From<Policy> for PolicyChanges {
             enabled: Some(policy.enabled),
             daily_bytes: LimitChange::from_option(policy.daily_bytes),
             bytes_per_second: LimitChange::from_option(policy.bytes_per_second),
-            connections: Some(policy.connections),
+            connections: LimitChange::from_option(policy.connections),
             host_uplink: LimitChange::from_option(policy.host_uplink),
         }
     }
@@ -156,10 +154,7 @@ impl PolicyChanges {
             },
             daily_bytes: self.daily_bytes.apply(current.daily_bytes),
             bytes_per_second: self.bytes_per_second.apply(current.bytes_per_second),
-            connections: match self.connections {
-                Some(connections) => connections,
-                None => current.connections,
-            },
+            connections: self.connections.apply(current.connections),
             host_uplink: self.host_uplink.apply(current.host_uplink),
         }
     }
@@ -169,55 +164,24 @@ impl PolicyChanges {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct NodeBounds {
-    ceiling: Ceiling,
-    default_daily_bytes: u64,
-}
-impl Default for NodeBounds {
-    fn default() -> Self {
-        Self {
-            ceiling: Ceiling::default(),
-            default_daily_bytes: DEFAULT_DAILY_BYTES,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct Control {
-    store: Database,
-    bounds: Arc<RwLock<NodeBounds>>,
-}
-impl Control {
-    pub fn new(store: Database) -> Self {
-        Self {
-            store,
-            bounds: Arc::default(),
-        }
-    }
-    pub(super) fn policy(&self) -> Result<Policy> {
-        self.store.contribution_policy()
-    }
-    pub fn view(&self) -> Result<serde_json::Value> {
-        let policy = self.store.contribution_policy()?;
-        let bounds = *self.bounds.read().expect("contribution bounds");
-        Ok(serde_json::json!({
-            "policy": policy,
-            "defaults": { "daily_bytes": bounds.default_daily_bytes },
-            "ceiling": bounds.ceiling,
-        }))
-    }
-    pub fn apply(&self, settings: &mut Settings) -> Result<()> {
-        let policy = self.store.contribution_policy()?;
-        policy.validate()?;
-        policy.apply_to(settings);
-        Ok(())
-    }
-    pub(super) fn record_node(&self, ceiling: Ceiling, relay_budget: Option<MonthlyBudget>) {
-        *self.bounds.write().expect("contribution bounds") = NodeBounds {
-            ceiling,
-            default_daily_bytes: default_daily_bytes(relay_budget),
-        };
+impl Policy {
+    pub(super) fn view(self, settings: &Settings, limits: ConnectionLimits) -> serde_json::Value {
+        // Public traffic can fill the standard tier, but never the owner's reserve.
+        // Report aggregate limits, independent of current usage and per-source admission.
+        let tier = CapacityTier::Standard;
+        serde_json::json!({
+            "policy": self,
+            "defaults": {
+                "daily_bytes": default_daily_bytes(settings.relay_budget),
+                "connections": DEFAULT_PUBLIC_CONNECTIONS,
+            },
+            "ceiling": settings.ceiling,
+            "capacity": {
+                "senders": limits.sender_limit(tier).min(settings.access.share_limit(tier)),
+                "receivers": limits.receiver_limit(tier),
+                "receiver_reserve_divisor": crate::connection::RECEIVER_RESERVE_DIVISOR,
+            },
+        })
     }
 }
 

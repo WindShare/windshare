@@ -1,3 +1,4 @@
+use super::{CapacityTier, admission::admission_limit};
 use anyhow::{Result, ensure};
 
 // Waiting publishers should not consume the headroom for a recipient opening a link.
@@ -33,6 +34,14 @@ impl Default for ConnectionLimits {
 }
 
 impl ConnectionLimits {
+    pub(crate) const fn sender_limit(self, tier: CapacityTier) -> usize {
+        admission_limit(self.senders, tier)
+    }
+
+    pub(crate) const fn receiver_limit(self, tier: CapacityTier) -> usize {
+        admission_limit(self.receivers, tier)
+    }
+
     /// # Errors
     /// Rejects zero capacity and source budgets larger than their global budget.
     pub fn validate(self) -> Result<()> {

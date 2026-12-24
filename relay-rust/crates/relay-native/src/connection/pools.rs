@@ -3,7 +3,7 @@ use std::ops::{Index, IndexMut};
 
 // Keep the single operator-defined public ceiling, including receivers.
 // A small node must still have room for a sender and its first recipient.
-const RECEIVER_RESERVE_DIVISOR: usize = 4;
+pub const RECEIVER_RESERVE_DIVISOR: usize = 4;
 
 pub(super) const fn receiver_reserve(ceiling: usize) -> usize {
     if ceiling < 2 {

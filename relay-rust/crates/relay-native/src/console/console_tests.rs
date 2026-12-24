@@ -935,13 +935,13 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
             "enabled": true,
             "daily_bytes": null,
             "bytes_per_second": null,
-            "connections": 64,
+            "connections": null,
             "host_uplink": null,
         })
     );
     assert_eq!(
         initial.body["defaults"],
-        json!({"daily_bytes": 20_u64 * 1024 * 1024 * 1024})
+        json!({"daily_bytes": 20_u64 * 1024 * 1024 * 1024, "connections": 64})
     );
     assert_eq!(
         initial.body["ceiling"],
@@ -955,7 +955,7 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
         json!({"host_uplink": 0}),
         json!({"daily_bytes": u64::MAX}),
         json!({"enabled": null}),
-        json!({"connections": null}),
+        json!({"connections": 1}),
         json!({"enabled": true, "extra": 1}),
     ] {
         let rejected = call(Method::POST, &invalid, 10_000);
@@ -973,11 +973,8 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
     });
     let updated = call(Method::POST, &explicit, 20_000);
     assert_eq!(updated.status, StatusCode::OK);
-    assert_eq!(updated.body, json!({"policy": explicit}));
-    assert_eq!(
-        call(Method::GET, &json!({}), 20_000).body["policy"],
-        explicit
-    );
+    assert_eq!(updated.body["policy"], explicit);
+    assert_eq!(call(Method::GET, &json!({}), 20_000).body, updated.body);
 
     // Partial limit updates merge only specified fields and clear explicit nulls.
     let patched = call(
@@ -996,7 +993,7 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
         "host_uplink": 10_000_000,
     });
     assert_eq!(patched.status, StatusCode::OK);
-    assert_eq!(patched.body, json!({"policy": expected_after_patch}));
+    assert_eq!(patched.body["policy"], expected_after_patch);
     assert_eq!(
         call(Method::GET, &json!({}), 25_000).body["policy"],
         expected_after_patch
@@ -1021,21 +1018,23 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
         "host_uplink": u64::MAX,
     });
     assert_eq!(disabled.status, StatusCode::OK);
-    assert_eq!(disabled.body, json!({"policy": expected_disabled}));
+    assert_eq!(disabled.body["policy"], expected_disabled);
     let reenabled = call(Method::POST, &json!({"enabled": true}), 32_000);
     assert_eq!(reenabled.status, StatusCode::OK);
     assert_eq!(
-        reenabled.body,
+        reenabled.body["policy"],
         json!({
-            "policy": {
                 "enabled": true,
                 "daily_bytes": i64::MAX as u64,
                 "bytes_per_second": u64::MAX,
                 "connections": 10,
                 "host_uplink": u64::MAX,
-            }
         })
     );
+    let cleared = call(Method::POST, &json!({"connections": null}), 33_000);
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert_eq!(cleared.body["policy"]["connections"], Value::Null);
+    assert_eq!(node.access.public_connections(), 12);
 }
 
 #[test]

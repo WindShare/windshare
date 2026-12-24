@@ -32,7 +32,8 @@ fn configured_node() -> (TempDir, Endpoint, Runtime, Settings) {
     };
     let node = Runtime::default();
     node.identify(Identity::generate().unwrap()).unwrap();
-    node.install_settings(settings.clone(), store).unwrap();
+    node.install_settings(settings.clone(), store, None)
+        .unwrap();
     (directory, endpoint, node, settings)
 }
 
@@ -274,7 +275,8 @@ fn unpaced_relay_warns_once_per_transition_including_default_startup() {
         ..Settings::default()
     };
     let warnings = capture_pacing_warnings(|| {
-        node.install_settings(settings.clone(), store).unwrap();
+        node.install_settings(settings.clone(), store, None)
+            .unwrap();
     });
     assert_eq!(warnings, NO_WARNINGS);
 
@@ -325,7 +327,7 @@ fn unpaced_relay_warns_once_per_transition_including_default_startup() {
     let default_node = Runtime::default();
     let warnings = capture_pacing_warnings(|| {
         default_node
-            .install_settings(Settings::default(), default_store)
+            .install_settings(Settings::default(), default_store, None)
             .unwrap();
     });
     assert_eq!(warnings.len(), 1);
@@ -436,7 +438,7 @@ fn contribution_updates_apply_synchronously_even_when_config_file_is_broken() {
         enabled: false,
         daily_bytes: Some(4_096),
         bytes_per_second: Some(10_000_000),
-        connections: 32,
+        connections: Some(32),
         host_uplink: Some(25_000_000),
     };
     node.set_contribution(updated, now()).unwrap();
@@ -507,7 +509,7 @@ fn disabling_contribution_clears_community_caps_when_no_static_ceiling_is_config
             enabled: false,
             daily_bytes: Some(0),
             bytes_per_second: Some(1_000_000),
-            connections: 4,
+            connections: Some(4),
             host_uplink: Some(10_000_000),
         },
         now(),

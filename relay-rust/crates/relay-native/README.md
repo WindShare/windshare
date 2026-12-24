@@ -56,7 +56,8 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
 - Self-hosted contribution lives in SQLite. Edit it in the native console.
   The defaults allow `relay_budget / 60` per UTC day when a monthly `relay_budget`
   is configured (20 GiB per UTC day otherwise), unlimited public bandwidth (with
-  dynamic owner preemption), and 64 public connections (minimum 2). A quarter of
+  dynamic owner preemption), and 64 public connections (minimum 2). Clear the
+  connection field to restore the automatic limit. A quarter of
   the public ceiling (rounded up) is protected from new senders for recipients.
   `node.ceiling` can bound `daily_bytes`, `bytes_per_second` and `connections`.
   Owner traffic bypasses public pacing and the public daily budget.

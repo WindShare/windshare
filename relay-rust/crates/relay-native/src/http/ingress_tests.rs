@@ -703,15 +703,13 @@ async fn console_contribution_post_updates_discovery_synchronously_without_retai
     let receipt: serde_json::Value =
         serde_json::from_str(update_response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(
-        receipt,
+        receipt["policy"],
         serde_json::json!({
-            "policy": {
                 "enabled": false,
                 "daily_bytes": 1_048_576,
                 "bytes_per_second": 2_000_000,
                 "connections": 64,
                 "host_uplink": 20_000_000,
-            }
         })
     );
 

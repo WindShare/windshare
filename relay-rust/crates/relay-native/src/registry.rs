@@ -254,7 +254,7 @@ impl Server {
         limits.validate()?;
         let store = Database::open(database, endpoint.identity)?;
         let registry = Registry {
-            node: crate::node::Runtime::default(),
+            node: crate::node::Runtime::with_connection_limits(limits),
             actors: Mutex::new(BTreeMap::new()),
             releases: Releases::default(),
             store,

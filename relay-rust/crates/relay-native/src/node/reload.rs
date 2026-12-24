@@ -16,6 +16,7 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 
 struct PreparedSettings<'a> {
     settings: Settings,
+    contribution: Option<super::contribution::Policy>,
     budgets: BudgetRecords,
     controller: Option<Issuer>,
     access: Option<PreparedPolicy<'a>>,
@@ -33,14 +34,22 @@ impl Runtime {
     }
 
     pub(crate) fn has_local_contribution(&self) -> bool {
-        self.local_contribution.get().is_some()
+        self.state
+            .lock()
+            .expect("node state")
+            .local_contribution
+            .is_some()
     }
 
     pub(crate) fn contribution_view(&self) -> Result<serde_json::Value> {
-        self.local_contribution
-            .get()
-            .ok_or_else(|| anyhow!("local contribution policy is unavailable"))?
-            .view()
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("node state poisoned"))?;
+        let policy = state
+            .local_contribution
+            .ok_or_else(|| anyhow!("local contribution policy is unavailable"))?;
+        Ok(policy.view(&state.settings, self.connection_limits))
     }
 
     /// Merges, persists, and immediately publishes partial self-hosted contribution
@@ -49,22 +58,21 @@ impl Runtime {
         &self,
         changes: super::contribution::PolicyChanges,
         timestamp: i64,
-    ) -> Result<super::contribution::Policy> {
+    ) -> Result<serde_json::Value> {
         changes.validate()?;
-        let local = self
-            .local_contribution
-            .get()
-            .ok_or_else(|| anyhow!("local contribution policy is unavailable"))?;
         let writer = self.lock_control()?;
-        let previous = local.policy()?;
+        let (previous, mut settings) = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("node state poisoned"))?;
+            let previous = state
+                .local_contribution
+                .ok_or_else(|| anyhow!("local contribution policy is unavailable"))?;
+            (previous, state.settings.clone())
+        };
         let policy = changes.apply_to(previous);
         policy.validate()?;
-        let mut settings = self
-            .state
-            .lock()
-            .map_err(|_| anyhow!("node state poisoned"))?
-            .settings
-            .clone();
         ensure!(
             settings.authority.is_none(),
             "local contribution policy is unavailable with an accounting authority"
@@ -72,7 +80,9 @@ impl Runtime {
         policy.apply_to(&mut settings);
         let effective_daily_bytes = settings.contribution.daily_bytes;
         let effective_bytes_per_second = settings.contribution.bytes_per_second;
+        let effective_connections = policy.enabled.then_some(settings.access.public_connections);
         let generations = settings.validate()?;
+        let view = policy.view(&settings, self.connection_limits);
         self.commit_settings(settings, &generations, Some(policy), timestamp)?;
         drop(writer);
         tracing::info!(
@@ -84,11 +94,12 @@ impl Runtime {
             daily_bytes = policy.daily_bytes,
             effective_daily_bytes,
             connections = policy.connections,
+            effective_connections,
             public_bytes_per_second = policy.bytes_per_second,
             effective_bytes_per_second,
             host_uplink = policy.host_uplink,
         );
-        Ok(policy)
+        Ok(view)
     }
 
     #[cfg(test)]
@@ -110,9 +121,13 @@ impl Runtime {
         timestamp: i64,
     ) -> Result<()> {
         if settings.authority.is_none()
-            && let Some(local) = self.local_contribution.get()
+            && let Some(policy) = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("node state poisoned"))?
+                .local_contribution
         {
-            local.apply(&mut settings)?;
+            policy.apply_to(&mut settings);
             settings.validate()?;
         } else if settings.authority.is_some() {
             settings.contribution.daily_bytes = settings.ceiling.daily_bytes;
@@ -177,6 +192,7 @@ impl Runtime {
         self.publish_settings(
             PreparedSettings {
                 settings,
+                contribution,
                 budgets,
                 controller,
                 access,
@@ -189,6 +205,7 @@ impl Runtime {
     fn publish_settings(&self, prepared: PreparedSettings<'_>, timestamp: i64) {
         let PreparedSettings {
             settings,
+            contribution,
             budgets,
             controller,
             access,
@@ -196,7 +213,7 @@ impl Runtime {
         let mut state = self.state.lock().expect("node state");
         let changed = state.settings != settings;
         let was_public_exhausted = state.budgets.public_exhausted(&state.settings, timestamp);
-        let preempt_public = self.has_local_contribution()
+        let preempt_public = state.local_contribution.is_some()
             && settings.services.relay
             && settings.access.contributing
             && settings.authority.is_none();
@@ -207,6 +224,11 @@ impl Runtime {
             preempt_public,
             || {
                 state.budgets.advance(budgets);
+                // The console must observe the saved overrides and their active bounds
+                // from the same successful publication, including after a file reload.
+                if let Some(policy) = contribution {
+                    state.local_contribution = Some(policy);
+                }
                 state.settings = settings;
                 let publication = self.access.publish_policy(controller, access);
                 let availability = self.refresh_availability(&mut state, timestamp);
@@ -240,6 +262,8 @@ impl Runtime {
                 capacity_bytes_per_second = state.settings.ceiling.bytes_per_second,
                 monthly_relay_bytes = state.settings.relay_budget.map(|budget| budget.bytes),
                 public_daily_bytes = state.settings.contribution.daily_bytes,
+                public_connections = (state.settings.access.public_connections != usize::MAX)
+                    .then_some(state.settings.access.public_connections),
                 public_bytes_per_second = state.settings.contribution.bytes_per_second,
                 contributing = state.settings.access.contributing,
                 relay_enabled = state.settings.services.relay,
@@ -257,21 +281,16 @@ impl Runtime {
         let unpaced_relay = state.settings.services.relay
             && state.settings.ceiling.bytes_per_second.is_none()
             && state.settings.contribution.bytes_per_second.is_none()
-            && !self.has_local_contribution();
+            && state.local_contribution.is_none();
         let unpaced_warning = (unpaced_relay && !state.unpaced_relay_warned).then(|| {
             (
                 self.identity.get().map(|identity| identity.id().to_owned()),
                 state.settings.zone.clone(),
             )
         });
-        let ceiling = state.settings.ceiling;
-        let relay_budget = state.settings.relay_budget;
         state.unpaced_relay_warned = unpaced_relay;
         drop(state);
         availability.log();
-        if let Some(local) = self.local_contribution.get() {
-            local.record_node(ceiling, relay_budget);
-        }
         if let Some((node_id, zone)) = unpaced_warning {
             tracing::warn!(
                 event = "relay_pacing_disabled",

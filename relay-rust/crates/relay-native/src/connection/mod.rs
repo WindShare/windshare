@@ -28,6 +28,7 @@ mod limits;
 mod pools;
 pub use admission::{Admission, Capacity, CapacityTier, Refusal};
 pub use limits::ConnectionLimits;
+pub use pools::RECEIVER_RESERVE_DIVISOR;
 mod runtime;
 mod transport;
 mod write_window;

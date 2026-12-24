@@ -1,4 +1,4 @@
-import type { ContributionPolicy, ContributionPolicyChanges } from './api'
+import type { ContributionPolicy, ContributionPolicyChanges, ContributionSettings } from './api'
 
 export const GIB = 1024 ** 3
 export const BYTES_PER_MEGABIT = 125_000
@@ -10,21 +10,21 @@ export const MAX_DAILY_GIB = Math.floor(Number.MAX_SAFE_INTEGER / GIB)
 export const MAX_RATE_MBPS = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MEGABIT)
 export const MIN_CONNECTIONS = 2
 export const MAX_CONNECTIONS = Number.MAX_SAFE_INTEGER
-const RECEIVER_RESERVE_DIVISOR = 4
 const DISPLAY_FRACTION_DIGITS = 2
 const MIN_DISPLAYED_LIMIT = 10 ** -DISPLAY_FRACTION_DIGITS
 
 export function publicConnectionSplit(
-  limit: number,
-  ceiling?: number | null,
+  draft: string,
+  { defaults, ceiling, capacity }: Pick<ContributionSettings, 'defaults' | 'ceiling' | 'capacity'>,
 ): { maxSenders: number; reservedReceivers: number } | null {
-  if (!Number.isSafeInteger(limit) || limit < MIN_CONNECTIONS) return null
-  const effective =
-    ceiling != null && Number.isSafeInteger(ceiling) && ceiling >= MIN_CONNECTIONS
-      ? Math.min(limit, ceiling)
-      : limit
-  const reservedReceivers = Math.ceil(effective / RECEIVER_RESERVE_DIVISOR)
-  return { maxSenders: effective - reservedReceivers, reservedReceivers }
+  const parsed = parseOptionalScaledLimit(draft, 1, MIN_CONNECTIONS, MAX_CONNECTIONS)
+  if (!parsed.ok) return null
+  const effective = Math.min(parsed.value ?? defaults.connections, ceiling.connections ?? MAX_CONNECTIONS)
+  const reserve = Math.ceil(effective / capacity.receiver_reserve_divisor)
+  return {
+    maxSenders: Math.min(effective - reserve, capacity.senders),
+    reservedReceivers: Math.min(reserve, capacity.receivers),
+  }
 }
 
 export function formatLimit(
@@ -64,7 +64,7 @@ export function draftFromPolicy(policy: ContributionPolicy): ContributionLimitDr
   return {
     daily_bytes: policy.daily_bytes === null ? '' : String(policy.daily_bytes / GIB),
     bytes_per_second: policy.bytes_per_second === null ? '' : String(policy.bytes_per_second / BYTES_PER_MEGABIT),
-    connections: String(policy.connections),
+    connections: policy.connections === null ? '' : String(policy.connections),
     host_uplink: policy.host_uplink === null ? '' : String(policy.host_uplink / BYTES_PER_MEGABIT),
   }
 }
@@ -105,9 +105,9 @@ export function parseContributionChanges(edits: ContributionLimitEdits): Contrib
     changes.bytes_per_second = rate.value
   }
   if (edits.connections !== undefined) {
-    const connections = parseScaledLimit(edits.connections, 1, MIN_CONNECTIONS, MAX_CONNECTIONS)
-    if (connections === null) return null
-    changes.connections = connections
+    const connections = parseOptionalScaledLimit(edits.connections, 1, MIN_CONNECTIONS, MAX_CONNECTIONS)
+    if (!connections.ok) return null
+    changes.connections = connections.value
   }
   if (edits.host_uplink !== undefined) {
     const hostUplink = parseOptionalScaledLimit(edits.host_uplink, BYTES_PER_MEGABIT, 1, MAX_RATE_MBPS)
