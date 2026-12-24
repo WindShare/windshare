@@ -75,8 +75,7 @@ func newSender(parent context.Context, urls []string, fallback *startupFallback,
 	}
 	all := slices.Clone(urls)
 	if fallback != nil {
-		all = append(all, fallback.canaries...)
-		for _, wave := range fallback.later {
+		for _, wave := range fallback.standbyWaves {
 			all = append(all, wave...)
 		}
 	}
