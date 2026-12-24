@@ -9,11 +9,8 @@ use crate::{
 use anyhow::{Result, anyhow};
 use std::{
     collections::BTreeMap,
-    future::pending,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    future::{Future, pending},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -35,6 +32,7 @@ mod windows;
 use windows::Windows;
 
 pub enum Event {
+    Unattached,
     Connected(ConnectionRef, Box<Outbox>),
     Control(ConnectionRef, Vec<u8>),
     Frame(ConnectionRef, Vec<u8>),
@@ -44,10 +42,62 @@ pub enum Event {
     Closed(ConnectionRef, oneshot::Sender<()>),
 }
 
+// A socket owns a lease from lookup until its supervisor returns, including
+// the gaps before Connected and after Closed. Admission and the final inbox
+// close must be mutually exclusive, even when a new socket races with expiry.
+#[derive(Default)]
+pub struct Attachments(Mutex<usize>);
+
+impl Attachments {
+    pub const fn with_first_socket() -> Self {
+        Self(Mutex::new(1))
+    }
+
+    pub fn acquire(&self, tx: &mpsc::Sender<Event>) -> bool {
+        let mut count = self.0.lock().expect("socket attachments");
+        if tx.is_closed() {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    pub fn release(&self, tx: &mpsc::Sender<Event>) {
+        let mut count = self.0.lock().expect("socket attachments");
+        *count -= 1;
+        let last = *count == 0;
+        drop(count);
+        if last {
+            // A full inbox already guarantees another idle check.
+            let _ = tx.try_send(Event::Unattached);
+        }
+    }
+
+    fn close_if_unused(&self, inbox: &mut mpsc::Receiver<Event>) -> bool {
+        let count = self.0.lock().expect("socket attachments");
+        if *count != 0 || !inbox.is_empty() {
+            return false;
+        }
+        inbox.close();
+        drop(count);
+        true
+    }
+}
+
 type Committed = (WorkId, Result<Option<StoredAuthority>>);
 type Commit = JoinHandle<Committed>;
 
-pub struct Actor<S, E> {
+pub struct ActorStartup<S, E> {
+    pub store: S,
+    pub environment: E,
+    pub inbox: mpsc::Receiver<Event>,
+    pub attachments: Arc<Attachments>,
+    pub generation: Generation,
+    pub recovery: Recovery,
+    pub node: Runtime,
+}
+
+struct Actor<S, E> {
     relay: ShareRelay<NodeTrace>,
     identity: Identity,
     store: S,
@@ -58,7 +108,7 @@ pub struct Actor<S, E> {
     inbox: mpsc::Receiver<Event>,
     commit: Option<Commit>,
     retry: Option<(Instant, WorkId)>,
-    idle: Arc<AtomicBool>,
+    attachments: Arc<Attachments>,
     generation: Generation,
     node: Runtime,
     access_changes: watch::Receiver<u64>,
@@ -66,21 +116,33 @@ pub struct Actor<S, E> {
     scheduling: Arc<tokio::sync::Notify>,
 }
 
-impl<S: Persistence, E: Environment> Actor<S, E> {
-    pub async fn start(
-        store: S,
-        environment: E,
-        inbox: mpsc::Receiver<Event>,
-        idle: Arc<AtomicBool>,
-        generation: Generation,
-        recovery: Recovery,
-        node: Runtime,
-    ) -> Result<()> {
-        let identity = generation.identity();
-        let reader = store.clone();
-        let authority = generation
-            .spawn_blocking(move || reader.load(identity.share))
+impl<S: Persistence, E: Environment> ActorStartup<S, E> {
+    pub async fn load(self) -> Result<()> {
+        let share = self.generation.identity().share;
+        let reader = self.store.clone();
+        let authority = self
+            .generation
+            .spawn_blocking(move || reader.load(share))
             .await??;
+        self.restore(authority)?.await
+    }
+
+    // Rebuild the kernel and its lease before ingress can observe a partially
+    // populated quota. Storage work remains owned by the supervised task.
+    pub fn restore(
+        self,
+        authority: Option<StoredAuthority>,
+    ) -> Result<impl Future<Output = Result<()>>> {
+        let Self {
+            store,
+            environment,
+            inbox,
+            attachments,
+            generation,
+            recovery,
+            node,
+        } = self;
+        let identity = generation.identity();
         let restored =
             recovery.restore(identity, authority.as_ref().map(StoredAuthority::record))?;
         let (relay, initial) = ShareRelay::restore(
@@ -92,7 +154,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         )
         .map_err(|error| anyhow!("restore refused: {error:?}"))?;
         let access_changes = node.access.changes();
-        let mut actor = Self {
+        let mut actor = Actor {
             relay,
             identity,
             store,
@@ -103,7 +165,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             inbox,
             commit: None,
             retry: None,
-            idle,
+            attachments,
             generation,
             node,
             access_changes,
@@ -111,11 +173,13 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             scheduling: Arc::new(tokio::sync::Notify::new()),
         };
         actor.restore_residency()?;
-        actor.outputs(initial)?;
-        actor.run().await
+        Ok(actor.run(initial))
     }
+}
 
-    async fn run(&mut self) -> Result<()> {
+impl<S: Persistence, E: Environment> Actor<S, E> {
+    async fn run(mut self, initial: RelayStep) -> Result<()> {
+        self.outputs(initial)?;
         let mut capacity_tick = tokio::time::interval(Duration::from_secs(1));
         capacity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let _ = self.access_changes.borrow_and_update();
@@ -123,14 +187,14 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         loop {
             self.enforce_access_if_changed()?;
             self.sync_residency(self.environment.now());
-            self.idle.store(
-                self.ports.is_empty()
-                    && self.commit.is_none()
-                    && self.retry.is_none()
-                    && self.relay.deadline().is_none()
-                    && self.inbox.is_empty(),
-                Ordering::Release,
-            );
+            if self.ports.is_empty()
+                && self.commit.is_none()
+                && self.retry.is_none()
+                && self.relay.deadline().is_none()
+                && self.attachments.close_if_unused(&mut self.inbox)
+            {
+                return Ok(());
+            }
             let wake = self.wake();
             let scheduling = Arc::clone(&self.scheduling);
             let step = tokio::select! {

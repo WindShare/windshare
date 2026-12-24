@@ -19,7 +19,7 @@ pub use build_info::{build_info, version_line};
 pub use config::Endpoint;
 pub use connection::ConnectionLimits;
 pub use http::{OriginPolicy, SourcePolicy};
-pub use registry::Server;
+pub use registry::{Server, ServerSetup};
 pub use storage::Database;
 
 #[cfg(test)]

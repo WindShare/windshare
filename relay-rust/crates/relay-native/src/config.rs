@@ -83,7 +83,6 @@ pub const CONNECTION_ATTEMPTS: share::AttemptRate = share::AttemptRate {
     burst: 512,
     refill: Duration::from_millis(10),
 };
-pub const MAX_RESIDENT_SHARES: usize = 1024;
 const SHARE_CONTROL_CONNECTIONS: usize = 8;
 const SHARE_CONNECTION_ATTEMPTS: share::AttemptRate = share::AttemptRate {
     burst: 64,

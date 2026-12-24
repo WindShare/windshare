@@ -107,11 +107,21 @@ impl Database {
         self.0.residents.lock().expect("resident inventory").clone()
     }
 
+    pub(crate) fn has_resident(&self, share: ShareId) -> bool {
+        self.0
+            .residents
+            .lock()
+            .expect("resident inventory")
+            .contains_key(&share)
+    }
+
     pub(crate) fn generation(&self) -> NonZeroU64 {
         self.0.generation
     }
 
-    pub(crate) fn recoverable_records(&self, limit: usize) -> Result<Vec<Record>> {
+    // The exclusive host lease gives startup a consistent inventory. Return
+    // validated descriptors too, so restored actors need no second SQLite read.
+    pub(crate) fn recoverable_authorities(&self) -> Result<Vec<StoredAuthority>> {
         let connection = self
             .0
             .connection
@@ -122,7 +132,7 @@ impl Database {
             recovery_filter()
         ))?;
         let mut rows = statement.query([])?;
-        let mut records = Vec::new();
+        let mut authorities = Vec::new();
         // Only live routes and unfinished revocations need actors at startup.
         while let Some(row) = rows.next()? {
             let share = ShareId::new(
@@ -135,13 +145,13 @@ impl Database {
             let stored = StoredAuthority::decode(self.0.relay, share, &bytes, row.get(2)?)
                 .map_err(|error| anyhow!("invalid durable authority: {error:?}"))?;
             if !matches!(stored.record(), Record::Stopped(_)) {
-                ensure!(records.len() < limit, "recovering share capacity exhausted");
-                records.push(stored.record());
+                authorities.push(stored);
             }
         }
-        *self.0.residents.lock().expect("resident inventory") = records
+        *self.0.residents.lock().expect("resident inventory") = authorities
             .iter()
-            .filter_map(|record| {
+            .filter_map(|stored| {
+                let record = stored.record();
                 record
                     .live_attribution()
                     .map(|attribution| (record.share(), attribution))
@@ -150,7 +160,7 @@ impl Database {
         drop(rows);
         drop(statement);
         drop(connection);
-        Ok(records)
+        Ok(authorities)
     }
 }
 

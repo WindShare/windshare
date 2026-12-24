@@ -31,6 +31,9 @@ const PIPE_BYTES: usize = 16;
 #[path = "registry_http_tests.rs"]
 mod http;
 
+#[path = "registry_recovery_tests.rs"]
+mod recovery;
+
 struct HeldTransport {
     stream: DuplexStream,
     blocked: Arc<Notify>,
@@ -126,6 +129,7 @@ fn registry() -> (tempfile::TempDir, Registry, Fixture) {
     let registry = Registry {
         node: crate::node::Runtime::default(),
         actors: Mutex::new(BTreeMap::new()),
+        releases: Releases::default(),
         store,
         endpoint,
         environment: NativeEnvironment::new().unwrap(),
@@ -134,7 +138,7 @@ fn registry() -> (tempfile::TempDir, Registry, Fixture) {
 }
 
 #[tokio::test]
-async fn serving_without_node_configuration_reaps_expired_receipts_without_actors() {
+async fn serving_reaps_expired_receipts_without_actors() {
     use crate::storage::Persistence;
     let (directory, registry, fixture) = registry();
     let share = fixture.identity().share;
@@ -151,6 +155,8 @@ async fn serving_without_node_configuration_reaps_expired_receipts_without_actor
             ConnectionLimits::default(),
             &directory.path().join("authority.sqlite"),
         )
+        .unwrap()
+        .configure(crate::node::Settings::default(), None)
         .unwrap(),
         share,
     )
@@ -519,39 +525,43 @@ impl SignedShare {
     }
 }
 
-fn registry_with_single_share_quota(path: &Path) -> (Registry, &'static str) {
+const GUEST_SECRET: &str = "single-share-service-key";
+
+fn guest_policy() -> crate::node::access::Policy {
     use crate::node::access::Policy;
     use windshare_relay_access::{Credential, CredentialState, Digest};
 
-    const SECRET: &str = "single-share-service-key";
+    Policy {
+        anonymous: false,
+        shares_per_principal: 1,
+        credentials: vec![Credential {
+            source: windshare_relay_access::CredentialSource::Configuration,
+            principal: [7; 16],
+            id: [7; 16],
+            name: "guest".to_owned(),
+            digest: Digest::of(GUEST_SECRET.as_bytes()),
+            created_at: 0,
+            last_used_at: None,
+            state: CredentialState::Active,
+        }],
+        ..Policy::default()
+    }
+}
+
+fn registry_with_single_share_quota(path: &Path) -> (Registry, &'static str) {
     let endpoint = Endpoint::parse("ws://localhost:8787/v2/ws").unwrap();
     let store = Database::open(path, endpoint.identity).unwrap();
     let node = crate::node::Runtime::default();
-    node.access
-        .configure(Policy {
-            anonymous: false,
-            shares_per_principal: 1,
-            credentials: vec![Credential {
-                source: windshare_relay_access::CredentialSource::Configuration,
-                principal: [7; 16],
-                id: [7; 16],
-                name: "guest".to_owned(),
-                digest: Digest::of(SECRET.as_bytes()),
-                created_at: 0,
-                last_used_at: None,
-                state: CredentialState::Active,
-            }],
-            ..Policy::default()
-        })
-        .unwrap();
+    node.access.configure(guest_policy()).unwrap();
     let registry = Registry {
         node,
         actors: Mutex::new(BTreeMap::new()),
+        releases: Releases::default(),
         store,
         endpoint,
         environment: NativeEnvironment::new().unwrap(),
     };
-    (registry, SECRET)
+    (registry, GUEST_SECRET)
 }
 
 async fn connect_share(
@@ -559,7 +569,7 @@ async fn connect_share(
     share: ShareId,
     conn_id: u64,
     secret: Option<&str>,
-) -> (Arc<Handle>, connection::Writer) {
+) -> (Attachment, connection::Writer) {
     let handle = registry.attach(share, Standard).unwrap();
     let admission = crate::test_support::socket_admission_for(share);
     if let Some(secret) = secret {
@@ -593,7 +603,7 @@ async fn publish_share(
     share: &SignedShare,
     conn_id: u64,
     secret: &str,
-) -> (Arc<Handle>, connection::Writer) {
+) -> (Attachment, connection::Writer) {
     let (handle, mut writer) = connect_share(registry, share.share_id, conn_id, Some(secret)).await;
     handle
         .tx
@@ -628,7 +638,7 @@ async fn stop_share(
     share: &SignedShare,
     conn_id: u64,
     stop_id: [u8; 16],
-) -> (Arc<Handle>, connection::Writer) {
+) -> (Attachment, connection::Writer) {
     let (handle, mut writer) = connect_share(registry, share.share_id, conn_id, None).await;
     handle
         .tx

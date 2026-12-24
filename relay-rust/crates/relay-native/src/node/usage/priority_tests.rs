@@ -795,7 +795,7 @@ async fn partial_status_preserves_omitted_and_concurrently_requested_accounts() 
 }
 
 #[tokio::test]
-async fn beat_zero_status_refreshes_durable_restored_shares_before_actor_residency() {
+async fn beat_zero_status_refreshes_durable_shares_without_an_actor_lease() {
     use crate::node::{
         Settings,
         access::{Policy, TrustedIssuer},
@@ -832,16 +832,9 @@ async fn beat_zero_status_refreshes_durable_restored_shares_before_actor_residen
         .unwrap();
     drop(previous);
 
-    // Reopen and index recoverable records without calling `node.access.restore` yet,
-    // reproducing Beat 0 Status firing before spawned recovery actors finish loading.
+    // Committed ownership counts even when an actor holds no in-memory lease.
     let store = Database::open(&db_path, identity.relay).unwrap();
-    assert_eq!(
-        store
-            .recoverable_records(crate::config::MAX_RESIDENT_SHARES)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(store.recoverable_authorities().unwrap().len(), 1);
     let settings = Settings {
         access: Policy {
             trusted_issuers: vec![TrustedIssuer {

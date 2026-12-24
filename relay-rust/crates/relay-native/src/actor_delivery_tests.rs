@@ -578,16 +578,21 @@ impl DefaultCapacityShare {
         };
         let (tx, inbox) = mpsc::channel(64);
         let generation = Generation::new(signed.identity, store.clone());
-        let task = tokio::spawn(generation.track(Actor::start(
-            controlled,
-            environment,
-            inbox,
-            Arc::new(AtomicBool::new(false)),
-            generation.clone(),
-            Recovery::vacant(&store),
-            Runtime::default(),
-        )));
-        let task = generation.supervise(task);
+        let task = tokio::spawn(
+            generation.track(
+                ActorStartup {
+                    store: controlled,
+                    environment,
+                    inbox,
+                    attachments: Arc::new(Attachments::with_first_socket()),
+                    generation: generation.clone(),
+                    recovery: Recovery::vacant(&store),
+                    node: Runtime::default(),
+                }
+                .load(),
+            ),
+        );
+        let task = generation.supervise(task, crate::generation::Releases::default());
 
         let (sender_port, mut sender, _) = crate::connection::test_channel_for(
             connection(1),

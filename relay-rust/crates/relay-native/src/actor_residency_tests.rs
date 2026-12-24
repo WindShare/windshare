@@ -16,7 +16,8 @@ fn single_source_slot() -> Runtime {
     let node = Runtime::default();
     node.access
         .configure(Policy {
-            owner_reserved_shares: crate::config::MAX_RESIDENT_SHARES - 4,
+            max_resident_shares: 4,
+            owner_reserved_shares: 0,
             ..Policy::default()
         })
         .unwrap();

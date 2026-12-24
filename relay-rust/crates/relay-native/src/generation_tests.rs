@@ -18,7 +18,7 @@ async fn panic_keeps_descendants_fenced_and_release_evidence_is_identity_scoped(
         let _inbox = inbox;
         panic!("injected actor panic");
     }));
-    generation.supervise(actor);
+    generation.supervise(actor, Releases::default());
     events.closed().await;
     assert!(generation.recovery().is_err());
     release.send(()).unwrap();

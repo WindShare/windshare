@@ -31,6 +31,24 @@ fn anonymous_defaults_paths_and_explicit_policy_have_one_configuration_owner() {
     assert!(read(&value).1.unwrap().node.access.anonymous);
 }
 #[test]
+fn resident_limit_includes_owner_reserve_and_is_independent_of_connection_limits() {
+    let mut value = fixture();
+    let defaults = read(&value).1.unwrap();
+    assert_eq!(defaults.node.access.max_resident_shares, 1_024);
+    let reserve = defaults.node.access.owner_reserved_shares;
+    for invalid in [0, reserve] {
+        value["node"]["access"] = json!({"max_resident_shares": invalid});
+        assert!(read(&value).1.is_err());
+    }
+    value["node"]["access"] = json!({"max_resident_shares": 4_096});
+    let expanded = read(&value).1.unwrap();
+    assert_eq!(expanded.node.access.max_resident_shares, 4_096);
+    assert_eq!(expanded.connections.senders, defaults.connections.senders);
+    value["node"]["access"] = json!({"max_resident_shares": 1, "owner_reserved_shares": 0});
+    assert!(read(&value).1.is_ok());
+}
+
+#[test]
 fn invalid_ingress_configuration_is_rejected_before_startup() {
     let cases = [
         ("listen", json!("0.0.0.0:8484")),

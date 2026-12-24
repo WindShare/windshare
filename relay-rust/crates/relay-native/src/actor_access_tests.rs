@@ -1,4 +1,4 @@
-use super::{Actor, Event, Frozen, Generation, Recovery, Runtime, read};
+use super::{ActorStartup, Attachments, Event, Frozen, Generation, Recovery, Runtime, read};
 use crate::{
     connection::{self, Capacity, CapacityTier, ConnectionLimits, Writer},
     node::access::{AuthorityState, Bearer, Policy, TrustedIssuer},
@@ -9,10 +9,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64},
-    },
+    sync::{Arc, Mutex, atomic::AtomicU64},
     time::Duration,
 };
 use tokio::{sync::mpsc, time::timeout};
@@ -58,15 +55,20 @@ async fn with_sender(
         seeds: Arc::new(Mutex::new(VecDeque::from([fixture.seed(false)]))),
     };
     let (tx, inbox) = mpsc::channel(4);
-    let actor = tokio::spawn(generation.track(Actor::start(
-        store.clone(),
-        environment,
-        inbox,
-        Arc::new(AtomicBool::new(false)),
-        generation.clone(),
-        recovery,
-        node.clone(),
-    )));
+    let actor = tokio::spawn(
+        generation.track(
+            ActorStartup {
+                store: store.clone(),
+                environment,
+                inbox,
+                attachments: Arc::new(Attachments::with_first_socket()),
+                generation: generation.clone(),
+                recovery,
+                node: node.clone(),
+            }
+            .load(),
+        ),
+    );
     let admission = socket_admission();
     if let Some(bearer) = bearer {
         let mut bearer = Bearer::new(bearer);
@@ -353,15 +355,20 @@ async fn with_access_actor_seeds(
         seeds: Arc::new(Mutex::new(seeds)),
     };
     let (tx, inbox) = mpsc::channel(16);
-    let actor = tokio::spawn(generation.track(Actor::start(
-        store.clone(),
-        environment,
-        inbox,
-        Arc::new(AtomicBool::new(false)),
-        generation.clone(),
-        Recovery::vacant(&store),
-        node.clone(),
-    )));
+    let actor = tokio::spawn(
+        generation.track(
+            ActorStartup {
+                store: store.clone(),
+                environment,
+                inbox,
+                attachments: Arc::new(Attachments::with_first_socket()),
+                generation: generation.clone(),
+                recovery: Recovery::vacant(&store),
+                node: node.clone(),
+            }
+            .load(),
+        ),
+    );
     let capacity = Capacity::new(
         ConnectionLimits::default(),
         crate::config::CONNECTION_ATTEMPTS,

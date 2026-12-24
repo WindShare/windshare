@@ -177,6 +177,8 @@ async fn shutdown_joins_connected_sockets_and_incomplete_upgrades() {
         ConnectionLimits::default(),
         &directory.path().join("shutdown.sqlite"),
     )
+    .unwrap()
+    .configure(windshare_relay_native::node::Settings::default(), None)
     .unwrap();
     let (shutdown, ended) = oneshot::channel();
     let task = tokio::spawn(async move {

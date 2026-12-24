@@ -1,4 +1,4 @@
-use super::{Actor, Event, Frozen, Generation, Recovery, Runtime, read};
+use super::{ActorStartup, Attachments, Event, Frozen, Generation, Recovery, Runtime, read};
 use crate::{
     connection::{self, Admission, Capacity, CapacityTier, Closure, ConnectionLimits, Writer},
     node::access::Policy,
@@ -8,10 +8,7 @@ use crate::{
 use std::{
     collections::VecDeque,
     net::{IpAddr, Ipv4Addr},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64},
-    },
+    sync::{Arc, Mutex, atomic::AtomicU64},
     time::Duration,
 };
 use tokio::{
@@ -120,15 +117,20 @@ async fn with_role_actor(
     };
     let now = Arc::clone(&environment.now);
     let (tx, inbox) = mpsc::channel(16);
-    let actor = tokio::spawn(generation.track(Actor::start(
-        store.clone(),
-        environment,
-        inbox,
-        Arc::new(AtomicBool::new(false)),
-        generation.clone(),
-        Recovery::vacant(&store),
-        node.clone(),
-    )));
+    let actor = tokio::spawn(
+        generation.track(
+            ActorStartup {
+                store: store.clone(),
+                environment,
+                inbox,
+                attachments: Arc::new(Attachments::with_first_socket()),
+                generation: generation.clone(),
+                recovery: Recovery::vacant(&store),
+                node: node.clone(),
+            }
+            .load(),
+        ),
+    );
     let harness = RoleHarness { now, tx, node };
     exercise(&harness).await;
     drop(harness);

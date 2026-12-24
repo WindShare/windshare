@@ -68,6 +68,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         self.enforce_access_if_changed()?;
         let now = self.environment.now();
         let step = match event {
+            Event::Unattached => return Ok(()),
             Event::Connected(connection, mut writer) => {
                 let admission_share = writer.admission().share();
                 if admission_share != self.identity.share {

@@ -60,8 +60,11 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
   the public ceiling (rounded up) is protected from new senders for recipients.
   `node.ceiling` can bound `daily_bytes`, `bytes_per_second` and `connections`.
   Owner traffic bypasses public pacing and the public daily budget.
-- `node.access`: local credentials/owner principals, trusted issuer certificates,
-  `shares_per_principal` and `owner_reserved_shares`.
+- `node.access` sets credentials, trusted issuers and share limits.
+  `max_resident_shares` (1,024) includes and must exceed `owner_reserved_shares`
+  (32). Reducing the limit on reload or restart preserves existing shares
+  and blocks new ones until space opens. `shares_per_principal` (16) and
+  connection limits apply separately.
   New anonymous shares from one IPv4 address or IPv6 `/64` can use up to a
   quarter of the anonymous admission limit (rounded up, 217 by default).
   The original source keeps the charge through reconnects and the 60-second

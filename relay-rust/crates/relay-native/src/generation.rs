@@ -4,7 +4,7 @@ use std::{
     future::Future,
     num::NonZeroU64,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 use tokio::{
@@ -33,6 +33,25 @@ struct State {
 
 #[derive(Clone)]
 pub struct Generation(Arc<State>);
+
+// One receipt per registry slot. The next admission consumes only completed
+// generations, independent of the number of shares still online.
+#[derive(Clone, Default)]
+pub struct Releases(Arc<Mutex<Vec<Identity>>>);
+
+impl Releases {
+    pub fn take(&self) -> Vec<Identity> {
+        std::mem::take(&mut *self.0.lock().expect("released generations"))
+    }
+
+    fn publish(&self, generation: &Generation) {
+        let mut releases = self.0.lock().expect("released generations");
+        // A rebuild that observes Released must also see this receipt before
+        // it counts occupied slots. Never expose a receipt before cleanup.
+        generation.0.phase.send_replace(Phase::Released);
+        releases.push(generation.identity());
+    }
+}
 
 /// Evidence is issued by the host's empty inventory or a completed cleanup barrier.
 pub struct Recovery(Evidence);
@@ -177,7 +196,7 @@ impl Generation {
             .await;
     }
 
-    pub fn supervise(&self, actor: JoinHandle<Result<()>>) -> AbortHandle {
+    pub fn supervise(&self, actor: JoinHandle<Result<()>>, releases: Releases) -> AbortHandle {
         let abort = actor.abort_handle();
         let generation = self.clone();
         // This monitor is independent of the actor and the server's connection
@@ -193,7 +212,7 @@ impl Generation {
                     incarnation = ?generation.0.identity.incarnation, ?result),
             }
             generation.0.tasks.wait().await;
-            generation.0.phase.send_replace(Phase::Released);
+            releases.publish(&generation);
             tracing::debug!(event = "share_cleanup_released", share = ?generation.0.identity.share,
                 incarnation = ?generation.0.identity.incarnation);
         });

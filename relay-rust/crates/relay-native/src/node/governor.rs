@@ -32,7 +32,8 @@ use windshare_relay_access::{AccountId, Attribution, Issuer, Principal, entitlem
 use windshare_relay_core::{flow::FlowKey, sessions::SessionKey};
 
 const TICK: Duration = Duration::from_millis(5);
-const MAX_SESSIONS: usize = crate::config::MAX_RESIDENT_SHARES * crate::config::SHARE_MAX_SESSIONS;
+// Only forwarding sessions consume scheduler state. Idle routes need no lanes.
+const MAX_SESSIONS: usize = 65_536;
 const MAX_FRAME: u64 = windshare_relay_core::sessions::OpaqueHeader::MAX_ENCODED_BYTES as u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]

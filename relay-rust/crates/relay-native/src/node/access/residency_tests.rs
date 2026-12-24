@@ -17,7 +17,7 @@ fn anonymous_charges_follow_the_original_source_and_exempt_accounts() {
     let (service, ticket, _, _, mut policy) = identity();
     policy.anonymous = true;
     // Five public slots give each source two slots after rounding up.
-    policy.owner_reserved_shares = crate::config::MAX_RESIDENT_SHARES - 5;
+    policy.max_resident_shares = policy.owner_reserved_shares + 5;
     service.configure(policy).unwrap();
     let register = |id, ip| service.reserve(share(id), Attribution::Anonymous, ip);
     let first = register(1, LOCAL_SOURCE).unwrap();
@@ -46,7 +46,8 @@ fn ipv6_source_is_one_prefix_and_reloads_only_restrict_new_shares() {
     // Nine public slots leave eight for anonymous admission after the standard reserve.
     service
         .configure(Policy {
-            owner_reserved_shares: crate::config::MAX_RESIDENT_SHARES - 9,
+            max_resident_shares: 9,
+            owner_reserved_shares: 0,
             ..Policy::default()
         })
         .unwrap();
@@ -60,7 +61,8 @@ fn recovered_sender_can_resume_at_capacity_without_reassigning_other_leases() {
     let service = Service::default();
     service
         .configure(Policy {
-            owner_reserved_shares: crate::config::MAX_RESIDENT_SHARES - 4,
+            max_resident_shares: 4,
+            owner_reserved_shares: 0,
             ..Policy::default()
         })
         .unwrap();

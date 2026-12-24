@@ -209,7 +209,7 @@ impl Service {
     }
 
     pub(crate) fn may_offer_owner_reserve(&self, share: ShareId) -> bool {
-        // An owner's STOP or RESUME can arrive before residency is restored after a restart.
+        // An owner's STOP or RESUME can arrive while an actor is being rebuilt.
         // A hint never grants capacity: the retry must present a valid owner key.
         let state = self.read();
         state

@@ -1,25 +1,20 @@
 use crate::{
-    actor::{Actor, Event},
-    config::{
-        CONNECTION_ATTEMPTS, Endpoint, MAILBOX_CAPACITY, MAX_HTTP_REQUESTS, MAX_RESIDENT_SHARES,
-    },
-    connection::{Capacity, ConnectionLimits},
+    actor::{ActorStartup, Attachments, Event},
+    config::{CONNECTION_ATTEMPTS, Endpoint, MAILBOX_CAPACITY, MAX_HTTP_REQUESTS},
+    connection::{Capacity, CapacityTier, ConnectionLimits},
     environment::{Environment, NativeEnvironment, incarnation},
-    generation::{Generation, Recovery},
+    generation::{Generation, Recovery, Releases},
     http::{Ingress, OriginPolicy, SourcePolicy},
     socket,
     storage::Database,
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow};
 use std::{
     collections::BTreeMap,
     future::Future,
     num::NonZeroU64,
     path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tokio::{
     net::TcpListener,
@@ -31,8 +26,24 @@ use windshare_relay_core::{identifiers::ShareId, lifecycle::ConnectionRef, share
 pub struct Handle {
     pub tx: mpsc::Sender<Event>,
     pub generation: Generation,
-    idle: Arc<AtomicBool>,
+    attachments: Arc<Attachments>,
     task: AbortHandle,
+}
+
+pub struct Attachment(Arc<Handle>);
+
+impl std::ops::Deref for Attachment {
+    type Target = Handle;
+
+    fn deref(&self) -> &Handle {
+        &self.0
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        self.attachments.release(&self.tx);
+    }
 }
 
 impl Drop for Handle {
@@ -51,24 +62,48 @@ impl Handle {
 pub struct Registry {
     node: crate::node::Runtime,
     actors: Mutex<BTreeMap<ShareId, Arc<Handle>>>,
+    releases: Releases,
     store: Database,
     endpoint: Endpoint,
     environment: NativeEnvironment,
 }
 
 impl Registry {
-    pub fn attach(
-        &self,
-        share: ShareId,
-        tier: crate::connection::CapacityTier,
-    ) -> Result<Arc<Handle>> {
+    fn restore(&mut self) -> Result<()> {
+        let authorities = self.store.recoverable_authorities()?;
+        let limit = self.node.access.share_limit(CapacityTier::Owner);
+        let mut actors = BTreeMap::new();
+        // The host lease fences every predecessor. Only new shares compete for
+        // capacity; a smaller policy must still honour grace and unfinished STOP.
+        for authority in authorities {
+            let share = authority.record().share();
+            let handle = self.spawn(
+                share,
+                Recovery::vacant(&self.store),
+                Attachments::default(),
+                |startup| startup.restore(Some(authority)),
+            )?;
+            actors.insert(share, handle);
+        }
+        tracing::info!(
+            event = "share_inventory_restored",
+            host_generation = %self.store.generation(),
+            actors = actors.len(),
+            max_resident_shares = limit,
+            over_limit = actors.len().saturating_sub(limit),
+        );
+        self.actors = Mutex::new(actors);
+        Ok(())
+    }
+
+    pub fn attach(&self, share: ShareId, tier: CapacityTier) -> Result<Attachment> {
         let mut actors = self
             .actors
             .lock()
             .map_err(|_| anyhow!("registry poisoned"))?;
         let recovery = if let Some(handle) = actors.get(&share) {
-            if !handle.tx.is_closed() {
-                return Ok(Arc::clone(handle));
+            if handle.attachments.acquire(&handle.tx) {
+                return Ok(Attachment(Arc::clone(handle)));
             }
             handle.generation.recovery().inspect_err(|error| {
                 tracing::debug!(event = "share_rebuild_deferred", ?share,
@@ -77,50 +112,73 @@ impl Registry {
         } else {
             Recovery::vacant(&self.store)
         };
-        // A socket holds a strong lease even before its Connected event arrives.
-        // Eviction must cross the same cleanup barrier as failure. Retaining its
-        // slot prevents a vacant lookup from bypassing an unfinished generation.
-        actors.retain(|_, handle| {
-            if handle.generation.released() {
-                return false;
+        // Unfinished generations still fence their slot until transport and
+        // blocking storage work have both crossed the cleanup barrier.
+        for released in self.releases.take() {
+            if actors
+                .get(&released.share)
+                .is_some_and(|handle| handle.generation.identity() == released)
+            {
+                actors.remove(&released.share);
             }
-            if Arc::strong_count(handle) == 1 && handle.idle.load(Ordering::Acquire) {
-                handle.retire();
-            }
-            true
-        });
+        }
         let limit = self.node.access.share_limit(tier);
-        ensure!(actors.len() < limit, "resident share capacity exhausted");
+        // A failed actor can leave committed ownership behind. Its replacement
+        // must still process RESUME and STOP after a shrink. A retained STOP
+        // receipt alone cannot grant this exception.
+        if actors.len() >= limit && !self.store.has_resident(share) {
+            tracing::debug!(
+                event = "share_actor_capacity_reached",
+                ?share,
+                ?tier,
+                occupied = actors.len(),
+                limit
+            );
+            return Err(anyhow!("resident share capacity exhausted"));
+        }
+        let handle = self.spawn(
+            share,
+            recovery,
+            Attachments::with_first_socket(),
+            |startup| Ok(startup.load()),
+        )?;
+        actors.insert(share, Arc::clone(&handle));
+        drop(actors);
+        Ok(Attachment(handle))
+    }
+
+    fn spawn<F: Future<Output = Result<()>> + Send + 'static>(
+        &self,
+        share: ShareId,
+        recovery: Recovery,
+        attachments: Attachments,
+        start: impl FnOnce(ActorStartup<Database, NativeEnvironment>) -> Result<F>,
+    ) -> Result<Arc<Handle>> {
         let identity = Identity {
             relay: self.endpoint.identity,
             share,
             incarnation: incarnation()?,
         };
         let (tx, inbox) = mpsc::channel(MAILBOX_CAPACITY);
-        let idle = Arc::new(AtomicBool::new(false));
-        let store = self.store.clone();
-        let environment = self.environment.clone();
-        let activity = Arc::clone(&idle);
+        let attachments = Arc::new(attachments);
         let generation = Generation::new(identity, self.store.clone());
-        let task = tokio::spawn(generation.track(Actor::start(
-            store,
-            environment,
+        let actor = start(ActorStartup {
+            store: self.store.clone(),
+            environment: self.environment.clone(),
             inbox,
-            activity,
-            generation.clone(),
+            attachments: Arc::clone(&attachments),
+            generation: generation.clone(),
             recovery,
-            self.node.clone(),
-        )));
-        let task = generation.supervise(task);
-        let handle = Arc::new(Handle {
+            node: self.node.clone(),
+        })?;
+        let task = tokio::spawn(generation.track(actor));
+        let task = generation.supervise(task, self.releases.clone());
+        Ok(Arc::new(Handle {
             tx,
             generation,
-            idle,
+            attachments,
             task,
-        });
-        actors.insert(share, Arc::clone(&handle));
-        drop(actors);
-        Ok(handle)
+        }))
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -140,67 +198,79 @@ impl Registry {
     }
 }
 
-/// Owns one native listener's authority and bounded share actors.
+/// Holds the database lease while node identity and policy are installed.
+pub struct ServerSetup {
+    registry: Registry,
+    origins: OriginPolicy,
+    sources: SourcePolicy,
+    limits: ConnectionLimits,
+}
+
+impl ServerSetup {
+    pub fn node(&self) -> crate::node::Runtime {
+        self.registry.node.clone()
+    }
+
+    /// # Errors
+    /// Refuses invalid node settings, console state or durable share authority.
+    pub fn configure(
+        mut self,
+        settings: crate::node::Settings,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<Server> {
+        let node = &self.registry.node;
+        node.configure(settings, self.registry.store.clone())?;
+        node.open_console(&self.registry.endpoint, &self.registry.store)?;
+        self.registry.restore()?;
+        Ok(Server {
+            registry: Arc::new(self.registry),
+            origins: self.origins,
+            sources: self.sources,
+            limits: self.limits,
+            settings_path: path,
+        })
+    }
+}
+
+/// Owns one native listener's configured authority and recovered share actors.
 pub struct Server {
     registry: Arc<Registry>,
     origins: OriginPolicy,
     sources: SourcePolicy,
     limits: ConnectionLimits,
-    node: crate::node::Runtime,
     settings_path: Option<std::path::PathBuf>,
 }
 
 impl Server {
     /// # Errors
-    /// Refuses unknown authority, incompatible storage or too many recovering shares.
+    /// Refuses invalid connection limits, unknown authority or incompatible storage.
     pub fn open(
         endpoint: Endpoint,
         origins: OriginPolicy,
         sources: SourcePolicy,
         limits: ConnectionLimits,
         database: &Path,
-    ) -> Result<Self> {
+    ) -> Result<ServerSetup> {
         limits.validate()?;
         let store = Database::open(database, endpoint.identity)?;
-        let records = store.recoverable_records(MAX_RESIDENT_SHARES)?;
-        let node = crate::node::Runtime::default();
-        let registry = Arc::new(Registry {
-            node: node.clone(),
+        let registry = Registry {
+            node: crate::node::Runtime::default(),
             actors: Mutex::new(BTreeMap::new()),
+            releases: Releases::default(),
             store,
             endpoint,
             environment: NativeEnvironment::new()?,
-        });
-        // Lost-owner grace starts at process recovery, not at the next request.
-        for record in records {
-            registry.attach(record.share(), crate::connection::CapacityTier::Owner)?;
-        }
-        Ok(Self {
+        };
+        Ok(ServerSetup {
             registry,
             origins,
             sources,
             limits,
-            node,
-            settings_path: None,
         })
     }
 
-    /// # Errors
-    /// Enforces one durable node ledger before opening public ingress.
-    pub fn configure(
-        mut self,
-        settings: crate::node::Settings,
-        path: Option<std::path::PathBuf>,
-    ) -> Result<Self> {
-        self.node.configure(settings, self.registry.store.clone())?;
-        self.node
-            .open_console(&self.registry.endpoint, &self.registry.store)?;
-        self.settings_path = path;
-        Ok(self)
-    }
-
     pub fn node(&self) -> crate::node::Runtime {
-        self.node.clone()
+        self.registry.node.clone()
     }
 
     /// Runs until shutdown, isolating each socket's waits from share decisions.
@@ -212,6 +282,7 @@ impl Server {
         listener: TcpListener,
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
+        let node = &self.registry.node;
         let slots = Capacity::new(
             self.limits,
             CONNECTION_ATTEMPTS,
@@ -225,12 +296,12 @@ impl Server {
             slots,
             self.registry.environment.clone(),
         )
-        .with_node(self.node.clone());
+        .with_node(node.clone());
         ingress.discovery = Some(discovery.clone());
         let ingress = Arc::new(ingress);
         let gossip = discovery.run(
             receiver,
-            &self.node,
+            node,
             &self.registry.endpoint,
             &self.registry.store,
         );
@@ -245,11 +316,11 @@ impl Server {
         tokio::pin!(retention);
         let mut next_connection = NonZeroU64::MIN;
         tokio::pin!(shutdown);
-        let maintenance = self.node.maintain(self.settings_path);
+        let maintenance = node.maintain(self.settings_path);
         tokio::pin!(maintenance);
-        let scheduling = self.node.governor.run();
+        let scheduling = node.governor.run();
         tokio::pin!(scheduling);
-        let reporter = self.node.reporter()?;
+        let reporter = node.reporter()?;
         let reporting = async {
             if let Some(reporter) = &reporter {
                 reporter.run().await;

@@ -417,7 +417,8 @@ fn local_owner_capacity_is_preserved_when_public_residency_is_full() {
     let credential = owner_key();
     service
         .configure(Policy {
-            owner_reserved_shares: crate::config::MAX_RESIDENT_SHARES - 1,
+            max_resident_shares: 2,
+            owner_reserved_shares: 1,
             owner_principals: vec![credential.principal],
             credentials: vec![credential],
             ..Policy::default()

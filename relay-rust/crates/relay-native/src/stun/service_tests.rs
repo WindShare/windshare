@@ -85,6 +85,8 @@ async fn failed_listener_health_is_independent_of_siblings_and_relay_and_shutdow
         crate::ConnectionLimits::default(),
         &directory.path().join("relay.sqlite"),
     )
+    .unwrap()
+    .configure(crate::node::Settings::default(), None)
     .unwrap();
     let relay_stop = stop.clone();
     let relay_task = tokio::spawn(async move {

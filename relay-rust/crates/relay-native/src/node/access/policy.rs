@@ -8,6 +8,7 @@ use std::{
 };
 use windshare_relay_access::{Credential, Issuer, trust::Generation};
 
+const DEFAULT_RESIDENT_SHARES: usize = 1_024;
 const DEFAULT_PRINCIPAL_SHARES: usize = 16;
 const DEFAULT_OWNER_RESERVE: usize = 32;
 pub(super) const STANDARD_CAPACITY_DIVISOR: usize = 8;
@@ -27,6 +28,7 @@ pub struct Policy {
     pub(crate) contributing: bool,
     #[serde(skip, default = "unlimited_connections")]
     pub(crate) public_connections: usize,
+    pub max_resident_shares: usize,
     pub shares_per_principal: usize,
     pub owner_reserved_shares: usize,
     pub trusted_issuers: Vec<TrustedIssuer>,
@@ -60,6 +62,7 @@ impl Default for Policy {
             anonymous: true,
             contributing: true,
             public_connections: usize::MAX,
+            max_resident_shares: DEFAULT_RESIDENT_SHARES,
             shares_per_principal: DEFAULT_PRINCIPAL_SHARES,
             owner_reserved_shares: DEFAULT_OWNER_RESERVE,
             trusted_issuers: Vec::new(),
@@ -72,9 +75,12 @@ impl Default for Policy {
 impl Policy {
     pub(in crate::node) fn generations(&self) -> Result<Vec<Generation>> {
         ensure!(
-            self.shares_per_principal > 0
-                && self.owner_reserved_shares < crate::config::MAX_RESIDENT_SHARES,
-            "invalid resident admission limits"
+            self.max_resident_shares > self.owner_reserved_shares,
+            "max_resident_shares must exceed owner_reserved_shares"
+        );
+        ensure!(
+            self.shares_per_principal > 0,
+            "shares_per_principal must be positive"
         );
         let mut roots = BTreeSet::new();
         self.trusted_issuers

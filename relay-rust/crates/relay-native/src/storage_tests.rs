@@ -25,10 +25,9 @@ fn durable_transactions_replay_without_overwriting_other_authority() {
 
     let database = Database::open(&path, identity.relay).unwrap();
     assert!(database.generation() > first_generation);
-    assert!(matches!(
-        database.recoverable_records(10).unwrap().as_slice(),
-        [Record::Published(_)]
-    ));
+    let recovered = database.recoverable_authorities().unwrap();
+    assert_eq!(recovered, [database.load(identity.share).unwrap().unwrap()]);
+    assert!(matches!(recovered[0].record(), Record::Published(_)));
     for work in &works[1..] {
         database.execute(identity.share, work).unwrap();
         database.execute(identity.share, work).unwrap();
@@ -135,7 +134,7 @@ fn unknown_or_corrupt_authority_is_not_absence() {
         .execute("UPDATE shares SET descriptor=x'00'", [])
         .unwrap();
     assert!(database.load(identity.share).is_err());
-    assert!(database.recoverable_records(10).is_err());
+    assert!(database.recoverable_authorities().is_err());
     drop(database);
     assert!(Database::open(&path, RelayIdentity::new([1; 32]).unwrap()).is_err());
 }
@@ -164,7 +163,7 @@ fn resident_inventory_tracks_live_attributions_across_recovery_and_stop() {
 
     let database = Database::open(&path, identity.relay).unwrap();
     assert!(database.resident_inventory().is_empty());
-    let records = database.recoverable_records(10).unwrap();
+    let records = database.recoverable_authorities().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(
         database.resident_inventory(),
@@ -193,7 +192,7 @@ fn indexed_expiry_is_inclusive_and_stale_deletes_never_erase_republication() {
         panic!("receipt")
     };
     let expiry = receipt.expires_at();
-    assert_eq!(db.recoverable_records(0).unwrap(), []);
+    assert_eq!(db.recoverable_authorities().unwrap(), []);
     assert_eq!(db.expire_stopped(UnixMillis(expiry.0 - 1)).unwrap(), 0);
     assert_eq!(db.expire_stopped(expiry).unwrap(), 1);
     let lazy = Storage::CompareExchange {

@@ -182,8 +182,8 @@ impl Service {
         })
     }
 
-    // Recovery actors may still be starting at the first heartbeat. Merge by
-    // share before counting so restored and live views cannot double count.
+    // Committed shares survive actor rebuilds and reservations precede commit.
+    // Merge by share so the two views cannot double count.
     pub(super) fn resident_snapshot(
         &self,
         issuer: Issuer,
@@ -378,9 +378,9 @@ impl State {
 
     fn share_limit(&self, tier: crate::connection::CapacityTier) -> usize {
         use crate::connection::CapacityTier;
-        let public = crate::config::MAX_RESIDENT_SHARES - self.policy.owner_reserved_shares;
+        let public = self.policy.max_resident_shares - self.policy.owner_reserved_shares;
         match tier {
-            CapacityTier::Owner => crate::config::MAX_RESIDENT_SHARES,
+            CapacityTier::Owner => self.policy.max_resident_shares,
             CapacityTier::Standard => public,
             CapacityTier::Anonymous => public - public / policy::STANDARD_CAPACITY_DIVISOR,
         }

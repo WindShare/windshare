@@ -6,7 +6,10 @@ use crate::{
 use anyhow::bail;
 use std::{
     collections::VecDeque,
-    sync::{Mutex, atomic::AtomicU64},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::time::timeout;
 use windshare_relay_core::{
@@ -118,16 +121,21 @@ impl Harness {
         };
         let (tx, inbox) = mpsc::channel(32);
         let generation = Generation::new(identity, store.clone());
-        let task = tokio::spawn(generation.track(Actor::start(
-            controlled,
-            environment.clone(),
-            inbox,
-            Arc::new(AtomicBool::new(false)),
-            generation.clone(),
-            Recovery::vacant(&store),
-            Runtime::default(),
-        )));
-        let task = generation.supervise(task);
+        let task = tokio::spawn(
+            generation.track(
+                ActorStartup {
+                    store: controlled,
+                    environment: environment.clone(),
+                    inbox,
+                    attachments: Arc::new(Attachments::with_first_socket()),
+                    generation: generation.clone(),
+                    recovery: Recovery::vacant(&store),
+                    node: Runtime::default(),
+                }
+                .load(),
+            ),
+        );
+        let task = generation.supervise(task, crate::generation::Releases::default());
         let (stop_tx, mut stopper, _stop_closure) =
             crate::connection::test_channel(connection(2), crate::node::Runtime::default());
         tx.send(Event::Connected(connection(2), Box::new(stop_tx)))
@@ -281,22 +289,26 @@ async fn startup_recovers_committed_registration_and_interrupted_stop_from_sqlit
         }
         drop(store);
         let store = Database::open(&path, identity.relay).unwrap();
-        let idle = Arc::new(AtomicBool::new(false));
         let (_tx, inbox) = mpsc::channel(8);
         let environment = Frozen {
             now: Arc::new(AtomicU64::new(fixture.now(false).0)),
             seeds: Arc::new(Mutex::new(VecDeque::new())),
         };
         let generation = Generation::new(identity, store.clone());
-        let task = tokio::spawn(generation.track(Actor::start(
-            store.clone(),
-            environment,
-            inbox,
-            Arc::clone(&idle),
-            generation.clone(),
-            Recovery::vacant(&store),
-            Runtime::default(),
-        )));
+        let task = tokio::spawn(
+            generation.track(
+                ActorStartup {
+                    store: store.clone(),
+                    environment,
+                    inbox,
+                    attachments: Arc::new(Attachments::with_first_socket()),
+                    generation: generation.clone(),
+                    recovery: Recovery::vacant(&store),
+                    node: Runtime::default(),
+                }
+                .load(),
+            ),
+        );
         timeout(Duration::from_secs(3), async {
             while !matches!(
                 store
@@ -393,20 +405,24 @@ async fn cancelled_actor_cannot_lose_a_blocking_commit() {
     };
     let generation = Generation::new(identity, host.store.clone());
     let (_tx, inbox) = mpsc::channel(8);
-    let idle = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn(generation.track(Actor::start(
-        host.store.clone(),
-        Frozen {
-            now: Arc::new(AtomicU64::new(host.fixture.now(false).0)),
-            seeds: Arc::new(Mutex::new(VecDeque::new())),
-        },
-        inbox,
-        Arc::clone(&idle),
-        generation.clone(),
-        host.generation.recovery().unwrap(),
-        Runtime::default(),
-    )));
-    let abort = generation.supervise(task);
+    let task = tokio::spawn(
+        generation.track(
+            ActorStartup {
+                store: host.store.clone(),
+                environment: Frozen {
+                    now: Arc::new(AtomicU64::new(host.fixture.now(false).0)),
+                    seeds: Arc::new(Mutex::new(VecDeque::new())),
+                },
+                inbox,
+                attachments: Arc::new(Attachments::with_first_socket()),
+                generation: generation.clone(),
+                recovery: host.generation.recovery().unwrap(),
+                node: Runtime::default(),
+            }
+            .load(),
+        ),
+    );
+    let abort = generation.supervise(task, crate::generation::Releases::default());
     timeout(Duration::from_secs(3), async {
         while !matches!(
             host.store
@@ -481,15 +497,20 @@ async fn graceful_mailbox_close_drains_in_flight_commit_before_returning() {
     };
     let (tx, inbox) = mpsc::channel(16);
     let generation = Generation::new(identity, store.clone());
-    let actor = tokio::spawn(generation.track(Actor::start(
-        controlled,
-        environment,
-        inbox,
-        Arc::new(AtomicBool::new(false)),
-        generation.clone(),
-        Recovery::vacant(&store),
-        Runtime::default(),
-    )));
+    let actor = tokio::spawn(
+        generation.track(
+            ActorStartup {
+                store: controlled,
+                environment,
+                inbox,
+                attachments: Arc::new(Attachments::with_first_socket()),
+                generation: generation.clone(),
+                recovery: Recovery::vacant(&store),
+                node: Runtime::default(),
+            }
+            .load(),
+        ),
+    );
     let (sender_tx, mut sender, _closure) =
         crate::connection::test_channel(connection(1), Runtime::default());
     tx.send(Event::Connected(connection(1), Box::new(sender_tx)))
