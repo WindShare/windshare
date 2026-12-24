@@ -47,16 +47,12 @@ impl Desktop {
     ) -> Div {
         let locale = language(cx);
         let id = share.id;
-        let hint = row()
+        // Reuse the two lines so choosing a timeout never pushes the
+        // neighboring share controls onto a new row.
+        let mut hint = row()
             .gap(px(7.))
             .child(icon(Icon::Monitor, 16.).text_color(theme.muted_text()))
             .child(theme.caption(locale.text(Text::KeepOpenToReceive)));
-        // Reserve the same space throughout the reveal so the primary action
-        // and QR code stay put when the host confirms the actual policy.
-        let content = column()
-            .min_w_0()
-            .opacity(if ready { 1. } else { 0. })
-            .child(hint);
         let mut policy = row()
             .min_h(px(COMPACT_BUTTON_HEIGHT))
             .flex_wrap()
@@ -66,23 +62,17 @@ impl Desktop {
                 idle: Some(idle), ..
             } = share.state
         {
-            policy = policy.child(theme.caption(locale.share_idle(idle.hours)));
-            let button = |key: &'static str, text: String, action: Action| {
-                Button::new((key, id), text)
-                    .style(ButtonStyle::Quiet)
-                    .compact()
-                    .on_press(
-                        cx.listener(move |this, (), window, cx| this.dispatch(action, window, cx)),
-                    )
-            };
-            if idle.can_extend && self.idle_choices_for == Some(id) {
+            let choosing = idle.can_extend && self.idle_choices_for == Some(id);
+            let timeout = theme.caption(locale.share_idle(idle.hours));
+            if choosing {
+                hint = timeout;
                 for hours in EXTENSIONS.into_iter().filter(|hours| *hours > idle.hours) {
                     policy = policy.child(
                         Button::new(
                             ("idle-choice", usize::from(hours)),
                             locale.idle_choice(hours),
                         )
-                        .style(ButtonStyle::Quiet)
+                        .style(ButtonStyle::Secondary)
                         .compact()
                         .on_press(cx.listener(
                             move |this, (), window, cx| {
@@ -91,19 +81,30 @@ impl Desktop {
                         )),
                     );
                 }
-                policy = policy.child(button(
-                    "idle-cancel",
-                    locale.text(Text::Cancel).into(),
-                    Action::ToggleIdleChoices(id),
-                ));
-            } else if idle.can_extend {
-                policy = policy.child(button(
-                    "idle-extend",
-                    locale.text(Text::ExtendIdle).into(),
-                    Action::ToggleIdleChoices(id),
-                ));
+            } else {
+                policy = policy.child(timeout);
+            }
+            if idle.can_extend {
+                let label = if choosing {
+                    Text::Cancel
+                } else {
+                    Text::ExtendIdle
+                };
+                policy = policy.child(
+                    Button::new(("idle-toggle", id), locale.text(label))
+                        .style(ButtonStyle::Quiet)
+                        .compact()
+                        .on_press(cx.listener(move |this, (), window, cx| {
+                            this.dispatch(Action::ToggleIdleChoices(id), window, cx);
+                        })),
+                );
             }
         }
-        content.child(policy)
+        column()
+            .min_w_0()
+            .gap(px(4.))
+            .opacity(if ready { 1. } else { 0. })
+            .child(hint)
+            .child(policy)
     }
 }

@@ -20,14 +20,14 @@ const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 impl Language {
     pub fn share_idle(self, hours: u8) -> String {
         match self {
-            Self::English => format!("Stops after {hours} hours without access"),
+            Self::English => format!("Stops if idle for {hours}h"),
             Self::SimplifiedChinese => format!("连续 {hours} 小时无人访问自动停止"),
         }
     }
 
     pub fn idle_choice(self, hours: u8) -> String {
         match self {
-            Self::English => format!("{hours} hours"),
+            Self::English => format!("{hours}h"),
             Self::SimplifiedChinese => format!("{hours} 小时"),
         }
     }
