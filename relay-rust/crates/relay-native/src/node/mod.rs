@@ -1,6 +1,8 @@
 //! Node authority is shared by admission, discovery and every existing transport.
 pub mod access;
 mod budget;
+mod capacity;
+pub use capacity::CapacityDefaults;
 pub(crate) mod governor;
 mod identity;
 mod idle;

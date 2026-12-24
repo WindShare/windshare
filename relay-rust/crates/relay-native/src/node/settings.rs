@@ -86,6 +86,8 @@ pub struct Settings {
     pub relay_budget: Option<MonthlyBudget>,
     #[serde(skip)]
     pub contribution: ContributionLimits,
+    #[serde(skip)]
+    pub capacity_defaults: super::CapacityDefaults,
 }
 
 fn global_zone() -> String {
@@ -107,6 +109,7 @@ impl Default for Settings {
             services: Services::default(),
             relay_budget: None,
             contribution: ContributionLimits::default(),
+            capacity_defaults: super::CapacityDefaults::default(),
         }
     }
 }

@@ -8,7 +8,6 @@ const DEFAULT_DAILY_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const MONTHLY_BUDGET_DAYS: u64 = 30;
 const MONTHLY_PUBLIC_SHARE_DIVISOR: u64 = 2;
 const MONTHLY_PUBLIC_DAILY_DIVISOR: u64 = MONTHLY_BUDGET_DAYS * MONTHLY_PUBLIC_SHARE_DIVISOR;
-const DEFAULT_PUBLIC_CONNECTIONS: usize = 64;
 // A public share requires at least one sender and one recipient connection.
 pub const MIN_PUBLIC_CONNECTIONS: usize = 2;
 
@@ -69,7 +68,7 @@ impl Policy {
             settings.host_uplink = self.host_uplink;
             settings.access.public_connections = self
                 .connections
-                .unwrap_or(DEFAULT_PUBLIC_CONNECTIONS)
+                .unwrap_or(settings.capacity_defaults.public_connections)
                 .min(limit.connections.unwrap_or(usize::MAX));
         } else {
             // Community caps stop applying once contribution is disabled so local
@@ -173,7 +172,7 @@ impl Policy {
             "policy": self,
             "defaults": {
                 "daily_bytes": default_daily_bytes(settings.relay_budget),
-                "connections": DEFAULT_PUBLIC_CONNECTIONS,
+                "connections": settings.capacity_defaults.public_connections,
             },
             "ceiling": settings.ceiling,
             "capacity": {

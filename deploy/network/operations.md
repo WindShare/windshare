@@ -178,7 +178,7 @@ Monitor TLS expiry and public UDP STUN reachability externally. On mainland fron
 
 Replace explicit `connections.business` and `business_per_source` settings with
 [role limits](../../relay-rust/crates/relay-native/README.md#configuration) before upgrading.
-On Nginx hosts, also merge [worker limits](nginx-workers.conf.template) into the main Nginx config before upgrading so Nginx does not hit its default 768-connection limit ahead of `wsrelay`'s separate sender and receiver pools (800 default WebSockets = 1600 Nginx connections).
+On Nginx hosts, merge [worker limits](nginx-workers.conf.template) into the main Nginx config before upgrading. Budget two Nginx connections per proxied WebSocket plus upgrade and reconnect headroom. Check the active pools in `node_settings_changed`.
 
 Keep node state in `/var/lib/windshare-network`. For **node schema v9**, back up the old database and start with a fresh relay SQLite database. Keep the identity file and separate `.console.sqlite`. This resets self-hosted `contribution` policy and `relay_budgets`.
 

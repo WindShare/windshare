@@ -13,22 +13,11 @@ fn runtime(bytes: u64) -> (tempfile::TempDir, Runtime) {
     let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();
     let store = Database::open(&directory.path().join("node.sqlite"), endpoint.identity).unwrap();
     let settings = Settings {
-        authority: None,
-        operator: String::new(),
-        provider: String::new(),
-        bootstrap_nodes: Vec::new(),
-        ceiling: crate::node::Ceiling::default(),
-        host_uplink: None,
-        zone: "global".into(),
-        region: String::new(),
-        stun_urls: Vec::new(),
-        access: super::access::Policy::default(),
-        contribution: ContributionLimits::default(),
-        services: Services::default(),
         relay_budget: Some(MonthlyBudget {
             bytes,
             reset_day_utc: 1,
         }),
+        ..Settings::default()
     };
     (directory, Runtime::new(settings, store).unwrap())
 }

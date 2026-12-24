@@ -264,6 +264,10 @@ impl Runtime {
                 public_daily_bytes = state.settings.contribution.daily_bytes,
                 public_connections = (state.settings.access.public_connections != usize::MAX)
                     .then_some(state.settings.access.public_connections),
+                sender_limit = self.connection_limits.senders,
+                receiver_limit = self.connection_limits.receivers,
+                control_limit = self.connection_limits.controls,
+                resident_limit = state.settings.access.max_resident_shares,
                 public_bytes_per_second = state.settings.contribution.bytes_per_second,
                 contributing = state.settings.access.contributing,
                 relay_enabled = state.settings.services.relay,

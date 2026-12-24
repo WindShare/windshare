@@ -47,6 +47,34 @@ struct Proxy {
     header: String,
 }
 
+// The strict Configuration decode validates all fields and rejects duplicate keys.
+// This projection distinguishes omitted fields from explicit values equal to the
+// base defaults without retaining a second copy of credentials or other settings.
+#[derive(Deserialize)]
+struct CapacityOverrides {
+    #[serde(default)]
+    connections: PoolOverrides,
+    node: NodeOverrides,
+}
+
+#[derive(Default, Deserialize)]
+struct PoolOverrides {
+    senders: Option<usize>,
+    receivers: Option<usize>,
+    controls: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct NodeOverrides {
+    #[serde(default)]
+    access: AccessOverrides,
+}
+
+#[derive(Default, Deserialize)]
+struct AccessOverrides {
+    max_resident_shares: Option<usize>,
+}
+
 impl Configuration {
     /// # Errors
     /// Rejects ambiguous endpoints, origins and authority configuration before binding.
@@ -55,7 +83,19 @@ impl Configuration {
     }
 
     pub(super) fn read_bytes(path: &Path, bytes: &[u8]) -> Result<Self> {
+        Self::decode(path, bytes, super::CapacityDefaults::host)
+    }
+
+    fn decode(
+        path: &Path,
+        bytes: &[u8],
+        defaults: impl FnOnce() -> super::CapacityDefaults,
+    ) -> Result<Self> {
         let mut config: Self = serde_json::from_slice(bytes)?;
+        if config.node.authority.is_none() {
+            let overrides: CapacityOverrides = serde_json::from_slice(bytes)?;
+            config.apply_defaults(defaults(), overrides);
+        }
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         if config.database.is_relative() {
             config.database = parent.join(&config.database);
@@ -76,6 +116,22 @@ impl Configuration {
             Endpoint::parse(endpoint)?;
         }
         Ok(config)
+    }
+
+    fn apply_defaults(&mut self, defaults: super::CapacityDefaults, overrides: CapacityOverrides) {
+        let pools = defaults.pools();
+        let explicit = overrides.connections;
+        self.connections.senders = explicit.senders.unwrap_or(pools.senders);
+        self.connections.receivers = explicit.receivers.unwrap_or(pools.receivers);
+        self.connections.controls = explicit.controls.unwrap_or(pools.controls);
+        if overrides.node.access.max_resident_shares.is_none() {
+            self.node.access.max_resident_shares = self
+                .node
+                .access
+                .max_resident_shares
+                .max(defaults.resident_shares());
+        }
+        self.node.capacity_defaults = defaults;
     }
 
     /// # Errors

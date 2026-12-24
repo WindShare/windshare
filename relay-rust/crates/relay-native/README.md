@@ -30,7 +30,10 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
 - Per 60-second window, admin login allows 12 attempts per source and 48 per node.
   New device pairings allow 30 per source and 120 per node. Each IPv4 address or IPv6
   `/64` shares one source allowance. Retrying an existing pairing costs no additional slot.
-- `connections`: independent `senders` (512), `receivers` (256), `controls` (32).
+- `connections` has independent sender, receiver and control pools. Base limits
+  are `senders` 512, `receivers` 256 and `controls` 32. Self-hosted defaults
+  grow with the automatic public limit to at least 100%, 50% and 6.25% of it,
+  respectively. Set individual fields to override them and restart the relay.
   Per-IP limits are `senders_per_source` (128), `receivers_per_source` (128) and
   `controls_per_source` (8). Replace the former `business` settings before restart.
   The three capacity tiers are anonymous, standard and owner. A non-anonymous
@@ -45,8 +48,8 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
   get a bounded temporary sender overlap (up to 1/8, rounded up, of each sender
   limit: global, per IP, and public) without consuming control/STOP slots or
   eroding reserved receiver headroom. If fronting `wsrelay` with Nginx, raise
-  `worker_connections` and `worker_rlimit_nofile` (800 default WebSockets
-  require 1600+ proxied connections, exceeding Nginx's default 768 limit).
+  `worker_connections` and `worker_rlimit_nofile` to cover two connections per
+  proxied WebSocket plus upgrade and reconnect headroom.
 - `stun`: `udp_addresses`, optional `admin_address`, and `limits`;
   see [STUN](../../../docs/stun.md).
 - `node` sets services, locality hints, STUN endpoints, optional monthly billing
@@ -56,18 +59,24 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
 - Self-hosted contribution lives in SQLite. Edit it in the native console.
   The defaults allow `relay_budget / 60` per UTC day when a monthly `relay_budget`
   is configured (20 GiB per UTC day otherwise), unlimited public bandwidth (with
-  dynamic owner preemption), and 64 public connections (minimum 2). Clear the
-  connection field to restore the automatic limit. A quarter of
-  the public ceiling (rounded up) is protected from new senders for recipients.
+  dynamic owner preemption), and an automatic public connection limit. Clear
+  the field to restore automatic sizing. Saved numbers (including 64) stay fixed.
+  A quarter of the public limit (rounded up) is protected for recipients.
   `node.ceiling` can bound `daily_bytes`, `bytes_per_second` and `connections`.
   Owner traffic bypasses public pacing and the public daily budget.
+- At startup, Linux and Windows select a power of two from 64 to 4,096,
+  budgeting 2 MiB per public connection. Linux also applies the lowest visible
+  cgroup memory limit and budgets two open files per connection. Unknown memory
+  defaults to 64. The console accepts overrides of at least 2. Role pools
+  and per-source limits still apply. Authority nodes retain the base limits.
 - `node.access` sets credentials, trusted issuers and share limits.
-  `max_resident_shares` (1,024) includes and must exceed `owner_reserved_shares`
+  `max_resident_shares` defaults to 1,024 or twice the automatic public limit,
+  whichever is larger. It includes and must exceed `owner_reserved_shares`
   (32). Reducing the limit on reload or restart preserves existing shares
   and blocks new ones until space opens. `shares_per_principal` (16) and
   connection limits apply separately.
   New anonymous shares from one IPv4 address or IPv6 `/64` can use up to a
-  quarter of the anonymous admission limit (rounded up, 217 by default).
+  quarter of the anonymous admission limit (rounded up).
   The original source keeps the charge through reconnects and the 60-second
   grace period. After a restart, the first successful sender resume restores it.
 - The console allows 1,000 active credentials. Account-approved devices can occupy
