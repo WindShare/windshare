@@ -184,6 +184,16 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		r.observeShareOrigin(frontend, settings.FrontURL, scope.Origin)
 	}
 	if err == nil && !only && len(plan.Configured)+len(plan.Network) == 0 {
+		if r.diagnostics.Enabled() {
+			r.diagnostics.Emit(diagnostics.New("share_network_bootstrap", diagnostics.Fields{
+				"share_sequence":      diagnostics.Uint(input.ShareSequence),
+				"network_generation":  diagnostics.Text(plan.Decision.NetworkGeneration),
+				"generation":          diagnostics.Uint(plan.Decision.DirectoryGeneration),
+				"serial":              diagnostics.Uint(plan.Decision.DirectorySerial),
+				"filtered_candidates": diagnostics.Int(int64(len(plan.Decision.Filters))),
+				"community_allowed":   diagnostics.Bool(allowed),
+			}).At(r.now()))
+		}
 		plan, err = r.bootstrap(ctx, scope, settings, allowed, build)
 	}
 	if err != nil {
@@ -238,10 +248,10 @@ func (r *Runtime) planFor(input relayplan.Input, scope community.Scope, allowed 
 	}
 	if allowed && !input.Policy.ConfiguredOnly && scope.Origin != "" {
 		input.Community = r.community.Candidates(scope)
-		// A valid directory can still have no reachable official route. Race
-		// discovery inside the sender, keeping unverified seeds out of status.
-		if input.ShareSequence != 0 && len(input.Directory.Nodes) > 0 && len(input.Community) == 0 {
-			input.Community = r.community.ColdCandidates(slices.Concat(seeds, r.config.BootstrapNodes))
+		// Only a new share may race discovery alongside registration.
+		// Status queries must never advertise provisional seed addresses.
+		if input.ShareSequence != 0 && len(input.Community) == 0 {
+			input.CommunitySeeds = r.community.UnknownSeeds(slices.Concat(seeds, r.config.BootstrapNodes))
 		}
 	}
 	input.Now = r.now()

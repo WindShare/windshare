@@ -207,6 +207,10 @@ func (p *Pool) remember(d serviceauthority.GossipDescriptor, scope Scope, host h
 	latest.host = host
 	if relay.scope.Origin != "" {
 		latest.relay = relay
+		if p.relayVerified != nil {
+			close(p.relayVerified)
+			p.relayVerified = nil
+		}
 	}
 	latest.clearFailure(scope)
 	p.peers[d.RelayEndpoint] = latest

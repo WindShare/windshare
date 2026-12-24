@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -375,37 +376,48 @@ func seedOriginKey(raw string) string {
 func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings relayconfig.Config, allow bool, build func() (relayplan.Plan, error)) (relayplan.Plan, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan error, 2)
-	pending := 0
+	// Subscribe before rebuilding so another share's discovery cannot fall
+	// between reading the plan and waiting for the next change.
+	var verified, changed <-chan struct{}
 	if allow {
-		pending++
-		go func() { r.community.Refresh(ctx, scope, r.seeds(settings)); results <- nil }()
+		verified = r.community.RelayVerified()
 	}
-	var changed <-chan struct{}
 	if r.directory != nil {
-		// Subscribe before building so a snapshot installed for another link
-		// can start sharing while its remaining aliases are still pending.
 		changed = r.directory.Changed()
-		if plan, err := build(); err != nil || len(plan.Network)+len(plan.Configured) > 0 {
-			return plan, err
-		}
-		pending++
-		go func() { results <- r.directory.Refresh(ctx) }()
+	}
+	if plan, err := build(); err != nil || bootstrapReady(plan, allow) {
+		return plan, err
+	}
+	var communityDone <-chan struct{}
+	var directoryDone <-chan error
+	if allow {
+		done := make(chan struct{})
+		communityDone = done
+		go func() {
+			defer close(done)
+			r.community.Refresh(ctx, scope, r.seeds(settings))
+		}()
+	}
+	if r.directory != nil {
+		done := make(chan error, 1)
+		directoryDone = done
+		go func() { done <- r.directory.Refresh(ctx) }()
 	}
 	var last error
-	for pending > 0 {
+	for communityDone != nil || directoryDone != nil {
 		select {
 		case <-ctx.Done():
 			return relayplan.Plan{}, ctx.Err()
 		case <-changed:
 			changed = r.directory.Changed()
-		case err := <-results:
-			pending--
-			if err != nil {
-				last = err
-			}
+		case <-verified:
+			verified = r.community.RelayVerified()
+		case <-communityDone:
+			communityDone, verified = nil, nil
+		case last = <-directoryDone:
+			directoryDone = nil
 		}
-		if plan, err := build(); err != nil || len(plan.Network)+len(plan.Configured) > 0 {
+		if plan, err := build(); err != nil || bootstrapReady(plan, communityDone != nil) {
 			return plan, err
 		}
 	}
@@ -413,6 +425,19 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 		return relayplan.Plan{}, unavailable(last, networkdirectory.SnapshotUnavailable)
 	}
 	return build()
+}
+
+func bootstrapReady(plan relayplan.Plan, refreshingCommunity bool) bool {
+	// A directory wake can race a seed response before its live check. Give
+	// verification a chance to filter that response, then allow unprobed peers
+	// beyond the background fanout to be checked by the sender.
+	if !refreshingCommunity || len(plan.Configured) != 0 {
+		return len(plan.Configured)+len(plan.Network) != 0
+	}
+	// Server backoff can move an official route to standby behind a cold probe.
+	return slices.ContainsFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool {
+		return c.Source != relayplan.Community || c.Verified
+	})
 }
 
 // frontendOrigin returns the canonical browser ASCII Origin for an HTTP(S)

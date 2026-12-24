@@ -8,10 +8,21 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
-// ColdCandidates are provisional probe targets. The planner deduplicates
+// RelayVerified wakes bootstrap waiters without making them wait for unrelated
+// seeds or probes. Subscribe before reading Candidates, which rechecks scope.
+func (p *Pool) RelayVerified() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.relayVerified == nil {
+		p.relayVerified = make(chan struct{})
+	}
+	return p.relayVerified
+}
+
+// UnknownSeeds are provisional probe targets. The planner deduplicates
 // official and configured identities before a target can start any I/O.
-func (p *Pool) ColdCandidates(origins []string) []relayplan.Candidate {
-	var candidates []relayplan.Candidate
+func (p *Pool) UnknownSeeds(origins []string) []string {
+	var seeds []string
 	for _, raw := range origins {
 		origin, err := p.policy.RelayOrigin(raw)
 		if err != nil {
@@ -26,9 +37,9 @@ func (p *Pool) ColdCandidates(origins []string) []relayplan.Candidate {
 		if p.known(ep.IdentityURL) {
 			continue
 		}
-		candidates = append(candidates, relayplan.Candidate{Source: relayplan.Community, URL: base, Identity: ep.IdentityURL})
+		seeds = append(seeds, base)
 	}
-	return candidates
+	return seeds
 }
 
 func (p *Pool) known(identity string) bool {

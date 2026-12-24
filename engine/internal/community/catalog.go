@@ -82,6 +82,7 @@ type Pool struct {
 	closed         bool
 	peers          map[string]peer
 	cycle          *refreshCycle
+	relayVerified  chan struct{}
 	cursor         int
 	// Isolate background warming from foreground on-demand Verify() slots so
 	// stalled background probes cannot head-of-line block share fallback, while

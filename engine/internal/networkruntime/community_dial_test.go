@@ -24,8 +24,13 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing.T) {
-	r := fixtureRuntime(t)
+func communityTestOrigin(srv *httptest.Server) string {
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+	return "https://example.com:" + port
+}
+
+func coldCommunityRelay(t *testing.T, r *Runtime) (string, json.RawMessage) {
+	t.Helper()
 	now := r.now()
 	var gossip, live json.RawMessage
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -43,10 +48,9 @@ func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing
 			http.NotFound(w, req)
 		}
 	}))
-	defer srv.Close()
-	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
-	seed := "https://example.com:" + port
-	identity := "wss://example.com:" + port + "/v2/ws"
+	t.Cleanup(srv.Close)
+	seed := communityTestOrigin(srv)
+	identity := "wss://" + strings.TrimPrefix(seed, "https://") + "/v2/ws"
 	gossip = makeCommunityPeerEnvelope(t, 92, identity, "example.com", serviceauthority.GossipDomain, now, 24*time.Hour, false)
 	live = makeCommunityPeerEnvelope(t, 92, identity, "example.com", serviceauthority.DescriptorDomain, now, 5*time.Minute, false)
 	local := netip.MustParseAddr("127.0.0.1")
@@ -55,6 +59,12 @@ func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
 	}, r.now, diagnostics.Sink{})
+	return seed, gossip
+}
+
+func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing.T) {
+	r := fixtureRuntime(t)
+	seed, _ := coldCommunityRelay(t, r)
 	r.config.BootstrapNodes = []string{"https://jp1.example", seed}
 	optedOut, err := r.Plan(t.Context(), relayprofile.Plan(nil).WithoutCommunity(), "")
 	if err != nil || len(optedOut.Relays) != 1 || optedOut.Relays[0].Community != nil {
@@ -82,6 +92,75 @@ func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing
 	selection.PublishRelayHints(&capability, []string{seed})
 	if len(capability.Relays) != 1 || capability.Relays[0] != seed {
 		t.Fatalf("community-only hints = %v", capability.Relays)
+	}
+}
+
+func TestDrainingDirectoryBootstrapsReferredRelayBeforeSlowSeedFinishes(t *testing.T) {
+	r := fixtureRuntimeWithDirectory(t, fixtureDirectoryEntry(t, "draining"))
+	relay, gossip := coldCommunityRelay(t, r)
+	slowStarted := make(chan struct{})
+	release := make(chan struct{})
+	slow := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+		close(slowStarted)
+		select {
+		case <-release:
+		case <-req.Context().Done():
+		}
+	}))
+	defer slow.Close()
+	referrer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/discovery/v1/peers" {
+			http.NotFound(w, req)
+			return
+		}
+		select {
+		case <-slowStarted:
+			_ = json.NewEncoder(w).Encode([]json.RawMessage{gossip})
+		case <-req.Context().Done():
+		}
+	}))
+	defer referrer.Close()
+	defer close(release)
+	r.config.BootstrapNodes = []string{communityTestOrigin(referrer), communityTestOrigin(slow)}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	selection, err := r.Plan(ctx, relayprofile.Plan(nil), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer selection.ReleaseAuthorization()
+	if len(selection.Relays) != 1 || selection.Relays[0].PublicURL != relay {
+		t.Fatalf("first share must use the referred relay: %+v", selection.Plan)
+	}
+	route := selection.Relays[0].Community
+	if route == nil || !route.Ready.Load() {
+		t.Fatal("bootstrap returned before the referred relay passed live verification")
+	}
+	if err := route.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfiguredRelayKeepsColdCommunityFallbackWithDrainingDirectory(t *testing.T) {
+	r := fixtureRuntimeWithDirectory(t, fixtureDirectoryEntry(t, "draining"))
+	seed, _ := coldCommunityRelay(t, r)
+	r.config.BootstrapNodes = []string{seed}
+	own := []relayprofile.Candidate{{PublicURL: "https://own.example"}}
+	selection, err := r.Plan(t.Context(), relayprofile.Plan(own), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer selection.ReleaseAuthorization()
+	if len(selection.Relays) != 2 || selection.Relays[0].PublicURL != own[0].PublicURL || selection.Relays[1].PublicURL != seed {
+		t.Fatalf("configured relay lost its community fallback: %+v", selection.Plan)
+	}
+	route := selection.Relays[1].Community
+	if route == nil || route.Ready.Load() {
+		t.Fatal("cold fallback must be checked alongside configured registration")
+	}
+	if err := route.Check(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }
 

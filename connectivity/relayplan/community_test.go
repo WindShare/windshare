@@ -10,6 +10,30 @@ import (
 	"github.com/windshare/windshare/core/nodedirectory"
 )
 
+func TestCommunitySeedsOnlySupplementSelectedRegistrations(t *testing.T) {
+	const seed = "https://seed.example"
+	node := planNode(0, "global")
+	in := Input{Directory: nodedirectory.Payload{Nodes: []nodedirectory.Node{node}}, CommunitySeeds: []string{node.Relay, seed}}
+	in.Policy.Admit = func(nodedirectory.Node) bool { return false }
+	if p := selected(t, in); len(p.NetworkCandidates()) != 0 {
+		t.Fatalf("filtered directory must still bootstrap: %+v", p)
+	}
+	in.Configured = []string{"https://own.example"}
+	if p := selected(t, in); len(p.Network) != 1 || p.Network[0].URL != seed || p.Network[0].Verified {
+		t.Fatalf("expected only a provisional supplement alongside configured registration: %+v", p)
+	}
+	in.Policy.ConfiguredOnly = true
+	if p := selected(t, in); len(p.NetworkCandidates()) != 0 {
+		t.Fatalf("configured-only plan included discovery: %+v", p)
+	}
+	in.Policy = Policy{}
+	in.Configured = nil
+	in.Community = []Candidate{{Source: Community, URL: "https://peer.example"}}
+	if p := selected(t, in); len(p.NetworkCandidates()) != 2 || p.Network[1].URL != in.Community[0].URL {
+		t.Fatalf("known peers should supersede seeds: %+v", p)
+	}
+}
+
 func TestCommunitySupplementAndFallback(t *testing.T) {
 	peer := func(host string, verified bool) Candidate {
 		return Candidate{URL: "https://" + host, Source: Community, Verified: verified, Zone: "cn", Alias: "pretend", CapacityMbps: 10000}

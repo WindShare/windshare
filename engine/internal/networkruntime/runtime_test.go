@@ -40,30 +40,47 @@ import (
 
 func fixtureDirectory(t *testing.T) networkdirectory.Config {
 	t.Helper()
+	return fixtureDirectoryEntry(t, "valid")
+}
+
+func fixtureDirectoryEntry(t *testing.T, name string) networkdirectory.Config {
+	t.Helper()
 	data, err := os.ReadFile("../../../testdata/network/directory.json")
 	if err != nil {
 		t.Fatal(err)
 	}
+	type entry struct {
+		Name     string
+		Envelope json.RawMessage
+	}
 	var fixture struct {
 		Now     time.Time
 		Roots   []struct{ ID, Key string }
-		Entries []struct{ Envelope json.RawMessage }
+		Entries []entry
 	}
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
 	key, _ := base64.RawURLEncoding.DecodeString(fixture.Roots[0].Key)
+	index := slices.IndexFunc(fixture.Entries, func(e entry) bool { return e.Name == name })
+	if index < 0 {
+		t.Fatalf("unknown directory fixture %q", name)
+	}
 	return networkdirectory.Config{
 		Network:  "test",
 		Roots:    []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(key)}},
-		Embedded: fixture.Entries[0].Envelope,
+		Embedded: fixture.Entries[index].Envelope,
 		Now:      func() time.Time { return fixture.Now },
 	}
 }
 
 func fixtureRuntime(t *testing.T) *Runtime {
 	t.Helper()
-	config := fixtureDirectory(t)
+	return fixtureRuntimeWithDirectory(t, fixtureDirectory(t))
+}
+
+func fixtureRuntimeWithDirectory(t *testing.T, config networkdirectory.Config) *Runtime {
+	t.Helper()
 	r, err := New(nil, config.Now, "", diagnostics.Sink{}, nil)
 	if err != nil {
 		t.Fatal(err)

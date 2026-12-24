@@ -187,10 +187,13 @@ type Policy struct {
 }
 
 type Input struct {
-	Configured    []string
-	Community     []Candidate
-	Directory     nodedirectory.Payload
-	SelectionSeed string
+	Configured []string
+	Community  []Candidate
+	// Discovery origins can supplement a registration plan but may only
+	// advertise other relays. They cannot satisfy an empty-plan bootstrap.
+	CommunitySeeds []string
+	Directory      nodedirectory.Payload
+	SelectionSeed  string
 	// ShareSequence spreads cold official registrations without rotating
 	// known-good routes or the community pool on successive shares.
 	ShareSequence     uint64
@@ -285,6 +288,12 @@ func Build(input Input) (Plan, error) {
 		}
 	}
 	order.selectNetwork(&plan, available, ready, cooled)
+	if len(input.Community) == 0 && (len(plan.Configured) > 0 || len(plan.Network) > 0) {
+		input.Community = make([]Candidate, len(input.CommunitySeeds))
+		for i, seed := range input.CommunitySeeds {
+			input.Community[i] = Candidate{Source: Community, URL: seed}
+		}
+	}
 	plan.addCommunity(input.Community, available, seen, order)
 	return finish(plan), nil
 }

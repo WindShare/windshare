@@ -111,13 +111,18 @@ func (p *Pool) runRefresh(cycle *refreshCycle, cursor int, seeds Seeds) {
 	var initial sync.WaitGroup
 	var initialAttempted []string
 	var warmedScope Scope
-	if len(records) > 0 {
+	// Overlap verification with the rest of the batch. A slow sibling must
+	// neither stall a cold share nor be cancelled before it can populate the cache.
+	startWarm := sync.OnceFunc(func() {
 		p.mu.Lock()
 		warmedScope = cycle.scope
 		p.mu.Unlock()
 		initial.Go(func() { initialAttempted = p.warm(p.ctx, warmedScope, cursor, fanout, nil) })
+	})
+	if len(records) > 0 {
+		startWarm()
 	}
-	pulled := p.pull(cursor, cached, seeds)
+	pulled := p.pull(cursor, cached, seeds, startWarm)
 	records = p.records()
 	if p.path != "" && len(records) > 0 && p.ctx.Err() == nil {
 		raw := make([]json.RawMessage, 0, len(records))
@@ -165,23 +170,23 @@ func (p *Pool) runRefresh(cycle *refreshCycle, cursor int, seeds Seeds) {
 	}
 }
 
-func (p *Pool) pull(cursor int, cached []string, seeds Seeds) bool {
+func (p *Pool) pull(cursor int, cached []string, seeds Seeds, startWarm func()) bool {
 	tried := make(map[string]struct{}, fanout+maxSeedAttempts)
 	if len(cached) > 0 && p.ctx.Err() == nil {
-		if p.pullBatch(p.ctx, p.nextTargets(cached, cursor, fanout, tried)) {
+		if p.pullBatch(p.ctx, p.nextTargets(cached, cursor, fanout, tried), startWarm) {
 			return true
 		}
 	}
 	if p.ctx.Err() != nil {
 		return false
 	}
-	return p.pullSeeds(cursor, seeds, tried)
+	return p.pullSeeds(cursor, seeds, tried, startWarm)
 }
 
 // pullSeeds walks bootstrap tiers in strict preference order and advances past
 // unreachable seeds within per-tier, total-attempt, and wall-clock caps so a
 // dead tier or offline network cannot stall recovery indefinitely.
-func (p *Pool) pullSeeds(cursor int, seeds Seeds, tried map[string]struct{}) bool {
+func (p *Pool) pullSeeds(cursor int, seeds Seeds, tried map[string]struct{}, startWarm func()) bool {
 	tiers := slices.DeleteFunc([][]string{seeds.Configured, seeds.Active, seeds.Fallback}, func(t []string) bool { return len(t) == 0 })
 	if len(tiers) == 0 {
 		return false
@@ -208,7 +213,7 @@ func (p *Pool) pullSeeds(cursor int, seeds Seeds, tried map[string]struct{}) boo
 			}
 			attempts += len(batch)
 			available -= len(batch)
-			if p.pullBatch(tierCtx, batch) {
+			if p.pullBatch(tierCtx, batch, startWarm) {
 				endTier()
 				return true
 			}
@@ -244,28 +249,26 @@ func (p *Pool) nextTargets(targets []string, start, limit int, tried map[string]
 	return out
 }
 
-func (p *Pool) pullBatch(ctx context.Context, targets []string) bool {
+func (p *Pool) pullBatch(ctx context.Context, targets []string, startWarm func()) bool {
 	if len(targets) == 0 || ctx.Err() != nil {
 		return false
 	}
-	if len(targets) == 1 {
-		if err := p.sample(ctx, targets[0]); err == nil {
-			return true
-		} else if p.ctx.Err() == nil {
-			p.trace("community_pull_failed", targets[0], err.Error())
-		}
-		return false
-	}
 	var ready atomic.Bool
+	pull := func(target string) {
+		if err := p.sample(ctx, target); err == nil {
+			ready.Store(true)
+			startWarm()
+		} else if p.ctx.Err() == nil {
+			p.trace("community_pull_failed", target, err.Error())
+		}
+	}
+	if len(targets) == 1 {
+		pull(targets[0])
+		return ready.Load()
+	}
 	var workers sync.WaitGroup
 	for _, target := range targets {
-		workers.Go(func() {
-			if err := p.sample(ctx, target); err == nil {
-				ready.Store(true)
-			} else if p.ctx.Err() == nil {
-				p.trace("community_pull_failed", target, err.Error())
-			}
-		})
+		workers.Go(func() { pull(target) })
 	}
 	workers.Wait()
 	return ready.Load()
