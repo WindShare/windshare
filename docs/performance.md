@@ -62,6 +62,29 @@ record preparation, an in-memory payload fill and owned decode. Compare it with
 `BenchmarkPrepareAndFillBlock` to isolate decode cost. `BenchmarkDecodeBlockCopy`
 measures the defensive-copy API for reusable inputs.
 
+## Native relay reconnects
+
+Use the release binary and `WINDSHARE_RELAY_BENCH_BINARY` above. Each topology
+starts a private loopback relay and waits for its next minute-level load summary.
+
+```powershell
+go test ./relay-rust/tests/_goclient -v -count=1 -run '^TestNativeRelayReconnect$' -reconnect-shares=32 -reconnect-waves=50
+go test ./relay-rust/tests/_goclient -v -count=1 -run '^TestNativeRelayReconnect$/^distributed$' -reconnect-shares=512 -reconnect-waves=4
+```
+
+The trusted loopback proxy header models one shared IP or distinct IPs under
+the same anonymous limits. Leave room for six extra senders during setup.
+Each wave measures two fresh registrations, two JOINs to live shares and two
+independent STOPs, first with idle senders online and again alongside simultaneous
+RESUMEs. Set `-reconnect-offline=2s` to delay recovery after disconnect.
+
+Compare first-attempt success rates before reading success-only P50/P95/P99
+from the shared start. JOIN checks the descriptor and STOP requires a durable
+receipt. Short runs show very few tail samples. Match failures against the
+process-wide refusal counts. TCP dial failures can precede relay admission.
+Setup and paced repairs are excluded. This workload omits client retry policy,
+TLS, proxy overhead and WAN latency.
+
 ## Native receive continuation
 
 Run the opt-in workload with Go and stable Rust installed. It uses the native integration

@@ -17,23 +17,37 @@ type runtimeSender struct {
 	wire *runtimeWire
 }
 
+func (f fixture) senderConfig(base string, mode v2.RegistrationMode, dial relayv2.DialOptions) relayv2.SenderConfig {
+	init := f.init.Registration
+	init.Mode = mode
+	return relayv2.SenderConfig{
+		RelayBaseURL: base, Init: init, SenderPrivateKey: f.key,
+		Descriptor: f.descriptor, ResumeToken: f.token, Dial: dial,
+	}
+}
+
+func (f fixture) stopConfig(base string, dial relayv2.DialOptions) relayv2.StopConfig {
+	init := f.init.Registration
+	return relayv2.StopConfig{
+		RelayBaseURL: base, ShareID: init.ShareID, ShareInstance: init.ShareInstance,
+		PKHash: init.PKHash, StopID: f.stopID, SenderPrivateKey: f.key, Dial: dial,
+	}
+}
+
 func registerRuntime(endpoint string, f fixture, resume bool) runtimeSender {
 	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 	defer cancel()
-	init := f.init.Registration
+	mode := v2.RegistrationFresh
 	if resume {
-		init.Mode = v2.RegistrationResume
+		mode = v2.RegistrationResume
 	}
 	wire := newRuntimeWire()
 	header := http.Header{}
 	if secret := os.Getenv("WINDSHARE_RELAY_ACCESS_KEY"); !resume && secret != "" {
 		header.Set("Authorization", "Bearer "+secret)
 	}
-	sender, err := relayv2.DialSender(ctx, relayv2.SenderConfig{
-		RelayBaseURL: strings.TrimSuffix(endpoint, v2.WebSocketPath),
-		Init:         init, SenderPrivateKey: f.key, Descriptor: f.descriptor, ResumeToken: f.token,
-		Dial: relayv2.DialOptions{ReceiveCapacity: f.init.ReceiveCapacity, SocketDialer: wire.dial, Header: header},
-	})
+	dial := relayv2.DialOptions{ReceiveCapacity: f.init.ReceiveCapacity, SocketDialer: wire.dial, Header: header}
+	sender, err := relayv2.DialSender(ctx, f.senderConfig(strings.TrimSuffix(endpoint, v2.WebSocketPath), mode, dial))
 	check(err)
 	return runtimeSender{sender, wire}
 }
@@ -171,11 +185,7 @@ func stopRuntime(endpoint string, f fixture) {
 func stopResult(endpoint string, f fixture) relayv2.StopResult {
 	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 	defer cancel()
-	result, err := relayv2.Stop(ctx, relayv2.StopConfig{
-		RelayBaseURL: strings.TrimSuffix(endpoint, v2.WebSocketPath),
-		ShareID:      f.init.Registration.ShareID, ShareInstance: f.init.Registration.ShareInstance,
-		PKHash: f.init.Registration.PKHash, StopID: f.stopID, SenderPrivateKey: f.key,
-	})
+	result, err := relayv2.Stop(ctx, f.stopConfig(strings.TrimSuffix(endpoint, v2.WebSocketPath), relayv2.DialOptions{}))
 	check(err)
 	return result
 }

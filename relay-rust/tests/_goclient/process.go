@@ -7,18 +7,42 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
+	"sync"
 	"time"
 )
 
 type child struct {
 	command  *exec.Cmd
-	stderr   bytes.Buffer
+	stderr   childLog
 	address  string
 	endpoint string
 }
 
+// The relay keeps writing while a load test waits for the next summary.
+type childLog struct {
+	mu   sync.Mutex
+	data strings.Builder
+}
+
+func (log *childLog) Write(p []byte) (int, error) {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	return log.data.Write(p)
+}
+
+func (log *childLog) String() string {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	return log.data.String()
+}
+
+func localNode() map[string]any {
+	return map[string]any{"services": map[string]bool{"relay": true, "stun": true}, "relay_budget": nil}
+}
+
 func start(binary, database, address string) *child {
-	return startNode(binary, database, address, map[string]any{"services": map[string]bool{"relay": true, "stun": true}, "relay_budget": nil})
+	return startNode(binary, database, address, localNode())
 }
 
 func startNode(binary, database, address string, node any) *child {
@@ -26,11 +50,21 @@ func startNode(binary, database, address string, node any) *child {
 }
 
 func startWithLimits(binary, database, address string, node any, limits map[string]int) *child {
-	configuration, err := json.Marshal(map[string]any{
+	config := localConfig(database, address, node)
+	config["connections"] = limits
+	return startConfigured(binary, database, config)
+}
+
+func localConfig(database, address string, node any) map[string]any {
+	return map[string]any{
 		"listen": address, "database": database, "identity_file": database + ".identity.json",
 		"stun": map[string]any{"udp_addresses": []string{"127.0.0.1:0", "[::1]:0"}, "admin_address": "127.0.0.1:0"},
-		"node": node, "connections": limits,
-	})
+		"node": node,
+	}
+}
+
+func startConfigured(binary, database string, config map[string]any) *child {
+	configuration, err := json.Marshal(config)
 	check(err)
 	check(os.WriteFile(database+".config.json", configuration, 0o600))
 	process := &child{command: exec.Command(binary, "--config", database+".config.json")}

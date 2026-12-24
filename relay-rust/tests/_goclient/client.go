@@ -35,7 +35,9 @@ func newFixture() fixture {
 	shareHash := sha256.Sum256(append([]byte("windshare/v2 share-id\x00"), pkHash[:]...))
 	var share v2.ShareID
 	copy(share[:], shareHash[:])
-	f := fixture{key: private, descriptor: []byte("opaque sealed descriptor: the relay authenticates only its digest")}
+	// Concurrent JOIN probes need distinct descriptors to detect misrouting.
+	f := fixture{key: private, descriptor: make([]byte, sha256.Size)}
+	fill(f.descriptor)
 	fill(f.token[:])
 	fill(f.stopID[:])
 	var instance v2.ShareInstance
