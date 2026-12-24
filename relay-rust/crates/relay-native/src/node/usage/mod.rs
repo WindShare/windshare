@@ -5,6 +5,7 @@ mod lookup;
 mod outbox;
 mod reporting;
 mod revocation_sync;
+mod status;
 mod sync;
 #[cfg(test)]
 #[path = "usage_tests.rs"]

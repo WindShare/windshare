@@ -1,12 +1,10 @@
-use super::{Key, PendingUsage, Reporter, backoff::AuthorityError};
+use super::{Key, PendingUsage, Reporter, backoff::AuthorityError, status::Rotation};
 use crate::storage::node_control::{NextUsageBatch, USAGE_SEQUENCE_CONFLICT_REASON};
 use anyhow::Result;
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 use windshare_relay_access::usage::{
-    Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES, SyncWatermarks, UsageRecord,
+    Batch, Load, ReportBody, ReportResult, SyncWatermarks, UsageRecord,
 };
-
-const _: () = assert!(crate::config::MAX_RESIDENT_SHARES <= STATUS_BATCH_ENTRIES);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FlushMode {
@@ -34,19 +32,33 @@ impl Reporter {
         &self,
         issuer: windshare_relay_access::Issuer,
         created_at: u64,
+        rotation: &mut Rotation,
     ) -> Result<Batch> {
         let load = self.node.snapshot();
         let status = self
             .node
             .access
-            .reported_status(issuer, self.store.resident_inventory());
+            .resident_snapshot(issuer, self.store.resident_inventory());
+        let total = status.resident_accounts.len();
+        let resident_accounts = rotation.select(status.resident_accounts);
+        let id = super::super::identity::random()?;
+        if resident_accounts.len() < total {
+            tracing::debug!(
+                event = "status_accounts_rotated",
+                ?issuer,
+                batch = ?id,
+                total,
+                selected = resident_accounts.len(),
+                resident_shares = status.resident_shares,
+            );
+        }
         Ok(Batch {
-            id: super::super::identity::random()?,
+            id,
             issuer,
             node: self.signing_key.verifying_key().to_bytes(),
             created_at,
             body: ReportBody::Status {
-                resident_accounts: status.resident_accounts,
+                resident_accounts,
                 build: self.build.clone(),
                 load: Load {
                     applied_policy_version: status.applied_policy_version,
@@ -182,10 +194,16 @@ impl Reporter {
         tokio::task::spawn_blocking(move || store.needs_usage_cursor_bootstrap(issuer)).await?
     }
 
-    pub(super) async fn refresh(&self) -> Result<StatusRefresh, AuthorityError> {
+    pub(super) async fn refresh_status(
+        &self,
+        rotation: &mut Rotation,
+    ) -> Result<StatusRefresh, AuthorityError> {
         let acked_before = self.acked_epoch.load(Ordering::Acquire);
         let issuer = self.authority.issuer()?;
-        let batch = self.status_batch(issuer, super::super::now().unsigned_abs())?;
+        // A failed request, invalid reply or failed local commit must not skip
+        // an entire window of residents on the retry.
+        let mut next = *rotation;
+        let batch = self.status_batch(issuer, super::super::now().unsigned_abs(), &mut next)?;
         let (generation, reply, login) = self.report(&batch).await?;
         let ReportBody::Status {
             resident_accounts: accounts,
@@ -224,6 +242,7 @@ impl Reporter {
                 acked_before,
             )
             .await?;
+        *rotation = next;
         self.node.access.observe_device_login(issuer, login);
         tracing::debug!(
             event = "authority_status_refreshed",

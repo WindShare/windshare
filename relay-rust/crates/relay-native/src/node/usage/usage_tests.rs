@@ -19,6 +19,14 @@ mod lookup_reporting;
 mod priority;
 #[path = "settlement_tests.rs"]
 mod settlement;
+#[path = "status_tests.rs"]
+mod status_reporting;
+
+impl Reporter {
+    async fn refresh(&self) -> Result<outbox::StatusRefresh, backoff::AuthorityError> {
+        self.refresh_status(&mut status::Rotation::new()).await
+    }
+}
 
 impl Collector {
     fn request_entitlement(&self, attribution: Attribution) {
@@ -551,10 +559,10 @@ impl FakeAuthority {
             } => {
                 self.order.push("status");
                 self.status_builds.push(build.clone());
+                self.last_status = Some(batch.clone());
                 if let Some(status) = self.fail_status {
                     return FakeResponse::Status(status);
                 }
-                self.last_status = Some(batch.clone());
                 let mut entitlements = self.entitlements(resident_accounts, now);
                 entitlements.retain(|entry| Some(entry.account) != self.omit_from_status);
                 ReportResult::Status {

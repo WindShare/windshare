@@ -840,10 +840,8 @@ fn class_revision_tracks_quota_and_owner_policy_mutations() {
 }
 
 #[test]
-fn reported_status_unifies_durable_and_live_residents_with_batch_cap() {
-    use windshare_relay_access::usage::{Admission, NodePolicy, STATUS_BATCH_ENTRIES};
-
-    let (service, ticket, _key, generation, _policy) = identity();
+fn resident_snapshot_unifies_durable_and_live_residents_for_one_issuer() {
+    let (service, _, _, generation, _) = identity();
     let issuer = generation.issuer;
     let foreign_issuer = [99; 32];
     service
@@ -929,48 +927,13 @@ fn reported_status_unifies_durable_and_live_residents_with_batch_cap() {
         ),
     ]);
 
-    let status = service.reported_status(issuer, durable);
+    let status = service.resident_snapshot(issuer, durable);
     assert_eq!(status.applied_policy_version, 7);
     assert_eq!(status.resident_shares, 8);
     assert_eq!(
         status.resident_accounts,
-        vec![account(5), account(10), account(20)]
+        BTreeSet::from([account(5), account(10), account(20)])
     );
 
     drop((live_only, overlap));
-
-    let extra_live = service
-        .restore(share_from(u16::MAX), ticket.attribution())
-        .unwrap();
-    let overflow_durable: BTreeMap<_, _> = (1..=u16::try_from(STATUS_BATCH_ENTRIES + 2).unwrap())
-        .map(|i| {
-            (
-                share_from(i),
-                Attribution::Account {
-                    issuer,
-                    account: account(i),
-                    credential: [1; 16],
-                },
-            )
-        })
-        .collect();
-    let mut capped = None;
-    let events = crate::test_support::capture_events(|| {
-        capped = Some(service.reported_status(issuer, overflow_durable));
-    });
-    let capped = capped.unwrap();
-    assert_eq!(capped.resident_shares, (STATUS_BATCH_ENTRIES + 3) as u64);
-    assert_eq!(capped.resident_accounts.len(), STATUS_BATCH_ENTRIES);
-    assert!(
-        capped
-            .resident_accounts
-            .windows(2)
-            .all(|pair| pair[0] < pair[1])
-    );
-    assert!(
-        events
-            .iter()
-            .any(|entry| entry["fields"]["event"] == "status_resident_accounts_truncated")
-    );
-    drop(extra_live);
 }

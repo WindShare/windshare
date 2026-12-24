@@ -3,6 +3,7 @@ use super::{
     backoff::{AuthorityError, Backoff, BackoffPolicy, parse_retry_after},
     lookup::{LookupAction, LookupSchedule},
     outbox::{BatchDelivery, FlushMode},
+    status::Rotation,
     sync::SyncSignals,
 };
 use crate::storage::{AccessReport, Database, node_control::UsageCursorUpdate};
@@ -115,6 +116,7 @@ impl UsageSchedule {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReportSchedule {
     lookup: LookupSchedule,
+    rotation: Rotation,
     next_housekeeping: Instant,
     next_status: Instant,
     usage: UsageSchedule,
@@ -140,6 +142,7 @@ impl ReportSchedule {
     ) -> Self {
         Self {
             lookup: LookupSchedule::new(start, usage),
+            rotation: Rotation::new(),
             next_housekeeping: start,
             next_status: start,
             usage: UsageSchedule::Scheduled(start),
@@ -537,7 +540,7 @@ impl Reporter {
     ) -> bool {
         // Even a valid Status reply can omit residents. Only attempt_lookup
         // consumes demand, after the persisted quotas are visible to it.
-        match self.refresh().await {
+        match self.refresh_status(&mut schedule.rotation).await {
             Ok(refreshed) => {
                 let finished_at = clock.instant();
                 schedule.lookup.status(refreshed.disabled, finished_at);

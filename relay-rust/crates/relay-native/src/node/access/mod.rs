@@ -19,7 +19,7 @@ pub use policy::{Policy, TrustedIssuer};
 use quota::Quotas;
 pub(crate) use quota::{AccountKey, Quota, QuotaBalance};
 pub(crate) use residency::Residency;
-use windshare_relay_access::usage::{Admission, NodePolicy, STATUS_BATCH_ENTRIES};
+use windshare_relay_access::usage::{Admission, NodePolicy};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,10 +38,10 @@ use windshare_relay_access::{
 use windshare_relay_core::identifiers::ShareId;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReportedStatus {
+pub(super) struct ResidentSnapshot {
     pub applied_policy_version: u64,
     pub resident_shares: u64,
-    pub resident_accounts: Vec<AccountId>,
+    pub resident_accounts: BTreeSet<AccountId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,14 +182,13 @@ impl Service {
         })
     }
 
-    // Derive `resident_shares` and `resident_accounts` from one merged durable +
-    // in-memory inventory so Beat 0 and actor rebuilds refresh restored shares'
-    // entitlements while preserving `Batch::valid` bounds.
-    pub(crate) fn reported_status(
+    // Recovery actors may still be starting at the first heartbeat. Merge by
+    // share before counting so restored and live views cannot double count.
+    pub(super) fn resident_snapshot(
         &self,
         issuer: Issuer,
         mut durable: BTreeMap<ShareId, Attribution>,
-    ) -> ReportedStatus {
+    ) -> ResidentSnapshot {
         let state = self.read();
         for (&share, resident) in &state.residents {
             durable
@@ -203,7 +202,7 @@ impl Service {
             .map_or(0, |p| p.version);
         drop(state);
         let resident_shares = durable.len() as u64;
-        let accounts: BTreeSet<_> = durable
+        let resident_accounts = durable
             .into_values()
             .filter_map(|attribution| match attribution {
                 Attribution::Account {
@@ -214,16 +213,7 @@ impl Service {
                 _ => None,
             })
             .collect();
-        if accounts.len() > STATUS_BATCH_ENTRIES {
-            tracing::warn!(
-                event = "status_resident_accounts_truncated",
-                ?issuer,
-                total = accounts.len(),
-                limit = STATUS_BATCH_ENTRIES,
-            );
-        }
-        let resident_accounts = accounts.into_iter().take(STATUS_BATCH_ENTRIES).collect();
-        ReportedStatus {
+        ResidentSnapshot {
             applied_policy_version,
             resident_shares,
             resident_accounts,
