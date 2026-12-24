@@ -17,21 +17,12 @@ MAX_INTERVAL_SECONDS = 90
 WAITS = ("6m", "10m", "1h", "6h", "24h", "72h", "96h")
 ACTIVATIONS = ("first", "repeat")
 
-# Only the deciding gate counts. The aggregate pool and admission counters
-# overlap these, and must never contribute to a second refusal.
-REFUSALS = (
-    "sender_global", "public_sender", "resident_global", "share_actor",
-    "receiver_global", "public_receiver", "control_global",
-    "sender_source", "receiver_source", "control_source",
-    "resident_anonymous_source", "resident_principal",
-    "http_request", "attempt_rate",
-)
-
 
 @dataclass(frozen=True)
-class Gate:
+class Pool:
     used: str
     limits: dict[str, str]
+    gates: tuple[str, ...]
     configured_limits: tuple[str, ...] = ()
 
     def configuration(self, fields):
@@ -40,25 +31,36 @@ class Gate:
 
 # An incoming tier competes with the entire pool, including owners. Public
 # contribution has a separate, receiver-dependent ceiling.
-GATES = {
-    "sender_global": Gate("sender_connections", {
+POOLS = {
+    "sender": Pool("sender_connections", {
         "sender": "sender_limit",
         "sender_standard": "sender_standard_limit",
         "sender_anonymous": "sender_anonymous_limit",
-    }),
-    "public_sender": Gate("public_senders", {"public_sender": "public_sender_threshold"},
-                          ("public_connection_limit", "public_sender_limit")),
-    "resident_global": Gate("resident_shares", {
+    }, gates=("sender_global",)),
+    "public_sender": Pool("public_senders", {"public_sender": "public_sender_threshold"},
+                          gates=("public_sender",),
+                          configured_limits=("public_connection_limit", "public_sender_limit")),
+    # Actor attachment precedes registration and uses the same tier limits.
+    # Transient actors can fill the table even when resident usage is lower.
+    "resident": Pool("resident_shares", {
         "resident": "resident_limit",
         "resident_standard": "resident_standard_limit",
         "resident_anonymous": "resident_anonymous_limit",
-    }),
+    }, gates=("resident_global", "share_actor")),
 }
+# Only the deciding gate counts. The aggregate pool and admission counters
+# overlap these, and must never contribute to a second refusal.
+REFUSALS = tuple(gate for pool in POOLS.values() for gate in pool.gates) + (
+    "receiver_global", "public_receiver", "control_global",
+    "sender_source", "receiver_source", "control_source",
+    "resident_anonymous_source", "resident_principal",
+    "http_request", "attempt_rate",
+)
 IDLE_ANONYMOUS = "idle_anonymous_ge_6m"
 IDLE_STANDARD = "idle_standard_ge_10m"
 PROCESS_COUNTERS = {"completed_sessions", "wire_bytes", "forwarded_bytes"}
 GAUGES = {IDLE_ANONYMOUS, IDLE_STANDARD} | {
-    key for gate in GATES.values() for key in (gate.used, *gate.limits.values(), *gate.configured_limits)
+    key for pool in POOLS.values() for key in (pool.used, *pool.limits.values(), *pool.configured_limits)
 }
 
 
@@ -165,10 +167,11 @@ class HighRefusals:
         if idle is not None:
             self.prior_idle.append(idle)
 
-    def report(self):
+    def report(self, pool):
         observed = len(self.prior_idle)
         with_candidates = sum(a + s > 0 for a, s in self.prior_idle)
         return {
+            "pool": pool,
             "high_intervals": self.high_intervals,
             "counter_intervals": self.counter_intervals,
             "counter_coverage_pct": percentage(self.counter_intervals, self.high_intervals),
@@ -182,19 +185,19 @@ class HighRefusals:
         }
 
 
-class GateLoad:
-    def __init__(self, gate):
-        self.gate = gate
-        self.rows = {name: Pressure() for name in gate.limits}
+class PoolLoad:
+    def __init__(self, pool):
+        self.pool = pool
+        self.rows = {name: Pressure() for name in pool.limits}
         self.limit_changes = 0
-        self.refusals = HighRefusals()
+        self.refusals = {gate: HighRefusals() for gate in pool.gates}
 
-    def observe(self, sample, previous, high_percent, seconds, delta):
-        # A reserve change affects the shared counter even if the overall
+    def observe(self, sample, previous, high_percent, seconds, deltas):
+        # A reserve change affects all gates in the pool even if the overall
         # ceiling is unchanged. Receiver traffic only moves the public threshold.
         if seconds:
-            before = self.gate.configuration(previous.fields)
-            after = self.gate.configuration(sample.fields)
+            before = self.pool.configuration(previous.fields)
+            after = self.pool.configuration(sample.fields)
             if before != after:
                 seconds = 0
                 if any(a != b and a is not None and b is not None for a, b in zip(before, after)):
@@ -202,14 +205,15 @@ class GateLoad:
 
         # The relay records a deciding gate, never the rejected tier. Take
         # the union of qualifying intervals, not the union of high endpoints.
-        used = sample.fields.get(self.gate.used)
+        used = sample.fields.get(self.pool.used)
         idle = local_idle(sample.fields)
         high = False
-        for name, limit in self.gate.limits.items():
+        for name, limit in self.pool.limits.items():
             if self.rows[name].observe(used, sample.fields.get(limit), high_percent, seconds, idle):
                 high = True
         if high:
-            self.refusals.observe(delta, previous)
+            for gate, counts in self.refusals.items():
+                counts.observe(deltas.get(gate), previous)
 
 
 @dataclass
@@ -275,7 +279,7 @@ class NodeLoad:
         self.samples = 0
         self.intervals = 0
         self.breaks = Counter()
-        self.gates = {name: GateLoad(gate) for name, gate in GATES.items()}
+        self.pools = {name: PoolLoad(pool) for name, pool in POOLS.items()}
         self.refusals = Counter()
         self.refusal_intervals = Counter()
         self.activations = {kind: ActivationWaits() for kind in ACTIVATIONS}
@@ -311,8 +315,8 @@ class NodeLoad:
         for kind, waits in self.activations.items():
             waits.observe(kind, deltas)
 
-        for name, gate in self.gates.items():
-            gate.observe(sample, self.previous, high_percent, seconds, refusals.get(name))
+        for pool in self.pools.values():
+            pool.observe(sample, self.previous, high_percent, seconds, refusals)
         self.start = self.start or sample.time
         self.previous = sample
         self.started = False
@@ -325,9 +329,10 @@ class NodeLoad:
             "samples": self.samples,
             "intervals": self.intervals,
             "breaks": dict(self.breaks),
-            "pressure": {name: row.report(gate.limit_changes) for gate in self.gates.values()
-                         for name, row in gate.rows.items()},
-            "refusals_at_high": {name: gate.refusals.report() for name, gate in self.gates.items()},
+            "pressure": {name: row.report(pool.limit_changes) for pool in self.pools.values()
+                         for name, row in pool.rows.items()},
+            "refusals_at_high": {gate: counts.report(name) for name, pool in self.pools.items()
+                                 for gate, counts in pool.refusals.items()},
             "refusals": {
                 key: {"count": self.refusals[key], "intervals": self.refusal_intervals[key]}
                 for key in REFUSALS if self.refusal_intervals[key]
@@ -401,7 +406,7 @@ def print_high_refusals(gates):
     if not any(row["high_intervals"] for row in gates.values()):
         print("No usable high intervals.")
         return
-    print(f"{'Gate at high':<20} {'counter data':>12} {'refusals':>10} {'idle data':>12} "
+    print(f"{'High pool':<14} {'Refusal gate':<16} {'counter data':>12} {'refusals':>10} {'idle data':>12} "
           f"{'with idle %':>12} {'prior p50/max':>14}")
     for gate, row in gates.items():
         if not row["high_intervals"]:
@@ -412,10 +417,12 @@ def print_high_refusals(gates):
         coverage = f"{row['intervals_with_idle_data']}/{refused}" if refused else "-"
         share = row["with_candidates_pct"]
         percent = f"{share:.2f}" if share is not None else "-"
-        print(f"{gate:<20} {counters:>12} {refusals if refusals is not None else '-':>10} "
+        print(f"{row['pool']:<14} {gate:<16} {counters:>12} {refusals if refusals is not None else '-':>10} "
               f"{coverage:>12} {percent:>12} {idle_p50_max(row['local_idle_before_refusal']):>14}")
     print("Counter data covers high intervals once per gate. Idle data covers intervals with refusals.")
     print("With idle % uses only intervals with both local counts at the start.")
+    if gates["share_actor"]["refusals"]:
+        print("share_actor checks capacity before role selection. Transient actors also occupy slots.")
 
 
 def print_report(report):

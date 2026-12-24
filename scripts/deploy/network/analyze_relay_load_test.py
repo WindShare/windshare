@@ -98,6 +98,55 @@ class PressureTests(unittest.TestCase):
 
 
 class HighRefusalTests(unittest.TestCase):
+    def test_actor_refusals_can_precede_registration_at_full_resident_capacity(self):
+        def sample(time, actors, anonymous, standard):
+            return event(time, resident_shares=100, resident_limit=100, resident_standard_limit=90,
+                         resident_anonymous_limit=80, share_actor_refusals_total=actors,
+                         resident_global_refusals_total=0, idle_anonymous_ge_6m=anonymous,
+                         idle_standard_ge_10m=standard)
+
+        data = report(sample(0, 10, 4, 6), sample(60, 15, 0, 0))
+        self.assertEqual(data["pressure"]["resident"]["high_seconds"], 60)
+        self.assertEqual(data["refusals"]["share_actor"], {"count": 5, "intervals": 1})
+        high = data["refusals_at_high"]
+        actor = high["share_actor"]
+        self.assertEqual(actor["pool"], "resident")
+        self.assertEqual(actor["high_intervals"], 1)
+        self.assertEqual(actor["refusals"], 5)
+        self.assertEqual(actor["refused_intervals"], 1)
+        self.assertEqual(actor["with_candidates_pct"], 100)
+        self.assertEqual(actor["local_idle_before_refusal"]["combined_peak"], 10)
+        self.assertEqual(high["resident_global"]["refusals"], 0)
+        self.assertIsNone(high["resident_global"]["local_idle_before_refusal"])
+
+    def test_actor_refusals_outside_resident_pressure_only_count_towards_totals(self):
+        def sample(time, used, actors):
+            return event(time, resident_shares=used, resident_limit=100,
+                         sender_connections=100, sender_limit=100, share_actor_refusals_total=actors)
+
+        data = report(sample(0, 70, 0), sample(60, 90, 5), sample(120, 90, 5))
+        self.assertEqual(data["refusals"]["share_actor"]["count"], 5)
+        high = data["refusals_at_high"]
+        self.assertEqual(high["share_actor"]["high_intervals"], 1)
+        self.assertEqual(high["share_actor"]["refusals"], 0)
+        self.assertIsNone(high["resident_global"]["refusals"])
+
+    def test_shared_watermarks_keep_counter_coverage_and_prior_idle_separate(self):
+        def sample(time, actors, residents, idle):
+            return event(time, resident_shares=70, resident_limit=100, resident_anonymous_limit=80,
+                         share_actor_refusals_total=actors, resident_global_refusals_total=residents,
+                         idle_anonymous_ge_6m=idle, idle_standard_ge_10m=0)
+
+        high = report(sample(0, None, 0, 0), sample(60, 5, 1, 3),
+                      sample(120, 7, 2, 9))["refusals_at_high"]
+        actor, resident = high["share_actor"], high["resident_global"]
+        self.assertEqual(actor["counter_coverage_pct"], 50)
+        self.assertEqual(resident["counter_coverage_pct"], 100)
+        self.assertEqual(actor["refusals"], 2)
+        self.assertEqual(resident["refusals"], 2)
+        self.assertEqual(actor["with_candidates_pct"], 100)
+        self.assertEqual(resident["with_candidates_pct"], 50)
+
     def test_later_idle_peak_does_not_explain_prior_refusals_or_multiply_them_by_tier(self):
         def sample(time, used, idle, refused):
             return event(time, sender_connections=used, sender_limit=400,
@@ -158,15 +207,17 @@ class HighRefusalTests(unittest.TestCase):
     def test_reserve_reload_splits_shared_gate_even_when_total_limit_stays_high(self):
         def sample(time, standard, count, idle):
             return event(time, resident_shares=98, resident_limit=100, resident_standard_limit=standard,
-                         resident_global_refusals_total=count, idle_anonymous_ge_6m=idle,
-                         idle_standard_ge_10m=0)
+                         resident_global_refusals_total=count, share_actor_refusals_total=2 * count,
+                         idle_anonymous_ge_6m=idle, idle_standard_ge_10m=0)
 
         data = report(sample(0, 90, 0, 10), sample(60, 80, 7, 2), sample(120, 80, 8, 0))
-        self.assertEqual(data["refusals"]["resident_global"]["count"], 8)
-        high = data["refusals_at_high"]["resident_global"]
-        self.assertEqual(high["high_intervals"], 1)
-        self.assertEqual(high["refusals"], 1)
-        self.assertEqual(high["local_idle_before_refusal"]["combined_peak"], 2)
+        for gate, delta in (("resident_global", 1), ("share_actor", 2)):
+            with self.subTest(gate=gate):
+                self.assertEqual(data["refusals"][gate]["count"], 8 * delta)
+                high = data["refusals_at_high"][gate]
+                self.assertEqual(high["high_intervals"], 1)
+                self.assertEqual(high["refusals"], delta)
+                self.assertEqual(high["local_idle_before_refusal"]["combined_peak"], 2)
 
     def test_each_gate_requires_its_own_high_interval_and_refusal_delta(self):
         def sample(time, senders, n):

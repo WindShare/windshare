@@ -70,8 +70,9 @@ configured limit. One isolated peak adds no time. A zero public threshold is
 reported separately. Keep `node_started` in raw logs. Restarts, counter decreases
 and gaps over 90 seconds break runs and exclude that interval from deltas.
 
-`refusals_at_high` counts each interval once per gate when the same pool or tier
-is high at both ends under unchanged settings. The rejected tier is unknown.
+`refusals_at_high` names the observed `pool` for each refusal gate. An interval
+counts once per gate when the same tier or pool is high at both ends under
+unchanged settings. The rejected tier is unknown.
 Counter coverage uses all high intervals. Idle coverage uses intervals with at
 least one refusal. Of those with both idle counts at the start, `with_candidates_pct`
 gives the percentage with at least one candidate. Each interval has equal weight.
@@ -84,10 +85,11 @@ Never add `admission_refusals_total` to these counts.
   Compare this total to `resident_limit`, `resident_standard_limit` or
   `resident_anonymous_limit` for the incoming tier. Existing shares can exceed a reduced limit.
   `resident_public` sums account, anonymous and non-owner credential shares.
-  `share_actor_refusals_total` counts denials when the actor table reaches its tier
-  limit, even if some actors are transient. Registration separates
-  `resident_global_refusals_total` from principal and anonymous source quotas
-  (IPv4 address or IPv6 /64).
+  During high resident usage, compare `share_actor` (before role selection) and
+  `resident_global` (at registration) separately. Both use the same tier limits.
+  Transient actors also take slots, so actor refusals alone cannot establish
+  resident exhaustion or count failed new shares. Principal and anonymous source
+  quotas (IPv4 address or IPv6 /64) are reported only in the totals.
 - Sender, receiver and control pools each report a global and a per-IP tier limit.
   For example, compare `control_anonymous_limit` with `control_source_anonymous_limit`.
   Each pool total sums `*_global_refusals_total` and `*_source_refusals_total`.
