@@ -427,7 +427,7 @@ export class ReceiveCoordinator {
     const resolved = this.#resolveReadyChoice(choiceId, 'remote')
     if (resolved === undefined) return false
     const selection = this.#selectionPolicy ?? policyFromSelectionSpec(resolved.spec)
-    const launched = this.#launcher.launch({ ...resolved, selection, display }, { kind: 'draft' })
+    const launched = this.#launcher.launchDraft({ ...resolved, selection, display })
     if (launched.kind === 'failed') this.#reportError(launched.error)
     return launched.kind === 'started' || launched.kind === 'waiting-picker'
   }
@@ -500,6 +500,7 @@ export class ReceiveCoordinator {
     this.#selectionSpec = null
     this.#selectionPolicy = null
     this.#launcher.selectionChanged()
+    this.#launcher.clearPendingAlternative()
     this.#execution.clearPreRunningTransfer()
     if (!this.#execution.isRunning) this.#workspace.clear()
     this.#publish()
@@ -526,9 +527,7 @@ export class ReceiveCoordinator {
       isDisposed: () => this.#disposed,
       currentJoinedShare: () => this.#options.currentJoinedShare(),
       startBlockedReason: () => this.startBlockedReason(),
-      launchChoice: (request, options) => this.#launcher.launch(request, {
-        kind: 'shortcut', callbacks: launchCallbacks(options),
-      }),
+      launchChoice: (request, options) => this.#launcher.launchShortcut(request, launchCallbacks(options)),
       dispatchAsyncError: (error, custom) => this.#dispatchAsyncError(error, custom),
     }
   }

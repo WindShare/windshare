@@ -3,7 +3,7 @@ import { PublicShareId } from '../connection/PublicShareId'
 import { receiverCopy } from '../locales/receiver'
 import { usePreferences } from '../preferences/use-preferences'
 import type { ReceiverFailure } from '../model'
-import { choiceLabel, presentSaveUnavailable } from '../saving'
+import { choiceLabel, presentSaveUnavailable, saveAlternativeNotice, saveFailureDescription } from '../saving'
 
 function SaveAlternativeNotice({ failure, language, onRetryAlternative }: {
   readonly failure: Extract<ReceiverFailure, { readonly kind: 'save-alternative' }>
@@ -11,13 +11,12 @@ function SaveAlternativeNotice({ failure, language, onRetryAlternative }: {
   readonly onRetryAlternative?: (attemptId: string) => void
 }) {
   const saving = receiverCopy[language].saving
-  const headline = {
-    'folder-picker-unavailable': saving.folderPickerUnavailable,
-    'folder-not-selected': saving.folderNotSelected,
-    'resumable-storage-full': saving.resumableStorageFull,
-  }[failure.reason]
+  const notice = saveAlternativeNotice(failure.choice, language)
   return <div>
-    <p>{headline} {failure.choice.resumeSupport === 'none' && saving.quickRetryNotice}</p>
+    <p>
+      {failure.choice.artifact.singleFileId !== undefined && <><bdi>{failure.choice.suggestedName}</bdi> · </>}
+      {saveFailureDescription(failure.reason, saving)} {notice}
+    </p>
     {onRetryAlternative !== undefined && (
       <button type="button" className="quiet-action" onClick={() => onRetryAlternative(failure.attemptId)}>
         {choiceLabel(failure.choice, language)}
@@ -62,11 +61,18 @@ export function FailureNotice({ failure, context, onRetryAlternative, children }
         language={language}
         {...(onRetryAlternative === undefined ? {} : { onRetryAlternative })}
       />
+    case 'save-start-failed': {
+      const saving = receiverCopy[language].saving
+      return <div>
+        <p><bdi>{failure.targetName}</bdi> · {saveFailureDescription(failure.reason, saving)}</p>
+        {failure.recovery === 'retry-folder' && <p>{saving.retryFolder}</p>}
+      </div>
+    }
     case 'save-unavailable': {
       const saving = receiverCopy[language].saving
-      const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, saving, failure.trigger)
+      const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, saving)
       return <div>
-        {failure.trigger === 'folder-picker-unavailable' && <p>{saving.folderPickerUnavailable}</p>}
+        {failure.trigger !== undefined && <p>{saveFailureDescription(failure.trigger, saving)}</p>}
         <p>{description}</p>
         {desktopGuidance !== null && <p>{desktopGuidance}</p>}
       </div>

@@ -54,6 +54,7 @@ export const saving: typeof English = {
   preparingSelection: '正在准备下载…',
   preparingLocation: '正在配置保存位置，准备开始下载。',
   resumableStorageFull: '浏览器存储空间不足，无法启动可续传下载。',
+  resumableStorageUnavailable: '当前浏览器无法启动可续传下载。',
   quickRetryNotice: '快速下载不支持续传，途中关闭页面后需重新下载。',
   storageFull: '浏览器空间不足，请释放空间或减少所选项目。',
   tooLarge: '所选内容过大，无法通过浏览器直接下载。',

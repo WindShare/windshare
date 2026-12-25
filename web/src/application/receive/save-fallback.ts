@@ -1,6 +1,8 @@
 import { planArtifactOffers, type BrowserOutputCapabilities } from '../../output/backends/contract'
 import type { ArtifactChoice } from '../../output/model'
-import type { DownloadLaunchRequest, SaveAlternativeReason, SaveUnavailableReason, SaveUnavailableTrigger } from './contracts'
+import type {
+  DownloadLaunchRequest, PickerFailure, SaveFailureReason, SaveUnavailableReason, SaveUnavailableTrigger, WorkspaceFailure,
+} from './contracts'
 
 // Some hosts use a standard browser user agent. A burst can warrant a suggestion
 // for this download, but cannot establish that the picker is unsupported.
@@ -27,12 +29,13 @@ export class PickerAbortHistory {
 }
 
 export interface SaveExclusions {
-  readonly fsa?: SaveUnavailableTrigger
-  readonly opfs?: 'resumable-storage-full' | 'opfs-unsupported'
+  readonly fsa?: PickerFailure
+  readonly opfs?: WorkspaceFailure
 }
 
-type FallbackPlan =
-  | Readonly<{ kind: 'alternative'; reason: SaveAlternativeReason; choice: ArtifactChoice; exclusions: SaveExclusions }>
+export type FallbackPlan =
+  | Readonly<{ kind: 'alternative'; choice: ArtifactChoice; exclusions: SaveExclusions }>
+  | Readonly<{ kind: 'retry-folder' }>
   | Readonly<{ kind: 'unavailable'; reason: SaveUnavailableReason; trigger?: SaveUnavailableTrigger }>
   | Readonly<{ kind: 'none' }>
 
@@ -40,9 +43,9 @@ type FallbackPlan =
 export function planSaveFallback(
   request: Pick<DownloadLaunchRequest, 'shape' | 'key' | 'choice'> & { readonly exclusions: SaveExclusions },
   caps: BrowserOutputCapabilities,
-  reason: SaveAlternativeReason | 'opfs-unsupported',
+  reason: SaveFailureReason,
 ): FallbackPlan {
-  const exclusions: SaveExclusions = reason === 'resumable-storage-full' || reason === 'opfs-unsupported'
+  const exclusions: SaveExclusions = reason === 'resumable-storage-full' || reason === 'resumable-storage-unavailable'
     ? { ...request.exclusions, opfs: reason }
     : { ...request.exclusions, fsa: reason }
   const offers = planArtifactOffers({
@@ -56,18 +59,36 @@ export function planSaveFallback(
     },
   })
   if (offers.kind === 'unavailable') {
-    // With no alternative or prior picker failure, the original quota fault
-    // already carries the right guidance and preserves its native cause.
-    if (reason === 'resumable-storage-full' && exclusions.fsa === undefined) return { kind: 'none' }
-    // Keep the ZIP/storage limit separate from whether a manual folder retry is possible.
-    const unavailable = exclusions.opfs === 'resumable-storage-full' && caps.opfs ? 'storage-full' : offers.reason
-    return { kind: 'unavailable', reason: unavailable, ...(exclusions.fsa && { trigger: exclusions.fsa }) }
+    return exhaustedRoutes(caps, exclusions, reason, offers.reason)
   }
-  if (offers.kind !== 'ready' || reason === 'opfs-unsupported') return { kind: 'none' }
+  if (offers.kind !== 'ready') return { kind: 'none' }
+  // The initial unsupported open already replans the primary action. In a retry chain
+  // the primary may still point to the dismissed picker, so offer the remaining route.
+  if (reason === 'resumable-storage-unavailable' && !exclusions.fsa) return { kind: 'none' }
 
   // Prefer the user's chosen output format when only its storage backend failed.
   const choice = [offers.primary, ...offers.alternatives].find(
     candidate => candidate.artifactKind === request.choice.artifactKind,
   ) ?? offers.primary
-  return { kind: 'alternative', reason, choice, exclusions }
+  return { kind: 'alternative', choice, exclusions }
+}
+
+function exhaustedRoutes(
+  caps: BrowserOutputCapabilities,
+  exclusions: SaveExclusions,
+  lastFailure: SaveFailureReason,
+  limit: SaveUnavailableReason,
+): FallbackPlan {
+  // A dismissed picker is still a valid manual destination, even after a failed ZIP retry.
+  if (exclusions.fsa === 'folder-not-selected' && caps.directoryPicker !== 'unavailable') {
+    return { kind: 'retry-folder' }
+  }
+  // With no prior picker failure the native quota fault already carries the right guidance.
+  if (lastFailure === 'resumable-storage-full' && exclusions.fsa === undefined) return { kind: 'none' }
+  // Removing OPFS from the planner hides the quota limit when storage.estimate() is stale.
+  const reason = exclusions.opfs === 'resumable-storage-full' && caps.opfs ? 'storage-full' : limit
+  if (lastFailure === 'folder-picker-unavailable' || lastFailure === 'resumable-storage-unavailable') {
+    return { kind: 'unavailable', reason, trigger: lastFailure }
+  }
+  return { kind: 'unavailable', reason }
 }

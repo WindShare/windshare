@@ -234,7 +234,7 @@ export function reconcileReceiveBannerError(
   if (error.kind === 'save-alternative') {
     return runtime.pendingSaveAlternativeId === error.attemptId ? error : null
   }
-  if (error.kind === 'save-unavailable') {
+  if (error.kind === 'save-unavailable' || error.kind === 'save-start-failed') {
     const selectionChanged =
       previousSelectionKey !== undefined &&
       runtime.offers?.selectionKey !== previousSelectionKey

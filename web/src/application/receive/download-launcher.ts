@@ -6,7 +6,7 @@ import {
   type DirectoryPickerResult,
 } from '../../output/backends/directory-picker'
 import type { OPFSEnvironment } from '../../output/backends/opfs'
-import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
+import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
 import { NativeOutputInitializationError } from '../../output/native-object/errors'
 import { classifyNativeError, isQuotaExceededError } from '../../transfer/fault'
 import { artifactRootPath, discoveryPathHintsForArtifact } from '../../transfer/selection'
@@ -15,13 +15,15 @@ import type { BrowserCapabilityCache } from './capability-cache'
 import type {
   DownloadLaunchRequest,
   ReceiveBlockReason,
-  SaveAlternativeReason,
+  SaveFailureReason,
   SingleFileDownloadOutcome,
   TerminalConnectionBlock,
 } from './contracts'
 import type { ExecutionState } from './execution-state'
 import type { ReceiveStorage, ReceiveStoreAccess } from './receive-storage'
-import { PICKER_ABORT_WINDOW_MS, PickerAbortHistory, planSaveFallback, type SaveExclusions } from './save-fallback'
+import {
+  PICKER_ABORT_WINDOW_MS, PickerAbortHistory, planSaveFallback, type FallbackPlan, type SaveExclusions,
+} from './save-fallback'
 import { newDownloadTask, openNewOutputSession } from './session-opener'
 import type { ReceiveSessionRunner, SessionRunCallbacks } from './session-runner'
 import { ReceiveBlockedError, SaveUnavailableError } from './single-file'
@@ -31,19 +33,34 @@ type LaunchOutcome = Extract<
   { readonly kind: 'started' | 'waiting-picker' | 'cancelled' | 'failed' }
 >
 
-const ALTERNATIVE_MESSAGES: Record<SaveAlternativeReason, string> = {
+const SAVE_FAILURE_MESSAGES: Record<SaveFailureReason, string> = {
   'folder-picker-unavailable': 'Folder picker is unavailable for this download',
   'folder-not-selected': 'No folder was selected',
   'resumable-storage-full': 'Insufficient browser storage for resumable download',
+  'resumable-storage-unavailable': 'Browser storage is unavailable for resumable download',
+}
+
+export class SaveStartError extends Error {
+  readonly reason: SaveFailureReason
+  readonly targetName: string
+  readonly recovery: 'retry-folder' | 'none'
+
+  constructor(reason: SaveFailureReason, targetName: string, recovery: 'retry-folder' | 'none', cause: unknown) {
+    super(SAVE_FAILURE_MESSAGES[reason], { cause })
+    this.name = 'SaveStartError'
+    this.reason = reason
+    this.targetName = targetName
+    this.recovery = recovery
+  }
 }
 
 export class SaveAlternativeError extends Error {
   readonly attemptId: string
-  readonly reason: SaveAlternativeReason
+  readonly reason: SaveFailureReason
   readonly choice: ArtifactChoice
 
-  constructor(attemptId: string, reason: SaveAlternativeReason, choice: ArtifactChoice, cause: unknown) {
-    super(ALTERNATIVE_MESSAGES[reason], { cause })
+  constructor(attemptId: string, reason: SaveFailureReason, choice: ArtifactChoice, cause: unknown) {
+    super(SAVE_FAILURE_MESSAGES[reason], { cause })
     this.name = 'SaveAlternativeError'
     this.attemptId = attemptId
     this.reason = reason
@@ -52,14 +69,23 @@ export class SaveAlternativeError extends Error {
 }
 
 type LaunchOrigin =
-  | Readonly<{ kind: 'draft' }>
+  | Readonly<{ kind: 'draft'; generation: number }>
   | Readonly<{ kind: 'shortcut'; callbacks: SessionRunCallbacks }>
 
 interface DownloadAttempt extends DownloadLaunchRequest {
   readonly origin: LaunchOrigin
-  readonly draftGeneration: number
   readonly exclusions: SaveExclusions
 }
+
+type LaunchFailure =
+  | Readonly<{ kind: 'other'; error: unknown }>
+  | Readonly<{
+      kind: 'save'
+      attemptId: string
+      reason: SaveFailureReason
+      cause: unknown
+      fallback: FallbackPlan
+    }>
 
 interface PendingSaveAlternative {
   readonly attemptId: string
@@ -93,7 +119,7 @@ export class DownloadLauncher {
   readonly #options: DownloadLauncherOptions
   readonly #pickerAborts = new PickerAbortHistory()
   #pickerAttempt = 0
-  #nextAlternativeId = 0
+  #launchSequence = 0
   #draftGeneration = 0
   #pendingAlternative: PendingSaveAlternative | null = null
 
@@ -103,6 +129,10 @@ export class DownloadLauncher {
 
   get activeAttemptId(): string | null {
     return this.#pendingAlternative?.attemptId ?? null
+  }
+
+  get #currentAttemptId(): string {
+    return `save-${this.#launchSequence}`
   }
 
   hasPendingAlternative(attemptId: string): boolean {
@@ -123,15 +153,23 @@ export class DownloadLauncher {
     // A pending picker or storage open can fail after the user changes A → B → A.
     this.#draftGeneration++
     this.#pickerAborts.reset()
-    this.clearPendingAlternative()
+    if (this.#pendingAlternative?.request.origin.kind === 'draft') this.clearPendingAlternative()
+  }
+
+  #isStaleDraft(request: DownloadAttempt): boolean {
+    return request.origin.kind === 'draft' && request.origin.generation !== this.#draftGeneration
   }
 
   #isLive(request: DownloadAttempt): boolean {
     return !this.#options.isDisposed() && this.#options.currentJoinedShare() === request.joined
   }
 
-  launch(request: DownloadLaunchRequest, origin: LaunchOrigin): LaunchOutcome {
-    return this.#start({ ...request, origin, draftGeneration: this.#draftGeneration, exclusions: {} })
+  launchDraft(request: DownloadLaunchRequest): LaunchOutcome {
+    return this.#start({ ...request, origin: { kind: 'draft', generation: this.#draftGeneration }, exclusions: {} })
+  }
+
+  launchShortcut(request: DownloadLaunchRequest, callbacks: SessionRunCallbacks): LaunchOutcome {
+    return this.#start({ ...request, origin: { kind: 'shortcut', callbacks }, exclusions: {} })
   }
 
   /** Keep the new picker inside the click's transient user activation. */
@@ -140,7 +178,7 @@ export class DownloadLauncher {
     if (pending?.attemptId !== attemptId) return false
     this.clearPendingAlternative()
     const { request } = pending
-    if (!this.#isLive(request) || request.draftGeneration !== this.#draftGeneration) {
+    if (!this.#isLive(request) || this.#isStaleDraft(request)) {
       this.#options.publish()
       return false
     }
@@ -155,39 +193,51 @@ export class DownloadLauncher {
     return launched.kind === 'started' || launched.kind === 'waiting-picker'
   }
 
-  #saveFailure(request: DownloadAttempt, reason: SaveAlternativeReason | 'opfs-unsupported', cause: unknown): unknown {
+  #saveFailure(request: DownloadAttempt, reason: SaveFailureReason, cause: unknown): LaunchFailure {
     const caps = this.#options.capabilities.value
-    if (caps === undefined) return cause
-    const plan = planSaveFallback(request, caps, reason)
-    if (plan.kind === 'unavailable') return new SaveUnavailableError(plan.reason, plan)
-    if (plan.kind === 'none') return cause
-
-    // A shortcut has its own target. Expiring its retry must not silence its failure.
-    if (request.draftGeneration !== this.#draftGeneration) {
-      return request.origin.kind === 'shortcut' ? cause : undefined
+    const attemptId = this.#currentAttemptId
+    const fallback: FallbackPlan = caps === undefined || this.#isStaleDraft(request)
+      ? { kind: 'none' }
+      : planSaveFallback(request, caps, reason)
+    if (fallback.kind === 'alternative') {
+      this.#pendingAlternative = {
+        attemptId,
+        request: { ...request, choice: fallback.choice, exclusions: fallback.exclusions },
+      }
     }
-    const attemptId = `save-alt-${++this.#nextAlternativeId}`
-    this.#pendingAlternative = {
-      attemptId,
-      request: { ...request, choice: plan.choice, exclusions: plan.exclusions },
-    }
-    return new SaveAlternativeError(attemptId, plan.reason, plan.choice, cause)
+    return { kind: 'save', attemptId, reason, cause, fallback }
   }
 
-  #publishedError(request: DownloadAttempt, error: unknown): unknown {
-    // A synchronous subscriber may change the selection or launch another download during publish.
-    if (!this.#isLive(request)) return
-    if (error instanceof SaveAlternativeError && !this.hasPendingAlternative(error.attemptId)) return
-    if (error instanceof SaveUnavailableError && request.origin.kind === 'draft' &&
-        request.draftGeneration !== this.#draftGeneration) return
-    return error
+  #publishedError(request: DownloadAttempt, failure: LaunchFailure | undefined): unknown {
+    if (!this.#isLive(request) || failure === undefined) return
+    if (failure.kind === 'other') return failure.error
+    const { attemptId, reason, cause, fallback } = failure
+    // A synchronous subscriber can start another download or edit just the draft during publication.
+    if (attemptId !== this.#currentAttemptId) return
+    const staleDraft = this.#isStaleDraft(request)
+    emitOutputTrace(this.#options.outputTrace, 'output_reservation', {
+      transition: 'save_start_failed', attempt_id: attemptId, origin: request.origin.kind,
+      choice_id: request.choice.choiceId, backend: diagnosticBackendName(request.choice.backend),
+      reason, stale_draft: staleDraft, fallback: staleDraft ? 'none' : fallback.kind,
+    })
+    if (staleDraft) {
+      if (reason === 'folder-not-selected') return
+      return new SaveStartError(reason, request.choice.suggestedName, 'none', cause)
+    }
+    switch (fallback.kind) {
+      case 'alternative': return this.hasPendingAlternative(attemptId)
+        ? new SaveAlternativeError(attemptId, reason, fallback.choice, cause)
+        : undefined
+      case 'retry-folder': return new SaveStartError(reason, request.choice.suggestedName, 'retry-folder', cause)
+      case 'unavailable': return new SaveUnavailableError(fallback.reason, fallback)
+      case 'none': return cause
+    }
   }
 
   #dispatch(request: DownloadAttempt, error: unknown): void {
-    const current = this.#publishedError(request, error)
-    if (current === undefined) return
+    if (error === undefined || !this.#isLive(request)) return
     const handler = request.origin.kind === 'shortcut' ? request.origin.callbacks.onAsyncError : undefined
-    this.#options.dispatchAsyncError(current, handler)
+    this.#options.dispatchAsyncError(error, handler)
   }
 
   #startPicker(choiceId: string) {
@@ -212,14 +262,14 @@ export class DownloadLauncher {
       this.#options.publish()
       return Object.freeze({ kind: 'failed', error: new Error('Another receive operation is already active') })
     }
+    this.#launchSequence++
     this.clearPendingAlternative()
     if (kind !== 'waiting-picker') this.#pickerAborts.reset()
     let pickedFolder: Promise<DirectoryPickerResult> | undefined
     if (kind === 'waiting-picker') {
       const picker = this.#startPicker(request.choice.choiceId)
       if (picker.kind === 'rejected') {
-        const failure = this.#releaseRejectedPicker(token, picker, request)
-        const error = this.#publishedError(request, failure)
+        const error = this.#releaseRejectedPicker(token, picker, request)
         if (error === undefined) return Object.freeze({ kind: 'cancelled' })
         return Object.freeze({ kind: 'failed', error })
       }
@@ -236,22 +286,22 @@ export class DownloadLauncher {
       this.#options.publish()
       return
     }
-    const error = this.#pickerFailure(request, result)
+    const failure = this.#pickerFailure(request, result)
     // A definitive downgrade publishes offers synchronously, including any alternative just registered.
     if (result.reason !== 'unsupported' || !this.#options.capabilities.markDirectoryPickerUnsupported()) {
       this.#options.publish()
     }
-    return error
+    return this.#publishedError(request, failure)
   }
 
-  #pickerFailure(request: DownloadAttempt, result: DirectoryPickerRejection): unknown {
+  #pickerFailure(request: DownloadAttempt, result: DirectoryPickerRejection): LaunchFailure | undefined {
     if (result.reason !== 'immediate-abort') this.#pickerAborts.reset()
     switch (result.reason) {
       case 'abort': return
-      case 'other': return result.error
+      case 'other': return { kind: 'other', error: result.error }
       case 'unsupported': return this.#saveFailure(request, 'folder-picker-unavailable', result.error)
       case 'immediate-abort': {
-        if (request.draftGeneration !== this.#draftGeneration) return
+        if (this.#isStaleDraft(request)) return
         const { count, repeated } = this.#pickerAborts.record(request.key, result.rejectedAt)
         const picker = this.#options.capabilities.value?.directoryPicker
         if (picker !== 'unverified' && !repeated) return
@@ -298,7 +348,7 @@ export class DownloadLauncher {
     // reserve empty disk placeholders or failed IDB records for a dead session.
     const terminal = this.#options.connectionBlock()
     if (terminal !== null) {
-      this.#releaseFailedOpen(token, request, new ReceiveBlockedError(terminal))
+      this.#releaseFailedOpen(token, request, { kind: 'other', error: new ReceiveBlockedError(terminal) })
       return
     }
     const { joined, choice, selection, key } = request
@@ -318,9 +368,9 @@ export class DownloadLauncher {
       })
     } catch (error) {
       if (!this.#options.execution.ownsTransfer(token)) return
-      const reported = choice.backend === 'opfs' && this.#isLive(request)
+      const reported: LaunchFailure = choice.backend === 'opfs' && this.#isLive(request)
         ? this.#opfsFailure(request, error)
-        : error
+        : { kind: 'other', error }
       this.#releaseFailedOpen(token, request, reported)
       return
     }
@@ -329,7 +379,7 @@ export class DownloadLauncher {
     const blockedAfterOpen = this.#options.connectionBlock()
     if (blockedAfterOpen !== null) {
       await this.#options.sessions.closeUnactivated(session)
-      this.#releaseFailedOpen(token, request, new ReceiveBlockedError(blockedAfterOpen))
+      this.#releaseFailedOpen(token, request, { kind: 'other', error: new ReceiveBlockedError(blockedAfterOpen) })
       return
     }
     await this.#options.sessions.run({
@@ -348,21 +398,21 @@ export class DownloadLauncher {
     })
   }
 
-  #opfsFailure(request: DownloadAttempt, error: unknown): unknown {
+  #opfsFailure(request: DownloadAttempt, error: unknown): LaunchFailure {
     if (isQuotaExceededError(error)) {
       void this.#options.capabilities.refreshStorageEstimate()
       return this.#saveFailure(request, 'resumable-storage-full', error)
     }
     if (error instanceof NativeOutputInitializationError && classifyNativeError(error) === 'not_supported') {
       this.#options.capabilities.markOpfsUnsupported()
-      return this.#saveFailure(request, 'opfs-unsupported', error)
+      return this.#saveFailure(request, 'resumable-storage-unavailable', error)
     }
-    return error
+    return { kind: 'other', error }
   }
 
-  #releaseFailedOpen(token: symbol, request: DownloadAttempt, error: unknown): void {
+  #releaseFailedOpen(token: symbol, request: DownloadAttempt, failure: LaunchFailure): void {
     if (!this.#options.execution.releaseTransferIfOwned(token)) return
     this.#options.publish()
-    this.#dispatch(request, error)
+    this.#dispatch(request, this.#publishedError(request, failure))
   }
 }

@@ -1,4 +1,4 @@
-import type { ReceiveBlockReason, SaveUnavailableReason, SaveUnavailableTrigger } from '../../application/receive/contracts'
+import type { ReceiveBlockReason, SaveFailureReason, SaveUnavailableReason } from '../../application/receive/contracts'
 import type { ChooseArtifactIntent } from '../controller/failures'
 import { presentReceiveReason } from '../experience/receive-reason'
 import type { SelectionDraft } from '../model'
@@ -231,15 +231,32 @@ function outcomeLabel(kind: SavingOutcomeKind, language: Language): string {
   return kind === 'folder' ? t.folderResult : t.zipResult
 }
 
+export function saveFailureDescription(
+  reason: SaveFailureReason,
+  saving: typeof receiverCopy.en.saving,
+): string {
+  switch (reason) {
+    case 'folder-picker-unavailable': return saving.folderPickerUnavailable
+    case 'folder-not-selected': return saving.folderNotSelected
+    case 'resumable-storage-full': return saving.resumableStorageFull
+    case 'resumable-storage-unavailable': return saving.resumableStorageUnavailable
+  }
+}
+
+export function saveAlternativeNotice(choice: ArtifactChoice, language: Language): string | null {
+  const saving = receiverCopy[language].saving
+  if (choice.resumeSupport === 'none') return saving.quickRetryNotice
+  // An unscanned folder can have a zero-byte estimate even when export will need a large second copy.
+  if (choice.backend === 'opfs' && choice.artifactKind === 'zip-archive') {
+    return routeCopy(choice, 'zip', language).summary
+  }
+  return null
+}
+
 export function presentSaveUnavailable(
   reason: SaveUnavailableReason,
   saving: typeof receiverCopy.en.saving,
-  trigger?: SaveUnavailableTrigger,
 ): Readonly<{ description: string; desktopGuidance: string | null }> {
-  if (trigger === 'folder-not-selected') {
-    const description = reason === 'storage-full' ? saving.resumableStorageFull : saving.folderNotSelected
-    return { description, desktopGuidance: saving.retryFolder }
-  }
   if (reason === 'storage-full') {
     return { description: saving.storageFull, desktopGuidance: saving.desktopGuidance }
   }
