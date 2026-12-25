@@ -16,8 +16,7 @@ import type {
 
 const GIBIBYTE = 1024n * 1024n * 1024n
 
-// Surface crash-recovery caveats on the primary control once a direct-folder transfer
-// is large enough that losing an in-flight file to a browser crash becomes costly.
+// Losing an in-flight file to a browser crash becomes costly on large direct downloads.
 export const LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES = 2n * GIBIBYTE
 
 interface SavingRequest {
@@ -52,40 +51,40 @@ export function presentSavingActions(input: SavingRequest, language: Language = 
   if (primary.outcome === 'folder') reason = 'hierarchy-preserving-default'
   if (offers.primary.singleFileArchive !== undefined) reason = 'browser-compatible-archive'
 
-  const hasAlternatives = offers.alternatives.length > 0
-
   return Object.freeze({
     primary,
     alternatives,
-    hasAlternatives,
+    hasAlternatives: offers.alternatives.length > 0,
     disabledReason,
     retry: false,
-    recoveryNotice: directRecoveryNotice(offers.primary, choices, hasAlternatives, language),
+    recoveryNotice: directRecoveryNotice(offers.primary, offers.alternatives, language),
     desktopGuidance: null,
     recommendation: null,
     transition: transition(offers, primary, reason, primaryBlockedBy),
   })
 }
 
+function isLargeDirectDownload(choice: ArtifactChoice): boolean {
+  return (choice.estimatedBytes ?? 0n) >= LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES
+}
+
+function directCrashNotice(choice: ArtifactChoice, language: Language): string {
+  const t = receiverCopy[language].saving
+  return choice.artifact.singleFileId !== undefined ? t.directFileCrashNotice : t.directFolderCrashNotice
+}
+
 function directRecoveryNotice(
   primary: ArtifactChoice,
-  choices: readonly ArtifactChoice[],
-  hasAlternatives: boolean,
+  alternatives: readonly ArtifactChoice[],
   language: Language,
 ): string | null {
   if (primary.backend !== 'fsa') return null
-  const t = receiverCopy[language].saving
-  const singleFile = primary.artifact.singleFileId !== undefined
-  if (!hasAlternatives) {
-    // When FSA is the sole browser option (for example, exceeding OPFS quota), the
-    // alternatives sheet and its notes are unreachable, so surface the caveat directly.
-    return singleFile ? t.directFileCrashNotice : t.directFolderCrashNotice
+  // Without a menu, even small downloads have no other place to explain crash recovery.
+  if (alternatives.length > 0 && !isLargeDirectDownload(primary)) return null
+  if (primary.artifact.singleFileId === undefined && alternatives.some(choice => choice.resumeSupport === 'continuous')) {
+    return receiverCopy[language].saving.directLargeFolderNotice
   }
-  const estimatedBytes = primary.estimatedBytes ?? 0n
-  if (estimatedBytes < LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES) return null
-  const hasCrashRecoveryAlternative = choices.some(choice => choice.resumeSupport === 'continuous')
-  if (!singleFile && hasCrashRecoveryAlternative) return t.directLargeFolderNotice
-  return singleFile ? t.directFileCrashNotice : t.directFolderCrashNotice
+  return directCrashNotice(primary, language)
 }
 
 function groupOutcomes(
@@ -258,14 +257,16 @@ export function saveRetryTarget(choice: ArtifactChoice, language: Language, brea
   return { source, outputName }
 }
 
-export function saveRetryNotice(choice: ArtifactChoice, language: Language): string | null {
-  const saving = receiverCopy[language].saving
-  if (choice.resumeSupport === 'none') return saving.quickRetryNotice
-  // An unscanned folder can have a zero-byte estimate even when export will need a large second copy.
-  if (choice.backend === 'opfs' && choice.artifactKind === 'zip-archive') {
-    return routeCopy(choice, 'zip', language).summary
+export function saveMethodSwitchNotice(choice: ArtifactChoice, language: Language): string | null {
+  switch (choice.backend) {
+    case 'portable': return receiverCopy[language].saving.quickRetryNotice
+    case 'opfs':
+      // Export needs another copy even when an unscanned folder has a zero-byte estimate.
+      return routeCopy(choice, outcome(choice), language).summary
+    case 'fsa':
+      // The failed workspace may still appear in the menu until its quota estimate refreshes.
+      return isLargeDirectDownload(choice) ? directCrashNotice(choice, language) : null
   }
-  return null
 }
 
 export function presentSaveUnavailable(

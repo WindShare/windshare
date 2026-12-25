@@ -3,7 +3,7 @@ import { PublicShareId } from '../connection/PublicShareId'
 import { receiverCopy } from '../locales/receiver'
 import { usePreferences } from '../preferences/use-preferences'
 import type { Breadcrumb, ReceiverFailure } from '../model'
-import { choiceLabel, presentSaveUnavailable, saveRetryNotice, saveRetryTarget, saveFailureDescription } from '../saving'
+import { choiceLabel, presentSaveUnavailable, saveMethodSwitchNotice, saveRetryTarget, saveFailureDescription } from '../saving'
 
 function SaveRetryNotice({ failure, language, breadcrumbs, onRetrySave }: {
   readonly failure: Extract<ReceiverFailure, { readonly kind: 'save-retry' }>
@@ -16,7 +16,7 @@ function SaveRetryNotice({ failure, language, breadcrumbs, onRetrySave }: {
   const reselect = failure.action === 'reselect-folder'
   const target = saveRetryTarget(failure.choice, language, breadcrumbs)
     ?? (reselect ? { source: failure.targetName, outputName: null } : null)
-  const notice = saveRetryNotice(failure.choice, language)
+  const notice = reselect ? null : saveMethodSwitchNotice(failure.choice, language)
   return <div>
     <p id={descriptionId}>
       {target !== null && <>
