@@ -433,28 +433,30 @@ describe('ReceiverController.downloadFile', () => {
 
 describe('reconcileReceiveBannerError', () => {
   const baseRuntime = {
-    pendingSaveAlternativeId: null,
+    pendingSaveRetryId: null,
     activation: null,
     activeTaskId: null,
     offers: { kind: 'ready' as const, epoch: 1n, selectionKey: 'sel-a', primary: {} as never, alternatives: [] },
   }
 
-  it('keeps save-alternative only while runtime pendingSaveAlternativeId matches attemptId', () => {
+  it('keeps save-retry only while runtime pendingSaveRetryId matches attemptId', () => {
     const alternative: ReceiverFailure = Object.freeze({
-      kind: 'save-alternative',
+      kind: 'save-retry',
       attemptId: 'save-alt-1',
       reason: 'folder-picker-unavailable',
+      targetName: 'Album',
+      action: 'switch-method',
       choice: {} as never,
     })
 
     expect(reconcileReceiveBannerError(alternative, 'sel-a', {
       ...baseRuntime,
-      pendingSaveAlternativeId: 'save-alt-1',
+      pendingSaveRetryId: 'save-alt-1',
     })).toBe(alternative)
     expect(reconcileReceiveBannerError(alternative, 'sel-a', baseRuntime)).toBeNull()
     expect(reconcileReceiveBannerError(alternative, 'sel-a', {
       ...baseRuntime,
-      pendingSaveAlternativeId: 'save-alt-2',
+      pendingSaveRetryId: 'save-alt-2',
     })).toBeNull()
   })
 

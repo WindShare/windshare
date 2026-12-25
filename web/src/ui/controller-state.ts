@@ -227,12 +227,12 @@ export function reconcileReceiveBannerError(
   previousSelectionKey: string | undefined,
   runtime: Pick<
     ReceiveRuntimeSnapshot,
-    'pendingSaveAlternativeId' | 'activation' | 'activeTaskId' | 'offers'
+    'pendingSaveRetryId' | 'activation' | 'activeTaskId' | 'offers'
   >,
 ): ReceiverFailure | null {
   if (error === null || typeof error !== 'object') return error
-  if (error.kind === 'save-alternative') {
-    return runtime.pendingSaveAlternativeId === error.attemptId ? error : null
+  if (error.kind === 'save-retry') {
+    return runtime.pendingSaveRetryId === error.attemptId ? error : null
   }
   if (error.kind === 'save-unavailable' || error.kind === 'save-start-failed') {
     const selectionChanged =

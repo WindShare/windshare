@@ -19,14 +19,14 @@ type PreviewModalError =
 function visiblePreviewModalError(
   modalError: PreviewModalError | null,
   fileId: string,
-  pendingSaveAlternativeId: string | null,
+  pendingSaveRetryId: string | null,
 ): ReceiverFailure | null {
   if (modalError === null) return null
   if (modalError.kind === 'task') return modalError.failure
   if (modalError.fileId !== fileId) return null
   const { failure } = modalError
-  if (typeof failure !== 'string' && failure.kind === 'save-alternative' &&
-      failure.attemptId !== pendingSaveAlternativeId) {
+  if (typeof failure !== 'string' && failure.kind === 'save-retry' &&
+      failure.attemptId !== pendingSaveRetryId) {
     return null
   }
   return failure
@@ -42,7 +42,7 @@ function PreviewModal({
   preview,
   rows,
   downloadReadiness,
-  pendingSaveAlternativeId,
+  pendingSaveRetryId,
   returnFocus,
   previewActions,
 }: {
@@ -50,7 +50,7 @@ function PreviewModal({
   readonly preview: ActivePreviewSnapshot
   readonly rows: readonly BrowseRow[]
   readonly downloadReadiness: SingleFileDownloadReadiness
-  readonly pendingSaveAlternativeId: string | null
+  readonly pendingSaveRetryId: string | null
   readonly returnFocus: RefObject<HTMLButtonElement | null>
   readonly previewActions: PreviewActions
 }) {
@@ -110,9 +110,9 @@ function PreviewModal({
     ? { downloading: false, disabledReason: null }
     : singleFileDownloadState(fileId, downloadReadiness)
 
-  const handleRetryAlternative = (attemptId: string) => {
+  const handleRetrySave = (attemptId: string) => {
     setModalError(previous => (previous?.kind === 'file' ? null : previous))
-    controller.retrySaveAlternative(attemptId)
+    controller.retrySave(attemptId)
   }
 
   const previewDownload: PreviewDownloadControl = {
@@ -136,7 +136,7 @@ function PreviewModal({
     },
   }
 
-  const activeModalError = visiblePreviewModalError(modalError, fileId, pendingSaveAlternativeId)
+  const activeModalError = visiblePreviewModalError(modalError, fileId, pendingSaveRetryId)
 
   return <DetailSheet title={preview.name} onClose={previewActions.close} returnFocus={returnFocus} className="preview-sheet">
     <MediaPreview
@@ -145,7 +145,7 @@ function PreviewModal({
       {...(navigation === undefined ? {} : { navigation })}
       download={previewDownload}
       downloadError={activeModalError}
-      onRetryAlternative={handleRetryAlternative}
+      onRetrySave={handleRetrySave}
       statusStrip={<PreviewTaskStrip
         controller={controller}
         onActionFailure={handleTaskActionFailure}
@@ -216,7 +216,7 @@ export function ReceiverBrowsing({ controller }: { readonly controller: Receiver
         preview={preview}
         rows={snapshot.rows}
         downloadReadiness={downloadReadiness}
-        pendingSaveAlternativeId={snapshot.pendingSaveAlternativeId}
+        pendingSaveRetryId={snapshot.pendingSaveRetryId}
         returnFocus={invoker}
         previewActions={previewActions}
       />}

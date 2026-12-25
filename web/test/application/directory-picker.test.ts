@@ -2,7 +2,7 @@ import { afterEach, assert, describe, expect, it, vi } from 'vitest'
 import type { BrowseDirectory, BrowserReceiverGateway, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import { BrowserCapabilityCache } from '../../src/application/receive/capability-cache'
 import { ReceiveCoordinator } from '../../src/application/receive/coordinator'
-import { SaveStartError } from '../../src/application/receive/download-launcher'
+import { SaveRetryError } from '../../src/application/receive/download-launcher'
 import * as sessions from '../../src/application/receive/session-opener'
 import { ReceiveBlockedError, SaveUnavailableError } from '../../src/application/receive/single-file'
 import { SelectionPolicy } from '../../src/catalog/selection'
@@ -158,11 +158,11 @@ describe('directory picker availability', () => {
     expect(errors).toHaveBeenCalledTimes(2)
     expect(choices()).toEqual(['fsa:tree', 'portable:zip'])
     expect(open).not.toHaveBeenCalled()
-    const retry = coordinator.getSnapshot().pendingSaveAlternativeId
+    const retry = coordinator.getSnapshot().pendingSaveRetryId
     assert(retry !== null)
     expect(trace.some(event => event.payload.transition === 'picker_fallback_suggested')).toBe(true)
-    expect(coordinator.retrySaveAlternative(errors.mock.calls[0]?.[0].attemptId)).toBe(false)
-    expect(coordinator.retrySaveAlternative(retry)).toBe(true)
+    expect(coordinator.retrySave(errors.mock.calls[0]?.[0].attemptId)).toBe(false)
+    expect(coordinator.retrySave(retry)).toBe(true)
     await settled()
     expect(open).toHaveBeenCalledTimes(1)
     expect(open).toHaveBeenCalledWith(expect.objectContaining({ backend: 'portable' }))
@@ -207,8 +207,10 @@ describe('directory picker availability', () => {
       expect(choices()).toEqual(['fsa:tree'])
     }
     expect(errors).toHaveBeenCalledTimes(1)
-    expect(errors.mock.calls[0]?.[0]).toMatchObject({ reason: 'folder-not-selected', recovery: 'retry-folder' })
-    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
+    expect(errors.mock.calls[0]?.[0]).toMatchObject({
+      reason: 'folder-not-selected', action: 'reselect-folder', choice: { choiceId: 'fsa:tree' },
+    })
+    expect(coordinator.getSnapshot().pendingSaveRetryId).toBeNull()
     expect(open).not.toHaveBeenCalled()
     await coordinator.dispose()
   })
@@ -246,12 +248,12 @@ describe('directory picker availability', () => {
     setNow(0)
     picker.mockRejectedValueOnce(new DOMException('private detail', 'AbortError'))
     expect(coordinator.startDownload('fsa:tree')).toBe(true)
-    const rejectionSnapshots: Array<{ activation: unknown; pendingSaveAlternativeId: string | null }> = []
+    const rejectionSnapshots: Array<{ activation: unknown; pendingSaveRetryId: string | null }> = []
     const unsubscribe = coordinator.subscribe(() => {
       const snap = coordinator.getSnapshot()
       rejectionSnapshots.push({
         activation: snap.activation,
-        pendingSaveAlternativeId: snap.pendingSaveAlternativeId,
+        pendingSaveRetryId: snap.pendingSaveRetryId,
       })
     })
     setNow(6)
@@ -264,16 +266,16 @@ describe('directory picker availability', () => {
     expect(JSON.stringify(trace)).not.toContain('private detail')
 
     const failure = mapReceiverFailure(errors.mock.calls[0]?.[0], String)
-    assert(typeof failure !== 'string' && failure.kind === 'save-alternative')
+    assert(typeof failure !== 'string' && failure.kind === 'save-retry')
     expect(failure.reason).toBe('folder-not-selected')
     expect(failure.choice.choiceId).toBe('portable:zip')
-    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBe(failure.attemptId)
+    expect(coordinator.getSnapshot().pendingSaveRetryId).toBe(failure.attemptId)
     // Releasing the activation and offering a retry must be observed together.
     expect(rejectionSnapshots).toEqual([
-      { activation: null, pendingSaveAlternativeId: failure.attemptId },
+      { activation: null, pendingSaveRetryId: failure.attemptId },
     ])
 
-    expect(coordinator.retrySaveAlternative(failure.attemptId)).toBe(true)
+    expect(coordinator.retrySave(failure.attemptId)).toBe(true)
     await settled()
     expect(open).toHaveBeenCalledWith(expect.objectContaining({
       backend: 'portable',
@@ -327,11 +329,11 @@ describe('directory picker availability', () => {
         },
       })
       const failure = mapReceiverFailure(errors.mock.calls[0]?.[0], String)
-      assert(typeof failure !== 'string' && failure.kind === 'save-alternative')
+      assert(typeof failure !== 'string' && failure.kind === 'save-retry')
       expect(failure.reason).toBe('folder-picker-unavailable')
       expect(failure.choice.choiceId).toBe('portable:zip')
 
-      expect(coordinator.retrySaveAlternative(failure.attemptId)).toBe(true)
+      expect(coordinator.retrySave(failure.attemptId)).toBe(true)
       await settled()
       expect(open).toHaveBeenCalledWith(expect.objectContaining({ backend: 'portable' }))
       await coordinator.dispose()
@@ -363,13 +365,16 @@ describe('directory picker availability', () => {
     expect(webViewAbort.coordinator.startDownload('fsa:tree')).toBe(true)
     webViewAbort.setNow(5)
     await webViewAbort.settled()
-    expect(webViewAbort.errors).toHaveBeenCalledWith(expect.any(SaveStartError))
-    expect(mapReceiverFailure(webViewAbort.errors.mock.calls[0]?.[0], String)).toEqual({
-      kind: 'save-start-failed', reason: 'folder-not-selected', targetName: 'Album', recovery: 'retry-folder',
+    const retry = webViewAbort.coordinator.getSnapshot().pendingSaveRetryId
+    assert(retry !== null)
+    expect(mapReceiverFailure(webViewAbort.errors.mock.calls[0]?.[0], String)).toMatchObject({
+      kind: 'save-retry', attemptId: retry, reason: 'folder-not-selected', targetName: 'Album',
+      action: 'reselect-folder', choice: { choiceId: 'fsa:tree' },
     })
     expect(webViewAbort.choices()).toEqual(['fsa:tree'])
     webViewAbort.picker.mockResolvedValueOnce({ kind: 'directory' } as FileSystemDirectoryHandle)
-    expect(webViewAbort.coordinator.startDownload('fsa:tree')).toBe(true)
+    expect(webViewAbort.coordinator.retrySave(retry)).toBe(true)
+    expect(webViewAbort.picker).toHaveBeenCalledTimes(2)
     await webViewAbort.settled()
     expect(webViewAbort.open).toHaveBeenCalledWith(expect.objectContaining({ backend: 'fsa' }))
     await webViewAbort.coordinator.dispose()
@@ -387,9 +392,10 @@ describe('directory picker availability', () => {
     await webView.settled()
 
     expect(asyncErrors).toHaveLength(1)
-    expect(asyncErrors[0]).toBeInstanceOf(SaveStartError)
-    expect(mapReceiverFailure(asyncErrors[0], String)).toEqual({
-      kind: 'save-start-failed', reason: 'folder-not-selected', targetName: webView.file.name, recovery: 'retry-folder',
+    expect(asyncErrors[0]).toBeInstanceOf(SaveRetryError)
+    expect(mapReceiverFailure(asyncErrors[0], String)).toMatchObject({
+      kind: 'save-retry', reason: 'folder-not-selected', targetName: webView.file.name,
+      action: 'reselect-folder', choice: { choiceId: 'fsa:file' },
     })
     expect(webView.errors).not.toHaveBeenCalled()
     await webView.coordinator.dispose()
@@ -450,7 +456,7 @@ describe('in-flight downloads across draft changes', () => {
     pending.reject(denied)
     await settled()
     expect(errors).toHaveBeenCalledWith(denied)
-    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
+    expect(coordinator.getSnapshot().pendingSaveRetryId).toBeNull()
     await coordinator.dispose()
   })
 
@@ -479,21 +485,21 @@ describe('in-flight downloads across draft changes', () => {
     expect(choices()?.[0]).toBe(mode === 'unsupported' ? 'portable:zip' : 'opfs:zip')
     if (mode === 'unsupported') {
       expect(onAsyncError).toHaveBeenCalledWith(failure)
-      expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
+      expect(coordinator.getSnapshot().pendingSaveRetryId).toBeNull()
     } else {
-      const retry = coordinator.getSnapshot().pendingSaveAlternativeId
+      const retry = coordinator.getSnapshot().pendingSaveRetryId
       assert(retry !== null)
       expect(onAsyncError).toHaveBeenCalledWith(expect.objectContaining({
         attemptId: retry, cause: failure, choice: expect.objectContaining({ suggestedName: row.name }),
       }))
       joined.selection.set(file, dir.ancestry, true)
       coordinator.refreshOffers(joined)
-      expect(coordinator.retrySaveAlternative(retry)).toBe(true)
+      expect(coordinator.retrySave(retry)).toBe(true)
       await settled()
       expect(open.mock.calls[1]?.[0]).toMatchObject({
         backend: 'portable', task: { artifact: { singleFileId: row.idText } },
       })
-      expect(coordinator.retrySaveAlternative(retry)).toBe(false)
+      expect(coordinator.retrySave(retry)).toBe(false)
     }
     await coordinator.dispose()
   })
@@ -509,9 +515,9 @@ describe('in-flight downloads across draft changes', () => {
     pending.reject(new DOMException('Unavailable', 'NotSupportedError'))
     await settled()
     expect(choices()).toEqual(bytes > PORTABLE_MAX_BYTES ? null : ['portable:zip'])
-    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
+    expect(coordinator.getSnapshot().pendingSaveRetryId).toBeNull()
     expect(mapReceiverFailure(errors.mock.calls[0]?.[0], String)).toEqual({
-      kind: 'save-start-failed', targetName: 'Album', reason: 'folder-picker-unavailable', recovery: 'none',
+      kind: 'save-start-failed', targetName: 'Album', reason: 'folder-picker-unavailable',
     })
     expect(open).not.toHaveBeenCalled()
     await coordinator.dispose()
@@ -535,11 +541,11 @@ describe('in-flight downloads across draft changes', () => {
     const cause = new DOMException('Full', 'QuotaExceededError')
     pending.reject(cause)
     await settled()
-    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
+    expect(coordinator.getSnapshot().pendingSaveRetryId).toBeNull()
     expect(errors).toHaveBeenCalledTimes(1)
     expect(errors.mock.calls[0]?.[0].cause).toBe(cause)
     expect(mapReceiverFailure(errors.mock.calls[0]?.[0], String)).toEqual({
-      kind: 'save-start-failed', targetName: 'Album.zip', reason: 'resumable-storage-full', recovery: 'none',
+      kind: 'save-start-failed', targetName: 'Album.zip', reason: 'resumable-storage-full',
     })
     await coordinator.dispose()
   })
@@ -549,14 +555,14 @@ describe('in-flight downloads across draft changes', () => {
     picker.mockRejectedValueOnce(new DOMException('Unavailable', 'NotSupportedError'))
     expect(coordinator.startDownload('fsa:tree')).toBe(true)
     await settled()
-    const retry = coordinator.getSnapshot().pendingSaveAlternativeId
+    const retry = coordinator.getSnapshot().pendingSaveRetryId
     assert(retry !== null)
     coordinator.refreshOffers(joined)
     await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
-    expect(coordinator.hasPendingSaveAlternative(retry)).toBe(true)
+    expect(coordinator.hasPendingSaveRetry(retry)).toBe(true)
     joined.selection.set(file, dir.ancestry, false)
     coordinator.refreshOffers(joined)
-    expect(coordinator.retrySaveAlternative(retry)).toBe(false)
+    expect(coordinator.retrySave(retry)).toBe(false)
     expect(open).not.toHaveBeenCalled()
     await coordinator.dispose()
   })
@@ -565,7 +571,7 @@ describe('in-flight downloads across draft changes', () => {
     const { coordinator, joined, file, dir, picker, errors, settled, open } = await setup()
     let publishedId: string | null = null
     const unsubscribe = coordinator.subscribe(() => {
-      const id = coordinator.getSnapshot().pendingSaveAlternativeId
+      const id = coordinator.getSnapshot().pendingSaveRetryId
       if (id === null || publishedId !== null) return
       publishedId = id
       joined.selection.set(file, dir.ancestry, false)
@@ -576,9 +582,9 @@ describe('in-flight downloads across draft changes', () => {
     await settled()
     unsubscribe()
     assert(publishedId !== null)
-    expect(coordinator.retrySaveAlternative(publishedId)).toBe(false)
+    expect(coordinator.retrySave(publishedId)).toBe(false)
     expect(errors.mock.calls[0]?.[0]).toMatchObject({
-      name: 'SaveStartError', targetName: 'Album', reason: 'folder-picker-unavailable', recovery: 'none',
+      name: 'SaveStartError', targetName: 'Album', reason: 'folder-picker-unavailable',
     })
     expect(open).not.toHaveBeenCalled()
     await coordinator.dispose()
@@ -595,7 +601,7 @@ describe('in-flight downloads across draft changes', () => {
       open.mockRejectedValueOnce(new DOMException('Full', 'QuotaExceededError'))
       expect(coordinator.startSingleFileDownload(row, dir).kind).toBe('started')
       await settled()
-      const retry = coordinator.getSnapshot().pendingSaveAlternativeId
+      const retry = coordinator.getSnapshot().pendingSaveRetryId
       assert(retry !== null)
       return retry
     }
@@ -603,20 +609,77 @@ describe('in-flight downloads across draft changes', () => {
     joined.selection.set(file, dir.ancestry, false)
     coordinator.refreshOffers(joined)
     picker.mockResolvedValueOnce({ kind: 'directory' } as FileSystemDirectoryHandle)
-    expect(coordinator.retrySaveAlternative(retry)).toBe(true)
+    expect(coordinator.retrySave(retry)).toBe(true)
     expect(picker).toHaveBeenCalledTimes(1)
     await settled()
     expect(open.mock.calls[1]?.[0]).toMatchObject({ backend: 'fsa', task: { artifact: { singleFileId: row.idText } } })
     const expired = await start()
     coordinator.suspendForNewShare()
-    expect(coordinator.retrySaveAlternative(expired)).toBe(false)
+    expect(coordinator.retrySave(expired)).toBe(false)
     expect(picker).toHaveBeenCalledTimes(1)
     await coordinator.dispose()
   })
 })
 
-describe('save alternative retry lifecycle', () => {
+describe('save retry lifecycle', () => {
   afterEach(() => vi.restoreAllMocks())
+
+  it.each([
+    { directoryPicker: 'unverified', userAgent: WEBVIEW, rounds: 1 },
+    { directoryPicker: 'available', userAgent: DESKTOP_CHROME, rounds: 3 },
+  ] as const)('reselects the original row after quota failures and $rounds immediate aborts ($directoryPicker)', async ({
+    directoryPicker, userAgent, rounds,
+  }) => {
+    const contract = await import('../../src/output/backends/contract')
+    vi.spyOn(contract, 'probeBrowserOutputCapabilities').mockResolvedValueOnce({
+      indexedDb: true, directoryPicker, opfs: true, portable: true, availableStorageBytes: PORTABLE_MAX_BYTES * 4n,
+    })
+    const { coordinator, picker, joined, file, dir, open, settled, setNow, errors } = await setup(userAgent, PORTABLE_MAX_BYTES + 1n)
+    const source = { ...dir, path: ['2024'] }
+    picker.mockRejectedValue(new DOMException('Dismissed', 'AbortError'))
+    open.mockRejectedValue(new DOMException('Full', 'QuotaExceededError'))
+    for (let i = 0; i < rounds; i++) {
+      setNow(i * 500)
+      expect(coordinator.startSingleFileDownload(file, source).kind).toBe('started')
+      await settled()
+      const switchMethod = coordinator.getSnapshot().pendingSaveRetryId
+      assert(switchMethod !== null)
+      expect(errors.mock.calls.at(-1)?.[0]).toMatchObject({
+        attemptId: switchMethod, action: 'switch-method', choice: { choiceId: 'fsa:file' },
+      })
+      expect(coordinator.retrySave(switchMethod)).toBe(true)
+      setNow(i * 500 + 4)
+      await settled()
+      if (i + 1 < rounds) expect(coordinator.getSnapshot().pendingSaveRetryId).toBeNull()
+    }
+    const retry = coordinator.getSnapshot().pendingSaveRetryId
+    assert(retry !== null)
+    expect(errors).toHaveBeenCalledTimes(rounds + 1)
+    expect(errors.mock.calls.at(-1)?.[0]).toMatchObject({
+      attemptId: retry, action: 'reselect-folder', reason: 'folder-not-selected', choice: { choiceId: 'fsa:file' },
+    })
+    expect(coordinator.retrySave(retry)).toBe(true)
+    expect(picker).toHaveBeenCalledTimes(rounds + 1)
+    await settled()
+    expect(open).toHaveBeenCalledTimes(rounds)
+    const next = coordinator.getSnapshot().pendingSaveRetryId
+    assert(next !== null)
+    joined.selection.set(file, dir.ancestry, false)
+    coordinator.refreshOffers(joined)
+    picker.mockResolvedValueOnce({ kind: 'directory' } as FileSystemDirectoryHandle)
+    expect(coordinator.retrySave(retry)).toBe(false)
+    expect(coordinator.retrySave(next)).toBe(true)
+    expect(picker).toHaveBeenCalledTimes(rounds + 2)
+    await settled()
+    expect(open.mock.calls.at(-1)?.[0]).toMatchObject({
+      backend: 'fsa', task: { artifact: { singleFileId: file.idText, singleFilePath: ['2024', file.name] } },
+    })
+    // A fresh download can use browser storage again after the user frees space.
+    expect(coordinator.startSingleFileDownload(file, source).kind).toBe('started')
+    await settled()
+    expect(open.mock.calls.at(-1)?.[0].backend).toBe('opfs')
+    await coordinator.dispose()
+  })
 
   it.each([
     ['QuotaExceededError', 'resumable-storage-full'],
@@ -631,17 +694,27 @@ describe('save alternative retry lifecycle', () => {
     open.mockRejectedValueOnce(new NativeOutputInitializationError(new DOMException('Failed', name)))
     expect(coordinator.startDownload('fsa:tree')).toBe(true)
     await settled()
-    const retry = coordinator.getSnapshot().pendingSaveAlternativeId
+    const retry = coordinator.getSnapshot().pendingSaveRetryId
     assert(retry !== null)
-    expect(coordinator.retrySaveAlternative(retry)).toBe(true)
+    expect(coordinator.retrySave(retry)).toBe(true)
     await settled()
     expect(open).toHaveBeenCalledWith(expect.objectContaining({ backend: 'opfs' }))
-    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
-    expect(mapReceiverFailure(errors.mock.calls[1]?.[0], String)).toEqual({
-      kind: 'save-start-failed', targetName: 'Album.zip', reason, recovery: 'retry-folder',
+    const reselect = coordinator.getSnapshot().pendingSaveRetryId
+    assert(reselect !== null)
+    expect(mapReceiverFailure(errors.mock.calls[1]?.[0], String)).toMatchObject({
+      kind: 'save-retry', attemptId: reselect, targetName: 'Album.zip', reason,
+      action: 'reselect-folder', choice: { choiceId: 'fsa:tree', suggestedName: 'Album' },
     })
     expect(choices()).toContain('fsa:tree')
     expect(picker).toHaveBeenCalledTimes(1)
+    picker.mockResolvedValueOnce({ kind: 'directory' } as FileSystemDirectoryHandle)
+    expect(coordinator.retrySave(retry)).toBe(false)
+    expect(coordinator.retrySave(reselect)).toBe(true)
+    expect(picker).toHaveBeenCalledTimes(2)
+    await settled()
+    expect(open.mock.calls[1]?.[0]).toMatchObject({
+      backend: 'fsa', task: { artifact: { kind: 'directory-tree', name: 'Album' } },
+    })
     await coordinator.dispose()
   })
 
@@ -655,18 +728,18 @@ describe('save alternative retry lifecycle', () => {
     open.mockRejectedValueOnce(new NativeOutputInitializationError(new DOMException('Unsupported', 'NotSupportedError')))
     expect(coordinator.startDownload('fsa:tree')).toBe(true)
     await settled()
-    const first = coordinator.getSnapshot().pendingSaveAlternativeId
+    const first = coordinator.getSnapshot().pendingSaveRetryId
     assert(first !== null)
-    expect(coordinator.retrySaveAlternative(first)).toBe(true)
+    expect(coordinator.retrySave(first)).toBe(true)
     await settled()
-    const second = coordinator.getSnapshot().pendingSaveAlternativeId
+    const second = coordinator.getSnapshot().pendingSaveRetryId
     assert(second !== null)
     expect(errors.mock.calls[1]?.[0]).toMatchObject({
       reason: 'resumable-storage-unavailable', choice: { choiceId: 'portable:zip' },
     })
     expect(open).toHaveBeenCalledTimes(1)
-    expect(coordinator.retrySaveAlternative(first)).toBe(false)
-    expect(coordinator.retrySaveAlternative(second)).toBe(true)
+    expect(coordinator.retrySave(first)).toBe(false)
+    expect(coordinator.retrySave(second)).toBe(true)
     await settled()
     expect(open.mock.calls[1]?.[0].backend).toBe('portable')
     expect(picker).toHaveBeenCalledTimes(1)
@@ -681,11 +754,11 @@ describe('save alternative retry lifecycle', () => {
     await settled()
 
     const failure = mapReceiverFailure(errors.mock.calls[0]?.[0], String)
-    assert(typeof failure !== 'string' && failure.kind === 'save-alternative')
+    assert(typeof failure !== 'string' && failure.kind === 'save-retry')
 
     coordinator.setForegroundConnection({ kind: 'ended', reason: 'sender-stopped' })
-    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
-    expect(coordinator.retrySaveAlternative(failure.attemptId)).toBe(false)
+    expect(coordinator.getSnapshot().pendingSaveRetryId).toBeNull()
+    expect(coordinator.retrySave(failure.attemptId)).toBe(false)
 
     expect(errors).toHaveBeenCalledTimes(2)
     expect(errors.mock.calls[1]?.[0]).toBeInstanceOf(ReceiveBlockedError)
@@ -745,10 +818,10 @@ describe('save alternative retry lifecycle', () => {
 
     expect(modalErrors).toHaveLength(1)
     const alternative = mapReceiverFailure(modalErrors[0], String)
-    assert(typeof alternative !== 'string' && alternative.kind === 'save-alternative')
+    assert(typeof alternative !== 'string' && alternative.kind === 'save-retry')
     expect(alternative.choice.choiceId).toBe('fsa:file')
 
-    expect(coordinator.retrySaveAlternative(alternative.attemptId)).toBe(false)
+    expect(coordinator.retrySave(alternative.attemptId)).toBe(false)
     expect(modalErrors).toHaveLength(2)
     expect(mapReceiverFailure(modalErrors[1], String)).toEqual({
       kind: 'save-unavailable',
@@ -807,26 +880,40 @@ describe('save alternative retry lifecycle', () => {
     await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
 
     expect(coordinator.startDownload('opfs:file')).toBe(true)
-    await waitForSnapshot(coordinator, s => s.activation === null && s.pendingSaveAlternativeId !== null)
+    await waitForSnapshot(coordinator, s => s.activation === null && s.pendingSaveRetryId !== null)
 
     expect(errors).toHaveLength(1)
     const alternative = mapReceiverFailure(errors[0], String)
-    assert(typeof alternative !== 'string' && alternative.kind === 'save-alternative')
+    assert(typeof alternative !== 'string' && alternative.kind === 'save-retry')
     expect(alternative.choice.choiceId).toBe('fsa:file')
 
-    expect(coordinator.retrySaveAlternative(alternative.attemptId)).toBe(true)
+    expect(coordinator.retrySave(alternative.attemptId)).toBe(true)
     currentNow = elapsedMs
     await waitForSnapshot(coordinator, s => s.activation === null)
 
     expect(errors).toHaveLength(2)
-    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
-    expect(mapReceiverFailure(errors[1], String)).toEqual(directoryPicker === 'unverified'
-      ? { kind: 'save-start-failed', reason: 'folder-not-selected', targetName: file.name, recovery: 'retry-folder' }
-      : { kind: 'save-unavailable', reason: 'storage-full', trigger: 'folder-picker-unavailable' })
+    const pending = coordinator.getSnapshot().pendingSaveRetryId
+    if (directoryPicker === 'unverified') {
+      assert(pending !== null)
+      expect(mapReceiverFailure(errors[1], String)).toMatchObject({
+        kind: 'save-retry', attemptId: pending, reason: 'folder-not-selected', targetName: file.name,
+        action: 'reselect-folder', choice: { choiceId: 'fsa:file' },
+      })
+    } else {
+      expect(pending).toBeNull()
+      expect(mapReceiverFailure(errors[1], String)).toEqual({
+        kind: 'save-unavailable', reason: 'storage-full', trigger: 'folder-picker-unavailable',
+      })
+    }
     await coordinator.dispose()
   })
 
-  it('clears stale save-alternative errors when the share ends and records intent on controller retries', async () => {
+})
+
+describe('controller and preview save retry lifecycle', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('clears stale retries when the share ends and records intent on controller retries', async () => {
     const open = vi.spyOn(sessions, 'openNewOutputSession').mockRejectedValue(new Error('stop at session boundary'))
     const rootDir: BrowseDirectory = Object.freeze({
       id: new Uint8Array(16).fill(2),
@@ -896,13 +983,13 @@ describe('save alternative retry lifecycle', () => {
       }
     }
 
-    // Ending the share clears the stale save-alternative banner automatically.
+    // Ending the share clears the stale save-retry banner automatically.
     const endedCase = await createController()
     endedCase.controller.chooseArtifact('fsa:tree')
     endedCase.setNow(4)
     await vi.waitFor(() => {
       const error = endedCase.controller.getSnapshot().error
-      expect(typeof error === 'object' && error?.kind === 'save-alternative').toBe(true)
+      expect(typeof error === 'object' && error?.kind === 'save-retry').toBe(true)
     })
     endedCase.emitConnection({ kind: 'ended', reason: 'sender-stopped' })
     expect(endedCase.controller.getSnapshot().error).toBeNull()
@@ -914,22 +1001,18 @@ describe('save alternative retry lifecycle', () => {
     retryCase.setNow(5)
     await vi.waitFor(() => {
       const error = retryCase.controller.getSnapshot().error
-      expect(typeof error === 'object' && error?.kind === 'save-alternative').toBe(true)
+      expect(typeof error === 'object' && error?.kind === 'save-retry').toBe(true)
     })
     const failure = retryCase.controller.getSnapshot().error
-    assert(typeof failure === 'object' && failure?.kind === 'save-alternative')
-    expect(retryCase.controller.retrySaveAlternative(failure.attemptId)).toBe(true)
+    assert(typeof failure === 'object' && failure?.kind === 'save-retry')
+    expect(retryCase.controller.retrySave(failure.attemptId)).toBe(true)
     expect(retryCase.controller.getSnapshot().error).toBeNull()
-    expect(retryCase.intents).toContain('retry-save-alternative')
+    expect(retryCase.intents).toContain('retry-save')
     // Duplicate clicks on a consumed attemptId are ignored without duplicating intent or launches.
-    expect(retryCase.controller.retrySaveAlternative(failure.attemptId)).toBe(false)
+    expect(retryCase.controller.retrySave(failure.attemptId)).toBe(false)
     await vi.waitFor(() => expect(open).toHaveBeenCalledWith(expect.objectContaining({ backend: 'portable' })))
     await retryCase.controller.dispose()
   })
-})
-
-describe('controller and preview save alternative lifecycle', () => {
-  afterEach(() => vi.restoreAllMocks())
 
   it('clears the share banner on synchronous retry cancellation and expires preview modal alternatives on share end or new downloads', async () => {
     const file = makeFileEntry(10, 'movie.mp4', PORTABLE_MAX_BYTES + 1n)
@@ -1025,20 +1108,20 @@ describe('controller and preview save alternative lifecycle', () => {
     syncCancel.controller.chooseArtifact('opfs:file')
     await vi.waitFor(() => {
       const error = syncCancel.controller.getSnapshot().error
-      expect(typeof error === 'object' && error?.kind === 'save-alternative').toBe(true)
+      expect(typeof error === 'object' && error?.kind === 'save-retry').toBe(true)
     })
     const syncFailure = syncCancel.controller.getSnapshot().error
-    assert(typeof syncFailure === 'object' && syncFailure?.kind === 'save-alternative')
-    expect(syncCancel.controller.retrySaveAlternative(syncFailure.attemptId)).toBe(false)
+    assert(typeof syncFailure === 'object' && syncFailure?.kind === 'save-retry')
+    expect(syncCancel.controller.retrySave(syncFailure.attemptId)).toBe(false)
     expect(syncCancel.controller.getSnapshot().error).toBeNull()
-    expect(syncCancel.controller.getSnapshot().output.pendingSaveAlternativeId).toBeNull()
-    expect(syncCancel.intents).toContain('retry-save-alternative')
+    expect(syncCancel.controller.getSnapshot().output.pendingSaveRetryId).toBeNull()
+    expect(syncCancel.intents).toContain('retry-save')
     const offersAfterCancel = syncCancel.controller.getSnapshot().output.offers
     assert(offersAfterCancel?.kind === 'ready')
     expect([offersAfterCancel.primary, ...offersAfterCancel.alternatives].some(c => c.choiceId === 'fsa:file')).toBe(true)
     await syncCancel.controller.dispose()
 
-    // 2. Preview modal save-alternative stays routed to the modal on retry failure and expires on share end / new download.
+    // 2. Preview modal save-retry stays routed to the modal on retry failure and expires on share end / new download.
     vi.spyOn(sessions, 'openNewOutputSession').mockRejectedValueOnce(new DOMException('Full', 'QuotaExceededError'))
     const previewRetry = await createOpfsController(() => { throw new DOMException('Unavailable', 'NotSupportedError') })
     previewRetry.controller.previewFile(file.idText)
@@ -1049,10 +1132,10 @@ describe('controller and preview save alternative lifecycle', () => {
     })).toEqual({ kind: 'started' })
     await vi.waitFor(() => expect(modalFailures).toHaveLength(1))
     const modalAlt = modalFailures[0]
-    assert(typeof modalAlt === 'object' && modalAlt !== null && 'kind' in modalAlt && modalAlt.kind === 'save-alternative' && 'attemptId' in modalAlt && typeof modalAlt.attemptId === 'string')
-    expect(previewRetry.controller.presentation.browsing.getSnapshot().pendingSaveAlternativeId).toBe(modalAlt.attemptId)
+    assert(typeof modalAlt === 'object' && modalAlt !== null && 'kind' in modalAlt && modalAlt.kind === 'save-retry' && 'attemptId' in modalAlt && typeof modalAlt.attemptId === 'string')
+    expect(previewRetry.controller.presentation.browsing.getSnapshot().pendingSaveRetryId).toBe(modalAlt.attemptId)
 
-    expect(previewRetry.controller.retrySaveAlternative(modalAlt.attemptId)).toBe(false)
+    expect(previewRetry.controller.retrySave(modalAlt.attemptId)).toBe(false)
     expect(previewRetry.picker).toHaveBeenCalledTimes(1)
     expect(previewRetry.controller.getSnapshot().preview.state).toBe('video')
     expect(previewRetry.controller.getSnapshot().error).toBeNull()
@@ -1064,7 +1147,7 @@ describe('controller and preview save alternative lifecycle', () => {
     })
     await previewRetry.controller.dispose()
 
-    // 3. Ending the share or starting another download immediately invalidates the browsing pendingSaveAlternativeId.
+    // 3. Ending the share or starting another download immediately invalidates the browsing pendingSaveRetryId.
     vi.spyOn(sessions, 'openNewOutputSession').mockRejectedValueOnce(new DOMException('Full', 'QuotaExceededError'))
     const previewEnded = await createOpfsController(() => new Promise(() => undefined))
     previewEnded.controller.previewFile(file.idText)
@@ -1074,9 +1157,9 @@ describe('controller and preview save alternative lifecycle', () => {
       onAsyncFailure: failure => { endedFailures.push(failure); return true },
     })
     await vi.waitFor(() => expect(endedFailures).toHaveLength(1))
-    expect(previewEnded.controller.presentation.browsing.getSnapshot().pendingSaveAlternativeId).not.toBeNull()
+    expect(previewEnded.controller.presentation.browsing.getSnapshot().pendingSaveRetryId).not.toBeNull()
     previewEnded.emitConnection({ kind: 'ended', reason: 'sender-stopped' })
-    expect(previewEnded.controller.presentation.browsing.getSnapshot().pendingSaveAlternativeId).toBeNull()
+    expect(previewEnded.controller.presentation.browsing.getSnapshot().pendingSaveRetryId).toBeNull()
     await previewEnded.controller.dispose()
 
     vi.spyOn(sessions, 'openNewOutputSession')
@@ -1090,9 +1173,9 @@ describe('controller and preview save alternative lifecycle', () => {
       onAsyncFailure: failure => { supersededFailures.push(failure); return true },
     })
     await vi.waitFor(() => expect(supersededFailures).toHaveLength(1))
-    expect(previewSuperseded.controller.presentation.browsing.getSnapshot().pendingSaveAlternativeId).not.toBeNull()
+    expect(previewSuperseded.controller.presentation.browsing.getSnapshot().pendingSaveRetryId).not.toBeNull()
     previewSuperseded.controller.downloadFile(otherFile.idText)
-    expect(previewSuperseded.controller.presentation.browsing.getSnapshot().pendingSaveAlternativeId).toBeNull()
+    expect(previewSuperseded.controller.presentation.browsing.getSnapshot().pendingSaveRetryId).toBeNull()
     await previewSuperseded.controller.dispose()
   })
 

@@ -3,18 +3,20 @@ import { PublicShareId } from '../connection/PublicShareId'
 import { receiverCopy } from '../locales/receiver'
 import { usePreferences } from '../preferences/use-preferences'
 import type { Breadcrumb, ReceiverFailure } from '../model'
-import { choiceLabel, presentSaveUnavailable, saveAlternativeNotice, saveAlternativeTarget, saveFailureDescription } from '../saving'
+import { choiceLabel, presentSaveUnavailable, saveRetryNotice, saveRetryTarget, saveFailureDescription } from '../saving'
 
-function SaveAlternativeNotice({ failure, language, breadcrumbs, onRetryAlternative }: {
-  readonly failure: Extract<ReceiverFailure, { readonly kind: 'save-alternative' }>
+function SaveRetryNotice({ failure, language, breadcrumbs, onRetrySave }: {
+  readonly failure: Extract<ReceiverFailure, { readonly kind: 'save-retry' }>
   readonly language: ReturnType<typeof usePreferences>['language']
   readonly breadcrumbs: readonly Breadcrumb[] | undefined
-  readonly onRetryAlternative?: (attemptId: string) => void
+  readonly onRetrySave?: (attemptId: string) => void
 }) {
   const descriptionId = useId()
   const saving = receiverCopy[language].saving
-  const target = saveAlternativeTarget(failure.choice, language, breadcrumbs)
-  const notice = saveAlternativeNotice(failure.choice, language)
+  const reselect = failure.action === 'reselect-folder'
+  const target = saveRetryTarget(failure.choice, language, breadcrumbs)
+    ?? (reselect ? { source: failure.targetName, outputName: null } : null)
+  const notice = saveRetryNotice(failure.choice, language)
   return <div>
     <p id={descriptionId}>
       {target !== null && <>
@@ -23,10 +25,11 @@ function SaveAlternativeNotice({ failure, language, breadcrumbs, onRetryAlternat
       </>}
       {saveFailureDescription(failure.reason, saving)} {notice}
     </p>
-    {onRetryAlternative !== undefined && (
+    {reselect && <p>{saving.folderRetryGuidance}</p>}
+    {onRetrySave !== undefined && (
       <button type="button" className="quiet-action" aria-describedby={descriptionId}
-        onClick={() => onRetryAlternative(failure.attemptId)}>
-        {choiceLabel(failure.choice, language)}
+        onClick={() => onRetrySave(failure.attemptId)}>
+        {reselect ? saving.reselectFolder : choiceLabel(failure.choice, language)}
       </button>
     )}
   </div>
@@ -46,12 +49,12 @@ function ShareSwitchFailureNotice({ failure, t }: {
   </details></div>
 }
 
-export function FailureNotice({ failure, context, breadcrumbs, onRetryAlternative, children }: {
+export function FailureNotice({ failure, context, breadcrumbs, onRetrySave, children }: {
   readonly children?: ReactNode
   readonly failure: ReceiverFailure
   readonly context: 'open' | 'action' | 'directory' | 'preview' | 'frame'
   readonly breadcrumbs?: readonly Breadcrumb[]
-  readonly onRetryAlternative?: (attemptId: string) => void
+  readonly onRetrySave?: (attemptId: string) => void
 }) {
   const { language } = usePreferences()
   const t = receiverCopy[language].failures
@@ -63,19 +66,16 @@ export function FailureNotice({ failure, context, breadcrumbs, onRetryAlternativ
       return <ShareSwitchFailureNotice failure={failure} t={t} />
     case 'blocked':
       return <p>{receiverCopy[language].admission[failure.reason]}</p>
-    case 'save-alternative':
-      return <SaveAlternativeNotice
+    case 'save-retry':
+      return <SaveRetryNotice
         failure={failure}
         language={language}
         breadcrumbs={breadcrumbs}
-        {...(onRetryAlternative === undefined ? {} : { onRetryAlternative })}
+        {...(onRetrySave === undefined ? {} : { onRetrySave })}
       />
     case 'save-start-failed': {
       const saving = receiverCopy[language].saving
-      return <div>
-        <p><bdi>{failure.targetName}</bdi> · {saveFailureDescription(failure.reason, saving)}</p>
-        {failure.recovery === 'retry-folder' && <p>{saving.retryFolder}</p>}
-      </div>
+      return <p><bdi>{failure.targetName}</bdi> · {saveFailureDescription(failure.reason, saving)}</p>
     }
     case 'save-unavailable': {
       const saving = receiverCopy[language].saving

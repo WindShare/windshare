@@ -315,10 +315,10 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
         })
         if (name === 'QuotaExceededError') {
           const failure = mapReceiverFailure(reported, String)
-          assert(typeof failure !== 'string' && failure.kind === 'save-alternative')
+          assert(typeof failure !== 'string' && failure.kind === 'save-retry')
           expect(failure.reason).toBe('resumable-storage-full')
           expect(failure.choice.choiceId).toBe('portable:zip')
-          expect(coordinator.retrySaveAlternative(failure.attemptId)).toBe(true)
+          expect(coordinator.retrySave(failure.attemptId)).toBe(true)
         } else {
           expect(reported).toBe(openError)
           expect(coordinator.startDownload('portable:zip')).toBe(true)

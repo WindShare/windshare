@@ -243,7 +243,7 @@ export function saveFailureDescription(
   }
 }
 
-export function saveAlternativeTarget(choice: ArtifactChoice, language: Language, breadcrumbs?: readonly Breadcrumb[]) {
+export function saveRetryTarget(choice: ArtifactChoice, language: Language, breadcrumbs?: readonly Breadcrumb[]) {
   const { singleFileId, singleFilePath: path } = choice.artifact
   if (singleFileId === undefined) return null
   const name = path?.at(-1) ?? choice.suggestedName
@@ -258,7 +258,7 @@ export function saveAlternativeTarget(choice: ArtifactChoice, language: Language
   return { source, outputName }
 }
 
-export function saveAlternativeNotice(choice: ArtifactChoice, language: Language): string | null {
+export function saveRetryNotice(choice: ArtifactChoice, language: Language): string | null {
   const saving = receiverCopy[language].saving
   if (choice.resumeSupport === 'none') return saving.quickRetryNotice
   // An unscanned folder can have a zero-byte estimate even when export will need a large second copy.

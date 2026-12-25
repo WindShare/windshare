@@ -2,6 +2,7 @@ import type {
   ReceiveBlockReason,
   RetainedInventorySnapshot,
   SaveFailureReason,
+  SaveRetryAction,
   SaveUnavailableReason,
   SaveUnavailableTrigger,
 } from '../application/receive/contracts'
@@ -120,12 +121,13 @@ export type ReceiverFailure =
       kind: 'save-start-failed'
       targetName: string
       reason: SaveFailureReason
-      recovery: 'retry-folder' | 'none'
     }>
   | Readonly<{
-      kind: 'save-alternative'
+      kind: 'save-retry'
       attemptId: string
       reason: SaveFailureReason
+      targetName: string
+      action: SaveRetryAction
       choice: import('../output/model').ArtifactChoice
     }>
   | Readonly<{ kind: 'source-changed'; scope: SourceChangeScope }>

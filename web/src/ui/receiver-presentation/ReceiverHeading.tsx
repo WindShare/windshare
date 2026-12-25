@@ -50,7 +50,7 @@ export function ReceiverHeading({ controller, actions, onOpenDetails }: {
         failure={snapshot.error}
         context="action"
         breadcrumbs={breadcrumbs}
-        onRetryAlternative={attemptId => { controller.retrySaveAlternative(attemptId) }}
+        onRetrySave={attemptId => { controller.retrySave(attemptId) }}
       />
       <DiagnosticsEntry label={t.exportDiagnostics} />
     </div>}

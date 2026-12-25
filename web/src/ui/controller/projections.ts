@@ -38,11 +38,11 @@ function browse(snapshot: ReceiverSnapshot) {
     browse, directoryRetryable, draft, preview, startAdmission,
   } = snapshot
   const {
-    capabilitiesState, shortcutArchive, pendingSaveAlternativeId, activeSingleFileId, language,
+    capabilitiesState, shortcutArchive, pendingSaveRetryId, activeSingleFileId, language,
   } = snapshot.output
   return Object.freeze({
     share, rows, breadcrumbs, pageIndex, pageCount, omittedCount, browse, directoryRetryable, draft, preview,
-    startAdmission, capabilitiesState, shortcutArchive, pendingSaveAlternativeId, activeSingleFileId, language,
+    startAdmission, capabilitiesState, shortcutArchive, pendingSaveRetryId, activeSingleFileId, language,
   })
 }
 function connection(snapshot: ReceiverSnapshot) {

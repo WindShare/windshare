@@ -19,6 +19,7 @@ export type SaveUnavailableReason = 'storage-full' | 'portable-limit-exceeded' |
 export type PickerFailure = 'folder-picker-unavailable' | 'folder-not-selected'
 export type WorkspaceFailure = 'resumable-storage-full' | 'resumable-storage-unavailable'
 export type SaveFailureReason = PickerFailure | WorkspaceFailure
+export type SaveRetryAction = 'switch-method' | 'reselect-folder'
 
 export type SaveUnavailableTrigger = 'folder-picker-unavailable' | 'resumable-storage-unavailable'
 
@@ -119,7 +120,7 @@ export interface ReceiveRuntimeSnapshot {
   readonly capabilitiesState: BrowserCapabilitiesState
   readonly shortcutArchive: ((name: string, fileBytes: bigint) => SingleFileArchiveOffer | null) | null
   readonly activation: ActiveActivationSnapshot | null
-  readonly pendingSaveAlternativeId: string | null
+  readonly pendingSaveRetryId: string | null
   readonly activeTaskId: string | null
   readonly activeSingleFileId: string | null
   readonly activeSelectionKey: string | null

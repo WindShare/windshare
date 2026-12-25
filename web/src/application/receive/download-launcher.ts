@@ -16,13 +16,14 @@ import type {
   DownloadLaunchRequest,
   ReceiveBlockReason,
   SaveFailureReason,
+  SaveRetryAction,
   SingleFileDownloadOutcome,
   TerminalConnectionBlock,
 } from './contracts'
 import type { ExecutionState } from './execution-state'
 import type { ReceiveStorage, ReceiveStoreAccess } from './receive-storage'
 import {
-  PICKER_ABORT_WINDOW_MS, PickerAbortHistory, planSaveFallback, type FallbackPlan, type SaveExclusions,
+  PICKER_ABORT_WINDOW_MS, PickerAbortHistory, planSaveFallback, type FallbackPlan, type SaveFailures,
 } from './save-fallback'
 import { newDownloadTask, openNewOutputSession } from './session-opener'
 import type { ReceiveSessionRunner, SessionRunCallbacks } from './session-runner'
@@ -43,28 +44,36 @@ const SAVE_FAILURE_MESSAGES: Record<SaveFailureReason, string> = {
 export class SaveStartError extends Error {
   readonly reason: SaveFailureReason
   readonly targetName: string
-  readonly recovery: 'retry-folder' | 'none'
 
-  constructor(reason: SaveFailureReason, targetName: string, recovery: 'retry-folder' | 'none', cause: unknown) {
+  constructor(reason: SaveFailureReason, targetName: string, cause: unknown) {
     super(SAVE_FAILURE_MESSAGES[reason], { cause })
     this.name = 'SaveStartError'
     this.reason = reason
     this.targetName = targetName
-    this.recovery = recovery
   }
 }
 
-export class SaveAlternativeError extends Error {
+export class SaveRetryError extends Error {
   readonly attemptId: string
   readonly reason: SaveFailureReason
+  readonly targetName: string
+  readonly action: SaveRetryAction
   readonly choice: ArtifactChoice
 
-  constructor(attemptId: string, reason: SaveFailureReason, choice: ArtifactChoice, cause: unknown) {
+  constructor(
+    attemptId: string,
+    reason: SaveFailureReason,
+    targetName: string,
+    retry: Extract<FallbackPlan, { kind: 'retry' }>,
+    cause: unknown,
+  ) {
     super(SAVE_FAILURE_MESSAGES[reason], { cause })
-    this.name = 'SaveAlternativeError'
+    this.name = 'SaveRetryError'
     this.attemptId = attemptId
     this.reason = reason
-    this.choice = choice
+    this.targetName = targetName
+    this.action = retry.action
+    this.choice = retry.choice
   }
 }
 
@@ -74,7 +83,7 @@ type LaunchOrigin =
 
 interface DownloadAttempt extends DownloadLaunchRequest {
   readonly origin: LaunchOrigin
-  readonly exclusions: SaveExclusions
+  readonly failures: SaveFailures
 }
 
 type LaunchFailure =
@@ -87,7 +96,7 @@ type LaunchFailure =
       fallback: FallbackPlan
     }>
 
-interface PendingSaveAlternative {
+interface PendingSaveRetry {
   readonly attemptId: string
   readonly request: DownloadAttempt
 }
@@ -111,9 +120,8 @@ export interface DownloadLauncherOptions {
 }
 
 /**
- * Owns fresh download activation, synchronous directory-picker orchestration,
- * pre-activation failure reconciliation, and the single-slot pending `save-alternative`
- * retry state so UI snapshots stay pure data without nested retry closures.
+ * Keeping one pending retry here lets the UI pass only an attempt ID while
+ * the launcher preserves the original selection, callbacks and user activation.
  */
 export class DownloadLauncher {
   readonly #options: DownloadLauncherOptions
@@ -121,26 +129,26 @@ export class DownloadLauncher {
   #pickerAttempt = 0
   #launchSequence = 0
   #draftGeneration = 0
-  #pendingAlternative: PendingSaveAlternative | null = null
+  #pendingRetry: PendingSaveRetry | null = null
 
   constructor(options: DownloadLauncherOptions) {
     this.#options = options
   }
 
-  get activeAttemptId(): string | null {
-    return this.#pendingAlternative?.attemptId ?? null
+  get pendingRetryId(): string | null {
+    return this.#pendingRetry?.attemptId ?? null
   }
 
   get #currentAttemptId(): string {
     return `save-${this.#launchSequence}`
   }
 
-  hasPendingAlternative(attemptId: string): boolean {
-    return this.#pendingAlternative?.attemptId === attemptId
+  hasPendingRetry(attemptId: string): boolean {
+    return this.#pendingRetry?.attemptId === attemptId
   }
 
-  clearPendingAlternative(): void {
-    this.#pendingAlternative = null
+  clearPendingRetry(): void {
+    this.#pendingRetry = null
   }
 
   cancelWaitingPicker(): void {
@@ -153,7 +161,7 @@ export class DownloadLauncher {
     // A pending picker or storage open can fail after the user changes A → B → A.
     this.#draftGeneration++
     this.#pickerAborts.reset()
-    if (this.#pendingAlternative?.request.origin.kind === 'draft') this.clearPendingAlternative()
+    if (this.#pendingRetry?.request.origin.kind === 'draft') this.clearPendingRetry()
   }
 
   #isStaleDraft(request: DownloadAttempt): boolean {
@@ -165,18 +173,18 @@ export class DownloadLauncher {
   }
 
   launchDraft(request: DownloadLaunchRequest): LaunchOutcome {
-    return this.#start({ ...request, origin: { kind: 'draft', generation: this.#draftGeneration }, exclusions: {} })
+    return this.#start({ ...request, origin: { kind: 'draft', generation: this.#draftGeneration }, failures: {} })
   }
 
   launchShortcut(request: DownloadLaunchRequest, callbacks: SessionRunCallbacks): LaunchOutcome {
-    return this.#start({ ...request, origin: { kind: 'shortcut', callbacks }, exclusions: {} })
+    return this.#start({ ...request, origin: { kind: 'shortcut', callbacks }, failures: {} })
   }
 
   /** Keep the new picker inside the click's transient user activation. */
-  retryAlternative(attemptId: string): boolean {
-    const pending = this.#pendingAlternative
+  retrySave(attemptId: string): boolean {
+    const pending = this.#pendingRetry
     if (pending?.attemptId !== attemptId) return false
-    this.clearPendingAlternative()
+    this.clearPendingRetry()
     const { request } = pending
     if (!this.#isLive(request) || this.#isStaleDraft(request)) {
       this.#options.publish()
@@ -199,10 +207,10 @@ export class DownloadLauncher {
     const fallback: FallbackPlan = caps === undefined || this.#isStaleDraft(request)
       ? { kind: 'none' }
       : planSaveFallback(request, caps, reason)
-    if (fallback.kind === 'alternative') {
-      this.#pendingAlternative = {
+    if (fallback.kind === 'retry') {
+      this.#pendingRetry = {
         attemptId,
-        request: { ...request, choice: fallback.choice, exclusions: fallback.exclusions },
+        request: { ...request, choice: fallback.choice, failures: fallback.failures },
       }
     }
     return { kind: 'save', attemptId, reason, cause, fallback }
@@ -219,16 +227,18 @@ export class DownloadLauncher {
       transition: 'save_start_failed', attempt_id: attemptId, origin: request.origin.kind,
       choice_id: request.choice.choiceId, backend: diagnosticBackendName(request.choice.backend),
       reason, stale_draft: staleDraft, fallback: staleDraft ? 'none' : fallback.kind,
+      ...(!staleDraft && fallback.kind === 'retry'
+        ? { retry_action: fallback.action, retry_choice_id: fallback.choice.choiceId }
+        : {}),
     })
     if (staleDraft) {
       if (reason === 'folder-not-selected') return
-      return new SaveStartError(reason, request.choice.suggestedName, 'none', cause)
+      return new SaveStartError(reason, request.choice.suggestedName, cause)
     }
     switch (fallback.kind) {
-      case 'alternative': return this.hasPendingAlternative(attemptId)
-        ? new SaveAlternativeError(attemptId, reason, fallback.choice, cause)
+      case 'retry': return this.hasPendingRetry(attemptId)
+        ? new SaveRetryError(attemptId, reason, request.choice.suggestedName, fallback, cause)
         : undefined
-      case 'retry-folder': return new SaveStartError(reason, request.choice.suggestedName, 'retry-folder', cause)
       case 'unavailable': return new SaveUnavailableError(fallback.reason, fallback)
       case 'none': return cause
     }
@@ -263,8 +273,8 @@ export class DownloadLauncher {
       return Object.freeze({ kind: 'failed', error: new Error('Another receive operation is already active') })
     }
     this.#launchSequence++
-    this.clearPendingAlternative()
-    if (kind !== 'waiting-picker') this.#pickerAborts.reset()
+    this.clearPendingRetry()
+    this.#pickerAborts.begin(request.key)
     let pickedFolder: Promise<DirectoryPickerResult> | undefined
     if (kind === 'waiting-picker') {
       const picker = this.#startPicker(request.choice.choiceId)
@@ -287,7 +297,7 @@ export class DownloadLauncher {
       return
     }
     const failure = this.#pickerFailure(request, result)
-    // A definitive downgrade publishes offers synchronously, including any alternative just registered.
+    // A definitive downgrade publishes offers synchronously, including any retry just registered.
     if (result.reason !== 'unsupported' || !this.#options.capabilities.markDirectoryPickerUnsupported()) {
       this.#options.publish()
     }
@@ -302,7 +312,7 @@ export class DownloadLauncher {
       case 'unsupported': return this.#saveFailure(request, 'folder-picker-unavailable', result.error)
       case 'immediate-abort': {
         if (this.#isStaleDraft(request)) return
-        const { count, repeated } = this.#pickerAborts.record(request.key, result.rejectedAt)
+        const { count, repeated } = this.#pickerAborts.record(result.rejectedAt)
         const picker = this.#options.capabilities.value?.directoryPicker
         if (picker !== 'unverified' && !repeated) return
         emitOutputTrace(this.#options.outputTrace, 'output_reservation', {
@@ -329,7 +339,6 @@ export class DownloadLauncher {
         return
       }
       if (!this.#options.execution.transitionToOpening(token)) return
-      this.#pickerAborts.reset()
       parentHandle = result.handle
       if (!this.#options.capabilities.markDirectoryPickerSelected()) this.#options.publish()
     }
@@ -375,6 +384,7 @@ export class DownloadLauncher {
       return
     }
     if (!this.#options.execution.ownsTransfer(token)) return this.#options.sessions.closeUnactivated(session)
+    this.#pickerAborts.reset()
     // A stop can precede persistence of a new reservation, before a share scan can see it.
     const blockedAfterOpen = this.#options.connectionBlock()
     if (blockedAfterOpen !== null) {
@@ -412,6 +422,8 @@ export class DownloadLauncher {
 
   #releaseFailedOpen(token: symbol, request: DownloadAttempt, failure: LaunchFailure): void {
     if (!this.#options.execution.releaseTransferIfOwned(token)) return
+    // A stale quota estimate may route every fresh row click through OPFS before the same picker.
+    if (failure.kind !== 'save' || failure.reason !== 'resumable-storage-full') this.#pickerAborts.reset()
     this.#options.publish()
     this.#dispatch(request, this.#publishedError(request, failure))
   }
