@@ -29,7 +29,7 @@ describe('artifact offer planning', () => {
   it('prefers direct portable download for small single files and OPFS for larger single files', () => {
     const fullCaps = {
       indexedDb: true,
-      fsa: true,
+      directoryPicker: 'available' as const,
       opfs: true,
       portable: true,
       availableStorageBytes: 10n * 1024n * 1024n * 1024n,
@@ -69,12 +69,24 @@ describe('artifact offer planning', () => {
       epoch: 3n,
       selectionKey: 'k2b',
       shape: singleShape(SMALL_FILE_PORTABLE_THRESHOLD_BYTES + 1n),
-      capabilities: { ...fullCaps, opfs: false, fsa: false },
+      capabilities: { ...fullCaps, opfs: false, directoryPicker: 'unavailable' },
     })
     expect(portableOnly.kind).toBe('ready')
     if (portableOnly.kind === 'ready') {
       expect(portableOnly.primary.backend).toBe('portable')
       expect(portableOnly.primary.recommended).toBe(true)
+    }
+
+    const smallUnverified = planArtifactOffers({
+      epoch: 4n,
+      selectionKey: 'k2c',
+      shape: singleShape(SMALL_FILE_PORTABLE_THRESHOLD_BYTES),
+      capabilities: { ...fullCaps, directoryPicker: 'unverified' },
+    })
+    expect(smallUnverified.kind).toBe('ready')
+    if (smallUnverified.kind === 'ready') {
+      expect(smallUnverified.primary.backend).toBe('portable')
+      expect(smallUnverified.alternatives.map(choice => choice.backend)).toEqual(['opfs', 'fsa'])
     }
   })
 
@@ -83,7 +95,7 @@ describe('artifact offer planning', () => {
       epoch: 1n,
       selectionKey: 'k3',
       shape: singleShape(PORTABLE_MAX_BYTES + 1n),
-      capabilities: { indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null },
+      capabilities: { indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null },
     })
     expect(result).toMatchObject({ kind: 'unavailable', reason: 'portable-limit-exceeded' })
   })
@@ -93,7 +105,7 @@ describe('artifact offer planning', () => {
       epoch: 1n,
       selectionKey: 'k4',
       shape: singleShape(PORTABLE_MAX_BYTES + 1024n),
-      capabilities: { indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 1024n },
+      capabilities: { indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 1024n },
     })
     expect(result).toMatchObject({ kind: 'unavailable', reason: 'storage-full' })
   })
@@ -111,7 +123,7 @@ describe('artifact offer planning', () => {
       epoch: 1n,
       selectionKey: 'k5',
       shape,
-      capabilities: { indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 1_000_000n },
+      capabilities: { indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: 1_000_000n },
     })
     expect(withFsa.kind).toBe('ready')
     if (withFsa.kind === 'ready') {
@@ -130,8 +142,7 @@ describe('artifact offer planning', () => {
       selectionKey: 'k5',
       shape,
       capabilities: {
-        indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 1_000_000n,
-        unverifiedDirectoryPicker: true,
+        indexedDb: true, directoryPicker: 'unverified', opfs: true, portable: true, availableStorageBytes: 1_000_000n,
       },
     })
     expect(unverifiedPicker).toMatchObject({
@@ -144,23 +155,37 @@ describe('artifact offer planning', () => {
     })
   })
 
-  it('marks unverifiedDirectoryPicker only when FSA is exposed on an Android WebView host', async () => {
+  it('probes directoryPicker across unavailable, unverified, and available hosts', async () => {
     const webViewUa = 'Mozilla/5.0 (Linux; Android 10; K; wv) Version/4.0 Chrome/150.0 Mobile Safari/537.36'
+    const desktopUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/150.0.0.0 Safari/537.36'
+    const showDirectoryPicker = async () => ({ kind: 'directory' }) as FileSystemDirectoryHandle
     const baseWindow = {
       ...createMockDownloadWindow().windowPort,
       indexedDB: { open: () => undefined } as unknown as IDBFactory,
       navigator: { userAgent: webViewUa },
     }
-    const withoutFsa = await probeBrowserOutputCapabilities(baseWindow)
-    expect(withoutFsa.fsa).toBe(false)
-    expect(withoutFsa.unverifiedDirectoryPicker).toBeUndefined()
+    const withoutPicker = await probeBrowserOutputCapabilities(baseWindow)
+    expect(withoutPicker.directoryPicker).toBe('unavailable')
 
-    const withFsa = await probeBrowserOutputCapabilities({
-      ...baseWindow,
-      showDirectoryPicker: async () => ({ kind: 'directory' }) as FileSystemDirectoryHandle,
+    const withoutIndexedDb = await probeBrowserOutputCapabilities({
+      ...createMockDownloadWindow().windowPort,
+      navigator: { userAgent: desktopUa },
+      showDirectoryPicker,
     })
-    expect(withFsa.fsa).toBe(true)
-    expect(withFsa.unverifiedDirectoryPicker).toBe(true)
+    expect(withoutIndexedDb.directoryPicker).toBe('unavailable')
+
+    const webViewWithPicker = await probeBrowserOutputCapabilities({
+      ...baseWindow,
+      showDirectoryPicker,
+    })
+    expect(webViewWithPicker.directoryPicker).toBe('unverified')
+
+    const desktopWithPicker = await probeBrowserOutputCapabilities({
+      ...baseWindow,
+      navigator: { userAgent: desktopUa },
+      showDirectoryPicker,
+    })
+    expect(desktopWithPicker.directoryPicker).toBe('available')
   })
 
   it('applies the portable cap to knownBytes even when tree discovery is incomplete', () => {
@@ -172,7 +197,7 @@ describe('artifact offer planning', () => {
       knownBytes,
       complete: false,
     })
-    const portableOnly = { indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null }
+    const portableOnly = { indexedDb: false, directoryPicker: 'unavailable' as const, opfs: false, portable: true, availableStorageBytes: null }
 
     const oversized = planArtifactOffers({
       epoch: 1n,
@@ -198,7 +223,7 @@ describe('artifact offer planning', () => {
       epoch: 3n,
       selectionKey: 'k8',
       shape: partialTree(PORTABLE_MAX_BYTES + 1n),
-      capabilities: { indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 1024n },
+      capabilities: { indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 1024n },
     })
     expect(opfsFullNoFsa).toMatchObject({ kind: 'unavailable', reason: 'storage-full' })
 
@@ -206,7 +231,7 @@ describe('artifact offer planning', () => {
       epoch: 4n,
       selectionKey: 'k9',
       shape: partialTree(PORTABLE_MAX_BYTES + 1n),
-      capabilities: { indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 1024n },
+      capabilities: { indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: 1024n },
     })
     expect(opfsFullWithFsa.kind).toBe('ready')
     if (opfsFullWithFsa.kind === 'ready') {

@@ -89,22 +89,23 @@ export class BrowserCapabilityCache {
   /** Promotes direct folder saving once an unverified host proves its directory picker works. */
   markDirectoryPickerSelected(): boolean {
     const caps = this.#value
-    if (this.#isDisposed() || caps === undefined || !caps.fsa || !caps.unverifiedDirectoryPicker) {
+    if (this.#isDisposed() || caps === undefined || caps.directoryPicker !== 'unverified') {
       return false
     }
-    this.#setCapabilities(Object.freeze({ ...caps, unverifiedDirectoryPicker: false }))
+    this.#setCapabilities(Object.freeze({ ...caps, directoryPicker: 'available' }))
     this.#onStateChange()
     return true
   }
 
   /**
-   * Clears cached FSA support after deterministic picker incapability (`NotSupportedError`,
-   * missing API, empty handle, or an immediate abort on a host with an unverified directory picker).
+   * Clears cached directory picker support after deterministic picker incapability
+   * (`NotSupportedError`, missing API, empty handle, or an immediate abort on an unverified host).
    * Permission denials (`NotAllowedError`) and ambiguous faults must never call this method.
    */
-  markFsaUnsupported(errorClass: NativeErrorClass = 'not_supported'): boolean {
-    if (this.#isDisposed() || this.#value === undefined || !this.#value.fsa) return false
-    this.#setCapabilities(Object.freeze({ ...this.#value, fsa: false, unverifiedDirectoryPicker: false }))
+  markDirectoryPickerUnavailable(errorClass: NativeErrorClass = 'not_supported'): boolean {
+    const caps = this.#value
+    if (this.#isDisposed() || caps === undefined || caps.directoryPicker === 'unavailable') return false
+    this.#setCapabilities(Object.freeze({ ...caps, directoryPicker: 'unavailable' }))
     emitOutputTrace(this.#outputTrace, 'output_reservation', {
       backend: 'file_system_access',
       transition: 'capability_downgraded',

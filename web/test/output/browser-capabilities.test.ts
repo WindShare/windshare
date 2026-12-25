@@ -76,7 +76,7 @@ describe('probeBrowserOutputCapabilities', () => {
 
     expect(caps).toEqual({
       indexedDb: true,
-      fsa: false,
+      directoryPicker: 'unavailable',
       opfs: true,
       portable: true,
       availableStorageBytes: 750_000n,
@@ -106,7 +106,7 @@ describe('probeBrowserOutputCapabilities', () => {
 
     expect(caps).toEqual({
       indexedDb: true,
-      fsa: false,
+      directoryPicker: 'unavailable',
       opfs: false,
       portable: true,
       availableStorageBytes: null,
@@ -141,7 +141,7 @@ describe('probeBrowserOutputCapabilities', () => {
     const caps = await pending
     expect(caps).toEqual({
       indexedDb: true,
-      fsa: false,
+      directoryPicker: 'unavailable',
       opfs: false,
       portable: true,
       availableStorageBytes: null,
@@ -199,7 +199,7 @@ describe('probeBrowserOutputCapabilities', () => {
 
     expect(caps).toEqual({
       indexedDb: true,
-      fsa: false,
+      directoryPicker: 'unavailable',
       opfs: false,
       portable: true,
       availableStorageBytes: null,
@@ -226,7 +226,7 @@ describe('probeBrowserOutputCapabilities', () => {
 
     expect(caps).toEqual({
       indexedDb: true,
-      fsa: false,
+      directoryPicker: 'unavailable',
       opfs: false,
       portable: true,
       availableStorageBytes: null,

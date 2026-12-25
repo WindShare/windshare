@@ -45,14 +45,18 @@ export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSuppor
   }
 }
 
+export type DirectoryPickerCapability = 'unavailable' | 'unverified' | 'available'
+
 export interface BrowserOutputCapabilities extends FileDownloadPolicy {
   readonly indexedDb: boolean
-  readonly fsa: boolean
   /**
-   * True when `fsa` comes from an Android WebView bridge whose host may abort
-   * `showDirectoryPicker` without presenting a dialog. Only true while `fsa` is true.
+   * Directory picker capability usable by the FSA save backend (requires both
+   * IndexedDB for task persistence and `showDirectoryPicker`):
+   * - `unavailable`: API/IndexedDB missing, or runtime proved the picker cannot open.
+   * - `unverified`: exposed on an Android WebView bridge whose host may abort without showing a dialog.
+   * - `available`: standard host, or an unverified host that already returned a directory handle.
    */
-  readonly unverifiedDirectoryPicker?: boolean
+  readonly directoryPicker: DirectoryPickerCapability
 }
 
 export interface OutputSessionHandle {
@@ -107,6 +111,14 @@ export function safeIndexedDB(windowPort: BrowserOutputWindow): IDBFactory | und
   }
 }
 
+function probeDirectoryPickerCapability(
+  indexedDb: boolean,
+  windowPort: BrowserOutputWindow,
+): DirectoryPickerCapability {
+  if (!indexedDb || typeof windowPort.showDirectoryPicker !== 'function') return 'unavailable'
+  return hasUnverifiedDirectoryPicker(windowPort.navigator?.userAgent) ? 'unverified' : 'available'
+}
+
 export async function probeBrowserOutputCapabilities(
   windowPort: BrowserOutputWindow,
   signal?: AbortSignal,
@@ -115,13 +127,11 @@ export async function probeBrowserOutputCapabilities(
   signal?.throwIfAborted()
   const indexedDb = typeof safeIndexedDB(windowPort)?.open === 'function'
   const portable = supportsBrowserDownload(windowPort)
-  const fsa = indexedDb && typeof windowPort.showDirectoryPicker === 'function'
+  const directoryPicker = probeDirectoryPickerCapability(indexedDb, windowPort)
   const navigator = portable ? windowPort.navigator : undefined
-  const unverifiedDirectoryPicker = fsa && hasUnverifiedDirectoryPicker(windowPort.navigator?.userAgent)
   const base = Object.freeze({
-    indexedDb, fsa, portable, opfs: false, availableStorageBytes: null,
+    indexedDb, directoryPicker, portable, opfs: false, availableStorageBytes: null,
     ...browserHandoffProfile(navigator?.userAgent),
-    ...(unverifiedDirectoryPicker ? { unverifiedDirectoryPicker: true } : {}),
   })
   if (!indexedDb || !portable) return base
   const storage = navigator?.storage
@@ -190,7 +200,8 @@ function planSingleFileOffers(
     singleFileSize: shape.exactBytes,
   })
   const backends = fileDownloadBackends(caps, shape.exactBytes)
-  if (backends.length === 0 && !caps.fsa) {
+  const hasDirectoryPicker = caps.directoryPicker !== 'unavailable'
+  if (backends.length === 0 && !hasDirectoryPicker) {
     return Object.freeze({
       kind: 'unavailable',
       epoch,
@@ -200,7 +211,7 @@ function planSingleFileOffers(
   }
 
   const direct = backends.map(backend => makeChoice(`${backend}:file`, backend, original, shape.exactBytes))
-  if (caps.fsa) {
+  if (hasDirectoryPicker) {
     const folder = Object.freeze({ ...original, kind: 'directory-tree' as const })
     direct.push(makeChoice('fsa:file', 'fsa', folder, shape.exactBytes))
   }
@@ -277,10 +288,15 @@ function planTreeOffers(
   if (shouldOfferQuickPortableZip(shape, caps, zip)) {
     choices.push(makeChoice('portable:zip', 'portable', zipArtifact, shape.knownBytes))
   }
-  if (caps.fsa) {
-    const folder = makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes)
-    if (caps.unverifiedDirectoryPicker) choices.push(folder)
-    else choices.unshift(folder)
+  switch (caps.directoryPicker) {
+    case 'available':
+      choices.unshift(makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes))
+      break
+    case 'unverified':
+      choices.push(makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes))
+      break
+    case 'unavailable':
+      break
   }
 
   if (choices.length === 0) {

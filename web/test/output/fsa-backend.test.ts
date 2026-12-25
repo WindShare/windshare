@@ -521,7 +521,7 @@ describe('FSA discard safety', () => {
 describe('FSA result-root layout integration', () => {
   const fullCaps = {
     indexedDb: true,
-    fsa: true,
+    directoryPicker: 'available',
     opfs: true,
     portable: true,
     availableStorageBytes: 1_000_000n,

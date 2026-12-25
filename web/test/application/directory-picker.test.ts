@@ -1,5 +1,6 @@
 import { afterEach, assert, describe, expect, it, vi } from 'vitest'
 import type { BrowseDirectory, BrowserReceiverGateway, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
+import { BrowserCapabilityCache } from '../../src/application/receive/capability-cache'
 import { ReceiveCoordinator } from '../../src/application/receive/coordinator'
 import * as sessions from '../../src/application/receive/session-opener'
 import { ReceiveBlockedError, SaveUnavailableError } from '../../src/application/receive/single-file'
@@ -344,7 +345,7 @@ describe('save alternative retry lifecycle', () => {
     // Probe with mocked OPFS support so the initial single-file route picks opfs:file and retries via fsa:file.
     const contract = await import('../../src/output/backends/contract')
     vi.spyOn(contract, 'probeBrowserOutputCapabilities').mockResolvedValueOnce(Object.freeze({
-      indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: PORTABLE_MAX_BYTES * 4n,
+      indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: PORTABLE_MAX_BYTES * 4n,
     }))
     coordinator.refreshOffers(joined)
     await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
@@ -457,5 +458,57 @@ describe('save alternative retry lifecycle', () => {
     expect(intents).toContain('retry-save-alternative')
     await vi.waitFor(() => expect(open).toHaveBeenCalledWith(expect.objectContaining({ backend: 'portable' })))
     await controller.dispose()
+  })
+
+  it('enforces 3-state directoryPicker transitions in BrowserCapabilityCache without redundant notifications', async () => {
+    const traces: OutputTraceEvent[] = []
+    const onStateChange = vi.fn()
+    const controller = new AbortController()
+    const cache = new BrowserCapabilityCache({
+      windowPort: {
+        ...createMockDownloadWindow().windowPort,
+        indexedDB: { open: vi.fn() } as unknown as IDBFactory,
+        navigator: { userAgent: WEBVIEW },
+        showDirectoryPicker: async () => ({ kind: 'directory' }) as FileSystemDirectoryHandle,
+      },
+      signal: controller.signal,
+      outputTrace: { current: event => { traces.push(event) } },
+      isDisposed: () => false,
+      onStateChange,
+    })
+
+    await cache.ensure()
+    expect(cache.value?.directoryPicker).toBe('unverified')
+    expect(onStateChange).toHaveBeenCalledTimes(1)
+    traces.length = 0
+
+    expect(cache.markDirectoryPickerSelected()).toBe(true)
+    expect(cache.value?.directoryPicker).toBe('available')
+    expect(onStateChange).toHaveBeenCalledTimes(2)
+
+    // Already available: no-op without redundant UI updates.
+    expect(cache.markDirectoryPickerSelected()).toBe(false)
+    expect(onStateChange).toHaveBeenCalledTimes(2)
+
+    expect(cache.markDirectoryPickerUnavailable('not_supported')).toBe(true)
+    expect(cache.value?.directoryPicker).toBe('unavailable')
+    expect(onStateChange).toHaveBeenCalledTimes(3)
+    expect(traces).toEqual([
+      {
+        eventName: 'output_reservation',
+        payload: {
+          backend: 'file_system_access',
+          transition: 'capability_downgraded',
+          error_class: 'not_supported',
+        },
+      },
+    ])
+
+    // Already unavailable: neither downgrade nor selection can mutate state again.
+    expect(cache.markDirectoryPickerUnavailable('not_supported')).toBe(false)
+    expect(cache.markDirectoryPickerSelected()).toBe(false)
+    expect(cache.value?.directoryPicker).toBe('unavailable')
+    expect(onStateChange).toHaveBeenCalledTimes(3)
+    expect(traces).toHaveLength(1)
   })
 })

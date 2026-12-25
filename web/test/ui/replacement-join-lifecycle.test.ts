@@ -38,7 +38,7 @@ async function makeShareLink(seed: number): Promise<string> {
 
 function stubPortableOutput() {
   vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-    indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+    indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
   }))
   const { windowPort } = createMockDownloadWindow()
   return windowPort as unknown as ReceiveWindowPort

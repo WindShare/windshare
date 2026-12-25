@@ -151,7 +151,7 @@ describe('pre-activation output session rollback', () => {
       Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
     )
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: false, portable: true, availableStorageBytes: null,
     }))
 
     const { locks, held } = makeTrackingLockManager()
@@ -229,7 +229,7 @@ describe('pre-activation output session rollback', () => {
       Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
     )
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 512n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 512n * 1024n * 1024n,
     }))
 
     const startupError = new Error('share ended before OPFS activation')
@@ -335,7 +335,7 @@ describe('reopen preservation, superseded launches, and rollback failure safety'
         Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
       )
       vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-        indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 512n * 1024n * 1024n,
+        indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: 512n * 1024n * 1024n,
       }))
 
       const file = makeFileEntry(5, 'movie.bin', 8n)
@@ -434,7 +434,7 @@ describe('reopen preservation, superseded launches, and rollback failure safety'
       Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
     )
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: false, portable: true, availableStorageBytes: null,
     }))
 
     const realOpen = sessionOpener.openNewOutputSession
@@ -521,7 +521,7 @@ describe('reopen preservation, superseded launches, and rollback failure safety'
       Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
     )
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: false, portable: true, availableStorageBytes: null,
     }))
     const failParent = new FakeDirectoryHandle('Protected', store.events)
     vi.spyOn(failParent, 'removeEntry').mockRejectedValue(new DOMException('Permission revoked', 'NotAllowedError'))

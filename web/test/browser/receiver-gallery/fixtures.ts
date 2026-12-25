@@ -160,7 +160,7 @@ export async function gallerySnapshot(scenario: Scenario): Promise<GallerySnapsh
         },
     capabilities: {
       indexedDb: true,
-      fsa: true,
+      directoryPicker: 'available',
       opfs: !single,
       portable: true,
       availableStorageBytes: 512n * 1024n * 1024n,

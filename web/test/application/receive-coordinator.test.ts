@@ -508,7 +508,7 @@ describe('single-file quick download planning and activation ownership', () => {
 
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
       indexedDb: true,
-      fsa: true,
+      directoryPicker: 'available',
       opfs: true,
       portable: true,
       availableStorageBytes: 8n * mib,
@@ -594,7 +594,7 @@ describe('single-file quick download planning and activation ownership', () => {
     const store = new MemoryReceiveStore()
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: false, portable: false, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: false, portable: false, availableStorageBytes: null,
     }))
 
     const pickers = [deferred<FileSystemDirectoryHandle>(), deferred<FileSystemDirectoryHandle>()]
@@ -678,7 +678,7 @@ describe('single-file quick download planning and activation ownership', () => {
     const fileB = makeFileEntry(24, 'second.bin', 128n)
     const dir = makeSubDirectory('root-1', 3, 'Docs')
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
     }))
     const firstSessionGate = deferred<OutputSessionHandle>()
     const firstOpenCalled = deferred<void>()
@@ -799,7 +799,7 @@ describe('single-file fresh download, errors, and local blob handoff', () => {
     await store.putTask(pausedRecord)
 
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
     const { windowPort: baseWin, downloads } = createMockDownloadWindow()
     const windowPort: BrowserOutputWindow = {
@@ -876,7 +876,7 @@ describe('single-file fresh download, errors, and local blob handoff', () => {
       probeCalls += 1
       if (probeCalls === 1) throw new Error('probe failed')
       return Object.freeze({
-        indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+        indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
       })
     })
     const { windowPort: baseWin } = createMockDownloadWindow()
@@ -957,7 +957,7 @@ describe('single-file fresh download, errors, and local blob handoff', () => {
     // Also sanity-check pure plan helper leaves ReceiveBlockedError type intact.
     expect(new ReceiveBlockedError('shareEnded').reason).toBe('shareEnded')
     expect(planSingleFileDownload(joined, smallFile, dir, {
-      indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
     }).offers.kind).toBe('ready')
     await coordinator.dispose()
   })

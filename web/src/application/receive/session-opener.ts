@@ -95,7 +95,7 @@ export interface OpfsOpenFailureCapabilities {
 
 export interface DirectoryPickerFailureCapabilities {
   readonly value: BrowserOutputCapabilities | undefined
-  markFsaUnsupported(errorClass?: NativeErrorClass): boolean
+  markDirectoryPickerUnavailable(errorClass?: NativeErrorClass): boolean
 }
 
 export class SaveAlternativeError extends Error {
@@ -149,10 +149,10 @@ export function reconcileDirectoryPickerRejection(
 
   const deterministic =
     rejection.reason === 'unsupported' ||
-    Boolean(capabilities.value?.unverifiedDirectoryPicker)
+    capabilities.value?.directoryPicker === 'unverified'
 
   const capabilitiesChanged = deterministic
-    ? capabilities.markFsaUnsupported(classifyNativeError(rejection.error))
+    ? capabilities.markDirectoryPickerUnavailable(classifyNativeError(rejection.error))
     : false
 
   const caps = capabilities.value
@@ -167,7 +167,7 @@ export function reconcileDirectoryPickerRejection(
     epoch: 0n,
     selectionKey: request.key,
     shape: request.shape,
-    capabilities: { ...caps, fsa: false, unverifiedDirectoryPicker: false },
+    capabilities: { ...caps, directoryPicker: 'unavailable' },
   })
   if (offers.kind === 'ready') {
     return Object.freeze({

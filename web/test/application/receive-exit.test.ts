@@ -329,7 +329,7 @@ describe('receive session shutdown', () => {
       return { ...io, close: async () => { await io.close(); f.memory.events.push('io.close') } }
     } }
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue({
-      indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: null,
     })
     const receive = f.coordinator({ opfsEnv })
     await f.start(receive, backend)
@@ -495,7 +495,7 @@ describe('unsettled settlement failure reconciliation', () => {
     const f = fixture(), { env } = createMemoryOPFSEnv()
     const opfsEnv = { ...env, locks: f.locks }
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue({
-      indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: null,
     })
     const onActionError = vi.fn()
     const receive = f.coordinator({ opfsEnv, onActionError })
@@ -552,7 +552,7 @@ describe('unsettled settlement failure reconciliation', () => {
     const f = fixture(), { env } = createMemoryOPFSEnv()
     const opfsEnv = { ...env, locks: f.locks }
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue({
-      indexedDb: true, fsa: false, opfs: true, portable: false, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: false, availableStorageBytes: null,
     })
     const onActionError = vi.fn()
     const receive = f.coordinator({ opfsEnv, onActionError })

@@ -475,7 +475,7 @@ describe('v2 joined-share projection authority', () => {
       shape,
       capabilities: {
         indexedDb: true,
-        fsa: false,
+        directoryPicker: 'unavailable',
         opfs: true,
         portable: true,
         availableStorageBytes: 100n * 1024n * 1024n,

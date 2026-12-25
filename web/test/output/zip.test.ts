@@ -713,7 +713,7 @@ describe('ZIP result-root layout integration', () => {
       epoch: 1n,
       selectionKey: tripKey,
       shape: tripShape,
-      capabilities: { indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null },
+      capabilities: { indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null },
     })
     if (tripOffers.kind !== 'ready' || tripOffers.primary.artifactKind !== 'zip-archive') throw new Error('expected portable zip offer')
     expect(tripOffers.primary.suggestedName).toBe('Trip.zip')
@@ -755,7 +755,7 @@ describe('ZIP result-root layout integration', () => {
       epoch: 2n,
       selectionKey: wholeKey,
       shape: wholeShape,
-      capabilities: { indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 1_000_000n },
+      capabilities: { indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 1_000_000n },
     })
     if (wholeOffers.kind !== 'ready' || wholeOffers.primary.artifactKind !== 'zip-archive') throw new Error('expected opfs zip offer')
     expect(wholeOffers.primary.suggestedName).toBe('Photos.zip')

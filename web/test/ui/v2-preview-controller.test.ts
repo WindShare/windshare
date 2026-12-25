@@ -332,7 +332,7 @@ describe('preview target download, single-photo blob reuse, and workspace task d
 
   it('saves decoded preview images during active downloads, closes loading/error only after activation, and keeps video open', async () => {
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
     }))
     const { windowPort, downloads } = createMockDownloadWindow()
     const photoBlob = new Blob([Uint8Array.of(10, 20, 30)], { type: 'image/png' })
@@ -523,7 +523,7 @@ describe('single-photo blob reuse, preview picker isolation, and workspace task 
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     const { env } = createMemoryOPFSEnv()
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
     const { windowPort: baseWin, downloads } = createMockDownloadWindow()
     const picker = vi.fn(() => new Promise<FileSystemDirectoryHandle>(() => undefined))
@@ -689,7 +689,7 @@ describe('single-photo blob reuse, preview picker isolation, and workspace task 
     const fsaEntry = { ...entry, id: identity(6), idText: identityText(6), name: 'big-clip.mp4', expectedSize: 80n * mib }
     const otherEntry = { ...entry, id: identity(8), idText: identityText(8), name: 'other.png', expectedSize: 100n }
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: false, portable: true, availableStorageBytes: null,
     }))
     let rejectPicker!: (error: unknown) => void
     let pickerCall = 0
@@ -873,7 +873,7 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     const { env } = createMemoryOPFSEnv()
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
     const { windowPort: baseWin, downloads } = createMockDownloadWindow()
     const windowPort = {
@@ -1057,7 +1057,7 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
       },
     }
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: false, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: false, availableStorageBytes: 64n * 1024n * 1024n,
     }))
     const { windowPort: baseWin, downloads } = createMockDownloadWindow()
     const windowPort = { ...baseWin, indexedDB: { open: vi.fn() } as unknown as IDBFactory }

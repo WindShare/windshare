@@ -180,7 +180,7 @@ describe('receive state sync invariants', () => {
       Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
     )
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
 
     const jobGate = deferred<ReturnType<typeof makeJobResult>>()
@@ -347,7 +347,7 @@ describe('receive state sync invariants', () => {
       Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
     )
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
     }))
 
     const composeSpy = vi.spyOn(TaskComposer.prototype, 'compose')
@@ -419,7 +419,7 @@ describe('receive state sync invariants', () => {
       Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
     )
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: false, portable: false, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: false, portable: false, availableStorageBytes: null,
     }))
 
     const pickers = [deferred<FileSystemDirectoryHandle>(), deferred<FileSystemDirectoryHandle>()]
@@ -513,7 +513,7 @@ describe('receive state sync invariants', () => {
   it('clears a forgotten ephemeral portable workspace task and publishes pending release while another download is opening', async () => {
     const file = makeFileEntry(9, 'photo.png', 4n)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
     }))
     const openStarted = deferred<void>()
     const openGate = deferred<never>()
@@ -623,7 +623,7 @@ describe('cross-tab workspace deletion reconciliation', () => {
       Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
     )
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: false, portable: false, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: false, portable: false, availableStorageBytes: null,
     }))
     const jobGate = deferred<ReturnType<typeof makeJobResult>>()
     const joined = makeSingleFileShare('share-fsa', file, {
@@ -721,7 +721,7 @@ async function createReadyToSaveOpfsWorkspace() {
     Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
   )
   vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-    indexedDb: true, fsa: false, opfs: true, portable: false, availableStorageBytes: 64n * 1024n * 1024n,
+    indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: false, availableStorageBytes: 64n * 1024n * 1024n,
   }))
 
   const { windowPort: baseWin } = createMockDownloadWindow()

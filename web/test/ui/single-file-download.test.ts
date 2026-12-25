@@ -132,7 +132,7 @@ describe('ReceiverController.downloadFile', () => {
 
   it('guards non-file targets, publishes synchronous failures, clears stale errors on retry, and settles downloads', async () => {
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
     }))
     const { windowPort, downloads } = createMockDownloadWindow()
     const smallFile: Extract<CatalogEntry, { kind: 'file' }> = {
@@ -173,7 +173,7 @@ describe('ReceiverController.downloadFile', () => {
 
   it('yields pending automatic photo speculation when starting a single-file download', async () => {
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
     }))
     const { windowPort, downloads } = createMockDownloadWindow()
     let autoSignal: AbortSignal | undefined
@@ -201,7 +201,7 @@ describe('ReceiverController.downloadFile', () => {
 
   it('blocks folder/file pickers on ended or unavailable connections while keeping local photo and preview image saves', async () => {
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
     const picker = vi.fn(() => new Promise<FileSystemDirectoryHandle>(() => undefined))
     const { windowPort: baseWin, downloads } = createMockDownloadWindow()

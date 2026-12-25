@@ -84,7 +84,7 @@ function makeCoordinatorFixture(input: Readonly<{
 }>) {
   vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
     indexedDb: true,
-    fsa: false,
+    directoryPicker: 'unavailable',
     opfs: true,
     portable: true,
     ...(input.preferredPackaging === undefined ? {} : { preferredPackaging: input.preferredPackaging }),

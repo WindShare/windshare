@@ -157,7 +157,7 @@ describe('receive inventory lookup and concurrency invariants', () => {
     vi.spyOn(store, 'listTasks').mockReturnValueOnce(loadGate.promise)
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: false, portable: false, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: false, portable: false, availableStorageBytes: null,
     }))
 
     const pickers = [deferred<FileSystemDirectoryHandle>(), deferred<FileSystemDirectoryHandle>()]
@@ -248,7 +248,7 @@ describe('receive inventory lookup and concurrency invariants', () => {
 
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
 
     const { windowPort: baseWin } = createMockDownloadWindow()
@@ -317,7 +317,7 @@ describe('receive inventory lookup and concurrency invariants', () => {
 
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
     const { env } = createMemoryOPFSEnv()
     const { windowPort: baseWin } = createMockDownloadWindow()
@@ -390,7 +390,7 @@ describe('receive slot lifecycle, cross-tab locks, and disposal invariants', () 
     const dir = makeDir('root-1', 11, 'Clips')
     const picker = deferred<FileSystemDirectoryHandle>()
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValueOnce(Object.freeze({
-      indexedDb: true, fsa: true, opfs: false, portable: false, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'available', opfs: false, portable: false, availableStorageBytes: null,
     }))
     const { windowPort: baseWin } = createMockDownloadWindow()
     const pickerWin: BrowserOutputWindow = {
@@ -414,7 +414,7 @@ describe('receive slot lifecycle, cross-tab locks, and disposal invariants', () 
 
     // Dispose while a transfer is actively running: BOTH activeTaskId and activeSingleFileId transition from non-null to null.
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValueOnce(Object.freeze({
-      indexedDb: true, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
     }))
     const runningGate = deferred<Awaited<ReturnType<ReturnType<JoinedBrowserShare['createTransferJob']>['run']>>>()
     const detachJob = vi.fn(() => {
@@ -475,7 +475,7 @@ describe('receive slot lifecycle, cross-tab locks, and disposal invariants', () 
 
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
 
     const { windowPort: baseWin, downloads } = createMockDownloadWindow()
@@ -553,7 +553,7 @@ describe('receive slot lifecycle, cross-tab locks, and disposal invariants', () 
     const listTasksSpy = vi.spyOn(store, 'listTasks')
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
     const { windowPort: baseWin } = createMockDownloadWindow()
     const windowPort: BrowserOutputWindow = {
@@ -693,7 +693,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
     const fileB = makeFileEntry(15, 'fail.txt', 4n)
     const dir = makeDir('root-1', 16, 'Docs')
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null,
+      indexedDb: false, directoryPicker: 'unavailable', opfs: false, portable: true, availableStorageBytes: null,
     }))
 
     const { windowPort } = createMockDownloadWindow()
@@ -740,7 +740,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
     const caps = await outputContract.probeBrowserOutputCapabilities(restrictedWindow)
     expect(caps).toEqual({
       indexedDb: false,
-      fsa: false,
+      directoryPicker: 'unavailable',
       opfs: false,
       portable: true,
       availableStorageBytes: null,
@@ -755,7 +755,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
       probeAttempt += 1
       if (probeAttempt <= 2) throw new Error(`probe failed #${probeAttempt}`)
       return Object.freeze({
-        indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 10n * mib,
+        indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 10n * mib,
       })
     })
     let estimatedFreeBytes = 10n * mib
@@ -856,7 +856,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
       .mockImplementation(realListTasks)
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: false, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: false, availableStorageBytes: 64n * 1024n * 1024n,
     }))
 
     const { env } = createMemoryOPFSEnv()
@@ -934,7 +934,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
 
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
     const { windowPort: baseWin } = createMockDownloadWindow()
     const windowPort: BrowserOutputWindow = {
@@ -975,7 +975,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
 
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
+      indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: 64n * 1024n * 1024n,
     }))
     const pickerGate = deferred<FileSystemDirectoryHandle>()
     const picker = vi.fn(() => pickerGate.promise)
@@ -1046,7 +1046,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
     const mib = 1024n * 1024n
     const largeFile = makeFileEntry(29, 'movie.mp4', 80n * mib)
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
-      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 200n * mib,
+      indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 200n * mib,
     }))
     let estimatedFreeBytes = 200n * mib
     vi.spyOn(outputContract, 'estimateAvailableStorageBytes').mockImplementation(async () => estimatedFreeBytes)
