@@ -39,7 +39,7 @@ export const saving: typeof English = {
   clearingData: '清除网站数据会删除未完成的进度和浏览器中保留的下载。',
   workspaceFile: '下载时在浏览器中持续保存进度，完成后导出文件，导出时需额外空间。',
   workspaceFileDetail: '在浏览器中持续保存进度，意外崩溃后也能继续，完成后导出文件。导出时需额外空间保存完整副本。',
-  portableZip: '通过浏览器直接下载一个未压缩的 ZIP。请保持此标签页打开直至完成。',
+  portableZip: limitMiB => `未压缩的 ZIP 最大 ${limitMiB} MiB，不支持续传。请保持此标签页打开。`,
   quick: '快速',
   noResume: '不支持续传',
   tabCancels: '刷新或关闭标签页会取消下载。',

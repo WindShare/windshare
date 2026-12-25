@@ -37,7 +37,7 @@ export const saving = {
   clearingData: 'Clearing site data removes unfinished progress and retained downloads.',
   workspaceFile: 'Saves progress continuously in browser storage, then exports the finished file. Exporting needs extra space.',
   workspaceFileDetail: 'Saves progress continuously in browser storage so long downloads can recover after a crash, then exports the finished file. Exporting needs extra space for the final copy.',
-  portableZip: 'Downloads one uncompressed ZIP directly in your browser. Keep this tab open until it finishes.',
+  portableZip: (limitMiB: bigint) => `The uncompressed ZIP is limited to ${limitMiB} MiB. Keep this tab open. Quick downloads can’t resume.`,
   quick: 'Quick',
   noResume: 'Not resumable',
   tabCancels: 'Refreshing or closing the tab cancels the download.',

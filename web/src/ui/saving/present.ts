@@ -5,7 +5,7 @@ import type { Breadcrumb, SelectionDraft } from '../model'
 import type { Language } from '../preferences/model'
 import { formatBytes } from '../progress-presentation'
 import { receiverCopy } from '../locales/receiver'
-import type { ArtifactChoice, ArtifactOffers } from '../../output/model/offers'
+import { PORTABLE_MAX_MIB, type ArtifactChoice, type ArtifactOffers } from '../../output/model/offers'
 import type {
   SavingActionPresentation,
   SavingChoice,
@@ -210,7 +210,7 @@ function zipRouteCopy(choice: ArtifactChoice, t: typeof receiverCopy.en.saving, 
       notes: [t.clearingData],
     }
   }
-  const summary = space === null ? t.portableZip : t.portableApkZip(space)
+  const summary = space === null ? t.portableZip(PORTABLE_MAX_MIB) : t.portableApkZip(space)
   return {
     summary,
     detail: summary,
@@ -259,9 +259,12 @@ export function saveRetryTarget(choice: ArtifactChoice, language: Language, brea
 
 export function saveMethodSwitchNotice(choice: ArtifactChoice, language: Language): string | null {
   switch (choice.backend) {
-    case 'portable': return receiverCopy[language].saving.quickRetryNotice
+    case 'portable':
+      return choice.artifactKind === 'zip-archive' && choice.singleFileArchive === undefined
+        ? routeCopy(choice, 'zip', language).summary
+        : receiverCopy[language].saving.quickRetryNotice
     case 'opfs':
-      // Export needs another copy even when an unscanned folder has a zero-byte estimate.
+      // Export needs another copy even when the probe has seen no file contents yet.
       return routeCopy(choice, outcome(choice), language).summary
     case 'fsa':
       // The failed workspace may still appear in the menu until its quota estimate refreshes.

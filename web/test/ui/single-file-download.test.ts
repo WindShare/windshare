@@ -59,7 +59,9 @@ function makeBrowseShare(
       }
     },
     inspectSelection: async () => ({
-      kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: entries.length, knownBytes: 100n, complete: true,
+      kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: entries.length,
+      knownBytes: 100n, complete: true,
+      knownDirectoryCount: 0, knownPathBytes: entries.reduce((bytes, entry) => bytes + entry.name.length, 0),
     }),
     subscribeCatalogScanProgress: () => () => undefined,
     subscribePathActivity: () => () => undefined,
@@ -382,6 +384,8 @@ describe('ReceiverController.downloadFile', () => {
           suggestedName: includesHuge ? 'Root' : 'Docs',
           rootPath: includesHuge ? [] : ['Docs'],
           knownFileCount: includesHuge ? 2 : 1,
+          knownDirectoryCount: 0,
+          knownPathBytes: includesHuge ? hugeFile.name.length + smallFile.name.length : smallFile.name.length,
           knownBytes: includesHuge ? hugeFile.expectedSize + smallFile.expectedSize : smallFile.expectedSize,
           complete: true,
         }

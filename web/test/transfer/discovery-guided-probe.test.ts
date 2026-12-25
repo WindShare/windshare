@@ -273,6 +273,8 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
       suggestedName: 'SubFolder',
       rootPath: ['Home', 'SubFolder'],
       knownFileCount: 2,
+      knownDirectoryCount: 0,
+      knownPathBytes: 42,
       knownBytes: 350n,
       complete: true,
     })
@@ -322,6 +324,8 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
       suggestedName: 'DeepFolder',
       rootPath: ['Home', 'SubFolder', 'DeepFolder'],
       knownFileCount: 0,
+      knownDirectoryCount: 1,
+      knownPathBytes: 10,
       knownBytes: 0n,
       complete: false,
     })
@@ -387,6 +391,8 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 2,
+      knownDirectoryCount: 0,
+      knownPathBytes: 23,
       knownBytes: 30n,
       complete: true,
     })
@@ -454,6 +460,8 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 2,
+      knownDirectoryCount: 0,
+      knownPathBytes: 39,
       knownBytes: 125n,
       complete: true,
     })
@@ -489,6 +497,8 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 3,
+      knownDirectoryCount: 0,
+      knownPathBytes: 39,
       knownBytes: 119n,
       complete: false,
     })
@@ -532,6 +542,8 @@ describe('deferred probe resume safety, cached probing, and budget accounting', 
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 4,
+      knownDirectoryCount: 0,
+      knownPathBytes: 48,
       knownBytes: 159n,
       complete: true,
     })
@@ -758,6 +770,7 @@ describe('bounded offer probe candidates', () => {
     const shape = await inspectSelectionShape(tree.descriptor, tree.catalog, policy, new AbortController().signal)
     expect(shape).toEqual({
       kind: 'tree', complete: false, knownFileCount: 1, knownBytes: 3n, rootPath: ['Album'], suggestedName: 'Album',
+      knownDirectoryCount: 0, knownPathBytes: 17,
     })
     expect(tree.fetchedPages).not.toContain(`${tree.entry(12).idText}#0`)
   })

@@ -266,7 +266,7 @@ describe('receive admission and coordinator', () => {
         kind: 'tree' as const,
         suggestedName: 'Album',
         rootPath: ['Album'],
-        knownFileCount: 2,
+        knownFileCount: 2, knownDirectoryCount: 0, knownPathBytes: 30,
         knownBytes: 100n,
         complete: true,
       }),

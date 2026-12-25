@@ -341,6 +341,8 @@ describe('selection shape probing and progressive discovery', () => {
       suggestedName: 'docs',
       rootPath: ['project', 'docs'],
       knownFileCount: 0,
+      knownDirectoryCount: 1,
+      knownPathBytes: 4,
       knownBytes: 0n,
       complete: false,
     })
@@ -534,6 +536,8 @@ describe('folder offer probing and directory failure tolerance', () => {
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 0,
+      knownDirectoryCount: 2,
+      knownPathBytes: 16,
       knownBytes: 0n,
       complete: false,
     })
@@ -571,6 +575,8 @@ describe('folder offer probing and directory failure tolerance', () => {
       suggestedName: 'Movies',
       rootPath: ['Movies'],
       knownFileCount: 0,
+      knownDirectoryCount: 1,
+      knownPathBytes: 6,
       knownBytes: 0n,
       complete: false,
     })
@@ -611,6 +617,8 @@ describe('folder offer probing and directory failure tolerance', () => {
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 1,
+      knownDirectoryCount: 0,
+      knownPathBytes: 22,
       knownBytes: 256n,
       complete: false,
     })
@@ -654,12 +662,16 @@ describe('folder offer probing and directory failure tolerance', () => {
       suggestedName: 'project',
       rootPath: ['project'],
       knownFileCount: 1,
+      knownDirectoryCount: 2,
+      knownPathBytes: 60,
       knownBytes: 42n,
       complete: false,
     })
     expect(tree.loadedDirectories).toEqual([tree.rootIdText, project.idText, excludedSub.idText])
   })
+})
 
+describe('paged selection shape probing', () => {
   it('stops scanning later pages of a selected multi-page directory once the tree root is settled', async () => {
     const tree = makeCatalogTree([
       [
@@ -682,6 +694,8 @@ describe('folder offer probing and directory failure tolerance', () => {
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 0,
+      knownDirectoryCount: 2,
+      knownPathBytes: 10,
       knownBytes: 0n,
       complete: false,
     })
@@ -713,6 +727,8 @@ describe('folder offer probing and directory failure tolerance', () => {
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 3,
+      knownDirectoryCount: 0,
+      knownPathBytes: 15,
       knownBytes: 600n,
       complete: true,
     })
@@ -738,6 +754,8 @@ describe('folder offer probing and directory failure tolerance', () => {
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 5,
+      knownDirectoryCount: 0,
+      knownPathBytes: 34,
       knownBytes: 1500n,
       complete: true,
     })
@@ -770,6 +788,8 @@ describe('folder offer probing and directory failure tolerance', () => {
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 2,
+      knownDirectoryCount: 0,
+      knownPathBytes: 16,
       knownBytes: 300n,
       complete: false,
     })
@@ -796,6 +816,8 @@ describe('folder offer probing and directory failure tolerance', () => {
       suggestedName: 'windshare-download',
       rootPath: [],
       knownFileCount: 2,
+      knownDirectoryCount: 1,
+      knownPathBytes: 13,
       knownBytes: 300n,
       complete: false,
     })

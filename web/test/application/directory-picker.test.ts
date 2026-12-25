@@ -33,7 +33,9 @@ async function setup(userAgent = DESKTOP_CHROME, knownBytes = 100n) {
     descriptor: { shareInstanceId: 'share-1', syntheticRootId: 'root-1' },
     selection: new SelectionPolicy(true),
     inspectSelection: async () => ({
-      kind: 'tree', suggestedName: 'Album', rootPath: ['Album'], knownFileCount: 2, knownBytes, complete: true,
+      kind: 'tree', suggestedName: 'Album', rootPath: ['Album'], knownFileCount: 2,
+      knownBytes, complete: true,
+      knownDirectoryCount: 0, knownPathBytes: 30,
     }),
   } as unknown as JoinedBrowserShare
   const picker = vi.fn<() => Promise<FileSystemDirectoryHandle>>()
@@ -689,7 +691,8 @@ describe('save retry lifecycle', () => {
     vi.spyOn(contract, 'probeBrowserOutputCapabilities').mockResolvedValueOnce({
       indexedDb: true, directoryPicker: 'unverified', opfs: true, portable: true, availableStorageBytes: PORTABLE_MAX_BYTES * 4n,
     })
-    const { coordinator, picker, errors, open, settled, choices } = await setup(WEBVIEW, PORTABLE_MAX_BYTES + 1n)
+    // File contents fit; the ZIP would not. A failed workspace must not suggest an impossible retry.
+    const { coordinator, picker, errors, open, settled, choices } = await setup(WEBVIEW, PORTABLE_MAX_BYTES - 1n)
     picker.mockRejectedValueOnce(new DOMException('Dismissed', 'AbortError'))
     open.mockRejectedValueOnce(new NativeOutputInitializationError(new DOMException('Failed', name)))
     expect(coordinator.startDownload('fsa:tree')).toBe(true)
@@ -944,7 +947,9 @@ describe('controller and preview save retry lifecycle', () => {
           cancel: vi.fn(),
         }),
         inspectSelection: async () => ({
-          kind: 'tree' as const, suggestedName: 'Album', rootPath: ['Album'], knownFileCount: 2, knownBytes: 30n, complete: true,
+          kind: 'tree' as const, suggestedName: 'Album', rootPath: ['Album'], knownFileCount: 2,
+          knownBytes: 30n, complete: true,
+          knownDirectoryCount: 0, knownPathBytes: 30,
         }),
         subscribeCatalogScanProgress: () => () => undefined,
         subscribePathActivity: () => () => undefined,

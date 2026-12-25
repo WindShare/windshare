@@ -339,6 +339,8 @@ describe('non-polluting pipelined selection shape scanning', () => {
         suggestedName: 'home-012_SubFolder',
         rootPath: ['Home', 'home-012_SubFolder'],
         knownFileCount: 2,
+        knownDirectoryCount: 0,
+        knownPathBytes: 60,
         knownBytes: 400n,
         complete: true,
       })
@@ -601,6 +603,8 @@ describe('bounded browse-cache retention during flat-root shape probing', () => 
         suggestedName: 'windshare-download',
         rootPath: [],
         knownFileCount: 4,
+        knownDirectoryCount: 0,
+        knownPathBytes: 52,
         knownBytes: 100n,
         complete: true,
       })

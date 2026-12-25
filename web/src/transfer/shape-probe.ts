@@ -40,6 +40,9 @@ export type SelectionShape =
        */
       rootPath: readonly string[]
       knownFileCount: number
+      knownDirectoryCount: number
+      /** UTF-8 bytes of selected paths including the result root name, without directory suffixes. */
+      knownPathBytes: number
       knownBytes: bigint
       complete: boolean
     }>
@@ -61,6 +64,7 @@ interface ProbeState {
   singleFile: Extract<CatalogEntry, { kind: 'file' }> | undefined
   selectedFiles: number
   selectedDirectories: number
+  sourcePathBytes: number
   knownBytes: bigint
   commonRoot: DirectoryChainNode | undefined
   unprobedRoot: DirectoryChainNode | undefined
@@ -117,6 +121,7 @@ async function probeSelectionSubtree(
       singleFile: undefined,
       selectedFiles: 0,
       selectedDirectories: 0,
+      sourcePathBytes: 0,
       knownBytes: 0n,
       commonRoot: undefined,
       unprobedRoot: undefined,
@@ -281,9 +286,10 @@ function recordProbedEntry(
   if (entry.kind === 'file') {
     // Every entry must still satisfy the path policy, including unselected
     // siblings. Only a confirmed single-file offer needs the full file path.
-    extendCatalogPathBytes(dir.node.depth, dir.node.pathBytes, entry.name)
+    const pathBytes = extendCatalogPathBytes(dir.node.depth, dir.node.pathBytes, entry.name)
     if (!selected) return
     ctx.state.selectedFiles += 1
+    ctx.state.sourcePathBytes += pathBytes
     ctx.state.knownBytes += entry.expectedSize
     ctx.state.commonRoot = commonDirectoryAncestor(ctx.state.commonRoot, dir.node)
     ctx.state.singleFile = ctx.state.selectedFiles === 1 && ctx.state.selectedDirectories === 0
@@ -294,6 +300,7 @@ function recordProbedEntry(
   const node = createChildChainNode(dir.node, entry.idText, entry.name)
   if (selected) {
     ctx.state.selectedDirectories += 1
+    ctx.state.sourcePathBytes += node.pathBytes
     ctx.state.singleFile = undefined
     ctx.state.complete = false
     ctx.state.commonRoot = commonDirectoryAncestor(ctx.state.commonRoot, node)
@@ -318,18 +325,20 @@ function buildProbeShape(state: ProbeState): SelectionShape {
       exactBytes: state.singleFile.expectedSize,
     })
   }
-  const rootPath = resolveProbeRootPath(state)
+  const root = state.commonRoot && commonDirectoryAncestor(state.unprobedRoot, state.commonRoot)
+  const rootPath = root === undefined ? EMPTY_PATH : directoryChainSourcePath(root)
+  // The common root can move up on later pages. Strip its parents and separator
+  // once from the aggregate so probing never needs to retain individual paths.
+  const prefixBytes = root?.parent?.pathBytes ?? 0
+  const omittedBytes = prefixBytes === 0 ? 0 : (prefixBytes + 1) * (state.selectedFiles + state.selectedDirectories)
   return Object.freeze({
     kind: 'tree',
     suggestedName: rootPath.at(-1) ?? DEFAULT_ARCHIVE_NAME,
     rootPath,
     knownFileCount: state.selectedFiles,
+    knownDirectoryCount: state.selectedDirectories,
+    knownPathBytes: state.sourcePathBytes - omittedBytes,
     knownBytes: state.knownBytes,
     complete: state.complete,
   })
-}
-
-function resolveProbeRootPath(state: ProbeState): readonly string[] {
-  if (state.commonRoot === undefined) return EMPTY_PATH
-  return directoryChainSourcePath(commonDirectoryAncestor(state.unprobedRoot, state.commonRoot))
 }

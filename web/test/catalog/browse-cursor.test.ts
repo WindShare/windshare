@@ -1076,6 +1076,8 @@ describe('global page-level LRU eviction and rewind cursor stability', () => {
         suggestedName: 'sub-folder',
         rootPath: ['Home', 'sub-folder'],
         knownFileCount: 2,
+        knownDirectoryCount: 0,
+        knownPathBytes: 32,
         knownBytes: 300n,
         complete: true,
       })

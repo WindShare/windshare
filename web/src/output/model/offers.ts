@@ -1,5 +1,8 @@
 import type { ArtifactKind, ResolvedArtifactSpec } from '../../transfer/selection'
 
+/** Bounds in-memory Blob assembly, including the entire archive for ZIP downloads. */
+export const PORTABLE_MAX_MIB = 64n
+
 export type SaveBackendKind = 'portable' | 'fsa' | 'opfs'
 
 /**
