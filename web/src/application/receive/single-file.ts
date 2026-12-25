@@ -18,16 +18,22 @@ import type {
   DownloadLaunchRequest,
   ReceiveBlockReason,
   SaveUnavailableReason,
+  SaveUnavailableTrigger,
   SingleFileDownloadOutcome,
 } from './contracts'
 
 export class SaveUnavailableError extends Error {
   readonly reason: SaveUnavailableReason
+  readonly trigger: SaveUnavailableTrigger | undefined
 
-  constructor(reason: SaveUnavailableReason, message = `Save unavailable: ${reason}`) {
-    super(message)
+  constructor(
+    reason: SaveUnavailableReason,
+    options?: Readonly<{ message?: string; trigger?: SaveUnavailableTrigger }>,
+  ) {
+    super(options?.message ?? `Save unavailable: ${reason}`)
     this.name = 'SaveUnavailableError'
     this.reason = reason
+    this.trigger = options?.trigger
   }
 }
 
@@ -64,7 +70,7 @@ export interface SingleFileLaunchContext {
   launchChoice(
     request: DownloadLaunchRequest,
     options: SingleFileDownloadOptions | undefined,
-  ): Extract<SingleFileDownloadOutcome, { kind: 'started' | 'waiting-picker' | 'failed' }>
+  ): Extract<SingleFileDownloadOutcome, { kind: 'started' | 'waiting-picker' | 'cancelled' | 'failed' }>
   dispatchAsyncError(error: unknown, custom?: (error: unknown) => void): void
 }
 

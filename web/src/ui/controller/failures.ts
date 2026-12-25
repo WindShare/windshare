@@ -17,7 +17,7 @@ import type { ReceiverFailure, ShareJoinFailure } from '../model'
 export type ChooseArtifactIntent = 'default' | 'redownload'
 
 export type PreviewDownloadResult =
-  | Readonly<{ kind: 'saved-image' | 'started' | 'waiting-picker' | 'probing' }>
+  | Readonly<{ kind: 'saved-image' | 'started' | 'waiting-picker' | 'cancelled' | 'probing' }>
   | Readonly<{ kind: 'failed'; failure: ReceiverFailure }>
 
 export interface AsyncActionCallbacks {
@@ -59,7 +59,11 @@ export function mapReceiverFailure(
     })
   }
   if (error instanceof SaveUnavailableError) {
-    return Object.freeze({ kind: 'save-unavailable', reason: error.reason })
+    return Object.freeze({
+      kind: 'save-unavailable',
+      reason: error.reason,
+      ...(error.trigger === undefined ? {} : { trigger: error.trigger }),
+    })
   }
   if (error instanceof ReceiveBlockedError) {
     return Object.freeze({ kind: 'blocked', reason: error.reason })
@@ -102,7 +106,6 @@ export function outcomeFailure(
     case 'blocked':
       return Object.freeze({ kind: 'blocked', reason: outcome.reason })
     case 'unavailable':
-      return Object.freeze({ kind: 'save-unavailable', reason: outcome.error.reason })
     case 'failed':
       return mapReceiverFailure(outcome.error, publicError)
     default:

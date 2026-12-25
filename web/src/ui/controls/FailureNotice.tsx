@@ -41,8 +41,13 @@ export function FailureNotice({ failure, context, children }: {
     return <SaveAlternativeNotice failure={failure} language={language} />
   }
   if (typeof failure !== 'string' && failure.kind === 'save-unavailable') {
-    const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, receiverCopy[language].saving)
-    return <div><p>{description}</p>{desktopGuidance !== null && <p>{desktopGuidance}</p>}</div>
+    const saving = receiverCopy[language].saving
+    const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, saving)
+    return <div>
+      {failure.trigger === 'folder-picker-unavailable' && <p>{saving.folderPickerUnavailable}</p>}
+      <p>{description}</p>
+      {desktopGuidance !== null && <p>{desktopGuidance}</p>}
+    </div>
   }
   if (typeof failure !== 'string' && failure.kind === 'source-changed') {
     return <p>{failure.scope === 'directory' ? t.directorySourceChanged : t.fileSourceChanged}</p>

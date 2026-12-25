@@ -38,7 +38,7 @@ import {
 import { projectDraft, scopeSelection } from './draft/model'
 import { SelectionDraftScope } from './draft/scope'
 import { ReceiverExperienceObservability } from './experience/observability'
-import { suppressesPreviewOriginalDownload, type ReceiverSnapshot, type ShareIdentity } from './model'
+import { suppressesPreviewOriginalDownload, type ReceiverFailure, type ReceiverSnapshot, type ShareIdentity } from './model'
 import { ReceiveOperationTransitions } from './operation-ownership/transitions'
 import { presentReceiveOutput } from './output'
 import { PreviewController } from './preview-controller'
@@ -85,6 +85,7 @@ export class ReceiverController {
       ...(options.databaseName === undefined ? {} : { databaseName: options.databaseName }),
       ...(options.opfsEnv === undefined ? {} : { opfsEnv: options.opfsEnv }),
       ...(options.outputTrace === undefined ? {} : { outputTrace: options.outputTrace }),
+      ...(options.now === undefined ? {} : { now: options.now }),
       currentJoinedShare: () => this.#joined,
       onActionError: error => this.#publishActionError(error),
     })
@@ -140,7 +141,7 @@ export class ReceiverController {
       isDisposed: () => this.#disposed,
       snapshot: () => this.#snapshot,
       publish: snapshot => this.#publish(snapshot),
-      mapFailure: error => mapReceiverFailure(error, err => this.#publicError(err)),
+      mapFailure: error => this.#mapFailure(error, 'share'),
       onActionError: error => this.#publishActionError(error),
       recordIntent: action => this.recordExperienceIntent(action),
       beginProjection: joined => this.#beginSelectionProjection(joined),
@@ -345,7 +346,7 @@ export class ReceiverController {
       display: Object.freeze({ objectLabel: entry.name, createdAtMilliseconds: Date.now() }),
     })
     const failure = outcomeFailure(outcome, error => this.#publicError(error))
-    if (failure !== null) this.#publish({ ...this.#snapshot, error: failure })
+    if (failure !== null) this.#publish({ ...this.#snapshot, error: this.#wrapAlternativeRetry(failure, 'share') })
     return outcome
   }
 
@@ -392,13 +393,16 @@ export class ReceiverController {
           current.state !== 'idle' &&
           current.fileId === fileId &&
           callbacks?.onAsyncFailure !== undefined &&
-          callbacks.onAsyncFailure(mapReceiverFailure(error, err => this.#publicError(err)))
+          callbacks.onAsyncFailure(this.#mapFailure(error, 'preview'))
         if (!handled) {
           this.#publishActionError(error)
         }
       },
     })
-    return previewDownloadResultFromOutcome(outcome, error => this.#publicError(error))
+    const result = previewDownloadResultFromOutcome(outcome, error => this.#publicError(error))
+    return result.kind === 'failed'
+      ? Object.freeze({ kind: 'failed', failure: this.#wrapAlternativeRetry(result.failure, 'preview') })
+      : result
   }
 
   cancelPreparing(): void {
@@ -561,7 +565,27 @@ export class ReceiverController {
   #publishActionError(error: unknown): void {
     this.#publish({
       ...this.#snapshot,
-      error: mapReceiverFailure(error, err => this.#publicError(err)),
+      error: this.#mapFailure(error, 'share'),
+    })
+  }
+
+  #mapFailure(error: unknown, scope: 'share' | 'preview'): ReceiverFailure {
+    return this.#wrapAlternativeRetry(mapReceiverFailure(error, err => this.#publicError(err)), scope)
+  }
+
+  #wrapAlternativeRetry(failure: ReceiverFailure, scope: 'share' | 'preview'): ReceiverFailure {
+    if (typeof failure === 'string' || failure.kind !== 'save-alternative') return failure
+    return Object.freeze({
+      ...failure,
+      retry: () => {
+        this.recordExperienceIntent('retry-save-alternative')
+        if (this.#receive.startBlockedReason() === null) {
+          this.#operationTransitions.cancelPendingReplacement()
+          this.#clearReplacementSelectedStatus()
+          if (scope === 'share') this.#previews.yieldToReceiving()
+        }
+        failure.retry()
+      },
     })
   }
 
@@ -574,7 +598,13 @@ export class ReceiverController {
     const clearAlternative =
       typeof snapshot.error === 'object' &&
       snapshot.error?.kind === 'save-alternative' &&
-      (runtime.activation !== null || runtime.offers?.selectionKey !== snapshot.output.offers?.selectionKey)
+      (
+        runtime.activation !== null ||
+        runtime.activeTaskId !== null ||
+        runtime.retained.pending !== null ||
+        this.#receive.startBlockedReason() !== null ||
+        runtime.offers?.selectionKey !== snapshot.output.offers?.selectionKey
+      )
     return Object.freeze({
       ...snapshot,
       error: clearAlternative ? null : snapshot.error,

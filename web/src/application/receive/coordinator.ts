@@ -85,6 +85,7 @@ export interface ReceiveRuntimePorts {
   readonly databaseName?: string
   readonly opfsEnv?: OPFSEnvironment
   readonly outputTrace?: OutputTraceSource
+  readonly now?: () => number
 }
 
 export interface ReceiveCoordinatorOptions extends ReceiveRuntimePorts {
@@ -520,11 +521,19 @@ export class ReceiveCoordinator {
     }
   }
 
+  #startPicker(choiceId: string) {
+    return startDirectoryPicker({
+      windowPort: this.#options.windowPort, choiceId, attempt: ++this.#pickerAttempt,
+      ...(this.#options.outputTrace === undefined ? {} : { trace: this.#options.outputTrace }),
+      ...(this.#options.now === undefined ? {} : { now: this.#options.now }),
+    })
+  }
+
   #launchChoice(
     request: DownloadLaunchRequest,
     callbacks: SessionRunCallbacks | undefined,
     reportSyncPickerError: boolean,
-  ): Extract<SingleFileDownloadOutcome, { kind: 'started' | 'waiting-picker' | 'failed' }> {
+  ): Extract<SingleFileDownloadOutcome, { kind: 'started' | 'waiting-picker' | 'cancelled' | 'failed' }> {
     const kind = request.choice.backend === 'fsa' ? 'waiting-picker' : 'opening'
     const token = this.#execution.claimLaunch(
       kind,
@@ -537,14 +546,12 @@ export class ReceiveCoordinator {
     }
     let pickedFolder: Promise<DirectoryPickerResult> | undefined
     if (kind === 'waiting-picker') {
-      const picker = startDirectoryPicker({
-        windowPort: this.#options.windowPort, choiceId: request.choice.choiceId, attempt: ++this.#pickerAttempt,
-        ...(this.#options.outputTrace === undefined ? {} : { trace: this.#options.outputTrace }),
-      })
+      const picker = this.#startPicker(request.choice.choiceId)
       if (picker.kind === 'rejected') {
         const error = this.#releaseRejectedPicker(token, picker, request, callbacks)
-        if (reportSyncPickerError && error !== undefined) this.#reportError(error)
-        return Object.freeze({ kind: 'failed', error: error ?? picker.error })
+        if (error === undefined) return Object.freeze({ kind: 'cancelled' })
+        if (reportSyncPickerError) this.#reportError(error)
+        return Object.freeze({ kind: 'failed', error })
       }
       pickedFolder = picker.result
     }
@@ -593,18 +600,25 @@ export class ReceiveCoordinator {
     token: symbol, result: DirectoryPickerRejection, request: DownloadLaunchRequest, callbacks?: SessionRunCallbacks,
   ): unknown {
     if (!this.#execution.releaseTransferIfOwned(token)) return
-    const before = this.#capabilities.value
-    const error = reconcileDirectoryPickerRejection(
+    const { error, capabilitiesChanged } = reconcileDirectoryPickerRejection(
       result, this.#capabilities, request, alternative => this.#retryAlternative(request, alternative, callbacks),
     )
-    if (this.#capabilities.value === before) this.#publish()
+    if (!capabilitiesChanged) this.#publish()
     return error
   }
 
   #retryAlternative(request: DownloadLaunchRequest, alternative: ArtifactChoice, callbacks?: SessionRunCallbacks): void {
     // A shortcut can target a different file than the selection currently in the picker.
-    if (this.#disposed || this.#options.currentJoinedShare() !== request.joined || this.startBlockedReason() !== null) return
-    this.#launchChoice({ ...request, choice: alternative }, callbacks, true)
+    if (this.#disposed || this.#options.currentJoinedShare() !== request.joined) return
+    const blocked = this.startBlockedReason()
+    if (blocked !== null) {
+      this.#dispatchAsyncError(new ReceiveBlockedError(blocked), callbacks?.onAsyncError)
+      return
+    }
+    const launched = this.#launchChoice({ ...request, choice: alternative }, callbacks, false)
+    if (launched.kind === 'failed') {
+      this.#dispatchAsyncError(launched.error, callbacks?.onAsyncError)
+    }
   }
 
   async #executeNewDownload(

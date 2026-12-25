@@ -86,25 +86,25 @@ export class BrowserCapabilityCache {
     })
   }
 
-  /** Restores direct folder preference once a host proves its directory picker works. */
+  /** Promotes direct folder saving once an unverified host proves its directory picker works. */
   markDirectoryPickerSelected(): boolean {
     const caps = this.#value
-    if (this.#isDisposed() || caps === undefined || !caps.fsa || caps.preferredTreeFormat !== 'zip-archive') {
+    if (this.#isDisposed() || caps === undefined || !caps.fsa || !caps.unverifiedDirectoryPicker) {
       return false
     }
-    this.#setCapabilities(Object.freeze({ ...caps, preferredTreeFormat: 'directory-tree' }))
+    this.#setCapabilities(Object.freeze({ ...caps, unverifiedDirectoryPicker: false }))
     this.#onStateChange()
     return true
   }
 
   /**
    * Clears cached FSA support after deterministic picker incapability (`NotSupportedError`,
-   * missing API, empty handle, or an immediate abort on a WebView-profiled host).
+   * missing API, empty handle, or an immediate abort on a host with an unverified directory picker).
    * Permission denials (`NotAllowedError`) and ambiguous faults must never call this method.
    */
   markFsaUnsupported(errorClass: NativeErrorClass = 'not_supported'): boolean {
     if (this.#isDisposed() || this.#value === undefined || !this.#value.fsa) return false
-    this.#setCapabilities(Object.freeze({ ...this.#value, fsa: false }))
+    this.#setCapabilities(Object.freeze({ ...this.#value, fsa: false, unverifiedDirectoryPicker: false }))
     emitOutputTrace(this.#outputTrace, 'output_reservation', {
       backend: 'file_system_access',
       transition: 'capability_downgraded',

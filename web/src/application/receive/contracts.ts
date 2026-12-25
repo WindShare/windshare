@@ -16,11 +16,14 @@ export type BrowserCapabilitiesState = 'probing' | 'ready' | 'failed'
 
 export type SaveUnavailableReason = 'storage-full' | 'portable-limit-exceeded' | 'no-safe-destination'
 
+export type SaveUnavailableTrigger = 'folder-picker-unavailable'
+
 export type SaveAlternativeReason = 'resumable-storage-full' | 'folder-picker-unavailable'
 
 export type SingleFileDownloadOutcome =
   | Readonly<{ kind: 'started' }>
   | Readonly<{ kind: 'waiting-picker' }>
+  | Readonly<{ kind: 'cancelled' }>
   | Readonly<{ kind: 'probing' }>
   | Readonly<{ kind: 'blocked'; reason: ReceiveBlockReason }>
   | Readonly<{ kind: 'unavailable'; error: SaveUnavailableError }>

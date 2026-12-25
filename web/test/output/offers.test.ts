@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { planArtifactOffers, PORTABLE_MAX_BYTES, SMALL_FILE_PORTABLE_THRESHOLD_BYTES } from '../../src/output/backends/contract'
+import {
+  planArtifactOffers,
+  PORTABLE_MAX_BYTES,
+  probeBrowserOutputCapabilities,
+  SMALL_FILE_PORTABLE_THRESHOLD_BYTES,
+} from '../../src/output/backends/contract'
 import type { SelectionShape } from '../../src/transfer/discovery'
+import { createMockDownloadWindow } from './opfs-fixture'
 
 const FILE_ENTRY = Object.freeze({
   kind: 'file' as const,
@@ -119,16 +125,16 @@ describe('artifact offer planning', () => {
       ])
     }
 
-    const preferZip = planArtifactOffers({
+    const unverifiedPicker = planArtifactOffers({
       epoch: 2n,
       selectionKey: 'k5',
       shape,
       capabilities: {
         indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 1_000_000n,
-        preferredTreeFormat: 'zip-archive',
+        unverifiedDirectoryPicker: true,
       },
     })
-    expect(preferZip).toMatchObject({
+    expect(unverifiedPicker).toMatchObject({
       kind: 'ready',
       primary: { choiceId: 'opfs:zip', recommended: true },
       alternatives: [
@@ -136,6 +142,25 @@ describe('artifact offer planning', () => {
         { choiceId: 'fsa:tree', recommended: false },
       ],
     })
+  })
+
+  it('marks unverifiedDirectoryPicker only when FSA is exposed on an Android WebView host', async () => {
+    const webViewUa = 'Mozilla/5.0 (Linux; Android 10; K; wv) Version/4.0 Chrome/150.0 Mobile Safari/537.36'
+    const baseWindow = {
+      ...createMockDownloadWindow().windowPort,
+      indexedDB: { open: () => undefined } as unknown as IDBFactory,
+      navigator: { userAgent: webViewUa },
+    }
+    const withoutFsa = await probeBrowserOutputCapabilities(baseWindow)
+    expect(withoutFsa.fsa).toBe(false)
+    expect(withoutFsa.unverifiedDirectoryPicker).toBeUndefined()
+
+    const withFsa = await probeBrowserOutputCapabilities({
+      ...baseWindow,
+      showDirectoryPicker: async () => ({ kind: 'directory' }) as FileSystemDirectoryHandle,
+    })
+    expect(withFsa.fsa).toBe(true)
+    expect(withFsa.unverifiedDirectoryPicker).toBe(true)
   })
 
   it('applies the portable cap to knownBytes even when tree discovery is incomplete', () => {

@@ -122,15 +122,20 @@ export class SaveAlternativeError extends Error {
   }
 }
 
+export interface DirectoryPickerReconciliation {
+  readonly error: unknown
+  readonly capabilitiesChanged: boolean
+}
+
 /**
  * Reconciles a rejected directory picker attempt without silently starting another format:
  * - Normal cancellation (`abort`) clears activation with no error or capability change.
  * - Permission denials (`NotAllowedError`), `SecurityError`, and unexpected faults (`other`)
  *   preserve their native error semantics without demoting direct folder saving.
- * - Deterministic host incapability (`unsupported`, or `immediate-abort` on a WebView-profiled
- *   host) disables cached FSA support and surfaces either a one-click non-FSA alternative or
- *   the resulting `SaveUnavailableError`.
- * - Ambiguous `immediate-abort` on non-WebView hosts leaves capabilities untouched so desktop
+ * - Deterministic host incapability (`unsupported`, or `immediate-abort` on a host with an
+ *   unverified directory picker) disables cached FSA support and surfaces either a one-click
+ *   non-FSA alternative or the resulting `SaveUnavailableError` annotated with picker context.
+ * - Ambiguous `immediate-abort` on standard hosts leaves capabilities untouched so desktop
  *   sessions are never poisoned, offering a one-off non-FSA alternative only when one fits.
  */
 export function reconcileDirectoryPickerRejection(
@@ -138,39 +143,50 @@ export function reconcileDirectoryPickerRejection(
   capabilities: DirectoryPickerFailureCapabilities,
   request: Pick<DownloadLaunchRequest, 'shape' | 'key'>,
   retry: (choice: ArtifactChoice) => void,
-): unknown {
-  if (rejection.reason === 'abort') return undefined
-  if (rejection.reason === 'other') return rejection.error
+): DirectoryPickerReconciliation {
+  if (rejection.reason === 'abort') return Object.freeze({ error: undefined, capabilitiesChanged: false })
+  if (rejection.reason === 'other') return Object.freeze({ error: rejection.error, capabilitiesChanged: false })
 
   const deterministic =
     rejection.reason === 'unsupported' ||
-    capabilities.value?.preferredTreeFormat === 'zip-archive'
+    Boolean(capabilities.value?.unverifiedDirectoryPicker)
 
-  if (deterministic) {
-    capabilities.markFsaUnsupported(classifyNativeError(rejection.error))
-  }
+  const capabilitiesChanged = deterministic
+    ? capabilities.markFsaUnsupported(classifyNativeError(rejection.error))
+    : false
 
   const caps = capabilities.value
-  if (caps === undefined) return rejection.reason === 'immediate-abort' ? undefined : rejection.error
+  if (caps === undefined) {
+    return Object.freeze({
+      error: rejection.reason === 'immediate-abort' ? undefined : rejection.error,
+      capabilitiesChanged,
+    })
+  }
 
   const offers = planArtifactOffers({
     epoch: 0n,
     selectionKey: request.key,
     shape: request.shape,
-    capabilities: deterministic ? caps : { ...caps, fsa: false },
+    capabilities: { ...caps, fsa: false, unverifiedDirectoryPicker: false },
   })
   if (offers.kind === 'ready') {
-    return new SaveAlternativeError(
-      'folder-picker-unavailable',
-      offers.primary,
-      () => retry(offers.primary),
-      rejection.error,
-    )
+    return Object.freeze({
+      error: new SaveAlternativeError(
+        'folder-picker-unavailable',
+        offers.primary,
+        () => retry(offers.primary),
+        rejection.error,
+      ),
+      capabilitiesChanged,
+    })
   }
   if (deterministic && offers.kind === 'unavailable') {
-    return new SaveUnavailableError(offers.reason)
+    return Object.freeze({
+      error: new SaveUnavailableError(offers.reason, { trigger: 'folder-picker-unavailable' }),
+      capabilitiesChanged,
+    })
   }
-  return undefined
+  return Object.freeze({ error: undefined, capabilitiesChanged })
 }
 
 /**

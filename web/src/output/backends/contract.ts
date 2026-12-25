@@ -31,9 +31,9 @@ export const MISSING_COMMITTED_FILE_MESSAGE = 'Missing committed browser file'
 
 const ANDROID_WEBVIEW = /\bAndroid\b.*(?:;\s*wv\b|\bVia\/)/i
 
-export function directoryPickerProfile(userAgent = ''): Pick<BrowserOutputCapabilities, 'preferredTreeFormat'> {
-  // WebView delegates folder selection to the host app, which can cancel without showing a dialog.
-  return ANDROID_WEBVIEW.test(userAgent) ? { preferredTreeFormat: 'zip-archive' } : {}
+export function hasUnverifiedDirectoryPicker(userAgent = ''): boolean {
+  // Android WebView delegates folder selection to the host app, which often aborts without showing a dialog.
+  return ANDROID_WEBVIEW.test(userAgent)
 }
 
 export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSupportRuntime, DirectoryPickerWindow {
@@ -48,8 +48,11 @@ export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSuppor
 export interface BrowserOutputCapabilities extends FileDownloadPolicy {
   readonly indexedDb: boolean
   readonly fsa: boolean
-  /** Ranking is independent of eligibility. A host may expose a picker it cannot present. */
-  readonly preferredTreeFormat?: 'directory-tree' | 'zip-archive'
+  /**
+   * True when `fsa` comes from an Android WebView bridge whose host may abort
+   * `showDirectoryPicker` without presenting a dialog. Only true while `fsa` is true.
+   */
+  readonly unverifiedDirectoryPicker?: boolean
 }
 
 export interface OutputSessionHandle {
@@ -114,10 +117,11 @@ export async function probeBrowserOutputCapabilities(
   const portable = supportsBrowserDownload(windowPort)
   const fsa = indexedDb && typeof windowPort.showDirectoryPicker === 'function'
   const navigator = portable ? windowPort.navigator : undefined
+  const unverifiedDirectoryPicker = fsa && hasUnverifiedDirectoryPicker(windowPort.navigator?.userAgent)
   const base = Object.freeze({
     indexedDb, fsa, portable, opfs: false, availableStorageBytes: null,
     ...browserHandoffProfile(navigator?.userAgent),
-    ...directoryPickerProfile(navigator?.userAgent),
+    ...(unverifiedDirectoryPicker ? { unverifiedDirectoryPicker: true } : {}),
   })
   if (!indexedDb || !portable) return base
   const storage = navigator?.storage
@@ -275,7 +279,7 @@ function planTreeOffers(
   }
   if (caps.fsa) {
     const folder = makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes)
-    if (caps.preferredTreeFormat === 'zip-archive') choices.push(folder)
+    if (caps.unverifiedDirectoryPicker) choices.push(folder)
     else choices.unshift(folder)
   }
 

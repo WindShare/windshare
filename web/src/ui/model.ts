@@ -3,6 +3,7 @@ import type {
   RetainedInventorySnapshot,
   SaveAlternativeReason,
   SaveUnavailableReason,
+  SaveUnavailableTrigger,
 } from '../application/receive/contracts'
 import type { SourceChangeScope } from '../transfer/fault'
 import type { OutputPresentationSnapshot } from './output'
@@ -114,7 +115,7 @@ export type ReceiverFailure =
   | ShareJoinFailure
   | ShareSwitchFailure
   | Readonly<{ kind: 'blocked'; reason: ReceiveBlockReason }>
-  | Readonly<{ kind: 'save-unavailable'; reason: SaveUnavailableReason }>
+  | Readonly<{ kind: 'save-unavailable'; reason: SaveUnavailableReason; trigger?: SaveUnavailableTrigger }>
   | Readonly<{
       kind: 'save-alternative'
       reason: SaveAlternativeReason
