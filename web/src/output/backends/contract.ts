@@ -12,6 +12,7 @@ import type { SettledTransferJobResult } from '../../transfer/job'
 import type { ReceiveStore } from '../store/database'
 import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type StoredTaskFileSummary, type TaskTargetRecord } from '../store/types'
 import { singleFileZipBytes } from '../zip/policy'
+import { directoryPickerProfile } from './directory-picker'
 import {
   browserHandoffProfile,
   singleFileArchive,
@@ -41,6 +42,8 @@ export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSuppor
 export interface BrowserOutputCapabilities extends FileDownloadPolicy {
   readonly indexedDb: boolean
   readonly fsa: boolean
+  /** Ranking is independent of eligibility. A host may expose a picker it cannot present. */
+  readonly preferredTreeFormat?: 'directory-tree' | 'zip-archive'
 }
 
 export interface OutputSessionHandle {
@@ -86,10 +89,6 @@ export function stoppedShareLifecycle(
   })
 }
 
-export interface PreparedFSAPicker {
-  readonly picked: Promise<FileSystemDirectoryHandle>
-}
-
 /** Restricted browser contexts (e.g. private iframes) throw SecurityError on the `indexedDB` getter itself. */
 export function safeIndexedDB(windowPort: BrowserOutputWindow): IDBFactory | undefined {
   try {
@@ -112,6 +111,7 @@ export async function probeBrowserOutputCapabilities(
   const base = Object.freeze({
     indexedDb, fsa, portable, opfs: false, availableStorageBytes: null,
     ...browserHandoffProfile(navigator?.userAgent),
+    ...directoryPickerProfile(navigator?.userAgent),
   })
   if (!indexedDb || !portable) return base
   const storage = navigator?.storage
@@ -262,14 +262,15 @@ function planTreeOffers(
   })
 
   const choices: ArtifactRoute[] = []
-  if (caps.fsa) {
-    choices.push(makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes))
-  }
-
   const zip = selectTreeZipChoice(shape, caps, zipArtifact)
   if (zip !== null) choices.push(zip)
   if (shouldOfferQuickPortableZip(shape, caps, zip)) {
     choices.push(makeChoice('portable:zip', 'portable', zipArtifact, shape.knownBytes))
+  }
+  if (caps.fsa) {
+    const folder = makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes)
+    if (caps.preferredTreeFormat === 'zip-archive') choices.push(folder)
+    else choices.unshift(folder)
   }
 
   if (choices.length === 0) {

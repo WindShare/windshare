@@ -24,7 +24,7 @@ import type {
 export class SaveUnavailableError extends Error {
   readonly reason: SaveUnavailableReason
 
-  constructor(reason: SaveUnavailableReason, message = `Single-file save unavailable: ${reason}`) {
+  constructor(reason: SaveUnavailableReason, message = `Save unavailable: ${reason}`) {
     super(message)
     this.name = 'SaveUnavailableError'
     this.reason = reason

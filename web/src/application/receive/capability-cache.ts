@@ -6,6 +6,7 @@ import {
   type BrowserOutputWindow,
 } from '../../output/backends/contract'
 import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
+import type { DirectoryPickerResult } from '../../output/backends/directory-picker'
 import { classifyNativeError } from '../../transfer/fault'
 import type { BrowserCapabilitiesState } from './contracts'
 
@@ -84,6 +85,16 @@ export class BrowserCapabilityCache {
     void this.ensure().catch((error: unknown) => {
       if (!this.#isDisposed()) onError?.(error)
     })
+  }
+
+  /** The owner publishes the new recommendation together with the end of the picker activation. */
+  recordDirectoryPicker(result: DirectoryPickerResult): void {
+    const caps = this.#value
+    if (this.#isDisposed() || !caps?.fsa) return
+    if (result.kind === 'rejected' && result.reason !== 'immediate-abort' && result.reason !== 'unavailable') return
+    const preferredTreeFormat = result.kind === 'selected' ? 'directory-tree' : 'zip-archive'
+    if (preferredTreeFormat === (caps.preferredTreeFormat ?? 'directory-tree')) return
+    this.#value = Object.freeze({ ...caps, preferredTreeFormat })
   }
 
   /**

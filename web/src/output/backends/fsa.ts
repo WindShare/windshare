@@ -31,7 +31,6 @@ import {
   loadLockedReopenableTask,
   mergeSourceOmittedEntries,
   restoreReopenedTaskRecord,
-  type BrowserOutputWindow,
   type OutputSessionHandle,
   type StartBackendTaskInput,
 } from './contract'
@@ -54,19 +53,6 @@ import {
 type FSATaskRecord = ReceiveTaskRecord & { readonly target: FSATargetRecord }
 
 const FSA_MAX_CONCURRENT_FILES = 4
-
-/**
- * Starts the OS directory picker synchronously inside the user's click handler.
- * Never await anything before calling this function.
- */
-export function startFSADirectoryPicker(
-  windowPort: BrowserOutputWindow,
-): Promise<FileSystemDirectoryHandle> {
-  if (typeof windowPort.showDirectoryPicker !== 'function') {
-    throw new DOMException('Folder picker is unavailable in this browser', 'NotSupportedError')
-  }
-  return windowPort.showDirectoryPicker({ mode: 'readwrite' })
-}
 
 export async function openNewFSASession(input: Readonly<{
   task: StartBackendTaskInput

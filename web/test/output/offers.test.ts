@@ -118,6 +118,24 @@ describe('artifact offer planning', () => {
         { choiceId: 'portable:zip', resumeSupport: 'none' },
       ])
     }
+
+    const preferZip = planArtifactOffers({
+      epoch: 2n,
+      selectionKey: 'k5',
+      shape,
+      capabilities: {
+        indexedDb: true, fsa: true, opfs: true, portable: true, availableStorageBytes: 1_000_000n,
+        preferredTreeFormat: 'zip-archive',
+      },
+    })
+    expect(preferZip).toMatchObject({
+      kind: 'ready',
+      primary: { choiceId: 'opfs:zip', recommended: true },
+      alternatives: [
+        { choiceId: 'portable:zip', recommended: false },
+        { choiceId: 'fsa:tree', recommended: false },
+      ],
+    })
   })
 
   it('applies the portable cap to knownBytes even when tree discovery is incomplete', () => {

@@ -15,7 +15,9 @@ import {
   type BrowserOutputWindow,
   type OutputSessionHandle,
 } from '../../output/backends/contract'
-import { startFSADirectoryPicker } from '../../output/backends/fsa'
+import {
+  startDirectoryPicker, type DirectoryPickerRejection, type DirectoryPickerResult,
+} from '../../output/backends/directory-picker'
 import type { OPFSEnvironment } from '../../output/backends/opfs'
 import { handoffLocalPortableBlob, persistPortableHistory } from '../../output/backends/portable'
 import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
@@ -67,6 +69,7 @@ import { newDownloadTask, openNewOutputSession, reconcileOpfsOpenFailure } from 
 import { ReceiveSessionRunner, type SessionRunCallbacks } from './session-runner'
 import {
   ReceiveBlockedError,
+  SaveUnavailableError,
   startSingleFileDownloadFlow,
   type SingleFileDownloadOptions,
   type SingleFileLaunchContext,
@@ -111,6 +114,7 @@ export class ReceiveCoordinator {
   readonly #retainedActions: RetainedTaskActions
   readonly #singleFileContext: SingleFileLaunchContext
   #offerEpoch = 0n
+  #pickerAttempt = 0
   #offerAbort: AbortController | undefined
   #offers: ArtifactOffers | null = null
   #lastShape: SelectionShape | null = null
@@ -534,16 +538,17 @@ export class ReceiveCoordinator {
     if (token === null) {
       return Object.freeze({ kind: 'failed', error: new Error('Another receive operation is already active') })
     }
-    let pickedFolder: Promise<FileSystemDirectoryHandle> | undefined
+    let pickedFolder: Promise<DirectoryPickerResult> | undefined
     if (kind === 'waiting-picker') {
-      try {
-        pickedFolder = startFSADirectoryPicker(this.#options.windowPort)
-      } catch (error) {
-        if (this.#execution.releaseTransferIfOwned(token) && reportSyncPickerError) {
-          this.#reportError(error)
-        }
-        return Object.freeze({ kind: 'failed', error })
+      const picker = startDirectoryPicker(
+        this.#options.windowPort, request.choice.choiceId, ++this.#pickerAttempt, this.#options.outputTrace,
+      )
+      if (picker.kind === 'rejected') {
+        const error = this.#releaseRejectedPicker(token, picker, request)
+        if (reportSyncPickerError && error !== undefined) this.#reportError(error)
+        return Object.freeze({ kind: 'failed', error: error ?? picker.error })
       }
+      pickedFolder = picker.result
     }
     this.#publish()
     void this.#executeNewDownload(request, token, pickedFolder, callbacks)
@@ -586,22 +591,35 @@ export class ReceiveCoordinator {
     this.#publish()
   }
 
+  #releaseRejectedPicker(token: symbol, result: DirectoryPickerRejection, request: DownloadLaunchRequest): unknown {
+    if (!this.#execution.releaseTransferIfOwned(token)) return
+    this.#capabilities.recordDirectoryPicker(result)
+    this.#publishWithCurrentOffers()
+    if (result.reason === 'abort') return
+    if (request.shape.kind === 'tree' && result.reason !== 'other') {
+      return new SaveUnavailableError('folder-picker-unavailable')
+    }
+    return result.reason === 'immediate-abort' ? undefined : result.error
+  }
+
   async #executeNewDownload(
     request: DownloadLaunchRequest,
     token: symbol,
-    pickedFolder: Promise<FileSystemDirectoryHandle> | undefined,
+    pickedFolder: Promise<DirectoryPickerResult> | undefined,
     callbacks: SessionRunCallbacks | undefined,
   ): Promise<void> {
     let parentHandle: FileSystemDirectoryHandle | undefined
     if (pickedFolder !== undefined) {
-      try {
-        parentHandle = await pickedFolder
-      } catch (error) {
-        this.#releaseFailedOpen(token, isAbortError(error) ? undefined : error, callbacks?.onAsyncError)
+      const result = await pickedFolder
+      if (result.kind === 'rejected') {
+        const error = this.#releaseRejectedPicker(token, result, request)
+        if (error !== undefined) this.#dispatchAsyncError(error, callbacks?.onAsyncError)
         return
       }
       if (!this.#execution.transitionToOpening(token)) return
-      this.#publish()
+      parentHandle = result.handle
+      this.#capabilities.recordDirectoryPicker(result)
+      this.#publishWithCurrentOffers()
     }
     await this.#storage.run(access => this.#openDownload(access, request, token, parentHandle, callbacks))
   }
