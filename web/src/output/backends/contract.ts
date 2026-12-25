@@ -12,7 +12,7 @@ import type { SettledTransferJobResult } from '../../transfer/job'
 import type { ReceiveStore } from '../store/database'
 import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type StoredTaskFileSummary, type TaskTargetRecord } from '../store/types'
 import { singleFileZipBytes } from '../zip/policy'
-import type { DirectoryPickerWindow } from './directory-picker'
+import { hasUnverifiedDirectoryPicker, type DirectoryPickerWindow } from './directory-picker'
 import {
   browserHandoffProfile,
   singleFileArchive,
@@ -28,13 +28,6 @@ export const SMALL_FILE_PORTABLE_THRESHOLD_BYTES = 16n * MEBIBYTE
 export const PORTABLE_MAX_BYTES = 64n * MEBIBYTE
 /** Shared diagnostic detail when single-file settlement sees `completed` without any committed file. */
 export const MISSING_COMMITTED_FILE_MESSAGE = 'Missing committed browser file'
-
-const ANDROID_WEBVIEW = /\bAndroid\b.*(?:;\s*wv\b|\bVia\/)/i
-
-export function hasUnverifiedDirectoryPicker(userAgent = ''): boolean {
-  // Android WebView delegates folder selection to the host app, which often aborts without showing a dialog.
-  return ANDROID_WEBVIEW.test(userAgent)
-}
 
 export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSupportRuntime, DirectoryPickerWindow {
   readonly indexedDB?: IDBFactory

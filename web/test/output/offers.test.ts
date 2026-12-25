@@ -157,6 +157,8 @@ describe('artifact offer planning', () => {
 
   it('probes directoryPicker across unavailable, unverified, and available hosts', async () => {
     const webViewUa = 'Mozilla/5.0 (Linux; Android 10; K; wv) Version/4.0 Chrome/150.0 Mobile Safari/537.36'
+    const viaUa = 'Mozilla/5.0 (Linux; Android 10; K) Chrome/150.0 Mobile Safari/537.36 Via/7.0'
+    const androidChromeUa = 'Mozilla/5.0 (Linux; Android 10; K) Chrome/150.0 Mobile Safari/537.36'
     const desktopUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/150.0.0.0 Safari/537.36'
     const showDirectoryPicker = async () => ({ kind: 'directory' }) as FileSystemDirectoryHandle
     const baseWindow = {
@@ -179,6 +181,20 @@ describe('artifact offer planning', () => {
       showDirectoryPicker,
     })
     expect(webViewWithPicker.directoryPicker).toBe('unverified')
+
+    const viaWithPicker = await probeBrowserOutputCapabilities({
+      ...baseWindow,
+      navigator: { userAgent: viaUa },
+      showDirectoryPicker,
+    })
+    expect(viaWithPicker.directoryPicker).toBe('unverified')
+
+    const androidChromeWithPicker = await probeBrowserOutputCapabilities({
+      ...baseWindow,
+      navigator: { userAgent: androidChromeUa },
+      showDirectoryPicker,
+    })
+    expect(androidChromeWithPicker.directoryPicker).toBe('available')
 
     const desktopWithPicker = await probeBrowserOutputCapabilities({
       ...baseWindow,

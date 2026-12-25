@@ -8,6 +8,13 @@ export interface DirectoryPickerWindow {
 // Sub-human abort latency flags host-rejected pickers on unverified hosts without inferring consent to download.
 export const IMMEDIATE_PICKER_ABORT_MS = 100
 
+const ANDROID_WEBVIEW = /\bAndroid\b.*(?:;\s*wv\b|\bVia\/)/i
+
+export function hasUnverifiedDirectoryPicker(userAgent = ''): boolean {
+  // Android WebView delegates folder selection to the host app, which often aborts without showing a dialog.
+  return ANDROID_WEBVIEW.test(userAgent)
+}
+
 export type DirectoryPickerRejectionReason = 'abort' | 'immediate-abort' | 'unsupported' | 'other'
 
 export interface DirectoryPickerRejection {
