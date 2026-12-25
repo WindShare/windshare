@@ -118,9 +118,9 @@ export type ReceiverFailure =
   | Readonly<{ kind: 'save-unavailable'; reason: SaveUnavailableReason; trigger?: SaveUnavailableTrigger }>
   | Readonly<{
       kind: 'save-alternative'
+      attemptId: string
       reason: SaveAlternativeReason
       choice: import('../output/model').ArtifactChoice
-      retry: () => void
     }>
   | Readonly<{ kind: 'source-changed'; scope: SourceChangeScope }>
   | Readonly<{ kind: 'replacement-not-found'; path: string }>

@@ -16,6 +16,22 @@ type PreviewModalError =
   | Readonly<{ kind: 'file'; fileId: string; failure: ReceiverFailure }>
   | Readonly<{ kind: 'task'; failure: ReceiverFailure }>
 
+function visiblePreviewModalError(
+  modalError: PreviewModalError | null,
+  fileId: string,
+  pendingSaveAlternativeId: string | null,
+): ReceiverFailure | null {
+  if (modalError === null) return null
+  if (modalError.kind === 'task') return modalError.failure
+  if (modalError.fileId !== fileId) return null
+  const { failure } = modalError
+  if (typeof failure !== 'string' && failure.kind === 'save-alternative' &&
+      failure.attemptId !== pendingSaveAlternativeId) {
+    return null
+  }
+  return failure
+}
+
 /**
  * Owns ephemeral preview-modal feedback (`startedFeedback` and `modalError`) so
  * external preview closure and share switches unmount and reset it automatically,
@@ -26,6 +42,7 @@ function PreviewModal({
   preview,
   rows,
   downloadReadiness,
+  pendingSaveAlternativeId,
   returnFocus,
   previewActions,
 }: {
@@ -33,6 +50,7 @@ function PreviewModal({
   readonly preview: ActivePreviewSnapshot
   readonly rows: readonly BrowseRow[]
   readonly downloadReadiness: SingleFileDownloadReadiness
+  readonly pendingSaveAlternativeId: string | null
   readonly returnFocus: RefObject<HTMLButtonElement | null>
   readonly previewActions: PreviewActions
 }) {
@@ -91,11 +109,10 @@ function PreviewModal({
   const state = preview.state === 'image'
     ? { downloading: false, disabledReason: null }
     : singleFileDownloadState(fileId, downloadReadiness)
-  const setModalFileFailure = (failure: ReceiverFailure) => {
-    const next = typeof failure !== 'string' && failure.kind === 'save-alternative'
-      ? Object.freeze({ ...failure, retry: () => { setModalError(null); failure.retry() } })
-      : failure
-    setModalError({ kind: 'file', fileId, failure: next })
+
+  const handleRetryAlternative = (attemptId: string) => {
+    setModalError(previous => (previous?.kind === 'file' ? null : previous))
+    controller.retrySaveAlternative(attemptId)
   }
 
   const previewDownload: PreviewDownloadControl = {
@@ -107,21 +124,19 @@ function PreviewModal({
       const result = controller.downloadPreviewedFile({
         onAsyncFailure: failure => {
           if (!mountedRef.current) return false
-          setModalFileFailure(failure)
+          setModalError({ kind: 'file', fileId, failure })
           return true
         },
       })
       if (result.kind === 'saved-image') {
         showStartedFeedback(fileId)
       } else if (result.kind === 'failed') {
-        setModalFileFailure(result.failure)
+        setModalError({ kind: 'file', fileId, failure: result.failure })
       }
     },
   }
 
-  const activeModalError = modalError !== null && (modalError.kind === 'task' || modalError.fileId === fileId)
-    ? modalError.failure
-    : null
+  const activeModalError = visiblePreviewModalError(modalError, fileId, pendingSaveAlternativeId)
 
   return <DetailSheet title={preview.name} onClose={previewActions.close} returnFocus={returnFocus} className="preview-sheet">
     <MediaPreview
@@ -130,6 +145,7 @@ function PreviewModal({
       {...(navigation === undefined ? {} : { navigation })}
       download={previewDownload}
       downloadError={activeModalError}
+      onRetryAlternative={handleRetryAlternative}
       statusStrip={<PreviewTaskStrip
         controller={controller}
         onActionFailure={handleTaskActionFailure}
@@ -200,6 +216,7 @@ export function ReceiverBrowsing({ controller }: { readonly controller: Receiver
         preview={preview}
         rows={snapshot.rows}
         downloadReadiness={downloadReadiness}
+        pendingSaveAlternativeId={snapshot.pendingSaveAlternativeId}
         returnFocus={invoker}
         previewActions={previewActions}
       />}

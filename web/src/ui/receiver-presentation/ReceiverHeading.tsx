@@ -45,7 +45,14 @@ export function ReceiverHeading({ controller, actions, onOpenDetails }: {
       {actions}
     </div>
     {replacementNotice !== null && <p className="share-status-notice" role="status">{replacementNotice}</p>}
-    {snapshot.error !== null && <div className="share-error" role="alert"><FailureNotice failure={snapshot.error} context="action" /><DiagnosticsEntry label={t.exportDiagnostics} /></div>}
+    {snapshot.error !== null && <div className="share-error" role="alert">
+      <FailureNotice
+        failure={snapshot.error}
+        context="action"
+        onRetryAlternative={attemptId => { controller.retrySaveAlternative(attemptId) }}
+      />
+      <DiagnosticsEntry label={t.exportDiagnostics} />
+    </div>}
     {snapshot.connection.kind === 'reconnecting' && <ConnectionRecovery activity={snapshot.connection.activity} retry={() => controller.requestReconnect()} />}
   </>
 }

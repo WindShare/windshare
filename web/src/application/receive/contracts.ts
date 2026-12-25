@@ -117,6 +117,7 @@ export interface ReceiveRuntimeSnapshot {
   readonly capabilitiesState: BrowserCapabilitiesState
   readonly shortcutArchive: ((name: string, fileBytes: bigint) => SingleFileArchiveOffer | null) | null
   readonly activation: ActiveActivationSnapshot | null
+  readonly pendingSaveAlternativeId: string | null
   readonly activeTaskId: string | null
   readonly activeSingleFileId: string | null
   readonly activeSelectionKey: string | null

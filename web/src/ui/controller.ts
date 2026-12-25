@@ -67,6 +67,7 @@ export class ReceiverController {
   readonly #unsubscribePreferences: (() => void) | undefined
   readonly #operationTransitions: ReceiveOperationTransitions
   readonly #draftScope = new SelectionDraftScope()
+  #saveAlternativeScope: Readonly<{ attemptId: string; scope: 'share' | 'preview' }> | null = null
   #snapshot: ReceiverSnapshot
   #transitionBase: ReceiverSnapshot | undefined
   #joined: JoinedBrowserShare | undefined
@@ -346,7 +347,7 @@ export class ReceiverController {
       display: Object.freeze({ objectLabel: entry.name, createdAtMilliseconds: Date.now() }),
     })
     const failure = outcomeFailure(outcome, error => this.#publicError(error))
-    if (failure !== null) this.#publish({ ...this.#snapshot, error: this.#wrapAlternativeRetry(failure, 'share') })
+    if (failure !== null) this.#publish({ ...this.#snapshot, error: this.#recordAlternativeScope(failure, 'share') })
     return outcome
   }
 
@@ -389,11 +390,11 @@ export class ReceiverController {
       onAsyncError: error => {
         if (this.#disposed) return
         const current = this.#snapshot.preview
-        const handled =
+        const canHandle =
           current.state !== 'idle' &&
           current.fileId === fileId &&
-          callbacks?.onAsyncFailure !== undefined &&
-          callbacks.onAsyncFailure(this.#mapFailure(error, 'preview'))
+          callbacks?.onAsyncFailure !== undefined
+        const handled = canHandle && callbacks.onAsyncFailure(this.#mapFailure(error, 'preview'))
         if (!handled) {
           this.#publishActionError(error)
         }
@@ -401,8 +402,36 @@ export class ReceiverController {
     })
     const result = previewDownloadResultFromOutcome(outcome, error => this.#publicError(error))
     return result.kind === 'failed'
-      ? Object.freeze({ kind: 'failed', failure: this.#wrapAlternativeRetry(result.failure, 'preview') })
+      ? Object.freeze({ kind: 'failed', failure: this.#recordAlternativeScope(result.failure, 'preview') })
       : result
+  }
+
+  retrySaveAlternative(attemptId: string): boolean {
+    if (this.#disposed) return false
+    const currentError = this.#snapshot.error
+    const matchesShareError =
+      typeof currentError === 'object' &&
+      currentError?.kind === 'save-alternative' &&
+      currentError.attemptId === attemptId
+    if (!this.#receive.hasPendingSaveAlternative(attemptId)) {
+      if (matchesShareError) this.#publish({ ...this.#snapshot, error: null })
+      return false
+    }
+    let scope: 'share' | 'preview' = matchesShareError ? 'share' : 'preview'
+    if (this.#saveAlternativeScope?.attemptId === attemptId) {
+      scope = this.#saveAlternativeScope.scope
+    }
+    this.#saveAlternativeScope = null
+    this.recordExperienceIntent('retry-save-alternative')
+    // Clear the current banner synchronously before launching so a synchronous picker
+    // cancellation matches async cancellation instead of leaving the stale prompt visible.
+    if (matchesShareError) this.#publish({ ...this.#snapshot, error: null })
+    if (this.#receive.startBlockedReason() === null) {
+      this.#operationTransitions.cancelPendingReplacement()
+      this.#clearReplacementSelectedStatus()
+      if (scope === 'share') this.#previews.yieldToReceiving()
+    }
+    return this.#receive.retrySaveAlternative(attemptId)
   }
 
   cancelPreparing(): void {
@@ -472,6 +501,7 @@ export class ReceiverController {
   async dispose(): Promise<void> {
     if (this.#disposed) return
     this.#disposed = true
+    this.#saveAlternativeScope = null
     const closingJoins = this.#joins.dispose()
     this.#capabilityLifecycle.clear()
     this.#operationTransitions.cancelPendingReplacement()
@@ -570,23 +600,14 @@ export class ReceiverController {
   }
 
   #mapFailure(error: unknown, scope: 'share' | 'preview'): ReceiverFailure {
-    return this.#wrapAlternativeRetry(mapReceiverFailure(error, err => this.#publicError(err)), scope)
+    return this.#recordAlternativeScope(mapReceiverFailure(error, err => this.#publicError(err)), scope)
   }
 
-  #wrapAlternativeRetry(failure: ReceiverFailure, scope: 'share' | 'preview'): ReceiverFailure {
-    if (typeof failure === 'string' || failure.kind !== 'save-alternative') return failure
-    return Object.freeze({
-      ...failure,
-      retry: () => {
-        this.recordExperienceIntent('retry-save-alternative')
-        if (this.#receive.startBlockedReason() === null) {
-          this.#operationTransitions.cancelPendingReplacement()
-          this.#clearReplacementSelectedStatus()
-          if (scope === 'share') this.#previews.yieldToReceiving()
-        }
-        failure.retry()
-      },
-    })
+  #recordAlternativeScope(failure: ReceiverFailure, scope: 'share' | 'preview'): ReceiverFailure {
+    if (typeof failure !== 'string' && failure.kind === 'save-alternative') {
+      this.#saveAlternativeScope = Object.freeze({ attemptId: failure.attemptId, scope })
+    }
+    return failure
   }
 
   #publicError(error: unknown): string { return this.#capabilityLifecycle.publicError(error) }
@@ -599,6 +620,7 @@ export class ReceiverController {
       typeof snapshot.error === 'object' &&
       snapshot.error?.kind === 'save-alternative' &&
       (
+        runtime.pendingSaveAlternativeId !== snapshot.error.attemptId ||
         runtime.activation !== null ||
         runtime.activeTaskId !== null ||
         runtime.retained.pending !== null ||

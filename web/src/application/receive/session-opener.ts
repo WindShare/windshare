@@ -1,23 +1,18 @@
-import type { ArtifactChoice, SaveBackendKind } from '../../output/model'
-import {
-  planArtifactOffers,
-  type BrowserOutputCapabilities,
-  type BrowserOutputWindow,
-  type OutputSessionHandle,
-  type StartBackendTaskInput,
+import type { SaveBackendKind } from '../../output/model'
+import type {
+  BrowserOutputWindow,
+  OutputSessionHandle,
+  StartBackendTaskInput,
 } from '../../output/backends/contract'
-import type { DirectoryPickerRejection } from '../../output/backends/directory-picker'
 import { openNewFSASession } from '../../output/backends/fsa'
 import { browserOPFSEnvironment, openNewOPFSSession, type OPFSEnvironment } from '../../output/backends/opfs'
 import { openPortableSession } from '../../output/backends/portable'
 import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
-import { NativeOutputInitializationError } from '../../output/native-object/errors'
-import { classifyNativeError, isQuotaExceededError, type NativeErrorClass } from '../../transfer/fault'
+import { classifyNativeError } from '../../transfer/fault'
 import { createTaskId, selectionForResume } from '../../transfer/selection'
 import { initialReceiveState } from '../../transfer/state'
-import type { DownloadLaunchRequest, SaveAlternativeReason } from './contracts'
+import type { DownloadLaunchRequest } from './contracts'
 import type { ReceiveStoreAccess } from './receive-storage'
-import { SaveUnavailableError } from './single-file'
 
 export function newDownloadTask(request: DownloadLaunchRequest): StartBackendTaskInput {
   const { joined, choice, spec, selection, key } = request
@@ -85,139 +80,6 @@ export async function openNewOutputSession(input: OpenNewOutputSessionInput): Pr
     windowPort: input.windowPort,
     ...(diagnostics === undefined ? {} : { diagnostics }),
   })
-}
-
-export interface OpfsOpenFailureCapabilities {
-  readonly value: BrowserOutputCapabilities | undefined
-  refreshStorageEstimate(): Promise<void>
-  markOpfsUnsupported(): void
-}
-
-export interface DirectoryPickerFailureCapabilities {
-  readonly value: BrowserOutputCapabilities | undefined
-  markDirectoryPickerUnavailable(errorClass?: NativeErrorClass): boolean
-}
-
-export class SaveAlternativeError extends Error {
-  readonly reason: SaveAlternativeReason
-  readonly choice: ArtifactChoice
-  readonly retry: () => void
-
-  constructor(
-    reason: SaveAlternativeReason,
-    choice: ArtifactChoice,
-    retry: () => void,
-    cause?: unknown,
-  ) {
-    super(
-      reason === 'folder-picker-unavailable'
-        ? 'Folder picker is unavailable for this download'
-        : 'Insufficient browser storage for resumable download',
-      cause === undefined ? undefined : { cause },
-    )
-    this.name = 'SaveAlternativeError'
-    this.reason = reason
-    this.choice = choice
-    this.retry = retry
-  }
-}
-
-export interface DirectoryPickerReconciliation {
-  readonly error: unknown
-  readonly capabilitiesChanged: boolean
-}
-
-/**
- * Reconciles a rejected directory picker attempt without silently starting another format:
- * - Cancellation (`abort`, or `immediate-abort` on standard/verified hosts) clears activation
- *   with no error or capability change so desktop sessions never receive false picker alerts.
- * - Permission denials (`NotAllowedError`), `SecurityError`, and unexpected faults (`other`)
- *   preserve their native error semantics without demoting direct folder saving.
- * - Deterministic host incapability (`unsupported`, or `immediate-abort` on a host with an
- *   unverified directory picker) disables cached FSA support and surfaces either a one-click
- *   non-FSA alternative or the resulting `SaveUnavailableError` annotated with picker context.
- */
-export function reconcileDirectoryPickerRejection(
-  rejection: DirectoryPickerRejection,
-  capabilities: DirectoryPickerFailureCapabilities,
-  request: Pick<DownloadLaunchRequest, 'shape' | 'key'>,
-  retry: (choice: ArtifactChoice) => void,
-): DirectoryPickerReconciliation {
-  if (rejection.reason === 'abort') return Object.freeze({ error: undefined, capabilitiesChanged: false })
-  if (rejection.reason === 'other') return Object.freeze({ error: rejection.error, capabilitiesChanged: false })
-  if (rejection.reason === 'immediate-abort' && capabilities.value?.directoryPicker !== 'unverified') {
-    return Object.freeze({ error: undefined, capabilitiesChanged: false })
-  }
-
-  const capabilitiesChanged = capabilities.markDirectoryPickerUnavailable(classifyNativeError(rejection.error))
-
-  const caps = capabilities.value
-  if (caps === undefined) {
-    return Object.freeze({ error: rejection.error, capabilitiesChanged })
-  }
-
-  const offers = planArtifactOffers({
-    epoch: 0n,
-    selectionKey: request.key,
-    shape: request.shape,
-    capabilities: { ...caps, directoryPicker: 'unavailable' },
-  })
-  if (offers.kind === 'ready') {
-    return Object.freeze({
-      error: new SaveAlternativeError(
-        'folder-picker-unavailable',
-        offers.primary,
-        () => retry(offers.primary),
-        rejection.error,
-      ),
-      capabilitiesChanged,
-    })
-  }
-  if (offers.kind === 'unavailable') {
-    return Object.freeze({
-      error: new SaveUnavailableError(offers.reason, { trigger: 'folder-picker-unavailable' }),
-      capabilitiesChanged,
-    })
-  }
-  return Object.freeze({ error: undefined, capabilitiesChanged })
-}
-
-/**
- * Reconciles cached OPFS capabilities after a zero-write `openNewOutputSession` failure:
- * - Quota failures refresh estimates without disabling OPFS for other downloads.
- * - Deterministic `NotSupportedError` clears cached OPFS support without silently switching
- *   backends, surfacing `SaveUnavailableError` only when no browser destination remains.
- * - Transient or ambiguous failures (`dom_unknown`, locks, aborts) leave capabilities intact.
- */
-export function reconcileOpfsOpenFailure(
-  error: unknown,
-  capabilities: OpfsOpenFailureCapabilities,
-  request: Pick<DownloadLaunchRequest, 'shape' | 'key' | 'choice'>,
-  retry: (choice: ArtifactChoice) => void,
-): unknown {
-  if (isQuotaExceededError(error)) {
-    void capabilities.refreshStorageEstimate()
-    const caps = capabilities.value
-    if (caps === undefined) return error
-    // An estimate can stay stale. Exclude OPFS only for this retry and prefer the user's chosen format.
-    const offers = planArtifactOffers({
-      epoch: 0n, selectionKey: request.key, shape: request.shape, capabilities: { ...caps, opfs: false },
-    })
-    if (offers.kind !== 'ready') return error
-    const choice = [offers.primary, ...offers.alternatives].find(
-      candidate => candidate.artifactKind === request.choice.artifactKind,
-    ) ?? offers.primary
-    return new SaveAlternativeError('resumable-storage-full', choice, () => retry(choice), error)
-  }
-  if (error instanceof NativeOutputInitializationError && classifyNativeError(error) === 'not_supported') {
-    capabilities.markOpfsUnsupported()
-    const caps = capabilities.value
-    if (caps === undefined) return error
-    // The active shortcut can differ from the current draft. Replan its source, not the failed ZIP's byte count.
-    const offers = planArtifactOffers({ epoch: 0n, selectionKey: request.key, shape: request.shape, capabilities: caps })
-    if (offers.kind === 'unavailable') return new SaveUnavailableError(offers.reason)
-  }
-  return error
 }
 
 export async function closeOutputSession(session: OutputSessionHandle, trace: OutputTraceSource | undefined): Promise<void> {

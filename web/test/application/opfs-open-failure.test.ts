@@ -318,7 +318,7 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
           assert(typeof failure !== 'string' && failure.kind === 'save-alternative')
           expect(failure.reason).toBe('resumable-storage-full')
           expect(failure.choice.choiceId).toBe('portable:zip')
-          failure.retry()
+          expect(coordinator.retrySaveAlternative(failure.attemptId)).toBe(true)
         } else {
           expect(reported).toBe(openError)
           expect(coordinator.startDownload('portable:zip')).toBe(true)

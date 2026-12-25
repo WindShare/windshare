@@ -1,19 +1,19 @@
 import type { CatalogEntry } from '../../catalog/records'
 import type { FrozenSelectionPolicy } from '../../catalog/selection'
 import type {
-  ArtifactChoice, ArtifactOffers, ReceiveOperationDisplay, RestorePlatform,
-  SafeNameRestoreExportResult, SafeNameRestorePlan, SafeNameRestorePrepared,
+  ArtifactOffers,
+  ReceiveOperationDisplay,
+  RestorePlatform,
+  SafeNameRestoreExportResult,
+  SafeNameRestorePlan,
+  SafeNameRestorePrepared,
 } from '../../output/model'
 import { ORIGINAL_FILE_MEDIA_TYPE, triggerBrowserDownload } from '../../output/backends/browser-handoff'
 import {
   planArtifactOffers,
   safeIndexedDB,
   type BrowserOutputWindow,
-  type OutputSessionHandle,
 } from '../../output/backends/contract'
-import {
-  startDirectoryPicker, type DirectoryPickerRejection, type DirectoryPickerResult,
-} from '../../output/backends/directory-picker'
 import type { OPFSEnvironment } from '../../output/backends/opfs'
 import { handoffLocalPortableBlob, persistPortableHistory } from '../../output/backends/portable'
 import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
@@ -27,9 +27,7 @@ import type { ReceiverConnectionSnapshot } from '../../receiver/connection-state
 import type { SelectionShape } from '../../transfer/discovery'
 import { classifyNativeError, isAbortError } from '../../transfer/fault'
 import {
-  artifactRootPath,
   createTaskId,
-  discoveryPathHintsForArtifact,
   policyFromSelectionSpec,
   selectionKey,
   selectionSpecFromPolicy,
@@ -48,7 +46,6 @@ import {
 } from './admission'
 import { BrowserCapabilityCache } from './capability-cache'
 import type {
-  DownloadLaunchRequest,
   ReceiveAction,
   ReceiveAdmission,
   ReceiveBlockReason,
@@ -57,16 +54,13 @@ import type {
   SingleFileDownloadOutcome,
   TerminalConnectionBlock,
 } from './contracts'
+import { DownloadLauncher } from './download-launcher'
 import { ExecutionState, WorkspaceTask, type RetainedLocalCommand } from './execution-state'
-import { ReceiveStorage, type ReceiveStoreAccess } from './receive-storage'
+import { ReceiveStorage } from './receive-storage'
 import { RetainedTaskActions, type RetainedActionCallbacks } from './retained-actions'
 import { RetainedTaskInventory } from './retained-inventory'
-import {
-  newDownloadTask, openNewOutputSession, reconcileDirectoryPickerRejection, reconcileOpfsOpenFailure,
-} from './session-opener'
 import { ReceiveSessionRunner, type SessionRunCallbacks } from './session-runner'
 import {
-  ReceiveBlockedError,
   startSingleFileDownloadFlow,
   type SingleFileDownloadOptions,
   type SingleFileLaunchContext,
@@ -110,9 +104,9 @@ export class ReceiveCoordinator {
   readonly #inventory: RetainedTaskInventory
   readonly #sessions: ReceiveSessionRunner
   readonly #retainedActions: RetainedTaskActions
+  readonly #launcher: DownloadLauncher
   readonly #singleFileContext: SingleFileLaunchContext
   #offerEpoch = 0n
-  #pickerAttempt = 0
   #offerAbort: AbortController | undefined
   #offers: ArtifactOffers | null = null
   #lastShape: SelectionShape | null = null
@@ -178,6 +172,24 @@ export class ReceiveCoordinator {
       closeUnactivated: session => this.#sessions.closeUnactivated(session),
       runSession: input => this.#sessions.run(input),
       refreshStorageEstimate: () => { void this.#capabilities.refreshStorageEstimate() },
+      dispatchAsyncError: (error, custom) => this.#dispatchAsyncError(error, custom),
+    })
+    this.#launcher = new DownloadLauncher({
+      windowPort: options.windowPort,
+      capabilities: this.#capabilities,
+      storage: this.#storage,
+      execution: this.#execution,
+      sessions: this.#sessions,
+      signal: this.#lifetimeAbort.signal,
+      ...(options.opfsEnv === undefined ? {} : { opfsEnv: options.opfsEnv }),
+      ...(options.outputTrace === undefined ? {} : { outputTrace: options.outputTrace }),
+      ...(options.pickerClock === undefined ? {} : { pickerClock: options.pickerClock }),
+      currentJoinedShare: options.currentJoinedShare,
+      connectionBlock: () => this.#connectionBlock,
+      startBlockedReason: () => this.startBlockedReason(),
+      isDisposed: () => this.#disposed,
+      publish: () => this.#publish(),
+      reportError: error => this.#reportError(error),
       dispatchAsyncError: (error, custom) => this.#dispatchAsyncError(error, custom),
     })
     this.#singleFileContext = this.#createSingleFileContext()
@@ -300,6 +312,10 @@ export class ReceiveCoordinator {
       frozen,
     )
     const key = selectionKey(spec)
+    const previousSelectionKey = this.#offers?.selectionKey ?? null
+    if (previousSelectionKey !== null && previousSelectionKey !== key) {
+      this.#launcher.clearPendingAlternative()
+    }
     this.#selectionSpec = spec
     this.#selectionPolicy = frozen
     this.#lastShape = null
@@ -397,6 +413,7 @@ export class ReceiveCoordinator {
       this.#reportError(error)
       return false
     }
+    this.#launcher.clearPendingAlternative()
     this.#workspace.completeSettled(record)
     this.#inventory.upsertRecord(record)
     this.#publish()
@@ -411,12 +428,21 @@ export class ReceiveCoordinator {
     const resolved = this.#resolveReadyChoice(choiceId, 'remote')
     if (resolved === undefined) return false
     const selection = this.#selectionPolicy ?? policyFromSelectionSpec(resolved.spec)
-    const launched = this.#launchChoice(
+    const launched = this.#launcher.launch(
       { ...resolved, selection, display },
       undefined,
       true,
     )
     return launched.kind === 'started' || launched.kind === 'waiting-picker'
+  }
+
+  hasPendingSaveAlternative(attemptId: string): boolean {
+    return !this.#disposed && this.#launcher.hasPendingAlternative(attemptId)
+  }
+
+  retrySaveAlternative(attemptId: string): boolean {
+    if (this.#disposed) return false
+    return this.#launcher.retryAlternative(attemptId)
   }
 
   #resolveReadyChoice(choiceId: string, mode: 'local' | 'remote') {
@@ -448,6 +474,7 @@ export class ReceiveCoordinator {
 
   startNewDownload(): void {
     if (this.#execution.isTransferActive) return
+    this.#launcher.clearPendingAlternative()
     this.#workspace.clear()
     this.#publish()
   }
@@ -477,6 +504,7 @@ export class ReceiveCoordinator {
     this.#lastShape = null
     this.#selectionSpec = null
     this.#selectionPolicy = null
+    this.#launcher.clearPendingAlternative()
     this.#execution.clearPreRunningTransfer()
     if (!this.#execution.isRunning) this.#workspace.clear()
     this.#publish()
@@ -489,6 +517,7 @@ export class ReceiveCoordinator {
     this.#lifetimeAbort.abort()
     this.#offerAbort?.abort()
     this.#lastShape = null
+    this.#launcher.clearPendingAlternative()
     this.#sessions.dispose()
     this.#execution.dispose()
     this.#workspace.clearActiveIfRunning()
@@ -502,7 +531,7 @@ export class ReceiveCoordinator {
       isDisposed: () => this.#disposed,
       currentJoinedShare: () => this.#options.currentJoinedShare(),
       startBlockedReason: () => this.startBlockedReason(),
-      launchChoice: (request, options) => this.#launchChoice(request, launchCallbacks(options), false),
+      launchChoice: (request, options) => this.#launcher.launch(request, launchCallbacks(options), false),
       dispatchAsyncError: (error, custom) => this.#dispatchAsyncError(error, custom),
     }
   }
@@ -513,51 +542,14 @@ export class ReceiveCoordinator {
     callbacks: RetainedActionCallbacks | undefined,
   ): void {
     if (action === 'continue') {
+      this.#launcher.clearPendingAlternative()
       void this.#retainedActions.runContinue(taskId, callbacks)
       return
     }
     if (isLocalRetainedAction(action)) {
+      this.#launcher.clearPendingAlternative()
       void this.#retainedActions.runLocalAction(taskId, action, callbacks)
     }
-  }
-
-  #startPicker(choiceId: string) {
-    return startDirectoryPicker({
-      windowPort: this.#options.windowPort, choiceId, attempt: ++this.#pickerAttempt,
-      ...(this.#options.outputTrace === undefined ? {} : { trace: this.#options.outputTrace }),
-      ...(this.#options.pickerClock === undefined ? {} : { now: this.#options.pickerClock }),
-    })
-  }
-
-  #launchChoice(
-    request: DownloadLaunchRequest,
-    callbacks: SessionRunCallbacks | undefined,
-    reportSyncPickerError: boolean,
-  ): Extract<SingleFileDownloadOutcome, { kind: 'started' | 'waiting-picker' | 'cancelled' | 'failed' }> {
-    const kind = request.choice.backend === 'fsa' ? 'waiting-picker' : 'opening'
-    const token = this.#execution.claimLaunch(
-      kind,
-      request.choice.choiceId,
-      request.choice.suggestedName,
-      request.choice.artifact.singleFileId,
-    )
-    if (token === null) {
-      return Object.freeze({ kind: 'failed', error: new Error('Another receive operation is already active') })
-    }
-    let pickedFolder: Promise<DirectoryPickerResult> | undefined
-    if (kind === 'waiting-picker') {
-      const picker = this.#startPicker(request.choice.choiceId)
-      if (picker.kind === 'rejected') {
-        const error = this.#releaseRejectedPicker(token, picker, request, callbacks)
-        if (error === undefined) return Object.freeze({ kind: 'cancelled' })
-        if (reportSyncPickerError) this.#reportError(error)
-        return Object.freeze({ kind: 'failed', error })
-      }
-      pickedFolder = picker.result
-    }
-    this.#publish()
-    void this.#executeNewDownload(request, token, pickedFolder, callbacks)
-    return Object.freeze({ kind: kind === 'waiting-picker' ? 'waiting-picker' : 'started' })
   }
 
   async #computeOffers(
@@ -596,121 +588,6 @@ export class ReceiveCoordinator {
     this.#publish()
   }
 
-  #releaseRejectedPicker(
-    token: symbol, result: DirectoryPickerRejection, request: DownloadLaunchRequest, callbacks?: SessionRunCallbacks,
-  ): unknown {
-    if (!this.#execution.releaseTransferIfOwned(token)) return
-    const { error, capabilitiesChanged } = reconcileDirectoryPickerRejection(
-      result, this.#capabilities, request, alternative => this.#retryAlternative(request, alternative, callbacks),
-    )
-    if (!capabilitiesChanged) this.#publish()
-    return error
-  }
-
-  #retryAlternative(request: DownloadLaunchRequest, alternative: ArtifactChoice, callbacks?: SessionRunCallbacks): void {
-    // A shortcut can target a different file than the selection currently in the picker.
-    if (this.#disposed || this.#options.currentJoinedShare() !== request.joined) return
-    const blocked = this.startBlockedReason()
-    if (blocked !== null) {
-      this.#dispatchAsyncError(new ReceiveBlockedError(blocked), callbacks?.onAsyncError)
-      return
-    }
-    const launched = this.#launchChoice({ ...request, choice: alternative }, callbacks, false)
-    if (launched.kind === 'failed') {
-      this.#dispatchAsyncError(launched.error, callbacks?.onAsyncError)
-    }
-  }
-
-  async #executeNewDownload(
-    request: DownloadLaunchRequest,
-    token: symbol,
-    pickedFolder: Promise<DirectoryPickerResult> | undefined,
-    callbacks: SessionRunCallbacks | undefined,
-  ): Promise<void> {
-    let parentHandle: FileSystemDirectoryHandle | undefined
-    if (pickedFolder !== undefined) {
-      const result = await pickedFolder
-      if (result.kind === 'rejected') {
-        const error = this.#releaseRejectedPicker(token, result, request, callbacks)
-        if (error !== undefined) this.#dispatchAsyncError(error, callbacks?.onAsyncError)
-        return
-      }
-      if (!this.#execution.transitionToOpening(token)) return
-      parentHandle = result.handle
-      if (!this.#capabilities.markDirectoryPickerSelected()) this.#publish()
-    }
-    await this.#storage.run(access => this.#openDownload(access, request, token, parentHandle, callbacks))
-  }
-
-  async #openDownload(
-    access: ReceiveStoreAccess,
-    request: DownloadLaunchRequest,
-    token: symbol,
-    parentHandle: FileSystemDirectoryHandle | undefined,
-    callbacks: SessionRunCallbacks | undefined,
-  ): Promise<void> {
-    if (!this.#execution.ownsTransfer(token)) return
-    // Re-check terminal connection state after async picker resolution so we never
-    // reserve empty disk placeholders or failed IDB records for a dead session.
-    const terminal = this.#connectionBlock
-    if (terminal !== null) {
-      this.#releaseFailedOpen(token, new ReceiveBlockedError(terminal), callbacks?.onAsyncError)
-      return
-    }
-    const { joined, choice, selection, key } = request
-    const taskInput = newDownloadTask(request)
-
-    let session: OutputSessionHandle | undefined
-    try {
-      session = await openNewOutputSession({
-        backend: choice.backend,
-        task: taskInput,
-        parentHandle,
-        windowPort: this.#options.windowPort,
-        ...(this.#options.opfsEnv === undefined ? {} : { opfsEnv: this.#options.opfsEnv }),
-        ...(this.#options.outputTrace === undefined ? {} : { outputTrace: this.#options.outputTrace }),
-        ...access,
-        signal: this.#lifetimeAbort.signal,
-      })
-    } catch (error) {
-      const reported = choice.backend === 'opfs'
-        ? reconcileOpfsOpenFailure(error, this.#capabilities, request, alternative => {
-          this.#retryAlternative(request, alternative, callbacks)
-        })
-        : error
-      this.#releaseFailedOpen(token, reported, callbacks?.onAsyncError)
-      return
-    }
-    if (!this.#execution.ownsTransfer(token)) return this.#sessions.closeUnactivated(session)
-    // A stop can precede persistence of a new reservation, before a share scan can see it.
-    const blockedAfterOpen = this.#connectionBlock
-    if (blockedAfterOpen !== null) {
-      await this.#sessions.closeUnactivated(session)
-      this.#releaseFailedOpen(token, new ReceiveBlockedError(blockedAfterOpen), callbacks?.onAsyncError)
-      return
-    }
-    await this.#sessions.run({
-      transferToken: token,
-      joined,
-      session,
-      selection,
-      activeSelectionKey: key,
-      rootPath: artifactRootPath(choice.artifact),
-      discoveryPathHints: discoveryPathHintsForArtifact(selection, choice.artifact),
-      singleFileId: choice.artifact.singleFileId ?? null,
-      isZipArchive: choice.artifact.kind === 'zip-archive',
-      display: session.record?.display ?? taskInput.display ?? null,
-      initialLifecycle: taskInput.lifecycle,
-      ...(callbacks === undefined ? {} : { callbacks }),
-    })
-  }
-
-  #releaseFailedOpen(token: symbol, error: unknown, customErrorHandler?: (error: unknown) => void): void {
-    if (!this.#execution.releaseTransferIfOwned(token)) return
-    this.#publish()
-    if (error !== undefined) this.#dispatchAsyncError(error, customErrorHandler)
-  }
-
   #dispatchAsyncError(error: unknown, custom?: (error: unknown) => void): void {
     if (this.#disposed) return
     if (custom !== undefined) custom(error)
@@ -739,6 +616,7 @@ export class ReceiveCoordinator {
       capabilitiesState: this.#capabilities.state,
       shortcutArchive: this.#capabilities.shortcutArchive,
       activation: this.#execution.activation,
+      pendingSaveAlternativeId: this.startBlockedReason() === null ? this.#launcher.activeAttemptId : null,
       activeTaskId: this.#execution.isRunning ? this.#workspace.activeTaskId() : null,
       activeSingleFileId: this.#execution.activeSingleFileId,
       activeSelectionKey: this.#workspace.selectionKey,

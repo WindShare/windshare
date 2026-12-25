@@ -1,6 +1,7 @@
 export * from './admission'
 export * from './contracts'
 export * from './coordinator'
+export { SaveAlternativeError } from './download-launcher'
 export * from './retained'
 export {
   ReceiveBlockedError,

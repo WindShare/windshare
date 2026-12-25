@@ -1,6 +1,6 @@
 import type { SingleFileDownloadOutcome } from '../../application/receive/contracts'
 import { ReplacementFileNotFoundError } from '../../application/browser-share/source-replacement'
-import { SaveAlternativeError } from '../../application/receive/session-opener'
+import { SaveAlternativeError } from '../../application/receive/download-launcher'
 import { ReceiveBlockedError, SaveUnavailableError } from '../../application/receive/single-file'
 import { CryptoError } from '../../crypto/errors'
 import { confirmedShareEnd, InitialDescriptorAuthenticationError, isRelayAccessDenied } from '../../receiver/recovery-failure'
@@ -53,9 +53,9 @@ export function mapReceiverFailure(
   if (error instanceof SaveAlternativeError) {
     return Object.freeze({
       kind: 'save-alternative',
+      attemptId: error.attemptId,
       reason: error.reason,
       choice: error.choice,
-      retry: error.retry,
     })
   }
   if (error instanceof SaveUnavailableError) {

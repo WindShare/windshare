@@ -84,6 +84,7 @@ function PreviewModalFooter({
   onBoundaryFocus,
   download,
   downloadError,
+  onRetryAlternative,
   statusStrip,
 }: {
   readonly fileName: string
@@ -93,6 +94,7 @@ function PreviewModalFooter({
   readonly onBoundaryFocus: (target: 'previous' | 'next') => void
   readonly download?: PreviewDownloadControl
   readonly downloadError: ReceiverFailure | null
+  readonly onRetryAlternative?: (attemptId: string) => void
   readonly statusStrip?: ReactNode
 }) {
   const t = useCopy(receiverCopy).browse
@@ -147,14 +149,18 @@ function PreviewModalFooter({
       )}
     </div>}
     {downloadError !== null && <div className="media-preview-error" role="alert">
-      <FailureNotice failure={downloadError} context="action" />
+      <FailureNotice
+        failure={downloadError}
+        context="action"
+        {...(onRetryAlternative === undefined ? {} : { onRetryAlternative })}
+      />
     </div>}
     {statusStrip}
   </div>
 }
 
 export function MediaPreview({
-  preview, actions, inline = false, navigation, download, downloadError = null, statusStrip,
+  preview, actions, inline = false, navigation, download, downloadError = null, onRetryAlternative, statusStrip,
 }: {
   readonly preview: PreviewSnapshot
   readonly actions: PreviewActions
@@ -162,6 +168,7 @@ export function MediaPreview({
   readonly navigation?: PreviewNavigation
   readonly download?: PreviewDownloadControl
   readonly downloadError?: ReceiverFailure | null
+  readonly onRetryAlternative?: (attemptId: string) => void
   readonly statusStrip?: ReactNode
 }) {
   const t = useCopy(receiverCopy).browse
@@ -247,6 +254,7 @@ export function MediaPreview({
       {...(navigation === undefined ? {} : { navigation })}
       {...(download === undefined || suppressOriginalDownload ? {} : { download })}
       downloadError={downloadError}
+      {...(onRetryAlternative === undefined ? {} : { onRetryAlternative })}
       statusStrip={statusStrip}
     />}
   </section>
