@@ -115,7 +115,8 @@ func TestActualPeerSignalsRemainOpenForLateHostPortSTUN(t *testing.T) {
 	op := newReceiverIntegrationOperation(integrationOperationID(73))
 	sessionID := p.ProtocolSessionID{2}
 	lane := session.LaneIdentity{ID: 2, Epoch: 1}
-	answer := wireAnswer{&receiverIntegrationSenderSession{share: catalog.ShareInstance{1}, sessionID: sessionID, operation: op, lane: lane, channels: make(chan p.FrameChannel, 1)}, make(chan []byte, 1), make(chan []byte, 32)}
+	sender := newReceiverIntegrationSenderSession(catalog.ShareInstance{1}, sessionID, op)
+	answer := wireAnswer{sender, make(chan []byte, 1), make(chan []byte, 32)}
 	send, err := v2peer.NewFactory(v2peer.Config{Native: newCapacityNative(t), MaxCandidates: v2PeerIntegrationMaxCandidates,
 		PeerConnections: v2peer.PeerConnectionFactoryFunc(func(base pion.Configuration) (v2peer.PeerConnection, error) { return newPeer(1, base) })})
 	if err != nil {
@@ -139,7 +140,7 @@ func TestActualPeerSignalsRemainOpenForLateHostPortSTUN(t *testing.T) {
 		t.Fatal(err)
 	}
 	offer := wireDescriptions{receiverIntegrationSignaling{op}, make(chan []byte, 1), make(chan []byte, 32)}
-	attempt, err := recv.Start(ctx, offer, receiverIntegrationLanes{lane: lane, channels: make(chan p.FrameChannel, 1)}, integrationPeerSlot(t, &peerslot.Pool{}))
+	attempt, err := recv.Start(ctx, offer, sender.acceptLane(lane), integrationPeerSlot(t, &peerslot.Pool{}))
 	if err != nil {
 		t.Fatal(err)
 	}

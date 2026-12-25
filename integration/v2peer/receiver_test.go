@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -45,21 +44,35 @@ type receiverIntegrationAdmissionScript struct {
 	settlementBegan    chan struct{}
 	contextCanceled    chan struct{}
 	settlementRelease  <-chan struct{}
-	laneOutcome        chan<- receiverIntegrationAdmissionOutcome
+	laneOutcome        chan receiverIntegrationAdmissionOutcome
 	observationOutcome chan<- receiverIntegrationAdmissionOutcome
 }
 
 type receiverIntegrationSenderSession struct {
 	integrationSessionControls
-	share     catalog.ShareInstance
-	sessionID protocolsession.ProtocolSessionID
-	operation *receiverIntegrationOperation
-	lane      session.LaneIdentity
-	channels  chan protocolsession.FrameChannel
-
-	operationMu      sync.RWMutex
+	share            catalog.ShareInstance
+	sessionID        protocolsession.ProtocolSessionID
+	channels         chan protocolsession.FrameChannel
 	operations       map[protocolsession.OperationID]*receiverIntegrationOperation
 	admissionScripts chan receiverIntegrationAdmissionScript
+}
+
+func newReceiverIntegrationSenderSession(
+	share catalog.ShareInstance,
+	sessionID protocolsession.ProtocolSessionID,
+	operations ...*receiverIntegrationOperation,
+) *receiverIntegrationSenderSession {
+	peer := &receiverIntegrationSenderSession{
+		share:            share,
+		sessionID:        sessionID,
+		channels:         make(chan protocolsession.FrameChannel, len(operations)),
+		operations:       make(map[protocolsession.OperationID]*receiverIntegrationOperation, len(operations)),
+		admissionScripts: make(chan receiverIntegrationAdmissionScript, len(operations)),
+	}
+	for _, operation := range operations {
+		peer.operations[operation.id] = operation
+	}
+	return peer
 }
 
 func (peer *receiverIntegrationSenderSession) ShareInstance() catalog.ShareInstance {
@@ -70,24 +83,13 @@ func (peer *receiverIntegrationSenderSession) ProtocolSessionID() protocolsessio
 	return peer.sessionID
 }
 
-func (peer *receiverIntegrationSenderSession) receiverOperation(
-	operationID protocolsession.OperationID,
-) *receiverIntegrationOperation {
-	peer.operationMu.RLock()
-	defer peer.operationMu.RUnlock()
-	if peer.operation != nil && peer.operation.id == operationID {
-		return peer.operation
-	}
-	return peer.operations[operationID]
-}
-
 func (peer *receiverIntegrationSenderSession) SendPeerControl(
 	ctx context.Context,
 	op protocolsession.Operation,
 	kind protocolsession.MessageKind,
 	body []byte,
 ) (protocolsession.OperationDisposition, error) {
-	target := peer.receiverOperation(op.ID())
+	target := peer.operations[op.ID()]
 	if target == nil {
 		return protocolsession.OperationDrop, errors.New("sender changed the receiver peer operation identity")
 	}
@@ -107,7 +109,7 @@ func (peer *receiverIntegrationSenderSession) FailPeerOperation(
 	_ uint16,
 	message string,
 ) error {
-	target := peer.receiverOperation(op.ID())
+	target := peer.operations[op.ID()]
 	if target == nil {
 		return errors.New("sender failed a different peer operation")
 	}
@@ -124,14 +126,6 @@ func (peer *receiverIntegrationSenderSession) AdmitPeerChannel(
 	channel protocolsession.FrameChannel,
 	control sendersession.PeerAdmissionControl,
 ) (result sendersession.PeerAdmissionResult, err error) {
-	if peer.admissionScripts != nil {
-		select {
-		case <-ctx.Done():
-			return sendersession.PeerAdmissionResult{}, ctx.Err()
-		case script := <-peer.admissionScripts:
-			return peer.admitScriptedPeerChannel(ctx, channel, control, script)
-		}
-	}
 	result = sendersession.PeerAdmissionResult{
 		Disposition:      sendersession.PeerAdmissionSilentClose,
 		ResponseDelivery: sendersession.PeerResponseNotAttempted,
@@ -152,59 +146,18 @@ func (peer *receiverIntegrationSenderSession) AdmitPeerChannel(
 		return result, ctx.Err()
 	case <-opened.Opened():
 	}
-	grantOperation := integrationOperationID(0x7d)
-	if !control.BeginAuthenticatedSettlement(grantOperation, peer.lane) {
-		return result, context.Canceled
-	}
-	result = sendersession.PeerAdmissionResult{
-		SettlementBegan: true, GrantOperationID: grantOperation, Lane: peer.lane,
-		Disposition:      sendersession.PeerAdmissionAccepted,
-		ResponseDelivery: sendersession.PeerResponseDelivered,
-		LaneAttachment:   sendersession.PeerLaneAttached,
+	var script receiverIntegrationAdmissionScript
+	select {
+	case <-ctx.Done():
+		return result, ctx.Err()
+	case script = <-peer.admissionScripts:
 	}
 	select {
 	case <-ctx.Done():
 		return result, ctx.Err()
-	case peer.channels <- channel:
-		transferred = true
-		return result, nil
-	}
-}
-
-func (peer *receiverIntegrationSenderSession) admitScriptedPeerChannel(
-	ctx context.Context,
-	channel protocolsession.FrameChannel,
-	control sendersession.PeerAdmissionControl,
-	script receiverIntegrationAdmissionScript,
-) (result sendersession.PeerAdmissionResult, err error) {
-	result = sendersession.PeerAdmissionResult{
-		Disposition:      sendersession.PeerAdmissionSilentClose,
-		ResponseDelivery: sendersession.PeerResponseNotAttempted,
-		LaneAttachment:   sendersession.PeerLaneAttachmentNotAttempted,
-	}
-	transferred := false
-	defer func() {
-		if !transferred {
-			_ = channel.Close()
-		}
-	}()
-	opened, ok := channel.(interface{ Opened() <-chan struct{} })
-	if !ok {
-		return result, errors.New("sender peer channel omitted its open signal")
-	}
-	select {
-	case <-ctx.Done():
-		return result, ctx.Err()
-	case <-opened.Opened():
-	}
-	if len(script.laneHello) != 0 {
-		select {
-		case <-ctx.Done():
-			return result, ctx.Err()
-		case frame, ok := <-channel.Recv():
-			if !ok || !bytes.Equal(frame, script.laneHello) {
-				return result, errors.New("queued LaneHello did not cross the real Pion DataChannel")
-			}
+	case frame, ok := <-channel.Recv():
+		if !ok || !bytes.Equal(frame, script.laneHello) {
+			return result, errors.New("queued LaneHello did not cross the real Pion DataChannel")
 		}
 	}
 	if !control.BeginAuthenticatedSettlement(script.grantOperation, script.lane) {
@@ -244,63 +197,23 @@ func (peer *receiverIntegrationSenderSession) admitScriptedPeerChannel(
 		publishOutcome(receiverIntegrationAdmissionOutcome{result: result, err: err})
 		return result, err
 	}
-	if len(script.response) != 0 {
-		sendContext, cancel := context.WithTimeout(context.Background(), v2PeerIntegrationTimeout)
-		err = channel.Send(sendContext, script.response)
-		cancel()
-		if err != nil {
-			result = sendersession.PeerAdmissionResult{
-				SettlementBegan: true, GrantOperationID: script.grantOperation, Lane: script.lane,
-				Disposition:      sendersession.PeerAdmissionAccepted,
-				ResponseDelivery: sendersession.PeerResponseDeliveryFailed,
-				LaneAttachment:   sendersession.PeerLaneAttachmentNotAttempted,
-			}
-			publishOutcome(receiverIntegrationAdmissionOutcome{result: result, err: err})
-			return result, err
-		}
-	}
 	result = sendersession.PeerAdmissionResult{
 		SettlementBegan: true, GrantOperationID: script.grantOperation, Lane: script.lane,
 		Disposition:      sendersession.PeerAdmissionAccepted,
-		ResponseDelivery: sendersession.PeerResponseDelivered,
-		LaneAttachment:   sendersession.PeerLaneAttached,
+		ResponseDelivery: sendersession.PeerResponseDeliveryFailed,
+		LaneAttachment:   sendersession.PeerLaneAttachmentNotAttempted,
 	}
+	if err := channel.Send(ctx, script.response); err != nil {
+		publishOutcome(receiverIntegrationAdmissionOutcome{result: result, err: err})
+		return result, err
+	}
+	result.ResponseDelivery = sendersession.PeerResponseDelivered
+	result.LaneAttachment = sendersession.PeerLaneAttached
 	peer.channels <- channel
 	transferred = true
 	publishOutcome(receiverIntegrationAdmissionOutcome{result: result})
 	return result, nil
 }
-
-type receiverIntegrationLanes struct {
-	lane     session.LaneIdentity
-	channels chan protocolsession.FrameChannel
-}
-
-func (lanes receiverIntegrationLanes) RequestLane(
-	context.Context,
-	uint32,
-) (protocolsession.LaneGrant, error) {
-	return protocolsession.LaneGrant{
-		LaneID: lanes.lane.ID, LaneEpoch: lanes.lane.Epoch,
-		OperationID: integrationOperationID(0x42),
-	}, nil
-}
-
-func (lanes receiverIntegrationLanes) AttachLane(
-	ctx context.Context,
-	grant protocolsession.LaneGrant,
-	channel protocolsession.FrameChannel,
-	_ transferlanes.Route,
-) (receiversession.LaneAdmissionResult, error) {
-	select {
-	case <-ctx.Done():
-		return receiverUnverifiedLaneAdmission(), ctx.Err()
-	case lanes.channels <- channel:
-		return receiverInstalledLaneAdmission(grant.OperationID, lanes.lane), nil
-	}
-}
-
-func (receiverIntegrationLanes) DetachLane(session.LaneIdentity) bool { return false }
 
 type receiverControlledLanes struct {
 	lane           session.LaneIdentity
@@ -312,6 +225,27 @@ type receiverControlledLanes struct {
 	response       framechannel.Frame
 	laneOutcome    <-chan receiverIntegrationAdmissionOutcome
 	channels       chan protocolsession.FrameChannel
+}
+
+func (peer *receiverIntegrationSenderSession) acceptLane(lane session.LaneIdentity) receiverControlledLanes {
+	return peer.queueAdmission(receiverIntegrationAdmissionScript{
+		lane:           lane,
+		grantOperation: integrationOperationID(0x42),
+		laneHello:      framechannel.Frame("lane-hello"),
+		response:       framechannel.Frame("lane-accepted"),
+	})
+}
+
+func (peer *receiverIntegrationSenderSession) queueAdmission(script receiverIntegrationAdmissionScript) receiverControlledLanes {
+	peer.admissionScripts <- script
+	return receiverControlledLanes{
+		lane:           script.lane,
+		grantOperation: script.grantOperation,
+		laneHello:      script.laneHello,
+		response:       script.response,
+		laneOutcome:    script.laneOutcome,
+		channels:       make(chan protocolsession.FrameChannel, 1),
+	}
 }
 
 func (lanes receiverControlledLanes) RequestLane(
@@ -347,13 +281,11 @@ func (lanes receiverControlledLanes) AttachLane(
 			_ = channel.Close()
 		}
 	}()
-	if len(lanes.laneHello) != 0 {
-		if err := channel.Send(ctx, lanes.laneHello); err != nil {
-			return receiverUnverifiedLaneAdmission(), err
-		}
-		if lanes.helloSent != nil {
-			close(lanes.helloSent)
-		}
+	if err := channel.Send(ctx, lanes.laneHello); err != nil {
+		return receiverUnverifiedLaneAdmission(), err
+	}
+	if lanes.helloSent != nil {
+		close(lanes.helloSent)
 	}
 	if lanes.laneOutcome != nil {
 		select {
@@ -374,24 +306,22 @@ func (lanes receiverControlledLanes) AttachLane(
 			}
 		}
 	}
-	if len(lanes.response) != 0 {
-		select {
-		case <-ctx.Done():
-			return receiverUnverifiedLaneAdmission(), ctx.Err()
-		case frame, ok := <-channel.Recv():
-			if !ok || !bytes.Equal(frame, lanes.response) {
-				return receiverUnverifiedLaneAdmission(), errors.New(
-					"lane response did not cross the real Pion DataChannel",
-				)
-			}
+	// Publishing the lane retires signaling. Only the sender's response proves
+	// settlement has begun, since the two DataChannel Open callbacks race.
+	select {
+	case <-ctx.Done():
+		return receiverUnverifiedLaneAdmission(), ctx.Err()
+	case frame, ok := <-channel.Recv():
+		if !ok || !bytes.Equal(frame, lanes.response) {
+			return receiverUnverifiedLaneAdmission(), errors.New(
+				"lane response did not cross the real Pion DataChannel",
+			)
 		}
 	}
-	if lanes.channels != nil {
-		select {
-		case <-ctx.Done():
-			return receiverUnverifiedLaneAdmission(), ctx.Err()
-		case lanes.channels <- channel:
-		}
+	select {
+	case <-ctx.Done():
+		return receiverUnverifiedLaneAdmission(), ctx.Err()
+	case lanes.channels <- channel:
 	}
 	transferred = true
 	return receiverInstalledLaneAdmission(grant.OperationID, lanes.lane), nil
@@ -437,10 +367,8 @@ func TestV2PeerReceiverAndSenderFactoriesInteroperateOverRealPion(t *testing.T) 
 	)
 	lane := session.LaneIdentity{ID: 23, Epoch: 5}
 	signalingOperation := newReceiverIntegrationOperation(integrationOperationID(0x33))
-	senderSession := &receiverIntegrationSenderSession{
-		share: share, sessionID: sessionID, operation: signalingOperation, lane: lane,
-		channels: make(chan protocolsession.FrameChannel, 1),
-	}
+	senderSession := newReceiverIntegrationSenderSession(share, sessionID, signalingOperation)
+	lanes := senderSession.acceptLane(lane)
 	senderFactory, err := v2peer.NewFactory(v2peer.Config{
 		Native:        newCapacityNative(t),
 		Configuration: pion.Configuration{}, NegotiationBudget: v2PeerIntegrationTimeout, AdmissionBudget: v2PeerIntegrationTimeout,
@@ -494,7 +422,6 @@ func TestV2PeerReceiverAndSenderFactoriesInteroperateOverRealPion(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	receiverChannels := make(chan protocolsession.FrameChannel, 1)
 	peerReadiness := startIntegrationPhase(
 		t,
 		trace,
@@ -505,7 +432,7 @@ func TestV2PeerReceiverAndSenderFactoriesInteroperateOverRealPion(t *testing.T) 
 	attempt, err := receiverFactory.Start(
 		ctx,
 		receiverIntegrationSignaling{operation: signalingOperation},
-		receiverIntegrationLanes{lane: lane, channels: receiverChannels},
+		lanes,
 		integrationPeerSlot(t, &peerslot.Pool{}),
 	)
 	if err != nil {
@@ -574,7 +501,7 @@ func TestV2PeerReceiverAndSenderFactoriesInteroperateOverRealPion(t *testing.T) 
 		t.Fatal("sender did not admit its real Pion channel")
 	}
 	select {
-	case receiverChannel = <-receiverChannels:
+	case receiverChannel = <-lanes.channels:
 	case <-ctx.Done():
 		t.Fatal("receiver did not attach its real Pion channel")
 	}
@@ -641,17 +568,7 @@ func TestV2PeerRealPionPhaseGatesPreserveExpiryAndReplacement(t *testing.T) {
 	)
 	firstOperation := newReceiverIntegrationOperation(integrationOperationID(0x53))
 	secondOperation := newReceiverIntegrationOperation(integrationOperationID(0x54))
-	senderChannels := make(chan protocolsession.FrameChannel, 2)
-	senderSession := &receiverIntegrationSenderSession{
-		share:     share,
-		sessionID: sessionID,
-		channels:  senderChannels,
-		operations: map[protocolsession.OperationID]*receiverIntegrationOperation{
-			firstOperation.id:  firstOperation,
-			secondOperation.id: secondOperation,
-		},
-		admissionScripts: make(chan receiverIntegrationAdmissionScript, 2),
-	}
+	senderSession := newReceiverIntegrationSenderSession(share, sessionID, firstOperation, secondOperation)
 
 	senderFactory, err := v2peer.NewFactory(v2peer.Config{
 		Native:            newCapacityNative(t),
@@ -728,37 +645,28 @@ func TestV2PeerRealPionPhaseGatesPreserveExpiryAndReplacement(t *testing.T) {
 	}
 
 	firstLane := session.LaneIdentity{ID: 41, Epoch: 1}
-	firstGrantOperation := integrationOperationID(0x55)
 	firstGrantRelease := make(chan struct{})
 	firstGrantRequested := make(chan struct{})
-	firstLaneHello := framechannel.Frame("controlled-lane-hello")
 	firstLaneHelloSent := make(chan struct{})
 	firstSettlementBegan := make(chan struct{})
 	firstSettlementContextCanceled := make(chan struct{})
 	firstSettlementRelease := make(chan struct{})
-	firstLaneOutcome := make(chan receiverIntegrationAdmissionOutcome, 1)
 	firstObservedOutcome := make(chan receiverIntegrationAdmissionOutcome, 1)
 	grantExpired := protocolsession.LaneRejection{Code: protocolsession.LaneRejectGrantExpired}
-	senderSession.admissionScripts <- receiverIntegrationAdmissionScript{
+	firstLanes := senderSession.queueAdmission(receiverIntegrationAdmissionScript{
 		lane:               firstLane,
-		grantOperation:     firstGrantOperation,
-		laneHello:          firstLaneHello,
+		grantOperation:     integrationOperationID(0x55),
+		laneHello:          framechannel.Frame("controlled-lane-hello"),
 		rejection:          &grantExpired,
 		settlementBegan:    firstSettlementBegan,
 		contextCanceled:    firstSettlementContextCanceled,
 		settlementRelease:  firstSettlementRelease,
-		laneOutcome:        firstLaneOutcome,
+		laneOutcome:        make(chan receiverIntegrationAdmissionOutcome, 1),
 		observationOutcome: firstObservedOutcome,
-	}
-	firstLanes := receiverControlledLanes{
-		lane:           firstLane,
-		grantOperation: firstGrantOperation,
-		grantRelease:   firstGrantRelease,
-		requestStarted: firstGrantRequested,
-		laneHello:      firstLaneHello,
-		helloSent:      firstLaneHelloSent,
-		laneOutcome:    firstLaneOutcome,
-	}
+	})
+	firstLanes.grantRelease = firstGrantRelease
+	firstLanes.requestStarted = firstGrantRequested
+	firstLanes.helloSent = firstLaneHelloSent
 	peerSlots := &peerslot.Pool{}
 	firstAttempt, err := receiverFactory.Start(
 		ctx,
@@ -879,30 +787,16 @@ func TestV2PeerRealPionPhaseGatesPreserveExpiryAndReplacement(t *testing.T) {
 	senderDataChannels.scripts <- integrationDataChannelScript{}
 	receiverDataChannels.scripts <- integrationDataChannelScript{}
 	secondLane := session.LaneIdentity{ID: 42, Epoch: 2}
-	secondGrantOperation := integrationOperationID(0x56)
-	secondLaneHello := framechannel.Frame("replacement-lane-hello")
-	secondResponse := framechannel.Frame("replacement-lane-accepted")
 	secondSettlementBegan := make(chan struct{})
-	secondLaneOutcome := make(chan receiverIntegrationAdmissionOutcome, 1)
 	secondObservedOutcome := make(chan receiverIntegrationAdmissionOutcome, 1)
-	secondReceiverChannels := make(chan protocolsession.FrameChannel, 1)
-	senderSession.admissionScripts <- receiverIntegrationAdmissionScript{
+	secondLanes := senderSession.queueAdmission(receiverIntegrationAdmissionScript{
 		lane:               secondLane,
-		grantOperation:     secondGrantOperation,
-		laneHello:          secondLaneHello,
-		response:           secondResponse,
+		grantOperation:     integrationOperationID(0x56),
+		laneHello:          framechannel.Frame("replacement-lane-hello"),
+		response:           framechannel.Frame("replacement-lane-accepted"),
 		settlementBegan:    secondSettlementBegan,
-		laneOutcome:        secondLaneOutcome,
 		observationOutcome: secondObservedOutcome,
-	}
-	secondLanes := receiverControlledLanes{
-		lane:           secondLane,
-		grantOperation: secondGrantOperation,
-		laneHello:      secondLaneHello,
-		response:       secondResponse,
-		laneOutcome:    secondLaneOutcome,
-		channels:       secondReceiverChannels,
-	}
+	})
 	secondAttempt, err := receiverFactory.Start(
 		ctx,
 		receiverIntegrationSignaling{operation: secondOperation},
@@ -977,12 +871,12 @@ func TestV2PeerRealPionPhaseGatesPreserveExpiryAndReplacement(t *testing.T) {
 	replacementReceiverChannel := receiveIntegrationFrameChannel(
 		t,
 		"replacement receiver",
-		secondReceiverChannels,
+		secondLanes.channels,
 	)
 	replacementSenderChannel := receiveIntegrationFrameChannel(
 		t,
 		"replacement sender",
-		senderChannels,
+		senderSession.channels,
 	)
 	replacementFrame := framechannel.Frame("replacement-real-pion-frame")
 	if err := replacementReceiverChannel.Send(ctx, replacementFrame); err != nil {
