@@ -1,24 +1,31 @@
-import type { ReactNode } from 'react'
+import { useId, type ReactNode } from 'react'
 import { PublicShareId } from '../connection/PublicShareId'
 import { receiverCopy } from '../locales/receiver'
 import { usePreferences } from '../preferences/use-preferences'
-import type { ReceiverFailure } from '../model'
-import { choiceLabel, presentSaveUnavailable, saveAlternativeNotice, saveFailureDescription } from '../saving'
+import type { Breadcrumb, ReceiverFailure } from '../model'
+import { choiceLabel, presentSaveUnavailable, saveAlternativeNotice, saveAlternativeTarget, saveFailureDescription } from '../saving'
 
-function SaveAlternativeNotice({ failure, language, onRetryAlternative }: {
+function SaveAlternativeNotice({ failure, language, breadcrumbs, onRetryAlternative }: {
   readonly failure: Extract<ReceiverFailure, { readonly kind: 'save-alternative' }>
   readonly language: ReturnType<typeof usePreferences>['language']
+  readonly breadcrumbs: readonly Breadcrumb[] | undefined
   readonly onRetryAlternative?: (attemptId: string) => void
 }) {
+  const descriptionId = useId()
   const saving = receiverCopy[language].saving
+  const target = saveAlternativeTarget(failure.choice, language, breadcrumbs)
   const notice = saveAlternativeNotice(failure.choice, language)
   return <div>
-    <p>
-      {failure.choice.artifact.singleFileId !== undefined && <><bdi>{failure.choice.suggestedName}</bdi> · </>}
+    <p id={descriptionId}>
+      {target !== null && <>
+        <bdi>{target.source}</bdi>
+        {target.outputName !== null && <> → <bdi>{target.outputName}</bdi></>} ·{' '}
+      </>}
       {saveFailureDescription(failure.reason, saving)} {notice}
     </p>
     {onRetryAlternative !== undefined && (
-      <button type="button" className="quiet-action" onClick={() => onRetryAlternative(failure.attemptId)}>
+      <button type="button" className="quiet-action" aria-describedby={descriptionId}
+        onClick={() => onRetryAlternative(failure.attemptId)}>
         {choiceLabel(failure.choice, language)}
       </button>
     )}
@@ -39,10 +46,11 @@ function ShareSwitchFailureNotice({ failure, t }: {
   </details></div>
 }
 
-export function FailureNotice({ failure, context, onRetryAlternative, children }: {
+export function FailureNotice({ failure, context, breadcrumbs, onRetryAlternative, children }: {
   readonly children?: ReactNode
   readonly failure: ReceiverFailure
   readonly context: 'open' | 'action' | 'directory' | 'preview' | 'frame'
+  readonly breadcrumbs?: readonly Breadcrumb[]
   readonly onRetryAlternative?: (attemptId: string) => void
 }) {
   const { language } = usePreferences()
@@ -59,6 +67,7 @@ export function FailureNotice({ failure, context, onRetryAlternative, children }
       return <SaveAlternativeNotice
         failure={failure}
         language={language}
+        breadcrumbs={breadcrumbs}
         {...(onRetryAlternative === undefined ? {} : { onRetryAlternative })}
       />
     case 'save-start-failed': {

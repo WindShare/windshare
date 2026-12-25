@@ -1,7 +1,7 @@
 import type { ReceiveBlockReason, SaveFailureReason, SaveUnavailableReason } from '../../application/receive/contracts'
 import type { ChooseArtifactIntent } from '../controller/failures'
 import { presentReceiveReason } from '../experience/receive-reason'
-import type { SelectionDraft } from '../model'
+import type { Breadcrumb, SelectionDraft } from '../model'
 import type { Language } from '../preferences/model'
 import { formatBytes } from '../progress-presentation'
 import { receiverCopy } from '../locales/receiver'
@@ -241,6 +241,21 @@ export function saveFailureDescription(
     case 'resumable-storage-full': return saving.resumableStorageFull
     case 'resumable-storage-unavailable': return saving.resumableStorageUnavailable
   }
+}
+
+export function saveAlternativeTarget(choice: ArtifactChoice, language: Language, breadcrumbs?: readonly Breadcrumb[]) {
+  const { singleFileId, singleFilePath: path } = choice.artifact
+  if (singleFileId === undefined) return null
+  const name = path?.at(-1) ?? choice.suggestedName
+  const outputName = choice.suggestedName === name ? null : choice.suggestedName
+  // Preview errors are already scoped to the open file. Share banners can outlive navigation.
+  if (breadcrumbs === undefined || !path?.length) return { source: name, outputName }
+
+  // The first breadcrumb represents the synthetic share root, absent from catalog paths.
+  const directory = breadcrumbs.slice(1)
+  const sameDirectory = directory.length === path.length - 1 && directory.every((crumb, i) => crumb.name === path[i])
+  const source = sameDirectory ? name : [receiverCopy[language].browse.sharedFiles, ...path].join('/')
+  return { source, outputName }
 }
 
 export function saveAlternativeNotice(choice: ArtifactChoice, language: Language): string | null {

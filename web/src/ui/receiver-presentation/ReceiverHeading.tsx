@@ -21,7 +21,7 @@ export function ReceiverHeading({ controller, actions, onOpenDetails }: {
   const source = controller.presentation.connection
   const browsing = controller.presentation.browsing
   const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
-  const { share } = useSyncExternalStore(browsing.subscribe, browsing.getSnapshot, browsing.getSnapshot)
+  const { share, breadcrumbs } = useSyncExternalStore(browsing.subscribe, browsing.getSnapshot, browsing.getSnapshot)
   const label = shareConnectionLabel(snapshot.connection, snapshot.phase, t)
   const title = share?.name ?? shell.sharedFiles
   const replacementNotice = share !== null && snapshot.replacementStatus !== null
@@ -49,6 +49,7 @@ export function ReceiverHeading({ controller, actions, onOpenDetails }: {
       <FailureNotice
         failure={snapshot.error}
         context="action"
+        breadcrumbs={breadcrumbs}
         onRetryAlternative={attemptId => { controller.retrySaveAlternative(attemptId) }}
       />
       <DiagnosticsEntry label={t.exportDiagnostics} />
