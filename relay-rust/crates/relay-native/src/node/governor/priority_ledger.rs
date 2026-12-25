@@ -301,7 +301,7 @@ impl PriorityLedger {
     }
 
     #[cfg(test)]
-    pub(super) fn tracked_accounts(&self) -> usize {
+    pub(super) const fn tracked_accounts(&self) -> usize {
         self.accounts.len()
     }
 }

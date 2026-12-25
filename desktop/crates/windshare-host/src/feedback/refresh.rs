@@ -77,7 +77,7 @@ impl RefreshFailures {
         self.active.iter().map(|(&source, active)| (source, active))
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.active.is_empty()
     }
 }
