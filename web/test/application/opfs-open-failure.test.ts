@@ -316,6 +316,7 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
         if (name === 'QuotaExceededError') {
           const failure = mapReceiverFailure(reported, String)
           assert(typeof failure !== 'string' && failure.kind === 'save-alternative')
+          expect(failure.reason).toBe('resumable-storage-full')
           expect(failure.choice.choiceId).toBe('portable:zip')
           failure.retry()
         } else {

@@ -91,6 +91,13 @@ function PreviewModal({
   const state = preview.state === 'image'
     ? { downloading: false, disabledReason: null }
     : singleFileDownloadState(fileId, downloadReadiness)
+  const setModalFileFailure = (failure: ReceiverFailure) => {
+    const next = typeof failure !== 'string' && failure.kind === 'save-alternative'
+      ? Object.freeze({ ...failure, retry: () => { setModalError(null); failure.retry() } })
+      : failure
+    setModalError({ kind: 'file', fileId, failure: next })
+  }
+
   const previewDownload: PreviewDownloadControl = {
     downloading: state.downloading,
     started: startedFeedback?.fileId === fileId,
@@ -100,14 +107,14 @@ function PreviewModal({
       const result = controller.downloadPreviewedFile({
         onAsyncFailure: failure => {
           if (!mountedRef.current) return false
-          setModalError({ kind: 'file', fileId, failure })
+          setModalFileFailure(failure)
           return true
         },
       })
       if (result.kind === 'saved-image') {
         showStartedFeedback(fileId)
       } else if (result.kind === 'failed') {
-        setModalError({ kind: 'file', fileId, failure: result.failure })
+        setModalFileFailure(result.failure)
       }
     },
   }

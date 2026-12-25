@@ -1,67 +1,76 @@
 import { classifyNativeError, type NativeErrorClass } from '../../transfer/fault'
 import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
-import type { BrowserOutputCapabilities, BrowserOutputWindow } from './contract'
 
-const ANDROID_WEBVIEW = /\bAndroid\b.*(?:;\s*wv\b|\bVia\/)/i
-
-export function directoryPickerProfile(userAgent = ''): Pick<BrowserOutputCapabilities, 'preferredTreeFormat'> {
-  // WebView delegates folder selection to the host app, which can cancel without showing a dialog.
-  return ANDROID_WEBVIEW.test(userAgent) ? { preferredTreeFormat: 'zip-archive' } : {}
+export interface DirectoryPickerWindow {
+  readonly showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>
 }
 
-// An abort before a human could interact is a ranking hint only. Never infer consent to download.
-const IMMEDIATE_ABORT_MS = 100
+// An abort before a human could interact suggests a host-rejected picker. Never infer consent to download.
+export const IMMEDIATE_PICKER_ABORT_MS = 100
+
+export type DirectoryPickerRejectionReason = 'abort' | 'immediate-abort' | 'unsupported' | 'other'
 
 export interface DirectoryPickerRejection {
   readonly kind: 'rejected'
   readonly error: unknown
-  readonly reason: 'abort' | 'immediate-abort' | 'unavailable' | 'other'
+  readonly reason: DirectoryPickerRejectionReason
 }
 
 export type DirectoryPickerResult =
   | Readonly<{ kind: 'selected'; handle: FileSystemDirectoryHandle }>
   | DirectoryPickerRejection
 
-function rejectionReason(errorClass: NativeErrorClass, elapsed: number): DirectoryPickerRejection['reason'] {
-  if (errorClass === 'abort') return elapsed < IMMEDIATE_ABORT_MS ? 'immediate-abort' : 'abort'
-  if (errorClass === 'not_supported' || errorClass === 'security' || errorClass === 'not_allowed') return 'unavailable'
+export interface StartDirectoryPickerOptions {
+  readonly windowPort: DirectoryPickerWindow
+  readonly choiceId: string
+  readonly attempt: number
+  readonly trace?: OutputTraceSource
+  readonly now?: () => number
+}
+
+function classifyRejection(errorClass: NativeErrorClass, elapsed: number): DirectoryPickerRejectionReason {
+  if (errorClass === 'abort') return elapsed < IMMEDIATE_PICKER_ABORT_MS ? 'immediate-abort' : 'abort'
+  if (errorClass === 'not_supported') return 'unsupported'
+  // Keep permission denials (`not_allowed`) and transient activation/context errors (`security`)
+  // distinct from browser incapability so desktop permission guidance stays intact.
   return 'other'
 }
 
 /** Preserve transient user activation and the caller's synchronous launch failure contract. */
 export function startDirectoryPicker(
-  windowPort: BrowserOutputWindow,
-  choiceId: string,
-  attempt: number,
-  trace?: OutputTraceSource,
+  options: StartDirectoryPickerOptions,
 ): DirectoryPickerRejection | Readonly<{ kind: 'pending'; result: Promise<DirectoryPickerResult> }> {
+  const { windowPort, choiceId, attempt, trace } = options
+  const now = options.now ?? (() => performance.now())
   const fields = { backend: 'file_system_access', choice_id: choiceId, picker_attempt: attempt }
-  const start = performance.now()
+  const start = now()
   emitOutputTrace(trace, 'output_reservation', { ...fields, transition: 'picker_requested' })
-  const rejected = (error: unknown): DirectoryPickerRejection => {
-    const elapsed = performance.now() - start
+  const fail = (error: unknown, explicitReason?: DirectoryPickerRejectionReason): DirectoryPickerRejection => {
+    const elapsed = now() - start
     const errorClass = classifyNativeError(error)
-    const reason = rejectionReason(errorClass, elapsed)
+    const reason = explicitReason ?? classifyRejection(errorClass, elapsed)
     emitOutputTrace(trace, 'output_reservation', {
       ...fields, transition: 'picker_rejected', elapsed_ms: Math.round(elapsed), error_class: errorClass, reason,
     })
-    return { kind: 'rejected', error, reason }
+    return Object.freeze({ kind: 'rejected', error, reason })
   }
   try {
     if (typeof windowPort.showDirectoryPicker !== 'function') {
-      throw new DOMException('Folder picker is unavailable in this browser', 'NotSupportedError')
+      return fail(new DOMException('Folder picker is unavailable in this browser', 'NotSupportedError'), 'unsupported')
     }
     const picked = windowPort.showDirectoryPicker({ mode: 'readwrite' })
     const result = Promise.resolve(picked).then((handle): DirectoryPickerResult => {
-      // An empty host response must never count as a successful pick or reach storage.
-      if (handle == null) return rejected(new DOMException('No folder was selected', 'AbortError'))
+      // Per spec, cancellation rejects with AbortError; resolving null/undefined indicates a broken host.
+      if (handle == null) {
+        return fail(new DOMException('Folder picker returned no directory handle', 'NotSupportedError'), 'unsupported')
+      }
       emitOutputTrace(trace, 'output_reservation', {
-        ...fields, transition: 'picker_selected', elapsed_ms: Math.round(performance.now() - start),
+        ...fields, transition: 'picker_selected', elapsed_ms: Math.round(now() - start),
       })
-      return { kind: 'selected', handle }
-    }, rejected)
-    return { kind: 'pending', result }
+      return Object.freeze({ kind: 'selected', handle })
+    }, error => fail(error))
+    return Object.freeze({ kind: 'pending', result })
   } catch (error) {
-    return rejected(error)
+    return fail(error)
   }
 }

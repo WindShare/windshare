@@ -14,7 +14,9 @@ import type { SaveUnavailableError } from './single-file'
 
 export type BrowserCapabilitiesState = 'probing' | 'ready' | 'failed'
 
-export type SaveUnavailableReason = 'storage-full' | 'portable-limit-exceeded' | 'no-safe-destination' | 'folder-picker-unavailable'
+export type SaveUnavailableReason = 'storage-full' | 'portable-limit-exceeded' | 'no-safe-destination'
+
+export type SaveAlternativeReason = 'resumable-storage-full' | 'folder-picker-unavailable'
 
 export type SingleFileDownloadOutcome =
   | Readonly<{ kind: 'started' }>

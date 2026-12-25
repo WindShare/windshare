@@ -571,10 +571,13 @@ export class ReceiverController {
 
   #applyReceiveSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
     const runtime = this.#receive.getSnapshot()
+    const clearAlternative =
+      typeof snapshot.error === 'object' &&
+      snapshot.error?.kind === 'save-alternative' &&
+      (runtime.activation !== null || runtime.offers?.selectionKey !== snapshot.output.offers?.selectionKey)
     return Object.freeze({
       ...snapshot,
-      error: runtime.activation && typeof snapshot.error === 'object' && snapshot.error?.kind === 'save-alternative'
-        ? null : snapshot.error,
+      error: clearAlternative ? null : snapshot.error,
       output: presentReceiveOutput(runtime, this.#language()),
       progress: receiverProgressSnapshot(runtime.progress),
       retained: runtime.retained,

@@ -6,8 +6,7 @@ import {
   type BrowserOutputWindow,
 } from '../../output/backends/contract'
 import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
-import type { DirectoryPickerResult } from '../../output/backends/directory-picker'
-import { classifyNativeError } from '../../transfer/fault'
+import { classifyNativeError, type NativeErrorClass } from '../../transfer/fault'
 import type { BrowserCapabilitiesState } from './contracts'
 
 export interface BrowserCapabilityCacheOptions {
@@ -87,14 +86,32 @@ export class BrowserCapabilityCache {
     })
   }
 
-  /** The owner publishes the new recommendation together with the end of the picker activation. */
-  recordDirectoryPicker(result: DirectoryPickerResult): void {
+  /** Restores direct folder preference once a host proves its directory picker works. */
+  markDirectoryPickerSelected(): boolean {
     const caps = this.#value
-    if (this.#isDisposed() || !caps?.fsa) return
-    if (result.kind === 'rejected' && result.reason !== 'immediate-abort' && result.reason !== 'unavailable') return
-    const preferredTreeFormat = result.kind === 'selected' ? 'directory-tree' : 'zip-archive'
-    if (preferredTreeFormat === (caps.preferredTreeFormat ?? 'directory-tree')) return
-    this.#value = Object.freeze({ ...caps, preferredTreeFormat })
+    if (this.#isDisposed() || caps === undefined || !caps.fsa || caps.preferredTreeFormat !== 'zip-archive') {
+      return false
+    }
+    this.#setCapabilities(Object.freeze({ ...caps, preferredTreeFormat: 'directory-tree' }))
+    this.#onStateChange()
+    return true
+  }
+
+  /**
+   * Clears cached FSA support after deterministic picker incapability (`NotSupportedError`,
+   * missing API, empty handle, or an immediate abort on a WebView-profiled host).
+   * Permission denials (`NotAllowedError`) and ambiguous faults must never call this method.
+   */
+  markFsaUnsupported(errorClass: NativeErrorClass = 'not_supported'): boolean {
+    if (this.#isDisposed() || this.#value === undefined || !this.#value.fsa) return false
+    this.#setCapabilities(Object.freeze({ ...this.#value, fsa: false }))
+    emitOutputTrace(this.#outputTrace, 'output_reservation', {
+      backend: 'file_system_access',
+      transition: 'capability_downgraded',
+      error_class: errorClass,
+    })
+    this.#onStateChange()
+    return true
   }
 
   /**

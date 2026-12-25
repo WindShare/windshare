@@ -1,12 +1,8 @@
 import type { CatalogEntry } from '../../catalog/records'
 import type { FrozenSelectionPolicy } from '../../catalog/selection'
 import type {
-  ArtifactOffers,
-  ReceiveOperationDisplay,
-  RestorePlatform,
-  SafeNameRestoreExportResult,
-  SafeNameRestorePlan,
-  SafeNameRestorePrepared,
+  ArtifactChoice, ArtifactOffers, ReceiveOperationDisplay, RestorePlatform,
+  SafeNameRestoreExportResult, SafeNameRestorePlan, SafeNameRestorePrepared,
 } from '../../output/model'
 import { ORIGINAL_FILE_MEDIA_TYPE, triggerBrowserDownload } from '../../output/backends/browser-handoff'
 import {
@@ -65,11 +61,12 @@ import { ExecutionState, WorkspaceTask, type RetainedLocalCommand } from './exec
 import { ReceiveStorage, type ReceiveStoreAccess } from './receive-storage'
 import { RetainedTaskActions, type RetainedActionCallbacks } from './retained-actions'
 import { RetainedTaskInventory } from './retained-inventory'
-import { newDownloadTask, openNewOutputSession, reconcileOpfsOpenFailure } from './session-opener'
+import {
+  newDownloadTask, openNewOutputSession, reconcileDirectoryPickerRejection, reconcileOpfsOpenFailure,
+} from './session-opener'
 import { ReceiveSessionRunner, type SessionRunCallbacks } from './session-runner'
 import {
   ReceiveBlockedError,
-  SaveUnavailableError,
   startSingleFileDownloadFlow,
   type SingleFileDownloadOptions,
   type SingleFileLaunchContext,
@@ -540,11 +537,12 @@ export class ReceiveCoordinator {
     }
     let pickedFolder: Promise<DirectoryPickerResult> | undefined
     if (kind === 'waiting-picker') {
-      const picker = startDirectoryPicker(
-        this.#options.windowPort, request.choice.choiceId, ++this.#pickerAttempt, this.#options.outputTrace,
-      )
+      const picker = startDirectoryPicker({
+        windowPort: this.#options.windowPort, choiceId: request.choice.choiceId, attempt: ++this.#pickerAttempt,
+        ...(this.#options.outputTrace === undefined ? {} : { trace: this.#options.outputTrace }),
+      })
       if (picker.kind === 'rejected') {
-        const error = this.#releaseRejectedPicker(token, picker, request)
+        const error = this.#releaseRejectedPicker(token, picker, request, callbacks)
         if (reportSyncPickerError && error !== undefined) this.#reportError(error)
         return Object.freeze({ kind: 'failed', error: error ?? picker.error })
       }
@@ -591,15 +589,22 @@ export class ReceiveCoordinator {
     this.#publish()
   }
 
-  #releaseRejectedPicker(token: symbol, result: DirectoryPickerRejection, request: DownloadLaunchRequest): unknown {
+  #releaseRejectedPicker(
+    token: symbol, result: DirectoryPickerRejection, request: DownloadLaunchRequest, callbacks?: SessionRunCallbacks,
+  ): unknown {
     if (!this.#execution.releaseTransferIfOwned(token)) return
-    this.#capabilities.recordDirectoryPicker(result)
-    this.#publishWithCurrentOffers()
-    if (result.reason === 'abort') return
-    if (request.shape.kind === 'tree' && result.reason !== 'other') {
-      return new SaveUnavailableError('folder-picker-unavailable')
-    }
-    return result.reason === 'immediate-abort' ? undefined : result.error
+    const before = this.#capabilities.value
+    const error = reconcileDirectoryPickerRejection(
+      result, this.#capabilities, request, alternative => this.#retryAlternative(request, alternative, callbacks),
+    )
+    if (this.#capabilities.value === before) this.#publish()
+    return error
+  }
+
+  #retryAlternative(request: DownloadLaunchRequest, alternative: ArtifactChoice, callbacks?: SessionRunCallbacks): void {
+    // A shortcut can target a different file than the selection currently in the picker.
+    if (this.#disposed || this.#options.currentJoinedShare() !== request.joined || this.startBlockedReason() !== null) return
+    this.#launchChoice({ ...request, choice: alternative }, callbacks, true)
   }
 
   async #executeNewDownload(
@@ -612,14 +617,13 @@ export class ReceiveCoordinator {
     if (pickedFolder !== undefined) {
       const result = await pickedFolder
       if (result.kind === 'rejected') {
-        const error = this.#releaseRejectedPicker(token, result, request)
+        const error = this.#releaseRejectedPicker(token, result, request, callbacks)
         if (error !== undefined) this.#dispatchAsyncError(error, callbacks?.onAsyncError)
         return
       }
       if (!this.#execution.transitionToOpening(token)) return
       parentHandle = result.handle
-      this.#capabilities.recordDirectoryPicker(result)
-      this.#publishWithCurrentOffers()
+      if (!this.#capabilities.markDirectoryPickerSelected()) this.#publish()
     }
     await this.#storage.run(access => this.#openDownload(access, request, token, parentHandle, callbacks))
   }
@@ -657,9 +661,7 @@ export class ReceiveCoordinator {
     } catch (error) {
       const reported = choice.backend === 'opfs'
         ? reconcileOpfsOpenFailure(error, this.#capabilities, request, alternative => {
-          // A shortcut can target a different file than the selection currently in the picker.
-          if (this.#disposed || this.#options.currentJoinedShare() !== joined || this.startBlockedReason() !== null) return
-          this.#launchChoice({ ...request, choice: alternative }, callbacks, true)
+          this.#retryAlternative(request, alternative, callbacks)
         })
         : error
       this.#releaseFailedOpen(token, reported, callbacks?.onAsyncError)

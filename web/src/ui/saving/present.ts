@@ -29,7 +29,7 @@ interface SavingRequest {
   readonly localChoice?: Readonly<{ choiceId: string; reason: ReceiveBlockReason | null }> | null
 }
 
-type PrimaryAction = Pick<SavingRequest, 'intent' | 'scope' | 'actionLabel'> & { readonly showArchive: boolean }
+type PrimaryAction = Pick<SavingRequest, 'intent' | 'scope' | 'actionLabel'>
 
 function choiceBlockedReason(choice: ArtifactChoice, input: SavingRequest): ReceiveBlockReason | null {
   if (input.localChoice != null && choice.choiceId === input.localChoice.choiceId) {
@@ -45,15 +45,12 @@ export function presentSavingActions(input: SavingRequest, language: Language = 
   const choices = [offers.primary, ...offers.alternatives]
   const primaryBlockedBy = choiceBlockedReason(offers.primary, input)
   const disabledReason = presentReceiveReason(primaryBlockedBy, language)
-  // Make a change of format visible before the next click when both folder and ZIP are possible.
-  const showArchive = offers.primary.singleFileArchive !== undefined ||
-    (offers.primary.artifactKind === 'zip-archive' && offers.alternatives.some(choice => choice.backend === 'fsa'))
-  const primary = savingChoice(offers.primary, disabledReason, language, { ...input, showArchive })
+  const primary = savingChoice(offers.primary, disabledReason, language, input)
   const alternatives = groupOutcomes(choices, input, language)
   let reason = 'eligible-route'
   if (primary.outcome === 'original-file') reason = 'original-file-default'
   if (primary.outcome === 'folder') reason = 'hierarchy-preserving-default'
-  if (showArchive) reason = 'browser-compatible-archive'
+  if (offers.primary.singleFileArchive !== undefined) reason = 'browser-compatible-archive'
 
   const hasAlternatives = offers.alternatives.length > 0
 
@@ -97,7 +94,9 @@ function groupOutcomes(
   language: Language,
 ): readonly SavingOutcome[] {
   const result: SavingOutcome[] = []
-  for (const kind of ['original-file', 'folder', 'zip'] as const) {
+  // Lead with whichever outcome family currently owns the primary recommendation.
+  const kinds = [...new Set(choices.map(outcome))]
+  for (const kind of kinds) {
     const [primary, ...remaining] = choices.filter(choice => outcome(choice) === kind)
     if (primary === undefined) continue
     const alternatives = remaining
@@ -138,7 +137,7 @@ export function choiceLabel(
   action?: PrimaryAction,
 ): string {
   const t = receiverCopy[language].saving
-  if (action?.showArchive) {
+  if (choice.singleFileArchive !== undefined && action !== undefined) {
     if (action.intent === 'redownload') return t.downloadZipAgain
     return action.scope === 'selected' ? t.downloadSelectedZip : t.downloadZip
   }
@@ -236,9 +235,6 @@ export function presentSaveUnavailable(
   reason: SaveUnavailableReason,
   saving: typeof receiverCopy.en.saving,
 ): Readonly<{ description: string; desktopGuidance: string | null }> {
-  if (reason === 'folder-picker-unavailable') {
-    return { description: saving.folderPickerUnavailable, desktopGuidance: null }
-  }
   if (reason === 'storage-full') {
     return { description: saving.storageFull, desktopGuidance: saving.desktopGuidance }
   }

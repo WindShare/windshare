@@ -12,7 +12,7 @@ import type { SettledTransferJobResult } from '../../transfer/job'
 import type { ReceiveStore } from '../store/database'
 import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type StoredTaskFileSummary, type TaskTargetRecord } from '../store/types'
 import { singleFileZipBytes } from '../zip/policy'
-import { directoryPickerProfile } from './directory-picker'
+import type { DirectoryPickerWindow } from './directory-picker'
 import {
   browserHandoffProfile,
   singleFileArchive,
@@ -29,14 +29,20 @@ export const PORTABLE_MAX_BYTES = 64n * MEBIBYTE
 /** Shared diagnostic detail when single-file settlement sees `completed` without any committed file. */
 export const MISSING_COMMITTED_FILE_MESSAGE = 'Missing committed browser file'
 
-export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSupportRuntime {
+const ANDROID_WEBVIEW = /\bAndroid\b.*(?:;\s*wv\b|\bVia\/)/i
+
+export function directoryPickerProfile(userAgent = ''): Pick<BrowserOutputCapabilities, 'preferredTreeFormat'> {
+  // WebView delegates folder selection to the host app, which can cancel without showing a dialog.
+  return ANDROID_WEBVIEW.test(userAgent) ? { preferredTreeFormat: 'zip-archive' } : {}
+}
+
+export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSupportRuntime, DirectoryPickerWindow {
   readonly indexedDB?: IDBFactory
   readonly navigator?: {
     readonly userAgent?: string
     readonly locks?: LockManager
     readonly storage?: StorageManager
   }
-  readonly showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>
 }
 
 export interface BrowserOutputCapabilities extends FileDownloadPolicy {

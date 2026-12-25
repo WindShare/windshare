@@ -1,6 +1,6 @@
 import type { SingleFileDownloadOutcome } from '../../application/receive/contracts'
 import { ReplacementFileNotFoundError } from '../../application/browser-share/source-replacement'
-import { OpfsQuotaAlternativeError } from '../../application/receive/session-opener'
+import { SaveAlternativeError } from '../../application/receive/session-opener'
 import { ReceiveBlockedError, SaveUnavailableError } from '../../application/receive/single-file'
 import { CryptoError } from '../../crypto/errors'
 import { confirmedShareEnd, InitialDescriptorAuthenticationError, isRelayAccessDenied } from '../../receiver/recovery-failure'
@@ -50,8 +50,13 @@ export function mapReceiverFailure(
   error: unknown,
   publicError: (error: unknown) => string,
 ): ReceiverFailure {
-  if (error instanceof OpfsQuotaAlternativeError) {
-    return Object.freeze({ kind: 'save-alternative', choice: error.choice, retry: error.retry })
+  if (error instanceof SaveAlternativeError) {
+    return Object.freeze({
+      kind: 'save-alternative',
+      reason: error.reason,
+      choice: error.choice,
+      retry: error.retry,
+    })
   }
   if (error instanceof SaveUnavailableError) {
     return Object.freeze({ kind: 'save-unavailable', reason: error.reason })

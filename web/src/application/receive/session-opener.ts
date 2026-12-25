@@ -6,15 +6,16 @@ import {
   type OutputSessionHandle,
   type StartBackendTaskInput,
 } from '../../output/backends/contract'
+import type { DirectoryPickerRejection } from '../../output/backends/directory-picker'
 import { openNewFSASession } from '../../output/backends/fsa'
 import { browserOPFSEnvironment, openNewOPFSSession, type OPFSEnvironment } from '../../output/backends/opfs'
 import { openPortableSession } from '../../output/backends/portable'
 import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
 import { NativeOutputInitializationError } from '../../output/native-object/errors'
-import { classifyNativeError, isQuotaExceededError } from '../../transfer/fault'
+import { classifyNativeError, isQuotaExceededError, type NativeErrorClass } from '../../transfer/fault'
 import { createTaskId, selectionForResume } from '../../transfer/selection'
 import { initialReceiveState } from '../../transfer/state'
-import type { DownloadLaunchRequest } from './contracts'
+import type { DownloadLaunchRequest, SaveAlternativeReason } from './contracts'
 import type { ReceiveStoreAccess } from './receive-storage'
 import { SaveUnavailableError } from './single-file'
 
@@ -92,16 +93,84 @@ export interface OpfsOpenFailureCapabilities {
   markOpfsUnsupported(): void
 }
 
-export class OpfsQuotaAlternativeError extends Error {
+export interface DirectoryPickerFailureCapabilities {
+  readonly value: BrowserOutputCapabilities | undefined
+  markFsaUnsupported(errorClass?: NativeErrorClass): boolean
+}
+
+export class SaveAlternativeError extends Error {
+  readonly reason: SaveAlternativeReason
   readonly choice: ArtifactChoice
   readonly retry: () => void
 
-  constructor(cause: unknown, choice: ArtifactChoice, retry: () => void) {
-    super('Insufficient browser storage for resumable download', { cause })
-    this.name = 'OpfsQuotaAlternativeError'
+  constructor(
+    reason: SaveAlternativeReason,
+    choice: ArtifactChoice,
+    retry: () => void,
+    cause?: unknown,
+  ) {
+    super(
+      reason === 'folder-picker-unavailable'
+        ? 'Folder picker is unavailable for this download'
+        : 'Insufficient browser storage for resumable download',
+      cause === undefined ? undefined : { cause },
+    )
+    this.name = 'SaveAlternativeError'
+    this.reason = reason
     this.choice = choice
     this.retry = retry
   }
+}
+
+/**
+ * Reconciles a rejected directory picker attempt without silently starting another format:
+ * - Normal cancellation (`abort`) clears activation with no error or capability change.
+ * - Permission denials (`NotAllowedError`), `SecurityError`, and unexpected faults (`other`)
+ *   preserve their native error semantics without demoting direct folder saving.
+ * - Deterministic host incapability (`unsupported`, or `immediate-abort` on a WebView-profiled
+ *   host) disables cached FSA support and surfaces either a one-click non-FSA alternative or
+ *   the resulting `SaveUnavailableError`.
+ * - Ambiguous `immediate-abort` on non-WebView hosts leaves capabilities untouched so desktop
+ *   sessions are never poisoned, offering a one-off non-FSA alternative only when one fits.
+ */
+export function reconcileDirectoryPickerRejection(
+  rejection: DirectoryPickerRejection,
+  capabilities: DirectoryPickerFailureCapabilities,
+  request: Pick<DownloadLaunchRequest, 'shape' | 'key'>,
+  retry: (choice: ArtifactChoice) => void,
+): unknown {
+  if (rejection.reason === 'abort') return undefined
+  if (rejection.reason === 'other') return rejection.error
+
+  const deterministic =
+    rejection.reason === 'unsupported' ||
+    capabilities.value?.preferredTreeFormat === 'zip-archive'
+
+  if (deterministic) {
+    capabilities.markFsaUnsupported(classifyNativeError(rejection.error))
+  }
+
+  const caps = capabilities.value
+  if (caps === undefined) return rejection.reason === 'immediate-abort' ? undefined : rejection.error
+
+  const offers = planArtifactOffers({
+    epoch: 0n,
+    selectionKey: request.key,
+    shape: request.shape,
+    capabilities: deterministic ? caps : { ...caps, fsa: false },
+  })
+  if (offers.kind === 'ready') {
+    return new SaveAlternativeError(
+      'folder-picker-unavailable',
+      offers.primary,
+      () => retry(offers.primary),
+      rejection.error,
+    )
+  }
+  if (deterministic && offers.kind === 'unavailable') {
+    return new SaveUnavailableError(offers.reason)
+  }
+  return undefined
 }
 
 /**
@@ -129,7 +198,7 @@ export function reconcileOpfsOpenFailure(
     const choice = [offers.primary, ...offers.alternatives].find(
       candidate => candidate.artifactKind === request.choice.artifactKind,
     ) ?? offers.primary
-    return new OpfsQuotaAlternativeError(error, choice, () => retry(choice))
+    return new SaveAlternativeError('resumable-storage-full', choice, () => retry(choice), error)
   }
   if (error instanceof NativeOutputInitializationError && classifyNativeError(error) === 'not_supported') {
     capabilities.markOpfsUnsupported()

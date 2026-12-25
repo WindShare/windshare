@@ -5,6 +5,20 @@ import { usePreferences } from '../preferences/use-preferences'
 import type { ReceiverFailure } from '../model'
 import { choiceLabel, presentSaveUnavailable } from '../saving'
 
+function SaveAlternativeNotice({ failure, language }: {
+  readonly failure: Extract<ReceiverFailure, { readonly kind: 'save-alternative' }>
+  readonly language: ReturnType<typeof usePreferences>['language']
+}) {
+  const saving = receiverCopy[language].saving
+  const headline = failure.reason === 'folder-picker-unavailable'
+    ? saving.folderPickerUnavailable
+    : saving.resumableStorageFull
+  return <div>
+    <p>{headline} {failure.choice.resumeSupport === 'none' && saving.quickRetryNotice}</p>
+    <button type="button" className="quiet-action" onClick={failure.retry}>{choiceLabel(failure.choice, language)}</button>
+  </div>
+}
+
 export function FailureNotice({ failure, context, children }: {
   readonly children?: ReactNode
   readonly failure: ReceiverFailure
@@ -24,11 +38,7 @@ export function FailureNotice({ failure, context, children }: {
   }
   if (typeof failure !== 'string' && failure.kind === 'blocked') return <p>{receiverCopy[language].admission[failure.reason]}</p>
   if (typeof failure !== 'string' && failure.kind === 'save-alternative') {
-    const saving = receiverCopy[language].saving
-    return <div>
-      <p>{saving.resumableStorageFull} {failure.choice.resumeSupport === 'none' && saving.quickRetryNotice}</p>
-      <button type="button" className="quiet-action" onClick={failure.retry}>{choiceLabel(failure.choice, language)}</button>
-    </div>
+    return <SaveAlternativeNotice failure={failure} language={language} />
   }
   if (typeof failure !== 'string' && failure.kind === 'save-unavailable') {
     const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, receiverCopy[language].saving)

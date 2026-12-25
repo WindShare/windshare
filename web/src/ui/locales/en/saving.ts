@@ -56,7 +56,7 @@ export const saving = {
   storageFull: 'Not enough browser storage for this selection. Free space or select fewer items.',
   tooLarge: 'This selection is too large for direct browser download.',
   cannotSave: 'This browser cannot save the selected items.',
-  folderPickerUnavailable: 'No folder was selected. Try another browser to save directly to a folder.',
+  folderPickerUnavailable: 'Could not open the folder picker.',
   desktopGuidance: 'Too large for browser saving. Open this share link in the WindShare desktop app or run wind get.',
   recommended: 'Recommended',
   downloadAction: 'Download action',
