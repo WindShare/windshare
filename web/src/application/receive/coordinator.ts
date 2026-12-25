@@ -189,7 +189,6 @@ export class ReceiveCoordinator {
       startBlockedReason: () => this.startBlockedReason(),
       isDisposed: () => this.#disposed,
       publish: () => this.#publish(),
-      reportError: error => this.#reportError(error),
       dispatchAsyncError: (error, custom) => this.#dispatchAsyncError(error, custom),
     })
     this.#singleFileContext = this.#createSingleFileContext()
@@ -314,7 +313,7 @@ export class ReceiveCoordinator {
     const key = selectionKey(spec)
     const previousSelectionKey = this.#offers?.selectionKey ?? null
     if (previousSelectionKey !== null && previousSelectionKey !== key) {
-      this.#launcher.clearPendingAlternative()
+      this.#launcher.selectionChanged()
     }
     this.#selectionSpec = spec
     this.#selectionPolicy = frozen
@@ -413,7 +412,7 @@ export class ReceiveCoordinator {
       this.#reportError(error)
       return false
     }
-    this.#launcher.clearPendingAlternative()
+    this.#launcher.clearPendingRetry()
     this.#workspace.completeSettled(record)
     this.#inventory.upsertRecord(record)
     this.#publish()
@@ -428,21 +427,18 @@ export class ReceiveCoordinator {
     const resolved = this.#resolveReadyChoice(choiceId, 'remote')
     if (resolved === undefined) return false
     const selection = this.#selectionPolicy ?? policyFromSelectionSpec(resolved.spec)
-    const launched = this.#launcher.launch(
-      { ...resolved, selection, display },
-      undefined,
-      true,
-    )
+    const launched = this.#launcher.launchDraft({ ...resolved, selection, display })
+    if (launched.kind === 'failed') this.#reportError(launched.error)
     return launched.kind === 'started' || launched.kind === 'waiting-picker'
   }
 
-  hasPendingSaveAlternative(attemptId: string): boolean {
-    return !this.#disposed && this.#launcher.hasPendingAlternative(attemptId)
+  hasPendingSaveRetry(attemptId: string): boolean {
+    return !this.#disposed && this.#launcher.hasPendingRetry(attemptId)
   }
 
-  retrySaveAlternative(attemptId: string): boolean {
+  retrySave(attemptId: string): boolean {
     if (this.#disposed) return false
-    return this.#launcher.retryAlternative(attemptId)
+    return this.#launcher.retrySave(attemptId)
   }
 
   #resolveReadyChoice(choiceId: string, mode: 'local' | 'remote') {
@@ -468,13 +464,12 @@ export class ReceiveCoordinator {
   }
 
   cancelActivation(): void {
-    if (!this.#execution.cancelWaitingPicker()) return
-    this.#publish()
+    this.#launcher.cancelWaitingPicker()
   }
 
   startNewDownload(): void {
     if (this.#execution.isTransferActive) return
-    this.#launcher.clearPendingAlternative()
+    this.#launcher.clearPendingRetry()
     this.#workspace.clear()
     this.#publish()
   }
@@ -504,7 +499,8 @@ export class ReceiveCoordinator {
     this.#lastShape = null
     this.#selectionSpec = null
     this.#selectionPolicy = null
-    this.#launcher.clearPendingAlternative()
+    this.#launcher.selectionChanged()
+    this.#launcher.clearPendingRetry()
     this.#execution.clearPreRunningTransfer()
     if (!this.#execution.isRunning) this.#workspace.clear()
     this.#publish()
@@ -517,7 +513,7 @@ export class ReceiveCoordinator {
     this.#lifetimeAbort.abort()
     this.#offerAbort?.abort()
     this.#lastShape = null
-    this.#launcher.clearPendingAlternative()
+    this.#launcher.clearPendingRetry()
     this.#sessions.dispose()
     this.#execution.dispose()
     this.#workspace.clearActiveIfRunning()
@@ -531,7 +527,7 @@ export class ReceiveCoordinator {
       isDisposed: () => this.#disposed,
       currentJoinedShare: () => this.#options.currentJoinedShare(),
       startBlockedReason: () => this.startBlockedReason(),
-      launchChoice: (request, options) => this.#launcher.launch(request, launchCallbacks(options), false),
+      launchChoice: (request, options) => this.#launcher.launchShortcut(request, launchCallbacks(options)),
       dispatchAsyncError: (error, custom) => this.#dispatchAsyncError(error, custom),
     }
   }
@@ -542,12 +538,12 @@ export class ReceiveCoordinator {
     callbacks: RetainedActionCallbacks | undefined,
   ): void {
     if (action === 'continue') {
-      this.#launcher.clearPendingAlternative()
+      this.#launcher.clearPendingRetry()
       void this.#retainedActions.runContinue(taskId, callbacks)
       return
     }
     if (isLocalRetainedAction(action)) {
-      this.#launcher.clearPendingAlternative()
+      this.#launcher.clearPendingRetry()
       void this.#retainedActions.runLocalAction(taskId, action, callbacks)
     }
   }
@@ -616,7 +612,7 @@ export class ReceiveCoordinator {
       capabilitiesState: this.#capabilities.state,
       shortcutArchive: this.#capabilities.shortcutArchive,
       activation: this.#execution.activation,
-      pendingSaveAlternativeId: this.startBlockedReason() === null ? this.#launcher.activeAttemptId : null,
+      pendingSaveRetryId: this.startBlockedReason() === null ? this.#launcher.pendingRetryId : null,
       activeTaskId: this.#execution.isRunning ? this.#workspace.activeTaskId() : null,
       activeSingleFileId: this.#execution.activeSingleFileId,
       activeSelectionKey: this.#workspace.selectionKey,

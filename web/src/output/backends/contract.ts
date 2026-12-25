@@ -1,4 +1,6 @@
-import type { ArtifactChoice, ArtifactOffers, FileDownloadPolicy, OfferResumeSupport, SaveBackendKind } from '../model/offers'
+import {
+  PORTABLE_MAX_MIB, type ArtifactChoice, type ArtifactOffers, type FileDownloadPolicy, type OfferResumeSupport, type SaveBackendKind,
+} from '../model/offers'
 import type { ReceiveOperationDisplay } from '../model/operation-display'
 import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
 import type { NativeSupportProbeResult } from '../native-object/contracts'
@@ -11,7 +13,7 @@ import type { RecoveryScope } from '../../transfer/recovery-scope'
 import type { SettledTransferJobResult } from '../../transfer/job'
 import type { ReceiveStore } from '../store/database'
 import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type StoredTaskFileSummary, type TaskTargetRecord } from '../store/types'
-import { singleFileZipBytes } from '../zip/policy'
+import { minimumTreeZipBytes, singleFileZipBytes } from '../zip/policy'
 import { hasUnverifiedDirectoryPicker, type DirectoryPickerWindow } from './directory-picker'
 import {
   browserHandoffProfile,
@@ -24,8 +26,7 @@ const MEBIBYTE = 1024n * 1024n
 
 /** Small complete single files prefer an instant browser download without picker/OPFS ceremony. */
 export const SMALL_FILE_PORTABLE_THRESHOLD_BYTES = 16n * MEBIBYTE
-/** Portable in-memory Blob assembly is capped to protect browser tab memory. */
-export const PORTABLE_MAX_BYTES = 64n * MEBIBYTE
+export const PORTABLE_MAX_BYTES = PORTABLE_MAX_MIB * MEBIBYTE
 /** Shared diagnostic detail when single-file settlement sees `completed` without any committed file. */
 export const MISSING_COMMITTED_FILE_MESSAGE = 'Missing committed browser file'
 
@@ -46,7 +47,7 @@ export interface BrowserOutputCapabilities extends FileDownloadPolicy {
    * Directory picker capability usable by the FSA save backend (requires both
    * IndexedDB for task persistence and `showDirectoryPicker`):
    * - `unavailable`: API/IndexedDB missing, or runtime proved the picker cannot open.
-   * - `unverified`: exposed on an Android WebView bridge whose host may abort without showing a dialog.
+   * - `unverified`: a WebView advertises the picker but has yet to return a handle.
    * - `available`: standard host, or an unverified host that already returned a directory handle.
    */
   readonly directoryPicker: DirectoryPickerCapability
@@ -276,10 +277,14 @@ function planTreeOffers(
   })
 
   const choices: ArtifactRoute[] = []
-  const zip = selectTreeZipChoice(shape, caps, zipArtifact)
-  if (zip !== null) choices.push(zip)
-  if (shouldOfferQuickPortableZip(shape, caps, zip)) {
-    choices.push(makeChoice('portable:zip', 'portable', zipArtifact, shape.knownBytes))
+  const zipBytes = minimumTreeZipBytes(shape)
+  const workspace = fitsOpfs(caps, zipBytes)
+  if (workspace) choices.push(makeChoice('opfs:zip', 'opfs', zipArtifact, zipBytes))
+  // When the workspace is unavailable, keep the last browser route open until
+  // the known entries alone exceed the cap. Discovery continues during transfer.
+  const quickAlternative = shape.complete && shape.knownBytes <= SMALL_FILE_PORTABLE_THRESHOLD_BYTES
+  if (caps.portable && zipBytes <= PORTABLE_MAX_BYTES && (!workspace || quickAlternative)) {
+    choices.push(makeChoice('portable:zip', 'portable', zipArtifact, zipBytes))
   }
   switch (caps.directoryPicker) {
     case 'available':
@@ -297,7 +302,7 @@ function planTreeOffers(
       kind: 'unavailable',
       epoch,
       selectionKey,
-      reason: unavailableOfferReason(caps, shape.knownBytes),
+      reason: unavailableOfferReason(caps, zipBytes),
     })
   }
 
@@ -314,30 +319,6 @@ function readyOffers(epoch: bigint, selectionKey: string, routes: readonly Artif
     primary: choices[0]!,
     alternatives: Object.freeze(choices.slice(1)),
   })
-}
-
-function selectTreeZipChoice(
-  shape: Extract<SelectionShape, { kind: 'tree' }>,
-  caps: BrowserOutputCapabilities,
-  zipArtifact: ResolvedArtifactSpec,
-): ArtifactRoute | null {
-  if (fitsOpfs(caps, shape.knownBytes)) {
-    return makeChoice('opfs:zip', 'opfs', zipArtifact, shape.knownBytes)
-  }
-  // knownBytes is a monotonic lower bound, so reject portable ZIP as soon as it exceeds the cap.
-  if (caps.portable && shape.knownBytes <= PORTABLE_MAX_BYTES) {
-    return makeChoice('portable:zip', 'portable', zipArtifact, shape.knownBytes)
-  }
-  return null
-}
-
-function shouldOfferQuickPortableZip(
-  shape: Extract<SelectionShape, { kind: 'tree' }>,
-  caps: BrowserOutputCapabilities,
-  zip: ArtifactRoute | null,
-): boolean {
-  return caps.opfs && caps.portable && zip?.backend === 'opfs' &&
-    shape.complete && shape.knownBytes <= SMALL_FILE_PORTABLE_THRESHOLD_BYTES
 }
 
 function fitsOpfs(caps: FileDownloadPolicy, bytes: bigint): boolean {

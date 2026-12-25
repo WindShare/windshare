@@ -379,7 +379,8 @@ describe('receive session shutdown', () => {
     const share = {
       ...f.share, selection,
       inspectSelection: async () => ({
-        kind: 'tree', suggestedName: 'Pair', rootPath: [], knownFileCount: 2, knownBytes: 16n, complete: true,
+        kind: 'tree', suggestedName: 'Pair', rootPath: [], knownBytes: 16n, complete: true,
+        knownFileCount: 2, knownDirectoryCount: 0, knownPathBytes: 12,
       }),
     } as unknown as JoinedBrowserShare
     const receive = f.coordinator({ currentJoinedShare: () => share })

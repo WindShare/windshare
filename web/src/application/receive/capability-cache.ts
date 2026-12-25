@@ -6,7 +6,7 @@ import {
   type BrowserOutputWindow,
 } from '../../output/backends/contract'
 import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
-import { classifyNativeError, type NativeErrorClass } from '../../transfer/fault'
+import { classifyNativeError } from '../../transfer/fault'
 import type { BrowserCapabilitiesState } from './contracts'
 
 export interface BrowserCapabilityCacheOptions {
@@ -86,7 +86,6 @@ export class BrowserCapabilityCache {
     })
   }
 
-  /** Promotes direct folder saving once an unverified host proves its directory picker works. */
   markDirectoryPickerSelected(): boolean {
     const caps = this.#value
     if (this.#isDisposed() || caps === undefined || caps.directoryPicker !== 'unverified') {
@@ -97,19 +96,15 @@ export class BrowserCapabilityCache {
     return true
   }
 
-  /**
-   * Clears cached directory picker support after deterministic picker incapability
-   * (`NotSupportedError`, missing API, empty handle, or an immediate abort on an unverified host).
-   * Permission denials (`NotAllowedError`) and ambiguous faults must never call this method.
-   */
-  markDirectoryPickerUnavailable(errorClass: NativeErrorClass = 'not_supported'): boolean {
+  /** Only a missing or unsupported API or an invalid result rules out future picks. */
+  markDirectoryPickerUnsupported(): boolean {
     const caps = this.#value
     if (this.#isDisposed() || caps === undefined || caps.directoryPicker === 'unavailable') return false
     this.#setCapabilities(Object.freeze({ ...caps, directoryPicker: 'unavailable' }))
     emitOutputTrace(this.#outputTrace, 'output_reservation', {
       backend: 'file_system_access',
       transition: 'capability_downgraded',
-      error_class: errorClass,
+      error_class: 'not_supported',
     })
     this.#onStateChange()
     return true

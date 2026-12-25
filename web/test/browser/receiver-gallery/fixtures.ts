@@ -155,6 +155,8 @@ export async function gallerySnapshot(scenario: Scenario): Promise<GallerySnapsh
           suggestedName: 'Summer photos',
           rootPath: ['Summer photos'],
           knownFileCount: 12,
+          knownDirectoryCount: 0,
+          knownPathBytes: 288,
           knownBytes: 6_710_886n,
           complete: true,
         },

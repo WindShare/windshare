@@ -363,7 +363,9 @@ describe('preview target download, single-photo blob reuse, and workspace task d
       }),
       createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
-        kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 4, knownBytes: 400n, complete: true,
+        kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 4,
+        knownBytes: 400n, complete: true,
+        knownDirectoryCount: 0, knownPathBytes: 32,
       }),
       subscribeCatalogScanProgress: () => () => undefined,
       subscribePathActivity: () => () => undefined,
@@ -718,7 +720,9 @@ describe('single-photo blob reuse, preview picker isolation, and workspace task 
       }),
       createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
-        kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2, knownBytes: 80n * mib, complete: true,
+        kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2,
+        knownBytes: 80n * mib, complete: true,
+        knownDirectoryCount: 0, knownPathBytes: 16,
       }),
       subscribeCatalogScanProgress: () => () => undefined,
       subscribePathActivity: () => () => undefined,
@@ -901,7 +905,9 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
       }),
       createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
-        kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2, knownBytes: fileA.expectedSize + fileB.expectedSize, complete: true,
+        kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2,
+        knownBytes: fileA.expectedSize + fileB.expectedSize, complete: true,
+        knownDirectoryCount: 0, knownPathBytes: fileA.name.length + fileB.name.length,
       }),
       subscribeCatalogScanProgress: () => () => undefined,
       subscribePathActivity: () => () => undefined,
@@ -1085,7 +1091,9 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
       }),
       createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
-        kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2, knownBytes: 16n, complete: true,
+        kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2,
+        knownBytes: 16n, complete: true,
+        knownDirectoryCount: 0, knownPathBytes: 16,
       }),
       subscribeCatalogScanProgress: () => () => undefined,
       subscribePathActivity: () => () => undefined,

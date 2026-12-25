@@ -68,7 +68,7 @@ export class ReceiverController {
   readonly #unsubscribePreferences: (() => void) | undefined
   readonly #operationTransitions: ReceiveOperationTransitions
   readonly #draftScope = new SelectionDraftScope()
-  #saveAlternativeScope: Readonly<{ attemptId: string; scope: 'share' | 'preview' }> | null = null
+  #saveRetryScope: Readonly<{ attemptId: string; scope: 'share' | 'preview' }> | null = null
   #snapshot: ReceiverSnapshot
   #transitionBase: ReceiverSnapshot | undefined
   #joined: JoinedBrowserShare | undefined
@@ -348,7 +348,7 @@ export class ReceiverController {
       display: Object.freeze({ objectLabel: entry.name, createdAtMilliseconds: Date.now() }),
     })
     const failure = outcomeFailure(outcome, error => this.#publicError(error))
-    if (failure !== null) this.#publish({ ...this.#snapshot, error: this.#recordAlternativeScope(failure, 'share') })
+    if (failure !== null) this.#publish({ ...this.#snapshot, error: this.#recordRetryScope(failure, 'share') })
     return outcome
   }
 
@@ -403,27 +403,27 @@ export class ReceiverController {
     })
     const result = previewDownloadResultFromOutcome(outcome, error => this.#publicError(error))
     return result.kind === 'failed'
-      ? Object.freeze({ kind: 'failed', failure: this.#recordAlternativeScope(result.failure, 'preview') })
+      ? Object.freeze({ kind: 'failed', failure: this.#recordRetryScope(result.failure, 'preview') })
       : result
   }
 
-  retrySaveAlternative(attemptId: string): boolean {
+  retrySave(attemptId: string): boolean {
     if (this.#disposed) return false
     const currentError = this.#snapshot.error
     const matchesShareError =
       typeof currentError === 'object' &&
-      currentError?.kind === 'save-alternative' &&
+      currentError?.kind === 'save-retry' &&
       currentError.attemptId === attemptId
-    if (!this.#receive.hasPendingSaveAlternative(attemptId)) {
+    if (!this.#receive.hasPendingSaveRetry(attemptId)) {
       if (matchesShareError) this.#publish({ ...this.#snapshot, error: null })
       return false
     }
     let scope: 'share' | 'preview' = matchesShareError ? 'share' : 'preview'
-    if (this.#saveAlternativeScope?.attemptId === attemptId) {
-      scope = this.#saveAlternativeScope.scope
+    if (this.#saveRetryScope?.attemptId === attemptId) {
+      scope = this.#saveRetryScope.scope
     }
-    this.#saveAlternativeScope = null
-    this.recordExperienceIntent('retry-save-alternative')
+    this.#saveRetryScope = null
+    this.recordExperienceIntent('retry-save')
     // Clear the current banner synchronously before launching so a synchronous picker
     // cancellation matches async cancellation instead of leaving the stale prompt visible.
     if (matchesShareError) this.#publish({ ...this.#snapshot, error: null })
@@ -432,7 +432,7 @@ export class ReceiverController {
       this.#clearReplacementSelectedStatus()
       if (scope === 'share') this.#previews.yieldToReceiving()
     }
-    return this.#receive.retrySaveAlternative(attemptId)
+    return this.#receive.retrySave(attemptId)
   }
 
   cancelPreparing(): void {
@@ -502,7 +502,7 @@ export class ReceiverController {
   async dispose(): Promise<void> {
     if (this.#disposed) return
     this.#disposed = true
-    this.#saveAlternativeScope = null
+    this.#saveRetryScope = null
     const closingJoins = this.#joins.dispose()
     this.#capabilityLifecycle.clear()
     this.#operationTransitions.cancelPendingReplacement()
@@ -601,12 +601,12 @@ export class ReceiverController {
   }
 
   #mapFailure(error: unknown, scope: 'share' | 'preview'): ReceiverFailure {
-    return this.#recordAlternativeScope(mapReceiverFailure(error, err => this.#publicError(err)), scope)
+    return this.#recordRetryScope(mapReceiverFailure(error, err => this.#publicError(err)), scope)
   }
 
-  #recordAlternativeScope(failure: ReceiverFailure, scope: 'share' | 'preview'): ReceiverFailure {
-    if (typeof failure !== 'string' && failure.kind === 'save-alternative') {
-      this.#saveAlternativeScope = Object.freeze({ attemptId: failure.attemptId, scope })
+  #recordRetryScope(failure: ReceiverFailure, scope: 'share' | 'preview'): ReceiverFailure {
+    if (typeof failure !== 'string' && failure.kind === 'save-retry') {
+      this.#saveRetryScope = Object.freeze({ attemptId: failure.attemptId, scope })
     }
     return failure
   }

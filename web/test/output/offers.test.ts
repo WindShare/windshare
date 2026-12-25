@@ -1,11 +1,14 @@
-import { describe, expect, it } from 'vitest'
+import { assert, describe, expect, it } from 'vitest'
+import { SelectionPolicy } from '../../src/catalog/selection'
 import {
   planArtifactOffers,
   PORTABLE_MAX_BYTES,
   probeBrowserOutputCapabilities,
   SMALL_FILE_PORTABLE_THRESHOLD_BYTES,
 } from '../../src/output/backends/contract'
-import type { SelectionShape } from '../../src/transfer/discovery'
+import { StreamingZipWriter } from '../../src/output/zip/streaming-zip'
+import { inspectSelectionShape, type SelectionShape } from '../../src/transfer/discovery'
+import { makeShareFixture } from '../transfer/share-fixture'
 import { createMockDownloadWindow } from './opfs-fixture'
 
 const FILE_ENTRY = Object.freeze({
@@ -116,6 +119,8 @@ describe('artifact offer planning', () => {
       suggestedName: 'Album',
       rootPath: ['Album'],
       knownFileCount: 3,
+      knownDirectoryCount: 0,
+      knownPathBytes: 42,
       knownBytes: 10_000n,
       complete: true,
     }
@@ -204,42 +209,63 @@ describe('artifact offer planning', () => {
     expect(desktopWithPicker.directoryPicker).toBe('available')
   })
 
-  it('applies the portable cap to knownBytes even when tree discovery is incomplete', () => {
+  it('budgets UTF-8 paths and ZIP framing at the exact archive boundary without penalizing raw files', async () => {
+    const names = ['截图.png', 'notes.txt']
+    const { descriptor, catalog } = makeShareFixture(names.map((name, i) => ({ name, seed: i + 10, bytes: new Uint8Array() })))
+    const shape = await inspectSelectionShape(descriptor, catalog, new SelectionPolicy(true).snapshot(), new AbortController().signal)
+    assert(shape.kind === 'tree' && shape.complete)
+    // Measure the writer's framing without allocating a 64 MiB payload.
+    const writer = new StreamingZipWriter({ maxBytes: PORTABLE_MAX_BYTES })
+    for (const name of names) writer.beginFile([name], 0n).close()
+    const payload = PORTABLE_MAX_BYTES - BigInt(writer.finalize().size)
+    const portableOnly = { indexedDb: false, directoryPicker: 'unavailable' as const, opfs: false, portable: true, availableStorageBytes: null }
+    const plan = (selection: SelectionShape) => planArtifactOffers({
+      epoch: 1n, selectionKey: 'boundary', shape: selection, capabilities: portableOnly,
+    })
+    expect(plan({ ...shape, knownBytes: payload })).toMatchObject({
+      kind: 'ready', primary: { choiceId: 'portable:zip', estimatedBytes: PORTABLE_MAX_BYTES },
+    })
+    expect(plan({ ...shape, knownBytes: payload + 1n })).toMatchObject({
+      kind: 'unavailable', reason: 'portable-limit-exceeded',
+    })
+    expect(plan(singleShape(PORTABLE_MAX_BYTES))).toMatchObject({
+      kind: 'ready', primary: { choiceId: 'portable:file', estimatedBytes: PORTABLE_MAX_BYTES },
+    })
+  })
+
+  it('keeps unknown trees eligible until known entries alone exceed the archive budget', () => {
     const partialTree = (knownBytes: bigint): SelectionShape => ({
       kind: 'tree',
       suggestedName: 'Album',
       rootPath: ['Album'],
       knownFileCount: knownBytes > 0n ? 1 : 0,
+      knownDirectoryCount: 1,
+      knownPathBytes: knownBytes > 0n ? 16 : 5,
       knownBytes,
       complete: false,
     })
     const portableOnly = { indexedDb: false, directoryPicker: 'unavailable' as const, opfs: false, portable: true, availableStorageBytes: null }
 
-    const oversized = planArtifactOffers({
-      epoch: 1n,
-      selectionKey: 'k6',
-      shape: partialTree(PORTABLE_MAX_BYTES + 1n),
-      capabilities: portableOnly,
+    const plan = (knownBytes: bigint) => planArtifactOffers({
+      epoch: 1n, selectionKey: 'partial', shape: partialTree(knownBytes), capabilities: portableOnly,
     })
-    expect(oversized).toMatchObject({ kind: 'unavailable', reason: 'portable-limit-exceeded' })
-
-    const stillWithinCap = planArtifactOffers({
-      epoch: 2n,
-      selectionKey: 'k7',
-      shape: partialTree(PORTABLE_MAX_BYTES),
-      capabilities: portableOnly,
-    })
-    expect(stillWithinCap.kind).toBe('ready')
-    if (stillWithinCap.kind === 'ready') {
-      expect(stillWithinCap.primary.backend).toBe('portable')
-      expect(stillWithinCap.primary.artifactKind).toBe('zip-archive')
+    for (const bytes of [PORTABLE_MAX_BYTES + 1n, PORTABLE_MAX_BYTES, PORTABLE_MAX_BYTES - 1n]) {
+      expect(plan(bytes)).toMatchObject({ kind: 'unavailable', reason: 'portable-limit-exceeded' })
     }
+    const writer = new StreamingZipWriter({ maxBytes: PORTABLE_MAX_BYTES })
+    writer.addDirectory(['Album'])
+    expect(plan(0n)).toMatchObject({
+      kind: 'ready', primary: { choiceId: 'portable:zip', estimatedBytes: BigInt(writer.finalize().size) },
+    })
+    expect(plan(SMALL_FILE_PORTABLE_THRESHOLD_BYTES)).toMatchObject({
+      kind: 'ready', primary: { choiceId: 'portable:zip' },
+    })
 
     const opfsFullNoFsa = planArtifactOffers({
       epoch: 3n,
       selectionKey: 'k8',
-      shape: partialTree(PORTABLE_MAX_BYTES + 1n),
-      capabilities: { indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: 1024n },
+      shape: partialTree(PORTABLE_MAX_BYTES),
+      capabilities: { indexedDb: true, directoryPicker: 'unavailable', opfs: true, portable: true, availableStorageBytes: PORTABLE_MAX_BYTES },
     })
     expect(opfsFullNoFsa).toMatchObject({ kind: 'unavailable', reason: 'storage-full' })
 

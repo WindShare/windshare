@@ -68,6 +68,8 @@ export async function installArtifactActionActivationHarness(): Promise<Artifact
       suggestedName: 'photos',
       rootPath: ['photos'],
       knownFileCount: 2,
+      knownDirectoryCount: 0,
+      knownPathBytes: 32,
       knownBytes: 128n,
       complete: true,
     }),

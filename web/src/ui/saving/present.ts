@@ -1,11 +1,11 @@
-import type { ReceiveBlockReason, SaveUnavailableReason } from '../../application/receive/contracts'
+import type { ReceiveBlockReason, SaveFailureReason, SaveUnavailableReason } from '../../application/receive/contracts'
 import type { ChooseArtifactIntent } from '../controller/failures'
 import { presentReceiveReason } from '../experience/receive-reason'
-import type { SelectionDraft } from '../model'
+import type { Breadcrumb, SelectionDraft } from '../model'
 import type { Language } from '../preferences/model'
 import { formatBytes } from '../progress-presentation'
 import { receiverCopy } from '../locales/receiver'
-import type { ArtifactChoice, ArtifactOffers } from '../../output/model/offers'
+import { PORTABLE_MAX_MIB, type ArtifactChoice, type ArtifactOffers } from '../../output/model/offers'
 import type {
   SavingActionPresentation,
   SavingChoice,
@@ -16,8 +16,7 @@ import type {
 
 const GIBIBYTE = 1024n * 1024n * 1024n
 
-// Surface crash-recovery caveats on the primary control once a direct-folder transfer
-// is large enough that losing an in-flight file to a browser crash becomes costly.
+// Losing an in-flight file to a browser crash becomes costly on large direct downloads.
 export const LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES = 2n * GIBIBYTE
 
 interface SavingRequest {
@@ -52,40 +51,40 @@ export function presentSavingActions(input: SavingRequest, language: Language = 
   if (primary.outcome === 'folder') reason = 'hierarchy-preserving-default'
   if (offers.primary.singleFileArchive !== undefined) reason = 'browser-compatible-archive'
 
-  const hasAlternatives = offers.alternatives.length > 0
-
   return Object.freeze({
     primary,
     alternatives,
-    hasAlternatives,
+    hasAlternatives: offers.alternatives.length > 0,
     disabledReason,
     retry: false,
-    recoveryNotice: directRecoveryNotice(offers.primary, choices, hasAlternatives, language),
+    recoveryNotice: directRecoveryNotice(offers.primary, offers.alternatives, language),
     desktopGuidance: null,
     recommendation: null,
     transition: transition(offers, primary, reason, primaryBlockedBy),
   })
 }
 
+function isLargeDirectDownload(choice: ArtifactChoice): boolean {
+  return (choice.estimatedBytes ?? 0n) >= LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES
+}
+
+function directCrashNotice(choice: ArtifactChoice, language: Language): string {
+  const t = receiverCopy[language].saving
+  return choice.artifact.singleFileId !== undefined ? t.directFileCrashNotice : t.directFolderCrashNotice
+}
+
 function directRecoveryNotice(
   primary: ArtifactChoice,
-  choices: readonly ArtifactChoice[],
-  hasAlternatives: boolean,
+  alternatives: readonly ArtifactChoice[],
   language: Language,
 ): string | null {
   if (primary.backend !== 'fsa') return null
-  const t = receiverCopy[language].saving
-  const singleFile = primary.artifact.singleFileId !== undefined
-  if (!hasAlternatives) {
-    // When FSA is the sole browser option (for example, exceeding OPFS quota), the
-    // alternatives sheet and its notes are unreachable, so surface the caveat directly.
-    return singleFile ? t.directFileCrashNotice : t.directFolderCrashNotice
+  // Without a menu, even small downloads have no other place to explain crash recovery.
+  if (alternatives.length > 0 && !isLargeDirectDownload(primary)) return null
+  if (primary.artifact.singleFileId === undefined && alternatives.some(choice => choice.resumeSupport === 'continuous')) {
+    return receiverCopy[language].saving.directLargeFolderNotice
   }
-  const estimatedBytes = primary.estimatedBytes ?? 0n
-  if (estimatedBytes < LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES) return null
-  const hasCrashRecoveryAlternative = choices.some(choice => choice.resumeSupport === 'continuous')
-  if (!singleFile && hasCrashRecoveryAlternative) return t.directLargeFolderNotice
-  return singleFile ? t.directFileCrashNotice : t.directFolderCrashNotice
+  return directCrashNotice(primary, language)
 }
 
 function groupOutcomes(
@@ -211,7 +210,7 @@ function zipRouteCopy(choice: ArtifactChoice, t: typeof receiverCopy.en.saving, 
       notes: [t.clearingData],
     }
   }
-  const summary = space === null ? t.portableZip : t.portableApkZip(space)
+  const summary = space === null ? t.portableZip(PORTABLE_MAX_MIB) : t.portableApkZip(space)
   return {
     summary,
     detail: summary,
@@ -229,6 +228,48 @@ function outcomeLabel(kind: SavingOutcomeKind, language: Language): string {
   const t = receiverCopy[language].saving
   if (kind === 'original-file') return t.original
   return kind === 'folder' ? t.folderResult : t.zipResult
+}
+
+export function saveFailureDescription(
+  reason: SaveFailureReason,
+  saving: typeof receiverCopy.en.saving,
+): string {
+  switch (reason) {
+    case 'folder-picker-unavailable': return saving.folderPickerUnavailable
+    case 'folder-not-selected': return saving.folderNotSelected
+    case 'resumable-storage-full': return saving.resumableStorageFull
+    case 'resumable-storage-unavailable': return saving.resumableStorageUnavailable
+  }
+}
+
+export function saveRetryTarget(choice: ArtifactChoice, language: Language, breadcrumbs?: readonly Breadcrumb[]) {
+  const { singleFileId, singleFilePath: path } = choice.artifact
+  if (singleFileId === undefined) return null
+  const name = path?.at(-1) ?? choice.suggestedName
+  const outputName = choice.suggestedName === name ? null : choice.suggestedName
+  // Preview errors are already scoped to the open file. Share banners can outlive navigation.
+  if (breadcrumbs === undefined || !path?.length) return { source: name, outputName }
+
+  // The first breadcrumb represents the synthetic share root, absent from catalog paths.
+  const directory = breadcrumbs.slice(1)
+  const sameDirectory = directory.length === path.length - 1 && directory.every((crumb, i) => crumb.name === path[i])
+  const source = sameDirectory ? name : [receiverCopy[language].browse.sharedFiles, ...path].join('/')
+  return { source, outputName }
+}
+
+export function saveMethodSwitchNotice(choice: ArtifactChoice, language: Language): string | null {
+  switch (choice.backend) {
+    case 'portable':
+      return choice.artifactKind === 'zip-archive' && choice.singleFileArchive === undefined
+        ? routeCopy(choice, 'zip', language).summary
+        : receiverCopy[language].saving.quickRetryNotice
+    case 'opfs':
+      // Export needs another copy even when the probe has seen no file contents yet.
+      return routeCopy(choice, outcome(choice), language).summary
+    case 'fsa':
+      // The failed workspace may still appear in the menu until its quota estimate refreshes.
+      return isLargeDirectDownload(choice) ? directCrashNotice(choice, language) : null
+  }
 }
 
 export function presentSaveUnavailable(

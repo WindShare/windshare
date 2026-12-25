@@ -466,6 +466,8 @@ describe('v2 joined-share projection authority', () => {
       suggestedName: 'shared',
       rootPath: ['shared'],
       knownFileCount: 0,
+      knownDirectoryCount: 1,
+      knownPathBytes: 6,
       knownBytes: 0n,
       complete: false,
     })

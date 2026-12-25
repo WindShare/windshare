@@ -636,6 +636,8 @@ describe('ReceiverController joining stage session identity and recovery', () =>
         suggestedName: 'Shared files',
         rootPath: Object.freeze([]),
         knownFileCount: 2,
+        knownDirectoryCount: 0,
+        knownPathBytes: 16,
         knownBytes: 384n,
         complete: true,
       }),

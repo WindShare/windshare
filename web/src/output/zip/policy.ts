@@ -391,13 +391,30 @@ export function requiresZip64End(layout: Omit<ZipEndLayout, 'zip64EndRequired'>)
     layout.centralDirectoryOffset >= ZIP_UINT32_SENTINEL
 }
 
+function zipEndBytes(layout: Omit<ZipEndLayout, 'zip64EndRequired'>): bigint {
+  return ZIP_CLASSIC_END_BYTES + (requiresZip64End(layout) ? ZIP64_END_BYTES : 0n)
+}
+
 export function zipArchiveBytes(layout: Omit<ZipEndLayout, 'zip64EndRequired'>): bigint {
-  return checkedZipAdd(
-    layout.centralDirectoryOffset,
-    layout.centralDirectoryBytes,
-    ZIP_CLASSIC_END_BYTES,
-    requiresZip64End(layout) ? ZIP64_END_BYTES : 0n,
-  )
+  return checkedZipAdd(layout.centralDirectoryOffset, layout.centralDirectoryBytes, zipEndBytes(layout))
+}
+
+/** Unseen entries, drive-prefix escapes and per-entry ZIP64 extras can only add bytes. */
+export function minimumTreeZipBytes(tree: Readonly<{
+  knownBytes: bigint
+  knownFileCount: number
+  knownDirectoryCount: number
+  knownPathBytes: number
+}>): bigint {
+  const entryCount = BigInt(tree.knownFileCount + tree.knownDirectoryCount)
+  // Each path occurs in both headers. Directory names also carry a trailing slash.
+  const nameBytes = BigInt(tree.knownPathBytes + tree.knownDirectoryCount)
+  const centralDirectoryOffset = tree.knownBytes + nameBytes +
+    entryCount * (ZIP_LOCAL_HEADER_FIXED_BYTES + ZIP_DATA_DESCRIPTOR_ZIP32_BYTES)
+  const centralDirectoryBytes = nameBytes + entryCount * ZIP_CENTRAL_HEADER_FIXED_BYTES
+  return centralDirectoryOffset + centralDirectoryBytes + zipEndBytes({
+    entryCount, centralDirectoryOffset, centralDirectoryBytes,
+  })
 }
 
 export function singleFileZipBytes(name: string, exactSize: bigint): bigint {
