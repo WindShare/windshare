@@ -189,7 +189,6 @@ export class ReceiveCoordinator {
       startBlockedReason: () => this.startBlockedReason(),
       isDisposed: () => this.#disposed,
       publish: () => this.#publish(),
-      reportError: error => this.#reportError(error),
       dispatchAsyncError: (error, custom) => this.#dispatchAsyncError(error, custom),
     })
     this.#singleFileContext = this.#createSingleFileContext()
@@ -428,11 +427,8 @@ export class ReceiveCoordinator {
     const resolved = this.#resolveReadyChoice(choiceId, 'remote')
     if (resolved === undefined) return false
     const selection = this.#selectionPolicy ?? policyFromSelectionSpec(resolved.spec)
-    const launched = this.#launcher.launch(
-      { ...resolved, selection, display },
-      undefined,
-      true,
-    )
+    const launched = this.#launcher.launch({ ...resolved, selection, display }, { kind: 'draft' })
+    if (launched.kind === 'failed') this.#reportError(launched.error)
     return launched.kind === 'started' || launched.kind === 'waiting-picker'
   }
 
@@ -468,8 +464,7 @@ export class ReceiveCoordinator {
   }
 
   cancelActivation(): void {
-    if (!this.#execution.cancelWaitingPicker()) return
-    this.#publish()
+    this.#launcher.cancelWaitingPicker()
   }
 
   startNewDownload(): void {
@@ -531,7 +526,9 @@ export class ReceiveCoordinator {
       isDisposed: () => this.#disposed,
       currentJoinedShare: () => this.#options.currentJoinedShare(),
       startBlockedReason: () => this.startBlockedReason(),
-      launchChoice: (request, options) => this.#launcher.launch(request, launchCallbacks(options), false),
+      launchChoice: (request, options) => this.#launcher.launch(request, {
+        kind: 'shortcut', callbacks: launchCallbacks(options),
+      }),
       dispatchAsyncError: (error, custom) => this.#dispatchAsyncError(error, custom),
     }
   }

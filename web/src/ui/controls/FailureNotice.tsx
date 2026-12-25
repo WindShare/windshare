@@ -11,9 +11,11 @@ function SaveAlternativeNotice({ failure, language, onRetryAlternative }: {
   readonly onRetryAlternative?: (attemptId: string) => void
 }) {
   const saving = receiverCopy[language].saving
-  const headline = failure.reason === 'folder-picker-unavailable'
-    ? saving.folderPickerUnavailable
-    : saving.resumableStorageFull
+  const headline = {
+    'folder-picker-unavailable': saving.folderPickerUnavailable,
+    'folder-not-selected': saving.folderNotSelected,
+    'resumable-storage-full': saving.resumableStorageFull,
+  }[failure.reason]
   return <div>
     <p>{headline} {failure.choice.resumeSupport === 'none' && saving.quickRetryNotice}</p>
     {onRetryAlternative !== undefined && (
@@ -62,7 +64,7 @@ export function FailureNotice({ failure, context, onRetryAlternative, children }
       />
     case 'save-unavailable': {
       const saving = receiverCopy[language].saving
-      const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, saving)
+      const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, saving, failure.trigger)
       return <div>
         {failure.trigger === 'folder-picker-unavailable' && <p>{saving.folderPickerUnavailable}</p>}
         <p>{description}</p>

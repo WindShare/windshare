@@ -5,16 +5,9 @@ import {
   type BrowserOutputCapabilities,
   type BrowserOutputWindow,
 } from '../../output/backends/contract'
-import type { DirectoryPickerRejection } from '../../output/backends/directory-picker'
 import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
-import { classifyNativeError, type NativeErrorClass } from '../../transfer/fault'
+import { classifyNativeError } from '../../transfer/fault'
 import type { BrowserCapabilitiesState } from './contracts'
-
-// A WebView can use a standard browser user agent. Require a burst of immediate
-// aborts before changing the recommendation on an otherwise available picker.
-const PICKER_ABORT_THRESHOLD = 3
-const PICKER_ABORT_WINDOW_MS = 5_000
-type PickerDowngrade = 'unverified' | 'unavailable'
 
 export interface BrowserCapabilityCacheOptions {
   readonly windowPort: BrowserOutputWindow
@@ -42,7 +35,6 @@ export class BrowserCapabilityCache {
   #pending: Promise<void> | undefined
   #state: BrowserCapabilitiesState = 'probing'
   #storageRefreshEpoch = 0
-  #immediatePickerAborts: number[] = []
 
   constructor(options: BrowserCapabilityCacheOptions) {
     this.#windowPort = options.windowPort
@@ -94,20 +86,7 @@ export class BrowserCapabilityCache {
     })
   }
 
-  assessPickerRejection(rejection: DirectoryPickerRejection): 'cancel' | 'report' | PickerDowngrade {
-    const { reason, rejectedAt } = rejection
-    if (reason !== 'immediate-abort') this.#immediatePickerAborts = []
-    if (reason === 'abort') return 'cancel'
-    if (reason === 'other') return 'report'
-    if (reason === 'unsupported' || this.#value?.directoryPicker === 'unverified') return 'unavailable'
-
-    this.#immediatePickerAborts = this.#immediatePickerAborts.filter(at => rejectedAt - at <= PICKER_ABORT_WINDOW_MS)
-    this.#immediatePickerAborts.push(rejectedAt)
-    return this.#immediatePickerAborts.length >= PICKER_ABORT_THRESHOLD ? 'unverified' : 'cancel'
-  }
-
   markDirectoryPickerSelected(): boolean {
-    this.#immediatePickerAborts = []
     const caps = this.#value
     if (this.#isDisposed() || caps === undefined || caps.directoryPicker !== 'unverified') {
       return false
@@ -117,22 +96,16 @@ export class BrowserCapabilityCache {
     return true
   }
 
-  /** Keep an unverified picker selectable so a successful manual pick can restore its priority. */
-  downgradeDirectoryPicker(target: PickerDowngrade, errorClass: NativeErrorClass): boolean {
+  /** Only a missing or unsupported API or an invalid result rules out future picks. */
+  markDirectoryPickerUnsupported(): boolean {
     const caps = this.#value
-    if (this.#isDisposed() || caps === undefined || caps.directoryPicker === 'unavailable' || caps.directoryPicker === target) {
-      return false
-    }
-    this.#setCapabilities(Object.freeze({ ...caps, directoryPicker: target }))
+    if (this.#isDisposed() || caps === undefined || caps.directoryPicker === 'unavailable') return false
+    this.#setCapabilities(Object.freeze({ ...caps, directoryPicker: 'unavailable' }))
     emitOutputTrace(this.#outputTrace, 'output_reservation', {
       backend: 'file_system_access',
-      transition: target === 'unverified' ? 'picker_unverified' : 'capability_downgraded',
-      ...(target === 'unverified'
-        ? { immediate_aborts: this.#immediatePickerAborts.length, window_ms: PICKER_ABORT_WINDOW_MS }
-        : {}),
-      error_class: errorClass,
+      transition: 'capability_downgraded',
+      error_class: 'not_supported',
     })
-    this.#immediatePickerAborts = []
     this.#onStateChange()
     return true
   }

@@ -16,9 +16,9 @@ export type BrowserCapabilitiesState = 'probing' | 'ready' | 'failed'
 
 export type SaveUnavailableReason = 'storage-full' | 'portable-limit-exceeded' | 'no-safe-destination'
 
-export type SaveUnavailableTrigger = 'folder-picker-unavailable'
+export type SaveUnavailableTrigger = 'folder-picker-unavailable' | 'folder-not-selected'
 
-export type SaveAlternativeReason = 'resumable-storage-full' | 'folder-picker-unavailable'
+export type SaveAlternativeReason = 'resumable-storage-full' | SaveUnavailableTrigger
 
 export type SingleFileDownloadOutcome =
   | Readonly<{ kind: 'started' }>

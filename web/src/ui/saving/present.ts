@@ -1,4 +1,4 @@
-import type { ReceiveBlockReason, SaveUnavailableReason } from '../../application/receive/contracts'
+import type { ReceiveBlockReason, SaveUnavailableReason, SaveUnavailableTrigger } from '../../application/receive/contracts'
 import type { ChooseArtifactIntent } from '../controller/failures'
 import { presentReceiveReason } from '../experience/receive-reason'
 import type { SelectionDraft } from '../model'
@@ -234,7 +234,12 @@ function outcomeLabel(kind: SavingOutcomeKind, language: Language): string {
 export function presentSaveUnavailable(
   reason: SaveUnavailableReason,
   saving: typeof receiverCopy.en.saving,
+  trigger?: SaveUnavailableTrigger,
 ): Readonly<{ description: string; desktopGuidance: string | null }> {
+  if (trigger === 'folder-not-selected') {
+    const description = reason === 'storage-full' ? saving.resumableStorageFull : saving.folderNotSelected
+    return { description, desktopGuidance: saving.retryFolder }
+  }
   if (reason === 'storage-full') {
     return { description: saving.storageFull, desktopGuidance: saving.desktopGuidance }
   }
