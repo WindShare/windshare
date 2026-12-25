@@ -1,23 +1,10 @@
 use gpui::{Window, px};
-use windshare_ui::{COMPACT_WIDTH, SIDEBAR_COMPACT_WIDTH, SIDEBAR_WIDTH};
 
 pub const MAX_PAGE_WIDTH: f32 = 960.;
 pub const TITLEBAR_HEIGHT: f32 = 40.;
 pub const STATUSBAR_HEIGHT: f32 = 40.;
 pub const fn page_gutter(compact: bool) -> f32 {
     if compact { 28. } else { 48. }
-}
-
-pub fn task_width(window: &Window) -> f32 {
-    let viewport = f32::from(window.viewport_size().width);
-    let compact = viewport < COMPACT_WIDTH;
-    let sidebar = if compact {
-        SIDEBAR_COMPACT_WIDTH
-    } else {
-        SIDEBAR_WIDTH
-    };
-    let horizontal_gutters = 2. * page_gutter(compact);
-    (viewport - sidebar - horizontal_gutters).min(MAX_PAGE_WIDTH)
 }
 
 const SHORT_WINDOW_HEIGHT: f32 = 800.;

@@ -1,20 +1,20 @@
 use super::{
     SharePublication,
     intro::IntroFrame,
-    link_views::{LINK_COLUMN_GAP, LINK_PANEL_WIDTH, link_columns_fit},
+    link_views::{LINK_PANEL_WIDTH, link_columns, share_summary},
     notice::result_notice,
     qr_slot::{Arrival, QrSlot},
     stage_height,
 };
 use crate::{
     desktop::Desktop,
-    layout::{FlowLayout, task_width},
+    layout::FlowLayout,
     localization::{Language, Text, language},
     model::{Action, Share, ShareState},
     motion::ShareAnimation,
 };
 use gpui::{
-    Animation, AnimationExt, Div, SpringAnimation, SpringConfig, SpringPlayback, Window, div,
+    Animation, AnimationExt, Div, SpringAnimation, SpringConfig, SpringPlayback, Window,
     ease_out_quint, prelude::*, px,
 };
 use std::time::Duration;
@@ -23,8 +23,9 @@ use windshare_ui::{
 };
 
 const RESULT_SECTION_GAP: f32 = 24.;
-const RESULT_FILE_ICON_SIZE: f32 = 52.;
-const RESULT_TITLE_SIZE: f32 = 26.;
+// Keep the same space for the idle limit and its inline choices. The stop
+// button must not move under the pointer when switching between them.
+const POLICY_MIN_WIDTH: f32 = 256.;
 const SETTLED_PANEL_WIDTH: f32 = 540.;
 // Critical damping lets readiness arrive softly without overshooting opacity.
 const READINESS_FADE: SpringConfig = SpringConfig::new(400., 40., 1.);
@@ -40,7 +41,6 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let columns = link_columns_fit(task_width(window), layout.panel_padding());
         // Until its run is revealed the card says nothing newer than
         // "preparing", so the status, the copy action and the code all turn on
         // the beat the entrance finishes instead of trickling in under the flight.
@@ -60,25 +60,19 @@ impl Desktop {
             ResultStatus::Other
         };
         let information = column()
-            .flex_1()
-            .min_w_0()
-            .gap(px(RESULT_SECTION_GAP))
             .opacity(intro.information_presence())
             .child(result_status_reveal(
                 theme, share, settled, pending, playback, locale,
             ))
-            .child(file_summary(theme, share, Tone::Mint, locale))
+            .child(share_summary(theme, share, Tone::Mint, locale))
             .when(revealed, |el| {
                 el.children(result_notice(theme, share, locale))
             })
-            .child(
-                self.result_action(theme, share.id, publication, cx)
-                    .with_spring(
-                        ("result-action-reveal", share.id),
-                        readiness_spring(link.is_some(), playback),
-                        gpui::Styled::opacity,
-                    ),
-            );
+            .child(self.result_action(share.id, publication, cx).with_spring(
+                ("result-action-reveal", share.id),
+                readiness_spring(link.is_some(), playback),
+                gpui::Styled::opacity,
+            ));
         let slot = QrSlot::new(
             ("result-qr", share.id),
             link.and_then(|link| link.qr().ok()).cloned(),
@@ -98,20 +92,11 @@ impl Desktop {
             .flex_shrink_0()
             .p(px(layout.panel_padding()))
             .gap(px(RESULT_SECTION_GAP))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(LINK_COLUMN_GAP))
-                    .when(!columns, |el| el.flex_col().items_stretch())
-                    .child(information)
-                    .child(
-                        column()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(Self::share_qr(theme, share.id, slot, traced, cx)),
-                    ),
-            )
+            .child(link_columns(
+                information,
+                Self::share_qr(theme, share.id, slot, traced, cx),
+            ))
+            .children(self.expanded_link(theme, share.id, publication, cx))
             .child(self.result_footer(theme, share, revealed, link.is_some(), cx));
         // The result's natural height owns scrolling, including expanded links
         // and the stacked QR layout in a narrow window.
@@ -149,7 +134,7 @@ impl Desktop {
             .p(px(layout.panel_padding()))
             .gap(px(RESULT_SECTION_GAP))
             .child(settled_status(theme, share, failed, locale))
-            .child(file_summary(theme, share, share.visual_tone(), locale))
+            .child(share_summary(theme, share, share.visual_tone(), locale))
             .children(result_notice(theme, share, locale))
             .child(self.settled_footer(theme, share, failed, cx))
             .with_animation(
@@ -231,53 +216,44 @@ impl Desktop {
         ready: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let locale = language(cx);
+        let controls = row()
+            .min_h(px(COMPACT_BUTTON_HEIGHT))
+            .gap(px(4.))
+            .flex_shrink_0()
+            .when(revealed, |el| el.child(Self::share_control(share, cx)))
+            // New share leaves the current share running. Until publication the
+            // only way back is to cancel the pending operation.
+            .when(ready, |el| {
+                el.child(
+                    Self::button(
+                        "share-again",
+                        language(cx).text(Text::NewShare),
+                        Icon::Plus,
+                        ButtonStyle::Secondary,
+                        Action::NewShare,
+                        cx,
+                    )
+                    .compact(),
+                )
+            });
         row()
-            .justify_between()
+            .justify_end()
             .flex_wrap()
-            .gap(px(8.))
+            .gap(px(4.))
             .pt(px(16.))
             .border_t_1()
             .border_color(theme.border())
-            .child(self.share_lifetime(theme, share, ready, cx))
-            .when(revealed, |el| {
-                el.child(
-                    row()
-                        .gap(px(8.))
-                        .child({
-                            let (text, symbol, action) = share.control();
-                            Self::button(
-                                "result-control",
-                                locale.text(text),
-                                symbol,
-                                ButtonStyle::Quiet,
-                                action,
-                                cx,
-                            )
-                            .compact()
-                        })
-                        // While preparing, only Cancel belongs on the card; New share
-                        // starts a concurrent share without cancelling once a link exists.
-                        .when(ready, |el| {
-                            el.child(
-                                Self::button(
-                                    "share-again",
-                                    locale.text(Text::NewShare),
-                                    Icon::Plus,
-                                    ButtonStyle::Secondary,
-                                    Action::NewShare,
-                                    cx,
-                                )
-                                .compact(),
-                            )
-                        }),
+            .when(ready, |el| {
+                el.children(
+                    self.idle_policy(theme, share, cx)
+                        .map(|policy| policy.flex_1().min_w(px(POLICY_MIN_WIDTH))),
                 )
             })
+            .child(controls)
     }
 
     fn result_action(
         &self,
-        theme: Theme,
         id: usize,
         publication: Option<&SharePublication>,
         cx: &Context<Self>,
@@ -293,7 +269,9 @@ impl Desktop {
             .child(
                 column()
                     .min_h(px(COMPACT_BUTTON_HEIGHT))
-                    .child(self.share_link_disclosure(theme, id, publication, cx)),
+                    .when(publication.is_some(), |el| {
+                        el.child(self.share_link_disclosure(id, cx))
+                    }),
             )
     }
 }
@@ -345,19 +323,34 @@ fn result_status(theme: Theme, share: &Share, state: ResultStatus, locale: Langu
         ResultStatus::Preparing => (Icon::Link, Text::PreparingLink, theme.muted_text(), false),
         ResultStatus::Other => (Icon::Link, status, tone.text(theme), false),
     };
-    let trace_color = Tone::Lavender.text(theme);
+    let ready = matches!(state, ResultStatus::Ready { .. });
+    let status = row()
+        .gap(px(5.))
+        .h(px(28.))
+        .flex_shrink_0()
+        .px(px(10.))
+        .rounded_full()
+        .bg(if ready {
+            tone.surface(theme)
+        } else {
+            Tone::Neutral.surface(theme)
+        })
+        .child(icon(symbol, 15.).text_color(color))
+        .child(theme.label(locale.text(text), 13.).text_color(color));
     row()
-        .gap(px(7.))
-        .child(icon(symbol, 16.).text_color(color))
-        .child(theme.caption(locale.text(text)).text_color(color))
+        .flex_wrap()
+        .gap_x(px(12.))
+        .gap_y(px(6.))
+        .child(status)
         .when(traced, |el| {
-            el.child(theme.caption("·"))
-                .child(icon(Icon::Activity, 14.).text_color(trace_color))
-                .child(
-                    theme
-                        .caption(locale.text(Text::BrowserTrace))
-                        .text_color(trace_color),
-                )
+            el.child(theme.badge(locale.text(Text::BrowserTrace), Tone::Lavender))
+        })
+        .when(ready, |el| {
+            el.child(
+                theme
+                    .caption(locale.text(Text::KeepOpenToReceive))
+                    .text_size(px(13.)),
+            )
         })
 }
 
@@ -372,22 +365,4 @@ fn settled_status(theme: Theme, share: &Share, failed: bool, locale: Language) -
             theme.dot(status_tone).into_any_element()
         })
         .child(theme.caption(locale.text(status_text)).text_color(color))
-}
-
-fn file_summary(theme: Theme, share: &Share, tone: Tone, locale: Language) -> Div {
-    row()
-        .gap(px(16.))
-        .child(theme.icon_tile(share.symbol, tone, RESULT_FILE_ICON_SIZE))
-        .child(
-            column()
-                .flex_1()
-                .min_w_0()
-                .gap(px(6.))
-                .child(
-                    theme
-                        .heading(share.display_name(), RESULT_TITLE_SIZE)
-                        .line_clamp(2),
-                )
-                .child(theme.caption(share.description(locale))),
-        )
 }

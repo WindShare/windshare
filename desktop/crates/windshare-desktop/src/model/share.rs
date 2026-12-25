@@ -363,10 +363,11 @@ impl Share {
     }
 
     pub fn description(&self, locale: Language) -> String {
-        let contents = self.contents.description(locale);
-        self.size
-            .as_ref()
-            .map_or_else(|| contents.clone(), |size| format!("{contents} · {size}"))
+        match (self.contents, &self.size) {
+            (ShareContents::Selected(1), Some(size)) => size.clone(),
+            (contents, Some(size)) => format!("{} · {size}", contents.description(locale)),
+            (contents, None) => contents.description(locale),
+        }
     }
 
     pub const fn visual_tone(&self) -> Tone {

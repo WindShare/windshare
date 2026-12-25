@@ -19,8 +19,8 @@ use gpui::{
 use std::{cell::Cell, rc::Rc, time::Instant};
 use windshare_ui::{Icon, QrCodeImage, Theme, column, icon};
 
-pub(super) const QR_INLINE_SIDE: f32 = 288.;
-pub(super) const QR_FRAME_SIDE: f32 = QR_INLINE_SIDE + 2.;
+const QR_INLINE_SIDE: f32 = 216.;
+const QR_FRAME_SIDE: f32 = QR_INLINE_SIDE + 2.;
 pub(super) const QR_FRAME_RADIUS: f32 = 14.;
 const QR_CODE_RADIUS: f32 = QR_FRAME_RADIUS - 1.;
 const UNAVAILABLE_ICON_SIDE: f32 = 42.;

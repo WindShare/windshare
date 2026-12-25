@@ -15,20 +15,31 @@ mod tests;
 
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
-const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
+const HOURS_PER_DAY: u8 = 24;
+const SECONDS_PER_DAY: u64 = HOURS_PER_DAY as u64 * SECONDS_PER_HOUR;
 
 impl Language {
     pub fn share_idle(self, hours: u8) -> String {
+        let duration = self.idle_duration(hours);
         match self {
-            Self::English => format!("Stops if idle for {hours}h"),
-            Self::SimplifiedChinese => format!("连续 {hours} 小时无人访问自动停止"),
+            Self::English => format!("Stops if idle for {duration}"),
+            Self::SimplifiedChinese => format!("连续 {duration} 无人访问后自动停止"),
         }
     }
 
-    pub fn idle_choice(self, hours: u8) -> String {
-        match self {
-            Self::English => format!("{hours}h"),
-            Self::SimplifiedChinese => format!("{hours} 小时"),
+    pub fn idle_duration(self, hours: u8) -> String {
+        // A rounded duration would promise a different inactivity limit.
+        let whole_days = hours > 0 && hours.is_multiple_of(HOURS_PER_DAY);
+        let count = if whole_days {
+            hours / HOURS_PER_DAY
+        } else {
+            hours
+        };
+        match (self, whole_days) {
+            (Self::English, true) => format!("{count} day{}", if count == 1 { "" } else { "s" }),
+            (Self::English, false) => format!("{count} hour{}", if count == 1 { "" } else { "s" }),
+            (Self::SimplifiedChinese, true) => format!("{count} 天"),
+            (Self::SimplifiedChinese, false) => format!("{count} 小时"),
         }
     }
 

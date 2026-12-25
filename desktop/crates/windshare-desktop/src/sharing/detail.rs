@@ -1,5 +1,5 @@
 use super::{
-    link_views::{LINK_COLUMN_GAP, LINK_PANEL_WIDTH, link_columns_fit},
+    link_views::{LINK_PANEL_WIDTH, link_columns, share_summary},
     notice::{omission_details, status_notice},
     qr_slot::QrSlot,
 };
@@ -9,7 +9,7 @@ use crate::{
     model::{Action, Share, ShareState},
     overlays::{OVERLAY_MARGIN, OVERLAY_PADDING},
 };
-use gpui::{Div, Window, div, prelude::*, px};
+use gpui::{Div, Window, prelude::*, px};
 use windshare_ui::{ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
 const SETTLED_DETAIL_WIDTH: f32 = 540.;
@@ -43,30 +43,18 @@ pub fn enlarged_qr_side(share: &Share, browser_trace: bool, window: &Window) -> 
 }
 
 impl Desktop {
-    pub(crate) fn share_detail(
-        &self,
-        theme: Theme,
-        id: usize,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
+    pub(crate) fn share_detail(&self, theme: Theme, id: usize, cx: &Context<Self>) -> Div {
         let Some(share) = self.shares.iter().find(|share| share.id == id) else {
             return column();
         };
         if share.has_link_stage() {
-            self.active_share_detail(theme, share, window, cx)
+            self.active_share_detail(theme, share, cx)
         } else {
             Self::settled_share_detail(theme, share, cx)
         }
     }
 
-    fn active_share_detail(
-        &self,
-        theme: Theme,
-        share: &Share,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn active_share_detail(&self, theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         let id = share.id;
         let publication = share.live_publication();
@@ -82,9 +70,6 @@ impl Desktop {
         )
         .still(cx.reduce_motion());
         let information = column()
-            .flex_1()
-            .min_w_0()
-            .gap(px(24.))
             .child(share_summary(theme, share, share.tone, locale))
             .child(
                 row()
@@ -108,27 +93,17 @@ impl Desktop {
                 column()
                     .gap(px(8.))
                     .child(self.share_copy_button(id, publication, cx))
-                    .child(self.share_link_disclosure(theme, id, publication, cx)),
+                    .when(publication.is_some(), |el| {
+                        el.child(self.share_link_disclosure(id, cx))
+                    }),
             );
-        let (control_text, control_icon, control_action) = share.control();
         column()
             .gap(px(24.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(LINK_COLUMN_GAP))
-                    .when(
-                        !link_columns_fit(detail_width(Some(share), window), OVERLAY_PADDING),
-                        |el| el.flex_col().items_stretch(),
-                    )
-                    .child(information)
-                    .child(
-                        column()
-                            .items_center()
-                            .child(Self::share_qr(theme, id, slot, traced, cx)),
-                    ),
-            )
+            .child(link_columns(
+                information,
+                Self::share_qr(theme, id, slot, traced, cx),
+            ))
+            .children(self.expanded_link(theme, id, publication, cx))
             .child(
                 row()
                     .justify_between()
@@ -137,18 +112,11 @@ impl Desktop {
                     .pt(px(16.))
                     .border_t_1()
                     .border_color(theme.border())
-                    .child(self.share_lifetime(theme, share, share.live(), cx))
-                    .child(
-                        Self::button(
-                            "detail-toggle",
-                            locale.text(control_text),
-                            control_icon,
-                            ButtonStyle::Quiet,
-                            control_action,
-                            cx,
-                        )
-                        .compact(),
-                    ),
+                    .child(column().gap(px(4.)).when(share.live(), |el| {
+                        el.child(keep_running(theme, locale))
+                            .children(self.idle_policy(theme, share, cx))
+                    }))
+                    .child(Self::share_control(share, cx)),
             )
             .children(omission_details(theme, share, locale))
     }
@@ -231,25 +199,13 @@ impl Desktop {
                         },
                     ),
             )
-            .child(
-                row()
-                    .gap(px(7.))
-                    .child(icon(Icon::Monitor, 16.).text_color(theme.muted_text()))
-                    .child(theme.caption(locale.text(Text::KeepOpenToReceive))),
-            )
+            .child(keep_running(theme, locale))
     }
 }
 
-fn share_summary(theme: Theme, share: &Share, tone: Tone, locale: Language) -> Div {
+fn keep_running(theme: Theme, locale: Language) -> Div {
     row()
-        .gap(px(14.))
-        .child(theme.icon_tile(share.symbol, tone, 48.))
-        .child(
-            column()
-                .flex_1()
-                .min_w_0()
-                .gap(px(7.))
-                .child(theme.heading(share.display_name(), 22.).line_clamp(2))
-                .child(theme.caption(share.description(locale))),
-        )
+        .gap(px(7.))
+        .child(icon(Icon::Monitor, 16.).text_color(theme.muted_text()))
+        .child(theme.caption(locale.text(Text::KeepOpenToReceive)))
 }

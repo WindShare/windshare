@@ -82,6 +82,7 @@ impl AssetSource for Assets {
             "monitor" => {
                 r#"<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v5M7 22h10"/>"#
             }
+            "clock" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#,
             "sun" => {
                 r#"<circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/>"#
             }

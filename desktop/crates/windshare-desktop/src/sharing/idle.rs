@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{Context, Div, prelude::*, px};
 use windshare_host::ShareIdle;
-use windshare_ui::{Button, ButtonStyle, COMPACT_BUTTON_HEIGHT, Icon, Theme, column, icon, row};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, icon, row};
 
 const EXTENSIONS: [u8; 2] = [24, 72];
 pub const PREVIEW_IDLE: ShareIdle = ShareIdle {
@@ -38,73 +38,79 @@ impl Desktop {
         }
     }
 
-    pub(super) fn share_lifetime(
+    pub(super) fn idle_policy(
         &self,
         theme: Theme,
         share: &Share,
-        ready: bool,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Option<Div> {
+        let ShareState::Live {
+            idle: Some(idle), ..
+        } = share.state
+        else {
+            return None;
+        };
         let locale = language(cx);
         let id = share.id;
-        // Reuse the two lines so choosing a timeout never pushes the
-        // neighboring share controls onto a new row.
-        let mut hint = row()
-            .gap(px(7.))
-            .child(icon(Icon::Monitor, 16.).text_color(theme.muted_text()))
-            .child(theme.caption(locale.text(Text::KeepOpenToReceive)));
-        let mut policy = row()
-            .min_h(px(COMPACT_BUTTON_HEIGHT))
-            .flex_wrap()
-            .gap(px(4.));
-        if ready
-            && let ShareState::Live {
-                idle: Some(idle), ..
-            } = share.state
-        {
-            let choosing = idle.can_extend && self.idle_choices_for == Some(id);
-            let timeout = theme.caption(locale.share_idle(idle.hours));
-            if choosing {
-                hint = timeout;
-                for hours in EXTENSIONS.into_iter().filter(|hours| *hours > idle.hours) {
-                    policy = policy.child(
-                        Button::new(
-                            ("idle-choice", usize::from(hours)),
-                            locale.idle_choice(hours),
+        let toggle = Action::ToggleIdleChoices(id);
+        if idle.can_extend && self.idle_choices_for == Some(id) {
+            let choices = EXTENSIONS
+                .into_iter()
+                .filter(|&hours| hours > idle.hours)
+                .map(|hours| {
+                    Button::new(
+                        ("idle-choice", usize::from(hours)),
+                        locale.idle_duration(hours),
+                    )
+                    .compact()
+                    .on_press(cx.listener(move |this, (), window, cx| {
+                        this.dispatch(Action::ExtendIdle(id, hours), window, cx);
+                    }))
+                });
+            return Some(
+                row()
+                    .gap(px(4.))
+                    .child(
+                        theme
+                            .caption(locale.text(Text::ExtendIdleTo))
+                            .text_size(px(13.))
+                            .mr(px(4.)),
+                    )
+                    .children(choices)
+                    .child(
+                        Self::button(
+                            ("idle-toggle", id),
+                            "",
+                            Icon::Close,
+                            ButtonStyle::Quiet,
+                            toggle,
+                            cx,
                         )
-                        .style(ButtonStyle::Secondary)
-                        .compact()
-                        .on_press(cx.listener(
-                            move |this, (), window, cx| {
-                                this.dispatch(Action::ExtendIdle(id, hours), window, cx);
-                            },
-                        )),
-                    );
-                }
-            } else {
-                policy = policy.child(timeout);
-            }
-            if idle.can_extend {
-                let label = if choosing {
-                    Text::Cancel
-                } else {
-                    Text::ExtendIdle
-                };
-                policy = policy.child(
-                    Button::new(("idle-toggle", id), locale.text(label))
-                        .style(ButtonStyle::Quiet)
-                        .compact()
-                        .on_press(cx.listener(move |this, (), window, cx| {
-                            this.dispatch(Action::ToggleIdleChoices(id), window, cx);
-                        })),
-                );
-            }
+                        .tooltip(locale.text(Text::Cancel))
+                        .compact(),
+                    ),
+            );
         }
-        column()
-            .min_w_0()
-            .gap(px(4.))
-            .opacity(if ready { 1. } else { 0. })
-            .child(hint)
-            .child(policy)
+
+        Some(
+            row()
+                .gap(px(6.))
+                .child(icon(Icon::Clock, 16.).text_color(theme.muted_text()))
+                .child(
+                    theme
+                        .caption(locale.share_idle(idle.hours))
+                        .text_size(px(13.)),
+                )
+                .when(idle.can_extend, |el| {
+                    el.child(
+                        Button::new(("idle-toggle", id), locale.text(Text::ExtendIdle))
+                            .style(ButtonStyle::Tinted(Tone::Neutral))
+                            .compact()
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.dispatch(toggle, window, cx);
+                            })),
+                    )
+                }),
+        )
     }
 }

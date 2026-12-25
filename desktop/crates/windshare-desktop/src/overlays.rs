@@ -197,7 +197,7 @@ impl Desktop {
                 (
                     locale.text(Text::ShareDetails).into(),
                     detail_width(share, window),
-                    self.share_detail(theme, *id, window, cx).into_any_element(),
+                    self.share_detail(theme, *id, cx).into_any_element(),
                 )
             }
             Overlay::ShareQr(id) => {

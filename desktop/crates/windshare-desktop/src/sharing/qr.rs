@@ -5,9 +5,7 @@ use crate::{
     model::Action,
 };
 use gpui::{Div, Role, prelude::*, px};
-use windshare_ui::{Icon, Theme, Tone, column, icon, row};
-
-const QR_CAPTION_PADDING: f32 = 6.;
+use windshare_ui::{COMPACT_BUTTON_HEIGHT, Icon, Theme, Tone, column, icon, row};
 
 impl Desktop {
     /// A slot with its caption. Together they enlarge the code once the slot has one.
@@ -30,7 +28,7 @@ impl Desktop {
         } else {
             Text::ScanToReceive
         };
-        column().flex_shrink_0().child(
+        column().flex_shrink_0().justify_center().child(
             column()
                 .id(("share-qr", share_id))
                 .items_center()
@@ -38,7 +36,7 @@ impl Desktop {
                 .rounded(px(QR_FRAME_RADIUS))
                 .border_1()
                 .border_color(gpui::transparent_black())
-                .text_size(px(13.))
+                .text_size(px(14.))
                 .text_color(caption_color)
                 .when(ready, |el| {
                     el.role(Role::Button)
@@ -57,13 +55,11 @@ impl Desktop {
                 .child(
                     row()
                         .gap(px(7.))
-                        .py(px(QR_CAPTION_PADDING))
-                        .child(locale.text(caption))
-                        .child(
-                            icon(Icon::Expand, 14.)
-                                .text_color(caption_color)
-                                .opacity(if ready { 1. } else { 0. }),
-                        ),
+                        .h(px(COMPACT_BUTTON_HEIGHT))
+                        .when(ready, |el| {
+                            el.child(locale.text(caption))
+                                .child(icon(Icon::Expand, 14.).text_color(caption_color))
+                        }),
                 ),
         )
     }
