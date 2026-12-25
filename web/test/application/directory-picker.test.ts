@@ -59,7 +59,7 @@ async function setup(userAgent = DESKTOP_CHROME, knownBytes = 100n) {
     return [offers.primary, ...offers.alternatives].map(choice => choice.choiceId)
   }
   const setNow = (ms: number) => { currentNow = ms }
-  return { coordinator, picker, open, errors, trace, choices, settled, setNow, file, dir }
+  return { coordinator, picker, open, errors, trace, choices, settled, setNow, file, dir, joined }
 }
 
 describe('directory picker availability', () => {
@@ -139,6 +139,55 @@ describe('directory picker availability', () => {
     expect(coordinator.getSnapshot().activation).toBeNull()
     expect(errors).not.toHaveBeenCalled()
     expect(choices()).toEqual(['fsa:tree', 'portable:zip'])
+    await coordinator.dispose()
+  })
+
+  it('offers ZIP after repeated immediate aborts without relying on a WebView user agent', async () => {
+    const { coordinator, picker, choices, errors, open, settled, setNow, trace } = await setup(ANDROID_CHROME)
+    picker.mockRejectedValue(new DOMException('Host cancelled', 'AbortError'))
+    for (const start of [0, 460, 650]) {
+      setNow(start)
+      expect(coordinator.startDownload('fsa:tree')).toBe(true)
+      setNow(start + 6)
+      await settled()
+    }
+    expect(errors).toHaveBeenCalledTimes(1)
+    expect(choices()).toEqual(['portable:zip', 'fsa:tree'])
+    expect(open).not.toHaveBeenCalled()
+    const retry = coordinator.getSnapshot().pendingSaveAlternativeId
+    assert(retry !== null)
+    expect(trace.some(event => event.payload.transition === 'picker_unverified')).toBe(true)
+    expect(coordinator.retrySaveAlternative(retry)).toBe(true)
+    await settled()
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ backend: 'portable' }))
+    expect(picker).toHaveBeenCalledTimes(3)
+    await coordinator.dispose()
+  })
+
+  it('does not accumulate aborts across a long gap, a normal cancellation or a successful pick', async () => {
+    const { coordinator, picker, choices, errors, settled, setNow } = await setup()
+    picker.mockRejectedValue(new DOMException('Cancelled', 'AbortError'))
+    const pick = async (start: number, duration = 6) => {
+      setNow(start)
+      expect(coordinator.startDownload('fsa:tree')).toBe(true)
+      setNow(start + duration)
+      await settled()
+    }
+    await pick(0)
+    await pick(200)
+    await pick(60_000)
+    await pick(60_200)
+    await pick(60_400, 800)
+    await pick(61_400)
+    await pick(61_600)
+    expect(errors).not.toHaveBeenCalled()
+    picker.mockResolvedValueOnce({ kind: 'directory' } as FileSystemDirectoryHandle)
+    await pick(61_800)
+    errors.mockClear()
+    await pick(62_000)
+    expect(errors).not.toHaveBeenCalled()
+    expect(choices()?.[0]).toBe('fsa:tree')
     await coordinator.dispose()
   })
 
@@ -356,6 +405,61 @@ describe('directory picker availability', () => {
 
 describe('save alternative retry lifecycle', () => {
   afterEach(() => vi.restoreAllMocks())
+
+  it('does not resurrect an old retry when a directory picker rejects after the selection changes', async () => {
+    const { coordinator, joined, file, dir, picker, errors, open, settled } = await setup()
+    const pending = deferred<FileSystemDirectoryHandle>()
+    picker.mockReturnValueOnce(pending.promise)
+    expect(coordinator.startDownload('fsa:tree')).toBe(true)
+    joined.selection.set(file, dir.ancestry, false)
+    coordinator.refreshOffers(joined)
+    await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+    pending.reject(new DOMException('Unavailable', 'NotSupportedError'))
+    await settled()
+    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
+    expect(errors).not.toHaveBeenCalled()
+    expect(open).not.toHaveBeenCalled()
+    await coordinator.dispose()
+  })
+
+  it('expires an in-flight quota retry even if the draft changes back before the failure arrives', async () => {
+    const contract = await import('../../src/output/backends/contract')
+    vi.spyOn(contract, 'probeBrowserOutputCapabilities').mockResolvedValueOnce({
+      indexedDb: true, directoryPicker: 'available', opfs: true, portable: true, availableStorageBytes: 1024n,
+    })
+    const { coordinator, joined, file, dir, errors, open, settled } = await setup()
+    const opening = deferred<void>()
+    const pending = deferred<never>()
+    open.mockImplementationOnce(() => { opening.resolve(); return pending.promise })
+    expect(coordinator.startDownload('opfs:zip')).toBe(true)
+    await opening.promise
+    for (const selected of [false, true]) {
+      joined.selection.set(file, dir.ancestry, selected)
+      coordinator.refreshOffers(joined)
+    }
+    pending.reject(new DOMException('Full', 'QuotaExceededError'))
+    await settled()
+    expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBeNull()
+    expect(errors).not.toHaveBeenCalled()
+    await coordinator.dispose()
+  })
+
+  it('preserves retry on same-selection refresh and expires it on a new selection', async () => {
+    const { coordinator, joined, file, dir, picker, open, settled } = await setup()
+    picker.mockRejectedValueOnce(new DOMException('Unavailable', 'NotSupportedError'))
+    expect(coordinator.startDownload('fsa:tree')).toBe(true)
+    await settled()
+    const retry = coordinator.getSnapshot().pendingSaveAlternativeId
+    assert(retry !== null)
+    coordinator.refreshOffers(joined)
+    await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+    expect(coordinator.hasPendingSaveAlternative(retry)).toBe(true)
+    joined.selection.set(file, dir.ancestry, false)
+    coordinator.refreshOffers(joined)
+    expect(coordinator.retrySaveAlternative(retry)).toBe(false)
+    expect(open).not.toHaveBeenCalled()
+    await coordinator.dispose()
+  })
 
   it('reports blocked retries instead of silently dropping alternative clicks', async () => {
     const { coordinator, picker, settled, errors, setNow } = await setup(WEBVIEW)
@@ -812,7 +916,7 @@ describe('controller and preview save alternative lifecycle', () => {
     expect(cache.markDirectoryPickerSelected()).toBe(false)
     expect(onStateChange).toHaveBeenCalledTimes(2)
 
-    expect(cache.markDirectoryPickerUnavailable('not_supported')).toBe(true)
+    expect(cache.downgradeDirectoryPicker('unavailable', 'not_supported')).toBe(true)
     expect(cache.value?.directoryPicker).toBe('unavailable')
     expect(onStateChange).toHaveBeenCalledTimes(3)
     expect(traces).toEqual([
@@ -827,7 +931,7 @@ describe('controller and preview save alternative lifecycle', () => {
     ])
 
     // Already unavailable: neither downgrade nor selection can mutate state again.
-    expect(cache.markDirectoryPickerUnavailable('not_supported')).toBe(false)
+    expect(cache.downgradeDirectoryPicker('unavailable', 'not_supported')).toBe(false)
     expect(cache.markDirectoryPickerSelected()).toBe(false)
     expect(cache.value?.directoryPicker).toBe('unavailable')
     expect(onStateChange).toHaveBeenCalledTimes(3)

@@ -5,7 +5,7 @@ export interface DirectoryPickerWindow {
   readonly showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>
 }
 
-// Sub-human abort latency flags host-rejected pickers on unverified hosts without inferring consent to download.
+// Timing alone cannot distinguish a host dismissal from a user's cancellation.
 export const IMMEDIATE_PICKER_ABORT_MS = 100
 
 const ANDROID_WEBVIEW = /\bAndroid\b.*(?:;\s*wv\b|\bVia\/)/i
@@ -21,6 +21,7 @@ export interface DirectoryPickerRejection {
   readonly kind: 'rejected'
   readonly error: unknown
   readonly reason: DirectoryPickerRejectionReason
+  readonly rejectedAt: number
 }
 
 export type DirectoryPickerResult =
@@ -53,13 +54,14 @@ export function startDirectoryPicker(
   const start = now()
   emitOutputTrace(trace, 'output_reservation', { ...fields, transition: 'picker_requested' })
   const fail = (error: unknown, explicitReason?: DirectoryPickerRejectionReason): DirectoryPickerRejection => {
-    const elapsed = now() - start
+    const rejectedAt = now()
+    const elapsed = rejectedAt - start
     const errorClass = classifyNativeError(error)
     const reason = explicitReason ?? classifyRejection(errorClass, elapsed)
     emitOutputTrace(trace, 'output_reservation', {
       ...fields, transition: 'picker_rejected', elapsed_ms: Math.round(elapsed), error_class: errorClass, reason,
     })
-    return Object.freeze({ kind: 'rejected', error, reason })
+    return Object.freeze({ kind: 'rejected', error, reason, rejectedAt })
   }
   try {
     if (typeof windowPort.showDirectoryPicker !== 'function') {

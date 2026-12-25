@@ -13,7 +13,7 @@ import {
 import type { OPFSEnvironment } from '../../output/backends/opfs'
 import type { OutputTraceSource } from '../../output/diagnostics'
 import { NativeOutputInitializationError } from '../../output/native-object/errors'
-import { classifyNativeError, isQuotaExceededError, type NativeErrorClass } from '../../transfer/fault'
+import { classifyNativeError, isQuotaExceededError } from '../../transfer/fault'
 import { artifactRootPath, discoveryPathHintsForArtifact } from '../../transfer/selection'
 import type { JoinedBrowserShare } from '../browser-share/gateway'
 import type { BrowserCapabilityCache } from './capability-cache'
@@ -51,10 +51,8 @@ export interface OpfsOpenFailureCapabilities {
   markOpfsUnsupported(): void
 }
 
-export interface DirectoryPickerFailureCapabilities {
-  readonly value: BrowserOutputCapabilities | undefined
-  markDirectoryPickerUnavailable(errorClass?: NativeErrorClass): boolean
-}
+type DirectoryPickerFailureCapabilities = Pick<BrowserCapabilityCache,
+  'value' | 'assessPickerRejection' | 'downgradeDirectoryPicker'>
 
 export class SaveAlternativeError extends Error {
   readonly attemptId: string
@@ -118,16 +116,7 @@ function planOffersWithExclusions(
   return Object.freeze({ kind: 'other' })
 }
 
-/**
- * Reconciles a rejected directory picker attempt without silently starting another format:
- * - Cancellation (`abort`, or `immediate-abort` on standard/verified hosts) clears activation
- *   with no error or capability change so desktop sessions never receive false picker alerts.
- * - Permission denials (`NotAllowedError`), `SecurityError`, and unexpected faults (`other`)
- *   preserve their native error semantics without demoting direct folder saving.
- * - Deterministic host incapability (`unsupported`, or `immediate-abort` on a host with an
- *   unverified directory picker) disables cached FSA support and surfaces either a one-click
- *   non-FSA alternative or the resulting `SaveUnavailableError` annotated with picker context.
- */
+/** Even a repeated immediate abort cannot authorize a download in another format. */
 export function reconcileDirectoryPickerRejection(
   rejection: DirectoryPickerRejection,
   capabilities: DirectoryPickerFailureCapabilities,
@@ -135,20 +124,14 @@ export function reconcileDirectoryPickerRejection(
   exclusions: SaveAlternativeExclusions,
   registerAlternative: (choice: ArtifactChoice, nextExclusions: SaveAlternativeExclusions) => string,
 ): DirectoryPickerReconciliation {
-  if (rejection.reason === 'abort') return Object.freeze({ error: undefined, capabilitiesChanged: false })
-  if (rejection.reason === 'other') return Object.freeze({ error: rejection.error, capabilitiesChanged: false })
-  if (rejection.reason === 'immediate-abort' && capabilities.value?.directoryPicker !== 'unverified') {
-    return Object.freeze({ error: undefined, capabilitiesChanged: false })
-  }
+  const decision = capabilities.assessPickerRejection(rejection)
+  if (decision === 'cancel') return Object.freeze({ error: undefined, capabilitiesChanged: false })
+  if (decision === 'report') return Object.freeze({ error: rejection.error, capabilitiesChanged: false })
 
   const caps = capabilities.value
-  if (caps === undefined) {
-    const capabilitiesChanged = capabilities.markDirectoryPickerUnavailable(classifyNativeError(rejection.error))
-    return Object.freeze({ error: rejection.error, capabilitiesChanged })
-  }
+  if (caps === undefined) return Object.freeze({ error: rejection.error, capabilitiesChanged: false })
 
-  // Register any fallback alternative before downgrading capabilities because
-  // `markDirectoryPickerUnavailable` notifies subscribers synchronously.
+  // Register the alternative before the downgrade notifies subscribers synchronously.
   const nextExclusions: SaveAlternativeExclusions = Object.freeze({ ...exclusions, fsa: true })
   const planned = planOffersWithExclusions(request, caps, nextExclusions)
   let error: unknown
@@ -164,7 +147,7 @@ export function reconcileDirectoryPickerRejection(
     error = new SaveUnavailableError(planned.reason, { trigger: 'folder-picker-unavailable' })
   }
 
-  const capabilitiesChanged = capabilities.markDirectoryPickerUnavailable(classifyNativeError(rejection.error))
+  const capabilitiesChanged = capabilities.downgradeDirectoryPicker(decision, classifyNativeError(rejection.error))
   return Object.freeze({ error, capabilitiesChanged })
 }
 
@@ -208,9 +191,15 @@ export function reconcileOpfsOpenFailure(
   return error
 }
 
+// Row and preview shortcuts can target a different file from the current draft.
+// Bind retries to the draft lifetime, independent of the launch's source key.
+interface ScopedLaunch extends DownloadLaunchRequest {
+  readonly draftGeneration: number
+}
+
 interface PendingSaveAlternative {
   readonly attemptId: string
-  readonly request: DownloadLaunchRequest
+  readonly request: ScopedLaunch
   readonly choice: ArtifactChoice
   readonly callbacks: SessionRunCallbacks | undefined
   readonly exclusions: SaveAlternativeExclusions
@@ -244,6 +233,7 @@ export class DownloadLauncher {
   readonly #options: DownloadLauncherOptions
   #pickerAttempt = 0
   #nextAlternativeId = 0
+  #draftGeneration = 0
   #pendingAlternative: PendingSaveAlternative | null = null
 
   constructor(options: DownloadLauncherOptions) {
@@ -258,10 +248,19 @@ export class DownloadLauncher {
     return this.#pendingAlternative?.attemptId === attemptId
   }
 
-  clearPendingAlternative(): boolean {
-    if (this.#pendingAlternative === null) return false
+  clearPendingAlternative(): void {
     this.#pendingAlternative = null
-    return true
+  }
+
+  selectionChanged(): void {
+    // A pending picker or storage open can fail after the user changes A → B → A.
+    this.#draftGeneration++
+    this.clearPendingAlternative()
+  }
+
+  #isCurrent(request: ScopedLaunch): boolean {
+    return request.draftGeneration === this.#draftGeneration &&
+      this.#options.currentJoinedShare() === request.joined && !this.#options.isDisposed()
   }
 
   launch(
@@ -269,7 +268,8 @@ export class DownloadLauncher {
     callbacks: SessionRunCallbacks | undefined,
     reportSyncPickerError: boolean,
   ): LaunchOutcome {
-    return this.#launchWithExclusions(request, callbacks, reportSyncPickerError, EMPTY_EXCLUSIONS)
+    const scoped = { ...request, draftGeneration: this.#draftGeneration }
+    return this.#launchWithExclusions(scoped, callbacks, reportSyncPickerError, EMPTY_EXCLUSIONS)
   }
 
   /**
@@ -279,7 +279,7 @@ export class DownloadLauncher {
   retryAlternative(attemptId: string): boolean {
     const pending = this.#takePendingAlternative(attemptId)
     if (pending === null) return false
-    if (this.#options.isDisposed() || this.#options.currentJoinedShare() !== pending.request.joined) {
+    if (!this.#isCurrent(pending.request)) {
       this.#options.publish()
       return false
     }
@@ -303,7 +303,7 @@ export class DownloadLauncher {
   }
 
   #registerPendingAlternative(
-    request: DownloadLaunchRequest,
+    request: ScopedLaunch,
     choice: ArtifactChoice,
     callbacks: SessionRunCallbacks | undefined,
     exclusions: SaveAlternativeExclusions,
@@ -331,7 +331,7 @@ export class DownloadLauncher {
   }
 
   #launchWithExclusions(
-    request: DownloadLaunchRequest,
+    request: ScopedLaunch,
     callbacks: SessionRunCallbacks | undefined,
     reportSyncPickerError: boolean,
     exclusions: SaveAlternativeExclusions,
@@ -367,11 +367,15 @@ export class DownloadLauncher {
   #releaseRejectedPicker(
     token: symbol,
     result: DirectoryPickerRejection,
-    request: DownloadLaunchRequest,
+    request: ScopedLaunch,
     callbacks: SessionRunCallbacks | undefined,
     exclusions: SaveAlternativeExclusions,
   ): unknown {
     if (!this.#options.execution.releaseTransferIfOwned(token)) return
+    if (!this.#isCurrent(request)) {
+      this.#options.publish()
+      return
+    }
     const { error, capabilitiesChanged } = reconcileDirectoryPickerRejection(
       result,
       this.#options.capabilities,
@@ -380,11 +384,11 @@ export class DownloadLauncher {
       (choice, nextExclusions) => this.#registerPendingAlternative(request, choice, callbacks, nextExclusions),
     )
     if (!capabilitiesChanged) this.#options.publish()
-    return error
+    return this.#isCurrent(request) ? error : undefined
   }
 
   async #executeNewDownload(
-    request: DownloadLaunchRequest,
+    request: ScopedLaunch,
     token: symbol,
     pickedFolder: Promise<DirectoryPickerResult> | undefined,
     callbacks: SessionRunCallbacks | undefined,
@@ -408,7 +412,7 @@ export class DownloadLauncher {
 
   async #openDownload(
     access: ReceiveStoreAccess,
-    request: DownloadLaunchRequest,
+    request: ScopedLaunch,
     token: symbol,
     parentHandle: FileSystemDirectoryHandle | undefined,
     callbacks: SessionRunCallbacks | undefined,
@@ -419,7 +423,7 @@ export class DownloadLauncher {
     // reserve empty disk placeholders or failed IDB records for a dead session.
     const terminal = this.#options.connectionBlock()
     if (terminal !== null) {
-      this.#releaseFailedOpen(token, new ReceiveBlockedError(terminal), callbacks?.onAsyncError)
+      this.#releaseFailedOpen(token, request, new ReceiveBlockedError(terminal), callbacks?.onAsyncError)
       return
     }
     const { joined, choice, selection, key } = request
@@ -439,6 +443,7 @@ export class DownloadLauncher {
       })
     } catch (error) {
       if (!this.#options.execution.ownsTransfer(token)) return
+      if (!this.#isCurrent(request)) return this.#releaseFailedOpen(token, request, undefined)
       const reported = choice.backend === 'opfs'
         ? reconcileOpfsOpenFailure(
             error,
@@ -449,7 +454,7 @@ export class DownloadLauncher {
               this.#registerPendingAlternative(request, alternative, callbacks, nextExclusions),
           )
         : error
-      this.#releaseFailedOpen(token, reported, callbacks?.onAsyncError)
+      this.#releaseFailedOpen(token, request, reported, callbacks?.onAsyncError)
       return
     }
     if (!this.#options.execution.ownsTransfer(token)) return this.#options.sessions.closeUnactivated(session)
@@ -457,7 +462,7 @@ export class DownloadLauncher {
     const blockedAfterOpen = this.#options.connectionBlock()
     if (blockedAfterOpen !== null) {
       await this.#options.sessions.closeUnactivated(session)
-      this.#releaseFailedOpen(token, new ReceiveBlockedError(blockedAfterOpen), callbacks?.onAsyncError)
+      this.#releaseFailedOpen(token, request, new ReceiveBlockedError(blockedAfterOpen), callbacks?.onAsyncError)
       return
     }
     await this.#options.sessions.run({
@@ -476,9 +481,9 @@ export class DownloadLauncher {
     })
   }
 
-  #releaseFailedOpen(token: symbol, error: unknown, customErrorHandler?: (error: unknown) => void): void {
+  #releaseFailedOpen(token: symbol, request: ScopedLaunch, error: unknown, customErrorHandler?: (error: unknown) => void): void {
     if (!this.#options.execution.releaseTransferIfOwned(token)) return
     this.#options.publish()
-    if (error !== undefined) this.#options.dispatchAsyncError(error, customErrorHandler)
+    if (error !== undefined && this.#isCurrent(request)) this.#options.dispatchAsyncError(error, customErrorHandler)
   }
 }

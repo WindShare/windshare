@@ -46,7 +46,7 @@ export interface BrowserOutputCapabilities extends FileDownloadPolicy {
    * Directory picker capability usable by the FSA save backend (requires both
    * IndexedDB for task persistence and `showDirectoryPicker`):
    * - `unavailable`: API/IndexedDB missing, or runtime proved the picker cannot open.
-   * - `unverified`: exposed on an Android WebView bridge whose host may abort without showing a dialog.
+   * - `unverified`: a WebView or repeated immediate aborts suggest the host may skip the dialog.
    * - `available`: standard host, or an unverified host that already returned a directory handle.
    */
   readonly directoryPicker: DirectoryPickerCapability

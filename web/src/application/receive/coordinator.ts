@@ -314,7 +314,7 @@ export class ReceiveCoordinator {
     const key = selectionKey(spec)
     const previousSelectionKey = this.#offers?.selectionKey ?? null
     if (previousSelectionKey !== null && previousSelectionKey !== key) {
-      this.#launcher.clearPendingAlternative()
+      this.#launcher.selectionChanged()
     }
     this.#selectionSpec = spec
     this.#selectionPolicy = frozen
@@ -504,7 +504,7 @@ export class ReceiveCoordinator {
     this.#lastShape = null
     this.#selectionSpec = null
     this.#selectionPolicy = null
-    this.#launcher.clearPendingAlternative()
+    this.#launcher.selectionChanged()
     this.#execution.clearPreRunningTransfer()
     if (!this.#execution.isRunning) this.#workspace.clear()
     this.#publish()
