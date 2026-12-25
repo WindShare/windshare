@@ -623,7 +623,6 @@ export class ReceiverController {
         snapshot.error,
         snapshot.output.offers?.selectionKey,
         runtime,
-        this.#receive.startBlockedReason(),
       ),
       output: presentReceiveOutput(runtime, this.#language()),
       progress: receiverProgressSnapshot(runtime.progress),

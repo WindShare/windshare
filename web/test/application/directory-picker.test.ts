@@ -158,8 +158,17 @@ describe('directory picker availability', () => {
     setNow(0)
     picker.mockRejectedValueOnce(new DOMException('private detail', 'AbortError'))
     expect(coordinator.startDownload('fsa:tree')).toBe(true)
+    const rejectionSnapshots: Array<{ activation: unknown; pendingSaveAlternativeId: string | null }> = []
+    const unsubscribe = coordinator.subscribe(() => {
+      const snap = coordinator.getSnapshot()
+      rejectionSnapshots.push({
+        activation: snap.activation,
+        pendingSaveAlternativeId: snap.pendingSaveAlternativeId,
+      })
+    })
     setNow(6)
     await settled()
+    unsubscribe()
 
     expect(open).not.toHaveBeenCalled()
     expect(choices()).toEqual(['portable:zip'])
@@ -178,6 +187,10 @@ describe('directory picker availability', () => {
     expect(failure.reason).toBe('folder-picker-unavailable')
     expect(failure.choice.choiceId).toBe('portable:zip')
     expect(coordinator.getSnapshot().pendingSaveAlternativeId).toBe(failure.attemptId)
+    // Downgrading capabilities and registering the alternative publish atomically in a single snapshot.
+    expect(rejectionSnapshots).toEqual([
+      { activation: null, pendingSaveAlternativeId: failure.attemptId },
+    ])
 
     expect(coordinator.retrySaveAlternative(failure.attemptId)).toBe(true)
     await settled()

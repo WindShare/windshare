@@ -141,34 +141,31 @@ export function reconcileDirectoryPickerRejection(
     return Object.freeze({ error: undefined, capabilitiesChanged: false })
   }
 
-  const capabilitiesChanged = capabilities.markDirectoryPickerUnavailable(classifyNativeError(rejection.error))
-
   const caps = capabilities.value
   if (caps === undefined) {
+    const capabilitiesChanged = capabilities.markDirectoryPickerUnavailable(classifyNativeError(rejection.error))
     return Object.freeze({ error: rejection.error, capabilitiesChanged })
   }
 
+  // Register any fallback alternative before downgrading capabilities because
+  // `markDirectoryPickerUnavailable` notifies subscribers synchronously.
   const nextExclusions: SaveAlternativeExclusions = Object.freeze({ ...exclusions, fsa: true })
   const planned = planOffersWithExclusions(request, caps, nextExclusions)
+  let error: unknown
   if (planned.kind === 'ready') {
     const attemptId = registerAlternative(planned.offers.primary, nextExclusions)
-    return Object.freeze({
-      error: new SaveAlternativeError(
-        attemptId,
-        'folder-picker-unavailable',
-        planned.offers.primary,
-        rejection.error,
-      ),
-      capabilitiesChanged,
-    })
+    error = new SaveAlternativeError(
+      attemptId,
+      'folder-picker-unavailable',
+      planned.offers.primary,
+      rejection.error,
+    )
+  } else if (planned.kind === 'unavailable') {
+    error = new SaveUnavailableError(planned.reason, { trigger: 'folder-picker-unavailable' })
   }
-  if (planned.kind === 'unavailable') {
-    return Object.freeze({
-      error: new SaveUnavailableError(planned.reason, { trigger: 'folder-picker-unavailable' }),
-      capabilitiesChanged,
-    })
-  }
-  return Object.freeze({ error: undefined, capabilitiesChanged })
+
+  const capabilitiesChanged = capabilities.markDirectoryPickerUnavailable(classifyNativeError(rejection.error))
+  return Object.freeze({ error, capabilitiesChanged })
 }
 
 /**
@@ -375,18 +372,14 @@ export class DownloadLauncher {
     exclusions: SaveAlternativeExclusions,
   ): unknown {
     if (!this.#options.execution.releaseTransferIfOwned(token)) return
-    let registered = false
     const { error, capabilitiesChanged } = reconcileDirectoryPickerRejection(
       result,
       this.#options.capabilities,
       request,
       exclusions,
-      (choice, nextExclusions) => {
-        registered = true
-        return this.#registerPendingAlternative(request, choice, callbacks, nextExclusions)
-      },
+      (choice, nextExclusions) => this.#registerPendingAlternative(request, choice, callbacks, nextExclusions),
     )
-    if (!capabilitiesChanged || registered) this.#options.publish()
+    if (!capabilitiesChanged) this.#options.publish()
     return error
   }
 

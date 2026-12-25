@@ -8,7 +8,6 @@ import type { ReceiverConnectionSnapshot } from '../../src/receiver/connection-s
 import type { TransferOutputSession } from '../../src/transfer/output-port'
 import { ReceiverController } from '../../src/ui/controller'
 import { reconcileReceiveBannerError } from '../../src/ui/controller-state'
-import { EMPTY_RETAINED_INVENTORY } from '../../src/application/receive/contracts'
 import type { ReceiverFailure } from '../../src/ui/model'
 import { presentSavingActions } from '../../src/ui/saving'
 import {
@@ -437,9 +436,27 @@ describe('reconcileReceiveBannerError', () => {
     pendingSaveAlternativeId: null,
     activation: null,
     activeTaskId: null,
-    retained: EMPTY_RETAINED_INVENTORY,
     offers: { kind: 'ready' as const, epoch: 1n, selectionKey: 'sel-a', primary: {} as never, alternatives: [] },
   }
+
+  it('keeps save-alternative only while runtime pendingSaveAlternativeId matches attemptId', () => {
+    const alternative: ReceiverFailure = Object.freeze({
+      kind: 'save-alternative',
+      attemptId: 'save-alt-1',
+      reason: 'folder-picker-unavailable',
+      choice: {} as never,
+    })
+
+    expect(reconcileReceiveBannerError(alternative, 'sel-a', {
+      ...baseRuntime,
+      pendingSaveAlternativeId: 'save-alt-1',
+    })).toBe(alternative)
+    expect(reconcileReceiveBannerError(alternative, 'sel-a', baseRuntime)).toBeNull()
+    expect(reconcileReceiveBannerError(alternative, 'sel-a', {
+      ...baseRuntime,
+      pendingSaveAlternativeId: 'save-alt-2',
+    })).toBeNull()
+  })
 
   it('clears save-unavailable on selection change or new transfer start, and keeps it on same-selection updates', () => {
     const unavailable: ReceiverFailure = Object.freeze({
@@ -449,28 +466,23 @@ describe('reconcileReceiveBannerError', () => {
     })
 
     // Same selection re-evaluating (e.g. stale OPFS estimate staying ready) preserves the error.
-    expect(reconcileReceiveBannerError(unavailable, 'sel-a', baseRuntime, null)).toBe(unavailable)
-    // Initial offer arrival from undefined or unrelated blocks/retained actions preserve the error.
-    expect(reconcileReceiveBannerError(unavailable, undefined, baseRuntime, null)).toBe(unavailable)
-    expect(reconcileReceiveBannerError(unavailable, 'sel-a', baseRuntime, 'busy')).toBe(unavailable)
-    expect(reconcileReceiveBannerError(unavailable, 'sel-a', {
-      ...baseRuntime,
-      retained: { ...EMPTY_RETAINED_INVENTORY, pending: { taskId: 't1', action: 'discard' } },
-    }, null)).toBe(unavailable)
+    expect(reconcileReceiveBannerError(unavailable, 'sel-a', baseRuntime)).toBe(unavailable)
+    // Initial offer arrival from undefined preserves the error.
+    expect(reconcileReceiveBannerError(unavailable, undefined, baseRuntime)).toBe(unavailable)
 
     // Changing selection or starting a download clears the stale error.
     expect(reconcileReceiveBannerError(unavailable, 'sel-a', {
       ...baseRuntime,
       offers: { kind: 'confirming', epoch: 2n, selectionKey: 'sel-b' },
-    }, null)).toBeNull()
+    })).toBeNull()
     expect(reconcileReceiveBannerError(unavailable, 'sel-a', {
       ...baseRuntime,
       activation: { kind: 'committing', choiceId: 'opfs:zip', suggestedName: 'Docs.zip' },
-    }, null)).toBeNull()
+    })).toBeNull()
     expect(reconcileReceiveBannerError(unavailable, 'sel-a', {
       ...baseRuntime,
       activeTaskId: 'task-1',
-    }, null)).toBeNull()
+    })).toBeNull()
   })
 
   it('leaves non-save errors untouched when selection changes', () => {
@@ -478,10 +490,10 @@ describe('reconcileReceiveBannerError', () => {
     expect(reconcileReceiveBannerError(blocked, 'sel-a', {
       ...baseRuntime,
       offers: { kind: 'confirming', epoch: 2n, selectionKey: 'sel-b' },
-    }, null)).toBe(blocked)
+    })).toBe(blocked)
     expect(reconcileReceiveBannerError('network error', 'sel-a', {
       ...baseRuntime,
       offers: { kind: 'confirming', epoch: 2n, selectionKey: 'sel-b' },
-    }, null)).toBe('network error')
+    })).toBe('network error')
   })
 })
