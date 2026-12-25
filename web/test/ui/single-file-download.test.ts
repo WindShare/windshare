@@ -7,6 +7,9 @@ import * as outputContract from '../../src/output/backends/contract'
 import type { ReceiverConnectionSnapshot } from '../../src/receiver/connection-state'
 import type { TransferOutputSession } from '../../src/transfer/output-port'
 import { ReceiverController } from '../../src/ui/controller'
+import { reconcileReceiveBannerError } from '../../src/ui/controller-state'
+import { EMPTY_RETAINED_INVENTORY } from '../../src/application/receive/contracts'
+import type { ReceiverFailure } from '../../src/ui/model'
 import { presentSavingActions } from '../../src/ui/saving'
 import {
   singleFileDownloadState,
@@ -328,5 +331,157 @@ describe('ReceiverController.downloadFile', () => {
     expect(transferStarts).toBe(0)
 
     await photoController.dispose()
+  })
+
+  it('clears stale save-unavailable banners on directory or selection changes while preserving same-selection updates', async () => {
+    vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
+      indexedDb: true, directoryPicker: 'unverified', opfs: false, portable: true, availableStorageBytes: null,
+    }))
+    const { windowPort: baseWin } = createMockDownloadWindow()
+    const windowPort = {
+      ...baseWin,
+      indexedDB: { open: vi.fn() } as unknown as IDBFactory,
+      showDirectoryPicker: vi.fn(() => { throw new DOMException('Unavailable', 'NotSupportedError') }),
+    }
+    const smallFile: Extract<CatalogEntry, { kind: 'file' }> = {
+      ...entry, id: identity(21), idText: identityText(21), name: 'notes.txt', expectedSize: 128n,
+    }
+    const hugeFile: Extract<CatalogEntry, { kind: 'file' }> = {
+      ...entry, id: identity(22), idText: identityText(22), name: 'archive.bin', expectedSize: 80n * MIB,
+    }
+    const smallDirEntry: Extract<CatalogEntry, { kind: 'directory' }> = {
+      kind: 'directory', id: identity(23), idText: identityText(23), name: 'Docs',
+    }
+    const smallDir: BrowseDirectory = Object.freeze({
+      id: smallDirEntry.id,
+      idText: smallDirEntry.idText,
+      path: Object.freeze(['Docs']),
+      ancestry: Object.freeze([rootDirectory.idText, smallDirEntry.idText]),
+    })
+    const rootEntries: readonly CatalogEntry[] = [smallFile, hugeFile, smallDirEntry]
+    const smallDirEntries: readonly CatalogEntry[] = [smallFile]
+
+    let pendingInspect: Promise<void> | null = null
+    const joined = {
+      ...makeBrowseShare(rootEntries),
+      childDirectory: () => smallDir,
+      page: async (directory: BrowseDirectory) => ({
+        directory,
+        pageIndex: 0,
+        pageCount: 1,
+        omittedCount: 0n,
+        entries: directory.idText === smallDir.idText ? smallDirEntries : rootEntries,
+      }),
+      inspectSelection: async (policy: { selected: (item: CatalogEntry, ancestry: readonly string[]) => boolean }) => {
+        if (pendingInspect !== null) await pendingInspect
+        const includesHuge = policy.selected(hugeFile, rootDirectory.ancestry)
+        if (!includesHuge && policy.selected(smallFile, rootDirectory.ancestry)) {
+          return { kind: 'single-file' as const, file: smallFile, sourcePath: [smallFile.name], exactBytes: smallFile.expectedSize }
+        }
+        return {
+          kind: 'tree' as const,
+          suggestedName: includesHuge ? 'Root' : 'Docs',
+          rootPath: includesHuge ? [] : ['Docs'],
+          knownFileCount: includesHuge ? 2 : 1,
+          knownBytes: includesHuge ? hugeFile.expectedSize + smallFile.expectedSize : smallFile.expectedSize,
+          complete: true,
+        }
+      },
+    } as unknown as JoinedBrowserShare
+
+    const controller = new ReceiverController(
+      { join: async () => joined } as unknown as BrowserReceiverGateway,
+      { windowPort: windowPort as unknown as ReceiveWindowPort },
+    )
+    controller.initialize({ capabilityInput: 'key', pageUrl: 'https://receiver.invalid/s/share' })
+    await waitForController(controller, s => s.output.offers?.kind === 'ready' && s.rows.length === 3)
+
+    // 1. Triggering picker-driven save-unavailable on the oversized root folder shows the banner.
+    controller.chooseArtifact('fsa:tree')
+    expect(controller.getSnapshot().error).toEqual({
+      kind: 'save-unavailable',
+      reason: 'portable-limit-exceeded',
+      trigger: 'folder-picker-unavailable',
+    })
+    expect(controller.getSnapshot().output.offers?.kind).toBe('unavailable')
+
+    // 2. Navigating into a smaller subfolder clears the stale red banner as offers re-plan.
+    controller.openDirectory(smallDirEntry.idText)
+    await waitForController(controller, s => s.breadcrumbs.length === 2 && s.output.offers?.kind === 'ready')
+    expect(controller.getSnapshot().error).toBeNull()
+
+    // 3. Navigating back while offers stay confirming, then triggering save-unavailable on a row download,
+    //    must keep the banner even when same-selection offer inspection finishes afterward.
+    let releaseInspect!: () => void
+    pendingInspect = new Promise<void>(resolve => { releaseInspect = resolve })
+    controller.openBreadcrumb(0)
+    await waitForController(controller, s => s.breadcrumbs.length === 1 && s.output.offers?.kind === 'confirming')
+    expect(controller.downloadFile(hugeFile.idText).kind).toBe('unavailable')
+    expect(controller.getSnapshot().error).toEqual({ kind: 'save-unavailable', reason: 'portable-limit-exceeded' })
+    pendingInspect = null
+    releaseInspect()
+    await waitForController(controller, s => s.output.offers?.kind === 'unavailable')
+    expect(controller.getSnapshot().error).toEqual({ kind: 'save-unavailable', reason: 'portable-limit-exceeded' })
+
+    // 4. Narrowing selection to a small file clears the stale save-unavailable banner.
+    controller.toggleSelection(smallFile.idText)
+    await waitForController(controller, s => s.output.offers?.kind === 'ready')
+    expect(controller.getSnapshot().error).toBeNull()
+
+    await controller.dispose()
+  })
+})
+
+describe('reconcileReceiveBannerError', () => {
+  const baseRuntime = {
+    pendingSaveAlternativeId: null,
+    activation: null,
+    activeTaskId: null,
+    retained: EMPTY_RETAINED_INVENTORY,
+    offers: { kind: 'ready' as const, epoch: 1n, selectionKey: 'sel-a', primary: {} as never, alternatives: [] },
+  }
+
+  it('clears save-unavailable on selection change or new transfer start, and keeps it on same-selection updates', () => {
+    const unavailable: ReceiverFailure = Object.freeze({
+      kind: 'save-unavailable',
+      reason: 'storage-full',
+      trigger: 'folder-picker-unavailable',
+    })
+
+    // Same selection re-evaluating (e.g. stale OPFS estimate staying ready) preserves the error.
+    expect(reconcileReceiveBannerError(unavailable, 'sel-a', baseRuntime, null)).toBe(unavailable)
+    // Initial offer arrival from undefined or unrelated blocks/retained actions preserve the error.
+    expect(reconcileReceiveBannerError(unavailable, undefined, baseRuntime, null)).toBe(unavailable)
+    expect(reconcileReceiveBannerError(unavailable, 'sel-a', baseRuntime, 'busy')).toBe(unavailable)
+    expect(reconcileReceiveBannerError(unavailable, 'sel-a', {
+      ...baseRuntime,
+      retained: { ...EMPTY_RETAINED_INVENTORY, pending: { taskId: 't1', action: 'discard' } },
+    }, null)).toBe(unavailable)
+
+    // Changing selection or starting a download clears the stale error.
+    expect(reconcileReceiveBannerError(unavailable, 'sel-a', {
+      ...baseRuntime,
+      offers: { kind: 'confirming', epoch: 2n, selectionKey: 'sel-b' },
+    }, null)).toBeNull()
+    expect(reconcileReceiveBannerError(unavailable, 'sel-a', {
+      ...baseRuntime,
+      activation: { kind: 'committing', choiceId: 'opfs:zip', suggestedName: 'Docs.zip' },
+    }, null)).toBeNull()
+    expect(reconcileReceiveBannerError(unavailable, 'sel-a', {
+      ...baseRuntime,
+      activeTaskId: 'task-1',
+    }, null)).toBeNull()
+  })
+
+  it('leaves non-save errors untouched when selection changes', () => {
+    const blocked: ReceiverFailure = Object.freeze({ kind: 'blocked', reason: 'busy' })
+    expect(reconcileReceiveBannerError(blocked, 'sel-a', {
+      ...baseRuntime,
+      offers: { kind: 'confirming', epoch: 2n, selectionKey: 'sel-b' },
+    }, null)).toBe(blocked)
+    expect(reconcileReceiveBannerError('network error', 'sel-a', {
+      ...baseRuntime,
+      offers: { kind: 'confirming', epoch: 2n, selectionKey: 'sel-b' },
+    }, null)).toBe('network error')
   })
 })

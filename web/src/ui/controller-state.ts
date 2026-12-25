@@ -2,8 +2,12 @@ import { EMPTY_RECEIVER_PATH_ACTIVITY } from '../receiver/path-activity'
 import type { TransferProgress } from '../transfer/progress'
 import { EMPTY_SELECTION_DRAFT } from './draft/model'
 import { EMPTY_OUTPUT_PRESENTATION } from './output'
-import { EMPTY_PROGRESS, EMPTY_PREVIEW, type ReceiverProgress } from './model'
-import { EMPTY_RETAINED_INVENTORY, type ReceiveBlockReason } from '../application/receive/contracts'
+import { EMPTY_PROGRESS, EMPTY_PREVIEW, type ReceiverFailure, type ReceiverProgress } from './model'
+import {
+  EMPTY_RETAINED_INVENTORY,
+  type ReceiveBlockReason,
+  type ReceiveRuntimeSnapshot,
+} from '../application/receive/contracts'
 import type { CatalogEntry } from '../catalog/records'
 import type { SelectionPolicy } from '../catalog/selection'
 import type { ConnectivityActivation } from '../connectivity/receiver-policy'
@@ -211,6 +215,44 @@ export function resolveStartAdmission(
 
 export function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError'
+}
+
+/**
+ * Clears share-level save banners once the runtime moves past the selection or
+ * attempt they described, while preserving `save-unavailable` when offers
+ * re-evaluate for the same selection (e.g. after a stale OPFS storage estimate).
+ */
+export function reconcileReceiveBannerError(
+  error: ReceiverFailure | null,
+  previousSelectionKey: string | undefined,
+  runtime: Pick<
+    ReceiveRuntimeSnapshot,
+    'pendingSaveAlternativeId' | 'activation' | 'activeTaskId' | 'retained' | 'offers'
+  >,
+  startBlockedReason: ReceiveBlockReason | null,
+): ReceiverFailure | null {
+  if (error === null || typeof error !== 'object') return error
+  if (error.kind === 'save-alternative') {
+    const expired =
+      runtime.pendingSaveAlternativeId !== error.attemptId ||
+      runtime.activation !== null ||
+      runtime.activeTaskId !== null ||
+      runtime.retained.pending !== null ||
+      startBlockedReason !== null ||
+      runtime.offers?.selectionKey !== previousSelectionKey
+    return expired ? null : error
+  }
+  if (error.kind === 'save-unavailable') {
+    const selectionChanged =
+      previousSelectionKey !== undefined &&
+      runtime.offers?.selectionKey !== previousSelectionKey
+    const expired =
+      selectionChanged ||
+      runtime.activation !== null ||
+      runtime.activeTaskId !== null
+    return expired ? null : error
+  }
+  return error
 }
 
 export function initialReceiverSnapshot(): ReceiverSnapshot {

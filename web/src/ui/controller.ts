@@ -33,6 +33,7 @@ import { ReceiverProjections } from './controller/projections'
 import {
   initialReceiverSnapshot,
   receiverProgressSnapshot,
+  reconcileReceiveBannerError,
   resolveStartAdmission,
 } from './controller-state'
 import { projectDraft, scopeSelection } from './draft/model'
@@ -616,20 +617,14 @@ export class ReceiverController {
 
   #applyReceiveSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
     const runtime = this.#receive.getSnapshot()
-    const clearAlternative =
-      typeof snapshot.error === 'object' &&
-      snapshot.error?.kind === 'save-alternative' &&
-      (
-        runtime.pendingSaveAlternativeId !== snapshot.error.attemptId ||
-        runtime.activation !== null ||
-        runtime.activeTaskId !== null ||
-        runtime.retained.pending !== null ||
-        this.#receive.startBlockedReason() !== null ||
-        runtime.offers?.selectionKey !== snapshot.output.offers?.selectionKey
-      )
     return Object.freeze({
       ...snapshot,
-      error: clearAlternative ? null : snapshot.error,
+      error: reconcileReceiveBannerError(
+        snapshot.error,
+        snapshot.output.offers?.selectionKey,
+        runtime,
+        this.#receive.startBlockedReason(),
+      ),
       output: presentReceiveOutput(runtime, this.#language()),
       progress: receiverProgressSnapshot(runtime.progress),
       retained: runtime.retained,
