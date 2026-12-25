@@ -129,14 +129,13 @@ export interface DirectoryPickerReconciliation {
 
 /**
  * Reconciles a rejected directory picker attempt without silently starting another format:
- * - Normal cancellation (`abort`) clears activation with no error or capability change.
+ * - Cancellation (`abort`, or `immediate-abort` on standard/verified hosts) clears activation
+ *   with no error or capability change so desktop sessions never receive false picker alerts.
  * - Permission denials (`NotAllowedError`), `SecurityError`, and unexpected faults (`other`)
  *   preserve their native error semantics without demoting direct folder saving.
  * - Deterministic host incapability (`unsupported`, or `immediate-abort` on a host with an
  *   unverified directory picker) disables cached FSA support and surfaces either a one-click
  *   non-FSA alternative or the resulting `SaveUnavailableError` annotated with picker context.
- * - Ambiguous `immediate-abort` on standard hosts leaves capabilities untouched so desktop
- *   sessions are never poisoned, offering a one-off non-FSA alternative only when one fits.
  */
 export function reconcileDirectoryPickerRejection(
   rejection: DirectoryPickerRejection,
@@ -146,21 +145,15 @@ export function reconcileDirectoryPickerRejection(
 ): DirectoryPickerReconciliation {
   if (rejection.reason === 'abort') return Object.freeze({ error: undefined, capabilitiesChanged: false })
   if (rejection.reason === 'other') return Object.freeze({ error: rejection.error, capabilitiesChanged: false })
+  if (rejection.reason === 'immediate-abort' && capabilities.value?.directoryPicker !== 'unverified') {
+    return Object.freeze({ error: undefined, capabilitiesChanged: false })
+  }
 
-  const deterministic =
-    rejection.reason === 'unsupported' ||
-    capabilities.value?.directoryPicker === 'unverified'
-
-  const capabilitiesChanged = deterministic
-    ? capabilities.markDirectoryPickerUnavailable(classifyNativeError(rejection.error))
-    : false
+  const capabilitiesChanged = capabilities.markDirectoryPickerUnavailable(classifyNativeError(rejection.error))
 
   const caps = capabilities.value
   if (caps === undefined) {
-    return Object.freeze({
-      error: rejection.reason === 'immediate-abort' ? undefined : rejection.error,
-      capabilitiesChanged,
-    })
+    return Object.freeze({ error: rejection.error, capabilitiesChanged })
   }
 
   const offers = planArtifactOffers({
@@ -180,7 +173,7 @@ export function reconcileDirectoryPickerRejection(
       capabilitiesChanged,
     })
   }
-  if (deterministic && offers.kind === 'unavailable') {
+  if (offers.kind === 'unavailable') {
     return Object.freeze({
       error: new SaveUnavailableError(offers.reason, { trigger: 'folder-picker-unavailable' }),
       capabilitiesChanged,

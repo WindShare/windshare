@@ -85,7 +85,7 @@ export class ReceiverController {
       ...(options.databaseName === undefined ? {} : { databaseName: options.databaseName }),
       ...(options.opfsEnv === undefined ? {} : { opfsEnv: options.opfsEnv }),
       ...(options.outputTrace === undefined ? {} : { outputTrace: options.outputTrace }),
-      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.pickerClock === undefined ? {} : { pickerClock: options.pickerClock }),
       currentJoinedShare: () => this.#joined,
       onActionError: error => this.#publishActionError(error),
     })

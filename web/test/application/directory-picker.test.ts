@@ -45,7 +45,7 @@ async function setup(userAgent = DESKTOP_CHROME, knownBytes = 100n) {
       navigator: { userAgent },
       showDirectoryPicker: picker,
     },
-    now: () => currentNow,
+    pickerClock: () => currentNow,
     currentJoinedShare: () => joined,
     onActionError: errors,
     outputTrace: { current: event => { trace.push(event) } },
@@ -112,9 +112,9 @@ describe('directory picker availability', () => {
     await coordinator.dispose()
   })
 
-  it('offers a one-click ZIP alternative after an immediate abort on non-WebView hosts without poisoning desktop capabilities', async () => {
+  it('treats desktop <100ms and synchronous AbortError as silent cancellation even when a ZIP alternative fits', async () => {
     const { coordinator, picker, choices, settled, errors, open, trace, setNow } = await setup(DESKTOP_CHROME)
-    picker.mockRejectedValue(new DOMException('private detail', 'AbortError'))
+    picker.mockRejectedValueOnce(new DOMException('private detail', 'AbortError'))
 
     expect(choices()).toEqual(['fsa:tree', 'portable:zip'])
     expect(coordinator.startDownload('fsa:tree')).toBe(true)
@@ -122,6 +122,7 @@ describe('directory picker availability', () => {
     await settled()
 
     expect(open).not.toHaveBeenCalled()
+    expect(errors).not.toHaveBeenCalled()
     expect(choices()).toEqual(['fsa:tree', 'portable:zip'])
     expect(trace.at(-1)?.payload).toMatchObject({
       transition: 'picker_rejected',
@@ -130,6 +131,45 @@ describe('directory picker availability', () => {
       error_class: 'abort',
       reason: 'immediate-abort',
       elapsed_ms: 6,
+    })
+    expect(JSON.stringify(trace)).not.toContain('private detail')
+
+    picker.mockImplementationOnce(() => { throw new DOMException('Cancelled', 'AbortError') })
+    expect(coordinator.startDownload('fsa:tree')).toBe(false)
+    expect(coordinator.getSnapshot().activation).toBeNull()
+    expect(errors).not.toHaveBeenCalled()
+    expect(choices()).toEqual(['fsa:tree', 'portable:zip'])
+    await coordinator.dispose()
+  })
+
+  it('downgrades unverified WebView hosts on <100ms AbortError, keeps >=100ms aborts silent, and treats promoted hosts like desktop', async () => {
+    const { coordinator, picker, choices, settled, errors, open, trace, setNow } = await setup(WEBVIEW)
+    expect(choices()).toEqual(['portable:zip', 'fsa:tree'])
+
+    // A normal slow cancellation on an unverified WebView stays silent and keeps folder available.
+    picker.mockRejectedValueOnce(new DOMException('User cancelled', 'AbortError'))
+    expect(coordinator.startDownload('fsa:tree')).toBe(true)
+    setNow(200)
+    await settled()
+    expect(errors).not.toHaveBeenCalled()
+    expect(choices()).toEqual(['portable:zip', 'fsa:tree'])
+
+    // An immediate (<100ms) abort on an unverified WebView downgrades FSA and offers the ZIP alternative.
+    setNow(0)
+    picker.mockRejectedValueOnce(new DOMException('private detail', 'AbortError'))
+    expect(coordinator.startDownload('fsa:tree')).toBe(true)
+    setNow(6)
+    await settled()
+
+    expect(open).not.toHaveBeenCalled()
+    expect(choices()).toEqual(['portable:zip'])
+    expect(trace).toContainEqual({
+      eventName: 'output_reservation',
+      payload: {
+        backend: 'file_system_access',
+        transition: 'capability_downgraded',
+        error_class: 'abort',
+      },
     })
     expect(JSON.stringify(trace)).not.toContain('private detail')
 
@@ -144,8 +184,25 @@ describe('directory picker availability', () => {
       backend: 'portable',
       task: expect.objectContaining({ artifact: expect.objectContaining({ kind: 'zip-archive' }) }),
     }))
-    expect(picker).toHaveBeenCalledTimes(1)
+    expect(picker).toHaveBeenCalledTimes(2)
     await coordinator.dispose()
+
+    // Once a WebView proves its picker works, subsequent <100ms aborts are silent like desktop.
+    const promoted = await setup(WEBVIEW)
+    promoted.picker.mockResolvedValueOnce({ kind: 'directory' } as FileSystemDirectoryHandle)
+    expect(promoted.coordinator.startDownload('fsa:tree')).toBe(true)
+    await promoted.settled()
+    expect(promoted.choices()).toEqual(['fsa:tree', 'portable:zip'])
+    promoted.errors.mockClear()
+
+    promoted.setNow(0)
+    promoted.picker.mockRejectedValueOnce(new DOMException('Cancelled', 'AbortError'))
+    expect(promoted.coordinator.startDownload('fsa:tree')).toBe(true)
+    promoted.setNow(4)
+    await promoted.settled()
+    expect(promoted.errors).not.toHaveBeenCalled()
+    expect(promoted.choices()).toEqual(['fsa:tree', 'portable:zip'])
+    await promoted.coordinator.dispose()
   })
 
   it.each(['not-supported', 'empty-handle-slow'] as const)(
@@ -287,7 +344,7 @@ describe('save alternative retry lifecycle', () => {
   afterEach(() => vi.restoreAllMocks())
 
   it('reports blocked retries instead of silently dropping alternative clicks', async () => {
-    const { coordinator, picker, settled, errors, setNow } = await setup(DESKTOP_CHROME)
+    const { coordinator, picker, settled, errors, setNow } = await setup(WEBVIEW)
     picker.mockRejectedValue(new DOMException('Host aborted', 'AbortError'))
     expect(coordinator.startDownload('fsa:tree')).toBe(true)
     setNow(5)
@@ -372,11 +429,7 @@ describe('save alternative retry lifecycle', () => {
   })
 
   it('clears stale save-alternative errors when the share ends and records intent on controller retries', async () => {
-    let currentNow = 0
-    const picker = vi.fn<() => Promise<FileSystemDirectoryHandle>>()
-      .mockRejectedValue(new DOMException('Host aborted', 'AbortError'))
     const open = vi.spyOn(sessions, 'openNewOutputSession').mockRejectedValue(new Error('stop at session boundary'))
-    let emitConnection: ((snapshot: ReceiverConnectionSnapshot) => void) | undefined
     const rootDir: BrowseDirectory = Object.freeze({
       id: new Uint8Array(16).fill(2),
       idText: 'root-1',
@@ -384,80 +437,93 @@ describe('save alternative retry lifecycle', () => {
       ancestry: Object.freeze(['root-1']),
     })
     const entries = [makeFileEntry(1, 'a.txt', 10n), makeFileEntry(2, 'b.txt', 20n)]
-    const joined = {
-      descriptor: { shareInstance: new Uint8Array(16).fill(1), shareInstanceId: 'share-1', syntheticRoot: rootDir.id, syntheticRootId: rootDir.idText },
-      recoveryIdentity: 'share.recovery',
-      protocolSessionId: 'session-1',
-      protocolSessionIdentity: 'session-1',
-      selection: new SelectionPolicy(true),
-      replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
-      rootDirectory: () => rootDir,
-      page: async (directory: BrowseDirectory) => ({ directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries }),
-      createBrowseSession: () => ({
+
+    async function createController() {
+      let currentNow = 0
+      let emitConnection: ((snapshot: ReceiverConnectionSnapshot) => void) | undefined
+      const picker = vi.fn<() => Promise<FileSystemDirectoryHandle>>()
+        .mockRejectedValue(new DOMException('Host aborted', 'AbortError'))
+      const intents: string[] = []
+      const joined = {
+        descriptor: { shareInstance: new Uint8Array(16).fill(1), shareInstanceId: 'share-1', syntheticRoot: rootDir.id, syntheticRootId: rootDir.idText },
+        recoveryIdentity: 'share.recovery',
+        protocolSessionId: 'session-1',
+        protocolSessionIdentity: 'session-1',
+        selection: new SelectionPolicy(true),
+        replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
+        rootDirectory: () => rootDir,
         page: async (directory: BrowseDirectory) => ({ directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries }),
-        peekCachedPage: () => undefined,
-        cancel: vi.fn(),
-      }),
-      inspectSelection: async () => ({
-        kind: 'tree' as const, suggestedName: 'Album', rootPath: ['Album'], knownFileCount: 2, knownBytes: 30n, complete: true,
-      }),
-      subscribeCatalogScanProgress: () => () => undefined,
-      subscribePathActivity: () => () => undefined,
-      subscribeConnection: (listener: (snapshot: ReceiverConnectionSnapshot) => void) => {
-        emitConnection = listener
-        listener({ kind: 'connected' })
-        return () => undefined
-      },
-      subscribeProtocolGeneration: () => () => undefined,
-      close: async () => undefined,
-    } as unknown as JoinedBrowserShare
-    const intents: string[] = []
-    const controller = new ReceiverController(
-      { join: async () => joined } as unknown as BrowserReceiverGateway,
-      {
-        windowPort: {
-          ...createMockDownloadWindow().windowPort,
-          indexedDB: { open: vi.fn() } as unknown as IDBFactory,
-          navigator: { userAgent: DESKTOP_CHROME },
-          showDirectoryPicker: picker,
+        createBrowseSession: () => ({
+          page: async (directory: BrowseDirectory) => ({ directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries }),
+          peekCachedPage: () => undefined,
+          cancel: vi.fn(),
+        }),
+        inspectSelection: async () => ({
+          kind: 'tree' as const, suggestedName: 'Album', rootPath: ['Album'], knownFileCount: 2, knownBytes: 30n, complete: true,
+        }),
+        subscribeCatalogScanProgress: () => () => undefined,
+        subscribePathActivity: () => () => undefined,
+        subscribeConnection: (listener: (snapshot: ReceiverConnectionSnapshot) => void) => {
+          emitConnection = listener
+          listener({ kind: 'connected' })
+          return () => undefined
         },
-        now: () => currentNow,
-        trace: {
-          current: (event: ReceiverTraceEvent) => {
-            if (event.name === 'receiver_experience' && event.transition === 'intent') intents.push(event.action)
+        subscribeProtocolGeneration: () => () => undefined,
+        close: async () => undefined,
+      } as unknown as JoinedBrowserShare
+      const controller = new ReceiverController(
+        { join: async () => joined } as unknown as BrowserReceiverGateway,
+        {
+          windowPort: {
+            ...createMockDownloadWindow().windowPort,
+            indexedDB: { open: vi.fn() } as unknown as IDBFactory,
+            navigator: { userAgent: WEBVIEW },
+            showDirectoryPicker: picker,
+          },
+          pickerClock: () => currentNow,
+          trace: {
+            current: (event: ReceiverTraceEvent) => {
+              if (event.name === 'receiver_experience' && event.transition === 'intent') intents.push(event.action)
+            },
           },
         },
-      },
-    )
-    controller.initialize({ capabilityInput: 'key', pageUrl: 'https://receiver.invalid/s/album' })
-    await vi.waitFor(() => expect(controller.getSnapshot().output.offers?.kind).toBe('ready'))
-
-    controller.chooseArtifact('fsa:tree')
-    currentNow = 4
-    await vi.waitFor(() => {
-      const error = controller.getSnapshot().error
-      expect(typeof error === 'object' && error?.kind === 'save-alternative').toBe(true)
-    })
+      )
+      controller.initialize({ capabilityInput: 'key', pageUrl: 'https://receiver.invalid/s/album' })
+      await vi.waitFor(() => expect(controller.getSnapshot().output.offers?.kind).toBe('ready'))
+      return {
+        controller,
+        intents,
+        setNow: (ms: number) => { currentNow = ms },
+        emitConnection: (snapshot: ReceiverConnectionSnapshot) => emitConnection?.(snapshot),
+      }
+    }
 
     // Ending the share clears the stale save-alternative banner automatically.
-    emitConnection?.({ kind: 'ended', reason: 'sender-stopped' })
-    expect(controller.getSnapshot().error).toBeNull()
-
-    // On a connected share, clicking the controller-wrapped retry records intent and launches the alternative.
-    emitConnection?.({ kind: 'connected' })
-    currentNow = 0
-    controller.chooseArtifact('fsa:tree')
-    currentNow = 5
+    const endedCase = await createController()
+    endedCase.controller.chooseArtifact('fsa:tree')
+    endedCase.setNow(4)
     await vi.waitFor(() => {
-      const error = controller.getSnapshot().error
+      const error = endedCase.controller.getSnapshot().error
       expect(typeof error === 'object' && error?.kind === 'save-alternative').toBe(true)
     })
-    const failure = controller.getSnapshot().error
+    endedCase.emitConnection({ kind: 'ended', reason: 'sender-stopped' })
+    expect(endedCase.controller.getSnapshot().error).toBeNull()
+    await endedCase.controller.dispose()
+
+    // On a connected share, clicking the controller-wrapped retry records intent and launches the alternative.
+    const retryCase = await createController()
+    retryCase.controller.chooseArtifact('fsa:tree')
+    retryCase.setNow(5)
+    await vi.waitFor(() => {
+      const error = retryCase.controller.getSnapshot().error
+      expect(typeof error === 'object' && error?.kind === 'save-alternative').toBe(true)
+    })
+    const failure = retryCase.controller.getSnapshot().error
     assert(typeof failure === 'object' && failure?.kind === 'save-alternative')
     failure.retry()
-    expect(intents).toContain('retry-save-alternative')
+    expect(retryCase.intents).toContain('retry-save-alternative')
     await vi.waitFor(() => expect(open).toHaveBeenCalledWith(expect.objectContaining({ backend: 'portable' })))
-    await controller.dispose()
+    await retryCase.controller.dispose()
   })
 
   it('enforces 3-state directoryPicker transitions in BrowserCapabilityCache without redundant notifications', async () => {

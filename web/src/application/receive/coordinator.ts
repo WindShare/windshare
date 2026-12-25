@@ -85,7 +85,7 @@ export interface ReceiveRuntimePorts {
   readonly databaseName?: string
   readonly opfsEnv?: OPFSEnvironment
   readonly outputTrace?: OutputTraceSource
-  readonly now?: () => number
+  readonly pickerClock?: () => number
 }
 
 export interface ReceiveCoordinatorOptions extends ReceiveRuntimePorts {
@@ -525,7 +525,7 @@ export class ReceiveCoordinator {
     return startDirectoryPicker({
       windowPort: this.#options.windowPort, choiceId, attempt: ++this.#pickerAttempt,
       ...(this.#options.outputTrace === undefined ? {} : { trace: this.#options.outputTrace }),
-      ...(this.#options.now === undefined ? {} : { now: this.#options.now }),
+      ...(this.#options.pickerClock === undefined ? {} : { now: this.#options.pickerClock }),
     })
   }
 

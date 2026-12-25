@@ -5,7 +5,7 @@ export interface DirectoryPickerWindow {
   readonly showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>
 }
 
-// An abort before a human could interact suggests a host-rejected picker. Never infer consent to download.
+// Sub-human abort latency flags host-rejected pickers on unverified hosts without inferring consent to download.
 export const IMMEDIATE_PICKER_ABORT_MS = 100
 
 export type DirectoryPickerRejectionReason = 'abort' | 'immediate-abort' | 'unsupported' | 'other'
