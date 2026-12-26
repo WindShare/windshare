@@ -106,14 +106,37 @@
       "maxMs": 800
     },
     {
-      "name": "a narrow mixed batch stays within the direct-only time",
+      "name": "waiting for direct credit beats immediately sending the second file to a slow relay",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 768 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 256 }
+      ],
+      "maxMs": 3200,
+      "maxRedundantBytes": 0
+    },
+    {
+      "name": "a draining direct queue needs no duplicate of the next half-block file",
+      "fileBytes": [128000, 1024, 4096, 4096, 524288, 524288],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 768 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 256 }
+      ],
+      "maxMs": 1800,
+      "maxRedundantBytes": 0
+    },
+    {
+      "name": "later files can use a spare relay while a frontier waits for credit",
       "fileBytes": [128000, 1024, 4096, 4096, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576],
       "repeat": 1,
       "paths": [
         { "route": "direct", "rttMs": 20, "kiBps": 768 },
         { "route": "application-relay", "rttMs": 40, "kiBps": 256 }
       ],
-      "maxMs": 11100
+      "maxMs": 10000,
+      "maxRedundantBytes": 0
     },
     {
       "name": "a pending bulk trial keeps an equally fast direct lane busy",

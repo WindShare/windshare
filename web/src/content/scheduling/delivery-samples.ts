@@ -34,10 +34,10 @@ export class DeliverySamples {
     if (this.#lastService === undefined || (!stale && now - this.#lastService > this.#lifetime)) {
       const overlap = !stale && this.#run && this.#latest && now - this.#latest.at <= this.#lifetime
         ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#run.pairBytes } : undefined
+      const pair = this.#frontierPair(now)
       const sample = {
         response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay, overlap,
-        ...(!stale && this.#lastPair && now - this.#lastPair.at <= this.#lifetime
-          ? { replyMillisecondsPerByte: this.#lastPair.millisecondsPerByte } : {}),
+        ...(pair ? { replyMillisecondsPerByte: pair.millisecondsPerByte } : {}),
       }
       const tails = this.#tails
       if (!stale && tails && now - tails.since <= this.#lifetime) {
@@ -49,6 +49,15 @@ export class DeliverySamples {
       return { kind: stale ? 'stale-response' : 'response', ...sample }
     }
     return { kind: stale ? 'stale-service' : 'service', bytesPerSecond: this.#rate, firstReceiptMilliseconds: this.#baseDelay }
+  }
+
+  #frontierPair(now: number) {
+    const pair = this.#lastPair
+    if (!pair || now - pair.at <= this.#lifetime) return pair
+    // Expiry must not make a slow idle path cheaper while a frontier waits
+    // for credit. Only the final timed reply can price a stale revalidation.
+    if (this.#run && pair.at === this.#lastReceipt) return pair
+    return undefined
   }
 
   #response(now: number): ResponseSample | undefined {
@@ -88,7 +97,7 @@ export class DeliverySamples {
   get baseDelay(): number { return this.#baseDelay }
   get serviceRate(): number | undefined { return this.#lastService === undefined ? undefined : this.#rate }
 
-  get hasReceipt(): boolean { return this.#lastReceipt !== undefined }
+  get lastReceiptAt(): number | undefined { return this.#lastReceipt }
 
   expireService(): void { this.#lastService = undefined }
 
@@ -102,7 +111,7 @@ export class DeliverySamples {
       this.#lastService = undefined
     }
     this.#firstReceipt = { bytes, milliseconds: delay }
-    if (!receiving || !this.hasReceipt) {
+    if (!receiving || this.#lastReceipt === undefined) {
       this.#since = now
       this.#bytes = 0
       this.#minimumBytes = Math.floor(bytes * MINIMUM_FRAGMENT_FRACTION)

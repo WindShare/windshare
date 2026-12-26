@@ -78,13 +78,13 @@ type DeliveryEstimate struct {
 }
 
 type DeliveryProgress struct {
-	RemainingBytes       uint64
-	AwaitingFirstReceipt bool
-	Completed            bool
-	CarrierRetired       bool
-	Elapsed              time.Duration
-	Silent               time.Duration
-	Remaining            DeliveryEstimate
+	RemainingBytes uint64
+	UnansweredFor  time.Duration
+	Completed      bool
+	CarrierRetired bool
+	Elapsed        time.Duration
+	Silent         time.Duration
+	Remaining      DeliveryEstimate
 }
 
 type responseOverlap struct {

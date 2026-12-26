@@ -88,8 +88,8 @@ export function selectRescue(
   return fallback && { lane: fallback, reason: 'forecast-overdue' }
 }
 
-// The cheapest extrapolation may still sample independent work. Protect the
-// frontier only among eligible lanes, without changing the order for rescue.
+// A measured queue can finish first even if it has no receive credit yet.
+// Waiting leaves work unassigned so the next credit edge can rerank all lanes.
 function primaryLane(ordered: readonly ContentLane[], item: ContentWork): ContentLane | undefined {
   const first = ordered[0]
   if (!first || ordered.length < 2 || item.distance() !== 0n) return first
@@ -97,8 +97,9 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork): Conten
   const load = first.receive.load()
   if (!extrapolatesResponse(load.sample, bytes)) return first
   return ordered.find(lane => {
-    if (lane === first || lane.failed !== first.failed || !lane.receive.available) return false
+    if (lane === first || lane.failed !== first.failed) return false
     const stream = lane.receive.load()
+    if (stream.sample.kind !== 'service' && !lane.receive.available) return false
     // The ranking cap cannot establish that a lone reply beats an idle stream.
     if (stream.sample.kind === 'service' && stream.remainingBytes === 0 && hasOnlyReplyLatency(load)) return true
     const costs = frontierCosts(stream, load, bytes)

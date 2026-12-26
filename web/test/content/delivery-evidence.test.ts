@@ -110,10 +110,11 @@ describe('delivery scenarios shared with native receivers', () => {
       expect(choose(direct)).toEqual([pair.useRelay ? 2 : 1, 'content'])
       expect(withQueue()).toEqual([pair.useRelayWhenQueued ? 2 : 1, 'content'])
       expect(relay.receive.load().sample.kind).toBe('response')
+      // With a whole block ahead, even a slower alternative can finish first.
+      const backlog = direct.receive.tryAcquire(r.blockBytes)!
+      expect(choose(direct)).toEqual(pair.waitForCredit ? false : [2, 'content'])
+      backlog.close()
     }
-    const backlog = direct.receive.tryAcquire(r.blockBytes)!
-    expect(choose(direct)).toEqual([2, 'content'])
-    backlog.close()
     const slow = lane(3, 'direct', () => now)
     stream(slow, r.slowGapMs)
     expect(choose(slow)).toEqual([2, 'content'])
@@ -203,6 +204,25 @@ describe('delivery scenarios shared with native receivers', () => {
     permit.complete()
     expect(frontierCosts(window.load(), paired, MIB)).toBeUndefined()
     permit.close()
+  })
+
+  it('uses lane progress for first-receipt races without hiding a silent block', () => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const older = window.tryAcquire(MIB)!
+    now = 50; older.receive(MIB / 4)
+    const initial = window.estimateCompletion(MIB)
+    const next = window.tryAcquire(MIB)!
+    const decide = () => rescueDecision(next.progress(), initial,
+      { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS })
+
+    now += INITIAL_BLOCK_MILLISECONDS; older.receive(MIB / 4)
+    expect(decide()).toBeUndefined()
+    now += INITIAL_BLOCK_MILLISECONDS
+    expect(decide()).toBe('faster-delivery')
+    older.receive(MIB / 4)
+    expect(decide()).toBe('no-progress')
+    older.close(); next.close()
   })
 
   it('preserves ranking across lane IDs and can rescue a measured trickle after a capped forecast', () => {

@@ -64,6 +64,35 @@ func TestFrontierPrefixRequiresLiveTimedProgress(t *testing.T) {
 	}
 }
 
+func TestQueuedFirstReceiptRaceUsesLaneProgressWithoutHidingBlockSilence(t *testing.T) {
+	const block = 1 << 20
+	var w ReceiveWindow
+	now := time.Unix(1, 0)
+	older := w.TryReserve(block, now)
+	defer older.Close()
+	now = now.Add(50 * time.Millisecond)
+	older.Receive(block/4, now)
+	initial := w.EstimateCompletion(block, now)
+	next := w.TryReserve(block, now)
+	defer next.Close()
+	alternative := DeliveryEstimate{Evidence: DeliveryResponse, Duration: InitialBlockTime}
+	decide := func() RescueReason { return RescueDecision(next.Progress(now), initial, alternative) }
+
+	now = now.Add(InitialBlockTime)
+	older.Receive(block/4, now)
+	if reason := decide(); reason != "" {
+		t.Fatalf("older work is still arriving, got %q", reason)
+	}
+	now = now.Add(InitialBlockTime)
+	if reason := decide(); reason != RescueFasterDelivery {
+		t.Fatalf("unanswered lane did not permit a race, got %q", reason)
+	}
+	older.Receive(block/4, now)
+	if reason := decide(); reason != RescueNoProgress {
+		t.Fatalf("unrelated receipt masked block silence, got %q", reason)
+	}
+}
+
 func TestSmallResponseCannotRepriceStreamingLane(t *testing.T) {
 	const block = 200 << 10
 	now := time.Unix(1, 0)

@@ -98,7 +98,10 @@ func (s *deliverySamples) load(now time.Time) DeliveryLoad {
 	if load.Evidence == DeliveryResponse && s.run.pairBytes > 0 && now.Sub(s.latest.at) <= s.lifetime() {
 		load.overlap = responseOverlap{base: s.baseDelay, extra: s.run.extra, bytes: s.run.pairBytes}
 	}
-	if load.Evidence == DeliveryResponse && now.Sub(s.lastPair) <= s.lifetime() {
+	// Expiry must not make a slow idle path cheaper while a frontier waits
+	// for credit. Only the final timed reply can price a stale revalidation.
+	if (load.Evidence == DeliveryResponse && now.Sub(s.lastPair) <= s.lifetime()) ||
+		(load.Evidence == DeliveryStaleResponse && s.run.pairBytes > 0 && s.lastPair.Equal(s.lastReceipt)) {
 		load.replySecondsPerByte = s.replySecondsPerByte
 	}
 	return load

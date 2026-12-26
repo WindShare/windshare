@@ -113,7 +113,7 @@ func FrontierCosts(stream, alternative DeliveryLoad, bytes uint64) (current, tri
 	queue := max(EstimateQueue(alternative), boundedEstimate(pace*float64(alternative.RemainingBytes), 0))
 	work := boundedEstimate(pace*float64(bytes), MinimumSampleTime)
 	cost := deliveryCost{startup: alternative.FirstReceiptDelay, work: work}
-	return current, cost.after(queue)
+	return current, ConservativeDuration(DeliveryEstimate{Evidence: alternative.Evidence, Duration: cost.after(queue)})
 }
 
 type RescueReason string
@@ -139,9 +139,9 @@ func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEsti
 		// Once the plaintext byte budget is exhausted, only trailing wire framing
 		// (such as OperationComplete) remains; avoid speculative speed hedges and
 		// rely on the silence threshold below.
-		// A quick first receipt can rescue an unanswered request, but
-		// cannot prove faster delivery than an already moving stream.
-		if (alternative.Evidence.HasService() || progress.AwaitingFirstReceipt) &&
+		// A pipeline still draining earlier work is not an unanswered lane.
+		// The block's own silence deadline below remains independent of that traffic.
+		if (alternative.Evidence.HasService() || progress.UnansweredFor >= alternativeDuration) &&
 			progress.RemainingBytes > 0 && progress.Remaining.Duration > HedgeDelayFactor*alternativeDuration {
 			return RescueFasterDelivery
 		}

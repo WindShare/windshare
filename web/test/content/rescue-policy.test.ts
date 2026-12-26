@@ -7,7 +7,7 @@ describe('browser frontier rescue policy', () => {
   const recent = (milliseconds: number): DeliveryEstimate => ({ evidence: 'service', milliseconds })
   const stale = (milliseconds: number): DeliveryEstimate => ({ evidence: 'stale-service', milliseconds })
   const cases: {
-    name: string; progress: Omit<DeliveryProgress, 'awaitingFirstReceipt'>; initial: DeliveryEstimate
+    name: string; progress: Omit<DeliveryProgress, 'unansweredMilliseconds'>; initial: DeliveryEstimate
     alternative: DeliveryEstimate; reason?: RescueReason
   }[] = [
     {
@@ -135,6 +135,6 @@ describe('browser frontier rescue policy', () => {
     },
   ]
   it.each(cases)('$name', ({ progress, initial, alternative, reason }) => {
-    expect(rescueDecision({ ...progress, awaitingFirstReceipt: false }, initial, alternative)).toBe(reason)
+    expect(rescueDecision({ ...progress, unansweredMilliseconds: 0 }, initial, alternative)).toBe(reason)
   })
 })

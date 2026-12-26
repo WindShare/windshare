@@ -19,6 +19,7 @@ func TestDeliveryScenarios(t *testing.T) {
 			Pairs                                         []struct {
 				SpacingMs                    float64
 				UseRelay, UseRelayWhenQueued bool
+				WaitForCredit                bool
 			}
 		}
 		Ranking struct {
@@ -61,7 +62,7 @@ func TestDeliveryScenarios(t *testing.T) {
 			pending := pendingAdmission{request: Request{Demand: validDemand(t, descriptor, order.Distance)}, order: order}
 			ordered := []*laneState{path, relay}
 			set.orderLanesLocked(ordered, r.BlockBytes)
-			return set.pendingCandidateLocked(&pending, ordered, now)
+			return set.pendingCandidateLocked(&pending, ordered, set.allocationPassLocked(now))
 		}
 		stream(direct, r.GapMs)
 		relay.performance.LastAttempt = now
@@ -110,12 +111,17 @@ func TestDeliveryScenarios(t *testing.T) {
 			if relay.receive.Load(now).Evidence != lanescheduling.DeliveryResponse {
 				t.Fatal("overlapping replies promoted to sustained delivery")
 			}
+			// With a whole block ahead, even a slower alternative can finish first.
+			backlog := direct.receive.TryReserve(r.BlockBytes, now)
+			want := relay
+			if pair.WaitForCredit {
+				want = nil
+			}
+			if got, _ := selectLane(direct, WorkOrder{}); got != want {
+				t.Errorf("unexpected dispatch with a full queue and %gms reply spacing", pair.SpacingMs)
+			}
+			backlog.Close()
 		}
-		backlog := direct.receive.TryReserve(r.BlockBytes, now)
-		if got, _ := selectLane(direct, WorkOrder{}); got != relay {
-			t.Error("backlogged stream blocked an idle alternative")
-		}
-		backlog.Close()
 		slow := &laneState{route: RouteDirect}
 		stream(slow, r.SlowGapMs)
 		if got, _ := selectLane(slow, WorkOrder{}); got != relay {

@@ -143,7 +143,9 @@ export class BlockReceiveWindow {
       }
     }
     return {
-      remainingBytes: response.remaining, awaitingFirstReceipt: response.first,
+      remainingBytes: response.remaining,
+      unansweredMilliseconds: response.first
+        ? Math.max(0, now - Math.max(response.started, this.#samples.lastReceiptAt ?? response.started)) : 0,
       completed: response.completed || response.closed, elapsedMilliseconds,
       silentMilliseconds: Math.max(0, now - (response.lastReceiptAt ?? response.started)),
       remaining: queuedEstimate(load, cost),
@@ -194,7 +196,7 @@ export class BlockReceiveWindow {
       const wasAvailable = this.available
       response.remaining -= received
       this.#remainingBytes -= received
-      if (response.first || !this.#samples.hasReceipt) {
+      if (response.first || this.#samples.lastReceiptAt === undefined) {
         this.#samples.first(now, response.started, received, this.#receiving > 0)
         response.first = false
       } else {

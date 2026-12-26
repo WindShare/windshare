@@ -71,11 +71,13 @@ func (p *ReceivePermit) Progress(now time.Time) DeliveryProgress {
 		remaining = queuedEstimate(load, own)
 	}
 	progressAt := p.lastReceipt
+	var unanswered time.Duration
 	if progressAt.IsZero() {
 		progressAt = p.started
+		unanswered = max(0, min(elapsed, now.Sub(p.window.samples.lastReceipt)))
 	}
 	return DeliveryProgress{
-		RemainingBytes: p.remaining, AwaitingFirstReceipt: p.first, Completed: p.completed || p.closed,
+		RemainingBytes: p.remaining, UnansweredFor: unanswered, Completed: p.completed || p.closed,
 		Elapsed: elapsed, Silent: max(0, now.Sub(progressAt)),
 		Remaining: remaining,
 	}

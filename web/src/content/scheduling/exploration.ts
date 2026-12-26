@@ -64,7 +64,7 @@ export function frontierCosts(stream: DeliveryLoad, alternative: DeliveryLoad, b
     startupMilliseconds: sample.firstReceiptMilliseconds,
     workMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, pace * bytes),
   })
-  return { current, trial }
+  return { current, trial: conservativeDeliveryMilliseconds({ evidence: sample.kind, milliseconds: trial }) }
 }
 
 export function rescueDecision(
@@ -78,9 +78,9 @@ export function rescueDecision(
   // spending duplicate work on a transient startup or scheduling burst.
   if (progress.elapsedMilliseconds < alternativeMilliseconds) return undefined
   if (alternative.evidence !== 'unknown') {
-    // Latency can rescue an unanswered request, but cannot prove a faster
-    // finish once the current lane has begun delivering fragments.
-    if ((alternative.evidence === 'service' || alternative.evidence === 'stale-service' || progress.awaitingFirstReceipt) &&
+    // A pipeline still draining earlier work is not an unanswered lane.
+    // The block's own silence deadline below remains independent of that traffic.
+    if ((alternative.evidence === 'service' || alternative.evidence === 'stale-service' || progress.unansweredMilliseconds >= alternativeMilliseconds) &&
         progress.remainingBytes > 0 && progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * alternativeMilliseconds) {
       return 'faster-delivery'
     }

@@ -49,7 +49,7 @@ export interface DeliveryEstimate {
 
 export interface DeliveryProgress {
   readonly remainingBytes: number
-  readonly awaitingFirstReceipt: boolean
+  readonly unansweredMilliseconds: number
   readonly completed: boolean
   readonly carrierRetired?: boolean
   readonly elapsedMilliseconds: number
