@@ -16,27 +16,6 @@ type udpEndpoint struct {
 	mux     *ice.UniversalUDPMuxDefault
 }
 
-// Fresh admissions already own their primary slots. On retry only an
-// uncovered ordinary path may spend the next receiver's headroom, and
-// even that path must keep its standby within the surplus.
-func (a *Authority) udpBudgetLocked(entry *pathSockets, priority RecoveryPriority, missing int, needsStandby bool) (free int, allowStandby bool) {
-	free = a.config.UDPCapacity - a.udpCount - a.udpReserved
-	restricted := entry.mux != nil && (entry.optional || priority != OrdinaryRecovery)
-	if !restricted && (!needsStandby || free <= missing) {
-		return free, false
-	}
-	reserve := a.essentialReserveLocked()
-	if entry.optional && entry.mux == nil {
-		// The new path is not yet visible to essentialReserveLocked.
-		reserve = max(reserve, entry.requested.admissionCost())
-	}
-	surplus := free - reserve
-	if restricted {
-		free = surplus
-	}
-	return free, needsStandby && surplus > missing
-}
-
 func (entry *pathSockets) primaryUDPCount() int {
 	count := 0
 	for i := range entry.bindings {
@@ -59,20 +38,21 @@ func (a *Authority) bindUDPLocked(entry *pathSockets, hostOnly netip.Addr, prior
 		return nil
 	}
 	fresh := entry.mux == nil
-	free, allowStandby := a.udpBudgetLocked(entry, priority, missing, needsStandby)
+	budget := a.udpBudgetLocked(entry, priority, needsStandby)
 	added := 0
 	var causes []error
 	for i := range entry.bindings {
-		if added >= free {
+		if added >= budget.limit {
 			break
 		}
 		b := &entry.bindings[i]
 		if b.udp.mux != nil {
 			continue
 		}
-		// Only the first bind can need a LAN fallback when all primaries fail.
-		// A retry already has a usable socket and must preserve every missing slot.
-		if b.hostOnly && !allowStandby && (!fresh || added > 0) {
+		if b.hostOnly && !budget.allowStandby(fresh, missing, added) {
+			slog.Debug("udp_standby_deferred", "generation", entry.key.generation, "session", entry.key.session,
+				"path", entry.key.path, "free", budget.free-added, "missing_primary", missing-added,
+				"reserve", budget.reserve, "next_admission", budget.nextAdmission)
 			continue
 		}
 		b.udp, b.udpErr = a.listenUDP(b.source)

@@ -152,7 +152,7 @@ func (a *Authority) tcpBudgetLocked(entry *pathSockets, primaries int, hostOnly 
 	if !entry.optional && !hostOnly {
 		return free, false
 	}
-	surplus := free - a.essentialReserveLocked()
+	surplus := free - a.reserveAgainstExplorationLocked()
 	if entry.optional {
 		free = surplus
 	}

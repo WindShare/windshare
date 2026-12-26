@@ -148,6 +148,62 @@ func TestUDPStandbyRecoversOnlyAfterPrimaryAndReservationFit(t *testing.T) {
 	}
 }
 
+func TestStandbyUsesOnlyCapacityThatCannotBlockAnotherSession(t *testing.T) {
+	first := netip.MustParseAddr("192.0.2.1")
+	second := netip.MustParseAddr("192.0.2.2")
+	standby := netip.MustParseAddr("2001:db8::1")
+	plan := AddressPlan{Primary: []netip.Addr{first, second}, HostOnly: standby}
+	for _, tc := range []struct {
+		name        string
+		capacity    int
+		session     byte
+		generation  uint64
+		unavailable netip.Addr
+		wantStandby bool
+	}{
+		// After a one-slot reservation and two primary binds the next
+		// receiver needs two of the remaining slots.
+		{"already short", 4, 2, 1, netip.Addr{}, true},
+		{"exact fit", 5, 2, 1, netip.Addr{}, false},
+		{"one extra slot", 6, 2, 1, netip.Addr{}, true},
+		{"same receiver", 5, 1, 1, netip.Addr{}, true},
+		{"retired generation", 5, 2, 2, netip.Addr{}, true},
+		{"exact fit after partial bind", 4, 2, 1, second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := recoveryAuthority(t, tc.capacity, &tc.unavailable)
+			held, err := socketRequest(t, a, 1).Reserve()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Close()
+			if tc.generation > 1 {
+				a.Retire(1)
+			}
+			acquire := func() *Lease {
+				t.Helper()
+				l, err := a.AcquirePlan([16]byte{tc.session}, tc.generation, [16]byte{2}, plan)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = l.Close() })
+				return l
+			}
+			lease := acquire()
+			if lease.HostOnly().IsValid() != tc.wantStandby {
+				t.Fatalf("standby=%v, want bound=%v", lease.HostOnly(), tc.wantStandby)
+			}
+			before, _ := lease.PrimaryEndpoints()
+			held.Close()
+			retry := acquire()
+			after, _ := retry.PrimaryEndpoints()
+			if !retry.SameAllocation(lease) || retry.HostOnly() != standby || !slices.Equal(before, after) {
+				t.Fatalf("retry lost warm ports or standby: %v -> %v", before, retry.Endpoints())
+			}
+		})
+	}
+}
+
 func TestWarmStandbyWaitsForSurplusAndReleasedICEClaim(t *testing.T) {
 	var unavailable netip.Addr
 	a := recoveryAuthority(t, 3, &unavailable)
@@ -238,7 +294,8 @@ func TestSoleLANFallbackSurvivesFullCapacityUntilPrimaryCanBind(t *testing.T) {
 	plan := AddressPlan{Primary: []netip.Addr{primary}, HostOnly: lan}
 	acquire := func() *Lease {
 		t.Helper()
-		l, err := a.AcquirePlan([16]byte{1}, 1, [16]byte{1}, plan)
+		// Session 1 has a reservation, but session 2 needs LAN to start ICE.
+		l, err := a.AcquirePlan([16]byte{2}, 1, [16]byte{1}, plan)
 		if err != nil {
 			t.Fatal(err)
 		}

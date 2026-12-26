@@ -51,21 +51,6 @@ func (r *Request) Reserve() (*Reservation, error) {
 // receiver. The reserve uses the frozen address cost, not a guessed path count.
 func (r *Request) ReserveOptional() (*Reservation, error) { return r.reserve(true) }
 
-func (a *Authority) essentialReserveLocked() int {
-	reserve := 0
-	for path := range a.entries {
-		if path.optional {
-			// The next receiver may bind addresses this path could not.
-			reserve = max(reserve, path.requested.admissionCost())
-		}
-	}
-	for _, reservation := range a.reservations {
-		if reservation.optional {
-			reserve = max(reserve, reservation.request.plan.admissionCost())
-		}
-	}
-	return reserve
-}
 func (r *Request) reserve(optional bool) (*Reservation, error) {
 	a := r.authority
 	a.mu.Lock()
@@ -93,7 +78,7 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 	}
 	reserve := 0
 	if optional {
-		reserve = max(r.plan.admissionCost(), a.essentialReserveLocked())
+		reserve = max(r.plan.admissionCost(), a.reserveAgainstExplorationLocked())
 	}
 	if a.reservations[r.key] != nil || a.udpCount+a.udpReserved+r.plan.admissionCost()+reserve > a.config.UDPCapacity {
 		return nil, a.udpCapacityLocked(r.plan.admissionCost())
