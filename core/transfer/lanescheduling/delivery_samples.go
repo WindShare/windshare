@@ -40,6 +40,7 @@ type deliverySamples struct {
 	replySecondsPerByte float64
 	largest             timedResponse
 	latest              timedResponse
+	bytesSinceReply     uint64
 	lastReceipt         time.Time
 	lastService         time.Time
 	rate                float64
@@ -116,10 +117,10 @@ func (s *deliverySamples) delivered(now, started, firstReceipt time.Time, bytes 
 		s.run.spacing = now.Sub(s.latest.at)
 		s.run.extra = max(MinimumSampleTime, duration-s.latest.Duration)
 		s.lastPair, s.replySecondsPerByte = now, 0
-		// Only the later reply's payload crossed this interval. Reordering,
-		// interleaved prefixes and dispatch delay alone cannot price bulk work.
-		if !started.Before(s.latest.started) && firstReceipt.After(s.latest.at) &&
-			s.run.spacing >= MinimumSampleTime && duration > s.latest.Duration {
+		// The entire reply must fall inside the interval and account for
+		// all its payload. A third response can interleave without finishing.
+		if firstReceipt.After(s.latest.at) && s.bytesSinceReply == bytes &&
+			!started.Before(s.latest.started) && duration > s.latest.Duration && s.run.spacing >= MinimumSampleTime {
 			s.replySecondsPerByte = s.run.spacing.Seconds() / float64(bytes)
 		}
 	} else {
@@ -129,6 +130,7 @@ func (s *deliverySamples) delivered(now, started, firstReceipt time.Time, bytes 
 	}
 	// A run of smaller files must not erase or renew the largest recent
 	// complete sample. Even a coalesced burst has a measurable end-to-end cost.
+	s.bytesSinceReply = 0
 	s.latest = timedResponse{ResponseSample: ResponseSample{Bytes: bytes, Duration: duration}, started: started, at: now}
 	if bytes >= s.largest.Bytes || now.Sub(s.largest.at) > s.lifetime() {
 		s.largest = s.latest
@@ -155,11 +157,16 @@ func (s *deliverySamples) first(now, started time.Time, bytes uint64, receiving 
 		s.since, s.bytes = now, 0
 		s.minimumBytes = uint64(float64(bytes) * minimumFragmentFraction)
 	}
+	s.recordReceipt(now, bytes)
+}
+
+func (s *deliverySamples) recordReceipt(now time.Time, bytes uint64) {
 	s.lastReceipt = now
+	s.bytesSinceReply += bytes
 }
 
 func (s *deliverySamples) continuation(now time.Time, bytes uint64, endOfBurst bool) {
-	s.lastReceipt = now
+	s.recordReceipt(now, bytes)
 	s.bytes += bytes
 	elapsed := now.Sub(s.since)
 	// Coalesced callbacks provide bytes but no measurable time interval.

@@ -6,22 +6,36 @@ import (
 )
 
 func TestReplySpacingRequiresAttributablePayload(t *testing.T) {
-	const small, large = 1024, 80 << 10
+	const small, large, fragment = 1024, 80 << 10, 64 << 10
 	start := time.Unix(1, 0)
 	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
 	for _, tc := range []struct {
 		name           string
 		started, first int
+		interleaved    bool
 		timed          bool
 	}{
-		{"later payload spans the interval", 0, 45, true},
-		{"completion order reversed", -1, 45, false},
-		{"prefix arrived before the interval", 0, 35, false},
-		{"spacing accounted for by dispatch", 10, 45, false},
+		{name: "later payload spans the interval", first: 45, timed: true},
+		{name: "completion order reversed", started: -1, first: 45},
+		{name: "prefix arrived before the interval", first: 35},
+		{name: "spacing accounted for by dispatch", started: 10, first: 45},
+		{name: "third response shares the interval", first: 45, interleaved: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var samples deliverySamples
+			prefix := func() { samples.first(at(tc.first), at(tc.started), fragment, false) }
+			if tc.first < 40 {
+				prefix()
+			}
+			samples.first(at(40), start, small, tc.first < 40)
 			samples.delivered(at(40), start, at(40), small)
+			if tc.first > 40 {
+				prefix()
+			}
+			if tc.interleaved {
+				samples.first(at(47), start, small, true)
+			}
+			samples.continuation(at(50), large-fragment, !tc.interleaved)
 			samples.delivered(at(50), at(tc.started), at(tc.first), large)
 			if samples.run.creditStep != small {
 				t.Fatal("unequal responses expanded receive credit")

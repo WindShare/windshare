@@ -118,14 +118,21 @@ func CompareFrontier(stream, alternative DeliveryLoad, bytes uint64) FrontierCom
 	if pace > 0 {
 		return FrontierComparison{CompareSpacing, current, alternative.trialDuration(bytes, pace/trialRateHeadroom)}
 	}
-	// A queued request costs no extra time when it drains during startup.
 	// Live or partial delivery already has its own evidence in the ranking.
-	if EstimateQueue(stream) > stream.FirstReceiptDelay || alternative.partial.bytesPerSecond > 0 ||
-		alternative.prefixSecondsPerByte > 0 || alternative.Response.Bytes == 0 {
+	if alternative.partial.bytesPerSecond > 0 || alternative.prefixSecondsPerByte > 0 || alternative.Response.Bytes == 0 {
 		return FrontierComparison{}
 	}
+	queue := EstimateQueue(stream)
 	if alternative.overlap.bytes == 0 {
-		return FrontierComparison{Basis: ProtectMeasured, Current: current}
+		// Without a bulk rate, the only evidence for switching is a head
+		// start. The queue must delay the stream past the trial's first receipt.
+		if queue <= max(stream.FirstReceiptDelay, alternative.FirstReceiptDelay) {
+			return FrontierComparison{Basis: ProtectMeasured, Current: current}
+		}
+		return FrontierComparison{}
+	}
+	if queue > stream.FirstReceiptDelay {
+		return FrontierComparison{}
 	}
 	// Concurrent replies without a usable interval warrant a trial only
 	// if even the no-progress deadline would beat the measured stream.

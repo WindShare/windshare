@@ -54,11 +54,18 @@ export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad,
   const current = estimateCompletion(stream, bytes).milliseconds
   if (pace) return { basis: 'reply-spacing', current, trial: trialDuration(pace / TRIAL_RATE_HEADROOM) }
 
-  // Draining during startup costs no extra time. Live or partial delivery
-  // already has its own evidence in the ranking.
-  if (estimateQueueMilliseconds(stream) > stream.sample.firstReceiptMilliseconds ||
-    sample.partial || alternative.prefixMillisecondsPerByte || !sample.response) return
-  if (!sample.overlap) return { basis: 'measured-startup', current }
+  // Live or partial delivery already has its own evidence in the ranking.
+  if (sample.partial || alternative.prefixMillisecondsPerByte || !sample.response) return
+  const queue = estimateQueueMilliseconds(stream)
+  if (!sample.overlap) {
+    // Without a bulk rate, the only evidence for switching is a head
+    // start. The queue must delay the stream past the trial's first receipt.
+    if (queue <= Math.max(stream.sample.firstReceiptMilliseconds, sample.firstReceiptMilliseconds)) {
+      return { basis: 'measured-startup', current }
+    }
+    return
+  }
+  if (queue > stream.sample.firstReceiptMilliseconds) return
   // Concurrent replies without a usable interval can compete by the no-progress deadline.
   const trial = HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(estimateCompletion(alternative, bytes))
   return { basis: 'overlap', current, trial }

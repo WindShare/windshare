@@ -159,15 +159,21 @@ describe('delivery scenarios shared with native receivers', () => {
   })
 
   it.each([
-    ['the later payload spans the interval', 0, 45, true],
-    ['completion order is reversed', -1, 45, false],
-    ['the prefix arrived before the interval', 0, 35, false],
-    ['dispatch explains the spacing', 10, 45, false],
-  ] as const)('separates receive credit from delivery pace when %s', (_, started, first, timed) => {
+    { name: 'the later payload spans the interval', started: 0, first: 45, timed: true },
+    { name: 'completion order is reversed', started: -1, first: 45 },
+    { name: 'the prefix arrived before the interval', started: 0, first: 35 },
+    { name: 'dispatch explains the spacing', started: 10, first: 45 },
+    { name: 'a third response shares the interval', started: 0, first: 45, interleaved: true },
+  ])('separates receive credit from delivery pace when $name', ({ started, first, timed, interleaved }) => {
     const samples = new DeliverySamples()
-    const small = 1024, large = 80 * 1024
-    samples.first(40, 0, small, false)
+    const small = 1024, large = 80 * 1024, fragment = 64 * 1024
+    const prefix = () => samples.first(first, started, fragment, false)
+    if (first < 40) prefix()
+    samples.first(40, 0, small, first < 40)
     samples.delivered(40, 0, 40, small)
+    if (first > 40) prefix()
+    if (interleaved) samples.first(47, 0, small, true)
+    samples.continuation(50, large - fragment, !interleaved)
     samples.delivered(50, started, first, large)
     expect(samples.run?.creditStep).toBe(small)
     const sample = samples.sample(50)

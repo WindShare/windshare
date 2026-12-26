@@ -127,11 +127,11 @@ fastest link alone. These budgets allow different routing decisions and exclude 
 
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
 queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
-paths for close estimates. Beyond twice the observed reply size, a lone reply cannot
-displace a measured stream whose queue drains during startup, even for a probe.
-Overlapping replies grow credit by at most the smaller payload. Only an ordered,
-fully attributable interval can price the later payload. That pace covers pending and
-new work when comparing a trial with a measured stream or live prefix.
+paths for close estimates. For blocks over twice the observed reply size, a single
+reply can displace a measured stream only when its queue outlasts both paths'
+expected first receipts. This also applies to probes. Overlapping replies grow credit
+by at most the smaller payload. Only an ordered reply accounting for the entire
+interval's payload can price pending and new work against a measured stream or live prefix.
 Isolated replies end overlap credit without renewing spacing. The last timed pair
 on an idle path can price one revalidation at a penalty.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority

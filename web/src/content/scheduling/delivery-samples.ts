@@ -16,6 +16,7 @@ export class DeliverySamples {
   #lastPair: { at: number; millisecondsPerByte: number } | undefined
   #largest: TimedResponse | undefined
   #latest: TimedResponse | undefined
+  #bytesSinceReply = 0
   #lastReceipt: number | undefined
   #lastService: number | undefined
   #rate = 0
@@ -75,11 +76,11 @@ export class DeliverySamples {
         spacingMilliseconds: now - this.#latest.at,
         extraMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, milliseconds - this.#latest.milliseconds),
       }
-      // Only the later reply's payload crossed this interval. Reordering,
-      // interleaved prefixes and dispatch delay alone cannot price bulk work.
+      // The entire reply must fall inside the interval and account for
+      // all its payload. A third response can interleave without finishing.
       const { spacingMilliseconds } = this.#run
-      this.#lastPair = started >= this.#latest.started && firstReceiptAt > this.#latest.at &&
-        spacingMilliseconds >= MINIMUM_SAMPLE_MILLISECONDS && milliseconds > this.#latest.milliseconds
+      this.#lastPair = firstReceiptAt > this.#latest.at && this.#bytesSinceReply === bytes &&
+        started >= this.#latest.started && milliseconds > this.#latest.milliseconds && spacingMilliseconds >= MINIMUM_SAMPLE_MILLISECONDS
         ? { at: now, millisecondsPerByte: spacingMilliseconds / bytes }
         : undefined
     } else {
@@ -89,6 +90,7 @@ export class DeliverySamples {
     }
     // Smaller responses cannot erase or renew the largest recent complete
     // observation. Coalesced bursts still have a measurable end-to-end cost.
+    this.#bytesSinceReply = 0
     this.#latest = { bytes, milliseconds, started, at: now }
     if (!this.#largest || bytes >= this.#largest.bytes || now - this.#largest.at > this.#lifetime) this.#largest = this.#latest
   }
@@ -117,11 +119,16 @@ export class DeliverySamples {
       this.#bytes = 0
       this.#minimumBytes = Math.floor(bytes * MINIMUM_FRAGMENT_FRACTION)
     }
+    this.#recordReceipt(now, bytes)
+  }
+
+  #recordReceipt(now: number, bytes: number): void {
     this.#lastReceipt = now
+    this.#bytesSinceReply += bytes
   }
 
   continuation(now: number, bytes: number, endOfBurst: boolean): void {
-    this.#lastReceipt = now
+    this.#recordReceipt(now, bytes)
     this.#bytes += bytes
     const elapsed = now - this.#since
     // Coalesced callbacks have no measurable service interval. Carry their
