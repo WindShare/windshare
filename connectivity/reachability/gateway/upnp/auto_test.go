@@ -3,6 +3,7 @@ package upnp
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -222,6 +223,176 @@ func TestAutoApplicableDiscoveryRouteContract(t *testing.T) {
 		authority.Reconcile(t.Context(), nil)
 		if discovers.Load() != 0 || len(auto.cache.entries) != 0 || len(events) != 0 {
 			t.Fatalf("misconfigured IPv6 Auto ran in Authority: discovers=%d cache=%d events=%+v", discovers.Load(), len(auto.cache.entries), events)
+		}
+	})
+}
+
+func TestDescriptionURLBaseResolution(t *testing.T) {
+	gateway := netip.MustParseAddr("192.168.1.1")
+	location := "http://192.168.1.1:1900/desc/root.xml"
+
+	cases := []struct {
+		name string
+		xml  string
+		want string
+	}{
+		{
+			name: "different port with root-relative controlURL",
+			xml:  "<root><URLBase>http://192.168.1.1:5431/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:5431/ctl/IPConn",
+		},
+		{
+			name: "path prefix with relative controlURL",
+			xml:  "<root><URLBase>http://192.168.1.1:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv2 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:5431/upnp/ctl/IPConn",
+		},
+		{
+			name: "URLBase without trailing slash",
+			xml:  "<root><URLBase>http://192.168.1.1:5431</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:5431/ctl/IPConn",
+		},
+		{
+			name: "URLBase after device with surrounding whitespace",
+			xml:  "<root><device><serviceList><service><serviceType>" + WANPPP + "</serviceType><controlURL>ctl/PPP</controlURL></service></serviceList></device><URLBase>\n  http://192.168.1.1:5431/upnp/\n</URLBase></root>",
+			want: "http://192.168.1.1:5431/upnp/ctl/PPP",
+		},
+		{
+			name: "empty URLBase falls back to location",
+			xml:  "<root><URLBase>   </URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:1900/desc/ctl/IPConn",
+		},
+		{
+			name: "absolute controlURL overrides URLBase",
+			xml:  "<root><URLBase>http://192.168.1.1:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>http://192.168.1.1:49152/ctl</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:49152/ctl",
+		},
+		{
+			name: "nested URLBase inside device is ignored",
+			xml:  "<root><device><URLBase>http://192.168.1.1:5431/other/</URLBase><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:1900/desc/ctl/IPConn",
+		},
+		{
+			name: "nested vendor controlURL inside service is ignored",
+			xml:  "<root><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl/IPConn</controlURL><vendor><controlURL>/wrong</controlURL></vendor></service></serviceList></device></root>",
+			want: "http://192.168.1.1:1900/ctl/IPConn",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			services, err := ParseDescription(strings.NewReader(tc.xml), location, gateway, "7")
+			if err != nil {
+				t.Fatalf("ParseDescription() error = %v", err)
+			}
+			if len(services) != 1 || services[0].URL != tc.want {
+				t.Fatalf("ParseDescription() = %+v, want single service URL %q", services, tc.want)
+			}
+		})
+	}
+
+	t.Run("ipv6 link-local URLBase", func(t *testing.T) {
+		v6Gateway := netip.MustParseAddr("fe80::1%7")
+		v6Location := "http://[fe80::1]:1900/root.xml"
+		raw := "<root><URLBase>http://[fe80::1]:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv6Firewall + "</serviceType><controlURL>pinhole</controlURL></service></serviceList></device></root>"
+		services, err := ParseDescription(strings.NewReader(raw), v6Location, v6Gateway, "7")
+		if err != nil {
+			t.Fatalf("ParseDescription() error = %v", err)
+		}
+		if len(services) != 1 || services[0].URL != "http://[fe80::1]:5431/upnp/pinhole" {
+			t.Fatalf("ParseDescription() = %+v, want http://[fe80::1]:5431/upnp/pinhole", services)
+		}
+		badZone := strings.ReplaceAll(raw, "http://[fe80::1]:5431/upnp/", "http://[fe80::1%2512]:5431/upnp/")
+		if _, err := ParseDescription(strings.NewReader(badZone), v6Location, v6Gateway, "7"); err == nil {
+			t.Fatal("accepted URLBase with wrong IPv6 zone")
+		}
+	})
+
+	for _, bad := range []struct {
+		name string
+		xml  string
+	}{
+		{
+			name: "off-gateway URLBase",
+			xml:  "<root><URLBase>http://8.8.8.8:5431/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
+		},
+		{
+			name: "non-http URLBase",
+			xml:  "<root><URLBase>https://192.168.1.1:5431/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
+		},
+		{
+			name: "relative URLBase",
+			xml:  "<root><URLBase>/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl</controlURL></service></serviceList></device></root>",
+		},
+		{
+			name: "duplicate URLBase",
+			xml:  "<root><URLBase>http://192.168.1.1:5431/</URLBase><URLBase>http://192.168.1.1:5432/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
+		},
+		{
+			name: "nested element inside URLBase",
+			xml:  "<root><URLBase>http://192.168.1.1:5431/<x/></URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
+		},
+		{
+			name: "empty controlURL on supported service",
+			xml:  "<root><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>   </controlURL></service></serviceList></device></root>",
+		},
+		{
+			name: "nested element inside controlURL",
+			xml:  "<root><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl<x/></controlURL></service></serviceList></device></root>",
+		},
+		{
+			name: "nested element inside serviceType",
+			xml:  "<root><device><serviceList><service><serviceType>" + WANIPv1 + "<x/></serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
+		},
+	} {
+		t.Run("rejects "+bad.name, func(t *testing.T) {
+			if _, err := ParseDescription(strings.NewReader(bad.xml), location, gateway, "7"); !errors.Is(err, r.ErrInvalidResponse) {
+				t.Fatalf("ParseDescription() error = %v, want ErrInvalidResponse", err)
+			}
+		})
+	}
+}
+
+func TestAutoCreateUsesDescriptionURLBase(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gateway := netip.MustParseAddr("192.168.1.1")
+		const (
+			descLocation = "http://192.168.1.1:1900/igd.xml"
+			soapEndpoint = "http://192.168.1.1:5431/upnp/ctl/IPConn"
+		)
+		descXML := "<root><URLBase>http://192.168.1.1:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>"
+		var requested []string
+		httpDo := func(req *http.Request) (*http.Response, error) {
+			requested = append(requested, req.Method+" "+req.URL.String())
+			if req.Method == http.MethodGet && req.URL.String() == descLocation {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(descXML))}, nil
+			}
+			if req.Method == http.MethodPost && req.URL.String() == soapEndpoint {
+				return successfulMapping(req), nil
+			}
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		auto := &Auto{
+			Gateway: gateway,
+			Egress:  "7",
+			HTTP:    httpDo,
+			discover: func(ctx context.Context, route upnpRoute, publish func([]Service) bool) error {
+				socket := &ssdpFixture{
+					target:  netip.MustParseAddrPort(ssdpIPv4),
+					replies: []ssdpReply{{source: "192.168.1.1:1900", location: descLocation}},
+				}
+				return searchSSDP(ctx, socket, route, httpDo, publish, nil)
+			},
+		}
+		req := request()
+		result := auto.Create(t.Context(), req)
+		if result.Status != r.LeaseGranted || result.Err != nil {
+			t.Fatalf("Auto.Create() = status %v err %v (requests: %v)", result.Status, result.Err, requested)
+		}
+		if result.Lease.External != netip.MustParseAddrPort("8.8.8.8:4000") {
+			t.Fatalf("external = %v, want 8.8.8.8:4000", result.Lease.External)
+		}
+		if err := auto.Delete(t.Context(), req, result.Lease); err != nil {
+			t.Fatalf("Auto.Delete() = %v", err)
 		}
 	})
 }
