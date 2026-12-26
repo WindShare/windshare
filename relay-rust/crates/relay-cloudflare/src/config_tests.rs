@@ -91,3 +91,12 @@ fn delivery_window_clamps_to_sender_fair_share_across_boundaries() {
         );
     }
 }
+
+#[test]
+fn route_unmaps_ipv4_mapped_ipv6_for_canonical_relay_identity() {
+    let hint = URL_SAFE_NO_PAD.encode([7; 12]);
+    let mapped = Route::parse(&format!("https://[::ffff:c000:201]/v2/ws?share_id={hint}")).unwrap();
+    let canonical = Route::parse(&format!("https://192.0.2.1/v2/ws?share_id={hint}")).unwrap();
+    assert_eq!(mapped.endpoint, "wss://192.0.2.1/v2/ws");
+    assert_eq!(mapped.relay, canonical.relay);
+}

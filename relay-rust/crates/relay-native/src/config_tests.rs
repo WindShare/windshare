@@ -137,3 +137,40 @@ fn endpoint_identity_uses_exact_public_bytes() {
         assert!(Endpoint::parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn endpoint_rejects_ipv4_mapped_ipv6_and_invalid_path_escapes() {
+    for mapped in [
+        "wss://[::ffff:c000:201]/v2/ws",
+        "ws://[::ffff:7f00:1]:8484/v2/ws",
+        "ws://[::ffff:c0a8:10a]:8484/v2/ws",
+    ] {
+        let error = Endpoint::parse(mapped).expect_err("IPv4-mapped IPv6 must be rejected");
+        assert!(
+            error.to_string().contains("IPv4-mapped IPv6"),
+            "{mapped}: {error}"
+        );
+    }
+    for invalid_path in [
+        "wss://relay.example/%ff/v2/ws",
+        "wss://relay.example/%c3%28/v2/ws",
+        "wss://relay.example/%ZZ/v2/ws",
+        "wss://relay.example/base%/v2/ws",
+        "wss://relay.example/%2/v2/ws",
+        "wss://relay.example/%2e/v2/ws",
+        "wss://relay.example/%2e%2e/v2/ws",
+    ] {
+        assert!(
+            Endpoint::parse(invalid_path).is_err(),
+            "invalid path escape accepted: {invalid_path}"
+        );
+    }
+    for valid in [
+        "wss://192.0.2.1/v2/ws",
+        "ws://127.0.0.1:8484/v2/ws",
+        "wss://relay.example/%E6%96%87%E4%BB%B6/v2/ws",
+        "wss://relay.example/a%2Fb/v2/ws",
+    ] {
+        assert!(Endpoint::parse(valid).is_ok(), "{valid}");
+    }
+}

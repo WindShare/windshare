@@ -132,6 +132,7 @@ impl Endpoint {
         let mount = url.path().strip_suffix(WEBSOCKET_PATH).ok_or_else(|| {
             anyhow::anyhow!("expected a canonical ws(s)://host[/base]/v2/ws endpoint")
         })?;
+        validate_endpoint_path(mount)?;
         let host = url.host().ok_or_else(|| anyhow::anyhow!("missing host"))?;
         match host {
             url::Host::Domain(name) => validate_dns(name)?,
@@ -178,7 +179,56 @@ fn validate_endpoint_address(address: IpAddr) -> Result<()> {
         !address.to_canonical().is_unspecified(),
         "public endpoint host {address} is unspecified; use the address or DNS name clients connect to"
     );
+    // Clients canonicalize IPv4-mapped IPv6 literals to IPv4 before hashing
+    // RelayIdentity, so accepting the mapped IPv6 spelling would sign different
+    // endpoint bytes than every client.
+    if let IpAddr::V6(ipv6) = address
+        && let Some(ipv4) = ipv6.to_ipv4_mapped()
+    {
+        bail!(
+            "public endpoint host {address} is noncanonical IPv4-mapped IPv6; use {ipv4} instead"
+        );
+    }
     Ok(())
+}
+
+fn validate_endpoint_path(path: &str) -> Result<()> {
+    for segment in path.split('/') {
+        let mut decoded = Vec::with_capacity(segment.len());
+        let bytes = segment.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' {
+                let (Some(&hi), Some(&lo)) = (bytes.get(index + 1), bytes.get(index + 2)) else {
+                    bail!("public endpoint path contains an invalid percent escape");
+                };
+                let (Some(hi), Some(lo)) = (hex_nibble(hi), hex_nibble(lo)) else {
+                    bail!("public endpoint path contains an invalid percent escape");
+                };
+                decoded.push((hi << 4) | lo);
+                index += 3;
+            } else {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+        let decoded = std::str::from_utf8(&decoded)
+            .map_err(|_| anyhow::anyhow!("public endpoint path is not valid UTF-8"))?;
+        ensure!(
+            !matches!(decoded, "." | ".."),
+            "public endpoint path must not contain dot segments"
+        );
+    }
+    Ok(())
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub fn validate_dns(host: &str) -> Result<()> {
