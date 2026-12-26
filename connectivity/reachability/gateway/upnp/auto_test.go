@@ -257,13 +257,53 @@ func TestDescriptionURLBaseResolution(t *testing.T) {
 			want: "http://192.168.1.1:5431/upnp/ctl/PPP",
 		},
 		{
+			name: "UPnP root namespace with URLBase",
+			xml:  `<root xmlns="urn:schemas-upnp-org:device-1-0"><URLBase>http://192.168.1.1:5431/upnp/</URLBase><device><serviceList><service><serviceType>` + WANIPv1 + `</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>`,
+			want: "http://192.168.1.1:5431/upnp/ctl/IPConn",
+		},
+		{
+			name: "multi-chunk CharData split by comments and entities",
+			xml:  "<root><URLBase>http://192.168.1.1:5431<!-- split -->&#x2f;upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl<!-- split -->&#x2f;IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:5431/upnp/ctl/IPConn",
+		},
+		{
 			name: "empty URLBase falls back to location",
 			xml:  "<root><URLBase>   </URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
 			want: "http://192.168.1.1:1900/desc/ctl/IPConn",
 		},
 		{
+			name: "hostname URLBase falls back to location",
+			xml:  "<root><URLBase>http://router.local:5000/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:1900/desc/ctl/IPConn",
+		},
+		{
+			name: "unspecified 0.0.0.0 URLBase falls back to location",
+			xml:  "<root><URLBase>http://0.0.0.0:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:1900/desc/ctl/IPConn",
+		},
+		{
+			name: "off-gateway IP URLBase falls back to location",
+			xml:  "<root><URLBase>http://8.8.8.8:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:1900/desc/ctl/IPConn",
+		},
+		{
+			name: "non-http URLBase falls back to location",
+			xml:  "<root><URLBase>https://192.168.1.1:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:1900/desc/ctl/IPConn",
+		},
+		{
+			name: "relative URLBase falls back to location",
+			xml:  "<root><URLBase>/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:1900/desc/ctl/IPConn",
+		},
+		{
 			name: "absolute controlURL overrides URLBase",
 			xml:  "<root><URLBase>http://192.168.1.1:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>http://192.168.1.1:49152/ctl</controlURL></service></serviceList></device></root>",
+			want: "http://192.168.1.1:49152/ctl",
+		},
+		{
+			name: "absolute controlURL succeeds despite unusable URLBase",
+			xml:  "<root><URLBase>http://router.local:5000/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>http://192.168.1.1:49152/ctl</controlURL></service></serviceList></device></root>",
 			want: "http://192.168.1.1:49152/ctl",
 		},
 		{
@@ -290,6 +330,17 @@ func TestDescriptionURLBaseResolution(t *testing.T) {
 		})
 	}
 
+	t.Run("non-IGD description with dirty URLBase returns nil services", func(t *testing.T) {
+		raw := "<root><URLBase>http://router.local:5000/upnp/</URLBase><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/ctl/L3F</controlURL></service></serviceList></device></root>"
+		services, err := ParseDescription(strings.NewReader(raw), location, gateway, "7")
+		if err != nil {
+			t.Fatalf("ParseDescription() error = %v, want nil", err)
+		}
+		if len(services) != 0 {
+			t.Fatalf("ParseDescription() = %+v, want empty", services)
+		}
+	})
+
 	t.Run("ipv6 link-local URLBase", func(t *testing.T) {
 		v6Gateway := netip.MustParseAddr("fe80::1%7")
 		v6Location := "http://[fe80::1]:1900/root.xml"
@@ -301,9 +352,21 @@ func TestDescriptionURLBaseResolution(t *testing.T) {
 		if len(services) != 1 || services[0].URL != "http://[fe80::1]:5431/upnp/pinhole" {
 			t.Fatalf("ParseDescription() = %+v, want http://[fe80::1]:5431/upnp/pinhole", services)
 		}
+		matchingZone := strings.ReplaceAll(raw, "http://[fe80::1]:5431/upnp/", "http://[fe80::1%257]:5431/upnp/")
+		services, err = ParseDescription(strings.NewReader(matchingZone), v6Location, v6Gateway, "7")
+		if err != nil {
+			t.Fatalf("ParseDescription(matching zone) error = %v", err)
+		}
+		if len(services) != 1 || services[0].URL != "http://[fe80::1%257]:5431/upnp/pinhole" {
+			t.Fatalf("ParseDescription(matching zone) = %+v, want http://[fe80::1%%257]:5431/upnp/pinhole", services)
+		}
 		badZone := strings.ReplaceAll(raw, "http://[fe80::1]:5431/upnp/", "http://[fe80::1%2512]:5431/upnp/")
-		if _, err := ParseDescription(strings.NewReader(badZone), v6Location, v6Gateway, "7"); err == nil {
-			t.Fatal("accepted URLBase with wrong IPv6 zone")
+		services, err = ParseDescription(strings.NewReader(badZone), v6Location, v6Gateway, "7")
+		if err != nil {
+			t.Fatalf("ParseDescription(wrong zone URLBase) error = %v", err)
+		}
+		if len(services) != 1 || services[0].URL != "http://[fe80::1]:1900/pinhole" {
+			t.Fatalf("ParseDescription(wrong zone URLBase) = %+v, want fallback to http://[fe80::1]:1900/pinhole", services)
 		}
 	})
 
@@ -311,18 +374,6 @@ func TestDescriptionURLBaseResolution(t *testing.T) {
 		name string
 		xml  string
 	}{
-		{
-			name: "off-gateway URLBase",
-			xml:  "<root><URLBase>http://8.8.8.8:5431/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
-		},
-		{
-			name: "non-http URLBase",
-			xml:  "<root><URLBase>https://192.168.1.1:5431/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
-		},
-		{
-			name: "relative URLBase",
-			xml:  "<root><URLBase>/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl</controlURL></service></serviceList></device></root>",
-		},
 		{
 			name: "duplicate URLBase",
 			xml:  "<root><URLBase>http://192.168.1.1:5431/</URLBase><URLBase>http://192.168.1.1:5432/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
@@ -342,6 +393,10 @@ func TestDescriptionURLBaseResolution(t *testing.T) {
 		{
 			name: "nested element inside serviceType",
 			xml:  "<root><device><serviceList><service><serviceType>" + WANIPv1 + "<x/></serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
+		},
+		{
+			name: "cross-gateway resolved controlURL",
+			xml:  "<root><URLBase>http://192.168.1.1:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>http://8.8.8.8:5431/ctl</controlURL></service></serviceList></device></root>",
 		},
 	} {
 		t.Run("rejects "+bad.name, func(t *testing.T) {

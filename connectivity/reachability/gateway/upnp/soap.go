@@ -122,21 +122,32 @@ func (f *SOAPFault) Unwrap() error {
 
 type HTTPDo func(*http.Request) (*http.Response, error)
 
-func validControlURL(raw string, gateway netip.Addr) bool {
+func parseControlURL(raw string, gateway netip.Addr) (*url.URL, bool) {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme != "http" || parsed.User != nil || parsed.Fragment != "" {
-		return false
+		return nil, false
 	}
 	host, err := netip.ParseAddr(parsed.Hostname())
 	if err != nil || host.IsUnspecified() || host.IsMulticast() {
-		return false
+		return nil, false
 	}
 	if gateway.Is6() && gateway.IsLinkLocalUnicast() {
 		// LOCATION and controlURL normally omit the receiver's interface.
 		// A supplied zone must never select a different egress.
-		return gateway.Zone() != "" && (host.Zone() == "" || host.Zone() == gateway.Zone()) && host.WithZone("") == gateway.WithZone("")
+		if gateway.Zone() == "" || (host.Zone() != "" && host.Zone() != gateway.Zone()) || host.WithZone("") != gateway.WithZone("") {
+			return nil, false
+		}
+		return parsed, true
 	}
-	return host.Unmap() == gateway.Unmap()
+	if host.Unmap() != gateway.Unmap() {
+		return nil, false
+	}
+	return parsed, true
+}
+
+func validControlURL(raw string, gateway netip.Addr) bool {
+	_, ok := parseControlURL(raw, gateway)
+	return ok
 }
 
 const gatewayTimeout = 2 * time.Second

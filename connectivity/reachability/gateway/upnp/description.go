@@ -22,8 +22,8 @@ func ParseDescription(reader io.Reader, location string, gateway netip.Addr, egr
 	if len(body) > maxXMLBytes {
 		return nil, r.ErrInvalidResponse
 	}
-	base, err := url.Parse(location)
-	if err != nil || !validControlURL(location, gateway) {
+	base, ok := parseControlURL(location, gateway)
+	if !ok {
 		return nil, r.ErrInvalidResponse
 	}
 	parser := descriptionParser{base: base, gateway: gateway, egress: egress}
@@ -169,16 +169,14 @@ func (p *descriptionParser) finishService() error {
 }
 
 func (p *descriptionParser) resolveServices() ([]Service, error) {
+	if len(p.services) == 0 {
+		return nil, nil
+	}
 	effectiveBase := p.base
 	if p.urlBase != "" {
-		if !validControlURL(p.urlBase, p.gateway) {
-			return nil, r.ErrInvalidResponse
+		if parsedBase, ok := parseControlURL(p.urlBase, p.gateway); ok {
+			effectiveBase = parsedBase
 		}
-		parsedBase, err := url.Parse(p.urlBase)
-		if err != nil {
-			return nil, r.ErrInvalidResponse
-		}
-		effectiveBase = parsedBase
 	}
 	for i := range p.services {
 		relative, err := url.Parse(p.services[i].URL)
