@@ -8,7 +8,7 @@ describe('browser frontier rescue policy', () => {
   const stale = (milliseconds: number): DeliveryEstimate => ({ evidence: 'stale-service', milliseconds })
   const cases: {
     name: string; progress: Omit<DeliveryProgress, 'unansweredMilliseconds'>; initial: DeliveryEstimate
-    alternative: DeliveryEstimate; reason?: RescueReason
+    alternative: DeliveryEstimate; unfinishedBytes?: number; reason?: RescueReason
   }[] = [
     {
       name: 'latency alone cannot beat a moving stream',
@@ -134,12 +134,27 @@ describe('browser frontier rescue policy', () => {
       initial: cold, alternative: stale(1400), reason: 'faster-delivery',
     },
     {
+      name: 'idle measured capacity can recover a proven slowdown before a full alternative interval',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1000, silentMilliseconds: 10, remaining: recent(5000) },
+      initial: cold, alternative: recent(2000), reason: 'faster-delivery',
+    },
+    {
+      name: 'early rescue cannot displace independent work on a busy stream',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1000, silentMilliseconds: 10, remaining: recent(5000) },
+      initial: cold, alternative: recent(2000), unfinishedBytes: 1000,
+    },
+    {
+      name: 'an expired rate pays its uncertainty penalty only once',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1000, silentMilliseconds: 10, remaining: recent(7000) },
+      initial: cold, alternative: stale(2000), reason: 'faster-delivery',
+    },
+    {
       name: 'stale speed is not counted at face value',
       progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 400, silentMilliseconds: 5, remaining: recent(300) },
       initial: recent(1000), alternative: stale(100),
     },
   ]
-  it.each(cases)('$name', ({ progress, initial, alternative, reason }) => {
-    expect(rescueDecision({ ...progress, unansweredMilliseconds: 0 }, initial, alternative)).toBe(reason)
+  it.each(cases)('$name', ({ progress, initial, alternative, unfinishedBytes = 0, reason }) => {
+    expect(rescueDecision({ ...progress, unansweredMilliseconds: 0 }, initial, { ...alternative, unfinishedBytes })).toBe(reason)
   })
 })

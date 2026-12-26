@@ -18,6 +18,7 @@ func TestFrontierRescuePolicy(t *testing.T) {
 		progress    DeliveryProgress
 		initial     DeliveryEstimate
 		alternative DeliveryEstimate
+		unfinished  uint64
 		reason      RescueReason
 	}{
 		{
@@ -148,6 +149,24 @@ func TestFrontierRescuePolicy(t *testing.T) {
 			initial: cold, alternative: stale(1400 * time.Millisecond), reason: RescueFasterDelivery,
 		},
 		{
+			name: "idle measured capacity can recover a proven slowdown before a full alternative interval",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second,
+				Silent: 10 * time.Millisecond, Remaining: recent(5 * time.Second)},
+			initial: cold, alternative: recent(2 * time.Second), reason: RescueFasterDelivery,
+		},
+		{
+			name: "early rescue cannot displace independent work on a busy stream",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second,
+				Silent: 10 * time.Millisecond, Remaining: recent(5 * time.Second)},
+			initial: cold, alternative: recent(2 * time.Second), unfinished: 1000,
+		},
+		{
+			name: "an expired rate pays its uncertainty penalty only once",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second,
+				Silent: 10 * time.Millisecond, Remaining: recent(7 * time.Second)},
+			initial: cold, alternative: stale(2 * time.Second), reason: RescueFasterDelivery,
+		},
+		{
 			name: "stale speed is not counted at face value",
 			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 400 * time.Millisecond,
 				Silent: 5 * time.Millisecond, Remaining: recent(300 * time.Millisecond)},
@@ -156,7 +175,8 @@ func TestFrontierRescuePolicy(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := RescueDecision(tt.progress, tt.initial, tt.alternative); got != tt.reason {
+			candidate := RescueCandidate{DeliveryEstimate: tt.alternative, UnfinishedBytes: tt.unfinished}
+			if got := RescueDecision(tt.progress, tt.initial, candidate); got != tt.reason {
 				t.Fatalf("rescue: %q, want %q", got, tt.reason)
 			}
 		})

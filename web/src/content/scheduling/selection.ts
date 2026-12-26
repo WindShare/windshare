@@ -114,7 +114,7 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: nu
     const stream = lane.receive.load(now)
     if (stream.sample.kind !== 'service' && !lane.receive.available) continue
     const costs = compareFrontier(stream, load, bytes)
-    if (!costs || (costs.basis !== 'measured-startup' &&
+    if (!costs || (costs.basis !== 'measured-queue' &&
       completionCost(costs.current, lane.route) > completionCost(costs.trial, first.route))) continue
     return { lane, frontier: { ...costs, rankedLaneId: first.lane.id, rankedLaneEpoch: first.laneEpoch } }
   }
@@ -211,7 +211,7 @@ export class ContentAllocation {
       for (const lane of available) {
         // Several draining files can leave only one meaningful frontier.
         if (item.distance() === 0n && compareFrontier(primary.receive.load(now), lane.receive.load(now),
-          demandBytes(item.demand))?.basis === 'measured-startup') continue
+          demandBytes(item.demand))?.basis === 'measured-queue') continue
         const opportunity = probeOpportunity(lane, primary, item, work[0]?.priority, now, globalDue)
         if (opportunity.at <= now) return { kind: 'dispatch', assignment: { work: item, lane, purpose: opportunity.purpose } }
         nextDue = Math.min(nextDue, opportunity.at)

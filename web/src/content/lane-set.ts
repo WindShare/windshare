@@ -437,7 +437,7 @@ export class LaneSet {
       : rescueDecision(
           { ...primary.permit.progress(), carrierRetired: !this.#isActiveLane(primary.lane) },
           primary.expected,
-          lane.receive.estimateCompletion(demandBytes(work.demand)),
+          lane.receive.rescueCandidate(demandBytes(work.demand)),
         )
     const candidate = selectRescue([...this.#lanes.values()], work, eligible, decide)
     if (!candidate) return undefined

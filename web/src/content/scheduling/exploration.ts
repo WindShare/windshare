@@ -4,6 +4,7 @@ import {
   type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 import type { RescueTrace } from './observation'
+import type { RescueCandidate } from './receive-window'
 import type { ContentCapacity } from './selection'
 
 export const PROBE_INTERVAL_MILLISECONDS = 5000
@@ -67,7 +68,7 @@ export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdu
 const TRIAL_RATE_HEADROOM = 1.5
 
 export type FrontierComparison =
-  | { basis: 'measured-startup'; current: number }
+  | { basis: 'measured-queue'; current: number }
   | { basis: 'overlap' | 'reply-spacing' | 'live-prefix'; current: number; trial: number }
 
 // A lone reply has no bulk forecast against an effectively idle measured stream.
@@ -87,15 +88,17 @@ export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad,
   const current = estimateCompletion(stream, bytes).milliseconds
   if (pace) return { basis: 'reply-spacing', current, trial: trialDuration(pace / TRIAL_RATE_HEADROOM) }
 
-  // Live or partial delivery already has its own evidence in the ranking.
-  if (sample.partial || alternative.prefixMillisecondsPerByte) return
+  // A short tail can support a faster ranking. A slower tail must
+  // not give a lone reply more authority than no tail at all.
+  if (alternative.prefixMillisecondsPerByte || (sample.partial?.bytesPerSecond ?? 0) > stream.sample.bytesPerSecond) return
   const queue = estimateQueueMilliseconds(stream)
   if (!sample.overlap) {
-    // A trial needs a head start. Expired small replies can make the
-    // smoothed delay shorter than the only first fragment we still have.
-    const startup = Math.max(sample.firstReceiptMilliseconds, sample.incompleteStartupMilliseconds ?? 0)
-    if (queue <= Math.max(stream.sample.firstReceiptMilliseconds, startup)) {
-      return { basis: 'measured-startup', current }
+    // A small reply only proves latency. Give the trial a frontier
+    // only if its whole reservation fits before the stream drains.
+    const trial = estimateCompletion(alternative, bytes)
+    const required = Math.max(stream.sample.firstReceiptMilliseconds, sample.incompleteStartupMilliseconds ?? 0, trial.milliseconds)
+    if (queue <= required) {
+      return { basis: 'measured-queue', current }
     }
     return
   }
@@ -105,30 +108,40 @@ export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad,
   return { basis: 'overlap', current, trial }
 }
 
-export function rescueDecision(
+// Without a measurement only silence can justify a duplicate. A retired
+// carrier can no longer realize its original queue forecast.
+function bootstrapRescue(
   progress: DeliveryProgress, initial: DeliveryEstimate, alternative: DeliveryEstimate,
 ): RescueReason | undefined {
-  // Expiry increases the savings required to duplicate work. It cannot restart
-  // the physical startup grace period while the primary trickles.
-  if (progress.completed || progress.elapsedMilliseconds < Math.max(MINIMUM_RESCUE_MILLISECONDS, alternative.milliseconds)) return
-  if (alternative.evidence === 'unknown') {
-    // A retired carrier can no longer realize its original queue forecast.
-    const deadline = progress.carrierRetired ? alternative.milliseconds : Math.max(initial.milliseconds, alternative.milliseconds)
-    return progress.silentMilliseconds >= HEDGE_DELAY_FACTOR * deadline ? 'bootstrap-overdue' : undefined
-  }
+  const deadline = progress.carrierRetired ? alternative.milliseconds : Math.max(initial.milliseconds, alternative.milliseconds)
+  return progress.silentMilliseconds >= HEDGE_DELAY_FACTOR * deadline ? 'bootstrap-overdue' : undefined
+}
+
+export function rescueDecision(
+  progress: DeliveryProgress, initial: DeliveryEstimate, alternative: RescueCandidate,
+): RescueReason | undefined {
+  if (progress.completed || progress.elapsedMilliseconds < MINIMUM_RESCUE_MILLISECONDS) return
+  const measured = alternative.evidence === 'service' || alternative.evidence === 'stale-service'
+  const overdue = progress.remainingBytes > 0 && progress.remaining.evidence === 'service' &&
+    progress.elapsedMilliseconds >= HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, INITIAL_BLOCK_MILLISECONDS)
+  // An idle stream can act on a confirmed forecast miss immediately.
+  // A busy one would trade useful parallel work for a duplicate.
+  const canRecoverEarly = overdue && measured && alternative.unfinishedBytes === 0
+  if (progress.elapsedMilliseconds < alternative.milliseconds && !canRecoverEarly) return
+  if (alternative.evidence === 'unknown') return bootstrapRescue(progress, initial, alternative)
 
   const cost = conservativeDeliveryMilliseconds(alternative)
-  const measured = alternative.evidence === 'service' || alternative.evidence === 'stale-service'
+  // Require a full delivery interval in savings. Charge uncertainty
+  // once against the forecast, not again against the savings margin.
+  const faster = progress.remaining.milliseconds > cost + alternative.milliseconds
   // Earlier work draining on the same lane only defers latency-based races.
   // Even an exhausted payload can still be missing its terminal frame.
-  if (progress.remainingBytes > 0 && (measured || progress.unansweredMilliseconds >= cost) &&
-      progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * cost) return 'faster-delivery'
+  if (progress.remainingBytes > 0 && (measured || progress.unansweredMilliseconds >= cost) && faster) return 'faster-delivery'
   const silence = progress.carrierRetired ? HEDGE_DELAY_FACTOR * cost : Math.max(initial.milliseconds, HEDGE_DELAY_FACTOR * cost)
   if (progress.silentMilliseconds >= silence) return 'no-progress'
 
   // A missed bootstrap alone is normal on narrow links. Require measured
   // slow progress with most of the wait still ahead before a blind trial.
-  if (!measured && progress.remaining.evidence === 'service' && progress.remainingBytes > 0 &&
-      progress.elapsedMilliseconds >= HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, INITIAL_BLOCK_MILLISECONDS, cost) &&
+  if (!measured && overdue && progress.elapsedMilliseconds >= HEDGE_DELAY_FACTOR * cost &&
       progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * progress.elapsedMilliseconds) return 'forecast-overdue'
 }

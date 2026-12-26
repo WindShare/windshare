@@ -273,7 +273,7 @@ func TestMeasuredRescueOutranksCheaperOverdueTrial(t *testing.T) {
 	if compareLaneDelivery(small, bulk, block, set.now()) >= 0 {
 		t.Fatal("fixture must rank the small response first for ordinary work")
 	}
-	if reason := lanescheduling.RescueDecision(primary.progressLocked(set.now()), primary.expected, small.receive.EstimateCompletion(block, set.now())); reason != lanescheduling.RescueForecastOverdue {
+	if reason := lanescheduling.RescueDecision(primary.progressLocked(set.now()), primary.expected, small.receive.RescueCandidate(block, set.now())); reason != lanescheduling.RescueForecastOverdue {
 		t.Fatalf("expected a fallback trial, got %q", reason)
 	}
 	descriptor, _ := benchmarkTransferData(t, block, 1)

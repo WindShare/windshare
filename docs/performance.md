@@ -127,10 +127,10 @@ fastest link alone. These budgets allow different routing decisions and exclude 
 
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
 queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
-paths for close estimates. A lone first fragment or a reply smaller than half the requested
-block can displace a measured stream only when its queue outlasts both paths' startup
-delays. For an incomplete reply, startup includes at least the observed wait for its
-first fragment. This also applies to probes. Overlapping replies grow credit
+paths for close estimates. With only a lone small reply, a bulk trial needs a measured
+queue long enough to cover stream startup and the trial's full reservation, including
+any observed wait for an incomplete reply's first fragment. A slower partial sample
+does not bypass this rule. This also applies to probes. Overlapping replies grow credit
 by at most the smaller payload. Only an ordered reply accounting for the entire
 interval's payload can price pending and new work against a measured stream or live prefix.
 Isolated replies end overlap credit without renewing spacing. The last timed pair
@@ -164,7 +164,9 @@ reader's concurrency and a 64 MiB output buffer budget. A separate 64 MiB block 
 shared results, request attempts, and idle cache. Cache borrows unreserved space; its retention limit
 can be reduced to zero without restricting transfers. Budget offers rotate between readers. A blocked
 output frontier can trigger one duplicate rescue. Up to two rescues may run concurrently.
-Stale throughput raises the required time savings without extending startup grace.
+After twice the initial forecast or bootstrap interval, whichever is longer, an idle
+measured lane can rescue a confirmed slowdown early. The expected savings must cover
+one full alternative delivery after discounting stale throughput.
 Traffic on the same lane defers latency-based first-receipt races without
 resetting the block's silence deadline. An overdue stream may try a response-only lane when
 its projected wait exceeds twice the elapsed time and no stronger rescue is available.

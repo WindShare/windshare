@@ -77,6 +77,10 @@ func TestIsolatedReplyEndsOverlapWithoutRenewingFrontierEvidence(t *testing.T) {
 	if fresh.Current <= EvidenceLifetime || fresh.Current >= fresh.Trial {
 		t.Fatalf("sample lifetime capped a fresh comparison: %+v", fresh)
 	}
+	if CompareFrontier(queued, later, block).Basis != ProtectMeasured {
+		t.Fatal("a queue shorter than the trial reservation should stay protected")
+	}
+	queued.RemainingBytes = block / 4
 	expired := CompareFrontier(queued, later, block)
 	if later.Evidence != DeliveryResponse || expired.Basis != "" {
 		t.Fatal("reply spacing must expire independently of the latest response")
@@ -148,7 +152,7 @@ func TestQueuedFirstReceiptRaceUsesLaneProgressWithoutHidingBlockSilence(t *test
 	initial := w.EstimateCompletion(block, now)
 	next := w.TryReserve(block, now)
 	defer next.Close()
-	alternative := DeliveryEstimate{Evidence: DeliveryResponse, Duration: InitialBlockTime}
+	alternative := RescueCandidate{DeliveryEstimate: DeliveryEstimate{Evidence: DeliveryResponse, Duration: InitialBlockTime}}
 	decide := func() RescueReason { return RescueDecision(next.Progress(now), initial, alternative) }
 
 	now = now.Add(InitialBlockTime)

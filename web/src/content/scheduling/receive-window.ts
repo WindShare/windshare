@@ -6,6 +6,10 @@ import {
   type DeliveryCost, type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 
+export interface RescueCandidate extends DeliveryEstimate {
+  readonly unfinishedBytes: number
+}
+
 export interface BlockReceiveAdmission {
   readonly waitedMilliseconds: number
   readonly unfinishedBytes: number
@@ -122,6 +126,11 @@ export class BlockReceiveWindow {
   }
 
   estimateCompletion(bytes: number): DeliveryEstimate { return estimateCompletion(this.load(), bytes) }
+  rescueCandidate(bytes: number): RescueCandidate {
+    const load = this.load()
+    return { ...estimateCompletion(load, bytes), unfinishedBytes: load.remainingBytes }
+  }
+
   estimateQueueMilliseconds(): number { return estimateQueueMilliseconds(this.load()) }
 
   #progress(response: IncomingResponse): DeliveryProgress {

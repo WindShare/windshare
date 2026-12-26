@@ -129,8 +129,8 @@ describe('delivery scenarios shared with native receivers', () => {
     const exactSize = BigInt(r.smallBytes * 1.5)
     const nearby = { ...descriptor, exactSize, geometry: new FileGeometry(exactSize, BigInt(r.blockBytes)) }
     expect(choose(direct, { ...work, demand: { ...work.demand, descriptor: nearby } })).toEqual([2, 'content'])
-    // The queue exceeds startup but still leaves receive credit. A timed
-    // comparison can justify waiting for it, a lone reply cannot.
+    // The queue outlasts startup but drains inside a speculative
+    // reservation. A timed pair can still establish a faster path.
     const withQueue = () => {
       const pending = direct.receive.tryAcquire(3 * scenarios.fragmentBytes)!
       expect(direct.receive.available).toBe(true)
@@ -138,7 +138,7 @@ describe('delivery scenarios shared with native receivers', () => {
       pending.close()
       return selected
     }
-    expect(withQueue()).toEqual([2, 'content'])
+    expect(withQueue()).toEqual([1, 'content'])
     for (const pair of r.pairs) {
       const first = relay.receive.tryAcquire(r.smallBytes)!
       const second = relay.receive.tryAcquire(r.smallBytes)!
@@ -243,7 +243,8 @@ describe('delivery scenarios shared with native receivers', () => {
     assert(fresh.basis === 'reply-spacing')
     expect(fresh.current).toBeGreaterThan(EVIDENCE_LIFETIME_MILLISECONDS)
     expect(fresh.current).toBeLessThan(fresh.trial)
-    expect(compareFrontier(queued, later, MIB)).toBeUndefined()
+    expect(compareFrontier(queued, later, MIB)?.basis).toBe('measured-queue')
+    expect(compareFrontier({ ...queued, remainingBytes: MIB / 4 }, later, MIB)).toBeUndefined()
   })
 
   it('requires a head start for an incomplete reply to displace a measured queue', () => {
@@ -265,7 +266,7 @@ describe('delivery scenarios shared with native receivers', () => {
       remainingBytes: MIB / 2, reservedMilliseconds: 0,
       sample: { kind: 'service', bytesPerSecond: MIB, firstReceiptMilliseconds: 0 },
     } as const
-    expect(compareFrontier(stream, load, MIB)?.basis).toBe('measured-startup')
+    expect(compareFrontier(stream, load, MIB)?.basis).toBe('measured-queue')
     expect(compareFrontier({ ...stream, remainingBytes: MIB }, load, MIB)).toBeUndefined()
   })
 
@@ -300,7 +301,7 @@ describe('delivery scenarios shared with native receivers', () => {
     const initial = window.estimateCompletion(MIB)
     const next = window.tryAcquire(MIB)!
     const decide = () => rescueDecision(next.progress(), initial,
-      { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS })
+      { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS, unfinishedBytes: 0 })
 
     now += INITIAL_BLOCK_MILLISECONDS; older.receive(MIB / 4)
     expect(decide()).toBeUndefined()
@@ -325,7 +326,7 @@ describe('delivery scenarios shared with native receivers', () => {
       const initial = slow.receive.estimateCompletion(r.requestBytes)
       const primary = slow.receive.tryAcquire(r.requestBytes)!
       expect(slow.receive.estimateQueueMilliseconds()).toBe(INITIAL_BLOCK_MILLISECONDS)
-      const decide = () => rescueDecision(primary.progress(), initial, fast.receive.estimateCompletion(r.requestBytes))
+      const decide = () => rescueDecision(primary.progress(), initial, fast.receive.rescueCandidate(r.requestBytes))
       now = r.slowMs + r.firstFragmentMs
       primary.receive(scenarios.fragmentBytes)
       expect(decide()).toBeUndefined()
@@ -484,9 +485,9 @@ describe('delivery evidence and allocation', () => {
     for (now = 200; now <= 650; now += 150) primary.receive(fragment)
     now = 700
     expect(orderedContentLanes([bulk, small], work)[0]).toBe(small)
-    expect(rescueDecision(primary.progress(), initial, small.receive.estimateCompletion(MIB))).toBe('forecast-overdue')
+    expect(rescueDecision(primary.progress(), initial, small.receive.rescueCandidate(MIB))).toBe('forecast-overdue')
     const choice = selectRescue([slow, small, bulk], work, item => item !== slow,
-      item => rescueDecision(primary.progress(), initial, item.receive.estimateCompletion(MIB)))
+      item => rescueDecision(primary.progress(), initial, item.receive.rescueCandidate(MIB)))
     expect(choice?.lane).toBe(bulk)
     expect(choice?.reason).toBe('faster-delivery')
     primary.close()

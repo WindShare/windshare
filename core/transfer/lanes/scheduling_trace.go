@@ -75,7 +75,7 @@ func recordRanking(fields diag.Fields, ranked Identity, comparison laneschedulin
 	if comparison.Basis != "" {
 		fields["frontier_basis"] = diag.Text(string(comparison.Basis))
 		fields["frontier_current_ms"] = diag.Millis(comparison.Current)
-		// Measured startup protects against a trial with no bulk estimate.
+		// A speculative reservation is not a measured bulk estimate.
 		if comparison.Basis != lanescheduling.ProtectMeasured {
 			fields["frontier_trial_ms"] = diag.Millis(comparison.Trial)
 		}

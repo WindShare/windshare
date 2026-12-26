@@ -80,8 +80,8 @@ func TestDeliveryScenarios(t *testing.T) {
 		if primaryLane(ordered, nearby, 0, now).lane != relay {
 			t.Error("measured throughput displaced a faster nearby reply")
 		}
-		// Three fragments still fit the receive window but take longer than
-		// startup. Only a timed comparison can justify adding to that queue.
+		// The queue outlasts startup but drains inside a speculative
+		// reservation. A timed pair can still establish a faster path.
 		withQueue := func() *laneState {
 			p := direct.receive.TryReserve(3*scenarios.FragmentBytes, now)
 			defer p.Close()
@@ -91,8 +91,8 @@ func TestDeliveryScenarios(t *testing.T) {
 			got, _ := selectLane(direct, WorkOrder{})
 			return got
 		}
-		if withQueue() != relay {
-			t.Error("a busy stream suppressed a trial on an unmeasured lane")
+		if withQueue() != direct {
+			t.Error("a lone small response displaced a briefly queued stream")
 		}
 		for _, pair := range r.Pairs {
 			first, second := relay.receive.TryReserve(r.SmallBytes, now), relay.receive.TryReserve(r.SmallBytes, now)
@@ -200,7 +200,7 @@ func TestDeliveryScenarios(t *testing.T) {
 		} {
 			now := start.Add(ms(step.at))
 			primary.Receive(scenarios.FragmentBytes, now)
-			alt := fast.receive.EstimateCompletion(r.RequestBytes, now)
+			alt := fast.receive.RescueCandidate(r.RequestBytes, now)
 			if got := lanescheduling.RescueDecision(primary.Progress(now), initial, alt); got != step.want {
 				t.Fatalf("after %d ms got %q, want %q", step.at, got, step.want)
 			}

@@ -122,7 +122,7 @@ func (s *Set) queueRescue(ctx context.Context, request Request, attempted map[Id
 		if s.contentSuspensions[candidate.identity.ID] != nil || !s.contentRoutePolicy.Allows(candidate.route) {
 			continue
 		}
-		if reason := lanescheduling.RescueDecision(progress, primary.expected, candidate.receive.EstimateCompletion(bytes, now)); reason != "" {
+		if reason := lanescheduling.RescueDecision(progress, primary.expected, candidate.receive.RescueCandidate(bytes, now)); reason != "" {
 			s.allocationSequence++
 			pending := &pendingAdmission{ctx: ctx, request: request, attempted: maps.Clone(attempted),
 				rescueOf: primary, resolved: make(chan struct{}), queuedAt: now, sequence: s.allocationSequence}
@@ -204,7 +204,7 @@ func (s *Set) allocateRescueLocked(pending *pendingAdmission, now time.Time) {
 	var best *laneState
 	var reason lanescheduling.RescueReason
 	for _, candidate := range ordered {
-		decision := lanescheduling.RescueDecision(progress, pending.rescueOf.expected, candidate.receive.EstimateCompletion(bytes, now))
+		decision := lanescheduling.RescueDecision(progress, pending.rescueOf.expected, candidate.receive.RescueCandidate(bytes, now))
 		if decision == "" {
 			continue
 		}

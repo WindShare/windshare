@@ -83,7 +83,7 @@ const trialRateHeadroom = 1.5
 type FrontierBasis string
 
 const (
-	ProtectMeasured FrontierBasis = "measured-startup"
+	ProtectMeasured FrontierBasis = "measured-queue"
 	CompareOverlap  FrontierBasis = "overlap"
 	CompareSpacing  FrontierBasis = "reply-spacing"
 	ComparePrefix   FrontierBasis = "live-prefix"
@@ -118,16 +118,17 @@ func CompareFrontier(stream, alternative DeliveryLoad, bytes uint64) FrontierCom
 	if pace > 0 {
 		return FrontierComparison{CompareSpacing, current, alternative.trialDuration(bytes, pace/trialRateHeadroom)}
 	}
-	// Live or partial delivery already has its own evidence in the ranking.
-	if alternative.partial.bytesPerSecond > 0 || alternative.prefixSecondsPerByte > 0 {
+	// A short tail can support a faster ranking. A slower tail must
+	// not give a lone reply more authority than no tail at all.
+	if alternative.prefixSecondsPerByte > 0 || alternative.partial.bytesPerSecond > stream.BytesPerSecond {
 		return FrontierComparison{}
 	}
 	queue := EstimateQueue(stream)
 	if alternative.overlap.bytes == 0 {
-		// A trial needs a head start. Expired small replies can make the
-		// smoothed delay shorter than the only first fragment we still have.
-		startup := max(alternative.FirstReceiptDelay, alternative.incompleteStartup)
-		if queue <= max(stream.FirstReceiptDelay, startup) {
+		// A small reply only proves latency. Give the trial a frontier
+		// only if its whole reservation fits before the stream drains.
+		trial := EstimateCompletion(alternative, bytes)
+		if queue <= max(stream.FirstReceiptDelay, alternative.incompleteStartup, trial.Duration) {
 			return FrontierComparison{Basis: ProtectMeasured, Current: current}
 		}
 		return FrontierComparison{}
@@ -154,30 +155,53 @@ const (
 	RescueForecastOverdue  RescueReason = "forecast-overdue"
 )
 
-func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEstimate) RescueReason {
-	// Expiry increases the savings required to duplicate work. It cannot
-	// restart the physical startup grace period while the primary trickles.
-	if progress.Completed || progress.Elapsed < max(MinimumRescueDelay, alternative.Duration) {
+type RescueCandidate struct {
+	DeliveryEstimate
+	UnfinishedBytes uint64
+}
+
+func (w *ReceiveWindow) RescueCandidate(bytes uint64, now time.Time) RescueCandidate {
+	load := w.Load(now)
+	return RescueCandidate{EstimateCompletion(load, bytes), load.RemainingBytes}
+}
+
+// Without a measurement only silence can justify a duplicate. A retired
+// carrier can no longer realize its original queue forecast.
+func bootstrapRescue(progress DeliveryProgress, initial, alternative DeliveryEstimate) RescueReason {
+	deadline := alternative.Duration
+	if !progress.CarrierRetired {
+		deadline = max(initial.Duration, deadline)
+	}
+	if progress.Silent >= HedgeDelayFactor*deadline {
+		return RescueBootstrapOverdue
+	}
+	return ""
+}
+
+func RescueDecision(progress DeliveryProgress, initial DeliveryEstimate, alternative RescueCandidate) RescueReason {
+	if progress.Completed || progress.Elapsed < MinimumRescueDelay {
+		return ""
+	}
+	measured := alternative.Evidence.HasService()
+	overdue := progress.RemainingBytes > 0 && progress.Remaining.Evidence == DeliveryService &&
+		progress.Elapsed >= HedgeDelayFactor*max(initial.Duration, InitialBlockTime)
+	// An idle stream can act on a confirmed forecast miss immediately.
+	// A busy one would trade useful parallel work for a duplicate.
+	canRecoverEarly := overdue && measured && alternative.UnfinishedBytes == 0
+	if progress.Elapsed < alternative.Duration && !canRecoverEarly {
 		return ""
 	}
 	if alternative.Evidence == DeliveryUnknown {
-		// A retired carrier can no longer realize its original queue forecast.
-		deadline := alternative.Duration
-		if !progress.CarrierRetired {
-			deadline = max(initial.Duration, deadline)
-		}
-		if progress.Silent >= HedgeDelayFactor*deadline {
-			return RescueBootstrapOverdue
-		}
-		return ""
+		return bootstrapRescue(progress, initial, alternative.DeliveryEstimate)
 	}
 
-	cost := ConservativeDuration(alternative)
-	measured := alternative.Evidence.HasService()
+	cost := ConservativeDuration(alternative.DeliveryEstimate)
+	// Require a full delivery interval in savings. Charge uncertainty
+	// once against the forecast, not again against the savings margin.
+	faster := progress.Remaining.Duration > cost+alternative.Duration
 	// Earlier work draining on the same lane only defers latency-based races.
 	// Even an exhausted payload can still be missing its terminal frame.
-	if progress.RemainingBytes > 0 && (measured || progress.UnansweredFor >= cost) &&
-		progress.Remaining.Duration > HedgeDelayFactor*cost {
+	if progress.RemainingBytes > 0 && (measured || progress.UnansweredFor >= cost) && faster {
 		return RescueFasterDelivery
 	}
 	silence := HedgeDelayFactor * cost
@@ -190,8 +214,7 @@ func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEsti
 
 	// A missed bootstrap alone is normal on narrow links. Require measured
 	// slow progress with most of the wait still ahead before a blind trial.
-	if !measured && progress.Remaining.Evidence == DeliveryService && progress.RemainingBytes > 0 &&
-		progress.Elapsed >= HedgeDelayFactor*max(initial.Duration, InitialBlockTime, cost) &&
+	if !measured && overdue && progress.Elapsed >= HedgeDelayFactor*cost &&
 		progress.Remaining.Duration > HedgeDelayFactor*progress.Elapsed {
 		return RescueForecastOverdue
 	}
