@@ -8,11 +8,19 @@ export interface DirectoryPickerWindow {
 // Timing alone cannot distinguish a host dismissal from a user's cancellation.
 export const IMMEDIATE_PICKER_ABORT_MS = 100
 
-const ANDROID_WEBVIEW = /\bAndroid\b.*(?:;\s*wv\b|\bVia\/)/i
+const ANDROID_WEBVIEW_UA = /\bAndroid\b.*(?:;\s*wv\b|\bVia\/)/i
+const ANDROID_WEBVIEW_BRAND = 'Android WebView'
 
-export function hasUnverifiedDirectoryPicker(userAgent = ''): boolean {
-  // Android WebView delegates folder selection to the host app, which often aborts without showing a dialog.
-  return ANDROID_WEBVIEW.test(userAgent)
+export interface DirectoryPickerNavigator {
+  readonly userAgent?: string
+  readonly userAgentData?: { readonly brands?: readonly { readonly brand: string }[] }
+}
+
+export function hasUnverifiedDirectoryPicker(browser?: DirectoryPickerNavigator): boolean {
+  // WebView delegates folder selection to its host, which can replace the UA with Chrome's.
+  // Either signal warrants a working alternative until the picker returns a handle.
+  return ANDROID_WEBVIEW_UA.test(browser?.userAgent ?? '') ||
+    browser?.userAgentData?.brands?.some(({ brand }) => brand === ANDROID_WEBVIEW_BRAND) === true
 }
 
 export type DirectoryPickerRejectionReason = 'abort' | 'immediate-abort' | 'unsupported' | 'other'

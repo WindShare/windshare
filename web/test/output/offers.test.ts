@@ -201,6 +201,19 @@ describe('artifact offer planning', () => {
     })
     expect(androidChromeWithPicker.directoryPicker).toBe('available')
 
+    // Via can claim the same UA as Chrome while its client hints identify the actual WebView.
+    for (const [brand, expected] of [['Android WebView', 'unverified'], ['Google Chrome', 'available']] as const) {
+      const caps = await probeBrowserOutputCapabilities({
+        ...baseWindow,
+        navigator: {
+          userAgent: androidChromeUa,
+          userAgentData: { brands: [{ brand: 'Chromium' }, { brand }] },
+        },
+        showDirectoryPicker,
+      })
+      expect(caps.directoryPicker).toBe(expected)
+    }
+
     const desktopWithPicker = await probeBrowserOutputCapabilities({
       ...baseWindow,
       navigator: { userAgent: desktopUa },

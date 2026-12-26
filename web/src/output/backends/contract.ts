@@ -14,7 +14,7 @@ import type { SettledTransferJobResult } from '../../transfer/job'
 import type { ReceiveStore } from '../store/database'
 import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type StoredTaskFileSummary, type TaskTargetRecord } from '../store/types'
 import { minimumTreeZipBytes, singleFileZipBytes } from '../zip/policy'
-import { hasUnverifiedDirectoryPicker, type DirectoryPickerWindow } from './directory-picker'
+import { hasUnverifiedDirectoryPicker, type DirectoryPickerNavigator, type DirectoryPickerWindow } from './directory-picker'
 import {
   browserHandoffProfile,
   singleFileArchive,
@@ -32,8 +32,7 @@ export const MISSING_COMMITTED_FILE_MESSAGE = 'Missing committed browser file'
 
 export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSupportRuntime, DirectoryPickerWindow {
   readonly indexedDB?: IDBFactory
-  readonly navigator?: {
-    readonly userAgent?: string
+  readonly navigator?: DirectoryPickerNavigator & {
     readonly locks?: LockManager
     readonly storage?: StorageManager
   }
@@ -110,7 +109,7 @@ function probeDirectoryPickerCapability(
   windowPort: BrowserOutputWindow,
 ): DirectoryPickerCapability {
   if (!indexedDb || typeof windowPort.showDirectoryPicker !== 'function') return 'unavailable'
-  return hasUnverifiedDirectoryPicker(windowPort.navigator?.userAgent) ? 'unverified' : 'available'
+  return hasUnverifiedDirectoryPicker(windowPort.navigator) ? 'unverified' : 'available'
 }
 
 export async function probeBrowserOutputCapabilities(
