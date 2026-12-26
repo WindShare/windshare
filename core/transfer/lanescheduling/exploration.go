@@ -119,14 +119,15 @@ func CompareFrontier(stream, alternative DeliveryLoad, bytes uint64) FrontierCom
 		return FrontierComparison{CompareSpacing, current, alternative.trialDuration(bytes, pace/trialRateHeadroom)}
 	}
 	// Live or partial delivery already has its own evidence in the ranking.
-	if alternative.partial.bytesPerSecond > 0 || alternative.prefixSecondsPerByte > 0 || alternative.Response.Bytes == 0 {
+	if alternative.partial.bytesPerSecond > 0 || alternative.prefixSecondsPerByte > 0 {
 		return FrontierComparison{}
 	}
 	queue := EstimateQueue(stream)
 	if alternative.overlap.bytes == 0 {
-		// Without a bulk rate, the only evidence for switching is a head
-		// start. The queue must delay the stream past the trial's first receipt.
-		if queue <= max(stream.FirstReceiptDelay, alternative.FirstReceiptDelay) {
+		// A trial needs a head start. Expired small replies can make the
+		// smoothed delay shorter than the only first fragment we still have.
+		startup := max(alternative.FirstReceiptDelay, alternative.incompleteStartup)
+		if queue <= max(stream.FirstReceiptDelay, startup) {
 			return FrontierComparison{Basis: ProtectMeasured, Current: current}
 		}
 		return FrontierComparison{}

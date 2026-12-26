@@ -210,6 +210,29 @@ describe('delivery scenarios shared with native receivers', () => {
     expect(compareFrontier(queued, later, MIB)).toBeUndefined()
   })
 
+  it('requires a head start for an incomplete reply to displace a measured queue', () => {
+    let now = 0
+    const startup = 500
+    const window = new BlockReceiveWindow(() => now)
+    const small = window.tryAcquire(4096)!
+    now += 40; small.complete(); small.close()
+    const trial = window.tryAcquire(MIB)!
+    now += startup; trial.receive(MIB / 16); trial.close('superseded')
+
+    // The small reply has expired but the interrupted transfer is still recent.
+    now += EVIDENCE_LIFETIME_MILLISECONDS - startup + 1
+    const load = window.load()
+    assert(load.sample.kind === 'response')
+    expect(load.sample.response).toBeUndefined()
+    expect(estimateForRanking(load, MIB).milliseconds).toBeLessThan(startup)
+    const stream = {
+      remainingBytes: MIB / 2, reservedMilliseconds: 0,
+      sample: { kind: 'service', bytesPerSecond: MIB, firstReceiptMilliseconds: 0 },
+    } as const
+    expect(compareFrontier(stream, load, MIB)?.basis).toBe('measured-startup')
+    expect(compareFrontier({ ...stream, remainingBytes: MIB }, load, MIB)).toBeUndefined()
+  })
+
   it('limits the prefix comparison to live progress against a timed pair', () => {
     let now = 0
     const window = new BlockReceiveWindow(() => now)

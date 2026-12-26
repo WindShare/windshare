@@ -12,6 +12,7 @@ type PartialService = Readonly<{ bytesPerSecond: number; firstReceiptMillisecond
 type ResponseEvidence = Readonly<{
   kind: 'response' | 'stale-response'
   response: ResponseSample | undefined
+  incompleteStartupMilliseconds?: number
   firstReceiptMilliseconds: number
   overlap: Readonly<{ baseMilliseconds: number; extraMilliseconds: number; bytes: number }> | undefined
   replyMillisecondsPerByte?: number

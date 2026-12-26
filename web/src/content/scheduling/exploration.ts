@@ -55,12 +55,13 @@ export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad,
   if (pace) return { basis: 'reply-spacing', current, trial: trialDuration(pace / TRIAL_RATE_HEADROOM) }
 
   // Live or partial delivery already has its own evidence in the ranking.
-  if (sample.partial || alternative.prefixMillisecondsPerByte || !sample.response) return
+  if (sample.partial || alternative.prefixMillisecondsPerByte) return
   const queue = estimateQueueMilliseconds(stream)
   if (!sample.overlap) {
-    // Without a bulk rate, the only evidence for switching is a head
-    // start. The queue must delay the stream past the trial's first receipt.
-    if (queue <= Math.max(stream.sample.firstReceiptMilliseconds, sample.firstReceiptMilliseconds)) {
+    // A trial needs a head start. Expired small replies can make the
+    // smoothed delay shorter than the only first fragment we still have.
+    const startup = Math.max(sample.firstReceiptMilliseconds, sample.incompleteStartupMilliseconds ?? 0)
+    if (queue <= Math.max(stream.sample.firstReceiptMilliseconds, startup)) {
       return { basis: 'measured-startup', current }
     }
     return

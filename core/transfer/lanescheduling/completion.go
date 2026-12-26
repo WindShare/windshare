@@ -53,6 +53,7 @@ type DeliveryLoad struct {
 	BytesPerSecond       float64
 	FirstReceiptDelay    time.Duration
 	Response             ResponseSample
+	incompleteStartup    time.Duration
 	overlap              responseOverlap
 	replySecondsPerByte  float64
 	prefixSecondsPerByte float64

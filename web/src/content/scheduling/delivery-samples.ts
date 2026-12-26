@@ -36,8 +36,12 @@ export class DeliverySamples {
       const overlap = !stale && this.#run && this.#latest && now - this.#latest.at <= this.#lifetime
         ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#latest.bytes } : undefined
       const pair = this.#frontierPair(now)
+      const response = this.#response(now)
       const sample = {
-        response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay, overlap,
+        response, firstReceiptMilliseconds: this.#recentDelay, overlap,
+        // Ordinary ranking keeps the smoothed delay. An incomplete reply
+        // also needs its observed startup for a frontier comparison.
+        ...(!response && this.#firstReceipt && { incompleteStartupMilliseconds: this.#firstReceipt.milliseconds }),
         ...(pair ? { replyMillisecondsPerByte: pair.millisecondsPerByte } : {}),
       }
       const tails = this.#tails

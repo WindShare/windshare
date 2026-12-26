@@ -83,6 +83,33 @@ func TestIsolatedReplyEndsOverlapWithoutRenewingFrontierEvidence(t *testing.T) {
 	}
 }
 
+func TestIncompleteReplyNeedsAHeadStartOnMeasuredQueue(t *testing.T) {
+	const block = 1 << 20
+	const startup = 500 * time.Millisecond
+	var w ReceiveWindow
+	start := time.Unix(1, 0)
+	small := w.TryReserve(4096, start)
+	now := start.Add(40 * time.Millisecond)
+	small.Settle(SampleCompleted, now)
+	trial := w.TryReserve(block, now)
+	trial.Receive(block/16, now.Add(startup))
+	trial.Settle(SampleSuperseded, now.Add(startup))
+
+	// The small reply has expired but the interrupted transfer is still recent.
+	load := w.Load(now.Add(EvidenceLifetime + time.Millisecond))
+	if load.Evidence != DeliveryResponse || load.Response.Bytes != 0 || EstimateForRanking(load, block).Duration >= startup {
+		t.Fatalf("expected a cheaper ordinary ranking without a complete reply: %+v", load)
+	}
+	stream := DeliveryLoad{Evidence: DeliveryService, BytesPerSecond: block, RemainingBytes: block / 2}
+	if CompareFrontier(stream, load, block).Basis != ProtectMeasured {
+		t.Fatal("the queue drains before the alternative can get a head start")
+	}
+	stream.RemainingBytes = block
+	if CompareFrontier(stream, load, block).Basis != "" {
+		t.Fatal("a longer queue should leave the trial eligible")
+	}
+}
+
 func TestFrontierPrefixRequiresLiveTimedProgress(t *testing.T) {
 	const block = 1 << 20
 	now := time.Unix(1, 0)

@@ -89,6 +89,10 @@ func (s *deliverySamples) load(now time.Time) DeliveryLoad {
 		load.Response = s.largest.ResponseSample
 	case s.latest.at.Equal(s.lastReceipt) || now.Sub(s.latest.at) <= s.lifetime():
 		load.Response = s.latest.ResponseSample
+	default:
+		// Keep the observed startup of an incomplete reply separate from
+		// the smoothed delay used for reservations and ordinary ranking.
+		load.incompleteStartup = s.firstReceipt.Duration
 	}
 	if load.Evidence == DeliveryResponse && s.tails.bytes > 0 && now.Sub(s.tails.since) <= s.lifetime() {
 		load.partial = partialService{
