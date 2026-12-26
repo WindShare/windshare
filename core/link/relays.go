@@ -10,33 +10,30 @@ import (
 )
 
 const (
+	relayParam        = "r"
 	nodeParam         = "n"
+	originRelayHint   = "."
 	MaximumRelayHints = 8
 )
 
-// Relay selection belongs to the capability URL, so copying it into another
-// frontend cannot redirect an implicit relay to that frontend's deployment.
-func resolveRelays(page *url.URL, query url.Values) []string {
-	if relays, explicit := query[relayParam]; explicit {
-		for i, relay := range relays {
-			if !strings.Contains(relay, "://") {
-				relays[i] = "https://" + relay
-			}
-		}
-		return relays
-	}
-	if _, aliases := query[nodeParam]; aliases {
-		return nil
-	}
-	return []string{urlOrigin(page)}
-}
-
 func parseRelayHints(page *url.URL, query url.Values) ([]string, []string, error) {
-	aliases := query[nodeParam]
-	if err := validateHints(query[relayParam], aliases); err != nil {
+	relays, aliases := query[relayParam], query[nodeParam]
+	if err := validateHints(relays, aliases); err != nil {
 		return nil, nil, err
 	}
-	return resolveRelays(page, query), aliases, nil
+	// A pasted link keeps its own origin even when opened in a different frontend.
+	if len(relays) == 0 && len(aliases) == 0 {
+		relays = []string{originRelayHint}
+	}
+	for i, hint := range relays {
+		switch {
+		case hint == originRelayHint:
+			relays[i] = urlOrigin(page)
+		case !strings.Contains(hint, "://"):
+			relays[i] = "https://" + hint
+		}
+	}
+	return relays, aliases, nil
 }
 
 func validateHints(relays, aliases []string) error {
@@ -60,58 +57,43 @@ func relayHints(page *url.URL, capability Link) (url.Values, error) {
 	if err := validateHints(capability.Relays, capability.NodeAliases); err != nil {
 		return nil, err
 	}
-	relays := capability.Relays
-	if len(capability.NodeAliases) == 0 {
-		relays = explicitRelays(page, relays)
-	}
 	query := url.Values{}
 	for _, alias := range capability.NodeAliases {
 		query.Add(nodeParam, alias)
 	}
-	for _, relay := range relays {
-		address, err := url.Parse(relay)
-		if err == nil && address.Scheme == "https" && address.Host != "" && address.User == nil &&
-			address.RawQuery == "" && !address.ForceQuery && address.Fragment == "" && (address.Path == "" || address.Path == "/") {
-			relay = address.Host
+	pageOrigin := urlOrigin(page)
+	for _, relay := range capability.Relays {
+		hint := encodeRelayHint(relay, pageOrigin)
+		if hint == originRelayHint && len(capability.Relays) == 1 && len(capability.NodeAliases) == 0 {
+			continue
 		}
-		query.Add(relayParam, relay)
+		query.Add(relayParam, hint)
 	}
 	return query, nil
 }
 
-func explicitRelays(page *url.URL, relays []string) []string {
-	if len(relays) != 1 {
-		return relays
-	}
-	relay, err := url.Parse(relays[0])
-	if err != nil || relay.Host == "" || relay.User != nil ||
-		relay.RawQuery != "" || relay.ForceQuery || strings.ContainsRune(relays[0], '#') ||
+func encodeRelayHint(raw, pageOrigin string) string {
+	// A path or query can select a different service on the same origin.
+	relay, err := url.Parse(raw)
+	if err != nil || relay.Host == "" || relay.Host == originRelayHint || relay.User != nil ||
+		relay.RawQuery != "" || relay.ForceQuery || strings.ContainsRune(raw, '#') ||
 		(relay.EscapedPath() != "" && relay.EscapedPath() != "/") {
-		return relays
+		return raw
 	}
+	scheme := relay.Scheme
 	switch relay.Scheme {
 	case "ws":
 		relay.Scheme = "http"
 	case "wss":
 		relay.Scheme = "https"
-	case "http", "https":
-	default:
-		return relays
 	}
-	relayOrigin, err := urlhost.Origin(relay)
-	if err != nil {
-		return relays
+	if origin, err := urlhost.Origin(relay); err == nil && origin == pageOrigin {
+		return originRelayHint
 	}
-	pageOrigin, err := urlhost.Origin(page)
-	if err != nil {
-		return relays
+	if scheme == "https" {
+		return relay.Host
 	}
-	// Only the root endpoint is implicit. Paths and query credentials can select
-	// a different service even when its host and port match the frontend.
-	if relayOrigin == pageOrigin {
-		return nil
-	}
-	return relays
+	return raw
 }
 
 func urlOrigin(u *url.URL) string {

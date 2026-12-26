@@ -24,6 +24,7 @@ func capabilityLinkCases(t *testing.T, f *fixture) []any {
 		{"relay-subpath", "https://share.example/app", []string{"wss://share.example/app"}},
 		{"relay-query", "https://share.example", []string{"wss://share.example?token=abc"}},
 		{"multiple-relays", "https://share.example", []string{"wss://share.example", "wss://relay.example"}},
+		{"origin-after-remote", "http://localhost:8484/app", []string{"https://relay.example", "ws://localhost:8484"}},
 	} {
 		capability, err := link.NewSenderAuthenticated(f.readSecret, f.edPublic, test.relays)
 		if err != nil {
@@ -63,6 +64,7 @@ func copiedCapabilityLinkCases(t *testing.T, f *fixture) []any {
 		{"c0-control-boundaries", "\x00" + full + "\x1f"},
 		{"wrapped-route", bare[:len(bare)-4] + "\r\n" + bare[len(bare)-4:] + "#" + key},
 		{"wrapped-key", bare + "#" + key[:22] + "\n" + key[22:]},
+		{"origin-with-alias", bare + "?n=jp1&r=%2E#" + key},
 		{"single-dot-segment", bare + "/.#" + key},
 		{"encoded-single-dot-segment", bare + "/%2E/#" + key},
 		{"double-dot-segment", bare + "/x/.%2e#" + key},

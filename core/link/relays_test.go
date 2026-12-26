@@ -97,20 +97,54 @@ func TestImplicitRelayUsesOnlyTheCapabilityOrigin(t *testing.T) {
 	}
 }
 
-func TestExplicitRelayHintsAreNeverPartiallyElided(t *testing.T) {
-	for _, relays := range [][]string{
-		{"wss://relay.example", "wss://other.example"},
-		{"wss://other.example", "wss://relay.example"},
+func TestOriginHintPreservesRelayOrderAndSelection(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		front  string
+		relays []string
+		hints  []string
+		want   []string
+	}{
+		{
+			"first", "https://SHARE.example:443/app",
+			[]string{"wss://share.example/", "https://other.example"},
+			[]string{".", "other.example"},
+			[]string{"https://share.example", "https://other.example"},
+		},
+		{
+			"last", "http://localhost:8484/app",
+			[]string{"https://other.example", "ws://localhost:8484"},
+			[]string{"other.example", "."},
+			[]string{"https://other.example", "http://localhost:8484"},
+		},
+		{
+			"distinct services", "https://share.example",
+			[]string{"https://share.example/a", "https://share.example?token=abc", "https://share.example:8443"},
+			[]string{"https://share.example/a", "https://share.example?token=abc", "share.example:8443"},
+			[]string{"https://share.example/a", "https://share.example?token=abc", "https://share.example:8443"},
+		},
 	} {
-		capability := newLink(relays...)
-		full, err := capability.URL("https://relay.example")
-		if err != nil {
-			t.Fatal(err)
-		}
-		parsed, err := link.Parse(full)
-		if err != nil || !slices.Equal(parsed.Relays, relays) {
-			t.Fatalf("explicit relay list changed: got=%v want=%v error=%v", parsed.Relays, relays, err)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			capability := newLink(test.relays...)
+			bare, key, err := capability.SplitURL(test.front)
+			if err != nil {
+				t.Fatal(err)
+			}
+			page, err := url.Parse(bare)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := page.Query()["r"]; !slices.Equal(got, test.hints) {
+				t.Fatalf("relay hints = %v, want %v", got, test.hints)
+			}
+			merged, err := link.Merge(bare, key)
+			if err != nil || !slices.Equal(merged.Relays, test.want) {
+				t.Fatalf("merged relays = %v, want %v, error=%v", merged.Relays, test.want, err)
+			}
+			if !slices.Equal(capability.Relays, test.relays) {
+				t.Fatal("generating a link changed the relays for an alternate frontend")
+			}
+		})
 	}
 }
 

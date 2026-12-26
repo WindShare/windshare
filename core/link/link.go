@@ -35,9 +35,6 @@ const (
 	shareIDDomain   = "windshare/v2 share-id\x00"
 )
 
-// relayParam 是中转提示的查询参数名(?r=,非秘密;自始按多值列表解析,§6.3)。
-const relayParam = "r"
-
 var strictRawURLEncoding = base64.RawURLEncoding.Strict()
 
 var (
@@ -67,7 +64,7 @@ type Link struct {
 	ReadSecret  []byte   // 16B;链接中唯一秘密
 	PKHash      []byte   // suite 0x02 only: first16(SHA-256(sender-key-domain || sender public key))
 	ShareID     string   // suite-specific base64url relay route; never an encryption input
-	Relays      []string // Ordered relay bases; Parse and Merge resolve omitted hints from the link origin.
+	Relays      []string // Ordered relay bases with origin shorthand expanded by Parse and Merge.
 	NodeAliases []string // Directory names are resolved by the application, never by the parser.
 }
 

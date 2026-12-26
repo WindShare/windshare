@@ -24,6 +24,8 @@ export {
 }
 
 const TEXT_ENCODER = new TextEncoder()
+const ORIGIN_RELAY_HINT = '.'
+const MAX_RELAY_HINTS = 8
 const SENDER_KEY_DOMAIN = TEXT_ENCODER.encode('windshare/v2 sender-key\0')
 const SHARE_ID_DOMAIN = TEXT_ENCODER.encode('windshare/v2 share-id\0')
 
@@ -36,7 +38,7 @@ export interface Suite02CapabilityKey {
 }
 
 export interface Suite02CapabilityLink extends Suite02CapabilityKey {
-  /** Ordered relay bases, including the link origin when no hints are present. */
+  /** Ordered relay bases with origin shorthand expanded. */
   readonly relays: readonly string[]
   readonly nodeAliases: readonly string[]
 }
@@ -129,19 +131,22 @@ export async function encodeSuite02CapabilityKey(
 
 // Resolve against the capability's URL before UI code can substitute its own
 // page origin. A separately entered key uses the page that supplies its route.
-export function capabilityRelays(url: URL): readonly string[] {
+export function parseRelayHints(url: URL): Pick<Suite02CapabilityLink, 'relays' | 'nodeAliases'> {
   const hints = url.searchParams.getAll('r')
-  capabilityNodeAliases(url)
-  if (hints.length > 0) return Object.freeze(hints.map(hint => hint.includes('://') ? hint : `https://${hint}`))
-  return Object.freeze(url.searchParams.has('n') ? [] : [url.origin])
-}
-
-export function capabilityNodeAliases(url: URL): readonly string[] {
-  const aliases = url.searchParams.getAll('n'), relays = url.searchParams.getAll('r')
-  if (aliases.length + relays.length > 8 || aliases.some(alias => !validNodeAlias(alias)) || new Set(aliases).size !== aliases.length || relays.includes('')) {
+  const nodeAliases = url.searchParams.getAll('n')
+  const count = hints.length + nodeAliases.length
+  if (
+    count > MAX_RELAY_HINTS || hints.includes('') ||
+    nodeAliases.some(alias => !validNodeAlias(alias)) || new Set(nodeAliases).size !== nodeAliases.length
+  ) {
     throw new CryptoError('malformed-link', 'Invalid relay hints')
   }
-  return Object.freeze(aliases)
+  if (count === 0) hints.push(ORIGIN_RELAY_HINT)
+  const relays = hints.map(hint => {
+    if (hint === ORIGIN_RELAY_HINT) return url.origin
+    return hint.includes('://') ? hint : `https://${hint}`
+  })
+  return { relays: Object.freeze(relays), nodeAliases: Object.freeze(nodeAliases) }
 }
 
 function resolveBareKeyPathname(pathname: string, shareId: string): string {
@@ -224,7 +229,6 @@ export async function parseSuite02CapabilityLink(
   }
   return Object.freeze({
     ...capability,
-    relays: capabilityRelays(url),
-    nodeAliases: capabilityNodeAliases(url),
+    ...parseRelayHints(url),
   })
 }

@@ -31,6 +31,14 @@
         },
         {
           "accepted": true,
+          "name": "origin-with-alias",
+          "relays": [
+            "https://share.example"
+          ],
+          "url": "https://share.example/app/tVW-68OSeLBZTpU-?n=jp1\u0026r=%2E#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
+        },
+        {
+          "accepted": true,
           "name": "single-dot-segment",
           "relays": [
             "https://share.example"
@@ -152,10 +160,18 @@
         {
           "name": "multiple-relays",
           "relays": [
-            "wss://share.example",
+            "https://share.example",
             "wss://relay.example"
           ],
-          "url": "https://share.example/tVW-68OSeLBZTpU-?r=wss%3A%2F%2Fshare.example\u0026r=wss%3A%2F%2Frelay.example#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
+          "url": "https://share.example/tVW-68OSeLBZTpU-?r=.\u0026r=wss%3A%2F%2Frelay.example#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
+        },
+        {
+          "name": "origin-after-remote",
+          "relays": [
+            "https://relay.example",
+            "http://localhost:8484"
+          ],
+          "url": "http://localhost:8484/app/tVW-68OSeLBZTpU-?r=relay.example\u0026r=.#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         }
       ],
       "name": "suite-02-link-and-keys",

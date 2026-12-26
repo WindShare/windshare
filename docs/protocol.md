@@ -46,13 +46,15 @@ Active shares have no time limit. A disconnected sender has 60 seconds to resume
 ## Capability link
 
 ```text
-https://<frontend>/<shareId>[?r=<relay-base>]#<fragment>
+https://<frontend>/<shareId>[?<relay-hints>]#<fragment>
 fragment = base64url(suite 0x02 || readSecret[16] || pkHash[16])
 ```
 
 - `pkHash` hashes the sender's Ed25519 public key; `shareId` is derived from `pkHash` and names the relay route.
 - `readSecret` is the only secret. The descriptor key and session admission key are derived from it per purpose.
-- `?r=` lists relay base URLs; without it, the link's origin is the relay. Browsers do not send the fragment in HTTP requests.
+- Use up to eight `r=<relay-base>` or `n=<node-alias>` hints. A bare host implies HTTPS. With no hints, the link's origin is the sole relay.
+- `r=.` selects the link's origin at that position in the relay list, as in `?r=.&r=relay.example`. Keep relay paths and queries explicit.
+- Browsers omit the fragment from HTTP requests.
 
 ## Content model
 

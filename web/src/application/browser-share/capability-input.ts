@@ -1,9 +1,8 @@
 import { encodeBase64Url } from '../../crypto/bytes'
 import { sha256 } from '../../crypto/digest'
 import {
-  capabilityRelays,
-  capabilityNodeAliases,
   decodeSuite02CapabilityKey,
+  parseRelayHints,
   parseSuite02CapabilityLink,
   type Suite02CapabilityLink,
 } from '../../crypto/suite02-link'
@@ -19,8 +18,7 @@ export async function capabilityFromInput(input: string, pageUrl: string): Promi
   try {
     return Object.freeze({
       ...capability,
-      relays: capabilityRelays(new URL(pageUrl)),
-      nodeAliases: capabilityNodeAliases(new URL(pageUrl)),
+      ...parseRelayHints(new URL(pageUrl)),
     })
   } catch (error) {
     capability.readSecret.fill(0)
