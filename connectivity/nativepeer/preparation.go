@@ -222,7 +222,7 @@ func (p *PreparedAttempt) Start(ctx context.Context) (*pionpeer.Connection, erro
 // attempt was queued. Only spend ordinary headroom if it is still needed.
 func (p *PreparedAttempt) activateSocketsLocked() (*socketauthority.Lease, error) {
 	standby := p.native.addresses.sockets.HostOnly
-	if p.path.lease != nil && p.native.hasDirectLocked(p.key.session, p.path) {
+	if p.path.lease != nil && p.native.hasOtherDirectLocked(p.key) {
 		return p.permit.sockets.ActivateWithRecovery(standby, socketauthority.SpareCapacity)
 	}
 	return p.permit.sockets.Activate(standby)

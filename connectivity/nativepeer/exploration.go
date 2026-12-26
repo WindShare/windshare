@@ -25,9 +25,11 @@ func (path *pathResources) connected() bool {
 	return path.directClaim != nil && path.lease.ActiveClaim() == path.directClaim
 }
 
-func (n *NativePeerConnectivity) hasDirectLocked(session [16]byte, except *pathResources) bool {
+// A predecessor can still own ICE after the receiver loses the path.
+// Only a different path can keep the session connected during replacement.
+func (n *NativePeerConnectivity) hasOtherDirectLocked(subject pathKey) bool {
 	for key, path := range n.paths {
-		if key.session == session && path != except && path.connected() {
+		if key.session == subject.session && key.path != subject.path && path.connected() {
 			return true
 		}
 	}
@@ -64,7 +66,7 @@ func (p *PreparedAttempt) reclaimSpare(ctx context.Context, w *admissionWaiter, 
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed || n.yielding || p.ctx.Err() != nil || n.paths[p.key] != p.path ||
-		p.generation != n.generation || n.hasDirectLocked(p.key.session, nil) {
+		p.generation != n.generation || n.hasOtherDirectLocked(p.key) {
 		return
 	}
 	key, spare := n.sparePathLocked(p.path)
@@ -105,7 +107,7 @@ func (n *NativePeerConnectivity) sparePathLocked(requester *pathResources) (path
 		if !path.connected() {
 			return key, path
 		}
-		if spare == nil && n.hasDirectLocked(key.session, path) {
+		if spare == nil && n.hasOtherDirectLocked(key) {
 			candidate, spare = key, path
 		}
 	}

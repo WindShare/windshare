@@ -53,7 +53,7 @@ func TestYieldSkipsTheLastDirectPathEvenWhenItStartedAsExploration(t *testing.T)
 	}
 	defer replacement.Close()
 	n.mu.Lock()
-	covered := n.hasDirectLocked(retry.ProtocolSessionID, n.paths[pathKey{retry.ProtocolSessionID, v2signal.PeerPathID{2}}])
+	covered := n.hasOtherDirectLocked(pathKey{retry.ProtocolSessionID, v2signal.PeerPathID{2}})
 	n.mu.Unlock()
 	if covered {
 		t.Fatal("the new ICE claim inherited its predecessor's admission")
@@ -66,6 +66,31 @@ func TestYieldSkipsTheLastDirectPathEvenWhenItStartedAsExploration(t *testing.T)
 	if sole.ConnectionState() == pion.PeerConnectionStateClosed || base.ConnectionState() == pion.PeerConnectionStateClosed ||
 		extra.ConnectionState() != pion.PeerConnectionStateClosed {
 		t.Fatalf("sole=%v base=%v extra=%v", sole.ConnectionState(), base.ConnectionState(), extra.ConnectionState())
+	}
+}
+
+func TestSamePathRecoveryReclaimsSpareWhilePreviousProviderStillOpen(t *testing.T) {
+	_, _, makeNative := newAdmissionFixture(t, 0)
+	n := makeNative()
+	n.config.Sockets = testSocketAuthority(t, 3)
+	base := startAdmittedPath(t, n, 2, 1, v2signal.InitialConnectivity)
+	extra := startAdmittedPath(t, n, 2, 2, v2signal.ThroughputExploration)
+	previous := startAdmittedPath(t, n, 1, 1, v2signal.InitialConnectivity)
+
+	// The receiver can lose its only direct path before the sender releases ICE.
+	retry := request(2)
+	retry.Binding.PeerPathID = v2signal.PeerPathID{1}
+	retry.Binding.Purpose = v2signal.Recovery
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	replacement, err := n.NewPeerConnection(ctx, retry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	if previous.ConnectionState() == pion.PeerConnectionStateClosed || base.ConnectionState() == pion.PeerConnectionStateClosed ||
+		extra.ConnectionState() != pion.PeerConnectionStateClosed {
+		t.Fatalf("previous=%v base=%v extra=%v", previous.ConnectionState(), base.ConnectionState(), extra.ConnectionState())
 	}
 }
 
