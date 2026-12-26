@@ -30,7 +30,7 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	default:
 		return nil, fmt.Errorf("%w: UPnP %s HTTP %d", r.ErrUnavailable, action, status)
 	}
-	data, err := readSOAPBody(response.Body)
+	data, err := readXMLBody(response.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -67,12 +67,6 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 
 func allowsEmptySOAPSuccess(action string) bool {
 	return action == "DeletePortMapping" || action == "DeletePinhole"
-}
-
-// Some IGDs omit namespaces. An explicit conflicting namespace or a second
-// payload makes a response ambiguous and must never authorize another write.
-func matchesNamespace(name xml.Name, want string) bool {
-	return name.Space == "" || name.Space == want
 }
 
 // Some IGDs omit the trailing slash on the SOAP 1.1 envelope namespace.
@@ -119,17 +113,6 @@ type soapMessage struct {
 	payload        xml.Name
 	fields         map[string]string
 	action         string
-}
-
-func readSOAPBody(reader io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, maxXMLBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxXMLBytes {
-		return nil, r.ErrInvalidResponse
-	}
-	return data, nil
 }
 
 func parseSOAPResponse(data []byte, action string) (soapMessage, error) {

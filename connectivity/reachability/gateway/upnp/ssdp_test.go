@@ -217,6 +217,51 @@ func TestSSDPDescriptionTransportErrorOmitsURL(t *testing.T) {
 	}
 }
 
+func TestSSDPDescriptionDecisions(t *testing.T) {
+	const duplicateBase = "<URLBase>http://192.168.1.1:5431/?private</URLBase><URLBase/>"
+	for _, tc := range []struct {
+		name   string
+		body   string
+		want   error
+		events []string
+	}{
+		{"no WAN despite ambiguous base", duplicateBase + serviceXML("unsupported", "<metadata/>"), errDiscoveryEmpty, nil},
+		{"no valid WAN", serviceXML(WANIPv1, ""), r.ErrInvalidResponse, []string{"upnp-services-skipped"}},
+		{"only unrelated family valid", serviceXML(WANIPv1, "") + serviceXML(WANIPv6Firewall, "/v6"), r.ErrInvalidResponse,
+			[]string{"upnp-services-skipped"}},
+		{"usable sibling", duplicateBase + serviceXML(WANIPv1, "/ctl") + serviceXML(WANPPP, "%private"), nil,
+			[]string{"upnp-urlbase-fallback", "upnp-services-skipped"}},
+		{"valid base", "<URLBase>http://192.168.1.1:5431/</URLBase>" + serviceXML(WANIPv1, "/ctl"), nil,
+			[]string{"upnp-urlbase-selected"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				route := testUPnPRoute()
+				socket := &ssdpFixture{replies: []ssdpReply{{source: "192.168.1.1:1900", location: testDescriptionLocation}}}
+				var events []string
+				err := searchSSDP(t.Context(), socket, route, func(*http.Request) (*http.Response, error) {
+					body := io.NopCloser(strings.NewReader("<root>" + tc.body + "</root>"))
+					return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+				}, func(services []Service) bool {
+					if len(services) != 1 || services[0].Type != WANIPv1 {
+						t.Fatalf("unexpected publication: %+v", services)
+					}
+					return true
+				}, func(e r.Event) {
+					events = append(events, e.Kind)
+					if e.Endpoint.Generation != route.generation || e.Endpoint.Egress != route.egress || e.GatewayID != route.gateway.String() ||
+						(e.Error != nil && strings.Contains(e.Error.Error(), "private")) {
+						t.Errorf("unexpected route diagnostic: %+v", e)
+					}
+				})
+				if !errors.Is(err, tc.want) || !slices.Equal(events, tc.events) {
+					t.Fatalf("discovery = %v, %v, want %v, %v", err, events, tc.want, tc.events)
+				}
+			})
+		})
+	}
+}
+
 func TestSSDPDiscoveryBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

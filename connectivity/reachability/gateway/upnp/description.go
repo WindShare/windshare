@@ -1,193 +1,106 @@
 package upnp
 
 import (
-	"bytes"
-	"encoding/xml"
-	"errors"
 	"io"
 	"net/netip"
 	"net/url"
-	"strings"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
 const maxServices = 8
 
+// A control reference only acquires a gateway and an absolute URL after
+// the complete document has established whether URLBase can be used.
+type deviceDescription struct {
+	base     descriptionField
+	services []serviceDeclaration
+}
+
+type serviceDeclaration struct {
+	kind, control descriptionField
+}
+
+type resolvedDescription struct {
+	services []Service
+	base     baseDecision
+	rejected int
+}
+
+type baseDecision uint8
+
+const (
+	baseAbsent baseDecision = iota
+	baseSelected
+	baseEmpty
+	baseMalformed
+	baseRejected
+)
+
 func ParseDescription(reader io.Reader, location string, gateway netip.Addr, egress string) ([]Service, error) {
-	body, err := io.ReadAll(io.LimitReader(reader, maxXMLBytes+1))
+	result, err := resolveDescription(reader, location, gateway, egress)
 	if err != nil {
 		return nil, err
 	}
-	if len(body) > maxXMLBytes {
-		return nil, r.ErrInvalidResponse
-	}
-	base, ok := parseControlURL(location, gateway)
+	return result.services, nil
+}
+
+func resolveDescription(reader io.Reader, location string, gateway netip.Addr, egress string) (resolvedDescription, error) {
+	fallback, ok := parseControlURL(location, gateway)
 	if !ok {
-		return nil, r.ErrInvalidResponse
+		return resolvedDescription{}, r.ErrInvalidResponse
 	}
-	parser := descriptionParser{base: base, gateway: gateway, egress: egress}
-	decoder := xml.NewDecoder(bytes.NewReader(body))
-	for {
-		token, err := decoder.Token()
-		if errors.Is(err, io.EOF) {
-			return parser.resolveServices()
-		}
-		if err != nil {
-			return nil, r.ErrInvalidResponse
-		}
-		if err := parser.consume(token); err != nil {
-			return nil, err
-		}
+	body, err := readXMLBody(reader)
+	if err != nil {
+		return resolvedDescription{}, err
 	}
+	doc, err := decodeDescription(body)
+	if err != nil || len(doc.services) == 0 {
+		return resolvedDescription{}, err
+	}
+	base, decision := doc.controlBase(fallback, gateway)
+	result := resolvedDescription{base: decision, services: make([]Service, 0, len(doc.services))}
+	for _, declaration := range doc.services {
+		endpoint, ok := declaration.endpoint(base, gateway)
+		if !ok {
+			result.rejected++
+			continue
+		}
+		result.services = append(result.services, Service{
+			Type: declaration.kind.value, URL: endpoint, Gateway: gateway, Egress: egress,
+		})
+	}
+	// Only a clean absence of supported services permits the SSDP cooldown.
+	// One broken WAN must not suppress a working sibling on the same IGD.
+	if len(result.services) == 0 {
+		return result, r.ErrInvalidResponse
+	}
+	return result, nil
 }
 
-// The token state keeps the size/depth limits, optional UPnP 1.0 <URLBase>,
-// and service boundaries under one owner; URL resolution happens once the
-// complete document has been parsed so <URLBase> applies regardless of child
-// order inside <root>.
-type descriptionParser struct {
-	base         *url.URL
-	gateway      netip.Addr
-	egress       string
-	depth        int
-	rootName     string
-	hasURLBase   bool
-	inURLBase    bool
-	urlBase      string
-	inService    bool
-	serviceDepth int
-	field        string
-	service      Service
-	services     []Service
-}
-
-func (p *descriptionParser) consume(token xml.Token) error {
-	switch value := token.(type) {
-	case xml.StartElement:
-		return p.startElement(value.Name.Local)
-	case xml.CharData:
-		p.charData(string(value))
-		return nil
-	case xml.EndElement:
-		return p.endElement()
-	case xml.Directive:
-		return r.ErrInvalidResponse
-	default:
-		return nil
-	}
-}
-
-func (p *descriptionParser) startElement(name string) error {
-	p.depth++
-	if p.depth > maxXMLDepth || p.inURLBase {
-		return r.ErrInvalidResponse
-	}
-	if p.depth == 1 {
-		p.rootName = name
-	}
-	if p.depth == 2 && p.rootName == "root" && name == "URLBase" {
-		if p.hasURLBase {
-			return r.ErrInvalidResponse
-		}
-		p.hasURLBase = true
-		p.inURLBase = true
-		return nil
-	}
-	if name == "service" {
-		if p.inService {
-			return r.ErrInvalidResponse
-		}
-		p.inService = true
-		p.serviceDepth = p.depth
-		p.field = ""
-		p.service = Service{Gateway: p.gateway, Egress: p.egress}
-		return nil
-	}
-	if !p.inService {
-		return nil
-	}
-	if p.depth == p.serviceDepth+1 {
-		p.field = name
-		return nil
-	}
-	if p.field == "serviceType" || p.field == "controlURL" {
-		return r.ErrInvalidResponse
-	}
-	return nil
-}
-
-func (p *descriptionParser) charData(text string) {
-	if p.inURLBase {
-		p.urlBase += text
-		return
-	}
-	if !p.inService || p.depth != p.serviceDepth+1 {
-		return
-	}
-	switch p.field {
-	case "serviceType":
-		p.service.Type += text
-	case "controlURL":
-		p.service.URL += text
-	}
-}
-
-func (p *descriptionParser) endElement() error {
-	defer func() { p.depth-- }()
+func (d *deviceDescription) controlBase(location *url.URL, gateway netip.Addr) (*url.URL, baseDecision) {
 	switch {
-	case p.inURLBase && p.depth == 2:
-		p.inURLBase = false
-		p.urlBase = strings.TrimSpace(p.urlBase)
-	case p.inService && p.depth == p.serviceDepth:
-		p.inService = false
-		p.serviceDepth = 0
-		p.field = ""
-		return p.finishService()
-	case p.inService && p.depth == p.serviceDepth+1:
-		p.field = ""
+	case d.base.state == fieldMissing:
+		return location, baseAbsent
+	case d.base.state == fieldMalformed:
+		return location, baseMalformed
+	case d.base.value == "":
+		return location, baseEmpty
 	}
-	return nil
+	if base, ok := parseControlURL(d.base.value, gateway); ok {
+		return base, baseSelected
+	}
+	return location, baseRejected
 }
 
-func (p *descriptionParser) finishService() error {
-	p.service.Type = strings.TrimSpace(p.service.Type)
-	p.service.URL = strings.TrimSpace(p.service.URL)
-	switch p.service.Type {
-	case WANIPv1, WANIPv2, WANPPP, WANIPv6Firewall:
-	default:
-		return nil
+func (s *serviceDeclaration) endpoint(base *url.URL, gateway netip.Addr) (string, bool) {
+	if s.kind.state != fieldPresent || s.control.state != fieldPresent || s.control.value == "" {
+		return "", false
 	}
-	if p.service.URL == "" {
-		return r.ErrInvalidResponse
+	ref, err := url.Parse(s.control.value)
+	if err != nil {
+		return "", false
 	}
-	p.services = append(p.services, p.service)
-	if len(p.services) > maxServices {
-		return r.ErrInvalidResponse
-	}
-	return nil
-}
-
-func (p *descriptionParser) resolveServices() ([]Service, error) {
-	if len(p.services) == 0 {
-		return nil, nil
-	}
-	effectiveBase := p.base
-	if p.urlBase != "" {
-		if parsedBase, ok := parseControlURL(p.urlBase, p.gateway); ok {
-			effectiveBase = parsedBase
-		}
-	}
-	for i := range p.services {
-		relative, err := url.Parse(p.services[i].URL)
-		if err != nil {
-			return nil, r.ErrInvalidResponse
-		}
-		resolved := effectiveBase.ResolveReference(relative).String()
-		if !validControlURL(resolved, p.gateway) {
-			return nil, r.ErrInvalidResponse
-		}
-		p.services[i].URL = resolved
-	}
-	return p.services, nil
+	resolved := base.ResolveReference(ref).String()
+	return resolved, validControlURL(resolved, gateway)
 }

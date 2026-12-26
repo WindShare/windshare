@@ -34,7 +34,7 @@ func soapFailure(code string) *http.Response {
 // Client.call for test assertions, keeping request decoding out of production
 // SOAP response parsing.
 func readSOAPRequestBody(reader io.Reader) (string, map[string]string, error) {
-	data, err := readSOAPBody(reader)
+	data, err := readXMLBody(reader)
 	if err != nil {
 		return "", nil, err
 	}

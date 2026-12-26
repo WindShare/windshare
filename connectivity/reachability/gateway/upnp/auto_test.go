@@ -22,8 +22,13 @@ func TestDescriptionBoundsAndTrust(t *testing.T) {
 	if err != nil || len(services) != 2 || services[0].URL != "http://192.168.1.1/ctl" || services[1].URL != "http://192.168.1.1/pin" {
 		t.Fatal(services, err)
 	}
+	mixed := strings.ReplaceAll(raw, "/ctl", "http://8.8.8.8/ctl")
+	remaining, err := ParseDescription(strings.NewReader(mixed), "http://192.168.1.1/root.xml", gateway, "7")
+	if err != nil || len(remaining) != 1 || remaining[0] != services[1] {
+		t.Fatalf("expected only the gateway-local service, got %+v, %v", remaining, err)
+	}
 	for _, bad := range []string{
-		strings.ReplaceAll(raw, "/ctl", "http://8.8.8.8/ctl"), strings.Repeat("<a>", maxXMLDepth+1),
+		strings.Repeat("<a>", maxXMLDepth+1),
 		strings.Repeat("x", maxXMLBytes+1), "<root>", "<!DOCTYPE x><root/>",
 		"<root>" + strings.Repeat("<service><serviceType>"+WANIPv1+"</serviceType><controlURL>/ctl</controlURL></service>", maxServices+1) + "</root>",
 		"<root><service><service></service></service></root>",
@@ -375,14 +380,6 @@ func TestDescriptionURLBaseResolution(t *testing.T) {
 		xml  string
 	}{
 		{
-			name: "duplicate URLBase",
-			xml:  "<root><URLBase>http://192.168.1.1:5431/</URLBase><URLBase>http://192.168.1.1:5432/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
-		},
-		{
-			name: "nested element inside URLBase",
-			xml:  "<root><URLBase>http://192.168.1.1:5431/<x/></URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>/ctl</controlURL></service></serviceList></device></root>",
-		},
-		{
 			name: "empty controlURL on supported service",
 			xml:  "<root><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>   </controlURL></service></serviceList></device></root>",
 		},
@@ -414,7 +411,8 @@ func TestAutoCreateUsesDescriptionURLBase(t *testing.T) {
 			descLocation = "http://192.168.1.1:1900/igd.xml"
 			soapEndpoint = "http://192.168.1.1:5431/upnp/ctl/IPConn"
 		)
-		descXML := "<root><URLBase>http://192.168.1.1:5431/upnp/</URLBase><device><serviceList><service><serviceType>" + WANIPv1 + "</serviceType><controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>"
+		descXML := "<root><URLBase>http://192.168.1.1:5431/upnp/</URLBase><device><serviceList>" +
+			serviceXML(WANIPv6Firewall, "") + serviceXML(WANIPv1, "ctl/IPConn") + "</serviceList></device></root>"
 		var requested []string
 		httpDo := func(req *http.Request) (*http.Response, error) {
 			requested = append(requested, req.Method+" "+req.URL.String())

@@ -10,13 +10,13 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
-const maxXMLBytes = 64 * 1024
-const maxXMLDepth = 16
 const (
 	soapInvalidAction                = 401
 	soapActionFailed                 = 501
@@ -126,6 +126,14 @@ func parseControlURL(raw string, gateway netip.Addr) (*url.URL, bool) {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme != "http" || parsed.User != nil || parsed.Fragment != "" {
 		return nil, false
+	}
+	// net/url accepts an empty port and arbitrary digit strings. Neither
+	// should displace a usable LOCATION when choosing the description base.
+	if port := parsed.Port(); port != "" || strings.HasSuffix(parsed.Host, ":") {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			return nil, false
+		}
 	}
 	host, err := netip.ParseAddr(parsed.Hostname())
 	if err != nil || host.IsUnspecified() || host.IsMulticast() {
