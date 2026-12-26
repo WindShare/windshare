@@ -5,8 +5,8 @@ import (
 	"slices"
 )
 
-// AddressPlan separates primary sockets from a single host-only candidate.
-// With no primary, that candidate is the required socket for a host-only LAN.
+// AddressPlan separates addresses eligible for public discovery from a
+// host-only candidate that can serve a LAN even if no primary binds.
 type AddressPlan struct {
 	Primary  []netip.Addr
 	HostOnly netip.Addr
@@ -51,7 +51,7 @@ func (p AddressPlan) sameRequired(other AddressPlan) bool {
 	return slices.Equal(p.Primary, other.Primary) && (len(p.Primary) > 0 || p.HostOnly == other.HostOnly)
 }
 
-// A host-only LAN still needs one socket when it is the only option.
+// Admission budgets the full primary set. A host-only LAN needs one slot.
 func (p AddressPlan) required() int { return max(1, len(p.Primary)) }
 
 func (p AddressPlan) within(capacity int) []netip.Addr {

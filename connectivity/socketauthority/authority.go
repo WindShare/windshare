@@ -53,12 +53,15 @@ type pathKey struct {
 type pathSockets struct {
 	optional bool
 	key      pathKey
-	bound    AddressPlan
-	mux      *Mux
-	tcp      *TCPMux
-	refs     int
-	owner    iceOwnership
-	closing  *socketClosure
+	// A disappearing address must not invalidate retries of the frozen
+	// request. Only successful UDP binds can admit TCP or gateway work.
+	requested AddressPlan
+	bound     AddressPlan
+	mux       *Mux
+	tcp       *TCPMux
+	refs      int
+	owner     iceOwnership
+	closing   *socketClosure
 }
 
 // Authority owns physical sockets; leases own only demand references.
@@ -118,7 +121,7 @@ func (a *Authority) AcquirePlan(session [16]byte, generation uint64, path [16]by
 	return a.acquireLocked(request.key, request.plan, false)
 }
 
-// Request freezes the exact mandatory UDP cost without opening endpoints.
+// Request freezes the full admission cost without reserving or opening sockets.
 func (a *Authority) Request(session [16]byte, generation uint64, path [16]byte, plan AddressPlan) (*Request, error) {
 	if session == ([16]byte{}) || generation == 0 || path == ([16]byte{}) {
 		return nil, ErrInvalid
@@ -155,7 +158,7 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) 
 			a.mu.Lock()
 			continue
 		}
-		if !entry.bound.sameRequired(plan) {
+		if !entry.requested.sameRequired(plan) {
 			return nil, ErrInvalid
 		}
 		if entry.owner == iceActive {
@@ -179,20 +182,33 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) 
 			reserve = max(reserve, plan.required())
 		}
 	}
+	mux, bound, err := a.bindUDP(key, plan, max(plan.required(), free-reserve))
+	if err != nil {
+		return nil, err
+	}
+	entry := &pathSockets{optional: optional, key: key, requested: plan, bound: bound, mux: mux, refs: 1}
+	a.entries[entry] = struct{}{}
+	a.paths[key] = entry
+	a.udpCount += len(mux.endpoints)
+	return &Lease{authority: a, entry: entry}, nil
+}
+
+// A network snapshot can outlive an address. Keep the surviving candidates
+// in preference order and report the bind causes if no local path remains.
+func (a *Authority) bindUDP(key pathKey, plan AddressPlan, capacity int) (*Mux, AddressPlan, error) {
 	mux := &Mux{}
-	for i, address := range plan.within(max(plan.required(), free-reserve)) {
+	var failures []error
+	bind := func(address netip.Addr, hostOnly bool) bool {
 		network := "udp6"
 		if address.Is4() {
 			network = "udp4"
 		}
 		conn, err := a.config.ListenPacket(network, net.JoinHostPort(address.String(), "0"))
 		if err != nil {
-			if i >= plan.required() {
-				slog.Debug("host_only_bind_skipped", "generation", key.generation, "path", key.path, "network", network, "error", err)
-				continue
-			}
-			_ = mux.Close()
-			return nil, fmt.Errorf("allocate %s endpoint: %w", network, err)
+			slog.Debug("udp_bind_skipped", "generation", key.generation, "path", key.path,
+				"network", network, "host_only", hostOnly, "error", err)
+			failures = append(failures, fmt.Errorf("allocate %s endpoint: %w", network, err))
+			return false
 		}
 		mux.endpoints = append(mux.endpoints, ice.NewUniversalUDPMuxDefault(ice.UniversalUDPMuxParams{
 			UDPConn: conn,
@@ -200,15 +216,21 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) 
 			// A fresh attempt must observe the current NAT binding even on coarse clocks.
 			XORMappedAddrCacheTTL: -time.Nanosecond,
 		}))
+		return true
 	}
-	if len(mux.endpoints) == len(plan.Primary) {
-		plan.HostOnly = netip.Addr{}
+	bound := AddressPlan{Primary: make([]netip.Addr, 0, len(plan.Primary))}
+	for _, address := range plan.Primary {
+		if bind(address, false) {
+			bound.Primary = append(bound.Primary, address)
+		}
 	}
-	entry := &pathSockets{optional: optional, key: key, bound: plan, mux: mux, refs: 1}
-	a.entries[entry] = struct{}{}
-	a.paths[key] = entry
-	a.udpCount += len(mux.endpoints)
-	return &Lease{authority: a, entry: entry}, nil
+	if plan.HostOnly.IsValid() && len(bound.Primary) < capacity && bind(plan.HostOnly, true) {
+		bound.HostOnly = plan.HostOnly
+	}
+	if len(mux.endpoints) == 0 {
+		return nil, AddressPlan{}, errors.Join(failures...)
+	}
+	return mux, bound, nil
 }
 
 // BoundHostOnly includes superseded allocations still held by active ICE owners.

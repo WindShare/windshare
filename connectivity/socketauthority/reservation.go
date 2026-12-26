@@ -55,7 +55,8 @@ func (a *Authority) essentialReserveLocked() int {
 	reserve := 0
 	for path := range a.entries {
 		if path.optional {
-			reserve = max(reserve, path.bound.required())
+			// The next receiver may bind addresses this path could not.
+			reserve = max(reserve, path.requested.required())
 		}
 	}
 	for _, reservation := range a.reservations {
@@ -79,7 +80,7 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 		if entry.closing != nil {
 			return nil, a.udpCapacityLocked(r.plan.required())
 		}
-		if !entry.bound.sameRequired(r.plan) {
+		if !entry.requested.sameRequired(r.plan) {
 			return nil, ErrInvalid
 		}
 		// Reuse the warm local endpoints across serialized retries once the
@@ -113,7 +114,7 @@ type Reservation struct {
 }
 
 // Activate accepts the current host-only candidate because admission can
-// outlive its address. The mandatory endpoints and cost stay frozen.
+// outlive its address. The primary candidates and admission cost stay frozen.
 func (r *Reservation) Activate(hostOnly netip.Addr) (*Lease, error) {
 	plan, err := r.request.plan.withHostOnly(hostOnly)
 	if err != nil || !plan.sameRequired(r.request.plan) {

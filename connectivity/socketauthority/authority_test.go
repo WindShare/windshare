@@ -130,8 +130,13 @@ func TestAllocationValidationAndCleanup(t *testing.T) {
 		allocated, listenErr = net.ListenPacket(network, address)
 		return allocated, listenErr
 	}})
-	if _, err = failing.Acquire([16]byte{1}, 1, [16]byte{1}, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}); err == nil {
-		t.Fatal("allocation should fail")
+	defer failing.Close()
+	partial, err := failing.Acquire([16]byte{1}, 1, [16]byte{1}, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")})
+	if err != nil || len(partial.Endpoints()) != 1 || calls != 2 {
+		t.Fatalf("healthy endpoint lost after second bind failed: calls=%d err=%v", calls, err)
+	}
+	if err := partial.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if _, err = allocated.WriteTo([]byte("closed"), allocated.LocalAddr()); err == nil {
 		t.Fatal("partial allocation leaked")
@@ -176,18 +181,23 @@ func TestHostOnlyLeaseRetainsPrimaryAndAccountsActualBinds(t *testing.T) {
 		name             string
 		capacity         int
 		failUDP, failTCP bool
+		staleTunnel      bool
 		wantUDP, wantTCP int
 	}{
-		{"no spare capacity", 1, false, false, 1, 1},
-		{"failed extra UDP", 2, true, false, 1, 1},
-		{"failed extra TCP", 2, false, true, 2, 1},
-		{"both bound", 2, false, false, 2, 2},
+		{name: "no spare capacity", capacity: 1, wantUDP: 1, wantTCP: 1},
+		{name: "failed extra UDP", capacity: 2, failUDP: true, wantUDP: 1, wantTCP: 1},
+		{name: "failed extra TCP", capacity: 2, failTCP: true, wantUDP: 2, wantTCP: 1},
+		{name: "both bound", capacity: 2, wantUDP: 2, wantTCP: 2},
+		{name: "failed primary frees a slot for the spare", capacity: 2, staleTunnel: true, wantUDP: 2, wantTCP: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binds := 0
 			a := New(Config{UDPCapacity: tc.capacity, TCPCapacity: tc.capacity,
 				ListenPacket: func(network, address string) (net.PacketConn, error) {
 					binds++
+					if network == "udp6" {
+						return nil, errors.New("tunnel expired")
+					}
 					if tc.failUDP && address == "127.0.0.2:0" {
 						return nil, errors.New("expired address")
 					}
@@ -202,6 +212,11 @@ func TestHostOnlyLeaseRetainsPrimaryAndAccountsActualBinds(t *testing.T) {
 			})
 			defer a.Close()
 			plan := AddressPlan{Primary: []netip.Addr{primary}, HostOnly: spare}
+			wantBinds := tc.capacity
+			if tc.staleTunnel {
+				plan.Primary = append(plan.Primary, netip.MustParseAddr("2001:db8::2"))
+				wantBinds++
+			}
 			req, err := a.Request([16]byte{1}, 1, [16]byte{2}, plan)
 			if err != nil {
 				t.Fatal(err)
@@ -222,7 +237,11 @@ func TestHostOnlyLeaseRetainsPrimaryAndAccountsActualBinds(t *testing.T) {
 				t.Fatal(err)
 			}
 			retry := acquire()
-			if !retry.SameAllocation(lease) || binds != tc.capacity || len(lease.Endpoints()) != tc.wantUDP || len(lease.TCPEndpoints()) != tc.wantTCP || a.udpCount != tc.wantUDP || a.tcpCount != tc.wantTCP {
+			udp, tcp := lease.PrimaryEndpoints()
+			if len(udp) != 1 || len(tcp) != 1 || lease.HostOnly().IsValid() != (tc.wantUDP == 2) {
+				t.Fatalf("standby leaked into public discovery: udp=%v tcp=%v host=%v", udp, tcp, lease.HostOnly())
+			}
+			if !retry.SameAllocation(lease) || binds != wantBinds || len(lease.Endpoints()) != tc.wantUDP || len(lease.TCPEndpoints()) != tc.wantTCP || a.udpCount != tc.wantUDP || a.tcpCount != tc.wantTCP {
 				t.Fatalf("binds=%d udp=%d tcp=%d", binds, a.udpCount, a.tcpCount)
 			}
 			_ = retry.Close()
