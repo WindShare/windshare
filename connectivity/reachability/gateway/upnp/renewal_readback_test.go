@@ -127,8 +127,8 @@ func TestRenewalReadbackSeparatesLeaseLossFromAbsence(t *testing.T) {
 			var creates, renewals, reads, deletes int
 			route := testUPnPRoute()
 			auto := &Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(WANIPv2)})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(service(WANIPv2))
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {

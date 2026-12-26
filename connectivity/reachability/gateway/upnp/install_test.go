@@ -38,9 +38,9 @@ func TestAutoUPnPPinholeFallbackPreservesCachedService(t *testing.T) {
 				var writes []string
 				var scans atomic.Int32
 				auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
-					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
 						scans.Add(1)
-						publish([]Service{primary, backup})
+						publish.offer(primary, backup)
 						return nil
 					},
 					HTTP: func(req *http.Request) (*http.Response, error) {
@@ -123,8 +123,8 @@ func TestAutoUPnPVerifiedCreationFallback(t *testing.T) {
 				const reserved = "54321"
 				var writes []string
 				auto := Auto{Gateway: route.gateway, Egress: route.egress,
-					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-						publish([]Service{service(WANIPv2), backup})
+					discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+						publish.offer(service(WANIPv2), backup)
 						return nil
 					},
 					HTTP: func(req *http.Request) (*http.Response, error) {

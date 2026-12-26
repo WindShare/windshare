@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"runtime"
 	"syscall"
@@ -25,16 +26,6 @@ const (
 	probeHeadStartDivisor = 4
 )
 
-type cachedProbeState uint8
-
-const (
-	cachedProbeSettled cachedProbeState = iota
-	cachedProbeRunning
-	cachedProbeRetryable
-)
-
-// Each discovered service is consumed once. Only the first cached read may
-// earn a retry, before it hands a result to the serial installer.
 type upnpSelection struct {
 	candidates *upnpCandidates
 	auto       *Auto
@@ -43,7 +34,6 @@ type upnpSelection struct {
 	results     chan probeResult
 	inFlight    int
 	headStart   <-chan time.Time
-	cachedRead  cachedProbeState
 	probeDenial error
 }
 
@@ -51,8 +41,7 @@ func (a *Auto) selection(ctx context.Context, it *upnpCandidates, request r.Requ
 	// A winner can retire the selector before the other HTTP request exits.
 	s := &upnpSelection{candidates: it, auto: a, request: request, results: make(chan probeResult, maxConcurrentProbes)}
 	if !it.cached.until.IsZero() {
-		s.cachedRead = cachedProbeRunning
-		s.start(ctx, it.cached.service)
+		s.start(ctx, probeTarget{Service: it.cached.service, source: probeCacheHit})
 	}
 	return s
 }
@@ -61,8 +50,15 @@ func (s *upnpSelection) client(service Service) *Client {
 	return s.auto.client(service)
 }
 
-func (s *upnpSelection) start(ctx context.Context, service Service) {
-	client := s.client(service)
+func (s *upnpSelection) start(ctx context.Context, target probeTarget) {
+	s.candidates.probes.start(target)
+	client := s.client(target.Service)
+	switch target.source {
+	case probeLocation:
+		s.auto.trace(s.request, "upnp-location-probe-started", nil)
+	case probeCachedRetry:
+		client.trace(s.request, "upnp-cached-probe-retry", nil)
+	}
 	if s.inFlight == 0 {
 		// Give a fast first choice exclusive access, even when SSDP published
 		// several WAN services together. Late descriptions share what's left.
@@ -101,17 +97,10 @@ func (s *upnpSelection) schedule(ctx context.Context) (<-chan struct{}, error) {
 	if s.headStart != nil || s.inFlight == maxConcurrentProbes {
 		return nil, nil
 	}
-	service, changed, err := s.candidates.poll(ctx, s.auto.discoverFunc())
+	target, changed, err := s.candidates.poll(ctx, s.auto.discoverFunc())
 	switch {
 	case err == nil && changed == nil:
-		s.start(ctx, service)
-	case s.cachedRead == cachedProbeRetryable && s.candidates.seenCached:
-		// Distinct services get first choice. Consume the retry before
-		// dispatch so neither another failure nor a rejected write replays it.
-		s.cachedRead = cachedProbeSettled
-		service = s.candidates.cached.service
-		s.client(service).trace(s.request, "upnp-cached-probe-retry", nil)
-		s.start(ctx, service)
+		s.start(ctx, target)
 	case s.inFlight == 0:
 		return changed, err
 	default:
@@ -124,12 +113,7 @@ func (s *upnpSelection) schedule(ctx context.Context) (<-chan struct{}, error) {
 func (s *upnpSelection) finish(result probeResult) probeResult {
 	s.inFlight--
 	s.headStart = nil
-	if s.cachedRead == cachedProbeRunning && result.client.Service == s.candidates.cached.service {
-		s.cachedRead = cachedProbeSettled
-		if transientProbeError(result.err) {
-			s.cachedRead = cachedProbeRetryable
-		}
-	}
+	s.candidates.probes.finish(result.client.Service, s.candidates.cached.service, result.err)
 	return result
 }
 
@@ -151,7 +135,7 @@ func (s *upnpSelection) next(ctx context.Context) (probeResult, error) {
 		case <-changed:
 		case <-s.headStart:
 			s.headStart = nil
-			if s.cachedRead == cachedProbeRunning {
+			if s.candidates.probes.cachedRead == cachedProbeRunning {
 				s.client(s.candidates.cached.service).trace(s.request, "upnp-rediscovery-started", nil)
 			}
 		case result := <-s.results:
@@ -159,6 +143,22 @@ func (s *upnpSelection) next(ctx context.Context) (probeResult, error) {
 		}
 	}
 	return probeResult{}, ctx.Err()
+}
+
+// An action fault is evidence only for the read that produced it. HTTP
+// authorization failures and uncertain writes must never enable a new URL.
+func allowsLocationProbe(err error) bool {
+	if errors.Is(err, errControlUnsupported) || probeConnectionRefused(err) {
+		return true
+	}
+	fault, ok := errors.AsType[*SOAPFault](err)
+	return ok && fault.StatusCode == http.StatusInternalServerError &&
+		(fault.Code == soapInvalidAction || fault.Code == soapOptionalActionNotImplemented)
+}
+
+func probeConnectionRefused(err error) bool {
+	const wsaConnRefused syscall.Errno = 10061
+	return errors.Is(err, syscall.ECONNREFUSED) || (runtime.GOOS == "windows" && errors.Is(err, wsaConnRefused))
 }
 
 func transientProbeError(err error) bool {
@@ -170,15 +170,14 @@ func transientProbeError(err error) bool {
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
+		probeConnectionRefused(err) || errors.Is(err, syscall.EPIPE) {
 		return true
 	}
 	// Winsock reports native WSA codes, distinct from Go's POSIX constants.
 	const (
 		wsaConnAborted syscall.Errno = 10053
 		wsaConnReset   syscall.Errno = 10054
-		wsaConnRefused syscall.Errno = 10061
 	)
 	return runtime.GOOS == "windows" && (errors.Is(err, wsaConnAborted) ||
-		errors.Is(err, wsaConnReset) || errors.Is(err, wsaConnRefused))
+		errors.Is(err, wsaConnReset))
 }

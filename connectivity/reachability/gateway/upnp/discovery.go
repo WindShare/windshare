@@ -49,8 +49,10 @@ func (route upnpRoute) matches(service Service) bool {
 	return route.gateway.Is6() && service.Gateway.Is6() && service.Type == WANIPv6Firewall
 }
 
-func (route upnpRoute) hasMatch(services []Service) bool {
-	return slices.ContainsFunc(services, route.matches)
+func (route upnpRoute) hasMatch(services []serviceCandidate) bool {
+	return slices.ContainsFunc(services, func(candidate serviceCandidate) bool {
+		return route.matches(candidate.Service)
+	})
 }
 
 type terminalKey struct {
@@ -93,7 +95,8 @@ func (s *terminalSet) add(key terminalKey) {
 	s.entries[key] = struct{}{}
 }
 
-type upnpDiscover func(context.Context, upnpRoute, func([]Service) bool) error
+type publishServices func([]serviceCandidate) bool
+type upnpDiscover func(context.Context, upnpRoute, publishServices) error
 
 // A description is only a candidate. Unverified services and transient or
 // incomplete discovery failures are never shared; only deterministic route
@@ -145,22 +148,21 @@ func (s *confirmedService) valid(now time.Time) bool {
 type upnpSearch struct {
 	cancel   context.CancelFunc
 	changed  chan struct{}
-	services []Service
+	services discoveredServices
 	err      error
 	waiters  int
 }
 
 type upnpCandidates struct {
-	cache      *upnpCache
-	route      upnpRoute
-	entry      *upnpEntry
-	local      netip.Addr
-	preferred  *confirmedService
-	sibling    *confirmedService
-	cached     confirmedService
-	search     *upnpSearch
-	index      int
-	seenCached bool
+	cache     *upnpCache
+	route     upnpRoute
+	entry     *upnpEntry
+	local     netip.Addr
+	preferred *confirmedService
+	sibling   *confirmedService
+	cached    confirmedService
+	search    *upnpSearch
+	probes    probePlan
 }
 
 func (c *upnpCache) nextSeq() uint64 {
@@ -276,31 +278,23 @@ func (c *upnpCache) open(route upnpRoute, local netip.Addr, protocol r.Protocol)
 
 // A reader waiting for SSDP must also be able to accept a cached SOAP reply.
 // Snapshot the next candidate and wakeup under the same lock as publication.
-func (it *upnpCandidates) poll(ctx context.Context, discover upnpDiscover) (Service, <-chan struct{}, error) {
+func (it *upnpCandidates) poll(ctx context.Context, discover upnpDiscover) (probeTarget, <-chan struct{}, error) {
 	it.cache.mu.Lock()
 	defer it.cache.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return Service{}, nil, err
+		return probeTarget{}, nil, err
 	}
 	if it.search == nil {
 		it.search = it.join(ctx, discover)
 	}
 	search := it.search
-	for it.index < len(search.services) {
-		svc := search.services[it.index]
-		it.index++
-		// A repeated description confirms identity. Only the selector knows
-		// whether the original read failed before an installation was tried.
-		if svc == it.cached.service {
-			it.seenCached = true
-		} else if svc.supports(it.local) {
-			return svc, nil, nil
-		}
+	if target, ok := it.probes.next(search.services, it.local, it.cached.service); ok {
+		return target, nil, nil
 	}
 	if search.err != nil {
-		return Service{}, nil, search.err
+		return probeTarget{}, nil, search.err
 	}
-	return Service{}, search.changed, nil
+	return probeTarget{}, search.changed, nil
 }
 
 // Caller holds the cache lock. A short-lived first caller must not constrain
@@ -309,7 +303,7 @@ func (it *upnpCandidates) join(ctx context.Context, discover upnpDiscover) *upnp
 	entry := it.entry
 	if entry.active == nil {
 		if discover == nil {
-			discover = func(ctx context.Context, route upnpRoute, publish func([]Service) bool) error {
+			discover = func(ctx context.Context, route upnpRoute, publish publishServices) error {
 				return discoverUPnP(ctx, route, publish, nil)
 			}
 		}
@@ -369,19 +363,13 @@ func (it *upnpCandidates) close() {
 
 func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, search *upnpSearch, discover upnpDiscover) {
 	defer search.cancel()
-	err := discover(ctx, route, func(services []Service) bool {
+	err := discover(ctx, route, func(services []serviceCandidate) bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if entry.active != search || ctx.Err() != nil {
 			return true
 		}
-		before := len(search.services)
-		for _, svc := range services {
-			if !slices.Contains(search.services, svc) {
-				search.services = append(search.services, svc)
-			}
-		}
-		if len(search.services) > before {
+		if search.services.add(services) {
 			close(search.changed)
 			search.changed = make(chan struct{})
 		}
@@ -397,7 +385,7 @@ func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, 
 	// Cool down only after a clean empty scan that neither found a matching
 	// service nor raced a confirmed service or a more specific policy cooldown.
 	if ctx.Err() == nil && errors.Is(err, errDiscoveryEmpty) &&
-		!route.hasMatch(search.services) &&
+		!slices.ContainsFunc(search.services.primaries, route.matches) &&
 		!entry.services.valid(now) && !entry.cooldown.active(now) {
 		entry.cooldown = routeCooldown{until: now.Add(upnpServiceTTL), cause: errDiscoveryEmpty}
 	}

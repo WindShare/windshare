@@ -40,7 +40,7 @@ func TestAutoUPnPKeepsListeningUntilUsableMapping(t *testing.T) {
 		const base = "http://192.168.1.1/"
 		firstProbe := make(chan struct{})
 		auto := Auto{Gateway: route.gateway, Egress: route.egress,
-			discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
+			discover: func(ctx context.Context, key upnpRoute, publish publishServices) error {
 				scans.Add(1)
 				socket := &ssdpFixture{replies: []ssdpReply{{source: source, location: base + "v2"}, {source: source, location: base + "duplicate"}, {source: source, location: base + "v1"}}}
 				return searchSSDP(ctx, socket, key, func(req *http.Request) (*http.Response, error) {
@@ -88,9 +88,9 @@ func TestAutoUPnPFastSuccessStopsSearch(t *testing.T) {
 		route := testUPnPRoute()
 		stopped := make(chan struct{})
 		auto := Auto{Gateway: route.gateway, Egress: route.egress,
-			discover: func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+			discover: func(ctx context.Context, _ upnpRoute, publish publishServices) error {
 				defer close(stopped)
-				publish([]Service{service(WANIPv1)})
+				publish.offer(service(WANIPv1))
 				<-ctx.Done()
 				return ctx.Err()
 			},
@@ -127,7 +127,7 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 				var probes []string
 				var probeMu sync.Mutex
 				auto := Auto{Gateway: route.gateway, Egress: route.egress,
-					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
 						if scans.Add(1) == 1 && tc.missed {
 							return r.ErrUnavailable
 						}
@@ -135,7 +135,7 @@ func TestAutoUPnPNewDemandCanRecoverWithinCacheLifetime(t *testing.T) {
 						if scans.Load() > 1 && !tc.slow {
 							candidate.URL = "http://192.168.1.1/restarted"
 						}
-						publish([]Service{candidate})
+						publish.offer(candidate)
 						return nil
 					},
 					HTTP: func(req *http.Request) (*http.Response, error) {
@@ -205,9 +205,9 @@ func TestAutoUPnPRejectedCachedMappingIsNotReplayed(t *testing.T) {
 			var scans atomic.Int32
 			var actions, ports []string
 			auto := Auto{Gateway: route.gateway, Egress: route.egress,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
 					scans.Add(1)
-					publish([]Service{service(tc.serviceType), service(tc.serviceType)})
+					publish.offer(service(tc.serviceType), service(tc.serviceType))
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {

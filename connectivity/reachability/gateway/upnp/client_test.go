@@ -192,13 +192,16 @@ func TestXMLBoundsAndControlURLs(t *testing.T) {
 			t.Fatal("accepted malformed/oversized XML")
 		}
 	}
-	valid := []string{"http://192.168.1.1/control", "http://192.168.1.1:5000/a"}
+	valid := []string{"http://192.168.1.1/control", "http://192.168.1.1:5000/a", "http://192.168.1.1:/a"}
 	for _, raw := range valid {
 		if !validControlURL(raw, netip.MustParseAddr("192.168.1.1")) {
 			t.Fatal(raw)
 		}
 	}
-	for _, raw := range []string{"https://192.168.1.1/a", "http://router/a", "http://user@192.168.1.1/a", "http://192.168.1.1/a#f", "http://8.8.8.8/"} {
+	for _, raw := range []string{
+		"https://192.168.1.1/a", "http://router/a", "http://user@192.168.1.1/a", "http://192.168.1.1/a#f", "http://8.8.8.8/",
+		"http://192.168.1.1:0/a", "http://192.168.1.1:65536/a",
+	} {
 		if validControlURL(raw, netip.MustParseAddr("192.168.1.1")) {
 			t.Fatal(raw)
 		}

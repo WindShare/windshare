@@ -10,13 +10,13 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
-const maxXMLBytes = 64 * 1024
-const maxXMLDepth = 16
 const (
 	soapInvalidAction                = 401
 	soapActionFailed                 = 501
@@ -122,21 +122,55 @@ func (f *SOAPFault) Unwrap() error {
 
 type HTTPDo func(*http.Request) (*http.Response, error)
 
-func validControlURL(raw string, gateway netip.Addr) bool {
+func parseControlURL(raw string, gateway netip.Addr) (*url.URL, bool) {
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "http" || parsed.User != nil || parsed.Fragment != "" {
-		return false
+	if err != nil {
+		return nil, false
+	}
+	return gatewayControlURL(parsed, gateway)
+}
+
+func gatewayControlURL(parsed *url.URL, gateway netip.Addr) (*url.URL, bool) {
+	if parsed.Scheme != "http" || parsed.User != nil || parsed.Fragment != "" {
+		return nil, false
 	}
 	host, err := netip.ParseAddr(parsed.Hostname())
 	if err != nil || host.IsUnspecified() || host.IsMulticast() {
-		return false
+		return nil, false
+	}
+	// HTTP treats empty and omitted ports alike (RFC 9110 §4.2.1).
+	// Canonicalize before comparing discovered and cached endpoints.
+	if port := parsed.Port(); port != "" {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			return nil, false
+		}
+	} else {
+		parsed.Host = strings.TrimSuffix(parsed.Host, ":")
 	}
 	if gateway.Is6() && gateway.IsLinkLocalUnicast() {
-		// LOCATION and controlURL normally omit the receiver's interface.
-		// A supplied zone must never select a different egress.
-		return gateway.Zone() != "" && (host.Zone() == "" || host.Zone() == gateway.Zone()) && host.WithZone("") == gateway.WithZone("")
+		if gateway.Zone() == "" || host.WithZone("") != gateway.WithZone("") {
+			return nil, false
+		}
+		if zone := host.Zone(); zone != "" {
+			if zone != gateway.Zone() {
+				return nil, false
+			}
+			// The pinned dial already carries the interface. Match HTTP's
+			// zone-free Host so the same endpoint cannot become its own fallback.
+			parsed.Host = strings.Replace(parsed.Host, "%"+zone, "", 1)
+		}
+		return parsed, true
 	}
-	return host.Unmap() == gateway.Unmap()
+	if host.Unmap() != gateway.Unmap() {
+		return nil, false
+	}
+	return parsed, true
+}
+
+func validControlURL(raw string, gateway netip.Addr) bool {
+	_, ok := parseControlURL(raw, gateway)
+	return ok
 }
 
 const gatewayTimeout = 2 * time.Second
@@ -184,7 +218,7 @@ func (u *Client) call(ctx context.Context, request r.Request, action string, arg
 	body.WriteString("></s:Body></s:Envelope>")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.Service.URL, &body)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
+		return nil, fmt.Errorf("%w: %w", errRequestNotSent, &requestError{action, err})
 	}
 	req.Header.Set("Content-Type", "text/xml; charset=utf-8")
 	req.Header.Set("SOAPAction", "\""+u.Service.Type+"#"+action+"\"")
@@ -200,10 +234,11 @@ func (u *Client) call(ctx context.Context, request r.Request, action string, arg
 	}
 	response, err := do(req)
 	if err != nil {
+		failure := &requestError{action, err}
 		if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "dial" {
-			return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
+			return nil, fmt.Errorf("%w: %w", errRequestNotSent, failure)
 		}
-		return nil, err
+		return nil, failure
 	}
 	defer response.Body.Close()
 	return decodeSOAPResponse(response, action, u.Service.Type)

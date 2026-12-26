@@ -259,8 +259,8 @@ func TestConflictRechecksOnlyOriginalReservation(t *testing.T) {
 			const reserved = "53001"
 			var writes, reads, deletes int
 			auto := &Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{original})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(original)
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {

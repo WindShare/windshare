@@ -22,8 +22,8 @@ func TestUPnPUnconfirmedPinholeExpiry(t *testing.T) {
 			var creates, deletes int
 			auto := &Auto{
 				Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{ipv6Service(WANIPv6Firewall)})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(ipv6Service(WANIPv6Firewall))
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {

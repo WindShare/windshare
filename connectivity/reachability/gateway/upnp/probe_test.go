@@ -47,7 +47,7 @@ func TestAutoUPnPCachedProbeBudget(t *testing.T) {
 				route := testUPnPRoute()
 				var scans, probes, writes, verifications atomic.Int32
 				auto := Auto{Gateway: route.gateway, Egress: route.egress,
-					discover: func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					discover: func(ctx context.Context, _ upnpRoute, publish publishServices) error {
 						delay := tc.rediscovery
 						if scans.Add(1) == 1 {
 							delay = 950 * ms
@@ -58,7 +58,7 @@ func TestAutoUPnPCachedProbeBudget(t *testing.T) {
 						if tc.missed && scans.Load() > 1 {
 							return r.ErrUnavailable
 						}
-						publish([]Service{service(WANIPv1)})
+						publish.offer(service(WANIPv1))
 						return nil
 					},
 					HTTP: func(req *http.Request) (*http.Response, error) {
@@ -115,8 +115,8 @@ func primedUPnP(t *testing.T) *Auto {
 	t.Helper()
 	route := testUPnPRoute()
 	auto := &Auto{Gateway: route.gateway, Egress: route.egress,
-		discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-			publish([]Service{service(WANIPv1)})
+		discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+			publish.offer(service(WANIPv1))
 			return nil
 		},
 		HTTP: func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil },
@@ -197,8 +197,8 @@ func TestAutoUPnPColdProbeScheduling(t *testing.T) {
 				}
 				var calls, stopped atomic.Int32
 				auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
-					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-						publish([]Service{first, first, second})
+					discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+						publish.offer(first, first, second)
 						return nil
 					},
 					HTTP: func(q *http.Request) (*http.Response, error) {
@@ -236,8 +236,8 @@ func TestAutoUPnPReusesFreedProbeSlot(t *testing.T) {
 		route := testUPnPRoute()
 		var active, reads atomic.Int32
 		auto := Auto{Gateway: route.gateway, Egress: route.egress,
-			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-				publish([]Service{service(WANIPv2), service(WANIPv1), service(WANPPP)})
+			discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+				publish.offer(service(WANIPv2), service(WANIPv1), service(WANPPP))
 				return nil
 			},
 			HTTP: func(q *http.Request) (*http.Response, error) {
@@ -289,10 +289,10 @@ func TestAutoUPnPCachedProbeRetry(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				auto := primedUPnP(t)
 				var scans, reads, writes atomic.Int32
-				auto.discover = func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+				auto.discover = func(_ context.Context, _ upnpRoute, publish publishServices) error {
 					scans.Add(1)
 					if !tc.missed {
-						publish([]Service{service(WANIPv1), service(WANIPv1)})
+						publish.offer(service(WANIPv1), service(WANIPv1))
 					}
 					return nil
 				}
@@ -344,11 +344,11 @@ func TestAutoUPnPProbeDenialKeepsOnlyPendingReads(t *testing.T) {
 				backup, third := service(WANPPP), service(WANIPv1)
 				backup.URL = "http://192.168.1.1/backup"
 				third.URL = "http://192.168.1.1/third"
-				auto.discover = func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+				auto.discover = func(_ context.Context, _ upnpRoute, publish publishServices) error {
 					// Rediscovery makes the cached read eligible for a retry on EOF.
-					publish([]Service{service(WANIPv1), backup})
+					publish.offer(service(WANIPv1), backup)
 					if tc.readErr == nil {
-						publish([]Service{third})
+						publish.offer(third)
 					}
 					return nil
 				}
@@ -409,8 +409,8 @@ func TestAutoUPnPOverlappingProbesSerializeInstall(t *testing.T) {
 				auto := primedUPnP(t)
 				fresh := service(WANPPP)
 				fresh.URL = "http://192.168.1.1/fresh"
-				auto.discover = func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(WANIPv1), fresh})
+				auto.discover = func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(service(WANIPv1), fresh)
 					return nil
 				}
 				var reads, active atomic.Int32
@@ -463,7 +463,7 @@ func TestAutoUPnPSharedRediscoverySurvivesCancellation(t *testing.T) {
 		auto := primedUPnP(t)
 		var scans, stopped, writes atomic.Int32
 		release := make(chan struct{})
-		auto.discover = func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+		auto.discover = func(ctx context.Context, _ upnpRoute, publish publishServices) error {
 			scans.Add(1)
 			select {
 			case <-ctx.Done():
@@ -471,7 +471,7 @@ func TestAutoUPnPSharedRediscoverySurvivesCancellation(t *testing.T) {
 			case <-release:
 				fresh := service(WANIPv1)
 				fresh.URL = "http://192.168.1.1/fresh"
-				publish([]Service{fresh})
+				publish.offer(fresh)
 				return nil
 			}
 		}
@@ -534,10 +534,10 @@ func TestAutoUPnPRediscoveredServiceBehindStalledAlternative(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				auto := primedUPnP(t)
-				auto.discover = func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+				auto.discover = func(_ context.Context, _ upnpRoute, publish publishServices) error {
 					other := service(WANPPP)
 					other.URL = "http://192.168.1.1/other"
-					publish([]Service{other, service(WANIPv1)})
+					publish.offer(other, service(WANIPv1))
 					return nil
 				}
 				var cachedReads, otherReads atomic.Int32

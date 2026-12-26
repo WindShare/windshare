@@ -95,8 +95,8 @@ func TestAutoUPnPUnsentCreation(t *testing.T) {
 			}
 			var attempts int
 			auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{primary, backup})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(primary, backup)
 					return nil
 				},
 				HTTP: func(httpReq *http.Request) (*http.Response, error) {
@@ -166,8 +166,8 @@ func TestAutoUPnPReconcilesUncertainFixedPort(t *testing.T) {
 			var actions []string
 			var description string
 			auto := Auto{Gateway: route.gateway, Egress: route.egress,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(WANIPv1), service(WANPPP)})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(service(WANIPv1), service(WANPPP))
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {

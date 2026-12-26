@@ -14,36 +14,14 @@ import (
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
-func TestDescriptionBoundsAndTrust(t *testing.T) {
-	raw := "<root><device><serviceList><service><serviceType>" + WANIPv2 + "</serviceType><controlURL>/ctl</controlURL></service><service><serviceType>" + WANIPv6Firewall + "</serviceType><controlURL>pin</controlURL></service></serviceList></device></root>"
-	gateway := netip.MustParseAddr("192.168.1.1")
-	services, err := ParseDescription(strings.NewReader(raw), "http://192.168.1.1/root.xml", gateway, "7")
-	if err != nil || len(services) != 2 || services[0].URL != "http://192.168.1.1/ctl" || services[1].URL != "http://192.168.1.1/pin" {
-		t.Fatal(services, err)
-	}
-	for _, bad := range []string{
-		strings.ReplaceAll(raw, "/ctl", "http://8.8.8.8/ctl"), strings.Repeat("<a>", maxXMLDepth+1),
-		strings.Repeat("x", maxXMLBytes+1), "<root>", "<!DOCTYPE x><root/>",
-		"<root>" + strings.Repeat("<service><serviceType>"+WANIPv1+"</serviceType><controlURL>/ctl</controlURL></service>", maxServices+1) + "</root>",
-		"<root><service><service></service></service></root>",
-	} {
-		if _, err := ParseDescription(strings.NewReader(bad), "http://192.168.1.1/root.xml", gateway, "7"); err == nil {
-			t.Fatal("accepted malformed description")
-		}
-	}
-	if _, err := ParseDescription(strings.NewReader(raw), "http://8.8.8.8/root.xml", gateway, "7"); err == nil {
-		t.Fatal("untrusted location")
-	}
-}
-
 func TestAutomaticUPnPLifecycleAndValidation(t *testing.T) {
 	route := firewallRoute()
 	auto := &Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
-		discover: func(_ context.Context, got upnpRoute, publish func([]Service) bool) error {
+		discover: func(_ context.Context, got upnpRoute, publish publishServices) error {
 			if got.local != route.local || got.gateway != route.gateway || got.egress != route.egress {
 				return errors.New("egress affinity")
 			}
-			publish([]Service{ipv6Service("unknown"), ipv6Service(WANIPv6Firewall)})
+			publish.offer(ipv6Service("unknown"), ipv6Service(WANIPv6Firewall))
 			return nil
 		},
 		HTTP: func(req *http.Request) (*http.Response, error) {
@@ -79,7 +57,7 @@ func TestAutomaticUPnPLifecycleAndValidation(t *testing.T) {
 		t.Fatal("invalid delete token")
 	}
 	req.Endpoint.Generation++
-	auto.discover = func(context.Context, upnpRoute, func([]Service) bool) error {
+	auto.discover = func(context.Context, upnpRoute, publishServices) error {
 		return errors.New("discovery")
 	}
 	if err = auto.Create(context.Background(), req).Err; err == nil {
@@ -127,7 +105,7 @@ func TestAutoApplicableDiscoveryRouteContract(t *testing.T) {
 				Egress:         tc.egress,
 				Gateway:        tc.gateway,
 				DiscoveryLocal: tc.local,
-				discover: func(context.Context, upnpRoute, func([]Service) bool) error {
+				discover: func(context.Context, upnpRoute, publishServices) error {
 					discovers.Add(1)
 					return r.ErrUnavailable
 				},
@@ -167,7 +145,7 @@ func TestAutoApplicableDiscoveryRouteContract(t *testing.T) {
 				Egress:         "7",
 				Gateway:        netip.MustParseAddr("192.168.1.1"),
 				DiscoveryLocal: tc.local,
-				discover: func(context.Context, upnpRoute, func([]Service) bool) error {
+				discover: func(context.Context, upnpRoute, publishServices) error {
 					discovers.Add(1)
 					return r.ErrUnavailable
 				},
@@ -197,7 +175,7 @@ func TestAutoApplicableDiscoveryRouteContract(t *testing.T) {
 		auto := &Auto{
 			Egress:  "7",
 			Gateway: netip.MustParseAddr("fe80::1%7"),
-			discover: func(context.Context, upnpRoute, func([]Service) bool) error {
+			discover: func(context.Context, upnpRoute, publishServices) error {
 				discovers.Add(1)
 				return r.ErrUnavailable
 			},

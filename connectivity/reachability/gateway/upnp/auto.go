@@ -50,7 +50,7 @@ func (a *Auto) discoverFunc() upnpDiscover {
 		return a.discover
 	}
 	observe := a.Observe
-	return func(ctx context.Context, route upnpRoute, publish func([]Service) bool) error {
+	return func(ctx context.Context, route upnpRoute, publish publishServices) error {
 		return discoverUPnP(ctx, route, publish, observe)
 	}
 }

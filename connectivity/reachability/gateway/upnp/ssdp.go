@@ -10,8 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
-
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +39,7 @@ type ssdpSocket interface {
 	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
 }
 
-func discoverUPnP(ctx context.Context, route upnpRoute, publish func([]Service) bool, observe func(r.Event)) error {
+func discoverUPnP(ctx context.Context, route upnpRoute, publish publishServices, observe func(r.Event)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -87,8 +85,8 @@ func (route upnpRoute) listen() (*net.UDPConn, error) {
 }
 
 type descriptionResult struct {
-	services []Service
-	err      error
+	resolvedDescription
+	err error
 }
 
 type descriptionReport struct {
@@ -104,7 +102,7 @@ func (d *descriptionReport) Unwrap() error { return d.cause }
 // A slow description must not block receiving another IGD's reply or
 // retransmitting within MX. Each distinct location starts at most one GET.
 // Only this goroutine publishes, so consumers observe whole descriptions.
-func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo, publish func([]Service) bool, observe func(r.Event)) error {
+func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo, publish publishServices, observe func(r.Event)) error {
 	work, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	stop := context.AfterFunc(work, func() { _ = conn.Close() })
@@ -141,11 +139,14 @@ func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo
 			pending++
 			fetched++
 			workers.Go(func() {
-				services, err := route.description(work, location, do)
-				results <- descriptionResult{services, err}
+				description, err := route.description(work, location, do)
+				results <- descriptionResult{description, err}
 			})
 		case result := <-results:
 			pending--
+			if observe != nil && ctx.Err() == nil {
+				route.observeDescription(result.resolvedDescription, observe)
+			}
 			switch {
 			case result.err != nil:
 				failures = append(failures, result.err)
@@ -259,14 +260,35 @@ func (s *ssdpScan) observeRejected(ctx context.Context, raw string) {
 		return
 	}
 	s.rejected[traced] = struct{}{}
-	// SSDP discovery is route-scoped rather than endpoint-scoped, so
-	// only route generation, egress, and gateway identity are attributed.
-	s.observe(r.Event{
-		Kind:      "upnp-location-rejected",
-		Endpoint:  r.Endpoint{Generation: s.route.generation, Egress: s.route.egress},
-		GatewayID: s.route.gateway.String(),
-		Error:     fmt.Errorf("%w: %q", r.ErrInvalidResponse, traced),
-	})
+	s.observe(s.route.event("upnp-location-rejected", fmt.Errorf("%w: %q", r.ErrInvalidResponse, traced)))
+}
+
+// A scan can serve several endpoints. Attribute its decisions to the route
+// without copying paths or private query data from the description.
+func (route upnpRoute) event(kind string, err error) r.Event {
+	return r.Event{
+		Kind:      kind,
+		Endpoint:  r.Endpoint{Generation: route.generation, Egress: route.egress},
+		GatewayID: route.gateway.String(),
+		Error:     err,
+	}
+}
+
+func (route upnpRoute) observeDescription(doc resolvedDescription, observe func(r.Event)) {
+	switch doc.base {
+	case baseSelected:
+		observe(route.event("upnp-urlbase-selected", nil))
+	case baseEmpty:
+		observe(route.event("upnp-urlbase-empty", nil))
+	case baseMalformed:
+		observe(route.event("upnp-urlbase-fallback", fmt.Errorf("%w: duplicate or nested URLBase", r.ErrInvalidResponse)))
+	case baseRejected:
+		observe(route.event("upnp-urlbase-fallback", fmt.Errorf("%w: unusable gateway URLBase", r.ErrInvalidResponse)))
+	}
+	if skipped := doc.rejected; skipped != (serviceRejections{}) {
+		observe(route.event("upnp-services-skipped", fmt.Errorf("%w: ipv4=%d ipv6=%d unknown=%d usable=%d",
+			r.ErrInvalidResponse, skipped.ipv4, skipped.ipv6, skipped.unknown, len(doc.services))))
+	}
 }
 
 func truncateTracedLocation(raw string) string {
@@ -340,28 +362,25 @@ func readLocation(conn ssdpSocket, buffer []byte, gateway netip.Addr) (location,
 	if strings.TrimSpace(location) == "" {
 		return "", "", nil
 	}
-	if !validControlURL(location, gateway) {
+	parsed, ok := parseControlURL(location, gateway)
+	if !ok {
 		return "", location, nil
 	}
-	return location, "", nil
+	return parsed.String(), "", nil
 }
 
-func (route upnpRoute) description(ctx context.Context, location string, do HTTPDo) ([]Service, error) {
+func (route upnpRoute) description(ctx context.Context, location string, do HTTPDo) (resolvedDescription, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
-		return nil, err
+		return resolvedDescription{}, &requestError{descriptionOperation, err}
 	}
 	response, err := do(req)
 	if err != nil {
-		// Description URLs come from the network and can carry private query data.
-		if requestErr, ok := errors.AsType[*url.Error](err); ok {
-			return nil, requestErr.Err
-		}
-		return nil, err
+		return resolvedDescription{}, &requestError{descriptionOperation, err}
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("UPnP description HTTP %d: %w", response.StatusCode, r.ErrUnavailable)
+		return resolvedDescription{}, fmt.Errorf("UPnP description HTTP %d: %w", response.StatusCode, r.ErrUnavailable)
 	}
-	return ParseDescription(response.Body, location, route.gateway, route.egress)
+	return route.resolveDescription(response.Body, location)
 }

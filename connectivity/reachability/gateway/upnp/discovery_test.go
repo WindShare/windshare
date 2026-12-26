@@ -17,13 +17,21 @@ import (
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
+func (publish publishServices) offer(services ...Service) bool {
+	candidates := make([]serviceCandidate, len(services))
+	for i, svc := range services {
+		candidates[i].Service = svc
+	}
+	return publish(candidates)
+}
+
 func TestAutoUPnPConcurrentEndpointsShareOnlyDiscovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		route := testUPnPRoute()
 		var discovers, writes, deletes atomic.Int32
 		unblock := make(chan struct{})
 		client := &Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
-			discover: func(ctx context.Context, got upnpRoute, publish func([]Service) bool) error {
+			discover: func(ctx context.Context, got upnpRoute, publish publishServices) error {
 				discovers.Add(1)
 				if got != route {
 					return errors.New("unexpected route")
@@ -33,7 +41,7 @@ func TestAutoUPnPConcurrentEndpointsShareOnlyDiscovery(t *testing.T) {
 				case <-ctx.Done():
 					return ctx.Err()
 				}
-				publish([]Service{service(WANIPv1)})
+				publish.offer(service(WANIPv1))
 				return nil
 			},
 			HTTP: func(req *http.Request) (*http.Response, error) {
@@ -99,8 +107,8 @@ func confirmFirstService(ctx context.Context, cache *upnpCache, route upnpRoute,
 			return Service{}, err
 		}
 		if changed == nil {
-			candidates.confirm(first)
-			return first, nil
+			candidates.confirm(first.Service)
+			return first.Service, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -117,15 +125,15 @@ func TestUPnPCachePartialDescriptions(t *testing.T) {
 		var cache upnpCache
 		first, second := make(chan struct{}), make(chan struct{})
 		var calls atomic.Int32
-		discover := func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+		discover := func(ctx context.Context, _ upnpRoute, publish publishServices) error {
 			calls.Add(1)
 			<-first
-			if publish([]Service{ipv6Service(WANIPv1)}) {
+			if publish.offer(ipv6Service(WANIPv1)) {
 				return errors.New("stopped after inapplicable service")
 			}
 			select {
 			case <-second:
-				publish([]Service{ipv6Service(WANIPv6Firewall)})
+				publish.offer(ipv6Service(WANIPv6Firewall))
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -168,11 +176,11 @@ func TestUPnPCacheExpiryAndIsolation(t *testing.T) {
 		route := testUPnPRoute()
 		var calls atomic.Int32
 		missing := errors.New("no IGD")
-		discover := func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+		discover := func(ctx context.Context, _ upnpRoute, publish publishServices) error {
 			if calls.Add(1) == 1 {
 				return missing
 			}
-			publish([]Service{service(WANIPv2)})
+			publish.offer(service(WANIPv2))
 			return nil
 		}
 		check := func(key upnpRoute, want int32, wantErr error) {
@@ -230,11 +238,11 @@ func TestUPnPCacheRetiresLastWaiterAndRejectsLateReply(t *testing.T) {
 		old := make(chan error, 1)
 		retired, release := make(chan struct{}), make(chan struct{})
 		go func() {
-			_, err := confirmFirstService(ctx, &cache, route, route.local, func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+			_, err := confirmFirstService(ctx, &cache, route, route.local, func(ctx context.Context, _ upnpRoute, publish publishServices) error {
 				<-ctx.Done()
 				close(retired)
 				<-release
-				publish([]Service{service(WANIPv1)})
+				publish.offer(service(WANIPv1))
 				return nil
 			})
 			old <- err
@@ -245,8 +253,8 @@ func TestUPnPCacheRetiresLastWaiterAndRejectsLateReply(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-retired
-		discover := func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-			publish([]Service{service(WANIPv2)})
+		discover := func(_ context.Context, _ upnpRoute, publish publishServices) error {
+			publish.offer(service(WANIPv2))
 			return nil
 		}
 		for i := range 2 {
@@ -502,7 +510,7 @@ func TestAutoUPnPEmptyScanCooldownLifecycle(t *testing.T) {
 					DiscoveryLocal: tc.route.local,
 					Observe:        observe,
 					HTTP:           func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil },
-					discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
+					discover: func(ctx context.Context, key upnpRoute, publish publishServices) error {
 						scans.Add(1)
 						socket := &ssdpFixture{target: tc.target}
 						serviceKind := tc.mismatchType
@@ -513,6 +521,10 @@ func TestAutoUPnPEmptyScanCooldownLifecycle(t *testing.T) {
 							socket.replies = []ssdpReply{{source: tc.router, location: tc.location}}
 						}
 						return searchSSDP(ctx, socket, key, func(*http.Request) (*http.Response, error) {
+							if serviceKind == tc.mismatchType {
+								body := "<root>" + serviceXML(serviceKind, "/ctl") + serviceXML(serviceKind, "") + "</root>"
+								return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+							}
 							return ssdpDescription(serviceKind), nil
 						}, publish, observe)
 					},
@@ -710,7 +722,7 @@ func TestAutoUPnPEmptyScanCooldownGuards(t *testing.T) {
 						}
 						return successfulMapping(req), nil
 					},
-					discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
+					discover: func(ctx context.Context, key upnpRoute, publish publishServices) error {
 						if scans.Add(1) == 1 {
 							return searchSSDP(ctx, tc.firstSocket(), key, tc.firstDesc, publish, nil)
 						}
@@ -753,7 +765,7 @@ func TestUPnPCacheEmptyScanPreservesConfirmedServiceAndPolicyCooldown(t *testing
 			release := make(chan struct{})
 			done := make(chan error, 1)
 			go func() {
-				_, err := confirmFirstService(t.Context(), &cache, route, v6, func(ctx context.Context, _ upnpRoute, _ func([]Service) bool) error {
+				_, err := confirmFirstService(t.Context(), &cache, route, v6, func(ctx context.Context, _ upnpRoute, _ publishServices) error {
 					<-release
 					return errDiscoveryEmpty
 				})
@@ -786,7 +798,7 @@ func TestUPnPCacheEmptyScanPreservesConfirmedServiceAndPolicyCooldown(t *testing
 			release := make(chan struct{})
 			done := make(chan error, 1)
 			go func() {
-				_, err := confirmFirstService(t.Context(), &cache, route, v6, func(ctx context.Context, _ upnpRoute, _ func([]Service) bool) error {
+				_, err := confirmFirstService(t.Context(), &cache, route, v6, func(ctx context.Context, _ upnpRoute, _ publishServices) error {
 					<-release
 					return errDiscoveryEmpty
 				})
