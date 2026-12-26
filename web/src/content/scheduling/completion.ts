@@ -8,9 +8,16 @@ const RELAY_COST_FACTOR = 1.1
 const STALE_EVIDENCE_COST_FACTOR = 2
 
 export type ResponseSample = Readonly<{ bytes: number; milliseconds: number }>
+type PartialService = Readonly<{ bytesPerSecond: number; firstReceiptMilliseconds: number; fraction: number }>
+type ResponseEvidence = Readonly<{
+  kind: 'response' | 'stale-response'
+  response: ResponseSample | undefined
+  firstReceiptMilliseconds: number
+  partial?: PartialService
+}>
 export type DeliverySample =
   | { readonly kind: 'unknown' }
-  | { readonly kind: 'response' | 'stale-response'; readonly response: ResponseSample | undefined; readonly firstReceiptMilliseconds: number }
+  | ResponseEvidence
   | { readonly kind: 'service' | 'stale-service'; readonly bytesPerSecond: number; readonly firstReceiptMilliseconds: number }
 
 export interface DeliveryLoad {
@@ -41,11 +48,33 @@ export function estimateUnqueued(sample: DeliverySample, bytes: number): number 
   if ('bytesPerSecond' in sample) {
     return serviceTime(sample.firstReceiptMilliseconds, bytes, sample.bytesPerSecond)
   }
+  return responseTime(sample, bytes, INITIAL_BLOCK_MILLISECONDS)
+}
+
+function responseTime(sample: ResponseEvidence, bytes: number, limit: number): number {
   const { response, firstReceiptMilliseconds } = sample
   if (!response) return Math.max(firstReceiptMilliseconds, INITIAL_BLOCK_MILLISECONDS)
   const scaled = response.milliseconds * bytes / response.bytes
-  const limit = Math.max(INITIAL_BLOCK_MILLISECONDS, response.milliseconds)
-  return Math.max(firstReceiptMilliseconds, Math.min(limit, scaled))
+  return Math.max(firstReceiptMilliseconds, Math.min(Math.max(limit, response.milliseconds), scaled))
+}
+
+/** For selection, cap only the extrapolation beyond observed latency. The
+ * conservative queue reservation must not flatten dissimilar paths into ties. */
+export function estimateForRanking(load: DeliveryLoad, bytes: number): DeliveryEstimate {
+  const { sample } = load
+  if (!('response' in sample) || !sample.response) return estimateCompletion(load, bytes)
+  // Limit only the cost of the extra bytes beyond the complete response.
+  const observed = Math.max(sample.firstReceiptMilliseconds, sample.response.milliseconds)
+  const own = responseTime(sample, bytes, observed + INITIAL_BLOCK_MILLISECONDS)
+  const estimate = estimateRemaining(load, bytes, own)
+  const { partial } = sample
+  if (!partial) return estimate
+  // A tiny tail's inverse rate can grow as 1/bytes. Quadratic weighting
+  // makes its influence vanish, especially for sizes beyond the observation.
+  const weight = partial.fraction ** 2 * Math.min(1, sample.response.bytes / bytes)
+  const queue = load.remainingBytes * 1000 / partial.bytesPerSecond
+  const projected = serviceTime(Math.max(queue, partial.firstReceiptMilliseconds), bytes, partial.bytesPerSecond)
+  return { evidence: sample.kind, milliseconds: estimate.milliseconds + weight * (projected - estimate.milliseconds) }
 }
 
 export function estimateQueueMilliseconds(load: DeliveryLoad): number {

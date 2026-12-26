@@ -132,8 +132,10 @@ progress-counter reset, or 10 seconds without network demand rearms exploration;
 result clears inconclusive history. Initial connectivity and recovery keep their own policy.
 
 Each content lane starts one cold block request. First receipt grants limited admission credit.
-Complete responses guide nearby sizes. Timed continuations with enough payload establish sustained
-throughput, allowing up to 250 ms of extra traffic beyond the response delay while streaming.
+Complete responses guide nearby sizes. For larger blocks, ranking retains observed latency
+even when reservations reach the bootstrap cap. Short timed tails influence ranking gradually.
+They accumulate across responses without idle time until enough payload establishes throughput,
+allowing up to 250 ms of extra traffic beyond the response delay while streaming.
 Cold starts can add one response round trip before filling a fast lane. Idle measurements expire;
 cancellation releases queued admission without starting a protocol inactivity
 deadline. Browser `content_scheduling.admission` records include the wait, unfinished bytes and
@@ -145,7 +147,9 @@ reader's concurrency and a 64 MiB output buffer budget. A separate 64 MiB block 
 shared results, request attempts, and idle cache. Cache borrows unreserved space; its retention limit
 can be reduced to zero without restricting transfers. Budget offers rotate between readers. A blocked
 output frontier can trigger one duplicate rescue; two rescue attempts may run concurrently, independently
-of exploration. Canceled attempts retain lease ownership until they settle. Idle downloads generate no probes.
+of exploration. A measured slowdown far beyond the initial forecast can justify one trial
+on a response-only lane if no stronger rescue is available. Canceled attempts retain lease
+ownership until they settle. Idle downloads generate no probes.
 
 Directory, revision, and lease requests use a separate latency router with per-kind response samples,
 pending request reservations, and content queue estimates. Before throughput is measured, each

@@ -3,7 +3,8 @@ import { EVIDENCE_LIFETIME_MILLISECONDS, MINIMUM_SAMPLE_MILLISECONDS, type Deliv
 const RECEIVE_AHEAD_MILLISECONDS = 250
 const SAMPLE_WINDOW_MILLISECONDS = 250
 const SAMPLE_WEIGHT = 0.25
-// A short final fragment may be dominated by framing and callback latency.
+// Require half a fragment of timed payload across bursts. A single
+// framing-sized tail is too sensitive to callback scheduling.
 const MINIMUM_FRAGMENT_FRACTION = 0.5
 type TimedResponse = ResponseSample & { readonly at: number }
 
@@ -20,6 +21,7 @@ export class DeliverySamples {
   #since = 0
   #bytes = 0
   #minimumBytes = 0
+  #tails: { since: number; bytes: number; rate: number; target: number } | undefined
 
   get #lifetime(): number { return Math.max(EVIDENCE_LIFETIME_MILLISECONDS, 2 * this.#baseDelay) }
 
@@ -28,7 +30,15 @@ export class DeliverySamples {
     const stale = now - this.#lastReceipt > this.#lifetime
     // A run of tiny files can keep the path alive without confirming its old rate.
     if (this.#lastService === undefined || (this.#lastReceipt !== this.#lastService && now - this.#lastService > this.#lifetime)) {
-      return { kind: stale ? 'stale-response' : 'response', response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay }
+      const sample = { response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay }
+      const tails = this.#tails
+      if (!stale && tails && now - tails.since <= this.#lifetime) {
+        return { kind: 'response', ...sample, partial: {
+          bytesPerSecond: tails.rate, firstReceiptMilliseconds: this.#baseDelay,
+          fraction: tails.bytes / tails.target,
+        } }
+      }
+      return { kind: stale ? 'stale-response' : 'response', ...sample }
     }
     return { kind: stale ? 'stale-service' : 'service', bytesPerSecond: this.#rate, firstReceiptMilliseconds: this.#baseDelay }
   }
@@ -77,14 +87,28 @@ export class DeliverySamples {
     this.#lastReceipt = now
   }
 
-  continuation(now: number, bytes: number): void {
+  continuation(now: number, bytes: number, endOfBurst: boolean): void {
     this.#lastReceipt = now
     this.#bytes += bytes
     const elapsed = now - this.#since
     // Coalesced callbacks have no measurable service interval. Carry their
     // bytes forward until the clock actually advances.
-    if (elapsed < MINIMUM_SAMPLE_MILLISECONDS || this.#bytes < this.#minimumBytes) return
-    const observed = this.#bytes * 1000 / elapsed
+    if (elapsed < MINIMUM_SAMPLE_MILLISECONDS) return
+    let observed = this.#bytes * 1000 / elapsed
+    if (this.#bytes < this.#minimumBytes) {
+      // Only fold a finished interval once. Each new burst starts its
+      // own clock after first receipt, excluding idle gaps and latency.
+      if (!endOfBurst) return
+      if (!this.#tails || now - this.#tails.since > this.#lifetime) {
+        this.#tails = { since: now, bytes: 0, rate: 0, target: this.#minimumBytes }
+      }
+      // A delayed framing-sized tail must not dominate the next burst.
+      this.#tails.bytes += this.#bytes
+      this.#tails.rate += (observed - this.#tails.rate) * this.#bytes / this.#tails.bytes
+      if (this.#tails.bytes < this.#tails.target) return
+      observed = this.#tails.rate
+    }
+    this.#tails = undefined
     this.#rate = this.#lastService === undefined || now - this.#lastService > this.#lifetime || observed < this.#rate
       ? observed : this.#rate + SAMPLE_WEIGHT * (observed - this.#rate)
     this.#lastService = now

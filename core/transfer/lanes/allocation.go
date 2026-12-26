@@ -240,10 +240,12 @@ func compareLaneDelivery(left, right *laneState, bytes uint64, now time.Time) in
 	if order := cmp.Compare(left.failures, right.failures); order != 0 {
 		return order
 	}
-	if order := lanescheduling.CompareDelivery(left.receive.EstimateCompletion(bytes, now), right.receive.EstimateCompletion(bytes, now)); order != 0 {
+	leftRank := lanescheduling.EstimateForRanking(left.receive.Load(now), bytes)
+	rightRank := lanescheduling.EstimateForRanking(right.receive.Load(now), bytes)
+	if order := lanescheduling.CompareDelivery(leftRank, rightRank); order != 0 {
 		return order
 	}
-	if order := cmp.Compare(laneCompletionCost(left, bytes, now), laneCompletionCost(right, bytes, now)); order != 0 {
+	if order := cmp.Compare(laneCompletionCost(left, leftRank), laneCompletionCost(right, rightRank)); order != 0 {
 		return order
 	}
 	if order := cmp.Compare(left.inflight, right.inflight); order != 0 {

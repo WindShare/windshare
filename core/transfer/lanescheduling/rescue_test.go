@@ -26,6 +26,16 @@ func TestFrontierRescuePolicy(t *testing.T) {
 			initial:  recent(600 * time.Millisecond), alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: 10 * time.Millisecond},
 		},
 		{
+			name:     "overdue stream is already near completion",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second, Remaining: recent(100 * time.Millisecond)},
+			initial:  cold, alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: 10 * time.Millisecond},
+		},
+		{
+			name:     "unmeasured progress cannot spend a trial",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second, Remaining: DeliveryEstimate{Evidence: DeliveryResponse, Duration: time.Second}},
+			initial:  cold, alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: 10 * time.Millisecond},
+		},
+		{
 			name: "minimum delay protects transient startup",
 			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: MinimumRescueDelay - time.Millisecond,
 				Silent: MinimumRescueDelay - time.Millisecond, Remaining: cold},

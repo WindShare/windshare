@@ -109,7 +109,8 @@ export interface LaneSetOptions {
   readonly onRequestScheduled?: (observation: RequestSchedulingObservation) => void
   readonly dispatchSequence?: BlockDispatchSequenceAuthority
   readonly onBlockDispatched?: (observation: BlockDispatchObservation) => void
-  readonly onBlockFetched?: (observation: BlockRouteObservation, timing: BlockDeliveryTiming) => void
+  readonly onBlockFetched?: (observation: BlockRouteObservation) => void
+  readonly onBlockDelivered?: (observation: BlockRouteObservation, timing: BlockDeliveryTiming) => void
 }
 
 interface PendingLane {
@@ -144,6 +145,7 @@ export class LaneSet {
   readonly #dispatchSequence: BlockDispatchSequenceAuthority
   readonly #onBlockDispatched: (observation: BlockDispatchObservation) => void
   readonly #onBlockFetched: NonNullable<LaneSetOptions['onBlockFetched']>
+  readonly #onBlockDelivered: LaneSetOptions['onBlockDelivered']
   readonly #now: () => number
   readonly #onBlockScheduled: ((observation: BlockSchedulingObservation) => void) | undefined
   readonly #onBlockRetry: ((observation: BlockRetryObservation) => void) | undefined
@@ -163,6 +165,7 @@ export class LaneSet {
     this.#dispatchSequence = options.dispatchSequence ?? new BlockDispatchSequenceAuthority()
     this.#onBlockDispatched = options.onBlockDispatched ?? (() => undefined)
     this.#onBlockFetched = options.onBlockFetched ?? (() => undefined)
+    this.#onBlockDelivered = options.onBlockDelivered
   }
 
   add(lane: BlockLane, route: BlockTransportRoute, laneEpoch = 0): void {
@@ -535,11 +538,15 @@ export class LaneSet {
 
   #observeFetched({ state, observation, record, timing }: FetchedBlock): void {
     this.#authenticatedBytes += record.data.byteLength
+    const delivered = Object.freeze({ ...observation, usefulBytes: record.data.byteLength })
+    try {
+      this.#onBlockDelivered?.(delivered, timing)
+    } catch { /* A trace failure cannot suppress route attribution. */ }
     // A retired route may finish valid content, but cannot attest which replacement path carried it.
     if (!this.#isActiveLane(state)) return
     deliveredRoutes.set(record, state.route)
     try {
-      this.#onBlockFetched(Object.freeze({ ...observation, usefulBytes: record.data.byteLength }), timing)
+      this.#onBlockFetched(delivered)
     } catch {
       // Diagnostics cannot become transfer authority or corrupt an authenticated success.
     }

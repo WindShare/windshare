@@ -76,12 +76,12 @@ func (s *Set) admitLaneLocked(state *laneState, demand Demand, claim CapacityCla
 		started: started, expected: expected, load: load, purpose: lanescheduling.Content}, nil, nil
 }
 
-func laneCompletionCost(state *laneState, bytes uint64, now time.Time) float64 {
+func laneCompletionCost(state *laneState, estimate lanescheduling.DeliveryEstimate) float64 {
 	factor := 1.0
 	if state.route != RouteDirect {
 		factor = lanescheduling.RelayCostFactor
 	}
-	return lanescheduling.Cost(lanescheduling.ConservativeDuration(state.receive.EstimateCompletion(bytes, now)), factor)
+	return lanescheduling.Cost(lanescheduling.ConservativeDuration(estimate), factor)
 }
 
 func (a *laneAdmission) progressLocked(now time.Time) lanescheduling.DeliveryProgress {
@@ -185,11 +185,19 @@ func (s *Set) allocateRescueLocked(pending *pendingAdmission, now time.Time) {
 	var best *laneState
 	var reason lanescheduling.RescueReason
 	for _, candidate := range ordered {
-		reason = lanescheduling.RescueDecision(progress, pending.rescueOf.expected, candidate.receive.EstimateCompletion(bytes, now))
-		if reason != "" {
-			best = candidate
-			break
+		decision := lanescheduling.RescueDecision(progress, pending.rescueOf.expected, candidate.receive.EstimateCompletion(bytes, now))
+		if decision == "" {
+			continue
 		}
+		// A forecast miss justifies a trial only if no stronger rescue is due.
+		if decision == lanescheduling.RescueForecastOverdue {
+			if best == nil {
+				best, reason = candidate, decision
+			}
+			continue
+		}
+		best, reason = candidate, decision
+		break
 	}
 	if best == nil || !best.receive.Available() {
 		return

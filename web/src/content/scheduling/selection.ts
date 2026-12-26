@@ -3,7 +3,7 @@ import type { BlockReceiveWindow } from './receive-window'
 import type { BlockRouteEligibility, BlockTransportRoute } from '../route-policy'
 import { LanePerformance } from './performance'
 import { LaneSampling } from './sampling'
-import { compareDelivery, completionCost, conservativeDeliveryMilliseconds, fitsReadAhead } from './completion'
+import { compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateForRanking, fitsReadAhead } from './completion'
 import { PROBE_INTERVAL_MILLISECONDS, isExploratoryDispatch, type DispatchPurpose, type RescueReason } from './exploration'
 
 export interface ContentLane {
@@ -59,11 +59,12 @@ export function orderedContentLanes(
 ): ContentLane[] {
   const bytes = demandBytes(work.demand)
   return lanes.filter(candidate => work.routes.allows(candidate.route))
-    .map(lane => ({ lane, estimate: lane.receive.estimateCompletion(bytes) }))
+    .map(lane => {
+      const estimate = estimateForRanking(lane.receive.load(), bytes)
+      return { lane, estimate, cost: completionCost(conservativeDeliveryMilliseconds(estimate), lane.route) }
+    })
     .sort((left, right) => Number(left.lane.failed) - Number(right.lane.failed) ||
-      compareDelivery(left.estimate, right.estimate) ||
-      completionCost(conservativeDeliveryMilliseconds(left.estimate), left.lane.route) -
-        completionCost(conservativeDeliveryMilliseconds(right.estimate), right.lane.route) ||
+      compareDelivery(left.estimate, right.estimate) || left.cost - right.cost ||
       left.lane.inflight - right.lane.inflight || left.lane.lane.id - right.lane.lane.id)
     .map(candidate => candidate.lane)
 }
@@ -74,12 +75,14 @@ export function selectRescue(
   lanes: readonly ContentLane[], work: ContentWork, eligible: (lane: ContentLane) => boolean,
   decide: (lane: ContentLane) => RescueReason | undefined,
 ): { lane: ContentLane; reason: RescueReason } | undefined {
+  let fallback: ContentLane | undefined
   for (const lane of orderedContentLanes(lanes, work)) {
     if (!eligible(lane)) continue
     const reason = decide(lane)
-    if (reason !== undefined) return { lane, reason }
+    if (reason === 'forecast-overdue') fallback ??= lane
+    else if (reason !== undefined) return { lane, reason }
   }
-  return undefined
+  return fallback && { lane: fallback, reason: 'forecast-overdue' }
 }
 
 function probeOpportunity(lane: ContentLane, item: ContentWork, priority: ContentPriority | undefined,

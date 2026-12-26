@@ -39,6 +39,12 @@ type ResponseSample struct {
 	Duration time.Duration
 }
 
+type partialService struct {
+	bytesPerSecond    float64
+	firstReceiptDelay time.Duration
+	fraction          float64
+}
+
 // DeliveryLoad describes network supply, not authenticated plaintext or retained output.
 type DeliveryLoad struct {
 	RemainingBytes    uint64
@@ -47,6 +53,7 @@ type DeliveryLoad struct {
 	BytesPerSecond    float64
 	FirstReceiptDelay time.Duration
 	Response          ResponseSample
+	partial           partialService
 }
 
 type DeliveryEstimate struct {
@@ -71,15 +78,42 @@ func EstimateUnqueued(load DeliveryLoad, bytes uint64) time.Duration {
 		return InitialBlockTime
 	}
 	if load.Evidence.HasService() {
-		return estimateService(load, bytes, load.FirstReceiptDelay)
+		return estimateService(load.BytesPerSecond, bytes, load.FirstReceiptDelay)
 	}
+	return responseTime(load, bytes, InitialBlockTime)
+}
+
+func responseTime(load DeliveryLoad, bytes uint64, limit time.Duration) time.Duration {
 	sample := load.Response
 	if sample.Bytes == 0 {
 		return max(load.FirstReceiptDelay, InitialBlockTime)
 	}
 	scaled := sample.Duration.Seconds() * float64(bytes) / float64(sample.Bytes)
-	limit := max(InitialBlockTime, sample.Duration)
-	return max(load.FirstReceiptDelay, min(limit, boundedEstimate(scaled, MinimumSampleTime)))
+	return max(load.FirstReceiptDelay, min(max(limit, sample.Duration), boundedEstimate(scaled, MinimumSampleTime)))
+}
+
+// EstimateForRanking caps extrapolation beyond observed latency. The
+// conservative queue reservation must not flatten dissimilar paths into ties.
+func EstimateForRanking(load DeliveryLoad, bytes uint64) DeliveryEstimate {
+	if load.Response.Bytes == 0 || load.Evidence.HasService() || load.Evidence == DeliveryUnknown {
+		return EstimateCompletion(load, bytes)
+	}
+	// The complete response may have taken much longer than its first
+	// fragment. Limit only the cost of the unobserved extra bytes.
+	observed := max(load.FirstReceiptDelay, load.Response.Duration)
+	own := responseTime(load, bytes, observed+InitialBlockTime)
+	estimate := queuedResponse(load, own)
+	partial := load.partial
+	if partial.bytesPerSecond == 0 {
+		return estimate
+	}
+	// A tiny tail's inverse rate can grow as 1/bytes. Quadratic weighting
+	// makes its influence vanish, especially for sizes beyond the observation.
+	weight := partial.fraction * partial.fraction * min(1, float64(load.Response.Bytes)/float64(max(1, bytes)))
+	queue := boundedEstimate(float64(load.RemainingBytes)/partial.bytesPerSecond, 0)
+	projected := estimateService(partial.bytesPerSecond, bytes, max(queue, partial.firstReceiptDelay))
+	estimate.Duration += time.Duration(weight * float64(projected-estimate.Duration))
+	return estimate
 }
 
 // EstimateQueue counts only bytes still expected from the transport.
@@ -97,17 +131,17 @@ func EstimateCompletion(load DeliveryLoad, bytes uint64) DeliveryEstimate {
 	if !load.Evidence.HasService() {
 		return queuedResponse(load, EstimateUnqueued(load, bytes))
 	}
-	return DeliveryEstimate{Evidence: load.Evidence, Duration: estimateService(load, bytes, max(EstimateQueue(load), load.FirstReceiptDelay))}
+	return DeliveryEstimate{Evidence: load.Evidence, Duration: estimateService(load.BytesPerSecond, bytes, max(EstimateQueue(load), load.FirstReceiptDelay))}
 }
 
 func queuedResponse(load DeliveryLoad, own time.Duration) DeliveryEstimate {
 	return DeliveryEstimate{Evidence: load.Evidence, Duration: min(MaximumEstimate, max(MinimumSampleTime, EstimateQueue(load)+own))}
 }
 
-func estimateService(load DeliveryLoad, bytes uint64, delay time.Duration) time.Duration {
+func estimateService(rate float64, bytes uint64, delay time.Duration) time.Duration {
 	// New response latency overlaps existing transmission, rather than adding
 	// another round trip to every block already in the pipeline.
-	seconds := delay.Seconds() + float64(max(bytes, 1))/load.BytesPerSecond
+	seconds := delay.Seconds() + float64(max(bytes, 1))/rate
 	return boundedEstimate(seconds, MinimumSampleTime)
 }
 

@@ -308,6 +308,7 @@ function projectContentScheduling(event: ContentSchedulingTraceEvent): Readonly<
         first_receipt_ms: Math.round(event.admission.firstReceiptMilliseconds),
         unqueued_ms: Math.round(event.admission.unqueuedMilliseconds),
         queue_ms: Math.round(event.admission.queueMilliseconds),
+        ranking_ms: Math.round(event.admission.rankingMilliseconds),
       },
     }),
   }

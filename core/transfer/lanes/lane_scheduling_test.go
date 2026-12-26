@@ -243,7 +243,7 @@ func TestDeliveryRanksNearbySizesAndOutstandingLargeWork(t *testing.T) {
 	}
 }
 
-func TestRescueSkipsCheaperResponseWithoutService(t *testing.T) {
+func TestMeasuredRescueOutranksCheaperOverdueTrial(t *testing.T) {
 	const block = 1 << 20
 	const fragment = 65448
 	set := newBoundaryLaneSet(t, 124)
@@ -265,13 +265,16 @@ func TestRescueSkipsCheaperResponseWithoutService(t *testing.T) {
 	for ms := 50; ms <= 650; ms += 150 {
 		primary.permit.Receive(fragment, at(ms))
 	}
-	seedDelivery(small, 4096, 160*time.Millisecond, at(160))
+	seedDelivery(small, 4096, 10*time.Millisecond, at(160))
 	stream := bulk.receive.TryReserve(128000, start)
 	stream.Receive(fragment, at(125))
 	stream.Receive(128000-fragment, at(135))
 	stream.Close()
 	if compareLaneDelivery(small, bulk, block, set.now()) >= 0 {
 		t.Fatal("fixture must rank the small response first for ordinary work")
+	}
+	if reason := lanescheduling.RescueDecision(primary.progressLocked(set.now()), primary.expected, small.receive.EstimateCompletion(block, set.now())); reason != lanescheduling.RescueForecastOverdue {
+		t.Fatalf("expected a fallback trial, got %q", reason)
 	}
 	descriptor, _ := benchmarkTransferData(t, block, 1)
 	rescue := set.queueRescue(t.Context(), Request{Demand: validDemand(t, descriptor, 0)}, map[Identity]struct{}{slow.identity: {}}, primary)

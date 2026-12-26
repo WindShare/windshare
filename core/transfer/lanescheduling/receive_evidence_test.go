@@ -132,6 +132,59 @@ func TestCompleteBurstsAndShortTailsProvideSizeButNotCapacity(t *testing.T) {
 	}
 }
 
+func TestShortIntervalsInfluenceRankingWithoutRenewingOldService(t *testing.T) {
+	const fragment = 65448
+	const bytes = fragment + fragment/2 - 1
+	var w ReceiveWindow
+	now := time.Unix(1, 0)
+	burst := func() {
+		p := w.TryReserve(bytes, now)
+		now = now.Add(70 * time.Millisecond)
+		p.Receive(fragment, now)
+		now = now.Add(3 * time.Millisecond)
+		p.Receive(bytes-fragment, now)
+		p.Close()
+	}
+	burst()
+	partial := EstimateForRanking(w.Load(now), bytes)
+	if partial.Evidence != DeliveryResponse || partial.Duration < 78*time.Millisecond || partial.Duration > 80*time.Millisecond {
+		t.Fatalf("expected a smooth transition toward the measured projection: %+v", partial)
+	}
+	now = now.Add(EvidenceLifetime / 2)
+	tiny := w.TryReserve(1, now)
+	now = now.Add(70 * time.Millisecond)
+	tiny.Complete(now)
+	tiny.Close()
+	now = now.Add(EvidenceLifetime / 2)
+	burst()
+	if w.Load(now).Evidence != DeliveryResponse {
+		t.Fatal("tiny keepalive refreshed a short interval")
+	}
+	burst()
+	if w.Load(now).Evidence != DeliveryService {
+		t.Fatal("fresh timed intervals did not establish service")
+	}
+}
+
+func TestDelayedTinyTailCannotDominateSubstantialTimedPayload(t *testing.T) {
+	const fragment = 65448
+	var w ReceiveWindow
+	now := time.Unix(1, 0)
+	burst := func(tail uint64, gap time.Duration) {
+		p := w.TryReserve(fragment+tail, now)
+		now = now.Add(70 * time.Millisecond)
+		p.Receive(fragment, now)
+		now = now.Add(gap)
+		p.Receive(tail, now)
+		p.Close()
+	}
+	burst(88, 300*time.Millisecond)
+	burst(fragment/2-1, 3*time.Millisecond)
+	if load := w.Load(now); load.Evidence != DeliveryService || load.BytesPerSecond < 10<<20 {
+		t.Fatalf("short delayed tail collapsed throughput: %+v", load)
+	}
+}
+
 func TestReservationExcludesOtherWorkAndDrainsOnReceipt(t *testing.T) {
 	const small = 8192
 	now := time.Unix(1, 0)

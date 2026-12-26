@@ -1,6 +1,6 @@
 import { DeliverySamples } from './delivery-samples'
 import {
-  estimateCompletion, estimateQueueMilliseconds, estimateRemaining, estimateUnqueued, isStale,
+  estimateCompletion, estimateForRanking, estimateQueueMilliseconds, estimateRemaining, estimateUnqueued, isStale,
   type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 
@@ -12,6 +12,7 @@ export interface BlockReceiveAdmission {
   readonly firstReceiptMilliseconds: number
   readonly unqueuedMilliseconds: number
   readonly queueMilliseconds: number
+  readonly rankingMilliseconds: number
 }
 
 export interface BlockReceivePermit {
@@ -148,7 +149,7 @@ export class BlockReceiveWindow {
         this.#samples.first(now, response.started, received, this.#receiving > 0)
         response.first = false
       } else {
-        this.#samples.continuation(now, received)
+        this.#samples.continuation(now, received, response.remaining === 0 && this.#receiving === 1)
       }
       if (response.remaining > 0 && !receiving) { receiving = true; this.#receiving += 1 }
       if (response.remaining === 0) {
@@ -164,6 +165,7 @@ export class BlockReceiveWindow {
         firstReceiptMilliseconds: sample.kind === 'unknown' ? 0 : sample.firstReceiptMilliseconds,
         unqueuedMilliseconds: response.reservedMilliseconds,
         queueMilliseconds: estimateQueueMilliseconds(load),
+        rankingMilliseconds: estimateForRanking(load, bytes).milliseconds,
       }),
       progress: () => this.#progress(response),
       receive,

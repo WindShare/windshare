@@ -1,0 +1,18 @@
+{
+  "ranking": {
+    "replyBytes": 24000,
+    "fastMs": 69,
+    "slowMs": 102,
+    "requestBytes": 1048576,
+    "firstFragmentMs": 260,
+    "nextFragmentMs": 510
+  },
+  "fragmentBytes": 65448,
+  "bursts": [
+    { "name": "framing-sized tail", "bytes": 65536, "gapMs": 2, "count": 4, "service": false },
+    { "name": "coalesced callbacks", "bytes": 128000, "gapMs": 0, "count": 4, "service": false },
+    { "name": "short independent intervals", "bytes": 76800, "gapMs": 3, "count": 3, "service": true },
+    { "name": "below half a fragment", "bytes": 98171, "gapMs": 3, "count": 2, "service": true },
+    { "name": "exactly half a fragment", "bytes": 98172, "gapMs": 3, "count": 2, "service": true }
+  ]
+}

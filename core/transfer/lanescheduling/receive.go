@@ -77,7 +77,7 @@ func (p *ReceivePermit) Receive(bytes uint64, now time.Time) bool {
 		w.samples.first(now, p.started, received, w.receiving > 0)
 		p.first = false
 	} else {
-		w.samples.continuation(now, received)
+		w.samples.continuation(now, received, p.remaining == 0 && w.receiving == 1)
 	}
 	if p.remaining > 0 && !p.receiving {
 		p.receiving = true

@@ -284,6 +284,7 @@ func (s *Set) fetchLane(
 			"first_receipt_ms", admission.load.FirstReceiptDelay.Milliseconds(),
 			"unqueued_ms", lanescheduling.EstimateUnqueued(admission.load, bytes).Milliseconds(),
 			"queue_ms", lanescheduling.EstimateQueue(admission.load).Milliseconds(),
+			"ranking_ms", lanescheduling.EstimateForRanking(admission.load, bytes).Duration.Milliseconds(),
 			"service_bytes_per_second", admission.load.BytesPerSecond,
 			"delivery_evidence", admission.expected.Evidence, "rescue_reason", admission.rescueReason,
 			"pending_bytes", queued, "bytes_per_second", rate)

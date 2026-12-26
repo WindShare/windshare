@@ -70,6 +70,7 @@ const (
 	RescueFasterDelivery   RescueReason = "faster-delivery"
 	RescueNoProgress       RescueReason = "no-progress"
 	RescueBootstrapOverdue RescueReason = "bootstrap-overdue"
+	RescueForecastOverdue  RescueReason = "forecast-overdue"
 )
 
 func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEstimate) RescueReason {
@@ -102,6 +103,15 @@ func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEsti
 		}
 		if progress.Silent >= silenceThreshold {
 			return RescueNoProgress
+		}
+		// A trickle can miss its forecast indefinitely without going silent.
+		// Spend the frontier's one trial only after a measured slowdown has
+		// already cost two delivery intervals and still has that much left.
+		interval := max(InitialBlockTime, alternativeDuration)
+		if !alternative.Evidence.HasService() && progress.Remaining.Evidence == DeliveryService &&
+			progress.RemainingBytes > 0 && progress.Elapsed >= HedgeDelayFactor*max(initial.Duration, interval) &&
+			progress.Remaining.Duration > HedgeDelayFactor*interval {
+			return RescueForecastOverdue
 		}
 		return ""
 	}

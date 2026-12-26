@@ -1,4 +1,4 @@
-import { conservativeDeliveryMilliseconds, type DeliveryEstimate, type DeliveryProgress } from './completion'
+import { conservativeDeliveryMilliseconds, INITIAL_BLOCK_MILLISECONDS, type DeliveryEstimate, type DeliveryProgress } from './completion'
 
 export const PROBE_INTERVAL_MILLISECONDS = 5000
 export const MINIMUM_RESCUE_MILLISECONDS = 10
@@ -23,7 +23,7 @@ export class LaneRescues {
   release(): void { this.#active -= 1 }
 }
 
-export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdue'
+export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdue' | 'forecast-overdue'
 
 export function rescueDecision(
   progress: DeliveryProgress, initial: DeliveryEstimate, alternative: DeliveryEstimate,
@@ -50,6 +50,13 @@ export function rescueDecision(
     if (progress.silentMilliseconds >= silenceThreshold) {
       return 'no-progress'
     }
+    // A trickle can miss its forecast indefinitely without going silent.
+    // Only spend the frontier's one hedge after a measured slowdown has
+    // already cost two delivery intervals and still has that much left.
+    const interval = Math.max(INITIAL_BLOCK_MILLISECONDS, alternativeMilliseconds)
+    if ((alternative.evidence === 'response' || alternative.evidence === 'stale-response') && progress.remaining.evidence === 'service' &&
+        progress.remainingBytes > 0 && progress.elapsedMilliseconds >= HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, interval) &&
+        progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * interval) return 'forecast-overdue'
     return undefined
   }
   // Unknown alternatives retain a bounded liveness escape, but cannot consume a

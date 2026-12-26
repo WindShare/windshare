@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
+import scenarios from '../../../testdata/transfer/delivery.json'
 import { FileGeometry } from '../../src/content/geometry'
 import { BlockReceiveWindow } from '../../src/content/scheduling/receive-window'
-import { EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS } from '../../src/content/scheduling/completion'
-import { ContentAllocation, selectRescue, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
+import { EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS, estimateForRanking } from '../../src/content/scheduling/completion'
+import { ContentAllocation, orderedContentLanes, selectRescue, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
 import { rescueDecision } from '../../src/content/scheduling/exploration'
 import { LanePerformance } from '../../src/content/scheduling/performance'
 import { LaneSampling } from '../../src/content/scheduling/sampling'
@@ -23,6 +24,109 @@ function lane(id: number, route: ContentLane['route'], now: () => number): Conte
     performance: new LanePerformance(), sampling: new LaneSampling(), receive: new BlockReceiveWindow(now),
     unsubscribeReceive() {}, inflight: 0, failed: false }
 }
+
+describe('delivery scenarios shared with native receivers', () => {
+  it('preserves ranking across lane IDs and can rescue a measured trickle after a capped forecast', () => {
+    const r = scenarios.ranking
+    for (const id of [1, 2]) {
+      let now = 0
+      const slow = lane(id, 'application-relay', () => now)
+      const fast = lane(3 - id, 'application-relay', () => now)
+      const a = slow.receive.tryAcquire(r.replyBytes)!
+      const b = fast.receive.tryAcquire(r.replyBytes)!
+      now = r.fastMs; b.complete(); b.close()
+      now = r.slowMs; a.complete(); a.close()
+      expect(orderedContentLanes([slow, fast], work)[0]).toBe(fast)
+      const initial = slow.receive.estimateCompletion(r.requestBytes)
+      const primary = slow.receive.tryAcquire(r.requestBytes)!
+      expect(slow.receive.estimateQueueMilliseconds()).toBe(INITIAL_BLOCK_MILLISECONDS)
+      const decide = () => rescueDecision(primary.progress(), initial, fast.receive.estimateCompletion(r.requestBytes))
+      now = r.slowMs + r.firstFragmentMs
+      primary.receive(scenarios.fragmentBytes)
+      expect(decide()).toBeUndefined()
+      now = r.slowMs + r.nextFragmentMs
+      primary.receive(scenarios.fragmentBytes)
+      expect(decide()).toBe('forecast-overdue')
+      primary.close()
+    }
+  })
+
+  it('keeps an earlier first receipt from hiding a late completion', () => {
+    const r = scenarios.ranking
+    let now = 0
+    const slow = lane(1, 'application-relay', () => now)
+    const fast = lane(2, 'application-relay', () => now)
+    const a = slow.receive.tryAcquire(r.replyBytes)!
+    const b = fast.receive.tryAcquire(r.replyBytes)!
+    now = r.fastMs
+    a.receive(r.replyBytes - 1)
+    now++
+    b.complete(); b.close()
+    now = r.slowMs
+    a.receive(1); a.close()
+    expect(slow.receive.estimateCompletion(r.requestBytes)).toEqual(fast.receive.estimateCompletion(r.requestBytes))
+    expect(orderedContentLanes([slow, fast], work)[0]).toBe(fast)
+  })
+
+  it.each(scenarios.bursts)('measures only active continuation time for $name', ({ bytes, count, gapMs, service }) => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const tail = bytes - scenarios.fragmentBytes
+    for (let i = 0; i < count; i++) {
+      const p = window.tryAcquire(bytes)!
+      now += 70; p.receive(scenarios.fragmentBytes)
+      now += gapMs; p.receive(tail)
+      p.close()
+      now += 100
+    }
+    const { sample } = window.load()
+    expect(sample.kind).toBe(service ? 'service' : 'response')
+    if (sample.kind === 'service') expect(sample.bytesPerSecond).toBeCloseTo(tail * 1000 / gapMs)
+  })
+})
+
+describe('delivery evidence from short continuations', () => {
+  it('blends short intervals into routing without granting rate authority or preserving old intervals', () => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const fragment = scenarios.fragmentBytes
+    const bytes = fragment + fragment / 2 - 1
+    const burst = () => {
+      const p = window.tryAcquire(bytes)!
+      now += 70; p.receive(fragment)
+      now += 3; p.receive(bytes - fragment)
+      p.close()
+    }
+    burst()
+    const partial = window.load()
+    expect(partial.sample.kind).toBe('response')
+    expect(estimateForRanking(partial, bytes).milliseconds).toBeCloseTo(79, 1)
+    now += EVIDENCE_LIFETIME_MILLISECONDS / 2
+    const tiny = window.tryAcquire(1)!
+    now += 70; tiny.complete(); tiny.close()
+    now += EVIDENCE_LIFETIME_MILLISECONDS / 2
+    burst()
+    expect(window.load().sample.kind).toBe('response')
+    burst()
+    expect(window.load().sample.kind).toBe('service')
+  })
+
+  it('keeps a delayed framing-sized tail from dominating the next substantial interval', () => {
+    const fragment = scenarios.fragmentBytes
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const burst = (tail: number, gap: number) => {
+      const p = window.tryAcquire(fragment + tail)!
+      now += 70; p.receive(fragment)
+      now += gap; p.receive(tail)
+      p.close()
+    }
+    burst(88, 300)
+    burst(fragment / 2 - 1, 3)
+    const { sample } = window.load()
+    expect(sample.kind === 'service' && sample.bytesPerSecond).toBeGreaterThan(10 * MIB)
+  })
+})
 
 describe('delivery evidence and allocation', () => {
   it('keeps nearby sizes on direct and lets an idle relay serve a small file during a large reservation', () => {
@@ -77,7 +181,7 @@ describe('delivery evidence and allocation', () => {
     expect(receive.estimateQueueMilliseconds()).toBe(0)
   })
 
-  it('skips cheaper small-reply evidence when choosing a faster rescue for a moving frontier', () => {
+  it('prefers a measured rescue to a cheaper overdue trial', () => {
     let now = 0
     const fragment = 65448
     const slow = lane(1, 'direct', () => now)
@@ -85,15 +189,17 @@ describe('delivery evidence and allocation', () => {
     const bulk = lane(3, 'turn', () => now)
     const initial = slow.receive.estimateCompletion(MIB)
     const primary = slow.receive.tryAcquire(MIB)!
-    const tiny = small.receive.tryAcquire(4096)!
     const stream = bulk.receive.tryAcquire(128000)!
     now = 50; primary.receive(fragment)
     now = 125; stream.receive(fragment)
     now = 135; stream.receive(128000 - fragment); stream.close()
+    now = 150
+    const tiny = small.receive.tryAcquire(4096)!
     now = 160; tiny.complete(); tiny.close()
     for (now = 200; now <= 650; now += 150) primary.receive(fragment)
     now = 700
-    expect(small.receive.estimateCompletion(MIB).milliseconds).toBeLessThan(bulk.receive.estimateCompletion(MIB).milliseconds)
+    expect(orderedContentLanes([bulk, small], work)[0]).toBe(small)
+    expect(rescueDecision(primary.progress(), initial, small.receive.estimateCompletion(MIB))).toBe('forecast-overdue')
     const choice = selectRescue([slow, small, bulk], work, item => item !== slow,
       item => rescueDecision(primary.progress(), initial, item.receive.estimateCompletion(MIB)))
     expect(choice?.lane).toBe(bulk)

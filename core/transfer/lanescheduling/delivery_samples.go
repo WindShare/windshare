@@ -6,14 +6,28 @@ const (
 	receiveAhead        = 250 * time.Millisecond
 	receiveSampleWindow = 250 * time.Millisecond
 	receiveSampleWeight = 0.25
-	// A short final fragment can be mostly framing. Require a substantial
-	// fraction of a normal fragment across the interval before inferring rate.
+	// Require half a fragment of timed payload across bursts. A single
+	// framing-sized tail is too sensitive to callback scheduling.
 	minimumFragmentFraction = 0.5
 )
 
 type timedResponse struct {
 	ResponseSample
 	at time.Time
+}
+
+type tailSamples struct {
+	since  time.Time
+	bytes  uint64
+	target uint64
+	rate   float64
+}
+
+func (t *tailSamples) add(bytes uint64, rate float64) {
+	// Weight independent intervals by payload. A delayed framing-sized
+	// tail must not dominate the next substantial, well-timed burst.
+	t.bytes += bytes
+	t.rate += (rate - t.rate) * float64(bytes) / float64(t.bytes)
 }
 
 // A physical lane shares one service clock even when responses interleave.
@@ -29,6 +43,7 @@ type deliverySamples struct {
 	since        time.Time
 	bytes        uint64
 	minimumBytes uint64
+	tails        tailSamples
 }
 
 func (s *deliverySamples) lifetime() time.Duration {
@@ -62,6 +77,13 @@ func (s *deliverySamples) load(now time.Time) DeliveryLoad {
 		load.Response = s.largest.ResponseSample
 	case s.latest.at.Equal(s.lastReceipt) || now.Sub(s.latest.at) <= s.lifetime():
 		load.Response = s.latest.ResponseSample
+	}
+	if load.Evidence == DeliveryResponse && s.tails.bytes > 0 && now.Sub(s.tails.since) <= s.lifetime() {
+		load.partial = partialService{
+			bytesPerSecond:    s.tails.rate,
+			firstReceiptDelay: s.baseDelay,
+			fraction:          float64(s.tails.bytes) / float64(s.tails.target),
+		}
 	}
 	return load
 }
@@ -113,15 +135,31 @@ func (s *deliverySamples) first(now, started time.Time, bytes uint64, receiving 
 	s.lastReceipt = now
 }
 
-func (s *deliverySamples) continuation(now time.Time, bytes uint64) {
+func (s *deliverySamples) continuation(now time.Time, bytes uint64, endOfBurst bool) {
 	s.lastReceipt = now
 	s.bytes += bytes
 	elapsed := now.Sub(s.since)
 	// Coalesced callbacks provide bytes but no measurable time interval.
-	if elapsed < MinimumSampleTime || s.bytes < s.minimumBytes {
+	if elapsed < MinimumSampleTime {
 		return
 	}
 	observed := float64(s.bytes) / elapsed.Seconds()
+	if s.bytes < s.minimumBytes {
+		// Only fold a finished interval once. Each new burst starts its
+		// own clock after first receipt, excluding idle gaps and latency.
+		if !endOfBurst {
+			return
+		}
+		if s.tails.since.IsZero() || now.Sub(s.tails.since) > s.lifetime() {
+			s.tails = tailSamples{since: now, target: s.minimumBytes}
+		}
+		s.tails.add(s.bytes, observed)
+		if s.tails.bytes < s.tails.target {
+			return
+		}
+		observed = s.tails.rate
+	}
+	s.tails = tailSamples{}
 	if s.lastService.IsZero() || now.Sub(s.lastService) > s.lifetime() || observed < s.rate {
 		s.rate = observed
 	} else {
