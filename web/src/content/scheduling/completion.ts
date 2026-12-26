@@ -13,7 +13,8 @@ type ResponseEvidence = Readonly<{
   kind: 'response' | 'stale-response'
   response: ResponseSample | undefined
   firstReceiptMilliseconds: number
-  overlap: Readonly<{ baseMilliseconds: number; extraMilliseconds: number; spacingMilliseconds: number; bytes: number }> | undefined
+  overlap: Readonly<{ baseMilliseconds: number; extraMilliseconds: number; bytes: number }> | undefined
+  pace?: Readonly<{ millisecondsPerByte: number; horizonMilliseconds: number }>
   partial?: PartialService
 }>
 export type DeliverySample =
@@ -31,10 +32,6 @@ export interface DeliveryLoad {
 // when most requested bytes are outside the observed reply.
 export function extrapolatesResponse(sample: DeliverySample, bytes: number): boolean {
   return 'response' in sample && bytes > 2 * (sample.response?.bytes ?? 0)
-}
-
-export function evidenceLifetimeMilliseconds(baseDelay: number): number {
-  return Math.max(EVIDENCE_LIFETIME_MILLISECONDS, 2 * baseDelay)
 }
 
 export interface DeliveryEstimate {

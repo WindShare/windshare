@@ -1,5 +1,5 @@
 import {
-  conservativeDeliveryMilliseconds, estimateForRanking, estimateQueueMilliseconds, evidenceLifetimeMilliseconds,
+  conservativeDeliveryMilliseconds, estimateCompletion, estimateForRanking, estimateQueueMilliseconds,
   finishAfter, INITIAL_BLOCK_MILLISECONDS, MINIMUM_SAMPLE_MILLISECONDS,
   type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
@@ -33,19 +33,21 @@ export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdu
 export function frontierBudgetMilliseconds(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number): number {
   if (stream.sample.kind !== 'service') return 0
   const { sample } = alternative
-  if (!('overlap' in sample) || !sample.overlap || sample.overlap.spacingMilliseconds < MINIMUM_SAMPLE_MILLISECONDS) {
+  if (!('pace' in sample) || !sample.pace) {
     // Without a timed comparison, protect only work that can start without
     // extra queueing. Receive credit alone permits a backlog.
     if (estimateQueueMilliseconds(stream) > stream.sample.firstReceiptMilliseconds) return 0
-    return HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(estimateForRanking(alternative, bytes))
+    // A coalesced pair shows concurrent delivery, but cannot time it.
+    // Allow a trial by the no-progress deadline without inferring a rate.
+    const trial = 'overlap' in sample && sample.overlap ? estimateCompletion : estimateForRanking
+    return HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(trial(alternative, bytes))
   }
   // A single pair can guide selection for one evidence lifetime without
   // granting service credit or blocking a trial indefinitely.
-  const pair = sample.overlap
-  const work = Math.max(pair.spacingMilliseconds, pair.extraMilliseconds) * bytes / pair.bytes
+  const work = Math.max(MINIMUM_SAMPLE_MILLISECONDS, sample.pace.millisecondsPerByte * bytes)
   return finishAfter(estimateQueueMilliseconds(alternative), {
     startupMilliseconds: sample.firstReceiptMilliseconds,
-    workMilliseconds: Math.min(work, evidenceLifetimeMilliseconds(pair.baseMilliseconds)),
+    workMilliseconds: Math.min(work, sample.pace.horizonMilliseconds),
   })
 }
 

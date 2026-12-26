@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest'
 import scenarios from '../../../testdata/transfer/delivery.json'
 import { FileGeometry } from '../../src/content/geometry'
 import { BlockReceiveWindow } from '../../src/content/scheduling/receive-window'
-import { EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS, estimateForRanking } from '../../src/content/scheduling/completion'
+import {
+  EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS, estimateForRanking, requestCost,
+} from '../../src/content/scheduling/completion'
 import { ContentAllocation, orderedContentLanes, selectRescue, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
-import { rescueDecision } from '../../src/content/scheduling/exploration'
+import { frontierBudgetMilliseconds, rescueDecision } from '../../src/content/scheduling/exploration'
 import { LanePerformance } from '../../src/content/scheduling/performance'
 import { LaneSampling } from '../../src/content/scheduling/sampling'
 
@@ -92,6 +94,32 @@ describe('delivery scenarios shared with native receivers', () => {
     allocator.completed(work)
     stream(relay, r.fastGapMs)
     expect(choose(direct)).toEqual([2, 'content'])
+  })
+
+  it('ends overlap credit on an isolated reply without renewing frontier evidence', () => {
+    const small = 4096, delay = 40
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const warm = window.tryAcquire(small)!
+    now += delay; warm.complete(); warm.close()
+    const first = window.tryAcquire(small)!, second = window.tryAcquire(small)!
+    now += delay; first.complete(); first.close()
+    now += 8; second.complete(); second.close()
+    const paired = now
+    const isolated = window.tryAcquire(small)!
+    now += delay; isolated.complete(); isolated.close()
+    const load = window.load()
+    expect(load.sample.kind).toBe('response')
+    expect(requestCost(load.sample, small).startupMilliseconds).toBe(0)
+    now = paired + EVIDENCE_LIFETIME_MILLISECONDS + 1
+    const later = window.load()
+    expect(later.sample.kind).toBe('response')
+    const queued = {
+      remainingBytes: MIB, reservedMilliseconds: 0,
+      sample: { kind: 'service', bytesPerSecond: MIB, firstReceiptMilliseconds: delay },
+    } as const
+    expect(frontierBudgetMilliseconds(queued, load, MIB)).toBeGreaterThan(0)
+    expect(frontierBudgetMilliseconds(queued, later, MIB)).toBe(0)
   })
 
   it('preserves ranking across lane IDs and can rescue a measured trickle after a capped forecast', () => {

@@ -54,6 +54,7 @@ type DeliveryLoad struct {
 	FirstReceiptDelay time.Duration
 	Response          ResponseSample
 	overlap           responseOverlap
+	pace              replyPace
 	partial           partialService
 }
 
@@ -80,8 +81,15 @@ type DeliveryProgress struct {
 }
 
 type responseOverlap struct {
-	base, extra, spacing time.Duration
-	bytes                uint64
+	base, extra time.Duration
+	bytes       uint64
+}
+
+// Only selection may project a pair of replies. Their spacing cannot
+// authorize receive credit, read-ahead, or a speed-based rescue.
+type replyPace struct {
+	secondsPerByte float64
+	horizon        time.Duration
 }
 
 // Startup can elapse alongside older work. Only receipts retire the

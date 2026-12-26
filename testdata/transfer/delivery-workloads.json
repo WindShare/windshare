@@ -57,6 +57,26 @@
       "maxMs": 600
     },
     {
+      "name": "coalesced replies allow a fast relay to compete with a 2 MiB per second direct path",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 2048 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 12288 }
+      ],
+      "maxMs": 600
+    },
+    {
+      "name": "isolated replies do not erase slow relay spacing during a batch",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576],
+      "repeat": 10,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 1536 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 512 }
+      ],
+      "maxMs": 7600
+    },
+    {
       "name": "gradually growing small files with a slower relay",
       "fileBytes": [8192],
       "fileStepBytes": 1,

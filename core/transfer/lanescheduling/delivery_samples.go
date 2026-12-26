@@ -35,6 +35,8 @@ type deliverySamples struct {
 	recentDelay  time.Duration
 	firstReceipt ResponseSample
 	run          responseRun
+	lastPair     time.Time
+	pace         replyPace
 	largest      timedResponse
 	latest       timedResponse
 	lastReceipt  time.Time
@@ -53,12 +55,8 @@ type responseRun struct {
 	spacing, extra   time.Duration
 }
 
-func evidenceLifetime(baseDelay time.Duration) time.Duration {
-	return max(EvidenceLifetime, 2*baseDelay)
-}
-
 func (s *deliverySamples) lifetime() time.Duration {
-	return evidenceLifetime(s.baseDelay)
+	return max(EvidenceLifetime, 2*s.baseDelay)
 }
 
 func (s *deliverySamples) evidence(now time.Time) DeliveryEvidence {
@@ -97,7 +95,10 @@ func (s *deliverySamples) load(now time.Time) DeliveryLoad {
 		}
 	}
 	if load.Evidence == DeliveryResponse && s.run.pairBytes > 0 && now.Sub(s.latest.at) <= s.lifetime() {
-		load.overlap = responseOverlap{base: s.baseDelay, extra: s.run.extra, spacing: s.run.spacing, bytes: s.run.pairBytes}
+		load.overlap = responseOverlap{base: s.baseDelay, extra: s.run.extra, bytes: s.run.pairBytes}
+	}
+	if load.Evidence == DeliveryResponse && now.Sub(s.lastPair) <= s.lifetime() {
+		load.pace = s.pace
 	}
 	return load
 }
@@ -110,7 +111,16 @@ func (s *deliverySamples) delivered(now, started time.Time, bytes uint64) {
 		s.run.bytes += s.run.pairBytes
 		s.run.spacing = now.Sub(s.latest.at)
 		s.run.extra = max(MinimumSampleTime, duration-s.latest.Duration)
+		s.lastPair, s.pace = now, replyPace{}
+		if s.run.spacing >= MinimumSampleTime {
+			s.pace = replyPace{
+				secondsPerByte: max(s.run.spacing, s.run.extra).Seconds() / float64(s.run.pairBytes),
+				horizon:        s.lifetime(),
+			}
+		}
 	} else {
+		// An isolated reply ends overlap credit without erasing or
+		// refreshing the last pair's independently timed evidence.
 		s.run = responseRun{}
 	}
 	// A run of smaller files must not erase or renew the largest recent

@@ -70,19 +70,24 @@ func FrontierBudget(stream, alternative DeliveryLoad, bytes uint64) time.Duratio
 	if stream.Evidence != DeliveryService {
 		return 0
 	}
-	pair := alternative.overlap
-	if pair.bytes == 0 || pair.spacing < MinimumSampleTime {
+	pace := alternative.pace
+	if pace.secondsPerByte == 0 {
 		// Without a timed comparison, protect only work that can start
 		// without extra queueing. Receive credit alone permits a backlog.
 		if EstimateQueue(stream) > stream.FirstReceiptDelay {
 			return 0
 		}
+		// A coalesced pair shows concurrent delivery, but cannot time it.
+		// Allow a trial by the no-progress deadline without inferring a rate.
+		if alternative.overlap.bytes != 0 {
+			return HedgeDelayFactor * ConservativeDuration(EstimateCompletion(alternative, bytes))
+		}
 		return HedgeDelayFactor * ConservativeDuration(EstimateForRanking(alternative, bytes))
 	}
 	// A single pair can guide selection for one evidence lifetime. Never
 	// project a small reply into an unbounded wait or grant service credit.
-	work := boundedEstimate(max(pair.spacing, pair.extra).Seconds()*float64(bytes)/float64(pair.bytes), MinimumSampleTime)
-	cost := deliveryCost{startup: alternative.FirstReceiptDelay, work: min(work, evidenceLifetime(pair.base))}
+	work := boundedEstimate(pace.secondsPerByte*float64(bytes), MinimumSampleTime)
+	cost := deliveryCost{startup: alternative.FirstReceiptDelay, work: min(work, pace.horizon)}
 	return cost.after(EstimateQueue(alternative))
 }
 

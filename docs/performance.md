@@ -129,8 +129,9 @@ Route permission controls which paths may carry content. A receiver-wide allocat
 queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
 paths for close estimates. Beyond twice the observed reply size, compare the measured stream's
 finish time with the alternative's reply spacing projected for at most one evidence lifetime.
-Without measurable spacing, prefer the stream only if its queue drains during startup and it
-can finish within twice the alternative's ranking estimate. Small replies never establish throughput.
+Isolated replies end overlap credit without refreshing or erasing recent spacing. Without a
+timed pair, protect only streams whose queue drains during startup. A lone reply allows two
+ranking intervals, while coalesced replies allow a trial by the no-progress deadline.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
 for normal allocation. Preview frontiers never become probes.
 At most one exploratory allocation is active, with one start every five seconds. A successful sample

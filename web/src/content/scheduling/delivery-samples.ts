@@ -1,4 +1,4 @@
-import { evidenceLifetimeMilliseconds, MINIMUM_SAMPLE_MILLISECONDS, type DeliverySample, type ResponseSample } from './completion'
+import { EVIDENCE_LIFETIME_MILLISECONDS, MINIMUM_SAMPLE_MILLISECONDS, type DeliverySample, type ResponseSample } from './completion'
 
 const SAMPLE_WINDOW_MILLISECONDS = 250
 const SAMPLE_WEIGHT = 0.25
@@ -13,6 +13,7 @@ export class DeliverySamples {
   #recentDelay = 0
   #firstReceipt: ResponseSample | undefined
   #run: { bytes: number; pairBytes: number; spacingMilliseconds: number; extraMilliseconds: number } | undefined
+  #lastPair: { at: number; millisecondsPerByte: number; horizonMilliseconds: number } | undefined
   #largest: TimedResponse | undefined
   #latest: TimedResponse | undefined
   #lastReceipt: number | undefined
@@ -23,7 +24,7 @@ export class DeliverySamples {
   #minimumBytes = 0
   #tails: { since: number; bytes: number; rate: number; target: number } | undefined
 
-  get #lifetime(): number { return evidenceLifetimeMilliseconds(this.#baseDelay) }
+  get #lifetime(): number { return Math.max(EVIDENCE_LIFETIME_MILLISECONDS, 2 * this.#baseDelay) }
 
   sample(now: number): DeliverySample {
     if (this.#lastReceipt === undefined) return { kind: 'unknown' }
@@ -31,9 +32,11 @@ export class DeliverySamples {
     // A run of tiny files can keep the path alive without confirming its old rate.
     if (this.#lastService === undefined || (this.#lastReceipt !== this.#lastService && now - this.#lastService > this.#lifetime)) {
       const overlap = !stale && this.#run && this.#latest && now - this.#latest.at <= this.#lifetime
-        ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds,
-          spacingMilliseconds: this.#run.spacingMilliseconds, bytes: this.#run.pairBytes } : undefined
-      const sample = { response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay, overlap }
+        ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#run.pairBytes } : undefined
+      const sample = {
+        response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay, overlap,
+        ...(!stale && this.#lastPair && now - this.#lastPair.at <= this.#lifetime ? { pace: this.#lastPair } : {}),
+      }
       const tails = this.#tails
       if (!stale && tails && now - tails.since <= this.#lifetime) {
         return { kind: 'response', ...sample, partial: {
@@ -63,7 +66,16 @@ export class DeliverySamples {
         spacingMilliseconds: now - this.#latest.at,
         extraMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, milliseconds - this.#latest.milliseconds),
       }
-    } else this.#run = undefined
+      const { spacingMilliseconds, extraMilliseconds } = this.#run
+      this.#lastPair = spacingMilliseconds >= MINIMUM_SAMPLE_MILLISECONDS
+        ? { at: now, millisecondsPerByte: Math.max(spacingMilliseconds, extraMilliseconds) / pairBytes,
+          horizonMilliseconds: this.#lifetime }
+        : undefined
+    } else {
+      // An isolated reply ends overlap credit without erasing or refreshing
+      // the last pair's independently timed evidence.
+      this.#run = undefined
+    }
     // Smaller responses cannot erase or renew the largest recent complete
     // observation. Coalesced bursts still have a measurable end-to-end cost.
     this.#latest = { bytes, milliseconds, at: now }

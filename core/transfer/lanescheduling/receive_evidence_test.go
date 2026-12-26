@@ -5,6 +5,33 @@ import (
 	"time"
 )
 
+func TestIsolatedReplyEndsOverlapWithoutRenewingFrontierEvidence(t *testing.T) {
+	const small, block = 4096, 1 << 20
+	const delay = 40 * time.Millisecond
+	now := time.Unix(1, 0)
+	var w ReceiveWindow
+	deliver := func(p *ReceivePermit, elapsed time.Duration) {
+		now = now.Add(elapsed)
+		p.Complete(now)
+		p.Close()
+	}
+	deliver(w.TryReserve(small, now), delay)
+	first, second := w.TryReserve(small, now), w.TryReserve(small, now)
+	deliver(first, delay)
+	deliver(second, 8*time.Millisecond)
+	paired := now
+	deliver(w.TryReserve(small, now), delay)
+	load := w.Load(now)
+	if load.Evidence != DeliveryResponse || requestCost(load, small).startup != 0 {
+		t.Fatal("isolated reply retained overlap credit or granted service")
+	}
+	later := w.Load(paired.Add(EvidenceLifetime + time.Millisecond))
+	queued := DeliveryLoad{Evidence: DeliveryService, RemainingBytes: block, BytesPerSecond: block, FirstReceiptDelay: delay}
+	if later.Evidence != DeliveryResponse || FrontierBudget(queued, load, block) == 0 || FrontierBudget(queued, later, block) != 0 {
+		t.Fatal("reply spacing must expire independently of the latest response")
+	}
+}
+
 func TestSmallResponseCannotRepriceStreamingLane(t *testing.T) {
 	const block = 200 << 10
 	now := time.Unix(1, 0)
