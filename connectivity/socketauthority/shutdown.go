@@ -31,6 +31,13 @@ func (a *Authority) startCloseLocked(entry *pathSockets) *socketClosure {
 		delete(a.entries, entry)
 		a.udpCount -= len(entry.mux.endpoints)
 		a.tcpCount -= entry.tcpCount()
+		// Transfer one slot before waking competing admissions. A canceled
+		// retry leaves the entire release available to the queue.
+		if next := entry.primarySuccessor; next != nil && !next.settled {
+			next.udpSlots = 1
+			a.udpReserved++
+		}
+		entry.primarySuccessor = nil
 		a.notifyLocked()
 		closing.err = err
 		close(closing.done)

@@ -123,6 +123,7 @@ type NativePeerConnectivity struct {
 	observations          observationstream.Consumer[Observation]
 	closed                bool
 	prewarmed             map[[16]byte]bool
+	primaryYieldedIn      map[[16]byte]uint64
 	config                Config
 	paths                 map[pathKey]*pathResources
 	facts                 *icepolicy.FactStore
@@ -154,6 +155,7 @@ func New(config Config) (*NativePeerConnectivity, error) {
 		config:                config,
 		paths:                 make(map[pathKey]*pathResources),
 		prewarmed:             make(map[[16]byte]bool),
+		primaryYieldedIn:      make(map[[16]byte]uint64),
 		maintWake:             make(chan struct{}, 1),
 		sessionWaiters:        make(map[[16]byte]map[uint64]chan struct{}),
 		automaticReachability: config.Reachability == nil,
@@ -454,6 +456,7 @@ func abortAttempts(attempts []*PreparedAttempt) {
 func (n *NativePeerConnectivity) CloseSession(session [16]byte) {
 	n.mu.Lock()
 	delete(n.prewarmed, session)
+	delete(n.primaryYieldedIn, session)
 	var paths []v2signal.PeerPathID
 	for key := range n.paths {
 		if key.session == session {

@@ -58,6 +58,8 @@ type pathSockets struct {
 	refs      int
 	owner     *ICEClaim
 	closing   *socketClosure
+	// The retiring allocation still counts against the physical limit.
+	primarySuccessor *Reservation
 }
 
 // Authority owns physical sockets; leases own only demand references.

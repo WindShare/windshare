@@ -284,3 +284,75 @@ func TestReleaseOnlyHelpsCurrentPhysicalShortage(t *testing.T) {
 		t.Fatal("stale pressure must not trigger another retirement")
 	}
 }
+
+func TestPrimarySlotTransferPreservesReservationsAndCancellation(t *testing.T) {
+	for _, finish := range []string{"activate", "cancel before release", "cancel after release"} {
+		t.Run(finish, func(t *testing.T) {
+			primary := netip.MustParseAddr("192.0.2.1")
+			unavailable := primary
+			a := recoveryAuthority(t, 3, &unavailable)
+			res, err := socketRequest(t, a, 1).ReserveOptional()
+			if err != nil {
+				t.Fatal(err)
+			}
+			spare, err := res.Activate(netip.Addr{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := AddressPlan{Primary: []netip.Addr{primary}, HostOnly: netip.MustParseAddr("2001:db8::1")}
+			lease, err := a.AcquirePlan([16]byte{2}, 1, [16]byte{2}, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Close()
+			unavailable = netip.Addr{}
+			req, err := a.Request(lease.SessionID(), 1, lease.PathID(), plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry, err := req.Reserve()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer retry.Close()
+			if retry.NeedsPrimarySlot() || retry.ReservePrimaryFrom(spare) {
+				t.Fatal("free capacity should avoid retirement")
+			}
+			held, err := socketRequest(t, a, 3).Reserve()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Close()
+			if !retry.NeedsPrimarySlot() || !retry.ReservePrimaryFrom(spare) || a.udpReserved != 1 {
+				t.Fatal("pending transfer must not count as a second physical slot")
+			}
+			if finish == "cancel before release" {
+				retry.Close()
+			}
+			if err := spare.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if finish == "cancel after release" {
+				retry.Close()
+			}
+			if finish == "activate" {
+				if _, err := socketRequest(t, a, 4).Reserve(); !errors.Is(err, ErrCapacity) {
+					t.Fatalf("competing waiter could steal the first primary slot: %v", err)
+				}
+				recovered, err := retry.Activate(plan.HostOnly)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer recovered.Close()
+				if !lease.SameAllocation(recovered) || !slices.Equal(recovered.PrimaryAddresses(), plan.Primary) {
+					t.Fatal("transfer did not restore primary on the original allocation")
+				}
+			} else if a.udpCount != 1 {
+				t.Fatal("cancellation must leave the LAN fallback intact")
+			}
+			if a.udpReserved != 1 || len(a.reservations) != 1 || a.reservations[held.request.key] != held {
+				t.Fatal("transfer leaked or displaced an existing reservation")
+			}
+		})
+	}
+}

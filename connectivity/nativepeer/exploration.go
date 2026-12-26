@@ -82,10 +82,36 @@ func (p *PreparedAttempt) reclaimSpare(ctx context.Context, w *admissionWaiter, 
 	if !blocked {
 		return
 	}
+	p.yieldSpareLocked(key, spare, "admission")
+}
+
+// A warm retry already has a usable LAN fallback. Never queue it for a
+// hypothetical release, or disturb a working download for a browse probe.
+// A persistent bind failure gets one retirement per session and generation,
+// even if the receiver changes path IDs or starts another recovery wave.
+func (p *PreparedAttempt) reclaimPrimaryLocked(ctx context.Context) <-chan struct{} {
+	n := p.native
+	if p.path.lease == nil || n.yielding || n.primaryYieldedIn[p.key.session] == p.generation ||
+		!p.permit.sockets.NeedsPrimarySlot() || n.hasOtherDirectLocked(p.key) {
+		return nil
+	}
+	key, spare := n.sparePathLocked(p.path)
+	if spare == nil || (spare.connected() && !p.path.activeContent(n.config.Now())) ||
+		ctx.Err() != nil || p.ctx.Err() != nil || !p.permit.sockets.ReservePrimaryFrom(spare.lease) {
+		return nil
+	}
+	n.primaryYieldedIn[p.key.session] = p.generation
+	return p.yieldSpareLocked(key, spare, "first_primary")
+}
+
+func (p *PreparedAttempt) yieldSpareLocked(key pathKey, spare *pathResources, reason string) <-chan struct{} {
+	n := p.native
 	slog.Debug("direct_capacity_yield", "generation", p.generation, "waiting_session", p.key.session,
-		"waiting_path", p.key.path, "yielding_session", key.session, "yielding_path", key.path, "admitted", spare.direct)
+		"waiting_path", p.key.path, "yielding_session", key.session, "yielding_path", key.path,
+		"admitted", spare.connected(), "reason", reason)
 	n.yielding = true
 	attempts := n.detachPathLocked(key, spare)
+	done := make(chan struct{})
 	// Physical close may need the native lock. Join outside it and allow at
 	// most one retirement until the released capacity has been accounted for.
 	n.operations.Go(func() {
@@ -94,7 +120,9 @@ func (p *PreparedAttempt) reclaimSpare(ctx context.Context, w *admissionWaiter, 
 		defer n.mu.Unlock()
 		n.yielding = false
 		n.recheckPressureLocked()
+		close(done)
 	})
+	return done
 }
 
 func (n *NativePeerConnectivity) sparePathLocked(requester *pathResources) (pathKey, *pathResources) {

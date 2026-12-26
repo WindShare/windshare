@@ -114,9 +114,9 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 	if a.reservations[r.key] != nil || a.udpCount+a.udpReserved+r.plan.admissionCost()+reserve > a.config.UDPCapacity {
 		return nil, a.udpCapacityLocked(r.plan.admissionCost())
 	}
-	reservation := &Reservation{request: r, optional: optional}
+	reservation := &Reservation{request: r, optional: optional, udpSlots: r.plan.admissionCost()}
 	a.reservations[r.key] = reservation
-	a.udpReserved += r.plan.admissionCost()
+	a.udpReserved += reservation.udpSlots
 	return reservation, nil
 }
 
@@ -126,7 +126,58 @@ type Reservation struct {
 	optional bool
 	request  *Request
 	lease    *Lease
+	udpSlots int
 	settled  bool
+}
+
+// A retained LAN socket can always start ICE. Only a missing first primary
+// justifies asking another path to yield, never an incomplete candidate set.
+func (r *Reservation) NeedsPrimarySlot() bool {
+	a := r.request.authority
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return r.needsPrimarySlotLocked()
+}
+
+func (r *Reservation) needsPrimarySlotLocked() bool {
+	a := r.request.authority
+	if a.udpCount+a.udpReserved < a.config.UDPCapacity || r.settled || r.optional ||
+		r.lease == nil || r.lease.Optional() || r.lease.unavailableLocked() != nil {
+		return false
+	}
+	entry := r.lease.entry
+	return entry.owner == nil && a.paths[entry.key] == entry && a.reservations[entry.key] == nil &&
+		len(entry.requested.Primary) > 0 && entry.primaryUDPCount() == 0
+}
+
+// ReservePrimaryFrom rechecks the shortage at the point of retirement.
+// Claim the request identity now, but only charge the slot once its previous
+// owner physically closes. Other waiters may take the rest of that allocation.
+func (r *Reservation) ReservePrimaryFrom(spare *Lease) bool {
+	a := r.request.authority
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !r.needsPrimarySlotLocked() || spare == nil || spare.authority != a ||
+		!spare.Optional() || spare.unavailableLocked() != nil || spare.entry.primarySuccessor != nil {
+		return false
+	}
+	a.reservations[r.request.key] = r
+	spare.entry.primarySuccessor = r
+	return true
+}
+
+func (r *Reservation) settleLocked() bool {
+	if r.settled {
+		return false
+	}
+	r.settled = true
+	a := r.request.authority
+	if a.reservations[r.request.key] == r {
+		delete(a.reservations, r.request.key)
+		a.udpReserved -= r.udpSlots
+		a.notifyLocked()
+	}
+	return true
 }
 
 // RecoveryPriority applies only to extra sockets on a retained allocation.
@@ -152,11 +203,10 @@ func (r *Reservation) ActivateWithRecovery(hostOnly netip.Addr, priority Recover
 	}
 	a := r.request.authority
 	a.mu.Lock()
-	if r.settled {
+	if !r.settleLocked() {
 		a.mu.Unlock()
 		return nil, ErrInvalid
 	}
-	r.settled = true
 	if r.optional {
 		priority = SpareCapacity
 	}
@@ -172,10 +222,7 @@ func (r *Reservation) ActivateWithRecovery(hostOnly netip.Addr, priority Recover
 		}
 		return r.lease, nil
 	}
-	delete(a.reservations, r.request.key)
-	a.udpReserved -= r.request.plan.admissionCost()
 	lease, err := a.acquireLocked(r.request.key, plan, r.optional, priority)
-	a.notifyLocked()
 	a.mu.Unlock()
 	return lease, err
 }
@@ -186,18 +233,9 @@ func (r *Reservation) Close() {
 	}
 	a := r.request.authority
 	a.mu.Lock()
-	if r.settled {
-		a.mu.Unlock()
-		return
-	}
-	r.settled = true
-	if r.lease == nil {
-		delete(a.reservations, r.request.key)
-		a.udpReserved -= r.request.plan.admissionCost()
-		a.notifyLocked()
-	}
+	abandoned := r.settleLocked()
 	a.mu.Unlock()
-	if r.lease != nil {
+	if abandoned && r.lease != nil {
 		_ = r.lease.Close()
 	}
 }

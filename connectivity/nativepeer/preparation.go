@@ -220,23 +220,43 @@ func (p *PreparedAttempt) Start(ctx context.Context) (*pionpeer.Connection, erro
 
 // The receiver may have gained or lost its other direct path while this
 // attempt was queued. Only spend ordinary headroom if it is still needed.
-func (p *PreparedAttempt) activateSocketsLocked() (*socketauthority.Lease, error) {
-	standby := p.native.addresses.sockets.HostOnly
-	if p.path.lease != nil && p.native.hasOtherDirectLocked(p.key) {
+func (p *PreparedAttempt) activateSocketsLocked(ctx context.Context) (*socketauthority.Lease, error) {
+	n := p.native
+	if !p.canStartLocked(ctx) {
+		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
+	}
+	if done := p.reclaimPrimaryLocked(ctx); done != nil {
+		// Provider teardown re-enters the native owner. Demand, generation
+		// and coverage may all change before the slot is actually released.
+		n.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-p.ctx.Done():
+		}
+		n.mu.Lock()
+		if !p.canStartLocked(ctx) {
+			return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
+		}
+	}
+	standby := n.addresses.sockets.HostOnly
+	if p.path.lease != nil && n.hasOtherDirectLocked(p.key) {
 		return p.permit.sockets.ActivateWithRecovery(standby, socketauthority.SpareCapacity)
 	}
 	return p.permit.sockets.Activate(standby)
+}
+
+func (p *PreparedAttempt) canStartLocked(ctx context.Context) bool {
+	n := p.native
+	return !n.closed && ctx.Err() == nil && p.ctx.Err() == nil && n.paths[p.key] == p.path &&
+		!p.path.retired && n.generation == p.generation
 }
 
 func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, error) {
 	n := p.native
 	n.mu.Lock()
 	path := p.path
-	if ctx.Err() != nil || p.ctx.Err() != nil || n.paths[p.key] != path || path.retired || n.generation != p.generation {
-		n.mu.Unlock()
-		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
-	}
-	lease, err := p.activateSocketsLocked()
+	lease, err := p.activateSocketsLocked(ctx)
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err
