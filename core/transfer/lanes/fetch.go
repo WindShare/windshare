@@ -277,12 +277,14 @@ func (s *Set) fetchLane(
 		s.mu.Lock()
 		queued, rate := state.performance.PendingBytes, state.performance.BytesPerSecond
 		s.mu.Unlock()
+		unqueued, overlap := admission.permit.Reservation()
 		slog.DebugContext(ctx, "content lane dispatched",
 			"protocol_session_id", s.sessionID, "lane_id", state.identity.ID, "lane_epoch", state.identity.Epoch,
 			"file_id", demand.Descriptor.FileID(), "block_index", demand.Index, "route", state.route,
 			"purpose", purpose, "expected_ms", admission.expected.Duration.Milliseconds(),
 			"first_receipt_ms", admission.load.FirstReceiptDelay.Milliseconds(),
-			"unqueued_ms", lanescheduling.EstimateUnqueued(admission.load, bytes).Milliseconds(),
+			"response_sample_bytes", admission.load.Response.Bytes, "overlap_ms", overlap.Milliseconds(),
+			"unqueued_ms", unqueued.Milliseconds(),
 			"queue_ms", lanescheduling.EstimateQueue(admission.load).Milliseconds(),
 			"ranking_ms", lanescheduling.EstimateForRanking(admission.load, bytes).Duration.Milliseconds(),
 			"service_bytes_per_second", admission.load.BytesPerSecond,

@@ -1,6 +1,5 @@
 import { EVIDENCE_LIFETIME_MILLISECONDS, MINIMUM_SAMPLE_MILLISECONDS, type DeliverySample, type ResponseSample } from './completion'
 
-const RECEIVE_AHEAD_MILLISECONDS = 250
 const SAMPLE_WINDOW_MILLISECONDS = 250
 const SAMPLE_WEIGHT = 0.25
 // Require half a fragment of timed payload across bursts. A single
@@ -12,7 +11,8 @@ type TimedResponse = ResponseSample & { readonly at: number }
 export class DeliverySamples {
   #baseDelay = 0
   #recentDelay = 0
-  #firstCredit = 0
+  #firstReceipt: ResponseSample | undefined
+  #run: { bytes: number; pairBytes: number; spacingMilliseconds: number; extraMilliseconds: number } | undefined
   #largest: TimedResponse | undefined
   #latest: TimedResponse | undefined
   #lastReceipt: number | undefined
@@ -30,7 +30,9 @@ export class DeliverySamples {
     const stale = now - this.#lastReceipt > this.#lifetime
     // A run of tiny files can keep the path alive without confirming its old rate.
     if (this.#lastService === undefined || (this.#lastReceipt !== this.#lastService && now - this.#lastService > this.#lifetime)) {
-      const sample = { response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay }
+      const overlap = !stale && this.#run && this.#latest && now - this.#latest.at <= this.#lifetime
+        ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#run.pairBytes } : undefined
+      const sample = { response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay, overlap }
       const tails = this.#tails
       if (!stale && tails && now - tails.since <= this.#lifetime) {
         return { kind: 'response', ...sample, partial: {
@@ -50,18 +52,27 @@ export class DeliverySamples {
   }
 
   delivered(now: number, started: number, bytes: number): void {
+    const milliseconds = Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - started)
+    if (this.#latest && started < this.#latest.at && now - this.#latest.at <= this.#lifetime) {
+      // Differencing durations excludes staggered dispatch. Concurrent
+      // replies cannot establish a sustained service rate.
+      const pairBytes = Math.min(bytes, this.#latest.bytes)
+      this.#run = {
+        bytes: (this.#run?.bytes ?? 0) + pairBytes, pairBytes,
+        spacingMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - this.#latest.at),
+        extraMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, milliseconds - this.#latest.milliseconds),
+      }
+    } else this.#run = undefined
     // Smaller responses cannot erase or renew the largest recent complete
     // observation. Coalesced bursts still have a measurable end-to-end cost.
-    this.#latest = { bytes, milliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - started), at: now }
+    this.#latest = { bytes, milliseconds, at: now }
     if (!this.#largest || bytes >= this.#largest.bytes || now - this.#largest.at > this.#lifetime) this.#largest = this.#latest
   }
 
-  aheadBytes(streaming: boolean): number {
-    // Keep the stream supplied across fragment bursts. Between responses
-    // a historical rate alone only justifies one extra interval of slack.
-    const slack = streaming ? RECEIVE_AHEAD_MILLISECONDS : Math.min(this.#baseDelay, RECEIVE_AHEAD_MILLISECONDS)
-    return this.#lastService === undefined ? this.#firstCredit : this.#rate * (this.#baseDelay + slack) / 1000
-  }
+  get firstReceipt(): ResponseSample | undefined { return this.#firstReceipt }
+  get run() { return this.#run }
+  get baseDelay(): number { return this.#baseDelay }
+  get serviceRate(): number | undefined { return this.#lastService === undefined ? undefined : this.#rate }
 
   get hasReceipt(): boolean { return this.#lastReceipt !== undefined }
 
@@ -76,9 +87,7 @@ export class DeliverySamples {
     if (this.#lastService !== undefined && now - this.#lastService > this.#lifetime) {
       this.#lastService = undefined
     }
-    // First receipt can replenish a bounded window before authentication.
-    // Its credit is local to admission and never extrapolated to other sizes.
-    this.#firstCredit = bytes * (this.#baseDelay + RECEIVE_AHEAD_MILLISECONDS) / delay
+    this.#firstReceipt = { bytes, milliseconds: delay }
     if (!receiving || !this.hasReceipt) {
       this.#since = now
       this.#bytes = 0

@@ -132,11 +132,10 @@ Inconclusive trials retry after 15, 30, then at most 60 seconds. Baseline path r
 progress-counter reset, or 10 seconds without network demand rearms exploration; a measured
 result clears inconclusive history. Initial connectivity and recovery keep their own policy.
 
-Each content lane starts one cold block request. First receipt grants limited admission credit.
-Complete responses guide nearby sizes. For larger blocks, ranking retains observed latency
-even when reservations reach the bootstrap cap. Short timed tails influence ranking gradually.
-They accumulate across responses without idle time until enough payload establishes throughput,
-allowing up to 250 ms of extra traffic beyond the response delay while streaming.
+Each lane starts with one cold request. First receipt grants limited credit. Overlapping replies
+can grow the window by one reply at a time, bounded by their spacing. Only timed continuation
+bytes establish throughput. Short tails accumulate across responses, excluding idle time.
+Ranking retains observed latency when reservations reach the bootstrap cap.
 Cold starts can add one response round trip before filling a fast lane. Idle measurements expire;
 cancellation releases queued admission without starting a protocol inactivity
 deadline. Browser `content_scheduling.admission` records include the wait, unfinished bytes and
@@ -153,8 +152,9 @@ on a response-only lane if no stronger rescue is available. Canceled attempts re
 ownership until they settle. Idle downloads generate no probes.
 
 Directory, revision, and lease requests use a separate latency router with per-kind response samples,
-pending request reservations, and content queue estimates. Before throughput is measured, each
-block reserves its own estimated time, reduced in proportion to received bytes. These requests are never duplicated
+pending request reservations, and content queue estimates. Each block reserves its own cost.
+Within observed reply sizes, concurrent waits can overlap. Outstanding transfer work drains
+only on receipt or release. Control requests are never duplicated
 for measurement. Inspect `request_scheduling` for request costs/outcomes and `content_scheduling` for
 independent allocations and rescues; connection status alone does not identify a transfer bottleneck.
 Browser download speed samples received sealed-object bytes, including repeated attempts, separately

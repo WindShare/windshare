@@ -13,6 +13,7 @@ type ResponseEvidence = Readonly<{
   kind: 'response' | 'stale-response'
   response: ResponseSample | undefined
   firstReceiptMilliseconds: number
+  overlap: { readonly baseMilliseconds: number; readonly extraMilliseconds: number; readonly bytes: number } | undefined
   partial?: PartialService
 }>
 export type DeliverySample =
@@ -47,21 +48,31 @@ export interface DeliveryProgress {
   readonly remaining: DeliveryEstimate
 }
 
-/** Only the request's own cost is reserved. Limit extrapolation from small
- * replies to the bootstrap cost without a discontinuity at the observed size. */
-export function estimateUnqueued(sample: DeliverySample, bytes: number): number {
-  if (sample.kind === 'unknown') return INITIAL_BLOCK_MILLISECONDS
+/** Startup overlaps queued work. Only receipts retire the serial part,
+ * even if an earlier request has missed its forecast. */
+export type DeliveryCost = Readonly<{ startupMilliseconds: number; workMilliseconds: number }>
+
+export function requestCost(sample: DeliverySample, bytes: number): DeliveryCost {
+  if (sample.kind === 'unknown') return { startupMilliseconds: 0, workMilliseconds: INITIAL_BLOCK_MILLISECONDS }
   if ('bytesPerSecond' in sample) {
-    return serviceTime(sample.firstReceiptMilliseconds, bytes, sample.bytesPerSecond)
+    return { startupMilliseconds: sample.firstReceiptMilliseconds,
+      workMilliseconds: boundedEstimate(Math.max(bytes, 1) * 1000 / sample.bytesPerSecond, 0) }
   }
-  return responseTime(sample, bytes, INITIAL_BLOCK_MILLISECONDS)
+  return responseCost(sample, bytes, INITIAL_BLOCK_MILLISECONDS)
 }
 
-function responseTime(sample: ResponseEvidence, bytes: number, limit: number): number {
-  const { response, firstReceiptMilliseconds } = sample
-  if (!response) return Math.max(firstReceiptMilliseconds, INITIAL_BLOCK_MILLISECONDS)
+function responseCost(sample: ResponseEvidence, bytes: number, limit: number): DeliveryCost {
+  const { response, firstReceiptMilliseconds, overlap } = sample
+  if (!response) return { startupMilliseconds: 0, workMilliseconds: Math.max(firstReceiptMilliseconds, INITIAL_BLOCK_MILLISECONDS) }
   const scaled = response.milliseconds * bytes / response.bytes
-  return Math.max(firstReceiptMilliseconds, Math.min(Math.max(limit, response.milliseconds), scaled))
+  const total = Math.max(firstReceiptMilliseconds, Math.min(Math.max(limit, response.milliseconds), scaled))
+  // A small response cannot discount a larger, unobserved reservation.
+  let startupMilliseconds = 0
+  if (overlap && bytes <= response.bytes) {
+    const work = Math.max(MINIMUM_SAMPLE_MILLISECONDS, overlap.extraMilliseconds * bytes / overlap.bytes)
+    startupMilliseconds = Math.min(overlap.baseMilliseconds, Math.max(0, total - work))
+  }
+  return { startupMilliseconds, workMilliseconds: total - startupMilliseconds }
 }
 
 /** For selection, cap only the extrapolation beyond observed latency. The
@@ -71,8 +82,8 @@ export function estimateForRanking(load: DeliveryLoad, bytes: number): DeliveryE
   if (!('response' in sample) || !sample.response) return estimateCompletion(load, bytes)
   // Limit only the cost of the extra bytes beyond the complete response.
   const observed = Math.max(sample.firstReceiptMilliseconds, sample.response.milliseconds)
-  const own = responseTime(sample, bytes, observed + INITIAL_BLOCK_MILLISECONDS)
-  const estimate = estimateRemaining(load, bytes, own)
+  const own = responseCost(sample, bytes, observed + INITIAL_BLOCK_MILLISECONDS)
+  const estimate = queuedEstimate(load, own)
   const { partial } = sample
   if (!partial) return estimate
   // A tiny tail's inverse rate can grow as 1/bytes. Quadratic weighting
@@ -91,24 +102,20 @@ export function estimateQueueMilliseconds(load: DeliveryLoad): number {
 }
 
 export function estimateCompletion(load: DeliveryLoad, bytes: number): DeliveryEstimate {
-  const { sample } = load
-  const delay = 'bytesPerSecond' in sample ? sample.firstReceiptMilliseconds : estimateUnqueued(sample, bytes)
-  return estimateRemaining(load, bytes, delay)
+  return queuedEstimate(load, requestCost(load.sample, bytes))
 }
 
 function serviceTime(delay: number, bytes: number, bytesPerSecond: number): number {
   return boundedEstimate(delay + Math.max(bytes, 1) * 1000 / bytesPerSecond, MINIMUM_SAMPLE_MILLISECONDS)
 }
 
-export function estimateRemaining(load: DeliveryLoad, bytes: number, delay: number): DeliveryEstimate {
-  const queue = estimateQueueMilliseconds(load)
-  // Response latency overlaps queued transmission; charging it for every
-  // outstanding block would suppress useful high-latency, high-bandwidth lanes.
-  const { sample } = load
-  const milliseconds = 'bytesPerSecond' in sample
-    ? serviceTime(Math.max(queue, delay), bytes, sample.bytesPerSecond)
-    : boundedEstimate(queue + delay, MINIMUM_SAMPLE_MILLISECONDS)
-  return { evidence: sample.kind, milliseconds }
+export function finishAfter(queue: number, cost: DeliveryCost): number {
+  return boundedEstimate(Math.max(queue, cost.startupMilliseconds) + cost.workMilliseconds, 0)
+}
+
+export function queuedEstimate(load: DeliveryLoad, cost: DeliveryCost): DeliveryEstimate {
+  const milliseconds = Math.max(MINIMUM_SAMPLE_MILLISECONDS, finishAfter(estimateQueueMilliseconds(load), cost))
+  return { evidence: load.sample.kind, milliseconds }
 }
 
 function boundedEstimate(milliseconds: number, minimum: number): number {

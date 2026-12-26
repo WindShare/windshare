@@ -53,6 +53,7 @@ type DeliveryLoad struct {
 	BytesPerSecond    float64
 	FirstReceiptDelay time.Duration
 	Response          ResponseSample
+	overlap           responseOverlap
 	partial           partialService
 }
 
@@ -78,25 +79,45 @@ type DeliveryProgress struct {
 	Remaining            DeliveryEstimate
 }
 
-// EstimateUnqueued is the cost this request contributes on its own. Grow
-// smoothly beyond a known size, capping extrapolation at the cold forecast.
-func EstimateUnqueued(load DeliveryLoad, bytes uint64) time.Duration {
-	if load.Evidence == DeliveryUnknown {
-		return InitialBlockTime
-	}
-	if load.Evidence.HasService() {
-		return estimateService(load.BytesPerSecond, bytes, load.FirstReceiptDelay)
-	}
-	return responseTime(load, bytes, InitialBlockTime)
+type responseOverlap struct {
+	base, extra time.Duration
+	bytes       uint64
 }
 
-func responseTime(load DeliveryLoad, bytes uint64, limit time.Duration) time.Duration {
+// Startup can elapse alongside older work. Only receipts retire the
+// serial part, even if an earlier request has missed its forecast.
+type deliveryCost struct {
+	startup, work time.Duration
+}
+
+func (cost deliveryCost) after(queue time.Duration) time.Duration {
+	return min(MaximumEstimate, max(queue, cost.startup)+cost.work)
+}
+
+func requestCost(load DeliveryLoad, bytes uint64) deliveryCost {
+	if load.Evidence == DeliveryUnknown {
+		return deliveryCost{work: InitialBlockTime}
+	}
+	if load.Evidence.HasService() {
+		return deliveryCost{startup: load.FirstReceiptDelay, work: boundedEstimate(float64(max(bytes, 1))/load.BytesPerSecond, 0)}
+	}
+	return responseCost(load, bytes, InitialBlockTime)
+}
+
+func responseCost(load DeliveryLoad, bytes uint64, limit time.Duration) deliveryCost {
 	sample := load.Response
 	if sample.Bytes == 0 {
-		return max(load.FirstReceiptDelay, InitialBlockTime)
+		return deliveryCost{work: max(load.FirstReceiptDelay, InitialBlockTime)}
 	}
 	scaled := sample.Duration.Seconds() * float64(bytes) / float64(sample.Bytes)
-	return max(load.FirstReceiptDelay, min(max(limit, sample.Duration), boundedEstimate(scaled, MinimumSampleTime)))
+	total := max(load.FirstReceiptDelay, min(max(limit, sample.Duration), boundedEstimate(scaled, MinimumSampleTime)))
+	// A small response cannot discount a larger, unobserved reservation.
+	var startup time.Duration
+	if pair := load.overlap; pair.bytes > 0 && bytes <= sample.Bytes {
+		work := boundedEstimate(pair.extra.Seconds()*float64(bytes)/float64(pair.bytes), MinimumSampleTime)
+		startup = min(pair.base, max(0, total-work))
+	}
+	return deliveryCost{startup: startup, work: total - startup}
 }
 
 // EstimateForRanking caps extrapolation beyond observed latency. The
@@ -108,8 +129,8 @@ func EstimateForRanking(load DeliveryLoad, bytes uint64) DeliveryEstimate {
 	// The complete response may have taken much longer than its first
 	// fragment. Limit only the cost of the unobserved extra bytes.
 	observed := max(load.FirstReceiptDelay, load.Response.Duration)
-	own := responseTime(load, bytes, observed+InitialBlockTime)
-	estimate := queuedResponse(load, own)
+	own := responseCost(load, bytes, observed+InitialBlockTime)
+	estimate := queuedEstimate(load, own)
 	partial := load.partial
 	if partial.bytesPerSecond == 0 {
 		return estimate
@@ -135,14 +156,11 @@ func EstimateQueue(load DeliveryLoad) time.Duration {
 }
 
 func EstimateCompletion(load DeliveryLoad, bytes uint64) DeliveryEstimate {
-	if !load.Evidence.HasService() {
-		return queuedResponse(load, EstimateUnqueued(load, bytes))
-	}
-	return DeliveryEstimate{Evidence: load.Evidence, Duration: estimateService(load.BytesPerSecond, bytes, max(EstimateQueue(load), load.FirstReceiptDelay))}
+	return queuedEstimate(load, requestCost(load, bytes))
 }
 
-func queuedResponse(load DeliveryLoad, own time.Duration) DeliveryEstimate {
-	return DeliveryEstimate{Evidence: load.Evidence, Duration: min(MaximumEstimate, max(MinimumSampleTime, EstimateQueue(load)+own))}
+func queuedEstimate(load DeliveryLoad, own deliveryCost) DeliveryEstimate {
+	return DeliveryEstimate{Evidence: load.Evidence, Duration: max(MinimumSampleTime, own.after(EstimateQueue(load)))}
 }
 
 func estimateService(rate float64, bytes uint64, delay time.Duration) time.Duration {

@@ -20,7 +20,7 @@ type ReceivePermit struct {
 	started     time.Time
 	lastReceipt time.Time
 	totalBytes  uint64
-	reserved    time.Duration
+	reserved    deliveryCost
 	remaining   uint64
 	first       bool
 	receiving   bool
@@ -30,8 +30,14 @@ type ReceivePermit struct {
 
 func (w *ReceiveWindow) UnfinishedBytes() uint64 { return w.remaining }
 
+// Reservation reports the frozen estimate even if subsequent receipts
+// have already changed the lane's evidence by the time dispatch is logged.
+func (p *ReceivePermit) Reservation() (unqueued, overlap time.Duration) {
+	return p.reserved.after(0), p.reserved.startup
+}
+
 func (w *ReceiveWindow) Available() bool {
-	ahead := w.samples.aheadBytes(w.receiving > 0)
+	ahead := receiveAheadBytes(&w.samples, w.receiving > 0)
 	return w.active == 0 || (ahead > 0 && float64(w.remaining) <= ahead)
 }
 
@@ -49,7 +55,7 @@ func (w *ReceiveWindow) TryReserve(bytes uint64, now time.Time) *ReceivePermit {
 	w.active++
 	w.remaining += bytes
 	permit := &ReceivePermit{window: w, started: now, remaining: bytes, first: true,
-		totalBytes: bytes, reserved: EstimateUnqueued(load, bytes)}
+		totalBytes: bytes, reserved: requestCost(load, bytes)}
 	w.responses = append(w.responses, permit)
 	return permit
 }

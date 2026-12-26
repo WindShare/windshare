@@ -306,6 +306,8 @@ function projectContentScheduling(event: ContentSchedulingTraceEvent): Readonly<
         ahead_bytes: String(Math.round(event.admission.aheadBytes)),
         bytes_per_second: Math.round(event.admission.bytesPerSecond),
         first_receipt_ms: Math.round(event.admission.firstReceiptMilliseconds),
+        response_sample_bytes: String(event.admission.responseSampleBytes),
+        overlap_ms: Math.round(event.admission.overlapMilliseconds),
         unqueued_ms: Math.round(event.admission.unqueuedMilliseconds),
         queue_ms: Math.round(event.admission.queueMilliseconds),
         ranking_ms: Math.round(event.admission.rankingMilliseconds),

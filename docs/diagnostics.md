@@ -119,7 +119,7 @@ The same controls are available through `window.windshareDiagnostics`:
 
 ### Key Browser Events
 
-- `content_scheduling` shows [lane selection](performance.md#content-paths). Compare `admission.ranking_ms` before route and age penalties with the dispatch forecast `expected_ms`.
+- `content_scheduling` shows [lane selection](performance.md#content-paths). Compare `ranking_ms` before penalties with `expected_ms`. Admission includes the observed reply size (`response_sample_bytes`) and the part of `unqueued_ms` that can overlap prior work (`overlap_ms`).
 - `content_delivery` records winning blocks even after their lane retires. Match `dispatch_sequence` to `content_scheduling`.
 - `operation_recovery`: Operation retry decisions, protocol generation, and available lanes.
 - `connection_recovery`: Attempt, generation, wait reason, delay and per-round relay selection. `relay_eligibility` explains stop rechecks, invalidation and cooldowns between attempts.

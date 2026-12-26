@@ -3,7 +3,6 @@ package lanescheduling
 import "time"
 
 const (
-	receiveAhead        = 250 * time.Millisecond
 	receiveSampleWindow = 250 * time.Millisecond
 	receiveSampleWeight = 0.25
 	// Require half a fragment of timed payload across bursts. A single
@@ -34,7 +33,8 @@ func (t *tailSamples) add(bytes uint64, rate float64) {
 type deliverySamples struct {
 	baseDelay    time.Duration
 	recentDelay  time.Duration
-	firstCredit  float64
+	firstReceipt ResponseSample
+	run          responseRun
 	largest      timedResponse
 	latest       timedResponse
 	lastReceipt  time.Time
@@ -44,6 +44,13 @@ type deliverySamples struct {
 	bytes        uint64
 	minimumBytes uint64
 	tails        tailSamples
+}
+
+// Overlapping replies show the spacing between completions and how much
+// later work prolonged a request. Neither observation is a service sample.
+type responseRun struct {
+	bytes, pairBytes uint64
+	spacing, extra   time.Duration
 }
 
 func (s *deliverySamples) lifetime() time.Duration {
@@ -85,29 +92,29 @@ func (s *deliverySamples) load(now time.Time) DeliveryLoad {
 			fraction:          float64(s.tails.bytes) / float64(s.tails.target),
 		}
 	}
+	if load.Evidence == DeliveryResponse && s.run.pairBytes > 0 && now.Sub(s.latest.at) <= s.lifetime() {
+		load.overlap = responseOverlap{base: s.baseDelay, extra: s.run.extra, bytes: s.run.pairBytes}
+	}
 	return load
 }
 
 func (s *deliverySamples) delivered(now, started time.Time, bytes uint64) {
+	duration := max(MinimumSampleTime, now.Sub(started))
+	if started.Before(s.latest.at) && now.Sub(s.latest.at) <= s.lifetime() {
+		// Differencing durations removes the offset between dispatches.
+		s.run.pairBytes = min(bytes, s.latest.Bytes)
+		s.run.bytes += s.run.pairBytes
+		s.run.spacing = max(MinimumSampleTime, now.Sub(s.latest.at))
+		s.run.extra = max(MinimumSampleTime, duration-s.latest.Duration)
+	} else {
+		s.run = responseRun{}
+	}
 	// A run of smaller files must not erase or renew the largest recent
 	// complete sample. Even a coalesced burst has a measurable end-to-end cost.
-	s.latest = timedResponse{ResponseSample: ResponseSample{Bytes: bytes, Duration: max(MinimumSampleTime, now.Sub(started))}, at: now}
+	s.latest = timedResponse{ResponseSample: ResponseSample{Bytes: bytes, Duration: duration}, at: now}
 	if bytes >= s.largest.Bytes || now.Sub(s.largest.at) > s.lifetime() {
 		s.largest = s.latest
 	}
-}
-
-func (s *deliverySamples) aheadBytes(streaming bool) float64 {
-	if s.lastService.IsZero() {
-		return s.firstCredit
-	}
-	// Keep the stream supplied across fragment bursts. Between responses
-	// a historical rate alone only justifies one extra interval of slack.
-	slack := receiveAhead
-	if !streaming {
-		slack = min(s.baseDelay, slack)
-	}
-	return s.rate * (s.baseDelay + slack).Seconds()
 }
 
 func (s *deliverySamples) first(now, started time.Time, bytes uint64, receiving bool) {
@@ -125,9 +132,7 @@ func (s *deliverySamples) first(now, started time.Time, bytes uint64, receiving 
 	if now.Sub(s.lastService) > s.lifetime() {
 		s.lastService = time.Time{}
 	}
-	// First receipt grants only local admission credit. It cannot price
-	// unrelated payloads or turn concurrent first replies into a stream.
-	s.firstCredit = float64(bytes) * (s.baseDelay + receiveAhead).Seconds() / delay.Seconds()
+	s.firstReceipt = ResponseSample{Bytes: bytes, Duration: delay}
 	if !receiving || s.lastReceipt.IsZero() {
 		s.since, s.bytes = now, 0
 		s.minimumBytes = uint64(float64(bytes) * minimumFragmentFraction)

@@ -1,7 +1,7 @@
 import { DeliverySamples } from './delivery-samples'
 import {
-  estimateCompletion, estimateForRanking, estimateQueueMilliseconds, estimateRemaining, estimateUnqueued, isStale,
-  type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
+  estimateCompletion, estimateForRanking, estimateQueueMilliseconds, finishAfter, isStale, queuedEstimate, requestCost,
+  type DeliveryCost, type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 
 export interface BlockReceiveAdmission {
@@ -10,6 +10,8 @@ export interface BlockReceiveAdmission {
   readonly aheadBytes: number
   readonly bytesPerSecond: number
   readonly firstReceiptMilliseconds: number
+  readonly responseSampleBytes: number
+  readonly overlapMilliseconds: number
   readonly unqueuedMilliseconds: number
   readonly queueMilliseconds: number
   readonly rankingMilliseconds: number
@@ -26,7 +28,7 @@ export interface BlockReceivePermit {
 interface IncomingResponse {
   readonly started: number
   readonly totalBytes: number
-  readonly reservedMilliseconds: number
+  readonly reserved: DeliveryCost
   remaining: number
   first: boolean
   completed: boolean
@@ -34,8 +36,32 @@ interface IncomingResponse {
   lastReceiptAt: number | undefined
 }
 
-function reservedTime(response: IncomingResponse): number {
-  return response.reservedMilliseconds * response.remaining / response.totalBytes
+function remainingCost(response: IncomingResponse, now: number): DeliveryCost {
+  const { startupMilliseconds, workMilliseconds } = response.reserved
+  return {
+    startupMilliseconds: response.first ? Math.max(0, startupMilliseconds - Math.max(0, now - response.started)) : 0,
+    workMilliseconds: workMilliseconds * response.remaining / response.totalBytes,
+  }
+}
+
+const RECEIVE_AHEAD_MILLISECONDS = 250
+
+// First receipt grants local credit without authorizing cross-lane speed
+// comparisons. Between streams a previous rate warrants one extra delay.
+function receiveAheadBytes(samples: DeliverySamples, streaming: boolean): number {
+  if (samples.serviceRate !== undefined) {
+    const slack = streaming ? RECEIVE_AHEAD_MILLISECONDS : Math.min(samples.baseDelay, RECEIVE_AHEAD_MILLISECONDS)
+    return samples.serviceRate * (samples.baseDelay + slack) / 1000
+  }
+  const first = samples.firstReceipt
+  if (!first) return 0
+  const credit = first.bytes * (samples.baseDelay + RECEIVE_AHEAD_MILLISECONDS) / first.milliseconds
+  const run = samples.run
+  if (!run) return credit
+  // Growth is bounded by successful replies and one response delay of
+  // traffic. Slower spacing immediately contracts the extra credit.
+  const pipeline = run.pairBytes * samples.baseDelay / run.spacingMilliseconds
+  return Math.max(credit, Math.min(run.bytes, pipeline))
 }
 
 /**
@@ -57,7 +83,7 @@ export class BlockReceiveWindow {
   }
 
   get available(): boolean {
-    const ahead = this.#samples.aheadBytes(this.#receiving > 0)
+    const ahead = receiveAheadBytes(this.#samples, this.#receiving > 0)
     // Cold lanes need one real request, but waiting descriptors must remain in
     // the receiver's allocation queue so a later frontier can overtake them.
     return this.#active === 0 || (ahead > 0 && this.#remainingBytes <= ahead)
@@ -77,7 +103,7 @@ export class BlockReceiveWindow {
     for (const response of this.#responses) {
       if (response === stop) break
       remainingBytes += response.remaining
-      if (!('bytesPerSecond' in sample)) reservedMilliseconds += reservedTime(response)
+      if (!('bytesPerSecond' in sample)) reservedMilliseconds = finishAfter(reservedMilliseconds, remainingCost(response, now))
     }
     return { remainingBytes, reservedMilliseconds, sample }
   }
@@ -90,14 +116,24 @@ export class BlockReceiveWindow {
     const elapsedMilliseconds = Math.max(0, now - response.started)
     const load = this.#loadBefore(now, response)
     const { sample } = load
-    let delay = reservedTime(response)
-    if ('bytesPerSecond' in sample) delay = response.first ? sample.firstReceiptMilliseconds : 0
-    if (response.first) delay = Math.max(0, delay - elapsedMilliseconds)
+    let cost: DeliveryCost
+    if ('bytesPerSecond' in sample) {
+      cost = { startupMilliseconds: response.first ? Math.max(0, sample.firstReceiptMilliseconds - elapsedMilliseconds) : 0,
+        workMilliseconds: requestCost(sample, response.remaining).workMilliseconds }
+    } else {
+      cost = remainingCost(response, now)
+      // Arrival counts down before first receipt. Later requests still
+      // reserve the serial work until actual bytes retire it.
+      if (response.first) {
+        const elapsedWork = Math.max(0, elapsedMilliseconds - response.reserved.startupMilliseconds)
+        cost = { ...cost, workMilliseconds: Math.max(0, cost.workMilliseconds - elapsedWork) }
+      }
+    }
     return {
       remainingBytes: response.remaining, awaitingFirstReceipt: response.first,
       completed: response.completed || response.closed, elapsedMilliseconds,
       silentMilliseconds: Math.max(0, now - (response.lastReceiptAt ?? response.started)),
-      remaining: estimateRemaining(load, response.remaining, delay),
+      remaining: queuedEstimate(load, cost),
     }
   }
 
@@ -128,7 +164,7 @@ export class BlockReceiveWindow {
     this.#active += 1
     this.#remainingBytes += bytes
     const response: IncomingResponse = {
-      totalBytes: bytes, reservedMilliseconds: estimateUnqueued(sample, bytes),
+      totalBytes: bytes, reserved: requestCost(sample, bytes),
       started, remaining: bytes, first: true, completed: false, closed: false, lastReceiptAt: undefined,
     }
     this.#responses.add(response)
@@ -161,9 +197,11 @@ export class BlockReceiveWindow {
     return {
       admission: Object.freeze({
         waitedMilliseconds: started - queuedAt, unfinishedBytes: this.#remainingBytes,
-        aheadBytes: this.#samples.aheadBytes(this.#receiving > 0), bytesPerSecond: 'bytesPerSecond' in sample ? sample.bytesPerSecond : 0,
+        aheadBytes: receiveAheadBytes(this.#samples, this.#receiving > 0), bytesPerSecond: 'bytesPerSecond' in sample ? sample.bytesPerSecond : 0,
         firstReceiptMilliseconds: sample.kind === 'unknown' ? 0 : sample.firstReceiptMilliseconds,
-        unqueuedMilliseconds: response.reservedMilliseconds,
+        responseSampleBytes: 'response' in sample ? sample.response?.bytes ?? 0 : 0,
+        overlapMilliseconds: response.reserved.startupMilliseconds,
+        unqueuedMilliseconds: finishAfter(0, response.reserved),
         queueMilliseconds: estimateQueueMilliseconds(load),
         rankingMilliseconds: estimateForRanking(load, bytes).milliseconds,
       }),

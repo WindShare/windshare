@@ -16,6 +16,14 @@
     "firstFragmentMs": 260,
     "nextFragmentMs": 510
   },
+  "pipeline": {
+    "bytes": 8192,
+    "queues": [
+      { "name": "overlapping waits", "latencyMs": 67, "spacingMs": 1, "pending": 3, "ageMs": 66, "minMs": 2, "maxMs": 16 },
+      { "name": "narrow link", "latencyMs": 120, "spacingMs": 60, "pending": 2, "ageMs": 190, "minMs": 110, "maxMs": 160 }
+    ],
+    "stream": { "blocks": 128, "bytes": 65536, "latencyMs": 150, "serviceMs": 5, "parallel": 8, "maxMs": 3400 }
+  },
   "fragmentBytes": 65448,
   "bursts": [
     { "name": "framing-sized tail", "bytes": 65536, "gapMs": 2, "count": 4, "service": false },
