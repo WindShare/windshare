@@ -6,7 +6,7 @@ import {
   EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS, estimateForRanking, requestCost,
 } from '../../src/content/scheduling/completion'
 import { ContentAllocation, orderedContentLanes, selectRescue, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
-import { frontierBudgetMilliseconds, rescueDecision } from '../../src/content/scheduling/exploration'
+import { frontierCosts, rescueDecision } from '../../src/content/scheduling/exploration'
 import { LanePerformance } from '../../src/content/scheduling/performance'
 import { LaneSampling } from '../../src/content/scheduling/sampling'
 
@@ -104,7 +104,7 @@ describe('delivery scenarios shared with native receivers', () => {
     now += delay; warm.complete(); warm.close()
     const first = window.tryAcquire(small)!, second = window.tryAcquire(small)!
     now += delay; first.complete(); first.close()
-    now += 8; second.complete(); second.close()
+    now += 16; second.complete(); second.close()
     const paired = now
     const isolated = window.tryAcquire(small)!
     now += delay; isolated.complete(); isolated.close()
@@ -115,11 +115,34 @@ describe('delivery scenarios shared with native receivers', () => {
     const later = window.load()
     expect(later.sample.kind).toBe('response')
     const queued = {
-      remainingBytes: MIB, reservedMilliseconds: 0,
-      sample: { kind: 'service', bytesPerSecond: MIB, firstReceiptMilliseconds: delay },
+      remainingBytes: MIB / 8, reservedMilliseconds: 0,
+      sample: { kind: 'service', bytesPerSecond: 3 * MIB / 4, firstReceiptMilliseconds: delay },
     } as const
-    expect(frontierBudgetMilliseconds(queued, load, MIB)).toBeGreaterThan(0)
-    expect(frontierBudgetMilliseconds(queued, later, MIB)).toBe(0)
+    const fresh = frontierCosts(queued, load, MIB)!
+    expect(fresh.current).toBeGreaterThan(EVIDENCE_LIFETIME_MILLISECONDS)
+    expect(fresh.current).toBeLessThan(fresh.trial)
+    expect(frontierCosts(queued, later, MIB)).toBeUndefined()
+  })
+
+  it('limits the prefix comparison to live progress against a timed pair', () => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const permit = window.tryAcquire(MIB)!
+    now = 100; permit.receive(MIB / 16)
+    const sample = { kind: 'response', firstReceiptMilliseconds: 40, response: undefined, overlap: undefined } as const
+    const lone = { remainingBytes: 0, reservedMilliseconds: 0, sample }
+    const paired = { ...lone, sample: { ...sample, replyMillisecondsPerByte: 4000 / MIB } }
+    const load = window.load()
+    expect(load.sample.kind).toBe('response')
+    const fresh = frontierCosts(load, paired, MIB)!
+    expect(fresh.current).toBeLessThan(fresh.trial)
+    expect(frontierCosts(load, lone, MIB)).toBeUndefined()
+    now += 400
+    const silent = frontierCosts(window.load(), paired, MIB)!
+    expect(silent.current).toBeGreaterThan(silent.trial)
+    permit.complete()
+    expect(frontierCosts(window.load(), paired, MIB)).toBeUndefined()
+    permit.close()
   })
 
   it('preserves ranking across lane IDs and can rescue a measured trickle after a capped forecast', () => {

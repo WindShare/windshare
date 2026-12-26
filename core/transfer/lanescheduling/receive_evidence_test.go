@@ -18,7 +18,7 @@ func TestIsolatedReplyEndsOverlapWithoutRenewingFrontierEvidence(t *testing.T) {
 	deliver(w.TryReserve(small, now), delay)
 	first, second := w.TryReserve(small, now), w.TryReserve(small, now)
 	deliver(first, delay)
-	deliver(second, 8*time.Millisecond)
+	deliver(second, 16*time.Millisecond)
 	paired := now
 	deliver(w.TryReserve(small, now), delay)
 	load := w.Load(now)
@@ -26,9 +26,41 @@ func TestIsolatedReplyEndsOverlapWithoutRenewingFrontierEvidence(t *testing.T) {
 		t.Fatal("isolated reply retained overlap credit or granted service")
 	}
 	later := w.Load(paired.Add(EvidenceLifetime + time.Millisecond))
-	queued := DeliveryLoad{Evidence: DeliveryService, RemainingBytes: block, BytesPerSecond: block, FirstReceiptDelay: delay}
-	if later.Evidence != DeliveryResponse || FrontierBudget(queued, load, block) == 0 || FrontierBudget(queued, later, block) != 0 {
+	queued := DeliveryLoad{Evidence: DeliveryService, RemainingBytes: block / 8, BytesPerSecond: 3 * block / 4, FirstReceiptDelay: delay}
+	current, fresh := FrontierCosts(queued, load, block)
+	if current <= EvidenceLifetime || current >= fresh {
+		t.Fatalf("sample lifetime capped a fresh comparison: stream %v, trial %v", current, fresh)
+	}
+	_, expired := FrontierCosts(queued, later, block)
+	if later.Evidence != DeliveryResponse || expired != 0 {
 		t.Fatal("reply spacing must expire independently of the latest response")
+	}
+}
+
+func TestFrontierPrefixRequiresLiveTimedProgress(t *testing.T) {
+	const block = 1 << 20
+	now := time.Unix(1, 0)
+	var w ReceiveWindow
+	p := w.TryReserve(block, now)
+	defer p.Close()
+	now = now.Add(100 * time.Millisecond)
+	p.Receive(block/16, now)
+	alternative := DeliveryLoad{Evidence: DeliveryResponse, replySecondsPerByte: 4.0 / block}
+	load := w.Load(now)
+	current, trial := FrontierCosts(load, alternative, block)
+	if current == 0 || current >= trial || load.Evidence != DeliveryResponse || load.BytesPerSecond != 0 {
+		t.Fatalf("prefix should only inform selection: %+v, costs %v/%v", load, current, trial)
+	}
+	if _, trial := FrontierCosts(load, DeliveryLoad{Evidence: DeliveryResponse}, block); trial != 0 {
+		t.Fatal("a lone reply offered no timed comparison")
+	}
+	now = now.Add(400 * time.Millisecond)
+	if current, trial := FrontierCosts(w.Load(now), alternative, block); current <= trial {
+		t.Fatal("silent prefix held the frontier")
+	}
+	p.Complete(now)
+	if _, trial := FrontierCosts(w.Load(now), alternative, block); trial != 0 {
+		t.Fatal("settled response retained a live prefix")
 	}
 }
 

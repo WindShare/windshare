@@ -47,6 +47,63 @@
       "maxMs": 1200
     },
     {
+      "name": "direct-only reference for the live first fragment",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576],
+      "repeat": 1,
+      "paths": [{ "route": "direct", "rttMs": 20, "kiBps": 768 }],
+      "maxMs": 1900
+    },
+    {
+      "name": "a first fragment keeps the last file off a slow relay",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 768 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 256 }
+      ],
+      "maxMs": 1900
+    },
+    {
+      "name": "an idle relay retains its measured cost across mixed batches",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576],
+      "repeat": 4,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 768 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 256 }
+      ],
+      "maxMs": 6500
+    },
+    {
+      "name": "a fast relay beats a direct transfer still awaiting its second fragment",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 768 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 3072 }
+      ],
+      "maxMs": 800
+    },
+    {
+      "name": "a narrow mixed batch stays within the direct-only time",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 768 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 256 }
+      ],
+      "maxMs": 11100
+    },
+    {
+      "name": "a pending bulk trial keeps an equally fast direct lane busy",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 1024 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 1024 }
+      ],
+      "maxMs": 4700
+    },
+    {
       "name": "fast relay gets a bulk trial after coalesced small replies",
       "fileBytes": [128000, 1024, 4096, 4096, 1048576],
       "repeat": 1,

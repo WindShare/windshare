@@ -29,26 +29,42 @@ export class LaneRescues {
 
 export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdue' | 'forecast-overdue'
 
-// The alternative's reservation cap is independent of its delivery pace.
-export function frontierBudgetMilliseconds(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number): number {
-  if (stream.sample.kind !== 'service') return 0
+// A single interval can include scheduling jitter. Give the trial lane 50%
+// rate headroom when comparing it with a measured stream.
+const TRIAL_RATE_HEADROOM = 1.5
+
+// Neither projection grants credit or changes the rescue forecast.
+export function frontierCosts(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number) {
   const { sample } = alternative
-  if (!('pace' in sample) || !sample.pace) {
+  if (!('replyMillisecondsPerByte' in sample) || !sample.replyMillisecondsPerByte) {
     // Without a timed comparison, protect only work that can start without
     // extra queueing. Receive credit alone permits a backlog.
-    if (estimateQueueMilliseconds(stream) > stream.sample.firstReceiptMilliseconds) return 0
+    if (stream.sample.kind !== 'service' || estimateQueueMilliseconds(stream) > stream.sample.firstReceiptMilliseconds) return
     // A coalesced pair shows concurrent delivery, but cannot time it.
     // Allow a trial by the no-progress deadline without inferring a rate.
-    const trial = 'overlap' in sample && sample.overlap ? estimateCompletion : estimateForRanking
-    return HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(trial(alternative, bytes))
+    const estimate = 'overlap' in sample && sample.overlap ? estimateCompletion : estimateForRanking
+    return { current: estimateCompletion(stream, bytes).milliseconds,
+      trial: HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(estimate(alternative, bytes)) }
   }
-  // A single pair can guide selection for one evidence lifetime without
-  // granting service credit or blocking a trial indefinitely.
-  const work = Math.max(MINIMUM_SAMPLE_MILLISECONDS, sample.pace.millisecondsPerByte * bytes)
-  return finishAfter(estimateQueueMilliseconds(alternative), {
+  let current: number
+  let pace = sample.replyMillisecondsPerByte
+  if (stream.sample.kind === 'service') {
+    current = estimateCompletion(stream, bytes).milliseconds
+    pace /= TRIAL_RATE_HEADROOM
+  } else {
+    if (stream.sample.kind !== 'response' || !stream.prefixMillisecondsPerByte) return
+    // Repeating the initial wait for every fragment is already pessimistic.
+    current = finishAfter(estimateQueueMilliseconds(stream), {
+      startupMilliseconds: 0, workMilliseconds: bytes * stream.prefixMillisecondsPerByte,
+    })
+  }
+  // A cold reservation alone can hide an entire block on a busy trial lane.
+  const queue = Math.max(estimateQueueMilliseconds(alternative), pace * alternative.remainingBytes)
+  const trial = finishAfter(queue, {
     startupMilliseconds: sample.firstReceiptMilliseconds,
-    workMilliseconds: Math.min(work, sample.pace.horizonMilliseconds),
+    workMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, pace * bytes),
   })
+  return { current, trial }
 }
 
 export function rescueDecision(
@@ -77,12 +93,12 @@ export function rescueDecision(
       return 'no-progress'
     }
     // A trickle can miss its forecast indefinitely without going silent.
-    // Only spend the frontier's one hedge after a measured slowdown has
-    // already cost two delivery intervals and still has that much left.
+    // Missing the bootstrap estimate is normal on narrow links. Only try
+    // an unmeasured duplicate while most of the wait is still ahead.
     const interval = Math.max(INITIAL_BLOCK_MILLISECONDS, alternativeMilliseconds)
     if ((alternative.evidence === 'response' || alternative.evidence === 'stale-response') && progress.remaining.evidence === 'service' &&
         progress.remainingBytes > 0 && progress.elapsedMilliseconds >= HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, interval) &&
-        progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * interval) return 'forecast-overdue'
+        progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * progress.elapsedMilliseconds) return 'forecast-overdue'
     return undefined
   }
   // Unknown alternatives retain a bounded liveness escape, but cannot consume a

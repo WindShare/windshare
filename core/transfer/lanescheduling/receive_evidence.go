@@ -29,6 +29,14 @@ func (w *ReceiveWindow) loadBefore(now time.Time, stop *ReceivePermit) DeliveryL
 		load.RemainingBytes += response.remaining
 		if !load.Evidence.HasService() {
 			load.ReservedTime = response.remainingCost(now).after(load.ReservedTime)
+			if response.receiving && load.prefixSecondsPerByte == 0 {
+				// The oldest live prefix includes startup. Silence beyond that
+				// interval must weaken the observation even before it expires.
+				elapsed := response.lastReceipt.Sub(response.started)
+				if elapsed >= MinimumSampleTime {
+					load.prefixSecondsPerByte = max(elapsed, now.Sub(response.lastReceipt)).Seconds() / float64(response.totalBytes-response.remaining)
+				}
+			}
 		}
 	}
 	return load

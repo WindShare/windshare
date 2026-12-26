@@ -64,31 +64,44 @@ func ProbeDue(p *Performance, now time.Time) bool {
 	return p.PendingBytes == 0 && (p.LastAttempt.IsZero() || now.Sub(p.LastAttempt) >= ProbeInterval)
 }
 
-// FrontierBudget bounds how long a measured stream may keep the frontier.
-// The alternative's reservation cap is independent of its delivery pace.
-func FrontierBudget(stream, alternative DeliveryLoad, bytes uint64) time.Duration {
-	if stream.Evidence != DeliveryService {
-		return 0
+// A single interval can include scheduling jitter. Give the trial lane 50%
+// rate headroom when comparing it with a measured stream.
+const trialRateHeadroom = 1.5
+
+// FrontierCosts compares a moving stream with a lane extrapolating small
+// replies. Neither projection grants credit or changes the rescue forecast.
+func FrontierCosts(stream, alternative DeliveryLoad, bytes uint64) (current, trial time.Duration) {
+	pace := alternative.replySecondsPerByte
+	if stream.Evidence == DeliveryService {
+		current = EstimateCompletion(stream, bytes).Duration
+		pace /= trialRateHeadroom
+	} else {
+		if pace == 0 || stream.Evidence != DeliveryResponse || stream.prefixSecondsPerByte == 0 {
+			return 0, 0
+		}
+		// Charging startup again for every fragment is deliberately pessimistic.
+		// It already gives the untested alternative the benefit of the doubt.
+		current = boundedEstimate(EstimateQueue(stream).Seconds()+stream.prefixSecondsPerByte*float64(bytes), MinimumSampleTime)
 	}
-	pace := alternative.pace
-	if pace.secondsPerByte == 0 {
+	if pace == 0 {
 		// Without a timed comparison, protect only work that can start
 		// without extra queueing. Receive credit alone permits a backlog.
 		if EstimateQueue(stream) > stream.FirstReceiptDelay {
-			return 0
+			return 0, 0
 		}
 		// A coalesced pair shows concurrent delivery, but cannot time it.
 		// Allow a trial by the no-progress deadline without inferring a rate.
 		if alternative.overlap.bytes != 0 {
-			return HedgeDelayFactor * ConservativeDuration(EstimateCompletion(alternative, bytes))
+			return current, HedgeDelayFactor * ConservativeDuration(EstimateCompletion(alternative, bytes))
 		}
-		return HedgeDelayFactor * ConservativeDuration(EstimateForRanking(alternative, bytes))
+		return current, HedgeDelayFactor * ConservativeDuration(EstimateForRanking(alternative, bytes))
 	}
-	// A single pair can guide selection for one evidence lifetime. Never
-	// project a small reply into an unbounded wait or grant service credit.
-	work := boundedEstimate(pace.secondsPerByte*float64(bytes), MinimumSampleTime)
-	cost := deliveryCost{startup: alternative.FirstReceiptDelay, work: min(work, pace.horizon)}
-	return cost.after(EstimateQueue(alternative))
+	// Price pending payload at the same pace as the proposed block. A cold
+	// reservation alone can hide an entire block on a busy trial lane.
+	queue := max(EstimateQueue(alternative), boundedEstimate(pace*float64(alternative.RemainingBytes), 0))
+	work := boundedEstimate(pace*float64(bytes), MinimumSampleTime)
+	cost := deliveryCost{startup: alternative.FirstReceiptDelay, work: work}
+	return current, cost.after(queue)
 }
 
 type RescueReason string
@@ -132,12 +145,12 @@ func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEsti
 			return RescueNoProgress
 		}
 		// A trickle can miss its forecast indefinitely without going silent.
-		// Spend the frontier's one trial only after a measured slowdown has
-		// already cost two delivery intervals and still has that much left.
+		// A missed bootstrap estimate alone is normal on a narrow link.
+		// Only try an unmeasured duplicate while most of the wait is ahead.
 		interval := max(InitialBlockTime, alternativeDuration)
 		if !alternative.Evidence.HasService() && progress.Remaining.Evidence == DeliveryService &&
 			progress.RemainingBytes > 0 && progress.Elapsed >= HedgeDelayFactor*max(initial.Duration, interval) &&
-			progress.Remaining.Duration > HedgeDelayFactor*interval {
+			progress.Remaining.Duration > HedgeDelayFactor*progress.Elapsed {
 			return RescueForecastOverdue
 		}
 		return ""

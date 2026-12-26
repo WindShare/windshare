@@ -100,13 +100,22 @@ export class BlockReceiveWindow {
     const sample = this.#samples.sample(now)
     if (!stop && 'bytesPerSecond' in sample) return { remainingBytes: this.#remainingBytes, reservedMilliseconds: 0, sample }
     let remainingBytes = 0, reservedMilliseconds = 0
+    let prefixMillisecondsPerByte: number | undefined
     // Later admissions cannot move an existing request's predicted finish.
     for (const response of this.#responses) {
       if (response === stop) break
       remainingBytes += response.remaining
       if (!('bytesPerSecond' in sample)) reservedMilliseconds = finishAfter(reservedMilliseconds, remainingCost(response, now))
+      // The oldest live prefix includes startup. Silence beyond that
+      // interval must weaken the observation even before it expires.
+      if (!prefixMillisecondsPerByte && response.lastReceiptAt !== undefined && response.remaining > 0) {
+        const elapsed = response.lastReceiptAt - response.started
+        if (elapsed >= MINIMUM_SAMPLE_MILLISECONDS) {
+          prefixMillisecondsPerByte = Math.max(elapsed, now - response.lastReceiptAt) / (response.totalBytes - response.remaining)
+        }
+      }
     }
-    return { remainingBytes, reservedMilliseconds, sample }
+    return { remainingBytes, reservedMilliseconds, sample, ...(prefixMillisecondsPerByte && { prefixMillisecondsPerByte }) }
   }
 
   estimateCompletion(bytes: number): DeliveryEstimate { return estimateCompletion(this.load(), bytes) }

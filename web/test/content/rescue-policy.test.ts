@@ -21,6 +21,11 @@ describe('browser frontier rescue policy', () => {
       initial: cold, alternative: { evidence: 'response', milliseconds: 10 },
     },
     {
+      name: 'steady narrow transfer is past bootstrap with less than half the wait left',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 750, silentMilliseconds: 0, remaining: recent(700) },
+      initial: cold, alternative: { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS },
+    },
+    {
       name: 'unmeasured progress cannot spend a trial',
       progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1000, silentMilliseconds: 0,
         remaining: { evidence: 'response', milliseconds: 1000 } },

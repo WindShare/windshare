@@ -31,21 +31,21 @@ func (t *tailSamples) add(bytes uint64, rate float64) {
 
 // A physical lane shares one service clock even when responses interleave.
 type deliverySamples struct {
-	baseDelay    time.Duration
-	recentDelay  time.Duration
-	firstReceipt ResponseSample
-	run          responseRun
-	lastPair     time.Time
-	pace         replyPace
-	largest      timedResponse
-	latest       timedResponse
-	lastReceipt  time.Time
-	lastService  time.Time
-	rate         float64
-	since        time.Time
-	bytes        uint64
-	minimumBytes uint64
-	tails        tailSamples
+	baseDelay           time.Duration
+	recentDelay         time.Duration
+	firstReceipt        ResponseSample
+	run                 responseRun
+	lastPair            time.Time
+	replySecondsPerByte float64
+	largest             timedResponse
+	latest              timedResponse
+	lastReceipt         time.Time
+	lastService         time.Time
+	rate                float64
+	since               time.Time
+	bytes               uint64
+	minimumBytes        uint64
+	tails               tailSamples
 }
 
 // Overlapping replies show the spacing between completions and how much
@@ -64,8 +64,9 @@ func (s *deliverySamples) evidence(now time.Time) DeliveryEvidence {
 		return DeliveryUnknown
 	}
 	stale := now.Sub(s.lastReceipt) > s.lifetime()
-	// Tiny files may keep the lane alive without confirming its last rate.
-	if s.lastService.IsZero() || (!s.lastReceipt.Equal(s.lastService) && now.Sub(s.lastService) > s.lifetime()) {
+	// Fresh replies can outlive a service measurement. Once both are stale,
+	// revalidate against the last actual rate, not a tiny reply's bootstrap cost.
+	if s.lastService.IsZero() || (!stale && now.Sub(s.lastService) > s.lifetime()) {
 		if stale {
 			return DeliveryStaleResponse
 		}
@@ -98,7 +99,7 @@ func (s *deliverySamples) load(now time.Time) DeliveryLoad {
 		load.overlap = responseOverlap{base: s.baseDelay, extra: s.run.extra, bytes: s.run.pairBytes}
 	}
 	if load.Evidence == DeliveryResponse && now.Sub(s.lastPair) <= s.lifetime() {
-		load.pace = s.pace
+		load.replySecondsPerByte = s.replySecondsPerByte
 	}
 	return load
 }
@@ -111,12 +112,9 @@ func (s *deliverySamples) delivered(now, started time.Time, bytes uint64) {
 		s.run.bytes += s.run.pairBytes
 		s.run.spacing = now.Sub(s.latest.at)
 		s.run.extra = max(MinimumSampleTime, duration-s.latest.Duration)
-		s.lastPair, s.pace = now, replyPace{}
+		s.lastPair, s.replySecondsPerByte = now, 0
 		if s.run.spacing >= MinimumSampleTime {
-			s.pace = replyPace{
-				secondsPerByte: max(s.run.spacing, s.run.extra).Seconds() / float64(s.run.pairBytes),
-				horizon:        s.lifetime(),
-			}
+			s.replySecondsPerByte = max(s.run.spacing, s.run.extra).Seconds() / float64(s.run.pairBytes)
 		}
 	} else {
 		// An isolated reply ends overlap credit without erasing or

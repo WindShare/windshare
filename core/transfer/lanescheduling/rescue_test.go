@@ -31,6 +31,11 @@ func TestFrontierRescuePolicy(t *testing.T) {
 			initial:  cold, alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: 10 * time.Millisecond},
 		},
 		{
+			name:     "steady narrow transfer is past bootstrap with less than half the wait left",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 750 * time.Millisecond, Remaining: recent(700 * time.Millisecond)},
+			initial:  cold, alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: InitialBlockTime},
+		},
+		{
 			name:     "unmeasured progress cannot spend a trial",
 			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second, Remaining: DeliveryEstimate{Evidence: DeliveryResponse, Duration: time.Second}},
 			initial:  cold, alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: 10 * time.Millisecond},

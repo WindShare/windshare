@@ -14,7 +14,7 @@ type ResponseEvidence = Readonly<{
   response: ResponseSample | undefined
   firstReceiptMilliseconds: number
   overlap: Readonly<{ baseMilliseconds: number; extraMilliseconds: number; bytes: number }> | undefined
-  pace?: Readonly<{ millisecondsPerByte: number; horizonMilliseconds: number }>
+  replyMillisecondsPerByte?: number
   partial?: PartialService
 }>
 export type DeliverySample =
@@ -26,6 +26,7 @@ export interface DeliveryLoad {
   readonly remainingBytes: number
   readonly reservedMilliseconds: number
   readonly sample: DeliverySample
+  readonly prefixMillisecondsPerByte?: number
 }
 
 // Latency can guide nearby sizes. A bulk forecast needs more evidence

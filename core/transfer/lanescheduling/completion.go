@@ -47,15 +47,16 @@ type partialService struct {
 
 // DeliveryLoad describes network supply, not authenticated plaintext or retained output.
 type DeliveryLoad struct {
-	RemainingBytes    uint64
-	ReservedTime      time.Duration
-	Evidence          DeliveryEvidence
-	BytesPerSecond    float64
-	FirstReceiptDelay time.Duration
-	Response          ResponseSample
-	overlap           responseOverlap
-	pace              replyPace
-	partial           partialService
+	RemainingBytes       uint64
+	ReservedTime         time.Duration
+	Evidence             DeliveryEvidence
+	BytesPerSecond       float64
+	FirstReceiptDelay    time.Duration
+	Response             ResponseSample
+	overlap              responseOverlap
+	replySecondsPerByte  float64
+	prefixSecondsPerByte float64
+	partial              partialService
 }
 
 // A complete reply can price nearby requests. Once most of the requested
@@ -83,13 +84,6 @@ type DeliveryProgress struct {
 type responseOverlap struct {
 	base, extra time.Duration
 	bytes       uint64
-}
-
-// Only selection may project a pair of replies. Their spacing cannot
-// authorize receive credit, read-ahead, or a speed-based rescue.
-type replyPace struct {
-	secondsPerByte float64
-	horizon        time.Duration
 }
 
 // Startup can elapse alongside older work. Only receipts retire the

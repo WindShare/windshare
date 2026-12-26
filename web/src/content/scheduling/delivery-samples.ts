@@ -13,7 +13,7 @@ export class DeliverySamples {
   #recentDelay = 0
   #firstReceipt: ResponseSample | undefined
   #run: { bytes: number; pairBytes: number; spacingMilliseconds: number; extraMilliseconds: number } | undefined
-  #lastPair: { at: number; millisecondsPerByte: number; horizonMilliseconds: number } | undefined
+  #lastPair: { at: number; millisecondsPerByte: number } | undefined
   #largest: TimedResponse | undefined
   #latest: TimedResponse | undefined
   #lastReceipt: number | undefined
@@ -29,13 +29,15 @@ export class DeliverySamples {
   sample(now: number): DeliverySample {
     if (this.#lastReceipt === undefined) return { kind: 'unknown' }
     const stale = now - this.#lastReceipt > this.#lifetime
-    // A run of tiny files can keep the path alive without confirming its old rate.
-    if (this.#lastService === undefined || (this.#lastReceipt !== this.#lastService && now - this.#lastService > this.#lifetime)) {
+    // Once both expire, revalidate against the last measured rate. A newer
+    // tiny reply only takes precedence while it still carries fresh evidence.
+    if (this.#lastService === undefined || (!stale && now - this.#lastService > this.#lifetime)) {
       const overlap = !stale && this.#run && this.#latest && now - this.#latest.at <= this.#lifetime
         ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#run.pairBytes } : undefined
       const sample = {
         response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay, overlap,
-        ...(!stale && this.#lastPair && now - this.#lastPair.at <= this.#lifetime ? { pace: this.#lastPair } : {}),
+        ...(!stale && this.#lastPair && now - this.#lastPair.at <= this.#lifetime
+          ? { replyMillisecondsPerByte: this.#lastPair.millisecondsPerByte } : {}),
       }
       const tails = this.#tails
       if (!stale && tails && now - tails.since <= this.#lifetime) {
@@ -68,8 +70,7 @@ export class DeliverySamples {
       }
       const { spacingMilliseconds, extraMilliseconds } = this.#run
       this.#lastPair = spacingMilliseconds >= MINIMUM_SAMPLE_MILLISECONDS
-        ? { at: now, millisecondsPerByte: Math.max(spacingMilliseconds, extraMilliseconds) / pairBytes,
-          horizonMilliseconds: this.#lifetime }
+        ? { at: now, millisecondsPerByte: Math.max(spacingMilliseconds, extraMilliseconds) / pairBytes }
         : undefined
     } else {
       // An isolated reply ends overlap credit without erasing or refreshing
