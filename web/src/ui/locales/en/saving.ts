@@ -2,7 +2,7 @@ export const saving = {
   downloadFile: 'Download file',
   downloadOriginal: 'Download original',
   downloadSelected: 'Download selected',
-  downloadSelectedZip: 'Download selected · ZIP',
+  downloadScopeZip: (scope: string) => `${scope} · ZIP`,
   downloadFolder: 'Download this folder',
   downloadAll: 'Download all',
   downloadAgain: 'Download from sender again',
@@ -31,13 +31,18 @@ export const saving = {
   directLargeFolderNotice: 'A crash may restart unfinished files. Use the menu for crash recovery or the WindShare client.',
   directPause: 'Wait for pausing to finish before leaving. For long large-file downloads, choose a crash-recovery option or the WindShare native client.',
   singleZip: 'Single ZIP',
-  workspaceZip: 'Saves progress continuously in browser storage, then exports one uncompressed ZIP. Exporting needs extra space.',
-  workspaceZipDetail: 'Saves progress continuously in browser storage so long downloads can recover after a crash, then exports one uncompressed ZIP. Exporting needs extra space for the final copy.',
+  workspaceZip: (space: string | null) => {
+    const budget = space === null ? 'Allow space' : `Allow about ${space}`
+    return `Your browser saves progress. ${budget} for the browser copy, uncompressed ZIP and extracted files.`
+  },
   saferForLong: 'Safer for long downloads',
   clearingData: 'Clearing site data removes unfinished progress and retained downloads.',
   workspaceFile: 'Saves progress continuously in browser storage, then exports the finished file. Exporting needs extra space.',
   workspaceFileDetail: 'Saves progress continuously in browser storage so long downloads can recover after a crash, then exports the finished file. Exporting needs extra space for the final copy.',
-  portableZip: (limitMiB: bigint) => `The uncompressed ZIP is limited to ${limitMiB} MiB. Keep this tab open. Quick downloads can’t resume.`,
+  portableZip: (limitMiB: bigint, space: string | null) => {
+    const budget = space === null ? 'Allow space' : `Allow about ${space}`
+    return `Uncompressed ZIP up to ${limitMiB} MiB. Keep this tab open. Downloads can’t resume. ${budget} for the ZIP and extracted files.`
+  },
   quick: 'Quick',
   noResume: 'Not resumable',
   tabCancels: 'Refreshing or closing the tab cancels the download.',

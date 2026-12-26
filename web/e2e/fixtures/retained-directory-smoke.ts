@@ -14,7 +14,7 @@ export async function assertRetainedDirectoryDownload(
   // Restoring only the capability fragment would reuse the portable document.
   await page.goto('about:blank')
   await page.goto(navigationUrl)
-  const action = page.getByRole('button', { name: 'Download this folder', exact: true })
+  const action = page.getByRole('button', { name: /^Download this folder\b/u })
   await expect(action, 'The fresh receiver document offers the folder download').toBeEnabled()
   const firstDownload = page.waitForEvent('download', { timeout: DOWNLOAD_TIMEOUT_MILLISECONDS })
   await action.click()

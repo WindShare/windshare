@@ -70,18 +70,13 @@ describe('directory picker availability', () => {
   afterEach(() => vi.restoreAllMocks())
 
   it.each([WEBVIEW, ANDROID_CHROME + ' Via/7.0'])(
-    'ranks ZIP first in a WebView, preserves scope labels, and promotes folder after a successful pick (%s)',
+    'ranks ZIP first in a WebView and promotes folder after a successful pick (%s)',
     async ua => {
       const { coordinator, picker, choices, settled, open } = await setup(ua)
       expect(choices()).toEqual(['portable:zip', 'fsa:tree'])
       expect(picker).not.toHaveBeenCalled()
 
-      const presented = presentSavingActions({
-        offers: coordinator.getSnapshot().offers,
-        actionLabel: 'Download this folder',
-        scope: 'current-folder',
-      })
-      expect(presented.primary?.label).toBe('Download this folder')
+      const presented = presentSavingActions({ offers: coordinator.getSnapshot().offers })
       expect(presented.alternatives.map(group => group.kind)).toEqual(['zip', 'folder'])
       expect(presented.transition.reason).toBe('eligible-route')
 

@@ -3,7 +3,8 @@ import type { ArtifactKind, ResolvedArtifactSpec } from '../../transfer/selectio
 /** Bounds in-memory Blob assembly, including the entire archive for ZIP downloads. */
 export const PORTABLE_MAX_MIB = 64n
 
-export type SaveBackendKind = 'portable' | 'fsa' | 'opfs'
+export type BrowserDownloadBackend = 'portable' | 'opfs'
+export type SaveBackendKind = BrowserDownloadBackend | 'fsa'
 
 /**
  * Distinguishes how each save backend preserves progress across interruptions:
@@ -26,10 +27,13 @@ export type OfferUnavailableReason =
 export type SingleFileArchive = Readonly<{ kind: 'apk-zip'; name: string }>
 
 export interface SingleFileArchiveOffer {
+  readonly kind: 'single-file'
   readonly label: SingleFileArchive
-  /** Combined disk space for the exported ZIP, extracted file and any retained workspace copy. */
   readonly peakDiskBytes: bigint
 }
+
+/** A partially discovered tree only has a lower bound for ZIP admission, never a total disk estimate. */
+export type ZipOffer = SingleFileArchiveOffer | Readonly<{ kind: 'tree'; peakDiskBytes: bigint | null }>
 
 export interface FileDownloadPolicy {
   readonly portable: boolean
@@ -39,17 +43,18 @@ export interface FileDownloadPolicy {
   readonly preferredPackaging?: SingleFileArchive['kind']
 }
 
-export interface ArtifactChoice {
-  readonly singleFileArchive?: SingleFileArchiveOffer
-  readonly choiceId: string
-  readonly backend: SaveBackendKind
-  readonly artifactKind: ArtifactKind
-  readonly artifact: ResolvedArtifactSpec
-  readonly resumeSupport: OfferResumeSupport
-  readonly recommended: boolean
-  readonly suggestedName: string
-  readonly estimatedBytes?: bigint
-}
+export type ArtifactRoute = Readonly<{
+  choiceId: string
+  artifact: ResolvedArtifactSpec
+  resumeSupport: OfferResumeSupport
+  suggestedName: string
+  estimatedBytes: bigint
+}> & (
+  | Readonly<{ artifactKind: 'zip-archive'; backend: BrowserDownloadBackend; archive: ZipOffer }>
+  | Readonly<{ artifactKind: Exclude<ArtifactKind, 'zip-archive'>; backend: SaveBackendKind; archive?: never }>
+)
+
+export type ArtifactChoice = ArtifactRoute & Readonly<{ recommended: boolean }>
 
 export type ArtifactOffers =
   | Readonly<{

@@ -6,6 +6,7 @@ import {
   PORTABLE_MAX_BYTES,
   probeBrowserOutputCapabilities,
   resolveZipEntryPath,
+  shortcutArchiveResolver,
   type BrowserOutputCapabilities,
 } from '../../src/output/backends/contract'
 import { openNewOPFSSession } from '../../src/output/backends/opfs'
@@ -57,6 +58,23 @@ describe('Android package downloads', () => {
     expect(chrome.alternatives).toMatchObject([{ choiceId: 'portable:zip', recommended: false }])
   })
 
+  it('keeps APK shortcuts and save choices consistent when only client hints identify Mi Browser', async () => {
+    const caps = await probeBrowserOutputCapabilities({
+      ...createMockDownloadWindow().windowPort,
+      navigator: {
+        userAgent: 'Mozilla/5.0 (Linux; Android 16; Xiaomi) Chrome/140.0 Mobile',
+        userAgentData: { brands: [{ brand: 'Chromium' }, { brand: 'XiaoMiBrowser' }] },
+      },
+    })
+    const shortcut = shortcutArchiveResolver(caps)
+    const { primary, alternatives } = offersFor(caps)
+    expect(primary).toMatchObject({ choiceId: 'portable:zip', archive: { kind: 'single-file' } })
+    expect(alternatives.map(choice => choice.choiceId)).toEqual(['portable:file'])
+    expect(shortcut?.(APK_NAME, 1024n)).toEqual(primary.archive)
+    expect(shortcut?.('picture.jpg', 1024n)).toBeNull()
+    expect(shortcut?.(APK_NAME, PORTABLE_MAX_BYTES)).toBeNull()
+  })
+
   it('accounts for archive overhead separately from the original when choosing a destination', async () => {
     const caps = await browserCapabilities(MI_BROWSER)
     const exactFit = offersFor(caps, APK_NAME, PORTABLE_MAX_BYTES)
@@ -75,13 +93,13 @@ describe('Android package downloads', () => {
   it('counts extraction and retained copies separately from the quota needed for one ZIP', async () => {
     const size = 24n * 1024n * 1024n
     const caps = await browserCapabilities(MI_BROWSER)
-    const zipBytes = offersFor(caps, APK_NAME, size).primary.estimatedBytes!
+    const zipBytes = offersFor(caps, APK_NAME, size).primary.estimatedBytes
     const offers = offersFor({ ...caps, indexedDb: true, opfs: true, availableStorageBytes: zipBytes }, APK_NAME, size)
     expect(offers.primary).toMatchObject({
-      choiceId: 'opfs:zip', singleFileArchive: { peakDiskBytes: zipBytes + zipBytes + size },
+      choiceId: 'opfs:zip', archive: { peakDiskBytes: zipBytes + zipBytes + size },
     })
     expect(offers.alternatives).toContainEqual(expect.objectContaining({
-      choiceId: 'portable:zip', singleFileArchive: expect.objectContaining({ peakDiskBytes: zipBytes + size }),
+      choiceId: 'portable:zip', archive: expect.objectContaining({ peakDiskBytes: zipBytes + size }),
     }))
   })
 

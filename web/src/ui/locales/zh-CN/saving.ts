@@ -4,7 +4,7 @@ export const saving: typeof English = {
   downloadFile: '下载文件',
   downloadOriginal: '下载原文件',
   downloadSelected: '下载所选项目',
-  downloadSelectedZip: '下载所选项目 · ZIP',
+  downloadScopeZip: scope => `${scope} · ZIP`,
   downloadFolder: '下载此文件夹',
   downloadAll: '全部下载',
   downloadAgain: '从发送方重新下载',
@@ -33,13 +33,17 @@ export const saving: typeof English = {
   directLargeFolderNotice: '意外崩溃仅保留已完成文件，可在右侧菜单选崩溃可续传或用客户端。',
   directPause: '请在暂停完成后再离开。耗时的超大下载，可选用支持崩溃续传的下载方式或 WindShare 原生客户端。',
   singleZip: '单个 ZIP',
-  workspaceZip: '下载时在浏览器中持续保存进度，完成后导出未压缩的 ZIP，导出时需额外空间。',
-  workspaceZipDetail: '在浏览器中持续保存进度，意外崩溃后也能继续，完成后导出未压缩的 ZIP。导出时需额外空间保存完整副本。',
+  workspaceZip: space => space === null
+    ? '自动保存进度。请为浏览器副本、未压缩的 ZIP 和解压文件预留空间。'
+    : `自动保存进度。浏览器副本、未压缩的 ZIP 和解压文件共需约 ${space}。`,
   saferForLong: '长下载更稳',
   clearingData: '清除网站数据会删除未完成的进度和浏览器中保留的下载。',
   workspaceFile: '下载时在浏览器中持续保存进度，完成后导出文件，导出时需额外空间。',
   workspaceFileDetail: '在浏览器中持续保存进度，意外崩溃后也能继续，完成后导出文件。导出时需额外空间保存完整副本。',
-  portableZip: limitMiB => `未压缩的 ZIP 最大 ${limitMiB} MiB，不支持续传。请保持此标签页打开。`,
+  portableZip: (limitMiB, space) => {
+    const budget = space === null ? '请为 ZIP 和解压文件预留空间。' : `ZIP 和解压文件共需约 ${space}。`
+    return `未压缩的 ZIP 最大 ${limitMiB} MiB，不支持续传，请保持页面打开。${budget}`
+  },
   quick: '快速',
   noResume: '不支持续传',
   tabCancels: '刷新或关闭标签页会取消下载。',

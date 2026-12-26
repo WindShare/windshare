@@ -20,7 +20,7 @@ WindShare recommends a save method based on browser capabilities, available stor
 | **Browser workspace** | Retains content in OPFS, then starts a browser download when allowed; otherwise choose **Save**. Used for large single files and uncompressed ZIPs. The retained result remains available for another export. |
 | **Direct browser download** | Used automatically for small single files (up to 16 MiB) and as a fallback when OPFS is unavailable. Progress cannot survive a page reload. |
 
-In Mi Browser, WindShare prefers ZIP when space allows because the folder picker may close immediately and the app store may intercept APKs. Allow space for the ZIP, extracted files and any browser copy. Choose **Other ways to save** to try the folder picker or download an APK directly.
+In Mi Browser, WindShare favors ZIP for folders and APKs because the folder picker may close immediately and the app store may intercept APKs. Choose **Other ways to save** to try direct saving. Selecting a folder restores folder-first downloads for this session.
 
 Folder downloads preserve accepted names up to 255 UTF-8 bytes. When the browser or filesystem rejects a name (for example, a reserved device name, a browser-restricted extension, or an overlong name), WindShare deterministically saves it with a safe `.windshare-<hash>` token—preserving a compatible file extension when the browser accepts it—and shows a live notice while downloading. Once the download finishes or stops, open task details to copy original names, copy a plaintext restore command, or save a restoration manifest/script on demand (no extra files are written during download). Download as a ZIP archive to preserve original catalog names directly, subject to the extractor's filesystem limits.
 
@@ -48,6 +48,6 @@ Keep the original page open during an active download outage. Reconnection conti
 
 ## Storage & Cleanup
 
-- **Browser workspace vs. Destination**: Exporting a browser-workspace file or ZIP temporarily requires both browser storage and destination disk space. Browser storage quotas do not reflect destination disk free space.
+- **Disk space**: ZIP estimates include the exported ZIP, extracted files and any retained browser copy. Folders still being scanned have no total estimate. Browser storage quotas do not reflect destination disk free space.
 - **Confirmed share stop** removes unfinished checkpoints, including paused downloads. You can resume the same share through different relays. A sender stop applies to all its downloads. Relay reports must cover each download's original relays in one attempt. Saved files, retained results, and completed ZIP members remain available.
 - **Retained browser results**: A browser download starting does not confirm that it was saved. **Save again** on the result or in Downloads exports the retained copy without the sender. **Download from sender again** starts a separate receive. Use **Delete retained result** when no longer needed.

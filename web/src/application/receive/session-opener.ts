@@ -18,8 +18,8 @@ export function newDownloadTask(request: DownloadLaunchRequest): StartBackendTas
   const { joined, choice, spec, selection, key } = request
   const taskId = createTaskId()
   // History identifies the browser's output. Replay and source matching still use the original selection.
-  const display = choice.singleFileArchive === undefined ? request.display : Object.freeze({
-    objectLabel: choice.singleFileArchive.label,
+  const display = choice.archive?.kind !== 'single-file' ? request.display : Object.freeze({
+    objectLabel: choice.archive.label,
     createdAtMilliseconds: request.display?.createdAtMilliseconds ?? Date.now(),
   })
   return Object.freeze({

@@ -1,5 +1,6 @@
 import {
-  PORTABLE_MAX_MIB, type ArtifactChoice, type ArtifactOffers, type FileDownloadPolicy, type OfferResumeSupport, type SaveBackendKind,
+  PORTABLE_MAX_MIB, type ArtifactOffers, type ArtifactRoute, type BrowserDownloadBackend,
+  type FileDownloadPolicy, type OfferResumeSupport, type SaveBackendKind, type ZipOffer,
 } from '../model/offers'
 import type { ReceiveOperationDisplay } from '../model/operation-display'
 import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
@@ -185,7 +186,7 @@ function planSingleFileOffers(
   shape: Extract<SelectionShape, { kind: 'single-file' }>,
   caps: BrowserOutputCapabilities,
 ): ArtifactOffers {
-  const original: ResolvedArtifactSpec = Object.freeze({
+  const original = Object.freeze({
     kind: 'original-file',
     name: shape.file.name,
     rootPath: Object.freeze(shape.sourcePath.slice(0, -1)),
@@ -204,24 +205,21 @@ function planSingleFileOffers(
     })
   }
 
-  const direct = backends.map(backend => makeChoice(`${backend}:file`, backend, original, shape.exactBytes))
+  const direct = backends.map(backend => directRoute(`${backend}:file`, backend, original, shape.exactBytes))
   if (hasDirectoryPicker) {
     const folder = Object.freeze({ ...original, kind: 'directory-tree' as const })
-    direct.push(makeChoice('fsa:file', 'fsa', folder, shape.exactBytes))
+    direct.push(directRoute('fsa:file', 'fsa', folder, shape.exactBytes))
   }
 
   const plan = planSingleFileArchive(original.name, shape.exactBytes, caps)
   if (plan === null) return readyOffers(epoch, selectionKey, direct)
   const artifact = Object.freeze({ ...original, kind: 'zip-archive' as const, name: plan.name })
-  const archives = plan.routes.map(({ backend, offer }) => ({
-    ...makeChoice(`${backend}:zip`, backend, artifact, plan.bytes),
-    singleFileArchive: offer,
-  }))
+  const archives = plan.routes.map(({ backend, offer }) => zipRoute(backend, artifact, plan.bytes, offer))
   return readyOffers(epoch, selectionKey, plan.recommended ? [...archives, ...direct] : [...direct, ...archives])
 }
 
-function fileDownloadBackends(caps: FileDownloadPolicy, bytes: bigint): ('portable' | 'opfs')[] {
-  const backends: ('portable' | 'opfs')[] = []
+function fileDownloadBackends(caps: FileDownloadPolicy, bytes: bigint): BrowserDownloadBackend[] {
+  const backends: BrowserDownloadBackend[] = []
   if (caps.portable && bytes <= PORTABLE_MAX_BYTES) backends.push('portable')
   if (fitsOpfs(caps, bytes)) {
     if (bytes <= SMALL_FILE_PORTABLE_THRESHOLD_BYTES) backends.push('opfs')
@@ -246,14 +244,19 @@ function planSingleFileArchive(name: string, fileBytes: bigint, policy: FileDown
   const bytes = singleFileZipBytes(name, fileBytes)
   const backends = fileDownloadBackends(policy, bytes)
   if (backends.length === 0) return null
-  // Browser quota only covers the workspace. Export and extraction can share
-  // its physical disk, but charging them against origin quota would hide valid routes.
   const routes = backends.map(backend => {
-    const retainedBytes = backend === 'opfs' ? bytes : 0n
-    const offer = Object.freeze({ label: archive, peakDiskBytes: retainedBytes + bytes + fileBytes })
+    const offer = Object.freeze({
+      kind: 'single-file' as const, label: archive, peakDiskBytes: zipPeakDiskBytes(backend, bytes, fileBytes),
+    })
     return { backend, offer }
   })
   return { name: archive.name, routes, bytes, recommended: policy.preferredPackaging === archive.kind }
+}
+
+// Export and extraction can share the workspace disk, but only the retained ZIP counts against origin quota.
+function zipPeakDiskBytes(backend: BrowserDownloadBackend, zipBytes: bigint, extractedBytes: bigint): bigint {
+  const retainedBytes = backend === 'opfs' ? zipBytes : 0n
+  return retainedBytes + zipBytes + extractedBytes
 }
 
 function planTreeOffers(
@@ -262,7 +265,7 @@ function planTreeOffers(
   shape: Extract<SelectionShape, { kind: 'tree' }>,
   caps: BrowserOutputCapabilities,
 ): ArtifactOffers {
-  const folderArtifact: ResolvedArtifactSpec = Object.freeze({
+  const folderArtifact = Object.freeze({
     kind: 'directory-tree',
     name: shape.suggestedName,
     rootPath: shape.rootPath,
@@ -270,7 +273,7 @@ function planTreeOffers(
   const zipName = shape.suggestedName.toLowerCase().endsWith('.zip')
     ? shape.suggestedName
     : `${shape.suggestedName}.zip`
-  const zipArtifact: ResolvedArtifactSpec = Object.freeze({
+  const zipArtifact = Object.freeze({
     kind: 'zip-archive',
     name: zipName,
     rootPath: shape.rootPath,
@@ -278,16 +281,20 @@ function planTreeOffers(
 
   const choices: ArtifactRoute[] = []
   const zipBytes = minimumTreeZipBytes(shape)
+  const treeZip = (backend: BrowserDownloadBackend) => zipRoute(backend, zipArtifact, zipBytes, Object.freeze({
+    kind: 'tree',
+    peakDiskBytes: shape.complete ? zipPeakDiskBytes(backend, zipBytes, shape.knownBytes) : null,
+  }))
   const workspace = fitsOpfs(caps, zipBytes)
-  if (workspace) choices.push(makeChoice('opfs:zip', 'opfs', zipArtifact, zipBytes))
+  if (workspace) choices.push(treeZip('opfs'))
   // When the workspace is unavailable, keep the last browser route open until
   // the known entries alone exceed the cap. Discovery continues during transfer.
   const quickAlternative = shape.complete && shape.knownBytes <= SMALL_FILE_PORTABLE_THRESHOLD_BYTES
   if (caps.portable && zipBytes <= PORTABLE_MAX_BYTES && (!workspace || quickAlternative)) {
-    choices.push(makeChoice('portable:zip', 'portable', zipArtifact, zipBytes))
+    choices.push(treeZip('portable'))
   }
   if (caps.directoryPicker !== 'unavailable') {
-    const folder = makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes)
+    const folder = directRoute('fsa:tree', 'fsa', folderArtifact, shape.knownBytes)
     // An undiscovered member can exceed the portable ZIP cap and discard all progress.
     // Keep that route for explicit retries even if the picker has yet to prove itself.
     const preferFolder = caps.directoryPicker === 'available' || (!workspace && !shape.complete)
@@ -306,8 +313,6 @@ function planTreeOffers(
 
   return readyOffers(epoch, selectionKey, choices)
 }
-
-type ArtifactRoute = Omit<ArtifactChoice, 'recommended'>
 
 function readyOffers(epoch: bigint, selectionKey: string, routes: readonly ArtifactRoute[]): ArtifactOffers {
   // The first route for each format leads its group in the picker. Only the first overall is recommended.
@@ -337,10 +342,10 @@ function resumeSupportForBackend(backend: SaveBackendKind): OfferResumeSupport {
   return backend === 'fsa' ? 'pause' : 'none'
 }
 
-function makeChoice(
+function directRoute(
   choiceId: string,
   backend: SaveBackendKind,
-  artifact: ResolvedArtifactSpec,
+  artifact: ResolvedArtifactSpec & { kind: 'original-file' | 'directory-tree' },
   estimatedBytes: bigint,
 ): ArtifactRoute {
   return {
@@ -351,6 +356,18 @@ function makeChoice(
     resumeSupport: resumeSupportForBackend(backend),
     suggestedName: artifact.name,
     estimatedBytes,
+  }
+}
+
+function zipRoute(
+  backend: BrowserDownloadBackend,
+  artifact: ResolvedArtifactSpec & { kind: 'zip-archive' },
+  estimatedBytes: bigint,
+  archive: ZipOffer,
+): ArtifactRoute {
+  return {
+    choiceId: `${backend}:zip`, backend, artifactKind: artifact.kind, artifact, archive,
+    resumeSupport: resumeSupportForBackend(backend), suggestedName: artifact.name, estimatedBytes,
   }
 }
 

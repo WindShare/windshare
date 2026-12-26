@@ -160,6 +160,34 @@ describe('artifact offer planning', () => {
     })
   })
 
+  it('estimates peak space only for complete trees and admits OPFS on the cost of one ZIP', () => {
+    const shape = {
+      kind: 'tree' as const, suggestedName: 'Photos', rootPath: [],
+      knownFileCount: 2, knownDirectoryCount: 0, knownPathBytes: 10, knownBytes: 1024n,
+    }
+    const writer = new StreamingZipWriter({ maxBytes: PORTABLE_MAX_BYTES })
+    for (const name of ['a.jpg', 'b.jpg']) writer.beginFile([name], 0n).close()
+    const zipBytes = BigInt(writer.finalize().size) + shape.knownBytes
+    const plan = (complete: boolean, opfs: boolean) => planArtifactOffers({
+      epoch: 1n, selectionKey: 'photos', shape: { ...shape, complete },
+      capabilities: { indexedDb: true, directoryPicker: 'unverified', opfs, portable: true, availableStorageBytes: zipBytes },
+    })
+    expect(plan(true, true)).toMatchObject({
+      primary: { choiceId: 'opfs:zip', archive: { kind: 'tree', peakDiskBytes: zipBytes + zipBytes + shape.knownBytes } },
+      alternatives: [
+        { choiceId: 'portable:zip', archive: { kind: 'tree', peakDiskBytes: zipBytes + shape.knownBytes } },
+        { choiceId: 'fsa:tree' },
+      ],
+    })
+    expect(plan(false, true)).toMatchObject({
+      primary: { choiceId: 'opfs:zip', estimatedBytes: zipBytes, archive: { peakDiskBytes: null } },
+    })
+    expect(plan(false, false)).toMatchObject({
+      primary: { choiceId: 'fsa:tree' },
+      alternatives: [{ choiceId: 'portable:zip', archive: { peakDiskBytes: null } }],
+    })
+  })
+
   it('probes directoryPicker across unavailable, unverified, and available hosts', async () => {
     const webViewUa = 'Mozilla/5.0 (Linux; Android 10; K; wv) Version/4.0 Chrome/150.0 Mobile Safari/537.36'
     const viaUa = 'Mozilla/5.0 (Linux; Android 10; K) Chrome/150.0 Mobile Safari/537.36 Via/7.0'

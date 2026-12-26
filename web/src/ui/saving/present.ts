@@ -5,7 +5,7 @@ import type { Breadcrumb, SelectionDraft } from '../model'
 import type { Language } from '../preferences/model'
 import { formatBytes } from '../progress-presentation'
 import { receiverCopy } from '../locales/receiver'
-import { PORTABLE_MAX_MIB, type ArtifactChoice, type ArtifactOffers } from '../../output/model/offers'
+import { PORTABLE_MAX_MIB, type ArtifactChoice, type ArtifactOffers, type ZipOffer } from '../../output/model/offers'
 import type {
   SavingActionPresentation,
   SavingChoice,
@@ -49,7 +49,7 @@ export function presentSavingActions(input: SavingRequest, language: Language = 
   let reason = 'eligible-route'
   if (primary.outcome === 'original-file') reason = 'original-file-default'
   if (primary.outcome === 'folder') reason = 'hierarchy-preserving-default'
-  if (offers.primary.singleFileArchive !== undefined) reason = 'browser-compatible-archive'
+  if (offers.primary.archive?.kind === 'single-file') reason = 'browser-compatible-archive'
 
   return Object.freeze({
     primary,
@@ -65,7 +65,7 @@ export function presentSavingActions(input: SavingRequest, language: Language = 
 }
 
 function isLargeDirectDownload(choice: ArtifactChoice): boolean {
-  return (choice.estimatedBytes ?? 0n) >= LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES
+  return choice.estimatedBytes >= LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES
 }
 
 function directCrashNotice(choice: ArtifactChoice, language: Language): string {
@@ -117,7 +117,7 @@ function savingChoice(
   action?: PrimaryAction,
 ): SavingChoice {
   const kind = outcome(choice)
-  const copy = routeCopy(choice, kind, language)
+  const copy = routeCopy(choice, language)
   return Object.freeze({
     choice,
     label: choiceLabel(choice, language, action),
@@ -136,9 +136,11 @@ export function choiceLabel(
   action?: PrimaryAction,
 ): string {
   const t = receiverCopy[language].saving
-  if (choice.singleFileArchive !== undefined && action !== undefined) {
+  if (choice.archive !== undefined && action !== undefined) {
     if (action.intent === 'redownload') return t.downloadZipAgain
-    return action.scope === 'selected' ? t.downloadSelectedZip : t.downloadZip
+    if (action.scope === 'selected') return t.downloadScopeZip(t.downloadSelected)
+    if (choice.archive.kind === 'single-file' || action.actionLabel === undefined) return t.downloadZip
+    return t.downloadScopeZip(action.actionLabel)
   }
   if (action?.actionLabel !== undefined) return action.actionLabel
   switch (outcome(choice)) {
@@ -167,12 +169,20 @@ function resumeBadge(
 
 function routeCopy(
   choice: ArtifactChoice,
-  kind: SavingOutcomeKind,
   language: Language,
 ): Readonly<{ summary: string; detail: string; badges: string[]; notes: string[] }> {
   const t = receiverCopy[language].saving
   const resume = resumeBadge(choice.resumeSupport, t)
-  if (kind === 'zip') return zipRouteCopy(choice, t, resume)
+  if (choice.artifactKind === 'zip-archive') {
+    const workspace = choice.backend === 'opfs'
+    const summary = zipSummary(choice.archive, workspace, t)
+    return {
+      summary,
+      detail: summary,
+      badges: workspace ? [t.saferForLong, resume, t.singleZip] : [t.quick, t.singleZip, resume],
+      notes: [workspace ? t.clearingData : t.tabCancels],
+    }
+  }
   if (choice.backend === 'fsa') {
     const singleFile = choice.artifact.singleFileId !== undefined
     return {
@@ -198,25 +208,13 @@ function routeCopy(
   }
 }
 
-function zipRouteCopy(choice: ArtifactChoice, t: typeof receiverCopy.en.saving, resume: string) {
-  const archive = choice.singleFileArchive
-  const space = archive?.label.kind === 'apk-zip' ? formatBytes(archive.peakDiskBytes) : null
-  if (choice.backend === 'opfs') {
-    const apk = space === null ? null : t.workspaceApkZip(space)
-    return {
-      summary: apk ?? t.workspaceZip,
-      detail: apk ?? t.workspaceZipDetail,
-      badges: [t.saferForLong, resume, t.singleZip],
-      notes: [t.clearingData],
-    }
+function zipSummary(archive: ZipOffer, workspace: boolean, t: typeof receiverCopy.en.saving): string {
+  if (archive.kind === 'single-file') {
+    const space = formatBytes(archive.peakDiskBytes)
+    return workspace ? t.workspaceApkZip(space) : t.portableApkZip(space)
   }
-  const summary = space === null ? t.portableZip(PORTABLE_MAX_MIB) : t.portableApkZip(space)
-  return {
-    summary,
-    detail: summary,
-    badges: [t.quick, t.singleZip, resume],
-    notes: [t.tabCancels],
-  }
+  const space = archive.peakDiskBytes === null ? null : formatBytes(archive.peakDiskBytes)
+  return workspace ? t.workspaceZip(space) : t.portableZip(PORTABLE_MAX_MIB, space)
 }
 
 function outcome(choice: ArtifactChoice): SavingOutcomeKind {
@@ -260,12 +258,12 @@ export function saveRetryTarget(choice: ArtifactChoice, language: Language, brea
 export function saveMethodSwitchNotice(choice: ArtifactChoice, language: Language): string | null {
   switch (choice.backend) {
     case 'portable':
-      return choice.artifactKind === 'zip-archive' && choice.singleFileArchive === undefined
-        ? routeCopy(choice, 'zip', language).summary
+      return choice.archive?.kind === 'tree'
+        ? routeCopy(choice, language).summary
         : receiverCopy[language].saving.quickRetryNotice
     case 'opfs':
       // Export needs another copy even when the probe has seen no file contents yet.
-      return routeCopy(choice, outcome(choice), language).summary
+      return routeCopy(choice, language).summary
     case 'fsa':
       // The failed workspace may still appear in the menu until its quota estimate refreshes.
       return isLargeDirectDownload(choice) ? directCrashNotice(choice, language) : null
