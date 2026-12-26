@@ -2,6 +2,7 @@ package upnp
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
@@ -92,6 +94,26 @@ func TestAutoCreateUsesDescriptionURLBase(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStalledURLBaseUsesOriginalBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		auto := urlBaseAuto(func(req *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			if req.URL.String() != baseEndpoint || !strings.Contains(req.Header.Get("SOAPAction"), "GetExternalIPAddress") {
+				t.Errorf("unexpected request %s to %s", req.Header.Get("SOAPAction"), req.URL)
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		start := time.Now()
+		result := auto.Create(t.Context(), request())
+		synctest.Wait()
+		if !errors.Is(result.Err, context.DeadlineExceeded) || calls.Load() != 1 || time.Since(start) != r.DefaultOperationTimeout {
+			t.Fatalf("create = %+v, calls = %d after %v", result, calls.Load(), time.Since(start))
+		}
+	})
 }
 
 func TestURLBaseDoesNotReplayFailedWritesOrDeniedProbes(t *testing.T) {

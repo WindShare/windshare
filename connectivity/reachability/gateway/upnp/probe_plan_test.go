@@ -180,6 +180,10 @@ func TestURLBaseRefusedCacheWaitsForAlternate(t *testing.T) {
 	primary := cached
 	primary.URL = baseEndpoint
 	single := []serviceCandidate{{Service: cached, locationURL: locationEndpoint}}
+	multiple := []serviceCandidate{
+		{Service: cached, locationURL: locationEndpoint},
+		{Service: cached, locationURL: otherLocationEndpoint},
+	}
 	overlap := []serviceCandidate{
 		{Service: primary, locationURL: cached.URL},
 		{Service: primary, locationURL: locationEndpoint},
@@ -188,12 +192,21 @@ func TestURLBaseRefusedCacheWaitsForAlternate(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		candidates      []serviceCandidate
-		status          int
+		alternate       HTTPDo
 		wantCachedReads int32
+		wantErr         error
 	}{
-		{"alternate succeeds", single, http.StatusOK, 1},
-		{"cache also listed as alternate", overlap, http.StatusOK, 1},
-		{"retry rediscovered cache once", single, http.StatusNotFound, 2},
+		{"alternate succeeds", single, nil, 1, nil},
+		{"cache also listed as alternate", overlap, nil, 1, nil},
+		{"retry rediscovered cache once", single, func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+		}, 2, nil},
+		{"broken reply permits cache retry only", multiple, func(*http.Request) (*http.Response, error) {
+			return nil, io.ErrUnexpectedEOF
+		}, 2, nil},
+		{"denial stops cache retry", multiple, func(*http.Request) (*http.Response, error) {
+			return soapFailure("606"), nil
+		}, 1, errUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -218,9 +231,11 @@ func TestURLBaseRefusedCacheWaitsForAlternate(t *testing.T) {
 							if err := waitForGateway(req.Context(), delay); err != nil {
 								return nil, err
 							}
-							if tc.status != http.StatusOK {
-								return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
+							if tc.alternate != nil {
+								return tc.alternate(req)
 							}
+						default:
+							t.Errorf("unexpected probe of %s", req.URL)
 						}
 					}
 					return successfulMapping(req), nil
@@ -228,7 +243,8 @@ func TestURLBaseRefusedCacheWaitsForAlternate(t *testing.T) {
 				start := time.Now()
 				result := auto.Create(t.Context(), request())
 				synctest.Wait()
-				if result.Status != r.LeaseGranted || cachedReads.Load() != tc.wantCachedReads ||
+				if !errors.Is(result.Err, tc.wantErr) || (result.Status == r.LeaseGranted) != (tc.wantErr == nil) ||
+					cachedReads.Load() != tc.wantCachedReads ||
 					alternateReads.Load() != 1 || time.Since(start) != delay {
 					t.Fatalf("create = %+v, cache reads = %d, alternates = %d after %v",
 						result, cachedReads.Load(), alternateReads.Load(), time.Since(start))

@@ -51,6 +51,15 @@ type probeTarget struct {
 	source probeSource
 }
 
+type probeState uint8
+
+const (
+	probeUnseen probeState = iota
+	probePending
+	probeComplete
+	probeLocationAllowed
+)
+
 type cachedProbeState uint8
 
 const (
@@ -63,8 +72,7 @@ const (
 // Starting a read prevents duplicates. Only its explicit rejection can
 // authorize the next address, irrespective of how this service was found.
 type probePlan struct {
-	attempted  map[Service]bool
-	canAdvance map[Service]bool
+	reads      map[Service]probeState
 	cachedRead cachedProbeState
 }
 
@@ -75,12 +83,11 @@ func (p *probePlan) start(target probeTarget) {
 	case probeCachedRetry:
 		// Consume the retry before dispatch so another failure cannot replay it.
 		p.cachedRead = cachedProbeSettled
-		delete(p.canAdvance, target.Service)
 	}
-	if p.attempted == nil {
-		p.attempted = make(map[Service]bool)
+	if p.reads == nil {
+		p.reads = make(map[Service]probeState)
 	}
-	p.attempted[target.Service] = true
+	p.reads[target.Service] = probePending
 }
 
 func (p *probePlan) finish(service, cached Service, err error) {
@@ -91,10 +98,9 @@ func (p *probePlan) finish(service, cached Service, err error) {
 		}
 	}
 	if err != nil && allowsLocationProbe(err) {
-		if p.canAdvance == nil {
-			p.canAdvance = make(map[Service]bool)
-		}
-		p.canAdvance[service] = true
+		p.reads[service] = probeLocationAllowed
+	} else {
+		p.reads[service] = probeComplete
 	}
 }
 
@@ -102,7 +108,7 @@ func (p *probePlan) next(services discoveredServices, local netip.Addr, cached S
 	// Prefer what is known now. Waiting for SSDP completion would delay the
 	// first working service even on gateways with a single description.
 	for _, primary := range services.primaries {
-		if !p.attempted[primary] && primary.supports(local) {
+		if p.reads[primary] == probeUnseen && primary.supports(local) {
 			return probeTarget{Service: primary, source: probePrimary}, true
 		}
 	}
@@ -113,10 +119,10 @@ func (p *probePlan) next(services discoveredServices, local netip.Addr, cached S
 		previous := primary
 		seenCached := primary == cached
 		for _, alternate := range services.locations[primary] {
-			if !p.canAdvance[previous] {
+			if p.reads[previous] != probeLocationAllowed {
 				break
 			}
-			if !p.attempted[alternate] {
+			if p.reads[alternate] == probeUnseen {
 				return probeTarget{Service: alternate, source: probeLocation}, true
 			}
 			previous = alternate
@@ -124,9 +130,9 @@ func (p *probePlan) next(services discoveredServices, local netip.Addr, cached S
 		}
 		if seenCached {
 			rediscovered = true
-			// The cache hit can also be a LOCATION of another primary.
-			// No declaration can override a pending sibling in another group.
-			if previous != cached && !p.canAdvance[previous] {
+			// A pending sibling blocks a concurrent retry. An inconclusive
+			// reply ends this LOCATION chain but leaves the cache retry intact.
+			if p.reads[previous] == probePending {
 				retryAllowed = false
 			}
 		}
