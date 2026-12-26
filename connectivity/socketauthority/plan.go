@@ -54,10 +54,13 @@ func (p AddressPlan) sameRequest(other AddressPlan) bool {
 // Admission budgets the full primary set. A host-only LAN needs one slot.
 func (p AddressPlan) admissionCost() int { return max(1, len(p.Primary)) }
 
-func (p AddressPlan) addresses() []netip.Addr {
-	n := len(p.Primary)
-	if p.HostOnly.IsValid() {
-		return append(p.Primary[:n:n], p.HostOnly)
+func (p AddressPlan) bindings() []addressBinding {
+	bindings := make([]addressBinding, 0, len(p.Primary)+1)
+	for _, ip := range p.Primary {
+		bindings = append(bindings, addressBinding{source: ip})
 	}
-	return p.Primary
+	if p.HostOnly.IsValid() {
+		bindings = append(bindings, addressBinding{source: p.HostOnly, hostOnly: true})
+	}
+	return bindings
 }

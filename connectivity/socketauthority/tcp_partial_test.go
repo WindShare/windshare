@@ -13,25 +13,14 @@ func tcpTestAuthority(capacity int, bind func(netip.Addr) error) *Authority {
 	return New(Config{
 		TCPCapacity: capacity,
 		ListenPacket: func(_, address string) (net.PacketConn, error) {
-			ip := netip.MustParseAddrPort(address).Addr()
-			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-			if err != nil {
-				return nil, err
-			}
-			port := conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
-			return testAddressedPacket{conn, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, port))}, nil
+			return listenAddressedUDP(netip.MustParseAddrPort(address).Addr())
 		},
 		ListenTCP: func(_, address string) (net.Listener, error) {
 			ip := netip.MustParseAddrPort(address).Addr()
 			if err := bind(ip); err != nil {
 				return nil, err
 			}
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				return nil, err
-			}
-			port := listener.Addr().(*net.TCPAddr).AddrPort().Port()
-			return testAddressedListener{listener, net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, port))}, nil
+			return listenAddressedTCP(ip)
 		},
 	})
 }

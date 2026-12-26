@@ -111,12 +111,7 @@ func TestPrepareTCPIdempotentWhenListenerRewritesIPv6Zone(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-			if err != nil {
-				return nil, err
-			}
-			port := conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
-			return testAddressedPacket{PacketConn: conn, address: net.UDPAddrFromAddrPort(netip.AddrPortFrom(rewriteZone(requested.Addr()), port))}, nil
+			return listenAddressedUDP(rewriteZone(requested.Addr()))
 		},
 		ListenTCP: func(_, address string) (net.Listener, error) {
 			tcpCalls++
@@ -124,12 +119,7 @@ func TestPrepareTCPIdempotentWhenListenerRewritesIPv6Zone(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				return nil, err
-			}
-			port := listener.Addr().(*net.TCPAddr).AddrPort().Port()
-			return testAddressedListener{Listener: listener, address: net.TCPAddrFromAddrPort(netip.AddrPortFrom(rewriteZone(requested.Addr()), port))}, nil
+			return listenAddressedTCP(rewriteZone(requested.Addr()))
 		},
 	})
 	defer authority.Close()

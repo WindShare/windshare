@@ -187,6 +187,10 @@ func TestRecoveryRespectsReservationsClaimsAndListenerIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	udp, tcp := lease.PrimaryEndpoints()
+	_, tcpFailures := lease.BindFailures()
+	if len(tcpFailures) != 1 || tcpFailures[0].Address != first {
+		t.Fatalf("missing TCP failure for recovered UDP source: %+v", tcpFailures)
+	}
 	if len(udp) != 2 || len(tcp) != 1 || tcp[0] != oldTCP[0] || !slices.Equal(lease.TCPEndpoints(), oldTCP) {
 		t.Fatalf("standby promoted or healthy listener lost: %v/%v", udp, tcp)
 	}
@@ -195,6 +199,9 @@ func TestRecoveryRespectsReservationsClaimsAndListenerIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, tcp = lease.PrimaryEndpoints()
+	if _, failed := lease.BindFailures(); len(failed) != 0 {
+		t.Fatalf("stale TCP failure after recovery: %+v", failed)
+	}
 	if len(tcp) != 2 || tcp[0].Addr() != first || !slices.Equal(lease.TCPEndpoints()[1:], oldTCP) {
 		t.Fatalf("listener recovery lost order or warm ports: %v", lease.TCPEndpoints())
 	}
@@ -239,5 +246,79 @@ func TestAllUDPBindFailuresReturnCausesWithoutPublishing(t *testing.T) {
 	lease, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::2")})
 	if !errors.Is(err, v4) || !errors.Is(err, v6) || lease != nil || a.udpCount != 0 || len(a.entries) != 0 {
 		t.Fatalf("all failed: err=%v lease=%v used=%d entries=%d", err, lease, a.udpCount, len(a.entries))
+	}
+}
+
+func TestInterleavedBindRecoveryKeepsSourceIdentity(t *testing.T) {
+	a := netip.MustParseAddr("192.0.2.1")
+	b := netip.MustParseAddr("192.0.2.2")
+	c := netip.MustParseAddr("192.0.2.3")
+	lan := netip.MustParseAddr("192.0.2.4")
+	plan := AddressPlan{Primary: []netip.Addr{a, b, c}, HostOnly: lan}
+	unavailable := errors.New("temporarily unavailable")
+	blockUDP := map[netip.Addr]bool{a: true, c: true}
+	blockTCP := map[netip.Addr]bool{b: true}
+	authority := New(Config{
+		ListenPacket: func(_, address string) (net.PacketConn, error) {
+			ip := netip.MustParseAddrPort(address).Addr()
+			if blockUDP[ip] {
+				return nil, unavailable
+			}
+			return listenAddressedUDP(ip)
+		},
+		ListenTCP: func(_, address string) (net.Listener, error) {
+			ip := netip.MustParseAddrPort(address).Addr()
+			if blockUDP[ip] {
+				t.Fatalf("TCP attempted before UDP succeeded on %v", ip)
+			}
+			if blockTCP[ip] {
+				return nil, unavailable
+			}
+			return listenAddressedTCP(ip)
+		},
+	})
+	t.Cleanup(func() { _ = authority.Close() })
+	attempt := func() *Lease {
+		t.Helper()
+		lease, err := authority.AcquirePlan([16]byte{1}, 1, [16]byte{2}, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lease.Close() })
+		if err := lease.PrepareTCP(); err != nil {
+			t.Fatal(err)
+		}
+		return lease
+	}
+	lease := attempt()
+	oldUDP, oldTCP := lease.Endpoints(), lease.TCPEndpoints()
+	if len(oldUDP) != 2 || len(oldTCP) != 1 || oldTCP[0].Addr() != lan {
+		t.Fatalf("unexpected initial sockets: %v %v", oldUDP, oldTCP)
+	}
+	delete(blockUDP, c)
+	middle := attempt()
+	udp, tcp := middle.PrimaryEndpoints()
+	udpFailed, tcpFailed := middle.BindFailures()
+	if len(udpFailed) != 1 || udpFailed[0].Address != a || len(tcpFailed) != 1 || tcpFailed[0].Address != b ||
+		len(udp) != 2 || udp[0] != oldUDP[0] || udp[1].Addr() != c || len(tcp) != 1 || tcp[0].Addr() != c {
+		t.Fatalf("mixed recovery: %v %v, failures %v %v", udp, tcp, udpFailed, tcpFailed)
+	}
+	mux, release, err := middle.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpMux := middle.TCP()
+	release()
+	delete(blockUDP, a)
+	delete(blockTCP, b)
+	last := attempt()
+	lastUDP, lastTCP := last.Endpoints(), last.TCPEndpoints()
+	if !slices.Equal(last.PrimaryAddresses(), plan.Primary) || len(lastUDP) != 4 || len(lastTCP) != 4 ||
+		!slices.Equal(lastUDP[1:], []netip.AddrPort{oldUDP[0], udp[1], oldUDP[1]}) ||
+		lastTCP[0].Addr() != a || lastTCP[1].Addr() != b || lastTCP[2] != tcp[0] || lastTCP[3] != oldTCP[0] {
+		t.Fatalf("lost port or request priority: %v %v", lastUDP, lastTCP)
+	}
+	if len(mux.GetListenAddresses()) != 3 || len(tcpMux.endpoints) != 2 || tcpMux.endpoints[0].address != tcp[0] {
+		t.Fatal("recovery changed a published mux")
 	}
 }

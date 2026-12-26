@@ -97,6 +97,26 @@ type testAddressedPacket struct {
 
 func (p testAddressedPacket) LocalAddr() net.Addr { return p.address }
 
+// The host need not own the test addresses. Real loopback sockets preserve
+// port identity and exercise the mux lifetime without external traffic.
+func listenAddressedUDP(ip netip.Addr) (net.PacketConn, error) {
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	port := conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+	return testAddressedPacket{conn, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, port))}, nil
+}
+
+func listenAddressedTCP(ip netip.Addr) (net.Listener, error) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	port := listener.Addr().(*net.TCPAddr).AddrPort().Port()
+	return testAddressedListener{listener, net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, port))}, nil
+}
+
 func TestMultiHomedOptionalPathsAndEssentialReserveFitDefaultBudgets(t *testing.T) {
 	for _, addressCount := range []int{11, MaxAddressesPerPath} {
 		t.Run(fmt.Sprintf("%d-addresses", addressCount), func(t *testing.T) {

@@ -51,15 +51,13 @@ type pathSockets struct {
 	key      pathKey
 	// A disappearing address must not invalidate retries of the frozen
 	// request. Only successful UDP binds can admit TCP or gateway work.
-	requested   AddressPlan
-	bound       AddressPlan
-	udpFailures []BindFailure
-	tcpBindings map[netip.Addr]tcpBinding
-	mux         *Mux
-	tcp         *TCPMux
-	refs        int
-	owner       iceOwnership
-	closing     *socketClosure
+	requested AddressPlan
+	bindings  []addressBinding
+	mux       *Mux
+	tcp       *TCPMux
+	refs      int
+	owner     iceOwnership
+	closing   *socketClosure
 }
 
 // Authority owns physical sockets; leases own only demand references.
@@ -181,13 +179,12 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) 
 			reserve = max(reserve, plan.admissionCost())
 		}
 	}
-	entry := &pathSockets{optional: optional, key: key, requested: plan, refs: 1}
-	if err := a.bindUDP(entry, max(plan.admissionCost(), free-reserve)); err != nil {
+	entry := &pathSockets{optional: optional, key: key, requested: plan, bindings: plan.bindings(), refs: 1}
+	if err := a.bindUDPLocked(entry, max(plan.admissionCost(), free-reserve)); err != nil {
 		return nil, err
 	}
 	a.entries[entry] = struct{}{}
 	a.paths[key] = entry
-	a.udpCount += len(entry.mux.endpoints)
 	return &Lease{authority: a, entry: entry}, nil
 }
 
@@ -198,8 +195,10 @@ func (a *Authority) BoundHostOnly(generation uint64) []netip.Addr {
 	defer a.mu.Unlock()
 	var bound []netip.Addr
 	for entry := range a.entries {
-		if entry.key.generation == generation && entry.closing == nil && entry.bound.HostOnly.IsValid() {
-			bound = append(bound, entry.bound.HostOnly)
+		if entry.key.generation == generation && entry.closing == nil {
+			if host := entry.boundHostOnly(); host.IsValid() {
+				bound = append(bound, host)
+			}
 		}
 	}
 	return bound
@@ -244,34 +243,4 @@ func (l *Lease) PathID() [16]byte     { return l.entry.key.path }
 // SameAllocation reports whether two leases refer to the same physical socket set.
 func (l *Lease) SameAllocation(other *Lease) bool {
 	return l != nil && other != nil && l.authority == other.authority && l.entry == other.entry
-}
-
-// HostOnly identifies the socket excluded from STUN and gateway discovery.
-func (l *Lease) HostOnly() netip.Addr { return l.entry.bound.HostOnly }
-
-// A recovered UDP address need not have a matching TCP listener yet.
-func (l *Lease) PrimaryEndpoints() (udp, tcp []netip.AddrPort) {
-	l.authority.mu.Lock()
-	defer l.authority.mu.Unlock()
-	for _, ip := range l.entry.bound.Primary {
-		if endpoint := l.entry.tcpBindings[ip].endpoint; endpoint.mux != nil {
-			tcp = append(tcp, endpoint.address)
-		}
-	}
-	return l.entry.udpEndpoints()[:len(l.entry.bound.Primary)], tcp
-}
-
-func (l *Lease) Endpoints() []netip.AddrPort {
-	l.authority.mu.Lock()
-	defer l.authority.mu.Unlock()
-	return l.entry.udpEndpoints()
-}
-
-func (entry *pathSockets) udpEndpoints() []netip.AddrPort {
-	addresses := entry.mux.GetListenAddresses()
-	result := make([]netip.AddrPort, 0, len(addresses))
-	for _, addr := range addresses {
-		result = append(result, addr.(*net.UDPAddr).AddrPort())
-	}
-	return result
 }
