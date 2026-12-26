@@ -17,12 +17,16 @@ type udpEndpoint struct {
 }
 
 // A reservation may have gained an ICE owner while admission was queued.
-// Standby preferences only apply to fresh allocations, never to warm retries.
-func (a *Authority) recoverUDPLocked(entry *pathSockets) {
-	if entry.owner != iceUnclaimed || entry.primaryUDPCount() == len(entry.requested.Primary) {
+// Only an uncovered ordinary path can spend the opportunity kept by
+// exploration. Actual reservations are unavailable to every retry.
+func (a *Authority) recoverUDPLocked(entry *pathSockets, priority RecoveryPriority) {
+	if entry.owner != nil || entry.primaryUDPCount() == len(entry.requested.Primary) {
 		return
 	}
-	free := a.config.UDPCapacity - a.udpCount - a.udpReserved - a.essentialReserveLocked()
+	free := a.config.UDPCapacity - a.udpCount - a.udpReserved
+	if entry.optional || priority != OrdinaryRecovery {
+		free -= a.essentialReserveLocked()
+	}
 	if free > 0 {
 		_ = a.bindUDPLocked(entry, free)
 	}
@@ -39,10 +43,12 @@ func (entry *pathSockets) primaryUDPCount() int {
 	return count
 }
 
-// Only successful binds spend capacity. A failed primary can leave room for
-// the LAN fallback even when the full requested set would not have fit.
+// A standby may be the only usable LAN endpoint if every primary failed.
+// Otherwise it must fit alongside the full primary set: occupying a failed
+// primary's slot would force a later retry to tear down an existing port.
 func (a *Authority) bindUDPLocked(entry *pathSockets, free int) error {
 	fresh := entry.mux == nil
+	spare := free > len(entry.requested.Primary)
 	added := 0
 	var causes []error
 	for i := range entry.bindings {
@@ -50,7 +56,10 @@ func (a *Authority) bindUDPLocked(entry *pathSockets, free int) error {
 			break
 		}
 		b := &entry.bindings[i]
-		if b.udp.mux != nil || (!fresh && b.hostOnly) {
+		if b.udp.mux != nil {
+			continue
+		}
+		if b.hostOnly && (!fresh || (!spare && added > 0)) {
 			continue
 		}
 		b.udp, b.udpErr = a.listenUDP(b.source)

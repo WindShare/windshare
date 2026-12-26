@@ -88,8 +88,6 @@ type pathPermissions struct {
 func (p pathPermissions) any() bool { return p.translated || p.host }
 
 type pathResources struct {
-	optionalDone                  chan struct{}
-	releaseOptional               func()
 	localSequence, remoteSequence uint64
 	remoteGeneration              [16]byte
 	remoteDemand                  bool
@@ -98,6 +96,7 @@ type pathResources struct {
 	lease                         *socketauthority.Lease
 	generation                    uint64
 	content, direct               bool
+	directClaim                   *socketauthority.ICEClaim
 	demandIDs                     map[reachability.Endpoint]string
 	permissions                   pathPermissions
 	mappedLocal                   netip.AddrPort
@@ -108,6 +107,7 @@ type pathResources struct {
 }
 type NativePeerConnectivity struct {
 	mu                    sync.Mutex
+	yielding              bool
 	cleanup               sync.WaitGroup
 	graceCleanup          graceCleanupScope
 	operations            sync.WaitGroup
@@ -198,7 +198,8 @@ func (n *NativePeerConnectivity) SetDemand(session [16]byte, path v2signal.PeerP
 		return nil, err
 	}
 	changed := resources.content != content || resources.direct != direct
-	resources.content, resources.direct = content, direct
+	resources.content = content
+	n.setDirectLocked(resources, direct)
 	if direct {
 		for attempt := range resources.attempts {
 			attempt.release()
@@ -429,23 +430,25 @@ func (n *NativePeerConnectivity) ClosePath(session [16]byte, path v2signal.PeerP
 		n.mu.Unlock()
 		return
 	}
+	attempts := n.detachPathLocked(key, resource)
+	n.mu.Unlock()
+	abortAttempts(attempts)
+}
+func (n *NativePeerConnectivity) detachPathLocked(key pathKey, resource *pathResources) []*PreparedAttempt {
 	delete(n.paths, key)
-	if resource.optionalDone != nil {
-		close(resource.optionalDone)
-	}
-	var attempts []*PreparedAttempt
+	attempts := make([]*PreparedAttempt, 0, len(resource.attempts))
 	for attempt := range resource.attempts {
 		attempt.cancel()
 		attempts = append(attempts, attempt)
 	}
 	n.observeLifecycleLocked(key, resource, PathClosed, 0)
 	n.releaseLeaseLocked(resource)
-	n.mu.Unlock()
+	return attempts
+}
+
+func abortAttempts(attempts []*PreparedAttempt) {
 	for _, attempt := range attempts {
 		attempt.abort()
-	}
-	if resource.releaseOptional != nil {
-		resource.releaseOptional()
 	}
 }
 func (n *NativePeerConnectivity) CloseSession(session [16]byte) {

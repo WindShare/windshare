@@ -56,7 +56,7 @@ type pathSockets struct {
 	mux       *Mux
 	tcp       *TCPMux
 	refs      int
-	owner     iceOwnership
+	owner     *ICEClaim
 	closing   *socketClosure
 }
 
@@ -114,7 +114,7 @@ func (a *Authority) AcquirePlan(session [16]byte, generation uint64, path [16]by
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.acquireLocked(request.key, request.plan, false)
+	return a.acquireLocked(request.key, request.plan, false, OrdinaryRecovery)
 }
 
 // Request freezes the full admission cost without reserving or opening sockets.
@@ -135,7 +135,7 @@ func (a *Authority) Request(session [16]byte, generation uint64, path [16]byte, 
 	return &Request{authority: a, key: key, plan: plan}, nil
 }
 
-func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) (*Lease, error) {
+func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool, priority RecoveryPriority) (*Lease, error) {
 	for {
 		if a.closing != nil {
 			return nil, ErrClosed
@@ -157,13 +157,13 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) 
 		if !entry.requested.sameRequest(plan) {
 			return nil, ErrInvalid
 		}
-		if entry.owner == iceActive {
+		if entry.owner != nil {
 			// A live ICE owner (for example, a still half-open direct lane)
 			// holds this mux exclusively. Leave it retained by its existing
 			// leases and allocate an isolated replacement below.
 			break
 		}
-		a.recoverUDPLocked(entry)
+		a.recoverUDPLocked(entry, priority)
 		entry.refs++
 		return &Lease{authority: a, entry: entry}, nil
 	}

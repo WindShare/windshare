@@ -29,7 +29,7 @@ func (n *NativePeerConnectivity) SetAdmitted(session [16]byte, pathID v2signal.P
 		return
 	}
 	changed := path.direct != direct
-	path.direct = direct
+	n.setDirectLocked(path, direct)
 	for attempt := range path.attempts {
 		attempt.release()
 	}

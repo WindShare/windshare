@@ -188,7 +188,7 @@ func TestHostOnlyLeaseRetainsPrimaryAndAccountsActualBinds(t *testing.T) {
 		{name: "failed extra UDP", capacity: 2, failUDP: true, wantUDP: 1, wantTCP: 1},
 		{name: "failed extra TCP", capacity: 2, failTCP: true, wantUDP: 2, wantTCP: 1},
 		{name: "both bound", capacity: 2, wantUDP: 2, wantTCP: 2},
-		{name: "failed primary frees a slot for the spare", capacity: 2, staleTunnel: true, wantUDP: 2, wantTCP: 2},
+		{name: "failed primary leaves recovery room", capacity: 2, staleTunnel: true, wantUDP: 1, wantTCP: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binds := 0

@@ -60,7 +60,6 @@ type AdmissionClock struct {
 // Admission belongs to the application; every native owner shares its allowances.
 // Replacing a connection manager must not replenish the application's rate budget.
 type Admission struct {
-	optional                      []*optionalHolding
 	mu                            sync.Mutex
 	clock                         AdmissionClock
 	updated                       time.Time
@@ -79,6 +78,7 @@ type admissionWaiter struct {
 	permit    *attemptPermit
 	observe   func(AdmissionFacts)
 	sockets   *socketauthority.Request
+	pressure  chan struct{}
 	capacity  *socketauthority.CapacityError
 	err       error
 }
@@ -100,14 +100,18 @@ func NewAdmission(clock AdmissionClock) *Admission {
 	return &Admission{clock: clock, updated: clock.Now(), starts: StartsPerWindow, endpoints: STUNEndpointsPerWindow, activeTime: float64(ActiveTimePerWindow)}
 }
 
-func (g *Admission) acquirePurpose(ctx context.Context, owner *NativePeerConnectivity, endpoints int, sockets *socketauthority.Request, observe func(AdmissionFacts), purpose v2signal.ConnectionPurpose, queueWait time.Duration) (*attemptPermit, error) {
+func (g *Admission) acquirePurpose(ctx context.Context, attempt *PreparedAttempt, endpoints int, sockets *socketauthority.Request, observe func(AdmissionFacts), queueWait time.Duration) (*attemptPermit, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	if endpoints < 0 || endpoints > MaximumSTUNEndpointsPerAttempt {
 		return nil, ErrAdmission
 	}
-	w := &admissionWaiter{purpose: purpose, owner: owner, endpoints: endpoints, sockets: sockets, ready: make(chan struct{}), started: g.clock.Now(), observe: observe}
+	purpose := attempt.request.Binding.Purpose
+	w := &admissionWaiter{purpose: purpose, owner: attempt.native, endpoints: endpoints, sockets: sockets, ready: make(chan struct{}), started: g.clock.Now(), observe: observe}
+	if queueWait > 0 && purpose != v2signal.ThroughputExploration {
+		w.pressure = make(chan struct{}, 1)
+	}
 	g.mu.Lock()
 	if len(g.queue) >= MaximumQueuedAttempts {
 		g.emitLocked(w, AdmissionRejected)
@@ -117,6 +121,7 @@ func (g *Admission) acquirePurpose(ctx context.Context, owner *NativePeerConnect
 	g.queue = append(g.queue, w)
 	g.emitLocked(w, AdmissionQueued)
 	g.mu.Unlock()
+dispatch:
 	for {
 		// Sampling before dispatch prevents a release between a failed reservation
 		// and sleep from stranding a waiter. No native or admission lock is held asleep.
@@ -135,17 +140,21 @@ func (g *Admission) acquirePurpose(ctx context.Context, owner *NativePeerConnect
 			return nil, err
 		}
 		g.mu.Unlock()
-		select {
-		case <-w.ready:
-			if err := context.Cause(ctx); err != nil {
-				w.permit.release()
-				return nil, err
+		for {
+			select {
+			case <-w.ready:
+				if err := context.Cause(ctx); err != nil {
+					w.permit.release()
+					return nil, err
+				}
+				return w.permit, w.err
+			case <-changed:
+				continue dispatch
+			case <-w.pressure:
+				attempt.reclaimSpare(ctx, w, changed)
+			case <-ctx.Done():
+				return nil, g.cancelWaiter(w, context.Cause(ctx))
 			}
-			return w.permit, w.err
-		case <-changed:
-			continue
-		case <-ctx.Done():
-			return nil, g.cancelWaiter(w, context.Cause(ctx))
 		}
 	}
 }
@@ -245,13 +254,11 @@ func (g *Admission) reserveSocketsLocked(w *admissionWaiter) (*socketauthority.R
 		reservation, err = w.sockets.Reserve()
 	}
 	if capacity, blocked := errors.AsType[*socketauthority.CapacityError](err); blocked {
-		if w.purpose != v2signal.ThroughputExploration {
-			g.yieldOptionalLocked(w.sockets)
-		}
 		if w.capacity == nil || *w.capacity != *capacity {
 			w.capacity = capacity
 			g.emitLocked(w, AdmissionQueued)
 		}
+		w.signalPressure()
 	}
 	return reservation, err
 }

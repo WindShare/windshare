@@ -130,15 +130,12 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 		path.attempts = make(map[*PreparedAttempt]struct{})
 	}
 	path.attempts[prepared] = struct{}{}
-	if request.Binding.Purpose == v2signal.ThroughputExploration {
-		n.holdOptionalLocked(key, path, sockets)
-	}
 	context.AfterFunc(lifetime, prepared.Close)
 	n.mu.Unlock()
 	stop := context.AfterFunc(lifetime, func() { cancelWait(context.Canceled) })
 	defer stop()
 	subject := Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), AttemptID: [16]byte(request.Binding.AttemptID), AttemptSequence: request.Binding.AttemptSequence, NetworkGenerationID: generation, Side: n.config.Side}
-	permit, err := n.config.Admission.acquirePurpose(wait, n, stunReserve, sockets, func(facts AdmissionFacts) { n.producer.TryPublish(Observation{Subject: subject, Admission: &facts}) }, request.Binding.Purpose, queueWait)
+	permit, err := n.config.Admission.acquirePurpose(wait, prepared, stunReserve, sockets, func(facts AdmissionFacts) { n.producer.TryPublish(Observation{Subject: subject, Admission: &facts}) }, queueWait)
 	if err != nil {
 		prepared.Close()
 		return nil, err
@@ -220,6 +217,17 @@ func (p *PreparedAttempt) Start(ctx context.Context) (*pionpeer.Connection, erro
 	go func() { <-p.ctx.Done(); _ = connection.Close() }()
 	return connection, nil
 }
+
+// The receiver may have gained or lost its other direct path while this
+// attempt was queued. Only spend ordinary headroom if it is still needed.
+func (p *PreparedAttempt) activateSocketsLocked() (*socketauthority.Lease, error) {
+	standby := p.native.addresses.sockets.HostOnly
+	if p.path.lease != nil && p.native.hasDirectLocked(p.key.session, p.path) {
+		return p.permit.sockets.ActivateWithRecovery(standby, socketauthority.SpareCapacity)
+	}
+	return p.permit.sockets.Activate(standby)
+}
+
 func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, error) {
 	n := p.native
 	n.mu.Lock()
@@ -228,7 +236,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		n.mu.Unlock()
 		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
 	}
-	lease, err := p.permit.sockets.Activate(n.addresses.sockets.HostOnly)
+	lease, err := p.activateSocketsLocked()
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err
@@ -239,10 +247,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		if path.lease != nil {
 			n.withdrawReachabilityLocked(path)
 			staleLease = path.lease
-			// A fresh replacement allocation supersedes an active or obsolete
-			// lane, so reachability mapping demand must be eligible again until
-			// the new attempt itself is admitted direct.
-			path.direct = false
+			n.setDirectLocked(path, false)
 		}
 		path.lease = lease
 		previous := path.generation

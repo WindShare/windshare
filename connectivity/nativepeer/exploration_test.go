@@ -56,7 +56,8 @@ func TestEssentialReceiverReclaimsAnAdmittedOptionalSocketOwner(t *testing.T) {
 	first := startActual(t, n, 1)
 	defer first.Close()
 	n.SetAdmitted(attemptFor(1).ProtocolSessionID, attemptFor(1).Binding.PeerPathID, true)
-	request := attemptFor(2)
+	request := attemptFor(1)
+	request.Binding.PeerPathID = v2signal.PeerPathID{3}
 	request.Binding.Purpose = v2signal.ThroughputExploration
 	optional, err := n.NewPeerConnection(t.Context(), request)
 	if err != nil {

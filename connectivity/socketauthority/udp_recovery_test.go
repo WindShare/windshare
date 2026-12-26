@@ -1,0 +1,190 @@
+package socketauthority
+
+import (
+	"errors"
+	"net"
+	"net/netip"
+	"slices"
+	"testing"
+)
+
+func recoveryAuthority(t *testing.T, capacity int, unavailable *netip.Addr) *Authority {
+	t.Helper()
+	a := New(Config{UDPCapacity: capacity, ListenPacket: func(_, address string) (net.PacketConn, error) {
+		ip := netip.MustParseAddrPort(address).Addr()
+		if ip == *unavailable {
+			return nil, errors.New("transient UDP bind failure")
+		}
+		return listenAddressedUDP(ip)
+	}})
+	t.Cleanup(func() { _ = a.Close() })
+	return a
+}
+
+func TestOrdinaryUDPRetryCanFinishFourthPathWithinDefaultBudget(t *testing.T) {
+	var unavailable netip.Addr
+	a := recoveryAuthority(t, 0, &unavailable)
+	var plan AddressPlan
+	for i := range MaxAddressesPerPath {
+		plan.Primary = append(plan.Primary, netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}))
+	}
+	open := func(session, path byte, optional bool) *Lease {
+		t.Helper()
+		req, err := a.Request([16]byte{session}, 1, [16]byte{path}, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reserve := req.Reserve
+		if optional {
+			reserve = req.ReserveOptional
+		}
+		res, err := reserve()
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := res.Activate(plan.HostOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		return l
+	}
+	open(1, 1, false)
+	open(1, 2, true)
+	open(1, 3, true)
+	unavailable = plan.Primary[0]
+	ordinary := open(2, 1, false)
+	before := ordinary.Endpoints()
+	if a.udpCount != DefaultUDPCapacity-1 {
+		t.Fatalf("unexpected UDP usage %d", a.udpCount)
+	}
+	unavailable = netip.Addr{}
+	retry := open(2, 1, false)
+	if !retry.SameAllocation(ordinary) || !slices.Equal(retry.PrimaryAddresses(), plan.Primary) ||
+		!slices.Equal(retry.Endpoints()[1:], before) || a.udpCount != DefaultUDPCapacity || a.udpReserved != 0 {
+		t.Fatalf("retry endpoints=%v used=%d reserved=%d", retry.Endpoints(), a.udpCount, a.udpReserved)
+	}
+}
+
+func TestUDPRetryProtectsEssentialCapacityFromExploration(t *testing.T) {
+	first := netip.MustParseAddr("192.0.2.1")
+	second := netip.MustParseAddr("192.0.2.2")
+	unavailable := second
+	a := recoveryAuthority(t, 4, &unavailable)
+	req, err := a.Request([16]byte{1}, 1, [16]byte{2}, AddressPlan{Primary: []netip.Addr{first, second}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := req.ReserveOptional()
+	if err != nil {
+		t.Fatal(err)
+	}
+	optional, err := res.Activate(netip.Addr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer optional.Close()
+	unavailable = netip.Addr{}
+	other, err := a.Acquire([16]byte{2}, 1, [16]byte{1}, []netip.Addr{first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := func(want int) {
+		t.Helper()
+		l, err := a.Acquire([16]byte{1}, 1, [16]byte{2}, []netip.Addr{first, second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		if !l.SameAllocation(optional) || len(l.Endpoints()) != want {
+			t.Fatalf("optional endpoints=%v, want %d", l.Endpoints(), want)
+		}
+	}
+	retry(1)
+	_ = other.Close()
+	retry(2)
+}
+
+func TestUDPStandbyDoesNotOccupyMissingPrimarySlot(t *testing.T) {
+	first := netip.MustParseAddr("192.0.2.1")
+	second := netip.MustParseAddr("192.0.2.2")
+	standby := netip.MustParseAddr("2001:db8::1")
+	unavailable := first
+	a := recoveryAuthority(t, 2, &unavailable)
+	plan := AddressPlan{Primary: []netip.Addr{first, second}, HostOnly: standby}
+	acquire := func() *Lease {
+		t.Helper()
+		l, err := a.AcquirePlan([16]byte{1}, 1, [16]byte{1}, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		return l
+	}
+	warm := acquire().Endpoints()
+	unavailable = netip.Addr{}
+	retry := acquire()
+	if !slices.Equal(retry.PrimaryAddresses(), plan.Primary) || !slices.Equal(retry.Endpoints()[1:], warm) {
+		t.Fatalf("recovered endpoints=%v, original=%v", retry.Endpoints(), warm)
+	}
+}
+
+func TestSoleLANFallbackSurvivesFullCapacityUntilPrimaryCanBind(t *testing.T) {
+	primary := netip.MustParseAddr("192.0.2.1")
+	lan := netip.MustParseAddr("2001:db8::1")
+	unavailable := primary
+	a := recoveryAuthority(t, 2, &unavailable)
+	held, err := socketRequest(t, a, 2).Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	plan := AddressPlan{Primary: []netip.Addr{primary}, HostOnly: lan}
+	acquire := func() *Lease {
+		t.Helper()
+		l, err := a.AcquirePlan([16]byte{1}, 1, [16]byte{1}, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		return l
+	}
+	original := acquire()
+	warm := original.Endpoints()
+	unavailable = netip.Addr{}
+	blocked := acquire()
+	if !original.SameAllocation(blocked) || blocked.HostOnly() != lan || !slices.Equal(blocked.Endpoints(), warm) ||
+		a.udpReserved != 1 || a.udpCount != 1 {
+		t.Fatal("a retry displaced LAN or consumed an outstanding reservation")
+	}
+	held.Close()
+	recovered := acquire()
+	if !original.SameAllocation(recovered) || !slices.Equal(recovered.PrimaryAddresses(), plan.Primary) ||
+		!slices.Equal(recovered.Endpoints()[1:], warm) || a.udpCount != 2 {
+		t.Fatalf("lost LAN port during recovery: %v -> %v", warm, recovered.Endpoints())
+	}
+}
+
+func TestReleaseOnlyHelpsCurrentPhysicalShortage(t *testing.T) {
+	a := New(Config{UDPCapacity: 1})
+	defer a.Close()
+	r := socketRequest(t, a, 1)
+	waiting := socketRequest(t, a, 2)
+	held, err := r.Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := waiting.Changes()
+	if r.NeedsRelease(observed) || !waiting.NeedsRelease(observed) {
+		t.Fatal("releasing another path cannot resolve duplicate ownership")
+	}
+	held.Close()
+	next, err := r.Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	if waiting.NeedsRelease(observed) {
+		t.Fatal("stale pressure must not trigger another retirement")
+	}
+}

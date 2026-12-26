@@ -84,7 +84,7 @@ func (l *Lease) PrepareTCP() error {
 		return err
 	}
 	entry := l.entry
-	if entry.owner != iceUnclaimed {
+	if entry.owner != nil {
 		return ErrActive
 	}
 	primaries, hostOnly := entry.missingTCP()
