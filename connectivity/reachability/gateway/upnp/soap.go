@@ -124,20 +124,29 @@ type HTTPDo func(*http.Request) (*http.Response, error)
 
 func parseControlURL(raw string, gateway netip.Addr) (*url.URL, bool) {
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "http" || parsed.User != nil || parsed.Fragment != "" {
+	if err != nil {
 		return nil, false
 	}
-	// net/url accepts an empty port and arbitrary digit strings. Neither
-	// should displace a usable LOCATION when choosing the description base.
-	if port := parsed.Port(); port != "" || strings.HasSuffix(parsed.Host, ":") {
-		number, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || number == 0 {
-			return nil, false
-		}
+	return gatewayControlURL(parsed, gateway)
+}
+
+func gatewayControlURL(parsed *url.URL, gateway netip.Addr) (*url.URL, bool) {
+	if parsed.Scheme != "http" || parsed.User != nil || parsed.Fragment != "" {
+		return nil, false
 	}
 	host, err := netip.ParseAddr(parsed.Hostname())
 	if err != nil || host.IsUnspecified() || host.IsMulticast() {
 		return nil, false
+	}
+	// HTTP treats empty and omitted ports alike (RFC 9110 §4.2.1).
+	// Canonicalize before comparing discovered and cached endpoints.
+	if port := parsed.Port(); port != "" {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			return nil, false
+		}
+	} else {
+		parsed.Host = strings.TrimSuffix(parsed.Host, ":")
 	}
 	if gateway.Is6() && gateway.IsLinkLocalUnicast() {
 		// LOCATION and controlURL normally omit the receiver's interface.

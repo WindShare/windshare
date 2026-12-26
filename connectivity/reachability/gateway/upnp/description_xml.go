@@ -25,9 +25,13 @@ type descriptionField struct {
 	value string
 }
 
+type serviceFields struct {
+	kind, control descriptionField
+}
+
 type descriptionParser struct {
 	doc     deviceDescription
-	service serviceDeclaration
+	service serviceFields
 	text    strings.Builder
 }
 
@@ -66,9 +70,7 @@ func decodeDescription(body []byte) (deviceDescription, error) {
 				return deviceDescription{}, r.ErrInvalidResponse
 			}
 		case xml.EndElement:
-			if err := parser.finish(path[depth]); err != nil {
-				return deviceDescription{}, err
-			}
+			parser.finish(path[depth])
 			depth--
 		case xml.Directive:
 			return deviceDescription{}, r.ErrInvalidResponse
@@ -128,7 +130,7 @@ func (p *descriptionParser) field(name string) *descriptionField {
 	}
 }
 
-func (p *descriptionParser) finish(name string) error {
+func (p *descriptionParser) finish(name string) {
 	if field := p.field(name); field != nil {
 		value := strings.TrimSpace(p.text.String())
 		p.text.Reset()
@@ -140,20 +142,22 @@ func (p *descriptionParser) finish(name string) error {
 		}
 	}
 	if name != "service" {
-		return nil
+		return
 	}
 	service := p.service
-	p.service = serviceDeclaration{}
-	// A malformed type cannot be classified as an unrelated service. Keep it
-	// in the same bounded budget as a WAN with an unusable control reference.
-	if service.kind.state != fieldMalformed && !supportedService(service.kind.value) {
-		return nil
+	p.service = serviceFields{}
+	// An unreadable type could hide either family. Count it without
+	// reserving a discovery slot or retaining its control reference.
+	switch {
+	case service.kind.state != fieldPresent || service.kind.value == "":
+		p.doc.rejected.unknown++
+	case !supportedService(service.kind.value):
+		return
+	case service.control.state != fieldPresent || service.control.value == "":
+		p.doc.rejected.record(service.kind.value)
+	default:
+		p.doc.services = append(p.doc.services, serviceDeclaration{kind: service.kind.value, control: service.control.value})
 	}
-	if len(p.doc.services) >= maxServices {
-		return r.ErrInvalidResponse
-	}
-	p.doc.services = append(p.doc.services, service)
-	return nil
 }
 
 func supportedService(kind string) bool {

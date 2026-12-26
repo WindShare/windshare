@@ -27,8 +27,8 @@ func TestFiniteMappingRecoveryAfterLostRollback(t *testing.T) {
 			var deletes, renewals, ready int
 			route := testUPnPRoute()
 			auto := &Auto{Gateway: route.gateway, Egress: route.egress,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(WANIPv1)})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(service(WANIPv1))
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {

@@ -41,8 +41,8 @@ func TestUPnPRejectsAmbiguousWriteResponses(t *testing.T) {
 			route := testUPnPRoute()
 			var writes int
 			auto := Auto{Gateway: route.gateway, Egress: route.egress,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(WANIPv2), service(WANPPP)})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(service(WANIPv2), service(WANPPP))
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {
@@ -83,8 +83,8 @@ func TestUPnPNamespacedFaultAndFallbackObservation(t *testing.T) {
 	route := testUPnPRoute()
 	auto := Auto{Gateway: route.gateway, Egress: route.egress,
 		Observe: func(event r.Event) { events = append(events, event) },
-		discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-			publish([]Service{service(WANIPv2)})
+		discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+			publish.offer(service(WANIPv2))
 			return nil
 		},
 		HTTP: func(req *http.Request) (*http.Response, error) {
@@ -470,8 +470,8 @@ func TestUPnPQuirkyGatewayLifecycleAndEmptyDeleteRollback(t *testing.T) {
 		backup.URL = "http://192.168.1.1/backup"
 		var deletedPrimary bool
 		auto := Auto{Gateway: route.gateway, Egress: route.egress,
-			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-				publish([]Service{service(WANIPv2), backup})
+			discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+				publish.offer(service(WANIPv2), backup)
 				return nil
 			},
 			HTTP: func(req *http.Request) (*http.Response, error) {

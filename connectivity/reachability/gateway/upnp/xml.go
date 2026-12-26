@@ -1,6 +1,7 @@
 package upnp
 
 import (
+	"bytes"
 	"encoding/xml"
 	"io"
 
@@ -8,6 +9,7 @@ import (
 )
 
 const (
+	utf8BOM     = "\uFEFF"
 	maxXMLBytes = 64 * 1024
 	maxXMLDepth = 16
 )
@@ -26,5 +28,7 @@ func readXMLBody(reader io.Reader) ([]byte, error) {
 	if len(data) > maxXMLBytes {
 		return nil, r.ErrInvalidResponse
 	}
-	return data, nil
+	// encoding/xml exposes the optional encoding signature as root-level
+	// character data. Only a single signature at byte zero is valid.
+	return bytes.TrimPrefix(data, []byte(utf8BOM)), nil
 }

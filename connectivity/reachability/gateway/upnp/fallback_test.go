@@ -225,8 +225,8 @@ func TestAutoUPnPFallbackOnlyOnExplicitRejection(t *testing.T) {
 			route := testUPnPRoute()
 			var actions []string
 			auto := Auto{Gateway: route.gateway, Egress: route.egress,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(tc.kind), service(WANPPP)})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(service(tc.kind), service(WANPPP))
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {
@@ -285,8 +285,8 @@ func TestAutoUPnPContinuesAfterExplicitRejection(t *testing.T) {
 			alternative.URL = "http://192.168.1.1/ppp"
 			used, failed := false, false
 			auto := Auto{Gateway: route.gateway, Egress: route.egress,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(WANIPv1), alternative})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(service(WANIPv1), alternative)
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {
@@ -426,8 +426,8 @@ func TestAutoUPnPContinuesAfterRefusedPortReservation(t *testing.T) {
 			other.URL = "http://192.168.1.1/ppp"
 			remaining := tc.rejections
 			client := Auto{Gateway: route.gateway, Egress: route.egress,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{service(tc.serviceType), other})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(service(tc.serviceType), other)
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {
@@ -568,8 +568,8 @@ func TestAutoUPnPServiceRejectionDiscardsCachedService(t *testing.T) {
 			var phase int
 			var primaryPostFailure []string
 			auto := Auto{Gateway: route.gateway, Egress: route.egress, DiscoveryLocal: route.local,
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-					publish([]Service{primary, backup})
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish.offer(primary, backup)
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {
@@ -697,8 +697,8 @@ func TestUPnPAlternateProbeInterruptDoesNotWrapUnsent(t *testing.T) {
 							Gateway: route.gateway,
 							Egress:  route.egress,
 							Observe: observe,
-							discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-								publish([]Service{primary, backup})
+							discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+								publish.offer(primary, backup)
 								return nil
 							},
 							HTTP: httpDo,
@@ -768,9 +768,9 @@ func TestAutoUPnPConflictFallbackTracesAndKeepsService(t *testing.T) {
 					}
 					mu.Unlock()
 				},
-				discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
+				discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
 					scans.Add(1)
-					publish([]Service{primary, backup})
+					publish.offer(primary, backup)
 					return nil
 				},
 				HTTP: func(req *http.Request) (*http.Response, error) {

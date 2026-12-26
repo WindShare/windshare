@@ -20,6 +20,43 @@ type probeResult struct {
 	err      error
 }
 
+type probeTarget struct {
+	Service
+	viaLocation bool
+}
+
+type probeState uint8
+
+const (
+	probeUnseen probeState = iota
+	probeConsumed
+	probeLocationAllowed
+)
+
+// Several descriptions can name the same endpoint. An unsupported read
+// authorizes at most one distinct LOCATION alternative for that endpoint.
+type probePlan map[Service]probeState
+
+func (p probePlan) next(candidate serviceCandidate) (probeTarget, bool) {
+	target := probeTarget{Service: candidate.Service}
+	switch p[candidate.Service] {
+	case probeConsumed:
+		return probeTarget{}, false
+	case probeLocationAllowed:
+		if candidate.locationURL == "" {
+			return probeTarget{}, false
+		}
+		target.URL = candidate.locationURL
+		if p[target.Service] != probeUnseen {
+			return probeTarget{}, false
+		}
+		target.viaLocation = true
+		p[candidate.Service] = probeConsumed
+	}
+	p[target.Service] = probeConsumed
+	return target, true
+}
+
 const (
 	maxConcurrentProbes   = 2
 	probeHeadStartDivisor = 4
@@ -85,6 +122,11 @@ func (s *upnpSelection) rejectProbe(result probeResult) error {
 		s.probeDenial = result.err
 	} else {
 		s.candidates.invalidateCached(result.client.Service)
+		// Only an explicit unsupported response to the read-only probe
+		// permits another address. Install failures never enter this path.
+		if errors.Is(result.err, errControlUnsupported) {
+			s.candidates.probes[result.client.Service] = probeLocationAllowed
+		}
 	}
 	return cmp.Or(s.probeDenial, result.err)
 }
@@ -101,15 +143,18 @@ func (s *upnpSelection) schedule(ctx context.Context) (<-chan struct{}, error) {
 	if s.headStart != nil || s.inFlight == maxConcurrentProbes {
 		return nil, nil
 	}
-	service, changed, err := s.candidates.poll(ctx, s.auto.discoverFunc())
+	target, changed, err := s.candidates.poll(ctx, s.auto.discoverFunc())
 	switch {
 	case err == nil && changed == nil:
-		s.start(ctx, service)
+		if target.viaLocation {
+			s.auto.trace(s.request, "upnp-location-probe-started", nil)
+		}
+		s.start(ctx, target.Service)
 	case s.cachedRead == cachedProbeRetryable && s.candidates.seenCached:
 		// Distinct services get first choice. Consume the retry before
 		// dispatch so neither another failure nor a rejected write replays it.
 		s.cachedRead = cachedProbeSettled
-		service = s.candidates.cached.service
+		service := s.candidates.cached.service
 		s.client(service).trace(s.request, "upnp-cached-probe-retry", nil)
 		s.start(ctx, service)
 	case s.inFlight == 0:

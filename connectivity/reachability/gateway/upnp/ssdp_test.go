@@ -139,7 +139,7 @@ func TestSSDPRetransmissionAndLocationTrust(t *testing.T) {
 			default:
 				return ssdpDescription(WANIPv2, WANIPv6Firewall), nil
 			}
-		}, func(services []Service) bool {
+		}, func(services []serviceCandidate) bool {
 			for _, service := range services {
 				published = append(published, service.Type)
 			}
@@ -192,10 +192,10 @@ func TestSSDPDescriptionRecoveryOnLoopback(t *testing.T) {
 	route := upnpRoute{local: loopback, gateway: loopback, egress: "7"}
 	client, transport := gatewayHTTP(loopback, loopback)
 	defer transport.CloseIdleConnections()
-	var services []Service
+	var services []serviceCandidate
 	// Drain the scan as shared discovery does. A quick valid description
 	// must not hide a later invalid publication.
-	err := searchSSDP(t.Context(), socket, route, client.Do, func(batch []Service) bool {
+	err := searchSSDP(t.Context(), socket, route, client.Do, func(batch []serviceCandidate) bool {
 		services = append(services, batch...)
 		return false
 	}, nil)
@@ -227,6 +227,8 @@ func TestSSDPDescriptionDecisions(t *testing.T) {
 	}{
 		{"no WAN despite ambiguous base", duplicateBase + serviceXML("unsupported", "<metadata/>"), errDiscoveryEmpty, nil},
 		{"no valid WAN", serviceXML(WANIPv1, ""), r.ErrInvalidResponse, []string{"upnp-services-skipped"}},
+		{"only unrelated family rejected", serviceXML(WANIPv6Firewall, ""), errDiscoveryEmpty, []string{"upnp-services-skipped"}},
+		{"damaged type could hide a WAN", serviceXML("broken<x/>", "/ctl"), r.ErrInvalidResponse, []string{"upnp-services-skipped"}},
 		{"only unrelated family valid", serviceXML(WANIPv1, "") + serviceXML(WANIPv6Firewall, "/v6"), r.ErrInvalidResponse,
 			[]string{"upnp-services-skipped"}},
 		{"usable sibling", duplicateBase + serviceXML(WANIPv1, "/ctl") + serviceXML(WANPPP, "%private"), nil,
@@ -242,7 +244,7 @@ func TestSSDPDescriptionDecisions(t *testing.T) {
 				err := searchSSDP(t.Context(), socket, route, func(*http.Request) (*http.Response, error) {
 					body := io.NopCloser(strings.NewReader("<root>" + tc.body + "</root>"))
 					return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
-				}, func(services []Service) bool {
+				}, func(services []serviceCandidate) bool {
 					if len(services) != 1 || services[0].Type != WANIPv1 {
 						t.Fatalf("unexpected publication: %+v", services)
 					}
@@ -312,7 +314,7 @@ func TestSSDPEarlySuccessAndBoundedReplies(t *testing.T) {
 					return ssdpDescription(WANIPv2, WANIPv6Firewall), nil
 				}
 				return ssdpDescription("unsupported"), nil
-			}, func([]Service) bool { return true }, nil)
+			}, func([]serviceCandidate) bool { return true }, nil)
 			if (err == nil) != tc.success || int(gets.Load()) != tc.wantGets || !slices.Equal(socket.searches, []string{"1", "2"}) {
 				t.Fatal(err, gets.Load(), socket.searches)
 			}
@@ -339,7 +341,7 @@ func TestSSDPFastDescriptionCancelsSlowSibling(t *testing.T) {
 			}
 			<-slow
 			return ssdpDescription(WANIPv1), nil
-		}, func(services []Service) bool { return services[0].Type == WANIPv1 }, nil)
+		}, func(services []serviceCandidate) bool { return services[0].Type == WANIPv1 }, nil)
 		if err != nil || time.Since(start) != 0 {
 			t.Fatal(err, time.Since(start))
 		}
@@ -357,7 +359,7 @@ func TestDescriptionFailuresRemainObservableAfterProbeRejection(t *testing.T) {
 	const base = "http://192.168.1.1/"
 	var report error
 	auto := &Auto{Gateway: route.gateway, Egress: route.egress,
-		discover: func(ctx context.Context, route upnpRoute, publish func([]Service) bool) error {
+		discover: func(ctx context.Context, route upnpRoute, publish publishServices) error {
 			socket := &ssdpFixture{replies: []ssdpReply{{source: source, location: base + "missing"}, {source: source, location: base + "broken"}, {source: source, location: base + "igd"}}}
 			return searchSSDP(ctx, socket, route, func(req *http.Request) (*http.Response, error) {
 				switch req.URL.Path {
@@ -503,7 +505,7 @@ func TestSSDPEmptyDiscoveryClassification(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), r.DefaultOperationTimeout)
 				defer cancel()
-				err := searchSSDP(ctx, tc.socket(), tc.route, tc.do, func([]Service) bool { return false }, nil)
+				err := searchSSDP(ctx, tc.socket(), tc.route, tc.do, func([]serviceCandidate) bool { return false }, nil)
 				if err == nil {
 					t.Fatal("expected error")
 				}
@@ -543,7 +545,7 @@ func TestSSDPRejectedLocationFilteringAndTruncation(t *testing.T) {
 		err := searchSSDP(t.Context(), socket, route, func(*http.Request) (*http.Response, error) {
 			gets.Add(1)
 			return ssdpDescription(WANIPv6Firewall), nil
-		}, func([]Service) bool { return true }, func(e r.Event) { events = append(events, e) })
+		}, func([]serviceCandidate) bool { return true }, func(e r.Event) { events = append(events, e) })
 		if !errors.Is(err, errDiscoveryEmpty) || !errors.Is(err, r.ErrUnavailable) || gets.Load() != 0 {
 			t.Fatalf("err=%v gets=%d, want errDiscoveryEmpty and 0 GETs", err, gets.Load())
 		}
@@ -573,7 +575,7 @@ func TestAutoUPnPRejectedLocationEntersCooldown(t *testing.T) {
 			Egress:         route.egress,
 			DiscoveryLocal: route.local,
 			Observe:        observe,
-			discover: func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
+			discover: func(ctx context.Context, key upnpRoute, publish publishServices) error {
 				scans.Add(1)
 				socket := &ssdpFixture{
 					target: netip.MustParseAddrPort("[ff02::c%7]:1900"),

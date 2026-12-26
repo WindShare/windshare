@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +40,7 @@ type ssdpSocket interface {
 	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
 }
 
-func discoverUPnP(ctx context.Context, route upnpRoute, publish func([]Service) bool, observe func(r.Event)) error {
+func discoverUPnP(ctx context.Context, route upnpRoute, publish publishServices, observe func(r.Event)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -104,7 +103,7 @@ func (d *descriptionReport) Unwrap() error { return d.cause }
 // A slow description must not block receiving another IGD's reply or
 // retransmitting within MX. Each distinct location starts at most one GET.
 // Only this goroutine publishes, so consumers observe whole descriptions.
-func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo, publish func([]Service) bool, observe func(r.Event)) error {
+func searchSSDP(ctx context.Context, conn ssdpSocket, route upnpRoute, do HTTPDo, publish publishServices, observe func(r.Event)) error {
 	work, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	stop := context.AfterFunc(work, func() { _ = conn.Close() })
@@ -287,8 +286,9 @@ func (route upnpRoute) observeDescription(doc resolvedDescription, observe func(
 	case baseRejected:
 		observe(route.event("upnp-urlbase-fallback", fmt.Errorf("%w: unusable gateway URLBase", r.ErrInvalidResponse)))
 	}
-	if doc.rejected > 0 {
-		observe(route.event("upnp-services-skipped", fmt.Errorf("%w: rejected=%d usable=%d", r.ErrInvalidResponse, doc.rejected, len(doc.services))))
+	if skipped := doc.rejected; skipped != (serviceRejections{}) {
+		observe(route.event("upnp-services-skipped", fmt.Errorf("%w: ipv4=%d ipv6=%d unknown=%d usable=%d",
+			r.ErrInvalidResponse, skipped.ipv4, skipped.ipv6, skipped.unknown, len(doc.services))))
 	}
 }
 
@@ -386,11 +386,5 @@ func (route upnpRoute) description(ctx context.Context, location string, do HTTP
 	if response.StatusCode != http.StatusOK {
 		return resolvedDescription{}, fmt.Errorf("UPnP description HTTP %d: %w", response.StatusCode, r.ErrUnavailable)
 	}
-	doc, err := resolveDescription(response.Body, location, route.gateway, route.egress)
-	// A surviving IPv6 declaration cannot turn a broken IPv4 mapping into
-	// a clean empty IPv4 scan (or vice versa) and suppress rediscovery.
-	if err == nil && doc.rejected > 0 && !route.hasMatch(doc.services) {
-		return doc, r.ErrInvalidResponse
-	}
-	return doc, err
+	return route.resolveDescription(response.Body, location)
 }

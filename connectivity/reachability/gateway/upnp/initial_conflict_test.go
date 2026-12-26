@@ -50,8 +50,8 @@ func (d *conflictDownload) resume() {
 func conflictGateway(httpDo HTTPDo, services ...Service) *Auto {
 	route := testUPnPRoute()
 	return &Auto{Gateway: route.gateway, Egress: route.egress, HTTP: httpDo,
-		discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-			publish(services)
+		discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+			publish.offer(services...)
 			return nil
 		}}
 }

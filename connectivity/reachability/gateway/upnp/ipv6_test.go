@@ -37,14 +37,14 @@ func TestIPv6SSDPBindsLocationAndControlToReplyLink(t *testing.T) {
 			{source: router, location: "http://[2001:4860::1]/other"},
 			{source: router, location: location},
 		}
-		var found []Service
+		var found []serviceCandidate
 		var events []r.Event
 		err := searchSSDP(t.Context(), socket, route, func(req *http.Request) (*http.Response, error) {
 			if req.URL.String() != location {
 				t.Errorf("unexpected GET %s", req.URL)
 			}
 			return ssdpDescription(WANIPv6Firewall), nil
-		}, func(services []Service) bool { found = services; return true }, func(e r.Event) { events = append(events, e) })
+		}, func(services []serviceCandidate) bool { found = services; return true }, func(e r.Event) { events = append(events, e) })
 		if err != nil || !slices.Equal(socket.searches, []string{"1", "2", "1", "2"}) || len(found) != 1 || found[0].Gateway != route.gateway || found[0].URL != "http://[fe80::1]:5000/ctl" {
 			t.Fatal(err, found, socket.searches)
 		}
@@ -62,7 +62,7 @@ func TestIPv6SSDPBindsLocationAndControlToReplyLink(t *testing.T) {
 		}
 		for _, bad := range []string{"http://[fe80::1%2512]/ctl", "http://[fe80::2]/ctl", "http://[2001:4860::1]/ctl"} {
 			xml := "<root><service><serviceType>" + WANIPv6Firewall + "</serviceType><controlURL>" + bad + "</controlURL></service></root>"
-			if _, err := ParseDescription(strings.NewReader(xml), location, route.gateway, route.egress); err == nil {
+			if _, err := route.resolveDescription(strings.NewReader(xml), location); err == nil {
 				t.Fatal("accepted control URL", bad)
 			}
 		}
@@ -71,14 +71,14 @@ func TestIPv6SSDPBindsLocationAndControlToReplyLink(t *testing.T) {
 
 func firewallAuto(route upnpRoute, do HTTPDo) *Auto {
 	return &Auto{Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local, HTTP: do,
-		discover: func(_ context.Context, key upnpRoute, publish func([]Service) bool) error {
+		discover: func(_ context.Context, key upnpRoute, publish publishServices) error {
 			if key != route {
 				return r.ErrInvalid
 			}
 			s := ipv6Service(WANIPv6Firewall)
 			s.URL = "http://[fe80::1]/ctl"
 			s.Gateway = route.gateway
-			publish([]Service{s})
+			publish.offer(s)
 			return nil
 		}}
 }
@@ -88,7 +88,7 @@ func TestSharedFirewallUsesEachSocketAddressAndStrictFamily(t *testing.T) {
 		var scans atomic.Int32
 		auto := firewallAuto(firewallRoute(), func(req *http.Request) (*http.Response, error) { return successfulMapping(req), nil })
 		discover := auto.discover
-		auto.discover = func(ctx context.Context, key upnpRoute, publish func([]Service) bool) error {
+		auto.discover = func(ctx context.Context, key upnpRoute, publish publishServices) error {
 			scans.Add(1)
 			return discover(ctx, key, publish)
 		}
@@ -327,9 +327,9 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 				auto := &Auto{
 					Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
 					Observe: func(e r.Event) { events = append(events, e) },
-					discover: func(ctx context.Context, _ upnpRoute, publish func([]Service) bool) error {
+					discover: func(ctx context.Context, _ upnpRoute, publish publishServices) error {
 						scan := scans.Add(1)
-						publish([]Service{wan1, wan2})
+						publish.offer(wan1, wan2)
 						if scan == 1 {
 							// Keep discovery open like a live ssdpWindow to verify immediate cancel.
 							defer stopOnce.Do(func() { close(stopped) })
@@ -465,8 +465,8 @@ func TestIPv4ConflictVacancyCancelAllowsAuthorityRetry(t *testing.T) {
 		probeEntered := make(chan struct{})
 		auto := &Auto{
 			Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
-			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-				publish([]Service{service(WANIPv1)})
+			discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+				publish.offer(service(WANIPv1))
 				return nil
 			},
 			HTTP: func(req *http.Request) (*http.Response, error) {
@@ -531,8 +531,8 @@ func TestIPv4UPnPTerminalFailureStillAllowsDHCPPCPOnRefresh(t *testing.T) {
 		var upnpWrites atomic.Int32
 		auto := &Auto{
 			Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
-			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-				publish([]Service{service(WANIPv1)})
+			discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+				publish.offer(service(WANIPv1))
 				return nil
 			},
 			HTTP: func(req *http.Request) (*http.Response, error) {
@@ -588,8 +588,8 @@ func TestMultiWANProbeInterruptDoesNotPoisonSecondWAN(t *testing.T) {
 				var wan1Once sync.Once
 				auto := &Auto{
 					Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
-					discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-						publish([]Service{wan1, wan2})
+					discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+						publish.offer(wan1, wan2)
 						return nil
 					},
 					HTTP: func(req *http.Request) (*http.Response, error) {
@@ -667,8 +667,8 @@ func TestMultiWANProbeDenialWithInstallStopOperationDoesNotPoisonSecondWAN(t *te
 		var wan1Once sync.Once
 		auto := &Auto{
 			Egress: route.egress, Gateway: route.gateway, DiscoveryLocal: route.local,
-			discover: func(_ context.Context, _ upnpRoute, publish func([]Service) bool) error {
-				publish([]Service{wan1, wan2})
+			discover: func(_ context.Context, _ upnpRoute, publish publishServices) error {
+				publish.offer(wan1, wan2)
 				return nil
 			},
 			HTTP: func(req *http.Request) (*http.Response, error) {

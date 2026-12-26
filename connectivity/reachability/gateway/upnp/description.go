@@ -15,16 +15,43 @@ const maxServices = 8
 type deviceDescription struct {
 	base     descriptionField
 	services []serviceDeclaration
+	rejected serviceRejections
 }
 
 type serviceDeclaration struct {
-	kind, control descriptionField
+	kind, control string
+}
+
+// A LOCATION alternative belongs to discovery only. A lease and the
+// confirmed-service cache must retain exactly the endpoint that worked.
+type serviceCandidate struct {
+	Service
+	locationURL string
 }
 
 type resolvedDescription struct {
-	services []Service
+	services []serviceCandidate
 	base     baseDecision
-	rejected int
+	rejected serviceRejections
+}
+
+type serviceRejections struct {
+	ipv4, ipv6, unknown int
+}
+
+func (s *serviceRejections) record(kind string) {
+	switch {
+	case isIPv4MappingService(kind):
+		s.ipv4++
+	case kind == WANIPv6Firewall:
+		s.ipv6++
+	default:
+		s.unknown++
+	}
+}
+
+func (s serviceRejections) affects(gateway netip.Addr) bool {
+	return s.unknown > 0 || (gateway.Is4() && s.ipv4 > 0) || (gateway.Is6() && s.ipv6 > 0)
 }
 
 type baseDecision uint8
@@ -37,16 +64,8 @@ const (
 	baseRejected
 )
 
-func ParseDescription(reader io.Reader, location string, gateway netip.Addr, egress string) ([]Service, error) {
-	result, err := resolveDescription(reader, location, gateway, egress)
-	if err != nil {
-		return nil, err
-	}
-	return result.services, nil
-}
-
-func resolveDescription(reader io.Reader, location string, gateway netip.Addr, egress string) (resolvedDescription, error) {
-	fallback, ok := parseControlURL(location, gateway)
+func (route upnpRoute) resolveDescription(reader io.Reader, location string) (resolvedDescription, error) {
+	fallback, ok := parseControlURL(location, route.gateway)
 	if !ok {
 		return resolvedDescription{}, r.ErrInvalidResponse
 	}
@@ -55,24 +74,33 @@ func resolveDescription(reader io.Reader, location string, gateway netip.Addr, e
 		return resolvedDescription{}, err
 	}
 	doc, err := decodeDescription(body)
-	if err != nil || len(doc.services) == 0 {
+	if err != nil {
 		return resolvedDescription{}, err
 	}
-	base, decision := doc.controlBase(fallback, gateway)
-	result := resolvedDescription{base: decision, services: make([]Service, 0, len(doc.services))}
+	if len(doc.services) == 0 && doc.rejected == (serviceRejections{}) {
+		return resolvedDescription{}, nil
+	}
+	base, decision := doc.controlBase(fallback, route.gateway)
+	result := resolvedDescription{
+		base: decision, rejected: doc.rejected,
+		services: make([]serviceCandidate, 0, min(maxServices, len(doc.services))),
+	}
 	for _, declaration := range doc.services {
-		endpoint, ok := declaration.endpoint(base, gateway)
+		candidate, ok := declaration.resolve(base, fallback, route)
 		if !ok {
-			result.rejected++
+			result.rejected.record(declaration.kind)
 			continue
 		}
-		result.services = append(result.services, Service{
-			Type: declaration.kind.value, URL: endpoint, Gateway: gateway, Egress: egress,
-		})
+		// The XML byte budget bounds raw declarations. Only usable
+		// endpoints consume the smaller budget for network work.
+		if len(result.services) >= maxServices {
+			return resolvedDescription{}, r.ErrInvalidResponse
+		}
+		result.services = append(result.services, candidate)
 	}
-	// Only a clean absence of supported services permits the SSDP cooldown.
-	// One broken WAN must not suppress a working sibling on the same IGD.
-	if len(result.services) == 0 {
+	// Only a missing capability on this route should prevent empty-scan
+	// cooldown. A working sibling still wins over a broken declaration.
+	if result.rejected.affects(route.gateway) && !route.hasMatch(result.services) {
 		return result, r.ErrInvalidResponse
 	}
 	return result, nil
@@ -93,14 +121,24 @@ func (d *deviceDescription) controlBase(location *url.URL, gateway netip.Addr) (
 	return location, baseRejected
 }
 
-func (s *serviceDeclaration) endpoint(base *url.URL, gateway netip.Addr) (string, bool) {
-	if s.kind.state != fieldPresent || s.control.state != fieldPresent || s.control.value == "" {
-		return "", false
-	}
-	ref, err := url.Parse(s.control.value)
+func (s *serviceDeclaration) resolve(base, location *url.URL, route upnpRoute) (serviceCandidate, bool) {
+	ref, err := url.Parse(s.control)
 	if err != nil {
-		return "", false
+		return serviceCandidate{}, false
 	}
-	resolved := base.ResolveReference(ref).String()
-	return resolved, validControlURL(resolved, gateway)
+	endpoint, ok := gatewayControlURL(base.ResolveReference(ref), route.gateway)
+	if !ok {
+		return serviceCandidate{}, false
+	}
+	candidate := serviceCandidate{
+		Type: s.kind, URL: endpoint.String(), Gateway: route.gateway, Egress: route.egress,
+	}
+	if base == location || ref.IsAbs() || ref.Host != "" {
+		return candidate, true
+	}
+	alternate, ok := gatewayControlURL(location.ResolveReference(ref), route.gateway)
+	if ok && *alternate != *endpoint {
+		candidate.locationURL = alternate.String()
+	}
+	return candidate, true
 }
