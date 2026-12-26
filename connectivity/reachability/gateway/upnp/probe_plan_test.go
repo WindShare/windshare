@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -169,6 +170,146 @@ func TestURLBaseRequiresExplicitRejectionBetweenAlternates(t *testing.T) {
 				if !errors.Is(result.Err, tc.wantErr) || (result.Status == r.LeaseGranted) != (tc.wantErr == nil) ||
 					reads.Load() != wantReads || time.Since(start) > r.DefaultOperationTimeout {
 					t.Fatalf("create = %+v, reads = %d after %v", result, reads.Load(), time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestURLBasePendingCachedLocation(t *testing.T) {
+	primary := ipv6Service(WANIPv6Firewall)
+	location, other := primary, primary
+	primary.URL = "http://[fe80::1]:5431/pin"
+	location.URL = "http://[fe80::1]:1900/pin"
+	other.URL = "http://[fe80::1]/other"
+	for _, tc := range []struct {
+		name          string
+		locationDelay time.Duration
+		want          Service
+	}{
+		{"slow LOCATION survives rediscovery", 600 * time.Millisecond, location},
+		{"independent WAN gets the other slot", 2 * r.DefaultOperationTimeout, other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var scans, primaryReads, locationReads atomic.Int32
+				auto := firewallAuto(firewallRoute(), func(req *http.Request) (*http.Response, error) {
+					if !strings.Contains(req.Header.Get("SOAPAction"), "GetFirewallStatus") {
+						return successfulMapping(req), nil
+					}
+					switch req.URL.String() {
+					case primary.URL:
+						if primaryReads.Add(1) == 1 {
+							return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+						}
+						return soapReply(req, "<FirewallEnabled>0</FirewallEnabled>"), nil
+					case location.URL:
+						if locationReads.Add(1) == 2 {
+							if err := waitForGateway(req.Context(), tc.locationDelay); err != nil {
+								return nil, err
+							}
+						}
+					}
+					return successfulMapping(req), nil
+				})
+				auto.discover = func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					batch := []serviceCandidate{{Service: primary, locationURL: location.URL}}
+					if scans.Add(1) > 1 && tc.want == other {
+						batch = append(batch, serviceCandidate{Service: other})
+					}
+					publish(batch)
+					return nil
+				}
+				req := request()
+				req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4100")
+				if first := auto.Create(t.Context(), req); first.Status != r.LeaseGranted || first.Lease.Token.(autoToken).service != location {
+					t.Fatalf("prime LOCATION = %+v", first)
+				}
+				req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4200")
+				result := auto.Create(t.Context(), req)
+				synctest.Wait()
+				if result.Status != r.LeaseGranted || result.Lease.Token.(autoToken).service != tc.want ||
+					scans.Load() != 2 || primaryReads.Load() != 1 || locationReads.Load() != 2 {
+					t.Fatalf("create = %+v, scans = %d, primary reads = %d, LOCATION reads = %d",
+						result, scans.Load(), primaryReads.Load(), locationReads.Load())
+				}
+				req.Endpoint.Protocol = r.TCP
+				if next := auto.Create(t.Context(), req); next.Status != r.LeaseGranted || scans.Load() != 2 {
+					t.Fatalf("reuse across protocols = %+v, scans = %d", next, scans.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestURLBaseLateSharedLocationWaitsForBothPrimaries(t *testing.T) {
+	first := service(WANIPv1)
+	second := first
+	second.URL = baseEndpoint
+	var services discoveredServices
+	services.add([]serviceCandidate{{Service: first, locationURL: locationEndpoint}, {Service: second}})
+	var plan probePlan
+	plan.start(probeTarget{Service: first, source: probePrimary})
+	plan.start(probeTarget{Service: second, source: probePrimary})
+	// A later description can link a pending WAN to an already known fallback.
+	services.add([]serviceCandidate{{Service: second, locationURL: locationEndpoint}})
+	plan.finish(first, Service{}, errControlUnsupported)
+	local := request().Endpoint.Local.Addr()
+	if target, ok := plan.next(services, local, Service{}); ok {
+		t.Fatalf("shared LOCATION raced the pending primary: %+v", target)
+	}
+	plan.finish(second, Service{}, errControlUnsupported)
+	if target, ok := plan.next(services, local, Service{}); !ok || target.source != probeLocation || target.URL != locationEndpoint {
+		t.Fatalf("shared LOCATION after both rejections = %+v, ok = %t", target, ok)
+	}
+}
+
+func TestURLBaseRetryRediscoveredLocation(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		status          int
+		wantCachedReads int32
+		wantErr         error
+	}{
+		{"busy primary", http.StatusServiceUnavailable, 2, nil},
+		{"denial stops retry", http.StatusForbidden, 1, errUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				auto := primedUPnP(t)
+				cached := service(WANIPv1)
+				candidates := sharedBaseCandidates()
+				candidates[1].locationURL = cached.URL
+				auto.discover = func(_ context.Context, _ upnpRoute, publish publishServices) error {
+					publish(candidates)
+					return nil
+				}
+				const delay = 750 * time.Millisecond
+				var cachedReads, primaryReads atomic.Int32
+				auto.HTTP = func(req *http.Request) (*http.Response, error) {
+					switch req.URL.String() {
+					case cached.URL:
+						if strings.Contains(req.Header.Get("SOAPAction"), "GetExternalIPAddress") && cachedReads.Add(1) == 1 {
+							return nil, io.ErrUnexpectedEOF
+						}
+					case baseEndpoint:
+						primaryReads.Add(1)
+						if err := waitForGateway(req.Context(), delay); err != nil {
+							return nil, err
+						}
+						return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
+					default:
+						t.Errorf("inconclusive primary unlocked an untried LOCATION: %s", req.URL)
+					}
+					return successfulMapping(req), nil
+				}
+				start := time.Now()
+				result := auto.Create(t.Context(), request())
+				synctest.Wait()
+				if !errors.Is(result.Err, tc.wantErr) || (result.Status == r.LeaseGranted) != (tc.wantErr == nil) ||
+					cachedReads.Load() != tc.wantCachedReads || primaryReads.Load() != 1 || time.Since(start) != delay {
+					t.Fatalf("create = %+v, cache reads = %d, primary reads = %d after %v",
+						result, cachedReads.Load(), primaryReads.Load(), time.Since(start))
 				}
 			})
 		})

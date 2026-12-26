@@ -37,6 +37,20 @@ func (d *discoveredServices) add(batch []serviceCandidate) bool {
 	return changed
 }
 
+// A description confirms the cached endpoint's identity even when a failed
+// read stops traversal before its position in the LOCATION chain.
+func (d discoveredServices) contains(service Service) bool {
+	if slices.Contains(d.primaries, service) {
+		return true
+	}
+	for _, locations := range d.locations {
+		if slices.Contains(locations, service) {
+			return true
+		}
+	}
+	return false
+}
+
 type probeSource uint8
 
 const (
@@ -104,40 +118,47 @@ func (p *probePlan) finish(service, cached Service, err error) {
 	}
 }
 
+func (p *probePlan) pending(service Service) bool {
+	return p.reads[service] == probePending
+}
+
+// A cache hit can precede discovery, and another description can list a
+// LOCATION as a primary. Check every known group containing the endpoint
+// so a second read slot stays available for an independent WAN.
+func (p *probePlan) siblingPending(services discoveredServices, service Service) bool {
+	for primary, locations := range services.locations {
+		if primary != service && !slices.Contains(locations, service) {
+			continue
+		}
+		if p.pending(primary) || slices.ContainsFunc(locations, p.pending) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *probePlan) next(services discoveredServices, local netip.Addr, cached Service) (probeTarget, bool) {
 	// Prefer what is known now. Waiting for SSDP completion would delay the
 	// first working service even on gateways with a single description.
 	for _, primary := range services.primaries {
-		if p.reads[primary] == probeUnseen && primary.supports(local) {
+		if p.reads[primary] == probeUnseen && primary.supports(local) && !p.siblingPending(services, primary) {
 			return probeTarget{Service: primary, source: probePrimary}, true
 		}
 	}
 
-	retryAllowed := p.cachedRead == cachedProbeRetryable
-	rediscovered := false
 	for _, primary := range services.primaries {
 		previous := primary
-		seenCached := primary == cached
 		for _, alternate := range services.locations[primary] {
 			if p.reads[previous] != probeLocationAllowed {
 				break
 			}
-			if p.reads[alternate] == probeUnseen {
+			if p.reads[alternate] == probeUnseen && !p.siblingPending(services, alternate) {
 				return probeTarget{Service: alternate, source: probeLocation}, true
 			}
 			previous = alternate
-			seenCached = seenCached || alternate == cached
-		}
-		if seenCached {
-			rediscovered = true
-			// A pending sibling blocks a concurrent retry. An inconclusive
-			// reply ends this LOCATION chain but leaves the cache retry intact.
-			if p.reads[previous] == probePending {
-				retryAllowed = false
-			}
 		}
 	}
-	if rediscovered && retryAllowed {
+	if p.cachedRead == cachedProbeRetryable && services.contains(cached) && !p.siblingPending(services, cached) {
 		return probeTarget{Service: cached, source: probeCachedRetry}, true
 	}
 	return probeTarget{}, false
