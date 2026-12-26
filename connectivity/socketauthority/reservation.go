@@ -56,12 +56,12 @@ func (a *Authority) essentialReserveLocked() int {
 	for path := range a.entries {
 		if path.optional {
 			// The next receiver may bind addresses this path could not.
-			reserve = max(reserve, path.requested.required())
+			reserve = max(reserve, path.requested.admissionCost())
 		}
 	}
 	for _, reservation := range a.reservations {
 		if reservation.optional {
-			reserve = max(reserve, reservation.request.plan.required())
+			reserve = max(reserve, reservation.request.plan.admissionCost())
 		}
 	}
 	return reserve
@@ -78,9 +78,9 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 	}
 	if entry := a.paths[r.key]; entry != nil {
 		if entry.closing != nil {
-			return nil, a.udpCapacityLocked(r.plan.required())
+			return nil, a.udpCapacityLocked(r.plan.admissionCost())
 		}
-		if !entry.requested.sameRequired(r.plan) {
+		if !entry.requested.sameRequest(r.plan) {
 			return nil, ErrInvalid
 		}
 		// Reuse the warm local endpoints across serialized retries once the
@@ -93,14 +93,14 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 	}
 	reserve := 0
 	if optional {
-		reserve = max(r.plan.required(), a.essentialReserveLocked())
+		reserve = max(r.plan.admissionCost(), a.essentialReserveLocked())
 	}
-	if a.reservations[r.key] != nil || a.udpCount+a.udpReserved+r.plan.required()+reserve > a.config.UDPCapacity {
-		return nil, a.udpCapacityLocked(r.plan.required())
+	if a.reservations[r.key] != nil || a.udpCount+a.udpReserved+r.plan.admissionCost()+reserve > a.config.UDPCapacity {
+		return nil, a.udpCapacityLocked(r.plan.admissionCost())
 	}
 	reservation := &Reservation{request: r, optional: optional}
 	a.reservations[r.key] = reservation
-	a.udpReserved += r.plan.required()
+	a.udpReserved += r.plan.admissionCost()
 	return reservation, nil
 }
 
@@ -117,7 +117,7 @@ type Reservation struct {
 // outlive its address. The primary candidates and admission cost stay frozen.
 func (r *Reservation) Activate(hostOnly netip.Addr) (*Lease, error) {
 	plan, err := r.request.plan.withHostOnly(hostOnly)
-	if err != nil || !plan.sameRequired(r.request.plan) {
+	if err != nil || !plan.sameRequest(r.request.plan) {
 		r.Close()
 		return nil, ErrInvalid
 	}
@@ -130,6 +130,9 @@ func (r *Reservation) Activate(hostOnly netip.Addr) (*Lease, error) {
 	r.settled = true
 	if r.lease != nil {
 		err := r.lease.unavailableLocked()
+		if err == nil {
+			a.recoverUDPLocked(r.lease.entry)
+		}
 		a.mu.Unlock()
 		if err != nil {
 			_ = r.lease.Close()
@@ -138,7 +141,7 @@ func (r *Reservation) Activate(hostOnly netip.Addr) (*Lease, error) {
 		return r.lease, nil
 	}
 	delete(a.reservations, r.request.key)
-	a.udpReserved -= r.request.plan.required()
+	a.udpReserved -= r.request.plan.admissionCost()
 	lease, err := a.acquireLocked(r.request.key, plan, r.optional)
 	a.notifyLocked()
 	a.mu.Unlock()
@@ -158,7 +161,7 @@ func (r *Reservation) Close() {
 	r.settled = true
 	if r.lease == nil {
 		delete(a.reservations, r.request.key)
-		a.udpReserved -= r.request.plan.required()
+		a.udpReserved -= r.request.plan.admissionCost()
 		a.notifyLocked()
 	}
 	a.mu.Unlock()

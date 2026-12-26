@@ -21,6 +21,7 @@ type PreparedAttempt struct {
 	native                *NativePeerConnectivity
 	request               AttemptRequest
 	generation            uint64
+	pool                  icepolicy.ICEEndpointPool
 	profile               icepolicy.AttemptICEProfile
 	key                   pathKey
 	path                  *pathResources
@@ -98,10 +99,19 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 		n.mu.Unlock()
 		return nil, err
 	}
-	// Selection needs only local facts. No sockets, mappings, DNS or STUN traffic
-	// are created until the exact immutable endpoint cost has been admitted.
+	// Freeze the trusted pool before queuing. A failed bind can remove a
+	// family, so only the upper bound on discovery work is known here.
 	plan := n.addresses.sockets
-	profile := n.selectProfileLocked(path, request.Binding.AttemptSequence, n.config.Now())
+	var pool icepolicy.ICEEndpointPool
+	stunReserve := 0
+	if len(plan.Primary) > 0 {
+		stunReserve = MaximumSTUNEndpointsPerAttempt
+		if n.config.Pool != nil {
+			pool = n.config.Pool()
+		} else {
+			pool = icepolicy.DefaultPool()
+		}
+	}
 	sockets, err := n.config.Sockets.Request(key.session, generation, [16]byte(key.path), plan)
 	if err != nil {
 		n.mu.Unlock()
@@ -115,7 +125,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 		path.lease = nil
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	prepared := &PreparedAttempt{native: n, request: request, generation: generation, profile: profile, key: key, path: path, ctx: lifetime, cancel: cancel, done: make(chan struct{})}
+	prepared := &PreparedAttempt{native: n, request: request, generation: generation, pool: pool, key: key, path: path, ctx: lifetime, cancel: cancel, done: make(chan struct{})}
 	if path.attempts == nil {
 		path.attempts = make(map[*PreparedAttempt]struct{})
 	}
@@ -127,8 +137,8 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	n.mu.Unlock()
 	stop := context.AfterFunc(lifetime, func() { cancelWait(context.Canceled) })
 	defer stop()
-	subject := Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), AttemptID: [16]byte(request.Binding.AttemptID), AttemptSequence: request.Binding.AttemptSequence, NetworkGenerationID: generation, ICEProfileID: profile.ID(), Side: n.config.Side}
-	permit, err := n.config.Admission.acquirePurpose(wait, n, len(profile.URLs()), sockets, func(facts AdmissionFacts) { n.producer.TryPublish(Observation{Subject: subject, Admission: &facts}) }, request.Binding.Purpose, queueWait)
+	subject := Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), AttemptID: [16]byte(request.Binding.AttemptID), AttemptSequence: request.Binding.AttemptSequence, NetworkGenerationID: generation, Side: n.config.Side}
+	permit, err := n.config.Admission.acquirePurpose(wait, n, stunReserve, sockets, func(facts AdmissionFacts) { n.producer.TryPublish(Observation{Subject: subject, Admission: &facts}) }, request.Binding.Purpose, queueWait)
 	if err != nil {
 		prepared.Close()
 		return nil, err
@@ -253,7 +263,12 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	// UPnP/PCP/NAT-PMP can map TCP alongside UDP; capacity/bind failures leave
 	// the mandatory UDP path intact.
 	_ = path.lease.PrepareTCP()
+	p.profile = n.selectProfileLocked(path, p.pool, p.request.Binding.AttemptSequence)
+	p.pool = icepolicy.ICEEndpointPool{}
 	iceConfiguration, err := iceconfig.NewDirect(p.profile.URLs())
+	if err == nil {
+		err = p.permit.commitSTUN(p.profile.EndpointCount())
+	}
 	if err != nil {
 		n.mu.Unlock()
 		_ = staleLease.Close()

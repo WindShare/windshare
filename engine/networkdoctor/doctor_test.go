@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -137,6 +138,25 @@ func TestRelayFailureDoesNotFollowRedirect(t *testing.T) {
 	got := probeRelay(t.Context(), relayTarget{address: server.URL})
 	if got.Status != Failed || got.Reason != WebSocketRejected || got.HTTPStatus != http.StatusFound || calls.Load() != 1 {
 		t.Fatal(got, calls.Load())
+	}
+}
+
+func TestPartialBindReportsFailedSourceAndSurvivingLANSocket(t *testing.T) {
+	primary := netip.MustParseAddr("2001:db8::1")
+	lan := netip.MustParseAddr("127.0.0.1")
+	plan := socketPlan{bind: socketauthority.AddressPlan{Primary: []netip.Addr{primary}, HostOnly: lan}}
+	checks := (probePlan{}).probeSockets(t.Context(), plan, socketauthority.Config{
+		ListenPacket: func(network, address string) (net.PacketConn, error) {
+			if network == "udp6" {
+				return nil, os.ErrPermission
+			}
+			return net.ListenPacket(network, address)
+		},
+	})
+	if !slices.Contains(checks, Check{Kind: UDP, Status: Failed, Local: primary.String(), Reason: PermissionDenied}) ||
+		!slices.Contains(checks, Check{Kind: UDP, Status: Passed, Local: lan.String()}) ||
+		!slices.Contains(checks, skipped(STUN, NoCandidate)) {
+		t.Fatalf("partial bind evidence lost: %+v", checks)
 	}
 }
 

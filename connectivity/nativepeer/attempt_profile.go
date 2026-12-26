@@ -11,46 +11,41 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
 
-func (n *NativePeerConnectivity) selectProfileLocked(path *pathResources, sequence uint64, now time.Time) icepolicy.AttemptICEProfile {
-	if path.waveStarted.IsZero() || now.Sub(path.waveStarted) >= WaveLifetime {
-		path.waveStarted = now
-		path.endpointIDs = nil
-		path.failureDomains = nil
-		path.profileStage = 0
-	}
-	pool := icepolicy.DefaultPool()
-	if n.config.Pool != nil {
-		pool = n.config.Pool()
-	}
-	selection := icepolicy.NewSelectionRequest(n.generation, path.waveStarted, sequence, now, n.addresses.sockets.Primary)
-	selection.UsedEndpointIDs = path.endpointIDs
-	selection.UsedFailureDomains = path.failureDomains
-	facts := n.facts.Snapshot()
-	if path.profileStage > 0 && path.primaryProfile.NetworkGenerationID() != selection.NetworkGenerationID {
-		path.primaryProfile = icepolicy.RebindAttemptProfile(path.primaryProfile, selection, facts)
-		path.backupProfile = icepolicy.RebindAttemptProfile(path.backupProfile, selection, facts)
-		if len(path.backupProfile.URLs()) == 0 {
-			path.backupProfile = path.primaryProfile
-		}
-	}
-	if path.profileStage == 2 {
-		return path.backupProfile
-	}
-	profile := icepolicy.SelectAttemptProfile(pool, selection, facts)
-	if path.profileStage == 0 {
-		path.primaryProfile = profile
-		path.profileStage = 1
-	} else {
-		if len(profile.URLs()) == 0 {
-			profile = path.primaryProfile
-		}
-		path.backupProfile = profile
-		path.profileStage = 2
-	}
-	path.endpointIDs = append(path.endpointIDs, profile.EndpointIDs()...)
-	path.failureDomains = append(path.failureDomains, profile.FailureDomains()...)
+// The two original profiles bound exploration across generation changes.
+// Filtering one for a partial bind must not erase its spent endpoint IDs.
+type profileWave struct {
+	started         time.Time
+	primary, backup icepolicy.AttemptICEProfile
+}
 
-	return profile
+func (w *profileWave) selectProfile(pool icepolicy.ICEEndpointPool, selection icepolicy.SelectionRequest, facts icepolicy.GenerationFacts) icepolicy.AttemptICEProfile {
+	if !selection.IPv4 && !selection.IPv6 {
+		return icepolicy.SelectAttemptProfile(icepolicy.ICEEndpointPool{}, selection, facts)
+	}
+	if w.primary.EndpointCount() == 0 {
+		w.primary = icepolicy.SelectAttemptProfile(pool, selection, facts)
+		return w.primary
+	}
+	if w.backup.EndpointCount() == 0 {
+		selection.UsedEndpointIDs = w.primary.EndpointIDs()
+		selection.UsedFailureDomains = w.primary.FailureDomains()
+		w.backup = icepolicy.SelectAttemptProfile(pool, selection, facts)
+		if w.backup.EndpointCount() > 0 {
+			return w.backup
+		}
+	} else if backup := icepolicy.RebindAttemptProfile(w.backup, selection, facts); backup.EndpointCount() > 0 {
+		return backup
+	}
+	return icepolicy.RebindAttemptProfile(w.primary, selection, facts)
+}
+
+func (n *NativePeerConnectivity) selectProfileLocked(path *pathResources, pool icepolicy.ICEEndpointPool, sequence uint64) icepolicy.AttemptICEProfile {
+	now := n.config.Now()
+	if path.wave.started.IsZero() || now.Sub(path.wave.started) >= WaveLifetime {
+		path.wave = profileWave{started: now}
+	}
+	selection := icepolicy.NewSelectionRequest(path.generation, path.wave.started, sequence, now, path.lease.PrimaryAddresses())
+	return path.wave.selectProfile(pool, selection, n.facts.Snapshot())
 }
 func (n *NativePeerConnectivity) attemptObserver(key pathKey, path *pathResources, profile icepolicy.AttemptICEProfile, binding v2signal.Binding) func(pionpeer.Event) {
 	generation := path.generation
@@ -62,9 +57,11 @@ func (n *NativePeerConnectivity) attemptObserver(key pathKey, path *pathResource
 		case pionpeer.HostSTUNDiscovered, pionpeer.GatheringComplete:
 			// A probe can confirm an already-advertised mapping. Only discovery, or
 			// gathering that finished without it, settles the profile's outcome.
-			profileResult.Do(func() {
-				facts.RecordProfile(profile, event.Milestone == pionpeer.HostSTUNDiscovered, event.At)
-			})
+			if profile.EndpointCount() > 0 {
+				profileResult.Do(func() {
+					facts.RecordProfile(profile, event.Milestone == pionpeer.HostSTUNDiscovered, event.At)
+				})
+			}
 		}
 		n.recordSelectedMapping(key, path, generation, event.Pair)
 		n.observeProvider(subject, event)
@@ -106,8 +103,5 @@ func (n *NativePeerConnectivity) BeginWave(session [16]byte, pathID v2signal.Pee
 	if err != nil {
 		return
 	}
-	path.waveStarted = n.config.Now()
-	path.profileStage = 0
-	path.endpointIDs = nil
-	path.failureDomains = nil
+	path.wave = profileWave{started: n.config.Now()}
 }

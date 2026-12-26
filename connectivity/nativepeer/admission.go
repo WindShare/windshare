@@ -65,6 +65,7 @@ type Admission struct {
 	clock                         AdmissionClock
 	updated                       time.Time
 	starts, endpoints, activeTime float64
+	reservedSTUN                  int
 	active                        int
 	queue                         []*admissionWaiter
 	timer                         func()
@@ -200,7 +201,7 @@ func (g *Admission) drainLocked() {
 			}
 		}
 		wait := max((float64(1+reserve)-g.starts)*float64(AdmissionWindow)/StartsPerWindow,
-			(float64(w.endpoints)-g.endpoints)*float64(AdmissionWindow)/STUNEndpointsPerWindow,
+			(float64(w.endpoints)-g.availableSTUNLocked())*float64(AdmissionWindow)/STUNEndpointsPerWindow,
 			(float64(PermitLifetime)*float64(1+reserve)-g.activeTime)*float64(AdmissionWindow)/float64(ActiveTimePerWindow))
 		if wait > 0 {
 			delay := max(time.Duration(wait), time.Nanosecond)
@@ -226,7 +227,7 @@ func (g *Admission) drainLocked() {
 		g.rotateOwnerLocked(w.owner)
 		g.active++
 		g.starts--
-		g.endpoints -= float64(w.endpoints)
+		g.reservedSTUN += w.endpoints
 		g.activeTime -= float64(PermitLifetime)
 		w.permit = &attemptPermit{gate: g, started: g.clock.Now(), waiter: w, sockets: reservation}
 		g.emitLocked(w, AdmissionGranted)
@@ -280,6 +281,30 @@ func admissionPriority(a, b *admissionWaiter) int {
 	}
 	return -1
 }
+func (g *Admission) availableSTUNLocked() float64 {
+	return g.endpoints - float64(g.reservedSTUN)
+}
+
+// Hold capacity while queued work waits for Start. Only the bound profile
+// spends rate tokens, so abandoned and LAN-only attempts cannot drain them.
+func (p *attemptPermit) commitSTUN(used int) error {
+	g := p.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	reserved := p.waiter.endpoints
+	if used > reserved {
+		return ErrAdmission
+	}
+	g.refillLocked()
+	g.reservedSTUN -= reserved
+	p.waiter.endpoints = 0
+	g.endpoints -= float64(used)
+	if used < reserved {
+		g.drainLocked()
+	}
+	return nil
+}
+
 func (p *attemptPermit) release() {
 	if p == nil {
 		return
@@ -289,6 +314,8 @@ func (p *attemptPermit) release() {
 		g := p.gate
 		g.mu.Lock()
 		g.refillLocked()
+		g.reservedSTUN -= p.waiter.endpoints
+		p.waiter.endpoints = 0
 		used := min(max(g.clock.Now().Sub(p.started), 0), PermitLifetime)
 		g.active--
 		g.activeTime = min(float64(ActiveTimePerWindow), g.activeTime+float64(PermitLifetime-used))
@@ -309,6 +336,6 @@ func (g *Admission) emitLocked(w *admissionWaiter, kind AdmissionKind) {
 			snapshot := *w.capacity
 			capacity = &snapshot
 		}
-		w.observe(AdmissionFacts{Purpose: w.purpose, Kind: kind, At: g.clock.Now(), Wait: wait, Active: g.active, Queued: len(g.queue), StartsRemaining: g.starts, STUNRemaining: g.endpoints, ActiveTimeRemaining: time.Duration(g.activeTime), SocketCapacity: capacity})
+		w.observe(AdmissionFacts{Purpose: w.purpose, Kind: kind, At: g.clock.Now(), Wait: wait, Active: g.active, Queued: len(g.queue), StartsRemaining: g.starts, STUNRemaining: g.availableSTUNLocked(), ActiveTimeRemaining: time.Duration(g.activeTime), SocketCapacity: capacity})
 	}
 }

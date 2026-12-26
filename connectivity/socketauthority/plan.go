@@ -47,12 +47,12 @@ func (p AddressPlan) withHostOnly(ip netip.Addr) (AddressPlan, error) {
 
 // Standby preference guides fresh binds. It cannot change an existing
 // allocation whose endpoints have already been validated by the network owner.
-func (p AddressPlan) sameRequired(other AddressPlan) bool {
+func (p AddressPlan) sameRequest(other AddressPlan) bool {
 	return slices.Equal(p.Primary, other.Primary) && (len(p.Primary) > 0 || p.HostOnly == other.HostOnly)
 }
 
 // Admission budgets the full primary set. A host-only LAN needs one slot.
-func (p AddressPlan) required() int { return max(1, len(p.Primary)) }
+func (p AddressPlan) admissionCost() int { return max(1, len(p.Primary)) }
 
 func (p AddressPlan) within(capacity int) []netip.Addr {
 	n := len(p.Primary)

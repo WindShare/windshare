@@ -103,10 +103,7 @@ type pathResources struct {
 	mappedProtocol                reachability.Protocol
 	changes                       chan Change
 	attempts                      map[*PreparedAttempt]struct{}
-	waveStarted                   time.Time
-	profileStage                  int
-	primaryProfile, backupProfile icepolicy.AttemptICEProfile
-	endpointIDs, failureDomains   []string
+	wave                          profileWave
 }
 type NativePeerConnectivity struct {
 	mu                    sync.Mutex
@@ -417,8 +414,11 @@ func notify(path *pathResources, change Change) {
 	default:
 	}
 }
-func demandID(key pathKey, index int) string {
-	return hex.EncodeToString(key.session[:]) + ":" + hex.EncodeToString(key.path[:]) + fmt.Sprint(":", index)
+
+// Restoring a higher-ranked bind shifts slice positions, but the surviving
+// socket must keep its gateway demand and any probe already in flight.
+func demandID(key pathKey, endpoint reachability.Endpoint) string {
+	return hex.EncodeToString(key.session[:]) + ":" + hex.EncodeToString(key.path[:]) + fmt.Sprint(":", endpoint.Protocol, ":", endpoint.Local)
 }
 func (n *NativePeerConnectivity) ClosePath(session [16]byte, path v2signal.PeerPathID) {
 	n.mu.Lock()
@@ -466,8 +466,8 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *p
 	if n.config.Reachability == nil || path.lease == nil {
 		return
 	}
-	for index := range n.pathEndpointsLocked(path) {
-		n.config.Reachability.Withdraw(demandID(key, index))
+	for _, endpoint := range n.pathEndpointsLocked(path) {
+		n.config.Reachability.Withdraw(demandID(key, endpoint))
 	}
 }
 

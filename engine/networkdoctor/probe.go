@@ -58,7 +58,7 @@ func (p probePlan) probeSockets(ctx context.Context, plan socketPlan, config soc
 		return checks
 	}
 	defer lease.Close()
-	checks := []Check{result(UDP, nil), result(TCP, lease.PrepareTCP())}
+	checks := append(udpChecks(lease), result(TCP, lease.PrepareTCP()))
 	if p.stunBlocked != "" {
 		return append(checks, skipped(STUN, p.stunBlocked))
 	}
@@ -72,6 +72,25 @@ func (p probePlan) probeSockets(ctx context.Context, plan socketPlan, config soc
 		return append(checks, skipped(STUN, NoCandidate))
 	}
 	return append(checks, probeSTUN(ctx, mux, plan.stunSamples(endpoints), p.pool)...)
+}
+
+// One aggregate success is sufficient on the normal path. A partial bind
+// needs both sides of the evidence, especially when only a LAN socket survived.
+func udpChecks(lease *socketauthority.Lease) []Check {
+	failures := lease.UDPBindFailures()
+	if len(failures) == 0 {
+		return []Check{result(UDP, nil)}
+	}
+	var checks []Check
+	for _, failure := range failures {
+		check := result(UDP, failure.Err)
+		check.Local = failure.Address.String()
+		checks = append(checks, check)
+	}
+	for _, endpoint := range lease.Endpoints() {
+		checks = append(checks, Check{Kind: UDP, Status: Passed, Local: endpoint.Addr().String()})
+	}
+	return checks
 }
 
 func skippedSockets(reason Reason) []Check {

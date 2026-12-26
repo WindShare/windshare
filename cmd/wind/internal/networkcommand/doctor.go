@@ -136,7 +136,7 @@ func (runner Runner) displayNetwork(report networkView) {
 	for _, check := range report.Checks {
 		probedRelay = probedRelay || check.Kind == networkdoctor.Relay && check.Source != ""
 		label, info := formatCheck(check)
-		if check.Kind == networkdoctor.STUN && check.Local != "" && check.Local != preferred[check.Family].String() {
+		if check.Local != "" && check.Local != preferred[check.Family].String() {
 			info += "  from " + safeLabel(check.Local)
 		}
 		runner.writeLine("  %-18s %s", label, info)
@@ -163,11 +163,11 @@ func formatCheck(check checkView) (string, string) {
 		label, success = "Relay WebSocket", "reachable"
 	case networkdoctor.STUN:
 		label, success = "STUN", "reachable"
-		if check.Family != "" {
-			label += " " + check.Family
-		}
 	case networkdoctor.Directory:
 		label, success = "Node directory", "verified"
+	}
+	if check.Family != "" {
+		label += " " + check.Family
 	}
 	info := success
 	if check.Status != networkdoctor.Passed {

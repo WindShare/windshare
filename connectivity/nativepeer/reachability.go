@@ -12,8 +12,8 @@ func (n *NativePeerConnectivity) refreshDemandLocked(key pathKey, path *pathReso
 	if n.config.Reachability == nil {
 		return
 	}
-	for index, endpoint := range n.pathEndpointsLocked(path) {
-		id := demandID(key, index)
+	for _, endpoint := range n.pathEndpointsLocked(path) {
+		id := demandID(key, endpoint)
 		if !path.content {
 			n.config.Reachability.Withdraw(id)
 			continue
