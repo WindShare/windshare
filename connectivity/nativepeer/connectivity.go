@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -260,9 +261,15 @@ func (n *NativePeerConnectivity) refreshNetwork(ctx context.Context) error {
 // maintenance callers reconcile active paths without duplicating baseline setup.
 func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) bool {
 	var cancelGrace context.CancelFunc
+	var retired []*socketauthority.Lease
 	defer func() {
 		if cancelGrace != nil {
 			cancelGrace()
+		}
+		// Providers retain their own references through teardown. Drop the
+		// path references outside n.mu because the last close waits for I/O.
+		for _, lease := range retired {
+			_ = lease.Close()
 		}
 	}()
 	n.mu.Lock()
@@ -299,6 +306,11 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 		}
 		for key, path := range n.paths {
 			n.detachProviderLocked(key, path)
+			// A retired allocation can never be reused, and an accelerator
+			// may never retry. Keep the path alive for demand and control.
+			if lease := n.detachLeaseLocked(path); lease != nil {
+				retired = append(retired, lease)
+			}
 			for attempt := range path.attempts {
 				if attempt.generation != n.generation {
 					attempt.cancel()
@@ -306,6 +318,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 			}
 			n.notifyLocked(key.session, path, Change{LocalNetworkChanged: true, NetworkGenerationID: n.generation})
 		}
+		slog.Debug("direct_network_retired", "generation", previous, "next_generation", n.generation, "detached_leases", len(retired))
 		return true
 	}
 	return false
@@ -471,6 +484,16 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(path *pathResources)
 	path.demandIDs = nil
 }
 
+// The last installed generation remains available for replacement observations
+// even after its sockets and mapping permissions have been detached.
+func (n *NativePeerConnectivity) detachLeaseLocked(path *pathResources) *socketauthority.Lease {
+	lease := path.lease
+	n.withdrawReachabilityLocked(path)
+	path.lease = nil
+	path.permissions = pathPermissions{}
+	return lease
+}
+
 func (n *NativePeerConnectivity) releaseLeaseLocked(path *pathResources) {
 	path.provider = nil
 	// A lease can be advertised before the whole gateway pass settles. Check
@@ -478,11 +501,7 @@ func (n *NativePeerConnectivity) releaseLeaseLocked(path *pathResources) {
 	// then withdraw before arming the grace timer so the timer cannot fire ahead
 	// of the authority's recorded grace deadline.
 	scheduleGrace := !n.closed && (path.permissions.any() || n.hasMappingLocked(path))
-	if path.lease != nil {
-		n.withdrawReachabilityLocked(path)
-		_ = path.lease.Close()
-	}
-	path.lease = nil
+	_ = n.detachLeaseLocked(path).Close()
 	if scheduleGrace {
 		n.scheduleGraceReconcileLocked()
 	}

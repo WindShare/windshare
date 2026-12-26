@@ -122,13 +122,6 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 		n.mu.Unlock()
 		return nil, err
 	}
-	if path.lease != nil && path.lease.GenerationID() != generation {
-		// Retired providers retain their own references until teardown. The path
-		// must drop its obsolete demand before waiting for replacement capacity.
-		n.withdrawReachabilityLocked(path)
-		_ = path.lease.Close()
-		path.lease = nil
-	}
 	lifetime, cancel := context.WithCancel(context.Background())
 	prepared := &PreparedAttempt{native: n, request: request, generation: generation, pool: pool, key: key, path: path, ctx: lifetime, cancel: cancel, done: make(chan struct{})}
 	if path.attempts == nil {
@@ -287,17 +280,12 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	}
 	var staleLease *socketauthority.Lease
 	if !path.lease.SameAllocation(lease) {
-		generationChanged := path.lease == nil || path.lease.GenerationID() != p.generation
-		if path.lease != nil {
-			n.withdrawReachabilityLocked(path)
-			staleLease = path.lease
-		}
+		staleLease = n.detachLeaseLocked(path)
 		path.lease = lease
 		previous := path.generation
 		path.generation = p.generation
-		path.permissions = pathPermissions{}
 		n.detachProviderLocked(p.key, path)
-		if generationChanged {
+		if previous != p.generation {
 			n.observeLifecycleLocked(p.key, path, NetworkChanged, previous)
 		}
 	} else {
