@@ -84,6 +84,7 @@ interface IdentityVector extends VectorCase {
     readonly url: string
     readonly accepted: boolean
     readonly relays?: readonly string[]
+    readonly nodeAliases?: readonly string[]
   }[]
   readonly descriptorKeyB64: string
 
@@ -242,6 +243,7 @@ describe('suite-02 Web runtime contract', () => {
       const capability = await parsed
       expect(capability.shareId, test.name).toBe(identity.shareId)
       expect(capability.relays, test.name).toEqual(test.relays)
+      expect(capability.nodeAliases, test.name).toEqual(test.nodeAliases ?? [])
       expect(capability.readSecret, test.name).toEqual(bytes(identity.readSecretB64))
     }
   })

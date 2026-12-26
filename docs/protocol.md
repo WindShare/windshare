@@ -54,6 +54,7 @@ fragment = base64url(suite 0x02 || readSecret[16] || pkHash[16])
 - `readSecret` is the only secret. The descriptor key and session admission key are derived from it per purpose.
 - Use up to eight `r=<relay-base>` or `n=<node-alias>` hints. A bare host implies HTTPS. With no hints, the link's origin is the sole relay.
 - `r=.` selects the link's origin at that position in the relay list, as in `?r=.&r=relay.example`. Keep relay paths and queries explicit.
+- When sending the key separately, encode a trailing query period as `%2E` so autolinkers keep it.
 - Browsers omit the fragment from HTTP requests.
 
 ## Content model

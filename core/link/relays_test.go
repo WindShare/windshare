@@ -148,6 +148,46 @@ func TestOriginHintPreservesRelayOrderAndSelection(t *testing.T) {
 	}
 }
 
+func TestSplitLinksProtectTerminalOriginHint(t *testing.T) {
+	const front = "https://share.example"
+	for _, test := range []struct {
+		name    string
+		relays  []string
+		aliases []string
+		query   string
+	}{
+		{"after remote", []string{"https://other.example", front}, nil, "r=other.example&r=."},
+		{"with alias", []string{front}, []string{"jp1"}, "n=jp1&r=."},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			capability := newLink(test.relays...)
+			capability.NodeAliases = test.aliases
+			full, err := capability.URL(front)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.SplitN(full, "#", 2)[0]; got != front+"/"+testShareID+"?"+test.query {
+				t.Fatalf("full link lost compact hints: %s", got)
+			}
+			bare, key, err := capability.SplitURL(front)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasSuffix(bare, "r=%2E") {
+				t.Fatalf("bare link must survive autolinking: %s", bare)
+			}
+			splitBare, splitKey, err := link.Split(full)
+			if err != nil || splitBare != bare || splitKey != key {
+				t.Fatalf("Split and SplitURL disagree: %q vs %q, error=%v", splitBare, bare, err)
+			}
+			merged, err := link.Merge(bare, key)
+			if err != nil || !reflect.DeepEqual(merged, capability) {
+				t.Fatalf("merged relays=%v aliases=%v error=%v", merged.Relays, merged.NodeAliases, err)
+			}
+		})
+	}
+}
+
 // Browsers convert a Unicode link host to its ASCII form before using the link
 // origin as the implicit relay. The CLI must derive the same relay, or a link
 // pasted from a chat that shows the Unicode spelling names an unreachable one.

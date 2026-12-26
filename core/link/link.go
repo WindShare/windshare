@@ -139,11 +139,7 @@ func (l Link) SplitURL(base string) (bare, key string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	key, err = l.KeyString()
-	if err != nil {
-		return "", "", err
-	}
-	return u.String(), key, nil
+	return l.separateKey(u)
 }
 
 // KeyString encodes suite||readSecret||pkHash with strict unpadded base64url.
@@ -213,13 +209,22 @@ func Split(full string) (bare, key string, err error) {
 	if err != nil {
 		return "", "", err
 	}
+	return capability.separateKey(u)
+}
+
+func (l Link) separateKey(u *url.URL) (bare, key string, err error) {
 	// Emit the decoded capability's canonical key, never copied input that Merge
 	// could reinterpret as another URL.
-	key, err = capability.KeyString()
+	key, err = l.KeyString()
 	if err != nil {
 		return "", "", err
 	}
 	u.Fragment, u.RawFragment = "", ""
+	// Autolinkers treat a final period as punctuation, turning r=. into an
+	// empty hint. Escape only that byte to preserve the rest of a copied query.
+	if prefix, ok := strings.CutSuffix(u.RawQuery, "."); ok {
+		u.RawQuery = prefix + "%2E"
+	}
 	return u.String(), key, nil
 }
 

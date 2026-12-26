@@ -26,24 +26,30 @@ type shareLinkPresentation struct {
 }
 
 func buildShareCapabilityPayload(capability link.Link, presentation shareLinkPresentation) ([]byte, error) {
-	bare, key, err := capability.SplitURL(presentation.frontURL)
-	if err != nil {
-		return nil, err
+	var address, key string
+	var err error
+	if presentation.splitKey {
+		address, key, err = capability.SplitURL(presentation.frontURL)
+	} else {
+		address, err = capability.URL(presentation.frontURL)
 	}
-	page, err := url.Parse(bare)
 	if err != nil {
 		return nil, err
 	}
 	if presentation.browserTrace {
+		page, err := url.Parse(address)
+		if err != nil {
+			return nil, err
+		}
 		query := page.Query()
 		query.Set(browserTraceQueryParameter, browserTraceQueryEnabled)
 		page.RawQuery = query.Encode()
+		address = page.String()
 	}
 	if presentation.splitKey {
-		return []byte("Bare link: " + page.String() + "\nKey: " + key + "\n"), nil
+		return []byte("Bare link: " + address + "\nKey: " + key + "\n"), nil
 	}
-	page.Fragment = key
-	return []byte("Link: " + page.String() + "\n"), nil
+	return []byte("Link: " + address + "\n"), nil
 }
 
 func publishShareCapability(writer io.Writer, payload []byte) error {

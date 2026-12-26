@@ -16,6 +16,7 @@ import (
 
 func TestCapabilityPublicationBuildsExactInvariantPayload(t *testing.T) {
 	capability := testShareCapability(t)
+	capability.Relays = []string{"https://other.example", "https://windshare.example"}
 	full, err := capability.URL("https://windshare.example/app")
 	if err != nil {
 		t.Fatal(err)

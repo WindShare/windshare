@@ -80,6 +80,9 @@ func copiedCapabilityLinkCases(t *testing.T, f *fixture) []any {
 		result := map[string]any{"name": test.name, "url": test.url, "accepted": err == nil}
 		if err == nil {
 			result["relays"] = parsed.Relays
+			if len(parsed.NodeAliases) > 0 {
+				result["nodeAliases"] = parsed.NodeAliases
+			}
 		}
 		cases = append(cases, result)
 	}

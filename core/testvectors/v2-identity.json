@@ -32,6 +32,9 @@
         {
           "accepted": true,
           "name": "origin-with-alias",
+          "nodeAliases": [
+            "jp1"
+          ],
           "relays": [
             "https://share.example"
           ],
