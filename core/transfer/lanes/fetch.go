@@ -3,7 +3,6 @@ package lanes
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"time"
 
 	"github.com/windshare/windshare/core/framechannel"
@@ -29,6 +28,21 @@ type laneResult struct {
 	notAdmitted   bool
 	reassignable  bool
 	sameLaneRetry bool
+}
+
+func (r laneResult) samplingOutcome(ctx context.Context) lanescheduling.SamplingOutcome {
+	if r.err == nil {
+		return lanescheduling.SampleCompleted
+	}
+	// A winner selected later cannot turn a caller cancellation into a lost race.
+	if r.normalized.Canceled() && AttemptSuperseded(ctx) {
+		return lanescheduling.SampleSuperseded
+	}
+	_, waiting := errors.AsType[*framechannel.BandwidthWaitError](r.err)
+	if r.normalized.Canceled() || r.notAdmitted || waiting || r.sameLaneRetry {
+		return lanescheduling.SampleCancelled
+	}
+	return lanescheduling.SampleFailed
 }
 
 type laneRoundKind uint8
@@ -273,16 +287,8 @@ func (s *Set) fetchLane(
 	}
 	started := admission.started
 	bytes := blockDemandBytes(demand)
-	if slog.Default().Enabled(ctx, slog.LevelDebug) {
-		s.mu.Lock()
-		queued, rate := state.performance.PendingBytes, state.performance.BytesPerSecond
-		s.mu.Unlock()
-		slog.DebugContext(ctx, "content lane dispatched",
-			"protocol_session_id", s.sessionID, "lane_id", state.identity.ID, "lane_epoch", state.identity.Epoch,
-			"file_id", demand.Descriptor.FileID(), "block_index", demand.Index, "route", state.route,
-			"purpose", purpose, "expected_ms", admission.expected.Duration.Milliseconds(),
-			"delivery_evidence", admission.expected.Evidence, "rescue_reason", admission.rescueReason,
-			"pending_bytes", queued, "bytes_per_second", rate)
+	if admission.trace != nil && s.diagnostics.Enabled() {
+		s.traceDispatch(admission, bytes)
 	}
 	var record records.BlockRecord
 	fetchErr := ctx.Err()
@@ -301,59 +307,47 @@ func (s *Set) fetchLane(
 	notAdmitted := isDemandNotAdmitted(fetchErr)
 	sameLaneRetry := isDemandRetryableAfterRetirement(fetchErr)
 	normalized := fault.Require(normalizeSourceBoundary(ctx, fetchErr))
-	canceled := normalized != nil && normalized.Canceled()
+	canceled := normalized.Canceled()
 	reassignable := !canceled && (notAdmitted || sameLaneRetry || isDemandReassignableAfterRetirement(fetchErr))
+	result := laneResult{
+		state: state, err: fetchErr, normalized: normalized, notAdmitted: notAdmitted,
+		reassignable: reassignable, sameLaneRetry: !canceled && sameLaneRetry,
+	}
+	outcome := result.samplingOutcome(ctx)
 	elapsed := s.now().Sub(started)
 	s.mu.Lock()
-	if fetchErr == nil {
-		admission.permit.Complete(s.now())
+	now := s.now()
+	admission.permit.Settle(outcome, now)
+	state.performance.Complete(now, bytes, outcome == lanescheduling.SampleCompleted)
+	if outcome == lanescheduling.SampleSuperseded {
+		state.performance.Superseded(bytes, elapsed)
 	}
-	admission.permit.Close()
-	state.performance.Complete(s.now(), bytes, fetchErr == nil)
+	if purpose != lanescheduling.Rescue {
+		state.sampling.Settled(bytes, now, outcome)
+	}
 	var watchClearance func(<-chan struct{}, <-chan struct{})
 	if !s.closed && !state.retired {
 		watchClearance = s.watchCapacityClearanceLocked
 	}
-	if waiting, retryAt := state.capacity.settle(s.now(), fetchErr, reassignable, watchClearance); waiting {
-		slog.DebugContext(ctx, "content lane waiting for relay bandwidth",
-			"protocol_session_id", s.sessionID, "lane_id", state.identity.ID,
-			"lane_epoch", state.identity.Epoch, "retry_at", retryAt)
-	}
+	waiting, retryAt := state.capacity.settle(s.now(), fetchErr, reassignable, watchClearance)
 	// Completion can change preferred-lane ordering even if receipt capacity
 	// was already available; capacity-only edge notifications cannot replace it.
 	s.notifyAdmissionChangedLocked()
 	s.mu.Unlock()
+	if waiting && s.diagnostics.Enabled() {
+		s.traceBandwidthWait(state.identity, retryAt)
+	}
 	if fetchErr != nil {
 		// Failed outcomes carry no plaintext. Return their capacity before
 		// publication, independently of the round's later settlement bookkeeping.
 		record = records.BlockRecord{}
 		admission.releaseCapacity()
 	}
-	results <- laneResult{
-		state: state, record: record, err: fetchErr,
-		normalized: normalized, notAdmitted: notAdmitted, reassignable: reassignable,
-		sameLaneRetry: !canceled && sameLaneRetry,
-	}
+	result.record = record
+	results <- result
 	<-decision.done
-	if canceled && decision.winner != nil && decision.winner != state {
-		s.mu.Lock()
-		state.performance.Superseded(bytes, elapsed)
-		s.mu.Unlock()
-	}
-	if purpose != lanescheduling.Rescue {
-		outcome := lanescheduling.SampleCompleted
-		_, capacityWaiting := errors.AsType[*framechannel.BandwidthWaitError](fetchErr)
-		switch {
-		case canceled && decision.winner != nil && decision.winner != state:
-			outcome = lanescheduling.SampleSuperseded
-		case canceled || notAdmitted || capacityWaiting || sameLaneRetry:
-			outcome = lanescheduling.SampleCancelled
-		case fetchErr != nil:
-			outcome = lanescheduling.SampleFailed
-		}
-		s.mu.Lock()
-		state.sampling.Settled(bytes, s.now(), outcome)
-		s.mu.Unlock()
+	if fetchErr == nil && decision.winner == state && admission.trace != nil && s.diagnostics.Enabled() {
+		s.traceDelivery(admission, bytes, elapsed)
 	}
 	s.finish(state, record, fetchErr, canceled, decision.winner == state)
 }

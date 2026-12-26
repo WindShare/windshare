@@ -117,7 +117,7 @@ function reportPressure(socket: FakeSocket, direction: 0 | 1, milliseconds: numb
 
 afterEach(() => vi.useRealTimers())
 
-describe('v2 receiver LaneSet', () => {
+describe('v2 receiver LaneSet bandwidth admission', () => {
   it('waits for bandwidth honoring server hints and minimum floor without spending retries', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const lanes = new LaneSet()
@@ -283,10 +283,19 @@ describe('v2 receiver LaneSet', () => {
     lanes.close()
     expect(vi.getTimerCount()).toBe(0)
   })
+})
 
+describe('v2 receiver LaneSet', () => {
   it('keeps a valid late block but does not attribute traffic to a retired route attestation', async () => {
     const observations: BlockRouteObservation[] = []
-    const lanes = new LaneSet({ onBlockFetched: (fact) => observations.push(fact) })
+    const delivered: BlockRouteObservation[] = []
+    const lanes = new LaneSet({
+      onBlockFetched: fact => observations.push(fact),
+      onBlockDelivered: fact => {
+        delivered.push(fact)
+        throw new Error('trace unavailable')
+      },
+    })
     const direct = new DeferredLane(1)
     lanes.add(direct, 'direct', 2)
     const result = lanes.fetch(demand(0n), ALL_ROUTES, new AbortController().signal)
@@ -298,11 +307,14 @@ describe('v2 receiver LaneSet', () => {
     const retiredRecord = await result
     expect(retiredRecord.data).toEqual(Uint8Array.of(1))
     expect(authenticatedBlockRoute(retiredRecord)).toBeUndefined()
+    expect(delivered).toMatchObject([{ laneId: 1, laneEpoch: 2, usefulBytes: 1 }])
     expect(observations).toEqual([])
     expect(lanes.samplingEvidence(1, 2)).toBeUndefined()
     expect(lanes.samplingEvidence(1, 3)).toMatchObject({ offeredBytes: 0, settledBytes: 0, completedBytes: 0 })
     const replacementRecord = await lanes.fetch(demand(1n), ALL_ROUTES, new AbortController().signal)
     expect(authenticatedBlockRoute(replacementRecord)).toBe('application-relay')
+    expect(delivered[1]?.laneEpoch).toBe(3)
+    expect(delivered[1]?.dispatchSequence).toBeGreaterThan(delivered[0]!.dispatchSequence)
     expect(observations).toMatchObject([{ route: 'application-relay', laneEpoch: 3, usefulBytes: 1 }])
     expect(lanes.samplingEvidence(1, 3)).toMatchObject({ offeredBytes: 1, settledBytes: 1, completedBytes: 1, completedAttempts: 1 })
     lanes.close()

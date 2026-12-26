@@ -7,6 +7,7 @@ import (
 
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/content/records"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -63,6 +64,7 @@ func AttemptSuperseded(ctx context.Context) bool {
 }
 
 type Config struct {
+	Diagnostics                   diagnostics.Sink
 	ContentRoutePolicy            ContentRoutePolicy
 	ProtocolSessionID             protocolsession.ProtocolSessionID
 	Now                           func() time.Time

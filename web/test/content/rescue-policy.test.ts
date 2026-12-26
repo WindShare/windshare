@@ -4,12 +4,33 @@ import { MINIMUM_RESCUE_MILLISECONDS, rescueDecision, type RescueReason } from '
 
 describe('browser frontier rescue policy', () => {
   const cold: DeliveryEstimate = { evidence: 'unknown', milliseconds: INITIAL_BLOCK_MILLISECONDS }
-  const recent = (milliseconds: number): DeliveryEstimate => ({ evidence: 'recent', milliseconds })
-  const stale = (milliseconds: number): DeliveryEstimate => ({ evidence: 'stale', milliseconds })
+  const recent = (milliseconds: number): DeliveryEstimate => ({ evidence: 'service', milliseconds })
+  const stale = (milliseconds: number): DeliveryEstimate => ({ evidence: 'stale-service', milliseconds })
   const cases: {
-    name: string; progress: DeliveryProgress; initial: DeliveryEstimate
-    alternative: DeliveryEstimate; reason?: RescueReason
+    name: string; progress: Omit<DeliveryProgress, 'unansweredMilliseconds'>; initial: DeliveryEstimate
+    alternative: DeliveryEstimate; unfinishedBytes?: number; reason?: RescueReason
   }[] = [
+    {
+      name: 'latency alone cannot beat a moving stream',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 100, silentMilliseconds: 0, remaining: recent(500) },
+      initial: recent(600), alternative: { evidence: 'response', milliseconds: 10 },
+    },
+    {
+      name: 'overdue stream is already near completion',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1000, silentMilliseconds: 0, remaining: recent(100) },
+      initial: cold, alternative: { evidence: 'response', milliseconds: 10 },
+    },
+    {
+      name: 'steady narrow transfer is past bootstrap with less than half the wait left',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 750, silentMilliseconds: 0, remaining: recent(700) },
+      initial: cold, alternative: { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS },
+    },
+    {
+      name: 'unmeasured progress cannot spend a trial',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1000, silentMilliseconds: 0,
+        remaining: { evidence: 'response', milliseconds: 1000 } },
+      initial: cold, alternative: { evidence: 'response', milliseconds: 10 },
+    },
     {
       name: 'minimum delay protects transient startup',
       progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: MINIMUM_RESCUE_MILLISECONDS - 1,
@@ -108,12 +129,32 @@ describe('browser frontier rescue policy', () => {
       initial: recent(1000), alternative: stale(100), reason: 'faster-delivery',
     },
     {
+      name: 'a stale alternative can rescue a trickle before the savings disappear',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1500, silentMilliseconds: 50, remaining: recent(7000) },
+      initial: cold, alternative: stale(1400), reason: 'faster-delivery',
+    },
+    {
+      name: 'idle measured capacity can recover a proven slowdown before a full alternative interval',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1000, silentMilliseconds: 10, remaining: recent(5000) },
+      initial: cold, alternative: recent(2000), reason: 'faster-delivery',
+    },
+    {
+      name: 'early rescue cannot displace independent work on a busy stream',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1000, silentMilliseconds: 10, remaining: recent(5000) },
+      initial: cold, alternative: recent(2000), unfinishedBytes: 1000,
+    },
+    {
+      name: 'an expired rate pays its uncertainty penalty only once',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1000, silentMilliseconds: 10, remaining: recent(7000) },
+      initial: cold, alternative: stale(2000), reason: 'faster-delivery',
+    },
+    {
       name: 'stale speed is not counted at face value',
       progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 400, silentMilliseconds: 5, remaining: recent(300) },
       initial: recent(1000), alternative: stale(100),
     },
   ]
-  it.each(cases)('$name', ({ progress, initial, alternative, reason }) => {
-    expect(rescueDecision(progress, initial, alternative)).toBe(reason)
+  it.each(cases)('$name', ({ progress, initial, alternative, unfinishedBytes = 0, reason }) => {
+    expect(rescueDecision({ ...progress, unansweredMilliseconds: 0 }, initial, { ...alternative, unfinishedBytes })).toBe(reason)
   })
 })

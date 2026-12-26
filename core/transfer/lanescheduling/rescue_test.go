@@ -8,18 +8,39 @@ import (
 func TestFrontierRescuePolicy(t *testing.T) {
 	cold := DeliveryEstimate{Evidence: DeliveryUnknown, Duration: InitialBlockTime}
 	recent := func(duration time.Duration) DeliveryEstimate {
-		return DeliveryEstimate{Evidence: DeliveryRecent, Duration: duration}
+		return DeliveryEstimate{Evidence: DeliveryService, Duration: duration}
 	}
 	stale := func(duration time.Duration) DeliveryEstimate {
-		return DeliveryEstimate{Evidence: DeliveryStale, Duration: duration}
+		return DeliveryEstimate{Evidence: DeliveryStaleService, Duration: duration}
 	}
 	tests := []struct {
 		name        string
 		progress    DeliveryProgress
 		initial     DeliveryEstimate
 		alternative DeliveryEstimate
+		unfinished  uint64
 		reason      RescueReason
 	}{
+		{
+			name:     "latency alone cannot beat a moving stream",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 100 * time.Millisecond, Remaining: recent(500 * time.Millisecond)},
+			initial:  recent(600 * time.Millisecond), alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: 10 * time.Millisecond},
+		},
+		{
+			name:     "overdue stream is already near completion",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second, Remaining: recent(100 * time.Millisecond)},
+			initial:  cold, alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: 10 * time.Millisecond},
+		},
+		{
+			name:     "steady narrow transfer is past bootstrap with less than half the wait left",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 750 * time.Millisecond, Remaining: recent(700 * time.Millisecond)},
+			initial:  cold, alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: InitialBlockTime},
+		},
+		{
+			name:     "unmeasured progress cannot spend a trial",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second, Remaining: DeliveryEstimate{Evidence: DeliveryResponse, Duration: time.Second}},
+			initial:  cold, alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: 10 * time.Millisecond},
+		},
 		{
 			name: "minimum delay protects transient startup",
 			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: MinimumRescueDelay - time.Millisecond,
@@ -122,6 +143,30 @@ func TestFrontierRescuePolicy(t *testing.T) {
 			initial: recent(time.Second), alternative: stale(100 * time.Millisecond), reason: RescueFasterDelivery,
 		},
 		{
+			name: "a stale alternative can rescue a trickle before the savings disappear",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 1500 * time.Millisecond,
+				Silent: 50 * time.Millisecond, Remaining: recent(7 * time.Second)},
+			initial: cold, alternative: stale(1400 * time.Millisecond), reason: RescueFasterDelivery,
+		},
+		{
+			name: "idle measured capacity can recover a proven slowdown before a full alternative interval",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second,
+				Silent: 10 * time.Millisecond, Remaining: recent(5 * time.Second)},
+			initial: cold, alternative: recent(2 * time.Second), reason: RescueFasterDelivery,
+		},
+		{
+			name: "early rescue cannot displace independent work on a busy stream",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second,
+				Silent: 10 * time.Millisecond, Remaining: recent(5 * time.Second)},
+			initial: cold, alternative: recent(2 * time.Second), unfinished: 1000,
+		},
+		{
+			name: "an expired rate pays its uncertainty penalty only once",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: time.Second,
+				Silent: 10 * time.Millisecond, Remaining: recent(7 * time.Second)},
+			initial: cold, alternative: stale(2 * time.Second), reason: RescueFasterDelivery,
+		},
+		{
 			name: "stale speed is not counted at face value",
 			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 400 * time.Millisecond,
 				Silent: 5 * time.Millisecond, Remaining: recent(300 * time.Millisecond)},
@@ -130,7 +175,8 @@ func TestFrontierRescuePolicy(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := RescueDecision(tt.progress, tt.initial, tt.alternative); got != tt.reason {
+			candidate := RescueCandidate{DeliveryEstimate: tt.alternative, UnfinishedBytes: tt.unfinished}
+			if got := RescueDecision(tt.progress, tt.initial, candidate); got != tt.reason {
 				t.Fatalf("rescue: %q, want %q", got, tt.reason)
 			}
 		})

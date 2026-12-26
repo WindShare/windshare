@@ -123,7 +123,7 @@ func TestQueuedRescueReceivesCreditBeforeReadAheadAndWithdrawsUnusedAdmission(t 
 	defer backlog.Close()
 	original := &laneAdmission{laneState: primary,
 		permit:   primary.receive.TryReserve(bytes, now.Add(-time.Hour)),
-		expected: lanescheduling.DeliveryEstimate{Evidence: lanescheduling.DeliveryRecent, Duration: time.Second}}
+		expected: lanescheduling.DeliveryEstimate{Evidence: lanescheduling.DeliveryService, Duration: time.Second}}
 	defer original.permit.Close()
 	var claimed, released int
 	rescue := set.queueRescue(t.Context(), Request{Demand: demand, Claim: func() (func(), <-chan struct{}, error) {

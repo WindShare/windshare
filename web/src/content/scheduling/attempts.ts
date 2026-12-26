@@ -29,7 +29,7 @@ export type BlockRetryDecision = Readonly<{
 )
 
 type AttemptState =
-  | { readonly kind: 'active' }
+  | { readonly kind: 'active'; readonly dispatchSequence: number }
   | { readonly kind: 'retryable' }
   | { readonly kind: 'failed'; readonly successfulBlocks: number }
 
@@ -47,6 +47,11 @@ export class BlockAttempts {
 
   get exhausted(): boolean { return this.#count >= MAXIMUM_BLOCK_ATTEMPTS }
 
+  activeSequence(lane: ContentLane): number | undefined {
+    const attempt = this.#lanes.get(lane)
+    return attempt?.kind === 'active' ? attempt.dispatchSequence : undefined
+  }
+
   allows(lane: ContentLane): boolean {
     if (this.exhausted) return false
     const previous = this.#lanes.get(lane)
@@ -57,7 +62,7 @@ export class BlockAttempts {
   started(lane: ContentLane, dispatchSequence: number): void {
     if (!this.allows(lane)) throw new Error('Content attempt was admitted without retry authority')
     const previous = this.#lanes.get(lane)
-    this.#lanes.set(lane, { kind: 'active' })
+    this.#lanes.set(lane, { kind: 'active', dispatchSequence })
     this.#count++
     if (this.#count === 1) { this.#firstDispatchSequence = dispatchSequence; return }
     this.#emit({

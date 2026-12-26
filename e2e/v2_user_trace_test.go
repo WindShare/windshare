@@ -420,7 +420,7 @@ func validateV5DiagnosticRecord(t *testing.T, record v5TraceRecord) {
 	switch record.Event {
 	case "engine_task_observed":
 		validateV5EngineTaskRecord(t, record)
-	case "lane_adopted", "lane_settlement":
+	case "lane_adopted", "lane_settlement", "content_scheduling", "content_delivery", "content_rescue_withdrawn":
 		if record.Correlation == nil || record.Correlation.ProtocolSessionID == "" ||
 			record.Correlation.LaneID == nil || record.Correlation.LaneEpoch == nil {
 			t.Fatalf("%s lacks protocol session and lane correlation", record.Event)

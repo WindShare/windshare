@@ -294,20 +294,23 @@ export type RelayDeliveryTraceEvent = import('../contracts/relay-delivery-observ
   shareInstanceId?: string
 }>
 
-export type ContentSchedulingTraceEvent = Readonly<{
-  admission?: import('../content/scheduling/receive-window').BlockReceiveAdmission
-  eventName: 'content_scheduling'
+export type ContentDeliveryTraceEvent = Readonly<{
+  eventName: 'content_delivery'
   correlation: ProtocolCorrelation
   dispatchSequence: number
-  fileId: string
-  localBlockIndex: bigint
-  route: 'application-relay' | 'direct' | 'turn'
-  purpose: import('../content/scheduling/exploration').DispatchPurpose
-  deliveryEvidence?: 'unknown' | 'recent' | 'stale'
-  rescueReason?: import('../content/scheduling/exploration').RescueReason
+  usefulBytes: number
   expectedMilliseconds: number
-  pendingBytes: number
-  bytesPerSecond: number
+  elapsedMilliseconds: number
+}>
+
+export type ContentSchedulingTraceEvent = Omit<import('../content/lane-set').BlockSchedulingObservation, 'laneId' | 'laneEpoch'> & Readonly<{
+  eventName: 'content_scheduling'
+  correlation: ProtocolCorrelation
+}>
+
+export type RescueWithdrawalTraceEvent = Omit<import('../content/scheduling/observation').RescueWithdrawal, 'laneId' | 'laneEpoch'> & Readonly<{
+  eventName: 'content_rescue_withdrawn'
+  correlation: ProtocolCorrelation
 }>
 
 export type ContentRetryTraceEvent = import('../content/lane-set').BlockRetryObservation & Readonly<{
@@ -382,6 +385,8 @@ export type ProtocolTraceEvent =
   | LeaseRetirementTraceEvent
   | RequestSchedulingTraceEvent
   | ContentSchedulingTraceEvent
+  | RescueWithdrawalTraceEvent
+  | ContentDeliveryTraceEvent
   | ContentRetryTraceEvent
   | ProtocolOperationTraceEvent
   | LaneTransitionTraceEvent

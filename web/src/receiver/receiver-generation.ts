@@ -88,13 +88,22 @@ export class ReceiverGenerationFactory {
           correlation: { protocolSessionId: core.session.protocolSessionIdentity,
             lane: { id: fact.laneId, epoch: fact.laneEpoch } },
         }),
+        schedulingTraceEnabled: () => options.protocolTrace?.current !== undefined,
         onBlockScheduled: (fact) =>
           traceContentScheduling(fact, core.session.protocolSessionIdentity, options.protocolTrace),
+        onRescueWithdrawn: ({ laneId, laneEpoch, ...fact }) => options.protocolTrace?.current?.({
+          ...fact, eventName: 'content_rescue_withdrawn',
+          correlation: { protocolSessionId: core.session.protocolSessionIdentity, lane: { id: laneId, epoch: laneEpoch } },
+        }),
         onBlockRetry: fact => traceContentRetry(fact, core.session.protocolSessionIdentity, options.protocolTrace),
-        onBlockFetched: (fact) => {
+        onBlockFetched: fact => {
           options.pathActivity.fetched(generationId, fact)
           options.onBlockFetched?.(fact)
         },
+        onBlockDelivered: (fact, timing) => options.protocolTrace?.current?.({
+          eventName: 'content_delivery', dispatchSequence: fact.dispatchSequence, usefulBytes: fact.usefulBytes, ...timing,
+          correlation: { protocolSessionId: core.session.protocolSessionIdentity, lane: { id: fact.laneId, epoch: fact.laneEpoch } },
+        }),
       },
     )
     lanes.requests.add({ id: core.session.initialLaneId, epoch: core.session.keys.initialLaneEpoch, route: 'application-relay' })

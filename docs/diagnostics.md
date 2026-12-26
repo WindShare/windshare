@@ -2,6 +2,14 @@
 
 WindShare provides structured diagnostics across native CLI processes and browser receivers to troubleshoot transfers, connectivity, and protocol errors.
 
+## Receiver scheduling
+
+In CLI and browser traces, match `content_scheduling` to winning `content_delivery` records by `protocol_session_id` and `dispatch_sequence`.
+
+- Compare `admission.ranking_ms` with `expected_ms`. When the [output frontier](performance.md#content-paths) overrides the ranking, `frontier_basis` explains the choice. Only timed comparisons include `frontier_trial_ms`.
+- `admission.waited_ms` covers all queuing. `first_credit_wait` preserves the first decision to wait for a preferred lane despite spare receive credit. Its `after_ms` is the offset from enqueue. The final ranking can differ.
+- For a dispatched rescue or `content_rescue_withdrawn`, follow `primary_dispatch_sequence` to the original request. `rescue_first_blocker` identifies the first obstacle, when present. Routine eligibility polls produce no events.
+
 ## Native Trace (CLI)
 
 Enable trace capture on `wind share` or `wind get`:
@@ -119,7 +127,6 @@ The same controls are available through `window.windshareDiagnostics`:
 
 ### Key Browser Events
 
-- `content_scheduling`: Dispatched block requests, lane selection, standby probes, and throughput metrics (see [performance](performance.md#content-paths)).
 - `operation_recovery`: Operation retry decisions, protocol generation, and available lanes.
 - `connection_recovery`: Attempt, generation, wait reason, delay and per-round relay selection. `relay_eligibility` explains stop rechecks, invalidation and cooldowns between attempts.
 - `interruption_decision` (active) and `checkpoint_decision` (retained) explain stop evidence and original relay coverage. An authenticated sender stop makes relay coverage inapplicable. Follow `task_id` through `settlement` and `cleanup` for the actual result.

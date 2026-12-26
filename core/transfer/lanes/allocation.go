@@ -16,6 +16,8 @@ type pendingAdmission struct {
 	request         Request
 	attempted       map[Identity]struct{}
 	rescueOf        *laneAdmission
+	rescueTrace     *rescueTrace
+	firstCreditWait *creditWait
 	resolved        chan struct{}
 	queuedAt        time.Time
 	sequence        uint64
@@ -91,11 +93,12 @@ func (s *Set) allocatePendingLocked() {
 			changed = changed || pending.done
 		}
 	}
+	pass := s.allocationPassLocked(now)
 	for _, pending := range s.pending {
 		if pending.done || pending.rescueOf != nil {
 			continue
 		}
-		s.allocateOneLocked(pending, now)
+		s.allocateOneLocked(pending, &pass)
 		changed = changed || pending.done
 	}
 	// Active rounds need only their own intent's completion, not every shared
@@ -133,7 +136,34 @@ func comparePending(left, right *pendingAdmission, now time.Time) int {
 	return cmp.Compare(left.sequence, right.sequence)
 }
 
-func (s *Set) allocateOneLocked(pending *pendingAdmission, now time.Time) {
+// The first two frontiers use normal selection. Waiting for receive credit
+// already protects a frontier, so a later file can still try a spare lane.
+type allocationPass struct {
+	now     time.Time
+	active  uint32
+	waiting [priorityCount]bool
+}
+
+func (s *Set) allocationPassLocked(now time.Time) allocationPass {
+	pass := allocationPass{now: now}
+	for _, state := range s.lanes {
+		pass.active += state.inflight
+	}
+	return pass
+}
+
+func (pass allocationPass) canExplore(order WorkOrder) bool {
+	if pass.active == 0 {
+		return false
+	}
+	if order.Distance > 0 {
+		return true
+	}
+	return order.Priority != Preview && (pass.active > 1 || pass.waiting[priorityRank(order.Priority)])
+}
+
+func (s *Set) allocateOneLocked(pending *pendingAdmission, pass *allocationPass) {
+	now := pass.now
 	pending.blocked, pending.probeAt, pending.capacityChanged = CapacityNetwork, time.Time{}, nil
 	remaining := MaxDemandAttempts - len(pending.attempted)
 	ordered, suspended, backedOff := s.eligiblePendingLanesLocked(pending, true)
@@ -159,8 +189,12 @@ func (s *Set) allocateOneLocked(pending *pendingAdmission, now time.Time) {
 		return
 	}
 	s.orderLanesLocked(ordered, blockDemandBytes(pending.request.Demand))
-	candidate, purpose := s.pendingCandidateLocked(pending, ordered, now)
+	choice := s.pendingCandidateLocked(pending, ordered, *pass)
+	candidate, purpose := choice.lane, choice.purpose
 	if candidate == nil {
+		if pending.order.Distance == 0 {
+			pass.waiting[priorityRank(pending.order.Priority)] = true
+		}
 		return
 	}
 	admission, wake, err := s.admitLaneLocked(candidate, pending.request.Demand, pending.request.Claim)
@@ -174,22 +208,33 @@ func (s *Set) allocateOneLocked(pending *pendingAdmission, now time.Time) {
 		return
 	}
 	admission.purpose = purpose
+	if admission.trace != nil {
+		admission.trace.recordChoice(pending, ordered[0].identity, choice.frontier, now)
+	}
 	candidate.sampling.Offered(blockDemandBytes(pending.request.Demand), now)
 	if purpose == lanescheduling.Probe || purpose == lanescheduling.Sample {
 		s.exploration.Acquire(purpose, now)
 	}
 	s.attempts.Add(1)
+	pass.active++
 	pending.selected, pending.done = []*laneAdmission{admission}, true
 }
+
+const (
+	previewRank = iota
+	downloadRank
+	prefetchRank
+	priorityCount
+)
 
 func priorityRank(priority WorkPriority) int {
 	switch priority {
 	case Preview:
-		return 0
+		return previewRank
 	case Prefetch:
-		return 2
+		return prefetchRank
 	default:
-		return 1
+		return downloadRank
 	}
 }
 
@@ -240,10 +285,14 @@ func compareLaneDelivery(left, right *laneState, bytes uint64, now time.Time) in
 	if order := cmp.Compare(left.failures, right.failures); order != 0 {
 		return order
 	}
-	if order := lanescheduling.CompareDelivery(left.receive.EstimateCompletion(bytes, now), right.receive.EstimateCompletion(bytes, now)); order != 0 {
+	leftRank := lanescheduling.EstimateForRanking(left.receive.Load(now), bytes)
+	rightRank := lanescheduling.EstimateForRanking(right.receive.Load(now), bytes)
+	if order := lanescheduling.CompareDelivery(leftRank, rightRank); order != 0 {
 		return order
 	}
-	if order := cmp.Compare(laneCompletionCost(left, bytes, now), laneCompletionCost(right, bytes, now)); order != 0 {
+	leftCost := laneCompletionCost(left, lanescheduling.ConservativeDuration(leftRank))
+	rightCost := laneCompletionCost(right, lanescheduling.ConservativeDuration(rightRank))
+	if order := cmp.Compare(leftCost, rightCost); order != 0 {
 		return order
 	}
 	if order := cmp.Compare(left.inflight, right.inflight); order != 0 {
@@ -252,53 +301,96 @@ func compareLaneDelivery(left, right *laneState, bytes uint64, now time.Time) in
 	return cmp.Compare(left.identity.ID, right.identity.ID)
 }
 
-func (s *Set) pendingCandidateLocked(pending *pendingAdmission, ordered []*laneState, now time.Time) (*laneState, lanescheduling.Purpose) {
-	primary := ordered[0]
-	var active uint32
-	for _, state := range s.lanes {
-		active += state.inflight
+type laneChoice struct {
+	lane     *laneState
+	purpose  lanescheduling.Purpose
+	frontier lanescheduling.FrontierComparison
+}
+
+// A measured queue can finish first even if it has no receive credit yet.
+// Waiting leaves work unassigned so the next credit edge can rerank all lanes.
+func primaryLane(ordered []*laneState, bytes, distance uint64, now time.Time) laneChoice {
+	first := ordered[0]
+	ranked := laneChoice{lane: first, purpose: lanescheduling.Content}
+	if len(ordered) == 1 || distance > 0 {
+		return ranked
 	}
-	// Exploration owns a distinct queued block. Protect a lone interactive
-	// frontier, while allowing independent readers and bounded read-ahead to learn.
-	if primary.receive.Load(now).Evidence == lanescheduling.DeliveryRecent && active > 0 &&
-		(pending.order.Distance > 0 || (pending.order.Priority != Preview && active > 1)) {
-		for _, candidate := range ordered[1:] {
-			if candidate.capacity.kind == capacityReady && candidate.failures == 0 && candidate.receive.Available() && candidate.performance.PendingBytes == 0 &&
-				candidate.sampling.Available(blockDemandBytes(pending.request.Demand), now) && s.exploration.Available(lanescheduling.Sample, now) {
-				return candidate, lanescheduling.Sample
-			}
+	load := first.receive.Load(now)
+	if !load.ExtrapolatesResponse(bytes) {
+		return ranked
+	}
+	for _, lane := range ordered[1:] {
+		if lane.failures != first.failures || lane.capacity.kind != capacityReady {
+			continue
 		}
-		probe := s.probeCandidateLocked(pending, ordered[1:], now)
-		if probe != nil && s.exploration.Available(lanescheduling.Probe, now) {
-			return probe, lanescheduling.Probe
+		stream := lane.receive.Load(now)
+		if stream.Evidence != lanescheduling.DeliveryService && !lane.receive.Available() {
+			continue
+		}
+		comparison := lanescheduling.CompareFrontier(stream, load, bytes)
+		if comparison.PreferCurrent(laneCostFactor(lane), laneCostFactor(first)) {
+			return laneChoice{lane: lane, purpose: lanescheduling.Content, frontier: comparison}
 		}
 	}
-	if primary.receive.Available() {
-		return primary, lanescheduling.Content
+	return ranked
+}
+
+func (s *Set) pendingCandidateLocked(pending *pendingAdmission, ordered []*laneState, pass allocationPass) laneChoice {
+	now := pass.now
+	bytes := blockDemandBytes(pending.request.Demand)
+	primary := primaryLane(ordered, bytes, pending.order.Distance, now)
+	if pass.canExplore(pending.order) {
+		if candidate, purpose := s.exploratoryLaneLocked(pending, ordered, primary.lane, now); candidate != nil {
+			return laneChoice{lane: candidate, purpose: purpose}
+		}
+	}
+	if primary.lane.receive.Available() {
+		return primary
+	}
+	if pending.order.Distance == 0 {
+		if pending.firstCreditWait == nil && len(ordered) > 1 && s.diagnostics.Enabled() {
+			pending.observeCreditWait(ordered, primary, now)
+		}
+		return laneChoice{}
 	}
 	var aggregateRate float64
 	for _, lane := range ordered {
 		load := lane.receive.Load(now)
-		if load.Evidence == lanescheduling.DeliveryRecent {
+		if load.Evidence == lanescheduling.DeliveryService {
 			aggregateRate += load.BytesPerSecond
 		}
 	}
-	bytes := blockDemandBytes(pending.request.Demand)
 	for _, lane := range ordered[1:] {
 		if lane.receive.Available() && lanescheduling.FitsReadAhead(lane.receive.EstimateCompletion(bytes, now), bytes, pending.order.Distance, aggregateRate) {
-			return lane, lanescheduling.Content
+			return laneChoice{lane: lane, purpose: lanescheduling.Content}
 		}
 	}
-	return nil, lanescheduling.Content
+	return laneChoice{}
 }
 
-func (s *Set) probeCandidateLocked(pending *pendingAdmission, ordered []*laneState, now time.Time) *laneState {
+func (s *Set) exploratoryLaneLocked(pending *pendingAdmission, ordered []*laneState, primary *laneState, now time.Time) (*laneState, lanescheduling.Purpose) {
+	load := primary.receive.Load(now)
+	evidence := load.Evidence
+	if evidence == lanescheduling.DeliveryUnknown || evidence.Stale() {
+		return nil, lanescheduling.Probe
+	}
+	bytes := blockDemandBytes(pending.request.Demand)
 	var probe *laneState
 	for _, other := range ordered {
-		if other.capacity.kind != capacityReady || other.failures != 0 || !other.receive.Available() || other.performance.PendingBytes != 0 {
+		if other == primary || other.capacity.kind != capacityReady || other.failures != 0 || !other.receive.Available() || other.performance.PendingBytes != 0 {
 			continue
 		}
-		due := maxTime(s.exploration.NextProbe(), other.performance.LastAttempt.Add(lanescheduling.ProbeInterval))
+		if pending.order.Distance == 0 {
+			comparison := lanescheduling.CompareFrontier(load, other.receive.Load(now), bytes)
+			if comparison.BlocksProbe(primary.receive.Available(), laneCostFactor(primary), laneCostFactor(other)) {
+				continue
+			}
+		}
+		if other.sampling.Available(bytes, now) && s.exploration.Available(lanescheduling.Sample, now) {
+			return other, lanescheduling.Sample
+		}
+		laneDue := other.receive.ProbeAfter(other.performance.LastAttempt, evidence, pending.order.Distance, bytes, now)
+		due := maxTime(s.exploration.NextProbe(), laneDue)
 		if now.Before(due) {
 			if pending.probeAt.IsZero() || due.Before(pending.probeAt) {
 				pending.probeAt = due
@@ -309,7 +401,10 @@ func (s *Set) probeCandidateLocked(pending *pendingAdmission, ordered []*laneSta
 			probe = other
 		}
 	}
-	return probe
+	if probe != nil && s.exploration.Available(lanescheduling.Probe, now) {
+		return probe, lanescheduling.Probe
+	}
+	return nil, lanescheduling.Probe
 }
 
 func maxTime(left, right time.Time) time.Time {

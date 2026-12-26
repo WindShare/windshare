@@ -58,8 +58,7 @@ func TestCensoredAndCancelledSamples(t *testing.T) {
 func TestIndependentExplorationBudgets(t *testing.T) {
 	now := time.Unix(100, 0)
 	var e Exploration
-	var p Performance
-	if !ProbeDue(&p, now) || !e.Acquire(Probe, now) || e.Acquire(Probe, now) {
+	if !e.Acquire(Probe, now) || e.Acquire(Probe, now) {
 		t.Fatal("probe admission")
 	}
 	if !e.Acquire(Rescue, now) || e.Acquire(Rescue, now) {
@@ -74,13 +73,50 @@ func TestIndependentExplorationBudgets(t *testing.T) {
 		t.Fatal("probe did not recover")
 	}
 	e.Release(Probe)
-	p.Begin(now, 100)
-	if ProbeDue(&p, now.Add(ProbeInterval)) {
-		t.Fatal("busy lane probed")
+}
+
+func TestProbeCooldownAfterSettlement(t *testing.T) {
+	const block = 1024
+	start := time.Unix(100, 0)
+	now := start.Add(time.Millisecond)
+	for _, tc := range []struct {
+		outcome  SamplingOutcome
+		received uint64
+		cooling  bool
+	}{
+		{SampleSuperseded, 0, false},
+		{SampleSuperseded, 1, true},
+		{SampleSuperseded, block, true},
+		{SampleCompleted, 0, true},
+		{SampleFailed, 0, true},
+		{SampleCancelled, 0, true},
+	} {
+		var window ReceiveWindow
+		permit := window.TryReserve(block, start)
+		permit.Receive(tc.received, now)
+		permit.Settle(tc.outcome, now)
+		if due := window.ProbeAfter(start, DeliveryService, 2, block, now); now.Before(due) != tc.cooling {
+			t.Errorf("%s after %d bytes: probe due %v", tc.outcome, tc.received, due)
+		}
+		if !window.ProbeAfter(start, DeliveryService, 1, block, now).Equal(start.Add(ProbeInterval)) ||
+			!window.ProbeAfter(start, DeliveryResponse, 2, block, now).Equal(start.Add(ProbeInterval)) {
+			t.Error("a protected block or unmeasured primary bypassed the lane cooldown")
+		}
 	}
-	p.Complete(now, 100, true)
-	if ProbeDue(&p, now.Add(time.Second)) || !ProbeDue(&p, now.Add(ProbeInterval)) {
-		t.Fatal("sample aging")
+}
+
+func TestProbeCooldownKeepsLatestChargeAcrossOverlappingAttempts(t *testing.T) {
+	var window ReceiveWindow
+	start := time.Unix(100, 0)
+	older := window.TryReserve(1024, start)
+	older.Receive(1024, start.Add(time.Millisecond))
+	newer := start.Add(2 * time.Millisecond)
+	window.TryReserve(1024, newer).Settle(SampleCancelled, newer)
+	older.Settle(SampleCompleted, newer)
+	last := newer.Add(time.Millisecond)
+	window.TryReserve(1024, last).Settle(SampleSuperseded, last)
+	if due := window.ProbeAfter(last, DeliveryService, 2, 1024, last); !due.Equal(newer.Add(ProbeInterval)) {
+		t.Fatalf("out-of-order settlement or supersession moved the cooldown to %v", due)
 	}
 }
 

@@ -32,24 +32,24 @@ func TestSamplingOpportunityPreservesFrontierAndGeneration(t *testing.T) {
 	pending := &pendingAdmission{request: Request{Demand: demand}, order: WorkOrder{Distance: 1}}
 	ordered := []*laneState{fast, slow}
 	set.SampleLane(Identity{ID: 2, Epoch: 0})
-	if lane, _ := set.pendingCandidateLocked(pending, ordered, now); lane != nil {
+	if set.pendingCandidateLocked(pending, ordered, set.allocationPassLocked(now)).lane != nil {
 		t.Fatal("stale grant admitted sampling")
 	}
 	set.SampleLane(slow.identity)
-	if lane, purpose := set.pendingCandidateLocked(pending, ordered, now); lane != slow || purpose != lanescheduling.Sample {
+	if choice := set.pendingCandidateLocked(pending, ordered, set.allocationPassLocked(now)); choice.lane != slow || choice.purpose != lanescheduling.Sample {
 		t.Fatal("sampling waited for periodic probe")
 	}
 	pending.order = WorkOrder{Priority: Preview}
-	if lane, _ := set.pendingCandidateLocked(pending, ordered, now); lane != nil {
+	if set.pendingCandidateLocked(pending, ordered, set.allocationPassLocked(now)).lane != nil {
 		t.Fatal("sample stole the preview frontier")
 	}
 	pending.order = WorkOrder{}
-	if lane, _ := set.pendingCandidateLocked(pending, ordered, now); lane != nil {
+	if set.pendingCandidateLocked(pending, ordered, set.allocationPassLocked(now)).lane != nil {
 		t.Fatal("sample stole the only output frontier")
 	}
 	pending.order.Distance = 1
 	set.StopSampling(slow.identity)
-	if lane, _ := set.pendingCandidateLocked(pending, ordered, now); lane != nil {
+	if set.pendingCandidateLocked(pending, ordered, set.allocationPassLocked(now)).lane != nil {
 		t.Fatal("sampling survived withdrawal")
 	}
 	if err := set.Add(Identity{ID: 2, Epoch: 2}, RouteDirect, source); err != nil {

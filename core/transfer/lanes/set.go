@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/observationstream"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -33,6 +34,8 @@ type laneState struct {
 }
 
 type Set struct {
+	diagnostics        diagnostics.Sink
+	dispatchSequence   uint64
 	remaining          map[*remainingObserver]struct{}
 	outputBytes        uint64
 	contentRoutePolicy ContentRoutePolicy
@@ -92,6 +95,7 @@ func New(config Config) (*Set, error) {
 	}
 	lifecycle, stop := context.WithCancel(context.Background())
 	return &Set{
+		diagnostics:        config.Diagnostics,
 		contentRoutePolicy: config.ContentRoutePolicy,
 		sessionID:          config.ProtocolSessionID, now: config.Now, after: config.After,
 		lifecycle: lifecycle, stop: stop, lanes: make(map[uint32]*laneState),
