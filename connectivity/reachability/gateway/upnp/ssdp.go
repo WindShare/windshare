@@ -362,10 +362,11 @@ func readLocation(conn ssdpSocket, buffer []byte, gateway netip.Addr) (location,
 	if strings.TrimSpace(location) == "" {
 		return "", "", nil
 	}
-	if !validControlURL(location, gateway) {
+	parsed, ok := parseControlURL(location, gateway)
+	if !ok {
 		return "", location, nil
 	}
-	return location, "", nil
+	return parsed.String(), "", nil
 }
 
 func (route upnpRoute) description(ctx context.Context, location string, do HTTPDo) (resolvedDescription, error) {

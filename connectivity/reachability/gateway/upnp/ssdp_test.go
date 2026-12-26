@@ -163,6 +163,31 @@ func TestSSDPRetransmissionAndLocationTrust(t *testing.T) {
 	})
 }
 
+func TestSSDPEquivalentIPv6LocationsShareOneFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const router = "[fe80::1%7]:1900"
+		const location = "http://[fe80::1]:5000/root.xml?device=1"
+		socket := &ssdpFixture{
+			target: netip.MustParseAddrPort("[ff02::c%7]:1900"),
+			replies: []ssdpReply{
+				{source: router, location: "http://[fe80::1%257]:5000/root.xml?device=1"},
+				{source: router, location: location},
+			},
+		}
+		var gets atomic.Int32
+		err := searchSSDP(t.Context(), socket, firewallRoute(), func(req *http.Request) (*http.Response, error) {
+			gets.Add(1)
+			if req.URL.String() != location {
+				t.Errorf("unexpected GET %s", req.URL)
+			}
+			return ssdpDescription(), nil
+		}, func([]serviceCandidate) bool { return false }, nil)
+		if !errors.Is(err, errDiscoveryEmpty) || gets.Load() != 1 {
+			t.Fatalf("discovery = %v, GETs = %d", err, gets.Load())
+		}
+	})
+}
+
 func TestSSDPDescriptionRecoveryOnLoopback(t *testing.T) {
 	var missing atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

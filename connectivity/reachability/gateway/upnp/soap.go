@@ -149,10 +149,16 @@ func gatewayControlURL(parsed *url.URL, gateway netip.Addr) (*url.URL, bool) {
 		parsed.Host = strings.TrimSuffix(parsed.Host, ":")
 	}
 	if gateway.Is6() && gateway.IsLinkLocalUnicast() {
-		// LOCATION and controlURL normally omit the receiver's interface.
-		// A supplied zone must never select a different egress.
-		if gateway.Zone() == "" || (host.Zone() != "" && host.Zone() != gateway.Zone()) || host.WithZone("") != gateway.WithZone("") {
+		if gateway.Zone() == "" || host.WithZone("") != gateway.WithZone("") {
 			return nil, false
+		}
+		if zone := host.Zone(); zone != "" {
+			if zone != gateway.Zone() {
+				return nil, false
+			}
+			// The pinned dial already carries the interface. Match HTTP's
+			// zone-free Host so the same endpoint cannot become its own fallback.
+			parsed.Host = strings.Replace(parsed.Host, "%"+zone, "", 1)
 		}
 		return parsed, true
 	}

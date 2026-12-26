@@ -156,8 +156,7 @@ func TestURLBaseDoesNotReplayFailedWritesOrDeniedProbes(t *testing.T) {
 func TestCachedIPv6ProbeRecoversOnRediscovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		route := firewallRoute()
-		const location = "http://[fe80::1]:1900/igd.xml"
-		body := "<root><URLBase>http://[fe80::1]:5431/</URLBase>" + serviceXML(WANIPv6Firewall, "pin") + "</root>"
+		body := "<root><URLBase>http://[fe80::1%257]:5431/</URLBase>" + serviceXML(WANIPv6Firewall, "pin") + "</root>"
 		var probes []string
 		var stale atomic.Bool
 		auto := firewallAuto(route, func(req *http.Request) (*http.Response, error) {
@@ -173,11 +172,17 @@ func TestCachedIPv6ProbeRecoversOnRediscovery(t *testing.T) {
 			return successfulMapping(req), nil
 		})
 		auto.discover = func(_ context.Context, key upnpRoute, publish publishServices) error {
-			doc, err := key.resolveDescription(strings.NewReader(body), location)
-			if err == nil {
-				publish(doc.services)
+			// Only the second description offers a distinct endpoint after the cached 404.
+			for _, location := range []string{"http://[fe80::1]:5431/igd.xml", "http://[fe80::1]:1900/igd.xml"} {
+				doc, err := key.resolveDescription(strings.NewReader(body), location)
+				if err != nil {
+					return err
+				}
+				if publish(doc.services) {
+					break
+				}
 			}
-			return err
+			return nil
 		}
 		req := request()
 		req.Endpoint.Local = netip.MustParseAddrPort("[2001:4860::1]:4100")

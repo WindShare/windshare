@@ -56,7 +56,7 @@ func TestDescriptionIPv6Base(t *testing.T) {
 	const fallback = "http://[fe80::1]:1900/pinhole"
 	for _, tc := range []struct{ host, primary, alternate string }{
 		{"[fe80::1]", "http://[fe80::1]:5431/upnp/pinhole", fallback},
-		{"[fe80::1%257]", "http://[fe80::1%257]:5431/upnp/pinhole", fallback},
+		{"[fe80::1%257]", "http://[fe80::1]:5431/upnp/pinhole", fallback},
 		{"[fe80::1%2512]", fallback, ""},
 	} {
 		body := "<root><URLBase>http://" + tc.host + ":5431/upnp/</URLBase>" + serviceXML(WANIPv6Firewall, "pinhole") + "</root>"
