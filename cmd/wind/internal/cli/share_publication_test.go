@@ -57,6 +57,7 @@ func TestPublishedLinksPreserveCapabilityAndResolveRelays(t *testing.T) {
 		{"same origin", []string{"wss://windshare.example"}, []string{"https://windshare.example"}, false},
 		{"other origin", []string{"https://relay-a.example"}, []string{"https://relay-a.example"}, true},
 		{"multiple relays", []string{"https://windshare.example", "https://relay-b.example"}, []string{"https://windshare.example", "https://relay-b.example"}, true},
+		{"origin last", []string{"https://relay-b.example", "wss://windshare.example"}, []string{"https://relay-b.example", "https://windshare.example"}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			capability := testShareCapability(t)

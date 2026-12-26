@@ -53,8 +53,8 @@ fragment = base64url(suite 0x02 || readSecret[16] || pkHash[16])
 - `pkHash` hashes the sender's Ed25519 public key; `shareId` is derived from `pkHash` and names the relay route.
 - `readSecret` is the only secret. The descriptor key and session admission key are derived from it per purpose.
 - Use up to eight `r=<relay-base>` or `n=<node-alias>` hints. A bare host implies HTTPS. With no hints, the link's origin is the sole relay.
-- `r=.` selects the link's origin at that position in the relay list, as in `?r=.&r=relay.example`. Keep relay paths and queries explicit.
-- When sending the key separately, encode a trailing query period as `%2E` so autolinkers keep it.
+- `r=-` selects the link's origin in place, as in `?r=-&r=relay.example`. Keep relay paths and queries explicit.
+- To change frontends, re-encode the parsed link with its original relay addresses and aliases. Editing the hostname alone changes the origin relay.
 - Browsers omit the fragment from HTTP requests.
 
 ## Content model

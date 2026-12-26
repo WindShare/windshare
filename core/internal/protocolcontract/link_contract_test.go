@@ -64,7 +64,7 @@ func copiedCapabilityLinkCases(t *testing.T, f *fixture) []any {
 		{"c0-control-boundaries", "\x00" + full + "\x1f"},
 		{"wrapped-route", bare[:len(bare)-4] + "\r\n" + bare[len(bare)-4:] + "#" + key},
 		{"wrapped-key", bare + "#" + key[:22] + "\n" + key[22:]},
-		{"origin-with-alias", bare + "?n=jp1&r=%2E#" + key},
+		{"origin-with-alias", bare + "?n=jp1&r=-#" + key},
 		{"single-dot-segment", bare + "/.#" + key},
 		{"encoded-single-dot-segment", bare + "/%2E/#" + key},
 		{"double-dot-segment", bare + "/x/.%2e#" + key},

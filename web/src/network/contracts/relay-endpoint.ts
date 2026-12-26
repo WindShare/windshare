@@ -239,6 +239,9 @@ export async function canonicalRelayEndpoint(
   })
 }
 
+/** Includes the original admission query. Keep this address out of diagnostics. */
+export function canonicalRelayDialEndpoint(raw: string): string { return canonicalAddress(raw).dial }
+
 export function canonicalRelayIdentity(raw: string): string { return canonicalAddress(raw).identity }
 
 /**

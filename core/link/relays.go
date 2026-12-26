@@ -10,9 +10,11 @@ import (
 )
 
 const (
-	relayParam        = "r"
-	nodeParam         = "n"
-	originRelayHint   = "."
+	relayParam = "r"
+	nodeParam  = "n"
+	// A lone hyphen cannot be a DNS label and survives both query serialization
+	// and autolinkers that trim a final period after the key has been removed.
+	originRelayHint   = "-"
 	MaximumRelayHints = 8
 )
 
@@ -63,6 +65,11 @@ func relayHints(page *url.URL, capability Link) (url.Values, error) {
 	}
 	pageOrigin := urlOrigin(page)
 	for _, relay := range capability.Relays {
+		// Link stores resolved bases. Accepting a wire marker here would silently
+		// retarget the same selection when publishing an alternate frontend.
+		if relay == originRelayHint {
+			return nil, ErrMalformedLink
+		}
 		hint := encodeRelayHint(relay, pageOrigin)
 		if hint == originRelayHint && len(capability.Relays) == 1 && len(capability.NodeAliases) == 0 {
 			continue

@@ -45,6 +45,41 @@ describe('capability input identity', () => {
     expect(await capabilityInputFingerprint(key.encoded, pageUrl)).not.toBe(fingerprint)
   })
 
+  it('reuses the same relay routes across frontends, key removal and trace cleanup', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(1), new Uint8Array(16).fill(2))
+    const portal = 'https://backup.invalid/'
+    const original = new URL(`https://share.invalid/${key.shareId}?n=jp1&r=other.invalid&r=-&trace=1#${key.encoded}`)
+    const fingerprint = await capabilityInputFingerprint(original.href, portal)
+    expect(fingerprint).toBeDefined()
+    expect((await capabilityFromInput(original.href, portal)).relays).toEqual(['https://other.invalid', 'https://share.invalid'])
+
+    original.hash = ''
+    original.searchParams.delete('trace')
+    expect(await capabilityInputFingerprint(key.encoded, original.href)).toBe(fingerprint)
+    for (const relay of ['share.invalid', 'SHARE.invalid:443', 'wss://share.invalid/']) {
+      const alternate = `${portal}${key.shareId}?n=jp1&r=other.invalid&r=${encodeURIComponent(relay)}#${key.encoded}`
+      expect(await capabilityInputFingerprint(alternate, portal)).toBe(fingerprint)
+    }
+  })
+
+  it('keeps admission query bytes, relay priority, service paths and aliases distinct', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(1), new Uint8Array(16).fill(2))
+    const fingerprint = (query: string) => capabilityInputFingerprint(key.encoded, `https://share.invalid/?${query}`)
+    const relay = encodeURIComponent('https://relay.invalid?token=A%2B')
+    const expected = await fingerprint(`n=jp1&r=-&r=${relay}`)
+    expect(expected).toBeDefined()
+    for (const different of [
+      `n=jp1&r=-&r=${encodeURIComponent('https://relay.invalid?token=A+')}`,
+      `n=jp1&r=${relay}&r=-`,
+      `n=jp1&r=share.invalid/app&r=${relay}`,
+      `n=sg1&r=-&r=${relay}`,
+    ]) {
+      const actual = await fingerprint(different)
+      expect(actual).toBeDefined()
+      expect(actual).not.toBe(expected)
+    }
+  })
+
   it('preserves explicit relay selection and rejects an empty hint instead of defaulting', async () => {
     const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(1), new Uint8Array(16).fill(2))
     const pageUrl = 'https://portal.invalid/'

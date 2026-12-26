@@ -17,7 +17,7 @@ func TestAliasHintsRemainUnresolvedAndPreserveExplicitOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	address, _ := url.Parse(full)
-	if got := address.Query().Get("r"); got != "." {
+	if got := address.Query().Get("r"); got != "-" {
 		t.Fatalf("expected an explicit origin hint alongside aliases, got %q", got)
 	}
 	parsed, err := link.Parse(full)

@@ -108,13 +108,13 @@ func TestOriginHintPreservesRelayOrderAndSelection(t *testing.T) {
 		{
 			"first", "https://SHARE.example:443/app",
 			[]string{"wss://share.example/", "https://other.example"},
-			[]string{".", "other.example"},
+			[]string{"-", "other.example"},
 			[]string{"https://share.example", "https://other.example"},
 		},
 		{
 			"last", "http://localhost:8484/app",
 			[]string{"https://other.example", "ws://localhost:8484"},
-			[]string{"other.example", "."},
+			[]string{"other.example", "-"},
 			[]string{"https://other.example", "http://localhost:8484"},
 		},
 		{
@@ -148,7 +148,7 @@ func TestOriginHintPreservesRelayOrderAndSelection(t *testing.T) {
 	}
 }
 
-func TestSplitLinksProtectTerminalOriginHint(t *testing.T) {
+func TestTerminalOriginHintSurvivesKeyRemovalAndFrontendChange(t *testing.T) {
 	const front = "https://share.example"
 	for _, test := range []struct {
 		name    string
@@ -156,8 +156,8 @@ func TestSplitLinksProtectTerminalOriginHint(t *testing.T) {
 		aliases []string
 		query   string
 	}{
-		{"after remote", []string{"https://other.example", front}, nil, "r=other.example&r=."},
-		{"with alias", []string{front}, []string{"jp1"}, "n=jp1&r=."},
+		{"after remote", []string{"https://other.example", front}, nil, "r=other.example&r=-"},
+		{"with alias", []string{front}, []string{"jp1"}, "n=jp1&r=-"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			capability := newLink(test.relays...)
@@ -166,15 +166,12 @@ func TestSplitLinksProtectTerminalOriginHint(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.SplitN(full, "#", 2)[0]; got != front+"/"+testShareID+"?"+test.query {
-				t.Fatalf("full link lost compact hints: %s", got)
-			}
 			bare, key, err := capability.SplitURL(front)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.HasSuffix(bare, "r=%2E") {
-				t.Fatalf("bare link must survive autolinking: %s", bare)
+			if bare != front+"/"+testShareID+"?"+test.query || full != bare+"#"+key {
+				t.Fatalf("removing the fragment must produce the exact bare link: %s", bare)
 			}
 			splitBare, splitKey, err := link.Split(full)
 			if err != nil || splitBare != bare || splitKey != key {
@@ -184,7 +181,31 @@ func TestSplitLinksProtectTerminalOriginHint(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(merged, capability) {
 				t.Fatalf("merged relays=%v aliases=%v error=%v", merged.Relays, merged.NodeAliases, err)
 			}
+			alternate, err := merged.URL("https://backup.example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := link.Parse(alternate)
+			if err != nil || !reflect.DeepEqual(reopened, capability) {
+				t.Fatalf("alternate frontend changed relays=%v aliases=%v error=%v", reopened.Relays, reopened.NodeAliases, err)
+			}
 		})
+	}
+}
+
+func TestOriginMarkerIsNotAResolvedRelay(t *testing.T) {
+	if _, err := newLink("-").URL("https://share.example"); !errors.Is(err, link.ErrMalformedLink) {
+		t.Fatalf("unresolved marker accepted as a sender endpoint: %v", err)
+	}
+}
+
+func TestImplicitOriginInheritsOnlyFrontendPath(t *testing.T) {
+	const front = "https://share.example"
+	for _, suffix := range []string{"?", "?r=other.example#unused"} {
+		bare, _, err := newLink(front).SplitURL(front + "/app" + suffix)
+		if err != nil || bare != front+"/app/"+testShareID {
+			t.Fatalf("frontend suffix %q leaked into bare link %q, error=%v", suffix, bare, err)
+		}
 	}
 }
 

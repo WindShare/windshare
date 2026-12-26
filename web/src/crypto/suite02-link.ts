@@ -24,7 +24,7 @@ export {
 }
 
 const TEXT_ENCODER = new TextEncoder()
-const ORIGIN_RELAY_HINT = '.'
+const ORIGIN_RELAY_HINT = '-'
 const MAX_RELAY_HINTS = 8
 const SENDER_KEY_DOMAIN = TEXT_ENCODER.encode('windshare/v2 sender-key\0')
 const SHARE_ID_DOMAIN = TEXT_ENCODER.encode('windshare/v2 share-id\0')

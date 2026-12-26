@@ -6,6 +6,7 @@ import {
   parseSuite02CapabilityLink,
   type Suite02CapabilityLink,
 } from '../../crypto/suite02-link'
+import { canonicalRelayDialEndpoint } from '../../network/contracts/relay-endpoint'
 
 const TEXT_ENCODER = new TextEncoder()
 
@@ -32,8 +33,11 @@ export async function capabilityInputFingerprint(input: string, pageUrl: string)
   let encoded: Uint8Array<ArrayBuffer> | undefined
   try {
     capability = await capabilityFromInput(input, pageUrl)
+    // Alternate frontends can spell the same relay as an origin or an explicit
+    // WebSocket URL. Changing admission credentials must still start a new join.
+    const endpoints = capability.relays.map(canonicalRelayDialEndpoint)
     encoded = TEXT_ENCODER.encode(JSON.stringify([
-      capability.suite, encodeBase64Url(capability.readSecret), encodeBase64Url(capability.pkHash), capability.relays, capability.nodeAliases,
+      capability.suite, encodeBase64Url(capability.readSecret), encodeBase64Url(capability.pkHash), endpoints, capability.nodeAliases,
     ]))
     return encodeBase64Url(await sha256(encoded))
   } catch {

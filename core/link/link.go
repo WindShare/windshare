@@ -120,25 +120,31 @@ func NewReadSecret(rng io.Reader) ([]byte, error) {
 // URL constructs the capability URL with the suite-specific fragment payload.
 // base 为前端基址(前端域是部署期配置,§6.3);fragment 由浏览器语义保证不发往服务器。
 func (l Link) URL(base string) (string, error) {
-	u, err := l.bareURL(base)
+	bare, key, err := l.SplitURL(base)
 	if err != nil {
 		return "", err
 	}
-	frag, err := l.KeyString()
-	if err != nil {
-		return "", err
-	}
-	u.Fragment = frag
-	return u.String(), nil
+	// KeyString is unpadded base64url, so it needs no fragment escaping.
+	return bare + "#" + key, nil
 }
 
 // SplitURL 输出「裸链接 + 密钥串」两段(分离密钥,§6.10):由工具代剪,
 // 杜绝用户手工截断出错;两段经不同渠道分发,密钥不落单渠道。
 func (l Link) SplitURL(base string) (bare, key string, err error) {
-	u, err := l.bareURL(base)
+	if err := validateIdentityForSuite(l); err != nil {
+		return "", "", err
+	}
+	u, _, err := parseAbsoluteURL(base)
 	if err != nil {
 		return "", "", err
 	}
+	u = u.JoinPath(l.ShareID)
+	query, err := relayHints(u, l)
+	if err != nil {
+		return "", "", err
+	}
+	// The frontend supplies only the origin and path prefix.
+	u.RawQuery, u.ForceQuery = query.Encode(), false
 	return l.separateKey(u)
 }
 
@@ -158,26 +164,6 @@ func (l Link) KeyString() (string, error) {
 	buf = append(buf, l.ReadSecret...)
 	buf = append(buf, l.PKHash...)
 	return base64.RawURLEncoding.EncodeToString(buf), nil
-}
-
-func (l Link) bareURL(base string) (*url.URL, error) {
-	if err := validateIdentityForSuite(l); err != nil {
-		return nil, err
-	}
-	u, _, err := parseAbsoluteURL(base)
-	if err != nil {
-		return nil, err
-	}
-	u = u.JoinPath(l.ShareID)
-	// 查询与 fragment 由链接语义独占,base 携带的一律丢弃。
-	u.RawQuery = ""
-	query, err := relayHints(u, l)
-	if err != nil {
-		return nil, err
-	}
-	u.RawQuery = query.Encode()
-	u.Fragment, u.RawFragment = "", ""
-	return u, nil
 }
 
 // Parse 解析完整能力链接。fragment 缺失返回 ErrMissingFragment,接收侧据此
@@ -220,11 +206,6 @@ func (l Link) separateKey(u *url.URL) (bare, key string, err error) {
 		return "", "", err
 	}
 	u.Fragment, u.RawFragment = "", ""
-	// Autolinkers treat a final period as punctuation, turning r=. into an
-	// empty hint. Escape only that byte to preserve the rest of a copied query.
-	if prefix, ok := strings.CutSuffix(u.RawQuery, "."); ok {
-		u.RawQuery = prefix + "%2E"
-	}
 	return u.String(), key, nil
 }
 

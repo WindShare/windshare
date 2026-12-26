@@ -1,10 +1,10 @@
 // Package link constructs and parses sender-authenticated capability URLs:
 //
-//	https://<frontend>/<shareId>[?r=<relay-base>]#<base64url(suite||readSecret||pkHash)>
+//	https://<frontend>/<shareId>[?<relay-hints>]#<base64url(suite||readSecret||pkHash)>
 //
-// An omitted relay hint selects the link's origin. A single equivalent relay at
-// that origin's root is omitted when constructing links; explicit hints preserve
-// their order. The fragment never travels in HTTP requests. Split and Merge
+// Without r or n hints, the link's origin is the sole relay. In an explicit
+// list, r=- selects that origin in place. Directory aliases (n) are resolved
+// by the application. The fragment never travels in HTTP requests. Split and Merge
 // support delivering the link and key separately. Parsing follows the browser
 // receiver in boundary trimming, removal of inner tabs and newlines, dot-segment
 // resolution before taking the route, and reading the fragment verbatim. Each
