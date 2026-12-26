@@ -178,8 +178,9 @@ func TestRecoveryRespectsReservationsClaimsAndListenerIdentity(t *testing.T) {
 	}
 	release()
 	_ = activate(reserve()).Close()
+	udpFailures, _ := lease.BindFailures()
 	if len(mux.GetListenAddresses()) != 2 || !slices.Equal(lease.Endpoints()[1:], oldUDP) ||
-		!slices.Equal(lease.PrimaryAddresses(), plan.Primary) || len(lease.UDPBindFailures()) != 0 {
+		!slices.Equal(lease.PrimaryAddresses(), plan.Primary) || len(udpFailures) != 0 {
 		t.Fatalf("recovery lost order or warm ports: %v", lease.Endpoints())
 	}
 	if err := lease.PrepareTCP(); err != nil {

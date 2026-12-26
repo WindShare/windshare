@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"slices"
 
 	"github.com/pion/ice/v4"
 )
@@ -15,9 +14,13 @@ var (
 	_ ice.AllConnsGetter = (*TCPMux)(nil)
 )
 
+// Key by the requested IP, since a listener can rewrite a numeric IPv6 zone.
+type tcpBinding struct {
+	endpoint tcpEndpoint
+	err      error
+}
+
 type tcpEndpoint struct {
-	// A listener can report an interface name for a numeric IPv6 zone.
-	source  netip.Addr
 	address netip.AddrPort
 	mux     *passiveTCPMux
 }
@@ -73,10 +76,8 @@ func (entry *pathSockets) tcpCount() int {
 }
 func (entry *pathSockets) close() error { return errors.Join(entry.mux.Close(), entry.tcp.Close()) }
 
-// PrepareTCP allocates passive listeners within the active UDP address set.
-// Listeners draw from an independent TCP capacity pool so they can never starve
-// mandatory UDP paths; optional paths additionally leave room for one essential
-// path's TCP listeners.
+// PrepareTCP returns nil whenever ICE can use at least one listener.
+// BindFailures retains diagnostics from individual addresses.
 func (l *Lease) PrepareTCP() error {
 	if l == nil {
 		return ErrInvalid
@@ -87,41 +88,74 @@ func (l *Lease) PrepareTCP() error {
 	if err := l.unavailableLocked(); err != nil {
 		return err
 	}
-	if l.entry.owner != iceUnclaimed {
+	entry := l.entry
+	if entry.owner != iceUnclaimed {
 		return ErrActive
 	}
-	if l.entry.tcp != nil {
-		a.recoverTCPLocked(l.entry)
+	if entry.tcpCount() == len(entry.mux.endpoints) {
 		return nil
 	}
-	plan := l.entry.bound
-	free := a.config.TCPCapacity - a.tcpCount
-	if l.entry.optional {
-		free -= max(plan.admissionCost(), a.essentialReserveLocked())
-	} else if plan.HostOnly.IsValid() && free > plan.admissionCost() {
-		free = max(plan.admissionCost(), free-a.essentialReserveLocked())
-	}
-	if free < plan.admissionCost() {
+	plan := entry.bound
+	free, spare := a.tcpBudgetLocked(entry, len(plan.Primary))
+	if entry.tcp == nil && free < plan.admissionCost() {
 		return a.tcpCapacityLocked(plan.admissionCost())
 	}
-	// TCP must stay within the published UDP address set. Retain healthy
-	// listeners when the extra host candidate cannot bind.
-	allocated := &TCPMux{}
-	for i, address := range plan.within(free) {
-		endpoint, err := a.listenTCP(address)
-		if err != nil {
-			if i >= plan.admissionCost() {
-				slog.Debug("host_only_bind_skipped", "generation", l.GenerationID(), "path", l.PathID(), "network", "tcp", "error", err)
-				continue
-			}
-			_ = allocated.Close()
-			return err
-		}
-		allocated.endpoints = append(allocated.endpoints, endpoint)
+	if free <= 0 {
+		return nil
 	}
-	l.entry.tcp = allocated
-	a.tcpCount += len(allocated.endpoints)
+	if entry.tcpBindings == nil {
+		entry.tcpBindings = make(map[netip.Addr]tcpBinding, len(entry.mux.endpoints))
+	}
+	addresses := plan.addresses()
+	added := 0
+	var causes []error
+	for _, ip := range addresses {
+		if added == free {
+			break
+		}
+		if entry.tcpBindings[ip].endpoint.mux != nil || (ip == plan.HostOnly && !spare) {
+			continue
+		}
+		endpoint, err := a.listenTCP(ip)
+		entry.tcpBindings[ip] = tcpBinding{endpoint: endpoint, err: err}
+		if err != nil {
+			slog.Debug("tcp_bind_skipped", "generation", entry.key.generation, "path", entry.key.path,
+				"source", ip, "host_only", ip == plan.HostOnly, "error", err)
+			causes = append(causes, err)
+			continue
+		}
+		added++
+	}
+	if added > 0 {
+		// Republish membership in request order without touching old ICE
+		// snapshots or the physical listeners behind gateway mappings.
+		next := &TCPMux{endpoints: make([]tcpEndpoint, 0, entry.tcpCount()+added)}
+		for _, ip := range addresses {
+			if endpoint := entry.tcpBindings[ip].endpoint; endpoint.mux != nil {
+				next.endpoints = append(next.endpoints, endpoint)
+			}
+		}
+		entry.tcp = next
+		a.tcpCount += added
+	}
+	if entry.tcp == nil {
+		return errors.Join(causes...)
+	}
 	return nil
+}
+
+// The essential reserve is for ordinary paths, including retries. A spare
+// LAN listener must leave room for missing primaries even if a bind fails.
+func (a *Authority) tcpBudgetLocked(entry *pathSockets, primaries int) (free int, allowHostOnly bool) {
+	free = a.config.TCPCapacity - a.tcpCount
+	if !entry.optional && !entry.bound.HostOnly.IsValid() {
+		return free, false
+	}
+	surplus := free - a.essentialReserveLocked()
+	if entry.optional {
+		free = surplus
+	}
+	return free, primaries == 0 || surplus > primaries-entry.tcpCount()
 }
 
 func (a *Authority) listenTCP(ip netip.Addr) (tcpEndpoint, error) {
@@ -143,53 +177,7 @@ func (a *Authority) listenTCP(ip netip.Addr) (tcpEndpoint, error) {
 		_ = listener.Close()
 		return tcpEndpoint{}, err
 	}
-	return tcpEndpoint{source: ip, address: addr.AddrPort(), mux: mux}, nil
-}
-
-// UDP recovery can add sources between ICE claims. A failed extension must
-// leave existing TCP listeners and their mappings usable.
-func (a *Authority) recoverTCPLocked(entry *pathSockets) {
-	if len(entry.primaryTCP()) == len(entry.bound.Primary) {
-		return
-	}
-	free := a.config.TCPCapacity - a.tcpCount - a.essentialReserveLocked()
-	at := 0
-	endpoints := entry.tcp.endpoints
-	for _, ip := range entry.bound.Primary {
-		if free <= 0 {
-			break
-		}
-		if at < len(endpoints) && endpoints[at].source == ip {
-			at++
-			continue
-		}
-		endpoint, err := a.listenTCP(ip)
-		if err != nil {
-			slog.Debug("tcp_recovery_skipped", "generation", entry.key.generation, "path", entry.key.path, "error", err)
-			continue
-		}
-		if len(endpoints) == entry.tcpCount() {
-			endpoints = slices.Clone(endpoints)
-		}
-		endpoints = slices.Insert(endpoints, at, endpoint)
-		a.tcpCount++
-		free--
-		at++
-	}
-	if len(endpoints) != entry.tcpCount() {
-		entry.tcp = &TCPMux{endpoints: endpoints}
-	}
-}
-
-func (entry *pathSockets) primaryTCP() []tcpEndpoint {
-	if entry.tcp == nil {
-		return nil
-	}
-	endpoints := entry.tcp.endpoints
-	if n := len(endpoints); n > 0 && endpoints[n-1].source == entry.bound.HostOnly {
-		return endpoints[:n-1]
-	}
-	return endpoints
+	return tcpEndpoint{address: addr.AddrPort(), mux: mux}, nil
 }
 
 func (l *Lease) TCPEndpoints() []netip.AddrPort {

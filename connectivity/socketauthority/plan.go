@@ -54,9 +54,9 @@ func (p AddressPlan) sameRequest(other AddressPlan) bool {
 // Admission budgets the full primary set. A host-only LAN needs one slot.
 func (p AddressPlan) admissionCost() int { return max(1, len(p.Primary)) }
 
-func (p AddressPlan) within(capacity int) []netip.Addr {
+func (p AddressPlan) addresses() []netip.Addr {
 	n := len(p.Primary)
-	if p.HostOnly.IsValid() && capacity > n {
+	if p.HostOnly.IsValid() {
 		return append(p.Primary[:n:n], p.HostOnly)
 	}
 	return p.Primary

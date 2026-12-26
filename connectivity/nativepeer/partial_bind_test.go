@@ -7,12 +7,60 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
+
+func TestTCPRecoveryPreservesMappedListener(t *testing.T) {
+	h := newHarness(t)
+	vpn := netip.MustParseAddr("192.0.2.2")
+	h.monitor.state.Addresses = append(h.monitor.state.Addresses, networkstate.Address{IP: vpn, InterfaceIndex: 2, Class: networkstate.ClassVPN})
+	cfg := testSocketConfig(0)
+	listen := cfg.ListenTCP
+	unavailable := true
+	cfg.ListenTCP = func(network, address string) (net.Listener, error) {
+		if unavailable && netip.MustParseAddrPort(address).Addr() == vpn {
+			return nil, errors.New("VPN listener unavailable")
+		}
+		return listen(network, address)
+	}
+	sockets := socketauthority.New(cfg)
+	defer sockets.Close()
+	h.native.config.Sockets = sockets
+	defer h.native.Close(t.Context())
+	gateway := &mappedGateway{}
+	h.native.config.Reachability = reachability.New(reachability.Config{
+		Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{gateway},
+	})
+	req := request(1)
+	_, _ = h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	_, _ = h.native.NewPeerConnection(t.Context(), req)
+	first := h.requests[0].SocketLease
+	warm := first.TCPEndpoints()
+	if len(warm) != 1 || warm[0].Addr() == vpn {
+		t.Fatalf("expected the working TCP listener, got %v", warm)
+	}
+	h.native.Maintain(t.Context())
+	h.now = h.now.Add(3 * time.Second)
+	h.native.Maintain(t.Context())
+	unavailable = false
+	_, _ = h.native.NewPeerConnection(t.Context(), request(2))
+	retry := h.requests[1]
+	if got := retry.SocketLease.TCPEndpoints(); !first.SameAllocation(retry.SocketLease) || len(got) != 2 || !slices.Contains(got, warm[0]) {
+		t.Fatalf("lost warm TCP listener %v during recovery: %v", warm, got)
+	}
+	for _, mapped := range retry.MappedEndpoints {
+		if mapped.Protocol == "tcp" && mapped.Local == warm[0] && mapped.External == netip.MustParseAddrPort("8.8.8.8:4242") {
+			return
+		}
+	}
+	t.Fatalf("missing original TCP mapping: %v", retry.MappedEndpoints)
+}
 
 func TestSerializedRetryRestoresPublicDiscoveryAfterLANFallback(t *testing.T) {
 	gate, _, makeNative := newAdmissionFixture(t, 2)

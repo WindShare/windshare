@@ -12,17 +12,22 @@ import (
 	"github.com/pion/ice/v4"
 )
 
-// UDPBindFailure preserves local diagnostic evidence even when another
+// BindFailure preserves local diagnostic evidence even when another
 // address made the allocation usable. An unattempted standby has no error.
-type UDPBindFailure struct {
+type BindFailure struct {
 	Address netip.Addr
 	Err     error
 }
 
-func (l *Lease) UDPBindFailures() []UDPBindFailure {
+func (l *Lease) BindFailures() (udp, tcp []BindFailure) {
 	l.authority.mu.Lock()
 	defer l.authority.mu.Unlock()
-	return slices.Clone(l.entry.failures)
+	for _, ip := range l.entry.bound.addresses() {
+		if err := l.entry.tcpBindings[ip].err; err != nil {
+			tcp = append(tcp, BindFailure{ip, err})
+		}
+	}
+	return slices.Clone(l.entry.udpFailures), tcp
 }
 
 // PrimaryAddresses is the source set eligible for public discovery.
@@ -58,7 +63,7 @@ func (a *Authority) bindUDP(entry *pathSockets, capacity int) error {
 	bind := func(ip netip.Addr) bool {
 		endpoint, err := a.listenUDP(entry, ip)
 		if err != nil {
-			entry.failures = append(entry.failures, UDPBindFailure{ip, err})
+			entry.udpFailures = append(entry.udpFailures, BindFailure{ip, err})
 			return false
 		}
 		entry.mux.endpoints = append(entry.mux.endpoints, endpoint)
@@ -76,7 +81,7 @@ func (a *Authority) bindUDP(entry *pathSockets, capacity int) error {
 		return nil
 	}
 	var causes []error
-	for _, failure := range entry.failures {
+	for _, failure := range entry.udpFailures {
 		causes = append(causes, failure.Err)
 	}
 	return errors.Join(causes...)
@@ -94,8 +99,8 @@ func (a *Authority) recoverUDPLocked(entry *pathSockets) {
 		return
 	}
 	before := len(entry.bound.Primary)
-	remaining := entry.failures[:0]
-	for _, failure := range entry.failures {
+	remaining := entry.udpFailures[:0]
+	for _, failure := range entry.udpFailures {
 		ip := failure.Address
 		if free == 0 || ip == entry.requested.HostOnly {
 			remaining = append(remaining, failure)
@@ -103,7 +108,7 @@ func (a *Authority) recoverUDPLocked(entry *pathSockets) {
 		}
 		endpoint, err := a.listenUDP(entry, ip)
 		if err != nil {
-			remaining = append(remaining, UDPBindFailure{ip, err})
+			remaining = append(remaining, BindFailure{ip, err})
 			continue
 		}
 		if len(entry.bound.Primary) == before {
@@ -118,8 +123,8 @@ func (a *Authority) recoverUDPLocked(entry *pathSockets) {
 		a.udpCount++
 		free--
 	}
-	clear(entry.failures[len(remaining):])
-	entry.failures = remaining
+	clear(entry.udpFailures[len(remaining):])
+	entry.udpFailures = remaining
 	if recovered := len(entry.bound.Primary) - before; recovered > 0 {
 		slog.Debug("udp_primary_recovered", "generation", entry.key.generation, "path", entry.key.path,
 			"recovered", recovered, "bound", len(entry.bound.Primary), "requested", len(entry.requested.Primary))

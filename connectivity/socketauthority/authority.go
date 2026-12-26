@@ -51,14 +51,15 @@ type pathSockets struct {
 	key      pathKey
 	// A disappearing address must not invalidate retries of the frozen
 	// request. Only successful UDP binds can admit TCP or gateway work.
-	requested AddressPlan
-	bound     AddressPlan
-	failures  []UDPBindFailure
-	mux       *Mux
-	tcp       *TCPMux
-	refs      int
-	owner     iceOwnership
-	closing   *socketClosure
+	requested   AddressPlan
+	bound       AddressPlan
+	udpFailures []BindFailure
+	tcpBindings map[netip.Addr]tcpBinding
+	mux         *Mux
+	tcp         *TCPMux
+	refs        int
+	owner       iceOwnership
+	closing     *socketClosure
 }
 
 // Authority owns physical sockets; leases own only demand references.
@@ -252,7 +253,12 @@ func (l *Lease) HostOnly() netip.Addr { return l.entry.bound.HostOnly }
 func (l *Lease) PrimaryEndpoints() (udp, tcp []netip.AddrPort) {
 	l.authority.mu.Lock()
 	defer l.authority.mu.Unlock()
-	return l.entry.udpEndpoints()[:len(l.entry.bound.Primary)], tcpAddresses(l.entry.primaryTCP())
+	for _, ip := range l.entry.bound.Primary {
+		if endpoint := l.entry.tcpBindings[ip].endpoint; endpoint.mux != nil {
+			tcp = append(tcp, endpoint.address)
+		}
+	}
+	return l.entry.udpEndpoints()[:len(l.entry.bound.Primary)], tcp
 }
 
 func (l *Lease) Endpoints() []netip.AddrPort {

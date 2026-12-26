@@ -74,7 +74,7 @@ func TestTCPListenerUsesPathDemandCapacityAndRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-func TestTCPOptionalAllocationFailureLeavesUDPCapacityIntact(t *testing.T) {
+func TestTCPAdmissionRequiresCapacityForPrimarySet(t *testing.T) {
 	authority := New(Config{UDPCapacity: 2, TCPCapacity: 1})
 	defer authority.Close()
 	lease, err := authority.Acquire([16]byte{1}, 1, [16]byte{1}, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")})
@@ -88,31 +88,8 @@ func TestTCPOptionalAllocationFailureLeavesUDPCapacityIntact(t *testing.T) {
 	if len(lease.TCPEndpoints()) != 0 {
 		t.Fatal("failed listener leaked")
 	}
-	calls := 0
-	var first net.Listener
-	failing := New(Config{ListenTCP: func(network, address string) (net.Listener, error) {
-		calls++
-		if calls == 2 {
-			return nil, errors.New("listener refused")
-		}
-		var err error
-		first, err = net.Listen(network, address)
-		return first, err
-	}})
-	defer failing.Close()
-	dual, err := failing.Acquire([16]byte{1}, 1, [16]byte{1}, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dual.Close()
-	if err = dual.PrepareTCP(); err == nil {
-		t.Fatal("second listener should fail")
-	}
-	if _, err = first.Accept(); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("partial TCP allocation leaked: %v", err)
-	}
-	if len(dual.TCPEndpoints()) != 0 {
-		t.Fatal("partial listener published")
+	if len(lease.Endpoints()) != 2 {
+		t.Fatal("TCP capacity failure disturbed UDP")
 	}
 }
 

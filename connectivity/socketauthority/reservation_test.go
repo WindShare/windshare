@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 )
 
@@ -99,31 +100,13 @@ func (p testAddressedPacket) LocalAddr() net.Addr { return p.address }
 func TestMultiHomedOptionalPathsAndEssentialReserveFitDefaultBudgets(t *testing.T) {
 	for _, addressCount := range []int{11, MaxAddressesPerPath} {
 		t.Run(fmt.Sprintf("%d-addresses", addressCount), func(t *testing.T) {
-			a := New(Config{
-				ListenPacket: func(_, address string) (net.PacketConn, error) {
-					requested, err := netip.ParseAddrPort(address)
-					if err != nil {
-						return nil, err
-					}
-					conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-					if err != nil {
-						return nil, err
-					}
-					port := conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
-					return testAddressedPacket{PacketConn: conn, address: net.UDPAddrFromAddrPort(netip.AddrPortFrom(requested.Addr().Unmap(), port))}, nil
-				},
-				ListenTCP: func(_, address string) (net.Listener, error) {
-					requested, err := netip.ParseAddrPort(address)
-					if err != nil {
-						return nil, err
-					}
-					listener, err := net.Listen("tcp4", "127.0.0.1:0")
-					if err != nil {
-						return nil, err
-					}
-					port := listener.Addr().(*net.TCPAddr).AddrPort().Port()
-					return testAddressedListener{Listener: listener, address: net.TCPAddrFromAddrPort(netip.AddrPortFrom(requested.Addr().Unmap(), port))}, nil
-				},
+			var transientFailure netip.Addr
+			a := tcpTestAuthority(DefaultTCPCapacity, func(ip netip.Addr) error {
+				if ip == transientFailure {
+					transientFailure = netip.Addr{}
+					return errors.New("listener temporarily unavailable")
+				}
+				return nil
 			})
 			defer a.Close()
 			addresses := make([]netip.Addr, 0, addressCount)
@@ -150,14 +133,20 @@ func TestMultiHomedOptionalPathsAndEssentialReserveFitDefaultBudgets(t *testing.
 					t.Fatalf("path %d activate failed: %v", path, err)
 				}
 				t.Cleanup(func() { _ = lease.Close() })
+				retrying := transientFailure.IsValid()
 				if err := lease.PrepareTCP(); err != nil {
 					t.Fatalf("path %d PrepareTCP failed: %v", path, err)
 				}
-				if err := lease.PrepareTCP(); err != nil {
-					t.Fatalf("path %d idempotent PrepareTCP failed: %v", path, err)
+				initial := lease.TCPEndpoints()
+				if retrying && len(initial) != addressCount-1 {
+					t.Fatalf("expected only one missing listener, got %v", initial)
 				}
-				if len(lease.TCPEndpoints()) != addressCount {
-					t.Fatalf("path %d tcp endpoints = %d, want %d", path, len(lease.TCPEndpoints()), addressCount)
+				if err := lease.PrepareTCP(); err != nil {
+					t.Fatalf("path %d retry failed: %v", path, err)
+				}
+				got := lease.TCPEndpoints()
+				if len(got) != addressCount || !slices.Equal(got[:len(initial)], initial) {
+					t.Fatalf("path %d expected %d stable TCP listeners, before=%v after=%v", path, addressCount, initial, got)
 				}
 				return lease
 			}
@@ -174,6 +163,9 @@ func TestMultiHomedOptionalPathsAndEssentialReserveFitDefaultBudgets(t *testing.
 				if _, err := req.ReserveOptional(); !errors.Is(err, ErrCapacity) {
 					t.Fatalf("optional path consumed last essential slot: %v", err)
 				}
+				// The fourth path owns the essential opportunity even if it
+				// needs a second attempt to open its last listener.
+				transientFailure = addresses[len(addresses)-1]
 			}
 			openPath(4, false)
 		})
