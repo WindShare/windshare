@@ -234,9 +234,20 @@ describe('directory picker availability', () => {
     await coordinator.dispose()
   })
 
-  it('offers a retry for an immediate WebView abort and keeps the picker available for verification', async () => {
-    const { coordinator, picker, choices, settled, errors, open, trace, setNow } = await setup(WEBVIEW)
-    expect(choices()).toEqual(['portable:zip', 'fsa:tree'])
+  it.each([
+    { tree: 'complete', order: ['portable:zip', 'fsa:tree'] },
+    { tree: 'unscanned', order: ['fsa:tree', 'portable:zip'] },
+  ])('offers quick ZIP on the first immediate WebView abort without reordering a $tree selection', async ({ tree, order }) => {
+    const { coordinator, joined, picker, choices, settled, errors, open, trace, setNow } = await setup(WEBVIEW)
+    if (tree === 'unscanned') {
+      vi.spyOn(joined, 'inspectSelection').mockResolvedValueOnce({
+        kind: 'tree', suggestedName: 'Album', rootPath: ['Album'], knownFileCount: 0,
+        knownDirectoryCount: 1, knownPathBytes: 5, knownBytes: 0n, complete: false,
+      })
+      coordinator.refreshOffers(joined)
+      await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+    }
+    expect(choices()).toEqual(order)
 
     // A normal slow cancellation on an unverified WebView stays silent and keeps folder available.
     picker.mockRejectedValueOnce(new DOMException('User cancelled', 'AbortError'))
@@ -244,7 +255,7 @@ describe('directory picker availability', () => {
     setNow(200)
     await settled()
     expect(errors).not.toHaveBeenCalled()
-    expect(choices()).toEqual(['portable:zip', 'fsa:tree'])
+    expect(choices()).toEqual(order)
 
     // Host dismissal and user cancellation can produce identical errors.
     setNow(0)
@@ -263,7 +274,7 @@ describe('directory picker availability', () => {
     unsubscribe()
 
     expect(open).not.toHaveBeenCalled()
-    expect(choices()).toEqual(['portable:zip', 'fsa:tree'])
+    expect(choices()).toEqual(order)
     expect(trace.some(event => event.payload.transition === 'capability_downgraded')).toBe(false)
     expect(JSON.stringify(trace)).not.toContain('private detail')
 
@@ -285,8 +296,9 @@ describe('directory picker availability', () => {
     }))
     expect(picker).toHaveBeenCalledTimes(2)
     await coordinator.dispose()
+  })
 
-    // Once a WebView proves its picker works, subsequent <100ms aborts are silent like desktop.
+  it('keeps the first immediate abort silent after a WebView successfully opens a folder', async () => {
     const promoted = await setup(WEBVIEW)
     promoted.picker.mockResolvedValueOnce({ kind: 'directory' } as FileSystemDirectoryHandle)
     expect(promoted.coordinator.startDownload('fsa:tree')).toBe(true)

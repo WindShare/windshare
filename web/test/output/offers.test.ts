@@ -267,11 +267,23 @@ describe('artifact offer planning', () => {
     }
     const writer = new StreamingZipWriter({ maxBytes: PORTABLE_MAX_BYTES })
     writer.addDirectory(['Album'])
+    const minimumBytes = BigInt(writer.finalize().size)
     expect(plan(0n)).toMatchObject({
-      kind: 'ready', primary: { choiceId: 'portable:zip', estimatedBytes: BigInt(writer.finalize().size) },
+      kind: 'ready', primary: { choiceId: 'portable:zip', estimatedBytes: minimumBytes },
     })
     expect(plan(SMALL_FILE_PORTABLE_THRESHOLD_BYTES)).toMatchObject({
       kind: 'ready', primary: { choiceId: 'portable:zip' },
+    })
+
+    const webView = (availableStorageBytes: bigint) => planArtifactOffers({
+      epoch: 1n, selectionKey: 'partial', shape: partialTree(0n),
+      capabilities: { indexedDb: true, directoryPicker: 'unverified', opfs: true, portable: true, availableStorageBytes },
+    })
+    expect(webView(minimumBytes)).toMatchObject({
+      kind: 'ready', primary: { choiceId: 'opfs:zip' }, alternatives: [{ choiceId: 'fsa:tree' }],
+    })
+    expect(webView(minimumBytes - 1n)).toMatchObject({
+      kind: 'ready', primary: { choiceId: 'fsa:tree' }, alternatives: [{ choiceId: 'portable:zip' }],
     })
 
     const opfsFullNoFsa = planArtifactOffers({

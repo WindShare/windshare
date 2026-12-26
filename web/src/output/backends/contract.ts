@@ -285,15 +285,13 @@ function planTreeOffers(
   if (caps.portable && zipBytes <= PORTABLE_MAX_BYTES && (!workspace || quickAlternative)) {
     choices.push(makeChoice('portable:zip', 'portable', zipArtifact, zipBytes))
   }
-  switch (caps.directoryPicker) {
-    case 'available':
-      choices.unshift(makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes))
-      break
-    case 'unverified':
-      choices.push(makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes))
-      break
-    case 'unavailable':
-      break
+  if (caps.directoryPicker !== 'unavailable') {
+    const folder = makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes)
+    // An undiscovered member can exceed the portable ZIP cap and discard all progress.
+    // Keep that route for explicit retries even if the picker has yet to prove itself.
+    const preferFolder = caps.directoryPicker === 'available' || (!workspace && !shape.complete)
+    if (preferFolder) choices.unshift(folder)
+    else choices.push(folder)
   }
 
   if (choices.length === 0) {
