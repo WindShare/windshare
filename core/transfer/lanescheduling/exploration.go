@@ -100,6 +100,13 @@ func (c FrontierComparison) PreferCurrent(currentFactor, trialFactor float64) bo
 	return c.Basis == ProtectMeasured || (c.Basis != "" && Cost(c.Current, currentFactor) <= Cost(c.Trial, trialFactor))
 }
 
+// Reply spacing can rule out a slower probe when the stream can take the
+// block now. Without credit, another file can still benefit from parallelism.
+func (c FrontierComparison) BlocksProbe(currentHasCredit bool, currentFactor, trialFactor float64) bool {
+	return c.Basis == ProtectMeasured ||
+		(c.Basis == CompareSpacing && currentHasCredit && c.PreferCurrent(currentFactor, trialFactor))
+}
+
 func CompareFrontier(stream, alternative DeliveryLoad, bytes uint64) FrontierComparison {
 	if !alternative.ExtrapolatesResponse(bytes) {
 		return FrontierComparison{}

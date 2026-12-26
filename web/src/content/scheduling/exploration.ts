@@ -1,5 +1,6 @@
+import type { BlockTransportRoute } from '../route-policy'
 import {
-  conservativeDeliveryMilliseconds, estimateCompletion, estimateQueueMilliseconds,
+  completionCost, conservativeDeliveryMilliseconds, estimateCompletion, estimateQueueMilliseconds,
   extrapolatesResponse, projectPace, INITIAL_BLOCK_MILLISECONDS,
   type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
@@ -70,6 +71,20 @@ const TRIAL_RATE_HEADROOM = 1.5
 export type FrontierComparison =
   | { basis: 'measured-queue'; current: number }
   | { basis: 'overlap' | 'reply-spacing' | 'live-prefix'; current: number; trial: number }
+
+export function preferCurrent(comparison: FrontierComparison, current: BlockTransportRoute, trial: BlockTransportRoute): boolean {
+  return comparison.basis === 'measured-queue' ||
+    completionCost(comparison.current, current) <= completionCost(comparison.trial, trial)
+}
+
+// Reply spacing can rule out a slower probe when the stream can take the
+// block now. Without credit, another file can still benefit from parallelism.
+export function blocksFrontierProbe(
+  comparison: FrontierComparison | undefined, currentHasCredit: boolean, current: BlockTransportRoute, trial: BlockTransportRoute,
+): boolean {
+  return comparison?.basis === 'measured-queue' ||
+    (comparison?.basis === 'reply-spacing' && currentHasCredit && preferCurrent(comparison, current, trial))
+}
 
 // A lone reply has no bulk forecast against an effectively idle measured stream.
 export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number): FrontierComparison | undefined {

@@ -9,7 +9,7 @@ import {
   extrapolatesResponse, fitsReadAhead,
 } from './completion'
 import {
-  PROBE_INTERVAL_MILLISECONDS, compareFrontier, isExploratoryDispatch,
+  PROBE_INTERVAL_MILLISECONDS, blocksFrontierProbe, compareFrontier, isExploratoryDispatch, preferCurrent,
   type DispatchPurpose, type FrontierComparison, type RescueReason,
 } from './exploration'
 
@@ -114,14 +114,22 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: nu
     const stream = lane.receive.load(now)
     if (stream.sample.kind !== 'service' && !lane.receive.available) continue
     const costs = compareFrontier(stream, load, bytes)
-    if (!costs || (costs.basis !== 'measured-queue' &&
-      completionCost(costs.current, lane.route) > completionCost(costs.trial, first.route))) continue
+    if (!costs || !preferCurrent(costs, lane.route, first.route)) continue
     return { lane, frontier: { ...costs, rankedLaneId: first.lane.id, rankedLaneEpoch: first.laneEpoch } }
   }
   return { lane: first }
 }
 
 const NEXT_OUTPUT_BLOCK = 1n
+
+function probeCandidates(lanes: readonly ContentLane[], primary: ContentLane, item: ContentWork, now: number): ContentLane[] {
+  return lanes.filter(lane => {
+    if (lane === primary || !lane.receive.available || lane.failed || lane.performance.pendingBytes !== 0) return false
+    if (item.distance() !== 0n) return true
+    const comparison = compareFrontier(primary.receive.load(now), lane.receive.load(now), demandBytes(item.demand))
+    return !blocksFrontierProbe(comparison, primary.receive.available, primary.route, lane.route)
+  }).sort((left, right) => (left.performance.lastAttempt ?? -Infinity) - (right.performance.lastAttempt ?? -Infinity))
+}
 
 function probeOpportunity(lane: ContentLane, primary: ContentLane, item: ContentWork, priority: ContentPriority | undefined,
   now: number, globalDue: number): { at: number; purpose: 'probe' | 'sample' } {
@@ -206,12 +214,7 @@ export class ContentAllocation {
       const candidates = orderedContentLanes(lanes, item).filter(lane => eligible(lane, item))
       const primary = primaryLane(candidates, item, now)?.lane
       if (!primary) continue
-      const available = candidates.filter(lane => lane !== primary && lane.receive.available && !lane.failed && lane.performance.pendingBytes === 0)
-        .sort((left, right) => (left.performance.lastAttempt ?? -Infinity) - (right.performance.lastAttempt ?? -Infinity))
-      for (const lane of available) {
-        // Several draining files can leave only one meaningful frontier.
-        if (item.distance() === 0n && compareFrontier(primary.receive.load(now), lane.receive.load(now),
-          demandBytes(item.demand))?.basis === 'measured-queue') continue
+      for (const lane of probeCandidates(candidates, primary, item, now)) {
         const opportunity = probeOpportunity(lane, primary, item, work[0]?.priority, now, globalDue)
         if (opportunity.at <= now) return { kind: 'dispatch', assignment: { work: item, lane, purpose: opportunity.purpose } }
         nextDue = Math.min(nextDue, opportunity.at)

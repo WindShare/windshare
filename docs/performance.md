@@ -136,7 +136,8 @@ interval's payload can price pending and new work against a measured stream or l
 Isolated replies end overlap credit without renewing spacing. The last timed pair
 on an idle path can price one revalidation at a penalty.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
-for normal allocation. Preview frontiers never become probes.
+for normal allocation. Preview frontiers never become probes. When reply spacing favors
+a measured stream, probes respect that choice while the stream has receive credit.
 Only one exploratory allocation can be active. Ordinary probes share a five-second interval.
 If a competing request wins before first receipt, the losing lane may retry sooner on a measured
 stream's read-ahead beyond the next output block. The shared interval still applies.

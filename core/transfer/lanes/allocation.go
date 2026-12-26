@@ -380,10 +380,11 @@ func (s *Set) exploratoryLaneLocked(pending *pendingAdmission, ordered []*laneSt
 		if other == primary || other.capacity.kind != capacityReady || other.failures != 0 || !other.receive.Available() || other.performance.PendingBytes != 0 {
 			continue
 		}
-		// Several small files may still be in flight while the only bulk
-		// frontier is effectively unqueued. A probe must respect that choice.
-		if pending.order.Distance == 0 && lanescheduling.CompareFrontier(load, other.receive.Load(now), bytes).Basis == lanescheduling.ProtectMeasured {
-			continue
+		if pending.order.Distance == 0 {
+			comparison := lanescheduling.CompareFrontier(load, other.receive.Load(now), bytes)
+			if comparison.BlocksProbe(primary.receive.Available(), laneCostFactor(primary), laneCostFactor(other)) {
+				continue
+			}
 		}
 		if other.sampling.Available(bytes, now) && s.exploration.Available(lanescheduling.Sample, now) {
 			return other, lanescheduling.Sample
