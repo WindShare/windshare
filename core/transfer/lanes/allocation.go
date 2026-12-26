@@ -267,13 +267,17 @@ func primaryLane(ordered []*laneState, bytes, distance uint64, now time.Time) *l
 	if !load.ExtrapolatesResponse(bytes) {
 		return first
 	}
-	budget := laneCompletionCost(first, lanescheduling.FrontierBudget(load, bytes))
 	for _, lane := range ordered[1:] {
 		if lane.failures != first.failures || lane.capacity.kind != capacityReady || !lane.receive.Available() {
 			continue
 		}
-		stream := lane.receive.EstimateCompletion(bytes, now)
-		if stream.Evidence == lanescheduling.DeliveryService && laneCompletionCost(lane, stream.Duration) <= budget {
+		measured := lane.receive.Load(now)
+		budget := laneCompletionCost(first, lanescheduling.FrontierBudget(measured, load, bytes))
+		if budget == 0 {
+			continue
+		}
+		stream := lanescheduling.EstimateCompletion(measured, bytes)
+		if laneCompletionCost(lane, stream.Duration) <= budget {
 			return lane
 		}
 	}

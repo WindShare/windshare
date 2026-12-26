@@ -20,7 +20,7 @@ it.each(pipeline.queues)('prices concurrent requests on $name', async q => {
   const first = reserve(), second = reserve()
   deliver(first, q.latencyMs)
   deliver(second, q.spacingMs)
-  const pending = Array.from({ length: q.pending }, reserve)
+  const pending = Array.from({ length: q.pending }, () => content.tryAcquire(q.pendingBytes)!)
   const initial = content.estimateQueueMilliseconds()
   now += q.ageMs
   const queue = content.estimateQueueMilliseconds()

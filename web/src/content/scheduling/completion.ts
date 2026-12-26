@@ -33,15 +33,8 @@ export function extrapolatesResponse(sample: DeliverySample, bytes: number): boo
   return 'response' in sample && bytes > 2 * (sample.response?.bytes ?? 0)
 }
 
-// Repeating the observed pipeline must pay at least the spacing between
-// replies. Coincident callbacks cannot support extrapolation. No service
-// evidence or queue credit is inferred from this projection.
-export function repeatedResponseMilliseconds(load: DeliveryLoad, bytes: number): number {
-  const { sample } = load
-  if (!('response' in sample) || !sample.overlap || sample.overlap.spacingMilliseconds <= 0) return MAXIMUM_ESTIMATE_MILLISECONDS
-  const pair = sample.overlap
-  const workMilliseconds = Math.max(pair.spacingMilliseconds, pair.extraMilliseconds) * bytes / pair.bytes
-  return finishAfter(estimateQueueMilliseconds(load), { startupMilliseconds: sample.firstReceiptMilliseconds, workMilliseconds })
+export function evidenceLifetimeMilliseconds(baseDelay: number): number {
+  return Math.max(EVIDENCE_LIFETIME_MILLISECONDS, 2 * baseDelay)
 }
 
 export interface DeliveryEstimate {
@@ -77,11 +70,14 @@ function responseCost(sample: ResponseEvidence, bytes: number, limit: number): D
   if (!response) return { startupMilliseconds: 0, workMilliseconds: Math.max(firstReceiptMilliseconds, INITIAL_BLOCK_MILLISECONDS) }
   const scaled = response.milliseconds * bytes / response.bytes
   const total = Math.max(firstReceiptMilliseconds, Math.min(Math.max(limit, response.milliseconds), scaled))
-  // A small response cannot discount a larger, unobserved reservation.
   let startupMilliseconds = 0
-  if (overlap && bytes <= response.bytes) {
+  if (overlap) {
+    // Each extra byte displaces one observed byte's share of the common
+    // wait. A full sample of unseen work needs an independent reservation.
+    const excess = Math.max(0, bytes - response.bytes)
+    const share = Math.max(0, 1 - excess / response.bytes)
     const work = Math.max(MINIMUM_SAMPLE_MILLISECONDS, overlap.extraMilliseconds * bytes / overlap.bytes)
-    startupMilliseconds = Math.min(overlap.baseMilliseconds, Math.max(0, total - work))
+    startupMilliseconds = share * Math.min(overlap.baseMilliseconds, Math.max(0, total - work))
   }
   return { startupMilliseconds, workMilliseconds: total - startupMilliseconds }
 }

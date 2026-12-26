@@ -1,5 +1,6 @@
 import {
-  conservativeDeliveryMilliseconds, estimateCompletion, INITIAL_BLOCK_MILLISECONDS, repeatedResponseMilliseconds,
+  conservativeDeliveryMilliseconds, estimateForRanking, estimateQueueMilliseconds, evidenceLifetimeMilliseconds,
+  finishAfter, INITIAL_BLOCK_MILLISECONDS, MINIMUM_SAMPLE_MILLISECONDS,
   type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 
@@ -28,11 +29,24 @@ export class LaneRescues {
 
 export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdue' | 'forecast-overdue'
 
-// Protect a measured stream only until the alternative would merit rescue.
-// Repeated replies may already demonstrate a shorter useful wait.
-export function frontierBudgetMilliseconds(alternative: DeliveryLoad, bytes: number): number {
-  const silence = HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(estimateCompletion(alternative, bytes))
-  return Math.min(silence, repeatedResponseMilliseconds(alternative, bytes))
+// The alternative's reservation cap is independent of its delivery pace.
+export function frontierBudgetMilliseconds(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number): number {
+  if (stream.sample.kind !== 'service') return 0
+  const { sample } = alternative
+  if (!('overlap' in sample) || !sample.overlap || sample.overlap.spacingMilliseconds < MINIMUM_SAMPLE_MILLISECONDS) {
+    // Without a timed comparison, protect only work that can start without
+    // extra queueing. Receive credit alone permits a backlog.
+    if (estimateQueueMilliseconds(stream) > stream.sample.firstReceiptMilliseconds) return 0
+    return HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(estimateForRanking(alternative, bytes))
+  }
+  // A single pair can guide selection for one evidence lifetime without
+  // granting service credit or blocking a trial indefinitely.
+  const pair = sample.overlap
+  const work = Math.max(pair.spacingMilliseconds, pair.extraMilliseconds) * bytes / pair.bytes
+  return finishAfter(estimateQueueMilliseconds(alternative), {
+    startupMilliseconds: sample.firstReceiptMilliseconds,
+    workMilliseconds: Math.min(work, evidenceLifetimeMilliseconds(pair.baseMilliseconds)),
+  })
 }
 
 export function rescueDecision(

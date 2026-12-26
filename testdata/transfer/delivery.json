@@ -8,9 +8,11 @@
     "fastGapMs": 4,
     "slowGapMs": 250,
     "pairs": [
-      { "spacingMs": 0, "useRelay": false },
-      { "spacingMs": 1, "useRelay": true },
-      { "spacingMs": 4, "useRelay": false }
+      { "spacingMs": 0, "useRelay": false, "useRelayWhenQueued": true },
+      { "spacingMs": 0.5, "useRelay": false, "useRelayWhenQueued": true },
+      { "spacingMs": 1, "useRelay": true, "useRelayWhenQueued": true },
+      { "spacingMs": 4, "useRelay": false, "useRelayWhenQueued": false },
+      { "spacingMs": 20, "useRelay": false, "useRelayWhenQueued": false }
     ]
   },
   "ranking": {
@@ -24,8 +26,11 @@
   "pipeline": {
     "bytes": 8192,
     "queues": [
-      { "name": "overlapping waits", "latencyMs": 67, "spacingMs": 1, "pending": 3, "ageMs": 66, "minMs": 2, "maxMs": 16 },
-      { "name": "narrow link", "latencyMs": 120, "spacingMs": 60, "pending": 2, "ageMs": 190, "minMs": 110, "maxMs": 160 }
+      { "name": "overlapping waits", "pendingBytes": 8192, "latencyMs": 67, "spacingMs": 1, "pending": 3, "ageMs": 66, "minMs": 2, "maxMs": 16 },
+      { "name": "one byte beyond the observation", "pendingBytes": 8193, "latencyMs": 67, "spacingMs": 1, "pending": 3, "ageMs": 66, "minMs": 2, "maxMs": 16 },
+      { "name": "partly observed payload", "pendingBytes": 10240, "latencyMs": 67, "spacingMs": 1, "pending": 3, "ageMs": 66, "minMs": 45, "maxMs": 170 },
+      { "name": "narrow link", "pendingBytes": 8192, "latencyMs": 120, "spacingMs": 60, "pending": 2, "ageMs": 190, "minMs": 110, "maxMs": 160 },
+      { "name": "growing files on a narrow link", "pendingBytes": 8193, "latencyMs": 120, "spacingMs": 60, "pending": 2, "ageMs": 190, "minMs": 110, "maxMs": 160 }
     ],
     "stream": { "blocks": 128, "bytes": 65536, "latencyMs": 150, "serviceMs": 5, "parallel": 8, "maxMs": 3400 }
   },

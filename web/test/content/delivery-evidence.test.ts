@@ -52,12 +52,23 @@ describe('delivery scenarios shared with native receivers', () => {
     const exactSize = BigInt(r.smallBytes * 1.5)
     const nearby = { ...descriptor, exactSize, geometry: new FileGeometry(exactSize, BigInt(r.blockBytes)) }
     expect(choose(direct, { ...work, demand: { ...work.demand, descriptor: nearby } })).toEqual([2, 'content'])
+    // The queue exceeds startup but still leaves receive credit. A timed
+    // comparison can justify waiting for it, a lone reply cannot.
+    const withQueue = () => {
+      const pending = direct.receive.tryAcquire(3 * scenarios.fragmentBytes)!
+      expect(direct.receive.available).toBe(true)
+      const selected = choose(direct)
+      pending.close()
+      return selected
+    }
+    expect(withQueue()).toEqual([2, 'content'])
     for (const pair of r.pairs) {
       const first = relay.receive.tryAcquire(r.smallBytes)!
       const second = relay.receive.tryAcquire(r.smallBytes)!
       now += r.smallMs; first.complete(); first.close()
       now += pair.spacingMs; second.complete(); second.close()
       expect(choose(direct)).toEqual([pair.useRelay ? 2 : 1, 'content'])
+      expect(withQueue()).toEqual([pair.useRelayWhenQueued ? 2 : 1, 'content'])
       expect(relay.receive.load().sample.kind).toBe('response')
     }
     const backlog = direct.receive.tryAcquire(r.blockBytes)!

@@ -53,8 +53,12 @@ type responseRun struct {
 	spacing, extra   time.Duration
 }
 
+func evidenceLifetime(baseDelay time.Duration) time.Duration {
+	return max(EvidenceLifetime, 2*baseDelay)
+}
+
 func (s *deliverySamples) lifetime() time.Duration {
-	return max(EvidenceLifetime, 2*s.baseDelay)
+	return evidenceLifetime(s.baseDelay)
 }
 
 func (s *deliverySamples) evidence(now time.Time) DeliveryEvidence {

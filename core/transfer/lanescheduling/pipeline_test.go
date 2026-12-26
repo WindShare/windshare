@@ -13,6 +13,7 @@ func TestResponsePipeline(t *testing.T) {
 			Bytes  uint64
 			Queues []struct {
 				Name                                               string
+				PendingBytes                                       uint64
 				LatencyMs, SpacingMs, Pending, AgeMs, MinMs, MaxMs int
 			}
 			Stream struct {
@@ -34,8 +35,8 @@ func TestResponsePipeline(t *testing.T) {
 		t.Run(q.Name, func(t *testing.T) {
 			var w ReceiveWindow
 			now := start
-			reserve := func() *ReceivePermit {
-				p := w.TryReserve(scenarios.Pipeline.Bytes, now)
+			reserve := func(bytes uint64) *ReceivePermit {
+				p := w.TryReserve(bytes, now)
 				if p == nil {
 					t.Fatal("pipeline did not refill")
 				}
@@ -46,13 +47,14 @@ func TestResponsePipeline(t *testing.T) {
 				p.Complete(now)
 				p.Close()
 			}
-			deliver(reserve(), q.LatencyMs)
-			first, second := reserve(), reserve()
+			sample := scenarios.Pipeline.Bytes
+			deliver(reserve(sample), q.LatencyMs)
+			first, second := reserve(sample), reserve(sample)
 			deliver(first, q.LatencyMs)
 			deliver(second, q.SpacingMs)
 			var pending []*ReceivePermit
 			for range q.Pending {
-				pending = append(pending, reserve())
+				pending = append(pending, reserve(q.PendingBytes))
 			}
 			initial := w.EstimateQueue(now)
 			now = now.Add(ms(q.AgeMs))

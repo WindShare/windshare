@@ -29,6 +29,7 @@ type deliveryWorkloads struct {
 		Name          string
 		Paths         []deliveryPath
 		FileBytes     []int
+		FileStepBytes int
 		Repeat, MaxMs int
 		MaxQueueMs    int
 	}
@@ -265,7 +266,8 @@ func TestDeliveryWorkloads(t *testing.T) {
 				defer cancel()
 				start := time.Now()
 				replayFiles(t, len(f.FileBytes)*f.Repeat, w.FileConcurrency, func(index int) error {
-					return r.folderFile(ctx, index, f.FileBytes[index%len(f.FileBytes)])
+					size := f.FileBytes[index%len(f.FileBytes)] + index*f.FileStepBytes
+					return r.folderFile(ctx, index, size)
 				})
 				t.Logf("elapsed %v", time.Since(start))
 				if elapsed := time.Since(start); elapsed > limit {

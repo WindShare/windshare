@@ -127,9 +127,10 @@ fastest link alone. These budgets allow different routing decisions and exclude 
 
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
 queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
-paths for close estimates. Beyond twice the observed reply size, prefer a ready stream that
-can beat both the alternative's rescue deadline and its observed reply spacing projected to
-the new size. A lone small reply cannot establish that pace or delay a bulk probe.
+paths for close estimates. Beyond twice the observed reply size, compare the measured stream's
+finish time with the alternative's reply spacing projected for at most one evidence lifetime.
+Without measurable spacing, prefer the stream only if its queue drains during startup and it
+can finish within twice the alternative's ranking estimate. Small replies never establish throughput.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
 for normal allocation. Preview frontiers never become probes.
 At most one exploratory allocation is active, with one start every five seconds. A successful sample
@@ -162,7 +163,7 @@ ownership until they settle. Idle downloads generate no probes.
 
 Directory, revision, and lease requests use a separate latency router with per-kind response samples,
 pending request reservations, and content queue estimates. Each block reserves its own cost.
-Within observed reply sizes, concurrent waits can overlap. Outstanding transfer work drains
+Concurrent waits overlap less as unseen bytes approach a full observed reply. Transfer work drains
 only on receipt or release. Control requests are never duplicated
 for measurement. Inspect `request_scheduling` for request costs/outcomes and `content_scheduling` for
 independent allocations and rescues; connection status alone does not identify a transfer bottleneck.

@@ -37,6 +37,37 @@
       "maxMs": 750
     },
     {
+      "name": "measured direct beats a slow relay beyond the bootstrap interval",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 1536 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 512 }
+      ],
+      "maxMs": 1200
+    },
+    {
+      "name": "fast relay gets a bulk trial after coalesced small replies",
+      "fileBytes": [128000, 1024, 4096, 4096, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 1536 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 12288 }
+      ],
+      "maxMs": 600
+    },
+    {
+      "name": "gradually growing small files with a slower relay",
+      "fileBytes": [8192],
+      "fileStepBytes": 1,
+      "repeat": 160,
+      "paths": [
+        { "route": "direct", "rttMs": 67, "kiBps": 12288 },
+        { "route": "application-relay", "rttMs": 220, "kiBps": 12288 }
+      ],
+      "maxMs": 9200
+    },
+    {
       "name": "faster relay accelerates the batch",
       "fileBytes": [128000, 1024, 4096, 4096, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576, 1048576],
       "repeat": 1,

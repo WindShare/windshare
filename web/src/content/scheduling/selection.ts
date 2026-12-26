@@ -4,7 +4,7 @@ import type { BlockRouteEligibility, BlockTransportRoute } from '../route-policy
 import { LanePerformance } from './performance'
 import { LaneSampling } from './sampling'
 import {
-  compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateForRanking,
+  compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateCompletion, estimateForRanking,
   extrapolatesResponse, fitsReadAhead,
 } from './completion'
 import { PROBE_INTERVAL_MILLISECONDS, frontierBudgetMilliseconds, isExploratoryDispatch, type DispatchPurpose, type RescueReason } from './exploration'
@@ -96,11 +96,11 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork): Conten
   const bytes = demandBytes(item.demand)
   const load = first.receive.load()
   if (!extrapolatesResponse(load.sample, bytes)) return first
-  const budget = completionCost(frontierBudgetMilliseconds(load, bytes), first.route)
   return ordered.find(lane => {
     if (lane === first || lane.failed !== first.failed || !lane.receive.available) return false
-    const stream = lane.receive.estimateCompletion(bytes)
-    return stream.evidence === 'service' && completionCost(stream.milliseconds, lane.route) <= budget
+    const measured = lane.receive.load()
+    const budget = completionCost(frontierBudgetMilliseconds(measured, load, bytes), first.route)
+    return budget > 0 && completionCost(estimateCompletion(measured, bytes).milliseconds, lane.route) <= budget
   }) ?? first
 }
 

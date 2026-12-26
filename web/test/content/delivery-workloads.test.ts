@@ -105,7 +105,7 @@ describe('shared delivery workloads', () => {
   beforeEach(() => { vi.useFakeTimers({ now: 0 }) })
   afterEach(() => vi.useRealTimers())
 
-  it.each(workload.folders)('$name', async ({ fileBytes, repeat, paths, maxMs, maxQueueMs }) => {
+  it.each(workload.folders)('$name', async ({ fileBytes, fileStepBytes = 0, repeat, paths, maxMs, maxQueueMs }) => {
     const links = await replay(paths, maxMs, async (lanes, broker) => {
       const control = (kind: 'open_revisions' | 'release_lease') =>
         lanes.requests.run({ kind }, ({ laneId }) => delay(paths[laneId - 1]!.rttMs))
@@ -113,7 +113,7 @@ describe('shared delivery workloads', () => {
       async function worker() {
         while (next < fileBytes.length * repeat) {
           const index = next++
-          const size = fileBytes[index % fileBytes.length]!
+          const size = fileBytes[index % fileBytes.length]! + index * fileStepBytes
           await control('open_revisions')
           const descriptor = file(index, size)
           const record = await broker.readBlock({ descriptor, leaseId: new Uint8Array(16), localBlockIndex: 0n }, { routes })

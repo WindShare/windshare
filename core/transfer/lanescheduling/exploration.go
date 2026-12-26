@@ -64,11 +64,26 @@ func ProbeDue(p *Performance, now time.Time) bool {
 	return p.PendingBytes == 0 && (p.LastAttempt.IsZero() || now.Sub(p.LastAttempt) >= ProbeInterval)
 }
 
-// Protect a measured stream only until the alternative would merit rescue.
-// Repeated replies may already demonstrate a shorter useful wait.
-func FrontierBudget(alternative DeliveryLoad, bytes uint64) time.Duration {
-	silence := HedgeDelayFactor * ConservativeDuration(EstimateCompletion(alternative, bytes))
-	return min(silence, alternative.repeatedResponseTime(bytes))
+// FrontierBudget bounds how long a measured stream may keep the frontier.
+// The alternative's reservation cap is independent of its delivery pace.
+func FrontierBudget(stream, alternative DeliveryLoad, bytes uint64) time.Duration {
+	if stream.Evidence != DeliveryService {
+		return 0
+	}
+	pair := alternative.overlap
+	if pair.bytes == 0 || pair.spacing < MinimumSampleTime {
+		// Without a timed comparison, protect only work that can start
+		// without extra queueing. Receive credit alone permits a backlog.
+		if EstimateQueue(stream) > stream.FirstReceiptDelay {
+			return 0
+		}
+		return HedgeDelayFactor * ConservativeDuration(EstimateForRanking(alternative, bytes))
+	}
+	// A single pair can guide selection for one evidence lifetime. Never
+	// project a small reply into an unbounded wait or grant service credit.
+	work := boundedEstimate(max(pair.spacing, pair.extra).Seconds()*float64(bytes)/float64(pair.bytes), MinimumSampleTime)
+	cost := deliveryCost{startup: alternative.FirstReceiptDelay, work: min(work, evidenceLifetime(pair.base))}
+	return cost.after(EstimateQueue(alternative))
 }
 
 type RescueReason string

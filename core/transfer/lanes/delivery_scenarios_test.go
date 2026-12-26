@@ -17,8 +17,8 @@ func TestDeliveryScenarios(t *testing.T) {
 			BlockBytes, SmallBytes                        uint64
 			SmallMs, FirstMs, GapMs, FastGapMs, SlowGapMs int
 			Pairs                                         []struct {
-				SpacingMs int
-				UseRelay  bool
+				SpacingMs                    float64
+				UseRelay, UseRelayWhenQueued bool
 			}
 		}
 		Ranking struct {
@@ -78,17 +78,34 @@ func TestDeliveryScenarios(t *testing.T) {
 		if primaryLane(ordered, nearby, 0, now) != relay {
 			t.Error("measured throughput displaced a faster nearby reply")
 		}
+		// Three fragments still fit the receive window but take longer than
+		// startup. Only a timed comparison can justify adding to that queue.
+		withQueue := func() *laneState {
+			p := direct.receive.TryReserve(3*scenarios.FragmentBytes, now)
+			defer p.Close()
+			if !direct.receive.Available() {
+				t.Fatal("fixture must leave receive credit")
+			}
+			got, _ := selectLane(direct, WorkOrder{})
+			return got
+		}
+		if withQueue() != relay {
+			t.Error("a busy stream suppressed a trial on an unmeasured lane")
+		}
 		for _, pair := range r.Pairs {
 			first, second := relay.receive.TryReserve(r.SmallBytes, now), relay.receive.TryReserve(r.SmallBytes, now)
 			now = now.Add(ms(r.SmallMs))
 			first.Complete(now)
 			first.Close()
-			now = now.Add(ms(pair.SpacingMs))
+			now = now.Add(time.Duration(pair.SpacingMs * float64(time.Millisecond)))
 			second.Complete(now)
 			second.Close()
 			got, purpose := selectLane(direct, WorkOrder{})
 			if (got == relay) != pair.UseRelay || purpose != lanescheduling.Content || got == nil {
-				t.Errorf("unexpected frontier choice for replies spaced %dms apart", pair.SpacingMs)
+				t.Errorf("unexpected frontier choice for replies spaced %gms apart", pair.SpacingMs)
+			}
+			if queued := withQueue(); queued == nil || (queued == relay) != pair.UseRelayWhenQueued {
+				t.Errorf("unexpected queued frontier choice for replies spaced %gms apart", pair.SpacingMs)
 			}
 			if relay.receive.Load(now).Evidence != lanescheduling.DeliveryResponse {
 				t.Fatal("overlapping replies promoted to sustained delivery")

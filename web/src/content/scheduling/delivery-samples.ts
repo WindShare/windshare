@@ -1,4 +1,4 @@
-import { EVIDENCE_LIFETIME_MILLISECONDS, MINIMUM_SAMPLE_MILLISECONDS, type DeliverySample, type ResponseSample } from './completion'
+import { evidenceLifetimeMilliseconds, MINIMUM_SAMPLE_MILLISECONDS, type DeliverySample, type ResponseSample } from './completion'
 
 const SAMPLE_WINDOW_MILLISECONDS = 250
 const SAMPLE_WEIGHT = 0.25
@@ -23,7 +23,7 @@ export class DeliverySamples {
   #minimumBytes = 0
   #tails: { since: number; bytes: number; rate: number; target: number } | undefined
 
-  get #lifetime(): number { return Math.max(EVIDENCE_LIFETIME_MILLISECONDS, 2 * this.#baseDelay) }
+  get #lifetime(): number { return evidenceLifetimeMilliseconds(this.#baseDelay) }
 
   sample(now: number): DeliverySample {
     if (this.#lastReceipt === undefined) return { kind: 'unknown' }
