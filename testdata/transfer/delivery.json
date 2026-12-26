@@ -6,7 +6,12 @@
     "firstMs": 40,
     "gapMs": 20,
     "fastGapMs": 4,
-    "slowGapMs": 250
+    "slowGapMs": 250,
+    "pairs": [
+      { "spacingMs": 0, "useRelay": false },
+      { "spacingMs": 1, "useRelay": true },
+      { "spacingMs": 4, "useRelay": false }
+    ]
   },
   "ranking": {
     "replyBytes": 24000,

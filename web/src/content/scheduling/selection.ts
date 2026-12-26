@@ -4,10 +4,10 @@ import type { BlockRouteEligibility, BlockTransportRoute } from '../route-policy
 import { LanePerformance } from './performance'
 import { LaneSampling } from './sampling'
 import {
-  compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateCompletion, estimateForRanking,
+  compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateForRanking,
   extrapolatesResponse, fitsReadAhead,
 } from './completion'
-import { PROBE_INTERVAL_MILLISECONDS, fitsFrontier, isExploratoryDispatch, type DispatchPurpose, type RescueReason } from './exploration'
+import { PROBE_INTERVAL_MILLISECONDS, frontierBudgetMilliseconds, isExploratoryDispatch, type DispatchPurpose, type RescueReason } from './exploration'
 
 export interface ContentLane {
   readonly lane: BlockLane
@@ -96,9 +96,12 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork): Conten
   const bytes = demandBytes(item.demand)
   const load = first.receive.load()
   if (!extrapolatesResponse(load.sample, bytes)) return first
-  const alternative = estimateCompletion(load, bytes)
-  return ordered.find(lane => lane !== first && lane.failed === first.failed && lane.receive.available &&
-    fitsFrontier(lane.receive.estimateCompletion(bytes), alternative)) ?? first
+  const budget = completionCost(frontierBudgetMilliseconds(load, bytes), first.route)
+  return ordered.find(lane => {
+    if (lane === first || lane.failed !== first.failed || !lane.receive.available) return false
+    const stream = lane.receive.estimateCompletion(bytes)
+    return stream.evidence === 'service' && completionCost(stream.milliseconds, lane.route) <= budget
+  }) ?? first
 }
 
 function probeOpportunity(lane: ContentLane, primary: ContentLane, item: ContentWork, priority: ContentPriority | undefined,

@@ -1,4 +1,7 @@
-import { conservativeDeliveryMilliseconds, INITIAL_BLOCK_MILLISECONDS, type DeliveryEstimate, type DeliveryProgress } from './completion'
+import {
+  conservativeDeliveryMilliseconds, estimateCompletion, INITIAL_BLOCK_MILLISECONDS, repeatedResponseMilliseconds,
+  type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
+} from './completion'
 
 export const PROBE_INTERVAL_MILLISECONDS = 5000
 export const MINIMUM_RESCUE_MILLISECONDS = 10
@@ -25,10 +28,11 @@ export class LaneRescues {
 
 export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdue' | 'forecast-overdue'
 
-// A stream already beyond the alternative's silence threshold should not
-// monopolize the frontier just because its throughput is known.
-export function fitsFrontier(stream: DeliveryEstimate, alternative: DeliveryEstimate): boolean {
-  return stream.evidence === 'service' && stream.milliseconds <= HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(alternative)
+// Protect a measured stream only until the alternative would merit rescue.
+// Repeated replies may already demonstrate a shorter useful wait.
+export function frontierBudgetMilliseconds(alternative: DeliveryLoad, bytes: number): number {
+  const silence = HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(estimateCompletion(alternative, bytes))
+  return Math.min(silence, repeatedResponseMilliseconds(alternative, bytes))
 }
 
 export function rescueDecision(

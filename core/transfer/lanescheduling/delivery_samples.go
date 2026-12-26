@@ -93,7 +93,7 @@ func (s *deliverySamples) load(now time.Time) DeliveryLoad {
 		}
 	}
 	if load.Evidence == DeliveryResponse && s.run.pairBytes > 0 && now.Sub(s.latest.at) <= s.lifetime() {
-		load.overlap = responseOverlap{base: s.baseDelay, extra: s.run.extra, bytes: s.run.pairBytes}
+		load.overlap = responseOverlap{base: s.baseDelay, extra: s.run.extra, spacing: s.run.spacing, bytes: s.run.pairBytes}
 	}
 	return load
 }
@@ -104,7 +104,7 @@ func (s *deliverySamples) delivered(now, started time.Time, bytes uint64) {
 		// Differencing durations removes the offset between dispatches.
 		s.run.pairBytes = min(bytes, s.latest.Bytes)
 		s.run.bytes += s.run.pairBytes
-		s.run.spacing = max(MinimumSampleTime, now.Sub(s.latest.at))
+		s.run.spacing = now.Sub(s.latest.at)
 		s.run.extra = max(MinimumSampleTime, duration-s.latest.Duration)
 	} else {
 		s.run = responseRun{}

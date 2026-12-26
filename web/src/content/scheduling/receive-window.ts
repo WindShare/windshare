@@ -1,6 +1,7 @@
 import { DeliverySamples } from './delivery-samples'
 import {
-  estimateCompletion, estimateForRanking, estimateQueueMilliseconds, finishAfter, isStale, queuedEstimate, requestCost,
+  estimateCompletion, estimateForRanking, estimateQueueMilliseconds, finishAfter, isStale, MINIMUM_SAMPLE_MILLISECONDS,
+  queuedEstimate, requestCost,
   type DeliveryCost, type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 
@@ -60,7 +61,7 @@ function receiveAheadBytes(samples: DeliverySamples, streaming: boolean): number
   if (!run) return credit
   // Growth is bounded by successful replies and one response delay of
   // traffic. Slower spacing immediately contracts the extra credit.
-  const pipeline = run.pairBytes * samples.baseDelay / run.spacingMilliseconds
+  const pipeline = run.pairBytes * samples.baseDelay / Math.max(MINIMUM_SAMPLE_MILLISECONDS, run.spacingMilliseconds)
   return Math.max(credit, Math.min(run.bytes, pipeline))
 }
 

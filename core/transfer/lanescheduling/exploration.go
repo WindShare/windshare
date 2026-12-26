@@ -64,10 +64,11 @@ func ProbeDue(p *Performance, now time.Time) bool {
 	return p.PendingBytes == 0 && (p.LastAttempt.IsZero() || now.Sub(p.LastAttempt) >= ProbeInterval)
 }
 
-// Do not protect a stream whose queue and delivery already put it beyond
-// the silence threshold for trying the alternative.
-func FitsFrontier(stream, alternative DeliveryEstimate) bool {
-	return stream.Evidence == DeliveryService && stream.Duration <= HedgeDelayFactor*ConservativeDuration(alternative)
+// Protect a measured stream only until the alternative would merit rescue.
+// Repeated replies may already demonstrate a shorter useful wait.
+func FrontierBudget(alternative DeliveryLoad, bytes uint64) time.Duration {
+	silence := HedgeDelayFactor * ConservativeDuration(EstimateCompletion(alternative, bytes))
+	return min(silence, alternative.repeatedResponseTime(bytes))
 }
 
 type RescueReason string

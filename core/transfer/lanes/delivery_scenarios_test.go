@@ -16,6 +16,10 @@ func TestDeliveryScenarios(t *testing.T) {
 		Frontier struct {
 			BlockBytes, SmallBytes                        uint64
 			SmallMs, FirstMs, GapMs, FastGapMs, SlowGapMs int
+			Pairs                                         []struct {
+				SpacingMs int
+				UseRelay  bool
+			}
 		}
 		Ranking struct {
 			ReplyBytes, RequestBytes                        uint64
@@ -73,6 +77,22 @@ func TestDeliveryScenarios(t *testing.T) {
 		set.orderLanesLocked(ordered, nearby)
 		if primaryLane(ordered, nearby, 0, now) != relay {
 			t.Error("measured throughput displaced a faster nearby reply")
+		}
+		for _, pair := range r.Pairs {
+			first, second := relay.receive.TryReserve(r.SmallBytes, now), relay.receive.TryReserve(r.SmallBytes, now)
+			now = now.Add(ms(r.SmallMs))
+			first.Complete(now)
+			first.Close()
+			now = now.Add(ms(pair.SpacingMs))
+			second.Complete(now)
+			second.Close()
+			got, purpose := selectLane(direct, WorkOrder{})
+			if (got == relay) != pair.UseRelay || purpose != lanescheduling.Content || got == nil {
+				t.Errorf("unexpected frontier choice for replies spaced %dms apart", pair.SpacingMs)
+			}
+			if relay.receive.Load(now).Evidence != lanescheduling.DeliveryResponse {
+				t.Fatal("overlapping replies promoted to sustained delivery")
+			}
 		}
 		backlog := direct.receive.TryReserve(r.BlockBytes, now)
 		if got, _ := selectLane(direct, WorkOrder{}); got != relay {

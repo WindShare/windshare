@@ -13,7 +13,7 @@ type ResponseEvidence = Readonly<{
   kind: 'response' | 'stale-response'
   response: ResponseSample | undefined
   firstReceiptMilliseconds: number
-  overlap: { readonly baseMilliseconds: number; readonly extraMilliseconds: number; readonly bytes: number } | undefined
+  overlap: Readonly<{ baseMilliseconds: number; extraMilliseconds: number; spacingMilliseconds: number; bytes: number }> | undefined
   partial?: PartialService
 }>
 export type DeliverySample =
@@ -31,6 +31,17 @@ export interface DeliveryLoad {
 // when most requested bytes are outside the observed reply.
 export function extrapolatesResponse(sample: DeliverySample, bytes: number): boolean {
   return 'response' in sample && bytes > 2 * (sample.response?.bytes ?? 0)
+}
+
+// Repeating the observed pipeline must pay at least the spacing between
+// replies. Coincident callbacks cannot support extrapolation. No service
+// evidence or queue credit is inferred from this projection.
+export function repeatedResponseMilliseconds(load: DeliveryLoad, bytes: number): number {
+  const { sample } = load
+  if (!('response' in sample) || !sample.overlap || sample.overlap.spacingMilliseconds <= 0) return MAXIMUM_ESTIMATE_MILLISECONDS
+  const pair = sample.overlap
+  const workMilliseconds = Math.max(pair.spacingMilliseconds, pair.extraMilliseconds) * bytes / pair.bytes
+  return finishAfter(estimateQueueMilliseconds(load), { startupMilliseconds: sample.firstReceiptMilliseconds, workMilliseconds })
 }
 
 export interface DeliveryEstimate {

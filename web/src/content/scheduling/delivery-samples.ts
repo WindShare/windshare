@@ -31,7 +31,8 @@ export class DeliverySamples {
     // A run of tiny files can keep the path alive without confirming its old rate.
     if (this.#lastService === undefined || (this.#lastReceipt !== this.#lastService && now - this.#lastService > this.#lifetime)) {
       const overlap = !stale && this.#run && this.#latest && now - this.#latest.at <= this.#lifetime
-        ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#run.pairBytes } : undefined
+        ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds,
+          spacingMilliseconds: this.#run.spacingMilliseconds, bytes: this.#run.pairBytes } : undefined
       const sample = { response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay, overlap }
       const tails = this.#tails
       if (!stale && tails && now - tails.since <= this.#lifetime) {
@@ -59,7 +60,7 @@ export class DeliverySamples {
       const pairBytes = Math.min(bytes, this.#latest.bytes)
       this.#run = {
         bytes: (this.#run?.bytes ?? 0) + pairBytes, pairBytes,
-        spacingMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - this.#latest.at),
+        spacingMilliseconds: now - this.#latest.at,
         extraMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, milliseconds - this.#latest.milliseconds),
       }
     } else this.#run = undefined

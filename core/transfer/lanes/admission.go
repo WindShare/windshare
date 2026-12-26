@@ -76,12 +76,12 @@ func (s *Set) admitLaneLocked(state *laneState, demand Demand, claim CapacityCla
 		started: started, expected: expected, load: load, purpose: lanescheduling.Content}, nil, nil
 }
 
-func laneCompletionCost(state *laneState, estimate lanescheduling.DeliveryEstimate) float64 {
+func laneCompletionCost(state *laneState, duration time.Duration) float64 {
 	factor := 1.0
 	if state.route != RouteDirect {
 		factor = lanescheduling.RelayCostFactor
 	}
-	return lanescheduling.Cost(lanescheduling.ConservativeDuration(estimate), factor)
+	return lanescheduling.Cost(duration, factor)
 }
 
 func (a *laneAdmission) progressLocked(now time.Time) lanescheduling.DeliveryProgress {

@@ -119,8 +119,9 @@ it does not imply the entire selected folder is complete.
 
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
 queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
-paths for close estimates. When a block exceeds twice the observed reply size, a ready stream
-that can finish within the rescue window gets the frontier. A small reply need not delay a bulk probe.
+paths for close estimates. Beyond twice the observed reply size, prefer a ready stream that
+can beat both the alternative's rescue deadline and its observed reply spacing projected to
+the new size. A lone small reply cannot establish that pace or delay a bulk probe.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
 for normal allocation. Preview frontiers never become probes.
 At most one exploratory allocation is active, with one start every five seconds. A successful sample

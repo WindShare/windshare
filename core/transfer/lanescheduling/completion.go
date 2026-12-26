@@ -80,8 +80,20 @@ type DeliveryProgress struct {
 }
 
 type responseOverlap struct {
-	base, extra time.Duration
-	bytes       uint64
+	base, extra, spacing time.Duration
+	bytes                uint64
+}
+
+// A repeat of the latest observed pipeline must pay at least the actual
+// spacing between replies. Coincident callbacks cannot support extrapolation.
+// This projection never grants service evidence or changes reservations.
+func (load DeliveryLoad) repeatedResponseTime(bytes uint64) time.Duration {
+	pair := load.overlap
+	if pair.spacing <= 0 || pair.bytes == 0 {
+		return MaximumEstimate
+	}
+	work := boundedEstimate(max(pair.spacing, pair.extra).Seconds()*float64(bytes)/float64(pair.bytes), MinimumSampleTime)
+	return deliveryCost{startup: load.FirstReceiptDelay, work: work}.after(EstimateQueue(load))
 }
 
 // Startup can elapse alongside older work. Only receipts retire the

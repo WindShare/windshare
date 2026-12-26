@@ -245,7 +245,9 @@ func compareLaneDelivery(left, right *laneState, bytes uint64, now time.Time) in
 	if order := lanescheduling.CompareDelivery(leftRank, rightRank); order != 0 {
 		return order
 	}
-	if order := cmp.Compare(laneCompletionCost(left, leftRank), laneCompletionCost(right, rightRank)); order != 0 {
+	leftCost := laneCompletionCost(left, lanescheduling.ConservativeDuration(leftRank))
+	rightCost := laneCompletionCost(right, lanescheduling.ConservativeDuration(rightRank))
+	if order := cmp.Compare(leftCost, rightCost); order != 0 {
 		return order
 	}
 	if order := cmp.Compare(left.inflight, right.inflight); order != 0 {
@@ -265,12 +267,13 @@ func primaryLane(ordered []*laneState, bytes, distance uint64, now time.Time) *l
 	if !load.ExtrapolatesResponse(bytes) {
 		return first
 	}
-	alternative := lanescheduling.EstimateCompletion(load, bytes)
+	budget := laneCompletionCost(first, lanescheduling.FrontierBudget(load, bytes))
 	for _, lane := range ordered[1:] {
 		if lane.failures != first.failures || lane.capacity.kind != capacityReady || !lane.receive.Available() {
 			continue
 		}
-		if lanescheduling.FitsFrontier(lane.receive.EstimateCompletion(bytes, now), alternative) {
+		stream := lane.receive.EstimateCompletion(bytes, now)
+		if stream.Evidence == lanescheduling.DeliveryService && laneCompletionCost(lane, stream.Duration) <= budget {
 			return lane
 		}
 	}
