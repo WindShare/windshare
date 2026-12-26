@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"strconv"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
@@ -22,6 +23,13 @@ const (
 	darwinFunctionalTypeCompanionLink uint32 = 7
 	darwinFunctionalTypeManagement    uint32 = 8
 )
+
+type darwinInterface struct {
+	index int
+	name  string
+	flags net.Flags
+	class string
+}
 
 func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 	if err := ctx.Err(); err != nil {
@@ -176,6 +184,7 @@ func darwinAddresses(
 			continue
 		}
 		ip, ok := darwinAddrIP(ifam.Addrs[unix.RTAX_IFA])
+		ip = ip.Unmap()
 		if !ok || ip.IsLoopback() {
 			continue
 		}
@@ -205,53 +214,91 @@ func darwinAddrIP(raw route.Addr) (netip.Addr, bool) {
 	case *route.Inet4Addr:
 		return netip.AddrFrom4(addr.IP), true
 	case *route.Inet6Addr:
-		return netip.AddrFrom16(addr.IP).Unmap(), true
+		return netip.AddrFrom16(addr.IP), true
 	default:
 		return netip.Addr{}, false
 	}
 }
 
+const darwinRouteDisallowedFlags = unix.RTF_BLACKHOLE | unix.RTF_REJECT | unix.RTF_HOST |
+	unix.RTF_BROADCAST | unix.RTF_MULTICAST | unix.RTF_WASCLONED | unix.RTF_CONDEMNED | unix.RTF_DEAD
+
 func darwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) []Route {
-	rows := make([]darwinRouteRow, 0, len(messages))
+	var routes darwinRouteCollector
 	for _, message := range messages {
 		rm, ok := message.(*route.RouteMessage)
+		if !ok || rm.Err != nil || rm.Flags&unix.RTF_UP == 0 || rm.Flags&darwinRouteDisallowedFlags != 0 {
+			continue
+		}
+		dst, ok := darwinAddrIP(darwinRouteAddr(rm, unix.RTAX_DST))
 		if !ok {
 			continue
 		}
-		rows = append(rows, decodeDarwinRouteRow(rm))
+		var mask netip.Addr
+		if raw := darwinRouteAddr(rm, unix.RTAX_NETMASK); raw != nil {
+			if mask, ok = darwinAddrIP(raw); !ok {
+				continue
+			}
+		}
+		prefix := darwinRoutePrefix(dst, mask)
+		if prefix == 0 {
+			continue
+		}
+		index, gateway := darwinRouteTarget(rm, dst)
+		iface, active := interfaces[index]
+		if index <= 0 || !active {
+			continue
+		}
+		scoped := rm.Flags&unix.RTF_IFSCOPE != 0
+		// On-link defaults on broadcast interfaces are commonly cloning
+		// routes from VM bridges. Only a global tunnel can omit its next hop.
+		tunnel := iface.flags&net.FlagPointToPoint != 0 || iface.class == ClassVPN
+		gateway, eligible := darwinNormalizeRouteGateway(gateway, rm.Flags&unix.RTF_GATEWAY != 0, !scoped && tunnel)
+		if !eligible {
+			continue
+		}
+		family := 6
+		if dst.Is4() {
+			family = 4
+		}
+		routes.add(darwinRouteKey{family: family, index: index, gateway: gateway}, scoped, prefix)
 	}
-	return darwinDefaultRoutes(rows, interfaces)
+	return routes.defaults()
 }
 
-func decodeDarwinRouteRow(rm *route.RouteMessage) darwinRouteRow {
-	row := darwinRouteRow{Index: rm.Index, Flags: rm.Flags, Failed: rm.Err != nil}
-	if len(rm.Addrs) > unix.RTAX_DST && rm.Addrs[unix.RTAX_DST] != nil {
-		if dst, ok := darwinAddrIP(rm.Addrs[unix.RTAX_DST]); ok {
-			row.HasDst, row.Dst = true, dst
+func darwinRouteAddr(rm *route.RouteMessage, slot int) route.Addr {
+	if slot >= len(rm.Addrs) {
+		return nil
+	}
+	return rm.Addrs[slot]
+}
+
+func darwinRouteTarget(rm *route.RouteMessage, dst netip.Addr) (int, netip.Addr) {
+	index := rm.Index
+	raw := darwinRouteAddr(rm, unix.RTAX_GATEWAY)
+	gateway, _ := darwinAddrIP(raw)
+	if gateway.BitLen() != dst.BitLen() || gateway.Is4In6() {
+		gateway = netip.Addr{}
+	}
+	if link, ok := raw.(*route.LinkAddr); ok && index <= 0 {
+		index = link.Index
+	}
+	if ifp, ok := darwinRouteAddr(rm, unix.RTAX_IFP).(*route.LinkAddr); ok && index <= 0 {
+		index = ifp.Index
+	}
+	zone := index
+	if gw, ok := raw.(*route.Inet6Addr); ok && gateway.Is6() && !gateway.IsUnspecified() && gw.ZoneID > 0 {
+		zone = gw.ZoneID
+		if index <= 0 {
+			index = zone
 		}
 	}
-	if len(rm.Addrs) > unix.RTAX_NETMASK && rm.Addrs[unix.RTAX_NETMASK] != nil {
-		row.HasMask = true
-		if mask, ok := darwinAddrIP(rm.Addrs[unix.RTAX_NETMASK]); ok {
-			row.MaskValid, row.Mask = true, mask
-		}
+	return index, darwinAddressZone(gateway, zone)
+}
+
+func darwinAddressZone(ip netip.Addr, index int) netip.Addr {
+	if ip.Is6() && ip.IsLinkLocalUnicast() && index > 0 {
+		return ip.WithZone(strconv.Itoa(index))
 	}
-	if len(rm.Addrs) > unix.RTAX_GATEWAY && rm.Addrs[unix.RTAX_GATEWAY] != nil {
-		switch gw := rm.Addrs[unix.RTAX_GATEWAY].(type) {
-		case *route.Inet4Addr:
-			row.GatewayKind, row.Gateway = darwinGatewayInet, netip.AddrFrom4(gw.IP)
-		case *route.Inet6Addr:
-			row.GatewayKind, row.Gateway, row.GatewayZone = darwinGatewayInet, netip.AddrFrom16(gw.IP), gw.ZoneID
-		case *route.LinkAddr:
-			row.GatewayKind, row.GatewayLinkIndex = darwinGatewayLink, gw.Index
-		default:
-			row.GatewayKind = darwinGatewayOther
-		}
-	}
-	if len(rm.Addrs) > unix.RTAX_IFP {
-		if ifp, ok := rm.Addrs[unix.RTAX_IFP].(*route.LinkAddr); ok {
-			row.IFPIndex = ifp.Index
-		}
-	}
-	return row
+	return ip
 }

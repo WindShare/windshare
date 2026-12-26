@@ -248,7 +248,7 @@ func TestDarwinRoutes(t *testing.T) {
 
 	messages := []route.Message{
 		// Scoped IPv4 default on en0 followed by global default for the same gateway:
-		// deduplicates to one route with Metric 0.
+		// deduplicates to one global route.
 		&route.RouteMessage{
 			Index: 4,
 			Flags: unix.RTF_UP | unix.RTF_GATEWAY | unix.RTF_IFSCOPE,
@@ -267,7 +267,7 @@ func TestDarwinRoutes(t *testing.T) {
 				unix.RTAX_NETMASK: nil,
 			},
 		},
-		// Interface-scoped secondary IPv4 default on en5 retains Metric 1.
+		// Interface-scoped secondary IPv4 default on en5 stays secondary.
 		&route.RouteMessage{
 			Index: 5,
 			Flags: unix.RTF_UP | unix.RTF_GATEWAY | unix.RTF_IFSCOPE,
@@ -297,7 +297,7 @@ func TestDarwinRoutes(t *testing.T) {
 				unix.RTAX_NETMASK: v6Zero,
 			},
 		},
-		// Real interface-scoped IPv6 default on secondary en5 is kept with Metric 1.
+		// Real interface-scoped IPv6 default on secondary en5 stays secondary.
 		&route.RouteMessage{
 			Index: 5,
 			Flags: unix.RTF_UP | unix.RTF_GATEWAY | unix.RTF_IFSCOPE,
@@ -387,7 +387,7 @@ func TestDarwinRoutes(t *testing.T) {
 				unix.RTAX_NETMASK: v4Zero,
 			},
 		},
-		// Split-default /1 routes must NOT be classified as /0 default routes.
+		// Unpaired /1 routes must not contribute a default across families.
 		&route.RouteMessage{
 			Index: 14,
 			Flags: unix.RTF_UP | unix.RTF_GATEWAY,
@@ -726,7 +726,7 @@ func TestDarwinSystemSourceSnapshotLive(t *testing.T) {
 		if r.InterfaceIndex <= 0 || (r.Family != 4 && r.Family != 6) {
 			t.Fatalf("invalid route in snapshot: %+v", r)
 		}
-		if r.Metric != darwinRouteMetricGlobal && r.Metric != darwinRouteMetricScoped {
+		if r.Metric != darwinRouteMetricSplit && r.Metric != darwinRouteMetricGlobal && r.Metric != darwinRouteMetricScoped {
 			t.Fatalf("unexpected route metric %d in route: %+v", r.Metric, r)
 		}
 		if r.Gateway.IsValid() && r.Gateway.WithZone("") == darwinLinkLocalAnycastGateway {
