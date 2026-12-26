@@ -2,6 +2,7 @@ package socketauthority
 
 import (
 	"net/netip"
+	"slices"
 
 	"github.com/pion/ice/v4"
 )
@@ -15,6 +16,30 @@ type addressBinding struct {
 	udpErr   error
 	tcp      tcpEndpoint
 	tcpErr   error
+}
+
+// Only an unbound standby follows the latest network selection. A withdrawn
+// candidate must take its old bind error with it, even if no slots are free.
+func (entry *pathSockets) prepareStandby(ip netip.Addr) bool {
+	for i := range entry.bindings {
+		b := &entry.bindings[i]
+		if !b.hostOnly {
+			continue
+		}
+		if b.udp.mux != nil {
+			return false
+		}
+		if b.source == ip {
+			return true
+		}
+		entry.bindings = slices.Delete(entry.bindings, i, i+1)
+		break
+	}
+	if !ip.IsValid() {
+		return false
+	}
+	entry.bindings = append(entry.bindings, addressBinding{source: ip, hostOnly: true})
+	return true
 }
 
 // Published muxes outlive a claim. Only their membership is copied, so healthy

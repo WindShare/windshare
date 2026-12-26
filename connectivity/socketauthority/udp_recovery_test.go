@@ -105,12 +105,17 @@ func TestUDPRetryProtectsEssentialCapacityFromExploration(t *testing.T) {
 	retry(2)
 }
 
-func TestUDPStandbyDoesNotOccupyMissingPrimarySlot(t *testing.T) {
+func TestUDPStandbyRecoversOnlyAfterPrimaryAndReservationFit(t *testing.T) {
 	first := netip.MustParseAddr("192.0.2.1")
 	second := netip.MustParseAddr("192.0.2.2")
 	standby := netip.MustParseAddr("2001:db8::1")
 	unavailable := first
-	a := recoveryAuthority(t, 2, &unavailable)
+	a := recoveryAuthority(t, 3, &unavailable)
+	held, err := socketRequest(t, a, 2).Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
 	plan := AddressPlan{Primary: []netip.Addr{first, second}, HostOnly: standby}
 	acquire := func() *Lease {
 		t.Helper()
@@ -122,10 +127,101 @@ func TestUDPStandbyDoesNotOccupyMissingPrimarySlot(t *testing.T) {
 		return l
 	}
 	warm := acquire().Endpoints()
+	if len(warm) != 1 || warm[0].Addr() != second || acquire().HostOnly().IsValid() {
+		t.Fatal("standby spent the missing primary's slot")
+	}
 	unavailable = netip.Addr{}
 	retry := acquire()
 	if !slices.Equal(retry.PrimaryAddresses(), plan.Primary) || !slices.Equal(retry.Endpoints()[1:], warm) {
 		t.Fatalf("recovered endpoints=%v, original=%v", retry.Endpoints(), warm)
+	}
+	primaries := retry.Endpoints()
+	if acquire().HostOnly().IsValid() || a.udpReserved != 1 {
+		t.Fatal("standby spent an outstanding reservation")
+	}
+	held.Close()
+	recovered := acquire()
+	udp, _ := recovered.PrimaryEndpoints()
+	if !recovered.SameAllocation(retry) || recovered.HostOnly() != standby ||
+		!slices.Equal(udp, primaries) || a.udpCount != 3 || a.udpReserved != 0 {
+		t.Fatalf("standby recovery changed primary ports or capacity: %v", recovered.Endpoints())
+	}
+}
+
+func TestWarmStandbyWaitsForSurplusAndReleasedICEClaim(t *testing.T) {
+	var unavailable netip.Addr
+	a := recoveryAuthority(t, 3, &unavailable)
+	extra, err := socketRequest(t, a, 2).ReserveOptional()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extra.Close()
+	req := socketRequest(t, a, 1)
+	standby := netip.MustParseAddr("2001:db8::1")
+	reserve := func() *Reservation {
+		t.Helper()
+		r, err := req.Reserve()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	activate := func(r *Reservation) *Lease {
+		t.Helper()
+		l, err := r.Activate(standby)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		return l
+	}
+	lease := activate(reserve())
+	if activate(reserve()).HostOnly().IsValid() {
+		t.Fatal("ordinary standby spent the next receiver's opportunity")
+	}
+	pending := reserve()
+	mux, release, err := lease.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	extra.Close()
+	if activate(pending).HostOnly().IsValid() {
+		t.Fatal("standby changed an active ICE allocation")
+	}
+	release()
+	retry := activate(reserve())
+	if !lease.SameAllocation(retry) || retry.HostOnly() != standby || len(mux.GetListenAddresses()) != 1 {
+		t.Fatalf("standby not recovered on a new snapshot: %v", retry.Endpoints())
+	}
+}
+
+func TestWithdrawnStandbyClearsFailureAndCanReturn(t *testing.T) {
+	standby := netip.MustParseAddr("2001:db8::1")
+	unavailable := standby
+	a := recoveryAuthority(t, 2, &unavailable)
+	primary := netip.MustParseAddr("192.0.2.1")
+	acquire := func(ip netip.Addr) *Lease {
+		t.Helper()
+		plan := AddressPlan{Primary: []netip.Addr{primary}, HostOnly: ip}
+		l, err := a.AcquirePlan([16]byte{1}, 1, [16]byte{1}, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		return l
+	}
+	initial := acquire(standby)
+	if failures, _ := initial.BindFailures(); len(failures) != 1 || failures[0].Address != standby {
+		t.Fatalf("expected one failed standby: %v", failures)
+	}
+	unavailable = netip.Addr{}
+	withdrawn := acquire(netip.Addr{})
+	if failures, _ := withdrawn.BindFailures(); len(failures) != 0 || withdrawn.HostOnly().IsValid() {
+		t.Fatalf("withdrawn standby survived: failures=%v endpoints=%v", failures, withdrawn.Endpoints())
+	}
+	if retry := acquire(standby); !retry.SameAllocation(initial) || retry.HostOnly() != standby {
+		t.Fatalf("standby did not return alongside the original primary: %v", retry.Endpoints())
 	}
 }
 

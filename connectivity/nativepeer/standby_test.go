@@ -86,7 +86,16 @@ func TestUnboundStandbyChangesKeepDirectAndWarmRetry(t *testing.T) {
 			if !lease.SameAllocation(attempt.path.lease) {
 				t.Fatal("standby change discarded warm primary sockets")
 			}
+			if failed != tc.wantFailures {
+				t.Fatal("warm retry attempted an expired standby")
+			}
 			if tc.capacity > 1 {
+				if lease.HostOnly() != next || len(lease.TCPEndpoints()) != 2 {
+					t.Fatalf("warm retry missed the current standby: UDP=%v TCP=%v", lease.Endpoints(), lease.TCPEndpoints())
+				}
+				if udp, tcp := lease.PrimaryEndpoints(); len(udp) != 1 || len(tcp) != 1 {
+					t.Fatalf("standby became eligible for public discovery: %v %v", udp, tcp)
+				}
 				second, err := n.PrepareAttempt(t.Context(), attemptFor(2))
 				if err != nil {
 					t.Fatal(err)

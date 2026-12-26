@@ -163,7 +163,7 @@ func (r *Reservation) ActivateWithRecovery(hostOnly netip.Addr, priority Recover
 	if r.lease != nil {
 		err := r.lease.unavailableLocked()
 		if err == nil {
-			a.recoverUDPLocked(r.lease.entry, priority)
+			err = a.bindUDPLocked(r.lease.entry, plan.HostOnly, priority)
 		}
 		a.mu.Unlock()
 		if err != nil {

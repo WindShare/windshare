@@ -212,9 +212,11 @@ func TestHostOnlyLeaseRetainsPrimaryAndAccountsActualBinds(t *testing.T) {
 			})
 			defer a.Close()
 			plan := AddressPlan{Primary: []netip.Addr{primary}, HostOnly: spare}
-			wantBinds := tc.capacity
 			if tc.staleTunnel {
 				plan.Primary = append(plan.Primary, netip.MustParseAddr("2001:db8::2"))
+			}
+			wantBinds := tc.capacity
+			if tc.staleTunnel || tc.failUDP {
 				wantBinds++
 			}
 			req, err := a.Request([16]byte{1}, 1, [16]byte{2}, plan)

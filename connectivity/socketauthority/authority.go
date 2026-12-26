@@ -163,7 +163,9 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool, 
 			// leases and allocate an isolated replacement below.
 			break
 		}
-		a.recoverUDPLocked(entry, priority)
+		if err := a.bindUDPLocked(entry, plan.HostOnly, priority); err != nil {
+			return nil, err
+		}
 		entry.refs++
 		return &Lease{authority: a, entry: entry}, nil
 	}
@@ -171,16 +173,8 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool, 
 	if a.reservations[key] != nil || free < plan.admissionCost() {
 		return nil, a.udpCapacityLocked(plan.admissionCost())
 	}
-	// A spare host socket must never spend the reserve for a new receiver.
-	reserve := 0
-	if plan.HostOnly.IsValid() {
-		reserve = a.essentialReserveLocked()
-		if optional {
-			reserve = max(reserve, plan.admissionCost())
-		}
-	}
-	entry := &pathSockets{optional: optional, key: key, requested: plan, bindings: plan.bindings(), refs: 1}
-	if err := a.bindUDPLocked(entry, max(plan.admissionCost(), free-reserve)); err != nil {
+	entry := &pathSockets{optional: optional, key: key, requested: plan, bindings: plan.primaryBindings(), refs: 1}
+	if err := a.bindUDPLocked(entry, plan.HostOnly, priority); err != nil {
 		return nil, err
 	}
 	a.entries[entry] = struct{}{}
@@ -189,7 +183,7 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool, 
 }
 
 // BoundHostOnly includes superseded allocations still held by active ICE owners.
-// A reservation alone owns no endpoints and can use the latest standby.
+// Only a bound standby pins its network evidence across retries.
 func (a *Authority) BoundHostOnly(generation uint64) []netip.Addr {
 	a.mu.Lock()
 	defer a.mu.Unlock()
