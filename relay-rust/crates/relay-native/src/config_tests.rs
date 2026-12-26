@@ -71,7 +71,7 @@ fn numeric_hosts_cannot_be_used_as_dns_identities() {
 
 #[test]
 fn endpoint_hosts_reject_unspecified_addresses_but_allow_local_networks() {
-    for host in ["0.0.0.0", "[::]", "[::ffff:0:0]"] {
+    for host in ["0.0.0.0", "[::]", "[::ffff:0:0]", "[::ffff:0.0.0.0]"] {
         let endpoint = format!("ws://{host}:8484/v2/ws");
         let error = Endpoint::parse(&endpoint).expect_err("unspecified endpoint host");
         assert!(
@@ -139,38 +139,40 @@ fn endpoint_identity_uses_exact_public_bytes() {
 }
 
 #[test]
-fn endpoint_rejects_ipv4_mapped_ipv6_and_invalid_path_escapes() {
-    for mapped in [
-        "wss://[::ffff:c000:201]/v2/ws",
-        "ws://[::ffff:7f00:1]:8484/v2/ws",
-        "ws://[::ffff:c0a8:10a]:8484/v2/ws",
+fn mapped_address_errors_identify_the_canonical_replacement() {
+    for (mapped, ipv4) in [
+        ("wss://[::ffff:c000:201]/v2/ws", "192.0.2.1"),
+        ("wss://[::ffff:192.0.2.1]/v2/ws", "192.0.2.1"),
+        ("ws://[::ffff:7f00:1]:8484/v2/ws", "127.0.0.1"),
+        ("ws://[::ffff:192.168.1.10]:8484/v2/ws", "192.168.1.10"),
     ] {
         let error = Endpoint::parse(mapped).expect_err("IPv4-mapped IPv6 must be rejected");
         assert!(
-            error.to_string().contains("IPv4-mapped IPv6"),
+            error.to_string().contains(&format!("use {ipv4} instead")),
             "{mapped}: {error}"
         );
     }
-    for invalid_path in [
-        "wss://relay.example/%ff/v2/ws",
-        "wss://relay.example/%c3%28/v2/ws",
-        "wss://relay.example/%ZZ/v2/ws",
-        "wss://relay.example/base%/v2/ws",
-        "wss://relay.example/%2/v2/ws",
-        "wss://relay.example/%2e/v2/ws",
-        "wss://relay.example/%2e%2e/v2/ws",
+}
+
+#[test]
+fn endpoint_validates_the_original_mount_before_url_normalization() {
+    use windshare_relay_access::endpoint::MountPathError;
+
+    for (mount, reason) in [
+        ("%ff", MountPathError::InvalidUtf8),
+        ("%c3%28", MountPathError::InvalidUtf8),
+        ("%ZZ", MountPathError::InvalidEscape),
+        ("base%", MountPathError::InvalidEscape),
+        ("%2", MountPathError::InvalidEscape),
+        ("%2e", MountPathError::DotSegment),
+        ("base/.%2E", MountPathError::DotSegment),
+        ("%2e%2e", MountPathError::DotSegment),
     ] {
-        assert!(
-            Endpoint::parse(invalid_path).is_err(),
-            "invalid path escape accepted: {invalid_path}"
+        let error = Endpoint::parse(&format!("wss://relay.example/{mount}/v2/ws")).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<MountPathError>(),
+            Some(&reason),
+            "{mount}: {error}"
         );
-    }
-    for valid in [
-        "wss://192.0.2.1/v2/ws",
-        "ws://127.0.0.1:8484/v2/ws",
-        "wss://relay.example/%E6%96%87%E4%BB%B6/v2/ws",
-        "wss://relay.example/a%2Fb/v2/ws",
-    ] {
-        assert!(Endpoint::parse(valid).is_ok(), "{valid}");
     }
 }
