@@ -8,7 +8,7 @@ import { BlockReceiveWindow, type BlockReceiveAdmission } from './scheduling/rec
 import { ContentAdmissions, type ContentAdmission } from './scheduling/admission'
 import type { ContentAdmissionOutcome } from './scheduling/capacity-backoff'
 import { LaneRequests, type RequestSchedulingObservation } from './scheduling/requests'
-import { orderedContentLanes, demandBytes, type ContentLane, type ContentWork } from './scheduling/selection'
+import { selectRescue, demandBytes, type ContentLane, type ContentWork } from './scheduling/selection'
 import { LaneRescues, rescueDecision, type RescueReason, type DispatchPurpose } from './scheduling/exploration'
 import { ContentRaceWon, ContentRaceFailures, raceContent } from './scheduling/race'
 import { OperationRetryError, SessionRuntimeError } from '../session/runtime-types'
@@ -425,14 +425,14 @@ export class LaneSet {
   ): Promise<() => Promise<FetchedBlock>> | undefined {
     if (work.distance() > 0n) return undefined
     work.routes.assertActive()
-    const candidate = orderedContentLanes([...this.#lanes.values()], work).find(lane => attempts.allows(lane))
+    const eligible = (lane: ContentLane) => attempts.allows(lane)
     const decide = (lane: ContentLane) => work.distance() > 0n ? undefined
       : rescueDecision(
           { ...primary.permit.progress(), carrierRetired: !this.#isActiveLane(primary.lane) },
           primary.expected,
           lane.receive.estimateCompletion(demandBytes(work.demand)),
         )
-    if (candidate === undefined || decide(candidate) === undefined) return undefined
+    if (!selectRescue([...this.#lanes.values()], work, eligible, decide)) return undefined
     const base = work.capacity
     const rescueWork: ContentWork = { ...work, capacity: {
       lastServed: () => base?.lastServed() ?? 0,
@@ -445,7 +445,7 @@ export class LaneSet {
         return () => { release?.(); this.#rescues.release() }
       },
     } }
-    return this.#admissions.requestRescue(rescueWork, signal, lane => attempts.allows(lane), decide)
+    return this.#admissions.requestRescue(rescueWork, signal, eligible, decide)
       .then(admission => () => this.#fetchAttempt(admission, work.demand, signal, attempts, work.onReceive))
   }
 

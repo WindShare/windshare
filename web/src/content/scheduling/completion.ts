@@ -7,14 +7,15 @@ const MAXIMUM_ESTIMATE_MILLISECONDS = 60 * 60 * 1000
 const RELAY_COST_FACTOR = 1.1
 const STALE_EVIDENCE_COST_FACTOR = 2
 
+export type ResponseSample = Readonly<{ bytes: number; milliseconds: number }>
 export type DeliverySample =
   | { readonly kind: 'unknown' }
-  | { readonly kind: 'latency' | 'stale-latency'; readonly observedBytes: number; readonly startupMilliseconds: number }
-  | { readonly kind: 'recent' | 'stale'; readonly bytesPerSecond: number; readonly startupMilliseconds: number }
+  | { readonly kind: 'response' | 'stale-response'; readonly response: ResponseSample | undefined; readonly firstReceiptMilliseconds: number }
+  | { readonly kind: 'service' | 'stale-service'; readonly bytesPerSecond: number; readonly firstReceiptMilliseconds: number }
 
 export interface DeliveryLoad {
   readonly remainingBytes: number
-  readonly pendingResponses: number
+  readonly reservedMilliseconds: number
   readonly sample: DeliverySample
 }
 
@@ -33,38 +34,46 @@ export interface DeliveryProgress {
   readonly remaining: DeliveryEstimate
 }
 
-/** A quick small reply cannot promise the same latency for an unseen size. */
-export function estimateStartup(sample: DeliverySample, bytes: number): number {
+/** Only the request's own cost is reserved. Limit extrapolation from small
+ * replies to the bootstrap cost without a discontinuity at the observed size. */
+export function estimateUnqueued(sample: DeliverySample, bytes: number): number {
   if (sample.kind === 'unknown') return INITIAL_BLOCK_MILLISECONDS
-  if ('observedBytes' in sample && bytes > sample.observedBytes) {
-    return Math.max(sample.startupMilliseconds, INITIAL_BLOCK_MILLISECONDS)
+  if ('bytesPerSecond' in sample) {
+    return serviceTime(sample.firstReceiptMilliseconds, bytes, sample.bytesPerSecond)
   }
-  return sample.startupMilliseconds
+  const { response, firstReceiptMilliseconds } = sample
+  if (!response) return Math.max(firstReceiptMilliseconds, INITIAL_BLOCK_MILLISECONDS)
+  const scaled = response.milliseconds * bytes / response.bytes
+  const limit = Math.max(INITIAL_BLOCK_MILLISECONDS, response.milliseconds)
+  return Math.max(firstReceiptMilliseconds, Math.min(limit, scaled))
 }
 
 export function estimateQueueMilliseconds(load: DeliveryLoad): number {
   if (load.remainingBytes === 0) return 0
   const { sample } = load
   if ('bytesPerSecond' in sample) return boundedEstimate(load.remainingBytes * 1000 / sample.bytesPerSecond, 0)
-  // Without a service interval, charge a finite reservation per outstanding
-  // response. A tiny reply tells us nothing about the cost of the next byte.
-  const response = sample.kind === 'unknown' ? INITIAL_BLOCK_MILLISECONDS : sample.startupMilliseconds
-  return boundedEstimate(load.pendingResponses * response, 0)
+  return boundedEstimate(load.reservedMilliseconds, 0)
 }
 
 export function estimateCompletion(load: DeliveryLoad, bytes: number): DeliveryEstimate {
-  return estimateRemaining(load, bytes, estimateStartup(load.sample, bytes))
+  const { sample } = load
+  const delay = 'bytesPerSecond' in sample ? sample.firstReceiptMilliseconds : estimateUnqueued(sample, bytes)
+  return estimateRemaining(load, bytes, delay)
 }
 
-export function estimateRemaining(load: DeliveryLoad, bytes: number, startup: number): DeliveryEstimate {
+function serviceTime(delay: number, bytes: number, bytesPerSecond: number): number {
+  return boundedEstimate(delay + Math.max(bytes, 1) * 1000 / bytesPerSecond, MINIMUM_SAMPLE_MILLISECONDS)
+}
+
+export function estimateRemaining(load: DeliveryLoad, bytes: number, delay: number): DeliveryEstimate {
   const queue = estimateQueueMilliseconds(load)
   // Response latency overlaps queued transmission; charging it for every
   // outstanding block would suppress useful high-latency, high-bandwidth lanes.
   const { sample } = load
   const milliseconds = 'bytesPerSecond' in sample
-    ? Math.max(queue, startup) + Math.max(bytes, 1) * 1000 / sample.bytesPerSecond
-    : queue + startup
-  return { evidence: load.sample.kind, milliseconds: boundedEstimate(milliseconds, MINIMUM_SAMPLE_MILLISECONDS) }
+    ? serviceTime(Math.max(queue, delay), bytes, sample.bytesPerSecond)
+    : boundedEstimate(queue + delay, MINIMUM_SAMPLE_MILLISECONDS)
+  return { evidence: sample.kind, milliseconds }
 }
 
 function boundedEstimate(milliseconds: number, minimum: number): number {
@@ -76,7 +85,7 @@ export function completionCost(milliseconds: number, route: 'direct' | 'applicat
 }
 
 export function isStale(evidence: DeliveryEstimate['evidence']): boolean {
-  return evidence === 'stale' || evidence === 'stale-latency'
+  return evidence === 'stale-service' || evidence === 'stale-response'
 }
 
 /** Old observations can justify one bounded revalidation, never a fresh pipeline. */
@@ -86,7 +95,7 @@ export function conservativeDeliveryMilliseconds(estimate: DeliveryEstimate): nu
 
 /** Only spare capacity predicted to finish before consumption may take read-ahead. */
 export function fitsReadAhead(estimate: DeliveryEstimate, bytes: number, distance: bigint, aggregateRate: number): boolean {
-  return distance > 0n && estimate.evidence === 'recent' && aggregateRate > 0 &&
+  return distance > 0n && estimate.evidence === 'service' && aggregateRate > 0 &&
     estimate.milliseconds <= Number(distance) * bytes * 1000 / aggregateRate
 }
 

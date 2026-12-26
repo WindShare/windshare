@@ -6,20 +6,29 @@ const (
 	receiveAhead        = 250 * time.Millisecond
 	receiveSampleWindow = 250 * time.Millisecond
 	receiveSampleWeight = 0.25
+	// A short final fragment can be mostly framing. Require a substantial
+	// fraction of a normal fragment across the interval before inferring rate.
+	minimumFragmentFraction = 0.5
 )
+
+type timedResponse struct {
+	ResponseSample
+	at time.Time
+}
 
 // A physical lane shares one service clock even when responses interleave.
 type deliverySamples struct {
 	baseDelay    time.Duration
-	response     time.Duration
+	recentDelay  time.Duration
 	firstCredit  float64
-	largestFirst uint64
-	largestAt    time.Time
+	largest      timedResponse
+	latest       timedResponse
 	lastReceipt  time.Time
 	lastService  time.Time
 	rate         float64
 	since        time.Time
 	bytes        uint64
+	minimumBytes uint64
 }
 
 func (s *deliverySamples) lifetime() time.Duration {
@@ -34,14 +43,36 @@ func (s *deliverySamples) evidence(now time.Time) DeliveryEvidence {
 	// Tiny files may keep the lane alive without confirming its last rate.
 	if s.lastService.IsZero() || (!s.lastReceipt.Equal(s.lastService) && now.Sub(s.lastService) > s.lifetime()) {
 		if stale {
-			return DeliveryStaleLatency
+			return DeliveryStaleResponse
 		}
-		return DeliveryLatency
+		return DeliveryResponse
 	}
 	if stale {
-		return DeliveryStale
+		return DeliveryStaleService
 	}
-	return DeliveryRecent
+	return DeliveryService
+}
+
+func (s *deliverySamples) load(now time.Time) DeliveryLoad {
+	load := DeliveryLoad{Evidence: s.evidence(now), FirstReceiptDelay: s.recentDelay}
+	switch {
+	case load.Evidence.HasService():
+		load.FirstReceiptDelay, load.BytesPerSecond = s.baseDelay, s.rate
+	case now.Sub(s.largest.at) <= s.lifetime():
+		load.Response = s.largest.ResponseSample
+	case s.latest.at.Equal(s.lastReceipt) || now.Sub(s.latest.at) <= s.lifetime():
+		load.Response = s.latest.ResponseSample
+	}
+	return load
+}
+
+func (s *deliverySamples) delivered(now, started time.Time, bytes uint64) {
+	// A run of smaller files must not erase or renew the largest recent
+	// complete sample. Even a coalesced burst has a measurable end-to-end cost.
+	s.latest = timedResponse{ResponseSample: ResponseSample{Bytes: bytes, Duration: max(MinimumSampleTime, now.Sub(started))}, at: now}
+	if bytes >= s.largest.Bytes || now.Sub(s.largest.at) > s.lifetime() {
+		s.largest = s.latest
+	}
 }
 
 func (s *deliverySamples) aheadBytes(streaming bool) float64 {
@@ -64,13 +95,10 @@ func (s *deliverySamples) first(now, started time.Time, bytes uint64, receiving 
 	if s.baseDelay == 0 || delay < s.baseDelay {
 		s.baseDelay = delay
 	}
-	if s.response == 0 {
-		s.response = delay
+	if s.recentDelay == 0 {
+		s.recentDelay = delay
 	} else {
-		s.response += time.Duration(receiveSampleWeight * float64(delay-s.response))
-	}
-	if bytes >= s.largestFirst || now.Sub(s.largestAt) > s.lifetime() {
-		s.largestFirst, s.largestAt = bytes, now
+		s.recentDelay += time.Duration(receiveSampleWeight * float64(delay-s.recentDelay))
 	}
 	if now.Sub(s.lastService) > s.lifetime() {
 		s.lastService = time.Time{}
@@ -80,6 +108,7 @@ func (s *deliverySamples) first(now, started time.Time, bytes uint64, receiving 
 	s.firstCredit = float64(bytes) * (s.baseDelay + receiveAhead).Seconds() / delay.Seconds()
 	if !receiving || s.lastReceipt.IsZero() {
 		s.since, s.bytes = now, 0
+		s.minimumBytes = uint64(float64(bytes) * minimumFragmentFraction)
 	}
 	s.lastReceipt = now
 }
@@ -89,7 +118,7 @@ func (s *deliverySamples) continuation(now time.Time, bytes uint64) {
 	s.bytes += bytes
 	elapsed := now.Sub(s.since)
 	// Coalesced callbacks provide bytes but no measurable time interval.
-	if elapsed < MinimumSampleTime {
+	if elapsed < MinimumSampleTime || s.bytes < s.minimumBytes {
 		return
 	}
 	observed := float64(s.bytes) / elapsed.Seconds()

@@ -8,10 +8,10 @@ import (
 func TestFrontierRescuePolicy(t *testing.T) {
 	cold := DeliveryEstimate{Evidence: DeliveryUnknown, Duration: InitialBlockTime}
 	recent := func(duration time.Duration) DeliveryEstimate {
-		return DeliveryEstimate{Evidence: DeliveryRecent, Duration: duration}
+		return DeliveryEstimate{Evidence: DeliveryService, Duration: duration}
 	}
 	stale := func(duration time.Duration) DeliveryEstimate {
-		return DeliveryEstimate{Evidence: DeliveryStale, Duration: duration}
+		return DeliveryEstimate{Evidence: DeliveryStaleService, Duration: duration}
 	}
 	tests := []struct {
 		name        string
@@ -23,7 +23,7 @@ func TestFrontierRescuePolicy(t *testing.T) {
 		{
 			name:     "latency alone cannot beat a moving stream",
 			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 100 * time.Millisecond, Remaining: recent(500 * time.Millisecond)},
-			initial:  recent(600 * time.Millisecond), alternative: DeliveryEstimate{Evidence: DeliveryLatency, Duration: 10 * time.Millisecond},
+			initial:  recent(600 * time.Millisecond), alternative: DeliveryEstimate{Evidence: DeliveryResponse, Duration: 10 * time.Millisecond},
 		},
 		{
 			name: "minimum delay protects transient startup",

@@ -38,7 +38,7 @@ export function rescueDecision(
   if (alternative.evidence !== 'unknown') {
     // Latency can rescue an unanswered request, but cannot prove a faster
     // finish once the current lane has begun delivering fragments.
-    if ((alternative.evidence === 'recent' || alternative.evidence === 'stale' || progress.awaitingFirstReceipt) &&
+    if ((alternative.evidence === 'service' || alternative.evidence === 'stale-service' || progress.awaitingFirstReceipt) &&
         progress.remainingBytes > 0 && progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * alternativeMilliseconds) {
       return 'faster-delivery'
     }

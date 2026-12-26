@@ -19,6 +19,8 @@ type ReceivePermit struct {
 	window      *ReceiveWindow
 	started     time.Time
 	lastReceipt time.Time
+	totalBytes  uint64
+	reserved    time.Duration
 	remaining   uint64
 	first       bool
 	receiving   bool
@@ -38,14 +40,16 @@ func (w *ReceiveWindow) TryReserve(bytes uint64, now time.Time) *ReceivePermit {
 		return nil
 	}
 	// Silent active lanes also need fresh receipt before refilling a pipeline.
-	if evidence := w.samples.evidence(now); evidence.Stale() {
+	load := w.samples.load(now)
+	if load.Evidence.Stale() {
 		w.samples = deliverySamples{}
-	} else if evidence == DeliveryLatency {
+	} else if load.Evidence == DeliveryResponse {
 		w.samples.lastService = time.Time{}
 	}
 	w.active++
 	w.remaining += bytes
-	permit := &ReceivePermit{window: w, started: now, remaining: bytes, first: true}
+	permit := &ReceivePermit{window: w, started: now, remaining: bytes, first: true,
+		totalBytes: bytes, reserved: EstimateUnqueued(load, bytes)}
 	w.responses = append(w.responses, permit)
 	return permit
 }
@@ -79,9 +83,12 @@ func (p *ReceivePermit) Receive(bytes uint64, now time.Time) bool {
 		p.receiving = true
 		w.receiving++
 	}
-	if p.remaining == 0 && p.receiving {
-		p.receiving = false
-		w.receiving--
+	if p.remaining == 0 {
+		w.samples.delivered(now, p.started, p.totalBytes)
+		if p.receiving {
+			p.receiving = false
+			w.receiving--
+		}
 	}
 	return !wasAvailable && w.Available()
 }

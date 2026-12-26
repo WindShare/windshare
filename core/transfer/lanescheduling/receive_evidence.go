@@ -3,17 +3,29 @@ package lanescheduling
 import "time"
 
 func (w *ReceiveWindow) Load(now time.Time) DeliveryLoad {
-	load := DeliveryLoad{RemainingBytes: w.remaining, Evidence: w.samples.evidence(now), Startup: w.samples.response}
-	for _, response := range w.responses {
-		if response.remaining > 0 {
-			load.PendingResponses++
-		}
+	return w.loadBefore(now, nil)
+}
+
+// Freeze only the request's own cost at admission. Until service is known,
+// a small reply on the same lane cannot reprice an outstanding large block.
+func (p *ReceivePermit) reservedTime() time.Duration {
+	return time.Duration(float64(p.reserved) * float64(p.remaining) / float64(p.totalBytes))
+}
+
+func (w *ReceiveWindow) loadBefore(now time.Time, stop *ReceivePermit) DeliveryLoad {
+	load := w.samples.load(now)
+	if stop == nil && load.Evidence.HasService() {
+		load.RemainingBytes = w.remaining
+		return load
 	}
-	if load.Evidence.HasService() {
-		load.Startup = w.samples.baseDelay
-		load.BytesPerSecond = w.samples.rate
-	} else if w.samples.largestAt.Equal(w.samples.lastReceipt) || now.Sub(w.samples.largestAt) <= w.samples.lifetime() {
-		load.ObservedBytes = w.samples.largestFirst
+	for _, response := range w.responses {
+		if response == stop {
+			break
+		}
+		load.RemainingBytes += response.remaining
+		if !load.Evidence.HasService() {
+			load.ReservedTime += response.reservedTime()
+		}
 	}
 	return load
 }
@@ -27,22 +39,22 @@ func (w *ReceiveWindow) EstimateQueue(now time.Time) time.Duration {
 }
 
 func (p *ReceivePermit) Progress(now time.Time) DeliveryProgress {
-	load := p.window.Load(now)
-	load.RemainingBytes, load.PendingResponses = 0, 0
 	// Newer reservations must not postpone an older attempt's prediction.
-	for _, earlier := range p.window.responses {
-		if earlier == p {
-			break
-		}
-		load.RemainingBytes += earlier.remaining
-		if earlier.remaining > 0 {
-			load.PendingResponses++
-		}
-	}
+	load := p.window.loadBefore(now, p)
 	elapsed := max(time.Duration(0), now.Sub(p.started))
-	var startup time.Duration
-	if p.first {
-		startup = max(0, EstimateStartup(load, p.remaining)-elapsed)
+	var remaining DeliveryEstimate
+	if load.Evidence.HasService() {
+		load.FirstReceiptDelay = max(0, load.FirstReceiptDelay-elapsed)
+		if !p.first {
+			load.FirstReceiptDelay = 0
+		}
+		remaining = EstimateCompletion(load, p.remaining)
+	} else {
+		own := p.reservedTime()
+		if p.first {
+			own = max(0, own-elapsed)
+		}
+		remaining = queuedResponse(load, own)
 	}
 	progressAt := p.lastReceipt
 	if progressAt.IsZero() {
@@ -51,6 +63,6 @@ func (p *ReceivePermit) Progress(now time.Time) DeliveryProgress {
 	return DeliveryProgress{
 		RemainingBytes: p.remaining, AwaitingFirstReceipt: p.first, Completed: p.completed || p.closed,
 		Elapsed: elapsed, Silent: max(0, now.Sub(progressAt)),
-		Remaining: estimateRemaining(load, p.remaining, startup),
+		Remaining: remaining,
 	}
 }

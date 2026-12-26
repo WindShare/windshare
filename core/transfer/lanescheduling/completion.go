@@ -17,29 +17,36 @@ const (
 type DeliveryEvidence string
 
 const (
-	DeliveryUnknown      DeliveryEvidence = "unknown"
-	DeliveryLatency      DeliveryEvidence = "latency"
-	DeliveryStaleLatency DeliveryEvidence = "stale-latency"
-	DeliveryRecent       DeliveryEvidence = "recent"
-	DeliveryStale        DeliveryEvidence = "stale"
+	DeliveryUnknown       DeliveryEvidence = "unknown"
+	DeliveryResponse      DeliveryEvidence = "response"
+	DeliveryStaleResponse DeliveryEvidence = "stale-response"
+	DeliveryService       DeliveryEvidence = "service"
+	DeliveryStaleService  DeliveryEvidence = "stale-service"
 )
 
 func (e DeliveryEvidence) Stale() bool {
-	return e == DeliveryStale || e == DeliveryStaleLatency
+	return e == DeliveryStaleService || e == DeliveryStaleResponse
 }
 
 func (e DeliveryEvidence) HasService() bool {
-	return e == DeliveryRecent || e == DeliveryStale
+	return e == DeliveryService || e == DeliveryStaleService
+}
+
+// A complete reply includes its round trip. It can guide nearby sizes without
+// qualifying the lane for speculative reads or speed-based rescue.
+type ResponseSample struct {
+	Bytes    uint64
+	Duration time.Duration
 }
 
 // DeliveryLoad describes network supply, not authenticated plaintext or retained output.
 type DeliveryLoad struct {
-	RemainingBytes   uint64
-	PendingResponses uint32
-	Evidence         DeliveryEvidence
-	BytesPerSecond   float64
-	Startup          time.Duration
-	ObservedBytes    uint64
+	RemainingBytes    uint64
+	ReservedTime      time.Duration
+	Evidence          DeliveryEvidence
+	BytesPerSecond    float64
+	FirstReceiptDelay time.Duration
+	Response          ResponseSample
 }
 
 type DeliveryEstimate struct {
@@ -57,16 +64,22 @@ type DeliveryProgress struct {
 	Remaining            DeliveryEstimate
 }
 
-// EstimateStartup reserves bootstrap time for sizes beyond the largest
-// recent first receipt. Small responses cannot demonstrate bulk capacity.
-func EstimateStartup(load DeliveryLoad, bytes uint64) time.Duration {
+// EstimateUnqueued is the cost this request contributes on its own. Grow
+// smoothly beyond a known size, capping extrapolation at the cold forecast.
+func EstimateUnqueued(load DeliveryLoad, bytes uint64) time.Duration {
 	if load.Evidence == DeliveryUnknown {
 		return InitialBlockTime
 	}
-	if !load.Evidence.HasService() && bytes > load.ObservedBytes {
-		return max(load.Startup, InitialBlockTime)
+	if load.Evidence.HasService() {
+		return estimateService(load, bytes, load.FirstReceiptDelay)
 	}
-	return load.Startup
+	sample := load.Response
+	if sample.Bytes == 0 {
+		return max(load.FirstReceiptDelay, InitialBlockTime)
+	}
+	scaled := sample.Duration.Seconds() * float64(bytes) / float64(sample.Bytes)
+	limit := max(InitialBlockTime, sample.Duration)
+	return max(load.FirstReceiptDelay, min(limit, boundedEstimate(scaled, MinimumSampleTime)))
 }
 
 // EstimateQueue counts only bytes still expected from the transport.
@@ -75,35 +88,32 @@ func EstimateQueue(load DeliveryLoad) time.Duration {
 		return 0
 	}
 	if !load.Evidence.HasService() {
-		// Price each outstanding response once, without extrapolating its
-		// first fragment's size into the cost of arbitrary byte ranges.
-		response := load.Startup
-		if load.Evidence == DeliveryUnknown {
-			response = InitialBlockTime
-		}
-		return boundedEstimate(float64(load.PendingResponses)*response.Seconds(), 0)
+		return min(MaximumEstimate, load.ReservedTime)
 	}
 	return boundedEstimate(float64(load.RemainingBytes)/load.BytesPerSecond, 0)
 }
 
 func EstimateCompletion(load DeliveryLoad, bytes uint64) DeliveryEstimate {
-	return estimateRemaining(load, bytes, EstimateStartup(load, bytes))
+	if !load.Evidence.HasService() {
+		return queuedResponse(load, EstimateUnqueued(load, bytes))
+	}
+	return DeliveryEstimate{Evidence: load.Evidence, Duration: estimateService(load, bytes, max(EstimateQueue(load), load.FirstReceiptDelay))}
 }
 
-func estimateRemaining(load DeliveryLoad, bytes uint64, startup time.Duration) DeliveryEstimate {
-	queue := EstimateQueue(load).Seconds()
-	if !load.Evidence.HasService() {
-		return DeliveryEstimate{Evidence: load.Evidence, Duration: boundedEstimate(queue+startup.Seconds(), MinimumSampleTime)}
-	}
+func queuedResponse(load DeliveryLoad, own time.Duration) DeliveryEstimate {
+	return DeliveryEstimate{Evidence: load.Evidence, Duration: min(MaximumEstimate, max(MinimumSampleTime, EstimateQueue(load)+own))}
+}
+
+func estimateService(load DeliveryLoad, bytes uint64, delay time.Duration) time.Duration {
 	// New response latency overlaps existing transmission, rather than adding
 	// another round trip to every block already in the pipeline.
-	seconds := max(queue, startup.Seconds()) + float64(max(bytes, 1))/load.BytesPerSecond
-	return DeliveryEstimate{Evidence: load.Evidence, Duration: boundedEstimate(seconds, MinimumSampleTime)}
+	seconds := delay.Seconds() + float64(max(bytes, 1))/load.BytesPerSecond
+	return boundedEstimate(seconds, MinimumSampleTime)
 }
 
 // FitsReadAhead admits spare capacity only when it should finish before consumption.
 func FitsReadAhead(estimate DeliveryEstimate, bytes, distance uint64, aggregateRate float64) bool {
-	return distance > 0 && estimate.Evidence == DeliveryRecent && aggregateRate > 0 &&
+	return distance > 0 && estimate.Evidence == DeliveryService && aggregateRate > 0 &&
 		estimate.Duration.Seconds() <= float64(distance)*float64(bytes)/aggregateRate
 }
 

@@ -131,9 +131,9 @@ Inconclusive trials retry after 15, 30, then at most 60 seconds. Baseline path r
 progress-counter reset, or 10 seconds without network demand rearms exploration; a measured
 result clears inconclusive history. Initial connectivity and recovery keep their own policy.
 
-Each content lane starts one cold block request, then uses unique fragment receipt to admit
-more work before the current block finishes. Another request starts when unfinished payload falls
-below measured response delay plus 250 ms of traffic, within the receiver's existing concurrency budget.
+Each content lane starts one cold block request. First receipt grants limited admission credit.
+Complete responses guide nearby sizes. Timed continuations with enough payload establish sustained
+throughput, allowing up to 250 ms of extra traffic beyond the response delay while streaming.
 Cold starts can add one response round trip before filling a fast lane. Idle measurements expire;
 cancellation releases queued admission without starting a protocol inactivity
 deadline. Browser `content_scheduling.admission` records include the wait, unfinished bytes and
@@ -149,8 +149,7 @@ of exploration. Canceled attempts retain lease ownership until they settle. Idle
 
 Directory, revision, and lease requests use a separate latency router with per-kind response samples,
 pending request reservations, and content queue estimates. Before throughput is measured, each
-outstanding content block contributes its own initial cost; the next request's size cannot inflate
-existing work. Reservations remain charged until blocks settle. These requests are never duplicated
+block reserves its own estimated time, reduced in proportion to received bytes. These requests are never duplicated
 for measurement. Inspect `request_scheduling` for request costs/outcomes and `content_scheduling` for
 independent allocations and rescues; connection status alone does not identify a transfer bottleneck.
 Browser download speed samples received sealed-object bytes, including repeated attempts, separately

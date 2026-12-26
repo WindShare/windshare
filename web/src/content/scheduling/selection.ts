@@ -4,7 +4,7 @@ import type { BlockRouteEligibility, BlockTransportRoute } from '../route-policy
 import { LanePerformance } from './performance'
 import { LaneSampling } from './sampling'
 import { compareDelivery, completionCost, conservativeDeliveryMilliseconds, fitsReadAhead } from './completion'
-import { PROBE_INTERVAL_MILLISECONDS, isExploratoryDispatch, type DispatchPurpose } from './exploration'
+import { PROBE_INTERVAL_MILLISECONDS, isExploratoryDispatch, type DispatchPurpose, type RescueReason } from './exploration'
 
 export interface ContentLane {
   readonly lane: BlockLane
@@ -68,6 +68,20 @@ export function orderedContentLanes(
     .map(candidate => candidate.lane)
 }
 
+// An ordinary ranking can favor a quick small reply that has no authority
+// to overtake a moving stream. Only wait for credit on a justified rescue.
+export function selectRescue(
+  lanes: readonly ContentLane[], work: ContentWork, eligible: (lane: ContentLane) => boolean,
+  decide: (lane: ContentLane) => RescueReason | undefined,
+): { lane: ContentLane; reason: RescueReason } | undefined {
+  for (const lane of orderedContentLanes(lanes, work)) {
+    if (!eligible(lane)) continue
+    const reason = decide(lane)
+    if (reason !== undefined) return { lane, reason }
+  }
+  return undefined
+}
+
 function probeOpportunity(lane: ContentLane, item: ContentWork, priority: ContentPriority | undefined,
   now: number, globalDue: number): { at: number; purpose: 'probe' | 'sample' } {
   if (item.priority === priority && lane.sampling.available(demandBytes(item.demand), now)) {
@@ -110,7 +124,7 @@ export class ContentAllocation {
       if (primary === undefined || primary.receive.available || item.distance() === 0n) return primary
       const aggregateRate = ordered.reduce((rate, lane) => {
         const sample = lane.receive.load().sample
-        return rate + (sample.kind === 'recent' ? sample.bytesPerSecond : 0)
+        return rate + (sample.kind === 'service' ? sample.bytesPerSecond : 0)
       }, 0)
       return ordered.find(lane => lane.receive.available &&
         fitsReadAhead(lane.receive.estimateCompletion(demandBytes(item.demand)), demandBytes(item.demand), item.distance(), aggregateRate)) ?? primary

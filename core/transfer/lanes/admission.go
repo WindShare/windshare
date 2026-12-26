@@ -100,11 +100,12 @@ func blockDemandBytes(demand Demand) uint64 {
 func (s *Set) queueRescue(ctx context.Context, request Request, attempted map[Identity]struct{}, primary *laneAdmission) *pendingAdmission {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if request.Order != nil && request.Order().Distance > 0 {
+	if (len(s.lanes) == 1 && s.lanes[primary.identity.ID] == primary.laneState) ||
+		(request.Order != nil && request.Order().Distance > 0) {
 		return nil
 	}
 	now, bytes := s.now(), blockDemandBytes(request.Demand)
-	var best *laneState
+	progress := primary.progressLocked(now)
 	for _, candidate := range s.lanes {
 		if _, tried := attempted[candidate.identity]; tried {
 			continue
@@ -112,20 +113,15 @@ func (s *Set) queueRescue(ctx context.Context, request Request, attempted map[Id
 		if s.contentSuspensions[candidate.identity.ID] != nil || !s.contentRoutePolicy.Allows(candidate.route) {
 			continue
 		}
-		if best == nil || compareLaneDelivery(candidate, best, bytes, now) < 0 {
-			best = candidate
+		if lanescheduling.RescueDecision(progress, primary.expected, candidate.receive.EstimateCompletion(bytes, now)) != "" {
+			s.allocationSequence++
+			pending := &pendingAdmission{ctx: ctx, request: request, attempted: maps.Clone(attempted),
+				rescueOf: primary, resolved: make(chan struct{}), queuedAt: now, sequence: s.allocationSequence}
+			s.pending = append(s.pending, pending)
+			return pending
 		}
 	}
-	// Healthy transfers and single-path sessions need no queued rescue object.
-	// Once due, allocation rechecks this evidence when physical credit arrives.
-	if best == nil || lanescheduling.RescueDecision(primary.progressLocked(now), primary.expected, best.receive.EstimateCompletion(bytes, now)) == "" {
-		return nil
-	}
-	s.allocationSequence++
-	pending := &pendingAdmission{ctx: ctx, request: request, attempted: maps.Clone(attempted),
-		rescueOf: primary, resolved: make(chan struct{}), queuedAt: s.now(), sequence: s.allocationSequence}
-	s.pending = append(s.pending, pending)
-	return pending
+	return nil
 }
 
 func (s *Set) takeRescue(pending *pendingAdmission) (*laneAdmission, <-chan struct{}, bool) {
@@ -183,9 +179,19 @@ func (s *Set) allocateRescueLocked(pending *pendingAdmission, now time.Time) {
 	}
 	bytes := blockDemandBytes(pending.request.Demand)
 	s.orderLanesLocked(ordered, bytes)
-	best := ordered[0]
-	reason := lanescheduling.RescueDecision(pending.rescueOf.progressLocked(now), pending.rescueOf.expected, best.receive.EstimateCompletion(bytes, now))
-	if reason == "" || !best.receive.Available() {
+	progress := pending.rescueOf.progressLocked(now)
+	// A low response estimate may win ordinary work without qualifying to
+	// overtake a moving stream. Wait for credit on the best justified rescue.
+	var best *laneState
+	var reason lanescheduling.RescueReason
+	for _, candidate := range ordered {
+		reason = lanescheduling.RescueDecision(progress, pending.rescueOf.expected, candidate.receive.EstimateCompletion(bytes, now))
+		if reason != "" {
+			best = candidate
+			break
+		}
+	}
+	if best == nil || !best.receive.Available() {
 		return
 	}
 	if !s.exploration.Acquire(lanescheduling.Rescue, now) {

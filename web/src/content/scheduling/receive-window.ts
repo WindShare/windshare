@@ -1,6 +1,6 @@
 import { DeliverySamples } from './delivery-samples'
 import {
-  estimateCompletion, estimateQueueMilliseconds, estimateRemaining, estimateStartup, isStale,
+  estimateCompletion, estimateQueueMilliseconds, estimateRemaining, estimateUnqueued, isStale,
   type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 
@@ -9,7 +9,8 @@ export interface BlockReceiveAdmission {
   readonly unfinishedBytes: number
   readonly aheadBytes: number
   readonly bytesPerSecond: number
-  readonly startupMilliseconds: number
+  readonly firstReceiptMilliseconds: number
+  readonly unqueuedMilliseconds: number
   readonly queueMilliseconds: number
 }
 
@@ -23,11 +24,17 @@ export interface BlockReceivePermit {
 
 interface IncomingResponse {
   readonly started: number
+  readonly totalBytes: number
+  readonly reservedMilliseconds: number
   remaining: number
   first: boolean
   completed: boolean
   closed: boolean
   lastReceiptAt: number | undefined
+}
+
+function reservedTime(response: IncomingResponse): number {
+  return response.reservedMilliseconds * response.remaining / response.totalBytes
 }
 
 /**
@@ -58,8 +65,20 @@ export class BlockReceiveWindow {
   get unfinishedBytes(): number { return this.#remainingBytes }
 
   load(now = this.#now()): DeliveryLoad {
-    const pendingResponses = [...this.#responses].filter(response => response.remaining > 0).length
-    return { remainingBytes: this.#remainingBytes, pendingResponses, sample: this.#samples.sample(now) }
+    return this.#loadBefore(now)
+  }
+
+  #loadBefore(now: number, stop?: IncomingResponse): DeliveryLoad {
+    const sample = this.#samples.sample(now)
+    if (!stop && 'bytesPerSecond' in sample) return { remainingBytes: this.#remainingBytes, reservedMilliseconds: 0, sample }
+    let remainingBytes = 0, reservedMilliseconds = 0
+    // Later admissions cannot move an existing request's predicted finish.
+    for (const response of this.#responses) {
+      if (response === stop) break
+      remainingBytes += response.remaining
+      if (!('bytesPerSecond' in sample)) reservedMilliseconds += reservedTime(response)
+    }
+    return { remainingBytes, reservedMilliseconds, sample }
   }
 
   estimateCompletion(bytes: number): DeliveryEstimate { return estimateCompletion(this.load(), bytes) }
@@ -68,21 +87,16 @@ export class BlockReceiveWindow {
   #progress(response: IncomingResponse): DeliveryProgress {
     const now = this.#now()
     const elapsedMilliseconds = Math.max(0, now - response.started)
-    const load = this.load(now)
-    let remainingBytes = 0, pendingResponses = 0
-    // Later admissions cannot move an existing request's predicted finish.
-    for (const earlier of this.#responses) {
-      if (earlier === response) break
-      remainingBytes += earlier.remaining
-      if (earlier.remaining > 0) pendingResponses++
-    }
+    const load = this.#loadBefore(now, response)
     const { sample } = load
-    const startup = response.first ? Math.max(0, estimateStartup(sample, response.remaining) - elapsedMilliseconds) : 0
+    let delay = reservedTime(response)
+    if ('bytesPerSecond' in sample) delay = response.first ? sample.firstReceiptMilliseconds : 0
+    if (response.first) delay = Math.max(0, delay - elapsedMilliseconds)
     return {
       remainingBytes: response.remaining, awaitingFirstReceipt: response.first,
       completed: response.completed || response.closed, elapsedMilliseconds,
       silentMilliseconds: Math.max(0, now - (response.lastReceiptAt ?? response.started)),
-      remaining: estimateRemaining({ remainingBytes, pendingResponses, sample }, response.remaining, startup),
+      remaining: estimateRemaining(load, response.remaining, delay),
     }
   }
 
@@ -109,10 +123,11 @@ export class BlockReceiveWindow {
     const load = this.load(started)
     const { sample } = load
     if (isStale(sample.kind)) this.#samples = new DeliverySamples()
-    else if (sample.kind === 'latency') this.#samples.expireService()
+    else if (sample.kind === 'response') this.#samples.expireService()
     this.#active += 1
     this.#remainingBytes += bytes
     const response: IncomingResponse = {
+      totalBytes: bytes, reservedMilliseconds: estimateUnqueued(sample, bytes),
       started, remaining: bytes, first: true, completed: false, closed: false, lastReceiptAt: undefined,
     }
     this.#responses.add(response)
@@ -136,14 +151,18 @@ export class BlockReceiveWindow {
         this.#samples.continuation(now, received)
       }
       if (response.remaining > 0 && !receiving) { receiving = true; this.#receiving += 1 }
-      if (response.remaining === 0 && receiving) { receiving = false; this.#receiving -= 1 }
+      if (response.remaining === 0) {
+        this.#samples.delivered(now, started, bytes)
+        if (receiving) { receiving = false; this.#receiving -= 1 }
+      }
       if (!wasAvailable && this.available) this.#notifyAvailable()
     }
     return {
       admission: Object.freeze({
         waitedMilliseconds: started - queuedAt, unfinishedBytes: this.#remainingBytes,
         aheadBytes: this.#samples.aheadBytes(this.#receiving > 0), bytesPerSecond: 'bytesPerSecond' in sample ? sample.bytesPerSecond : 0,
-        startupMilliseconds: estimateStartup(sample, bytes),
+        firstReceiptMilliseconds: sample.kind === 'unknown' ? 0 : sample.firstReceiptMilliseconds,
+        unqueuedMilliseconds: response.reservedMilliseconds,
         queueMilliseconds: estimateQueueMilliseconds(load),
       }),
       progress: () => this.#progress(response),

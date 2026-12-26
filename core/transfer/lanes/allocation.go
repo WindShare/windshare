@@ -261,7 +261,7 @@ func (s *Set) pendingCandidateLocked(pending *pendingAdmission, ordered []*laneS
 	// Exploration owns a distinct queued block. Protect a lone interactive
 	// frontier, while allowing independent readers and bounded read-ahead to learn.
 	evidence := primary.receive.Load(now).Evidence
-	if (evidence == lanescheduling.DeliveryRecent || evidence == lanescheduling.DeliveryLatency) && active > 0 &&
+	if evidence != lanescheduling.DeliveryUnknown && !evidence.Stale() && active > 0 &&
 		(pending.order.Distance > 0 || (pending.order.Priority != Preview && active > 1)) {
 		for _, candidate := range ordered[1:] {
 			if candidate.capacity.kind == capacityReady && candidate.failures == 0 && candidate.receive.Available() && candidate.performance.PendingBytes == 0 &&
@@ -280,7 +280,7 @@ func (s *Set) pendingCandidateLocked(pending *pendingAdmission, ordered []*laneS
 	var aggregateRate float64
 	for _, lane := range ordered {
 		load := lane.receive.Load(now)
-		if load.Evidence == lanescheduling.DeliveryRecent {
+		if load.Evidence == lanescheduling.DeliveryService {
 			aggregateRate += load.BytesPerSecond
 		}
 	}

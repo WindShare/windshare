@@ -4,8 +4,8 @@ import { MINIMUM_RESCUE_MILLISECONDS, rescueDecision, type RescueReason } from '
 
 describe('browser frontier rescue policy', () => {
   const cold: DeliveryEstimate = { evidence: 'unknown', milliseconds: INITIAL_BLOCK_MILLISECONDS }
-  const recent = (milliseconds: number): DeliveryEstimate => ({ evidence: 'recent', milliseconds })
-  const stale = (milliseconds: number): DeliveryEstimate => ({ evidence: 'stale', milliseconds })
+  const recent = (milliseconds: number): DeliveryEstimate => ({ evidence: 'service', milliseconds })
+  const stale = (milliseconds: number): DeliveryEstimate => ({ evidence: 'stale-service', milliseconds })
   const cases: {
     name: string; progress: Omit<DeliveryProgress, 'awaitingFirstReceipt'>; initial: DeliveryEstimate
     alternative: DeliveryEstimate; reason?: RescueReason
@@ -13,7 +13,7 @@ describe('browser frontier rescue policy', () => {
     {
       name: 'latency alone cannot beat a moving stream',
       progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 100, silentMilliseconds: 0, remaining: recent(500) },
-      initial: recent(600), alternative: { evidence: 'latency', milliseconds: 10 },
+      initial: recent(600), alternative: { evidence: 'response', milliseconds: 10 },
     },
     {
       name: 'minimum delay protects transient startup',

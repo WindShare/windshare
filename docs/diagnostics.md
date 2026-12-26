@@ -120,6 +120,7 @@ The same controls are available through `window.windshareDiagnostics`:
 ### Key Browser Events
 
 - `content_scheduling`: Dispatched block requests, lane selection, standby probes, and throughput metrics (see [performance](performance.md#content-paths)).
+- `content_delivery` records expected and elapsed time for winning blocks. Match `dispatch_sequence` to `content_scheduling`.
 - `operation_recovery`: Operation retry decisions, protocol generation, and available lanes.
 - `connection_recovery`: Attempt, generation, wait reason, delay and per-round relay selection. `relay_eligibility` explains stop rechecks, invalidation and cooldowns between attempts.
 - `interruption_decision` (active) and `checkpoint_decision` (retained) explain stop evidence and original relay coverage. An authenticated sender stop makes relay coverage inapplicable. Follow `task_id` through `settlement` and `cleanup` for the actual result.

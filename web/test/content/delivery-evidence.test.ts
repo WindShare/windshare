@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { FileGeometry } from '../../src/content/geometry'
 import { BlockReceiveWindow } from '../../src/content/scheduling/receive-window'
 import { EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS } from '../../src/content/scheduling/completion'
-import { ContentAllocation, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
+import { ContentAllocation, selectRescue, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
+import { rescueDecision } from '../../src/content/scheduling/exploration'
 import { LanePerformance } from '../../src/content/scheduling/performance'
 import { LaneSampling } from '../../src/content/scheduling/sampling'
 
@@ -24,6 +25,82 @@ function lane(id: number, route: ContentLane['route'], now: () => number): Conte
 }
 
 describe('delivery evidence and allocation', () => {
+  it('keeps nearby sizes on direct and lets an idle relay serve a small file during a large reservation', () => {
+    let now = 0
+    const direct = lane(1, 'direct', () => now)
+    const relay = lane(2, 'application-relay', () => now)
+    const first = direct.receive.tryAcquire(8192)!
+    const second = relay.receive.tryAcquire(32768)!
+    now = 10; first.complete(); first.close()
+    now = 50; second.complete(); second.close()
+    const choose = (bytes: number) => {
+      const file = { ...descriptor, exactSize: BigInt(bytes), geometry: new FileGeometry(BigInt(bytes), BigInt(MIB)) }
+      const task = { ...work, demand: { ...work.demand, descriptor: file } }
+      const selected = new ContentAllocation().select([task], [direct, relay], now, () => true)
+      return selected.kind === 'dispatch' && selected.assignment.lane
+    }
+    for (const bytes of [8192, 8193, 12288]) expect(choose(bytes)).toBe(direct)
+    const large = direct.receive.tryAcquire(MIB)!
+    direct.inflight++
+    expect(direct.receive.available).toBe(false)
+    expect(choose(4096)).toBe(relay)
+    large.close()
+  })
+
+  it.each([[65449, 2], [65536, 2], [128000, 0.5]])(
+    'uses the complete %i-byte reply across a %d ms gap without inferring bulk capacity', (bytes, gap) => {
+      const fragment = 65448
+      let now = 0
+      const receive = new BlockReceiveWindow(() => now)
+      const p = receive.tryAcquire(bytes)!
+      now = 10; p.receive(fragment)
+      now += gap; p.receive(bytes - fragment + 64); p.close()
+      expect(receive.estimateCompletion(bytes)).toEqual({ evidence: 'response', milliseconds: now })
+      expect(receive.estimateCompletion(MIB).milliseconds).toBeLessThanOrEqual(INITIAL_BLOCK_MILLISECONDS)
+    },
+  )
+
+  it('charges only each reservation’s own remaining share even after unrelated receipts', () => {
+    let now = 0
+    const receive = new BlockReceiveWindow(() => now)
+    const seed = receive.tryAcquire(8192)!
+    now = 10; seed.complete(); seed.close()
+    const small = receive.tryAcquire(8192)!
+    const large = receive.tryAcquire(MIB)!
+    expect(receive.estimateQueueMilliseconds()).toBe(10 + INITIAL_BLOCK_MILLISECONDS)
+    now += 20; small.complete(); small.close()
+    expect(receive.estimateQueueMilliseconds()).toBe(INITIAL_BLOCK_MILLISECONDS)
+    large.receive(MIB / 2)
+    expect(receive.estimateQueueMilliseconds()).toBe(INITIAL_BLOCK_MILLISECONDS / 2)
+    expect(large.progress().remaining.milliseconds).toBe(INITIAL_BLOCK_MILLISECONDS / 2)
+    large.close()
+    expect(receive.estimateQueueMilliseconds()).toBe(0)
+  })
+
+  it('skips cheaper small-reply evidence when choosing a faster rescue for a moving frontier', () => {
+    let now = 0
+    const fragment = 65448
+    const slow = lane(1, 'direct', () => now)
+    const small = lane(2, 'application-relay', () => now)
+    const bulk = lane(3, 'turn', () => now)
+    const initial = slow.receive.estimateCompletion(MIB)
+    const primary = slow.receive.tryAcquire(MIB)!
+    const tiny = small.receive.tryAcquire(4096)!
+    const stream = bulk.receive.tryAcquire(128000)!
+    now = 50; primary.receive(fragment)
+    now = 125; stream.receive(fragment)
+    now = 135; stream.receive(128000 - fragment); stream.close()
+    now = 160; tiny.complete(); tiny.close()
+    for (now = 200; now <= 650; now += 150) primary.receive(fragment)
+    now = 700
+    expect(small.receive.estimateCompletion(MIB).milliseconds).toBeLessThan(bulk.receive.estimateCompletion(MIB).milliseconds)
+    const choice = selectRescue([slow, small, bulk], work, item => item !== slow,
+      item => rescueDecision(primary.progress(), initial, item.receive.estimateCompletion(MIB)))
+    expect(choice?.lane).toBe(bulk)
+    expect(choice?.reason).toBe('faster-delivery')
+    primary.close()
+  })
+
   it('keeps the fast lane and its queue price after an isolated tiny response', () => {
     let now = 0
     const fast = lane(1, 'application-relay', () => now)
@@ -63,12 +140,12 @@ describe('delivery evidence and allocation', () => {
     second.complete()
     first.close(); second.close()
     const estimate = receive.estimateCompletion(1024)
-    expect(estimate.evidence).toBe('latency')
+    expect(estimate.evidence).toBe('response')
     expect(estimate.milliseconds).toBeGreaterThan(70)
     expect(estimate.milliseconds).toBeLessThan(71)
-    expect(receive.estimateCompletion(MIB)).toEqual({ evidence: 'latency', milliseconds: INITIAL_BLOCK_MILLISECONDS })
+    expect(receive.estimateCompletion(MIB)).toEqual({ evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS })
     const pending = receive.tryAcquire(MIB)!
-    expect(receive.estimateQueueMilliseconds()).toBe(estimate.milliseconds)
+    expect(receive.estimateQueueMilliseconds()).toBe(INITIAL_BLOCK_MILLISECONDS)
     expect(receive.tryAcquire(MIB)).toBeUndefined()
     pending.close()
   })
@@ -82,13 +159,14 @@ describe('delivery evidence and allocation', () => {
     now += 5
     stream.receive(64 * 1024)
     stream.close()
-    expect(receive.load().sample.kind).toBe('recent')
+    expect(receive.load().sample.kind).toBe('service')
     now += EVIDENCE_LIFETIME_MILLISECONDS / 2
     const tiny = receive.tryAcquire(200)!
     now += 70
     tiny.complete(); tiny.close()
     now += EVIDENCE_LIFETIME_MILLISECONDS / 2
-    expect(receive.load().sample.kind).toBe('latency')
+    expect(receive.load().sample.kind).toBe('response')
+    expect(receive.estimateCompletion(200).milliseconds).toBe(70)
     const recheck = receive.tryAcquire(MIB)!
     expect(receive.tryAcquire(MIB)).toBeUndefined()
     recheck.close()
@@ -104,7 +182,7 @@ describe('delivery evidence and allocation', () => {
     now += 100
     partial.complete()
     expect(receive.unfinishedBytes).toBe(0)
-    expect(receive.load().sample.kind).toBe('latency')
+    expect(receive.load().sample.kind).toBe('response')
     partial.close()
   })
 
@@ -114,7 +192,7 @@ describe('delivery evidence and allocation', () => {
     const first = receive.tryAcquire(MIB)!
     now = 100
     first.receive(MIB / 2)
-    expect(receive.estimateCompletion(MIB)).toEqual({ evidence: 'latency', milliseconds: 100 + INITIAL_BLOCK_MILLISECONDS })
+    expect(receive.estimateCompletion(MIB)).toEqual({ evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS / 2 + INITIAL_BLOCK_MILLISECONDS })
     const before = first.progress().remaining
     const next = receive.tryAcquire(MIB)!
     expect(first.progress().remaining).toEqual(before)
@@ -124,7 +202,7 @@ describe('delivery evidence and allocation', () => {
     expect(first.progress().remainingBytes).toBe(0)
     expect(receive.unfinishedBytes).toBe(MIB)
     first.close(); next.close()
-    expect(receive.load().pendingResponses).toBe(0)
+    expect(receive.load().reservedMilliseconds).toBe(0)
   })
 
   it.each([true, false])('admits one revalidation while relearning (previous attempt closed: %s)', closed => {
@@ -134,7 +212,7 @@ describe('delivery evidence and allocation', () => {
     now = 10
     warm.receive(MIB); if (closed) warm.close()
     now += EVIDENCE_LIFETIME_MILLISECONDS + 1
-    expect(receive.estimateCompletion(MIB).evidence).toBe('stale-latency')
+    expect(receive.estimateCompletion(MIB).evidence).toBe('stale-response')
     const first = receive.tryAcquire(MIB)!
     expect(receive.estimateCompletion(MIB).evidence).toBe('unknown')
     expect(receive.tryAcquire(MIB)).toBeUndefined()
@@ -209,7 +287,7 @@ describe('delivery evidence and allocation', () => {
     expect(receive.load().sample).toEqual(before)
     now = 310; next.receive(MIB / 4)
     const after = receive.load().sample
-    expect(after.kind === 'recent' && before.kind === 'recent' && after.bytesPerSecond < before.bytesPerSecond).toBe(true)
+    expect(after.kind === 'service' && before.kind === 'service' && after.bytesPerSecond < before.bytesPerSecond).toBe(true)
     next.close()
   })
 

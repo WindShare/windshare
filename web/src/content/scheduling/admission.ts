@@ -1,4 +1,7 @@
-import { ContentAllocation, demandBytes, orderedContentLanes, type ContentAssignment, type ContentLane, type ContentSelection, type ContentWork } from './selection'
+import {
+  ContentAllocation, demandBytes, orderedContentLanes, selectRescue,
+  type ContentAssignment, type ContentLane, type ContentSelection, type ContentWork,
+} from './selection'
 import type { BlockRouteEligibility } from '../route-policy'
 import type { BlockReceivePermit } from './receive-window'
 import { RESCUE_POLL_MILLISECONDS, type DispatchPurpose, type RescueReason } from './exploration'
@@ -191,10 +194,8 @@ export class ContentAdmissions {
     // into a long, irrevocable duplicate.
     for (const work of candidates) {
       if (work.intent.kind !== 'rescue') continue
-      const lane = orderedContentLanes(ready, work).find(work.intent.eligible)
-      if (lane === undefined || !lane.receive.available) continue
-      const reason = work.intent.decide(lane)
-      if (reason !== undefined) return { kind: 'dispatch', assignment: { work, lane, purpose: 'rescue', reason } }
+      const rescue = selectRescue(ready, work, work.intent.eligible, work.intent.decide)
+      if (rescue?.lane.receive.available) return { kind: 'dispatch', assignment: { work, purpose: 'rescue', ...rescue } }
     }
     const content = candidates.filter(work => work.intent.kind === 'content')
     const selection = this.#allocation.select(content, ready, now, (lane, work) => work.intent.eligible(lane))

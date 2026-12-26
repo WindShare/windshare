@@ -45,7 +45,7 @@ func TestParallelSingleReceiptsDoNotMeasureService(t *testing.T) {
 	first.Close()
 	second.Close()
 	estimate := w.EstimateCompletion(1024, now)
-	if estimate.Evidence != DeliveryLatency || estimate.Duration <= 70*time.Millisecond || estimate.Duration >= 71*time.Millisecond {
+	if estimate.Evidence != DeliveryResponse || estimate.Duration <= 70*time.Millisecond || estimate.Duration >= 71*time.Millisecond {
 		t.Fatalf("parallel replies lost the recent response latency: %+v", estimate)
 	}
 	if got := w.EstimateCompletion(1<<20, now); got.Duration != InitialBlockTime {
@@ -53,8 +53,8 @@ func TestParallelSingleReceiptsDoNotMeasureService(t *testing.T) {
 	}
 	p := w.TryReserve(1<<20, now)
 	defer p.Close()
-	if w.EstimateQueue(now) != estimate.Duration || w.Available() {
-		t.Fatal("one latency sample admitted a backlog or extrapolated a byte rate")
+	if w.EstimateQueue(now) != InitialBlockTime || w.Available() {
+		t.Fatal("a large reservation must retain its own cost until receipt")
 	}
 }
 
@@ -67,7 +67,7 @@ func TestServiceExpiresWhileSmallResponsesKeepLaneActive(t *testing.T) {
 	now = now.Add(5 * time.Millisecond)
 	stream.Receive(64<<10, now)
 	stream.Close()
-	if w.Load(now).Evidence != DeliveryRecent {
+	if w.Load(now).Evidence != DeliveryService {
 		t.Fatal("missing service sample")
 	}
 	now = now.Add(EvidenceLifetime / 2)
@@ -76,8 +76,11 @@ func TestServiceExpiresWhileSmallResponsesKeepLaneActive(t *testing.T) {
 	tiny.Complete(now)
 	tiny.Close()
 	now = now.Add(EvidenceLifetime / 2)
-	if got := w.Load(now); got.Evidence != DeliveryLatency || got.BytesPerSecond != 0 {
+	if got := w.Load(now); got.Evidence != DeliveryResponse || got.BytesPerSecond != 0 {
 		t.Fatalf("single receipt refreshed service: %+v", got)
+	}
+	if got := w.EstimateCompletion(200, now); got.Duration != 70*time.Millisecond {
+		t.Fatalf("expiring the large sample also discarded the recent small reply: %+v", got)
 	}
 	recheck := w.TryReserve(1<<20, now)
 	defer recheck.Close()
@@ -96,8 +99,65 @@ func TestOnlyTimedContinuationsMeasureService(t *testing.T) {
 	p.Receive(1024, now)
 	now = now.Add(100 * time.Millisecond)
 	p.Complete(now)
-	if got := w.Load(now); got.Evidence != DeliveryLatency || w.UnfinishedBytes() != 0 {
+	if got := w.Load(now); got.Evidence != DeliveryResponse || w.UnfinishedBytes() != 0 {
 		t.Fatalf("settlement manufactured a service interval: %+v", got)
+	}
+}
+
+func TestCompleteBurstsAndShortTailsProvideSizeButNotCapacity(t *testing.T) {
+	const fragment = 65448
+	start := time.Unix(1, 0)
+	first := start.Add(10 * time.Millisecond)
+	for _, tc := range []struct {
+		bytes uint64
+		gap   time.Duration
+	}{
+		{fragment + 1, 2 * time.Millisecond},
+		{64 << 10, 2 * time.Millisecond},
+		{128000, time.Millisecond / 2},
+	} {
+		var w ReceiveWindow
+		p := w.TryReserve(tc.bytes, start)
+		p.Receive(fragment, first)
+		end := first.Add(tc.gap)
+		p.Receive(tc.bytes-fragment+64, end)
+		p.Close()
+		got := w.EstimateCompletion(tc.bytes, end)
+		if got.Evidence != DeliveryResponse || got.Duration != end.Sub(start) {
+			t.Fatalf("lost complete response for %d bytes: %+v", tc.bytes, got)
+		}
+		if bulk := w.EstimateCompletion(1<<20, end); bulk.Duration > InitialBlockTime {
+			t.Fatalf("short tail repriced unrelated work: %+v", bulk)
+		}
+	}
+}
+
+func TestReservationExcludesOtherWorkAndDrainsOnReceipt(t *testing.T) {
+	const small = 8192
+	now := time.Unix(1, 0)
+	var w ReceiveWindow
+	seed := w.TryReserve(small, now.Add(-10*time.Millisecond))
+	seed.Complete(now)
+	seed.Close()
+	one := w.TryReserve(small, now)
+	defer one.Close()
+	two := w.TryReserve(1<<20, now)
+	defer two.Close()
+	if queue := w.EstimateQueue(now); queue != 10*time.Millisecond+InitialBlockTime {
+		t.Fatalf("earlier work counted twice: %v", queue)
+	}
+	now = now.Add(20 * time.Millisecond)
+	one.Complete(now)
+	if queue := w.EstimateQueue(now); queue != InitialBlockTime {
+		t.Fatalf("other reply repriced the outstanding reservation: %v", queue)
+	}
+	two.Receive(1<<19, now)
+	if queue := w.EstimateQueue(now); queue != InitialBlockTime/2 || two.Progress(now).Remaining.Duration != queue {
+		t.Fatalf("remaining budget doesn't match progress: %v, %+v", queue, two.Progress(now))
+	}
+	two.Close()
+	if queue := w.EstimateQueue(now); queue != 0 {
+		t.Fatalf("cancelled work remains charged: %v", queue)
 	}
 }
 
@@ -109,7 +169,7 @@ func TestDeliveryProgressExcludesNewerReservationsAndReceivedBytes(t *testing.T)
 	defer first.Close()
 	now = now.Add(100 * time.Millisecond)
 	first.Receive(block/2, now)
-	if got := window.EstimateCompletion(block, now); got.Evidence != DeliveryLatency || got.Duration != 100*time.Millisecond+InitialBlockTime {
+	if got := window.EstimateCompletion(block, now); got.Evidence != DeliveryResponse || got.Duration != InitialBlockTime/2+InitialBlockTime {
 		t.Fatal(got)
 	}
 	before := first.Progress(now).Remaining
@@ -132,7 +192,7 @@ func TestDeliveryProgressExcludesNewerReservationsAndReceivedBytes(t *testing.T)
 	beforeTrailing := window.Load(now)
 	now = now.Add(50 * time.Millisecond)
 	first.Receive(128, now)
-	if after := window.Load(now); after.BytesPerSecond != beforeTrailing.BytesPerSecond || after.Startup != beforeTrailing.Startup {
+	if after := window.Load(now); after.BytesPerSecond != beforeTrailing.BytesPerSecond || after.FirstReceiptDelay != beforeTrailing.FirstReceiptDelay {
 		t.Fatalf("trailing receipt altered delivery load: before=%+v after=%+v", beforeTrailing, after)
 	}
 	trailing := first.Progress(now.Add(10 * time.Millisecond))
@@ -145,7 +205,7 @@ func TestDeliveryProgressExcludesNewerReservationsAndReceivedBytes(t *testing.T)
 	}
 	first.Close()
 	next.Close()
-	if window.Load(now).PendingResponses != 0 {
+	if window.Load(now).ReservedTime != 0 {
 		t.Fatal("closed reservations retained network work")
 	}
 }
@@ -163,7 +223,7 @@ func TestIdleDeliveryEvidenceExpiresWithoutPreventingColdStart(t *testing.T) {
 		}
 		defer warm.Close()
 		now = now.Add(EvidenceLifetime + time.Millisecond)
-		if window.Load(now).Evidence != DeliveryStaleLatency {
+		if window.Load(now).Evidence != DeliveryStaleResponse {
 			t.Fatal("old receipt retained current authority")
 		}
 		first := window.TryReserve(block, now)
@@ -178,12 +238,12 @@ func TestIdleDeliveryEvidenceExpiresWithoutPreventingColdStart(t *testing.T) {
 }
 
 func TestRecentEvidenceOutranksBootstrapButNotOtherMeasuredCapacity(t *testing.T) {
-	recent := DeliveryEstimate{Evidence: DeliveryRecent, Duration: time.Second}
+	recent := DeliveryEstimate{Evidence: DeliveryService, Duration: time.Second}
 	unknown := DeliveryEstimate{Evidence: DeliveryUnknown, Duration: InitialBlockTime}
-	stale := DeliveryEstimate{Evidence: DeliveryStale, Duration: time.Millisecond}
+	stale := DeliveryEstimate{Evidence: DeliveryStaleService, Duration: time.Millisecond}
 	if CompareDelivery(recent, unknown) >= 0 || CompareDelivery(recent, stale) != 0 ||
 		ConservativeDuration(stale) != 2*time.Millisecond ||
-		CompareDelivery(recent, DeliveryEstimate{Evidence: DeliveryRecent, Duration: time.Millisecond}) != 0 {
+		CompareDelivery(recent, DeliveryEstimate{Evidence: DeliveryService, Duration: time.Millisecond}) != 0 {
 		t.Fatal("bootstrap must rank after observations; stale observations require conservative cost")
 	}
 }
@@ -203,7 +263,7 @@ func TestStreamingCapacitySurvivesStartupButRespondsToSlowerFragments(t *testing
 	defer next.Close()
 	now = now.Add(100 * time.Millisecond)
 	next.Receive(block/2, now)
-	if got := receive.Load(now); got.BytesPerSecond != before.BytesPerSecond || got.Startup != before.Startup {
+	if got := receive.Load(now); got.BytesPerSecond != before.BytesPerSecond || got.FirstReceiptDelay != before.FirstReceiptDelay {
 		t.Fatal("new response latency corrupted streaming capacity")
 	}
 	now = now.Add(100 * time.Millisecond)
@@ -225,12 +285,12 @@ func TestTrailingOverheadPreservesRateAcrossStreamingAndNextStartup(t *testing.T
 	// response delay so neither streaming nor whole-response sampling runs.
 	now = now.Add(60 * time.Millisecond)
 	first.Receive(128, now)
-	if got := single.Load(now); got.BytesPerSecond != baseline.BytesPerSecond || got.Startup != baseline.Startup {
+	if got := single.Load(now); got.BytesPerSecond != baseline.BytesPerSecond || got.FirstReceiptDelay != baseline.FirstReceiptDelay {
 		t.Fatalf("within-delay trailing receipt collapsed rate: before=%+v after=%+v", baseline, got)
 	}
 	now = now.Add(150 * time.Millisecond)
 	first.Receive(64, now)
-	if got := single.Load(now); got.BytesPerSecond != baseline.BytesPerSecond || got.Startup != baseline.Startup {
+	if got := single.Load(now); got.BytesPerSecond != baseline.BytesPerSecond || got.FirstReceiptDelay != baseline.FirstReceiptDelay {
 		t.Fatalf("late trailing receipt collapsed rate: before=%+v after=%+v", baseline, got)
 	}
 	first.Complete(now)
@@ -256,7 +316,7 @@ func TestTrailingOverheadPreservesRateAcrossStreamingAndNextStartup(t *testing.T
 
 	now = now.Add(50 * time.Millisecond)
 	b.Receive(block/2, now)
-	if got := stream.Load(now); got.BytesPerSecond != established.BytesPerSecond || got.Startup != established.Startup {
+	if got := stream.Load(now); got.BytesPerSecond != established.BytesPerSecond || got.FirstReceiptDelay != established.FirstReceiptDelay {
 		t.Fatalf("trailing receipt broke next response startup retention: want=%+v got=%+v", established, got)
 	}
 }
