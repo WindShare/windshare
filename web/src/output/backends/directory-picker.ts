@@ -1,5 +1,6 @@
 import { classifyNativeError, type NativeErrorClass } from '../../transfer/fault'
 import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
+import { isMiBrowser, type BrowserIdentity } from './browser-identity'
 
 export interface DirectoryPickerWindow {
   readonly showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>
@@ -11,14 +12,10 @@ export const IMMEDIATE_PICKER_ABORT_MS = 100
 const ANDROID_WEBVIEW_UA = /\bAndroid\b.*(?:;\s*wv\b|\bVia\/)/i
 const ANDROID_WEBVIEW_BRAND = 'Android WebView'
 
-export interface DirectoryPickerNavigator {
-  readonly userAgent?: string
-  readonly userAgentData?: { readonly brands?: readonly { readonly brand: string }[] }
-}
-
-export function hasUnverifiedDirectoryPicker(browser?: DirectoryPickerNavigator): boolean {
+export function hasUnverifiedDirectoryPicker(browser?: BrowserIdentity): boolean {
+  // Mi Browser can reject both picker modes with AbortError before showing any dialog.
+  if (isMiBrowser(browser)) return true
   // WebView delegates folder selection to its host, which can replace the UA with Chrome's.
-  // Either signal warrants a working alternative until the picker returns a handle.
   return ANDROID_WEBVIEW_UA.test(browser?.userAgent ?? '') ||
     browser?.userAgentData?.brands?.some(({ brand }) => brand === ANDROID_WEBVIEW_BRAND) === true
 }

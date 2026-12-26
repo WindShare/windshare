@@ -20,7 +20,7 @@ WindShare recommends a save method based on browser capabilities, available stor
 | **Browser workspace** | Retains content in OPFS, then starts a browser download when allowed; otherwise choose **Save**. Used for large single files and uncompressed ZIPs. The retained result remains available for another export. |
 | **Direct browser download** | Used automatically for small single files (up to 16 MiB) and as a fallback when OPFS is unavailable. Progress cannot survive a page reload. |
 
-In Mi Browser, WindShare recommends a ZIP for APKs when it fits to avoid app store interception. Allow space for the ZIP, the extracted APK and any browser copy. To download the APK directly, choose **Other ways to save**.
+In Mi Browser, WindShare prefers ZIP when space allows because the folder picker may close immediately and the app store may intercept APKs. Allow space for the ZIP, extracted files and any browser copy. Choose **Other ways to save** to try the folder picker or download an APK directly.
 
 Folder downloads preserve accepted names up to 255 UTF-8 bytes. When the browser or filesystem rejects a name (for example, a reserved device name, a browser-restricted extension, or an overlong name), WindShare deterministically saves it with a safe `.windshare-<hash>` token—preserving a compatible file extension when the browser accepts it—and shows a live notice while downloading. Once the download finishes or stops, open task details to copy original names, copy a plaintext restore command, or save a restoration manifest/script on demand (no extra files are written during download). Download as a ZIP archive to preserve original catalog names directly, subject to the extractor's filesystem limits.
 

@@ -14,7 +14,8 @@ import type { SettledTransferJobResult } from '../../transfer/job'
 import type { ReceiveStore } from '../store/database'
 import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type StoredTaskFileSummary, type TaskTargetRecord } from '../store/types'
 import { minimumTreeZipBytes, singleFileZipBytes } from '../zip/policy'
-import { hasUnverifiedDirectoryPicker, type DirectoryPickerNavigator, type DirectoryPickerWindow } from './directory-picker'
+import type { BrowserIdentity } from './browser-identity'
+import { hasUnverifiedDirectoryPicker, type DirectoryPickerWindow } from './directory-picker'
 import {
   browserHandoffProfile,
   singleFileArchive,
@@ -32,7 +33,7 @@ export const MISSING_COMMITTED_FILE_MESSAGE = 'Missing committed browser file'
 
 export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSupportRuntime, DirectoryPickerWindow {
   readonly indexedDB?: IDBFactory
-  readonly navigator?: DirectoryPickerNavigator & {
+  readonly navigator?: BrowserIdentity & {
     readonly locks?: LockManager
     readonly storage?: StorageManager
   }
@@ -46,7 +47,7 @@ export interface BrowserOutputCapabilities extends FileDownloadPolicy {
    * Directory picker capability usable by the FSA save backend (requires both
    * IndexedDB for task persistence and `showDirectoryPicker`):
    * - `unavailable`: API/IndexedDB missing, or runtime proved the picker cannot open.
-   * - `unverified`: a WebView advertises the picker but has yet to return a handle.
+   * - `unverified`: a host known to dismiss the picker has yet to return a handle.
    * - `available`: standard host, or an unverified host that already returned a directory handle.
    */
   readonly directoryPicker: DirectoryPickerCapability
@@ -124,7 +125,7 @@ export async function probeBrowserOutputCapabilities(
   const navigator = portable ? windowPort.navigator : undefined
   const base = Object.freeze({
     indexedDb, directoryPicker, portable, opfs: false, availableStorageBytes: null,
-    ...browserHandoffProfile(navigator?.userAgent),
+    ...browserHandoffProfile(navigator),
   })
   if (!indexedDb || !portable) return base
   const storage = navigator?.storage

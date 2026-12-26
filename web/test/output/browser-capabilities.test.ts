@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  planArtifactOffers,
   probeBrowserOutputCapabilities,
   type BrowserOutputWindow,
 } from '../../src/output/backends/contract'
@@ -55,6 +56,38 @@ function createWindowPort(options: Readonly<{
 describe('probeBrowserOutputCapabilities', () => {
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it.each([
+    { ua: 'XiaoMi/MiuiBrowser/20.27.1010901', brand: 'Chromium', primary: 'opfs:zip', alternative: 'fsa:tree' },
+    { ua: 'MiBrowser/20', brand: 'Chromium', primary: 'opfs:zip', alternative: 'fsa:tree' },
+    { ua: '', brand: 'XiaoMiBrowser', primary: 'opfs:zip', alternative: 'fsa:tree' },
+    { ua: '', brand: 'Google Chrome', primary: 'fsa:tree', alternative: 'opfs:zip' },
+  ])('chooses a folder download on Xiaomi hardware by browser ($ua, $brand)', async ({ ua, brand, primary, alternative }) => {
+    const { Worker, workers } = createDeferredProbeWorker()
+    const port = createWindowPort({ getDirectory: vi.fn(), Worker })
+    const showDirectoryPicker = vi.fn()
+    const pending = probeBrowserOutputCapabilities({
+      ...port,
+      showDirectoryPicker,
+      navigator: {
+        ...port.navigator,
+        userAgent: `Mozilla/5.0 (Linux; Android 16; Xiaomi) Chrome/135.0 Mobile Safari/537.36 ${ua}`,
+        userAgentData: { brands: [{ brand }] },
+      },
+    })
+    workers[0]!.onmessage?.(new MessageEvent('message', { data: { supported: true } }))
+    const offers = planArtifactOffers({
+      epoch: 1n, selectionKey: 'album', capabilities: await pending,
+      shape: {
+        kind: 'tree', suggestedName: 'Album', rootPath: ['Album'], complete: false,
+        knownDirectoryCount: 1, knownFileCount: 0, knownPathBytes: 5, knownBytes: 0n,
+      },
+    })
+    expect(offers).toMatchObject({
+      kind: 'ready', primary: { choiceId: primary }, alternatives: [{ choiceId: alternative }],
+    })
+    expect(showDirectoryPicker).not.toHaveBeenCalled()
   })
 
   it('delegates OPFS probing solely to the worker and estimates available storage on supported replies', async () => {
