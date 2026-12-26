@@ -31,13 +31,15 @@ func (a *Authority) startCloseLocked(entry *pathSockets) *socketClosure {
 		delete(a.entries, entry)
 		a.udpCount -= len(entry.mux.endpoints)
 		a.tcpCount -= entry.tcpCount()
-		// Transfer one slot before waking competing admissions. A canceled
-		// retry leaves the entire release available to the queue.
-		if next := entry.primarySuccessor; next != nil && !next.settled {
-			next.udpSlots = 1
-			a.udpReserved++
+		// Credit only physically closed sockets, before another waiter
+		// can take them. Surplus and canceled transfers return to the pool.
+		if next := entry.successor; next != nil && !next.settled {
+			moved := min(next.pendingUDP, len(entry.mux.endpoints))
+			next.pendingUDP -= moved
+			next.udpSlots += moved
+			a.udpReserved += moved
 		}
-		entry.primarySuccessor = nil
+		entry.successor = nil
 		a.notifyLocked()
 		closing.err = err
 		close(closing.done)

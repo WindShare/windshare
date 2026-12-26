@@ -96,6 +96,7 @@ type pathResources struct {
 	generation                    uint64
 	content                       bool
 	provider                      *PreparedAttempt
+	recoverySequence              uint64
 	demandIDs                     map[reachability.Endpoint]string
 	permissions                   pathPermissions
 	changes                       chan Change

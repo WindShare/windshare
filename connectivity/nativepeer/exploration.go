@@ -1,15 +1,19 @@
 package nativepeer
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
+	"slices"
+
+	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
 // A predecessor can still own ICE after the receiver loses the path.
 // Only a different path can keep the session connected during replacement.
 func (n *NativePeerConnectivity) hasOtherDirectLocked(subject pathKey) bool {
 	for key, path := range n.paths {
-		if key.session == subject.session && key.path != subject.path && path.connected() {
+		if key.session == subject.session && key.path != subject.path && path.coversReceiver() {
 			return true
 		}
 	}
@@ -19,7 +23,7 @@ func (n *NativePeerConnectivity) hasOtherDirectLocked(subject pathKey) bool {
 // Admission must never acquire the native lock while dispatching. The waiter
 // can check current connections after dispatch without reversing lock order.
 func (w *admissionWaiter) signalPressure() {
-	if w.capacity == nil {
+	if w.capacity == nil || w.transfer != nil {
 		return
 	}
 	select {
@@ -45,24 +49,35 @@ func (p *PreparedAttempt) reclaimSpare(ctx context.Context, w *admissionWaiter, 
 	n := p.native
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed || n.yielding || p.ctx.Err() != nil || n.paths[p.key] != p.path ||
-		p.generation != n.generation || n.hasOtherDirectLocked(p.key) {
+	if n.yielding || !p.canStartLocked(ctx) || n.hasOtherDirectLocked(p.key) {
 		return
 	}
-	key, spare := n.sparePathLocked(p.path)
-	if spare == nil {
+	missing := w.sockets.Shortage(changed)
+	if missing == 0 {
 		return
 	}
-	// A release may already have satisfied the waiter, or made its warm
-	// sockets reusable. Let dispatch retry before giving up any provider.
+	spares := n.planYieldLocked(p.path, missing, true)
+	if len(spares) == 0 {
+		return
+	}
+	donors := make([]*socketauthority.Lease, len(spares))
+	for i, spare := range spares {
+		donors[i] = spare.path.lease
+	}
+	// Dispatch may already have granted this waiter. Bind the release to
+	// this request before making any irreversible changes to other paths.
 	g := n.config.Admission
 	g.mu.Lock()
-	blocked := ctx.Err() == nil && w.permit == nil && w.err == nil && w.sockets.NeedsRelease(changed)
-	g.mu.Unlock()
-	if !blocked {
+	if ctx.Err() != nil || p.ctx.Err() != nil || w.permit != nil || w.err != nil || w.transfer != nil {
+		g.mu.Unlock()
 		return
 	}
-	p.yieldSpareLocked(key, spare, "admission")
+	w.transfer = w.sockets.ReserveFrom(changed, donors)
+	committed := w.transfer != nil
+	g.mu.Unlock()
+	if committed {
+		p.yieldLocked(spares, "admission")
+	}
 }
 
 // A warm retry already has a usable LAN fallback. Never queue it for a
@@ -75,25 +90,27 @@ func (p *PreparedAttempt) reclaimPrimaryLocked(ctx context.Context) <-chan struc
 		!p.permit.sockets.NeedsPrimarySlot() || n.hasOtherDirectLocked(p.key) {
 		return nil
 	}
-	key, spare := n.sparePathLocked(p.path)
-	if spare == nil || (spare.connected() && !p.path.activeContent(n.config.Now())) ||
-		ctx.Err() != nil || p.ctx.Err() != nil || !p.permit.sockets.ReservePrimaryFrom(spare.lease) {
+	spares := n.planYieldLocked(p.path, 1, p.path.activeContent(n.config.Now()))
+	if len(spares) == 0 || ctx.Err() != nil || p.ctx.Err() != nil || !p.permit.sockets.ReservePrimaryFrom(spares[0].path.lease) {
 		return nil
 	}
 	n.primaryYieldedIn[p.key.session] = p.generation
-	return p.yieldSpareLocked(key, spare, "first_primary")
+	return p.yieldLocked(spares, "first_primary")
 }
 
-func (p *PreparedAttempt) yieldSpareLocked(key pathKey, spare *pathResources, reason string) <-chan struct{} {
+func (p *PreparedAttempt) yieldLocked(spares []sparePath, reason string) <-chan struct{} {
 	n := p.native
-	slog.Debug("direct_capacity_yield", "generation", p.generation, "waiting_session", p.key.session,
-		"waiting_path", p.key.path, "yielding_session", key.session, "yielding_path", key.path,
-		"admitted", spare.connected(), "reason", reason)
 	n.yielding = true
-	attempts := n.detachPathLocked(key, spare)
+	attempts := make([]*PreparedAttempt, 0, len(spares))
+	for _, spare := range spares {
+		slog.Debug("direct_capacity_yield", "generation", p.generation, "waiting_session", p.key.session,
+			"waiting_path", p.key.path, "attempt", p.request.Binding.AttemptID, "yielding_session", spare.key.session,
+			"yielding_path", spare.key.path, "admitted", spare.direct, "udp_slots", spare.slots, "reason", reason)
+		attempts = append(attempts, n.detachPathLocked(spare.key, spare.path)...)
+	}
 	done := make(chan struct{})
-	// Physical close may need the native lock. Join outside it and allow at
-	// most one retirement until the released capacity has been accounted for.
+	// Provider close may need the native lock. Let all donors close before
+	// deciding whether the remaining queue needs another retirement.
 	n.operations.Go(func() {
 		abortAttempts(attempts)
 		n.mu.Lock()
@@ -105,19 +122,69 @@ func (p *PreparedAttempt) yieldSpareLocked(key pathKey, spare *pathResources, re
 	return done
 }
 
-func (n *NativePeerConnectivity) sparePathLocked(requester *pathResources) (pathKey, *pathResources) {
-	var candidate pathKey
-	var spare *pathResources
+type sparePath struct {
+	key    pathKey
+	path   *pathResources
+	slots  int
+	direct bool
+}
+
+// A batch can include several optional paths from one session. Count the
+// surviving lanes across the entire decision, including earlier selections.
+func (n *NativePeerConnectivity) planYieldLocked(requester *pathResources, missing int, allowDirect bool) []sparePath {
+	remaining := make(map[[16]byte]int)
+	var candidates []sparePath
 	for key, path := range n.paths {
-		if path == requester || path.retired || path.lease == nil || !path.lease.Optional() {
+		if path.retired || path.lease == nil || path.generation != n.generation {
 			continue
 		}
-		if !path.connected() {
-			return key, path
+		direct := path.coversReceiver()
+		if direct {
+			remaining[key.session]++
 		}
-		if spare == nil && n.hasOtherDirectLocked(key) {
-			candidate, spare = key, path
+		if path == requester || !path.lease.Optional() || path.replacingProvider() || (direct && !allowDirect) {
+			continue
+		}
+		if slots := path.lease.ReleasableUDP(); slots > 0 {
+			candidates = append(candidates, sparePath{key, path, slots, direct})
 		}
 	}
-	return candidate, spare
+	return selectSpares(candidates, remaining, missing)
+}
+
+func selectSpares(candidates []sparePath, remaining map[[16]byte]int, missing int) []sparePath {
+	slices.SortFunc(candidates, func(a, b sparePath) int {
+		if a.direct != b.direct {
+			if a.direct {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(b.slots, a.slots)
+	})
+	selected := candidates[:0]
+	total := 0
+	for _, spare := range candidates {
+		if spare.direct {
+			if remaining[spare.key.session] <= 1 {
+				continue
+			}
+			remaining[spare.key.session]--
+		}
+		selected = append(selected, spare)
+		total += spare.slots
+		if total >= missing {
+			// A large donor may make some probes unnecessary. Drop the
+			// smallest ones first so fewer paths have to restart.
+			slices.Reverse(selected)
+			return slices.DeleteFunc(selected, func(s sparePath) bool {
+				if total-s.slots < missing {
+					return false
+				}
+				total -= s.slots
+				return true
+			})
+		}
+	}
+	return nil
 }

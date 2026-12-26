@@ -78,6 +78,7 @@ type admissionWaiter struct {
 	permit    *attemptPermit
 	observe   func(AdmissionFacts)
 	sockets   *socketauthority.Request
+	transfer  *socketauthority.Reservation
 	pressure  chan struct{}
 	capacity  *socketauthority.CapacityError
 	err       error
@@ -161,8 +162,9 @@ dispatch:
 
 func (g *Admission) cancelWaiter(w *admissionWaiter, cause error) error {
 	g.mu.Lock()
-	if w.permit == nil {
+	if w.permit == nil && w.err == nil {
 		g.queue = slices.DeleteFunc(g.queue, func(item *admissionWaiter) bool { return item == w })
+		w.transfer.Close()
 		g.emitLocked(w, AdmissionRejected)
 		g.drainLocked()
 	}
@@ -227,12 +229,14 @@ func (g *Admission) drainLocked() {
 		}
 		g.queue = append(g.queue[:index], g.queue[index+1:]...)
 		if err != nil {
+			w.transfer.Close()
 			w.err = err
 			g.emitLocked(w, AdmissionRejected)
 			close(w.ready)
 			continue
 		}
 		w.capacity = nil
+		w.transfer = nil
 		g.rotateOwnerLocked(w.owner)
 		g.active++
 		g.starts--
@@ -248,9 +252,12 @@ func (g *Admission) drainLocked() {
 func (g *Admission) reserveSocketsLocked(w *admissionWaiter) (*socketauthority.Reservation, error) {
 	var reservation *socketauthority.Reservation
 	var err error
-	if w.purpose == v2signal.ThroughputExploration {
+	switch {
+	case w.transfer != nil:
+		reservation, err = w.transfer, w.transfer.Ready()
+	case w.purpose == v2signal.ThroughputExploration:
 		reservation, err = w.sockets.ReserveOptional()
-	} else {
+	default:
 		reservation, err = w.sockets.Reserve()
 	}
 	if capacity, blocked := errors.AsType[*socketauthority.CapacityError](err); blocked {

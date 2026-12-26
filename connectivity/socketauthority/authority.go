@@ -59,7 +59,7 @@ type pathSockets struct {
 	owner     *ICEClaim
 	closing   *socketClosure
 	// The retiring allocation still counts against the physical limit.
-	primarySuccessor *Reservation
+	successor *Reservation
 }
 
 // Authority owns physical sockets; leases own only demand references.
@@ -148,6 +148,9 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool, 
 		entry := a.paths[key]
 		if entry == nil {
 			break
+		}
+		if entry.successor != nil {
+			return nil, a.udpCapacityLocked(plan.admissionCost())
 		}
 		if entry.closing != nil {
 			closing := entry.closing

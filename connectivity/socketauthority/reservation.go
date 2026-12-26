@@ -41,22 +41,6 @@ func (r *Request) Changes() <-chan struct{} {
 	return r.authority.changed
 }
 
-// NeedsRelease revalidates an ordinary admission failure before sacrificing a
-// provider. A competing reservation or shutdown of this same path can only be
-// resolved by its owner. Any intervening release deserves a dispatch first.
-func (r *Request) NeedsRelease(observed <-chan struct{}) bool {
-	a := r.authority
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.changed != observed || a.reservations[r.key] != nil {
-		return false
-	}
-	if entry := a.paths[r.key]; entry != nil && (entry.closing != nil || entry.owner == nil) {
-		return false
-	}
-	return a.udpCount+a.udpReserved+r.plan.admissionCost() > a.config.UDPCapacity
-}
-
 // Reserve performs no network I/O and accounts exclusively against the mandatory
 // UDP ledger. Optional passive TCP listeners use an independent capacity pool.
 func (r *Request) Reserve() (*Reservation, error) {
@@ -93,7 +77,7 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 		return nil, ErrRetired
 	}
 	if entry := a.paths[r.key]; entry != nil {
-		if entry.closing != nil {
+		if entry.closing != nil || entry.successor != nil {
 			return nil, a.udpCapacityLocked(r.plan.admissionCost())
 		}
 		if !entry.requested.sameRequest(r.plan) {
@@ -123,11 +107,12 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 // Reservation owns either a future allocation or a retained existing lease.
 // Activate transfers ownership once; abandonment returns only this reservation.
 type Reservation struct {
-	optional bool
-	request  *Request
-	lease    *Lease
-	udpSlots int
-	settled  bool
+	optional   bool
+	request    *Request
+	lease      *Lease
+	udpSlots   int
+	pendingUDP int
+	settled    bool
 }
 
 // A retained LAN socket can always start ICE. Only a missing first primary
@@ -157,13 +142,7 @@ func (r *Reservation) ReservePrimaryFrom(spare *Lease) bool {
 	a := r.request.authority
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !r.needsPrimarySlotLocked() || spare == nil || spare.authority != a ||
-		!spare.Optional() || spare.unavailableLocked() != nil || spare.entry.primarySuccessor != nil {
-		return false
-	}
-	a.reservations[r.request.key] = r
-	spare.entry.primarySuccessor = r
-	return true
+	return r.needsPrimarySlotLocked() && r.transferLocked(1, []*Lease{spare})
 }
 
 func (r *Reservation) settleLocked() bool {

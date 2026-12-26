@@ -23,7 +23,7 @@ func (l *Lease) Optional() bool { return l.entry.optional }
 
 // unavailableLocked rejects new work on released, closing, or retired leases.
 func (l *Lease) unavailableLocked() error {
-	if l.released || l.authority.closing != nil || l.entry.closing != nil {
+	if l.released || l.authority.closing != nil || l.entry.closing != nil || l.entry.successor != nil {
 		return ErrClosed
 	}
 	if l.entry.key.generation <= l.authority.retiredThrough {

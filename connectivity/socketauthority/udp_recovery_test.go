@@ -271,7 +271,7 @@ func TestReleaseOnlyHelpsCurrentPhysicalShortage(t *testing.T) {
 		t.Fatal(err)
 	}
 	observed := waiting.Changes()
-	if r.NeedsRelease(observed) || !waiting.NeedsRelease(observed) {
+	if r.Shortage(observed) != 0 || waiting.Shortage(observed) != 1 {
 		t.Fatal("releasing another path cannot resolve duplicate ownership")
 	}
 	held.Close()
@@ -280,7 +280,7 @@ func TestReleaseOnlyHelpsCurrentPhysicalShortage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer next.Close()
-	if waiting.NeedsRelease(observed) {
+	if waiting.Shortage(observed) != 0 {
 		t.Fatal("stale pressure must not trigger another retirement")
 	}
 }

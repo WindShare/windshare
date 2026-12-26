@@ -35,6 +35,34 @@ func (path *pathResources) connected() bool {
 	return path.provider != nil && path.provider.admittedDirect && path.activeProvider() != nil
 }
 
+// A newer recovery on this stable path is evidence of receiver loss even if
+// it later times out in admission. Keep the predecessor's ICE and mappings
+// intact, but never use it as the reason to take away another direct lane.
+func (path *pathResources) coversReceiver() bool {
+	return path.connected() && !path.replacingProvider()
+}
+
+func (path *pathResources) replacingProvider() bool {
+	return path.provider != nil && path.provider.request.Binding.AttemptSequence < path.recoverySequence
+}
+
+func (n *NativePeerConnectivity) noteRecoveryLocked(key pathKey, path *pathResources, binding v2signal.Binding) {
+	// Browser accelerators retain their throughput purpose on detachment.
+	if binding.Purpose != v2signal.Recovery && binding.Purpose != v2signal.ThroughputExploration {
+		return
+	}
+	if binding.AttemptSequence <= path.recoverySequence {
+		return
+	}
+	covered := path.coversReceiver()
+	path.recoverySequence = binding.AttemptSequence
+	if covered && path.replacingProvider() {
+		slog.Debug("direct_recovery_superseded", "session", key.session, "path", key.path,
+			"generation", path.generation, "attempt", binding.AttemptID, "sequence", binding.AttemptSequence)
+		n.recheckPressureLocked()
+	}
+}
+
 // An admission settles only its own permit. A successor may already be
 // preparing on the same path when a delayed admission arrives.
 func (n *NativePeerConnectivity) SetAdmitted(session [16]byte, binding v2signal.Binding, direct bool) {

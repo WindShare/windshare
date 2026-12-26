@@ -103,6 +103,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 		n.mu.Unlock()
 		return nil, err
 	}
+	n.noteRecoveryLocked(key, path, request.Binding)
 	// Freeze the trusted pool before queuing. A failed bind can remove a
 	// family, so only the upper bound on discovery work is known here.
 	plan := n.addresses.sockets
