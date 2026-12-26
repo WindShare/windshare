@@ -117,6 +117,14 @@ it does not imply the entire selected folder is complete.
 
 ## Content paths
 
+Go and Web replay the same [delivery workloads](../testdata/transfer/delivery-workloads.json)
+with virtual clocks. Run `go test ./core/session/internal/sessioncore -run TestDeliveryWorkloads`
+and `pnpm -C web exec vitest run test/content/delivery-workloads.test.ts`.
+Folder deadlines cover opening files, transferring data and simulated publication.
+Narrow links also bound payload queueing after the response delay. Stream
+cases bound completion time and redundant fragment bytes. The parallel case must beat the
+fastest link alone. These budgets allow different routing decisions and exclude real I/O.
+
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
 queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
 paths for close estimates. Beyond twice the observed reply size, prefer a ready stream that
