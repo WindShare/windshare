@@ -24,7 +24,7 @@ func TestSenderResourceWaitExpiresBeforeRemotePreparation(t *testing.T) {
 				// Admitted lanes release attempt permits while retaining physical
 				// sockets, isolating socket pressure from the process-start limit.
 				for i := byte(1); i <= nativepeer.ConcurrentAttempts; i++ {
-					h.native.SetAdmitted([16]byte{i}, testBinding(i).PeerPathID, true)
+					h.native.SetAdmitted([16]byte{i}, testBinding(i), true)
 				}
 				for {
 					event := receiveTest(t, h.native.Observations())

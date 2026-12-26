@@ -7,13 +7,9 @@ package socketauthority
 import (
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
-	"time"
-
-	"github.com/pion/ice/v4"
 )
 
 const (
@@ -53,12 +49,17 @@ type pathKey struct {
 type pathSockets struct {
 	optional bool
 	key      pathKey
-	bound    AddressPlan
-	mux      *Mux
-	tcp      *TCPMux
-	refs     int
-	owner    iceOwnership
-	closing  *socketClosure
+	// A disappearing address must not invalidate retries of the frozen
+	// request. Only successful UDP binds can admit TCP or gateway work.
+	requested AddressPlan
+	bindings  []addressBinding
+	mux       *Mux
+	tcp       *TCPMux
+	refs      int
+	owner     *ICEClaim
+	closing   *socketClosure
+	// The retiring allocation still counts against the physical limit.
+	successor *Reservation
 }
 
 // Authority owns physical sockets; leases own only demand references.
@@ -115,10 +116,10 @@ func (a *Authority) AcquirePlan(session [16]byte, generation uint64, path [16]by
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.acquireLocked(request.key, request.plan, false)
+	return a.acquireLocked(request.key, request.plan, false, OrdinaryRecovery)
 }
 
-// Request freezes the exact mandatory UDP cost without opening endpoints.
+// Request freezes the full admission cost without reserving or opening sockets.
 func (a *Authority) Request(session [16]byte, generation uint64, path [16]byte, plan AddressPlan) (*Request, error) {
 	if session == ([16]byte{}) || generation == 0 || path == ([16]byte{}) {
 		return nil, ErrInvalid
@@ -130,13 +131,13 @@ func (a *Authority) Request(session [16]byte, generation uint64, path [16]byte, 
 	// PeerPathID is session-scoped; equal values in independent authenticated
 	// sessions must never share socket or exclusive ICE ownership.
 	key := pathKey{session, generation, path}
-	if plan.required() > a.config.UDPCapacity {
+	if plan.admissionCost() > a.config.UDPCapacity {
 		return nil, fmt.Errorf("%w: socket request exceeds total capacity", ErrInvalid)
 	}
 	return &Request{authority: a, key: key, plan: plan}, nil
 }
 
-func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) (*Lease, error) {
+func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool, priority RecoveryPriority) (*Lease, error) {
 	for {
 		if a.closing != nil {
 			return nil, ErrClosed
@@ -148,6 +149,9 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) 
 		if entry == nil {
 			break
 		}
+		if entry.successor != nil {
+			return nil, a.udpCapacityLocked(plan.admissionCost())
+		}
 		if entry.closing != nil {
 			closing := entry.closing
 			a.mu.Unlock()
@@ -155,71 +159,45 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool) 
 			a.mu.Lock()
 			continue
 		}
-		if !entry.bound.sameRequired(plan) {
+		if !entry.requested.sameRequest(plan) {
 			return nil, ErrInvalid
 		}
-		if entry.owner == iceActive {
+		if entry.owner != nil {
 			// A live ICE owner (for example, a still half-open direct lane)
 			// holds this mux exclusively. Leave it retained by its existing
 			// leases and allocate an isolated replacement below.
 			break
 		}
+		if err := a.bindUDPLocked(entry, plan.HostOnly, priority); err != nil {
+			return nil, err
+		}
 		entry.refs++
 		return &Lease{authority: a, entry: entry}, nil
 	}
 	free := a.config.UDPCapacity - a.udpCount - a.udpReserved
-	if a.reservations[key] != nil || free < plan.required() {
-		return nil, a.udpCapacityLocked(plan.required())
+	if a.reservations[key] != nil || free < plan.admissionCost() {
+		return nil, a.udpCapacityLocked(plan.admissionCost())
 	}
-	// A spare host socket must never spend the reserve for a new receiver.
-	reserve := 0
-	if plan.HostOnly.IsValid() {
-		reserve = a.essentialReserveLocked()
-		if optional {
-			reserve = max(reserve, plan.required())
-		}
+	entry := &pathSockets{optional: optional, key: key, requested: plan, bindings: plan.primaryBindings(), refs: 1}
+	if err := a.bindUDPLocked(entry, plan.HostOnly, priority); err != nil {
+		return nil, err
 	}
-	mux := &Mux{}
-	for i, address := range plan.within(max(plan.required(), free-reserve)) {
-		network := "udp6"
-		if address.Is4() {
-			network = "udp4"
-		}
-		conn, err := a.config.ListenPacket(network, net.JoinHostPort(address.String(), "0"))
-		if err != nil {
-			if i >= plan.required() {
-				slog.Debug("host_only_bind_skipped", "generation", key.generation, "path", key.path, "network", network, "error", err)
-				continue
-			}
-			_ = mux.Close()
-			return nil, fmt.Errorf("allocate %s endpoint: %w", network, err)
-		}
-		mux.endpoints = append(mux.endpoints, ice.NewUniversalUDPMuxDefault(ice.UniversalUDPMuxParams{
-			UDPConn: conn,
-			Logger:  newUDPMuxLogger(),
-			// A fresh attempt must observe the current NAT binding even on coarse clocks.
-			XORMappedAddrCacheTTL: -time.Nanosecond,
-		}))
-	}
-	if len(mux.endpoints) == len(plan.Primary) {
-		plan.HostOnly = netip.Addr{}
-	}
-	entry := &pathSockets{optional: optional, key: key, bound: plan, mux: mux, refs: 1}
 	a.entries[entry] = struct{}{}
 	a.paths[key] = entry
-	a.udpCount += len(mux.endpoints)
 	return &Lease{authority: a, entry: entry}, nil
 }
 
 // BoundHostOnly includes superseded allocations still held by active ICE owners.
-// A reservation alone owns no endpoints and can use the latest standby.
+// Only a bound standby pins its network evidence across retries.
 func (a *Authority) BoundHostOnly(generation uint64) []netip.Addr {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var bound []netip.Addr
 	for entry := range a.entries {
-		if entry.key.generation == generation && entry.closing == nil && entry.bound.HostOnly.IsValid() {
-			bound = append(bound, entry.bound.HostOnly)
+		if entry.key.generation == generation && entry.closing == nil {
+			if host := entry.boundHostOnly(); host.IsValid() {
+				bound = append(bound, host)
+			}
 		}
 	}
 	return bound
@@ -264,24 +242,4 @@ func (l *Lease) PathID() [16]byte     { return l.entry.key.path }
 // SameAllocation reports whether two leases refer to the same physical socket set.
 func (l *Lease) SameAllocation(other *Lease) bool {
 	return l != nil && other != nil && l.authority == other.authority && l.entry == other.entry
-}
-
-// HostOnly identifies the socket excluded from STUN and gateway discovery.
-func (l *Lease) HostOnly() netip.Addr { return l.entry.bound.HostOnly }
-
-// PrimaryEndpoints excludes the spare tail on either transport. TCP can
-// be entirely unavailable even when all primary UDP sockets are healthy.
-func (l *Lease) PrimaryEndpoints() (udp, tcp []netip.AddrPort) {
-	n := len(l.entry.bound.Primary)
-	udp, tcp = l.Endpoints(), l.TCPEndpoints()
-	return udp[:n], tcp[:min(n, len(tcp))]
-}
-
-func (l *Lease) Endpoints() []netip.AddrPort {
-	addresses := l.entry.mux.GetListenAddresses()
-	result := make([]netip.AddrPort, 0, len(addresses))
-	for _, addr := range addresses {
-		result = append(result, addr.(*net.UDPAddr).AddrPort())
-	}
-	return result
 }

@@ -121,7 +121,7 @@ func TestAwaitAttemptAdmissionRejectsNativeInterruptionsWhenDoneWins(t *testing.
 
 		sessionID := protocolsession.ProtocolSessionID{88}
 		pathID := v2signal.PeerPathID{9}
-		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+		if _, err := native.SetDemand([16]byte(sessionID), pathID, true); err != nil {
 			t.Fatal(err)
 		}
 		revokeBody, err := protocolsession.EncodePeerPathControl(protocolsession.PeerPathControl{
@@ -384,7 +384,7 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 			Now:          clock.Now,
 			Reachability: reachability.New(reachability.Config{Now: clock.Now}),
 		})
-		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+		if _, err := native.SetDemand([16]byte(sessionID), pathID, true); err != nil {
 			t.Fatal(err)
 		}
 		revokeBody, err := protocolsession.EncodePeerPathControl(protocolsession.PeerPathControl{
@@ -711,7 +711,7 @@ func TestStopPrecedencePrefersOwnerShutdownOverRetirementAcrossGates(t *testing.
 		}
 		sessionID := protocolsession.ProtocolSessionID{93}
 		pathID := v2signal.PeerPathID{93}
-		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+		if _, err := native.SetDemand([16]byte(sessionID), pathID, true); err != nil {
 			t.Fatal(err)
 		}
 		revokeBody, err := protocolsession.EncodePeerPathControl(protocolsession.PeerPathControl{

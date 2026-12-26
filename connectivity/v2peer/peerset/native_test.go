@@ -598,6 +598,7 @@ func TestSetResourceActiveDeduplicatesRedundantDemandWhileResettingAdmittedDirec
 					pathID := v2signal.PeerPathID{42, byte(idx)}
 					lanes := newSupervisionLaneOwner(t, sessionID)
 					native := newTestNative(t, nativepeer.Config{
+						Sockets:             supervisionSockets(),
 						Monitor:             networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
 						Now:                 time.Now,
 						Reachability:        reachability.New(reachability.Config{Now: time.Now}),
@@ -630,7 +631,14 @@ func TestSetResourceActiveDeduplicatesRedundantDemandWhileResettingAdmittedDirec
 							if prepareCalls == 1 {
 								return PreparedStarter{
 									Close: func() {},
-									Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+									Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
+										// Keep the provider open past lane loss to exercise the
+										// interval before physical close releases the ICE claim.
+										if _, err := native.NewPeerConnection(ctx, nativepeer.AttemptRequest{
+											ProtocolSessionID: [16]byte(sessionID), Binding: binding,
+										}); err != nil {
+											return nil, err
+										}
 										lanes.attach(lane)
 										a := newSelfExitingAttempt(lane, admittedOutcome)
 										_ = a.Close()

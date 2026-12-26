@@ -50,8 +50,8 @@ func TestNativeIPv6PinholeRetainedByExactSelectedHostPair(t *testing.T) {
 	gateway := &pinholeGateway{}
 	h.native.config.Reachability = reachability.New(reachability.Config{Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{gateway}})
 	req := request(1)
-	_, _ = h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
-	_, _ = h.native.NewPeerConnection(context.Background(), req)
+	_, _ = h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+	h.startProvider(t, req)
 	h.native.Maintain(context.Background())
 	h.now = h.now.Add(3 * time.Second)
 	h.native.Maintain(context.Background())
@@ -64,11 +64,11 @@ func TestNativeIPv6PinholeRetainedByExactSelectedHostPair(t *testing.T) {
 	}
 	local := h.requests[0].SocketLease.Endpoints()[0]
 	h.requests[0].Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{LocalAddress: local.Addr().String(), LocalPort: local.Port(), Protocol: "udp"}})
-	h.native.SetAdmitted(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+	h.native.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
 	h.now = h.now.Add(4 * time.Second)
 	h.native.Maintain(context.Background())
-	if gateway.deletes.Load() != 0 || path.mappedLocal != local || path.mappedProtocol != reachability.UDP {
-		t.Fatal("selected pinhole lost retention", gateway.deletes.Load(), path.mappedLocal)
+	if gateway.deletes.Load() != 0 || !h.native.hasMappingLocked(path) {
+		t.Fatal("selected pinhole lost retention", gateway.deletes.Load(), local)
 	}
 	_ = h.native.Close(context.Background())
 	if gateway.deletes.Load() != 1 {
@@ -88,7 +88,7 @@ func TestProvenTCPAllocatesMappingBeforeFreshAttemptAndRetainsOnlyExactProtocol(
 	h.native.Maintain(context.Background())
 	h.now = h.now.Add(3 * time.Second)
 	h.native.Maintain(context.Background())
-	_, _ = h.native.NewPeerConnection(context.Background(), request(2))
+	h.startProvider(t, request(2))
 	var tcp int
 	for _, endpoint := range h.requests[1].MappedEndpoints {
 		if endpoint.Protocol == "tcp" {
@@ -99,7 +99,7 @@ func TestProvenTCPAllocatesMappingBeforeFreshAttemptAndRetainsOnlyExactProtocol(
 		t.Fatal("production TCP mapping not supplied", h.requests[1].MappedEndpoints)
 	}
 	h.requests[1].Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{LocalAddress: "8.8.8.8", LocalPort: 4242, Protocol: "tcp"}})
-	h.native.SetAdmitted(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+	h.native.SetAdmitted(req.ProtocolSessionID, request(2).Binding, true)
 	h.now = h.now.Add(4 * time.Second)
 	h.native.Maintain(context.Background())
 	var retained int
@@ -168,7 +168,7 @@ func TestPinholeAfterTranslationWakesOnceWithoutAnotherCandidate(t *testing.T) {
 	}
 	h.native.config.Reachability = reachability.New(reachability.Config{Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{staggered}})
 	req := request(1)
-	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestTranslationAfterPinholeWakesOnce(t *testing.T) {
 	gateway := &pinholeFirstGateway{releaseIPv4: releaseIPv4, releaseIPv4TCP: releaseIPv4TCP}
 	h.native.config.Reachability = reachability.New(reachability.Config{Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{gateway}})
 	req := request(1)
-	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +397,7 @@ func setupMappedPathForCloseTest(t *testing.T, gw reachability.Gateway, grace ti
 		Gateways: []reachability.Gateway{gw},
 	})
 	req := request(1)
-	if _, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false); err != nil {
+	if _, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = h.native.NewPeerConnection(context.Background(), req)

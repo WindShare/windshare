@@ -1,0 +1,150 @@
+package socketauthority
+
+import (
+	"net/netip"
+	"slices"
+
+	"github.com/pion/ice/v4"
+)
+
+// Keep request identity even when a listener reports a different IPv6 zone.
+// A missing socket without an error was skipped, not refused by the OS.
+type addressBinding struct {
+	source   netip.Addr
+	hostOnly bool
+	udp      udpEndpoint
+	udpErr   error
+	tcp      tcpEndpoint
+	tcpErr   error
+}
+
+// Only an unbound standby follows the latest network selection. A withdrawn
+// candidate must take its old bind error with it, even if no slots are free.
+func (entry *pathSockets) prepareStandby(ip netip.Addr) bool {
+	for i := range entry.bindings {
+		b := &entry.bindings[i]
+		if !b.hostOnly {
+			continue
+		}
+		if b.udp.mux != nil {
+			return false
+		}
+		if b.source == ip {
+			return true
+		}
+		entry.bindings = slices.Delete(entry.bindings, i, i+1)
+		break
+	}
+	if !ip.IsValid() {
+		return false
+	}
+	entry.bindings = append(entry.bindings, addressBinding{source: ip, hostOnly: true})
+	return true
+}
+
+// Published muxes outlive a claim. Only their membership is copied, so healthy
+// ports and any gateway mappings stay valid across serialized attempts.
+func (entry *pathSockets) publishUDP() {
+	mux := &Mux{endpoints: make([]*ice.UniversalUDPMuxDefault, 0, len(entry.bindings))}
+	for i := range entry.bindings {
+		if udp := entry.bindings[i].udp.mux; udp != nil {
+			mux.endpoints = append(mux.endpoints, udp)
+		}
+	}
+	entry.mux = mux
+}
+
+func (entry *pathSockets) publishTCP() {
+	mux := &TCPMux{endpoints: make([]tcpEndpoint, 0, len(entry.bindings))}
+	for i := range entry.bindings {
+		if tcp := entry.bindings[i].tcp; tcp.mux != nil {
+			mux.endpoints = append(mux.endpoints, tcp)
+		}
+	}
+	entry.tcp = mux
+}
+
+func (entry *pathSockets) boundHostOnly() netip.Addr {
+	for i := range entry.bindings {
+		b := &entry.bindings[i]
+		if b.hostOnly && b.udp.mux != nil {
+			return b.source
+		}
+	}
+	return netip.Addr{}
+}
+
+// HostOnly identifies the socket excluded from STUN and gateway discovery.
+func (l *Lease) HostOnly() netip.Addr {
+	l.authority.mu.Lock()
+	defer l.authority.mu.Unlock()
+	return l.entry.boundHostOnly()
+}
+
+// PrimaryAddresses is the source set eligible for public discovery.
+func (l *Lease) PrimaryAddresses() []netip.Addr {
+	l.authority.mu.Lock()
+	defer l.authority.mu.Unlock()
+	sources := make([]netip.Addr, 0, len(l.entry.requested.Primary))
+	for i := range l.entry.bindings {
+		b := &l.entry.bindings[i]
+		if !b.hostOnly && b.udp.mux != nil {
+			sources = append(sources, b.source)
+		}
+	}
+	return sources
+}
+
+// TCP listeners can be missing on any subset of the usable UDP addresses.
+func (l *Lease) PrimaryEndpoints() (udp, tcp []netip.AddrPort) {
+	l.authority.mu.Lock()
+	defer l.authority.mu.Unlock()
+	udp = make([]netip.AddrPort, 0, len(l.entry.mux.endpoints))
+	tcp = make([]netip.AddrPort, 0, l.entry.tcpCount())
+	for i := range l.entry.bindings {
+		b := &l.entry.bindings[i]
+		if b.hostOnly || b.udp.mux == nil {
+			continue
+		}
+		udp = append(udp, b.udp.address)
+		if b.tcp.mux != nil {
+			tcp = append(tcp, b.tcp.address)
+		}
+	}
+	return udp, tcp
+}
+
+func (l *Lease) Endpoints() []netip.AddrPort {
+	l.authority.mu.Lock()
+	defer l.authority.mu.Unlock()
+	locals := make([]netip.AddrPort, 0, len(l.entry.mux.endpoints))
+	for i := range l.entry.bindings {
+		b := &l.entry.bindings[i]
+		if b.udp.mux != nil {
+			locals = append(locals, b.udp.address)
+		}
+	}
+	return locals
+}
+
+type BindFailure struct {
+	Address netip.Addr
+	Err     error
+}
+
+// BindFailures only reports attempted binds. A successful retry replaces the
+// prior error for that address without discarding other failures.
+func (l *Lease) BindFailures() (udp, tcp []BindFailure) {
+	l.authority.mu.Lock()
+	defer l.authority.mu.Unlock()
+	for i := range l.entry.bindings {
+		b := &l.entry.bindings[i]
+		if b.udpErr != nil {
+			udp = append(udp, BindFailure{b.source, b.udpErr})
+		}
+		if b.tcpErr != nil {
+			tcp = append(tcp, BindFailure{b.source, b.tcpErr})
+		}
+	}
+	return udp, tcp
+}

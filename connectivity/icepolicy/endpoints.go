@@ -171,12 +171,14 @@ type GenerationFacts struct {
 // AttemptICEProfile is a snapshot: accessors copy slices so a live attempt cannot
 // change configuration when the owner's pool or observations change.
 type AttemptICEProfile struct {
-	id, generation string
-	endpoints      []Endpoint
+	id, generation     string
+	selectedAtSequence uint64
+	endpoints          []Endpoint
 }
 
 func (p AttemptICEProfile) ID() string                  { return p.id }
 func (p AttemptICEProfile) NetworkGenerationID() string { return p.generation }
+func (p AttemptICEProfile) EndpointCount() int          { return len(p.endpoints) }
 func (p AttemptICEProfile) Endpoints() []Endpoint       { return slices.Clone(p.endpoints) }
 func (p AttemptICEProfile) EndpointIDs() []string {
 	out := make([]string, len(p.endpoints))
@@ -200,8 +202,8 @@ func (p AttemptICEProfile) FailureDomains() []string {
 	return out
 }
 
-// RebindAttemptProfile rechecks an existing wave's membership against a new
-// network generation without granting another endpoint exploration allowance.
+// A replacement allocation may lose a family within the same generation.
+// Keep the profile identity only when its generation and membership survive.
 func RebindAttemptProfile(profile AttemptICEProfile, request SelectionRequest, facts GenerationFacts) AttemptICEProfile {
 	endpoints := make([]Endpoint, 0, len(profile.endpoints))
 	for _, endpoint := range profile.endpoints {
@@ -209,6 +211,12 @@ func RebindAttemptProfile(profile AttemptICEProfile, request SelectionRequest, f
 			endpoints = append(endpoints, endpoint)
 		}
 	}
+	if profile.generation == request.NetworkGenerationID && len(endpoints) == len(profile.endpoints) {
+		return profile
+	}
+	// Rechecking the same membership on consecutive retries should produce
+	// one identity per generation, regardless of which retry observed it.
+	request.Sequence = profile.selectedAtSequence
 	return profileFromEndpoints(endpoints, request)
 }
 
@@ -218,7 +226,10 @@ func profileFromEndpoints(endpoints []Endpoint, request SelectionRequest) Attemp
 		ids[i] = endpoint.ID
 	}
 	seed := request.NetworkGenerationID + "|" + request.WaveID
-	return AttemptICEProfile{id: fmt.Sprintf("ice-%08x", policyHash(seed+"|"+strconv.FormatUint(request.Sequence, 10)+"|"+strings.Join(ids, ","))), generation: request.NetworkGenerationID, endpoints: endpoints}
+	return AttemptICEProfile{
+		id:         fmt.Sprintf("ice-%08x", policyHash(seed+"|"+strconv.FormatUint(request.Sequence, 10)+"|"+strings.Join(ids, ","))),
+		generation: request.NetworkGenerationID, selectedAtSequence: request.Sequence, endpoints: endpoints,
+	}
 }
 
 func SelectAttemptProfile(pool ICEEndpointPool, request SelectionRequest, facts GenerationFacts) AttemptICEProfile {

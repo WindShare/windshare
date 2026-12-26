@@ -1,12 +1,64 @@
 package nativepeer
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/socketauthority"
+	"github.com/windshare/windshare/connectivity/v2signal"
 )
+
+func TestNetworkReplacementRecoversBothReceiversWithoutRetryingAccelerator(t *testing.T) {
+	_, _, makeNative := newAdmissionFixture(t, 0)
+	n := makeNative()
+	// The new network needs two sockets per receiver, leaving no room for
+	// the old accelerator even though it used just one socket.
+	n.config.Sockets = testSocketAuthority(t, 4)
+	const primary, accelerator = 1, 2
+	first := startAdmittedPath(t, n, 1, primary, v2signal.InitialConnectivity)
+	extra := startAdmittedPath(t, n, 1, accelerator, v2signal.ThroughputExploration)
+	second := startAdmittedPath(t, n, 2, primary, v2signal.InitialConnectivity)
+
+	// Keep the last physical reference alive independently of ICE teardown.
+	n.mu.Lock()
+	hold, err := n.paths[pathKey{[16]byte{1}, v2signal.PeerPathID{accelerator}}].lease.Retain()
+	n.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close()
+	state := &n.config.Monitor.(*testMonitor).state
+	state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: 2, IP: netip.MustParseAddr("192.0.2.2")})
+	n.Maintain(t.Context())
+	if err := errors.Join(first.Close(), extra.Close(), second.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	retry := request(2)
+	retry.Binding.PeerPathID = v2signal.PeerPathID{primary}
+	retry.Binding.Purpose = v2signal.Recovery
+	firstRetry, err := n.PrepareAttemptWithin(t.Context(), retry, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstRetry.Close()
+	retry.ProtocolSessionID = [16]byte{2}
+	if p, err := n.PrepareAttemptWithin(t.Context(), retry, 0); !errors.Is(err, socketauthority.ErrCapacity) {
+		p.Close()
+		t.Fatal("credited the accelerator before physical release", err)
+	}
+	if err := hold.Close(); err != nil {
+		t.Fatal(err)
+	}
+	secondRetry, err := n.PrepareAttemptWithin(t.Context(), retry, 0)
+	if err != nil {
+		t.Fatal("retired accelerator still blocks the second receiver", err)
+	}
+	secondRetry.Close()
+}
 
 func TestUnselectedIPv6RotationKeepsAdmittedProviderAndLease(t *testing.T) {
 	_, clock, makeNative := newAdmissionFixture(t, 0)
@@ -34,7 +86,8 @@ func TestUnselectedIPv6RotationKeepsAdmittedProviderAndLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pc.Close()
-	changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, true)
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 	if err != nil {
 		t.Fatal(err)
 	}

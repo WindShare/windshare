@@ -2,16 +2,28 @@ package socketauthority
 
 import "sync"
 
-type iceOwnership uint8
+// ICEClaim identifies one provider lifetime. A later provider sharing all
+// the same warm ports must establish its own direct admission.
+type ICEClaim struct{ release sync.Once }
 
-const (
-	iceUnclaimed iceOwnership = iota
-	iceActive
-)
+func (l *Lease) ActiveClaim() *ICEClaim {
+	if l == nil {
+		return nil
+	}
+	a := l.authority
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if l.unavailableLocked() != nil {
+		return nil
+	}
+	return l.entry.owner
+}
+
+func (l *Lease) Optional() bool { return l.entry.optional }
 
 // unavailableLocked rejects new work on released, closing, or retired leases.
 func (l *Lease) unavailableLocked() error {
-	if l.released || l.authority.closing != nil || l.entry.closing != nil {
+	if l.released || l.authority.closing != nil || l.entry.closing != nil || l.entry.successor != nil {
 		return ErrClosed
 	}
 	if l.entry.key.generation <= l.authority.retiredThrough {
@@ -32,17 +44,17 @@ func (l *Lease) Claim() (*Mux, func(), error) {
 		a.mu.Unlock()
 		return nil, nil, err
 	}
-	if l.entry.owner != iceUnclaimed {
+	if l.entry.owner != nil {
 		a.mu.Unlock()
 		return nil, nil, ErrActive
 	}
-	l.entry.owner = iceActive
+	claim := &ICEClaim{}
+	l.entry.owner = claim
 	a.mu.Unlock()
-	var once sync.Once
 	return l.entry.mux, func() {
-		once.Do(func() {
+		claim.release.Do(func() {
 			a.mu.Lock()
-			l.entry.owner = iceUnclaimed
+			l.entry.owner = nil
 			// Releasing exclusive ICE ownership makes this path's allocation
 			// reusable without additional sockets; wake capacity-queued retries.
 			a.notifyLocked()

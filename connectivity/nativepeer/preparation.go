@@ -3,13 +3,13 @@ package nativepeer
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"sync"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/pionpeer"
+	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
@@ -21,6 +21,7 @@ type PreparedAttempt struct {
 	native                *NativePeerConnectivity
 	request               AttemptRequest
 	generation            uint64
+	pool                  icepolicy.ICEEndpointPool
 	profile               icepolicy.AttemptICEProfile
 	key                   pathKey
 	path                  *pathResources
@@ -32,7 +33,11 @@ type PreparedAttempt struct {
 	stop                  func()
 	done                  chan struct{}
 	finishOnce            sync.Once
-	// Protected by native.mu. Only the provider can admit a mapping to ICE.
+	// Protected by native.mu. A warm retry inherits ports and gateway leases
+	// but must select its own pair and obtain its own authenticated admission.
+	claim           *socketauthority.ICEClaim
+	admittedDirect  bool
+	selectedMapping reachability.Endpoint
 	refreshMappings func()
 }
 
@@ -98,37 +103,37 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 		n.mu.Unlock()
 		return nil, err
 	}
-	// Selection needs only local facts. No sockets, mappings, DNS or STUN traffic
-	// are created until the exact immutable endpoint cost has been admitted.
+	n.noteRecoveryLocked(key, path, request.Binding)
+	// Freeze the trusted pool before queuing. A failed bind can remove a
+	// family, so only the upper bound on discovery work is known here.
 	plan := n.addresses.sockets
-	profile := n.selectProfileLocked(path, request.Binding.AttemptSequence, n.config.Now())
+	var pool icepolicy.ICEEndpointPool
+	stunReserve := 0
+	if len(plan.Primary) > 0 {
+		stunReserve = MaximumSTUNEndpointsPerAttempt
+		if n.config.Pool != nil {
+			pool = n.config.Pool()
+		} else {
+			pool = icepolicy.DefaultPool()
+		}
+	}
 	sockets, err := n.config.Sockets.Request(key.session, generation, [16]byte(key.path), plan)
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err
 	}
-	if path.lease != nil && path.lease.GenerationID() != generation {
-		// Retired providers retain their own references until teardown. The path
-		// must drop its obsolete demand before waiting for replacement capacity.
-		n.withdrawReachabilityLocked(key, path)
-		_ = path.lease.Close()
-		path.lease = nil
-	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	prepared := &PreparedAttempt{native: n, request: request, generation: generation, profile: profile, key: key, path: path, ctx: lifetime, cancel: cancel, done: make(chan struct{})}
+	prepared := &PreparedAttempt{native: n, request: request, generation: generation, pool: pool, key: key, path: path, ctx: lifetime, cancel: cancel, done: make(chan struct{})}
 	if path.attempts == nil {
 		path.attempts = make(map[*PreparedAttempt]struct{})
 	}
 	path.attempts[prepared] = struct{}{}
-	if request.Binding.Purpose == v2signal.ThroughputExploration {
-		n.holdOptionalLocked(key, path, sockets)
-	}
 	context.AfterFunc(lifetime, prepared.Close)
 	n.mu.Unlock()
 	stop := context.AfterFunc(lifetime, func() { cancelWait(context.Canceled) })
 	defer stop()
-	subject := Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), AttemptID: [16]byte(request.Binding.AttemptID), AttemptSequence: request.Binding.AttemptSequence, NetworkGenerationID: generation, ICEProfileID: profile.ID(), Side: n.config.Side}
-	permit, err := n.config.Admission.acquirePurpose(wait, n, len(profile.URLs()), sockets, func(facts AdmissionFacts) { n.producer.TryPublish(Observation{Subject: subject, Admission: &facts}) }, request.Binding.Purpose, queueWait)
+	subject := Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), AttemptID: [16]byte(request.Binding.AttemptID), AttemptSequence: request.Binding.AttemptSequence, NetworkGenerationID: generation, Side: n.config.Side}
+	permit, err := n.config.Admission.acquirePurpose(wait, prepared, stunReserve, sockets, func(facts AdmissionFacts) { n.producer.TryPublish(Observation{Subject: subject, Admission: &facts}) }, queueWait)
 	if err != nil {
 		prepared.Close()
 		return nil, err
@@ -191,6 +196,18 @@ func (p *PreparedAttempt) abort() {
 	p.Close()
 	<-p.done
 }
+
+func (p *PreparedAttempt) providerClosed() {
+	p.release()
+	p.cancel()
+	n := p.native
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.closed && p.path.provider == p {
+		n.detachProviderLocked(p.key, p.path)
+	}
+}
+
 func (p *PreparedAttempt) Start(ctx context.Context) (*pionpeer.Connection, error) {
 	if p == nil || ctx == nil {
 		return nil, ErrAdmission
@@ -210,50 +227,82 @@ func (p *PreparedAttempt) Start(ctx context.Context) (*pionpeer.Connection, erro
 	go func() { <-p.ctx.Done(); _ = connection.Close() }()
 	return connection, nil
 }
+
+// The receiver may have gained or lost its other direct path while this
+// attempt was queued. Only spend ordinary headroom if it is still needed.
+func (p *PreparedAttempt) activateSocketsLocked(ctx context.Context) (*socketauthority.Lease, error) {
+	n := p.native
+	if !p.canStartLocked(ctx) {
+		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
+	}
+	if done := p.reclaimPrimaryLocked(ctx); done != nil {
+		// Provider teardown re-enters the native owner. Demand, generation
+		// and coverage may all change before the slot is actually released.
+		n.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-p.ctx.Done():
+		}
+		n.mu.Lock()
+		if !p.canStartLocked(ctx) {
+			return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
+		}
+	}
+	standby := n.addresses.sockets.HostOnly
+	if p.path.lease != nil && n.hasOtherDirectLocked(p.key) {
+		return p.permit.sockets.ActivateWithRecovery(standby, socketauthority.SpareCapacity)
+	}
+	return p.permit.sockets.Activate(standby)
+}
+
+func (p *PreparedAttempt) canStartLocked(ctx context.Context) bool {
+	n := p.native
+	return !n.closed && ctx.Err() == nil && p.ctx.Err() == nil && n.paths[p.key] == p.path &&
+		!p.path.retired && n.generation == p.generation
+}
+
 func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, error) {
 	n := p.native
 	n.mu.Lock()
 	path := p.path
-	if ctx.Err() != nil || p.ctx.Err() != nil || n.paths[p.key] != path || path.retired || n.generation != p.generation {
-		n.mu.Unlock()
-		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
-	}
-	lease, err := p.permit.sockets.Activate(n.addresses.sockets.HostOnly)
+	lease, err := p.activateSocketsLocked(ctx)
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err
 	}
-	leaseInstalled := false
+	// Two preparations can reserve the same idle ports before either starts.
+	// A losing start cannot retire the provider that won the exclusive claim.
+	if lease.ActiveClaim() != nil {
+		n.mu.Unlock()
+		_ = lease.Close()
+		return nil, socketauthority.ErrActive
+	}
 	var staleLease *socketauthority.Lease
 	if !path.lease.SameAllocation(lease) {
-		generationChanged := path.lease == nil || path.lease.GenerationID() != p.generation
-		if path.lease != nil {
-			n.withdrawReachabilityLocked(p.key, path)
-			staleLease = path.lease
-			// A fresh replacement allocation supersedes an active or obsolete
-			// lane, so reachability mapping demand must be eligible again until
-			// the new attempt itself is admitted direct.
-			path.direct = false
-		}
+		staleLease = n.detachLeaseLocked(path)
 		path.lease = lease
-		leaseInstalled = true
 		previous := path.generation
 		path.generation = p.generation
-		if generationChanged {
+		n.detachProviderLocked(p.key, path)
+		if previous != p.generation {
 			n.observeLifecycleLocked(p.key, path, NetworkChanged, previous)
 		}
-		path.permissions = pathPermissions{}
-		path.mappedLocal = netip.AddrPort{}
-		path.mappedProtocol = 0
 	} else {
-		// The path already owns this allocation across serialized ICE attempts.
+		// Claim release can wake a serialized retry before OnClosed runs.
+		n.detachProviderLocked(p.key, path)
 		staleLease = lease
 	}
 	// Prepare optional passive TCP listeners before refreshing reachability so
 	// UPnP/PCP/NAT-PMP can map TCP alongside UDP; capacity/bind failures leave
 	// the mandatory UDP path intact.
 	_ = path.lease.PrepareTCP()
+	p.profile = n.selectProfileLocked(path, p.pool, p.request.Binding.AttemptSequence)
+	p.pool = icepolicy.ICEEndpointPool{}
 	iceConfiguration, err := iceconfig.NewDirect(p.profile.URLs())
+	if err == nil {
+		err = p.permit.commitSTUN(p.profile.EndpointCount())
+	}
 	if err != nil {
 		n.mu.Unlock()
 		_ = staleLease.Close()
@@ -268,27 +317,31 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	// while a candidate observation or concurrent Close is still in flight.
 	// Keeping finish on ProviderClosed preserves ClosePath's wait for terminal
 	// observation delivery before CompleteObservations cuts the stream.
-	config.OnClosed = func() {
-		p.release()
-		p.cancel()
-	}
-	observer := n.attemptObserver(p.key, path, p.profile, p.request.Binding)
+	config.OnClosed = p.providerClosed
+	observer := p.attemptObserver()
 	config.Observe = func(event pionpeer.Event) {
 		observer(event)
 		if event.Milestone == pionpeer.ProviderClosed {
 			p.finish()
 		}
 	}
-	n.refreshDemandLocked(p.key, path)
-	if leaseInstalled && path.content {
-		n.wakeMaintenance()
-	}
+	tcp := allocation.TCP()
+	n.publishEndpointsLocked(p.key, path)
 	n.mu.Unlock()
 	_ = staleLease.Close()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	connection, err := n.config.Connect(p.request.Configuration, config)
+	// The provider retries missing listeners before claiming ICE. A new
+	// immutable mux survives even if the provider subsequently fails.
+	if allocation.TCP() != tcp {
+		n.mu.Lock()
+		if p.currentAllocationLocked(allocation) {
+			n.publishEndpointsLocked(p.key, path)
+		}
+		n.mu.Unlock()
+	}
 	if err != nil {
 		if connection != nil {
 			_ = connection.Close()
@@ -299,12 +352,14 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		return nil, errors.New("native provider returned no connection")
 	}
 	n.mu.Lock()
-	if ctx.Err() != nil || p.ctx.Err() != nil || n.closed || n.paths[p.key] != p.path || p.path.retired {
+	p.claim = allocation.ActiveClaim()
+	if p.claim == nil || !p.canStartLocked(ctx) || !path.lease.SameAllocation(allocation) {
 		n.mu.Unlock()
 		_ = connection.Close()
 		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
 	}
 	p.refreshMappings = connection.RefreshMappings
+	path.provider = p
 	n.mu.Unlock()
 	return connection, nil
 }

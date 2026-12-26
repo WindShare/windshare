@@ -2,6 +2,7 @@ package nativepeer
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/reachability"
@@ -20,23 +21,91 @@ func (n *NativePeerConnectivity) ClaimPrewarm(session [16]byte) bool {
 	return true
 }
 
-func (n *NativePeerConnectivity) SetAdmitted(session [16]byte, pathID v2signal.PeerPathID, direct bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	key := pathKey{session, pathID}
-	path := n.paths[key]
-	if path == nil {
+// ICE ownership can change before the old provider's close callback runs.
+// Neither a warm allocation nor a path identity proves the provider is live.
+func (path *pathResources) activeProvider() *PreparedAttempt {
+	p := path.provider
+	if p == nil || p.claim == nil || path.lease.ActiveClaim() != p.claim {
+		return nil
+	}
+	return p
+}
+
+func (path *pathResources) connected() bool {
+	return path.provider != nil && path.provider.admittedDirect && path.activeProvider() != nil
+}
+
+// A newer recovery on this stable path is evidence of receiver loss even if
+// it later times out in admission. Keep the predecessor's ICE and mappings
+// intact, but never use it as the reason to take away another direct lane.
+func (path *pathResources) coversReceiver() bool {
+	return path.connected() && !path.replacingProvider()
+}
+
+func (path *pathResources) replacingProvider() bool {
+	return path.provider != nil && path.provider.request.Binding.AttemptSequence < path.recoverySequence
+}
+
+func (n *NativePeerConnectivity) noteRecoveryLocked(key pathKey, path *pathResources, binding v2signal.Binding) {
+	// Browser accelerators retain their throughput purpose on detachment.
+	if binding.Purpose != v2signal.Recovery && binding.Purpose != v2signal.ThroughputExploration {
 		return
 	}
-	changed := path.direct != direct
-	path.direct = direct
-	for attempt := range path.attempts {
-		attempt.release()
+	if binding.AttemptSequence <= path.recoverySequence {
+		return
 	}
-	if changed {
-		n.observeLifecycleLocked(key, path, DemandChanged, 0)
+	covered := path.coversReceiver()
+	path.recoverySequence = binding.AttemptSequence
+	if covered && path.replacingProvider() {
+		slog.Debug("direct_recovery_superseded", "session", key.session, "path", key.path,
+			"generation", path.generation, "attempt", binding.AttemptID, "sequence", binding.AttemptSequence)
+		n.recheckPressureLocked()
+	}
+}
+
+// An admission settles only its own permit. A successor may already be
+// preparing on the same path when a delayed admission arrives.
+func (n *NativePeerConnectivity) SetAdmitted(session [16]byte, binding v2signal.Binding, direct bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	key := pathKey{session, binding.PeerPathID}
+	path := n.paths[key]
+	if n.closed || path == nil || path.retired {
+		return
+	}
+	p := path.activeProvider()
+	if !p.Matches(session, binding) {
+		slog.Debug("direct_admission_stale", "session", session, "path", key.path,
+			"attempt", binding.AttemptID, "generation", path.generation)
+		return
+	}
+	p.release()
+	if p.admittedDirect != direct {
+		p.admittedDirect = direct
+		n.directChangedLocked(key, path)
+	}
+}
+
+func (n *NativePeerConnectivity) detachProviderLocked(key pathKey, path *pathResources) {
+	previous := path.provider
+	path.provider = nil
+	if previous != nil && previous.admittedDirect {
+		n.directChangedLocked(key, path)
+	}
+}
+
+func (n *NativePeerConnectivity) directChangedLocked(key pathKey, path *pathResources) {
+	n.recheckPressureLocked()
+	n.observeLifecycleLocked(key, path, DemandChanged, 0)
+	if path.generation != n.generation {
+		return
 	}
 	n.refreshDemandLocked(key, path)
+	// Losing admission reopens already registered endpoints. Waiting for a
+	// new endpoint would miss a retry using exactly the same warm ports.
+	if !path.connected() && path.activeContent(n.config.Now()) && len(path.demandIDs) != 0 {
+		n.wakeMaintenance()
+	}
 }
 
 // graceCleanupScope owns the cancellation scope for delayed grace-period

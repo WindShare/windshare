@@ -64,7 +64,7 @@ func TestContentAfterBrowseTricklesBeforeSiblingLeaseCompletes(t *testing.T) {
 	}
 	req := request(1)
 	setDemand := func(content bool) <-chan Change {
-		changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, content, false)
+		changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, content)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -181,7 +181,7 @@ func TestMaintenanceAdvancesMultiGatewayFallbackWithoutTickerDelay(t *testing.T)
 	})
 	h.native.config.Connect = pionpeer.NewPeerConnection
 	req := request(1)
-	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	changes, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 	if err != nil {
 		t.Fatal(err)
 	}

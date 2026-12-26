@@ -164,9 +164,13 @@ func TestProfilesRotateOnceAndNeverLoseSingletonSTUNOnLaterAttempts(t *testing.T
 			if replacement.NetworkGenerationID == c.NetworkGenerationID || replacement.ICEProfileID == c.ICEProfileID || !slices.Equal(replacement.ICE.DiscoveryServers(), retry) {
 				t.Fatal("network replacement reset wave footprint", replacement.ICE.DiscoveryServers(), retry)
 			}
-			h.native.BeginWave(a.ProtocolSessionID, request(1).Binding.PeerPathID)
 			_, _ = h.native.NewPeerConnection(context.Background(), request(5))
-			if len(h.requests[4].ICE.DiscoveryServers()) == 0 {
+			if h.requests[4].ICEProfileID != replacement.ICEProfileID {
+				t.Fatal("retry changed the rebound profile identity")
+			}
+			h.native.BeginWave(a.ProtocolSessionID, request(1).Binding.PeerPathID)
+			_, _ = h.native.NewPeerConnection(context.Background(), request(6))
+			if len(h.requests[5].ICE.DiscoveryServers()) == 0 {
 				t.Fatal("new wave could not select")
 			}
 		})

@@ -50,21 +50,7 @@ func (r *Request) Reserve() (*Reservation, error) {
 // ReserveOptional leaves a complete mandatory socket opportunity for a new
 // receiver. The reserve uses the frozen address cost, not a guessed path count.
 func (r *Request) ReserveOptional() (*Reservation, error) { return r.reserve(true) }
-func (r *Request) SamePool(other *Request) bool           { return r.authority == other.authority }
-func (a *Authority) essentialReserveLocked() int {
-	reserve := 0
-	for path := range a.entries {
-		if path.optional {
-			reserve = max(reserve, path.bound.required())
-		}
-	}
-	for _, reservation := range a.reservations {
-		if reservation.optional {
-			reserve = max(reserve, reservation.request.plan.required())
-		}
-	}
-	return reserve
-}
+
 func (r *Request) reserve(optional bool) (*Reservation, error) {
 	a := r.authority
 	a.mu.Lock()
@@ -76,59 +62,123 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 		return nil, ErrRetired
 	}
 	if entry := a.paths[r.key]; entry != nil {
-		if entry.closing != nil {
-			return nil, a.udpCapacityLocked(r.plan.required())
+		if entry.closing != nil || entry.successor != nil {
+			return nil, a.udpCapacityLocked(r.plan.admissionCost())
 		}
-		if !entry.bound.sameRequired(r.plan) {
+		if !entry.requested.sameRequest(r.plan) {
 			return nil, ErrInvalid
 		}
 		// Reuse the warm local endpoints across serialized retries once the
 		// prior ICE owner has released its claim. If an active ICE owner still
 		// holds this allocation, reserve a fresh replacement allocation below.
-		if entry.owner == iceUnclaimed && a.reservations[r.key] == nil {
+		if entry.owner == nil && a.reservations[r.key] == nil {
 			entry.refs++
-			return &Reservation{request: r, lease: &Lease{authority: a, entry: entry}}, nil
+			return &Reservation{optional: optional, request: r, lease: &Lease{authority: a, entry: entry}}, nil
 		}
 	}
 	reserve := 0
 	if optional {
-		reserve = max(r.plan.required(), a.essentialReserveLocked())
+		reserve = max(r.plan.admissionCost(), a.reserveAgainstExplorationLocked())
 	}
-	if a.reservations[r.key] != nil || a.udpCount+a.udpReserved+r.plan.required()+reserve > a.config.UDPCapacity {
-		return nil, a.udpCapacityLocked(r.plan.required())
+	if a.reservations[r.key] != nil || a.udpCount+a.udpReserved+r.plan.admissionCost()+reserve > a.config.UDPCapacity {
+		return nil, a.udpCapacityLocked(r.plan.admissionCost())
 	}
-	reservation := &Reservation{request: r, optional: optional}
+	reservation := &Reservation{request: r, optional: optional, udpSlots: r.plan.admissionCost()}
 	a.reservations[r.key] = reservation
-	a.udpReserved += r.plan.required()
+	a.udpReserved += reservation.udpSlots
 	return reservation, nil
 }
 
 // Reservation owns either a future allocation or a retained existing lease.
 // Activate transfers ownership once; abandonment returns only this reservation.
 type Reservation struct {
-	optional bool
-	request  *Request
-	lease    *Lease
-	settled  bool
+	optional   bool
+	request    *Request
+	lease      *Lease
+	udpSlots   int
+	pendingUDP int
+	settled    bool
 }
 
-// Activate accepts the current host-only candidate because admission can
-// outlive its address. The mandatory endpoints and cost stay frozen.
+// A retained LAN socket can always start ICE. Only a missing first primary
+// justifies asking another path to yield, never an incomplete candidate set.
+func (r *Reservation) NeedsPrimarySlot() bool {
+	a := r.request.authority
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return r.needsPrimarySlotLocked()
+}
+
+func (r *Reservation) needsPrimarySlotLocked() bool {
+	a := r.request.authority
+	if a.udpCount+a.udpReserved < a.config.UDPCapacity || r.settled || r.optional ||
+		r.lease == nil || r.lease.Optional() || r.lease.unavailableLocked() != nil {
+		return false
+	}
+	entry := r.lease.entry
+	return entry.owner == nil && a.paths[entry.key] == entry && a.reservations[entry.key] == nil &&
+		len(entry.requested.Primary) > 0 && entry.primaryUDPCount() == 0
+}
+
+// ReservePrimaryFrom rechecks the shortage at the point of retirement.
+// Claim the request identity now, but only charge the slot once its previous
+// owner physically closes. Other waiters may take the rest of that allocation.
+func (r *Reservation) ReservePrimaryFrom(spare *Lease) bool {
+	a := r.request.authority
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return r.needsPrimarySlotLocked() && r.transferLocked(1, []*Lease{spare})
+}
+
+func (r *Reservation) settleLocked() bool {
+	if r.settled {
+		return false
+	}
+	r.settled = true
+	a := r.request.authority
+	if a.reservations[r.request.key] == r {
+		delete(a.reservations, r.request.key)
+		a.udpReserved -= r.udpSlots
+		a.notifyLocked()
+	}
+	return true
+}
+
+// RecoveryPriority applies only to extra sockets on a retained allocation.
+// A fresh admission already owns its full mandatory address budget.
+type RecoveryPriority uint8
+
+const (
+	OrdinaryRecovery RecoveryPriority = iota
+	SpareCapacity
+)
+
 func (r *Reservation) Activate(hostOnly netip.Addr) (*Lease, error) {
+	return r.ActivateWithRecovery(hostOnly, OrdinaryRecovery)
+}
+
+// ActivateWithRecovery accepts the current standby and recovery priority:
+// both can change while the frozen primary request is waiting to start.
+func (r *Reservation) ActivateWithRecovery(hostOnly netip.Addr, priority RecoveryPriority) (*Lease, error) {
 	plan, err := r.request.plan.withHostOnly(hostOnly)
-	if err != nil || !plan.sameRequired(r.request.plan) {
+	if err != nil || !plan.sameRequest(r.request.plan) {
 		r.Close()
 		return nil, ErrInvalid
 	}
 	a := r.request.authority
 	a.mu.Lock()
-	if r.settled {
+	if !r.settleLocked() {
 		a.mu.Unlock()
 		return nil, ErrInvalid
 	}
-	r.settled = true
+	if r.optional {
+		priority = SpareCapacity
+	}
 	if r.lease != nil {
 		err := r.lease.unavailableLocked()
+		if err == nil {
+			err = a.bindUDPLocked(r.lease.entry, plan.HostOnly, priority)
+		}
 		a.mu.Unlock()
 		if err != nil {
 			_ = r.lease.Close()
@@ -136,10 +186,7 @@ func (r *Reservation) Activate(hostOnly netip.Addr) (*Lease, error) {
 		}
 		return r.lease, nil
 	}
-	delete(a.reservations, r.request.key)
-	a.udpReserved -= r.request.plan.required()
-	lease, err := a.acquireLocked(r.request.key, plan, r.optional)
-	a.notifyLocked()
+	lease, err := a.acquireLocked(r.request.key, plan, r.optional, priority)
 	a.mu.Unlock()
 	return lease, err
 }
@@ -150,18 +197,9 @@ func (r *Reservation) Close() {
 	}
 	a := r.request.authority
 	a.mu.Lock()
-	if r.settled {
-		a.mu.Unlock()
-		return
-	}
-	r.settled = true
-	if r.lease == nil {
-		delete(a.reservations, r.request.key)
-		a.udpReserved -= r.request.plan.required()
-		a.notifyLocked()
-	}
+	abandoned := r.settleLocked()
 	a.mu.Unlock()
-	if r.lease != nil {
+	if abandoned && r.lease != nil {
 		_ = r.lease.Close()
 	}
 }

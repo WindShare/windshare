@@ -45,7 +45,7 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 	switch control.Kind {
 	case protocolsession.PeerPathDemand:
 		now := n.config.Now()
-		wasActive := path.content && (!path.remoteDemand || (now.Before(path.remoteExpires) && now.Before(path.holdUntil)))
+		wasActive := path.activeContent(now)
 		changed := path.content != (control.HoldFor > 0)
 		path.remoteDemand = true
 		path.remoteExpires = now.Add(control.ValidFor)
@@ -54,9 +54,9 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 		if changed {
 			n.observeLifecycleLocked(key, path, DemandChanged, 0)
 		}
-		n.refreshDemandLocked(key, path)
-		if (changed || !wasActive) && path.content && path.lease != nil {
-			if !path.direct {
+		added := n.refreshDemandLocked(key, path)
+		if (!wasActive || added) && path.content && path.lease != nil {
+			if !path.connected() {
 				path.refreshMappingsLocked()
 			}
 			n.wakeMaintenance()
@@ -70,7 +70,7 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 			attempt.cancel()
 		}
 		n.observeLifecycleLocked(key, path, PathClosed, 0)
-		n.releaseLeaseLocked(key, path)
+		n.releaseLeaseLocked(path)
 		notify(path, Change{Retired: true})
 	case protocolsession.PeerPathMappingReady:
 		notify(path, Change{RemoteMappingReady: true})

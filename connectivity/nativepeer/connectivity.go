@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/netip"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -88,8 +88,6 @@ type pathPermissions struct {
 func (p pathPermissions) any() bool { return p.translated || p.host }
 
 type pathResources struct {
-	optionalDone                  chan struct{}
-	releaseOptional               func()
 	localSequence, remoteSequence uint64
 	remoteGeneration              [16]byte
 	remoteDemand                  bool
@@ -97,19 +95,18 @@ type pathResources struct {
 	remoteExpires, holdUntil      time.Time
 	lease                         *socketauthority.Lease
 	generation                    uint64
-	content, direct               bool
+	content                       bool
+	provider                      *PreparedAttempt
+	recoverySequence              uint64
+	demandIDs                     map[reachability.Endpoint]string
 	permissions                   pathPermissions
-	mappedLocal                   netip.AddrPort
-	mappedProtocol                reachability.Protocol
 	changes                       chan Change
 	attempts                      map[*PreparedAttempt]struct{}
-	waveStarted                   time.Time
-	profileStage                  int
-	primaryProfile, backupProfile icepolicy.AttemptICEProfile
-	endpointIDs, failureDomains   []string
+	wave                          profileWave
 }
 type NativePeerConnectivity struct {
 	mu                    sync.Mutex
+	yielding              bool
 	cleanup               sync.WaitGroup
 	graceCleanup          graceCleanupScope
 	operations            sync.WaitGroup
@@ -125,6 +122,7 @@ type NativePeerConnectivity struct {
 	observations          observationstream.Consumer[Observation]
 	closed                bool
 	prewarmed             map[[16]byte]bool
+	primaryYieldedIn      map[[16]byte]uint64
 	config                Config
 	paths                 map[pathKey]*pathResources
 	facts                 *icepolicy.FactStore
@@ -156,6 +154,7 @@ func New(config Config) (*NativePeerConnectivity, error) {
 		config:                config,
 		paths:                 make(map[pathKey]*pathResources),
 		prewarmed:             make(map[[16]byte]bool),
+		primaryYieldedIn:      make(map[[16]byte]uint64),
 		maintWake:             make(chan struct{}, 1),
 		sessionWaiters:        make(map[[16]byte]map[uint64]chan struct{}),
 		automaticReachability: config.Reachability == nil,
@@ -192,26 +191,21 @@ func (n *NativePeerConnectivity) pathLocked(key pathKey) (*pathResources, error)
 
 // Demand is the only authority for gateway work. Browsing can allocate an ICE
 // path but cannot turn a speculative connection into a router mapping request.
-func (n *NativePeerConnectivity) SetDemand(session [16]byte, path v2signal.PeerPathID, content, direct bool) (<-chan Change, error) {
+func (n *NativePeerConnectivity) SetDemand(session [16]byte, path v2signal.PeerPathID, content bool) (<-chan Change, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	resources, err := n.pathLocked(pathKey{session, path})
 	if err != nil {
 		return nil, err
 	}
-	changed := resources.content != content || resources.direct != direct
-	resources.content, resources.direct = content, direct
-	if direct {
-		for attempt := range resources.attempts {
-			attempt.release()
-		}
-	}
+	changed := resources.content != content
+	resources.content = content
 	if changed {
 		n.observeLifecycleLocked(pathKey{session, path}, resources, DemandChanged, 0)
 	}
-	n.refreshDemandLocked(pathKey{session, path}, resources)
-	if changed && resources.content && resources.lease != nil {
-		if !resources.direct {
+	added := n.refreshDemandLocked(pathKey{session, path}, resources)
+	if (changed || added) && resources.content && resources.lease != nil {
+		if !resources.connected() {
 			resources.refreshMappingsLocked()
 		}
 		n.wakeMaintenance()
@@ -267,9 +261,15 @@ func (n *NativePeerConnectivity) refreshNetwork(ctx context.Context) error {
 // maintenance callers reconcile active paths without duplicating baseline setup.
 func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) bool {
 	var cancelGrace context.CancelFunc
+	var retired []*socketauthority.Lease
 	defer func() {
 		if cancelGrace != nil {
 			cancelGrace()
+		}
+		// Providers retain their own references through teardown. Drop the
+		// path references outside n.mu because the last close waits for I/O.
+		for _, lease := range retired {
+			_ = lease.Close()
 		}
 	}()
 	n.mu.Lock()
@@ -305,6 +305,12 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 			n.config.Reachability.Retire(previous)
 		}
 		for key, path := range n.paths {
+			n.detachProviderLocked(key, path)
+			// A retired allocation can never be reused, and an accelerator
+			// may never retry. Keep the path alive for demand and control.
+			if lease := n.detachLeaseLocked(path); lease != nil {
+				retired = append(retired, lease)
+			}
 			for attempt := range path.attempts {
 				if attempt.generation != n.generation {
 					attempt.cancel()
@@ -312,6 +318,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 			}
 			n.notifyLocked(key.session, path, Change{LocalNetworkChanged: true, NetworkGenerationID: n.generation})
 		}
+		slog.Debug("direct_network_retired", "generation", previous, "next_generation", n.generation, "detached_leases", len(retired))
 		return true
 	}
 	return false
@@ -338,7 +345,7 @@ func (n *NativePeerConnectivity) refreshDemands() bool {
 	now := n.config.Now()
 	active := false
 	for key, path := range n.paths {
-		if path.content && path.remoteDemand && (!now.Before(path.remoteExpires) || !now.Before(path.holdUntil)) {
+		if path.content && !path.activeContent(now) {
 			path.content = false
 			n.observeLifecycleLocked(key, path, DemandChanged, 0)
 		}
@@ -417,8 +424,11 @@ func notify(path *pathResources, change Change) {
 	default:
 	}
 }
-func demandID(key pathKey, index int) string {
-	return hex.EncodeToString(key.session[:]) + ":" + hex.EncodeToString(key.path[:]) + fmt.Sprint(":", index)
+
+// Restoring a higher-ranked bind shifts slice positions, but the surviving
+// socket must keep its gateway demand and any probe already in flight.
+func demandID(key pathKey, endpoint reachability.Endpoint) string {
+	return hex.EncodeToString(key.session[:]) + ":" + hex.EncodeToString(key.path[:]) + fmt.Sprint(":", endpoint.Protocol, ":", endpoint.Local)
 }
 func (n *NativePeerConnectivity) ClosePath(session [16]byte, path v2signal.PeerPathID) {
 	n.mu.Lock()
@@ -428,28 +438,31 @@ func (n *NativePeerConnectivity) ClosePath(session [16]byte, path v2signal.PeerP
 		n.mu.Unlock()
 		return
 	}
+	attempts := n.detachPathLocked(key, resource)
+	n.mu.Unlock()
+	abortAttempts(attempts)
+}
+func (n *NativePeerConnectivity) detachPathLocked(key pathKey, resource *pathResources) []*PreparedAttempt {
 	delete(n.paths, key)
-	if resource.optionalDone != nil {
-		close(resource.optionalDone)
-	}
-	var attempts []*PreparedAttempt
+	attempts := make([]*PreparedAttempt, 0, len(resource.attempts))
 	for attempt := range resource.attempts {
 		attempt.cancel()
 		attempts = append(attempts, attempt)
 	}
 	n.observeLifecycleLocked(key, resource, PathClosed, 0)
-	n.releaseLeaseLocked(key, resource)
-	n.mu.Unlock()
+	n.releaseLeaseLocked(resource)
+	return attempts
+}
+
+func abortAttempts(attempts []*PreparedAttempt) {
 	for _, attempt := range attempts {
 		attempt.abort()
-	}
-	if resource.releaseOptional != nil {
-		resource.releaseOptional()
 	}
 }
 func (n *NativePeerConnectivity) CloseSession(session [16]byte) {
 	n.mu.Lock()
 	delete(n.prewarmed, session)
+	delete(n.primaryYieldedIn, session)
 	var paths []v2signal.PeerPathID
 	for key := range n.paths {
 		if key.session == session {
@@ -462,26 +475,33 @@ func (n *NativePeerConnectivity) CloseSession(session [16]byte) {
 	}
 }
 
-func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *pathResources) {
-	if n.config.Reachability == nil || path.lease == nil {
-		return
+func (n *NativePeerConnectivity) withdrawReachabilityLocked(path *pathResources) {
+	for endpoint, id := range path.demandIDs {
+		if endpoint.Generation == n.generation {
+			n.config.Reachability.Withdraw(id)
+		}
 	}
-	for index := range n.pathEndpointsLocked(path) {
-		n.config.Reachability.Withdraw(demandID(key, index))
-	}
+	path.demandIDs = nil
 }
 
-func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) {
+// The last installed generation remains available for replacement observations
+// even after its sockets and mapping permissions have been detached.
+func (n *NativePeerConnectivity) detachLeaseLocked(path *pathResources) *socketauthority.Lease {
+	lease := path.lease
+	n.withdrawReachabilityLocked(path)
+	path.lease = nil
+	path.permissions = pathPermissions{}
+	return lease
+}
+
+func (n *NativePeerConnectivity) releaseLeaseLocked(path *pathResources) {
+	path.provider = nil
 	// A lease can be advertised before the whole gateway pass settles. Check
 	// mapping presence before withdrawing demand (Facts filters by live demand),
 	// then withdraw before arming the grace timer so the timer cannot fire ahead
 	// of the authority's recorded grace deadline.
 	scheduleGrace := !n.closed && (path.permissions.any() || n.hasMappingLocked(path))
-	if path.lease != nil {
-		n.withdrawReachabilityLocked(key, path)
-		_ = path.lease.Close()
-	}
-	path.lease = nil
+	_ = n.detachLeaseLocked(path).Close()
 	if scheduleGrace {
 		n.scheduleGraceReconcileLocked()
 	}

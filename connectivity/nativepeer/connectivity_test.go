@@ -59,6 +59,23 @@ func newHarness(t *testing.T) *harness {
 func request(sequence uint64) AttemptRequest {
 	return AttemptRequest{ProtocolSessionID: [16]byte{1}, Binding: v2signal.Binding{PeerPathID: v2signal.PeerPathID{2}, AttemptID: v2signal.AttemptID{byte(sequence)}, AttemptSequence: sequence}}
 }
+
+// Capture alone never claims ICE. Admission and selected-pair tests need the
+// same exclusive owner and synchronous close boundary as a real retry.
+func (h *harness) startProvider(t *testing.T, req AttemptRequest) *pionpeer.Connection {
+	t.Helper()
+	h.native.config.Connect = func(base pion.Configuration, cfg pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
+		h.requests = append(h.requests, cfg)
+		return pionpeer.NewPeerConnection(base, cfg)
+	}
+	pc, err := h.native.NewPeerConnection(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	return pc
+}
+
 func TestFreshAttemptsFreezeProfileAndReuseExactSocketWithinGeneration(t *testing.T) {
 	h := newHarness(t)
 	first := request(1)
@@ -73,7 +90,7 @@ func TestFreshAttemptsFreezeProfileAndReuseExactSocketWithinGeneration(t *testin
 	if a.ICEProfileID == "" || a.ProtocolSessionID != first.ProtocolSessionID || a.NetworkGenerationID != 1 || len(a.ICE.DiscoveryServers()) != 0 {
 		t.Fatal(a)
 	}
-	changes, _ := h.native.SetDemand(first.ProtocolSessionID, first.Binding.PeerPathID, true, false)
+	changes, _ := h.native.SetDemand(first.ProtocolSessionID, first.Binding.PeerPathID, true)
 	h.monitor.state.ResumeSequence++
 	h.native.Maintain(context.Background())
 	select {
@@ -182,16 +199,16 @@ func TestAuthenticatedDemandExpiresAndWatermarkPreventsResurrection(t *testing.T
 }
 func TestNativeDemandAdmissionBoundsAndMonitorFailure(t *testing.T) {
 	h := newHarness(t)
-	if _, err := h.native.SetDemand([16]byte{1}, v2signal.PeerPathID{}, true, false); err == nil {
+	if _, err := h.native.SetDemand([16]byte{1}, v2signal.PeerPathID{}, true); err == nil {
 		t.Fatal("zero path")
 	}
 	for i := 1; i <= MaximumPaths; i++ {
-		_, err := h.native.SetDemand([16]byte{1}, v2signal.PeerPathID{byte(i)}, false, false)
+		_, err := h.native.SetDemand([16]byte{1}, v2signal.PeerPathID{byte(i)}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := h.native.SetDemand([16]byte{1}, v2signal.PeerPathID{255}, true, false); err == nil {
+	if _, err := h.native.SetDemand([16]byte{1}, v2signal.PeerPathID{255}, true); err == nil {
 		t.Fatal("capacity")
 	}
 	h.native.CloseSession([16]byte{1})

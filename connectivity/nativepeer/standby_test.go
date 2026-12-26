@@ -9,7 +9,51 @@ import (
 
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/socketauthority"
+	"github.com/windshare/windshare/connectivity/v2signal"
 )
+
+func TestStandbyPreservesNextReceiverAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		warm bool
+	}{
+		{"fresh", false},
+		{"warm retry", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, makeNative := newAdmissionFixture(t, 0)
+			n := makeNative()
+			// Three complete two-address paths fit, with no exploration to reclaim.
+			n.config.Sockets = testSocketAuthority(t, 6)
+			state := &n.config.Monitor.(*testMonitor).state
+			state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: 2, IP: netip.MustParseAddr("192.0.2.2")})
+			startAdmittedPath(t, n, 2, 1, v2signal.InitialConnectivity)
+			req := request(1)
+			if tc.warm {
+				first := startAdmittedPath(t, n, 1, 2, v2signal.InitialConnectivity)
+				if err := first.Close(); err != nil {
+					t.Fatal(err)
+				}
+				req = request(2)
+				req.Binding.Purpose = v2signal.Recovery
+			}
+			state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: 1, IP: netip.MustParseAddr("2001:db8::1")})
+			pc, err := n.NewPeerConnection(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pc.Close()
+			n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+
+			// No one will release capacity. Require an immediate grant.
+			next, err := n.PrepareAttemptWithin(t.Context(), attemptFor(3), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer next.Close()
+		})
+	}
+}
 
 func TestUnboundStandbyChangesKeepDirectAndWarmRetry(t *testing.T) {
 	for _, tc := range []struct {
@@ -50,7 +94,8 @@ func TestUnboundStandbyChangesKeepDirectAndWarmRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer pc.Close()
-			changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, true)
+			n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+			changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -86,7 +131,16 @@ func TestUnboundStandbyChangesKeepDirectAndWarmRetry(t *testing.T) {
 			if !lease.SameAllocation(attempt.path.lease) {
 				t.Fatal("standby change discarded warm primary sockets")
 			}
+			if failed != tc.wantFailures {
+				t.Fatal("warm retry attempted an expired standby")
+			}
 			if tc.capacity > 1 {
+				if lease.HostOnly() != next || len(lease.TCPEndpoints()) != 2 {
+					t.Fatalf("warm retry missed the current standby: UDP=%v TCP=%v", lease.Endpoints(), lease.TCPEndpoints())
+				}
+				if udp, tcp := lease.PrimaryEndpoints(); len(udp) != 1 || len(tcp) != 1 {
+					t.Fatalf("standby became eligible for public discovery: %v %v", udp, tcp)
+				}
 				second, err := n.PrepareAttempt(t.Context(), attemptFor(2))
 				if err != nil {
 					t.Fatal(err)

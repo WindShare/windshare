@@ -24,7 +24,7 @@ func (n *NativePeerConnectivity) retainNetworkLocked(plan hostaddress.Plan) bool
 	if !plan.Preserves(current, bound) {
 		return false
 	}
-	// New allocations follow the latest preference. Warm sockets, ICE
+	// Unbound standbys follow the latest preference. Warm sockets, ICE
 	// facts and gateway ownership still belong to the live generation.
 	n.addresses.inputs = plan
 	n.addresses.sockets.HostOnly = plan.HostOnly.IP

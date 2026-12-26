@@ -74,7 +74,7 @@ func TestTCPListenerUsesPathDemandCapacityAndRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-func TestTCPOptionalAllocationFailureLeavesUDPCapacityIntact(t *testing.T) {
+func TestTCPAdmissionRequiresCapacityForPrimarySet(t *testing.T) {
 	authority := New(Config{UDPCapacity: 2, TCPCapacity: 1})
 	defer authority.Close()
 	lease, err := authority.Acquire([16]byte{1}, 1, [16]byte{1}, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")})
@@ -88,31 +88,8 @@ func TestTCPOptionalAllocationFailureLeavesUDPCapacityIntact(t *testing.T) {
 	if len(lease.TCPEndpoints()) != 0 {
 		t.Fatal("failed listener leaked")
 	}
-	calls := 0
-	var first net.Listener
-	failing := New(Config{ListenTCP: func(network, address string) (net.Listener, error) {
-		calls++
-		if calls == 2 {
-			return nil, errors.New("listener refused")
-		}
-		var err error
-		first, err = net.Listen(network, address)
-		return first, err
-	}})
-	defer failing.Close()
-	dual, err := failing.Acquire([16]byte{1}, 1, [16]byte{1}, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dual.Close()
-	if err = dual.PrepareTCP(); err == nil {
-		t.Fatal("second listener should fail")
-	}
-	if _, err = first.Accept(); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("partial TCP allocation leaked: %v", err)
-	}
-	if len(dual.TCPEndpoints()) != 0 {
-		t.Fatal("partial listener published")
+	if len(lease.Endpoints()) != 2 {
+		t.Fatal("TCP capacity failure disturbed UDP")
 	}
 }
 
@@ -134,12 +111,7 @@ func TestPrepareTCPIdempotentWhenListenerRewritesIPv6Zone(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-			if err != nil {
-				return nil, err
-			}
-			port := conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
-			return testAddressedPacket{PacketConn: conn, address: net.UDPAddrFromAddrPort(netip.AddrPortFrom(rewriteZone(requested.Addr()), port))}, nil
+			return listenAddressedUDP(rewriteZone(requested.Addr()))
 		},
 		ListenTCP: func(_, address string) (net.Listener, error) {
 			tcpCalls++
@@ -147,12 +119,7 @@ func TestPrepareTCPIdempotentWhenListenerRewritesIPv6Zone(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				return nil, err
-			}
-			port := listener.Addr().(*net.TCPAddr).AddrPort().Port()
-			return testAddressedListener{Listener: listener, address: net.TCPAddrFromAddrPort(netip.AddrPortFrom(rewriteZone(requested.Addr()), port))}, nil
+			return listenAddressedTCP(rewriteZone(requested.Addr()))
 		},
 	})
 	defer authority.Close()

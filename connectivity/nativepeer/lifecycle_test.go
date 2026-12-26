@@ -37,7 +37,7 @@ func TestMappingFactsAreFrozenOnlyIntoFreshAttemptAndRetainedOnlyForSelectedLane
 	gateway := &mappedGateway{}
 	h.native.config.Reachability = reachability.New(reachability.Config{Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{gateway}})
 	req := request(1)
-	changes, _ := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	changes, _ := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 	_, _ = h.native.NewPeerConnection(context.Background(), req)
 	if len(h.requests[0].MappedEndpoints) != 0 {
 		t.Fatal("mapping appeared before gateway response")
@@ -56,7 +56,7 @@ func TestMappingFactsAreFrozenOnlyIntoFreshAttemptAndRetainedOnlyForSelectedLane
 	if len(h.requests[0].MappedEndpoints) != 0 {
 		t.Fatal("late mapping mutated active snapshot")
 	}
-	_, _ = h.native.NewPeerConnection(context.Background(), request(2))
+	h.startProvider(t, request(2))
 	second := h.requests[1]
 	var sawUDP, sawTCP bool
 	for _, endpoint := range second.MappedEndpoints {
@@ -77,7 +77,7 @@ func TestMappingFactsAreFrozenOnlyIntoFreshAttemptAndRetainedOnlyForSelectedLane
 		t.Fatal(second.MappedEndpoints)
 	}
 	second.Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{LocalAddress: "8.8.8.8", LocalPort: 4242, Protocol: "udp"}})
-	h.native.SetAdmitted(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+	h.native.SetAdmitted(req.ProtocolSessionID, request(2).Binding, true)
 	h.now = h.now.Add(4 * time.Second)
 	h.native.Maintain(context.Background())
 	var retained int
@@ -110,7 +110,7 @@ func TestSenderMaintenancePublishesOnlyNewLocalFacts(t *testing.T) {
 	session := [16]byte{1}
 	pathID := v2signal.PeerPathID{2}
 	h.native.flushSessionControls(context.Background(), session, nil)
-	changes, _ := h.native.SetDemand(session, pathID, true, false)
+	changes, _ := h.native.SetDemand(session, pathID, true)
 	_ = changes
 	path := h.native.paths[pathKey{session, pathID}]
 	notify(path, Change{LocalMappingReady: true})
@@ -171,7 +171,7 @@ func TestSenderMaintenancePublishesOnlyNewLocalFacts(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	h.native.RunSession(ctx, session, send)
-	h.native.SetAdmitted(session, v2signal.PeerPathID{255}, true)
+	h.native.SetAdmitted(session, v2signal.Binding{PeerPathID: v2signal.PeerPathID{255}}, true)
 	if h.native.Retired(session, pathID) {
 		t.Fatal("live path retired")
 	}
@@ -241,7 +241,7 @@ func TestRunSessionSharesWatcherAndPublishesNetworkChangesImmediately(t *testing
 	for i := range sessions {
 		session := [16]byte{byte(i + 1)}
 		pathID := v2signal.PeerPathID{byte(i + 10)}
-		if _, err := native.SetDemand(session, pathID, true, false); err != nil {
+		if _, err := native.SetDemand(session, pathID, true); err != nil {
 			t.Fatal(err)
 		}
 		ch := make(chan protocolsession.PeerPathControl, 4)
@@ -313,7 +313,7 @@ func TestRetainMaintenanceSyncsMissedNetworkGenerationOnSubscribe(t *testing.T) 
 	pathID := v2signal.PeerPathID{8}
 	// Use content=false with no lease so MaintenanceInterval ticks would not
 	// invoke Maintain; catching up must come from post-subscribe snapshot sync.
-	changes, err := native.SetDemand(session, pathID, false, false)
+	changes, err := native.SetDemand(session, pathID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +653,7 @@ func TestNetworkChangeCancelsInFlightAttemptWhileGatewayReconcileBlocks(t *testi
 	}()
 
 	req1 := request(1)
-	if _, err := native.SetDemand(req1.ProtocolSessionID, req1.Binding.PeerPathID, true, false); err != nil {
+	if _, err := native.SetDemand(req1.ProtocolSessionID, req1.Binding.PeerPathID, true); err != nil {
 		t.Fatal(err)
 	}
 	// Install the generation-1 socket lease on the path, then seed reachability
@@ -768,7 +768,7 @@ func TestRetainMaintenanceReconcilesMappingAsynchronously(t *testing.T) {
 	defer func() { _ = native.Close(context.Background()) }()
 
 	req := request(1)
-	changes, err := native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	changes, err := native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 	if err != nil {
 		t.Fatal(err)
 	}

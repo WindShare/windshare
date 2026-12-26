@@ -354,7 +354,6 @@ type Path struct {
 	hints              connectivityHints
 	supply             *transferlanes.RouteSupply
 	resourceActive     bool
-	resourceDirect     bool
 	retired            bool
 	closing            bool
 	resourceChanges    chan struct{}

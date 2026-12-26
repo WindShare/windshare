@@ -506,7 +506,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 
 		sessionID := protocolsession.ProtocolSessionID{78}
 		pathID := v2signal.PeerPathID{79}
-		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+		if _, err := native.SetDemand([16]byte(sessionID), pathID, true); err != nil {
 			t.Fatal(err)
 		}
 		// Install a gen-1 lease so Native.Generation reports 1.
@@ -529,7 +529,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 			wake:            make(chan struct{}, 1),
 			resourceChanges: make(chan struct{}, 1),
 		}
-		path.resourceDemand(false)
+		path.syncResourceDemand()
 
 		// Advance to generation 2, then run resourceDemand while Native still
 		// holds the old gen-1 lease; networkGeneration must not rewind to 1.
@@ -547,7 +547,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 		if hints := pendingHints(path); hints.localMapping || !hints.remoteMapping || !hints.localNetwork {
 			t.Fatalf("local switch did not supersede gen-1 local mapping cleanly: %+v", hints)
 		}
-		path.resourceDemand(false)
+		path.syncResourceDemand()
 		path.mu.Lock()
 		gotGen := path.networkGeneration
 		path.activeGeneration = gotGen
@@ -825,7 +825,7 @@ func TestLocalNetworkChangeRearmsRecovery(t *testing.T) {
 
 		sessionID := protocolsession.ProtocolSessionID{82}
 		pathID := v2signal.PeerPathID{82}
-		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+		if _, err := native.SetDemand([16]byte(sessionID), pathID, true); err != nil {
 			t.Fatal(err)
 		}
 		// Install gen-1 lease so Native.Generation reports 1.

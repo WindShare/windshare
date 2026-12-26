@@ -55,18 +55,19 @@ func TestEssentialReceiverReclaimsAnAdmittedOptionalSocketOwner(t *testing.T) {
 	n.config.Sockets = testSocketAuthority(t, 3)
 	first := startActual(t, n, 1)
 	defer first.Close()
-	n.SetAdmitted(attemptFor(1).ProtocolSessionID, attemptFor(1).Binding.PeerPathID, true)
-	request := attemptFor(2)
+	n.SetAdmitted(attemptFor(1).ProtocolSessionID, attemptFor(1).Binding, true)
+	request := attemptFor(1)
+	request.Binding.PeerPathID = v2signal.PeerPathID{3}
 	request.Binding.Purpose = v2signal.ThroughputExploration
 	optional, err := n.NewPeerConnection(t.Context(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer optional.Close()
-	n.SetAdmitted(request.ProtocolSessionID, request.Binding.PeerPathID, true)
+	n.SetAdmitted(request.ProtocolSessionID, request.Binding, true)
 	third := startActual(t, n, 3)
 	defer third.Close()
-	n.SetAdmitted(attemptFor(3).ProtocolSessionID, attemptFor(3).Binding.PeerPathID, true)
+	n.SetAdmitted(attemptFor(3).ProtocolSessionID, attemptFor(3).Binding, true)
 	fourth := actualResult(t, queuedActual(t, n, 4, t.Context()))
 	if fourth.err != nil {
 		t.Fatal(fourth.err)
@@ -87,7 +88,7 @@ func TestOptionalPreparationDefersWithoutSpendingReservedEssentialOpportunity(t 
 	n.config.Sockets = testSocketAuthority(t, 2)
 	first := startActual(t, n, 1)
 	defer first.Close()
-	n.SetAdmitted(attemptFor(1).ProtocolSessionID, attemptFor(1).Binding.PeerPathID, true)
+	n.SetAdmitted(attemptFor(1).ProtocolSessionID, attemptFor(1).Binding, true)
 	request := attemptFor(2)
 	request.Binding.Purpose = v2signal.ThroughputExploration
 	if prepared, err := n.PrepareAttempt(t.Context(), request); err == nil {
@@ -132,6 +133,6 @@ func TestMultiHomedThreeDirectPathsAndTCPFitDefaultSocketCapacity(t *testing.T) 
 		if len(lease.Endpoints()) != 11 || len(lease.TCPEndpoints()) != 11 {
 			t.Fatalf("path %d endpoints udp=%d tcp=%d, want 11/11", path, len(lease.Endpoints()), len(lease.TCPEndpoints()))
 		}
-		n.SetAdmitted(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+		n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
 	}
 }

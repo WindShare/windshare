@@ -70,10 +70,9 @@ func (entry *pathSockets) tcpCount() int {
 }
 func (entry *pathSockets) close() error { return errors.Join(entry.mux.Close(), entry.tcp.Close()) }
 
-// PrepareTCP allocates passive listeners within the active UDP address set.
-// Listeners draw from an independent TCP capacity pool so they can never starve
-// mandatory UDP paths; optional paths additionally leave room for one essential
-// path's TCP listeners.
+// PrepareTCP is best effort within the UDP address set. Partial failure leaves
+// usable listeners available to ICE. Only a completely unavailable set returns
+// an error, and a later preparation can fill holes without changing live ports.
 func (l *Lease) PrepareTCP() error {
 	if l == nil {
 		return ErrInvalid
@@ -84,72 +83,124 @@ func (l *Lease) PrepareTCP() error {
 	if err := l.unavailableLocked(); err != nil {
 		return err
 	}
-	if l.entry.owner != iceUnclaimed {
+	entry := l.entry
+	if entry.owner != nil {
 		return ErrActive
 	}
-	// Reuse the listeners actually bound on the first attempt.
-	if l.entry.tcp != nil {
+	primaries, hostOnly := entry.missingTCP()
+	if primaries == 0 && !hostOnly {
 		return nil
 	}
-	plan := l.entry.bound
-	free := a.config.TCPCapacity - a.tcpCount
-	if l.entry.optional {
-		free -= max(plan.required(), a.essentialReserveLocked())
-	} else if plan.HostOnly.IsValid() && free > plan.required() {
-		free = max(plan.required(), free-a.essentialReserveLocked())
+
+	// Initial admission budgets the entire primary set. A warm path can fill
+	// fewer holes without giving up its working listeners.
+	free, allowHostOnly := a.tcpBudgetLocked(entry, primaries, hostOnly)
+	if entry.tcp == nil && free < max(1, primaries) {
+		return a.tcpCapacityLocked(max(1, primaries))
 	}
-	if free < plan.required() {
-		return a.tcpCapacityLocked(plan.required())
+
+	added := 0
+	var causes []error
+	for i := range entry.bindings {
+		if added >= free {
+			break
+		}
+		b := &entry.bindings[i]
+		if !b.needsTCP() || (b.hostOnly && !allowHostOnly) {
+			continue
+		}
+		b.tcp, b.tcpErr = a.listenTCP(b.source)
+		if b.tcpErr != nil {
+			slog.Debug("tcp_bind_skipped", "generation", entry.key.generation, "path", entry.key.path,
+				"source", b.source, "host_only", b.hostOnly, "error", b.tcpErr)
+			causes = append(causes, b.tcpErr)
+			continue
+		}
+		added++
 	}
-	// TCP must stay within the published UDP address set. Retain healthy
-	// listeners when the extra host candidate cannot bind.
-	allocated := &TCPMux{}
-	for i, address := range plan.within(free) {
-		network := "tcp4"
-		if address.Is6() {
-			network = "tcp6"
-		}
-		listener, err := a.config.ListenTCP(network, net.JoinHostPort(address.String(), "0"))
-		if err != nil {
-			if i >= plan.required() {
-				slog.Debug("host_only_bind_skipped", "generation", l.GenerationID(), "path", l.PathID(), "network", network, "error", err)
-				continue
-			}
-			_ = allocated.Close()
-			return err
-		}
-		tcpAddr, ok := listener.Addr().(*net.TCPAddr)
-		if !ok {
-			_ = listener.Close()
-			_ = allocated.Close()
-			return errUnexpectedTCPAddrType
-		}
-		mux, err := newPassiveTCPMux(passiveTCPMuxConfig{listener: listener, localAddr: tcpAddr})
-		if err != nil {
-			_ = listener.Close()
-			_ = allocated.Close()
-			return err
-		}
-		allocated.endpoints = append(allocated.endpoints, tcpEndpoint{address: tcpAddr.AddrPort(), mux: mux})
+	if added > 0 {
+		entry.publishTCP()
+		a.tcpCount += added
 	}
-	l.entry.tcp = allocated
-	a.tcpCount += len(allocated.endpoints)
+	if entry.tcp == nil {
+		return errors.Join(causes...)
+	}
 	return nil
 }
+
+func (b *addressBinding) needsTCP() bool { return b.udp.mux != nil && b.tcp.mux == nil }
+
+func (entry *pathSockets) missingTCP() (primary int, hostOnly bool) {
+	for i := range entry.bindings {
+		b := &entry.bindings[i]
+		if !b.needsTCP() {
+			continue
+		}
+		if b.hostOnly {
+			hostOnly = true
+		} else {
+			primary++
+		}
+	}
+	return primary, hostOnly
+}
+
+// Ordinary paths can use the essential reserve even on retry. A LAN listener
+// needs spare capacity unless it is the only UDP address that could bind.
+func (a *Authority) tcpBudgetLocked(entry *pathSockets, primaries int, hostOnly bool) (free int, allowHostOnly bool) {
+	free = a.config.TCPCapacity - a.tcpCount
+	if !entry.optional && !hostOnly {
+		return free, false
+	}
+	surplus := free - a.reserveAgainstExplorationLocked()
+	if entry.optional {
+		free = surplus
+	}
+	return free, entry.primaryUDPCount() == 0 || surplus > primaries
+}
+
+func (a *Authority) listenTCP(ip netip.Addr) (tcpEndpoint, error) {
+	network := "tcp4"
+	if ip.Is6() {
+		network = "tcp6"
+	}
+	listener, err := a.config.ListenTCP(network, net.JoinHostPort(ip.String(), "0"))
+	if err != nil {
+		return tcpEndpoint{}, err
+	}
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = listener.Close()
+		return tcpEndpoint{}, errUnexpectedTCPAddrType
+	}
+	mux, err := newPassiveTCPMux(passiveTCPMuxConfig{listener: listener, localAddr: addr})
+	if err != nil {
+		_ = listener.Close()
+		return tcpEndpoint{}, err
+	}
+	return tcpEndpoint{address: addr.AddrPort(), mux: mux}, nil
+}
+
 func (l *Lease) TCPEndpoints() []netip.AddrPort {
 	a := l.authority
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var endpoints []netip.AddrPort
-	if l.entry.tcp != nil {
-		for _, endpoint := range l.entry.tcp.endpoints {
-			endpoints = append(endpoints, endpoint.address)
-		}
+	if l.entry.tcp == nil {
+		return nil
 	}
-	return endpoints
+	return tcpAddresses(l.entry.tcp.endpoints)
 }
 
-// TCP returns the frozen listener set only while an ICE owner holds Claim.
+func tcpAddresses(endpoints []tcpEndpoint) []netip.AddrPort {
+	addresses := make([]netip.AddrPort, len(endpoints))
+	for i, endpoint := range endpoints {
+		addresses[i] = endpoint.address
+	}
+	return addresses
+}
+
+// TCP returns an immutable listener snapshot. A successful bind publishes
+// a new snapshot. Only the current ICE owner may use its listeners.
 func (l *Lease) TCP() *TCPMux {
 	a := l.authority
 	a.mu.Lock()

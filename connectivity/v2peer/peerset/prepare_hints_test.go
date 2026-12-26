@@ -447,7 +447,7 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 
 			sessionID := protocolsession.ProtocolSessionID{97}
 			pathID := v2signal.PeerPathID{97}
-			if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+			if _, err := native.SetDemand([16]byte(sessionID), pathID, true); err != nil {
 				t.Fatal(err)
 			}
 			_, _ = native.NewPeerConnection(t.Context(), nativepeer.AttemptRequest{
@@ -523,7 +523,7 @@ func TestPreparePhaseHintSettlement(t *testing.T) {
 
 		sessionID := protocolsession.ProtocolSessionID{95}
 		pathID := v2signal.PeerPathID{95}
-		if _, err := native.SetDemand([16]byte(sessionID), pathID, true, false); err != nil {
+		if _, err := native.SetDemand([16]byte(sessionID), pathID, true); err != nil {
 			t.Fatal(err)
 		}
 		_, _ = native.NewPeerConnection(t.Context(), nativepeer.AttemptRequest{

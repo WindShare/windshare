@@ -17,6 +17,30 @@ type addressedPacket struct {
 
 func (p addressedPacket) LocalAddr() net.Addr { return p.address }
 
+// The ICE read loop must block inside the synctest bubble. OS netpoll would
+// prevent Wait from observing quiescence while a lane is being supervised.
+type idlePacket struct{ net.Conn }
+
+func (p idlePacket) ReadFrom(buf []byte) (int, net.Addr, error) {
+	n, err := p.Read(buf)
+	return n, nil, err
+}
+func (p idlePacket) WriteTo(buf []byte, _ net.Addr) (int, error) { return len(buf), nil }
+
+func supervisionSockets() *socketauthority.Authority {
+	return socketauthority.New(socketauthority.Config{
+		ListenPacket: func(_, address string) (net.PacketConn, error) {
+			local, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return nil, err
+			}
+			conn, _ := net.Pipe()
+			return addressedPacket{idlePacket{conn}, net.UDPAddrFromAddrPort(netip.AddrPortFrom(local.Addr(), 40001))}, nil
+		},
+		ListenTCP: func(string, string) (net.Listener, error) { return nil, net.ErrClosed },
+	})
+}
+
 func testSocketAuthority(t *testing.T, capacity int) *socketauthority.Authority {
 	t.Helper()
 	authority := socketauthority.New(socketauthority.Config{

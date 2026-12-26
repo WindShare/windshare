@@ -317,7 +317,7 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		changes, err := native.SetDemand([16]byte(sessionID), pathID, true, false)
+		changes, err := native.SetDemand([16]byte(sessionID), pathID, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -376,7 +376,7 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		changes, err := native.SetDemand([16]byte(sessionID), pathID, true, false)
+		changes, err := native.SetDemand([16]byte(sessionID), pathID, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -447,7 +447,7 @@ func TestCoalescedNativeChangesPreserveRemoteAndLocalNetworkTransitions(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		changes, err := native.SetDemand([16]byte(sessionID), pathID, true, false)
+		changes, err := native.SetDemand([16]byte(sessionID), pathID, true)
 		if err != nil {
 			t.Fatal(err)
 		}
