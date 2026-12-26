@@ -1,5 +1,6 @@
 import type { BlockDemand, BlockLane } from '../lane-set'
 import type { BlockReceiveWindow } from './receive-window'
+import type { CreditWaitTrace, RescueTrace } from './observation'
 import type { BlockRouteEligibility, BlockTransportRoute } from '../route-policy'
 import { LanePerformance } from './performance'
 import { LaneSampling } from './sampling'
@@ -83,15 +84,20 @@ export function orderedContentLanes(
 export function selectRescue(
   lanes: readonly ContentLane[], work: ContentWork, eligible: (lane: ContentLane) => boolean,
   decide: (lane: ContentLane) => RescueReason | undefined,
+  trace?: RescueTrace,
 ): { lane: ContentLane; reason: RescueReason } | undefined {
   let fallback: ContentLane | undefined
+  let hasCandidate = false
   for (const lane of orderedContentLanes(lanes, work)) {
     if (!eligible(lane)) continue
+    hasCandidate = true
     const reason = decide(lane)
     if (reason === 'forecast-overdue') fallback ??= lane
     else if (reason !== undefined) return { lane, reason }
   }
-  return fallback && { lane: fallback, reason: 'forecast-overdue' }
+  if (fallback) return { lane: fallback, reason: 'forecast-overdue' }
+  if (trace) trace.firstBlocker ??= hasCandidate ? 'no-longer-justified' : 'no-candidate'
+  return undefined
 }
 
 // A measured queue can finish first even if it has no receive credit yet.
@@ -158,14 +164,18 @@ export class ContentAllocation {
   #lastProbe: number | undefined
   readonly #active = new Map<ContentWork, DispatchPurpose>()
 
-  select<T extends ContentWork>(
+  select<T extends ContentWork & { readonly creditWaitTrace?: CreditWaitTrace }>(
     work: readonly T[], lanes: readonly ContentLane[], now: number,
     eligible: (lane: ContentLane, work: T) => boolean,
   ): ContentSelection<T> {
     const primaryFor = (item: T) => {
       const ordered = orderedContentLanes(lanes, item).filter(lane => eligible(lane, item))
       const primary = primaryLane(ordered, item, now)
-      if (primary === undefined || primary.lane.receive.available || item.distance() === 0n) return primary
+      if (primary === undefined || primary.lane.receive.available) return primary
+      if (item.distance() === 0n) {
+        item.creditWaitTrace?.observe(now, ordered, primary.lane, primary.frontier)
+        return primary
+      }
       const aggregateRate = ordered.reduce((rate, lane) => {
         const sample = lane.receive.load().sample
         return rate + (sample.kind === 'service' ? sample.bytesPerSecond : 0)

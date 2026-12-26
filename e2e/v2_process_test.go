@@ -403,6 +403,7 @@ func TestLongV2ProcessProgressiveCatalogConcurrentReceiversAndSelection(t *testi
 		t.Fatalf("selected receiver failed: %v; stdout=%q stderr=%q", err, selected.stdout.String(), selected.stderr.String())
 	}
 	requireV2UserTraceFact(t, selected, "transfer_settled", "result_status", "success")
+	requireV2UserTraceFact(t, selected, "content_scheduling", "purpose", "content")
 	assertV2File(t, filepath.Join(selectedOutput, "a.txt"), []byte("selected-content"))
 	assertV2OutputInventory(t, selectedOutput, map[string]bool{
 		"a.txt": false,

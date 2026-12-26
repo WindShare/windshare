@@ -202,6 +202,36 @@ describe('receiver content allocation', () => {
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(0) })
   afterEach(() => vi.useRealTimers())
 
+  it('reports a queued rescue once when the primary wins before capacity arrives', async () => {
+    const scheduled = vi.fn()
+    const withdrawn = vi.fn(() => { throw new Error('observer unavailable') })
+    const lanes = new LaneSet({ now: Date.now, onBlockScheduled: scheduled, onRescueWithdrawn: withdrawn })
+    const relay = new BandwidthLane(2, 1)
+    lanes.add(new BandwidthLane(1, 900), 'direct', 7)
+    lanes.add(relay, 'application-relay')
+    let busy = false
+    const read = lanes.fetchWork({
+      demand: demand(), routes, signal: new AbortController().signal, priority: 'download', distance: () => 0n,
+      capacity: {
+        lastServed: () => 0, readiness: () => busy ? 'consumer' : 'ready',
+        acquire: () => { busy = true; return () => { busy = false } },
+      },
+    })
+    await vi.advanceTimersByTimeAsync(850)
+    expect(withdrawn).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(50)
+    expect((await read).data).toHaveLength(BLOCK_BYTES)
+    expect(scheduled).toHaveBeenCalledOnce()
+    expect(withdrawn).toHaveBeenCalledOnce()
+    expect(withdrawn).toHaveBeenCalledWith(expect.objectContaining({
+      primaryDispatchSequence: 1, laneId: 1, laneEpoch: 7, rescueTrigger: 'bootstrap-overdue',
+      rescueFirstBlocker: 'capacity', cause: 'primary-won',
+    }))
+    expect(relay.calls).toHaveLength(0)
+    expect(busy).toBe(false)
+    lanes.close()
+  })
+
   it.each([2, 3])('adds useful capacity from %i lanes by assigning different blocks', async laneCount => {
     const observations: BlockSchedulingObservation[] = []
     const lanes = new LaneSet({ now: Date.now, onBlockScheduled: value => observations.push(value) })
@@ -275,7 +305,8 @@ describe('receiver content allocation', () => {
     await vi.advanceTimersByTimeAsync(50)
     await read
     expect(relay.cancelled).toBe(1)
-    expect(observations.filter(value => value.localBlockIndex === 0n).map(value => value.purpose)).toContain('rescue')
+    const rescue = observations.find(value => value.localBlockIndex === 0n && value.purpose === 'rescue')
+    expect(rescue?.primaryDispatchSequence).toBe(observations[0]!.dispatchSequence)
     lanes.close()
   })
 

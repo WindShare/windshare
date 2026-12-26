@@ -17,10 +17,7 @@ type laneAdmission struct {
 	release      func()
 	started      time.Time
 	expected     lanescheduling.DeliveryEstimate
-	load         lanescheduling.DeliveryLoad
-	ranked       Identity
-	frontier     lanescheduling.FrontierComparison
-	waited       time.Duration
+	trace        *dispatchTrace
 	rescueReason lanescheduling.RescueReason
 	purpose      lanescheduling.Purpose
 }
@@ -75,8 +72,14 @@ func (s *Set) admitLaneLocked(state *laneState, demand Demand, claim CapacityCla
 	if state.capacity.kind == capacityWaiting {
 		state.capacity.startRecovery()
 	}
-	return &laneAdmission{laneState: state, source: source, permit: permit, release: release,
-		started: started, expected: expected, load: load, purpose: lanescheduling.Content}, nil, nil
+	admission := &laneAdmission{laneState: state, source: source, permit: permit, release: release,
+		started: started, expected: expected, purpose: lanescheduling.Content}
+	if s.diagnostics.Enabled() {
+		s.dispatchSequence++
+		admission.trace = &dispatchTrace{sequence: s.dispatchSequence, load: load,
+			pendingBytes: state.performance.PendingBytes, rate: state.performance.BytesPerSecond}
+	}
+	return admission, nil, nil
 }
 
 func laneCompletionCost(state *laneState, duration time.Duration) float64 {
@@ -119,10 +122,13 @@ func (s *Set) queueRescue(ctx context.Context, request Request, attempted map[Id
 		if s.contentSuspensions[candidate.identity.ID] != nil || !s.contentRoutePolicy.Allows(candidate.route) {
 			continue
 		}
-		if lanescheduling.RescueDecision(progress, primary.expected, candidate.receive.EstimateCompletion(bytes, now)) != "" {
+		if reason := lanescheduling.RescueDecision(progress, primary.expected, candidate.receive.EstimateCompletion(bytes, now)); reason != "" {
 			s.allocationSequence++
 			pending := &pendingAdmission{ctx: ctx, request: request, attempted: maps.Clone(attempted),
 				rescueOf: primary, resolved: make(chan struct{}), queuedAt: now, sequence: s.allocationSequence}
+			if primary.trace != nil && s.diagnostics.Enabled() {
+				pending.rescueTrace = &rescueTrace{primarySequence: primary.trace.sequence, trigger: reason}
+			}
 			s.pending = append(s.pending, pending)
 			return pending
 		}
@@ -132,13 +138,17 @@ func (s *Set) queueRescue(ctx context.Context, request Request, attempted map[Id
 
 func (s *Set) takeRescue(pending *pendingAdmission) (*laneAdmission, <-chan struct{}, bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.allocatePendingLocked()
 	if !pending.done {
-		return nil, pending.resolved, false
+		resolved := pending.resolved
+		s.mu.Unlock()
+		return nil, resolved, false
 	}
 	s.pending = slices.DeleteFunc(s.pending, func(item *pendingAdmission) bool { return item == pending })
+	// Removing the intent transfers sole ownership to this round.
+	s.mu.Unlock()
 	if len(pending.selected) == 0 {
+		s.traceWithdrawal(pending)
 		return nil, nil, true
 	}
 	selected := pending.selected[0]
@@ -172,15 +182,18 @@ func (s *Set) withdrawRescue(pending *pendingAdmission) {
 		unused.releaseCapacity()
 		s.attempts.Done()
 	}
+	s.traceWithdrawal(pending)
 }
 
 func (s *Set) allocateRescueLocked(pending *pendingAdmission, now time.Time) {
 	pending.blocked, pending.capacityChanged = CapacityNetwork, nil
 	if pending.order.Distance > 0 || len(pending.attempted) >= MaxDemandAttempts {
+		pending.blockRescue("ineligible")
 		return
 	}
 	ordered, _, _ := s.eligiblePendingLanesLocked(pending, false)
 	if len(ordered) == 0 {
+		pending.blockRescue("no-candidate")
 		return
 	}
 	bytes := blockDemandBytes(pending.request.Demand)
@@ -205,15 +218,22 @@ func (s *Set) allocateRescueLocked(pending *pendingAdmission, now time.Time) {
 		best, reason = candidate, decision
 		break
 	}
-	if best == nil || !best.receive.Available() {
+	if best == nil {
+		pending.blockRescue("no-longer-justified")
+		return
+	}
+	if !best.receive.Available() {
+		pending.blockRescue("receive-credit")
 		return
 	}
 	if !s.exploration.Acquire(lanescheduling.Rescue, now) {
+		pending.blockRescue("rescue-budget")
 		return
 	}
 	admission, wake, err := s.admitLaneLocked(best, pending.request.Demand, pending.request.Claim)
 	pending.capacityChanged = wake
 	if admission == nil {
+		pending.blockRescue("capacity")
 		s.exploration.Release(lanescheduling.Rescue)
 		if err != nil {
 			pending.err, pending.done = err, true
@@ -221,8 +241,9 @@ func (s *Set) allocateRescueLocked(pending *pendingAdmission, now time.Time) {
 		return
 	}
 	admission.purpose, admission.rescueReason = lanescheduling.Rescue, reason
-	admission.ranked = ordered[0].identity
-	admission.waited = now.Sub(pending.queuedAt)
+	if admission.trace != nil {
+		admission.trace.recordChoice(pending, ordered[0].identity, lanescheduling.FrontierComparison{}, now)
+	}
 	s.attempts.Add(1)
 	pending.selected, pending.done = []*laneAdmission{admission}, true
 }

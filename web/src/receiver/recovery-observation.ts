@@ -59,25 +59,13 @@ export function emitRelayDelivery(
 }
 
 export function traceContentScheduling(
-  fact: BlockSchedulingObservation,
+  { laneId, laneEpoch, ...fact }: BlockSchedulingObservation,
   protocolSessionId: ProtocolSessionIdentity,
   source: ProtocolTraceSource | undefined,
 ): void {
   source?.current?.({
-    eventName: 'content_scheduling',
-    correlation: { protocolSessionId, lane: { id: fact.laneId, epoch: fact.laneEpoch } },
-    dispatchSequence: fact.dispatchSequence,
-    fileId: fact.fileId,
-    localBlockIndex: fact.localBlockIndex,
-    route: fact.route,
-    purpose: fact.purpose,
-    expectedMilliseconds: fact.expectedMilliseconds,
-    ...(fact.deliveryEvidence === undefined ? {} : { deliveryEvidence: fact.deliveryEvidence }),
-    ...(fact.rescueReason === undefined ? {} : { rescueReason: fact.rescueReason }),
-    ...(fact.frontier && { frontier: fact.frontier }),
-    pendingBytes: fact.pendingBytes,
-    bytesPerSecond: fact.bytesPerSecond,
-    ...(fact.admission === undefined ? {} : { admission: fact.admission }),
+    ...fact, eventName: 'content_scheduling',
+    correlation: { protocolSessionId, lane: { id: laneId, epoch: laneEpoch } },
   })
 }
 

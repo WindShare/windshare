@@ -3,7 +3,6 @@ package lanes
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"time"
 
 	"github.com/windshare/windshare/core/framechannel"
@@ -288,26 +287,8 @@ func (s *Set) fetchLane(
 	}
 	started := admission.started
 	bytes := blockDemandBytes(demand)
-	if slog.Default().Enabled(ctx, slog.LevelDebug) {
-		s.mu.Lock()
-		queued, rate := state.performance.PendingBytes, state.performance.BytesPerSecond
-		s.mu.Unlock()
-		unqueued, overlap := admission.permit.Reservation()
-		slog.DebugContext(ctx, "content lane dispatched",
-			"protocol_session_id", s.sessionID, "lane_id", state.identity.ID, "lane_epoch", state.identity.Epoch,
-			"file_id", demand.Descriptor.FileID(), "block_index", demand.Index, "route", state.route,
-			"purpose", purpose, "expected_ms", admission.expected.Duration.Milliseconds(),
-			"first_receipt_ms", admission.load.FirstReceiptDelay.Milliseconds(),
-			"response_sample_bytes", admission.load.Response.Bytes, "overlap_ms", overlap.Milliseconds(),
-			"unqueued_ms", unqueued.Milliseconds(), "waited_ms", admission.waited.Milliseconds(),
-			"ranked_lane_id", admission.ranked.ID, "ranked_lane_epoch", admission.ranked.Epoch,
-			"frontier_basis", admission.frontier.Basis, "frontier_current_ms", admission.frontier.Current.Milliseconds(),
-			"frontier_trial_ms", admission.frontier.Trial.Milliseconds(),
-			"queue_ms", lanescheduling.EstimateQueue(admission.load).Milliseconds(),
-			"ranking_ms", lanescheduling.EstimateForRanking(admission.load, bytes).Duration.Milliseconds(),
-			"service_bytes_per_second", admission.load.BytesPerSecond,
-			"delivery_evidence", admission.expected.Evidence, "rescue_reason", admission.rescueReason,
-			"pending_bytes", queued, "bytes_per_second", rate)
+	if admission.trace != nil && s.diagnostics.Enabled() {
+		s.traceDispatch(admission, bytes)
 	}
 	var record records.BlockRecord
 	fetchErr := ctx.Err()
@@ -348,15 +329,14 @@ func (s *Set) fetchLane(
 	if !s.closed && !state.retired {
 		watchClearance = s.watchCapacityClearanceLocked
 	}
-	if waiting, retryAt := state.capacity.settle(s.now(), fetchErr, reassignable, watchClearance); waiting {
-		slog.DebugContext(ctx, "content lane waiting for relay bandwidth",
-			"protocol_session_id", s.sessionID, "lane_id", state.identity.ID,
-			"lane_epoch", state.identity.Epoch, "retry_at", retryAt)
-	}
+	waiting, retryAt := state.capacity.settle(s.now(), fetchErr, reassignable, watchClearance)
 	// Completion can change preferred-lane ordering even if receipt capacity
 	// was already available; capacity-only edge notifications cannot replace it.
 	s.notifyAdmissionChangedLocked()
 	s.mu.Unlock()
+	if waiting && s.diagnostics.Enabled() {
+		s.traceBandwidthWait(state.identity, retryAt)
+	}
 	if fetchErr != nil {
 		// Failed outcomes carry no plaintext. Return their capacity before
 		// publication, independently of the round's later settlement bookkeeping.
@@ -366,11 +346,8 @@ func (s *Set) fetchLane(
 	result.record = record
 	results <- result
 	<-decision.done
-	if fetchErr == nil && decision.winner == state && slog.Default().Enabled(ctx, slog.LevelDebug) {
-		slog.DebugContext(ctx, "content lane delivered",
-			"protocol_session_id", s.sessionID, "lane_id", state.identity.ID, "lane_epoch", state.identity.Epoch,
-			"file_id", demand.Descriptor.FileID(), "block_index", demand.Index, "purpose", purpose,
-			"expected_ms", admission.expected.Duration.Milliseconds(), "elapsed_ms", elapsed.Milliseconds(), "useful_bytes", bytes)
+	if fetchErr == nil && decision.winner == state && admission.trace != nil && s.diagnostics.Enabled() {
+		s.traceDelivery(admission, bytes, elapsed)
 	}
 	s.finish(state, record, fetchErr, canceled, decision.winner == state)
 }

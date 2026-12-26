@@ -3,6 +3,8 @@ import {
   extrapolatesResponse, projectPace, INITIAL_BLOCK_MILLISECONDS,
   type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
+import type { RescueTrace } from './observation'
+import type { ContentCapacity } from './selection'
 
 export const PROBE_INTERVAL_MILLISECONDS = 5000
 export const MINIMUM_RESCUE_MILLISECONDS = 10
@@ -25,6 +27,37 @@ export class LaneRescues {
     return true
   }
   release(): void { this.#active -= 1 }
+
+  // A pending intent must own neither a duplicate slot nor a consumer
+  // reservation until both can be acquired in the same allocation pass.
+  capacity(base: ContentCapacity | undefined, trace?: RescueTrace): ContentCapacity {
+    return {
+      lastServed: () => base?.lastServed() ?? 0,
+      readiness: () => {
+        if (!this.available) {
+          if (trace) trace.firstBlocker ??= 'rescue-budget'
+          return 'network'
+        }
+        const readiness = base?.readiness() ?? 'ready'
+        if (trace && readiness !== 'ready') trace.firstBlocker ??= 'capacity'
+        return readiness
+      },
+      acquire: () => {
+        if (!this.acquire()) {
+          if (trace) trace.firstBlocker ??= 'rescue-budget'
+          return undefined
+        }
+        let release: (() => void) | undefined
+        try { release = base?.acquire() } catch (error) { this.release(); throw error }
+        if (base !== undefined && release === undefined) {
+          if (trace) trace.firstBlocker ??= 'capacity'
+          this.release()
+          return undefined
+        }
+        return () => { try { release?.() } finally { this.release() } }
+      },
+    }
+  }
 }
 
 export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdue' | 'forecast-overdue'

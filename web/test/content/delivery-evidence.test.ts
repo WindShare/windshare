@@ -4,6 +4,7 @@ import { FileGeometry } from '../../src/content/geometry'
 import { BlockReceiveWindow } from '../../src/content/scheduling/receive-window'
 import { DeliverySamples } from '../../src/content/scheduling/delivery-samples'
 import { ContentAdmissions } from '../../src/content/scheduling/admission'
+import { SchedulingDiagnostics } from '../../src/content/scheduling/observation'
 import {
   EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS, estimateForRanking, requestCost,
 } from '../../src/content/scheduling/completion'
@@ -30,6 +31,41 @@ function lane(id: number, route: ContentLane['route'], now: () => number): Conte
 }
 
 describe('delivery scenarios shared with native receivers', () => {
+  it('retains the first credit wait after the available alternative retires', async () => {
+    const r = scenarios.frontier
+    let now = 0
+    const direct = lane(1, 'direct', () => now)
+    const relay = lane(2, 'application-relay', () => now)
+    const stream = direct.receive.tryAcquire(2 * scenarios.fragmentBytes)!
+    now += r.firstMs; stream.receive(scenarios.fragmentBytes)
+    now += r.gapMs; stream.receive(scenarios.fragmentBytes); stream.close()
+    const warm = relay.receive.tryAcquire(r.smallBytes)!
+    now += r.smallMs; warm.complete(); warm.close()
+    const first = relay.receive.tryAcquire(r.smallBytes)!
+    const second = relay.receive.tryAcquire(r.smallBytes)!
+    now += r.smallMs; first.complete(); first.close()
+    now += r.smallMs; second.complete(); second.close()
+    const backlog = direct.receive.tryAcquire(r.blockBytes)!
+    const lanes = [direct, relay]
+    const diagnostics = new SchedulingDiagnostics({ schedulingTraceEnabled: () => true })
+    const admissions = new ContentAdmissions(() => lanes, () => now, diagnostics)
+    const pending = admissions.request(work, work.signal, () => true)
+    await Promise.resolve()
+    now += 50
+    lanes.pop()
+    backlog.close()
+    admissions.wake()
+    const admission = await pending
+    expect(admission.lane).toBe(direct)
+    expect(admission.frontier).toBeUndefined()
+    expect(admission.firstCreditWait).toMatchObject({
+      afterMilliseconds: 0, laneId: 1, availableLaneId: 2,
+      frontier: { basis: 'reply-spacing', rankedLaneId: 2 },
+    })
+    expect(admission.permit.admission.waitedMilliseconds).toBe(50)
+    admission.close('cancelled')
+  })
+
   it.each([
     ['superseded', 0, 'probe'],
     ['superseded', 1, 'content'],

@@ -88,8 +88,13 @@ export class ReceiverGenerationFactory {
           correlation: { protocolSessionId: core.session.protocolSessionIdentity,
             lane: { id: fact.laneId, epoch: fact.laneEpoch } },
         }),
+        schedulingTraceEnabled: () => options.protocolTrace?.current !== undefined,
         onBlockScheduled: (fact) =>
           traceContentScheduling(fact, core.session.protocolSessionIdentity, options.protocolTrace),
+        onRescueWithdrawn: ({ laneId, laneEpoch, ...fact }) => options.protocolTrace?.current?.({
+          ...fact, eventName: 'content_rescue_withdrawn',
+          correlation: { protocolSessionId: core.session.protocolSessionIdentity, lane: { id: laneId, epoch: laneEpoch } },
+        }),
         onBlockRetry: fact => traceContentRetry(fact, core.session.protocolSessionIdentity, options.protocolTrace),
         onBlockFetched: fact => {
           options.pathActivity.fetched(generationId, fact)

@@ -105,6 +105,14 @@ export function projectProtocolTraceEvent(event: ProtocolTraceEvent): TraceEntry
       }
     case 'content_scheduling':
       return { event: event.eventName, ...envelope, payload: projectContentScheduling(event) }
+    case 'content_rescue_withdrawn':
+      return { event: event.eventName, ...envelope, payload: {
+        primary_dispatch_sequence: String(event.primaryDispatchSequence),
+        rescue_trigger: event.rescueTrigger,
+        cause: event.cause,
+        waited_ms: Math.max(0, Math.round(event.waitedMilliseconds)),
+        ...(event.rescueFirstBlocker && { rescue_first_blocker: event.rescueFirstBlocker }),
+      } }
     case 'content_delivery':
       return { event: event.eventName, ...envelope, payload: {
         dispatch_sequence: String(event.dispatchSequence),
@@ -287,7 +295,18 @@ function projectRelayDelivery(event: RelayDeliveryTraceEvent): Readonly<Record<s
   }
 }
 
+function projectFrontier(frontier: NonNullable<ContentSchedulingTraceEvent['frontier']>) {
+  return {
+    ranked_lane_id: frontier.rankedLaneId,
+    ranked_lane_epoch: frontier.rankedLaneEpoch,
+    frontier_basis: frontier.basis,
+    frontier_current_ms: Math.round(frontier.current),
+    ...('trial' in frontier && { frontier_trial_ms: Math.round(frontier.trial) }),
+  }
+}
+
 function projectContentScheduling(event: ContentSchedulingTraceEvent): Readonly<Record<string, unknown>> {
+  const wait = event.firstCreditWait
   return {
     dispatch_sequence: String(event.dispatchSequence),
     file_id: event.fileId,
@@ -299,13 +318,15 @@ function projectContentScheduling(event: ContentSchedulingTraceEvent): Readonly<
     bytes_per_second: Math.round(event.bytesPerSecond),
     ...(event.deliveryEvidence === undefined ? {} : { delivery_evidence: event.deliveryEvidence }),
     ...(event.rescueReason === undefined ? {} : { rescue_reason: event.rescueReason }),
-    ...(event.frontier && {
-      ranked_lane_id: event.frontier.rankedLaneId,
-      ranked_lane_epoch: event.frontier.rankedLaneEpoch,
-      frontier_basis: event.frontier.basis,
-      frontier_current_ms: Math.round(event.frontier.current),
-      ...('trial' in event.frontier && { frontier_trial_ms: Math.round(event.frontier.trial) }),
-    }),
+    ...(event.primaryDispatchSequence !== undefined && { primary_dispatch_sequence: String(event.primaryDispatchSequence) }),
+    ...(event.rescueFirstBlocker && { rescue_first_blocker: event.rescueFirstBlocker }),
+    ...(event.frontier && projectFrontier(event.frontier)),
+    ...(wait && { first_credit_wait: {
+      after_ms: Math.max(0, Math.round(wait.afterMilliseconds)),
+      lane_id: wait.laneId, lane_epoch: wait.laneEpoch,
+      available_lane_id: wait.availableLaneId, available_lane_epoch: wait.availableLaneEpoch,
+      ...(wait.frontier ? projectFrontier(wait.frontier) : { ranked_lane_id: wait.laneId, ranked_lane_epoch: wait.laneEpoch }),
+    } }),
     ...(event.admission === undefined ? {} : {
       admission: {
         waited_ms: Math.max(0, Math.round(event.admission.waitedMilliseconds)),

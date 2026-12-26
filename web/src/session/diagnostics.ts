@@ -303,21 +303,14 @@ export type ContentDeliveryTraceEvent = Readonly<{
   elapsedMilliseconds: number
 }>
 
-export type ContentSchedulingTraceEvent = Readonly<{
-  frontier?: import('../content/scheduling/selection').FrontierOverride
-  admission?: import('../content/scheduling/receive-window').BlockReceiveAdmission
+export type ContentSchedulingTraceEvent = Omit<import('../content/lane-set').BlockSchedulingObservation, 'laneId' | 'laneEpoch'> & Readonly<{
   eventName: 'content_scheduling'
   correlation: ProtocolCorrelation
-  dispatchSequence: number
-  fileId: string
-  localBlockIndex: bigint
-  route: 'application-relay' | 'direct' | 'turn'
-  purpose: import('../content/scheduling/exploration').DispatchPurpose
-  deliveryEvidence?: import('../content/scheduling/completion').DeliveryEstimate['evidence']
-  rescueReason?: import('../content/scheduling/exploration').RescueReason
-  expectedMilliseconds: number
-  pendingBytes: number
-  bytesPerSecond: number
+}>
+
+export type RescueWithdrawalTraceEvent = Omit<import('../content/scheduling/observation').RescueWithdrawal, 'laneId' | 'laneEpoch'> & Readonly<{
+  eventName: 'content_rescue_withdrawn'
+  correlation: ProtocolCorrelation
 }>
 
 export type ContentRetryTraceEvent = import('../content/lane-set').BlockRetryObservation & Readonly<{
@@ -392,6 +385,7 @@ export type ProtocolTraceEvent =
   | LeaseRetirementTraceEvent
   | RequestSchedulingTraceEvent
   | ContentSchedulingTraceEvent
+  | RescueWithdrawalTraceEvent
   | ContentDeliveryTraceEvent
   | ContentRetryTraceEvent
   | ProtocolOperationTraceEvent

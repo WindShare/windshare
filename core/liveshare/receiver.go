@@ -41,7 +41,7 @@ type ReceiverConfig struct {
 	DescriptorObject                  []byte
 	RootPreloadPolicy                 receiversession.RootPreloadPolicy
 	Random                            io.Reader
-	CatalogDiagnostics                diagnostics.Sink
+	Diagnostics                       diagnostics.Sink
 	CatalogProgress                   receiversession.CatalogScanProgressObserver
 	PeerControls                      receiversession.PeerSemantics
 	ProtocolObservations              observationstream.Producer[sessionobs.ProtocolObservation]
@@ -112,7 +112,7 @@ func PrepareReceiver(config ReceiverConfig) (*PreparedReceiver, error) {
 		CatalogVerifier:   catalogflow.CatalogPayloadDecoder{}, RecordDecoder: records.Decoder{ShareInstance: descriptor.ShareInstance()},
 		ReassemblyProcess: config.Capacity.reassembly, ReassemblyShare: shareReassembly, PlaintextProcess: config.Capacity.plaintext,
 		Random: config.Random, CatalogProgress: config.CatalogProgress, PeerControls: config.PeerControls,
-		CatalogDiagnostics:                config.CatalogDiagnostics,
+		Diagnostics:                       config.Diagnostics,
 		ProtocolObservations:              config.ProtocolObservations,
 		LaneSettlementObservationCapacity: config.LaneSettlementObservationCapacity,
 	})

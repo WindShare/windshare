@@ -6,6 +6,7 @@ import { LanePerformance } from './scheduling/performance'
 import { LaneSampling, type SamplingEvidence, type SamplingOutcome } from './scheduling/sampling'
 import { BlockReceiveWindow, type BlockReceiveAdmission } from './scheduling/receive-window'
 import { ContentAdmissions, type ContentAdmission } from './scheduling/admission'
+import { SchedulingDiagnostics, type SchedulingObservers, type RescueTrace, type CreditWait, type RescueBlocker } from './scheduling/observation'
 import type { ContentAdmissionOutcome } from './scheduling/capacity-backoff'
 import { LaneRequests, type RequestSchedulingObservation } from './scheduling/requests'
 import { selectRescue, demandBytes, type ContentLane, type ContentWork } from './scheduling/selection'
@@ -93,6 +94,9 @@ export class BlockDispatchSequenceAuthority {
 export interface BlockSchedulingObservation extends BlockDispatchObservation {
   readonly admission?: BlockReceiveAdmission
   readonly frontier?: import('./scheduling/selection').FrontierOverride
+  readonly firstCreditWait?: CreditWait
+  readonly primaryDispatchSequence?: number
+  readonly rescueFirstBlocker?: RescueBlocker
   readonly purpose: DispatchPurpose
   readonly expectedMilliseconds: number
   readonly deliveryEvidence?: import('./scheduling/completion').DeliveryEstimate['evidence']
@@ -103,9 +107,8 @@ export interface BlockSchedulingObservation extends BlockDispatchObservation {
 
 export type BlockRetryObservation = BlockRetryDecision & Readonly<{ fileId: string; localBlockIndex: bigint }>
 
-export interface LaneSetOptions {
+export interface LaneSetOptions extends SchedulingObservers {
   readonly now?: () => number
-  readonly onBlockScheduled?: (observation: BlockSchedulingObservation) => void
   readonly onBlockRetry?: (observation: BlockRetryObservation) => void
   readonly onRequestScheduled?: (observation: RequestSchedulingObservation) => void
   readonly dispatchSequence?: BlockDispatchSequenceAuthority
@@ -148,7 +151,7 @@ export class LaneSet {
   readonly #onBlockFetched: NonNullable<LaneSetOptions['onBlockFetched']>
   readonly #onBlockDelivered: LaneSetOptions['onBlockDelivered']
   readonly #now: () => number
-  readonly #onBlockScheduled: ((observation: BlockSchedulingObservation) => void) | undefined
+  readonly #diagnostics: SchedulingDiagnostics
   readonly #onBlockRetry: ((observation: BlockRetryObservation) => void) | undefined
   readonly requests: LaneRequests
   readonly #admissions: ContentAdmissions
@@ -159,9 +162,9 @@ export class LaneSet {
 
   constructor(options: LaneSetOptions = {}) {
     this.#now = options.now ?? (() => performance.now())
-    this.#admissions = new ContentAdmissions(() => [...this.#lanes.values()], this.#now)
+    this.#diagnostics = new SchedulingDiagnostics(options)
+    this.#admissions = new ContentAdmissions(() => [...this.#lanes.values()], this.#now, this.#diagnostics)
     this.requests = new LaneRequests({ now: this.#now, ...(options.onRequestScheduled === undefined ? {} : { observe: options.onRequestScheduled }) })
-    this.#onBlockScheduled = options.onBlockScheduled
     this.#onBlockRetry = options.onBlockRetry
     this.#dispatchSequence = options.dispatchSequence ?? new BlockDispatchSequenceAuthority()
     this.#onBlockDispatched = options.onBlockDispatched ?? (() => undefined)
@@ -436,21 +439,23 @@ export class LaneSet {
           primary.expected,
           lane.receive.estimateCompletion(demandBytes(work.demand)),
         )
-    if (!selectRescue([...this.#lanes.values()], work, eligible, decide)) return undefined
-    const base = work.capacity
-    const rescueWork: ContentWork = { ...work, capacity: {
-      lastServed: () => base?.lastServed() ?? 0,
-      readiness: () => this.#rescues.available ? base?.readiness() ?? 'ready' : 'network',
-      acquire: () => {
-        if (!this.#rescues.acquire()) return undefined
-        let release: (() => void) | undefined
-        try { release = base?.acquire() } catch (error) { this.#rescues.release(); throw error }
-        if (base !== undefined && release === undefined) { this.#rescues.release(); return undefined }
-        return () => { release?.(); this.#rescues.release() }
-      },
-    } }
-    return this.#admissions.requestRescue(rescueWork, signal, eligible, decide)
-      .then(admission => () => this.#fetchAttempt(admission, work.demand, signal, attempts, work.onReceive))
+    const candidate = selectRescue([...this.#lanes.values()], work, eligible, decide)
+    if (!candidate) return undefined
+    const sequence = attempts.activeSequence(primary.lane)
+    const trace: RescueTrace | undefined = sequence !== undefined && this.#diagnostics.enabled
+      ? { primaryDispatchSequence: sequence, trigger: candidate.reason, queuedAt: this.#now() } : undefined
+    const rescueWork = { ...work, capacity: this.#rescues.capacity(work.capacity, trace) }
+    const withdrawn = () => {
+      if (!trace) return
+      const cancelled = signal.reason instanceof ContentRaceWon ? 'primary-won' : 'cancelled'
+      this.#diagnostics.withdrawn(primary.lane, trace, signal.aborted ? cancelled : 'admission-failed', this.#now())
+    }
+    return this.#admissions.requestRescue(rescueWork, signal, eligible, decide, trace)
+      .then(admission => () => {
+        // The primary can win between reservation and the dispatch microtask.
+        if (signal.aborted) withdrawn()
+        return this.#fetchAttempt(admission, work.demand, signal, attempts, work.onReceive)
+      }, (error: unknown) => { withdrawn(); throw error })
   }
 
   waitForLeaseIdle(leaseId: Uint8Array): Promise<void> {
@@ -464,7 +469,7 @@ export class LaneSet {
     attempts: BlockAttempts,
     onReceive?: (objectBytes: number) => void,
   ): Promise<FetchedBlock> {
-    const { lane: state, purpose, started, expected, permit, rescueReason, frontier } = admission
+    const { lane: state, started, expected, permit } = admission
     const expectedMilliseconds = expected.milliseconds
     const releaseAttempt = this.#attemptLifetimes.begin(demand.leaseId)
     this.#activeFetches.set(state, (this.#activeFetches.get(state) ?? 0) + 1)
@@ -483,25 +488,10 @@ export class LaneSet {
       try {
         this.#onBlockDispatched(observation)
       } catch { /* Diagnostics cannot redirect authenticated work. */ }
-      try {
-        this.#onBlockScheduled?.(Object.freeze({
-          ...observation, purpose, expectedMilliseconds, deliveryEvidence: expected.evidence,
-          ...(frontier && { frontier }),
-          ...(rescueReason === undefined ? {} : { rescueReason }), admission: permit.admission,
-          pendingBytes: state.performance.pendingBytes,
-          bytesPerSecond: state.performance.bytesPerSecond,
-        }))
-      } catch { /* Scheduling observers cannot become transfer authority. */ }
+      this.#diagnostics.scheduled(observation, admission, permit.admission)
       const record = await state.lane.fetchBlock(demand, signal, {
         received: bytes => { permit.receive(bytes); onReceive?.(bytes) },
-        admitted: admission => {
-          try {
-            this.#onBlockScheduled?.({ ...observation, purpose, expectedMilliseconds, deliveryEvidence: expected.evidence,
-              ...(frontier && { frontier }),
-              ...(rescueReason === undefined ? {} : { rescueReason }), admission,
-              pendingBytes: state.performance.pendingBytes, bytesPerSecond: state.performance.bytesPerSecond })
-          } catch { /* Admission evidence cannot redirect content. */ }
-        },
+        admitted: evidence => this.#diagnostics.scheduled(observation, admission, evidence),
       })
       permit.complete()
       outcome = 'completed'

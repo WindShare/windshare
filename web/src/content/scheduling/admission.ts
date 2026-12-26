@@ -4,6 +4,7 @@ import {
 } from './selection'
 import type { BlockRouteEligibility } from '../route-policy'
 import type { BlockReceivePermit } from './receive-window'
+import { CreditWaitTrace, type CreditWait, type RescueTrace, type SchedulingDiagnostics } from './observation'
 import { RESCUE_POLL_MILLISECONDS, type DispatchPurpose, type RescueReason } from './exploration'
 import type { DeliveryEstimate } from './completion'
 import { LaneCapacityBackoff, type ContentAdmissionOutcome } from './capacity-backoff'
@@ -20,6 +21,8 @@ function compareFrontiers(left: ContentWork, right: ContentWork): number {
 export type ContentAdmission = {
   readonly lane: ContentLane
   readonly frontier?: FrontierOverride
+  readonly firstCreditWait?: CreditWait
+  readonly rescueTrace?: RescueTrace
   readonly permit: BlockReceivePermit
   readonly started: number
   readonly expected: DeliveryEstimate
@@ -31,9 +34,15 @@ export type ContentAdmission = {
 
 type AdmissionIntent =
   | { readonly kind: 'content'; readonly eligible: (lane: ContentLane) => boolean }
-  | { readonly kind: 'rescue'; readonly eligible: (lane: ContentLane) => boolean; readonly decide: (lane: ContentLane) => RescueReason | undefined }
+  | {
+      readonly kind: 'rescue'
+      readonly eligible: (lane: ContentLane) => boolean
+      readonly decide: (lane: ContentLane) => RescueReason | undefined
+      readonly trace?: RescueTrace
+    }
 
 interface PendingAdmission extends ContentWork {
+  readonly creditWaitTrace?: CreditWaitTrace
   readonly queuedAt: number
   readonly intent: AdmissionIntent
   readonly resolve: (admission: ContentAdmission) => void
@@ -43,6 +52,7 @@ interface PendingAdmission extends ContentWork {
 
 /** All attempts compete here; a physical lane never owns waiting work. */
 export class ContentAdmissions {
+  readonly #diagnostics: SchedulingDiagnostics | undefined
   readonly #lanes: () => readonly ContentLane[]
   readonly #now: () => number
   readonly #pending = new Set<PendingAdmission>()
@@ -53,9 +63,10 @@ export class ContentAdmissions {
   #scheduled = false
   #deadline: ReturnType<typeof setTimeout> | undefined
 
-  constructor(lanes: () => readonly ContentLane[], now: () => number) {
+  constructor(lanes: () => readonly ContentLane[], now: () => number, diagnostics?: SchedulingDiagnostics) {
     this.#lanes = lanes
     this.#now = now
+    this.#diagnostics = diagnostics
   }
 
   removeLane(lane: ContentLane): void {
@@ -93,8 +104,9 @@ export class ContentAdmissions {
   requestRescue(
     work: ContentWork, signal: AbortSignal, eligible: (lane: ContentLane) => boolean,
     decide: (lane: ContentLane) => RescueReason | undefined,
+    trace?: RescueTrace,
   ): Promise<ContentAdmission> {
-    return this.#enqueue(work, signal, { kind: 'rescue', eligible, decide })
+    return this.#enqueue(work, signal, { kind: 'rescue', eligible, decide, ...(trace && { trace }) })
   }
 
   #enqueue(work: ContentWork, signal: AbortSignal, intent: AdmissionIntent): Promise<ContentAdmission> {
@@ -108,12 +120,14 @@ export class ContentAdmissions {
         this.#notifyState()
       }
       const unsubscribe = work.routes.subscribe(() => this.wake())
+      const queuedAt = this.#now()
       const pending: PendingAdmission = {
         demand: work.demand, routes: work.routes, signal,
         get priority() { return work.priority },
         distance: work.distance,
         ...(work.capacity === undefined ? {} : { capacity: work.capacity }),
-        queuedAt: this.#now(), intent, resolve, reject,
+        queuedAt, intent, resolve, reject,
+        ...(intent.kind === 'content' && this.#diagnostics?.enabled && { creditWaitTrace: new CreditWaitTrace(queuedAt) }),
         cleanup: () => { unsubscribe(); signal.removeEventListener('abort', abort) },
       }
       this.#pending.add(pending)
@@ -195,8 +209,10 @@ export class ContentAdmissions {
     // into a long, irrevocable duplicate.
     for (const work of candidates) {
       if (work.intent.kind !== 'rescue') continue
-      const rescue = selectRescue(ready, work, work.intent.eligible, work.intent.decide)
+      const { trace } = work.intent
+      const rescue = selectRescue(ready, work, work.intent.eligible, work.intent.decide, trace)
       if (rescue?.lane.receive.available) return { kind: 'dispatch', assignment: { work, purpose: 'rescue', ...rescue } }
+      if (rescue && trace) trace.firstBlocker ??= 'receive-credit'
     }
     const content = candidates.filter(work => work.intent.kind === 'content')
     const selection = this.#allocation.select(content, ready, now, (lane, work) => work.intent.eligible(lane))
@@ -305,6 +321,8 @@ export class ContentAdmissions {
     return {
       lane, ...dispatch, permit, started, expected,
       ...(assignment.frontier && { frontier: assignment.frontier }),
+      ...(work.creditWaitTrace?.first && { firstCreditWait: work.creditWaitTrace.first }),
+      ...(work.intent.kind === 'rescue' && work.intent.trace && { rescueTrace: work.intent.trace }),
       close: outcome => {
         if (closed) return
         closed = true

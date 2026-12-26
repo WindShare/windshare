@@ -16,6 +16,8 @@ type pendingAdmission struct {
 	request         Request
 	attempted       map[Identity]struct{}
 	rescueOf        *laneAdmission
+	rescueTrace     *rescueTrace
+	firstCreditWait *creditWait
 	resolved        chan struct{}
 	queuedAt        time.Time
 	sequence        uint64
@@ -206,9 +208,9 @@ func (s *Set) allocateOneLocked(pending *pendingAdmission, pass *allocationPass)
 		return
 	}
 	admission.purpose = purpose
-	admission.frontier = choice.frontier
-	admission.ranked = ordered[0].identity
-	admission.waited = now.Sub(pending.queuedAt)
+	if admission.trace != nil {
+		admission.trace.recordChoice(pending, ordered[0].identity, choice.frontier, now)
+	}
 	candidate.sampling.Offered(blockDemandBytes(pending.request.Demand), now)
 	if purpose == lanescheduling.Probe || purpose == lanescheduling.Sample {
 		s.exploration.Acquire(purpose, now)
@@ -346,6 +348,9 @@ func (s *Set) pendingCandidateLocked(pending *pendingAdmission, ordered []*laneS
 		return primary
 	}
 	if pending.order.Distance == 0 {
+		if pending.firstCreditWait == nil && len(ordered) > 1 && s.diagnostics.Enabled() {
+			pending.observeCreditWait(ordered, primary, now)
+		}
 		return laneChoice{}
 	}
 	var aggregateRate float64
