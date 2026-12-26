@@ -96,6 +96,28 @@ describe('delivery scenarios shared with native receivers', () => {
     expect(choose(direct)).toEqual([2, 'content'])
   })
 
+  it('keeps the frontier on a measured relay while a cheaper direct reply can take read-ahead', () => {
+    const r = scenarios.frontier
+    let now = 0
+    const direct = lane(1, 'direct', () => now)
+    const relay = lane(2, 'application-relay', () => now)
+    const stream = relay.receive.tryAcquire(2 * scenarios.fragmentBytes)!
+    now += r.firstMs; stream.receive(scenarios.fragmentBytes)
+    now += r.slowGapMs; stream.receive(scenarios.fragmentBytes); stream.close()
+    const measured = now
+    const reply = direct.receive.tryAcquire(r.smallBytes)!
+    now += r.smallMs; reply.complete(); reply.close()
+    const allocator = new ContentAllocation()
+    const choose = (task: ContentWork) => {
+      const selected = allocator.select([task], [direct, relay], now, () => true)
+      return selected.kind === 'dispatch' && selected.assignment.lane
+    }
+    expect(choose({ ...work, distance: () => 1n })).toBe(direct)
+    expect(choose(work)).toBe(relay)
+    now = measured + EVIDENCE_LIFETIME_MILLISECONDS + 1
+    expect(choose(work)).toBe(direct)
+  })
+
   it('ends overlap credit on an isolated reply without renewing frontier evidence', () => {
     const small = 4096, delay = 40
     let now = 0

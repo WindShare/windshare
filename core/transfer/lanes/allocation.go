@@ -271,7 +271,12 @@ func primaryLane(ordered []*laneState, bytes, distance uint64, now time.Time) *l
 		if lane.failures != first.failures || lane.capacity.kind != capacityReady || !lane.receive.Available() {
 			continue
 		}
-		current, trial := lanescheduling.FrontierCosts(lane.receive.Load(now), load, bytes)
+		stream := lane.receive.Load(now)
+		// The ranking cap cannot establish that a lone reply beats an idle stream.
+		if stream.Evidence == lanescheduling.DeliveryService && stream.RemainingBytes == 0 && load.HasOnlyReplyLatency() {
+			return lane
+		}
+		current, trial := lanescheduling.FrontierCosts(stream, load, bytes)
 		if trial > 0 && laneCompletionCost(lane, current) <= laneCompletionCost(first, trial) {
 			return lane
 		}

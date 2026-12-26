@@ -26,12 +26,13 @@ type deliveryWorkloads struct {
 	FragmentBytes, FramingBytes, BlockBytes int
 	FileConcurrency, CommitMs               int
 	Folders                                 []struct {
-		Name          string
-		Paths         []deliveryPath
-		FileBytes     []int
-		FileStepBytes int
-		Repeat, MaxMs int
-		MaxQueueMs    int
+		Name              string
+		Paths             []deliveryPath
+		FileBytes         []int
+		FileStepBytes     int
+		Repeat, MaxMs     int
+		MaxQueueMs        int
+		MaxRedundantBytes *int
 	}
 	Streams []struct {
 		Name                                             string
@@ -111,10 +112,11 @@ func (link *timedLane) FetchBlock(ctx context.Context, demand lanes.Demand, rece
 }
 
 type deliveryReplay struct {
-	runtime  *Runtime
-	broker   *transfer.BlockBroker
-	links    []*timedLane
-	workload *deliveryWorkloads
+	runtime     *Runtime
+	broker      *transfer.BlockBroker
+	links       []*timedLane
+	workload    *deliveryWorkloads
+	usefulBytes atomic.Int64
 }
 
 func newDeliveryReplay(t *testing.T, w *deliveryWorkloads, paths []deliveryPath) *deliveryReplay {
@@ -187,6 +189,8 @@ func (r *deliveryReplay) read(ctx context.Context, index, size int) error {
 	if err != nil {
 		return err
 	}
+	// Count one framed copy per requested block, independent of competing attempts.
+	r.usefulBytes.Add(int64(size) + int64(geometry.BlockCount())*int64(r.workload.FramingBytes))
 	var id catalog.FileID
 	binary.LittleEndian.PutUint64(id[:], uint64(index+1))
 	descriptor, err := content.NewFileRevisionDescriptor(r.runtime.ShareInstance(), id, content.FileRevision(id), geometry, catalog.ModifiedTime{})
@@ -245,6 +249,19 @@ func replayFiles(t *testing.T, count, parallel int, fetch func(int) error) {
 	workers.Wait()
 }
 
+func (r *deliveryReplay) checkRedundantBytes(t *testing.T, limit int) {
+	t.Helper()
+	var received int64
+	for _, link := range r.links {
+		received += link.received.Load()
+	}
+	redundant := received - r.usefulBytes.Load()
+	t.Logf("redundant bytes %d", redundant)
+	if redundant < 0 || redundant > int64(limit) {
+		t.Errorf("redundant bytes %d, limit %d", redundant, limit)
+	}
+}
+
 func TestDeliveryWorkloads(t *testing.T) {
 	var w deliveryWorkloads
 	data, err := os.ReadFile("../../../../testdata/transfer/delivery-workloads.json")
@@ -274,6 +291,9 @@ func TestDeliveryWorkloads(t *testing.T) {
 					t.Errorf("batch took %v, limit %v", elapsed, limit)
 				}
 				synctest.Wait()
+				if f.MaxRedundantBytes != nil {
+					r.checkRedundantBytes(t, *f.MaxRedundantBytes)
+				}
 				for i, link := range r.links {
 					if bound := time.Duration(f.MaxQueueMs) * time.Millisecond; bound > 0 && link.peakQueue > bound {
 						t.Errorf("lane %d payload waited %v behind other transfers, limit %v", i+1, link.peakQueue, bound)
@@ -290,29 +310,22 @@ func TestDeliveryWorkloads(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), limit)
 				defer cancel()
 				start := time.Now()
-				useful := s.Blocks * (w.BlockBytes + w.FramingBytes)
 				if s.PriorFileBytes != 0 {
 					// Trickle recovery needs a known alternative. A silent path can use a cold one.
 					replayFiles(t, len(r.links), len(r.links), func(index int) error {
 						return r.read(ctx, index+1, s.PriorFileBytes)
 					})
-					useful += len(r.links) * (s.PriorFileBytes + w.FramingBytes)
 				}
 				if err := r.read(ctx, 0, s.Blocks*w.BlockBytes); err != nil {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				var received int
+				t.Logf("elapsed %v", time.Since(start))
+				r.checkRedundantBytes(t, s.MaxRedundantBytes)
 				for _, link := range r.links {
-					bytes := int(link.received.Load())
-					if link.path.AfterFirstKiBps != nil && bytes < w.FragmentBytes {
+					if link.path.AfterFirstKiBps != nil && link.received.Load() < int64(w.FragmentBytes) {
 						t.Error("transfer never encountered impaired path")
 					}
-					received += bytes
-				}
-				t.Logf("elapsed %v, redundant %d", time.Since(start), received-useful)
-				if redundant := received - useful; redundant < 0 || redundant > s.MaxRedundantBytes {
-					t.Errorf("redundant bytes %d, limit %d", redundant, s.MaxRedundantBytes)
 				}
 			})
 		})

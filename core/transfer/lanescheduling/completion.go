@@ -66,6 +66,12 @@ func (load DeliveryLoad) ExtrapolatesResponse(bytes uint64) bool {
 		bytes > 2*load.Response.Bytes
 }
 
+// A later isolated reply can coexist with recent spacing or live fragment timing.
+func (load DeliveryLoad) HasOnlyReplyLatency() bool {
+	return load.Response.Bytes > 0 && load.overlap.bytes == 0 && load.replySecondsPerByte == 0 &&
+		load.prefixSecondsPerByte == 0 && load.partial.bytesPerSecond == 0
+}
+
 type DeliveryEstimate struct {
 	Evidence DeliveryEvidence
 	Duration time.Duration

@@ -121,14 +121,15 @@ Go and Web replay the same [delivery workloads](../testdata/transfer/delivery-wo
 with virtual clocks. Run `go test ./core/session/internal/sessioncore -run TestDeliveryWorkloads`
 and `pnpm -C web exec vitest run test/content/delivery-workloads.test.ts`.
 Folder deadlines cover opening files, transferring data and simulated publication.
-Narrow links also bound payload queueing after the response delay. Stream
-cases bound completion time and redundant fragment bytes. The parallel case must beat the
+Narrow links also bound payload queueing after the response delay. Stream and isolated
+reply cases bound redundant fragment bytes. The parallel case must beat the
 fastest link alone. These budgets allow different routing decisions and exclude real I/O.
 
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
 queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
-paths for close estimates. Beyond twice the observed reply size, fresh reply spacing can
-inform one block's route. Sample age governs eligibility independently of transfer duration.
+paths for close estimates. Beyond twice the observed reply size, latency alone cannot
+displace an idle path with fresh throughput on the output frontier. Recent reply spacing
+can inform that choice. Sample age governs eligibility independently of transfer duration.
 Price queued and new bytes at the same pace, allowing 50% rate headroom for jitter
 when comparing a pair with sustained throughput.
 For a live first fragment, include startup and silence in the comparison instead.

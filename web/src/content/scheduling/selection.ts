@@ -5,7 +5,7 @@ import { LanePerformance } from './performance'
 import { LaneSampling } from './sampling'
 import {
   compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateForRanking,
-  extrapolatesResponse, fitsReadAhead,
+  extrapolatesResponse, fitsReadAhead, hasOnlyReplyLatency,
 } from './completion'
 import { PROBE_INTERVAL_MILLISECONDS, frontierCosts, isExploratoryDispatch, type DispatchPurpose, type RescueReason } from './exploration'
 
@@ -98,7 +98,10 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork): Conten
   if (!extrapolatesResponse(load.sample, bytes)) return first
   return ordered.find(lane => {
     if (lane === first || lane.failed !== first.failed || !lane.receive.available) return false
-    const costs = frontierCosts(lane.receive.load(), load, bytes)
+    const stream = lane.receive.load()
+    // The ranking cap cannot establish that a lone reply beats an idle stream.
+    if (stream.sample.kind === 'service' && stream.remainingBytes === 0 && hasOnlyReplyLatency(load)) return true
+    const costs = frontierCosts(stream, load, bytes)
     return costs && completionCost(costs.current, lane.route) <= completionCost(costs.trial, first.route)
   }) ?? first
 }

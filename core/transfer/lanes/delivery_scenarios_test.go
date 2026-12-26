@@ -140,6 +140,29 @@ func TestDeliveryScenarios(t *testing.T) {
 			t.Error("fast relay did not graduate to ordinary delivery")
 		}
 	})
+	t.Run("a measured relay keeps the frontier but leaves read-ahead to a cheaper direct reply", func(t *testing.T) {
+		r := scenarios.Frontier
+		direct, relay := &laneState{route: RouteDirect}, &laneState{route: RouteRelay}
+		stream := relay.receive.TryReserve(2*scenarios.FragmentBytes, start)
+		first := start.Add(ms(r.FirstMs))
+		measured := first.Add(ms(r.SlowGapMs))
+		stream.Receive(scenarios.FragmentBytes, first)
+		stream.Receive(scenarios.FragmentBytes, measured)
+		stream.Close()
+		now := measured.Add(ms(r.SmallMs))
+		seedDelivery(direct, r.SmallBytes, ms(r.SmallMs), now)
+		ordered := []*laneState{direct, relay}
+		if compareLaneDelivery(direct, relay, r.BlockBytes, now) >= 0 || primaryLane(ordered, r.BlockBytes, 1, now) != direct {
+			t.Fatal("independent work should still use ordinary ranking")
+		}
+		if primaryLane(ordered, r.BlockBytes, 0, now) != relay {
+			t.Fatal("an isolated direct reply displaced an idle measured relay")
+		}
+		expired := measured.Add(lanescheduling.EvidenceLifetime + time.Millisecond)
+		if primaryLane(ordered, r.BlockBytes, 0, expired) != direct {
+			t.Fatal("stale throughput retained the frontier")
+		}
+	})
 	t.Run("capped reservations retain ordering and a bounded fallback", func(t *testing.T) {
 		r := scenarios.Ranking
 		slow, fast := &laneState{route: RouteRelay}, &laneState{route: RouteRelay}

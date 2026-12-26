@@ -35,6 +35,13 @@ export function extrapolatesResponse(sample: DeliverySample, bytes: number): boo
   return 'response' in sample && bytes > 2 * (sample.response?.bytes ?? 0)
 }
 
+// A later isolated reply can coexist with recent spacing or live fragment timing.
+export function hasOnlyReplyLatency(load: DeliveryLoad): boolean {
+  const { sample } = load
+  return 'response' in sample && sample.response !== undefined && !sample.overlap &&
+    !sample.replyMillisecondsPerByte && !load.prefixMillisecondsPerByte && !sample.partial
+}
+
 export interface DeliveryEstimate {
   readonly evidence: DeliverySample['kind']
   readonly milliseconds: number

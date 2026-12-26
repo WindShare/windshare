@@ -101,11 +101,19 @@ async function replay(paths: Path[], maxMs: number, transfer: (lanes: LaneSet, b
   }
 }
 
+function checkRedundantBytes(links: TimedLane[], useful: number, limit: number) {
+  const redundant = links.reduce((sum, link) => sum + link.receivedBytes, 0) - useful
+  expect(redundant).toBeGreaterThanOrEqual(0)
+  expect(redundant).toBeLessThanOrEqual(limit)
+}
+
 describe('shared delivery workloads', () => {
   beforeEach(() => { vi.useFakeTimers({ now: 0 }) })
   afterEach(() => vi.useRealTimers())
 
-  it.each(workload.folders)('$name', async ({ fileBytes, fileStepBytes = 0, repeat, paths, maxMs, maxQueueMs }) => {
+  it.each(workload.folders)('$name', async folder => {
+    const { fileBytes, fileStepBytes = 0, repeat, paths, maxMs, maxQueueMs, maxRedundantBytes } = folder
+    let useful = 0
     const links = await replay(paths, maxMs, async (lanes, broker) => {
       const control = (kind: 'open_revisions' | 'release_lease') =>
         lanes.requests.run({ kind }, ({ laneId }) => delay(paths[laneId - 1]!.rttMs))
@@ -114,6 +122,7 @@ describe('shared delivery workloads', () => {
         while (next < fileBytes.length * repeat) {
           const index = next++
           const size = fileBytes[index % fileBytes.length]! + index * fileStepBytes
+          useful += size + framingBytes
           await control('open_revisions')
           const descriptor = file(index, size)
           const record = await broker.readBlock({ descriptor, leaseId: new Uint8Array(16), localBlockIndex: 0n }, { routes })
@@ -125,6 +134,7 @@ describe('shared delivery workloads', () => {
       }
       await Promise.all(Array.from({ length: fileConcurrency }, worker))
     })
+    if (maxRedundantBytes !== undefined) checkRedundantBytes(links, useful, maxRedundantBytes)
     if (maxQueueMs !== undefined) {
       for (const link of links) expect(link.peakQueueMs).toBeLessThanOrEqual(maxQueueMs)
     }
@@ -148,9 +158,7 @@ describe('shared delivery workloads', () => {
       expect(written).toBe(blocks * blockBytes)
     })
     const useful = blocks * (blockBytes + framingBytes) + (priorFileBytes ? paths.length * (priorFileBytes + framingBytes) : 0)
-    const redundant = links.reduce((sum, link) => sum + link.receivedBytes, 0) - useful
-    expect(redundant).toBeGreaterThanOrEqual(0)
-    expect(redundant).toBeLessThanOrEqual(maxRedundantBytes)
+    checkRedundantBytes(links, useful, maxRedundantBytes)
     // A fast finish by bypassing the impaired path would never exercise recovery.
     for (const link of links) {
       if (link.path.afterFirstKiBps !== undefined) expect(link.receivedBytes).toBeGreaterThanOrEqual(fragmentBytes)
