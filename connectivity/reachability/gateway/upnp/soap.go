@@ -212,7 +212,7 @@ func (u *Client) call(ctx context.Context, request r.Request, action string, arg
 	body.WriteString("></s:Body></s:Envelope>")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.Service.URL, &body)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
+		return nil, fmt.Errorf("%w: %w", errRequestNotSent, &requestError{action, err})
 	}
 	req.Header.Set("Content-Type", "text/xml; charset=utf-8")
 	req.Header.Set("SOAPAction", "\""+u.Service.Type+"#"+action+"\"")
@@ -228,10 +228,11 @@ func (u *Client) call(ctx context.Context, request r.Request, action string, arg
 	}
 	response, err := do(req)
 	if err != nil {
+		failure := &requestError{action, err}
 		if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "dial" {
-			return nil, fmt.Errorf("%w: %w", errRequestNotSent, err)
+			return nil, fmt.Errorf("%w: %w", errRequestNotSent, failure)
 		}
-		return nil, err
+		return nil, failure
 	}
 	defer response.Body.Close()
 	return decodeSOAPResponse(response, action, u.Service.Type)

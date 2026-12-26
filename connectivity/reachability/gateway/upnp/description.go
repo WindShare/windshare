@@ -69,7 +69,7 @@ func (route upnpRoute) resolveDescription(reader io.Reader, location string) (re
 	if !ok {
 		return resolvedDescription{}, r.ErrInvalidResponse
 	}
-	body, err := readXMLBody(reader)
+	body, err := readXMLBody(reader, descriptionOperation)
 	if err != nil {
 		return resolvedDescription{}, err
 	}

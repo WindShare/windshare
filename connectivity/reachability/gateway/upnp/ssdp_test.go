@@ -209,12 +209,17 @@ func TestSSDPDescriptionRecoveryOnLoopback(t *testing.T) {
 
 func TestSSDPDescriptionTransportErrorOmitsURL(t *testing.T) {
 	const location = "http://192.168.1.1/device.xml?token=private"
+	failure := &url.Error{Op: "Get", URL: location, Err: io.ErrUnexpectedEOF}
 	_, err := testUPnPRoute().description(t.Context(), location, func(req *http.Request) (*http.Response, error) {
-		return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: io.ErrUnexpectedEOF}
+		if req.URL.String() != location {
+			t.Fatal("changed description request", req.URL)
+		}
+		return nil, failure
 	})
-	if !errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "private") {
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, failure) || !strings.Contains(err.Error(), "unexpected EOF") {
 		t.Fatal(err)
 	}
+	assertPrivateRequest(t, err, "device.xml", "private")
 }
 
 func TestSSDPDescriptionDecisions(t *testing.T) {

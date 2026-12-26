@@ -20,10 +20,10 @@ func matchesNamespace(name xml.Name, want string) bool {
 	return name.Space == "" || name.Space == want
 }
 
-func readXMLBody(reader io.Reader) ([]byte, error) {
+func readXMLBody(reader io.Reader, operation string) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxXMLBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, &requestError{operation, err}
 	}
 	if len(data) > maxXMLBytes {
 		return nil, r.ErrInvalidResponse

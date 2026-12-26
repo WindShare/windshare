@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -372,15 +371,11 @@ func readLocation(conn ssdpSocket, buffer []byte, gateway netip.Addr) (location,
 func (route upnpRoute) description(ctx context.Context, location string, do HTTPDo) (resolvedDescription, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
-		return resolvedDescription{}, err
+		return resolvedDescription{}, &requestError{descriptionOperation, err}
 	}
 	response, err := do(req)
 	if err != nil {
-		// Description URLs come from the network and can carry private query data.
-		if requestErr, ok := errors.AsType[*url.Error](err); ok {
-			return resolvedDescription{}, requestErr.Err
-		}
-		return resolvedDescription{}, err
+		return resolvedDescription{}, &requestError{descriptionOperation, err}
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {

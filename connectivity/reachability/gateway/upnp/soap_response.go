@@ -30,7 +30,7 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	default:
 		return nil, fmt.Errorf("%w: UPnP %s HTTP %d", r.ErrUnavailable, action, status)
 	}
-	data, err := readXMLBody(response.Body)
+	data, err := readXMLBody(response.Body, action)
 	if err != nil {
 		return nil, err
 	}
