@@ -98,6 +98,12 @@ impl Route {
         let share = ShareId::new(bytes.try_into().map_err(|_| anyhow!("share_id width"))?)
             .ok_or_else(|| anyhow!("zero share_id"))?;
         drop(pairs);
+        if let Some(url::Host::Ipv6(ip)) = url.host()
+            && let Some(ipv4) = ip.to_ipv4_mapped()
+        {
+            url.set_ip_host(ipv4.into())
+                .map_err(|()| anyhow!("IPv4-mapped host"))?;
+        }
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         url.set_scheme(scheme)
             .map_err(|()| anyhow!("WebSocket scheme"))?;

@@ -91,3 +91,25 @@ fn delivery_window_clamps_to_sender_fair_share_across_boundaries() {
         );
     }
 }
+
+#[test]
+fn route_unmaps_ipv4_mapped_ipv6_for_canonical_relay_identity() {
+    let hint = URL_SAFE_NO_PAD.encode([7; 12]);
+    for (origin, canonical) in [
+        ("https://[::ffff:c000:201]", "https://192.0.2.1"),
+        ("http://[::ffff:192.0.2.1]:8484", "http://192.0.2.1:8484"),
+    ] {
+        let parse = |base| Route::parse(&format!("{base}/v2/ws?share_id={hint}")).unwrap();
+        let mapped = parse(origin);
+        let canonical = parse(canonical);
+        assert_eq!(mapped, canonical);
+        let image = Image::new(&mapped, std::num::NonZeroU64::MIN);
+        assert_eq!(
+            image
+                .identity(Incarnation::new([1; 16]).unwrap())
+                .unwrap()
+                .relay,
+            canonical.relay
+        );
+    }
+}

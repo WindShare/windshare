@@ -5,9 +5,9 @@ pub mod dns;
 
 use crate::Fault;
 use anyhow::{Result, ensure};
-use percent_encoding::percent_decode_str;
 use std::net::IpAddr;
 use url::{Host, Url};
+use windshare_relay_access::endpoint::validate_mount_path;
 
 const RESERVED_DNS_SUFFIXES: [&str; 6] =
     ["localhost", "local", "internal", "invalid", "onion", "arpa"];
@@ -71,22 +71,7 @@ fn base(raw: &str) -> Result<Url> {
             && !raw.chars().any(|c| c.is_whitespace() || c == '\u{feff}'),
         Fault::Invalid
     );
-    // URL parsers erase dot segments before exposing the path. The signed spelling must pass first.
-    for segment in path.split('/') {
-        for (index, _) in segment.match_indices('%') {
-            ensure!(
-                segment
-                    .as_bytes()
-                    .get(index + 1..index + 3)
-                    .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)),
-                Fault::Invalid
-            );
-        }
-        let decoded = percent_decode_str(segment)
-            .decode_utf8()
-            .map_err(|_| Fault::Invalid)?;
-        ensure!(!matches!(decoded.as_ref(), "." | ".."), Fault::Invalid);
-    }
+    validate_mount_path(path).map_err(|_| Fault::Invalid)?;
     let mut url = Url::parse(raw).map_err(|_| Fault::Invalid)?;
     ensure!(url.port() != Some(0), Fault::Invalid);
     match url.host().ok_or(Fault::Invalid)? {

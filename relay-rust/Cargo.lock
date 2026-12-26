@@ -2289,7 +2289,6 @@ dependencies = [
  "getrandom 0.4.3",
  "hashlink",
  "js-sys",
- "percent-encoding",
  "serde",
  "serde_json",
  "sha2",
@@ -2309,6 +2308,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "percent-encoding",
  "serde",
  "serde_json",
  "sha2",

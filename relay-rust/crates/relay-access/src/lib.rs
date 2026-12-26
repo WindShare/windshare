@@ -10,6 +10,7 @@ mod cbor;
 mod credential;
 pub mod descriptor;
 pub mod device_login;
+pub mod endpoint;
 pub mod entitlement;
 pub mod governor;
 pub mod revocations;

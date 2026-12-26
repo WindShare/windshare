@@ -1,6 +1,7 @@
 use anyhow::{Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{net::IpAddr, time::Duration};
+use windshare_relay_access::endpoint::validate_mount_path;
 use windshare_relay_core::{flow, identifiers::RelayIdentity, share};
 
 pub const MAILBOX_CAPACITY: usize = 32;
@@ -120,7 +121,6 @@ impl Endpoint {
         let url = url::Url::parse(raw)?;
         ensure!(
             raw.is_ascii()
-                && raw == url.as_str()
                 && matches!(url.scheme(), "ws" | "wss")
                 && url.username().is_empty()
                 && url.password().is_none()
@@ -129,15 +129,26 @@ impl Endpoint {
                 && url.port() != Some(0),
             "expected a canonical ws(s)://host[/base]/v2/ws endpoint without credentials or query"
         );
-        let mount = url.path().strip_suffix(WEBSOCKET_PATH).ok_or_else(|| {
-            anyhow::anyhow!("expected a canonical ws(s)://host[/base]/v2/ws endpoint")
-        })?;
+        // URL serialization rewrites dotted IPv4-mapped hosts to hex. Diagnose
+        // the address first so both spellings point to the same replacement.
         let host = url.host().ok_or_else(|| anyhow::anyhow!("missing host"))?;
         match host {
             url::Host::Domain(name) => validate_dns(name)?,
             url::Host::Ipv4(address) => validate_endpoint_address(address.into())?,
             url::Host::Ipv6(address) => validate_endpoint_address(address.into())?,
         }
+        let mount = raw
+            .strip_prefix(&url[..url::Position::BeforePath])
+            .filter(|path| path.starts_with('/'))
+            .and_then(|path| path.strip_suffix(WEBSOCKET_PATH))
+            .ok_or_else(|| {
+                anyhow::anyhow!("expected a canonical ws(s)://host[/base]/v2/ws endpoint")
+            })?;
+        validate_mount_path(mount)?;
+        ensure!(
+            raw == url.as_str(),
+            "public endpoint path must use canonical URL spelling"
+        );
         let digest = Sha256::new()
             .chain_update(RELAY_IDENTITY_DOMAIN)
             .chain_update(raw.as_bytes())
@@ -174,9 +185,14 @@ impl Endpoint {
 
 fn validate_endpoint_address(address: IpAddr) -> Result<()> {
     // Wildcards select listening interfaces; they cannot identify a remote relay.
+    let canonical = address.to_canonical();
     ensure!(
-        !address.to_canonical().is_unspecified(),
+        !canonical.is_unspecified(),
         "public endpoint host {address} is unspecified; use the address or DNS name clients connect to"
+    );
+    ensure!(
+        address == canonical,
+        "public endpoint host {address} is noncanonical IPv4-mapped IPv6; use {canonical} instead"
     );
     Ok(())
 }
