@@ -58,6 +58,50 @@
       "maxRedundantBytes": 0
     },
     {
+      "name": "a short direct queue drains during startup despite an isolated relay reply",
+      "fileBytes": [128000, 1024, 8192, 8192, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 10, "kiBps": 768 },
+        { "route": "application-relay", "rttMs": 100, "kiBps": 128 }
+      ],
+      "maxMs": 2000,
+      "maxRedundantBytes": 0
+    },
+    {
+      "name": "two draining small files cannot turn the last bulk file into a probe",
+      "fileBytes": [128000, 1024, 16384, 16384, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 10, "kiBps": 768 },
+        { "route": "application-relay", "rttMs": 100, "kiBps": 128 }
+      ],
+      "maxMs": 2000,
+      "maxRedundantBytes": 0
+    },
+    {
+      "name": "a fast relay delivers bulk after overlapping replies of different sizes",
+      "fileBytes": [128000, 1024, 1024, 81920, 1048576, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 1024 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 8192 }
+      ],
+      "maxMs": 800,
+      "maxRedundantBytes": 0
+    },
+    {
+      "name": "a slow relay cannot take the last file after nearly equal replies",
+      "fileBytes": [128000, 1024, 4096, 4097, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 768 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 256 }
+      ],
+      "maxMs": 1900,
+      "maxRedundantBytes": 0
+    },
+    {
       "name": "a fast relay can learn from an independent file after an isolated reply",
       "fileBytes": [128000, 1024, 4096, 4096, 1048576, 1048576],
       "repeat": 1,

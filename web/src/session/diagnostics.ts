@@ -304,6 +304,7 @@ export type ContentDeliveryTraceEvent = Readonly<{
 }>
 
 export type ContentSchedulingTraceEvent = Readonly<{
+  frontier?: import('../content/scheduling/selection').FrontierOverride
   admission?: import('../content/scheduling/receive-window').BlockReceiveAdmission
   eventName: 'content_scheduling'
   correlation: ProtocolCorrelation

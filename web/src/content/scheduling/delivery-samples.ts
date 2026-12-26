@@ -5,14 +5,14 @@ const SAMPLE_WEIGHT = 0.25
 // Require half a fragment of timed payload across bursts. A single
 // framing-sized tail is too sensitive to callback scheduling.
 const MINIMUM_FRAGMENT_FRACTION = 0.5
-type TimedResponse = ResponseSample & { readonly at: number }
+type TimedResponse = ResponseSample & { readonly started: number; readonly at: number }
 
 /** One physical lane shares a service clock, even when responses interleave. */
 export class DeliverySamples {
   #baseDelay = 0
   #recentDelay = 0
   #firstReceipt: ResponseSample | undefined
-  #run: { bytes: number; pairBytes: number; spacingMilliseconds: number; extraMilliseconds: number } | undefined
+  #run: { creditBytes: number; creditStep: number; spacingMilliseconds: number; extraMilliseconds: number } | undefined
   #lastPair: { at: number; millisecondsPerByte: number } | undefined
   #largest: TimedResponse | undefined
   #latest: TimedResponse | undefined
@@ -33,7 +33,7 @@ export class DeliverySamples {
     // tiny reply only takes precedence while it still carries fresh evidence.
     if (this.#lastService === undefined || (!stale && now - this.#lastService > this.#lifetime)) {
       const overlap = !stale && this.#run && this.#latest && now - this.#latest.at <= this.#lifetime
-        ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#run.pairBytes } : undefined
+        ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#latest.bytes } : undefined
       const pair = this.#frontierPair(now)
       const sample = {
         response: this.#response(now), firstReceiptMilliseconds: this.#recentDelay, overlap,
@@ -66,20 +66,21 @@ export class DeliverySamples {
     return undefined
   }
 
-  delivered(now: number, started: number, bytes: number): void {
+  delivered(now: number, started: number, firstReceiptAt: number, bytes: number): void {
     const milliseconds = Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - started)
     if (this.#latest && started < this.#latest.at && now - this.#latest.at <= this.#lifetime) {
-      // Differencing durations excludes staggered dispatch. Concurrent
-      // replies cannot establish a sustained service rate.
-      const pairBytes = Math.min(bytes, this.#latest.bytes)
+      const creditStep = Math.min(bytes, this.#latest.bytes)
       this.#run = {
-        bytes: (this.#run?.bytes ?? 0) + pairBytes, pairBytes,
+        creditBytes: (this.#run?.creditBytes ?? 0) + creditStep, creditStep,
         spacingMilliseconds: now - this.#latest.at,
         extraMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, milliseconds - this.#latest.milliseconds),
       }
-      const { spacingMilliseconds, extraMilliseconds } = this.#run
-      this.#lastPair = spacingMilliseconds >= MINIMUM_SAMPLE_MILLISECONDS
-        ? { at: now, millisecondsPerByte: Math.max(spacingMilliseconds, extraMilliseconds) / pairBytes }
+      // Only the later reply's payload crossed this interval. Reordering,
+      // interleaved prefixes and dispatch delay alone cannot price bulk work.
+      const { spacingMilliseconds } = this.#run
+      this.#lastPair = started >= this.#latest.started && firstReceiptAt > this.#latest.at &&
+        spacingMilliseconds >= MINIMUM_SAMPLE_MILLISECONDS && milliseconds > this.#latest.milliseconds
+        ? { at: now, millisecondsPerByte: spacingMilliseconds / bytes }
         : undefined
     } else {
       // An isolated reply ends overlap credit without erasing or refreshing
@@ -88,7 +89,7 @@ export class DeliverySamples {
     }
     // Smaller responses cannot erase or renew the largest recent complete
     // observation. Coalesced bursts still have a measurable end-to-end cost.
-    this.#latest = { bytes, milliseconds, at: now }
+    this.#latest = { bytes, milliseconds, started, at: now }
     if (!this.#largest || bytes >= this.#largest.bytes || now - this.#largest.at > this.#lifetime) this.#largest = this.#latest
   }
 

@@ -66,12 +66,6 @@ func (load DeliveryLoad) ExtrapolatesResponse(bytes uint64) bool {
 		bytes > 2*load.Response.Bytes
 }
 
-// A later isolated reply can coexist with recent spacing or live fragment timing.
-func (load DeliveryLoad) HasOnlyReplyLatency() bool {
-	return load.Response.Bytes > 0 && load.overlap.bytes == 0 && load.replySecondsPerByte == 0 &&
-		load.prefixSecondsPerByte == 0 && load.partial.bytesPerSecond == 0
-}
-
 type DeliveryEstimate struct {
 	Evidence DeliveryEvidence
 	Duration time.Duration
@@ -149,8 +143,7 @@ func EstimateForRanking(load DeliveryLoad, bytes uint64) DeliveryEstimate {
 	// A tiny tail's inverse rate can grow as 1/bytes. Quadratic weighting
 	// makes its influence vanish, especially for sizes beyond the observation.
 	weight := partial.fraction * partial.fraction * min(1, float64(load.Response.Bytes)/float64(max(1, bytes)))
-	queue := boundedEstimate(float64(load.RemainingBytes)/partial.bytesPerSecond, 0)
-	projected := estimateService(partial.bytesPerSecond, bytes, max(queue, partial.firstReceiptDelay))
+	projected := load.projectPace(bytes, 1/partial.bytesPerSecond, partial.firstReceiptDelay)
 	estimate.Duration += time.Duration(weight * float64(projected-estimate.Duration))
 	return estimate
 }
@@ -174,11 +167,12 @@ func queuedEstimate(load DeliveryLoad, own deliveryCost) DeliveryEstimate {
 	return DeliveryEstimate{Evidence: load.Evidence, Duration: max(MinimumSampleTime, own.after(EstimateQueue(load)))}
 }
 
-func estimateService(rate float64, bytes uint64, delay time.Duration) time.Duration {
-	// New response latency overlaps existing transmission, rather than adding
-	// another round trip to every block already in the pipeline.
-	seconds := delay.Seconds() + float64(max(bytes, 1))/rate
-	return boundedEstimate(seconds, MinimumSampleTime)
+// A provisional pace must account for pending payload as well as new work.
+// It can reveal a hidden backlog, but cannot retire a frozen reservation.
+func (load DeliveryLoad) projectPace(bytes uint64, secondsPerByte float64, startup time.Duration) time.Duration {
+	queue := max(EstimateQueue(load), boundedEstimate(secondsPerByte*float64(load.RemainingBytes), 0))
+	work := boundedEstimate(secondsPerByte*float64(bytes), MinimumSampleTime)
+	return deliveryCost{startup: startup, work: work}.after(queue)
 }
 
 // FitsReadAhead admits spare capacity only when it should finish before consumption.

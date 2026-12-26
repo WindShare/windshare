@@ -80,40 +80,61 @@ func (w *ReceiveWindow) ProbeAfter(lastAttempt time.Time, primary DeliveryEviden
 // rate headroom when comparing it with a measured stream.
 const trialRateHeadroom = 1.5
 
-// FrontierCosts compares a moving stream with a lane extrapolating small
-// replies. Neither projection grants credit or changes the rescue forecast.
-func FrontierCosts(stream, alternative DeliveryLoad, bytes uint64) (current, trial time.Duration) {
+type FrontierBasis string
+
+const (
+	ProtectMeasured FrontierBasis = "measured-startup"
+	CompareOverlap  FrontierBasis = "overlap"
+	CompareSpacing  FrontierBasis = "reply-spacing"
+	ComparePrefix   FrontierBasis = "live-prefix"
+)
+
+// Only an evidenced comparison can override the ordinary ranking. A lone
+// reply has no bulk forecast against an effectively idle measured stream.
+type FrontierComparison struct {
+	Basis          FrontierBasis
+	Current, Trial time.Duration
+}
+
+func (c FrontierComparison) PreferCurrent(currentFactor, trialFactor float64) bool {
+	return c.Basis == ProtectMeasured || (c.Basis != "" && Cost(c.Current, currentFactor) <= Cost(c.Trial, trialFactor))
+}
+
+func CompareFrontier(stream, alternative DeliveryLoad, bytes uint64) FrontierComparison {
+	if !alternative.ExtrapolatesResponse(bytes) {
+		return FrontierComparison{}
+	}
 	pace := alternative.replySecondsPerByte
-	if stream.Evidence == DeliveryService {
-		current = EstimateCompletion(stream, bytes).Duration
-		pace /= trialRateHeadroom
-	} else {
+	if stream.Evidence != DeliveryService {
 		if pace == 0 || stream.Evidence != DeliveryResponse || stream.prefixSecondsPerByte == 0 {
-			return 0, 0
+			return FrontierComparison{}
 		}
-		// Charging startup again for every fragment is deliberately pessimistic.
-		// It already gives the untested alternative the benefit of the doubt.
-		current = boundedEstimate(EstimateQueue(stream).Seconds()+stream.prefixSecondsPerByte*float64(bytes), MinimumSampleTime)
+		// The prefix already includes startup and silence. Do not charge them twice.
+		current := stream.projectPace(bytes, stream.prefixSecondsPerByte, 0)
+		return FrontierComparison{ComparePrefix, current, alternative.trialDuration(bytes, pace)}
 	}
-	if pace == 0 {
-		// Without a timed comparison, protect only work that can start
-		// without extra queueing. Receive credit alone permits a backlog.
-		if EstimateQueue(stream) > stream.FirstReceiptDelay {
-			return 0, 0
-		}
-		// A coalesced pair shows concurrent delivery, but cannot time it.
-		// Allow a trial by the no-progress deadline without inferring a rate.
-		if alternative.overlap.bytes != 0 {
-			return current, HedgeDelayFactor * ConservativeDuration(EstimateCompletion(alternative, bytes))
-		}
-		return current, HedgeDelayFactor * ConservativeDuration(EstimateForRanking(alternative, bytes))
+
+	current := EstimateCompletion(stream, bytes).Duration
+	if pace > 0 {
+		return FrontierComparison{CompareSpacing, current, alternative.trialDuration(bytes, pace/trialRateHeadroom)}
 	}
-	// Price pending payload at the same pace as the proposed block. A cold
-	// reservation alone can hide an entire block on a busy trial lane.
-	queue := max(EstimateQueue(alternative), boundedEstimate(pace*float64(alternative.RemainingBytes), 0))
-	work := boundedEstimate(pace*float64(bytes), MinimumSampleTime)
-	cost := deliveryCost{startup: alternative.FirstReceiptDelay, work: work}
-	return current, ConservativeDuration(DeliveryEstimate{Evidence: alternative.Evidence, Duration: cost.after(queue)})
+	// A queued request costs no extra time when it drains during startup.
+	// Live or partial delivery already has its own evidence in the ranking.
+	if EstimateQueue(stream) > stream.FirstReceiptDelay || alternative.partial.bytesPerSecond > 0 ||
+		alternative.prefixSecondsPerByte > 0 || alternative.Response.Bytes == 0 {
+		return FrontierComparison{}
+	}
+	if alternative.overlap.bytes == 0 {
+		return FrontierComparison{Basis: ProtectMeasured, Current: current}
+	}
+	// Concurrent replies without a usable interval warrant a trial only
+	// if even the no-progress deadline would beat the measured stream.
+	deadline := HedgeDelayFactor * ConservativeDuration(EstimateCompletion(alternative, bytes))
+	return FrontierComparison{CompareOverlap, current, deadline}
+}
+
+func (load DeliveryLoad) trialDuration(bytes uint64, pace float64) time.Duration {
+	return ConservativeDuration(DeliveryEstimate{load.Evidence, load.projectPace(bytes, pace, load.FirstReceiptDelay)})
 }
 
 type RescueReason string
@@ -126,53 +147,45 @@ const (
 )
 
 func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEstimate) RescueReason {
-	if progress.Completed || progress.Elapsed < MinimumRescueDelay {
+	// Expiry increases the savings required to duplicate work. It cannot
+	// restart the physical startup grace period while the primary trickles.
+	if progress.Completed || progress.Elapsed < max(MinimumRescueDelay, alternative.Duration) {
 		return ""
 	}
-	alternativeDuration := ConservativeDuration(alternative)
-	// A transient startup should get one alternative delivery interval before
-	// paying for a duplicate request.
-	if progress.Elapsed < alternativeDuration {
-		return ""
-	}
-	if alternative.Evidence != DeliveryUnknown {
-		// Once the plaintext byte budget is exhausted, only trailing wire framing
-		// (such as OperationComplete) remains; avoid speculative speed hedges and
-		// rely on the silence threshold below.
-		// A pipeline still draining earlier work is not an unanswered lane.
-		// The block's own silence deadline below remains independent of that traffic.
-		if (alternative.Evidence.HasService() || progress.UnansweredFor >= alternativeDuration) &&
-			progress.RemainingBytes > 0 && progress.Remaining.Duration > HedgeDelayFactor*alternativeDuration {
-			return RescueFasterDelivery
-		}
-		// Silence can invalidate a frozen forecast; receiving bytes can keep a
-		// healthy attempt alive even after that forecast has expired. Once the
-		// primary carrier retires, its initial queue forecast can no longer
-		// materialize, so only the surviving alternative bounds the silence wait.
-		silenceThreshold := HedgeDelayFactor * alternativeDuration
+	if alternative.Evidence == DeliveryUnknown {
+		// A retired carrier can no longer realize its original queue forecast.
+		deadline := alternative.Duration
 		if !progress.CarrierRetired {
-			silenceThreshold = max(initial.Duration, silenceThreshold)
+			deadline = max(initial.Duration, deadline)
 		}
-		if progress.Silent >= silenceThreshold {
-			return RescueNoProgress
-		}
-		// A trickle can miss its forecast indefinitely without going silent.
-		// A missed bootstrap estimate alone is normal on a narrow link.
-		// Only try an unmeasured duplicate while most of the wait is ahead.
-		interval := max(InitialBlockTime, alternativeDuration)
-		if !alternative.Evidence.HasService() && progress.Remaining.Evidence == DeliveryService &&
-			progress.RemainingBytes > 0 && progress.Elapsed >= HedgeDelayFactor*max(initial.Duration, interval) &&
-			progress.Remaining.Duration > HedgeDelayFactor*progress.Elapsed {
-			return RescueForecastOverdue
+		if progress.Silent >= HedgeDelayFactor*deadline {
+			return RescueBootstrapOverdue
 		}
 		return ""
 	}
-	bootstrapBase := alternative.Duration
-	if !progress.CarrierRetired {
-		bootstrapBase = max(initial.Duration, bootstrapBase)
+
+	cost := ConservativeDuration(alternative)
+	measured := alternative.Evidence.HasService()
+	// Earlier work draining on the same lane only defers latency-based races.
+	// Even an exhausted payload can still be missing its terminal frame.
+	if progress.RemainingBytes > 0 && (measured || progress.UnansweredFor >= cost) &&
+		progress.Remaining.Duration > HedgeDelayFactor*cost {
+		return RescueFasterDelivery
 	}
-	if progress.Silent >= HedgeDelayFactor*bootstrapBase {
-		return RescueBootstrapOverdue
+	silence := HedgeDelayFactor * cost
+	if !progress.CarrierRetired {
+		silence = max(initial.Duration, silence)
+	}
+	if progress.Silent >= silence {
+		return RescueNoProgress
+	}
+
+	// A missed bootstrap alone is normal on narrow links. Require measured
+	// slow progress with most of the wait still ahead before a blind trial.
+	if !measured && progress.Remaining.Evidence == DeliveryService && progress.RemainingBytes > 0 &&
+		progress.Elapsed >= HedgeDelayFactor*max(initial.Duration, InitialBlockTime, cost) &&
+		progress.Remaining.Duration > HedgeDelayFactor*progress.Elapsed {
+		return RescueForecastOverdue
 	}
 	return ""
 }

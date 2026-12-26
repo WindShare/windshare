@@ -18,6 +18,9 @@ type laneAdmission struct {
 	started      time.Time
 	expected     lanescheduling.DeliveryEstimate
 	load         lanescheduling.DeliveryLoad
+	ranked       Identity
+	frontier     lanescheduling.FrontierComparison
+	waited       time.Duration
 	rescueReason lanescheduling.RescueReason
 	purpose      lanescheduling.Purpose
 }
@@ -77,11 +80,14 @@ func (s *Set) admitLaneLocked(state *laneState, demand Demand, claim CapacityCla
 }
 
 func laneCompletionCost(state *laneState, duration time.Duration) float64 {
-	factor := 1.0
+	return lanescheduling.Cost(duration, laneCostFactor(state))
+}
+
+func laneCostFactor(state *laneState) float64 {
 	if state.route != RouteDirect {
-		factor = lanescheduling.RelayCostFactor
+		return lanescheduling.RelayCostFactor
 	}
-	return lanescheduling.Cost(duration, factor)
+	return 1
 }
 
 func (a *laneAdmission) progressLocked(now time.Time) lanescheduling.DeliveryProgress {
@@ -215,6 +221,8 @@ func (s *Set) allocateRescueLocked(pending *pendingAdmission, now time.Time) {
 		return
 	}
 	admission.purpose, admission.rescueReason = lanescheduling.Rescue, reason
+	admission.ranked = ordered[0].identity
+	admission.waited = now.Sub(pending.queuedAt)
 	s.attempts.Add(1)
 	pending.selected, pending.done = []*laneAdmission{admission}, true
 }

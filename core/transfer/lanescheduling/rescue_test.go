@@ -142,6 +142,12 @@ func TestFrontierRescuePolicy(t *testing.T) {
 			initial: recent(time.Second), alternative: stale(100 * time.Millisecond), reason: RescueFasterDelivery,
 		},
 		{
+			name: "a stale alternative can rescue a trickle before the savings disappear",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 1500 * time.Millisecond,
+				Silent: 50 * time.Millisecond, Remaining: recent(7 * time.Second)},
+			initial: cold, alternative: stale(1400 * time.Millisecond), reason: RescueFasterDelivery,
+		},
+		{
 			name: "stale speed is not counted at face value",
 			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 400 * time.Millisecond,
 				Silent: 5 * time.Millisecond, Remaining: recent(300 * time.Millisecond)},

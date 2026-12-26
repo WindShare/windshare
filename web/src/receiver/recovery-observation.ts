@@ -74,6 +74,7 @@ export function traceContentScheduling(
     expectedMilliseconds: fact.expectedMilliseconds,
     ...(fact.deliveryEvidence === undefined ? {} : { deliveryEvidence: fact.deliveryEvidence }),
     ...(fact.rescueReason === undefined ? {} : { rescueReason: fact.rescueReason }),
+    ...(fact.frontier && { frontier: fact.frontier }),
     pendingBytes: fact.pendingBytes,
     bytesPerSecond: fact.bytesPerSecond,
     ...(fact.admission === undefined ? {} : { admission: fact.admission }),

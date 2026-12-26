@@ -1,6 +1,6 @@
 import {
   ContentAllocation, demandBytes, orderedContentLanes, selectRescue,
-  type ContentAssignment, type ContentLane, type ContentSelection, type ContentWork,
+  type ContentAssignment, type ContentLane, type ContentSelection, type ContentWork, type FrontierOverride,
 } from './selection'
 import type { BlockRouteEligibility } from '../route-policy'
 import type { BlockReceivePermit } from './receive-window'
@@ -19,6 +19,7 @@ function compareFrontiers(left: ContentWork, right: ContentWork): number {
 
 export type ContentAdmission = {
   readonly lane: ContentLane
+  readonly frontier?: FrontierOverride
   readonly permit: BlockReceivePermit
   readonly started: number
   readonly expected: DeliveryEstimate
@@ -303,6 +304,7 @@ export class ContentAdmissions {
     let closed = false
     return {
       lane, ...dispatch, permit, started, expected,
+      ...(assignment.frontier && { frontier: assignment.frontier }),
       close: outcome => {
         if (closed) return
         closed = true

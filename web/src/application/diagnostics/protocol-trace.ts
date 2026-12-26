@@ -299,6 +299,13 @@ function projectContentScheduling(event: ContentSchedulingTraceEvent): Readonly<
     bytes_per_second: Math.round(event.bytesPerSecond),
     ...(event.deliveryEvidence === undefined ? {} : { delivery_evidence: event.deliveryEvidence }),
     ...(event.rescueReason === undefined ? {} : { rescue_reason: event.rescueReason }),
+    ...(event.frontier && {
+      ranked_lane_id: event.frontier.rankedLaneId,
+      ranked_lane_epoch: event.frontier.rankedLaneEpoch,
+      frontier_basis: event.frontier.basis,
+      frontier_current_ms: Math.round(event.frontier.current),
+      ...('trial' in event.frontier && { frontier_trial_ms: Math.round(event.frontier.trial) }),
+    }),
     ...(event.admission === undefined ? {} : {
       admission: {
         waited_ms: Math.max(0, Math.round(event.admission.waitedMilliseconds)),

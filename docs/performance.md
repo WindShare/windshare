@@ -127,14 +127,13 @@ fastest link alone. These budgets allow different routing decisions and exclude 
 
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
 queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
-paths for close estimates. Beyond twice the observed reply size, latency alone cannot
-displace an idle path with fresh throughput on the output frontier. Timed replies can
-justify waiting for a busy stream's credit when its queue and the new block would finish
-sooner. Price both at the same pace, allowing 50% rate headroom for reply jitter.
-An idle path's final timed pair can price one revalidation at a penalty.
-For a live first fragment, include startup and silence in the comparison instead.
-Isolated replies end overlap credit without renewing spacing. Without a timed pair, only
-measured streams whose queue drains during startup can displace the trial lane.
+paths for close estimates. Beyond twice the observed reply size, a lone reply cannot
+displace a measured stream whose queue drains during startup, even for a probe.
+Overlapping replies grow credit by at most the smaller payload. Only an ordered,
+fully attributable interval can price the later payload. That pace covers pending and
+new work when comparing a trial with a measured stream or live prefix.
+Isolated replies end overlap credit without renewing spacing. The last timed pair
+on an idle path can price one revalidation at a penalty.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
 for normal allocation. Preview frontiers never become probes.
 Only one exploratory allocation can be active. Ordinary probes share a five-second interval.
@@ -163,8 +162,9 @@ Network slots refill independently of ordered output. Read-ahead is bounded by f
 reader's concurrency and a 64 MiB output buffer budget. A separate 64 MiB block buffer pool covers
 shared results, request attempts, and idle cache. Cache borrows unreserved space; its retention limit
 can be reduced to zero without restricting transfers. Budget offers rotate between readers. A blocked
-output frontier can trigger one duplicate rescue; two rescue attempts may run concurrently, independently
-of exploration. Traffic on the same lane defers latency-based first-receipt races without
+output frontier can trigger one duplicate rescue. Up to two rescues may run concurrently.
+Stale throughput raises the required time savings without extending startup grace.
+Traffic on the same lane defers latency-based first-receipt races without
 resetting the block's silence deadline. An overdue stream may try a response-only lane when
 its projected wait exceeds twice the elapsed time and no stronger rescue is available.
 Canceled attempts retain lease ownership until they settle. Idle downloads generate no probes.

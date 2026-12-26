@@ -35,13 +35,6 @@ export function extrapolatesResponse(sample: DeliverySample, bytes: number): boo
   return 'response' in sample && bytes > 2 * (sample.response?.bytes ?? 0)
 }
 
-// A later isolated reply can coexist with recent spacing or live fragment timing.
-export function hasOnlyReplyLatency(load: DeliveryLoad): boolean {
-  const { sample } = load
-  return 'response' in sample && sample.response !== undefined && !sample.overlap &&
-    !sample.replyMillisecondsPerByte && !load.prefixMillisecondsPerByte && !sample.partial
-}
-
 export interface DeliveryEstimate {
   readonly evidence: DeliverySample['kind']
   readonly milliseconds: number
@@ -101,8 +94,7 @@ export function estimateForRanking(load: DeliveryLoad, bytes: number): DeliveryE
   // A tiny tail's inverse rate can grow as 1/bytes. Quadratic weighting
   // makes its influence vanish, especially for sizes beyond the observation.
   const weight = partial.fraction ** 2 * Math.min(1, sample.response.bytes / bytes)
-  const queue = load.remainingBytes * 1000 / partial.bytesPerSecond
-  const projected = serviceTime(Math.max(queue, partial.firstReceiptMilliseconds), bytes, partial.bytesPerSecond)
+  const projected = projectPace(load, bytes, 1000 / partial.bytesPerSecond, partial.firstReceiptMilliseconds)
   return { evidence: sample.kind, milliseconds: estimate.milliseconds + weight * (projected - estimate.milliseconds) }
 }
 
@@ -117,8 +109,11 @@ export function estimateCompletion(load: DeliveryLoad, bytes: number): DeliveryE
   return queuedEstimate(load, requestCost(load.sample, bytes))
 }
 
-function serviceTime(delay: number, bytes: number, bytesPerSecond: number): number {
-  return boundedEstimate(delay + Math.max(bytes, 1) * 1000 / bytesPerSecond, MINIMUM_SAMPLE_MILLISECONDS)
+// A provisional pace can reveal a hidden backlog, but cannot retire a frozen reservation.
+export function projectPace(load: DeliveryLoad, bytes: number, millisecondsPerByte: number, startupMilliseconds: number): number {
+  const queue = Math.max(estimateQueueMilliseconds(load), millisecondsPerByte * load.remainingBytes)
+  const workMilliseconds = Math.max(MINIMUM_SAMPLE_MILLISECONDS, millisecondsPerByte * bytes)
+  return finishAfter(queue, { startupMilliseconds, workMilliseconds })
 }
 
 export function finishAfter(queue: number, cost: DeliveryCost): number {

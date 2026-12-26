@@ -179,13 +179,13 @@ func TestSharedAllocationWaitsForFastLaneBeforeUsingSlowerIdleLane(t *testing.T)
 	pending := &pendingAdmission{request: Request{Demand: demand}, order: WorkOrder{}}
 	ordered := []*laneState{slow, fast}
 	set.orderLanesLocked(ordered, bytes)
-	if chosen, _ := set.pendingCandidateLocked(pending, ordered, set.allocationPassLocked(now)); chosen != nil {
+	if set.pendingCandidateLocked(pending, ordered, set.allocationPassLocked(now)).lane != nil {
 		t.Fatal("slow idle lane displaced a faster queued completion")
 	}
 	slow.receive = lanescheduling.ReceiveWindow{}
 	seedDelivery(slow, bytes, time.Millisecond, now)
 	set.orderLanesLocked(ordered, bytes)
-	if chosen, _ := set.pendingCandidateLocked(pending, ordered, set.allocationPassLocked(now)); chosen != slow {
+	if set.pendingCandidateLocked(pending, ordered, set.allocationPassLocked(now)).lane != slow {
 		t.Fatal("useful independent capacity was ignored")
 	}
 }

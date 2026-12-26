@@ -5,6 +5,38 @@ import (
 	"time"
 )
 
+func TestReplySpacingRequiresAttributablePayload(t *testing.T) {
+	const small, large = 1024, 80 << 10
+	start := time.Unix(1, 0)
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	for _, tc := range []struct {
+		name           string
+		started, first int
+		timed          bool
+	}{
+		{"later payload spans the interval", 0, 45, true},
+		{"completion order reversed", -1, 45, false},
+		{"prefix arrived before the interval", 0, 35, false},
+		{"spacing accounted for by dispatch", 10, 45, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var samples deliverySamples
+			samples.delivered(at(40), start, at(40), small)
+			samples.delivered(at(50), at(tc.started), at(tc.first), large)
+			if samples.run.creditStep != small {
+				t.Fatal("unequal responses expanded receive credit")
+			}
+			var want float64
+			if tc.timed {
+				want = (10 * time.Millisecond).Seconds() / large
+			}
+			if samples.replySecondsPerByte != want {
+				t.Fatalf("pace %g, want %g seconds per byte", samples.replySecondsPerByte, want)
+			}
+		})
+	}
+}
+
 func TestIsolatedReplyEndsOverlapWithoutRenewingFrontierEvidence(t *testing.T) {
 	const small, block = 4096, 1 << 20
 	const delay = 40 * time.Millisecond
@@ -27,12 +59,12 @@ func TestIsolatedReplyEndsOverlapWithoutRenewingFrontierEvidence(t *testing.T) {
 	}
 	later := w.Load(paired.Add(EvidenceLifetime + time.Millisecond))
 	queued := DeliveryLoad{Evidence: DeliveryService, RemainingBytes: block / 8, BytesPerSecond: 3 * block / 4, FirstReceiptDelay: delay}
-	current, fresh := FrontierCosts(queued, load, block)
-	if current <= EvidenceLifetime || current >= fresh {
-		t.Fatalf("sample lifetime capped a fresh comparison: stream %v, trial %v", current, fresh)
+	fresh := CompareFrontier(queued, load, block)
+	if fresh.Current <= EvidenceLifetime || fresh.Current >= fresh.Trial {
+		t.Fatalf("sample lifetime capped a fresh comparison: %+v", fresh)
 	}
-	_, expired := FrontierCosts(queued, later, block)
-	if later.Evidence != DeliveryResponse || expired != 0 {
+	expired := CompareFrontier(queued, later, block)
+	if later.Evidence != DeliveryResponse || expired.Basis != "" {
 		t.Fatal("reply spacing must expire independently of the latest response")
 	}
 }
@@ -47,19 +79,19 @@ func TestFrontierPrefixRequiresLiveTimedProgress(t *testing.T) {
 	p.Receive(block/16, now)
 	alternative := DeliveryLoad{Evidence: DeliveryResponse, replySecondsPerByte: 4.0 / block}
 	load := w.Load(now)
-	current, trial := FrontierCosts(load, alternative, block)
-	if current == 0 || current >= trial || load.Evidence != DeliveryResponse || load.BytesPerSecond != 0 {
-		t.Fatalf("prefix should only inform selection: %+v, costs %v/%v", load, current, trial)
+	fresh := CompareFrontier(load, alternative, block)
+	if fresh.Basis != ComparePrefix || fresh.Current >= fresh.Trial || load.Evidence != DeliveryResponse || load.BytesPerSecond != 0 {
+		t.Fatalf("prefix should only inform selection: %+v, costs %+v", load, fresh)
 	}
-	if _, trial := FrontierCosts(load, DeliveryLoad{Evidence: DeliveryResponse}, block); trial != 0 {
+	if CompareFrontier(load, DeliveryLoad{Evidence: DeliveryResponse}, block).Basis != "" {
 		t.Fatal("a lone reply offered no timed comparison")
 	}
 	now = now.Add(400 * time.Millisecond)
-	if current, trial := FrontierCosts(w.Load(now), alternative, block); current <= trial {
+	if silent := CompareFrontier(w.Load(now), alternative, block); silent.Current <= silent.Trial {
 		t.Fatal("silent prefix held the frontier")
 	}
 	p.Complete(now)
-	if _, trial := FrontierCosts(w.Load(now), alternative, block); trial != 0 {
+	if CompareFrontier(w.Load(now), alternative, block).Basis != "" {
 		t.Fatal("settled response retained a live prefix")
 	}
 }

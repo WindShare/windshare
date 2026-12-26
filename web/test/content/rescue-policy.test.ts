@@ -129,6 +129,11 @@ describe('browser frontier rescue policy', () => {
       initial: recent(1000), alternative: stale(100), reason: 'faster-delivery',
     },
     {
+      name: 'a stale alternative can rescue a trickle before the savings disappear',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 1500, silentMilliseconds: 50, remaining: recent(7000) },
+      initial: cold, alternative: stale(1400), reason: 'faster-delivery',
+    },
+    {
       name: 'stale speed is not counted at face value',
       progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 400, silentMilliseconds: 5, remaining: recent(300) },
       initial: recent(1000), alternative: stale(100),

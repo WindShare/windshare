@@ -20,11 +20,11 @@ func receiveAheadBytes(samples *deliverySamples, streaming bool) float64 {
 	}
 	credit := float64(first.Bytes) * (samples.baseDelay + receiveAhead).Seconds() / first.Duration.Seconds()
 	run := samples.run
-	if run.bytes == 0 {
+	if run.creditBytes == 0 {
 		return credit
 	}
 	// Grow by at most one completed reply per overlap. Slower spacing
 	// immediately limits the grant to one response delay of traffic.
-	pipeline := float64(run.pairBytes) * samples.baseDelay.Seconds() / max(MinimumSampleTime, run.spacing).Seconds()
-	return max(credit, min(float64(run.bytes), pipeline))
+	pipeline := float64(run.creditStep) * samples.baseDelay.Seconds() / max(MinimumSampleTime, run.spacing).Seconds()
+	return max(credit, min(float64(run.creditBytes), pipeline))
 }

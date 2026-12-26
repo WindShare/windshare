@@ -12,7 +12,8 @@ const (
 
 type timedResponse struct {
 	ResponseSample
-	at time.Time
+	started time.Time
+	at      time.Time
 }
 
 type tailSamples struct {
@@ -51,8 +52,8 @@ type deliverySamples struct {
 // Overlapping replies show the spacing between completions and how much
 // later work prolonged a request. Neither observation is a service sample.
 type responseRun struct {
-	bytes, pairBytes uint64
-	spacing, extra   time.Duration
+	creditBytes, creditStep uint64
+	spacing, extra          time.Duration
 }
 
 func (s *deliverySamples) lifetime() time.Duration {
@@ -95,29 +96,31 @@ func (s *deliverySamples) load(now time.Time) DeliveryLoad {
 			fraction:          float64(s.tails.bytes) / float64(s.tails.target),
 		}
 	}
-	if load.Evidence == DeliveryResponse && s.run.pairBytes > 0 && now.Sub(s.latest.at) <= s.lifetime() {
-		load.overlap = responseOverlap{base: s.baseDelay, extra: s.run.extra, bytes: s.run.pairBytes}
+	if load.Evidence == DeliveryResponse && s.run.creditStep > 0 && now.Sub(s.latest.at) <= s.lifetime() {
+		load.overlap = responseOverlap{base: s.baseDelay, extra: s.run.extra, bytes: s.latest.Bytes}
 	}
 	// Expiry must not make a slow idle path cheaper while a frontier waits
 	// for credit. Only the final timed reply can price a stale revalidation.
 	if (load.Evidence == DeliveryResponse && now.Sub(s.lastPair) <= s.lifetime()) ||
-		(load.Evidence == DeliveryStaleResponse && s.run.pairBytes > 0 && s.lastPair.Equal(s.lastReceipt)) {
+		(load.Evidence == DeliveryStaleResponse && s.run.creditStep > 0 && s.lastPair.Equal(s.lastReceipt)) {
 		load.replySecondsPerByte = s.replySecondsPerByte
 	}
 	return load
 }
 
-func (s *deliverySamples) delivered(now, started time.Time, bytes uint64) {
+func (s *deliverySamples) delivered(now, started, firstReceipt time.Time, bytes uint64) {
 	duration := max(MinimumSampleTime, now.Sub(started))
 	if started.Before(s.latest.at) && now.Sub(s.latest.at) <= s.lifetime() {
-		// Differencing durations removes the offset between dispatches.
-		s.run.pairBytes = min(bytes, s.latest.Bytes)
-		s.run.bytes += s.run.pairBytes
+		s.run.creditStep = min(bytes, s.latest.Bytes)
+		s.run.creditBytes += s.run.creditStep
 		s.run.spacing = now.Sub(s.latest.at)
 		s.run.extra = max(MinimumSampleTime, duration-s.latest.Duration)
 		s.lastPair, s.replySecondsPerByte = now, 0
-		if s.run.spacing >= MinimumSampleTime {
-			s.replySecondsPerByte = max(s.run.spacing, s.run.extra).Seconds() / float64(s.run.pairBytes)
+		// Only the later reply's payload crossed this interval. Reordering,
+		// interleaved prefixes and dispatch delay alone cannot price bulk work.
+		if !started.Before(s.latest.started) && firstReceipt.After(s.latest.at) &&
+			s.run.spacing >= MinimumSampleTime && duration > s.latest.Duration {
+			s.replySecondsPerByte = s.run.spacing.Seconds() / float64(bytes)
 		}
 	} else {
 		// An isolated reply ends overlap credit without erasing or
@@ -126,7 +129,7 @@ func (s *deliverySamples) delivered(now, started time.Time, bytes uint64) {
 	}
 	// A run of smaller files must not erase or renew the largest recent
 	// complete sample. Even a coalesced burst has a measurable end-to-end cost.
-	s.latest = timedResponse{ResponseSample: ResponseSample{Bytes: bytes, Duration: duration}, at: now}
+	s.latest = timedResponse{ResponseSample: ResponseSample{Bytes: bytes, Duration: duration}, started: started, at: now}
 	if bytes >= s.largest.Bytes || now.Sub(s.largest.at) > s.lifetime() {
 		s.largest = s.latest
 	}

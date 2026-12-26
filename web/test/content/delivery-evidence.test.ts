@@ -1,13 +1,14 @@
-import { describe, expect, it } from 'vitest'
+import { assert, describe, expect, it } from 'vitest'
 import scenarios from '../../../testdata/transfer/delivery.json'
 import { FileGeometry } from '../../src/content/geometry'
 import { BlockReceiveWindow } from '../../src/content/scheduling/receive-window'
+import { DeliverySamples } from '../../src/content/scheduling/delivery-samples'
 import { ContentAdmissions } from '../../src/content/scheduling/admission'
 import {
   EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS, estimateForRanking, requestCost,
 } from '../../src/content/scheduling/completion'
 import { ContentAllocation, orderedContentLanes, selectRescue, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
-import { frontierCosts, rescueDecision } from '../../src/content/scheduling/exploration'
+import { compareFrontier, rescueDecision } from '../../src/content/scheduling/exploration'
 import { LanePerformance } from '../../src/content/scheduling/performance'
 import { LaneSampling } from '../../src/content/scheduling/sampling'
 
@@ -157,6 +158,23 @@ describe('delivery scenarios shared with native receivers', () => {
     expect(choose(work)).toBe(direct)
   })
 
+  it.each([
+    ['the later payload spans the interval', 0, 45, true],
+    ['completion order is reversed', -1, 45, false],
+    ['the prefix arrived before the interval', 0, 35, false],
+    ['dispatch explains the spacing', 10, 45, false],
+  ] as const)('separates receive credit from delivery pace when %s', (_, started, first, timed) => {
+    const samples = new DeliverySamples()
+    const small = 1024, large = 80 * 1024
+    samples.first(40, 0, small, false)
+    samples.delivered(40, 0, 40, small)
+    samples.delivered(50, started, first, large)
+    expect(samples.run?.creditStep).toBe(small)
+    const sample = samples.sample(50)
+    assert(sample.kind === 'response')
+    expect(sample.replyMillisecondsPerByte).toBe(timed ? 10 / large : undefined)
+  })
+
   it('ends overlap credit on an isolated reply without renewing frontier evidence', () => {
     const small = 4096, delay = 40
     let now = 0
@@ -179,10 +197,11 @@ describe('delivery scenarios shared with native receivers', () => {
       remainingBytes: MIB / 8, reservedMilliseconds: 0,
       sample: { kind: 'service', bytesPerSecond: 3 * MIB / 4, firstReceiptMilliseconds: delay },
     } as const
-    const fresh = frontierCosts(queued, load, MIB)!
+    const fresh = compareFrontier(queued, load, MIB)!
+    assert(fresh.basis === 'reply-spacing')
     expect(fresh.current).toBeGreaterThan(EVIDENCE_LIFETIME_MILLISECONDS)
     expect(fresh.current).toBeLessThan(fresh.trial)
-    expect(frontierCosts(queued, later, MIB)).toBeUndefined()
+    expect(compareFrontier(queued, later, MIB)).toBeUndefined()
   })
 
   it('limits the prefix comparison to live progress against a timed pair', () => {
@@ -195,14 +214,16 @@ describe('delivery scenarios shared with native receivers', () => {
     const paired = { ...lone, sample: { ...sample, replyMillisecondsPerByte: 4000 / MIB } }
     const load = window.load()
     expect(load.sample.kind).toBe('response')
-    const fresh = frontierCosts(load, paired, MIB)!
+    const fresh = compareFrontier(load, paired, MIB)!
+    assert(fresh.basis === 'live-prefix')
     expect(fresh.current).toBeLessThan(fresh.trial)
-    expect(frontierCosts(load, lone, MIB)).toBeUndefined()
+    expect(compareFrontier(load, lone, MIB)).toBeUndefined()
     now += 400
-    const silent = frontierCosts(window.load(), paired, MIB)!
+    const silent = compareFrontier(window.load(), paired, MIB)!
+    assert(silent.basis === 'live-prefix')
     expect(silent.current).toBeGreaterThan(silent.trial)
     permit.complete()
-    expect(frontierCosts(window.load(), paired, MIB)).toBeUndefined()
+    expect(compareFrontier(window.load(), paired, MIB)).toBeUndefined()
     permit.close()
   })
 

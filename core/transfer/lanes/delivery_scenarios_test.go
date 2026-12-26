@@ -62,7 +62,8 @@ func TestDeliveryScenarios(t *testing.T) {
 			pending := pendingAdmission{request: Request{Demand: validDemand(t, descriptor, order.Distance)}, order: order}
 			ordered := []*laneState{path, relay}
 			set.orderLanesLocked(ordered, r.BlockBytes)
-			return set.pendingCandidateLocked(&pending, ordered, set.allocationPassLocked(now))
+			choice := set.pendingCandidateLocked(&pending, ordered, set.allocationPassLocked(now))
+			return choice.lane, choice.purpose
 		}
 		stream(direct, r.GapMs)
 		relay.performance.LastAttempt = now
@@ -76,7 +77,7 @@ func TestDeliveryScenarios(t *testing.T) {
 		nearby := r.SmallBytes + r.SmallBytes/2
 		ordered := []*laneState{direct, relay}
 		set.orderLanesLocked(ordered, nearby)
-		if primaryLane(ordered, nearby, 0, now) != relay {
+		if primaryLane(ordered, nearby, 0, now).lane != relay {
 			t.Error("measured throughput displaced a faster nearby reply")
 		}
 		// Three fragments still fit the receive window but take longer than
@@ -163,14 +164,14 @@ func TestDeliveryScenarios(t *testing.T) {
 		now := measured.Add(ms(r.SmallMs))
 		seedDelivery(direct, r.SmallBytes, ms(r.SmallMs), now)
 		ordered := []*laneState{direct, relay}
-		if compareLaneDelivery(direct, relay, r.BlockBytes, now) >= 0 || primaryLane(ordered, r.BlockBytes, 1, now) != direct {
+		if compareLaneDelivery(direct, relay, r.BlockBytes, now) >= 0 || primaryLane(ordered, r.BlockBytes, 1, now).lane != direct {
 			t.Fatal("independent work should still use ordinary ranking")
 		}
-		if primaryLane(ordered, r.BlockBytes, 0, now) != relay {
+		if primaryLane(ordered, r.BlockBytes, 0, now).lane != relay {
 			t.Fatal("an isolated direct reply displaced an idle measured relay")
 		}
 		expired := measured.Add(lanescheduling.EvidenceLifetime + time.Millisecond)
-		if primaryLane(ordered, r.BlockBytes, 0, expired) != direct {
+		if primaryLane(ordered, r.BlockBytes, 0, expired).lane != direct {
 			t.Fatal("stale throughput retained the frontier")
 		}
 	})

@@ -17,16 +17,16 @@ type ReceiveWindow struct {
 }
 
 type ReceivePermit struct {
-	window      *ReceiveWindow
-	started     time.Time
-	lastReceipt time.Time
-	totalBytes  uint64
-	reserved    deliveryCost
-	remaining   uint64
-	first       bool
-	receiving   bool
-	completed   bool
-	closed      bool
+	window       *ReceiveWindow
+	started      time.Time
+	lastReceipt  time.Time
+	totalBytes   uint64
+	reserved     deliveryCost
+	remaining    uint64
+	firstReceipt time.Time
+	receiving    bool
+	completed    bool
+	closed       bool
 }
 
 func (w *ReceiveWindow) UnfinishedBytes() uint64 { return w.remaining }
@@ -55,7 +55,7 @@ func (w *ReceiveWindow) TryReserve(bytes uint64, now time.Time) *ReceivePermit {
 	}
 	w.active++
 	w.remaining += bytes
-	permit := &ReceivePermit{window: w, started: now, remaining: bytes, first: true,
+	permit := &ReceivePermit{window: w, started: now, remaining: bytes,
 		totalBytes: bytes, reserved: requestCost(load, bytes)}
 	w.responses = append(w.responses, permit)
 	return permit
@@ -80,9 +80,11 @@ func (p *ReceivePermit) Receive(bytes uint64, now time.Time) bool {
 	wasAvailable := w.Available()
 	p.remaining -= received
 	w.remaining -= received
-	if p.first || w.samples.lastReceipt.IsZero() {
+	if p.firstReceipt.IsZero() || w.samples.lastReceipt.IsZero() {
 		w.samples.first(now, p.started, received, w.receiving > 0)
-		p.first = false
+		if p.firstReceipt.IsZero() {
+			p.firstReceipt = now
+		}
 	} else {
 		w.samples.continuation(now, received, p.remaining == 0 && w.receiving == 1)
 	}
@@ -91,7 +93,7 @@ func (p *ReceivePermit) Receive(bytes uint64, now time.Time) bool {
 		w.receiving++
 	}
 	if p.remaining == 0 {
-		w.samples.delivered(now, p.started, p.totalBytes)
+		w.samples.delivered(now, p.started, p.firstReceipt, p.totalBytes)
 		if p.receiving {
 			p.receiving = false
 			w.receiving--
@@ -106,7 +108,7 @@ func (p *ReceivePermit) Complete(now time.Time) {
 	}
 	// A lane without receipt callbacks can still establish response latency.
 	// Settlement after a partial callback is not another wire fragment.
-	if p.first {
+	if p.firstReceipt.IsZero() {
 		p.Receive(p.remaining, now)
 	} else if p.remaining > 0 {
 		p.lastReceipt = now
@@ -128,7 +130,7 @@ func (p *ReceivePermit) Settle(outcome SamplingOutcome, now time.Time) {
 	if outcome == SampleCompleted {
 		p.Complete(now)
 	}
-	if (outcome != SampleSuperseded || !p.first) && p.started.After(p.window.probeCooldownStart) {
+	if (outcome != SampleSuperseded || !p.firstReceipt.IsZero()) && p.started.After(p.window.probeCooldownStart) {
 		p.window.probeCooldownStart = p.started
 	}
 	p.Close()

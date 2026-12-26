@@ -92,6 +92,7 @@ export class BlockDispatchSequenceAuthority {
 
 export interface BlockSchedulingObservation extends BlockDispatchObservation {
   readonly admission?: BlockReceiveAdmission
+  readonly frontier?: import('./scheduling/selection').FrontierOverride
   readonly purpose: DispatchPurpose
   readonly expectedMilliseconds: number
   readonly deliveryEvidence?: import('./scheduling/completion').DeliveryEstimate['evidence']
@@ -463,7 +464,7 @@ export class LaneSet {
     attempts: BlockAttempts,
     onReceive?: (objectBytes: number) => void,
   ): Promise<FetchedBlock> {
-    const { lane: state, purpose, started, expected, permit, rescueReason } = admission
+    const { lane: state, purpose, started, expected, permit, rescueReason, frontier } = admission
     const expectedMilliseconds = expected.milliseconds
     const releaseAttempt = this.#attemptLifetimes.begin(demand.leaseId)
     this.#activeFetches.set(state, (this.#activeFetches.get(state) ?? 0) + 1)
@@ -485,6 +486,7 @@ export class LaneSet {
       try {
         this.#onBlockScheduled?.(Object.freeze({
           ...observation, purpose, expectedMilliseconds, deliveryEvidence: expected.evidence,
+          ...(frontier && { frontier }),
           ...(rescueReason === undefined ? {} : { rescueReason }), admission: permit.admission,
           pendingBytes: state.performance.pendingBytes,
           bytesPerSecond: state.performance.bytesPerSecond,
@@ -495,6 +497,7 @@ export class LaneSet {
         admitted: admission => {
           try {
             this.#onBlockScheduled?.({ ...observation, purpose, expectedMilliseconds, deliveryEvidence: expected.evidence,
+              ...(frontier && { frontier }),
               ...(rescueReason === undefined ? {} : { rescueReason }), admission,
               pendingBytes: state.performance.pendingBytes, bytesPerSecond: state.performance.bytesPerSecond })
           } catch { /* Admission evidence cannot redirect content. */ }

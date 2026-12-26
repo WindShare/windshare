@@ -1,6 +1,6 @@
 import {
-  conservativeDeliveryMilliseconds, estimateCompletion, estimateForRanking, estimateQueueMilliseconds,
-  finishAfter, INITIAL_BLOCK_MILLISECONDS, MINIMUM_SAMPLE_MILLISECONDS,
+  conservativeDeliveryMilliseconds, estimateCompletion, estimateQueueMilliseconds,
+  extrapolatesResponse, projectPace, INITIAL_BLOCK_MILLISECONDS,
   type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 
@@ -33,79 +33,61 @@ export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdu
 // rate headroom when comparing it with a measured stream.
 const TRIAL_RATE_HEADROOM = 1.5
 
-// Neither projection grants credit or changes the rescue forecast.
-export function frontierCosts(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number) {
+export type FrontierComparison =
+  | { basis: 'measured-startup'; current: number }
+  | { basis: 'overlap' | 'reply-spacing' | 'live-prefix'; current: number; trial: number }
+
+// A lone reply has no bulk forecast against an effectively idle measured stream.
+export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number): FrontierComparison | undefined {
   const { sample } = alternative
-  if (!('replyMillisecondsPerByte' in sample) || !sample.replyMillisecondsPerByte) {
-    // Without a timed comparison, protect only work that can start without
-    // extra queueing. Receive credit alone permits a backlog.
-    if (stream.sample.kind !== 'service' || estimateQueueMilliseconds(stream) > stream.sample.firstReceiptMilliseconds) return
-    // A coalesced pair shows concurrent delivery, but cannot time it.
-    // Allow a trial by the no-progress deadline without inferring a rate.
-    const estimate = 'overlap' in sample && sample.overlap ? estimateCompletion : estimateForRanking
-    return { current: estimateCompletion(stream, bytes).milliseconds,
-      trial: HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(estimate(alternative, bytes)) }
-  }
-  let current: number
-  let pace = sample.replyMillisecondsPerByte
-  if (stream.sample.kind === 'service') {
-    current = estimateCompletion(stream, bytes).milliseconds
-    pace /= TRIAL_RATE_HEADROOM
-  } else {
-    if (stream.sample.kind !== 'response' || !stream.prefixMillisecondsPerByte) return
-    // Repeating the initial wait for every fragment is already pessimistic.
-    current = finishAfter(estimateQueueMilliseconds(stream), {
-      startupMilliseconds: 0, workMilliseconds: bytes * stream.prefixMillisecondsPerByte,
-    })
-  }
-  // A cold reservation alone can hide an entire block on a busy trial lane.
-  const queue = Math.max(estimateQueueMilliseconds(alternative), pace * alternative.remainingBytes)
-  const trial = finishAfter(queue, {
-    startupMilliseconds: sample.firstReceiptMilliseconds,
-    workMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, pace * bytes),
+  if (!('response' in sample) || !extrapolatesResponse(sample, bytes)) return
+  const pace = sample.replyMillisecondsPerByte
+  const trialDuration = (millisecondsPerByte: number) => conservativeDeliveryMilliseconds({
+    evidence: sample.kind, milliseconds: projectPace(alternative, bytes, millisecondsPerByte, sample.firstReceiptMilliseconds),
   })
-  return { current, trial: conservativeDeliveryMilliseconds({ evidence: sample.kind, milliseconds: trial }) }
+  if (stream.sample.kind !== 'service') {
+    if (!pace || stream.sample.kind !== 'response' || !stream.prefixMillisecondsPerByte) return
+    // The prefix already includes startup and silence. Do not charge them twice.
+    const current = projectPace(stream, bytes, stream.prefixMillisecondsPerByte, 0)
+    return { basis: 'live-prefix', current, trial: trialDuration(pace) }
+  }
+  const current = estimateCompletion(stream, bytes).milliseconds
+  if (pace) return { basis: 'reply-spacing', current, trial: trialDuration(pace / TRIAL_RATE_HEADROOM) }
+
+  // Draining during startup costs no extra time. Live or partial delivery
+  // already has its own evidence in the ranking.
+  if (estimateQueueMilliseconds(stream) > stream.sample.firstReceiptMilliseconds ||
+    sample.partial || alternative.prefixMillisecondsPerByte || !sample.response) return
+  if (!sample.overlap) return { basis: 'measured-startup', current }
+  // Concurrent replies without a usable interval can compete by the no-progress deadline.
+  const trial = HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(estimateCompletion(alternative, bytes))
+  return { basis: 'overlap', current, trial }
 }
 
 export function rescueDecision(
   progress: DeliveryProgress, initial: DeliveryEstimate, alternative: DeliveryEstimate,
 ): RescueReason | undefined {
-  // Exhausting estimated payload bytes is not wire completion; terminal control
-  // frames and sealed overhead can still be lost until the attempt completes.
-  if (progress.completed || progress.elapsedMilliseconds < MINIMUM_RESCUE_MILLISECONDS) return undefined
-  const alternativeMilliseconds = conservativeDeliveryMilliseconds(alternative)
-  // Give an active request at least one alternative delivery interval before
-  // spending duplicate work on a transient startup or scheduling burst.
-  if (progress.elapsedMilliseconds < alternativeMilliseconds) return undefined
-  if (alternative.evidence !== 'unknown') {
-    // A pipeline still draining earlier work is not an unanswered lane.
-    // The block's own silence deadline below remains independent of that traffic.
-    if ((alternative.evidence === 'service' || alternative.evidence === 'stale-service' || progress.unansweredMilliseconds >= alternativeMilliseconds) &&
-        progress.remainingBytes > 0 && progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * alternativeMilliseconds) {
-      return 'faster-delivery'
-    }
-    // Once the primary carrier is retired, its stale forecast cannot delay
-    // recovery past the surviving lane's migration and hedge window.
-    const silenceThreshold = progress.carrierRetired
-      ? HEDGE_DELAY_FACTOR * alternativeMilliseconds
-      : Math.max(initial.milliseconds, HEDGE_DELAY_FACTOR * alternativeMilliseconds)
-    if (progress.silentMilliseconds >= silenceThreshold) {
-      return 'no-progress'
-    }
-    // A trickle can miss its forecast indefinitely without going silent.
-    // Missing the bootstrap estimate is normal on narrow links. Only try
-    // an unmeasured duplicate while most of the wait is still ahead.
-    const interval = Math.max(INITIAL_BLOCK_MILLISECONDS, alternativeMilliseconds)
-    if ((alternative.evidence === 'response' || alternative.evidence === 'stale-response') && progress.remaining.evidence === 'service' &&
-        progress.remainingBytes > 0 && progress.elapsedMilliseconds >= HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, interval) &&
-        progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * progress.elapsedMilliseconds) return 'forecast-overdue'
-    return undefined
+  // Expiry increases the savings required to duplicate work. It cannot restart
+  // the physical startup grace period while the primary trickles.
+  if (progress.completed || progress.elapsedMilliseconds < Math.max(MINIMUM_RESCUE_MILLISECONDS, alternative.milliseconds)) return
+  if (alternative.evidence === 'unknown') {
+    // A retired carrier can no longer realize its original queue forecast.
+    const deadline = progress.carrierRetired ? alternative.milliseconds : Math.max(initial.milliseconds, alternative.milliseconds)
+    return progress.silentMilliseconds >= HEDGE_DELAY_FACTOR * deadline ? 'bootstrap-overdue' : undefined
   }
-  // Unknown alternatives retain a bounded liveness escape, but cannot consume a
-  // rescue merely by presenting an optimistic bootstrap score.
-  const bootstrapBase = progress.carrierRetired
-    ? alternative.milliseconds
-    : Math.max(initial.milliseconds, alternative.milliseconds)
-  return progress.silentMilliseconds >= HEDGE_DELAY_FACTOR * bootstrapBase
-    ? 'bootstrap-overdue' : undefined
+
+  const cost = conservativeDeliveryMilliseconds(alternative)
+  const measured = alternative.evidence === 'service' || alternative.evidence === 'stale-service'
+  // Earlier work draining on the same lane only defers latency-based races.
+  // Even an exhausted payload can still be missing its terminal frame.
+  if (progress.remainingBytes > 0 && (measured || progress.unansweredMilliseconds >= cost) &&
+      progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * cost) return 'faster-delivery'
+  const silence = progress.carrierRetired ? HEDGE_DELAY_FACTOR * cost : Math.max(initial.milliseconds, HEDGE_DELAY_FACTOR * cost)
+  if (progress.silentMilliseconds >= silence) return 'no-progress'
+
+  // A missed bootstrap alone is normal on narrow links. Require measured
+  // slow progress with most of the wait still ahead before a blind trial.
+  if (!measured && progress.remaining.evidence === 'service' && progress.remainingBytes > 0 &&
+      progress.elapsedMilliseconds >= HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, INITIAL_BLOCK_MILLISECONDS, cost) &&
+      progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * progress.elapsedMilliseconds) return 'forecast-overdue'
 }

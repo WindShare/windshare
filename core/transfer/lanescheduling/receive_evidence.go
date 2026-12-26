@@ -10,7 +10,7 @@ func (w *ReceiveWindow) Load(now time.Time) DeliveryLoad {
 // a small reply on the same lane cannot reprice an outstanding large block.
 func (p *ReceivePermit) remainingCost(now time.Time) deliveryCost {
 	var startup time.Duration
-	if p.first {
+	if p.firstReceipt.IsZero() {
 		startup = max(0, p.reserved.startup-max(0, now.Sub(p.started)))
 	}
 	return deliveryCost{startup: startup, work: time.Duration(float64(p.reserved.work) * float64(p.remaining) / float64(p.totalBytes))}
@@ -57,7 +57,7 @@ func (p *ReceivePermit) Progress(now time.Time) DeliveryProgress {
 	var remaining DeliveryEstimate
 	if load.Evidence.HasService() {
 		load.FirstReceiptDelay = max(0, load.FirstReceiptDelay-elapsed)
-		if !p.first {
+		if !p.firstReceipt.IsZero() {
 			load.FirstReceiptDelay = 0
 		}
 		remaining = EstimateCompletion(load, p.remaining)
@@ -65,7 +65,7 @@ func (p *ReceivePermit) Progress(now time.Time) DeliveryProgress {
 		own := p.remainingCost(now)
 		// Before first receipt the attempt approaches its predicted arrival.
 		// That countdown cannot release work charged to later requests.
-		if p.first {
+		if p.firstReceipt.IsZero() {
 			own.work = max(0, own.work-max(0, elapsed-p.reserved.startup))
 		}
 		remaining = queuedEstimate(load, own)

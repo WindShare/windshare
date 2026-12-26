@@ -32,7 +32,7 @@ interface IncomingResponse {
   readonly totalBytes: number
   readonly reserved: DeliveryCost
   remaining: number
-  first: boolean
+  firstReceiptAt: number | undefined
   completed: boolean
   closed: boolean
   lastReceiptAt: number | undefined
@@ -41,7 +41,7 @@ interface IncomingResponse {
 function remainingCost(response: IncomingResponse, now: number): DeliveryCost {
   const { startupMilliseconds, workMilliseconds } = response.reserved
   return {
-    startupMilliseconds: response.first ? Math.max(0, startupMilliseconds - Math.max(0, now - response.started)) : 0,
+    startupMilliseconds: response.firstReceiptAt === undefined ? Math.max(0, startupMilliseconds - Math.max(0, now - response.started)) : 0,
     workMilliseconds: workMilliseconds * response.remaining / response.totalBytes,
   }
 }
@@ -62,8 +62,8 @@ function receiveAheadBytes(samples: DeliverySamples, streaming: boolean): number
   if (!run) return credit
   // Growth is bounded by successful replies and one response delay of
   // traffic. Slower spacing immediately contracts the extra credit.
-  const pipeline = run.pairBytes * samples.baseDelay / Math.max(MINIMUM_SAMPLE_MILLISECONDS, run.spacingMilliseconds)
-  return Math.max(credit, Math.min(run.bytes, pipeline))
+  const pipeline = run.creditStep * samples.baseDelay / Math.max(MINIMUM_SAMPLE_MILLISECONDS, run.spacingMilliseconds)
+  return Math.max(credit, Math.min(run.creditBytes, pipeline))
 }
 
 /**
@@ -131,20 +131,20 @@ export class BlockReceiveWindow {
     const { sample } = load
     let cost: DeliveryCost
     if ('bytesPerSecond' in sample) {
-      cost = { startupMilliseconds: response.first ? Math.max(0, sample.firstReceiptMilliseconds - elapsedMilliseconds) : 0,
+      cost = { startupMilliseconds: response.firstReceiptAt === undefined ? Math.max(0, sample.firstReceiptMilliseconds - elapsedMilliseconds) : 0,
         workMilliseconds: requestCost(sample, response.remaining).workMilliseconds }
     } else {
       cost = remainingCost(response, now)
       // Arrival counts down before first receipt. Later requests still
       // reserve the serial work until actual bytes retire it.
-      if (response.first) {
+      if (response.firstReceiptAt === undefined) {
         const elapsedWork = Math.max(0, elapsedMilliseconds - response.reserved.startupMilliseconds)
         cost = { ...cost, workMilliseconds: Math.max(0, cost.workMilliseconds - elapsedWork) }
       }
     }
     return {
       remainingBytes: response.remaining,
-      unansweredMilliseconds: response.first
+      unansweredMilliseconds: response.firstReceiptAt === undefined
         ? Math.max(0, now - Math.max(response.started, this.#samples.lastReceiptAt ?? response.started)) : 0,
       completed: response.completed || response.closed, elapsedMilliseconds,
       silentMilliseconds: Math.max(0, now - (response.lastReceiptAt ?? response.started)),
@@ -180,7 +180,7 @@ export class BlockReceiveWindow {
     this.#remainingBytes += bytes
     const response: IncomingResponse = {
       totalBytes: bytes, reserved: requestCost(sample, bytes),
-      started, remaining: bytes, first: true, completed: false, closed: false, lastReceiptAt: undefined,
+      started, remaining: bytes, firstReceiptAt: undefined, completed: false, closed: false, lastReceiptAt: undefined,
     }
     this.#responses.add(response)
     let receiving = false
@@ -196,15 +196,15 @@ export class BlockReceiveWindow {
       const wasAvailable = this.available
       response.remaining -= received
       this.#remainingBytes -= received
-      if (response.first || this.#samples.lastReceiptAt === undefined) {
+      if (response.firstReceiptAt === undefined || this.#samples.lastReceiptAt === undefined) {
         this.#samples.first(now, response.started, received, this.#receiving > 0)
-        response.first = false
+        response.firstReceiptAt ??= now
       } else {
         this.#samples.continuation(now, received, response.remaining === 0 && this.#receiving === 1)
       }
       if (response.remaining > 0 && !receiving) { receiving = true; this.#receiving += 1 }
       if (response.remaining === 0) {
-        this.#samples.delivered(now, started, bytes)
+        this.#samples.delivered(now, started, response.firstReceiptAt, bytes)
         if (receiving) { receiving = false; this.#receiving -= 1 }
       }
       if (!wasAvailable && this.available) this.#notifyAvailable()
@@ -226,7 +226,7 @@ export class BlockReceiveWindow {
         if (response.closed || response.completed) return
         // A lane without receipt callbacks can still establish response latency.
         // Settlement after a partial callback is not another wire fragment.
-        if (response.first) receive(response.remaining)
+        if (response.firstReceiptAt === undefined) receive(response.remaining)
         else if (response.remaining > 0) {
           const wasAvailable = this.available
           response.lastReceiptAt = this.#now()
@@ -242,7 +242,7 @@ export class BlockReceiveWindow {
         if (response.closed) return
         // A race lost before first receipt never sampled delivery. A late
         // settlement must not undo the cooldown of a newer attempt.
-        if (outcome !== undefined && (outcome !== 'superseded' || !response.first)) {
+        if (outcome !== undefined && (outcome !== 'superseded' || response.firstReceiptAt !== undefined)) {
           this.#probeCooldownStart = Math.max(started, this.#probeCooldownStart ?? -Infinity)
         }
         const wasAvailable = this.available
