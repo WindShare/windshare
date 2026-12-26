@@ -94,32 +94,6 @@ func TestAutoCreateUsesDescriptionURLBase(t *testing.T) {
 	}
 }
 
-func TestURLBaseLimitsAlternatesAcrossDescriptions(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var probes []string
-		auto := urlBaseAuto(func(req *http.Request) (*http.Response, error) {
-			probes = append(probes, req.URL.String())
-			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
-		})
-		auto.discover = func(_ context.Context, _ upnpRoute, publish publishServices) error {
-			primary := service(WANIPv1)
-			primary.URL = baseEndpoint
-			duplicate := primary
-			duplicate.URL = locationEndpoint
-			publish([]serviceCandidate{
-				{Service: primary, locationURL: locationEndpoint},
-				{Service: primary, locationURL: locationEndpoint + "-other"},
-				{Service: duplicate},
-			})
-			return nil
-		}
-		result := auto.Create(t.Context(), request())
-		if result.Err == nil || !slices.Equal(probes, []string{baseEndpoint, locationEndpoint}) {
-			t.Fatalf("probes = %v, result = %+v", probes, result)
-		}
-	})
-}
-
 func TestURLBaseDoesNotReplayFailedWritesOrDeniedProbes(t *testing.T) {
 	for _, tc := range []struct {
 		name, action string

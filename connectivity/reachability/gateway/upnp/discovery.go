@@ -39,7 +39,7 @@ type upnpRoute struct {
 	local, gateway netip.Addr
 }
 
-func (route upnpRoute) matches(service serviceCandidate) bool {
+func (route upnpRoute) matches(service Service) bool {
 	if service.Egress != route.egress {
 		return false
 	}
@@ -50,7 +50,9 @@ func (route upnpRoute) matches(service serviceCandidate) bool {
 }
 
 func (route upnpRoute) hasMatch(services []serviceCandidate) bool {
-	return slices.ContainsFunc(services, route.matches)
+	return slices.ContainsFunc(services, func(candidate serviceCandidate) bool {
+		return route.matches(candidate.Service)
+	})
 }
 
 type terminalKey struct {
@@ -146,22 +148,21 @@ func (s *confirmedService) valid(now time.Time) bool {
 type upnpSearch struct {
 	cancel   context.CancelFunc
 	changed  chan struct{}
-	services []serviceCandidate
+	services discoveredServices
 	err      error
 	waiters  int
 }
 
 type upnpCandidates struct {
-	cache      *upnpCache
-	route      upnpRoute
-	entry      *upnpEntry
-	local      netip.Addr
-	preferred  *confirmedService
-	sibling    *confirmedService
-	cached     confirmedService
-	search     *upnpSearch
-	probes     probePlan
-	seenCached bool
+	cache     *upnpCache
+	route     upnpRoute
+	entry     *upnpEntry
+	local     netip.Addr
+	preferred *confirmedService
+	sibling   *confirmedService
+	cached    confirmedService
+	search    *upnpSearch
+	probes    probePlan
 }
 
 func (c *upnpCache) nextSeq() uint64 {
@@ -265,7 +266,7 @@ func (c *upnpCache) open(route upnpRoute, local netip.Addr, protocol r.Protocol)
 		return nil, fmt.Errorf("%w: %w", errRouteCooldown, entry.cooldown.cause)
 	}
 	entry.users++
-	it := &upnpCandidates{cache: c, route: route, entry: entry, local: local, probes: make(probePlan)}
+	it := &upnpCandidates{cache: c, route: route, entry: entry, local: local}
 	it.preferred, it.sibling = entry.services.slots(protocol)
 	if it.preferred.valid(now) {
 		it.cached = *it.preferred
@@ -287,20 +288,7 @@ func (it *upnpCandidates) poll(ctx context.Context, discover upnpDiscover) (prob
 		it.search = it.join(ctx, discover)
 	}
 	search := it.search
-	// A probe reply can unlock an earlier description while other SSDP
-	// replies are still arriving. Each reader owns its own probe history.
-	for _, candidate := range search.services {
-		if !candidate.supports(it.local) {
-			continue
-		}
-		target, ok := it.probes.next(candidate)
-		if !ok {
-			continue
-		}
-		if target.Service == it.cached.service {
-			it.seenCached = true
-			continue
-		}
+	if target, ok := it.probes.next(search.services, it.local, it.cached.service); ok {
 		return target, nil, nil
 	}
 	if search.err != nil {
@@ -381,13 +369,7 @@ func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, 
 		if entry.active != search || ctx.Err() != nil {
 			return true
 		}
-		before := len(search.services)
-		for _, svc := range services {
-			if !slices.Contains(search.services, svc) {
-				search.services = append(search.services, svc)
-			}
-		}
-		if len(search.services) > before {
+		if search.services.add(services) {
 			close(search.changed)
 			search.changed = make(chan struct{})
 		}
@@ -403,7 +385,7 @@ func (c *upnpCache) run(ctx context.Context, route upnpRoute, entry *upnpEntry, 
 	// Cool down only after a clean empty scan that neither found a matching
 	// service nor raced a confirmed service or a more specific policy cooldown.
 	if ctx.Err() == nil && errors.Is(err, errDiscoveryEmpty) &&
-		!route.hasMatch(search.services) &&
+		!slices.ContainsFunc(search.services.primaries, route.matches) &&
 		!entry.services.valid(now) && !entry.cooldown.active(now) {
 		entry.cooldown = routeCooldown{until: now.Add(upnpServiceTTL), cause: errDiscoveryEmpty}
 	}
