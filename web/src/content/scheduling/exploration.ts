@@ -36,7 +36,10 @@ export function rescueDecision(
   // spending duplicate work on a transient startup or scheduling burst.
   if (progress.elapsedMilliseconds < alternativeMilliseconds) return undefined
   if (alternative.evidence !== 'unknown') {
-    if (progress.remainingBytes > 0 && progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * alternativeMilliseconds) {
+    // Latency can rescue an unanswered request, but cannot prove a faster
+    // finish once the current lane has begun delivering fragments.
+    if ((alternative.evidence === 'recent' || alternative.evidence === 'stale' || progress.awaitingFirstReceipt) &&
+        progress.remainingBytes > 0 && progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * alternativeMilliseconds) {
       return 'faster-delivery'
     }
     // Once the primary carrier is retired, its stale forecast cannot delay

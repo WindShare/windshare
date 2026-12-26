@@ -105,6 +105,13 @@ export function projectProtocolTraceEvent(event: ProtocolTraceEvent): TraceEntry
       }
     case 'content_scheduling':
       return { event: event.eventName, ...envelope, payload: projectContentScheduling(event) }
+    case 'content_delivery':
+      return { event: event.eventName, ...envelope, payload: {
+        dispatch_sequence: String(event.dispatchSequence),
+        useful_bytes: String(event.usefulBytes),
+        expected_ms: Math.round(event.expectedMilliseconds),
+        elapsed_ms: Math.round(event.elapsedMilliseconds),
+      } }
     case 'content_retry':
       return { event: event.eventName, ...envelope, payload: projectContentRetry(event) }
     case 'operation_recovery':
@@ -298,6 +305,8 @@ function projectContentScheduling(event: ContentSchedulingTraceEvent): Readonly<
         unfinished_bytes: String(event.admission.unfinishedBytes),
         ahead_bytes: String(Math.round(event.admission.aheadBytes)),
         bytes_per_second: Math.round(event.admission.bytesPerSecond),
+        startup_ms: Math.round(event.admission.startupMilliseconds),
+        queue_ms: Math.round(event.admission.queueMilliseconds),
       },
     }),
   }

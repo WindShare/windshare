@@ -7,9 +7,14 @@ describe('browser frontier rescue policy', () => {
   const recent = (milliseconds: number): DeliveryEstimate => ({ evidence: 'recent', milliseconds })
   const stale = (milliseconds: number): DeliveryEstimate => ({ evidence: 'stale', milliseconds })
   const cases: {
-    name: string; progress: DeliveryProgress; initial: DeliveryEstimate
+    name: string; progress: Omit<DeliveryProgress, 'awaitingFirstReceipt'>; initial: DeliveryEstimate
     alternative: DeliveryEstimate; reason?: RescueReason
   }[] = [
+    {
+      name: 'latency alone cannot beat a moving stream',
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 100, silentMilliseconds: 0, remaining: recent(500) },
+      initial: recent(600), alternative: { evidence: 'latency', milliseconds: 10 },
+    },
     {
       name: 'minimum delay protects transient startup',
       progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: MINIMUM_RESCUE_MILLISECONDS - 1,
@@ -114,6 +119,6 @@ describe('browser frontier rescue policy', () => {
     },
   ]
   it.each(cases)('$name', ({ progress, initial, alternative, reason }) => {
-    expect(rescueDecision(progress, initial, alternative)).toBe(reason)
+    expect(rescueDecision({ ...progress, awaitingFirstReceipt: false }, initial, alternative)).toBe(reason)
   })
 })

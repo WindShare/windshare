@@ -17,6 +17,7 @@ type laneAdmission struct {
 	release      func()
 	started      time.Time
 	expected     lanescheduling.DeliveryEstimate
+	load         lanescheduling.DeliveryLoad
 	rescueReason lanescheduling.RescueReason
 	purpose      lanescheduling.Purpose
 }
@@ -57,7 +58,8 @@ func (s *Set) admitLaneLocked(state *laneState, demand Demand, claim CapacityCla
 		})
 	}
 	started := s.now()
-	expected := state.receive.EstimateCompletion(bytes, started)
+	load := state.receive.Load(started)
+	expected := lanescheduling.EstimateCompletion(load, bytes)
 	permit := state.receive.TryReserve(max(1, bytes), started)
 	if permit == nil {
 		if release != nil {
@@ -70,7 +72,8 @@ func (s *Set) admitLaneLocked(state *laneState, demand Demand, claim CapacityCla
 	if state.capacity.kind == capacityWaiting {
 		state.capacity.startRecovery()
 	}
-	return &laneAdmission{laneState: state, source: source, permit: permit, release: release, started: started, expected: expected, purpose: lanescheduling.Content}, nil, nil
+	return &laneAdmission{laneState: state, source: source, permit: permit, release: release,
+		started: started, expected: expected, load: load, purpose: lanescheduling.Content}, nil, nil
 }
 
 func laneCompletionCost(state *laneState, bytes uint64, now time.Time) float64 {

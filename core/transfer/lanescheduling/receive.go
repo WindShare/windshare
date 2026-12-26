@@ -5,25 +5,14 @@ import (
 	"time"
 )
 
-const (
-	receiveAhead        = 250 * time.Millisecond
-	receiveSampleWindow = 250 * time.Millisecond
-	receiveSampleWeight = 0.25
-)
-
 // ReceiveWindow owns unfinished responses, independently of authenticated
 // plaintext or output retention. Its caller serializes access with lane state.
 type ReceiveWindow struct {
-	responses     []*ReceivePermit
-	streamingRate bool
-	active        uint32
-	receiving     uint32
-	remaining     uint64
-	rate          float64
-	response      time.Duration
-	sampleSince   time.Time
-	sampleBytes   uint64
-	lastReceipt   time.Time
+	responses []*ReceivePermit
+	samples   deliverySamples
+	active    uint32
+	receiving uint32
+	remaining uint64
 }
 
 type ReceivePermit struct {
@@ -40,8 +29,8 @@ type ReceivePermit struct {
 func (w *ReceiveWindow) UnfinishedBytes() uint64 { return w.remaining }
 
 func (w *ReceiveWindow) Available() bool {
-	ahead := w.rate * (w.response + receiveAhead).Seconds()
-	return w.active == 0 || (w.rate > 0 && float64(w.remaining) <= ahead)
+	ahead := w.samples.aheadBytes(w.receiving > 0)
+	return w.active == 0 || (ahead > 0 && float64(w.remaining) <= ahead)
 }
 
 func (w *ReceiveWindow) TryReserve(bytes uint64, now time.Time) *ReceivePermit {
@@ -49,13 +38,10 @@ func (w *ReceiveWindow) TryReserve(bytes uint64, now time.Time) *ReceivePermit {
 		return nil
 	}
 	// Silent active lanes also need fresh receipt before refilling a pipeline.
-	if w.Load(now).Evidence == DeliveryStale {
-		w.rate = 0
-		w.response = 0
-		w.streamingRate = false
-	}
-	if w.active == 0 {
-		w.sampleSince, w.sampleBytes = now, 0
+	if evidence := w.samples.evidence(now); evidence.Stale() {
+		w.samples = deliverySamples{}
+	} else if evidence == DeliveryLatency {
+		w.samples.lastService = time.Time{}
 	}
 	w.active++
 	w.remaining += bytes
@@ -83,7 +69,12 @@ func (p *ReceivePermit) Receive(bytes uint64, now time.Time) bool {
 	wasAvailable := w.Available()
 	p.remaining -= received
 	w.remaining -= received
-	w.sampleDelivery(p, bytes, now)
+	if p.first || w.samples.lastReceipt.IsZero() {
+		w.samples.first(now, p.started, received, w.receiving > 0)
+		p.first = false
+	} else {
+		w.samples.continuation(now, received)
+	}
 	if p.remaining > 0 && !p.receiving {
 		p.receiving = true
 		w.receiving++
@@ -95,46 +86,21 @@ func (p *ReceivePermit) Receive(bytes uint64, now time.Time) bool {
 	return !wasAvailable && w.Available()
 }
 
-func (w *ReceiveWindow) sampleDelivery(p *ReceivePermit, bytes uint64, now time.Time) {
-	streaming := w.receiving > 0 || (!w.lastReceipt.IsZero() && now.Sub(w.lastReceipt) < w.response)
-	w.lastReceipt = now
-	if !streaming {
-		w.sampleSince, w.sampleBytes = now, 0
-	}
-	if p.first {
-		response := max(time.Millisecond, now.Sub(p.started))
-		if w.response == 0 || response < w.response {
-			w.response = response
-		}
-		p.first = false
-	}
-	retainStreamingRate := !streaming && w.streamingRate && p.remaining > 0
-	w.streamingRate = streaming || retainStreamingRate
-	w.sampleBytes += bytes
-	elapsed := max(time.Millisecond, now.Sub(w.sampleSince))
-	rate := float64(w.sampleBytes) / elapsed.Seconds()
-	if !streaming {
-		rate = float64(bytes) / max(time.Millisecond, now.Sub(p.started)).Seconds()
-	}
-	// A first fragment mixes response latency with supply. Wait for a second
-	// fragment before replacing an established streaming-capacity observation.
-	if !retainStreamingRate {
-		if w.rate == 0 || rate < w.rate {
-			w.rate = rate
-		} else {
-			w.rate += receiveSampleWeight * (rate - w.rate)
-		}
-	}
-	if !streaming || elapsed >= receiveSampleWindow {
-		w.sampleSince, w.sampleBytes = now, 0
-	}
-}
-
 func (p *ReceivePermit) Complete(now time.Time) {
 	if p == nil || p.closed || p.completed {
 		return
 	}
-	p.Receive(p.remaining, now)
+	// A lane without receipt callbacks can still establish response latency.
+	// Settlement after a partial callback is not another wire fragment.
+	if p.first {
+		p.Receive(p.remaining, now)
+	} else if p.remaining > 0 {
+		p.lastReceipt = now
+		p.window.remaining -= p.remaining
+		p.remaining = 0
+		p.receiving = false
+		p.window.receiving--
+	}
 	p.completed = true
 }
 

@@ -91,9 +91,13 @@ export class ReceiverGenerationFactory {
         onBlockScheduled: (fact) =>
           traceContentScheduling(fact, core.session.protocolSessionIdentity, options.protocolTrace),
         onBlockRetry: fact => traceContentRetry(fact, core.session.protocolSessionIdentity, options.protocolTrace),
-        onBlockFetched: (fact) => {
+        onBlockFetched: (fact, timing) => {
           options.pathActivity.fetched(generationId, fact)
           options.onBlockFetched?.(fact)
+          options.protocolTrace?.current?.({
+            eventName: 'content_delivery', dispatchSequence: fact.dispatchSequence, usefulBytes: fact.usefulBytes, ...timing,
+            correlation: { protocolSessionId: core.session.protocolSessionIdentity, lane: { id: fact.laneId, epoch: fact.laneEpoch } },
+          })
         },
       },
     )

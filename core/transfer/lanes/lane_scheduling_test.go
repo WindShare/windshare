@@ -155,7 +155,11 @@ func TestLaneSchedulingUsesMeasuredCompletionAndMarginalRelayCost(t *testing.T) 
 		_ = lanes.Add(Identity{ID: id}, route, laneFunction(func(context.Context, Demand) (records.BlockRecord, error) { return records.BlockRecord{}, nil }))
 	}
 	now := lanes.now()
-	seedDelivery(lanes.lanes[1], bytes, 10*time.Millisecond, now)
+	// Comparing a twenty-block backlog requires a real service interval.
+	stream := lanes.lanes[1].receive.TryReserve(bytes, now.Add(-10*time.Millisecond))
+	stream.Receive(bytes/2, now.Add(-5*time.Millisecond))
+	stream.Receive(bytes/2, now)
+	stream.Close()
 	seedDelivery(lanes.lanes[2], bytes, 100*time.Millisecond, now)
 	chosen := []*laneState{lanes.lanes[1], lanes.lanes[2]}
 	lanes.orderLanesLocked(chosen, bytes)

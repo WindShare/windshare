@@ -294,6 +294,15 @@ export type RelayDeliveryTraceEvent = import('../contracts/relay-delivery-observ
   shareInstanceId?: string
 }>
 
+export type ContentDeliveryTraceEvent = Readonly<{
+  eventName: 'content_delivery'
+  correlation: ProtocolCorrelation
+  dispatchSequence: number
+  usefulBytes: number
+  expectedMilliseconds: number
+  elapsedMilliseconds: number
+}>
+
 export type ContentSchedulingTraceEvent = Readonly<{
   admission?: import('../content/scheduling/receive-window').BlockReceiveAdmission
   eventName: 'content_scheduling'
@@ -303,7 +312,7 @@ export type ContentSchedulingTraceEvent = Readonly<{
   localBlockIndex: bigint
   route: 'application-relay' | 'direct' | 'turn'
   purpose: import('../content/scheduling/exploration').DispatchPurpose
-  deliveryEvidence?: 'unknown' | 'recent' | 'stale'
+  deliveryEvidence?: import('../content/scheduling/completion').DeliveryEstimate['evidence']
   rescueReason?: import('../content/scheduling/exploration').RescueReason
   expectedMilliseconds: number
   pendingBytes: number
@@ -382,6 +391,7 @@ export type ProtocolTraceEvent =
   | LeaseRetirementTraceEvent
   | RequestSchedulingTraceEvent
   | ContentSchedulingTraceEvent
+  | ContentDeliveryTraceEvent
   | ContentRetryTraceEvent
   | ProtocolOperationTraceEvent
   | LaneTransitionTraceEvent

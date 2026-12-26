@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { FileGeometry } from '../../src/content/geometry'
 import { BlockReceiveWindow } from '../../src/content/scheduling/receive-window'
-import { EVIDENCE_LIFETIME_MILLISECONDS } from '../../src/content/scheduling/completion'
+import { EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS } from '../../src/content/scheduling/completion'
 import { ContentAllocation, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
 import { LanePerformance } from '../../src/content/scheduling/performance'
 import { LaneSampling } from '../../src/content/scheduling/sampling'
@@ -24,13 +24,97 @@ function lane(id: number, route: ContentLane['route'], now: () => number): Conte
 }
 
 describe('delivery evidence and allocation', () => {
+  it('keeps the fast lane and its queue price after an isolated tiny response', () => {
+    let now = 0
+    const fast = lane(1, 'application-relay', () => now)
+    const slow = lane(2, 'application-relay', () => now)
+    for (const path of [slow, fast]) {
+      const stream = path.receive.tryAcquire(128_000)!
+      now += path === fast ? 70 : 370
+      stream.receive(65_448)
+      now += 5
+      stream.receive(62_600)
+      stream.close()
+    }
+    const before = fast.receive.estimateCompletion(200 * 1024)
+    const tiny = fast.receive.tryAcquire(152)!
+    now += 70
+    tiny.receive(200)
+    tiny.close()
+    expect(fast.receive.estimateCompletion(200 * 1024)).toEqual(before)
+    const choice = new ContentAllocation().select([work], [slow, fast], now, () => true)
+    expect(choice.kind === 'dispatch' && choice.assignment.lane).toBe(fast)
+    const pending = fast.receive.tryAcquire(200 * 1024)!
+    expect(fast.receive.estimateQueueMilliseconds()).toBeLessThan(70)
+    pending.close()
+  })
+
+  it('does not infer service from concurrent single-fragment responses', () => {
+    let now = 0
+    const receive = new BlockReceiveWindow(() => now)
+    const warm = receive.tryAcquire(1024)!
+    now = 70
+    warm.complete(); warm.close()
+    const first = receive.tryAcquire(200)!
+    const second = receive.tryAcquire(200)!
+    now += 70
+    first.complete()
+    now++
+    second.complete()
+    first.close(); second.close()
+    const estimate = receive.estimateCompletion(1024)
+    expect(estimate.evidence).toBe('latency')
+    expect(estimate.milliseconds).toBeGreaterThan(70)
+    expect(estimate.milliseconds).toBeLessThan(71)
+    expect(receive.estimateCompletion(MIB)).toEqual({ evidence: 'latency', milliseconds: INITIAL_BLOCK_MILLISECONDS })
+    const pending = receive.tryAcquire(MIB)!
+    expect(receive.estimateQueueMilliseconds()).toBe(estimate.milliseconds)
+    expect(receive.tryAcquire(MIB)).toBeUndefined()
+    pending.close()
+  })
+
+  it('expires service independently while single-fragment responses keep the lane active', () => {
+    let now = 0
+    const receive = new BlockReceiveWindow(() => now)
+    const stream = receive.tryAcquire(128 * 1024)!
+    now = 70
+    stream.receive(64 * 1024)
+    now += 5
+    stream.receive(64 * 1024)
+    stream.close()
+    expect(receive.load().sample.kind).toBe('recent')
+    now += EVIDENCE_LIFETIME_MILLISECONDS / 2
+    const tiny = receive.tryAcquire(200)!
+    now += 70
+    tiny.complete(); tiny.close()
+    now += EVIDENCE_LIFETIME_MILLISECONDS / 2
+    expect(receive.load().sample.kind).toBe('latency')
+    const recheck = receive.tryAcquire(MIB)!
+    expect(receive.tryAcquire(MIB)).toBeUndefined()
+    recheck.close()
+  })
+
+  it('requires an actual timed continuation before pricing service', () => {
+    let now = 0
+    const receive = new BlockReceiveWindow(() => now)
+    const partial = receive.tryAcquire(4096)!
+    now = 10
+    partial.receive(1024)
+    partial.receive(1024)
+    now += 100
+    partial.complete()
+    expect(receive.unfinishedBytes).toBe(0)
+    expect(receive.load().sample.kind).toBe('latency')
+    partial.close()
+  })
+
   it('reduces network work on receipt and excludes newer work from an older attempt', () => {
     let now = 0
     const receive = new BlockReceiveWindow(() => now)
     const first = receive.tryAcquire(MIB)!
     now = 100
     first.receive(MIB / 2)
-    expect(receive.estimateCompletion(MIB)).toEqual({ evidence: 'recent', milliseconds: 300 })
+    expect(receive.estimateCompletion(MIB)).toEqual({ evidence: 'latency', milliseconds: 100 + INITIAL_BLOCK_MILLISECONDS })
     const before = first.progress().remaining
     const next = receive.tryAcquire(MIB)!
     expect(first.progress().remaining).toEqual(before)
@@ -50,7 +134,7 @@ describe('delivery evidence and allocation', () => {
     now = 10
     warm.receive(MIB); if (closed) warm.close()
     now += EVIDENCE_LIFETIME_MILLISECONDS + 1
-    expect(receive.estimateCompletion(MIB).evidence).toBe('stale')
+    expect(receive.estimateCompletion(MIB).evidence).toBe('stale-latency')
     const first = receive.tryAcquire(MIB)!
     expect(receive.estimateCompletion(MIB).evidence).toBe('unknown')
     expect(receive.tryAcquire(MIB)).toBeUndefined()
@@ -125,7 +209,7 @@ describe('delivery evidence and allocation', () => {
     expect(receive.load().sample).toEqual(before)
     now = 310; next.receive(MIB / 4)
     const after = receive.load().sample
-    expect(after.kind !== 'unknown' && before.kind !== 'unknown' && after.bytesPerSecond < before.bytesPerSecond).toBe(true)
+    expect(after.kind === 'recent' && before.kind === 'recent' && after.bytesPerSecond < before.bytesPerSecond).toBe(true)
     next.close()
   })
 

@@ -3,23 +3,17 @@ package lanescheduling
 import "time"
 
 func (w *ReceiveWindow) Load(now time.Time) DeliveryLoad {
-	load := DeliveryLoad{RemainingBytes: w.remaining, Evidence: DeliveryUnknown}
+	load := DeliveryLoad{RemainingBytes: w.remaining, Evidence: w.samples.evidence(now), Startup: w.samples.response}
 	for _, response := range w.responses {
 		if response.remaining > 0 {
 			load.PendingResponses++
 		}
 	}
-	if w.rate <= 0 || w.lastReceipt.IsZero() {
-		return load
-	}
-	load.Evidence, load.BytesPerSecond = DeliveryRecent, w.rate
-	if now.Sub(w.lastReceipt) > max(EvidenceLifetime, 2*w.response) {
-		load.Evidence = DeliveryStale
-	}
-	// Whole-response throughput already includes response delay. A separate
-	// startup cost belongs only to inter-fragment delivery samples.
-	if w.streamingRate {
-		load.Startup = w.response
+	if load.Evidence.HasService() {
+		load.Startup = w.samples.baseDelay
+		load.BytesPerSecond = w.samples.rate
+	} else if w.samples.largestAt.Equal(w.samples.lastReceipt) || now.Sub(w.samples.largestAt) <= w.samples.lifetime() {
+		load.ObservedBytes = w.samples.largestFirst
 	}
 	return load
 }
@@ -46,18 +40,17 @@ func (p *ReceivePermit) Progress(now time.Time) DeliveryProgress {
 		}
 	}
 	elapsed := max(time.Duration(0), now.Sub(p.started))
+	var startup time.Duration
 	if p.first {
-		load.Startup = max(0, load.Startup-elapsed)
-	} else {
-		load.Startup = 0
+		startup = max(0, EstimateStartup(load, p.remaining)-elapsed)
 	}
 	progressAt := p.lastReceipt
 	if progressAt.IsZero() {
 		progressAt = p.started
 	}
 	return DeliveryProgress{
-		RemainingBytes: p.remaining, Completed: p.completed || p.closed,
+		RemainingBytes: p.remaining, AwaitingFirstReceipt: p.first, Completed: p.completed || p.closed,
 		Elapsed: elapsed, Silent: max(0, now.Sub(progressAt)),
-		Remaining: EstimateCompletion(load, p.remaining),
+		Remaining: estimateRemaining(load, p.remaining, startup),
 	}
 }

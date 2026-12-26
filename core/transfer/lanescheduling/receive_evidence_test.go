@@ -5,6 +5,102 @@ import (
 	"time"
 )
 
+func TestSmallResponseCannotRepriceStreamingLane(t *testing.T) {
+	const block = 200 << 10
+	now := time.Unix(1, 0)
+	var w ReceiveWindow
+	stream := w.TryReserve(128000, now)
+	now = now.Add(70 * time.Millisecond)
+	stream.Receive(65448, now)
+	now = now.Add(5 * time.Millisecond)
+	stream.Receive(62600, now)
+	stream.Close()
+	before := w.EstimateCompletion(block, now)
+	tiny := w.TryReserve(152, now)
+	now = now.Add(70 * time.Millisecond)
+	tiny.Receive(200, now)
+	tiny.Close()
+	if got := w.EstimateCompletion(block, now); got != before {
+		t.Fatalf("tiny response changed forecast from %+v to %+v", before, got)
+	}
+	p := w.TryReserve(block, now)
+	defer p.Close()
+	if queue := w.EstimateQueue(now); queue >= 70*time.Millisecond {
+		t.Fatalf("mispriced content backlog: %s", queue)
+	}
+}
+
+func TestParallelSingleReceiptsDoNotMeasureService(t *testing.T) {
+	now := time.Unix(1, 0)
+	var w ReceiveWindow
+	warm := w.TryReserve(1024, now)
+	now = now.Add(70 * time.Millisecond)
+	warm.Complete(now)
+	warm.Close()
+	first, second := w.TryReserve(200, now), w.TryReserve(200, now)
+	now = now.Add(70 * time.Millisecond)
+	first.Complete(now)
+	now = now.Add(time.Millisecond)
+	second.Complete(now)
+	first.Close()
+	second.Close()
+	estimate := w.EstimateCompletion(1024, now)
+	if estimate.Evidence != DeliveryLatency || estimate.Duration <= 70*time.Millisecond || estimate.Duration >= 71*time.Millisecond {
+		t.Fatalf("parallel replies lost the recent response latency: %+v", estimate)
+	}
+	if got := w.EstimateCompletion(1<<20, now); got.Duration != InitialBlockTime {
+		t.Fatalf("tiny responses priced an unobserved size: %+v", got)
+	}
+	p := w.TryReserve(1<<20, now)
+	defer p.Close()
+	if w.EstimateQueue(now) != estimate.Duration || w.Available() {
+		t.Fatal("one latency sample admitted a backlog or extrapolated a byte rate")
+	}
+}
+
+func TestServiceExpiresWhileSmallResponsesKeepLaneActive(t *testing.T) {
+	now := time.Unix(1, 0)
+	var w ReceiveWindow
+	stream := w.TryReserve(128<<10, now)
+	now = now.Add(70 * time.Millisecond)
+	stream.Receive(64<<10, now)
+	now = now.Add(5 * time.Millisecond)
+	stream.Receive(64<<10, now)
+	stream.Close()
+	if w.Load(now).Evidence != DeliveryRecent {
+		t.Fatal("missing service sample")
+	}
+	now = now.Add(EvidenceLifetime / 2)
+	tiny := w.TryReserve(200, now)
+	now = now.Add(70 * time.Millisecond)
+	tiny.Complete(now)
+	tiny.Close()
+	now = now.Add(EvidenceLifetime / 2)
+	if got := w.Load(now); got.Evidence != DeliveryLatency || got.BytesPerSecond != 0 {
+		t.Fatalf("single receipt refreshed service: %+v", got)
+	}
+	recheck := w.TryReserve(1<<20, now)
+	defer recheck.Close()
+	if w.Available() {
+		t.Fatal("old service refilled pipeline")
+	}
+}
+
+func TestOnlyTimedContinuationsMeasureService(t *testing.T) {
+	now := time.Unix(1, 0)
+	var w ReceiveWindow
+	p := w.TryReserve(4096, now)
+	defer p.Close()
+	now = now.Add(10 * time.Millisecond)
+	p.Receive(1024, now)
+	p.Receive(1024, now)
+	now = now.Add(100 * time.Millisecond)
+	p.Complete(now)
+	if got := w.Load(now); got.Evidence != DeliveryLatency || w.UnfinishedBytes() != 0 {
+		t.Fatalf("settlement manufactured a service interval: %+v", got)
+	}
+}
+
 func TestDeliveryProgressExcludesNewerReservationsAndReceivedBytes(t *testing.T) {
 	const block = uint64(1 << 20)
 	now := time.Unix(1, 0)
@@ -13,7 +109,7 @@ func TestDeliveryProgressExcludesNewerReservationsAndReceivedBytes(t *testing.T)
 	defer first.Close()
 	now = now.Add(100 * time.Millisecond)
 	first.Receive(block/2, now)
-	if got := window.EstimateCompletion(block, now); got.Evidence != DeliveryRecent || got.Duration != 300*time.Millisecond {
+	if got := window.EstimateCompletion(block, now); got.Evidence != DeliveryLatency || got.Duration != 100*time.Millisecond+InitialBlockTime {
 		t.Fatal(got)
 	}
 	before := first.Progress(now).Remaining
@@ -67,7 +163,7 @@ func TestIdleDeliveryEvidenceExpiresWithoutPreventingColdStart(t *testing.T) {
 		}
 		defer warm.Close()
 		now = now.Add(EvidenceLifetime + time.Millisecond)
-		if window.Load(now).Evidence != DeliveryStale {
+		if window.Load(now).Evidence != DeliveryStaleLatency {
 			t.Fatal("old receipt retained current authority")
 		}
 		first := window.TryReserve(block, now)

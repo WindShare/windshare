@@ -281,6 +281,9 @@ func (s *Set) fetchLane(
 			"protocol_session_id", s.sessionID, "lane_id", state.identity.ID, "lane_epoch", state.identity.Epoch,
 			"file_id", demand.Descriptor.FileID(), "block_index", demand.Index, "route", state.route,
 			"purpose", purpose, "expected_ms", admission.expected.Duration.Milliseconds(),
+			"startup_ms", lanescheduling.EstimateStartup(admission.load, bytes).Milliseconds(),
+			"queue_ms", lanescheduling.EstimateQueue(admission.load).Milliseconds(),
+			"service_bytes_per_second", admission.load.BytesPerSecond,
 			"delivery_evidence", admission.expected.Evidence, "rescue_reason", admission.rescueReason,
 			"pending_bytes", queued, "bytes_per_second", rate)
 	}
@@ -335,6 +338,12 @@ func (s *Set) fetchLane(
 		sameLaneRetry: !canceled && sameLaneRetry,
 	}
 	<-decision.done
+	if fetchErr == nil && decision.winner == state && slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.DebugContext(ctx, "content lane delivered",
+			"protocol_session_id", s.sessionID, "lane_id", state.identity.ID, "lane_epoch", state.identity.Epoch,
+			"file_id", demand.Descriptor.FileID(), "block_index", demand.Index, "purpose", purpose,
+			"expected_ms", admission.expected.Duration.Milliseconds(), "elapsed_ms", elapsed.Milliseconds(), "useful_bytes", bytes)
+	}
 	if canceled && decision.winner != nil && decision.winner != state {
 		s.mu.Lock()
 		state.performance.Superseded(bytes, elapsed)

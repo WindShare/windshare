@@ -21,6 +21,11 @@ func TestFrontierRescuePolicy(t *testing.T) {
 		reason      RescueReason
 	}{
 		{
+			name:     "latency alone cannot beat a moving stream",
+			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: 100 * time.Millisecond, Remaining: recent(500 * time.Millisecond)},
+			initial:  recent(600 * time.Millisecond), alternative: DeliveryEstimate{Evidence: DeliveryLatency, Duration: 10 * time.Millisecond},
+		},
+		{
 			name: "minimum delay protects transient startup",
 			progress: DeliveryProgress{RemainingBytes: 1000, Elapsed: MinimumRescueDelay - time.Millisecond,
 				Silent: MinimumRescueDelay - time.Millisecond, Remaining: cold},

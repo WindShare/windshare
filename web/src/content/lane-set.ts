@@ -43,7 +43,12 @@ export class BlockLaneAttemptsError extends AggregateError {
 }
 
 type LaneState = ContentLane
-type FetchedBlock = { state: LaneState; observation: BlockDispatchObservation; record: BlockRecord }
+type FetchedBlock = { state: LaneState; observation: BlockDispatchObservation; record: BlockRecord; timing: BlockDeliveryTiming }
+
+interface BlockDeliveryTiming {
+  readonly expectedMilliseconds: number
+  readonly elapsedMilliseconds: number
+}
 
 export type { ContentWork } from './scheduling/selection'
 
@@ -89,7 +94,7 @@ export interface BlockSchedulingObservation extends BlockDispatchObservation {
   readonly admission?: BlockReceiveAdmission
   readonly purpose: DispatchPurpose
   readonly expectedMilliseconds: number
-  readonly deliveryEvidence?: 'unknown' | 'recent' | 'stale'
+  readonly deliveryEvidence?: import('./scheduling/completion').DeliveryEstimate['evidence']
   readonly rescueReason?: RescueReason
   readonly pendingBytes: number
   readonly bytesPerSecond: number
@@ -104,7 +109,7 @@ export interface LaneSetOptions {
   readonly onRequestScheduled?: (observation: RequestSchedulingObservation) => void
   readonly dispatchSequence?: BlockDispatchSequenceAuthority
   readonly onBlockDispatched?: (observation: BlockDispatchObservation) => void
-  readonly onBlockFetched?: (observation: BlockRouteObservation) => void
+  readonly onBlockFetched?: (observation: BlockRouteObservation, timing: BlockDeliveryTiming) => void
 }
 
 interface PendingLane {
@@ -138,7 +143,7 @@ export class LaneSet {
   readonly #waiters = new Set<PendingLane>()
   readonly #dispatchSequence: BlockDispatchSequenceAuthority
   readonly #onBlockDispatched: (observation: BlockDispatchObservation) => void
-  readonly #onBlockFetched: (observation: BlockRouteObservation) => void
+  readonly #onBlockFetched: NonNullable<LaneSetOptions['onBlockFetched']>
   readonly #now: () => number
   readonly #onBlockScheduled: ((observation: BlockSchedulingObservation) => void) | undefined
   readonly #onBlockRetry: ((observation: BlockRetryObservation) => void) | undefined
@@ -392,7 +397,7 @@ export class LaneSet {
           },
           isRetryableLaneFailure,
         )
-        this.#observeFetched(winner.state, winner.observation, winner.record)
+        this.#observeFetched(winner)
         return winner.record
       } catch (error) {
         if (signal.aborted) throw signal.reason ?? error
@@ -496,7 +501,8 @@ export class LaneSet {
       permit.complete()
       outcome = 'completed'
       state.failed = false
-      return { state, observation, record }
+      const timing = { expectedMilliseconds, elapsedMilliseconds: Math.max(0, this.#now() - started) }
+      return { state, observation, record, timing }
     } catch (error) {
       outcome = attemptOutcome(signal)
       if (!signal.aborted && error instanceof BandwidthWaitError) {
@@ -527,13 +533,13 @@ export class LaneSet {
     this.#releasePendingClose(state)
   }
 
-  #observeFetched(state: LaneState, observation: BlockDispatchObservation, record: BlockRecord): void {
-	this.#authenticatedBytes += record.data.byteLength
+  #observeFetched({ state, observation, record, timing }: FetchedBlock): void {
+    this.#authenticatedBytes += record.data.byteLength
     // A retired route may finish valid content, but cannot attest which replacement path carried it.
     if (!this.#isActiveLane(state)) return
     deliveredRoutes.set(record, state.route)
     try {
-      this.#onBlockFetched(Object.freeze({ ...observation, usefulBytes: record.data.byteLength }))
+      this.#onBlockFetched(Object.freeze({ ...observation, usefulBytes: record.data.byteLength }), timing)
     } catch {
       // Diagnostics cannot become transfer authority or corrupt an authenticated success.
     }

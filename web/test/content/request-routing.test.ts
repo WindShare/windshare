@@ -80,6 +80,32 @@ describe('latency-sensitive request routing', () => {
     requests.close()
   })
 
+  it('keeps revision opens on the fast streaming lane after a tiny response', async () => {
+    const content = new BlockReceiveWindow(Date.now)
+    const requests = new LaneRequests({ now: Date.now })
+    requests.add({ id: RELAY_ID, epoch: 0, route: 'application-relay' })
+    const open = () => requests.run({ kind: 'open_revisions' }, async ({ laneId }) => {
+      vi.setSystemTime(Date.now() + (laneId === RELAY_ID ? 370 : 70))
+      return laneId
+    })
+    expect(await open()).toBe(RELAY_ID)
+    requests.add({ id: DIRECT_ID, epoch: 1, route: 'direct', content })
+    expect(await open()).toBe(DIRECT_ID)
+    const stream = content.tryAcquire(128 * 1024)!
+    vi.setSystemTime(Date.now() + 70)
+    stream.receive(64 * 1024)
+    vi.setSystemTime(Date.now() + 5)
+    stream.receive(64 * 1024)
+    stream.close()
+    const tiny = content.tryAcquire(200)!
+    vi.setSystemTime(Date.now() + 70)
+    tiny.complete(); tiny.close()
+    const pending = content.tryAcquire(200 * 1024)!
+    expect(await open()).toBe(DIRECT_ID)
+    pending.close()
+    requests.close()
+  })
+
   it('reserves concurrent requests before another caller makes its decision', async () => {
     const observed: RequestSchedulingObservation[] = []
     const requests = new LaneRequests({ now: Date.now, observe: value => observed.push(value) })

@@ -1,15 +1,16 @@
-import { EVIDENCE_LIFETIME_MILLISECONDS, estimateCompletion, estimateQueueMilliseconds, type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress } from './completion'
-
-const RECEIVE_AHEAD_MILLISECONDS = 250
-const MINIMUM_SAMPLE_MILLISECONDS = 1
-const SAMPLE_WINDOW_MILLISECONDS = 250
-const SAMPLE_WEIGHT = 0.25
+import { DeliverySamples } from './delivery-samples'
+import {
+  estimateCompletion, estimateQueueMilliseconds, estimateRemaining, estimateStartup, isStale,
+  type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
+} from './completion'
 
 export interface BlockReceiveAdmission {
   readonly waitedMilliseconds: number
   readonly unfinishedBytes: number
   readonly aheadBytes: number
   readonly bytesPerSecond: number
+  readonly startupMilliseconds: number
+  readonly queueMilliseconds: number
 }
 
 export interface BlockReceivePermit {
@@ -38,42 +39,27 @@ export class BlockReceiveWindow {
   readonly #now: () => number
   readonly #listeners = new Set<() => void>()
   readonly #responses = new Set<IncomingResponse>()
-  #streamingRate = false
+  #samples = new DeliverySamples()
   #active = 0
   #receiving = 0
   #remainingBytes = 0
-  #bytesPerSecond = 0
-  #responseMilliseconds = 0
-  #sampleSince = 0
-  #sampleBytes = 0
-  #lastReceiptAt: number | undefined
 
   constructor(now: () => number = () => performance.now()) {
     this.#now = now
   }
 
   get available(): boolean {
-    const ahead = this.#bytesPerSecond * (this.#responseMilliseconds + RECEIVE_AHEAD_MILLISECONDS) / 1000
+    const ahead = this.#samples.aheadBytes(this.#receiving > 0)
     // Cold lanes need one real request, but waiting descriptors must remain in
     // the receiver's allocation queue so a later frontier can overtake them.
-    return this.#active === 0 || (this.#bytesPerSecond > 0 && this.#remainingBytes <= ahead)
+    return this.#active === 0 || (ahead > 0 && this.#remainingBytes <= ahead)
   }
 
   get unfinishedBytes(): number { return this.#remainingBytes }
 
   load(now = this.#now()): DeliveryLoad {
     const pendingResponses = [...this.#responses].filter(response => response.remaining > 0).length
-    if (this.#bytesPerSecond <= 0 || this.#lastReceiptAt === undefined) {
-      return { remainingBytes: this.#remainingBytes, pendingResponses, sample: { kind: 'unknown' } }
-    }
-    const lifetime = Math.max(EVIDENCE_LIFETIME_MILLISECONDS, 2 * this.#responseMilliseconds)
-    return { remainingBytes: this.#remainingBytes, pendingResponses, sample: {
-      kind: now - this.#lastReceiptAt <= lifetime ? 'recent' : 'stale',
-      bytesPerSecond: this.#bytesPerSecond,
-      // A whole-response sample already includes latency. Only inter-fragment
-      // throughput can be combined with a separate response-delay estimate.
-      startupMilliseconds: this.#streamingRate ? this.#responseMilliseconds : 0,
-    } }
+    return { remainingBytes: this.#remainingBytes, pendingResponses, sample: this.#samples.sample(now) }
   }
 
   estimateCompletion(bytes: number): DeliveryEstimate { return estimateCompletion(this.load(), bytes) }
@@ -90,54 +76,20 @@ export class BlockReceiveWindow {
       remainingBytes += earlier.remaining
       if (earlier.remaining > 0) pendingResponses++
     }
-    const sample = load.sample.kind === 'unknown' ? load.sample : { ...load.sample,
-      startupMilliseconds: response.first ? Math.max(0, load.sample.startupMilliseconds - elapsedMilliseconds) : 0 }
+    const { sample } = load
+    const startup = response.first ? Math.max(0, estimateStartup(sample, response.remaining) - elapsedMilliseconds) : 0
     return {
-      remainingBytes: response.remaining, completed: response.completed || response.closed, elapsedMilliseconds,
+      remainingBytes: response.remaining, awaitingFirstReceipt: response.first,
+      completed: response.completed || response.closed, elapsedMilliseconds,
       silentMilliseconds: Math.max(0, now - (response.lastReceiptAt ?? response.started)),
-      remaining: estimateCompletion({ remainingBytes, pendingResponses, sample }, response.remaining),
-    }
-  }
-
-  #sampleDelivery(response: IncomingResponse, objectBytes: number, now: number): void {
-    const streaming = this.#receiving > 0 || (this.#lastReceiptAt !== undefined &&
-      now - this.#lastReceiptAt < this.#responseMilliseconds)
-    this.#lastReceiptAt = now
-    if (!streaming) {
-      this.#sampleSince = now
-      this.#sampleBytes = 0
-    }
-    if (response.first) {
-      // The minimum observed response delay avoids charging queue contention
-      // as extra bandwidth-delay capacity and admitting still more work.
-      const delay = Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - response.started)
-      this.#responseMilliseconds = this.#responseMilliseconds === 0
-        ? delay : Math.min(this.#responseMilliseconds, delay)
-      response.first = false
-    }
-    const retainStreamingRate = !streaming && this.#streamingRate && response.remaining > 0
-    this.#streamingRate = streaming || retainStreamingRate
-    this.#sampleBytes += objectBytes
-    const elapsed = Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - this.#sampleSince)
-    // Response delay controls how far to prefetch; inter-fragment delivery
-    // measures capacity. Mixing them makes distant fast lanes look slow.
-    const rate = streaming ? this.#sampleBytes * 1000 / elapsed
-      : objectBytes * 1000 / Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - response.started)
-    // The first fragment includes a new response delay. It cannot refute an
-    // established streaming rate until another fragment measures service.
-    if (!retainStreamingRate) this.#bytesPerSecond = this.#bytesPerSecond === 0 || rate < this.#bytesPerSecond
-      ? rate : this.#bytesPerSecond + SAMPLE_WEIGHT * (rate - this.#bytesPerSecond)
-    if (!streaming || elapsed >= SAMPLE_WINDOW_MILLISECONDS) {
-      this.#sampleSince = now
-      this.#sampleBytes = 0
+      remaining: estimateRemaining({ remainingBytes, pendingResponses, sample }, response.remaining, startup),
     }
   }
 
   tryAcquire(bytes: number, queuedAt = this.#now()): BlockReceivePermit | undefined {
     if (!Number.isSafeInteger(bytes) || bytes <= 0) throw new RangeError('Block admission requires positive bytes')
     if (!this.available) return undefined
-    const ahead = this.#bytesPerSecond * (this.#responseMilliseconds + RECEIVE_AHEAD_MILLISECONDS) / 1000
-    return this.#begin(bytes, queuedAt, ahead)
+    return this.#begin(bytes, queuedAt)
   }
 
   /** A waiter drains available capacity; only a blocked-to-ready edge needs a new turn. */
@@ -150,19 +102,14 @@ export class BlockReceiveWindow {
     for (const listener of this.#listeners) listener()
   }
 
-  #begin(bytes: number, queuedAt: number, ahead: number): BlockReceivePermit {
+  #begin(bytes: number, queuedAt: number): BlockReceivePermit {
     const started = this.#now()
     // Even an active lane may have gone silent. Old evidence can admit one
     // revalidation, but cannot refill a pipeline before receipt confirms supply.
-    if (this.load(started).sample.kind === 'stale') {
-      this.#bytesPerSecond = 0
-      this.#responseMilliseconds = 0
-      this.#streamingRate = false
-    }
-    if (this.#active === 0) {
-      this.#sampleSince = started
-      this.#sampleBytes = 0
-    }
+    const load = this.load(started)
+    const { sample } = load
+    if (isStale(sample.kind)) this.#samples = new DeliverySamples()
+    else if (sample.kind === 'latency') this.#samples.expireService()
     this.#active += 1
     this.#remainingBytes += bytes
     const response: IncomingResponse = {
@@ -182,7 +129,12 @@ export class BlockReceiveWindow {
       const wasAvailable = this.available
       response.remaining -= received
       this.#remainingBytes -= received
-      this.#sampleDelivery(response, objectBytes, now)
+      if (response.first || !this.#samples.hasReceipt) {
+        this.#samples.first(now, response.started, received, this.#receiving > 0)
+        response.first = false
+      } else {
+        this.#samples.continuation(now, received)
+      }
       if (response.remaining > 0 && !receiving) { receiving = true; this.#receiving += 1 }
       if (response.remaining === 0 && receiving) { receiving = false; this.#receiving -= 1 }
       if (!wasAvailable && this.available) this.#notifyAvailable()
@@ -190,13 +142,26 @@ export class BlockReceiveWindow {
     return {
       admission: Object.freeze({
         waitedMilliseconds: started - queuedAt, unfinishedBytes: this.#remainingBytes,
-        aheadBytes: this.#bytesPerSecond === 0 ? 0 : ahead, bytesPerSecond: this.#bytesPerSecond,
+        aheadBytes: this.#samples.aheadBytes(this.#receiving > 0), bytesPerSecond: 'bytesPerSecond' in sample ? sample.bytesPerSecond : 0,
+        startupMilliseconds: estimateStartup(sample, bytes),
+        queueMilliseconds: estimateQueueMilliseconds(load),
       }),
       progress: () => this.#progress(response),
       receive,
       complete: () => {
         if (response.closed || response.completed) return
-        if (response.remaining > 0) receive(response.remaining)
+        // A lane without receipt callbacks can still establish response latency.
+        // Settlement after a partial callback is not another wire fragment.
+        if (response.first) receive(response.remaining)
+        else if (response.remaining > 0) {
+          const wasAvailable = this.available
+          response.lastReceiptAt = this.#now()
+          this.#remainingBytes -= response.remaining
+          response.remaining = 0
+          receiving = false
+          this.#receiving--
+          if (!wasAvailable && this.available) this.#notifyAvailable()
+        }
         response.completed = true
       },
       close: () => {

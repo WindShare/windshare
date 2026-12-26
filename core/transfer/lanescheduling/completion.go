@@ -17,10 +17,20 @@ const (
 type DeliveryEvidence string
 
 const (
-	DeliveryUnknown DeliveryEvidence = "unknown"
-	DeliveryRecent  DeliveryEvidence = "recent"
-	DeliveryStale   DeliveryEvidence = "stale"
+	DeliveryUnknown      DeliveryEvidence = "unknown"
+	DeliveryLatency      DeliveryEvidence = "latency"
+	DeliveryStaleLatency DeliveryEvidence = "stale-latency"
+	DeliveryRecent       DeliveryEvidence = "recent"
+	DeliveryStale        DeliveryEvidence = "stale"
 )
+
+func (e DeliveryEvidence) Stale() bool {
+	return e == DeliveryStale || e == DeliveryStaleLatency
+}
+
+func (e DeliveryEvidence) HasService() bool {
+	return e == DeliveryRecent || e == DeliveryStale
+}
 
 // DeliveryLoad describes network supply, not authenticated plaintext or retained output.
 type DeliveryLoad struct {
@@ -29,6 +39,7 @@ type DeliveryLoad struct {
 	Evidence         DeliveryEvidence
 	BytesPerSecond   float64
 	Startup          time.Duration
+	ObservedBytes    uint64
 }
 
 type DeliveryEstimate struct {
@@ -37,12 +48,25 @@ type DeliveryEstimate struct {
 }
 
 type DeliveryProgress struct {
-	RemainingBytes uint64
-	Completed      bool
-	CarrierRetired bool
-	Elapsed        time.Duration
-	Silent         time.Duration
-	Remaining      DeliveryEstimate
+	RemainingBytes       uint64
+	AwaitingFirstReceipt bool
+	Completed            bool
+	CarrierRetired       bool
+	Elapsed              time.Duration
+	Silent               time.Duration
+	Remaining            DeliveryEstimate
+}
+
+// EstimateStartup reserves bootstrap time for sizes beyond the largest
+// recent first receipt. Small responses cannot demonstrate bulk capacity.
+func EstimateStartup(load DeliveryLoad, bytes uint64) time.Duration {
+	if load.Evidence == DeliveryUnknown {
+		return InitialBlockTime
+	}
+	if !load.Evidence.HasService() && bytes > load.ObservedBytes {
+		return max(load.Startup, InitialBlockTime)
+	}
+	return load.Startup
 }
 
 // EstimateQueue counts only bytes still expected from the transport.
@@ -50,20 +74,30 @@ func EstimateQueue(load DeliveryLoad) time.Duration {
 	if load.RemainingBytes == 0 {
 		return 0
 	}
-	if load.BytesPerSecond <= 0 {
-		return boundedEstimate(float64(load.PendingResponses)*InitialBlockTime.Seconds(), 0)
+	if !load.Evidence.HasService() {
+		// Price each outstanding response once, without extrapolating its
+		// first fragment's size into the cost of arbitrary byte ranges.
+		response := load.Startup
+		if load.Evidence == DeliveryUnknown {
+			response = InitialBlockTime
+		}
+		return boundedEstimate(float64(load.PendingResponses)*response.Seconds(), 0)
 	}
 	return boundedEstimate(float64(load.RemainingBytes)/load.BytesPerSecond, 0)
 }
 
 func EstimateCompletion(load DeliveryLoad, bytes uint64) DeliveryEstimate {
+	return estimateRemaining(load, bytes, EstimateStartup(load, bytes))
+}
+
+func estimateRemaining(load DeliveryLoad, bytes uint64, startup time.Duration) DeliveryEstimate {
 	queue := EstimateQueue(load).Seconds()
-	if load.BytesPerSecond <= 0 {
-		return DeliveryEstimate{Evidence: DeliveryUnknown, Duration: boundedEstimate(queue+InitialBlockTime.Seconds(), MinimumSampleTime)}
+	if !load.Evidence.HasService() {
+		return DeliveryEstimate{Evidence: load.Evidence, Duration: boundedEstimate(queue+startup.Seconds(), MinimumSampleTime)}
 	}
 	// New response latency overlaps existing transmission, rather than adding
 	// another round trip to every block already in the pipeline.
-	seconds := max(queue, load.Startup.Seconds()) + float64(max(bytes, 1))/load.BytesPerSecond
+	seconds := max(queue, startup.Seconds()) + float64(max(bytes, 1))/load.BytesPerSecond
 	return DeliveryEstimate{Evidence: load.Evidence, Duration: boundedEstimate(seconds, MinimumSampleTime)}
 }
 
@@ -89,7 +123,7 @@ func boundedEstimate(seconds float64, minimum time.Duration) time.Duration {
 
 // ConservativeDuration permits bounded revalidation without treating old capacity as current.
 func ConservativeDuration(estimate DeliveryEstimate) time.Duration {
-	if estimate.Evidence == DeliveryStale {
+	if estimate.Evidence.Stale() {
 		return min(MaximumEstimate, estimate.Duration*StaleEvidenceCostFactor)
 	}
 	return estimate.Duration

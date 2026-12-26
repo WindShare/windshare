@@ -73,6 +73,7 @@ describe('browser read-ahead admission', () => {
     { name: 'independent capacity finishes before consumption', estimate: { evidence: 'recent', milliseconds: 500 }, distance: 4n, fits: true },
     { name: 'slow spare lanes would create the next output hole', estimate: { evidence: 'recent', milliseconds: 500 }, distance: 1n, fits: false },
     { name: 'bootstrap is not proven capacity', estimate: { evidence: 'unknown', milliseconds: INITIAL_BLOCK_MILLISECONDS }, distance: 4n, fits: false },
+    { name: 'latency cannot supply read-ahead', estimate: { evidence: 'latency', milliseconds: 10 }, distance: 4n, fits: false },
     { name: 'stale capacity cannot fill read-ahead', estimate: { evidence: 'stale', milliseconds: 100 }, distance: 4n, fits: false },
   ]
   it.each(cases)('$name', ({ estimate, distance, fits }) => {

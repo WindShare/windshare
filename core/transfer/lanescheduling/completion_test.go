@@ -86,6 +86,7 @@ func TestReadAheadRequiresUsefulMeasuredCapacity(t *testing.T) {
 		{"independent capacity finishes before consumption", DeliveryEstimate{DeliveryRecent, 500 * time.Millisecond}, 4, true},
 		{"slow spare lane would create the next output hole", DeliveryEstimate{DeliveryRecent, 500 * time.Millisecond}, 1, false},
 		{"bootstrap is not proven capacity", DeliveryEstimate{DeliveryUnknown, InitialBlockTime}, 4, false},
+		{"latency cannot supply read-ahead", DeliveryEstimate{DeliveryLatency, 10 * time.Millisecond}, 4, false},
 		{"stale capacity cannot fill read-ahead", DeliveryEstimate{DeliveryStale, 100 * time.Millisecond}, 4, false},
 	}
 	for _, tt := range tests {

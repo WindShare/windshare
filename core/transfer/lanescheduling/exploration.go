@@ -86,7 +86,10 @@ func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEsti
 		// Once the plaintext byte budget is exhausted, only trailing wire framing
 		// (such as OperationComplete) remains; avoid speculative speed hedges and
 		// rely on the silence threshold below.
-		if progress.RemainingBytes > 0 && progress.Remaining.Duration > HedgeDelayFactor*alternativeDuration {
+		// A quick first receipt can rescue an unanswered request, but
+		// cannot prove faster delivery than an already moving stream.
+		if (alternative.Evidence.HasService() || progress.AwaitingFirstReceipt) &&
+			progress.RemainingBytes > 0 && progress.Remaining.Duration > HedgeDelayFactor*alternativeDuration {
 			return RescueFasterDelivery
 		}
 		// Silence can invalidate a frozen forecast; receiving bytes can keep a
