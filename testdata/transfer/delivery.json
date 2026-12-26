@@ -1,4 +1,13 @@
 {
+  "frontier": {
+    "blockBytes": 1048576,
+    "smallBytes": 4096,
+    "smallMs": 20,
+    "firstMs": 40,
+    "gapMs": 20,
+    "fastGapMs": 4,
+    "slowGapMs": 250
+  },
   "ranking": {
     "replyBytes": 24000,
     "fastMs": 69,

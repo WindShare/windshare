@@ -118,10 +118,11 @@ it does not imply the entire selected folder is complete.
 ## Content paths
 
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
-queued blocks using measured payload throughput and outstanding bytes; a 10% cost premium favors
-direct paths when completion estimates are close. New or stale paths can sample read-ahead or another
-independent file's frontier, including during an ongoing file batch. The two oldest active/queued
-frontiers in that priority remain on normal allocation; preview frontiers never become probes.
+queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
+paths for close estimates. When a block exceeds twice the observed reply size, a ready stream
+that can finish within the rescue window gets the frontier. A small reply need not delay a bulk probe.
+Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
+for normal allocation. Preview frontiers never become probes.
 At most one exploratory allocation is active, with one start every five seconds. A successful sample
 is not a prerequisite for normal allocation.
 

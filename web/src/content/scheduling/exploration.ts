@@ -25,6 +25,12 @@ export class LaneRescues {
 
 export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdue' | 'forecast-overdue'
 
+// A stream already beyond the alternative's silence threshold should not
+// monopolize the frontier just because its throughput is known.
+export function fitsFrontier(stream: DeliveryEstimate, alternative: DeliveryEstimate): boolean {
+  return stream.evidence === 'service' && stream.milliseconds <= HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(alternative)
+}
+
 export function rescueDecision(
   progress: DeliveryProgress, initial: DeliveryEstimate, alternative: DeliveryEstimate,
 ): RescueReason | undefined {

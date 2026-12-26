@@ -13,6 +13,10 @@ import (
 // Shared traffic shapes exercise policy outcomes, not wire-level timing contracts.
 func TestDeliveryScenarios(t *testing.T) {
 	var scenarios struct {
+		Frontier struct {
+			BlockBytes, SmallBytes                        uint64
+			SmallMs, FirstMs, GapMs, FastGapMs, SlowGapMs int
+		}
 		Ranking struct {
 			ReplyBytes, RequestBytes                        uint64
 			FastMs, SlowMs, FirstFragmentMs, NextFragmentMs int
@@ -34,6 +38,71 @@ func TestDeliveryScenarios(t *testing.T) {
 	}
 	start := time.Unix(1, 0)
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	t.Run("small replies and measured streams compete for real work", func(t *testing.T) {
+		r := scenarios.Frontier
+		now := start
+		stream := func(lane *laneState, gap int) {
+			p := lane.receive.TryReserve(2*scenarios.FragmentBytes, now)
+			now = now.Add(ms(r.FirstMs))
+			p.Receive(scenarios.FragmentBytes, now)
+			now = now.Add(ms(gap))
+			p.Receive(scenarios.FragmentBytes, now)
+			p.Close()
+		}
+		descriptor, _ := benchmarkTransferData(t, uint32(r.BlockBytes), 2)
+		direct, relay := &laneState{route: RouteDirect}, &laneState{route: RouteRelay}
+		set := Set{lanes: map[uint32]*laneState{2: relay}, now: func() time.Time { return now }}
+		selectLane := func(path *laneState, order WorkOrder) (*laneState, lanescheduling.Purpose) {
+			set.lanes[1] = path
+			pending := pendingAdmission{request: Request{Demand: validDemand(t, descriptor, order.Distance)}, order: order}
+			ordered := []*laneState{path, relay}
+			set.orderLanesLocked(ordered, r.BlockBytes)
+			return set.pendingCandidateLocked(&pending, ordered, now)
+		}
+		stream(direct, r.GapMs)
+		relay.performance.LastAttempt = now
+		now = now.Add(ms(r.SmallMs))
+		seedDelivery(relay, r.SmallBytes, ms(r.SmallMs), now)
+		for _, priority := range []WorkPriority{Download, Preview} {
+			if got, purpose := selectLane(direct, WorkOrder{Priority: priority}); got != direct || purpose != lanescheduling.Content {
+				t.Errorf("a small response took the %v frontier", priority)
+			}
+		}
+		nearby := r.SmallBytes + r.SmallBytes/2
+		ordered := []*laneState{direct, relay}
+		set.orderLanesLocked(ordered, nearby)
+		if primaryLane(ordered, nearby, 0, now) != relay {
+			t.Error("measured throughput displaced a faster nearby reply")
+		}
+		backlog := direct.receive.TryReserve(r.BlockBytes, now)
+		if got, _ := selectLane(direct, WorkOrder{}); got != relay {
+			t.Error("backlogged stream blocked an idle alternative")
+		}
+		backlog.Close()
+		slow := &laneState{route: RouteDirect}
+		stream(slow, r.SlowGapMs)
+		if got, _ := selectLane(slow, WorkOrder{}); got != relay {
+			t.Error("slow measured path monopolized the frontier")
+		}
+		// With the frontier in flight, an independent block can measure the
+		// other lane before the ordinary idle-lane timer would fire.
+		fast := &laneState{route: RouteDirect, inflight: 1}
+		stream(fast, r.FastGapMs)
+		active := fast.receive.TryReserve(r.BlockBytes, now)
+		defer active.Close()
+		if got, purpose := selectLane(fast, WorkOrder{Distance: 1}); got != relay || purpose != lanescheduling.Probe {
+			t.Error("small reply delayed a spare block's first bulk trial")
+		}
+		set.exploration.Acquire(lanescheduling.Probe, now)
+		set.exploration.Release(lanescheduling.Probe)
+		if _, purpose := selectLane(fast, WorkOrder{Distance: 1}); purpose == lanescheduling.Probe {
+			t.Error("a second probe bypassed the shared cooldown")
+		}
+		stream(relay, r.FastGapMs)
+		if got, purpose := selectLane(direct, WorkOrder{}); got != relay || purpose != lanescheduling.Content {
+			t.Error("fast relay did not graduate to ordinary delivery")
+		}
+	})
 	t.Run("capped reservations retain ordering and a bounded fallback", func(t *testing.T) {
 		r := scenarios.Ranking
 		slow, fast := &laneState{route: RouteRelay}, &laneState{route: RouteRelay}

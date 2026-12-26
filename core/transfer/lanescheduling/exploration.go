@@ -64,6 +64,12 @@ func ProbeDue(p *Performance, now time.Time) bool {
 	return p.PendingBytes == 0 && (p.LastAttempt.IsZero() || now.Sub(p.LastAttempt) >= ProbeInterval)
 }
 
+// Do not protect a stream whose queue and delivery already put it beyond
+// the silence threshold for trying the alternative.
+func FitsFrontier(stream, alternative DeliveryEstimate) bool {
+	return stream.Evidence == DeliveryService && stream.Duration <= HedgeDelayFactor*ConservativeDuration(alternative)
+}
+
 type RescueReason string
 
 const (

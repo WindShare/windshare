@@ -26,6 +26,12 @@ export interface DeliveryLoad {
   readonly sample: DeliverySample
 }
 
+// Latency can guide nearby sizes. A bulk forecast needs more evidence
+// when most requested bytes are outside the observed reply.
+export function extrapolatesResponse(sample: DeliverySample, bytes: number): boolean {
+  return 'response' in sample && bytes > 2 * (sample.response?.bytes ?? 0)
+}
+
 export interface DeliveryEstimate {
   readonly evidence: DeliverySample['kind']
   readonly milliseconds: number

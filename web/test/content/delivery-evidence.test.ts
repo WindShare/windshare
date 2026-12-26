@@ -26,6 +26,55 @@ function lane(id: number, route: ContentLane['route'], now: () => number): Conte
 }
 
 describe('delivery scenarios shared with native receivers', () => {
+  it('protects the frontier and learns bulk capacity from a different block after a small reply', () => {
+    const r = scenarios.frontier
+    let now = 0
+    const direct = lane(1, 'direct', () => now)
+    const relay = lane(2, 'application-relay', () => now)
+    const stream = (path: ContentLane, gap: number) => {
+      const receipt = path.receive.tryAcquire(2 * scenarios.fragmentBytes)!
+      now += r.firstMs; receipt.receive(scenarios.fragmentBytes)
+      now += gap; receipt.receive(scenarios.fragmentBytes)
+      receipt.close()
+    }
+    stream(direct, r.gapMs)
+    relay.performance.begin(now, r.smallBytes)
+    const small = relay.receive.tryAcquire(r.smallBytes)!
+    now += r.smallMs; small.complete(); small.close()
+    relay.performance.complete(now, r.smallBytes, true)
+    const allocator = new ContentAllocation()
+    const choose = (path: ContentLane, task: ContentWork = work) => {
+      const selected = allocator.select([task], [path, relay], now, () => true)
+      return selected.kind === 'dispatch' && [selected.assignment.lane.lane.id, selected.assignment.purpose]
+    }
+    expect(choose(direct)).toEqual([1, 'content'])
+    expect(choose(direct, { ...work, priority: 'preview' })).toEqual([1, 'content'])
+    const exactSize = BigInt(r.smallBytes * 1.5)
+    const nearby = { ...descriptor, exactSize, geometry: new FileGeometry(exactSize, BigInt(r.blockBytes)) }
+    expect(choose(direct, { ...work, demand: { ...work.demand, descriptor: nearby } })).toEqual([2, 'content'])
+    const backlog = direct.receive.tryAcquire(r.blockBytes)!
+    expect(choose(direct)).toEqual([2, 'content'])
+    backlog.close()
+    const slow = lane(3, 'direct', () => now)
+    stream(slow, r.slowGapMs)
+    expect(choose(slow)).toEqual([2, 'content'])
+
+    const fast = lane(4, 'direct', () => now)
+    stream(fast, r.fastGapMs)
+    const active = fast.receive.tryAcquire(r.blockBytes)!
+    fast.inflight++
+    allocator.started(work, 'content', now)
+    const later = { ...work, demand: { ...work.demand, localBlockIndex: 1n }, distance: () => 1n }
+    expect(choose(fast, later)).toEqual([2, 'probe'])
+    allocator.started(later, 'probe', now)
+    allocator.completed(later)
+    expect(choose(fast, later)).not.toEqual([2, 'probe'])
+    active.close()
+    allocator.completed(work)
+    stream(relay, r.fastGapMs)
+    expect(choose(direct)).toEqual([2, 'content'])
+  })
+
   it('preserves ranking across lane IDs and can rescue a measured trickle after a capped forecast', () => {
     const r = scenarios.ranking
     for (const id of [1, 2]) {

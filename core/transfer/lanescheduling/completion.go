@@ -56,6 +56,13 @@ type DeliveryLoad struct {
 	partial           partialService
 }
 
+// A complete reply can price nearby requests. Once most of the requested
+// bytes are outside that observation, latency alone is a bulk forecast.
+func (load DeliveryLoad) ExtrapolatesResponse(bytes uint64) bool {
+	return (load.Evidence == DeliveryResponse || load.Evidence == DeliveryStaleResponse) &&
+		bytes > 2*load.Response.Bytes
+}
+
 type DeliveryEstimate struct {
 	Evidence DeliveryEvidence
 	Duration time.Duration
