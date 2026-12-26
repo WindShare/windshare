@@ -3,27 +3,7 @@ package nativepeer
 import (
 	"context"
 	"log/slog"
-
-	"github.com/windshare/windshare/connectivity/socketauthority"
 )
-
-// Gateway demand can outlive the provider. Capacity decisions require the
-// particular ICE claim that was admitted, even across same-port retries.
-func (n *NativePeerConnectivity) setDirectLocked(path *pathResources, direct bool) {
-	var claim *socketauthority.ICEClaim
-	if direct {
-		claim = path.lease.ActiveClaim()
-	}
-	path.direct = direct
-	if path.directClaim != claim {
-		path.directClaim = claim
-		n.recheckPressureLocked()
-	}
-}
-
-func (path *pathResources) connected() bool {
-	return path.directClaim != nil && path.lease.ActiveClaim() == path.directClaim
-}
 
 // A predecessor can still own ICE after the receiver loses the path.
 // Only a different path can keep the session connected during replacement.

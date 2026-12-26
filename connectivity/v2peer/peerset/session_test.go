@@ -472,7 +472,7 @@ func TestPathSetDemandDoesNotResurrectOrphanedNativePathDuringOrAfterClose(t *te
 	// was resurrected in NativePeerConnectivity.paths.
 	for i := range nativepeer.MaximumPaths {
 		id := v2signal.PeerPathID{0x80, byte(i + 1)}
-		if _, err := native.SetDemand([16]byte(sessionID), id, false, false); err != nil {
+		if _, err := native.SetDemand([16]byte(sessionID), id, false); err != nil {
 			t.Fatalf("native path slot %d unavailable (orphaned entry leaked): %v", i, err)
 		}
 	}

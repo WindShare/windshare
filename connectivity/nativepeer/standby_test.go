@@ -50,7 +50,8 @@ func TestUnboundStandbyChangesKeepDirectAndWarmRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer pc.Close()
-			changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, true)
+			n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+			changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 			if err != nil {
 				t.Fatal(err)
 			}

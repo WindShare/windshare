@@ -61,7 +61,7 @@ func TestSharedIPMappingOwnership(t *testing.T) {
 			authority := reachability.New(reachability.Config{Now: func() time.Time { return h.now }, Gateways: gateways})
 			h.native.config.Reachability = authority
 			req := request(1)
-			if _, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false); err != nil {
+			if _, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true); err != nil {
 				t.Fatal(err)
 			}
 			_, _ = h.native.NewPeerConnection(t.Context(), req)

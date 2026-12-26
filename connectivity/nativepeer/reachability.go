@@ -25,14 +25,15 @@ func (n *NativePeerConnectivity) refreshDemandLocked(key pathKey, path *pathReso
 		n.withdrawReachabilityLocked(path)
 		return false
 	}
+	direct := path.connected()
 	for _, endpoint := range n.pathEndpointsLocked(path) {
 		id, registered := path.demandIDs[endpoint]
 		if !registered {
 			id = demandID(key, endpoint)
 		}
 		err := n.config.Reachability.SetDemand(reachability.Demand{
-			ID: id, Endpoint: endpoint, Until: now.Add(reachability.DefaultDemandTTL), Content: true, Direct: path.direct,
-			RetainLease: path.direct && path.mappedLocal == endpoint.Local && path.mappedProtocol == endpoint.Protocol,
+			ID: id, Endpoint: endpoint, Until: now.Add(reachability.DefaultDemandTTL), Content: true, Direct: direct,
+			RetainLease: direct && path.provider.selectedMapping == endpoint,
 		})
 		if err != nil || registered {
 			continue
@@ -41,7 +42,7 @@ func (n *NativePeerConnectivity) refreshDemandLocked(key pathKey, path *pathReso
 			path.demandIDs = make(map[reachability.Endpoint]string)
 		}
 		path.demandIDs[endpoint] = id
-		if !path.direct && n.config.Reachability.HasApplicableGateway(endpoint) {
+		if !direct && n.config.Reachability.HasApplicableGateway(endpoint) {
 			added = true
 			slog.Debug("gateway_demand_added", "generation", endpoint.Generation, "path", key.path,
 				"egress", endpoint.Egress, "protocol", endpoint.Protocol, "local", endpoint.Local)
@@ -106,7 +107,7 @@ func (n *NativePeerConnectivity) syncMappingReadyLocked(key pathKey, path *pathR
 	// pinhole, while additional GUA/protocol siblings stay coalesced.
 	ready := (current.translated && !path.permissions.translated) || (current.host && !path.permissions.host)
 	path.permissions = current
-	if ready && path.content && !path.retired && !path.direct && path.generation == n.generation {
+	if ready && path.activeContent(n.config.Now()) && !path.retired && !path.connected() && path.generation == n.generation {
 		n.notifyLocked(key.session, path, Change{LocalMappingReady: true, NetworkGenerationID: path.generation})
 	}
 }
@@ -121,7 +122,7 @@ func (n *NativePeerConnectivity) mappingAvailable(fact reachability.Fact) {
 		return
 	}
 	for key, path := range n.paths {
-		if path.retired || path.direct || !path.content || !slices.Contains(n.pathEndpointsLocked(path), fact.Endpoint) {
+		if path.retired || path.connected() || !path.activeContent(n.config.Now()) || !slices.Contains(n.pathEndpointsLocked(path), fact.Endpoint) {
 			continue
 		}
 		// Wake deferred attempts before a sibling's discovery window closes.
@@ -136,10 +137,8 @@ func (n *NativePeerConnectivity) mappingAvailable(fact reachability.Fact) {
 // A new demand can reuse a lease during its cleanup grace period without
 // another gateway reply. The provider deduplicates any previous advertisement.
 func (path *pathResources) refreshMappingsLocked() {
-	for attempt := range path.attempts {
-		if attempt.refreshMappings != nil {
-			attempt.refreshMappings()
-		}
+	if p := path.activeProvider(); p != nil {
+		p.refreshMappings()
 	}
 }
 
@@ -157,7 +156,8 @@ func (p *PreparedAttempt) currentMappings(allocation *socketauthority.Lease) []p
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	path := p.path
-	if p.ctx.Err() != nil || !p.currentAllocationLocked(allocation) || !path.activeContent(n.config.Now()) || path.direct {
+	if p.ctx.Err() != nil || !p.currentAllocationLocked(allocation) || path.activeProvider() != p ||
+		!path.activeContent(n.config.Now()) || path.connected() {
 		return nil
 	}
 	return n.mappedLocked(path)

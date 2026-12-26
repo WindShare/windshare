@@ -288,9 +288,9 @@ func (w *peerWave) afterAttempt(attempt attemptExecution) *waveOutcome {
 		return &waveOutcome{kind: waveStopped, result: result}
 	}
 	if progress == attemptAdmitted {
-		// Keep mapping demand active while resetting native direct=false so
-		// the next recovery wave starts immediately without a zero-hold withdrawal.
-		p.setResourceActive(true)
+		// Refresh the sender's hold for the recovery wave without a zero-hold
+		// withdrawal. Lane teardown already ended direct admission.
+		p.signalResourceChange()
 		if w.superseded() && errors.Is(result.Cause, errNetworkGenerationReplaced) {
 			return &waveOutcome{kind: waveNetworkChanged, emitRestart: true}
 		}

@@ -79,7 +79,7 @@ type LifecycleFacts struct {
 
 func (n *NativePeerConnectivity) observeLifecycleLocked(key pathKey, path *pathResources, kind LifecycleKind, previous uint64) {
 	n.producer.TryPublish(Observation{Subject: Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), NetworkGenerationID: path.generation, Side: n.config.Side},
-		Lifecycle: &LifecycleFacts{Kind: kind, At: n.config.Now(), Content: path.content, Direct: path.direct, PreviousGeneration: previous}})
+		Lifecycle: &LifecycleFacts{Kind: kind, At: n.config.Now(), Content: path.content, Direct: path.connected(), PreviousGeneration: previous}})
 }
 
 func (n *NativePeerConnectivity) Observations() <-chan Observation {

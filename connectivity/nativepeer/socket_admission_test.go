@@ -25,7 +25,7 @@ func TestSocketAdmissionWaitsWithoutSpendingAttemptsAndWakesOnPhysicalRelease(t 
 	n.config.Sockets = testSocketAuthority(t, 1)
 	first := startActual(t, n, 1)
 	defer first.Close()
-	n.SetAdmitted(attemptFor(1).ProtocolSessionID, attemptFor(1).Binding.PeerPathID, true)
+	n.SetAdmitted(attemptFor(1).ProtocolSessionID, attemptFor(1).Binding, true)
 	pending := queuedActual(t, n, 2, t.Context())
 	facts := awaitSocketWait(t, n, 2)
 	if facts.SocketCapacity.Used != 1 || facts.SocketCapacity.Requested != 1 || facts.Active != 0 || facts.StartsRemaining != StartsPerWindow-1 {
@@ -67,7 +67,7 @@ func TestSocketWaitCancellationDeadlineAndRetirementDoNotLeakReservations(t *tes
 			n.config.Sockets = testSocketAuthority(t, 1)
 			first := startActual(t, n, 1)
 			defer first.Close()
-			n.SetAdmitted(attemptFor(1).ProtocolSessionID, attemptFor(1).Binding.PeerPathID, true)
+			n.SetAdmitted(attemptFor(1).ProtocolSessionID, attemptFor(1).Binding, true)
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(context.Canceled)
 			pending := queuedActual(t, n, 2, ctx)
@@ -150,7 +150,7 @@ func TestSamePathRecoveryWhilePriorConnectionActiveAllocatesFreshLeaseAndPreserv
 		t.Fatalf("first connection: %v", err)
 	}
 	defer conn1.Close()
-	n.SetAdmitted(req1.ProtocolSessionID, req1.Binding.PeerPathID, true)
+	n.SetAdmitted(req1.ProtocolSessionID, req1.Binding, true)
 
 	key := pathKey{req1.ProtocolSessionID, req1.Binding.PeerPathID}
 	n.mu.Lock()
@@ -173,7 +173,7 @@ func TestSamePathRecoveryWhilePriorConnectionActiveAllocatesFreshLeaseAndPreserv
 	n.mu.Lock()
 	path := n.paths[key]
 	lease2 := path.lease
-	directAfterReplacement := path.direct
+	directAfterReplacement := path.connected()
 	n.mu.Unlock()
 	if lease2 == nil || lease1.SameAllocation(lease2) {
 		t.Fatal("recovery did not install an isolated replacement lease")
@@ -200,5 +200,14 @@ func TestSamePathRecoveryWhilePriorConnectionActiveAllocatesFreshLeaseAndPreserv
 	n.mu.Unlock()
 	if !lease2.SameAllocation(lease3) {
 		t.Fatal("serialized retry failed to reuse unclaimed replacement lease")
+	}
+	n.SetAdmitted(req3.ProtocolSessionID, req3.Binding, true)
+	if err := conn1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.paths[key].connected() {
+		t.Fatal("late close of the displaced provider revoked the new admission")
 	}
 }

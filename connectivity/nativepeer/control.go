@@ -56,7 +56,7 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 		}
 		added := n.refreshDemandLocked(key, path)
 		if (!wasActive || added) && path.content && path.lease != nil {
-			if !path.direct {
+			if !path.connected() {
 				path.refreshMappingsLocked()
 			}
 			n.wakeMaintenance()

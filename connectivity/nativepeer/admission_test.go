@@ -174,8 +174,8 @@ func TestProcessProviderAdmissionFairAcrossManagersAndIndependentCancellation(t 
 	if fourth.err != nil {
 		t.Fatal(fourth.err)
 	}
-	a.SetAdmitted(attemptFor(6).ProtocolSessionID, attemptFor(6).Binding.PeerPathID, true)
-	a.SetAdmitted(attemptFor(6).ProtocolSessionID, attemptFor(6).Binding.PeerPathID, true)
+	a.SetAdmitted(attemptFor(6).ProtocolSessionID, attemptFor(6).Binding, true)
+	a.SetAdmitted(attemptFor(6).ProtocolSessionID, attemptFor(6).Binding, true)
 	gate.mu.Lock()
 	count := gate.active
 	queued := len(gate.queue)

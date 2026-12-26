@@ -1,7 +1,6 @@
 package nativepeer
 
 import (
-	"net/netip"
 	"sync"
 	"time"
 
@@ -47,8 +46,8 @@ func (n *NativePeerConnectivity) selectProfileLocked(path *pathResources, pool i
 	selection := icepolicy.NewSelectionRequest(path.generation, path.wave.started, sequence, now, path.lease.PrimaryAddresses())
 	return path.wave.selectProfile(pool, selection, n.facts.Snapshot())
 }
-func (n *NativePeerConnectivity) attemptObserver(key pathKey, path *pathResources, profile icepolicy.AttemptICEProfile, binding v2signal.Binding) func(pionpeer.Event) {
-	generation := path.generation
+func (p *PreparedAttempt) attemptObserver() func(pionpeer.Event) {
+	n, key, profile, binding, generation := p.native, p.key, p.profile, p.request.Binding, p.generation
 	subject := Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), AttemptID: [16]byte(binding.AttemptID), AttemptSequence: binding.AttemptSequence, NetworkGenerationID: generation, ICEProfileID: profile.ID(), Side: n.config.Side}
 	facts := n.facts
 	var profileResult sync.Once
@@ -63,37 +62,36 @@ func (n *NativePeerConnectivity) attemptObserver(key pathKey, path *pathResource
 				})
 			}
 		}
-		n.recordSelectedMapping(key, path, generation, event.Pair)
+		p.recordSelectedMapping(event.Pair)
 		n.observeProvider(subject, event)
 	}
 }
 
-func (n *NativePeerConnectivity) recordSelectedMapping(key pathKey, path *pathResources, generation uint64, pair *pionpeer.PairFacts) {
+func (p *PreparedAttempt) recordSelectedMapping(pair *pionpeer.PairFacts) {
 	if pair == nil {
 		return
 	}
+	n := p.native
 	n.mu.Lock()
-	if current := n.paths[key]; current == path && current.generation == generation {
-		current.mappedLocal = netip.AddrPort{}
-		current.mappedProtocol = 0
-		for _, fact := range n.mappingFactsLocked(current) {
-			protocol := "udp"
-			if fact.Endpoint.Protocol == reachability.TCP {
-				protocol = "tcp"
-			}
-			// Synthesized mapped candidates share the local host socket in upstream Pion,
-			// so the selected local pair may report either the external mapping or its local base.
-			if pair.Protocol == protocol &&
-				((pair.LocalAddress == fact.External.Addr().String() && pair.LocalPort == fact.External.Port()) ||
-					(pair.LocalAddress == fact.Endpoint.Local.Addr().String() && pair.LocalPort == fact.Endpoint.Local.Port())) {
-				current.mappedLocal = fact.Endpoint.Local
-				current.mappedProtocol = fact.Endpoint.Protocol
-				break
-			}
-		}
-
+	defer n.mu.Unlock()
+	if p.path.activeProvider() != p {
+		return
 	}
-	n.mu.Unlock()
+	p.selectedMapping = reachability.Endpoint{}
+	for _, fact := range n.mappingFactsLocked(p.path) {
+		protocol := "udp"
+		if fact.Endpoint.Protocol == reachability.TCP {
+			protocol = "tcp"
+		}
+		// Synthesized mapped candidates share the local host socket in upstream Pion,
+		// so the selected local pair may report either the external mapping or its local base.
+		if pair.Protocol == protocol &&
+			((pair.LocalAddress == fact.External.Addr().String() && pair.LocalPort == fact.External.Port()) ||
+				(pair.LocalAddress == fact.Endpoint.Local.Addr().String() && pair.LocalPort == fact.Endpoint.Local.Port())) {
+			p.selectedMapping = fact.Endpoint
+			break
+		}
+	}
 }
 
 func (n *NativePeerConnectivity) BeginWave(session [16]byte, pathID v2signal.PeerPathID) {

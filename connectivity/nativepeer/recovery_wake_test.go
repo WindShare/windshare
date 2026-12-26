@@ -86,7 +86,7 @@ func TestRecoveredPrimaryWakesGatewayMaintenance(t *testing.T) {
 				pc, err := pionpeer.NewPeerConnection(base, config)
 				if tc.refreshDuringConnect && len(h.requests) == 2 {
 					// An unrelated refresh can be the first observer of the new listener.
-					_, _ = n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+					_, _ = n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 					expectMaintenanceWake(t, n, true)
 				}
 				return pc, err
@@ -101,7 +101,7 @@ func TestRecoveredPrimaryWakesGatewayMaintenance(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, _ = n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+			_, _ = n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 			attempt(1)
 			expectMaintenanceWake(t, n, true)
 			n.Maintain(t.Context())
@@ -134,7 +134,7 @@ func TestRecoveredPrimaryWakesGatewayMaintenance(t *testing.T) {
 }
 
 func TestTCPRecoveryWithoutNewMappingDemandStaysIdle(t *testing.T) {
-	for _, mode := range []string{"browse", "direct", "expired", "no gateway", "host only"} {
+	for _, mode := range []string{"browse", "expired", "no gateway", "host only"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			n := h.native
@@ -163,15 +163,12 @@ func TestTCPRecoveryWithoutNewMappingDemandStaysIdle(t *testing.T) {
 				if _, ok := n.ApplyControl(req.ProtocolSessionID, controlBytes(t, 1, protocolsession.PeerPathDemand, time.Second)); !ok {
 					t.Fatal("remote demand rejected")
 				}
-			} else if _, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, mode != "browse", false); err != nil {
+			} else if _, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, mode != "browse"); err != nil {
 				t.Fatal(err)
 			}
 			_, _ = n.NewPeerConnection(t.Context(), req)
 			if len(h.requests) != 1 || len(h.requests[0].SocketLease.TCPEndpoints()) != len(h.monitor.state.Addresses)-1 {
 				t.Fatal("expected one missing TCP listener")
-			}
-			if mode == "direct" {
-				n.SetAdmitted(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 			}
 			select {
 			case <-n.maintWake:

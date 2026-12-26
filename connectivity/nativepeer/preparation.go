@@ -3,13 +3,13 @@ package nativepeer
 import (
 	"context"
 	"errors"
-	"net/netip"
 	"sync"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/pionpeer"
+	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
@@ -33,7 +33,11 @@ type PreparedAttempt struct {
 	stop                  func()
 	done                  chan struct{}
 	finishOnce            sync.Once
-	// Protected by native.mu. Only the provider can admit a mapping to ICE.
+	// Protected by native.mu. A warm retry inherits ports and gateway leases
+	// but must select its own pair and obtain its own authenticated admission.
+	claim           *socketauthority.ICEClaim
+	admittedDirect  bool
+	selectedMapping reachability.Endpoint
 	refreshMappings func()
 }
 
@@ -198,6 +202,18 @@ func (p *PreparedAttempt) abort() {
 	p.Close()
 	<-p.done
 }
+
+func (p *PreparedAttempt) providerClosed() {
+	p.release()
+	p.cancel()
+	n := p.native
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.closed && p.path.provider == p {
+		n.detachProviderLocked(p.key, p.path)
+	}
+}
+
 func (p *PreparedAttempt) Start(ctx context.Context) (*pionpeer.Connection, error) {
 	if p == nil || ctx == nil {
 		return nil, ErrAdmission
@@ -261,25 +277,31 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		n.mu.Unlock()
 		return nil, err
 	}
+	// Two preparations can reserve the same idle ports before either starts.
+	// A losing start cannot retire the provider that won the exclusive claim.
+	if lease.ActiveClaim() != nil {
+		n.mu.Unlock()
+		_ = lease.Close()
+		return nil, socketauthority.ErrActive
+	}
 	var staleLease *socketauthority.Lease
 	if !path.lease.SameAllocation(lease) {
 		generationChanged := path.lease == nil || path.lease.GenerationID() != p.generation
 		if path.lease != nil {
 			n.withdrawReachabilityLocked(path)
 			staleLease = path.lease
-			n.setDirectLocked(path, false)
 		}
 		path.lease = lease
 		previous := path.generation
 		path.generation = p.generation
+		path.permissions = pathPermissions{}
+		n.detachProviderLocked(p.key, path)
 		if generationChanged {
 			n.observeLifecycleLocked(p.key, path, NetworkChanged, previous)
 		}
-		path.permissions = pathPermissions{}
-		path.mappedLocal = netip.AddrPort{}
-		path.mappedProtocol = 0
 	} else {
-		// The path already owns this allocation across serialized ICE attempts.
+		// Claim release can wake a serialized retry before OnClosed runs.
+		n.detachProviderLocked(p.key, path)
 		staleLease = lease
 	}
 	// Prepare optional passive TCP listeners before refreshing reachability so
@@ -306,11 +328,8 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	// while a candidate observation or concurrent Close is still in flight.
 	// Keeping finish on ProviderClosed preserves ClosePath's wait for terminal
 	// observation delivery before CompleteObservations cuts the stream.
-	config.OnClosed = func() {
-		p.release()
-		p.cancel()
-	}
-	observer := n.attemptObserver(p.key, path, p.profile, p.request.Binding)
+	config.OnClosed = p.providerClosed
+	observer := p.attemptObserver()
 	config.Observe = func(event pionpeer.Event) {
 		observer(event)
 		if event.Milestone == pionpeer.ProviderClosed {
@@ -344,12 +363,14 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		return nil, errors.New("native provider returned no connection")
 	}
 	n.mu.Lock()
-	if ctx.Err() != nil || p.ctx.Err() != nil || n.closed || n.paths[p.key] != p.path || p.path.retired {
+	p.claim = allocation.ActiveClaim()
+	if p.claim == nil || !p.canStartLocked(ctx) || !path.lease.SameAllocation(allocation) {
 		n.mu.Unlock()
 		_ = connection.Close()
 		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
 	}
 	p.refreshMappings = connection.RefreshMappings
+	path.provider = p
 	n.mu.Unlock()
 	return connection, nil
 }

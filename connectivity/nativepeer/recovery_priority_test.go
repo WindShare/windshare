@@ -26,7 +26,7 @@ func startAdmittedPath(t *testing.T, n *NativePeerConnectivity, session, path by
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
-	n.SetAdmitted(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
 	return pc
 }
 
@@ -113,7 +113,9 @@ func TestCoveredReceiverCannotDisplaceAnotherDirectPath(t *testing.T) {
 	awaitSocketWait(t, n, 2)
 	// Losing the alternative must wake the blocked receiver even though
 	// none of the physical sockets has been released yet.
-	n.SetAdmitted([16]byte{2}, v2signal.PeerPathID{1}, false)
+	lost := attemptFor(2)
+	lost.Binding.PeerPathID = v2signal.PeerPathID{1}
+	n.SetAdmitted(lost.ProtocolSessionID, lost.Binding, false)
 	result := actualResult(t, done)
 	if result.err != nil {
 		t.Fatal(result.err)
@@ -152,7 +154,6 @@ func TestWarmRetryWithAnotherDirectPathKeepsNextReceiverOpportunity(t *testing.T
 	if err := base.Close(); err != nil {
 		t.Fatal(err)
 	}
-	n.SetAdmitted([16]byte{1}, v2signal.PeerPathID{1}, false)
 	retry := request(2)
 	retry.Binding.PeerPathID = v2signal.PeerPathID{1}
 	retry.Binding.Purpose = v2signal.Recovery

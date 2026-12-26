@@ -16,16 +16,7 @@ func (p *Path) maintainResources(ctx context.Context, done chan<- struct{}) {
 	if native == nil || ctx.Err() != nil {
 		return
 	}
-	p.nativeMu.Lock()
-	p.mu.Lock()
-	admitted := p.lane.ID != 0
-	mapping := p.demand == ContentDemand && p.resourceActive
-	if admitted {
-		p.resourceDirect = true
-	}
-	p.mu.Unlock()
-	changes, err := native.SetDemand([16]byte(p.key.session), p.key.path, mapping, admitted)
-	p.nativeMu.Unlock()
+	changes, err := p.syncResourceDemand()
 	if err != nil {
 		return
 	}
@@ -45,7 +36,7 @@ func (p *Path) maintainResources(ctx context.Context, done chan<- struct{}) {
 			return
 		case <-p.resourceChanges:
 			timer.Stop()
-			p.resourceDemand(false)
+			_, _ = p.syncResourceDemand()
 			p.sendControl(ctx, protocolsession.PeerPathDemand)
 		case change := <-changes:
 			timer.Stop()
@@ -85,23 +76,13 @@ func (p *Path) observeLeaseGeneration() uint64 {
 	return generation
 }
 
-func (p *Path) resourceDemand(direct bool) {
+func (p *Path) syncResourceDemand() (<-chan nativepeer.Change, error) {
 	if p.config.Native == nil {
-		return
+		return nil, nil
 	}
 	p.nativeMu.Lock()
 	defer p.nativeMu.Unlock()
-	p.mu.Lock()
-	admitted := direct || p.lane.ID != 0
-	mapping := p.demand == ContentDemand && p.resourceActive
-	if admitted {
-		p.resourceDirect = true
-	}
-	p.mu.Unlock()
-	if admitted {
-		p.config.Native.SetAdmitted([16]byte(p.key.session), p.key.path, true)
-	}
-	_, _ = p.config.Native.SetDemand([16]byte(p.key.session), p.key.path, mapping, admitted)
+	return p.config.Native.SetDemand([16]byte(p.key.session), p.key.path, p.mappingDemand())
 }
 
 var errNetworkGenerationReplaced = errors.New("network generation replaced")
@@ -154,19 +135,15 @@ func (p *Path) mappingDemand() bool {
 	return p.demand == ContentDemand && p.resourceActive
 }
 
-// setResourceActive reconciles native demand and relay PeerPathDemand controls
-// only when active mapping demand changes or when leaving an admitted direct
-// lane (which must flip native direct=false even while mapping stays active).
 func (p *Path) setResourceActive(active bool) {
 	p.mu.Lock()
-	changed := p.resourceActive != active || p.resourceDirect
+	changed := p.resourceActive != active
 	p.resourceActive = active
-	p.resourceDirect = false
 	p.mu.Unlock()
 	if !changed {
 		return
 	}
-	p.resourceDemand(false)
+	_, _ = p.syncResourceDemand()
 	p.signalResourceChange()
 }
 

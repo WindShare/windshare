@@ -38,7 +38,7 @@ func TestTCPRecoveryPreservesMappedListener(t *testing.T) {
 		Now: func() time.Time { return h.now }, Gateways: []reachability.Gateway{gateway},
 	})
 	req := request(1)
-	_, _ = h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false)
+	_, _ = h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 	_, _ = h.native.NewPeerConnection(t.Context(), req)
 	first := h.requests[0].SocketLease
 	warm := first.TCPEndpoints()

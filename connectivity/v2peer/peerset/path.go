@@ -310,6 +310,10 @@ func (p *Path) teardownStartedAttempt(binding v2signal.Binding, attempt Attempt,
 	p.activeGeneration = 0
 	p.contentRestartLane = session.LaneIdentity{}
 	p.mu.Unlock()
+	if admittedLane.ID != 0 && p.config.Native != nil {
+		// Lane supervision may end before transport teardown releases ICE.
+		p.config.Native.SetAdmitted([16]byte(p.key.session), binding, false)
+	}
 	if attempt != nil {
 		p.closeAttempt(attempt)
 		// Joining attempt.Close() can surface a raced session-terminal outcome
@@ -469,10 +473,11 @@ func (p *Path) beginLaneSupervision(
 	p.mu.Lock()
 	p.lane = lane
 	p.laneDone = laneDone
-	p.resourceDirect = true
 	p.mu.Unlock()
+	if p.config.Native != nil {
+		p.config.Native.SetAdmitted([16]byte(p.key.session), binding, true)
+	}
 	p.readyOnce.Do(func() { close(p.ready) })
-	p.resourceDemand(true)
 	return laneDone, Result{}, "", true
 }
 

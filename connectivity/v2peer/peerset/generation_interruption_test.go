@@ -45,7 +45,7 @@ func TestStartWindowLocalNetworkChange(t *testing.T) {
 			},
 		})
 		t.Cleanup(func() { _ = native.Close(context.Background()) })
-		changes, err := native.SetDemand([16]byte(sessionID), pathID, true, false)
+		changes, err := native.SetDemand([16]byte(sessionID), pathID, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -460,7 +460,7 @@ func TestStartWindowLocalNetworkChange(t *testing.T) {
 		// networkGeneration and swallowed the subsequent LocalNetworkChanged(gen=2).
 		nextPathTimer(t, clock, DefaultAttemptBudget, nativepeer.ControlRefresh-time.Second)
 		nextPathTimer(t, clock, 2*time.Second, nativepeer.ControlRefresh-time.Second)
-		path.resourceDemand(false)
+		path.syncResourceDemand()
 		path.handleNativeChange(t.Context(), nativepeer.Change{LocalNetworkChanged: true, NetworkGenerationID: 2})
 
 		third := receive(t, attempts)
@@ -493,7 +493,7 @@ func TestStartWindowLocalNetworkChange(t *testing.T) {
 			networkGeneration: 1,
 			config:            PathConfig{Demand: ContentDemand, Native: native},
 		}
-		path.resourceDemand(false)
+		path.syncResourceDemand()
 		path.mu.Lock()
 		gotNetGen := path.networkGeneration
 		gotReplacedGen := path.replacedGeneration

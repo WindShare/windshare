@@ -77,7 +77,7 @@ func (f *primaryRecoveryFixture) fallback(t *testing.T) *socketauthority.Lease {
 func (f *primaryRecoveryFixture) demand(t *testing.T) {
 	t.Helper()
 	req := request(1)
-	if _, err := f.n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true, false); err != nil {
+	if _, err := f.n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true); err != nil {
 		t.Fatal(err)
 	}
 }
