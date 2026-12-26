@@ -8,11 +8,12 @@ import (
 // ReceiveWindow owns unfinished responses, independently of authenticated
 // plaintext or output retention. Its caller serializes access with lane state.
 type ReceiveWindow struct {
-	responses []*ReceivePermit
-	samples   deliverySamples
-	active    uint32
-	receiving uint32
-	remaining uint64
+	responses          []*ReceivePermit
+	samples            deliverySamples
+	probeCooldownStart time.Time
+	active             uint32
+	receiving          uint32
+	remaining          uint64
 }
 
 type ReceivePermit struct {
@@ -115,6 +116,22 @@ func (p *ReceivePermit) Complete(now time.Time) {
 		p.window.receiving--
 	}
 	p.completed = true
+}
+
+// Settle records the request's start, even if overlapping requests finish out
+// of order. Only an authenticated winner can cut a trial short without using
+// the lane's read-ahead opportunity. Global exploration is charged at dispatch.
+func (p *ReceivePermit) Settle(outcome SamplingOutcome, now time.Time) {
+	if p == nil || p.closed {
+		return
+	}
+	if outcome == SampleCompleted {
+		p.Complete(now)
+	}
+	if (outcome != SampleSuperseded || !p.first) && p.started.After(p.window.probeCooldownStart) {
+		p.window.probeCooldownStart = p.started
+	}
+	p.Close()
 }
 
 func (p *ReceivePermit) Close() {

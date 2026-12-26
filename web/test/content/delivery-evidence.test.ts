@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import scenarios from '../../../testdata/transfer/delivery.json'
 import { FileGeometry } from '../../src/content/geometry'
 import { BlockReceiveWindow } from '../../src/content/scheduling/receive-window'
+import { ContentAdmissions } from '../../src/content/scheduling/admission'
 import {
   EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS, estimateForRanking, requestCost,
 } from '../../src/content/scheduling/completion'
@@ -28,6 +29,43 @@ function lane(id: number, route: ContentLane['route'], now: () => number): Conte
 }
 
 describe('delivery scenarios shared with native receivers', () => {
+  it.each([
+    ['superseded', 0, 'probe'],
+    ['superseded', 1, 'content'],
+    ['cancelled', 0, 'content'],
+    ['failed', 0, 'content'],
+  ] as const)('settles %s after %i bytes before assigning later read-ahead', async (outcome, received, purpose) => {
+    let now = 0
+    const direct = lane(1, 'direct', () => now)
+    const relay = lane(2, 'application-relay', () => now)
+    const admissions = new ContentAdmissions(() => [direct, relay], () => now)
+    const first = await admissions.request(work, work.signal, path => path === relay)
+    now += 10
+    if (received) first.permit.receive(received)
+    first.close(outcome)
+
+    const active = await admissions.request(work, work.signal, path => path === direct)
+    now += 10; active.permit.receive(MIB / 4)
+    now += 10; active.permit.receive(MIB / 4)
+    const later = { ...work, distance: () => 2n, demand: { ...work.demand, localBlockIndex: 2n } }
+    const next = await admissions.request(later, work.signal, () => true)
+    expect(next.purpose).toBe(purpose)
+    next.close('cancelled')
+    active.close('cancelled')
+  })
+
+  it('keeps a newer cooldown when an older request settles late and another loses before receipt', () => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const older = window.tryAcquire(MIB)!
+    now += 10; older.receive(MIB)
+    const newer = window.tryAcquire(MIB)!
+    now += 10; newer.close('cancelled')
+    older.close('completed')
+    window.tryAcquire(MIB)!.close('superseded')
+    expect(window.probeCooldownStart).toBe(10)
+  })
+
   it('protects the frontier and learns bulk capacity from a different block after a small reply', () => {
     const r = scenarios.frontier
     let now = 0

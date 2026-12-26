@@ -127,6 +127,11 @@ func TestDeliveryScenarios(t *testing.T) {
 		stream(fast, r.FastGapMs)
 		active := fast.receive.TryReserve(r.BlockBytes, now)
 		defer active.Close()
+		relay.performance.Begin(now, r.SmallBytes)
+		if _, purpose := selectLane(fast, WorkOrder{Distance: 1}); purpose == lanescheduling.Probe {
+			t.Error("a lane with unsettled work received another probe")
+		}
+		relay.performance.Complete(now, r.SmallBytes, true)
 		if got, purpose := selectLane(fast, WorkOrder{Distance: 1}); got != relay || purpose != lanescheduling.Probe {
 			t.Error("small reply delayed a spare block's first bulk trial")
 		}

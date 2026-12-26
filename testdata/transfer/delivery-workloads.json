@@ -198,6 +198,39 @@
   ],
   "streams": [
     {
+      "name": "a relay superseded before first receipt can accelerate later read-ahead",
+      "priorFileBytes": 65536,
+      "blocks": 16,
+      "paths": [
+        { "route": "direct", "rttMs": 10, "kiBps": 3072 },
+        { "route": "application-relay", "rttMs": 200, "kiBps": 12288 }
+      ],
+      "maxMs": 2100,
+      "maxRedundantBytes": 0
+    },
+    {
+      "name": "a superseded slow relay cannot delay the next output block",
+      "priorFileBytes": 65536,
+      "blocks": 2,
+      "paths": [
+        { "route": "direct", "rttMs": 10, "kiBps": 3072 },
+        { "route": "application-relay", "rttMs": 200, "kiBps": 256 }
+      ],
+      "maxMs": 1000,
+      "maxRedundantBytes": 0
+    },
+    {
+      "name": "a slow read-ahead probe after supersession bounds redundant traffic",
+      "priorFileBytes": 65536,
+      "blocks": 16,
+      "paths": [
+        { "route": "direct", "rttMs": 10, "kiBps": 3072 },
+        { "route": "application-relay", "rttMs": 200, "kiBps": 256 }
+      ],
+      "maxMs": 6000,
+      "maxRedundantBytes": 524288
+    },
+    {
       "name": "sustained default blocks on a distant path",
       "blocks": 16,
       "paths": [{ "route": "direct", "rttMs": 150, "kiBps": 12288 }],

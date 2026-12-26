@@ -137,8 +137,10 @@ Isolated replies end overlap credit without renewing spacing. Without a timed pa
 measured streams whose queue drains during startup can displace the trial lane.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
 for normal allocation. Preview frontiers never become probes.
-At most one exploratory allocation is active, with one start every five seconds. A successful sample
-is not a prerequisite for normal allocation.
+Only one exploratory allocation can be active. Ordinary probes share a five-second interval.
+If a competing request wins before first receipt, the losing lane may retry sooner on a measured
+stream's read-ahead beyond the next output block. The shared interval still applies.
+Normal allocation does not require a successful sample.
 
 Optional direct-path trials grant 12 seconds of accelerated sampling. Already assigned work
 may settle for up to 12 additional seconds; expiry never renews the sampling grant.

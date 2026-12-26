@@ -106,17 +106,23 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork): Conten
   }) ?? first
 }
 
+const NEXT_OUTPUT_BLOCK = 1n
+
 function probeOpportunity(lane: ContentLane, primary: ContentLane, item: ContentWork, priority: ContentPriority | undefined,
   now: number, globalDue: number): { at: number; purpose: 'probe' | 'sample' } {
   const bytes = demandBytes(item.demand)
   if (item.priority === priority && lane.sampling.available(bytes, now)) {
     return { at: now, purpose: 'sample' }
   }
-  // A recent small file did not test bulk delivery. Retain the shared budget.
-  if (primary.receive.load().sample.kind === 'service' && extrapolatesResponse(lane.receive.load().sample, bytes)) {
-    return { at: globalDue, purpose: 'probe' }
+  let previous = lane.performance.lastAttempt
+  if (primary.receive.load().sample.kind === 'service') {
+    // A recent small file did not test bulk delivery. Retain the shared budget.
+    const { sample } = lane.receive.load()
+    if ('response' in sample && sample.response && extrapolatesResponse(sample, bytes)) return { at: globalDue, purpose: 'probe' }
+    // Only later reads can absorb a new trial without risking the next output.
+    if (item.distance() > NEXT_OUTPUT_BLOCK) previous = lane.receive.probeCooldownStart
   }
-  const laneDue = lane.performance.lastAttempt === undefined ? now : lane.performance.lastAttempt + PROBE_INTERVAL_MILLISECONDS
+  const laneDue = previous === undefined ? now : previous + PROBE_INTERVAL_MILLISECONDS
   return { at: Math.max(globalDue, laneDue), purpose: 'probe' }
 }
 

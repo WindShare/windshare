@@ -60,8 +60,20 @@ func (e *Exploration) Release(purpose Purpose) {
 	}
 }
 
-func ProbeDue(p *Performance, now time.Time) bool {
-	return p.PendingBytes == 0 && (p.LastAttempt.IsZero() || now.Sub(p.LastAttempt) >= ProbeInterval)
+// ProbeAfter limits early retries to a measured primary's later read-ahead.
+// The next output block could stall the reader before a slow trial is rescued.
+func (w *ReceiveWindow) ProbeAfter(lastAttempt time.Time, primary DeliveryEvidence, distance, bytes uint64, now time.Time) time.Time {
+	const nextOutputBlock = 1
+	if primary == DeliveryService {
+		if load := w.Load(now); load.Response.Bytes > 0 && load.ExtrapolatesResponse(bytes) {
+			// Small replies have not tested bulk delivery.
+			return time.Time{}
+		}
+		if distance > nextOutputBlock {
+			return w.probeCooldownStart.Add(ProbeInterval)
+		}
+	}
+	return lastAttempt.Add(ProbeInterval)
 }
 
 // A single interval can include scheduling jitter. Give the trial lane 50%

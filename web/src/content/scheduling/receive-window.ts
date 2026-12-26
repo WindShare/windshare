@@ -1,4 +1,5 @@
 import { DeliverySamples } from './delivery-samples'
+import type { SamplingOutcome } from './sampling'
 import {
   estimateCompletion, estimateForRanking, estimateQueueMilliseconds, finishAfter, isStale, MINIMUM_SAMPLE_MILLISECONDS,
   queuedEstimate, requestCost,
@@ -23,7 +24,7 @@ export interface BlockReceivePermit {
   progress(): DeliveryProgress
   receive(objectBytes: number): void
   complete(): void
-  close(): void
+  close(outcome?: SamplingOutcome): void
 }
 
 interface IncomingResponse {
@@ -75,6 +76,7 @@ export class BlockReceiveWindow {
   readonly #listeners = new Set<() => void>()
   readonly #responses = new Set<IncomingResponse>()
   #samples = new DeliverySamples()
+  #probeCooldownStart: number | undefined
   #active = 0
   #receiving = 0
   #remainingBytes = 0
@@ -91,6 +93,7 @@ export class BlockReceiveWindow {
   }
 
   get unfinishedBytes(): number { return this.#remainingBytes }
+  get probeCooldownStart(): number | undefined { return this.#probeCooldownStart }
 
   load(now = this.#now()): DeliveryLoad {
     return this.#loadBefore(now)
@@ -233,8 +236,13 @@ export class BlockReceiveWindow {
         }
         response.completed = true
       },
-      close: () => {
+      close: outcome => {
         if (response.closed) return
+        // A race lost before first receipt never sampled delivery. A late
+        // settlement must not undo the cooldown of a newer attempt.
+        if (outcome !== undefined && (outcome !== 'superseded' || !response.first)) {
+          this.#probeCooldownStart = Math.max(started, this.#probeCooldownStart ?? -Infinity)
+        }
         const wasAvailable = this.available
         response.closed = true
         this.#active -= 1

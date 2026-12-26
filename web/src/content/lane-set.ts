@@ -465,7 +465,6 @@ export class LaneSet {
   ): Promise<FetchedBlock> {
     const { lane: state, purpose, started, expected, permit, rescueReason } = admission
     const expectedMilliseconds = expected.milliseconds
-    const bytes = demandBytes(demand)
     const releaseAttempt = this.#attemptLifetimes.begin(demand.leaseId)
     this.#activeFetches.set(state, (this.#activeFetches.get(state) ?? 0) + 1)
     let outcome: ContentAdmissionOutcome = 'cancelled'
@@ -523,9 +522,6 @@ export class LaneSet {
       releaseAttempt()
       admission.close(outcome)
       this.#finishFetch(state)
-      if (outcome === 'superseded') {
-        state.performance.superseded(bytes, this.#now() - started)
-      }
     }
   }
 

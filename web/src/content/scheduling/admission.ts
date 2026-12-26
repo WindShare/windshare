@@ -309,10 +309,12 @@ export class ContentAdmissions {
         lane.inflight--
         const now = this.#now()
         this.#settleCapacity(lane, outcome, now)
-        lane.performance.complete(now, bytes, outcome === 'completed')
-        if (purpose !== 'rescue') lane.sampling.settled(bytes, now, typeof outcome === 'string' ? outcome : 'cancelled')
+        const result = typeof outcome === 'string' ? outcome : 'cancelled'
+        lane.performance.complete(now, bytes, result === 'completed')
+        if (result === 'superseded') lane.performance.superseded(bytes, now - started)
+        if (purpose !== 'rescue') lane.sampling.settled(bytes, now, result)
         this.#allocation.completed(work)
-        permit.close()
+        permit.close(result)
         release?.()
         this.wake()
       },

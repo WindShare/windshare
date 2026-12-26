@@ -330,12 +330,8 @@ func (s *Set) exploratoryLaneLocked(pending *pendingAdmission, ordered []*laneSt
 		if other.sampling.Available(bytes, now) && s.exploration.Available(lanescheduling.Sample, now) {
 			return other, lanescheduling.Sample
 		}
-		// A recent small file did not test bulk delivery. Keep the shared
-		// probe budget even when the lane's own idle timer is irrelevant.
-		due := s.exploration.NextProbe()
-		if evidence != lanescheduling.DeliveryService || !other.receive.Load(now).ExtrapolatesResponse(bytes) {
-			due = maxTime(due, other.performance.LastAttempt.Add(lanescheduling.ProbeInterval))
-		}
+		laneDue := other.receive.ProbeAfter(other.performance.LastAttempt, evidence, pending.order.Distance, bytes, now)
+		due := maxTime(s.exploration.NextProbe(), laneDue)
 		if now.Before(due) {
 			if pending.probeAt.IsZero() || due.Before(pending.probeAt) {
 				pending.probeAt = due
