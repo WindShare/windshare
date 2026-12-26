@@ -199,7 +199,8 @@ func tcpAddresses(endpoints []tcpEndpoint) []netip.AddrPort {
 	return addresses
 }
 
-// TCP returns the frozen listener set only while an ICE owner holds Claim.
+// TCP returns an immutable listener snapshot. A successful bind publishes
+// a new snapshot. Only the current ICE owner may use its listeners.
 func (l *Lease) TCP() *TCPMux {
 	a := l.authority
 	a.mu.Lock()

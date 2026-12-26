@@ -36,7 +36,7 @@ func (n *NativePeerConnectivity) SetAdmitted(session [16]byte, pathID v2signal.P
 	if changed {
 		n.observeLifecycleLocked(key, path, DemandChanged, 0)
 	}
-	n.refreshDemandLocked(key, path)
+	n.publishEndpointsLocked(key, path)
 }
 
 // graceCleanupScope owns the cancellation scope for delayed grace-period

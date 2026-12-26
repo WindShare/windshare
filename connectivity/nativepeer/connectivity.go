@@ -98,6 +98,7 @@ type pathResources struct {
 	lease                         *socketauthority.Lease
 	generation                    uint64
 	content, direct               bool
+	demandIDs                     map[reachability.Endpoint]string
 	permissions                   pathPermissions
 	mappedLocal                   netip.AddrPort
 	mappedProtocol                reachability.Protocol
@@ -206,8 +207,8 @@ func (n *NativePeerConnectivity) SetDemand(session [16]byte, path v2signal.PeerP
 	if changed {
 		n.observeLifecycleLocked(pathKey{session, path}, resources, DemandChanged, 0)
 	}
-	n.refreshDemandLocked(pathKey{session, path}, resources)
-	if changed && resources.content && resources.lease != nil {
+	added := n.refreshDemandLocked(pathKey{session, path}, resources)
+	if (changed || added) && resources.content && resources.lease != nil {
 		if !resources.direct {
 			resources.refreshMappingsLocked()
 		}
@@ -335,7 +336,7 @@ func (n *NativePeerConnectivity) refreshDemands() bool {
 	now := n.config.Now()
 	active := false
 	for key, path := range n.paths {
-		if path.content && path.remoteDemand && (!now.Before(path.remoteExpires) || !now.Before(path.holdUntil)) {
+		if path.content && !path.activeContent(now) {
 			path.content = false
 			n.observeLifecycleLocked(key, path, DemandChanged, 0)
 		}
@@ -438,7 +439,7 @@ func (n *NativePeerConnectivity) ClosePath(session [16]byte, path v2signal.PeerP
 		attempts = append(attempts, attempt)
 	}
 	n.observeLifecycleLocked(key, resource, PathClosed, 0)
-	n.releaseLeaseLocked(key, resource)
+	n.releaseLeaseLocked(resource)
 	n.mu.Unlock()
 	for _, attempt := range attempts {
 		attempt.abort()
@@ -462,23 +463,23 @@ func (n *NativePeerConnectivity) CloseSession(session [16]byte) {
 	}
 }
 
-func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *pathResources) {
-	if n.config.Reachability == nil || path.lease == nil {
-		return
+func (n *NativePeerConnectivity) withdrawReachabilityLocked(path *pathResources) {
+	for endpoint, id := range path.demandIDs {
+		if endpoint.Generation == n.generation {
+			n.config.Reachability.Withdraw(id)
+		}
 	}
-	for _, endpoint := range n.pathEndpointsLocked(path) {
-		n.config.Reachability.Withdraw(demandID(key, endpoint))
-	}
+	path.demandIDs = nil
 }
 
-func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) {
+func (n *NativePeerConnectivity) releaseLeaseLocked(path *pathResources) {
 	// A lease can be advertised before the whole gateway pass settles. Check
 	// mapping presence before withdrawing demand (Facts filters by live demand),
 	// then withdraw before arming the grace timer so the timer cannot fire ahead
 	// of the authority's recorded grace deadline.
 	scheduleGrace := !n.closed && (path.permissions.any() || n.hasMappingLocked(path))
 	if path.lease != nil {
-		n.withdrawReachabilityLocked(key, path)
+		n.withdrawReachabilityLocked(path)
 		_ = path.lease.Close()
 	}
 	path.lease = nil

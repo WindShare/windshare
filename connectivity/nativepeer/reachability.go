@@ -1,29 +1,61 @@
 package nativepeer
 
 import (
+	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
-func (n *NativePeerConnectivity) refreshDemandLocked(key pathKey, path *pathResources) {
+func (path *pathResources) activeContent(now time.Time) bool {
+	return path.content && (!path.remoteDemand || (now.Before(path.remoteExpires) && now.Before(path.holdUntil)))
+}
+
+// Socket recovery can add endpoints to a live allocation. Only the first
+// accepted demand for an eligible endpoint needs an early maintenance pass.
+func (n *NativePeerConnectivity) refreshDemandLocked(key pathKey, path *pathResources) (added bool) {
 	if n.config.Reachability == nil {
-		return
+		return false
+	}
+	now := n.config.Now()
+	if !path.activeContent(now) {
+		n.withdrawReachabilityLocked(path)
+		return false
 	}
 	for _, endpoint := range n.pathEndpointsLocked(path) {
-		id := demandID(key, endpoint)
-		if !path.content {
-			n.config.Reachability.Withdraw(id)
-			continue
+		id, registered := path.demandIDs[endpoint]
+		if !registered {
+			id = demandID(key, endpoint)
 		}
-		_ = n.config.Reachability.SetDemand(reachability.Demand{
-			ID: id, Endpoint: endpoint, Until: n.config.Now().Add(reachability.DefaultDemandTTL), Content: true, Direct: path.direct,
+		err := n.config.Reachability.SetDemand(reachability.Demand{
+			ID: id, Endpoint: endpoint, Until: now.Add(reachability.DefaultDemandTTL), Content: true, Direct: path.direct,
 			RetainLease: path.direct && path.mappedLocal == endpoint.Local && path.mappedProtocol == endpoint.Protocol,
 		})
+		if err != nil || registered {
+			continue
+		}
+		if path.demandIDs == nil {
+			path.demandIDs = make(map[reachability.Endpoint]string)
+		}
+		path.demandIDs[endpoint] = id
+		if !path.direct && n.config.Reachability.HasApplicableGateway(endpoint) {
+			added = true
+			slog.Debug("gateway_demand_added", "generation", endpoint.Generation, "path", key.path,
+				"egress", endpoint.Egress, "protocol", endpoint.Protocol, "local", endpoint.Local)
+		}
+	}
+	return added
+}
+
+func (n *NativePeerConnectivity) publishEndpointsLocked(key pathKey, path *pathResources) {
+	if n.refreshDemandLocked(key, path) {
+		n.wakeMaintenance()
 	}
 }
+
 func (n *NativePeerConnectivity) mappingFactsLocked(path *pathResources) []reachability.Fact {
 	if n.config.Reachability == nil || path.lease == nil {
 		return nil
@@ -111,23 +143,22 @@ func (path *pathResources) refreshMappingsLocked() {
 	}
 }
 
-// Notifications carry no authority. A queued wake can outlive a demand,
-// a network generation or even a socket replacement on the same network.
+// A provider callback can outlive a network generation or even a socket
+// replacement on the same network.
+func (p *PreparedAttempt) currentAllocationLocked(allocation *socketauthority.Lease) bool {
+	n, path := p.native, p.path
+	return !n.closed && n.paths[p.key] == path && !path.retired &&
+		n.generation == p.generation && path.lease.SameAllocation(allocation)
+}
+
+// Notifications carry no authority. A queued wake can outlive a demand.
 func (p *PreparedAttempt) currentMappings(allocation *socketauthority.Lease) []pionpeer.MappedEndpoint {
 	n := p.native
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	path := p.path
-	if n.closed || p.ctx.Err() != nil || n.paths[p.key] != path || path.retired ||
-		!path.content || path.direct || n.generation != p.generation ||
-		!path.lease.SameAllocation(allocation) {
+	if p.ctx.Err() != nil || !p.currentAllocationLocked(allocation) || !path.activeContent(n.config.Now()) || path.direct {
 		return nil
-	}
-	if path.remoteDemand {
-		now := n.config.Now()
-		if !now.Before(path.remoteExpires) || !now.Before(path.holdUntil) {
-			return nil
-		}
 	}
 	return n.mappedLocked(path)
 }

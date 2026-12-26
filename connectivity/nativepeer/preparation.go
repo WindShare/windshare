@@ -120,7 +120,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	if path.lease != nil && path.lease.GenerationID() != generation {
 		// Retired providers retain their own references until teardown. The path
 		// must drop its obsolete demand before waiting for replacement capacity.
-		n.withdrawReachabilityLocked(key, path)
+		n.withdrawReachabilityLocked(path)
 		_ = path.lease.Close()
 		path.lease = nil
 	}
@@ -233,12 +233,11 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		n.mu.Unlock()
 		return nil, err
 	}
-	leaseInstalled := false
 	var staleLease *socketauthority.Lease
 	if !path.lease.SameAllocation(lease) {
 		generationChanged := path.lease == nil || path.lease.GenerationID() != p.generation
 		if path.lease != nil {
-			n.withdrawReachabilityLocked(p.key, path)
+			n.withdrawReachabilityLocked(path)
 			staleLease = path.lease
 			// A fresh replacement allocation supersedes an active or obsolete
 			// lane, so reachability mapping demand must be eligible again until
@@ -246,7 +245,6 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 			path.direct = false
 		}
 		path.lease = lease
-		leaseInstalled = true
 		previous := path.generation
 		path.generation = p.generation
 		if generationChanged {
@@ -294,16 +292,23 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 			p.finish()
 		}
 	}
-	n.refreshDemandLocked(p.key, path)
-	if leaseInstalled && path.content {
-		n.wakeMaintenance()
-	}
+	tcp := allocation.TCP()
+	n.publishEndpointsLocked(p.key, path)
 	n.mu.Unlock()
 	_ = staleLease.Close()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	connection, err := n.config.Connect(p.request.Configuration, config)
+	// The provider retries missing listeners before claiming ICE. A new
+	// immutable mux survives even if the provider subsequently fails.
+	if allocation.TCP() != tcp {
+		n.mu.Lock()
+		if p.currentAllocationLocked(allocation) {
+			n.publishEndpointsLocked(p.key, path)
+		}
+		n.mu.Unlock()
+	}
 	if err != nil {
 		if connection != nil {
 			_ = connection.Close()
