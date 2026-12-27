@@ -10,14 +10,14 @@ import (
 func TestDarwinRoutePrefix(t *testing.T) {
 	for _, tc := range []struct {
 		dst, mask string
-		want      darwinCoverage
+		want      routeCoverage
 	}{
-		{"0.0.0.0", "", darwinDefault},
-		{"::", "::", darwinDefault},
-		{"0.0.0.0", "128.0.0.0", darwinLowerHalf},
-		{"128.0.0.0", "128.0.0.0", darwinUpperHalf},
-		{"::", "8000::", darwinLowerHalf},
-		{"8000::", "8000::", darwinUpperHalf},
+		{"0.0.0.0", "", defaultPrefix},
+		{"::", "::", defaultPrefix},
+		{"0.0.0.0", "128.0.0.0", lowerHalf},
+		{"128.0.0.0", "128.0.0.0", upperHalf},
+		{"::", "8000::", lowerHalf},
+		{"8000::", "8000::", upperHalf},
 		{"::", "0.0.0.0", 0},
 		{"::ffff:0.0.0.0", "::", 0},
 		{"128.0.0.0", "", 0},
@@ -42,23 +42,23 @@ func TestDarwinSplitDefaultIdentity(t *testing.T) {
 	router := darwinRouteKey{family: 4, index: 14, gateway: netip.MustParseAddr("10.8.0.1")}
 	alternate := darwinRouteKey{family: 4, index: 14, gateway: netip.MustParseAddr("10.8.0.2")}
 	var c darwinRouteCollector
-	c.add(tunnel, false, darwinLowerHalf)
-	c.add(tunnel, false, darwinLowerHalf)
-	c.add(tunnel, true, darwinUpperHalf)
-	c.add(v6, false, darwinUpperHalf)
-	c.add(other, false, darwinUpperHalf)
-	c.add(router, false, darwinLowerHalf)
-	c.add(alternate, false, darwinUpperHalf)
+	c.add(tunnel, false, lowerHalf)
+	c.add(tunnel, false, lowerHalf)
+	c.add(tunnel, true, upperHalf)
+	c.add(v6, false, upperHalf)
+	c.add(other, false, upperHalf)
+	c.add(router, false, lowerHalf)
+	c.add(alternate, false, upperHalf)
 	if got := c.defaults(); len(got) != 0 {
 		t.Fatalf("unrelated halves yielded defaults: %v", got)
 	}
 
-	c.add(tunnel, true, darwinDefault)
-	c.add(tunnel, false, darwinDefault)
-	c.add(tunnel, false, darwinUpperHalf)
-	c.add(v6, false, darwinLowerHalf)
-	c.add(router, false, darwinDefault)
-	c.add(alternate, false, darwinLowerHalf)
+	c.add(tunnel, true, defaultPrefix)
+	c.add(tunnel, false, defaultPrefix)
+	c.add(tunnel, false, upperHalf)
+	c.add(v6, false, lowerHalf)
+	c.add(router, false, defaultPrefix)
+	c.add(alternate, false, lowerHalf)
 	want := []Route{
 		{InterfaceIndex: 14, Family: 4, Metric: darwinRouteMetricSplit},
 		{InterfaceIndex: 14, Family: 6, Metric: darwinRouteMetricSplit},
@@ -76,10 +76,10 @@ func TestDarwinSplitPreservesUplinkChanges(t *testing.T) {
 	vpn := darwinRouteKey{family: 4, index: 14}
 	state := func(primary darwinRouteKey) State {
 		var c darwinRouteCollector
-		c.add(wifi, wifi != primary, darwinDefault)
-		c.add(wired, wired != primary, darwinDefault)
-		c.add(vpn, false, darwinUpperHalf)
-		c.add(vpn, false, darwinLowerHalf)
+		c.add(wifi, wifi != primary, defaultPrefix)
+		c.add(wired, wired != primary, defaultPrefix)
+		c.add(vpn, false, upperHalf)
+		c.add(vpn, false, lowerHalf)
 		return State{Routes: c.defaults()}
 	}
 	var observer Observer
@@ -104,12 +104,12 @@ func TestDarwinSplitPreservesUplinkChanges(t *testing.T) {
 func TestDarwinScopedHalvesStaySecondary(t *testing.T) {
 	key := darwinRouteKey{family: 4, index: 5, gateway: netip.MustParseAddr("10.0.0.1")}
 	var c darwinRouteCollector
-	c.add(key, true, darwinLowerHalf)
-	c.add(key, true, darwinUpperHalf)
+	c.add(key, true, lowerHalf)
+	c.add(key, true, upperHalf)
 	if got := c.defaults(); len(got) != 1 || got[0].Metric != darwinRouteMetricScoped {
 		t.Fatalf("scoped pair: %v", got)
 	}
-	c.add(key, false, darwinDefault)
+	c.add(key, false, defaultPrefix)
 	if got := c.defaults(); len(got) != 1 || got[0].Metric != darwinRouteMetricGlobal {
 		t.Fatalf("duplicate scoped and global routes: %v", got)
 	}

@@ -16,59 +16,36 @@ type darwinRouteKey struct {
 	gateway netip.Addr
 }
 
-type darwinCoverage uint8
-
-const (
-	darwinDefault darwinCoverage = 1 << iota
-	darwinLowerHalf
-	darwinUpperHalf
-	darwinSplit = darwinLowerHalf | darwinUpperHalf
-)
-
-var (
-	darwinIPv4HalfMask            = netip.MustParseAddr("128.0.0.0")
-	darwinIPv6HalfMask            = netip.MustParseAddr("8000::")
-	darwinLinkLocalAnycastGateway = netip.MustParseAddr("fe80::")
-)
+var darwinLinkLocalAnycastGateway = netip.MustParseAddr("fe80::")
 
 // An absent BSD mask is valid for a zero destination. A /1 must have
 // exactly the high bit set, both in its mask and in the upper half's base.
-func darwinRoutePrefix(dst, mask netip.Addr) darwinCoverage {
+func darwinRoutePrefix(dst, mask netip.Addr) routeCoverage {
 	if !dst.IsValid() || dst.Is4In6() || (mask.IsValid() && mask.BitLen() != dst.BitLen()) {
 		return 0
 	}
 	if !mask.IsValid() || mask.IsUnspecified() {
-		if dst.IsUnspecified() {
-			return darwinDefault
-		}
+		return defaultCoverage(dst, 0)
+	}
+	if mask != ipv4UpperHalf && mask != ipv6UpperHalf {
 		return 0
 	}
-	if mask != darwinIPv4HalfMask && mask != darwinIPv6HalfMask {
-		return 0
-	}
-	switch {
-	case dst.IsUnspecified():
-		return darwinLowerHalf
-	case dst == mask:
-		return darwinUpperHalf
-	default:
-		return 0
-	}
+	return defaultCoverage(dst, 1)
 }
 
 // A scoped half cannot complete a global half. Only routes sharing the
 // entire next hop can jointly establish a default, including on one NIC.
 type darwinRouteCoverage struct {
-	global, scoped darwinCoverage
+	global, scoped routeCoverage
 }
 
 func (c darwinRouteCoverage) metric() (uint32, bool) {
 	switch {
-	case c.global&darwinSplit == darwinSplit:
+	case c.global&splitDefault == splitDefault:
 		return darwinRouteMetricSplit, true
-	case c.global&darwinDefault != 0:
+	case c.global&defaultPrefix != 0:
 		return darwinRouteMetricGlobal, true
-	case c.scoped&darwinDefault != 0 || c.scoped&darwinSplit == darwinSplit:
+	case c.scoped&defaultPrefix != 0 || c.scoped&splitDefault == splitDefault:
 		return darwinRouteMetricScoped, true
 	default:
 		return 0, false
@@ -80,7 +57,7 @@ type darwinRouteCollector struct {
 	coverage map[darwinRouteKey]darwinRouteCoverage
 }
 
-func (c *darwinRouteCollector) add(key darwinRouteKey, scoped bool, prefix darwinCoverage) {
+func (c *darwinRouteCollector) add(key darwinRouteKey, scoped bool, prefix routeCoverage) {
 	if c.coverage == nil {
 		c.coverage = make(map[darwinRouteKey]darwinRouteCoverage)
 	}

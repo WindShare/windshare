@@ -150,6 +150,11 @@ func (o *Observer) Observe(state State, now time.Time) (Snapshot, bool) {
 	if o.current.state.egressView().Equivalent(state.egressView()) {
 		egress = o.current.egressGeneration
 		slog.Debug("network_egress_retained", "observation", generation, "egress_generation", egress)
+	} else if !slices.Equal(o.current.state.Routes, state.Routes) {
+		// Route preference can change without adding an address or a gateway.
+		// Log only settled transitions, without exposing local IPs.
+		slog.Debug("network_routes_changed", "observation", generation, "previous_egress_generation", o.current.egressGeneration,
+			"previous_routes", len(o.current.state.Routes), "routes", len(state.Routes))
 	}
 	o.current = Snapshot{generation: generation, egressGeneration: egress, state: state}
 	o.pendingSet = false

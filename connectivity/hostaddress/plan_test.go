@@ -74,3 +74,31 @@ func TestPlanIgnoresStandbyWhenPrimaryAddressesFillBudget(t *testing.T) {
 		t.Fatal("unused standby displaced a full primary plan")
 	}
 }
+
+func TestIPv4TunnelKeepsIndependentLANStandby(t *testing.T) {
+	lan := netip.MustParseAddr("2001:db8:10::2")
+	vpn := netip.MustParseAddr("2001:db8:2::2")
+	state := networkstate.State{
+		Addresses: []networkstate.Address{
+			{InterfaceIndex: 2, IP: netip.MustParseAddr("192.168.1.2")},
+			{InterfaceIndex: 3, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("10.8.0.2")},
+			{InterfaceIndex: 3, Class: networkstate.ClassVPN, IP: vpn},
+			{InterfaceIndex: 4, Class: networkstate.ClassUnknown, IP: lan},
+		},
+		Routes: []networkstate.Route{{InterfaceIndex: 2, Family: 4}},
+	}
+	var observer networkstate.Observer
+	check := func(wantVPNPrimary bool) {
+		t.Helper()
+		snap, _ := observer.Observe(state, time.Now())
+		plan := PlanFor(snap).SocketPlan()
+		if plan.HostOnly != lan || slices.Contains(plan.Primary, vpn) != wantVPNPrimary {
+			t.Fatalf("routes %v: plan %+v", snap.Routes(), plan)
+		}
+	}
+	check(false)
+	state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: 3, Family: 4})
+	check(false)
+	state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: 3, Family: 6})
+	check(true)
+}
