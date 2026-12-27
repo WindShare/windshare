@@ -3,15 +3,27 @@ import { RevisionCapacityBusyError, type OpenedRevision, type RevisionReader } f
 
 const MIN_CAPACITY_RETRY_MS = 100
 const MAX_CAPACITY_WAIT_MS = 60_000
+const MAX_PROBE_BACKOFF_MS = 2_000
 
-type OpenMode = 'needed' | { readonly extraLeases: number }
+interface OpenWindow {
+  readonly limit: number
+  readonly probeAfter: number
+  readonly backoffMs: number
+}
+
+interface OpenPermit {
+  readonly window: OpenWindow
+  readonly depth: number
+  readonly ahead: boolean
+}
+
 type Retry =
   | { kind: 'confirm' }
-  | { kind: 'capacity'; error: RevisionCapacityBusyError; retryAt: number }
+  | { kind: 'capacity'; error: RevisionCapacityBusyError; retryAt: number; waitForDemand: boolean }
 
 interface PendingOpen {
   readonly retry: boolean
-  readonly admit: (mode: OpenMode) => void
+  readonly admit: (permit: OpenPermit) => void
   readonly cancel: (reason: unknown) => void
 }
 
@@ -29,32 +41,32 @@ export interface RevisionQueueOptions {
 
 /**
  * Opening, prepared and writing files each cover one future or current writer.
- * A rejected lookahead rejoins as required work. Fresh speculation cannot bypass
- * it, but an already prepared file must still be able to use a free writer.
+ * The window counts through writer settlement, independently of how early a
+ * reader hands its lease to the session's asynchronous retirement queue.
  */
 export class RevisionQueue {
   readonly #writers: number
-  readonly #maxExtra: number
+  readonly #maxDepth: number
   readonly #options: RevisionQueueOptions
   readonly #pending: PendingOpen[] = []
   #covered = 0
-  #leaseClaims = 0
   #opening = 0
-  #extraLimit: number
-  #probeAfter = 0
+  #window: OpenWindow
+  #demandWake: ReturnType<typeof setTimeout> | undefined
   readonly stats = {
-    peakOpening: 0, lookaheadOpens: 0, capacityDeferrals: 0, sourceBusyDeferrals: 0,
+    peakOpening: 0, lookaheadOpens: 0, capacityDeferrals: 0, demandRefusals: 0, sourceBusyDeferrals: 0,
     unavailableDeferrals: 0, timeoutDeferrals: 0, lookaheadSuspensions: 0, lookaheadIncreases: 0,
   }
 
   constructor(writers: number, maxExtra: number, options: RevisionQueueOptions) {
     this.#writers = writers
-    this.#maxExtra = maxExtra
+    this.#maxDepth = writers + maxExtra
     // One probe avoids synchronizing a whole batch on the sender's first refusal.
-    this.#extraLimit = Math.min(1, maxExtra)
+    this.#window = { limit: Math.min(writers + 1, this.#maxDepth), probeAfter: 0, backoffMs: 0 }
     this.#options = options
     const { signal } = options
     signal.addEventListener('abort', () => {
+      clearTimeout(this.#demandWake)
       for (const pending of this.#pending.splice(0)) pending.cancel(signal.reason)
     }, { once: true })
   }
@@ -63,34 +75,39 @@ export class RevisionQueue {
     let retry: Retry | undefined
     let waitedMs = 0
     for (;;) {
-      const mode = await this.#reserve(retry !== undefined)
-      let revision: OpenedRevision | undefined
-      try {
-        if (retry?.kind === 'capacity') {
-          waitedMs += await this.#waitForCapacity(retry, MAX_CAPACITY_WAIT_MS - waitedMs)
-        }
-        try {
-          revision = await this.#open(fileId, mode)
-        } catch (error) {
-          retry = this.#retryFor(error, mode, waitedMs)
-          continue
-        }
-        this.#expandLookahead(mode)
-        return this.#reservation(revision)
-      } finally {
-        if (revision === undefined) {
-          this.#leaseClaims -= 1
-          this.#release()
-        }
+      // A refused probe incurs no wait budget until a writer needs it.
+      // A refused writer must keep charging even when the window shrinks.
+      let permit = retry?.kind === 'capacity' && !retry.waitForDemand
+        ? undefined : await this.#reserve(retry !== undefined)
+      if (retry?.kind === 'capacity' && retry.retryAt > performance.now()) {
+        if (permit) this.#release()
+        permit = undefined
+        waitedMs += await this.#waitForCapacity(retry, MAX_CAPACITY_WAIT_MS - waitedMs)
       }
+      permit ??= await this.#reserve(true)
+      let revision: OpenedRevision
+      try {
+        revision = await this.#open(fileId, permit)
+      } catch (error) {
+        try { retry = this.#retryFor(error, permit, waitedMs) }
+        finally { this.#release() }
+        continue
+      }
+      this.#expandWindow(permit)
+      return this.#reservation(revision)
     }
   }
 
   #reservation(revision: OpenedRevision): RevisionReservation {
-    return { revision, releaseDemand: this.#release, retire: () => this.#retire(revision) }
+    return {
+      revision, releaseDemand: this.#release,
+      retire: async () => {
+        try { await revision.release() } catch { /* Committed bytes are independent of remote cleanup. */ }
+      },
+    }
   }
 
-  #reserve(retry: boolean): Promise<OpenMode> {
+  #reserve(retry: boolean): Promise<OpenPermit> {
     this.#options.signal.throwIfAborted()
     return new Promise((admit, cancel) => {
       this.#pending.push({ retry, admit, cancel })
@@ -103,52 +120,53 @@ export class RevisionQueue {
     this.#dispatch()
   }
 
-  async #retire(revision: OpenedRevision): Promise<void> {
-    try { await revision.release() } catch { /* Committed bytes are independent of remote cleanup. */ }
-    this.#leaseClaims -= 1
-    this.#dispatch()
-  }
-
   #dispatch(): void {
     if (this.#options.signal.aborted) return
-    while (this.#pending.length > 0) {
+    clearTimeout(this.#demandWake)
+    while (this.#pending.length > 0 && this.#covered < this.#window.limit) {
       const ahead = this.#covered >= this.#writers
       const next = this.#pending[0]!
-      // A closing writer still covers demand but its lease can already be
-      // reused, even when the sender cannot afford an extra open.
-      if (ahead && (next.retry || this.#leaseClaims >= this.#writers + this.#extraLimit)) return
+      if (ahead && next.retry) return
       this.#pending.shift()
       this.#covered += 1
-      this.#leaseClaims += 1
-      next.admit(ahead ? { extraLeases: Math.max(0, this.#leaseClaims - this.#writers) } : 'needed')
+      next.admit({ window: this.#window, depth: this.#covered, ahead })
+    }
+    if (this.#pending.length > 0 && this.#covered < this.#writers && this.#window.probeAfter > 0) {
+      // Demand itself was refused. Long-running writers might otherwise
+      // leave the queue with no completion to trigger the next probe.
+      const delay = Math.max(0, Math.ceil(this.#window.probeAfter - performance.now()))
+      this.#demandWake = setTimeout(() => {
+        this.#window = { ...this.#window, limit: this.#covered + 1, probeAfter: 0 }
+        this.#dispatch()
+      }, delay)
     }
   }
 
-  async #open(fileId: Uint8Array, mode: OpenMode): Promise<OpenedRevision> {
+  async #open(fileId: Uint8Array, permit: OpenPermit): Promise<OpenedRevision> {
     const { signal, reader } = this.#options
     signal.throwIfAborted()
     this.#opening += 1
     this.stats.peakOpening = Math.max(this.stats.peakOpening, this.#opening)
-    if (mode !== 'needed') this.stats.lookaheadOpens += 1
+    if (permit.ahead) this.stats.lookaheadOpens += 1
     try { return await reader.open(fileId, signal) }
     finally { this.#opening -= 1 }
   }
 
-  #retryFor(error: unknown, mode: OpenMode, waitedMs: number): Retry {
+  #retryFor(error: unknown, permit: OpenPermit, waitedMs: number): Retry {
     if (error instanceof RevisionCapacityBusyError) {
       const delay = Math.max(MIN_CAPACITY_RETRY_MS, error.retryAfterMilliseconds)
-      const retryAt = performance.now() + delay
-      if (this.#extraLimit > 0) this.stats.lookaheadSuspensions += 1
-      this.#extraLimit = 0
-      this.#probeAfter = Math.max(this.#probeAfter, retryAt)
+      const now = performance.now()
+      const retryAt = now + delay
+      this.#reduceWindow(permit, now, delay)
+      if (permit.ahead) this.stats.capacityDeferrals += 1
+      else this.stats.demandRefusals += 1
       if (waitedMs >= MAX_CAPACITY_WAIT_MS) throw error
-      if (mode !== 'needed') this.stats.capacityDeferrals += 1
-      return { kind: 'capacity', error, retryAt }
+      return { kind: 'capacity', error, retryAt, waitForDemand: permit.ahead }
     }
 
     // Only an early observation is provisional. A second refusal at actual
     // demand follows the normal file policy, including preserving checkpoints.
-    if (mode === 'needed') throw error
+    if (!permit.ahead) throw error
     if (isSourceBusyError(error)) this.stats.sourceBusyDeferrals += 1
     else if (isRemoteRevisionUnavailableError(error)) this.stats.unavailableDeferrals += 1
     else if (error instanceof DOMException && error.name === 'TimeoutError') this.stats.timeoutDeferrals += 1
@@ -156,13 +174,31 @@ export class RevisionQueue {
     return { kind: 'confirm' }
   }
 
-  #expandLookahead(mode: OpenMode): void {
-    // Several opens at the same concurrency only prove that level once.
-    // A replacement during commit alone cannot justify further expansion.
-    if (this.#extraLimit >= this.#maxExtra || performance.now() < this.#probeAfter) return
-    if (this.#extraLimit > 0 && (mode === 'needed' || mode.extraLeases !== this.#extraLimit)) return
-    this.#extraLimit += 1
-    this.stats.lookaheadIncreases += 1
+  #reduceWindow(permit: OpenPermit, now: number, delay: number): void {
+    const { limit, probeAfter, backoffMs } = this.#window
+    if (limit > this.#writers) this.stats.lookaheadSuspensions += 1
+    // A wave of concurrent refusals is one congestion signal. Only a refusal
+    // at actual writer demand justifies reducing ordinary parallelism.
+    const demand = Math.min(permit.window.limit, this.#writers)
+    const nextLimit = permit.ahead ? this.#writers : Math.max(1, Math.floor(demand / 2))
+    const backoff = now < probeAfter ? backoffMs : Math.min(MAX_PROBE_BACKOFF_MS, backoffMs * 2)
+    const wait = Math.max(delay, backoff)
+    this.#window = { limit: Math.min(limit, nextLimit), probeAfter: Math.max(probeAfter, now + wait), backoffMs: wait }
+  }
+
+  #expandWindow(permit: OpenPermit): void {
+    const { limit, probeAfter, backoffMs } = this.#window
+    // Late successes from before a refusal cannot reopen the window.
+    if (permit.window !== this.#window || permit.depth !== limit) return
+    if (performance.now() < probeAfter) return
+    if (limit === this.#maxDepth) {
+      // Reaching the ceiling is only a proposal until that probe succeeds.
+      if (backoffMs > 0) this.#window = { limit, probeAfter: 0, backoffMs: 0 }
+      return
+    }
+    const next = limit + 1
+    this.#window = { limit: next, probeAfter: 0, backoffMs }
+    if (next > this.#writers) this.stats.lookaheadIncreases += 1
     this.#dispatch()
   }
 

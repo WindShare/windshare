@@ -147,6 +147,7 @@ export class ReceiveSessionRunner {
           peak_opening: stats.peakOpening, peak_writers: stats.peakWriters,
           window_waits: stats.windowWaits, writer_waits: stats.writerWaits,
           lookahead_opens: stats.lookaheadOpens, capacity_deferrals: stats.capacityDeferrals,
+          demand_refusals: stats.demandRefusals,
           lookahead_suspensions: stats.lookaheadSuspensions, lookahead_increases: stats.lookaheadIncreases,
           source_busy_deferrals: stats.sourceBusyDeferrals, unavailable_deferrals: stats.unavailableDeferrals,
           timeout_deferrals: stats.timeoutDeferrals, checkpoint_continuations: stats.checkpointContinuations,

@@ -208,8 +208,9 @@ Folder and browser-workspace downloads use four writers and a four-file revision
 Single-block files leave the window on writer admission, streams after lease handoff.
 Only writers fetch content. Streams keep their place while retries save new bytes.
 Early locks, unverifiable revisions and open timeouts are checked once at writer demand.
-The sender gets one extra lease request initially. Successful probes grow that limit
-one slot at a time. A refusal suspends extra leases until after Retry-After.
+Start one file ahead and grow on successful probes. A capacity refusal suspends
+prefetch, including during commit. Only refusals at writer demand reduce ordinary
+parallelism. Repeated pressure spaces out probes without extending file retries.
 The `file_pipeline` trace reports concurrency, waits and recovery.
 Direct folder saving uses per-task Web Locks and IndexedDB checkpoints.
 Compare runs across the same completion boundary: handing a
