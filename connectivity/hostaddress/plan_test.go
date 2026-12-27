@@ -77,17 +77,28 @@ func TestPlanIgnoresStandbyWhenPrimaryAddressesFillBudget(t *testing.T) {
 
 func TestPlanDistinguishesPrimaryRankFromInterfaceMembership(t *testing.T) {
 	ip := netip.MustParseAddr("192.168.1.2")
-	a, b := Candidate{IP: ip, InterfaceIndex: 1}, Candidate{IP: ip, InterfaceIndex: 2}
-	plan := func(candidates ...Candidate) Plan {
-		return Plan{Selection: Selection{Primary: candidates}}
+	// Independent policy lookups allow the shared IP to change rank without
+	// changing either interface's forwarding or mapping evidence.
+	plan := func(interfaces ...int) Plan {
+		var state networkstate.State
+		for rank, index := range interfaces {
+			state.Addresses = append(state.Addresses, networkstate.Address{IP: ip, InterfaceIndex: index})
+			state.Routes = append(state.Routes, networkstate.Route{
+				Family: 4, InterfaceIndex: index, Source: netip.PrefixFrom(ip, ip.BitLen()),
+				Origin: networkstate.RoutePolicyUDP, Metric: uint32(rank),
+			})
+		}
+		var observer networkstate.Observer
+		snapshot, _ := observer.Observe(state, time.Unix(100, 0))
+		return PlanFor(snapshot)
 	}
-	previous := plan(a, b)
-	reordered := plan(b, a)
-	if reordered.Equivalent(previous) || !reordered.TransitionFrom(previous).PreservesPrimary(ip) {
+	previous := plan(1, 2)
+	reordered := plan(2, 1)
+	if tr := reordered.TransitionFrom(previous); reordered.Equivalent(previous) || !tr.SameAdmission || !tr.PreservesPrimary(ip) {
 		t.Fatal("new allocation should change order without losing the existing bindings")
 	}
-	for _, next := range []Plan{plan(a), plan(a, a), plan(b, Candidate{IP: ip, InterfaceIndex: 3})} {
-		if next.TransitionFrom(previous).PreservesPrimary(ip) {
+	for _, next := range []Plan{plan(1), plan(1, 1), plan(2, 3)} {
+		if tr := next.TransitionFrom(previous); tr.SameAdmission || tr.PreservesPrimary(ip) {
 			t.Fatalf("matching socket IP hid a change of interface: %v", next.Primary)
 		}
 	}

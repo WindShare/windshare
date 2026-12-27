@@ -188,6 +188,20 @@ type Observer struct {
 	pendingSet   bool
 }
 
+func (o *Observer) continuesPendingChange(state State) bool {
+	if o.pending.Equivalent(state) {
+		return true
+	}
+	// A new network can settle while its backup routes trade places.
+	// On the current network the ranking itself must settle before publication.
+	if !o.pending.SameNetwork(state) || o.current.state.SameNetwork(state) {
+		return false
+	}
+	slog.Debug("network_debounce_retained", "observation", o.current.generation,
+		"pending_since", o.pendingSince, "reason", "stable_network_target")
+	return true
+}
+
 func (o *Observer) Observe(state State, now time.Time) (Snapshot, bool) {
 	state = normalize(state, now)
 	if o.current.generation == 0 {
@@ -198,7 +212,7 @@ func (o *Observer) Observe(state State, now time.Time) (Snapshot, bool) {
 		o.pendingSet = false
 		return o.current, false
 	}
-	if !o.pendingSet || !o.pending.Equivalent(state) {
+	if !o.pendingSet || !o.continuesPendingChange(state) {
 		o.pending = state
 		o.pendingSince = now
 		o.pendingSet = true

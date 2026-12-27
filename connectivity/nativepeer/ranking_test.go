@@ -1,6 +1,8 @@
 package nativepeer
 
 import (
+	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -9,6 +11,7 @@ import (
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/reachability/gateway"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
 // UDP prefers the first tunnel and TCP the second. Changing the best UDP
@@ -57,6 +60,71 @@ func TestBackupDefaultsRefreshQueuedBindsWithoutReplacingLiveSockets(t *testing.
 		}
 	}
 	checkPrimaryReorder(t, state(20), state(40), []netip.Addr{lan, first, second}, []netip.Addr{lan, second, first})
+}
+
+func TestBindingOutlivesCandidateBudgetUntilSourceLoss(t *testing.T) {
+	h := newHarness(t)
+	n := h.native
+	defer n.Close(t.Context())
+	cfg := testSocketConfig(0)
+	listen := cfg.ListenPacket
+	cfg.ListenPacket = func(network, address string) (net.PacketConn, error) {
+		if network == "udp4" {
+			return nil, errors.New("IPv4 unavailable")
+		}
+		return listen(network, address)
+	}
+	n.config.Sockets = socketauthority.New(cfg)
+	h.monitor.observer.Debounce = networkstate.DefaultDebounce
+	state := &h.monitor.state
+	state.Routes = []networkstate.Route{{Family: 4, InterfaceIndex: 1, Gateway: netip.MustParseAddr("192.0.2.254")}}
+	// Two backup tunnels compete for the final slot. The IPv4 gateway
+	// matters to new admissions, but this provider could only bind IPv6.
+	add := func(class string, cost uint32) netip.Addr {
+		index := len(state.Addresses) + 1
+		ip := netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: byte(index)})
+		state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: index, IP: ip, Class: class})
+		state.Routes = append(state.Routes, networkstate.Route{Family: 6, InterfaceIndex: index, Metric: cost})
+		return ip
+	}
+	first, second := add(networkstate.ClassVPN, 20), add(networkstate.ClassVPN, 30)
+	for len(state.Addresses) <= socketauthority.MaxAddressesPerPath {
+		add(networkstate.ClassEthernet, 10)
+	}
+	req := request(1)
+	h.startProvider(t, req)
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	lease := h.requests[0].SocketLease
+	claim := lease.ActiveClaim()
+	if got := lease.PrimaryAddresses(); claim == nil || !slices.Contains(got, first) || slices.Contains(got, second) {
+		t.Fatalf("unexpected initial bindings: %v", got)
+	}
+
+	poll := func() {
+		h.now = h.now.Add(networkstate.DefaultPollInterval)
+		n.Maintain(t.Context())
+	}
+	state.Routes[0].Gateway = netip.MustParseAddr("192.0.2.253")
+	poll()
+	state.Routes[1].Metric = 40
+	poll()
+	if lease.ActiveClaim() != claim {
+		t.Fatal("lower rank evicted a healthy provider")
+	}
+	other := attemptFor(2)
+	h.startProvider(t, other)
+	n.SetAdmitted(other.ProtocolSessionID, other.Binding, true)
+	fresh := h.requests[1].SocketLease
+	if got := fresh.PrimaryAddresses(); len(got) != socketauthority.MaxAddressesPerPath-1 ||
+		slices.Contains(got, first) || !slices.Contains(got, second) {
+		t.Fatalf("new allocation missed the settled order: %v", got)
+	}
+	state.Addresses[1].Deprecated = true
+	poll()
+	poll()
+	if lease.ActiveClaim() != nil || fresh.ActiveClaim() == nil {
+		t.Fatal("source loss must retire only the older allocation that still uses it")
+	}
 }
 
 func checkPrimaryReorder(t *testing.T, before, after networkstate.State, initial, reordered []netip.Addr) {

@@ -25,7 +25,7 @@ type BindingValidator interface {
 	PreservesHostOnly(netip.Addr) bool
 }
 
-func (entry *pathSockets) preservedBy(change BindingValidator) bool {
+func (entry *pathSockets) preservedBy(change BindingValidator, validPrimary map[netip.Addr]bool) bool {
 	for i := range entry.bindings {
 		b := &entry.bindings[i]
 		// TCP and mapping work can only be attached to a successful UDP bind.
@@ -36,7 +36,14 @@ func (entry *pathSockets) preservedBy(change BindingValidator) bool {
 			if !change.PreservesHostOnly(b.source) {
 				return false
 			}
-		} else if !change.PreservesPrimary(b.source) {
+			continue
+		}
+		valid, checked := validPrimary[b.source]
+		if !checked {
+			valid = change.PreservesPrimary(b.source)
+			validPrimary[b.source] = valid
+		}
+		if !valid {
 			return false
 		}
 	}
@@ -48,11 +55,14 @@ func (entry *pathSockets) preservedBy(change BindingValidator) bool {
 func (a *Authority) RetireInvalid(change BindingValidator) (retired, retained int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// Receivers can share a source across generations. Resolve its routes
+	// only once per transition and only if a socket actually bound it.
+	validPrimary := make(map[netip.Addr]bool)
 	for entry := range a.entries {
 		if entry.closing != nil || entry.retired || entry.key.generation <= a.retiredThrough {
 			continue
 		}
-		if entry.preservedBy(change) {
+		if entry.preservedBy(change, validPrimary) {
 			retained++
 		} else {
 			entry.retired = true
