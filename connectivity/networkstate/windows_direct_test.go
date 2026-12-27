@@ -189,3 +189,64 @@ func TestSplitGatewaysAllowPublicICEWithoutMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestAdmittedIPv6PathOutlivesPublicDiscovery(t *testing.T) {
+	ordinary, split, lowerOnly, localOnly := networkstate.WindowsIPv6Withdrawal()
+	const neighbor = "2001:db8:2::10"
+	for _, tc := range []struct {
+		name, peer          string
+		before, after, lost networkstate.State
+	}{
+		{"LAN loses default", neighbor, ordinary, localOnly, networkstate.State{}},
+		{"LAN loses split coverage", neighbor, split, lowerOnly, networkstate.State{}},
+		{"LAN loses both halves", neighbor, split, localOnly, networkstate.State{}},
+		{"remote keeps its half until withdrawal", "2001:db8:99::10", split, lowerOnly, localOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDirectFixture(t, tc.before)
+			claim, ports := f.lease.ActiveClaim(), f.lease.Endpoints()
+			if claim == nil || len(ports) != 1 || f.lease.HostOnly().IsValid() {
+				t.Fatal("expected one routed IPv6 socket")
+			}
+			f.selectPeer(tc.peer)
+			after := f.settle(t, tc.after)
+			if plan := hostaddress.PlanFor(after); len(plan.Primary) != 0 || plan.HostOnly.IP != ports[0].Addr() {
+				t.Fatalf("fresh connections must use the LAN standby: %+v", plan.Selection)
+			}
+			if f.lease.ActiveClaim() != claim || !slices.Equal(f.lease.Endpoints(), ports) {
+				t.Fatal("loss of public discovery interrupted a confirmed path")
+			}
+			// A second standby changes the host observation, but adds no exit
+			// and must not reallocate a path already limited to its owner.
+			generation := f.native.NetworkGeneration()
+			spare := tc.after
+			spare.Addresses = append(slices.Clone(spare.Addresses), networkstate.Address{
+				IP: netip.MustParseAddr("2001:db8:3::1"), InterfaceIndex: 3,
+			})
+			f.settle(t, spare)
+			if f.native.NetworkGeneration() != generation || f.lease.ActiveClaim() != claim {
+				t.Fatal("unrelated standby disrupted a retained path or its admission plan")
+			}
+			select {
+			case change := <-f.changes:
+				t.Fatalf("unexpected recovery: %+v", change)
+			default:
+			}
+
+			// The original primary is now absent from both public plans. Its
+			// actual source and selected destination still need revalidation.
+			f.settle(t, tc.lost)
+			if !f.lease.Retired() {
+				t.Fatal("the selected path outlived its source or route")
+			}
+			select {
+			case change := <-f.changes:
+				if !change.ReplacesNetwork() {
+					t.Fatal(change)
+				}
+			default:
+				t.Fatal("missing recovery for the lost path")
+			}
+		})
+	}
+}

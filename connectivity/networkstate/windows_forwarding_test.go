@@ -155,3 +155,15 @@ func WindowsSplitGateways(ip string) State {
 	}, map[windowsAdapterMetricKey]uint32{{2, 6}: 0})
 	return table.windowsState([]Address{address(ip, 2)}, strongHost)
 }
+
+func WindowsIPv6Withdrawal() (ordinary, split, lowerOnly, localOnly State) {
+	local := address("2001:db8:2::1", 2)
+	local.OnLinkPrefix = netip.MustParsePrefix("2001:db8:2::/64")
+	state := func(rows ...windowsForwardRow) State {
+		table := windowsTable(rows, map[windowsAdapterMetricKey]uint32{{2, 6}: 0})
+		return table.windowsState([]Address{local}, strongHost)
+	}
+	lower := windowsRow(2, "::/1", "fe80::2", 20)
+	upper := windowsRow(2, "8000::/1", "fe80::3", 30)
+	return state(windowsRow(2, "::/0", "fe80::1", 10)), state(lower, upper), state(lower), state()
+}

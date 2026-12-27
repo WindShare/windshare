@@ -121,11 +121,13 @@ func (a *Authority) ReconcileBindings(change BindingValidator, selected Preserve
 			result.Retired++
 			continue
 		}
-		// A path may survive a change that invalidates the allocation for
-		// general use. Only the current owner can finish on that source.
+		// Only the current owner can finish on a path-specific proof.
+		// Revalidating it must not advance the admission plan again.
 		if i := slices.IndexFunc(invalid, func(i int) bool { return entry.bindings[i].source == source }); i >= 0 {
-			entry.owner.retireOnRelease = true
-			result.Restricted++
+			if !entry.owner.retireOnRelease {
+				entry.owner.retireOnRelease = true
+				result.Restricted++
+			}
 			invalid = slices.Delete(invalid, i, i+1)
 		}
 		result.Retained++

@@ -186,16 +186,29 @@ func (a State) SameGatewayInputs(b State) bool {
 		(slices.Equal(a.Routes, b.Routes) || maps.Equal(a.bindings(), b.bindings()))
 }
 
+func (s State) sourceAddresses(ip netip.Addr) []Address {
+	var addresses []Address
+	for _, a := range s.Addresses {
+		if a.IP == ip {
+			addresses = append(addresses, a)
+		}
+	}
+	return addresses
+}
+
+// SameAttachment checks every adapter that could own a bind to this IP.
+// A host-only socket has no dependency on a gateway discovery address.
+func (a State) SameAttachment(b State, ip netip.Addr) bool {
+	before := a.sourceAddresses(ip)
+	return a.ResumeSequence == b.ResumeSequence && len(before) != 0 &&
+		slices.EqualFunc(before, b.sourceAddresses(ip), Address.Equivalent)
+}
+
 // A tunnel on a different interface can still win either destination half.
 // Keep all competing routes when narrowing the source set.
 func (s State) forSource(ip netip.Addr) State {
 	view := s
-	view.Addresses = nil
-	for _, a := range s.Addresses {
-		if a.IP == ip {
-			view.Addresses = append(view.Addresses, a)
-		}
-	}
+	view.Addresses = s.sourceAddresses(ip)
 	// IPv6 gateway discovery uses a link-local source on the same adapter.
 	if ip.Is6() {
 		sources := view.Addresses

@@ -14,43 +14,32 @@ type Plan struct {
 	bindingEvidence
 }
 
-// Older providers can still depend on sources outside the admission limit.
+// A selected path can outlive a source's eligibility for public discovery.
+// Both views include sources outside the admission limit of a fresh plan.
 type bindingEvidence struct {
+	observed       networkstate.State
 	primarySources networkstate.State
-	localIPv6      map[netip.Addr][]networkstate.Address
 }
 
 func PlanFor(snapshot networkstate.Snapshot) Plan {
 	facts := snapshot.State()
 	selection, routes := selectCandidates(facts.Addresses, facts.CandidateRoutes())
-	plan := Plan{Selection: selection}
-	// A host-only socket still depends on the same adapters after its IP
-	// gains a public exit. Socket admission can collapse duplicate IPs.
-	for _, a := range facts.Addresses {
-		if !networkstate.IsGlobalIPv6(a.IP) {
-			continue
-		}
-		if plan.localIPv6 == nil {
-			plan.localIPv6 = make(map[netip.Addr][]networkstate.Address)
-		}
-		plan.localIPv6[a.IP] = append(plan.localIPv6[a.IP], a)
-	}
+	evidence := bindingEvidence{observed: facts, primarySources: facts}
 	// Non-ICE addresses such as link-local IPv6 can supply gateway discovery.
-	facts.Addresses = slices.DeleteFunc(facts.Addresses, func(a networkstate.Address) bool {
+	hostOnly := func(a networkstate.Address) bool {
 		return routes.hostOnly(Candidate{IP: a.IP, InterfaceIndex: a.InterfaceIndex})
-	})
-	plan.primarySources = facts
-	return plan
-}
-
-func (p bindingEvidence) sameLocalIPv6(other bindingEvidence, ip netip.Addr) bool {
-	return slices.EqualFunc(p.localIPv6[ip], other.localIPv6[ip], networkstate.Address.Equivalent)
+	}
+	if slices.ContainsFunc(facts.Addresses, hostOnly) {
+		evidence.primarySources.Addresses = slices.DeleteFunc(slices.Clone(facts.Addresses), hostOnly)
+	}
+	return Plan{Selection: selection, bindingEvidence: evidence}
 }
 
 // Equivalent compares the choice and evidence for a fresh allocation.
 func (p Plan) Equivalent(other Plan) bool {
 	return p.HostOnly == other.HostOnly && slices.Equal(p.Primary, other.Primary) &&
-		p.primarySources.SameNetwork(other.primarySources) && p.sameLocalIPv6(other.bindingEvidence, p.HostOnly.IP)
+		p.primarySources.SameNetwork(other.primarySources) &&
+		(!p.HostOnly.IP.IsValid() || p.observed.SameAttachment(other.observed, p.HostOnly.IP))
 }
 
 // Ranking can change even when every binding is still valid. Compare the
@@ -101,6 +90,11 @@ func (t Transition) SamePrimaryBindings() bool {
 }
 
 func (t Transition) PreservesPrimary(ip netip.Addr) bool {
+	// A former primary can survive solely for its selected peer. Two public
+	// plans that both omit it cannot establish that its socket is reusable.
+	if !slices.ContainsFunc(t.next.primarySources.Addresses, func(a networkstate.Address) bool { return a.IP == ip }) {
+		return false
+	}
 	// Admission may change even when all adapters, grants and exits survive.
 	// The socket owner supplies the actual source, including older generations.
 	return t.SamePrimaryBindings() ||
@@ -108,7 +102,7 @@ func (t Transition) PreservesPrimary(ip netip.Addr) bool {
 }
 
 func (t Transition) ComparePath(path networkstate.BoundPath) networkstate.PathContinuity {
-	return t.previous.primarySources.ComparePath(t.next.primarySources, path)
+	return t.previous.observed.ComparePath(t.next.observed, path)
 }
 
 func (t Transition) PreservesSourceGateways(ip netip.Addr) bool {
@@ -142,6 +136,5 @@ func (t Transition) GainsPrimaryExit(ip netip.Addr) bool {
 }
 
 func (t Transition) PreservesHostOnly(ip netip.Addr) bool {
-	return t.previous.primarySources.ResumeSequence == t.next.primarySources.ResumeSequence &&
-		len(t.previous.localIPv6[ip]) != 0 && t.previous.sameLocalIPv6(t.next, ip)
+	return networkstate.IsGlobalIPv6(ip) && t.previous.observed.SameAttachment(t.next.observed, ip)
 }
