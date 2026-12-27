@@ -388,14 +388,18 @@ function requireSample(sample: Sample | undefined, exactSize: bigint): asserts s
   if (sample === undefined || !Number.isSafeInteger(sample.offset) || !Number.isSafeInteger(sample.size) ||
       sample.offset < 0 || sample.size <= 0 || sample.size > VIDEO_SAMPLE_BYTES ||
       BigInt(sample.offset) + BigInt(sample.size) > exactSize ||
-      !Number.isSafeInteger(sample.cts) || sample.cts < 0 ||
+      !Number.isSafeInteger(sample.cts) ||
       !Number.isSafeInteger(sample.dts) || sample.dts < 0 ||
-      !Number.isSafeInteger(sample.duration) || sample.duration <= 0 ||
+      !Number.isSafeInteger(sample.duration) || sample.duration < 0 ||
       !Number.isSafeInteger(sample.timescale) || sample.timescale <= 0) {
     throw new VideoPreviewError('MP4 sample geometry exceeds the preview limits')
   }
+  // ISO/IEC 14496-12 ctts v1 uses signed composition offsets, so leading
+  // B-frames in open-GOP / negative_cts_offsets tracks can have cts < 0, and
+  // stts allows zero-duration deltas (e.g. a trailing stream-copied sample).
+  const maximumTicks = BigInt(VIDEO_MAXIMUM_SECONDS) * BigInt(sample.timescale)
   const sampleEnd = BigInt(sample.cts) + BigInt(sample.duration)
-  if (sampleEnd > BigInt(VIDEO_MAXIMUM_SECONDS) * BigInt(sample.timescale)) {
+  if (BigInt(sample.cts) < -maximumTicks || sampleEnd > maximumTicks) {
     throw new VideoPreviewError('MP4 sample timing exceeds the preview limits')
   }
 }
