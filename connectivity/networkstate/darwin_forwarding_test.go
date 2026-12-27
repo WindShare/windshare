@@ -66,18 +66,18 @@ func TestDarwinBoundScopeAndSpecificity(t *testing.T) {
 	base := sample()
 	routes.add(b, false, lowerHalf)
 	global := sample()
-	if base.ComparePath(global, lower) != PathChanged || base.ComparePath(global, upper) != PathPreserved {
+	if compareObservedPath(base, global, lower) != PathChanged || compareObservedPath(base, global, upper) != PathPreserved {
 		t.Fatal("a scoped default obscured a more specific global route on the same link")
 	}
 	routes.add(c, true, lowerHalf)
 	scoped := sample()
-	if global.ComparePath(scoped, lower) != PathChanged || global.ComparePath(scoped, upper) != PathPreserved ||
+	if compareObservedPath(global, scoped, lower) != PathChanged || compareObservedPath(global, scoped, upper) != PathPreserved ||
 		!slices.Equal(global.unboundForwarding(), scoped.unboundForwarding()) {
 		t.Fatal("an interface-specific /1 must only override the matching bound half")
 	}
 	routes.add(b, true, lowerHalf)
 	tied := sample()
-	if scoped.ComparePath(tied, lower) != PathUnconfirmed || scoped.ComparePath(tied, upper) != PathPreserved {
+	if compareObservedPath(scoped, tied, lower) != PathUnconfirmed || compareObservedPath(scoped, tied, upper) != PathPreserved {
 		t.Fatal("an ambiguous next hop must not certify a path or affect the other half")
 	}
 }

@@ -16,9 +16,13 @@ import (
 	"github.com/windshare/windshare/internal/testloopback"
 )
 
-type routeSource struct{ state networkstate.State }
+type routeSource struct {
+	state  networkstate.State
+	lookup networkstate.PathLookup
+}
 
 func (s *routeSource) Snapshot(context.Context) (networkstate.State, error) { return s.state, nil }
+func (s *routeSource) PathLookup() networkstate.PathLookup                  { return s.lookup }
 
 type directFixture struct {
 	source  *routeSource
@@ -38,7 +42,11 @@ func newDirectFixture(t *testing.T, state networkstate.State) *directFixture {
 
 func newDirectWithListener(t *testing.T, state networkstate.State, listen socketauthority.ListenPacket) *directFixture {
 	t.Helper()
-	source := &routeSource{state: state}
+	return newDirectFromSource(t, &routeSource{state: state}, listen)
+}
+
+func newDirectFromSource(t *testing.T, source *routeSource, listen socketauthority.ListenPacket) *directFixture {
+	t.Helper()
 	monitor := networkstate.NewMonitor(source, networkstate.DefaultDebounce)
 	f := &directFixture{source: source, monitor: monitor, closed: make(chan struct{})}
 	n, err := nativepeer.New(nativepeer.Config{

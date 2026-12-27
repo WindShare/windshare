@@ -274,6 +274,88 @@ func TestSelectedPairSwitchDuringMappingGrace(t *testing.T) {
 	}
 }
 
+func TestSelectedNeighborRouteControlsGatewayDemand(t *testing.T) {
+	h, _, m := startMappedSocket(t, "udp")
+	n, cfg, req := h.native, h.requests[0], request(1)
+	peer := pionpeer.PairFacts{
+		Protocol: "udp", LocalAddress: m.Local.Addr().String(), LocalPort: m.Local.Port(),
+		RemoteAddress: "192.0.2.3", RemotePort: 5678,
+	}
+	router := netip.MustParseAddr("192.0.2.254")
+	n.pathLookup = func(networkstate.BoundPath) (int, netip.Addr, error) {
+		return 1, router, nil
+	}
+	cfg.Observe(pionpeer.Event{Pair: &peer})
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	if len(n.config.Reachability.Facts()) == 0 {
+		t.Fatal("an in-prefix host route still needs its router lease")
+	}
+	router = netip.Addr{}
+	cfg.Observe(pionpeer.Event{Pair: &peer})
+	if len(n.config.Reachability.Facts()) != 0 {
+		t.Fatal("an on-link selection retained the previous router lease")
+	}
+}
+
+func TestDelayedRouteLookupCannotReplaceReselectedPair(t *testing.T) {
+	h, _, m := startMappedSocket(t, "udp")
+	n, cfg, req := h.native, h.requests[0], request(1)
+	peer := pionpeer.PairFacts{
+		Protocol: "udp", LocalAddress: m.Local.Addr().String(), LocalPort: m.Local.Port(),
+		RemoteAddress: "192.0.2.3", RemotePort: 5678,
+	}
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	var calls int
+	n.pathLookup = func(networkstate.BoundPath) (int, netip.Addr, error) {
+		calls++
+		if calls == 1 {
+			// Even the same socket and remote IP can acquire a new selection.
+			cfg.Observe(pionpeer.Event{Pair: &peer})
+			return 1, netip.Addr{}, nil
+		}
+		return 1, netip.MustParseAddr("192.0.2.254"), nil
+	}
+	cfg.Observe(pionpeer.Event{Pair: &peer})
+	if calls != 2 || len(n.config.Reachability.Facts()) == 0 {
+		t.Fatal("late on-link evidence released the new selection's mapping")
+	}
+}
+
+func TestDelayedRouteRecheckCannotUndoNewerObservation(t *testing.T) {
+	h := newHarness(t)
+	n, state := h.native, &h.monitor.state
+	state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("192.0.2.0/24")
+	original := netip.MustParseAddr("192.0.2.254")
+	redirect := netip.MustParseAddr("192.0.2.253")
+	state.Routes = []networkstate.Route{{InterfaceIndex: 1, Family: 4, Gateway: original}}
+	var calls int
+	n.pathLookup = func(networkstate.BoundPath) (int, netip.Addr, error) {
+		calls++
+		if calls == 2 {
+			// A newer poll restores the old route before the redirect lookup
+			// completes. Its generation must win even if no sockets changed.
+			state.Routes[0].Gateway = original
+			n.Maintain(t.Context())
+			return 1, redirect, nil
+		}
+		return 1, netip.Addr{}, nil
+	}
+	req := request(1)
+	h.startProvider(t, req)
+	cfg := h.requests[0]
+	local := cfg.SocketLease.Endpoints()[0]
+	cfg.Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{
+		Protocol: "udp", LocalAddress: local.Addr().String(), LocalPort: local.Port(),
+		RemoteAddress: "192.0.2.3", RemotePort: 5678,
+	}})
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	state.Routes[0].Gateway = redirect
+	n.Maintain(t.Context())
+	if calls != 2 || cfg.SocketLease.Retired() || n.NetworkGeneration() != 1 {
+		t.Fatal("a superseded destination lookup retired the healthy LAN path")
+	}
+}
+
 func TestSelectedMappedPathRequiresOriginalGateway(t *testing.T) {
 	h := newHarness(t)
 	n, state := h.native, &h.monitor.state

@@ -1,6 +1,7 @@
 package networkstate
 
 import (
+	"log/slog"
 	"net/netip"
 	"slices"
 )
@@ -11,11 +12,45 @@ type BoundPath struct {
 	Source, Destination netip.Addr
 }
 
-// OnLink requires a unique attachment and a connected prefix. Neither a
-// private address nor an ICE host candidate rules out a routed connection.
-func (s State) OnLink(path BoundPath) bool {
+// PathLookup samples the system's forwarding decision for a source-bound
+// socket. An invalid gateway denotes a directly attached destination.
+type PathLookup func(BoundPath) (interfaceIndex int, gateway netip.Addr, err error)
+
+// A route sampled at ICE selection cannot be reconstructed by looking up
+// the old peer after the network has already changed.
+type PathObservation struct {
+	path   BoundPath
+	hop    routeHop
+	onLink bool
+}
+
+func (o PathObservation) OnLink() bool { return o.onLink }
+func (o PathObservation) Known() bool  { return o.hop.index != 0 }
+
+func (s State) ObservePath(path BoundPath, lookup PathLookup) PathObservation {
+	o := PathObservation{path: path}
 	local, ok := s.boundSource(path)
-	return ok && local.reachesOnLink(path.Destination)
+	if !ok {
+		return o
+	}
+	inside := local.sharesPrefix(path.Destination)
+	switch {
+	case lookup != nil:
+		index, gateway, err := lookup(path)
+		if err != nil || index <= 0 {
+			slog.Debug("direct_route_unconfirmed", "interface_index", local.InterfaceIndex, "ipv6", path.Source.Is6(), "error", err)
+			return o
+		}
+		o.hop = routeHop{index, gateway}
+	case inside:
+		// Sources without destination lookups supply only connected prefixes
+		// and default routes. Never fall back to a prefix after a failed lookup.
+		o.hop = routeHop{index: local.InterfaceIndex}
+	default:
+		o.hop = s.forSource(path.Source).boundHop(path)
+	}
+	o.onLink = inside && o.hop.index == local.InterfaceIndex && !o.hop.gateway.IsValid()
+	return o
 }
 
 func (s State) boundSource(path BoundPath) (Address, bool) {
@@ -38,7 +73,7 @@ func (s State) boundSource(path BoundPath) (Address, bool) {
 	return local, local.IP.IsValid() && !s.hasPolicyRoute(local)
 }
 
-func (a Address) reachesOnLink(dst netip.Addr) bool {
+func (a Address) sharesPrefix(dst netip.Addr) bool {
 	// The connected prefix must be more specific than either default half.
 	return a.OnLinkPrefix.Bits() > 1 && a.OnLinkPrefix.Contains(a.IP) && a.OnLinkPrefix.Contains(dst)
 }
@@ -53,27 +88,18 @@ const (
 
 // ComparePath narrows a source-wide change to one admitted peer. This proof
 // says nothing about another destination or the validity of a router lease.
-func (before State) ComparePath(after State, path BoundPath) PathContinuity {
-	local, ok := before.boundSource(path)
-	if !ok {
+func (before State) ComparePath(after State, old, next PathObservation) PathContinuity {
+	if !old.Known() || old.path != next.path {
 		return PathUnconfirmed
 	}
-	a, b := before.forSource(path.Source), after.forSource(path.Source)
+	a, b := before.forSource(old.path.Source), after.forSource(old.path.Source)
 	if !a.sameLinks(b) {
 		return PathChanged
 	}
-	if b.hasPolicyRoute(local) {
+	if !next.Known() {
 		return PathUnconfirmed
 	}
-	if local.reachesOnLink(path.Destination) {
-		return PathPreserved
-	}
-	old, ok := a.boundHop(path)
-	next, known := b.boundHop(path)
-	if !ok || !known {
-		return PathUnconfirmed
-	}
-	if old != next {
+	if old.hop != next.hop {
 		return PathChanged
 	}
 	return PathPreserved
@@ -101,7 +127,7 @@ func (before State) RetainsSourceGateways(after State, source netip.Addr) bool {
 	return len(old) != 0
 }
 
-func (s State) boundHop(path BoundPath) (routeHop, bool) {
+func (s State) boundHop(path BoundPath) routeHop {
 	half := destinationHalf(path.Destination)
 	var hop routeHop
 	for _, exit := range s.forwarding() {
@@ -111,9 +137,9 @@ func (s State) boundHop(path BoundPath) (routeHop, bool) {
 		// Equal-cost paths can hash the flow differently. Require a single
 		// observed next hop rather than guessing which one carried the pair.
 		if hop.index != 0 {
-			return routeHop{}, false
+			return routeHop{}
 		}
 		hop = exit.hop
 	}
-	return hop, hop.index != 0
+	return hop
 }

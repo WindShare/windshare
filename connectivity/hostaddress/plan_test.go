@@ -69,13 +69,13 @@ func TestOnLinkEvidenceIncludesHostOnlyAdapters(t *testing.T) {
 		snapshot, _ := observer.Observe(state, time.Unix(100, 0))
 		return PlanFor(snapshot)
 	}
-	if !observe().OnLink(path) {
+	if !observe().ObservePath(path, nil).OnLink() {
 		t.Fatal("a connected prefix does not require public discovery")
 	}
 	local.InterfaceIndex = 2
 	state.Addresses = append(state.Addresses, local)
 	state.Routes = []networkstate.Route{{InterfaceIndex: 2, Family: 6}}
-	if observe().OnLink(path) {
+	if observe().ObservePath(path, nil).OnLink() {
 		t.Fatal("a single public exit cannot disambiguate two adapters sharing the source")
 	}
 }

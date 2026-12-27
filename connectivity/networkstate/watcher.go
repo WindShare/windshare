@@ -84,6 +84,8 @@ func (w *Watcher) Current() Snapshot {
 	return w.current
 }
 
+func (w *Watcher) PathLookup() PathLookup { return w.monitor.PathLookup() }
+
 func (w *Watcher) Snapshot(ctx context.Context) (Snapshot, error) {
 	snapshot, _, err := w.poll(ctx, w.now)
 	return snapshot, err

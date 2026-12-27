@@ -42,8 +42,8 @@ func (p Plan) Equivalent(other Plan) bool {
 		(!p.HostOnly.IP.IsValid() || p.observed.SameAttachment(other.observed, p.HostOnly.IP))
 }
 
-func (p Plan) OnLink(path networkstate.BoundPath) bool {
-	return p.observed.OnLink(path)
+func (p Plan) ObservePath(path networkstate.BoundPath, lookup networkstate.PathLookup) networkstate.PathObservation {
+	return p.observed.ObservePath(path, lookup)
 }
 
 // Ranking can change even when every binding is still valid. Compare the
@@ -105,8 +105,8 @@ func (t Transition) PreservesPrimary(ip netip.Addr) bool {
 		t.previous.primarySources.SameSourceBindings(t.next.primarySources, ip)
 }
 
-func (t Transition) ComparePath(path networkstate.BoundPath) networkstate.PathContinuity {
-	return t.previous.observed.ComparePath(t.next.observed, path)
+func (t Transition) ComparePath(old, next networkstate.PathObservation) networkstate.PathContinuity {
+	return t.previous.observed.ComparePath(t.next.observed, old, next)
 }
 
 func (t Transition) PreservesSourceGateways(ip netip.Addr) bool {

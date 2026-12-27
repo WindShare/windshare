@@ -49,6 +49,11 @@ type networkSubscriber interface {
 type networkSnapshotter interface {
 	Snapshot(context.Context) (networkstate.Snapshot, error)
 }
+
+type pathLookupProvider interface {
+	PathLookup() networkstate.PathLookup
+}
+
 type Config struct {
 	Admission           *Admission
 	Connect             func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error)
@@ -133,6 +138,7 @@ type NativePeerConnectivity struct {
 	prewarmed             map[[16]byte]bool
 	primaryYieldedIn      map[[16]byte]uint64
 	config                Config
+	pathLookup            networkstate.PathLookup
 	paths                 map[pathKey]*pathResources
 	facts                 *icepolicy.FactStore
 	lastObservation       uint64
@@ -167,6 +173,9 @@ func New(config Config) (*NativePeerConnectivity, error) {
 		maintWake:             make(chan struct{}, 1),
 		sessionWaiters:        make(map[[16]byte]map[uint64]chan struct{}),
 		automaticReachability: config.Reachability == nil,
+	}
+	if monitor, ok := config.Monitor.(pathLookupProvider); ok {
+		owner.pathLookup = monitor.PathLookup()
 	}
 	if config.ObservationCapacity > 0 {
 		capacity := min(config.ObservationCapacity, DefaultObservationCapacity)
@@ -286,15 +295,26 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	if n.closed || snapshot.GenerationID() <= n.lastObservation {
 		return false
 	}
-	// A delayed poll must not supersede a newer watcher notification, even
-	// when that notification left the socket and gateway generation intact.
-	n.lastObservation = snapshot.GenerationID()
 	plan := hostaddress.PlanFor(snapshot)
 	var retained int
 	var transition hostaddress.Transition
-	if n.generation != 0 {
+	var checks routeChecks
+	for n.generation != 0 {
+		previous := n.lastObservation
 		transition = plan.TransitionFrom(n.addresses.inputs)
-		bindings := n.config.Sockets.ReconcileBindings(transition, n.preservedSelectionsLocked(transition))
+		checks = n.checkRoutesLocked(plan, transition)
+		// Another sample can settle while the system lookup runs. Rebase
+		// on an intervening observation and discard superseded work.
+		if n.closed || snapshot.GenerationID() <= n.lastObservation {
+			return false
+		}
+		if previous == n.lastObservation {
+			break
+		}
+	}
+	n.lastObservation = snapshot.GenerationID()
+	if n.generation != 0 {
+		bindings := n.config.Sockets.ReconcileBindings(transition, n.preservedSelectionsLocked(transition, checks))
 		retained = bindings.Retained
 		if retained > 0 && !transition.SamePrimaryBindings() {
 			n.reconcileMappingBindingsLocked(transition, bindings)

@@ -6,6 +6,10 @@ import (
 	"time"
 )
 
+func compareObservedPath(a, b State, path BoundPath) PathContinuity {
+	return a.ComparePath(b, a.ObservePath(path, nil), b.ObservePath(path, nil))
+}
+
 func TestBoundPathRequiresContinuousAttachment(t *testing.T) {
 	local := address("192.168.1.2", 2)
 	local.OnLinkPrefix = netip.MustParsePrefix("192.168.1.0/24")
@@ -18,17 +22,17 @@ func TestBoundPathRequiresContinuousAttachment(t *testing.T) {
 	}
 	before := state(wifi)
 	moved := state(backup)
-	if !before.OnLink(lan) || before.OnLink(other) {
+	if !before.ObservePath(lan, nil).OnLink() || before.ObservePath(other, nil).OnLink() {
 		t.Fatal("only a peer inside the connected prefix can bypass the gateway")
 	}
-	if before.ComparePath(moved, lan) != PathPreserved || before.ComparePath(moved, other) != PathChanged {
+	if compareObservedPath(before, moved, lan) != PathPreserved || compareObservedPath(before, moved, other) != PathChanged {
 		t.Fatal("a gateway only serves destinations beyond the connected prefix")
 	}
-	if before.ComparePath(state(wifi, backup), other) != PathPreserved {
+	if compareObservedPath(before, state(wifi, backup), other) != PathPreserved {
 		t.Fatal("adding a backup changed the active path")
 	}
 	backup.Metric = wifi.Metric
-	if before.ComparePath(state(wifi, backup), other) != PathUnconfirmed {
+	if compareObservedPath(before, state(wifi, backup), other) != PathUnconfirmed {
 		t.Fatal("cannot infer the selected hop from an equal-cost tie")
 	}
 	for _, mutate := range []func(*State){
@@ -39,18 +43,18 @@ func TestBoundPathRequiresContinuousAttachment(t *testing.T) {
 	} {
 		next := state(wifi)
 		mutate(&next)
-		if before.ComparePath(next, lan) != PathChanged {
+		if compareObservedPath(before, next, lan) != PathChanged {
 			t.Fatal("a connected prefix cannot outlive its adapter")
 		}
 	}
 	duplicate := state(wifi)
 	duplicate.Addresses = append(duplicate.Addresses, address("192.168.1.2", 3))
-	if duplicate.OnLink(lan) || duplicate.ComparePath(duplicate, lan) != PathUnconfirmed {
+	if duplicate.ObservePath(lan, nil).OnLink() || compareObservedPath(duplicate, duplicate, lan) != PathUnconfirmed {
 		t.Fatal("ambiguous adapter identity")
 	}
 	policy := state(wifi)
 	policy.Routes = append(policy.Routes, Route{InterfaceIndex: 2, Family: 4, Origin: RoutePolicyUDP, Source: netip.PrefixFrom(local.IP, 32)})
-	if policy.OnLink(lan) || before.ComparePath(policy, lan) != PathUnconfirmed {
+	if policy.ObservePath(lan, nil).OnLink() || compareObservedPath(before, policy, lan) != PathUnconfirmed {
 		t.Fatal("an unobserved policy decision cannot be inferred from the main table")
 	}
 }
@@ -64,8 +68,8 @@ func TestIPv6PathUsesSelectedHalf(t *testing.T) {
 	}
 	before := state(main)
 	after := state(main, windowsRow(2, "8000::/1", "fe80::2", 10))
-	if before.ComparePath(after, BoundPath{local.IP, netip.MustParseAddr("2001:db8:2::1")}) != PathPreserved ||
-		before.ComparePath(after, BoundPath{local.IP, netip.MustParseAddr("fd00::1")}) != PathChanged {
+	if compareObservedPath(before, after, BoundPath{local.IP, netip.MustParseAddr("2001:db8:2::1")}) != PathPreserved ||
+		compareObservedPath(before, after, BoundPath{local.IP, netip.MustParseAddr("fd00::1")}) != PathChanged {
 		t.Fatal("only the upper half changed")
 	}
 }

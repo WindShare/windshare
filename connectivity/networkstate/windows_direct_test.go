@@ -1,6 +1,7 @@
 package networkstate_test
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
@@ -10,7 +11,69 @@ import (
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability/gateway"
+	"github.com/windshare/windshare/internal/testloopback"
 )
+
+func TestWindowsSelectedNeighborAcrossGatewayChange(t *testing.T) {
+	peer := netip.MustParseAddr("192.168.1.3")
+	router := netip.MustParseAddr("192.168.1.253")
+	for _, tc := range []struct {
+		name           string
+		oldHop, newHop netip.Addr
+		newInterface   int
+		failAt         int
+		keep           bool
+	}{
+		{name: "unaffected neighbor", keep: true},
+		{name: "new host route", newHop: router},
+		{name: "redirect through another adapter", newInterface: 3},
+		{name: "withdrawn host route", oldHop: router},
+		{name: "stable host route", oldHop: router, newHop: router, keep: true},
+		{name: "unknown original route", failAt: 1},
+		{name: "unknown current route", failAt: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := networkstate.WindowsWiFiRoutes("", "")
+			state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("192.168.1.0/24")
+			src := state.Addresses[0]
+			var calls int
+			source := &routeSource{state: state}
+			source.lookup = func(path networkstate.BoundPath) (int, netip.Addr, error) {
+				calls++
+				if path.Source != src.IP || path.Destination != peer {
+					t.Fatalf("lookup on wrong path: %+v", path)
+				}
+				if calls == tc.failAt {
+					return 0, netip.Addr{}, errors.New("route unavailable")
+				}
+				if calls == 1 {
+					return src.InterfaceIndex, tc.oldHop, nil
+				}
+				if tc.newInterface != 0 {
+					return tc.newInterface, tc.newHop, nil
+				}
+				return src.InterfaceIndex, tc.newHop, nil
+			}
+			f := newDirectFromSource(t, source, testloopback.ListenPacketAs)
+			f.selectPeer(peer.String())
+			f.settle(t, state)
+			state.Routes[0].Metric++
+			f.settle(t, state)
+			if calls != 1 {
+				t.Fatalf("ordinary polling or a rank change repeated the selection lookup: %d", calls)
+			}
+			state.Routes[0].Gateway = netip.MustParseAddr("192.168.1.254")
+			f.checkRedirect(t, state, tc.keep)
+			wantCalls := 2
+			if tc.failAt == 1 {
+				wantCalls = 1
+			}
+			if calls != wantCalls {
+				t.Fatalf("lookups=%d, want %d", calls, wantCalls)
+			}
+		})
+	}
+}
 
 func TestWindowsDirectUsesCurrentDestination(t *testing.T) {
 	const router = "192.168.1.254"

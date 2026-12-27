@@ -75,19 +75,9 @@ func (m *mainTable) addWindowsRoute(row windowsForwardRow, metrics map[windowsAd
 	if !active {
 		return
 	}
-	gateway := row.NextHop
-	if gateway.IsValid() {
-		if gateway.Is4In6() || gateway.Is4() != (family == 4) {
-			return
-		}
-		switch {
-		case gateway.IsUnspecified():
-			gateway = netip.Addr{}
-		case gateway.IsLoopback() || gateway.IsMulticast():
-			return
-		case gateway.Is6() && gateway.IsLinkLocalUnicast():
-			gateway = gateway.WithZone(strconv.Itoa(index))
-		}
+	gateway, ok := row.gateway()
+	if !ok {
+		return
 	}
 	m.add(Route{
 		InterfaceIndex:  index,
@@ -96,6 +86,23 @@ func (m *mainTable) addWindowsRoute(row windowsForwardRow, metrics map[windowsAd
 		Metric:          saturatingAddUint32(row.Metric, ifaceMetric),
 		destinationBits: row.PrefixLength,
 	}, coverage)
+}
+
+// The default table and a destination lookup must agree on whether a
+// gateway exists and which interface scopes a link-local router.
+func (row windowsForwardRow) gateway() (netip.Addr, bool) {
+	hop := row.NextHop
+	switch {
+	case !hop.IsValid():
+		return netip.Addr{}, true
+	case hop.Is4In6() || hop.Is4() != row.Destination.Is4() || hop.IsLoopback() || hop.IsMulticast():
+		return netip.Addr{}, false
+	case hop.IsUnspecified():
+		return netip.Addr{}, true
+	case hop.Is6() && hop.IsLinkLocalUnicast():
+		hop = hop.WithZone(strconv.Itoa(int(row.InterfaceIndex)))
+	}
+	return hop, true
 }
 
 func saturatingAddUint32(a, b uint32) uint32 {

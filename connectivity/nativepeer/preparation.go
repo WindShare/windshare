@@ -38,7 +38,7 @@ type PreparedAttempt struct {
 	allocation      *socketauthority.Lease
 	claim           *socketauthority.ICEClaim
 	admittedDirect  bool
-	selected        selectedPair
+	selected        *selectedPair
 	refreshMappings func()
 }
 
