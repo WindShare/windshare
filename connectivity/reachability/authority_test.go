@@ -142,7 +142,13 @@ func TestEquivalentDemandsAndDistinctScopes(t *testing.T) {
 	if g.creates != 2 || len(a.Facts()) != 2 {
 		t.Fatal("restricted scope incorrectly merged")
 	}
+	if eligible := a.MappingsForSelection([]Endpoint{first.Endpoint}); len(eligible) != 1 || eligible[0].Scope.Remote.IsValid() {
+		t.Fatal("a restricted lease was offered to an unrelated pair", eligible)
+	}
 	a.Retire(1)
+	if len(a.MappingsForSelection([]Endpoint{first.Endpoint})) != 0 {
+		t.Fatal("retired generation remained selectable until cleanup")
+	}
 	a.Reconcile(context.Background(), nil)
 	if g.deletes != 2 || len(a.Facts()) != 0 {
 		t.Fatal("retired generation retained facts")
@@ -262,7 +268,7 @@ func TestRetiredBindingRejectsLateGrantOnIdenticalPort(t *testing.T) {
 	a.Withdraw(d.ID)
 	a.RetainBindings(func(Endpoint) bool { return false })
 	admit()
-	if len(a.Facts()) != 0 {
+	if len(a.Facts()) != 0 || len(a.MappingsForSelection([]Endpoint{d.Endpoint})) != 0 {
 		t.Fatal("retiring an idle binding allowed resurrection during grace")
 	}
 	a.Reconcile(t.Context(), nil)
@@ -445,12 +451,18 @@ func TestWithdrawStartsGraceWindowImmediately(t *testing.T) {
 
 		a.Withdraw(d.ID)
 		now = now.Add(DefaultGrace - time.Nanosecond)
+		if len(a.Facts()) != 0 || len(a.MappingsForSelection([]Endpoint{d.Endpoint})) != 1 {
+			t.Fatal("a live idle lease must be selectable without publication")
+		}
 		a.Reconcile(t.Context(), nil)
 		if g.deletes != 0 {
 			t.Fatalf("lease revoked before grace elapsed: deletes=%d", g.deletes)
 		}
 
 		now = now.Add(time.Nanosecond)
+		if len(a.MappingsForSelection([]Endpoint{d.Endpoint})) != 0 {
+			t.Fatal("selection outlived the grace deadline")
+		}
 		a.Reconcile(t.Context(), nil)
 		if g.deletes != 1 {
 			t.Fatalf("lease not revoked at grace deadline: deletes=%d", g.deletes)

@@ -30,10 +30,19 @@ func (p *PreparedAttempt) recordSelectedPair(pair *pionpeer.PairFacts) {
 	}
 	// A new pair replaces all evidence from its predecessor, even when
 	// its local base cannot be determined (for example, active ICE-TCP).
-	p.selected = resolveSelectedPair(*pair, p.allocation, n.mappingFactsLocked(p.path))
+	previous := p.selected.mapping
+	mappings := n.config.Reachability.MappingsForSelection(n.pathEndpointsLocked(p.path))
+	p.selected = resolveSelectedPair(*pair, p.allocation, mappings, n.addresses.inputs)
+	if p.admittedDirect && previous != p.selected.mapping {
+		// A deferred maintenance pass can miss the last instant of idle grace.
+		n.refreshDemandLocked(p.key, p.path)
+		slog.Debug("direct_selected_mapping_changed", "generation", p.generation, "session", p.key.session,
+			"path", p.key.path, "attempt", p.request.Binding.AttemptID, "protocol", pair.Protocol,
+			"previous_egress", previous.Egress, "next_egress", p.selected.mapping.Egress)
+	}
 }
 
-func resolveSelectedPair(pair pionpeer.PairFacts, lease *socketauthority.Lease, facts []reachability.Fact) selectedPair {
+func resolveSelectedPair(pair pionpeer.PairFacts, lease *socketauthority.Lease, facts []reachability.Fact, plan hostaddress.Plan) selectedPair {
 	ip, err := netip.ParseAddr(pair.LocalAddress)
 	if err != nil || pair.LocalPort == 0 {
 		return selectedPair{}
@@ -76,6 +85,11 @@ func resolveSelectedPair(pair pionpeer.PairFacts, lease *socketauthority.Lease, 
 	// backups, but it cannot prove that a redirect missed the selected peer.
 	if remote, err := netip.ParseAddr(pair.RemoteAddress); err == nil && pair.RemotePort != 0 {
 		path.Destination = remote.Unmap()
+	}
+	// A translated address can be selected even for a nearby peer. Only
+	// the socket's own address on a proven local path needs no router lease.
+	if mapping.Local.IsValid() && local == base && plan.OnLink(path) {
+		return selectedPair{path: path}
 	}
 	return selectedPair{path: path, mapping: mapping}
 }

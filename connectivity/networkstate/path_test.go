@@ -18,6 +18,9 @@ func TestBoundPathRequiresContinuousAttachment(t *testing.T) {
 	}
 	before := state(wifi)
 	moved := state(backup)
+	if !before.OnLink(lan) || before.OnLink(other) {
+		t.Fatal("only a peer inside the connected prefix can bypass the gateway")
+	}
 	if before.ComparePath(moved, lan) != PathPreserved || before.ComparePath(moved, other) != PathChanged {
 		t.Fatal("a gateway only serves destinations beyond the connected prefix")
 	}
@@ -42,12 +45,12 @@ func TestBoundPathRequiresContinuousAttachment(t *testing.T) {
 	}
 	duplicate := state(wifi)
 	duplicate.Addresses = append(duplicate.Addresses, address("192.168.1.2", 3))
-	if duplicate.ComparePath(duplicate, lan) != PathUnconfirmed {
+	if duplicate.OnLink(lan) || duplicate.ComparePath(duplicate, lan) != PathUnconfirmed {
 		t.Fatal("ambiguous adapter identity")
 	}
 	policy := state(wifi)
 	policy.Routes = append(policy.Routes, Route{InterfaceIndex: 2, Family: 4, Origin: RoutePolicyUDP, Source: netip.PrefixFrom(local.IP, 32)})
-	if before.ComparePath(policy, lan) != PathUnconfirmed {
+	if policy.OnLink(lan) || before.ComparePath(policy, lan) != PathUnconfirmed {
 		t.Fatal("an unobserved policy decision cannot be inferred from the main table")
 	}
 }

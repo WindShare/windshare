@@ -11,6 +11,38 @@ type BoundPath struct {
 	Source, Destination netip.Addr
 }
 
+// OnLink requires a unique attachment and a connected prefix. Neither a
+// private address nor an ICE host candidate rules out a routed connection.
+func (s State) OnLink(path BoundPath) bool {
+	local, ok := s.boundSource(path)
+	return ok && local.reachesOnLink(path.Destination)
+}
+
+func (s State) boundSource(path BoundPath) (Address, bool) {
+	src, dst := path.Source, path.Destination
+	if !src.IsGlobalUnicast() || !dst.IsGlobalUnicast() || src.BitLen() != dst.BitLen() || dst.Zone() != "" {
+		return Address{}, false
+	}
+	// Socket admission collapses duplicate IPs. Neither the remote IP nor a
+	// matching next hop tells us which adapter owns such a bind.
+	var local Address
+	for _, addr := range s.Addresses {
+		if addr.IP != src {
+			continue
+		}
+		if local.IP.IsValid() {
+			return Address{}, false
+		}
+		local = addr
+	}
+	return local, local.IP.IsValid() && !s.hasPolicyRoute(local)
+}
+
+func (a Address) reachesOnLink(dst netip.Addr) bool {
+	// The connected prefix must be more specific than either default half.
+	return a.OnLinkPrefix.Bits() > 1 && a.OnLinkPrefix.Contains(a.IP) && a.OnLinkPrefix.Contains(dst)
+}
+
 type PathContinuity string
 
 const (
@@ -22,26 +54,18 @@ const (
 // ComparePath narrows a source-wide change to one admitted peer. This proof
 // says nothing about another destination or the validity of a router lease.
 func (before State) ComparePath(after State, path BoundPath) PathContinuity {
-	src, dst := path.Source, path.Destination
-	if !src.IsGlobalUnicast() || !dst.IsGlobalUnicast() || src.BitLen() != dst.BitLen() || dst.Zone() != "" {
+	local, ok := before.boundSource(path)
+	if !ok {
 		return PathUnconfirmed
 	}
-	a, b := before.forSource(src), after.forSource(src)
+	a, b := before.forSource(path.Source), after.forSource(path.Source)
 	if !a.sameLinks(b) {
 		return PathChanged
 	}
-	// Socket admission collapses duplicate IPs. Neither the remote IP nor a
-	// matching next hop tells us which adapter owns such a bind.
-	if len(a.Addresses) == 0 || slices.ContainsFunc(a.Addresses[1:], func(addr Address) bool { return addr.IP == src }) {
+	if b.hasPolicyRoute(local) {
 		return PathUnconfirmed
 	}
-	local := a.Addresses[0]
-	if a.hasPolicyRoute(local) || b.hasPolicyRoute(local) {
-		return PathUnconfirmed
-	}
-	// A connected prefix is more specific than either default half. Never
-	// infer LAN adjacency from private address space or ICE candidate type.
-	if local.OnLinkPrefix.Bits() > 1 && local.OnLinkPrefix.Contains(src) && local.OnLinkPrefix.Contains(dst) {
+	if local.reachesOnLink(path.Destination) {
 		return PathPreserved
 	}
 	old, ok := a.boundHop(path)

@@ -42,6 +42,10 @@ func (p Plan) Equivalent(other Plan) bool {
 		(!p.HostOnly.IP.IsValid() || p.observed.SameAttachment(other.observed, p.HostOnly.IP))
 }
 
+func (p Plan) OnLink(path networkstate.BoundPath) bool {
+	return p.observed.OnLink(path)
+}
+
 // Ranking can change even when every binding is still valid. Compare the
 // selected interfaces before collapsing duplicate IPs for socket admission.
 func samePrimaryCandidates(a, b []Candidate) bool {

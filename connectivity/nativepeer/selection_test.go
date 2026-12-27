@@ -164,6 +164,116 @@ func TestDestinationContinuityBelongsToOneAdmittedOwner(t *testing.T) {
 	}
 }
 
+func startMappedSocket(t *testing.T, protocol string) (*harness, *selectedGateway, pionpeer.MappedEndpoint) {
+	t.Helper()
+	h := newHarness(t)
+	n, state := h.native, &h.monitor.state
+	t.Cleanup(func() { n.Close(t.Context()) })
+	state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("192.0.2.0/24")
+	router := netip.MustParseAddrPort("192.0.2.254:5351")
+	state.Routes = []networkstate.Route{{InterfaceIndex: 1, Family: 4, Gateway: router.Addr()}}
+	old := &selectedGateway{Selector: &gateway.PCP{Server: router, Egress: gateway.EgressID(1)}}
+	n.config.Reachability.SetGateways(1, []reachability.Gateway{old})
+	req := request(1)
+	if _, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true); err != nil {
+		t.Fatal(err)
+	}
+	h.startProvider(t, req)
+	n.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	n.Maintain(t.Context())
+	mappings := h.requests[0].CurrentMappings()
+	index := slices.IndexFunc(mappings, func(m pionpeer.MappedEndpoint) bool { return m.Protocol == protocol })
+	if index < 0 {
+		t.Fatal("expected a translated socket", mappings)
+	}
+	return h, old, mappings[index]
+}
+
+func TestGatewayReplacementOnMappedSocket(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, remote    string
+		useExternal, needsMapping bool
+	}{
+		{"local UDP", "udp", "192.0.2.3", false, false},
+		{"local TCP", "tcp", "192.0.2.3", false, false},
+		{"translated UDP", "udp", "192.0.2.3", true, true},
+		{"translated TCP host", "tcp", "192.0.2.3", true, true},
+		{"off-link host", "udp", "192.0.3.3", false, true},
+		{"unresolved host", "udp", "peer.local", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, old, m := startMappedSocket(t, tc.protocol)
+			n, state := h.native, &h.monitor.state
+			req := request(1)
+			cfg := h.requests[0]
+			mappedCount := len(cfg.CurrentMappings())
+			pair := pionpeer.PairFacts{
+				Protocol: tc.protocol, LocalType: "host", LocalAddress: m.Local.Addr().String(), LocalPort: m.Local.Port(),
+				RemoteType: "host", RemoteAddress: tc.remote, RemotePort: 5678,
+			}
+			if tc.useExternal {
+				pair.LocalAddress, pair.LocalPort = m.External.Addr().String(), m.External.Port()
+				if tc.protocol == "udp" {
+					pair.LocalType, pair.LocalBase = "srflx", m.Local
+				}
+			}
+			cfg.Observe(pionpeer.Event{Pair: &pair})
+			n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+			owner := cfg.SocketLease.ActiveClaim()
+			if owner == nil {
+				t.Fatal("missing admitted owner")
+			}
+			if retained := len(n.config.Reachability.Facts()) != 0; retained != tc.needsMapping {
+				t.Errorf("unexpected mapping retention before gateway change: %v", retained)
+			}
+
+			state.Routes[0].Gateway = netip.MustParseAddr("192.0.2.253")
+			n.config.Reachability.SetGateways(2, nil)
+			n.Maintain(t.Context())
+			lostOwner := cfg.SocketLease.ActiveClaim() != owner
+			if cfg.SocketLease.Retired() != tc.needsMapping || lostOwner != tc.needsMapping {
+				t.Error("only a peer dependent on the disconnected gateway should lose its ICE owner")
+			}
+			if len(n.config.Reachability.Facts()) != 0 || int(old.deletes.Load()) != mappedCount {
+				t.Error("disconnected router's mappings survived the transition")
+			}
+		})
+	}
+}
+
+func TestSelectedPairSwitchDuringMappingGrace(t *testing.T) {
+	h, old, m := startMappedSocket(t, "udp")
+	n, cfg, req := h.native, h.requests[0], request(1)
+	mappedCount := len(cfg.CurrentMappings())
+	lan := pionpeer.PairFacts{
+		Protocol: "udp", LocalAddress: m.Local.Addr().String(), LocalPort: m.Local.Port(),
+		RemoteAddress: "192.0.2.3", RemotePort: 5678,
+	}
+	cfg.Observe(pionpeer.Event{Pair: &lan})
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	if len(n.config.Reachability.Facts()) != 0 {
+		t.Fatal("an unused translation remained published")
+	}
+	// ICE may select a candidate already signaled before LAN admission.
+	h.now = h.now.Add(reachability.DefaultGrace / 2)
+	cfg.Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{
+		Protocol: "udp", LocalBase: m.Local, LocalAddress: m.External.Addr().String(), LocalPort: m.External.Port(),
+		RemoteAddress: "203.0.113.3", RemotePort: 5678,
+	}})
+	h.now = h.now.Add(reachability.DefaultGrace)
+	n.Maintain(t.Context())
+	if facts := n.config.Reachability.Facts(); len(facts) != 1 || facts[0].Endpoint.Local != m.Local {
+		t.Fatal("the newly selected translation expired during use", facts)
+	}
+	cfg.Observe(pionpeer.Event{Pair: &lan})
+	h.now = h.now.Add(reachability.DefaultGrace)
+	n.Maintain(t.Context())
+	if len(n.config.Reachability.Facts()) != 0 || int(old.deletes.Load()) != mappedCount || cfg.SocketLease.Retired() {
+		t.Fatal("the local pair inherited the previous translation")
+	}
+}
+
 func TestSelectedMappedPathRequiresOriginalGateway(t *testing.T) {
 	h := newHarness(t)
 	n, state := h.native, &h.monitor.state

@@ -60,6 +60,26 @@ func TestPlanKeepsRouteAndAdapterEvidenceAcrossStandbyRotation(t *testing.T) {
 	}
 }
 
+func TestOnLinkEvidenceIncludesHostOnlyAdapters(t *testing.T) {
+	path := networkstate.BoundPath{Source: netip.MustParseAddr("2001:db8::1"), Destination: netip.MustParseAddr("2001:db8::2")}
+	local := networkstate.Address{InterfaceIndex: 1, IP: path.Source, OnLinkPrefix: netip.MustParsePrefix("2001:db8::/64")}
+	state := networkstate.State{Addresses: []networkstate.Address{local}}
+	var observer networkstate.Observer
+	observe := func() Plan {
+		snapshot, _ := observer.Observe(state, time.Unix(100, 0))
+		return PlanFor(snapshot)
+	}
+	if !observe().OnLink(path) {
+		t.Fatal("a connected prefix does not require public discovery")
+	}
+	local.InterfaceIndex = 2
+	state.Addresses = append(state.Addresses, local)
+	state.Routes = []networkstate.Route{{InterfaceIndex: 2, Family: 6}}
+	if observe().OnLink(path) {
+		t.Fatal("a single public exit cannot disambiguate two adapters sharing the source")
+	}
+}
+
 func TestPlanIgnoresStandbyWhenPrimaryAddressesFillBudget(t *testing.T) {
 	state := networkstate.State{Routes: []networkstate.Route{{InterfaceIndex: 1, Family: 4}}}
 	for i := range socketauthority.MaxAddressesPerPath {

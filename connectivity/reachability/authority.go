@@ -201,19 +201,43 @@ func (a *Authority) cancelUnneeded(now time.Time) {
 		}
 	}
 }
+func (a *Authority) currentBinding(key resourceKey, r *resource) bool {
+	return !a.closed && r != nil && !r.retired && key.endpoint.Generation > a.retiredThrough
+}
+
+// ICE can select an already signaled mapping during idle grace. Look up
+// only the caller's bound ports, without making idle grants publishable.
+func (a *Authority) MappingsForSelection(endpoints []Endpoint) []Fact {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.config.Now()
+	var facts []Fact
+	for _, endpoint := range endpoints {
+		key := resourceKey{endpoint: endpoint}
+		r := a.resources[key]
+		if !a.currentBinding(key, r) || !r.term.current(now) {
+			continue
+		}
+		if now.Before(r.graceUntil) || a.needed(key, now, true) {
+			facts = append(facts, r.term.fact(key))
+		}
+	}
+	return facts
+}
+
 func (a *Authority) Facts() []Fact {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.config.Now()
 	facts := make([]Fact, 0, len(a.resources))
 	for key, r := range a.resources {
-		if r.retired || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, true) {
+		if !a.currentBinding(key, r) || !a.needed(key, now, true) {
 			continue
 		}
 		if key.endpoint.Local.Addr().Is6() && PublicAddress(key.endpoint.Local.Addr()) {
 			facts = append(facts, Fact{Endpoint: key.endpoint, Scope: key.scope, External: key.endpoint.Local, Kind: "native-ipv6"})
 		}
-		if r.term.live(now) && r.term.claim.current() {
+		if r.term.current(now) {
 			facts = append(facts, r.term.fact(key))
 		}
 	}
@@ -590,6 +614,10 @@ func (r *resource) install(term *leaseTerm) {
 	r.term = term
 	r.cancel = nil
 	r.creation.refreshPending = false
+}
+
+func (term *leaseTerm) current(now time.Time) bool {
+	return term.live(now) && term.claim.current()
 }
 
 func (term *leaseTerm) fact(key resourceKey) Fact {
