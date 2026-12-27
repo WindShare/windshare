@@ -22,6 +22,8 @@ type mainTable struct {
 	strongHost map[routeLink]bool
 }
 
+const halvesPerSource = 2
+
 type routeExit struct {
 	source routeSource
 	half   routeCoverage
@@ -48,7 +50,6 @@ func (c splitCoverage) shadowsAny(r Route, addresses []Address) bool {
 func (m mainTable) resolve(addresses []Address) ([]routeExit, splitCoverage) {
 	// Most sources have one winner per destination half. Equal-cost
 	// alternatives can grow the slice without a second pass over the table.
-	const halvesPerSource = 2
 	exits := make([]routeExit, 0, halvesPerSource*len(addresses))
 	var cover splitCoverage
 	for _, a := range addresses {
@@ -77,11 +78,15 @@ func (m mainTable) resolve(addresses []Address) ([]routeExit, splitCoverage) {
 			sourceBits:      min(lower.sourceBits, upper.sourceBits),
 		}
 	}
+	return canonicalExits(exits), cover
+}
+
+func canonicalExits(exits []routeExit) []routeExit {
 	slices.SortFunc(exits, func(a, b routeExit) int {
 		return cmp.Or(a.source.ip.Compare(b.source.ip), cmp.Compare(a.source.index, b.source.index), cmp.Compare(a.half, b.half),
 			cmp.Compare(a.hop.index, b.hop.index), a.hop.gateway.Compare(b.hop.gateway))
 	})
-	return slices.Compact(exits), cover
+	return slices.Compact(exits)
 }
 
 func (m mainTable) appendHalf(out []routeExit, a Address, half routeCoverage, specific []Route) ([]routeExit, routeSpecificity) {
@@ -164,6 +169,11 @@ func (s State) activeExits(exits []routeExit) []routeExit {
 		return exits
 	}
 	inactive := func(e routeExit) bool {
+		// A wildcard lookup belongs to the address family, even when the
+		// chosen tunnel has no ICE source of its own.
+		if e.source.ip.IsUnspecified() {
+			return false
+		}
 		return !slices.ContainsFunc(s.Addresses, func(a Address) bool {
 			return a.InterfaceIndex == e.source.index && a.IP == e.source.ip
 		})

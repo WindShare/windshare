@@ -104,3 +104,43 @@ func (f *directFixture) settle(t *testing.T, state networkstate.State) networkst
 	f.native.Maintain(t.Context())
 	return f.monitor.Current()
 }
+
+func (f *directFixture) selectPeer(remote string) {
+	local := f.lease.Endpoints()[0]
+	f.observe(pionpeer.Event{Pair: &pionpeer.PairFacts{
+		Protocol: "udp", LocalType: "host", RemoteType: "host",
+		LocalAddress: local.Addr().String(), LocalPort: local.Port(), RemoteAddress: remote, RemotePort: 5555,
+	}})
+}
+
+func (f *directFixture) checkRedirect(t *testing.T, next networkstate.State, keep bool) {
+	t.Helper()
+	claim := f.lease.ActiveClaim()
+	before := f.monitor.Current()
+	after := f.settle(t, next)
+	if before.EgressGenerationID() == after.EgressGenerationID() {
+		t.Fatal("new traffic missed the redirect")
+	}
+	if keep {
+		if claim == nil || f.lease.ActiveClaim() != claim || f.lease.Retired() {
+			t.Fatal("unrelated route change revoked the selected pair")
+		}
+		select {
+		case change := <-f.changes:
+			t.Fatalf("unnecessary recovery: %+v", change)
+		default:
+		}
+		return
+	}
+	if !f.lease.Retired() {
+		t.Fatal("kept a changed or unconfirmed path")
+	}
+	select {
+	case change := <-f.changes:
+		if !change.ReplacesNetwork() {
+			t.Fatal(change)
+		}
+	default:
+		t.Fatal("missing recovery")
+	}
+}
