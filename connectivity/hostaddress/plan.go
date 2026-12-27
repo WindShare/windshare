@@ -41,23 +41,42 @@ func PlanFor(snapshot networkstate.Snapshot) Plan {
 	return plan
 }
 
-func (p Plan) sameRequired(other Plan) bool {
-	return slices.Equal(p.Primary, other.Primary) && p.required.SameNetwork(other.required)
-}
-
 func (p Plan) sameStandby(other Plan, ip netip.Addr) bool {
 	return slices.EqualFunc(p.standbys[ip], other.standbys[ip], networkstate.Address.Equivalent)
 }
 
 // Equivalent compares the choice and evidence for a fresh allocation.
 func (p Plan) Equivalent(other Plan) bool {
-	return p.HostOnly == other.HostOnly && p.sameRequired(other) && p.sameStandby(other, p.HostOnly.IP)
+	return p.HostOnly == other.HostOnly && slices.Equal(p.Primary, other.Primary) &&
+		p.required.SameNetwork(other.required) && p.sameStandby(other, p.HostOnly.IP)
+}
+
+// Ranking can change even when every binding is still valid. Compare the
+// selected interfaces before collapsing duplicate IPs for socket admission.
+func samePrimaryBindings(a, b []Candidate) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if slices.Equal(a, b) {
+		return true
+	}
+	counts := make(map[Candidate]int, len(a))
+	for _, candidate := range a {
+		counts[candidate]++
+	}
+	for _, candidate := range b {
+		if counts[candidate] == 0 {
+			return false
+		}
+		counts[candidate]--
+	}
+	return true
 }
 
 // Preserves checks the dependencies of the live generation. A preferred
 // standby that never bound cannot invalidate any of its sockets.
 func (p Plan) Preserves(previous Plan, boundHostOnly []netip.Addr) bool {
-	if !p.sameRequired(previous) {
+	if !p.required.SameNetwork(previous.required) || !samePrimaryBindings(p.Primary, previous.Primary) {
 		return false
 	}
 	for _, ip := range boundHostOnly {

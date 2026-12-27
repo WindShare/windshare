@@ -45,7 +45,17 @@ func TestSocketEndpointsPreserveFrozenInterfaceOpportunityOrder(t *testing.T) {
 			t.Fatalf("priority order=%v, want %v", got, addresses)
 		}
 	}
-	if _, err = authority.Acquire([16]byte{1}, 1, [16]byte{1}, []netip.Addr{addresses[2], addresses[0], addresses[1], addresses[3]}); err != ErrInvalid {
-		t.Fatalf("changed frozen ordering accepted: %v", err)
+	updated := []netip.Addr{addresses[2], addresses[0], addresses[1], addresses[3]}
+	retry, err := authority.Acquire([16]byte{1}, 1, [16]byte{1}, updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retry.Close()
+	if !retry.SameAllocation(lease) || !slices.Equal(retry.Endpoints(), got) {
+		t.Fatal("reordered request changed the warm ports or their published order")
+	}
+	updated[0] = netip.MustParseAddr("192.168.1.2")
+	if _, err := authority.Acquire([16]byte{1}, 1, [16]byte{1}, updated); err != ErrInvalid {
+		t.Fatalf("changed mandatory address accepted: %v", err)
 	}
 }

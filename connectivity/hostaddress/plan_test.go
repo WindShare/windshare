@@ -75,6 +75,24 @@ func TestPlanIgnoresStandbyWhenPrimaryAddressesFillBudget(t *testing.T) {
 	}
 }
 
+func TestPlanDistinguishesPrimaryRankFromInterfaceMembership(t *testing.T) {
+	ip := netip.MustParseAddr("192.168.1.2")
+	a, b := Candidate{IP: ip, InterfaceIndex: 1}, Candidate{IP: ip, InterfaceIndex: 2}
+	plan := func(candidates ...Candidate) Plan {
+		return Plan{Selection: Selection{Primary: candidates}}
+	}
+	previous := plan(a, b)
+	reordered := plan(b, a)
+	if reordered.Equivalent(previous) || !reordered.Preserves(previous, nil) {
+		t.Fatal("new allocation should change order without losing the existing bindings")
+	}
+	for _, next := range []Plan{plan(a), plan(a, a), plan(b, Candidate{IP: ip, InterfaceIndex: 3})} {
+		if next.Preserves(previous, nil) {
+			t.Fatalf("matching socket IP hid a change of interface: %v", next.Primary)
+		}
+	}
+}
+
 func TestIPv4TunnelKeepsIndependentLANStandby(t *testing.T) {
 	lan := netip.MustParseAddr("2001:db8:10::2")
 	vpn := netip.MustParseAddr("2001:db8:2::2")

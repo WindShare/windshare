@@ -58,7 +58,7 @@ func (a *Authority) udpBudgetLocked(entry *pathSockets, priority RecoveryPriorit
 		b.limit = max(0, b.free-b.reserve)
 	}
 	if needsStandby && a.hasOtherSessionLocked(entry.key) {
-		// Receivers in one generation share the same frozen primary plan.
+		// Receivers in one generation share the same mandatory IPs.
 		b.nextAdmission = entry.requested.admissionCost()
 	}
 	return b

@@ -3,6 +3,7 @@ package nativepeer
 import (
 	"log/slog"
 	"net/netip"
+	"slices"
 
 	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/reachability"
@@ -18,18 +19,33 @@ type localAddressPlan struct {
 	primaryEgresses map[netip.Addr][]string
 }
 
+// The same IP can have multiple eligible gateways. Keep the interface
+// preference that produced these ports, including across warm ICE retries
+// and late TCP binds. Published owner lists are immutable.
+type pathAllocation struct {
+	lease           *socketauthority.Lease
+	primaryEgresses map[netip.Addr][]string
+}
+
+func (p localAddressPlan) allocation(lease *socketauthority.Lease) pathAllocation {
+	return pathAllocation{lease: lease, primaryEgresses: p.primaryEgresses}
+}
+
 func (n *NativePeerConnectivity) retainNetworkLocked(plan hostaddress.Plan) bool {
 	current := n.addresses.inputs
 	bound := n.config.Sockets.BoundHostOnly(n.generation)
 	if !plan.Preserves(current, bound) {
 		return false
 	}
-	// Unbound standbys follow the latest preference. Warm sockets, ICE
-	// facts and gateway ownership still belong to the live generation.
-	n.addresses.inputs = plan
-	n.addresses.sockets.HostOnly = plan.HostOnly.IP
+	reordered := !slices.Equal(current.Primary, plan.Primary)
+	if reordered {
+		n.addresses = planLocalAddresses(n.generation, plan)
+	} else {
+		n.addresses.inputs = plan
+		n.addresses.sockets.HostOnly = plan.HostOnly.IP
+	}
 	slog.Debug("direct_network_retained", "observation", n.lastObservation, "generation", n.generation,
-		"standby_changed", current.HostOnly != plan.HostOnly, "bound_host_sockets", len(bound))
+		"primary_reordered", reordered, "standby_changed", current.HostOnly != plan.HostOnly, "bound_host_sockets", len(bound))
 	return true
 }
 
@@ -54,7 +70,7 @@ func (n *NativePeerConnectivity) pathEndpointsLocked(path *pathResources) []reac
 	endpoints := make([]reachability.Endpoint, 0, len(udp)+len(tcp))
 	add := func(locals []netip.AddrPort, protocol reachability.Protocol) {
 		for _, local := range locals {
-			owners := n.addresses.primaryEgresses[local.Addr()]
+			owners := path.primaryEgresses[local.Addr()]
 			if len(owners) == 0 {
 				continue
 			}

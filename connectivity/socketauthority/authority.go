@@ -159,7 +159,7 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool, 
 			a.mu.Lock()
 			continue
 		}
-		if !entry.requested.sameRequest(plan) {
+		if !entry.requested.sameBindings(plan) {
 			return nil, ErrInvalid
 		}
 		if entry.owner != nil {

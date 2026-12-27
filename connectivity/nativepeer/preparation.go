@@ -249,11 +249,11 @@ func (p *PreparedAttempt) activateSocketsLocked(ctx context.Context) (*socketaut
 			return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
 		}
 	}
-	standby := n.addresses.sockets.HostOnly
+	priority := socketauthority.OrdinaryRecovery
 	if p.path.lease != nil && n.hasOtherDirectLocked(p.key) {
-		return p.permit.sockets.ActivateWithRecovery(standby, socketauthority.SpareCapacity)
+		priority = socketauthority.SpareCapacity
 	}
-	return p.permit.sockets.Activate(standby)
+	return p.permit.sockets.ActivatePlan(n.addresses.sockets, priority)
 }
 
 func (p *PreparedAttempt) canStartLocked(ctx context.Context) bool {
@@ -281,7 +281,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	var staleLease *socketauthority.Lease
 	if !path.lease.SameAllocation(lease) {
 		staleLease = n.detachLeaseLocked(path)
-		path.lease = lease
+		path.pathAllocation = n.addresses.allocation(lease)
 		previous := path.generation
 		path.generation = p.generation
 		n.detachProviderLocked(p.key, path)

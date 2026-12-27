@@ -88,12 +88,12 @@ type pathPermissions struct {
 func (p pathPermissions) any() bool { return p.translated || p.host }
 
 type pathResources struct {
+	pathAllocation
 	localSequence, remoteSequence uint64
 	remoteGeneration              [16]byte
 	remoteDemand                  bool
 	retired                       bool
 	remoteExpires, holdUntil      time.Time
-	lease                         *socketauthority.Lease
 	generation                    uint64
 	content                       bool
 	provider                      *PreparedAttempt
@@ -489,7 +489,7 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(path *pathResources)
 func (n *NativePeerConnectivity) detachLeaseLocked(path *pathResources) *socketauthority.Lease {
 	lease := path.lease
 	n.withdrawReachabilityLocked(path)
-	path.lease = nil
+	path.pathAllocation = pathAllocation{}
 	path.permissions = pathPermissions{}
 	return lease
 }
