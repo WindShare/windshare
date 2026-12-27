@@ -103,6 +103,83 @@ func TestMetricRefreshPreservesAdmittedPathUntilExitChanges(t *testing.T) {
 	}
 }
 
+func TestDarwinScopeChangeRefreshesNewAllocationsWithoutRevokingLiveSockets(t *testing.T) {
+	_, clock, makeNative := newAdmissionFixture(t, 0)
+	n := makeNative()
+	monitor := n.config.Monitor.(*testMonitor)
+	wifi, wired := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.3.1")
+	monitor.state = networkstate.State{
+		Addresses: []networkstate.Address{
+			{InterfaceIndex: 1, Class: networkstate.ClassWiFi, IP: wifi},
+			{InterfaceIndex: 2, Class: networkstate.ClassEthernet, IP: wired},
+			{InterfaceIndex: 2, Class: networkstate.ClassEthernet, IP: netip.MustParseAddr("2001:db8::1")},
+		},
+		Routes: []networkstate.Route{
+			{InterfaceIndex: 1, Family: 4, Scope: networkstate.ScopeGlobal, Gateway: netip.MustParseAddr("192.0.2.254")},
+			{InterfaceIndex: 2, Family: 4, Scope: networkstate.ScopeInterface, Gateway: netip.MustParseAddr("192.0.3.254")},
+			{InterfaceIndex: 2, Family: 6, Scope: networkstate.ScopeGlobal, Gateway: netip.MustParseAddr("fe80::1%2")},
+		},
+	}
+	start := func(req AttemptRequest) *PreparedAttempt {
+		t.Helper()
+		p, err := n.PrepareAttempt(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc, err := p.Start(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pc.Close() })
+		return p
+	}
+	req := request(1)
+	active := start(req)
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := active.path.lease
+	previous := lease.GenerationID()
+	checkRetained := func() {
+		t.Helper()
+		n.Maintain(t.Context())
+		snapshot, _, err := monitor.Poll(t.Context(), clock.Now())
+		if err != nil || snapshot.EgressGenerationID() <= previous {
+			t.Fatalf("scope change missed by outbound subscribers: %v, %v", snapshot, err)
+		}
+		previous = snapshot.EgressGenerationID()
+		if active.ctx.Err() != nil || active.path.lease != lease || n.NetworkGeneration() != lease.GenerationID() {
+			t.Fatal("scope change revoked an admitted path")
+		}
+		select {
+		case change := <-changes:
+			t.Fatalf("spurious direct restart: %+v", change)
+		default:
+		}
+	}
+	routes := monitor.state.Routes
+	routes[2].Scope = networkstate.ScopeInterface
+	checkRetained()
+	routes[0].Scope, routes[1].Scope = networkstate.ScopeInterface, networkstate.ScopeGlobal
+	checkRetained()
+	fresh := start(attemptFor(2))
+	if lease.PrimaryAddresses()[0] != wifi || fresh.path.lease.PrimaryAddresses()[0] != wired {
+		t.Fatal("new uplink preference lost or applied to a live lease")
+	}
+	routes[1].Gateway = netip.MustParseAddr("192.0.3.253")
+	n.Maintain(t.Context())
+	select {
+	case change := <-changes:
+		if !change.LocalNetworkChanged || active.ctx.Err() == nil || fresh.ctx.Err() == nil {
+			t.Fatalf("gateway replacement did not retire the old sockets: %+v", change)
+		}
+	default:
+		t.Fatal("missed gateway replacement")
+	}
+}
+
 func TestUnselectedIPv6RotationKeepsAdmittedProviderAndLease(t *testing.T) {
 	_, clock, makeNative := newAdmissionFixture(t, 0)
 	n := makeNative()

@@ -16,6 +16,16 @@ const (
 	RoutePolicyTCP
 )
 
+// RouteScope distinguishes explicit interface scoping from platforms that
+// report only numeric costs. A scoped default can still serve its own link.
+type RouteScope uint8
+
+const (
+	ScopeUnspecified RouteScope = iota
+	ScopeGlobal
+	ScopeInterface
+)
+
 // Route describes a default egress. In raw State, Source can be a prefix
 // from the main table. Snapshot resolves it to a single local IP or leaves
 // it unset for an interface-wide default. A policy lookup proves one IP.
@@ -23,13 +33,27 @@ const (
 type Route struct {
 	Source         netip.Prefix
 	Origin         RouteOrigin
+	Scope          RouteScope
 	InterfaceIndex int
 	Gateway        netip.Addr
 	Family         int
 	Metric         uint32
-	// A pair of /1s has a synthetic ICE metric. It never competes with
-	// a literal /0 on cost, even when they match the same source.
+	// A complementary pair covers the whole family but wins over a /0
+	// by destination specificity, independently of its scope and cost.
 	destinationBits uint8
+}
+
+// ComparePreference ranks routes for new candidates. Darwin reports scope
+// instead of cost. Only global pairs outrank ordinary global defaults, and
+// both kinds of interface-scoped default remain secondary.
+func (r Route) ComparePreference(other Route) int {
+	if r.Scope != other.Scope {
+		return cmp.Compare(r.Scope, other.Scope)
+	}
+	if r.Scope == ScopeGlobal && r.destinationBits != other.destinationBits {
+		return cmp.Compare(other.destinationBits, r.destinationBits)
+	}
+	return cmp.Compare(r.Metric, other.Metric)
 }
 
 func (r Route) AppliesTo(index int, ip netip.Addr) bool {
@@ -65,7 +89,7 @@ func normalizeRoutes(routes []Route, addresses []Address) []Route {
 
 func compareRoutes(a, b Route) int {
 	if n := cmp.Or(cmp.Compare(a.Family, b.Family), cmp.Compare(a.Origin, b.Origin),
-		cmp.Compare(a.Metric, b.Metric), cmp.Compare(a.InterfaceIndex, b.InterfaceIndex)); n != 0 {
+		a.ComparePreference(b), cmp.Compare(a.InterfaceIndex, b.InterfaceIndex)); n != 0 {
 		return n
 	}
 	return cmp.Or(a.Gateway.Compare(b.Gateway), a.Source.Compare(b.Source), cmp.Compare(a.destinationBits, b.destinationBits))

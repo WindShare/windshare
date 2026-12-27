@@ -76,7 +76,7 @@ func samePrimaryBindings(a, b []Candidate) bool {
 // Preserves checks the dependencies of the live generation. A preferred
 // standby that never bound cannot invalidate any of its sockets.
 func (p Plan) Preserves(previous Plan, boundHostOnly []netip.Addr) bool {
-	if !p.required.SameNetwork(previous.required) || !samePrimaryBindings(p.Primary, previous.Primary) {
+	if !p.required.SameBindings(previous.required) || !samePrimaryBindings(p.Primary, previous.Primary) {
 		return false
 	}
 	for _, ip := range boundHostOnly {

@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -60,10 +61,10 @@ func TestDarwinSplitDefaultIdentity(t *testing.T) {
 	c.add(router, false, defaultPrefix)
 	c.add(alternate, false, lowerHalf)
 	want := []Route{
-		{InterfaceIndex: 14, Family: 4, Metric: darwinRouteMetricSplit},
-		{InterfaceIndex: 14, Family: 6, Metric: darwinRouteMetricSplit},
-		{InterfaceIndex: 14, Family: 4, Gateway: router.gateway, Metric: darwinRouteMetricGlobal},
-		{InterfaceIndex: 14, Family: 4, Gateway: alternate.gateway, Metric: darwinRouteMetricSplit},
+		{InterfaceIndex: 14, Family: 4, Scope: ScopeGlobal, destinationBits: 1},
+		{InterfaceIndex: 14, Family: 6, Scope: ScopeGlobal, destinationBits: 1},
+		{InterfaceIndex: 14, Family: 4, Gateway: router.gateway, Scope: ScopeGlobal},
+		{InterfaceIndex: 14, Family: 4, Gateway: alternate.gateway, Scope: ScopeGlobal, destinationBits: 1},
 	}
 	if got := c.defaults(); !slices.Equal(got, want) {
 		t.Fatalf("defaults = %v, want %v", got, want)
@@ -93,7 +94,7 @@ func TestDarwinSplitPreservesUplinkChanges(t *testing.T) {
 		t.Helper()
 		r := s.Routes()
 		if len(r) != 3 || r[0].InterfaceIndex != vpn.index || r[1].InterfaceIndex != primary ||
-			r[0].Metric >= r[1].Metric || r[1].Metric >= r[2].Metric {
+			r[0].ComparePreference(r[1]) >= 0 || r[1].ComparePreference(r[2]) >= 0 {
 			t.Fatalf("primary=%d: routes=%v", primary, r)
 		}
 	}
@@ -106,12 +107,17 @@ func TestDarwinScopedHalvesStaySecondary(t *testing.T) {
 	var c darwinRouteCollector
 	c.add(key, true, lowerHalf)
 	c.add(key, true, upperHalf)
-	if got := c.defaults(); len(got) != 1 || got[0].Metric != darwinRouteMetricScoped {
+	scoped := State{Routes: c.defaults()}
+	if got := scoped.Routes; len(got) != 1 || got[0].Scope != ScopeInterface || got[0].destinationBits != 1 {
 		t.Fatalf("scoped pair: %v", got)
 	}
 	c.add(key, false, defaultPrefix)
-	if got := c.defaults(); len(got) != 1 || got[0].Metric != darwinRouteMetricGlobal {
+	global := State{Routes: c.defaults()}
+	if got := global.Routes; len(got) != 1 || got[0].Scope != ScopeGlobal || got[0].destinationBits != 0 {
 		t.Fatalf("duplicate scoped and global routes: %v", got)
+	}
+	if global.Routes[0].ComparePreference(scoped.Routes[0]) >= 0 || !global.SameBindings(scoped) {
+		t.Fatal("a stronger default on the same router should only change preference for new allocations")
 	}
 }
 
@@ -124,4 +130,48 @@ func TestDarwinTunnelNextHop(t *testing.T) {
 			t.Fatalf("global tunnel default with %v: %v, %t", gw, got, ok)
 		}
 	}
+}
+
+func TestDarwinScopeAndCoverageWakeEgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wifi := darwinRouteKey{family: 4, index: 4, gateway: netip.MustParseAddr("192.168.4.1")}
+		vpn := darwinRouteKey{family: 4, index: 14}
+		state := func(scoped bool, coverage routeCoverage, tunnel bool) State {
+			var c darwinRouteCollector
+			c.add(wifi, scoped, coverage)
+			if tunnel {
+				c.add(vpn, false, splitDefault)
+			}
+			return State{Addresses: []Address{address("192.168.4.2", wifi.index)}, Routes: c.defaults()}
+		}
+		source := &fakeSource{state: state(false, defaultPrefix, false)}
+		watcher := NewWatcher(WatcherConfig{Source: source, Interval: time.Hour})
+		defer watcher.Close()
+		var wakes int
+		go watcher.WatchEgress(t.Context(), func() { wakes++ })
+		synctest.Wait()
+
+		settle := func(next State, wantWakes int) {
+			t.Helper()
+			source.state = next
+			for range 2 {
+				time.Sleep(DefaultPollInterval)
+				if _, _, err := watcher.Step(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			synctest.Wait()
+			if wakes != wantWakes {
+				t.Fatalf("routes %v: got %d egress wakes, want %d", next.Routes, wakes, wantWakes)
+			}
+		}
+		settle(state(true, defaultPrefix, false), 1)
+		settle(state(false, defaultPrefix, false), 2)
+		settle(state(false, splitDefault, false), 3)
+		settle(state(true, splitDefault, false), 4)
+		settle(state(true, defaultPrefix, false), 5)
+		settle(state(true, defaultPrefix, true), 6)
+		settle(state(false, defaultPrefix, true), 7)
+		settle(state(false, defaultPrefix, true), 7)
+	})
 }

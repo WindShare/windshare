@@ -121,13 +121,16 @@ func (a State) sameLinks(b State) bool {
 		slices.EqualFunc(a.Addresses, b.Addresses, Address.Equivalent)
 }
 
-// SameNetwork compares the forwarding and binding dependencies of two
-// normalized views. New allocations still see the latest numeric metrics.
+// SameNetwork compares outbound forwarding, including the scope of a
+// default even when its position in the ordered list hasn't changed.
 func (a State) SameNetwork(b State) bool {
-	if !a.sameLinks(b) || len(a.Routes) != len(b.Routes) {
-		return false
-	}
-	return slices.Equal(a.Routes, b.Routes) || slices.Equal(a.forwardingOrder(b.exits), b.forwardingOrder(a.exits))
+	return outboundRoutes.equal(a, b)
+}
+
+// SameBindings compares the link, source and gateway evidence that an
+// existing allocation depends on. New allocations see the full snapshot.
+func (a State) SameBindings(b State) bool {
+	return boundRoutes.equal(a, b)
 }
 
 func (a Address) Equivalent(b Address) bool {

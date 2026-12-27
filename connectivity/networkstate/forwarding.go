@@ -101,14 +101,37 @@ func (s State) sameExits(other State) bool {
 	return true
 }
 
+type routeView uint8
+
+const (
+	outboundRoutes routeView = iota
+	boundRoutes
+)
+
+func (v routeView) equal(a, b State) bool {
+	if !a.sameLinks(b) || len(a.Routes) != len(b.Routes) {
+		return false
+	}
+	return slices.Equal(a.Routes, b.Routes) || slices.Equal(v.forwardingOrder(a, b.exits), v.forwardingOrder(b, a.exits))
+}
+
 // Explicit exits already capture destination, source and cost precedence.
 // Compare their binding and gateway identities separately from ICE rank.
 // Other families and policy tables retain their own relative order and ties.
-func (s State) forwardingOrder(other mainExits) []Route {
+func (v routeView) forwardingOrder(s State, other mainExits) []Route {
 	view := slices.Clone(s.Routes)
 	var previous Route
 	var rank uint32
 	for i, route := range s.Routes {
+		if route.Scope != ScopeUnspecified {
+			// A change in where unbound traffic goes cannot revoke a socket
+			// on the same interface with the same usable next hop.
+			if v == boundRoutes {
+				view[i].Scope = ScopeInterface
+				view[i].destinationBits = 0
+			}
+			continue
+		}
 		if route.Origin == RouteMain && (len(s.exits.family(route.Family)) > 0 || len(other.family(route.Family)) > 0) {
 			view[i].Metric = 0
 			view[i].destinationBits = 0

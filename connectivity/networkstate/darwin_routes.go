@@ -2,14 +2,6 @@ package networkstate
 
 import "net/netip"
 
-// Darwin has no comparable numeric route metrics. Stable ranks preserve a
-// change of primary physical uplink even while a VPN covers both /1s.
-const (
-	darwinRouteMetricSplit uint32 = iota
-	darwinRouteMetricGlobal
-	darwinRouteMetricScoped
-)
-
 type darwinRouteKey struct {
 	family  int
 	index   int
@@ -39,16 +31,18 @@ type darwinRouteCoverage struct {
 	global, scoped routeCoverage
 }
 
-func (c darwinRouteCoverage) metric() (uint32, bool) {
+func (c darwinRouteCoverage) effectiveDefault() (RouteScope, uint8) {
 	switch {
 	case c.global&splitDefault == splitDefault:
-		return darwinRouteMetricSplit, true
+		return ScopeGlobal, 1
 	case c.global&defaultPrefix != 0:
-		return darwinRouteMetricGlobal, true
-	case c.scoped&defaultPrefix != 0 || c.scoped&splitDefault == splitDefault:
-		return darwinRouteMetricScoped, true
+		return ScopeGlobal, 0
+	case c.scoped&splitDefault == splitDefault:
+		return ScopeInterface, 1
+	case c.scoped&defaultPrefix != 0:
+		return ScopeInterface, 0
 	default:
-		return 0, false
+		return ScopeUnspecified, 0
 	}
 }
 
@@ -76,8 +70,11 @@ func (c *darwinRouteCollector) add(key darwinRouteKey, scoped bool, prefix route
 func (c *darwinRouteCollector) defaults() []Route {
 	routes := make([]Route, 0, len(c.order))
 	for _, key := range c.order {
-		if metric, ok := c.coverage[key].metric(); ok {
-			routes = append(routes, Route{Family: key.family, InterfaceIndex: key.index, Gateway: key.gateway, Metric: metric})
+		if scope, bits := c.coverage[key].effectiveDefault(); scope != ScopeUnspecified {
+			routes = append(routes, Route{
+				Family: key.family, InterfaceIndex: key.index, Gateway: key.gateway,
+				Scope: scope, destinationBits: bits,
+			})
 		}
 	}
 	return routes
