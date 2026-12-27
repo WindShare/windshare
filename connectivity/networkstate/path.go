@@ -129,6 +129,34 @@ func (before State) RetainsSourceGateways(after State, source netip.Addr) bool {
 	return len(old) != 0
 }
 
+// A grant tied to one default router can survive loss of a sibling default.
+// Policy routing can take permission away from a single transport even when
+// the main route is still listed. Leave those cases to the full comparison.
+func (before State) RetainsMappingRoute(after State, source netip.Addr, index int, router netip.Addr) bool {
+	a, b := before.forSourceWithDiscovery(source), after.forSourceWithDiscovery(source)
+	if !a.sameAttachments(b) || !router.IsValid() || router.Is4() != source.Is4() {
+		return false
+	}
+	attached := func(addr Address) bool { return addr.InterfaceIndex == index && addr.IP == source }
+	if !slices.ContainsFunc(a.Addresses, attached) {
+		return false
+	}
+	onRoute := func(s State) bool {
+		found := false
+		for _, route := range s.Routes {
+			if !route.AppliesTo(index, source) {
+				continue
+			}
+			if route.Origin != RouteMain {
+				return false
+			}
+			found = found || route.Gateway == router
+		}
+		return found
+	}
+	return onRoute(a) && onRoute(b)
+}
+
 func (s State) boundHop(path BoundPath) routeHop {
 	half := destinationHalf(path.Destination)
 	var hop routeHop

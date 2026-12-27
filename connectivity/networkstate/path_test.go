@@ -10,6 +10,33 @@ func compareObservedPath(a, b State, path BoundPath) PathContinuity {
 	return a.ComparePath(b, a.ObservePath(path, nil), b.ObservePath(path, nil))
 }
 
+func TestMappingRouteRequiresContinuousSourcePermission(t *testing.T) {
+	local := address("192.168.1.2", 2)
+	router := netip.MustParseAddr("192.168.1.1")
+	primary := Route{InterfaceIndex: 2, Family: 4, Gateway: router}
+	backup := Route{InterfaceIndex: 2, Family: 4, Gateway: netip.MustParseAddr("192.168.1.254"), Metric: 20}
+	before := State{Addresses: []Address{local}, Routes: []Route{primary, backup}}
+	after := State{Addresses: []Address{local}, Routes: []Route{primary}}
+	if before.RetainsSourceGateways(after, local.IP) || !before.RetainsMappingRoute(after, local.IP, 2, router) ||
+		before.RetainsMappingRoute(after, local.IP, 2, backup.Gateway) || before.RetainsMappingRoute(after, local.IP, 3, router) {
+		t.Fatal("only the surviving gateway on the original adapter may retain a grant")
+	}
+	for _, mutate := range []func(*State){
+		func(s *State) { s.ResumeSequence++ },
+		func(s *State) { s.Addresses[0].AdapterID = "replacement" },
+		func(s *State) { s.Routes[0].Source = netip.MustParsePrefix("192.168.1.3/32") },
+		func(s *State) {
+			s.Routes = append(s.Routes, Route{InterfaceIndex: 2, Family: 4, Origin: RoutePolicyUDP, Source: netip.PrefixFrom(local.IP, 32)})
+		},
+	} {
+		changed := State{Addresses: []Address{local}, Routes: []Route{primary}}
+		mutate(&changed)
+		if before.RetainsMappingRoute(changed, local.IP, 2, router) {
+			t.Fatal("a router address alone cannot establish mapping continuity")
+		}
+	}
+}
+
 func TestBoundPathRequiresContinuousAttachment(t *testing.T) {
 	local := address("192.168.1.2", 2)
 	local.OnLinkPrefix = netip.MustParsePrefix("192.168.1.0/24")

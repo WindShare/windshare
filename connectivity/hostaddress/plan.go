@@ -113,6 +113,10 @@ func (t Transition) PreservesSourceGateways(ip netip.Addr) bool {
 	return t.SameGateways || t.previous.primarySources.RetainsSourceGateways(t.next.primarySources, ip)
 }
 
+func (t Transition) PreservesMappingRoute(ip netip.Addr, index int, router netip.Addr) bool {
+	return t.previous.primarySources.RetainsMappingRoute(t.next.primarySources, ip, index, router)
+}
+
 // Forwarding rank and unrelated exits can change without moving the
 // gateway. Require a continuous local attachment to this specific hop.
 func (t Transition) PreservesGateway(index int, router netip.Addr) bool {

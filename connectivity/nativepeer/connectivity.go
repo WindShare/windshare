@@ -314,10 +314,14 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	}
 	n.lastObservation = snapshot.GenerationID()
 	if n.generation != 0 {
-		bindings := n.config.Sockets.ReconcileBindings(transition, n.preservedSelectionsLocked(transition, checks))
+		var mappings reachability.RetainedMappings
+		if !transition.SameGateways {
+			mappings = n.config.Reachability.RetainMappingRoutes(transition)
+		}
+		bindings := n.config.Sockets.ReconcileBindings(transition, n.preservedSelectionsLocked(transition, checks, mappings))
 		retained = bindings.Retained
 		if retained > 0 && !transition.SamePrimaryBindings() {
-			n.reconcileMappingBindingsLocked(transition, bindings)
+			n.reconcileMappingBindingsLocked(mappings, bindings)
 			n.notifyRecoveryLocked(plan, transition)
 		}
 		if n.canRetainNetworkLocked(transition, bindings) {

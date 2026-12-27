@@ -437,6 +437,7 @@ func (a *Authority) settleWriteLocked(key resourceKey, r *resource, result *gate
 	var term *leaseTerm
 	if accepted && result.Status == LeaseGranted {
 		term = result.confirmedTerm(now)
+		term.grant = r.creation.grantFor(result, now)
 	}
 	claim.finish(term)
 	return term, accepted
@@ -622,7 +623,7 @@ func (term *leaseTerm) current(now time.Time) bool {
 
 func (term *leaseTerm) fact(key resourceKey) Fact {
 	return Fact{
-		Endpoint: key.endpoint, Scope: key.scope, External: term.lease.External,
+		Endpoint: key.endpoint, Scope: key.scope, grant: term.grant, External: term.lease.External,
 		ExpiresAt: term.expires, Kind: term.lease.Kind, GatewayID: term.lease.GatewayID,
 	}
 }

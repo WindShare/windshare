@@ -7,6 +7,49 @@ import (
 	"time"
 )
 
+func (retainedRouter) PreservesSourceGateways(netip.Addr) bool { return false }
+
+func (router retainedRouter) PreservesMappingRoute(ip netip.Addr, index int, gateway netip.Addr) bool {
+	return ip == testDemand(time.Time{}).Endpoint.Local.Addr() && index == 7 && router.PreservesGateway(index, gateway)
+}
+
+func TestMappingRecoveryAfterBackupWithdrawal(t *testing.T) {
+	const lifetime = 8 * time.Second
+	now := time.Unix(100, 0)
+	owner := &routedGateway{router: netip.MustParseAddr("192.168.1.1")}
+	backup := &routedGateway{router: netip.MustParseAddr("192.168.1.254")}
+	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{owner, backup}, LeaseTTL: lifetime})
+	defer a.Close(t.Context())
+	if err := a.SetDemand(testDemand(now)); err != nil {
+		t.Fatal(err)
+	}
+	a.Reconcile(t.Context(), nil)
+	now = now.Add(DefaultHeadStart)
+	a.Reconcile(t.Context(), nil)
+	first := a.Facts()[0].MappingBinding
+	change := retainedRouter(owner.router)
+	if !a.RetainMappingRoutes(change).Preserves(first) {
+		t.Fatal("lost the original grant")
+	}
+	// The original router is temporarily excluded at expiry. Only a
+	// surviving fallback may use that window before reinstallation.
+	now = now.Add(lifetime)
+	a.Reconcile(t.Context(), nil)
+	if backup.creates != 0 || len(a.Facts()) != 0 {
+		t.Fatal("a withdrawn fallback received a new request")
+	}
+	now = now.Add(DefaultOperationTimeout)
+	a.Reconcile(t.Context(), nil)
+	if owner.creates != 2 || len(a.Facts()) != 1 {
+		t.Fatal("missing reinstalled grant")
+	}
+	next := a.Facts()[0].MappingBinding
+	kept := a.RetainMappingRoutes(change)
+	if kept.Preserves(first) || !kept.Preserves(next) {
+		t.Fatal("same tuple and server identifiers resurrected an expired grant")
+	}
+}
+
 func TestGrantDeadlineAndIndependentFallback(t *testing.T) {
 	const lifetime = time.Second
 	for _, tc := range []struct {

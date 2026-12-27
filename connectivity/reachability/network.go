@@ -3,12 +3,90 @@ package reachability
 import (
 	"log/slog"
 	"net/netip"
+	"slices"
 	"strconv"
 )
 
 // GatewayContinuity compares two settled observations without any gateway I/O.
 type GatewayContinuity interface {
 	PreservesGateway(index int, router netip.Addr) bool
+}
+
+// MappingRoutes checks settled network evidence without gateway I/O.
+type MappingRoutes interface {
+	PreservesSourceGateways(source netip.Addr) bool
+	PreservesMappingRoute(source netip.Addr, index int, router netip.Addr) bool
+}
+
+// RetainedMappings records the same decision for the ICE owner and the
+// authority. A live grant on a reused port cannot vouch for an older pair.
+// The zero value describes an unchanged gateway catalog.
+type RetainedMappings struct {
+	sources map[netip.Addr]bool
+	grants  map[resourceKey]*mappingGrant
+}
+
+func (m RetainedMappings) Preserves(binding MappingBinding) bool {
+	return m.sources == nil || m.sources[binding.Endpoint.Local.Addr()] ||
+		binding.grant != nil && m.grants[resourceKey{binding.Endpoint, binding.Scope}] == binding.grant
+}
+
+func (m RetainedMappings) PreservesEndpoint(e Endpoint) bool {
+	return m.sources == nil || m.sources[e.Local.Addr()] || m.grants[resourceKey{endpoint: e}] != nil
+}
+
+// RetainMappingRoutes runs after destination lookups. A lease may have
+// expired or changed owners while the caller was outside its lock.
+func (a *Authority) RetainMappingRoutes(change MappingRoutes) RetainedMappings {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.config.Now()
+	kept := RetainedMappings{sources: make(map[netip.Addr]bool)}
+	a.retainBindingsLocked(func(key resourceKey) bool {
+		ip := key.endpoint.Local.Addr()
+		stable, checked := kept.sources[ip]
+		if !checked {
+			stable = change.PreservesSourceGateways(ip)
+			kept.sources[ip] = stable
+		}
+		if stable || kept.grants[key] != nil {
+			return true
+		}
+		r := a.resources[key]
+		if !a.currentBinding(key, r) || !r.term.current(now) {
+			return false
+		}
+		grant := r.term.grant
+		index, err := strconv.Atoi(key.endpoint.Egress)
+		if err != nil || grant == nil || !change.PreservesMappingRoute(ip, index, grant.router) {
+			return false
+		}
+		if kept.grants == nil {
+			kept.grants = make(map[resourceKey]*mappingGrant)
+		}
+		kept.grants[key] = grant
+		r.creation.retainRoutes(change, ip, index)
+		slog.Debug("gateway_grant_retained", "generation", key.endpoint.Generation,
+			"egress", key.endpoint.Egress, "protocol", key.endpoint.Protocol, "fallback_slots", len(r.creation.slots))
+		return true
+	})
+	return kept
+}
+
+// The route permitting discovery may differ from the responding server.
+func (g *gatewayCandidate) route() netip.Addr {
+	if source, ok := g.Gateway.(discoveryGateway); ok {
+		return source.DiscoveryRouter()
+	}
+	return g.router
+}
+
+// A later renewal failure must not reopen the removed backup.
+func (p *creationPlan) retainRoutes(change MappingRoutes, ip netip.Addr, index int) {
+	p.slots = slices.DeleteFunc(p.slots, func(slot creationSlot) bool {
+		router := slot.candidate.route()
+		return !router.IsValid() || !change.PreservesMappingRoute(ip, index, router)
+	})
 }
 
 // RetainBindings ends a socket's ownership even during idle grace. A later
@@ -18,13 +96,17 @@ type GatewayContinuity interface {
 func (a *Authority) RetainBindings(preserves func(Endpoint) bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.retainBindingsLocked(func(key resourceKey) bool { return preserves(key.endpoint) })
+}
+
+func (a *Authority) retainBindingsLocked(preserves func(resourceKey) bool) {
 	for id, d := range a.demands {
-		if !preserves(d.Endpoint) {
+		if !preserves(resourceKey{d.Endpoint, d.Scope}) {
 			delete(a.demands, id)
 		}
 	}
 	for key, r := range a.resources {
-		if r.retired || preserves(key.endpoint) {
+		if r.retired || preserves(key) {
 			continue
 		}
 		r.retired = true

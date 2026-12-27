@@ -10,6 +10,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/hostaddress"
+	"github.com/windshare/windshare/connectivity/networkstate"
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
 
@@ -35,6 +37,54 @@ func provisionedPCP(t *testing.T, counts ...byte) *discoveredPCP {
 
 func provisionedServer(host byte) netip.AddrPort {
 	return netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 168, 1, host}), controlPort)
+}
+
+func TestPCPGrantTracksItsAdmittedRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		groups []byte
+		keep   bool
+	}{
+		{"default router", nil, true},
+		{"DHCP server at the same IP", []byte{1}, false},
+		{"DHCP aliases", []byte{2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := provisionedPCP(t, tc.groups...)
+				p.fallback.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+					return pcpResponse(body), nil
+				}
+				a := r.New(r.Config{Gateways: []r.Gateway{p}})
+				defer a.Close(t.Context())
+				d := r.Demand{ID: "download", Endpoint: request().Endpoint, Content: true, Until: time.Now().Add(r.DefaultDemandTTL)}
+				if err := a.SetDemand(d); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+				time.Sleep(r.DefaultHeadStart)
+				a.Reconcile(t.Context(), nil)
+				if len(a.Facts()) != 1 {
+					t.Fatal("missing PCP grant")
+				}
+				selected := a.Facts()[0].MappingBinding
+				a.Withdraw(d.ID)
+				var observer networkstate.Observer
+				after := dualStackDiscoverySnapshot(&observer)
+				state := after.State()
+				state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: 7, Family: 4, Gateway: provisionedServer(9).Addr(), Metric: 30})
+				before, _ := observer.Observe(state, time.Now())
+				kept := a.RetainMappingRoutes(hostaddress.PlanFor(after).TransitionFrom(hostaddress.PlanFor(before)))
+				if kept.Preserves(selected) != tc.keep || len(a.Facts()) != 0 {
+					t.Fatal("a discovery address became authority for an unrelated lease or published an idle grant")
+				}
+				eligible := a.MappingsForSelection([]r.Endpoint{d.Endpoint})
+				if (len(eligible) == 1) != tc.keep {
+					t.Fatal("only the surviving default grant is eligible during grace", eligible)
+				}
+			})
+		})
+	}
 }
 
 func delayedPCPResponse(ctx context.Context, body []byte, delay time.Duration) ([]byte, error) {

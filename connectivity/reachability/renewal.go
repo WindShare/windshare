@@ -1,6 +1,9 @@
 package reachability
 
-import "time"
+import (
+	"net/netip"
+	"time"
+)
 
 // The last attempt still fits inside the second half of a default lease,
 // leaving room for gateway latency. Shorter terms can exhaust time first.
@@ -14,12 +17,49 @@ const (
 // duplicate-write exclusion and retry schedule answer different questions.
 type leaseTerm struct {
 	claim       *mappingClaim
+	grant       *mappingGrant
 	gateway     *gatewayCandidate
 	lease       Lease
 	confirmedAt time.Time
 	expires     time.Time
 	mapping     mappingRecord
 	renewal     renewalPlan
+}
+
+// A port may be re-granted with the same tuple and protocol identifiers.
+// Only uninterrupted renewals share the original ICE selection's identity.
+type mappingGrant struct {
+	router netip.Addr
+}
+
+func (p *creationPlan) grantFor(result *gatewayResult, received time.Time) *mappingGrant {
+	router := result.gateway.route()
+	if _, discovered := result.gateway.Gateway.(discoveryGateway); discovered {
+		// DHCP can provision a server independent of its discovery route,
+		// even at the same IP. Use the offer admitted for this write.
+		slot := p.slotFor(result.gateway)
+		if slot == nil || slot.discovery.current.Source != DefaultRouterFallback || result.Router.Server.Addr() != router {
+			return nil
+		}
+	}
+	if selected := result.Router; selected.Server.IsValid() || len(selected.Group) != 0 {
+		server := selected.Server.Addr()
+		if len(selected.Group) != 1 || selected.Group[0] != server || router.IsValid() && router != server {
+			return nil
+		}
+		router = server
+	}
+	if !router.IsValid() {
+		return nil
+	}
+	previous := result.previous
+	if previous.live(received) && previous.grant != nil && previous.grant.router == router &&
+		result.Restart == nil && previous.gateway == result.gateway &&
+		previous.lease.External == result.Lease.External && previous.lease.GatewayID == result.Lease.GatewayID &&
+		previous.lease.ResourceID == result.Lease.ResourceID {
+		return previous.grant
+	}
+	return &mappingGrant{router: router}
 }
 
 type renewalPlan struct {

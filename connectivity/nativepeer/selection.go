@@ -17,14 +17,14 @@ type selectedPair struct {
 	path       networkstate.BoundPath
 	route      networkstate.PathObservation
 	advertised netip.AddrPort
-	mapping    reachability.Endpoint
+	mapping    reachability.MappingBinding
 }
 
 func (p *PreparedAttempt) selectedMapping() reachability.Endpoint {
 	if p.selected == nil {
 		return reachability.Endpoint{}
 	}
-	return p.selected.mapping
+	return p.selected.mapping.Endpoint
 }
 
 func (p *PreparedAttempt) recordSelectedPair(pair *pionpeer.PairFacts) {
@@ -64,9 +64,9 @@ func (p *PreparedAttempt) recordSelectedPair(pair *pionpeer.PairFacts) {
 		selected.route = plan.ObservePath(selected.path, nil)
 	}
 	// A translated address can be selected even for a nearby peer.
-	if selected.advertised == selected.mapping.Local && selected.route.OnLink() {
+	if selected.advertised == selected.mapping.Endpoint.Local && selected.route.OnLink() {
 		local := *selected
-		local.mapping = reachability.Endpoint{}
+		local.mapping = reachability.MappingBinding{}
 		selected = &local
 	}
 	p.setSelectedLocked(selected, pair.Protocol)
@@ -104,7 +104,7 @@ func resolveSelectedPair(pair pionpeer.PairFacts, lease *socketauthority.Lease, 
 	if !base.IsValid() && slices.Contains(sockets, local) {
 		base = local
 	}
-	var mapping reachability.Endpoint
+	var mapping reachability.MappingBinding
 	for _, fact := range facts {
 		if fact.GatewayID == "" || fact.Endpoint.Protocol != protocol || (fact.External != local && fact.Endpoint.Local != local) {
 			continue
@@ -117,7 +117,7 @@ func resolveSelectedPair(pair pionpeer.PairFacts, lease *socketauthority.Lease, 
 			}
 			return nil
 		}
-		base, mapping = fact.Endpoint.Local, fact.Endpoint
+		base, mapping = fact.Endpoint.Local, fact.MappingBinding
 	}
 	if !slices.Contains(sockets, base) {
 		return nil
@@ -162,11 +162,6 @@ func (n *NativePeerConnectivity) checkRoutesLocked(plan hostaddress.Plan, change
 		if path.bindingPreserved(change, src) {
 			continue
 		}
-		// A stable forwarding decision cannot replace a lost port mapping.
-		// Without its original grant there is no path exception to verify.
-		if pair.mapping.Local.IsValid() && !change.PreservesSourceGateways(src) {
-			continue
-		}
 		if checks == nil {
 			checks = make(routeChecks)
 		}
@@ -185,7 +180,7 @@ func (n *NativePeerConnectivity) checkRoutesLocked(plan hostaddress.Plan, change
 	return checks
 }
 
-func (n *NativePeerConnectivity) preservedSelectionsLocked(change hostaddress.Transition, checks routeChecks) socketauthority.PreservedSelections {
+func (n *NativePeerConnectivity) preservedSelectionsLocked(change hostaddress.Transition, checks routeChecks, mappings reachability.RetainedMappings) socketauthority.PreservedSelections {
 	var selected socketauthority.PreservedSelections
 	for key, path := range n.paths {
 		pair := path.admittedSelection()
@@ -196,10 +191,12 @@ func (n *NativePeerConnectivity) preservedSelectionsLocked(change hostaddress.Tr
 		source := pair.path.Source
 		if !path.bindingPreserved(change, source) {
 			continuity := change.ComparePath(pair.route, checks[pair])
+			mapped := pair.mapping.Endpoint.Local.IsValid()
+			lostMapping := mapped && !mappings.Preserves(pair.mapping)
 			slog.Debug("direct_selected_path_checked", "generation", p.generation, "observation", n.lastObservation,
 				"session", key.session, "path", key.path, "attempt", p.request.Binding.AttemptID,
-				"continuity", continuity, "mapped", pair.mapping.Local.IsValid())
-			if continuity != networkstate.PathPreserved {
+				"continuity", continuity, "mapped", mapped, "lost_mapping", lostMapping)
+			if continuity != networkstate.PathPreserved || lostMapping {
 				continue
 			}
 		}
@@ -211,24 +208,14 @@ func (n *NativePeerConnectivity) preservedSelectionsLocked(change hostaddress.Tr
 	return selected
 }
 
-func (n *NativePeerConnectivity) reconcileMappingBindingsLocked(change hostaddress.Transition, changes socketauthority.BindingChanges) {
-	preserved := make(map[netip.Addr]bool)
-	keep := func(endpoint reachability.Endpoint) bool {
-		if changes.LostPort(endpoint.Generation, endpoint.Local, endpoint.Protocol == reachability.TCP) {
-			return false
-		}
-		ip := endpoint.Local.Addr()
-		valid, checked := preserved[ip]
-		if !checked {
-			valid = change.PreservesSourceGateways(ip)
-			preserved[ip] = valid
-		}
-		return valid
+func (n *NativePeerConnectivity) reconcileMappingBindingsLocked(mappings reachability.RetainedMappings, changes socketauthority.BindingChanges) {
+	bound := func(endpoint reachability.Endpoint) bool {
+		return !changes.LostPort(endpoint.Generation, endpoint.Local, endpoint.Protocol == reachability.TCP)
 	}
-	n.config.Reachability.RetainBindings(keep)
+	n.config.Reachability.RetainBindings(bound)
 	for _, path := range n.paths {
 		for endpoint := range path.demandIDs {
-			if !keep(endpoint) {
+			if !bound(endpoint) || !mappings.PreservesEndpoint(endpoint) {
 				delete(path.demandIDs, endpoint)
 			}
 		}
