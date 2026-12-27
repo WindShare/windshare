@@ -17,39 +17,40 @@ type Plan struct {
 // Older providers can still depend on sources outside the admission limit.
 type bindingEvidence struct {
 	primarySources networkstate.State
-	standbys       map[netip.Addr][]networkstate.Address
+	localIPv6      map[netip.Addr][]networkstate.Address
 }
 
 func PlanFor(snapshot networkstate.Snapshot) Plan {
 	facts := snapshot.State()
 	selection, routes := selectCandidates(facts.Addresses, facts.Routes)
 	plan := Plan{Selection: selection}
+	// A host-only socket still depends on the same adapters after its IP
+	// gains a public exit. Socket admission can collapse duplicate IPs.
+	for _, a := range facts.Addresses {
+		if !networkstate.IsGlobalIPv6(a.IP) {
+			continue
+		}
+		if plan.localIPv6 == nil {
+			plan.localIPv6 = make(map[netip.Addr][]networkstate.Address)
+		}
+		plan.localIPv6[a.IP] = append(plan.localIPv6[a.IP], a)
+	}
+	// Non-ICE addresses such as link-local IPv6 can supply gateway discovery.
 	facts.Addresses = slices.DeleteFunc(facts.Addresses, func(a networkstate.Address) bool {
-		c := Candidate{IP: a.IP, InterfaceIndex: a.InterfaceIndex}
-		// Non-ICE addresses such as link-local IPv6 can supply gateway discovery.
-		if !routes.hostOnly(c) {
-			return false
-		}
-		// A better-ranked address can appear while an older one is bound.
-		// Preserve adapter identity even when sockets collapse duplicate IPs.
-		if plan.standbys == nil {
-			plan.standbys = make(map[netip.Addr][]networkstate.Address)
-		}
-		plan.standbys[a.IP] = append(plan.standbys[a.IP], a)
-		return true
+		return routes.hostOnly(Candidate{IP: a.IP, InterfaceIndex: a.InterfaceIndex})
 	})
 	plan.primarySources = facts
 	return plan
 }
 
-func (p bindingEvidence) sameStandby(other bindingEvidence, ip netip.Addr) bool {
-	return slices.EqualFunc(p.standbys[ip], other.standbys[ip], networkstate.Address.Equivalent)
+func (p bindingEvidence) sameLocalIPv6(other bindingEvidence, ip netip.Addr) bool {
+	return slices.EqualFunc(p.localIPv6[ip], other.localIPv6[ip], networkstate.Address.Equivalent)
 }
 
 // Equivalent compares the choice and evidence for a fresh allocation.
 func (p Plan) Equivalent(other Plan) bool {
 	return p.HostOnly == other.HostOnly && slices.Equal(p.Primary, other.Primary) &&
-		p.primarySources.SameNetwork(other.primarySources) && p.sameStandby(other.bindingEvidence, p.HostOnly.IP)
+		p.primarySources.SameNetwork(other.primarySources) && p.sameLocalIPv6(other.bindingEvidence, p.HostOnly.IP)
 }
 
 // Ranking can change even when every binding is still valid. Compare the
@@ -104,5 +105,5 @@ func (t Transition) PreservesPrimary(ip netip.Addr) bool {
 
 func (t Transition) PreservesHostOnly(ip netip.Addr) bool {
 	return t.previous.primarySources.ResumeSequence == t.next.primarySources.ResumeSequence &&
-		len(t.previous.standbys[ip]) != 0 && t.previous.sameStandby(t.next, ip)
+		len(t.previous.localIPv6[ip]) != 0 && t.previous.sameLocalIPv6(t.next, ip)
 }

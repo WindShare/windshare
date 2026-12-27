@@ -141,9 +141,19 @@ func TestHostOnlyBindingSurvivesNewPrimaryUntilResume(t *testing.T) {
 	if tr := PlanFor(two).TransitionFrom(PlanFor(one)); tr.SameAdmission || !tr.PreservesHostOnly(lan) {
 		t.Fatal("new admission cost must not invalidate an existing LAN bind")
 	}
+	state.Routes = []networkstate.Route{{InterfaceIndex: 1, Family: 6}}
+	routed, _ := observer.Observe(state, time.Now())
+	if tr := PlanFor(routed).TransitionFrom(PlanFor(two)); tr.SameAdmission || !tr.PreservesHostOnly(lan) {
+		t.Fatal("the same adapter gained a route without losing its host-only binding")
+	}
+	state.Addresses[0].AdapterID = "replacement"
+	replaced, _ := observer.Observe(state, time.Now())
+	if tr := PlanFor(replaced).TransitionFrom(PlanFor(routed)); tr.PreservesHostOnly(lan) {
+		t.Fatal("adapter replacement must invalidate an older host-only binding even after promotion")
+	}
 	state.ResumeSequence++
 	resumed, _ := observer.Observe(state, time.Now())
-	if tr := PlanFor(resumed).TransitionFrom(PlanFor(two)); tr.PreservesHostOnly(lan) || tr.PreservesPrimary(state.Addresses[1].IP) {
+	if tr := PlanFor(resumed).TransitionFrom(PlanFor(replaced)); tr.PreservesHostOnly(lan) || tr.PreservesPrimary(state.Addresses[1].IP) {
 		t.Fatal("resume must revalidate all sockets")
 	}
 }

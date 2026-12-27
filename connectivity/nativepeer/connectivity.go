@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -326,13 +327,23 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	return true
 }
 
+func (n *NativePeerConnectivity) keepAllocationLocked(path *pathResources) bool {
+	if path.lease == nil || path.lease.Retired() || n.obsoleteIdleLocked(path) {
+		return false
+	}
+	// An existing host-only socket cannot gain public discovery in place.
+	// Only an unfinished negotiation needs to restart to use that exit.
+	standby := path.lease.HostOnly()
+	return !standby.IsValid() || !slices.Contains(n.addresses.sockets.Primary, standby) || path.connected()
+}
+
 func (n *NativePeerConnectivity) reconcilePathNetworkLocked(key pathKey, path *pathResources, change hostaddress.Transition) *socketauthority.Lease {
-	keep := path.lease != nil && !path.lease.Retired() && !n.obsoleteIdleLocked(path)
+	keep := n.keepAllocationLocked(path)
 	for attempt := range path.attempts {
 		// A superseded provider can still own different ports on this path.
 		// A queued attempt has only a frozen reservation to validate.
 		if attempt.allocation != nil {
-			if attempt.allocation.Retired() {
+			if attempt.allocation.Retired() || (!keep && attempt.allocation.SameAllocation(path.lease)) {
 				attempt.cancel()
 			}
 		} else if !keep || !change.SameAdmission {
