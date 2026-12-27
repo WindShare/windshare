@@ -275,6 +275,11 @@ func TestLinuxAddressesClassifiesVirtualBridgesAndOverlays(t *testing.T) {
 		testNetlinkAddrMessage(3, []byte{172, 18, 0, 1}),
 		testNetlinkAddrMessage(4, []byte{100, 80, 102, 46}),
 	}
+	for i := range messages {
+		messages[i].Data[1] = 24
+	}
+	messages[1].Data = append(messages[1].Data, testNetlinkAttrUint32(unix.IFA_FLAGS, unix.IFA_F_NOPREFIXROUTE)...)
+	messages[1].Header.Len = uint32(syscall.NLMSG_HDRLEN + len(messages[1].Data))
 	got, err := linuxAddresses(messages, linuxActiveInterfaces(interfaces), linkKinds, time.Unix(1000, 0))
 	if err != nil {
 		t.Fatalf("linuxAddresses error: %v", err)
@@ -284,5 +289,8 @@ func TestLinuxAddressesClassifiesVirtualBridgesAndOverlays(t *testing.T) {
 	}
 	if got[0].Class != ClassUnknown || got[1].Class != ClassVirtual || got[2].Class != ClassVPN {
 		t.Fatalf("classes = [%s %s %s], want [%s %s %s]", got[0].Class, got[1].Class, got[2].Class, ClassUnknown, ClassVirtual, ClassVPN)
+	}
+	if got[0].OnLinkPrefix != netip.MustParsePrefix("192.168.1.0/24") || got[1].OnLinkPrefix.IsValid() || got[2].OnLinkPrefix.IsValid() {
+		t.Fatalf("unexpected connected prefixes: %+v", got)
 	}
 }

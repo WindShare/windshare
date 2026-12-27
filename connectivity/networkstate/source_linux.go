@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -158,7 +160,7 @@ func linuxAddresses(messages []syscall.NetlinkMessage, active map[int]net.Interf
 		if err != nil {
 			return nil, err
 		}
-		address := linuxAddress(iface, linkKinds[index], uint32(message.Data[2]), attrs, now)
+		address := linuxAddress(iface, linkKinds[index], message.Data, attrs, now)
 		if address.IP.IsLoopback() {
 			continue
 		}
@@ -167,7 +169,9 @@ func linuxAddresses(messages []syscall.NetlinkMessage, active map[int]net.Interf
 	return addresses, nil
 }
 
-func linuxAddress(iface net.Interface, linkKind string, flags uint32, attrs []syscall.NetlinkRouteAttr, now time.Time) Address {
+func linuxAddress(iface net.Interface, linkKind string, header []byte, attrs []syscall.NetlinkRouteAttr, now time.Time) Address {
+	const prefixLenOffset, flagsOffset = 1, 2 // struct ifaddrmsg
+	flags := uint32(header[flagsOffset])
 	address := Address{InterfaceIndex: iface.Index, InterfaceName: iface.Name, Class: linuxInterfaceClass(iface.Flags, linkKind)}
 	for _, attr := range attrs {
 		switch attr.Attr.Type {
@@ -191,6 +195,9 @@ func linuxAddress(iface net.Interface, linkKind string, flags uint32, attrs []sy
 	address.Tentative = flags&(syscall.IFA_F_TENTATIVE|syscall.IFA_F_DADFAILED) != 0
 	address.Deprecated = flags&syscall.IFA_F_DEPRECATED != 0
 	address.IP = linuxAddressZone(address.IP.Unmap(), iface.Index)
+	if iface.Flags&net.FlagPointToPoint == 0 && flags&unix.IFA_F_NOPREFIXROUTE == 0 {
+		address.OnLinkPrefix = onLinkPrefix(address.IP, header[prefixLenOffset])
+	}
 	return address
 }
 

@@ -4,7 +4,10 @@ import "sync"
 
 // ICEClaim identifies one provider lifetime. A later provider sharing all
 // the same warm ports must establish its own direct admission.
-type ICEClaim struct{ release sync.Once }
+type ICEClaim struct {
+	release         sync.Once
+	retireOnRelease bool // protected by the socket authority
+}
 
 func (l *Lease) ActiveClaim() *ICEClaim {
 	if l == nil {
@@ -57,8 +60,10 @@ func (l *Lease) Claim() (*Mux, func(), error) {
 		claim.release.Do(func() {
 			a.mu.Lock()
 			l.entry.owner = nil
-			// Releasing exclusive ICE ownership makes this path's allocation
-			// reusable without additional sockets; wake capacity-queued retries.
+			if claim.retireOnRelease {
+				l.entry.retired = true
+			}
+			// Wake queued retries for either warm reuse or fresh admission.
 			a.notifyLocked()
 			a.mu.Unlock()
 		})

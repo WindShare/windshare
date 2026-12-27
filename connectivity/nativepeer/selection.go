@@ -1,9 +1,12 @@
 package nativepeer
 
 import (
+	"log/slog"
 	"net/netip"
 	"slices"
 
+	"github.com/windshare/windshare/connectivity/hostaddress"
+	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/socketauthority"
@@ -11,7 +14,7 @@ import (
 
 // Host and STUN pairs can identify a socket without using a gateway lease.
 type selectedPair struct {
-	source  netip.Addr
+	path    networkstate.BoundPath
 	mapping reachability.Endpoint
 }
 
@@ -52,7 +55,7 @@ func resolveSelectedPair(pair pionpeer.PairFacts, lease *socketauthority.Lease, 
 	}
 	var mapping reachability.Endpoint
 	for _, fact := range facts {
-		if fact.Endpoint.Protocol != protocol || (fact.External != local && fact.Endpoint.Local != local) {
+		if fact.GatewayID == "" || fact.Endpoint.Protocol != protocol || (fact.External != local && fact.Endpoint.Local != local) {
 			continue
 		}
 		// Different routers can advertise the same public tuple. Only a
@@ -68,20 +71,46 @@ func resolveSelectedPair(pair pionpeer.PairFacts, lease *socketauthority.Lease, 
 	if !slices.Contains(sockets, base) {
 		return selectedPair{}
 	}
-	return selectedPair{source: base.Addr(), mapping: mapping}
+	path := networkstate.BoundPath{Source: base.Addr()}
+	// An unresolved mDNS name can still identify a local socket for pruning
+	// backups, but it cannot prove that a redirect missed the selected peer.
+	if remote, err := netip.ParseAddr(pair.RemoteAddress); err == nil && pair.RemotePort != 0 {
+		path.Destination = remote.Unmap()
+	}
+	return selectedPair{path: path, mapping: mapping}
 }
 
-func (n *NativePeerConnectivity) selectedSourcesLocked() socketauthority.SelectedSources {
-	var selected socketauthority.SelectedSources
-	for _, path := range n.paths {
+func (n *NativePeerConnectivity) preservedSelectionsLocked(change hostaddress.Transition) socketauthority.PreservedSelections {
+	var selected socketauthority.PreservedSelections
+	for key, path := range n.paths {
 		p := path.provider
-		if path.retired || p == nil || !p.admittedDirect || !p.selected.source.IsValid() {
+		if path.retired || p == nil || !p.admittedDirect || !p.selected.path.Source.IsValid() {
 			continue
 		}
-		if selected == nil {
-			selected = make(socketauthority.SelectedSources)
+		pair := p.selected
+		source := pair.path.Source
+		if path.lease.HostOnly() == source {
+			if !change.PreservesHostOnly(source) {
+				continue
+			}
+		} else if !change.PreservesPrimary(source) {
+			continuity := change.ComparePath(pair.path)
+			// Even a stable forwarding decision cannot replace a lost port
+			// mapping. Its public address alone cannot identify the old router.
+			if pair.mapping.Local.IsValid() && !change.PreservesSourceGateways(source) {
+				continuity = networkstate.PathUnconfirmed
+			}
+			slog.Debug("direct_selected_path_checked", "generation", p.generation, "observation", n.lastObservation,
+				"session", key.session, "path", key.path, "attempt", p.request.Binding.AttemptID,
+				"continuity", continuity, "mapped", pair.mapping.Local.IsValid())
+			if continuity != networkstate.PathPreserved {
+				continue
+			}
 		}
-		selected[p.claim] = p.selected.source
+		if selected == nil {
+			selected = make(socketauthority.PreservedSelections)
+		}
+		selected[p.claim] = source
 	}
 	return selected
 }

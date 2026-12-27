@@ -148,6 +148,7 @@ func appendWindowsAdapterAddresses(addresses []Address, adapter *windows.IpAdapt
 		}
 		addresses = append(addresses, Address{
 			IP:             ip,
+			OnLinkPrefix:   onLinkPrefix(ip, unicast.OnLinkPrefixLength),
 			InterfaceIndex: index,
 			InterfaceName:  friendlyName,
 			AdapterID:      adapterID,

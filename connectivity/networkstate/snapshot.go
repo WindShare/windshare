@@ -20,6 +20,7 @@ const (
 
 type Address struct {
 	IP             netip.Addr
+	OnLinkPrefix   netip.Prefix
 	InterfaceIndex int
 	InterfaceName  string
 	AdapterID      string

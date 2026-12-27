@@ -13,6 +13,20 @@ func windowsIPv4Table(rows ...windowsForwardRow) mainTable {
 
 func strongHost(routeLink) bool { return false }
 
+// A single adapter can carry different traffic for the same bound IP.
+func WindowsWiFiRoutes(lower, upper string) State {
+	rows := []windowsForwardRow{windowsRow(2, "0.0.0.0/0", "192.168.1.1", 10)}
+	if lower != "" {
+		rows = append(rows, windowsRow(2, "0.0.0.0/1", lower, 20))
+	}
+	if upper != "" {
+		rows = append(rows, windowsRow(2, "128.0.0.0/1", upper, 20))
+	}
+	return windowsIPv4Table(rows...).windowsState([]Address{
+		{InterfaceIndex: 2, IP: netip.MustParseAddr("192.168.1.2"), Class: ClassWiFi},
+	}, strongHost)
+}
+
 // The adapter remains up when a user toggles the redirect.
 func WindowsTunnelTransitions(ip netip.Addr) (off, partial, on, adjusted State) {
 	addrs := []Address{

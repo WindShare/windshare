@@ -52,19 +52,23 @@ func (entry *pathSockets) invalidBindings(change BindingValidator, validPrimary 
 	return invalid
 }
 
-// A selected source belongs to one admitted provider. No other attempt,
-// including a later owner of the same ports, inherits that evidence.
-type SelectedSources map[*ICEClaim]netip.Addr
+// A destination-specific proof belongs to exactly one admitted ICE owner.
+// It never authorizes reuse by another attempt on the same ports.
+type PreservedSelections map[*ICEClaim]netip.Addr
 
 type BindingChanges struct {
-	Retired, Retained int
-	Pruned            map[*ICEClaim][]netip.Addr
+	Retired, Retained, Restricted int
+	Pruned                        map[*ICEClaim][]netip.Addr
+}
+
+func (c BindingChanges) Changed() bool {
+	return c.Retired > 0 || c.Restricted > 0 || len(c.Pruned) != 0
 }
 
 // ReconcileBindings preserves a partial allocation only when its live ICE
 // owner can still use the selected socket. Negotiations need the entire set
 // they advertised and queued transfers already own their donors' capacity.
-func (a *Authority) ReconcileBindings(change BindingValidator, selected SelectedSources) BindingChanges {
+func (a *Authority) ReconcileBindings(change BindingValidator, selected PreservedSelections) BindingChanges {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var result BindingChanges
@@ -81,16 +85,26 @@ func (a *Authority) ReconcileBindings(change BindingValidator, selected Selected
 			continue
 		}
 		source := selected[entry.owner]
-		if entry.owner == nil || entry.successor != nil || !entry.canKeep(source, invalid) {
+		if entry.owner == nil || entry.successor != nil || !entry.bound(source) {
 			entry.retired = true
 			result.Retired++
+			continue
+		}
+		// A path may survive a change that invalidates the allocation for
+		// general use. Only the current owner can finish on that source.
+		if i := slices.IndexFunc(invalid, func(i int) bool { return entry.bindings[i].source == source }); i >= 0 {
+			entry.owner.retireOnRelease = true
+			result.Restricted++
+			invalid = slices.Delete(invalid, i, i+1)
+		}
+		result.Retained++
+		if len(invalid) == 0 {
 			continue
 		}
 		if result.Pruned == nil {
 			result.Pruned = make(map[*ICEClaim][]netip.Addr)
 		}
 		result.Pruned[entry.owner] = a.pruneLocked(entry, invalid)
-		result.Retained++
 		slog.Debug("direct_bindings_pruned", "generation", entry.key.generation, "session", entry.key.session,
 			"path", entry.key.path, "removed", len(invalid), "remaining", len(entry.mux.endpoints))
 	}
@@ -100,10 +114,10 @@ func (a *Authority) ReconcileBindings(change BindingValidator, selected Selected
 	return result
 }
 
-func (entry *pathSockets) canKeep(source netip.Addr, invalid []int) bool {
-	for i, b := range entry.bindings {
+func (entry *pathSockets) bound(source netip.Addr) bool {
+	for _, b := range entry.bindings {
 		if b.source == source && b.udp.mux != nil {
-			return !slices.Contains(invalid, i)
+			return true
 		}
 	}
 	return false

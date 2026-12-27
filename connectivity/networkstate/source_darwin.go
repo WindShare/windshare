@@ -194,6 +194,11 @@ func darwinAddresses(
 			InterfaceName:  iface.name,
 			Class:          iface.class,
 		}
+		if mask, ok := darwinAddrIP(ifam.Addrs[unix.RTAX_NETMASK]); ok && iface.flags&net.FlagPointToPoint == 0 {
+			if bits, size := net.IPMask(mask.AsSlice()).Size(); size == ip.BitLen() {
+				addr.OnLinkPrefix = onLinkPrefix(ip, uint8(bits))
+			}
+		}
 		if ip.Is6() && probeIPv6 != nil && iface.name != "" {
 			meta, exists := probeIPv6(iface.name, ip)
 			if !exists || meta.anycast || meta.clat46 {

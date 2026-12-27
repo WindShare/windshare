@@ -209,6 +209,8 @@ func TestCollectWindowsAdapters(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	wifiAddress := testWindowsUnicast(netip.MustParseAddr("2001:db8::9"), nil)
+	wifiAddress.OnLinkPrefixLength = 64
 	wifiOnlyV6 := &windows.IpAdapterAddresses{
 		OperStatus:   windows.IfOperStatusUp,
 		IfType:       windows.IF_TYPE_IEEE80211,
@@ -219,8 +221,7 @@ func TestCollectWindowsAdapters(t *testing.T) {
 		FriendlyName: wifiName,
 		AdapterName:  wifiID,
 		FirstUnicastAddress: testWindowsUnicast(netip.MustParseAddr("::1"),
-			testWindowsUnicast(netip.MustParseAddr("fe80::2"),
-				testWindowsUnicast(netip.MustParseAddr("2001:db8::9"), nil))),
+			testWindowsUnicast(netip.MustParseAddr("fe80::2"), wifiAddress)),
 	}
 	vpnOnlyV4 := &windows.IpAdapterAddresses{
 		Next:                wifiOnlyV6,
@@ -280,6 +281,7 @@ func TestCollectWindowsAdapters(t *testing.T) {
 		},
 		{
 			IP:             netip.MustParseAddr("2001:db8::9"),
+			OnLinkPrefix:   netip.MustParsePrefix("2001:db8::/64"),
 			InterfaceIndex: 9,
 			InterfaceName:  "Wi-Fi",
 			AdapterID:      "{wifi-guid}",

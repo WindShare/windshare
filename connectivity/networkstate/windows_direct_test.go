@@ -11,6 +11,63 @@ import (
 	"github.com/windshare/windshare/connectivity/reachability/gateway"
 )
 
+func (f *directFixture) selectPeer(remote string) {
+	local := f.lease.Endpoints()[0]
+	f.observe(pionpeer.Event{Pair: &pionpeer.PairFacts{
+		Protocol: "udp", LocalType: "host", RemoteType: "host",
+		LocalAddress: local.Addr().String(), LocalPort: local.Port(), RemoteAddress: remote, RemotePort: 5555,
+	}})
+}
+
+func TestWindowsDirectUsesCurrentDestination(t *testing.T) {
+	const router = "192.168.1.254"
+	for _, tc := range []struct {
+		name, remote, lower, upper string
+		keep                       bool
+	}{
+		{"LAN outside redirect", "192.168.1.3", router, "", true},
+		{"public outside redirect", "203.0.113.5", router, "", true},
+		{"opposite half", "8.8.8.8", "", router, true},
+		{"selected half changed", "8.8.8.8", router, "", false},
+		{"unknown destination", "host.local", router, "", false},
+		{"inconsistent family", "2001:db8::5", router, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDirectFixture(t, networkstate.WindowsWiFiRoutes("", ""))
+			claim := f.lease.ActiveClaim()
+			f.selectPeer("192.168.1.3")
+			f.selectPeer(tc.remote)
+			before := f.monitor.Current()
+			after := f.settle(t, networkstate.WindowsWiFiRoutes(tc.lower, tc.upper))
+			if before.EgressGenerationID() == after.EgressGenerationID() {
+				t.Fatal("new traffic missed the redirect")
+			}
+			if tc.keep {
+				if f.lease.ActiveClaim() != claim || claim == nil {
+					t.Fatal("unrelated route change revoked the selected pair")
+				}
+				select {
+				case change := <-f.changes:
+					t.Fatalf("unnecessary recovery: %+v", change)
+				default:
+				}
+				return
+			}
+			if !f.lease.Retired() {
+				t.Fatal("kept a changed or unconfirmed path")
+			}
+			select {
+			case change := <-f.changes:
+				if !change.ReplacesNetwork() {
+					t.Fatal(change)
+				}
+			default:
+				t.Fatal("missing recovery")
+			}
+		})
+	}
+}
+
 func TestWindowsProxyRedirectKeepsAdmittedWiFi(t *testing.T) {
 	off, _, on, adjusted := networkstate.WindowsTunnelTransitions(netip.MustParseAddr("198.18.0.1"))
 	f := newDirectFixture(t, off)

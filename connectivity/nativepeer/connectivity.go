@@ -294,7 +294,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	var transition hostaddress.Transition
 	if n.generation != 0 {
 		transition = plan.TransitionFrom(n.addresses.inputs)
-		bindings := n.config.Sockets.ReconcileBindings(transition, n.selectedSourcesLocked())
+		bindings := n.config.Sockets.ReconcileBindings(transition, n.preservedSelectionsLocked(transition))
 		retained = bindings.Retained
 		if len(bindings.Pruned) != 0 {
 			n.withdrawPrunedLocked(bindings)
@@ -302,7 +302,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 		if retained > 0 && (!transition.SameForwarding || !transition.SameGateways) {
 			n.notifyRecoveryLocked(plan, transition)
 		}
-		if bindings.Retired == 0 && len(bindings.Pruned) == 0 && transition.SameAdmission && transition.SameGateways &&
+		if !bindings.Changed() && transition.SameAdmission && transition.SameGateways &&
 			(transition.SameForwarding || retained > 0 && !n.waitingForNetworkLocked()) {
 			n.retainNetworkLocked(plan, retained)
 			return false

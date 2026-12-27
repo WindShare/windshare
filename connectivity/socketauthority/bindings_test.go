@@ -55,7 +55,7 @@ func TestPrunedSocketsKeepCapacityUntilClosedAndRebindOnRetry(t *testing.T) {
 	}
 	defer release()
 	claim := l.ActiveClaim()
-	changes := a.ReconcileBindings(survivingSource{primary}, SelectedSources{claim: primary})
+	changes := a.ReconcileBindings(survivingSource{primary}, PreservedSelections{claim: primary})
 	if changes.Retired != 0 || changes.Retained != 1 || !slices.Equal(changes.Pruned[claim], []netip.Addr{backup}) {
 		t.Fatalf("unexpected reconciliation: %+v", changes)
 	}
@@ -80,7 +80,7 @@ func TestPrunedSocketsKeepCapacityUntilClosedAndRebindOnRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer done()
-	a.ReconcileBindings(survivingSource{primary}, SelectedSources{claim: primary})
+	a.ReconcileBindings(survivingSource{primary}, PreservedSelections{claim: primary})
 	if !retry.Retired() {
 		t.Fatal("a previous provider's pair protected its successor")
 	}

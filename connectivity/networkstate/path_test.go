@@ -1,0 +1,68 @@
+package networkstate
+
+import (
+	"net/netip"
+	"testing"
+	"time"
+)
+
+func TestBoundPathRequiresContinuousAttachment(t *testing.T) {
+	local := address("192.168.1.2", 2)
+	local.OnLinkPrefix = netip.MustParsePrefix("192.168.1.0/24")
+	lan := BoundPath{local.IP, netip.MustParseAddr("192.168.1.9")}
+	other := BoundPath{local.IP, netip.MustParseAddr("192.168.2.9")}
+	wifi := windowsRow(2, "0.0.0.0/0", "192.168.1.1", 10)
+	backup := windowsRow(2, "0.0.0.0/0", "192.168.1.254", 20)
+	state := func(rows ...windowsForwardRow) State {
+		return normalize(windowsIPv4Table(rows...).windowsState([]Address{local}, strongHost), time.Time{})
+	}
+	before := state(wifi)
+	moved := state(backup)
+	if before.ComparePath(moved, lan) != PathPreserved || before.ComparePath(moved, other) != PathChanged {
+		t.Fatal("a gateway only serves destinations beyond the connected prefix")
+	}
+	if before.ComparePath(state(wifi, backup), other) != PathPreserved {
+		t.Fatal("adding a backup changed the active path")
+	}
+	backup.Metric = wifi.Metric
+	if before.ComparePath(state(wifi, backup), other) != PathUnconfirmed {
+		t.Fatal("cannot infer the selected hop from an equal-cost tie")
+	}
+	for _, mutate := range []func(*State){
+		func(s *State) { s.ResumeSequence++ },
+		func(s *State) { s.Addresses[0].AdapterID = "replacement" },
+		func(s *State) { s.Addresses[0].OnLinkPrefix = netip.Prefix{} },
+		func(s *State) { s.Addresses = nil },
+	} {
+		next := state(wifi)
+		mutate(&next)
+		if before.ComparePath(next, lan) != PathChanged {
+			t.Fatal("a connected prefix cannot outlive its adapter")
+		}
+	}
+	duplicate := state(wifi)
+	duplicate.Addresses = append(duplicate.Addresses, address("192.168.1.2", 3))
+	if duplicate.ComparePath(duplicate, lan) != PathUnconfirmed {
+		t.Fatal("ambiguous adapter identity")
+	}
+	policy := state(wifi)
+	policy.Routes = append(policy.Routes, Route{InterfaceIndex: 2, Family: 4, Origin: RoutePolicyUDP, Source: netip.PrefixFrom(local.IP, 32)})
+	if before.ComparePath(policy, lan) != PathUnconfirmed {
+		t.Fatal("an unobserved policy decision cannot be inferred from the main table")
+	}
+}
+
+func TestIPv6PathUsesSelectedHalf(t *testing.T) {
+	local := address("2001:db8::2", 2)
+	main := windowsRow(2, "::/0", "fe80::1", 10)
+	state := func(rows ...windowsForwardRow) State {
+		table := windowsTable(rows, map[windowsAdapterMetricKey]uint32{{2, 6}: 0})
+		return normalize(table.windowsState([]Address{local}, strongHost), time.Time{})
+	}
+	before := state(main)
+	after := state(main, windowsRow(2, "8000::/1", "fe80::2", 10))
+	if before.ComparePath(after, BoundPath{local.IP, netip.MustParseAddr("2001:db8:2::1")}) != PathPreserved ||
+		before.ComparePath(after, BoundPath{local.IP, netip.MustParseAddr("fd00::1")}) != PathChanged {
+		t.Fatal("only the upper half changed")
+	}
+}
