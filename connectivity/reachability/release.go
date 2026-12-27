@@ -55,22 +55,27 @@ func (a *Authority) releaseAfterWriteLocked(ctx context.Context, key resourceKey
 		r.term.claim.forget()
 	}
 	event := Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.Lease.GatewayID, Error: result.Err}
-	a.retainConstraints(key, result, now, &event)
-	delete(a.resources, key)
+	a.retainConstraints(r, result, now, &event)
+	a.finishDrainLocked(key, r)
 	a.mu.Unlock()
 	a.emit(event)
 	a.signal()
 }
 
-// Consumes a.mu. Keep only the retiring resource visible to network changes
-// during Delete. Serialized maintenance cannot install a replacement meanwhile.
+func (a *Authority) finishDrainLocked(key resourceKey, r *resource) {
+	delete(a.draining, r)
+	delete(a.resources, key)
+}
+
+// Consumes a.mu. Keep the exclusion visible to other owners during Delete.
 func (a *Authority) releaseLocked(ctx context.Context, key resourceKey, r *resource, term *leaseTerm) {
 	if term == nil {
-		delete(a.resources, key)
+		a.finishDrainLocked(key, r)
 		a.mu.Unlock()
 		return
 	}
-	r.retired, r.term, r.cancel = true, nil, nil
+	a.beginDrainLocked(r, term)
+	r.term, r.cancel = nil, nil
 	a.mu.Unlock()
 
 	event := Event{Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: term.lease.GatewayID}
@@ -92,10 +97,10 @@ func (a *Authority) releaseLocked(ctx context.Context, key resourceKey, r *resou
 		}
 	}
 	a.mu.Lock()
-	delete(a.resources, key)
-	if r.writeGateway == term.gateway && (!term.live(now) || event.Error != nil) {
-		event.CreationHold = a.preserveMapping(key, term, a.config.Now())
+	if !term.live(now) || event.Error != nil {
+		event.CreationHold = a.preserveMapping(r, term, a.config.Now())
 	}
+	a.finishDrainLocked(key, r)
 	a.mu.Unlock()
 	a.emit(event)
 	a.signal()
@@ -133,8 +138,8 @@ func (m mappingRecord) hold() creationHold {
 
 // Caller holds a.mu. Evidence survives the handle without retaining the active
 // resource or charging a new allocation attempt to a later demand.
-func (a *Authority) preserveMapping(key resourceKey, term *leaseTerm, now time.Time) time.Duration {
-	if a.closed || key.endpoint.Generation <= a.retiredThrough {
+func (a *Authority) preserveMapping(r *resource, term *leaseTerm, now time.Time) time.Duration {
+	if r.writeGateway != term.gateway {
 		return 0
 	}
 	hold := term.mapping.hold()
@@ -142,6 +147,6 @@ func (a *Authority) preserveMapping(key resourceKey, term *leaseTerm, now time.T
 		return 0
 	}
 	hold.gatewayRoute = term.gateway.route()
-	a.holds.put(holdKey{resourceKey: key}, term.mapping.routers, hold)
+	a.holds.put(holdKey{resourceKey: r.key()}, term.mapping.routers, hold)
 	return max(0, hold.expires.Sub(now))
 }

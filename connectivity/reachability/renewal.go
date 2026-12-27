@@ -122,7 +122,7 @@ func (a *Authority) expireRenewal(key resourceKey, r *resource, now time.Time, c
 	term := r.term
 	event := Event{
 		Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: term.lease.GatewayID, Error: cause,
-		CreationHold: a.preserveMapping(key, term, now),
+		CreationHold: a.preserveMapping(r, term, now),
 	}
 	// Give other routers one window at expiry. A delayed pass (e.g. after
 	// sleep) must not restart a wait that has already elapsed.
@@ -161,9 +161,9 @@ func (a *Authority) failRenewal(key resourceKey, r *resource, result gatewayResu
 			event.Kind = "lease-port-rejected"
 			event.ExternalPort = term.lease.External.Port()
 			term.mapping.grantUntil = now
-			event.CreationHold = a.preserveMapping(key, term, now)
+			event.CreationHold = a.preserveMapping(r, term, now)
 		}
-		a.retainConstraints(key, result, now, &event)
+		a.retainConstraints(r, result, now, &event)
 		return r.endFailedTerm(r.groupRecovery(result.routers()), event)
 	}
 	if evidence := result.Outstanding; evidence != nil {

@@ -29,6 +29,64 @@ func (g *backupGateway) Delete(context.Context, reachability.Request, reachabili
 	return context.DeadlineExceeded
 }
 
+func TestUnconfirmedDeleteSurvivesUnrelatedAdapter(t *testing.T) {
+	h := newHarness(t)
+	n, state := h.native, &h.monitor.state
+	defer n.Close(t.Context())
+	local := netip.AddrPortFrom(state.Addresses[0].IP, 45454)
+	router := netip.MustParseAddrPort("192.0.2.254:5351")
+	state.Routes = []networkstate.Route{{Family: 4, InterfaceIndex: 1, Gateway: router.Addr()}}
+	cfg := testSocketConfig(0)
+	listen := cfg.ListenPacket
+	cfg.ListenPacket = func(network, address string) (net.PacketConn, error) {
+		if netip.MustParseAddrPort(address).Addr() != local.Addr() {
+			return listen(network, address)
+		}
+		return &synctestPacketConn{addr: net.UDPAddrFromAddrPort(local), closed: make(chan struct{})}, nil
+	}
+	n.config.Sockets = socketauthority.New(cfg)
+	g := &backupGateway{selector: gateway.PCP{Server: router, Egress: gateway.EgressID(1)}}
+	n.config.Reachability.SetGateways(1, []reachability.Gateway{g})
+	start := func(req AttemptRequest) *pionpeer.Connection {
+		t.Helper()
+		if _, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true); err != nil {
+			t.Fatal(err)
+		}
+		pc := h.startProvider(t, req)
+		n.Maintain(t.Context())
+		h.now = h.now.Add(reachability.DefaultHeadStart)
+		n.Maintain(t.Context())
+		return pc
+	}
+	first := attemptFor(1)
+	pc := start(first)
+	facts := n.config.Reachability.Facts()
+	if len(facts) != 1 || facts[0].Endpoint.Local != local {
+		t.Fatal("missing initial grant", facts)
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n.ClosePath(first.ProtocolSessionID, first.Binding.PeerPathID)
+	n.Maintain(t.Context())
+	state.Addresses = append(state.Addresses, networkstate.Address{IP: netip.MustParseAddr("10.30.1.7"), InterfaceIndex: 2})
+	n.Maintain(t.Context())
+	start(attemptFor(2))
+	next := h.requests[1]
+	if g.deletes.Load() != 1 || next.NetworkGenerationID == facts[0].Endpoint.Generation ||
+		!slices.Contains(next.SocketLease.Endpoints(), local) {
+		t.Fatal("expected a new generation to rebind the original port after deletion")
+	}
+	if len(next.MappedEndpoints) != 0 || len(next.CurrentMappings()) != 0 {
+		t.Fatal("an unrelated adapter reopened a possible live mapping")
+	}
+	h.now = facts[0].ExpiresAt
+	n.Maintain(t.Context())
+	if got := next.CurrentMappings(); len(got) != 1 || got[0].Local != local {
+		t.Fatal("mapping did not recover at the original deadline", got)
+	}
+}
+
 func TestClosedPathCannotLendIdleMappingsToReboundPorts(t *testing.T) {
 	h := newHarness(t)
 	n := h.native

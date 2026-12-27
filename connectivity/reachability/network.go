@@ -5,7 +5,18 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"sync"
 )
+
+// A successor can admit work while the previous authority is still revoking
+// leases. One state lock makes replacing an in-flight exclusion with its final
+// evidence atomic. Maintenance passes, active grants and I/O remain independent.
+type gatewayHistory struct {
+	mu       sync.Mutex
+	holds    creationHolds
+	draining map[*resource]RouterGroup
+	writes   mappingWrites
+}
 
 // GatewayContinuity compares two settled observations without any gateway I/O.
 type GatewayContinuity interface {
@@ -111,7 +122,7 @@ func (a *Authority) retainBindingsLocked(preserves func(resourceKey) bool) bool 
 		if r.retired || preserves(key) {
 			continue
 		}
-		r.retired = true
+		a.beginDrainLocked(r, r.term)
 		cleanup = cleanup || r.term != nil
 		if r.cancel != nil {
 			r.cancel()
@@ -123,19 +134,40 @@ func (a *Authority) retainBindingsLocked(preserves func(resourceKey) bool) bool 
 	return cleanup
 }
 
+// A new generation can bind the same port before a cleanup worker even starts.
+// During discovery the responder may still be unknown. Once a grant arrives
+// only its actual router group needs to wait for the delete.
+func (a *Authority) beginDrainLocked(r *resource, term *leaseTerm) {
+	r.retired = true
+	g := r.writeGateway
+	if g == nil {
+		return
+	}
+	if term != nil {
+		a.draining[r] = term.mapping.routers
+	} else if r.cancel != nil {
+		a.draining[r] = r.creation.possibleResponders(g)
+	}
+}
+
 // An interface number and a private gateway address alone cannot prove that a
 // new link is still the old one. Forget both pending writes and port conflicts
 // on disconnected routes before admitting demand.
 func (a *Authority) RetainGateways(change GatewayContinuity) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.retainGatewaysLocked(change)
+	if !a.closed {
+		a.retainGatewaysLocked(change)
+	}
 }
 
 // When there is no continuity evidence, retirement also ends the network.
 func (a *Authority) RetireSockets(generation uint64, change GatewayContinuity) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		return
+	}
 	a.retireLocked(generation)
 	a.retainGatewaysLocked(change)
 }
@@ -152,11 +184,19 @@ func (a *Authority) retainGatewaysLocked(change GatewayContinuity) {
 		return kept
 	}
 	// Losing continuity is final for this write, even if the route comes back
-	// before the grant or the deletion reply arrives.
-	for key, r := range a.resources {
-		if g := r.writeGateway; g != nil && !preserved(key.router(g.route())) {
+	// before the grant or the deletion reply arrives. Include earlier owners
+	// that no longer receive network observations.
+	checkWrite := func(r *resource) {
+		if g := r.writeGateway; g != nil && !preserved(r.key().router(g.route())) {
 			r.writeGateway = nil
+			delete(a.draining, r)
 		}
+	}
+	for _, r := range a.resources {
+		checkWrite(r)
+	}
+	for r := range a.draining {
+		checkWrite(r)
 	}
 	for router, records := range a.holds {
 		before := len(records)
@@ -183,24 +223,17 @@ func (router routerKey) preservedBy(change GatewayContinuity) bool {
 	return change != nil && err == nil && change.PreservesGateway(index, router.addr)
 }
 
-// All sockets may retire during a partial network change. The old owner
-// must still drain its leases asynchronously. Only the remaining port
-// evidence and its already-spent read budget belong to the new owner.
+// Stop admission before handing off the continuous gateway history. Close
+// still drains this owner's leases but cannot erase the successor's evidence.
 func (a *Authority) Successor(config Config) *Authority {
-	next := New(config)
-	next.writes = a.writes
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for router, records := range a.holds {
-		for target, hold := range records {
-			if target.ExternalPort != 0 {
-				if next.holds[router] == nil {
-					next.holds[router] = make(routerHolds)
-				}
-				next.holds[router][target] = hold
-				delete(records, target)
-			}
-		}
+	a.stopLocked()
+	next := newAuthority(config, a.gatewayHistory)
+	next.retiredThrough = a.retiredThrough
+	if len(a.draining) != 0 || len(a.holds) != 0 {
+		slog.Debug("gateway_history_handoff", "retired_through", a.retiredThrough,
+			"pending_writes", len(a.draining), "held_routers", len(a.holds))
 	}
 	return next
 }

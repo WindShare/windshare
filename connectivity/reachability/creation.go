@@ -103,6 +103,15 @@ func (p *creationPlan) slotFor(gateway *gatewayCandidate) *creationSlot {
 	return nil
 }
 
+// A provisioned server need not be the discovery router. Until the reply
+// identifies the winner, exclude its admitted catalog but allow other routes.
+func (p *creationPlan) possibleResponders(gateway *gatewayCandidate) RouterGroup {
+	if slot := p.slotFor(gateway); slot != nil && len(slot.discovery.current.Groups) != 0 {
+		return slices.Concat(slot.discovery.current.Groups...)
+	}
+	return RouterGroup{gateway.router}
+}
+
 // History can only help a candidate that is still waiting for this router.
 // A resolved discovery target may have several aliases for a single server.
 func (p *creationPlan) waitingFor(addr netip.Addr) bool {
@@ -146,8 +155,7 @@ func (t creationTarget) eligible(excluded []netip.Addr) bool {
 	return router.IsValid() && !slices.Contains(excluded, router)
 }
 
-// All listeners on a live gateway share its external port space. The
-// resource in holdKey still owns its own unconfirmed writes and leases.
+// All listeners on a continuous gateway share its external port space.
 type routerKey struct {
 	egress string
 	addr   netip.Addr
@@ -167,15 +175,20 @@ func (router routerKey) onRoute(key resourceKey) bool {
 type creationHolds map[routerKey]routerHolds
 type routerHolds map[holdKey]creationHold
 
-// A write constrains its original resource. A conflict also constrains any
-// other local listener that would request the same external port on this route.
+// Keep the original writer for diagnostics and exact vacancy checks. A new
+// socket generation changes the owner, but not the rule seen by the router.
 type holdKey struct {
 	resourceKey
 	ServicePort
 }
 
+func (key resourceKey) sameMapping(other resourceKey) bool {
+	return key.endpoint.Egress == other.endpoint.Egress && key.endpoint.Local == other.endpoint.Local &&
+		key.endpoint.Protocol == other.endpoint.Protocol && key.scope == other.scope
+}
+
 func (target holdKey) affects(key resourceKey) bool {
-	return (target.ServiceID == "" && target.resourceKey == key) ||
+	return (target.ServiceID == "" && target.sameMapping(key)) ||
 		(target.ExternalPort == key.endpoint.Local.Port() && target.sameTransport(key))
 }
 
@@ -188,33 +201,15 @@ func (records routerHolds) blocked(key resourceKey) bool {
 	return false
 }
 
-// An uncertain write belongs to its socket allocation. A disputed port
-// occupies one slot in every allocation using the same gateway.
-func (target holdKey) sharesHistory(key resourceKey) bool {
-	return target.ExternalPort != 0 || target.endpoint.Generation == key.endpoint.Generation
+// Changing socket owners must not replenish the router's history budget.
+func (records routerHolds) saturated() bool {
+	return len(records) >= DefaultCapacity
 }
 
-func (records routerHolds) saturated(key resourceKey) bool {
-	if len(records) < DefaultCapacity {
-		return false
-	}
-	count := 0
-	for target := range records {
-		if target.sharesHistory(key) {
-			count++
-			if count == DefaultCapacity {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (holds creationHolds) prune(now time.Time, retiredThrough uint64) {
+func (holds creationHolds) prune(now time.Time) {
 	for router, records := range holds {
 		for key, hold := range records {
-			if (key.ExternalPort == 0 && key.endpoint.Generation <= retiredThrough) ||
-				(!hold.expires.IsZero() && !now.Before(hold.expires)) {
+			if !hold.expires.IsZero() && !now.Before(hold.expires) {
 				delete(records, key)
 			}
 		}
@@ -224,15 +219,20 @@ func (holds creationHolds) prune(now time.Time, retiredThrough uint64) {
 	}
 }
 
-func (holds creationHolds) excluded(key resourceKey) []netip.Addr {
+func (h *gatewayHistory) excluded(key resourceKey) []netip.Addr {
 	var excluded []netip.Addr
-	for router, records := range holds {
+	for r, group := range h.draining {
+		if r.key().sameMapping(key) {
+			excluded = append(excluded, group...)
+		}
+	}
+	for router, records := range h.holds {
 		if !router.onRoute(key) {
 			continue
 		}
 		// Fail closed for a saturated router instead of evicting evidence.
 		// At most one already admitted pass (Capacity workers) can overshoot.
-		if records.saturated(key) || records.blocked(key) {
+		if records.saturated() || records.blocked(key) {
 			excluded = append(excluded, router.addr)
 		}
 	}
@@ -315,7 +315,7 @@ func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (c
 	if now.Before(r.creation.startAt) {
 		return creationTarget{}, nil
 	}
-	excluded := a.holds.excluded(key)
+	excluded := a.excluded(key)
 	for router, budget := range r.recovery {
 		if budget.blocked(now) && !slices.Contains(excluded, router) {
 			excluded = append(excluded, router)
@@ -420,14 +420,14 @@ func (result gatewayResult) constrainsCreation() bool {
 
 // Evidence restricts when another write is safe. The operation that failed
 // determines which recovery budget to charge, even when no evidence remains.
-func (a *Authority) retainConstraints(key resourceKey, result gatewayResult, now time.Time, event *Event) bool {
-	if !result.constrainsCreation() || a.closed || key.endpoint.Generation <= a.retiredThrough {
+func (a *Authority) retainConstraints(r *resource, result gatewayResult, now time.Time, event *Event) bool {
+	if !result.constrainsCreation() || r.writeGateway != result.gateway {
 		return false
 	}
 	if result.Router.Server.IsValid() {
 		event.GatewayID = result.Router.Server.String()
 	}
-	event.Kind, event.CreationHold = a.holds.recordConstraints(key, now, a.config.LeaseTTL, result)
+	event.Kind, event.CreationHold = a.holds.recordConstraints(r.key(), now, r.request.Lifetime, result)
 	return true
 }
 
@@ -452,7 +452,7 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 	if result.batch.allDeferred() {
 		event.Kind = "lease-creation-deferred"
 	}
-	if a.retainConstraints(key, result, now, &event) {
+	if a.retainConstraints(r, result, now, &event) {
 		budget := r.groupRecovery(result.routers())
 		delay := budget.recordCreationFailure(now)
 		if budget.exhausted() {

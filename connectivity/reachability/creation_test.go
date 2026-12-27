@@ -128,14 +128,15 @@ func TestCreationHoldCapacityIsolatedByRoute(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		held                    int
-		generation              uint64
+		change                  GatewayContinuity
 		egress                  string
 		wantPrimary, wantBackup int
 	}{
-		{"one slot left", DefaultCapacity - 1, source.Generation, source.Egress, 1, 0},
-		{"saturated route uses independent gateway", DefaultCapacity, source.Generation, source.Egress, 0, 1},
-		{"same IP on another interface", DefaultCapacity, source.Generation, "8", 1, 0},
-		{"interface reused on another network", DefaultCapacity, source.Generation + 1, source.Egress, 1, 0},
+		{"one slot left", DefaultCapacity - 1, nil, source.Egress, 1, 0},
+		{"saturated route uses independent gateway", DefaultCapacity, nil, source.Egress, 0, 1},
+		{"same IP on another interface", DefaultCapacity, nil, "8", 1, 0},
+		{"same gateway after socket replacement", DefaultCapacity, retainedRouter(router), source.Egress, 0, 1},
+		{"interface reused on another network", DefaultCapacity, retainedRouter{}, source.Egress, 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := start
@@ -151,7 +152,11 @@ func TestCreationHoldCapacityIsolatedByRoute(t *testing.T) {
 				a.holds.put(holdKey{resourceKey: resourceKey{endpoint: endpoint}}, RouterGroup{router}, creationHold{expires: now.Add(DefaultLeaseTTL)})
 			}
 			d := testDemand(now)
-			d.Endpoint.Generation, d.Endpoint.Egress = tc.generation, tc.egress
+			d.Endpoint.Egress = tc.egress
+			if tc.change != nil {
+				a.RetireSockets(source.Generation, tc.change)
+				d.Endpoint.Generation++
+			}
 			if err := a.SetDemand(d); err != nil {
 				t.Fatal(err)
 			}
