@@ -135,7 +135,7 @@ func (s *deliverySamples) delivered(now, started, firstReceipt time.Time, bytes 
 	// A run of smaller files must not erase or renew the largest recent
 	// complete sample. Even a coalesced burst has a measurable end-to-end cost.
 	s.bytesSinceReply = 0
-	s.latest = timedResponse{ResponseSample: ResponseSample{Bytes: bytes, Duration: duration}, started: started, at: now}
+	s.latest = timedResponse{Bytes: bytes, Duration: duration, started: started, at: now}
 	if bytes >= s.largest.Bytes || now.Sub(s.largest.at) > s.lifetime() {
 		s.largest = s.latest
 	}

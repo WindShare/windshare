@@ -75,6 +75,7 @@ func TestPortConflictScopeAndRecovery(t *testing.T) {
 	} {
 		d := original
 		d.ID = tc.id
+		d.Endpoint.Generation++
 		d.Endpoint.Local = netip.AddrPortFrom(netip.MustParseAddr("192.168.1.6"), tc.port)
 		d.Endpoint.Protocol = tc.protocol
 		d.Endpoint.Egress = tc.egress
@@ -106,6 +107,7 @@ func TestConflictSharesVacancyReadAcrossListeners(t *testing.T) {
 		now = now.Add(delta)
 		for i := range listeners {
 			d := testDemand(now)
+			d.Endpoint.Generation += uint64(i)
 			d.Endpoint.Local = netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 168, 1, byte(5 + i)}), 4000)
 			d.ID = d.Endpoint.Local.String()
 			if err := a.SetDemand(d); err != nil {
@@ -177,5 +179,99 @@ func TestSharedRejectionClearsOnlyTheOriginatingCandidate(t *testing.T) {
 	step(0)
 	if checks.Load() != 1 || first.creates != 2 || owner.creates != 4 || len(a.Facts()) != 2 {
 		t.Fatal("unexpected recovery", checks.Load(), first.creates, owner.creates, a.Facts())
+	}
+}
+
+type retainedRouter netip.Addr
+
+func (r retainedRouter) PreservesGateway(_ int, gateway netip.Addr) bool {
+	return gateway == netip.Addr(r)
+}
+
+func TestPortHistoryOutlivesLastAllocationOnlyOnContinuousRouter(t *testing.T) {
+	now := time.Unix(1000, 0)
+	d := testDemand(now)
+	const port = 53001
+	router := netip.MustParseAddr("192.168.1.1")
+	for _, tc := range []struct {
+		name      string
+		retained  netip.Addr
+		wantCalls int
+	}{
+		{"continuous gateway", router, 1},
+		{"replacement gateway", netip.MustParseAddr("192.168.1.254"), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &routedGateway{router: router}
+			g.create = func(_ context.Context, req Request) LeaseResult {
+				if req.Endpoint == d.Endpoint {
+					lost := Lost(ErrLeaseLost)
+					lost.DisputedPort = &PortConflict{ExternalPort: port}
+					return lost
+				}
+				return Granted(testLease(req))
+			}
+			clock := now
+			cfg := Config{Now: func() time.Time { return clock }, Gateways: []Gateway{g}}
+			a := New(cfg)
+			run := func(d Demand) {
+				t.Helper()
+				if err := a.SetDemand(d); err != nil {
+					t.Fatal(err)
+				}
+				a.Reconcile(t.Context(), nil)
+				clock = clock.Add(DefaultHeadStart)
+				a.Reconcile(t.Context(), nil)
+			}
+			run(d)
+			a.RetireSockets(d.Endpoint.Generation, retainedRouter(tc.retained))
+			next := a.Successor(cfg)
+			a.Close(t.Context())
+			a = next
+			defer a.Close(t.Context())
+			fresh := d
+			fresh.Endpoint.Generation++
+			fresh.Endpoint.Local = netip.AddrPortFrom(d.Endpoint.Local.Addr(), port)
+			run(fresh)
+			if g.creates != tc.wantCalls {
+				t.Fatal("incorrect inherited conflict", g.creates)
+			}
+		})
+	}
+}
+
+func TestLatePortEvidenceCannotFollowReusedInterface(t *testing.T) {
+	now := time.Unix(1000, 0)
+	d := testDemand(now)
+	g := &routedGateway{router: netip.MustParseAddr("192.168.1.1")}
+	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}})
+	defer a.Close(t.Context())
+	g.create = func(_ context.Context, req Request) LeaseResult {
+		if req.Endpoint == d.Endpoint {
+			a.Withdraw(d.ID)
+			a.RetainGateways(retainedRouter{})
+			lost := Lost(ErrLeaseLost)
+			lost.RejectedPorts = []PortRejection{{ServiceID: "wan", ExternalPort: 4000}}
+			lost.DisputedPort = &PortConflict{ExternalPort: 53001}
+			return lost
+		}
+		if len(req.ExcludedPorts) != 0 {
+			t.Error("late reply contaminated the new network", req.ExcludedPorts)
+		}
+		return Granted(testLease(req))
+	}
+	fresh := d
+	fresh.Endpoint.Generation++
+	fresh.Endpoint.Local = netip.MustParseAddrPort("192.168.1.6:53001")
+	for _, demand := range []Demand{d, fresh} {
+		if err := a.SetDemand(demand); err != nil {
+			t.Fatal(err)
+		}
+		a.Reconcile(t.Context(), nil)
+		now = now.Add(DefaultHeadStart)
+		a.Reconcile(t.Context(), nil)
+	}
+	if len(a.Facts()) != 1 {
+		t.Fatal("late conflict suppressed the new mapping")
 	}
 }

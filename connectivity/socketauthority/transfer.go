@@ -57,8 +57,10 @@ func (r *Reservation) transferLocked(missing int, donors []*Lease) bool {
 	entries := make(map[*pathSockets]bool, len(donors))
 	total := 0
 	for _, l := range donors {
-		if l == nil || l.authority != a || entries[l.entry] || l.entry.key == r.request.key ||
-			l.entry.key.generation != r.request.key.generation {
+		// A retained donor can predate the latest observation. Its physical
+		// slots still belong to this ledger, and retirement is checked below.
+		if l == nil || l.authority != a || entries[l.entry] ||
+			(l.entry.key.session == r.request.key.session && l.entry.key.path == r.request.key.path) {
 			return false
 		}
 		count := l.releasableLocked()

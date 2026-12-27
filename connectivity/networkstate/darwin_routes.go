@@ -2,76 +2,47 @@ package networkstate
 
 import "net/netip"
 
-// Darwin has no comparable numeric route metrics. Stable ranks preserve a
-// change of primary physical uplink even while a VPN covers both /1s.
-const (
-	darwinRouteMetricSplit uint32 = iota
-	darwinRouteMetricGlobal
-	darwinRouteMetricScoped
-)
-
 type darwinRouteKey struct {
 	family  int
 	index   int
 	gateway netip.Addr
 }
 
-type darwinCoverage uint8
-
-const (
-	darwinDefault darwinCoverage = 1 << iota
-	darwinLowerHalf
-	darwinUpperHalf
-	darwinSplit = darwinLowerHalf | darwinUpperHalf
-)
-
-var (
-	darwinIPv4HalfMask            = netip.MustParseAddr("128.0.0.0")
-	darwinIPv6HalfMask            = netip.MustParseAddr("8000::")
-	darwinLinkLocalAnycastGateway = netip.MustParseAddr("fe80::")
-)
+var darwinLinkLocalAnycastGateway = netip.MustParseAddr("fe80::")
 
 // An absent BSD mask is valid for a zero destination. A /1 must have
 // exactly the high bit set, both in its mask and in the upper half's base.
-func darwinRoutePrefix(dst, mask netip.Addr) darwinCoverage {
+func darwinRoutePrefix(dst, mask netip.Addr) routeCoverage {
 	if !dst.IsValid() || dst.Is4In6() || (mask.IsValid() && mask.BitLen() != dst.BitLen()) {
 		return 0
 	}
 	if !mask.IsValid() || mask.IsUnspecified() {
-		if dst.IsUnspecified() {
-			return darwinDefault
-		}
+		return defaultCoverage(dst, 0)
+	}
+	if mask != ipv4UpperHalf && mask != ipv6UpperHalf {
 		return 0
 	}
-	if mask != darwinIPv4HalfMask && mask != darwinIPv6HalfMask {
-		return 0
-	}
-	switch {
-	case dst.IsUnspecified():
-		return darwinLowerHalf
-	case dst == mask:
-		return darwinUpperHalf
-	default:
-		return 0
-	}
+	return defaultCoverage(dst, 1)
 }
 
 // A scoped half cannot complete a global half. Only routes sharing the
 // entire next hop can jointly establish a default, including on one NIC.
 type darwinRouteCoverage struct {
-	global, scoped darwinCoverage
+	global, scoped routeCoverage
 }
 
-func (c darwinRouteCoverage) metric() (uint32, bool) {
+func (c darwinRouteCoverage) effectiveDefault() (RouteScope, uint8) {
 	switch {
-	case c.global&darwinSplit == darwinSplit:
-		return darwinRouteMetricSplit, true
-	case c.global&darwinDefault != 0:
-		return darwinRouteMetricGlobal, true
-	case c.scoped&darwinDefault != 0 || c.scoped&darwinSplit == darwinSplit:
-		return darwinRouteMetricScoped, true
+	case c.global&splitDefault == splitDefault:
+		return ScopeGlobal, 1
+	case c.global&defaultPrefix != 0:
+		return ScopeGlobal, 0
+	case c.scoped&splitDefault == splitDefault:
+		return ScopeInterface, 1
+	case c.scoped&defaultPrefix != 0:
+		return ScopeInterface, 0
 	default:
-		return 0, false
+		return ScopeUnspecified, 0
 	}
 }
 
@@ -80,7 +51,7 @@ type darwinRouteCollector struct {
 	coverage map[darwinRouteKey]darwinRouteCoverage
 }
 
-func (c *darwinRouteCollector) add(key darwinRouteKey, scoped bool, prefix darwinCoverage) {
+func (c *darwinRouteCollector) add(key darwinRouteKey, scoped bool, prefix routeCoverage) {
 	if c.coverage == nil {
 		c.coverage = make(map[darwinRouteKey]darwinRouteCoverage)
 	}
@@ -99,8 +70,11 @@ func (c *darwinRouteCollector) add(key darwinRouteKey, scoped bool, prefix darwi
 func (c *darwinRouteCollector) defaults() []Route {
 	routes := make([]Route, 0, len(c.order))
 	for _, key := range c.order {
-		if metric, ok := c.coverage[key].metric(); ok {
-			routes = append(routes, Route{Family: key.family, InterfaceIndex: key.index, Gateway: key.gateway, Metric: metric})
+		if scope, bits := c.coverage[key].effectiveDefault(); scope != ScopeUnspecified {
+			routes = append(routes, Route{
+				Family: key.family, InterfaceIndex: key.index, Gateway: key.gateway,
+				Scope: scope, destinationBits: bits,
+			})
 		}
 	}
 	return routes

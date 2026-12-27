@@ -44,12 +44,12 @@ func (n *NativePeerConnectivity) selectProfileLocked(path *pathResources, pool i
 		path.wave = profileWave{started: now}
 	}
 	selection := icepolicy.NewSelectionRequest(path.generation, path.wave.started, sequence, now, path.lease.PrimaryAddresses())
-	return path.wave.selectProfile(pool, selection, n.facts.Snapshot())
+	return path.wave.selectProfile(pool, selection, path.facts.Snapshot())
 }
 func (p *PreparedAttempt) attemptObserver() func(pionpeer.Event) {
 	n, key, profile, binding, generation := p.native, p.key, p.profile, p.request.Binding, p.generation
 	subject := Subject{ProtocolSessionID: key.session, PeerPathID: [16]byte(key.path), AttemptID: [16]byte(binding.AttemptID), AttemptSequence: binding.AttemptSequence, NetworkGenerationID: generation, ICEProfileID: profile.ID(), Side: n.config.Side}
-	facts := n.facts
+	facts := p.facts
 	var profileResult sync.Once
 	return func(event pionpeer.Event) {
 		switch event.Milestone {

@@ -32,8 +32,8 @@ func TestDarwinSplitRouteMessages(t *testing.T) {
 		half(mask6, mask6, up), half(&route.Inet6Addr{}, mask6, up),
 	}
 	want := []Route{
-		{InterfaceIndex: index, Family: 4, Metric: darwinRouteMetricSplit},
-		{InterfaceIndex: index, Family: 6, Metric: darwinRouteMetricSplit},
+		{InterfaceIndex: index, Family: 4, Scope: ScopeGlobal, destinationBits: 1},
+		{InterfaceIndex: index, Family: 6, Scope: ScopeGlobal, destinationBits: 1},
 	}
 	if got := darwinRoutes(messages, active); !slices.Equal(got, want) {
 		t.Fatalf("tunnel defaults = %v, want %v", got, want)

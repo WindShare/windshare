@@ -2,6 +2,31 @@ package reachability
 
 import "time"
 
+// A catalog refresh may replace the UPnP client and move its slot. Only
+// the candidate serving the rejected WAN can benefit from a vacancy.
+type portService interface {
+	ServesPortMapping(serviceID string) bool
+}
+
+func (p *creationPlan) reopenPort(origin *gatewayCandidate, serviceID string) {
+	if original := p.slotFor(origin); original != nil {
+		original.pending = creationTarget{gateway: origin}
+		return
+	}
+	for i := range p.slots {
+		slot := &p.slots[i]
+		candidate := slot.candidate
+		if candidate.router != origin.router {
+			continue
+		}
+		service, ok := candidate.Gateway.(portService)
+		if ok && service.ServesPortMapping(serviceID) {
+			slot.pending = creationTarget{gateway: candidate}
+			return
+		}
+	}
+}
+
 // An empty service identifies a router-wide dispute or a protocol that
 // cannot choose a WAN. Neither can establish independent port ownership.
 func (port ServicePort) AppliesTo(serviceID string) bool {
@@ -18,8 +43,7 @@ func (request Request) PortExcluded(serviceID string, port uint16) bool {
 }
 
 func (target holdKey) sameTransport(key resourceKey) bool {
-	return target.endpoint.Protocol == key.endpoint.Protocol &&
-		target.endpoint.Local.Addr().Is4() == key.endpoint.Local.Addr().Is4()
+	return target.endpoint.Protocol == key.endpoint.Protocol
 }
 
 // One listener's random alternate may be a different listener's preferred port.

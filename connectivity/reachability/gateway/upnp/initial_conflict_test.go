@@ -127,6 +127,7 @@ func TestInitialConflictPreservesAlternateOnResume(t *testing.T) {
 				d.a.RefreshUnavailable([]r.GatewayNetwork{d.demand.Endpoint.GatewayNetwork()})
 				d.step(0)
 			} else {
+				d.demand.Endpoint.Generation++
 				d.resume()
 			}
 			d.resume()
@@ -181,6 +182,8 @@ func TestInitialConflictRequiresConfirmedVacancy(t *testing.T) {
 			}}
 			d := newConflictDownload(t, client)
 			recorded := d.now
+			d.demand.Endpoint.Generation++
+			d.a.SetGateways(d.demand.Endpoint.Generation, []r.Gateway{&Client{Service: client.Service, HTTP: client.HTTP}})
 			d.resume()
 			d.a.RefreshUnavailable([]r.GatewayNetwork{d.demand.Endpoint.GatewayNetwork()})
 			d.step(0)

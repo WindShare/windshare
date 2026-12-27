@@ -135,7 +135,7 @@ func (n *NativePeerConnectivity) planYieldLocked(requester *pathResources, missi
 	remaining := make(map[[16]byte]int)
 	var candidates []sparePath
 	for key, path := range n.paths {
-		if path.retired || path.lease == nil || path.generation != n.generation {
+		if path.retired || path.lease == nil {
 			continue
 		}
 		direct := path.coversReceiver()

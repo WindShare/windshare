@@ -17,24 +17,26 @@ type resource struct {
 	creation       creationPlan
 	recovery       map[netip.Addr]*mappingRecovery
 	graceUntil     time.Time
-	refreshPending bool
 	restarts       map[string]restartWindow
 	term           *leaseTerm
+	portRouter     netip.Addr
 	operationUntil time.Time
 	cancel         context.CancelFunc
 }
 type Authority struct {
-	mu             sync.Mutex
-	maintenance    sync.Mutex
-	observation    sync.Mutex
-	config         Config
-	gateways       []gatewayCandidate
-	holds          creationHolds
-	demands        map[string]Demand
-	resources      map[resourceKey]*resource
-	changes        chan struct{}
-	retiredThrough uint64
-	closed         bool
+	mu                sync.Mutex
+	maintenance       sync.Mutex
+	observation       sync.Mutex
+	config            Config
+	gateways          []gatewayCandidate
+	catalogGeneration uint64
+	holds             creationHolds
+	writes            *mappingWrites
+	demands           map[string]Demand
+	resources         map[resourceKey]*resource
+	changes           chan struct{}
+	retiredThrough    uint64
+	closed            bool
 }
 
 func New(config Config) *Authority {
@@ -59,17 +61,34 @@ func New(config Config) *Authority {
 	if config.OperationTimeout <= 0 {
 		config.OperationTimeout = DefaultOperationTimeout
 	}
-	if len(config.Gateways) > DefaultCapacity {
-		config.Gateways = config.Gateways[:DefaultCapacity]
-	}
 	gateways := gatewayCandidates(config.Gateways)
 	config.Gateways = nil
 	return &Authority{
 		config: config, gateways: gateways, holds: make(creationHolds),
+		writes:  &mappingWrites{entries: make(map[mappingIdentity]*mappingEntry)},
 		demands: make(map[string]Demand), resources: make(map[resourceKey]*resource),
 		changes: make(chan struct{}, 1),
 	}
 }
+
+// Surviving sockets keep their admitted routes and progress. Resolve their
+// discovery clients lazily, after any in-flight write has been accounted for.
+func (a *Authority) SetGateways(generation uint64, gateways []Gateway) {
+	candidates := gatewayCandidates(gateways)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || generation <= a.catalogGeneration {
+		return
+	}
+	a.catalogGeneration = generation
+	a.gateways = candidates
+	for _, r := range a.resources {
+		if r.term == nil && r.creation.hasDiscovery() {
+			r.creation.refreshPending = true
+		}
+	}
+}
+
 func (a *Authority) Changes() <-chan struct{}        { return a.changes }
 func (a *Authority) Grace() time.Duration            { return a.config.Grace }
 func (a *Authority) OperationTimeout() time.Duration { return a.config.OperationTimeout }
@@ -131,8 +150,9 @@ func (a *Authority) Withdraw(id string) {
 	a.signal()
 }
 func (a *Authority) Retire(generation uint64) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.RetireSockets(generation, nil)
+}
+func (a *Authority) retireLocked(generation uint64) {
 	if generation > a.retiredThrough {
 		a.retiredThrough = generation
 	}
@@ -192,7 +212,7 @@ func (a *Authority) Facts() []Fact {
 		if key.endpoint.Local.Addr().Is6() && PublicAddress(key.endpoint.Local.Addr()) {
 			facts = append(facts, Fact{Endpoint: key.endpoint, Scope: key.scope, External: key.endpoint.Local, Kind: "native-ipv6"})
 		}
-		if r.term.live(now) {
+		if r.term.live(now) && r.term.claim.current() {
 			facts = append(facts, r.term.fact(key))
 		}
 	}
@@ -344,6 +364,9 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	budget := r.operationUntil.Sub(now)
 	operation, cancel := context.WithTimeout(ctx, budget)
 	r.cancel = cancel
+	if target.gateway != nil {
+		r.portRouter = target.gateway.router
+	}
 	a.mu.Unlock()
 	defer cancel()
 	if check.read != nil {
@@ -364,20 +387,44 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	return outcome
 }
 
+// Caller holds a.mu. Settle the grant against the observed network and
+// server epoch before a waiting delete can decide who owns the mapping.
+func (a *Authority) settleWriteLocked(key resourceKey, r *resource, result *gatewayResult, claim *mappingClaim, now time.Time) (*leaseTerm, bool) {
+	if r.portRouter != result.gateway.router {
+		// A late reply must never repopulate port evidence on a replacement link.
+		result.RejectedPorts = nil
+		result.DisputedPort = nil
+	}
+	accepted := a.acceptGatewayEpoch(key, r, *result, now)
+	var term *leaseTerm
+	if accepted && result.Status == LeaseGranted {
+		term = result.confirmedTerm(now)
+	}
+	claim.finish(term)
+	return term, accepted
+}
+
 func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *resource, target creationTarget, excluded []netip.Addr, onLeaseReady func(Fact)) stepOutcome {
 	for {
+		claim := a.writes.forEndpoint(target.gateway, key.endpoint)
+		if err := claim.begin(ctx, r.term); err != nil {
+			a.mu.Lock()
+			r.cancel = nil
+			a.mu.Unlock()
+			return stepDone
+		}
 		result := a.tryGateway(ctx, r, target, excluded)
 		a.mu.Lock()
 		now := a.config.Now()
-		if !a.acceptGatewayEpoch(key, r, result, now) {
+		term, accepted := a.settleWriteLocked(key, r, &result, claim, now)
+		if !accepted {
 			r.cancel = nil
 			a.mu.Unlock()
 			a.signal()
 			a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.Lease.GatewayID})
 			return stepDone
 		}
-		if result.Status == LeaseGranted {
-			term := result.confirmedTerm(now)
+		if term != nil {
 			switch {
 			case a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, result.previous != nil):
 				delete(a.resources, key)
@@ -400,11 +447,12 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 				a.signal()
 				return stepDone
 			default:
+				term.claim.forget()
 				result.LeaseResult = result.expiredGrantResult()
 			}
 		}
 
-		refreshing := r.refreshPending
+		refreshing := r.creation.refreshPending
 		event := a.finishWithoutLease(key, r, result, now)
 		lost := result.previous != nil && r.term == nil
 		target, excluded = a.nextAfterFailure(key, r, result, now)
@@ -421,8 +469,8 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 			if target.gateway == nil {
 				return stepDone
 			}
-			// A refresh rewinds the plan. Recovery and uncertain writes require
-			// a fresh admission pass, even when the failure was immediate.
+			// A new probe window needs fresh admission even when the prior
+			// failure was immediate.
 			if refreshing || result.previous != nil || result.constrainsCreation() || result.interrupted {
 				return stepYieldFallback
 			}
@@ -454,7 +502,7 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 	result := gatewayResult{gateway: gateway, previous: r.term, issued: a.config.Now()}
 	// If dispatch misses the deadline, only the untried suffix expires.
 	// Groups already deferred by an earlier write keep their recovery slot.
-	result.batch.deferred = target.deferred
+	result.batch.deferred = target.groups
 	switch {
 	case operation.Err() != nil:
 		result.LeaseResult = Failed(operation.Err())
@@ -466,7 +514,9 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 		result.LeaseResult, result.batch = target.create(operation, r.request, excluded)
 		if len(result.RejectedPorts) > 0 {
 			a.mu.Lock()
-			a.retainRejections(resourceKey{r.request.Endpoint, r.request.Scope}, result, a.config.Now())
+			if r.portRouter == gateway.router {
+				a.retainRejections(resourceKey{r.request.Endpoint, r.request.Scope}, result, a.config.Now())
+			}
 			a.mu.Unlock()
 			for _, rejected := range result.RejectedPorts {
 				a.emit(Event{Kind: "lease-port-rejected", Endpoint: r.request.Endpoint, Scope: r.request.Scope,
@@ -525,7 +575,7 @@ func (r *resource) install(term *leaseTerm) {
 	}
 	r.term = term
 	r.cancel = nil
-	r.refreshPending = false
+	r.creation.refreshPending = false
 }
 
 func (term *leaseTerm) fact(key resourceKey) Fact {

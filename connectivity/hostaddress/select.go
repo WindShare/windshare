@@ -283,7 +283,7 @@ func compareRoutes(a, b networkstate.Route) int {
 	if (a.Origin == networkstate.RouteMain) != (b.Origin == networkstate.RouteMain) {
 		return cmp.Compare(a.Origin, b.Origin)
 	}
-	return cmp.Compare(a.Metric, b.Metric)
+	return a.ComparePreference(b)
 }
 
 func compareBucketInfo(a, b addressBucketInfo) int {

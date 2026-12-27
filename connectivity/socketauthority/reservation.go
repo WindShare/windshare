@@ -62,10 +62,13 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 		return nil, ErrRetired
 	}
 	if entry := a.paths[r.key]; entry != nil {
+		if entry.retired {
+			return nil, ErrRetired
+		}
 		if entry.closing != nil || entry.successor != nil {
 			return nil, a.udpCapacityLocked(r.plan.admissionCost())
 		}
-		if !entry.requested.sameRequest(r.plan) {
+		if !entry.requested.sameBindings(r.plan) {
 			return nil, ErrInvalid
 		}
 		// Reuse the warm local endpoints across serialized retries once the
@@ -154,16 +157,17 @@ const (
 )
 
 func (r *Reservation) Activate(hostOnly netip.Addr) (*Lease, error) {
-	return r.ActivateWithRecovery(hostOnly, OrdinaryRecovery)
+	return r.ActivatePlan(AddressPlan{Primary: r.request.plan.Primary, HostOnly: hostOnly}, OrdinaryRecovery)
 }
 
-// ActivateWithRecovery accepts the current standby and recovery priority:
-// both can change while the frozen primary request is waiting to start.
-func (r *Reservation) ActivateWithRecovery(hostOnly netip.Addr, priority RecoveryPriority) (*Lease, error) {
-	plan, err := r.request.plan.withHostOnly(hostOnly)
-	if err != nil || !plan.sameRequest(r.request.plan) {
+// ActivatePlan takes the latest preferences at bind time. Only a new
+// allocation consumes the new order. The reservation still covers exactly
+// the mandatory IPs admitted before the wait.
+func (r *Reservation) ActivatePlan(current AddressPlan, priority RecoveryPriority) (*Lease, error) {
+	plan, err := r.request.plan.atActivation(current)
+	if err != nil {
 		r.Close()
-		return nil, ErrInvalid
+		return nil, err
 	}
 	a := r.request.authority
 	a.mu.Lock()

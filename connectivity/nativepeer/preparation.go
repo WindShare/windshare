@@ -21,6 +21,7 @@ type PreparedAttempt struct {
 	native                *NativePeerConnectivity
 	request               AttemptRequest
 	generation            uint64
+	facts                 *icepolicy.FactStore
 	pool                  icepolicy.ICEEndpointPool
 	profile               icepolicy.AttemptICEProfile
 	key                   pathKey
@@ -35,6 +36,7 @@ type PreparedAttempt struct {
 	finishOnce            sync.Once
 	// Protected by native.mu. A warm retry inherits ports and gateway leases
 	// but must select its own pair and obtain its own authenticated admission.
+	allocation      *socketauthority.Lease
 	claim           *socketauthority.ICEClaim
 	admittedDirect  bool
 	selectedMapping reachability.Endpoint
@@ -104,6 +106,14 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 		return nil, err
 	}
 	n.noteRecoveryLocked(key, path, request.Binding)
+	// A warm retry inherits both ports and their ICE evidence. Overlapping
+	// owners need a new allocation and must use the latest network plan.
+	facts := n.facts
+	if path.lease != nil && path.generation != generation &&
+		path.admission.SameAdmission(n.addresses.inputs.Selection) && path.lease.ActiveClaim() == nil {
+		generation = path.generation
+		facts = path.facts
+	}
 	// Freeze the trusted pool before queuing. A failed bind can remove a
 	// family, so only the upper bound on discovery work is known here.
 	plan := n.addresses.sockets
@@ -123,7 +133,10 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 		return nil, err
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	prepared := &PreparedAttempt{native: n, request: request, generation: generation, pool: pool, key: key, path: path, ctx: lifetime, cancel: cancel, done: make(chan struct{})}
+	prepared := &PreparedAttempt{
+		native: n, request: request, generation: generation, facts: facts, pool: pool,
+		key: key, path: path, ctx: lifetime, cancel: cancel, done: make(chan struct{}),
+	}
 	if path.attempts == nil {
 		path.attempts = make(map[*PreparedAttempt]struct{})
 	}
@@ -187,7 +200,9 @@ func (p *PreparedAttempt) finish() {
 		p.native.mu.Lock()
 		p.refreshMappings = nil
 		delete(p.path.attempts, p)
+		obsolete := p.native.detachObsoleteIdleLocked(p.path)
 		p.native.mu.Unlock()
+		_ = obsolete.Close()
 		close(p.done)
 	})
 }
@@ -202,10 +217,36 @@ func (p *PreparedAttempt) providerClosed() {
 	p.cancel()
 	n := p.native
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	var obsolete *socketauthority.Lease
 	if !n.closed && p.path.provider == p {
 		n.detachProviderLocked(p.key, p.path)
+		obsolete = n.detachObsoleteIdleLocked(p.path)
 	}
+	n.mu.Unlock()
+	_ = obsolete.Close()
+}
+
+// A surviving provider can finish on an older, smaller socket set. Once
+// idle, keeping ports that cannot serve the next admission would strand
+// capacity needed for its replacement.
+func (n *NativePeerConnectivity) obsoleteIdleLocked(path *pathResources) bool {
+	if path.lease == nil || path.generation == n.generation || path.provider != nil ||
+		path.admission.SameAdmission(n.addresses.inputs.Selection) {
+		return false
+	}
+	for attempt := range path.attempts {
+		if attempt.allocation.SameAllocation(path.lease) && attempt.ctx.Err() == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (n *NativePeerConnectivity) detachObsoleteIdleLocked(path *pathResources) *socketauthority.Lease {
+	if !n.obsoleteIdleLocked(path) {
+		return nil
+	}
+	return n.detachLeaseLocked(path)
 }
 
 func (p *PreparedAttempt) Start(ctx context.Context) (*pionpeer.Connection, error) {
@@ -249,17 +290,17 @@ func (p *PreparedAttempt) activateSocketsLocked(ctx context.Context) (*socketaut
 			return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
 		}
 	}
-	standby := n.addresses.sockets.HostOnly
+	priority := socketauthority.OrdinaryRecovery
 	if p.path.lease != nil && n.hasOtherDirectLocked(p.key) {
-		return p.permit.sockets.ActivateWithRecovery(standby, socketauthority.SpareCapacity)
+		priority = socketauthority.SpareCapacity
 	}
-	return p.permit.sockets.Activate(standby)
+	return p.permit.sockets.ActivatePlan(n.addresses.sockets, priority)
 }
 
 func (p *PreparedAttempt) canStartLocked(ctx context.Context) bool {
 	n := p.native
 	return !n.closed && ctx.Err() == nil && p.ctx.Err() == nil && n.paths[p.key] == p.path &&
-		!p.path.retired && n.generation == p.generation
+		!p.path.retired && (n.generation == p.generation || p.path.lease != nil && p.path.generation == p.generation)
 }
 
 func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, error) {
@@ -281,7 +322,8 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	var staleLease *socketauthority.Lease
 	if !path.lease.SameAllocation(lease) {
 		staleLease = n.detachLeaseLocked(path)
-		path.lease = lease
+		path.pathAllocation = n.addresses.allocation(lease)
+		path.facts = p.facts
 		previous := path.generation
 		path.generation = p.generation
 		n.detachProviderLocked(p.key, path)
@@ -309,6 +351,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		return nil, err
 	}
 	allocation := path.lease
+	p.allocation = allocation
 	config := pionpeer.AttemptConfig{ProtocolSessionID: p.key.session, PeerPathID: [16]byte(p.key.path), AttemptID: [16]byte(p.request.Binding.AttemptID),
 		NetworkGenerationID: path.generation, ICEProfileID: p.profile.ID(), ICE: iceConfiguration, SocketLease: path.lease, MappedEndpoints: n.mappedLocked(path),
 		CurrentMappings: func() []pionpeer.MappedEndpoint { return p.currentMappings(allocation) }}

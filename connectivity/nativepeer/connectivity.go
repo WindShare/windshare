@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -70,6 +72,13 @@ type Change struct {
 	RemoteMappingReady   bool
 	Retired              bool
 	NetworkGenerationID  uint64
+	// A previously unbound source can gain a new exit while all installed
+	// ports remain valid. The notice belongs to that surviving allocation.
+	RetrySource netip.Addr
+}
+
+func (c Change) ReplacesNetwork() bool {
+	return c.LocalNetworkChanged && !c.RetrySource.IsValid()
 }
 
 func (c Change) hasLocalControl() bool {
@@ -88,12 +97,12 @@ type pathPermissions struct {
 func (p pathPermissions) any() bool { return p.translated || p.host }
 
 type pathResources struct {
+	pathAllocation
 	localSequence, remoteSequence uint64
 	remoteGeneration              [16]byte
 	remoteDemand                  bool
 	retired                       bool
 	remoteExpires, holdUntil      time.Time
-	lease                         *socketauthority.Lease
 	generation                    uint64
 	content                       bool
 	provider                      *PreparedAttempt
@@ -221,8 +230,8 @@ func (n *NativePeerConnectivity) Generation(session [16]byte, path v2signal.Peer
 	return 0
 }
 
-// NetworkGeneration identifies the observation that established the active
-// direct plan, including when no path is live and recovery is waiting.
+// NetworkGeneration identifies the current plan for fresh allocations.
+// A surviving path keeps the identity of its own ports across plan changes.
 func (n *NativePeerConnectivity) NetworkGeneration() uint64 {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -281,45 +290,109 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	// when that notification left the socket and gateway generation intact.
 	n.lastObservation = snapshot.GenerationID()
 	plan := hostaddress.PlanFor(snapshot)
-	if n.generation != 0 && n.retainNetworkLocked(plan) {
-		return false
+	var retained int
+	var transition hostaddress.Transition
+	if n.generation != 0 {
+		transition = plan.TransitionFrom(n.addresses.inputs)
+		var invalid int
+		invalid, retained = n.config.Sockets.RetireInvalid(transition)
+		if retained > 0 && (!transition.SameForwarding || !transition.SameGateways) {
+			n.notifyRecoveryLocked(plan, transition)
+		}
+		if invalid == 0 && transition.SameAdmission && transition.SameGateways &&
+			(transition.SameForwarding || retained > 0 && !n.waitingForNetworkLocked()) {
+			n.retainNetworkLocked(plan, retained)
+			return false
+		}
 	}
 
 	previous := n.generation
 	n.generation = snapshot.GenerationID()
 	n.facts = icepolicy.NewFactStore(fmt.Sprint(n.generation))
 	n.addresses = planLocalAddresses(n.generation, plan)
-	if n.automaticReachability {
-		previousAuthority := n.config.Reachability
-		gateways := n.config.Discovery.Gateways(snapshot, n.observeReachability)
-		n.config.Reachability = reachability.New(reachability.Config{Now: n.config.Now, Gateways: gateways, Observe: n.observeReachability})
-		cancelGrace = n.graceCleanup.takeCancel()
-		if previousAuthority != nil {
-			previousAuthority.Retire(previous)
-			n.scheduleRetiredAuthorityCloseLocked(previousAuthority)
+	// Generation-wide retirement is safe only after the last survivor is gone.
+	if retained == 0 {
+		cancelGrace = n.replaceAllocationsLocked(previous, transition)
+	}
+	if n.automaticReachability && (retained == 0 || !transition.SameGateways) {
+		n.config.Reachability.SetGateways(n.generation, n.config.Discovery.Gateways(snapshot, n.observeReachability))
+	}
+	if previous == 0 {
+		return false
+	}
+	for key, path := range n.paths {
+		if lease := n.reconcilePathNetworkLocked(key, path, transition); lease != nil {
+			retired = append(retired, lease)
 		}
 	}
+	if retained != 0 && !transition.SameGateways {
+		n.config.Reachability.RetainGateways(transition)
+	}
+	slog.Debug("direct_network_changed", "generation", previous, "next_generation", n.generation,
+		"detached_leases", len(retired), "retained_allocations", retained, "same_gateways", transition.SameGateways)
+	return true
+}
+
+func (n *NativePeerConnectivity) replaceAllocationsLocked(previous uint64, change hostaddress.Transition) context.CancelFunc {
+	old := n.config.Reachability
 	if previous != 0 {
 		n.config.Sockets.Retire(previous)
-		if n.config.Reachability != nil {
-			n.config.Reachability.Retire(previous)
-		}
-		for key, path := range n.paths {
-			n.detachProviderLocked(key, path)
-			// A retired allocation can never be reused, and an accelerator
-			// may never retry. Keep the path alive for demand and control.
-			if lease := n.detachLeaseLocked(path); lease != nil {
-				retired = append(retired, lease)
+		old.RetireSockets(previous, change)
+	}
+	if !n.automaticReachability {
+		return nil
+	}
+	config := reachability.Config{Now: n.config.Now, Observe: n.observeReachability}
+	if old == nil {
+		n.config.Reachability = reachability.New(config)
+	} else {
+		n.config.Reachability = old.Successor(config)
+		n.scheduleRetiredAuthorityCloseLocked(old)
+	}
+	return n.graceCleanup.takeCancel()
+}
+
+func (n *NativePeerConnectivity) keepAllocationLocked(path *pathResources) bool {
+	if path.lease == nil || path.lease.Retired() || n.obsoleteIdleLocked(path) {
+		return false
+	}
+	// An existing host-only socket cannot gain public discovery in place.
+	// Only an unfinished negotiation needs to restart to use that exit.
+	standby := path.lease.HostOnly()
+	return !standby.IsValid() || !slices.Contains(n.addresses.sockets.Primary, standby) || path.connected()
+}
+
+func (n *NativePeerConnectivity) reconcilePathNetworkLocked(key pathKey, path *pathResources, change hostaddress.Transition) *socketauthority.Lease {
+	keep := n.keepAllocationLocked(path)
+	for attempt := range path.attempts {
+		// A superseded provider can still own different ports on this path.
+		// A queued attempt has only a frozen reservation to validate.
+		if attempt.allocation != nil {
+			if attempt.allocation.Retired() || (!keep && attempt.allocation.SameAllocation(path.lease)) {
+				attempt.cancel()
 			}
-			for attempt := range path.attempts {
-				if attempt.generation != n.generation {
-					attempt.cancel()
-				}
-			}
-			n.notifyLocked(key.session, path, Change{LocalNetworkChanged: true, NetworkGenerationID: n.generation})
+		} else if !keep || !change.SameAdmission {
+			attempt.cancel()
 		}
-		slog.Debug("direct_network_retired", "generation", previous, "next_generation", n.generation, "detached_leases", len(retired))
-		return true
+	}
+	if keep {
+		return nil
+	}
+	slog.Debug("direct_path_network_changed", "session", key.session, "path", key.path,
+		"generation", path.generation, "next_generation", n.generation, "allocated", path.lease != nil)
+	n.detachProviderLocked(key, path)
+	lease := n.detachLeaseLocked(path)
+	n.notifyLocked(key.session, path, Change{LocalNetworkChanged: true, NetworkGenerationID: n.generation})
+	return lease
+}
+
+// A path without sockets has no source to check. It must still learn about
+// a new exit so recovery need not wait for a backoff timer.
+func (n *NativePeerConnectivity) waitingForNetworkLocked() bool {
+	for _, path := range n.paths {
+		if !path.retired && path.lease == nil {
+			return true
+		}
 	}
 	return false
 }
@@ -393,13 +466,21 @@ func mergeChange(pending, next Change) Change {
 	// gateway leases, so superseded local mapping readiness must not survive
 	// across the transition. Likewise, a remote network switch supersedes any
 	// unread remote mapping readiness from the remote's previous network.
-	nextSupersedesLocal := next.LocalNetworkChanged ||
+	nextSupersedesLocal := next.ReplacesNetwork() ||
 		(pending.NetworkGenerationID != 0 && next.NetworkGenerationID > pending.NetworkGenerationID)
 	pendingSupersedesLocal := next.NetworkGenerationID != 0 && pending.NetworkGenerationID > next.NetworkGenerationID
 	localMappingReady := (next.LocalMappingReady && !pendingSupersedesLocal) ||
 		(pending.LocalMappingReady && !nextSupersedesLocal)
 	remoteMappingReady := next.RemoteMappingReady || (pending.RemoteMappingReady && !next.RemoteNetworkChanged)
+	var retrySource netip.Addr
+	if !pending.ReplacesNetwork() && !next.ReplacesNetwork() {
+		retrySource = pending.RetrySource
+		if next.RetrySource.IsValid() {
+			retrySource = next.RetrySource
+		}
+	}
 	return Change{
+		RetrySource:          retrySource,
 		LocalNetworkChanged:  pending.LocalNetworkChanged || next.LocalNetworkChanged,
 		LocalMappingReady:    localMappingReady,
 		RemoteNetworkChanged: pending.RemoteNetworkChanged || next.RemoteNetworkChanged,
@@ -476,10 +557,8 @@ func (n *NativePeerConnectivity) CloseSession(session [16]byte) {
 }
 
 func (n *NativePeerConnectivity) withdrawReachabilityLocked(path *pathResources) {
-	for endpoint, id := range path.demandIDs {
-		if endpoint.Generation == n.generation {
-			n.config.Reachability.Withdraw(id)
-		}
+	for _, id := range path.demandIDs {
+		n.config.Reachability.Withdraw(id)
 	}
 	path.demandIDs = nil
 }
@@ -489,7 +568,7 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(path *pathResources)
 func (n *NativePeerConnectivity) detachLeaseLocked(path *pathResources) *socketauthority.Lease {
 	lease := path.lease
 	n.withdrawReachabilityLocked(path)
-	path.lease = nil
+	path.pathAllocation = pathAllocation{}
 	path.permissions = pathPermissions{}
 	return lease
 }

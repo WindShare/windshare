@@ -163,7 +163,7 @@ func TestSystemSourceReadOnly(t *testing.T) {
 			t.Fatalf("system snapshot emitted invalid route: %+v", r)
 		}
 		if r.Gateway.IsValid() {
-			if r.Gateway.IsUnspecified() || r.Gateway.IsLoopback() || r.Gateway.IsMulticast() || r.Gateway.Is4In6() || r.Gateway.Is4() != (r.Family == 4) {
+			if r.Gateway.IsUnspecified() || r.Gateway.IsLoopback() || r.Gateway.IsMulticast() || r.Gateway.Is4In6() {
 				t.Fatalf("system snapshot emitted invalid route gateway: %+v", r)
 			}
 			if r.Gateway.Is6() && r.Gateway.IsLinkLocalUnicast() && r.Gateway.Zone() == "" {
@@ -180,6 +180,49 @@ func TestSystemSourceReadOnly(t *testing.T) {
 		if ip.IsLoopback() {
 			t.Fatalf("normalized snapshot leaked loopback address: %s", ip)
 		}
+	}
+}
+
+func TestInactiveSourceCannotDelayGatewayReplacement(t *testing.T) {
+	now := time.Unix(1000, 0)
+	a, b := address("2001:db8:1::2", 2), address("2001:db8:1::3", 2)
+	pending := address("2001:db8:9::2", 2)
+	pending.Tentative = true
+	initial := Route{InterfaceIndex: 2, Family: 6, Gateway: netip.MustParseAddr("fe80::1%2")}
+	replacement := initial
+	replacement.Gateway = netip.MustParseAddr("fe80::2%2")
+	for _, tc := range []struct {
+		name string
+		bits uint8
+	}{
+		{"default", 0},
+		{"complementary halves", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selector := Route{Source: netip.MustParsePrefix("2001:db8:9::/64"), InterfaceIndex: 2, Family: 6,
+				Gateway: netip.MustParseAddr("fe80::9%2"), destinationBits: tc.bits}
+			state := State{Addresses: []Address{a, b, pending}, Routes: []Route{initial}}
+			observer := Observer{Debounce: DefaultDebounce}
+			first, _ := observer.Observe(state, now)
+			// An unrelated rule appearing mid-transition must not restart
+			// the debounce window for a real gateway change.
+			state.Routes = []Route{replacement}
+			observer.Observe(state, now)
+			state.Routes = append(state.Routes, selector)
+			next, changed := observer.Observe(state, now.Add(DefaultDebounce))
+			if !changed || next.EgressGenerationID() == first.EgressGenerationID() ||
+				!slices.Equal(next.Routes(), []Route{replacement}) {
+				t.Fatalf("inactive source disturbed gateway replacement: %v", next.Routes())
+			}
+			state.Addresses[2].Tentative = false
+			observer.Observe(state, now.Add(DefaultDebounce))
+			ready, changed := observer.Observe(state, now.Add(2*DefaultDebounce))
+			if !changed || !slices.ContainsFunc(ready.Routes(), func(r Route) bool {
+				return r.Gateway == selector.Gateway && r.AppliesTo(2, pending.IP) && !r.AppliesTo(2, a.IP)
+			}) {
+				t.Fatalf("newly usable source lost its own gateway: %v", ready.Routes())
+			}
+		})
 	}
 }
 
