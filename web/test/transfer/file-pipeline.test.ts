@@ -7,12 +7,13 @@ import { TransferJob } from '../../src/transfer/job'
 import type { TransferOutputSession } from '../../src/transfer/output-port'
 import { gate, makeShareFixture, outputFile } from './share-fixture'
 
+const FIRST_FILE_SEED = 10
 const selection = new SelectionPolicy(true).snapshot()
 const flush = () => vi.advanceTimersByTimeAsync(0)
 
 function fixture(count: number, size = 4) {
   const share = makeShareFixture(Array.from({ length: count }, (_, i) => ({
-    seed: i + 10, name: String(i), bytes: new Uint8Array(size),
+    seed: FIRST_FILE_SEED + i, name: String(i), bytes: new Uint8Array(size),
   })))
   const releases: number[] = []
   const revisions: RevisionReader = {
@@ -137,7 +138,7 @@ describe('file pipeline', () => {
     expect(share.releases).toEqual([1, 1])
   })
 
-  it('continues a stream on each durable advance before admitting a queued long file', async () => {
+  it('continues on each durable advance but yields on a subsequent stall', async () => {
     const share = fixture(2, 16)
     let saved: readonly ByteRange[] = []
     const order: string[] = []
@@ -148,9 +149,11 @@ describe('file pipeline', () => {
       broker: {
         readRange: async function* (desc, lease, span, options) {
           starts.push(span.start)
+          const firstFile = desc.fileId[0] === FIRST_FILE_SEED
+          if (firstFile && starts.length === 3) throw new RevisionLeaseExpiredError()
           for await (const chunk of share.broker.readRange(desc, lease, span, options)) {
             yield chunk
-            if (desc.fileId[0] === 10 && starts.length <= 2) throw new RevisionLeaseExpiredError()
+            if (firstFile && starts.length <= 2) throw new RevisionLeaseExpiredError()
           }
         },
       },
@@ -164,22 +167,60 @@ describe('file pipeline', () => {
       }),
     })
     expect(await job.run()).toMatchObject({ status: 'completed', completedFiles: 2n, completedBytes: 32n })
-    expect(order).toEqual(['0', '0', '0', '1'])
-    expect(starts).toEqual([0n, 4n, 8n, 0n])
-    expect(share.releases).toEqual([1, 1, 1, 1])
+    expect(order).toEqual(['0', '0', '0', '1', '0'])
+    expect(starts).toEqual([0n, 4n, 8n, 0n, 8n])
+    expect(share.releases).toEqual([1, 1, 1, 1, 1])
     expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({ checkpointContinuations: 2 }))
   })
 
-  it('yields on a stalled reopen even with an existing checkpoint', async () => {
-    const share = fixture(2, 16)
-    const order: string[] = []
-    const saved = [{ start: 0n, end: 8n }]
+  it('finishes an interrupted initial resume while the other writers are still busy', async () => {
+    const share = fixture(5, 50)
+    const interrupt = gate(), siblings = gate()
+    const starts: bigint[] = []
     const job = new TransferJob({
       ...share,
       broker: {
-        readRange: async function* (...args) {
-          if (order.length === 1) throw new RevisionLeaseExpiredError()
-          yield* share.broker.readRange(...args)
+        readRange: async function* (desc, lease, span, options) {
+          if (desc.fileId[0] === FIRST_FILE_SEED) {
+            starts.push(span.start)
+            if (starts.length === 1) {
+              await interrupt.promise
+              throw new RevisionLeaseExpiredError()
+            }
+          } else await siblings.promise
+          yield* share.broker.readRange(desc, lease, span, options)
+        },
+      },
+      output: destination(4, async request => outputFile(request.path.at(-1) === '0'
+        ? { savedRevision: request.revision, completedRanges: [{ start: 0n, end: 49n }] }
+        : {})),
+    })
+    const run = job.run()
+    await flush()
+    expect(share.openedFileIds).toHaveLength(4)
+    interrupt.resolve()
+    await flush()
+    expect(starts).toEqual([49n, 49n])
+    expect(job.progress()).toMatchObject({ completedFiles: 1, materializedBytes: 50n })
+    siblings.resolve()
+    expect(await run).toMatchObject({ status: 'completed', completedBytes: 250n })
+    expect(share.releases).toEqual([1, 1, 1, 1, 1, 1])
+  })
+
+  it.each([
+    { savedBytes: 0n, stalls: 1, expected: ['0', '1', '0'] },
+    { savedBytes: 8n, stalls: 2, expected: ['0', '0', '1', '0'] },
+  ])('yields on stall #$stalls with $savedBytes bytes saved', async ({ savedBytes, stalls, expected }) => {
+    const share = fixture(2, 16)
+    const order: string[] = []
+    const saved = savedBytes > 0n ? [{ start: 0n, end: savedBytes }] : []
+    let attempts = 0
+    const job = new TransferJob({
+      ...share,
+      broker: {
+        readRange: async function* (desc, lease, span, options) {
+          if (desc.fileId[0] === FIRST_FILE_SEED && ++attempts <= stalls) throw new RevisionLeaseExpiredError()
+          yield* share.broker.readRange(desc, lease, span, options)
         },
       },
       output: destination(1, async request => {
@@ -189,8 +230,8 @@ describe('file pipeline', () => {
       }),
     })
     expect(await job.run()).toMatchObject({ status: 'completed', completedBytes: 32n })
-    expect(order).toEqual(['0', '1', '0'])
-    expect(share.readRanges.map(range => range.start)).toEqual([0n, 8n])
+    expect(order).toEqual(expected)
+    expect(share.readRanges.map(range => range.start)).toEqual([0n, savedBytes])
     expect(job.progress().materializedBytes).toBe(32n)
   })
 

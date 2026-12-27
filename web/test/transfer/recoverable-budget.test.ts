@@ -322,24 +322,24 @@ describe('TransferJob recoverable remote budget exhaustion', () => {
   })
 
   it.each([
-    ['RevisionLeaseExpiredError', () => new RevisionLeaseExpiredError()],
-    ['REVISION_CODE_LEASE_EXPIRED', () => leaseOperationError(REVISION_CODE_LEASE_EXPIRED)],
-    ['REVISION_CODE_INVALID_LEASE', () => leaseOperationError(REVISION_CODE_INVALID_LEASE)],
-  ] as const)('pauses resumable transfers when stalled %s replacements exhaust retries', async (_label, makeError) => {
+    ['RevisionLeaseExpiredError', () => new RevisionLeaseExpiredError(), 0n],
+    ['RevisionLeaseExpiredError on resume', () => new RevisionLeaseExpiredError(), 4n],
+    ['REVISION_CODE_LEASE_EXPIRED', () => leaseOperationError(REVISION_CODE_LEASE_EXPIRED), 0n],
+    ['REVISION_CODE_INVALID_LEASE', () => leaseOperationError(REVISION_CODE_INVALID_LEASE), 0n],
+  ] as const)('pauses after exhausting stalled lease retries for %s', async (_label, makeError, initialBytes) => {
     const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])
     const fixture = makeShareFixture([{ seed: 65, name: 'clip.bin', bytes: payload }])
-    let savedRanges: readonly ByteRange[] = []
-    let attempts = 0
+    let savedRanges: readonly ByteRange[] = initialBytes > 0n ? [byteRange(0n, initialBytes)] : []
+    let stalledAttempts = 0
 
     const result = await new TransferJob({
       ...fixture,
       selection,
       broker: {
         readRange: async function* (_desc, _lease, span) {
-          attempts += 1
-          if (attempts === 1) {
+          if (span.start === 0n) {
             yield { offset: span.start, data: payload.subarray(0, 4) }
-          }
+          } else stalledAttempts += 1
           throw makeError()
         },
       },
@@ -360,7 +360,7 @@ describe('TransferJob recoverable remote budget exhaustion', () => {
     expect(result.pauseReason).toBe('interrupted')
     expect(result.failedFiles).toBe(0n)
     expect(result.contentWarning).toBeUndefined()
-    expect(attempts).toBe(5)
+    expect(stalledAttempts).toBe(4)
     expect(savedRanges).toEqual([byteRange(0n, 4n)])
   })
 

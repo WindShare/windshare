@@ -6,6 +6,8 @@ import type { TransferOutputCapabilities } from './output-port'
 // of any future increase in filesystem parallelism.
 const MAX_REVISION_WINDOW = 4
 
+export type RetryPlacement = 'keep-window' | 'requeue'
+
 type Release = () => void
 
 class FileSlots {
@@ -106,9 +108,10 @@ export class FileAdmission {
     this.#retirement = undefined
   }
 
-  retry(madeProgress: boolean): void {
-    if (madeProgress && this.#releaseWindow !== undefined) this.#resources.checkpointContinuations += 1
-    else this.yieldWindow()
+  retry(placement: RetryPlacement): void {
+    if (this.#releaseWindow === undefined) return
+    if (placement === 'requeue') this.yieldWindow()
+    else this.#resources.checkpointContinuations += 1
   }
 
   yieldWindow(): void {

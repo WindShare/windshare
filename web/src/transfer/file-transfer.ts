@@ -12,7 +12,7 @@ import {
 import { encodeBase64Url } from '../crypto/bytes'
 import { ActiveFileWrite } from './active-file-write'
 import type { DiscoveredFile } from './discovery'
-import type { FileAdmission, FilePipeline } from './file-pipeline'
+import type { FileAdmission, FilePipeline, RetryPlacement } from './file-pipeline'
 import {
   FaultScope,
   RetryableFilePublishError,
@@ -86,7 +86,7 @@ interface FileTransferAttemptState {
 
 type AttemptResult =
   | SingleFileTransferOutcome
-  | Readonly<{ kind: 'retry'; madeProgress: boolean; next: FileTransferAttemptState }>
+  | Readonly<{ kind: 'retry'; placement: RetryPlacement; next: FileTransferAttemptState }>
 
 /**
  * Downloads missing byte ranges of one file in parallel, flushing physical writes
@@ -112,7 +112,7 @@ export async function transferSingleFile(
       const attempt = await attemptSingleFileTransfer(ctx, file, state, admission)
       if (attempt.kind !== 'retry') return attempt
       ctx.trackWrite?.(undefined)
-      admission.retry(attempt.madeProgress)
+      admission.retry(attempt.placement)
       state = attempt.next
     }
   } finally {
@@ -190,7 +190,7 @@ function retryDiscardedPublication(
   }
   return {
     kind: 'retry',
-    madeProgress: false,
+    placement: 'requeue',
     next: {
       ...state,
       attemptIndex: state.attemptIndex + 1,
@@ -320,10 +320,11 @@ async function handleFileError(
   if (next !== undefined) {
     try {
       await active?.checkpointForRetry()
-      return { kind: 'retry', madeProgress, next }
     } catch (cause) {
       return abortFile(ctx, writer, cause, outputFailureOutcome(ctx, cause))
     }
+    const placement = checkpointRetryPlacement(state.attemptIndex, initialBytes, madeProgress)
+    return { kind: 'retry', placement, next }
   }
   if (ctx.pauseForInterruption?.(error)) {
     return pauseFile(ctx, writer, active, error, { kind: 'paused', reason: 'interrupted' })
@@ -394,6 +395,13 @@ async function pauseFile(
   } catch (cause) {
     return abortFile(ctx, writer, cause, outputFailureOutcome(ctx, cause))
   }
+}
+
+function checkpointRetryPlacement(attemptIndex: number, initialBytes: bigint, madeProgress: boolean): RetryPlacement {
+  if (madeProgress) return 'keep-window'
+  // A reconnect before the first new byte should not strand a resumed file
+  // behind long reads. This grace applies only on entry and still spends a retry.
+  return attemptIndex === 0 && initialBytes > 0n ? 'keep-window' : 'requeue'
 }
 
 function nextRetryStateFor(
