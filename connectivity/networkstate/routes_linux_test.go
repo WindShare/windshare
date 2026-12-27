@@ -207,6 +207,37 @@ func TestLinuxIPv6SourcePrefixIsNotAnInterfaceDefault(t *testing.T) {
 	}
 }
 
+func TestLinuxSourcePairCanRedirectWithoutOwningTheSource(t *testing.T) {
+	lan, vpn := address("2001:db8:1::2", 2), address("2001:db8:2::2", 3)
+	oif := func(index uint32) []byte { return testNetlinkAttrUint32(unix.RTA_OIF, index) }
+	defaults := []syscall.NetlinkMessage{
+		testNetlinkRouteMessage(unix.AF_INET6, oif(2)),
+		testNetlinkRouteMessage(unix.AF_INET6, oif(3), testNetlinkAttrUint32(unix.RTA_PRIORITY, 100)),
+	}
+	rows := slices.Clone(defaults)
+	for _, dst := range []string{"::", "8000::"} {
+		msg := testNetlinkSplitRouteMessage(unix.AF_INET6, dst, testRouteOpts{table: unix.RT_TABLE_MAIN},
+			oif(3), testNetlinkAttrBytes(unix.RTA_SRC, netip.MustParseAddr("2001:db8:1::").AsSlice()))
+		msg.Data[2] = 64
+		rows = append(rows, msg)
+	}
+	var observer Observer
+	observe := func(messages []syscall.NetlinkMessage) Snapshot {
+		t.Helper()
+		raw, err := linuxNetworkState(t.Context(), messages, map[int]net.Interface{2: {Index: 2}, 3: {Index: 3}},
+			[]Address{lan, vpn}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := observer.Observe(raw, time.Now())
+		return snap
+	}
+	before, after := observe(defaults), observe(rows)
+	if !slices.Equal(before.Routes(), after.Routes()) || before.EgressGenerationID() == after.EgressGenerationID() {
+		t.Fatalf("expected a forwarding change without altering interface defaults: %v -> %v", before.Routes(), after.Routes())
+	}
+}
+
 func TestLinuxFIBErrorsDistinguishNoRuleFromUncertainResult(t *testing.T) {
 	for _, tc := range []struct {
 		errno syscall.Errno

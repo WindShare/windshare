@@ -76,6 +76,14 @@ func normalizeRoutes(routes []Route, addresses []Address) []Route {
 			continue
 		}
 		route.Source = route.Source.Masked()
+		// An inapplicable selector must not force the whole interface's
+		// defaults to expand into per-IP candidates. Cross-link forwarding
+		// has already been resolved against the original main table.
+		if route.Source.IsValid() && !slices.ContainsFunc(addresses, func(a Address) bool {
+			return route.AppliesTo(a.InterfaceIndex, a.IP)
+		}) {
+			continue
+		}
 		route.Gateway = route.Gateway.Unmap()
 		normalized = append(normalized, route)
 	}
