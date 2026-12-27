@@ -1,6 +1,9 @@
 package networkstate
 
-import "net/netip"
+import (
+	"net/netip"
+	"slices"
+)
 
 type darwinRouteKey struct {
 	family  int
@@ -25,8 +28,7 @@ func darwinRoutePrefix(dst, mask netip.Addr) routeCoverage {
 	return defaultCoverage(dst, 1)
 }
 
-// A scoped half cannot complete a global half. Only routes sharing the
-// entire next hop can jointly establish a default, including on one NIC.
+// A scoped half cannot complete a global half, even on the same link.
 type darwinRouteCoverage struct {
 	global, scoped routeCoverage
 }
@@ -67,17 +69,46 @@ func (c *darwinRouteCollector) add(key darwinRouteKey, scoped bool, prefix route
 	c.coverage[key] = entry
 }
 
-func (c *darwinRouteCollector) defaults() []Route {
-	routes := make([]Route, 0, len(c.order))
+func (c *darwinRouteCollector) state(addresses []Address) State {
+	// Two different next hops can shadow a default. Resolve link coverage
+	// within each scope before evaluating an individual router's grant.
+	links := make(map[routeLink]darwinRouteCoverage)
+	for key, coverage := range c.coverage {
+		link := routeLink{key.index, key.family == 4}
+		full := links[link]
+		full.global |= coverage.global
+		full.scoped |= coverage.scoped
+		links[link] = full
+	}
+	state := State{Addresses: addresses, Routes: make([]Route, 0, len(c.order))}
 	for _, key := range c.order {
-		if scope, bits := c.coverage[key].effectiveDefault(); scope != ScopeUnspecified {
-			routes = append(routes, Route{
+		full := links[routeLink{key.index, key.family == 4}]
+		grant := c.coverage[key]
+		if full.global&splitDefault == splitDefault {
+			grant.global &^= defaultPrefix
+		}
+		if full.scoped&splitDefault == splitDefault {
+			grant.scoped &^= defaultPrefix
+		}
+		if scope, bits := grant.effectiveDefault(); scope != ScopeUnspecified {
+			state.Routes = append(state.Routes, Route{
 				Family: key.family, InterfaceIndex: key.index, Gateway: key.gateway,
 				Scope: scope, destinationBits: bits,
 			})
 		}
 	}
-	return routes
+	for _, key := range c.order {
+		link := routeLink{key.index, key.family == 4}
+		scope, bits := links[link].effectiveDefault()
+		delete(links, link)
+		if bits != 0 && !slices.ContainsFunc(state.Routes, func(r Route) bool {
+			return r.link() == link && r.Scope == scope && r.destinationBits == bits
+		}) {
+			state.uplinks = append(state.uplinks, Route{Family: key.family, InterfaceIndex: key.index, Scope: scope, destinationBits: bits})
+		}
+	}
+	slices.SortFunc(state.uplinks, compareRoutes)
+	return state
 }
 
 func darwinNormalizeRouteGateway(gateway netip.Addr, viaGateway, allowDirect bool) (netip.Addr, bool) {

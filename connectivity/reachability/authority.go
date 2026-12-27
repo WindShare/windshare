@@ -14,6 +14,7 @@ type resourceKey struct {
 }
 type resource struct {
 	request        Request
+	retired        bool
 	creation       creationPlan
 	recovery       map[netip.Addr]*mappingRecovery
 	graceUntil     time.Time
@@ -206,7 +207,7 @@ func (a *Authority) Facts() []Fact {
 	now := a.config.Now()
 	facts := make([]Fact, 0, len(a.resources))
 	for key, r := range a.resources {
-		if key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, true) {
+		if r.retired || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, true) {
 			continue
 		}
 		if key.endpoint.Local.Addr().Is6() && PublicAddress(key.endpoint.Local.Addr()) {
@@ -305,7 +306,7 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	a.mu.Lock()
 	r := a.resources[key]
 	now := a.config.Now()
-	if r.term != nil && !r.term.canRenew(now) {
+	if !r.retired && r.term != nil && !r.term.canRenew(now) {
 		// Expiry retires the handle, not the last possible write. Reopen
 		// independent candidates under the same exclusions as creation.
 		event := a.expireRenewal(key, r, now, nil)
@@ -316,11 +317,11 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		now = a.config.Now()
 	}
 	needed := !a.closed && a.needed(key, now, r.term != nil)
-	if !needed {
+	if r.retired || !needed {
 		if r.graceUntil.IsZero() {
 			r.graceUntil = now.Add(a.config.Grace)
 		}
-		if now.Before(r.graceUntil) && !a.closed && key.endpoint.Generation > a.retiredThrough {
+		if !r.retired && now.Before(r.graceUntil) && !a.closed && key.endpoint.Generation > a.retiredThrough {
 			a.mu.Unlock()
 			return stepDone
 		}
@@ -328,6 +329,9 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 		a.mu.Unlock()
 		if r.term != nil {
 			a.releaseLease(ctx, key, r)
+		}
+		if needed {
+			return stepYieldFallback
 		}
 		return stepDone
 	}
@@ -390,6 +394,16 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 // Caller holds a.mu. Settle the grant against the observed network and
 // server epoch before a waiting delete can decide who owns the mapping.
 func (a *Authority) settleWriteLocked(key resourceKey, r *resource, result *gatewayResult, claim *mappingClaim, now time.Time) (*leaseTerm, bool) {
+	if r.retired {
+		// A late grant still needs an owner for cleanup, but even a server
+		// restart in this reply belongs to the retired attachment.
+		var term *leaseTerm
+		if result.Status == LeaseGranted {
+			term = result.confirmedTerm(now)
+		}
+		claim.finish(term)
+		return term, term != nil
+	}
 	if r.portRouter != result.gateway.router {
 		// A late reply must never repopulate port evidence on a replacement link.
 		result.RejectedPorts = nil
@@ -426,7 +440,7 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 		}
 		if term != nil {
 			switch {
-			case a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, result.previous != nil):
+			case r.retired || a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, result.previous != nil):
 				delete(a.resources, key)
 				r.term = term
 				a.mu.Unlock()
@@ -514,7 +528,7 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 		result.LeaseResult, result.batch = target.create(operation, r.request, excluded)
 		if len(result.RejectedPorts) > 0 {
 			a.mu.Lock()
-			if r.portRouter == gateway.router {
+			if !r.retired && r.portRouter == gateway.router {
 				a.retainRejections(resourceKey{r.request.Endpoint, r.request.Scope}, result, a.config.Now())
 			}
 			a.mu.Unlock()

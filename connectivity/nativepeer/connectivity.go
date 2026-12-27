@@ -296,14 +296,11 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 		transition = plan.TransitionFrom(n.addresses.inputs)
 		bindings := n.config.Sockets.ReconcileBindings(transition, n.preservedSelectionsLocked(transition))
 		retained = bindings.Retained
-		if len(bindings.Pruned) != 0 {
-			n.withdrawPrunedLocked(bindings)
-		}
-		if retained > 0 && (!transition.SameForwarding || !transition.SameGateways) {
+		if retained > 0 && !transition.SamePrimaryBindings() {
+			n.reconcileMappingBindingsLocked(transition, bindings)
 			n.notifyRecoveryLocked(plan, transition)
 		}
-		if !bindings.Changed() && transition.SameAdmission && transition.SameGateways &&
-			(transition.SameForwarding || retained > 0 && !n.waitingForNetworkLocked()) {
+		if n.canRetainNetworkLocked(transition, bindings) {
 			n.retainNetworkLocked(plan, retained)
 			return false
 		}
@@ -334,6 +331,15 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	slog.Debug("direct_network_changed", "generation", previous, "next_generation", n.generation,
 		"detached_leases", len(retired), "retained_allocations", retained, "same_gateways", transition.SameGateways)
 	return true
+}
+
+func (n *NativePeerConnectivity) canRetainNetworkLocked(change hostaddress.Transition, bindings socketauthority.BindingChanges) bool {
+	if bindings.Changed() || !change.SameAdmission || !change.SameGateways {
+		return false
+	}
+	// A waiting path has no socket to validate. Advance its generation
+	// so it can use the new exit without waiting for a retry timer.
+	return change.SameForwarding || bindings.Retained > 0 && !n.waitingForNetworkLocked()
 }
 
 func (n *NativePeerConnectivity) replaceAllocationsLocked(previous uint64, change hostaddress.Transition) context.CancelFunc {

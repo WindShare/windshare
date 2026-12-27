@@ -155,6 +155,10 @@ func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappi
 	a.mu.Lock()
 	r.cancel = nil
 	r.restarts = nil
+	if r.retired {
+		a.mu.Unlock()
+		return false
+	}
 	event := Event{Kind: "lease-mapping-present", Endpoint: check.target.endpoint, Scope: check.target.scope, GatewayID: check.router.addr.String(), ExternalPort: check.target.ExternalPort, Error: err}
 	switch {
 	case err != nil:

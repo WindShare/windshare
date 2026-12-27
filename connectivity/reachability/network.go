@@ -11,6 +11,32 @@ type GatewayContinuity interface {
 	PreservesGateway(index int, router netip.Addr) bool
 }
 
+// RetainBindings ends a socket's ownership even during idle grace. A later
+// demand can have the exact same tuple and generation after a warm rebind.
+// Keep the old handle until serialized maintenance can drain its last write.
+// The predicate must be pure and must not reenter the authority.
+func (a *Authority) RetainBindings(preserves func(Endpoint) bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id, d := range a.demands {
+		if !preserves(d.Endpoint) {
+			delete(a.demands, id)
+		}
+	}
+	for key, r := range a.resources {
+		if r.retired || preserves(key.endpoint) {
+			continue
+		}
+		r.retired = true
+		if r.cancel != nil {
+			r.cancel()
+		}
+		slog.Debug("gateway_binding_retired", "generation", key.endpoint.Generation,
+			"egress", key.endpoint.Egress, "protocol", key.endpoint.Protocol, "in_flight", r.cancel != nil)
+		a.signal()
+	}
+}
+
 // A port is shared by all allocations on the same network. An interface
 // number and a private gateway address alone cannot prove that a new link
 // is still the old one. Forget disconnected routes before admitting demand.

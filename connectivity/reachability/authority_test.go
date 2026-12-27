@@ -217,6 +217,59 @@ func TestLateCompletionAfterWithdrawRevoked(t *testing.T) {
 		t.Fatal("late mapping leaked")
 	}
 }
+
+func TestRetiredBindingRejectsLateGrantOnIdenticalPort(t *testing.T) {
+	now := time.Unix(1000, 0)
+	d := testDemand(now)
+	old, fresh := &fakeGateway{}, &fakeGateway{}
+	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{old}})
+	defer a.Close(t.Context())
+	admit := func() {
+		t.Helper()
+		if err := a.SetDemand(d); err != nil {
+			t.Error(err)
+		}
+	}
+	old.create = func(ctx context.Context, req Request) LeaseResult {
+		// The reply races a catalog replacement and the same demand ID
+		// returning on a newly bound socket with an identical endpoint.
+		a.RetainBindings(func(Endpoint) bool { return false })
+		if ctx.Err() == nil {
+			t.Error("retirement failed to cancel gateway work")
+		}
+		a.SetGateways(2, []Gateway{fresh})
+		admit()
+		return Granted(testLease(req))
+	}
+	admit()
+	a.Reconcile(t.Context(), nil)
+	now = now.Add(DefaultHeadStart)
+	a.Reconcile(t.Context(), func(Fact) { t.Error("old grant announced for new binding") })
+	if old.deletes != 1 || len(a.Facts()) != 0 {
+		t.Fatal("old lease was not drained before reuse")
+	}
+	a.Reconcile(t.Context(), nil)
+	now = now.Add(DefaultHeadStart)
+	a.Reconcile(t.Context(), nil)
+	if fresh.creates != 1 || len(a.Facts()) != 1 || fresh.deletes != 0 {
+		t.Fatal("fresh grant not independently owned")
+	}
+	a.Withdraw(d.ID)
+	admit()
+	if len(a.Facts()) != 1 {
+		t.Fatal("temporary withdrawal lost the live mapping")
+	}
+	a.Withdraw(d.ID)
+	a.RetainBindings(func(Endpoint) bool { return false })
+	admit()
+	if len(a.Facts()) != 0 {
+		t.Fatal("retiring an idle binding allowed resurrection during grace")
+	}
+	a.Reconcile(t.Context(), nil)
+	if fresh.deletes != 1 {
+		t.Fatal("retirement should bypass the idle grace period")
+	}
+}
 func TestRenewFailureExpiryAndIPv6(t *testing.T) {
 	now := time.Unix(1000, 0)
 	g := &fakeGateway{renew: func(context.Context, Request, Lease) LeaseResult { return Failed(ErrUnavailable) }}

@@ -59,6 +59,36 @@ type PreservedSelections map[*ICEClaim]netip.Addr
 type BindingChanges struct {
 	Retired, Retained, Restricted int
 	Pruned                        map[*ICEClaim][]netip.Addr
+	lost                          map[boundPort]struct{}
+}
+
+type boundPort struct {
+	generation uint64
+	local      netip.AddrPort
+	tcp        bool
+}
+
+// LostPort includes bindings without active demand. Their gateway leases
+// may still be in grace when the same port number is assigned again.
+func (c BindingChanges) LostPort(generation uint64, local netip.AddrPort, tcp bool) bool {
+	_, lost := c.lost[boundPort{generation, local, tcp}]
+	return lost
+}
+
+func (c *BindingChanges) losePorts(entry *pathSockets, invalid []int) {
+	for _, i := range invalid {
+		b := &entry.bindings[i]
+		if b.hostOnly {
+			continue
+		}
+		if c.lost == nil {
+			c.lost = make(map[boundPort]struct{})
+		}
+		c.lost[boundPort{entry.key.generation, b.udp.address, false}] = struct{}{}
+		if b.tcp.mux != nil {
+			c.lost[boundPort{entry.key.generation, b.tcp.address, true}] = struct{}{}
+		}
+	}
 }
 
 func (c BindingChanges) Changed() bool {
@@ -86,6 +116,7 @@ func (a *Authority) ReconcileBindings(change BindingValidator, selected Preserve
 		}
 		source := selected[entry.owner]
 		if entry.owner == nil || entry.successor != nil || !entry.bound(source) {
+			result.losePorts(entry, invalid)
 			entry.retired = true
 			result.Retired++
 			continue
@@ -104,6 +135,7 @@ func (a *Authority) ReconcileBindings(change BindingValidator, selected Preserve
 		if result.Pruned == nil {
 			result.Pruned = make(map[*ICEClaim][]netip.Addr)
 		}
+		result.losePorts(entry, invalid)
 		result.Pruned[entry.owner] = a.pruneLocked(entry, invalid)
 		slog.Debug("direct_bindings_pruned", "generation", entry.key.generation, "session", entry.key.session,
 			"path", entry.key.path, "removed", len(invalid), "remaining", len(entry.mux.endpoints))

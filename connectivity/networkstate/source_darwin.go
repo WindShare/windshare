@@ -57,8 +57,8 @@ func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 
 	interfaces := darwinInterfaces(ifMessages, prober.functionalType)
 	addresses := darwinAddresses(ifMessages, interfaces, prober.ipv6Meta)
-	routes := darwinRoutes(routeMessages, interfaces)
-	return State{Addresses: addresses, Routes: routes}, ctx.Err()
+	routes := collectDarwinRoutes(routeMessages, interfaces)
+	return routes.state(addresses), ctx.Err()
 }
 
 func darwinInterfaces(
@@ -228,7 +228,7 @@ func darwinAddrIP(raw route.Addr) (netip.Addr, bool) {
 const darwinRouteDisallowedFlags = unix.RTF_BLACKHOLE | unix.RTF_REJECT | unix.RTF_HOST |
 	unix.RTF_BROADCAST | unix.RTF_MULTICAST | unix.RTF_WASCLONED | unix.RTF_CONDEMNED | unix.RTF_DEAD
 
-func darwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) []Route {
+func collectDarwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) darwinRouteCollector {
 	var routes darwinRouteCollector
 	for _, message := range messages {
 		rm, ok := message.(*route.RouteMessage)
@@ -268,7 +268,7 @@ func darwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) 
 		}
 		routes.add(darwinRouteKey{family: family, index: index, gateway: gateway}, scoped, prefix)
 	}
-	return routes.defaults()
+	return routes
 }
 
 func darwinRouteAddr(rm *route.RouteMessage, slot int) route.Addr {

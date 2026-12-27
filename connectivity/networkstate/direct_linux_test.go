@@ -64,9 +64,9 @@ func TestLinuxDualStackKeepsPhysicalCandidatesAndDiscovery(t *testing.T) {
 
 func TestLinuxGatewayCoverageBySource(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		upperIndex uint32
-		allowLocal bool
+		name              string
+		upperIndex        uint32
+		allowLocalMapping bool
 	}{
 		{"both halves displaced on the same link", 2, false},
 		{"other link does not disqualify a local backup", 3, true},
@@ -78,7 +78,7 @@ func TestLinuxGatewayCoverageBySource(t *testing.T) {
 			snap, _ := (&networkstate.Observer{}).Observe(state, time.Now())
 			local := state.Addresses[0].IP
 			clients := gateway.Defaults(snap, nil)
-			for ip, allowed := range map[netip.Addr]bool{local: tc.allowLocal, other: true} {
+			for ip, allowed := range map[netip.Addr]bool{local: tc.allowLocalMapping, other: true} {
 				req := reachability.Request{Endpoint: reachability.Endpoint{
 					Egress: gateway.EgressID(2), Local: netip.AddrPortFrom(ip, 4000), Protocol: reachability.UDP,
 				}}
@@ -97,9 +97,10 @@ func TestLinuxGatewayCoverageBySource(t *testing.T) {
 				}
 			}
 			plan := hostaddress.PlanFor(snap).SocketPlan()
-			if !slices.Contains(plan.Primary, other) || slices.Contains(plan.Primary, local) != tc.allowLocal ||
-				(!tc.allowLocal && plan.HostOnly != local) {
-				t.Errorf("unexpected uplink or LAN standby: %+v", plan)
+			// Both sources have complete coverage. Only the mapping grant
+			// depends on whether a single gateway covers the whole source.
+			if !slices.Contains(plan.Primary, other) || !slices.Contains(plan.Primary, local) || plan.HostOnly.IsValid() {
+				t.Errorf("split forwarding lost a routed source: %+v", plan)
 			}
 		})
 	}

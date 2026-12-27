@@ -22,7 +22,7 @@ type bindingEvidence struct {
 
 func PlanFor(snapshot networkstate.Snapshot) Plan {
 	facts := snapshot.State()
-	selection, routes := selectCandidates(facts.Addresses, facts.Routes)
+	selection, routes := selectCandidates(facts.Addresses, facts.CandidateRoutes())
 	plan := Plan{Selection: selection}
 	// A host-only socket still depends on the same adapters after its IP
 	// gains a public exit. Socket admission can collapse duplicate IPs.
@@ -96,10 +96,14 @@ func (p Plan) TransitionFrom(previous Plan) Transition {
 	}
 }
 
+func (t Transition) SamePrimaryBindings() bool {
+	return t.SameGateways && t.SameForwarding
+}
+
 func (t Transition) PreservesPrimary(ip netip.Addr) bool {
 	// Admission may change even when all adapters, grants and exits survive.
 	// The socket owner supplies the actual source, including older generations.
-	return (t.SameGateways && t.SameForwarding) ||
+	return t.SamePrimaryBindings() ||
 		t.previous.primarySources.SameSourceBindings(t.next.primarySources, ip)
 }
 

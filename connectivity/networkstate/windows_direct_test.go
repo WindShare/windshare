@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability/gateway"
@@ -171,5 +172,20 @@ func TestWindowsShadowedGatewayDoesNotAuthorizeMapping(t *testing.T) {
 	}
 	if !slices.Equal(routers, []netip.Addr{netip.MustParseAddr("10.8.0.1")}) {
 		t.Fatalf("unexpected PCP routers: %v", routers)
+	}
+}
+
+func TestSplitGatewaysAllowPublicICEWithoutMapping(t *testing.T) {
+	var observer networkstate.Observer
+	for i, ip := range []string{"2001:db8:2::1", "2001:db8:2::2"} {
+		snap, _ := observer.Observe(networkstate.WindowsSplitGateways(ip), time.Now())
+		plan := hostaddress.PlanFor(snap)
+		if len(plan.Primary) != 1 || plan.Primary[0].IP.String() != ip || plan.HostOnly.IP.IsValid() ||
+			snap.EgressGenerationID() != uint64(i+1) {
+			t.Fatalf("routed IPv6 not eligible for public discovery: %+v, generation %d", plan.Selection, snap.EgressGenerationID())
+		}
+		if routers := gateway.Defaults(snap, nil); len(routers) != 0 {
+			t.Fatalf("no individual router covers this source: %v", routers)
+		}
 	}
 }

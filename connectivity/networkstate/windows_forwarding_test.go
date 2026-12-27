@@ -146,3 +146,12 @@ func WindowsShadowedGateway() (withDefault, withoutDefault State) {
 	return windowsIPv4Table(lower, upper, backup).windowsState(addresses, strongHost),
 		windowsIPv4Table(lower, upper).windowsState(addresses, strongHost)
 }
+
+func WindowsSplitGateways(ip string) State {
+	table := windowsTable([]windowsForwardRow{
+		windowsRow(2, "::/0", "fe80::1", 10),
+		windowsRow(2, "::/1", "fe80::2", 20),
+		windowsRow(2, "8000::/1", "fe80::3", 30),
+	}, map[windowsAdapterMetricKey]uint32{{2, 6}: 0})
+	return table.windowsState([]Address{address(ip, 2)}, strongHost)
+}

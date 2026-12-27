@@ -1,8 +1,11 @@
 package networkstate
 
-import "net/netip"
+import (
+	"net/netip"
+	"slices"
+)
 
-// Only halves with identical selectors and next hops establish an ICE uplink.
+// Only halves with identical selectors and next hops grant a default router.
 type splitKey struct {
 	family int
 	source netip.Prefix
@@ -36,8 +39,8 @@ func (t *mainTable) add(route Route, coverage routeCoverage) {
 	}
 }
 
-// Only complete pairs can add an uplink. Unpaired halves already took
-// part in both forwarding and same-link coverage during resolution.
+// Keep per-router grants independent of link-wide coverage. Unpaired
+// halves still participate in forwarding and candidate selection.
 func (t mainTable) candidateDefaults() []Route {
 	if len(t.lower) == 0 || len(t.upper) == 0 {
 		return t.defaults
@@ -75,4 +78,43 @@ func (t mainTable) candidateDefaults() []Route {
 		}
 	}
 	return candidates
+}
+
+// Each source needs both halves on its own link. A competing route on a
+// different link can win forwarding without taking away this opportunity.
+func (t mainTable) additionalUplinks(addresses []Address, grants []Route) []Route {
+	if len(t.lower) == 0 || len(t.upper) == 0 {
+		return nil
+	}
+	var uplinks []Route
+	for _, a := range addresses {
+		if !a.IP.IsGlobalUnicast() || slices.ContainsFunc(grants, func(r Route) bool {
+			return r.Origin == RouteMain && r.AppliesTo(a.InterfaceIndex, a.IP)
+		}) {
+			continue
+		}
+		lower, hasLower := bestLocalHalf(t.lower, a)
+		upper, hasUpper := bestLocalHalf(t.upper, a)
+		if hasLower && hasUpper {
+			uplinks = append(uplinks, Route{
+				Family: lower.Family, InterfaceIndex: a.InterfaceIndex, Source: netip.PrefixFrom(a.IP, a.IP.BitLen()),
+				Metric: max(lower.Metric, upper.Metric), destinationBits: 1,
+			})
+		}
+	}
+	return uplinks
+}
+
+func bestLocalHalf(routes []Route, a Address) (Route, bool) {
+	var best Route
+	for _, r := range routes {
+		if !r.AppliesTo(a.InterfaceIndex, a.IP) {
+			continue
+		}
+		order := r.specificity().compare(best.specificity())
+		if best.InterfaceIndex == 0 || order > 0 || order == 0 && r.Metric < best.Metric {
+			best = r
+		}
+	}
+	return best, best.InterfaceIndex != 0
 }

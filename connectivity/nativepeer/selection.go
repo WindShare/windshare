@@ -115,15 +115,24 @@ func (n *NativePeerConnectivity) preservedSelectionsLocked(change hostaddress.Tr
 	return selected
 }
 
-func (n *NativePeerConnectivity) withdrawPrunedLocked(changes socketauthority.BindingChanges) {
-	for _, path := range n.paths {
-		if path.provider == nil {
-			continue
+func (n *NativePeerConnectivity) reconcileMappingBindingsLocked(change hostaddress.Transition, changes socketauthority.BindingChanges) {
+	preserved := make(map[netip.Addr]bool)
+	keep := func(endpoint reachability.Endpoint) bool {
+		if changes.LostPort(endpoint.Generation, endpoint.Local, endpoint.Protocol == reachability.TCP) {
+			return false
 		}
-		removed := changes.Pruned[path.provider.claim]
-		for endpoint, id := range path.demandIDs {
-			if slices.Contains(removed, endpoint.Local.Addr()) {
-				n.config.Reachability.Withdraw(id)
+		ip := endpoint.Local.Addr()
+		valid, checked := preserved[ip]
+		if !checked {
+			valid = change.PreservesSourceGateways(ip)
+			preserved[ip] = valid
+		}
+		return valid
+	}
+	n.config.Reachability.RetainBindings(keep)
+	for _, path := range n.paths {
+		for endpoint := range path.demandIDs {
+			if !keep(endpoint) {
 				delete(path.demandIDs, endpoint)
 			}
 		}

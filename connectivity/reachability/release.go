@@ -57,7 +57,7 @@ func (a *Authority) releaseLease(ctx context.Context, key resourceKey, r *resour
 			event.Kind = "lease-revocation-unconfirmed"
 		}
 	}
-	if !term.live(now) || event.Error != nil {
+	if !r.retired && (!term.live(now) || event.Error != nil) {
 		a.mu.Lock()
 		event.CreationHold = a.preserveMapping(key, term.mapping, a.config.Now())
 		a.mu.Unlock()

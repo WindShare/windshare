@@ -39,6 +39,9 @@ type State struct {
 	// normalization replaces the raw table with immutable forwarding evidence.
 	table *mainTable
 	paths *forwardingPaths
+	// Complete link coverage can justify public ICE without a single
+	// next hop that covers the whole destination space.
+	uplinks []Route
 }
 
 type Snapshot struct {
@@ -57,6 +60,15 @@ func (s Snapshot) EgressGenerationID() uint64 { return s.egressGeneration }
 
 func (s Snapshot) Addresses() []Address { return slices.Clone(s.state.Addresses) }
 func (s Snapshot) Routes() []Route      { return slices.Clone(s.state.Routes) }
+
+// CandidateRoutes includes ranking evidence with no mapping grant. Gateway
+// discovery must use Routes, which requires a concrete route per next hop.
+func (s State) CandidateRoutes() []Route {
+	if len(s.uplinks) == 0 {
+		return s.Routes
+	}
+	return slices.Concat(s.Routes, s.uplinks)
+}
 
 // State gives consumers an independent copy for deriving narrower views of
 // a settled observation without changing what other subscribers see.
@@ -84,8 +96,9 @@ func IsGlobalIPv6(ip netip.Addr) bool {
 // on-link peer. Keep it in the host snapshot, but exclude it from egress
 // comparisons regardless of which sockets a direct connection selected.
 func (s State) egressView() State {
+	routes := s.CandidateRoutes()
 	s.Addresses = slices.DeleteFunc(slices.Clone(s.Addresses), func(a Address) bool {
-		return IsGlobalIPv6(a.IP) && !slices.ContainsFunc(s.Routes, func(r Route) bool {
+		return IsGlobalIPv6(a.IP) && !slices.ContainsFunc(routes, func(r Route) bool {
 			return r.AppliesTo(a.InterfaceIndex, a.IP)
 		})
 	})
@@ -116,6 +129,10 @@ func normalize(state State, now time.Time) State {
 		result.paths, cover = state.table.resolvePaths(result.Addresses)
 	}
 	result.Routes = normalizeRoutes(state.Routes, result.Addresses, cover)
+	result.uplinks = state.uplinks
+	if state.table != nil {
+		result.uplinks = state.table.additionalUplinks(result.Addresses, result.Routes)
+	}
 	return result
 }
 
@@ -126,7 +143,7 @@ func (a State) Equivalent(b State) bool {
 }
 
 func (a State) sameRouteObservation(b State) bool {
-	if !slices.Equal(a.Routes, b.Routes) {
+	if !slices.Equal(a.Routes, b.Routes) || !slices.Equal(a.uplinks, b.uplinks) {
 		return false
 	}
 	// Settled observations usually have the same representation. Compare
@@ -145,7 +162,11 @@ func (a State) sameLinks(b State) bool {
 // SameNetwork compares outbound forwarding, including the scope of a
 // default even when its position in the ordered list hasn't changed.
 func (a State) SameNetwork(b State) bool {
-	return a.SameGatewayInputs(b) && a.sameForwardingPaths(b) && slices.Equal(a.scopedDefaults(), b.scopedDefaults())
+	return a.SameGatewayInputs(b) && a.sameForwardingPaths(b) && slices.Equal(a.scopedDefaults(), b.scopedDefaults()) &&
+		slices.EqualFunc(a.uplinks, b.uplinks, func(x, y Route) bool {
+			x.Metric, y.Metric = 0, 0
+			return x == y
+		})
 }
 
 // SameBindings compares all sources in the two views, independent of ICE rank.

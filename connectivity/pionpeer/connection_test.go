@@ -14,6 +14,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/socketauthority"
+	"github.com/windshare/windshare/internal/testloopback"
 )
 
 func pathID(value byte) [16]byte { return [16]byte{value} }
@@ -177,6 +178,46 @@ func udpCandidateOnly(t *testing.T) func(pion.ICECandidateInit) bool {
 			t.Fatal(err)
 		}
 		return parsed.NetworkType().IsUDP()
+	}
+}
+
+type survivingHost struct{ ip netip.Addr }
+
+func (h survivingHost) PreservesPrimary(ip netip.Addr) bool  { return ip == h.ip }
+func (h survivingHost) PreservesHostOnly(ip netip.Addr) bool { return ip == h.ip }
+
+func TestLiveUDPChannelSurvivesSpareSocketRemoval(t *testing.T) {
+	// Some systems only bind 127.0.0.1. Keep two real ports without
+	// requiring the host to have a second loopback alias configured.
+	authority := socketauthority.New(socketauthority.Config{ListenPacket: testloopback.ListenPacketAs})
+	t.Cleanup(func() { _ = authority.Close() })
+	hosts := []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}
+	lease, err := authority.Acquire([16]byte{1}, 1, pathID(1), hosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lease.Close() })
+	left := testConnection(t, lease, nil, nil)
+	peer := socketauthority.New(socketauthority.Config{})
+	t.Cleanup(func() { _ = peer.Close() })
+	right := testConnection(t, testLease(t, peer, 2, "127.0.0.1"), nil, nil)
+	channel, received := connectPayload(t, left, right, udpCandidateOnly(t))
+	pair, ok := left.SelectedPair()
+	if !ok {
+		t.Fatal("lost the active pair")
+	}
+	source := netip.MustParseAddr(pair.LocalAddress)
+	claim := lease.ActiveClaim()
+	changes := authority.ReconcileBindings(survivingHost{source}, socketauthority.PreservedSelections{claim: source})
+	if len(changes.Pruned[claim]) != 1 || lease.ActiveClaim() != claim {
+		t.Fatalf("expected one spare removed: %+v", changes)
+	}
+	const payload = "after pruning"
+	if err := channel.SendText(payload); err != nil {
+		t.Fatal(err)
+	}
+	if got := await(t, received); got != payload {
+		t.Fatalf("payload=%q", got)
 	}
 }
 

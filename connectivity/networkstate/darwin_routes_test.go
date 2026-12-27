@@ -50,7 +50,7 @@ func TestDarwinSplitDefaultIdentity(t *testing.T) {
 	c.add(other, false, upperHalf)
 	c.add(router, false, lowerHalf)
 	c.add(alternate, false, upperHalf)
-	if got := c.defaults(); len(got) != 0 {
+	if got := c.state(nil).Routes; len(got) != 0 {
 		t.Fatalf("unrelated halves yielded defaults: %v", got)
 	}
 
@@ -63,10 +63,9 @@ func TestDarwinSplitDefaultIdentity(t *testing.T) {
 	want := []Route{
 		{InterfaceIndex: 14, Family: 4, Scope: ScopeGlobal, destinationBits: 1},
 		{InterfaceIndex: 14, Family: 6, Scope: ScopeGlobal, destinationBits: 1},
-		{InterfaceIndex: 14, Family: 4, Gateway: router.gateway, Scope: ScopeGlobal},
 		{InterfaceIndex: 14, Family: 4, Gateway: alternate.gateway, Scope: ScopeGlobal, destinationBits: 1},
 	}
-	if got := c.defaults(); !slices.Equal(got, want) {
+	if got := c.state(nil).Routes; !slices.Equal(got, want) {
 		t.Fatalf("defaults = %v, want %v", got, want)
 	}
 }
@@ -81,7 +80,7 @@ func TestDarwinSplitPreservesUplinkChanges(t *testing.T) {
 		c.add(wired, wired != primary, defaultPrefix)
 		c.add(vpn, false, upperHalf)
 		c.add(vpn, false, lowerHalf)
-		return State{Routes: c.defaults()}
+		return c.state(nil)
 	}
 	var observer Observer
 	now := time.Unix(1, 0)
@@ -102,17 +101,36 @@ func TestDarwinSplitPreservesUplinkChanges(t *testing.T) {
 	check(after, wifi.index)
 }
 
+func TestDarwinSplitCoverageRequiresConsistentScope(t *testing.T) {
+	source := address("2001:db8:1::10", 2)
+	key := func(gateway string) darwinRouteKey {
+		return darwinRouteKey{family: 6, index: source.InterfaceIndex, gateway: netip.MustParseAddr(gateway)}
+	}
+	var c darwinRouteCollector
+	c.add(key("fe80::1%2"), false, lowerHalf)
+	c.add(key("fe80::2%2"), true, upperHalf)
+	if routes := c.state([]Address{source}).CandidateRoutes(); len(routes) != 0 {
+		t.Fatal("mixed scopes cannot form a public exit", routes)
+	}
+	c.add(key("fe80::2%2"), false, upperHalf)
+	c.add(key("fe80::3%2"), false, defaultPrefix)
+	s := c.state([]Address{source})
+	if len(s.Routes) != 0 || len(s.egressView().Addresses) != 1 {
+		t.Fatalf("expected full global coverage with no eligible gateway, got %+v", s)
+	}
+}
+
 func TestDarwinScopedHalvesStaySecondary(t *testing.T) {
 	key := darwinRouteKey{family: 4, index: 5, gateway: netip.MustParseAddr("10.0.0.1")}
 	var c darwinRouteCollector
 	c.add(key, true, lowerHalf)
 	c.add(key, true, upperHalf)
-	scoped := State{Routes: c.defaults()}
+	scoped := c.state(nil)
 	if got := scoped.Routes; len(got) != 1 || got[0].Scope != ScopeInterface || got[0].destinationBits != 1 {
 		t.Fatalf("scoped pair: %v", got)
 	}
 	c.add(key, false, defaultPrefix)
-	global := State{Routes: c.defaults()}
+	global := c.state(nil)
 	if got := global.Routes; len(got) != 1 || got[0].Scope != ScopeGlobal || got[0].destinationBits != 0 {
 		t.Fatalf("duplicate scoped and global routes: %v", got)
 	}
@@ -142,7 +160,7 @@ func TestDarwinScopeAndCoverageWakeEgress(t *testing.T) {
 			if tunnel {
 				c.add(vpn, false, splitDefault)
 			}
-			return State{Addresses: []Address{address("192.168.4.2", wifi.index)}, Routes: c.defaults()}
+			return c.state([]Address{address("192.168.4.2", wifi.index)})
 		}
 		source := &fakeSource{state: state(false, defaultPrefix, false)}
 		watcher := NewWatcher(WatcherConfig{Source: source, Interval: time.Hour})
