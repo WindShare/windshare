@@ -112,8 +112,14 @@ func TestDarwinSplitCoverageRequiresConsistentScope(t *testing.T) {
 	if routes := c.state([]Address{source}).CandidateRoutes(); len(routes) != 0 {
 		t.Fatal("mixed scopes cannot form a public exit", routes)
 	}
+	backup := key("fe80::3%2")
+	c.add(backup, true, defaultPrefix)
+	partial := c.state([]Address{source})
+	if len(partial.Routes) != 1 || partial.Routes[0].Gateway != backup.gateway || len(partial.egressView().Addresses) != 1 {
+		t.Fatalf("mixed halves displaced the scoped IPv6 default: %+v", partial)
+	}
 	c.add(key("fe80::2%2"), false, upperHalf)
-	c.add(key("fe80::3%2"), false, defaultPrefix)
+	c.add(backup, false, defaultPrefix)
 	s := c.state([]Address{source})
 	if len(s.Routes) != 0 || len(s.egressView().Addresses) != 1 {
 		t.Fatalf("expected full global coverage with no eligible gateway, got %+v", s)

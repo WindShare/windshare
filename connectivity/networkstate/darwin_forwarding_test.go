@@ -50,6 +50,36 @@ func TestDarwinSplitSeparatesForwardingFromGatewayGrants(t *testing.T) {
 	}
 }
 
+func TestDarwinGlobalSplitShadowsOnlySameLinkScopedDefault(t *testing.T) {
+	wifi, wired := address("192.168.1.9", 2), address("192.168.2.9", 3)
+	backup := darwinRouteKey{4, wifi.InterfaceIndex, netip.MustParseAddr("192.168.1.253")}
+	other := darwinRouteKey{4, wired.InterfaceIndex, netip.MustParseAddr("192.168.2.1")}
+	var routes darwinRouteCollector
+	routes.add(other, true, defaultPrefix)
+	routes.add(darwinRouteKey{4, wifi.InterfaceIndex, netip.MustParseAddr("192.168.1.1")}, false, lowerHalf)
+	routes.add(darwinRouteKey{4, wifi.InterfaceIndex, netip.MustParseAddr("192.168.1.254")}, false, upperHalf)
+
+	var observer Observer
+	observe := func() (Snapshot, bool) {
+		return observer.Observe(routes.state([]Address{wifi, wired}), time.Now())
+	}
+	observe()
+	routes.add(backup, true, defaultPrefix)
+	snap, changed := observe()
+	s := snap.State()
+	if len(s.Routes) != 1 || s.Routes[0].Gateway != other.gateway {
+		t.Fatalf("only the independent wired router should allow mapping: %v", s.Routes)
+	}
+	if !slices.ContainsFunc(s.CandidateRoutes(), func(r Route) bool {
+		return r.AppliesTo(wifi.InterfaceIndex, wifi.IP) && r.Scope == ScopeGlobal && !r.Gateway.IsValid()
+	}) {
+		t.Fatal("the two Wi-Fi routers must still provide public ICE coverage")
+	}
+	if changed {
+		t.Fatal("adding a fully shadowed scoped default published a network change")
+	}
+}
+
 func TestDarwinBoundScopeAndSpecificity(t *testing.T) {
 	local := address("2001:db8:1::2", 2)
 	key := func(ip string) darwinRouteKey {

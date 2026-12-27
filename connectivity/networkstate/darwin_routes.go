@@ -30,9 +30,14 @@ func darwinRoutePrefix(dst, mask netip.Addr) routeCoverage {
 	return defaultCoverage(dst, 1)
 }
 
-// A scoped half cannot complete a global half, even on the same link.
 type darwinRouteCoverage struct {
 	global, scoped routeCoverage
+}
+
+// Either scope can supply a more specific route for a bound lookup.
+// Only a complete pair in one scope can displace an entire default.
+func (c darwinRouteCoverage) covers(halves routeCoverage) bool {
+	return c.global&halves == halves || c.scoped&halves == halves
 }
 
 func (c darwinRouteCoverage) effectiveDefault() (RouteScope, uint8) {
@@ -87,10 +92,12 @@ func (c *darwinRouteCollector) state(addresses []Address) State {
 	for _, key := range c.order {
 		full := links[key.link()]
 		grant := c.coverage[key]
+		// A global pair also wins scoped lookups on this link. A scoped
+		// pair cannot supersede the global default for unbound traffic.
 		if full.global&splitDefault == splitDefault {
 			grant.global &^= defaultPrefix
 		}
-		if full.scoped&splitDefault == splitDefault {
+		if full.covers(splitDefault) {
 			grant.scoped &^= defaultPrefix
 		}
 		if scope, bits := grant.effectiveDefault(); scope != ScopeUnspecified {
@@ -117,16 +124,14 @@ func (c *darwinRouteCollector) state(addresses []Address) State {
 // Darwin's scoped lookup prefers a matching interface route at equal
 // specificity. A scoped /0 cannot displace a more specific global /1.
 func (available darwinRouteCoverage) selects(hop darwinRouteCoverage, half routeCoverage) bool {
-	switch {
-	case available.scoped&half != 0:
-		return hop.scoped&half != 0
-	case available.global&half != 0:
-		return hop.global&half != 0
-	case available.scoped&defaultPrefix != 0:
-		return hop.scoped&defaultPrefix != 0
-	default:
-		return hop.global&defaultPrefix != 0
+	prefix := defaultPrefix
+	if available.covers(half) {
+		prefix = half
 	}
+	if available.scoped&prefix != 0 {
+		return hop.scoped&prefix != 0
+	}
+	return hop.global&prefix != 0
 }
 
 func (available darwinRouteCoverage) appendExits(out []routeExit, source routeSource, hop routeHop, routes darwinRouteCoverage) []routeExit {
