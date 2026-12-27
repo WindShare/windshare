@@ -170,7 +170,13 @@ func (path *pathResources) bindingPreserved(change hostaddress.Transition, sourc
 
 func (path *pathResources) needsRouteCheck(change hostaddress.Transition, destinations networkstate.DestinationChanges,
 	source netip.Addr, route networkstate.PathObservation) bool {
-	return destinations.Affects(source, route) || !path.bindingPreserved(change, source)
+	if !path.bindingPreserved(change, source) {
+		return true
+	}
+	if route.Known() {
+		return destinations.Affects(source)
+	}
+	return destinations.RequiresProof(source)
 }
 
 // Each selection gets its own identity, even when ICE reselects a familiar

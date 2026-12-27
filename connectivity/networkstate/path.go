@@ -30,15 +30,26 @@ const (
 	possibleRedirect
 )
 
-func (c DestinationChanges) Affects(source netip.Addr, baseline PathObservation) bool {
-	change := c.ipv6
+func (c DestinationChanges) forSource(source netip.Addr) destinationChange {
 	if source.Is4() {
-		change = c.ipv4
+		return c.ipv4
 	}
-	// A lookup can catch a specific route even on an otherwise isolated
-	// interface. Without a baseline, its mere presence isn't evidence
-	// against a live binding. The caller still checks that binding separately.
-	return change == possibleRedirect || change == isolatedVirtualLink && baseline.Known()
+	if source.Is6() {
+		return c.ipv6
+	}
+	return noDestinationChange
+}
+
+// Affects includes isolated links because a system lookup can reveal a
+// specific route that the default-route snapshot does not cover.
+func (c DestinationChanges) Affects(source netip.Addr) bool {
+	return c.forSource(source) != noDestinationChange
+}
+
+// RequiresProof excludes mere changes in the inventory of isolated LANs.
+// A live binding can survive those even without a prior destination lookup.
+func (c DestinationChanges) RequiresProof(source netip.Addr) bool {
+	return c.forSource(source) == possibleRedirect
 }
 
 func (before State) DestinationChanges(after State) DestinationChanges {
