@@ -20,7 +20,7 @@ import { EMPTY_PROGRESS } from '../../src/ui/model'
 import { presentReceiveOutput } from '../../src/ui/output'
 import { FakeDirectoryHandle, FakeFileHandle, MemoryReceiveStore } from '../output/fsa-fixture'
 import { makeShareFixture } from '../transfer/share-fixture'
-import { makeFileEntry, waitForSnapshot } from './receive-coordinator-fixture'
+import { waitForSnapshot } from './receive-coordinator-fixture'
 
 function gate() {
   let resolve!: () => void
@@ -374,7 +374,7 @@ describe('receive session shutdown', () => {
     const f = fixture(undefined, makeShareFixture(files))
     const root = f.source.descriptor.syntheticRootId
     const selection = new SelectionPolicy(false)
-    const entries = files.map(file => makeFileEntry(file.seed, file.name, 8n))
+    const { entries } = f.source
     for (const entry of entries) selection.set(entry, [root], true)
     const share = {
       ...f.share, selection,

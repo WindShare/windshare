@@ -121,6 +121,7 @@ Go and Web replay the same [delivery workloads](../testdata/transfer/delivery-wo
 with virtual clocks. Run `go test ./core/session/internal/sessioncore -run TestDeliveryWorkloads`
 and `pnpm -C web exec vitest run test/content/delivery-workloads.test.ts`.
 Folder deadlines cover opening files, transferring data and simulated publication.
+Web uses the actual transfer job so revision lookahead affects lane selection.
 Narrow links also bound payload queueing after the response delay. Stream and isolated
 reply cases bound redundant fragment bytes. The parallel case must beat the
 fastest link alone. These budgets allow different routing decisions and exclude real I/O.
@@ -128,8 +129,8 @@ fastest link alone. These budgets allow different routing decisions and exclude 
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
 queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
 paths for close estimates. With only a lone small reply, a bulk trial needs a measured
-queue long enough to cover stream startup and the trial's full reservation, including
-any observed wait for an incomplete reply's first fragment. A slower partial sample
+queue long enough to cover stream startup and the trial's full reservation. Web
+includes observed latency beyond the reservation cap. A slower partial sample
 does not bypass this rule. This also applies to probes. Overlapping replies grow credit
 by at most the smaller payload. Only an ordered reply accounting for the entire
 interval's payload can price pending and new work against a measured stream or live prefix.
@@ -149,7 +150,8 @@ Inconclusive trials retry after 15, 30, then at most 60 seconds. Baseline path r
 progress-counter reset, or 10 seconds without network demand rearms exploration; a measured
 result clears inconclusive history. Initial connectivity and recovery keep their own policy.
 
-Each lane starts with one cold request. First receipt grants limited credit. Overlapping replies
+Each lane starts with one cold request. Web can compare a live prefix against timed
+replies even while waiting for receive credit. Overlapping replies
 can grow the window by one reply at a time, bounded by their spacing. Only timed continuation
 bytes establish throughput. Short tails accumulate across responses, excluding idle time.
 Ranking retains observed latency when reservations reach the bootstrap cap.

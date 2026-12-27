@@ -6,7 +6,7 @@ import { LanePerformance } from './performance'
 import { LaneSampling } from './sampling'
 import {
   compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateForRanking,
-  extrapolatesResponse, fitsReadAhead,
+  extrapolatesResponse, extrapolatesSize, fitsReadAhead,
 } from './completion'
 import {
   PROBE_INTERVAL_MILLISECONDS, blocksFrontierProbe, compareFrontier, isExploratoryDispatch, preferCurrent,
@@ -100,8 +100,15 @@ export function selectRescue(
   return undefined
 }
 
-// A measured queue can finish first even if it has no receive credit yet.
-// Waiting leaves work unassigned so the next credit edge can rerank all lanes.
+function awaitingSmallReply(lane: ContentLane, bytes: number, now: number): boolean {
+  if (!lane.receive.unfinishedBytes || !extrapolatesSize(lane.performance.pendingBytes, bytes)) return false
+  const { sample } = lane.receive.load(now)
+  return sample.kind === 'unknown' || (sample.kind === 'response' && !sample.overlap &&
+    !sample.replyMillisecondsPerByte && extrapolatesResponse(sample, bytes))
+}
+
+// Compare before checking dispatch credit. Even a live prefix can beat
+// timed replies on a spare lane. Leave the block public until credit returns.
 function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: number): LaneChoice | undefined {
   const first = ordered[0]
   if (!first) return
@@ -109,11 +116,12 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: nu
   const bytes = demandBytes(item.demand)
   const load = first.receive.load(now)
   if (!extrapolatesResponse(load.sample, bytes)) return { lane: first }
+  // Early publication can expose a bulk block before overlapping small replies
+  // establish their spacing. Rerank on the next receipt while all paths are busy.
+  if (ordered.every(lane => awaitingSmallReply(lane, bytes, now))) return
   for (const lane of ordered) {
     if (lane === first || lane.failed !== first.failed) continue
-    const stream = lane.receive.load(now)
-    if (stream.sample.kind !== 'service' && !lane.receive.available) continue
-    const costs = compareFrontier(stream, load, bytes)
+    const costs = compareFrontier(lane.receive.load(now), load, bytes)
     if (!costs || !preferCurrent(costs, lane.route, first.route)) continue
     return { lane, frontier: { ...costs, rankedLaneId: first.lane.id, rankedLaneEpoch: first.laneEpoch } }
   }

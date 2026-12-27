@@ -244,6 +244,9 @@ describe('delivery scenarios shared with native receivers', () => {
     expect(fresh.current).toBeGreaterThan(EVIDENCE_LIFETIME_MILLISECONDS)
     expect(fresh.current).toBeLessThan(fresh.trial)
     expect(compareFrontier(queued, later, MIB)?.basis).toBe('measured-queue')
+    // A queue that covers the bootstrap cap alone still cannot hide startup.
+    const shortLead = Math.floor(queued.sample.bytesPerSecond * (INITIAL_BLOCK_MILLISECONDS + delay / 2) / 1000)
+    expect(compareFrontier({ ...queued, remainingBytes: shortLead }, later, MIB)?.basis).toBe('measured-queue')
     expect(compareFrontier({ ...queued, remainingBytes: MIB / 4 }, later, MIB)).toBeUndefined()
   })
 
@@ -415,6 +418,34 @@ describe('delivery evidence from short continuations', () => {
 })
 
 describe('delivery evidence and allocation', () => {
+  it('keeps bulk work unassigned while every path is still delivering much smaller samples', () => {
+    let now = 0
+    const direct = lane(1, 'direct', () => now)
+    const relay = lane(2, 'application-relay', () => now)
+    const initialBytes = 2 * scenarios.fragmentBytes
+    const initial = direct.receive.tryAcquire(initialBytes)!
+    direct.performance.begin(now, initialBytes)
+    const small = scenarios.frontier.smallBytes
+    const warm = relay.receive.tryAcquire(small)!
+    now += 40; warm.complete(); warm.close()
+    const first = relay.receive.tryAcquire(small)!
+    const next = relay.receive.tryAcquire(small)!
+    relay.performance.begin(now, small)
+    now += 40; first.complete(); first.close()
+    const allocator = new ContentAllocation()
+    const choose = (...lanes: ContentLane[]) => allocator.select([work], lanes, now, () => true)
+    expect(relay.receive.available).toBe(true)
+    expect(choose(direct, relay).kind).toBe('blocked')
+    expect(choose(relay).kind).toBe('dispatch')
+    now += 8; initial.receive(scenarios.fragmentBytes)
+    expect(choose(direct, relay).kind).toBe('blocked')
+    now += 8; next.complete(); next.close()
+    relay.performance.complete(now, small, true)
+    const choice = choose(direct, relay)
+    expect(choice.kind === 'dispatch' && choice.assignment.lane).toBe(direct)
+    initial.close()
+  })
+
   it('keeps nearby sizes on direct and lets an idle relay serve a small file during a large reservation', () => {
     let now = 0
     const direct = lane(1, 'direct', () => now)

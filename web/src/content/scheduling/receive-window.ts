@@ -52,15 +52,20 @@ function remainingCost(response: IncomingResponse, now: number): DeliveryCost {
 
 const RECEIVE_AHEAD_MILLISECONDS = 250
 
-// First receipt grants local credit without authorizing cross-lane speed
-// comparisons. Between streams a previous rate warrants one extra delay.
+// Between streams only startup can overlap the next response. Counting the
+// first fragment's transmission twice would pin work behind a narrow link.
 function receiveAheadBytes(samples: DeliverySamples, streaming: boolean): number {
   if (samples.serviceRate !== undefined) {
-    const slack = streaming ? RECEIVE_AHEAD_MILLISECONDS : Math.min(samples.baseDelay, RECEIVE_AHEAD_MILLISECONDS)
+    const slack = streaming ? RECEIVE_AHEAD_MILLISECONDS : Math.min(samples.startupDelay, RECEIVE_AHEAD_MILLISECONDS)
     return samples.serviceRate * (samples.baseDelay + slack) / 1000
   }
   const first = samples.firstReceipt
   if (!first) return 0
+  // The first prefix includes startup. Until a response finishes or a
+  // continuation measures service, it cannot justify two overlapping windows.
+  if (!samples.hasDeliveredReply) {
+    return first.bytes * Math.max(samples.baseDelay, RECEIVE_AHEAD_MILLISECONDS) / first.milliseconds
+  }
   const credit = first.bytes * (samples.baseDelay + RECEIVE_AHEAD_MILLISECONDS) / first.milliseconds
   const run = samples.run
   if (!run) return credit

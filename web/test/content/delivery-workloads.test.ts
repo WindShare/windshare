@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import workload from '../../../testdata/transfer/delivery-workloads.json'
+import { SelectionPolicy } from '../../src/catalog/selection'
 import { BlockBroker } from '../../src/content/broker'
 import { FileGeometry } from '../../src/content/geometry'
 import { LaneSet, type BlockDemand, type BlockLane, type BlockReadObserver } from '../../src/content/lane-set'
 import type { BlockRecord, FileRevisionDescriptor } from '../../src/content/records'
 import type { BlockRouteEligibility } from '../../src/content/route-policy'
+import { TransferJob } from '../../src/transfer/job'
+import { makeShareFixture, outputFile } from '../transfer/share-fixture'
 
 const routes: BlockRouteEligibility = {
   active: true, allows: () => true, assertActive: () => undefined, subscribe: () => () => undefined,
@@ -113,28 +116,46 @@ describe('shared delivery workloads', () => {
 
   it.each(workload.folders)('$name', async folder => {
     const { fileBytes, fileStepBytes = 0, repeat, paths, maxMs, maxQueueMs, maxRedundantBytes } = folder
-    let useful = 0
+    const files = Array.from({ length: fileBytes.length * repeat }, (_, index) => ({
+      seed: index + 1, name: String(index),
+      bytes: new Uint8Array(fileBytes[index % fileBytes.length]! + index * fileStepBytes),
+    }))
+    const source = makeShareFixture(files)
+    const total = files.reduce((sum, file) => sum + file.bytes.length, 0)
+    const blocks = files.reduce((sum, file) => sum + Math.ceil(file.bytes.length / blockBytes), 0)
     const links = await replay(paths, maxMs, async (lanes, broker) => {
       const control = (kind: 'open_revisions' | 'release_lease') =>
         lanes.requests.run({ kind }, ({ laneId }) => delay(paths[laneId - 1]!.rttMs))
-      let next = 0
-      async function worker() {
-        while (next < fileBytes.length * repeat) {
-          const index = next++
-          const size = fileBytes[index % fileBytes.length]! + index * fileStepBytes
-          useful += size + framingBytes
-          await control('open_revisions')
-          const descriptor = file(index, size)
-          const record = await broker.readBlock({ descriptor, leaseId: new Uint8Array(16), localBlockIndex: 0n }, { routes })
-          expect(record.data.byteLength).toBe(size)
-          // Lease retirement competes for control capacity without delaying file publication.
-          void control('release_lease')
-          await delay(commitMs)
-        }
-      }
-      await Promise.all(Array.from({ length: fileConcurrency }, worker))
+      // Revision lookahead changes which receipts are available when the next block is ranked.
+      const job = new TransferJob({
+        descriptor: source.descriptor, catalog: source.catalog, selection: new SelectionPolicy(true).snapshot(),
+        revisions: {
+          open: async fileId => {
+            await control('open_revisions')
+            const { descriptor } = await source.revisions.open(fileId)
+            return {
+              descriptor: { ...descriptor, geometry: new FileGeometry(descriptor.exactSize, BigInt(blockBytes)) },
+              leaseId: descriptor.fileId,
+              // Retirement competes for control capacity without delaying file publication.
+              release: async () => { void control('release_lease') },
+            }
+          },
+        },
+        broker: {
+          readRange: (descriptor, leaseId, range, options) =>
+            broker.readRouteAuthorizedRange(descriptor, leaseId, range, { ...options, routes }),
+        },
+        output: {
+          sessionId: 'folder', capabilities: { maxConcurrentFiles: fileConcurrency, partialOutput: true, resumable: true },
+          openFile: async () => outputFile({ commit: () => delay(commitMs) }),
+        },
+      })
+      const result = await job.run()
+      expect(result.status).toBe('completed')
+      expect(result.completedFiles).toBe(BigInt(files.length))
+      expect(result.completedBytes).toBe(BigInt(total))
     })
-    if (maxRedundantBytes !== undefined) checkRedundantBytes(links, useful, maxRedundantBytes)
+    if (maxRedundantBytes !== undefined) checkRedundantBytes(links, total + blocks * framingBytes, maxRedundantBytes)
     if (maxQueueMs !== undefined) {
       for (const link of links) expect(link.peakQueueMs).toBeLessThanOrEqual(maxQueueMs)
     }

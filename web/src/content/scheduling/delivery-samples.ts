@@ -9,7 +9,7 @@ type TimedResponse = ResponseSample & { readonly started: number; readonly at: n
 
 /** One physical lane shares a service clock, even when responses interleave. */
 export class DeliverySamples {
-  #baseDelay = 0
+  #baseReceipt: ResponseSample | undefined
   #recentDelay = 0
   #firstReceipt: ResponseSample | undefined
   #run: { creditBytes: number; creditStep: number; spacingMilliseconds: number; extraMilliseconds: number } | undefined
@@ -25,7 +25,7 @@ export class DeliverySamples {
   #minimumBytes = 0
   #tails: { since: number; bytes: number; rate: number; target: number } | undefined
 
-  get #lifetime(): number { return Math.max(EVIDENCE_LIFETIME_MILLISECONDS, 2 * this.#baseDelay) }
+  get #lifetime(): number { return Math.max(EVIDENCE_LIFETIME_MILLISECONDS, 2 * this.baseDelay) }
 
   sample(now: number): DeliverySample {
     if (this.#lastReceipt === undefined) return { kind: 'unknown' }
@@ -34,7 +34,7 @@ export class DeliverySamples {
     // tiny reply only takes precedence while it still carries fresh evidence.
     if (this.#lastService === undefined || (!stale && now - this.#lastService > this.#lifetime)) {
       const overlap = !stale && this.#run && this.#latest && now - this.#latest.at <= this.#lifetime
-        ? { baseMilliseconds: this.#baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#latest.bytes } : undefined
+        ? { baseMilliseconds: this.baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#latest.bytes } : undefined
       const pair = this.#frontierPair(now)
       const response = this.#response(now)
       const sample = {
@@ -47,13 +47,13 @@ export class DeliverySamples {
       const tails = this.#tails
       if (!stale && tails && now - tails.since <= this.#lifetime) {
         return { kind: 'response', ...sample, partial: {
-          bytesPerSecond: tails.rate, firstReceiptMilliseconds: this.#baseDelay,
+          bytesPerSecond: tails.rate, firstReceiptMilliseconds: this.baseDelay,
           fraction: tails.bytes / tails.target,
         } }
       }
       return { kind: stale ? 'stale-response' : 'response', ...sample }
     }
-    return { kind: stale ? 'stale-service' : 'service', bytesPerSecond: this.#rate, firstReceiptMilliseconds: this.#baseDelay }
+    return { kind: stale ? 'stale-service' : 'service', bytesPerSecond: this.#rate, firstReceiptMilliseconds: this.baseDelay }
   }
 
   #frontierPair(now: number) {
@@ -100,8 +100,15 @@ export class DeliverySamples {
   }
 
   get firstReceipt(): ResponseSample | undefined { return this.#firstReceipt }
+  get hasDeliveredReply(): boolean { return this.#latest !== undefined }
   get run() { return this.#run }
-  get baseDelay(): number { return this.#baseDelay }
+  get baseDelay(): number { return this.#baseReceipt?.milliseconds ?? 0 }
+  get startupDelay(): number {
+    const base = this.#baseReceipt
+    // Subtract serialization from the same receipt that set the minimum.
+    // A later tiny reply must not change the cost of that fragment.
+    return base && this.#rate > 0 ? Math.max(0, base.milliseconds - base.bytes * 1000 / this.#rate) : 0
+  }
   get serviceRate(): number | undefined { return this.#lastService === undefined ? undefined : this.#rate }
 
   get lastReceiptAt(): number | undefined { return this.#lastReceipt }
@@ -112,12 +119,12 @@ export class DeliverySamples {
     const delay = Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - started)
     // The minimum avoids counting contention as pipeline capacity. Until
     // service is measurable, price replies at their recent observed latency.
-    this.#baseDelay = this.#baseDelay === 0 ? delay : Math.min(this.#baseDelay, delay)
+    this.#firstReceipt = { bytes, milliseconds: delay }
+    if (!this.#baseReceipt || delay < this.#baseReceipt.milliseconds) this.#baseReceipt = this.#firstReceipt
     this.#recentDelay = this.#recentDelay === 0 ? delay : this.#recentDelay + SAMPLE_WEIGHT * (delay - this.#recentDelay)
     if (this.#lastService !== undefined && now - this.#lastService > this.#lifetime) {
       this.#lastService = undefined
     }
-    this.#firstReceipt = { bytes, milliseconds: delay }
     if (!receiving || this.#lastReceipt === undefined) {
       this.#since = now
       this.#bytes = 0

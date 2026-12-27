@@ -30,10 +30,13 @@ export interface DeliveryLoad {
   readonly prefixMillisecondsPerByte?: number
 }
 
-// Latency can guide nearby sizes. A bulk forecast needs more evidence
-// when most requested bytes are outside the observed reply.
+// Latency can guide nearby sizes while the sample covers at least half the demand.
+export function extrapolatesSize(sampleBytes: number, bytes: number): boolean {
+  return bytes > 2 * sampleBytes
+}
+
 export function extrapolatesResponse(sample: DeliverySample, bytes: number): boolean {
-  return 'response' in sample && bytes > 2 * (sample.response?.bytes ?? 0)
+  return 'response' in sample && extrapolatesSize(sample.response?.bytes ?? 0, bytes)
 }
 
 export interface DeliveryEstimate {

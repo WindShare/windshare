@@ -5,6 +5,21 @@ const MIB = 1024 * 1024
 const FRAGMENT = 64 * 1024
 
 describe('physical lane receive admission', () => {
+  it('avoids counting first-fragment transmission twice between streams', () => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const first = window.tryAcquire(2 * FRAGMENT)!
+    now = 140; first.receive(FRAGMENT)
+    const following = window.tryAcquire(FRAGMENT * 1.5)!
+    expect(window.available).toBe(false)
+    // At one fragment per 120 ms, only 20 ms of the first receipt was startup.
+    now += 120; first.receive(FRAGMENT); first.close()
+    expect(window.available).toBe(false)
+    now += 120; following.receive(FRAGMENT)
+    expect(window.available).toBe(true)
+    following.close()
+  })
+
   it('leaves cold and slow work public until unfinished bytes fit the observed window', () => {
     let now = 0
     const window = new BlockReceiveWindow(() => now)

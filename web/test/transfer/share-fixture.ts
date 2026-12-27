@@ -81,7 +81,10 @@ export function mockDiscoveryCatalog(methods: {
 }
 
 export function id(seed: number): Uint8Array<ArrayBuffer> {
-  return new Uint8Array(16).fill(seed)
+  // Folder workloads exceed 256 files. Reusing an ID would alias unrelated broker reads.
+  const value = new Uint8Array(16)
+  new DataView(value.buffer).setUint32(0, seed, true)
+  return value
 }
 
 export function makeShareFixture(files: readonly {
@@ -179,7 +182,7 @@ export function makeShareFixture(files: readonly {
       }
     },
   }
-  return { descriptor, catalog, revisions, broker, readRanges, openedFileIds }
+  return { descriptor, catalog, entries: page.entries, revisions, broker, readRanges, openedFileIds }
 }
 
 const DEFAULT_TREE_FILE_BYTES = new Uint8Array([1, 2, 3, 4])

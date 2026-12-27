@@ -1,6 +1,6 @@
 import type { BlockTransportRoute } from '../route-policy'
 import {
-  completionCost, conservativeDeliveryMilliseconds, estimateCompletion, estimateQueueMilliseconds,
+  completionCost, conservativeDeliveryMilliseconds, estimateCompletion, estimateForRanking, estimateQueueMilliseconds,
   extrapolatesResponse, projectPace, INITIAL_BLOCK_MILLISECONDS,
   type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
@@ -108,9 +108,9 @@ export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad,
   if (alternative.prefixMillisecondsPerByte || (sample.partial?.bytesPerSecond ?? 0) > stream.sample.bytesPerSecond) return
   const queue = estimateQueueMilliseconds(stream)
   if (!sample.overlap) {
-    // A small reply only proves latency. Give the trial a frontier
-    // only if its whole reservation fits before the stream drains.
-    const trial = estimateCompletion(alternative, bytes)
+    // The reservation cap can hide the entire observed latency. A trial
+    // needs room for both that delay and the unobserved payload.
+    const trial = estimateForRanking(alternative, bytes)
     const required = Math.max(stream.sample.firstReceiptMilliseconds, sample.incompleteStartupMilliseconds ?? 0, trial.milliseconds)
     if (queue <= required) {
       return { basis: 'measured-queue', current }
