@@ -318,10 +318,13 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 		if !transition.SameGateways {
 			mappings = n.config.Reachability.RetainMappingRoutes(transition)
 		}
-		bindings := n.config.Sockets.ReconcileBindings(transition, n.preservedSelectionsLocked(transition, checks, mappings))
+		decisions := n.selectionDecisionsLocked(transition, checks, mappings)
+		bindings := n.config.Sockets.ReconcileBindings(transition, decisions)
 		retained = bindings.Retained
-		if retained > 0 && !transition.SamePrimaryBindings() {
+		if retained > 0 && (!transition.SameGateways || bindings.LostPorts()) {
 			n.reconcileMappingBindingsLocked(mappings, bindings)
+		}
+		if retained > 0 && !transition.SamePrimaryBindings() {
 			n.notifyRecoveryLocked(plan, transition)
 		}
 		if n.canRetainNetworkLocked(transition, bindings) {

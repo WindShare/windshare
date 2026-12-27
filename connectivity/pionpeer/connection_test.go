@@ -208,7 +208,9 @@ func TestLiveUDPChannelSurvivesSpareSocketRemoval(t *testing.T) {
 	}
 	source := netip.MustParseAddr(pair.LocalAddress)
 	claim := lease.ActiveClaim()
-	changes := authority.ReconcileBindings(survivingHost{source}, socketauthority.PreservedSelections{claim: source})
+	selected := make(socketauthority.SelectionDecisions)
+	selected.Preserve(claim, source)
+	changes := authority.ReconcileBindings(survivingHost{source}, selected)
 	if len(changes.Pruned[claim]) != 1 || lease.ActiveClaim() != claim {
 		t.Fatalf("expected one spare removed: %+v", changes)
 	}

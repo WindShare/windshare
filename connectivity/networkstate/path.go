@@ -16,6 +16,37 @@ type BoundPath struct {
 // socket. An invalid gateway denotes a directly attached destination.
 type PathLookup func(BoundPath) (interfaceIndex int, gateway netip.Addr, err error)
 
+// DestinationChanges identifies families where a fresh system lookup can
+// reveal a more specific route hidden from the default-route snapshot.
+type DestinationChanges struct {
+	ipv4, ipv6 bool
+}
+
+func (c DestinationChanges) Affects(source netip.Addr) bool {
+	return source.Is4() && c.ipv4 || source.Is6() && c.ipv6
+}
+
+func (before State) DestinationChanges(after State) DestinationChanges {
+	changed := func(ipv4 bool) bool {
+		a, b := before.pathFamily(ipv4), after.pathFamily(ipv4)
+		// A tunnel can add a connected network without a default or redirect
+		// unbound traffic while a strong-host source keeps its own default.
+		return !a.sameAddresses(b) || !slices.Equal(a.unboundForwarding(), b.unboundForwarding())
+	}
+	return DestinationChanges{ipv4: changed(true), ipv6: changed(false)}
+}
+
+func (s State) pathFamily(ipv4 bool) State {
+	view := s
+	view.Addresses = nil
+	for _, a := range s.Addresses {
+		if a.IP.Is4() == ipv4 && a.IP.IsGlobalUnicast() {
+			view.Addresses = append(view.Addresses, a)
+		}
+	}
+	return view
+}
+
 // A route sampled at ICE selection cannot be reconstructed by looking up
 // the old peer after the network has already changed.
 type PathObservation struct {

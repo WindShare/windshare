@@ -151,6 +151,133 @@ func TestWindowsProxyRedirectKeepsAdmittedWiFi(t *testing.T) {
 	}
 }
 
+func TestWindowsPeerRouteAcrossTunnelChange(t *testing.T) {
+	router := netip.MustParseAddr("192.168.1.253")
+	for _, tc := range []struct {
+		name           string
+		disable        bool
+		oldHop, newHop netip.Addr
+		failAt         int
+		keep           bool
+	}{
+		{name: "unaffected neighbor", keep: true},
+		{name: "host route added", newHop: router},
+		{name: "stable host route after withdrawal", disable: true, oldHop: router, newHop: router, keep: true},
+		{name: "original route unknown", failAt: 1},
+		{name: "peer unreachable after withdrawal", disable: true, oldHop: router, failAt: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			off, _, on, _ := networkstate.WindowsTunnelTransitions(netip.MustParseAddr("10.8.0.2"))
+			off.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("192.168.1.0/24")
+			on.Addresses[0].OnLinkPrefix = off.Addresses[0].OnLinkPrefix
+			off.Addresses = off.Addresses[:1]
+			before, after := off, on
+			if tc.disable {
+				before, after = on, off
+			}
+			calls := 0
+			source := &routeSource{state: before, lookup: func(networkstate.BoundPath) (int, netip.Addr, error) {
+				calls++
+				if calls == tc.failAt {
+					return 0, netip.Addr{}, errors.New("route unavailable")
+				}
+				if calls == 1 {
+					return 2, tc.oldHop, nil
+				}
+				return 2, tc.newHop, nil
+			}}
+			f := newDirectFromSource(t, source, testloopback.ListenPacketAs)
+			if !tc.disable && len(f.lease.Endpoints()) != 1 {
+				t.Fatal("expected only Wi-Fi bound before tunnel activation")
+			}
+			f.selectPeer("192.168.1.3")
+			f.checkRedirect(t, after, tc.keep)
+			want := 2
+			if tc.failAt == 1 {
+				want = 1
+			}
+			if calls != want {
+				t.Fatalf("lookups=%d, want %d", calls, want)
+			}
+		})
+	}
+}
+
+func TestWindowsRedirectRecoversOnlyAffectedReceiver(t *testing.T) {
+	// A proxy can redirect unbound traffic without changing any ICE socket.
+	off, _, on, ranked := networkstate.WindowsTunnelTransitions(netip.MustParseAddr("198.18.0.1"))
+	peer := netip.MustParseAddr("203.0.113.3")
+	var redirect bool
+	calls := 0
+	source := &routeSource{state: off, lookup: func(path networkstate.BoundPath) (int, netip.Addr, error) {
+		calls++
+		if redirect && path.Destination == peer {
+			return 2, netip.MustParseAddr("192.168.1.253"), nil
+		}
+		return 2, netip.MustParseAddr("192.168.1.1"), nil
+	}}
+	f := newDirectFromSource(t, source, testloopback.ListenPacketAs)
+	f.selectPeer(peer.String())
+	affected := f.lease
+	other := f.request
+	other.ProtocolSessionID[0]++
+	healthy := f.admit(t, other)
+	f.selectPeer("203.0.113.4")
+	owner := f.lease.ActiveClaim()
+	if owner == nil || len(affected.Endpoints()) != 1 || len(f.lease.Endpoints()) != 1 {
+		t.Fatal("expected two active Wi-Fi-only receivers")
+	}
+	redirect = true
+	f.settle(t, on)
+	if !affected.Retired() || calls != 4 {
+		t.Fatalf("expected both receivers checked and the redirected path retired, calls=%d", calls)
+	}
+	select {
+	case c := <-f.changes:
+		if !c.ReplacesNetwork() {
+			t.Fatal(c)
+		}
+	default:
+		t.Fatal("missing recovery for the redirected receiver")
+	}
+	f.settle(t, on)
+	f.settle(t, ranked)
+	ranked.Addresses = append(slices.Clone(ranked.Addresses), networkstate.Address{
+		IP: netip.MustParseAddr("2001:db8::1"), InterfaceIndex: 4,
+	})
+	f.settle(t, ranked)
+	if f.lease.ActiveClaim() != owner || calls != 4 {
+		t.Fatalf("expected two selections and two checks on redirect only, calls=%d", calls)
+	}
+	select {
+	case c := <-healthy:
+		t.Fatalf("unaffected receiver interrupted: %+v", c)
+	default:
+	}
+}
+
+func TestWindowsRouteRecheckFollowsICESelection(t *testing.T) {
+	off, _, on, _ := networkstate.WindowsTunnelTransitions(netip.MustParseAddr("198.18.0.1"))
+	first := netip.MustParseAddr("203.0.113.3")
+	router := netip.MustParseAddr("192.168.1.1")
+	redirect := netip.MustParseAddr("192.168.1.253")
+	var reselect func()
+	source := &routeSource{state: off, lookup: func(path networkstate.BoundPath) (int, netip.Addr, error) {
+		if path.Destination == first && reselect != nil {
+			// ICE switches peers while the old destination query is outside the lock.
+			reselect()
+			return 2, redirect, nil
+		}
+		return 2, router, nil
+	}}
+	f := newDirectFromSource(t, source, testloopback.ListenPacketAs)
+	f.selectPeer(first.String())
+	reselect = func() { f.selectPeer("203.0.113.4") }
+	f.checkRedirect(t, on, true)
+	router = redirect
+	f.checkRedirect(t, off, false)
+}
+
 func TestWindowsRedirectWhileBothInterfacesAreBound(t *testing.T) {
 	lan, vpn := netip.MustParseAddr("192.168.1.2"), netip.MustParseAddr("10.8.0.2")
 	off, partial, on, _ := networkstate.WindowsTunnelTransitions(vpn)

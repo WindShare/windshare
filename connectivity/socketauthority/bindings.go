@@ -52,9 +52,22 @@ func (entry *pathSockets) invalidBindings(change BindingValidator, validPrimary 
 	return invalid
 }
 
-// A destination-specific proof belongs to exactly one admitted ICE owner.
-// It never authorizes reuse by another attempt on the same ports.
-type PreservedSelections map[*ICEClaim]netip.Addr
+// A decision applies only to the ICE owner whose selected pair was checked.
+// Owners without a selection follow the ordinary local binding rules.
+type SelectionDecisions map[*ICEClaim]selectionDecision
+
+type selectionDecision struct {
+	source  netip.Addr
+	recover bool
+}
+
+func (d SelectionDecisions) Preserve(owner *ICEClaim, source netip.Addr) {
+	d[owner] = selectionDecision{source: source}
+}
+
+func (d SelectionDecisions) Recover(owner *ICEClaim) {
+	d[owner] = selectionDecision{recover: true}
+}
 
 type BindingChanges struct {
 	Retired, Retained, Restricted int
@@ -75,21 +88,30 @@ func (c BindingChanges) LostPort(generation uint64, local netip.AddrPort, tcp bo
 	return lost
 }
 
-func (c *BindingChanges) losePorts(entry *pathSockets, invalid []int) {
-	for _, i := range invalid {
-		b := &entry.bindings[i]
-		if b.hostOnly {
-			continue
-		}
-		if c.lost == nil {
-			c.lost = make(map[boundPort]struct{})
-		}
-		c.lost[boundPort{entry.key.generation, b.udp.address, false}] = struct{}{}
-		if b.tcp.mux != nil {
-			c.lost[boundPort{entry.key.generation, b.tcp.address, true}] = struct{}{}
-		}
+func (c *BindingChanges) loseBinding(generation uint64, b *addressBinding) {
+	if b.hostOnly || b.udp.mux == nil {
+		return
+	}
+	if c.lost == nil {
+		c.lost = make(map[boundPort]struct{})
+	}
+	c.lost[boundPort{generation, b.udp.address, false}] = struct{}{}
+	if b.tcp.mux != nil {
+		c.lost[boundPort{generation, b.tcp.address, true}] = struct{}{}
 	}
 }
+
+func (c *BindingChanges) retire(entry *pathSockets) {
+	// A destination change can retire a whole allocation without invalidating
+	// any local address. Its port grants still end with the owning sockets.
+	for i := range entry.bindings {
+		c.loseBinding(entry.key.generation, &entry.bindings[i])
+	}
+	entry.retired = true
+	c.Retired++
+}
+
+func (c BindingChanges) LostPorts() bool { return len(c.lost) != 0 }
 
 func (c BindingChanges) Changed() bool {
 	return c.Retired > 0 || c.Restricted > 0 || len(c.Pruned) != 0
@@ -98,7 +120,7 @@ func (c BindingChanges) Changed() bool {
 // ReconcileBindings preserves a partial allocation only when its live ICE
 // owner can still use the selected socket. Negotiations need the entire set
 // they advertised and queued transfers already own their donors' capacity.
-func (a *Authority) ReconcileBindings(change BindingValidator, selected PreservedSelections) BindingChanges {
+func (a *Authority) ReconcileBindings(change BindingValidator, selected SelectionDecisions) BindingChanges {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var result BindingChanges
@@ -109,16 +131,19 @@ func (a *Authority) ReconcileBindings(change BindingValidator, selected Preserve
 		if entry.closing != nil || entry.retired || entry.key.generation <= a.retiredThrough {
 			continue
 		}
+		decision := selected[entry.owner]
+		if entry.owner != nil && decision.recover {
+			result.retire(entry)
+			continue
+		}
 		invalid := entry.invalidBindings(change, validPrimary)
 		if len(invalid) == 0 {
 			result.Retained++
 			continue
 		}
-		source := selected[entry.owner]
+		source := decision.source
 		if entry.owner == nil || entry.successor != nil || !entry.bound(source) {
-			result.losePorts(entry, invalid)
-			entry.retired = true
-			result.Retired++
+			result.retire(entry)
 			continue
 		}
 		// Only the current owner can finish on a path-specific proof.
@@ -137,7 +162,9 @@ func (a *Authority) ReconcileBindings(change BindingValidator, selected Preserve
 		if result.Pruned == nil {
 			result.Pruned = make(map[*ICEClaim][]netip.Addr)
 		}
-		result.losePorts(entry, invalid)
+		for _, i := range invalid {
+			result.loseBinding(entry.key.generation, &entry.bindings[i])
+		}
 		result.Pruned[entry.owner] = a.pruneLocked(entry, invalid)
 		slog.Debug("direct_bindings_pruned", "generation", entry.key.generation, "session", entry.key.session,
 			"path", entry.key.path, "removed", len(invalid), "remaining", len(entry.mux.endpoints))

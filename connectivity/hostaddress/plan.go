@@ -109,6 +109,10 @@ func (t Transition) ComparePath(old, next networkstate.PathObservation) networks
 	return t.previous.observed.ComparePath(t.next.observed, old, next)
 }
 
+func (t Transition) DestinationChanges() networkstate.DestinationChanges {
+	return t.previous.observed.DestinationChanges(t.next.observed)
+}
+
 func (t Transition) PreservesSourceGateways(ip netip.Addr) bool {
 	return t.SameGateways || t.previous.primarySources.RetainsSourceGateways(t.next.primarySources, ip)
 }

@@ -153,19 +153,23 @@ type routeChecks map[*selectedPair]networkstate.PathObservation
 
 func (n *NativePeerConnectivity) checkRoutesLocked(plan hostaddress.Plan, change hostaddress.Transition) routeChecks {
 	var checks routeChecks
+	var destinations networkstate.DestinationChanges
+	if n.pathLookup != nil && len(n.paths) != 0 {
+		destinations = change.DestinationChanges()
+	}
 	for _, path := range n.paths {
 		pair := path.admittedSelection()
-		if pair == nil || !pair.route.Known() {
+		if pair == nil {
 			continue
 		}
 		src := pair.path.Source
-		if path.bindingPreserved(change, src) {
+		if !destinations.Affects(src) && path.bindingPreserved(change, src) {
 			continue
 		}
 		if checks == nil {
 			checks = make(routeChecks)
 		}
-		checks[pair] = networkstate.PathObservation{}
+		checks[pair] = pair.route
 	}
 	if len(checks) == 0 {
 		return nil
@@ -174,14 +178,17 @@ func (n *NativePeerConnectivity) checkRoutesLocked(plan hostaddress.Plan, change
 		n.mu.Unlock()
 		defer n.mu.Lock()
 	}
-	for pair := range checks {
-		checks[pair] = plan.ObservePath(pair.path, n.pathLookup)
+	for pair, previous := range checks {
+		// A current lookup cannot supply a missing pre-change baseline.
+		if previous.Known() {
+			checks[pair] = plan.ObservePath(pair.path, n.pathLookup)
+		}
 	}
 	return checks
 }
 
-func (n *NativePeerConnectivity) preservedSelectionsLocked(change hostaddress.Transition, checks routeChecks, mappings reachability.RetainedMappings) socketauthority.PreservedSelections {
-	var selected socketauthority.PreservedSelections
+func (n *NativePeerConnectivity) selectionDecisionsLocked(change hostaddress.Transition, checks routeChecks, mappings reachability.RetainedMappings) socketauthority.SelectionDecisions {
+	var selected socketauthority.SelectionDecisions
 	for key, path := range n.paths {
 		pair := path.admittedSelection()
 		if pair == nil {
@@ -189,21 +196,25 @@ func (n *NativePeerConnectivity) preservedSelectionsLocked(change hostaddress.Tr
 		}
 		p := path.provider
 		source := pair.path.Source
-		if !path.bindingPreserved(change, source) {
-			continuity := change.ComparePath(pair.route, checks[pair])
+		if selected == nil {
+			selected = make(socketauthority.SelectionDecisions)
+		}
+		// ICE may have reselected while the lookup ran. A replacement can
+		// rely on an intact local binding, never on its predecessor's proof.
+		bound := path.bindingPreserved(change, source)
+		if next, checked := checks[pair]; checked || !bound {
+			continuity := change.ComparePath(pair.route, next)
 			mapped := pair.mapping.Endpoint.Local.IsValid()
 			lostMapping := mapped && !mappings.Preserves(pair.mapping)
 			slog.Debug("direct_selected_path_checked", "generation", p.generation, "observation", n.lastObservation,
 				"session", key.session, "path", key.path, "attempt", p.request.Binding.AttemptID,
-				"continuity", continuity, "mapped", mapped, "lost_mapping", lostMapping)
+				"binding_preserved", bound, "continuity", continuity, "mapped", mapped, "lost_mapping", lostMapping)
 			if continuity != networkstate.PathPreserved || lostMapping {
+				selected.Recover(p.claim)
 				continue
 			}
 		}
-		if selected == nil {
-			selected = make(socketauthority.PreservedSelections)
-		}
-		selected[p.claim] = source
+		selected.Preserve(p.claim, source)
 	}
 	return selected
 }
