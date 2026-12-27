@@ -286,15 +286,42 @@ describe('v2 MP4 edit-list presentation time', () => {
 
 describe('v2 MP4 visible media window', () => {
   const signal = new AbortController().signal
+  const V0_EDIT_BYTES = 12
 
-  // Reuse the fixtures' v0 boxes in place so the sample offsets stay valid.
+  function editListFixture(name: string, count: number): Uint8Array<ArrayBuffer> {
+    const bytes = fixture(name)
+    const list = findBox(bytes, 'elst')
+    if (count === 0) {
+      expect(list).toBe(-1)
+      return bytes
+    }
+    expect(list).toBeGreaterThanOrEqual(0)
+    const view = new DataView(bytes.buffer)
+    expect(view.getUint8(list + 8)).toBe(0)
+    const extra = (count - view.getUint32(list + 12)) * V0_EDIT_BYTES
+    if (extra === 0) return bytes
+
+    // Resizing a tail moov leaves the original H.264 sample offsets intact.
+    expect(findBox(bytes, 'moov')).toBeGreaterThan(findBox(bytes, 'mdat'))
+    const oldEnd = list + view.getUint32(list)
+    for (const type of ['moov', 'trak', 'edts', 'elst']) {
+      const start = findBox(bytes, type)
+      view.setUint32(start, view.getUint32(start) + extra)
+    }
+    view.setUint32(list + 12, count)
+    const resized = new Uint8Array(bytes.length + extra)
+    resized.set(bytes.subarray(0, list + 16))
+    resized.set(bytes.subarray(oldEnd), oldEnd + extra)
+    return resized
+  }
+
   function clip(name: string, movieDurationMs: number, edits: readonly {
     durationMs: number
     mediaStartTicks: number
     rateInteger?: number
     rateFraction?: number
   }[]): RecordedSource {
-    const bytes = fixture(name)
+    const bytes = editListFixture(name, edits.length)
     const view = new DataView(bytes.buffer)
     const movie = findBox(bytes, 'mvhd')
     const track = findBox(bytes, 'tkhd')
@@ -302,18 +329,12 @@ describe('v2 MP4 visible media window', () => {
     view.setUint32(movie + 24, movieDurationMs)
     view.setUint32(track + 28, movieDurationMs)
     const list = findBox(bytes, 'elst')
-    if (edits.length === 0) {
-      expect(list).toBe(-1)
-    } else {
-      expect(view.getUint8(list + 8)).toBe(0)
-      expect(view.getUint32(list + 12)).toBe(edits.length)
-      for (const [index, edit] of edits.entries()) {
-        const entry = list + 16 + index * 12
-        view.setUint32(entry, edit.durationMs)
-        view.setInt32(entry + 4, edit.mediaStartTicks)
-        view.setInt16(entry + 8, edit.rateInteger ?? 1)
-        view.setInt16(entry + 10, edit.rateFraction ?? 0)
-      }
+    for (const [index, edit] of edits.entries()) {
+      const entry = list + 16 + index * V0_EDIT_BYTES
+      view.setUint32(entry, edit.durationMs)
+      view.setInt32(entry + 4, edit.mediaStartTicks)
+      view.setInt16(entry + 8, edit.rateInteger ?? 1)
+      view.setInt16(entry + 10, edit.rateFraction ?? 0)
     }
     return new RecordedSource(bytes)
   }
@@ -329,6 +350,9 @@ describe('v2 MP4 visible media window', () => {
     ['no edit', 'h264-no-edit-list.mp4', 1000, []],
     ['edit ends first', 'h264-open-gop-signed-cts.mp4', 501, [{ durationMs: 500, mediaStartTicks: 0 }]],
     ['track ends first', 'h264-open-gop-signed-cts.mp4', 500, [{ durationMs: 501, mediaStartTicks: 0 }]],
+    ['trailing gap', 'h264-leading-empty-edit-no-bframes.mp4', 1500, [
+      { durationMs: 1000, mediaStartTicks: 0 }, { durationMs: 500, mediaStartTicks: -1 },
+    ]],
   ] as const)('allows a seek to the end but keeps the last visible keyframe (%s)', async (_, name, ms, edits) => {
     const preview = await Mp4RangePreview.open(clip(name, ms, edits), signal)
     expect(preview.metadata.durationSeconds).toBe(ms / 1000)
@@ -344,18 +368,71 @@ describe('v2 MP4 visible media window', () => {
   })
 
   it.each([
+    ['an exact join', 1500, [{ durationMs: 1000, mediaStartTicks: 0 }, { durationMs: 500, mediaStartTicks: 10240 }]],
+    ['a trailing gap', 2000, [{ durationMs: 1500, mediaStartTicks: 0 }, { durationMs: 500, mediaStartTicks: -1 }]],
+  ] as const)('keeps both visible keyframes with %s', async (_, durationMs, edits) => {
+    const source = clip('h264-leading-empty-edit-no-bframes.mp4', durationMs, edits)
+    const preview = await Mp4RangePreview.open(source, signal)
+    expect((await preview.segmentAt(0.99, signal)).keyframeSeconds).toBe(0)
+    expect((await preview.segmentAt(1, signal)).keyframeSeconds).toBe(1)
+    expect((await preview.segmentAt(durationMs / 1000, signal)).keyframeSeconds).toBe(1)
+  })
+
+  it('preserves source trim and presentation delay across contiguous edits surrounded by gaps', async () => {
+    const gap = { durationMs: 125, mediaStartTicks: -1 }
+    const source = clip('h264-leading-empty-edit.mp4', 2000, [
+      gap, gap,
+      { durationMs: 500, mediaStartTicks: 2048 },
+      { durationMs: 500, mediaStartTicks: 7168 },
+      { durationMs: 500, mediaStartTicks: 12288 },
+      gap, gap,
+    ])
+    const preview = await Mp4RangePreview.open(source, signal)
+    expect(preview.metadata.durationSeconds).toBe(2)
+    expect((await preview.segmentAt(0, signal)).keyframeSeconds).toBe(0.25)
+    expect((await preview.segmentAt(2, signal)).keyframeSeconds).toBe(1.25)
+  })
+
+  it.each([
     // At 600 Hz, rounding 79.2 ticks down would admit a sync sample at the source cut.
     { gapMs: 132, durationMs: 1000, startTicks: 40, firstTick: 79 },
     // Rounding 79.8 up would put the second sync sample exactly at the presentation end.
     { gapMs: 133, durationMs: 1002, startTicks: 39, firstTick: 81 },
   ])('keeps both cut boundaries after rounding a $gapMs ms gap', async ({ gapMs, durationMs, startTicks, firstTick }) => {
-    const source = clip('h264-ts600-empty-edit.mp4', gapMs + durationMs, [
-      { durationMs: gapMs, mediaStartTicks: -1 },
-      { durationMs, mediaStartTicks: startTicks },
+    // Appending blank time must never make another keyframe visible.
+    for (const tailMs of [0, 500]) {
+      const source = clip('h264-ts600-empty-edit.mp4', gapMs + durationMs + tailMs, [
+        { durationMs: gapMs, mediaStartTicks: -1 },
+        { durationMs, mediaStartTicks: startTicks },
+        ...(tailMs ? [{ durationMs: tailMs, mediaStartTicks: -1 }] : []),
+      ])
+      const preview = await Mp4RangePreview.open(source, signal)
+      const end = await preview.segmentAt(preview.metadata.durationSeconds, signal)
+      expect(end.keyframeSeconds).toBe(firstTick / 600)
+    }
+  })
+
+  it.each([
+    ['overlap', 1000, { mediaStartTicks: 10239 }],
+    ['jump', 1000, { mediaStartTicks: 10241 }],
+    ['rounded join', 1001, { mediaStartTicks: 10250 }],
+    ['non-unit rate', 1000, { mediaStartTicks: 10240, rateFraction: 1 }],
+    ['zero duration', 1000, { mediaStartTicks: 10240, durationMs: 0 }],
+  ] as const)('declines an invalid second edit (%s)', async (_, durationMs, next) => {
+    const source = clip('h264-leading-empty-edit-no-bframes.mp4', 1500, [
+      { durationMs, mediaStartTicks: 0 },
+      { durationMs: 1500 - durationMs, ...next },
     ])
-    const preview = await Mp4RangePreview.open(source, signal)
-    const end = await preview.segmentAt(preview.metadata.durationSeconds, signal)
-    expect(end.keyframeSeconds).toBe(firstTick / 600)
+    await expect(Mp4RangePreview.open(source, signal)).rejects.toThrow(VideoPreviewError)
+  })
+
+  it('declines an interior gap even when source media is continuous', async () => {
+    const source = clip('h264-leading-empty-edit-no-bframes.mp4', 2000, [
+      { durationMs: 1000, mediaStartTicks: 0 },
+      { durationMs: 500, mediaStartTicks: -1 },
+      { durationMs: 500, mediaStartTicks: 10240 },
+    ])
+    await expect(Mp4RangePreview.open(source, signal)).rejects.toThrow(VideoPreviewError)
   })
 
   it('declines repeated media instead of showing a frame outside both edits', async () => {

@@ -1,4 +1,4 @@
-import type { ISOFile, Movie, MP4BoxBuffer, Sample, Track } from 'mp4box'
+import type { Entry as EditEntry, ISOFile, Movie, MP4BoxBuffer, Sample, Track } from 'mp4box'
 
 import { bigintToSafeNumber, byteRange, type ByteRange } from '../content/geometry'
 import { initializeKeyframeFragment } from './mp4box-fragment'
@@ -59,6 +59,13 @@ interface TopLevelBox extends BoxLocation {
 interface PresentedKeyframe {
   readonly index: number
   readonly ticks: number
+}
+
+// Keep the edit boundaries in movie time until all contiguous media is joined.
+interface MediaInterval {
+  readonly mediaStartTicks: number
+  readonly startMovieTicks: number
+  endMovieTicks: number
 }
 
 // All three coordinates use track ticks. The source cut is independent of
@@ -335,36 +342,60 @@ function validateTrack(track: Track): void {
   }
 }
 
-function presentationWindow(track: Track): PresentationWindow {
+function requireMediaEdit(edit: EditEntry, track: Track, index: number): void {
+  if (edit.media_rate_integer !== 1 || edit.media_rate_fraction !== 0) {
+    throw new VideoPreviewError('MP4 preview requires normal-speed media edits', { cause: { index, edit } })
+  }
+  if (!Number.isSafeInteger(edit.media_time) || edit.media_time < 0 ||
+      edit.media_time > VIDEO_MAXIMUM_SECONDS * track.timescale || edit.segment_duration === 0) {
+    throw new VideoPreviewError('MP4 media edit timing exceeds the preview limits', { cause: { index, edit } })
+  }
+}
+
+function continuousMediaInterval(track: Track): MediaInterval {
   const edits = track.edits ?? []
-  const media = edits.at(-1)
-  let delayMovieTicks = 0
-  // A single translation can only represent leading gaps and one unit-rate
-  // media edit. Extending the first edit across a second can reveal cut frames.
-  for (let index = 0; index < edits.length - 1; index++) {
-    const gap = edits[index]!
-    if (gap.media_time !== EMPTY_EDIT_MEDIA_TIME) {
-      throw new VideoPreviewError('MP4 preview requires a single media edit after any leading gaps', {
-        cause: { index, editCount: edits.length, mediaTime: gap.media_time },
+  if (edits.length === 0) return { mediaStartTicks: 0, startMovieTicks: 0, endMovieTicks: track.movie_duration }
+
+  let interval: MediaInterval | undefined
+  let movieTicks = 0
+  for (const [index, edit] of edits.entries()) {
+    const startMovieTicks = movieTicks
+    movieTicks += edit.segment_duration
+    if (!Number.isSafeInteger(movieTicks) || edit.segment_duration < 0) {
+      throw new VideoPreviewError('MP4 edit list timing exceeds the preview limits', {
+        cause: { index, startMovieTicks, duration: edit.segment_duration },
       })
     }
-    delayMovieTicks += gap.segment_duration
+    if (edit.media_time === EMPTY_EDIT_MEDIA_TIME) continue
+    requireMediaEdit(edit, track, index)
+    if (interval === undefined) {
+      interval = { mediaStartTicks: edit.media_time, startMovieTicks, endMovieTicks: movieTicks }
+      continue
+    }
+
+    // Both clocks must join exactly. Rounding each edit to a track tick could
+    // hide a small source jump or overlap and expose a frame across the cut.
+    if (startMovieTicks !== interval.endMovieTicks ||
+        BigInt(edit.media_time - interval.mediaStartTicks) * BigInt(track.movie_timescale) !==
+        BigInt(startMovieTicks - interval.startMovieTicks) * BigInt(track.timescale)) {
+      throw new VideoPreviewError('MP4 preview requires a continuous media interval', {
+        cause: { index, edit, startMovieTicks, interval },
+      })
+    }
+    interval.endMovieTicks = movieTicks
   }
-  if (media?.media_time === EMPTY_EDIT_MEDIA_TIME) {
+  if (interval === undefined) {
     throw new VideoPreviewError('MP4 edit list contains no media', { cause: { editCount: edits.length } })
   }
-  if (media !== undefined && (media.media_rate_integer !== 1 || media.media_rate_fraction !== 0)) {
-    throw new VideoPreviewError('MP4 preview requires a normal-speed media edit', { cause: { media } })
-  }
+  return interval
+}
 
-  const mediaStartTicks = media?.media_time ?? 0
-  const durationMovieTicks = media?.segment_duration ?? track.movie_duration
-  if (!Number.isSafeInteger(mediaStartTicks) || mediaStartTicks < 0 ||
-      mediaStartTicks > VIDEO_MAXIMUM_SECONDS * track.timescale ||
-      !Number.isSafeInteger(delayMovieTicks) || delayMovieTicks < 0 || delayMovieTicks >= track.movie_duration ||
-      !Number.isSafeInteger(durationMovieTicks) || durationMovieTicks <= 0) {
-    throw new VideoPreviewError('MP4 edit list timing exceeds the preview limits', {
-      cause: { mediaStartTicks, delayMovieTicks, durationMovieTicks, movieDuration: track.movie_duration },
+function presentationWindow(track: Track): PresentationWindow {
+  const { mediaStartTicks, startMovieTicks, endMovieTicks } = continuousMediaInterval(track)
+  const visibleEndMovieTicks = Math.min(endMovieTicks, track.movie_duration)
+  if (startMovieTicks >= visibleEndMovieTicks) {
+    throw new VideoPreviewError('MP4 media starts outside the track duration', {
+      cause: { startMovieTicks, movieDuration: track.movie_duration },
     })
   }
 
@@ -375,11 +406,11 @@ function presentationWindow(track: Track): PresentationWindow {
   const movieScale = BigInt(track.movie_timescale)
   const ceilTrackTicks = (movieTicks: number) =>
     Number((BigInt(movieTicks) * trackScale + movieScale - 1n) / movieScale)
-  const presentationStartTicks = Number((BigInt(delayMovieTicks) * trackScale + movieScale / 2n) / movieScale)
-  // Rounding the delay must neither reveal a source frame after the edit
-  // nor place a valid source frame at or beyond the track's presentation end.
-  const sourceSpan = ceilTrackTicks(Math.min(durationMovieTicks, track.movie_duration - delayMovieTicks))
-  const presentationSpan = ceilTrackTicks(track.movie_duration) - presentationStartTicks
+  const presentationStartTicks = Number((BigInt(startMovieTicks) * trackScale + movieScale / 2n) / movieScale)
+  // Rounding the delay can move a frame across either cut. A trailing gap
+  // extends the seek range but must never extend the visible media interval.
+  const sourceSpan = ceilTrackTicks(visibleEndMovieTicks - startMovieTicks)
+  const presentationSpan = ceilTrackTicks(visibleEndMovieTicks) - presentationStartTicks
   return {
     mediaStartTicks,
     mediaEndExclusiveTicks: mediaStartTicks + Math.min(sourceSpan, presentationSpan),
