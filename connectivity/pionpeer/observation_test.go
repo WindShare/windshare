@@ -26,44 +26,6 @@ func TestSelectedReflexivePairCarriesItsLocalBase(t *testing.T) {
 	}
 }
 
-func TestSelectedHostDestinationUsesOnlyUnambiguousRemoteIPs(t *testing.T) {
-	var c Connection
-	pair := &pion.ICECandidatePair{
-		Local:  &pion.ICECandidate{Address: "192.0.2.1", Protocol: pion.ICEProtocolUDP},
-		Remote: &pion.ICECandidate{Typ: pion.ICECandidateTypeHost, Address: "browser.local", Port: 5454},
-	}
-	observe := func(address string) {
-		t.Helper()
-		if !c.remoteIPs.observe(net.ParseIP(address)) {
-			t.Fatal("route observation rejected a candidate")
-		}
-	}
-	neighbor := netip.MustParseAddr("192.0.2.3")
-	observe("2001:db8::3")
-	if c.candidatePairFacts(pair).DestinationIP().IsValid() {
-		t.Fatal("used a different address family for an unresolved host")
-	}
-	observe("192.0.2.3")
-	observe("::ffff:192.0.2.3")
-	first := c.candidatePairFacts(pair)
-	if first.DestinationIP() != neighbor || first.RemoteAddress != pair.Remote.Address {
-		t.Fatal("lost the resolved destination or replaced the advertised name")
-	}
-	observe("192.0.2.4")
-	observe("192.0.2.3")
-	if c.candidatePairFacts(pair).DestinationIP().IsValid() || first.DestinationIP() != neighbor {
-		t.Fatal("guessed between peers or changed an earlier selection")
-	}
-	pair.Remote.Address = "192.0.2.4"
-	if c.candidatePairFacts(pair).DestinationIP() != netip.MustParseAddr("192.0.2.4") {
-		t.Fatal("an explicit destination was obscured by other candidates")
-	}
-	pair.Remote.Port = 0
-	if c.candidatePairFacts(pair).DestinationIP().IsValid() {
-		t.Fatal("incomplete pair provided route evidence")
-	}
-}
-
 func TestCandidateFactsPreserveMappedProvenanceAndActualMilestones(t *testing.T) {
 	authority := socketauthority.New(socketauthority.Config{})
 	defer authority.Close()

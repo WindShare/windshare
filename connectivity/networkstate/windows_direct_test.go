@@ -203,15 +203,22 @@ func TestWindowsPeerRouteAcrossTunnelChange(t *testing.T) {
 	}
 }
 
-func TestWindowsSelectedHostAcrossVirtualLinkChange(t *testing.T) {
+func TestWindowsSelectedHostAcrossIsolatedLinkChange(t *testing.T) {
 	for _, tc := range []struct {
-		remote      string
-		wantSamples int
+		remote, class string
+		redirect      bool
+		wantSamples   int
 	}{
-		{"192.168.1.3", 3},
-		{"browser.local", 0},
+		{"192.168.1.3", networkstate.ClassVirtual, false, 3},
+		{"browser.local", networkstate.ClassVirtual, false, 0},
+		{"192.168.1.3", networkstate.ClassEthernet, false, 3},
+		{"192.168.1.3", networkstate.ClassEthernet, true, 2},
 	} {
-		t.Run(tc.remote, func(t *testing.T) {
+		name := tc.class + "/" + tc.remote
+		if tc.redirect {
+			name += "/redirect"
+		}
+		t.Run(name, func(t *testing.T) {
 			state := networkstate.WindowsWiFiRoutes("", "")
 			state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("192.168.1.0/24")
 			calls := 0
@@ -220,17 +227,22 @@ func TestWindowsSelectedHostAcrossVirtualLinkChange(t *testing.T) {
 				if p.Destination != netip.MustParseAddr("192.168.1.3") {
 					t.Fatalf("unexpected destination: %v", p)
 				}
+				if tc.redirect && calls > 1 {
+					return 9, netip.Addr{}, nil
+				}
 				return 2, netip.Addr{}, nil
 			}}
 			f := newDirectFromSource(t, source, testloopback.ListenPacketAs)
 			f.selectPeer(tc.remote)
 			withSwitch := state
 			withSwitch.Addresses = append(slices.Clone(state.Addresses), networkstate.Address{
-				Class: networkstate.ClassVirtual, InterfaceIndex: 9, IP: netip.MustParseAddr("172.23.0.1"),
+				Class: tc.class, InterfaceIndex: 9, IP: netip.MustParseAddr("172.23.0.1"),
 				OnLinkPrefix: netip.MustParsePrefix("172.23.0.0/20"),
 			})
-			f.checkPathChange(t, withSwitch, true)
-			f.checkPathChange(t, state, true)
+			f.checkPathChange(t, withSwitch, !tc.redirect)
+			if !tc.redirect {
+				f.checkPathChange(t, state, true)
+			}
 			if calls != tc.wantSamples {
 				t.Fatalf("unexpected number of route samples: %d", calls)
 			}

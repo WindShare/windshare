@@ -117,7 +117,7 @@ type Connection struct {
 	mux         hoststun.Binding
 	candidateMu sync.Mutex
 	candidates  candidateDispatch
-	remoteIPs   remoteCandidates
+	remoteHosts *remoteHosts
 	tcpDisabled bool
 	closed      bool
 	closeOnce   sync.Once
@@ -168,19 +168,24 @@ func NewPeerConnection(configuration pion.Configuration, request AttemptConfig) 
 		settings.SetIncludeLoopbackCandidate(true)
 	}
 	settings.SetIPFilter(localEndpointFilter(endpoints))
-	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
+	// Resolve names once at our ICE boundary. Pion otherwise retains the
+	// name on the selected pair but exposes the IP only to an unrelated filter.
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	configureNetworkTypes(&settings, lease, tcpEndpoints)
 	// Pion opens separate ephemeral sockets for discovery URLs. The leased mux owns STUN.
 	configuration.ICEServers = nil
 	configuration.ICETransportPolicy = pion.ICETransportPolicyAll
 	connection := &Connection{lease: lease, release: release, request: request, mapped: mapped, mux: mux, tcpDisabled: len(tcpEndpoints) == 0}
-	settings.SetRemoteIPFilter(connection.remoteIPs.observe)
 	settings.LoggerFactory = providerLoggerFactory{LoggerFactory: logging.NewDefaultLoggerFactory(), observe: connection.observeDiagnostic}
 	pc, err := pion.NewAPI(pion.WithSettingEngine(settings)).NewPeerConnection(configuration)
 	if err != nil {
 		return fail(err)
 	}
 	connection.PeerConnection = pc
+	connection.remoteHosts = newRemoteHosts(request.AttemptID, pc.AddICECandidate, func() (hostResolver, error) {
+		return openMDNS(endpoints, request.allowLoopback)
+	})
+	connection.beforeClose = connection.remoteHosts.close
 	connection.OnICEConnectionStateChange(nil)
 	pc.OnConnectionStateChange(func(state pion.PeerConnectionState) { connection.observe("peerconnection", state.String()) })
 	connection.OnICECandidate(nil)
@@ -341,10 +346,8 @@ func (c *Connection) candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
 			facts.LocalBase = netip.AddrPortFrom(ip.Unmap(), pair.Local.RelatedPort)
 		}
 	}
-	if pair.Remote.Typ == pion.ICECandidateTypeHost && strings.HasSuffix(pair.Remote.Address, ".local") {
-		if local, err := netip.ParseAddr(pair.Local.Address); err == nil {
-			facts.resolvedRemote = c.remoteIPs.unique(local.Unmap())
-		}
+	if pair.Remote.Typ == pion.ICECandidateTypeHost && c.remoteHosts != nil {
+		facts.RemoteAddress, facts.resolvedRemote = c.remoteHosts.selected(pair.Remote)
 	}
 	return facts
 }
