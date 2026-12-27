@@ -13,6 +13,8 @@ const CASES = [
   { fixture: 'h264-head-trimmed-no-bframes.mp4', targets: [0, 1.5], keyframes: [0.5, 1.5] },
   // `-bf 2`: a 0.2 s B-frame shift in the edit list.
   { fixture: 'h264-bframes-edit-list.mp4', targets: [0, 1.5], keyframes: [0, 1] },
+  // Open-GOP stream copy with negative composition times and a zero-duration tail.
+  { fixture: 'h264-open-gop-signed-cts.mp4', targets: [0, 0.5, 1], keyframes: [0, 0.5, 0.5] },
 ] as const
 
 for (const { fixture, targets, keyframes } of CASES) {

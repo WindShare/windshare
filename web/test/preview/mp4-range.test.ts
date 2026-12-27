@@ -10,6 +10,10 @@ import {
 } from '../../src/preview/mp4-range'
 import type { ByteRange } from '../../src/content/geometry'
 
+function fixture(name: string): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(readFileSync(new URL(`../fixtures/preview/${name}`, import.meta.url)))
+}
+
 function box(bytes: Uint8Array, offset: number, size: number, type: string): void {
   new DataView(bytes.buffer).setUint32(offset, size, false)
   bytes.set([...type].map((value) => value.charCodeAt(0)), offset + 4)
@@ -86,13 +90,6 @@ describe('v2 MP4 bounded range parser', () => {
 })
 
 describe('v2 MP4 edit-list presentation time', () => {
-  // `ffmpeg -f lavfi -i testsrc=size=64x64:rate=10 -t 2 -c:v libx264 -g 10 -bf 2
-  // -pix_fmt yuv420p -fflags +bitexact -map_metadata -1`: keyframes are presented
-  // at 0 s and 1 s, and B-frames shift composition time by 0.2 s in the edit list.
-  function fixture(name: string): Uint8Array<ArrayBuffer> {
-    return new Uint8Array(readFileSync(new URL(`../fixtures/preview/${name}`, import.meta.url)))
-  }
-
   async function openFixture(name: string): Promise<Mp4RangePreview> {
     return Mp4RangePreview.open(new RecordedSource(fixture(name)), new AbortController().signal)
   }
@@ -110,6 +107,9 @@ describe('v2 MP4 edit-list presentation time', () => {
     for (const [index, value] of expected.entries()) expect(actual[index]).toBeCloseTo(value, 6)
   }
 
+  // `ffmpeg -f lavfi -i testsrc=size=64x64:rate=10 -t 2 -c:v libx264 -g 10 -bf 2
+  // -pix_fmt yuv420p -fflags +bitexact -map_metadata -1`: keyframes are presented
+  // at 0 s and 1 s, and B-frames shift composition time by 0.2 s in the edit list.
   it('seeks and reports keyframes on the presentation timeline', async () => {
     const [start, second, afterSecond, end] = await seekPositions([0, 1, 1.1, 2])
     expect(start).toBeCloseTo(0, 6)
@@ -210,6 +210,16 @@ describe('v2 MP4 edit-list presentation time', () => {
       .rejects.toThrow(new VideoPreviewError('MP4 has no keyframe on its presentation timeline'))
   })
 
+  it('rejects an entirely empty edit list instead of falling back to unedited media', async () => {
+    const bytes = fixture('h264-bframes-edit-list.mp4')
+    const elst = findBox(bytes, 'elst')
+    expect(elst).toBeGreaterThanOrEqual(0)
+    // A media_time of -1 makes the sole edit a gap.
+    new DataView(bytes.buffer).setInt32(elst + 20, -1, false)
+    await expect(Mp4RangePreview.open(new RecordedSource(bytes), new AbortController().signal))
+      .rejects.toThrow(new VideoPreviewError('MP4 edit list contains no media'))
+  })
+
   // Same `h264-no-edit-list.mp4` with its stss entry count patched to zero:
   // no sample is a keyframe, so open rejects it before any seek.
   it('rejects a file without a presentable keyframe at open', async () => {
@@ -275,9 +285,7 @@ describe('v2 MP4 edit-list presentation time', () => {
 })
 
 describe('v2 MP4 edge metadata window reuse', () => {
-  const base = new Uint8Array(
-    readFileSync(new URL('../fixtures/preview/h264-no-edit-list.mp4', import.meta.url)),
-  )
+  const base = fixture('h264-no-edit-list.mp4')
   const topLevelBoxes = new Map<string, { readonly start: number; readonly end: number }>()
   const baseView = new DataView(base.buffer, base.byteOffset, base.byteLength)
   for (let offset = 0; offset < base.byteLength;) {
@@ -472,30 +480,20 @@ describe('v2 MP4 edge metadata window reuse', () => {
   })
 })
 
-describe('v2 MP4 signed ctts v1 and zero-duration stts samples', () => {
-  function fixture(name: string): Uint8Array<ArrayBuffer> {
-    const raw = readFileSync(new URL(`../fixtures/preview/${name}`, import.meta.url))
-    return new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength))
-  }
-
-  // Patch ctts box to ISO/IEC 14496-12 version 1 (signed int32 sample_offset)
-  // and overwrite selected entry offsets (each entry is 8 bytes: count, offset).
-  function patchCttsV1(bytes: Uint8Array<ArrayBuffer>, offsets: Readonly<Record<number, number>>): Uint8Array<ArrayBuffer> {
-    const patched = bytes.slice()
-    const ctts = findBox(patched, 'ctts')
+describe('v2 MP4 signed composition offsets and sample durations', () => {
+  function withSignedOffset(name: string, entry: number, offset: number): Uint8Array<ArrayBuffer> {
+    const bytes = fixture(name)
+    const ctts = findBox(bytes, 'ctts')
     expect(ctts).toBeGreaterThanOrEqual(0)
-    const view = new DataView(patched.buffer, patched.byteOffset, patched.byteLength)
+    const view = new DataView(bytes.buffer)
     view.setUint8(ctts + 8, 1)
-    for (const [entryIndex, offset] of Object.entries(offsets)) {
-      view.setInt32(ctts + 16 + Number(entryIndex) * 8 + 4, offset, false)
-    }
-    return patched
+    // Each ctts v1 run contains a 32-bit count followed by a signed 32-bit offset.
+    view.setInt32(ctts + 16 + entry * 8 + 4, offset, false)
+    return bytes
   }
 
-  it('opens and extracts keyframes when ctts v1 produces negative CTS on leading B-frames', async () => {
-    // Sample 0 (keyframe, dts=0): cts=2048 -> presentation 0 s.
-    // Sample 1 (B-frame, dts=1024): offset=-2048 -> cts=-1024 < 0.
-    const bytes = patchCttsV1(fixture('h264-bframes-edit-list.mp4'), { 1: -2048 })
+  it('keeps visible keyframes when a non-sync sample has a negative CTS', async () => {
+    const bytes = withSignedOffset('h264-bframes-edit-list.mp4', 1, -2048)
     const preview = await Mp4RangePreview.open(new RecordedSource(bytes), new AbortController().signal)
 
     expect(preview.metadata.durationSeconds).toBe(2)
@@ -510,53 +508,70 @@ describe('v2 MP4 signed ctts v1 and zero-duration stts samples', () => {
   })
 
   it('excludes a negative-CTS pre-roll keyframe while keeping later visible keyframes', async () => {
-    // Sample 0 (keyframe, dts=0): offset=-1024 -> cts=-1024 < offsetTicks (2048),
-    // so only sample 10 (cts=12288 -> presentation 1 s) remains visible.
-    const bytes = patchCttsV1(fixture('h264-bframes-edit-list.mp4'), { 0: -1024 })
+    const bytes = withSignedOffset('h264-bframes-edit-list.mp4', 0, -1024)
     const preview = await Mp4RangePreview.open(new RecordedSource(bytes), new AbortController().signal)
-
-    const seg = await preview.segmentAt(0, new AbortController().signal)
-    expect(seg.keyframeSeconds).toBe(1)
-    const samples = await segmentSamples(new Uint8Array(await seg.bytes.arrayBuffer()))
-    expect(samples).toMatchObject([{ is_sync: true, dts: 0, cts: 0 }])
+    expect((await preview.segmentAt(0, new AbortController().signal)).keyframeSeconds).toBe(1)
   })
 
-  it('places a negative-CTS keyframe shifted onto the timeline by a leading empty edit', async () => {
-    // h264-leading-empty-edit.mp4 has a 500 ms empty edit (5120 ticks at 10240 Hz)
-    // followed by a second edit with media_time=2048. Zeroing that media_time
-    // gives offsetTicks = -5120; setting sample 0's ctts v1 offset to -1024
-    // places keyframe 0 at (-1024 - (-5120)) / 10240 = 0.4 s.
-    const bytes = patchCttsV1(fixture('h264-leading-empty-edit.mp4'), { 0: -1024 })
+  // Both pre-roll frames would land at 0.4 s inside the 0.5 s empty edit if
+  // the delay were applied before checking the start of the media edit.
+  it.each([
+    { cts: -1024, mediaStart: 0, firstVisible: 1.7 },
+    { cts: 1024, mediaStart: 2048, firstVisible: 1.5 },
+  ])('excludes CTS $cts before media time $mediaStart despite a leading empty edit', async ({
+    cts, mediaStart, firstVisible,
+  }) => {
+    const bytes = withSignedOffset('h264-leading-empty-edit.mp4', 0, cts)
     const elst = findBox(bytes, 'elst')
     expect(elst).toBeGreaterThanOrEqual(0)
-    // elst v0: 8-byte header + 4-byte version/flags + 4-byte entry_count + 12-byte entry 0 + 4-byte entry 1 duration.
-    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setInt32(elst + 16 + 12 + 4, 0, false)
-
-    const preview = await Mp4RangePreview.open(new RecordedSource(bytes), new AbortController().signal)
-    const seg = await preview.segmentAt(0, new AbortController().signal)
-    expect(seg.keyframeSeconds).toBeCloseTo(4096 / 10_240, 6)
-    const samples = await segmentSamples(new Uint8Array(await seg.bytes.arrayBuffer()))
-    expect(samples).toMatchObject([{ is_sync: true, dts: 0, cts: 0 }])
+    // elst v0: the second edit follows a 12-byte empty edit and starts with its duration.
+    new DataView(bytes.buffer).setInt32(elst + 16 + 12 + 4, mediaStart, false)
+    const source = new RecordedSource(bytes)
+    const signal = new AbortController().signal
+    const preview = await Mp4RangePreview.open(source, signal)
+    const visible = (await segmentSamples(bytes)).find(sample => sample.is_sync && sample.cts >= mediaStart)!
+    for (const target of [0, 0.4, 0.5, 1, firstVisible]) {
+      const segment = await preview.segmentAt(target, signal)
+      expect(segment.keyframeSeconds).toBeCloseTo(firstVisible, 6)
+      expect(source.ranges.at(-1)?.start).toBe(BigInt(visible.offset))
+    }
   })
 
-  it('accepts zero-duration stts sample deltas emitted by stream-copied MP4s', async () => {
+  // FFmpeg 8.1: `-f lavfi -i testsrc=size=64x64:rate=24 -t 1.5 -c:v libx264 -g 12 -bf 3
+  // -x264-params open-gop=1:scenecut=0:b-adapt=0 -pix_fmt yuv420p`, then
+  // `-ss 0.5 -i source.mp4 -c copy -movflags +faststart+negative_cts_offsets`.
+  // mp4box derives the final duration from mdhd and the last DTS.
+  it('seeks across an open-GOP cut with negative CTS and a zero-duration last sample', async () => {
+    const bytes = fixture('h264-open-gop-signed-cts.mp4')
+    const samples = await segmentSamples(bytes)
+    expect(samples.some(sample => sample.cts < 0)).toBe(true)
+    expect(samples.slice(0, -1).every(sample => sample.duration > 0)).toBe(true)
+    expect(samples.at(-1)?.duration).toBe(0)
+
+    const signal = new AbortController().signal
+    const preview = await Mp4RangePreview.open(new RecordedSource(bytes), signal)
+    for (const [target, expected] of [[0, 0], [0.4, 0], [0.5, 0.5], [1, 0.5]] as const) {
+      const segment = await preview.segmentAt(target, signal)
+      expect(segment.keyframeSeconds).toBe(expected)
+      expect(segment.decodeSeconds).toBe(0)
+    }
+  })
+
+  it('rejects zero-duration samples before the last sample', async () => {
     const bytes = fixture('h264-no-edit-list.mp4')
     const stts = findBox(bytes, 'stts')
     expect(stts).toBeGreaterThanOrEqual(0)
-    // stts v0: 8-byte header + 4-byte version/flags + 4-byte entry_count + 4-byte count + 4-byte delta.
-    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint32(stts + 20, 0, false)
+    // The single stts run covers the entire track, collapsing both keyframes to DTS 0.
+    new DataView(bytes.buffer).setUint32(stts + 20, 0, false)
 
-    const preview = await Mp4RangePreview.open(new RecordedSource(bytes), new AbortController().signal)
-    const seg = await preview.segmentAt(0, new AbortController().signal)
-    expect(seg.keyframeSeconds).toBe(0)
-    const samples = await segmentSamples(new Uint8Array(await seg.bytes.arrayBuffer()))
-    expect(samples).toMatchObject([{ is_sync: true, dts: 0, cts: 0, duration: 0 }])
+    await expect(Mp4RangePreview.open(new RecordedSource(bytes), new AbortController().signal))
+      .rejects.toThrow(new VideoPreviewError('MP4 sample timing exceeds the preview limits'))
   })
 
   it('rejects a crafted ctts v1 sample whose negative CTS exceeds the timing limit', async () => {
     // At timescale 10240 Hz, VIDEO_MAXIMUM_SECONDS (86400 s) is 884,736,000 ticks.
     // An int32 offset of -2,000,000,000 puts sample 1 well below -maximumTicks.
-    const bytes = patchCttsV1(fixture('h264-bframes-edit-list.mp4'), { 1: -2_000_000_000 })
+    const bytes = withSignedOffset('h264-bframes-edit-list.mp4', 1, -2_000_000_000)
     await expect(Mp4RangePreview.open(new RecordedSource(bytes), new AbortController().signal))
       .rejects.toThrow(new VideoPreviewError('MP4 sample timing exceeds the preview limits'))
   })
