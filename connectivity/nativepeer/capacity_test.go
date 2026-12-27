@@ -3,23 +3,12 @@ package nativepeer
 import (
 	"context"
 	"errors"
-	"net"
-	"net/netip"
 	"testing"
 
 	"github.com/windshare/windshare/connectivity/socketauthority"
+	"github.com/windshare/windshare/internal/testloopback"
 )
 
-type addressedListener struct {
-	net.Listener
-	address *net.TCPAddr
-}
-
-func (l addressedListener) Addr() net.Addr { return l.address }
-
-// testSocketAuthority binds local ephemeral sockets while reporting requested
-// documentation IPs so unit tests exercise production non-loopback invariants
-// without depending on host NIC configuration.
 func testSocketAuthority(t *testing.T, capacity int) *socketauthority.Authority {
 	t.Helper()
 	authority := socketauthority.New(testSocketConfig(capacity))
@@ -29,31 +18,9 @@ func testSocketAuthority(t *testing.T, capacity int) *socketauthority.Authority 
 
 func testSocketConfig(capacity int) socketauthority.Config {
 	return socketauthority.Config{
-		UDPCapacity: capacity,
-		ListenPacket: func(_, address string) (net.PacketConn, error) {
-			requested, err := netip.ParseAddrPort(address)
-			if err != nil {
-				return nil, err
-			}
-			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-			if err != nil {
-				return nil, err
-			}
-			port := conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
-			return addressedPacket{PacketConn: conn, address: net.UDPAddrFromAddrPort(netip.AddrPortFrom(requested.Addr().Unmap(), port))}, nil
-		},
-		ListenTCP: func(_, address string) (net.Listener, error) {
-			requested, err := netip.ParseAddrPort(address)
-			if err != nil {
-				return nil, err
-			}
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				return nil, err
-			}
-			port := listener.Addr().(*net.TCPAddr).AddrPort().Port()
-			return addressedListener{Listener: listener, address: net.TCPAddrFromAddrPort(netip.AddrPortFrom(requested.Addr().Unmap(), port))}, nil
-		},
+		UDPCapacity:  capacity,
+		ListenPacket: testloopback.ListenPacketAs,
+		ListenTCP:    testloopback.ListenTCPAs,
 	}
 }
 

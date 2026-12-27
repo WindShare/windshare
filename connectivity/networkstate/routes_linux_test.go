@@ -309,6 +309,58 @@ func testNetlinkSplitRouteMessage(family byte, dst string, opts testRouteOpts, a
 	return msg
 }
 
+// LinuxDualStackRoutes lets tests of downstream consumers replay real parser
+// output, including forwarding changes that cannot be reconstructed from Routes().
+func LinuxDualStackRoutes(t *testing.T) (lan, tunnel, sourceOverride State) {
+	t.Helper()
+	const ethernet, vpn = 2, 3
+	active := map[int]net.Interface{ethernet: {Index: ethernet}, vpn: {Index: vpn}}
+	main := testRouteOpts{table: unix.RT_TABLE_MAIN}
+	oif := func(n uint32) []byte { return testNetlinkAttrUint32(unix.RTA_OIF, n) }
+	prio := func(n uint32) []byte { return testNetlinkAttrUint32(unix.RTA_PRIORITY, n) }
+	gw := func(ip string) []byte {
+		return testNetlinkAttrBytes(unix.RTA_GATEWAY, netip.MustParseAddr(ip).AsSlice())
+	}
+	messages := []syscall.NetlinkMessage{
+		testNetlinkRouteMessage(unix.AF_INET, oif(ethernet), prio(100), gw("192.168.1.1")),
+		testNetlinkRouteMessage(unix.AF_INET6, oif(ethernet), prio(100), gw("fe80::1")),
+	}
+	addrs := []Address{
+		{IP: netip.MustParseAddr("192.168.1.10"), InterfaceIndex: ethernet, Class: ClassEthernet},
+		{IP: netip.MustParseAddr("2001:db8:1::10"), InterfaceIndex: ethernet, Class: ClassEthernet},
+		{IP: netip.MustParseAddr("fe80::10%2"), InterfaceIndex: ethernet, Class: ClassEthernet},
+	}
+	read := func() State {
+		t.Helper()
+		state, err := linuxNetworkState(t.Context(), messages, active, addrs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	lan = read()
+	addrs = append(addrs,
+		Address{IP: netip.MustParseAddr("10.8.0.2"), InterfaceIndex: vpn, Class: ClassVPN},
+		Address{IP: netip.MustParseAddr("2001:db8:2::2"), InterfaceIndex: vpn, Class: ClassVPN},
+	)
+	messages = append(messages,
+		testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(vpn)),
+		testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", main, oif(vpn)),
+		testNetlinkSplitRouteMessage(unix.AF_INET6, "::", main, oif(vpn), prio(1024)),
+		testNetlinkSplitRouteMessage(unix.AF_INET6, "8000::", main, oif(vpn), prio(1024)),
+	)
+	tunnel = read()
+
+	// Only traffic from the LAN prefix to the lower half moves. Neither
+	// the candidate defaults nor the set of local addresses changes.
+	prefix := netip.MustParsePrefix("2001:db8:1::/64")
+	lower := testNetlinkSplitRouteMessage(unix.AF_INET6, "::", main, oif(ethernet), gw("fe80::1"),
+		testNetlinkAttrBytes(unix.RTA_SRC, prefix.Addr().AsSlice()))
+	lower.Data[2] = byte(prefix.Bits())
+	messages = append(messages, lower)
+	return lan, tunnel, read()
+}
+
 func TestLinuxSplitDefaultRoutes(t *testing.T) {
 	active := linuxActiveInterfaces([]net.Interface{
 		{Index: 1, Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
@@ -329,24 +381,7 @@ func TestLinuxSplitDefaultRoutes(t *testing.T) {
 	}
 
 	t.Run("complementary IPv4 and IPv6 split defaults alongside physical defaults", func(t *testing.T) {
-		messages := []syscall.NetlinkMessage{
-			testNetlinkRouteMessage(unix.AF_INET, oif(2), prio(100), gw("192.168.1.1")),
-			testNetlinkRouteMessage(unix.AF_INET6, oif(2), prio(100), gw("fe80::1")),
-			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(3)),
-			testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", main, oif(3)),
-			testNetlinkSplitRouteMessage(unix.AF_INET6, "::", main, oif(3), prio(1024)),
-			testNetlinkSplitRouteMessage(unix.AF_INET6, "8000::", main, oif(3), prio(1024)),
-		}
-		addrs := []Address{
-			{IP: netip.MustParseAddr("192.168.1.10"), InterfaceIndex: 2, InterfaceName: "eth0", Class: ClassEthernet},
-			{IP: netip.MustParseAddr("2001:db8:1::10"), InterfaceIndex: 2, InterfaceName: "eth0", Class: ClassEthernet},
-			{IP: netip.MustParseAddr("10.8.0.2"), InterfaceIndex: 3, InterfaceName: "tun0", Class: ClassVPN},
-			{IP: netip.MustParseAddr("2001:db8:2::2"), InterfaceIndex: 3, InterfaceName: "tun0", Class: ClassVPN},
-		}
-		state, err := linuxNetworkState(t.Context(), messages, active, addrs, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		_, state, _ := LinuxDualStackRoutes(t)
 		var obs Observer
 		snap, _ := obs.Observe(state, time.Unix(1000, 0))
 		want := []Route{
@@ -361,7 +396,11 @@ func TestLinuxSplitDefaultRoutes(t *testing.T) {
 		// tun0's global IPv6 must be visible to egressView() now that its /1 pair is recognized.
 		updated := state
 		updated.Addresses = slices.Clone(state.Addresses)
-		updated.Addresses[3].IP = netip.MustParseAddr("2001:db8:2::99")
+		for i, a := range updated.Addresses {
+			if a.Class == ClassVPN && a.IP.Is6() {
+				updated.Addresses[i].IP = netip.MustParseAddr("2001:db8:2::99")
+			}
+		}
 		snap2, changed := obs.Observe(updated, time.Unix(1001, 0))
 		if !changed || snap2.EgressGenerationID() != snap.EgressGenerationID()+1 {
 			t.Fatalf("tun0 global IPv6 change did not advance egress generation: before=%d after=%d changed=%v",
