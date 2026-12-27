@@ -152,7 +152,7 @@ func TestQueuedFirstReceiptRaceUsesLaneProgressWithoutHidingBlockSilence(t *test
 	initial := w.EstimateCompletion(block, now)
 	next := w.TryReserve(block, now)
 	defer next.Close()
-	alternative := RescueCandidate{DeliveryEstimate: DeliveryEstimate{Evidence: DeliveryResponse, Duration: InitialBlockTime}}
+	alternative := RescueCandidate{Evidence: DeliveryResponse, Duration: InitialBlockTime}
 	decide := func() RescueReason { return RescueDecision(next.Progress(now), initial, alternative) }
 
 	now = now.Add(InitialBlockTime)
