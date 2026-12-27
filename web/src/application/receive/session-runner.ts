@@ -143,9 +143,11 @@ export class ReceiveSessionRunner {
         onProgress: progress => this.#observeProgress(progress),
         onPipelineDrained: (jobId, stats) => emitOutputTrace(this.#outputTrace, 'file_pipeline', {
           task_id: session.taskId, transfer_job_id: jobId, transition: 'drained',
-          preparation_limit: stats.preparationLimit, writer_limit: stats.writerLimit,
-          peak_preparing: stats.peakPreparing, peak_writers: stats.peakWriters,
-          preparation_waits: stats.preparationWaits, writer_waits: stats.writerWaits,
+          revision_window: stats.revisionWindow, writer_limit: stats.writerLimit,
+          peak_opening: stats.peakOpening, peak_writers: stats.peakWriters,
+          window_waits: stats.windowWaits, writer_waits: stats.writerWaits,
+          lookahead_opens: stats.lookaheadOpens, capacity_deferrals: stats.capacityDeferrals,
+          source_busy_deferrals: stats.sourceBusyDeferrals, checkpoint_continuations: stats.checkpointContinuations,
         }),
         onUncheckpointedWrite: () => this.#disconnectGuard?.invalidate(),
       })

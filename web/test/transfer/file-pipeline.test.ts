@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SelectionPolicy } from '../../src/catalog/selection'
-import type { RevisionReader } from '../../src/content/session-services'
+import type { ByteRange } from '../../src/content/geometry'
+import { RevisionLeaseExpiredError, type RevisionReader } from '../../src/content/session-services'
 import { RetryableFilePublishError } from '../../src/transfer/fault'
 import { TransferJob } from '../../src/transfer/job'
 import type { TransferOutputSession } from '../../src/transfer/output-port'
@@ -37,15 +38,22 @@ describe('file pipeline', () => {
 
   it('bounds prepared leases and does not fetch or touch the next destination before commit', async () => {
     const share = fixture(17)
-    const write = gate(), commit = gate()
+    const opening = gate(), write = gate(), commit = gate()
+    const open = vi.fn<RevisionReader['open']>(async (...args) => {
+      await opening.promise
+      return share.revisions.open(...args)
+    })
     const openFile = vi.fn(async () => outputFile({
       writeAt: () => write.promise, commit: () => commit.promise,
     }))
     const drained = vi.fn()
     const job = new TransferJob({
-      ...share, output: destination(4, openFile), onPipelineDrained: drained,
+      ...share, revisions: { open }, output: destination(4, openFile), onPipelineDrained: drained,
     })
     const run = job.run()
+    await flush()
+    expect(open).toHaveBeenCalledTimes(4)
+    opening.resolve()
     await flush()
     expect(share.openedFileIds).toHaveLength(8)
     expect(share.readRanges).toHaveLength(4)
@@ -62,12 +70,12 @@ describe('file pipeline', () => {
     expect(await run).toMatchObject({ status: 'completed', completedFiles: 17n, completedBytes: 68n })
     expect(share.releases).toEqual(Array(17).fill(1))
     expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({
-      peakPreparing: 4, peakWriters: 4,
+      revisionWindow: 4, peakOpening: 4, peakWriters: 4,
     }))
     expect(drained.mock.calls[0]![1].writerWaits).toBeGreaterThan(0)
   })
 
-  it('keeps preparation capacity behind multi-block reads but overlaps publication', async () => {
+  it('keeps the revision window behind multi-block reads but overlaps publication', async () => {
     const share = fixture(3, 16)
     const write = gate(), commit = gate()
     const openFile = vi.fn(async () => outputFile({
@@ -127,6 +135,39 @@ describe('file pipeline', () => {
     expect(await run).toMatchObject({ status, failedFiles: 0n })
     expect(openFile).toHaveBeenCalledOnce()
     expect(share.releases).toEqual([1, 1])
+  })
+
+  it('continues a checkpointed stream once before yielding to a queued long file', async () => {
+    const share = fixture(2, 16)
+    let saved: readonly ByteRange[] = []
+    const order: string[] = []
+    const drained = vi.fn()
+    const starts: bigint[] = []
+    const job = new TransferJob({
+      ...share, onPipelineDrained: drained,
+      broker: {
+        readRange: async function* (desc, lease, span, options) {
+          starts.push(span.start)
+          for await (const chunk of share.broker.readRange(desc, lease, span, options)) {
+            yield chunk
+            if (desc.fileId[0] === 10 && starts.length <= 2) throw new RevisionLeaseExpiredError()
+          }
+        },
+      },
+      output: destination(1, async request => {
+        const name = request.path.at(-1)!
+        order.push(name)
+        return outputFile({
+          completedRanges: name === '0' ? saved : [],
+          checkpoint: async ranges => { saved = ranges; return 'saved' },
+        })
+      }),
+    })
+    expect(await job.run()).toMatchObject({ status: 'completed', completedFiles: 2n, completedBytes: 32n })
+    expect(order).toEqual(['0', '0', '1', '0'])
+    expect(starts).toEqual([0n, 4n, 0n, 8n])
+    expect(share.releases).toEqual([1, 1, 1, 1])
+    expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({ checkpointContinuations: 1 }))
   })
 
   it('returns both slots before retrying a discarded publication with a prepared sibling', async () => {

@@ -49,7 +49,54 @@ function leaseOperationError(code: number): RemoteOperationError {
 }
 
 describe('TransferJob recoverable remote budget exhaustion', () => {
-  it('holds preparation capacity during sender backoff and cancels the wait on stop', async () => {
+  it('parks refused lookaheads and retries only as many files as writers become available', async () => {
+    vi.useFakeTimers()
+    const first = gate(), rest = gate()
+    try {
+      const fixture = makeShareFixture([10, 11, 12, 13, 14, 15].map(seed => ({
+        seed, name: String(seed), bytes: new Uint8Array(seed < 12 ? 4 : 16),
+      })))
+      let live = 0
+      let refusals = 0
+      const open: RevisionReader['open'] = async (fileId, signal) => {
+        if (live === 4) {
+          refusals += 1
+          throw capacityBusyError(250)
+        }
+        live += 1
+        const revision = await fixture.revisions.open(fileId, signal)
+        return { ...revision, release: async () => { live -= 1; await revision.release() } }
+      }
+      const drained = vi.fn()
+      const job = new TransferJob({
+        ...fixture, selection, revisions: { open }, onPipelineDrained: drained,
+        output: {
+          sessionId: 'full', capabilities: { maxConcurrentFiles: 4, resumable: true, partialOutput: true },
+          openFile: async request => outputFile({ writeAt: () => request.path.at(-1) === '10' ? first.promise : rest.promise }),
+        },
+      })
+      const run = job.run()
+      await vi.advanceTimersByTimeAsync(65_000)
+      expect(refusals).toBe(2)
+      expect(live).toBe(4)
+      expect(job.progress()).toMatchObject({ capacityWaitVisible: false, capacityWaitAttempts: 0 })
+      first.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fixture.openedFileIds).toHaveLength(5)
+      expect(refusals).toBe(2)
+      rest.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(await run).toMatchObject({ status: 'completed', completedFiles: 6n })
+      expect(live).toBe(0)
+      expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({ capacityDeferrals: 2 }))
+    } finally {
+      first.resolve()
+      rest.resolve()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['deferred', 'backoff'] as const)('cancels a refused lookahead during %s', async stage => {
     vi.useFakeTimers()
     const write = gate()
     try {
@@ -69,11 +116,20 @@ describe('TransferJob recoverable remote budget exhaustion', () => {
       })
       const run = job.run()
       await vi.advanceTimersByTimeAsync(1_000)
-      expect(job.progress().capacityWaitingFiles).toBe(1)
+      expect(job.progress().capacityWaitingFiles).toBe(0)
+      if (stage === 'backoff') {
+        write.resolve()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(job.progress()).toMatchObject({
+          capacityWaitingFiles: 1, capacityWaitVisible: true, capacityAccumulatedWaitMilliseconds: 29_000,
+        })
+      }
       expect(open).toHaveBeenCalledTimes(2)
       job.stop()
       write.resolve()
-      expect(await run).toMatchObject({ status: 'stopped', failedFiles: 0n })
+      expect(await run).toMatchObject(stage === 'backoff'
+        ? { status: 'partial', partialReason: 'stopped', completedFiles: 1n, failedFiles: 0n }
+        : { status: 'stopped', completedFiles: 0n, failedFiles: 0n })
       expect(job.progress().capacityWaitingFiles).toBe(0)
       expect(open).toHaveBeenCalledTimes(2)
     } finally {

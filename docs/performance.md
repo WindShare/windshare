@@ -204,9 +204,11 @@ upgrades (`pnpm --dir web run test:browser:interop --project chrome --headed` se
 
 ## Browser folder saving
 
-Folder and browser-workspace downloads can prepare up to four revisions alongside four writers.
-Single-block files yield preparation capacity on writer admission, streams after their last read.
-Only writers fetch content. The browser's `file_pipeline` trace summarizes peak occupancy and waits.
+Folder and browser-workspace downloads use four writers and a four-file revision window.
+Single-block files leave the window on writer admission, streams after lease handoff.
+Only writers fetch content. A checkpointed stream can keep its place for one retry.
+Speculative opens rejected for capacity or a source lock wait for writer demand.
+The `file_pipeline` trace reports concurrent opens, writers, waits and deferrals.
 Direct folder saving uses per-task Web Locks and IndexedDB checkpoints.
 Compare runs across the same completion boundary: handing a
 ZIP or browser-workspace file to the browser download manager is not equivalent to a folder

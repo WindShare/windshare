@@ -14,7 +14,7 @@ import { encodeBase64Url } from '../../src/crypto/bytes'
 import { createReceivedProtocolError } from '../../src/session/diagnostics'
 import { createProtocolOperationIdentity, createProtocolSessionIdentity } from '../../src/session/identities'
 import { TransferJob } from '../../src/transfer/job'
-import { id, makeDirectoryTreeFixture, makeShareFixture, outputFile } from './share-fixture'
+import { gate, id, makeDirectoryTreeFixture, makeShareFixture, outputFile } from './share-fixture'
 
 const SOURCE_FAILURE_SAMPLE_LIMIT = 20
 const FILE_PAYLOAD = new Uint8Array([1, 2, 3, 4])
@@ -231,6 +231,38 @@ describe('TransferJob source revision failure summary', () => {
     expect(result.contentWarning?.selectedFileCount).toBe(BigInt(totalUnavailable))
     expect(result.contentWarning?.completedFileCount).toBe(0n)
     expect(result.contentWarning?.missingFiles).toHaveLength(SOURCE_FAILURE_SAMPLE_LIMIT)
+  })
+
+  it.each([true, false])('confirms a busy lookahead once at writer demand (released=%s)', async released => {
+    const fixture = makeShareFixture([20, 21].map(seed => ({ seed, name: String(seed), bytes: FILE_PAYLOAD })))
+    const firstProbe = gate()
+    let committed = false
+    const probes: boolean[] = []
+    const result = await new TransferJob({
+      ...fixture, selection,
+      revisions: {
+        open: async fileId => {
+          if (fileId[0] === 21) {
+            probes.push(committed)
+            firstProbe.resolve()
+            if (!committed || !released) throw remoteRevisionError(REVISION_CODE_BUSY)
+          }
+          return fixture.revisions.open(fileId)
+        },
+      },
+      output: {
+        sessionId: 'source-lock',
+        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+        openFile: async () => outputFile({ commit: async () => {
+          await firstProbe.promise
+          committed = true
+        } }),
+      },
+    }).run()
+    expect(probes).toEqual([false, true])
+    expect(result).toMatchObject(released
+      ? { status: 'completed', completedFiles: 2n, failedFiles: 0n }
+      : { status: 'partial', completedFiles: 1n, failedFiles: 1n })
   })
 
   it('isolates source-busy files while completing healthy siblings', async () => {

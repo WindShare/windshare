@@ -30,6 +30,7 @@ import {
 import type { CompletedOutputFile, TransferOutputFile, TransferOutputSession } from './output-port'
 import type { ReceivePauseReason } from './state'
 
+const MIN_CAPACITY_RETRY_MS = 100
 const MAX_CAPACITY_WAIT_MS = 60_000
 const MAX_LEASE_RETRIES = 3
 // Allow one reopen readmission without newly written bytes (e.g. a reconnect
@@ -90,7 +91,7 @@ interface FileTransferAttemptState {
 
 type AttemptResult =
   | SingleFileTransferOutcome
-  | Readonly<{ kind: 'retry'; next: FileTransferAttemptState }>
+  | Readonly<{ kind: 'retry'; from: 'checkpoint' | 'restart'; next: FileTransferAttemptState }>
 
 /**
  * Downloads missing byte ranges of one file in parallel, flushing physical writes
@@ -106,18 +107,21 @@ export async function transferSingleFile(
     stalledReopens: 0,
     retriedPublication: false,
   }
-  for (;;) {
-    const preflight = ctx.getExit()
-    if (preflight !== undefined) return preflight
-    if (ctx.signal.aborted) return { kind: 'failed', error: ctx.signal.reason }
+  const admission = ctx.pipeline.forFile()
+  try {
+    for (;;) {
+      const preflight = ctx.getExit()
+      if (preflight !== undefined) return preflight
+      if (ctx.signal.aborted) return { kind: 'failed', error: ctx.signal.reason }
 
-    const attempt = await attemptSingleFileTransfer(ctx, file, state)
-    if (attempt.kind === 'retry') {
+      const attempt = await attemptSingleFileTransfer(ctx, file, state, admission)
+      if (attempt.kind !== 'retry') return attempt
       ctx.trackWrite?.(undefined)
+      admission.retry(attempt.from)
       state = attempt.next
-      continue
     }
-    return attempt
+  } finally {
+    admission.releaseWindow()
   }
 }
 
@@ -125,15 +129,15 @@ async function attemptSingleFileTransfer(
   ctx: FileTransferContext,
   file: DiscoveredFile,
   state: FileTransferAttemptState,
+  admission: FileAdmission,
 ): Promise<AttemptResult> {
   let opened: OpenedRevision | undefined
   let writer: TransferOutputFile | undefined
   let initialBytes = 0n
   let active: ActiveFileWrite | undefined
   let release: Promise<void> | undefined
-  let admission: FileAdmission | undefined
   try {
-    admission = await ctx.pipeline.prepare()
+    await admission.prepare()
     ctx.signal.throwIfAborted()
     const completed = await checkAlreadyCompleted(ctx, file, state.attemptIndex)
     if (completed !== undefined) {
@@ -141,7 +145,7 @@ async function attemptSingleFileTransfer(
       return { kind: 'completed', size: completed.size }
     }
 
-    opened = await openRevisionWithBackoff(ctx, file.entry.id)
+    opened = await openRevisionWithBackoff(ctx, file.entry.id, admission)
     verifyReadmittedRevision(state.readmission, opened.descriptor)
 
     const desc = opened.descriptor
@@ -158,7 +162,7 @@ async function attemptSingleFileTransfer(
     if (state.attemptIndex === 0 && initialBytes > 0n) ctx.onInitialCoverage?.(initialBytes)
 
     await streamMissingRanges(ctx, opened, active)
-    release = releaseLease(opened, admission)
+    release = releaseLease(opened).then(() => admission.releaseWindow())
     ctx.onUncheckpointedWrite?.()
     try {
       await active.commit()
@@ -173,8 +177,8 @@ async function attemptSingleFileTransfer(
   } finally {
     active?.unlinkCancellation()
     // A shared read can delay lease retirement after the writer is settled.
-    admission?.finishOutput()
-    await (release ?? releaseLease(opened, admission))
+    admission.finishOutput()
+    await (release ?? releaseLease(opened))
   }
 }
 
@@ -196,6 +200,7 @@ function retryDiscardedPublication(
   }
   return {
     kind: 'retry',
+    from: 'restart',
     next: {
       ...state,
       attemptIndex: state.attemptIndex + 1,
@@ -205,9 +210,8 @@ function retryDiscardedPublication(
   }
 }
 
-async function releaseLease(opened: OpenedRevision | undefined, admission: FileAdmission | undefined): Promise<void> {
+async function releaseLease(opened: OpenedRevision | undefined): Promise<void> {
   try { await opened?.release() } catch { /* Received bytes can be committed independently of the sender. */ }
-  admission?.finishPreparation()
 }
 
 function checkAlreadyCompleted(
@@ -308,24 +312,52 @@ async function streamMissingRanges(
 async function openRevisionWithBackoff(
   ctx: FileTransferContext,
   fileId: Uint8Array,
+  admission: FileAdmission,
 ): Promise<OpenedRevision> {
   let waitedMs = 0
+  let retriedBusySource = false
   for (;;) {
     ctx.signal.throwIfAborted()
+    const ahead = admission.isLookahead
     try {
-      return await ctx.revisions.open(fileId, ctx.signal)
+      return await admission.open(ctx.revisions, fileId, ctx.signal)
     } catch (error) {
-      if (!(error instanceof RevisionCapacityBusyError)) throw error
-      const delayMs = Math.min(Math.max(100, error.retryAfterMilliseconds), MAX_CAPACITY_WAIT_MS - waitedMs)
-      if (delayMs <= 0) throw error
-      ctx.onCapacityWait?.(1, delayMs, 1)
-      try {
-        await sleepAbortable(delayMs, ctx.signal)
-      } finally {
-        ctx.onCapacityWait?.(-1, 0, 0)
+      // A lock observed ahead of demand may have cleared by the time this
+      // file could actually be written. Never poll a persistently busy source.
+      if (ahead && !retriedBusySource && isSourceBusyError(error)) {
+        retriedBusySource = true
+        await admission.deferUntilNeeded('source-busy')
+        continue
       }
-      waitedMs += delayMs
+      if (!(error instanceof RevisionCapacityBusyError)) throw error
+      waitedMs += await waitForSenderCapacity(ctx, admission, error, MAX_CAPACITY_WAIT_MS - waitedMs)
     }
+  }
+}
+
+async function waitForSenderCapacity(
+  ctx: FileTransferContext,
+  admission: FileAdmission,
+  error: RevisionCapacityBusyError,
+  budgetMs: number,
+): Promise<number> {
+  let remaining = Math.max(MIN_CAPACITY_RETRY_MS, error.retryAfterMilliseconds)
+  // Time spent behind other files satisfies Retry-After, but does not
+  // represent a sender stall or consume the user's interruption budget.
+  if (admission.isLookahead) {
+    const start = performance.now()
+    await admission.deferUntilNeeded('capacity')
+    remaining -= Math.floor(performance.now() - start)
+    if (remaining <= 0) return 0
+  }
+  if (budgetMs <= 0) throw error
+  const delayMs = Math.min(remaining, budgetMs)
+  ctx.onCapacityWait?.(1, delayMs, 1)
+  try {
+    await sleepAbortable(delayMs, ctx.signal)
+    return delayMs
+  } finally {
+    ctx.onCapacityWait?.(-1, 0, 0)
   }
 }
 
@@ -353,7 +385,7 @@ async function handleFileError(
   if (next !== undefined) {
     try {
       await active?.checkpointForRetry()
-      return { kind: 'retry', next }
+      return { kind: 'retry', from: active?.hasProgress ? 'checkpoint' : 'restart', next }
     } catch (cause) {
       return abortFile(ctx, writer, cause, outputFailureOutcome(ctx, cause))
     }
