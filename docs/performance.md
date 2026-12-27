@@ -215,8 +215,9 @@ files and still finds a lock, it yields to them before one final check.
 Start one file ahead and grow on successful probes. A capacity refusal suspends
 prefetch, including during commit. Only refusals at writer demand reduce ordinary
 parallelism. When all remaining work needs sender capacity, retries share one
-backed-off probe and a 60-second budget including probe latency. A usable lease
-suspends the clock. New bytes or a file commit reset the budget. On timeout,
+backed-off probe and a 60-second budget including probe latency. Local backoff
+can shorten once to fit a final round trip, respecting the sender's retry delay.
+A usable lease suspends the clock. New bytes or a file commit reset the budget. On timeout,
 resumable downloads pause and Portable fails. The `file_pipeline` trace reports
 concurrency, capacity wait time, probes and timeouts.
 Direct folder saving uses per-task Web Locks and IndexedDB checkpoints.

@@ -392,7 +392,13 @@ describe('task-wide sender capacity stalls', () => {
   })
 
   it('shares one deadline and one backed-off probe across parallel refusals, including response latency', async () => {
-    const open = vi.fn(async () => { await delay(10); throw capacityBusyError(250) })
+    const lateProbes: number[] = []
+    const open = vi.fn(async () => {
+      if (Date.now() >= 59_000) lateProbes.push(Date.now())
+      await delay(10)
+      // A shorter cooldown on the last refusal must not start another round.
+      throw capacityBusyError(lateProbes.length === 0 ? 250 : 100)
+    })
     const drained = vi.fn()
     const visibility: boolean[] = []
     const job = new TransferJob({
@@ -414,9 +420,42 @@ describe('task-wide sender capacity stalls', () => {
     expect(await run).toMatchObject({ status: 'paused', pauseReason: 'interrupted', failedFiles: 0n })
     expect(visibility).toEqual([false, true, false])
     expect(open.mock.calls.length).toBeLessThan(40)
+    expect(lateProbes).toHaveLength(1)
     expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({
       capacityAccumulatedWaitMilliseconds: 60_000, capacityTimeouts: 1, capacityWaitAttempts: open.mock.calls.length - 4,
     }))
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([
+    { mode: 'folder', latency: 10, output: capabilities, members: files },
+    { mode: 'folder', latency: 400, output: capabilities, members: files },
+    { mode: 'Portable', latency: 10, members: files.slice(0, 2),
+      output: { maxConcurrentFiles: 1, resumable: false, partialOutput: false } },
+  ])('detects late recovery in $mode with a $latency ms response', async ({ output, members, latency }) => {
+    const source = makeShareFixture(members)
+    const recoveredAt = 59_000
+    const job = new TransferJob({
+      ...source, selection,
+      revisions: { open: async (id, signal) => {
+        // Portable has already streamed a member that cannot be resumed on timeout.
+        if (!output.resumable && id[0] === members[0]!.seed) return source.revisions.open(id, signal)
+        const available = Date.now() >= recoveredAt
+        await delay(latency)
+        if (!available) throw capacityBusyError(250)
+        return source.revisions.open(id, signal)
+      } },
+      output: { sessionId: 'late-recovery', capabilities: output, openFile: async () => outputFile({}) },
+    })
+    const run = job.run()
+    const completedBefore = output.resumable ? 0 : 1
+    await vi.advanceTimersByTimeAsync(recoveredAt)
+    expect(job.progress()).toMatchObject({ capacityWaitVisible: true, completedFiles: completedBefore })
+    // The first refusal starts the budget. Later files can incur separate waits.
+    await vi.advanceTimersByTimeAsync(latency + 60_000 - recoveredAt)
+    expect(job.progress().completedFiles).toBeGreaterThan(completedBefore)
+    await vi.runAllTimersAsync()
+    expect(await run).toMatchObject({ status: 'completed', completedFiles: BigInt(members.length) })
     expect(vi.getTimerCount()).toBe(0)
   })
 

@@ -242,7 +242,7 @@ export class RevisionQueue {
 
   async #open(fileId: Uint8Array, permit: OpenPermit): Promise<OpenedRevision> {
     const { signal } = this.#lifetime
-    if (permit.probe) this.capacity.recordProbe()
+    if (permit.probe) this.capacity.recordProbe(performance.now())
     signal.throwIfAborted()
     this.#opening += 1
     this.stats.peakOpening = Math.max(this.stats.peakOpening, this.#opening)
@@ -295,7 +295,8 @@ export class RevisionQueue {
     const nextLimit = permit.kind === 'lookahead' ? this.#writers : Math.max(1, Math.floor(demand / 2))
     const backoff = now < probeAfter ? backoffMs : Math.min(MAX_PROBE_BACKOFF_MS, backoffMs * 2)
     const wait = Math.max(delay, backoff)
-    this.#window = { limit: Math.min(limit, nextLimit), probeAfter: Math.max(probeAfter, now + wait), backoffMs: wait }
+    const nextProbe = this.capacity.scheduleProbe(now, delay, wait)
+    this.#window = { limit: Math.min(limit, nextLimit), probeAfter: Math.max(probeAfter, nextProbe), backoffMs: wait }
   }
 
   #expandWindow(permit: OpenPermit): void {

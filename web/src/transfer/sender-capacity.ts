@@ -1,10 +1,17 @@
 const MAX_CAPACITY_WAIT_MS = 60_000
 
+interface CapacityStall {
+  readonly since: number
+  files: number
+  probes: number
+  probe?: { kind: 'regular'; startedAt: number } | { kind: 'final' }
+}
+
 /** One budget per transfer. A usable reservation suspends charging while the
  * network or output owns the work. Only new content or a commit earns a reset. */
 export class SenderCapacityWait {
   readonly #notify: () => void
-  #active: { since: number; files: number; probes: number } | undefined
+  #active: CapacityStall | undefined
   #spentMs = 0
   #totalMs = 0
   #pastProbes = 0
@@ -41,10 +48,26 @@ export class SenderCapacityWait {
     this.#spentMs = 0
   }
 
-  recordProbe(): void {
+  recordProbe(now: number): void {
     if (!this.#active) return
     this.#active.probes += 1
+    if (this.#active.probe?.kind !== 'final') this.#active.probe = { kind: 'regular', startedAt: now }
     this.#notify()
+  }
+
+  scheduleProbe(now: number, retryAfterMs: number, backoffMs: number): number {
+    const regular = now + backoffMs
+    const stall = this.#active
+    if (!stall?.probe) return regular
+    if (stall.probe.kind === 'final') return Math.max(regular, this.deadline)
+
+    // Only local backoff can be shortened. Budget the last observed round trip
+    // plus a retry interval for jitter, without crossing the sender's cooldown.
+    const replyMs = now - stall.probe.startedAt
+    const latest = this.deadline - replyMs
+    if (regular < latest || now + retryAfterMs >= latest) return regular
+    stall.probe = { kind: 'final' }
+    return Math.max(now + retryAfterMs, latest - retryAfterMs)
   }
 
   get progress() {
