@@ -1,4 +1,4 @@
-import type { ISOFile, Movie, MP4BoxBuffer, Sample, Track } from 'mp4box'
+import type { Entry as EditEntry, ISOFile, Movie, MP4BoxBuffer, Sample, Track } from 'mp4box'
 
 import { bigintToSafeNumber, byteRange, type ByteRange } from '../content/geometry'
 import { initializeKeyframeFragment } from './mp4box-fragment'
@@ -61,6 +61,21 @@ interface PresentedKeyframe {
   readonly ticks: number
 }
 
+// Keep the edit boundaries in movie time until all contiguous media is joined.
+interface MediaInterval {
+  readonly mediaStartTicks: number
+  readonly startMovieTicks: number
+  endMovieTicks: number
+}
+
+// All three coordinates use track ticks. The source cut is independent of
+// the delay before the clip appears on the presentation timeline.
+interface PresentationWindow {
+  readonly mediaStartTicks: number
+  readonly mediaEndExclusiveTicks: number
+  readonly presentationStartTicks: number
+}
+
 interface ParsedMetadata {
   readonly metadata: Mp4Metadata
   readonly trackId: number
@@ -116,8 +131,7 @@ export class Mp4RangePreview {
     const info = requireMovie(file)
     const track = requireTrack(info, this.#trackId)
     const keyframe = this.#keyframeAt(seconds)
-    const sample = file.getTrackSamplesInfo(track.id)[keyframe.index]
-    requireSample(sample, this.#source.exactSize)
+    const sample = requireSample(file.getTrackSamplesInfo(track.id), keyframe.index, this.#source.exactSize)
     const initialization = initializeKeyframeFragment(file, track.id, keyframe.index)
     if (initialization === undefined || initialization.byteLength > VIDEO_METADATA_BYTES) {
       throw new VideoPreviewError('MP4 initialization segment exceeds the preview limit')
@@ -201,19 +215,19 @@ async function parseMetadata(
   const file = await metadataFile(parts)
   const info = requireMovie(file)
   const track = requireVideoTrack(info)
-  const samples = file.getTrackSamplesInfo(track.id)
-  validateTrack(track, samples, source.exactSize)
-  const durationSeconds = track.movie_duration / track.movie_timescale
+  validateTrack(track)
+  const clip = presentationWindow(track)
+  const keyframes = indexKeyframes(file.getTrackSamplesInfo(track.id), source.exactSize, clip)
   return Object.freeze({
     trackId: track.id,
     timescale: track.timescale,
-    keyframes: presentedKeyframes(track, samples, durationSeconds),
+    keyframes,
     parts: Object.freeze(parts.map((part) => Object.freeze({
       start: part.start,
       data: part.data.slice(),
     }))),
     metadata: Object.freeze({
-      durationSeconds,
+      durationSeconds: track.movie_duration / track.movie_timescale,
       width: track.video!.width,
       height: track.video!.height,
       codec: track.codec,
@@ -311,12 +325,14 @@ function requireTrack(info: Movie, trackId: number): Track {
   return track
 }
 
-function validateTrack(track: Track, samples: readonly Sample[], exactSize: bigint): void {
+function validateTrack(track: Track): void {
   const width = track.video?.width ?? 0
   const height = track.video?.height ?? 0
-  const duration = track.movie_duration / track.movie_timescale
-  if (!SUPPORTED_VIDEO_CODEC.test(track.codec) || !Number.isFinite(duration) ||
-      duration <= 0 || duration > VIDEO_MAXIMUM_SECONDS) {
+  if (!SUPPORTED_VIDEO_CODEC.test(track.codec) ||
+      !Number.isSafeInteger(track.movie_duration) || track.movie_duration <= 0 ||
+      !Number.isSafeInteger(track.movie_timescale) || track.movie_timescale <= 0 ||
+      !Number.isSafeInteger(track.timescale) || track.timescale <= 0 ||
+      track.movie_duration > VIDEO_MAXIMUM_SECONDS * track.movie_timescale) {
     throw new VideoPreviewError('MP4 codec or duration is outside the preview policy')
   }
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0 ||
@@ -324,80 +340,130 @@ function validateTrack(track: Track, samples: readonly Sample[], exactSize: bigi
       BigInt(width) * BigInt(height) * 4n > BigInt(VIDEO_DECODED_BYTES)) {
     throw new VideoPreviewError('Video dimensions exceed the decoded-frame limit')
   }
+}
+
+function requireMediaEdit(edit: EditEntry, track: Track, index: number): void {
+  if (edit.media_rate_integer !== 1 || edit.media_rate_fraction !== 0) {
+    throw new VideoPreviewError('MP4 preview requires normal-speed media edits', { cause: { index, edit } })
+  }
+  if (!Number.isSafeInteger(edit.media_time) || edit.media_time < 0 ||
+      edit.media_time > VIDEO_MAXIMUM_SECONDS * track.timescale || edit.segment_duration === 0) {
+    throw new VideoPreviewError('MP4 media edit timing exceeds the preview limits', { cause: { index, edit } })
+  }
+}
+
+function continuousMediaInterval(track: Track): MediaInterval {
+  const edits = track.edits ?? []
+  if (edits.length === 0) return { mediaStartTicks: 0, startMovieTicks: 0, endMovieTicks: track.movie_duration }
+
+  let interval: MediaInterval | undefined
+  let movieTicks = 0
+  for (const [index, edit] of edits.entries()) {
+    const startMovieTicks = movieTicks
+    movieTicks += edit.segment_duration
+    if (!Number.isSafeInteger(movieTicks) || edit.segment_duration < 0) {
+      throw new VideoPreviewError('MP4 edit list timing exceeds the preview limits', {
+        cause: { index, startMovieTicks, duration: edit.segment_duration },
+      })
+    }
+    if (edit.media_time === EMPTY_EDIT_MEDIA_TIME) continue
+    requireMediaEdit(edit, track, index)
+    if (interval === undefined) {
+      interval = { mediaStartTicks: edit.media_time, startMovieTicks, endMovieTicks: movieTicks }
+      continue
+    }
+
+    // Both clocks must join exactly. Rounding each edit to a track tick could
+    // hide a small source jump or overlap and expose a frame across the cut.
+    if (startMovieTicks !== interval.endMovieTicks ||
+        BigInt(edit.media_time - interval.mediaStartTicks) * BigInt(track.movie_timescale) !==
+        BigInt(startMovieTicks - interval.startMovieTicks) * BigInt(track.timescale)) {
+      throw new VideoPreviewError('MP4 preview requires a continuous media interval', {
+        cause: { index, edit, startMovieTicks, interval },
+      })
+    }
+    interval.endMovieTicks = movieTicks
+  }
+  if (interval === undefined) {
+    throw new VideoPreviewError('MP4 edit list contains no media', { cause: { editCount: edits.length } })
+  }
+  return interval
+}
+
+function presentationWindow(track: Track): PresentationWindow {
+  const { mediaStartTicks, startMovieTicks, endMovieTicks } = continuousMediaInterval(track)
+  const visibleEndMovieTicks = Math.min(endMovieTicks, track.movie_duration)
+  if (startMovieTicks >= visibleEndMovieTicks) {
+    throw new VideoPreviewError('MP4 media starts outside the track duration', {
+      cause: { startMovieTicks, movieDuration: track.movie_duration },
+    })
+  }
+
+  // Chromium rounds the combined delay to the nearest track tick. For an
+  // exclusive end, ceil preserves every integer CTS strictly before the cut.
+  // The products can exceed Number precision even for a bounded clip.
+  const trackScale = BigInt(track.timescale)
+  const movieScale = BigInt(track.movie_timescale)
+  const ceilTrackTicks = (movieTicks: number) =>
+    Number((BigInt(movieTicks) * trackScale + movieScale - 1n) / movieScale)
+  const presentationStartTicks = Number((BigInt(startMovieTicks) * trackScale + movieScale / 2n) / movieScale)
+  // Rounding the delay can move a frame across either cut. A trailing gap
+  // extends the seek range but must never extend the visible media interval.
+  const sourceSpan = ceilTrackTicks(visibleEndMovieTicks - startMovieTicks)
+  const presentationSpan = ceilTrackTicks(visibleEndMovieTicks) - presentationStartTicks
+  return {
+    mediaStartTicks,
+    mediaEndExclusiveTicks: mediaStartTicks + Math.min(sourceSpan, presentationSpan),
+    presentationStartTicks,
+  }
+}
+
+function indexKeyframes(
+  samples: readonly Sample[],
+  exactSize: bigint,
+  clip: PresentationWindow,
+): readonly PresentedKeyframe[] {
   if (samples.length === 0 || samples.length > VIDEO_MAXIMUM_SAMPLES) {
     throw new VideoPreviewError('MP4 sample count exceeds the preview limit')
   }
-  for (const sample of samples) requireSample(sample, exactSize)
-}
-
-// Encoders that reorder frames (H.264/HEVC B-frames) start composition after
-// zero and record that delay in an edit list. Presentation time is composition
-// time minus the first edit's media start, plus any leading empty edits. All in
-// track-timescale ticks: Chromium presents empty edits in whole track ticks.
-function presentationOffsetTicks(track: Track): number {
-  let emptyMovieTicks = 0
-  for (const edit of track.edits ?? []) {
-    if (edit.media_time === EMPTY_EDIT_MEDIA_TIME) {
-      emptyMovieTicks += edit.segment_duration
-      continue
-    }
-    return requireOffset(edit.media_time - emptyTicks(track, emptyMovieTicks), track)
-  }
-  return requireOffset(-emptyTicks(track, emptyMovieTicks), track)
-}
-
-function emptyTicks(track: Track, movieTicks: number): number {
-  return Math.round(movieTicks * track.timescale / track.movie_timescale)
-}
-
-// Only frames inside the clip can represent it. A hidden pre-roll keyframe is
-// a decoding dependency, not a preview of the edited content.
-function presentedKeyframes(
-  track: Track,
-  samples: readonly Sample[],
-  durationSeconds: number,
-): readonly PresentedKeyframe[] {
-  const offsetTicks = presentationOffsetTicks(track)
   const keyframes: PresentedKeyframe[] = []
-  for (const [index, sample] of samples.entries()) {
-    if (!sample.is_sync) continue
-    const ticks = sample.cts - offsetTicks
-    if (ticks >= 0 && ticks / track.timescale <= durationSeconds) {
-      keyframes.push(Object.freeze({ index, ticks }))
-    }
+  for (let index = 0; index < samples.length; index++) {
+    const sample = requireSample(samples, index, exactSize)
+    if (!sample.is_sync || sample.cts < clip.mediaStartTicks || sample.cts >= clip.mediaEndExclusiveTicks) continue
+    const ticks = sample.cts - clip.mediaStartTicks + clip.presentationStartTicks
+    keyframes.push(Object.freeze({ index, ticks }))
   }
   if (keyframes.length === 0) {
     throw new VideoPreviewError('MP4 has no keyframe on its presentation timeline', {
-      cause: { offsetTicks, timescale: track.timescale, durationSeconds },
+      cause: { ...clip, timescale: samples[0]!.timescale },
     })
   }
   keyframes.sort((left, right) => left.ticks - right.ticks)
   return Object.freeze(keyframes)
 }
 
-function requireOffset(ticks: number, track: Track): number {
-  if (!Number.isSafeInteger(ticks) || Math.abs(ticks / track.timescale) > VIDEO_MAXIMUM_SECONDS) {
-    throw new VideoPreviewError('MP4 edit list timing exceeds the preview limits', {
-      cause: { offsetTicks: ticks, timescale: track.timescale, edits: track.edits },
-    })
-  }
-  return ticks
-}
-
-function requireSample(sample: Sample | undefined, exactSize: bigint): asserts sample is Sample {
+function requireSample(samples: readonly Sample[], index: number, exactSize: bigint): Sample {
+  const sample = samples[index]
   if (sample === undefined || !Number.isSafeInteger(sample.offset) || !Number.isSafeInteger(sample.size) ||
       sample.offset < 0 || sample.size <= 0 || sample.size > VIDEO_SAMPLE_BYTES ||
       BigInt(sample.offset) + BigInt(sample.size) > exactSize ||
-      !Number.isSafeInteger(sample.cts) || sample.cts < 0 ||
+      !Number.isSafeInteger(sample.cts) ||
       !Number.isSafeInteger(sample.dts) || sample.dts < 0 ||
-      !Number.isSafeInteger(sample.duration) || sample.duration <= 0 ||
+      !Number.isSafeInteger(sample.duration) || sample.duration < 0 ||
       !Number.isSafeInteger(sample.timescale) || sample.timescale <= 0) {
     throw new VideoPreviewError('MP4 sample geometry exceeds the preview limits')
   }
-  const sampleEnd = BigInt(sample.cts) + BigInt(sample.duration)
-  if (sampleEnd > BigInt(VIDEO_MAXIMUM_SECONDS) * BigInt(sample.timescale)) {
-    throw new VideoPreviewError('MP4 sample timing exceeds the preview limits')
+  // Signed ctts v1 offsets can put leading frames before zero. Only the
+  // final sample can have zero duration: earlier deltas must advance DTS.
+  const maximumTicks = BigInt(VIDEO_MAXIMUM_SECONDS) * BigInt(sample.timescale)
+  const cts = BigInt(sample.cts)
+  if ((sample.duration === 0 && index !== samples.length - 1) ||
+      cts < -maximumTicks || cts + BigInt(sample.duration) > maximumTicks) {
+    throw new VideoPreviewError('MP4 sample timing exceeds the preview limits', {
+      cause: { index, sampleCount: samples.length, cts: sample.cts, duration: sample.duration, timescale: sample.timescale },
+    })
   }
+  return sample
 }
 
 function nextSegment(
