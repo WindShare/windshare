@@ -149,7 +149,7 @@ func TestCreationHoldCapacityIsolatedByRoute(t *testing.T) {
 			for i := 1; i <= tc.held; i++ {
 				endpoint := source
 				endpoint.Local = netip.AddrPortFrom(source.Local.Addr(), source.Local.Port()+uint16(i))
-				a.holds.put(holdKey{resourceKey: resourceKey{endpoint: endpoint}}, RouterGroup{router}, creationHold{expires: now.Add(DefaultLeaseTTL)})
+				a.holds.put(holdKey{endpoint: endpoint}, RouterGroup{router}, creationHold{expires: now.Add(DefaultLeaseTTL)})
 			}
 			d := testDemand(now)
 			d.Endpoint.Egress = tc.egress
@@ -256,7 +256,7 @@ func TestDeferredGroupsResumeOnSeparateExpirations(t *testing.T) {
 	}
 	a.Reconcile(t.Context(), nil)
 	now = now.Add(DefaultHeadStart)
-	key := holdKey{resourceKey: resourceKey{endpoint: d.Endpoint, scope: d.Scope}}
+	key := holdKey{endpoint: d.Endpoint, scope: d.Scope}
 	a.holds.put(key, RouterGroup{first}, creationHold{expires: now.Add(time.Second)})
 	a.holds.put(key, RouterGroup{second}, creationHold{expires: now.Add(2 * time.Second)})
 	step := func(want ...netip.Addr) {
