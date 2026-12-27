@@ -131,7 +131,7 @@ func normalize(state State, now time.Time) State {
 	result.Routes = normalizeRoutes(state.Routes, result.Addresses, cover)
 	result.uplinks = state.uplinks
 	if state.table != nil {
-		result.uplinks = state.table.additionalUplinks(result.Addresses, result.Routes)
+		result.uplinks = state.table.additionalUplinks(result.Addresses)
 	}
 	return result
 }
@@ -167,11 +167,24 @@ func (a State) sameAttachments(b State) bool {
 // SameNetwork compares outbound forwarding, including the scope of a
 // default even when its position in the ordered list hasn't changed.
 func (a State) SameNetwork(b State) bool {
-	return a.sameAddresses(b) && a.sameGatewayGrants(b) && a.sameForwardingPaths(b) && slices.Equal(a.scopedDefaults(), b.scopedDefaults()) &&
-		slices.EqualFunc(a.uplinks, b.uplinks, func(x, y Route) bool {
-			x.Metric, y.Metric = 0, 0
-			return x == y
-		})
+	return a.sameAddresses(b) && a.sameGatewayGrants(b) && a.sameForwardingPaths(b) &&
+		slices.Equal(a.scopedDefaults(), b.scopedDefaults()) && slices.Equal(a.additionalCoverage(), b.additionalCoverage())
+}
+
+// Where a main-table default already covers the source, a cheaper combination
+// of halves changes only ICE rank. Elsewhere the uplink itself proves coverage.
+func (s State) additionalCoverage() []Route {
+	var coverage []Route
+	for _, u := range s.uplinks {
+		if u.Source.IsSingleIP() && slices.ContainsFunc(s.Routes, func(r Route) bool {
+			return r.Origin == RouteMain && r.AppliesTo(u.InterfaceIndex, u.Source.Addr())
+		}) {
+			continue
+		}
+		u.Metric = 0
+		coverage = append(coverage, u)
+	}
+	return coverage
 }
 
 // SameBindings compares all sources in the two views, independent of ICE rank.

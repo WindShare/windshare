@@ -1,9 +1,6 @@
 package networkstate
 
-import (
-	"net/netip"
-	"slices"
-)
+import "net/netip"
 
 // Only halves with identical selectors and next hops grant a default router.
 type splitKey struct {
@@ -11,6 +8,8 @@ type splitKey struct {
 	source netip.Prefix
 	hop    routeHop
 }
+
+func (r Route) splitKey() splitKey { return splitKey{r.Family, r.Source, r.hop()} }
 
 type splitMetrics struct {
 	coverage     routeCoverage
@@ -54,7 +53,7 @@ func (t mainTable) candidateDefaults() []Route {
 			if !r.Source.IsValid() {
 				unscoped[r.link()] |= half
 			}
-			key := splitKey{r.Family, r.Source, r.hop()}
+			key := r.splitKey()
 			m := byHop[key]
 			m.record(half, r.Metric)
 			byHop[key] = m
@@ -80,27 +79,27 @@ func (t mainTable) candidateDefaults() []Route {
 	return candidates
 }
 
-// Each source needs both halves on its own link. A competing route on a
-// different link can win forwarding without taking away this opportunity.
-func (t mainTable) additionalUplinks(addresses []Address, grants []Route) []Route {
+// Rank each source by its best halves on this link, even when a more
+// expensive router can cover both halves on its own.
+func (t mainTable) additionalUplinks(addresses []Address) []Route {
 	if len(t.lower) == 0 || len(t.upper) == 0 {
 		return nil
 	}
 	var uplinks []Route
 	for _, a := range addresses {
-		if !a.IP.IsGlobalUnicast() || slices.ContainsFunc(grants, func(r Route) bool {
-			return r.Origin == RouteMain && r.AppliesTo(a.InterfaceIndex, a.IP)
-		}) {
+		if !a.IP.IsGlobalUnicast() {
 			continue
 		}
 		lower, hasLower := bestLocalHalf(t.lower, a)
 		upper, hasUpper := bestLocalHalf(t.upper, a)
-		if hasLower && hasUpper {
-			uplinks = append(uplinks, Route{
-				Family: lower.Family, InterfaceIndex: a.InterfaceIndex, Source: netip.PrefixFrom(a.IP, a.IP.BitLen()),
-				Metric: max(lower.Metric, upper.Metric), destinationBits: 1,
-			})
+		// A matching pair already carries this cost in candidateDefaults.
+		if !hasLower || !hasUpper || lower.splitKey() == upper.splitKey() {
+			continue
 		}
+		uplinks = append(uplinks, Route{
+			Family: lower.Family, InterfaceIndex: a.InterfaceIndex, Source: netip.PrefixFrom(a.IP, a.IP.BitLen()),
+			Metric: max(lower.Metric, upper.Metric), destinationBits: 1,
+		})
 	}
 	return uplinks
 }
@@ -112,7 +111,8 @@ func bestLocalHalf(routes []Route, a Address) (Route, bool) {
 			continue
 		}
 		order := r.specificity().compare(best.specificity())
-		if best.InterfaceIndex == 0 || order > 0 || order == 0 && r.Metric < best.Metric {
+		// Break cost ties consistently so route dump order cannot change pair identity.
+		if best.InterfaceIndex == 0 || order > 0 || order == 0 && compareRoutes(r, best) < 0 {
 			best = r
 		}
 	}

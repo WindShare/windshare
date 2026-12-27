@@ -138,6 +138,67 @@ func TestWindowsHalfChangesHopWithoutChangingRank(t *testing.T) {
 	}
 }
 
+func WindowsSplitWithBackup() (original, backup, repriced State) {
+	addresses := []Address{address("192.168.1.2", 2), address("192.168.2.2", 3)}
+	observe := func(upperCost uint32, extra ...windowsForwardRow) State {
+		rows := []windowsForwardRow{
+			windowsRow(2, "0.0.0.0/1", "192.168.1.1", 10),
+			windowsRow(2, "128.0.0.0/1", "192.168.1.253", upperCost),
+			windowsRow(3, "0.0.0.0/1", "192.168.2.1", 50),
+			windowsRow(3, "128.0.0.0/1", "192.168.2.1", 50),
+		}
+		return windowsIPv4Table(append(rows, extra...)...).windowsState(addresses, strongHost)
+	}
+	spare := []windowsForwardRow{
+		windowsRow(2, "0.0.0.0/1", "192.168.1.254", 200),
+		windowsRow(2, "128.0.0.0/1", "192.168.1.254", 200),
+	}
+	return observe(20), observe(20, spare...), observe(80, spare...)
+}
+
+func TestWindowsSplitRankingPreservesEquivalentExits(t *testing.T) {
+	var observer Observer
+	observe := func(rows ...windowsForwardRow) Snapshot {
+		state := windowsIPv4Table(rows...).windowsState([]Address{address("192.168.1.2", 2)}, strongHost)
+		snap, _ := observer.Observe(state, time.Now())
+		return snap
+	}
+	plain := observe(windowsRow(2, "0.0.0.0/0", "192.168.1.1", 10))
+	lower := windowsRow(2, "0.0.0.0/1", "192.168.1.1", 20)
+	upper := windowsRow(2, "128.0.0.0/1", "192.168.1.1", 20)
+	split := observe(lower, upper)
+	if split.GenerationID() == plain.GenerationID() || split.EgressGenerationID() != plain.EgressGenerationID() {
+		t.Fatal("a different cost on the same gateway should only refresh candidate ranking")
+	}
+	tie := windowsRow(2, "0.0.0.0/1", "192.168.1.253", 20)
+	first, second := observe(lower, tie, upper), observe(tie, lower, upper)
+	if first.GenerationID() != second.GenerationID() {
+		t.Fatal("equal-cost route enumeration order changed the network observation")
+	}
+}
+
+func TestWindowsBackupRankDoesNotReplaceEgress(t *testing.T) {
+	addresses := []Address{address("192.168.1.2", 2), address("192.168.2.2", 3)}
+	var observer Observer
+	observe := func(cost uint32) Snapshot {
+		table := windowsIPv4Table(
+			windowsRow(2, "0.0.0.0/1", "192.168.1.1", 10),
+			windowsRow(2, "128.0.0.0/1", "192.168.1.1", 100),
+			windowsRow(2, "128.0.0.0/1", "192.168.1.253", cost),
+			windowsRow(3, "0.0.0.0/1", "192.168.2.1", 5),
+			windowsRow(3, "128.0.0.0/1", "192.168.2.1", 5),
+		)
+		// Both sources still forward through interface 3.
+		snap, _ := observer.Observe(table.windowsState(addresses, func(routeLink) bool { return true }), time.Now())
+		return snap
+	}
+	a, b := observe(120), observe(60)
+	if a.GenerationID() == b.GenerationID() || a.EgressGenerationID() != b.EgressGenerationID() {
+		t.Fatalf("only the cost of the backup link changed: %d/%d -> %d/%d",
+			a.GenerationID(), a.EgressGenerationID(), b.GenerationID(), b.EgressGenerationID())
+	}
+}
+
 func WindowsShadowedGateway() (withDefault, withoutDefault State) {
 	addresses := []Address{address("10.8.0.2", 3)}
 	lower := windowsRow(3, "0.0.0.0/1", "10.8.0.1", 20)

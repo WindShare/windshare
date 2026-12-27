@@ -416,6 +416,30 @@ func TestWindowsShadowedGatewayDoesNotAuthorizeMapping(t *testing.T) {
 	}
 }
 
+func TestSplitBackupDoesNotDemotePublicICE(t *testing.T) {
+	original, backup, repriced := networkstate.WindowsSplitWithBackup()
+	var observer networkstate.Observer
+	observe := func(state networkstate.State) (hostaddress.Plan, []networkstate.Route) {
+		snap, _ := observer.Observe(state, time.Now())
+		return hostaddress.PlanFor(snap), snap.Routes()
+	}
+	before, initial := observe(original)
+	after, grants := observe(backup)
+	change := after.TransitionFrom(before)
+	if !change.SameForwarding || !change.SameAdmission || len(before.Primary) != 2 ||
+		before.Primary[0].InterfaceIndex != 2 || !slices.Equal(before.Primary, after.Primary) {
+		t.Fatalf("unused backup changed ICE preference: %v -> %v", before.Primary, after.Primary)
+	}
+	if len(initial) != 1 || len(grants) != 2 || grants[0] != initial[0] ||
+		grants[1].Gateway != netip.MustParseAddr("192.168.1.254") || grants[1].Metric != 200 {
+		t.Fatalf("only the complete backup should gain a mapping grant: %v -> %v", initial, grants)
+	}
+	next, unchanged := observe(repriced)
+	if !slices.Equal(unchanged, grants) || len(next.Primary) != 2 || next.Primary[0].InterfaceIndex != 3 {
+		t.Fatalf("higher cost on the active upper half should demote the link: %v, grants %v", next.Primary, unchanged)
+	}
+}
+
 func TestSplitGatewaysAllowPublicICEWithoutMapping(t *testing.T) {
 	var observer networkstate.Observer
 	for i, ip := range []string{"2001:db8:2::1", "2001:db8:2::2"} {
