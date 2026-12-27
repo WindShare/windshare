@@ -299,3 +299,191 @@ func TestUnreachableSamplesLeaveIPv6PeerOpportunity(t *testing.T) {
 		t.Fatalf("snapshot=%+v peer route=%+v err=%v", snap, actual, err)
 	}
 }
+
+func testNetlinkSplitRouteMessage(family byte, dst string, opts testRouteOpts, attrs ...[]byte) syscall.NetlinkMessage {
+	if dst != "" {
+		attrs = append([][]byte{testNetlinkAttrBytes(unix.RTA_DST, netip.MustParseAddr(dst).AsSlice())}, attrs...)
+	}
+	msg := testNetlinkRouteMessageWithOpts(family, opts, attrs...)
+	msg.Data[1] = 1 // Dst_len == 1
+	return msg
+}
+
+func TestLinuxSplitDefaultRoutes(t *testing.T) {
+	active := linuxActiveInterfaces([]net.Interface{
+		{Index: 1, Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
+		{Index: 2, Name: "eth0", Flags: net.FlagUp},
+		{Index: 3, Name: "tun0", Flags: net.FlagUp | net.FlagPointToPoint},
+		{Index: 4, Name: "tun1", Flags: net.FlagUp | net.FlagPointToPoint},
+		{Index: 5, Name: "tun_down", Flags: net.FlagPointToPoint},
+	})
+	main := testRouteOpts{table: unix.RT_TABLE_MAIN}
+	oif := func(n uint32) []byte { return testNetlinkAttrUint32(unix.RTA_OIF, n) }
+	prio := func(n uint32) []byte { return testNetlinkAttrUint32(unix.RTA_PRIORITY, n) }
+	gw := func(ip string) []byte {
+		return testNetlinkAttrBytes(unix.RTA_GATEWAY, netip.MustParseAddr(ip).AsSlice())
+	}
+	src := func(prefix string) (byte, []byte) {
+		p := netip.MustParsePrefix(prefix)
+		return byte(p.Bits()), testNetlinkAttrBytes(unix.RTA_SRC, p.Addr().AsSlice())
+	}
+
+	t.Run("complementary IPv4 and IPv6 split defaults alongside physical defaults", func(t *testing.T) {
+		messages := []syscall.NetlinkMessage{
+			testNetlinkRouteMessage(unix.AF_INET, oif(2), prio(100), gw("192.168.1.1")),
+			testNetlinkRouteMessage(unix.AF_INET6, oif(2), prio(100), gw("fe80::1")),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", main, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET6, "::", main, oif(3), prio(1024)),
+			testNetlinkSplitRouteMessage(unix.AF_INET6, "8000::", main, oif(3), prio(1024)),
+		}
+		addrs := []Address{
+			{IP: netip.MustParseAddr("192.168.1.10"), InterfaceIndex: 2, InterfaceName: "eth0", Class: ClassEthernet},
+			{IP: netip.MustParseAddr("2001:db8:1::10"), InterfaceIndex: 2, InterfaceName: "eth0", Class: ClassEthernet},
+			{IP: netip.MustParseAddr("10.8.0.2"), InterfaceIndex: 3, InterfaceName: "tun0", Class: ClassVPN},
+			{IP: netip.MustParseAddr("2001:db8:2::2"), InterfaceIndex: 3, InterfaceName: "tun0", Class: ClassVPN},
+		}
+		state, err := linuxNetworkState(t.Context(), messages, active, addrs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var obs Observer
+		snap, _ := obs.Observe(state, time.Unix(1000, 0))
+		want := []Route{
+			{InterfaceIndex: 3, Family: 4, Metric: 0},
+			{InterfaceIndex: 2, Gateway: netip.MustParseAddr("192.168.1.1"), Family: 4, Metric: 100},
+			{InterfaceIndex: 2, Gateway: netip.MustParseAddr("fe80::1%2"), Family: 6, Metric: 100},
+			{InterfaceIndex: 3, Family: 6, Metric: 1024},
+		}
+		if got := snap.Routes(); !slices.Equal(got, want) {
+			t.Fatalf("Routes() = %+v, want %+v", got, want)
+		}
+		// tun0's global IPv6 must be visible to egressView() now that its /1 pair is recognized.
+		updated := state
+		updated.Addresses = slices.Clone(state.Addresses)
+		updated.Addresses[3].IP = netip.MustParseAddr("2001:db8:2::99")
+		snap2, changed := obs.Observe(updated, time.Unix(1001, 0))
+		if !changed || snap2.EgressGenerationID() != snap.EgressGenerationID()+1 {
+			t.Fatalf("tun0 global IPv6 change did not advance egress generation: before=%d after=%d changed=%v",
+				snap.EgressGenerationID(), snap2.EgressGenerationID(), changed)
+		}
+	})
+
+	t.Run("gateway-backed pairs and link-local IPv6 zone", func(t *testing.T) {
+		messages := []syscall.NetlinkMessage{
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(3), gw("10.8.0.1"), prio(10)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", main, oif(3), gw("10.8.0.1"), prio(50)),
+			testNetlinkSplitRouteMessage(unix.AF_INET6, "::", main, oif(3), gw("fe80::1"), prio(500)),
+			testNetlinkSplitRouteMessage(unix.AF_INET6, "::", main, oif(3), gw("fe80::1"), prio(10)),
+			testNetlinkSplitRouteMessage(unix.AF_INET6, "8000::", main, oif(3), gw("fe80::1"), prio(20)),
+		}
+		state, err := linuxNetworkState(t.Context(), messages, active, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := (&Observer{}).Observe(state, time.Unix(1000, 0))
+		want := []Route{
+			{InterfaceIndex: 3, Gateway: netip.MustParseAddr("10.8.0.1"), Family: 4, Metric: 50},
+			{InterfaceIndex: 3, Gateway: netip.MustParseAddr("fe80::1%3"), Family: 6, Metric: 20},
+		}
+		if got := snap.Routes(); !slices.Equal(got, want) {
+			t.Fatalf("Routes() = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("incomplete, mismatched, or non-main halves are ignored", func(t *testing.T) {
+		srcBitsA, srcAttrA := src("2001:db8:a::/64")
+		srcBitsB, srcAttrB := src("2001:db8:b::/64")
+		scopedLowerA := testNetlinkSplitRouteMessage(unix.AF_INET6, "::", main, oif(3), srcAttrA)
+		scopedLowerA.Data[2] = srcBitsA
+		scopedUpperB := testNetlinkSplitRouteMessage(unix.AF_INET6, "8000::", main, oif(3), srcAttrB)
+		scopedUpperB.Data[2] = srcBitsB
+
+		messages := []syscall.NetlinkMessage{
+			// Single IPv4 lower half on eth0.
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(2)),
+			// Cross-interface halves (tun0 lower + tun1 upper).
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", main, oif(4)),
+			// Mismatched gateways on the same interface.
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(4), gw("10.9.0.1")),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", main, oif(4), gw("10.9.0.2")),
+			// Mismatched IPv6 source prefixes.
+			scopedLowerA,
+			scopedUpperB,
+			// Down and loopback interfaces.
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(5)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", main, oif(5)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(1)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", main, oif(1)),
+			// Non-main policy table /1 pair must not enter main routes or policies.
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", testRouteOpts{table: 100}, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", testRouteOpts{table: 100}, oif(3)),
+		}
+		state, err := linuxNetworkState(t.Context(), messages, active, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(state.Routes) != 0 {
+			t.Fatalf("unexpected synthesized routes: %+v", state.Routes)
+		}
+	})
+
+	t.Run("matching source-specific IPv6 split default preserves Source", func(t *testing.T) {
+		srcBits, srcAttr := src("2001:db8:2::/64")
+		lower := testNetlinkSplitRouteMessage(unix.AF_INET6, "::", main, oif(3), srcAttr)
+		lower.Data[2] = srcBits
+		upper := testNetlinkSplitRouteMessage(unix.AF_INET6, "8000::", main, oif(3), srcAttr)
+		upper.Data[2] = srcBits
+		state, err := linuxNetworkState(t.Context(), []syscall.NetlinkMessage{lower, upper}, active, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []Route{{
+			Source:         netip.MustParsePrefix("2001:db8:2::/64"),
+			InterfaceIndex: 3,
+			Family:         6,
+		}}
+		if !slices.Equal(state.Routes, want) {
+			t.Fatalf("Routes = %+v, want %+v", state.Routes, want)
+		}
+	})
+
+	t.Run("malformed and ineligible /1 routes are rejected", func(t *testing.T) {
+		blackhole := testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(3))
+		blackhole.Data[7] = unix.RTN_BLACKHOLE
+		badDefaultDst := testNetlinkRouteMessage(unix.AF_INET, testNetlinkAttrBytes(unix.RTA_DST, netip.MustParseAddr("10.0.0.0").AsSlice()), oif(3))
+
+		cases := []syscall.NetlinkMessage{
+			// Missing RTA_DST for /1.
+			testNetlinkSplitRouteMessage(unix.AF_INET, "", main, oif(3)),
+			// Non-canonical /1 destinations.
+			testNetlinkSplitRouteMessage(unix.AF_INET, "64.0.0.0", main, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.1", main, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.1", main, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET6, "c000::", main, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET6, "8000::1", main, oif(3)),
+			// Family mismatch in RTA_DST.
+			testNetlinkSplitRouteMessage(unix.AF_INET, "::", main, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET6, "0.0.0.0", main, oif(3)),
+			// Disallowed flags, non-unicast type, non-zero TOS, invalid gateways.
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", testRouteOpts{table: unix.RT_TABLE_MAIN, flags: unix.RTNH_F_LINKDOWN}, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", testRouteOpts{table: unix.RT_TABLE_MAIN, tos: 4}, oif(3)),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(3), gw("127.0.0.1")),
+			testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(3), gw("224.0.0.1")),
+			blackhole,
+			badDefaultDst,
+		}
+		for i, msg := range cases {
+			entry, coverage, err := parseLinuxRoute(msg)
+			if err != nil || coverage != 0 || entry.InterfaceIndex != 0 {
+				t.Fatalf("case %d unexpectedly accepted: entry=%+v coverage=%d err=%v", i, entry, coverage, err)
+			}
+		}
+		// parseLinuxDefault must continue to reject /1 halves (preserving FIB policy matching).
+		half := testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif(3))
+		if entry, err := parseLinuxDefault(half); err != nil || entry.InterfaceIndex != 0 {
+			t.Fatalf("parseLinuxDefault accepted /1 half: entry=%+v err=%v", entry, err)
+		}
+	})
+}
