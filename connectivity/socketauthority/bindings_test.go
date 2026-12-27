@@ -50,8 +50,8 @@ func TestSelectedRouteRecoveryEndsOnlyItsOwnPortGrants(t *testing.T) {
 	if changes.Retired != 1 || changes.Retained != 1 || !first.Retired() || second.Retired() {
 		t.Fatalf("recovery must be scoped to one owner: %+v", changes)
 	}
-	if !changes.LostPort(1, firstUDP[0], false) || !changes.LostPort(1, firstTCP[0], true) ||
-		changes.LostPort(1, secondUDP[0], false) || changes.LostPort(1, secondTCP[0], true) {
+	if !changes.Lost.Contains(1, firstUDP[0], false) || !changes.Lost.Contains(1, firstTCP[0], true) ||
+		changes.Lost.Contains(1, secondUDP[0], false) || changes.Lost.Contains(1, secondTCP[0], true) {
 		t.Fatalf("incorrect port ownership after recovery: %+v", changes)
 	}
 }

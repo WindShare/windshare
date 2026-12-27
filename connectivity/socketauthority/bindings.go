@@ -72,7 +72,13 @@ func (d SelectionDecisions) Recover(owner *ICEClaim) {
 type BindingChanges struct {
 	Retired, Retained, Restricted int
 	Pruned                        map[*ICEClaim][]netip.Addr
-	lost                          map[boundPort]struct{}
+	Lost                          MappingPorts
+}
+
+// MappingPorts identifies bound listeners independently of ICE ownership and
+// active demand. Consume the snapshot before releasing the ports for reuse.
+type MappingPorts struct {
+	ports map[boundPort]struct{}
 }
 
 type boundPort struct {
@@ -81,37 +87,49 @@ type boundPort struct {
 	tcp        bool
 }
 
-// LostPort includes bindings without active demand. Their gateway leases
-// may still be in grace when the same port number is assigned again.
-func (c BindingChanges) LostPort(generation uint64, local netip.AddrPort, tcp bool) bool {
-	_, lost := c.lost[boundPort{generation, local, tcp}]
-	return lost
+func (p MappingPorts) Empty() bool { return len(p.ports) == 0 }
+
+func (p MappingPorts) Contains(generation uint64, local netip.AddrPort, tcp bool) bool {
+	_, ok := p.ports[boundPort{generation, local, tcp}]
+	return ok
 }
 
-func (c *BindingChanges) loseBinding(generation uint64, b *addressBinding) {
+func (p *MappingPorts) add(generation uint64, b *addressBinding) {
 	if b.hostOnly || b.udp.mux == nil {
 		return
 	}
-	if c.lost == nil {
-		c.lost = make(map[boundPort]struct{})
+	if p.ports == nil {
+		p.ports = make(map[boundPort]struct{})
 	}
-	c.lost[boundPort{generation, b.udp.address, false}] = struct{}{}
+	p.ports[boundPort{generation, b.udp.address, false}] = struct{}{}
 	if b.tcp.mux != nil {
-		c.lost[boundPort{generation, b.tcp.address, true}] = struct{}{}
+		p.ports[boundPort{generation, b.tcp.address, true}] = struct{}{}
 	}
+}
+
+func (p *MappingPorts) addAllocation(entry *pathSockets) {
+	for i := range entry.bindings {
+		p.add(entry.key.generation, &entry.bindings[i])
+	}
+}
+
+// MappingPorts includes ports still held after a restricted claim retired.
+// PrimaryEndpoints deliberately hides them from new discovery at that point.
+func (l *Lease) MappingPorts() MappingPorts {
+	l.authority.mu.Lock()
+	defer l.authority.mu.Unlock()
+	var ports MappingPorts
+	if !l.released {
+		ports.addAllocation(l.entry)
+	}
+	return ports
 }
 
 func (c *BindingChanges) retire(entry *pathSockets) {
-	// A destination change can retire a whole allocation without invalidating
-	// any local address. Its port grants still end with the owning sockets.
-	for i := range entry.bindings {
-		c.loseBinding(entry.key.generation, &entry.bindings[i])
-	}
+	c.Lost.addAllocation(entry)
 	entry.retired = true
 	c.Retired++
 }
-
-func (c BindingChanges) LostPorts() bool { return len(c.lost) != 0 }
 
 func (c BindingChanges) Changed() bool {
 	return c.Retired > 0 || c.Restricted > 0 || len(c.Pruned) != 0
@@ -163,7 +181,7 @@ func (a *Authority) ReconcileBindings(change BindingValidator, selected Selectio
 			result.Pruned = make(map[*ICEClaim][]netip.Addr)
 		}
 		for _, i := range invalid {
-			result.loseBinding(entry.key.generation, &entry.bindings[i])
+			result.Lost.add(entry.key.generation, &entry.bindings[i])
 		}
 		result.Pruned[entry.owner] = a.pruneLocked(entry, invalid)
 		slog.Debug("direct_bindings_pruned", "generation", entry.key.generation, "session", entry.key.session,

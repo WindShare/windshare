@@ -29,6 +29,169 @@ func (g *backupGateway) Delete(context.Context, reachability.Request, reachabili
 	return context.DeadlineExceeded
 }
 
+func TestClosedPathCannotLendIdleMappingsToReboundPorts(t *testing.T) {
+	h := newHarness(t)
+	n := h.native
+	defer n.Close(t.Context())
+	local := netip.AddrPortFrom(h.monitor.state.Addresses[0].IP, 45454)
+	n.config.Sockets = socketauthority.New(socketauthority.Config{
+		ListenPacket: func(string, string) (net.PacketConn, error) {
+			return &synctestPacketConn{addr: net.UDPAddrFromAddrPort(local), closed: make(chan struct{})}, nil
+		},
+		ListenTCP: func(string, string) (net.Listener, error) {
+			return &synctestListener{addr: net.TCPAddrFromAddrPort(local), closed: make(chan struct{})}, nil
+		},
+	})
+	gw := &recoveryGateway{}
+	auth := n.config.Reachability
+	auth.SetGateways(1, []reachability.Gateway{gw})
+	a, b := request(1), attemptFor(2)
+	demand := func(req AttemptRequest, active bool) {
+		t.Helper()
+		if _, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, active); err != nil {
+			t.Fatal(err)
+		}
+	}
+	demand(a, true)
+	pc := h.startProvider(t, a)
+	n.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	n.Maintain(t.Context())
+	first := h.requests[0]
+	if len(first.CurrentMappings()) != 2 {
+		t.Fatal("expected UDP and TCP grants")
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	demand(a, false)
+	h.now = h.now.Add(reachability.DefaultGrace / 2)
+	demand(a, true)
+	if len(auth.Facts()) != 2 || gw.creates.Load() != 2 || gw.deletes.Load() != 0 {
+		t.Fatal("an idle interval on live sockets must preserve both grants")
+	}
+	// No demand or advertised facts remain to identify the ports at teardown.
+	demand(a, false)
+	n.ClosePath(a.ProtocolSessionID, a.Binding.PeerPathID)
+	demand(b, true)
+	h.startProvider(t, b)
+	next := h.requests[1]
+	if first.SocketLease.SameAllocation(next.SocketLease) || first.NetworkGenerationID != next.NetworkGenerationID {
+		t.Fatal("expected fresh sockets in the same network generation")
+	}
+	if len(next.MappedEndpoints) != 0 || len(next.CurrentMappings()) != 0 {
+		t.Fatal("new sockets inherited grants from an idle path", next.CurrentMappings())
+	}
+	n.Maintain(t.Context())
+	if gw.deletes.Load() != 2 {
+		t.Fatal("expected both retired leases to drain on the next pass")
+	}
+	n.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	n.Maintain(t.Context())
+	if len(next.CurrentMappings()) != 2 || gw.creates.Load() != 4 {
+		t.Fatal("rebound sockets should obtain fresh grants after cleanup")
+	}
+}
+
+func TestWarmRetryCannotInheritReleasedSelectedMapping(t *testing.T) {
+	h := newHarness(t)
+	n, state := h.native, &h.monitor.state
+	defer n.Close(t.Context())
+	local := netip.MustParseAddrPort("10.8.0.2:45454")
+	router := netip.MustParseAddrPort("10.8.0.1:5351")
+	state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("192.0.2.0/24")
+	state.Addresses = append(state.Addresses, networkstate.Address{
+		InterfaceIndex: 2, IP: local.Addr(), OnLinkPrefix: netip.MustParsePrefix("10.8.0.0/24"),
+	})
+	state.Routes = []networkstate.Route{
+		{InterfaceIndex: 1, Family: 4, Metric: 100},
+		{InterfaceIndex: 2, Family: 4, Gateway: router.Addr(), Metric: 10},
+	}
+	cfg := testSocketConfig(0)
+	listen := cfg.ListenPacket
+	port := local
+	cfg.ListenPacket = func(network, address string) (net.PacketConn, error) {
+		if netip.MustParseAddrPort(address).Addr() != local.Addr() {
+			return listen(network, address)
+		}
+		return &synctestPacketConn{addr: net.UDPAddrFromAddrPort(port), closed: make(chan struct{})}, nil
+	}
+	n.config.Sockets = socketauthority.New(cfg)
+	gw := &backupGateway{selector: gateway.PCP{Server: router, Egress: gateway.EgressID(2)}}
+	auth := n.config.Reachability
+	auth.SetGateways(1, []reachability.Gateway{gw})
+	a, b := request(1), attemptFor(2)
+	if _, err := n.SetDemand(a.ProtocolSessionID, a.Binding.PeerPathID, true); err != nil {
+		t.Fatal(err)
+	}
+	pcA := h.startProvider(t, a)
+	port = netip.AddrPortFrom(local.Addr(), local.Port()+1)
+	pcB := h.startProvider(t, b)
+	mapped, lan := h.requests[0], h.requests[1]
+	n.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	n.Maintain(t.Context())
+	facts := auth.Facts()
+	if len(facts) != 1 || facts[0].Endpoint.Local != local {
+		t.Fatal("missing selected gateway grant", facts)
+	}
+	grant := facts[0]
+	mapped.Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{
+		Protocol: "udp", LocalBase: local, LocalAddress: grant.External.Addr().String(), LocalPort: grant.External.Port(),
+		RemoteAddress: "203.0.113.3", RemotePort: 5678,
+	}})
+	for _, ep := range lan.SocketLease.Endpoints() {
+		if ep.Addr() == state.Addresses[0].IP {
+			lan.Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{
+				Protocol: "udp", LocalAddress: ep.Addr().String(), LocalPort: ep.Port(),
+				RemoteAddress: "192.0.2.3", RemotePort: 5678,
+			}})
+		}
+	}
+	n.SetAdmitted(a.ProtocolSessionID, a.Binding, true)
+	n.SetAdmitted(b.ProtocolSessionID, b.Binding, true)
+	// A can finish on its selected port. B drops only its unused backup.
+	state.Addresses[1].OnLinkPrefix = netip.MustParsePrefix("10.8.0.0/23")
+	n.Maintain(t.Context())
+	if mapped.SocketLease.Retired() || len(auth.Facts()) != 1 || lan.SocketLease.Retired() || len(lan.SocketLease.Endpoints()) != 1 {
+		t.Fatal("a prefix change interrupted a selected path")
+	}
+	if err := pcA.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !mapped.SocketLease.Retired() || len(auth.MappingsForSelection([]reachability.Endpoint{grant.Endpoint})) != 0 {
+		t.Fatal("the selected grant outlived its restricted owner")
+	}
+	if err := pcB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.SetDemand(b.ProtocolSessionID, b.Binding.PeerPathID, true); err != nil {
+		t.Fatal(err)
+	}
+	retry := request(2)
+	retry.ProtocolSessionID = b.ProtocolSessionID
+	port = local
+	h.startProvider(t, retry)
+	next := h.requests[2]
+	if !next.SocketLease.SameAllocation(lan.SocketLease) || !slices.Contains(next.SocketLease.Endpoints(), local) ||
+		next.NetworkGenerationID != grant.Endpoint.Generation {
+		t.Fatal("expected the surviving allocation to rebind the released port")
+	}
+	if len(next.MappedEndpoints) != 0 || len(next.CurrentMappings()) != 0 {
+		t.Fatal("the warm retry inherited a different owner's grant")
+	}
+	// The router never confirms deletion. Losing permission to advertise the
+	// old lease does not give B permission to overwrite a possible live rule.
+	n.Maintain(t.Context())
+	n.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	n.Maintain(t.Context())
+	if gw.deletes.Load() != 1 || len(next.CurrentMappings()) != 0 {
+		t.Fatal("unconfirmed deletion failed to protect the rebound port")
+	}
+}
+
 func TestWarmRetryCannotInheritPrunedGateway(t *testing.T) {
 	t.Run("gateway withdrawn", func(t *testing.T) {
 		checkBackupRebind(t, func(s *networkstate.State) { s.Routes = s.Routes[:1] }, false)

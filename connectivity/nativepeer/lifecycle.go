@@ -132,10 +132,9 @@ func (s *graceCleanupScope) takeCancel() context.CancelFunc {
 	return cancel
 }
 
-// scheduleGraceReconcileLocked schedules one delayed reconciliation pass for
-// the current authority after its grace window so a closed path's lease remains
-// briefly reusable and is still revoked if maintenance stops. The timer is
-// canceled once its authority is retired or Close takes over direct revocation.
+// A retired grant is already unusable. If regular maintenance stops with the
+// last path, this bounded fallback still drains its gateway handle. Authority
+// replacement and Close take over revocation without waiting for the timer.
 func (n *NativePeerConnectivity) scheduleGraceReconcileLocked() {
 	authority := n.config.Reachability
 	if authority == nil {

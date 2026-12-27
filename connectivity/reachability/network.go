@@ -91,15 +91,17 @@ func (p *creationPlan) retainRoutes(change MappingRoutes, ip netip.Addr, index i
 
 // RetainBindings ends a socket's ownership even during idle grace. A later
 // demand can have the exact same tuple and generation after a warm rebind.
+// It reports whether a lease needs cleanup if regular maintenance stops.
 // Keep the old handle until serialized maintenance can drain its last write.
 // The predicate must be pure and must not reenter the authority.
-func (a *Authority) RetainBindings(preserves func(Endpoint) bool) {
+func (a *Authority) RetainBindings(preserves func(Endpoint) bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.retainBindingsLocked(func(key resourceKey) bool { return preserves(key.endpoint) })
+	return a.retainBindingsLocked(func(key resourceKey) bool { return preserves(key.endpoint) })
 }
 
-func (a *Authority) retainBindingsLocked(preserves func(resourceKey) bool) {
+func (a *Authority) retainBindingsLocked(preserves func(resourceKey) bool) bool {
+	cleanup := false
 	for id, d := range a.demands {
 		if !preserves(resourceKey{d.Endpoint, d.Scope}) {
 			delete(a.demands, id)
@@ -110,6 +112,7 @@ func (a *Authority) retainBindingsLocked(preserves func(resourceKey) bool) {
 			continue
 		}
 		r.retired = true
+		cleanup = cleanup || r.term != nil
 		if r.cancel != nil {
 			r.cancel()
 		}
@@ -117,6 +120,7 @@ func (a *Authority) retainBindingsLocked(preserves func(resourceKey) bool) {
 			"egress", key.endpoint.Egress, "protocol", key.endpoint.Protocol, "in_flight", r.cancel != nil)
 		a.signal()
 	}
+	return cleanup
 }
 
 // An interface number and a private gateway address alone cannot prove that a

@@ -99,8 +99,6 @@ type pathPermissions struct {
 	host       bool
 }
 
-func (p pathPermissions) any() bool { return p.translated || p.host }
-
 type pathResources struct {
 	pathAllocation
 	localSequence, remoteSequence uint64
@@ -362,8 +360,8 @@ func (n *NativePeerConnectivity) reconcileBindingsLocked(change hostaddress.Tran
 	if bindings.Retained == 0 {
 		return bindings
 	}
-	if !change.SameGateways || bindings.LostPorts() {
-		n.reconcileMappingBindingsLocked(mappings, bindings)
+	if !change.SameGateways || !bindings.Lost.Empty() {
+		n.reconcileMappingBindingsLocked(mappings, bindings.Lost)
 	}
 	if !change.SameGateways {
 		n.config.Reachability.RetainGateways(change)
@@ -614,7 +612,13 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(path *pathResources)
 // even after its sockets and mapping permissions have been detached.
 func (n *NativePeerConnectivity) detachLeaseLocked(path *pathResources) *socketauthority.Lease {
 	lease := path.lease
-	n.withdrawReachabilityLocked(path)
+	// All replacements pass here before dropping the path's socket reference.
+	// Demand may already be idle, and a restricted ICE owner may have retired
+	// before OnClosed ran. Neither demand nor advertised facts prove ownership.
+	if lease != nil {
+		n.retireMappingPortsLocked(lease.MappingPorts())
+	}
+	path.demandIDs = nil
 	path.pathAllocation = pathAllocation{}
 	path.permissions = pathPermissions{}
 	return lease
@@ -622,13 +626,5 @@ func (n *NativePeerConnectivity) detachLeaseLocked(path *pathResources) *socketa
 
 func (n *NativePeerConnectivity) releaseLeaseLocked(path *pathResources) {
 	path.provider = nil
-	// A lease can be advertised before the whole gateway pass settles. Check
-	// mapping presence before withdrawing demand (Facts filters by live demand),
-	// then withdraw before arming the grace timer so the timer cannot fire ahead
-	// of the authority's recorded grace deadline.
-	scheduleGrace := !n.closed && (path.permissions.any() || n.hasMappingLocked(path))
 	_ = n.detachLeaseLocked(path).Close()
-	if scheduleGrace {
-		n.scheduleGraceReconcileLocked()
-	}
 }

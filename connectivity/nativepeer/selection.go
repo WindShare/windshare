@@ -219,14 +219,11 @@ func (n *NativePeerConnectivity) selectionDecisionsLocked(change hostaddress.Tra
 	return selected
 }
 
-func (n *NativePeerConnectivity) reconcileMappingBindingsLocked(mappings reachability.RetainedMappings, changes socketauthority.BindingChanges) {
-	bound := func(endpoint reachability.Endpoint) bool {
-		return !changes.LostPort(endpoint.Generation, endpoint.Local, endpoint.Protocol == reachability.TCP)
-	}
-	n.config.Reachability.RetainBindings(bound)
+func (n *NativePeerConnectivity) reconcileMappingBindingsLocked(mappings reachability.RetainedMappings, lost socketauthority.MappingPorts) {
+	n.retireMappingPortsLocked(lost)
 	for _, path := range n.paths {
 		for endpoint := range path.demandIDs {
-			if !bound(endpoint) || !mappings.PreservesEndpoint(endpoint) {
+			if includesPort(lost, endpoint) || !mappings.PreservesEndpoint(endpoint) {
 				delete(path.demandIDs, endpoint)
 			}
 		}
