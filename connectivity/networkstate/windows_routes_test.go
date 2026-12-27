@@ -512,6 +512,99 @@ func TestWindowsSplitDefaultRoutes(t *testing.T) {
 		}
 	})
 
+	t.Run("duplicate upper half keeps the minimum metric", func(t *testing.T) {
+		metrics := map[windowsAdapterMetricKey]uint32{
+			{index: 7, family: 4}: 5,
+		}
+		rows := []windowsForwardRow{
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         10,
+			},
+			// Duplicate upper halves: higher, then lower, then higher again.
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("128.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         40,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("128.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         20,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("128.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         50,
+			},
+		}
+		got := collectWindowsDefaultRoutes(rows, metrics)
+		want := []Route{
+			{
+				InterfaceIndex: 7,
+				Gateway:        netip.MustParseAddr("10.8.0.1"),
+				Family:         4,
+				Metric:         25, // max(15, min(45, 25, 55))
+			},
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("/0 and complete /1 pair on the same family, interface, and gateway are both kept", func(t *testing.T) {
+		metrics := map[windowsAdapterMetricKey]uint32{
+			{index: 7, family: 4}: 5,
+		}
+		rows := []windowsForwardRow{
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				PrefixLength:   0,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         30,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         10,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("128.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         20,
+			},
+		}
+		got := collectWindowsDefaultRoutes(rows, metrics)
+		want := []Route{
+			{InterfaceIndex: 7, Gateway: netip.MustParseAddr("10.8.0.1"), Family: 4, Metric: 35},
+			{InterfaceIndex: 7, Gateway: netip.MustParseAddr("10.8.0.1"), Family: 4, Metric: 25},
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
 	t.Run("incomplete, mismatched, malformed, and ineligible /1 routes are rejected", func(t *testing.T) {
 		metrics := map[windowsAdapterMetricKey]uint32{
 			{index: 7, family: 4}: 5,

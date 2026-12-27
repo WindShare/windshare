@@ -7,7 +7,6 @@ package networkstate
 import (
 	"math"
 	"net/netip"
-	"slices"
 	"strconv"
 )
 
@@ -83,7 +82,8 @@ func (c *windowsRouteCollector) add(row windowsForwardRow, metrics map[windowsAd
 }
 
 func (c *windowsRouteCollector) defaults() []Route {
-	routes := slices.Clone(c.routes)
+	routes := make([]Route, len(c.routes), len(c.routes)+len(c.order))
+	copy(routes, c.routes)
 	for _, key := range c.order {
 		entry := c.splits[key]
 		if entry.coverage != windowsSplit {
