@@ -3,24 +3,19 @@
 package networkstate_test
 
 import (
-	"context"
 	"errors"
 	"net"
 	"net/netip"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	pion "github.com/pion/webrtc/v4"
 	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/nativepeer"
 	"github.com/windshare/windshare/connectivity/networkstate"
-	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/reachability/gateway"
 	"github.com/windshare/windshare/connectivity/reachability/gateway/upnp"
-	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/internal/testloopback"
 )
@@ -69,9 +64,9 @@ func TestLinuxDualStackKeepsPhysicalCandidatesAndDiscovery(t *testing.T) {
 
 func TestLinuxGatewayCoverageBySource(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		upperIndex uint32
-		allowLocal bool
+		name              string
+		upperIndex        uint32
+		allowLocalMapping bool
 	}{
 		{"both halves displaced on the same link", 2, false},
 		{"other link does not disqualify a local backup", 3, true},
@@ -83,7 +78,7 @@ func TestLinuxGatewayCoverageBySource(t *testing.T) {
 			snap, _ := (&networkstate.Observer{}).Observe(state, time.Now())
 			local := state.Addresses[0].IP
 			clients := gateway.Defaults(snap, nil)
-			for ip, allowed := range map[netip.Addr]bool{local: tc.allowLocal, other: true} {
+			for ip, allowed := range map[netip.Addr]bool{local: tc.allowLocalMapping, other: true} {
 				req := reachability.Request{Endpoint: reachability.Endpoint{
 					Egress: gateway.EgressID(2), Local: netip.AddrPortFrom(ip, 4000), Protocol: reachability.UDP,
 				}}
@@ -102,9 +97,10 @@ func TestLinuxGatewayCoverageBySource(t *testing.T) {
 				}
 			}
 			plan := hostaddress.PlanFor(snap).SocketPlan()
-			if !slices.Contains(plan.Primary, other) || slices.Contains(plan.Primary, local) != tc.allowLocal ||
-				(!tc.allowLocal && plan.HostOnly != local) {
-				t.Errorf("unexpected uplink or LAN standby: %+v", plan)
+			// Both sources have complete coverage. Only the mapping grant
+			// depends on whether a single gateway covers the whole source.
+			if !slices.Contains(plan.Primary, other) || !slices.Contains(plan.Primary, local) || plan.HostOnly.IsValid() {
+				t.Errorf("split forwarding lost a routed source: %+v", plan)
 			}
 		})
 	}
@@ -127,93 +123,6 @@ func TestLinuxGatewayCoverageFollowsUsableSources(t *testing.T) {
 	if clients := gateway.Defaults(after, nil); len(clients) != 0 {
 		t.Fatalf("no source can use the old router: %v", after.Routes())
 	}
-}
-
-type routeSource struct{ state networkstate.State }
-
-func (s *routeSource) Snapshot(context.Context) (networkstate.State, error) { return s.state, nil }
-
-type directFixture struct {
-	source  *routeSource
-	monitor *networkstate.Monitor
-	elapsed atomic.Int64
-	native  *nativepeer.NativePeerConnectivity
-	request nativepeer.AttemptRequest
-	lease   *socketauthority.Lease
-	closed  chan struct{}
-	changes <-chan nativepeer.Change
-}
-
-func newDirectFixture(t *testing.T, state networkstate.State) *directFixture {
-	return newDirectWithListener(t, state, testloopback.ListenPacketAs)
-}
-
-func newDirectWithListener(t *testing.T, state networkstate.State, listen socketauthority.ListenPacket) *directFixture {
-	t.Helper()
-	source := &routeSource{state: state}
-	monitor := networkstate.NewMonitor(source, networkstate.DefaultDebounce)
-	f := &directFixture{source: source, monitor: monitor, closed: make(chan struct{})}
-	n, err := nativepeer.New(nativepeer.Config{
-		Admission: nativepeer.NewAdmission(nativepeer.AdmissionClock{}),
-		Monitor:   monitor,
-		Now:       func() time.Time { return time.Unix(0, f.elapsed.Load()) },
-		Sockets: socketauthority.New(socketauthority.Config{
-			ListenPacket: listen,
-			ListenTCP:    testloopback.ListenTCPAs,
-		}),
-		Reachability: reachability.New(reachability.Config{}),
-		Connect: func(base pion.Configuration, cfg pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
-			if f.lease == nil {
-				onClosed := cfg.OnClosed
-				cfg.OnClosed = func() {
-					onClosed()
-					close(f.closed)
-				}
-			}
-			f.lease = cfg.SocketLease
-			return pionpeer.NewPeerConnection(base, cfg)
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.native = n
-	t.Cleanup(func() { n.Close(context.Background()) })
-	req := nativepeer.AttemptRequest{
-		ProtocolSessionID: [16]byte{1},
-		Binding:           v2signal.Binding{PeerPathID: v2signal.PeerPathID{1}, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
-	}
-	f.request = req
-	f.changes = f.admit(t, req)
-	return f
-}
-
-func (f *directFixture) admit(t *testing.T, req nativepeer.AttemptRequest) <-chan nativepeer.Change {
-	t.Helper()
-	n := f.native
-	pc, err := n.NewPeerConnection(t.Context(), req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pc.Close() })
-	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
-	changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return changes
-}
-
-func (f *directFixture) settle(t *testing.T, state networkstate.State) networkstate.Snapshot {
-	t.Helper()
-	f.source.state = state
-	f.native.Maintain(t.Context())
-	if f.lease.ActiveClaim() == nil {
-		t.Fatal("an unsettled route sample revoked active ICE")
-	}
-	f.elapsed.Add(networkstate.DefaultDebounce.Nanoseconds())
-	f.native.Maintain(t.Context())
-	return f.monitor.Current()
 }
 
 func TestLinuxStableExitsKeepDirectLease(t *testing.T) {

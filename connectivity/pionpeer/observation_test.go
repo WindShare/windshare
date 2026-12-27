@@ -12,6 +12,20 @@ import (
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
+func TestSelectedReflexivePairCarriesItsLocalBase(t *testing.T) {
+	var c Connection
+	local := &pion.ICECandidate{Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx,
+		Address: "203.0.113.1", Port: 4242, RelatedAddress: "192.0.2.1", RelatedPort: 51324}
+	pair := &pion.ICECandidatePair{Local: local, Remote: &pion.ICECandidate{}}
+	if got := c.candidatePairFacts(pair).LocalBase; got != netip.MustParseAddrPort("192.0.2.1:51324") {
+		t.Fatal("lost selected source behind NAT", got)
+	}
+	local.RelatedAddress = "0.0.0.0"
+	if c.candidatePairFacts(pair).LocalBase.IsValid() {
+		t.Fatal("an undisclosed address cannot identify a local socket")
+	}
+}
+
 func TestCandidateFactsPreserveMappedProvenanceAndActualMilestones(t *testing.T) {
 	authority := socketauthority.New(socketauthority.Config{})
 	defer authority.Close()

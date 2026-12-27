@@ -98,6 +98,126 @@ func TestReleaseUsesRemainingMappingLifetime(t *testing.T) {
 	}
 }
 
+func admitMapping(t *testing.T, a *Authority, now *time.Time, d Demand) {
+	t.Helper()
+	if err := a.SetDemand(d); err != nil {
+		t.Fatal(err)
+	}
+	a.Reconcile(t.Context(), nil)
+	*now = now.Add(DefaultHeadStart)
+	a.Reconcile(t.Context(), nil)
+}
+
+func TestRetiredBindingReleaseFollowsGateway(t *testing.T) {
+	const lifetime = 24 * time.Second
+	router := netip.MustParseAddr("192.168.1.1")
+	for _, tc := range []struct {
+		name          string
+		during, after retainedRouter
+		confirmed     bool
+		wantHold      bool
+	}{
+		{"same gateway", retainedRouter(router), retainedRouter(router), false, true},
+		{"confirmed deletion", retainedRouter(router), retainedRouter(router), true, false},
+		{"link replaced during deletion", retainedRouter{}, retainedRouter(router), false, false},
+		{"link replaced after deletion", retainedRouter(router), retainedRouter{}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			g := &routedGateway{router: router}
+			a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: lifetime})
+			defer a.Close(t.Context())
+			d := testDemand(now)
+			admitMapping(t, a, &now, d)
+			expires := a.Facts()[0].ExpiresAt
+			g.delete = func(context.Context, Request, Lease) error {
+				a.RetainGateways(tc.during)
+				if tc.confirmed {
+					return nil
+				}
+				return context.DeadlineExceeded
+			}
+			a.RetainBindings(func(Endpoint) bool { return false })
+			a.Reconcile(t.Context(), nil)
+			if g.deletes != 1 || len(a.Facts()) != 0 {
+				t.Fatal("retired binding was not drained immediately")
+			}
+			g.delete = nil
+			a.RetainGateways(tc.after)
+			admitMapping(t, a, &now, d)
+			if !tc.wantHold {
+				if g.creates != 2 || len(a.Facts()) != 1 {
+					t.Fatal("a resolved or disconnected mapping blocked a fresh grant")
+				}
+				return
+			}
+			now = expires.Add(-time.Nanosecond)
+			a.Reconcile(t.Context(), nil)
+			if g.creates != 1 || len(a.Facts()) != 0 {
+				t.Fatalf("unconfirmed deletion allowed early creation: creates=%d facts=%v", g.creates, a.Facts())
+			}
+			now = expires
+			a.Reconcile(t.Context(), nil)
+			if g.creates != 2 || len(a.Facts()) != 1 {
+				t.Fatal("rebound port did not recover by the original deadline")
+			}
+		})
+	}
+}
+
+func TestBindingRetiredDuringWrite(t *testing.T) {
+	const lifetime = 12 * time.Second
+	for _, tc := range []struct {
+		name        string
+		renew       bool
+		outcome     LeaseStatus
+		wantDeletes int
+	}{
+		{"late grant", false, LeaseGranted, 1},
+		{"unconfirmed creation", false, LeaseLost, 0},
+		{"unconfirmed renewal", true, LeaseUnchanged, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			g := &routedGateway{router: netip.MustParseAddr("192.168.1.1")}
+			a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: lifetime})
+			defer a.Close(t.Context())
+			g.delete = func(context.Context, Request, Lease) error { return context.DeadlineExceeded }
+			retire := func(ctx context.Context, req Request) LeaseResult {
+				a.RetainBindings(func(Endpoint) bool { return false })
+				if tc.outcome == LeaseGranted {
+					return Granted(testLease(req))
+				}
+				return LeaseResult{Status: tc.outcome, Outstanding: &MappingEvidence{}, Err: ctx.Err()}
+			}
+			if tc.renew {
+				g.renew = func(ctx context.Context, req Request, _ Lease) LeaseResult { return retire(ctx, req) }
+			} else {
+				g.create = retire
+			}
+			admitMapping(t, a, &now, testDemand(now))
+			if tc.renew {
+				now = now.Add(lifetime / 2)
+				a.Reconcile(t.Context(), nil)
+			}
+			expires := now.Add(lifetime)
+			a.Reconcile(t.Context(), nil)
+			g.create, g.renew = nil, nil
+			admitMapping(t, a, &now, testDemand(now))
+			now = expires.Add(-time.Nanosecond)
+			a.Reconcile(t.Context(), nil)
+			if g.creates != 1 || g.deletes != tc.wantDeletes || len(a.Facts()) != 0 {
+				t.Fatalf("retired write replayed or lost: creates=%d deletes=%d", g.creates, g.deletes)
+			}
+			now = expires
+			a.Reconcile(t.Context(), nil)
+			if g.creates != 2 || len(a.Facts()) != 1 {
+				t.Fatal("write exclusion outlived the last possible grant")
+			}
+		})
+	}
+}
+
 func TestInvalidGrantRollbackPreservesReportedLifetime(t *testing.T) {
 	const lifetime = 16 * time.Second
 	now := time.Unix(100, 0)
@@ -145,21 +265,13 @@ func TestLateGrantReleasePinsOnlyOriginalRouterGroup(t *testing.T) {
 		return result
 	}
 	primary.delete = func(context.Context, Request, Lease) error { return context.DeadlineExceeded }
-	activate := func() {
-		t.Helper()
-		if err := a.SetDemand(d); err != nil {
-			t.Fatal(err)
-		}
-		a.Reconcile(t.Context(), nil)
-		now = now.Add(DefaultHeadStart)
-		a.Reconcile(t.Context(), nil)
-	}
-	activate()
+	admitMapping(t, a, &now, d)
 	if primary.deletes != 1 || len(a.Facts()) != 0 {
 		t.Fatal("late grant was not revoked")
 	}
 	primary.create = nil
-	activate()
+	a.RetainGateways(retainedRouter(primary.router))
+	admitMapping(t, a, &now, d)
 	if primary.creates != 1 || alias.creates != 0 || other.creates != 1 || len(a.Facts()) != 1 {
 		t.Fatalf("wrong fallback: primary=%d alias=%d independent=%d", primary.creates, alias.creates, other.creates)
 	}
@@ -168,8 +280,17 @@ func TestLateGrantReleasePinsOnlyOriginalRouterGroup(t *testing.T) {
 	now = now.Add(DefaultGrace)
 	a.Reconcile(t.Context(), nil)
 	d.Endpoint.Protocol = TCP
-	activate()
+	admitMapping(t, a, &now, d)
 	if primary.creates != 2 || len(a.Facts()) != 1 {
 		t.Fatal("UDP release blocked independent TCP mapping")
+	}
+	a.Withdraw(d.ID)
+	now = now.Add(DefaultGrace)
+	a.Reconcile(t.Context(), nil)
+	d.Endpoint.Protocol = UDP
+	d.Endpoint.Local = netip.AddrPortFrom(d.Endpoint.Local.Addr(), d.Endpoint.Local.Port()+1)
+	admitMapping(t, a, &now, d)
+	if primary.creates != 3 || len(a.Facts()) != 1 {
+		t.Fatal("UDP release blocked a different local port")
 	}
 }

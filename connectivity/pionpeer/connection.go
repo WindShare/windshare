@@ -117,6 +117,7 @@ type Connection struct {
 	mux         hoststun.Binding
 	candidateMu sync.Mutex
 	candidates  candidateDispatch
+	remoteHosts *remoteHosts
 	tcpDisabled bool
 	closed      bool
 	closeOnce   sync.Once
@@ -167,7 +168,9 @@ func NewPeerConnection(configuration pion.Configuration, request AttemptConfig) 
 		settings.SetIncludeLoopbackCandidate(true)
 	}
 	settings.SetIPFilter(localEndpointFilter(endpoints))
-	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
+	// Resolve names once at our ICE boundary. Pion otherwise retains the
+	// name on the selected pair but exposes the IP only to an unrelated filter.
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	configureNetworkTypes(&settings, lease, tcpEndpoints)
 	// Pion opens separate ephemeral sockets for discovery URLs. The leased mux owns STUN.
 	configuration.ICEServers = nil
@@ -179,6 +182,10 @@ func NewPeerConnection(configuration pion.Configuration, request AttemptConfig) 
 		return fail(err)
 	}
 	connection.PeerConnection = pc
+	connection.remoteHosts = newRemoteHosts(request.AttemptID, pc.AddICECandidate, func() (hostResolver, error) {
+		return openMDNS(endpoints, request.allowLoopback)
+	})
+	connection.beforeClose = connection.remoteHosts.close
 	connection.OnICEConnectionStateChange(nil)
 	pc.OnConnectionStateChange(func(state pion.PeerConnectionState) { connection.observe("peerconnection", state.String()) })
 	connection.OnICECandidate(nil)
@@ -319,15 +326,30 @@ type PairFacts struct {
 	RemoteAddress string
 	LocalPort     uint16
 	RemotePort    uint16
-	RoundTripTime time.Duration
+	// A reflexive pair may report a public tuple instead of the socket
+	// that actually sent the checks. Its base must still match a live bind.
+	LocalBase netip.AddrPort
+	// The signaled address remains a name for diagnostics. Only the selected
+	// connection may use its resolved destination for local route decisions.
+	resolvedRemote netip.Addr
+	RoundTripTime  time.Duration
 }
 
-func candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
-	return PairFacts{
+func (c *Connection) candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
+	facts := PairFacts{
 		LocalType: pair.Local.Typ.String(), RemoteType: pair.Remote.Typ.String(),
 		Protocol: pair.Local.Protocol.String(), LocalAddress: pair.Local.Address, RemoteAddress: pair.Remote.Address,
 		LocalPort: pair.Local.Port, RemotePort: pair.Remote.Port,
 	}
+	if pair.Local.RelatedPort != 0 {
+		if ip, err := netip.ParseAddr(pair.Local.RelatedAddress); err == nil && !ip.IsUnspecified() {
+			facts.LocalBase = netip.AddrPortFrom(ip.Unmap(), pair.Local.RelatedPort)
+		}
+	}
+	if pair.Remote.Typ == pion.ICECandidateTypeHost && c.remoteHosts != nil {
+		facts.RemoteAddress, facts.resolvedRemote = c.remoteHosts.selected(pair.Remote)
+	}
+	return facts
 }
 
 func (c *Connection) SelectedPair() (PairFacts, bool) {
@@ -336,7 +358,7 @@ func (c *Connection) SelectedPair() (PairFacts, bool) {
 	if err != nil || pair == nil {
 		return PairFacts{}, false
 	}
-	facts := candidatePairFacts(pair)
+	facts := c.candidatePairFacts(pair)
 	if stats, ok := transport.GetSelectedCandidatePairStats(); ok {
 		facts.RoundTripTime = time.Duration(stats.CurrentRoundTripTime * float64(time.Second))
 	}

@@ -92,7 +92,8 @@ func routeFor(candidate hostaddress.Candidate, routes []networkstate.Route) defa
 }
 
 func addresses(snapshot networkstate.Snapshot) ([]Address, socketPlan) {
-	all, routes := snapshot.Addresses(), snapshot.Routes()
+	state := snapshot.State()
+	all, routes := state.Addresses, state.CandidateRoutes()
 	selected := hostaddress.Candidates(all, routes)
 	candidates := selected.Primary
 	if selected.HostOnly.IP.IsValid() {

@@ -9,6 +9,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func darwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) []Route {
+	c := collectDarwinRoutes(messages, interfaces)
+	return c.state(nil).Routes
+}
+
 func TestDarwinSplitRouteMessages(t *testing.T) {
 	const index = 14
 	active := map[int]darwinInterface{index: {index: index, flags: net.FlagUp | net.FlagPointToPoint}}

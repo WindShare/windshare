@@ -101,9 +101,10 @@ func TestDecodeWindowsForwardRow(t *testing.T) {
 		if decoded.InterfaceIndex != 7 || decoded.Destination != netip.MustParseAddr("0.0.0.0") || decoded.NextHop.IsValid() {
 			t.Fatalf("unexpected decoded row: %+v", decoded)
 		}
-		got, ok := windowsDefaultRoute(decoded, map[windowsAdapterMetricKey]uint32{{index: 7, family: 4}: 5})
-		if !ok || got.Family != 4 || got.Gateway.IsValid() || got.Metric != 15 {
-			t.Fatalf("unexpected route: %+v (ok=%v)", got, ok)
+		got := collectWindowsDefaultRoutes([]windowsForwardRow{decoded}, map[windowsAdapterMetricKey]uint32{{index: 7, family: 4}: 5})
+		want := []Route{{InterfaceIndex: 7, Family: 4, Metric: 15}}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
 
@@ -120,9 +121,10 @@ func TestDecodeWindowsForwardRow(t *testing.T) {
 		if decoded.Destination != netip.MustParseAddr("0.0.0.0") || decoded.NextHop != netip.MustParseAddr("192.168.1.1") {
 			t.Fatalf("unexpected decoded row: %+v", decoded)
 		}
-		got, ok := windowsDefaultRoute(decoded, map[windowsAdapterMetricKey]uint32{{index: 5, family: 4}: 30})
-		if !ok || got.Family != 4 || got.Gateway != netip.MustParseAddr("192.168.1.1") || got.Metric != 40 {
-			t.Fatalf("unexpected route: %+v (ok=%v)", got, ok)
+		got := collectWindowsDefaultRoutes([]windowsForwardRow{decoded}, map[windowsAdapterMetricKey]uint32{{index: 5, family: 4}: 30})
+		want := []Route{{InterfaceIndex: 5, Gateway: netip.MustParseAddr("192.168.1.1"), Family: 4, Metric: 40}}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
 
@@ -139,9 +141,33 @@ func TestDecodeWindowsForwardRow(t *testing.T) {
 		if decoded.Destination != netip.MustParseAddr("::") || decoded.NextHop != netip.MustParseAddr("fe80::1") {
 			t.Fatalf("unexpected decoded row: %+v", decoded)
 		}
-		got, ok := windowsDefaultRoute(decoded, map[windowsAdapterMetricKey]uint32{{index: 9, family: 6}: 30})
-		if !ok || got.Family != 6 || got.Gateway != netip.MustParseAddr("fe80::1%9") || got.Metric != 286 {
-			t.Fatalf("unexpected route: %+v (ok=%v)", got, ok)
+		got := collectWindowsDefaultRoutes([]windowsForwardRow{decoded}, map[windowsAdapterMetricKey]uint32{{index: 9, family: 6}: 30})
+		want := []Route{{InterfaceIndex: 9, Gateway: netip.MustParseAddr("fe80::1%9"), Family: 6, Metric: 286}}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("complementary IPv4 /1 split-default rows", func(t *testing.T) {
+		var lower, upper windows.MibIpForwardRow2
+		lower.InterfaceIndex = 7
+		lower.DestinationPrefix.Prefix.Family = windows.AF_INET
+		lower.DestinationPrefix.PrefixLength = 1
+		lower.NextHop.Family = windows.AF_UNSPEC
+		lower.ValidLifetime = 3600
+
+		upper.InterfaceIndex = 7
+		upper.DestinationPrefix.Prefix.Family = windows.AF_INET
+		upper.DestinationPrefix.PrefixLength = 1
+		(*windows.RawSockaddrInet4)(unsafe.Pointer(&upper.DestinationPrefix.Prefix)).Addr = [4]byte{128, 0, 0, 0}
+		upper.NextHop.Family = windows.AF_INET
+		upper.ValidLifetime = 3600
+
+		metrics := map[windowsAdapterMetricKey]uint32{{index: 7, family: 4}: 5}
+		table := decodeWindowsRoutes([]windows.MibIpForwardRow2{lower, upper}, metrics)
+		want := []Route{{InterfaceIndex: 7, Family: 4, Metric: 5, destinationBits: 1}}
+		if got := table.candidateDefaults(); !slices.Equal(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
 }
@@ -183,6 +209,8 @@ func TestCollectWindowsAdapters(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	wifiAddress := testWindowsUnicast(netip.MustParseAddr("2001:db8::9"), nil)
+	wifiAddress.OnLinkPrefixLength = 64
 	wifiOnlyV6 := &windows.IpAdapterAddresses{
 		OperStatus:   windows.IfOperStatusUp,
 		IfType:       windows.IF_TYPE_IEEE80211,
@@ -193,8 +221,7 @@ func TestCollectWindowsAdapters(t *testing.T) {
 		FriendlyName: wifiName,
 		AdapterName:  wifiID,
 		FirstUnicastAddress: testWindowsUnicast(netip.MustParseAddr("::1"),
-			testWindowsUnicast(netip.MustParseAddr("fe80::2"),
-				testWindowsUnicast(netip.MustParseAddr("2001:db8::9"), nil))),
+			testWindowsUnicast(netip.MustParseAddr("fe80::2"), wifiAddress)),
 	}
 	vpnOnlyV4 := &windows.IpAdapterAddresses{
 		Next:                wifiOnlyV6,
@@ -254,6 +281,7 @@ func TestCollectWindowsAdapters(t *testing.T) {
 		},
 		{
 			IP:             netip.MustParseAddr("2001:db8::9"),
+			OnLinkPrefix:   netip.MustParsePrefix("2001:db8::/64"),
 			InterfaceIndex: 9,
 			InterfaceName:  "Wi-Fi",
 			AdapterID:      "{wifi-guid}",

@@ -9,7 +9,6 @@ import (
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/pionpeer"
-	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
@@ -39,7 +38,7 @@ type PreparedAttempt struct {
 	allocation      *socketauthority.Lease
 	claim           *socketauthority.ICEClaim
 	admittedDirect  bool
-	selectedMapping reachability.Endpoint
+	selected        *selectedPair
 	refreshMappings func()
 }
 
@@ -110,7 +109,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	// owners need a new allocation and must use the latest network plan.
 	facts := n.facts
 	if path.lease != nil && path.generation != generation &&
-		path.admission.SameAdmission(n.addresses.inputs.Selection) && path.lease.ActiveClaim() == nil {
+		path.admission.SameAdmission(n.addresses.inputs.Selection) && path.lease.ActiveClaim() == nil && !path.lease.Retired() {
 		generation = path.generation
 		facts = path.facts
 	}
@@ -230,8 +229,13 @@ func (p *PreparedAttempt) providerClosed() {
 // idle, keeping ports that cannot serve the next admission would strand
 // capacity needed for its replacement.
 func (n *NativePeerConnectivity) obsoleteIdleLocked(path *pathResources) bool {
-	if path.lease == nil || path.generation == n.generation || path.provider != nil ||
-		path.admission.SameAdmission(n.addresses.inputs.Selection) {
+	if path.lease == nil || path.provider != nil {
+		return false
+	}
+	if path.lease.Retired() {
+		return true
+	}
+	if path.generation == n.generation || path.admission.SameAdmission(n.addresses.inputs.Selection) {
 		return false
 	}
 	for attempt := range path.attempts {

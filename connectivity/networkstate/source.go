@@ -14,6 +14,7 @@ type Source interface {
 	Snapshot(context.Context) (State, error)
 }
 type SystemSource struct{}
+
 type Monitor struct {
 	mu       sync.Mutex
 	source   Source
@@ -33,6 +34,15 @@ func NewMonitor(source Source, debounce time.Duration) *Monitor {
 	return &Monitor{source: source, observer: Observer{Debounce: debounce}}
 }
 func (m *Monitor) Current() Snapshot { m.mu.Lock(); defer m.mu.Unlock(); return m.current }
+
+// Destination lookups belong to the source that supplied the snapshot.
+// Replaying an observation must never consult the test host's route table.
+func (m *Monitor) PathLookup() PathLookup {
+	if source, ok := m.source.(interface{ PathLookup() PathLookup }); ok {
+		return source.PathLookup()
+	}
+	return nil
+}
 
 // ResetPollGap clears the prior poll timestamp when a watcher pauses polling
 // while idle so resuming later is not misclassified as an OS sleep.

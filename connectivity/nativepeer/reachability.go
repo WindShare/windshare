@@ -33,7 +33,7 @@ func (n *NativePeerConnectivity) refreshDemandLocked(key pathKey, path *pathReso
 		}
 		err := n.config.Reachability.SetDemand(reachability.Demand{
 			ID: id, Endpoint: endpoint, Until: now.Add(reachability.DefaultDemandTTL), Content: true, Direct: direct,
-			RetainLease: direct && path.provider.selectedMapping == endpoint,
+			RetainLease: direct && path.provider.selectedMapping() == endpoint,
 		})
 		if err != nil || registered {
 			continue
@@ -163,11 +163,18 @@ func (p *PreparedAttempt) currentMappings(allocation *socketauthority.Lease) []p
 	return n.mappedLocked(path)
 }
 
-func (n *NativePeerConnectivity) hasMappingLocked(path *pathResources) bool {
-	for _, fact := range n.mappingFactsLocked(path) {
-		if fact.GatewayID != "" {
-			return true
-		}
+func includesPort(ports socketauthority.MappingPorts, e reachability.Endpoint) bool {
+	return ports.Contains(e.Generation, e.Local, e.Protocol == reachability.TCP)
+}
+
+func (n *NativePeerConnectivity) retireMappingPortsLocked(ports socketauthority.MappingPorts) {
+	if ports.Empty() || n.config.Reachability == nil {
+		return
 	}
-	return false
+	cleanup := n.config.Reachability.RetainBindings(func(e reachability.Endpoint) bool {
+		return !includesPort(ports, e)
+	})
+	if cleanup && !n.closed {
+		n.scheduleGraceReconcileLocked()
+	}
 }

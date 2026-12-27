@@ -49,7 +49,7 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 	// Keep its result only when ordinary defaults cannot reproduce it.
 	if len(main.lower) != 0 || len(main.upper) != 0 || len(policies) != 0 ||
 		slices.ContainsFunc(main.defaults, func(r Route) bool { return r.Source.IsValid() }) {
-		state.exits, state.cover = main.resolve(addresses)
+		state.table = &main
 	}
 	state.Routes = main.candidateDefaults()
 	if len(policies) == 0 {

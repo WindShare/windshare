@@ -103,9 +103,17 @@ type Demand struct {
 	Direct      bool
 	RetainLease bool
 }
+
+// The selected pair depends on the original grant across renewals, while
+// the published address and expiry are observations of a single term.
+type MappingBinding struct {
+	Endpoint Endpoint
+	Scope    Scope
+	grant    *mappingGrant
+}
+
 type Fact struct {
-	Endpoint  Endpoint
-	Scope     Scope
+	MappingBinding
 	External  netip.AddrPort
 	ExpiresAt time.Time
 	Kind      string

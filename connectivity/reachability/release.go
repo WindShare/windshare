@@ -37,8 +37,47 @@ func RollbackInvalidGrant(ctx context.Context, gateway Gateway, request Request,
 	return UnresolvedWrite(MappingEvidence{Source: FailedMappingRollback, Lifetime: lease.Lifetime}, cause)
 }
 
-func (a *Authority) releaseLease(ctx context.Context, key resourceKey, r *resource) {
-	term := r.term
+// A canceled renewal can leave the old handle usable for cleanup while
+// extending the possible lifetime of the rule beyond that handle's expiry.
+// Like releaseLocked, this consumes a.mu.
+func (a *Authority) releaseAfterWriteLocked(ctx context.Context, key resourceKey, r *resource, result gatewayResult, term *leaseTerm, now time.Time) {
+	if r.term != nil && result.Status == LeaseUnchanged {
+		term = r.term
+		if evidence := result.Outstanding; evidence != nil {
+			term.mapping.observe(result.Router.Group, evidence.hold(now, r.request.Lifetime))
+		}
+	}
+	if term != nil {
+		a.releaseLocked(ctx, key, r, term)
+		return
+	}
+	if r.term != nil {
+		r.term.claim.forget()
+	}
+	event := Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.Lease.GatewayID, Error: result.Err}
+	a.retainConstraints(r, result, now, &event)
+	a.finishDrainLocked(key, r)
+	a.mu.Unlock()
+	a.emit(event)
+	a.signal()
+}
+
+func (a *Authority) finishDrainLocked(key resourceKey, r *resource) {
+	delete(a.draining, r)
+	delete(a.resources, key)
+}
+
+// Consumes a.mu. Keep the exclusion visible to other owners during Delete.
+func (a *Authority) releaseLocked(ctx context.Context, key resourceKey, r *resource, term *leaseTerm) {
+	if term == nil {
+		a.finishDrainLocked(key, r)
+		a.mu.Unlock()
+		return
+	}
+	a.beginDrainLocked(r, term)
+	r.term, r.cancel = nil, nil
+	a.mu.Unlock()
+
 	event := Event{Kind: "lease-expired", Endpoint: key.endpoint, Scope: key.scope, GatewayID: term.lease.GatewayID}
 	now := a.config.Now()
 	// A delayed grant or a cleanup grace period can outlive ownership.
@@ -57,11 +96,12 @@ func (a *Authority) releaseLease(ctx context.Context, key resourceKey, r *resour
 			event.Kind = "lease-revocation-unconfirmed"
 		}
 	}
+	a.mu.Lock()
 	if !term.live(now) || event.Error != nil {
-		a.mu.Lock()
-		event.CreationHold = a.preserveMapping(key, term.mapping, a.config.Now())
-		a.mu.Unlock()
+		event.CreationHold = a.preserveMapping(r, term, a.config.Now())
 	}
+	a.finishDrainLocked(key, r)
+	a.mu.Unlock()
 	a.emit(event)
 	a.signal()
 }
@@ -98,14 +138,15 @@ func (m mappingRecord) hold() creationHold {
 
 // Caller holds a.mu. Evidence survives the handle without retaining the active
 // resource or charging a new allocation attempt to a later demand.
-func (a *Authority) preserveMapping(key resourceKey, mapping mappingRecord, now time.Time) time.Duration {
-	if a.closed || key.endpoint.Generation <= a.retiredThrough {
+func (a *Authority) preserveMapping(r *resource, term *leaseTerm, now time.Time) time.Duration {
+	if r.writeGateway != term.gateway {
 		return 0
 	}
-	hold := mapping.hold()
+	hold := term.mapping.hold()
 	if !hold.expires.IsZero() && !hold.expires.After(now) {
 		return 0
 	}
-	a.holds.put(holdKey{resourceKey: key}, mapping.routers, hold)
+	hold.gatewayRoute = term.gateway.route()
+	a.holds.put(holdKey{resourceKey: r.key()}, term.mapping.routers, hold)
 	return max(0, hold.expires.Sub(now))
 }

@@ -18,6 +18,24 @@ var (
 	ipv6UpperHalf = netip.MustParseAddr("8000::")
 )
 
+func onLinkPrefix(ip netip.Addr, bits uint8) netip.Prefix {
+	if bits <= 1 || int(bits) >= ip.BitLen() || !ip.IsGlobalUnicast() {
+		return netip.Prefix{}
+	}
+	return netip.PrefixFrom(ip, int(bits)).Masked()
+}
+
+func destinationHalf(dst netip.Addr) routeCoverage {
+	upper := ipv6UpperHalf
+	if dst.Is4() {
+		upper = ipv4UpperHalf
+	}
+	if dst.Compare(upper) >= 0 {
+		return upperHalf
+	}
+	return lowerHalf
+}
+
 func defaultCoverage(dst netip.Addr, bits uint8) routeCoverage {
 	switch bits {
 	case 0:

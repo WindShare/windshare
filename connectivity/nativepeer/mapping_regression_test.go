@@ -56,7 +56,7 @@ func TestNativeIPv6PinholeRetainedByExactSelectedHostPair(t *testing.T) {
 	h.now = h.now.Add(3 * time.Second)
 	h.native.Maintain(context.Background())
 	path := h.native.paths[pathKey{req.ProtocolSessionID, req.Binding.PeerPathID}]
-	if !h.native.hasMappingLocked(path) {
+	if !path.permissions.host {
 		t.Fatal("pinhole not recognized")
 	}
 	if len(h.native.mappedLocked(path)) != 0 {
@@ -67,7 +67,7 @@ func TestNativeIPv6PinholeRetainedByExactSelectedHostPair(t *testing.T) {
 	h.native.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
 	h.now = h.now.Add(4 * time.Second)
 	h.native.Maintain(context.Background())
-	if gateway.deletes.Load() != 0 || !h.native.hasMappingLocked(path) {
+	if gateway.deletes.Load() != 0 || !path.permissions.host {
 		t.Fatal("selected pinhole lost retention", gateway.deletes.Load(), local)
 	}
 	_ = h.native.Close(context.Background())
@@ -491,11 +491,15 @@ func TestCloseCancelsGraceCleanupAfterMappedPathClose(t *testing.T) {
 		})
 	})
 
-	t.Run("ClosePath without Close revokes after configured grace", func(t *testing.T) {
+	t.Run("idle path still drains after maintenance stops", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			const customGrace = reachability.DefaultGrace + 2*time.Second
 			gw := &mappedGateway{}
 			h, req := setupMappedPathForCloseTest(t, gw, customGrace)
+			if _, err := h.native.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, false); err != nil {
+				t.Fatal(err)
+			}
+			h.native.Maintain(t.Context())
 			h.native.ClosePath(req.ProtocolSessionID, req.Binding.PeerPathID)
 			synctest.Wait()
 			if got := gw.deletes.Load(); got != 0 {

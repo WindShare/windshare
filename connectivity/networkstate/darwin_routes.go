@@ -1,12 +1,17 @@
 package networkstate
 
-import "net/netip"
+import (
+	"net/netip"
+	"slices"
+)
 
 type darwinRouteKey struct {
 	family  int
 	index   int
 	gateway netip.Addr
 }
+
+func (k darwinRouteKey) link() routeLink { return routeLink{k.index, k.family == 4} }
 
 var darwinLinkLocalAnycastGateway = netip.MustParseAddr("fe80::")
 
@@ -25,10 +30,14 @@ func darwinRoutePrefix(dst, mask netip.Addr) routeCoverage {
 	return defaultCoverage(dst, 1)
 }
 
-// A scoped half cannot complete a global half. Only routes sharing the
-// entire next hop can jointly establish a default, including on one NIC.
 type darwinRouteCoverage struct {
 	global, scoped routeCoverage
+}
+
+// Either scope can supply a more specific route for a bound lookup.
+// Only a complete pair in one scope can displace an entire default.
+func (c darwinRouteCoverage) covers(halves routeCoverage) bool {
+	return c.global&halves == halves || c.scoped&halves == halves
 }
 
 func (c darwinRouteCoverage) effectiveDefault() (RouteScope, uint8) {
@@ -67,17 +76,106 @@ func (c *darwinRouteCollector) add(key darwinRouteKey, scoped bool, prefix route
 	c.coverage[key] = entry
 }
 
-func (c *darwinRouteCollector) defaults() []Route {
-	routes := make([]Route, 0, len(c.order))
+func (c *darwinRouteCollector) state(addresses []Address) State {
+	// Two different next hops can shadow a default. Resolve link coverage
+	// within each scope before evaluating an individual router's grant.
+	links := make(map[routeLink]darwinRouteCoverage)
+	for key, coverage := range c.coverage {
+		link := key.link()
+		full := links[link]
+		full.global |= coverage.global
+		full.scoped |= coverage.scoped
+		links[link] = full
+	}
+	state := State{Addresses: addresses, Routes: make([]Route, 0, len(c.order))}
+	state.paths = c.forwardingPaths(addresses, links)
 	for _, key := range c.order {
-		if scope, bits := c.coverage[key].effectiveDefault(); scope != ScopeUnspecified {
-			routes = append(routes, Route{
+		full := links[key.link()]
+		grant := c.coverage[key]
+		// A global pair also wins scoped lookups on this link. A scoped
+		// pair cannot supersede the global default for unbound traffic.
+		if full.global&splitDefault == splitDefault {
+			grant.global &^= defaultPrefix
+		}
+		if full.covers(splitDefault) {
+			grant.scoped &^= defaultPrefix
+		}
+		if scope, bits := grant.effectiveDefault(); scope != ScopeUnspecified {
+			state.Routes = append(state.Routes, Route{
 				Family: key.family, InterfaceIndex: key.index, Gateway: key.gateway,
 				Scope: scope, destinationBits: bits,
 			})
 		}
 	}
-	return routes
+	for _, key := range c.order {
+		link := key.link()
+		scope, bits := links[link].effectiveDefault()
+		delete(links, link)
+		if bits != 0 && !slices.ContainsFunc(state.Routes, func(r Route) bool {
+			return r.link() == link && r.Scope == scope && r.destinationBits == bits
+		}) {
+			state.uplinks = append(state.uplinks, Route{Family: key.family, InterfaceIndex: key.index, Scope: scope, destinationBits: bits})
+		}
+	}
+	slices.SortFunc(state.uplinks, compareRoutes)
+	return state
+}
+
+// Darwin's scoped lookup prefers a matching interface route at equal
+// specificity. A scoped /0 cannot displace a more specific global /1.
+func (available darwinRouteCoverage) selects(hop darwinRouteCoverage, half routeCoverage) bool {
+	prefix := defaultPrefix
+	if available.covers(half) {
+		prefix = half
+	}
+	if available.scoped&prefix != 0 {
+		return hop.scoped&prefix != 0
+	}
+	return hop.global&prefix != 0
+}
+
+func (available darwinRouteCoverage) appendExits(out []routeExit, source routeSource, hop routeHop, routes darwinRouteCoverage) []routeExit {
+	for _, half := range [...]routeCoverage{lowerHalf, upperHalf} {
+		if available.selects(routes, half) {
+			out = append(out, routeExit{source, half, hop})
+		}
+	}
+	return out
+}
+
+func (c *darwinRouteCollector) forwardingPaths(addresses []Address, links map[routeLink]darwinRouteCoverage) *forwardingPaths {
+	if len(c.coverage) == 0 {
+		return nil
+	}
+	// Global redirects compete across links for unbound traffic. A socket
+	// with a local source needs the longest matching route on its own link.
+	global := make(map[int]routeCoverage)
+	for key, routes := range c.coverage {
+		global[key.family] |= routes.global
+	}
+	paths := forwardingPaths{
+		bound:   make([]routeExit, 0, halvesPerSource*len(addresses)),
+		unbound: make([]routeExit, 0, halvesPerSource*len(global)),
+	}
+	for key, routes := range c.coverage {
+		link := key.link()
+		hop := routeHop{key.index, key.gateway}
+		wildcard := netip.IPv6Unspecified()
+		if link.v4 {
+			wildcard = netip.IPv4Unspecified()
+		}
+		unbound := darwinRouteCoverage{global: global[key.family]}
+		paths.unbound = unbound.appendExits(paths.unbound, routeSource{ip: wildcard}, hop, routes)
+		for _, a := range addresses {
+			if a.link() == link && a.IP.IsGlobalUnicast() {
+				paths.bound = links[link].appendExits(paths.bound, routeSource{key.index, a.IP}, hop, routes)
+			}
+		}
+	}
+	// Preserve ties so boundHop can decline to certify an ambiguous path.
+	paths.bound = canonicalExits(paths.bound)
+	paths.unbound = canonicalExits(paths.unbound)
+	return &paths
 }
 
 func darwinNormalizeRouteGateway(gateway netip.Addr, viaGateway, allowDirect bool) (netip.Addr, bool) {

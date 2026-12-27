@@ -142,7 +142,13 @@ func TestEquivalentDemandsAndDistinctScopes(t *testing.T) {
 	if g.creates != 2 || len(a.Facts()) != 2 {
 		t.Fatal("restricted scope incorrectly merged")
 	}
+	if eligible := a.MappingsForSelection([]Endpoint{first.Endpoint}); len(eligible) != 1 || eligible[0].Scope.Remote.IsValid() {
+		t.Fatal("a restricted lease was offered to an unrelated pair", eligible)
+	}
 	a.Retire(1)
+	if len(a.MappingsForSelection([]Endpoint{first.Endpoint})) != 0 {
+		t.Fatal("retired generation remained selectable until cleanup")
+	}
 	a.Reconcile(context.Background(), nil)
 	if g.deletes != 2 || len(a.Facts()) != 0 {
 		t.Fatal("retired generation retained facts")
@@ -215,6 +221,59 @@ func TestLateCompletionAfterWithdrawRevoked(t *testing.T) {
 	<-done
 	if g.deletes != 1 || len(a.Facts()) != 0 {
 		t.Fatal("late mapping leaked")
+	}
+}
+
+func TestRetiredBindingRejectsLateGrantOnIdenticalPort(t *testing.T) {
+	now := time.Unix(1000, 0)
+	d := testDemand(now)
+	old, fresh := &fakeGateway{}, &fakeGateway{}
+	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{old}})
+	defer a.Close(t.Context())
+	admit := func() {
+		t.Helper()
+		if err := a.SetDemand(d); err != nil {
+			t.Error(err)
+		}
+	}
+	old.create = func(ctx context.Context, req Request) LeaseResult {
+		// The reply races a catalog replacement and the same demand ID
+		// returning on a newly bound socket with an identical endpoint.
+		a.RetainBindings(func(Endpoint) bool { return false })
+		if ctx.Err() == nil {
+			t.Error("retirement failed to cancel gateway work")
+		}
+		a.SetGateways(2, []Gateway{fresh})
+		admit()
+		return Granted(testLease(req))
+	}
+	admit()
+	a.Reconcile(t.Context(), nil)
+	now = now.Add(DefaultHeadStart)
+	a.Reconcile(t.Context(), func(Fact) { t.Error("old grant announced for new binding") })
+	if old.deletes != 1 || len(a.Facts()) != 0 {
+		t.Fatal("old lease was not drained before reuse")
+	}
+	a.Reconcile(t.Context(), nil)
+	now = now.Add(DefaultHeadStart)
+	a.Reconcile(t.Context(), nil)
+	if fresh.creates != 1 || len(a.Facts()) != 1 || fresh.deletes != 0 {
+		t.Fatal("fresh grant not independently owned")
+	}
+	a.Withdraw(d.ID)
+	admit()
+	if len(a.Facts()) != 1 {
+		t.Fatal("temporary withdrawal lost the live mapping")
+	}
+	a.Withdraw(d.ID)
+	a.RetainBindings(func(Endpoint) bool { return false })
+	admit()
+	if len(a.Facts()) != 0 || len(a.MappingsForSelection([]Endpoint{d.Endpoint})) != 0 {
+		t.Fatal("retiring an idle binding allowed resurrection during grace")
+	}
+	a.Reconcile(t.Context(), nil)
+	if fresh.deletes != 1 {
+		t.Fatal("retirement should bypass the idle grace period")
 	}
 }
 func TestRenewFailureExpiryAndIPv6(t *testing.T) {
@@ -392,12 +451,18 @@ func TestWithdrawStartsGraceWindowImmediately(t *testing.T) {
 
 		a.Withdraw(d.ID)
 		now = now.Add(DefaultGrace - time.Nanosecond)
+		if len(a.Facts()) != 0 || len(a.MappingsForSelection([]Endpoint{d.Endpoint})) != 1 {
+			t.Fatal("a live idle lease must be selectable without publication")
+		}
 		a.Reconcile(t.Context(), nil)
 		if g.deletes != 0 {
 			t.Fatalf("lease revoked before grace elapsed: deletes=%d", g.deletes)
 		}
 
 		now = now.Add(time.Nanosecond)
+		if len(a.MappingsForSelection([]Endpoint{d.Endpoint})) != 0 {
+			t.Fatal("selection outlived the grace deadline")
+		}
 		a.Reconcile(t.Context(), nil)
 		if g.deletes != 1 {
 			t.Fatalf("lease not revoked at grace deadline: deletes=%d", g.deletes)

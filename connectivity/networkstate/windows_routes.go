@@ -7,12 +7,39 @@ package networkstate
 import (
 	"math"
 	"net/netip"
+	"slices"
 	"strconv"
 )
 
 type windowsAdapterMetricKey struct {
 	index  int
 	family int
+}
+
+func (m mainTable) windowsState(addresses []Address, weakHostSend func(routeLink) bool) State {
+	state := State{Addresses: addresses, Routes: m.candidateDefaults()}
+	// WeakHostSend is a property of the outgoing interface. Only query it
+	// for links that could carry traffic bound to another local adapter.
+	for _, routes := range [][]Route{m.defaults, m.lower, m.upper} {
+		for _, r := range routes {
+			link := r.link()
+			if _, checked := m.strongHost[link]; checked || !slices.ContainsFunc(addresses, func(a Address) bool {
+				return a.InterfaceIndex != link.index && a.IP.IsGlobalUnicast() && r.matchesSource(a.IP)
+			}) {
+				continue
+			}
+			if m.strongHost == nil {
+				m.strongHost = make(map[routeLink]bool)
+			}
+			m.strongHost[link] = !weakHostSend(link)
+		}
+	}
+	// Preserve the original competition until the observer has removed
+	// unusable sources, including duplicates on a different adapter.
+	if m.strongHost != nil || len(m.lower) != 0 || len(m.upper) != 0 {
+		state.table = &m
+	}
+	return state
 }
 
 // windowsForwardRow carries the decoded fields of a Windows MIB_IPFORWARD_ROW2
@@ -27,43 +54,55 @@ type windowsForwardRow struct {
 	Loopback       uint8
 }
 
-func windowsDefaultRoute(row windowsForwardRow, metrics map[windowsAdapterMetricKey]uint32) (Route, bool) {
-	if row.InterfaceIndex == 0 || row.PrefixLength != 0 || row.ValidLifetime == 0 || row.Loopback != 0 {
-		return Route{}, false
+func (m *mainTable) addWindowsRoute(row windowsForwardRow, metrics map[windowsAdapterMetricKey]uint32) {
+	if row.InterfaceIndex == 0 || row.PrefixLength > 1 || row.ValidLifetime == 0 || row.Loopback != 0 {
+		return
 	}
 	dest := row.Destination
-	if !dest.IsValid() || !dest.IsUnspecified() {
-		return Route{}, false
+	if !dest.IsValid() || dest.Is4In6() {
+		return
 	}
 	family := 6
 	if dest.Is4() {
 		family = 4
 	}
+	coverage := defaultCoverage(dest, row.PrefixLength)
+	if coverage == 0 {
+		return
+	}
 	index := int(row.InterfaceIndex)
 	ifaceMetric, active := metrics[windowsAdapterMetricKey{index: index, family: family}]
 	if !active {
-		return Route{}, false
+		return
 	}
-	gateway := row.NextHop
-	if gateway.IsValid() {
-		if gateway.Is4In6() || gateway.Is4() != (family == 4) {
-			return Route{}, false
-		}
-		switch {
-		case gateway.IsUnspecified():
-			gateway = netip.Addr{}
-		case gateway.IsLoopback() || gateway.IsMulticast():
-			return Route{}, false
-		case gateway.Is6() && gateway.IsLinkLocalUnicast():
-			gateway = gateway.WithZone(strconv.Itoa(index))
-		}
+	gateway, ok := row.gateway()
+	if !ok {
+		return
 	}
-	return Route{
-		InterfaceIndex: index,
-		Gateway:        gateway,
-		Family:         family,
-		Metric:         saturatingAddUint32(row.Metric, ifaceMetric),
-	}, true
+	m.add(Route{
+		InterfaceIndex:  index,
+		Gateway:         gateway,
+		Family:          family,
+		Metric:          saturatingAddUint32(row.Metric, ifaceMetric),
+		destinationBits: row.PrefixLength,
+	}, coverage)
+}
+
+// The default table and a destination lookup must agree on whether a
+// gateway exists and which interface scopes a link-local router.
+func (row windowsForwardRow) gateway() (netip.Addr, bool) {
+	hop := row.NextHop
+	switch {
+	case !hop.IsValid():
+		return netip.Addr{}, true
+	case hop.Is4In6() || hop.Is4() != row.Destination.Is4() || hop.IsLoopback() || hop.IsMulticast():
+		return netip.Addr{}, false
+	case hop.IsUnspecified():
+		return netip.Addr{}, true
+	case hop.Is6() && hop.IsLinkLocalUnicast():
+		hop = hop.WithZone(strconv.Itoa(int(row.InterfaceIndex)))
+	}
+	return hop, true
 }
 
 func saturatingAddUint32(a, b uint32) uint32 {

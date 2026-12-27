@@ -526,13 +526,15 @@ func TestDarwinAddressesAndNormalization(t *testing.T) {
 		addrs[unix.RTAX_IFA] = addr
 		return &route.InterfaceAddrMessage{Index: index, Addrs: addrs}
 	}
+	wifi := addrMsg(4, &route.Inet4Addr{IP: [4]byte{192, 168, 1, 20}})
+	wifi.Addrs[unix.RTAX_NETMASK] = &route.Inet4Addr{IP: [4]byte{255, 255, 255, 0}}
 
 	messages := []route.Message{
 		// Inactive interface address is ignored.
 		addrMsg(1, &route.Inet4Addr{IP: [4]byte{127, 0, 0, 1}}),
 		// Loopback IP on active interface is ignored.
 		addrMsg(4, &route.Inet4Addr{IP: [4]byte{127, 0, 0, 2}}),
-		addrMsg(4, &route.Inet4Addr{IP: [4]byte{192, 168, 1, 20}}),
+		wifi,
 		addrMsg(4, &route.Inet6Addr{IP: goodGUA.As16()}),
 		addrMsg(4, &route.Inet6Addr{IP: deprecatedGUA.As16()}),
 		addrMsg(4, &route.Inet6Addr{IP: tentativeGUA.As16()}),
@@ -577,6 +579,9 @@ func TestDarwinAddressesAndNormalization(t *testing.T) {
 	}
 
 	rawAddresses := darwinAddresses(messages, interfaces, probe)
+	if rawAddresses[0].OnLinkPrefix != netip.MustParsePrefix("192.168.1.0/24") {
+		t.Fatal("missing connected route", rawAddresses[0])
+	}
 	v4Zero := &route.Inet4Addr{}
 	v6Zero := &route.Inet6Addr{}
 	routes := darwinRoutes([]route.Message{

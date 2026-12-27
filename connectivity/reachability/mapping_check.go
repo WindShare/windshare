@@ -1,6 +1,9 @@
 package reachability
 
-import "time"
+import (
+	"net/netip"
+	"time"
+)
 
 type checkPurpose uint8
 
@@ -11,7 +14,9 @@ const (
 )
 
 type creationHold struct {
-	expires time.Time
+	// A provisioned server can have several aliases behind one discovery route.
+	gatewayRoute netip.Addr
+	expires      time.Time
 	// Only an exact vacancy check can lift a permanent rule or a port conflict.
 	checkAbsent MappingCheck
 	checkAfter  time.Time
@@ -95,7 +100,7 @@ type historyPass struct {
 
 func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.Time) mappingRead {
 	for router, records := range a.holds {
-		if !router.onRoute(key) || !router.addr.IsValid() || !records.saturated(key) {
+		if !router.onRoute(key) || !router.addr.IsValid() || !records.saturated() {
 			continue
 		}
 		if records.blocked(key) || !r.creation.waitingFor(router.addr) {
@@ -116,7 +121,7 @@ func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.
 		if p.checked == nil {
 			p.checked = make(map[routerKey]bool)
 		}
-		check := records.reserveHistory(router, key, a.resources, now)
+		check := records.reserveHistory(router, a.resources, now)
 		p.checked[router] = check.read != nil
 		if check.read != nil {
 			budget.historyChecks++
@@ -126,11 +131,11 @@ func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.
 	return mappingRead{}
 }
 
-func (records routerHolds) reserveHistory(router routerKey, key resourceKey, active map[resourceKey]*resource, now time.Time) mappingRead {
+func (records routerHolds) reserveHistory(router routerKey, active map[resourceKey]*resource, now time.Time) mappingRead {
 	for target, hold := range records {
 		// A live resource (including a grace-period handoff) owns its
 		// own recovery and may already be verifying this exact rule.
-		if target.sharesHistory(key) && hold.canCheck(now, checkCapacity) && !target.inUse(router, active) {
+		if hold.canCheck(now, checkCapacity) && !target.inUse(router, active) {
 			return records.reserve(router, target, checkCapacity)
 		}
 	}
@@ -138,9 +143,6 @@ func (records routerHolds) reserveHistory(router routerKey, key resourceKey, act
 }
 
 func (target holdKey) inUse(router routerKey, active map[resourceKey]*resource) bool {
-	if target.ExternalPort == 0 {
-		return active[target.resourceKey] != nil
-	}
 	for key := range active {
 		if router.onRoute(key) && target.affects(key) {
 			return true
@@ -155,6 +157,10 @@ func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappi
 	a.mu.Lock()
 	r.cancel = nil
 	r.restarts = nil
+	if r.retired {
+		a.mu.Unlock()
+		return false
+	}
 	event := Event{Kind: "lease-mapping-present", Endpoint: check.target.endpoint, Scope: check.target.scope, GatewayID: check.router.addr.String(), ExternalPort: check.target.ExternalPort, Error: err}
 	switch {
 	case err != nil:

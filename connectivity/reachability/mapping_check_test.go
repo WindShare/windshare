@@ -113,8 +113,8 @@ func seedMappingHistory(a *Authority, ep Endpoint, router netip.Addr, recorded t
 	for i := range DefaultCapacity {
 		old := ep
 		old.Local = netip.AddrPortFrom(ep.Local.Addr(), ep.Local.Port()+uint16(i+1))
-		a.holds.record(resourceKey{endpoint: old}, RouterGroup{router}, recorded, DefaultLeaseTTL,
-			MappingEvidence{Source: UnattributedEntry, CheckAbsent: check})
+		a.holds.put(holdKey{resourceKey: resourceKey{endpoint: old}}, RouterGroup{router},
+			creationHold{checkAfter: recorded.Add(DefaultLeaseTTL), checkAbsent: check})
 	}
 }
 
@@ -200,7 +200,7 @@ func TestHistoryChecksShareBudgetAcrossBlockedDownloads(t *testing.T) {
 }
 
 func TestHistoryChecksOnlyForBlockedRoute(t *testing.T) {
-	for _, scenario := range []string{"other egress", "other generation", "independent gateway", "same endpoint held", "unlocated", "before allowed time", "withdrawn"} {
+	for _, scenario := range []string{"other egress", "replacement link", "independent gateway", "same endpoint held", "unlocated", "before allowed time", "withdrawn"} {
 		t.Run(scenario, func(t *testing.T) {
 			now := time.Unix(1000, 0)
 			primary := &routedGateway{router: netip.MustParseAddr("192.168.1.1")}
@@ -219,16 +219,18 @@ func TestHistoryChecksOnlyForBlockedRoute(t *testing.T) {
 			switch scenario {
 			case "other egress":
 				history.Egress = "8"
-			case "other generation":
-				history.Generation++
 			case "same endpoint held":
-				a.holds.record(resourceKey{endpoint: d.Endpoint}, RouterGroup{primary.router}, now, DefaultLeaseTTL, MappingEvidence{})
+				a.holds.put(holdKey{resourceKey: resourceKey{endpoint: d.Endpoint}}, RouterGroup{primary.router}, creationHold{expires: now.Add(DefaultLeaseTTL)})
 			case "unlocated":
 				check = nil
 			case "before allowed time":
 				recorded = now
 			}
 			seedMappingHistory(a, history, primary.router, recorded, check)
+			if scenario == "replacement link" {
+				a.RetireSockets(history.Generation, retainedRouter{})
+				d.Endpoint.Generation++
+			}
 			if err := a.SetDemand(d); err != nil {
 				t.Fatal(err)
 			}
@@ -243,7 +245,7 @@ func TestHistoryChecksOnlyForBlockedRoute(t *testing.T) {
 				t.Fatalf("unnecessary history checks: %d", checks)
 			}
 			switch scenario {
-			case "other egress", "other generation":
+			case "other egress", "replacement link":
 				if primary.creates != 1 {
 					t.Fatal("independent route blocked")
 				}

@@ -49,6 +49,11 @@ type networkSubscriber interface {
 type networkSnapshotter interface {
 	Snapshot(context.Context) (networkstate.Snapshot, error)
 }
+
+type pathLookupProvider interface {
+	PathLookup() networkstate.PathLookup
+}
+
 type Config struct {
 	Admission           *Admission
 	Connect             func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error)
@@ -94,8 +99,6 @@ type pathPermissions struct {
 	host       bool
 }
 
-func (p pathPermissions) any() bool { return p.translated || p.host }
-
 type pathResources struct {
 	pathAllocation
 	localSequence, remoteSequence uint64
@@ -133,6 +136,7 @@ type NativePeerConnectivity struct {
 	prewarmed             map[[16]byte]bool
 	primaryYieldedIn      map[[16]byte]uint64
 	config                Config
+	pathLookup            networkstate.PathLookup
 	paths                 map[pathKey]*pathResources
 	facts                 *icepolicy.FactStore
 	lastObservation       uint64
@@ -167,6 +171,9 @@ func New(config Config) (*NativePeerConnectivity, error) {
 		maintWake:             make(chan struct{}, 1),
 		sessionWaiters:        make(map[[16]byte]map[uint64]chan struct{}),
 		automaticReachability: config.Reachability == nil,
+	}
+	if monitor, ok := config.Monitor.(pathLookupProvider); ok {
+		owner.pathLookup = monitor.PathLookup()
 	}
 	if config.ObservationCapacity > 0 {
 		capacity := min(config.ObservationCapacity, DefaultObservationCapacity)
@@ -286,21 +293,31 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	if n.closed || snapshot.GenerationID() <= n.lastObservation {
 		return false
 	}
-	// A delayed poll must not supersede a newer watcher notification, even
-	// when that notification left the socket and gateway generation intact.
-	n.lastObservation = snapshot.GenerationID()
 	plan := hostaddress.PlanFor(snapshot)
 	var retained int
 	var transition hostaddress.Transition
-	if n.generation != 0 {
+	var checks routeChecks
+	for n.generation != 0 {
+		previous := n.lastObservation
 		transition = plan.TransitionFrom(n.addresses.inputs)
-		var invalid int
-		invalid, retained = n.config.Sockets.RetireInvalid(transition)
-		if retained > 0 && (!transition.SameForwarding || !transition.SameGateways) {
+		checks = n.checkRoutesLocked(plan, transition)
+		// Another sample can settle while the system lookup runs. Rebase
+		// on an intervening observation and discard superseded work.
+		if n.closed || snapshot.GenerationID() <= n.lastObservation {
+			return false
+		}
+		if previous == n.lastObservation {
+			break
+		}
+	}
+	n.lastObservation = snapshot.GenerationID()
+	if n.generation != 0 {
+		bindings := n.reconcileBindingsLocked(transition, checks)
+		retained = bindings.Retained
+		if retained > 0 && !transition.SamePrimaryBindings() {
 			n.notifyRecoveryLocked(plan, transition)
 		}
-		if invalid == 0 && transition.SameAdmission && transition.SameGateways &&
-			(transition.SameForwarding || retained > 0 && !n.waitingForNetworkLocked()) {
+		if n.canRetainNetworkLocked(transition, bindings) {
 			n.retainNetworkLocked(plan, retained)
 			return false
 		}
@@ -325,12 +342,40 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 			retired = append(retired, lease)
 		}
 	}
-	if retained != 0 && !transition.SameGateways {
-		n.config.Reachability.RetainGateways(transition)
-	}
 	slog.Debug("direct_network_changed", "generation", previous, "next_generation", n.generation,
 		"detached_leases", len(retired), "retained_allocations", retained, "same_gateways", transition.SameGateways)
 	return true
+}
+
+func (n *NativePeerConnectivity) reconcileBindingsLocked(change hostaddress.Transition, checks routeChecks) socketauthority.BindingChanges {
+	var mappings reachability.RetainedMappings
+	if !change.SameGateways {
+		mappings = n.config.Reachability.RetainMappingRoutes(change)
+	}
+	decisions := n.selectionDecisionsLocked(change, checks, mappings)
+	bindings := n.config.Sockets.ReconcileBindings(change, decisions)
+	// Full replacement retires the generation in RetireSockets. Surviving
+	// allocations can rebind an identical port, so settle their old writes
+	// against this transition before exposing the new gateway catalog.
+	if bindings.Retained == 0 {
+		return bindings
+	}
+	if !change.SameGateways || !bindings.Lost.Empty() {
+		n.reconcileMappingBindingsLocked(mappings, bindings.Lost)
+	}
+	if !change.SameGateways {
+		n.config.Reachability.RetainGateways(change)
+	}
+	return bindings
+}
+
+func (n *NativePeerConnectivity) canRetainNetworkLocked(change hostaddress.Transition, bindings socketauthority.BindingChanges) bool {
+	if bindings.Changed() || !change.SameAdmission || !change.SameGateways {
+		return false
+	}
+	// A waiting path has no socket to validate. Advance its generation
+	// so it can use the new exit without waiting for a retry timer.
+	return change.SameForwarding || bindings.Retained > 0 && !n.waitingForNetworkLocked()
 }
 
 func (n *NativePeerConnectivity) replaceAllocationsLocked(previous uint64, change hostaddress.Transition) context.CancelFunc {
@@ -567,7 +612,13 @@ func (n *NativePeerConnectivity) withdrawReachabilityLocked(path *pathResources)
 // even after its sockets and mapping permissions have been detached.
 func (n *NativePeerConnectivity) detachLeaseLocked(path *pathResources) *socketauthority.Lease {
 	lease := path.lease
-	n.withdrawReachabilityLocked(path)
+	// All replacements pass here before dropping the path's socket reference.
+	// Demand may already be idle, and a restricted ICE owner may have retired
+	// before OnClosed ran. Neither demand nor advertised facts prove ownership.
+	if lease != nil {
+		n.retireMappingPortsLocked(lease.MappingPorts())
+	}
+	path.demandIDs = nil
 	path.pathAllocation = pathAllocation{}
 	path.permissions = pathPermissions{}
 	return lease
@@ -575,13 +626,5 @@ func (n *NativePeerConnectivity) detachLeaseLocked(path *pathResources) *socketa
 
 func (n *NativePeerConnectivity) releaseLeaseLocked(path *pathResources) {
 	path.provider = nil
-	// A lease can be advertised before the whole gateway pass settles. Check
-	// mapping presence before withdrawing demand (Facts filters by live demand),
-	// then withdraw before arming the grace timer so the timer cannot fire ahead
-	// of the authority's recorded grace deadline.
-	scheduleGrace := !n.closed && (path.permissions.any() || n.hasMappingLocked(path))
 	_ = n.detachLeaseLocked(path).Close()
-	if scheduleGrace {
-		n.scheduleGraceReconcileLocked()
-	}
 }
