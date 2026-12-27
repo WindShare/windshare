@@ -63,6 +63,7 @@ func (router routerKey) preservedBy(change GatewayContinuity) bool {
 // evidence and its already-spent read budget belong to the new owner.
 func (a *Authority) Successor(config Config) *Authority {
 	next := New(config)
+	next.writes = a.writes
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for router, records := range a.holds {

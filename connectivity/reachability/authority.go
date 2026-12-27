@@ -31,6 +31,7 @@ type Authority struct {
 	gateways          []gatewayCandidate
 	catalogGeneration uint64
 	holds             creationHolds
+	writes            *mappingWrites
 	demands           map[string]Demand
 	resources         map[resourceKey]*resource
 	changes           chan struct{}
@@ -64,6 +65,7 @@ func New(config Config) *Authority {
 	config.Gateways = nil
 	return &Authority{
 		config: config, gateways: gateways, holds: make(creationHolds),
+		writes:  &mappingWrites{entries: make(map[mappingIdentity]*mappingEntry)},
 		demands: make(map[string]Demand), resources: make(map[resourceKey]*resource),
 		changes: make(chan struct{}, 1),
 	}
@@ -210,7 +212,7 @@ func (a *Authority) Facts() []Fact {
 		if key.endpoint.Local.Addr().Is6() && PublicAddress(key.endpoint.Local.Addr()) {
 			facts = append(facts, Fact{Endpoint: key.endpoint, Scope: key.scope, External: key.endpoint.Local, Kind: "native-ipv6"})
 		}
-		if r.term.live(now) {
+		if r.term.live(now) && r.term.claim.current() {
 			facts = append(facts, r.term.fact(key))
 		}
 	}
@@ -385,26 +387,44 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	return outcome
 }
 
+// Caller holds a.mu. Settle the grant against the observed network and
+// server epoch before a waiting delete can decide who owns the mapping.
+func (a *Authority) settleWriteLocked(key resourceKey, r *resource, result *gatewayResult, claim *mappingClaim, now time.Time) (*leaseTerm, bool) {
+	if r.portRouter != result.gateway.router {
+		// A late reply must never repopulate port evidence on a replacement link.
+		result.RejectedPorts = nil
+		result.DisputedPort = nil
+	}
+	accepted := a.acceptGatewayEpoch(key, r, *result, now)
+	var term *leaseTerm
+	if accepted && result.Status == LeaseGranted {
+		term = result.confirmedTerm(now)
+	}
+	claim.finish(term)
+	return term, accepted
+}
+
 func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *resource, target creationTarget, excluded []netip.Addr, onLeaseReady func(Fact)) stepOutcome {
 	for {
+		claim := a.writes.forEndpoint(target.gateway, key.endpoint)
+		if err := claim.begin(ctx, r.term); err != nil {
+			a.mu.Lock()
+			r.cancel = nil
+			a.mu.Unlock()
+			return stepDone
+		}
 		result := a.tryGateway(ctx, r, target, excluded)
 		a.mu.Lock()
-		if r.portRouter != result.gateway.router {
-			// The old operation can finish after its network disappeared.
-			// Its port evidence must never repopulate the replacement link.
-			result.RejectedPorts = nil
-			result.DisputedPort = nil
-		}
 		now := a.config.Now()
-		if !a.acceptGatewayEpoch(key, r, result, now) {
+		term, accepted := a.settleWriteLocked(key, r, &result, claim, now)
+		if !accepted {
 			r.cancel = nil
 			a.mu.Unlock()
 			a.signal()
 			a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.Lease.GatewayID})
 			return stepDone
 		}
-		if result.Status == LeaseGranted {
-			term := result.confirmedTerm(now)
+		if term != nil {
 			switch {
 			case a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, result.previous != nil):
 				delete(a.resources, key)
@@ -427,6 +447,7 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 				a.signal()
 				return stepDone
 			default:
+				term.claim.forget()
 				result.LeaseResult = result.expiredGrantResult()
 			}
 		}
