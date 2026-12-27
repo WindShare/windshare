@@ -1,0 +1,104 @@
+package networkstate
+
+import (
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+)
+
+func windowsIPv4Table(rows ...windowsForwardRow) mainTable {
+	return windowsTable(rows, map[windowsAdapterMetricKey]uint32{{2, 4}: 0, {3, 4}: 0})
+}
+
+func strongHost(routeLink) bool { return false }
+
+// The proxy stays installed while its redirect is toggled. Fake-IP is
+// excluded from ICE, so the provider owns only the Wi-Fi socket.
+func WindowsProxyTransitions() (off, on, adjusted State) {
+	addrs := []Address{
+		{InterfaceIndex: 2, IP: netip.MustParseAddr("192.168.1.2"), Class: ClassWiFi},
+		{InterfaceIndex: 3, IP: netip.MustParseAddr("198.18.0.1"), Class: ClassVPN},
+	}
+	wifi := windowsRow(2, "0.0.0.0/0", "192.168.1.1", 100)
+	tunnel := func(cost uint32) State {
+		return windowsIPv4Table(wifi, windowsRow(3, "0.0.0.0/1", "", cost),
+			windowsRow(3, "128.0.0.0/1", "", cost)).windowsState(addrs, strongHost)
+	}
+	return windowsIPv4Table(wifi).windowsState(addrs, strongHost), tunnel(20), tunnel(120)
+}
+
+func TestWindowsBoundAndUnboundExits(t *testing.T) {
+	lan, vpn := address("192.168.1.2", 2), address("10.8.0.2", 3)
+	addresses := []Address{lan, vpn}
+	wifi := windowsRow(2, "0.0.0.0/0", "", 100)
+	backup := windowsRow(3, "0.0.0.0/0", "", 200)
+	lower := windowsRow(3, "0.0.0.0/1", "", 200)
+	upper := windowsRow(3, "128.0.0.0/1", "", 200)
+	var observer Observer
+	observe := func(table mainTable, send func(routeLink) bool) Snapshot {
+		snap, _ := observer.Observe(table.windowsState(addresses, send), time.Now())
+		return snap
+	}
+	base := observe(windowsIPv4Table(wifi, backup), strongHost)
+	partial := observe(windowsIPv4Table(wifi, backup, lower), strongHost)
+	full := windowsIPv4Table(wifi, backup, lower, upper)
+	redirect := observe(full, strongHost)
+	if !slices.Equal(base.Routes(), partial.Routes()) || len(redirect.Routes()) != 2 {
+		t.Fatal("one half granted a candidate or a complete pair retained a shadowed default")
+	}
+	for _, pair := range [][2]Snapshot{{base, partial}, {partial, redirect}} {
+		before, after := pair[0], pair[1]
+		if before.EgressGenerationID() == after.EgressGenerationID() ||
+			!before.State().SameBindings(after.State()) || after.State().GainsExit(before.State(), lan.IP) {
+			t.Fatal("a global redirect must refresh egress without moving a bound socket")
+		}
+	}
+	probes := make(map[routeLink]int)
+	weak := observe(full, func(link routeLink) bool {
+		probes[link]++
+		return link.index == vpn.InterfaceIndex
+	})
+	if len(probes) != 2 || probes[lan.link()] != 1 || probes[vpn.link()] != 1 {
+		t.Fatalf("expected one send policy probe per competing link, got %v", probes)
+	}
+	before, after := redirect.State(), weak.State()
+	if !slices.Equal(before.Routes, after.Routes) || !slices.Equal(before.unboundForwarding(), after.unboundForwarding()) ||
+		after.SameSourceBindings(before, lan.IP) || !after.GainsExit(before, lan.IP) ||
+		!after.SameSourceBindings(before, vpn.IP) {
+		t.Fatal("weak-host send should let the tunnel compete for the Wi-Fi source only")
+	}
+}
+
+func TestWindowsHalfChangesHopWithoutChangingRank(t *testing.T) {
+	addr := address("10.8.0.2", 3)
+	var observer Observer
+	observe := func(cost uint32) Snapshot {
+		table := windowsIPv4Table(
+			windowsRow(3, "0.0.0.0/1", "10.8.0.1", cost),
+			windowsRow(3, "128.0.0.0/1", "10.8.0.1", 60),
+			windowsRow(3, "0.0.0.0/1", "10.8.0.3", 20),
+			windowsRow(3, "128.0.0.0/1", "10.8.0.3", 80),
+		)
+		state := table.windowsState([]Address{addr}, func(routeLink) bool {
+			t.Fatal("single interface does not need a send policy lookup")
+			return false
+		})
+		snap, _ := observer.Observe(state, time.Now())
+		return snap
+	}
+	before, after := observe(10), observe(30)
+	if !slices.Equal(before.Routes(), after.Routes()) || !before.State().SameGatewayInputs(after.State()) ||
+		before.EgressGenerationID() == after.EgressGenerationID() || !after.State().GainsExit(before.State(), addr.IP) {
+		t.Fatal("the lower half changed next hop without affecting the maximum costs")
+	}
+}
+
+func WindowsShadowedGateway() (withDefault, withoutDefault State) {
+	addresses := []Address{address("10.8.0.2", 3)}
+	lower := windowsRow(3, "0.0.0.0/1", "10.8.0.1", 20)
+	upper := windowsRow(3, "128.0.0.0/1", "10.8.0.1", 20)
+	backup := windowsRow(3, "0.0.0.0/0", "10.8.0.3", 10)
+	return windowsIPv4Table(lower, upper, backup).windowsState(addresses, strongHost),
+		windowsIPv4Table(lower, upper).windowsState(addresses, strongHost)
+}

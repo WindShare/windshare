@@ -1,22 +1,20 @@
-//go:build linux
-
 package networkstate
 
 import "net/netip"
 
 // Only halves with identical selectors and next hops establish an ICE uplink.
-type linuxSplitKey struct {
+type splitKey struct {
 	family int
 	source netip.Prefix
 	hop    routeHop
 }
 
-type linuxSplitMetrics struct {
+type splitMetrics struct {
 	coverage     routeCoverage
 	lower, upper uint32
 }
 
-func (m *linuxSplitMetrics) record(half routeCoverage, metric uint32) {
+func (m *splitMetrics) record(half routeCoverage, metric uint32) {
 	best := &m.lower
 	if half == upperHalf {
 		best = &m.upper
@@ -44,7 +42,7 @@ func (t mainTable) candidateDefaults() []Route {
 	if len(t.lower) == 0 || len(t.upper) == 0 {
 		return t.defaults
 	}
-	byHop := make(map[linuxSplitKey]linuxSplitMetrics)
+	byHop := make(map[splitKey]splitMetrics)
 	// Different next hops may displace a /0 for the whole interface
 	// without forming a candidate pair, even before it has an address.
 	unscoped := make(map[routeLink]routeCoverage)
@@ -53,7 +51,7 @@ func (t mainTable) candidateDefaults() []Route {
 			if !r.Source.IsValid() {
 				unscoped[r.link()] |= half
 			}
-			key := linuxSplitKey{r.Family, r.Source, r.hop()}
+			key := splitKey{r.Family, r.Source, r.hop()}
 			m := byHop[key]
 			m.record(half, r.Metric)
 			byHop[key] = m

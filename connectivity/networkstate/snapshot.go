@@ -34,9 +34,10 @@ type State struct {
 	Addresses      []Address
 	Routes         []Route
 	ResumeSequence uint64
-	// Private, immutable once resolved. Consumers narrow their source
-	// list without changing the forwarding evidence shared by snapshots.
-	exits []routeExit
+	// Immutable after resolution. A nil bound lookup derives from Routes.
+	// A nil unbound lookup shares the bound result. Empty means no exit.
+	boundExits   []routeExit
+	unboundExits []routeExit
 	// Only raw observations need partial routes. Once normalized, Routes
 	// already contains the effective grants for each usable local source.
 	cover splitCoverage
@@ -62,7 +63,9 @@ func (s Snapshot) Routes() []Route      { return slices.Clone(s.state.Routes) }
 // State gives consumers an independent copy for deriving narrower views of
 // a settled observation without changing what other subscribers see.
 func (s Snapshot) State() State {
-	return State{Addresses: s.Addresses(), Routes: s.Routes(), ResumeSequence: s.state.ResumeSequence, exits: s.state.exits}
+	state := s.state
+	state.Addresses, state.Routes = s.Addresses(), s.Routes()
+	return state
 }
 
 func (s Snapshot) LocalAddresses() []netip.Addr {
@@ -110,15 +113,28 @@ func normalize(state State, now time.Time) State {
 	})
 	result.Addresses = slices.Compact(result.Addresses)
 	result.Routes = normalizeRoutes(state.Routes, result.Addresses, state.cover)
-	result.exits = state.exits
+	result.boundExits = state.boundExits
+	result.unboundExits = state.unboundExits
 	return result
 }
 
 // Equivalent compares normalized states. Lifetime countdowns are irrelevant
 // until an address loses suitability and disappears during normalization.
 func (a State) Equivalent(b State) bool {
-	return a.sameLinks(b) && slices.Equal(a.Routes, b.Routes) &&
-		(slices.Equal(a.exits, b.exits) || slices.Equal(a.forwarding(), b.forwarding()))
+	return a.sameLinks(b) && a.sameRouteObservation(b)
+}
+
+func (a State) sameRouteObservation(b State) bool {
+	if !slices.Equal(a.Routes, b.Routes) {
+		return false
+	}
+	// Most polls can compare the cached tables without re-resolving
+	// defaults. A change of representation alone must not restart ICE.
+	if (a.boundExits == nil) == (b.boundExits == nil) && (a.unboundExits == nil) == (b.unboundExits == nil) &&
+		slices.Equal(a.boundExits, b.boundExits) && slices.Equal(a.unboundExits, b.unboundExits) {
+		return true
+	}
+	return a.sameForwardingPaths(b)
 }
 
 func (a State) sameLinks(b State) bool {
@@ -129,7 +145,7 @@ func (a State) sameLinks(b State) bool {
 // SameNetwork compares outbound forwarding, including the scope of a
 // default even when its position in the ordered list hasn't changed.
 func (a State) SameNetwork(b State) bool {
-	return a.SameBindings(b) && slices.Equal(a.scopedDefaults(), b.scopedDefaults())
+	return a.SameGatewayInputs(b) && a.sameForwardingPaths(b) && slices.Equal(a.scopedDefaults(), b.scopedDefaults())
 }
 
 // SameBindings compares all sources in the two views, independent of ICE rank.
@@ -137,6 +153,8 @@ func (a State) SameBindings(b State) bool {
 	return a.SameGatewayInputs(b) && a.SameForwarding(b)
 }
 
+// SameForwarding compares exits for source-bound sockets. The system's
+// choice for an unbound connection is only relevant to SameNetwork.
 func (a State) SameForwarding(b State) bool {
 	return slices.Equal(a.forwarding(), b.forwarding())
 }
@@ -150,7 +168,7 @@ func (a State) SameGatewayInputs(b State) bool {
 // A tunnel on a different interface can still win either destination half.
 // Keep all competing routes when narrowing the source set.
 func (s State) forSource(ip netip.Addr) State {
-	view := State{ResumeSequence: s.ResumeSequence, Routes: s.Routes, exits: s.exits}
+	view := State{ResumeSequence: s.ResumeSequence, Routes: s.Routes, boundExits: s.boundExits}
 	for _, a := range s.Addresses {
 		if a.IP == ip {
 			view.Addresses = append(view.Addresses, a)
@@ -225,12 +243,13 @@ func (o *Observer) Observe(state State, now time.Time) (Snapshot, bool) {
 	if o.current.state.egressView().SameNetwork(state.egressView()) {
 		egress = o.current.egressGeneration
 		slog.Debug("network_egress_retained", "observation", generation, "egress_generation", egress)
-	} else if !slices.Equal(o.current.state.Routes, state.Routes) || !slices.Equal(o.current.state.exits, state.exits) {
+	} else if !o.current.state.sameRouteObservation(state) {
 		// Route preference can change without adding an address or a gateway.
 		// Log only settled transitions, without exposing local IPs.
 		slog.Debug("network_routes_changed", "observation", generation, "previous_egress_generation", o.current.egressGeneration,
 			"previous_routes", len(o.current.state.Routes), "routes", len(state.Routes),
-			"forwarding_changed", !slices.Equal(o.current.state.forwarding(), state.forwarding()))
+			"forwarding_changed", !o.current.state.SameForwarding(state),
+			"unbound_forwarding_changed", !slices.Equal(o.current.state.unboundForwarding(), state.unboundForwarding()))
 	}
 	o.current = Snapshot{generation: generation, egressGeneration: egress, state: state}
 	o.pendingSet = false

@@ -17,6 +17,9 @@ func (r Route) hop() routeHop { return routeHop{r.InterfaceIndex, r.Gateway} }
 // from a local source without granting any interface a full default.
 type mainTable struct {
 	defaults, lower, upper []Route
+	// A strong-host egress can only send packets sourced on its own link.
+	// Keep that restriction out of unbound lookups and ICE candidate rank.
+	strongHost map[routeLink]bool
 }
 
 type routeExit struct {
@@ -84,14 +87,14 @@ func (m mainTable) resolve(addresses []Address) ([]routeExit, splitCoverage) {
 func (m mainTable) appendHalf(out []routeExit, a Address, half routeCoverage, specific []Route) ([]routeExit, routeSpecificity) {
 	// Destination specificity wins before source specificity or cost.
 	if len(specific) != 0 {
-		if next, local := appendWinners(out, a, half, specific); len(next) != len(out) {
+		if next, local := m.appendWinners(out, a, half, specific); len(next) != len(out) {
 			return next, local
 		}
 	}
-	return appendWinners(out, a, half, m.defaults)
+	return m.appendWinners(out, a, half, m.defaults)
 }
 
-func appendWinners(out []routeExit, a Address, half routeCoverage, routes []Route) ([]routeExit, routeSpecificity) {
+func (m mainTable) appendWinners(out []routeExit, a Address, half routeCoverage, routes []Route) ([]routeExit, routeSpecificity) {
 	start := len(out)
 	var best, local routeSpecificity
 	var metric uint32
@@ -99,6 +102,9 @@ func appendWinners(out []routeExit, a Address, half routeCoverage, routes []Rout
 		// Darwin reports scope, and policy lookups already identify a
 		// source and transport. Neither competes in the metric table.
 		if r.Origin != RouteMain || r.Scope != ScopeUnspecified || !r.matchesSource(a.IP) {
+			continue
+		}
+		if r.InterfaceIndex != a.InterfaceIndex && m.strongHost[r.link()] {
 			continue
 		}
 		prefix := r.specificity()
@@ -118,10 +124,10 @@ func appendWinners(out []routeExit, a Address, half routeCoverage, routes []Rout
 	return out, local
 }
 
-// Ordinary defaults need no second copy on every poll. Linux resolves
-// selectors before collapsing /1 pairs and binding prefixes to interfaces.
+// Ordinary defaults need no second copy on every poll. Resolve selectors
+// before collapsing /1 pairs and binding prefixes to interfaces.
 func (s State) forwarding() []routeExit {
-	if s.exits == nil {
+	if s.boundExits == nil {
 		exits, _ := mainTable{defaults: s.Routes}.resolve(s.Addresses)
 		return exits
 	}
@@ -129,10 +135,27 @@ func (s State) forwarding() []routeExit {
 	inactive := func(e routeExit) bool {
 		return !slices.ContainsFunc(s.Addresses, func(a Address) bool { return a.IP == e.source })
 	}
-	if !slices.ContainsFunc(s.exits, inactive) {
-		return s.exits
+	if !slices.ContainsFunc(s.boundExits, inactive) {
+		return s.boundExits
 	}
-	return slices.DeleteFunc(slices.Clone(s.exits), inactive)
+	return slices.DeleteFunc(slices.Clone(s.boundExits), inactive)
+}
+
+// Most platforms share one lookup for public egress and bound sockets.
+// Windows can redirect new traffic without moving an existing source.
+func (s State) unboundForwarding() []routeExit {
+	if s.unboundExits != nil {
+		s.boundExits = s.unboundExits
+	}
+	return s.forwarding()
+}
+
+func (s State) sameForwardingPaths(other State) bool {
+	if !s.SameForwarding(other) {
+		return false
+	}
+	return (s.unboundExits == nil && other.unboundExits == nil) ||
+		slices.Equal(s.unboundForwarding(), other.unboundForwarding())
 }
 
 // GainsExit compares effective next hops and source-specific gateway grants.

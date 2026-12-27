@@ -5,6 +5,7 @@ package networkstate
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"strconv"
 	"time"
@@ -100,11 +101,11 @@ func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 		break
 	}
 	addresses, metrics := collectWindowsAdapters(adapters, time.Now())
-	routes, err := defaultRoutes(metrics)
+	main, err := windowsMainTable(metrics)
 	if err != nil {
 		return State{}, err
 	}
-	return State{Addresses: addresses, Routes: routes}, ctx.Err()
+	return main.windowsState(addresses, windowsWeakHostSend), ctx.Err()
 }
 
 func collectWindowsAdapters(adapters *windows.IpAdapterAddresses, now time.Time) ([]Address, map[windowsAdapterMetricKey]uint32) {
@@ -238,14 +239,31 @@ func adapterClass(kind uint32, hardware bool) string {
 	}
 }
 
-func defaultRoutes(metrics map[windowsAdapterMetricKey]uint32) ([]Route, error) {
+func windowsWeakHostSend(link routeLink) bool {
+	row := windows.MibIpInterfaceRow{Family: windows.AF_INET6, InterfaceIndex: uint32(link.index)}
+	if link.v4 {
+		row.Family = windows.AF_INET
+	}
+	if err := windows.GetIpInterfaceEntry(&row); err != nil {
+		// An adapter can disappear between table reads. Use the Windows
+		// strong-host default until the next poll confirms an exception.
+		slog.Debug("windows_send_policy_unavailable", "interface_index", link.index, "ipv4", link.v4, "error", err)
+		return false
+	}
+	return row.WeakHostSend != 0
+}
+
+func windowsMainTable(metrics map[windowsAdapterMetricKey]uint32) (mainTable, error) {
 	var table *windows.MibIpForwardTable2
 	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &table); err != nil {
-		return nil, err
+		return mainTable{}, err
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
-	rawRows := table.Rows()
-	var collector windowsRouteCollector
+	return decodeWindowsRoutes(table.Rows(), metrics), nil
+}
+
+func decodeWindowsRoutes(rawRows []windows.MibIpForwardRow2, metrics map[windowsAdapterMetricKey]uint32) mainTable {
+	var main mainTable
 	for i := range rawRows {
 		row := &rawRows[i]
 		// Pre-filter before decoding raw sockaddrs so large VPN/split-tunnel
@@ -253,9 +271,9 @@ func defaultRoutes(metrics map[windowsAdapterMetricKey]uint32) ([]Route, error) 
 		if row.DestinationPrefix.PrefixLength > 1 || row.ValidLifetime == 0 || row.Loopback != 0 {
 			continue
 		}
-		collector.add(decodeWindowsForwardRow(row), metrics)
+		main.addWindowsRoute(decodeWindowsForwardRow(row), metrics)
 	}
-	return collector.defaults(), nil
+	return main
 }
 
 func decodeWindowsForwardRow(row *windows.MibIpForwardRow2) windowsForwardRow {

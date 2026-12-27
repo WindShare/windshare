@@ -163,12 +163,10 @@ func TestDecodeWindowsForwardRow(t *testing.T) {
 		upper.NextHop.Family = windows.AF_INET
 		upper.ValidLifetime = 3600
 
-		var collector windowsRouteCollector
 		metrics := map[windowsAdapterMetricKey]uint32{{index: 7, family: 4}: 5}
-		collector.add(decodeWindowsForwardRow(&lower), metrics)
-		collector.add(decodeWindowsForwardRow(&upper), metrics)
-		want := []Route{{InterfaceIndex: 7, Family: 4, Metric: 5}}
-		if got := collector.defaults(); !slices.Equal(got, want) {
+		table := decodeWindowsRoutes([]windows.MibIpForwardRow2{lower, upper}, metrics)
+		want := []Route{{InterfaceIndex: 7, Family: 4, Metric: 5, destinationBits: 1}}
+		if got := table.candidateDefaults(); !slices.Equal(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
