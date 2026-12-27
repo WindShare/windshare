@@ -8,16 +8,6 @@ import (
 	"time"
 )
 
-func collectWindowsDefaultRoutes(rows []windowsForwardRow, metrics map[windowsAdapterMetricKey]uint32) []Route {
-	var routes []Route
-	for _, row := range rows {
-		if route, ok := windowsDefaultRoute(row, metrics); ok {
-			routes = append(routes, route)
-		}
-	}
-	return routes
-}
-
 func TestWindowsDefaultRoutes(t *testing.T) {
 	t.Run("on-link IPv4 default with AF_UNSPEC next hop keeps IPv4 family", func(t *testing.T) {
 		metrics := map[windowsAdapterMetricKey]uint32{{index: 7, family: 4}: 5}
@@ -326,4 +316,306 @@ func TestWindowsDefaultRoutesEdgeCases(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
+}
+
+func TestWindowsSplitDefaultRoutes(t *testing.T) {
+	t.Run("complementary IPv4 and IPv6 /1 split-default pairs are recognized", func(t *testing.T) {
+		metrics := map[windowsAdapterMetricKey]uint32{
+			{index: 5, family: 4}: 35,
+			{index: 7, family: 4}: 5,
+			{index: 7, family: 6}: 10,
+		}
+		rows := []windowsForwardRow{
+			// Physical Wi-Fi /0 default.
+			{
+				InterfaceIndex: 5,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				PrefixLength:   0,
+				NextHop:        netip.MustParseAddr("192.168.1.1"),
+				ValidLifetime:  3600,
+				Metric:         10,
+			},
+			// On-link IPv4 VPN /1 halves (mixing AF_UNSPEC and 0.0.0.0 on-link next hops).
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.Addr{},
+				ValidLifetime:  3600,
+				Metric:         0,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("128.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("0.0.0.0"),
+				ValidLifetime:  3600,
+				Metric:         0,
+			},
+			// On-link IPv6 VPN /1 halves.
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("::"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("::"),
+				ValidLifetime:  3600,
+				Metric:         2,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("8000::"),
+				PrefixLength:   1,
+				NextHop:        netip.Addr{},
+				ValidLifetime:  3600,
+				Metric:         2,
+			},
+		}
+		got := collectWindowsDefaultRoutes(rows, metrics)
+		want := []Route{
+			{InterfaceIndex: 5, Gateway: netip.MustParseAddr("192.168.1.1"), Family: 4, Metric: 45},
+			{InterfaceIndex: 7, Family: 4, Metric: 5},
+			{InterfaceIndex: 7, Family: 6, Metric: 12},
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("observer egressView and EgressGenerationID track IPv6 VPN with /1 split defaults", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		metrics := map[windowsAdapterMetricKey]uint32{
+			{index: 5, family: 4}: 35,
+			{index: 7, family: 6}: 5,
+		}
+		rows := []windowsForwardRow{
+			{
+				InterfaceIndex: 5,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				PrefixLength:   0,
+				NextHop:        netip.MustParseAddr("192.168.1.1"),
+				ValidLifetime:  3600,
+				Metric:         10,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("::"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("::"),
+				ValidLifetime:  3600,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("8000::"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("::"),
+				ValidLifetime:  3600,
+			},
+		}
+		routes := collectWindowsDefaultRoutes(rows, metrics)
+		var obs Observer
+		snap1, changed := obs.Observe(State{
+			Addresses: []Address{
+				{IP: netip.MustParseAddr("192.168.1.50"), InterfaceIndex: 5, InterfaceName: "Wi-Fi", Class: ClassWiFi},
+				{IP: netip.MustParseAddr("2001:db8:2::2"), InterfaceIndex: 7, InterfaceName: "Wintun", Class: ClassVPN},
+			},
+			Routes: routes,
+		}, now)
+		if !changed {
+			t.Fatal("expected initial snapshot")
+		}
+		if !slices.ContainsFunc(snap1.State().egressView().Addresses, func(a Address) bool {
+			return a.IP == netip.MustParseAddr("2001:db8:2::2")
+		}) {
+			t.Fatalf("expected VPN global IPv6 in egressView, got routes=%+v", snap1.Routes())
+		}
+		snap2, changed := obs.Observe(State{
+			Addresses: []Address{
+				{IP: netip.MustParseAddr("192.168.1.50"), InterfaceIndex: 5, InterfaceName: "Wi-Fi", Class: ClassWiFi},
+				{IP: netip.MustParseAddr("2001:db8:2::3"), InterfaceIndex: 7, InterfaceName: "Wintun", Class: ClassVPN},
+			},
+			Routes: routes,
+		}, now.Add(time.Second))
+		if !changed {
+			t.Fatal("expected updated snapshot")
+		}
+		if snap2.EgressGenerationID() <= snap1.EgressGenerationID() {
+			t.Fatalf("EgressGenerationID did not advance: %d -> %d", snap1.EgressGenerationID(), snap2.EgressGenerationID())
+		}
+	})
+
+	t.Run("gateway-backed /1 pairs preserve IPv4 gateway, IPv6 link-local zone, and combined metrics", func(t *testing.T) {
+		metrics := map[windowsAdapterMetricKey]uint32{
+			{index: 7, family: 4}: 5,
+			{index: 9, family: 6}: 50,
+		}
+		rows := []windowsForwardRow{
+			// Duplicate lower half with higher then lower metric; upper half has metric 20.
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         30,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("0.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         10,
+			},
+			{
+				InterfaceIndex: 7,
+				Destination:    netip.MustParseAddr("128.0.0.0"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("10.8.0.1"),
+				ValidLifetime:  3600,
+				Metric:         20,
+			},
+			// IPv6 link-local gateway with saturating metric addition.
+			{
+				InterfaceIndex: 9,
+				Destination:    netip.MustParseAddr("::"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("fe80::1"),
+				ValidLifetime:  3600,
+				Metric:         10,
+			},
+			{
+				InterfaceIndex: 9,
+				Destination:    netip.MustParseAddr("8000::"),
+				PrefixLength:   1,
+				NextHop:        netip.MustParseAddr("fe80::1"),
+				ValidLifetime:  3600,
+				Metric:         math.MaxUint32 - 5,
+			},
+		}
+		got := collectWindowsDefaultRoutes(rows, metrics)
+		want := []Route{
+			{
+				InterfaceIndex: 7,
+				Gateway:        netip.MustParseAddr("10.8.0.1"),
+				Family:         4,
+				Metric:         25, // max(min(35, 15), 25)
+			},
+			{
+				InterfaceIndex: 9,
+				Gateway:        netip.MustParseAddr("fe80::1%9"),
+				Family:         6,
+				Metric:         math.MaxUint32,
+			},
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("incomplete, mismatched, malformed, and ineligible /1 routes are rejected", func(t *testing.T) {
+		metrics := map[windowsAdapterMetricKey]uint32{
+			{index: 7, family: 4}: 5,
+			{index: 8, family: 4}: 5,
+			{index: 7, family: 6}: 5,
+			{index: 8, family: 6}: 5,
+		}
+		cases := []struct {
+			name string
+			rows []windowsForwardRow
+		}{
+			{
+				name: "lower IPv4 half alone",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("0.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "upper IPv4 half alone",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("128.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "lower IPv6 half alone",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("::"), PrefixLength: 1, ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "upper IPv6 half alone",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("8000::"), PrefixLength: 1, ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "mismatched interface index",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("0.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 8, Destination: netip.MustParseAddr("128.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "mismatched gateway",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("0.0.0.0"), PrefixLength: 1, NextHop: netip.MustParseAddr("10.8.0.1"), ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("128.0.0.0"), PrefixLength: 1, NextHop: netip.MustParseAddr("10.8.0.2"), ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "gateway-backed half does not pair with on-link half",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("0.0.0.0"), PrefixLength: 1, NextHop: netip.MustParseAddr("10.8.0.1"), ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("128.0.0.0"), PrefixLength: 1, NextHop: netip.MustParseAddr("0.0.0.0"), ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "mismatched IP families",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("0.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("8000::"), PrefixLength: 1, ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "non-canonical /1 destinations with host bits set",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("0.0.0.1"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("128.0.0.1"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("192.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("::1"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("8000::1"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("c000::"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("::ffff:0.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "expired or loopback upper half prevents pairing",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("0.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("128.0.0.0"), PrefixLength: 1, ValidLifetime: 0},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("128.0.0.0"), PrefixLength: 1, ValidLifetime: 3600, Loopback: 1},
+				},
+			},
+			{
+				name: "inactive adapter /1 pair is rejected",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 99, Destination: netip.MustParseAddr("0.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+					{InterfaceIndex: 99, Destination: netip.MustParseAddr("128.0.0.0"), PrefixLength: 1, ValidLifetime: 3600},
+				},
+			},
+			{
+				name: "longer prefixes are rejected",
+				rows: []windowsForwardRow{
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("0.0.0.0"), PrefixLength: 2, ValidLifetime: 3600},
+					{InterfaceIndex: 7, Destination: netip.MustParseAddr("128.0.0.0"), PrefixLength: 2, ValidLifetime: 3600},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := collectWindowsDefaultRoutes(tc.rows, metrics); len(got) != 0 {
+					t.Fatalf("got %+v, want empty", got)
+				}
+			})
+		}
+	})
 }

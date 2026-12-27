@@ -245,19 +245,17 @@ func defaultRoutes(metrics map[windowsAdapterMetricKey]uint32) ([]Route, error) 
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
 	rawRows := table.Rows()
-	var routes []Route
+	var collector windowsRouteCollector
 	for i := range rawRows {
 		row := &rawRows[i]
 		// Pre-filter before decoding raw sockaddrs so large VPN/split-tunnel
 		// routing tables do not decode every non-default prefix.
-		if row.DestinationPrefix.PrefixLength != 0 || row.ValidLifetime == 0 || row.Loopback != 0 {
+		if row.DestinationPrefix.PrefixLength > 1 || row.ValidLifetime == 0 || row.Loopback != 0 {
 			continue
 		}
-		if route, ok := windowsDefaultRoute(decodeWindowsForwardRow(row), metrics); ok {
-			routes = append(routes, route)
-		}
+		collector.add(decodeWindowsForwardRow(row), metrics)
 	}
-	return routes, nil
+	return collector.defaults(), nil
 }
 
 func decodeWindowsForwardRow(row *windows.MibIpForwardRow2) windowsForwardRow {
