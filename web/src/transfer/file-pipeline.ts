@@ -1,5 +1,5 @@
-import type { FileGeometry } from '../content/geometry'
-import type { OpenedRevision, RevisionReader } from '../content/session-services'
+import type { OpenedRevision } from '../content/session-services'
+import { RevisionQueue, type RevisionQueueOptions, type RevisionReservation } from './revision-queue'
 import type { TransferOutputCapabilities } from './output-port'
 
 // Keep at most one successor per writer and bound sender pressure independently
@@ -24,18 +24,15 @@ class FileSlots {
   get peak(): number { return this.#peak }
   get waits(): number { return this.#waits }
   get full(): boolean { return this.#used >= this.limit }
-  get overbooked(): boolean { return this.#used > this.limit }
-
-  protected claim(): Release {
-    this.#used += 1
-    this.#peak = Math.max(this.#peak, this.#used)
-    return this.#release
-  }
 
   async take(): Promise<Release> {
     const signal = this.#signal
     signal.throwIfAborted()
-    if (!this.full) return this.claim()
+    if (!this.full) {
+      this.#used += 1
+      this.#peak = Math.max(this.#peak, this.#used)
+      return this.#release
+    }
     this.#waits += 1
     await new Promise<void>((resolve, reject) => {
       const wake = () => {
@@ -53,7 +50,7 @@ class FileSlots {
   }
 
   readonly #release = () => {
-    const next = this.overbooked ? undefined : this.#waiting.values().next().value
+    const next = this.#waiting.values().next().value
     if (next === undefined) this.#used -= 1
     else {
       this.#waiting.delete(next)
@@ -62,107 +59,79 @@ class FileSlots {
   }
 }
 
-// Count outstanding opens as well as ready and writing files. A vacancy
-// already covered by a slow OPEN is not demand for a speculative retry.
-class WriterDemand extends FileSlots {
-  #opening = 0
-  peakOpening = 0
-  lookaheadOpens = 0
-  capacityDeferrals = 0
-  sourceBusyDeferrals = 0
-  checkpointContinuations = 0
-
-  register(): Release { return this.claim() }
-
-  async open(reader: RevisionReader, fileId: Uint8Array, signal: AbortSignal): Promise<OpenedRevision> {
-    this.#opening += 1
-    this.peakOpening = Math.max(this.peakOpening, this.#opening)
-    if (this.overbooked) this.lookaheadOpens += 1
-    try { return await reader.open(fileId, signal) }
-    finally { this.#opening -= 1 }
-  }
+interface FileResources {
+  readonly window: FileSlots
+  readonly writers: FileSlots
+  readonly revisions: RevisionQueue
+  checkpointContinuations: number
 }
 
 export class FileAdmission {
-  readonly #window: FileSlots
-  readonly #writers: FileSlots
-  readonly #demand: WriterDemand
+  readonly #resources: FileResources
   #releaseWindow: Release | undefined
-  #releaseDemand: Release | undefined
   #releaseWriter: Release | undefined
-  #continued = false
+  #reservation: RevisionReservation | undefined
+  #retirement: Promise<void> | undefined
 
-  constructor(window: FileSlots, writers: FileSlots, demand: WriterDemand) {
-    this.#window = window
-    this.#writers = writers
-    this.#demand = demand
+  constructor(resources: FileResources) {
+    this.#resources = resources
   }
 
   async prepare(): Promise<void> {
-    this.#releaseWindow ??= await this.#window.take()
+    this.#releaseWindow ??= await this.#resources.window.take()
   }
 
-  get isLookahead(): boolean {
-    return this.#releaseDemand === undefined ? this.#demand.full : this.#demand.overbooked
+  async openForWrite(fileId: Uint8Array): Promise<OpenedRevision> {
+    const { revisions, writers } = this.#resources
+    this.#reservation = await revisions.open(fileId)
+    this.#releaseWriter = await writers.take()
+    const { revision } = this.#reservation
+    // A single reply can overlap the next open. Streaming reads hold their
+    // place so a long download cannot strand a queue of unused leases.
+    if (revision.descriptor.geometry.blockCount <= 1n) this.yieldWindow()
+    return revision
   }
 
-  open(reader: RevisionReader, fileId: Uint8Array, signal: AbortSignal): Promise<OpenedRevision> {
-    this.#releaseDemand ??= this.#demand.register()
-    return this.#demand.open(reader, fileId, signal)
+  finishReading(): void {
+    this.#retirement = this.#reservation?.retire().then(() => this.yieldWindow())
   }
 
-  async deferUntilNeeded(reason: 'capacity' | 'source-busy'): Promise<void> {
-    if (reason === 'capacity') this.#demand.capacityDeferrals += 1
-    else this.#demand.sourceBusyDeferrals += 1
-    // Do not reserve a physical writer during backoff. An already prepared
-    // sibling may need it to finish reading and free the sender's capacity.
-    this.#releaseDemand?.()
-    this.#releaseDemand = undefined
-    this.#releaseDemand = await this.#demand.take()
-  }
-
-  async beginOutput(geometry: FileGeometry): Promise<void> {
-    this.#releaseWriter = await this.#writers.take()
-    // A single reply can overlap the next open. Streaming files keep their
-    // window slots so long reads cannot strand a queue of unused leases.
-    if (geometry.blockCount <= 1n) this.releaseWindow()
-  }
-
-  retry(kind: 'checkpoint' | 'restart'): void {
-    // Preserve a stream's place once, without retaining a writer or lease.
-    // A repeatedly interrupted file then rejoins the ordinary FIFO.
-    if (kind === 'checkpoint' && this.#releaseWindow !== undefined && !this.#continued) {
-      this.#continued = true
-      this.#demand.checkpointContinuations += 1
-    } else this.releaseWindow()
-  }
-
-  releaseWindow(): void {
-    this.#releaseWindow?.()
-    this.#releaseWindow = undefined
-  }
-
-  finishOutput(): void {
+  async finishAttempt(): Promise<void> {
+    // A shared read may still own the lease after local output is settled.
     this.#releaseWriter?.()
     this.#releaseWriter = undefined
-    this.#releaseDemand?.()
-    this.#releaseDemand = undefined
+    this.#reservation?.releaseDemand()
+    await (this.#retirement ?? this.#reservation?.retire())
+    this.#reservation = undefined
+    this.#retirement = undefined
+  }
+
+  retry(madeProgress: boolean): void {
+    if (madeProgress && this.#releaseWindow !== undefined) this.#resources.checkpointContinuations += 1
+    else this.yieldWindow()
+  }
+
+  yieldWindow(): void {
+    this.#releaseWindow?.()
+    this.#releaseWindow = undefined
   }
 }
 
 export class FilePipeline {
   readonly #files: FileSlots
-  readonly #window: FileSlots
-  readonly #demand: WriterDemand
-  readonly #writers: FileSlots
+  readonly #resources: FileResources
   readonly #active = new Set<Promise<void>>()
 
-  constructor(output: TransferOutputCapabilities, signal: AbortSignal) {
+  constructor(output: TransferOutputCapabilities, options: RevisionQueueOptions) {
+    const { signal } = options
     const writers = Math.max(1, output.maxConcurrentFiles)
     const window = Math.min(writers, MAX_REVISION_WINDOW)
-    this.#window = new FileSlots(window, signal)
-    this.#demand = new WriterDemand(writers, signal)
-    this.#writers = new FileSlots(writers, signal)
+    this.#resources = {
+      window: new FileSlots(window, signal),
+      writers: new FileSlots(writers, signal),
+      revisions: new RevisionQueue(writers, output.partialOutput ? window : 0, options),
+      checkpointContinuations: 0,
+    }
     // Retiring leases and retrying files still count against the discovery
     // window. Preserve the original window for all-or-nothing outputs.
     this.#files = new FileSlots(output.partialOutput ? writers + window : writers, signal)
@@ -178,7 +147,7 @@ export class FilePipeline {
   }
 
   forFile(): FileAdmission {
-    return new FileAdmission(this.#window, this.#writers, this.#demand)
+    return new FileAdmission(this.#resources)
   }
 
   async drain(): Promise<void> {
@@ -186,14 +155,11 @@ export class FilePipeline {
   }
 
   get stats() {
+    const { window, writers, revisions, checkpointContinuations } = this.#resources
     return {
-      revisionWindow: this.#window.limit, writerLimit: this.#writers.limit,
-      peakOpening: this.#demand.peakOpening, peakWriters: this.#writers.peak,
-      windowWaits: this.#window.waits, writerWaits: this.#writers.waits,
-      lookaheadOpens: this.#demand.lookaheadOpens,
-      capacityDeferrals: this.#demand.capacityDeferrals,
-      sourceBusyDeferrals: this.#demand.sourceBusyDeferrals,
-      checkpointContinuations: this.#demand.checkpointContinuations,
+      revisionWindow: window.limit, writerLimit: writers.limit,
+      peakWriters: writers.peak, windowWaits: window.waits, writerWaits: writers.waits,
+      checkpointContinuations, ...revisions.stats,
     }
   }
 }

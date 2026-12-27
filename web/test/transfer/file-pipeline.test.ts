@@ -137,7 +137,7 @@ describe('file pipeline', () => {
     expect(share.releases).toEqual([1, 1])
   })
 
-  it('continues a checkpointed stream once before yielding to a queued long file', async () => {
+  it('continues a stream on each durable advance before admitting a queued long file', async () => {
     const share = fixture(2, 16)
     let saved: readonly ByteRange[] = []
     const order: string[] = []
@@ -164,10 +164,34 @@ describe('file pipeline', () => {
       }),
     })
     expect(await job.run()).toMatchObject({ status: 'completed', completedFiles: 2n, completedBytes: 32n })
-    expect(order).toEqual(['0', '0', '1', '0'])
-    expect(starts).toEqual([0n, 4n, 0n, 8n])
+    expect(order).toEqual(['0', '0', '0', '1'])
+    expect(starts).toEqual([0n, 4n, 8n, 0n])
     expect(share.releases).toEqual([1, 1, 1, 1])
-    expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({ checkpointContinuations: 1 }))
+    expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({ checkpointContinuations: 2 }))
+  })
+
+  it('yields on a stalled reopen even with an existing checkpoint', async () => {
+    const share = fixture(2, 16)
+    const order: string[] = []
+    const saved = [{ start: 0n, end: 8n }]
+    const job = new TransferJob({
+      ...share,
+      broker: {
+        readRange: async function* (...args) {
+          if (order.length === 1) throw new RevisionLeaseExpiredError()
+          yield* share.broker.readRange(...args)
+        },
+      },
+      output: destination(1, async request => {
+        const name = request.path.at(-1)!
+        order.push(name)
+        return outputFile({ completedRanges: name === '0' ? saved : [] })
+      }),
+    })
+    expect(await job.run()).toMatchObject({ status: 'completed', completedBytes: 32n })
+    expect(order).toEqual(['0', '1', '0'])
+    expect(share.readRanges.map(range => range.start)).toEqual([0n, 8n])
+    expect(job.progress().materializedBytes).toBe(32n)
   })
 
   it('returns both slots before retrying a discarded publication with a prepared sibling', async () => {

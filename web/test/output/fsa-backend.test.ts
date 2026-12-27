@@ -197,8 +197,7 @@ describe('FSA backend safety boundaries', () => {
 
     const signal = new AbortController().signal
     const outcome = await transferSingleFile({
-      pipeline: new FilePipeline(session.transferOutput.capabilities, signal),
-      revisions,
+      pipeline: new FilePipeline(session.transferOutput.capabilities, { signal, reader: revisions }),
       broker,
       output: session.transferOutput,
       signal,

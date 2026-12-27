@@ -206,9 +206,11 @@ upgrades (`pnpm --dir web run test:browser:interop --project chrome --headed` se
 
 Folder and browser-workspace downloads use four writers and a four-file revision window.
 Single-block files leave the window on writer admission, streams after lease handoff.
-Only writers fetch content. A checkpointed stream can keep its place for one retry.
-Speculative opens rejected for capacity or a source lock wait for writer demand.
-The `file_pipeline` trace reports concurrent opens, writers, waits and deferrals.
+Only writers fetch content. Streams keep their place while retries save new bytes.
+Early locks, unverifiable revisions and open timeouts are checked once at writer demand.
+The sender gets one extra lease request initially. Successful probes grow that limit
+one slot at a time. A refusal suspends extra leases until after Retry-After.
+The `file_pipeline` trace reports concurrency, waits and recovery.
 Direct folder saving uses per-task Web Locks and IndexedDB checkpoints.
 Compare runs across the same completion boundary: handing a
 ZIP or browser-workspace file to the browser download manager is not equivalent to a folder

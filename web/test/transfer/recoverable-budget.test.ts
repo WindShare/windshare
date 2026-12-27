@@ -15,6 +15,7 @@ import { TransferJob } from '../../src/transfer/job'
 import { gate, id, makeShareFixture, outputFile } from './share-fixture'
 
 const selection = new SelectionPolicy(true).snapshot()
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
 function protocolCorrelation() {
   return Object.freeze({
@@ -51,16 +52,18 @@ function leaseOperationError(code: number): RemoteOperationError {
 describe('TransferJob recoverable remote budget exhaustion', () => {
   it('parks refused lookaheads and retries only as many files as writers become available', async () => {
     vi.useFakeTimers()
-    const first = gate(), rest = gate()
+    const first = gate(), second = gate(), rest = gate()
     try {
-      const fixture = makeShareFixture([10, 11, 12, 13, 14, 15].map(seed => ({
-        seed, name: String(seed), bytes: new Uint8Array(seed < 12 ? 4 : 16),
+      const fixture = makeShareFixture([10, 11, 12, 13, 14, 15, 16].map(seed => ({
+        seed, name: String(seed), bytes: new Uint8Array(seed < 13 ? 4 : 16),
       })))
-      let live = 0
+      let live = 0, capacity = 5
       let refusals = 0
       const open: RevisionReader['open'] = async (fileId, signal) => {
-        if (live === 4) {
+        if (live >= capacity) {
           refusals += 1
+          // Both probes are in flight before the first refusal closes lookahead.
+          await delay(1)
           throw capacityBusyError(250)
         }
         live += 1
@@ -72,26 +75,93 @@ describe('TransferJob recoverable remote budget exhaustion', () => {
         ...fixture, selection, revisions: { open }, onPipelineDrained: drained,
         output: {
           sessionId: 'full', capabilities: { maxConcurrentFiles: 4, resumable: true, partialOutput: true },
-          openFile: async request => outputFile({ writeAt: () => request.path.at(-1) === '10' ? first.promise : rest.promise }),
+          openFile: async request => {
+            const write = [first, second][Number(request.path.at(-1)) - 10] ?? rest
+            return outputFile({ writeAt: () => write.promise })
+          },
         },
       })
       const run = job.run()
+      // A different receiver takes one slot while the first probe is held.
+      await vi.advanceTimersByTimeAsync(0)
+      expect(live).toBe(5)
+      capacity = 4
+      first.resolve()
       await vi.advanceTimersByTimeAsync(65_000)
       expect(refusals).toBe(2)
       expect(live).toBe(4)
       expect(job.progress()).toMatchObject({ capacityWaitVisible: false, capacityWaitAttempts: 0 })
-      first.resolve()
-      await vi.advanceTimersByTimeAsync(0)
       expect(fixture.openedFileIds).toHaveLength(5)
+      second.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fixture.openedFileIds).toHaveLength(6)
       expect(refusals).toBe(2)
       rest.resolve()
       await vi.advanceTimersByTimeAsync(0)
-      expect(await run).toMatchObject({ status: 'completed', completedFiles: 6n })
+      expect(await run).toMatchObject({ status: 'completed', completedFiles: 7n })
       expect(live).toBe(0)
       expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({ capacityDeferrals: 2 }))
     } finally {
       first.resolve()
+      second.resolve()
       rest.resolve()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([false, true])('backs off lookahead across files and probes for recovery (capacity restored=%s)', async restored => {
+    vi.useFakeTimers({ now: 0 })
+    try {
+      const count = 80, writers = 4, retryAfter = 250
+      const fixture = makeShareFixture(Array.from({ length: count }, (_, i) => ({
+        seed: i + 10, name: String(i), bytes: new Uint8Array(4),
+      })))
+      const refusedAt = new Map<number, number>()
+      const acceptedAfterRefusal: number[] = []
+      let live = 0, peak = 0, refused = 0
+      const open: RevisionReader['open'] = async (fileId, signal) => {
+        const previous = refusedAt.get(fileId[0]!)
+        if (previous !== undefined) acceptedAfterRefusal.push(Date.now() - previous)
+        await delay(5)
+        const limit = restored && Date.now() >= retryAfter ? writers * 2 : writers
+        if (live >= limit) {
+          refused += 1
+          await delay(5)
+          refusedAt.set(fileId[0]!, Date.now())
+          throw capacityBusyError(retryAfter)
+        }
+        live += 1
+        peak = Math.max(peak, live)
+        await delay(5)
+        const revision = await fixture.revisions.open(fileId, signal)
+        return { ...revision, release: async () => {
+          await revision.release()
+          setTimeout(() => { live -= 1 }, 5)
+        } }
+      }
+      const job = new TransferJob({
+        ...fixture, selection, revisions: { open },
+        output: {
+          sessionId: 'small-files', capabilities: { maxConcurrentFiles: writers, resumable: true, partialOutput: true },
+          openFile: async () => outputFile({ writeAt: () => delay(10), commit: () => delay(10) }),
+        },
+      })
+      const run = job.run()
+      await vi.runAllTimersAsync()
+      expect(await run).toMatchObject({ status: 'completed', completedFiles: BigInt(count) })
+      expect(live).toBe(0)
+      if (restored) expect(peak).toBeGreaterThan(writers + 1)
+      else expect(peak).toBe(writers)
+      expect(peak).toBeLessThanOrEqual(2 * writers)
+      expect(refused).toBeGreaterThan(0)
+      expect(acceptedAfterRefusal).toHaveLength(refused)
+      expect(Math.min(...acceptedAfterRefusal)).toBeGreaterThanOrEqual(retryAfter)
+      // Even with a full sender, the initial wave and occasional probes
+      // should cost far less than a fresh Retry-After for each batch.
+      expect(refused).toBeLessThanOrEqual(writers)
+      const sequentialBatches = count / writers * 30
+      expect(Date.now()).toBeLessThan(sequentialBatches + retryAfter)
+    } finally {
       vi.useRealTimers()
     }
   })

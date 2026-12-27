@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { DirectoryFailureError } from '../../src/catalog/client'
 import {
   DIRECTORY_FAILURE_CODE_PERMISSION,
@@ -232,8 +232,17 @@ describe('TransferJob source revision failure summary', () => {
     expect(result.contentWarning?.completedFileCount).toBe(0n)
     expect(result.contentWarning?.missingFiles).toHaveLength(SOURCE_FAILURE_SAMPLE_LIMIT)
   })
+})
 
-  it.each([true, false])('confirms a busy lookahead once at writer demand (released=%s)', async released => {
+describe('TransferJob speculative source failures', () => {
+  it.each([
+    [REVISION_CODE_BUSY, true, 'completed'],
+    [REVISION_CODE_BUSY, false, 'partial'],
+    [REVISION_CODE_UNAVAILABLE, true, 'completed'],
+    [REVISION_CODE_UNAVAILABLE, false, 'paused'],
+    ['timeout', true, 'completed'],
+    ['timeout', false, 'paused'],
+  ] as const)('confirms early open error %s once at writer demand (released=%s)', async (code, released, status) => {
     const fixture = makeShareFixture([20, 21].map(seed => ({ seed, name: String(seed), bytes: FILE_PAYLOAD })))
     const firstProbe = gate()
     let committed = false
@@ -245,7 +254,10 @@ describe('TransferJob source revision failure summary', () => {
           if (fileId[0] === 21) {
             probes.push(committed)
             firstProbe.resolve()
-            if (!committed || !released) throw remoteRevisionError(REVISION_CODE_BUSY)
+            if (!committed || !released) {
+              if (code === 'timeout') throw new DOMException('OPEN timed out', 'TimeoutError')
+              throw remoteRevisionError(code)
+            }
           }
           return fixture.revisions.open(fileId)
         },
@@ -260,11 +272,48 @@ describe('TransferJob source revision failure summary', () => {
       },
     }).run()
     expect(probes).toEqual([false, true])
-    expect(result).toMatchObject(released
-      ? { status: 'completed', completedFiles: 2n, failedFiles: 0n }
-      : { status: 'partial', completedFiles: 1n, failedFiles: 1n })
+    expect(result).toMatchObject({ status, completedFiles: released ? 2n : 1n })
+    expect(result.failedFiles).toBe(released || code === 'timeout' ? 0n : 1n)
   })
 
+  it('admits a refused file before fresh lookahead can keep filling its place', async () => {
+    const fixture = makeShareFixture(Array.from({ length: 24 }, (_, i) => ({
+      seed: i + 10, name: String(i), bytes: FILE_PAYLOAD,
+    })))
+    const writes: string[] = []
+    let probes = 0
+    vi.useFakeTimers()
+    try {
+      const run = new TransferJob({
+        ...fixture, selection,
+        revisions: {
+          open: async fileId => {
+            if (fileId[0] === 14 && ++probes === 1) throw remoteRevisionError(REVISION_CODE_BUSY)
+            return fixture.revisions.open(fileId)
+          },
+        },
+        output: {
+          sessionId: 'busy-lookahead',
+          capabilities: { maxConcurrentFiles: 4, resumable: true, partialOutput: true },
+          openFile: async request => {
+            const name = request.path.at(-1)!
+            writes.push(name)
+            // Stagger completions so the ready queue never drains on its own.
+            return outputFile({ commit: () => new Promise(resolve => setTimeout(resolve, 100 + Number(name))) })
+          },
+        },
+      }).run()
+      await vi.runAllTimersAsync()
+      expect(await run).toMatchObject({ status: 'completed', completedFiles: 24n })
+      expect(probes).toBe(2)
+      expect(writes.slice(0, 8)).toContain('4')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('TransferJob busy sources', () => {
   it('isolates source-busy files while completing healthy siblings', async () => {
     const healthy = { seed: 20, name: 'healthy.txt', bytes: FILE_PAYLOAD }
     const busy = { seed: 21, name: 'budget.xlsx', bytes: FILE_PAYLOAD }

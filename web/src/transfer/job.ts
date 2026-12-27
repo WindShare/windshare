@@ -148,12 +148,15 @@ export class TransferJob {
   constructor(options: TransferJobOptions) {
     this.transferJobId = options.transferJobId ?? createTaskId()
     this.#options = options
-    this.#pipeline = new FilePipeline(options.output.capabilities, this.#abort.signal)
     this.#tracker = new TransferProgressTracker(
       this.transferJobId,
       progress => options.onProgress?.(progress),
       options.output.sessionId,
     )
+    this.#pipeline = new FilePipeline(options.output.capabilities, {
+      signal: this.#abort.signal, reader: options.revisions,
+      onCapacityWait: (delta, ms, attempt) => this.#tracker.observeCapacityWait(delta, ms, attempt),
+    })
   }
 
   pause(reason: ReceivePauseReason = 'user'): void {
@@ -447,7 +450,6 @@ export class TransferJob {
     }
     const context: FileTransferContext = {
       pipeline: this.#pipeline,
-      revisions: this.#options.revisions,
       broker: this.#options.broker,
       output: this.#options.output,
       signal: this.#abort.signal,
@@ -460,7 +462,6 @@ export class TransferJob {
       onInitialCoverage: bytes => this.#tracker.observeInitialCoverage(bytes),
       onObjectBytes: this.#onObjectBytes,
       onWriteCoverageChange: delta => this.#tracker.observeWriteCoverageChange(delta),
-      onCapacityWait: (delta, ms, attempt) => this.#tracker.observeCapacityWait(delta, ms, attempt),
       remainingWork: this.#remainingWork,
     }
     try {
