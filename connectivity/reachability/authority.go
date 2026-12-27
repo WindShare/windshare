@@ -24,17 +24,18 @@ type resource struct {
 	cancel         context.CancelFunc
 }
 type Authority struct {
-	mu             sync.Mutex
-	maintenance    sync.Mutex
-	observation    sync.Mutex
-	config         Config
-	gateways       []gatewayCandidate
-	holds          creationHolds
-	demands        map[string]Demand
-	resources      map[resourceKey]*resource
-	changes        chan struct{}
-	retiredThrough uint64
-	closed         bool
+	mu                sync.Mutex
+	maintenance       sync.Mutex
+	observation       sync.Mutex
+	config            Config
+	gateways          []gatewayCandidate
+	catalogGeneration uint64
+	holds             creationHolds
+	demands           map[string]Demand
+	resources         map[resourceKey]*resource
+	changes           chan struct{}
+	retiredThrough    uint64
+	closed            bool
 }
 
 func New(config Config) *Authority {
@@ -59,9 +60,6 @@ func New(config Config) *Authority {
 	if config.OperationTimeout <= 0 {
 		config.OperationTimeout = DefaultOperationTimeout
 	}
-	if len(config.Gateways) > DefaultCapacity {
-		config.Gateways = config.Gateways[:DefaultCapacity]
-	}
 	gateways := gatewayCandidates(config.Gateways)
 	config.Gateways = nil
 	return &Authority{
@@ -70,6 +68,20 @@ func New(config Config) *Authority {
 		changes: make(chan struct{}, 1),
 	}
 }
+
+// SetGateways publishes the shared discovery snapshot for new resources.
+// Surviving resources retain their immutable creation plans and lease owners.
+func (a *Authority) SetGateways(generation uint64, gateways []Gateway) {
+	candidates := gatewayCandidates(gateways)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || generation <= a.catalogGeneration {
+		return
+	}
+	a.catalogGeneration = generation
+	a.gateways = candidates
+}
+
 func (a *Authority) Changes() <-chan struct{}        { return a.changes }
 func (a *Authority) Grace() time.Duration            { return a.config.Grace }
 func (a *Authority) OperationTimeout() time.Duration { return a.config.OperationTimeout }

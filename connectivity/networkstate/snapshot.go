@@ -132,11 +132,46 @@ func (a State) SameNetwork(b State) bool {
 	return a.SameBindings(b) && slices.Equal(a.scopedDefaults(), b.scopedDefaults())
 }
 
-// SameBindings compares the link, source and gateway evidence that an
-// existing allocation depends on. New allocations see the full snapshot.
+// SameBindings compares all sources in the two views, independent of ICE rank.
 func (a State) SameBindings(b State) bool {
-	return a.sameLinks(b) && slices.Equal(a.forwarding(), b.forwarding()) &&
+	return a.SameGatewayInputs(b) && a.SameForwarding(b)
+}
+
+func (a State) SameForwarding(b State) bool {
+	return slices.Equal(a.forwarding(), b.forwarding())
+}
+
+// SameGatewayInputs excludes forwarding overrides that grant no new mappings.
+func (a State) SameGatewayInputs(b State) bool {
+	return a.sameLinks(b) &&
 		(slices.Equal(a.Routes, b.Routes) || maps.Equal(a.bindings(), b.bindings()))
+}
+
+// A tunnel on a different interface can still win either destination half.
+// Keep all competing routes when narrowing the source set.
+func (s State) forSource(ip netip.Addr) State {
+	view := State{ResumeSequence: s.ResumeSequence, Routes: s.Routes, exits: s.exits}
+	for _, a := range s.Addresses {
+		if a.IP == ip {
+			view.Addresses = append(view.Addresses, a)
+		}
+	}
+	// IPv6 gateway discovery uses a link-local source on the same adapter.
+	if ip.Is6() {
+		sources := view.Addresses
+		for _, a := range s.Addresses {
+			if a.IP.Is6() && a.IP.IsLinkLocalUnicast() && slices.ContainsFunc(sources, func(source Address) bool {
+				return a.InterfaceIndex == source.InterfaceIndex
+			}) {
+				view.Addresses = append(view.Addresses, a)
+			}
+		}
+	}
+	return view
+}
+
+func (a State) SameSourceBindings(b State, ip netip.Addr) bool {
+	return a.forSource(ip).SameBindings(b.forSource(ip))
 }
 
 func (a Address) Equivalent(b Address) bool {

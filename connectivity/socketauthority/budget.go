@@ -17,16 +17,15 @@ func (a *Authority) reserveAgainstExplorationLocked() int {
 	return reserve
 }
 
-// Count demand by session. Retiring sockets still consume physical capacity
-// but no longer signal demand in this generation.
+// Surviving receivers share the budget even across network observations.
 func (a *Authority) hasOtherSessionLocked(key pathKey) bool {
 	for other, path := range a.paths {
-		if other.generation == key.generation && other.session != key.session && path.closing == nil && path.successor == nil {
+		if other.generation > a.retiredThrough && !path.retired && other.session != key.session && path.closing == nil && path.successor == nil {
 			return true
 		}
 	}
 	for other := range a.reservations {
-		if other.generation == key.generation && other.session != key.session {
+		if other.generation > a.retiredThrough && other.session != key.session {
 			return true
 		}
 	}
@@ -58,7 +57,7 @@ func (a *Authority) udpBudgetLocked(entry *pathSockets, priority RecoveryPriorit
 		b.limit = max(0, b.free-b.reserve)
 	}
 	if needsStandby && a.hasOtherSessionLocked(entry.key) {
-		// Receivers in one generation share the same mandatory IPs.
+		// Preserve room for a fresh receiver using this admission plan.
 		b.nextAdmission = entry.requested.admissionCost()
 	}
 	return b

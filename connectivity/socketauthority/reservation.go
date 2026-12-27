@@ -62,6 +62,9 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 		return nil, ErrRetired
 	}
 	if entry := a.paths[r.key]; entry != nil {
+		if entry.retired {
+			return nil, ErrRetired
+		}
 		if entry.closing != nil || entry.successor != nil {
 			return nil, a.udpCapacityLocked(r.plan.admissionCost())
 		}

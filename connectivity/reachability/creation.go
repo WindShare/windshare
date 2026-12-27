@@ -44,6 +44,7 @@ type gatewayCandidate struct {
 }
 
 func gatewayCandidates(gateways []Gateway) []gatewayCandidate {
+	gateways = gateways[:min(len(gateways), DefaultCapacity)]
 	candidates := make([]gatewayCandidate, len(gateways))
 	for i, gateway := range gateways {
 		candidate := gatewayCandidate{Gateway: gateway, index: i}

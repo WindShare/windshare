@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/windshare/windshare/connectivity/hostaddress"
+	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/reachability/gateway"
 	"github.com/windshare/windshare/connectivity/socketauthority"
@@ -24,19 +25,17 @@ type localAddressPlan struct {
 // and late TCP binds. Published owner lists are immutable.
 type pathAllocation struct {
 	lease           *socketauthority.Lease
+	admission       hostaddress.Selection
+	facts           *icepolicy.FactStore
 	primaryEgresses map[netip.Addr][]string
 }
 
 func (p localAddressPlan) allocation(lease *socketauthority.Lease) pathAllocation {
-	return pathAllocation{lease: lease, primaryEgresses: p.primaryEgresses}
+	return pathAllocation{lease: lease, admission: p.inputs.Selection, primaryEgresses: p.primaryEgresses}
 }
 
-func (n *NativePeerConnectivity) retainNetworkLocked(plan hostaddress.Plan) bool {
+func (n *NativePeerConnectivity) retainNetworkLocked(plan hostaddress.Plan, retained int) {
 	current := n.addresses.inputs
-	bound := n.config.Sockets.BoundHostOnly(n.generation)
-	if !plan.Preserves(current, bound) {
-		return false
-	}
 	reordered := !slices.Equal(current.Primary, plan.Primary)
 	if reordered {
 		n.addresses = planLocalAddresses(n.generation, plan)
@@ -45,8 +44,7 @@ func (n *NativePeerConnectivity) retainNetworkLocked(plan hostaddress.Plan) bool
 		n.addresses.sockets.HostOnly = plan.HostOnly.IP
 	}
 	slog.Debug("direct_network_retained", "observation", n.lastObservation, "generation", n.generation,
-		"primary_reordered", reordered, "standby_changed", current.HostOnly != plan.HostOnly, "bound_host_sockets", len(bound))
-	return true
+		"primary_reordered", reordered, "standby_changed", current.HostOnly != plan.HostOnly, "retained_allocations", retained)
 }
 
 func planLocalAddresses(generation uint64, selected hostaddress.Plan) localAddressPlan {
@@ -62,7 +60,7 @@ func planLocalAddresses(generation uint64, selected hostaddress.Plan) localAddre
 }
 
 func (n *NativePeerConnectivity) pathEndpointsLocked(path *pathResources) []reachability.Endpoint {
-	if path.lease == nil || path.lease.GenerationID() != n.generation {
+	if path.lease == nil {
 		return nil
 	}
 	// The ICE provider can retry a failed TCP bind after the UDP lease is installed.
@@ -74,7 +72,7 @@ func (n *NativePeerConnectivity) pathEndpointsLocked(path *pathResources) []reac
 			if len(owners) == 0 {
 				continue
 			}
-			endpoint := reachability.Endpoint{Generation: n.generation, Local: local, Protocol: protocol, Egress: owners[0]}
+			endpoint := reachability.Endpoint{Generation: path.generation, Local: local, Protocol: protocol, Egress: owners[0]}
 			if len(owners) > 1 {
 				endpoint = selectMappingOwner(endpoint, owners, n.config.Reachability)
 			}

@@ -2,14 +2,128 @@ package nativepeer
 
 import (
 	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/pionpeer"
+	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
+
+func TestPartialNetworkReplacementPreservesSelectedMappingAndWarmPorts(t *testing.T) {
+	h := newHarness(t)
+	n := h.native
+	defer n.Close(t.Context())
+	ip6 := netip.MustParseAddr("2001:db8::10")
+	h.monitor.state.Addresses = append(h.monitor.state.Addresses, networkstate.Address{InterfaceIndex: 2, IP: ip6})
+	h.monitor.state.Routes = []networkstate.Route{
+		{Family: 4, InterfaceIndex: 1, Gateway: netip.MustParseAddr("192.0.2.254")},
+		{Family: 6, InterfaceIndex: 2, Gateway: netip.MustParseAddr("fe80::1%2")},
+	}
+	bind6 := false
+	cfg := testSocketConfig(0)
+	listen := cfg.ListenPacket
+	cfg.ListenPacket = func(network, address string) (net.PacketConn, error) {
+		if network == "udp6" && !bind6 {
+			return nil, errors.New("IPv6 unavailable")
+		}
+		return listen(network, address)
+	}
+	n.config.Sockets = socketauthority.New(cfg)
+	n.config.Reachability = reachability.New(reachability.Config{Now: n.config.Now, Gateways: []reachability.Gateway{&mappedGateway{}}})
+	req := request(1)
+	changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := h.startProvider(t, req)
+	lease := h.requests[0].SocketLease
+	port := lease.Endpoints()[0]
+	n.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	n.Maintain(t.Context())
+	select {
+	case change := <-changes:
+		if !change.LocalMappingReady {
+			t.Fatal(change)
+		}
+	default:
+		t.Fatal("missing initial mapping")
+	}
+	h.requests[0].Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{LocalAddress: port.Addr().String(), LocalPort: port.Port(), Protocol: "udp"}})
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	bind6 = true
+	other := attemptFor(2)
+	h.startProvider(t, other)
+	n.SetAdmitted(other.ProtocolSessionID, other.Binding, true)
+	second := h.requests[1].SocketLease
+	h.monitor.state.Routes[1].Gateway = netip.MustParseAddr("fe80::2%2")
+	n.Maintain(t.Context())
+	if lease.ActiveClaim() == nil || second.ActiveClaim() != nil || n.NetworkGeneration() == lease.GenerationID() {
+		t.Fatal("IPv6 replacement did not isolate the two receivers")
+	}
+	if facts := n.config.Reachability.Facts(); len(facts) != 1 || facts[0].Endpoint.Local != port || facts[0].GatewayID == "" {
+		t.Fatal("selected mapping lost during unrelated recovery", facts)
+	}
+	select {
+	case change := <-changes:
+		t.Fatalf("unrelated recovery sent to IPv4 receiver: %+v", change)
+	default:
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.startProvider(t, request(2))
+	retry := h.requests[2].SocketLease
+	if !lease.SameAllocation(retry) || !slices.Contains(retry.Endpoints(), port) || !slices.Contains(retry.PrimaryAddresses(), ip6) {
+		t.Fatal("warm retry failed to retain IPv4 and recover IPv6")
+	}
+	h.monitor.state.Routes[1].Gateway = netip.MustParseAddr("fe80::3%2")
+	n.Maintain(t.Context())
+	if retry.ActiveClaim() != nil {
+		t.Fatal("the recovered IPv6 socket did not acquire a dependency on its exit")
+	}
+}
+
+func TestNewCandidateUpdatesAdmissionWithoutDroppingActiveProvider(t *testing.T) {
+	h := newHarness(t)
+	n := h.native
+	defer n.Close(t.Context())
+	n.automaticReachability = true
+	req := request(1)
+	h.startProvider(t, req)
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	lease := h.requests[0].SocketLease
+	claim := lease.ActiveClaim()
+	queued, err := n.PrepareAttempt(t.Context(), attemptFor(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queued.Close()
+	ip := netip.MustParseAddr("2001:db8::10")
+	h.monitor.state.Addresses = append(h.monitor.state.Addresses, networkstate.Address{InterfaceIndex: 2, IP: ip})
+	h.monitor.state.Routes = []networkstate.Route{{Family: 6, InterfaceIndex: 2, Gateway: netip.MustParseAddr("fe80::1%2")}}
+	n.Maintain(t.Context())
+	if queued.ctx.Err() == nil || claim == nil || lease.ActiveClaim() != claim {
+		t.Fatal("new mandatory IP must invalidate a frozen reservation without closing existing ICE")
+	}
+	h.startProvider(t, attemptFor(3))
+	fresh := h.requests[1].SocketLease
+	if !slices.Contains(fresh.PrimaryAddresses(), ip) || !n.config.Reachability.HasApplicableGateway(reachability.Endpoint{
+		Generation: fresh.GenerationID(), Egress: "2", Local: netip.AddrPortFrom(ip, 1234), Protocol: reachability.UDP,
+	}) {
+		t.Fatal("new allocation missed the updated candidate or gateway catalog")
+	}
+	h.monitor.state.Addresses[0].Deprecated = true
+	n.Maintain(t.Context())
+	if lease.ActiveClaim() != nil || fresh.ActiveClaim() != nil {
+		t.Fatal("loss of shared IPv4 failed to retire both generations")
+	}
+}
 
 func TestNetworkReplacementRecoversBothReceiversWithoutRetryingAccelerator(t *testing.T) {
 	_, _, makeNative := newAdmissionFixture(t, 0)

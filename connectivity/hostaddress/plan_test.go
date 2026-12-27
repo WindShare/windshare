@@ -83,13 +83,57 @@ func TestPlanDistinguishesPrimaryRankFromInterfaceMembership(t *testing.T) {
 	}
 	previous := plan(a, b)
 	reordered := plan(b, a)
-	if reordered.Equivalent(previous) || !reordered.Preserves(previous, nil) {
+	if reordered.Equivalent(previous) || !reordered.TransitionFrom(previous).PreservesPrimary(ip) {
 		t.Fatal("new allocation should change order without losing the existing bindings")
 	}
 	for _, next := range []Plan{plan(a), plan(a, a), plan(b, Candidate{IP: ip, InterfaceIndex: 3})} {
-		if next.Preserves(previous, nil) {
+		if next.TransitionFrom(previous).PreservesPrimary(ip) {
 			t.Fatalf("matching socket IP hid a change of interface: %v", next.Primary)
 		}
+	}
+}
+
+func TestTransitionChecksSourceAndAdapterWithinOneFamily(t *testing.T) {
+	first := netip.MustParseAddr("2001:db8:1::1")
+	second := netip.MustParseAddr("2001:db8:2::1")
+	state := networkstate.State{
+		Addresses: []networkstate.Address{{IP: first, InterfaceIndex: 1}, {IP: second, InterfaceIndex: 2}},
+		Routes: []networkstate.Route{
+			{InterfaceIndex: 1, Family: 6, Source: netip.PrefixFrom(first, 128), Gateway: netip.MustParseAddr("fe80::1%1")},
+			{InterfaceIndex: 2, Family: 6, Source: netip.PrefixFrom(second, 128), Gateway: netip.MustParseAddr("fe80::1%2")},
+		},
+	}
+	var observer networkstate.Observer
+	observe := func() Plan {
+		snapshot, _ := observer.Observe(state, time.Now())
+		return PlanFor(snapshot)
+	}
+	base := observe()
+	state.Routes[1].Gateway = netip.MustParseAddr("fe80::2%2")
+	changed := observe()
+	if tr := changed.TransitionFrom(base); !tr.PreservesPrimary(first) || tr.PreservesPrimary(second) {
+		t.Fatal("a gateway change must apply only to the affected source")
+	}
+	state.Addresses[0].AdapterID = "new-adapter"
+	if tr := observe().TransitionFrom(changed); tr.PreservesPrimary(first) || !tr.PreservesPrimary(second) {
+		t.Fatal("adapter replacement was not isolated to its own address")
+	}
+}
+
+func TestHostOnlyBindingSurvivesNewPrimaryUntilResume(t *testing.T) {
+	lan := netip.MustParseAddr("2001:db8::1")
+	state := networkstate.State{Addresses: []networkstate.Address{{IP: lan, InterfaceIndex: 1}}}
+	var observer networkstate.Observer
+	one, _ := observer.Observe(state, time.Now())
+	state.Addresses = append(state.Addresses, networkstate.Address{IP: netip.MustParseAddr("192.0.2.1"), InterfaceIndex: 1})
+	two, _ := observer.Observe(state, time.Now())
+	if tr := PlanFor(two).TransitionFrom(PlanFor(one)); tr.SameAdmission || !tr.PreservesHostOnly(lan) {
+		t.Fatal("new admission cost must not invalidate an existing LAN bind")
+	}
+	state.ResumeSequence++
+	resumed, _ := observer.Observe(state, time.Now())
+	if tr := PlanFor(resumed).TransitionFrom(PlanFor(two)); tr.PreservesHostOnly(lan) || tr.PreservesPrimary(state.Addresses[1].IP) {
+		t.Fatal("resume must revalidate all sockets")
 	}
 }
 

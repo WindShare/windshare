@@ -25,10 +25,6 @@ func PlanFor(snapshot networkstate.Snapshot) Plan {
 		if !routes.hostOnly(c) {
 			return false
 		}
-		if len(selection.Primary) == 0 {
-			// A host-only LAN has no primary socket to fall back to.
-			return c != selection.HostOnly
-		}
 		// A better-ranked address can appear while an older one is bound.
 		// Preserve adapter identity even when sockets collapse duplicate IPs.
 		if plan.standbys == nil {
@@ -73,16 +69,59 @@ func samePrimaryBindings(a, b []Candidate) bool {
 	return true
 }
 
-// Preserves checks the dependencies of the live generation. A preferred
-// standby that never bound cannot invalidate any of its sockets.
-func (p Plan) Preserves(previous Plan, boundHostOnly []netip.Addr) bool {
-	if !p.required.SameBindings(previous.required) || !samePrimaryBindings(p.Primary, previous.Primary) {
-		return false
+// Transition separates changes to the shared catalog and admission plan
+// from the subset of old sources whose sockets can no longer be reused.
+type Transition struct {
+	SameGateways, SameAdmission, SameForwarding bool
+	resumed                                     bool
+	invalidPrimary                              map[netip.Addr]bool
+	previous, next                              map[netip.Addr][]networkstate.Address
+}
+
+// Only a LAN with no primary must reserve its standby up front.
+func (s Selection) SameAdmission(other Selection) bool {
+	return samePrimaryBindings(s.Primary, other.Primary) && (len(s.Primary) > 0 || s.HostOnly == other.HostOnly)
+}
+
+func (p Plan) TransitionFrom(previous Plan) Transition {
+	t := Transition{
+		previous: previous.standbys, next: p.standbys,
+		SameGateways:   p.required.SameGatewayInputs(previous.required),
+		SameAdmission:  p.SameAdmission(previous.Selection),
+		SameForwarding: p.required.SameForwarding(previous.required),
+		resumed:        p.required.ResumeSequence != previous.required.ResumeSequence,
 	}
-	for _, ip := range boundHostOnly {
-		if !p.sameStandby(previous, ip) {
-			return false
+	if t.resumed || (t.SameGateways && t.SameForwarding && t.SameAdmission) {
+		return t
+	}
+	// Compute once per distinct requested IP, independent of receiver count.
+	// Keep duplicate-IP adapter identities until after this comparison.
+	t.invalidPrimary = make(map[netip.Addr]bool, len(previous.Primary))
+	for _, candidate := range previous.Primary {
+		ip := candidate.IP
+		if _, seen := t.invalidPrimary[ip]; seen {
+			continue
+		}
+		t.invalidPrimary[ip] = (!t.SameAdmission && !samePrimaryBindings(previous.owners(ip), p.owners(ip))) ||
+			!previous.required.SameSourceBindings(p.required, ip)
+	}
+	return t
+}
+
+func (p Plan) owners(ip netip.Addr) []Candidate {
+	var result []Candidate
+	for _, c := range p.Primary {
+		if c.IP == ip {
+			result = append(result, c)
 		}
 	}
-	return true
+	return result
+}
+
+func (t Transition) PreservesPrimary(ip netip.Addr) bool {
+	return !t.resumed && !t.invalidPrimary[ip]
+}
+
+func (t Transition) PreservesHostOnly(ip netip.Addr) bool {
+	return !t.resumed && len(t.previous[ip]) != 0 && slices.EqualFunc(t.previous[ip], t.next[ip], networkstate.Address.Equivalent)
 }

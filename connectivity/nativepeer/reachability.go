@@ -107,7 +107,7 @@ func (n *NativePeerConnectivity) syncMappingReadyLocked(key pathKey, path *pathR
 	// pinhole, while additional GUA/protocol siblings stay coalesced.
 	ready := (current.translated && !path.permissions.translated) || (current.host && !path.permissions.host)
 	path.permissions = current
-	if ready && path.activeContent(n.config.Now()) && !path.retired && !path.connected() && path.generation == n.generation {
+	if ready && path.activeContent(n.config.Now()) && !path.retired && !path.connected() {
 		n.notifyLocked(key.session, path, Change{LocalMappingReady: true, NetworkGenerationID: path.generation})
 	}
 }
@@ -118,7 +118,7 @@ func (n *NativePeerConnectivity) mappingAvailable(fact reachability.Fact) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed || fact.Endpoint.Generation != n.generation {
+	if n.closed {
 		return
 	}
 	for key, path := range n.paths {
@@ -147,7 +147,7 @@ func (path *pathResources) refreshMappingsLocked() {
 func (p *PreparedAttempt) currentAllocationLocked(allocation *socketauthority.Lease) bool {
 	n, path := p.native, p.path
 	return !n.closed && n.paths[p.key] == path && !path.retired &&
-		n.generation == p.generation && path.lease.SameAllocation(allocation)
+		path.generation == p.generation && path.lease.SameAllocation(allocation)
 }
 
 // Notifications carry no authority. A queued wake can outlive a demand.

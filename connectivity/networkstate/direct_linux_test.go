@@ -4,6 +4,8 @@ package networkstate_test
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"sync/atomic"
@@ -143,6 +145,10 @@ type directFixture struct {
 }
 
 func newDirectFixture(t *testing.T, state networkstate.State) *directFixture {
+	return newDirectWithListener(t, state, testloopback.ListenPacketAs)
+}
+
+func newDirectWithListener(t *testing.T, state networkstate.State, listen socketauthority.ListenPacket) *directFixture {
 	t.Helper()
 	source := &routeSource{state: state}
 	monitor := networkstate.NewMonitor(source, networkstate.DefaultDebounce)
@@ -152,7 +158,7 @@ func newDirectFixture(t *testing.T, state networkstate.State) *directFixture {
 		Monitor:   monitor,
 		Now:       func() time.Time { return time.Unix(0, f.elapsed.Load()) },
 		Sockets: socketauthority.New(socketauthority.Config{
-			ListenPacket: testloopback.ListenPacketAs,
+			ListenPacket: listen,
 			ListenTCP:    testloopback.ListenTCPAs,
 		}),
 		Reachability: reachability.New(reachability.Config{}),
@@ -177,6 +183,14 @@ func newDirectFixture(t *testing.T, state networkstate.State) *directFixture {
 		ProtocolSessionID: [16]byte{1},
 		Binding:           v2signal.Binding{PeerPathID: v2signal.PeerPathID{1}, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
 	}
+	f.request = req
+	f.changes = f.admit(t, req)
+	return f
+}
+
+func (f *directFixture) admit(t *testing.T, req nativepeer.AttemptRequest) <-chan nativepeer.Change {
+	t.Helper()
+	n := f.native
 	pc, err := n.NewPeerConnection(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -187,8 +201,7 @@ func newDirectFixture(t *testing.T, state networkstate.State) *directFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.request, f.changes = req, changes
-	return f
+	return changes
 }
 
 func (f *directFixture) settle(t *testing.T, state networkstate.State) networkstate.Snapshot {
@@ -266,5 +279,70 @@ func TestLinuxSourceSpecificExitChangeReplacesDirectLease(t *testing.T) {
 	if lease.SameAllocation(original) || lease.GenerationID() != after.GenerationID() || lease.ActiveClaim() == nil ||
 		!slices.Contains(lease.PrimaryAddresses(), sourceIP) {
 		t.Fatal("recovery did not claim fresh sockets on the new exit")
+	}
+}
+
+func TestLinuxSplitExitOnlyReplacesAffectedAllocations(t *testing.T) {
+	_, tunnel, moved := networkstate.LinuxDualStackRoutes(t)
+	for _, mixed := range []bool{false, true} {
+		name := "IPv4 only"
+		if mixed {
+			name = "IPv4 and dual-stack receivers"
+		}
+		t.Run(name, func(t *testing.T) {
+			allowIPv6 := false
+			f := newDirectWithListener(t, tunnel, func(network, address string) (net.PacketConn, error) {
+				if network == "udp6" && !allowIPv6 {
+					return nil, errors.New("IPv6 unavailable")
+				}
+				return testloopback.ListenPacketAs(network, address)
+			})
+			first := f.lease
+			claim, ports := first.ActiveClaim(), first.Endpoints()
+			if claim == nil || !slices.Equal(first.PrimaryAddresses(), []netip.Addr{
+				netip.MustParseAddr("192.168.1.10"), netip.MustParseAddr("10.8.0.2"),
+			}) {
+				t.Fatal("expected a partial IPv4 allocation")
+			}
+			allowIPv6 = true
+			second := f.request
+			second.ProtocolSessionID = [16]byte{2}
+			var changes <-chan nativepeer.Change
+			if mixed {
+				changes = f.admit(t, second)
+				if !slices.ContainsFunc(f.lease.PrimaryAddresses(), netip.Addr.Is6) {
+					t.Fatal("second receiver missed its IPv6 bindings")
+				}
+			}
+			target := f.settle(t, moved)
+			if first.ActiveClaim() != claim || !slices.Equal(first.Endpoints(), ports) ||
+				f.native.Generation(first.SessionID(), f.request.Binding.PeerPathID) != first.GenerationID() {
+				t.Fatal("unrelated IPv6 exit replaced the IPv4 allocation")
+			}
+			select {
+			case <-f.closed:
+				t.Fatal("unrelated IPv6 exit closed the IPv4 provider")
+			case change := <-f.changes:
+				t.Fatalf("unexpected IPv4 recovery: %+v", change)
+			default:
+			}
+			if mixed {
+				select {
+				case change := <-changes:
+					if !change.LocalNetworkChanged || change.NetworkGenerationID != target.GenerationID() || f.lease.ActiveClaim() != nil {
+						t.Fatal("affected receiver kept its old generation", change)
+					}
+				default:
+					t.Fatal("missed dual-stack recovery")
+				}
+			} else if f.native.NetworkGeneration() != first.GenerationID() {
+				t.Fatal("an unbound source triggered a network reset")
+			}
+			second.ProtocolSessionID = [16]byte{3}
+			f.admit(t, second)
+			if !slices.ContainsFunc(f.lease.PrimaryAddresses(), netip.Addr.Is6) {
+				t.Fatal("new connections must still try the full plan")
+			}
+		})
 	}
 }

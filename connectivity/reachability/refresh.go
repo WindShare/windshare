@@ -34,7 +34,13 @@ func (a *Authority) RefreshUnavailable(changed []GatewayNetwork) {
 		if len(resource.creation.catalog) == 0 {
 			continue
 		}
-		if !slices.Contains(changed, key.endpoint.GatewayNetwork()) {
+		network := key.endpoint.GatewayNetwork()
+		// A forwarding-only change can replace a socket without replacing
+		// the discovery catalog shared with unaffected receivers.
+		if a.catalogGeneration != 0 {
+			network.generation = a.catalogGeneration
+		}
+		if !slices.Contains(changed, network) {
 			continue
 		}
 		if resource.term != nil && resource.term.canRenew(now) {
