@@ -246,10 +246,10 @@ func (w *hintWatermark) settleUpTo(version uint64) {
 func (w hintWatermark) pending() bool { return w.seen > w.settled }
 
 type hintSnapshot struct {
-	localNetwork  uint64
-	localMapping  uint64
-	remoteMapping uint64
-	remoteNetwork uint64
+	localNetwork       uint64
+	localMapping       uint64
+	remoteMapping      uint64
+	networkOpportunity uint64
 }
 
 // connectivityHints tracks unread connectivity notices with monotonic
@@ -261,7 +261,8 @@ type connectivityHints struct {
 	localNetwork  hintWatermark
 	localMapping  hintWatermark
 	remoteMapping hintWatermark
-	remoteNetwork hintWatermark
+	// New exits on either peer can wake recovery without replacing local ports.
+	networkOpportunity hintWatermark
 }
 
 func (h *connectivityHints) recordLocalNetwork(generation uint64) {
@@ -276,7 +277,7 @@ func (h *connectivityHints) recordLocalMapping() {
 }
 
 func (h *connectivityHints) recordRemoteNetwork() {
-	h.remoteNetwork.mark()
+	h.networkOpportunity.mark()
 	// Match nativepeer.mergeChange: a remote network switch supersedes any
 	// unread mapping notice from the remote's previous network.
 	h.remoteMapping.clear()
@@ -290,15 +291,15 @@ func (h *connectivityHints) clear() {
 	h.localNetwork.clear()
 	h.localMapping.clear()
 	h.remoteMapping.clear()
-	h.remoteNetwork.clear()
+	h.networkOpportunity.clear()
 }
 
 func (h connectivityHints) snapshot() hintSnapshot {
 	return hintSnapshot{
-		localNetwork:  h.localNetwork.seen,
-		localMapping:  h.localMapping.seen,
-		remoteMapping: h.remoteMapping.seen,
-		remoteNetwork: h.remoteNetwork.seen,
+		localNetwork:       h.localNetwork.seen,
+		localMapping:       h.localMapping.seen,
+		remoteMapping:      h.remoteMapping.seen,
+		networkOpportunity: h.networkOpportunity.seen,
 	}
 }
 
@@ -308,7 +309,7 @@ func (h *connectivityHints) settleUpTo(snapshot hintSnapshot) {
 	h.localNetwork.settleUpTo(snapshot.localNetwork)
 	h.localMapping.settleUpTo(snapshot.localMapping)
 	h.remoteMapping.settleUpTo(snapshot.remoteMapping)
-	h.remoteNetwork.settleUpTo(snapshot.remoteNetwork)
+	h.networkOpportunity.settleUpTo(snapshot.networkOpportunity)
 }
 
 // settleStarted clears hints already covered by a newly started attempt.
@@ -321,7 +322,7 @@ func (h *connectivityHints) settleStarted(preStart hintSnapshot, activeGen, repl
 	h.localNetwork.settleUpTo(max(activeGen, preStart.localNetwork))
 	h.localMapping.settleUpTo(preStart.localMapping)
 	h.remoteMapping.settleUpTo(preStart.remoteMapping)
-	h.remoteNetwork.settleUpTo(preStart.remoteNetwork)
+	h.networkOpportunity.settleUpTo(preStart.networkOpportunity)
 }
 
 func (h connectivityHints) mappingReady() bool {
@@ -329,7 +330,7 @@ func (h connectivityHints) mappingReady() bool {
 }
 
 func (h connectivityHints) networkChanged() bool {
-	return h.localNetwork.pending() || h.remoteNetwork.pending()
+	return h.localNetwork.pending() || h.networkOpportunity.pending()
 }
 
 func (h connectivityHints) any() bool {

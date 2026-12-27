@@ -27,9 +27,12 @@ func takeHostOnly(
 		if !key.v6 {
 			continue
 		}
+		// There is only one IPv6 standby. An IPv4 exit on a tunnel is
+		// no evidence that its IPv6 peers are closer than a local LAN.
 		_, routed6 := routes.byFamily[key]
 		_, routed4 := routes.byFamily[addressBucketKey{index: key.index}]
-		tier := bucketTier(classes[key], false, routed4 || routed6)
+		uplink := routed6 || (routed4 && classes[key] != interfaceClassVPN)
+		tier := bucketTier(classes[key], false, uplink)
 		kept := slices.DeleteFunc(ips, func(ip netip.Addr) bool {
 			c := Candidate{IP: ip, InterfaceIndex: key.index}
 			if !routes.hostOnly(c) {

@@ -112,7 +112,7 @@ func TestSharedIPOwnersFollowLeaseGenerationAndLateTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lease.Close()
-	path := &pathResources{lease: lease, generation: lease.GenerationID()}
+	path := &pathResources{pathAllocation: h.native.addresses.allocation(lease), generation: lease.GenerationID()}
 	endpoints := func() []reachability.Endpoint {
 		h.native.mu.Lock()
 		defer h.native.mu.Unlock()

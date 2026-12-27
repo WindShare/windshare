@@ -97,7 +97,7 @@ func (n *NativePeerConnectivity) detachProviderLocked(key pathKey, path *pathRes
 func (n *NativePeerConnectivity) directChangedLocked(key pathKey, path *pathResources) {
 	n.recheckPressureLocked()
 	n.observeLifecycleLocked(key, path, DemandChanged, 0)
-	if path.generation != n.generation {
+	if path.lease == nil || path.lease.Retired() {
 		return
 	}
 	n.refreshDemandLocked(key, path)

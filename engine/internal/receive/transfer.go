@@ -123,7 +123,7 @@ func (a *runner) prepareReceiverRecovery(
 				Capability:                        capability,
 				ContentRoutePolicy:                receiverRoutePolicy(request.connectivity),
 				CatalogProgress:                   catalogProgress,
-				CatalogDiagnostics:                observation.control.Diagnostics,
+				Diagnostics:                       observation.control.Diagnostics,
 				PeerControls:                      v2signal.ReceiverControlValidator{},
 				ProtocolObservations:              observation.protocolObservations(),
 				LaneSettlementObservationCapacity: observation.laneSettlementObservationCapacity(),

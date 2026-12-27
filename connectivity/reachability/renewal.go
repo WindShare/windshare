@@ -13,6 +13,7 @@ const (
 // A term exists only while we have a handle. The publication deadline,
 // duplicate-write exclusion and retry schedule answer different questions.
 type leaseTerm struct {
+	claim       *mappingClaim
 	gateway     *gatewayCandidate
 	lease       Lease
 	confirmedAt time.Time
@@ -101,9 +102,9 @@ func (r *resource) endFailedTerm(budget *mappingRecovery, event Event) Event {
 		event.Kind = recoveryExhaustedEvent
 		event.RetryAfter = 0
 	}
+	r.term.claim.forget()
 	r.term = nil
 	r.creation.reset()
-	r.refreshPending = false
 	return event
 }
 

@@ -1,0 +1,46 @@
+{
+  "frontier": {
+    "blockBytes": 1048576,
+    "smallBytes": 4096,
+    "smallMs": 20,
+    "firstMs": 40,
+    "gapMs": 20,
+    "fastGapMs": 4,
+    "slowGapMs": 250,
+    "pairs": [
+      { "spacingMs": 0, "useRelay": false, "useRelayWhenQueued": true, "waitForCredit": false },
+      { "spacingMs": 0.5, "useRelay": false, "useRelayWhenQueued": true, "waitForCredit": false },
+      { "spacingMs": 1, "useRelay": true, "useRelayWhenQueued": true, "waitForCredit": false },
+      { "spacingMs": 3, "useRelay": false, "useRelayWhenQueued": false, "waitForCredit": false },
+      { "spacingMs": 4, "useRelay": false, "useRelayWhenQueued": false, "waitForCredit": true },
+      { "spacingMs": 20, "useRelay": false, "useRelayWhenQueued": false, "waitForCredit": true }
+    ]
+  },
+  "ranking": {
+    "replyBytes": 24000,
+    "fastMs": 69,
+    "slowMs": 102,
+    "requestBytes": 1048576,
+    "firstFragmentMs": 260,
+    "nextFragmentMs": 510
+  },
+  "pipeline": {
+    "bytes": 8192,
+    "queues": [
+      { "name": "overlapping waits", "pendingBytes": 8192, "latencyMs": 67, "spacingMs": 1, "pending": 3, "ageMs": 66, "minMs": 2, "maxMs": 16 },
+      { "name": "one byte beyond the observation", "pendingBytes": 8193, "latencyMs": 67, "spacingMs": 1, "pending": 3, "ageMs": 66, "minMs": 2, "maxMs": 16 },
+      { "name": "partly observed payload", "pendingBytes": 10240, "latencyMs": 67, "spacingMs": 1, "pending": 3, "ageMs": 66, "minMs": 45, "maxMs": 170 },
+      { "name": "narrow link", "pendingBytes": 8192, "latencyMs": 120, "spacingMs": 60, "pending": 2, "ageMs": 190, "minMs": 110, "maxMs": 160 },
+      { "name": "growing files on a narrow link", "pendingBytes": 8193, "latencyMs": 120, "spacingMs": 60, "pending": 2, "ageMs": 190, "minMs": 110, "maxMs": 160 }
+    ],
+    "stream": { "blocks": 128, "bytes": 65536, "latencyMs": 150, "serviceMs": 5, "parallel": 8, "maxMs": 3400 }
+  },
+  "fragmentBytes": 65448,
+  "bursts": [
+    { "name": "framing-sized tail", "bytes": 65536, "gapMs": 2, "count": 4, "service": false },
+    { "name": "coalesced callbacks", "bytes": 128000, "gapMs": 0, "count": 4, "service": false },
+    { "name": "short independent intervals", "bytes": 76800, "gapMs": 3, "count": 3, "service": true },
+    { "name": "below half a fragment", "bytes": 98171, "gapMs": 3, "count": 2, "service": true },
+    { "name": "exactly half a fragment", "bytes": 98172, "gapMs": 3, "count": 2, "service": true }
+  ]
+}

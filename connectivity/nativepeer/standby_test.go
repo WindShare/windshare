@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -230,6 +231,107 @@ func TestHigherRankedStandbyDoesNotEvictAnAvailableBinding(t *testing.T) {
 	n.Maintain(t.Context())
 	if n.NetworkGeneration() == lease.GenerationID() {
 		t.Fatal("lost dependency on a still-bound lower-ranked address")
+	}
+}
+
+func TestStandbyGainsExitDuringDirectUse(t *testing.T) {
+	h := newHarness(t)
+	n := h.native
+	defer n.Close(t.Context())
+	ip := netip.MustParseAddr("2001:db8::2")
+	state := &h.monitor.state
+	state.Addresses = append(state.Addresses, networkstate.Address{IP: ip, InterfaceIndex: 2, Class: networkstate.ClassVPN})
+	state.Routes = []networkstate.Route{{Family: 4, InterfaceIndex: 1}}
+	req := request(1)
+	h.startProvider(t, req)
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := h.requests[0].SocketLease
+	claim, udp, tcp := old.ActiveClaim(), old.Endpoints(), old.TCPEndpoints()
+	publicUDP, publicTCP := old.PrimaryEndpoints()
+	if claim == nil || old.HostOnly() != ip || len(udp) != 2 || len(publicUDP) != 1 {
+		t.Fatal("expected an IPv4 primary and a bound IPv6 standby")
+	}
+
+	state.Routes = append(state.Routes, networkstate.Route{Family: 6, InterfaceIndex: 2})
+	n.Maintain(t.Context())
+	if old.ActiveClaim() != claim || !slices.Equal(old.Endpoints(), udp) || !slices.Equal(old.TCPEndpoints(), tcp) {
+		t.Fatal("gaining a public exit disrupted a healthy direct connection")
+	}
+	afterUDP, afterTCP := old.PrimaryEndpoints()
+	if old.HostOnly() != ip || !slices.Equal(afterUDP, publicUDP) || !slices.Equal(afterTCP, publicTCP) {
+		t.Fatal("existing host-only socket gained public discovery or mapping eligibility")
+	}
+	select {
+	case change := <-changes:
+		t.Fatalf("unexpected recovery of a healthy path: %+v", change)
+	default:
+	}
+
+	next := attemptFor(2)
+	h.startProvider(t, next)
+	n.SetAdmitted(next.ProtocolSessionID, next.Binding, true)
+	fresh := h.requests[1].SocketLease
+	if !slices.Contains(fresh.PrimaryAddresses(), ip) || fresh.HostOnly() == ip {
+		t.Fatal("new receiver missed the IPv6 exit")
+	}
+	// The same address now serves two allocations with different dependencies.
+	state.Routes = state.Routes[:1]
+	n.Maintain(t.Context())
+	if old.ActiveClaim() != claim || fresh.ActiveClaim() != nil {
+		t.Fatal("only the new primary depends on the IPv6 exit")
+	}
+	state.Addresses[1].Deprecated = true
+	n.Maintain(t.Context())
+	if old.ActiveClaim() != nil {
+		t.Fatal("an invalid host-only address survived withdrawal")
+	}
+}
+
+func TestStandbyGainsExitBeforeDirectAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		closed bool
+	}{
+		{"negotiating", false},
+		{"waiting for retry", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			n := h.native
+			defer n.Close(t.Context())
+			ip := netip.MustParseAddr("2001:db8::2")
+			state := &h.monitor.state
+			state.Addresses = append(state.Addresses, networkstate.Address{IP: ip, InterfaceIndex: 2})
+			req := request(1)
+			pc := h.startProvider(t, req)
+			if tc.closed {
+				if err := pc.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.Routes = []networkstate.Route{{Family: 6, InterfaceIndex: 2}}
+			n.Maintain(t.Context())
+			select {
+			case change := <-changes:
+				if !change.LocalNetworkChanged || change.NetworkGenerationID != n.NetworkGeneration() {
+					t.Fatalf("missed the new admission plan: %+v", change)
+				}
+			default:
+				t.Fatal("unconnected path was not woken for the new exit")
+			}
+			h.startProvider(t, request(2))
+			if !slices.Contains(h.requests[1].SocketLease.PrimaryAddresses(), ip) {
+				t.Fatal("retry did not use the promoted address")
+			}
+		})
 	}
 }
 

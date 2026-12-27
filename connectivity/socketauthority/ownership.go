@@ -26,7 +26,7 @@ func (l *Lease) unavailableLocked() error {
 	if l.released || l.authority.closing != nil || l.entry.closing != nil || l.entry.successor != nil {
 		return ErrClosed
 	}
-	if l.entry.key.generation <= l.authority.retiredThrough {
+	if l.entry.retired || l.entry.key.generation <= l.authority.retiredThrough {
 		return ErrRetired
 	}
 	return nil

@@ -1,10 +1,17 @@
 import type { BlockDemand, BlockLane } from '../lane-set'
 import type { BlockReceiveWindow } from './receive-window'
+import type { CreditWaitTrace, RescueTrace } from './observation'
 import type { BlockRouteEligibility, BlockTransportRoute } from '../route-policy'
 import { LanePerformance } from './performance'
 import { LaneSampling } from './sampling'
-import { compareDelivery, completionCost, conservativeDeliveryMilliseconds, fitsReadAhead } from './completion'
-import { PROBE_INTERVAL_MILLISECONDS, isExploratoryDispatch, type DispatchPurpose } from './exploration'
+import {
+  compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateForRanking,
+  extrapolatesResponse, fitsReadAhead,
+} from './completion'
+import {
+  PROBE_INTERVAL_MILLISECONDS, blocksFrontierProbe, compareFrontier, isExploratoryDispatch, preferCurrent,
+  type DispatchPurpose, type FrontierComparison, type RescueReason,
+} from './exploration'
 
 export interface ContentLane {
   readonly lane: BlockLane
@@ -36,10 +43,13 @@ export interface ContentWork {
   /** Zero identifies a consumer's output frontier; positive distance is bounded read-ahead. */
   readonly distance: () => bigint
 }
-export type ContentAssignment<T extends ContentWork> = {
-  readonly work: T
+export type FrontierOverride = FrontierComparison & { readonly rankedLaneId: number; readonly rankedLaneEpoch: number }
+type LaneChoice = {
   readonly lane: ContentLane
-} & (
+  readonly frontier?: FrontierOverride
+}
+
+export type ContentAssignment<T extends ContentWork> = LaneChoice & { readonly work: T } & (
   | { readonly purpose: Exclude<DispatchPurpose, 'rescue'> }
   | { readonly purpose: 'rescue'; readonly reason: import('./exploration').RescueReason }
 )
@@ -59,21 +69,83 @@ export function orderedContentLanes(
 ): ContentLane[] {
   const bytes = demandBytes(work.demand)
   return lanes.filter(candidate => work.routes.allows(candidate.route))
-    .map(lane => ({ lane, estimate: lane.receive.estimateCompletion(bytes) }))
+    .map(lane => {
+      const estimate = estimateForRanking(lane.receive.load(), bytes)
+      return { lane, estimate, cost: completionCost(conservativeDeliveryMilliseconds(estimate), lane.route) }
+    })
     .sort((left, right) => Number(left.lane.failed) - Number(right.lane.failed) ||
-      compareDelivery(left.estimate, right.estimate) ||
-      completionCost(conservativeDeliveryMilliseconds(left.estimate), left.lane.route) -
-        completionCost(conservativeDeliveryMilliseconds(right.estimate), right.lane.route) ||
+      compareDelivery(left.estimate, right.estimate) || left.cost - right.cost ||
       left.lane.inflight - right.lane.inflight || left.lane.lane.id - right.lane.lane.id)
     .map(candidate => candidate.lane)
 }
 
-function probeOpportunity(lane: ContentLane, item: ContentWork, priority: ContentPriority | undefined,
+// An ordinary ranking can favor a quick small reply that has no authority
+// to overtake a moving stream. Only wait for credit on a justified rescue.
+export function selectRescue(
+  lanes: readonly ContentLane[], work: ContentWork, eligible: (lane: ContentLane) => boolean,
+  decide: (lane: ContentLane) => RescueReason | undefined,
+  trace?: RescueTrace,
+): { lane: ContentLane; reason: RescueReason } | undefined {
+  let fallback: ContentLane | undefined
+  let hasCandidate = false
+  for (const lane of orderedContentLanes(lanes, work)) {
+    if (!eligible(lane)) continue
+    hasCandidate = true
+    const reason = decide(lane)
+    if (reason === 'forecast-overdue') fallback ??= lane
+    else if (reason !== undefined) return { lane, reason }
+  }
+  if (fallback) return { lane: fallback, reason: 'forecast-overdue' }
+  if (trace) trace.firstBlocker ??= hasCandidate ? 'no-longer-justified' : 'no-candidate'
+  return undefined
+}
+
+// A measured queue can finish first even if it has no receive credit yet.
+// Waiting leaves work unassigned so the next credit edge can rerank all lanes.
+function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: number): LaneChoice | undefined {
+  const first = ordered[0]
+  if (!first) return
+  if (ordered.length < 2 || item.distance() !== 0n) return { lane: first }
+  const bytes = demandBytes(item.demand)
+  const load = first.receive.load(now)
+  if (!extrapolatesResponse(load.sample, bytes)) return { lane: first }
+  for (const lane of ordered) {
+    if (lane === first || lane.failed !== first.failed) continue
+    const stream = lane.receive.load(now)
+    if (stream.sample.kind !== 'service' && !lane.receive.available) continue
+    const costs = compareFrontier(stream, load, bytes)
+    if (!costs || !preferCurrent(costs, lane.route, first.route)) continue
+    return { lane, frontier: { ...costs, rankedLaneId: first.lane.id, rankedLaneEpoch: first.laneEpoch } }
+  }
+  return { lane: first }
+}
+
+const NEXT_OUTPUT_BLOCK = 1n
+
+function probeCandidates(lanes: readonly ContentLane[], primary: ContentLane, item: ContentWork, now: number): ContentLane[] {
+  return lanes.filter(lane => {
+    if (lane === primary || !lane.receive.available || lane.failed || lane.performance.pendingBytes !== 0) return false
+    if (item.distance() !== 0n) return true
+    const comparison = compareFrontier(primary.receive.load(now), lane.receive.load(now), demandBytes(item.demand))
+    return !blocksFrontierProbe(comparison, primary.receive.available, primary.route, lane.route)
+  }).sort((left, right) => (left.performance.lastAttempt ?? -Infinity) - (right.performance.lastAttempt ?? -Infinity))
+}
+
+function probeOpportunity(lane: ContentLane, primary: ContentLane, item: ContentWork, priority: ContentPriority | undefined,
   now: number, globalDue: number): { at: number; purpose: 'probe' | 'sample' } {
-  if (item.priority === priority && lane.sampling.available(demandBytes(item.demand), now)) {
+  const bytes = demandBytes(item.demand)
+  if (item.priority === priority && lane.sampling.available(bytes, now)) {
     return { at: now, purpose: 'sample' }
   }
-  const laneDue = lane.performance.lastAttempt === undefined ? now : lane.performance.lastAttempt + PROBE_INTERVAL_MILLISECONDS
+  let previous = lane.performance.lastAttempt
+  if (primary.receive.load().sample.kind === 'service') {
+    // A recent small file did not test bulk delivery. Retain the shared budget.
+    const { sample } = lane.receive.load()
+    if ('response' in sample && sample.response && extrapolatesResponse(sample, bytes)) return { at: globalDue, purpose: 'probe' }
+    // Only later reads can absorb a new trial without risking the next output.
+    if (item.distance() > NEXT_OUTPUT_BLOCK) previous = lane.receive.probeCooldownStart
+  }
+  const laneDue = previous === undefined ? now : previous + PROBE_INTERVAL_MILLISECONDS
   return { at: Math.max(globalDue, laneDue), purpose: 'probe' }
 }
 
@@ -100,27 +172,33 @@ export class ContentAllocation {
   #lastProbe: number | undefined
   readonly #active = new Map<ContentWork, DispatchPurpose>()
 
-  select<T extends ContentWork>(
+  select<T extends ContentWork & { readonly creditWaitTrace?: CreditWaitTrace }>(
     work: readonly T[], lanes: readonly ContentLane[], now: number,
     eligible: (lane: ContentLane, work: T) => boolean,
   ): ContentSelection<T> {
     const primaryFor = (item: T) => {
       const ordered = orderedContentLanes(lanes, item).filter(lane => eligible(lane, item))
-      const primary = ordered[0]
-      if (primary === undefined || primary.receive.available || item.distance() === 0n) return primary
+      const primary = primaryLane(ordered, item, now)
+      if (primary === undefined || primary.lane.receive.available) return primary
+      if (item.distance() === 0n) {
+        item.creditWaitTrace?.observe(now, ordered, primary.lane, primary.frontier)
+        return primary
+      }
       const aggregateRate = ordered.reduce((rate, lane) => {
         const sample = lane.receive.load().sample
-        return rate + (sample.kind === 'recent' ? sample.bytesPerSecond : 0)
+        return rate + (sample.kind === 'service' ? sample.bytesPerSecond : 0)
       }, 0)
-      return ordered.find(lane => lane.receive.available &&
-        fitsReadAhead(lane.receive.estimateCompletion(demandBytes(item.demand)), demandBytes(item.demand), item.distance(), aggregateRate)) ?? primary
+      const spare = ordered.find(lane => lane.receive.available &&
+        fitsReadAhead(lane.receive.estimateCompletion(demandBytes(item.demand)), demandBytes(item.demand), item.distance(), aggregateRate))
+      return spare ? { lane: spare } : primary
     }
-    const first = work.find(item => primaryFor(item)?.receive.available)
-    const primary = first === undefined ? undefined : primaryFor(first)
     const probe = this.#probe(work, lanes, now, eligible)
     if (probe.kind === 'dispatch') return probe
-    return first === undefined || primary === undefined ? probe
-      : { kind: 'dispatch', assignment: { work: first, lane: primary, purpose: 'content' } }
+    for (const item of work) {
+      const choice = primaryFor(item)
+      if (choice?.lane.receive.available) return { kind: 'dispatch', assignment: { work: item, ...choice, purpose: 'content' } }
+    }
+    return probe
   }
 
   #probe<T extends ContentWork>(
@@ -133,12 +211,11 @@ export class ContentAllocation {
     const globalDue = this.#lastProbe === undefined ? now : this.#lastProbe + PROBE_INTERVAL_MILLISECONDS
     let nextDue = Infinity
     for (const item of exploratoryWork(work, this.#active.keys())) {
-      const candidates = orderedContentLanes(lanes, item)
-      const available = candidates.filter(lane => eligible(lane, item) && lane.receive.available &&
-        lane !== candidates[0] && !lane.failed && lane.performance.pendingBytes === 0)
-        .sort((left, right) => (left.performance.lastAttempt ?? -Infinity) - (right.performance.lastAttempt ?? -Infinity))
-      for (const lane of available) {
-        const opportunity = probeOpportunity(lane, item, work[0]?.priority, now, globalDue)
+      const candidates = orderedContentLanes(lanes, item).filter(lane => eligible(lane, item))
+      const primary = primaryLane(candidates, item, now)?.lane
+      if (!primary) continue
+      for (const lane of probeCandidates(candidates, primary, item, now)) {
+        const opportunity = probeOpportunity(lane, primary, item, work[0]?.priority, now, globalDue)
         if (opportunity.at <= now) return { kind: 'dispatch', assignment: { work: item, lane, purpose: opportunity.purpose } }
         nextDue = Math.min(nextDue, opportunity.at)
       }

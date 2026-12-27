@@ -103,7 +103,7 @@ func TestDiscoveryRetirementAndWorkerBound(t *testing.T) {
 		observer := networkstate.Observer{}
 		for i := range MaxDHCPWorkers + 1 {
 			p := d.Gateways(discoverySnapshot(&observer, uint64(i)), nil)[0].(*discoveredPCP)
-			d.lookup(p.key, p.address)
+			p.DiscoverRouters(r.DefaultRouterFallback)
 			synctest.Wait()
 		}
 		if len(started) != MaxDHCPWorkers || len(d.workers) != MaxDHCPWorkers {
@@ -139,7 +139,7 @@ func TestDiscoveryQueuesOneLookupPerInterface(t *testing.T) {
 		for _, gw := range d.Gateways(snapshot, nil) {
 			if p, ok := gw.(*discoveredPCP); ok {
 				queued = p
-				d.lookup(p.key, p.address)
+				p.DiscoverRouters(r.DefaultRouterFallback)
 				synctest.Wait()
 			}
 		}
@@ -170,7 +170,7 @@ func TestDiscoveryUnavailableDoesNotNotify(t *testing.T) {
 		}})
 		defer d.Close()
 		client := d.Gateways(discoverySnapshot(&networkstate.Observer{}, 0), nil)[0].(*discoveredPCP)
-		d.lookup(client.key, client.address)
+		client.DiscoverRouters(r.DefaultRouterFallback)
 		synctest.Wait()
 		select {
 		case <-d.Changes():
@@ -224,7 +224,7 @@ func TestDiscoveryCoalescesOnlyChangedNetworks(t *testing.T) {
 		defer d.Close()
 		for _, gw := range d.Gateways(snapshot, nil) {
 			if p, ok := gw.(*discoveredPCP); ok {
-				d.lookup(p.key, p.address)
+				p.DiscoverRouters(r.DefaultRouterFallback)
 				synctest.Wait()
 			}
 		}
@@ -244,7 +244,7 @@ func TestDiscoveryCoalescesOnlyChangedNetworks(t *testing.T) {
 		state.ResumeSequence++
 		next, _ := observer.Observe(state, time.Now())
 		client := d.Gateways(next, nil)[0].(*discoveredPCP)
-		d.lookup(client.key, client.address)
+		client.DiscoverRouters(r.DefaultRouterFallback)
 		synctest.Wait()
 		state.ResumeSequence++
 		next, _ = observer.Observe(state, time.Now())
@@ -274,7 +274,7 @@ func TestDiscoveryCrossFamilyDHCPFallback(t *testing.T) {
 			d, clients := dualStackGateways(t, tc.options)
 			v4 := clients[0].(*discoveredPCP)
 			v6 := clients[3].(*discoveredPCP)
-			d.lookup(v4.key, v4.address)
+			v4.DiscoverRouters(r.DefaultRouterFallback)
 			select {
 			case <-d.Changes():
 			case <-time.After(time.Second):

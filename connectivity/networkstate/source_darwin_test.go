@@ -485,13 +485,13 @@ func TestDarwinRoutes(t *testing.T) {
 
 	got := darwinRoutes(messages, active)
 	want := []Route{
-		{InterfaceIndex: 4, Gateway: netip.MustParseAddr("192.168.1.1"), Family: 4, Metric: darwinRouteMetricGlobal},
-		{InterfaceIndex: 5, Gateway: netip.MustParseAddr("10.0.0.1"), Family: 4, Metric: darwinRouteMetricScoped},
-		{InterfaceIndex: 7, Gateway: netip.MustParseAddr("10.10.0.1"), Family: 4, Metric: darwinRouteMetricGlobal},
-		{InterfaceIndex: 4, Gateway: netip.MustParseAddr("fe80::1%4"), Family: 6, Metric: darwinRouteMetricGlobal},
-		{InterfaceIndex: 5, Gateway: netip.MustParseAddr("fe80::2%5"), Family: 6, Metric: darwinRouteMetricScoped},
-		{InterfaceIndex: 14, Family: 6, Metric: darwinRouteMetricGlobal},
-		{InterfaceIndex: 14, Family: 4, Metric: darwinRouteMetricGlobal},
+		{InterfaceIndex: 4, Gateway: netip.MustParseAddr("192.168.1.1"), Family: 4, Scope: ScopeGlobal},
+		{InterfaceIndex: 5, Gateway: netip.MustParseAddr("10.0.0.1"), Family: 4, Scope: ScopeInterface},
+		{InterfaceIndex: 7, Gateway: netip.MustParseAddr("10.10.0.1"), Family: 4, Scope: ScopeGlobal},
+		{InterfaceIndex: 4, Gateway: netip.MustParseAddr("fe80::1%4"), Family: 6, Scope: ScopeGlobal},
+		{InterfaceIndex: 5, Gateway: netip.MustParseAddr("fe80::2%5"), Family: 6, Scope: ScopeInterface},
+		{InterfaceIndex: 14, Family: 6, Scope: ScopeGlobal},
+		{InterfaceIndex: 14, Family: 4, Scope: ScopeGlobal},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("darwinRoutes = %+v, want %+v", got, want)
@@ -722,12 +722,12 @@ func TestDarwinSystemSourceSnapshotLive(t *testing.T) {
 	}
 
 	for _, r := range state.Routes {
-		t.Logf("route iface=%d family=%d metric=%d gw=%v", r.InterfaceIndex, r.Family, r.Metric, r.Gateway)
+		t.Logf("route iface=%d family=%d scope=%d bits=%d gw=%v", r.InterfaceIndex, r.Family, r.Scope, r.destinationBits, r.Gateway)
 		if r.InterfaceIndex <= 0 || (r.Family != 4 && r.Family != 6) {
 			t.Fatalf("invalid route in snapshot: %+v", r)
 		}
-		if r.Metric != darwinRouteMetricSplit && r.Metric != darwinRouteMetricGlobal && r.Metric != darwinRouteMetricScoped {
-			t.Fatalf("unexpected route metric %d in route: %+v", r.Metric, r)
+		if (r.Scope != ScopeGlobal && r.Scope != ScopeInterface) || r.destinationBits > 1 || r.Metric != 0 {
+			t.Fatalf("unexpected Darwin default: %+v", r)
 		}
 		if r.Gateway.IsValid() && r.Gateway.WithZone("") == darwinLinkLocalAnycastGateway {
 			t.Fatalf("synthetic link-local anycast gateway leaked into snapshot routes: %+v", r)

@@ -96,7 +96,7 @@ type FactoryConfig struct {
 	PlaintextProcess                  *transfer.PlaintextBudget
 	Random                            io.Reader
 	ReceiverInstances                 InstanceSource
-	CatalogDiagnostics                diagnostics.Sink
+	Diagnostics                       diagnostics.Sink
 	CatalogProgress                   CatalogScanProgressObserver
 	PeerControls                      PeerSemantics
 	RuntimeResources                  RuntimeResourceSource
@@ -122,7 +122,7 @@ type Factory struct {
 	plaintextProcess                  *transfer.PlaintextBudget
 	random                            *sessioncore.LockedReader
 	instances                         InstanceSource
-	catalogDiagnostics                diagnostics.Sink
+	diagnostics                       diagnostics.Sink
 	catalogProgress                   CatalogScanProgressObserver
 	semantic                          protocolsession.SenderControlSemanticValidator
 	peerSemantics                     PeerSemantics
@@ -188,7 +188,7 @@ func NewFactory(config FactoryConfig) (*Factory, error) {
 		resources:       config.RuntimeResources,
 		operationLimits: config.OperationLimits, routerLimits: config.RouterLimits,
 		now: config.Now, after: config.After,
-		catalogDiagnostics:                config.CatalogDiagnostics,
+		diagnostics:                       config.Diagnostics,
 		protocolObservations:              config.ProtocolObservations,
 		laneSettlementObservationCapacity: config.LaneSettlementObservationCapacity,
 		closeDone:                         make(chan struct{}),
@@ -253,7 +253,7 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	}
 	catalogClient, err := catalogflow.NewClient(catalogflow.ClientConfig{
 		ShareInstance: factory.descriptor.ShareInstance(),
-		Diagnostics:   factory.catalogDiagnostics,
+		Diagnostics:   factory.diagnostics,
 		Transport:     rpcCatalogTransport{rpc: rpc, progress: factory.catalogProgress},
 		Verifier:      factory.verifier,
 	})
@@ -288,6 +288,7 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 		identity: initialLane, rpc: rpc, assembler: assembler, decoder: factory.decoder, revisions: revisions,
 	}
 	lanes, err := transferlanes.New(transferlanes.Config{
+		Diagnostics:       factory.diagnostics,
 		ProtocolSessionID: keys.ProtocolSessionID(), Now: factory.now, After: factory.after,
 		SettlementObservationCapacity: factory.laneSettlementObservationCapacity,
 		ContentRoutePolicy:            factory.contentRoutePolicy,

@@ -17,18 +17,54 @@ const (
 type DeliveryEvidence string
 
 const (
-	DeliveryUnknown DeliveryEvidence = "unknown"
-	DeliveryRecent  DeliveryEvidence = "recent"
-	DeliveryStale   DeliveryEvidence = "stale"
+	DeliveryUnknown       DeliveryEvidence = "unknown"
+	DeliveryResponse      DeliveryEvidence = "response"
+	DeliveryStaleResponse DeliveryEvidence = "stale-response"
+	DeliveryService       DeliveryEvidence = "service"
+	DeliveryStaleService  DeliveryEvidence = "stale-service"
 )
+
+func (e DeliveryEvidence) Stale() bool {
+	return e == DeliveryStaleService || e == DeliveryStaleResponse
+}
+
+func (e DeliveryEvidence) HasService() bool {
+	return e == DeliveryService || e == DeliveryStaleService
+}
+
+// A complete reply includes its round trip. It can guide nearby sizes without
+// qualifying the lane for speculative reads or speed-based rescue.
+type ResponseSample struct {
+	Bytes    uint64
+	Duration time.Duration
+}
+
+type partialService struct {
+	bytesPerSecond    float64
+	firstReceiptDelay time.Duration
+	fraction          float64
+}
 
 // DeliveryLoad describes network supply, not authenticated plaintext or retained output.
 type DeliveryLoad struct {
-	RemainingBytes   uint64
-	PendingResponses uint32
-	Evidence         DeliveryEvidence
-	BytesPerSecond   float64
-	Startup          time.Duration
+	RemainingBytes       uint64
+	ReservedTime         time.Duration
+	Evidence             DeliveryEvidence
+	BytesPerSecond       float64
+	FirstReceiptDelay    time.Duration
+	Response             ResponseSample
+	incompleteStartup    time.Duration
+	overlap              responseOverlap
+	replySecondsPerByte  float64
+	prefixSecondsPerByte float64
+	partial              partialService
+}
+
+// A complete reply can price nearby requests. Once most of the requested
+// bytes are outside that observation, latency alone is a bulk forecast.
+func (load DeliveryLoad) ExtrapolatesResponse(bytes uint64) bool {
+	return (load.Evidence == DeliveryResponse || load.Evidence == DeliveryStaleResponse) &&
+		bytes > 2*load.Response.Bytes
 }
 
 type DeliveryEstimate struct {
@@ -38,6 +74,7 @@ type DeliveryEstimate struct {
 
 type DeliveryProgress struct {
 	RemainingBytes uint64
+	UnansweredFor  time.Duration
 	Completed      bool
 	CarrierRetired bool
 	Elapsed        time.Duration
@@ -45,31 +82,103 @@ type DeliveryProgress struct {
 	Remaining      DeliveryEstimate
 }
 
+type responseOverlap struct {
+	base, extra time.Duration
+	bytes       uint64
+}
+
+// Startup can elapse alongside older work. Only receipts retire the
+// serial part, even if an earlier request has missed its forecast.
+type deliveryCost struct {
+	startup, work time.Duration
+}
+
+func (cost deliveryCost) after(queue time.Duration) time.Duration {
+	return min(MaximumEstimate, max(queue, cost.startup)+cost.work)
+}
+
+func requestCost(load DeliveryLoad, bytes uint64) deliveryCost {
+	if load.Evidence == DeliveryUnknown {
+		return deliveryCost{work: InitialBlockTime}
+	}
+	if load.Evidence.HasService() {
+		return deliveryCost{startup: load.FirstReceiptDelay, work: boundedEstimate(float64(max(bytes, 1))/load.BytesPerSecond, 0)}
+	}
+	return responseCost(load, bytes, InitialBlockTime)
+}
+
+func responseCost(load DeliveryLoad, bytes uint64, limit time.Duration) deliveryCost {
+	sample := load.Response
+	if sample.Bytes == 0 {
+		return deliveryCost{work: max(load.FirstReceiptDelay, InitialBlockTime)}
+	}
+	scaled := sample.Duration.Seconds() * float64(bytes) / float64(sample.Bytes)
+	total := max(load.FirstReceiptDelay, min(max(limit, sample.Duration), boundedEstimate(scaled, MinimumSampleTime)))
+	var startup time.Duration
+	if pair := load.overlap; pair.bytes > 0 {
+		// Each extra byte displaces one observed byte's share of the common
+		// wait. A full sample of unseen work needs an independent reservation.
+		excess := max(bytes, sample.Bytes) - sample.Bytes
+		share := max(0, 1-float64(excess)/float64(sample.Bytes))
+		work := boundedEstimate(pair.extra.Seconds()*float64(bytes)/float64(pair.bytes), MinimumSampleTime)
+		startup = time.Duration(share * float64(min(pair.base, max(0, total-work))))
+	}
+	return deliveryCost{startup: startup, work: total - startup}
+}
+
+// EstimateForRanking caps extrapolation beyond observed latency. The
+// conservative queue reservation must not flatten dissimilar paths into ties.
+func EstimateForRanking(load DeliveryLoad, bytes uint64) DeliveryEstimate {
+	if load.Response.Bytes == 0 || load.Evidence.HasService() || load.Evidence == DeliveryUnknown {
+		return EstimateCompletion(load, bytes)
+	}
+	// The complete response may have taken much longer than its first
+	// fragment. Limit only the cost of the unobserved extra bytes.
+	observed := max(load.FirstReceiptDelay, load.Response.Duration)
+	own := responseCost(load, bytes, observed+InitialBlockTime)
+	estimate := queuedEstimate(load, own)
+	partial := load.partial
+	if partial.bytesPerSecond == 0 {
+		return estimate
+	}
+	// A tiny tail's inverse rate can grow as 1/bytes. Quadratic weighting
+	// makes its influence vanish, especially for sizes beyond the observation.
+	weight := partial.fraction * partial.fraction * min(1, float64(load.Response.Bytes)/float64(max(1, bytes)))
+	projected := load.projectPace(bytes, 1/partial.bytesPerSecond, partial.firstReceiptDelay)
+	estimate.Duration += time.Duration(weight * float64(projected-estimate.Duration))
+	return estimate
+}
+
 // EstimateQueue counts only bytes still expected from the transport.
 func EstimateQueue(load DeliveryLoad) time.Duration {
 	if load.RemainingBytes == 0 {
 		return 0
 	}
-	if load.BytesPerSecond <= 0 {
-		return boundedEstimate(float64(load.PendingResponses)*InitialBlockTime.Seconds(), 0)
+	if !load.Evidence.HasService() {
+		return min(MaximumEstimate, load.ReservedTime)
 	}
 	return boundedEstimate(float64(load.RemainingBytes)/load.BytesPerSecond, 0)
 }
 
 func EstimateCompletion(load DeliveryLoad, bytes uint64) DeliveryEstimate {
-	queue := EstimateQueue(load).Seconds()
-	if load.BytesPerSecond <= 0 {
-		return DeliveryEstimate{Evidence: DeliveryUnknown, Duration: boundedEstimate(queue+InitialBlockTime.Seconds(), MinimumSampleTime)}
-	}
-	// New response latency overlaps existing transmission, rather than adding
-	// another round trip to every block already in the pipeline.
-	seconds := max(queue, load.Startup.Seconds()) + float64(max(bytes, 1))/load.BytesPerSecond
-	return DeliveryEstimate{Evidence: load.Evidence, Duration: boundedEstimate(seconds, MinimumSampleTime)}
+	return queuedEstimate(load, requestCost(load, bytes))
+}
+
+func queuedEstimate(load DeliveryLoad, own deliveryCost) DeliveryEstimate {
+	return DeliveryEstimate{Evidence: load.Evidence, Duration: max(MinimumSampleTime, own.after(EstimateQueue(load)))}
+}
+
+// A provisional pace must account for pending payload as well as new work.
+// It can reveal a hidden backlog, but cannot retire a frozen reservation.
+func (load DeliveryLoad) projectPace(bytes uint64, secondsPerByte float64, startup time.Duration) time.Duration {
+	queue := max(EstimateQueue(load), boundedEstimate(secondsPerByte*float64(load.RemainingBytes), 0))
+	work := boundedEstimate(secondsPerByte*float64(bytes), MinimumSampleTime)
+	return deliveryCost{startup: startup, work: work}.after(queue)
 }
 
 // FitsReadAhead admits spare capacity only when it should finish before consumption.
 func FitsReadAhead(estimate DeliveryEstimate, bytes, distance uint64, aggregateRate float64) bool {
-	return distance > 0 && estimate.Evidence == DeliveryRecent && aggregateRate > 0 &&
+	return distance > 0 && estimate.Evidence == DeliveryService && aggregateRate > 0 &&
 		estimate.Duration.Seconds() <= float64(distance)*float64(bytes)/aggregateRate
 }
 
@@ -89,7 +198,7 @@ func boundedEstimate(seconds float64, minimum time.Duration) time.Duration {
 
 // ConservativeDuration permits bounded revalidation without treating old capacity as current.
 func ConservativeDuration(estimate DeliveryEstimate) time.Duration {
-	if estimate.Evidence == DeliveryStale {
+	if estimate.Evidence.Stale() {
 		return min(MaximumEstimate, estimate.Duration*StaleEvidenceCostFactor)
 	}
 	return estimate.Duration

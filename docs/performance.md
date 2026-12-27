@@ -117,13 +117,31 @@ it does not imply the entire selected folder is complete.
 
 ## Content paths
 
+Go and Web replay the same [delivery workloads](../testdata/transfer/delivery-workloads.json)
+with virtual clocks. Run `go test ./core/session/internal/sessioncore -run TestDeliveryWorkloads`
+and `pnpm -C web exec vitest run test/content/delivery-workloads.test.ts`.
+Folder deadlines cover opening files, transferring data and simulated publication.
+Narrow links also bound payload queueing after the response delay. Stream and isolated
+reply cases bound redundant fragment bytes. The parallel case must beat the
+fastest link alone. These budgets allow different routing decisions and exclude real I/O.
+
 Route permission controls which paths may carry content. A receiver-wide allocator assigns different
-queued blocks using measured payload throughput and outstanding bytes; a 10% cost premium favors
-direct paths when completion estimates are close. New or stale paths can sample read-ahead or another
-independent file's frontier, including during an ongoing file batch. The two oldest active/queued
-frontiers in that priority remain on normal allocation; preview frontiers never become probes.
-At most one exploratory allocation is active, with one start every five seconds. A successful sample
-is not a prerequisite for normal allocation.
+queued blocks using measured throughput and outstanding bytes. A 10% cost premium favors direct
+paths for close estimates. With only a lone small reply, a bulk trial needs a measured
+queue long enough to cover stream startup and the trial's full reservation, including
+any observed wait for an incomplete reply's first fragment. A slower partial sample
+does not bypass this rule. This also applies to probes. Overlapping replies grow credit
+by at most the smaller payload. Only an ordered reply accounting for the entire
+interval's payload can price pending and new work against a measured stream or live prefix.
+Isolated replies end overlap credit without renewing spacing. The last timed pair
+on an idle path can price one revalidation at a penalty.
+Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
+for normal allocation. Preview frontiers never become probes. When reply spacing favors
+a measured stream, probes respect that choice while the stream has receive credit.
+Only one exploratory allocation can be active. Ordinary probes share a five-second interval.
+If a competing request wins before first receipt, the losing lane may retry sooner on a measured
+stream's read-ahead beyond the next output block. The shared interval still applies.
+Normal allocation does not require a successful sample.
 
 Optional direct-path trials grant 12 seconds of accelerated sampling. Already assigned work
 may settle for up to 12 additional seconds; expiry never renews the sampling grant.
@@ -131,26 +149,34 @@ Inconclusive trials retry after 15, 30, then at most 60 seconds. Baseline path r
 progress-counter reset, or 10 seconds without network demand rearms exploration; a measured
 result clears inconclusive history. Initial connectivity and recovery keep their own policy.
 
-Each content lane starts one cold block request, then uses unique fragment receipt to admit
-more work before the current block finishes. Another request starts when unfinished payload falls
-below measured response delay plus 250 ms of traffic, within the receiver's existing concurrency budget.
-Cold starts can add one response round trip before filling a fast lane. Idle measurements expire;
-cancellation releases queued admission without starting a protocol inactivity
-deadline. Browser `content_scheduling.admission` records include the wait, unfinished bytes and
-receipt-based admission estimate. Fragment accounting wakes admission only on a blocked-to-ready
+Each lane starts with one cold request. First receipt grants limited credit. Overlapping replies
+can grow the window by one reply at a time, bounded by their spacing. Only timed continuation
+bytes establish throughput. Short tails accumulate across responses, excluding idle time.
+Ranking retains observed latency when reservations reach the bootstrap cap.
+Cold starts can add one response round trip before filling a fast lane. Idle lanes use their
+last measured rate at a penalty for one revalidation. Cancellation releases queued admission
+without starting a protocol inactivity deadline. Browser `content_scheduling.admission`
+records include the wait, unfinished bytes and receipt-based admission estimate.
+Fragment accounting wakes admission only on a blocked-to-ready
 transition; completion, capacity release, and route changes retain their own notifications.
 
 Network slots refill independently of ordered output. Read-ahead is bounded by four times each
 reader's concurrency and a 64 MiB output buffer budget. A separate 64 MiB block buffer pool covers
 shared results, request attempts, and idle cache. Cache borrows unreserved space; its retention limit
 can be reduced to zero without restricting transfers. Budget offers rotate between readers. A blocked
-output frontier can trigger one duplicate rescue; two rescue attempts may run concurrently, independently
-of exploration. Canceled attempts retain lease ownership until they settle. Idle downloads generate no probes.
+output frontier can trigger one duplicate rescue. Up to two rescues may run concurrently.
+After twice the initial forecast or bootstrap interval, whichever is longer, an idle
+measured lane can rescue a confirmed slowdown early. The expected savings must cover
+one full alternative delivery after discounting stale throughput.
+Traffic on the same lane defers latency-based first-receipt races without
+resetting the block's silence deadline. An overdue stream may try a response-only lane when
+its projected wait exceeds twice the elapsed time and no stronger rescue is available.
+Canceled attempts retain lease ownership until they settle. Idle downloads generate no probes.
 
 Directory, revision, and lease requests use a separate latency router with per-kind response samples,
-pending request reservations, and content queue estimates. Before throughput is measured, each
-outstanding content block contributes its own initial cost; the next request's size cannot inflate
-existing work. Reservations remain charged until blocks settle. These requests are never duplicated
+pending request reservations, and content queue estimates. Each block reserves its own cost.
+Concurrent waits overlap less as unseen bytes approach a full observed reply. Transfer work drains
+only on receipt or release. Control requests are never duplicated
 for measurement. Inspect `request_scheduling` for request costs/outcomes and `content_scheduling` for
 independent allocations and rescues; connection status alone does not identify a transfer bottleneck.
 Browser download speed samples received sealed-object bytes, including repeated attempts, separately

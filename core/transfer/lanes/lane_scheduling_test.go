@@ -155,7 +155,11 @@ func TestLaneSchedulingUsesMeasuredCompletionAndMarginalRelayCost(t *testing.T) 
 		_ = lanes.Add(Identity{ID: id}, route, laneFunction(func(context.Context, Demand) (records.BlockRecord, error) { return records.BlockRecord{}, nil }))
 	}
 	now := lanes.now()
-	seedDelivery(lanes.lanes[1], bytes, 10*time.Millisecond, now)
+	// Comparing a twenty-block backlog requires a real service interval.
+	stream := lanes.lanes[1].receive.TryReserve(bytes, now.Add(-10*time.Millisecond))
+	stream.Receive(bytes/2, now.Add(-5*time.Millisecond))
+	stream.Receive(bytes/2, now)
+	stream.Close()
 	seedDelivery(lanes.lanes[2], bytes, 100*time.Millisecond, now)
 	chosen := []*laneState{lanes.lanes[1], lanes.lanes[2]}
 	lanes.orderLanesLocked(chosen, bytes)
@@ -195,7 +199,7 @@ func TestLaneSchedulingRescueRespectsRouteAndSuspension(t *testing.T) {
 	attempted := map[Identity]struct{}{{ID: 1}: {}}
 	original := &laneAdmission{laneState: primary,
 		permit:   primary.receive.TryReserve(blockDemandBytes(input), lanes.now().Add(-time.Hour)),
-		expected: lanescheduling.DeliveryEstimate{Evidence: lanescheduling.DeliveryRecent, Duration: time.Second}}
+		expected: lanescheduling.DeliveryEstimate{Evidence: lanescheduling.DeliveryService, Duration: time.Second}}
 	defer original.permit.Close()
 	pending := lanes.queueRescue(t.Context(), Request{Demand: input}, attempted, original)
 	defer lanes.withdrawRescue(pending)
@@ -220,6 +224,70 @@ func TestLaneSchedulingRescueRespectsRouteAndSuspension(t *testing.T) {
 	selected.inflight--
 	lanes.exploration.Release(lanescheduling.Rescue)
 	lanes.attempts.Done()
+}
+
+func TestDeliveryRanksNearbySizesAndOutstandingLargeWork(t *testing.T) {
+	now := time.Unix(1, 0)
+	direct, relay := &laneState{route: RouteDirect}, &laneState{route: RouteRelay}
+	seedDelivery(direct, 8192, 10*time.Millisecond, now)
+	seedDelivery(relay, 32768, 50*time.Millisecond, now)
+	for _, size := range []uint64{8192, 8193, 12288} {
+		if compareLaneDelivery(direct, relay, size, now) >= 0 {
+			t.Fatalf("nearby size %d displaced the fast direct path", size)
+		}
+	}
+	large := direct.receive.TryReserve(1<<20, now)
+	defer large.Close()
+	if direct.receive.Available() || compareLaneDelivery(direct, relay, 4096, now) <= 0 {
+		t.Fatal("small independent file would wait behind a large request despite an idle relay")
+	}
+}
+
+func TestMeasuredRescueOutranksCheaperOverdueTrial(t *testing.T) {
+	const block = 1 << 20
+	const fragment = 65448
+	set := newBoundaryLaneSet(t, 124)
+	start := time.Unix(1, 0)
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	set.now = func() time.Time { return at(700) }
+	for index, route := range []Route{RouteDirect, RouteRelay, RouteTURN} {
+		err := set.Add(Identity{ID: uint32(index + 1)}, route, laneFunction(func(context.Context, Demand) (records.BlockRecord, error) {
+			t.Fatal("allocation must not dispatch")
+			return records.BlockRecord{}, nil
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	slow, small, bulk := set.lanes[1], set.lanes[2], set.lanes[3]
+	primary := &laneAdmission{laneState: slow, expected: slow.receive.EstimateCompletion(block, start), permit: slow.receive.TryReserve(block, start)}
+	defer primary.permit.Close()
+	for ms := 50; ms <= 650; ms += 150 {
+		primary.permit.Receive(fragment, at(ms))
+	}
+	seedDelivery(small, 4096, 10*time.Millisecond, at(160))
+	stream := bulk.receive.TryReserve(128000, start)
+	stream.Receive(fragment, at(125))
+	stream.Receive(128000-fragment, at(135))
+	stream.Close()
+	if compareLaneDelivery(small, bulk, block, set.now()) >= 0 {
+		t.Fatal("fixture must rank the small response first for ordinary work")
+	}
+	if reason := lanescheduling.RescueDecision(primary.progressLocked(set.now()), primary.expected, small.receive.RescueCandidate(block, set.now())); reason != lanescheduling.RescueForecastOverdue {
+		t.Fatalf("expected a fallback trial, got %q", reason)
+	}
+	descriptor, _ := benchmarkTransferData(t, block, 1)
+	rescue := set.queueRescue(t.Context(), Request{Demand: validDemand(t, descriptor, 0)}, map[Identity]struct{}{slow.identity: {}}, primary)
+	if rescue == nil {
+		t.Fatal("a quick small reply hid the measured rescue")
+	}
+	defer set.withdrawRescue(rescue)
+	set.mu.Lock()
+	set.allocatePendingLocked()
+	set.mu.Unlock()
+	if len(rescue.selected) != 1 || rescue.selected[0].laneState != bulk || rescue.selected[0].rescueReason != lanescheduling.RescueFasterDelivery {
+		t.Fatal("admission did not select the qualified streaming lane")
+	}
 }
 
 // Real receipt evidence avoids manufacturing scheduling capacity from authentication counters.

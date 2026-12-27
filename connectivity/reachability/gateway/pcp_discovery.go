@@ -59,7 +59,7 @@ func DiscoverPCP(input PCPDiscovery) ([]PCPServer, error) {
 // Partition after validation and unmapping so limits apply to the original
 // logical servers, and each family keeps the order and boundaries of its groups.
 type pcpCatalog struct {
-	v4, v6 []PCPServer
+	v4, v6 []r.RouterGroup
 }
 
 func (options DHCPOptions) catalog(egress string) (pcpCatalog, error) {
@@ -75,52 +75,39 @@ func (options DHCPOptions) catalog(egress string) (pcpCatalog, error) {
 }
 
 func (c *pcpCatalog) add(server PCPServer) {
-	v4 := PCPServer{Egress: server.Egress}
-	v6 := PCPServer{Egress: server.Egress}
+	var v4, v6 r.RouterGroup
 	for _, address := range server.Addresses {
 		if address.Is4() {
-			v4.Addresses = append(v4.Addresses, address)
+			v4 = append(v4, address)
 		} else {
-			v6.Addresses = append(v6.Addresses, address)
+			v6 = append(v6, address)
 		}
 	}
-	if len(v4.Addresses) > 0 {
+	if len(v4) > 0 {
 		c.v4 = append(c.v4, v4)
 	}
-	if len(v6.Addresses) > 0 {
+	if len(v6) > 0 {
 		c.v6 = append(c.v6, v6)
 	}
 }
 
-func (c pcpCatalog) forFamily(address netip.Addr) []PCPServer {
+func (c pcpCatalog) forFamily(address netip.Addr) []r.RouterGroup {
 	if address.Is4() {
 		return c.v4
 	}
 	return c.v6
 }
 
-func (c pcpCatalog) hasAlternativeTo(router netip.Addr) bool {
-	if !router.IsValid() || router.IsUnspecified() {
-		return false
-	}
-	for _, server := range c.forFamily(router) {
-		for _, address := range server.Addresses {
-			if address != router {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (c pcpCatalog) forRoute(router netip.Addr, egress string) []PCPServer {
-	servers := c.forFamily(router)
+func (c pcpCatalog) forRoute(router netip.Addr) r.RouterOffer {
 	// Only absence authorizes fallback. Failure of a provisioned server
 	// must not silently switch to a router outside that configuration.
-	if len(servers) > 0 || !validServer(router) {
-		return servers
+	if groups := c.forFamily(router); len(groups) > 0 {
+		return r.RouterOffer{Source: r.ProvisionedRouters, Groups: groups}
 	}
-	return []PCPServer{{Egress: egress, Addresses: []netip.Addr{router}}}
+	if !validServer(router) {
+		return r.RouterOffer{}
+	}
+	return r.RouterOffer{Source: r.DefaultRouterFallback, Groups: []r.RouterGroup{{router}}}
 }
 
 func validServer(address netip.Addr) bool {
