@@ -322,6 +322,67 @@ func TestSelectedNeighborRouteControlsGatewayDemand(t *testing.T) {
 	}
 }
 
+func TestInitialRouteLookupAcrossNetworkObservations(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		change      func(*networkstate.State, func())
+		wantSamples int
+		redirected  bool
+	}{
+		{"rank only", func(s *networkstate.State, settle func()) {
+			s.Routes[0].Metric++
+			settle()
+		}, 1, false},
+		{"unrelated new link", func(s *networkstate.State, settle func()) {
+			s.Addresses = append(s.Addresses, networkstate.Address{
+				IP: netip.MustParseAddr("172.23.0.1"), Class: networkstate.ClassVirtual, InterfaceIndex: 9,
+			})
+			settle()
+		}, 2, false},
+		{"intermediate route cannot release mapping", func(s *networkstate.State, settle func()) {
+			s.Addresses = append(s.Addresses, networkstate.Address{
+				IP: netip.MustParseAddr("10.8.0.2"), Class: networkstate.ClassVPN, InterfaceIndex: 3,
+			})
+			settle()
+			s.Addresses = s.Addresses[:1]
+			settle()
+		}, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, m := startMappedSocket(t, "udp")
+			n, cfg, req := h.native, h.requests[0], request(1)
+			state := &h.monitor.state
+			settle := func() { n.Maintain(t.Context()) }
+			calls := 0
+			n.pathLookup = func(networkstate.BoundPath) (int, netip.Addr, error) {
+				calls++
+				if calls == 1 {
+					tc.change(state, settle)
+				} else if tc.redirected {
+					return 1, state.Routes[0].Gateway, nil
+				}
+				return 1, netip.Addr{}, nil
+			}
+			cfg.Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{
+				Protocol: "udp", LocalAddress: m.Local.Addr().String(), LocalPort: m.Local.Port(),
+				RemoteAddress: "192.0.2.3", RemotePort: 5678,
+			}})
+			n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+			retained := len(n.config.Reachability.Facts()) != 0
+			if calls != tc.wantSamples || retained != tc.redirected {
+				t.Fatalf("samples=%d, retained mapping=%v", calls, retained)
+			}
+			state.Addresses = append(state.Addresses, networkstate.Address{
+				IP: netip.MustParseAddr("10.9.0.2"), Class: networkstate.ClassVPN, InterfaceIndex: 4,
+			})
+			settle()
+			if cfg.SocketLease.Retired() != tc.redirected {
+				t.Fatal("incorrect baseline for the next potential redirect")
+			}
+		})
+	}
+}
+
 func TestDelayedRouteLookupCannotReplaceReselectedPair(t *testing.T) {
 	h, _, m := startMappedSocket(t, "udp")
 	n, cfg, req := h.native, h.requests[0], request(1)

@@ -117,6 +117,7 @@ type Connection struct {
 	mux         hoststun.Binding
 	candidateMu sync.Mutex
 	candidates  candidateDispatch
+	remoteIPs   remoteCandidates
 	tcpDisabled bool
 	closed      bool
 	closeOnce   sync.Once
@@ -173,6 +174,7 @@ func NewPeerConnection(configuration pion.Configuration, request AttemptConfig) 
 	configuration.ICEServers = nil
 	configuration.ICETransportPolicy = pion.ICETransportPolicyAll
 	connection := &Connection{lease: lease, release: release, request: request, mapped: mapped, mux: mux, tcpDisabled: len(tcpEndpoints) == 0}
+	settings.SetRemoteIPFilter(connection.remoteIPs.observe)
 	settings.LoggerFactory = providerLoggerFactory{LoggerFactory: logging.NewDefaultLoggerFactory(), observe: connection.observeDiagnostic}
 	pc, err := pion.NewAPI(pion.WithSettingEngine(settings)).NewPeerConnection(configuration)
 	if err != nil {
@@ -321,11 +323,14 @@ type PairFacts struct {
 	RemotePort    uint16
 	// A reflexive pair may report a public tuple instead of the socket
 	// that actually sent the checks. Its base must still match a live bind.
-	LocalBase     netip.AddrPort
-	RoundTripTime time.Duration
+	LocalBase netip.AddrPort
+	// The signaled address remains a name for diagnostics. Only the selected
+	// connection may use its resolved destination for local route decisions.
+	resolvedRemote netip.Addr
+	RoundTripTime  time.Duration
 }
 
-func candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
+func (c *Connection) candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
 	facts := PairFacts{
 		LocalType: pair.Local.Typ.String(), RemoteType: pair.Remote.Typ.String(),
 		Protocol: pair.Local.Protocol.String(), LocalAddress: pair.Local.Address, RemoteAddress: pair.Remote.Address,
@@ -334,6 +339,11 @@ func candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
 	if pair.Local.RelatedPort != 0 {
 		if ip, err := netip.ParseAddr(pair.Local.RelatedAddress); err == nil && !ip.IsUnspecified() {
 			facts.LocalBase = netip.AddrPortFrom(ip.Unmap(), pair.Local.RelatedPort)
+		}
+	}
+	if pair.Remote.Typ == pion.ICECandidateTypeHost && strings.HasSuffix(pair.Remote.Address, ".local") {
+		if local, err := netip.ParseAddr(pair.Local.Address); err == nil {
+			facts.resolvedRemote = c.remoteIPs.unique(local.Unmap())
 		}
 	}
 	return facts
@@ -345,7 +355,7 @@ func (c *Connection) SelectedPair() (PairFacts, bool) {
 	if err != nil || pair == nil {
 		return PairFacts{}, false
 	}
-	facts := candidatePairFacts(pair)
+	facts := c.candidatePairFacts(pair)
 	if stats, ok := transport.GetSelectedCandidatePairStats(); ok {
 		facts.RoundTripTime = time.Duration(stats.CurrentRoundTripTime * float64(time.Second))
 	}

@@ -19,21 +19,70 @@ type PathLookup func(BoundPath) (interfaceIndex int, gateway netip.Addr, err err
 // DestinationChanges identifies families where a fresh system lookup can
 // reveal a more specific route hidden from the default-route snapshot.
 type DestinationChanges struct {
-	ipv4, ipv6 bool
+	ipv4, ipv6 destinationChange
 }
 
-func (c DestinationChanges) Affects(source netip.Addr) bool {
-	return source.Is4() && c.ipv4 || source.Is6() && c.ipv6
+type destinationChange uint8
+
+const (
+	noDestinationChange destinationChange = iota
+	isolatedVirtualLink
+	possibleRedirect
+)
+
+func (c DestinationChanges) Affects(source netip.Addr, baseline PathObservation) bool {
+	change := c.ipv6
+	if source.Is4() {
+		change = c.ipv4
+	}
+	// A lookup can catch a specific route even on an otherwise isolated
+	// interface. Without a baseline, its mere presence isn't evidence
+	// against a live binding. The caller still checks that binding separately.
+	return change == possibleRedirect || change == isolatedVirtualLink && baseline.Known()
 }
 
 func (before State) DestinationChanges(after State) DestinationChanges {
-	changed := func(ipv4 bool) bool {
+	changed := func(ipv4 bool) destinationChange {
 		a, b := before.pathFamily(ipv4), after.pathFamily(ipv4)
-		// A tunnel can add a connected network without a default or redirect
-		// unbound traffic while a strong-host source keeps its own default.
-		return !a.sameAddresses(b) || !slices.Equal(a.unboundForwarding(), b.unboundForwarding())
+		if a.sameAddresses(b) && slices.Equal(a.unboundForwarding(), b.unboundForwarding()) {
+			return noDestinationChange
+		}
+		if a.addsIsolatedLinksTo(b) || b.addsIsolatedLinksTo(a) {
+			return isolatedVirtualLink
+		}
+		return possibleRedirect
 	}
 	return DestinationChanges{ipv4: changed(true), ipv6: changed(false)}
+}
+
+// A VPN can redirect a single peer even without a default. Limit the
+// exception to new virtual LANs disjoint from every existing attachment,
+// with no uplink of their own and unchanged forwarding for old sources.
+func (s State) addsIsolatedLinksTo(old State) bool {
+	if len(s.Addresses) <= len(old.Addresses) || s.ResumeSequence != old.ResumeSequence {
+		return false
+	}
+	remaining := old.Addresses
+	routes := s.CandidateRoutes()
+	for _, a := range s.Addresses {
+		if len(remaining) > 0 && a.Equivalent(remaining[0]) {
+			remaining = remaining[1:]
+			continue
+		}
+		if a.Class != ClassVirtual || slices.ContainsFunc(routes, func(r Route) bool {
+			return r.AppliesTo(a.InterfaceIndex, a.IP)
+		}) {
+			return false
+		}
+		for _, b := range old.Addresses {
+			if a.InterfaceIndex == b.InterfaceIndex || a.IP == b.IP || a.OnLinkPrefix.Overlaps(b.OnLinkPrefix) ||
+				a.OnLinkPrefix.Contains(b.IP) || b.OnLinkPrefix.Contains(a.IP) {
+				return false
+			}
+		}
+	}
+	s.Addresses = old.Addresses
+	return len(remaining) == 0 && slices.Equal(s.unboundForwarding(), old.unboundForwarding())
 }
 
 func (s State) pathFamily(ipv4 bool) State {

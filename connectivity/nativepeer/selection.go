@@ -45,23 +45,23 @@ func (p *PreparedAttempt) recordSelectedPair(pair *pionpeer.PairFacts) {
 		p.setSelectedLocked(selected, pair.Protocol)
 		return
 	}
-	plan, observation := n.addresses.inputs, n.lastObservation
 	if n.pathLookup != nil {
 		// Publish the new socket immediately, retaining any possible mapping
 		// until the lookup confirms that this pair bypasses the router.
 		p.setSelectedLocked(selected, pair.Protocol)
-		n.mu.Unlock()
-		route := plan.ObservePath(selected.path, n.pathLookup)
-		n.mu.Lock()
-		if p.selected != selected || p.path.activeProvider() != p || n.lastObservation != observation {
+		observation := n.lastObservation
+		route, current := p.lookupSelectedRouteLocked(selected)
+		if !current {
+			slog.Debug("direct_selected_route_superseded", "session", p.key.session, "path", p.key.path,
+				"attempt", p.request.Binding.AttemptID, "observation", observation, "current", n.lastObservation)
 			return
 		}
 		selected.route = route
-		slog.Debug("direct_selected_route_observed", "generation", p.generation, "observation", observation,
+		slog.Debug("direct_selected_route_observed", "generation", p.generation, "observation", n.lastObservation,
 			"session", p.key.session, "path", p.key.path, "attempt", p.request.Binding.AttemptID,
 			"known", route.Known(), "on_link", route.OnLink())
 	} else {
-		selected.route = plan.ObservePath(selected.path, nil)
+		selected.route = n.addresses.inputs.ObservePath(selected.path, nil)
 	}
 	// A translated address can be selected even for a nearby peer.
 	if selected.advertised == selected.mapping.Endpoint.Local && selected.route.OnLink() {
@@ -70,6 +70,32 @@ func (p *PreparedAttempt) recordSelectedPair(pair *pionpeer.PairFacts) {
 		selected = &local
 	}
 	p.setSelectedLocked(selected, pair.Protocol)
+}
+
+func (p *PreparedAttempt) lookupSelectedRouteLocked(pair *selectedPair) (networkstate.PathObservation, bool) {
+	n := p.native
+	sample := func(plan hostaddress.Plan) (networkstate.PathObservation, bool) {
+		n.mu.Unlock()
+		route := plan.ObservePath(pair.path, n.pathLookup)
+		n.mu.Lock()
+		return route, p.selected == pair && p.path.activeProvider() == p
+	}
+	before, start := n.addresses.inputs, n.lastObservation
+	route, current := sample(before)
+	if !current || start == n.lastObservation || !route.Known() {
+		return route, current
+	}
+	after, end := n.addresses.inputs, n.lastObservation
+	change := after.TransitionFrom(before)
+	// A single rank change is harmless. Across a gap the route may have
+	// changed and returned while the system lookup was outside the lock.
+	if end == start+1 && !p.path.needsRouteCheck(change, change.DestinationChanges(), pair.path.Source, route) {
+		return route, true
+	}
+	// Reconfirm once. Never let continuous changes stall ICE callbacks or
+	// let a fresh lookup stand in for a different pre-change route.
+	next, current := sample(after)
+	return next, current && n.lastObservation == end && change.ComparePath(route, next) == networkstate.PathPreserved
 }
 
 func (p *PreparedAttempt) setSelectedLocked(selected *selectedPair, protocol string) {
@@ -122,12 +148,7 @@ func resolveSelectedPair(pair pionpeer.PairFacts, lease *socketauthority.Lease, 
 	if !slices.Contains(sockets, base) {
 		return nil
 	}
-	path := networkstate.BoundPath{Source: base.Addr()}
-	// An unresolved mDNS name can still identify a local socket for pruning
-	// backups, but it cannot prove that a redirect missed the selected peer.
-	if remote, err := netip.ParseAddr(pair.RemoteAddress); err == nil && pair.RemotePort != 0 {
-		path.Destination = remote.Unmap()
-	}
+	path := networkstate.BoundPath{Source: base.Addr(), Destination: pair.DestinationIP()}
 	return &selectedPair{path: path, advertised: local, mapping: mapping}
 }
 
@@ -147,6 +168,11 @@ func (path *pathResources) bindingPreserved(change hostaddress.Transition, sourc
 	return change.PreservesPrimary(source)
 }
 
+func (path *pathResources) needsRouteCheck(change hostaddress.Transition, destinations networkstate.DestinationChanges,
+	source netip.Addr, route networkstate.PathObservation) bool {
+	return destinations.Affects(source, route) || !path.bindingPreserved(change, source)
+}
+
 // Each selection gets its own identity, even when ICE reselects a familiar
 // tuple. A late result cannot vouch for a replacement owner or pair.
 type routeChecks map[*selectedPair]networkstate.PathObservation
@@ -162,8 +188,7 @@ func (n *NativePeerConnectivity) checkRoutesLocked(plan hostaddress.Plan, change
 		if pair == nil {
 			continue
 		}
-		src := pair.path.Source
-		if !destinations.Affects(src) && path.bindingPreserved(change, src) {
+		if !path.needsRouteCheck(change, destinations, pair.path.Source, pair.route) {
 			continue
 		}
 		if checks == nil {

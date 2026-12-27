@@ -203,6 +203,66 @@ func TestWindowsPeerRouteAcrossTunnelChange(t *testing.T) {
 	}
 }
 
+func TestWindowsSelectedHostAcrossVirtualLinkChange(t *testing.T) {
+	for _, tc := range []struct {
+		remote      string
+		wantSamples int
+	}{
+		{"192.168.1.3", 3},
+		{"browser.local", 0},
+	} {
+		t.Run(tc.remote, func(t *testing.T) {
+			state := networkstate.WindowsWiFiRoutes("", "")
+			state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("192.168.1.0/24")
+			calls := 0
+			source := &routeSource{state: state, lookup: func(p networkstate.BoundPath) (int, netip.Addr, error) {
+				calls++
+				if p.Destination != netip.MustParseAddr("192.168.1.3") {
+					t.Fatalf("unexpected destination: %v", p)
+				}
+				return 2, netip.Addr{}, nil
+			}}
+			f := newDirectFromSource(t, source, testloopback.ListenPacketAs)
+			f.selectPeer(tc.remote)
+			withSwitch := state
+			withSwitch.Addresses = append(slices.Clone(state.Addresses), networkstate.Address{
+				Class: networkstate.ClassVirtual, InterfaceIndex: 9, IP: netip.MustParseAddr("172.23.0.1"),
+				OnLinkPrefix: netip.MustParsePrefix("172.23.0.0/20"),
+			})
+			f.checkPathChange(t, withSwitch, true)
+			f.checkPathChange(t, state, true)
+			if calls != tc.wantSamples {
+				t.Fatalf("unexpected number of route samples: %d", calls)
+			}
+		})
+	}
+}
+
+func TestWindowsUnresolvedHostRecoversOnPossibleRedirect(t *testing.T) {
+	for _, tc := range []struct {
+		name, class, address, network string
+	}{
+		{"VPN without default", networkstate.ClassVPN, "10.8.0.2", "10.8.0.0/24"},
+		{"overlapping virtual LAN", networkstate.ClassVirtual, "192.168.1.129", "192.168.1.128/25"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := networkstate.WindowsWiFiRoutes("", "")
+			state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("192.168.1.0/24")
+			source := &routeSource{state: state, lookup: func(networkstate.BoundPath) (int, netip.Addr, error) {
+				t.Fatal("a name alone cannot supply a route baseline")
+				return 0, netip.Addr{}, nil
+			}}
+			f := newDirectFromSource(t, source, testloopback.ListenPacketAs)
+			f.selectPeer("browser.local")
+			state.Addresses = append(state.Addresses, networkstate.Address{
+				Class: tc.class, InterfaceIndex: 9, IP: netip.MustParseAddr(tc.address),
+				OnLinkPrefix: netip.MustParsePrefix(tc.network),
+			})
+			f.checkPathChange(t, state, false)
+		})
+	}
+}
+
 func TestWindowsRedirectRecoversOnlyAffectedReceiver(t *testing.T) {
 	// A proxy can redirect unbound traffic without changing any ICE socket.
 	off, _, on, ranked := networkstate.WindowsTunnelTransitions(netip.MustParseAddr("198.18.0.1"))
