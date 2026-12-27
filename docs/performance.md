@@ -207,7 +207,9 @@ upgrades (`pnpm --dir web run test:browser:interop --project chrome --headed` se
 Folder and browser-workspace downloads use four writers and a four-file revision window.
 Single-block files leave the window on writer admission, streams after lease handoff.
 Only writers fetch content. Streams keep their place while retries save new bytes.
-Early locks, unverifiable revisions and open timeouts are checked once at writer demand.
+At writer demand, due retries and checks of early locks, unavailable revisions or
+timeouts precede new opens. Prepared files keep writing. If a check overtakes queued
+files and still finds a lock, it yields to them before one final check.
 Start one file ahead and grow on successful probes. A capacity refusal suspends
 prefetch, including during commit. Only refusals at writer demand reduce ordinary
 parallelism. Repeated pressure spaces out probes without extending file retries.
