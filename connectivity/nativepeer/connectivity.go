@@ -314,16 +314,8 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	}
 	n.lastObservation = snapshot.GenerationID()
 	if n.generation != 0 {
-		var mappings reachability.RetainedMappings
-		if !transition.SameGateways {
-			mappings = n.config.Reachability.RetainMappingRoutes(transition)
-		}
-		decisions := n.selectionDecisionsLocked(transition, checks, mappings)
-		bindings := n.config.Sockets.ReconcileBindings(transition, decisions)
+		bindings := n.reconcileBindingsLocked(transition, checks)
 		retained = bindings.Retained
-		if retained > 0 && (!transition.SameGateways || bindings.LostPorts()) {
-			n.reconcileMappingBindingsLocked(mappings, bindings)
-		}
 		if retained > 0 && !transition.SamePrimaryBindings() {
 			n.notifyRecoveryLocked(plan, transition)
 		}
@@ -352,12 +344,31 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 			retired = append(retired, lease)
 		}
 	}
-	if retained != 0 && !transition.SameGateways {
-		n.config.Reachability.RetainGateways(transition)
-	}
 	slog.Debug("direct_network_changed", "generation", previous, "next_generation", n.generation,
 		"detached_leases", len(retired), "retained_allocations", retained, "same_gateways", transition.SameGateways)
 	return true
+}
+
+func (n *NativePeerConnectivity) reconcileBindingsLocked(change hostaddress.Transition, checks routeChecks) socketauthority.BindingChanges {
+	var mappings reachability.RetainedMappings
+	if !change.SameGateways {
+		mappings = n.config.Reachability.RetainMappingRoutes(change)
+	}
+	decisions := n.selectionDecisionsLocked(change, checks, mappings)
+	bindings := n.config.Sockets.ReconcileBindings(change, decisions)
+	// Full replacement retires the generation in RetireSockets. Surviving
+	// allocations can rebind an identical port, so settle their old writes
+	// against this transition before exposing the new gateway catalog.
+	if bindings.Retained == 0 {
+		return bindings
+	}
+	if !change.SameGateways || bindings.LostPorts() {
+		n.reconcileMappingBindingsLocked(mappings, bindings)
+	}
+	if !change.SameGateways {
+		n.config.Reachability.RetainGateways(change)
+	}
+	return bindings
 }
 
 func (n *NativePeerConnectivity) canRetainNetworkLocked(change hostaddress.Transition, bindings socketauthority.BindingChanges) bool {

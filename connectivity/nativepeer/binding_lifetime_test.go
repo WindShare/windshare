@@ -1,6 +1,7 @@
 package nativepeer
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"slices"
@@ -13,7 +14,37 @@ import (
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
+type backupGateway struct {
+	mappedGateway
+	selector gateway.PCP
+}
+
+func (g *backupGateway) CreationRouter() netip.Addr { return g.selector.CreationRouter() }
+func (g *backupGateway) Applicable(req reachability.Request) bool {
+	return req.Endpoint.Protocol == reachability.UDP && g.selector.Applicable(req)
+}
+
+func (g *backupGateway) Delete(context.Context, reachability.Request, reachability.Lease) error {
+	g.deletes.Add(1)
+	return context.DeadlineExceeded
+}
+
 func TestWarmRetryCannotInheritPrunedGateway(t *testing.T) {
+	t.Run("gateway withdrawn", func(t *testing.T) {
+		checkBackupRebind(t, func(s *networkstate.State) { s.Routes = s.Routes[:1] }, false)
+	})
+	t.Run("same gateway after prefix change", func(t *testing.T) {
+		checkBackupRebind(t, func(s *networkstate.State) {
+			s.Addresses[1].OnLinkPrefix = netip.MustParsePrefix("10.8.0.0/24")
+		}, false)
+	})
+	t.Run("replacement link at the same address", func(t *testing.T) {
+		checkBackupRebind(t, func(s *networkstate.State) { s.Addresses[1].AdapterID = "replacement" }, true)
+	})
+}
+
+func checkBackupRebind(t *testing.T, change func(*networkstate.State), wantNewMapping bool) {
+	t.Helper()
 	h := newHarness(t)
 	n := h.native
 	defer n.Close(t.Context())
@@ -35,7 +66,7 @@ func TestWarmRetryCannotInheritPrunedGateway(t *testing.T) {
 		return c, err
 	}
 	n.config.Sockets = socketauthority.New(cfg)
-	old := &selectedGateway{Selector: &gateway.PCP{Server: router, Egress: gateway.EgressID(2)}}
+	old := &backupGateway{selector: gateway.PCP{Server: router, Egress: gateway.EgressID(2)}}
 	n.config.Reachability.SetGateways(1, []reachability.Gateway{old})
 	req := request(1)
 	if _, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true); err != nil {
@@ -56,10 +87,14 @@ func TestWarmRetryCannotInheritPrunedGateway(t *testing.T) {
 		LocalAddress: primary.Addr().String(), LocalPort: primary.Port(), Protocol: "udp",
 	}})
 	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
-	state.Routes = state.Routes[:1]
-	n.config.Reachability.SetGateways(2, nil)
+	change(state)
+	if len(state.Routes) == 1 {
+		n.config.Reachability.SetGateways(2, nil)
+	} else {
+		n.config.Reachability.SetGateways(2, []reachability.Gateway{&backupGateway{selector: old.selector}})
+	}
 	n.Maintain(t.Context())
-	if !slices.Equal(first.SocketLease.Endpoints(), []netip.AddrPort{primary}) {
+	if old.deletes.Load() != 1 || !slices.Equal(first.SocketLease.Endpoints(), []netip.AddrPort{primary}) {
 		t.Fatal("only the backup binding should be lost")
 	}
 	if err := pc.Close(); err != nil {
@@ -72,6 +107,14 @@ func TestWarmRetryCannotInheritPrunedGateway(t *testing.T) {
 		t.Fatal("expected the same warm allocation and a new binding with the old port number")
 	}
 	if len(retry.MappedEndpoints) != 0 || len(retry.CurrentMappings()) != 0 {
-		t.Fatal("a reused port inherited the disconnected gateway's mapping")
+		t.Fatal("a reused port inherited the old binding's mapping")
+	}
+	n.Maintain(t.Context())
+	h.now = h.now.Add(reachability.DefaultHeadStart)
+	n.Maintain(t.Context())
+	if got := slices.ContainsFunc(retry.CurrentMappings(), func(m pionpeer.MappedEndpoint) bool {
+		return m.Local == backup
+	}); got != wantNewMapping {
+		t.Fatalf("fresh mapping on rebound port = %t, want %t", got, wantNewMapping)
 	}
 }

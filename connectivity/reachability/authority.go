@@ -20,7 +20,7 @@ type resource struct {
 	graceUntil     time.Time
 	restarts       map[string]restartWindow
 	term           *leaseTerm
-	portRouter     netip.Addr
+	writeGateway   *gatewayCandidate // Cleared on route loss, even while Delete is in flight.
 	operationUntil time.Time
 	cancel         context.CancelFunc
 }
@@ -349,11 +349,7 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 			a.mu.Unlock()
 			return stepDone
 		}
-		delete(a.resources, key)
-		a.mu.Unlock()
-		if r.term != nil {
-			a.releaseLease(ctx, key, r)
-		}
+		a.releaseLocked(ctx, key, r, r.term)
 		if needed {
 			return stepYieldFallback
 		}
@@ -393,7 +389,7 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	operation, cancel := context.WithTimeout(ctx, budget)
 	r.cancel = cancel
 	if target.gateway != nil {
-		r.portRouter = target.gateway.router
+		r.writeGateway = target.gateway
 	}
 	a.mu.Unlock()
 	defer cancel()
@@ -418,29 +414,27 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 // Caller holds a.mu. Settle the grant against the observed network and
 // server epoch before a waiting delete can decide who owns the mapping.
 func (a *Authority) settleWriteLocked(key resourceKey, r *resource, result *gatewayResult, claim *mappingClaim, now time.Time) (*leaseTerm, bool) {
-	if r.retired {
-		// A late grant still needs an owner for cleanup, but even a server
-		// restart in this reply belongs to the retired attachment.
-		var term *leaseTerm
-		if result.Status == LeaseGranted {
-			term = result.confirmedTerm(now)
-		}
-		claim.finish(term)
-		return term, term != nil
-	}
-	if r.portRouter != result.gateway.router {
-		// A late reply must never repopulate port evidence on a replacement link.
+	if r.writeGateway != result.gateway {
+		// A late reply must never repopulate evidence on a replacement link.
+		result.Outstanding = nil
 		result.RejectedPorts = nil
 		result.DisputedPort = nil
 	}
-	accepted := a.acceptGatewayEpoch(key, r, *result, now)
+	// A late grant still needs an owner for cleanup. Its epoch and ICE
+	// identity cannot authorize changes to the surviving bindings.
+	if !r.retired && !a.acceptGatewayEpoch(key, r, *result, now) {
+		claim.finish(nil)
+		return nil, false
+	}
 	var term *leaseTerm
-	if accepted && result.Status == LeaseGranted {
+	if result.Status == LeaseGranted {
 		term = result.confirmedTerm(now)
-		term.grant = r.creation.grantFor(result, now)
+		if !r.retired {
+			term.grant = r.creation.grantFor(result, now)
+		}
 	}
 	claim.finish(term)
-	return term, accepted
+	return term, true
 }
 
 func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *resource, target creationTarget, excluded []netip.Addr, onLeaseReady func(Fact)) stepOutcome {
@@ -456,20 +450,20 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 		a.mu.Lock()
 		now := a.config.Now()
 		term, accepted := a.settleWriteLocked(key, r, &result, claim, now)
-		if !accepted {
+		switch {
+		case !accepted:
 			r.cancel = nil
 			a.mu.Unlock()
 			a.signal()
 			a.emit(Event{Kind: "lease-superseded", Endpoint: key.endpoint, Scope: key.scope, GatewayID: result.Lease.GatewayID})
 			return stepDone
-		}
-		if term != nil {
+		case r.retired:
+			a.releaseAfterWriteLocked(ctx, key, r, result, term, now)
+			return stepDone
+		case term != nil:
 			switch {
-			case r.retired || a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, result.previous != nil):
-				delete(a.resources, key)
-				r.term = term
-				a.mu.Unlock()
-				a.releaseLease(ctx, key, r)
+			case a.closed || key.endpoint.Generation <= a.retiredThrough || !a.needed(key, now, result.previous != nil):
+				a.releaseLocked(ctx, key, r, term)
 				return stepDone
 			case term.live(now):
 				announce := !result.previous.live(now) || term.lease.External != result.previous.lease.External
@@ -553,7 +547,7 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 		result.LeaseResult, result.batch = target.create(operation, r.request, excluded)
 		if len(result.RejectedPorts) > 0 {
 			a.mu.Lock()
-			if !r.retired && r.portRouter == gateway.router {
+			if !r.retired && r.writeGateway == gateway {
 				a.retainRejections(resourceKey{r.request.Endpoint, r.request.Scope}, result, a.config.Now())
 			}
 			a.mu.Unlock()

@@ -1,6 +1,9 @@
 package reachability
 
-import "time"
+import (
+	"net/netip"
+	"time"
+)
 
 type checkPurpose uint8
 
@@ -11,7 +14,9 @@ const (
 )
 
 type creationHold struct {
-	expires time.Time
+	// A provisioned server can have several aliases behind one discovery route.
+	gatewayRoute netip.Addr
+	expires      time.Time
 	// Only an exact vacancy check can lift a permanent rule or a port conflict.
 	checkAbsent MappingCheck
 	checkAfter  time.Time

@@ -119,9 +119,9 @@ func (a *Authority) retainBindingsLocked(preserves func(resourceKey) bool) {
 	}
 }
 
-// A port is shared by all allocations on the same network. An interface
-// number and a private gateway address alone cannot prove that a new link
-// is still the old one. Forget disconnected routes before admitting demand.
+// An interface number and a private gateway address alone cannot prove that a
+// new link is still the old one. Forget both pending writes and port conflicts
+// on disconnected routes before admitting demand.
 func (a *Authority) RetainGateways(change GatewayContinuity) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -137,23 +137,36 @@ func (a *Authority) RetireSockets(generation uint64, change GatewayContinuity) {
 }
 
 func (a *Authority) retainGatewaysLocked(change GatewayContinuity) {
+	// Many listeners and server aliases can share the same network lookup.
+	checked := make(map[routerKey]bool)
+	preserved := func(route routerKey) bool {
+		if kept, ok := checked[route]; ok {
+			return kept
+		}
+		kept := route.preservedBy(change)
+		checked[route] = kept
+		return kept
+	}
+	// Losing continuity is final for this write, even if the route comes back
+	// before the grant or the deletion reply arrives.
 	for key, r := range a.resources {
-		if r.cancel != nil && r.portRouter.IsValid() && !key.router(r.portRouter).preservedBy(change) {
-			r.portRouter = netip.Addr{}
+		if g := r.writeGateway; g != nil && !preserved(key.router(g.route())) {
+			r.writeGateway = nil
 		}
 	}
 	for router, records := range a.holds {
-		if router.preservedBy(change) {
-			continue
-		}
 		before := len(records)
-		for target := range records {
-			if target.ExternalPort != 0 {
+		for target, hold := range records {
+			route := router
+			if hold.gatewayRoute.IsValid() {
+				route = target.router(hold.gatewayRoute)
+			}
+			if !preserved(route) {
 				delete(records, target)
 			}
 		}
 		if len(records) < before {
-			slog.Debug("gateway_conflicts_retired", "egress", router.egress, "gateway", router.addr, "records", before-len(records))
+			slog.Debug("gateway_holds_retired", "egress", router.egress, "gateway", router.addr, "records", before-len(records))
 		}
 		if len(records) == 0 {
 			delete(a.holds, router)

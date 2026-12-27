@@ -113,8 +113,8 @@ func seedMappingHistory(a *Authority, ep Endpoint, router netip.Addr, recorded t
 	for i := range DefaultCapacity {
 		old := ep
 		old.Local = netip.AddrPortFrom(ep.Local.Addr(), ep.Local.Port()+uint16(i+1))
-		a.holds.record(resourceKey{endpoint: old}, RouterGroup{router}, recorded, DefaultLeaseTTL,
-			MappingEvidence{Source: UnattributedEntry, CheckAbsent: check})
+		a.holds.put(holdKey{resourceKey: resourceKey{endpoint: old}}, RouterGroup{router},
+			creationHold{checkAfter: recorded.Add(DefaultLeaseTTL), checkAbsent: check})
 	}
 }
 
@@ -222,7 +222,7 @@ func TestHistoryChecksOnlyForBlockedRoute(t *testing.T) {
 			case "other generation":
 				history.Generation++
 			case "same endpoint held":
-				a.holds.record(resourceKey{endpoint: d.Endpoint}, RouterGroup{primary.router}, now, DefaultLeaseTTL, MappingEvidence{})
+				a.holds.put(holdKey{resourceKey: resourceKey{endpoint: d.Endpoint}}, RouterGroup{primary.router}, creationHold{expires: now.Add(DefaultLeaseTTL)})
 			case "unlocated":
 				check = nil
 			case "before allowed time":

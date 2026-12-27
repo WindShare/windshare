@@ -272,16 +272,14 @@ func (holds creationHolds) put(key holdKey, group RouterGroup, hold creationHold
 	}
 }
 
-func (holds creationHolds) record(key resourceKey, group RouterGroup, now time.Time, requested time.Duration, mapping MappingEvidence) (string, time.Duration) {
-	hold := mapping.hold(now, requested)
-	holds.put(holdKey{resourceKey: key}, group, hold)
-	if mapping.Source == expiredGrant {
+func (hold creationHold) report(source MappingSource, now time.Time) (string, time.Duration) {
+	if source == expiredGrant {
 		return "lease-expired-on-arrival", hold.expires.Sub(now)
 	}
 	if !hold.expires.IsZero() {
 		return "lease-write-unconfirmed", hold.expires.Sub(now)
 	}
-	if mapping.Source == FailedMappingRollback {
+	if source == FailedMappingRollback {
 		return "lease-permanent-rollback-failed", 0
 	}
 	return "lease-permanent-unconfirmed", 0
@@ -289,11 +287,15 @@ func (holds creationHolds) record(key resourceKey, group RouterGroup, now time.T
 
 // A late write can expire independently of a conflicting listener. Even a
 // finite foreign lease may be renewed, so its duration cannot prove vacancy.
-func (holds creationHolds) recordConstraints(key resourceKey, group RouterGroup, now time.Time, requested time.Duration, result LeaseResult) (string, time.Duration) {
+func (holds creationHolds) recordConstraints(key resourceKey, now time.Time, requested time.Duration, result gatewayResult) (string, time.Duration) {
 	var kind string
 	var delay time.Duration
-	if result.Outstanding != nil {
-		kind, delay = holds.record(key, group, now, requested, *result.Outstanding)
+	group := result.routers()
+	if evidence := result.Outstanding; evidence != nil {
+		hold := evidence.hold(now, requested)
+		hold.gatewayRoute = result.gateway.route()
+		holds.put(holdKey{resourceKey: key}, group, hold)
+		kind, delay = hold.report(evidence.Source, now)
 	}
 	if conflict := result.DisputedPort; conflict != nil {
 		target := holdKey{resourceKey: key, ExternalPort: conflict.ExternalPort}
@@ -425,7 +427,7 @@ func (a *Authority) retainConstraints(key resourceKey, result gatewayResult, now
 	if result.Router.Server.IsValid() {
 		event.GatewayID = result.Router.Server.String()
 	}
-	event.Kind, event.CreationHold = a.holds.recordConstraints(key, result.routers(), now, a.config.LeaseTTL, result.LeaseResult)
+	event.Kind, event.CreationHold = a.holds.recordConstraints(key, now, a.config.LeaseTTL, result)
 	return true
 }
 
