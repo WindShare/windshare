@@ -418,7 +418,7 @@ describe('delivery evidence from short continuations', () => {
 })
 
 describe('delivery evidence and allocation', () => {
-  it('keeps bulk work unassigned while every path is still delivering much smaller samples', () => {
+  it('waits for reply spacing when the direct prefix is too slow to confirm the bulk forecast', () => {
     let now = 0
     const direct = lane(1, 'direct', () => now)
     const relay = lane(2, 'application-relay', () => now)

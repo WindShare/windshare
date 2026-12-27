@@ -10,7 +10,7 @@ import {
 } from './completion'
 import {
   PROBE_INTERVAL_MILLISECONDS, blocksFrontierProbe, compareFrontier, isExploratoryDispatch, preferCurrent,
-  type DispatchPurpose, type FrontierComparison, type RescueReason,
+  prefixSupportsForecast, type DispatchPurpose, type FrontierComparison, type RescueReason,
 } from './exploration'
 
 export interface ContentLane {
@@ -116,9 +116,12 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: nu
   const bytes = demandBytes(item.demand)
   const load = first.receive.load(now)
   if (!extrapolatesResponse(load.sample, bytes)) return { lane: first }
-  // Early publication can expose a bulk block before overlapping small replies
-  // establish their spacing. Rerank on the next receipt while all paths are busy.
-  if (ordered.every(lane => awaitingSmallReply(lane, bytes, now))) return
+  // Waiting for reply spacing can reveal a faster path, but a lone small
+  // reply must not displace a ready direct leader already on pace.
+  if (ordered.every(lane => awaitingSmallReply(lane, bytes, now))) {
+    if (first.failed || first.route !== 'direct' || !first.receive.available || !prefixSupportsForecast(load, bytes)) return
+    return { lane: first }
+  }
   for (const lane of ordered) {
     if (lane === first || lane.failed !== first.failed) continue
     const costs = compareFrontier(lane.receive.load(now), load, bytes)

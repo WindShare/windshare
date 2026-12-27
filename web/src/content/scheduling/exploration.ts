@@ -86,6 +86,18 @@ export function blocksFrontierProbe(
     (comparison?.basis === 'reply-spacing' && currentHasCredit && preferCurrent(comparison, current, trial))
 }
 
+function forecastDeadline(initial: DeliveryEstimate): number {
+  return HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, INITIAL_BLOCK_MILLISECONDS)
+}
+
+// A first fragment includes startup. Its pace can corroborate an existing
+// forecast without becoming a rate sample or outranking another path.
+export function prefixSupportsForecast(load: DeliveryLoad, bytes: number): boolean {
+  if (!load.prefixMillisecondsPerByte) return false
+  const projected = projectPace(load, bytes, load.prefixMillisecondsPerByte, 0)
+  return projected < forecastDeadline(estimateCompletion(load, bytes))
+}
+
 // A lone reply has no bulk forecast against an effectively idle measured stream.
 export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number): FrontierComparison | undefined {
   const { sample } = alternative
@@ -138,7 +150,7 @@ export function rescueDecision(
   if (progress.completed || progress.elapsedMilliseconds < MINIMUM_RESCUE_MILLISECONDS) return
   const measured = alternative.evidence === 'service' || alternative.evidence === 'stale-service'
   const overdue = progress.remainingBytes > 0 && progress.remaining.evidence === 'service' &&
-    progress.elapsedMilliseconds >= HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, INITIAL_BLOCK_MILLISECONDS)
+    progress.elapsedMilliseconds >= forecastDeadline(initial)
   // An idle stream can act on a confirmed forecast miss immediately.
   // A busy one would trade useful parallel work for a duplicate.
   const canRecoverEarly = overdue && measured && alternative.unfinishedBytes === 0

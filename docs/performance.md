@@ -152,8 +152,9 @@ Inconclusive trials retry after 15, 30, then at most 60 seconds. Baseline path r
 progress-counter reset, or 10 seconds without network demand rearms exploration; a measured
 result clears inconclusive history. Initial connectivity and recovery keep their own policy.
 
-Each lane starts with one cold request. Web can compare a live prefix against timed
-replies even while waiting for receive credit. Overlapping replies
+Each lane starts with one cold request. While all paths are receiving small samples,
+Web can use the top-ranked direct path immediately if it has credit and its live
+pace would finish the block before the forecast becomes overdue. Overlapping replies
 can grow the window by one reply at a time, bounded by their spacing. Only timed continuation
 bytes establish throughput. Short tails accumulate across responses, excluding idle time.
 Ranking retains observed latency when reservations reach the bootstrap cap.
