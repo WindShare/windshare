@@ -19,6 +19,7 @@ type resource struct {
 	graceUntil     time.Time
 	restarts       map[string]restartWindow
 	term           *leaseTerm
+	portRouter     netip.Addr
 	operationUntil time.Time
 	cancel         context.CancelFunc
 }
@@ -147,8 +148,9 @@ func (a *Authority) Withdraw(id string) {
 	a.signal()
 }
 func (a *Authority) Retire(generation uint64) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.RetireSockets(generation, nil)
+}
+func (a *Authority) retireLocked(generation uint64) {
 	if generation > a.retiredThrough {
 		a.retiredThrough = generation
 	}
@@ -360,6 +362,9 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLe
 	budget := r.operationUntil.Sub(now)
 	operation, cancel := context.WithTimeout(ctx, budget)
 	r.cancel = cancel
+	if target.gateway != nil {
+		r.portRouter = target.gateway.router
+	}
 	a.mu.Unlock()
 	defer cancel()
 	if check.read != nil {
@@ -384,6 +389,12 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 	for {
 		result := a.tryGateway(ctx, r, target, excluded)
 		a.mu.Lock()
+		if r.portRouter != result.gateway.router {
+			// The old operation can finish after its network disappeared.
+			// Its port evidence must never repopulate the replacement link.
+			result.RejectedPorts = nil
+			result.DisputedPort = nil
+		}
 		now := a.config.Now()
 		if !a.acceptGatewayEpoch(key, r, result, now) {
 			r.cancel = nil
@@ -482,7 +493,9 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 		result.LeaseResult, result.batch = target.create(operation, r.request, excluded)
 		if len(result.RejectedPorts) > 0 {
 			a.mu.Lock()
-			a.retainRejections(resourceKey{r.request.Endpoint, r.request.Scope}, result, a.config.Now())
+			if r.portRouter == gateway.router {
+				a.retainRejections(resourceKey{r.request.Endpoint, r.request.Scope}, result, a.config.Now())
+			}
 			a.mu.Unlock()
 			for _, rejected := range result.RejectedPorts {
 				a.emit(Event{Kind: "lease-port-rejected", Endpoint: r.request.Endpoint, Scope: r.request.Scope,

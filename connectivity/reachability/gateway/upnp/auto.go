@@ -62,6 +62,9 @@ type autoToken struct {
 
 func (a *Auto) CreationRouter() netip.Addr { return a.Gateway }
 
+// One Auto enumerates all WAN services on this IPv4 router.
+func (a *Auto) ServesPortMapping(serviceID string) bool { return a.Gateway.Is4() && serviceID != "" }
+
 func (a *Auto) Applicable(request r.Request) bool {
 	if request.Endpoint.Egress != a.Egress || !a.Sources.AllowsEndpoint(request.Endpoint) {
 		return false

@@ -50,6 +50,8 @@ func (u *Client) trace(req r.Request, kind string, cause error) {
 
 func (u *Client) CreationRouter() netip.Addr { return u.Service.Gateway }
 
+func (u *Client) ServesPortMapping(serviceID string) bool { return u.Service.URL == serviceID }
+
 func (u *Client) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	external, err := u.probe(ctx, request)
 	if err != nil {

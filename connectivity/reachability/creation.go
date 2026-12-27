@@ -146,21 +146,20 @@ func (t creationTarget) eligible(excluded []netip.Addr) bool {
 	return router.IsValid() && !slices.Contains(excluded, router)
 }
 
-// Different uplinks can reuse a gateway address, and interface indices can
-// be recycled after a network change. Control protocols on one route may
-// write the same rule, so they share a single limit.
+// All listeners on a live gateway share its external port space. The
+// resource in holdKey still owns its own unconfirmed writes and leases.
 type routerKey struct {
-	generation uint64
-	egress     string
-	addr       netip.Addr
+	egress string
+	addr   netip.Addr
+	ipv4   bool
 }
 
 func (key resourceKey) router(addr netip.Addr) routerKey {
-	return routerKey{generation: key.endpoint.Generation, egress: key.endpoint.Egress, addr: addr.Unmap()}
+	return routerKey{egress: key.endpoint.Egress, addr: addr.Unmap(), ipv4: key.endpoint.Local.Addr().Is4()}
 }
 
 func (router routerKey) onRoute(key resourceKey) bool {
-	return router.generation == key.endpoint.Generation && router.egress == key.endpoint.Egress
+	return router == key.router(router.addr)
 }
 
 // A write may outlive all demand for the socket. Keep only the exclusion,
@@ -189,16 +188,33 @@ func (records routerHolds) blocked(key resourceKey) bool {
 	return false
 }
 
-func (records routerHolds) saturated() bool { return len(records) >= DefaultCapacity }
+// An uncertain write belongs to its socket allocation. A disputed port
+// occupies one slot in every allocation using the same gateway.
+func (target holdKey) sharesHistory(key resourceKey) bool {
+	return target.ExternalPort != 0 || target.endpoint.Generation == key.endpoint.Generation
+}
+
+func (records routerHolds) saturated(key resourceKey) bool {
+	if len(records) < DefaultCapacity {
+		return false
+	}
+	count := 0
+	for target := range records {
+		if target.sharesHistory(key) {
+			count++
+			if count == DefaultCapacity {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func (holds creationHolds) prune(now time.Time, retiredThrough uint64) {
 	for router, records := range holds {
-		if router.generation <= retiredThrough {
-			delete(holds, router)
-			continue
-		}
 		for key, hold := range records {
-			if !hold.expires.IsZero() && !now.Before(hold.expires) {
+			if (key.ExternalPort == 0 && key.endpoint.Generation <= retiredThrough) ||
+				(!hold.expires.IsZero() && !now.Before(hold.expires)) {
 				delete(records, key)
 			}
 		}
@@ -216,7 +232,7 @@ func (holds creationHolds) excluded(key resourceKey) []netip.Addr {
 		}
 		// Fail closed for a saturated router instead of evicting evidence.
 		// At most one already admitted pass (Capacity workers) can overshoot.
-		if records.saturated() || records.blocked(key) {
+		if records.saturated(key) || records.blocked(key) {
 			excluded = append(excluded, router.addr)
 		}
 	}

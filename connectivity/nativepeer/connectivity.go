@@ -312,15 +312,7 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 	n.addresses = planLocalAddresses(n.generation, plan)
 	// Generation-wide retirement is safe only after the last survivor is gone.
 	if retained == 0 {
-		if previous != 0 {
-			n.config.Sockets.Retire(previous)
-			n.config.Reachability.Retire(previous)
-		}
-		if n.automaticReachability {
-			cancelGrace = n.graceCleanup.takeCancel()
-			n.scheduleRetiredAuthorityCloseLocked(n.config.Reachability)
-			n.config.Reachability = reachability.New(reachability.Config{Now: n.config.Now, Observe: n.observeReachability})
-		}
+		cancelGrace = n.replaceAllocationsLocked(previous, transition)
 	}
 	if n.automaticReachability && (retained == 0 || !transition.SameGateways) {
 		n.config.Reachability.SetGateways(n.generation, n.config.Discovery.Gateways(snapshot, n.observeReachability))
@@ -333,9 +325,31 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 			retired = append(retired, lease)
 		}
 	}
+	if retained != 0 && !transition.SameGateways {
+		n.config.Reachability.RetainGateways(transition)
+	}
 	slog.Debug("direct_network_changed", "generation", previous, "next_generation", n.generation,
 		"detached_leases", len(retired), "retained_allocations", retained, "same_gateways", transition.SameGateways)
 	return true
+}
+
+func (n *NativePeerConnectivity) replaceAllocationsLocked(previous uint64, change hostaddress.Transition) context.CancelFunc {
+	old := n.config.Reachability
+	if previous != 0 {
+		n.config.Sockets.Retire(previous)
+		old.RetireSockets(previous, change)
+	}
+	if !n.automaticReachability {
+		return nil
+	}
+	config := reachability.Config{Now: n.config.Now, Observe: n.observeReachability}
+	if old == nil {
+		n.config.Reachability = reachability.New(config)
+	} else {
+		n.config.Reachability = old.Successor(config)
+		n.scheduleRetiredAuthorityCloseLocked(old)
+	}
+	return n.graceCleanup.takeCancel()
 }
 
 func (n *NativePeerConnectivity) keepAllocationLocked(path *pathResources) bool {

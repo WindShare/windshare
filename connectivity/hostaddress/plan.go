@@ -103,6 +103,28 @@ func (t Transition) PreservesPrimary(ip netip.Addr) bool {
 		t.previous.primarySources.SameSourceBindings(t.next.primarySources, ip)
 }
 
+// Forwarding rank and unrelated exits can change without moving the
+// gateway. Require a continuous local attachment to this specific hop.
+func (t Transition) PreservesGateway(index int, router netip.Addr) bool {
+	before, after := t.previous.primarySources, t.next.primarySources
+	if before.ResumeSequence != after.ResumeSequence || !router.IsValid() {
+		return false
+	}
+	onRouter := func(state networkstate.State, ip netip.Addr) bool {
+		return slices.ContainsFunc(state.Routes, func(route networkstate.Route) bool {
+			return route.Gateway == router && route.AppliesTo(index, ip)
+		})
+	}
+	for _, source := range before.Addresses {
+		if source.InterfaceIndex == index && source.IP.Is4() == router.Is4() &&
+			slices.ContainsFunc(after.Addresses, source.Equivalent) &&
+			onRouter(before, source.IP) && onRouter(after, source.IP) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t Transition) GainsPrimaryExit(ip netip.Addr) bool {
 	return t.next.primarySources.GainsExit(t.previous.primarySources, ip)
 }

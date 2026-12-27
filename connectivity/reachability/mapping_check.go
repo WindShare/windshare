@@ -1,8 +1,6 @@
 package reachability
 
-import (
-	"time"
-)
+import "time"
 
 type checkPurpose uint8
 
@@ -97,7 +95,7 @@ type historyPass struct {
 
 func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.Time) mappingRead {
 	for router, records := range a.holds {
-		if !records.saturated() || !router.onRoute(key) || !router.addr.IsValid() {
+		if !router.onRoute(key) || !router.addr.IsValid() || !records.saturated(key) {
 			continue
 		}
 		if records.blocked(key) || !r.creation.waitingFor(router.addr) {
@@ -118,7 +116,7 @@ func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.
 		if p.checked == nil {
 			p.checked = make(map[routerKey]bool)
 		}
-		check := records.reserveHistory(router, a.resources, now)
+		check := records.reserveHistory(router, key, a.resources, now)
 		p.checked[router] = check.read != nil
 		if check.read != nil {
 			budget.historyChecks++
@@ -128,11 +126,11 @@ func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.
 	return mappingRead{}
 }
 
-func (records routerHolds) reserveHistory(router routerKey, active map[resourceKey]*resource, now time.Time) mappingRead {
+func (records routerHolds) reserveHistory(router routerKey, key resourceKey, active map[resourceKey]*resource, now time.Time) mappingRead {
 	for target, hold := range records {
 		// A live resource (including a grace-period handoff) owns its
 		// own recovery and may already be verifying this exact rule.
-		if hold.canCheck(now, checkCapacity) && !target.inUse(router, active) {
+		if target.sharesHistory(key) && hold.canCheck(now, checkCapacity) && !target.inUse(router, active) {
 			return records.reserve(router, target, checkCapacity)
 		}
 	}
@@ -166,11 +164,8 @@ func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappi
 		delete(a.holds[check.router], check.target)
 		if gateway != nil && check.purpose == checkOwnMapping {
 			for other, waiting := range a.resources {
-				if !check.router.onRoute(other) || !check.target.affects(other) || waiting.term != nil {
-					continue
-				}
-				if slot := waiting.creation.slotFor(gateway); slot != nil {
-					slot.pending = creationTarget{gateway: gateway}
+				if check.router.onRoute(other) && check.target.affects(other) && waiting.term == nil {
+					waiting.creation.reopenPort(gateway, check.target.ServiceID)
 				}
 			}
 		}
