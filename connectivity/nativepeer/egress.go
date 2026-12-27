@@ -47,6 +47,38 @@ func (n *NativePeerConnectivity) retainNetworkLocked(plan hostaddress.Plan, reta
 		"primary_reordered", reordered, "standby_changed", current.HostOnly != plan.HostOnly, "retained_allocations", retained)
 }
 
+// A failed UDP bind creates no live dependency on its exit. It can still
+// benefit from a change there, even between waves with no mapping demand.
+func (n *NativePeerConnectivity) notifyRecoveryLocked(plan hostaddress.Plan, change hostaddress.Transition) {
+	gains := make(map[netip.Addr]bool)
+	for key, path := range n.paths {
+		if path.retired || path.lease == nil || path.lease.Retired() || path.connected() ||
+			!path.admission.SameAdmission(plan.Selection) {
+			continue
+		}
+		udp, _ := path.lease.BindFailures()
+		for _, failed := range udp {
+			ip := failed.Address
+			if len(path.primaryEgresses[ip]) == 0 {
+				continue
+			}
+			gain, checked := gains[ip]
+			if !checked {
+				gain = change.GainsPrimaryExit(ip)
+				gains[ip] = gain
+			}
+			if gain {
+				slog.Debug("direct_retry_available", "session", key.session, "path", key.path,
+					"generation", path.generation, "observation", n.lastObservation, "ipv6", ip.Is6())
+				n.notifyLocked(key.session, path, Change{
+					LocalNetworkChanged: true, NetworkGenerationID: path.generation, RetrySource: ip,
+				})
+				break
+			}
+		}
+	}
+}
+
 func planLocalAddresses(generation uint64, selected hostaddress.Plan) localAddressPlan {
 	egresses := make(map[netip.Addr][]string, len(selected.Primary))
 	for _, candidate := range selected.Primary {

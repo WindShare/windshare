@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -71,6 +72,13 @@ type Change struct {
 	RemoteMappingReady   bool
 	Retired              bool
 	NetworkGenerationID  uint64
+	// A previously unbound source can gain a new exit while all installed
+	// ports remain valid. The notice belongs to that surviving allocation.
+	RetrySource netip.Addr
+}
+
+func (c Change) ReplacesNetwork() bool {
+	return c.LocalNetworkChanged && !c.RetrySource.IsValid()
 }
 
 func (c Change) hasLocalControl() bool {
@@ -288,6 +296,9 @@ func (n *NativePeerConnectivity) applySnapshot(snapshot networkstate.Snapshot) b
 		transition = plan.TransitionFrom(n.addresses.inputs)
 		var invalid int
 		invalid, retained = n.config.Sockets.RetireInvalid(transition)
+		if retained > 0 && (!transition.SameForwarding || !transition.SameGateways) {
+			n.notifyRecoveryLocked(plan, transition)
+		}
 		if invalid == 0 && transition.SameAdmission && transition.SameGateways &&
 			(transition.SameForwarding || retained > 0 && !n.waitingForNetworkLocked()) {
 			n.retainNetworkLocked(plan, retained)
@@ -441,13 +452,21 @@ func mergeChange(pending, next Change) Change {
 	// gateway leases, so superseded local mapping readiness must not survive
 	// across the transition. Likewise, a remote network switch supersedes any
 	// unread remote mapping readiness from the remote's previous network.
-	nextSupersedesLocal := next.LocalNetworkChanged ||
+	nextSupersedesLocal := next.ReplacesNetwork() ||
 		(pending.NetworkGenerationID != 0 && next.NetworkGenerationID > pending.NetworkGenerationID)
 	pendingSupersedesLocal := next.NetworkGenerationID != 0 && pending.NetworkGenerationID > next.NetworkGenerationID
 	localMappingReady := (next.LocalMappingReady && !pendingSupersedesLocal) ||
 		(pending.LocalMappingReady && !nextSupersedesLocal)
 	remoteMappingReady := next.RemoteMappingReady || (pending.RemoteMappingReady && !next.RemoteNetworkChanged)
+	var retrySource netip.Addr
+	if !pending.ReplacesNetwork() && !next.ReplacesNetwork() {
+		retrySource = pending.RetrySource
+		if next.RetrySource.IsValid() {
+			retrySource = next.RetrySource
+		}
+	}
 	return Change{
+		RetrySource:          retrySource,
 		LocalNetworkChanged:  pending.LocalNetworkChanged || next.LocalNetworkChanged,
 		LocalMappingReady:    localMappingReady,
 		RemoteNetworkChanged: pending.RemoteNetworkChanged || next.RemoteNetworkChanged,

@@ -103,6 +103,10 @@ func (t Transition) PreservesPrimary(ip netip.Addr) bool {
 		t.previous.primarySources.SameSourceBindings(t.next.primarySources, ip)
 }
 
+func (t Transition) GainsPrimaryExit(ip netip.Addr) bool {
+	return t.next.primarySources.GainsExit(t.previous.primarySources, ip)
+}
+
 func (t Transition) PreservesHostOnly(ip netip.Addr) bool {
 	return t.previous.primarySources.ResumeSequence == t.next.primarySources.ResumeSequence &&
 		len(t.previous.localIPv6[ip]) != 0 && t.previous.sameLocalIPv6(t.next, ip)

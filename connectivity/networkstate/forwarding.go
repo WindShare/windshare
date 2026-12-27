@@ -135,6 +135,26 @@ func (s State) forwarding() []routeExit {
 	return slices.DeleteFunc(slices.Clone(s.exits), inactive)
 }
 
+// GainsExit compares effective next hops and source-specific gateway grants.
+// Losing a backup or reordering equivalent routes gives a failed bind no new
+// opportunity, even though a live socket may need its old grant revalidated.
+func (s State) GainsExit(previous State, ip netip.Addr) bool {
+	before, after := previous.forSource(ip), s.forSource(ip)
+	oldExits := before.forwarding()
+	for _, exit := range after.forwarding() {
+		if !slices.Contains(oldExits, exit) {
+			return true
+		}
+	}
+	oldBindings := before.bindings()
+	for binding := range after.bindings() {
+		if _, existed := oldBindings[binding]; !existed {
+			return true
+		}
+	}
+	return false
+}
+
 // Darwin scope describes unbound traffic. A global tunnel can carry
 // other interfaces' traffic without an address of its own.
 func (s State) scopedDefaults() []Route {

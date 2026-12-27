@@ -1,6 +1,7 @@
 package nativepeer
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -12,7 +13,64 @@ import (
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	"github.com/windshare/windshare/core/session/protocolsession"
 )
+
+func TestWarmSenderAnnouncesNewForwardingOnlyOnce(t *testing.T) {
+	h := newHarness(t)
+	n := h.native
+	defer n.Close(t.Context())
+	state := &h.monitor.state
+	state.Addresses = append(state.Addresses, networkstate.Address{InterfaceIndex: 2, IP: netip.MustParseAddr("2001:db8::2")})
+	state.Routes = []networkstate.Route{
+		{Family: 4, InterfaceIndex: 1},
+		{Family: 6, InterfaceIndex: 2, Gateway: netip.MustParseAddr("fe80::1%2"), Metric: 10},
+		{Family: 6, InterfaceIndex: 2, Gateway: netip.MustParseAddr("fe80::2%2"), Metric: 20},
+	}
+	cfg := testSocketConfig(0)
+	listen := cfg.ListenPacket
+	cfg.ListenPacket = func(network, address string) (net.PacketConn, error) {
+		if network == "udp6" {
+			return nil, net.ErrClosed
+		}
+		return listen(network, address)
+	}
+	n.config.Sockets = socketauthority.New(cfg)
+	req := request(1)
+	if err := h.startProvider(t, req).Close(); err != nil {
+		t.Fatal(err)
+	}
+	lease := h.requests[0].SocketLease
+	var sent []protocolsession.PeerPathControlKind
+	flush := func() {
+		n.Maintain(t.Context())
+		n.flushSessionControls(t.Context(), req.ProtocolSessionID, func(_ context.Context, body []byte) error {
+			control, err := protocolsession.DecodePeerPathControl(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent = append(sent, control.Kind)
+			return nil
+		})
+	}
+	state.Routes[2].Metric++
+	flush()
+	if len(sent) != 0 {
+		t.Fatal("backup metric churn woke recovery")
+	}
+	// Both gateways remain eligible. Only the preferred forwarding hop changes.
+	state.Routes[1].Metric = 30
+	flush()
+	if n.NetworkGeneration() != lease.GenerationID() || !slices.Equal(sent, []protocolsession.PeerPathControlKind{protocolsession.PeerPathNetworkChanged}) {
+		t.Fatal("missed a new exit on the retained plan", sent)
+	}
+	flush()
+	state.Routes = slices.Delete(state.Routes, 1, 2)
+	flush()
+	if len(sent) != 1 {
+		t.Fatal("duplicate observation or loss of a backup triggered another attempt", sent)
+	}
+}
 
 func TestPartialNetworkReplacementPreservesSelectedMappingAndWarmPorts(t *testing.T) {
 	h := newHarness(t)
